@@ -37,7 +37,7 @@
 //! on_error = "skip"           # 或 "fail"：出错时让请求失败（R01），只给跳过会串号的插件用
 //! needs = ["body"]            # body：要请求正文。其余是别的插件的 id，没开时界面提示
 //! tick = true                 # 启用后马上调用一次 task(TICK)，之后每分钟一次
-//! plugin_requests = true      # record 也看插件代发的推理请求，它们的 client 是空的。省略就只看客户端发来的
+//! plugin_requests = true      # record 也看插件代发的和网关自己发的（探测、检测、测试）推理请求，它们的 client 是空的。省略就只看客户端发来的
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
 //! [[setting]]

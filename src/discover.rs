@@ -1,18 +1,20 @@
 //! 渠道预设，和按地址加密钥认出上游的协议、模型。不在请求路径上。
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::config::Channel;
+use crate::ledger::{self, Payer};
 use crate::now_ms;
-use crate::types::{Availability, Discovery, Endpoint, Protocol, Quota};
-use crate::upstream::{HttpClient, explain};
+use crate::parse::usage_of;
+use crate::relay::Log;
+use crate::types::{Availability, Discovery, Endpoint, Protocol, Quota, Usage, UsageState};
+use crate::upstream::HttpClient;
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/presets.rs"));
@@ -94,7 +96,7 @@ pub fn preset(id: &str) -> Option<&'static Preset> {
 const BODY_CAP: usize = 4 * 1024 * 1024;
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
-const HIDDEN_TOKEN_THRESHOLD: u64 = 100;
+const HIDDEN_TOKEN_THRESHOLD: u32 = 100;
 
 const KNOWN_SUFFIXES: [&str; 6] = ["/chat/completions", "/responses", "/messages", "/models", "/v1", "/v1beta"];
 const STATUS_RULES: [(u16, Verdict); 4] =
@@ -133,10 +135,10 @@ pub fn classify(status: u16, content_type: &str, body: &[u8]) -> Verdict {
 
 pub(crate) struct Reply {
     pub(crate) status: u16,
-    pub(crate) content_type: String,
-    pub(crate) body: Vec<u8>,
-    pub(crate) truncated: bool,
-    pub(crate) latency_ms: u32,
+    content_type: String,
+    body: Bytes,
+    truncated: bool,
+    latency_ms: u32,
 }
 
 impl Reply {
@@ -148,7 +150,7 @@ impl Reply {
         serde_json::from_slice(&self.body).ok()
     }
 
-    fn describe(&self, key: &str) -> String {
+    pub(crate) fn describe(&self, key: &str) -> String {
         if (300..400).contains(&self.status) {
             return format!("HTTP {} 跳转到别处，请检查地址", self.status);
         }
@@ -172,12 +174,13 @@ impl Reply {
 }
 
 pub(crate) struct Failure {
-    pub(crate) connect: bool,
+    connect: bool,
     pub(crate) message: String,
 }
 
 type Sent = Result<Reply, Failure>;
 
+/// 花钱的要带 `log`。
 pub(crate) async fn exchange(
     client: &HttpClient,
     method: Method,
@@ -185,42 +188,21 @@ pub(crate) async fn exchange(
     mut headers: HeaderMap,
     body: Bytes,
     limit: Duration,
+    log: Option<&mut Log>,
 ) -> Sent {
-    let fail = |message: String| Failure { connect: false, message };
     if !body.is_empty() {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
     let request = Request::builder().method(method).uri(url).body(body.into());
-    let mut request = request.map_err(|_| fail("地址里有不能用的字符".to_owned()))?;
+    let mut request =
+        request.map_err(|_| Failure { connect: false, message: "地址里有不能用的字符".to_owned() })?;
     *request.headers_mut() = headers;
-    let started = Instant::now();
-    let exchange = async {
-        let response =
-            client.request(request).await.map_err(|e| Failure { connect: e.is_connect(), message: explain(&e) })?;
-        let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        let status = response.status().as_u16();
-        let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-        let mut incoming = response.into_body();
-        let mut body = Vec::new();
-        let mut truncated = false;
-        while let Some(frame) = incoming.frame().await {
-            let frame = frame.map_err(|e| fail(format!("读取响应失败，{}", explain(&e))))?;
-            if let Ok(data) = frame.into_data() {
-                let room = BODY_CAP - body.len();
-                if data.len() > room {
-                    body.extend_from_slice(&data[..room]);
-                    truncated = true;
-                    break;
-                }
-                body.extend_from_slice(&data);
-            }
-        }
-        Ok::<Reply, Failure>(Reply { status, content_type, body, truncated, latency_ms })
-    };
-    match tokio::time::timeout(limit, exchange).await {
-        Ok(result) => result,
-        Err(_) => Err(fail(format!("{} 秒超时", limit.as_secs()))),
+    let got = ledger::send(client, request, limit, BODY_CAP, log).await;
+    if let Some(message) = got.error {
+        return Err(Failure { connect: got.unreachable, message });
     }
+    let content_type = got.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    Ok(Reply { status: got.status, content_type, body: got.body, truncated: !got.whole, latency_ms: got.head_ms })
 }
 
 /// 密钥已经在 `discover` 开头查过，都能放进请求头。
@@ -237,7 +219,8 @@ pub(crate) fn auth_headers(protocol: Protocol, key: &str) -> HeaderMap {
     parsed.collect()
 }
 
-fn normalize(input: &str) -> Result<(String, String), String> {
+/// 整理好的地址和它的主机名。
+pub(crate) fn normalize(input: &str) -> Result<(String, String), String> {
     let trimmed = input.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("地址不能为空".to_owned());
@@ -307,9 +290,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     let urls = [v1, format!("{base}/models"), format!("{base}/v1beta/models")];
     // All at once, so a silent upstream costs one timeout and not three.
     let (v1, bare, v1beta) = tokio::join!(
-        exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT),
-        exchange(client, Method::GET, &urls[1], shared.clone(), Bytes::new(), PROBE_TIMEOUT),
-        exchange(client, Method::GET, &urls[2], google, Bytes::new(), PROBE_TIMEOUT),
+        exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None),
+        exchange(client, Method::GET, &urls[1], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None),
+        exchange(client, Method::GET, &urls[2], google, Bytes::new(), PROBE_TIMEOUT, None),
     );
     let mut out = ModelList {
         models: Vec::new(),
@@ -434,7 +417,7 @@ async fn probe(
         async move {
             let url = endpoint_url(protocol, &prefix, model);
             let body = Bytes::from_static(b"{}");
-            match exchange(client, Method::POST, &url, headers.clone(), body, PROBE_TIMEOUT).await {
+            match exchange(client, Method::POST, &url, headers.clone(), body, PROBE_TIMEOUT, None).await {
                 Ok(reply) => {
                     let verdict = classify(reply.status, &reply.content_type, &reply.body);
                     let note = match verdict {
@@ -476,54 +459,117 @@ async fn probe(
     probed
 }
 
-async fn generate(client: &HttpClient, protocol: Protocol, prefix: &str, model: &str, key: &str) -> Sent {
-    generate_with(client, protocol, prefix, model, &auth_headers(protocol, key)).await
+/// 问完一句话的结果。
+pub(crate) struct Asked {
+    /// 请求记录的编号。
+    pub(crate) id: u64,
+    pub(crate) sent: Sent,
+    pub(crate) status: u16,
+    pub(crate) usage: Usage,
+    reported: bool,
+    pub(crate) ttft_ms: Option<u32>,
+    pub(crate) duration_ms: u32,
 }
 
-async fn generate_with(
+impl Asked {
+    /// 上游计了多少输入 token，含缓存。没有报告用量就是空的。
+    pub(crate) fn input(&self) -> Option<u32> {
+        let u = &self.usage;
+        let all = u.input.saturating_add(u.cache_read).saturating_add(u.cache_write);
+        self.reported.then(|| u32::try_from(all).unwrap_or(u32::MAX))
+    }
+}
+
+/// 往请求里放凭据。
+pub(crate) type Apply<'a> = &'a (dyn Fn(Protocol, &mut HeaderMap) + Sync);
+
+/// 问一句 `text`，至多答 `most` 个 token。会计费，每发一次都记在 `payer` 名下。
+pub(crate) async fn ask(
+    payer: &Payer<'_>,
+    client: &HttpClient,
+    (protocol, prefix, model): (Protocol, &str, &str),
+    (text, most): (&str, u32),
+    apply: Apply<'_>,
+) -> Asked {
+    let messages = json!([{"role": "user", "content": text}]);
+    let body = match protocol {
+        Protocol::Chat | Protocol::Messages => json!({"model": model, "messages": messages, "max_tokens": most}),
+        Protocol::Responses => json!({"model": model, "input": text, "max_output_tokens": most}),
+        Protocol::Gemini => json!({
+            "contents": [{"role": "user", "parts": [{"text": text}]}],
+            "generationConfig": {"maxOutputTokens": most}
+        }),
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if protocol == Protocol::Messages {
+        headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
+    }
+    apply(protocol, &mut headers);
+    let url = endpoint_url(protocol, prefix, Some(model.strip_prefix("models/").unwrap_or(model)));
+    let (url, headers) = (&url, &headers);
+    let post = |body: Value| async move {
+        let bytes = Bytes::from(body.to_string());
+        let mut headers = headers.clone();
+        crate::outgoing::wire_headers(url, Some(bytes.len() as u64), &mut headers);
+        let mut log = payer.open(protocol, &url[prefix.len()..], model, &headers, &bytes);
+        let sent = exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
+        let (id, outcome) = (log.record().req.id, log.record().outcome);
+        let this = log.this();
+        let (usage, state) = usage_of(this, outcome);
+        Asked {
+            id,
+            sent,
+            status: this.status,
+            usage,
+            reported: state != UsageState::Missing,
+            ttft_ms: this.ttft_ms,
+            duration_ms: this.duration_ms,
+        }
+    };
+    let asked = post(body).await;
+    // Some models reject the usual output limit field; retry once in the form they accept.
+    let rejects = |field: &str| {
+        let refused = asked.sent.as_ref().ok().filter(|reply| reply.status == 400);
+        refused.is_some_and(|reply| String::from_utf8_lossy(&reply.body).contains(field))
+    };
+    match protocol {
+        Protocol::Chat if rejects("max_completion_tokens") => {
+            post(json!({"model": model, "messages": messages, "max_completion_tokens": most})).await
+        }
+        Protocol::Responses if rejects("max_output_tokens") => post(json!({"model": model, "input": text})).await,
+        _ => asked,
+    }
+}
+
+async fn generate(
+    payer: &Payer<'_>,
     client: &HttpClient,
     protocol: Protocol,
     prefix: &str,
     model: &str,
-    headers: &HeaderMap,
-) -> Sent {
-    let messages = json!([{"role": "user", "content": "hi"}]);
-    let body = match protocol {
-        Protocol::Chat | Protocol::Messages => {
-            json!({"model": model, "messages": messages, "max_tokens": 16})
-        }
-        Protocol::Responses => json!({"model": model, "input": "hi", "max_output_tokens": 16}),
-        Protocol::Gemini => json!({
-            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
-            "generationConfig": {"maxOutputTokens": 16}
-        }),
-    };
-    let url = endpoint_url(protocol, prefix, Some(model));
-    let post = |body: Value| {
-        let bytes = Bytes::from(body.to_string());
-        exchange(client, Method::POST, &url, headers.clone(), bytes, GENERATE_TIMEOUT)
-    };
-    let reply = post(body).await?;
-    // Some models reject the usual output limit field; retry once in the form they accept.
-    let rejects = |field: &str| reply.status == 400 && String::from_utf8_lossy(&reply.body).contains(field);
-    match protocol {
-        Protocol::Chat if rejects("max_completion_tokens") => {
-            post(json!({"model": model, "messages": messages, "max_completion_tokens": 16})).await
-        }
-        Protocol::Responses if rejects("max_output_tokens") => post(json!({"model": model, "input": "hi"})).await,
-        _ => Ok(reply),
-    }
+    key: &str,
+) -> Asked {
+    let apply = |protocol, headers: &mut HeaderMap| headers.extend(auth_headers(protocol, key));
+    ask(payer, client, (protocol, prefix, model), ("hi", 16), &apply).await
 }
 
 struct Resolved {
     endpoint: Endpoint,
-    reply: Option<Reply>,
+    asked: Option<Asked>,
 }
 
-async fn resolve(client: &HttpClient, protocol: Protocol, probed: &Probed, model: Option<&str>, key: &str) -> Resolved {
-    let done = |status, prefix: &str, reason: String, reply| Resolved {
+async fn resolve(
+    payer: &Payer<'_>,
+    client: &HttpClient,
+    protocol: Protocol,
+    probed: &Probed,
+    model: Option<&str>,
+    key: &str,
+) -> Resolved {
+    let done = |status, prefix: &str, reason: String, asked| Resolved {
         endpoint: Endpoint { protocol, status, prefix: prefix.to_owned(), reason, manual: false },
-        reply,
+        asked,
     };
     if let Some(c) = probed.candidates.iter().find(|c| c.verdict == Verdict::Yes) {
         return done(Availability::Yes, &c.prefix, c.note.clone(), None);
@@ -539,10 +585,11 @@ async fn resolve(client: &HttpClient, protocol: Protocol, probed: &Probed, model
             unknown.get_or_insert((prefix, format!("无可用模型名，未确认（{}）", candidate.note)));
             continue;
         };
-        match generate(client, protocol, prefix, model, key).await {
+        let asked = generate(payer, client, protocol, prefix, model, key).await;
+        match &asked.sent {
             Ok(reply) if reply.ok() => {
                 let reason = format!("试发请求成功（{model}）");
-                return done(Availability::Yes, prefix, reason, Some(reply));
+                return done(Availability::Yes, prefix, reason, Some(asked));
             }
             // 密钥、余额和限流的问题说明不了支不支持这个协议。
             Ok(reply) if (200..500).contains(&reply.status) && !matches!(reply.status, 401..=403 | 408 | 429) => {
@@ -552,7 +599,7 @@ async fn resolve(client: &HttpClient, protocol: Protocol, probed: &Probed, model
                 unknown.get_or_insert((prefix, reply.describe(key)));
             }
             Err(failure) => {
-                unknown.get_or_insert((prefix, failure.message));
+                unknown.get_or_insert((prefix, failure.message.clone()));
             }
         }
     }
@@ -565,20 +612,6 @@ async fn resolve(client: &HttpClient, protocol: Protocol, probed: &Probed, model
     match probed.candidates.first() {
         Some(c) => done(Availability::No, &c.prefix, c.note.clone(), None),
         None => done(Availability::No, "", "没有可探测的地址".to_owned(), None),
-    }
-}
-
-fn input_tokens(protocol: Protocol, body: &Value) -> Option<u64> {
-    let at = |pointer: &str| body.pointer(pointer).and_then(Value::as_u64);
-    match protocol {
-        Protocol::Chat => at("/usage/prompt_tokens"),
-        Protocol::Responses => at("/usage/input_tokens"),
-        Protocol::Messages => at("/usage/input_tokens").map(|input| {
-            input
-                .saturating_add(at("/usage/cache_creation_input_tokens").unwrap_or(0))
-                .saturating_add(at("/usage/cache_read_input_tokens").unwrap_or(0))
-        }),
-        Protocol::Gemini => at("/usageMetadata/promptTokenCount"),
     }
 }
 
@@ -616,7 +649,8 @@ fn vendor(host: &str, models: &[String]) -> &'static str {
 pub(crate) async fn check_key(
     client: &HttpClient,
     channel: &Channel,
-    apply: impl Fn(Protocol, &mut HeaderMap),
+    payer: &Payer<'_>,
+    apply: Apply<'_>,
 ) -> Result<String, String> {
     let own = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No && !e.prefix.is_empty());
     let own = own.map(|e| (e.protocol, e.prefix.trim_end_matches('/')));
@@ -635,7 +669,7 @@ pub(crate) async fn check_key(
         headers
     };
     let url = format!("{prefix}/models");
-    let list = |keyed| exchange(client, Method::GET, &url, headers(keyed), Bytes::new(), PROBE_TIMEOUT);
+    let list = |keyed| exchange(client, Method::GET, &url, headers(keyed), Bytes::new(), PROBE_TIMEOUT, None);
     // 有些上游不带密钥也给模型列表，所以再不带密钥问一次，两次不一样才算数。
     let (with, without) = tokio::join!(list(true), list(false));
     let with = with.map_err(|failure| failure.message)?;
@@ -648,7 +682,8 @@ pub(crate) async fn check_key(
     let models = &channel.discovery.models;
     let aliased = || channel.aliases.values().find(|to| !to.is_empty()).map(String::as_str);
     let model = pick_model(protocol, models).or_else(aliased).ok_or("这个渠道没有模型可以试，请先检测")?;
-    let reply = generate_with(client, protocol, prefix, model, &headers(true)).await.map_err(|f| f.message)?;
+    let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), apply).await;
+    let reply = asked.sent.map_err(|f| f.message)?;
     if reply.ok() {
         Ok(format!("密钥可用。试发一次 {model} 成功，用时 {} 毫秒", reply.latency_ms))
     } else {
@@ -656,7 +691,12 @@ pub(crate) async fn check_key(
     }
 }
 
-pub async fn discover(client: &HttpClient, base_url: &str, key: &str) -> Result<Discovery, String> {
+pub(crate) async fn discover(
+    payer: &Payer<'_>,
+    client: &HttpClient,
+    base_url: &str,
+    key: &str,
+) -> Result<Discovery, String> {
     let (base, host) = normalize(base_url)?;
     let key = key.trim();
     if key.is_empty() {
@@ -684,10 +724,10 @@ pub async fn discover(client: &HttpClient, base_url: &str, key: &str) -> Result<
     }
 
     let (r_chat, r_responses, r_messages, r_gemini) = tokio::join!(
-        resolve(client, Protocol::Chat, &p_chat, chat, key),
-        resolve(client, Protocol::Responses, &p_responses, responses, key),
-        resolve(client, Protocol::Messages, &p_messages, messages, key),
-        resolve(client, Protocol::Gemini, &p_gemini, gemini, key),
+        resolve(payer, client, Protocol::Chat, &p_chat, chat, key),
+        resolve(payer, client, Protocol::Responses, &p_responses, responses, key),
+        resolve(payer, client, Protocol::Messages, &p_messages, messages, key),
+        resolve(payer, client, Protocol::Gemini, &p_gemini, gemini, key),
     );
     let mut resolved = [r_chat, r_responses, r_messages, r_gemini];
 
@@ -701,21 +741,15 @@ pub async fn discover(client: &HttpClient, base_url: &str, key: &str) -> Result<
     let mut latency_ms = None;
     if let Some(first) = resolved.iter_mut().find(|r| r.endpoint.status == Availability::Yes) {
         let protocol = first.endpoint.protocol;
-        let sent = match first.reply.take() {
-            Some(reply) => Some(Ok(reply)),
-            None => match pick_model(protocol, models) {
-                Some(model) => Some(generate(client, protocol, &first.endpoint.prefix, model, key).await),
-                None => None,
-            },
+        let asked = match (first.asked.take(), pick_model(protocol, models)) {
+            (None, Some(model)) => Some(generate(payer, client, protocol, &first.endpoint.prefix, model, key).await),
+            (asked, _) => asked,
         };
-        match sent {
+        let input = asked.as_ref().and_then(Asked::input);
+        match asked.map(|asked| asked.sent) {
             Some(Ok(reply)) if reply.ok() => {
                 latency_ms = Some(reply.latency_ms);
-                hidden_tokens = reply
-                    .json()
-                    .and_then(|body| input_tokens(protocol, &body))
-                    .filter(|&n| n > HIDDEN_TOKEN_THRESHOLD)
-                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+                hidden_tokens = input.filter(|&n| n > HIDDEN_TOKEN_THRESHOLD);
             }
             Some(Ok(reply)) => {
                 let why = reply.describe(key);

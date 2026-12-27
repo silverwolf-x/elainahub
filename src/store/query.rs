@@ -15,9 +15,10 @@ use crate::types::{
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
-const LIST: &str = "SELECT r.id, r.protocol, l.name, r.model, r.reported, r.mismatch, r.status, r.attempts, r.stream,
+const LIST: &str = "SELECT r.id, r.protocol, coalesce(l.name, r.host), r.model, r.reported, r.mismatch, r.status, r.attempts, r.stream,
     r.outcome, r.gw_us, r.ttft_ms, r.duration_ms, r.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
-    r.in_cache_write_1h, r.out_tokens, r.out_reasoning, r.plugin, r.replay_of
+    r.in_cache_write_1h, r.out_tokens, r.out_reasoning, r.plugin, r.replay_of,
+    coalesce(r.origin, iif(r.plugin IS NULL, 'client', 'plugin'))
     FROM request r LEFT JOIN label l ON l.kind = 0 AND l.id = r.channel_id";
 
 /// 装不下的数字当作 0，只会来自被别的程序改过的库。
@@ -135,6 +136,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         duration_ms: small(row, 12),
         error: row.text(13),
         usage: usage(row, 14),
+        origin: row.text(22),
         plugin: row.text(20),
         replay_of: (!row.is_null(21)).then(|| small(row, 21)),
     }
@@ -184,7 +186,7 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let Some(view) = views.pop() else { return Ok(None) };
     let mut all: HashMap<u8, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
-        "SELECT a.seq, c.name, k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
+        "SELECT a.seq, coalesce(c.name, (SELECT host FROM request WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol FROM attempt a
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
