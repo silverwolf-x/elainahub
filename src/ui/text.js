@@ -647,6 +647,7 @@ const EN = {
   '密钥一行一把，或粘登录文件的内容': 'One key per line, or the content of a login file',
   '选文件': 'Choose files',
   '没有自动回来？': 'Did not come back?',
+  '这个渠道还没有密钥或账号。': 'This channel has no key or account yet.',
 };
 
 let lang = 'zh';
@@ -710,7 +711,6 @@ const RELAYED = {
   '模型 {0} 已停用': 'Model {0} is turned off',
   '没有渠道提供模型 {0}；渠道{1}排队等检测': 'No channel offers model {0}; channel {1} is waiting to be checked',
   '没有渠道提供模型 {0}': 'No channel offers model {0}',
-  '渠道「{0}」还没检测好，请稍后再试': 'Channel "{0}" is not checked yet; try again shortly',
   '上游 {0} 秒没有响应': 'No response from the upstream for {0} s',
   '上游连接失败：{0}': 'Could not connect to the upstream: {0}',
   '渠道「{0}」的地址不对：上游返回 {1}，要求跳转到{2}。网关不跟随跳转，请检查渠道地址': 'Wrong address for channel "{0}": the upstream returned {1} and redirects to {2}. Redirects are not followed; check the channel address',
@@ -848,7 +848,6 @@ const RELAYED = {
   '试发 {0} 失败：{1}': 'Trial with {0} failed: {1}',
   '密钥无效：上游返回 401': 'Invalid key: the upstream returned 401',
   '读不到模型列表：{0}': 'Cannot read the model list: {0}',
-  '这个地址对模型列表和每一种接口都回了 404，请检查路径，例如要不要带 /v1': 'This address returns 404 for the model list and every API; check the path, for example whether it needs /v1',
   '{0}；试发请求失败：{1}': '{0}; trial request failed: {1}',
   '{0}；模型列表不可用：{1}': '{0}; model list unavailable: {1}',
   '智谱': 'Zhipu',
@@ -914,6 +913,22 @@ const RELAYED = {
   '渠道没有可用的端点': 'The channel has no usable endpoint',
   '缺少模型名': 'Model name missing',
   '这个渠道没有启用的 API 密钥账号': 'This channel has no enabled API key account',
+  '没有渠道提供模型 {0}；{1}': 'No channel offers model {0}; {1}',
+  '渠道「{0}」正在检测，请稍后再试': 'Channel "{0}" is being checked; try again shortly',
+  '渠道「{0}」检测失败：{1}': 'Checking channel "{0}" failed: {1}',
+  '渠道{0}排队等检测，请稍后再试': 'Channel {0} is waiting to be checked; try again shortly',
+  '{0}。请在插件页启用 {1}': '{0}. Enable {1} on the Plugins page',
+  '这个地址没有能用的接口，模型列表{0}，各接口回了 {1}。请检查路径，例如要不要带 /v1': 'No usable API at this address: the model list {0}, the APIs returned {1}. Check the path, for example whether it needs /v1',
+  '是空的': 'is empty',
+  '回了 {0}': 'returned {0}',
+  '{0} 的网页': '{0} (a web page)',
+  '地址里有不能用的字符': 'The address has invalid characters',
+  '地址不能带查询参数或 #': 'The address cannot carry a query or #',
+  '地址的写法不对，应该像 https://api.example.com': 'Malformed address; it should look like https://api.example.com',
+  '地址里不能带用户名或密码': 'The address cannot carry a user name or password',
+  '地址无效：只支持 http 和 https': 'Invalid address: only http and https',
+  '响应超过 4 MiB': 'Response larger than 4 MiB',
+  '不是模型列表': 'not a model list',
 };
 // 固定字多的先试，免得短句把长句吃掉。
 const RELAYED_SHAPES = Object.keys(RELAYED).filter(key => /\{[0-9#]\}/.test(key))

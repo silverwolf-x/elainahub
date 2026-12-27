@@ -47,10 +47,36 @@ fn page() -> String {
     let read = |name: &str| {
         fs::read_to_string(Path::new("src/ui").join(name)).unwrap_or_else(|e| panic!("读 src/ui/{name} 失败：{e}"))
     };
+    check_names(&read);
     read("index.html")
         .lines()
         .map(|line| line.strip_prefix("@include ").map_or_else(|| format!("{line}\n"), read))
         .collect()
+}
+
+/// 拼成一页后，重名的顶层定义会让整页空白，`node --check` 逐个文件查不出来；译文表里重复的键会悄悄盖掉前一条。
+fn check_names(read: &impl Fn(&str) -> String) {
+    let mut defined = std::collections::HashMap::new();
+    for file in names("src/ui").into_iter().filter(|f| f.ends_with(".js")) {
+        let mut table = String::new();
+        for line in read(&file).lines() {
+            let code = line.strip_prefix("async ").unwrap_or(line);
+            let name = ["function ", "const ", "let ", "class "].iter().find_map(|k| code.strip_prefix(k)).map(|rest| {
+                rest.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$')).collect::<String>()
+            });
+            if let Some(name) = name.filter(|n| !n.is_empty()) {
+                table.clone_from(&name);
+                if let Some(first) = defined.insert(name.clone(), file.clone()) {
+                    panic!("src/ui 里 {name} 定义了两次：{first} 和 {file}");
+                }
+            } else if file == "text.js" {
+                if let Some((key, _)) = line.strip_prefix("  '").and_then(|rest| rest.split_once("':")) {
+                    let entry = format!("{table} '{key}'");
+                    assert!(defined.insert(entry, file.clone()).is_none(), "src/ui/text.js 的 {table} 里键重复：{key}");
+                }
+            }
+        }
+    }
 }
 
 /// 渠道预设：名字和 TOML 原文。

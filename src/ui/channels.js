@@ -108,6 +108,7 @@ function modelsSection(channel) {
     trouble('rediscover' + channel.id), checkLine(channel),
     all.length > 12 && h('input', { type: 'search', placeholder: t('找模型'), 'aria-label': t('找模型'), value: typed('find', 'm' + channel.id) || '', oninput: event => type('find', 'm' + channel.id, event.target.value) }),
     all.length ? h('div.chips', paged('models' + channel.id, list, model => h('button.chip', { key: model, disabled: only || busy(key(model)), title: only ? t('订阅账号请在账号上点测试') : t('测试 {0}', model), onclick: () => tryModel(key(model), channel, model) }, busy(key(model)) ? t('{0}…', model) : model)))
+      : !channel.accounts.length ? h('div.row', h('p.dim.grow', t('这个渠道还没有密钥或账号。')), h('button', { onclick: () => addAccount(channel) }, t('添加账号')))
       : !channel.check && h('p.dim', t('没有读到模型列表。可以在「高级」里手写。')),
     head('models' + channel.id, list).filter(model => tried.has(key(model)) || ops.get(key(model))?.error).map(model => h('div.tight', { key: model }, h('b.wrap', model), triedLine(key(model)))));
 }
