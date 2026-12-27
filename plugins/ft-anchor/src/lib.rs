@@ -154,7 +154,8 @@ impl Run {
     }
 
     fn save(&self, out: &Out) {
-        let count = |n: usize| Value::from(n as u64);
+        // 开始时写的那一行还没有数。程序中途关掉的话，留下的是空，不是 0。
+        let count = |n: u64| Value::from((self.state != "running").then_some(n));
         let base = self.baseline;
         out.row(
             "",
@@ -167,16 +168,16 @@ impl Run {
                 if self.pin { "pin" } else { "check" }.into(),
                 VERSION.into(),
                 self.state.into(),
-                count(self.sent),
-                count(self.score.answered),
-                count(self.score.right),
-                count(self.failed),
-                self.input.into(),
-                self.output.into(),
+                count(self.sent as u64),
+                count(self.score.answered as u64),
+                count(self.score.right as u64),
+                count(self.failed as u64),
+                count(self.input),
+                count(self.output),
                 base.map(|b| b.score.right as u64).into(),
                 base.map(|b| b.score.answered as u64).into(),
                 base.map(|b| b.time_ms).into(),
-                base.map(|b| gap(b.score, self.score)).into(),
+                base.filter(|_| self.state == "done").map(|b| gap(b.score, self.score)).into(),
                 self.error.as_str().into(),
             ],
         );

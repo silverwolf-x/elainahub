@@ -59,23 +59,23 @@ sql = """
 SELECT time_ms AS time, model,
   CASE WHEN state <> 'done' THEN state WHEN kind = 'pin' THEN iif(version = 1, 'pinned', 'old')
     WHEN base_share - share >= gap / 100 THEN 'lower' WHEN share - base_share >= gap / 100 THEN 'higher' ELSE 'same' END AS verdict,
-  share, base_share, round((share - base_share) * 100, 1) AS points, round(gap, 1) AS gap, answered, right_n, failed, sent,
+  share, base_share, iif(gap IS NULL, NULL, round((share - base_share) * 100, 1)) AS points, round(gap, 1) AS gap, answered, right_n, failed, sent,
   tokens_in, tokens_out, nullif(error, '') AS error
 FROM (SELECT *, right_n * 1.0 / nullif(answered, 0) AS share, base_right * 1.0 / nullif(base_answered, 0) AS base_share FROM ft_anchor) WHERE account_id = ?1 ORDER BY time_ms DESC LIMIT 20"""
 columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "verdict", kind = "tag", label = { zh = "结果", en = "Result" }, values = { pinned = { zh = "基线", en = "Baseline" }, old = { zh = "旧题型的基线，已作废", en = "Baseline of older questions, no longer valid" }, lower = { zh = "比基线低", en = "Below the baseline" }, higher = { zh = "比基线高", en = "Above the baseline" }, same = { zh = "没看出变化（更小的变化看不出来）", en = "No visible change (smaller ones go unseen)" }, running = { zh = "正在进行", en = "Running" }, void = { zh = "失败太多，作废，不下结论", en = "Too many failures, void" }, stopped = { zh = "你中止了，不下结论", en = "Stopped by you, no verdict" }, interrupted = { zh = "程序关过，中断了。可能已花掉一部分", en = "Interrupted by a restart, some of it may be spent" } } },
-    { key = "share", kind = "percent", label = { zh = "正确率", en = "Accuracy" } },
+    { key = "share", kind = "percent", label = { zh = "正确率", en = "Accuracy" }, empty = { zh = "", en = "" } },
     { key = "base_share", kind = "percent", label = { zh = "基线正确率", en = "Baseline accuracy" }, empty = { zh = "", en = "" } },
     { key = "points", kind = "number", label = { zh = "比基线高几个百分点", en = "Points above the baseline" }, empty = { zh = "", en = "" } },
     { key = "gap", kind = "number", label = { zh = "看不出小于这么多点的变化", en = "Changes under this many points go unseen" }, empty = { zh = "", en = "" } },
-    { key = "answered", kind = "number", label = { zh = "有回答的题", en = "Answered" } },
-    { key = "right_n", kind = "number", label = { zh = "答对", en = "Correct" } },
-    { key = "failed", kind = "number", label = { zh = "失败的请求", en = "Failed requests" } },
-    { key = "sent", kind = "number", label = { zh = "发出的请求", en = "Requests sent" } },
-    { key = "tokens_in", kind = "number", label = { zh = "输入 token", en = "Input tokens" } },
-    { key = "tokens_out", kind = "number", label = { zh = "输出 token", en = "Output tokens" } },
+    { key = "answered", kind = "number", label = { zh = "有回答的题", en = "Answered" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "right_n", kind = "number", label = { zh = "答对", en = "Correct" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "failed", kind = "number", label = { zh = "失败的请求", en = "Failed requests" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "sent", kind = "number", label = { zh = "发出的请求", en = "Requests sent" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "tokens_in", kind = "number", label = { zh = "输入 token", en = "Input tokens" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "tokens_out", kind = "number", label = { zh = "输出 token", en = "Output tokens" }, empty = { zh = "没有记录", en = "Not recorded" } },
     { key = "error", kind = "text", label = { zh = "最后一次失败", en = "Last failure" }, empty = { zh = "", en = "" } },
 ]
 
@@ -88,7 +88,7 @@ SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS chan
   time_ms AS time, model,
   CASE WHEN state <> 'done' THEN state WHEN kind = 'pin' THEN iif(version = 1, 'pinned', 'old')
     WHEN base_share - share >= gap / 100 THEN 'lower' WHEN share - base_share >= gap / 100 THEN 'higher' ELSE 'same' END AS verdict,
-  share, base_share, round((share - base_share) * 100, 1) AS points, round(gap, 1) AS gap, answered, right_n, failed, sent,
+  share, base_share, iif(gap IS NULL, NULL, round((share - base_share) * 100, 1)) AS points, round(gap, 1) AS gap, answered, right_n, failed, sent,
   tokens_in, tokens_out, nullif(error, '') AS error
 FROM (SELECT *, right_n * 1.0 / nullif(answered, 0) AS share, base_right * 1.0 / nullif(base_answered, 0) AS base_share FROM ft_anchor) ORDER BY time_ms DESC LIMIT 200"""
 columns = [
@@ -97,16 +97,16 @@ columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "verdict", kind = "tag", label = { zh = "结果", en = "Result" }, values = { pinned = { zh = "基线", en = "Baseline" }, old = { zh = "旧题型的基线，已作废", en = "Baseline of older questions, no longer valid" }, lower = { zh = "比基线低", en = "Below the baseline" }, higher = { zh = "比基线高", en = "Above the baseline" }, same = { zh = "没看出变化（更小的变化看不出来）", en = "No visible change (smaller ones go unseen)" }, running = { zh = "正在进行", en = "Running" }, void = { zh = "失败太多，作废，不下结论", en = "Too many failures, void" }, stopped = { zh = "你中止了，不下结论", en = "Stopped by you, no verdict" }, interrupted = { zh = "程序关过，中断了。可能已花掉一部分", en = "Interrupted by a restart, some of it may be spent" } } },
-    { key = "share", kind = "percent", label = { zh = "正确率", en = "Accuracy" } },
+    { key = "share", kind = "percent", label = { zh = "正确率", en = "Accuracy" }, empty = { zh = "", en = "" } },
     { key = "base_share", kind = "percent", label = { zh = "基线正确率", en = "Baseline accuracy" }, empty = { zh = "", en = "" } },
     { key = "points", kind = "number", label = { zh = "比基线高几个百分点", en = "Points above the baseline" }, empty = { zh = "", en = "" } },
     { key = "gap", kind = "number", label = { zh = "看不出小于这么多点的变化", en = "Changes under this many points go unseen" }, empty = { zh = "", en = "" } },
-    { key = "answered", kind = "number", label = { zh = "有回答的题", en = "Answered" } },
-    { key = "right_n", kind = "number", label = { zh = "答对", en = "Correct" } },
-    { key = "failed", kind = "number", label = { zh = "失败的请求", en = "Failed requests" } },
-    { key = "sent", kind = "number", label = { zh = "发出的请求", en = "Requests sent" } },
-    { key = "tokens_in", kind = "number", label = { zh = "输入 token", en = "Input tokens" } },
-    { key = "tokens_out", kind = "number", label = { zh = "输出 token", en = "Output tokens" } },
+    { key = "answered", kind = "number", label = { zh = "有回答的题", en = "Answered" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "right_n", kind = "number", label = { zh = "答对", en = "Correct" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "failed", kind = "number", label = { zh = "失败的请求", en = "Failed requests" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "sent", kind = "number", label = { zh = "发出的请求", en = "Requests sent" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "tokens_in", kind = "number", label = { zh = "输入 token", en = "Input tokens" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "tokens_out", kind = "number", label = { zh = "输出 token", en = "Output tokens" }, empty = { zh = "没有记录", en = "Not recorded" } },
     { key = "error", kind = "text", label = { zh = "最后一次失败", en = "Last failure" }, empty = { zh = "", en = "" } },
 ]
 
