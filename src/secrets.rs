@@ -139,18 +139,43 @@ impl Secrets {
     }
 }
 
+/// KMP：找出全部命中，包括自己和自己重叠的。
+fn each_match(text: &[u8], word: &[u8], mut hit: impl FnMut(Range<usize>)) {
+    if word.is_empty() || word.len() > text.len() {
+        return;
+    }
+    // `back[i]`：word 的前 i + 1 个字节里，最长的既是前缀又是后缀的长度。
+    let mut back = vec![0; word.len()];
+    let mut len = 0;
+    for i in 1..word.len() {
+        while len > 0 && word[i] != word[len] {
+            len = back[len - 1];
+        }
+        len += usize::from(word[i] == word[len]);
+        back[i] = len;
+    }
+    let mut len = 0;
+    for (at, byte) in text.iter().enumerate() {
+        while len > 0 && *byte != word[len] {
+            len = back[len - 1];
+        }
+        len += usize::from(*byte == word[len]);
+        if len == word.len() {
+            hit(at + 1 - len..at + 1);
+            len = back[len - 1];
+        }
+    }
+}
+
 /// 先在原文上找出全部命中，合并重叠的，再一次换掉。逐个替换会漏：短的先换掉，长的就只剩半截认不出来。
-/// 时间 O(文字长 × 密钥数)。
+/// 时间 O(密钥数 × 文字长 + 命中数 log 命中数)，内容再重复也一样。
 fn mask<'a>(text: String, known: impl Iterator<Item = &'a String>) -> String {
     let mut hits: Vec<Range<usize>> = Vec::new();
-    for value in known.filter(|v| !v.is_empty()) {
-        let mut from = 0;
-        while let Some(at) = text.get(from..).and_then(|rest| rest.find(value.as_str())) {
-            let start = from + at;
-            hits.push(start..start + value.len());
-            // 只前进一个字符，自己和自己重叠的也要找到。
-            from = text.ceil_char_boundary(start + 1);
-        }
+    for value in known {
+        each_match(text.as_bytes(), value.as_bytes(), |hit| match hits.last_mut() {
+            Some(last) if last.end >= hit.start && last.start <= hit.start => last.end = last.end.max(hit.end),
+            _ => hits.push(hit),
+        });
     }
     if hits.is_empty() {
         return text;
