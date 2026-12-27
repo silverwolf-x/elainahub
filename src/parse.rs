@@ -487,7 +487,8 @@ fn body(chunks: &[Bytes], known: &Known<'_>, max: usize) -> String {
         raw.extend_from_slice(&chunk[..chunk.len().min(max - raw.len())]);
     }
     let masked = redact::text(String::from_utf8_lossy(&raw).into_owned(), known, usize::MAX);
-    if total < max { masked } else { redact::text(masked.clone(), known, masked.len().saturating_sub(TORN)) }
+    let keep = if total < max { max } else { masked.len().saturating_sub(TORN) };
+    redact::cut(masked, keep)
 }
 
 /// 时间 O(事件字节 + 正文字节 + 头字节 × 密钥数)。

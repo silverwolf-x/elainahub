@@ -1,0 +1,324 @@
+//! 过期清理和磁盘预算。写线程空闲时一次做一小步，有新记录就先写记录。从不执行 VACUUM。
+use std::collections::HashSet;
+use std::fs;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant, SystemTime};
+
+use super::query::each_pair;
+use super::writer::{Writer, header_key, id_at};
+use super::{DAY_MS, lock};
+use crate::now_ms;
+use crate::sqlite::{Db, DbError, Value};
+
+/// `meta` 表里的键，累计删掉的正文、头、明细行数。
+pub(super) const TRIMMED: [&str; 3] = ["trimmed_bodies", "trimmed_headers", "trimmed_details"];
+const EVERY: Duration = Duration::from_secs(3600);
+const FIRST: Duration = Duration::from_secs(60);
+/// 超出总上限时，两次清理至少隔这么久。
+const HURRY: Duration = Duration::from_secs(60);
+const CHUNK: i64 = 1000;
+/// 正文大，一次少删些。
+const BODY_CHUNK: i64 = 50;
+/// 空闲页不到这么多就留着复用，免得反复收缩又长大。
+const SPARE_PAGES: i64 = 1024;
+const VACUUM_PAGES: i64 = 256;
+/// 时间往前跳超过它就先停下，过一天仍是这个时间才信。
+const JUMP_MS: i64 = 7 * DAY_MS;
+/// v0.1 的 `.elog` 日志留这么久。
+const OLD_LOG_DAYS: u64 = 30;
+/// 头字典不超过它就不值得回收。
+const MIN_PAIRS: i64 = 1024;
+/// 正文插件的表。它的行最先删。
+const BODIES: &str = "\"ft_bodies\"";
+
+#[derive(Clone, Copy)]
+enum Step {
+    Start,
+    Headers,
+    Details,
+    Findings,
+    Plugins,
+    Trim,
+    Pairs,
+    Vacuum,
+    Finish,
+}
+
+pub(super) struct Cleaner {
+    next: Instant,
+    last: Option<Instant>,
+    step: Option<Step>,
+    forced: bool,
+    trimming: bool,
+    trimmed: bool,
+}
+
+impl Cleaner {
+    pub(super) fn new() -> Cleaner {
+        let next = Instant::now() + FIRST;
+        Cleaner { next, last: None, step: None, forced: false, trimming: false, trimmed: false }
+    }
+
+    pub(super) fn is_due(&self, now: Instant) -> bool {
+        self.step.is_some() || now >= self.next
+    }
+
+    pub(super) fn next(&self) -> Instant {
+        self.next
+    }
+
+    pub(super) fn force(&mut self) {
+        self.step = Some(Step::Start);
+        self.forced = true;
+    }
+
+    /// 超出总上限，不等到整点。
+    pub(super) fn hurry(&mut self) {
+        let now = Instant::now();
+        if self.last.is_none_or(|last| now >= last + HURRY) {
+            self.next = self.next.min(now);
+        }
+    }
+
+    fn done(&mut self) {
+        let now = Instant::now();
+        *self = Cleaner { next: now + EVERY, last: Some(now), ..Cleaner::new() };
+    }
+}
+
+fn meta(db: &Db, key: &str) -> Result<Option<i64>, DbError> {
+    let rows = db.rows("SELECT value FROM meta WHERE key = ?1", &[Value::Text(key)], |r| r.int(0))?;
+    Ok(rows.first().copied())
+}
+
+fn set_meta(db: &Db, key: &str, value: Option<i64>) -> Result<(), DbError> {
+    match value {
+        Some(v) => db.run("INSERT OR REPLACE INTO meta VALUES (?1, ?2)", &[Value::Text(key), Value::Int(v)]),
+        None => db.run("DELETE FROM meta WHERE key = ?1", &[Value::Text(key)]),
+    }
+}
+
+/// 时间可信时返回 `None`，否则返回暂停清理的原因。
+fn check_clock(db: &Db, now: i64, forced: bool) -> Result<Option<String>, DbError> {
+    let last = meta(db, "last_seen_ms")?.unwrap_or(now);
+    let jump = meta(db, "jump_ms")?.filter(|at| *at <= now);
+    if forced || now - last <= JUMP_MS || jump.is_some_and(|at| now - at >= DAY_MS) {
+        set_meta(db, "last_seen_ms", Some(now))?;
+        set_meta(db, "jump_ms", None)?;
+        return Ok(None);
+    }
+    if jump.is_none() {
+        set_meta(db, "jump_ms", Some(now))?;
+    }
+    let days = (now - last) / DAY_MS;
+    Ok(Some(format!("系统时间比上次记录往前跳了 {days} 天，自动清理先暂停一天。时间没错的话可以点「立即清理」")))
+}
+
+/// 插件表里带 `time_ms` 列的那些，名字已加引号。
+fn plugin_tables(db: &Db) -> Result<Vec<String>, DbError> {
+    let sql = r"SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c
+        WHERE m.type = 'table' AND m.name LIKE 'ft\_%' ESCAPE '\' AND c.name = 'time_ms'";
+    db.rows(sql, &[], |r| format!("\"{}\"", r.text(0).replace('"', "\"\"")))
+}
+
+fn delete_headers(db: &Db, before: i64) -> Result<i64, DbError> {
+    db.run(
+        "DELETE FROM headers WHERE key IN (SELECT key FROM headers WHERE key < ?1 ORDER BY key LIMIT ?2)",
+        &[Value::Int(before), Value::Int(CHUNK)],
+    )?;
+    Ok(db.changes().into())
+}
+
+/// 删掉编号小于 `before` 的最旧一批明细。返回这批里最大的编号和行数。
+fn delete_details(db: &Db, before: i64) -> Result<Option<(i64, i64)>, DbError> {
+    let last = db.int(
+        "SELECT max(id) FROM (SELECT id FROM request WHERE id < ?1 ORDER BY id LIMIT ?2)",
+        &[Value::Int(before), Value::Int(CHUNK)],
+    )?;
+    if last == 0 {
+        return Ok(None);
+    }
+    db.transaction(|tx| {
+        tx.run("DELETE FROM headers WHERE key < ?1", &[Value::Int(header_key(last + 1, 0))])?;
+        tx.run("DELETE FROM attempt WHERE request_id <= ?1", &[Value::Int(last)])?;
+        tx.run("DELETE FROM request WHERE id <= ?1", &[Value::Int(last)])?;
+        Ok(Some((last, tx.changes().into())))
+    })
+}
+
+/// 删掉不再有行引用的字典项。O(头的总字节 + 字典项数)。
+fn drop_unused_pairs(db: &Db) -> Result<(), DbError> {
+    let mut used = HashSet::new();
+    let mut rows = db.prepare("SELECT req, res, stream FROM headers")?;
+    while rows.step()? {
+        for at in 0..3 {
+            if let Value::Blob(blob) = rows.column(at) {
+                each_pair(blob, |id, _, _| {
+                    used.insert(id);
+                });
+            }
+        }
+    }
+    drop(rows);
+    let all = db.rows("SELECT id FROM header_pair", &[], |r| r.int(0))?;
+    db.transaction(|tx| {
+        let mut delete = tx.prepare("DELETE FROM header_pair WHERE id = ?1")?;
+        all.iter().filter(|id| !used.contains(id)).try_for_each(|id| delete.run(&[Value::Int(*id)]))
+    })
+}
+
+impl Writer {
+    /// 一小步至多删一千个请求的行，或收回一兆空间。
+    pub(super) fn clean_step(&mut self, db: &Db) -> Result<(), DbError> {
+        self.shared.cleaning.store(true, Relaxed);
+        let step = self.cleaner.step.unwrap_or(Step::Start);
+        let next = self.run_step(db, step);
+        self.cleaner.step = next.as_ref().ok().copied().flatten();
+        if self.cleaner.step.is_none() {
+            self.cleaner.done();
+            self.shared.cleaning.store(false, Relaxed);
+        }
+        next.map(|_| ())
+    }
+
+    fn run_step(&mut self, db: &Db, step: Step) -> Result<Option<Step>, DbError> {
+        let now = now_ms();
+        let before = |days: u32| now - i64::from(days.max(1)) * DAY_MS;
+        Ok(Some(match step {
+            Step::Start => {
+                let paused = check_clock(db, now, self.cleaner.forced)?;
+                let go = paused.is_none();
+                lock(&self.shared.status).clean_paused = paused.unwrap_or_default();
+                self.old_logs(go);
+                if go { Step::Headers } else { Step::Trim }
+            }
+            Step::Headers => {
+                let gone = delete_headers(db, header_key(id_at(before(self.headers.keep_days)), 0))?;
+                if gone == CHUNK { Step::Headers } else { Step::Details }
+            }
+            Step::Details => match delete_details(db, id_at(before(self.storage.detail_days)))? {
+                Some(_) => Step::Details,
+                None => Step::Findings,
+            },
+            Step::Findings => {
+                db.run(
+                    "DELETE FROM ft_findings WHERE id IN (SELECT id FROM ft_findings WHERE created_ms < ?1 LIMIT ?2)",
+                    &[Value::Int(before(self.storage.finding_days)), Value::Int(CHUNK)],
+                )?;
+                if i64::from(db.changes()) == CHUNK { Step::Findings } else { Step::Plugins }
+            }
+            Step::Plugins => match self.plugins.as_ref().map_or(Ok(0), |p| p.prune(db, now, CHUNK as usize)) {
+                Ok(0) => Step::Trim,
+                Ok(_) => Step::Plugins,
+                Err(e) => {
+                    self.shared.plugin_errors.fetch_add(1, Relaxed);
+                    self.shared.note(format!("插件表清理失败：{e}"));
+                    Step::Trim
+                }
+            },
+            Step::Trim => {
+                let pages = db.int("PRAGMA page_count", &[])? - db.int("PRAGMA freelist_count", &[])?;
+                let used = u64::try_from(pages * db.int("PRAGMA page_size", &[])?).unwrap_or(0);
+                let limit = self.limit_bytes();
+                // 一旦动手就多删一成，免得每小时都来一次。
+                let goal = if self.cleaner.trimming { limit / 10 * 9 } else { limit };
+                self.cleaner.trimming = used > goal && self.trim(db)?;
+                self.cleaner.trimmed |= self.cleaner.trimming;
+                if self.cleaner.trimming { Step::Trim } else { Step::Pairs }
+            }
+            Step::Pairs => {
+                let last = meta(db, "pairs_ms")?.unwrap_or(0);
+                let many = db.int("SELECT count(*) FROM header_pair", &[])? > MIN_PAIRS;
+                if self.cleaner.forced || (many && (now - last).abs() >= DAY_MS) {
+                    self.forget_cache();
+                    drop_unused_pairs(db)?;
+                    set_meta(db, "pairs_ms", Some(now))?;
+                }
+                Step::Vacuum
+            }
+            Step::Vacuum => {
+                let spare = if self.cleaner.forced || self.cleaner.trimmed { 0 } else { SPARE_PAGES };
+                let free = db.int("PRAGMA freelist_count", &[])?;
+                if free > spare {
+                    db.exec(&format!("PRAGMA incremental_vacuum({VACUUM_PAGES})"))?;
+                }
+                let shrunk = db.int("PRAGMA freelist_count", &[])? < free;
+                if shrunk { Step::Vacuum } else { Step::Finish }
+            }
+            Step::Finish => {
+                set_meta(db, "last_clean_ms", Some(now))?;
+                lock(&self.shared.status).last_clean_ms = now;
+                // 有读者占着时收不完，下次再收。
+                db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
+                self.measure();
+                return Ok(None);
+            }
+        }))
+    }
+
+    /// 超过总上限时删最旧的一批：先正文，再头，最后明细和插件的行。没有东西可删时返回 false。
+    fn trim(&mut self, db: &Db) -> Result<bool, DbError> {
+        let tables = plugin_tables(db)?;
+        let mut gone = [0; 3];
+        if tables.iter().any(|t| t == BODIES) {
+            db.run(
+                &format!(
+                    "DELETE FROM {BODIES} WHERE time_ms <= (SELECT max(time_ms) FROM
+                     (SELECT time_ms FROM {BODIES} ORDER BY time_ms LIMIT ?1))"
+                ),
+                &[Value::Int(BODY_CHUNK)],
+            )?;
+            gone[0] = i64::from(db.changes());
+        }
+        if gone[0] == 0 {
+            gone[1] = delete_headers(db, i64::MAX)?;
+        }
+        if gone == [0; 3]
+            && let Some((last, n)) = delete_details(db, i64::MAX)?
+        {
+            gone[2] = n;
+            for table in tables.iter().filter(|t| *t != BODIES) {
+                db.run(&format!("DELETE FROM {table} WHERE time_ms <= ?1"), &[Value::Int(last >> 10)])?;
+            }
+        }
+        let mut total = lock(&self.shared.status).trimmed;
+        for at in (0..3).filter(|at| gone[*at] > 0) {
+            total[at] += gone[at].unsigned_abs();
+            set_meta(db, TRIMMED[at], i64::try_from(total[at]).ok())?;
+        }
+        lock(&self.shared.status).trimmed = total;
+        Ok(gone != [0; 3])
+    }
+
+    /// v0.1 的日志不迁移。量一下大小，过期的删掉，删空了连目录一起删。
+    pub(super) fn old_logs(&self, delete: bool) {
+        let dir = self.shared.dir.join("log");
+        // 没有这个目录就是没有旧日志。
+        let Ok(entries) = fs::read_dir(&dir) else { return };
+        let (mut files, mut bytes) = (0, 0);
+        for entry in entries {
+            let looked = entry.and_then(|entry| {
+                let meta = entry.metadata()?;
+                let age = SystemTime::now().duration_since(meta.modified()?).unwrap_or_default();
+                let ours = entry.path().extension().is_some_and(|x| x == "elog" || x == "bad");
+                if delete && ours && age > Duration::from_secs(OLD_LOG_DAYS * 86_400) {
+                    return fs::remove_file(entry.path());
+                }
+                files += 1;
+                bytes += meta.len();
+                Ok(())
+            });
+            if let Err(e) = looked {
+                self.shared.write_errors.fetch_add(1, Relaxed);
+                self.shared.note(format!("清理旧日志失败：{e}"));
+            }
+        }
+        self.shared.legacy_bytes.store(bytes, Relaxed);
+        if delete
+            && files == 0
+            && let Err(e) = fs::remove_dir(&dir)
+        {
+            self.shared.note(format!("删不掉空目录 {}：{e}", dir.display()));
+        }
+    }
+}
