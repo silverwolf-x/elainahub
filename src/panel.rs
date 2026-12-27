@@ -91,7 +91,7 @@ fn live(app: &App, degraded: &[u32]) -> Live {
             let (rank, why) = match (&account.status, fullest) {
                 (AccountStatus::Disabled, _) => continue,
                 (AccountStatus::NeedsLogin { .. }, _) => (0, "要重新登录".to_owned()),
-                (AccountStatus::Restricted { reason }, _) => (1, format!("被上游限制：{reason}")),
+                (AccountStatus::Restricted { reason, .. }, _) => (1, format!("被上游限制：{reason}")),
                 _ if degraded.contains(&account.id) => (2, "Codex 降智，先用别的账号".to_owned()),
                 (_, Some(w)) => (3, format!("{} 额度已用 {}%", w.label, w.used_permille / 10)),
                 _ if account.balance.as_ref().is_some_and(|b| b.low) => (4, "余额不足".to_owned()),
