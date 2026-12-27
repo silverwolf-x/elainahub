@@ -53,10 +53,8 @@ function channelItem(channel, tied, under, chosen, grip) {
       channel.accounts.length > 0 && channel.accounts.every(account => !account.enabled) && [badge(t('账号都停用了')),
         h('button', { disabled: busy('enable' + channel.id), onclick: () => run('enable' + channel.id, () => configure(Object.fromEntries(channel.accounts.map(account => [at('upstream', channel.id, 'account', account.id, 'enabled'), true])))) }, t('启用账号'))],
       trouble('enable' + channel.id),
-      // 只有一个账号时总是写余额；多个账号只写不够用和查不到的。
-      // 同一个查不到的原因，一个渠道只写一次。
-      [...new Map(channel.accounts.filter(account => account.balance && (channel.accounts.length === 1 || balanceClass(account.balance)))
-        .map(account => [account.balance.error || account.id, account])).values()]
+      // 只有一个账号时写余额，多个账号只写不够用的。查不到的（含密钥没权限）只在账号卡片里写原因。
+      [...channel.accounts.filter(account => account.balance && !account.balance.error && (account.balance.unlimited || account.balance.left != null) && (channel.accounts.length === 1 || balanceClass(account.balance)))]
         .map(account => h('span.sub.wrap', { key: 'balance' + account.id, class: balanceClass(account.balance) }, t('余额：{0}', balanceText(account.balance)))),
       windows.length > 0 && h('div.grow', quota(windows))));
 }

@@ -84,7 +84,8 @@ impl Cleaner {
 
     /// 花费插件重新运行了，等价表交给它就去补算，不等到整点。
     pub(super) fn soon(&mut self) {
-        self.next = self.next.min(Instant::now() + FIRST);
+        // 马上补一轮欠账：直接从补算那一步开始。正清到一半的从头再走一遍，免得已经过了那一步。
+        self.step = Some(if self.step.is_none() { Step::Unbilled } else { Step::Start });
     }
 
     fn done(&mut self) {

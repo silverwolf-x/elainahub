@@ -330,7 +330,7 @@ unsafe impl Send for Instance {}
 unsafe impl Sync for Instance {}
 
 impl Instance {
-    pub fn create(
+    pub(super) fn create(
         core: &Arc<Core>,
         manifest: Arc<Manifest>,
         vtable: VTable,
@@ -371,7 +371,7 @@ impl Instance {
         &self.manifest.id
     }
 
-    pub fn core(&self) -> &Arc<Core> {
+    pub(super) fn core(&self) -> &Arc<Core> {
         &self.handle.core
     }
 

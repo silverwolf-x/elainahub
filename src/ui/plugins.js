@@ -180,7 +180,7 @@ function pluginDetail(id, slot, subject) {
   const actions = (manifest.action || []).filter(one => !one.slot || one.slot === 'page' || one.slot === 'compare');
   const { settings } = state.plugins.find(one => one.id === id) || plugin;
   const specs = (manifest.setting || []).map(one => ({
-    path: at('feature', plugin.id, one.key), type: one.type, label: said(one.label) || one.key, value: settings?.[one.key], default: one.default, min: one.min, max: one.max, choices: (one.choices || []).map(choice => [choice, { audio: t('音频'), both: t('两种都测') }[choice] || choice]),
+    path: at('feature', plugin.id, one.key), type: one.type, label: said(one.label) || one.key, value: settings?.[one.key], default: one.default, min: one.min, max: one.max, choices: (one.choices || []).map(choice => [choice, { audio: t('音频'), both: t('两种都测'), drop: t('去掉后继续'), refuse: t('换一个渠道'), value: t('存原值'), length: t('只存长度'), auto: t('自动') }[choice] || choice]),
   }));
   const plain = specs.filter(one => one.type !== 'int' && one.type !== 'num');
   const limits = specs.filter(one => one.type === 'int' || one.type === 'num');

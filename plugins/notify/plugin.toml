@@ -21,7 +21,7 @@ label = { zh = "密钥失效、被拒绝或余额不足（401、403、402）", e
 key = "model_changed"
 type = "bool"
 default = false
-label = { zh = "上游回报的模型和请求不同（要先启用 ft-model-check）", en = "Upstream reports another model than requested (needs ft-model-check)" }
+label = { zh = "上游回报的模型和请求不同（要先启用「模型被换提醒」）", en = "Upstream reports another model than requested (needs Swapped model warning)" }
 
 [[action]]
 id = "test"
