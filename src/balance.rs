@@ -126,7 +126,8 @@ pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Bal
     let mut worst = (0, "这个渠道没有认识的余额接口".to_owned());
     for kind in kinds {
         let url = format!("{base}{}", kind.path);
-        let (rank, why) = match exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT).await {
+        let (rank, why) = match exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT).await
+        {
             Err(failure) => (1, format!("网络不通：{}", failure.message)),
             Ok(reply) if matches!(reply.status, 401 | 403) => (3, format!("密钥没有查余额的权限（{}）", reply.status)),
             Ok(reply) if !reply.ok() => continue,
