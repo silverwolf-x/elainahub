@@ -10,6 +10,8 @@ use crate::{App, admin};
 
 /// 每隔多久看一次。
 const WATCH: Duration = Duration::from_secs(2);
+/// 插件目录读不了时，每隔这么多次 `WATCH` 看它好了没有，也就是一分钟。
+const FOLDER: u64 = 30;
 /// 发现改动后等这么久，内容不再变才读，免得读到写了一半的文件。
 const SETTLE: Duration = Duration::from_millis(200);
 
@@ -35,7 +37,7 @@ pub(crate) async fn watch_config(app: Arc<App>) {
 
 type Banners = BTreeMap<String, (String, String)>;
 
-/// 现在该挂出来的问题：日志写不进去、外部插件暂停、插件停用或出错。O(插件数)。
+/// 现在该挂出来的问题：日志写不进去、外部插件暂停、插件停用或出错。只看内存，O(插件数)。
 fn troubles(app: &App) -> Banners {
     let mut all = Banners::new();
     let mut add = |code: String, zh: String, en: String| all.insert(code, (zh, en));
@@ -60,19 +62,14 @@ fn troubles(app: &App) -> Banners {
     if !folder.is_empty() {
         add("plugins".into(), folder.clone(), format!("Plugin folder problem: {folder}"));
     }
-    for plugin in plugins.views().into_iter().filter(|p| p.enabled && (paused.is_empty() || p.stopped != paused)) {
-        let id = plugin.id;
-        if !plugin.stopped.is_empty() {
-            let why = plugin.stopped;
-            add(format!("plugin.{id}"), format!("插件 {id} 没有运行：{why}"), format!("Plugin {id} is off: {why}"));
-        } else if plugin.errors > 0 && plugin.manifest["on_error"] == "fail" {
-            let why = plugin.last_error;
-            add(
-                format!("plugin.{id}"),
-                format!("插件 {id} 出错，有请求因此失败：{why}"),
-                format!("Plugin {id} failed and so did a request: {why}"),
-            );
-        }
+    for (id, off, why) in plugins.troubles() {
+        let (zh, en) = if off {
+            (format!("插件 {id} 没有运行：{why}"), format!("Plugin {id} is off: {why}"))
+        } else {
+            let en = format!("Plugin {id} failed and so did a request: {why}");
+            (format!("插件 {id} 出错，有请求因此失败：{why}"), en)
+        };
+        add(format!("plugin.{id}"), zh, en);
     }
     all
 }
@@ -80,7 +77,13 @@ fn troubles(app: &App) -> Banners {
 /// 有问题时说出来，好了就撤掉。
 pub(crate) async fn watch_health(app: Arc<App>) {
     let mut shown = Banners::new();
-    loop {
+    for tick in 1_u64.. {
+        if tick.is_multiple_of(FOLDER) {
+            let plugins = app.snapshot().plugins.clone();
+            if !plugins.folder_trouble().is_empty() {
+                block_in_place(|| plugins.recheck_folder());
+            }
+        }
         let now = troubles(&app);
         for code in shown.keys().filter(|code| !now.contains_key(*code)) {
             app.notices.clear(code);

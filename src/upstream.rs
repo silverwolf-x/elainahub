@@ -377,6 +377,14 @@ pub fn mask_proxy(text: &str) -> String {
     }
 }
 
+/// 界面交回来的代理地址，账号和密码还遮着时换成 `real` 里的。端口和主机可以改。
+pub fn unmask_proxy(text: &str, real: Option<&str>) -> Result<String, String> {
+    let Some((scheme, host)) = text.split_once("://***@") else { return Ok(text.to_owned()) };
+    let login = real.and_then(|real| real.split_once("://")?.1.rsplit_once('@')).map(|(login, _)| login);
+    let login = login.ok_or("代理的账号和密码是遮住的，请填完整的地址")?;
+    Ok(format!("{scheme}://{login}@{host}"))
+}
+
 fn tcp<R>(mut http: HttpConnector<R>) -> HttpConnector<R> {
     http.set_nodelay(true);
     http.enforce_http(false);

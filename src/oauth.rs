@@ -176,43 +176,6 @@ pub(crate) fn same_account(a: &OAuthTokens, b: &OAuthTokens) -> bool {
     (known && mail) || a.refresh == b.refresh || (!a.origin.is_empty() && a.origin == b.origin)
 }
 
-/// `2026-01-02T03:04:05.678+08:00` 换成 Unix 毫秒。
-pub(crate) fn parse_time(text: &str) -> Option<i64> {
-    let b = text.as_bytes();
-    let number = |from: usize, to: usize| -> Option<i64> {
-        let digits = b.get(from..to)?;
-        digits.iter().try_fold(0, |n, d| d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0')))
-    };
-    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
-    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    let shaped = b[4] == b'-' && b[7] == b'-' && b[13] == b':' && b[16] == b':';
-    if !shaped || !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    let mut at = 19;
-    let mut millis = 0;
-    if b.get(at) == Some(&b'.') {
-        let digits = b[at + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
-        let kept = digits.min(3);
-        millis = number(at + 1, at + 1 + kept)? * 10_i64.pow(3 - kept as u32);
-        at += 1 + digits;
-    }
-    let sign = *b.get(at)?;
-    let offset = match sign {
-        b'Z' | b'z' if b.len() == at + 1 => 0,
-        b'+' | b'-' if b.len() == at + 6 => {
-            let minutes = number(at + 1, at + 3)? * 60 + number(at + 4, at + 6)?;
-            if sign == b'+' { minutes } else { -minutes }
-        }
-        _ => return None,
-    };
-    // 把 3 月当作一年的第一个月，闰日就落在年末。
-    let shifted = if month <= 2 { year - 1 } else { year };
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = 365 * shifted + shifted / 4 - shifted / 100 + shifted / 400 + of_year - 719_468;
-    Some(((days * 24 + hour) * 60 + minute - offset) * 60_000 + second * 1000 + millis)
-}
-
 /// 令牌的载荷。只解码不验签：它来自刚完成的 TLS 连接，或者用户自己给的文件。
 fn claims(token: &str) -> Value {
     let payload = token.split('.').nth(1).unwrap_or_default().trim_end_matches('=');
@@ -445,7 +408,7 @@ fn claude_windows(body: &Value) -> Vec<QuotaWindow> {
         Some(QuotaWindow {
             label,
             used_permille: quota::permille(w.get("utilization")?.as_f64()? / 100.0)?,
-            reset_at_ms: w["resets_at"].as_str().and_then(parse_time).unwrap_or(0),
+            reset_at_ms: w["resets_at"].as_str().and_then(crate::rules::date_ms).unwrap_or(0),
             seen_at_ms: now_ms(),
         })
     };

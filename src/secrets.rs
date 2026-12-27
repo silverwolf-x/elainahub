@@ -17,7 +17,7 @@ use windows::core::PCWSTR;
 use crate::config::{disk, random_hex};
 use crate::notice::Notices;
 use crate::types::{Finding, Secret};
-use crate::{mask, now_ms};
+use crate::{mask, now_ms, redact};
 
 /// 程序自己用的，不属于任何账号或客户端。
 const INTERNAL: &str = "internal.";
@@ -36,7 +36,7 @@ pub struct Secrets {
     seen: RwLock<BTreeSet<String>>,
     /// 写文件期间持有，读的人不用等。
     writing: Mutex<()>,
-    /// 文件读不出来又没能改名留存时，写入会盖掉它，所以一律拒绝。
+    /// 文件或它的备份读不出来、又没能改名留存时，写入会盖掉它，所以一律拒绝。
     blocked: Option<String>,
     fingerprint: hmac::Key,
 }
@@ -132,8 +132,8 @@ impl Secrets {
                     (Slots::new(), true)
                 }
                 Loaded::Unreadable(e) => {
-                    lost(&notices, &e.to_string());
-                    (Slots::new(), true)
+                    blocked = Some(format!("secrets.dat 不见了，备份 secrets.bak 又读不出来：{e}"));
+                    (Slots::new(), false)
                 }
             },
             Loaded::Damaged(why) => {
@@ -154,7 +154,12 @@ impl Secrets {
                         );
                         (slots, true)
                     }
-                    _ => {
+                    // 可能只是暂时被别的程序占着。现在写入会盖掉唯一的一份。
+                    Loaded::Unreadable(e) => {
+                        blocked = Some(format!("secrets.dat 打不开（{why}），备份 secrets.bak 又读不出来：{e}"));
+                        (Slots::new(), false)
+                    }
+                    Loaded::Missing | Loaded::Damaged(_) => {
                         lost(&notices, &why);
                         (Slots::new(), true)
                     }
@@ -251,19 +256,16 @@ impl Secrets {
     }
 
     fn adopt(&self, next: Slots) {
-        next.values().for_each(|secret| self.remember(secret));
+        next.iter().filter(|(name, _)| hides(name)).for_each(|(_, secret)| self.remember(secret));
         *self.slots.write().unwrap_or_else(PoisonError::into_inner) = next;
     }
 
     /// 从这一刻起，这个值不会再出现在日志、横幅和接口里。
     pub(crate) fn remember(&self, secret: &Secret) {
-        values(secret).for_each(|value| self.remember_text(value));
-    }
-
-    /// 同上，值不在 `secrets.dat` 里，比如用户给账号加的请求头。
-    pub(crate) fn remember_text(&self, value: &str) {
-        if !value.is_empty() && !read(&self.seen).contains(value) {
-            self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned());
+        for value in values(secret) {
+            if !value.is_empty() && !read(&self.seen).contains(value) {
+                self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned());
+            }
         }
     }
 
@@ -328,6 +330,12 @@ impl Secrets {
         let tag = hmac::sign(&self.fingerprint, value);
         tag.as_ref().iter().take(8).fold(0, |all, b| all << 8 | u64::from(*b))
     }
+}
+
+/// 账号自己加的头也加密存放，名字是 `header.头名.账号编号`。头名不像凭据的不去遮：`production` 这样的值到处都会撞上。
+fn hides(name: &str) -> bool {
+    let header = name.strip_prefix("header.").and_then(|rest| rest.rsplit_once('.'));
+    header.is_none_or(|(header, _)| redact::is_secret(header))
 }
 
 fn apply(slots: &mut Slots, changes: Vec<(String, Option<Secret>)>) {

@@ -8,7 +8,7 @@ use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use tokio::sync::Notify;
 
-use crate::config::Channel;
+use crate::config::{Channel, is_reference};
 use crate::discover::{self, AuthHeader};
 use crate::secrets::Secrets;
 use crate::types::{
@@ -28,6 +28,8 @@ use cooling::{ANY_OP, Cooling, Key};
 use health::Owner;
 
 const RECENT: usize = 13;
+/// 一个账号最多记这么多个额度窗口。名字是上游起的，不设界它能让列表一直变长。
+const WINDOWS: usize = 8;
 /// 令牌剩不到这么久，请求就等它刷新。
 const MARGIN_MS: i64 = 60_000;
 /// 连续几次 401 就停用。
@@ -108,6 +110,9 @@ impl HeaderSet {
         };
         let extra = config.headers.iter().map(|(name, value)| {
             let wrong = || AuthError::Failed(format!("自定义头 {name} 的写法不对"));
+            if is_reference(value) {
+                return Err(AuthError::Failed(format!("自定义头 {name} 的值取不出来，请重新填写")));
+            }
             let value = HeaderValue::from_str(value).map_err(|_| wrong())?;
             Ok((name.parse::<HeaderName>().map_err(|_| wrong())?, value))
         });
@@ -436,7 +441,13 @@ impl Account {
         for window in seen {
             match state.windows.iter_mut().find(|w| w.label == window.label) {
                 Some(old) => *old = window,
-                None => state.windows.push(window),
+                None => {
+                    let oldest = state.windows.iter().enumerate().min_by_key(|(_, w)| w.reset_at_ms).map(|(at, _)| at);
+                    if let Some(at) = oldest.filter(|_| state.windows.len() >= WINDOWS) {
+                        state.windows.remove(at);
+                    }
+                    state.windows.push(window);
+                }
             }
         }
         self.publish_used(&state, now_ms);
@@ -546,12 +557,13 @@ pub(crate) const MASK: &str = "••••";
 
 /// 遮住后的样子。
 pub(crate) fn masked(value: &str) -> String {
-    format!("{MASK}{}", if value.chars().count() < 12 { String::new() } else { key_tail(value) })
+    format!("{MASK}{}", key_tail(value))
 }
 
-fn key_tail(key: &str) -> String {
-    let skip = key.chars().count().saturating_sub(4);
-    key.chars().skip(skip).collect()
+/// 末 4 位。太短的密钥一位都不给。
+pub(crate) fn key_tail(key: &str) -> String {
+    let count = key.chars().count();
+    if count < 12 { String::new() } else { key.chars().skip(count - 4).collect() }
 }
 
 /// 占着一个并发位的守卫。请求取消时也会归还。

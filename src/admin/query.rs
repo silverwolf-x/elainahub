@@ -100,7 +100,7 @@ pub(super) fn request(app: &App, id: &str) -> Outcome {
     let mut detail = app.store.detail(id)?.map(|detail| json!(detail)).ok_or_else(missing)?;
     let plugins = app.snapshot().plugins.clone();
     let mut views = Vec::new();
-    for plugin in plugins.views().iter().filter(|p| p.enabled && p.stopped.is_empty()) {
+    for plugin in plugins.listed().iter().filter(|p| p.enabled && p.stopped.is_empty()) {
         for (at, view) in plugin.manifest["view"].as_array().into_iter().flatten().enumerate() {
             if view["slot"] != "request" {
                 continue;
@@ -217,7 +217,7 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
         }
         finding.verdict.check().map_err(|why| Failure::bad(format!("第 {} 条的 {why}", at + 1)))?;
     }
-    let plugins = app.snapshot().plugins.views();
+    let plugins = app.snapshot().plugins.listed();
     let config = app.config();
     for finding in &all {
         if !config.channels.iter().any(|c| c.id == finding.channel_id) {

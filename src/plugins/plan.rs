@@ -98,8 +98,7 @@ fn pinned(feature: &FeatureConfig) -> &str {
 }
 
 /// 每个插件一行。运行中的排在前面，撞车时先到先得。
-fn plan(core: &Core, features: &Features, running: &[Arc<Instance>]) -> Vec<Row> {
-    let files = core.scan();
+fn plan(core: &Core, files: &[Arc<dll::File>], features: &Features, running: &[Arc<Instance>]) -> Vec<Row> {
     let (paused, stops) = {
         let state = core.state();
         (state.paused.clone(), state.stops.clone())
@@ -125,7 +124,7 @@ fn plan(core: &Core, features: &Features, running: &[Arc<Instance>]) -> Vec<Row>
             Err(why) => rows.push(broken("（内置）", Source::Builtin(entry), why.clone())),
         }
     }
-    for file in &files {
+    for file in files {
         match &file.manifest {
             Ok(m) => match &mut found.entry(&m.id).or_default().file {
                 Some((first, _)) => {
@@ -242,10 +241,13 @@ impl Plugins {
     /// 设置改在共用的实例上，所以旧请求也会看到新设置。保存失败要退回时，用旧配置再调用一次。
     pub fn rebuild(self: &Arc<Self>, features: &Features) -> Arc<Plugins> {
         let core = self.core.clone();
-        let rows = plan(&core, features, &self.all);
+        let rows = plan(&core, &core.scan(), features, &self.all);
         // 用户关掉它，就不再记着它为什么被停用。
         core.state().stops.retain(|id, _| !rows.iter().any(|r| r.id == *id && !r.wanted));
-        let mut next = Plugins { core: core.clone(), features: features.clone(), ..Plugins::default() };
+        let paused = core.state().paused.clone();
+        let refused = rows.iter().filter(|r| r.wanted && !r.refused.is_empty() && r.refused != paused);
+        let refused = refused.map(|r| (r.id.clone(), r.refused.clone())).collect();
+        let mut next = Plugins { core: core.clone(), features: features.clone(), refused, ..Plugins::default() };
         for row in rows.into_iter().filter(Row::runs) {
             let old = self.all.iter().find(|p| row.is(p) && !p.stopped());
             let id = row.id.clone();
@@ -277,7 +279,7 @@ impl Plugins {
             let json = |all: &Features| all.get(id).and_then(|f| serde_json::to_value(f).ok());
             json(&self.features) == json(features)
         };
-        for row in plan(&self.core, features, &self.all).iter().filter(|r| !same(&r.id)) {
+        for row in plan(&self.core, &self.core.scan(), features, &self.all).iter().filter(|r| !same(&r.id)) {
             let Some(manifest) = &row.manifest else { continue };
             if let Some(feature) = features.get(&row.id) {
                 manifest.settings(&feature.settings).map_err(|why| format!("插件 {}：{why}", row.id))?;
@@ -295,7 +297,7 @@ impl Plugins {
         // 用内置还是外部文件由 `feature` 说了算，它可能刚改过。
         let mut features = self.features.clone();
         features.insert(id.to_owned(), feature.clone());
-        let rows = plan(&self.core, &features, &self.all);
+        let rows = plan(&self.core, &self.core.scan(), &features, &self.all);
         let row = rows.iter().find(|r| r.id == id && r.manifest.is_some()).ok_or_else(|| format!("没有插件 {id}"))?;
         if let Source::Dll(file) = &row.source {
             if sha256 != Some(file.sha256.as_str()) {
@@ -329,8 +331,34 @@ impl Plugins {
 
     /// 插件页的数据，包括停用的和加载失败的。会重新看一遍目录，新放进来的文件马上看得到。
     pub fn views(&self) -> Vec<PluginView> {
-        let rows = plan(&self.core, &self.features, &self.all);
+        self.pages(&self.core.scan())
+    }
+
+    /// 同上，用上一次看到的目录，不碰磁盘。
+    pub fn listed(&self) -> Vec<PluginView> {
+        let files = self.core.state().files.clone();
+        self.pages(&files)
+    }
+
+    fn pages(&self, files: &[Arc<dll::File>]) -> Vec<PluginView> {
+        let rows = plan(&self.core, files, &self.features, &self.all);
         rows.into_iter().map(|row| self.page(row)).collect()
+    }
+
+    /// 启用了却没有运行的，和正在让请求失败的：编号、是不是停着、原因。只看内存，O(启用的插件数)。
+    /// 文件在这之后被换掉或删掉，要到打开插件页或改配置时才看得到。
+    pub(crate) fn troubles(&self) -> Vec<(String, bool, String)> {
+        let off = self.refused.iter().chain(&self.failed).map(|(id, why)| (id.clone(), true, why.clone()));
+        let mut all: Vec<_> = off.collect();
+        for plugin in &self.all {
+            if plugin.stopped() {
+                let why = self.core.state().stops.get(plugin.id()).cloned();
+                all.push((plugin.id().to_owned(), true, why.unwrap_or_else(|| plugin.last_error())));
+            } else if plugin.must_not_skip() && plugin.errors.load(Relaxed) > 0 {
+                all.push((plugin.id().to_owned(), false, plugin.last_error()));
+            }
+        }
+        all
     }
 
     fn page(&self, row: Row) -> PluginView {

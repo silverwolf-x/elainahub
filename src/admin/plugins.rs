@@ -1,6 +1,7 @@
 //! 插件页：开关、卸载、恢复、按钮。规则见 docs/plans/01-plugin-framework.md。
 use hyper::StatusCode;
 use serde_json::{Map, Value, json};
+use tokio::task::block_in_place;
 
 use super::{Failure, Outcome, parse};
 use crate::App;
@@ -14,12 +15,15 @@ pub(super) fn plugin_failed(why: String) -> Failure {
 }
 
 fn find(app: &App, id: &str) -> Option<PluginView> {
-    app.snapshot().plugins.views().into_iter().find(|p| p.id == id)
+    let plugins = app.snapshot().plugins.clone();
+    // 新放进来的文件要整个读一遍算哈希。工作线程只有一个，让出来。
+    block_in_place(|| plugins.views()).into_iter().find(|p| p.id == id)
 }
 
 pub(super) fn list(app: &App) -> Value {
     let plugins = app.snapshot().plugins.clone();
-    json!({ "items": plugins.views(), "paused": plugins.paused(), "events": plugins.events() })
+    let items = block_in_place(|| plugins.views());
+    json!({ "items": items, "paused": plugins.paused(), "events": plugins.events() })
 }
 
 /// 外部插件要带上界面显示的 `sha256`。回答里的 `stopped` 不为空，就是启用了却没能运行。

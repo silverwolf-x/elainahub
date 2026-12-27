@@ -864,7 +864,14 @@ impl Writer {
 
     fn connect(&mut self) -> Result<Db, DbError> {
         let shared = self.shared.clone();
-        let checked = open(&shared.path).and_then(|db| {
+        let opened = {
+            // 同一进程的连接共用一份 WAL 索引。只读时打开的读连接还在的话，新连接也只能读。
+            // 界面随时会重开读连接，所以打开期间一直占着它的锁。
+            let mut reader = lock(&shared.reader);
+            *reader = None;
+            open(&shared.path)
+        };
+        let checked = opened.and_then(|db| {
             if self.suspect && db.rows("PRAGMA quick_check(1)", &[], |r| r.text(0))? != ["ok"] {
                 return Err(DbError::new(11, "数据库文件损坏"));
             }
@@ -907,14 +914,10 @@ impl Writer {
 
     /// 留着连接下次用。只读、磁盘出错、文件损坏时，旧连接自己好不了，关掉等下次重新打开。
     fn keep(&mut self, db: Db, failed: Option<&DbError>) {
-        let Some(e) = failed.filter(|e| e.is_environment() && !e.is_busy()) else {
-            self.db = Some(db);
-            return;
-        };
-        self.suspect |= e.is_corrupt();
-        drop(db);
-        // 同一进程的连接共用一份 WAL 索引，读连接还开着的话，新连接仍然是只读的。
-        *lock(&self.shared.reader) = None;
+        match failed.filter(|e| e.is_environment() && !e.is_busy()) {
+            Some(e) => self.suspect |= e.is_corrupt(),
+            None => self.db = Some(db),
+        }
     }
 
     fn save(&mut self, db: &Db) -> Result<(), DbError> {
@@ -1118,9 +1121,11 @@ fn load_totals(db: &Db, shared: &Shared) -> Result<(), DbError> {
     let from = (now - DAY_MS).min(now.div_euclid(DAY_MS) * DAY_MS);
     let mut stmt = db.prepare(
         "SELECT id, status, outcome, gw_us, in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens,
-         out_reasoning FROM request WHERE id >= ?1 AND plugin IS NULL",
+         out_reasoning FROM request WHERE id >= ?1 AND id < ?2 AND plugin IS NULL",
     )?;
     stmt.bind(1, Value::Int(id_at(from)))?;
+    // 时钟曾经走快时记下的请求在将来，算进来会把“今天”也推到将来。
+    stmt.bind(2, Value::Int(id_at(now + 1)))?;
     let mut totals = lock(&shared.totals);
     while stmt.step()? {
         let bad = failed(u16::try_from(stmt.int(1)).unwrap_or(0), stmt.int(2) as u8);
