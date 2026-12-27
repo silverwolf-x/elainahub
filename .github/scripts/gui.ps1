@@ -920,8 +920,9 @@ try {
   await gui.click('生成');
   const { key, addresses } = cache.get('phone').data;
   const made = await status(key);
-  if (!state.allowed_hosts.includes(addresses[0])) await gui.click('允许');
-  return { key, made, allowed: state.allowed_hosts.includes(addresses[0]), link: !gui.button('复制链接').disabled };
+  const row = () => [...document.querySelectorAll('#page li .row')].find(one => one.firstChild.textContent === addresses[0]).querySelector('button');
+  await gui.click(row());
+  return { key, made, allowed: state.allowed_hosts.includes(addresses[0]), link: row().textContent === '复制链接' && !row().disabled };
 })()
 '@
         Save-Page 'phone-key'
