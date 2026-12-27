@@ -168,7 +168,7 @@ function openHeaders(id) {
 }
 
 // 遮盖的写法是网关按中文存的，显示和复制时换成当前语言。
-const shown = value => value.replace(/\[已隐藏，(\d+) 字节\]/g, (_, size) => t('[已隐藏，{0} 字节]', size));
+const unmask = value => value.replace(/\[已隐藏，(\d+) 字节\]/g, (_, size) => t('[已隐藏，{0} 字节]', size));
 
 function headerPanel({ attempts, client }, view) {
   const one = attempts.find(found => found.seq === view.seq) || attempts.at(-1);
@@ -177,7 +177,7 @@ function headerPanel({ attempts, client }, view) {
     ...(one ? [[t('发给上游的'), one.sent], [t('上游回的'), one.received], [t('回复内容里带的'), one.stream]] : []),
     [t('客户端发来的'), client.received], [t('回给客户端的'), client.sent],
   ].filter(([, list]) => list?.length);
-  const whole = groups.map(([label, list]) => ['# ' + label, ...list.map(header => header.name + ': ' + shown(header.value))].join('\n')).join('\n\n');
+  const whole = groups.map(([label, list]) => ['# ' + label, ...list.map(header => header.name + ': ' + unmask(header.value))].join('\n')).join('\n\n');
   return h('div.stack',
     attempts.length > 1 && h('div.row', attempts.map(found => h(found === one ? 'button.primary' : 'button', { key: found.seq, type: 'button', 'aria-pressed': String(found === one), onclick: () => {
       view.seq = found.seq;
@@ -189,8 +189,8 @@ function headerPanel({ attempts, client }, view) {
       draw();
     } }), h('button', { type: 'button', onclick: () => copy(whole) }, t('整份复制'))),
     groups.length ? groups.map(([label, list]) => {
-      const found = list.filter(header => (header.name + ': ' + shown(header.value)).toLowerCase().includes(find));
-      return found.length > 0 && h('section.tight', { key: label }, h('h2', label), h('div.kv.heads', found.map(header => [h('span.mono', header.name), h('span.mono.wrap', shown(header.value), header.masked && badge(t('已打码'), 'calm'))])));
+      const found = list.filter(header => (header.name + ': ' + unmask(header.value)).toLowerCase().includes(find));
+      return found.length > 0 && h('section.tight', { key: label }, h('h2', label), h('div.kv.heads', found.map(header => [h('span.mono', header.name), h('span.mono.wrap', unmask(header.value), header.masked && badge(t('已打码'), 'calm'))])));
     }) : h('p.dim', t('没有记下请求头。')));
 }
 
