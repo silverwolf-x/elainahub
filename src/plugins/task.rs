@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
-use crate::types::{Availability, Protocol};
+use crate::types::{AccountKind, Availability, Protocol};
 use crate::upload::SendBody;
 use crate::upstream::explain;
 use crate::{App, now_ms};
@@ -85,6 +85,8 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
     let mut writes = Vec::new();
     for op in sink.ops {
         match op {
+            // 用户已经关掉它：回信还会送到，但不能再花钱。
+            Op::Send(..) if !app.snapshot().plugins.is_live(plugin) => plugin.complain("插件已停用，不再代发请求"),
             Op::Send(tag, errand) => {
                 tokio::spawn(deliver(app.clone(), plugin.clone(), tag, errand));
             }
@@ -181,6 +183,9 @@ async fn send(app: &App, errand: &Errand) -> Result<(u16, Vec<u8>), String> {
     let mut mine = channel.accounts.iter().filter(|a| errand.account == 0 || a.id == errand.account);
     let account = mine.find_map(|a| app.pool.get(a.id)).ok_or("渠道里没有这个账号")?;
     let wanted = protocol_of(&errand.path);
+    if account.kind == AccountKind::ClientLogin {
+        return Err("这个账号用客户端自己的登录，网关没有凭据".into());
+    }
     let mut usable = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No);
     let endpoint = usable.find(|e| wanted.is_none_or(|p| p == e.protocol)).ok_or("渠道没有这种接口")?;
     let prefix = if wanted.is_some() { &endpoint.prefix } else { &channel.discovery.base_url };

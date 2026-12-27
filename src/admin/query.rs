@@ -218,6 +218,18 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
             return Err(Failure::bad(format!("第 {} 条有 {size} 字节，最多 8192", at + 1)));
         }
     }
+    let plugins = app.snapshot().plugins.views();
+    let config = app.config();
+    for finding in &all {
+        if !config.channels.iter().any(|c| c.id == finding.channel_id) {
+            return Err(Failure::bad(format!("没有编号 {} 的渠道", finding.channel_id)));
+        }
+        // 插件自己的结论，插件关掉就不收。
+        if let Some(plugin) = plugins.iter().find(|p| p.id == finding.detector && !(p.enabled && p.stopped.is_empty())) {
+            let (zh, en) = (format!("先启用插件 {}", plugin.id), format!("Enable the plugin {} first", plugin.id));
+            return Err(Failure::new(StatusCode::CONFLICT, "plugin_off", zh, en));
+        }
+    }
     let saved = all.len();
     app.store.write(move |tx| all.iter().try_for_each(|finding| put_finding(tx, finding)))?;
     Ok(json!({ "saved": saved }))

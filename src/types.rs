@@ -454,8 +454,16 @@ pub enum Verdict {
     DeclaredFallback { from: String, to: String },
     Drift { metric: String, before: f64, after: f64 },
     Signal { kind: String, detail: String },
+    /// 指纹这类闭集排名，分数高的在前。
+    Ranking { top: Vec<Ranked>, challenges: u32, built_at: String },
     NoEvidence,
     Insufficient,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Ranked {
+    pub model: String,
+    pub score: f64,
 }
 
 /// `POST /api/findings` 的正文，也是插件写结论的形状。

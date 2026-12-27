@@ -328,6 +328,11 @@ impl Plugins {
         task::action(app, plugin, name, args).await
     }
 
+    /// 这个实例还在用。停用或换掉之后，旧的还会收到晚到的回信。
+    fn is_live(&self, plugin: &Arc<Instance>) -> bool {
+        !plugin.stopped() && self.all.iter().any(|p| Arc::ptr_eq(p, plugin))
+    }
+
     fn running(&self, id: &str) -> Result<Arc<Instance>, String> {
         let found = self.all.iter().find(|p| p.id() == id && !p.stopped());
         found.cloned().ok_or_else(|| format!("插件 {id} 没有在运行"))
