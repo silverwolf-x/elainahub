@@ -67,7 +67,8 @@ jobs:
           runtime="/c/Program Files (x86)/Microsoft/EdgeWebView/Application"
           {
             stat -c '%n %s 字节' target/release/elainahub.exe target/release/elainahub-nsh.exe dist/elainahub*/elainahub-setup-x64.exe
-            echo "WebView2 运行时 $(ls "$runtime" | grep -E '^[0-9.]+$' | tr '\n' ' ')，解开后 $(du -sb "$runtime" | cut -f1) 字节"
+            echo "WebView2 运行时，解开后各目录的字节数："
+            du -sb "$runtime"/* "$runtime"/[0-9]*/Installer
             curl -sSIL 'https://go.microsoft.com/fwlink/?linkid=2124701' | tr -d '\r' | awk 'tolower($1)=="content-length:"{n=$2} END{print "WebView2 x64 离线安装包 " n " 字节"}'
             curl -sSIL 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' | tr -d '\r' | awk 'tolower($1)=="content-length:"{n=$2} END{print "WebView2 在线安装器 " n " 字节"}'
             echo "依赖 crate 数，WebView2 版 $(cargo tree -e normal,build --prefix none | sed 's/ (\*)$//' | sort -u | wc -l)"

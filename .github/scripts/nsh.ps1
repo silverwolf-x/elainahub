@@ -477,6 +477,21 @@ try {
                 }
             }
         }
+        Section 'requests page' {
+            foreach ($run in 1..[math]::Min($Runs, 5)) {
+                foreach ($ui in $exes.Keys) {
+                    $hwnd = (Start-Ui $ui).Hwnd
+                    Send-Chats 12
+                    $r = [Ui+RECT]::new()
+                    [void][Ui]::GetWindowRect($hwnd, [ref]$r)
+                    # The second navigation entry; a real click, so that no accessibility tree is built.
+                    [Ui]::Click($r.Left + 60, $r.Top + 138)
+                    Measure-Tree $ui 'requests page' $run
+                    if ($run -eq 1) { Save-Window "requests-$ui" $hwnd }
+                    Stop-App
+                }
+            }
+        }
         Section 'ten more trips to the tray' {
             foreach ($ui in $exes.Keys) {
                 $paint = Start-Ui $ui
@@ -519,7 +534,6 @@ try {
             Start-Sleep -Seconds 1
             Save-Window 'nsh-request-detail' $hwnd
             [void](Save-Tree 'uia-nsh-requests' $hwnd)
-            Measure-Tree 'nsh' 'requests page open' 1
             Invoke-Button $hwnd '接入与设置'
             Save-Window 'nsh-settings' $hwnd
             Set-Theme 0 $hwnd

@@ -298,7 +298,13 @@ impl App {
                     return Some(LRESULT(1));
                 }
             }
-            WM_SETTINGCHANGE => self.apply_theme(),
+            WM_SETTINGCHANGE => {
+                self.apply_theme();
+                // Windows sends this to top-level windows only, and NSH reads the system theme when it gets it.
+                if let Some(view) = self.view() {
+                    unsafe { SendMessageW(view.hwnd(), message, Some(wparam), Some(lparam)) };
+                }
+            }
             WM_GETMINMAXINFO => match work_area(self.hwnd) {
                 Ok((work, dpi)) => {
                     // SAFETY: for WM_GETMINMAXINFO, lparam points to a MINMAXINFO.

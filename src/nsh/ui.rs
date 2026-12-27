@@ -147,7 +147,7 @@ pub fn App() -> impl IntoElement {
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .p(px(16.0))
+                .p(px(12.0))
                 .gap(px(12.0))
                 .child(banner(ctx.offline))
                 .child(banner(ctx.notice))
@@ -180,7 +180,7 @@ fn banner(message: Signal<String>) -> impl IntoElement {
 
 fn navigation(ctx: Ctx) -> impl IntoElement {
     view()
-        .w(px(128.0))
+        .w(px(108.0))
         .flex_none()
         .p(px(8.0))
         .gap(px(4.0))
@@ -285,31 +285,33 @@ fn channels(ctx: Ctx) -> impl IntoElement {
                 .child(action("添加渠道", true, move || ctx.adding.set(true))),
         )
         .child(
-            view()
-                .rounded(px(14.0))
-                .border_1()
-                .border_color(LINE)
-                .bg(PANEL)
-                .overflow_hidden()
-                .child(
-                    view()
-                        .flex_row()
-                        .bg(HEAD)
-                        .px(px(10.0))
-                        .py(px(12.0))
-                        .child(column(150.0).child(heading("名称")))
-                        .child(column(100.0).child(heading("服务商")))
-                        .child(column(66.0).child(heading("状态")))
-                        .child(column(160.0).child(heading("限额")))
-                        .child(view().flex_1().px(px(6.0)).child(heading("支持的模型")))
-                        .child(column(140.0).child(heading("端点")))
-                        .child(column(132.0).child(heading("健康状态"))),
-                )
-                .child(each(shown, |c: &ChannelView| c.id, move |c, _| channel_row(ctx, c)))
-                .child(when(
-                    move || shown.with(Vec::is_empty),
-                    || view().items_center().p(px(40.0)).child(text("没有可显示的渠道。").text_color(DIM)),
-                )),
+            scroll().flex_1().child(
+                view()
+                    .rounded(px(14.0))
+                    .border_1()
+                    .border_color(LINE)
+                    .bg(PANEL)
+                    .overflow_hidden()
+                    .child(
+                        view()
+                            .flex_row()
+                            .bg(HEAD)
+                            .px(px(10.0))
+                            .py(px(12.0))
+                            .child(column(120.0).child(heading("名称")))
+                            .child(column(96.0).child(heading("服务商")))
+                            .child(column(58.0).child(heading("状态")))
+                            .child(column(150.0).child(heading("限额")))
+                            .child(view().flex_1().px(px(6.0)).child(heading("支持的模型")))
+                            .child(column(136.0).child(heading("端点")))
+                            .child(column(92.0).child(heading("健康状态"))),
+                    )
+                    .child(each(shown, |c: &ChannelView| c.id, move |c, _| channel_row(ctx, c)))
+                    .child(when(
+                        move || shown.with(Vec::is_empty),
+                        || view().items_center().p(px(40.0)).child(text("没有可显示的渠道。").text_color(DIM)),
+                    )),
+            ),
         )
 }
 
@@ -325,7 +327,7 @@ fn channel_row(ctx: Ctx, c: ReadSignal<ChannelView>) -> impl IntoElement {
         .border_color(LINE)
         .hover(|s| s.bg(HOVER))
         .child(
-            column(150.0)
+            column(120.0)
                 .gap(px(4.0))
                 .child(text(move || c.with(|c| c.name.clone())).text_size(px(15.0)).truncate())
                 .child(when(
@@ -338,7 +340,7 @@ fn channel_row(ctx: Ctx, c: ReadSignal<ChannelView>) -> impl IntoElement {
                 )),
         )
         .child(
-            column(100.0).child(
+            column(96.0).child(
                 view()
                     .self_start()
                     .px(px(10.0))
@@ -352,13 +354,13 @@ fn channel_row(ctx: Ctx, c: ReadSignal<ChannelView>) -> impl IntoElement {
                     ),
             ),
         )
-        .child(column(66.0).child(toggle(
+        .child(column(58.0).child(toggle(
             "启用渠道",
             move || c.with(|c| c.enabled),
             move |on| change(ctx, format!("/api/channels/{id}"), json!({ "enabled": on }), "渠道状态已更新"),
         )))
         .child(
-            column(160.0)
+            column(150.0)
                 .child(each(
                     move || c.with(|c| c.discovery.quota.clone()),
                     |q: &Quota| q.label.clone(),
@@ -388,12 +390,12 @@ fn channel_row(ctx: Ctx, c: ReadSignal<ChannelView>) -> impl IntoElement {
                 ))
                 .child(when(move || rest() > 0, move || chip(move || format!("+{}", rest())))),
         )
-        .child(column(140.0).flex_row().gap(px(4.0)).child(Protocol::ALL.map(|p| endpoint_icon(p, c).into_element())))
-        .child(column(132.0).flex_row().gap(px(3.0)).label(move || c.with(|c| health_text(&c.recent))).child(each(
+        .child(column(136.0).flex_row().gap(px(4.0)).child(Protocol::ALL.map(|p| endpoint_icon(p, c).into_element())))
+        .child(column(92.0).flex_row().gap(px(2.0)).label(move || c.with(|c| health_text(&c.recent))).child(each(
             move || c.with(|c| health_bars(&c.recent)),
             |bar: &(usize, Option<bool>)| bar.0,
             |bar, _| {
-                view().w(px(6.0)).h(px(32.0)).rounded(px(3.0)).bg(move || match bar.get().1 {
+                view().w(px(4.0)).h(px(32.0)).rounded(px(2.0)).bg(move || match bar.get().1 {
                     None => BAR,
                     Some(true) => OK,
                     Some(false) => BAD,
