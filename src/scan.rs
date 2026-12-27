@@ -598,6 +598,7 @@ fn gemini(v: &Value) -> Usage {
         input: num(v, "/promptTokenCount").unwrap_or(0).saturating_sub(cached),
         cache_read: cached,
         cache_write: 0,
+        cache_write_1h: 0,
         output: num(v, "/candidatesTokenCount").unwrap_or(0) + thoughts,
         reasoning: thoughts,
     }

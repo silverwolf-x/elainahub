@@ -268,7 +268,7 @@ fn admin(conn: &mut Conn, addr: &str, token: &str, method: &str, path: &str, bod
 }
 
 fn log_bytes(dir: &Path) -> io::Result<u64> {
-    std::fs::read_dir(dir.join("log"))?.map(|e| e.and_then(|e| e.metadata()).map(|m| m.len())).sum()
+    Ok(std::fs::metadata(dir.join("telemetry.db"))?.len())
 }
 
 fn run(dir: &Path) -> Result<(), String> {
