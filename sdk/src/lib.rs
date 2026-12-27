@@ -142,7 +142,8 @@ pub const ABI: u32 = 2;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-1\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-2\0";
+const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
 #[repr(C)]

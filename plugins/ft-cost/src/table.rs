@@ -58,12 +58,26 @@ pub struct Row {
     pub rates: Rates,
 }
 
+/// 一个官方模型。
+pub struct Model {
+    /// 官方名，原样。
+    pub name: String,
+    #[expect(dead_code, reason = "归类模型名时用")]
+    pub vendor: String,
+    /// 同一个模型的其他官方写法：带日期的、别名。价格完全一样。
+    #[expect(dead_code, reason = "归类模型名时用")]
+    pub same: Vec<String>,
+    pub rows: Vec<Row>,
+}
+
 pub struct Table {
     /// 原文，界面要看时才再解析。
     pub text: Cow<'static, str>,
     /// 价格最后变动的日期，`2027-01-01`。
     pub updated: Arc<str>,
-    pub models: HashMap<String, Vec<Row>>,
+    pub models: Vec<Model>,
+    /// 每种写法的键在 `models` 里的下标。
+    index: HashMap<String, usize>,
 }
 
 fn pico(row: &Json, field: &str) -> Result<Option<u64>, String> {
@@ -124,18 +138,34 @@ impl Table {
         let all: Json = serde_json::from_str(&text).map_err(|e| format!("价表不是有效的 JSON：{e}"))?;
         let updated = all["updated"].as_str().filter(|d| d.len() == 10).ok_or("价表没有 updated")?;
         let given = all["models"].as_object().filter(|m| !m.is_empty()).ok_or("价表里没有模型")?;
-        let mut models = HashMap::with_capacity(given.len());
+        let mut models: Vec<Model> = Vec::with_capacity(given.len());
+        let mut index = HashMap::new();
         for (name, entry) in given {
             let more = entry["more"].as_array().into_iter().flatten();
             let rows = std::iter::once(entry).chain(more).map(row).collect::<Result<Vec<_>, _>>();
             let rows = rows.map_err(|why| format!("{name} 的 {why}"))?;
-            let key = key(name);
-            if models.get(&key).is_some_and(|old| *old != rows) {
-                return Err(format!("{name} 和另一个模型是同一个键，价格却不同"));
+            let vendor = entry["vendor"].as_str().ok_or_else(|| format!("{name} 没有 vendor"))?.to_owned();
+            let text = |v: &Json| v.as_str().map(str::to_owned);
+            let same = match entry.get("same") {
+                None => Some(Vec::new()),
+                Some(all) => all.as_array().and_then(|all| all.iter().map(text).collect()),
+            };
+            let same: Vec<String> = same.ok_or_else(|| format!("{name} 的 same 不对"))?;
+            for each in std::iter::once(name).chain(&same) {
+                if let Some(old) = index.insert(key(each), models.len()).and_then(|at: usize| models.get(at))
+                    && old.rows != rows
+                {
+                    return Err(format!("{each} 和 {} 是同一个键，价格却不同", old.name));
+                }
             }
-            models.insert(key, rows);
+            models.push(Model { name: name.clone(), vendor, same, rows });
         }
         let updated = updated.into();
-        Ok(Table { text, updated, models })
+        Ok(Table { text, updated, models, index })
+    }
+
+    /// `key` 是 `names::key` 的结果。O(1)。
+    pub fn rows(&self, key: &str) -> Option<&[Row]> {
+        self.index.get(key).and_then(|at| self.models.get(*at)).map(|m| m.rows.as_slice())
     }
 }

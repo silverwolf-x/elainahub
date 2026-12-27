@@ -53,7 +53,7 @@ fn undated(name: &str) -> Option<&str> {
 fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a [Row]> {
     let mut name = model;
     loop {
-        if let Some(rows) = table.models.get(name) {
+        if let Some(rows) = table.rows(name) {
             return Some(rows);
         }
         name = undated(name)?;
