@@ -21,7 +21,7 @@ mod cooling;
 pub(crate) mod quota;
 mod refresh;
 
-pub use cooling::Block;
+pub(crate) use cooling::Block;
 use cooling::{ANY_OP, Cooling, Key};
 
 const RECENT: usize = 13;
@@ -90,9 +90,9 @@ impl HeaderSet {
             _ => return Err(AuthError::Failed("保存的凭据和账号类型对不上".into())),
         };
         let extra = config.headers.iter().map(|(name, value)| {
-            let wrong = |_| AuthError::Failed(format!("自定义头 {name} 的写法不对"));
-            let value = HeaderValue::from_str(value).map_err(|_| wrong(()))?;
-            Ok((name.parse::<HeaderName>().map_err(|_| wrong(()))?, value))
+            let wrong = || AuthError::Failed(format!("自定义头 {name} 的写法不对"));
+            let value = HeaderValue::from_str(value).map_err(|_| wrong())?;
+            Ok((name.parse::<HeaderName>().map_err(|_| wrong())?, value))
         });
         Ok(HeaderSet { version, auth, extra: extra.collect::<Result<_, AuthError>>()? })
     }
@@ -100,7 +100,9 @@ impl HeaderSet {
     pub fn apply(&self, protocol: Protocol, headers: &mut HeaderMap) {
         match &self.auth {
             Auth::Key { key, bearer, only } => match (only, protocol) {
-                (Some(AuthHeader::XApiKey), _) => drop(headers.insert(X_API_KEY, key.clone())),
+                (Some(AuthHeader::XApiKey), _) => {
+                    headers.insert(X_API_KEY, key.clone());
+                }
                 (Some(AuthHeader::XGoogApiKey), _) | (None, Protocol::Gemini) => {
                     headers.insert(X_GOOG_API_KEY, key.clone());
                 }
@@ -470,7 +472,7 @@ impl Account {
         }
         let (key_tail, email, plan, token_expires_at_ms) = match &live.secret {
             Some(Secret::ApiKey(key)) => (key_tail(key), String::new(), String::new(), None),
-            Some(Secret::OAuth(t)) => (String::new(), t.email.clone(), t.plan.clone(), Some(t.expires_at_ms)),
+            Some(Secret::OAuth(t)) => (String::new(), t.email.clone(), t.plan.clone(), Some(t.expires_at_ms).filter(|at| *at != 0)),
             None => Default::default(),
         };
         AccountView {
@@ -518,9 +520,18 @@ impl InFlight {
         }
         if rpm != 0 {
             let minute = (now_ms / 60_000) as u64;
-            let count = |packed: u64| if packed >> 32 == minute { packed as u32 } else { 0 };
-            let next = |packed| (count(packed) < rpm).then(|| minute << 32 | u64::from(count(packed) + 1));
-            account.minute.fetch_update(Relaxed, Relaxed, next).ok()?;
+            let mut packed = account.minute.load(Relaxed);
+            loop {
+                let count = if packed >> 32 == minute { packed as u32 } else { 0 };
+                if count >= rpm {
+                    return None;
+                }
+                let next = minute << 32 | u64::from(count + 1);
+                match account.minute.compare_exchange_weak(packed, next, Relaxed, Relaxed) {
+                    Ok(_) => break,
+                    Err(now) => packed = now,
+                }
+            }
         }
         Some(guard)
     }
@@ -664,9 +675,9 @@ impl Pool {
     /// 查官方用量接口，更新额度窗口。点击时和刚登录后调用，不定时。
     pub async fn usage(&self, id: u32) -> Result<(), String> {
         let a = self.find(id)?;
-        let AccountKind::Codex | AccountKind::Claude = a.kind else {
+        if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
             return Err("只有登录账号能查官方用量".into());
-        };
+        }
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
         let client = self.0.upstreams.for_account(&channel, &a)?;
         let mut renewed = false;

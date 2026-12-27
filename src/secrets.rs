@@ -47,7 +47,7 @@ impl Secrets {
         self.slots.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn remember(&self, secret: &Secret) {
+    pub(crate) fn remember(&self, secret: &Secret) {
         let mut seen = self.seen.write().unwrap_or_else(|e| e.into_inner());
         let values = match secret {
             Secret::ApiKey(key) => vec![key],

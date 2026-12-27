@@ -464,7 +464,11 @@ impl Upstreams {
 
     /// 连官方登录和用量接口用。
     pub fn official(&self, proxy: &str) -> Result<HttpClient, String> {
-        self.client(proxy, oauth::endpoints().local)
+        let endpoints = oauth::endpoints();
+        if endpoints.broken {
+            return Err("测试开关 ELAINAHUB_TEST_ENDPOINT 只能写成 http://127.0.0.1:端口".into());
+        }
+        self.client(proxy, endpoints.local)
     }
 
     /// 关掉很久没用的代理连接池。正在进行的请求不受影响。
