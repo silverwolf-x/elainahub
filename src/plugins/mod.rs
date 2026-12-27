@@ -428,6 +428,7 @@ impl Plugins {
         let mut all = task::action(app, plugin.clone(), "prices", "").await?;
         all["fetched_ms"] = fetched.fetched_ms.into();
         all["error"] = fetched.error.into();
+        all["error_en"] = fetched.error_en.into();
         Ok(all)
     }
 
@@ -437,6 +438,15 @@ impl Plugins {
         let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
         // 原因已经存下，下面读得到。
         let _ = feed::run(app, plugin, true).await;
+        self.prices().await
+    }
+
+    /// 用户确认了几个型号的新价。`args` 是 `{"models": [名字]}`。
+    pub async fn accept_prices(&self, args: &str) -> Result<Value, String> {
+        let plugin = self.running(PRICES)?;
+        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+        let feed = plugin.manifest.feeds.first().ok_or("价格插件没有写从哪里取")?;
+        feed::press(app, plugin.clone(), feed, "accept", args).await?;
         self.prices().await
     }
 

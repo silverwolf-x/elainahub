@@ -62,7 +62,8 @@ function priceText(price) {
   // 价表的形状见 assets/prices.json：in、out 是标准价，more 是其余的档。
   if (!price || typeof price.in !== 'number') return h('span.sub', t('没有价格'));
   const marks = [price.more?.some(row => row.over) && t('长上下文加价'), price.more?.some(row => row.week) && t('有低谷价')].filter(Boolean);
-  return h('span.num', { title: t('每百万词元，输入 / 输出') }, money(price.in) + ' / ' + money(price.out), marks.map(mark => [' ', badge(mark, 'calm')]));
+  const kept = price.kept && [' ', badge(t('沿用旧价'), 'warn', t('从 {0} 起价表里没有它了，按最后一次的价算', price.kept))];
+  return h('span.num', { title: t('每百万词元，输入 / 输出') }, money(price.in) + ' / ' + money(price.out), marks.map(mark => [' ', badge(mark, 'calm')]), kept);
 }
 
 function openRule(one) {
@@ -170,7 +171,7 @@ async function syncPrices() {
   try {
     const before = JSON.stringify((await api('GET', 'prices')).models);
     const got = await api('POST', 'prices/refresh');
-    if (got.error) text = t('价格同步失败：{0}', got.error);
+    if (got.error) text = t('价格没有更新，继续用原来的：{0}', said({ zh: got.error, en: got.error_en }));
     else if (!got.fetched_ms) text = t('网上还没有价表，继续用内置价格。');
     else {
       bad = false;
@@ -186,13 +187,39 @@ async function syncPrices() {
 function priceLine() {
   const entry = get('prices', 60000);
   const data = entry.data;
-  const failed = entry.error || data?.error;
+  const failed = entry.error || said({ zh: data?.error, en: data?.error_en });
   const done = mv.synced;
   return h('div.row', { key: 'synced' },
     done ? h('span.grow.wrap', { class: done.bad ? 'err' : 'sub', role: done.bad ? 'alert' : 'status' }, done.text + ' · ' + moment(done.at))
-      : failed ? h('span.err.grow.wrap', { role: 'alert' }, t('价格同步失败：{0}', failed))
+      : failed ? h('span.err.grow.wrap', { role: 'alert' }, t('价格没有更新，继续用原来的：{0}', failed))
         : h('span.sub.grow', data?.fetched_ms ? t('价格同步于 {0}', moment(data.fetched_ms)) : data?.updated ? t('用的是内置价格，{0}', data.updated) : entry.busy ? t('正在读取…') : t('还没有价格')),
     action(t('立即同步'), 'prices', syncPrices, { kind: 'quiet' }));
+}
+
+const PRICE_FIELDS = { in: () => t('输入价'), out: () => t('输出价'), read: () => t('缓存读价'), write: () => t('缓存写价'), write_1h: () => t('1 小时缓存写价'), row: () => t('整档价格'), over: () => t('长上下文的门槛') };
+function priceChange(one) {
+  const show = value => value === null ? t('没有') : one.field === 'over' ? String(value) : money(value);
+  const where = [one.tier, one.over > 0 && one.field !== 'over' && t('输入超过 {0}', one.over), one.week && t('低谷时段')].filter(Boolean).join(' ');
+  return (where ? where + ' ' : '') + PRICE_FIELDS[one.field]() + ' ' + show(one.old) + ' → ' + show(one.new);
+}
+
+// 新价可疑的型号先用旧价，用户看过再决定。
+function heldPrices() {
+  const held = get('prices').data?.held || [];
+  if (!held.length) return null;
+  const accept = names => async () => {
+    await api('POST', 'prices/accept', { models: names });
+    reload('prices');
+  };
+  return h('div.box.pad.stack', { key: 'held' },
+    h('div.row', h('span.grow.wrap', t('{0} 个模型的新价不像真的，没有采用。核对官网后再用新价。', held.length)),
+      held.length > 1 && action(t('全部用新价'), 'held', accept(held.map(one => one.name)), { ok: t('已换成新价') })),
+    head('held', held).map(one => h('div.row', { key: one.name },
+      h('span.grow.wrap', one.name, ' ', h('span.sub', one.known ? t('仍按旧价算') : t('新模型，暂不计价')),
+        h('div.sub.wrap', one.changes.slice(0, 4).map(priceChange).join(t('；')) + (one.changes.length > 4 ? ' +' + (one.changes.length - 4) : ''))),
+      action(t('用新价'), 'held' + one.name, accept([one.name]), { ok: t('已换成新价') }),
+      trouble('held' + one.name))),
+    more('held', held), trouble('held'));
 }
 
 function layerPanel() {
@@ -225,6 +252,7 @@ function modelsPage() {
       h('input.grow', { type: 'search', placeholder: t('找模型'), 'aria-label': t('找模型'), value: typed('find', 'models') || '', oninput: event => type('find', 'models', event.target.value) }),
       segmented(t('看哪些'), [['on', t('在用')], ['all', t('全部')], ['stray', t('没归类') + (stray.length ? ' ' + stray.length : '')]], mv.tab, value => mvRedraw(() => { mv.tab = value; })())),
     priceLine(),
+    heldPrices(),
     !state.names ? h('p.dim', { key: 'old' }, t('这个版本的网关还不会归类模型名。'))
       : !list.length && !needle && mv.tab !== 'stray' && stray.length ? h('div.row', { key: 'unsorted' },
         h('span.dim', t('这里没有归了类的模型，有 {0} 个名字没归类。', stray.length)),

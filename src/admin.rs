@@ -365,6 +365,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
 
         ("GET", ["prices"]) => plugins::prices(app, false).await,
         ("POST", ["prices", "refresh"]) => plugins::prices(app, true).await,
+        ("POST", ["prices", "accept"]) => plugins::accept_prices(app, parse(body)?).await,
         ("GET", ["guard"]) => plugins::guard(app, "list", 0, json!({})).await,
         ("POST", ["guard", n, action @ ("check" | "release")]) => {
             plugins::guard(app, action, id(n)?, parse(body)?).await
