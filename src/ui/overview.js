@@ -8,7 +8,7 @@ function overviewPage() {
     state.channels.length ? null : guide(),
     attention(),
     show('usage?by=hour&hours=24', overview, { every: log.latest > (cache.get('usage?by=hour&hours=24')?.at || 0) ? 5000 : 60000 }),
-    views('overview').map(found => pluginView(found)));
+    views('overview').map(found => pluginView(found, undefined, 24)));
 }
 
 function guide() {

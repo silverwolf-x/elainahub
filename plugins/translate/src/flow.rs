@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use elaina_plugin::protocol;
 
 use crate::carry;
-use crate::custom_tools::Decoder;
+use crate::custom_tools::{Decoder, Form};
 use crate::ir::{Losses, Stop, Usage};
 use crate::json::Node;
 use crate::names::{Name, Names};
@@ -227,7 +227,7 @@ impl Flow {
         self.end_thought();
         self.called = true;
         let origin = self.names.find(name);
-        let custom = origin.is_some_and(|n| n.custom);
+        let custom = origin.is_some_and(|n| n.form == Form::Custom);
         self.writer.call(id, name, origin, &mut self.out);
         self.open =
             Some(Open { slot, shape: Shape::default(), decoder: custom.then(Decoder::new), empty: true, custom });
@@ -384,7 +384,7 @@ impl Ids {
 pub enum Piece {
     Text(String),
     Thinking { text: String, seal: Option<String> },
-    Call { id: String, name: String, namespace: Option<String>, custom: bool, args: String },
+    Call { id: String, name: String, namespace: Option<String>, form: Form, args: String },
 }
 
 #[derive(Default)]
@@ -445,7 +445,7 @@ impl Writer for Collector {
             id: self.ids.or_new(id, "call_"),
             name: origin.map_or(name, |n| &n.name).to_owned(),
             namespace: origin.and_then(|n| n.namespace.clone()),
-            custom: origin.is_some_and(|n| n.custom),
+            form: origin.map_or(Form::Function, |n| n.form),
             args: String::new(),
         });
     }

@@ -203,9 +203,8 @@ pub(crate) fn mask<'a>(text: String, known: impl Iterator<Item = &'a str> + Clon
 }
 
 /// 管理接口里会转述外面文字的字段。短密钥只在这些里面遮，别的字段是名字、编号和固定的说法。
-const PROSE: [&str; 11] = [
-    "error", "last_error", "message", "message_zh", "message_en", "reason", "why", "text", "notice", "notes", "body",
-];
+const PROSE: [&str; 11] =
+    ["error", "last_error", "message", "message_zh", "message_en", "reason", "why", "text", "notice", "notes", "body"];
 
 /// 程序自己的固定说法，比如 `ready`，只有小写字母和下划线。界面要认它们，不能遮。
 fn is_code(text: &str) -> bool {

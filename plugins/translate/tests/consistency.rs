@@ -1,4 +1,4 @@
-//! 协议转换的一致性用例，来自 docs/research/01-protocol.md 第 4 节的 15 类，外加历史推理、自定义工具、跨厂商签名。
+//! 协议转换的一致性用例，来自 docs/research/01-protocol.md 第 4 节的 15 类，外加历史推理、自定义工具、跨厂商签名，和两个出过错的地方。
 //! 全部经过插件的函数表，和主程序调用时一样。再把五个开关逐个关掉：只有归它管的用例会变。
 use std::ffi::c_void;
 
@@ -639,6 +639,14 @@ fn losses_are_told(kit: &Kit) -> Check {
         turn.losses,
         ["context_management", "messages[].content[].citations", "thinking", "tools[].eager_input_streaming", "top_k"]
     );
+    let body = json!({
+        "model": "a", "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "web_search_20250305", "name": "web_search"}, {"type": "computer_20250124", "name": "computer"}],
+        "tool_choice": {"type": "tool", "name": "web_search"},
+    });
+    let mut turn = kit.open((MESSAGES, CHAT), "m", false, &body.to_string())?;
+    turn.losses.sort();
+    same!(turn.losses, ["tool_choice", "tools[].computer_20250124", "tools[].web_search_20250305"]);
     let raw = "{ \"messages\" : [{\"role\":\"user\",\"content\":\"a\\/b\"}],  \"model\":\"a\", \"x\":1.50 }";
     let turn = kit.open((MESSAGES, MESSAGES), "b", false, raw)?;
     same!(turn.raw, raw.replace("\"a\"", "\"b\""));
@@ -750,10 +758,142 @@ fn foreign_seal_is_dropped(kit: &Kit) -> Check {
     Ok(())
 }
 
+/// 19. 客户端自己执行、格式由厂商定死的工具：换成带说明的函数，调用再变回原来的形状。
+fn client_tools_round_trip(kit: &Kit) -> Check {
+    let search = json!({"type": "tool_search", "execution": "client", "parameters": {"type": "object"}});
+    let tools = json!([{"type": "local_shell"}, {"type": "shell", "environment": {"type": "local"}},
+        {"type": "apply_patch"}, search]);
+    let body = json!({"model": "a", "input": "hi", "tools": tools});
+    let exec = json!({"type": "exec", "command": ["ls", "-l"], "env": {}});
+    let found = json!([{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]);
+    for (name, args, key, wanted, result) in [
+        ("local_shell", json!({"command": ["ls", "-l"]}), "action", exec, json!({"id": "c1", "output": "ok"})),
+        (
+            "shell",
+            json!({"commands": ["ls"], "timeout_ms": 5}),
+            "action",
+            json!({"commands": ["ls"], "timeout_ms": 5}),
+            json!({"call_id": "c1", "output": [{"stdout": "ok", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
+        ),
+        (
+            "apply_patch",
+            json!({"type": "update_file", "path": "a", "diff": "@@\n-1\n+2"}),
+            "operation",
+            json!({"type": "update_file", "path": "a", "diff": "@@\n-1\n+2"}),
+            json!({"call_id": "c1", "status": "completed", "output": "ok"}),
+        ),
+        (
+            "tool_search",
+            json!({"query": "cal"}),
+            "arguments",
+            json!({"query": "cal"}),
+            json!({"call_id": "c1", "execution": "client", "tools": found}),
+        ),
+    ] {
+        let text = args.to_string();
+        let (left, right) = text.split_at(text.len() / 2);
+        let script = [chat_call(0, "c1", name, left), chat_args(0, right), chat_end("tool_calls")];
+        let mut turn = kit.open((RESPONSES, CHAT), "m", true, &body.to_string())?;
+        same!(turn.sent["tools"].as_array().map(Vec::len), Some(4));
+        let seen = turn.play(&script)?;
+        same!(seen.iter().filter(|e| e["type"] == "response.output_item.done").count(), 1);
+        let streamed = seen.last().ok_or("没有事件")?["response"]["output"][0].clone();
+        let mut turn = kit.open((RESPONSES, CHAT), "m", false, &body.to_string())?;
+        let call = json!({"id": "c1", "type": "function", "function": {"name": name, "arguments": text}});
+        let whole = json!({"choices": [{"message": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]});
+        for item in [streamed, turn.whole(&whole)?["output"][0].clone()] {
+            let kind = item["type"].as_str().unwrap_or_default().to_owned();
+            same!(kind, format!("{name}_call"));
+            same!((&item["call_id"], &item[key]), (&json!("c1"), &wanted));
+            let mut output = result.clone();
+            output["type"] = json!(if name == "tool_search" { "tool_search_output".into() } else { kind + "_output" });
+            let mut next = body.clone();
+            next["input"] = json!([item, output]);
+            let turn = kit.open((RESPONSES, CHAT), "m", true, &next.to_string())?;
+            let sent = &turn.sent["messages"][0]["tool_calls"][0]["function"];
+            let again: Value = serde_json::from_str(sent["arguments"].as_str().unwrap_or_default())
+                .map_err(|e| format!("{e}：{}", turn.raw))?;
+            same!(again["command"], args["command"]);
+            same!((&sent["name"], &again["diff"], &again["query"]), (&json!(name), &args["diff"], &args["query"]));
+            let answer = turn.sent["messages"][1]["content"].as_str().unwrap_or_default();
+            holds!(answer.contains("ok") || answer.contains("mcp__cal__add"), "{}", turn.raw);
+            same!(turn.raw.contains(r#""name":"mcp__cal__add""#), name == "tool_search");
+        }
+    }
+    // 写到一半被截断的命令不能执行。
+    let mut turn = kit.open((RESPONSES, CHAT), "m", true, &body.to_string())?;
+    let seen = turn.play(&[chat_call(0, "c1", "local_shell", "{\"command\":[\"rm\",\"-r"), chat_end("length")])?;
+    same!(seen.last().ok_or("没有事件")?["response"]["output"][0]["action"]["command"], json!([]));
+
+    let editor = |date: &str| json!({"type": format!("text_editor_{date}"), "name": "edit"});
+    let body = json!({"model": "a", "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "bash_20250124", "name": "bash"}, editor("20250124"), editor("20250728")]});
+    let turn = kit.open((MESSAGES, CHAT), "m", false, &body.to_string())?;
+    let has = |at: usize, key: &str| {
+        turn.sent.pointer(&format!("/tools/{at}/function/parameters/properties/{key}")).is_some()
+    };
+    same!([has(0, "command"), has(1, "insert_text"), has(2, "insert_text")], [true, false, true]);
+
+    let custom = json!({"type": "custom", "custom": {"name": "sql", "description": "查库"}});
+    let mut body = json!({"model": "a", "messages": [{"role": "user", "content": "hi"}], "tools": [custom]});
+    let mut turn = kit.open((CHAT, MESSAGES), "claude-opus-5", true, &body.to_string())?;
+    let tool = json!({"type": "tool_use", "id": "t1", "name": "sql", "input": {"input": "select \"a\""}});
+    let seen = turn.play(&claude(std::slice::from_ref(&tool)))?;
+    let calls = || seen.iter().filter_map(|e| e.pointer("/choices/0/delta/tool_calls/0"));
+    same!(calls().filter_map(|c| c["custom"]["input"].as_str()).collect::<String>(), "select \"a\"");
+    let call = json!({"id": "t1", "type": "custom", "custom": {"name": "sql", "input": "select \"a\""}});
+    body["messages"] = json!([{"role": "assistant", "tool_calls": [call]}]);
+    let turn = kit.open((CHAT, MESSAGES), "claude-opus-5", true, &body.to_string())?;
+    same!(turn.sent["messages"][0]["content"][0], tool);
+    Ok(())
+}
+
+/// 20. 点名的工具没带过去时改成自动；一个工具都不剩时，和工具有关的字段都不写。
+fn gone_tool_is_not_forced(kit: &Kit) -> Check {
+    for client in [CHAT, RESPONSES, MESSAGES] {
+        let mut body: Value = serde_json::from_str(&ask(client)).map_err(|e| e.to_string())?;
+        let hosted = json!({"type": "web_search", "name": "web_search"});
+        let run = match client {
+            CHAT => json!({"type": "function", "function": {"name": "run"}}),
+            RESPONSES => json!({"type": "function", "name": "run"}),
+            _ => json!({"name": "run", "input_schema": {"type": "object"}}),
+        };
+        for upstream in [CHAT, RESPONSES, MESSAGES, GEMINI].into_iter().filter(|u| *u != client) {
+            body["tools"] = json!([run, hosted]);
+            body["tool_choice"] = match client {
+                CHAT => json!({"type": "function", "function": {"name": "web_search"}}),
+                RESPONSES => json!({"type": "web_search"}),
+                _ => json!({"type": "tool", "name": "web_search"}),
+            };
+            let turn = kit.open((client, upstream), "m", false, &body.to_string())?;
+            holds!(turn.raw.contains("run") && !turn.raw.contains("web_search"), "{}", turn.raw);
+            let choice = match upstream {
+                GEMINI => &turn.sent["toolConfig"]["functionCallingConfig"]["mode"],
+                MESSAGES => &turn.sent["tool_choice"]["type"],
+                _ => &turn.sent["tool_choice"],
+            };
+            same!(choice.as_str().unwrap_or_default().to_lowercase(), "auto");
+            body["tools"] = json!([hosted]);
+            body["tool_choice"] = if client == MESSAGES { json!({"type": "any"}) } else { json!("required") };
+            body["parallel_tool_calls"] = json!(true);
+            let turn = kit.open((client, upstream), "m", false, &body.to_string())?;
+            let left =
+                ["tools", "tool_choice", "parallel_tool_calls", "toolConfig"].map(|k| turn.sent.get(k).is_some());
+            same!(left, [false; 4]);
+        }
+    }
+    // 分了组的工具，点名时没写组。
+    let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "function", "name": "add"},
+        "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});
+    let turn = kit.open((RESPONSES, CHAT), "m", false, &body.to_string())?;
+    same!(turn.sent["tool_choice"]["function"]["name"], json!("mcp__cal__add"));
+    Ok(())
+}
+
 type Case = (&'static str, fn(&Kit) -> Check, &'static str);
 
 /// 用例和管它的开关。开关是空的，表示关掉哪个都不受影响。
-const CASES: [Case; 18] = [
+const CASES: [Case; 20] = [
     ("1 签名逐字节归还", seal_returns, "signature"),
     ("2 Gemini 签名回到原处", gemini_seal_returns, "signature"),
     ("3 推理丢了给空串", lost_reasoning_is_empty, "reasoning_carry"),
@@ -772,13 +912,19 @@ const CASES: [Case; 18] = [
     ("16 历史推理回传", reasoning_comes_back, "reasoning_carry"),
     ("17 自定义工具往返", custom_tool_round_trip, "custom_tools"),
     ("18 跨厂商签名", foreign_seal_is_dropped, ""),
+    ("19 客户端执行的工具往返", client_tools_round_trip, "custom_tools"),
+    ("20 点名的工具没了", gone_tool_is_not_forced, ""),
 ];
 
 #[test]
 fn conversion_is_consistent() {
     let mut wrong = Vec::new();
     for off in ["", "signature", "reasoning_carry", "custom_tools", "cache_marks", "loss_report"] {
-        let kit = Kit::new(&if off.is_empty() { json!({}) } else { json!({ off: false }) });
+        let kit = Kit::new(&if off.is_empty() {
+            json!({"hosted_tools": "drop"})
+        } else {
+            json!({"hosted_tools": "drop", off: false})
+        });
         for (name, run, switch) in CASES {
             let changes = !off.is_empty() && switch == off;
             match run(&kit) {

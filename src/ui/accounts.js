@@ -36,6 +36,7 @@ function accountRow(channel, account) {
   return h('tr', { key: account.id },
     h('td', h('div.tight',
       h('div.row', h('span.dot', { class: dot }), h('button.plain.wrap', { onclick: () => accountDialog(channel.id, account.id) }, account.label), h('span.badge.calm', kindOf(account)), account.plan && h('span.badge.calm', account.plan)),
+      health(account.recent),
       h('span.sub.wrap', { title: why }, [text, account.email !== account.label && account.email, account.key_tail && '…' + account.key_tail, expiry(account)].filter(Boolean).join(' · ')),
       (account.limited || []).map(limit => h('span.sub.wrap', { key: limit.what }, t('{0} 暂时不用，{1}恢复', limit.what, until(limit.until_ms)))),
       account.notice && h('span.err.sub.wrap', account.notice),
@@ -89,8 +90,12 @@ function accountDialog(channelId, id) {
           { path: path('proxy'), type: 'text', label: t('代理'), value: account.proxy, hint: PROXY_HINT() },
         ].filter(Boolean)),
         h('details', h('summary', t('额外的请求头')), form('headers' + id, [
-          { path: path('headers'), type: 'map', label: t('请求头'), value: account.headers, names: [t('名字'), t('值')], hint: account.headers ? undefined : t('读不到已有的请求头。在这里保存会整组换掉它们。') },
-        ])),
+          { path: path('headers'), type: 'map', label: t('请求头'), value: account.headers, names: [t('名字'), t('值')], hint: t('已有的值只露出末尾。不动它就不会变。') },
+        ], { before: set => {
+          const hidden = Object.entries(set[path('headers')] || {}).find(([name, value]) => value.startsWith('••••') && account.headers[name] !== value);
+          if (hidden) throw new Error(t('{0} 的值要重新填。改了名字或只改几个字，原来的值就对不上了。', hidden[0]));
+          return true;
+        } })),
         views('account').map(found => pluginView(found, id, 168)),
         h('div.row', remover(t('删除账号'), key, t('删除「{0}」，它的密钥或登录也一起删。', account.label), async () => {
           await api('DELETE', 'accounts/' + id);
