@@ -601,8 +601,11 @@ impl Relay {
             let message = self.log.masked(reason.clone());
             let native = cut_event(self.log.record().req.protocol, &message);
             let told = match &mut self.answer.pipe {
+                // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {
+                    let before = self.answer.ready.len();
                     convert.event(event::CUT, reason.as_bytes(), &mut self.answer.ready).is_ok()
+                        && self.answer.ready.len() > before
                 }
                 _ => false,
             };

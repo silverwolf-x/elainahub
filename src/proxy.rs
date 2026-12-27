@@ -1075,10 +1075,6 @@ impl Flow<'_> {
     /// 把一个响应交给客户端。之后不再换上游。
     fn deliver(mut self, mut answer: Answer, outcome: u8) -> Response<Body> {
         let failed = outcome == outcome::ERROR;
-        if failed {
-            self.log.keep_request();
-        }
-        self.upload.release();
         if failed && matches!(answer.pipe, Pipe::Convert(_)) {
             // 上游的错误是另一种协议的形状，客户端读不懂，换成它自己的。
             let status = match answer.head.status.is_success() {
@@ -1093,6 +1089,10 @@ impl Flow<'_> {
             }
             return response;
         }
+        if failed {
+            self.log.keep_request();
+        }
+        self.upload.release();
         let headers = &mut answer.head.headers;
         if let Pipe::Convert(_) = &answer.pipe {
             headers.remove(CONTENT_LENGTH);
