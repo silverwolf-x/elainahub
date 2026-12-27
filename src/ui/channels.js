@@ -189,10 +189,13 @@ function addBox() {
   const finish = async made => {
     await refresh();
     done();
+    // 换页会关掉所有弹窗，所以弹窗等换完页再开。
+    addEventListener('hashchange', () => {
+      if (made.accounts?.rejected?.length || made.accounts?.notes?.length) report(made.accounts);
+      if (made.login) loginDialog(made.id, chosen?.id === 'anthropic' ? 'claude' : 'codex', made.login, true);
+    }, { once: true });
     go('channels', made.id);
-    if (made.accounts?.rejected?.length || made.accounts?.notes?.length) report(made.accounts);
-    if (made.login) loginDialog(made.id, chosen?.id === 'anthropic' ? 'claude' : 'codex', made.login, true);
-    else toast(t('渠道已添加'));
+    if (!made.login) toast(t('渠道已添加'));
   };
   const byPreset = login => run(key, async () => finish(await api('POST', 'upstreams', { preset: chosen.id, login, ...((login === 'api_key' || login === 'setup_token') && { keys }) })));
   const plain = detect => run(key, async () => {
