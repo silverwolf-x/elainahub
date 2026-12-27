@@ -77,6 +77,13 @@ pub(super) fn resume(app: &App) -> Outcome {
     Ok(list(app))
 }
 
+/// 价格插件关着时没有价表，也不联网。
+pub(super) async fn prices(app: &App, refresh: bool) -> Outcome {
+    let plugins = app.snapshot().plugins.clone();
+    let all = if refresh { plugins.refresh_prices().await } else { plugins.prices().await };
+    all.map_err(plugin_failed)
+}
+
 pub(super) async fn action(app: &App, id: &str, name: &str, body: &[u8]) -> Outcome {
     let args: Value = parse(body)?;
     let plugins = app.snapshot().plugins.clone();
