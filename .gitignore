@@ -3,6 +3,7 @@
 
 # 构建产物
 /target/
+Cargo.lock
 node_modules/
 /ui/dist/
 
@@ -11,6 +12,7 @@ node_modules/
 .env.*
 !.env.example
 /config.toml
+/data/
 *.enc
 master.key
 *.db

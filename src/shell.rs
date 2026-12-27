@@ -1,0 +1,517 @@
+use elainahub::Gateway;
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use webview2_com::{
+    take_pwstr, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler,
+};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    GetLastError, E_POINTER, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const CONTROL_MESSAGE: PCWSTR = w!("elainahub.control");
+const CONTROL_SHOW: usize = 0;
+const CONTROL_QUIT: usize = 1;
+const TRAY_MESSAGE: u32 = WM_APP + 1;
+const TRAY_ID: u32 = 1;
+const MENU_OPEN: i32 = 1;
+const MENU_QUIT: i32 = 2;
+const RUNTIME_MISSING: &str = "未检测到 Microsoft Edge WebView2 运行时。\n请从官方地址下载安装后重新打开 elainahub：\nhttps://developer.microsoft.com/microsoft-edge/webview2/";
+
+pub fn message_box(text: &str) {
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), w!("elainahub"), MB_ICONERROR | MB_SETFOREGROUND);
+    }
+}
+
+pub fn set_dpi_awareness() -> Result<(), String> {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+        .map_err(|e| format!("无法设置 DPI 感知：{e}"))
+}
+
+/// One instance per data directory: the mutex and the window class share a name derived from it.
+pub struct Instance {
+    name: HSTRING,
+    pub already_running: bool,
+}
+
+impl Instance {
+    pub fn claim(data_dir: &Path) -> Result<Self, String> {
+        let canonical = std::fs::canonicalize(data_dir)
+            .map_err(|e| format!("无法访问数据目录 {}：{e}", data_dir.display()))?;
+        let hash = canonical
+            .to_string_lossy()
+            .to_lowercase()
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        let name = HSTRING::from(format!("elainahub-{hash:016x}"));
+        let mutex = HSTRING::from(format!("Local\\elainahub-{hash:016x}"));
+        unsafe { CreateMutexW(None, false, &mutex) }
+            .map_err(|e| format!("无法创建单实例锁：{e}"))?;
+        let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // The uninstaller waits on this fixed name, whatever the data directory is.
+        unsafe { CreateMutexW(None, false, w!("Local\\elainahub-running")) }
+            .map_err(|e| format!("无法创建运行标记：{e}"))?;
+        Ok(Self { name, already_running })
+    }
+
+    pub fn activate(&self) -> Result<(), String> {
+        let message = unsafe { RegisterWindowMessageW(CONTROL_MESSAGE) };
+        // The first instance may still be starting its gateway, so its window can lag the mutex.
+        for _ in 0..50 {
+            if let Ok(hwnd) = unsafe { FindWindowW(&self.name, PCWSTR::null()) } {
+                let mut process = 0;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut process));
+                    // Refused when we are not the foreground process; the window then only flashes.
+                    let _ = AllowSetForegroundWindow(process);
+                    return PostMessageW(Some(hwnd), message, WPARAM(CONTROL_SHOW), LPARAM(0))
+                        .map_err(|e| format!("无法唤起已运行的窗口：{e}"));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err("elainahub 已在运行，但没有可打开的窗口（可能处于无窗口模式）。".into())
+    }
+}
+
+enum Web {
+    Closed,
+    Pending(u64),
+    Ready(ICoreWebView2Controller),
+}
+
+struct App {
+    hwnd: HWND,
+    user_data: HSTRING,
+    url: HSTRING,
+    icon: HICON,
+    control_message: u32,
+    taskbar_message: u32,
+    gateway: RefCell<Option<Gateway>>,
+    web: RefCell<Web>,
+    generation: Cell<u64>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+impl App {
+    // No RefCell borrow is held across a Win32 or COM call: those can re-enter the window procedure.
+    fn controller(&self) -> Option<ICoreWebView2Controller> {
+        match &*self.web.borrow() {
+            Web::Ready(controller) => Some(controller.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_pending(&self, generation: u64) -> bool {
+        matches!(*self.web.borrow(), Web::Pending(current) if current == generation)
+    }
+
+    fn report(&self, what: &str, result: windows::core::Result<()>) {
+        if let Err(e) = result {
+            let title = HSTRING::from(format!("elainahub - {what}失败：{e}"));
+            if unsafe { SetWindowTextW(self.hwnd, &title) }.is_err() {
+                message_box(&title.to_string_lossy());
+            }
+        }
+    }
+
+    fn show(self: &Rc<Self>) {
+        unsafe {
+            let command = if IsIconic(self.hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
+            let _ = ShowWindow(self.hwnd, command);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.open_web();
+    }
+
+    fn open_web(self: &Rc<Self>) {
+        if !matches!(*self.web.borrow(), Web::Closed) {
+            return;
+        }
+        let generation = self.generation.get() + 1;
+        self.generation.set(generation);
+        *self.web.borrow_mut() = Web::Pending(generation);
+        let app = self.clone();
+        let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+            move |result, environment| {
+                if app.is_pending(generation) {
+                    let created = result
+                        .and_then(|()| environment.ok_or_else(|| E_POINTER.into()))
+                        .and_then(|environment| app.create_controller(environment, generation));
+                    if let Err(e) = created {
+                        app.web_failed(e);
+                    }
+                }
+                Ok(())
+            },
+        ));
+        let started = unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &self.user_data,
+                None::<&ICoreWebView2EnvironmentOptions>,
+                &handler,
+            )
+        };
+        if let Err(e) = started {
+            self.web_failed(e);
+        }
+    }
+
+    fn create_controller(
+        self: &Rc<Self>,
+        environment: ICoreWebView2Environment,
+        generation: u64,
+    ) -> windows::core::Result<()> {
+        let app = self.clone();
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |result, controller| {
+                let created: windows::core::Result<ICoreWebView2Controller> =
+                    result.and_then(|()| controller.ok_or_else(|| E_POINTER.into()));
+                match created {
+                    // The window went to the tray while WebView2 was starting.
+                    Ok(controller) if !app.is_pending(generation) => {
+                        app.report("关闭界面", unsafe { controller.Close() });
+                    }
+                    Ok(controller) => {
+                        if let Err(e) = app.attach(controller) {
+                            app.web_failed(e);
+                        }
+                    }
+                    Err(e) if app.is_pending(generation) => app.web_failed(e),
+                    Err(_) => {}
+                }
+                Ok(())
+            },
+        ));
+        unsafe { environment.CreateCoreWebView2Controller(self.hwnd, &handler) }
+    }
+
+    fn attach(&self, controller: ICoreWebView2Controller) -> windows::core::Result<()> {
+        *self.web.borrow_mut() = Web::Ready(controller.clone());
+        unsafe {
+            let mut bounds = RECT::default();
+            GetClientRect(self.hwnd, &mut bounds)?;
+            controller.SetBounds(bounds)?;
+            controller.SetIsVisible(!IsIconic(self.hwnd).as_bool())?;
+            let webview = controller.CoreWebView2()?;
+            if !cfg!(debug_assertions) {
+                let settings = webview.Settings()?;
+                settings.SetAreDevToolsEnabled(false)?;
+                settings.SetAreDefaultContextMenusEnabled(false)?;
+            }
+            webview.Navigate(&self.url)?;
+            controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+        }
+    }
+
+    fn close_web(&self) {
+        let previous = std::mem::replace(&mut *self.web.borrow_mut(), Web::Closed);
+        if let Web::Ready(controller) = previous {
+            self.report("关闭界面", unsafe { controller.Close() });
+        }
+    }
+
+    fn web_failed(&self, error: windows::core::Error) {
+        self.close_web();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        message_box(&format!("无法打开界面：{error}\n网关仍在运行，可从托盘图标重试或退出。"));
+    }
+
+    fn hide_to_tray(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.close_web();
+    }
+
+    fn destroy(&self) {
+        self.report("关闭窗口", unsafe { DestroyWindow(self.hwnd) });
+    }
+
+    fn shutdown_gateway(&self) {
+        let gateway = self.gateway.borrow_mut().take();
+        if let Some(gateway) = gateway {
+            gateway.shutdown();
+        }
+    }
+
+    fn tray_data(&self) -> NOTIFYICONDATAW {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: TRAY_MESSAGE,
+            hIcon: self.icon,
+            ..Default::default()
+        };
+        for (slot, unit) in data.szTip.iter_mut().zip("elainahub".encode_utf16()) {
+            *slot = unit;
+        }
+        data
+    }
+
+    fn add_tray(&self) {
+        if !unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray_data()) }.as_bool() {
+            self.report("添加托盘图标", Err(windows::core::Error::from_thread()));
+        }
+    }
+
+    fn tray_menu(self: &Rc<Self>) {
+        let chosen = (|| -> windows::core::Result<i32> {
+            unsafe {
+                let menu = CreatePopupMenu()?;
+                AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("打开"))?;
+                AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("退出"))?;
+                let mut at = POINT::default();
+                GetCursorPos(&mut at)?;
+                // Without foreground status the menu does not close on an outside click.
+                let _ = SetForegroundWindow(self.hwnd);
+                let chosen = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    at.x,
+                    at.y,
+                    None,
+                    self.hwnd,
+                    None,
+                );
+                PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0))?;
+                DestroyMenu(menu)?;
+                Ok(chosen.0)
+            }
+        })();
+        match chosen {
+            Ok(MENU_OPEN) => self.show(),
+            Ok(MENU_QUIT) => self.destroy(),
+            Ok(_) => {}
+            Err(e) => self.report("打开托盘菜单", Err(e)),
+        }
+    }
+
+    fn handle(self: &Rc<Self>, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        match message {
+            WM_SIZE => {
+                if let Some(controller) = self.controller() {
+                    let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+                    let resized = unsafe {
+                        controller.SetIsVisible(!minimized).and_then(|()| {
+                            if minimized {
+                                return Ok(());
+                            }
+                            let mut bounds = RECT::default();
+                            GetClientRect(self.hwnd, &mut bounds)?;
+                            controller.SetBounds(bounds)
+                        })
+                    };
+                    self.report("调整界面大小", resized);
+                }
+            }
+            WM_MOVE => {
+                if let Some(controller) = self.controller() {
+                    self.report("移动界面", unsafe { controller.NotifyParentWindowPositionChanged() });
+                }
+            }
+            WM_SETFOCUS => {
+                if let Some(controller) = self.controller() {
+                    let focused = unsafe {
+                        controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+                    };
+                    self.report("切换焦点", focused);
+                }
+            }
+            WM_DPICHANGED => {
+                // SAFETY: for WM_DPICHANGED, lparam points to the suggested window rectangle.
+                let to = unsafe { *(lparam.0 as *const RECT) };
+                let moved = unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        None,
+                        to.left,
+                        to.top,
+                        to.right - to.left,
+                        to.bottom - to.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+                self.report("适配缩放", moved);
+            }
+            WM_CLOSE => {
+                let to_tray = self.gateway.borrow().as_ref().is_some_and(|g| g.close_to_tray());
+                if to_tray {
+                    self.hide_to_tray();
+                } else {
+                    self.destroy();
+                }
+                return Some(LRESULT(0));
+            }
+            // Sign-out, shutdown and the installer's Restart Manager may kill us right after this.
+            WM_ENDSESSION if wparam.0 != 0 => {
+                self.shutdown_gateway();
+                self.destroy();
+                return Some(LRESULT(0));
+            }
+            WM_DESTROY => {
+                self.close_web();
+                unsafe {
+                    // Fails only when the icon was never added.
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
+                    PostQuitMessage(0);
+                }
+                return Some(LRESULT(0));
+            }
+            TRAY_MESSAGE => {
+                match lparam.0 as u32 {
+                    WM_LBUTTONUP => self.show(),
+                    WM_RBUTTONUP => self.tray_menu(),
+                    _ => {}
+                }
+                return Some(LRESULT(0));
+            }
+            m if m == self.control_message => {
+                match wparam.0 {
+                    CONTROL_SHOW => self.show(),
+                    CONTROL_QUIT => self.destroy(),
+                    _ => {}
+                }
+                return Some(LRESULT(0));
+            }
+            // Explorer restarted and dropped every tray icon.
+            m if m == self.taskbar_message => self.add_tray(),
+            _ => {}
+        }
+        None
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let app = APP.with(|app| app.borrow().clone());
+    match app.and_then(|app| app.handle(message, wparam, lparam)) {
+        Some(result) => result,
+        None => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+/// Runs the window until the user quits, then shuts the gateway down.
+pub fn run(gateway: Gateway, data_dir: &Path, instance: &Instance) -> Result<(), String> {
+    let app = match create(gateway.url(), data_dir, instance) {
+        Ok(app) => app,
+        Err(e) => {
+            gateway.shutdown();
+            return Err(e);
+        }
+    };
+    *app.gateway.borrow_mut() = Some(gateway);
+    APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
+    app.add_tray();
+    app.show();
+
+    let mut message = MSG::default();
+    let result = loop {
+        match unsafe { GetMessageW(&mut message, None, 0, 0) }.0 {
+            0 => break Ok(()),
+            -1 => break Err(format!("消息循环出错：{}", windows::core::Error::from_thread())),
+            _ => unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            },
+        }
+    };
+    app.shutdown_gateway();
+    APP.with(|slot| slot.borrow_mut().take());
+    result
+}
+
+fn create(url: String, data_dir: &Path, instance: &Instance) -> Result<Rc<App>, String> {
+    let mut version = PWSTR::null();
+    let found = unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) };
+    if found.is_err() || take_pwstr(version).is_empty() {
+        return Err(RUNTIME_MISSING.into());
+    }
+    let failed = |e: windows::core::Error| format!("无法创建窗口：{e}");
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(failed)?;
+        let module = HINSTANCE(GetModuleHandleW(PCWSTR::null()).map_err(failed)?.0);
+        // Resource id 1 is what build.rs gives the icon.
+        let resource = PCWSTR(1 as *const u16);
+        let large = LoadIconW(Some(module), resource).map_err(failed)?;
+        let small = LoadImageW(
+            Some(module),
+            resource,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map_err(failed)?;
+        let small = HICON(small.0);
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: module,
+            hIcon: large,
+            hIconSm: small,
+            hCursor: LoadCursorW(None, IDC_ARROW).map_err(failed)?,
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+            lpszClassName: PCWSTR(instance.name.as_ptr()),
+            ..Default::default()
+        };
+        if RegisterClassExW(&class) == 0 {
+            return Err(failed(windows::core::Error::from_thread()));
+        }
+        let dpi = GetDpiForSystem() as i32;
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            &instance.name,
+            w!("elainahub"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1100 * dpi / 96,
+            760 * dpi / 96,
+            None,
+            None,
+            Some(module),
+            None,
+        )
+        .map_err(failed)?;
+        Ok(Rc::new(App {
+            hwnd,
+            user_data: HSTRING::from(data_dir.join("webview").as_path()),
+            url: HSTRING::from(url),
+            icon: small,
+            control_message: RegisterWindowMessageW(CONTROL_MESSAGE),
+            taskbar_message: RegisterWindowMessageW(w!("TaskbarCreated")),
+            gateway: RefCell::new(None),
+            web: RefCell::new(Web::Closed),
+            generation: Cell::new(0),
+        }))
+    }
+}

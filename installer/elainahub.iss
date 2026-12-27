@@ -1,0 +1,76 @@
+#ifndef AppVersion
+  #define AppVersion "0.0.0"
+#endif
+
+[Setup]
+AppId={{7C1B5E0A-3F62-4B8E-9D4A-E1A1A0B5C2D7}
+AppName=elainahub
+AppVersion={#AppVersion}
+AppPublisher=silverwolf-x
+DefaultDirName={localappdata}\Programs\elainahub
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir=..\dist
+OutputBaseFilename=elainahub-setup-x64
+SetupIconFile=..\assets\icon.ico
+UninstallDisplayIcon={app}\elainahub.exe
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+RestartApplications=no
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+chinesesimplified.RemoveData=是否同时删除用户数据（渠道配置和请求日志）？%n%n%1
+english.RemoveData=Also delete your data (channel settings and request logs)?%n%n%1
+chinesesimplified.RemoveFailed=部分数据无法删除，请手动删除：%n%n%1
+english.RemoveFailed=Some data could not be deleted. Please delete it manually:%n%n%1
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "..\dist\app\elainahub.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\app\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\app\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\elainahub"; Filename: "{app}\elainahub.exe"
+Name: "{autodesktop}\elainahub"; Filename: "{app}\elainahub.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\elainahub.exe"; Description: "{cm:LaunchProgram,elainahub}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  I: Integer;
+  DataDir: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    { wParam 1 asks every running window to quit; see src/shell.rs. }
+    PostBroadcastMessage(RegisterWindowMessage('elainahub.control'), 1, 0);
+    for I := 1 to 100 do
+    begin
+      if not CheckForMutexes('elainahub-running') then
+        Break;
+      Sleep(100);
+    end;
+  end;
+  if CurUninstallStep = usPostUninstall then
+  begin
+    DataDir := ExpandConstant('{localappdata}\elainahub');
+    if DirExists(DataDir) then
+      if SuppressibleMsgBox(FmtMessage(CustomMessage('RemoveData'), [DataDir]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
+        if not DelTree(DataDir, True, True, True) then
+          SuppressibleMsgBox(FmtMessage(CustomMessage('RemoveFailed'), [DataDir]), mbError, MB_OK, IDOK);
+  end;
+end;
