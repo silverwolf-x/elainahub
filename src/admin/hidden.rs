@@ -61,7 +61,15 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
             past.push((checked_at_ms, tokens));
             past.drain(..past.len().saturating_sub(PAST));
             all.retain(|c| !mine(c));
-            all.push(HiddenCheck { account, model: model.into(), tokens, checked_at_ms, error: String::new(), past, request });
+            all.push(HiddenCheck {
+                account,
+                model: model.into(),
+                tokens,
+                checked_at_ms,
+                error: String::new(),
+                past,
+                request,
+            });
         }
         Err(error) => match all.iter_mut().find(|c| mine(c)) {
             Some(old) => old.error = error,

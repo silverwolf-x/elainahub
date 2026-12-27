@@ -272,7 +272,7 @@ pub(super) async fn rediscover(app: &Arc<App>, id: u32, again: Again) -> Outcome
         let measured = measured.map_err(|why| app.secrets.mask(why));
         app.update(None, |draft| {
             let entry = draft.cache.entry(id).or_default();
-            if let (Ok(tokens), Some(discovery)) = (&measured, &mut entry.discovery) {
+            if let (Ok((tokens, _)), Some(discovery)) = (&measured, &mut entry.discovery) {
                 discovery.hidden_tokens = tokens.filter(|n| *n > hidden::THRESHOLD);
             }
             hidden::note(&mut entry.hidden, account, &model, measured);

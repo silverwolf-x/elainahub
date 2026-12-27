@@ -59,7 +59,8 @@ function follow() {
   if (route.page === 'requests' && route.args[0]) openRequest(route.args[0]);
   else for (const dialog of [...dialogs]) closeDialog(dialog);
   draw();
-  if (turn) main.scrollTop = opening ? 0 : listAt;
+  // 页面在下一帧才画好，画完再挪。
+  if (turn) requestAnimationFrame(() => { main.scrollTop = opening ? 0 : listAt; });
 }
 
 let listAt = 0;

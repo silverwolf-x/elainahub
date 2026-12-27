@@ -348,7 +348,12 @@ async fn connect(client: HttpClient, origin: &str) -> Result<(), (Option<String>
             Some(proxy) => (Some(proxy), explain(&e)),
             None => (None, format!("{}（{}）", explain(&e), chain(&e))),
         })?;
-        response.into_body().collect().await.map(|_| ()).map_err(|e| (None, format!("{}（{}）", explain(&e), chain(&e))))
+        response
+            .into_body()
+            .collect()
+            .await
+            .map(|_| ())
+            .map_err(|e| (None, format!("{}（{}）", explain(&e), chain(&e))))
     };
     tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| (None, "10 秒超时".to_string()))?
 }
