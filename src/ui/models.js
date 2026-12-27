@@ -60,9 +60,13 @@ function modelDialog(old, fresh = !old) {
     if (tier.some(one => one.targets.some(target => !Number.isInteger(target.weight) || target.weight < 0 || target.weight > 65535))) throw new Error(t('权重要填 0 到 65535 的整数。'));
     const set = fresh || name !== old.name ? { [at('model', name)]: { tier } } : { [at('model', name, 'tier')]: tier };
     if (!fresh && name !== old.name) set[at('model', old.name)] = null;
+    const sent = JSON.stringify(draft);
     await configure(set);
-    closeDialog(dialog);
     toast(t('已保存'));
+    if (JSON.stringify(draft) === sent) return closeDialog(dialog);
+    // 保存期间又改了：窗口留着，接着改刚存下的那一份。
+    old = state.models.find(model => model.name === name) || { name, tier };
+    fresh = false;
   };
   const target = (tier, one) => h('div.target', { key: one.id },
     h('span', { 'aria-hidden': 'true' }, '·'),

@@ -54,16 +54,17 @@ function channelItem(channel, tied, index, chosen, grip) {
       } }, tied ? t('分开') : t('和上一个并列'))));
 }
 
+async function rediscover(channel) {
+  await api('POST', 'upstreams/' + channel.id + '/rediscover');
+  await refresh();
+}
 function channelDetail(channel, tab) {
   const tabs = [['accounts', t('账号'), accountsTab], ['models', t('模型'), modelsTab], ['watch', t('观测'), watchTab], ['settings', t('设置'), settingsTab]];
   const [current,, body] = tabs.find(([name]) => name === tab) || tabs[0];
   const checking = 'rediscover' + channel.id;
   return [
     h('div.bar', h('a.button.back', { href: to('channels') }, t('返回')), h('h2.wrap', channel.name), vendor(channel), endpoints(channel),
-      action(t('重新检测'), checking, async () => {
-        await api('POST', 'upstreams/' + channel.id + '/rediscover');
-        await refresh();
-      }, { ok: t('检测完了'), title: t('重新看地址支持哪些接口和模型') })),
+      action(t('重新检测'), checking, () => rediscover(channel), { ok: t('检测完了'), title: t('重新看地址支持哪些接口和模型') })),
     trouble(checking),
     h('nav.tabs', { 'aria-label': channel.name }, tabs.map(([name, label]) => h('a', { href: to('channels', channel.id, name), 'aria-current': name === current && 'page' }, label))),
     guarded('channel-' + current, () => body(channel)),
@@ -146,10 +147,7 @@ function settingsTab(channel) {
       { path: path('allow_private'), type: 'bool', label: t('允许内网地址'), value: channel.allow_private, hint: t('地址在本机或局域网时打开。') },
     ], { save: async (set, revision) => {
       await configure(set, revision);
-      if (path('base_url') in set) {
-        await api('POST', 'upstreams/' + channel.id + '/rediscover');
-        await refresh();
-      }
+      if (path('base_url') in set && !await run('rediscover' + channel.id, () => rediscover(channel))) toast(t('地址存好了，但没检测成。请点上面的「重新检测」。'), 'warn');
     } }),
     h('details', h('summary', t('手写接口和模型')), form('manual' + channel.id, [
       ...Object.entries(PROTOCOLS).map(([protocol, [, name]]) => ({ path: at('upstream', channel.id, 'endpoints', protocol), type: 'text', label: t('{0} 的地址', name), value: manual(protocol) ? found(protocol).prefix : null, placeholder: found(protocol)?.prefix || 'https://…', hint: manual(protocol) ? t('手写的。清空就改回自动检测的。') : undefined })),
