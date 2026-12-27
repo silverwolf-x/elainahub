@@ -346,7 +346,31 @@ enum Answer {
     Live(Response<Body>),
 }
 
+#[derive(Deserialize)]
+struct Ticket {
+    ticket: String,
+}
+
+/// 用托盘给的一次性口令换管理口令。
+async fn session(app: &App, headers: &HeaderMap, body: Incoming) -> Outcome {
+    let refused = || {
+        let en = "This link has already been used or has expired. Open the page from the tray again.";
+        Failure::new(StatusCode::FORBIDDEN, "ticket", "这个链接用过了或已过期，请从托盘重新打开", en)
+    };
+    if !same_site(headers, &app.config().allowed_hosts) {
+        return Err(refused());
+    }
+    let body = Limited::new(body, 1024).collect().await;
+    let body = body.map_err(|e| Failure::bad(format!("读取请求失败：{e}")))?.to_bytes();
+    let token = app.redeem(&parse::<Ticket>(&body)?.ticket).ok_or_else(refused)?;
+    Ok(json!({ "token": token }))
+}
+
 async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) -> Result<Answer, Failure> {
+    // 还没有口令，只查来源。
+    if (parts.method.as_str(), path) == ("POST", &["session"][..]) {
+        return session(app, &parts.headers, body).await.map(Answer::Key);
+    }
     let caller = caller(app, &parts.headers)?;
     if caller == Caller::Detector && !matches!(path, ["facts" | "findings"]) {
         return Err(Failure::new(

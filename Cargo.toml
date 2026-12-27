@@ -81,8 +81,12 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
+log = { version = "0.4", features = ["std"] }
 memchr = "2"
 notify = { path = "plugins/notify", optional = true }
+nsh-base = { version = "0.11", default-features = false }
+nsh-core = "0.11"
+nsh-platform-windows = { version = "0.11", default-features = false }
 percent-encoding = "2"
 probe = { path = "plugins/probe", optional = true }
 quota-forecast = { path = "plugins/quota-forecast", optional = true }
@@ -95,7 +99,6 @@ tokio = { version = "1", default-features = false, features = ["io-util", "macro
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
-webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

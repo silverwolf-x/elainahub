@@ -43,6 +43,10 @@ Source: "..\dist\app\README.md"; DestDir: "{app}"; Flags: ignoreversion
 ; 外部插件放进数据目录，装好后都没启用。文件换过之后，用过它的人要在插件页再确认一次。
 Source: "..\dist\app\data\plugins\*.dll"; DestDir: "{localappdata}\elainahub\plugins"; Flags: ignoreversion
 
+; 托盘菜单里打开过“开机启动”就有这一项。
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "elainahub"; Flags: uninsdeletevalue
+
 [UninstallDelete]
 ; 程序运行时复制出来的那份。配置和日志由下面的提问决定。
 Type: filesandordirs; Name: "{localappdata}\elainahub\plugins\.loaded"

@@ -250,7 +250,6 @@ const EN = {
   '模型，不填就自动选': 'Model, empty picks one',
   '只给你看，不改任何客户端的文件。复制时会带上真的密钥。': 'For reading only: no client file is changed. Copying fills in the real key.',
   '窗口和网络': 'Window and network',
-  '关窗口时留在托盘': 'Keep running in the tray when closed',
   '监听地址': 'Listen address',
   '重启后生效。': 'Takes effect after a restart.',
   '现在用的是 {0}。': 'Now using {0}.',
