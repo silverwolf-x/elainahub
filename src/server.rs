@@ -194,7 +194,8 @@ fn take_credentials(headers: &mut HeaderMap, snapshot: &Snapshot) -> (HeaderMap,
             .filter(|value| {
                 // `sk-ant-oat` 是 Claude 登录，其余 `sk-` 开头的是 API 密钥。
                 bearer(value).is_some_and(|token| {
-                    client_of(snapshot, token).is_none() && (!token.starts_with(b"sk-") || token.starts_with(b"sk-ant-oat"))
+                    client_of(snapshot, token).is_none()
+                        && (!token.starts_with(b"sk-") || token.starts_with(b"sk-ant-oat"))
                 })
             })
             .cloned(),
