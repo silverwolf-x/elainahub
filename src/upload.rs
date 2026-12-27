@@ -18,6 +18,8 @@ use crate::scan::Scan;
 pub const MAX_BODY: u64 = 64 * 1024 * 1024;
 /// 全进程留着等重放的请求体，合起来最多这么多。
 const MAX_KEPT: u64 = 128 * 1024 * 1024;
+/// 超过它的请求体，换到另一个任务里归还内存。
+const LARGE: u64 = 64 * 1024;
 
 static KEPT: AtomicU64 = AtomicU64::new(0);
 
@@ -251,7 +253,12 @@ impl Upload {
         let mut state = self.lock();
         state.keep = false;
         state.share = Share::default();
-        state.chunks = Vec::new();
+        let (chunks, large) = (std::mem::take(&mut state.chunks), state.received > LARGE);
+        drop(state);
+        // 归还大块内存要几十微秒。当前任务写完回复头才会轮到新任务，不挡首块。
+        if large && let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(async move { drop(chunks) });
+        }
     }
 }
 

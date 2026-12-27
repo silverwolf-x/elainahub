@@ -968,15 +968,16 @@ impl Flow<'_> {
         if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
             return Err(Unsendable::Convert("没有插件能把这个请求转成渠道的协议".into()));
         }
+        // 同协议只有带着我们自己的签名标记时才需要清洗。标记来自转换，没有候选会转换就不找，正文照样边收边发。
+        let same = target == self.protocol;
         if let Some(converter) = converter
             && self.generates
+            && (!same || self.snapshot.routes.mixed(self.protocol))
         {
             let whole = match &self.stripped {
                 Some((body, _)) => body.clone(),
                 None => self.whole().await.map_err(Unsendable::Unread)?,
             };
-            // 同协议只有带着我们自己的签名标记时才需要清洗。
-            let same = target == self.protocol;
             if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
