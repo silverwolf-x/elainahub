@@ -56,6 +56,7 @@ public static class Win {
         EnumChildWindows(parent, (h, l) => { all.Append(Title(h)).Append(' '); return true; }, IntPtr.Zero);
         return all.ToString();
     }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
     public static string Title(IntPtr h) { var s = new StringBuilder(512); GetWindowText(h, s, 512); return s.ToString(); }
 }
 '@
@@ -566,7 +567,9 @@ try {
         Save-Screen 'window-dark' $hwnd
         $dark = Get-CaptionBrightness $hwnd
         Set-ItemProperty $themes AppsUseLightTheme 1 -Type DWord
-        [void][Win]::PostMessage($hwnd, 0x1A, 0, 0)
+        # WM_SETTINGCHANGE cannot be posted, only sent.
+        $answer = [IntPtr]::Zero
+        if ([Win]::SendMessageTimeout($hwnd, 0x1A, 0, 0, 2, 5000, [ref]$answer) -eq [IntPtr]::Zero) { throw 'the window did not take WM_SETTINGCHANGE' }
         Start-Sleep -Seconds 2
         Save-Screen 'window-back-to-light' $hwnd
         $light = Get-CaptionBrightness $hwnd
