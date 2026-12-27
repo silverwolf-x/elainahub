@@ -54,7 +54,7 @@ impl Notices {
 
     /// 最严重的在前。
     pub fn list(&self) -> Vec<Banner> {
-        let mut all: Vec<Banner> = self.lock().values().cloned().collect();
+        let all: Vec<Banner> = self.lock().values().cloned().collect();
         // 几个渠道同一个原因，并成一条。时间 O(横幅数²)。
         let cause = |b: &Banner| {
             let tail = b.message_zh.split_once('」')?.1.to_owned();
