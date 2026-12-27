@@ -1,0 +1,67 @@
+# 0.1.1 之后的这一轮
+
+目标：网页和桌面客户端都好用；每个经过网关的请求都按官方美元价入账；价格和模型名自动同步。
+
+所有分支从 `next` 开，PR 发往 `next`，做完一起进 main。
+
+## 用户的决定
+
+- 桌面客户端用 NSH。浏览器打开网关地址，看到登录页，登录后是同一套功能的网页。
+- 点托盘图标弹出快览：今天的花费、请求数、各账号额度、最近的请求。用户的原话是“在后面这个夹里面展示类似这样的图”，没有收到图，按托盘理解。
+- 只按官方美元价计价，不要倍率。
+- 去掉没有意义的确认框。能撤销的直接做，再给“撤销”；只有删数据和作废密钥才问。
+- 不要接入指南。不要 GPT-5.5 的降智检测（`ft-lattice`）。
+- 占用保持很低。动画只用 CSS 的 transform 和 opacity，并遵守 prefers-reduced-motion。
+
+## 接口约定
+
+### A 入账
+
+- 所有发往上游的推理请求都写请求记录：客户端的、插件的、添加渠道时的探测、隐藏提示词检测、账号测试、界面上的手动测试。读模型列表和查余额不花钱，不记。
+- `Origin` 能说明来源：`client`、`plugin`、`probe`、`hidden`、`test`。请求列表的接口带 `origin`。渠道还没保存时，渠道编号是 0，名字写主机名。
+- `POST /api/try`，正文 `{channel_id, account_id?, model, text?}`，发一次真实的小请求，返回 `{request_id, status, ttft_ms, duration_ms, model_reported, usage, text, error?}`。
+
+### B 价格
+
+- `prices.yml` 改成每天跑，通过现有异常检查后，把价表推到分支 `prices` 的 `assets/prices.json`，不开 PR。
+- 插件清单新增 `[[feed]]`：地址、几小时取一次。主程序负责下载（只许 https、限大小、走总代理、带 ETag），存进数据目录，交给插件。校验不过就继续用旧的，并把原因显示出来。关掉插件就不联网。
+- `ft-cost` 用 feed 收价表，内嵌的那份垫底。
+- 去掉渠道倍率 `price_permille`。旧配置里有这一项时照常读，不报错，不再起作用。
+- 长上下文加价、低谷价、已公布的调价都由价表表达（`over`、`week`、`from`），逐项和官网核对。
+- `GET /api/prices` 返回 `{updated, fetched_ms, error, models}`，`POST /api/prices/refresh` 立即取。
+
+### C 模型名
+
+- 新配置 `[name."官方名"]`：`pattern`（正则）、`enabled`。默认规则内嵌，用户改过的覆盖默认的，删掉就回到默认。
+- 用 `regex-lite`。只在生成配置快照时匹配，请求路径上只查表。
+- 归一只合并写法：厂商前缀、大小写、标点、日期、中转加的后缀。版本不同、价格不同的模型不能合并。
+- 客户端用官方名或原来的名字都能请求。`/v1/models` 只列启用的官方名和没归类但启用的名字。停用的名字请求时回 404。
+- 每次尝试记下官方名（`Try` 和 SDK 的 `TryView` 各加一个字段），计价用它。
+- `/api/state` 加 `names: [{official, vendor, pattern, builtin, changed, enabled, members: [{channel_id, model}]}]` 和 `unnamed: [{model, channel_ids, enabled}]`。`POST /api/names/preview`，正文 `{pattern}`，返回会匹配到的名字，正则写错时说明错在哪。
+
+### D 更新
+
+- 配置 `[update]`：`channel`（`release` 或 `prerelease`）、`auto`（默认开，启动后和每 24 小时查一次）。
+- `GET /api/update` 返回 `{current, latest, newer, prerelease, notes, url, published_ms, checked_ms, asset: {name, size, digest}, installed, error}`。
+- `POST /api/update/check` 立即查。`POST /api/update/install` 只给安装版用：下载安装包，核对 GitHub 给的 SHA-256，对上了才运行。便携版给下载地址。
+
+### E 压测和清理
+
+- `bench` 不再链接网关，改为启动编译好的 `elainahub.exe --headless` 来测。现在是 269 秒，其中 238 秒在编译，要降到 27 秒以内。
+- 删掉 `ft-lattice` 和发布附件里的 `bench.exe`。
+
+### F 界面
+
+导航六项：概览、请求、渠道、模型、插件、设置。“关于”放在设置里。
+
+- **概览**：花费放在最前面，按今天、7 天、30 天切换，能按模型、渠道、客户端拆开。
+- **请求**：每行有花费和来源。点开看计费算式：各类 token 乘单价，写明用了长上下文价还是低谷价。
+- **渠道**：左边列表，右边详情。粘贴地址和密钥就自动检测并添加，一步完成。每个账号和模型旁边有“测试”。
+- **模型**：按厂商分组，一行一个官方名，带开关。点开能改正则，边改边看匹配到谁。
+- **插件**：按 `group` 分组：客户端、选路、转换、计费、检测、记录、通知。清单新增必填的 `group`。每个插件一个详情页，设置、数据、按钮都在里面。
+- **检测**：能主动跑的检测集中放在插件页最上面，选渠道和模型就能跑，结果留在原处。
+- **设置**：网络、访问密钥、数据和备份、外观、关于。
+
+## 验收
+
+由没写代码的 agent 逐条实测。界面在 Actions 上截图，数据要极端：200 个渠道、2000 个模型、超长名字、全部失败、空数据、窄屏、深色、英文。
