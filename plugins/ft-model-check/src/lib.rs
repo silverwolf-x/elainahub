@@ -5,7 +5,7 @@
 mod names;
 
 use std::collections::HashMap;
-use std::mem::take;
+use std::mem::{replace, take};
 use std::sync::{Mutex, PoisonError};
 
 use elaina_plugin::{
@@ -109,22 +109,37 @@ fn lowered([sent, back]: [Option<&str>; 2], rank: Rank) -> Option<(&str, &str)> 
     (rank(back)? < rank(sent)?).then_some((sent, back))
 }
 
-/// 会话最近用的模型。满一代就丢掉更早的一代，查和写都是 O(1)。
+/// 会话一直在用的模型，和刚出现、还没有连着用两次的模型。
+#[derive(Default)]
+struct Used {
+    steady: String,
+    fresh: String,
+}
+
+/// 满一代就丢掉更早的一代，查和写都是 O(1)。
 #[derive(Default)]
 struct Sessions {
-    young: HashMap<u64, String>,
-    old: HashMap<u64, String>,
+    young: HashMap<u64, Used>,
+    old: HashMap<u64, Used>,
 }
 
 impl Sessions {
-    /// 记下新的，返回原来的。
-    fn swap(&mut self, session: u64, model: &str) -> Option<String> {
-        let before = self.young.remove(&session).or_else(|| self.old.remove(&session));
+    /// 新模型连着用了两次才算换，返回原来的。标题这类一次性的小请求混在中间不算。
+    fn changed(&mut self, session: u64, model: &str) -> Option<String> {
+        let mut used = self.young.remove(&session).or_else(|| self.old.remove(&session)).unwrap_or_default();
+        let mut before = None;
+        if used.steady == model {
+            used.fresh.clear();
+        } else if used.fresh == model {
+            before = Some(replace(&mut used.steady, take(&mut used.fresh)));
+        } else {
+            model.clone_into(&mut used.fresh);
+        }
         if self.young.len() >= SESSIONS / 2 {
             self.old = take(&mut self.young);
         }
-        self.young.insert(session, model.to_owned());
-        before
+        self.young.insert(session, used);
+        before.filter(|b| !b.is_empty())
     }
 }
 
@@ -200,12 +215,11 @@ impl Check {
     }
 
     /// 同一会话里客户端自己换了模型，单列一条，不算上游的问题。每个会话的每种换法只记一次。
-    /// 标题这类辅助请求本来就用别的模型，不看。
     fn session(&self, view: &RecordView<'_>, last: &TryView<'_>, out: &Out) {
         let (request, session) = (view.request, view.request.session);
         let main = matches!(request.class, class::MAIN | class::UNKNOWN) && request.operation == operation::GENERATE;
         let Some(model) = request.model.text().filter(|m| main && session != 0 && !m.is_empty()) else { return };
-        let before = self.sessions.lock().unwrap_or_else(PoisonError::into_inner).swap(session, model);
+        let before = self.sessions.lock().unwrap_or_else(PoisonError::into_inner).changed(session, model);
         if let Some(before) = before.filter(|b| !same_model(b, model)) {
             let finding = json!({
                 "detector": "ft-model-check", "version": VERSION, "created_ms": request.id >> 10,

@@ -39,7 +39,7 @@ key = ["version"]
 slot = "request"
 label = { zh = "模型检查", en = "Model check" }
 sql = """
-SELECT c.seq, coalesce(f.verdict, CASE c.seen WHEN 1 THEN 'no_evidence' ELSE 'insufficient' END) AS verdict,
+SELECT * FROM (SELECT c.seq, coalesce(f.verdict, CASE c.seen WHEN 1 THEN 'no_evidence' ELSE 'insufficient' END) AS verdict,
   CASE f.verdict WHEN 'declared_fallback' THEN 'fallback' ELSE json_extract(f.detail, '$.field') END AS field,
   coalesce(json_extract(f.detail, '$.sent'), json_extract(f.detail, '$.from')) AS sent,
   coalesce(json_extract(f.detail, '$.reported'), json_extract(f.detail, '$.to')) AS reported
@@ -49,7 +49,7 @@ WHERE c.time_ms = (?1 >> 10) AND c.request_id = ?1
 UNION ALL
 SELECT sample_seq, verdict, json_extract(detail, '$.kind'), NULL, json_extract(detail, '$.detail')
 FROM ft_findings WHERE sample_request = ?1 AND detector = 'ft-model-check' AND verdict = 'signal'
-ORDER BY 1, 3"""
+) ORDER BY seq, verdict = 'signal', field"""
 columns = [
     { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
     { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { mismatch = { zh = "上游回报的和请求不同", en = "Upstream reported something different" }, declared_fallback = { zh = "上游声明了回退", en = "Upstream declared a fallback" }, signal = { zh = "客户端换了模型", en = "Client changed the model" }, no_evidence = { zh = "未见证据（不代表没有降级）", en = "No evidence (does not rule out a downgrade)" }, insufficient = { zh = "数据不足", en = "Not enough data" } } },
