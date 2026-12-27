@@ -117,6 +117,16 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
         let shape: Vec<Value> = shape.collect();
         assert_eq!(json!(shape), json!([[7, "甲", false, {"x": "m"}, "irst", 1], [3, "乙", true, {}, "cond", 1]]));
         assert_eq!(state["close_to_tray"], true);
+        if run == 2 {
+            // 团队里两个人的账号编号相同，一起导入不能只剩一个。
+            let files = ["a@x.test", "b@x.test"].map(|who| {
+                json!({"type": "codex", "access_token": format!("at-{who}"), "refresh_token": format!("rt-{who}"),
+                    "account_id": "team", "email": who, "expired": "2099-01-01T00:00:00Z"})
+                .to_string()
+            });
+            let done = admin(&rt, &gateway, "POST", "/api/upstreams/7/import", json!({ "content": files }));
+            assert_eq!(done["added"].as_array().map(Vec::len), Some(2), "{done}");
+        }
         gateway.shutdown();
         assert!(!dir.join("config.json").exists() && dir.join("config.v1.json").exists());
     }
