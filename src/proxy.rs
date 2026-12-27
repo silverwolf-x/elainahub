@@ -29,9 +29,7 @@ use crate::rules::{self, Lost, Seen, classify};
 use crate::scan::{self, Scan};
 use crate::server::{Body, error_reply};
 use crate::tap::{self, Gate, Reply, Tap};
-use crate::types::{
-    AccountKind, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try,
-};
+use crate::types::{AccountKind, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try};
 use crate::upload::{SendBody, Unread, Upload};
 use crate::{App, Snapshot, chain, now_ms};
 
@@ -595,6 +593,8 @@ impl Flow<'_> {
         for name in HOP_BY_HOP {
             head.headers.remove(name);
         }
+        // 客户端会带着网关密钥和对话内容去跳转的地址，所以只留在日志里。
+        head.headers.remove(LOCATION);
         let mut answer = Box::new(Answer {
             head,
             ready: VecDeque::new(),
@@ -613,11 +613,11 @@ impl Flow<'_> {
             let op = self.log.record().req.operation;
             let seen = Seen { status, headers: &headers, body: &body, op, ..self.seen() };
             if answer.head.status.is_redirection() {
-                // 跳转地址不能交给客户端：它会带着网关密钥和对话内容找过去。
+                let this = self.log.this();
                 let message = format!(
                     "渠道「{}」的地址不对：上游返回 {status}，要求跳转到{}。网关不跟随跳转，请检查渠道地址",
-                    self.log.this().channel,
-                    origin(&headers).map_or_else(|| "别的路径".to_owned(), |to| format!(" {to}")),
+                    this.channel,
+                    origin(&this.res_headers).map_or_else(|| "别的路径".to_owned(), |to| format!(" {to}")),
                 );
                 return self.fail(seen, None, message).await;
             }
