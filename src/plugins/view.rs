@@ -244,7 +244,6 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             // 解析结果里只有整个请求的错误文字，它说的是最后一次。
             error: text(Some(record.error.as_str()).filter(|e| at == last && !e.is_empty())),
             turnstate_removed: u8::from(t.turnstate_removed),
-            price_permille: t.price_permille,
             request_headers: recorded(&t.req_headers),
             response_headers: recorded(&t.res_headers),
             stream_headers: recorded(&t.stream_headers),

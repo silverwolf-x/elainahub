@@ -11,6 +11,7 @@
 | `GET /api/state` | 一次拿全：渠道、账号状态、客户端、模型、插件、统计、提示横幅。带 `revision` |
 | `PATCH /api/config` | `{revision, set: {路径: 值}}`，改任意配置字段。冲突 409 |
 | `GET /api/config/backups`、`POST .../{n}/restore` | 备份与回滚 |
+| `POST /api/try` | `{channel_id, account_id?, model, text?}`，发一次真实的小请求（至多答 256 token，不用流式，只能用 API 密钥账号）。回 `{request_id, status, ttft_ms, duration_ms, model_reported, usage, text, error}`，上游出错也回 200，原因在 `error` |
 | `POST /api/discover`、`POST /api/upstreams` | 探测；新建渠道 |
 | `DELETE /api/upstreams/{id}`、`POST .../{id}/rediscover` | 删除；重测（含隐藏提示词） |
 | `GET /api/upstreams/{id}/hidden` | 隐藏提示词：每个账号和模型最近 20 次测量，今天多计的 token 和折合美元的上下限。没计过价的模型金额是 null |
@@ -37,6 +38,8 @@ v0.1 的 `/api/channels`、`/api/settings` 已删除，列表也不再带请求�
 导航六项，地址是 `#/名字`：`overview` 概览、`requests` 请求、`channels` 渠道、`models` 模型、`plugins` 插件、`settings` 设置。每页一个同名文件，入口是 `名字Page(args)`，登记在 `app.js` 的 `PAGES`。各页的内容见卡 80 的 F。
 
 设置分五块：`#/settings/network`、`keys`、`data`、`look`、`about`，登记在 `settings.js` 的 `SETTINGS`。检测更新放进 `aboutSettings`。没有接入指南，网关地址写在访问密钥上面。
+
+设置页的做法：新建密钥只填名称，点行改能用的模型，检测专用折进「高级」；网络是一个「允许局域网和手机访问」开关加总代理，监听地址和放行地址折进「高级」；手机链接一键复制（缺口令就生成、缺放行就放行），不画二维码；数据只露占用、明细天数和上限，检测结论天数折进「高级」；不再有立即清理、各部分占多少、关窗口时留在托盘。有新版本时导航的「设置」带一个小点。
 
 ### 画页面用的函数
 页面只用这里的函数和 `style.css` 里的变量，不自己写颜色和间距。
@@ -86,3 +89,14 @@ v0.1 的 `/api/channels`、`/api/settings` 已删除，列表也不再带请求�
 
 ## 验收
 推理密钥、检测密钥、跨源页面、`Origin: null` 调管理接口都被拒；`state` 与 `live` 里搜不到任何密钥；改一个账号字段后 1 秒内另一个窗口更新；10 万条日志取最近 50 条 ≤ 20 ms；关掉任一插件后页面不报错。界面截图只在 Actions 里做。
+
+## 请求页（0.1.1 之后）
+
+每行：时间、客户端 → 渠道、模型、输入输出和缓存命中、花费、用时、结果，非客户端请求带来源标记。「头」按钮开侧栏，只看请求头和响应头。详情里按尝试列计费算式，插件视图折进「调试」。筛选写在地址里（`#/requests/?origin=test`），参数同 `GET /api/requests`。
+## 插件页
+
+- 清单必填 `group`：client、route、convert、cost、detect、record、notify，写错加载时报错。
+- 页面顶部是能马上跑的检测，下面按组一行一个插件（名字、一句话、开关）。必需的底层插件收在最后的“内部”里。
+- 详情页顺序：设置、数据、按钮；版本和哈希在最底下。去掉“对比渠道”和“消息”两个标签。
+## 渠道页（0.1.1 之后）
+一个框粘贴地址和密钥，在浏览器里认出两者；官方厂商给各自的登录方式。右侧一页放账号、模型和折叠的「高级」，账号和模型旁边直接测试，结果留在原处。倍率、只检测和账号表格里的插件项删掉了。账号弹窗里的插件项和改设置还在。

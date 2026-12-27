@@ -3,6 +3,7 @@
 //! 每个钩子一个数组，只放启用了的插件，所以没人用的钩子只是一次空判断。
 //! 一次钩子 O(启用的插件数)，视图在栈上，插件没有交出操作时不分配。
 mod dll;
+mod feed;
 mod instance;
 mod manifest;
 mod plan;
@@ -46,6 +47,9 @@ pub use registry::BUILTIN;
 
 /// `[feature.<id>]` 里记着用户确认过的外部文件哈希的键。
 pub const PIN: &str = "sha256";
+
+/// 管价格的插件。
+const PRICES: &str = "ft-cost";
 
 /// 事件列表的长度。
 const EVENTS: usize = 200;
@@ -414,6 +418,35 @@ impl Plugins {
         task::action(app, plugin, name, args).await
     }
 
+    /// 正在用的价表，和上次下载的情况。
+    pub async fn prices(&self) -> Result<Value, String> {
+        let plugin = self.running(PRICES)?;
+        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+        let feed = plugin.manifest.feeds.first().ok_or("价格插件没有写从哪里取")?;
+        let fetched = feed::state(&app, &plugin, feed);
+        let mut all = task::action(app, plugin.clone(), "prices", "").await?;
+        all["fetched_ms"] = fetched.fetched_ms.into();
+        all["error"] = fetched.error.into();
+        Ok(all)
+    }
+
+    /// 马上取一次价表。取不到的原因在 [`Plugins::prices`] 里。
+    pub async fn refresh_prices(&self) -> Result<Value, String> {
+        let plugin = self.running(PRICES)?;
+        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+        // 原因已经存下，下面读得到。
+        let _ = feed::run(app, plugin, true).await;
+        self.prices().await
+    }
+
+    /// 要定时下载文件的。
+    fn feeding(&self) -> Vec<Arc<Instance>> {
+        let wants = |p: &&Arc<Instance>| {
+            !p.manifest.feeds.is_empty() && p.vtable.task.is_some() && p.ready.load(Relaxed) && !p.stopped()
+        };
+        self.all.iter().filter(wants).cloned().collect()
+    }
+
     /// 这个实例还在用。停用或换掉之后，旧的还会收到晚到的回信。
     fn is_live(&self, plugin: &Arc<Instance>) -> bool {
         !plugin.stopped() && self.all.iter().any(|p| Arc::ptr_eq(p, plugin))
@@ -729,8 +762,8 @@ impl Plugins {
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
-        // 插件代发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
-        let everyone = record.origin.is_none();
+        // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
+        let everyone = record.origin.is_client();
         for plugin in self.record.iter().filter(|p| !p.stopped() && (everyone || p.manifest.plugin_requests)) {
             let Some(hook) = plugin.vtable.record else { continue };
             let view = view::record(record, &request, (tries, &protocols), plugin.manifest.needs_body());

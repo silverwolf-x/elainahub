@@ -6,6 +6,7 @@ mod phone;
 mod plugins;
 mod query;
 mod state;
+mod trial;
 mod upstreams;
 
 use std::sync::Arc;
@@ -291,6 +292,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
             Ok(json!({ "revision": app.config().revision }))
         }
 
+        ("POST", ["try"]) => trial::run(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
         ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
@@ -343,6 +345,8 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("GET", ["storage"]) => Ok(json!(app.store.storage())),
         ("POST", ["storage", "clean"]) => Ok(query::clean(app)),
 
+        ("GET", ["prices"]) => plugins::prices(app, false).await,
+        ("POST", ["prices", "refresh"]) => plugins::prices(app, true).await,
         ("GET", ["guard"]) => plugins::guard(app, "list", 0, json!({})).await,
         ("POST", ["guard", n, action @ ("check" | "release")]) => {
             plugins::guard(app, action, id(n)?, parse(body)?).await

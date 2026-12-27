@@ -1,35 +1,194 @@
 const chain = model => model.tier.map(tier => tier.targets.map(target => (channelOf(target.upstream)?.name || t('渠道 {0}', target.upstream)) + ' / ' + target.model).join(t('、')));
 
-function offered() {
-  const all = new Map();
-  for (const channel of state.channels) {
-    if (!channel.enabled) continue;
-    for (const model of [...Object.keys(channel.aliases), ...channel.discovery.models]) {
-      const owners = all.get(model) || all.set(model, new Set()).get(model);
-      owners.add(channel);
-    }
+const mv = { tab: 'on', folded: new Set(), open: '', rule: '', hits: null, wrong: '', timer: 0 };
+const mvRedraw = change => () => { change(); draw(); };
+const channelName = id => channelOf(id)?.name || t('渠道 {0}', id);
+const inUse = one => one.enabled && one.members.length > 0;
+
+// 和网关归类时一样清理名字：正则比的是清理后的写法。
+function cleaned(model) {
+  const untag = text => text.replace(/^(\s*(\[[^\]]*\]|【[^】]*】))+/, '');
+  return untag(untag(model).split('/').pop()).trim().toLowerCase().replace(/(\d)p(?=\d)/g, '$1-')
+    .replace(/[-._:@\s]+/g, '-').replace(/^-|-$/g, '').replace(/(-free)+$/, '');
+}
+const previewNames = async pattern => {
+  const got = await api('POST', 'names/preview', { pattern });
+  return got.models || [...new Set((got.items || []).map(one => one.model))];
+};
+
+// 改一项名字配置，给撤销。原来没改过的，撤销就是删掉回到默认。
+const setName = (name, leaf, value, before, text) => undoable('name' + name, text,
+  () => configure({ [at('name', name, leaf)]: value }),
+  () => configure({ [at('name', name, leaf)]: before }));
+
+function vendorSwitch(vendor, list) {
+  const on = list.every(one => one.enabled);
+  const key = 'vendor' + vendor;
+  return toggle(on, t('{0} 全部开关', vendor), key, async value => {
+    const changed = list.filter(one => one.enabled !== value);
+    const set = enabled => configure(Object.fromEntries(changed.map(one => [at('name', one.official, 'enabled'), enabled])));
+    await set(value ? null : false);
+    toast(t('已保存'), 'ok', () => run(key, () => set(value ? false : null), t('已撤销')));
+  });
+}
+
+function priceText(price) {
+  if (!price || typeof price.input !== 'number') return h('span.sub', t('没有价格'));
+  const marks = [price.over && t('长上下文加价'), price.week && t('有低谷价')].filter(Boolean);
+  return h('span.num', { title: t('每百万词元，输入 / 输出') }, money(price.input) + ' / ' + money(price.output), marks.map(mark => [' ', badge(mark, 'calm')]));
+}
+
+function openRule(one) {
+  clearTimeout(mv.timer);
+  mv.open = mv.open === one.official ? '' : one.official;
+  mv.rule = one.pattern;
+  mv.hits = null;
+  mv.wrong = '';
+  draw();
+  if (mv.open) ruleHits(one.official, one.pattern);
+}
+async function ruleHits(official, pattern) {
+  let hits = null, wrong = '';
+  try {
+    hits = await previewNames(pattern);
+  } catch (error) {
+    wrong = error.status === 404 ? t('这个版本的网关还不能预览。') : explain(error);
   }
-  return all;
+  if (mv.open !== official || mv.rule !== pattern) return;
+  mv.hits = hits;
+  mv.wrong = wrong;
+  draw();
+}
+
+function modelDetail(one) {
+  const key = 'name' + one.official;
+  const before = new Set(one.members.map(member => member.model));
+  const after = mv.hits && new Set(mv.hits);
+  const gained = mv.hits ? mv.hits.filter(name => !before.has(name)) : [];
+  const lost = after ? [...before].filter(name => !after.has(name)) : [];
+  const old = one.changed ? one.pattern : null;
+  return h('div.models-detail.tight', { key: 'detail' },
+    h('div.row', h('input.grow.mono', { 'aria-label': t('匹配规则（正则）'), value: mv.rule, spellcheck: 'false', oninput: event => {
+      const rule = mv.rule = event.target.value;
+      mv.hits = null;
+      clearTimeout(mv.timer);
+      mv.timer = setTimeout(() => ruleHits(one.official, rule), 300);
+      draw();
+    } }),
+    action(t('保存'), key, async () => {
+      await previewNames(mv.rule);
+      await setName(one.official, 'pattern', mv.rule, old, t('已保存'));
+    }, { kind: 'primary', disabled: mv.rule === one.pattern || Boolean(mv.wrong) }),
+    one.changed && action(t('恢复默认'), key, async () => {
+      await setName(one.official, 'pattern', null, old, t('已恢复默认'));
+      mv.rule = one.builtin;
+      ruleHits(one.official, one.builtin);
+    })),
+    mv.wrong && h('div.err', { role: 'alert' }, mv.wrong),
+    (gained.length > 0 || lost.length > 0) && h('div.chips', { 'aria-live': 'polite' },
+      head('gained', gained).map(name => badge('+ ' + name)), head('lost', lost).map(name => badge('− ' + name, 'bad')), more('gained', gained), more('lost', lost)),
+    !one.members.length && h('p.dim', t('还没有渠道有它。')),
+    head('members' + one.official, one.members).map(member => {
+      const tried = 'try' + member.channel_id + member.model;
+      return h('div.row', { key: tried }, h('span.grow.wrap', member.model, h('span.sub', ' ' + channelName(member.channel_id))),
+        mv[tried], action(t('测试'), tried, async () => {
+          mv[tried] = null;
+          const got = await api('POST', 'try', { channel_id: member.channel_id, model: member.model });
+          mv[tried] = got.error ? h('span.err.wrap', got.error) : h('span.sub', t('可用，{0} 毫秒', got.duration_ms));
+        }, { title: t('发一次真实请求，会计费') }), trouble(tried));
+    }),
+    more('members' + one.official, one.members));
+}
+
+function officialRow(one, price) {
+  const key = 'name' + one.official;
+  const channels = new Set(one.members.map(member => member.channel_id)).size;
+  return h('div.models-item', { key: one.official },
+    h('div.models-row',
+      h('button.plain.wrap', { 'aria-expanded': String(mv.open === one.official), onclick: () => openRule(one) }, one.official),
+      priceText(price),
+      h('span.sub', t('{0} 个渠道', channels)),
+      toggle(one.enabled, one.official, key, value => setName(one.official, 'enabled', value ? null : false, value ? false : null, t('已保存')))),
+    trouble(key),
+    mv.open === one.official && modelDetail(one));
+}
+
+function strayRow(one, names) {
+  const key = 'name' + one.model;
+  return h('div.models-item', { key: one.model },
+    h('div.models-row.stray',
+      h('span.wrap', one.model),
+      h('span.sub.cut', one.channel_ids.slice(0, 3).map(channelName).join(t('、')) + (one.channel_ids.length > 3 ? ' +' + (one.channel_ids.length - 3) : '')),
+      h('input', { list: 'officials', placeholder: t('归到…'), 'aria-label': t('把 {0} 归到', one.model), disabled: busy(key), onchange: event => {
+        const target = names.find(name => name.official === event.target.value.trim());
+        if (!target) return;
+        event.target.value = '';
+        const name = cleaned(one.model);
+        const pattern = '(?:' + target.pattern + ')|' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        run(key, async () => {
+          if (!(await previewNames(pattern)).includes(one.model)) throw new Error(t('没能归进去，请点开那个模型改规则。'));
+          await setName(target.official, 'pattern', pattern, target.changed ? target.pattern : null, t('已归到 {0}', target.official));
+        });
+      } }),
+      toggle(one.enabled, one.model, key, value => setName(one.model, 'enabled', value ? null : false, value ? false : null, t('已保存')))),
+    trouble(key));
+}
+
+function priceLine() {
+  const entry = get('prices', 60000);
+  const data = entry.data;
+  const failed = entry.error || data?.error;
+  return [h('div.row', { key: 'synced' },
+    h('span.sub.grow', data?.fetched_ms ? t('价格同步于 {0}', moment(data.fetched_ms)) : data?.updated ? t('用的是内置价格，{0}', data.updated) : entry.busy ? t('正在读取…') : t('还没有价格')),
+    action(t('立即同步'), 'prices', async () => {
+      await api('POST', 'prices/refresh');
+      reload('prices');
+    }, { kind: 'quiet' })),
+  failed && h('div.err', { key: 'price-error' }, t('价格同步失败：{0}', failed)), trouble('prices')];
+}
+
+function layerPanel() {
+  openPanel({
+    title: () => t('高级：一个名字排几层渠道'),
+    body: () => h('div.stack',
+      state.models.map(model => h('div.row', { key: model.name },
+        h('div.grow', h('button.plain.wrap', { onclick: () => modelDialog(model) }, model.name), h('div.sub.wrap', chain(model).join(' → '))),
+        iconButton('trash', t('删除模型'), () => undoable('layers', t('已删除'),
+          () => configure({ [at('model', model.name)]: null }), () => configure({ [at('model', model.name)]: { tier: model.tier } }))))),
+      !state.models.length && h('p.dim', t('还没有自建的模型')),
+      trouble('layers'),
+      h('div', h('button', { onclick: () => modelDialog() }, t('新建模型')))),
+  });
 }
 
 function modelsPage() {
-  const add = h('button.primary', { onclick: () => modelDialog() }, t('新建模型'));
-  const needle = (typed('find', 'models') || '').toLowerCase();
-  const own = [...offered()].filter(([name]) => name.toLowerCase().includes(needle)).sort(([a], [b]) => a < b ? -1 : 1);
+  const names = state.names || [];
+  const stray = state.unnamed || [];
+  const needle = (typed('find', 'models') || '').trim().toLowerCase();
+  const prices = new Map((get('prices').data?.models || []).map(one => [one.name, one]));
+  const fits = one => !needle || (one.official || one.model).toLowerCase().includes(needle) || one.members?.some(member => member.model.toLowerCase().includes(needle));
+  const list = mv.tab === 'stray' ? stray.filter(fits) : names.filter(one => (mv.tab === 'all' || inUse(one) || mv.open === one.official) && fits(one));
+  const groups = new Map();
+  if (mv.tab !== 'stray') for (const one of list) (groups.get(one.vendor) || groups.set(one.vendor, []).get(one.vendor)).push(one);
+  const empty = needle ? t('没有名字里带「{0}」的模型。', needle) : mv.tab === 'stray' ? t('没有没归类的名字。') : t('渠道还没有报告任何模型。');
   return h('div.stack',
-    h('div.bar', h('h1', t('模型')), add),
-    h('p.dim', t('一个名字可以排几层上游。第一层用不了，自动换下一层。同一层按权重分。')),
-    state.models.length ? h('div.box.scroll', h('table', h('thead', h('tr', h('th', t('名字')), h('th', t('先后')), h('th'))),
-      h('tbody', paged('models', state.models, model => h('tr', { key: model.name },
-        h('td', h('button.plain.wrap', { onclick: () => modelDialog(model) }, model.name)),
-        h('td.wrap', model.tier.length ? h('ol', { style: 'margin:0;padding-left:18px' }, chain(model).map(line => h('li', line))) : h('span.err', t('没有上游，用不了'))),
-        h('td.r', h('button', { onclick: () => modelDialog(model) }, t('编辑')))))))) : nothing(t('还没有自建的模型'), t('不建也能用：下面这些是渠道自己有的。想让一个名字有备用，就建一个。'), add),
-    h('section.tight', { key: 'offered' },
-      h('div.bar', h('h2', t('渠道自己有的模型')), h('input', { type: 'search', placeholder: t('找模型'), 'aria-label': t('找模型'), value: typed('find', 'models') || '', oninput: event => type('find', 'models', event.target.value) })),
-      own.length ? h('div.box.scroll', h('table', h('thead', h('tr', h('th', t('名字')), h('th', t('哪些渠道有')), h('th'))),
-        h('tbody', head('offered', own).map(([name, owners]) => h('tr', { key: name }, h('td.wrap', name), h('td.wrap', [...owners].map(channel => channel.name).join(t('、'))),
-          h('td.r', !state.models.some(model => model.name === name) && h('button', { onclick: () => modelDialog({ name, tier: [...owners].map(channel => ({ targets: [{ upstream: channel.id, model: channel.aliases[name] || name, weight: 1 }] })) }, true) }, t('排先后')))))))) : h('p.dim', needle ? t('没有名字里带「{0}」的模型。', needle) : t('渠道还没有报告任何模型。')),
-      more('offered', own)));
+    h('div.bar', h('h1.grow', t('模型')), h('button.quiet', { onclick: layerPanel }, t('高级'))),
+    h('div.bar',
+      h('input.grow', { type: 'search', placeholder: t('找模型'), 'aria-label': t('找模型'), value: typed('find', 'models') || '', oninput: event => type('find', 'models', event.target.value) }),
+      segmented(t('看哪些'), [['on', t('在用')], ['all', t('全部')], ['stray', t('没归类') + (stray.length ? ' ' + stray.length : '')]], mv.tab, value => mvRedraw(() => { mv.tab = value; })())),
+    priceLine(),
+    !state.names ? h('p.dim', { key: 'old' }, t('这个版本的网关还不会归类模型名。'))
+      : !list.length ? h('p.dim', { key: 'none' }, empty)
+        : mv.tab === 'stray' ? h('div.box', { key: 'stray' }, paged('stray', list, one => strayRow(one, names)), h('datalist', { id: 'officials' }, names.map(one => h('option', { value: one.official }))))
+          : [...groups].map(([vendor, group]) => {
+            const open = needle || !mv.folded.has(vendor);
+            return h('div.box', { key: 'vendor' + vendor },
+              h('div.models-vendor',
+                h('button.plain', { 'aria-expanded': String(Boolean(open)), onclick: mvRedraw(() => { mv.folded.has(vendor) ? mv.folded.delete(vendor) : mv.folded.add(vendor); }) }, (open ? '▾ ' : '▸ ') + (vendor || t('其他')) + ' · ' + group.length),
+                vendorSwitch(vendor, names.filter(one => one.vendor === vendor))),
+              trouble('vendor' + vendor),
+              open && paged('names' + vendor, group, one => officialRow(one, prices.get(one.official)), 50));
+          }));
 }
 
 let serial = 0;
@@ -90,7 +249,7 @@ function modelDialog(old, fresh = !old) {
     h('div', h('button', { type: 'button', onclick: change(() => { draft.tiers.push({ id: ++serial, targets: [blank()] }); }) }, t('加一层备用'))),
     [...new Set(draft.tiers.flatMap(tier => tier.targets.map(one => one.upstream)))].map(id => h('datalist', { key: 'has-' + id, id: 'has-' + id }, (channelOf(id)?.discovery.models || []).slice(0, 500).map(model => h('option', { value: model })))),
     trouble(key),
-    h('div.foot', !fresh && remover(t('删除模型'), key, t('删除「{0}」。渠道自己有的模型不受影响。', old.name), () => configure({ [at('model', old.name)]: null }), () => closeDialog(dialog)),
+    h('div.foot',
       h('button.primary', { disabled: busy(key) || !state.channels.length }, busy(key) ? t('正在保存…') : t('保存')))),
   });
 }

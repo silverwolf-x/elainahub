@@ -132,7 +132,7 @@ async fn per_unit(client: &HttpClient, base: &str) -> Result<f64, String> {
         return Ok(*known);
     }
     let url = format!("{base}/api/status");
-    let reply = exchange(client, Method::GET, &url, HeaderMap::new(), Bytes::new(), PROBE_TIMEOUT)
+    let reply = exchange(client, Method::GET, &url, HeaderMap::new(), Bytes::new(), PROBE_TIMEOUT, None)
         .await
         .map_err(|failure| format!("读不到站点的额度换算：{}", failure.message))?;
     let found = reply.json().filter(|_| reply.ok()).and_then(|body| amount(body.pointer("/data/quota_per_unit")?));
@@ -167,7 +167,8 @@ pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Bal
     let mut worst = (0, "这个渠道没有认识的余额接口".to_owned());
     for kind in kinds {
         let url = format!("{base}{}", kind.path);
-        let (rank, why) = match exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT).await
+        let (rank, why) = match exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT, None)
+            .await
         {
             Err(failure) => (1, format!("网络不通：{}", failure.message)),
             Ok(reply) if matches!(reply.status, 401 | 403) => (3, format!("密钥没有查余额的权限（{}）", reply.status)),

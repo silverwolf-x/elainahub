@@ -7,8 +7,9 @@ use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, hidden, state};
 use crate::config::{Channel, Config, EditError, Found, private_url};
-use crate::discover::{self, discover};
-use crate::types::{AccountKind, Discovery, ImportReport, Secret};
+use crate::discover::{self, discover, normalize};
+use crate::ledger::Payer;
+use crate::types::{AccountKind, Discovery, ImportReport, Origin, Secret};
 use crate::{App, mask, proxy_for};
 
 /// 探测用哪个账号的密钥：指定的，否则第一个启用的 API 密钥账号。
@@ -21,17 +22,23 @@ pub(crate) fn usable_key(app: &App, channel: &Channel, account: Option<u32>) -> 
     })
 }
 
-async fn probe(app: &App, proxy: &str, private: bool, base_url: &str, key: &str) -> Result<Discovery, String> {
-    let client = app.upstreams.client(proxy, private)?;
+async fn probe(payer: &Payer<'_>, proxy: &str, private: bool, base_url: &str, key: &str) -> Result<Discovery, String> {
+    let client = payer.app.upstreams.client(proxy, private)?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
     let hide = |text: String| mask::mask(text, std::iter::once(key));
-    discover(&client, base_url, key).await.map_err(hide)
+    discover(payer, &client, base_url, key).await.map_err(hide)
 }
 
-/// 按渠道自己的地址和代理探测。结果还没有保存。
-pub(crate) async fn discover_channel(app: &App, channel: &Channel, key: &str) -> Result<Found, String> {
+/// 按渠道自己的地址和代理探测，用这个账号的密钥。结果还没有保存。
+pub(crate) async fn discover_channel(
+    app: &Arc<App>,
+    channel: &Channel,
+    (account, key): (u32, &str),
+) -> Result<Found, String> {
     let config = app.config();
-    let discovery = probe(app, proxy_for(&config, channel, ""), channel.allow_private, &channel.base_url, key).await?;
+    let payer = Payer::of(app, Origin::Probe, channel, account);
+    let proxy = proxy_for(&config, channel, "");
+    let discovery = probe(&payer, proxy, channel.allow_private, &channel.base_url, key).await?;
     Ok(Found { from: channel.base_url.clone(), discovery: Some(discovery), hidden: channel.hidden.clone() })
 }
 
@@ -47,24 +54,28 @@ pub(super) struct Address {
 }
 
 /// 新建渠道前先看看这个地址能做什么。
-pub(super) async fn discover_address(app: &App, ask: Address) -> Outcome {
+pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
     let config = app.config();
     let given = ask.key.map(|k| accounts::real_key(app, k.trim())).transpose().map_err(Failure::bad)?;
-    let (base_url, key, proxy, private) = match ask.id {
+    let (base_url, found, proxy, private, payer) = match ask.id {
         Some(id) => {
             let channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?;
-            let saved = || usable_key(app, channel, None).map(|(_, key)| key);
+            let found = given.map(|key| (0, key)).or_else(|| usable_key(app, channel, None));
+            let payer = Payer::of(app, Origin::Probe, channel, found.as_ref().map_or(0, |(id, _)| *id));
             let base_url = ask.base_url.unwrap_or_else(|| channel.base_url.clone());
-            (base_url, given.or_else(saved), proxy_for(&config, channel, &ask.proxy), channel.allow_private)
+            (base_url, found, proxy_for(&config, channel, &ask.proxy), channel.allow_private, payer)
         }
         None => {
             let base_url = ask.base_url.ok_or_else(|| Failure::bad("缺少地址"))?;
             let private = private_url(&base_url);
-            (base_url, given, if ask.proxy.is_empty() { config.proxy.as_str() } else { ask.proxy.as_str() }, private)
+            let (_, host) = normalize(&base_url).map_err(Failure::upstream)?;
+            let payer = Payer { app, origin: Origin::Probe, channel: (0, host.into()), account: (0, "".into()) };
+            let proxy = if ask.proxy.is_empty() { config.proxy.as_str() } else { ask.proxy.as_str() };
+            (base_url, given.map(|key| (0, key)), proxy, private, payer)
         }
     };
-    let key = key.filter(|k| !k.is_empty()).ok_or_else(|| Failure::bad("缺少密钥"))?;
-    let found = probe(app, proxy, private || ask.allow_private, &base_url, &key).await.map_err(Failure::upstream)?;
+    let (_, key) = found.filter(|(_, key)| !key.is_empty()).ok_or_else(|| Failure::bad("缺少密钥"))?;
+    let found = probe(&payer, proxy, private || ask.allow_private, &base_url, &key).await.map_err(Failure::upstream)?;
     Ok(json!(found))
 }
 
@@ -224,7 +235,7 @@ pub(super) async fn rediscover(app: &Arc<App>, id: u32, again: Again) -> Outcome
     let (account, key) = usable_key(app, old, again.account).ok_or_else(no_key)?;
     let mut channel = old.clone();
     if !again.hidden_only && !channel.base_url.is_empty() {
-        let found = discover_channel(app, &channel, &key).await.map_err(Failure::upstream)?;
+        let found = discover_channel(app, &channel, (account, &key)).await.map_err(Failure::upstream)?;
         app.update(None, |draft| {
             draft.cache.insert(id, found);
             Ok(())
@@ -234,7 +245,7 @@ pub(super) async fn rediscover(app: &Arc<App>, id: u32, again: Again) -> Outcome
         channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?.clone();
     }
     if let Some(model) = again.model.or_else(|| hidden::default_model(&channel, account)) {
-        let measured = hidden::measure(app, &config, &channel, account, &model).await;
+        let measured = hidden::measure(app, &channel, account, &model).await;
         let measured = measured.map_err(|why| app.secrets.mask(why));
         app.update(None, |draft| {
             let entry = draft.cache.entry(id).or_default();

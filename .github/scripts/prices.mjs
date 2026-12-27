@@ -7,6 +7,7 @@ const [tablePath, litellmPath, modelsDevPath, reportPath, acceptText = ""] = pro
 if (!reportPath) throw new Error("参数不够");
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 const table = read(tablePath);
+table.models = unfold(table.models);
 const litellm = read(litellmPath);
 const modelsDev = read(modelsDevPath);
 const accept = new Set(acceptText.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
@@ -17,12 +18,29 @@ const VENDORS = [
   ["moonshot", "moonshotai"], ["zai", "zai"], ["minimax", "minimax"], ["xai", "xai"],
   ["xiaomi_mimo", "xiaomi"], ["meta", "meta"], ["mistral", "mistral"], ["dashscope", "alibaba"],
 ];
+// 模型名自己说明是谁家的。别家也会托管它，价格不是官方价，原厂没有列出时也不能拿来顶替。
+const BRANDS = [
+  [/^claude/, "anthropic"], [/^(gpt|chatgpt|codex|o\d)/, "openai"], [/^(gemini|gemma)/, "google"], [/^deepseek/, "deepseek"],
+  [/^(kimi|moonshot)/, "moonshotai"], [/^(zai-)?glm/, "zai"], [/^minimax/, "minimax"], [/^grok/, "xai"],
+  [/^mimo/, "xiaomi"], [/^(llama|muse)/, "meta"], [/^(mistral|ministral|magistral|codestral|devstral|pixtral|voxtral)/, "mistral"],
+  [/^(qwen|qwq|qvq)/, "alibaba"],
+];
+const hosted = (name, vendor) => BRANDS.some(([mark, owner]) => owner !== vendor && mark.test(name));
 const NOT_TEXT = /^ft:|container|audio|realtime|tts|image|live|lyria|robotics|omni|transcribe|deep-research/;
 const DIFFER = 0.01; // 两个来源相差超过它就不自动更新
 const JUMP = 0.5; // 一次变化超过它就不自动更新
 const MIN_KEPT = 0.8; // 来源里认得的模型少于现有的八成，当作来源坏了
 const MAX_GZIP = 300 * 1024;
 const FIELDS = ["in", "read", "write", "write_1h", "out"];
+
+// 两个来源对不上、但人已经照官网核过的价。每天的运行直接用它，不会再扣下。价格是美元每百万 token。
+// qwen：https://www.alibabacloud.com/help/en/model-studio/model-pricing 新加坡（国际）原价，2026-12-28 核对。
+// 官网页面没列缓存价，read、write 沿用 LiteLLM，没有照官网核过。qwen3.7-plus 页面标着限时八折，这里记原价。
+const REVIEWED = {
+  "qwen4-max": { vendor: "alibaba", in: 1.5, read: 0.075, write: 1.875, out: 4.5 },
+  "qwen3.8-flash": { vendor: "alibaba", in: 0.15, read: 0.016, write: 0.2, out: 0.47 },
+  "qwen3.7-plus": { vendor: "alibaba", in: 0.4, read: 0.08, write: 0.5, out: 1.6, more: [{ over: 256000, in: 1.2, read: 0.24, write: 1.5, out: 4.8 }] },
+};
 
 const bare = (name) => name.toLowerCase().split("/").at(-1);
 const perMillion = (v) => Number((v * 1e6).toPrecision(12));
@@ -103,6 +121,7 @@ function fromLitellm() {
     for (const [key, raw] of Object.entries(litellm)) {
       const name = bare(key);
       if (raw.litellm_provider !== provider || !["chat", "responses"].includes(raw.mode) || NOT_TEXT.test(name)) continue;
+      if (hosted(name, vendor)) continue;
       // 别家托管的同一个模型不收。
       const owner = owners.get(plain(name)) ?? vendor;
       if (owner !== vendor) continue;
@@ -136,12 +155,51 @@ function disagreement(entry, other) {
   return bad(entry).map((f) => `${f}：LiteLLM ${entry[f]}，models.dev ${other[f]}`).join("；");
 }
 
+/** 价表里 `same` 是同一个模型的其他官方写法。比价时逐个比，所以先摊开。 */
+function unfold(models) {
+  const flat = {};
+  for (const [name, { same = [], ...entry }] of Object.entries(models)) {
+    for (const each of [name, ...same]) flat[each] = entry;
+  }
+  return flat;
+}
+
+/** 带日期的、-latest 的、只差标点的写法并进主名字，厂商和每一档价格都要完全一样。没有不带日期的名字时不并。 */
+function fold(flat) {
+  const listed = (name) => second(flat[name].vendor, name) !== undefined;
+  const text = (name) => JSON.stringify(flat[name]);
+  const mains = new Map();
+  for (const name of Object.keys(flat).sort()) {
+    const key = name.replace(/[.@]/g, "-");
+    const old = mains.get(key);
+    if (!old || (listed(name) && !listed(old))) mains.set(key, name);
+  }
+  const out = {};
+  const same = new Map();
+  for (const name of Object.keys(flat).sort()) {
+    const key = name.replace(/[.@]/g, "-");
+    const bases = [key.replace(/-(latest|\d{4}-\d{2}-\d{2}|\d{8}|\d{4})$/, ""), key];
+    const main = bases.map((base) => mains.get(base)).find((main) => main && text(main) === text(name)) ?? name;
+    if (main === name) out[name] = flat[name];
+    else same.set(main, [...(same.get(main) ?? []), name]);
+  }
+  for (const [main, names] of same) {
+    if (!out[main]) throw new Error(`${main} 自己也并进了别的名字`);
+    const { vendor, ...rest } = out[main];
+    out[main] = { vendor, same: names, ...rest };
+  }
+  return out;
+}
+
 function jump(before, after) {
   return FIELDS.filter((f) => before[f] !== undefined && after[f] !== undefined && Math.abs(after[f] - before[f]) > JUMP * before[f])
     .map((f) => `${f}：${before[f]} → ${after[f]}`).join("；");
 }
 
 const found = fromLitellm();
+// 早先误收的托管价要删掉，不能当作“来源里已经没有”留着。
+const wrong = Object.keys(table.models).filter((name) => hosted(name, table.models[name].vendor));
+for (const name of wrong) delete table.models[name];
 const known = Object.keys(table.models);
 const still = known.filter((name) => found.has(name)).length;
 if (still < known.length * MIN_KEPT) throw new Error(`LiteLLM 里只剩 ${still}/${known.length} 个现有模型，来源可能坏了，不更新`);
@@ -151,7 +209,19 @@ if (checked < 100) throw new Error(`models.dev 只对得上 ${checked} 个模型
 const models = { ...table.models };
 const keyed = new Map(Object.keys(models).map((name) => [name.replace(/[.@]/g, "-"), name]));
 const added = [], changed = [], held = [];
+// 来源的价变了，可能是官网调价了，提醒人回去核对。
+const recheck = Object.entries(REVIEWED)
+  .filter(([name, e]) => found.has(name) && (found.get(name).in !== e.in || found.get(name).out !== e.out))
+  .map(([name, e]) => `${name}：官网核对价 in ${e.in} out ${e.out}，LiteLLM in ${found.get(name).in} out ${found.get(name).out}`);
+if (recheck.length) console.log(`::warning::${recheck.length} 个官网核对过的价和 LiteLLM 不同，见运行摘要`);
+for (const [name, entry] of Object.entries(REVIEWED)) {
+  if (JSON.stringify(table.models[name]) === JSON.stringify(entry)) continue;
+  models[name] = entry;
+  keyed.set(name.replace(/[.@]/g, "-"), name);
+  (table.models[name] ? changed : added).push(name);
+}
 for (const [name, entry] of found) {
+  if (Object.hasOwn(REVIEWED, name)) continue;
   const before = table.models[name];
   if (before && JSON.stringify(before) === JSON.stringify(entry)) continue;
   const other = second(entry.vendor, name);
@@ -174,12 +244,13 @@ for (const [name, entry] of found) {
   keyed.set(name.replace(/[.@]/g, "-"), name);
   (before ? changed : added).push(before ? `${name}：in ${before.in} → ${entry.in}，out ${before.out} → ${entry.out}` : name);
 }
-const gone = known.filter((name) => !found.has(name));
+const gone = known.filter((name) => !found.has(name) && !Object.hasOwn(REVIEWED, name));
 
 if (held.length) console.log(`::warning::${held.length} 个模型的价格没有自动更新，见运行摘要`);
 
-const touched = added.length + changed.length > 0;
-const lines = Object.keys(models).sort().map((name) => `    ${JSON.stringify(name)}: ${JSON.stringify(models[name])}`);
+const touched = added.length + changed.length + wrong.length > 0;
+const folded = fold(models);
+const lines = Object.keys(folded).sort().map((name) => `    ${JSON.stringify(name)}: ${JSON.stringify(folded[name])}`);
 const text = `{
   "about": "由 .github/scripts/prices.mjs 生成。单位是每一百万 token 多少美元。来源 LiteLLM（MIT）和 models.dev（MIT）",
   "updated": ${JSON.stringify(touched ? new Date().toISOString().slice(0, 10) : table.updated)},
@@ -190,13 +261,15 @@ ${lines.join(",\n")}
 `;
 const packed = gzipSync(text).length;
 if (packed > MAX_GZIP) throw new Error(`价表压缩后 ${packed} 字节，超过 300 KB`);
-if (touched) writeFileSync(tablePath, text);
+if (text !== readFileSync(tablePath, "utf8")) writeFileSync(tablePath, text);
 
 const section = (title, items) => (items.length ? `## ${title}（${items.length}）\n\n${items.map((i) => `- ${i}`).join("\n")}\n` : "");
 const fresh = added.length > 40 ? [...added.slice(0, 40), `另外 ${added.length - 40} 个见文件`] : added;
 writeFileSync(reportPath, [
   `共 ${lines.length} 个模型，压缩后 ${packed} 字节。${checked} 个有 models.dev 对照，其余只有 LiteLLM 一个来源。\n`,
   section("没有自动更新，要人看", held),
+  section("官网核对价要复查", recheck),
+  section("不是原厂的价，已删掉", wrong),
   section("改了价", changed),
   section("新收录", fresh),
   section("来源里已经没有，保留旧价", gone),

@@ -21,18 +21,22 @@ function moveChannel(from, into) {
   run('order', () => reorder(order));
 }
 
-function channelsPage([id, tab = 'accounts']) {
-  const add = h('button.primary', { id: 'add', onclick: addChannel }, t('添加渠道'));
-  if (!state.channels.length) return h('div.stack', h('div.bar', h('h1', t('渠道'))), nothing(t('还没有渠道'), t('渠道就是上游：一个地址加一把密钥，或一个订阅账号。'), add));
+function channelsPage([id]) {
+  const empty = !state.channels.length;
+  const adding = empty || id === 'new';
+  if (empty) return h('div.stack', h('div.bar', h('h1', t('渠道'))), addBox());
   const channel = channelOf(id) || state.channels[0];
   const grip = arranger(moveChannel);
+  const needle = (typed('find', 'channels') || '').toLowerCase();
+  const list = ordered().map((one, i) => ({ ...one, i })).filter(({ channel: one }) => !needle || (one.name + ' ' + one.base_url).toLowerCase().includes(needle));
   return h('div.split', { class: id ? 'open' : '' },
     h('section.side', { key: 'list', 'aria-label': t('渠道') },
-      h('div.bar', h('h1', t('渠道')), add),
+      h('div.bar', h('h1', t('渠道')), h('a.button', { href: to('channels', 'new'), id: 'add' }, t('添加渠道'))),
       trouble('order'),
-      h('p.sub', t('从上往下用。并列的渠道按权重分。')),
-      h('div.side', paged('channels', ordered(), ({ channel: one, tied }, i) => channelItem(one, tied, i, one === channel, grip(i))))),
-    h('section.stack', { key: 'detail-' + channel.id }, channelDetail(channel, tab)));
+      state.channels.length > 12 && h('input', { type: 'search', placeholder: t('找渠道'), 'aria-label': t('找渠道'), value: typed('find', 'channels') || '', oninput: event => type('find', 'channels', event.target.value) }),
+      h('div.side', paged('channels', list, ({ channel: one, tied, i }) => channelItem(one, tied, i, !adding && one === channel, grip(i))))),
+    adding ? h('section.stack', { key: 'add' }, h('div.bar', h('a.button.back', { href: to('channels') }, t('返回')), h('h2', t('添加渠道'))), addBox())
+      : h('section.stack', { key: 'detail-' + channel.id }, guarded('channel', () => channelDetail(channel))));
 }
 
 function channelItem(channel, tied, index, chosen, grip) {
@@ -58,45 +62,53 @@ async function rediscover(channel) {
   await api('POST', 'upstreams/' + channel.id + '/rediscover');
   await refresh();
 }
-function channelDetail(channel, tab) {
-  const pages = [['accounts', t('账号'), accountsTab], ['models', t('模型'), modelsTab], ['watch', t('观测'), watchTab], ['settings', t('设置'), settingsTab]];
-  const [current,, body] = pages.find(([name]) => name === tab) || pages[0];
-  const checking = 'rediscover' + channel.id;
-  return [
-    h('div.bar', h('a.button.back', { href: to('channels') }, t('返回')), h('h2.wrap', channel.name), vendor(channel), endpoints(channel),
-      action(t('重新检测'), checking, () => rediscover(channel), { ok: t('检测完了'), title: t('重新看地址支持哪些接口和模型') })),
-    trouble(checking),
-    tabs(channel.name, pages.map(([name, label]) => [name, label, to('channels', channel.id, name)]), current),
-    guarded('channel-' + current, () => body(channel)),
-  ];
+
+const tried = new Map();
+// 测一次：结果留在原处。订阅账号走账号测试接口，其余发一次真实的小请求。
+async function tryModel(key, channel, model, account) {
+  await run(key, async () => {
+    tried.delete(key);
+    if (account && account.kind !== 'api_key') tried.set(key, { note: (await api('POST', 'accounts/' + account.id + '/test')).message });
+    else tried.set(key, await api('POST', 'try', { channel_id: channel.id, ...(account && { account_id: account.id }), model }));
+    await refresh();
+  });
 }
-function modelsTab(channel) {
-  const models = channel.discovery.models;
-  const aliases = Object.entries(channel.aliases);
-  return h('div.stack',
-    h('div.tight', h('h3', t('上游有的模型，{0} 个', models.length)), models.length ? h('div.chips', paged('models' + channel.id, models, model => h('button.chip', { key: model, title: t('点击复制 {0}', model), onclick: () => copy(model) }, model)))
-      : h('p.dim', t('没有读到模型列表。可以在「设置」里手写。'))),
-    aliases.length > 0 && h('div.tight', h('h3', t('别名')), h('div.chips', aliases.map(([from, into]) => h('span.chip', { key: from }, from + ' → ' + into)))),
-    h('p.sub', t('这些模型可以直接用。想让一个名字先走这家、再走那家，到「模型」页建。')),
-    form('aliases' + channel.id, [{ path: at('upstream', channel.id, 'aliases'), type: 'map', value: channel.aliases, label: t('别名'), names: [t('客户端写的名字'), t('上游的模型')] }]));
+function triedLine(key) {
+  const done = tried.get(key);
+  if (!done) return trouble(key);
+  if (done.note) return h('div.try.ok', h('span.wrap', done.note));
+  const failed = done.error || done.status >= 400 || !done.status;
+  return [trouble(key), h('div.try', { class: failed ? 'bad' : 'ok', role: 'status' },
+    h('span.wrap', failed ? done.error || t('上游返回 {0}', done.status) : done.text || t('通了')),
+    h('span.sub.wrap', [done.model_reported, done.ttft_ms != null && t('首字 {0}', millis(done.ttft_ms)), done.cost_usd != null && money(done.cost_usd)].filter(Boolean).join(' · '),
+      done.request_id != null && [' · ', h('a', { href: to('requests', done.request_id) }, t('看这次请求'))]))];
+}
+
+function modelsSection(channel) {
+  const all = channel.discovery.models;
+  const needle = (typed('find', 'm' + channel.id) || '').toLowerCase();
+  const list = needle ? all.filter(model => model.toLowerCase().includes(needle)) : all;
+  const only = channel.accounts.length > 0 && channel.accounts.every(account => account.kind !== 'api_key');
+  const key = model => 'try' + channel.id + '/' + model;
+  return h('section.tight',
+    h('div.row', h('h3.grow', t('模型 {0}', all.length)), action(t('重新检测'), 'rediscover' + channel.id, () => rediscover(channel), { ok: t('检测完了') })),
+    trouble('rediscover' + channel.id),
+    all.length > 12 && h('input', { type: 'search', placeholder: t('找模型'), 'aria-label': t('找模型'), value: typed('find', 'm' + channel.id) || '', oninput: event => type('find', 'm' + channel.id, event.target.value) }),
+    all.length ? h('div.chips', paged('models' + channel.id, list, model => h('button.chip', { key: model, disabled: only || busy(key(model)), title: only ? t('订阅账号请在账号上点测试') : t('测试 {0}', model), onclick: () => tryModel(key(model), channel, model) }, busy(key(model)) ? t('{0}…', model) : model)))
+      : h('p.dim', t('没有读到模型列表。可以在「高级」里手写。')),
+    head('models' + channel.id, list).filter(model => tried.has(key(model)) || ops.get(key(model))?.error).map(model => h('div.tight', { key: model }, h('b.wrap', model), triedLine(key(model)))));
+}
+
+function channelDetail(channel) {
+  return [
+    h('div.bar', h('a.button.back', { href: to('channels') }, t('返回')), h('h2.wrap', channel.name), vendor(channel)),
+    accountsSection(channel),
+    modelsSection(channel),
+    h('details', { key: 'advanced' }, h('summary', t('高级')), advanced(channel)),
+  ];
 }
 
 const spanOf = {};
-function watchTab(channel) {
-  const hours = spanOf.watch || 24;
-  const found = views('channel');
-  return h('div.stack', hiddenPrompt(channel), spans('watch', hours),
-    show('compare?window=' + hours, ({ items }) => {
-      const mine = items.filter(row => row.channel_id === channel.id);
-      return h('section.tight', h('h3', t('按账号和模型')), mine.length ? h('div.box.scroll', compareTable(mine)) : h('p.dim', t('这段时间没有请求。')));
-    }, { every: 60000 }),
-    found.map(one => pluginView(one, channel.id, hours)),
-    h('div.row', pluginActions('channel', { channel: channel.id })));
-}
-const spans = (key, now) => h('div', segmented(t('时间范围'), [[24, t('24 小时')], [168, t('7 天')]], now, hours => {
-  spanOf[key] = hours;
-  draw();
-}));
 
 function hiddenPrompt(channel) {
   const key = 'hidden' + channel.id;
@@ -129,19 +141,19 @@ function hiddenPrompt(channel) {
 
 const strategies = () => [['weighted', t('轮询，按权重分')], ['priority', t('用完一个再换')], ['least_used', t('剩余额度多的先用')], ['least_inflight', t('最空闲的先用')]];
 const PROXY_HINT = () => t('留空用上一级的代理。写 direct 是不走代理。代理坏了会报错，不会偷偷直连。');
-function settingsTab(channel) {
+function advanced(channel) {
   const path = name => at('upstream', channel.id, name);
   const key = 'channel' + channel.id;
   const found = protocol => channel.discovery.endpoints.find(one => one.protocol === protocol);
   const manual = protocol => Boolean(found(protocol)?.manual);
   return h('div.stack',
+    endpoints(channel),
     form(key, [
       { path: path('name'), type: 'text', label: t('名称'), value: channel.name },
       { path: path('strategy'), type: 'choice', label: t('账号怎么用'), value: channel.strategy, choices: strategies() },
       { path: path('sticky'), type: 'bool', label: t('同一会话用同一个账号'), value: channel.sticky, hint: t('提示词缓存不浪费。账号出问题时才换。') },
       { path: path('weight'), type: 'int', label: t('权重'), value: channel.weight, min: 0, max: 65535, hint: t('和并列的渠道分流时用。') },
       { path: path('proxy'), type: 'text', label: t('代理'), value: channel.proxy, placeholder: 'http://127.0.0.1:7890', hint: PROXY_HINT() },
-      { path: path('price_permille'), type: 'num', scale: 1000, label: t('价格倍率'), value: channel.price_permille, min: 0, max: 4000000, hint: t('中转站按几倍收费就填几。只影响花费估算。') },
       { path: path('base_url'), type: 'text', label: t('地址'), value: channel.base_url, hint: t('改了会重新检测。') },
       { path: path('allow_private'), type: 'bool', label: t('允许内网地址'), value: channel.allow_private, hint: t('地址在本机或局域网时打开。') },
     ], { save: async (set, revision) => {
@@ -152,6 +164,9 @@ function settingsTab(channel) {
       ...Object.entries(PROTOCOLS).map(([protocol, [, name]]) => ({ path: at('upstream', channel.id, 'endpoints', protocol), type: 'text', label: t('{0} 的地址', name), value: manual(protocol) ? found(protocol).prefix : null, placeholder: found(protocol)?.prefix || 'https://…', hint: manual(protocol) ? t('手写的。清空就改回自动检测的。') : undefined })),
       { path: path('models'), type: 'list', label: t('模型列表'), value: channel.discovery.models, hint: t('一行一个。全部删掉就改回自动检测的。') },
     ], { save: (set, revision) => configure(Object.fromEntries(Object.entries(set).map(([name, value]) => [name, Array.isArray(value) && !value.length ? null : value])), revision) })),
+    hiddenPrompt(channel),
+    views('channel').map(one => pluginView(one, channel.id, 24)),
+    h('div.row', pluginActions('channel', { channel: channel.id })),
     trouble('delete' + channel.id),
     h('div.row', remover(t('删除渠道'), 'delete' + channel.id, t('删除「{0}」和它的 {1} 个账号，密钥也一起删。以前的请求记录会留着。', channel.name, channel.accounts.length), async () => {
       await api('DELETE', 'upstreams/' + channel.id);
@@ -159,70 +174,64 @@ function settingsTab(channel) {
     }, () => go('channels'))));
 }
 
-function addChannel() {
+
+function addBox() {
   const key = 'new-channel';
-  drafts.delete(key);
-  ops.delete(key);
-  let found = null;
-  let foundFor = '';
-  const value = name => (typed(key, name) || '').trim();
-  const signature = () => [value('url'), value('keys').split('\n')[0].trim(), value('proxy')].join('\n');
-  const detect = async () => {
-    const [base_url, first, proxy] = signature().split('\n');
-    if (!base_url) throw new Error(t('先填地址。'));
-    const mine = signature();
-    found = await api('POST', 'discover', { base_url, key: first || undefined, proxy });
-    foundFor = mine;
-    if (!value('name')) type(key, 'name', hostOf(found.base_url || base_url));
-  };
-  const create = async (body, then = 'accounts') => {
-    const made = await api('POST', 'upstreams', body);
-    await refresh();
-    closeDialog(dialog);
+  const pasted = typed(key, 'text') || '';
+  const guess = parsePaste(pasted);
+  const url = (typed(key, 'url') ?? guess.url).trim();
+  const keys = (typed(key, 'keys') ?? guess.keys).trim();
+  const chosen = state.presets.find(one => one.id === typed(key, 'preset'));
+  const done = () => {
     drafts.delete(key);
-    go('channels', made.id, then);
-    if (made.accounts?.rejected?.length || made.accounts?.notes?.length) report(made.accounts);
-    else toast(t('渠道已添加'));
-    return made;
+    ops.delete(key);
   };
-  const save = async () => {
-    if (foundFor !== signature()) await detect();
-    await create({ name: value('name') || hostOf(value('url')), base_url: found.base_url || value('url'), keys: value('keys'), proxy: value('proxy'), discovery: found });
+  const finish = async made => {
+    await refresh();
+    done();
+    // 换页会关掉所有弹窗，所以弹窗等换完页再开。
+    addEventListener('hashchange', () => {
+      if (made.accounts?.rejected?.length || made.accounts?.notes?.length) report(made.accounts);
+      if (made.login) loginDialog(made.id, chosen?.id === 'anthropic' ? 'claude' : 'codex', made.login, true);
+    }, { once: true });
+    go('channels', made.id);
+    if (!made.login) toast(t('渠道已添加'));
   };
-  const presets = state.presets.filter(preset => preset.base_url && preset.id !== 'codex');
-  const dialog = openDialog({
-    title: () => t('添加渠道'),
-    closed: () => drafts.delete(key),
-    body: () => h('div.stack',
-      h('form.stack', { onsubmit: event => {
-        event.preventDefault();
-        run(key, save);
-      } },
-      presets.length > 0 && field(t('常见厂商'), h('select', { value: typed(key, 'preset') || '', onchange: event => {
-        const preset = presets.find(one => one.id === event.target.value);
-        type(key, 'preset', event.target.value);
-        if (preset) {
-          type(key, 'url', preset.base_url);
-          type(key, 'name', preset.name);
-        }
-      } }, h('option', { value: '' }, t('自己填地址')), presets.map(preset => h('option', { value: preset.id }, preset.name)))),
-      field(t('地址'), input(key, 'url', { name: 'url', autofocus: true, inputmode: 'url', placeholder: 'https://api.example.com', required: true })),
-      field(t('密钥，一行一把'), input(key, 'keys', { area: true, name: 'key', rows: 2, style: 'min-height:58px' })),
-      field(t('名称，可以不填'), input(key, 'name', { name: 'name' })),
-      h('details', h('summary', t('代理')), field(t('代理地址'), input(key, 'proxy', { placeholder: 'http://127.0.0.1:7890' })), h('p.sub', PROXY_HINT())),
-      trouble(key),
-      found && foundFor === signature() && discovered(found),
-      h('p.sub', t('会访问这个地址，看它支持哪些接口和模型。不会改动对方的任何东西。')),
-      h('div.foot',
-        ops.get(key)?.error && value('url') && h('button', { type: 'button', onclick: () => run(key, () => create({ name: value('name') || hostOf(value('url')), base_url: value('url'), keys: value('keys'), proxy: value('proxy') })) }, t('不检测，直接添加')),
-        h('button', { type: 'button', disabled: busy(key), onclick: () => run(key, detect) }, t('只检测')),
-        h('button.primary', { disabled: busy(key) }, busy(key) ? t('正在检测…') : t('添加')))),
-      h('div.box.pad.tight', h('h2', t('或者用订阅账号')), h('p.sub', RISK()),
-        h('div.row', [['codex', 'Codex', 'codex'], ['claude', 'Claude', 'anthropic']].map(([kind, name, channel]) => h('button', { type: 'button', disabled: busy(key), onclick: async () => {
-          const made = await run(key, () => create({ name, channel }));
-          if (made) loginDialog(made.id, kind);
-        } }, t('登录 {0}', name)))))),
+  const byPreset = login => run(key, async () => finish(await api('POST', 'upstreams', { preset: chosen.id, login, ...((login === 'api_key' || login === 'setup_token') && { keys }) })));
+  const plain = detect => run(key, async () => {
+    if (!url) throw new Error(t('没认出地址。把地址和密钥一起粘进来。'));
+    const found = detect ? await api('POST', 'discover', { base_url: url, key: keys.split('\n')[0] || undefined }) : undefined;
+    await finish(await api('POST', 'upstreams', { name: hostOf(url), base_url: found?.base_url || url, keys, discovery: found }));
   });
+  const typedKey = chosen && chosen.logins?.some(one => one === 'api_key' || one === 'setup_token');
+  const names = { oauth: t('账号登录'), api_key: 'API key', setup_token: t('长期令牌'), client: t('用客户端的登录') };
+  return h('form.box.pad.stack', { key: 'addbox', onsubmit: event => {
+    event.preventDefault();
+    if (!chosen) plain(true);
+    else if (typedKey) byPreset(keys.startsWith('sk-ant-oat') ? 'setup_token' : 'api_key');
+  } },
+    h('div.chips', state.presets.filter(preset => preset.base_url).map(preset => h('button.chip', { type: 'button', key: preset.id, 'aria-pressed': String(preset === chosen), class: preset === chosen ? 'on' : '', onclick: () => {
+      ops.delete(key);
+      type(key, 'preset', preset === chosen ? '' : preset.id);
+    } }, preset === chosen ? '✓ ' + preset.name : preset.name))),
+    (!chosen || typedKey) && input(key, 'text', { area: true, rows: 3, autofocus: true, 'aria-label': t('粘贴地址和密钥'), placeholder: chosen ? t('粘贴密钥') : t('粘贴地址和密钥，顺序不限，整段配置也行') }),
+    (!chosen && (pasted || url || keys)) && h('div.stack', field(t('地址'), input(key, 'url', { value: url, inputmode: 'url' }))),
+    ((!chosen || typedKey) && (pasted || keys)) && field(t('密钥'), input(key, 'keys', { value: keys, type: 'password' })),
+    trouble(key),
+    chosen ? h('div.row', (chosen.logins || ['api_key']).map(login => h('button', { type: 'button', key: login, class: (keys ? login === 'api_key' : login === 'oauth') ? 'primary' : '', disabled: busy(key), onclick: () => byPreset(login) }, names[login] || login)))
+      : h('div.row', h('button.primary', { disabled: busy(key) }, busy(key) ? t('正在检测…') : t('添加')),
+        ops.get(key)?.error && url && h('button', { type: 'button', onclick: () => plain(false) }, t('不检测，直接添加'))),
+    chosen?.logins?.includes('oauth') && h('p.sub', RISK()));
+}
+// 从随手粘的一段里认出地址和密钥：裸文字、环境变量、JSON 都行。时间 O(文字长)。
+function parsePaste(text) {
+  const url = (/https?:\/\/[^\s"'`,;<>{}]+/.exec(text) || [''])[0];
+  const rest_ = text.replace(/https?:\/\/[^\s"'`,;<>{}]+/g, ' ');
+  let found = rest_.match(/\bsk-[A-Za-z0-9_\-]{6,}/g);
+  if (!found) found = [...rest_.matchAll(/(?:key|token)["']?\s*[:=]\s*["']?([^\s"',;{}]{8,})/gi)].map(match => match[1]);
+  if (!found.length) found = rest_.split(/[\s"',;{}=:]+/).filter(word => /^(?=.*\d)[A-Za-z0-9_\-.]{20,}$/.test(word));
+  const bare = url || (/\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:\/[^\s"',;]*)?/i.exec(rest_) || [''])[0];
+  return { url: url || (bare && !found.includes(bare) ? 'https://' + bare : ''), keys: [...new Set(found)].join('\n') };
 }
 function hostOf(url) {
   try {
@@ -231,6 +240,3 @@ function hostOf(url) {
     return url;
   }
 }
-const discovered = found => h('div.box.pad.tight', h('div.row', h('h2.grow', t('检测结果')), endpoints({ discovery: found })),
-  kv([[t('地址'), found.base_url], [t('模型'), t('{0} 个', found.models.length)], [t('用时'), found.latency_ms === null ? null : millis(found.latency_ms)], ...found.quota.map(one => [one.label, one.value])]),
-  found.models.length > 0 && h('div.chips', found.models.slice(0, 12).map(model => h('span.chip', model)), found.models.length > 12 && h('span.sub', t('还有 {0} 个', found.models.length - 12))));

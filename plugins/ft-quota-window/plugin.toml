@@ -1,8 +1,9 @@
 id = "ft-quota-window"
 version = "0.1.0"
 order = 310
-name = { zh = "额度窗口", en = "Quota windows" }
-about = { zh = "账号的 5 小时或 7 天额度快用完时，同层还有别的账号就先用别的。额度是上游自报的，没有报就不猜。", en = "Skips an account whose 5-hour or 7-day quota is nearly used up while others in the same tier are available. Upstreams report the numbers; nothing is guessed." }
+group = "route"
+name = { zh = "避开快用完的账号", en = "Skip near-empty accounts" }
+about = { zh = "账号额度快用完时先用别的账号。", en = "Uses other accounts when one is almost out of quota." }
 default = true
 
 [[setting]]

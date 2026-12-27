@@ -1,10 +1,11 @@
 id = "ft-anchor"
 version = "0.1.0"
 order = 1020
+group = "detect"
 default = false
 tick = true
-name = { zh = "和自己的过去比", en = "Compare with the past" }
-about = { zh = "被动部分只查已有记录，不花钱：比较近 7 天和之前 30 天的中位数。主动部分在账号页点按钮才跑：向这个账号发 40 道现场出的算术和字符串题，比较正确率。它只能看出大的下降，看不出小于约 18 个百分点的变化，也不能说明下降的原因。", en = "The passive part only reads existing records and costs nothing: medians of the last 7 days against the 30 days before. The active part runs only when you press a button on the account page: 40 freshly made arithmetic and string questions go to that account and accuracy is compared. It only sees large drops, nothing under about 18 percentage points, and does not explain why." }
+name = { zh = "模型有没有变差", en = "Has the model got worse" }
+about = { zh = "出一组题考账号，和它过去的正确率比较。", en = "Quizzes an account and compares with its past score." }
 
 [[source]]
 repo = "https://github.com/HoneyMeta/ccfingerprint"

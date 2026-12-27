@@ -315,6 +315,16 @@ fn failover_stream_usage_and_restart() {
     let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
     assert_eq!(status, 502);
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
+    // 网关自己发的也花钱，漏记了看不出来。
+    let ask = json!({"channel_id": second["id"], "model": "my-alias"});
+    let tried = api.admin(&gateway, "POST", "/api/try", ask);
+    assert_eq!(tried["usage"]["output"], 7, "{tried}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let billed = |r: &Value| r["id"] == tried["request_id"] && r["origin"] == "test" && r["usage"] == tried["usage"];
+    while !api.records(&gateway).iter().any(billed) {
+        assert!(Instant::now() < deadline, "没有入账：{tried}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");

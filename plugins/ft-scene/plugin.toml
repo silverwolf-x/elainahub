@@ -1,8 +1,9 @@
 id = "ft-scene"
 version = "0.1.0"
 order = 200
-name = { zh = "场景", en = "Scenes" }
-about = { zh = "按客户端报的请求类别换模型，例如让起标题的小请求走便宜模型。类别来自客户端的头，不猜内容。Claude Code 要设 CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 才报类别。", en = "Switches models by the request class the client reports, for example a cheap model for titles. Classes come from client headers, never from content. Claude Code reports them when CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 is set." }
+group = "route"
+name = { zh = "按用途换模型", en = "Model by purpose" }
+about = { zh = "起标题之类的小请求改用便宜模型。", en = "Sends small requests such as titles to a cheaper model." }
 default = true
 needs = ["agent-claude-code", "agent-codex"]
 

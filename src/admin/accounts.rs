@@ -403,7 +403,7 @@ pub(super) fn delete(app: &App, id: u32) -> Outcome {
     Ok(json!({}))
 }
 
-pub(super) async fn act(app: &App, id: u32, action: &str) -> Outcome {
+pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
     if app.pool.get(id).is_none() {
         return Err(Failure::missing("账号"));
     }
@@ -416,7 +416,7 @@ pub(super) async fn act(app: &App, id: u32, action: &str) -> Outcome {
             app.pool.reset(id);
             Ok(String::new())
         }
-        "test" => app.pool.test(id).await,
+        "test" => app.pool.test(app, id).await,
         "refresh" => app.pool.refresh(id).await.map(|()| "令牌已刷新".into()),
         _ => app.pool.usage(id).await.map(|()| "额度已更新".into()),
     };

@@ -1,10 +1,11 @@
 id = "ft-cost"
 version = "0.1.0"
 order = 90
+group = "cost"
 plugin_requests = true
 default = true
-name = { zh = "花费", en = "Cost" }
-about = { zh = "按公开价估算每次尝试的美元金额。不是账单：中转按倍率扣费，倍率在渠道里填；订阅账号显示的是按 API 价折算。查不到价写未定价，不写 0。", en = "Estimates the US dollar cost of every attempt from public prices. This is not a bill: set the relay's multiplier on the channel, and for subscription accounts the figure is what the API would have cost. Models without a price are shown as not priced, never as 0." }
+name = { zh = "模型和价格", en = "Models and prices" }
+about = { zh = "按官方美元价算出每个请求花了多少钱。", en = "Prices every request at official US dollar rates." }
 
 [[source]]
 repo = "https://github.com/tbphp/gpt-load"
@@ -32,6 +33,12 @@ path = "api.json"
 license = "MIT"
 how = { zh = "价格数据，只用来核对", en = "Price data, used only for cross-checking" }
 
+# 每天由 .github/workflows/prices.yml 更新。
+[[feed]]
+name = "prices"
+url = "https://raw.githubusercontent.com/silverwolf-x/elainahub/prices/assets/prices.json"
+hours = 24
+
 [[setting]]
 key = "prices"
 type = "map"
@@ -41,7 +48,7 @@ label = { zh = "手写价格，优先于内嵌的。左边是模型名，或 渠
 # state：0 正常，1 用量不全，2 未定价，3 上游没报用量，4 缓存价未知，按输入价算，5 数字太大，已封顶。
 [[table]]
 columns = [
-    "time_ms int", "request_id int", "seq int", "cost_nano int", "price_id int", "permille int", "state int",
+    "time_ms int", "request_id int", "seq int", "cost_nano int", "price_id int", "state int",
 ]
 key = ["time_ms", "request_id", "seq"]
 keep_days = 90
@@ -83,7 +90,7 @@ label = { zh = "花费（按公开价估算）", en = "Cost (estimated from publ
 sql = """
 SELECT c.seq, c.cost_nano / 1e9 AS usd,
   CASE c.state WHEN 0 THEN 'ok' WHEN 1 THEN 'partial' WHEN 2 THEN 'unpriced' WHEN 3 THEN 'unknown' WHEN 4 THEN 'cache' ELSE 'capped' END AS state,
-  c.permille / 1000.0 AS multiplier, json_extract(p.rates, '$.in') AS price_in, json_extract(p.rates, '$.read') AS price_read,
+  json_extract(p.rates, '$.in') AS price_in, json_extract(p.rates, '$.read') AS price_read,
   json_extract(p.rates, '$.write') AS price_write, json_extract(p.rates, '$.out') AS price_out,
   json_extract(p.rates, '$.note') AS note, p.source
 FROM ft_cost c LEFT JOIN ft_cost_price p ON p.id = c.price_id
@@ -92,7 +99,6 @@ columns = [
     { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
     { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
     { key = "state", kind = "tag", label = { zh = "说明", en = "Note" }, values = { ok = { zh = "用量完整", en = "Usage complete" }, partial = { zh = "用量不全，金额不完整", en = "Usage incomplete, so is the amount" }, unpriced = { zh = "未定价", en = "Not priced" }, unknown = { zh = "上游没报用量，金额未知", en = "Upstream reported no usage, cost unknown" }, cache = { zh = "缓存价未知，按输入价算", en = "Cache price unknown, input price used" }, capped = { zh = "数字太大，已封顶", en = "Too large, capped" } } },
-    { key = "multiplier", kind = "number", label = { zh = "渠道倍率（1 就是没乘）", en = "Channel multiplier (1 means none)" } },
     { key = "price_in", kind = "money", label = { zh = "输入，每百万", en = "Input per million" }, empty = { zh = "未定价", en = "Not priced" } },
     { key = "price_read", kind = "money", label = { zh = "缓存读，每百万", en = "Cache read per million" }, empty = { zh = "未定价", en = "Not priced" } },
     { key = "price_write", kind = "money", label = { zh = "缓存写，每百万", en = "Cache write per million" }, empty = { zh = "未定价", en = "Not priced" } },

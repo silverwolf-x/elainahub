@@ -122,12 +122,37 @@ pub struct Action {
     confirm: Value,
 }
 
+/// 插件页按它分组。写了别的值，加载时报错。
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Group {
+    Client,
+    Route,
+    Convert,
+    Cost,
+    Detect,
+    Record,
+    Notify,
+}
+
+/// 主程序定时下载、交给插件的文件。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Feed {
+    pub name: String,
+    /// 只许 https。
+    pub url: String,
+    pub hours: u32,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
     pub version: String,
     pub order: u32,
+    #[expect(dead_code, reason = "界面从清单 JSON 里读；列在这里是为了认出写错的值")]
+    group: Group,
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     name: Value,
@@ -142,7 +167,7 @@ pub struct Manifest {
     pub needs: Vec<String>,
     #[serde(default)]
     pub tick: bool,
-    /// `record` 也看插件代发的请求。
+    /// `record` 也看插件和网关自己发的请求。
     #[serde(default)]
     pub plugin_requests: bool,
     #[serde(default)]
@@ -152,6 +177,8 @@ pub struct Manifest {
     source: Vec<Value>,
     #[serde(default, rename = "setting")]
     pub settings: Vec<Setting>,
+    #[serde(default, rename = "feed")]
+    pub feeds: Vec<Feed>,
     #[serde(default, rename = "table")]
     pub tables: Vec<Table>,
     #[serde(default, rename = "view")]
@@ -252,6 +279,13 @@ impl Manifest {
             setting.check()?;
         }
         once("设置", self.settings.iter().map(|s| s.key.as_str()))?;
+        for feed in &self.feeds {
+            let https = feed.url.parse::<hyper::Uri>().is_ok_and(|u| u.scheme_str() == Some("https"));
+            if !is_name(&feed.name) || !https || !(1..=720).contains(&feed.hours) {
+                return Err(format!("feed {} 不对：地址要以 https:// 开头，hours 在 1 到 720 之间", feed.name));
+            }
+        }
+        once("feed", self.feeds.iter().map(|f| f.name.as_str()))?;
         once("按钮", self.actions.iter().map(|a| a.id.as_str()))?;
         for text in &self.converts {
             let protocol = |name: &str| {
