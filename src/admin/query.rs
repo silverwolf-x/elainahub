@@ -92,7 +92,7 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     Ok(json!({ "items": items }))
 }
 
-/// 一条请求，连同各插件对它的说法。一个插件的视图出错只影响它自己那一块。
+/// 一条请求每次尝试的头，和客户端收发的头。
 pub(super) fn headers(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("这条请求");
     let detail = app.store.detail(id.parse().map_err(|_| missing())?)?.ok_or_else(missing)?;
@@ -111,6 +111,7 @@ pub(super) fn headers(app: &App, id: &str) -> Outcome {
     Ok(json!({ "attempts": attempts, "client": client }))
 }
 
+/// 一条请求，连同各插件对它的说法。一个插件的视图出错只影响它自己那一块。
 pub(super) fn request(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("这条请求");
     let id: u64 = id.parse().map_err(|_| missing())?;
