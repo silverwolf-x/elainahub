@@ -118,7 +118,7 @@ function show(path, render, { every, empty } = {}) {
   const entry = get(path, every);
   const again = entry.error && h('div.note.error', { role: 'alert' }, h('div', t('读取失败：{0}', entry.error)),
     h('button', { onclick: () => load(path), disabled: entry.busy }, t('重试')));
-  if (entry.data === undefined) return again || h('p.dim', { role: 'status' }, t('正在读取…'));
+  if (entry.data === undefined) return again || skeleton();
   return h('div.stack', again, empty && !(entry.data.items || entry.data).length ? empty() : render(entry.data));
 }
 

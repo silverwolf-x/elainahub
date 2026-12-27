@@ -86,6 +86,7 @@ notify = { path = "plugins/notify", optional = true }
 percent-encoding = "2"
 probe = { path = "plugins/probe", optional = true }
 quota-forecast = { path = "plugins/quota-forecast", optional = true }
+regex-lite = "0.1"
 replay = { path = "plugins/replay", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }

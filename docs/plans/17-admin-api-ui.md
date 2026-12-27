@@ -26,19 +26,48 @@
 | `GET /api/plugins/{id}/view/{n}` | 视图数据：列定义加行 |
 | `GET /api/facts`、`POST /api/findings` | 检测密钥专用（卡 54） |
 | `GET /api/storage`、`POST /api/storage/clean` | 占用与清理（68） |
+| `GET /api/update`、`POST /api/update/check`、`POST /api/update/install` | 查新版本、安装（80 的 D） |
 | `GET`、`POST`、`DELETE /api/phone` | 手机用的长期口令：看、换一把、作废。回 `{key, addresses, error}`，`key` 是 null 表示没有，`addresses` 是这台电脑的局域网地址。默认没有，存法同别的密钥，不能拿来推理 |
 
 v0.1 的 `/api/channels`、`/api/settings` 已删除，列表也不再带请求头，头在详情里。
 
 错误统一 `{error: {code, message_zh, message_en}}`。密钥只在 `GET .../key` 和 `/api/phone` 返回。账号的请求头遮住值，保存时原样交回来的就是没改。代理的账号和密码显示成 `***`，保存时 `***` 换回真的，端口和主机可以照改。所有改动先验证再落盘。
 
-## 界面（计划的六页，「功能」并入「插件」）
-- **概览**：今日请求、错误、花费、网关耗时；横幅；24 小时图。
-- **渠道**：左边列表，右边该渠道的账号表。顶部：账号策略、粘性开关、代理。底部：新增密钥、导入、登录。每行：状态点、名称、套餐、两条额度条与重置时间、在途/上限、今日、开关、「测试」。
-- **模型**：名字、分层目标、拖动。
-- **请求**：列表，点开看尝试、头、事实、结论、花费。
-- **插件**：卡 01。设置、视图、按钮全由清单画出。对比页也在这里。
-- **接入**：客户端密钥与接入说明；设置。
+## 界面
+导航六项，地址是 `#/名字`：`overview` 概览、`requests` 请求、`channels` 渠道、`models` 模型、`plugins` 插件、`settings` 设置。每页一个同名文件，入口是 `名字Page(args)`，登记在 `app.js` 的 `PAGES`。各页的内容见卡 80 的 F。
+
+设置分五块：`#/settings/network`、`keys`、`data`、`look`、`about`，登记在 `settings.js` 的 `SETTINGS`。检测更新放进 `aboutSettings`。没有接入指南，网关地址写在访问密钥上面。
+
+### 画页面用的函数
+页面只用这里的函数和 `style.css` 里的变量，不自己写颜色和间距。
+
+| 函数 | 作用 |
+|---|---|
+| `h(tag.class, props, ...kids)` | 建节点。列表里的行要给 `key` |
+| `icon(name)` | 线条图标，名字见 `parts.js` 的 `ICONS` |
+| `iconButton(name, label, onclick, props)` | 只有图标的按钮，`label` 给读屏和悬停 |
+| 按钮的类 | `button.primary` 一处最多一个，`.danger` 删除，`.quiet` 没有边框，`.plain` 像链接，不写就是普通的 |
+| `action(label, key, work, {kind, ok, disabled, title})` | 做一件事的按钮，进行中自动停用 |
+| `segmented(label, [[值, 文字]], value, change)` | 几选一，马上生效 |
+| `toggle(on, label, key, change)`、`setter(on, label, path)` | 开关；`setter` 直接改一项配置 |
+| `menu(id, label, [{label, icon, danger, disabled, onclick}])` | 「⋯」菜单。`id` 不能重复 |
+| `inlineEdit(key, label, value, save)` | 就地改一段文字。`save(新值)` 抛错时留着草稿 |
+| `form(key, specs, {save, before, label})` | 一组设置，只交改过的 |
+| `openPanel({title, body, closed})` | 右边的侧栏，不挡页面。`title` 和 `body` 是函数。用 `closeDialog(返回值)` 关 |
+| `openDialog({title, body, closed, big})` | 挡住页面的对话框。打开时点不到提示条里的「撤销」，要撤销的操作放进侧栏或页面 |
+| `tabs(label, [[名字, 文字, 链接]], current)` | 页签 |
+| `nothing(title, text, ...actions)` | 空状态 |
+| `skeleton(rows)` | 读取时的占位。`show()` 第一次读取时自动画 |
+| `show(path, render, {every, empty})` | 读一个 GET 接口再画，自带读取中、出错和重试 |
+| `run(key, work, ok)`、`busy(key)`、`trouble(key)` | 做事；是否在做；出错时写在哪。失败时 `run` 回 `undefined` |
+| `toast(text, kind, undo)` | 提示条，`kind` 是 `ok` 或 `warn`。给了 `undo` 就有「撤销」 |
+| `undoable(key, text, work, undo)` | 直接做，做完给「撤销」。`undo` 收到 `work` 的返回值 |
+| `ask({title, text, yes})`、`remover(...)` | 只在删数据和作废密钥前用 |
+
+变量：字号 `--f1` 到 `--f5`，间距 `--s1` 到 `--s5`，圆角 `--r1` 到 `--r3`，时长 `--fast`、`--slow`。颜色 `--bg` 页面、`--panel` 区块、`--card` 控件、`--text`、`--dim`、`--accent`、`--soft` 选中底色、`--ok`、`--bad`、`--warn`。一个颜色用 `light-dark(浅, 深)` 写两种。动画只动 transform 和 opacity，系统要求减少动画时全部关掉。
+
+登录页：没带口令或口令不对时，整页只有登录。口令对了才存。
+
 中英两种语言：文案一张表，跟随系统，可切换。插件文案从清单取。深浅色跟随系统。窗口窄于 640 像素时变单列。计划的手机访问：默认只监听本机，改监听地址后可用。
 
 | 项 | 下界 | v0.1 | 本方案 |

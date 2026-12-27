@@ -1,3 +1,39 @@
+const ICONS = {
+  overview: 'M2 13.5h12M4 11V7M8 11V3M12 11V5.5',
+  requests: 'M2.5 5h10M10 2.5 12.5 5 10 7.5M13.5 11h-10M6 8.5 3.5 11 6 13.5',
+  channels: 'M3 2.5h10v4H3zM3 9.5h10v4H3zM5.5 4.5h.01M5.5 11.5h.01',
+  models: 'M8 1.8 13.5 5v6L8 14.2 2.5 11V5zM2.5 5 8 8.2 13.5 5M8 8.2v6',
+  plugins: 'M6 2v3M10 2v3M4 5h8v3a4 4 0 0 1-8 0zM8 12v2.5',
+  settings: 'M2 4.5h7M12 4.5h2M10.5 3v3M2 11.5h2M7 11.5h7M5.5 10v3',
+  close: 'M4 4l8 8M12 4l-8 8', plus: 'M8 3v10M3 8h10', check: 'M3 8.5 6.5 12 13 4.5', back: 'M10 3 5 8l5 5', next: 'M6 3l5 5-5 5',
+  more: 'M3.5 8h.01M8 8h.01M12.5 8h.01', edit: 'M3 13l.6-2.8L10.8 3 13 5.2 5.8 12.4z', copy: 'M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3',
+  trash: 'M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9', undo: 'M5.5 3 2.5 6l3 3M2.5 6H10a3.5 3.5 0 0 1 0 7H7', play: 'M5 3l7.5 5L5 13z', refresh: 'M13 8a5 5 0 1 1-1.5-3.5M13 2.5v3h-3', search: 'M7 2.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9M10.5 10.5l3 3',
+};
+const icon = name => h('svg.icon', { viewBox: '0 0 16 16', 'aria-hidden': 'true' }, h('path', { d: ICONS[name] }));
+const iconButton = (name, label, onclick, props = {}) => h('button.icon-only.quiet', { type: 'button', 'aria-label': label, title: label, onclick, ...props }, icon(name));
+
+// options 是 [[值, 文字]]。左右键也能换。
+function segmented(label, options, value, change) {
+  const step = event => {
+    const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    const next = move && event.currentTarget.children[options.findIndex(([one]) => one === value) + move];
+    if (!next) return;
+    event.preventDefault();
+    next.focus();
+    next.click();
+  };
+  return h('div.segmented', { role: 'radiogroup', 'aria-label': label, onkeydown: step }, options.map(([one, text]) =>
+    h('button', { type: 'button', role: 'radio', 'aria-checked': String(one === value), onclick: () => change(one) }, text)));
+}
+// items 是 [{label, icon, danger, disabled, onclick}]，空的会跳过。id 在页面里不能重复。
+const menu = (id, label, items) => [
+  iconButton('more', label, undefined, { popovertarget: id, 'aria-haspopup': 'true' }),
+  h('div.menu', { id, popover: 'auto' }, items.filter(Boolean).map(one => h('button', { type: 'button', class: one.danger && 'danger', disabled: one.disabled, popovertarget: id, popovertargetaction: 'hide', onclick: one.onclick }, one.icon && icon(one.icon), one.label))),
+];
+// items 是 [[名字, 文字, 链接]]。
+const tabs = (label, items, current) => h('nav.tabs', { 'aria-label': label }, items.map(([name, text, href]) => h('a', { href, 'aria-current': name === current && 'page' }, text)));
+const skeleton = (rows = 3) => h('div.skeleton', { role: 'status' }, h('span.sr', t('正在读取…')), Array.from({ length: rows }, () => h('i')));
+
 function toggle(on, label, key, change) {
   return h('button.switch', { role: 'switch', 'aria-checked': String(Boolean(on)), 'aria-label': label, title: label, disabled: busy(key), onclick: () => run(key, () => change(!on)) });
 }
