@@ -207,6 +207,7 @@ impl Drop for InFlight {
 pub struct Pool {
     secrets: Arc<Secrets>,
     /// 刷新令牌、查额度和测试账号时用，走账号自己的代理。
+    #[expect(dead_code, reason = "A2 的刷新和测试用")]
     pub(crate) upstreams: Arc<Upstreams>,
     accounts: RwLock<HashMap<u32, Arc<Account>>>,
 }

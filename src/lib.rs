@@ -87,6 +87,7 @@ pub(crate) struct App {
     pub(crate) pool: Pool,
     pub(crate) store: Store,
     pub(crate) upstreams: Arc<Upstreams>,
+    #[expect(dead_code, reason = "A5 的登录接口用")]
     pub(crate) logins: Logins,
     pub(crate) admin_token: String,
     pub(crate) started: Instant,
