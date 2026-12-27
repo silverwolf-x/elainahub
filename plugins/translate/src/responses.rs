@@ -6,7 +6,7 @@ use elaina_plugin::protocol;
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop, Text,
-    Thinking, Tool, ToolResult, Usage, joined, push, source_of, text_of, write_url,
+    Thinking, Tool, ToolResult, Usage, joined, push, source_of, write_url,
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::{Name, qualified};

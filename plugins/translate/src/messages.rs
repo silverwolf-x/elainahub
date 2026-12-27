@@ -8,7 +8,7 @@ use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Part, Reasoning, Request, Role, Seal, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, push,
 };
-use crate::json::{self, Fields, Kind, List, Node, Object, sse};
+use crate::json::{self, Kind, List, Node, Object, sse};
 use crate::names::Name;
 use crate::{Context, cache_marks, custom_tools, models, signature};
 

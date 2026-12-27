@@ -169,12 +169,12 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
                 }));
                 context.losses.rest("messages[].tool_calls[].", call);
             }
-            set_cache_marks::read(&mut parts, cache);
+            set_mark(&mut parts, cache);
             push(&mut request.messages, Role::Assistant, parts);
         }
         _ => {
             let mut parts = content.map(|c| content_parts(c, context)).unwrap_or_default();
-            set_cache_marks::read(&mut parts, cache);
+            set_mark(&mut parts, cache);
             push(&mut request.messages, Role::User, parts);
         }
     }
