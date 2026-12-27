@@ -373,8 +373,8 @@ impl Plugins {
         Ok(gone)
     }
 
-    /// 选路前调用一次。返回值不为空时直接回复客户端。
-    pub fn request(&self, req: &mut RequestState) -> Option<Reply> {
+    /// 选路前调用一次。返回值不为空时直接回复客户端。`offers` 说有没有渠道提供一个模型，没有的不许换过去。
+    pub fn request(&self, req: &mut RequestState, offers: &dyn Fn(&str) -> bool) -> Option<Reply> {
         if self.request.is_empty() {
             return None;
         }
@@ -403,6 +403,10 @@ impl Plugins {
             for op in sink.ops {
                 let (slot, what) = match op {
                     Op::Respond(reply) => return Some(reply),
+                    Op::Model(name) if !offers(&name) => {
+                        plugin.complain(&format!("没有渠道提供模型 {name}，这次仍用 {}", req.model));
+                        continue;
+                    }
                     Op::Model(_) => (0, "模型名"),
                     Op::Session(_) => (1, "会话"),
                     Op::Identity(..) => (2, "客户端身份"),
@@ -609,6 +613,13 @@ impl Plugins {
         Some(Converter(plugin.clone()))
     }
 
+    /// 装了但没启用、能转换这个协议的插件。会看一遍插件目录，只在请求已经失败时用。
+    pub fn idle_converter(&self, from: Protocol) -> Option<String> {
+        let mut known = self.known().into_iter();
+        let idle = |id: &str| self.running(id).is_err();
+        known.find(|m| m.pairs.iter().any(|(f, t)| *f == from && t != f) && idle(&m.id)).map(|m| m.id.clone())
+    }
+
     /// 在写线程上、一批请求共用的事务里调用。
     pub fn record(&self, record: &Parsed, tx: &Tx<'_>) -> Vec<PluginError> {
         let mut errors = Vec::new();
@@ -634,6 +645,11 @@ impl Plugins {
             }
         }
         errors
+    }
+
+    /// 有启用的插件要参与选账号。
+    pub fn picks(&self) -> bool {
+        self.pick.iter().any(|p| !p.stopped())
     }
 
     /// 有启用的插件要在选路前读完整的请求正文，转发要先收完再选路。
@@ -690,6 +706,16 @@ pub struct Opening<'a> {
 }
 
 impl Converter {
+    /// 出错时要不要让请求失败，而不是跳过。
+    pub fn must_not_skip(&self) -> bool {
+        self.0.must_not_skip()
+    }
+
+    /// 出了错但请求照走，记在插件上给用户看。
+    pub fn complain(&self, why: &str) {
+        self.0.complain(why);
+    }
+
     /// 返回发给上游的正文和这次转换的状态。出错表示这个请求转不了（R14）。
     pub fn open(&self, opening: &Opening<'_>) -> Result<(Bytes, Conversion), String> {
         let plugin = &self.0;

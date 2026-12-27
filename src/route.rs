@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use elaina_plugin::{Candidate, agent, operation};
+use hyper::StatusCode;
 use tokio::sync::Notify;
 
 use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit};
@@ -17,6 +18,8 @@ use crate::{discover, now_ms, oauth, rules};
 
 /// 一次请求最多尝试几次。
 pub const MAX_TRIES: usize = 4;
+/// 跳过的原因里唯一能靠启用插件解决的。
+pub(crate) const CLOSED: &str = "要转换协议，但转换插件没有启用";
 /// 没有可用的账号时，每个请求最多等这么久。
 const WAIT: Duration = Duration::from_secs(5);
 /// Claude Code 只显示名字里有 claude 的模型，列表里给别的模型加上这个前缀。
@@ -217,6 +220,13 @@ impl Route {
         self.seats == 0
     }
 
+    /// 首选账号有没有意义：最高层里不止一个账号，而且有渠道开着粘性。
+    pub fn sticky(&self) -> bool {
+        // 优先级更高的渠道没有这个模型时，前面几层是空的。
+        let Some(top) = self.tiers.iter().find(|tier| !tier.is_empty()) else { return false };
+        top.iter().map(|lane| lane.seats.len()).sum::<usize>() > 1 && top.iter().any(|lane| lane.channel.sticky)
+    }
+
     /// 选下一个没试过的候选。`tried` 是试过的 `Pick::slot`。没有可用的就返回最早恢复时间，0 表示不知道。
     /// 都不可用时才越过猜测的冷却。上游明确给了时间的永远不越过，不管它是什么时候开始的。
     /// 第一次选时把用不了的都记进 `skipped`。
@@ -312,7 +322,7 @@ impl Route {
                 return Some(Skip::Never("这个操作不能转换协议"));
             }
             if !(ask.converts)(seat.protocol) {
-                return Some(Skip::Never("要转换协议，但转换插件没有启用"));
+                return Some(Skip::Never(CLOSED));
             }
         }
         let holds = |b: &Block| b.sure || !guess;
@@ -325,6 +335,34 @@ impl Route {
             None => {}
         }
         seat.account.full(seat.concurrency, seat.rpm, now_ms).map(|until| Skip::Account(Unfit::Full(until)))
+    }
+
+    /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
+    /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
+    pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
+        let ask = Ask { req, tried: &[], now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let (mut limited, mut login, mut other) = (false, false, false);
+        for lane in self.tiers.iter().flatten() {
+            for seat in &lane.seats {
+                match self.skip(&ask, lane, seat, false) {
+                    Some(Skip::Never(_)) => {
+                        let own = seat.account.kind == AccountKind::ClientLogin;
+                        login |= own && (req.login == 0 || !own_client(self.from, req));
+                    }
+                    Some(Skip::Account(Unfit::Full(_))) => limited = true,
+                    Some(Skip::Gate(b) | Skip::Account(Unfit::Cooling(b))) if (20..=23).contains(&b.rule) => {
+                        limited = true;
+                    }
+                    _ => other = true,
+                }
+            }
+        }
+        match (limited, login, other) {
+            (true, _, false) => StatusCode::TOO_MANY_REQUESTS,
+            (false, true, false) => StatusCode::UNAUTHORIZED,
+            (false, false, false) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        }
     }
 
     fn choose<C: Fn(Protocol) -> bool>(
@@ -410,7 +448,8 @@ impl Route {
         let avoided = |at: usize| at < 64 && (advice.avoid >> at) & 1 == 1;
         // 回避只在还有别人可用时算数，不会因此换到下一层。
         let avoiding = advice.avoid != 0 && (0..spots.len()).any(|at| !avoided(at));
-        let prefer = advice.prefer.filter(|at| ask.tried.is_empty() && !(avoiding && avoided(*at)));
+        let sticky = |at: usize| spots.get(at).is_some_and(|(l, _)| tier[*l].channel.sticky);
+        let prefer = advice.prefer.filter(|at| ask.tried.is_empty() && !(avoiding && avoided(*at)) && sticky(*at));
         if let Some(skipped) = skipped.filter(|_| avoiding) {
             skipped.extend(advice.reasons.iter().cloned());
         }
