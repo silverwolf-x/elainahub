@@ -150,7 +150,7 @@ fn over(limits: &Limits, client: &Client) -> Option<String> {
             Limit { nano: Some(max), .. } if used.nano >= max => format!("{} 美元", max as f64 / NANO),
             _ => return None,
         };
-        Some(format!("{name}的上限 {amount} 已经用完，{reset} 0 点重置"))
+        Some(format!("{name}的上限（{amount}）用完了，{reset} 0 点重置"))
     })
 }
 
