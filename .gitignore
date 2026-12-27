@@ -1,0 +1,18 @@
+# 调研用的只读克隆、基准脚本和数据库，只留在本机
+/tmp/
+
+# 构建产物
+/target/
+node_modules/
+/ui/dist/
+
+# 本地数据与密钥
+.env
+.env.*
+!.env.example
+/config.toml
+*.enc
+master.key
+*.db
+*.db-shm
+*.db-wal

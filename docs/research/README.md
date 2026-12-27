@@ -1,0 +1,129 @@
+# 调研总结：借鉴了什么，避开了什么
+
+本文汇总 2026-12-27 的调研。它回答三个问题：看了哪些项目，每个好点子用在哪里，哪些做法我们不学。详细证据在六份分报告里。
+
+| 报告 | 内容 |
+|---|---|
+| [01-protocol.md](01-protocol.md) | 四种协议的转换、流式状态机、可复用的库、15 类常见缺陷 |
+| [02-routing.md](02-routing.md) | 路由、冷却、故障转移、会话粘性，含伪代码 |
+| [03-features.md](03-features.md) | 功能矩阵、用户真实诉求、客户端兼容、界面体积 |
+| [04-storage-obs.md](04-storage-obs.md) | 数据库、日志、价格、缓存 |
+| [05-extensibility.md](05-extensibility.md) | 插件机制、模块边界、MCP、上下文压缩 |
+| [06-perf-sec-ci.md](06-perf-sec-ci.md) | 性能数据、安全事件、合规、许可证、CI |
+
+方法：用 GitHub 搜索筛出 258 个仓库，查了约 55 个网关的元数据，浅克隆 26 个并阅读源码。没有构建或运行其中任何一个，所以它们的性能数字都是自报或第三方数据。分报告里的 `仓库/路径:行号` 对应下表的 commit。
+
+## 1. 精读的 26 个项目
+
+按 star 排序。许可证是 GitHub 识别的结果，axonhub 有例外，见第 5 节。
+
+| 项目 | star | 语言 | 许可证 | 我们从它这里得到 |
+|---|---|---|---|---|
+| [farion1231/cc-switch](https://github.com/farion1231/cc-switch/tree/6738a51ed00cf52aeae624c042a33f571826e2ee) | 164,313 | Rust | MIT | 各客户端的配置写法、备份与回滚 |
+| [headroomlabs-ai/headroom](https://github.com/headroomlabs-ai/headroom/tree/3249bb0de80f23eec91e6c68a50ac537c7b05844) | 82,644 | Python | Apache-2.0 | 上下文压缩的利弊证据 |
+| [router-for-me/CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/tree/41c5a700726273757b3b754fea054f6ebc31e68d) | 61,363 | Go | MIT | 协议细节、`/v1/models` 按客户端换形状、可选的外部上游 |
+| [QuantumNous/new-api](https://github.com/QuantumNous/new-api/tree/47c24526664ac48bb851670f39020f603bc1064b) | 54,264 | Go | AGPL-3.0 | 只看思路：渠道与价格同步 |
+| [yetone/magpie](https://github.com/yetone/magpie/tree/2cd4f5c330c40ec4e31f9fae2fd7243bd47a0ac7) | 52,629 | Go | MIT | “所有套餐一个池”的体验、只改需要的键、完整卸载 |
+| [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api/tree/97961b43669befc1e4f8eb8771405adcc60d889c) | 48,202 | Go | LGPL-3.0 | 只看思路：额度窗口、Codex 目录分流 |
+| [musistudio/claude-code-router](https://github.com/musistudio/claude-code-router/tree/6b6ca0cbc47398fb95d55cf01cc5734d45da1130) | 38,720 | TypeScript | MIT | 声明式规则、子代理选模型 |
+| [decolua/9router](https://github.com/decolua/9router/tree/e6214d74f5830fb8f2301cdf449d471031f0e154) | 33,710 | JavaScript | MIT | 空响应预读 |
+| [maximhq/bifrost](https://github.com/maximhq/bifrost/tree/d53e3f8fb720b9b76f874bcc62a0af2173301482) | 10,694 | Go | Apache-2.0 | 失败分类枚举；插件流水线的教训 |
+| [tbphp/gpt-load](https://github.com/tbphp/gpt-load/tree/d10066049c55db8bf4648ac39dac28ca4f0d2a9e) | 7,276 | Go | MIT | 健康判断与调度的分层，冷却和绑定默认值 |
+| [agentgateway/agentgateway](https://github.com/agentgateway/agentgateway/tree/86fef7a4034564027111ff532c3616bde0888550) | 7,074 | Rust | Apache-2.0 | 直通解析、测试夹具、旁挂 MCP |
+| [looplj/axonhub](https://github.com/looplj/axonhub/tree/19146b488d5bc4a442a20e36437450c1a511bd99) | 5,573 | Go | Apache-2.0 | 大库 VACUUM 与流缓冲的教训 |
+| [cpamp-hq/cpamp](https://github.com/cpamp-hq/cpamp/tree/0b7a8c15a198f840da35a5f7fcde92069b270585) | 4,173 | Go | MIT | 从响应头还原额度窗口 |
+| [BenedictKing/ccx](https://github.com/BenedictKing/ccx/tree/8a53a09f23ac2bc19e714ec7a3c347dc785c962c) | 3,979 | Go | MIT | 文件为准的配置：原子写、备份、热重载 |
+| [NVIDIA-NeMo/Switchyard](https://github.com/NVIDIA-NeMo/Switchyard/tree/718e0ef1efcce6eeec84948c45bd72705d3bf3a0) | 3,937 | Rust | Apache-2.0 | 备选转换库、无损往返测试方法 |
+| [ding113/claude-code-hub](https://github.com/ding113/claude-code-hub/tree/9c7e4ea8cdd9bafa10e7cfafc60e94c48016d9e4) | 3,394 | TypeScript | MIT | 流式闸门、决策链展示 |
+| [cita-777/metapi](https://github.com/cita-777/metapi/tree/672577f81095e44364b10a56912ecf02f363d763) | 3,350 | TypeScript | MIT | 路由解释接口 |
+| [bestruirui/octopus](https://github.com/bestruirui/octopus/tree/5dc0cf4e2a3971f2b30d91932ba9826954412a30) | 2,763 | TypeScript | AGPL-3.0 | 只看思路：个人规模的数据模型 |
+| [respanai/respan-gateway](https://github.com/respanai/respan-gateway/tree/1bfda572988ff062ee9ffe11ce168514a0b6d48f) | 1,628 | Rust | Apache-2.0 | 首选转换库、小 crate 划分 |
+| [ENTERPILOT/GoModel](https://github.com/ENTERPILOT/GoModel/tree/51e11f61467fef933a47bf82334d39f0db1697ae) | 1,500 | Go | MIT | virtual model、最轻控制台、分配上限测试、真实录制样本 |
+| [smg-project/smg](https://github.com/smg-project/smg/tree/0802d3c4dd3407a02ed00904404ba5a4f3ce5c9d) | 793 | Rust | Apache-2.0 | 请求体单次扫描、按官方文档整理的协议用例 |
+| [caidaoli/ccLoad](https://github.com/caidaoli/ccLoad/tree/86c91c586a019be2e9c5486e4844c08ce328b5f3) | 452 | Go | MIT | 5 小时与 7 天窗口识别、错误分类 |
+| [thushan/olla](https://github.com/thushan/olla/tree/d1935161ab266985777d53b67452ec9538e3c972) | 363 | Go | Apache-2.0 | 关闭自动解压、Host 与端点设计 |
+| [LeenHawk/gproxy](https://github.com/LeenHawk/gproxy/tree/fcd921616a10528d06a2571f1ec84ed8ee3fa746) | 331 | Rust | AGPL-3.0 | 只看思路：计费量互斥 |
+| [atopos31/llmio](https://github.com/atopos31/llmio/tree/516fa32c8f4155cb1302f03650f40154c9d22865) | 327 | Go | MIT | 最小实现参照 |
+| [api7/aisix](https://github.com/api7/aisix/tree/b2a819c6de0397f732b21733a197ca19da1e701b) | 256 | Rust | Apache-2.0 | 同协议直通、JSON 拼接 |
+
+另外查过但没有精读的有：LiteLLM、Portkey、OmniRoute、Plano、higress、Helicone、one-api、one-hub、claude-relay-service、RouteLLM、opencodex、ThinkWatch-Lite、model-hotel 等。tensorzero 已归档。
+
+## 2. 借鉴清单
+
+“方式”一列里，**依赖**是直接引用已发布的库，**移植**是带版权声明改写代码，**思路**是只学设计、自己实现。
+
+| 好点子 | 来源 | 用在哪里 | 方式 |
+|---|---|---|---|
+| 四协议转换 | respan-gateway | `elaina-translate` | 依赖 |
+| 同协议只换 `model`，其余字节不动 | aisix、agentgateway、GoModel | `elaina-wire` | 思路 |
+| 判定与选择是纯领域包，不碰 HTTP | gpt-load v2 | `elaina-route` | 思路 |
+| 判定结果是一个值：范围、是否重试、冷却到何时、规则编号 | gpt-load | 错误判定表 | 思路 |
+| 识别 5 小时与 7 天额度窗口 | ccLoad、cpamp | R20 规则、额度面板 | 移植候选 |
+| 先扣住前导事件，首个内容出来再提交 | gpt-load、claude-code-hub | 提交点 | 思路 |
+| 别名、分组、故障转移合成一个实体 | GoModel 的 virtual model | “模型” | 思路 |
+| 按官方请求头区分主会话和子代理 | ccx、Claude Code 官方文档 | 场景路由 | 思路 |
+| 配置文件为准，原子写，备份失败就拒绝保存 | ccx | `elaina-config` | 思路 |
+| `/v1/models` 按客户端返回不同形状 | CLIProxyAPI、sub2api | `elaina-server` | 思路 |
+| 解释“为什么选这条路由” | metapi | `/explain`、请求详情 | 思路 |
+| 首页直接生成客户端配置 | gpt-load、sub2api | 接入页 | 思路 |
+| 只改需要的键，先预览，可完整还原 | magpie、ThinkWatch-Lite | `elainahub connect`（第二阶段） | 思路 |
+| 轻量控制台，只在 CI 构建 | GoModel | `ui/` | 思路 |
+| 分配次数超限就让 PR 失败 | GoModel | PR 门禁 | 思路 |
+| 真实上游录制样本 | GoModel `tests/contract/testdata`（MIT） | 一致性测试 | 移植 |
+| 503 个请求样本、516 个响应样本 | agentgateway（Apache-2.0） | 一致性测试，只取输入 | 移植 |
+| 计费量互斥，再乘价格 | gpt-load、gproxy | `Usage` 类型 | 思路 |
+| 流式读取时关闭自动解压 | olla | `elaina-upstream` | 思路 |
+| 小 crate 分层，编译器管边界 | respan-gateway | 整个工作区 | 思路 |
+
+## 3. 不学的做法
+
+| 做法 | 出处 | 后果 |
+|---|---|---|
+| 单个文件承载核心逻辑 | bifrost `core/bifrost.go` 12,783 行，CLIProxyAPI 冷却文件 6,528 行 | 无法单独维护 |
+| 默认口令 | octopus `admin/admin`，9router `123456` | 暴露即失守 |
+| 启动或定时自动 VACUUM | axonhub #3141 | 90 GB 库挂起全部请求 |
+| 用量只在内存里累计 | octopus README 自述 | 强杀进程就丢 |
+| 随机生成 thinking 签名 | axonhub | 上游拒绝，会话损坏 |
+| 把每个 429 都当成额度用尽 | CLIProxyAPI #1015 里，上游返回 429 时额度接口仍显示有余量 | 可用的密钥被长时间停用 |
+| 绑定的上游失败后不再重试别的 | new-api #4541，CLIProxyAPI #8943 | 一家故障，会话中断 |
+| 请求体无上限堆积 | CLIProxyAPI #7946，agentgateway #3184 | 内存耗尽 |
+| 未知价格记为 0 | 多个项目 | 成本看起来正确，其实漏算 |
+| 每种协议各有一套渠道管理 | ccx | 同一个功能写六遍 |
+| 从网关长成桌面平台 | claude-code-router v3，安装包 107 到 123 MB | 偏离用途 |
+| 不说明后果就改客户端配置 | cc-switch #1709 换掉 Codex 的内置供应商，claude-code-router #2058 的测试覆盖了真实设置 | 旧会话从列表里消失，用户设置丢失 |
+
+## 4. 用户最在意什么
+
+来自各仓库 issue 的反应数，只代表愿意提 issue 的人。
+
+1. **供应链安全。** LiteLLM 投毒事件的 issue 有 798 个赞，是所有主题里最强的信号。
+2. **协议保真。** 工具调用、thinking、压缩接口、流的结束事件。
+3. **卡死和首 token 慢。** 需要分开的超时和看得见的首 token 时间。
+4. **额度可见。** 什么时候恢复，为什么有额度还报 429。
+5. **失败后换谁。** 取消不能算上游失败，空响应要能识别。
+
+这五条决定了首版的重点：少依赖、字节直通、分开的超时、从响应头读额度、可解释的故障转移。
+
+## 5. 许可证
+
+本项目计划用 Apache-2.0。
+
+| 许可证 | 项目 | 我们能做什么 |
+|---|---|---|
+| MIT | CLIProxyAPI、GoModel、gpt-load、ccLoad、magpie、claude-code-router、cc-switch、9router、ccx、claude-code-hub、metapi、cpamp、llmio | 可引用、可移植，保留版权声明 |
+| Apache-2.0 | agentgateway、bifrost、aisix、olla、Switchyard、smg、headroom、axonhub 根目录 | 同上，另保留 NOTICE 并注明修改 |
+| MIT 或 Apache-2.0 | respan-gateway | 作为依赖使用 |
+| LGPL-3.0 | sub2api、`axonhub/llm` | 只看思路 |
+| AGPL-3.0 | new-api、octopus、gproxy、Agent2API | 只看思路，不复制，也不逐行改写 |
+
+执行方式：移植的文件在文件头写来源仓库和 commit，根目录放 `THIRD_PARTY_NOTICES.md`，CI 用许可证白名单拦截新依赖。
+
+## 6. 后续加入新项目的办法
+
+你之后提到的项目按同一流程处理，不会打乱现有结构：
+
+1. 查许可证、活跃度、二进制大小。
+2. 找出它独有的一到三个长处，写明源码位置。
+3. 在第 2 节的表里加一行，注明落在哪个 crate。
+4. 如果现有 crate 都放不下，才讨论新增模块或外部进程。
+5. 需要改动已定的决策时，在 [PLAN.md](../../PLAN.md) 的决定表里改，并写明原因。
