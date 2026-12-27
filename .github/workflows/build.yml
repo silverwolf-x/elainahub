@@ -125,6 +125,10 @@ jobs:
           path: target/release/elainahub.exe
           if-no-files-found: error
           retention-days: 7
+      # 测刚编好的主程序。放在这台机器上，编译器已经热了，不用另开一台。没做 LTO 的数字不能用，不测。
+      - if: matrix.job == 'exe' && env.LTO != 'off'
+        name: Bench
+        run: bash .github/scripts/check.sh job_bench target/release/elainahub.exe
       # gui.yml 从这里取 sample.dll。
       - if: matrix.job == 'dll'
         uses: actions/upload-artifact@v7
@@ -147,23 +151,6 @@ jobs:
         with:
           key: rust-${{ steps.restore.outputs.toolchain }}
           path: D:\rust
-
-  # 测现成的主程序，不链接网关，不用缓存。
-  bench:
-    needs: check
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        shell: bash
-        run: *checkout
-      - uses: actions/download-artifact@v8
-        with:
-          name: elainahub-exe
-          path: dist/app
-      - name: Bench
-        shell: bash
-        run: bash .github/scripts/check.sh job_bench dist/app/elainahub.exe
 
   # 每份缓存只留最新的，加上这次要存的，每份最多两个。免得占满 10 GB。
   prune:
