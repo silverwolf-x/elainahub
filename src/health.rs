@@ -83,8 +83,7 @@ impl Health {
 
     pub fn observe(&self, id: u32, headers: &HeaderMap) {
         for (header, label, scale) in QUOTA_HEADERS {
-            let Some(v) = headers.get(header).and_then(|v| v.to_str().ok()?.parse::<f64>().ok())
-            else {
+            let Some(v) = headers.get(header).and_then(|v| v.to_str().ok()?.parse::<f64>().ok()) else {
                 continue;
             };
             let value = format!("{:.0}%", v * scale);

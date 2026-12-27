@@ -47,10 +47,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
                     } else {
                         *response.body_mut() = Full::new(Bytes::from_static(SSE.as_bytes()));
-                        response.headers_mut().insert(
-                            "content-type",
-                            "text/event-stream".parse().expect("header"),
-                        );
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     }
                     seen.lock().expect("lock").push(Seen {
                         path,
@@ -77,7 +74,7 @@ impl Api {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let request = request.body(Full::new(Bytes::from(body))).expect("request");
+        let request = request.body(Bytes::from(body).into()).expect("request");
         self.rt.block_on(async {
             let response = self.client.request(request).await.expect("send");
             let status = response.status().as_u16();
@@ -144,18 +141,19 @@ fn failover_stream_usage_and_restart() {
         let path = format!("/api/channels/{id}");
         api.admin(&gateway, "PATCH", &path, json!({"aliases": {"my-alias": "real-model"}}));
     }
-    let key = api.admin(&gateway, "GET", "/api/state", json!(null))["client_key"]
-        .as_str()
-        .expect("key")
-        .to_owned();
+    let key = api.admin(&gateway, "GET", "/api/state", json!(null))["client_key"].as_str().expect("key").to_owned();
 
     let base = gateway.url().split_once("/#t=").expect("url").0.to_owned();
-    let sent = r#"{"messages":[{"role":"user","content":"\"model\""}],"model":"my-alias","stream":true}"#;
+    // 大到要分多次收，重放和替换模型名时要跨块。
+    let sent = format!(
+        r#"{{"messages":[{{"role":"user","content":"\"model\"{}"}}],"model":"my-alias","stream":true}}"#,
+        "x".repeat(300_000)
+    );
     let (status, received) = api.send(
         "POST",
         &format!("{base}/v1/messages"),
         &[("x-api-key", &key), ("content-type", "application/json")],
-        sent.to_owned(),
+        sent.clone(),
     );
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));

@@ -152,7 +152,7 @@ pub struct ChannelView {
 
 /// store.rs 对外的接口：
 /// `Store::open(dir: &Path) -> io::Result<Store>`，`Store` 可廉价 Clone。
-/// `store.submit(Record)` 不阻塞，满了丢弃并计数。
+/// `store.submit(|| Record)` 不阻塞，满了丢弃并计数。闭包在写线程上执行。
 /// `store.recent(limit: usize, before: Option<u64>) -> Vec<RequestView>`
 /// `store.stats() -> Stats`
 /// `store.counters() -> Counters`

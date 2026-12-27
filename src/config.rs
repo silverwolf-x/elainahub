@@ -61,7 +61,7 @@ struct DiskChannel {
 
 pub fn random_hex(bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; bytes];
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
         .fill(&mut buf)
         .map_err(|_| "系统随机数不可用".to_string())?;
@@ -74,14 +74,12 @@ pub fn new_client_key() -> Result<String, String> {
 
 fn hex(data: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    data.iter()
-        .flat_map(|b| [DIGITS[usize::from(b >> 4)] as char, DIGITS[usize::from(b & 15)] as char])
-        .collect()
+    data.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)] as char, DIGITS[usize::from(b & 15)] as char]).collect()
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
     let digit = |c: u8| (c as char).to_digit(16);
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     s.as_bytes().chunks(2).map(|p| Some((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
@@ -134,8 +132,7 @@ impl Config {
             }
             Err(e) => return Err(format!("读取配置失败 {}：{e}", path.display())),
         };
-        let disk: Disk = serde_json::from_slice(&text)
-            .map_err(|e| format!("配置文件损坏 {}：{e}", path.display()))?;
+        let disk: Disk = serde_json::from_slice(&text).map_err(|e| format!("配置文件损坏 {}：{e}", path.display()))?;
         let channels = disk
             .channels
             .into_iter()
@@ -158,8 +155,8 @@ impl Config {
                 }
             })
             .collect();
-        let client_key = open(&disk.client_key)
-            .map_err(|e| format!("无法解密网关密钥（配置来自另一台电脑或另一个账户？）：{e}"))?;
+        let client_key =
+            open(&disk.client_key).map_err(|e| format!("无法解密网关密钥（配置来自另一台电脑或另一个账户？）：{e}"))?;
         Ok(Config {
             listen: disk.listen,
             client_key,
@@ -256,8 +253,7 @@ impl Snapshot {
     pub fn build(config: &Config) -> Snapshot {
         let mut tables: [Table; 4] = Default::default();
         let mut all = BTreeSet::new();
-        let active: Vec<&Channel> =
-            config.channels.iter().filter(|c| c.enabled && !c.key.is_empty()).collect();
+        let active: Vec<&Channel> = config.channels.iter().filter(|c| c.enabled && !c.key.is_empty()).collect();
         for c in &active {
             all.extend(c.discovery.models.iter().map(|m| listed(m).to_owned()));
             all.extend(c.aliases.keys().cloned());
@@ -265,16 +261,12 @@ impl Snapshot {
         for protocol in Protocol::ALL {
             let table = &mut tables[protocol as usize];
             for c in &active {
-                let Some(endpoint) = c
-                    .discovery
-                    .endpoints
-                    .iter()
-                    .find(|e| e.protocol == protocol && e.status != Availability::No)
+                let Some(endpoint) =
+                    c.discovery.endpoints.iter().find(|e| e.protocol == protocol && e.status != Availability::No)
                 else {
                     continue;
                 };
-                let (Ok(key_header), Ok(bearer)) =
-                    (header_value(&c.key), header_value(&format!("Bearer {}", c.key)))
+                let (Ok(key_header), Ok(bearer)) = (header_value(&c.key), header_value(&format!("Bearer {}", c.key)))
                 else {
                     eprintln!("渠道 {} 的密钥含非法字符，已跳过", c.name);
                     continue;

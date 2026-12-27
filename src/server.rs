@@ -12,7 +12,7 @@ use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderMap, Heade
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -30,14 +30,9 @@ impl HttpBody for Body {
     type Data = Bytes;
     type Error = hyper::Error;
 
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         match self.get_mut() {
-            Body::Full(full) => {
-                Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {})))
-            }
+            Body::Full(full) => Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {}))),
             Body::Proxied(tap) => tap.poll_frame(cx),
         }
     }
@@ -70,10 +65,7 @@ pub(crate) fn json_reply(status: StatusCode, value: &Value) -> Response<Body> {
 
 /// 代理路径上由网关自己产生的错误，形状兼容 OpenAI 和 Anthropic 客户端。
 pub(crate) fn gateway_error(status: StatusCode, message: &str) -> Response<Body> {
-    json_reply(
-        status,
-        &json!({"type": "error", "error": {"type": "gateway_error", "message": message}}),
-    )
+    json_reply(status, &json!({"type": "error", "error": {"type": "gateway_error", "message": message}}))
 }
 
 /// 返回协议和拼在上游前缀后面的路径。
@@ -83,9 +75,7 @@ fn protocol_of(path: &str) -> Option<(Protocol, &str)> {
         return target.contains(':').then_some((Protocol::Gemini, rest));
     }
     let rest = path.strip_prefix("/v1").filter(|r| r.starts_with('/')).unwrap_or(path);
-    let under = |base: &str| {
-        rest.strip_prefix(base).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-    };
+    let under = |base: &str| rest.strip_prefix(base).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'));
     if rest == "/chat/completions" {
         Some((Protocol::Chat, rest))
     } else if under("/responses") {
@@ -123,11 +113,8 @@ async fn route(app: Arc<App>, request: Request<Incoming>) -> Response<Body> {
         return admin::handle(app, request).await;
     }
     if request.method() == Method::GET && (path == "/" || path == "/index.html") {
-        let mut page = reply(
-            StatusCode::OK,
-            "text/html; charset=utf-8",
-            Bytes::from_static(include_str!("ui.html").as_bytes()),
-        );
+        let mut page =
+            reply(StatusCode::OK, "text/html; charset=utf-8", Bytes::from_static(include_str!("ui.html").as_bytes()));
         page.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return page;
     }
@@ -172,9 +159,8 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
                 let app = app.clone();
                 async move { Ok::<_, Infallible>(route(app, request).await) }
             });
-            let connection = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .serve_connection(TokioIo::new(stream), service);
+            // 不给 hyper 定时器：它会在空闲 30 秒后关掉客户端的长连接。
+            let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
             let mut connection = std::pin::pin!(connection);
             // 连接级错误基本是客户端断开，请求记录里已经标记 aborted。
             tokio::select! {
