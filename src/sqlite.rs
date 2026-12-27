@@ -1,0 +1,255 @@
+//! 系统自带 `winsqlite3.dll` 的薄封装。一个连接只在一个线程上用。
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::Path;
+use std::ptr;
+
+mod ffi {
+    use super::{c_char, c_int, c_void};
+
+    #[link(name = "winsqlite3", kind = "raw-dylib")]
+    unsafe extern "system" {
+        pub fn sqlite3_libversion() -> *const c_char;
+        pub fn sqlite3_open_v2(path: *const c_char, db: *mut *mut c_void, flags: c_int, vfs: *const c_char) -> c_int;
+        pub fn sqlite3_close_v2(db: *mut c_void) -> c_int;
+        pub fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
+        pub fn sqlite3_errmsg(db: *mut c_void) -> *const c_char;
+        pub fn sqlite3_changes(db: *mut c_void) -> c_int;
+        pub fn sqlite3_exec(
+            db: *mut c_void,
+            sql: *const c_char,
+            row: *const c_void,
+            ctx: *mut c_void,
+            error: *mut *mut c_char,
+        ) -> c_int;
+        pub fn sqlite3_prepare_v2(
+            db: *mut c_void,
+            sql: *const c_char,
+            len: c_int,
+            stmt: *mut *mut c_void,
+            tail: *mut *const c_char,
+        ) -> c_int;
+        pub fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
+        pub fn sqlite3_step(stmt: *mut c_void) -> c_int;
+        pub fn sqlite3_reset(stmt: *mut c_void) -> c_int;
+        pub fn sqlite3_bind_null(stmt: *mut c_void, at: c_int) -> c_int;
+        pub fn sqlite3_bind_int64(stmt: *mut c_void, at: c_int, value: i64) -> c_int;
+        pub fn sqlite3_bind_double(stmt: *mut c_void, at: c_int, value: f64) -> c_int;
+        pub fn sqlite3_bind_text(stmt: *mut c_void, at: c_int, text: *const u8, len: c_int, free: isize) -> c_int;
+        pub fn sqlite3_bind_blob(stmt: *mut c_void, at: c_int, data: *const u8, len: c_int, free: isize) -> c_int;
+        pub fn sqlite3_column_count(stmt: *mut c_void) -> c_int;
+        pub fn sqlite3_column_type(stmt: *mut c_void, at: c_int) -> c_int;
+        pub fn sqlite3_column_int64(stmt: *mut c_void, at: c_int) -> i64;
+        pub fn sqlite3_column_double(stmt: *mut c_void, at: c_int) -> f64;
+        pub fn sqlite3_column_blob(stmt: *mut c_void, at: c_int) -> *const u8;
+        pub fn sqlite3_column_bytes(stmt: *mut c_void, at: c_int) -> c_int;
+    }
+}
+
+const ROW: c_int = 100;
+const DONE: c_int = 101;
+const TOO_BIG: c_int = 18;
+const MISUSE: c_int = 21;
+const OPEN_READONLY: c_int = 1;
+const OPEN_READWRITE_CREATE: c_int = 2 | 4;
+/// 连接自己不加锁，由“一个连接一个线程”保证。
+const OPEN_NOMUTEX: c_int = 0x8000;
+/// 让 SQLite 在绑定时复制一份。
+const TRANSIENT: isize = -1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SQLite {}：{}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for DbError {}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Value<'a> {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(&'a str),
+    Blob(&'a [u8]),
+}
+
+pub fn version() -> &'static str {
+    // SAFETY: the function returns a static NUL-terminated ASCII string.
+    unsafe { CStr::from_ptr(ffi::sqlite3_libversion()) }.to_str().unwrap_or("未知")
+}
+
+pub struct Db(*mut c_void);
+
+// SAFETY: `Db` is not `Sync`, so a connection is only ever used by the thread that owns it.
+unsafe impl Send for Db {}
+
+fn c_text(text: &str) -> Result<CString, DbError> {
+    CString::new(text).map_err(|_| DbError { code: MISUSE, message: "文字里有空字符".into() })
+}
+
+impl Db {
+    pub fn open(path: &Path, read_only: bool) -> Result<Db, DbError> {
+        let name = path.to_str().ok_or_else(|| DbError { code: MISUSE, message: "路径不是有效文字".into() })?;
+        let name = c_text(name)?;
+        let flags = OPEN_NOMUTEX | if read_only { OPEN_READONLY } else { OPEN_READWRITE_CREATE };
+        let mut raw = ptr::null_mut();
+        // SAFETY: `name` outlives the call and `raw` is a valid out pointer.
+        let code = unsafe { ffi::sqlite3_open_v2(name.as_ptr(), &mut raw, flags, ptr::null()) };
+        // Even a failed open returns a handle that has to be closed, which `Db` does on drop.
+        let db = Db(raw);
+        db.check(code)?;
+        // SAFETY: the handle is open.
+        db.check(unsafe { ffi::sqlite3_busy_timeout(db.0, 5000) })?;
+        Ok(db)
+    }
+
+    fn check(&self, code: c_int) -> Result<(), DbError> {
+        if code == 0 { Ok(()) } else { Err(self.error(code)) }
+    }
+
+    fn error(&self, code: c_int) -> DbError {
+        // SAFETY: errmsg accepts a null handle and always returns a NUL-terminated string.
+        let message = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(self.0)) }.to_string_lossy().into_owned();
+        DbError { code, message }
+    }
+
+    /// 执行一条或多条不带参数、不要结果的语句。
+    pub fn exec(&self, sql: &str) -> Result<(), DbError> {
+        let sql = c_text(sql)?;
+        // SAFETY: the handle is open and `sql` outlives the call.
+        self.check(unsafe { ffi::sqlite3_exec(self.0, sql.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null_mut()) })
+    }
+
+    pub fn prepare(&self, sql: &str) -> Result<Stmt<'_>, DbError> {
+        let len = c_int::try_from(sql.len()).map_err(|_| DbError { code: TOO_BIG, message: "语句太长".into() })?;
+        let mut raw = ptr::null_mut();
+        // SAFETY: `sql` outlives the call and its length is given.
+        let code = unsafe { ffi::sqlite3_prepare_v2(self.0, sql.as_ptr().cast(), len, &mut raw, ptr::null_mut()) };
+        self.check(code)?;
+        if raw.is_null() {
+            return Err(DbError { code: MISUSE, message: "语句是空的".into() });
+        }
+        Ok(Stmt { raw, db: self })
+    }
+
+    /// 上一条写语句改了几行。
+    pub fn changes(&self) -> i32 {
+        // SAFETY: the handle is open.
+        unsafe { ffi::sqlite3_changes(self.0) }
+    }
+
+    /// 出错就整个回滚。
+    pub fn transaction<T>(&self, work: impl FnOnce(&Tx<'_>) -> Result<T, DbError>) -> Result<T, DbError> {
+        self.exec("BEGIN IMMEDIATE")?;
+        let result = work(&Tx(self)).and_then(|value| self.exec("COMMIT").map(|()| value));
+        result.map_err(|mut error| {
+            if let Err(e) = self.exec("ROLLBACK") {
+                error.message = format!("{}；回滚也失败：{}", error.message, e.message);
+            }
+            error
+        })
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and closed once; close_v2 accepts null.
+        unsafe { ffi::sqlite3_close_v2(self.0) };
+    }
+}
+
+/// 一个打开的事务。插件的 `record` 只拿得到它。
+pub struct Tx<'a>(&'a Db);
+
+impl std::ops::Deref for Tx<'_> {
+    type Target = Db;
+
+    fn deref(&self) -> &Db {
+        self.0
+    }
+}
+
+pub struct Stmt<'a> {
+    raw: *mut c_void,
+    db: &'a Db,
+}
+
+impl Stmt<'_> {
+    /// `at` 从 1 开始。值会被复制。
+    pub fn bind(&mut self, at: i32, value: Value<'_>) -> Result<(), DbError> {
+        let len = |n: usize| c_int::try_from(n).map_err(|_| DbError { code: TOO_BIG, message: "值太大".into() });
+        // SAFETY: the statement is live; SQLite copies text and blobs before returning (TRANSIENT).
+        let code = unsafe {
+            match value {
+                Value::Null => ffi::sqlite3_bind_null(self.raw, at),
+                Value::Int(v) => ffi::sqlite3_bind_int64(self.raw, at, v),
+                Value::Real(v) => ffi::sqlite3_bind_double(self.raw, at, v),
+                Value::Text(v) => ffi::sqlite3_bind_text(self.raw, at, v.as_ptr(), len(v.len())?, TRANSIENT),
+                Value::Blob(v) => ffi::sqlite3_bind_blob(self.raw, at, v.as_ptr(), len(v.len())?, TRANSIENT),
+            }
+        };
+        self.db.check(code)
+    }
+
+    /// 有下一行时返回 true。
+    pub fn step(&mut self) -> Result<bool, DbError> {
+        // SAFETY: the statement is live.
+        match unsafe { ffi::sqlite3_step(self.raw) } {
+            ROW => Ok(true),
+            DONE => Ok(false),
+            code => Err(self.db.error(code)),
+        }
+    }
+
+    /// 绑定全部参数，执行到底，再复位，供反复使用的写语句。
+    pub fn run(&mut self, values: &[Value<'_>]) -> Result<(), DbError> {
+        for (at, value) in (1..).zip(values) {
+            self.bind(at, *value)?;
+        }
+        let stepped = self.step();
+        self.reset();
+        stepped.map(|_| ())
+    }
+
+    pub fn reset(&mut self) {
+        // SAFETY: the statement is live. reset repeats the error that step already returned.
+        unsafe { ffi::sqlite3_reset(self.raw) };
+    }
+
+    pub fn columns(&self) -> i32 {
+        // SAFETY: the statement is live.
+        unsafe { ffi::sqlite3_column_count(self.raw) }
+    }
+
+    /// 当前行的第 `at` 列，从 0 开始。下一次 `step` 之前有效。
+    pub fn column(&self, at: i32) -> Value<'_> {
+        // SAFETY: the statement is live, and the borrow of `self` keeps step and reset from freeing the row.
+        unsafe {
+            let bytes = || {
+                let data = ffi::sqlite3_column_blob(self.raw, at);
+                let len = ffi::sqlite3_column_bytes(self.raw, at) as usize;
+                if data.is_null() { &[][..] } else { std::slice::from_raw_parts(data, len) }
+            };
+            match ffi::sqlite3_column_type(self.raw, at) {
+                1 => Value::Int(ffi::sqlite3_column_int64(self.raw, at)),
+                2 => Value::Real(ffi::sqlite3_column_double(self.raw, at)),
+                3 => std::str::from_utf8(bytes()).map_or_else(|_| Value::Blob(bytes()), Value::Text),
+                4 => Value::Blob(bytes()),
+                _ => Value::Null,
+            }
+        }
+    }
+}
+
+impl Drop for Stmt<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the statement is ours and finalized once. finalize repeats the error that step already returned.
+        unsafe { ffi::sqlite3_finalize(self.raw) };
+    }
+}
