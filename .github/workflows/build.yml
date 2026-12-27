@@ -17,16 +17,22 @@ on:
       - "Cargo.toml"
       - "rustfmt.toml"
       - ".cargo/**"
-      - ".github/actions/**"
+      - ".github/scripts/check.sh"
+      - ".github/scripts/toolchain.sh"
       - ".github/workflows/build.yml"
   pull_request:
     paths: *code
   workflow_dispatch:
     inputs:
       full:
-        description: 跑进 main 之前的全部检查，并出正式的安装包和压测程序
+        description: 跑进 main 之前的全部检查，并出安装包和压测程序
         type: boolean
         default: false
+      lto:
+        description: 完整运行用哪种 LTO。fat 和发布一样，慢几分钟
+        type: choice
+        options: [thin, fat]
+        default: thin
   workflow_call:
 
 concurrency:
@@ -38,6 +44,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # 发布标签用 fat，和 Cargo.toml 一致。进 main 之前用 thin。推送 s1 和 PR 不做。
+  LTO: ${{ (github.ref_type == 'tag' || inputs.full && inputs.lto == 'fat') && 'fat' || (github.base_ref == 'main' || github.ref == 'refs/heads/main' || inputs.full) && 'thin' || 'off' }}
 
 jobs:
   # 每项占一台机器，互不等待。
@@ -46,28 +54,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest"]' || github.event_name == 'pull_request' && '["lint", "test", "bare"]' || '["lint", "test", "bare", "exe", "dll"]') }}
+        job: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll", "bench"]' || github.event_name == 'pull_request' && '["lint", "test", "bare"]' || '["lint", "test", "bare", "exe", "dll", "bench"]') }}
     runs-on: windows-latest
     env:
       CARGO_HOME: D:\cargo
       CARGO_INCREMENTAL: "1"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
-      # exe 和 dll 用。正式的包在 package 里，用 Cargo.toml 的参数。
-      CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     defaults:
       run:
         shell: bash
     steps:
       # target/ 用绝对路径，恢复缓存和检出可以同时进行。
+      # rest 用 lint 的缓存，bench 用 exe 的，自己不存。不同 LTO 的产物不能共用，分开存。
       - name: Restore the last build
         id: cache
         background: true
         uses: actions/cache/restore@v6
         with:
-          key: check-${{ matrix.job == 'rest' && 'lint' || matrix.job }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: check-${{ matrix.job == 'rest' && 'lint' || matrix.job }}-
+          key: &name check-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job == 'bench' && 'exe' || matrix.job }}${{ contains('exe dll bench', matrix.job) && format('-{0}', env.LTO) || '' }}-
+          restore-keys: *name
           path: &built |
             ${{ github.workspace }}\target
             D:\cargo\registry
@@ -97,21 +103,34 @@ jobs:
           path: target/debug/elainahub.exe
           if-no-files-found: error
           retention-days: 7
-      # 只给试用。正式的程序和压测数字都出自 package 和 bench。
+      # package 从这里取。推送 s1 时它没做 LTO，只给试用。
       - if: matrix.job == 'exe'
         uses: actions/upload-artifact@v7
         with:
-          name: elainahub-fast
+          name: elainahub-exe
           path: target/release/elainahub.exe
           if-no-files-found: error
           retention-days: 7
+      - if: matrix.job == 'dll' && env.LTO != 'off'
+        uses: actions/upload-artifact@v7
+        with:
+          name: elainahub-dll
+          path: dist/plugins
+          if-no-files-found: error
+          retention-days: 7
+      - if: matrix.job == 'bench' && env.LTO != 'off'
+        uses: actions/upload-artifact@v7
+        with:
+          path: target/release/examples/bench.exe
+          archive: false
+          if-no-files-found: error
       # 只有 s1 和 main 保存，PR 都从它们的结果接着编译。
-      - if: github.event_name == 'push' && github.ref_type == 'branch' && matrix.job != 'rest'
+      - if: &save github.event_name == 'push' && github.ref_type == 'branch' && matrix.job != 'bench' && !startsWith(matrix.job, 'rest')
         run: bash .github/scripts/check.sh save
-      - if: github.event_name == 'push' && github.ref_type == 'branch' && matrix.job != 'rest'
+      - if: *save
         uses: actions/cache/save@v6
         with:
-          key: check-${{ matrix.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: check-${{ matrix.job }}${{ contains('exe dll', matrix.job) && format('-{0}', env.LTO) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: *built
 
   # 每份缓存只留最新的，加上这次要存的，每份最多两个。免得占满 10 GB。
@@ -127,30 +146,24 @@ jobs:
       - run: |
           set -euo pipefail
           gh cache list --ref "$GITHUB_REF" --key check- --sort created_at --order desc --limit 100 --json id,key |
-            jq -r 'group_by(.key | split("-")[1])[] | .[1:][].id' |
+            jq -r 'group_by(.key | sub("-[0-9]+-[0-9]+$"; ""))[] | .[1:][].id' |
             xargs -r -n 1 gh cache delete
 
+  # 只装配，不编译。
   package:
+    needs: check
     if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      - uses: actions/download-artifact@v8
         with:
-          cache: release
-      # DLL 在另一个目录里同时编译。主程序最后的 LTO 只用一个核，正好空出三个。
-      - name: Program and plugin DLLs
-        shell: bash
-        run: |
-          set -euo pipefail
-          git worktree add -q "$RUNNER_TEMP/dll"
-          cp Cargo.lock "$RUNNER_TEMP/dll"
-          (cd "$RUNNER_TEMP/dll" && bash .github/scripts/check.sh job_dll) &
-          dll=$!
-          cargo build --release --bin elainahub
-          wait "$dll"
-          mkdir -p dist
-          mv "$RUNNER_TEMP/dll/dist/plugins" dist/plugins
+          name: elainahub-exe
+          path: dist/app
+      - uses: actions/download-artifact@v8
+        with:
+          name: elainahub-dll
+          path: dist/plugins
       - name: Plugin zip
         shell: bash
         run: |
@@ -168,7 +181,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp target/release/elainahub.exe LICENSE README.md dist/app/
+          cp LICENSE README.md dist/app/
           touch dist/app/portable.txt
           (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .)
           size=$(stat -c %s dist/app/elainahub.exe)
@@ -193,21 +206,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           path: dist/elainahub-setup-x64.exe
-          archive: false
-          if-no-files-found: error
-
-  bench:
-    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          cache: release
-          save: "false"
-      - run: cargo build --release --example bench
-      - uses: actions/upload-artifact@v7
-        with:
-          path: target/release/examples/bench.exe
           archive: false
           if-no-files-found: error
