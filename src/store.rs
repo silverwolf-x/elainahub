@@ -27,7 +27,7 @@ const TAG_DICT: u8 = 0;
 const TAG_RECORD: u8 = 1;
 
 enum Msg {
-    Record(Box<Record>),
+    Record(Box<dyn FnOnce() -> Record + Send>),
     Close,
 }
 
@@ -71,8 +71,9 @@ impl Store {
         Ok(Store { tx, shared })
     }
 
-    pub fn submit(&self, record: Record) {
-        if self.tx.try_send(Msg::Record(Box::new(record))).is_err() {
+    /// 不阻塞，满了丢弃并计数。`finish` 在写线程上执行，提取用量和脱敏不占转发线程。
+    pub fn submit(&self, finish: impl FnOnce() -> Record + Send + 'static) {
+        if self.tx.try_send(Msg::Record(Box::new(finish))).is_err() {
             self.shared.dropped.fetch_add(1, Relaxed);
         }
     }
@@ -336,7 +337,7 @@ impl Writer {
             let mut next = Some(first);
             while let Some(msg) = next {
                 match msg {
-                    Msg::Record(r) => self.add(*r),
+                    Msg::Record(finish) => self.add(finish()),
                     Msg::Close => closing = true,
                 }
                 if self.buf.len() >= BATCH {
@@ -793,7 +794,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("elainahub-store-{}", std::process::id()));
         let store = Store::open(&dir).unwrap();
         for n in 0..10 {
-            store.submit(record(n));
+            store.submit(move || record(n));
         }
         store.close();
 
@@ -805,7 +806,7 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         assert_eq!(store.recent(100, None).len(), 9);
         assert!(store.counters().truncated_bytes > 0);
-        store.submit(record(10));
+        store.submit(|| record(10));
         store.close();
 
         let store = Store::open(&dir).unwrap();

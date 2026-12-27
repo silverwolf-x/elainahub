@@ -12,7 +12,7 @@ use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderMap, Heade
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -159,8 +159,8 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
                 let app = app.clone();
                 async move { Ok::<_, Infallible>(route(app, request).await) }
             });
-            let connection =
-                http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(stream), service);
+            // 不给 hyper 定时器：它会在空闲 30 秒后关掉客户端的长连接。
+            let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
             let mut connection = std::pin::pin!(connection);
             // 连接级错误基本是客户端断开，请求记录里已经标记 aborted。
             tokio::select! {

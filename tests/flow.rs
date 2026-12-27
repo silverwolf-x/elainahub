@@ -74,7 +74,7 @@ impl Api {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let request = request.body(Full::new(Bytes::from(body))).expect("request");
+        let request = request.body(Bytes::from(body).into()).expect("request");
         self.rt.block_on(async {
             let response = self.client.request(request).await.expect("send");
             let status = response.status().as_u16();
