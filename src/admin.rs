@@ -343,6 +343,8 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("GET", ["storage"]) => Ok(json!(app.store.storage())),
         ("POST", ["storage", "clean"]) => Ok(query::clean(app)),
 
+        ("GET", ["prices"]) => plugins::prices(app, false).await,
+        ("POST", ["prices", "refresh"]) => plugins::prices(app, true).await,
         ("GET", ["guard"]) => plugins::guard(app, "list", 0, json!({})).await,
         ("POST", ["guard", n, action @ ("check" | "release")]) => {
             plugins::guard(app, action, id(n)?, parse(body)?).await

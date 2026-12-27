@@ -138,11 +138,12 @@ pub use help::Live;
 ///
 /// [`TryView`] 和 [`Candidate`] 是数组里的元素，末尾也不能加字段：旧插件按旧的大小走下一个，会读错位。
 /// 要加就在外层加一列，像 [`RecordView::try_protocols`]。
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-1\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-2\0";
+const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
 #[repr(C)]
@@ -396,8 +397,6 @@ pub struct TryView<'a> {
     pub error: Str<'a>,
     /// 1 表示发送前删掉了别的账号的会话状态。
     pub turnstate_removed: u8,
-    /// 渠道的价格倍率，千分比。
-    pub price_permille: u32,
     pub request_headers: Headers<'a>,
     pub response_headers: Headers<'a>,
     /// 流内事件带来的头。
@@ -450,6 +449,9 @@ pub mod task {
     pub const REPLY: u8 = 1;
     /// 清单写了 `tick = true` 才调用。表建好后马上一次，之后每分钟一次；头两次可能隔不到一分钟。
     pub const TICK: u8 = 2;
+    /// 清单里 `[[feed]]` 的内容，启动后和每次更新后各一次。`name` 是它的名字，`data` 是正文。
+    /// 不收就用 [`super::op::RESULT`] 交一个 JSON 字符串说明原因，主程序会继续用旧的。
+    pub const FEED: u8 = 3;
 }
 
 #[repr(C)]

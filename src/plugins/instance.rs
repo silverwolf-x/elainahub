@@ -313,6 +313,10 @@ pub struct Instance {
     pub ticked: AtomicBool,
     /// 正在跑定时任务。
     pub ticking: AtomicBool,
+    /// 交过上次下载的文件。
+    pub fed: AtomicBool,
+    /// 正在下载。
+    pub feeding: tokio::sync::Mutex<()>,
     pub sends: super::task::Sends,
     /// 放在最后：实例销毁之后才能释放。
     handle: Box<Handle>,
@@ -355,6 +359,8 @@ impl Instance {
             ready: AtomicBool::new(false),
             ticked: AtomicBool::new(false),
             ticking: AtomicBool::new(false),
+            fed: AtomicBool::new(false),
+            feeding: tokio::sync::Mutex::default(),
             sends: super::task::Sends::default(),
             handle,
         })
