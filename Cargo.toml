@@ -4,18 +4,38 @@ version = "0.1.0"
 edition = "2024"
 license-file = "LICENSE"
 
+[features]
+default = ["webview"]
+webview = ["dep:webview2-com"]
+# NSH 界面原型，见 docs/plans/nsh-ui.md。单独构建：--no-default-features --features nsh --bin elainahub-nsh
+nsh = ["dep:log", "dep:nsh-base", "dep:nsh-core", "dep:nsh-platform-windows"]
+
+[[bin]]
+name = "elainahub"
+path = "src/main.rs"
+required-features = ["webview"]
+
+[[bin]]
+name = "elainahub-nsh"
+path = "src/nsh/main.rs"
+required-features = ["nsh"]
+
 [dependencies]
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "server", "tokio"] }
+log = { version = "0.4", optional = true }
 memchr = "2"
+nsh-base = { version = "0.11", default-features = false, optional = true }
+nsh-core = { version = "0.11", optional = true }
+nsh-platform-windows = { version = "0.11", default-features = false, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-webview2-com = "0.39"
+webview2-com = { version = "0.39", optional = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

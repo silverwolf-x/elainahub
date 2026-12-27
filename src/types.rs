@@ -25,6 +25,7 @@ pub enum Availability {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "nsh", derive(PartialEq))]
 pub struct Endpoint {
     pub protocol: Protocol,
     pub status: Availability,
@@ -35,6 +36,7 @@ pub struct Endpoint {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "nsh", derive(PartialEq))]
 pub struct Quota {
     /// 例如“账户余额 · CNY”“5小时窗口”。
     pub label: String,
@@ -43,6 +45,7 @@ pub struct Quota {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "nsh", derive(PartialEq))]
 pub struct Discovery {
     pub base_url: String,
     /// 服务商标识，由域名和模型名推断：deepseek、openai、codex、anthropic、gemini、other。
@@ -98,6 +101,7 @@ pub struct Record {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "nsh", derive(Deserialize, PartialEq))]
 pub struct RequestView {
     pub id: u64,
     pub time_ms: i64,
@@ -133,6 +137,7 @@ pub struct Stats {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "nsh", derive(Deserialize, PartialEq))]
 pub struct ChannelView {
     pub id: u32,
     pub name: String,
