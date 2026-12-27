@@ -1,5 +1,7 @@
 # 61 ft-fingerprint：指纹报告（第二版，默认关）
 
+**形态**（卡 01、02）：外部插件起步。导入走核心的 `/api/findings`，插件提供视图；若选网关内打分，用 `task` 加代发请求。
+
 ## 用户看到什么
 渠道页：「指纹排名第一：X（分数 s，挑战 k 个，参考库日期）」，与被动结论并排，标来源和时间。
 
@@ -35,7 +37,7 @@
 结构不合法、未知渠道：400 带原因。超过 30 天的结果标「过期」。内置方案：下载失败或校验和不符则保留旧库并显示原因；有效数字不足 80 个不给排名。
 
 ## 文件
-`src/features/fingerprint.rs`、`src/admin.rs`、`examples/fingerprint_import.py`。
+`plugins/ft-fingerprint/`、`src/admin.rs`、`examples/fingerprint_import.py`。
 
 ## 验收（mock）
 两轮同结果→「匹配」；一轮→「单次结果」；同 `dedup_key` 不重复；功能关掉时接口拒收。

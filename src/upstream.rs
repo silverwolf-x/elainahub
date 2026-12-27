@@ -9,6 +9,28 @@ use crate::upload::SendBody;
 
 pub type HttpClient = Client<HttpsConnector<HttpConnector>, SendBody>;
 
+/// 每个代理地址一个连接池。
+pub struct Upstreams {
+    direct: HttpClient,
+}
+
+impl Upstreams {
+    pub fn new() -> Upstreams {
+        Upstreams { direct: http_client() }
+    }
+
+    /// 空串是直连。代理用不了时报错，绝不改走直连，否则真实 IP 会泄漏。
+    pub fn client(&self, proxy: &str) -> Result<HttpClient, String> {
+        if proxy.is_empty() { Ok(self.direct.clone()) } else { Err("这个版本还不支持代理".into()) }
+    }
+}
+
+impl Default for Upstreams {
+    fn default() -> Upstreams {
+        Upstreams::new()
+    }
+}
+
 pub fn http_client() -> HttpClient {
     let mut http = HttpConnector::new();
     http.set_nodelay(true);

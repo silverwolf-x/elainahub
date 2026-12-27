@@ -1,0 +1,531 @@
+//! elainahub 插件契约，接口版本 1。规则见 `docs/plans/01-plugin-framework.md`。
+//!
+//! 同一份插件源码有两种链接方式：编译成 DLL 由主程序加载，或作为普通 crate 编译进主程序。
+//! 两种方式都经过同一张 [`VTable`]，所以行为相同。
+//!
+//! 跨边界的内存规则：视图里的指针只在本次调用期间有效；插件要交出的数据写进 [`Out`]，主程序当场复制。
+//! 任何一方都不释放对方分配的内存。凭据不出现在任何视图里。
+use std::ffi::c_void;
+use std::marker::PhantomData;
+
+/// 主版本。改动已有字段或含义时加一；在结构末尾加字段、加 [`op`] 编号不算。
+pub const ABI: u32 = 1;
+/// DLL 导出的唯一符号，类型是 [`EntryFn`]。
+pub const ENTRY: &str = "elaina_plugin_entry";
+/// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-1\0";
+
+/// 借来的字节串。空指针表示“没有”。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Str<'a> {
+    ptr: *const u8,
+    len: usize,
+    life: PhantomData<&'a [u8]>,
+}
+
+impl<'a> Str<'a> {
+    pub const NONE: Str<'static> = Str { ptr: std::ptr::null(), len: 0, life: PhantomData };
+
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Str { ptr: bytes.as_ptr(), len: bytes.len(), life: PhantomData }
+    }
+
+    pub fn bytes(&self) -> Option<&'a [u8]> {
+        // SAFETY: 只能由 `new` 或 `NONE` 构造；另一侧按契约保证指针在 `'a` 内有效。
+        (!self.ptr.is_null()).then(|| unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
+    }
+
+    /// 没有值或不是 UTF-8 时返回 `None`。
+    pub fn text(&self) -> Option<&'a str> {
+        self.bytes().and_then(|b| std::str::from_utf8(b).ok())
+    }
+}
+
+impl<'a> From<&'a str> for Str<'a> {
+    fn from(s: &'a str) -> Self {
+        Str::new(s.as_bytes())
+    }
+}
+
+/// 借来的数组。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct List<'a, T> {
+    ptr: *const T,
+    len: usize,
+    life: PhantomData<&'a [T]>,
+}
+
+impl<'a, T> List<'a, T> {
+    pub const fn new(items: &'a [T]) -> Self {
+        List { ptr: items.as_ptr(), len: items.len(), life: PhantomData }
+    }
+
+    pub fn items(&self) -> &'a [T] {
+        // SAFETY: 只能由 `new` 构造；切片指针永不为空。
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+pub type Visit = extern "C" fn(ctx: *mut c_void, name: Str<'_>, value: Str<'_>);
+
+/// 一组头。凭据类的头已经拿掉，写线程里拿到的还经过脱敏。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Headers<'a> {
+    pub ctx: *const c_void,
+    pub get: extern "C" fn(ctx: *const c_void, name: Str<'_>) -> Str<'a>,
+    pub each: extern "C" fn(ctx: *const c_void, visit: Visit, visit_ctx: *mut c_void),
+}
+
+/// 协议编号，与主程序的 `Protocol` 一致。
+pub mod protocol {
+    pub const CHAT: u8 = 0;
+    pub const RESPONSES: u8 = 1;
+    pub const MESSAGES: u8 = 2;
+    pub const GEMINI: u8 = 3;
+}
+
+/// 请求要做什么。
+pub mod operation {
+    pub const GENERATE: u8 = 0;
+    pub const COUNT_TOKENS: u8 = 1;
+    pub const COMPACT: u8 = 2;
+    /// 客户端在取模型列表。`RequestView::models` 有值，插件可以用 [`super::op::RESPOND`] 换一种形状。
+    pub const MODELS: u8 = 3;
+}
+
+/// 哪种客户端。
+pub mod agent {
+    pub const OTHER: u8 = 0;
+    pub const CLAUDE_CODE: u8 = 1;
+    pub const CODEX: u8 = 2;
+}
+
+/// 请求类别。
+pub mod class {
+    pub const UNKNOWN: u8 = 0;
+    pub const MAIN: u8 = 1;
+    pub const SUBAGENT: u8 = 2;
+    pub const WORKFLOW: u8 = 3;
+    pub const COMPACTION: u8 = 4;
+    pub const AUXILIARY: u8 = 5;
+}
+
+#[repr(C)]
+pub struct RequestView<'a> {
+    pub size: u32,
+    pub protocol: u8,
+    pub operation: u8,
+    pub agent: u8,
+    pub class: u8,
+    /// 1 表示正文已收完，下面标注“收完才有”的字段可信。
+    pub complete: u8,
+    pub stream: u8,
+    pub id: u64,
+    /// 客户端密钥的编号，不是密钥。
+    pub client: Str<'a>,
+    /// 客户端要的模型名。
+    pub model: Str<'a>,
+    /// 会话的 HMAC 前 64 位。0 表示不知道。
+    pub session: u64,
+    /// 收完才有。
+    pub effort: Str<'a>,
+    /// 收完才有。
+    pub tier: Str<'a>,
+    /// 收完才有；没有时是 NaN。
+    pub top_p: f64,
+    pub body_bytes: u64,
+    /// 不含凭据参数。
+    pub path: Str<'a>,
+    pub headers: Headers<'a>,
+    /// 只在 `operation::MODELS` 时非空。
+    pub models: List<'a, Str<'a>>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Candidate {
+    pub channel: u32,
+    pub account: u32,
+    pub weight: u16,
+    /// 用得最多的那个额度窗口，千分比。`u16::MAX` 表示不知道。
+    pub used_permille: u16,
+    pub inflight: u32,
+    /// 上面那个窗口的重置时间，Unix 毫秒。0 表示不知道。
+    pub reset_at_ms: i64,
+}
+
+/// 同一层里当前可用的候选。
+#[repr(C)]
+pub struct PickView<'a> {
+    pub size: u32,
+    pub seq: u8,
+    pub request: &'a RequestView<'a>,
+    pub candidates: List<'a, Candidate>,
+}
+
+#[repr(C)]
+pub struct AttemptView<'a> {
+    pub size: u32,
+    /// 从 1 开始。
+    pub seq: u8,
+    /// 发往上游的协议。
+    pub protocol: u8,
+    pub request: &'a RequestView<'a>,
+    pub channel: u32,
+    pub account: u32,
+    pub model: Str<'a>,
+    /// 将要发给上游的头，不含凭据。
+    pub headers: Headers<'a>,
+}
+
+#[repr(C)]
+pub struct HeadView<'a> {
+    pub size: u32,
+    /// 1 表示这些头来自流内事件。
+    pub in_stream: u8,
+    pub status: u16,
+    pub attempt: &'a AttemptView<'a>,
+    pub headers: Headers<'a>,
+}
+
+pub mod outcome {
+    pub const OK: u8 = 0;
+    /// 成功结束但没有任何内容。
+    pub const EMPTY: u8 = 1;
+    pub const ERROR: u8 = 2;
+    pub const CANCELED: u8 = 3;
+    /// 提交之后断流。
+    pub const INCOMPLETE: u8 = 4;
+}
+
+#[repr(C)]
+pub struct EndView<'a> {
+    pub size: u32,
+    pub outcome: u8,
+    /// 1 表示已经有字节发给客户端，返回 [`status::RETRY`] 无效。
+    pub committed: u8,
+    pub status: u16,
+    /// 判定表编号，例如 61 对应 R61。
+    pub rule: u8,
+    pub duration_ms: u32,
+    pub attempt: &'a AttemptView<'a>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Tokens {
+    /// 0 完整，1 部分，2 缺失。
+    pub state: u8,
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// `cache_write` 里按 1 小时计价的部分。
+    pub cache_write_1h: u64,
+    /// 含推理。
+    pub output: u64,
+    pub reasoning: u64,
+}
+
+/// 写线程解析好的一次尝试。没有的文本是 [`Str::NONE`]，没有的小数是 NaN。
+#[repr(C)]
+pub struct TryView<'a> {
+    pub size: u32,
+    pub seq: u8,
+    pub rule: u8,
+    /// 1 表示事件超出上限，事实不完整。
+    pub partial: u8,
+    pub stream: u8,
+    pub status: u16,
+    pub channel: u32,
+    pub account: u32,
+    pub duration_ms: u32,
+    /// `u32::MAX` 表示没有首个内容。
+    pub ttft_ms: u32,
+    pub body_bytes: u64,
+    pub tokens: Tokens,
+    pub model_sent: Str<'a>,
+    pub model_head: Str<'a>,
+    pub model_first: Str<'a>,
+    pub model_last: Str<'a>,
+    pub effort_sent: Str<'a>,
+    pub effort_reported: Str<'a>,
+    pub tier_sent: Str<'a>,
+    pub tier_reported: Str<'a>,
+    pub top_p_sent: f64,
+    pub top_p_reported: f64,
+    pub finish: Str<'a>,
+    pub fallback: Str<'a>,
+    pub safety: Str<'a>,
+    pub fingerprint: Str<'a>,
+    pub upstream_request_id: Str<'a>,
+    /// 已脱敏。
+    pub error: Str<'a>,
+    /// 1 表示发送前删掉了别的账号的会话状态。
+    pub turnstate_removed: u8,
+    /// 渠道的价格倍率，千分比。
+    pub price_permille: u32,
+    pub request_headers: Headers<'a>,
+    pub response_headers: Headers<'a>,
+    /// 转换时丢掉的字段路径，JSON 数组。
+    pub losses: Str<'a>,
+}
+
+#[repr(C)]
+pub struct RecordView<'a> {
+    pub size: u32,
+    pub outcome: u8,
+    /// 1 表示队列满、明细已丢，只有用量可信，`tries` 为空。
+    pub detail_lost: u8,
+    pub status: u16,
+    pub request: &'a RequestView<'a>,
+    pub time_ms: i64,
+    pub duration_ms: u32,
+    /// 收完请求到首次发往上游，微秒。
+    pub gateway_us: u32,
+    /// 正文前 4 KiB 的 HMAC 前 64 位。正文不足 4 KiB 时是 0。
+    pub prefix: u64,
+    /// 最终那次尝试的渠道和账号。0 表示没有选出来。
+    pub channel: u32,
+    pub account: u32,
+    pub tokens: Tokens,
+    pub response_headers: Headers<'a>,
+    pub tries: List<'a, TryView<'a>>,
+    /// 只在提交前失败、且清单写了 `needs = ["body"]` 时有值。已脱敏。
+    pub request_body: Str<'a>,
+    pub error_body: Str<'a>,
+}
+
+pub mod task {
+    /// 用户按了清单里的按钮。`name` 是按钮编号，`data` 是参数 JSON。
+    pub const ACTION: u8 = 0;
+    /// [`super::op::SEND`] 的结果。`name` 是当时给的标记，`data` 是响应正文，至多 1 MiB。
+    pub const REPLY: u8 = 1;
+    /// 每分钟一次。清单写了 `tick = true` 才调用。
+    pub const TICK: u8 = 2;
+}
+
+#[repr(C)]
+pub struct TaskView<'a> {
+    pub size: u32,
+    pub kind: u8,
+    /// `REPLY` 的上游状态码。0 表示没有连上，原因在 `data`。
+    pub status: u16,
+    pub channel: u32,
+    pub account: u32,
+    pub now_ms: i64,
+    pub name: Str<'a>,
+    pub data: Str<'a>,
+}
+
+#[repr(C)]
+pub struct ConvertView<'a> {
+    pub size: u32,
+    /// 客户端说的协议。
+    pub from: u8,
+    /// 上游说的协议。相同时表示只清洗，不转换。
+    pub to: u8,
+    pub stream: u8,
+    pub request: &'a RequestView<'a>,
+    /// 渠道的怪癖，JSON 对象。
+    pub quirks: Str<'a>,
+    pub model: Str<'a>,
+    pub body: Str<'a>,
+}
+
+pub mod event {
+    /// 一个完整的 SSE 事件。`name` 可能是空串，`data` 是拼好的 data 行。
+    pub const SSE: u8 = 0;
+    /// 非流式响应的整个正文。
+    pub const BODY: u8 = 1;
+    /// 上游正常结束。
+    pub const END: u8 = 2;
+    /// 上游中断。插件写出该协议的错误事件，不补假的结束。
+    pub const CUT: u8 = 3;
+}
+
+/// [`Out`] 接受的操作。主程序忽略并计数它不认识的编号，所以新编号不破坏旧程序。
+pub mod op {
+    /// request：a 是新的模型名。
+    pub const MODEL: u32 = 1;
+    /// request：a 是会话原文，主程序只留 HMAC。
+    pub const SESSION: u32 = 2;
+    /// request：n 是 `agent | class << 8`。
+    pub const IDENTITY: u32 = 3;
+    /// request：不再转发，直接回复。n 是状态码，a 是 content-type，b 是正文。
+    pub const RESPOND: u32 = 4;
+    /// pick：n 是首选账号。
+    pub const PREFER: u32 = 5;
+    /// pick：n 是要回避的账号，a 是给人看的原因。
+    pub const AVOID: u32 = 6;
+    /// outbound：删掉名为 a 的头。
+    pub const REMOVE_HEADER: u32 = 7;
+    /// outbound：把名为 a 的头设成 b。凭据头和逐跳头会被拒绝并计数。
+    pub const SET_HEADER: u32 = 8;
+    /// convert：a 是要发给下一方的字节。
+    pub const BYTES: u32 = 9;
+    /// convert：a 是丢掉的字段路径。
+    pub const LOSS: u32 = 10;
+    /// record、task：往表 a（清单里的后缀，主表是空串）写一行，b 是 [`List`]<[`Value`]> 的内存，n 是个数。
+    pub const ROW: u32 = 11;
+    /// record、task：a 是一条结论，形状与 `POST /api/findings` 相同。
+    pub const FINDING: u32 = 12;
+    /// record、task：弹一条系统通知，a 标题，b 正文。
+    pub const NOTIFY: u32 = 13;
+    /// task：发一个请求。a 是标记，b 是 `{channel, account, model, path, body}`。主程序补凭据。
+    pub const SEND: u32 = 14;
+    /// task ACTION：a 是显示给用户的结果 JSON。
+    pub const RESULT: u32 = 15;
+    /// 任何调用：a 是失败原因。界面上显示。
+    pub const ERROR: u32 = 16;
+    /// record、task：查询的一行，由 [`Host::query`] 送回，b 是 [`Value`] 数组，n 是个数。
+    pub const QUERY_ROW: u32 = 17;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub enum Value<'a> {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(Str<'a>),
+    Blob(Str<'a>),
+}
+
+/// 插件往外交东西的唯一出口。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Out {
+    pub ctx: *mut c_void,
+    pub put: extern "C" fn(ctx: *mut c_void, op: u32, n: u64, a: Str<'_>, b: Str<'_>),
+}
+
+impl Out {
+    pub fn put(&self, op: u32, n: u64, a: Str<'_>, b: Str<'_>) {
+        (self.put)(self.ctx, op, n, a, b);
+    }
+}
+
+/// 主程序给插件的服务，实例存在期间一直有效。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Host {
+    pub size: u32,
+    pub ctx: *const c_void,
+    /// level：0 信息，1 警告，2 错误。
+    pub log: extern "C" fn(ctx: *const c_void, level: u8, text: Str<'_>),
+    /// 只读查询，一条 SELECT。只能在 record 和 task 里调用，否则经 [`op::ERROR`] 报错。至多 1 万行或 2 秒。
+    pub query: extern "C" fn(ctx: *const c_void, sql: Str<'_>, args: List<'_, Value<'_>>, rows: Out) -> u8,
+}
+
+// SAFETY: 主程序保证 `ctx` 指向可在任意线程共享的数据。
+unsafe impl Send for Host {}
+// SAFETY: 同上。
+unsafe impl Sync for Host {}
+
+/// 调用结果。
+pub mod status {
+    pub const OK: u8 = 0;
+    /// 插件自己报告的错误，原因已写进 [`super::op::ERROR`]。
+    pub const FAILED: u8 = 1;
+    /// 只用于 `end`：这次尝试不算数，换下一个候选。
+    pub const RETRY: u8 = 2;
+    /// 由外壳捕获到 panic。
+    pub const PANICKED: u8 = 3;
+}
+
+/// `Plugin::HOOKS` 的位。没写的钩子，主程序不会调用。
+pub mod hook {
+    pub const REQUEST: u32 = 1;
+    pub const PICK: u32 = 1 << 1;
+    pub const OUTBOUND: u32 = 1 << 2;
+    pub const HEAD: u32 = 1 << 3;
+    pub const END: u32 = 1 << 4;
+    pub const RECORD: u32 = 1 << 5;
+    pub const TASK: u32 = 1 << 6;
+    pub const CONVERT: u32 = 1 << 7;
+}
+
+pub type This = *const c_void;
+
+/// 边界上唯一的函数表。`Option` 为空表示不提供这个钩子。
+#[repr(C)]
+pub struct VTable {
+    pub abi: u32,
+    pub size: u32,
+    pub hooks: u32,
+    /// 失败时返回空指针，原因写进 `out`。
+    pub create: extern "C" fn(host: *const Host, settings: Str<'_>, out: *const Out) -> This,
+    pub configure: extern "C" fn(this: This, settings: Str<'_>, out: *const Out) -> u8,
+    pub destroy: extern "C" fn(this: This),
+    pub request: Option<extern "C" fn(This, *const RequestView<'_>, *const Out) -> u8>,
+    pub pick: Option<extern "C" fn(This, *const PickView<'_>, *const Out) -> u8>,
+    pub outbound: Option<extern "C" fn(This, *const AttemptView<'_>, *const Out) -> u8>,
+    pub head: Option<extern "C" fn(This, *const HeadView<'_>) -> u8>,
+    pub end: Option<extern "C" fn(This, *const EndView<'_>) -> u8>,
+    pub record: Option<extern "C" fn(This, *const RecordView<'_>, *const Out) -> u8>,
+    pub task: Option<extern "C" fn(This, *const TaskView<'_>, *const Out) -> u8>,
+    /// 写出上游请求正文并返回本次转换的状态。空指针表示这个请求转不了（R14）。
+    pub convert_open: Option<extern "C" fn(This, *const ConvertView<'_>, *const Out) -> *mut c_void>,
+    pub convert_event: Option<extern "C" fn(This, *mut c_void, u8, Str<'_>, Str<'_>, *const Out) -> u8>,
+    pub convert_close: Option<extern "C" fn(This, *mut c_void)>,
+}
+
+pub type EntryFn = extern "C" fn() -> *const VTable;
+
+/// 编译进主程序时登记的东西。`plugin!` 宏生成它。
+pub struct Entry {
+    pub manifest: &'static str,
+    pub vtable: &'static VTable,
+}
+
+/// 插件作者实现的接口。所有方法都可能被多个线程同时调用。
+///
+/// 热路径钩子（request、pick、outbound、head、end、convert）里不做 IO，不等锁，不睡眠。
+/// 没有配置项要更新的插件不必覆盖 `configure`。
+pub trait Plugin: Send + Sync + Sized + 'static {
+    const HOOKS: u32;
+    /// 转换状态。不做转换的插件写 `()`。
+    type Convert: Send;
+
+    fn create(host: Host, settings: &str) -> Result<Self, String>;
+    /// 换设置。状态留在 `self` 里。失败时旧设置继续有效。
+    fn configure(&self, _settings: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn request(&self, _view: &RequestView<'_>, _out: &Out) -> Result<(), String> {
+        Ok(())
+    }
+    fn pick(&self, _view: &PickView<'_>, _out: &Out) -> Result<(), String> {
+        Ok(())
+    }
+    fn outbound(&self, _view: &AttemptView<'_>, _out: &Out) -> Result<(), String> {
+        Ok(())
+    }
+    fn head(&self, _view: &HeadView<'_>) {}
+    /// 返回 true 表示换下一个候选。
+    fn end(&self, _view: &EndView<'_>) -> bool {
+        false
+    }
+    fn record(&self, _view: &RecordView<'_>, _out: &Out) -> Result<(), String> {
+        Ok(())
+    }
+    fn task(&self, _view: &TaskView<'_>, _out: &Out) -> Result<(), String> {
+        Ok(())
+    }
+    fn convert_open(&self, _view: &ConvertView<'_>, _out: &Out) -> Result<Self::Convert, String> {
+        Err("不支持转换".into())
+    }
+    fn convert_event(
+        &self,
+        _state: &mut Self::Convert,
+        _kind: u8,
+        _name: &str,
+        _data: &[u8],
+        _out: &Out,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
