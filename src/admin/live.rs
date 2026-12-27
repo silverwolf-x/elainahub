@@ -14,6 +14,7 @@ use tokio::time::MissedTickBehavior;
 use super::state;
 use crate::App;
 use crate::notice::{Banner, frame};
+use crate::plugins::Event;
 use crate::server::Body;
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
@@ -51,14 +52,21 @@ struct Seen {
     revision: u64,
     accounts: BTreeMap<u32, Value>,
     banners: Vec<Banner>,
+    /// 最后推过的插件消息。
+    event: Option<Event>,
 }
 
 impl Seen {
     fn new(app: &App) -> Seen {
-        Seen { revision: app.config().revision, accounts: accounts(app), banners: app.notices.list() }
+        Seen {
+            revision: app.config().revision,
+            accounts: accounts(app),
+            banners: app.notices.list(),
+            event: app.snapshot().plugins.events().pop(),
+        }
     }
 
-    /// 时间 O(账号数)。
+    /// 时间 O(账号数 + 插件消息数)，消息至多 200 条。
     fn step(&mut self, app: &App) {
         let revision = app.config().revision;
         if revision != self.revision {
@@ -77,6 +85,13 @@ impl Seen {
             push(app, "banners", json!(banners));
             self.banners = banners;
         }
+        let mut events = app.snapshot().plugins.events();
+        let same = |a: &Event, b: &Event| (a.time_ms, &a.plugin, &a.text) == (b.time_ms, &b.plugin, &b.text);
+        let pushed = self.event.as_ref().and_then(|last| events.iter().rposition(|e| same(e, last)));
+        for event in &events[pushed.map_or(0, |at| at + 1)..] {
+            push(app, "plugin", json!(event));
+        }
+        self.event = events.pop().or_else(|| self.event.take());
     }
 }
 

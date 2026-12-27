@@ -19,8 +19,9 @@ pub mod store;
 pub mod types;
 pub mod upload;
 pub mod upstream;
+mod watch;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::windows::fs::OpenOptionsExt;
@@ -46,11 +47,6 @@ use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::types::{Availability, Secret};
 use crate::upstream::Upstreams;
-
-/// 每隔多久看一次 `config.toml` 有没有被手改。
-const WATCH: Duration = Duration::from_secs(2);
-/// 发现改动后等这么久，内容不再变才读，免得读到写了一半的文件。
-const SETTLE: Duration = Duration::from_millis(200);
 
 /// Unix 毫秒。
 pub fn now_ms() -> i64 {
@@ -198,13 +194,15 @@ impl App {
         if next.config.listen != file.now.listen {
             self.check_listen(&next.config.listen).map_err(EditError::Invalid)?;
         }
+        let plugins = self.snapshot().plugins.clone();
+        plugins.check(&next.config.features).map_err(EditError::Invalid)?;
         file.keep_secrets(&next)?;
         self.pool.sync(&next.config.channels);
         let routes = Routes::build(&next.config, &self.pool).map_err(EditError::Invalid);
         let routes = routes.and_then(|routes| file.commit(&next).map(|()| routes)).inspect_err(|_| {
             self.pool.sync(&file.now.channels);
         })?;
-        let plugins = self.snapshot().plugins.rebuild(&file.now.features);
+        let plugins = plugins.rebuild(&file.now.features);
         let snapshot = Snapshot::new(file.now.clone(), routes, plugins, &self.secrets);
         snapshot.tune(&self.store);
         *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
@@ -269,93 +267,6 @@ impl App {
 /// 账号的代理优先，其次渠道，最后全局。
 pub(crate) fn proxy_for<'a>(config: &'a Config, channel: &'a Channel, account: &'a str) -> &'a str {
     [account, &channel.proxy, &config.proxy].into_iter().find(|p| !p.is_empty()).unwrap_or_default()
-}
-
-/// 手改 `config.toml` 后自动生效。平时每次只读一下修改时间。
-async fn watch_config(app: Arc<App>) {
-    loop {
-        tokio::time::sleep(WATCH).await;
-        let seen = {
-            let file = app.file();
-            file.touched().then(|| file.stamp_now())
-        };
-        let Some(seen) = seen else { continue };
-        tokio::time::sleep(SETTLE).await;
-        block_in_place(|| {
-            let mut file = app.file();
-            if file.stamp_now() == seen && app.catch_up(&mut file).is_ok() {
-                file.tidy();
-            }
-            // 出错的原因 `catch_up` 已经写进横幅。
-        });
-    }
-}
-
-/// 日志写不进去时说出来，恢复后撤掉。每次只读几个计数。
-async fn watch_store(app: Arc<App>) {
-    let mut shown = String::new();
-    loop {
-        let error = app.store.counters().error;
-        if error != shown {
-            if error.is_empty() {
-                app.notices.clear("store");
-            } else {
-                app.notices.raise(
-                    "error",
-                    "store",
-                    format!("请求日志暂时写不进去：{error}。转发不受影响，会自动重试。"),
-                    format!("The request log cannot be written right now: {error}. Requests still work; retrying."),
-                );
-            }
-            shown = error;
-        }
-        tokio::time::sleep(WATCH).await;
-    }
-}
-
-/// 有地址却没有端点的渠道（手写的，或 `discovery.json` 被删）在后台探测。同一地址和密钥只试一次。
-async fn find_endpoints(app: Arc<App>) {
-    let mut tried: BTreeMap<u32, u64> = BTreeMap::new();
-    loop {
-        let config = app.config();
-        app.notices.retain(|code| match code.split_once('.') {
-            Some(("discover", id)) => {
-                config.channels.iter().any(|c| c.id.to_string() == id && c.discovery.endpoints.is_empty())
-            }
-            Some(("usage", id)) => id.parse().is_ok_and(|id| config.account(id).is_some()),
-            _ => true,
-        });
-        for channel in config.channels.iter().filter(|c| c.enabled && !c.base_url.is_empty()) {
-            if !channel.discovery.endpoints.is_empty() {
-                continue;
-            }
-            let Some((_, key)) = admin::usable_key(&app, channel, None) else { continue };
-            let mark = app.secrets.fingerprint(format!("{}\n{key}", channel.base_url).as_bytes());
-            if tried.insert(channel.id, mark) == Some(mark) {
-                continue;
-            }
-            let code = format!("discover.{}", channel.id);
-            let done = match admin::discover_channel(&app, channel, &key).await {
-                Ok(found) => app.update(None, |draft| {
-                    if let Some(at) = draft.now.channel(channel.id).filter(|c| c.base_url == channel.base_url) {
-                        draft.cache.insert(channel.id, config::Found { hidden: at.hidden.clone(), ..found });
-                    }
-                    Ok(())
-                }),
-                Err(why) => Err(EditError::Invalid(why)),
-            };
-            match done {
-                Ok(()) => app.notices.clear(&code),
-                Err(why) => app.notices.raise(
-                    "warn",
-                    &code,
-                    format!("渠道「{}」探测失败，暂时不能用：{why}", channel.name),
-                    format!("Probing channel \"{}\" failed, so it cannot be used yet: {why}", channel.name),
-                ),
-            }
-        }
-        app.changed.notified().await;
-    }
 }
 
 /// 同一个数据目录只能有一个程序在写。返回的句柄开着就是占着。
@@ -434,6 +345,7 @@ impl Gateway {
         let pool = Pool::new(secrets.clone(), upstreams.clone());
         pool.sync(&config.channels);
         let plugins = Plugins::load(&data_dir, &config.features);
+        plugins.attach(secrets.clone());
         let routes = match Routes::build(&config, &pool) {
             Ok(routes) => routes,
             Err(e) => {
@@ -466,13 +378,14 @@ impl Gateway {
         });
         let (stop, stopped) = watch::channel(false);
         let serving = runtime.spawn(server::serve(listener, app.clone(), stopped));
-        runtime.spawn(watch_config(app.clone()));
-        runtime.spawn(watch_store(app.clone()));
-        runtime.spawn(find_endpoints(app.clone()));
+        runtime.spawn(watch::watch_config(app.clone()));
+        runtime.spawn(watch::watch_health(app.clone()));
+        runtime.spawn(watch::find_endpoints(app.clone()));
         runtime.spawn(admin::live::pump(app.clone()));
         {
             let _guard = runtime.enter();
             app.warm();
+            Plugins::start(&app);
         }
         Ok(Gateway { runtime, app, stop, serving, _claim: claim })
     }

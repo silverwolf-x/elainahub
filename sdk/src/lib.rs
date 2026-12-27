@@ -1,12 +1,124 @@
-//! elainahub 插件契约，接口版本 1。规则见 `docs/plans/01-plugin-framework.md`。
+//! elainahub 插件契约，接口版本 1。规则见 `docs/plans/01-plugin-framework.md`，完整例子见 `plugins/sample`。
 //!
 //! 同一份插件源码有两种链接方式：编译成 DLL 由主程序加载，或作为普通 crate 编译进主程序。
 //! 两种方式都经过同一张 [`VTable`]，所以行为相同。
 //!
-//! 跨边界的内存规则：视图里的指针只在本次调用期间有效；插件要交出的数据写进 [`Out`]，主程序当场复制。
+//! # 写一个插件
+//!
+//! 目录 `plugins/foo/` 里三个文件。`Cargo.toml` 除本 crate 外只用 `serde_json` 和 `memchr`：
+//!
+//! ```toml
+//! [package]
+//! name = "foo"
+//! version = "0.1.0"
+//! edition = "2024"
+//! license-file = "../../LICENSE"
+//!
+//! [lib]
+//! doctest = false
+//!
+//! [features]
+//! dll = []
+//!
+//! [dependencies]
+//! elaina-plugin = { path = "../../sdk" }
+//! ```
+//!
+//! `plugin.toml` 是清单，写给主程序和界面看。只有 `id`、`version`、`order` 必填：
+//!
+//! ```toml
+//! id = "foo"                  # 等于目录名和 crate 名
+//! version = "0.1.0"
+//! order = 700                 # 越小越先，不能和别的启用的插件相同
+//! name = { zh = "名字", en = "Name" }
+//! about = { zh = "一句话说明", en = "One sentence" }
+//! default = true              # 内置时默认开不开。DLL 总要用户点启用
+//! on_error = "skip"           # 或 "fail"：出错时让请求失败（R01），只给跳过会串号的插件用
+//! needs = ["body"]            # body：要请求正文。其余是别的插件的 id，没开时界面提示
+//! tick = true                 # 每分钟调用一次 task(TICK)
+//! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
+//!
+//! [[setting]]
+//! key = "limit"
+//! type = "int"                # bool int num text choice map list
+//! default = 3
+//! min = 1                     # 可省略
+//! max = 9
+//! label = { zh = "上限", en = "Limit" }
+//! # type = "choice" 时另写 choices = ["a", "b"]
+//!
+//! [[table]]                   # 表名是 ft_<id>，有 name 时是 ft_<id>_<name>；id 开头的 ft- 去掉，- 换成 _
+//! columns = ["time_ms int", "request int", "model text"]  # int real text blob，次序就是 Out::row 的次序
+//! key = ["request"]           # 主键，相同的行会被替换。可省略
+//! keep_days = 90              # 按 time_ms 列清理。省略就永久保留
+//!
+//! [[view]]
+//! slot = "request"            # request account channel compare page
+//! sql = "SELECT model FROM ft_foo WHERE request = ?1"     # ?1 是请求、渠道或账号编号，?2 是起始时间（毫秒）
+//! columns = [{ key = "model", kind = "text", label = { zh = "模型", en = "Model" } }]
+//! needs = ["ft-facts"]        # 读了谁的表。没开时界面说明，不执行
+//!
+//! [[action]]
+//! id = "check"
+//! label = { zh = "检查", en = "Check" }
+//! confirm = { zh = "会发一个请求并计费", en = "Sends one billed request" }  # 可省略
+//! ```
+//!
+//! `src/lib.rs` 实现 [`Plugin`]，再用 [`plugin!`] 导出：
+//!
+//! ```ignore
+//! use elaina_plugin::{Host, Live, Out, Plugin, RequestView, hook, plugin};
+//!
+//! struct Foo {
+//!     settings: Live<Settings>,
+//! }
+//!
+//! impl Plugin for Foo {
+//!     const HOOKS: u32 = hook::REQUEST;
+//!     type Convert = ();
+//!
+//!     fn create(_host: Host, settings: &str) -> Result<Self, String> {
+//!         Ok(Foo { settings: Live::new(Settings::parse(settings)?) })
+//!     }
+//!     fn configure(&self, settings: &str) -> Result<(), String> {
+//!         self.settings.set(Settings::parse(settings)?);
+//!         Ok(())
+//!     }
+//!     fn request(&self, view: &RequestView<'_>, out: &Out) -> Result<(), String> {
+//!         if view.headers.find("x-foo").is_some() {
+//!             out.model("other-model");
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//!
+//! plugin!(Foo);
+//! ```
+//!
+//! 最后在根 `Cargo.toml` 加两行：`[dependencies]` 里 `foo = { path = "plugins/foo", optional = true }`，
+//! `[features]` 里 `foo = ["dep:foo"]`。要编译进主程序，再把 `"foo"` 写进 `default`。
+//!
+//! # 要知道的事
+//!
+//! - 设置传进来的是 JSON 对象。主程序已按清单校验并补齐默认值，清单里的每个键都在。
+//! - 返回 `Err` 或 panic：这次调用交出的东西全部作废，计一次出错；10 分钟内 3 次就停用。
+//!   只想让用户看到一句话、不算出错，用 [`Out::error`] 再返回 `Ok`。
+//! - `record` 和 `task` 里写的行在调用返回后才落库，同一次调用里查不到；排在后面的插件查得到。
+//! - 一个插件看不到另一个插件的代码。要数据就读它的表，并在 `needs` 里写明。
+//! - 不要自己开线程。周期工作用 `tick`，发请求用 [`Out::send`]，凭据由主程序补。
+//!
+//! # 跨边界的内存
+//!
+//! 视图里的指针只在本次调用期间有效；插件要交出的数据写进 [`Out`]，主程序当场复制。
 //! 任何一方都不释放对方分配的内存。凭据不出现在任何视图里。
 use std::ffi::c_void;
 use std::marker::PhantomData;
+
+mod help;
+#[doc(hidden)]
+pub mod shell;
+
+pub use help::Live;
 
 /// 主版本。改动已有字段或含义时加一；在结构末尾加字段、加 [`op`] 编号不算。
 pub const ABI: u32 = 1;
@@ -70,7 +182,7 @@ impl<'a, T> List<'a, T> {
 
 pub type Visit = extern "C" fn(ctx: *mut c_void, name: Str<'_>, value: Str<'_>);
 
-/// 一组头。凭据类的头已经拿掉，写线程里拿到的还经过脱敏。
+/// 一组头。凭据类的头已经拿掉，写线程里拿到的还经过脱敏。用 `find` 和 `visit` 读。
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Headers<'a> {
@@ -161,7 +273,6 @@ pub struct Candidate {
 #[repr(C)]
 pub struct PickView<'a> {
     pub size: u32,
-    pub seq: u8,
     pub request: &'a RequestView<'a>,
     pub candidates: List<'a, Candidate>,
 }
@@ -177,7 +288,7 @@ pub struct AttemptView<'a> {
     pub channel: u32,
     pub account: u32,
     pub model: Str<'a>,
-    /// 将要发给上游的头，不含凭据。
+    /// 将要发给上游的头，不含凭据。只在 `outbound` 里有，`head` 和 `end` 里是空的。
     pub headers: Headers<'a>,
 }
 
@@ -269,6 +380,8 @@ pub struct TryView<'a> {
     pub price_permille: u32,
     pub request_headers: Headers<'a>,
     pub response_headers: Headers<'a>,
+    /// 流内事件带来的头。
+    pub stream_headers: Headers<'a>,
     /// 转换时丢掉的字段路径，JSON 数组。
     pub losses: Str<'a>,
 }
@@ -277,8 +390,8 @@ pub struct TryView<'a> {
 pub struct RecordView<'a> {
     pub size: u32,
     pub outcome: u8,
-    /// 1 表示队列满、明细已丢，只有用量可信，`tries` 为空。
-    pub detail_lost: u8,
+    /// 大于 0 表示队列满、明细已丢，这是这么多个请求合起来的用量。这时 `tries` 为空，`request.id` 没有意义。
+    pub detail_lost: u32,
     pub status: u16,
     pub request: &'a RequestView<'a>,
     pub time_ms: i64,
@@ -295,6 +408,7 @@ pub struct RecordView<'a> {
     pub tries: List<'a, TryView<'a>>,
     /// 只在提交前失败、且清单写了 `needs = ["body"]` 时有值。已脱敏。
     pub request_body: Str<'a>,
+    /// 上游的错误正文，至多 64 KiB。已脱敏。
     pub error_body: Str<'a>,
 }
 
@@ -378,7 +492,7 @@ pub mod op {
     pub const SEND: u32 = 14;
     /// task ACTION：a 是显示给用户的结果 JSON。
     pub const RESULT: u32 = 15;
-    /// 任何调用：a 是失败原因。界面上显示。
+    /// 任何调用：a 是失败原因。界面上显示。n 是 1 表示外壳接住了 panic。
     pub const ERROR: u32 = 16;
     /// record、task：查询的一行，由 [`Host::query`] 送回，b 是 [`Value`] 数组，n 是个数。
     pub const QUERY_ROW: u32 = 17;
@@ -450,8 +564,9 @@ pub mod hook {
 
 pub type This = *const c_void;
 
-/// 边界上唯一的函数表。`Option` 为空表示不提供这个钩子。
+/// 边界上唯一的函数表。`Option` 为空表示不提供这个钩子。返回 `u8` 的都返回 [`status`]。
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VTable {
     pub abi: u32,
     pub size: u32,
@@ -459,18 +574,18 @@ pub struct VTable {
     /// 失败时返回空指针，原因写进 `out`。
     pub create: extern "C" fn(host: *const Host, settings: Str<'_>, out: *const Out) -> This,
     pub configure: extern "C" fn(this: This, settings: Str<'_>, out: *const Out) -> u8,
-    pub destroy: extern "C" fn(this: This),
+    pub destroy: extern "C" fn(this: This) -> u8,
     pub request: Option<extern "C" fn(This, *const RequestView<'_>, *const Out) -> u8>,
     pub pick: Option<extern "C" fn(This, *const PickView<'_>, *const Out) -> u8>,
     pub outbound: Option<extern "C" fn(This, *const AttemptView<'_>, *const Out) -> u8>,
-    pub head: Option<extern "C" fn(This, *const HeadView<'_>) -> u8>,
-    pub end: Option<extern "C" fn(This, *const EndView<'_>) -> u8>,
+    pub head: Option<extern "C" fn(This, *const HeadView<'_>, *const Out) -> u8>,
+    pub end: Option<extern "C" fn(This, *const EndView<'_>, *const Out) -> u8>,
     pub record: Option<extern "C" fn(This, *const RecordView<'_>, *const Out) -> u8>,
     pub task: Option<extern "C" fn(This, *const TaskView<'_>, *const Out) -> u8>,
     /// 写出上游请求正文并返回本次转换的状态。空指针表示这个请求转不了（R14）。
     pub convert_open: Option<extern "C" fn(This, *const ConvertView<'_>, *const Out) -> *mut c_void>,
     pub convert_event: Option<extern "C" fn(This, *mut c_void, u8, Str<'_>, Str<'_>, *const Out) -> u8>,
-    pub convert_close: Option<extern "C" fn(This, *mut c_void)>,
+    pub convert_close: Option<extern "C" fn(This, *mut c_void) -> u8>,
 }
 
 pub type EntryFn = extern "C" fn() -> *const VTable;

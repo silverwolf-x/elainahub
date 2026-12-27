@@ -118,6 +118,7 @@ pub(super) fn state(app: &App) -> Value {
         "clients": clients(app),
         "models": config.models,
         "plugins": app.snapshot().plugins.views(),
+        "plugins_paused": app.snapshot().plugins.paused(),
         "banners": app.notices.list(),
     });
     if let (Some(all), Value::Object(totals)) = (state.as_object_mut(), totals(app)) {

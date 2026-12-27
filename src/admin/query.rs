@@ -15,16 +15,6 @@ const HOUR_MS: i64 = 3_600_000;
 /// 十年。
 const MAX_HOURS: u64 = 24 * 3660;
 
-/// 要等别的部分合进来才有的功能。写明白，不假装成功。
-pub(super) fn unavailable(what: &str) -> Failure {
-    Failure::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "not_ready",
-        format!("这个版本还不支持{what}"),
-        "Not available in this build yet",
-    )
-}
-
 impl From<DbError> for Failure {
     fn from(e: DbError) -> Failure {
         let en = format!("The log database cannot answer: {}", e.message);
@@ -104,10 +94,40 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     Ok(json!({ "items": items }))
 }
 
+/// 一条请求，连同各插件对它的说法。一个插件的视图出错只影响它自己那一块。
 pub(super) fn request(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("这条请求");
-    let id = id.parse().map_err(|_| missing())?;
-    app.store.detail(id)?.map(|detail| json!(detail)).ok_or_else(missing)
+    let id: u64 = id.parse().map_err(|_| missing())?;
+    let subject = i64::try_from(id).map_err(|_| missing())?;
+    let mut detail = app.store.detail(id)?.map(|detail| json!(detail)).ok_or_else(missing)?;
+    let plugins = app.snapshot().plugins.clone();
+    let mut views = Vec::new();
+    for plugin in plugins.views().iter().filter(|p| p.enabled && p.stopped.is_empty()) {
+        for (at, view) in plugin.manifest["view"].as_array().into_iter().flatten().enumerate() {
+            if view["slot"] != "request" {
+                continue;
+            }
+            let mut shown = match app.store.read(|db| Ok(plugins.view(&plugin.id, at, subject, 0, db)))? {
+                Ok(shown) => shown,
+                Err(why) => json!({ "error": why }),
+            };
+            shown["plugin"] = plugin.id.as_str().into();
+            shown["index"] = at.into();
+            views.push(shown);
+        }
+    }
+    detail["views"] = views.into();
+    Ok(detail)
+}
+
+/// 插件的一个视图。`subject` 是请求、账号或渠道的编号，`hours` 是往前看多久，默认 7 天。
+pub(super) fn plugin_view(app: &App, id: &str, at: &str, query: Option<&str>) -> Outcome {
+    let at = at.parse().map_err(|_| Failure::missing("视图"))?;
+    let query = Query::parse(query)?;
+    let subject = query.number("subject")?.unwrap_or(0);
+    let since = query.since("hours", 7 * 24)?;
+    let plugins = app.snapshot().plugins.clone();
+    app.store.read(|db| Ok(plugins.view(id, at, subject, since, db)))?.map_err(super::plugins::plugin_failed)
 }
 
 /// 每行一个对象，列名由调用方给。

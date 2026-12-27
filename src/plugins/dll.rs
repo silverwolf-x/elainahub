@@ -1,0 +1,206 @@
+//! 外部插件文件：找出来、读清单、按哈希放副本、加载。
+//! 读清单时把文件当普通数据，用户点启用之前不执行里面的任何代码。
+use std::ffi::CString;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::mem::{MaybeUninit, offset_of};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use aws_lc_rs::digest;
+use elaina_plugin::{ABI, ENTRY, EntryFn, MANIFEST_MAGIC, VTable};
+use windows::Win32::System::Diagnostics::Debug::{
+    SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode, THREAD_ERROR_MODE,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::core::{HSTRING, PCSTR};
+
+use super::manifest::Manifest;
+use crate::secrets::hex;
+
+/// 比它大的不看，免得把别的大文件整个读进内存。
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+const LOADED: &str = ".loaded";
+/// 只允许别人同时读，检查过的内容在加载前就改不了。
+const SHARE_READ: u32 = 1;
+
+/// `plugins/` 里的一个 DLL。
+pub struct File {
+    /// 不带路径的文件名。
+    pub name: String,
+    pub path: PathBuf,
+    pub sha256: String,
+    pub manifest: Result<Arc<Manifest>, String>,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn sha256(data: &[u8]) -> String {
+    hex(digest::digest(&digest::SHA256, data).as_ref())
+}
+
+fn wrong_abi(theirs: u32) -> String {
+    let advice = if theirs > ABI { "请更新主程序" } else { "请更新插件" };
+    format!("插件需要接口 {theirs}，本程序是 {ABI}，{advice}")
+}
+
+/// 标记后面是 4 字节小端长度和清单原文。标记末尾的数字是接口版本。O(文件长度)。
+fn embedded(data: &[u8]) -> Result<&str, String> {
+    let stem = &MANIFEST_MAGIC[..MANIFEST_MAGIC.len() - 2];
+    let mut other = None;
+    for at in memchr::memmem::find_iter(data, stem) {
+        let rest = &data[at + stem.len()..];
+        let Some((version, rest)) =
+            rest.iter().take(10).position(|b| *b == 0).map(|end| (&rest[..end], &rest[end + 1..]))
+        else {
+            continue;
+        };
+        let Some(version) = std::str::from_utf8(version).ok().and_then(|v| v.parse::<u32>().ok()) else { continue };
+        if version != ABI {
+            other = Some(version);
+            continue;
+        }
+        let text = rest
+            .split_first_chunk::<4>()
+            .and_then(|(len, rest)| rest.get(..u32::from_le_bytes(*len) as usize))
+            .and_then(|text| std::str::from_utf8(text).ok());
+        if let Some(text) = text {
+            return Ok(text);
+        }
+    }
+    Err(other.map_or_else(|| "不是 elainahub 插件：文件里没有清单".into(), wrong_abi))
+}
+
+/// 列出目录里的 DLL。没变过的沿用 `known` 里的结果，所以常见情况只有一次列目录。
+pub fn scan(dir: &Path, known: &[Arc<File>]) -> Result<Vec<Arc<File>>, String> {
+    let failed = |e: std::io::Error| format!("读插件目录 {} 失败：{e}", dir.display());
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failed(e)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let path = entry.path();
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata();
+        let (len, modified) = meta.as_ref().map_or((0, None), |m| (m.len(), m.modified().ok()));
+        let same = |f: &&Arc<File>| f.path == path && f.len == len && modified.is_some() && f.modified == modified;
+        if let Some(old) = known.iter().find(same) {
+            files.push(old.clone());
+            continue;
+        }
+        let read = match &meta {
+            Ok(_) if len > MAX_FILE => Err(format!("文件超过 {} MiB", MAX_FILE >> 20)),
+            _ => fs::read(&path).map_err(|e| format!("读不了：{e}")),
+        };
+        let (sha256, manifest) = match read {
+            Err(why) => (String::new(), Err(why)),
+            Ok(data) => (sha256(&data), embedded(&data).and_then(Manifest::parse).map(Arc::new)),
+        };
+        files.push(Arc::new(File { name, path, sha256, manifest, len, modified }));
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
+/// 删掉不再对应任何文件的旧副本。只在启动时调用，那时还没有加载任何东西。
+pub fn clean(dir: &Path, files: &[Arc<File>]) -> Result<(), String> {
+    let entries = match fs::read_dir(dir.join(LOADED)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("清理旧插件副本失败：{e}")),
+    };
+    for entry in entries {
+        let path = entry.map_err(|e| format!("清理旧插件副本失败：{e}"))?.path();
+        if !files.iter().any(|f| path.file_stem().is_some_and(|stem| stem == f.sha256.as_str())) {
+            fs::remove_file(&path).map_err(|e| format!("删除 {} 失败：{e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// 加载 `file` 的副本。运行的是副本，所以原文件随时能替换。
+pub fn load(dir: &Path, file: &File) -> Result<VTable, String> {
+    let folder = dir.join(LOADED);
+    let copy = folder.join(format!("{}.dll", file.sha256));
+    let failed = |e: std::io::Error| format!("准备插件副本 {} 失败：{e}", copy.display());
+    let open = || -> std::io::Result<(fs::File, bool)> {
+        let mut held = OpenOptions::new().read(true).share_mode(SHARE_READ).open(&copy)?;
+        let mut data = Vec::new();
+        held.read_to_end(&mut data)?;
+        Ok((held, sha256(&data) == file.sha256))
+    };
+    // 副本不在、读不了或内容不对，都重做一份；重做不成再报错。
+    let mut held = open().ok().filter(|(_, good)| *good);
+    if held.is_none() {
+        fs::create_dir_all(&folder).map_err(failed)?;
+        fs::copy(&file.path, &copy).map_err(failed)?;
+        held = Some(open().map_err(failed)?).filter(|(_, good)| *good);
+    }
+    // 握着文件直到加载完。
+    let Some(_held) = held else { return Err("文件刚刚又变了，请刷新后重新确认".into()) };
+    map(&copy)
+}
+
+fn map(path: &Path) -> Result<VTable, String> {
+    // 相对路径会让系统去别的目录找，这里必须是完整路径。
+    let path = std::path::absolute(path).map_err(|e| format!("插件路径无效：{e}"))?;
+    let entry = CString::new(ENTRY).map_err(|e| e.to_string())?;
+    // SAFETY: 用户确认过这个文件。句柄从不释放，所以取到的函数指针一直有效。
+    unsafe {
+        let mut old = THREAD_ERROR_MODE::default();
+        // 坏文件会让系统弹窗并卡住这个线程。设不上时最多是弹窗，照常加载。
+        let quiet = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, Some(&mut old)).is_ok();
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        let module = LoadLibraryExW(&HSTRING::from(path.as_path()), None, flags);
+        if quiet {
+            // 恢复的是刚读出来的值，不会失败。
+            let _ = SetThreadErrorMode(old, None);
+        }
+        // 系统的文字里 %1 代表文件名。
+        let module = module.map_err(|e| format!("加载失败：{}", e.to_string().replace("%1", "文件")))?;
+        let found = GetProcAddress(module, PCSTR(entry.as_ptr().cast()));
+        let found = found.ok_or_else(|| format!("加载失败：文件没有导出 {ENTRY}"))?;
+        let table = std::mem::transmute::<unsafe extern "system" fn() -> isize, EntryFn>(found)();
+        read_table(table)
+    }
+}
+
+/// 旧插件的表比较短，缺的钩子当作没有。
+///
+/// # Safety
+/// `table` 是插件入口返回的指针，至少前 8 字节可读，`size` 如实填写。
+unsafe fn read_table(table: *const VTable) -> Result<VTable, String> {
+    if table.is_null() {
+        return Err("插件没有给出函数表".into());
+    }
+    // SAFETY: 由调用方保证。
+    let (abi, size) = unsafe { ((*table).abi, (*table).size as usize) };
+    if abi != ABI {
+        return Err(wrong_abi(abi));
+    }
+    let required = offset_of!(VTable, request);
+    if size < required {
+        return Err("插件的函数表不完整".into());
+    }
+    let mut own = MaybeUninit::<VTable>::zeroed();
+    // SAFETY: 两边都至少有这么长。没有复制到的部分是零，也就是 `None`。
+    unsafe {
+        std::ptr::copy_nonoverlapping(table.cast::<u8>(), own.as_mut_ptr().cast::<u8>(), size.min(size_of::<VTable>()));
+        let start = own.as_ptr().cast::<usize>();
+        let must = [offset_of!(VTable, create), offset_of!(VTable, configure), offset_of!(VTable, destroy)];
+        if must.into_iter().any(|at| *start.byte_add(at) == 0) {
+            return Err("插件的函数表不完整".into());
+        }
+        Ok(own.assume_init())
+    }
+}

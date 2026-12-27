@@ -50,7 +50,22 @@ jobs:
           path: fmt.patch
           archive: false
       - if: ${{ !cancelled() }}
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --features sample -- -D warnings
+      # 默认特性逐个去掉，再全部去掉。依赖都已编译好，每种组合只重查主程序。
+      - name: Every plugin can be left out
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --no-default-features --all-targets -- -D warnings
+          all=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "elainahub") | .features.default[]' | tr -d '\r')
+          for left in $all; do
+            rest=$(tr ' ' '\n' <<< "$all" | sed "/^$left$/d" | paste -sd,)
+            echo "::group::没有 $left"
+            cargo clippy --no-default-features --features "$rest" --all-targets -- -D warnings
+            echo "::endgroup::"
+          done
 
   test:
     runs-on: windows-latest
@@ -59,7 +74,9 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: test
-      - run: cargo test --workspace
+      - run: cargo test --workspace --features sample
+      - name: Forwarding without any plugin
+        run: cargo test --no-default-features --test flow
 
   package:
     runs-on: windows-latest
@@ -69,6 +86,19 @@ jobs:
         with:
           cache: release
       - run: cargo build --release --bin elainahub
+      # 依赖和主程序共用。cargo rustc 一次只能编译一个包，所以逐个来。
+      - name: Plugin DLLs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/plugins
+          for dir in plugins/*/; do
+            id=$(basename "$dir")
+            cargo rustc -p "$id" --release --features dll --crate-type cdylib
+            cp "target/release/${id//-/_}.dll" "dist/plugins/$id.dll"
+          done
+          (cd dist/plugins && 7z a -tzip -mx=9 ../elainahub-plugins-x64.zip .)
+          stat -c '%n: %s 字节' dist/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Portable zip
         shell: bash
         run: |
@@ -89,6 +119,11 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           path: dist/elainahub-portable-x64.zip
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/elainahub-plugins-x64.zip
           archive: false
           if-no-files-found: error
       - uses: actions/upload-artifact@v7

@@ -1,0 +1,16 @@
+[package]
+name = "sample"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "样例插件：用到全部钩子"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }
+serde_json = "1"

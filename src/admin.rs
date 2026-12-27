@@ -3,6 +3,7 @@ mod accounts;
 mod hidden;
 mod legacy;
 pub(crate) mod live;
+mod plugins;
 mod query;
 mod state;
 mod upstreams;
@@ -233,28 +234,6 @@ fn backups(app: &App) -> Outcome {
     Ok(json!({ "items": all }))
 }
 
-fn plugin_switch(app: &App, id: &str, enabled: bool, body: &Map<String, Value>) -> Outcome {
-    if !app.snapshot().plugins.views().iter().any(|p| p.id == id) {
-        return Err(Failure::missing("插件"));
-    }
-    app.update(None, |draft| {
-        if let Some(hash) = body.get("sha256") {
-            draft.set(&["feature", id, "sha256"], hash)?;
-        }
-        draft.set(&["feature", id, "enabled"], &enabled.into())
-    })?;
-    Ok(json!({}))
-}
-
-async fn plugin_action(app: &App, id: &str, name: &str, body: &[u8]) -> Outcome {
-    let args: Value = parse(body)?;
-    let plugins = app.snapshot().plugins.clone();
-    plugins.action(id, name, &args.to_string()).await.map_err(|why| {
-        let en = format!("The plugin reported an error: {why}");
-        Failure::new(StatusCode::BAD_GATEWAY, "plugin", why, en)
-    })
-}
-
 async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&str>, body: &[u8]) -> Outcome {
     let id = |s: &str| s.parse::<u32>().map_err(|_| Failure::missing("编号"));
     match (method, path) {
@@ -303,12 +282,13 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("GET", ["storage"]) => Ok(json!(app.store.storage())),
         ("POST", ["storage", "clean"]) => Ok(query::clean(app)),
 
-        ("GET", ["plugins"]) => Ok(json!({ "items": app.snapshot().plugins.views() })),
-        ("POST", ["plugins", id, "enable"]) => plugin_switch(app, &decode(id)?, true, &parse(body)?),
-        ("POST", ["plugins", id, "disable"]) => plugin_switch(app, &decode(id)?, false, &Map::new()),
-        ("POST", ["plugins", id, "action", name]) => plugin_action(app, &decode(id)?, &decode(name)?, body).await,
-        ("DELETE", ["plugins", _]) => Err(query::unavailable("卸载外部插件")),
-        ("GET", ["plugins", _, "view", _]) => Err(query::unavailable("插件视图")),
+        ("GET", ["plugins"]) => Ok(plugins::list(app)),
+        ("POST", ["plugins", "resume"]) => plugins::resume(app),
+        ("POST", ["plugins", id, "enable"]) => plugins::enable(app, &decode(id)?, &parse(body)?),
+        ("POST", ["plugins", id, "disable"]) => plugins::disable(app, &decode(id)?),
+        ("POST", ["plugins", id, "action", name]) => plugins::action(app, &decode(id)?, &decode(name)?, body).await,
+        ("DELETE", ["plugins", id]) => plugins::uninstall(app, &decode(id)?),
+        ("GET", ["plugins", id, "view", at]) => query::plugin_view(app, &decode(id)?, at, query),
 
         ("POST", ["channels"]) => legacy::add(app, parse(body)?),
         ("PATCH", ["channels", n]) => legacy::patch(app, id(n)?, parse(body)?),
