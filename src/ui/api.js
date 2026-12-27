@@ -160,6 +160,16 @@ async function configure(set, from = state.revision) {
 
 const rest = ms => new Promise(done => setTimeout(done, ms));
 let stream = null;
+// HTTP/1.1 下浏览器对一个主机最多 6 条连接，每个标签页的事件流占一条。隐藏久一点就放开，切回来时补读。
+let parking;
+let parked = false;
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(parking);
+  if (document.hidden) parking = setTimeout(() => {
+    parked = true;
+    stream?.abort();
+  }, 5000);
+});
 async function live() {
   let first = true;
   for (;;) {
@@ -172,15 +182,16 @@ async function live() {
       continue;
     }
     const again = !first;
-    if (again) refresh();
     first = false;
     stream = new AbortController();
+    parked = false;
     let watchdog;
     const alive = () => {
       clearTimeout(watchdog);
       watchdog = setTimeout(() => stream.abort(), 40000);
     };
     try {
+      await entering;
       alive();
       const reply = await fetch('/api/live', { headers: { 'x-elaina-admin': token }, signal: stream.signal });
       if (reply.status === 403) {
@@ -190,8 +201,13 @@ async function live() {
       }
       if (!reply.ok) throw new Failure('HTTP ' + reply.status);
       const reader = reply.body.pipeThrough(new TextDecoderStream()).getReader();
-      if (!online) reload('');
-      if (again) missed();
+      // 订上事件以后才读状态：中间发生的变化不会漏。读的时候来的事件在流里排着。
+      await refresh();
+      // 断开期间的推送收不到了，读过的数据也要重读。
+      if (again) {
+        reload('');
+        missed();
+      }
       online = true;
       draw();
       let pending = '';
@@ -204,11 +220,15 @@ async function live() {
         frames.forEach(frame);
       }
     } catch (error) {
+      // 事件流一开始就连不上时，也要读一次状态，页面上才有原因和“重试”。
+      if (!state && !document.hidden) await refresh();
       if (error.name !== 'AbortError') console.warn('live', error);
     } finally {
       clearTimeout(watchdog);
     }
     if (document.hidden) continue;
+    // 自己放开的连接：刚放开就切回来了，直接重连，不算断线。
+    if (parked) continue;
     online = false;
     draw();
     await rest(5000);

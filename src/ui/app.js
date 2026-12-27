@@ -154,5 +154,4 @@ setLanguage();
 setTheme();
 route.page = Object.hasOwn(PAGES, localStorage.getItem('page')) ? localStorage.getItem('page') : 'channels';
 follow();
-refresh();
 live();
