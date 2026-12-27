@@ -30,9 +30,10 @@ function vendorSwitch(vendor, list) {
 }
 
 function priceText(price) {
-  if (!price || typeof price.input !== 'number') return h('span.sub', t('没有价格'));
-  const marks = [price.over && t('长上下文加价'), price.week && t('有低谷价')].filter(Boolean);
-  return h('span.num', { title: t('每百万词元，输入 / 输出') }, money(price.input) + ' / ' + money(price.output), marks.map(mark => [' ', badge(mark, 'calm')]));
+  // 价表的形状见 assets/prices.json：in、out 是标准价，more 是其余的档。
+  if (!price || typeof price.in !== 'number') return h('span.sub', t('没有价格'));
+  const marks = [price.more?.some(row => row.over) && t('长上下文加价'), price.more?.some(row => row.week) && t('有低谷价')].filter(Boolean);
+  return h('span.num', { title: t('每百万词元，输入 / 输出') }, money(price.in) + ' / ' + money(price.out), marks.map(mark => [' ', badge(mark, 'calm')]));
 }
 
 function openRule(one) {
@@ -162,7 +163,7 @@ function modelsPage() {
   const names = state.names || [];
   const stray = state.unnamed || [];
   const needle = (typed('find', 'models') || '').trim().toLowerCase();
-  const prices = new Map((get('prices').data?.models || []).map(one => [one.name, one]));
+  const prices = new Map(Object.entries(get('prices').data?.models || {}));
   const fits = one => !needle || (one.official || one.model).toLowerCase().includes(needle) || one.members?.some(member => member.model.toLowerCase().includes(needle));
   const list = mv.tab === 'stray' ? stray.filter(fits) : names.filter(one => (mv.tab === 'all' || inUse(one) || mv.open === one.official) && fits(one));
   const groups = new Map();

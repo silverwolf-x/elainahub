@@ -6,7 +6,10 @@ const subscription = account => account.kind === 'codex' || account.kind === 'cl
 function accountsSection(channel) {
   const needle = (typed('find', channel.id) || '').toLowerCase();
   const list = channel.accounts.filter(account => !needle || [account.label, labelOf(account.label), account.email, account.key_tail].some(text => (text || '').toLowerCase().includes(needle)));
-  const guard = channel.accounts.some(account => account.kind === 'codex') ? get('guard', 30000).data?.items || [] : [];
+  const codex = channel.accounts.some(account => account.kind === 'codex');
+  // 有账号正在检测时两秒读一次，结果出来就换上。
+  const checking = codex && cache.get('guard')?.data?.items.some(one => one.checking);
+  const guard = codex ? get('guard', checking ? 2000 : 30000).data?.items || [] : [];
   return h('section.tight',
     h('div.row', h('h3.grow', t('账号 {0}', channel.accounts.length)), h('button', { onclick: () => addAccount(channel) }, t('添加账号'))),
     channel.accounts.length > 12 && h('input', { type: 'search', placeholder: t('找账号'), 'aria-label': t('找账号'), value: typed('find', channel.id) || '', oninput: event => type('find', channel.id, event.target.value) }),
@@ -20,13 +23,17 @@ function expiry(account) {
   return account.token_expires_at_ms > Date.now() ? t('令牌{0}到期', until(account.token_expires_at_ms)) : t('令牌已到期，下次请求时刷新');
 }
 
+function balanceText(got) {
+  const amount = value => got.currency === 'USD' ? money(value) : num(value) + ' ' + got.currency;
+  return !got ? t('还没查') : got.error ? got.error : got.unlimited ? t('不限额') : got.left == null ? t('查不到')
+    : got.total != null ? t('剩 {0}，共 {1}', amount(got.left), amount(got.total)) : t('剩 {0}', amount(got.left));
+}
+const balanceClass = got => got?.error ? 'err' : got?.low ? 'low' : '';
+
 function balanceLine(account) {
   const key = 'balance' + account.id;
   const got = account.balance;
-  const amount = value => got.currency === 'USD' ? money(value) : num(value) + ' ' + got.currency;
-  const text = !got ? t('还没查') : got.error ? got.error : got.unlimited ? t('不限额') : got.left == null ? t('查不到')
-    : got.total != null ? t('剩 {0}，共 {1}', amount(got.left), amount(got.total)) : t('剩 {0}', amount(got.left));
-  return [h('div.row', h('span.sub.wrap', { class: got?.error ? 'err' : '' }, t('余额：{0}', text)), action(t('刷新'), key, async () => {
+  return [h('div.row', h('span.sub.wrap', { class: balanceClass(got) }, t('余额：{0}', balanceText(got))), got?.checked_ms > 0 && h('span.sub', t('查于 {0}', moment(got.checked_ms))), action(t('刷新'), key, async () => {
     await api('POST', 'accounts/' + account.id + '/balance');
     await refresh();
   }, { kind: 'quiet' })), trouble(key)];
@@ -37,11 +44,15 @@ function guardLine(account, found) {
   const key = 'guard' + account.id;
   const word = { clear: t('没有降智'), suspect: t('可疑'), degraded: t('降智了'), unknown: t('还没测') }[found.state] || found.state;
   const act = name => async () => {
-    await api('POST', 'guard/' + account.id + '/' + name);
+    const answer = await api('POST', 'guard/' + account.id + '/' + name);
+    // 网关不肯检测时回 200 和原因，当错误写在原处。
+    if (answer?.['没有发出请求']) throw new Error(answer['没有发出请求']);
     await load('guard');
   };
   return [h('div.row', badge(found.avoided ? t('{0}，已避开', word) : word, found.state === 'degraded' ? 'bad' : ''),
-    action(t('检测'), key, act('check'), { kind: 'quiet' }), found.avoided && action(t('放回'), key, act('release'), { kind: 'quiet' })), trouble(key)];
+    found.checking ? h('span.sub', { role: 'status' }, t('正在检测…')) : action(t('检测降智'), key, act('check'), { kind: 'quiet' }),
+    !found.checking && found.checked_ms > 0 && h('span.sub', t('查于 {0}', moment(found.checked_ms))),
+    !found.checking && found.last?.requests > 0 && h('span.sub', t('发了 {0} 个请求', found.last.requests)), found.avoided && action(t('放回'), key, act('release'), { kind: 'quiet' })), trouble(key)];
 }
 
 function accountRow(channel, account, guard) {
@@ -60,7 +71,7 @@ function accountRow(channel, account, guard) {
     health(account.recent),
     quota(account.windows),
     account.kind === 'api_key' && balanceLine(account),
-    guardLine(account, guard),
+    account.kind === 'codex' && guardLine(account, guard),
     account.status.state === 'needs_login' && subscription(account) && h('div', h('button', { onclick: () => loginDialog(channel.id, account.kind) }, t('重新登录'))),
     triedLine(test), trouble(key));
 }
@@ -144,7 +155,7 @@ function accountDialog(channelId, id) {
           if (hidden) throw new Error(t('{0} 的值要重新填。改了名字或只改几个字，原来的值就对不上了。', hidden[0]));
           return true;
         } })),
-        views('account').map(found => pluginView(found, id, 168)),
+        pluginLinks('account', id, () => closeDialog(dialog)),
         h('div.row', remover(t('删除账号'), key, t('删除「{0}」，它的密钥或登录也一起删。', labelOf(account.label)), async () => {
           await api('DELETE', 'accounts/' + id);
           await refresh();
