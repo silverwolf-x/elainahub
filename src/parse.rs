@@ -419,7 +419,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
     let name = |value: Option<String>| value.map(|v| redact::text(v, &ctx.known, MAX_NAME));
     let mut safety = found.safety;
     for part in ["enabled", "faster-model"] {
-        if let Some(value) = header(&t.res_headers, &[&format!("x-codex-safety-buffering-{part}")]) {
+        if let Some(value) = header(&t.res_headers, &[format!("x-codex-safety-buffering-{part}").as_str()]) {
             safety.push(format!("{part}={value}"));
         }
     }

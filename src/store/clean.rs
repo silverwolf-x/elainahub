@@ -1,6 +1,7 @@
 //! 过期清理和磁盘预算。写线程空闲时一次做一小步，有新记录就先写记录。从不执行 VACUUM。
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -63,7 +64,7 @@ impl Cleaner {
         self.step.is_some() || now >= self.next
     }
 
-    pub(super) fn next(&self) -> Instant {
+    pub(super) fn next_at(&self) -> Instant {
         self.next
     }
 
@@ -293,8 +294,11 @@ impl Writer {
     /// v0.1 的日志不迁移。量一下大小，过期的删掉，删空了连目录一起删。
     pub(super) fn old_logs(&self, delete: bool) {
         let dir = self.shared.dir.join("log");
-        // 没有这个目录就是没有旧日志。
-        let Ok(entries) = fs::read_dir(&dir) else { return };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Err(e) => return self.shared.note(format!("读不了旧日志目录 {}：{e}", dir.display())),
+        };
         let (mut files, mut bytes) = (0, 0);
         for entry in entries {
             let looked = entry.and_then(|entry| {

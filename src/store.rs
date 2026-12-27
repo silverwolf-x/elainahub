@@ -111,14 +111,14 @@ struct Item {
 impl Item {
     /// O(尝试数 + 正文块数)。
     fn new(record: RequestRecord) -> Box<Item> {
-        let sides = |r: &RequestRecord| -> usize {
-            let tries = r.tries.iter().map(|t| t.req_headers.len() + t.res_headers.len()).sum::<usize>();
-            r.req.headers.len() + r.res_headers.len() + tries
-        };
         let body = record.body.iter().map(|c| c.len()).sum::<usize>() + record.error_body.len();
-        let events = record.tries.iter().flat_map(|t| &t.events).map(|e| e.len()).sum::<usize>();
-        let headers = sides(&record) * HEADER_BYTES;
-        Box::new(Item { record, body, headers, rest: RECORD_BYTES + events })
+        let mut headers = record.req.headers.len() + record.res_headers.len();
+        let mut rest = RECORD_BYTES;
+        for t in &record.tries {
+            headers += t.req_headers.len() + t.res_headers.len();
+            rest += t.events.iter().map(|e| e.len()).sum::<usize>();
+        }
+        Box::new(Item { record, body, headers: headers * HEADER_BYTES, rest })
     }
 
     fn bytes(&self) -> usize {
@@ -366,7 +366,7 @@ impl Store {
         work: impl FnOnce(&Tx<'_>) -> Result<T, DbError> + Send + 'static,
     ) -> Result<T, DbError> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let job: Job = Box::new(move |db| {
+        let job: Job = Box::new(move |db: Result<&Db, DbError>| {
             // 发不出去说明等的人已经拿到超时错误走了。
             let _ = tx.send(db.and_then(|db| db.transaction(work)));
         });

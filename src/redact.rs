@@ -213,7 +213,7 @@ impl<'a> Known<'a> {
         if !show || self.found_in(&lossy) {
             return length();
         }
-        let text = if name == "location" { lossy.split(['?', '#']).next().unwrap_or_default() } else { &lossy };
+        let text = if name == "location" { lossy.split(['?', '#']).next().unwrap_or_default() } else { lossy.as_ref() };
         let mut text = cut(text.to_owned(), if recorded { MAX_RECORDED } else { MAX_VALUE });
         if matches!(lossy, Cow::Owned(_)) {
             text.push_str(" [含非 UTF-8 字节]");

@@ -776,7 +776,7 @@ impl Writer {
                 (None, Some(_)) => return VecDeque::new(),
                 (Some(at), end) => end.map_or(at, |end| end.min(at)),
                 (None, None) if self.cleaner.is_due(now) => return VecDeque::new(),
-                (None, None) => self.cleaner.next(),
+                (None, None) => self.cleaner.next_at(),
             };
             queue.waiting = waiting_retry.is_none();
             queue = shared.wake.wait_timeout(queue, next - now).unwrap_or_else(|e| e.into_inner()).0;
