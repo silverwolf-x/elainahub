@@ -63,7 +63,7 @@ pub struct Job {
 }
 
 impl Job {
-    fn tick() -> Job {
+    pub fn tick() -> Job {
         Job { kind: task::TICK, status: 0, channel: 0, account: 0, name: String::new(), data: Bytes::new() }
     }
 }
@@ -110,7 +110,7 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
 }
 
 /// 失败都已经记在插件上，调用方只在要告诉用户时才看返回值。
-async fn blocking(app: Arc<App>, plugin: Arc<Instance>, job: Job) -> Result<Value, String> {
+pub async fn blocking(app: Arc<App>, plugin: Arc<Instance>, job: Job) -> Result<Value, String> {
     let worker = plugin.clone();
     tokio::task::spawn_blocking(move || run(&app, &worker, &job)).await.unwrap_or_else(|e| {
         let why = format!("后台任务没有跑完：{e}");
@@ -137,6 +137,10 @@ pub async fn ticker(app: Weak<App>, migrated: Arc<Notify>) {
             () = migrated.notified() => false,
         };
         let Some(app) = app.upgrade() else { return };
+        for plugin in app.snapshot().plugins.feeding() {
+            // 失败已经记在插件上。
+            tokio::spawn(super::feed::run(app.clone(), plugin, false));
+        }
         for plugin in app.snapshot().plugins.ticking() {
             let first = !plugin.ticked.swap(true, Relaxed);
             if !first && !everyone {
