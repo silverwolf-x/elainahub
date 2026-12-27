@@ -5,6 +5,7 @@ pub mod config;
 pub mod discover;
 pub mod import;
 mod mask;
+mod names;
 pub mod notice;
 pub mod oauth;
 mod outgoing;
