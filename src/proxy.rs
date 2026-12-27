@@ -15,7 +15,7 @@ use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HeaderMap, Header
 use hyper::{Method, Request, Response, StatusCode, Uri};
 
 use crate::accounts::InFlight;
-use crate::redact;
+use crate::redact::{self, Known};
 use crate::route::{MAX_TRIES, Pick};
 use crate::rules::{Lost, Seen, classify};
 use crate::scan::{Found, ModelScan};
@@ -221,10 +221,7 @@ fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, bool) {
             removed = true;
             continue;
         }
-        if moved
-            && *name == ANTHROPIC_BETA
-            && memchr::memmem::find(value.as_bytes(), b"oauth-").is_some()
-        {
+        if moved && *name == ANTHROPIC_BETA && memchr::memmem::find(value.as_bytes(), b"oauth-").is_some() {
             removed = true;
             let kept: Vec<&[u8]> = value
                 .as_bytes()
@@ -375,8 +372,9 @@ pub(crate) async fn forward(
         return response;
     }
     let reject = |mut log: Log, status: StatusCode, message: String| {
-        let message = redact::text(message, &app.secrets, MAX_ERROR);
         let record = log.record();
+        let known = Known::new(&app.secrets, [&record.req.headers, &record.credentials]);
+        let message = redact::text(message, &known, MAX_ERROR);
         record.status = status.as_u16();
         record.outcome = outcome::ERROR;
         record.error.clone_from(&message);
