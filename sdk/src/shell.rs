@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
@@ -76,9 +77,19 @@ fn finish(out: &Out, result: Result<Result<u8, String>, String>) -> u8 {
 // SAFETY（以下全部）：`this` 是同一张表的 `create` 返回的、还没 `destroy` 的实例；
 // 视图和 `out` 由主程序保证在本次调用期间有效。
 
+/// 旧主程序的 `Host` 比较短。没有复制到的部分是零，也就是 `None`。
+unsafe fn read_host(host: *const Host) -> Host {
+    let mut own = MaybeUninit::<Host>::zeroed();
+    unsafe {
+        let size = ((*host).size as usize).min(size_of::<Host>());
+        std::ptr::copy_nonoverlapping(host.cast::<u8>(), own.as_mut_ptr().cast::<u8>(), size);
+        own.assume_init()
+    }
+}
+
 extern "C" fn create<P: Plugin>(host: *const Host, settings: Str<'_>, out: *const Out) -> This {
     quiet_panics();
-    let (host, out) = unsafe { (*host, &*out) };
+    let (host, out) = unsafe { (read_host(host), &*out) };
     match guard(|| P::create(host, settings.text().unwrap_or("{}"))) {
         Ok(Ok(plugin)) => Box::into_raw(Box::new(plugin)).cast_const().cast(),
         Ok(Err(why)) => {

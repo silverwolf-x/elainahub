@@ -154,8 +154,10 @@ impl Out {
 
     /// task：代发一个请求，结果用 [`crate::task::REPLY`] 送回，`name` 是 `tag`。
     ///
-    /// `request` 是 JSON：`{channel, account, model, path, body}`。`account` 是 0 时用渠道的第一个可用账号。
-    /// `path` 是 `/v1` 之后的部分，例如 `/responses`；不是推理路径时拼在渠道地址后面。`body` 是 null 时发 GET。
+    /// `request` 是 JSON：`{channel, account, model, path, body, headers}`。`account` 是 0 时用渠道的第一个可用账号。
+    /// `path` 是 `/v1` 之后的部分，例如 `/responses`；不是推理路径时拼在渠道地址后面。`body` 是 null 时发 GET，
+    /// 是字符串时原样发送它的字节，别的会重新排版，也会补上 `model`。`headers` 是对象，可省略；
+    /// 里面有凭据、代理或连接层的头时整个请求被拒绝。
     pub fn send(&self, tag: &str, request: &str) {
         self.put(op::SEND, 0, tag.into(), request.into());
     }
@@ -214,6 +216,30 @@ impl Host {
             caught.error = Some("查询失败".into());
         }
         caught.finish()
+    }
+}
+
+impl Host {
+    /// 所有渠道，JSON 数组。只能在 `record` 和 `task` 里用。
+    ///
+    /// 每项是 `{id, name, vendor, base_url, enabled, protocols, models, aliases, accounts}`。`protocols` 是这个渠道
+    /// 能接的协议名；`aliases` 是客户端模型名到上游模型名；`accounts` 每项是 `{id, label, kind, enabled}`，
+    /// `kind` 是 `api_key`、`codex`、`claude` 或 `client_login`。没有密钥和代理。
+    pub fn channels(&self) -> Result<String, String> {
+        extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, _b: Str<'_>) {
+            // SAFETY: `ctx` 是下面传出去的 `told`，主程序只在这次调用期间回调。
+            let told = unsafe { &mut *ctx.cast::<Result<String, String>>() };
+            let text = a.text().unwrap_or("主程序送回的不是文字").to_owned();
+            match op {
+                op::RESULT => *told = Ok(text),
+                op::ERROR => *told = Err(text),
+                _ => {}
+            }
+        }
+        let ask = self.channels.ok_or("主程序太旧，不能告诉插件有哪些渠道，请更新主程序")?;
+        let mut told = Err("主程序没有给出渠道列表".to_owned());
+        ask(self.ctx, Out { ctx: (&raw mut told).cast(), put });
+        told
     }
 }
 

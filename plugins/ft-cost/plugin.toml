@@ -1,0 +1,171 @@
+id = "ft-cost"
+version = "0.1.0"
+order = 90
+default = true
+name = { zh = "花费", en = "Cost" }
+about = { zh = "按公开价估算每次尝试的美元金额。不是账单：中转按倍率扣费，倍率在渠道里填；订阅账号显示的是按 API 价折算。查不到价写未定价，不写 0。", en = "Estimates the US dollar cost of every attempt from public prices. This is not a bill: set the relay's multiplier on the channel, and for subscription accounts the figure is what the API would have cost. Models without a price are shown as not priced, never as 0." }
+
+[[source]]
+repo = "https://github.com/tbphp/gpt-load"
+commit = "d10066049c55db8bf4648ac39dac28ca4f0d2a9e"
+path = "internal/pricing/quote.go"
+license = "MIT"
+how = "移植：互斥分量逐项乘价，长上下文价优先于档位价"
+
+[[source]]
+repo = "https://github.com/ENTERPILOT/GoModel"
+commit = "51e11f61467fef933a47bf82334d39f0db1697ae"
+path = "internal/usage/cost.go"
+license = "MIT"
+how = "思路"
+
+[[source]]
+repo = "https://github.com/BerriAI/litellm"
+path = "model_prices_and_context_window.json"
+license = "MIT"
+how = "价格数据，经 assets/prices.json 内嵌"
+
+[[source]]
+repo = "https://github.com/anomalyco/models.dev"
+path = "api.json"
+license = "MIT"
+how = "价格数据，只用来核对"
+
+[[setting]]
+key = "prices"
+type = "map"
+default = {}
+label = { zh = "手写价格，优先于内嵌的。左边是模型名，或 渠道编号/模型名。右边是每百万 token 的美元价：输入/输出/缓存读/缓存写/1 小时缓存写，后三项可省略，例如 3/15/0.3", en = "Your own prices, used before the built-in ones. Left: model, or channel id/model. Right: US dollars per million tokens as input/output/cache read/cache write/1h cache write, the last three optional, e.g. 3/15/0.3" }
+
+# state：0 正常，1 用量不全，2 未定价，3 上游没报用量，4 缓存价未知，按输入价算，5 数字太大，已封顶。
+[[table]]
+columns = [
+    "time_ms int", "request_id int", "seq int", "cost_nano int", "price_id int", "permille int", "state int",
+]
+key = ["time_ms", "request_id", "seq"]
+keep_days = 90
+
+# 用过的每种单价。改价后旧请求仍指着旧的那行。
+[[table]]
+name = "price"
+columns = ["id int", "from_ms int", "model text", "source text", "rates text"]
+key = ["id"]
+
+# day 是本机时区的第几天。
+[[table]]
+name = "hourly"
+columns = [
+    "hour int", "channel_id int", "account_id int", "model text", "client text", "day int", "n int", "cost_nano int",
+    "n_unpriced int", "n_unknown int", "n_incomplete int", "n_estimated int",
+]
+key = ["hour", "channel_id", "account_id", "model", "client"]
+
+[[view]]
+slot = "request"
+label = { zh = "花费（按公开价估算）", en = "Cost (estimated from public prices)" }
+sql = """
+SELECT c.seq, c.cost_nano / 1e9 AS usd,
+  CASE c.state WHEN 0 THEN 'ok' WHEN 1 THEN 'partial' WHEN 2 THEN 'unpriced' WHEN 3 THEN 'unknown' WHEN 4 THEN 'cache' ELSE 'capped' END AS state,
+  c.permille / 1000.0 AS multiplier, json_extract(p.rates, '$.in') AS price_in, json_extract(p.rates, '$.read') AS price_read,
+  json_extract(p.rates, '$.write') AS price_write, json_extract(p.rates, '$.out') AS price_out,
+  json_extract(p.rates, '$.note') AS note, p.source
+FROM ft_cost c LEFT JOIN ft_cost_price p ON p.id = c.price_id
+WHERE c.time_ms = (?1 >> 10) AND c.request_id = ?1 ORDER BY c.seq"""
+columns = [
+    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "state", kind = "tag", label = { zh = "说明", en = "Note" }, values = { ok = { zh = "用量完整", en = "Usage complete" }, partial = { zh = "用量不全，金额不完整", en = "Usage incomplete, so is the amount" }, unpriced = { zh = "未定价", en = "Not priced" }, unknown = { zh = "上游没报用量，金额未知", en = "Upstream reported no usage, cost unknown" }, cache = { zh = "缓存价未知，按输入价算", en = "Cache price unknown, input price used" }, capped = { zh = "数字太大，已封顶", en = "Too large, capped" } } },
+    { key = "multiplier", kind = "number", label = { zh = "渠道倍率（1 就是没乘）", en = "Channel multiplier (1 means none)" } },
+    { key = "price_in", kind = "money", label = { zh = "输入，每百万", en = "Input per million" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "price_read", kind = "money", label = { zh = "缓存读，每百万", en = "Cache read per million" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "price_write", kind = "money", label = { zh = "缓存写，每百万", en = "Cache write per million" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "price_out", kind = "money", label = { zh = "输出，每百万", en = "Output per million" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "note", kind = "text", label = { zh = "用的哪一档价", en = "Price tier used" }, empty = { zh = "", en = "" } },
+    { key = "source", kind = "text", label = { zh = "价格来源", en = "Price source" }, empty = { zh = "", en = "" } },
+]
+
+[[view]]
+slot = "channel"
+label = { zh = "花费（按公开价估算）", en = "Cost (estimated from public prices)" }
+sql = """
+SELECT model, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
+  sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
+  sum(n_estimated) AS estimated
+FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 AND channel_id = ?1 GROUP BY model ORDER BY usd DESC, model"""
+columns = [
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "n", kind = "number", label = { zh = "计费的尝试", en = "Billed attempts" } },
+    { key = "unpriced", kind = "number", label = { zh = "未定价", en = "Not priced" } },
+    { key = "unknown", kind = "number", label = { zh = "用量未知", en = "Usage unknown" } },
+    { key = "incomplete", kind = "number", label = { zh = "金额不完整", en = "Incomplete amounts" } },
+    { key = "estimated", kind = "number", label = { zh = "明细丢失，按汇总估算", en = "Estimated after details were lost" } },
+]
+
+[[view]]
+slot = "account"
+label = { zh = "花费（按公开价估算，订阅账号是折算价）", en = "Cost (estimated from public prices; for subscriptions, what the API would have cost)" }
+sql = """
+SELECT model, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
+  sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
+  sum(n_estimated) AS estimated
+FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 AND account_id = ?1 GROUP BY model ORDER BY usd DESC, model"""
+columns = [
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "n", kind = "number", label = { zh = "计费的尝试", en = "Billed attempts" } },
+    { key = "unpriced", kind = "number", label = { zh = "未定价", en = "Not priced" } },
+    { key = "unknown", kind = "number", label = { zh = "用量未知", en = "Usage unknown" } },
+    { key = "incomplete", kind = "number", label = { zh = "金额不完整", en = "Incomplete amounts" } },
+    { key = "estimated", kind = "number", label = { zh = "明细丢失，按汇总估算", en = "Estimated after details were lost" } },
+]
+
+[[view]]
+slot = "compare"
+label = { zh = "花费（估算）", en = "Cost (estimated)" }
+sql = """
+SELECT channel_id, account_id, model, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
+  sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
+  sum(n_estimated) AS estimated
+FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 GROUP BY channel_id, account_id, model"""
+columns = [
+    { key = "channel_id", kind = "number", label = { zh = "渠道", en = "Channel" } },
+    { key = "account_id", kind = "number", label = { zh = "账号", en = "Account" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "n", kind = "number", label = { zh = "计费的尝试", en = "Billed attempts" } },
+    { key = "unpriced", kind = "number", label = { zh = "未定价", en = "Not priced" } },
+    { key = "unknown", kind = "number", label = { zh = "用量未知", en = "Usage unknown" } },
+    { key = "incomplete", kind = "number", label = { zh = "金额不完整", en = "Incomplete amounts" } },
+    { key = "estimated", kind = "number", label = { zh = "明细丢失，按汇总估算", en = "Estimated after details were lost" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "每天（按公开价估算）", en = "By day (estimated from public prices)" }
+sql = """
+SELECT date(day * 86400, 'unixepoch') AS date, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
+  sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
+  sum(n_estimated) AS estimated
+FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 GROUP BY day ORDER BY day DESC"""
+columns = [
+    { key = "date", kind = "text", label = { zh = "日期", en = "Date" } },
+    { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "n", kind = "number", label = { zh = "计费的尝试", en = "Billed attempts" } },
+    { key = "unpriced", kind = "number", label = { zh = "未定价", en = "Not priced" } },
+    { key = "unknown", kind = "number", label = { zh = "用量未知", en = "Usage unknown" } },
+    { key = "incomplete", kind = "number", label = { zh = "金额不完整", en = "Incomplete amounts" } },
+    { key = "estimated", kind = "number", label = { zh = "明细丢失，按汇总估算", en = "Estimated after details were lost" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "没有价格的模型", en = "Models without a price" }
+sql = """
+SELECT model, (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel, sum(n_unpriced) AS n
+FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 AND n_unpriced > 0 GROUP BY model, channel_id ORDER BY n DESC, model"""
+columns = [
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
+    { key = "n", kind = "number", label = { zh = "次数", en = "Count" } },
+]

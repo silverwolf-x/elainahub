@@ -1,0 +1,80 @@
+id = "translate"
+version = "0.1.0"
+order = 600
+default = true
+name = { zh = "协议转换", en = "Protocol conversion" }
+about = { zh = "让只有一种接口的渠道也能给别的客户端用，例如只有 Chat 的便宜渠道给 Claude Code 和 Codex。渠道有原生接口时不经过这里。关掉后只能选协议相同的渠道。", en = "Lets a channel that speaks one API serve clients that speak another, such as a Chat-only channel behind Claude Code or Codex. Native channels skip it. When off, only channels that speak the client's own protocol can be used." }
+converts = [
+    "chat>responses", "chat>messages", "chat>gemini",
+    "responses>chat", "responses>messages", "responses>gemini",
+    "messages>chat", "messages>responses", "messages>gemini",
+    "gemini>chat", "gemini>responses", "gemini>messages",
+    # 同协议：只去掉我们写进历史的签名标记。
+    "messages>messages", "responses>responses",
+]
+
+[[source]]
+repo = "https://github.com/pansy-ai/pansy"
+commit = "2c32011859d269d193d3d02636bf33f5b47eb4be"
+path = "crates/pansy-gateway/src/ir.rs, crates/pansy-gateway/src/proto/"
+license = "MIT"
+how = "移植：中间表示和四种协议的读写。改成借用原文，边到边写"
+
+[[source]]
+repo = "https://github.com/router-for-me/CLIProxyAPI"
+commit = "41c5a700726273757b3b754fea054f6ebc31e68d"
+path = "internal/runtime/executor/claude_executor_cloaking.go:5450-5530, internal/util/responses_tools.go"
+license = "MIT"
+how = "移植：缓存断点的裁剪次序，MCP 工具名的拼接"
+
+[[source]]
+repo = "https://github.com/NVIDIA-NeMo/Switchyard"
+commit = "718e0ef1efcce6eeec84948c45bd72705d3bf3a0"
+path = "crates/switchyard-translation/src/codecs/responses/mod.rs:85-103"
+license = "Apache-2.0"
+how = "重写：把 Claude 的签名和原文一起封装"
+
+[[setting]]
+key = "signature"
+type = "bool"
+default = true
+label = { zh = "推理签名带上出处，只还给出具它的厂商。关掉后转换时丢弃签名", en = "Tag reasoning signatures and return them only to their vendor. Off: signatures are dropped when converting" }
+
+[[setting]]
+key = "reasoning_carry"
+type = "bool"
+default = true
+label = { zh = "把上一轮的推理带回给 DeepSeek、Kimi、GLM。关掉后它们的带工具对话会报错", en = "Send earlier reasoning back to DeepSeek, Kimi and GLM. Off: their tool conversations fail" }
+
+[[setting]]
+key = "custom_tools"
+type = "bool"
+default = true
+label = { zh = "转换 Codex 的自定义工具，例如 apply_patch。关掉后按“转不了的工具”处理", en = "Convert Codex custom tools such as apply_patch. Off: treated as tools that cannot be converted" }
+
+[[setting]]
+key = "cache_marks"
+type = "bool"
+default = true
+label = { zh = "转给 Anthropic 时保留缓存断点，至多 4 个。关掉后全部去掉", en = "Keep cache breakpoints for Anthropic, at most 4. Off: all are removed" }
+
+[[setting]]
+key = "loss_report"
+type = "bool"
+default = true
+label = { zh = "报告转换丢掉的字段", en = "Report fields lost in conversion" }
+
+[[setting]]
+key = "hosted_tools"
+type = "choice"
+choices = ["refuse", "drop"]
+default = "drop"
+label = { zh = "网页搜索这类只有原厂能执行的工具：drop 去掉它继续，并记进丢失报告；refuse 换下一个渠道，都不行就报错", en = "Tools only the vendor can run, such as web search: drop removes the tool, goes on and lists it as lost; refuse tries another channel or fails" }
+
+[[setting]]
+key = "max_tokens"
+type = "int"
+default = 32000
+min = 1
+max = 1000000
+label = { zh = "客户端没说输出上限时，给 Anthropic 填多少", en = "Output limit sent to Anthropic when the client gives none" }

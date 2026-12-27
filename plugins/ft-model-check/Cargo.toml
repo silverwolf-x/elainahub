@@ -1,0 +1,16 @@
+[package]
+name = "ft-model-check"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "比对发出的和上游报告的模型、强度、档位"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }
+serde_json = "1"

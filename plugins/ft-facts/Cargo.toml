@@ -1,0 +1,15 @@
+[package]
+name = "ft-facts"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "每次尝试的事实"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }

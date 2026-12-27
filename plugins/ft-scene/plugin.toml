@@ -1,0 +1,37 @@
+id = "ft-scene"
+version = "0.1.0"
+order = 200
+name = { zh = "场景", en = "Scenes" }
+about = { zh = "按客户端报的请求类别换模型，例如让起标题的小请求走便宜模型。类别来自客户端的头，不猜内容。Claude Code 要设 CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 才报类别。", en = "Switches models by the request class the client reports, for example a cheap model for titles. Classes come from client headers, never from content. Claude Code reports them when CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 is set." }
+default = true
+needs = ["agent-claude-code", "agent-codex"]
+
+[[setting]]
+key = "main"
+type = "text"
+default = ""
+label = { zh = "主对话用哪个模型，空的就不换", en = "Main conversation: model to use, empty to keep" }
+
+[[setting]]
+key = "subagent"
+type = "text"
+default = ""
+label = { zh = "子代理用哪个模型，空的就不换", en = "Subagents: model to use, empty to keep" }
+
+[[setting]]
+key = "workflow"
+type = "text"
+default = ""
+label = { zh = "工作流里的代理用哪个模型，空的就不换", en = "Workflow agents: model to use, empty to keep" }
+
+[[setting]]
+key = "compaction"
+type = "text"
+default = ""
+label = { zh = "压缩对话用哪个模型，空的就不换", en = "Compaction: model to use, empty to keep" }
+
+[[setting]]
+key = "auxiliary"
+type = "text"
+default = ""
+label = { zh = "起标题、分类、摘要这类小请求用哪个模型，空的就不换", en = "Titles, classifiers, summaries and other side requests: model to use, empty to keep" }

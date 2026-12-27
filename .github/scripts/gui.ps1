@@ -1,6 +1,7 @@
 # Drives the real window, tray and installer. It clicks, installs and uninstalls, so it only runs on CI.
 param(
     [Parameter(Mandatory)][string]$Exe,
+    [Parameter(Mandatory)][string]$Plugin,
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$Upgrade,
     [Parameter(Mandatory)][string]$Out
@@ -10,6 +11,7 @@ Set-StrictMode -Version Latest
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'gui.ps1 takes over the desktop; run it only on a CI runner.' }
 
 $Exe = (Resolve-Path $Exe).Path
+$Plugin = (Resolve-Path $Plugin).Path
 $Setup = (Resolve-Path $Setup).Path
 $Upgrade = (Resolve-Path $Upgrade).Path
 $Out = (New-Item -ItemType Directory -Force $Out).FullName
@@ -17,7 +19,7 @@ $Port = 8417
 $Gateway = "http://127.0.0.1:$Port"
 $Data = Join-Path $env:LOCALAPPDATA 'elainahub'
 
-Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -36,6 +38,10 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
+    public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(300); mouse_event(2, 0, 0, 0, UIntPtr.Zero); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT r, int size);
     [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref NotifyIconId id, out RECT r);
@@ -62,7 +68,7 @@ public static class Win {
 '@
 [void][Win]::SetProcessDPIAware()
 
-$WM_CLOSE = 0x10; $WM_KEYDOWN = 0x100; $WM_LBUTTONUP = 0x202; $WM_RBUTTONUP = 0x205; $TRAY = 0x8001
+$WM_CLOSE = 0x10; $WM_KEYDOWN = 0x100; $WM_LBUTTONUP = 0x202; $WM_RBUTTONUP = 0x205; $TRAY = 0x8001; $NIN_BALLOONUSERCLICK = 0x405
 $VK_RETURN = 0x0D; $VK_DOWN = 0x28
 
 $results = [ordered]@{}
@@ -523,6 +529,85 @@ try {
         foreach ($vk in $VK_DOWN, $VK_DOWN, $VK_RETURN) { [void][Win]::PostMessage($hwnd, $WM_KEYDOWN, $vk, 0); Start-Sleep -Milliseconds 100 }
         $exited = $app.WaitForExit(3000)
         Check '2 tray menu exit' ($exited -and $app.ExitCode -eq 0 -and (Test-PortFree)) "exited $exited, port free $(Test-PortFree)"
+    }
+
+    # The banners on screen now; the system forgets a tray notification once it is gone.
+    # The database is copied first, because Windows keeps it open.
+    function Get-Toasts {
+        $store = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Notifications'
+        $copy = Join-Path $env:RUNNER_TEMP 'toasts'
+        New-Item -ItemType Directory -Force $copy | Out-Null
+        Copy-Item (Join-Path $store 'wpndatabase.db*') $copy -Force
+        $read = Join-Path $env:RUNNER_TEMP 'toasts.py'
+        "import sqlite3, sys`nfor row in sqlite3.connect(sys.argv[1]).execute('SELECT Payload FROM Notification'): print(row[0].decode('utf-8', 'replace') if isinstance(row[0], bytes) else row[0])" | Set-Content $read -Encoding utf8
+        (python -I -X utf8 $read (Join-Path $copy 'wpndatabase.db')) -join "`n"
+    }
+    # Runners start with "do not disturb" on, which hides every banner. The switch has no name, so it is found by its place.
+    function Stop-DoNotDisturb {
+        $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $kind = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+        $bell = { [Windows.Automation.AutomationElement]::RootElement.FindAll('Descendants', $kind) | Where-Object { $_.Current.Name -match 'Do not disturb on' } | Select-Object -First 1 }
+        $found = & $bell
+        if (-not $found) { return }
+        $at = $found.Current.BoundingRectangle
+        [Win]::Click($at.X + $at.Width / 2, $at.Y + $at.Height / 2)
+        Start-Sleep 3
+        [Win]::Click($screen.Width - 41, $screen.Height - 379)
+        Start-Sleep 1
+        [Win]::Click($at.X + $at.Width / 2, $at.Y + $at.Height / 2)
+        Wait-Until -what 'do not disturb to be off' -test { -not (& $bell) } | Out-Null
+    }
+    Section 'notification' {
+        Stop-DoNotDisturb
+        Set-DebugPort $true
+        New-Item -ItemType Directory -Force (Join-Path $Data 'plugins') | Out-Null
+        Copy-Item $Plugin (Join-Path $Data 'plugins\sample.dll')
+        $app = Start-App
+        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
+        Connect-Page
+        $enabled = Invoke-Js @'
+(async () => {
+  const all = await api('GET', '/plugins');
+  const one = all.items.find(p => p.id === 'sample');
+  return JSON.stringify(await api('POST', '/plugins/sample/enable', { sha256: one.sha256 }));
+})()
+'@
+        Check '6 the plugin file runs' (($enabled | ConvertFrom-Json).stopped -eq '') $enabled
+        # Sent while another program has the focus and our window is hidden, which is when a notification matters.
+        $other = Start-Process notepad -PassThru
+        $script:started.Add($other)
+        $front = Wait-Until -what 'the other program in front' -test {
+            $other.Refresh()
+            if ($other.MainWindowHandle -ne 0) { [void][Win]::SetForegroundWindow($other.MainWindowHandle) }
+            $f = [Win]::GetForegroundWindow()
+            if ($f -ne 0 -and $f -ne $hwnd) { $f }
+        }
+        Invoke-Js "setTimeout(() => api('POST', '/plugins/sample/action/notify', { from: 'gui test' }), 1500); true" | Out-Null
+        $moved = $false
+        $toasts = ''
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ($clock.ElapsedMilliseconds -lt 10000 -and $toasts -notmatch 'gui test') {
+            if ([Win]::GetForegroundWindow() -eq $hwnd) { $moved = $true }
+            $toasts = Get-Toasts
+        }
+        Start-Sleep 1
+        if ([Win]::GetForegroundWindow() -eq $hwnd) { $moved = $true }
+        $bmp = [Drawing.Bitmap]::new(1920, 1080)
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        try { $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size) } finally { $g.Dispose() }
+        $bmp.Save((Join-Path $Out 'notification.png')); $bmp.Dispose()
+        Check '6 the system got the notification' ($toasts -match '样例通知' -and $toasts -match 'gui test') "$toasts"
+        Check '6 it did not take the focus' (-not $moved) "front window before $front, after $([Win]::GetForegroundWindow()), ours $hwnd '$([Win]::Title($hwnd))'"
+        # The later sections measure the app without plugins.
+        Invoke-Js "api('POST', '/plugins/sample/disable', {})" | Out-Null
+        Close-Page
+        [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
+        [void](Wait-Until -what 'the window to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
+        [void][Win]::PostMessage($hwnd, $TRAY, 0, $NIN_BALLOONUSERCLICK)
+        [void](Wait-Until -what 'the window after a click on it' -test { [Win]::IsWindowVisible($hwnd) })
+        Check '6 clicking it opens the window' $true
+        Stop-App
+        Remove-Item (Join-Path $Data 'plugins') -Recurse -Force
     }
 
     Section 'start-up time and memory' {
