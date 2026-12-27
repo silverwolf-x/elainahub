@@ -199,6 +199,10 @@ fn normalize(input: &str) -> Result<(String, String), String> {
         base.truncate(keep);
     }
     let uri: Uri = base.parse().map_err(|e| format!("地址无效：{e}"))?;
+    // The address is stored and shown in clear text, so a password must not hide in it.
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err("地址里不能带用户名或密码".to_owned());
+    }
     match (uri.scheme_str(), uri.host()) {
         (Some("http" | "https"), Some(host)) if !host.is_empty() => {
             let host = host.to_ascii_lowercase();
