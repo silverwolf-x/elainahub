@@ -138,7 +138,8 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
             let stream = rt.block_on(http_client().request(request)).expect("send");
             assert_eq!(stream.status().as_u16(), 200);
             admin(&rt, &gateway, "POST", "/api/phone", json!({}));
-            let rest = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), stream.into_body().collect()).await });
+            let rest =
+                rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), stream.into_body().collect()).await });
             let rest = rest.expect("旧口令的事件流没有结束").expect("read").to_bytes();
             assert!(String::from_utf8_lossy(&rest).contains("event: revoked"));
         }
