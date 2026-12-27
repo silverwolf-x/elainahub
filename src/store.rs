@@ -127,8 +127,8 @@ impl Item {
 
     fn strip_body(&mut self) -> usize {
         self.record.body = Vec::new();
-        // 失败原因取自错误正文的开头，留下这一小段。
-        let head = &self.record.error_body[..self.record.error_body.len().min(512)];
+        // 失败原因取自错误正文的开头。留得比要用的长，免得切开密钥。
+        let head = &self.record.error_body[..self.record.error_body.len().min(4096)];
         self.record.error_body = bytes::Bytes::copy_from_slice(head);
         std::mem::take(&mut self.body)
     }
@@ -226,11 +226,11 @@ impl Queue {
         lock(&shared.totals).count(r.time_ms, bad, &usage, r.gw_us);
     }
 
-    fn take(&mut self, max: usize) -> Vec<Box<Item>> {
+    fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {
         let n = self.items.len().min(max);
         self.body_at = self.body_at.saturating_sub(n);
         self.header_at = self.header_at.saturating_sub(n);
-        let taken: Vec<_> = self.items.drain(..n).collect();
+        let taken: VecDeque<_> = self.items.drain(..n).collect();
         for item in &taken {
             self.bytes -= item.bytes();
             self.bodies -= item.body;

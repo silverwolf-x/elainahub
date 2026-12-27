@@ -7,7 +7,7 @@ use hyper::HeaderMap;
 use serde_json::Value;
 
 use crate::config::FeatureConfig;
-use crate::secrets::{Secrets, mask};
+use crate::secrets::Secrets;
 
 const MAX_VALUE: usize = 256;
 /// 用户在 `record` 里点名要的头，放宽到这么长。
@@ -167,25 +167,26 @@ const MIN_GIVEN: usize = 6;
 
 impl<'a> Known<'a> {
     pub fn new(secrets: &'a Secrets, client: [&HeaderMap; 2]) -> Known<'a> {
-        let mut given: Vec<String> = client
+        let given = client
             .into_iter()
             .flatten()
             .filter(|(name, _)| classify(name.as_str()) == Class::Secret)
             .flat_map(|(name, value)| {
                 let text = String::from_utf8_lossy(value.as_bytes()).into_owned();
-                // cookie 的每一段、`Bearer x` 里的 x 都可能被单独回显。
+                // cookie 的每一段、`Bearer x` 里的 x 都可能被单独回显。`Bearer` 这个词本身不是凭据。
                 let parts: Vec<String> = match name.as_str() {
                     "cookie" => {
                         text.split(';').filter_map(|p| p.split_once('=')).map(|(_, v)| v.trim().into()).collect()
                     }
-                    _ => text.split_whitespace().map(str::to_owned).collect(),
+                    _ => {
+                        let skip = usize::from(name == "authorization" || name == "proxy-authorization");
+                        text.split_whitespace().skip(skip).map(str::to_owned).collect()
+                    }
                 };
                 parts.into_iter().chain([text])
             })
             .filter(|value| value.len() >= MIN_GIVEN)
             .collect();
-        // 长的先换，短的是它的一部分时才不会留下半截。
-        given.sort_by_key(|value| std::cmp::Reverse(value.len()));
         Known { secrets, given, rules: &DEFAULT_RULES }
     }
 
@@ -258,5 +259,5 @@ pub fn keep_credentials(headers: &mut HeaderMap) {
 
 /// 错误文字、正文和上游报告的名字：密钥换成占位，再截断。
 pub fn text(text: String, known: &Known<'_>, max: usize) -> String {
-    cut(mask(known.secrets.mask(text), known.given.iter().map(String::as_str)), max)
+    cut(known.secrets.mask_with(text, &known.given), max)
 }

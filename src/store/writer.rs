@@ -110,6 +110,10 @@ fn nonempty(text: &str) -> Value<'_> {
     if text.is_empty() { Value::Null } else { Value::Text(text) }
 }
 
+fn blob(bytes: &[u8]) -> Value<'_> {
+    if bytes.is_empty() { Value::Null } else { Value::Blob(bytes) }
+}
+
 fn tokens(u: &Usage) -> [Value<'static>; 6] {
     [int(u.input), int(u.cache_read), int(u.cache_write), int(u.cache_write_1h), int(u.output), int(u.reasoning)]
 }
@@ -155,7 +159,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
 }
 
 /// 头字典和名字，和表里的内容一致。事务失败后整个丢掉重读。
-pub(super) struct Cache {
+struct Cache {
     names: HashMap<String, Names>,
     pairs: usize,
     next: i64,
@@ -173,7 +177,7 @@ fn volatile(name: &str) -> bool {
     VOLATILE.contains(&name) || VOLATILE_PARTS.iter().any(|part| name.contains(part))
 }
 
-pub(super) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;
@@ -459,13 +463,10 @@ impl<'a> Inserts<'a> {
             if req.is_empty() && res.is_empty() && stream.is_empty() {
                 continue;
             }
-            let blobs = [req, res, stream].map(|list| cache.encode(list, &mut self.pair));
-            let [req, res, stream] = blobs;
-            let (req, res, stream) = (req?, res?, stream?);
-            let blob = |b: &'_ [u8]| if b.is_empty() { None } else { Some(b.to_vec()) };
-            let stored = [blob(&req), blob(&res), blob(&stream)];
-            let [req, res, stream] = stored.each_ref().map(|b| b.as_deref().map_or(Value::Null, Value::Blob));
-            self.headers.run(&[Value::Int(header_key(id, seq)), req, res, stream])?;
+            let req = cache.encode(req, &mut self.pair)?;
+            let res = cache.encode(res, &mut self.pair)?;
+            let stream = cache.encode(stream, &mut self.pair)?;
+            self.headers.run(&[Value::Int(header_key(id, seq)), blob(&req), blob(&res), blob(&stream)])?;
         }
         Ok(())
     }
@@ -624,7 +625,7 @@ pub(super) struct Writer {
     suspect: bool,
     loaded: bool,
     closing: Option<Instant>,
-    cleaner: Cleaner,
+    pub(super) cleaner: Cleaner,
 }
 
 impl Writer {
@@ -654,6 +655,7 @@ impl Writer {
     /// 在启动线程上打开一次，界面第一次取数时就有历史。
     pub(super) fn start(&mut self) {
         self.show_settings();
+        self.old_logs(false);
         let file = self.shared.dir.join(UNSAVED);
         if let Ok(text) = fs::read_to_string(&file) {
             let n: u64 = text.trim().parse().unwrap_or(0);
@@ -701,10 +703,7 @@ impl Writer {
             self.parse(taken);
             self.answer();
             if self.due() {
-                match self.flush() {
-                    Ok(()) => self.recovered(),
-                    Err(e) => self.postpone(&e),
-                }
+                self.attempt();
                 // 睡着时不等在条件变量上，submit 就不用付唤醒线程的开销。
                 if self.closing.is_none() && !full {
                     thread::sleep(LINGER);
@@ -718,6 +717,13 @@ impl Writer {
                     return;
                 }
             }
+        }
+    }
+
+    fn attempt(&mut self) {
+        match self.flush() {
+            Ok(()) => self.recovered(),
+            Err(e) => self.postpone(&e),
         }
     }
 
@@ -736,7 +742,7 @@ impl Writer {
     }
 
     /// 等到有事可做，取走至多一批。上一批还没写成时不再取，让队列去决定丢什么。
-    fn receive(&mut self) -> Vec<Box<Item>> {
+    fn receive(&mut self) -> VecDeque<Box<Item>> {
         let shared = self.shared.clone();
         let mut queue = lock(&shared.queue);
         loop {
@@ -763,13 +769,13 @@ impl Writer {
                 return queue.take(BATCH);
             }
             if self.due() || !self.jobs.is_empty() || self.closing.is_some_and(|end| end <= now) {
-                return Vec::new();
+                return VecDeque::new();
             }
             let waiting_retry = self.retry_at.filter(|at| *at > now);
             let next = match (waiting_retry, self.closing) {
-                (None, Some(_)) => return Vec::new(),
+                (None, Some(_)) => return VecDeque::new(),
                 (Some(at), end) => end.map_or(at, |end| end.min(at)),
-                (None, None) if self.cleaner.is_due(now) => return Vec::new(),
+                (None, None) if self.cleaner.is_due(now) => return VecDeque::new(),
                 (None, None) => self.cleaner.next(),
             };
             queue.waiting = waiting_retry.is_none();
@@ -778,7 +784,7 @@ impl Writer {
         }
     }
 
-    fn parse(&mut self, taken: Vec<Box<Item>>) {
+    fn parse(&mut self, taken: VecDeque<Box<Item>>) {
         for item in taken {
             let (secrets, rules) = (&self.shared.secrets, &self.headers);
             let Ok(p) = catch_unwind(AssertUnwindSafe(|| parse(item.record, secrets, rules))) else {
@@ -798,8 +804,8 @@ impl Writer {
     fn answer(&mut self) {
         while let Some(job) = self.jobs.pop_front() {
             // 先写完排在前面的记录，结论才找得到它们。
-            if self.due() && let Err(e) = self.flush() {
-                self.postpone(&e);
+            if self.due() {
+                self.attempt();
             }
             let why = || lock(&self.shared.status).error.clone();
             job(self.db.as_ref().ok_or_else(|| DbError::new(14, why())));
@@ -970,7 +976,7 @@ impl Writer {
     }
 
     /// 刷新磁盘占用。两次文件属性查询。
-    fn measure(&mut self) {
+    pub(super) fn measure(&mut self) {
         let size = |path: PathBuf| fs::metadata(path).map_or(0, |m| m.len());
         let bytes = size(self.shared.path.clone()) + size(beside(&self.shared.path, "-wal"));
         self.shared.db_bytes.store(bytes, Relaxed);
@@ -985,11 +991,11 @@ impl Writer {
 
     /// 空闲时清理一小步。
     fn clean(&mut self) {
+        if !self.cleaner.is_due(Instant::now()) {
+            return;
+        }
         let Some(db) = self.db.take() else { return };
-        let mut cleaner = std::mem::replace(&mut self.cleaner, Cleaner::new());
-        let result = cleaner.step(self, &db);
-        self.cleaner = cleaner;
-        match result {
+        match self.clean_step(&db) {
             Ok(()) => self.db = Some(db),
             Err(e) => {
                 self.shared.write_errors.fetch_add(1, Relaxed);
@@ -1006,10 +1012,6 @@ impl Writer {
     /// 字典表变了，下次写之前重读。
     pub(super) fn forget_cache(&mut self) {
         self.cache = None;
-    }
-
-    pub(super) fn refresh(&mut self) {
-        self.measure();
     }
 
     fn leave(&mut self) {

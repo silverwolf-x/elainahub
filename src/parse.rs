@@ -19,6 +19,10 @@ const MAX_ERROR: usize = 300;
 const MAX_NAME: usize = 200;
 /// 交给插件的正文上限。
 const MAX_BODY: usize = 1024 * 1024;
+/// 转发侧给的错误正文至多这么长，到了这个长度就当作被截断过。
+const MAX_ERROR_BODY: usize = 64 * 1024;
+/// 截断处可能正好切开一个密钥，剩下的半截认不出来，所以末尾多丢这么多。
+const TORN: usize = 4096;
 
 pub struct ParsedTry {
     pub seq: u8,
@@ -475,12 +479,15 @@ fn cut_short(outcome: u8) -> bool {
     matches!(outcome, outcome::CANCELED | outcome::INCOMPLETE)
 }
 
-fn body(chunks: &[Bytes], known: &Known<'_>) -> String {
-    let mut raw = Vec::with_capacity(chunks.iter().map(Bytes::len).sum::<usize>().min(MAX_BODY));
+/// 拼起来、遮盖、再截断到 `max`。
+fn body(chunks: &[Bytes], known: &Known<'_>, max: usize) -> String {
+    let total: usize = chunks.iter().map(Bytes::len).sum();
+    let mut raw = Vec::with_capacity(total.min(max));
     for chunk in chunks {
-        raw.extend_from_slice(&chunk[..chunk.len().min(MAX_BODY - raw.len())]);
+        raw.extend_from_slice(&chunk[..chunk.len().min(max - raw.len())]);
     }
-    redact::text(String::from_utf8_lossy(&raw).into_owned(), known, MAX_BODY)
+    let masked = redact::text(String::from_utf8_lossy(&raw).into_owned(), known, usize::MAX);
+    if total < max { masked } else { redact::text(masked.clone(), known, masked.len().saturating_sub(TORN)) }
 }
 
 /// 时间 O(事件字节 + 正文字节 + 头字节 × 密钥数)。
@@ -492,7 +499,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         cut: cut_short(r.outcome),
     };
     let known = &ctx.known;
-    let error_body = redact::text(String::from_utf8_lossy(&r.error_body).into_owned(), known, usize::MAX);
+    let error_body = body(std::slice::from_ref(&r.error_body), known, MAX_ERROR_BODY);
     let error = if r.error.is_empty() { error_body.clone() } else { r.error };
     let mut unread = 0;
     let total = r.tries.len();
@@ -530,7 +537,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         account_id: last.map_or(0, |t| t.account_id),
         usage: last.map(|t| t.usage).unwrap_or_default(),
         usage_state: last.map(|t| t.usage_state).unwrap_or_default(),
-        request_body: body(&r.body, known),
+        request_body: body(&r.body, known, MAX_BODY),
         error_body,
         unread,
         tries,
