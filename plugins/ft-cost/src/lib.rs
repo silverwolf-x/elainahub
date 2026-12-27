@@ -16,8 +16,8 @@ use elaina_plugin::{
 };
 use serde_json::{Value as Json, json};
 
-use prices::{Manual, Price, Terms, find, priced};
 use merge::merge;
+use prices::{Manual, Price, Terms, find, priced};
 use table::{Rates, Table, Tier, Why, why};
 
 /// 联不上网时用的那份。
@@ -154,7 +154,10 @@ impl Cost {
         if ahead > AHEAD_DAYS {
             return Err(why(
                 format!("它写的更新日期 {} 比今天晚 {ahead} 天。电脑的日期不对也会这样", table.updated),
-                format!("it is dated {}, {ahead} days ahead of today; a wrong PC clock also causes this", table.updated),
+                format!(
+                    "it is dated {}, {ahead} days ahead of today; a wrong PC clock also causes this",
+                    table.updated
+                ),
             ));
         }
         let now = self.table.get();

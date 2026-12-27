@@ -11,7 +11,6 @@ use http_body_util::{BodyExt, Limited};
 use hyper::header::{ACCEPT_ENCODING, ETAG, HeaderValue, IF_NONE_MATCH, USER_AGENT};
 use hyper::{Request, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::task::block_in_place;
 
 use super::instance::Instance;
