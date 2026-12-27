@@ -127,7 +127,7 @@ function meaning(rule) {
 function reasonOf(why) {
   return {
     weighted: t('按权重轮到它'), priority: t('按优先级轮到它'), least_used: t('它剩余额度最多'), least_inflight: t('它最空闲'), prefer: t('沿用会话的账号'), avoid: t('别的账号要先避开'),
-    guess: t('没有更合适的，先试它'), login: t('用客户端自己的登录'), replay: t('同一个账号再试一次'), strip: t('去掉不兼容的内容后重试'), refresh: t('刷新登录后重试'), tier: t('这一层轮到它'), plugin: t('插件指定的账号'),
+    guess: t('没有更合适的，先试它'), login: t('用客户端自己的登录'), replay: t('同一个账号再试一次'), strip: t('去掉不兼容的内容后重试'), refresh: t('刷新登录后重试'), tier: t('这一层轮到它'), plugin: t('插件代发'),
   }[why] || why;
 }
 const accountOf = id => state.channels.flatMap(channel => channel.accounts).find(account => account.id === id);

@@ -517,7 +517,7 @@ const EN = {
   '去掉不兼容的内容后重试': 'Retried without the incompatible part',
   '刷新登录后重试': 'Retried after refreshing the login',
   '这一层轮到它': 'Its turn in this level',
-  '插件指定的账号': 'Chosen by the plugin',
+  '插件代发': 'Sent by a plugin',
   '插件「{0}」代发': 'Sent by the plugin "{0}"',
   '代发的插件': 'Sent by plugin',
   '重放': 'Replay',
