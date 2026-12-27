@@ -263,3 +263,12 @@ input,select,textarea{font-size:16px}
 /* settings.js：整行可点开密钥。 */
 .settings-keys tbody tr{cursor:pointer}
 @media (max-width:640px){#nav a{position:relative}#nav a>.dot{position:absolute;top:6px;left:calc(50% + 10px);width:7px;height:7px}}
+/* 概览页 */
+.overview .cards{grid-template-columns:2fr 1fr 1fr 1fr}
+.overview .card:first-child b{font-size:var(--f5)}
+.overview .axis{display:flex;justify-content:space-between}
+.overview svg.chart~details{display:none}
+.shares td:first-child{width:100%;max-width:0;min-width:120px}
+.shares td.r,.shares th.r{white-space:nowrap}
+.shares td a{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+@media (max-width:640px){.overview .cards{grid-template-columns:repeat(3,minmax(0,1fr))}.overview .card:first-child{grid-column:1/-1}}
