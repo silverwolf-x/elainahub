@@ -3,9 +3,6 @@ name: gui
 on:
   workflow_dispatch:
   push:
-    # A workflow can only be dispatched once it is on main; this branch trigger goes before merging.
-    branches: [gui]
-    paths: ["src/**", "installer/**", "assets/**", "build.rs", "Cargo.toml", ".github/workflows/gui.yml", ".github/scripts/**"]
     tags: ["v*"]
 
 concurrency:
