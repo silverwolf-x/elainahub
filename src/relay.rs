@@ -39,6 +39,8 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 /// 一次写最多合并这么多。hyper 的写缓冲最多排 16 段。
 const BATCH: usize = 16;
 const BATCH_BYTES: usize = 64 * 1024;
+/// 上游接连两次说没有才写。hyper 在同一轮里会连着问两遍，第二遍时上游的连接任务还没轮到。
+const ASKS: u8 = 2;
 /// 转换时单个事件的上限。
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// 直通时没收完的事件最多扣这么多，再长就边收边发。
@@ -474,6 +476,8 @@ pub(crate) struct Relay {
     /// 正在把攒下的一批交出去。
     emitting: bool,
     gathered: usize,
+    /// 攒着的时候，上游接连几次说没有。
+    asked: u8,
     /// 上游最近一次来字节，和客户端最近一次收到字节。
     heard: Instant,
     spoke: Instant,
@@ -491,6 +495,7 @@ impl Relay {
             answer,
             emitting: true,
             gathered: 0,
+            asked: 0,
             heard: now,
             spoke: now,
             linger: None,
@@ -527,7 +532,14 @@ impl Relay {
                 }
                 Poll::Ready(Some(Err(e))) => self.cut(format!("上游流中断：{e}")),
                 Poll::Ready(None) => self.finish(),
-                Poll::Pending if !self.answer.ready.is_empty() => self.emit(),
+                Poll::Pending if !self.answer.ready.is_empty() => {
+                    self.asked += 1;
+                    if self.asked < ASKS {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    self.emit();
+                }
                 Poll::Pending => {
                     if self.wait(cx).is_pending() {
                         return Poll::Pending;
@@ -541,11 +553,13 @@ impl Relay {
         // 保活也走这里，那时最近的动静是网关自己，不能往回拨。
         self.spoke = self.spoke.max(self.heard);
         self.emitting = true;
+        self.asked = 0;
     }
 
     fn take(&mut self, chunk: Bytes) {
         self.heard = Instant::now();
         self.gathered += chunk.len();
+        self.asked = 0;
         if let Err(reason) = self.answer.feed(chunk) {
             return self.cut(reason);
         }

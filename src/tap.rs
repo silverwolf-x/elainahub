@@ -306,18 +306,19 @@ fn messages(kind: &[u8], data: &[u8], hold: bool) -> Look {
     }
 }
 
-fn responses(kind: &[u8], data: &[u8], hold: bool) -> Look {
+/// `long` 表示 `data` 只是事件的结尾。长到要切的事件不会是空的。
+fn responses(kind: &[u8], data: &[u8], hold: bool, long: bool) -> Look {
     let done = Look { finished: true, ended: true, keep: Keep::Yes, ..QUIET };
     match kind {
         b"response.created" | b"response.metadata" | b"response.headers" | b"codex.response.metadata" => {
             Look { keep: Keep::Yes, ..QUIET }
         }
         b"response.in_progress" | b"response.queued" | b"codex.rate_limits" | b"keepalive" => QUIET,
-        b"response.completed" => Look { content: hold && output_filled(data), ..done },
+        b"response.completed" => Look { content: hold && (long || output_filled(data)), ..done },
         b"response.incomplete" => done,
         b"response.failed" => Look { failed: true, keep: Keep::Yes, ..QUIET },
         b"error" => Look { failed: true, ..QUIET },
-        _ if !hold => content_if(true),
+        _ if !hold || long => content_if(true),
         b"response.output_item.added" | b"response.output_item.done" => {
             let item = member(data, "item").unwrap_or(data);
             let quiet = matches!(text_of(item, "type"), b"message" | b"reasoning");
@@ -403,14 +404,16 @@ impl Watch {
             return;
         }
         let (hold, first) = (!self.content, self.kept.is_empty());
+        // 太长的事件，类型写在切下来的开头里。
+        let front = if event.cut.is_empty() { event.data } else { event.cut };
         let look = match self.protocol {
-            Protocol::Messages => messages(type_of(event.name, event.data), event.data, hold),
+            Protocol::Messages => messages(type_of(event.name, front), event.data, hold),
             Protocol::Responses => {
-                let kind = type_of(event.name, event.data);
+                let kind = type_of(event.name, front);
                 if kind.ends_with(b".metadata") || kind == b"response.headers" {
                     self.headers = stream_headers(event.data);
                 }
-                responses(kind, event.data, hold)
+                responses(kind, event.data, hold, !event.cut.is_empty())
             }
             Protocol::Chat => chat(event.data, hold, first),
             Protocol::Gemini => gemini(event.data, hold, first),

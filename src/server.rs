@@ -20,6 +20,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use memchr::memmem;
+use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -121,8 +122,17 @@ pub(crate) fn error_reply(protocol: Protocol, status: StatusCode, message: &str)
     json_reply(status, &value)
 }
 
+/// 有没有 `.` 或 `..` 这样的一段，写成 `%2e` 也算。上游会顺着它走出渠道的前缀。
+fn climbs(path: &str) -> bool {
+    let plain: Vec<u8> = percent_decode_str(path).collect();
+    plain.split(|b| matches!(b, b'/' | b'\\')).any(|part| matches!(part, b"." | b".."))
+}
+
 /// 返回协议和拼在上游前缀后面的路径。
 fn protocol_of(path: &str) -> Option<(Protocol, &str)> {
+    if climbs(path) {
+        return None;
+    }
     if let Some(rest) = path.strip_prefix("/v1beta") {
         let target = rest.strip_prefix("/models/")?;
         return target.contains(':').then_some((Protocol::Gemini, rest));

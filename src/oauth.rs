@@ -95,12 +95,16 @@ pub(crate) fn endpoints() -> &'static Endpoints {
     })
 }
 
-/// 是不是官方服务的主机，协议和端口也要对得上。
+/// 是不是官方服务的主机，协议和端口也要对得上。换新连接重放时端口写成 `0443`，所以按数字比。
 pub(crate) fn is_official(uri: &Uri) -> bool {
-    let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else { return false };
-    let origin = format!("{scheme}://{authority}/");
+    fn origin(uri: &Uri) -> Option<(&str, &str, u16)> {
+        let scheme = uri.scheme_str()?;
+        Some((scheme, uri.host()?, uri.port_u16().unwrap_or(if scheme == "http" { 80 } else { 443 })))
+    }
+    let Some(asked) = origin(uri) else { return false };
     let Endpoints { codex, claude, .. } = endpoints();
-    [codex, claude].into_iter().flat_map(|v| [&*v.token, &*v.usage, &*v.api]).any(|url| url.starts_with(&origin))
+    let known = [codex, claude].into_iter().flat_map(|v| [&*v.token, &*v.usage, &*v.api]);
+    known.filter_map(|url| url.parse::<Uri>().ok()).any(|known| origin(&known) == Some(asked))
 }
 
 /// 登录账号固定走的官方地址。这种账号接不了这个协议时是 `None`。

@@ -235,6 +235,10 @@ impl Route {
         self.seats == 0
     }
 
+    fn mixed(&self) -> bool {
+        self.tiers.iter().flatten().flat_map(|lane| &lane.seats).any(|seat| seat.protocol != self.from)
+    }
+
     /// 首选账号有没有意义：最高层里不止一个账号，而且有渠道开着粘性。
     pub fn sticky(&self) -> bool {
         // 优先级更高的渠道没有这个模型时，前面几层是空的。
@@ -520,6 +524,8 @@ struct Table {
     rest: Route,
     /// 支持该协议的全部渠道，给不带模型的子路径用。
     any: Route,
+    /// 有候选要转成别的协议。
+    mixed: bool,
 }
 
 pub struct Routes {
@@ -719,11 +725,14 @@ impl Routes {
                 }
             }
             patterns.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
+            let rest =
+                Draft::new(pool, from, false).by_priority(&sources, "", |s| s.models.is_empty().then_some(("", false)));
+            let mixed = models.values().chain(patterns.iter().map(|(_, route)| route)).chain([&rest]).any(Route::mixed);
             Table {
                 models,
                 patterns,
-                rest: Draft::new(pool, from, false)
-                    .by_priority(&sources, "", |s| s.models.is_empty().then_some(("", false))),
+                rest,
+                mixed,
                 any: Draft::new(pool, from, true).by_priority(&sources, "", |_| Some(("", true))),
             }
         };
@@ -738,6 +747,11 @@ impl Routes {
         let pattern = || table.patterns.iter().find(|(start, _)| model.starts_with(start.as_str())).map(|(_, r)| r);
         let route = table.models.get(model).or_else(pattern).unwrap_or(&table.rest);
         Some(route).filter(|route| !route.is_empty())
+    }
+
+    /// 这个协议的请求有没有可能被转换。
+    pub fn mixed(&self, protocol: Protocol) -> bool {
+        self.tables[protocol as usize].mixed
     }
 
     /// 不带模型名的请求用。

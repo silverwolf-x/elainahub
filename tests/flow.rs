@@ -294,7 +294,10 @@ fn failover_stream_usage_and_restart() {
         });
         std::thread::sleep(Duration::from_millis(200));
         admin.set(&gateway, &secret, &json!("replaced"));
-        assert_eq!(sent.join().expect("request").0, 400);
+        let (status, body) = sent.join().expect("request");
+        assert_eq!(status, 400);
+        // 上游回显的密钥，转义过的也不能到客户端手里。
+        assert!(!String::from_utf8_lossy(&body).contains("marble"));
     });
     // 客户端拿到跳转就会带着网关密钥去别的主机，所以只能收到网关自己的错误。
     api.admin(&gateway, "POST", "/api/upstreams", moved_channel(&mock));

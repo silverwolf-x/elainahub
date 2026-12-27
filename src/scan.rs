@@ -84,7 +84,8 @@ enum Slot {
 impl Slot {
     fn child(self, key: &[u8]) -> Slot {
         match (self, key) {
-            (Slot::Root, b"model") => Slot::Model,
+            // 有的上游认字段名不分大小写。
+            (Slot::Root, key) if key.eq_ignore_ascii_case(b"model") => Slot::Model,
             (Slot::Root, b"stream") => Slot::Stream,
             (Slot::Root, b"reasoning_effort") => Slot::Effort,
             (Slot::Root, b"service_tier") => Slot::Tier,

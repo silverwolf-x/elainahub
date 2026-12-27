@@ -544,7 +544,8 @@ async fn resolve(client: &HttpClient, protocol: Protocol, probed: &Probed, model
                 let reason = format!("试发请求成功（{model}）");
                 return done(Availability::Yes, prefix, reason, Some(reply));
             }
-            Ok(reply) if (200..500).contains(&reply.status) => {
+            // 密钥、余额和限流的问题说明不了支不支持这个协议。
+            Ok(reply) if (200..500).contains(&reply.status) && !matches!(reply.status, 401..=403 | 408 | 429) => {
                 refused.get_or_insert((prefix, reply.describe(key)));
             }
             Ok(reply) => {
