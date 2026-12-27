@@ -3,7 +3,6 @@
 //! `request` 是 O(1)：查两次哈希表，锁里只比几个整数。`record` 是 O(这个客户端在途的请求数)，另有一次按主键的查询。
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use elaina_plugin::{
     Host, Live, Out, Plugin, RecordView, RequestView, TaskView, Value, hook, operation, plugin, protocol, task,
@@ -71,24 +70,29 @@ struct Client {
     running: Vec<u64>,
 }
 
-/// 现在是哪一天、到什么时候为止。按电脑的时区算。
-struct Period {
-    /// 例如 20261227。
-    day: i64,
-    day_end: i64,
-    month_end: i64,
-    /// 重置那天的日期。
-    day_reset: String,
-    month_reset: String,
-}
-
 #[derive(Default)]
 struct Books {
-    /// 没有就是还没从表里读出累计。
-    period: Option<Period>,
+    /// 累计算到哪一天，例如 20261227，按电脑的时区。0 是还没从表里读出来。
+    day: i64,
     clients: HashMap<String, Client>,
     /// 花费查不到，已经告诉过用户。
     cost_lost: bool,
+}
+
+impl Books {
+    /// 过了零点就清零。
+    fn roll(&mut self, today: i64) {
+        if self.day == today {
+            return;
+        }
+        for client in self.clients.values_mut() {
+            client.day = Used::default();
+            if self.day / 100 != today / 100 {
+                client.month = Used::default();
+            }
+        }
+        self.day = today;
+    }
 }
 
 struct Budget {
@@ -97,19 +101,50 @@ struct Budget {
     books: Mutex<Books>,
 }
 
-fn now_ms() -> i64 {
-    // 时钟早于 1970 年时当作 0，效果是按上次读到的那一天继续计。
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+struct Now {
+    time_ms: i64,
+    /// 例如 20261227。
+    day: i64,
+    /// 本地时间比 UTC 早多少分钟。
+    shift: i64,
+}
+
+/// 系统自带的 SQLite 没有编入时区换算，向 Windows 要。
+fn now() -> Now {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimeAsFileTime(utc: *mut [u32; 2]);
+        fn FileTimeToLocalFileTime(utc: *const [u32; 2], local: *mut [u32; 2]) -> i32;
+        fn FileTimeToSystemTime(time: *const [u32; 2], parts: *mut [u16; 8]) -> i32;
+    }
+    /// 100 纳秒一格，一毫秒有多少格。
+    const MS: i64 = 10_000;
+    /// 1601 年到 1970 年。
+    const EPOCH_MS: i64 = 11_644_473_600_000;
+    let ticks = |time: [u32; 2]| i64::from(time[1]) << 32 | i64::from(time[0]);
+    let (mut utc, mut local, mut parts) = ([0; 2], [0; 2], [0; 8]);
+    // SAFETY: FILETIME 是两个 u32，低位在前；SYSTEMTIME 是八个 u16。指针都指向上面的数组。
+    unsafe {
+        GetSystemTimeAsFileTime(&mut utc);
+        if FileTimeToLocalFileTime(&utc, &mut local) == 0 {
+            local = utc;
+        }
+        FileTimeToSystemTime(&local, &mut parts);
+    }
+    let [year, month, _, day, ..] = parts.map(i64::from);
+    Now {
+        time_ms: ticks(utc) / MS - EPOCH_MS,
+        day: year * 10_000 + month * 100 + day,
+        shift: (ticks(local) - ticks(utc)) / (60_000 * MS),
+    }
 }
 
 /// 到了哪个上限。没到就是 `None`。
-fn over(limits: &Limits, client: &Client, period: &Period, now: i64) -> Option<String> {
+fn over(limits: &Limits, client: &Client) -> Option<String> {
     let running = client.running.len() as i64;
-    let day = ("今天", limits.day, client.day, period.day_end, &period.day_reset);
-    let month = ("本月", limits.month, client.month, period.month_end, &period.month_reset);
-    [day, month].into_iter().find_map(|(name, limit, used, end, reset)| {
-        // 过了零点，新一期还没有记过账。
-        let used = if now < end { used } else { Used::default() };
+    let day = ("今天", limits.day, client.day, "明天");
+    let month = ("本月", limits.month, client.month, "下月 1 日");
+    [day, month].into_iter().find_map(|(name, limit, used, reset)| {
         let amount = match limit {
             Limit { count: Some(max), .. } if used.count + running >= max => format!("{max} 次"),
             Limit { nano: Some(max), .. } if used.nano >= max => format!("{} 美元", max as f64 / NANO),
@@ -133,29 +168,10 @@ impl Budget {
         self.books.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn period(&self) -> Result<Period, String> {
-        const SQL: &str = "SELECT CAST(strftime('%Y%m%d', 'now', 'localtime') AS INTEGER), \
-             CAST(strftime('%s', 'now', 'localtime', 'start of day', '+1 day', 'utc') AS INTEGER) * 1000, \
-             CAST(strftime('%s', 'now', 'localtime', 'start of month', '+1 month', 'utc') AS INTEGER) * 1000, \
-             date('now', 'localtime', '+1 day'), date('now', 'localtime', 'start of month', '+1 month')";
-        let mut found = None;
-        self.host.select(SQL, &[], |row| {
-            if let [Value::Int(day), Value::Int(day_end), Value::Int(month_end), day_reset, month_reset] = row {
-                found = Some(Period {
-                    day: *day,
-                    day_end: *day_end,
-                    month_end: *month_end,
-                    day_reset: day_reset.text().unwrap_or_default().to_owned(),
-                    month_reset: month_reset.text().unwrap_or_default().to_owned(),
-                });
-            }
-        })?;
-        found.ok_or_else(|| "算不出今天的日期".into())
-    }
-
     fn saved(&self, today: i64) -> Result<HashMap<String, Client>, String> {
         const SQL: &str = "SELECT client, day, n, cost_nano, unpriced FROM ft_key_budget WHERE day / 100 = ?1 / 100";
         let mut clients: HashMap<String, Client> = HashMap::new();
+        let mut whole = true;
         self.host.select(SQL, &[today.into()], |row| {
             if let [Value::Text(client), Value::Int(day), Value::Int(count), Value::Int(nano), Value::Int(unpriced)] =
                 row
@@ -166,42 +182,31 @@ impl Budget {
                 if *day == today {
                     client.day = used;
                 }
+            } else {
+                whole = false;
             }
         })?;
-        Ok(clients)
+        whole.then_some(clients).ok_or_else(|| "表里有读不懂的行".into())
     }
 
-    /// 启动后第一次从表里读累计，之后只在过了零点时清零。查询时不拿锁，不挡转发。
-    fn turn(&self) -> Result<(), String> {
-        let started = match &self.books().period {
-            Some(period) if now_ms() < period.day_end => return Ok(()),
-            period => period.is_some(),
-        };
-        let new = self.period()?;
-        let saved = if started { HashMap::new() } else { self.saved(new.day)? };
-        let mut books = self.books();
-        let Books { period, clients, .. } = &mut *books;
-        match period {
-            None => *clients = saved,
-            Some(old) if old.day != new.day => {
-                let same_month = old.day / 100 == new.day / 100;
-                for client in clients.values_mut() {
-                    client.day = Used::default();
-                    if !same_month {
-                        client.month = Used::default();
-                    }
-                }
-            }
-            // 另一个线程刚读过，它的数已经在往上加。
-            Some(_) => return Ok(()),
+    /// 启动后从表里读一次累计。查询时不拿锁，不挡转发。
+    fn load(&self, today: i64) -> Result<(), String> {
+        if self.books().day != 0 {
+            return Ok(());
         }
-        *period = Some(new);
+        let clients = self.saved(today)?;
+        let mut books = self.books();
+        // 另一个线程可能刚读过，它的数已经在往上加。
+        if books.day == 0 {
+            books.clients = clients;
+            books.day = today;
+        }
         Ok(())
     }
 
-    /// 这个请求花了多少。没有价格时没有值。
+    /// 这个请求花了多少。没有价格时没有值。编号的高位就是时间，带上它才用得到主键。
     fn cost(&self, id: u64, out: &Out) -> Option<i64> {
-        const SQL: &str = "SELECT sum(cost_nano) FROM ft_cost WHERE request_id = ?1";
+        const SQL: &str = "SELECT sum(cost_nano) FROM ft_cost WHERE time_ms = (?1 >> 10) AND request_id = ?1";
         let mut cost = None;
         let result = self.host.select(SQL, &[id.into()], |row| cost = row.first().and_then(Value::int));
         let lost = result.is_err();
@@ -238,18 +243,17 @@ impl Plugin for Budget {
             return Ok(());
         }
         let mut books = self.books();
-        let Books { period, clients, .. } = &mut *books;
-        let why = match period {
-            Some(period) => {
-                let client = clients.entry(name.clone()).or_default();
-                let why = over(limits, client, period, now_ms());
-                if why.is_none() {
-                    client.running.push(view.id);
-                }
-                why
-            }
+        let why = if books.day == 0 {
             // 放行就可能越过上限。这次拒绝的记录会让 `record` 马上去读。
-            None => Some("刚启动，还没读出已经用了多少，请马上重试".into()),
+            Some("刚启动，还没读出已经用了多少，请马上重试".into())
+        } else {
+            books.roll(now().day);
+            let client = books.clients.entry(name.clone()).or_default();
+            let why = over(limits, client);
+            if why.is_none() {
+                client.running.push(view.id);
+            }
+            why
         };
         drop(books);
         if let Some(why) = why {
@@ -259,7 +263,7 @@ impl Plugin for Budget {
     }
 
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
-        if let Err(why) = self.turn() {
+        if let Err(why) = self.load(now().day) {
             // 不算插件出错：停用它，上限就没有了。读出来之前有上限的客户端都会被拒绝。
             out.error(&format!("读不出已经用了多少：{why}"));
             return Ok(());
@@ -280,8 +284,10 @@ impl Plugin for Budget {
         };
 
         let mut books = self.books();
-        let Books { period: Some(period), clients, .. } = &mut *books else { return Ok(()) };
-        let client = clients.entry(name.to_owned()).or_default();
+        // 拿到锁再看时间，不然过零点时可能退回前一天。
+        let now = now();
+        books.roll(now.day);
+        let client = books.clients.entry(name.to_owned()).or_default();
         if lost > 0 {
             // 不知道是哪几个，去掉最早的。
             client.running.drain(..client.running.len().min(lost as usize));
@@ -293,18 +299,26 @@ impl Plugin for Budget {
         }
         client.day.add(more);
         client.month.add(more);
-        let (day, used) = (period.day, client.day);
+        let used = client.day;
         drop(books);
         out.row(
             "",
-            &[now_ms().into(), name.into(), day.into(), used.count.into(), used.nano.into(), used.unpriced.into()],
+            &[
+                now.time_ms.into(),
+                now.shift.into(),
+                name.into(),
+                now.day.into(),
+                used.count.into(),
+                used.nano.into(),
+                used.unpriced.into(),
+            ],
         );
         Ok(())
     }
 
     fn task(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
         if view.kind == task::TICK
-            && let Err(why) = self.turn()
+            && let Err(why) = self.load(now().day)
         {
             out.error(&format!("读不出已经用了多少：{why}"));
         }
