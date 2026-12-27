@@ -26,7 +26,7 @@ p{margin:0}
 #nav a{padding:7px 10px;border-radius:8px;color:var(--dim);text-decoration:none}
 #nav a:hover{background:var(--hover)}
 #nav a[aria-current]{background:var(--head);color:var(--text);font-weight:600}
-#nav .foot{margin-top:auto;padding:0 10px;color:var(--dim);font-size:12px;display:grid;gap:4px;justify-items:start}
+#nav .foot{justify-content:start;margin-top:auto;padding:0 10px;color:var(--dim);font-size:12px;display:grid;gap:4px;justify-items:start}
 #main{flex:1;min-width:0;overflow:auto;padding:16px;outline:0;display:flex;flex-direction:column;gap:12px}
 #notices{display:grid;gap:8px}
 #notices:empty{display:none}
@@ -115,8 +115,8 @@ td{padding:8px;vertical-align:middle;border-top:1px solid var(--line);font-size:
 .meter.full i{background:var(--bad)}
 .kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;align-items:baseline}
 .kv>:nth-child(odd){color:var(--dim)}
-.fields{display:grid;grid-template-columns:minmax(110px,auto) minmax(0,1fr);gap:10px 14px;align-items:center}
-.fields>label,.fields>.label{color:var(--dim);max-width:260px;overflow-wrap:anywhere}
+.fields{display:grid;grid-template-columns:minmax(110px,auto) minmax(0,1fr);gap:10px 14px;align-items:start}
+.fields>label,.fields>.label{padding-top:6px;color:var(--dim);max-width:260px;overflow-wrap:anywhere}
 .fields input:not([type=checkbox]),.fields select{width:100%;max-width:340px}
 .fields input[type=number]{max-width:130px}
 .fields .wide{grid-column:1/3}
@@ -127,13 +127,13 @@ td{padding:8px;vertical-align:middle;border-top:1px solid var(--line);font-size:
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px;min-width:0}
 .card b{display:block;font-size:21px;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(max(300px,40%),1fr));gap:12px}
+.axis{display:grid;grid-template-columns:repeat(4,1fr);font-size:11px;color:var(--dim)}
 svg.chart{width:100%;height:auto;display:block;touch-action:pan-y}
 svg.chart rect.bar-v{fill:var(--accent)}
 svg.chart rect.hit{fill:transparent}
 svg.chart rect.hit.on{fill:var(--text);fill-opacity:.07}
 svg.chart line{stroke:var(--line)}
-svg.chart text{fill:var(--dim);font-size:11px}
 pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0;overflow:auto;font:12.5px/1.5 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px}
 details>summary{cursor:pointer;color:var(--dim)}
 details[open]>summary{margin-bottom:8px}
@@ -180,7 +180,7 @@ input,select,textarea{font-size:16px}
 .back{display:inline-block}
 .fields{grid-template-columns:minmax(0,1fr);gap:4px}
 .fields>:nth-child(even){margin-bottom:8px}
-.fields>label,.fields>.label{max-width:none}
+.fields>label,.fields>.label{max-width:none;padding:0}
 .fields .wide{grid-column:1}
 .accounts,.accounts tbody,.accounts tr,.accounts td{display:block;width:auto!important}
 .accounts thead{display:none}

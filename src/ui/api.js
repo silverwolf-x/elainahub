@@ -97,7 +97,7 @@ function get(path, every) {
     entry = { at: 0 };
     cache.set(path, entry);
     load(path);
-  } else if (every && !entry.busy && Date.now() - entry.at > every) load(path);
+  } else if (entry.round < round - 1 || (every && Date.now() - entry.at > every)) load(path);
   entry.round = round;
   return entry;
 }

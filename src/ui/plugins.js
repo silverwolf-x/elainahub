@@ -76,6 +76,7 @@ function comparePage() {
   const extra = views('compare').map(found => ({ ...found, entry: get('plugins/' + encodeURIComponent(found.plugin.id) + '/view/' + found.index + '?hours=' + hours, 60000) }));
   return h('div.stack', spans('compare', hours),
     h('p.dim', t('各渠道处理的请求不同，差异不等于优劣。')),
+    h('div.row', pluginActions('compare', {})),
     state.dropped > 0 && h('p.dim', t('有 {0} 条明细没来得及写，这里没有算它们。', num(state.dropped))),
     extra.filter(({ entry }) => entry.error).map(({ plugin, entry }) => h('div.note.error', { key: plugin.id }, h('div', t('{0} 的数据读取失败：{1}', pluginName(plugin.id), entry.error)))),
     show('compare?window=' + hours, ({ items }) => items.length ? h('div.box.scroll', compareTable(items, extra.filter(({ entry }) => entry.data?.rows))) : nothing(t('这段时间没有请求'), t('换个时间范围，或先用一会儿。')), { every: 60000 }));

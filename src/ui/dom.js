@@ -1,5 +1,5 @@
 const SVG = 'http://www.w3.org/2000/svg';
-const DRAWN = new Set(['svg', 'rect', 'line', 'text', 'path', 'g', 'title-svg']);
+const DRAWN = new Set(['svg', 'rect', 'line']);
 
 function kids(list, out = []) {
   for (const kid of list) {

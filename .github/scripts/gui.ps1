@@ -682,6 +682,7 @@ try {
   const channel = state.channels.find(one => one.name === markup);
   await configure({ [at('upstream', channel.id, 'account', channel.accounts[0].id, 'label')]: markup });
   await api('POST', 'clients', { id: markup.slice(0, 60) });
+  await refresh();
   await configure({ [at('model', markup)]: { tier: [{ targets: [{ upstream: channel.id, model: markup }] }] } });
   await gui.idle();
 })()

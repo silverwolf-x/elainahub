@@ -106,7 +106,7 @@ function grid(columns, rows, more) {
 
 const picked = {};
 function chart(id, title, points, format) {
-  const width = 480, height = 132, left = 4, foot = 18, top = 16;
+  const width = 480, height = 118, left = 4, foot = 4, top = 16;
   const most = Math.max(...points.map(point => point.value || 0), 0);
   const step = (width - left * 2) / points.length;
   const chosen = picked[id];
@@ -131,8 +131,8 @@ function chart(id, title, points, format) {
     points.map((p, i) => [
       p.value > 0 && h('rect.bar-v', { x: (left + i * step + 1).toFixed(1), width: (step - 2).toFixed(1), y: y(p.value).toFixed(1), height: (height - foot - y(p.value)).toFixed(1), rx: 2 }),
       h('rect.hit', { class: chosen === i ? 'on' : '', x: (left + i * step).toFixed(1), width: step.toFixed(1), y: 0, height: height - foot, onpointerenter: pick(i), onclick: pick(i) }),
-      i % 6 === 0 && h('text', { x: (left + i * step + 1).toFixed(1), y: height - 4 }, p.label),
     ])),
+    h('div.axis', { 'aria-hidden': 'true' }, points.filter((_, i) => i % 6 === 0).map(p => h('span', p.label))),
     h('details', h('summary', t('看数字')), h('div.scroll', h('table', h('thead', h('tr', h('th', t('时间')), h('th.r', title))), h('tbody', points.map(p => h('tr', h('td', p.label), h('td.r', p.value === null ? '—' : format(p.value)))))))));
 }
 
