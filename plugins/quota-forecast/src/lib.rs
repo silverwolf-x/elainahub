@@ -1,6 +1,7 @@
 //! 从响应头里读额度，按最近的速率估计什么时候用完。只在写线程上跑。
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use elaina_plugin::{Headers, Host, Out, Plugin, RecordView, hook, plugin};
 
@@ -66,13 +67,15 @@ struct Ring {
 
 impl Ring {
     /// 返回这个点有没有用上。均摊 O(1)。
-    fn add(&mut self, at: i64, used: f64, reset_ms: i64) -> bool {
+    fn add(&mut self, at: i64, used: f64, reset_ms: i64, now: i64) -> bool {
         if let Some(&(last, before)) = self.points.back() {
-            if at < last {
+            // 钟走快过又拨回来，以前的点就落在将来，不能再用。并行的请求只会比上一个点早，不会比现在晚。
+            let ahead = last > now + MINUTE_MS;
+            if at < last && !ahead {
                 return false;
             }
             let moved = (reset_ms - self.reset_ms).abs() > SAME_RESET_MS;
-            if moved || used < before - WOBBLE {
+            if ahead || moved || used < before - WOBBLE {
                 self.points.clear();
             } else if used < before {
                 return false;
@@ -128,6 +131,7 @@ impl Plugin for Forecast {
 
     /// 时间 O(尝试数)，头的个数固定。没有额度头的响应什么都不写。
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let mut started = view.time_ms;
         for t in view.tries.items() {
             let took = if t.ttft_ms == u32::MAX { t.duration_ms } else { t.ttft_ms };
@@ -140,7 +144,7 @@ impl Plugin for Forecast {
             for Report { quota, used, reset_ms } in found {
                 let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
                 let ring = rings.entry((t.account, quota.clone())).or_default();
-                if !ring.add(at, used, reset_ms) {
+                if !ring.add(at, used, reset_ms, now) {
                     continue;
                 }
                 let (empty, points, span) = (ring.empty_ms().unwrap_or(0), ring.points.len() as u64, ring.span());

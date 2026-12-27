@@ -3,13 +3,11 @@
 //! 主程序只在提交前失败时交出正文，已脱敏，已截到 1 MiB。这里算哈希、压缩、写表，都在写线程上，
 //! 成功的请求没有开销。相同的正文按整体哈希只存一份，重试风暴不会把库撑大。
 //! 过期由主程序按 `time_ms` 清理。要提前删的行改写成时间为 0 的空行，内容当场没有，行随下次清理消失。
-mod codec;
-
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use elaina_plugin::{Host, Live, Out, Plugin, RecordView, TaskView, Value, hook, outcome, plugin, task};
+use elaina_plugin::{Host, Live, Out, Plugin, RecordView, TaskView, Value, hook, outcome, plugin, task, xpress};
 use serde_json::{Value as Json, json};
 
 const TRUNCATED: i64 = 1;
@@ -59,7 +57,7 @@ fn unpack(data: &Value<'_>, raw_len: i64) -> Result<String, String> {
         Value::Text(text) => Ok(text.text().unwrap_or_default().to_owned()),
         Value::Blob(packed) => {
             let room = usize::try_from(raw_len).unwrap_or(0);
-            let raw = codec::unpack(packed.bytes().unwrap_or_default(), room).map_err(|e| format!("解压失败：{e}"))?;
+            let raw = xpress::unpack(packed.bytes().unwrap_or_default(), room).map_err(|e| format!("解压失败：{e}"))?;
             Ok(String::from_utf8_lossy(&raw).into_owned())
         }
         _ => Err("已删除".into()),
@@ -83,7 +81,7 @@ impl Bodies {
         }
         // 主程序截断时在末尾加省略号。
         let mut state = if text.ends_with('…') { TRUNCATED } else { 0 };
-        let packed = if text.len() < SMALL { Ok(None) } else { codec::pack(text.as_bytes()) };
+        let packed = if text.len() < SMALL { Ok(None) } else { xpress::pack(text.as_bytes()) };
         let packed = packed.unwrap_or_else(|e| {
             self.host.note(2, &format!("压缩正文失败，存了原文：{e}"));
             state |= UNPACKED;

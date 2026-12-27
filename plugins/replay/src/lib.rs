@@ -1,11 +1,9 @@
 //! 把失败的请求发给另一个渠道一次。先准备、看清楚发给谁，再确认发出。
-mod codec;
-
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use elaina_plugin::{
-    Host, Live, Out, Plugin, RecordView, TaskView, Value, hook, operation, outcome, plugin, protocol, task,
+    Host, Live, Out, Plugin, RecordView, TaskView, Value, hook, operation, outcome, plugin, protocol, task, xpress,
 };
 use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
@@ -104,7 +102,7 @@ impl Replay {
                 _ if state & 1 != 0 => Err("正文太长，存的时候截断过，不能重放".into()),
                 Some(Value::Text(text)) => text.text().map(str::to_owned).ok_or_else(|| "正文不是文字".into()),
                 Some(Value::Blob(packed)) => {
-                    codec::unpack(packed.bytes().unwrap_or_default(), usize::try_from(len).unwrap_or(0))
+                    xpress::unpack(packed.bytes().unwrap_or_default(), usize::try_from(len).unwrap_or(0))
                         .map_err(|e| format!("正文解压失败：{e}"))
                         .and_then(|raw| String::from_utf8(raw).map_err(|_| "正文不是文字".into()))
                 }
@@ -238,7 +236,7 @@ impl Replay {
         out.row("", &row);
         let errand = json!({
             "channel": plan.channel, "account": plan.account, "model": "", "path": plan.path, "headers": plan.headers,
-            "body": plan.body,
+            "body": plan.body, "replay_of": request,
         });
         out.send(&now.to_string(), &errand.to_string());
         Ok(

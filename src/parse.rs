@@ -12,7 +12,7 @@ use crate::plugins::Plugins;
 pub use crate::redact::HeaderList;
 use crate::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
 use crate::secrets::Secrets;
-use crate::types::{AttemptFacts, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState};
+use crate::types::{AttemptFacts, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState};
 
 const MAX_ERROR: usize = 300;
 /// 模型名、档位这类短字段的上限。
@@ -50,6 +50,7 @@ pub struct ParsedTry {
 
 pub struct Parsed {
     pub id: u64,
+    pub origin: Option<Origin>,
     pub time_ms: i64,
     pub client: Arc<str>,
     pub protocol: Protocol,
@@ -513,6 +514,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
     let last = tries.last();
     Parsed {
         id: r.req.id,
+        origin: r.origin,
         time_ms: r.time_ms,
         client: r.req.client,
         protocol: r.req.protocol,

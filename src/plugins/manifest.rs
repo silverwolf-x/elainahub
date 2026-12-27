@@ -139,6 +139,9 @@ pub struct Manifest {
     pub needs: Vec<String>,
     #[serde(default)]
     pub tick: bool,
+    /// `record` 也看插件代发的请求。
+    #[serde(default)]
+    pub plugin_requests: bool,
     #[serde(default)]
     converts: Vec<String>,
     #[serde(default)]

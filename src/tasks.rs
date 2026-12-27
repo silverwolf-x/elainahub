@@ -56,9 +56,9 @@ fn troubles(app: &App) -> Banners {
             format!("External plugins are paused ({paused}). Resume them on the plugins page."),
         );
     }
-    let folder = plugins.events().into_iter().rfind(|e| e.plugin.is_empty() && e.kind != "info");
-    if let Some(event) = folder {
-        add("plugins".into(), event.text.clone(), format!("Plugin folder problem: {}", event.text));
+    let folder = plugins.folder_trouble();
+    if !folder.is_empty() {
+        add("plugins".into(), folder.clone(), format!("Plugin folder problem: {folder}"));
     }
     for plugin in plugins.views().into_iter().filter(|p| p.enabled && (paused.is_empty() || p.stopped != paused)) {
         let id = plugin.id;
