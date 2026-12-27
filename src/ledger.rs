@@ -16,7 +16,7 @@ use crate::scan::Scan;
 use crate::store::next_id;
 use crate::types::{Origin, Protocol, RequestRecord, RequestState, Transport, Try};
 use crate::upload::SendBody;
-use crate::upstream::{HttpClient, explain};
+use crate::upstream::{HttpClient, dead_proxy, explain};
 use crate::{App, now_ms};
 
 /// 失败时留给日志的错误正文。
@@ -119,6 +119,8 @@ pub(crate) struct Got {
     first_ms: Option<u32>,
     /// 连都没连上。
     pub(crate) unreachable: bool,
+    /// 没连上是因为这个代理。
+    pub(crate) proxy: Option<String>,
     pub(crate) error: Option<String>,
 }
 
@@ -134,7 +136,10 @@ pub(crate) async fn send(
     let mut got = Got::default();
     let mut all = BytesMut::new();
     let exchange = async {
-        let response = client.request(request).await.map_err(|e| (e.is_connect(), explain(&e)))?;
+        let response = client.request(request).await.map_err(|e| {
+            got.proxy = dead_proxy(&e);
+            (e.is_connect(), explain(&e))
+        })?;
         got.head_ms = millis(start);
         let (parts, mut incoming) = response.into_parts();
         got.status = parts.status.as_u16();

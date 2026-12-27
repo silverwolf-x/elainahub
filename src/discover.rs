@@ -1,4 +1,5 @@
 //! 渠道预设，和按地址加密钥认出上游的协议、模型。不在请求路径上。
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use crate::ledger::{self, Payer};
 use crate::now_ms;
 use crate::parse::usage_of;
 use crate::relay::Log;
-use crate::types::{Availability, Discovery, Endpoint, Protocol, Quota, Usage, UsageState};
+use crate::types::{Availability, Discovery, Endpoint, Fault, Protocol, Quota, Usage, UsageState};
 use crate::upstream::HttpClient;
 
 mod embedded {
@@ -138,7 +139,7 @@ pub fn classify(status: u16, content_type: &str, body: &[u8]) -> Verdict {
 pub(crate) struct Reply {
     pub(crate) status: u16,
     content_type: String,
-    body: Bytes,
+    pub(crate) body: Bytes,
     truncated: bool,
     latency_ms: u32,
 }
@@ -146,6 +147,12 @@ pub(crate) struct Reply {
 impl Reply {
     pub(crate) fn ok(&self) -> bool {
         (200..300).contains(&self.status) && !is_html(&self.content_type, &self.body)
+    }
+
+    /// 只说回了什么，不带上游的原话。
+    fn brief(&self) -> String {
+        let page = if is_html(&self.content_type, &self.body) { " 的网页" } else { "" };
+        format!("HTTP {}{page}", self.status)
     }
 
     pub(crate) fn json(&self) -> Option<Value> {
@@ -177,13 +184,15 @@ impl Reply {
 
 pub(crate) struct Failure {
     connect: bool,
+    /// 没连上是因为这个代理。
+    proxy: Option<String>,
     pub(crate) message: String,
 }
 
 type Sent = Result<Reply, Failure>;
 
 fn bad_url() -> Failure {
-    Failure { connect: false, message: "地址里有不能用的字符".to_owned() }
+    Failure { connect: false, proxy: None, message: "地址里有不能用的字符".to_owned() }
 }
 
 /// 花钱的要带 `log`。
@@ -204,7 +213,7 @@ pub(crate) async fn exchange(
     *request.headers_mut() = headers;
     let got = ledger::send(client, request, limit, BODY_CAP, log).await;
     if let Some(message) = got.error {
-        return Err(Failure { connect: got.unreachable, message });
+        return Err(Failure { connect: got.unreachable, proxy: got.proxy, message });
     }
     let content_type = got.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     Ok(Reply { status: got.status, content_type, body: got.body, truncated: !got.whole, latency_ms: got.head_ms })
@@ -277,15 +286,49 @@ fn parse_models(value: &Value) -> Option<Vec<String>> {
     )
 }
 
+/// 没检测成的原因。
+pub(crate) struct Broken {
+    pub(crate) cause: Fault,
+    pub(crate) why: String,
+    /// 超时、连不上、上游出错这类，过一会儿可能就好。地址或密钥不对就不是。
+    pub(crate) again: bool,
+}
+
+impl Broken {
+    /// 过一会儿再试。
+    pub(crate) fn later(cause: Fault, why: String) -> Broken {
+        Broken { cause, why, again: true }
+    }
+
+    /// 再试也一样，要等人改。
+    pub(crate) fn fixed(cause: Fault, why: impl Into<String>) -> Broken {
+        Broken { cause, why: why.into(), again: false }
+    }
+
+    fn unreachable(proxy: Option<String>, why: &str) -> Broken {
+        Broken::later(proxy.map_or(Fault::Unreachable, Fault::Proxy), format!("无法连接上游：{why}"))
+    }
+}
+
+impl From<Broken> for String {
+    fn from(broken: Broken) -> String {
+        broken.why
+    }
+}
+
 struct ModelList {
     models: Vec<String>,
     versioned: bool,
     problem: Option<String>,
+    /// 列表没拿到，但只是暂时的：超时、限流或上游出错。
+    flaky: Option<String>,
+    /// 几个地址各回了什么。
+    said: BTreeSet<String>,
     rejected: bool,
     responded: bool,
 }
 
-async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<ModelList, String> {
+async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<ModelList, Broken> {
     let shared = auth_headers(Protocol::Messages, key);
     // Google rejects an API key sent as a Bearer token, so its path gets its own header only.
     let google = auth_headers(Protocol::Gemini, key);
@@ -303,22 +346,31 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         models: Vec::new(),
         versioned: ends_with_version(base),
         problem: None,
+        flaky: None,
+        said: BTreeSet::new(),
         rejected: false,
         responded: false,
     };
     let mut unreachable = None;
+    let mut forbidden = false;
     for (sent, versioned) in [(v1, false), (bare, true), (v1beta, false)] {
+        let flaky;
         let problem = match sent {
             Ok(reply) => {
                 out.responded = true;
                 out.rejected |= reply.status == 401;
+                forbidden |= reply.status == 403;
+                flaky = matches!(reply.status, 408 | 429 | 500 | 502..=599);
                 let parsed = if reply.ok() { reply.json().as_ref().and_then(parse_models) } else { None };
                 if let Some(models) = parsed {
                     out.models = models;
                     out.versioned = versioned;
                     out.problem = None;
+                    out.flaky = None;
+                    out.said.clear();
                     return Ok(out);
                 }
+                out.said.insert(reply.brief());
                 if reply.truncated {
                     "响应超过 4 MiB".to_owned()
                 } else if reply.ok() {
@@ -329,17 +381,25 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
             }
             Err(failure) => {
                 if failure.connect {
-                    unreachable.get_or_insert_with(|| failure.message.clone());
+                    unreachable.get_or_insert_with(|| (failure.proxy, failure.message.clone()));
                 }
+                flaky = true;
                 failure.message
             }
         };
+        if flaky && out.flaky.is_none() {
+            out.flaky = Some(problem.clone());
+        }
         if out.problem.is_none() {
             out.problem = Some(problem);
         }
     }
+    // 密钥不对或没有权限，再试也一样。
+    if forbidden || out.rejected {
+        out.flaky = None;
+    }
     match unreachable {
-        Some(message) if !out.responded => Err(format!("无法连接上游：{message}")),
+        Some((proxy, message)) if !out.responded => Err(Broken::unreachable(proxy, &message)),
         _ => Ok(out),
     }
 }
@@ -409,6 +469,8 @@ struct Candidate {
     prefix: String,
     verdict: Verdict,
     note: String,
+    /// 回了什么。没有回应时是空串。
+    said: String,
 }
 
 struct Probed {
@@ -438,11 +500,11 @@ async fn probe(
                         Verdict::BadKey => "该端点拒绝了密钥".to_owned(),
                         Verdict::No | Verdict::Unsure => reply.describe(key),
                     };
-                    (Candidate { prefix, verdict, note }, true)
+                    (Candidate { prefix, verdict, note, said: reply.brief() }, true)
                 }
                 Err(failure) => {
                     let note = failure.message;
-                    (Candidate { prefix, verdict: Verdict::Unsure, note }, false)
+                    (Candidate { prefix, verdict: Verdict::Unsure, note, said: String::new() }, false)
                 }
             }
         }
@@ -676,6 +738,19 @@ pub(crate) async fn check_key(
     channel: &Channel,
     payer: &Payer<'_>,
     apply: Apply<'_>,
+) -> (Result<String, String>, Option<(String, String, Reply)>) {
+    let mut answered = None;
+    let result = probe_key(client, channel, payer, apply, &mut answered).await;
+    (result, answered)
+}
+
+/// `answered` 是能说明这把密钥状态的那次回答：接口前缀、模型、回答。
+async fn probe_key(
+    client: &HttpClient,
+    channel: &Channel,
+    payer: &Payer<'_>,
+    apply: Apply<'_>,
+    answered: &mut Option<(String, String, Reply)>,
 ) -> Result<String, String> {
     let own = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No && !e.prefix.is_empty());
     let own = own.map(|e| (e.protocol, e.prefix.trim_end_matches('/')));
@@ -698,23 +773,30 @@ pub(crate) async fn check_key(
     // 有些上游不带密钥也给模型列表，所以再不带密钥问一次，两次不一样才算数。
     let (with, without) = tokio::join!(list(true), list(false));
     let with = with.map_err(|failure| failure.message)?;
-    if with.status == 401 {
-        return Err(format!("密钥被拒绝：{}", with.describe("")));
-    }
-    if with.ok() && without.is_ok_and(|reply| matches!(reply.status, 401 | 403)) {
-        return Ok("密钥可用。只读了模型列表，没有计费".into());
-    }
     let models = &channel.discovery.models;
     let aliased = || channel.aliases.values().find(|to| !to.is_empty()).map(String::as_str);
     let price = |model: &str| payer.price(model);
-    let model = pick_model(protocol, models, &price).or_else(aliased).ok_or("这个渠道没有模型可以试，请先检测")?;
+    let picked = pick_model(protocol, models, &price).or_else(aliased);
+    // 模型列表回 401 时还有模型可试，就试发一次：和真实请求同一个接口，有的上游只是不让读列表。
+    if with.status == 401 && picked.is_none() {
+        let why = format!("密钥被拒绝：{}", with.describe(""));
+        *answered = Some((prefix.to_owned(), String::new(), with));
+        return Err(why);
+    }
+    if with.ok() && without.is_ok_and(|reply| matches!(reply.status, 401 | 403)) {
+        *answered = Some((prefix.to_owned(), String::new(), with));
+        return Ok("密钥可用。只读了模型列表，没有计费".into());
+    }
+    let model = picked.ok_or("这个渠道没有模型可以试，请先检测")?;
     let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), apply).await;
     let reply = asked.sent.map_err(|f| f.message)?;
-    if reply.ok() {
+    let result = if reply.ok() {
         Ok(format!("密钥可用。试发一次 {model} 成功，用时 {} 毫秒", reply.latency_ms))
     } else {
         Err(format!("试发 {model} 失败：{}", reply.describe("")))
-    }
+    };
+    *answered = Some((prefix.to_owned(), model.to_owned(), reply));
+    result
 }
 
 pub(crate) async fn discover(
@@ -722,14 +804,15 @@ pub(crate) async fn discover(
     client: &HttpClient,
     base_url: &str,
     key: &str,
-) -> Result<Discovery, String> {
-    let (base, host) = normalize(base_url)?;
+    early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
+) -> Result<Discovery, Broken> {
+    let (base, host) = normalize(base_url).map_err(|why| Broken::fixed(Fault::Address, why))?;
     let key = key.trim();
     if key.is_empty() {
-        return Err("密钥不能为空".to_owned());
+        return Err(Broken::fixed(Fault::Key, "密钥不能为空"));
     }
     if HeaderValue::from_str(key).is_err() {
-        return Err("密钥含有非法字符".to_owned());
+        return Err(Broken::fixed(Fault::Key, "密钥含有非法字符"));
     }
 
     let list = list_models(client, &base, key).await?;
@@ -737,17 +820,15 @@ pub(crate) async fn discover(
     let price = |model: &str| payer.price(model);
     let [chat, responses, messages, gemini] = Protocol::ALL.map(|p| pick_model(p, models, &price));
     let versioned = list.versioned;
-    let (p_chat, p_responses, p_messages, p_gemini, quota) = tokio::join!(
+    let (p_chat, p_responses, p_messages, p_gemini) = tokio::join!(
         probe(client, Protocol::Chat, &base, versioned, chat, key),
         probe(client, Protocol::Responses, &base, versioned, responses, key),
         probe(client, Protocol::Messages, &base, versioned, messages, key),
         probe(client, Protocol::Gemini, &base, versioned, gemini, key),
-        balance_quota(client, &base, key),
     );
     let probes = [&p_chat, &p_responses, &p_messages, &p_gemini];
     if !list.responded && !probes.iter().any(|p| p.responded) {
-        let cause = list.problem.unwrap_or_default();
-        return Err(format!("无法连接上游：{cause}"));
+        return Err(Broken::unreachable(None, &list.problem.unwrap_or_default()));
     }
 
     let (r_chat, r_responses, r_messages, r_gemini) = tokio::join!(
@@ -760,9 +841,43 @@ pub(crate) async fn discover(
 
     // One endpoint refusing the key is not proof the key is wrong: gateways differ in which header they read.
     let key_refused = list.rejected || probes.iter().any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
-    if key_refused && !resolved.iter().any(|r| r.endpoint.status == Availability::Yes) {
-        return Err("密钥无效：上游返回 401".to_owned());
+    let confirmed = resolved.iter().any(|r| r.endpoint.status == Availability::Yes);
+    if key_refused && !confirmed {
+        return Err(Broken::fixed(Fault::Key, "密钥无效：上游返回 401"));
     }
+    // 没有模型就没有试发过，再试不花钱。
+    let flaky = || list.flaky.as_ref().map(|why| Broken::later(Fault::List, format!("读不到模型列表：{why}")));
+    // 有端点没模型的渠道什么模型都接。接口一个都没确认时不能先交出去，否则会抢走别的渠道的请求。
+    if !confirmed && let Some(broken) = flaky() {
+        return Err(broken);
+    }
+
+    if models.is_empty() && resolved.iter().all(|r| r.endpoint.status == Availability::No) {
+        let join = |said: BTreeSet<String>| said.into_iter().collect::<Vec<_>>().join("、");
+        let listed = if list.said.is_empty() { "是空的".to_owned() } else { format!("回了 {}", join(list.said)) };
+        let probed = join(probes.iter().flat_map(|p| p.candidates.iter().map(|c| c.said.clone())).collect());
+        let why =
+            format!("这个地址没有能用的接口，模型列表{listed}，各接口回了 {probed}。请检查路径，例如要不要带 /v1");
+        return Err(Broken::later(Fault::Address, why));
+    }
+
+    // 端点和模型已经够接请求了，先交出去；余额、延迟和隐藏提示词随后补上。
+    if let Some(early) = early {
+        early(Discovery {
+            base_url: base.clone(),
+            vendor: vendor(&host, models).to_owned(),
+            endpoints: resolved.iter().map(|r| r.endpoint.clone()).collect(),
+            models: models.clone(),
+            quota: Vec::new(),
+            hidden_tokens: None,
+            latency_ms: None,
+            checked_at_ms: now_ms(),
+        });
+    }
+    if let Some(broken) = flaky() {
+        return Err(broken);
+    }
+    let quota = balance_quota(client, &base, key).await;
 
     let mut hidden_tokens = None;
     let mut latency_ms = None;

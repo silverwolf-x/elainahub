@@ -91,17 +91,35 @@ function endpoints(channel) {
   }));
 }
 
-const health = recent => recent?.length > 0 && h('span.health', { role: 'img', 'aria-label': t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length), title: t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length) },
+const health = recent => (recent?.length > 1 || recent?.[0] === false) && h('span.health', { role: 'img', 'aria-label': t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length), title: t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length) },
   recent.map(ok => h('i', { class: ok ? 'ok' : 'bad' })));
+
+// 状态是「可用」时还要看最近的结果（旧的在前）：最后 3 次（至少 2 次）全失败标红，
+// 至少 3 次结果且失败占一半及以上标黄。结果更少时不下结论。用的就是网关记的那份，不另存一套。
+function recently(recent = []) {
+  const last = recent.slice(-3);
+  if (last.length > 1 && !last.includes(true)) return ['bad', t('最近都失败')];
+  if (recent.length > 2 && recent.filter(ok => !ok).length * 2 >= recent.length) return ['warn', t('经常失败')];
+}
 
 function condition(account) {
   const status = account.status || {};
+  // 渠道还没测出接口，或检测说这把密钥不对时，密钥账号不能写「可用」。
+  const channel = account.kind === 'api_key' && status.state === 'ready' && state.channels.find(channel => channel.accounts.some(one => one.id === account.id));
+  if (channel?.check?.cause === 'key' && channel.check.account === account.id) return ['bad', t('密钥无效')];
+  // 和托盘面板同一条规则（balance.low）。只提醒，不停用：余额读数可能是旧的。最近都失败更要紧，先说它。
+  if (status.state === 'ready' && account.balance?.low && recently(account.recent)?.[0] !== 'bad') return ['warn', account.balance.left <= 0 ? t('余额用完') : t('余额不足')];
+  // 和横幅、详情读同一个 check。
+  if (channel?.check && !channel.discovery.endpoints.length && !account.recent?.length) {
+    const { state: step } = channel.check;
+    return step === 'failed' ? ['bad', t('检测没成功')] : ['', step === 'running' ? t('正在检测…') : t('排队等检测…')];
+  }
   switch (status.state) {
-    case 'ready': return account.limited?.length ? ['warn', t('部分受限')] : ['ok', t('可用')];
+    case 'ready': return recently(account.recent) || (account.limited?.length ? ['warn', t('部分受限')] : ['ok', t('可用')]);
     case 'disabled': return ['', t('已停用')];
     case 'full': return ['warn', t('并发已满')];
     case 'refreshing': return ['warn', t('正在刷新登录')];
-    case 'cooling': return ['bad', t('冷却中，{0}恢复', until(status.until_ms)), status.reason || meaning(status.rule)];
+    case 'cooling': return ['bad', t('冷却中，{0}恢复', until(status.until_ms)), said({ zh: status.reason, en: meaning(status.rule) }) || meaning(status.rule)];
     case 'needs_login': return ['bad', t('需要重新登录'), said({ zh: status.reason, en: status.reason_en })];
     case 'restricted': return ['bad', t('受限制'), said({ zh: status.reason, en: status.reason_en })];
     default: return ['', status.state || t('未知')];
@@ -203,7 +221,14 @@ function pluginView({ plugin, view, index }, subject, hours) {
 }
 const viewBody = data => data.error ? h('div.note.error', h('div', data.error.message_zh ? said({ zh: data.error.message_zh, en: data.error.message_en }) : String(data.error)))
   : data.needs ? h('p.dim', t('要先启用插件：{0}', data.needs.map(pluginName).join(t('、'))))
-    : grid(data.columns, data.rows, data.more);
+    : grid(...liveRows(data), data.more);
+// 带 account_id 列的插件表不列已经删掉的账号，这一列本身不画。
+function liveRows({ columns, rows }) {
+  const at = columns.findIndex(column => column.key === 'account_id');
+  if (at < 0) return [columns, rows];
+  const without = list => list.filter((_, i) => i !== at);
+  return [without(columns), rows.filter(row => accountOf(row[at])).map(without)];
+}
 // 渠道和账号的插件表放在插件自己的页面上，这里只留一行链接。
 function pluginLinks(slot, subject, leave) {
   const plugins = [...new Set(views(slot).map(one => one.plugin))];
@@ -275,7 +300,8 @@ function pluginAction(plugin, one, context = {}) {
     const dialog = openDialog({ title: () => label, big: true, body: () => h('div.stack', result(answer), h('div.foot', h('button', { onclick: () => closeDialog(dialog) }, t('关闭')))) });
   } }, busy(key) ? t('{0}…', label) : label);
 }
-const pluginActions = (slot, context) => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped)
+// codex-guard 的账号按钮不在这里画：账号卡片上已经有，只给 Codex 账号，避开时才有「放回」。
+const pluginActions = (slot, context) => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped && !(slot === 'account' && plugin.id === 'codex-guard'))
   .flatMap(plugin => (plugin.manifest.action || []).filter(one => one.slot === slot).map(one => pluginAction(plugin, one, context)));
 
 function arranger(move) {

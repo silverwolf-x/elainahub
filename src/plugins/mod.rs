@@ -774,11 +774,13 @@ impl Plugins {
         Some(Converter(plugin.clone()))
     }
 
-    /// 装了但没启用、能转换这个协议的插件。会看一遍插件目录，只在请求已经失败时用。
+    /// 装了但没启用、能转换这个协议的插件，返回插件页上显示的名字。会看一遍插件目录，只在请求已经失败时用。
     pub fn idle_converter(&self, from: Protocol) -> Option<String> {
         let mut known = self.known().into_iter();
         let idle = |id: &str| self.running(id).is_err();
-        known.find(|m| m.pairs.iter().any(|(f, t)| *f == from && t != f) && idle(&m.id)).map(|m| m.id.clone())
+        known
+            .find(|m| m.pairs.iter().any(|(f, t)| *f == from && t != f) && idle(&m.id))
+            .map(|m| m.name["zh"].as_str().map_or_else(|| m.id.clone(), str::to_owned))
     }
 
     /// 在写线程上、一批请求共用的事务里调用。

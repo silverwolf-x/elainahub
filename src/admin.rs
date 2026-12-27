@@ -73,7 +73,13 @@ impl Failure {
 
 impl From<EditError> for Failure {
     fn from(e: EditError) -> Failure {
-        let zh = e.to_string();
+        let mut zh = e.to_string();
+        // 调接口的人看不到配置文件，行号对他没用，只留字段的说明。
+        if matches!(e, EditError::Invalid(_))
+            && let Some((_, rest)) = zh.strip_prefix("第 ").and_then(|s| s.split_once(" 行："))
+        {
+            zh = rest.to_owned();
+        }
         match e {
             EditError::Conflict => Failure::new(
                 StatusCode::CONFLICT,
@@ -269,7 +275,8 @@ fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
             let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
             unmask(&draft.now, &parts, &mut value)?;
             draft.set_path(&path, &value)
-        })
+        })?;
+        draft.follow_address()
     })?;
     app.warm();
     let now = app.config();

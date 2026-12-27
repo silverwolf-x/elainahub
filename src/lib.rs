@@ -32,11 +32,12 @@ mod update;
 pub mod upload;
 pub mod upstream;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,18 +47,18 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, Uri};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
-use tokio::task::block_in_place;
+use tokio::task::{JoinSet, block_in_place};
 
 use crate::accounts::Pool;
 use crate::config::{Channel, ClientConfig, Config, ConfigFile, Draft, EditError, Prepared};
-use crate::notice::{Live, Notices};
+use crate::notice::{Finder, Live, Notices, Trouble};
 use crate::oauth::Logins;
 use crate::plugins::Plugins;
 use crate::route::Routes;
 use crate::secrets::Secrets;
 use crate::store::Store;
-use crate::types::{AccountKind, Secret};
-use crate::upstream::{HttpClient, Upstreams};
+use crate::types::{AccountKind, Fault, Secret};
+use crate::upstream::{HttpClient, Upstreams, dead_proxy, explain};
 
 /// Unix 毫秒。
 pub fn now_ms() -> i64 {
@@ -75,7 +76,8 @@ pub(crate) fn chain(error: &dyn std::error::Error) -> String {
         text.push_str(&format!("：{inner}"));
         source = inner.source();
     }
-    text
+    // 底层的英文看不懂，换成人话。
+    text.replace("client error (Connect)", "连接建立失败，请检查网络和代理")
 }
 
 /// 一把可用的客户端密钥。
@@ -143,6 +145,10 @@ pub(crate) struct App {
     pub(crate) live: Live,
     /// 配置变了，看看有没有渠道还没探测过。
     changed: Notify,
+    /// 还没检测完的渠道。
+    checks: Mutex<BTreeMap<u32, types::Check>>,
+    /// 预热过几轮。
+    warmed: AtomicU64,
     pub(crate) admin_token: String,
     /// 打开管理页用的一次性口令，和发出的时间。
     tickets: Mutex<Vec<(String, Instant)>>,
@@ -152,6 +158,10 @@ pub(crate) struct App {
 }
 
 impl App {
+    pub(crate) fn checks(&self) -> MutexGuard<'_, BTreeMap<u32, types::Check>> {
+        self.checks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn tickets(&self) -> MutexGuard<'_, Vec<(String, Instant)>> {
         let mut all = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|(_, made)| made.elapsed() < TICKET_LIFE);
@@ -281,48 +291,71 @@ impl App {
 
     /// 给选路表里的每个上游预建一条连接。走账号自己的代理，绕过它就泄漏了真实 IP。
     pub(crate) fn warm(self: &Arc<Self>) {
-        self.notices.retain(|code| !code.starts_with("warm."));
+        let round = self.warmed.fetch_add(1, Relaxed) + 1;
         let snapshot = self.snapshot();
-        let mut seen = BTreeSet::new();
+        let mut targets = BTreeMap::new();
         for (channel, account, prefix) in snapshot.routes.origins() {
             let Ok(uri) = prefix.parse::<Uri>() else { continue };
             let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else { continue };
             let origin = format!("{scheme}://{authority}/");
             let own = account.config();
             let proxy = proxy_for(&snapshot.config, channel, &own.proxy).to_owned();
-            if !seen.insert((origin.clone(), proxy, channel.allow_private, account.kind == AccountKind::ApiKey)) {
-                continue;
+            let key = (origin, proxy, channel.allow_private, account.kind == AccountKind::ApiKey);
+            let new = || (self.upstreams.for_account(channel, account), BTreeMap::new());
+            let (_, users) = targets.entry(key).or_insert_with(new);
+            // 还没检测出接口的渠道由检测的横幅说，不重复。
+            if !channel.discovery.endpoints.is_empty() {
+                users.insert(channel.id, channel.name.clone());
             }
-            let client = self.upstreams.for_account(channel, account);
-            let app = self.clone();
-            tokio::spawn(async move {
-                let code = format!("warm.{origin}");
+        }
+        let mut dials = JoinSet::new();
+        for ((origin, ..), (client, users)) in targets {
+            dials.spawn(async move {
                 let warmed = match client {
                     Ok(client) => connect(client, &origin).await,
-                    Err(why) => Err(why),
+                    Err(why) => Err((None, why)),
                 };
-                match warmed {
-                    Ok(()) => app.notices.clear(&code),
-                    Err(why) => app.notices.raise(
-                        "info",
-                        &code,
-                        format!("暂时连不上 {origin}（{why}）。有请求时会再试。"),
-                        format!("{origin} is not reachable right now ({why}). Requests will still try it."),
-                    ),
-                }
+                // 还没检测出接口的渠道没有记在 `users` 里，不重复说。
+                warmed.err().map(|(proxy, why)| (proxy, why, users))
             });
         }
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut troubles = BTreeMap::new();
+            while let Some(done) = dials.join_next().await {
+                // 出错退出的由 `report_panic` 报出来。
+                let Ok(Some((proxy, why, users))) = done else { continue };
+                for (id, name) in users {
+                    let cause = proxy.clone().map_or(Fault::Unreachable, Fault::Proxy);
+                    let why = format!("无法连接上游：{why}");
+                    troubles.insert(id, Trouble { name, level: "info", cause, why, usable: true, again: true });
+                }
+            }
+            // 后来又预热过一轮，这一轮的结果就过时了。
+            if app.warmed.load(Relaxed) == round {
+                app.notices.channels(Finder::Warm, troubles);
+            }
+        });
     }
 }
 
-async fn connect(client: HttpClient, origin: &str) -> Result<(), String> {
+/// 没连上时，说是哪个代理的问题（不是代理就空着）和原因。
+async fn connect(client: HttpClient, origin: &str) -> Result<(), (Option<String>, String)> {
     let request = Request::builder().method(Method::HEAD).uri(origin).body(Bytes::new().into());
-    let request = request.map_err(|e| e.to_string())?;
+    let request = request.map_err(|e| (None, e.to_string()))?;
     let exchange = async {
-        let response = client.request(request).await.map_err(|e| chain(&e))?;
-        response.into_body().collect().await.map(|_| ()).map_err(|e| chain(&e))
+        let response = client.request(request).await.map_err(|e| match dead_proxy(&e) {
+            Some(proxy) => (Some(proxy), explain(&e)),
+            None => (None, format!("{}（{}）", explain(&e), chain(&e))),
+        })?;
+        response
+            .into_body()
+            .collect()
+            .await
+            .map(|_| ())
+            .map_err(|e| (None, format!("{}（{}）", explain(&e), chain(&e))))
     };
-    tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| "10 秒超时".to_string())?
+    tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| (None, "10 秒超时".to_string()))?
 }
 
 /// 账号的代理优先，其次渠道，最后全局。
@@ -454,6 +487,8 @@ impl Gateway {
             notices,
             live: Live::default(),
             changed: Notify::new(),
+            checks: Mutex::default(),
+            warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             tickets: Mutex::default(),
             started: Instant::now(),

@@ -170,9 +170,14 @@ pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Bal
         let (rank, why) = match exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT, None)
             .await
         {
+            Err(failure) if failure.message.ends_with("秒没有收完响应") => {
+                (1, format!("余额接口 {} 秒没有回答", PROBE_TIMEOUT.as_secs()))
+            }
             Err(failure) => (1, format!("网络不通：{}", failure.message)),
             Ok(reply) if matches!(reply.status, 401 | 403) => (3, format!("密钥没有查余额的权限（{}）", reply.status)),
-            Ok(reply) if !reply.ok() => continue,
+            // 404 和网页是没有这个接口；别的错照实说。
+            Ok(reply) if matches!(reply.status, 404 | 405) || (reply.status < 400 && !reply.ok()) => continue,
+            Ok(reply) if !reply.ok() => (2, format!("余额接口 {} 回了 {}", kind.path, reply.describe(key))),
             Ok(reply) => match reply.json().as_ref().and_then(kind.read) {
                 Some(mut found) => {
                     if kind.id == "new-api" {
@@ -184,7 +189,7 @@ pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Bal
                     let low = low(&found);
                     return Balance { source: kind.id, checked_ms, low, ..found };
                 }
-                None => (2, format!("{} 的回答格式认不出", kind.path)),
+                None => (2, format!("余额接口的回答格式认不出（{}）", kind.path)),
             },
         };
         if rank > worst.0 {

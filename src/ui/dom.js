@@ -5,7 +5,7 @@ function kids(list, out = []) {
   for (const kid of list) {
     if (Array.isArray(kid)) kids(kid, out);
     else if (kid instanceof Node) out.push(kid);
-    else out.push(document.createTextNode(kid === undefined || kid === null || kid === false ? '' : String(kid)));
+    else out.push(document.createTextNode(kid === undefined || kid === null || kid === false ? '' : relayed(String(kid))));
   }
   return out;
 }
@@ -27,7 +27,7 @@ function h(tag, props, ...rest) {
       (node._on ||= {})[key] = value;
       node[key] = value;
     } else if (key === 'href' && !/^(https?:\/\/|#)/i.test(value)) continue;
-    else node.setAttribute(key, value === true ? '' : String(value));
+    else node.setAttribute(key, value === true ? '' : key === 'title' || key === 'aria-label' ? relayed(String(value)) : String(value));
   }
   node.append(...kids(rest));
   if (node._value !== undefined) node.value = node._value;
@@ -99,8 +99,11 @@ function draw() {
     clearTimeout(timer);
     cancelAnimationFrame(tick);
     drawing = false;
+    // 重画时挪动带焦点的节点，浏览器会把焦点丢到页面上。在这里还回去，所有列表都管到。
+    const held = document.activeElement;
     try {
       paint();
+      if (held?.isConnected && document.activeElement === document.body) held.focus({ preventScroll: true });
     } catch (error) {
       // 画整页时出错要写在页面上，不然页面停在旧内容，看起来像一直在读取。
       fault('paint', error);

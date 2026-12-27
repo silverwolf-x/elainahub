@@ -149,6 +149,36 @@ pub struct ChannelView {
     pub allow_private: bool,
     /// 隐藏提示词的检测记录，带结论文字和今日影响。
     pub hidden: Vec<serde_json::Value>,
+    /// 检测到哪一步了。空的是测完了，或不用检测。
+    pub check: Option<Check>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct Check {
+    /// waiting、running、failed。
+    pub state: &'static str,
+    /// 用哪个账号的密钥测的。
+    pub account: u32,
+    /// 上次没成的原因，和它的说明。
+    pub cause: Option<Fault>,
+    pub reason: String,
+    /// 什么时候自动再试（毫秒时间戳）。0 表示不会。
+    pub retry_ms: i64,
+}
+
+/// 渠道用不了是哪一类原因。同一类的渠道并成一条横幅，界面也按它判断，不认文字。
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fault {
+    Key,
+    Address,
+    /// 哪个代理，不含账号密码。
+    Proxy(String),
+    Unreachable,
+    /// 模型列表暂时读不到。
+    List,
+    /// 网关自己的问题：存不下、内部出错。
+    Internal,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
@@ -995,6 +1025,9 @@ pub struct HiddenCheck {
     /// 每次测成的时间和结果，新的在后。
     #[serde(default)]
     pub past: Vec<(i64, Option<u32>)>,
+    /// 最近一次测成用的请求编号，查这次花了多少。0 是没记。
+    #[serde(default)]
+    pub request: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]

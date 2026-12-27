@@ -80,6 +80,8 @@ input[type=search]{border-radius:12px;padding:8px 12px 8px 34px;background:var(-
 .wrap{overflow-wrap:anywhere}
 button.wrap{white-space:normal}
 .mono{font-family:Consolas,monospace;font-size:12.5px;overflow-wrap:anywhere}
+.secret{white-space:nowrap;overflow-x:auto;user-select:all}
+@media (max-width:640px){.secret{white-space:normal;overflow-wrap:anywhere;min-width:0}}
 .num{font-variant-numeric:tabular-nums}
 .badge{display:inline-block;border-radius:6px;padding:0 6px;font-size:12px;background:var(--warnbg);color:var(--warn);max-width:100%;overflow-wrap:anywhere}
 .badge.bad{background:none;border:1px solid var(--bad);color:var(--bad)}
@@ -123,6 +125,8 @@ button.wrap{white-space:normal}
 .dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:#d99a1c}
 .split{display:grid;grid-template-columns:264px minmax(0,1fr);gap:14px;align-items:start}
 .side{display:grid;gap:8px;min-width:0}
+/* 详情跟着视口走，列表滚到哪里都看得到；太长时自己滚。 */
+@media (min-width:801px){.split>.stack{position:sticky;top:0;max-height:calc(100dvh - 2 * var(--s4));overflow:auto;align-content:start}}
 .item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 6px;align-items:center;padding:8px 10px 8px 4px;background:var(--panel);border:1px solid var(--line);border-radius:12px;position:relative}
 .item:hover{background:var(--hover)}
 .item.on,.item.on:hover{border-color:var(--accent);background:var(--soft)}
@@ -308,10 +312,6 @@ a.plain{color:inherit;text-decoration:none}
 .row.hit:hover,tr.hit:hover,.data tbody tr:hover{background:var(--hover)}
 .hit a.plain::after{content:"";position:absolute;inset:0}
 .hit button,.hit span[title]{position:relative;z-index:1}
-/* 并列的渠道在左边用一个小括号连起来 */
-.item.tie-up::before,.item.tie-down::before{content:"";position:absolute;left:-6px;top:-4px;bottom:-4px;width:4px;border-left:2px solid var(--off)}
-.item.tie-down:not(.tie-up)::before{top:10px;border-top:2px solid var(--off)}
-.item.tie-up:not(.tie-down)::before{bottom:10px;border-bottom:2px solid var(--off)}
 .addbox{max-width:640px}
 .addbox textarea{min-height:0}
 @media (min-width:800px){.plug{grid-template-columns:minmax(12em,auto) minmax(0,1fr);align-items:baseline}.plug>.err,.plug>.sub~.sub{grid-column:2}}

@@ -154,8 +154,7 @@ pub struct Manifest {
     #[expect(dead_code, reason = "界面从清单 JSON 里读；列在这里是为了认出写错的值")]
     group: Group,
     #[serde(default)]
-    #[expect(dead_code, reason = "同上")]
-    name: Value,
+    pub name: Value,
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     about: Value,

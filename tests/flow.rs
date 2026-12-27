@@ -231,6 +231,16 @@ fn failover_stream_usage_and_restart() {
         json!({"preset": "openai", "login": "api_key", "key": "sk-preset-test", "base_url": "http://127.0.0.1:9/v1"});
     let made = api.admin(&gateway, "POST", "/api/upstreams", preset);
     api.admin(&gateway, "DELETE", &format!("/api/upstreams/{}", made["id"]), json!(null));
+    // 改渠道地址：旧地址上的手写接口跟着搬，别处的不动。漏搬的话请求和密钥会继续发给旧地址。
+    let mut hand = channel("http://127.0.0.1:9".into());
+    hand["name"] = json!("hand");
+    hand["endpoints"] = json!({"chat": "http://127.0.0.1:9/a/v1", "messages": "http://localhost:9/v1"});
+    let hand = api.admin(&gateway, "POST", "/api/upstreams", hand)["id"].clone();
+    api.set(&gateway, &format!("/upstream/{hand}/base_url"), &json!("http://127.0.0.1:10"));
+    let state = api.admin(&gateway, "GET", "/api/state", json!(null)).to_string();
+    assert!(state.contains("http://127.0.0.1:10/a/v1") && state.contains("http://localhost:9/v1"), "{state}");
+    assert!(!state.contains("http://127.0.0.1:9/a/v1"), "{state}");
+    api.admin(&gateway, "DELETE", &format!("/api/upstreams/{hand}"), json!(null));
     let first = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/bad/v1")));
     let second = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/good/v1")));
     for id in [&first["id"], &second["id"]] {

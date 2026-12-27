@@ -41,6 +41,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         preset: channel.preset.clone(),
         allow_private: channel.allow_private,
         hidden: hidden.collect(),
+        check: app.checks().get(&channel.id).cloned(),
         accounts,
     }
 }

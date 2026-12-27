@@ -99,7 +99,7 @@ SELECT state, nullif(checked_ms, 0) AS checked, nullif(next_ms, 0) AS next, sent
   (SELECT key FROM json_each(signals) ORDER BY json_extract(value, '$.time_ms') DESC LIMIT 1) AS signals
 FROM ft_codex_guard WHERE account = ?1"""
 columns = [
-    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "还没测", en = "Not checked" }, clear = { zh = "没有降智", en = "Guard: clear" }, suspect = { zh = "可疑", en = "Suspect" }, degraded = { zh = "降智了，已避开", en = "Guard: degraded, avoided" } } },
+    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "还没测", en = "Not checked" }, clear = { zh = "没有降智", en = "Guard: clear" }, suspect = { zh = "可疑", en = "Guard: suspect" }, degraded = { zh = "降智了，已避开", en = "Guard: degraded, avoided" } } },
     { key = "checked", kind = "time", label = { zh = "上次检测", en = "Last check" }, empty = { zh = "没有", en = "None" } },
     { key = "next", kind = "time", label = { zh = "下次检测", en = "Next check" }, empty = { zh = "没有安排", en = "Not scheduled" } },
     { key = "sent", kind = "number", label = { zh = "最近一天发的检测请求", en = "Check requests on the last day" } },
@@ -128,15 +128,16 @@ SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = g.channel) AS chann
   CASE WHEN checked_ms = 0 THEN NULL WHEN json_extract(last, '$.score') = 1 THEN 'hit'
     WHEN json_extract(last, '$.score') = 0 THEN 'pass' ELSE 'unsure' END AS result,
   nullif(next_ms, 0) AS next, CASE WHEN day = CAST(strftime('%s', 'now') AS INTEGER) / 86400 THEN sent ELSE 0 END AS sent,
-  (SELECT key FROM json_each(signals) ORDER BY json_extract(value, '$.time_ms') DESC LIMIT 1) AS signals
+  (SELECT key FROM json_each(signals) ORDER BY json_extract(value, '$.time_ms') DESC LIMIT 1) AS signals, g.account AS account_id
 FROM ft_codex_guard g ORDER BY state = 'degraded' DESC, time_ms DESC LIMIT 200"""
 columns = [
     { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
     { key = "name", kind = "text", label = { zh = "账号", en = "Account" } },
-    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "还没测", en = "Not checked" }, clear = { zh = "没有降智", en = "Guard: clear" }, suspect = { zh = "可疑", en = "Suspect" }, degraded = { zh = "降智了，已避开", en = "Guard: degraded, avoided" } } },
+    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "还没测", en = "Not checked" }, clear = { zh = "没有降智", en = "Guard: clear" }, suspect = { zh = "可疑", en = "Guard: suspect" }, degraded = { zh = "降智了，已避开", en = "Guard: degraded, avoided" } } },
     { key = "checked", kind = "time", label = { zh = "上次检测", en = "Last check" }, empty = { zh = "没有", en = "None" } },
     { key = "result", kind = "tag", label = { zh = "上次结果", en = "Last result" }, empty = { zh = "没有", en = "None" }, values = { hit = { zh = "有降智特征", en = "Downgrade signs" }, pass = { zh = "正常", en = "Normal" }, unsure = { zh = "说不准", en = "Inconclusive" } } },
     { key = "next", kind = "time", label = { zh = "下次检测", en = "Next check" }, empty = { zh = "没有安排", en = "Not scheduled" } },
     { key = "sent", kind = "number", label = { zh = "今天发的检测请求（上限见设置）", en = "Check requests today (limit in settings)" } },
     { key = "signals", kind = "tag", label = { zh = "最近的被动信号", en = "Latest passive signal" }, empty = { zh = "没有", en = "None" }, values = { model = { zh = "回报的模型不一致", en = "Reported model differs" }, top_p = { zh = "top_p 偏低", en = "Low top_p" }, safety = { zh = "安全缓冲关闭", en = "Safety buffering off" } } },
+    { key = "account_id", kind = "number", label = { zh = "账号编号", en = "Account id" } },
 ]

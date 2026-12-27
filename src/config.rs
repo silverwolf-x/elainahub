@@ -29,6 +29,9 @@ pub struct Found {
     #[serde(default)]
     pub from: String,
     pub discovery: Option<Discovery>,
+    /// 只有端点和模型，余额、延迟和隐藏提示词还没测。重启后靠它接着测完。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     #[serde(default)]
     pub hidden: Vec<HiddenCheck>,
 }

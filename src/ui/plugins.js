@@ -185,7 +185,7 @@ function pluginDetail(id, slot, subject) {
     specs.length > 0 && h('section.box.pad.stack', h('h2', t('设置')), plain.length > 0 && form('settings-' + plugin.id, plain),
       limits.length > 0 && h('details', h('summary', t('高级')), form('limits-' + plugin.id, limits))),
     pages.length > 0 && pluginOn(plugin) && [h('div.row', spans(key, hours)), pages.map(found => pluginView(found, undefined, hours))],
-    events.length > 0 && h('section.box.pad.tight', h('h2', t('消息')), eventLines('events-' + id, events)),
+    events.length > 0 && h('section.box.pad.tight', h('h2', t('消息')), h('p.sub', t('消息只留在内存里，重启后清空。')), eventLines('events-' + id, events)),
     actions.length > 0 && h('div.row', actions.map(one => pluginAction(plugin, one))),
     plugin.form !== 'builtin' && h('div', remover(t('卸载'), key, t('卸载「{0}」：删掉它的文件和设置。它记下的数据会留着。', name), async () => {
       await api('DELETE', 'plugins/' + encodeURIComponent(plugin.id));

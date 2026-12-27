@@ -20,7 +20,7 @@ function accountsSection(channel) {
 
 function expiry(account) {
   if (!subscription(account) || !account.token_expires_at_ms) return null;
-  return account.token_expires_at_ms > Date.now() ? t('令牌{0}到期', until(account.token_expires_at_ms)) : t('令牌已到期，下次请求时刷新');
+  return account.token_expires_at_ms > Date.now() ? t('令牌 {0}到期', until(account.token_expires_at_ms)) : t('令牌已到期，下次请求时刷新');
 }
 
 function balanceText(got) {
@@ -37,6 +37,12 @@ function balanceLine(account) {
     await api('POST', 'accounts/' + account.id + '/balance');
     await refresh();
   }, { kind: 'quiet' })), trouble(key)];
+}
+
+// 用量接口的失败原因网关只给中文，认得出的这一句换成当前语言。
+function usageReason(why) {
+  const [, got] = /^用量接口返回 (.*)$/.exec(why) || [];
+  return got ? t('用量接口返回 {0}', got) : why;
 }
 
 function guardLine(account, found) {
@@ -65,16 +71,17 @@ function accountRow(channel, account, guard) {
     h('div.row', h('span.dot', { class: dot }), h('button.plain.wrap.grow', { onclick: () => accountDialog(channel.id, account.id) }, labelOf(account.label)),
       account.kind !== 'client_login' && h('button', { disabled: busy(test) || (account.kind === 'api_key' && !model), onclick: () => tryModel(test, channel, '', account) }, busy(test) ? t('正在测…') : t('测试')),
       setter(account.enabled, t('启用 {0}', labelOf(account.label)), at('upstream', channel.id, 'account', account.id, 'enabled'))),
+    account.kind === 'api_key' && !model && h('span.sub', t('还没有模型，暂时测不了')),
     h('span.sub.wrap', [text, kindOf(account), account.plan, account.key_tail && '…' + account.key_tail, expiry(account)].filter(Boolean).join(' · ')),
     dot === 'bad' && why && h('span.sub.wrap', why),
     account.notice && h('span.err.sub.wrap', account.notice),
     (account.limited || []).map(limit => h('span.sub.wrap', { key: limit.what }, t('{0} 暂时不用，{1}恢复', limit.what, until(limit.until_ms)))),
     health(account.recent),
-    quota(account.windows),
+    account.enabled && quota(account.windows),
     account.note && h('span.sub.wrap', account.note),
     account.plan_expires_ms && h('span.sub', t('订阅到 {0}', moment(account.plan_expires_ms))),
-    account.reset_credits && h('span.sub', t('重置券 {0} 张', account.reset_credits.available)),
-    account.usage_error && h('span.err.sub.wrap', t('额度查询失败：{0}', account.usage_error)),
+    account.enabled && account.reset_credits && h('span.sub', t('重置券 {0} 张', account.reset_credits.available)),
+    account.usage_error && h('span.err.sub.wrap', t('额度查询失败：{0}', usageReason(account.usage_error))),
     account.kind === 'api_key' && balanceLine(account),
     account.kind === 'codex' && guardLine(account, guard),
     account.status.state === 'needs_login' && subscription(account) && h('div', h('button', { onclick: () => loginDialog(channel.id, account.kind) }, t('重新登录'))),
@@ -144,7 +151,7 @@ function accountDialog(channelId, id) {
       return h('div.stack',
         kv([[t('类型'), kindOf(account)], [t('邮箱'), account.email], [t('套餐'), account.plan], [t('状态'), [text, why].filter(Boolean).join(t('：'))], [t('令牌'), expiry(account)],
           [t('上次使用'), account.last_used_ms > 0 && moment(account.last_used_ms)], [t('最近的错误'), account.last_error], [t('提醒'), account.notice]]),
-        quota(account.windows), trouble(key),
+        account.enabled && quota(account.windows), trouble(key),
         h('div.row', 
           ['cooling', 'restricted', 'needs_login'].includes(account.status.state) || account.limited?.length ? act('reset', t('清掉冷却'), t('马上再试这个账号')) : null,
           subscription(account) && [act('usage', t('查额度'), t('问官方还剩多少，不耗额度')), act('refresh', t('刷新令牌')),
@@ -190,7 +197,7 @@ function accountDialog(channelId, id) {
   });
 }
 
-const reasons = list => list.map(([which, why]) => h('li', which + t('：') + why));
+const reasons = list => list.map(([which, why]) => h('li', which + t('：'), why));
 function report(done) {
   const dialog = openDialog({
     title: () => t('导入结果'),
@@ -205,7 +212,7 @@ async function settle(dialog, done) {
   await refresh();
   closeDialog(dialog);
   if (done.rejected.length || done.notes.length) report(done);
-  else toast(t('加了 {0} 个，更新了 {1} 个', done.added.length, done.updated.length));
+  else toast(done.updated.length ? t('加了 {0} 个，更新了 {1} 个', done.added.length, done.updated.length) : t('加了 {0} 个', done.added.length));
 }
 
 const ONCE = () => t('刷新令牌只能用一次。导入后由网关负责刷新，原来的 Codex 或 Claude Code 可能要重新登录。想两边都用，请选浏览器登录。');
@@ -268,7 +275,7 @@ function loginDialog(channelId, only, started, fresh) {
           run(key, async () => {
             now = { ...now, ...await api('POST', 'login/' + encodeURIComponent(now.ticket) + '/callback', { url: typed(key, 'url') || '' }) };
           });
-        } }, field(t('没有自动回来？把跳转后的网址粘到这里'), input(key, 'url', { required: true })), h('div.foot', h('button', { disabled: busy(key) }, t('提交网址'))))),
+        } }, field(t('把跳转后的网址粘到这里'), input(key, 'url', { required: true })), h('div.foot', h('button', { disabled: busy(key) }, t('提交网址'))))),
         h('p.dim', { role: 'status' }, t('正在等你登录…')))
         : h('div.row', buttons())),
   });

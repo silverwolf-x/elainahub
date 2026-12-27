@@ -7,9 +7,10 @@ use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, hidden, state};
 use crate::config::{Channel, Config, EditError, Found, private_url};
-use crate::discover::{self, discover, normalize};
+use crate::discover::{self, Broken, discover, normalize};
 use crate::ledger::Payer;
-use crate::types::{AccountKind, Discovery, ImportReport, Origin, Secret};
+use crate::types::{AccountKind, Discovery, Fault, ImportReport, Origin, Secret};
+use crate::upstream::mask_proxy;
 use crate::{App, mask, proxy_for};
 
 /// 探测用哪个账号的密钥：指定的，否则第一个启用的 API 密钥账号。
@@ -22,11 +23,19 @@ pub(crate) fn usable_key(app: &App, channel: &Channel, account: Option<u32>) -> 
     })
 }
 
-async fn probe(payer: &Payer<'_>, proxy: &str, private: bool, base_url: &str, key: &str) -> Result<Discovery, String> {
-    let client = payer.app.upstreams.client(proxy, private)?;
+async fn probe(
+    payer: &Payer<'_>,
+    proxy: &str,
+    private: bool,
+    base_url: &str,
+    key: &str,
+    early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
+) -> Result<Discovery, Broken> {
+    let client = payer.app.upstreams.client(proxy, private);
+    let client = client.map_err(|why| Broken::fixed(Fault::Proxy(mask_proxy(proxy)), why))?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
-    let hide = |text: String| mask::mask(text, std::iter::once(key));
-    discover(payer, &client, base_url, key).await.map_err(hide)
+    let hide = |broken: Broken| Broken { why: mask::mask(broken.why, std::iter::once(key)), ..broken };
+    discover(payer, &client, base_url, key, early).await.map_err(hide)
 }
 
 /// 按渠道自己的地址和代理探测，用这个账号的密钥。结果还没有保存。
@@ -34,12 +43,18 @@ pub(crate) async fn discover_channel(
     app: &Arc<App>,
     channel: &Channel,
     (account, key): (u32, &str),
-) -> Result<Found, String> {
+    early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
+) -> Result<Found, Broken> {
     let config = app.config();
     let payer = Payer::of(app, Origin::Probe, channel, account);
     let proxy = proxy_for(&config, channel, "");
-    let discovery = probe(&payer, proxy, channel.allow_private, &channel.base_url, key).await?;
-    Ok(Found { from: channel.base_url.clone(), discovery: Some(discovery), hidden: channel.hidden.clone() })
+    let discovery = probe(&payer, proxy, channel.allow_private, &channel.base_url, key, early).await?;
+    Ok(Found {
+        from: channel.base_url.clone(),
+        discovery: Some(discovery),
+        partial: false,
+        hidden: channel.hidden.clone(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -75,7 +90,8 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
         }
     };
     let (_, key) = found.filter(|(_, key)| !key.is_empty()).ok_or_else(|| Failure::bad("缺少密钥"))?;
-    let found = probe(&payer, proxy, private || ask.allow_private, &base_url, &key).await.map_err(Failure::upstream)?;
+    let found =
+        probe(&payer, proxy, private || ask.allow_private, &base_url, &key, None).await.map_err(Failure::upstream)?;
     Ok(json!(found))
 }
 
@@ -178,6 +194,11 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
         return Err(Failure::bad("编号由网关分配，账号用 keys 添加"));
     }
     if !base_url.is_empty() {
+        // 没写名字就用主机名，和页面一样。地址写错由后面的配置检查说明。
+        if let Ok((_, host)) = normalize(&base_url) {
+            let short = host.strip_prefix("api.").or_else(|| host.strip_prefix("www.")).unwrap_or(&host);
+            fields.entry("name").or_insert_with(|| short.into());
+        }
         fields.insert("base_url".into(), base_url.as_str().into());
         // 用户自己填的内网地址，等于已经允许。
         if private_url(&base_url) && !fields.contains_key("allow_private") {
@@ -191,7 +212,7 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
         draft.set(&["upstream", &id.to_string()], &Value::Object(fields))?;
         accounts::paste(app, draft, id, &keys, &mut report)?;
         if discovery.is_some() {
-            draft.cache.insert(id, Found { from: base_url, discovery, hidden: Vec::new() });
+            draft.cache.insert(id, Found { from: base_url, discovery, ..Found::default() });
         }
         Ok(id)
     })?;
@@ -237,11 +258,13 @@ pub(super) async fn rediscover(app: &Arc<App>, id: u32, again: Again) -> Outcome
     let (account, key) = usable_key(app, old, again.account).ok_or_else(no_key)?;
     let mut channel = old.clone();
     if !again.hidden_only && !channel.base_url.is_empty() {
-        let found = discover_channel(app, &channel, (account, &key)).await.map_err(Failure::upstream)?;
+        let found = discover_channel(app, &channel, (account, &key), None).await.map_err(Failure::upstream)?;
         app.update(None, |draft| {
             draft.cache.insert(id, found);
             Ok(())
         })?;
+        // 检测通了，之前查余额留下的错就过时了；丢掉后几秒内重新查。和自动检测一样。
+        app.pool.forget_balance(id, true);
         app.warm();
         let config = app.config();
         channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?.clone();
@@ -251,7 +274,7 @@ pub(super) async fn rediscover(app: &Arc<App>, id: u32, again: Again) -> Outcome
         let measured = measured.map_err(|why| app.secrets.mask(why));
         app.update(None, |draft| {
             let entry = draft.cache.entry(id).or_default();
-            if let (Ok(tokens), Some(discovery)) = (&measured, &mut entry.discovery) {
+            if let (Ok((tokens, _)), Some(discovery)) = (&measured, &mut entry.discovery) {
                 discovery.hidden_tokens = tokens.filter(|n| *n > hidden::THRESHOLD);
             }
             hidden::note(&mut entry.hidden, account, &model, measured);
