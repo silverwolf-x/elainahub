@@ -123,7 +123,7 @@ function settingsTab(channel) {
   const path = name => at('upstream', channel.id, name);
   const key = 'channel' + channel.id;
   const found = protocol => channel.discovery.endpoints.find(one => one.protocol === protocol);
-  const manual = protocol => found(protocol)?.reason === '写在 config.toml 里';
+  const manual = protocol => Boolean(found(protocol)?.manual);
   return h('div.stack',
     form(key, [
       { path: path('name'), type: 'text', label: t('名称'), value: channel.name },
@@ -182,7 +182,7 @@ function addChannel() {
     if (foundFor !== signature()) await detect();
     await create({ name: value('name') || hostOf(value('url')), base_url: found.base_url || value('url'), keys: value('keys'), proxy: value('proxy'), discovery: found });
   };
-  const presets = state.presets || [];
+  const presets = state.presets.filter(preset => preset.base_url && preset.id !== 'codex');
   const dialog = openDialog({
     title: () => t('添加渠道'),
     closed: () => drafts.delete(key),
@@ -195,7 +195,7 @@ function addChannel() {
         const preset = presets.find(one => one.id === event.target.value);
         type(key, 'preset', event.target.value);
         if (preset) {
-          type(key, 'url', preset.base_url || '');
+          type(key, 'url', preset.base_url);
           type(key, 'name', preset.name);
         }
       } }, h('option', { value: '' }, t('自己填地址')), presets.map(preset => h('option', { value: preset.id }, preset.name)))),

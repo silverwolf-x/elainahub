@@ -25,7 +25,7 @@ function pluginList({ items, paused }) {
       await refresh();
     }, t('已恢复')) }, t('恢复外部插件'))),
     trouble('resume'),
-    h('p.dim', t('外部插件是一个 DLL，放进数据目录的 plugins 文件夹，再回到这一页点启用。')),
+    h('p.dim.wrap', t('外部插件是一个 DLL，放进 {0}，再回到这一页点启用。', state.data_dir + '\\plugins')),
     items.length ? h('div.box.scroll', h('table.accounts.plugins', h('thead', h('tr', h('th', t('插件')), h('th', t('来源')), h('th.r', t('调用')), h('th.r', t('平均耗时')), h('th.r', t('出错')), h('th', t('开关')))),
       h('tbody', items.map(plugin => h('tr', { key: plugin.id },
         h('td', h('div.tight', h('a.wrap', { href: to('plugins', 'p', plugin.id) }, said(plugin.manifest.name) || plugin.id), h('span.sub.wrap', said(plugin.manifest.about)), plugin.stopped && plugin.enabled && h('span.err.wrap', plugin.stopped), plugin.warning && h('span.sub.wrap', plugin.warning))),
