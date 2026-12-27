@@ -125,7 +125,8 @@ jobs:
           path: target/release/elainahub.exe
           if-no-files-found: error
           retention-days: 7
-      - if: matrix.job == 'dll' && env.LTO != 'off'
+      # gui.yml 从这里取 sample.dll。
+      - if: matrix.job == 'dll'
         uses: actions/upload-artifact@v7
         with:
           name: elainahub-dll
@@ -186,35 +187,36 @@ jobs:
         with:
           name: elainahub-dll
           path: dist/plugins
-      - name: Plugin zip
+      - name: Collect the files
         shell: bash
         run: |
           set -euo pipefail
-          (cd dist/plugins && 7z a -tzip -mx=9 ../elainahub-plugins-x64.zip .)
-          stat -c '%n: %s 字节' dist/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo metadata --no-deps --format-version 1 > dist/metadata.json
           # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
-          cargo metadata --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' |
+          jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
             tr -d '\r' > dist/external.txt
           test -s dist/external.txt
           mkdir -p dist/app/data/plugins
           sed 's|.*|dist/plugins/&.dll|' dist/external.txt | xargs cp -t dist/app/data/plugins
-      - name: Portable zip
+          cp LICENSE README.md dist/app/
+          touch dist/app/portable.txt
+          stat -c '%n: %s 字节' dist/app/elainahub.exe dist/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
+      # 三个包互不依赖，同时压缩。
+      - name: Plugin zip, portable zip and installer
         shell: bash
         run: |
           set -euo pipefail
-          cp LICENSE README.md dist/app/
-          touch dist/app/portable.txt
-          (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .)
-          size=$(stat -c %s dist/app/elainahub.exe)
-          echo "elainahub.exe: $size 字节" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Installer
-        run: |
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if (-not $version) { throw "读不到版本号" }
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" installer\elainahub.iss 2>&1 | Tee-Object -Variable iscc
-          if ($LASTEXITCODE -ne 0) { throw "ISCC 退出码 $LASTEXITCODE" }
-          if ($iscc | Select-String -Pattern '^\s*Warning') { throw "Inno Setup 有警告" }
+          version=$(jq -er '.packages[] | select(.name == "elainahub") | .version' dist/metadata.json | tr -d '\r')
+          (cd dist/plugins && 7z a -tzip -mx=9 ../elainahub-plugins-x64.zip .) > dist/plugins.log 2>&1 & plugins=$!
+          (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .) > dist/portable.log 2>&1 & portable=$!
+          MSYS_NO_PATHCONV=1 '/c/Program Files (x86)/Inno Setup 6/ISCC.exe' "/DAppVersion=$version" 'installer\elainahub.iss' > dist/installer.log 2>&1 & installer=$!
+          failed=
+          wait $plugins || failed+=" 插件包"
+          wait $portable || failed+=" 便携包"
+          wait $installer || failed+=" 安装包"
+          cat dist/plugins.log dist/portable.log dist/installer.log
+          if [ -n "$failed" ]; then echo "::error::打包失败：$failed"; exit 1; fi
+          if grep -E '^\s*Warning' dist/installer.log; then echo "::error::Inno Setup 有警告"; exit 1; fi
       - uses: actions/upload-artifact@v7
         with:
           path: dist/elainahub-portable-x64.zip

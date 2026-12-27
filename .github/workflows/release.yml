@@ -9,7 +9,19 @@ permissions:
 
 jobs:
   build:
+    # prune 声明了要写缓存。这里不给，整个工作流都起不来，尽管发布时不跑它。
+    permissions:
+      contents: read
+      actions: write
     uses: ./.github/workflows/build.yml
+
+  # 测的就是要发布的那个 exe。和以前一样，不挡发布。
+  gui:
+    needs: build
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/gui.yml
 
   publish:
     needs: build
