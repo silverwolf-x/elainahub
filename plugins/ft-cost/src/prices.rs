@@ -28,6 +28,9 @@ pub struct Terms {
 
 /// 先看生效时间，再看长上下文，再看档位，最后看低谷时段。O(档数)，档数至多十几。
 fn pick(rows: &[Row], Terms { tier, context, time_ms }: Terms) -> Option<&Row> {
+    // OpenAI 把 `priority` 改名叫 `fast`，新模型的响应里写 `fast`，价表还叫 `priority`。
+    let renamed = tier == Tier::Fast && !rows.iter().any(|r| r.tier == Tier::Fast);
+    let tier = if renamed { Tier::Priority } else { tier };
     let minute = (time_ms.div_euclid(60_000) + EPOCH_MINUTE).rem_euclid(WEEK);
     let since = rows.iter().map(|r| r.from_ms).filter(|from| *from <= time_ms).max()?;
     rows.iter()
