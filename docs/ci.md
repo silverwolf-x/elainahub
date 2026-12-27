@@ -6,10 +6,25 @@
 
 | 工作流 | 触发 | 做什么 |
 |---|---|---|
-| `build.yml` | 推送 main、PR（都只在代码或构建文件变化时）、手动、被调用 | 检查、测试、打包 |
+| `build.yml` | 推送 s1 和 main、PR（都只在代码或构建文件变化时）、手动、被调用 | 检查、测试、打包 |
 | `release.yml` | 标签 `v*` | 调用 `build.yml`，再建 GitHub Release |
 
 同一分支的旧运行自动取消。只改文档的提交加 `[skip ci]`。用户下令之前不打标签。
+
+## 平时的 PR 跑什么，合并时跑什么
+
+发往 s1 的 PR 只跑快的一组。其余检查在进 s1 之后、进 main 之前跑。
+
+| 检查 | 发往 s1 的 PR | 推送 s1 和 main、发往 main 的 PR、手动、发布 |
+|---|---|---|
+| 格式、clippy、测试、不带插件的转发 | 跑 | 跑 |
+| 去掉全部插件 | 跑 | 跑 |
+| 逐个去掉插件 | 不跑 | 跑 |
+| 发布构建、插件 DLL、便携包、安装包、压测程序 | 不跑 | 跑 |
+
+主程序的源码里没有按插件写的条件编译，登记表由 `build.rs` 生成。所以去掉全部插件能编译，去掉其中一个几乎必然能编译。
+
+PR 里要拿安装包或压测程序，就手动触发一次：`gh workflow run build.yml --ref 分支名`。
 
 ## 四个并行 job
 
@@ -32,7 +47,7 @@ gh api repos/silverwolf-x/elainahub/actions/artifacts/ID/zip > 文件名
 1. 关掉 8.3 短文件名。`aws-lc-sys` 用短路径登记依赖文件，缓存恢复后短名会换序号，导致它和 rustls 全部重编。
 2. runner 预装的 stable 超过 84 天（约两个版本）才 `rustup update`；标签构建总是更新。
 3. `cargo generate-lockfile`，让缓存键跟着依赖版本走。
-4. `rust-cache`：只有 main 和 PR 保存。手动触发的分支运行只读，能读到 main 的缓存。
+4. `rust-cache`：只有 s1 和 main 保存，免得每个 PR 各存一份，把 10 GB 额度占满。发往 s1 的 PR 能读到 s1 和 main 的缓存。手动触发的分支只能读到 main 的。
 
 ## 警告
 

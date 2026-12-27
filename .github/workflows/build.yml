@@ -1,8 +1,9 @@
 name: build
 
+# PR 和合并前后跑的东西不一样，见 docs/ci.md：PR 只跑 lint 和 test；进 s1、main 的推送、合进 main 的 PR、手动触发和发布跑全部。
 on:
   push:
-    branches: [main]
+    branches: [main, s1]
     paths: &code
       - "src/**"
       - "sdk/**"
@@ -51,13 +52,15 @@ jobs:
           archive: false
       - if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --features sample -- -D warnings
-      # 默认特性逐个去掉，再全部去掉。依赖都已编译好，每种组合只重查主程序。
-      - name: Every plugin can be left out
+      - name: All plugins can be left out
         if: ${{ !cancelled() }}
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+      # 默认特性逐个去掉。依赖都已编译好，每种组合只重查主程序。
+      - name: Every plugin can be left out
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
         shell: bash
         run: |
           set -euo pipefail
-          cargo clippy --no-default-features --all-targets -- -D warnings
           all=$(cargo metadata --no-deps --format-version 1 |
             jq -r '.packages[] | select(.name == "elainahub") | .features.default[]' | tr -d '\r')
           for left in $all; do
@@ -79,6 +82,7 @@ jobs:
         run: cargo test --no-default-features --test flow
 
   package:
+    if: github.event_name != 'pull_request' || github.base_ref == 'main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -139,6 +143,7 @@ jobs:
           if-no-files-found: error
 
   bench:
+    if: github.event_name != 'pull_request' || github.base_ref == 'main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
