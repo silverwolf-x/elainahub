@@ -10,7 +10,7 @@ use hyper::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
 use crate::accounts::Account;
@@ -128,7 +128,8 @@ pub async fn action(app: Arc<App>, plugin: Arc<Instance>, name: &str, args: &str
 /// 每分钟叫一次写了 `tick = true` 的插件。`migrated` 表示有插件的表刚建好：第一次马上叫，不等下一分钟。
 /// 程序退出后自己结束。
 pub async fn ticker(app: Weak<App>, migrated: Arc<Notify>) {
-    let mut minute = tokio::time::interval(TICK);
+    // 第一次只由 `migrated` 叫：同时叫两次，后一次会误报上一次没跑完。
+    let mut minute = tokio::time::interval_at(Instant::now() + TICK, TICK);
     minute.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let everyone = tokio::select! {

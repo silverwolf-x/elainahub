@@ -515,7 +515,8 @@ impl App {
         }
     }
 
-    /// Never takes the focus. With "do not disturb" on, the system puts it in the notification centre without a popup.
+    /// Never takes the focus. The system keeps no copy, and shows nothing while "do not disturb" is on: the event list
+    /// is what the user can always come back to.
     fn balloon(&self, title: &str, text: &str) {
         let mut data = self.tray_data();
         data.uFlags |= NIF_INFO;
