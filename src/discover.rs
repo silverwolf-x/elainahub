@@ -780,8 +780,15 @@ pub(crate) async fn discover(
 
     // One endpoint refusing the key is not proof the key is wrong: gateways differ in which header they read.
     let key_refused = list.rejected || probes.iter().any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
-    if key_refused && !resolved.iter().any(|r| r.endpoint.status == Availability::Yes) {
+    let confirmed = resolved.iter().any(|r| r.endpoint.status == Availability::Yes);
+    if key_refused && !confirmed {
         return Err("密钥无效：上游返回 401".to_owned().into());
+    }
+    // 没有模型就没有试发过，再试不花钱。
+    let flaky = || list.flaky.as_ref().map(|why| Broken { why: format!("读不到模型列表：{why}"), again: true });
+    // 有端点没模型的渠道什么模型都接。接口一个都没确认时不能先交出去，否则会抢走别的渠道的请求。
+    if !confirmed && let Some(broken) = flaky() {
+        return Err(broken);
     }
 
     // 端点和模型已经够接请求了，先交出去；余额、延迟和隐藏提示词随后补上。
@@ -797,9 +804,8 @@ pub(crate) async fn discover(
             checked_at_ms: now_ms(),
         });
     }
-    // 走到这里没有模型，前面就没有试发过，再试不花钱。
-    if let Some(why) = &list.flaky {
-        return Err(Broken { why: format!("读不到模型列表：{why}"), again: true });
+    if let Some(broken) = flaky() {
+        return Err(broken);
     }
     let quota = balance_quota(client, &base, key).await;
 

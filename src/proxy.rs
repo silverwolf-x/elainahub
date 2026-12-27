@@ -294,16 +294,16 @@ fn cut_short(mut log: Log, unread: Unread) -> Response<Body> {
     response
 }
 
-/// 还没有模型的渠道各说一句：还在检测，或检测失败和原因。最多说三个。时间 O(渠道数)，只在找不到模型时用。
+/// 还不能用的渠道各说一句：还在检测，或检测失败和原因。最多说三个。时间 O(渠道数)，只在找不到模型时用。
 fn unready(app: &App, config: &Config) -> String {
-    let empty = |c: &&Channel| c.enabled && (c.discovery.endpoints.is_empty() || c.discovery.models.is_empty());
+    // 登录账号的渠道不用检测。
+    let waiting =
+        |c: &&Channel| c.enabled && c.discovery.endpoints.is_empty() && admin::usable_key(app, c, None).is_some();
     let say = |c: &Channel| {
         let failed = app.notices.text(&tasks::discover_code(c.id));
-        // 登录账号的渠道不用检测。
-        let checking = || c.discovery.endpoints.is_empty() && admin::usable_key(app, c, None).is_some();
-        failed.or_else(|| checking().then(|| format!("渠道「{}」还没检测好，请稍后再试", c.name)))
+        failed.unwrap_or_else(|| format!("渠道「{}」还没检测好，请稍后再试", c.name))
     };
-    config.channels.iter().filter(empty).filter_map(say).take(3).map(|why| format!("；{why}")).collect()
+    config.channels.iter().filter(waiting).take(3).map(|c| format!("；{}", say(c))).collect()
 }
 
 /// 网关自己拒绝这个请求。

@@ -216,11 +216,10 @@ fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>
         job.failed += 1;
     }
     let why = app.secrets.mask(why);
-    let usable = !channel.discovery.endpoints.is_empty() && !channel.discovery.models.is_empty();
-    let (state, state_en) = if usable {
-        ("没检测完，已有的模型可以用", "was only partly checked; its known models work")
-    } else {
+    let (state, state_en) = if channel.discovery.endpoints.is_empty() {
         ("检测失败，暂时不能用", "could not be checked, so it cannot be used yet")
+    } else {
+        ("没检测完，但已经能用", "was only partly checked but already works")
     };
     let (next, next_en) = if again {
         ("会自动再试", "It will be retried automatically.")
