@@ -1,12 +1,12 @@
 //! 会话状态只还给签发它的账号。规则见 docs/plans/55-ft-turnstate.md。
 //! 同一个请求里换账号时的删除在主程序里，这里管不同的请求之间。
 //!
-//! 两个钩子都是 O(1)。没有这个头时只查一次头；有时算一次哈希、加一次锁，不分配。
+//! 转发时的两个钩子都是 O(1)。没有这个头时只查一次头；有时算一次哈希、加一次锁，不分配。
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use elaina_plugin::{AttemptView, HeadView, Headers, Host, Out, Plugin, hook, plugin};
+use elaina_plugin::{AttemptView, HeadView, Headers, Host, Out, Plugin, RecordView, hook, plugin};
 
 const HEADER: &str = "x-codex-turn-state";
 /// 记住这么多个值，再多就忘掉最早的。忘掉的下次会被删除，不会串号。
@@ -36,7 +36,7 @@ impl TurnState {
 }
 
 impl Plugin for TurnState {
-    const HOOKS: u32 = hook::OUTBOUND | hook::HEAD;
+    const HOOKS: u32 = hook::OUTBOUND | hook::HEAD | hook::RECORD;
     type Convert = ();
 
     fn create(_host: Host, _settings: &str) -> Result<Self, String> {
@@ -66,6 +66,14 @@ impl Plugin for TurnState {
         {
             issued.by.remove(&oldest);
         }
+    }
+
+    /// 删过的写一行，请求详情里能看到。主程序因为换账号删的也算。
+    fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
+        for t in view.tries.items().iter().filter(|t| t.turnstate_removed != 0) {
+            out.row("", &[view.time_ms.into(), view.request.id.into(), t.seq.into()]);
+        }
+        Ok(())
     }
 }
 

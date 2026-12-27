@@ -111,6 +111,11 @@ fn reach(ip: IpAddr) -> Reach {
             let [.., a, b, c, d] = v6.octets();
             IpAddr::V4(Ipv4Addr::new(a, b, c, d))
         }
+        // 6to4 也嵌着一个。
+        IpAddr::V6(v6) if v6.segments()[0] == 0x2002 => {
+            let [_, _, a, b, c, d, ..] = v6.octets();
+            IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+        }
         ip => ip,
     };
     let (metadata, private) = match ip {
