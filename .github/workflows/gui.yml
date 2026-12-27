@@ -26,6 +26,7 @@ jobs:
       - run: cargo generate-lockfile
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --bin elainahub
+      - run: cargo rustc -p sample --release --features dll --crate-type cdylib
       - name: Installers (current version, and a higher one to upgrade to)
         run: |
           New-Item -ItemType Directory -Force dist/app | Out-Null
@@ -35,7 +36,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $iscc /Qp /DAppVersion=0.0.2 /Odist\upgrade installer\elainahub.iss
       - name: Drive the window, tray and installer
-        run: ./.github/scripts/gui.ps1 -Exe target/release/elainahub.exe -Setup dist/elainahub-setup-x64.exe -Upgrade dist/upgrade/elainahub-setup-x64.exe -Out gui-out
+        run: ./.github/scripts/gui.ps1 -Exe target/release/elainahub.exe -Plugin target/release/sample.dll -Setup dist/elainahub-setup-x64.exe -Upgrade dist/upgrade/elainahub-setup-x64.exe -Out gui-out
       - uses: actions/upload-artifact@v7
         if: always()
         with:

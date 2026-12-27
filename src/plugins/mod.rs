@@ -19,16 +19,18 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
 use elaina_plugin::{Str, hook, status};
+use hyper::Uri;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::config::FeatureConfig;
 use crate::parse::Parsed;
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
 use crate::store::put_finding;
-use crate::types::{AttemptState, Protocol, RequestState};
+use crate::types::{AttemptState, Availability, Protocol, RequestState};
 use crate::{App, now_ms};
 
 use instance::{Instance, Op, Reads, Sink, allow, reading};
@@ -101,12 +103,26 @@ pub struct Ended {
     pub duration_ms: u32,
 }
 
+/// 弹系统通知的办法：标题和正文。
+type Popup = Box<dyn Fn(String, String) + Send + Sync>;
+
+/// 去掉用户名、密码和参数，只留协议、主机和路径。读不懂就不给。
+fn plain_url(url: &str) -> String {
+    let Ok(uri) = url.parse::<Uri>() else { return String::new() };
+    let host = uri.authority().and_then(|a| a.as_str().rsplit('@').next()).unwrap_or_default();
+    format!("{}://{host}{}", uri.scheme_str().unwrap_or("http"), uri.path())
+}
+
 /// 各份配置快照共用的状态。
 struct Core {
     /// 数据目录里的 `plugins`。
     dir: PathBuf,
     app: OnceLock<Weak<App>>,
     secrets: OnceLock<Arc<Secrets>>,
+    /// 有托盘图标时才有。
+    popup: OnceLock<Popup>,
+    /// 写线程建完一批表时通知定时任务。
+    migrated: Arc<Notify>,
     state: Mutex<State>,
     faulted: AtomicBool,
 }
@@ -137,6 +153,8 @@ impl Core {
             dir,
             app: OnceLock::new(),
             secrets: OnceLock::new(),
+            popup: OnceLock::new(),
+            migrated: Arc::default(),
             state: Mutex::default(),
             faulted: AtomicBool::new(false),
         }
@@ -167,6 +185,39 @@ impl Core {
             title: title.to_owned(),
             text: text.to_owned(),
         });
+        drop(state);
+        if kind == "notify"
+            && let Some(popup) = self.popup.get()
+        {
+            let shown = |text: &str| self.known().map_or_else(|| text.to_owned(), |known| known.mask(text.to_owned()));
+            popup(shown(title), shown(text));
+        }
+    }
+
+    /// 给插件看的渠道列表，形状见 `Host::channels`。O(渠道数 + 模型数)。
+    fn channels(&self) -> Result<String, String> {
+        let app = self.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+        let config = app.config();
+        let all = config.channels.iter().map(|c| {
+            let found = &c.discovery;
+            let usable = found.endpoints.iter().filter(|e| e.status != Availability::No);
+            let accounts = c.accounts.iter();
+            json!({
+                "id": c.id,
+                "name": c.name,
+                "vendor": found.vendor,
+                "base_url": plain_url(if c.base_url.is_empty() { &found.base_url } else { &c.base_url }),
+                "enabled": c.enabled,
+                "protocols": usable.map(|e| e.protocol).collect::<Vec<_>>(),
+                "models": found.models,
+                "aliases": c.aliases,
+                "accounts": accounts
+                    .map(|a| json!({ "id": a.id, "label": a.label, "kind": a.kind, "enabled": a.enabled }))
+                    .collect::<Vec<_>>(),
+            })
+        });
+        // 名字和别名是用户写的，里面可能有密钥。
+        Ok(app.secrets.mask(all.collect::<Value>().to_string()))
     }
 
     fn stop(&self, plugin: &str, reason: &str) {
@@ -291,8 +342,13 @@ impl Plugins {
         let plugins = app.snapshot().plugins.clone();
         plugins.attach(app.secrets.clone());
         if plugins.core.app.set(Arc::downgrade(app)).is_ok() {
-            tokio::spawn(task::ticker(Arc::downgrade(app)));
+            tokio::spawn(task::ticker(Arc::downgrade(app), plugins.core.migrated.clone()));
         }
+    }
+
+    /// 有托盘图标的窗口程序登记怎么弹通知。没有登记就只进事件列表。只有第一次有效。
+    pub(crate) fn on_notify(&self, popup: Popup) {
+        let _ = self.core.popup.set(popup);
     }
 
     /// 外部插件暂停的原因。空串表示没有暂停。
@@ -328,6 +384,11 @@ impl Plugins {
         task::action(app, plugin, name, args).await
     }
 
+    /// 这个实例还在用。停用或换掉之后，旧的还会收到晚到的回信。
+    fn is_live(&self, plugin: &Arc<Instance>) -> bool {
+        !plugin.stopped() && self.all.iter().any(|p| Arc::ptr_eq(p, plugin))
+    }
+
     fn running(&self, id: &str) -> Result<Arc<Instance>, String> {
         let found = self.all.iter().find(|p| p.id() == id && !p.stopped());
         found.cloned().ok_or_else(|| format!("插件 {id} 没有在运行"))
@@ -356,6 +417,8 @@ impl Plugins {
                 }
             }
         }
+        self.all.iter().for_each(|plugin| plugin.ready.store(true, Relaxed));
+        self.core.migrated.notify_one();
         errors
     }
 
@@ -648,7 +711,8 @@ impl Plugins {
 
     /// 要定时调用的。
     fn ticking(&self) -> Vec<Arc<Instance>> {
-        let wants = |p: &&Arc<Instance>| p.manifest.tick && p.vtable.task.is_some() && !p.stopped();
+        let wants =
+            |p: &&Arc<Instance>| p.manifest.tick && p.vtable.task.is_some() && p.ready.load(Relaxed) && !p.stopped();
         self.all.iter().filter(wants).cloned().collect()
     }
 

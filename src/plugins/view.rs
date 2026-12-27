@@ -12,7 +12,7 @@ use crate::secrets::Secrets;
 use crate::types::{AttemptState, RequestState, Usage, UsageState};
 
 /// 名字像凭据的头，插件看不到。和落盘脱敏用同一条规则。
-fn is_credential(name: &str) -> bool {
+pub(super) fn is_credential(name: &str) -> bool {
     ["key", "auth", "authorization", "token"].iter().any(|end| name.ends_with(end))
         || ["secret", "password", "signature", "cookie"].iter().any(|part| name.contains(part))
 }
