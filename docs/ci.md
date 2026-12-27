@@ -14,27 +14,20 @@
 
 ## 平时的 PR 跑什么，合并时跑什么
 
-发往 s1 的 PR 只跑快的一组。其余检查在进 s1 之后、进 main 之前跑。
+发往 s1 的 PR 只跑快的三个 job。其余检查在进 s1 之后、进 main 之前跑。
 
-| 检查 | 发往 s1 的 PR | 推送 s1 和 main、发往 main 的 PR、手动、发布 |
-|---|---|---|
-| 格式、clippy、测试、不带插件的转发 | 跑 | 跑 |
-| 去掉全部插件 | 跑 | 跑 |
-| 逐个去掉插件 | 不跑 | 跑 |
-| 发布构建、插件 DLL、便携包、安装包、压测程序 | 不跑 | 跑 |
+| job | 内容 | 产物 | 发往 s1 的 PR | 推送 s1 和 main、发往 main 的 PR、手动、发布 |
+|---|---|---|---|---|
+| `lint` | 格式、全部目标的 clippy | 格式不对时给 fmt.patch | 跑 | 跑 |
+| `test` | 全部测试 | 不优化的 elainahub.exe | 跑 | 跑 |
+| `bare` | 一个插件都不带：clippy，加转发测试 | 无 | 跑 | 跑 |
+| `rest` | 默认插件逐个去掉各跑一次 clippy，再跑文档测试 | 无 | 不跑 | 跑 |
+| `package` | 发布构建、插件 DLL、便携包、安装包 | zip、setup.exe | 不跑 | 跑 |
+| `bench` | 发布参数编译 `examples/bench.rs` | bench.exe | 不跑 | 跑 |
 
-主程序的源码里没有按插件写的条件编译，登记表由 `build.rs` 生成。所以去掉全部插件能编译，去掉其中一个几乎必然能编译。
+主程序的源码里没有按插件写的条件编译，登记表由 `build.rs` 生成。所以 `bare` 能编译，去掉其中一个插件几乎必然也能编译。
 
 PR 里要拿安装包或压测程序，就手动触发一次：`gh workflow run build.yml --ref 分支名`。
-
-## 四个并行 job
-
-| job | 内容 | 产物 | 缓存 |
-|---|---|---|---|
-| `lint` | `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 无 | `lint` |
-| `test` | `cargo test` | 无 | `test` |
-| `package` | 发布构建、便携包、安装包 | zip、setup.exe | `release` |
-| `bench` | 发布参数编译 `examples/bench.rs`，不拖慢打包 | bench.exe | 读 `release`，不保存 |
 
 产物不再打包，`gh run download` 取不了，用 API：
 
@@ -43,12 +36,22 @@ gh api repos/silverwolf-x/elainahub/actions/runs/RUN/artifacts
 gh api repos/silverwolf-x/elainahub/actions/artifacts/ID/zip > 文件名
 ```
 
-## 公共准备步骤（`.github/actions/setup`）
+## 跨运行复用编译结果
+
+`lint`、`test`、`bare` 用 `.github/scripts/check.sh`。s1 和 main 每次推送后保存整个 `target/`，包括增量数据。PR 从最近一份接着编译，自己不保存。
+
+- cargo 按修改时间判断要不要重编，而检出的文件时间都是现在。存缓存时用 `git ls-tree` 记下每个文件的哈希，恢复后把没变的文件和目录改回 2000 年。cargo 的 `checksum-freshness` 能做同样的事，但只有 nightly 能用。
+- 依赖的源码不进缓存，只留 `Cargo.toml` 和入口文件。工具链、`Cargo.lock`、`Cargo.toml`、`.cargo/`、`build.yml` 或 `check.sh` 有变化时，从 `registry/cache` 重新解开。
+- PR 沿用缓存里的 `Cargo.lock`。s1 和 main 每次取最新的依赖版本。上面几样有变化时，它们从头编译，免得旧产物越积越多。
+- 编译参数：不优化，不带调试信息，开增量，用 rust-lld 链接。这些只写在工作流的环境变量里，不影响发布构建。
+- 每份缓存在每个分支上只留最新的，由 `prune` 删掉旧的。
+
+## 发布构建的准备步骤（`.github/actions/setup`）
 
 1. 关掉 8.3 短文件名。`aws-lc-sys` 用短路径登记依赖文件，缓存恢复后短名会换序号，导致它和 rustls 全部重编。
 2. runner 预装的 stable 超过 84 天（约两个版本）才 `rustup update`；标签构建总是更新。
 3. `cargo generate-lockfile`，让缓存键跟着依赖版本走。
-4. `rust-cache`：只有 s1 和 main 保存，免得每个 PR 各存一份，把 10 GB 额度占满。发往 s1 的 PR 能读到 s1 和 main 的缓存。手动触发的分支只能读到 main 的。
+4. `rust-cache`：只有 s1 和 main 保存。手动触发的分支只能读到 main 的。
 
 ## 警告
 

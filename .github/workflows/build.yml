@@ -124,15 +124,17 @@ jobs:
         with:
           cache: release
       - run: cargo build --release --bin elainahub
-      # 依赖和主程序共用。cargo rustc 一次只能编译一个包，所以逐个来。
+      # 依赖和主程序共用。清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。
       - name: Plugin DLLs
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist/plugins
+          sed -i '/^\[lib\]$/a crate-type = ["cdylib"]' plugins/*/Cargo.toml
+          cargo build --release --workspace --exclude elainahub --exclude elaina-plugin --features dll
+          git checkout -q plugins
           for dir in plugins/*/; do
-            id=$(basename "$dir")
-            cargo rustc -p "$id" --release --features dll --crate-type cdylib
+            id=${dir#plugins/} id=${id%/}
             cp "target/release/${id//-/_}.dll" "dist/plugins/$id.dll"
           done
           (cd dist/plugins && 7z a -tzip -mx=9 ../elainahub-plugins-x64.zip .)
