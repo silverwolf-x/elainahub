@@ -116,7 +116,12 @@ pub(crate) async fn watch_balances(app: Arc<App>) {
                 match done {
                     Ok(Ok(_)) => {}
                     Ok(Err((id, why))) => app.pool.balance_broken(id, why),
-                    Err(e) => app.notices.raise("error", "balance", format!("查余额的任务出错：{e}"), format!("Reading balances failed: {e}")),
+                    Err(e) => app.notices.raise(
+                        "error",
+                        "balance",
+                        format!("查余额的任务出错：{e}"),
+                        format!("Reading balances failed: {e}"),
+                    ),
                 }
             }
         }

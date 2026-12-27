@@ -136,7 +136,9 @@ async fn per_unit(client: &HttpClient, base: &str) -> Result<f64, String> {
         .await
         .map_err(|failure| format!("读不到站点的额度换算：{}", failure.message))?;
     let found = reply.json().filter(|_| reply.ok()).and_then(|body| amount(body.pointer("/data/quota_per_unit")?));
-    let per = found.filter(|n| *n > 0.0).ok_or_else(|| format!("读不到站点的额度换算（/api/status 回了 {}）", reply.status))?;
+    let per = found
+        .filter(|n| *n > 0.0)
+        .ok_or_else(|| format!("读不到站点的额度换算（/api/status 回了 {}）", reply.status))?;
     PER_UNIT.lock().unwrap_or_else(PoisonError::into_inner).insert(base.to_owned(), per);
     Ok(per)
 }
