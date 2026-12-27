@@ -7,9 +7,10 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet, block_in_place};
 use tokio::time::{Instant, sleep_until};
 
-use crate::config::{EditError, Found};
+use crate::config::{Config, EditError, Found};
 use crate::discover::Broken;
-use crate::types::Check;
+use crate::notice::{Finder, Trouble};
+use crate::types::{Cause, Check};
 use crate::{App, admin, proxy_for};
 
 /// 每隔多久看一次。
@@ -163,6 +164,10 @@ pub(crate) async fn watch_usage(app: Arc<App>) {
 
 /// 同时检测几个渠道。每个要发十来个请求。
 const DISCOVERS: usize = 8;
+/// 测了这么久还没完的是慢渠道，只是在等网络，不再占名额，免得挡住后来的。
+const SLOW: Duration = Duration::from_secs(2);
+/// 连慢的一起，最多同时检测几个。
+const DISCOVERS_MOST: usize = 32;
 /// 暂时的失败隔多久再试，每次翻倍。
 const RETRY_FIRST: Duration = Duration::from_secs(10);
 const RETRY_LONGEST: Duration = Duration::from_secs(600);
@@ -173,17 +178,14 @@ const RETRIES: u32 = 8;
 struct Job {
     /// 地址、密钥和代理的摘要。变了就从头来。
     mark: u64,
+    account: u32,
     failed: u32,
     /// 到点就开始。正在检测，或不再重试时是空的。
     due: Option<Instant>,
-    running: bool,
-    /// 上次失败的原因。
-    reason: String,
-}
-
-/// 检测失败的横幅。
-pub(crate) fn discover_code(channel: u32) -> String {
-    format!("discover.{channel}")
+    /// 正在检测，从什么时候开始的。
+    since: Option<Instant>,
+    /// 上次怎么失败的。
+    broken: Option<Broken>,
 }
 
 /// 存下检测结果。渠道删了、换了地址，或别处已经测完，就不动。
@@ -202,46 +204,53 @@ fn keep(app: &App, id: u32, found: Found) -> Result<(), EditError> {
     })
 }
 
-/// 一次检测结束：存下结果，或定下什么时候再试，并写出原因。
+/// 一次检测结束：存下结果，或记下原因，定下什么时候再试。
 fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>, JoinError>) {
     let done = match found {
-        Ok(Ok(found)) => keep(app, id, found).map_err(|e| Broken { why: e.to_string(), again: true }),
+        Ok(Ok(found)) => keep(app, id, found).map_err(|e| Broken::later(Cause::Internal, e.to_string())),
         Ok(Err(broken)) => Err(broken),
         // 出错的位置由 `report_panic` 另外报出来。
-        Err(_) => Err(Broken { why: "检测时程序内部出错".into(), again: false }),
+        Err(_) => Err(Broken::fixed(Cause::Internal, "检测时程序内部出错")),
     };
-    let code = discover_code(id);
-    job.running = false;
-    job.reason.clear();
-    let Err(Broken { why, again }) = done else { return app.notices.clear(&code) };
-    let config = app.config();
-    let Some(channel) = config.channel(id) else { return };
-    let again = again && job.failed < RETRIES;
-    if again {
+    job.since = None;
+    job.broken = done.err().map(|broken| Broken {
+        why: app.secrets.mask(broken.why),
+        again: broken.again && job.failed < RETRIES,
+        ..broken
+    });
+    if job.broken.as_ref().is_some_and(|broken| broken.again) {
         job.due = Some(Instant::now() + RETRY_FIRST.saturating_mul(1 << job.failed).min(RETRY_LONGEST));
         job.failed += 1;
     }
-    let why = app.secrets.mask(why);
-    job.reason.clone_from(&why);
-    let (state, state_en) = if channel.discovery.endpoints.is_empty() {
-        ("检测失败，暂时不能用", "could not be checked, so it cannot be used yet")
-    } else {
-        ("没检测完，但已经能用", "was only partly checked but already works")
-    };
-    let (next, next_en) = if again {
-        ("会自动再试", "It will be retried automatically.")
-    } else {
-        (
-            "不会自动再试，请检查地址和密钥，再点「重新检测」",
-            "It will not be retried. Fix the address or key, then click \"Check again\".",
-        )
-    };
-    app.notices.raise(
-        "warn",
-        &code,
-        format!("渠道「{}」{state}：{why}。{next}", channel.name),
-        format!("Channel \"{}\" {state_en}: {why}. {next_en}", channel.name),
-    );
+}
+
+/// 把每个渠道检测到哪一步、为什么失败交给页面和横幅。时间 O(渠道数 · log 渠道数)。
+fn publish(app: &App, config: &Config, jobs: &BTreeMap<u32, Job>, now: Instant) {
+    let mut checks = BTreeMap::new();
+    let mut troubles = BTreeMap::new();
+    for (&id, job) in jobs {
+        let state = match job.due {
+            _ if job.since.is_some() => "running",
+            Some(due) if due <= now => "waiting",
+            _ if job.broken.is_some() => "failed",
+            _ => continue,
+        };
+        let (cause, reason) = job.broken.as_ref().map(|b| (b.cause.clone(), b.why.clone())).unzip();
+        checks.insert(id, Check { state, account: job.account, cause, reason: reason.unwrap_or_default() });
+        if let (Some(broken), Some(channel)) = (&job.broken, config.channel(id)) {
+            let trouble = Trouble {
+                name: channel.name.clone(),
+                level: "warn",
+                cause: broken.cause.clone(),
+                why: broken.why.clone(),
+                usable: !channel.discovery.endpoints.is_empty(),
+                again: broken.again,
+            };
+            troubles.insert(id, trouble);
+        }
+    }
+    *app.checks() = checks;
+    app.notices.channels(Finder::Check, troubles);
 }
 
 /// 在后台检测有地址却没测完的渠道：新加的、手写的、`discovery.json` 被删的，和上次测到一半就退出的。
@@ -253,10 +262,12 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
     let (early_in, mut early_out) = mpsc::unbounded_channel();
     loop {
         let config = app.config();
+        let now = Instant::now();
         let partial = block_in_place(|| app.file().partial());
         let mut open = BTreeSet::new();
         // 没失败过、还没有接口的新渠道排在重试和旧渠道复查前面。
         let mut order: Vec<_> = config.channels.iter().filter(|c| c.enabled && !c.base_url.is_empty()).collect();
+        let mut taken = jobs.values().filter(|job| job.since.is_some_and(|since| since + SLOW > now)).count();
         order.sort_by_key(|c| !c.discovery.endpoints.is_empty() || jobs.get(&c.id).is_some_and(|job| job.failed > 0));
         for channel in order {
             let id = channel.id;
@@ -268,17 +279,18 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             let proxy = proxy_for(&config, channel, "");
             let mark = format!("{}\n{key}\n{proxy}\n{}", channel.base_url, channel.allow_private);
             let mark = app.secrets.fingerprint(mark.as_bytes());
-            let fresh = || Job { mark, failed: 0, due: Some(Instant::now()), running: false, reason: String::new() };
+            let fresh = || Job { mark, account, failed: 0, due: Some(now), since: None, broken: None };
             let job = jobs.entry(id).or_insert_with(fresh);
             if job.mark != mark {
                 *job = fresh();
-                app.notices.clear(&discover_code(id));
             }
-            if running.len() >= DISCOVERS || job.due.is_none_or(|due| due > Instant::now()) {
+            let full = taken >= DISCOVERS || running.len() >= DISCOVERS_MOST;
+            if full || job.due.is_none_or(|due| due > now) {
                 continue;
             }
             job.due = None;
-            job.running = true;
+            job.since = Some(now);
+            taken += 1;
             let (app, channel, early_in) = (app.clone(), channel.clone(), early_in.clone());
             let work = async move {
                 let early = |discovery| {
@@ -293,23 +305,19 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             running.spawn(async move { (id, mark, tokio::spawn(work).await) });
         }
         jobs.retain(|id, _| open.contains(id));
-        let check = |(&id, job): (&u32, &Job)| {
-            let reason = job.reason.clone();
-            let state = match job.due {
-                None if job.running => "running",
-                Some(due) if due <= Instant::now() => "waiting",
-                _ => "failed",
-            };
-            (id, Check { state, reason })
-        };
-        *app.checks() = jobs.iter().filter(|(_, job)| job.running || job.due.is_some() || !job.reason.is_empty()).map(check).collect();
+        publish(&app, &config, &jobs, now);
         app.notices.retain(|code| match code.split_once('.') {
-            Some(("discover", id)) => id.parse().is_ok_and(|id| open.contains(&id)),
             Some(("usage", id)) => id.parse().is_ok_and(|id| config.account(id).is_some()),
             _ => true,
         });
-        // 名额满了就等有一个结束，不用定时。
-        let wake = jobs.values().filter_map(|job| job.due).min().filter(|_| running.len() < DISCOVERS);
+        // 名额满了，就等有一个结束，或有一个慢到让出名额。
+        let wake = if running.len() >= DISCOVERS_MOST {
+            None
+        } else if taken >= DISCOVERS {
+            jobs.values().filter_map(|job| job.since).map(|since| since + SLOW).filter(|&at| at > now).min()
+        } else {
+            jobs.values().filter_map(|job| job.due).min()
+        };
         let retry = async {
             match wake {
                 Some(due) => sleep_until(due).await,
@@ -321,11 +329,11 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             biased;
             () = app.changed.notified() => {}
             Some((id, mark, found)) = early_out.recv() => {
-                if jobs.get(&id).is_some_and(|job| job.mark == mark) {
+                if let Some(job) = jobs.get_mut(&id).filter(|job| job.mark == mark) {
                     // 端点和模型先存下，渠道立刻能接请求。
                     match keep(&app, id, found) {
                         Ok(()) => app.warm(),
-                        Err(why) => app.notices.raise("warn", &discover_code(id), why.to_string(), why.to_string()),
+                        Err(e) => job.broken = Some(Broken::later(Cause::Internal, e.to_string())),
                     }
                 }
             }

@@ -34,7 +34,7 @@ use crate::server::{Body, error_reply};
 use crate::tap::{self, Gate, Reply, Tap};
 use crate::types::{AccountKind, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try};
 use crate::upload::{SendBody, Unread, Upload};
-use crate::{App, Snapshot, admin, chain, now_ms, tasks};
+use crate::{App, Snapshot, admin, chain, now_ms};
 
 const FIRST_EVENT: Duration = Duration::from_secs(120);
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
@@ -294,24 +294,29 @@ fn cut_short(mut log: Log, unread: Unread) -> Response<Body> {
     response
 }
 
-/// 还不能用的渠道各说一句：还在检测，或检测失败和原因。最多说三个。时间 O(渠道数)，只在找不到模型时用。
+/// 还不能用的渠道各说一句：正在检测，或检测失败和原因，最多三个；排队的全部点名。
+/// 时间 O(渠道数)，只在找不到模型时用。
 fn unready(app: &App, config: &Config) -> String {
-    // 登录账号的渠道不用检测。
-    let waiting =
-        |c: &&Channel| c.enabled && c.discovery.endpoints.is_empty() && admin::usable_key(app, c, None).is_some();
     let checks = app.checks();
-    let queued: Vec<String> = config
-        .channels
-        .iter()
-        .filter(|c| checks.get(&c.id).is_some_and(|check| check.state == "waiting"))
-        .map(|c| format!("「{}」", c.name))
-        .collect();
-    let queued = if queued.is_empty() { String::new() } else { format!("；渠道{}排队等检测", queued.join("")) };
-    let say = |c: &Channel| {
-        let failed = app.notices.text(&tasks::discover_code(c.id));
-        failed.unwrap_or_else(|| format!("渠道「{}」还没检测好，请稍后再试", c.name))
-    };
-    config.channels.iter().filter(waiting).take(3).map(|c| format!("；{}", say(c))).collect::<String>() + &queued
+    let mut queued = String::new();
+    let mut said = Vec::new();
+    for channel in config.channels.iter().filter(|c| c.enabled && c.discovery.endpoints.is_empty()) {
+        // 登录账号的渠道不用检测。
+        if admin::usable_key(app, channel, None).is_none() {
+            continue;
+        }
+        let name = &channel.name;
+        match checks.get(&channel.id) {
+            Some(check) if check.state == "running" => said.push(format!("；渠道「{name}」正在检测，请稍后再试")),
+            Some(check) if check.state == "failed" => said.push(format!("；渠道「{name}」检测失败：{}", check.reason)),
+            _ => queued.push_str(&format!("「{name}」")),
+        }
+    }
+    said.truncate(3);
+    if !queued.is_empty() {
+        said.push(format!("；渠道{queued}排队等检测，请稍后再试"));
+    }
+    said.concat()
 }
 
 /// 网关自己拒绝这个请求。

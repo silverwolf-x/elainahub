@@ -9,7 +9,8 @@ use super::{Failure, Outcome, accounts, hidden, state};
 use crate::config::{Channel, Config, EditError, Found, private_url};
 use crate::discover::{self, Broken, discover, normalize};
 use crate::ledger::Payer;
-use crate::types::{AccountKind, Discovery, ImportReport, Origin, Secret};
+use crate::types::{AccountKind, Cause, Discovery, ImportReport, Origin, Secret};
+use crate::upstream::mask_proxy;
 use crate::{App, mask, proxy_for};
 
 /// 探测用哪个账号的密钥：指定的，否则第一个启用的 API 密钥账号。
@@ -30,7 +31,8 @@ async fn probe(
     key: &str,
     early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
-    let client = payer.app.upstreams.client(proxy, private)?;
+    let client = payer.app.upstreams.client(proxy, private);
+    let client = client.map_err(|why| Broken::fixed(Cause::Proxy(mask_proxy(proxy)), why))?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
     let hide = |broken: Broken| Broken { why: mask::mask(broken.why, std::iter::once(key)), ..broken };
     discover(payer, &client, base_url, key, early).await.map_err(hide)

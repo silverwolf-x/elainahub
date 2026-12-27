@@ -104,10 +104,10 @@ function recently(recent = []) {
 
 function condition(account) {
   const status = account.status || {};
-  // 渠道还在检测，或检测说密钥不对时，密钥账号不能写「可用」。
-  const check = account.kind === 'api_key' && status.state === 'ready' && state.channels.find(channel => channel.accounts.some(one => one.id === account.id))?.check;
-  if (check?.reason.startsWith('密钥无效')) return ['bad', t('密钥无效')];
-  if (check && check.state !== 'failed' && !account.recent?.length) return ['', t('还没测过')];
+  // 渠道还没测出接口，或检测说这把密钥不对时，密钥账号不能写「可用」。
+  const channel = account.kind === 'api_key' && status.state === 'ready' && state.channels.find(channel => channel.accounts.some(one => one.id === account.id));
+  if (channel?.check?.cause === 'key' && channel.check.account === account.id) return ['bad', t('密钥无效')];
+  if (channel?.check && !channel.discovery.endpoints.length && !account.recent?.length) return ['', t('还没测过')];
   switch (status.state) {
     case 'ready': return recently(account.recent) || (account.limited?.length ? ['warn', t('部分受限')] : ['ok', t('可用')]);
     case 'disabled': return ['', t('已停用')];

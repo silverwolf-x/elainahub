@@ -155,7 +155,26 @@ pub struct ChannelView {
 pub struct Check {
     /// waiting、running、failed。
     pub state: &'static str,
+    /// 用哪个账号的密钥测的。
+    pub account: u32,
+    /// 上次没成的原因，和它的说明。
+    pub cause: Option<Cause>,
     pub reason: String,
+}
+
+/// 渠道用不了是哪一类原因。同一类的渠道并成一条横幅，界面也按它判断，不认文字。
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    Key,
+    Address,
+    /// 哪个代理，不含账号密码。
+    Proxy(String),
+    Unreachable,
+    /// 模型列表暂时读不到。
+    List,
+    /// 网关自己的问题：存不下、内部出错。
+    Internal,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]

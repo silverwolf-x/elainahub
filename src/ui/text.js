@@ -401,7 +401,7 @@ const EN = {
   '密钥无效': 'Invalid key',
   '还没测过': 'Not checked yet',
   '排队等检测…': 'Waiting to be checked…',
-  '检测没成功，原因见上面的提示。': 'The check did not succeed. See the notice above.',
+  '检测没成功：{0}': 'The check did not succeed: {0}',
   '花费未知': 'cost unknown',
   '看请求记录': 'View requests',
   '正常': 'Normal',
