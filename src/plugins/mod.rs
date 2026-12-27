@@ -457,6 +457,11 @@ impl Plugins {
         found.cloned().ok_or_else(|| format!("插件 {id} 没有在运行"))
     }
 
+    /// 算花费的插件在不在运行。
+    pub(crate) fn prices_running(&self) -> bool {
+        self.running(PRICES).is_ok()
+    }
+
     /// 查一个视图。`subject` 是请求、账号或渠道的编号，`since_ms` 是时间窗的起点。
     /// 返回 `{label, columns, rows, more}`；要的插件没开时返回 `{needs: [编号]}`。
     pub fn view(&self, id: &str, at: usize, subject: i64, since_ms: i64, db: &Db) -> Result<Value, String> {

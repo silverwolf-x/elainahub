@@ -13,6 +13,7 @@ use elaina_plugin::outcome;
 
 use super::clean::Cleaner;
 use super::{DAY_MS, HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock};
+use crate::cost::{self, CostState};
 use crate::now_ms;
 use crate::parse::{Parsed, ParsedTry, parse};
 use crate::plugins::{PluginError, Plugins};
@@ -329,6 +330,9 @@ fn summary(p: &Parsed) -> RequestView {
         origin: p.origin.name().into(),
         plugin: p.origin.plugin().0.to_owned(),
         replay_of: p.origin.plugin().1,
+        client: p.client.as_ref().to_owned(),
+        cost_usd: None,
+        cost_state: CostState::Off,
     }
 }
 
@@ -970,7 +974,7 @@ impl Writer {
             }
             let Some(p) = self.current.take() else { continue };
             match result {
-                Ok(errors) => self.written(&p, errors),
+                Ok(errors) => self.written(db, &p, errors),
                 Err(e) if e.is_environment() => {
                     self.batch.push_front(p);
                     return Err(e);
@@ -998,7 +1002,7 @@ impl Writer {
                 self.report(errors);
                 self.extra = Extra::default();
                 for p in self.batch.drain(..n).collect::<Vec<_>>() {
-                    self.written(&p, Vec::new());
+                    self.written(db, &p, Vec::new());
                 }
                 Ok(())
             }
@@ -1009,11 +1013,16 @@ impl Writer {
         }
     }
 
-    fn written(&self, p: &Parsed, errors: Vec<PluginError>) {
+    /// 提交之后才叫它：花费和请求在同一个事务里写，这时已经查得到。
+    fn written(&self, db: &Db, p: &Parsed, errors: Vec<PluginError>) {
         self.report(errors);
         if self.shared.live.receiver_count() > 0 {
+            let mut view = summary(p);
+            if let Err(e) = cost::fill(db, &p.plugins, std::slice::from_mut(&mut view)) {
+                self.shared.note(format!("读不出请求的花费：{e}"));
+            }
             // 发送失败只会是最后一个订阅者刚走。
-            let _ = self.shared.live.send(Arc::new(summary(p)));
+            let _ = self.shared.live.send(Arc::new(view));
         }
     }
 
