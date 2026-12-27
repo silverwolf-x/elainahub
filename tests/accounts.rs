@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use elainahub::accounts::Pool;
-use elainahub::config::{AccountConfig, Channel};
+use elainahub::config::Channel;
 use elainahub::secrets::Secrets;
-use elainahub::types::{AccountKind, Discovery, OAuthTokens, Protocol, Secret, Strategy};
+use elainahub::types::{AccountConfig, AccountKind, Discovery, OAuthTokens, Protocol, Secret, Strategy};
 use elainahub::upstream::Upstreams;
 use hyper::HeaderMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

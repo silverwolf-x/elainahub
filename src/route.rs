@@ -700,9 +700,8 @@ mod tests {
     use hyper::HeaderMap;
 
     use super::*;
-    use crate::config::AccountConfig;
     use crate::secrets::Secrets;
-    use crate::types::{Decision, Discovery, Endpoint, ReqFacts, Scope, Secret};
+    use crate::types::{AccountConfig, Decision, Discovery, Endpoint, ReqFacts, Scope, Secret};
     use crate::upstream::Upstreams;
 
     struct Dice(u64);
