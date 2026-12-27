@@ -29,7 +29,7 @@ use crate::relay::Relay;
 use crate::store::next_id;
 use crate::types::{Protocol, ReqFacts, RequestState};
 use crate::{App, Client, Snapshot};
-use crate::{admin, proxy, redact};
+use crate::{admin, client_login, proxy, redact};
 
 const ANTHROPIC_BETA: &str = "anthropic-beta";
 
@@ -264,7 +264,8 @@ fn model_list(names: &[String]) -> Value {
            "first_id": names.first(), "last_id": names.last()})
 }
 
-fn list_models(snapshot: &Snapshot, client: &Client, id: u64, agent: u8, headers: HeaderMap) -> Response<Body> {
+async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response<Body> {
+    let Call { id, client, agent, path, query, headers, login, .. } = call;
     let mut req = RequestState {
         id,
         client: client.id.clone(),
@@ -272,19 +273,26 @@ fn list_models(snapshot: &Snapshot, client: &Client, id: u64, agent: u8, headers
         operation: operation::MODELS,
         agent,
         class: elaina_plugin::class::UNKNOWN,
-        path: "/models".into(),
+        path,
         model: String::new(),
         facts: ReqFacts::default(),
         stream: false,
         complete: true,
         body_bytes: 0,
         headers,
-        login: 0,
-        models: snapshot.routes.names.iter().filter(|name| client.allows(name)).cloned().collect(),
+        login: login.fingerprint(&app.secrets),
+        models: Vec::new(),
     };
-    match snapshot.plugins.request(&mut req, &|_| true) {
-        Some(plugin) => plugin_reply(plugin),
-        None => json_reply(StatusCode::OK, &model_list(&req.models)),
+    let official = client_login::catalogue(app, snapshot, &login, &req, &query).await;
+    // 官方已经说了这个登录能用哪些，就不再列抄来的名字。
+    req.models = if official.is_some() { snapshot.routes.names.clone() } else { snapshot.routes.listed(&req) };
+    req.models.retain(|name| client.allows(name));
+    match (official, snapshot.plugins.request(&mut req, &|_| true)) {
+        (Some(official), plugin) if plugin.as_ref().is_none_or(|reply| reply.status == 200) => official
+            .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name))
+            .unwrap_or_else(|why| error_reply(Protocol::Responses, StatusCode::INTERNAL_SERVER_ERROR, &why)),
+        (_, Some(plugin)) => plugin_reply(plugin),
+        (_, None) => json_reply(StatusCode::OK, &model_list(&req.models)),
     }
 }
 
@@ -323,9 +331,6 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     }
     let (credentials, login) = take_credentials(&mut headers, &snapshot);
     let agent = agent_of(&headers);
-    let Some((protocol, path)) = target.filter(|_| !lists_models) else {
-        return list_models(&snapshot, client, id, agent, headers);
-    };
     let query = uri.query().unwrap_or_default().split('&').filter(|p| !p.starts_with("key="));
     let call = Call {
         id,
@@ -333,12 +338,15 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
         protocol,
         agent,
         method,
-        path: path.to_owned(),
+        path: target.map_or("/models", |(_, path)| path).to_owned(),
         query: query.collect::<Vec<_>>().join("&"),
         headers,
         credentials,
         login,
     };
+    if lists_models {
+        return list_models(&engine.app, &snapshot, call).await;
+    }
     proxy::forward(engine, &snapshot, call, body).await
 }
 

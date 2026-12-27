@@ -146,7 +146,7 @@ pub(crate) async fn forward(
         complete: false,
         body_bytes: 0,
         headers,
-        login: login.authorization.as_ref().map_or(0, |v| app.secrets.fingerprint(v.as_bytes())),
+        login: login.fingerprint(&app.secrets),
         models: Vec::new(),
     };
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
@@ -160,7 +160,7 @@ pub(crate) async fn forward(
     }
     let upload = match Upload::new(body, Scan::new(protocol == Protocol::Gemini)) {
         Ok(upload) => upload,
-        Err(unread) => return reject(log, unread.status, unread.reason),
+        Err(unread) => return cut_short(log, unread),
     };
     log.upload = Some(upload.clone());
 
@@ -238,7 +238,7 @@ pub(crate) async fn forward(
         sent: 0,
         sent_at: start,
         first: None,
-        unknown: false,
+        unknown: !snapshot.config.replay_unknown,
         renewed: false,
         version: 0,
         waited: false,
@@ -275,13 +275,17 @@ fn note(req: &mut RequestState, upload: &Upload, app: &App) {
     });
 }
 
-/// 选候选之前请求体就断了，或者不能用。
+/// 请求体断了，或者不能用。
 fn cut_short(mut log: Log, unread: Unread) -> Response<Body> {
     if unread.gone {
         log.record().error = unread.reason;
         return Response::new(Body::empty());
     }
-    reject(log, unread.status, unread.reason)
+    let mut response = reject(log, unread.status, unread.reason);
+    if unread.status == StatusCode::TOO_MANY_REQUESTS {
+        response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
 }
 
 /// 网关自己拒绝这个请求。
@@ -309,8 +313,9 @@ enum Step {
     /// 不再试了，交付手上最好的结果。
     Stop,
     Deliver(Box<Answer>, u8),
-    /// 网关自己的错误，或请求体本身不能用。
+    /// 网关自己的错误。
     Reject(StatusCode, String),
+    Unread(Unread),
     /// 客户端走了。
     Gone,
 }
@@ -356,7 +361,7 @@ struct Flow<'a> {
     sent: usize,
     sent_at: Instant,
     first: Option<u32>,
-    /// “结果未知”的那一次重放已经用掉。
+    /// “结果未知”的那一次重放已经用掉，或者用户关掉了它。
     unknown: bool,
     renewed: bool,
     version: u32,
@@ -393,6 +398,7 @@ impl Flow<'_> {
                 Step::Stop => break,
                 Step::Deliver(answer, outcome) => return self.deliver(*answer, outcome),
                 Step::Reject(status, message) => return reject(self.log, status, message),
+                Step::Unread(unread) => return cut_short(self.log, unread),
                 Step::Gone => return Response::new(Body::empty()),
             }
         }
@@ -546,12 +552,10 @@ impl Flow<'_> {
     }
 
     fn unread(&mut self, unread: Unread) -> Step {
-        if unread.gone {
-            self.log.record().error = unread.reason;
-            return Step::Gone;
+        if !unread.gone {
+            self.log.end(outcome::ERROR, 1);
         }
-        self.log.end(outcome::ERROR, 1);
-        Step::Reject(unread.status, unread.reason)
+        Step::Unread(unread)
     }
 
     fn seen(&self) -> Seen<'static> {
