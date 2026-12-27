@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
 
 use crate::now_ms;
-use crate::types::Cause;
+use crate::types::Fault;
 
 /// 每个界面连接最多积压多少条。满了就断开，界面会重连并重拉状态。
 const BACKLOG: usize = 256;
@@ -29,7 +29,7 @@ pub struct Banner {
 pub(crate) struct Trouble {
     pub(crate) name: String,
     pub(crate) level: &'static str,
-    pub(crate) cause: Cause,
+    pub(crate) cause: Fault,
     pub(crate) why: String,
     /// 已经有接口和模型。
     pub(crate) usable: bool,
@@ -72,19 +72,19 @@ impl Notices {
         let mut all = self.troubles.lock().unwrap_or_else(PoisonError::into_inner);
         all[finder as usize] = found;
         // 同一个渠道两边都说了，算一次。
-        let mut causes: BTreeMap<&Cause, BTreeMap<u32, &Trouble>> = BTreeMap::new();
+        let mut causes: BTreeMap<&Fault, BTreeMap<u32, &Trouble>> = BTreeMap::new();
         for (id, trouble) in all.iter().flatten() {
             causes.entry(&trouble.cause).or_default().entry(*id).or_insert(trouble);
         }
         let mut now = BTreeMap::new();
         for (cause, group) in causes {
             let code = match cause {
-                Cause::Key => "channels.key".to_owned(),
-                Cause::Address => "channels.address".to_owned(),
-                Cause::Proxy(proxy) => format!("channels.proxy.{proxy}"),
-                Cause::Unreachable => "channels.unreachable".to_owned(),
-                Cause::List => "channels.list".to_owned(),
-                Cause::Internal => "channels.internal".to_owned(),
+                Fault::Key => "channels.key".to_owned(),
+                Fault::Address => "channels.address".to_owned(),
+                Fault::Proxy(proxy) => format!("channels.proxy.{proxy}"),
+                Fault::Unreachable => "channels.unreachable".to_owned(),
+                Fault::List => "channels.list".to_owned(),
+                Fault::Internal => "channels.internal".to_owned(),
             };
             let group: Vec<&Trouble> = group.into_values().collect();
             let level = if group.iter().any(|t| t.level == "warn") { "warn" } else { "info" };
@@ -121,7 +121,7 @@ const NAMED: usize = 8;
 const REASONS: usize = 4;
 
 /// 同一类原因的渠道合起来怎么说：中文，英文。
-fn tell(cause: &Cause, all: &[&Trouble]) -> (String, String) {
+fn tell(cause: &Fault, all: &[&Trouble]) -> (String, String) {
     let names = |group: &[&Trouble]| {
         let zh: String = group.iter().take(NAMED).map(|t| format!("「{}」", t.name)).collect();
         let en: Vec<String> = group.iter().take(NAMED).map(|t| format!("\"{}\"", t.name)).collect();
@@ -136,7 +136,7 @@ fn tell(cause: &Cause, all: &[&Trouble]) -> (String, String) {
         reasons.entry(&trouble.why).or_default().push(trouble);
     }
     let (state, state_en) = match cause {
-        Cause::Proxy(_) | Cause::Unreachable => ("暂时用不了", "cannot be used right now"),
+        Fault::Proxy(_) | Fault::Unreachable => ("暂时用不了", "cannot be used right now"),
         _ if all.iter().all(|t| t.usable) => ("没检测完，但已经能用", "only partly checked but already usable"),
         _ if all.iter().any(|t| t.usable) => ("没检测完", "not fully checked"),
         _ => ("检测失败，暂时不能用", "could not be checked and cannot be used yet"),
@@ -158,12 +158,12 @@ fn tell(cause: &Cause, all: &[&Trouble]) -> (String, String) {
     let (next, next_en) = if all.iter().all(|t| t.again) {
         ("会自动再试", "This will be retried automatically.")
     } else if all.iter().any(|t| t.again) {
-        ("有的会自动再试，其余的修好后请点「重新检测」", "Some will be retried; for the rest, fix it and click \"Check again\".")
-    } else {
         (
-            "不会自动再试，修好后请点「重新检测」",
-            "This will not be retried. Fix it, then click \"Check again\".",
+            "有的会自动再试，其余的修好后请点「重新检测」",
+            "Some will be retried; for the rest, fix it and click \"Check again\".",
         )
+    } else {
+        ("不会自动再试，修好后请点「重新检测」", "This will not be retried. Fix it, then click \"Check again\".")
     };
     let (zh, en) = names(all);
     (format!("渠道{zh}{state}：{why}。{next}。"), format!("Channel {en} {state_en}: {why_en}. {next_en}"))

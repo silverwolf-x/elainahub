@@ -14,7 +14,7 @@ use crate::ledger::{self, Payer};
 use crate::now_ms;
 use crate::parse::usage_of;
 use crate::relay::Log;
-use crate::types::{Availability, Cause, Discovery, Endpoint, Protocol, Quota, Usage, UsageState};
+use crate::types::{Availability, Discovery, Endpoint, Fault, Protocol, Quota, Usage, UsageState};
 use crate::upstream::HttpClient;
 
 mod embedded {
@@ -206,7 +206,9 @@ pub(crate) async fn exchange(
     }
     let request = Request::builder().method(method).uri(url).body(body.into());
     let mut request =
-        request.map_err(|_| Failure { connect: false, proxy: None, message: "地址里有不能用的字符".to_owned() })?;
+        request.map_err(|_| Failure {
+            connect: false, proxy: None, message: "地址里有不能用的字符".to_owned()
+        })?;
     *request.headers_mut() = headers;
     let got = ledger::send(client, request, limit, BODY_CAP, log).await;
     if let Some(message) = got.error {
@@ -285,7 +287,7 @@ fn parse_models(value: &Value) -> Option<Vec<String>> {
 
 /// 没检测成的原因。
 pub(crate) struct Broken {
-    pub(crate) cause: Cause,
+    pub(crate) cause: Fault,
     pub(crate) why: String,
     /// 超时、连不上、上游出错这类，过一会儿可能就好。地址或密钥不对就不是。
     pub(crate) again: bool,
@@ -293,17 +295,17 @@ pub(crate) struct Broken {
 
 impl Broken {
     /// 过一会儿再试。
-    pub(crate) fn later(cause: Cause, why: String) -> Broken {
+    pub(crate) fn later(cause: Fault, why: String) -> Broken {
         Broken { cause, why, again: true }
     }
 
     /// 再试也一样，要等人改。
-    pub(crate) fn fixed(cause: Cause, why: impl Into<String>) -> Broken {
+    pub(crate) fn fixed(cause: Fault, why: impl Into<String>) -> Broken {
         Broken { cause, why: why.into(), again: false }
     }
 
     fn unreachable(proxy: Option<String>, why: &str) -> Broken {
-        Broken::later(proxy.map_or(Cause::Unreachable, Cause::Proxy), format!("无法连接上游：{why}"))
+        Broken::later(proxy.map_or(Fault::Unreachable, Fault::Proxy), format!("无法连接上游：{why}"))
     }
 }
 
@@ -771,13 +773,13 @@ pub(crate) async fn discover(
     key: &str,
     early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
-    let (base, host) = normalize(base_url).map_err(|why| Broken::fixed(Cause::Address, why))?;
+    let (base, host) = normalize(base_url).map_err(|why| Broken::fixed(Fault::Address, why))?;
     let key = key.trim();
     if key.is_empty() {
-        return Err(Broken::fixed(Cause::Key, "密钥不能为空"));
+        return Err(Broken::fixed(Fault::Key, "密钥不能为空"));
     }
     if HeaderValue::from_str(key).is_err() {
-        return Err(Broken::fixed(Cause::Key, "密钥含有非法字符"));
+        return Err(Broken::fixed(Fault::Key, "密钥含有非法字符"));
     }
 
     let list = list_models(client, &base, key).await?;
@@ -808,10 +810,10 @@ pub(crate) async fn discover(
     let key_refused = list.rejected || probes.iter().any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
     let confirmed = resolved.iter().any(|r| r.endpoint.status == Availability::Yes);
     if key_refused && !confirmed {
-        return Err(Broken::fixed(Cause::Key, "密钥无效：上游返回 401"));
+        return Err(Broken::fixed(Fault::Key, "密钥无效：上游返回 401"));
     }
     // 没有模型就没有试发过，再试不花钱。
-    let flaky = || list.flaky.as_ref().map(|why| Broken::later(Cause::List, format!("读不到模型列表：{why}")));
+    let flaky = || list.flaky.as_ref().map(|why| Broken::later(Fault::List, format!("读不到模型列表：{why}")));
     // 有端点没模型的渠道什么模型都接。接口一个都没确认时不能先交出去，否则会抢走别的渠道的请求。
     if !confirmed && let Some(broken) = flaky() {
         return Err(broken);
@@ -821,10 +823,9 @@ pub(crate) async fn discover(
         let join = |said: BTreeSet<String>| said.into_iter().collect::<Vec<_>>().join("、");
         let listed = if list.said.is_empty() { "是空的".to_owned() } else { format!("回了 {}", join(list.said)) };
         let probed = join(probes.iter().flat_map(|p| p.candidates.iter().map(|c| c.said.clone())).collect());
-        let why = format!(
-            "这个地址没有能用的接口，模型列表{listed}，各接口回了 {probed}。请检查路径，例如要不要带 /v1"
-        );
-        return Err(Broken::later(Cause::Address, why));
+        let why =
+            format!("这个地址没有能用的接口，模型列表{listed}，各接口回了 {probed}。请检查路径，例如要不要带 /v1");
+        return Err(Broken::later(Fault::Address, why));
     }
 
     // 端点和模型已经够接请求了，先交出去；余额、延迟和隐藏提示词随后补上。

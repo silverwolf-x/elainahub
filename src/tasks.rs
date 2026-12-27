@@ -10,7 +10,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::config::{Config, EditError, Found};
 use crate::discover::Broken;
 use crate::notice::{Finder, Trouble};
-use crate::types::{Cause, Check};
+use crate::types::{Check, Fault};
 use crate::{App, admin, proxy_for};
 
 /// 每隔多久看一次。
@@ -207,10 +207,10 @@ fn keep(app: &App, id: u32, found: Found) -> Result<(), EditError> {
 /// 一次检测结束：存下结果，或记下原因，定下什么时候再试。
 fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>, JoinError>) {
     let done = match found {
-        Ok(Ok(found)) => keep(app, id, found).map_err(|e| Broken::later(Cause::Internal, e.to_string())),
+        Ok(Ok(found)) => keep(app, id, found).map_err(|e| Broken::later(Fault::Internal, e.to_string())),
         Ok(Err(broken)) => Err(broken),
         // 出错的位置由 `report_panic` 另外报出来。
-        Err(_) => Err(Broken::fixed(Cause::Internal, "检测时程序内部出错")),
+        Err(_) => Err(Broken::fixed(Fault::Internal, "检测时程序内部出错")),
     };
     job.since = None;
     job.broken = done.err().map(|broken| Broken {
@@ -333,7 +333,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
                     // 端点和模型先存下，渠道立刻能接请求。
                     match keep(&app, id, found) {
                         Ok(()) => app.warm(),
-                        Err(e) => job.broken = Some(Broken::later(Cause::Internal, e.to_string())),
+                        Err(e) => job.broken = Some(Broken::later(Fault::Internal, e.to_string())),
                     }
                 }
             }

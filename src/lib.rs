@@ -57,7 +57,7 @@ use crate::plugins::Plugins;
 use crate::route::Routes;
 use crate::secrets::Secrets;
 use crate::store::Store;
-use crate::types::{AccountKind, Cause, Secret};
+use crate::types::{AccountKind, Fault, Secret};
 use crate::upstream::{HttpClient, Upstreams, dead_proxy, explain};
 
 /// Unix 毫秒。
@@ -340,7 +340,7 @@ impl App {
                 // 出错退出的由 `report_panic` 报出来。
                 let Ok(Some((proxy, why, users))) = done else { continue };
                 for (id, name) in users {
-                    let (cause, why) = (Cause::Proxy(proxy.clone()), format!("无法连接上游：{why}"));
+                    let (cause, why) = (Fault::Proxy(proxy.clone()), format!("无法连接上游：{why}"));
                     troubles.insert(id, Trouble { name, level: "info", cause, why, usable: true, again: true });
                 }
             }
