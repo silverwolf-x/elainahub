@@ -110,7 +110,8 @@ function requestRow(item) {
     h('span.at.num', { title: moment(item.time_ms) }, moment(item.time_ms)),
     h('span.ch.cut', { title: item.channel }, item.channel || '—'),
     h('span.st', { class: kind, title: item.error }, text),
-    h('span.m', h('span.cut', { title: item.model }, item.model || '—'), wrong && h('span.badge', { title: wrong, 'aria-label': wrong }, t('不符'))),
+    h('span.m', h('span.cut', { title: item.model }, item.model || '—'), wrong && h('span.badge', { title: wrong, 'aria-label': wrong }, t('不符')),
+      item.plugin && h('span.badge.calm.cut', { title: t('插件「{0}」代发', pluginName(item.plugin)) }, pluginName(item.plugin)), item.replay_of && badge(t('重放'), 'calm', t('重放的是 {0}', item.replay_of))),
     [item.ttft_ms === null ? '—' : millis(item.ttft_ms), num(item.attempts), compact(taken(item.usage)), compact(item.usage.cache_read), compact(item.usage.output), millis(item.duration_ms), micros(item.gw_us), PROTOCOLS[item.protocol]?.[0] || item.protocol]
       .map(value => h('span.r', value)));
 }
@@ -126,7 +127,7 @@ function meaning(rule) {
 function reasonOf(why) {
   return {
     weighted: t('按权重轮到它'), priority: t('按优先级轮到它'), least_used: t('它剩余额度最多'), least_inflight: t('它最空闲'), prefer: t('沿用会话的账号'), avoid: t('别的账号要先避开'),
-    guess: t('没有更合适的，先试它'), login: t('用客户端自己的登录'), replay: t('同一个账号再试一次'), strip: t('去掉不兼容的内容后重试'), refresh: t('刷新登录后重试'), tier: t('这一层轮到它'),
+    guess: t('没有更合适的，先试它'), login: t('用客户端自己的登录'), replay: t('同一个账号再试一次'), strip: t('去掉不兼容的内容后重试'), refresh: t('刷新登录后重试'), tier: t('这一层轮到它'), plugin: t('插件代发'),
   }[why] || why;
 }
 const accountOf = id => state.channels.flatMap(channel => channel.accounts).find(account => account.id === id);
@@ -134,7 +135,9 @@ const accountOf = id => state.channels.flatMap(channel => channel.accounts).find
 let detail = null;
 function openRequest(id) {
   if (detail?.id === id) return;
-  if (detail) closeDialog(detail);
+  const before = detail;
+  detail = null;
+  if (before) closeDialog(before);
   const mine = detail = openDialog({
     id,
     big: true,
@@ -158,7 +161,8 @@ function requestDetail(one) {
   const outcomes = [t('成功'), t('空回复'), t('失败'), t('已取消'), t('没说完')];
   return h('div.stack',
     kv([[t('时间'), moment(one.time_ms)], [t('结果'), [outcomes[one.outcome], one.status && 'HTTP ' + one.status].filter(Boolean).join(' · ')], [t('模型'), one.model], [t('上游回报的模型'), one.model_mismatch ? t('{0}（和网关发的不同）', one.reported_model) : one.reported_model],
-      [t('客户端'), [one.client, agents[one.agent], classes[one.class]].filter(Boolean).join(' · ')], [t('接口'), [PROTOCOLS[one.protocol]?.[1] || one.protocol, operations[one.operation], one.stream && t('流式')].filter(Boolean).join(' · ')],
+      one.plugin && [t('代发的插件'), badge(pluginName(one.plugin), 'calm')], one.replay_of && [t('重放的请求'), h('a', { href: to('requests', one.replay_of) }, one.replay_of)],
+      !one.plugin && [t('客户端'), [one.client, agents[one.agent], classes[one.class]].filter(Boolean).join(' · ')], [t('接口'), [PROTOCOLS[one.protocol]?.[1] || one.protocol, operations[one.operation], one.stream && t('流式')].filter(Boolean).join(' · ')],
       [t('用时'), [one.ttft_ms !== null && t('首字 {0}', millis(one.ttft_ms)), t('总共 {0}', millis(one.duration_ms)), t('网关 {0}', micros(one.gw_us))].filter(Boolean).join(' · ')], [t('用量'), tokens(one.usage)], [t('请求大小'), bytes(one.body_bytes)], [t('会话'), one.session && h('span.mono', one.session)]]),
     one.error && h('div.note.error', h('div.wrap', one.error)),
     h('section.tight', h('h2', t('走过的上游，{0} 次', one.tries.length)), one.tries.length ? one.tries.map(found => attempt(found, one.protocol)) : h('p.dim', t('没有发给任何上游。'))),
