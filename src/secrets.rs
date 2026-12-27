@@ -21,7 +21,10 @@ use crate::now_ms;
 use crate::types::Secret;
 
 /// 程序自己用的，不属于任何账号或客户端。
+const INTERNAL: &str = "internal.";
 const HMAC_KEY: &str = "internal.hmac";
+/// 手机打开管理页用的长期口令。用户在界面上点了才有。
+pub(crate) const PHONE: &str = "internal.phone";
 
 type Slots = BTreeMap<String, Secret>;
 
@@ -184,7 +187,8 @@ impl Secrets {
     /// `reference` 是配置里的 `secret:名字` 或 `env:变量`。
     pub fn resolve(&self, reference: &str) -> Option<Secret> {
         match reference.split_once(':')? {
-            ("secret", name) => self.get(name),
+            // 程序自己用的不能借配置当成别的密钥用，比如拿手机口令当客户端密钥。
+            ("secret", name) => self.get(name).filter(|_| !name.starts_with(INTERNAL)),
             ("env", name) => {
                 let secret = Secret::ApiKey(std::env::var(name).ok().filter(|v| !v.is_empty())?);
                 self.remember(&secret);
@@ -251,9 +255,9 @@ impl Secrets {
         }
     }
 
-    /// 账号和客户端的密钥名。
+    /// 账号和客户端的密钥名，不含程序自己用的。
     pub(crate) fn names(&self) -> Vec<String> {
-        read(&self.slots).keys().filter(|name| *name != HMAC_KEY).cloned().collect()
+        read(&self.slots).keys().filter(|name| !name.starts_with(INTERNAL)).cloned().collect()
     }
 
     /// 删掉没人引用的。

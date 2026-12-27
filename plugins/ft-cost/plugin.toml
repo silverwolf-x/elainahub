@@ -61,6 +61,21 @@ columns = [
 key = ["hour", "channel_id", "account_id", "model", "client"]
 
 [[view]]
+slot = "overview"
+label = { zh = "最近一天的花费（按公开价估算）", en = "Cost on the latest day (estimated from public prices)" }
+sql = """
+SELECT date(day * 86400, 'unixepoch') AS date, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
+  sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown
+FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 GROUP BY day ORDER BY day DESC LIMIT 1"""
+columns = [
+    { key = "date", kind = "text", label = { zh = "日期", en = "Date" } },
+    { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
+    { key = "n", kind = "number", label = { zh = "计费的尝试", en = "Billed attempts" } },
+    { key = "unpriced", kind = "number", label = { zh = "未定价", en = "Not priced" } },
+    { key = "unknown", kind = "number", label = { zh = "用量未知", en = "Usage unknown" } },
+]
+
+[[view]]
 slot = "request"
 label = { zh = "花费（按公开价估算）", en = "Cost (estimated from public prices)" }
 sql = """

@@ -82,6 +82,7 @@ columns = [
 # 参数是 {"request": 编号}。不写编号就给最近一个失败的请求。
 [[action]]
 id = "show"
+slot = "request"
 label = { zh = "展开", en = "Expand" }
 
 [[action]]

@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use elaina_plugin::protocol;
 
+use crate::gemini::NO_SIGNATURE;
 use crate::ir::{Losses, Seal, Text, Thinking};
 use crate::json::{self, Kind, Node};
 
@@ -23,7 +24,7 @@ pub fn vendor_of(protocol: u8) -> &'static str {
     }
 }
 
-/// 写给客户端的签名。Chat 客户端没有放它的地方；Gemini 客户端发回来时没人能去掉标记，所以也不给。
+/// 写给客户端的签名。Chat 客户端没有放它的地方；Gemini 客户端不给，关掉本插件后没人能去掉标记。
 pub fn for_client(client: u8, upstream: u8, vendor: &str, text: &str, value: &str, redacted: bool) -> Option<String> {
     if !matches!(client, protocol::MESSAGES | protocol::RESPONSES) {
         return None;
@@ -90,20 +91,25 @@ pub fn plain_id(id: &str) -> Text<'_> {
 /// 时间 O(正文)，只复制一次。
 pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, losses: &mut Losses) -> String {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-    if let Some(old) = root.get("model") {
+    // Gemini 的模型名在路径里。
+    if let Some(old) = root.get("model").filter(|_| client != protocol::GEMINI) {
         let mut name = String::new();
         json::quote(&mut name, model);
         edits.push((span(body, old.raw), name));
     }
-    let key = if client == protocol::RESPONSES { "input" } else { "messages" };
+    let key = match client {
+        protocol::RESPONSES => "input",
+        protocol::GEMINI => "contents",
+        _ => "messages",
+    };
     let items = root.list(key);
     let mut kept: Vec<Option<String>> = Vec::with_capacity(items.len());
     let mut bare_tools = false;
     for item in items {
-        let cleaned = if client == protocol::RESPONSES {
-            reasoning_item(item, vendor)
-        } else {
-            message(item, vendor, &mut bare_tools)
+        let cleaned = match client {
+            protocol::RESPONSES => reasoning_item(item, vendor),
+            protocol::GEMINI => content(item, vendor),
+            _ => message(item, vendor, &mut bare_tools),
         };
         kept.push(match cleaned {
             Cleaned::Same => Some(String::new()),
@@ -181,6 +187,50 @@ fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
         return Cleaned::Same;
     }
     unsealed(item, "encrypted_content", vendor)
+}
+
+/// Gemini 的一条内容。签名和正文写在同一段里：推理整段去掉；工具调用换成官方占位值，没有签名它不收；别的只去掉签名。
+fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
+    let Some(parts) = item.get("parts") else { return Cleaned::Same };
+    let Kind::List(all) = &parts.kind else { return Cleaned::Same };
+    let mut changed = false;
+    let mut text = String::new();
+    json::list(&mut text, |l| {
+        for part in all {
+            let Some(key) = ["thoughtSignature", "thought_signature"].into_iter().find(|k| part.get(k).is_some())
+            else {
+                l.item().push_str(part.raw);
+                continue;
+            };
+            match (unsealed(part, key, vendor), &part.kind) {
+                (Cleaned::Changed(new), _) => {
+                    changed = true;
+                    l.item().push_str(&new);
+                }
+                (Cleaned::Dropped, Kind::Object(fields)) => {
+                    changed = true;
+                    if part.get("thought").and_then(Node::as_bool) == Some(true) {
+                        continue;
+                    }
+                    let calls = part.get("functionCall").or(part.get("function_call")).is_some();
+                    l.object(|o| {
+                        for (name, value) in fields.0.iter().filter(|(name, _)| name != key) {
+                            o.raw(name, value.raw);
+                        }
+                        if calls {
+                            o.str(key, NO_SIGNATURE);
+                        }
+                    });
+                }
+                _ => l.item().push_str(part.raw),
+            }
+        }
+    });
+    match text.as_str() {
+        _ if !changed => Cleaned::Same,
+        "[]" => Cleaned::Dropped,
+        _ => Cleaned::Changed(replaced(item.raw, parts.raw, &text)),
+    }
 }
 
 /// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。

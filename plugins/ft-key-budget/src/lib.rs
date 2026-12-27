@@ -139,28 +139,49 @@ fn now() -> Now {
     }
 }
 
-/// 到了哪个上限。没到就是 `None`。
-fn over(limits: &Limits, client: &Client) -> Option<String> {
+/// `month` 是 202612 这样的数。
+fn days_in(month: i64) -> i64 {
+    let year = month / 100;
+    match month % 100 {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// 离重置还有多少秒：下一个零点，`month` 为真时是下月 1 日的零点。中间换夏令时的话差一小时。
+fn wait(now: &Now, month: bool) -> u32 {
+    const DAY: i64 = 86_400;
+    let local = now.time_ms + now.shift * 60_000;
+    let today = DAY - local.div_euclid(1000).rem_euclid(DAY);
+    let rest = if month { days_in(now.day / 100) - now.day % 100 } else { 0 };
+    u32::try_from(today + rest * DAY).unwrap_or(u32::MAX)
+}
+
+/// 到了哪个上限，和是不是按月的。没到就是 `None`。
+fn over(limits: &Limits, client: &Client) -> Option<(String, bool)> {
     let running = client.running.len() as i64;
-    let day = ("今天", limits.day, client.day, "明天");
-    let month = ("本月", limits.month, client.month, "下月 1 日");
-    [day, month].into_iter().find_map(|(name, limit, used, reset)| {
+    let day = ("今天", limits.day, client.day, "明天", false);
+    let month = ("本月", limits.month, client.month, "下月 1 日", true);
+    [day, month].into_iter().find_map(|(name, limit, used, reset, monthly)| {
         let amount = match limit {
             Limit { count: Some(max), .. } if used.count + running >= max => format!("{max} 次"),
             Limit { nano: Some(max), .. } if used.nano >= max => format!("{} 美元", max as f64 / NANO),
             _ => return None,
         };
-        Some(format!("{name}的上限（{amount}）用完了，{reset} 0 点重置"))
+        Some((format!("{name}的上限（{amount}）用完了，{reset} 0 点重置"), monthly))
     })
 }
 
-fn refuse(view: &RequestView<'_>, out: &Out, why: &str) {
+fn refuse(view: &RequestView<'_>, out: &Out, why: &str, seconds: u32) {
     let body = match view.protocol {
         protocol::MESSAGES => json!({"type": "error", "error": {"type": "rate_limit_error", "message": why}}),
         protocol::GEMINI => json!({"error": {"code": 429, "message": why, "status": "RESOURCE_EXHAUSTED"}}),
         _ => json!({"error": {"message": why, "type": "rate_limit_error", "param": null, "code": null}}),
     };
     out.respond(429, "application/json", body.to_string().as_bytes());
+    out.retry_after(seconds);
 }
 
 impl Budget {
@@ -245,19 +266,20 @@ impl Plugin for Budget {
         let mut books = self.books();
         let why = if books.day == 0 {
             // 放行就可能越过上限。这次拒绝的记录会让 `record` 马上去读。
-            Some("刚启动，还没读出已经用了多少，请马上重试".into())
+            Some(("刚启动，还没读出已经用了多少，请马上重试".into(), 1))
         } else {
-            books.roll(now().day);
+            let now = now();
+            books.roll(now.day);
             let client = books.clients.entry(name.clone()).or_default();
             let why = over(limits, client);
             if why.is_none() {
                 client.running.push(view.id);
             }
-            why
+            why.map(|(why, monthly)| (why, wait(&now, monthly)))
         };
         drop(books);
-        if let Some(why) = why {
-            refuse(view, out, &format!("客户端 {name}：{why}"));
+        if let Some((why, seconds)) = why {
+            refuse(view, out, &format!("客户端 {name}：{why}"), seconds);
         }
         Ok(())
     }

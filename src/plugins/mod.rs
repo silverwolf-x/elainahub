@@ -58,6 +58,8 @@ pub struct Reply {
     pub status: u16,
     pub content_type: String,
     pub body: Bytes,
+    /// 让客户端过多少秒再来。
+    pub retry_after: Option<u32>,
 }
 
 /// 对一批候选的意见。下标对应传进来的候选数组。
@@ -461,11 +463,16 @@ impl Plugins {
                     status: 500,
                     content_type: "application/json".into(),
                     body: error.to_string().into(),
+                    retry_after: None,
                 });
             }
+            let retry_after = sink.ops.iter().find_map(|op| match op {
+                Op::RetryAfter(seconds) => Some(*seconds),
+                _ => None,
+            });
             for op in sink.ops {
                 let (slot, what) = match op {
-                    Op::Respond(reply) => return Some(reply),
+                    Op::Respond(reply) => return Some(Reply { retry_after, ..reply }),
                     Op::Model(name) if !offers(&name) => {
                         plugin.complain(&format!("没有渠道提供模型 {name}，这次仍用 {}", req.model));
                         continue;
@@ -690,12 +697,13 @@ impl Plugins {
             return errors;
         }
         let losses = view::losses(record);
+        let protocols: Vec<u8> = record.tries.iter().map(|t| t.protocol as u8).collect();
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
         for plugin in self.record.iter().filter(|p| !p.stopped()) {
             let Some(hook) = plugin.vtable.record else { continue };
-            let view = view::record(record, &request, tries, plugin.manifest.needs_body());
+            let view = view::record(record, &request, (tries, &protocols), plugin.manifest.needs_body());
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
