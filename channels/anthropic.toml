@@ -1,0 +1,10 @@
+id = "anthropic"
+name = "Anthropic"
+base_url = "https://api.anthropic.com"
+hosts = ["anthropic.com"]
+models = ["claude"]
+login_models = ["claude"]
+auth_header = "x-api-key"
+
+[endpoints]
+messages = "https://api.anthropic.com/v1"
