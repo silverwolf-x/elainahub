@@ -114,6 +114,36 @@ impl Draft {
         self.set(&parts, value)
     }
 
+    /// 渠道地址改了，原来在旧地址（同协议、主机、端口）上的手写接口跟着搬到新地址，路径不变：
+    /// 不然请求和密钥还发往旧地址。在别处的手写接口不动。时间 O(渠道数²)，只在改配置时跑。
+    pub(crate) fn follow_address(&mut self) -> Result<(), EditError> {
+        let Some(all) = self.doc.get_mut("upstream").and_then(Item::as_array_of_tables_mut) else {
+            return Ok(());
+        };
+        for table in all.iter_mut() {
+            let id = table.get("id").map(to_json);
+            let old = self.now.channels.iter().find(|c| id == Some(c.id.into()));
+            let new = table.get("base_url").and_then(Item::as_str).map(str::to_owned);
+            let (Some(old), Some(new)) = (old.map(|c| c.base_url.as_str()), new) else { continue };
+            let (from, to) = (origin(old), origin(&new));
+            if from.is_empty() || to.is_empty() || from.eq_ignore_ascii_case(to) {
+                continue;
+            }
+            let Some(own) = table.get_mut("endpoints").and_then(Item::as_table_like_mut) else { continue };
+            let moved: Vec<(String, String)> = own
+                .iter()
+                .filter_map(|(name, url)| {
+                    let url = url.as_str()?;
+                    origin(url).eq_ignore_ascii_case(from).then(|| (name.to_owned(), format!("{to}{}", &url[from.len()..])))
+                })
+                .collect();
+            for (name, url) in moved {
+                put(own, &name, &url.into())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(mut self, secrets: &Secrets) -> Result<Prepared, EditError> {
         if self.next_id != self.now.next_id {
             self.set(&["next_id"], &self.next_id.into())?;
@@ -121,6 +151,13 @@ impl Draft {
         let text = weave(&self.text, &self.doc.to_string());
         Ok(prepare(&text, self.cache, self.secrets, secrets)?)
     }
+}
+
+/// `协议://主机:端口` 这一段；不是网址就是空串。
+fn origin(url: &str) -> &str {
+    let Some(start) = url.find("://").map(|at| at + 3) else { return "" };
+    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |at| start + at);
+    &url[..end]
 }
 
 /// 见 [`Draft::set_path`]。

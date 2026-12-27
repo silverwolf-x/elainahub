@@ -51,9 +51,12 @@ function channelItem(channel, tied, under, chosen, grip) {
       waiting.length > 0 && badge(waiting.length === channel.accounts.length ? waiting[0][1] : t('{0} 个账号有问题', waiting.length), waiting.some(([dot]) => dot === 'bad') ? 'bad' : ''),
       !channel.accounts.length && badge(t('没有账号')),
       channel.accounts.length > 0 && channel.accounts.every(account => !account.enabled) && [badge(t('账号都停用了')),
-        h('button', { onclick: () => run('order', () => configure(Object.fromEntries(channel.accounts.map(account => [at('account', account.id, 'enabled'), true])))) }, t('启用账号'))],
+        h('button', { disabled: busy('enable' + channel.id), onclick: () => run('enable' + channel.id, () => configure(Object.fromEntries(channel.accounts.map(account => [at('upstream', channel.id, 'account', account.id, 'enabled'), true])))) }, t('启用账号'))],
+      trouble('enable' + channel.id),
       // 只有一个账号时总是写余额；多个账号只写不够用和查不到的。
-      channel.accounts.filter(account => account.balance && (channel.accounts.length === 1 || balanceClass(account.balance)))
+      // 同一个查不到的原因，一个渠道只写一次。
+      [...new Map(channel.accounts.filter(account => account.balance && (channel.accounts.length === 1 || balanceClass(account.balance)))
+        .map(account => [account.balance.error || account.id, account])).values()]
         .map(account => h('span.sub.wrap', { key: 'balance' + account.id, class: balanceClass(account.balance) }, t('余额：{0}', balanceText(account.balance)))),
       windows.length > 0 && h('div.grow', quota(windows))));
 }
@@ -173,10 +176,10 @@ function hiddenPrompt(channel) {
   };
   const history = check => check.past.length > 1 && h('details', h('summary', t('以前测的，{0} 次', check.past.length)), kv([...check.past].reverse().map(([at, tokens]) => [moment(at), tokens === null ? t('上游没报用量') : t('{0} 个输入 token', num(tokens))])));
   const known = channel.hidden.length > 0 && show('upstreams/' + channel.id + '/hidden', ({ items }) => items.map(check => h('div.row', { key: check.account + '/' + check.model },
-    h('div.grow.tight', h('span.wrap', check.tokens === null ? said({ zh: check.message_zh, en: check.message_en }) : t('发送 hi，上游计了 {0} 个输入 token。{1}', num(check.tokens), said({ zh: check.message_zh, en: check.message_en }))),
+    h('div.grow.tight', check.cost_usd != null && h('span.sub', t('这次检测花了 {0}', money(check.cost_usd))),
+      h('span.wrap', check.tokens === null ? said({ zh: check.message_zh, en: check.message_en }) : t('发送 hi，上游计了 {0} 个输入 token。{1}', num(check.tokens), said({ zh: check.message_zh, en: check.message_en }))),
       check.extra_tokens_today > 0 && h('span', t('今天因此多计约 {0} token。', num(check.extra_tokens_today))),
       spent(check),
-      check.cost_usd != null && h('span.sub', t('这次检测花了 {0}', money(check.cost_usd))),
       h('span.sub.wrap', [labelOf(accountOf(check.account)?.label), check.model, check.checked_at_ms > 0 && t('{0}测的', moment(check.checked_at_ms))].filter(Boolean).join(' · ')),
       check.error && h('span.err.wrap', t('上次没测成：{0}', check.error)),
       history(check)),
@@ -193,8 +196,12 @@ function advanced(channel) {
   const key = 'channel' + channel.id;
   const found = protocol => channel.discovery.endpoints.find(one => one.protocol === protocol);
   const manual = protocol => Boolean(found(protocol)?.manual);
+  // 换了地址以后，还指着别处的手写接口要写明。
+  const origin = url => url.split('/').slice(0, 3).join('/').toLowerCase();
+  const elsewhere = channel.base_url ? channel.discovery.endpoints.filter(one => one.manual && origin(one.prefix) !== origin(channel.base_url)) : [];
   return h('div.stack',
     endpoints(channel),
+    elsewhere.length > 0 && h('p.sub.wrap', { role: 'status' }, t('这些手写接口不在渠道地址上，请求和密钥仍发到那里：{0}', elsewhere.map(one => PROTOCOLS[one.protocol][1] + ' ' + one.prefix).join(' · '))),
     form(key, [
       { path: path('name'), type: 'text', label: t('名称'), value: channel.name },
       { path: path('strategy'), type: 'choice', label: t('账号怎么用'), value: channel.strategy, choices: strategies() },
@@ -211,8 +218,8 @@ function advanced(channel) {
       ...Object.entries(PROTOCOLS).map(([protocol, [, name]]) => ({ path: at('upstream', channel.id, 'endpoints', protocol), type: 'text', label: t('{0} 的地址', name), value: manual(protocol) ? found(protocol).prefix : null, placeholder: found(protocol)?.prefix || 'https://…', hint: manual(protocol) ? t('手写的。清空就改回自动检测的。') : undefined })),
       { path: path('models'), type: 'list', label: t('模型列表'), value: channel.discovery.models, hint: t('一行一个。全部删掉就改回自动检测的。') },
     ], { save: (set, revision) => configure(Object.fromEntries(Object.entries(set).map(([name, value]) => [name, Array.isArray(value) && !value.length ? null : value])), revision) })),
-    comparison(channel),
     hiddenPrompt(channel),
+    comparison(channel),
     pluginLinks('channel', channel.id),
     h('div.row', pluginActions('channel', { channel: channel.id })),
     trouble('delete' + channel.id),

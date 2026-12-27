@@ -275,7 +275,8 @@ fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
             let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
             unmask(&draft.now, &parts, &mut value)?;
             draft.set_path(&path, &value)
-        })
+        })?;
+        draft.follow_address()
     })?;
     app.warm();
     let now = app.config();
