@@ -14,7 +14,7 @@ use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 
-use crate::accounts::InFlight;
+use crate::accounts::{InFlight, Job};
 use crate::redact::{self, Known};
 use crate::route::{MAX_TRIES, Pick};
 use crate::rules::{Lost, Seen, classify};
@@ -345,6 +345,7 @@ pub(crate) async fn forward(
         complete: false,
         body_bytes: upload.size(),
         headers: parts.headers,
+        login: 0,
         models: Vec::new(),
     };
     let plugins = &snapshot.plugins;
@@ -394,9 +395,9 @@ pub(crate) async fn forward(
 
     loop {
         let moved = !tried.is_empty();
-        tried.push(pick.account.id);
+        tried.push(pick.slot);
         let last = tried.len() >= count;
-        let Pick { account, channel, prefix, rename, protocol: target, why, guard } = pick;
+        let Pick { account, channel, prefix, gate, rename, protocol: target, why, guard, .. } = pick;
         let started_ms = now_ms();
         let entry = log.entry();
         entry.close_try();
@@ -459,7 +460,7 @@ pub(crate) async fn forward(
         let auth = app.pool.auth(&account).await.map_err(|e| e.to_string());
         let outgoing = auth.and_then(|auth| {
             auth.apply(target, &mut headers);
-            let client = app.upstreams.client(&channel.proxy)?;
+            let client = app.upstreams.for_account(&channel, &account)?;
             let mut outgoing = Request::new(upload.attempt(replace, last));
             *outgoing.method_mut() = parts.method.clone();
             *outgoing.uri_mut() = upstream_uri(&prefix, &send_path, parts.uri.query())?;
@@ -503,7 +504,7 @@ pub(crate) async fn forward(
                 let decision = classify(&seen);
                 let this = log.this();
                 this.rule = decision.rule;
-                app.pool.punish(&account, &channel, &this.model_sent, op, &decision, started_ms);
+                app.pool.punish(&account, &gate, &Job { model: &this.model_sent, op, login: 0 }, &decision, started_ms);
                 match next(&mut log, &tried) {
                     Some(other) if tried.len() < MAX_TRIES => {
                         pick = other;
@@ -526,7 +527,7 @@ pub(crate) async fn forward(
         }
         let mut retry = false;
         if head.status.is_success() {
-            app.pool.succeed(&account, &channel, &this.model_sent, op, &head.headers);
+            app.pool.succeed(&account, &gate, &Job { model: &this.model_sent, op, login: 0 }, &head.headers);
         } else {
             app.pool.observe(&account, &head.headers);
             seen.status = status;
@@ -535,7 +536,7 @@ pub(crate) async fn forward(
             this.rule = decision.rule;
             retry = decision.next != Next::Stop;
             if retry {
-                app.pool.punish(&account, &channel, &this.model_sent, op, &decision, started_ms);
+                app.pool.punish(&account, &gate, &Job { model: &this.model_sent, op, login: 0 }, &decision, started_ms);
             }
         }
         if retry

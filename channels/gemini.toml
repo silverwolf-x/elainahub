@@ -1,0 +1,9 @@
+id = "gemini"
+name = "Google Gemini"
+base_url = "https://generativelanguage.googleapis.com"
+hosts = ["googleapis.com"]
+models = ["gemini"]
+auth_header = "x-goog-api-key"
+
+[endpoints]
+gemini = "https://generativelanguage.googleapis.com/v1beta"

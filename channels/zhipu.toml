@@ -1,0 +1,15 @@
+id = "zhipu"
+name = "智谱"
+base_url = "https://open.bigmodel.cn"
+hosts = ["bigmodel.cn"]
+models = ["glm"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://open.bigmodel.cn/api/paas/v4"
+messages = "https://open.bigmodel.cn/api/anthropic/v1"
+
+[quirks]
+carry_reasoning = true
+count_tokens = false
+stream_options = true

@@ -1,0 +1,12 @@
+id = "ollama"
+name = "Ollama"
+base_url = "http://127.0.0.1:11434"
+allow_private = true
+auth_header = "bearer"
+
+[endpoints]
+chat = "http://127.0.0.1:11434/v1"
+
+[quirks]
+count_tokens = false
+stream_options = true
