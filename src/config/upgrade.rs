@@ -173,6 +173,7 @@ fn found(c: &V1Channel) -> Found {
     Found {
         from: c.discovery.base_url.clone(),
         discovery: Some(c.discovery.clone()),
+        partial: false,
         hidden: hidden.into_iter().collect(),
     }
 }

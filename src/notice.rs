@@ -42,6 +42,11 @@ impl Notices {
         self.lock().remove(code);
     }
 
+    /// 这条横幅的中文，没有就是空。
+    pub(crate) fn text(&self, code: &str) -> Option<String> {
+        self.lock().get(code).map(|banner| banner.message_zh.clone())
+    }
+
     /// 删掉说的事已经不存在的横幅。
     pub(crate) fn retain(&self, keep: impl Fn(&str) -> bool) {
         self.lock().retain(|code, _| keep(code));

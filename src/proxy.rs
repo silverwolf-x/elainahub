@@ -20,7 +20,7 @@ use memchr::memmem;
 use tokio::time::{Instant, timeout_at};
 
 use crate::client_login::Login;
-use crate::config::Channel;
+use crate::config::{Channel, Config};
 use crate::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
     wire_headers,
@@ -34,7 +34,7 @@ use crate::server::{Body, error_reply};
 use crate::tap::{self, Gate, Reply, Tap};
 use crate::types::{AccountKind, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try};
 use crate::upload::{SendBody, Unread, Upload};
-use crate::{App, Snapshot, chain, now_ms};
+use crate::{App, Snapshot, admin, chain, now_ms, tasks};
 
 const FIRST_EVENT: Duration = Duration::from_secs(120);
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
@@ -215,11 +215,7 @@ pub(crate) async fn forward(
         let message = if snapshot.routes.is_off(&req.model) {
             format!("模型 {} 已停用", req.model)
         } else {
-            let checking = snapshot.config.channels.iter().find(|c| c.enabled && c.discovery.endpoints.is_empty());
-            match checking {
-                Some(c) => format!("没有渠道提供模型 {}；渠道「{}」还没检测好，请稍后再试", req.model, c.name),
-                None => format!("没有渠道提供模型 {}", req.model),
-            }
+            format!("没有渠道提供模型 {}{}", req.model, unready(app, &snapshot.config))
         };
         return reject(log, StatusCode::NOT_FOUND, message);
     };
@@ -296,6 +292,18 @@ fn cut_short(mut log: Log, unread: Unread) -> Response<Body> {
         response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
     }
     response
+}
+
+/// 还没有模型的渠道各说一句：还在检测，或检测失败和原因。最多说三个。时间 O(渠道数)，只在找不到模型时用。
+fn unready(app: &App, config: &Config) -> String {
+    let empty = |c: &&Channel| c.enabled && (c.discovery.endpoints.is_empty() || c.discovery.models.is_empty());
+    let say = |c: &Channel| {
+        let failed = app.notices.text(&tasks::discover_code(c.id));
+        // 登录账号的渠道不用检测。
+        let checking = || c.discovery.endpoints.is_empty() && admin::usable_key(app, c, None).is_some();
+        failed.or_else(|| checking().then(|| format!("渠道「{}」还没检测好，请稍后再试", c.name)))
+    };
+    config.channels.iter().filter(empty).filter_map(say).take(3).map(|why| format!("；{why}")).collect()
 }
 
 /// 网关自己拒绝这个请求。

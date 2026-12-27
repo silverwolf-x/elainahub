@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, hidden, state};
 use crate::config::{Channel, Config, EditError, Found, private_url};
-use crate::discover::{self, discover, normalize};
+use crate::discover::{self, Broken, discover, normalize};
 use crate::ledger::Payer;
 use crate::types::{AccountKind, Discovery, ImportReport, Origin, Secret};
 use crate::{App, mask, proxy_for};
@@ -29,10 +29,10 @@ async fn probe(
     base_url: &str,
     key: &str,
     early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
-) -> Result<Discovery, String> {
+) -> Result<Discovery, Broken> {
     let client = payer.app.upstreams.client(proxy, private)?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
-    let hide = |text: String| mask::mask(text, std::iter::once(key));
+    let hide = |broken: Broken| Broken { why: mask::mask(broken.why, std::iter::once(key)), ..broken };
     discover(payer, &client, base_url, key, early).await.map_err(hide)
 }
 
@@ -42,12 +42,17 @@ pub(crate) async fn discover_channel(
     channel: &Channel,
     (account, key): (u32, &str),
     early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
-) -> Result<Found, String> {
+) -> Result<Found, Broken> {
     let config = app.config();
     let payer = Payer::of(app, Origin::Probe, channel, account);
     let proxy = proxy_for(&config, channel, "");
     let discovery = probe(&payer, proxy, channel.allow_private, &channel.base_url, key, early).await?;
-    Ok(Found { from: channel.base_url.clone(), discovery: Some(discovery), hidden: channel.hidden.clone() })
+    Ok(Found {
+        from: channel.base_url.clone(),
+        discovery: Some(discovery),
+        partial: false,
+        hidden: channel.hidden.clone(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -205,7 +210,7 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
         draft.set(&["upstream", &id.to_string()], &Value::Object(fields))?;
         accounts::paste(app, draft, id, &keys, &mut report)?;
         if discovery.is_some() {
-            draft.cache.insert(id, Found { from: base_url, discovery, hidden: Vec::new() });
+            draft.cache.insert(id, Found { from: base_url, discovery, ..Found::default() });
         }
         Ok(id)
     })?;

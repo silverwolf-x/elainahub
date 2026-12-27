@@ -216,7 +216,10 @@ function addBox() {
     go('channels', made.id);
     if (!made.login) toast(t('渠道已添加'));
   };
-  const byPreset = login => run(key, async () => finish(await api('POST', 'upstreams', { preset: chosen.id, login, ...((login === 'api_key' || login === 'setup_token') && { keys }) })));
+  const byPreset = login => {
+    type(key, 'login', login);
+    return run(key, async () => finish(await api('POST', 'upstreams', { preset: chosen.id, login, ...((login === 'api_key' || login === 'setup_token') && { keys }) })));
+  };
   // 渠道先建好，检测在网关后台做，模型和余额随后出现；检测失败会出横幅。
   const plain = () => run(key, async () => {
     if (!url) throw new Error(t('没认出地址。把地址和密钥一起粘进来。'));
@@ -239,7 +242,7 @@ function addBox() {
     trouble(key),
     chosen ? h('div.row', (chosen.logins || ['api_key']).map(login => h('button', { type: 'button', key: login, class: (keys ? login === 'api_key' : login === 'oauth') ? 'primary' : '', disabled: busy(key), onclick: () => byPreset(login) }, names[login] || login)))
       : h('div.row', h('button.primary', { disabled: busy(key) }, busy(key) ? t('正在添加…') : t('添加'))),
-    busy(key) && chosen && h('p.sub', { role: 'status' }, t('正在建渠道，登录窗口马上打开…')),
+    busy(key) && chosen && h('p.sub', { role: 'status' }, typed(key, 'login') === 'oauth' ? t('正在建渠道，登录窗口马上打开…') : t('正在添加…')),
     chosen?.logins?.includes('oauth') && h('p.sub', RISK()));
 }
 // 从随手粘的一段里认出地址和密钥：裸文字、环境变量、JSON 都行。时间 O(文字长)。
