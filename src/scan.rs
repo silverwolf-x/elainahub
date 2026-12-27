@@ -526,6 +526,28 @@ fn values_of<'a>(hay: &'a [u8], quoted_key: &'a [u8]) -> impl Iterator<Item = us
     })
 }
 
+/// 某个键的值是不是空的。`null`、`false` 和数字也算空。没有这个键返回 `None`，出现多次时有一处不空就算不空。
+pub fn filled(hay: &[u8], quoted_key: &[u8]) -> Option<bool> {
+    let mut found = None;
+    for start in values_of(hay, quoted_key) {
+        let close = match hay.get(start) {
+            Some(b'"') => b'"',
+            Some(b'[') => b']',
+            Some(b'{') => b'}',
+            _ => {
+                found = Some(false);
+                continue;
+            }
+        };
+        let next = if close == b'"' { start + 1 } else { skip_ws(hay, start + 1) };
+        if hay.get(next) != Some(&close) {
+            return Some(true);
+        }
+        found = Some(false);
+    }
+    found
+}
+
 fn objects(hay: &[u8], quoted_key: &[u8], mut each: impl FnMut(&Value)) {
     for start in values_of(hay, quoted_key) {
         if hay.get(start) != Some(&b'{') {
