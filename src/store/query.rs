@@ -223,9 +223,8 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
         }
     })?;
     let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();
-    let mut rest = db.prepare(
-        "SELECT operation, agent, class, outcome, session, body_bytes, skipped FROM request WHERE id = ?1",
-    )?;
+    let mut rest =
+        db.prepare("SELECT operation, agent, class, outcome, session, body_bytes, skipped FROM request WHERE id = ?1")?;
     rest.bind(1, Value::Int(key))?;
     if !rest.step()? {
         // 两次查询之间被清理掉了。

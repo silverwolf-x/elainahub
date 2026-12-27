@@ -54,8 +54,7 @@ pub struct Total {
 
 /// 有没有花费可读。三张表里 `ft_cost_hourly` 最后建。
 fn on(db: &Db, plugins: &Plugins) -> Result<bool, DbError> {
-    Ok(plugins.prices_running()
-        && db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
+    Ok(plugins.prices_running() && db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
 }
 
 /// 数字太大时 SQLite 会给浮点数。
