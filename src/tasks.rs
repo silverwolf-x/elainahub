@@ -76,6 +76,18 @@ fn troubles(app: &App) -> Banners {
         };
         add(format!("plugin.{id}"), zh, en);
     }
+    for (id, name, name_en, why) in plugins.on_defaults() {
+        add(
+            format!("plugin_defaults.{id}"),
+            format!(
+                "插件「{name}」的设置没有生效，现在按默认设置运行，你在它那里填的内容（比如预算、手写价）都不算数：{why}"
+            ),
+            format!(
+                "The settings of plugin \"{name_en}\" are not in force. It runs on its defaults, so what you \
+                 entered there (such as budgets or your own prices) does not apply: {why}"
+            ),
+        );
+    }
     for (id, label, why, why_en) in app.pool.dead() {
         let en = format!("Account {label} is no longer usable. {why_en}");
         add(format!("account.dead.{id}"), format!("账号「{label}」停用了。{why}"), en);

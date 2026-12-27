@@ -292,6 +292,8 @@ struct Trouble {
     last_error: String,
     last_error_ms: i64,
     warning: String,
+    /// 配置里的设置没收下、正按默认设置运行时的原因；换上好设置就清空。
+    defaults: String,
     /// 最近几次出错的时间。
     strikes: [i64; STRIKES],
 }
@@ -403,6 +405,15 @@ impl Instance {
         self.nanos.load(Relaxed).checked_div(self.samples.load(Relaxed)).unwrap_or(0)
     }
 
+    /// 正按默认设置运行的原因；没有就是空串。
+    pub fn defaults(&self) -> String {
+        self.trouble().defaults.clone()
+    }
+
+    pub fn run_on_defaults(&self, why: &str) {
+        why.clone_into(&mut self.trouble().defaults);
+    }
+
     /// 记一次不算出错的问题：操作被拒绝或撞车。
     pub fn refuse(&self, why: String) {
         self.ignored.fetch_add(1, Relaxed);
@@ -486,6 +497,7 @@ impl Instance {
     pub fn configure(&self, settings: serde_json::Value) -> Result<(), String> {
         let mut current = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
         if *current == settings {
+            self.trouble().defaults.clear();
             return Ok(());
         }
         let mut sink = Sink::new(allow::NONE);
@@ -495,6 +507,7 @@ impl Instance {
             return Err(format!("新设置没有生效：{why}"));
         }
         *current = settings;
+        self.trouble().defaults.clear();
         Ok(())
     }
 }
