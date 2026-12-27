@@ -8,7 +8,6 @@ converts = [
     "chat>responses", "chat>messages", "chat>gemini",
     "responses>chat", "responses>messages", "responses>gemini",
     "messages>chat", "messages>responses", "messages>gemini",
-    "gemini>chat", "gemini>responses", "gemini>messages",
     # 同协议：只去掉我们写进历史的签名标记。
     "messages>messages", "responses>responses",
 ]
@@ -50,7 +49,7 @@ label = { zh = "把上一轮的推理带回给 DeepSeek、Kimi、GLM。关掉后
 key = "custom_tools"
 type = "bool"
 default = true
-label = { zh = "转换 Codex 的自定义工具，例如 apply_patch。关掉后按“转不了的工具”处理", en = "Convert Codex custom tools such as apply_patch. Off: treated as tools that cannot be converted" }
+label = { zh = "转换客户端自己执行的专用工具，例如 apply_patch、local_shell 和 Anthropic 的 bash、编辑器。关掉后按“转不了的工具”处理", en = "Convert special tools the client runs itself, such as apply_patch, local_shell and Anthropic's bash and editor. Off: treated as tools that cannot be converted" }
 
 [[setting]]
 key = "cache_marks"

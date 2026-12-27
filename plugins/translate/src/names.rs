@@ -2,14 +2,15 @@
 //! 拼接规则来自 CLIProxyAPI `internal/util/responses_tools.go`（MIT，提交 41c5a70）。
 use elaina_plugin::protocol;
 
+use crate::custom_tools::Form;
 use crate::ir::{Choice, Part, Request, Text};
 
-/// 发给上游的名字和客户端原来的不一样，或者要变回自定义工具。
+/// 发给上游的名字和客户端原来的不一样，或者调用不能写成普通函数。
 pub struct Name {
     sent: String,
     pub name: String,
     pub namespace: Option<String>,
-    pub custom: bool,
+    pub form: Form,
 }
 
 pub struct Names(Vec<Name>);
@@ -22,7 +23,8 @@ impl Names {
 
 pub fn qualified<'a>(namespace: Option<&str>, name: Text<'a>) -> Text<'a> {
     match namespace {
-        None | Some("") => name,
+        // Codex 有时把不属于任何 MCP 的工具放在 functions 组里。
+        None | Some("" | "functions") => name,
         Some(space) if name.starts_with("mcp__") || name.starts_with(&format!("{space}__")) || name == space => name,
         Some(space) if space.ends_with("__") => format!("{space}{name}").into(),
         Some(space) => format!("{space}__{name}").into(),
@@ -43,16 +45,24 @@ fn shorten(name: &mut Text<'_>, limit: usize) {
 pub fn apply(request: &mut Request<'_>, upstream: u8) -> Names {
     let limit = if upstream == protocol::MESSAGES { 128 } else { 64 };
     let mut names = Vec::new();
+    let mut chosen = false;
     for tool in &mut request.tools {
         let name = tool.name.clone();
         tool.name = qualified(tool.namespace.as_deref(), name.clone());
         shorten(&mut tool.name, limit);
-        if tool.name != name || tool.custom || tool.namespace.is_some() {
+        if let Some(Choice::Tool(wanted)) = &mut request.tool_choice
+            && !chosen
+            && *wanted == name
+        {
+            wanted.clone_from(&tool.name);
+            chosen = true;
+        }
+        if tool.name != name || tool.form != Form::Function || tool.namespace.is_some() {
             names.push(Name {
                 sent: tool.name.clone().into_owned(),
                 name: name.into_owned(),
                 namespace: tool.namespace.take().map(Text::into_owned),
-                custom: tool.custom,
+                form: tool.form,
             });
         }
     }

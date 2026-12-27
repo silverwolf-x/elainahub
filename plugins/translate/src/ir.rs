@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use elaina_plugin::protocol;
 
+use crate::custom_tools::Form;
 use crate::json::{Fields, Kind, Node, escape};
 
 pub type Text<'a> = Cow<'a, str>;
@@ -137,7 +138,7 @@ pub struct Tool<'a> {
     /// 参数的 JSON Schema 原文。自定义工具是它的语法。
     pub schema: Text<'a>,
     pub strict: bool,
-    pub custom: bool,
+    pub form: Form,
     pub cache: Option<Mark<'a>>,
 }
 
@@ -246,6 +247,7 @@ pub enum Field {
     Orphan,
     Unanswered,
     FileName,
+    Choice,
 }
 
 impl Field {
@@ -301,6 +303,7 @@ impl Field {
                 "messages[].content[].title",
                 "contents[].parts[].inlineData.displayName",
             ],
+            Field::Choice => ["tool_choice", "tool_choice", "tool_choice", "toolConfig.functionCallingConfig"],
         };
         all[usize::from(client.min(protocol::GEMINI))]
     }
