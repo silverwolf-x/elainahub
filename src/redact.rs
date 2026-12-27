@@ -1,10 +1,21 @@
 //! 落盘前的脱敏。四档规则见 docs/architecture.md 第 13 节，关不掉。
 //! 挡不住藏在陌生响应头里、网关从没见过的秘密。
-use hyper::HeaderMap;
+use std::borrow::Cow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use hyper::HeaderMap;
+use serde_json::Value;
+
+use crate::config::FeatureConfig;
 use crate::secrets::Secrets;
 
 const MAX_VALUE: usize = 256;
+/// 用户在 `record` 里点名要的头，放宽到这么长。
+const MAX_RECORDED: usize = 4096;
+/// 一组头存下来的上限，超出的截断并标记。
+const MAX_TOTAL: usize = 16 * 1024;
+
+pub type HeaderList = Vec<(String, String)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -22,10 +33,20 @@ enum Class {
 
 const SECRET_ENDS: [&str; 4] = ["key", "auth", "authorization", "token"];
 const SECRET_PARTS: [&str; 4] = ["secret", "password", "signature", "cookie"];
-const IDENTITY_PARTS: [&str; 6] = ["account", "organization", "session", "install", "conversation", "turn-state"];
-const IDENTITY: [&str; 4] = ["x-forwarded-for", "x-real-ip", "forwarded", "x-claude-code-agent-id"];
-const SIGNAL_PARTS: [&str; 3] = ["ratelimit", "request-id", "x-codex-"];
-const SIGNALS: [&str; 24] = [
+const IDENTITY_PARTS: [&str; 8] =
+    ["account", "organization", "project", "session", "install", "conversation", "thread", "turn-state"];
+const IDENTITY: [&str; 8] = [
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "traceparent",
+    "x-client-request-id",
+    "x-claude-code-agent-id",
+    "x-codex-turn-metadata",
+    "x-codex-window-id",
+];
+const SIGNAL_PARTS: [&str; 3] = ["ratelimit", "request-id", "x-stainless-"];
+const SIGNALS: [&str; 27] = [
     "accept",
     "accept-encoding",
     "accept-language",
@@ -49,22 +70,84 @@ const SIGNALS: [&str; 24] = [
     "server",
     "transfer-encoding",
     "user-agent",
+    "version",
     "x-claude-code-request-class",
+    "x-codex-beta-features",
+    "x-openai-model",
 ];
 
 fn classify(name: &str) -> Class {
-    if SECRET_ENDS.iter().any(|end| name.ends_with(end)) || SECRET_PARTS.iter().any(|part| name.contains(part)) {
+    let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
+    if SECRET_ENDS.iter().any(|end| name.ends_with(end)) || has(&SECRET_PARTS) {
         Class::Secret
-    } else if IDENTITY.contains(&name) || IDENTITY_PARTS.iter().any(|part| name.contains(part)) {
+    } else if IDENTITY.contains(&name) || has(&IDENTITY_PARTS) {
         Class::Identity
-    } else if SIGNALS.contains(&name) || SIGNAL_PARTS.iter().any(|part| name.contains(part)) {
+    } else if SIGNALS.contains(&name) || has(&SIGNAL_PARTS) {
         Class::Signal
     } else {
         Class::Unknown
     }
 }
 
-fn cut(mut text: String, max: usize) -> String {
+/// `[feature.ft-headers]` 里的设置。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HeaderRules {
+    /// 关掉后不再存新的头，脱敏照做。
+    pub enabled: bool,
+    pub keep_days: u32,
+    /// 不认识的头存原值，否则只存长度。
+    pub show_unknown_response: bool,
+    pub show_unknown_request: bool,
+    /// 小写头名。存原值，但改不了密钥档。
+    pub record: Vec<String>,
+}
+
+static DEFAULT_RULES: HeaderRules = HeaderRules {
+    enabled: true,
+    keep_days: 14,
+    show_unknown_response: true,
+    show_unknown_request: false,
+    record: Vec::new(),
+};
+
+impl Default for HeaderRules {
+    fn default() -> HeaderRules {
+        DEFAULT_RULES.clone()
+    }
+}
+
+impl HeaderRules {
+    pub fn from_feature(feature: Option<&FeatureConfig>) -> Result<HeaderRules, String> {
+        let mut rules = HeaderRules::default();
+        let Some(feature) = feature else { return Ok(rules) };
+        rules.enabled = feature.enabled.unwrap_or(true);
+        for (name, value) in &feature.settings {
+            let show = || match value.as_str() {
+                Some("value") => Ok(true),
+                Some("length") => Ok(false),
+                _ => Err(format!("ft-headers 的 {name} 只能是 value 或 length")),
+            };
+            match name.as_str() {
+                "keep_days" => {
+                    let days = value.as_u64().and_then(|d| u32::try_from(d).ok()).filter(|d| *d > 0);
+                    rules.keep_days = days.ok_or("ft-headers 的 keep_days 要是大于 0 的整数")?;
+                }
+                "unknown_response" => rules.show_unknown_response = show()?,
+                "unknown_request" => rules.show_unknown_request = show()?,
+                "record" => {
+                    let names = value.as_array().ok_or("ft-headers 的 record 要是头名的列表")?;
+                    let lower = |v: &Value| v.as_str().map(str::to_ascii_lowercase);
+                    rules.record =
+                        names.iter().map(lower).collect::<Option<_>>().ok_or("ft-headers 的 record 里只能写头名")?;
+                }
+                _ => {}
+            }
+        }
+        Ok(rules)
+    }
+}
+
+pub(crate) fn cut(mut text: String, max: usize) -> String {
     if text.len() > max {
         text.truncate(text.floor_char_boundary(max));
         text.push('…');
@@ -76,6 +159,7 @@ fn cut(mut text: String, max: usize) -> String {
 pub struct Known<'a> {
     secrets: &'a Secrets,
     given: Vec<String>,
+    rules: &'a HeaderRules,
 }
 
 /// 短于它的客户端头值不当作凭据去匹配正文，否则 `1` 这样的值会盖掉普通文字。它在头里照样隐藏。
@@ -104,42 +188,76 @@ impl<'a> Known<'a> {
             })
             .filter(|value| value.len() >= MIN_GIVEN)
             .collect();
-        Known { secrets, given }
+        Known { secrets, given, rules: &DEFAULT_RULES }
+    }
+
+    pub fn with_rules(self, rules: &'a HeaderRules) -> Known<'a> {
+        Known { rules, ..self }
     }
 
     fn found_in(&self, text: &str) -> bool {
         self.given.iter().any(|value| text.contains(value)) || self.secrets.found_in(text)
     }
+
+    fn header(&self, name: &str, raw: &[u8], side: Side) -> String {
+        let length = || format!("[{} 字节]", raw.len());
+        let recorded = self.rules.record.iter().any(|r| r == name);
+        let show = match classify(name) {
+            Class::Secret => return format!("[已隐藏，{} 字节]", raw.len()),
+            _ if recorded => true,
+            Class::Identity => return format!("#{:016x}", self.secrets.fingerprint(raw)),
+            Class::Signal => true,
+            Class::Unknown if side == Side::Request => self.rules.show_unknown_request,
+            Class::Unknown => self.rules.show_unknown_response,
+        };
+        let lossy = String::from_utf8_lossy(raw);
+        if !show || self.found_in(&lossy) {
+            return length();
+        }
+        let text = if name == "location" { lossy.split(['?', '#']).next().unwrap_or_default() } else { lossy.as_ref() };
+        let mut text = cut(text.to_owned(), if recorded { MAX_RECORDED } else { MAX_VALUE });
+        if matches!(lossy, Cow::Owned(_)) {
+            text.push_str(" [含非 UTF-8 字节]");
+        }
+        text
+    }
 }
 
 /// 时间 O(头数 × (头名长 + 值长 × 密钥数))。在写线程上跑。
-pub fn redact(headers: &HeaderMap, known: &Known<'_>, side: Side) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .map(|(name, value)| {
-            let raw = value.as_bytes();
-            let length = || format!("[{} 字节]", raw.len());
-            let shown = match classify(name.as_str()) {
-                Class::Secret => format!("[已隐藏，{} 字节]", raw.len()),
-                Class::Identity => format!("#{:016x}", known.secrets.fingerprint(raw)),
-                Class::Unknown if side == Side::Request => length(),
-                Class::Signal | Class::Unknown => {
-                    let text = String::from_utf8_lossy(raw).into_owned();
-                    if known.found_in(&text) {
-                        length()
-                    } else if name == "location" {
-                        text.split(['?', '#']).next().unwrap_or_default().to_owned()
-                    } else {
-                        cut(text, MAX_VALUE)
-                    }
-                }
-            };
-            (name.as_str().to_owned(), shown)
-        })
-        .collect()
+pub fn redact(headers: &HeaderMap, known: &Known<'_>, side: Side) -> HeaderList {
+    redact_pairs(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())), known, side)
 }
 
-/// 错误文字和正文：已知密钥换成占位，再截断。
+/// 头名要是小写。出错时整组丢弃，原值不会漏出去。
+pub fn redact_pairs<'h>(
+    headers: impl Iterator<Item = (&'h str, &'h [u8])>,
+    known: &Known<'_>,
+    side: Side,
+) -> HeaderList {
+    let all = || {
+        let mut out = HeaderList::new();
+        let mut total = 0;
+        for (name, raw) in headers {
+            let shown = known.header(name, raw, side);
+            total += name.len() + shown.len();
+            if total > MAX_TOTAL {
+                out.push(("[超过 16 KiB，后面的头没有记录]".to_owned(), String::new()));
+                break;
+            }
+            out.push((name.to_owned(), shown));
+        }
+        out
+    };
+    catch_unwind(AssertUnwindSafe(all)).unwrap_or_else(|_| vec![("[脱敏出错，这组头已丢弃]".to_owned(), String::new())])
+}
+
+/// 只留下凭据头。写不过来时丢掉别的头，但遮盖回显还要用到它们。
+pub fn keep_credentials(headers: &mut HeaderMap) {
+    let kept = headers.iter().filter(|(name, _)| classify(name.as_str()) == Class::Secret);
+    *headers = kept.map(|(name, value)| (name.clone(), value.clone())).collect();
+}
+
+/// 错误文字、正文和上游报告的名字：密钥换成占位，再截断。
 pub fn text(text: String, known: &Known<'_>, max: usize) -> String {
     cut(known.secrets.mask_with(text, &known.given), max)
 }

@@ -2,7 +2,7 @@
 //! 请求路径 O(1)：能不能用只读几个原子量，有冷却时才加锁。规则见 docs/plans/03-accounts.md。
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
@@ -12,17 +12,20 @@ use crate::config::Channel;
 use crate::discover::{self, AuthHeader};
 use crate::secrets::Secrets;
 use crate::types::{
-    AccountConfig, AccountKind, AccountStatus, AccountView, Decision, LimitView, Protocol, QuotaWindow, Scope, Secret,
+    AccountConfig, AccountKind, AccountStatus, AccountView, Decision, HealthRow, LimitView, Protocol, QuotaWindow,
+    Scope, Secret,
 };
 use crate::upstream::Upstreams;
 use crate::{now_ms, oauth, rules};
 
 mod cooling;
+mod health;
 pub(crate) mod quota;
 mod refresh;
 
 pub(crate) use cooling::Block;
 use cooling::{ANY_OP, Cooling, Key};
+use health::Owner;
 
 const RECENT: usize = 13;
 /// 令牌剩不到这么久，请求就等它刷新。
@@ -184,8 +187,9 @@ pub struct Job<'a> {
 }
 
 /// 一个渠道的一个协议地址，带它自己的冷却。改配置后只要地址没变就还是同一个。
-#[derive(Default)]
 pub struct Gate {
+    channel: u32,
+    prefix: Arc<str>,
     cooling: Cooling,
 }
 
@@ -440,7 +444,7 @@ impl Account {
         self.state().recent.iter().copied().collect()
     }
 
-    fn view(&self, gates: &[(Arc<str>, Arc<Gate>)], now_ms: i64) -> AccountView {
+    fn view(&self, gates: &[Arc<Gate>], now_ms: i64) -> AccountView {
         let config = self.config();
         let trouble = self.trouble();
         let job = Job { model: "", op: ANY_OP, login: 0 };
@@ -459,7 +463,8 @@ impl Account {
                 (false, _) => limit(format!("模型 {model}"), block),
             }
         }
-        for (prefix, gate) in gates {
+        for gate in gates {
+            let prefix = &gate.prefix;
             for (model, _, block) in gate.cooling.active(now_ms) {
                 limit(
                     if model.is_empty() { format!("地址 {prefix}") } else { format!("地址 {prefix} 的 {model}") },
@@ -571,7 +576,7 @@ impl Drop for InFlight {
     }
 }
 
-type Gates = HashMap<u32, Vec<(Arc<str>, Arc<Gate>)>>;
+type Gates = HashMap<u32, Vec<Arc<Gate>>>;
 
 struct Core {
     secrets: Arc<Secrets>,
@@ -584,6 +589,8 @@ struct Core {
     /// 有账号变了，叫醒后台重新算到期时间。
     wake: Notify,
     freed: Arc<Notify>,
+    /// 存一条要跨重启的冷却。
+    save: OnceLock<Box<dyn Fn(HealthRow) + Send + Sync>>,
 }
 
 /// 导入一个账号之前，先看是不是已经有了。
@@ -609,6 +616,7 @@ impl Pool {
             swap: Mutex::default(),
             wake: Notify::new(),
             freed: Arc::default(),
+            save: OnceLock::new(),
         }))
     }
 
@@ -646,11 +654,11 @@ impl Pool {
     pub(crate) fn gate(&self, channel: u32, prefix: &Arc<str>) -> Arc<Gate> {
         let mut gates = lock(&self.0.gates);
         let gates = gates.entry(channel).or_default();
-        if let Some((_, gate)) = gates.iter().find(|(p, _)| p == prefix) {
+        if let Some(gate) = gates.iter().find(|gate| gate.prefix == *prefix) {
             return gate.clone();
         }
-        let gate = Arc::<Gate>::default();
-        gates.push((prefix.clone(), gate.clone()));
+        let gate = Arc::new(Gate { channel, prefix: prefix.clone(), cooling: Cooling::default() });
+        gates.push(gate.clone());
         gate
     }
 
@@ -771,13 +779,17 @@ impl Pool {
             let why = format!("连续 {MAX_REFUSED} 次被上游拒绝（401），已停用");
             a.stop(AuthError::NeedsLogin(why));
         }
-        let (cooling, key) = match d.scope {
+        let (cooling, key, owner) = match d.scope {
             Scope::None => return,
-            Scope::Endpoint => (&gate.cooling, Key { login: 0, model: "", op: ANY_OP }),
-            Scope::Route => (&gate.cooling, Key { login: 0, model: job.model, op: ANY_OP }),
-            Scope::Account | Scope::AccountModel => (&a.cooling, a.key(job, d.scope)),
+            Scope::Endpoint => (&gate.cooling, Key { login: 0, model: "", op: ANY_OP }, Owner::Gate(gate)),
+            Scope::Route => (&gate.cooling, Key { login: 0, model: job.model, op: ANY_OP }, Owner::Gate(gate)),
+            Scope::Account | Scope::AccountModel => (&a.cooling, a.key(job, d.scope), Owner::Account(a)),
         };
-        cooling.punish(key, d.rule, d.until_ms, started_ms, now_ms);
+        if cooling.punish(key, d.rule, d.until_ms, started_ms, now_ms)
+            && let Some(until_ms) = d.until_ms
+        {
+            self.0.save(owner, key, until_ms, d.rule);
+        }
     }
 
     pub fn succeed(&self, a: &Account, gate: &Gate, job: &Job<'_>, headers: &HeaderMap) {
@@ -810,11 +822,11 @@ impl Pool {
     /// 解除冷却和停用，连同渠道地址上的冷却。
     pub fn reset(&self, id: u32) {
         let Some(account) = self.get(id) else { return };
-        account.cooling.reset();
+        account.cooling.reset(|key| self.0.save(Owner::Account(&account), key, 0, 0));
         account.retry_ms.store(0, Relaxed);
         account.revive();
-        for (_, gate) in lock(&self.0.gates).get(&account.channel).into_iter().flatten() {
-            gate.cooling.reset();
+        for gate in lock(&self.0.gates).get(&account.channel).into_iter().flatten() {
+            gate.cooling.reset(|key| self.0.save(Owner::Gate(gate), key, 0, 0));
         }
         self.0.wake.notify_one();
     }

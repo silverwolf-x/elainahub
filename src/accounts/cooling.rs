@@ -87,10 +87,10 @@ impl Cooling {
         active.max_by_key(|b| (b.sure, b.until_ms))
     }
 
-    /// `stated` 是上游明确给的恢复时间，没有就按表退避。
-    pub(super) fn punish(&self, key: Key<'_>, rule: u8, stated: Option<i64>, started_ms: i64, now_ms: i64) {
+    /// `stated` 是上游明确给的恢复时间，没有就按表退避。返回是不是记下了更晚的明确时间。
+    pub(super) fn punish(&self, key: Key<'_>, rule: u8, stated: Option<i64>, started_ms: i64, now_ms: i64) -> bool {
         if stated.is_some_and(|until| until <= now_ms) {
-            return;
+            return false;
         }
         let mut marks = self.marks();
         let at = marks.iter().position(|m| m.is(key)).unwrap_or_else(|| {
@@ -103,9 +103,11 @@ impl Cooling {
             marks.len() - 1
         });
         let mark = &mut marks[at];
+        let mut later = false;
         match stated {
             Some(until_ms) => {
-                if !(mark.block.sure && mark.block.until_ms >= until_ms) {
+                later = !(mark.block.sure && mark.block.until_ms >= until_ms);
+                if later {
                     mark.block = Block { until_ms, sure: true, rule };
                 }
             }
@@ -123,6 +125,7 @@ impl Cooling {
             }
         }
         self.publish(&marks);
+        later
     }
 
     /// 成功一次：失败计数和猜测的冷却作废，上游明确说的留着。
@@ -135,10 +138,13 @@ impl Cooling {
         self.publish(&marks);
     }
 
-    pub(super) fn reset(&self) {
-        let mut marks = self.marks();
-        marks.clear();
-        self.publish(&marks);
+    /// 全部作废，把其中明确的交给 `forget`。
+    pub(super) fn reset(&self, forget: impl Fn(Key<'_>)) {
+        let marks = std::mem::take(&mut *self.marks());
+        self.publish(&[]);
+        for m in marks.iter().filter(|m| m.block.sure) {
+            forget(Key { login: m.login, model: &m.model, op: m.op });
+        }
     }
 
     /// 正在生效的，给界面看：模型、是不是整体、冷却。
