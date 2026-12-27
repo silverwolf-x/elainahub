@@ -70,6 +70,10 @@ function accountRow(channel, account, guard) {
     (account.limited || []).map(limit => h('span.sub.wrap', { key: limit.what }, t('{0} 暂时不用，{1}恢复', limit.what, until(limit.until_ms)))),
     health(account.recent),
     quota(account.windows),
+    account.note && h('span.sub.wrap', account.note),
+    account.plan_expires_ms && h('span.sub', t('订阅到 {0}', moment(account.plan_expires_ms))),
+    account.reset_credits && h('span.sub', t('重置券 {0} 张', account.reset_credits.available)),
+    account.usage_error && h('span.err.sub.wrap', t('额度查询失败：{0}', account.usage_error)),
     account.kind === 'api_key' && balanceLine(account),
     account.kind === 'codex' && guardLine(account, guard),
     account.status.state === 'needs_login' && subscription(account) && h('div', h('button', { onclick: () => loginDialog(channel.id, account.kind) }, t('重新登录'))),
@@ -142,10 +146,26 @@ function accountDialog(channelId, id) {
         quota(account.windows), trouble(key),
         h('div.row', 
           ['cooling', 'restricted', 'needs_login'].includes(account.status.state) || account.limited?.length ? act('reset', t('清掉冷却'), t('马上再试这个账号')) : null,
-          subscription(account) && [act('usage', t('查额度'), t('问官方还剩多少，不耗额度')), act('refresh', t('刷新令牌')), h('button', { onclick: () => loginDialog(channelId, account.kind) }, t('重新登录'))],
+          subscription(account) && [act('usage', t('查额度'), t('问官方还剩多少，不耗额度')), act('refresh', t('刷新令牌')),
+            account.reset_credits?.available > 0 && h('button', { onclick: async () => {
+              if (!await ask({ title: t('用一张重置券'), text: t('用掉就收不回来。确定现在用吗？'), yes: t('用一张'), danger: false })) return;
+              await run(key, async () => {
+                const { message } = await api('POST', 'accounts/' + id + '/reset-credit');
+                await refresh();
+                toast(message);
+              });
+            } }, t('用重置券')),
+            account.kind !== 'api_key' && action(t('导出'), key, async () => {
+              const { content } = await api('POST', 'accounts/export', { ids: [id] });
+              const link = h('a', { href: URL.createObjectURL(new Blob([content], { type: 'application/json' })), download: 'account-' + id + '.json' });
+              link.click();
+              URL.revokeObjectURL(link.href);
+              toast(t('文件里是登录令牌，别发给别人；导出后两边共用一个刷新令牌。'));
+            }, { title: t('换电脑时用') }), h('button', { onclick: () => loginDialog(channelId, account.kind) }, t('重新登录'))],
           pluginActions('account', { account: id, channel: channelId })),
         form('edit' + id, [
           { path: path('label'), type: 'text', label: t('名称'), value: account.label },
+          { path: path('note'), type: 'text', label: t('备注'), value: account.note },
           account.kind === 'api_key' && { path: path('secret'), type: 'secret', label: t('换一把密钥'), was: account.key_tail, placeholder: account.key_tail ? t('现在的以 {0} 结尾', account.key_tail) : '' },
           { path: path('priority'), type: 'int', label: t('优先级'), value: account.priority, min: 0, max: 65535, hint: t('选「用完一个再换」时，小的先用。') },
           { path: path('weight'), type: 'int', label: t('权重'), value: account.weight, min: 0, max: 65535, hint: t('选「轮询」时，大的多用。') },

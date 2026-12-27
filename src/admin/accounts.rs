@@ -418,6 +418,7 @@ pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
             Ok(String::new())
         }
         "test" => app.pool.test(app, id).await,
+        "reset-credit" => app.pool.use_reset_credit(id).await,
         "refresh" => app.pool.refresh(id).await.map(|()| "令牌已刷新".into()),
         _ => app.pool.usage(id).await.map(|()| "额度已更新".into()),
     };

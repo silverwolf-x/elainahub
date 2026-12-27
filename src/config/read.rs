@@ -260,6 +260,7 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         "rpm",
         "proxy",
         "headers",
+        "note",
     ])?;
     let id = node.id()?;
     let mut headers = node.map("headers")?;
@@ -285,6 +286,7 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         rpm: node.number("rpm", 0, "0 到 4294967295")?,
         proxy: proxy(node, secret)?,
         headers,
+        note: node.text("note")?,
     })
 }
 

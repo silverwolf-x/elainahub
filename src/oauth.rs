@@ -20,7 +20,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::accounts::quota;
 use crate::config::random_hex;
 use crate::now_ms;
-use crate::types::{AccountKind, Cause, LoginStatus, OAuthTokens, Protocol, QuotaWindow, Secret};
+use crate::types::{AccountKind, Cause, LoginStatus, OAuthTokens, Protocol, QuotaWindow, ResetCredits, Secret};
 use crate::upstream::{HttpClient, Upstreams, explain};
 
 /// 把官方地址全部指到本机的假服务器，只给测试用。只认 `http://127.0.0.1:端口`，
@@ -403,6 +403,52 @@ pub(crate) async fn usage(
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     let windows = if kind == AccountKind::Codex { codex_windows(&body) } else { claude_windows(&body) };
     if windows.is_empty() { Err((200, "用量接口的回复里没有认识的额度".into())) } else { Ok(windows) }
+}
+
+/// Codex 账号接口和用量接口在同一处：`…/wham/usage` 旁边。路径和字段照 codex-proxy-rs。
+fn beside_usage(tail: &str) -> String {
+    let usage = &endpoints().codex.usage;
+    format!("{}/{tail}", usage.strip_suffix("/usage").unwrap_or(usage))
+}
+
+async fn get_json(client: &HttpClient, url: &str, headers: HeaderMap) -> Option<Value> {
+    let reply = call(client, Method::GET, url, headers, String::new()).await.ok()?;
+    if reply.status != 200 {
+        return None;
+    }
+    serde_json::from_slice(&reply.body).ok()
+}
+
+/// 订阅到期时间。只用来显示，查不到就是空。
+pub(crate) async fn subscription(client: &HttpClient, headers: HeaderMap, account: &str) -> Option<i64> {
+    let usage = &endpoints().codex.usage;
+    let base = usage.strip_suffix("/wham/usage").or_else(|| usage.strip_suffix("/usage"))?;
+    let url = format!("{base}/subscriptions?account_id={}", utf8_percent_encode(account, PLAIN));
+    crate::rules::date_ms(get_json(client, &url, headers).await?["active_until"].as_str()?)
+}
+
+pub(crate) async fn reset_credits(client: &HttpClient, headers: HeaderMap) -> Option<ResetCredits> {
+    let body = get_json(client, &beside_usage("rate-limit-reset-credits"), headers).await?;
+    let credits = body["credits"].as_array().into_iter().flatten();
+    let expires = credits.filter_map(|c| crate::rules::date_ms(c["expires_at"].as_str()?));
+    Some(ResetCredits { available: body["available_count"].as_u64()?, expires_ms: expires.min() })
+}
+
+/// 用掉一张重置券。不重试：没收到回复时不知道用没用掉。
+pub(crate) async fn consume_reset_credit(client: &HttpClient, mut headers: HeaderMap) -> Result<String, String> {
+    let id = random_hex(16)?;
+    let id = format!("{}-{}-4{}-a{}-{}", &id[..8], &id[8..12], &id[13..16], &id[17..20], &id[20..]);
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let body = serde_json::json!({ "redeem_request_id": id }).to_string();
+    let url = beside_usage("rate-limit-reset-credits/consume");
+    let reply = call(client, Method::POST, &url, headers, body)
+        .await
+        .map_err(|e| format!("结果不明，先看剩余张数再决定要不要再用：{}", e.text()))?;
+    if reply.status != 200 {
+        return Err(format!("上游返回 {}", describe(reply.status, &error_code(&reply.body))));
+    }
+    let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+    body["code"].as_str().map(str::to_owned).ok_or_else(|| "回复看不懂，先看剩余张数".into())
 }
 
 fn codex_windows(body: &Value) -> Vec<QuotaWindow> {
