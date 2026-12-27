@@ -259,3 +259,19 @@ input,select,textarea{font-size:16px}
 .charts{grid-template-columns:minmax(0,1fr)}
 }
 @media (prefers-reduced-motion:reduce){*,::before,::after,::backdrop{animation:none!important;transition:none!important}button:active:not(:disabled){transform:none}}
+
+/* 模型页：一行一个模型 */
+.models-vendor,.models-row{display:grid;gap:var(--s2);align-items:center;padding:var(--s2) var(--s3)}
+.models-vendor{grid-template-columns:minmax(0,1fr) auto;font-weight:600}
+.models-vendor button{justify-self:start}
+.models-row{grid-template-columns:minmax(0,1fr) auto 7em auto;border-top:1px solid var(--line)}
+.models-row>button{justify-self:start;text-align:left}
+.models-row.stray{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 12em auto}
+.models-detail{padding:var(--s2) var(--s3) var(--s3)}
+@media (max-width:640px){
+.models-row{grid-template-columns:minmax(0,1fr) auto}
+.models-row>:nth-child(1){grid-area:1/1}
+.models-row>:last-child{grid-area:1/2}
+.models-row>:nth-child(2){grid-area:2/1/auto/3}
+.models-row>:nth-child(3){grid-area:3/1/auto/3}
+}
