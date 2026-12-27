@@ -120,7 +120,7 @@ impl Core {
         a.state().token.spent.contains(&self.secrets.fingerprint(refresh.as_bytes()))
     }
 
-    fn current(&self, a: &Arc<Account>) -> bool {
+    pub(super) fn current(&self, a: &Arc<Account>) -> bool {
         read(&self.accounts).get(&a.id).is_some_and(|now| Arc::ptr_eq(now, a))
     }
 
