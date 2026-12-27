@@ -44,7 +44,9 @@ function guardLine(account, found) {
   const key = 'guard' + account.id;
   const word = { clear: t('没有降智'), suspect: t('可疑'), degraded: t('降智了'), unknown: t('还没测') }[found.state] || found.state;
   const act = name => async () => {
-    await api('POST', 'guard/' + account.id + '/' + name);
+    const answer = await api('POST', 'guard/' + account.id + '/' + name);
+    // 网关不肯检测时回 200 和原因，当错误写在原处。
+    if (answer?.['没有发出请求']) throw new Error(answer['没有发出请求']);
     await load('guard');
   };
   return [h('div.row', badge(found.avoided ? t('{0}，已避开', word) : word, found.state === 'degraded' ? 'bad' : ''),

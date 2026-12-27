@@ -49,7 +49,10 @@ function checkBox() {
     const began = Date.now();
     const target = { upstream: channel.id, account: Number(account), ...(!codex && model && { model }) };
     let answer;
-    if (codex) await api('POST', 'guard/' + account + '/check', { methods: method === 'both' ? ['audio', 'top_p'] : [method] });
+    if (codex) {
+      const sent = await api('POST', 'guard/' + account + '/check', { methods: method === 'both' ? ['audio', 'top_p'] : [method] });
+      if (sent?.['没有发出请求']) throw new Error(sent['没有发出请求']);
+    }
     else if (kind === 'hidden') await api('POST', 'upstreams/' + channel.id + '/rediscover', { hidden_only: true, account: Number(account), model: model || undefined });
     else answer = await api('POST', 'plugins/' + encodeURIComponent(kind) + '/action/check', { account: Number(account), channel: channel.id, model: model || undefined });
     let text;
