@@ -105,6 +105,11 @@ job_lint() {
   local failed=0
   cargo fmt --all
   git diff --exit-code --output=fmt.patch || { failed=1; echo "::error::格式不对，补丁在 fmt.patch"; }
+  # 这些目标在清单里写了 test = false，里面的单元测试不会跑，也不会报错。
+  if git grep -nE '#\[(cfg\(test|(tokio::)?test)' -- 'plugins/*/src/*' 'sdk/src/*' src/main.rs; then
+    failed=1
+    echo "::error::上面的单元测试不会跑。先删掉它的 Cargo.toml 里的 test = false，再删掉这条检查里的路径"
+  fi
   cargo clippy --workspace --all-targets --features sample -- -D warnings || failed=1
   # 一个插件都不带。库里的单元测试上面查过了，不再编一遍。
   cargo clippy --no-default-features "${targets[@]}" -- -D warnings || failed=1
