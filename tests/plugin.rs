@@ -150,7 +150,6 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
             account_id: 8,
             channel: "c".into(),
             account: "a".into(),
-            price_permille: 1000,
             protocol: Protocol::Messages,
             transport: Transport::Sse,
             model_sent: "used".into(),

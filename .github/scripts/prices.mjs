@@ -17,6 +17,14 @@ const VENDORS = [
   ["moonshot", "moonshotai"], ["zai", "zai"], ["minimax", "minimax"], ["xai", "xai"],
   ["xiaomi_mimo", "xiaomi"], ["meta", "meta"], ["mistral", "mistral"], ["dashscope", "alibaba"],
 ];
+// 模型名自己说明是谁家的。别家也会托管它，价格不是官方价，原厂没有列出时也不能拿来顶替。
+const BRANDS = [
+  [/^claude/, "anthropic"], [/^(gpt|chatgpt|codex|o\d)/, "openai"], [/^(gemini|gemma)/, "google"], [/^deepseek/, "deepseek"],
+  [/^(kimi|moonshot)/, "moonshotai"], [/^(zai-)?glm/, "zai"], [/^minimax/, "minimax"], [/^grok/, "xai"],
+  [/^mimo/, "xiaomi"], [/^(llama|muse)/, "meta"], [/^(mistral|ministral|magistral|codestral|devstral|pixtral|voxtral)/, "mistral"],
+  [/^(qwen|qwq|qvq)/, "alibaba"],
+];
+const hosted = (name, vendor) => BRANDS.some(([mark, owner]) => owner !== vendor && mark.test(name));
 const NOT_TEXT = /^ft:|container|audio|realtime|tts|image|live|lyria|robotics|omni|transcribe|deep-research/;
 const DIFFER = 0.01; // 两个来源相差超过它就不自动更新
 const JUMP = 0.5; // 一次变化超过它就不自动更新
@@ -103,6 +111,7 @@ function fromLitellm() {
     for (const [key, raw] of Object.entries(litellm)) {
       const name = bare(key);
       if (raw.litellm_provider !== provider || !["chat", "responses"].includes(raw.mode) || NOT_TEXT.test(name)) continue;
+      if (hosted(name, vendor)) continue;
       // 别家托管的同一个模型不收。
       const owner = owners.get(plain(name)) ?? vendor;
       if (owner !== vendor) continue;
@@ -142,6 +151,9 @@ function jump(before, after) {
 }
 
 const found = fromLitellm();
+// 早先误收的托管价要删掉，不能当作“来源里已经没有”留着。
+const wrong = Object.keys(table.models).filter((name) => hosted(name, table.models[name].vendor));
+for (const name of wrong) delete table.models[name];
 const known = Object.keys(table.models);
 const still = known.filter((name) => found.has(name)).length;
 if (still < known.length * MIN_KEPT) throw new Error(`LiteLLM 里只剩 ${still}/${known.length} 个现有模型，来源可能坏了，不更新`);
@@ -178,7 +190,7 @@ const gone = known.filter((name) => !found.has(name));
 
 if (held.length) console.log(`::warning::${held.length} 个模型的价格没有自动更新，见运行摘要`);
 
-const touched = added.length + changed.length > 0;
+const touched = added.length + changed.length + wrong.length > 0;
 const lines = Object.keys(models).sort().map((name) => `    ${JSON.stringify(name)}: ${JSON.stringify(models[name])}`);
 const text = `{
   "about": "由 .github/scripts/prices.mjs 生成。单位是每一百万 token 多少美元。来源 LiteLLM（MIT）和 models.dev（MIT）",
@@ -197,6 +209,7 @@ const fresh = added.length > 40 ? [...added.slice(0, 40), `另外 ${added.length
 writeFileSync(reportPath, [
   `共 ${lines.length} 个模型，压缩后 ${packed} 字节。${checked} 个有 models.dev 对照，其余只有 LiteLLM 一个来源。\n`,
   section("没有自动更新，要人看", held),
+  section("不是原厂的价，已删掉", wrong),
   section("改了价", changed),
   section("新收录", fresh),
   section("来源里已经没有，保留旧价", gone),

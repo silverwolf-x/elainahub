@@ -5,14 +5,22 @@
 //! 金额是整数，单位是十亿分之一美元。
 mod names;
 mod prices;
+mod table;
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use elaina_plugin::{Host, Live, Out, Plugin, RecordView, Str, Tokens, TryView, clock, hook, operation, plugin};
+use elaina_plugin::{
+    Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, clock, hook, op, operation, plugin, task,
+};
 use serde_json::{Value as Json, json};
 
-use prices::{Manual, Price, Rates, Terms, Tier, find};
+use prices::{Manual, Price, Terms, find};
+use table::{Rates, Table, Tier};
+
+/// 联不上网时用的那份。
+const EMBEDDED: &str = include_str!("../../../assets/prices.json");
 
 const HOUR_MS: i64 = 3_600_000;
 /// `Tokens::state` 的值。
@@ -46,9 +54,9 @@ fn charge(tokens: &Tokens, rates: &Rates) -> (u128, bool) {
     (total, guessed)
 }
 
-/// 乘渠道倍率（千分比），四舍五入到纳美元。放不下就封顶。
-fn nano(pico: u128, permille: u32) -> (i64, bool) {
-    let nano = (pico * u128::from(permille) + 500_000) / 1_000_000;
+/// 四舍五入到纳美元。放不下就封顶。
+fn nano(pico: u128) -> (i64, bool) {
+    let nano = (pico + 500) / 1000;
     i64::try_from(nano).map_or((i64::MAX, true), |v| (v, false))
 }
 
@@ -58,7 +66,6 @@ struct Bill {
     account: u32,
     cost: Option<i64>,
     price: Option<i64>,
-    permille: u32,
     state: State,
 }
 
@@ -90,8 +97,7 @@ struct Cost {
     manual: Live<Manual>,
     /// 确认已在 `ft_cost_price` 里的编号。
     stored: Mutex<HashSet<i64>>,
-    /// 渠道最近一次的倍率。丢了明细的合并记录不带倍率，用它补。
-    permille: Mutex<HashMap<u32, u32>>,
+    table: Live<Table>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -109,7 +115,7 @@ fn fingerprint(model: &str, price: &Price) -> i64 {
     let mut eat = |bytes: &[u8]| {
         hash = bytes.iter().fold(hash, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
     };
-    for text in [model, price.source, &price.note] {
+    for text in [model, &price.source, &price.note] {
         eat(&(text.len() as u64).to_le_bytes());
         eat(text.as_bytes());
     }
@@ -142,6 +148,20 @@ fn add(view: &RecordView<'_>, bill: &Bill, model: &str, new: Hour, out: &Out) {
 }
 
 impl Cost {
+    /// 换上下载的价表。升级程序后，内嵌的可能比上次下载的新，那就不换。
+    fn renew(&self, data: Str<'_>) -> Result<(), String> {
+        let table = Table::parse(Cow::Owned(data.text().ok_or("价表不是文字")?.to_owned()))?;
+        let now = self.table.get();
+        // 少了一大半，多半是来源坏了。
+        if table.models.len() * 2 < now.models.len() {
+            return Err(format!("价表里只有 {} 个模型，现在用的有 {} 个", table.models.len(), now.models.len()));
+        }
+        if table.updated >= now.updated {
+            self.table.set(table);
+        }
+        Ok(())
+    }
+
     /// 记下用到的单价，返回编号。平时只查一次内存；每种单价头两次要查一次库。
     fn price_id(&self, model: &str, price: &Price, time_ms: i64, out: &Out) -> Result<i64, String> {
         let id = fingerprint(model, price);
@@ -161,7 +181,7 @@ impl Cost {
                 "write_1h": r.write_1h.map(dollars), "out": dollars(r.output), "note": price.note,
             })
             .to_string();
-            let row = [id.into(), time_ms.into(), model.into(), price.source.into(), rates.as_str().into()];
+            let row = [id.into(), time_ms.into(), model.into(), (&*price.source).into(), rates.as_str().into()];
             out.row("price", &row);
         }
         Ok(id)
@@ -171,11 +191,11 @@ impl Cost {
         if tokens.state == MISSING {
             return Ok(Bill { state: State::Unknown, ..blank });
         }
-        let Some(price) = find(&self.manual.get(), blank.channel, model, terms) else {
+        let Some(price) = find(&self.manual.get(), &self.table.get(), blank.channel, model, terms) else {
             return Ok(Bill { state: State::Unpriced, ..blank });
         };
         let (pico, guessed) = charge(tokens, &price.rates);
-        let (cost, capped) = nano(pico, blank.permille);
+        let (cost, capped) = nano(pico);
         let state = match (capped, tokens.state, guessed) {
             (true, ..) => State::Capped,
             (_, PARTIAL, _) => State::Partial,
@@ -187,12 +207,11 @@ impl Cost {
 
     /// 失败的尝试没报用量就当作没计费。成功却没报用量的，金额未知。
     fn attempt(&self, view: &RecordView<'_>, t: &TryView<'_>, out: &Out) -> Result<Option<Bill>, String> {
-        lock(&self.permille).insert(t.channel, t.price_permille);
         if t.tokens.state == MISSING && !(200..300).contains(&t.status) {
             return Ok(None);
         }
         // 按上游报的档位计价，没报才看请求里写的。
-        let tier = [t.tier_reported, t.tier_sent].iter().find_map(Str::text).map_or(Tier::Standard, Tier::of);
+        let tier = [t.tier_reported, t.tier_sent].iter().find_map(Str::text).map_or(Tier::Standard, |name| Tier::known(name).unwrap_or(Tier::Standard));
         let n = &t.tokens;
         let context = n.input.saturating_add(n.cache_read).saturating_add(n.cache_write);
         let terms = Terms { tier, context, time_ms: view.time_ms };
@@ -201,7 +220,6 @@ impl Cost {
             account: t.account,
             cost: None,
             price: None,
-            permille: t.price_permille,
             state: State::Unknown,
         };
         let bill = self.bill(t.model_sent.text().unwrap_or_default(), n, terms, blank, out)?;
@@ -213,7 +231,6 @@ impl Cost {
                 t.seq.into(),
                 bill.cost.into(),
                 bill.price.into(),
-                bill.permille.into(),
                 (bill.state as u8).into(),
             ],
         );
@@ -222,11 +239,12 @@ impl Cost {
 }
 
 impl Plugin for Cost {
-    const HOOKS: u32 = hook::RECORD;
+    const HOOKS: u32 = hook::RECORD | hook::TASK;
     type Convert = ();
 
     fn create(host: Host, text: &str) -> Result<Self, String> {
-        Ok(Cost { host, manual: Live::new(settings(text)?), stored: Mutex::default(), permille: Mutex::default() })
+        let table = Table::parse(Cow::Borrowed(EMBEDDED))?;
+        Ok(Cost { host, manual: Live::new(settings(text)?), stored: Mutex::default(), table: Live::new(table) })
     }
 
     fn configure(&self, text: &str) -> Result<(), String> {
@@ -234,7 +252,25 @@ impl Plugin for Cost {
         Ok(())
     }
 
-    /// 时间 O(尝试数 × log 模型数)。
+    /// 收下载的价表，或把正在用的价表给界面看。
+    fn task(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
+        let answer = match (view.kind, view.name.text()) {
+            (task::FEED, Some("prices")) => match self.renew(view.data) {
+                Ok(()) => return Ok(()),
+                Err(why) => Json::from(why),
+            },
+            (task::ACTION, Some("prices")) => {
+                let table = self.table.get();
+                let mut all: Json = serde_json::from_str(&table.text).map_err(|e| e.to_string())?;
+                json!({ "updated": &*table.updated, "models": all["models"].take() })
+            }
+            _ => return Ok(()),
+        };
+        out.put(op::RESULT, 0, answer.to_string().as_str().into(), Str::NONE);
+        Ok(())
+    }
+
+    /// 时间 O(尝试数 × 档数)。
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
         if view.detail_lost > 0 {
             let model = view.request.model.text().unwrap_or_default();
@@ -243,7 +279,6 @@ impl Plugin for Cost {
                 account: view.account,
                 cost: None,
                 price: None,
-                permille: lock(&self.permille).get(&view.channel).copied().unwrap_or(1000),
                 state: State::Unknown,
             };
             // 合起来的用量超过长上下文的门槛，不说明单个请求超过。档位也不知道。都按标准价。

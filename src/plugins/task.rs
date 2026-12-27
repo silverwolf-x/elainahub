@@ -257,7 +257,6 @@ fn log(
         account_id: account.id,
         channel: channel.name.as_str().into(),
         account: account.config().label.as_str().into(),
-        price_permille: channel.price_permille,
         protocol,
         transport: Transport::Http,
         model_sent: model,

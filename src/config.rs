@@ -78,8 +78,6 @@ pub struct Channel {
     pub sticky: bool,
     pub proxy: String,
     pub allow_private: bool,
-    /// 中转倍率，千分比。
-    pub price_permille: u32,
     pub aliases: BTreeMap<String, String>,
     pub accounts: Vec<AccountConfig>,
     /// 用户填的地址，重新发现时从它开始。空串表示只用手写的端点。

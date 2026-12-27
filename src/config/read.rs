@@ -300,6 +300,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         "sticky",
         "proxy",
         "allow_private",
+        // 旧版的中转倍率。认得它才不会报错，不再起作用。
         "price_permille",
         "aliases",
         "account",
@@ -362,7 +363,6 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         sticky: node.flag("sticky")?.unwrap_or(true),
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
-        price_permille: node.number("price_permille", 1000, "0 到 4294967295")?,
         aliases: node.map("aliases")?,
         accounts: node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?,
         base_url,
