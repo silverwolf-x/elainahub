@@ -177,7 +177,9 @@ pub(crate) fn origin(refresh: &str) -> String {
 pub(crate) fn same_account(a: &OAuthTokens, b: &OAuthTokens) -> bool {
     let known = !a.subject.is_empty() && a.subject == b.subject;
     let mail = a.email.is_empty() || b.email.is_empty() || a.email.eq_ignore_ascii_case(&b.email);
-    (known && mail) || (!a.refresh.is_empty() && a.refresh == b.refresh) || (!a.origin.is_empty() && a.origin == b.origin)
+    (known && mail)
+        || (!a.refresh.is_empty() && a.refresh == b.refresh)
+        || (!a.origin.is_empty() && a.origin == b.origin)
 }
 
 /// 令牌的载荷。只解码不验签：它来自刚完成的 TLS 连接，或者用户自己给的文件。
@@ -343,7 +345,9 @@ pub(crate) async fn refresh(
         return Err(RefreshError::Later("这种账号没有可以刷新的令牌".into(), None));
     };
     if old.refresh.is_empty() {
-        return Err(RefreshError::Login("长期令牌失效了，没法刷新。请重新运行 claude setup-token，再粘贴新令牌".into()));
+        return Err(RefreshError::Login(
+            "长期令牌失效了，没法刷新。请重新运行 claude setup-token，再粘贴新令牌".into(),
+        ));
     }
     let fields = [
         ("client_id", login.client),

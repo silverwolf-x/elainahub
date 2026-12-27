@@ -117,10 +117,15 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
     fields.entry("name").or_insert_with(|| preset.name.as_str().into());
     fields.entry("base_url").or_insert_with(|| preset.base_url.as_str().into());
     let mut made = add(app, fields)?;
-    let channel = made["id"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| Failure::bad("渠道没有建好"))?;
+    let channel =
+        made["id"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| Failure::bad("渠道没有建好"))?;
     let finished = match login.as_str() {
         "client" => {
-            let new = accounts::NewAccounts { keys: String::new(), kind: Some(AccountKind::ClientLogin), label: String::new() };
+            let new = accounts::NewAccounts {
+                keys: String::new(),
+                kind: Some(AccountKind::ClientLogin),
+                label: String::new(),
+            };
             accounts::add(app, channel, new).map(|report| made["accounts"] = report)
         }
         "oauth" => {
