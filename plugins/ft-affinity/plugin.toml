@@ -1,8 +1,9 @@
 id = "ft-affinity"
 version = "0.1.0"
 order = 300
-name = { zh = "粘性会话", en = "Sticky sessions" }
-about = { zh = "同一个会话一直用同一个账号，提示词缓存不浪费。那个账号用不了时换一个，之后留在新账号。", en = "Keeps a session on one account so its prompt cache is reused. If that account is unavailable, the session moves and stays on the new one." }
+group = "route"
+name = { zh = "会话固定账号", en = "Sticky sessions" }
+about = { zh = "同一个会话一直用同一个账号，缓存不浪费。", en = "Keeps a conversation on one account so its cache is reused." }
 default = true
 
 [[setting]]

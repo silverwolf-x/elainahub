@@ -1,8 +1,9 @@
 id = "ft-turnstate"
 version = "0.1.0"
 order = 400
+group = "route"
 name = { zh = "会话状态隔离", en = "Turn state isolation" }
-about = { zh = "Codex 会带回上游发的会话状态。换了账号，或不知道是谁发的，就删掉它。关掉会违反官方约定。", en = "Codex echoes the turn state an upstream issued. It is dropped when the account changed or the issuer is unknown. Turning this off breaks the official contract." }
+about = { zh = "换账号时删掉上一个账号留下的 Codex 会话状态。", en = "Drops Codex session state left by another account." }
 default = true
 on_error = "fail"
 

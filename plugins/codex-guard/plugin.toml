@@ -1,10 +1,11 @@
 id = "codex-guard"
 version = "0.1.0"
 order = 1030
+group = "detect"
 default = true
 tick = true
 name = { zh = "Codex 防降智", en = "Codex downgrade guard" }
-about = { zh = "平时只看响应。有可疑信号时向那个 Codex 账号发检测请求（会用掉额度，都写进请求记录），连着两轮有降智特征就先用别的账号，之后定时再测，正常了自动放回。没有别的账号时照样用它。规则来自社区经验，绑定 gpt-6.3-astra，不能证明降智。", en = "Normally only reads responses. On a suspicious signal it sends check requests to that Codex account (they use quota and are logged). After two rounds with downgrade signs other accounts go first; it is rechecked on a timer and put back once normal. With no other account it is still used. The rules are community experience tied to gpt-6.3-astra, not proof." }
+about = { zh = "发现 Codex 账号像被降级时，复测并先用别的账号。", en = "Rechecks a Codex account that looks downgraded and uses others first." }
 
 [[source]]
 repo = "https://github.com/Victor-Tau/cpr-jzjc"

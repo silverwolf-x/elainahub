@@ -1,10 +1,11 @@
 id = "bill-check"
 version = "0.1.0"
 order = 1100
+group = "cost"
 tick = true
 plugin_requests = true
-name = { zh = "中转账单核对", en = "Relay bill check" }
-about = { zh = "启用后，网关会用你的密钥定期向渠道查余额，再和网关估算的花费比较。只查用密钥的账号，有请求经过才查。查余额本身不计费。", en = "Once enabled, the gateway regularly asks each channel for your balance with your key and compares the drop with its own cost estimate. Only accounts with a key are read, and only after traffic. Reading a balance is not billed." }
+name = { zh = "核对中转扣费", en = "Relay bill check" }
+about = { zh = "查渠道余额，看扣掉的钱和算出的花费差多少。", en = "Compares what a relay took from your balance with the computed cost." }
 
 [[setting]]
 key = "every_min"
