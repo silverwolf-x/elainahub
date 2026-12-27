@@ -254,7 +254,10 @@ impl Core {
                 let table = manifest.tables.iter().find(|t| t.name == name);
                 table.ok_or_else(|| format!("清单里没有表 \"{name}\""))?.write(tx, &row)
             }
-            Op::Finding(finding) => put_finding(tx, &finding).map_err(|e| format!("写结论失败：{e}")),
+            Op::Finding(finding) => {
+                let finding = self.known().map_or(Ok(finding.clone()), |known| known.mask_finding(&finding))?;
+                put_finding(tx, &finding).map_err(|e| format!("写结论失败：{e}"))
+            }
             Op::Notify(title, text) => {
                 self.event(&manifest.id, "notify", &title, &text);
                 Ok(())

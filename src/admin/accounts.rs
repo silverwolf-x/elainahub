@@ -32,6 +32,29 @@ fn known_keys(config: &Config, secrets: &Secrets, channel: u32) -> HashMap<Strin
     accounts.iter().filter_map(|a| Some((key(&a.secret)?, a.id))).collect()
 }
 
+/// `env:变量` 是引用环境变量，换成它现在的值。别的就是密钥本身。
+pub(super) fn real_key(app: &App, key: &str) -> Result<String, String> {
+    let Some(name) = key.strip_prefix("env:") else { return Ok(key.to_owned()) };
+    match app.secrets.resolve(key) {
+        Some(Secret::ApiKey(value)) => Ok(value),
+        _ => Err(format!("没有名叫 {name} 的环境变量，或者它是空的")),
+    }
+}
+
+/// 一把新密钥有没有问题。
+fn problem(key: &str, value: &str) -> Option<String> {
+    let odd = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '“' | '”' | '‘' | '’');
+    if key.is_empty() {
+        Some("这一行没有密钥".into())
+    } else if key.starts_with("secret:") {
+        Some("密钥不能以 secret: 开头".into())
+    } else if value.contains(odd) {
+        Some("密钥里有空格或引号，多半是多复制了别的文字".into())
+    } else {
+        header_value(value).err()
+    }
+}
+
 /// 每行一把密钥，可以写成 `密钥,名称`。空行跳过，重复和写错的逐条说明。时间 O(行数 × 账号数)。
 pub(super) fn paste(
     app: &App,
@@ -48,24 +71,25 @@ pub(super) fn paste(
             continue;
         }
         let (key, label) = text.split_once([',', '，', '\t']).map_or((text, ""), |(k, l)| (k.trim(), l.trim()));
-        let problem = if key.is_empty() {
-            Some("这一行没有密钥".to_owned())
-        } else if key.starts_with("secret:") {
-            Some("密钥不能以 secret: 开头".to_owned())
-        } else if let Some(id) = known.get(key) {
-            Some(format!("这把密钥已经有了，是账号 {id}"))
-        } else if report.added.len() >= MAX_IMPORT {
-            Some(format!("一次最多添加 {MAX_IMPORT} 个"))
-        } else {
-            header_value(key).err()
+        let checked = real_key(app, key).and_then(|value| match (problem(key, &value), known.get(&value)) {
+            (Some(problem), _) => Err(problem),
+            (None, Some(id)) => Err(format!("这把密钥已经有了，是账号 {id}")),
+            _ if report.added.len() >= MAX_IMPORT => Err(format!("一次最多添加 {MAX_IMPORT} 个")),
+            _ => Ok(value),
+        });
+        let value = match checked {
+            Ok(value) => value,
+            Err(problem) => {
+                report.rejected.push((line, problem));
+                continue;
+            }
         };
-        if let Some(problem) = problem {
-            report.rejected.push((line, problem));
-            continue;
-        }
         let id = draft.new_id();
-        known.insert(key.to_owned(), id);
+        known.insert(value, id);
         put_key(draft, channel, id, label, key)?;
+        if let Some(name) = key.strip_prefix("env:") {
+            report.notes.push((id, format!("第 {line} 行存的是对环境变量 {name} 的引用，用的是它的值")));
+        }
         report.added.push(id);
     }
     Ok(())
@@ -113,7 +137,7 @@ pub(super) fn add(app: &Arc<App>, channel: u32, new: NewAccounts) -> Outcome {
 }
 
 /// 放进一个导入或登录得到的账号。同一个人的登录已存在时只换令牌，名称、优先级和统计都留着。
-/// `seen` 是这一批里已经放好的：登录的身份或 API 密钥，和账号编号。
+/// `seen` 是这一批里已经放好的：登录的身份（文件里没写就用刷新令牌）或 API 密钥，和账号编号。
 fn place(
     app: &App,
     draft: &mut Draft,
@@ -137,11 +161,13 @@ fn place(
         }
         Secret::OAuth(tokens) => tokens,
     };
-    let who = format!("{kind:?} {}", tokens.subject);
+    let own = [&tokens.subject, &tokens.refresh, &tokens.access].into_iter().find(|s| !s.is_empty());
+    let who = format!("{kind:?} {}", own.map_or("", String::as_str));
     let now = draft.now.clone();
     if let Some(id) = seen.get(&who) {
         let old = now.account(*id).and_then(|(_, a)| a.secret.strip_prefix("secret:"));
         draft.keep(old.map_or_else(|| format!("account.{id}"), str::to_owned), Secret::OAuth(tokens));
+        report.notes.push((*id, "同一个登录在这次导入里不止一份，只留一个账号".into()));
         return Ok(());
     }
     let found = app.pool.place(channel, &Secret::OAuth(tokens.clone()));
@@ -170,9 +196,7 @@ fn place(
     let name = format!("account.{id}");
     let account = json!({ "label": label, "kind": kind, "secret": format!("secret:{name}") });
     draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)?;
-    if !tokens.subject.is_empty() {
-        seen.insert(who, id);
-    }
+    seen.insert(who, id);
     draft.keep(name, Secret::OAuth(tokens));
     report.added.push(id);
     Ok(())
@@ -210,6 +234,10 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
         let mut seen = HashMap::new();
         for (at, item) in (1u32..).zip(parsed) {
             match item {
+                Ok((_, Secret::ApiKey(key))) if key.starts_with("env:") || problem(&key, &key).is_some() => {
+                    let why = problem(&key, &key);
+                    report.rejected.push((at, why.unwrap_or_else(|| "导入的文件里不能引用环境变量".into())));
+                }
                 Ok(account) => place(app, draft, channel, account, &mut seen, &mut report)?,
                 Err(why) => report.rejected.push((at, why)),
             }

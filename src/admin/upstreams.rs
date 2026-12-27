@@ -49,7 +49,7 @@ pub(super) struct Address {
 /// 新建渠道前先看看这个地址能做什么。
 pub(super) async fn discover_address(app: &App, ask: Address) -> Outcome {
     let config = app.config();
-    let given = ask.key.map(|k| k.trim().to_owned());
+    let given = ask.key.map(|k| accounts::real_key(app, k.trim())).transpose().map_err(Failure::bad)?;
     let (base_url, key, proxy, private) = match ask.id {
         Some(id) => {
             let channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?;

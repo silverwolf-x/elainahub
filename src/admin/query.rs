@@ -232,6 +232,9 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
             return Err(Failure::new(StatusCode::CONFLICT, "plugin_off", zh, en));
         }
     }
+    for finding in &mut all {
+        *finding = app.secrets.mask_finding(finding).map_err(Failure::bad)?;
+    }
     let saved = all.len();
     app.store.write(move |tx| all.iter().try_for_each(|finding| put_finding(tx, finding)))?;
     Ok(json!({ "saved": saved }))

@@ -1,3 +1,8 @@
+# 依据（2026-12-27 查）：
+# - https://docs.vllm.ai/en/latest/serving/online_serving/
+# - https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/
+# - https://docs.vllm.ai/en/latest/cli/serve/ （端口）
+# 文档没有写 --api-key 读哪个头，也没有提 stream_options。
 id = "vllm"
 name = "vLLM"
 base_url = "http://127.0.0.1:8000"
@@ -6,7 +11,8 @@ auth_header = "bearer"
 
 [endpoints]
 chat = "http://127.0.0.1:8000/v1"
+responses = "http://127.0.0.1:8000/v1"
+messages = "http://127.0.0.1:8000/v1"
 
 [quirks]
-count_tokens = false
 stream_options = true

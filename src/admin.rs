@@ -276,6 +276,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["upstreams"]) => upstreams::add(app, parse(body)?),
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
         ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?, parse(body)?).await,
+        ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),
         ("POST", ["upstreams", n, "accounts"]) => accounts::add(app, id(n)?, parse(body)?),
         ("POST", ["upstreams", n, "import"]) => accounts::import(app, id(n)?, parse(body)?).await,
         ("POST", ["upstreams", n, "login"]) => accounts::login(app, id(n)?, parse(body)?).await,

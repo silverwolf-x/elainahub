@@ -1,3 +1,10 @@
+# 依据（2026-12-27 查）：
+# - https://api-docs.deepseek.com/
+# - https://api-docs.deepseek.com/api/create-chat-completion
+# - https://api-docs.deepseek.com/api/create-message/
+# - https://api-docs.deepseek.com/api/create-response/
+# - https://api-docs.deepseek.com/guides/thinking_mode （带工具时要传回 reasoning_content）
+# responses 的完整地址是推出来的：文档只写了 POST /responses，拼在上面的地址后面。
 id = "deepseek"
 name = "DeepSeek"
 base_url = "https://api.deepseek.com"
@@ -6,10 +13,10 @@ models = ["deepseek"]
 auth_header = "bearer"
 
 [endpoints]
-chat = "https://api.deepseek.com/v1"
+chat = "https://api.deepseek.com"
+responses = "https://api.deepseek.com"
 messages = "https://api.deepseek.com/anthropic/v1"
 
 [quirks]
 carry_reasoning = true
-count_tokens = false
 stream_options = true

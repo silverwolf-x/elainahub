@@ -854,6 +854,9 @@ pub struct HiddenCheck {
     pub checked_at_ms: i64,
     /// 最近一次没测成的原因。旧的数值和日期留着。
     pub error: String,
+    /// 每次测成的时间和结果，新的在后。
+    #[serde(default)]
+    pub past: Vec<(i64, Option<u32>)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
