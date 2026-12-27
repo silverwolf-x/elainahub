@@ -203,10 +203,20 @@ async function watchExit(g, tell) {
   }
 }
 
+/** 64 个连接各发 100 个请求。 */
+async function burst(g) {
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
+  let bad = 0;
+  await Promise.all(Array.from({ length: 64 }, async () => { for (let i = 0; i < 100; i++) if ((await ask(g, '/v1/messages', bodies.messages('m', i % 2 === 0), { agent })).status !== 200) bad++; }));
+  agent.destroy();
+  if (bad) throw new Error('突发里有 ' + bad + ' 个请求失败');
+}
+
 async function size(exe, dlls, out) {
   const lines = ['## 体积、启动和内存', '', '| 项 | 全关 | 全开 | 不合格线 | 理想值 |', '|---|---|---|---|---|'];
-  const got = {};
   const m = await mock(answer, { keep: false });
+  // 冷启动一个一个来，这时机器上没有别的网关。
+  const both = [];
   for (const on of [false, true]) {
     const dir = prepare('size-' + (on ? 'on' : 'off'), dlls);
     let g = await hub(exe, dir);
@@ -220,30 +230,33 @@ async function size(exe, dlls, out) {
       // 强杀之后外部插件会暂停，恢复一下，每次都带着插件启动。
       if (on) await g.api('POST', 'plugins/resume');
     }
+    await g.stop();
+    both.push({ on, dir, running, starts });
+  }
+  // 内存按进程各算各的，两个网关一起等。只有突发轮流来，免得抢 CPU。
+  let turn = Promise.resolve();
+  const [off, on] = await Promise.all(both.map(async ({ on, dir, running, starts }) => {
+    const g = await hub(exe, dir);
+    if (on) await g.api('POST', 'plugins/resume');
     await sleep(15_000);
     const w = await watch(g.pid, 1000);
     await sleep(3000);
     const idle = w.samples.at(-1);
-    const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
-    let bad = 0;
-    await Promise.all(Array.from({ length: 64 }, async () => { for (let i = 0; i < 100; i++) if ((await ask(g, '/v1/messages', bodies.messages('m', i % 2 === 0), { agent })).status !== 200) bad++; }));
-    agent.destroy();
-    if (bad) throw new Error('突发里有 ' + bad + ' 个请求失败');
+    await (turn = turn.then(() => burst(g)));
     await sleep(60_000);
     const after = w.samples.at(-1);
     await w.stop();
     await g.stop();
-    got[on] = { running, start: median(starts), slowest: rank(starts, 1), idle, after };
-  }
+    return { running, start: median(starts), slowest: rank(starts, 1), idle, after };
+  }));
   m.close();
-  const [off, on] = [got[false], got[true]];
-  const both = show => show(off) + ' | ' + show(on);
+  const pair = show => show(off) + ' | ' + show(on);
   const mib = v => (v / MIB).toFixed(1) + ' MiB';
   lines.push(
-    '| 开着的插件 | ' + both(x => x.running) + ' | | |',
-    '| 启动到可服务，10 次中位数（最慢） | ' + both(x => x.start.toFixed(0) + ' ms（' + x.slowest.toFixed(0) + '）') + ' | 300 ms | 50 ms |',
-    '| 空闲内存，私有（工作集） | ' + both(x => mib(x.idle.bytes) + '（' + mib(x.idle.working) + '）') + ' | 25 MiB | 12 MiB |',
-    '| 突发 6400 个请求后 60 秒，比空闲多，私有 | ' + both(x => mib(x.after.bytes - x.idle.bytes)) + ' | 15 MiB | 5 MiB |',
+    '| 开着的插件 | ' + pair(x => x.running) + ' | | |',
+    '| 启动到可服务，10 次中位数（最慢） | ' + pair(x => x.start.toFixed(0) + ' ms（' + x.slowest.toFixed(0) + '）') + ' | 300 ms | 50 ms |',
+    '| 空闲内存，私有（工作集） | ' + pair(x => mib(x.idle.bytes) + '（' + mib(x.idle.working) + '）') + ' | 25 MiB | 12 MiB |',
+    '| 突发 6400 个请求后 60 秒，比空闲多，私有 | ' + pair(x => mib(x.after.bytes - x.idle.bytes)) + ' | 15 MiB | 5 MiB |',
     '| 主程序体积（线是 Linux 的） | ' + mib(fs.statSync(exe).size) + ' | 同左 | 20 MB | 12 MB |',
   );
   const failed = [off, on].filter(x => x.start > 300 || x.idle.bytes > 25 * MIB || x.after.bytes - x.idle.bytes > 15 * MIB).length;

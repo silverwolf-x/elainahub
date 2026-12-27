@@ -927,7 +927,9 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
     let [off, on] = idle.map(|mut v| percentile(&mut v, 50));
     println!("\n没有请求时每秒用的 CPU：全关 {off:.0} 微秒，全开 {on:.0} 微秒。\n");
     let [off, on] = allocated.map(|mut v| percentile(&mut v, 50));
-    println!("直通流每多一块多几次内存分配（不合格线 0）：全关 {off:.3}，全开 {on:.3}，最小中转 {bare:.3}。外部 DLL 自己的分配数不到。\n");
+    println!(
+        "直通流每多一块多几次内存分配（不合格线 0）：全关 {off:.3}，全开 {on:.3}，最小中转 {bare:.3}。外部 DLL 自己的分配数不到。\n"
+    );
     let plugins = state["plugins"].as_array().ok_or("状态里没有插件")?;
     let number = |plugin: &Value, key: &str| plugin[key].as_f64().unwrap_or(f64::NAN);
     let mut each: Vec<(f64, f64, &str)> = plugins

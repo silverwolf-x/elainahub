@@ -238,6 +238,8 @@ function leaks(dir, secrets) {
 
 const rows = [];
 const attack = (table, name, run) => rows.push({ table, name, run });
+/** 时间主要花在等超时、等锁上，数字也不怕别的行同时在跑：这些行最先一起做。 */
+const waiting = (table, name, run) => rows.push({ table, name, run, together: true });
 const untested = (table, name, why) => rows.push({ table, name, why });
 /** 收集不对的地方，最后一起报，不在第一个就停。 */
 function checks() {
@@ -290,7 +292,7 @@ function table(exe, dlls) {
     return c.done('全部拒绝，上游 0 个请求，没有 CORS 头，正常请求照常');
   }));
 
-  attack('20', '误暴露到公网', async () => {
+  waiting('20', '误暴露到公网', async () => {
     const c = checks();
     // 默认端口可能正被这台电脑上的正式程序占着，所以只在 Actions 上用默认端口。
     const g = await start('listen', process.env.CI ? { listen: '' } : {});
@@ -415,7 +417,7 @@ function table(exe, dlls) {
     return c.done('4 种协议乘 6 种放法，上游收到的地址、头和正文里都没有网关密钥，也没有客户端自己的登录和 Cookie');
   }));
 
-  attack('20', '代理失效暴露真实 IP', () => stage('proxy', async (g, m) => {
+  waiting('20', '代理失效暴露真实 IP', () => stage('proxy', async (g, m) => {
     const c = checks();
     const refuse = http.createServer();
     refuse.on('connect', (_request, socket) => socket.end('HTTP/1.1 407 Proxy Authentication Required\r\ncontent-length: 0\r\n\r\n'));
@@ -454,7 +456,7 @@ function table(exe, dlls) {
     } finally { thief.close(); }
   });
 
-  attack('20', '上游地址指向内网', () => stage('ssrf', async (g, m) => {
+  waiting('20', '上游地址指向内网', () => stage('ssrf', async (g, m) => {
     const c = checks();
     const inside = ['127.0.0.1', 'localhost', '[::1]', '[::ffff:127.0.0.1]', '0.0.0.0', '127.1', '2130706433', '0x7f.1', '10.1.2.3', '172.31.0.1', '192.168.1.1', '100.64.0.1', '[fd12::1]', os.hostname()];
     const cloud = ['169.254.169.254', '[::ffff:169.254.169.254]', '2852039166', '0xa9.0xfe.0xa9.0xfe', '169.254.170.2', '100.100.100.200', '168.63.129.16', '[fd00:ec2::254]', '[64:ff9b::a9fe:a9fe]', '[2002:a9fe:a9fe::]', 'metadata.google.internal'];
@@ -603,7 +605,7 @@ function table(exe, dlls) {
 
   untested('20', '供应链', '说的是构建流程，运行中的程序上没有可攻击的地方。用户后来改定“不锁版本”（AGENTS.md 的“构建”），所以版本锁定、更新冷却 7 天、Actions 固定到 commit 这三条不再适用');
 
-  attack('15.1', '等签名到了才放出推理', () => {
+  waiting('15.1', '等签名到了才放出推理', () => {
     const wrote = {};
     const first = {
       messages: () => START + event('content_block_start', { index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } }) + event('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: 'THINK-1' } }),
@@ -692,7 +694,7 @@ function table(exe, dlls) {
     return c.done('写线程停 10 秒，期间 ' + during.length + ' 个请求全部成功，首字节中位数 ' + median(before).toFixed(2) + ' → ' + median(during).toFixed(2) + ' ms，放开后一条不少地补记');
   }));
 
-  attack('15.1', '写库失败让请求失败', async () => {
+  waiting('15.1', '写库失败让请求失败', async () => {
     const c = checks();
     const m = await mock(answer);
     const dir = folder('readonly');
@@ -716,7 +718,7 @@ function table(exe, dlls) {
     } finally { await g.stop(); m.close(); }
   });
 
-  attack('15.1', '数据库忙被报成“密钥无效”', async () => {
+  waiting('15.1', '数据库忙被报成“密钥无效”', async () => {
     const c = checks();
     const m = await mock(answer);
     const dir = folder('busy');
@@ -829,7 +831,7 @@ function table(exe, dlls) {
     } finally { bad.close(); }
   });
 
-  attack('15.1', '预读上限 8 MiB', () => {
+  waiting('15.1', '预读上限 8 MiB', () => {
     const heads = {
       首个推理: START + event('content_block_start', { index: 0, content_block: { type: 'thinking', thinking: '' } }) + event('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: 'x' } }),
       '65 个事件': START + event('ping').repeat(64),
@@ -913,7 +915,7 @@ function table(exe, dlls) {
 
   untested('15.1', '约 30 个中间件串行', '说的是代码结构，不是运行中能测的行为。原定的 xtask arch 检查已改计划取消（design-v0.2 第 3.2 节），插件是独立 crate，由编译器保证依赖方向。插件多花的时间看压测的“全开比全关”');
 
-  attack('15.1', '首字时间不含写库', () => stage('clock', async (g, m) => {
+  waiting('15.1', '首字时间不含写库', () => stage('clock', async (g, m) => {
     const c = checks();
     await channel(g, 'm', m.url);
     const r = await send(g, 'm');
@@ -930,9 +932,8 @@ async function main() {
   table(exe, dlls);
   const only = process.env.ONLY?.split(',');
   const picked = rows.filter(row => !only || only.some(name => row.name.includes(name)));
-  const lines = ['| 节 | 行 | 结果 | 看到的 |', '|---|---|---|---|'];
-  let failed = 0;
-  for (const row of picked) {
+  const done = new Map();
+  const attempt = async row => {
     let [state, says] = ['SKIP', row.why];
     const started = now();
     if (row.run) {
@@ -940,14 +941,21 @@ async function main() {
         [state, says] = ['PASS', await row.run()];
       } catch (e) {
         [state, says] = ['FAIL', e.message];
-        failed++;
         if (!e.message.includes('项不对')) console.log(e.stack);
       }
     }
     console.log(state, row.table, row.name, '——', says, '[' + ((now() - started) / 1000).toFixed(1) + ' 秒]');
+    done.set(row, [state, says]);
+  };
+  await Promise.all(picked.filter(row => row.together).map(attempt));
+  for (const row of picked.filter(row => !row.together)) await attempt(row);
+  const lines = ['| 节 | 行 | 结果 | 看到的 |', '|---|---|---|---|'];
+  for (const row of picked) {
+    const [state, says] = done.get(row);
     const cells = [row.table, row.name, { PASS: '通过', FAIL: '不通过', SKIP: '没测' }[state], says];
     lines.push('| ' + cells.map(cell => cell.replaceAll('|', '\\|').replaceAll('\n', ' ')).join(' | ') + ' |');
   }
+  const failed = [...done.values()].filter(([state]) => state === 'FAIL').length;
   if (out) fs.writeFileSync(out, lines.join('\n') + '\n');
   console.log(picked.length + ' 行，' + failed + ' 行没过');
   process.exit(failed ? 1 : 0);

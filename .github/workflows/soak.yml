@@ -1,4 +1,4 @@
-# 加固：攻击脚本、插件全开对全关的压测、60 分钟浸泡，三项各占一台机器同时跑。只能手动触发，上游是本机的假服务。
+# 加固：攻击脚本、插件全开对全关的压测、60 分钟浸泡，体积和内存，四项各占一台机器同时跑。只能手动触发，上游是本机的假服务。
 name: soak
 on:
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [attack, bench, soak]
+        job: [attack, bench, size, soak]
     runs-on: windows-latest
     timeout-minutes: 120
     defaults:
@@ -61,7 +61,7 @@ jobs:
           set -o pipefail
           "$RUNNER_TEMP/bench.exe" --all-on "$(cygpath -w "$RUNNER_TEMP/dll")" | tee "$RUNNER_TEMP/out/bench.md"
       - name: Size, cold start and memory
-        if: always() && matrix.job == 'bench'
+        if: matrix.job == 'size'
         run: node .github/scripts/soak.mjs size "$RUNNER_TEMP/app/elainahub.exe" "$RUNNER_TEMP/dll" "$RUNNER_TEMP/out"
       - name: Soak
         if: matrix.job == 'soak'
