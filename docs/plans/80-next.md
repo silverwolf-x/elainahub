@@ -76,6 +76,7 @@
 - 至少支持：new-api 和 one-api 系、sub2api、DeepSeek、Moonshot、OpenRouter、SiliconFlow。官方 OpenAI 和 Anthropic 的 API key 查不到余额，就直说。
 - 添加后立即查，之后按用量定时查，也能手动刷新。记住上次成功的接口，不每次把所有地址试一遍。
 - 失败要写明原因：不支持、密钥没权限、网络不通、格式变了。查不到绝不显示成 0。
+- 现状（第一步）：`src/balance.rs` 登记表已接到渠道检测，查不到写明原因。定时查询、手动刷新接口、账号视图字段、记住上次的接口、`bill-check` 改用同一份读数还没做。new-api 按默认 500000 额度合 1 美元换算。
 - 账号视图加 `balance: {left, used, total, currency, unlimited, source, checked_ms, error}`。`POST /api/accounts/{id}/balance` 立即查。`bill-check` 改用同一份读数。
 
 ### J 真实的请求头和响应头
