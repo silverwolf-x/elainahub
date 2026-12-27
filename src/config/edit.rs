@@ -134,7 +134,9 @@ impl Draft {
                 .iter()
                 .filter_map(|(name, url)| {
                     let url = url.as_str()?;
-                    origin(url).eq_ignore_ascii_case(from).then(|| (name.to_owned(), format!("{to}{}", &url[from.len()..])))
+                    origin(url)
+                        .eq_ignore_ascii_case(from)
+                        .then(|| (name.to_owned(), format!("{to}{}", &url[from.len()..])))
                 })
                 .collect();
             for (name, url) in moved {
