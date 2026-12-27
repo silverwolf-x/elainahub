@@ -11,6 +11,7 @@
 | `GET /api/state` | 一次拿全：渠道、账号状态、客户端、模型、插件、统计、提示横幅。带 `revision` |
 | `PATCH /api/config` | `{revision, set: {路径: 值}}`，改任意配置字段。冲突 409 |
 | `GET /api/config/backups`、`POST .../{n}/restore` | 备份与回滚 |
+| `POST /api/try` | `{channel_id, account_id?, model, text?}`，发一次真实的小请求（至多答 256 token，不用流式，只能用 API 密钥账号）。回 `{request_id, status, ttft_ms, duration_ms, model_reported, usage, text, error}`，上游出错也回 200，原因在 `error` |
 | `POST /api/discover`、`POST /api/upstreams` | 探测；新建渠道 |
 | `DELETE /api/upstreams/{id}`、`POST .../{id}/rediscover` | 删除；重测（含隐藏提示词） |
 | `GET /api/upstreams/{id}/hidden` | 隐藏提示词：每个账号和模型最近 20 次测量，今天多计的 token 和折合美元的上下限。没计过价的模型金额是 null |
