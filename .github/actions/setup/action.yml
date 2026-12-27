@@ -16,16 +16,7 @@ runs:
       run: fsutil 8dot3name set 1
     # The preinstalled stable is used unless it is two releases old; release tags always take the newest.
     - shell: bash
-      run: |
-        set -euo pipefail
-        commit=$(rustc -vV | sed -n 's/^commit-date: //p')
-        : "${commit:?rustc 没有给出 commit-date}"
-        age=$(( ($(date +%s) - $(date -d "$commit" +%s)) / 86400 ))
-        if [[ $GITHUB_REF == refs/tags/* ]] || (( age > 84 )); then
-          rustup update stable --no-self-update
-          rustup default stable
-        fi
-        rustc -V
+      run: bash .github/scripts/toolchain.sh
     # Before rust-cache: its key hashes the lock file, so new dependency releases save a fresh cache
     # on top of the previous one instead of being rebuilt on every run.
     - shell: bash
