@@ -9,7 +9,6 @@ use webview2_com::{
     take_pwstr, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, ProcessFailedEventHandler,
 };
-use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     GetLastError, COLORREF, E_POINTER, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HINSTANCE, HWND,
     LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -30,7 +29,7 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
 const CONTROL_MESSAGE: PCWSTR = w!("elainahub.control");
 const CONTROL_SHOW: usize = 0;
