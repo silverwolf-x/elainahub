@@ -23,8 +23,8 @@ keep_days = 7
 # state：sent 等回信，ok 正常回复，error 上游报错，lost 没有收到回复。
 [[table]]
 columns = [
-    "time_ms int", "request_id int", "channel_id int", "account_id int", "model text", "bytes int", "state text", "status int",
-    "duration_ms int", "reported text", "reply text",
+    "time_ms int", "request_id int", "channel_id int", "channel text", "account_id int", "model text", "bytes int", "state text",
+    "status int", "duration_ms int", "reported text", "reply text",
 ]
 key = ["time_ms"]
 keep_days = 7
@@ -34,16 +34,16 @@ slot = "request"
 label = { zh = "重放对比（仅此一次对比，不能证明原来的渠道有问题）", en = "Replay comparison (one try only, it proves nothing about the original channel)" }
 sql = """
 SELECT CASE WHEN which = 0 THEN 'original' ELSE 'replay' END AS which, time,
-  coalesce((SELECT name FROM label WHERE kind = 0 AND id = channel_id), channel_id) AS channel,
-  model, state, nullif(status, 0) AS status, duration_ms, reported, reply
+  channel, model, state, nullif(status, 0) AS status, duration_ms, reported, reply
 FROM (
-  SELECT 0 AS which, (a.request_id >> 10) AS time, a.seq, a.channel_id, a.model_sent AS model,
+  SELECT 0 AS which, (a.request_id >> 10) AS time, a.seq,
+    coalesce((SELECT name FROM label WHERE kind = 0 AND id = a.channel_id), a.channel_id) AS channel, a.model_sent AS model,
     CASE WHEN a.status BETWEEN 200 AND 299 THEN 'ok' ELSE 'error' END AS state, a.status, a.duration_ms, NULL AS reported,
     CASE WHEN a.seq = r.attempts THEN r.error END AS reply
   FROM attempt a JOIN request r ON r.id = a.request_id
   WHERE a.request_id = ?1 AND EXISTS (SELECT 1 FROM ft_replay WHERE request_id = ?1)
   UNION ALL
-  SELECT 1, time_ms, 0, channel_id, model,
+  SELECT 1, time_ms, 0, channel, model,
     CASE WHEN state = 'sent' AND time_ms < (CAST(strftime('%s', 'now') AS INTEGER) - 300) * 1000 THEN 'lost' ELSE state END,
     status, duration_ms, reported, reply
   FROM ft_replay WHERE request_id = ?1)

@@ -225,6 +225,7 @@ impl Replay {
             now.into(),
             request.into(),
             plan.channel.into(),
+            plan.channel_name.as_str().into(),
             plan.account.into(),
             plan.model.as_str().into(),
             (plan.body.len() as u64).into(),
@@ -248,13 +249,14 @@ impl Replay {
     fn reply(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
         let sent: i64 = view.name.text().and_then(|t| t.parse().ok()).ok_or("回信的标记读不懂")?;
         let mut origin = None;
-        let sql = "SELECT request_id, model, bytes FROM ft_replay WHERE time_ms = ?1";
+        let sql = "SELECT request_id, channel, model, bytes FROM ft_replay WHERE time_ms = ?1";
         self.host.select(sql, &[sent.into()], |row| {
-            if let [Value::Int(request), Value::Text(model), Value::Int(bytes)] = row {
-                origin = Some((*request, model.text().unwrap_or_default().to_owned(), *bytes));
+            if let [Value::Int(request), channel, model, Value::Int(bytes)] = row {
+                let text = |v: &Value<'_>| v.text().unwrap_or_default().to_owned();
+                origin = Some((*request, text(channel), text(model), *bytes));
             }
         })?;
-        let (request, model, bytes) = origin.ok_or("收到一封不认识的回信")?;
+        let (request, channel, model, bytes) = origin.ok_or("收到一封不认识的回信")?;
         let body = view.data.text().unwrap_or_default();
         let (reported, wrong) = read_reply(body);
         let state = match view.status {
@@ -267,6 +269,7 @@ impl Replay {
             sent.into(),
             request.into(),
             view.channel.into(),
+            channel.as_str().into(),
             view.account.into(),
             model.as_str().into(),
             bytes.into(),
