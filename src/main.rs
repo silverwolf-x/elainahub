@@ -95,8 +95,7 @@ fn run(args: Args) -> Result<(), String> {
 fn run_headless(dir: PathBuf) -> Result<(), String> {
     let (stop, stopped) = mpsc::channel();
     STOP.set(stop).map_err(|_| "停止信号被重复初始化。")?;
-    unsafe { SetConsoleCtrlHandler(Some(on_console), true) }
-        .map_err(|e| format!("无法注册 Ctrl+C 处理：{e}"))?;
+    unsafe { SetConsoleCtrlHandler(Some(on_console), true) }.map_err(|e| format!("无法注册 Ctrl+C 处理：{e}"))?;
     shell::watch_quit(STOP.get().ok_or("停止信号丢失。")?.clone())?;
     let gateway = Gateway::start(dir, None)?;
     let mut out = std::io::stdout();
