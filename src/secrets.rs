@@ -252,10 +252,13 @@ impl Secrets {
 
     /// 从这一刻起，这个值不会再出现在日志、横幅和接口里。
     pub(crate) fn remember(&self, secret: &Secret) {
-        for value in values(secret).filter(|v| !v.is_empty()) {
-            if !read(&self.seen).contains(value) {
-                self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned());
-            }
+        values(secret).for_each(|value| self.remember_text(value));
+    }
+
+    /// 同上，值不在 `secrets.dat` 里，比如用户给账号加的请求头。
+    pub(crate) fn remember_text(&self, value: &str) {
+        if !value.is_empty() && !read(&self.seen).contains(value) {
+            self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned());
         }
     }
 

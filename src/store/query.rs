@@ -135,8 +135,6 @@ fn view(row: &Stmt<'_>) -> RequestView {
         duration_ms: small(row, 12),
         error: row.text(13),
         usage: usage(row, 14),
-        req_headers: HeaderList::new(),
-        res_headers: HeaderList::new(),
     }
 }
 
@@ -175,27 +173,13 @@ fn list(db: &Db, f: &RequestFilter) -> Result<Vec<RequestView>, DbError> {
     }
     sql.push_str(" ORDER BY r.id DESC LIMIT ?");
     values.push(Value::Int(i64::try_from(f.limit).unwrap_or(i64::MAX)));
-    let mut views = db.rows(&sql, &values, view)?;
-    if f.headers {
-        let mut pairs = Pairs::new(db)?;
-        for v in &mut views {
-            for (seq, [req, res, _]) in headers(db, &mut pairs, v.id as i64)? {
-                if seq == 0 {
-                    v.req_headers = req;
-                } else {
-                    // v0.1 的界面看的是最后一次尝试的响应头。
-                    v.res_headers = res;
-                }
-            }
-        }
-    }
-    Ok(views)
+    db.rows(&sql, &values, view)
 }
 
 fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let key = i64::try_from(id).unwrap_or(i64::MAX);
     let mut views = db.rows(&format!("{LIST} WHERE r.id = ?1"), &[Value::Int(key)], view)?;
-    let Some(mut view) = views.pop() else { return Ok(None) };
+    let Some(view) = views.pop() else { return Ok(None) };
     let mut all: HashMap<u8, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
         "SELECT a.seq, c.name, k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
@@ -229,9 +213,6 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
         }
     })?;
     let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();
-    view.req_headers = req_headers;
-    view.res_headers = tries.last().map(|t| t.res_headers.clone()).unwrap_or_default();
-
     let mut rest = db.prepare(
         "SELECT client, operation, agent, class, outcome, session, body_bytes, skipped FROM request WHERE id = ?1",
     )?;
@@ -244,6 +225,7 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let skipped = if rest.is_null(7) { Vec::new() } else { serde_json::from_str(&rest.text(7)).map_err(bad)? };
     Ok(Some(RequestDetail {
         view,
+        req_headers,
         sent_headers,
         client: rest.text(0),
         operation: small(&rest, 1),
@@ -321,15 +303,6 @@ fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
 }
 
 impl Store {
-    /// v0.1 界面的列表，带头。读不出来时返回空，原因在 `storage()` 的 `last_error`。
-    pub fn recent(&self, limit: usize, before: Option<u64>) -> Vec<RequestView> {
-        let filter = RequestFilter { limit, before, headers: true, ..RequestFilter::default() };
-        self.list(&filter).unwrap_or_else(|e| {
-            self.shared.note(format!("读取日志失败：{e}"));
-            Vec::new()
-        })
-    }
-
     /// 新的在前。按编号或失败的结果翻页是 O(log n + limit)；按模型、渠道筛选要往回扫，至多 O(n)。
     pub fn list(&self, filter: &RequestFilter) -> Result<Vec<RequestView>, DbError> {
         self.read(|db| list(db, filter))

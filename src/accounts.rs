@@ -440,10 +440,6 @@ impl Account {
         self.publish_used(&state, now_ms);
     }
 
-    pub fn recent(&self) -> Vec<bool> {
-        self.state().recent.iter().copied().collect()
-    }
-
     fn view(&self, gates: &[Arc<Gate>], now_ms: i64) -> AccountView {
         let config = self.config();
         let trouble = self.trouble();

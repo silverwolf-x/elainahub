@@ -17,21 +17,21 @@ repo = "https://github.com/pansy-ai/pansy"
 commit = "2c32011859d269d193d3d02636bf33f5b47eb4be"
 path = "crates/pansy-gateway/src/ir.rs, crates/pansy-gateway/src/proto/"
 license = "MIT"
-how = "移植：中间表示和四种协议的读写。改成借用原文，边到边写"
+how = { zh = "移植：中间表示和四种协议的读写。改成借用原文，边到边写", en = "Ported: the intermediate form and reading and writing the four protocols. Changed to borrow the source text and write as it arrives" }
 
 [[source]]
 repo = "https://github.com/router-for-me/CLIProxyAPI"
 commit = "41c5a700726273757b3b754fea054f6ebc31e68d"
 path = "internal/runtime/executor/claude_executor_cloaking.go:5450-5530, internal/util/responses_tools.go"
 license = "MIT"
-how = "移植：缓存断点的裁剪次序，MCP 工具名的拼接"
+how = { zh = "移植：缓存断点的裁剪次序，MCP 工具名的拼接", en = "Ported: the order in which cache breakpoints are trimmed, and how MCP tool names are joined" }
 
 [[source]]
 repo = "https://github.com/NVIDIA-NeMo/Switchyard"
 commit = "718e0ef1efcce6eeec84948c45bd72705d3bf3a0"
 path = "crates/switchyard-translation/src/codecs/responses/mod.rs:85-103"
 license = "Apache-2.0"
-how = "重写：把 Claude 的签名和原文一起封装"
+how = { zh = "重写：把 Claude 的签名和原文一起封装", en = "Rewritten: Claude signatures are wrapped together with the original text" }
 
 [[setting]]
 key = "signature"

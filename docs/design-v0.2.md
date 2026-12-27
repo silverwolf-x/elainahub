@@ -221,7 +221,7 @@ impl Secrets { pub fn get(&self, name: &str) -> Option<Secret>; pub fn put(&self
 | B4 界面 | `src/ui.html`（或原生界面分支的对应目录） | 17 及各卡的「用户看到什么」 |
 | B5 集成 | `proxy.rs admin.rs tests/` | 对比页接口、隐藏提示词重测、真实客户端在 Actions 里跑通（64、67，计划 PR 14） |
 
-S1 里 A5 保留 v0.1 的旧接口，界面照常能用；B4 换完界面后由 B5 删掉旧接口。
+v0.1 的旧接口在 S2 换完界面后已删除。
 计划的 19 个第一版模块到 S2 结束全部就位。
 
 **S3 外部插件（2 到 3 个并行）。** `ft-lattice`、`ft-fingerprint`、`ft-anchor`、`probe`（60 到 62、66）；待批的 `bill-check`、`quota-forecast`、`notify`、`replay`（71 到 74）。安装包和便携包带上 `plugins/*.dll`，默认不启用。

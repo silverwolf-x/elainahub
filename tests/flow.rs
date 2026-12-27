@@ -164,6 +164,12 @@ impl Api {
         serde_json::from_slice(&bytes).expect("json")
     }
 
+    /// 改配置里的一项。
+    fn set(&self, gateway: &Gateway, path: &str, value: &Value) {
+        let revision = self.admin(gateway, "GET", "/api/state", json!(null))["revision"].clone();
+        self.admin(gateway, "PATCH", "/api/config", json!({"revision": revision, "set": {path: value}}));
+    }
+
     fn records(&self, gateway: &Gateway) -> Vec<Value> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -218,11 +224,10 @@ fn failover_stream_usage_and_restart() {
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);
-    let first = api.admin(&gateway, "POST", "/api/channels", channel(format!("{mock}/bad/v1")));
-    let second = api.admin(&gateway, "POST", "/api/channels", channel(format!("{mock}/good/v1")));
+    let first = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/bad/v1")));
+    let second = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/good/v1")));
     for id in [&first["id"], &second["id"]] {
-        let path = format!("/api/channels/{id}");
-        api.admin(&gateway, "PATCH", &path, json!({"aliases": {"my-alias": "real-model"}}));
+        api.set(&gateway, &format!("/upstream/{id}/aliases"), &json!({"my-alias": "real-model"}));
     }
     let key =
         api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"].as_str().expect("key").to_owned();
@@ -277,8 +282,9 @@ fn failover_stream_usage_and_restart() {
     check(api.records(&gateway));
     gateway.shutdown();
     let gateway = start(&dir);
-    let slow = api.admin(&gateway, "POST", "/api/channels", slow_channel(&mock));
-    api.admin(&gateway, "PATCH", &format!("/api/channels/{}", slow["id"]), json!({"key": "zq7marble"}));
+    let slow = api.admin(&gateway, "POST", "/api/upstreams", slow_channel(&mock));
+    let secret = format!("/upstream/{}/account/{}/secret", slow["id"], slow["accounts"]["added"][0]);
+    api.set(&gateway, &secret, &json!("zq7marble"));
     let (url, admin) = (gateway.url(), Api { rt: Runtime::new().expect("runtime"), client: http_client() });
     std::thread::scope(|scope| {
         let sent = scope.spawn(|| {
@@ -287,11 +293,11 @@ fn failover_stream_usage_and_restart() {
             api.send("POST", &format!("{base}/v1/messages"), &headers, r#"{"model":"slow-model"}"#.into())
         });
         std::thread::sleep(Duration::from_millis(200));
-        admin.admin(&gateway, "PATCH", &format!("/api/channels/{}", slow["id"]), json!({"key": "replaced"}));
+        admin.set(&gateway, &secret, &json!("replaced"));
         assert_eq!(sent.join().expect("request").0, 400);
     });
     // 客户端拿到跳转就会带着网关密钥去别的主机，所以只能收到网关自己的错误。
-    api.admin(&gateway, "POST", "/api/channels", moved_channel(&mock));
+    api.admin(&gateway, "POST", "/api/upstreams", moved_channel(&mock));
     let messages = format!("{}/v1/messages", gateway.url().split_once("/#t=").expect("url").0);
     let headers = [("authorization", bearer.as_str())];
     let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());

@@ -178,7 +178,7 @@ for (const [kind, protocols] of [['native', ['messages', 'responses']], ['chat-o
   }
   await new Promise(later => setTimeout(later, 1000));
   const { items } = await hub.api('GET', 'requests?limit=50');
-  check(kind + ' 日志里没有失败', items.length > 0 && items.every(item => item.outcome === 0), items.map(item => [item.protocol, item.status, item.outcome, item.error].filter(v => v != null && v !== '').join('/')).join(' '));
+  check(kind + ' 日志里没有失败', items.length > 0 && items.every(item => item.status === 200 && !item.error && !item.aborted), items.map(item => [item.protocol, item.status, item.error].filter(Boolean).join('/')).join(' '));
   await hub.stop();
   mock.close();
 }

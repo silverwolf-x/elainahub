@@ -315,8 +315,6 @@ fn summary(p: &Parsed) -> RequestView {
         duration_ms: p.duration_ms,
         usage: p.usage,
         error: p.error.clone(),
-        req_headers: Vec::new(),
-        res_headers: Vec::new(),
     }
 }
 

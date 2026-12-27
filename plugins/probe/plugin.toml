@@ -10,7 +10,7 @@ repo = "https://github.com/Victor-Tau/cpr-jzjc"
 commit = "546e761cd95634f45738ecbde7007e637a4cce2b"
 path = "backend/src/host.rs, backend/src/manager.rs, demo.wav"
 license = "MIT"
-how = "移植两种探测的请求、提示词、音频和判定规则。没有移植队列、计划、复检和移组"
+how = { zh = "移植两种探测的请求、提示词、音频和判定规则。没有移植队列、计划、复检和移组", en = "Ported the requests, prompts, audio and rules of two probes. Queues, schedules, rechecks and moving groups were not ported" }
 
 [[table]]
 columns = [

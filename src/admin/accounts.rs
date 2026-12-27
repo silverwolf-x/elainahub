@@ -96,7 +96,7 @@ pub(super) fn paste(
 }
 
 /// 新账号。写进配置的明文在保存时会换成引用。
-pub(super) fn put_key(draft: &mut Draft, channel: u32, id: u32, label: &str, key: &str) -> Result<(), EditError> {
+fn put_key(draft: &mut Draft, channel: u32, id: u32, label: &str, key: &str) -> Result<(), EditError> {
     let label = if label.is_empty() { format!("账号 {id}") } else { label.to_owned() };
     let account = json!({ "label": label, "kind": "api_key", "secret": key });
     draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)

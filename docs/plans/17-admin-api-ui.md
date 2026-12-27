@@ -28,6 +28,8 @@
 | `GET /api/storage`、`POST /api/storage/clean` | 占用与清理（68） |
 | `GET`、`POST`、`DELETE /api/phone` | 手机用的长期口令：看、换一把、作废。回 `{key, addresses, error}`，`key` 是 null 表示没有，`addresses` 是这台电脑的局域网地址。默认没有，存法同别的密钥，不能拿来推理 |
 
+v0.1 的 `/api/channels`、`/api/settings` 已删除，列表也不再带请求头，头在详情里。
+
 错误统一 `{error: {code, message_zh, message_en}}`。密钥只在 `GET .../key` 和 `/api/phone` 返回。账号的请求头遮住值，保存时原样交回来的就是没改。所有改动先验证再落盘。
 
 ## 界面（计划的六页，「功能」并入「插件」）

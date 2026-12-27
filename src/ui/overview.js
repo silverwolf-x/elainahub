@@ -22,7 +22,7 @@ function attention() {
   const found = state.channels.filter(channel => channel.enabled).flatMap(channel => channel.accounts.map(account => ({ channel, account, now: condition(account) }))).filter(({ now }) => now[0] === 'bad');
   if (!found.length) return null;
   return h('section.box.pad.tight', h('h2', t('需要处理的账号')), paged('attention', found, ({ channel, account, now }) => h('div.row', { key: account.id }, h('span.dot.bad'),
-    h('a', { href: to('channels', channel.id) }, channel.name + ' / ' + account.label), h('span', now[1]), now[2] && h('span.sub.wrap', now[2])), 20));
+    h('a', { href: to('channels', channel.id) }, channel.name + ' / ' + labelOf(account.label)), h('span', now[1]), now[2] && h('span.sub.wrap', now[2])), 20));
 }
 
 function overview({ items }) {

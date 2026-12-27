@@ -69,7 +69,7 @@ pub(super) async fn discover_address(app: &App, ask: Address) -> Outcome {
 }
 
 /// 新渠道排在最后一层。
-pub(super) fn last_priority(config: &Config) -> u16 {
+fn last_priority(config: &Config) -> u16 {
     config.channels.iter().map(|c| c.priority).max().map_or(0, |p| p.saturating_add(1))
 }
 

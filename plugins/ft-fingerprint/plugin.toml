@@ -10,7 +10,7 @@ repo = "https://github.com/Ikaleio/lm-detector"
 commit = "8256f190c9cccb72e16ad0d2827e057644f657df"
 path = "cli/detect-run.ts"
 license = "MIT"
-how = "只读它的报告格式。没有搬代码，不在网关里打分"
+how = { zh = "只读它的报告格式。没有搬代码，不在网关里打分", en = "Only reads its report format. No code taken, no scoring inside the gateway" }
 
 [[view]]
 slot = "channel"

@@ -81,8 +81,6 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         client: query.text("client").map(str::to_owned),
         model: query.text("model").map(str::to_owned),
         outcome: None,
-        // v0.1 的界面直接从列表里取头。
-        headers: true,
     };
     let mut items = Vec::new();
     for outcome in outcomes {

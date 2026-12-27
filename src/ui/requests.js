@@ -73,7 +73,7 @@ function requestsPage() {
       pick('outcome', t('所有结果'), [['ok', t('成功')], ['error', t('失败')], ['empty', t('空回复')], ['canceled', t('已取消')], ['incomplete', t('没说完')]]),
       pick('client', t('所有客户端'), state.clients.map(client => [client.id, client.id])),
       h('input', { type: 'search', placeholder: t('模型名，按回车'), 'aria-label': t('按模型找'), value: typed('find', 'log') ?? log.filter.model ?? '', style: 'width:190px', oninput: event => type('find', 'log', event.target.value), onchange: set('model') }),
-      log.filter.account && badge(t('账号：{0}', named?.label || log.filter.account), 'calm'),
+      log.filter.account && badge(t('账号：{0}', labelOf(named?.label) || log.filter.account), 'calm'),
       filtered() && h('button', { onclick: () => {
         drafts.get('find')?.delete('log');
         restart({});
@@ -129,7 +129,7 @@ function reasonOf(why) {
     guess: t('没有更合适的，先试它'), login: t('用客户端自己的登录'), replay: t('同一个账号再试一次'), strip: t('去掉不兼容的内容后重试'), refresh: t('刷新登录后重试'), tier: t('这一层轮到它'),
   }[why] || why;
 }
-const accountName = id => state.channels.flatMap(channel => channel.accounts).find(account => account.id === id)?.label;
+const accountOf = id => state.channels.flatMap(channel => channel.accounts).find(account => account.id === id);
 
 let detail = null;
 function openRequest(id) {
@@ -162,7 +162,7 @@ function requestDetail(one) {
       [t('用时'), [one.ttft_ms !== null && t('首字 {0}', millis(one.ttft_ms)), t('总共 {0}', millis(one.duration_ms)), t('网关 {0}', micros(one.gw_us))].filter(Boolean).join(' · ')], [t('用量'), tokens(one.usage)], [t('请求大小'), bytes(one.body_bytes)], [t('会话'), one.session && h('span.mono', one.session)]]),
     one.error && h('div.note.error', h('div.wrap', one.error)),
     h('section.tight', h('h2', t('走过的上游，{0} 次', one.tries.length)), one.tries.length ? one.tries.map(found => attempt(found, one.protocol)) : h('p.dim', t('没有发给任何上游。'))),
-    one.skipped.length > 0 && h('section.tight', h('h2', t('跳过的账号')), kv(one.skipped.map(([id, why]) => [accountName(id) || t('账号 {0}', id), why]))),
+    one.skipped.length > 0 && h('section.tight', h('h2', t('跳过的账号')), kv(one.skipped.map(([id, why]) => [labelOf(accountOf(id)?.label) || t('账号 {0}', id), why]))),
     one.views.filter(view => view.error || view.needs || view.rows.length).map(view => h('section.tight', { key: view.plugin + view.index }, h('h2', said(view.label) || pluginName(view.plugin)), viewBody(view))),
     h('div.row', pluginActions('request', { request: one.id })),
     h('section.tight', h('h2', t('请求头和响应头')), h('p.sub', t('密钥一类的值只留长度或短指纹。')), headers(t('客户端 → 网关'), one.req_headers), headers(t('网关 → 客户端'), one.sent_headers), h('p.sub', t('发给上游的和上游发回的，在上面每一次里。'))));
@@ -171,7 +171,7 @@ function requestDetail(one) {
 function attempt(one, asked) {
   const good = one.status >= 200 && one.status < 300 && !one.rule;
   return h('div.try', { key: one.seq, class: good ? 'ok' : 'bad' },
-    h('div.row', h('b', '#' + one.seq), h('a', { href: to('channels', one.channel_id) }, one.channel), h('span', one.account), h('span', { class: good ? 'good' : 'err' }, one.status || t('没有回应')), one.rule > 0 && badge('R' + one.rule + ' ' + meaning(one.rule), 'bad')),
+    h('div.row', h('b', '#' + one.seq), h('a', { href: to('channels', one.channel_id) }, one.channel), h('span', labelOf(one.account)), h('span', { class: good ? 'good' : 'err' }, one.status || t('没有回应')), one.rule > 0 && badge('R' + one.rule + ' ' + meaning(one.rule), 'bad')),
     h('span.sub.wrap', [reasonOf(one.why), one.protocol && one.protocol !== asked && t('转成 {0} 接口', PROTOCOLS[one.protocol]?.[1] || one.protocol), one.model_sent && t('发出的模型 {0}', one.model_sent), one.ttft_ms !== null && t('首字 {0}', millis(one.ttft_ms)), t('用时 {0}', millis(one.duration_ms)), one.usage_state === 'missing' ? t('上游没报用量') : tokens(one.usage)].filter(Boolean).join(' · ')),
     headers(t('网关 → 上游'), one.req_headers), headers(t('上游 → 网关'), one.res_headers), headers(t('回复内容里带的'), one.stream_headers));
 }

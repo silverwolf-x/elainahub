@@ -10,7 +10,7 @@ repo = "https://github.com/openai/codex"
 commit = "0b24cbb599bfce78ebcde2736dac3182bdb2e810"
 path = "codex-rs/codex-api/src/sse/responses.rs"
 license = "Apache-2.0"
-how = "思路：流内的头也报告模型。解析在主程序里"
+how = { zh = "思路：流内的头也报告模型。解析在主程序里", en = "Idea: headers inside the stream also report the model. Parsing is in the core" }
 
 # pos 是检测程序的游标，只增不减。
 [[table]]

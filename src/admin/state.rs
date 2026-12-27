@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use super::hidden;
 use crate::config::{Channel, Role};
 use crate::discover;
-use crate::types::{AccountStatus, ChannelView, Quota, Secret};
-use crate::{App, now_ms, sqlite};
+use crate::types::{ChannelView, Quota, Secret};
+use crate::{App, sqlite};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
     let accounts = app.pool.views(channel.id);
@@ -17,15 +17,6 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
             None => discovery.quota.push(Quota { label: window.label.clone(), value }),
         }
     }
-    let first = accounts.first();
-    let (cooldown_s, cooldown_reason) = match first.map(|a| &a.status) {
-        Some(AccountStatus::Cooling { until_ms, reason, .. }) => {
-            let left = (until_ms - now_ms()).max(0);
-            (u32::try_from((left + 999) / 1000).unwrap_or(u32::MAX), reason.clone())
-        }
-        Some(AccountStatus::NeedsLogin { reason }) => (0, reason.clone()),
-        _ => (0, String::new()),
-    };
     let hidden = channel.hidden.iter().map(|check| {
         let today = accounts.iter().find(|a| a.id == check.account).map_or(0, |a| a.requests);
         hidden::view(check, today)
@@ -46,10 +37,6 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         allow_private: channel.allow_private,
         price_permille: channel.price_permille,
         hidden: hidden.collect(),
-        key_tail: first.map(|a| a.key_tail.clone()).unwrap_or_default(),
-        cooldown_s,
-        cooldown_reason,
-        recent: first.and_then(|a| app.pool.get(a.id)).map(|a| a.recent()).unwrap_or_default(),
         accounts,
     }
 }

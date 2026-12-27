@@ -391,7 +391,7 @@ impl App {
                 settings.SetAreDevToolsEnabled(false)?;
                 settings.SetAreDefaultContextMenusEnabled(false)?;
             }
-            let (hwnd, restart) = (self.hwnd, self.control_message);
+            let (hwnd, restart, page) = (self.hwnd, self.control_message, self.generation.get());
             let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
@@ -401,7 +401,7 @@ impl App {
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                     || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                 {
-                    PostMessageW(Some(hwnd), restart, WPARAM(CONTROL_RESTART_UI), LPARAM(0))?;
+                    PostMessageW(Some(hwnd), restart, WPARAM(CONTROL_RESTART_UI), LPARAM(page as isize))?;
                 }
                 Ok(())
             }));
@@ -438,9 +438,10 @@ impl App {
         message_box(&format!("无法打开界面：{error}\n网关仍在运行，可从托盘图标重试或退出。"));
     }
 
-    fn restart_web(self: &Rc<Self>) {
-        // Both a dead renderer and a dead browser can report for the same crash.
-        if !matches!(*self.web.borrow(), Web::Ready(_)) {
+    fn restart_web(self: &Rc<Self>, page: u64) {
+        // Both a dead renderer and a dead browser can report for the same crash. On a slow machine the second
+        // report arrives after the next page is up, and must not count as that page crashing too.
+        if page != self.generation.get() || !matches!(*self.web.borrow(), Web::Ready(_)) {
             return;
         }
         let now = Instant::now();
@@ -680,7 +681,7 @@ impl App {
                 match wparam.0 {
                     CONTROL_SHOW => self.show(),
                     CONTROL_QUIT => self.destroy(),
-                    CONTROL_RESTART_UI => self.restart_web(),
+                    CONTROL_RESTART_UI => self.restart_web(lparam.0 as u64),
                     _ => {}
                 }
                 return Some(LRESULT(0));

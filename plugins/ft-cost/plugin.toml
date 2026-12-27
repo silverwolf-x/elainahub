@@ -10,26 +10,26 @@ repo = "https://github.com/tbphp/gpt-load"
 commit = "d10066049c55db8bf4648ac39dac28ca4f0d2a9e"
 path = "internal/pricing/quote.go"
 license = "MIT"
-how = "移植：互斥分量逐项乘价，长上下文价优先于档位价"
+how = { zh = "移植：互斥分量逐项乘价，长上下文价优先于档位价", en = "Ported: each separate token count times its price, with long-context prices ahead of tier prices" }
 
 [[source]]
 repo = "https://github.com/ENTERPILOT/GoModel"
 commit = "51e11f61467fef933a47bf82334d39f0db1697ae"
 path = "internal/usage/cost.go"
 license = "MIT"
-how = "思路"
+how = { zh = "思路", en = "Idea" }
 
 [[source]]
 repo = "https://github.com/BerriAI/litellm"
 path = "model_prices_and_context_window.json"
 license = "MIT"
-how = "价格数据，经 assets/prices.json 内嵌"
+how = { zh = "价格数据，经 assets/prices.json 内嵌", en = "Price data, embedded through assets/prices.json" }
 
 [[source]]
 repo = "https://github.com/anomalyco/models.dev"
 path = "api.json"
 license = "MIT"
-how = "价格数据，只用来核对"
+how = { zh = "价格数据，只用来核对", en = "Price data, used only for cross-checking" }
 
 [[setting]]
 key = "prices"

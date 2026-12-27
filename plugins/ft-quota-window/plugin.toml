@@ -18,4 +18,4 @@ repo = "https://github.com/cpamp-hq/cpamp"
 commit = "0b7a8c15a198f840da35a5f7fcde92069b270585"
 path = "apps/manager-server/internal/usage/claude_quota_headers.go"
 license = "MIT"
-how = "思路：窗口从响应头读，读头在主程序里"
+how = { zh = "思路：窗口从响应头读，读头在主程序里", en = "Idea: read the windows from response headers. Reading them is in the core" }

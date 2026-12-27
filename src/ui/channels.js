@@ -42,7 +42,7 @@ function channelItem(channel, tied, index, chosen, grip) {
     grip,
     h('a.name.cut', { href: to('channels', channel.id), 'aria-current': chosen && 'true', title: channel.name }, channel.name),
     setter(channel.enabled, t('启用 {0}', channel.name), at('upstream', channel.id, 'enabled')),
-    h('div.under', vendor(channel), health(channel.recent),
+    h('div.under', vendor(channel), channel.accounts.length === 1 && health(channel.accounts[0].recent),
       tied && h('span.sub', t('并列')),
       waiting.length > 0 && badge(waiting.length === channel.accounts.length ? condition(waiting[0])[1] : t('{0} 个账号有问题', waiting.length), 'bad'),
       !channel.accounts.length && badge(t('没有账号')),
@@ -103,18 +103,28 @@ function hiddenPrompt(channel) {
     if (!await ask({ title: t('重测隐藏提示词'), text: t('会向上游发一句 hi，看它计了多少输入 token。这一次会计费。'), yes: t('重测'), danger: false })) return;
     await run(key, async () => {
       await api('POST', 'upstreams/' + channel.id + '/rediscover', { hidden_only: true, ...(check && { account: check.account, model: check.model || undefined }) });
+      reload('upstreams/' + channel.id + '/hidden');
       await refresh();
     }, t('检测完了'));
   };
+  const range = ([low, high]) => money(low) === money(high) ? money(high) : t('{0} 到 {1}', money(low), money(high));
+  const spent = check => {
+    if (check.verdict !== 'signal') return null;
+    if (!check.extra_usd_per_request) return h('span.sub', t('这个模型还没有单价，折算不了钱。启用花费插件、用过它一次以后就有。'));
+    return h('span', t('每次约多花 {0}，今天约 {1}。', range(check.extra_usd_per_request), range(check.extra_usd_today)));
+  };
+  const history = check => check.past.length > 1 && h('details', h('summary', t('以前测的，{0} 次', check.past.length)), kv([...check.past].reverse().map(([at, tokens]) => [moment(at), tokens === null ? t('上游没报用量') : t('{0} 个输入 token', num(tokens))])));
+  const known = channel.hidden.length > 0 && show('upstreams/' + channel.id + '/hidden', ({ items }) => items.map(check => h('div.row', { key: check.account + '/' + check.model },
+    h('div.grow.tight', h('span.wrap', check.tokens === null ? said({ zh: check.message_zh, en: check.message_en }) : t('发送 hi，上游计了 {0} 个输入 token。{1}', num(check.tokens), said({ zh: check.message_zh, en: check.message_en }))),
+      check.extra_tokens_today > 0 && h('span', t('今天因此多计约 {0} token。', num(check.extra_tokens_today))),
+      spent(check),
+      h('span.sub.wrap', [labelOf(accountOf(check.account)?.label), check.model, check.checked_at_ms > 0 && t('{0}测的', moment(check.checked_at_ms))].filter(Boolean).join(' · ')),
+      check.error && h('span.err.wrap', t('上次没测成：{0}', check.error)),
+      history(check)),
+    h('button', { disabled: busy(key), onclick: measure(check) }, busy(key) ? t('正在测…') : t('重测')))), { every: 60000 });
   return h('section.box.pad.tight', h('div.row', h('h2.grow', t('隐藏提示词')), !channel.hidden.length && h('button', { disabled: busy(key), onclick: measure() }, busy(key) ? t('正在测…') : t('测一次'))),
     trouble(key),
-    channel.hidden.length ? channel.hidden.map(check => h('div.row', { key: check.account + '/' + check.model },
-      h('div.grow.tight', h('span.wrap', check.tokens === null ? said({ zh: check.message_zh, en: check.message_en }) : t('发送 hi，上游计了 {0} 个输入 token。{1}', num(check.tokens), said({ zh: check.message_zh, en: check.message_en }))),
-        check.extra_tokens_today > 0 && h('span', t('今天因此多计约 {0} token。', num(check.extra_tokens_today))),
-        h('span.sub.wrap', [channel.accounts.find(account => account.id === check.account)?.label, check.model, check.checked_at_ms > 0 && t('{0}测的', moment(check.checked_at_ms))].filter(Boolean).join(' · ')),
-        check.error && h('span.err.wrap', t('上次没测成：{0}', check.error))),
-      h('button', { disabled: busy(key), onclick: measure(check) }, busy(key) ? t('正在测…') : t('重测'))))
-      : h('p.dim', t('还没有测过。有的上游会偷偷塞一段提示词，让你多付输入 token。')));
+    known || h('p.dim', t('还没有测过。有的上游会偷偷塞一段提示词，让你多付输入 token。')));
 }
 
 const strategies = () => [['weighted', t('轮询，按权重分')], ['priority', t('用完一个再换')], ['least_used', t('剩余额度多的先用')], ['least_inflight', t('最空闲的先用')]];

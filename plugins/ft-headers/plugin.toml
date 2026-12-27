@@ -10,7 +10,7 @@ repo = "https://github.com/ENTERPILOT/GoModel"
 commit = "51e11f61467fef933a47bf82334d39f0db1697ae"
 path = "internal/requestlog/entry_capture.go"
 license = "MIT"
-how = "思路：按头名宽匹配脱敏。实现在主程序的 redact.rs"
+how = { zh = "思路：按头名宽匹配脱敏。实现在主程序的 redact.rs", en = "Idea: redact headers by a broad match on their names. Implemented in the core, redact.rs" }
 
 # 这几项由主程序的脱敏和清理直接读，键名和取值不能改。
 [[setting]]

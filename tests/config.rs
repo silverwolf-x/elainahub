@@ -61,10 +61,16 @@ fn discovery() -> Value {
 /// 名称、别名和密钥里写同一个数，重启后三个必须仍是同一个数。
 fn save_forever(dir: &Path) {
     let (rt, gateway) = (Runtime::new().expect("runtime"), start(dir));
+    let state = admin(&rt, &gateway, "GET", "/api/state", json!({}));
+    let secret = format!("/upstream/3/account/{}/secret", state["channels"][1]["accounts"][0]["id"]);
+    let mut revision = state["revision"].clone();
     for n in 0..=9999 {
         let name = format!("n{n:04}");
-        let body = json!({"name": name, "aliases": {"a": name}, "key": format!("sk-crash-{n:04}")});
-        admin(&rt, &gateway, "PATCH", "/api/channels/3", body);
+        let set = json!({
+            "/upstream/3/name": name, "/upstream/3/aliases": {"a": name}, &secret: format!("sk-crash-{n:04}")
+        });
+        let saved = admin(&rt, &gateway, "PATCH", "/api/config", json!({"revision": revision, "set": set}));
+        revision = saved["revision"].clone();
     }
 }
 
@@ -95,7 +101,7 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
         let channels = state["channels"].as_array().expect("channels").iter();
         let shape = channels.map(|c| {
             let accounts = c["accounts"].as_array().map(Vec::len);
-            json!([c["id"], c["name"], c["enabled"], c["aliases"], c["key_tail"], accounts])
+            json!([c["id"], c["name"], c["enabled"], c["aliases"], c["accounts"][0]["key_tail"], accounts])
         });
         let shape: Vec<Value> = shape.collect();
         assert_eq!(json!(shape), json!([[7, "甲", false, {"x": "m"}, "irst", 1], [3, "乙", true, {}, "cond", 1]]));
@@ -123,7 +129,7 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
         let name = channel["name"].as_str().expect("name");
         if name != "乙" {
             assert_eq!(channel["aliases"]["a"], name);
-            assert_eq!(channel["key_tail"], name[1..]);
+            assert_eq!(channel["accounts"][0]["key_tail"], name[1..]);
         }
         assert_eq!(channel["accounts"][0]["status"]["state"], "ready");
         gateway.shutdown();

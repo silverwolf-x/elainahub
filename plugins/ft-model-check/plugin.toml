@@ -12,7 +12,7 @@ repo = "https://github.com/openai/codex"
 commit = "0b24cbb599bfce78ebcde2736dac3182bdb2e810"
 path = "codex-rs/core/src/session/mod.rs"
 license = "Apache-2.0"
-how = "思路：逐请求比较上游报告的模型。没有搬代码"
+how = { zh = "思路：逐请求比较上游报告的模型。没有搬代码", en = "Idea: compare the model the upstream reports on every request. No code taken" }
 
 [[setting]]
 key = "aliases"
@@ -52,7 +52,7 @@ FROM ft_findings WHERE sample_request = ?1 AND detector = 'ft-model-check' AND v
 ) ORDER BY seq, verdict = 'signal', field"""
 columns = [
     { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
-    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { mismatch = { zh = "上游回报的和请求不同", en = "Upstream reported something different" }, declared_fallback = { zh = "上游声明了回退", en = "Upstream declared a fallback" }, signal = { zh = "客户端换了模型", en = "Client changed the model" }, no_evidence = { zh = "未见证据（不代表没有降级）", en = "No evidence (does not rule out a downgrade)" }, insufficient = { zh = "数据不足", en = "Not enough data" } } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { mismatch = { zh = "上游回报的和请求不同", en = "Upstream reported something different", tone = "warn" }, declared_fallback = { zh = "上游声明了回退", en = "Upstream declared a fallback", tone = "warn" }, signal = { zh = "客户端换了模型", en = "Client changed the model" }, no_evidence = { zh = "未见证据（不代表没有降级）", en = "No evidence (does not rule out a downgrade)" }, insufficient = { zh = "数据不足", en = "Not enough data" } } },
     { key = "field", kind = "tag", label = { zh = "哪里", en = "Where" }, empty = { zh = "", en = "" }, values = { model_hdr = { zh = "响应头里的模型", en = "Model in headers" }, model_first = { zh = "正文首个模型", en = "First model in body" }, model_last = { zh = "正文末个模型", en = "Last model in body" }, effort = { zh = "强度", en = "Effort" }, tier = { zh = "档位", en = "Tier" }, fallback = { zh = "回退", en = "Fallback" }, client_model_changed = { zh = "客户端", en = "Client" } } },
     { key = "sent", kind = "text", label = { zh = "网关发的", en = "Sent" }, empty = { zh = "", en = "" } },
     { key = "reported", kind = "text", label = { zh = "上游回报的", en = "Reported" }, empty = { zh = "", en = "" } },
@@ -94,7 +94,7 @@ columns = [
     { key = "n", kind = "number", label = { zh = "成功的尝试", en = "Successful attempts" } },
     { key = "seen", kind = "number", label = { zh = "带模型报告", en = "With a model report" } },
     { key = "coverage", kind = "percent", label = { zh = "覆盖率", en = "Coverage" } },
-    { key = "mismatch", kind = "number", label = { zh = "模型不一致", en = "Model mismatches" } },
+    { key = "mismatch", kind = "number", rely = "coverage", label = { zh = "模型不一致", en = "Model mismatches" } },
     { key = "fallback", kind = "number", label = { zh = "声明的回退", en = "Declared fallbacks" } },
     { key = "lower", kind = "number", label = { zh = "强度或档位更低", en = "Lower effort or tier" } },
 ]
@@ -112,7 +112,7 @@ columns = [
     { key = "n", kind = "number", label = { zh = "成功的尝试", en = "Successful attempts" } },
     { key = "seen", kind = "number", label = { zh = "带模型报告", en = "With a model report" } },
     { key = "coverage", kind = "percent", label = { zh = "覆盖率", en = "Coverage" } },
-    { key = "mismatch", kind = "number", label = { zh = "模型不一致", en = "Model mismatches" } },
+    { key = "mismatch", kind = "number", rely = "coverage", label = { zh = "模型不一致", en = "Model mismatches" } },
     { key = "fallback", kind = "number", label = { zh = "声明的回退", en = "Declared fallbacks" } },
     { key = "lower", kind = "number", label = { zh = "强度或档位更低", en = "Lower effort or tier" } },
 ]
@@ -132,7 +132,7 @@ columns = [
     { key = "n", kind = "number", label = { zh = "成功的尝试", en = "Successful attempts" } },
     { key = "seen", kind = "number", label = { zh = "带模型报告", en = "With a model report" } },
     { key = "coverage", kind = "percent", label = { zh = "覆盖率", en = "Coverage" } },
-    { key = "mismatch", kind = "number", label = { zh = "模型不一致", en = "Model mismatches" } },
+    { key = "mismatch", kind = "number", rely = "coverage", label = { zh = "模型不一致", en = "Model mismatches" } },
     { key = "fallback", kind = "number", label = { zh = "声明的回退", en = "Declared fallbacks" } },
     { key = "lower", kind = "number", label = { zh = "强度或档位更低", en = "Lower effort or tier" } },
 ]

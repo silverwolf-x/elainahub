@@ -11,7 +11,7 @@ repo = "https://github.com/HoneyMeta/ccfingerprint"
 commit = "12c8a64d16a749f0b5b24dce70beccc4ca5c7cca"
 path = "src/iq.js, src/baseline.js"
 license = "MIT"
-how = "改写了乘法、进制、数字母、排序四种出题方法和答案格式。固定基线再复查、给出最小可检出降幅是它的思路，公式按卡 62 简化"
+how = { zh = "改写了乘法、进制、数字母、排序四种出题方法和答案格式。固定基线再复查、给出最小可检出降幅是它的思路，公式按卡 62 简化", en = "Rewrote four kinds of questions (multiplication, number bases, letter counting, sorting) and the answer format. Fixing a baseline, checking again and stating the smallest visible drop are its ideas; the formula is simplified per card 62" }
 
 [[setting]]
 key = "model"

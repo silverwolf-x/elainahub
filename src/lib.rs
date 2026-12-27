@@ -108,6 +108,10 @@ impl Snapshot {
                 _ => None,
             })
             .collect();
+        let headers = config.channels.iter().flat_map(|c| &c.accounts).flat_map(|a| &a.headers);
+        for (_, value) in headers.filter(|(name, _)| redact::is_secret(&name.to_ascii_lowercase())) {
+            secrets.remember_text(value);
+        }
         let by_key = clients.iter().enumerate().map(|(at, c)| (sha256(&c.key), at)).collect();
         Snapshot { config, clients, by_key, routes, plugins }
     }
