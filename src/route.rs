@@ -105,7 +105,7 @@ impl Skip {
         match self {
             Skip::Never(_) | Skip::Account(Unfit::Stopped) => None,
             Skip::Gate(b) | Skip::Account(Unfit::Cooling(b)) => Some(b.until_ms),
-            Skip::Account(Unfit::Token(until) | Unfit::Full(until)) => Some(*until),
+            Skip::Account(Unfit::Token(until) | Unfit::Busy(until) | Unfit::Minute(until)) => Some(*until),
         }
     }
 
@@ -120,7 +120,8 @@ impl Skip {
             Skip::Account(Unfit::Cooling(b)) => cooling("", b),
             Skip::Account(Unfit::Stopped) => "账号已停用，需要处理".into(),
             Skip::Account(Unfit::Token(_)) => "令牌过期，刷新还没成功".into(),
-            Skip::Account(Unfit::Full(_)) => "达到并发或每分钟上限".into(),
+            Skip::Account(Unfit::Busy(_)) => "并发已满".into(),
+            Skip::Account(Unfit::Minute(_)) => "这一分钟的请求数已满".into(),
         }
     }
 }
@@ -345,7 +346,7 @@ impl Route {
             Some(unfit) => return Some(Skip::Account(unfit)),
             None => {}
         }
-        seat.account.full(seat.concurrency, seat.rpm, now_ms).map(|until| Skip::Account(Unfit::Full(until)))
+        seat.account.full(seat.concurrency, seat.rpm, now_ms).map(Skip::Account)
     }
 
     /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
@@ -360,7 +361,7 @@ impl Route {
                         let own = seat.account.kind == AccountKind::ClientLogin;
                         login |= own && (req.login == 0 || !own_client(self.from, req));
                     }
-                    Some(Skip::Account(Unfit::Full(_))) => limited = true,
+                    Some(Skip::Account(Unfit::Busy(_) | Unfit::Minute(_))) => limited = true,
                     Some(Skip::Gate(b) | Skip::Account(Unfit::Cooling(b))) if (20..=23).contains(&b.rule) => {
                         limited = true;
                     }

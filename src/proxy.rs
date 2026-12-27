@@ -22,7 +22,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::client_login::Login;
 use crate::config::Channel;
-use crate::outgoing::{HOP_BY_HOP, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri};
+use crate::outgoing::{HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri};
 use crate::plugins::Opening;
 use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
 use crate::route::{CLOSED, MAX_TRIES, Pick, Route};
@@ -110,7 +110,7 @@ fn operation(path: &str) -> u8 {
 }
 
 /// 回复里应该有内容的路径。向量、图片和子资源没有“空回复”这回事。
-fn generates(path: &str) -> bool {
+pub(crate) fn generates(path: &str) -> bool {
     matches!(path, "/chat/completions" | "/responses" | "/messages")
         || path.ends_with(":generateContent")
         || path.ends_with(":streamGenerateContent")
@@ -444,7 +444,10 @@ impl Flow<'_> {
         }
         let attempt =
             AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
+        let carried = headers.contains_key(TURN_STATE);
         let allowed = plugins.outbound(&attempt, &mut headers);
+        // 第一次尝试时由插件删：客户端带来的状态不是这个账号签发的。
+        let turnstate_removed = turnstate_removed || carried && !headers.contains_key(TURN_STATE);
         let entry = Try {
             seq,
             channel_id: channel.id,
@@ -622,15 +625,7 @@ impl Flow<'_> {
         }
         // 客户端会带着网关密钥和对话内容去跳转的地址，所以只留在日志里。
         head.headers.remove(LOCATION);
-        let mut answer = Box::new(Answer {
-            head,
-            ready: VecDeque::new(),
-            source: Some(source),
-            pipe,
-            tap: None,
-            sse: false,
-            error: Bytes::new(),
-        });
+        let mut answer = Box::new(Answer::new(head, source, pipe));
         if !answer.head.status.is_success() {
             self.clock.pause();
             read_error(&mut answer).await;
@@ -677,7 +672,7 @@ impl Flow<'_> {
             }
             Held::Empty => {
                 self.log.succeed(&answer.head.headers);
-                let ended = if answer.sse { answer.convert_end() } else { answer.convert_body() };
+                let ended = if answer.sse { answer.end() } else { answer.convert_body() };
                 if let Some(tap) = answer.tap.take() {
                     self.log.keep(tap.into_events());
                 }
@@ -702,6 +697,7 @@ impl Flow<'_> {
                     self.log.keep(tap.into_events());
                 }
                 answer.source = None;
+                answer.flush();
                 answer.error = error.clone();
                 let headers = answer.head.headers.clone();
                 let op = self.log.record().req.operation;
@@ -762,6 +758,15 @@ impl Flow<'_> {
                     return Held::Lost(lost, format!("上游流中断：{e}"));
                 }
                 None if sse => {
+                    match answer.last_event() {
+                        Ok(true) => {
+                            if let Some(held) = self.look(answer) {
+                                return held;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(message) => return Held::Lost(Lost::Undecodable, message),
+                    }
                     let tap = answer.tap.as_ref();
                     if tap.is_some_and(Tap::finished) {
                         return Held::Empty;
@@ -774,20 +779,22 @@ impl Flow<'_> {
                     continue;
                 }
             };
-            self.log.first_byte(false);
             total += chunk.len();
             if heard.is_none() && !sse && self.streaming() {
                 // 有的中转不写 content-type。
-                if [&b"data:"[..], b"event:", b":"].iter().any(|p| chunk.starts_with(p)) {
+                let text = tap::without_bom(&chunk);
+                if [&b"data:"[..], b"event:", b":"].iter().any(|p| text.starts_with(p)) {
                     self.open_stream(answer, target);
                 } else if target == Protocol::Gemini && matches!(answer.pipe, Pipe::Direct) {
                     // 没带 alt=sse 的 Gemini 流是一个慢慢长大的 JSON 数组，不能等它收完。
+                    self.log.first_content();
                     answer.ready.push_back(chunk);
                     return Held::Commit;
                 }
             }
             heard = Some(Instant::now());
             if !answer.sse {
+                self.log.first_content();
                 answer.ready.push_back(chunk);
                 if total > MAX_WHOLE {
                     return match answer.pipe {
@@ -800,21 +807,28 @@ impl Flow<'_> {
             if let Err(message) = answer.feed(chunk) {
                 return Held::Lost(Lost::Undecodable, message);
             }
-            let Some(tap) = &mut answer.tap else { continue };
-            if let Some(headers) = tap.take_headers()
-                && let Err(message) = self.log.upstream_headers(&headers, true)
-            {
-                return Held::Refused(message);
+            if let Some(held) = self.look(answer) {
+                return held;
             }
-            match tap.gate() {
-                Gate::Hold => {}
-                Gate::Commit => {
-                    self.log.first_byte(true);
-                    return Held::Commit;
-                }
-                Gate::Empty => return Held::Empty,
-                Gate::Failed => return Held::Failed(tap.failed().cloned().unwrap_or_default()),
+        }
+    }
+
+    /// 看旁路见到了什么。还不能判定时是 `None`。
+    fn look(&mut self, answer: &mut Answer) -> Option<Held> {
+        let tap = answer.tap.as_mut()?;
+        if let Some(headers) = tap.take_headers()
+            && let Err(message) = self.log.upstream_headers(&headers, true)
+        {
+            return Some(Held::Refused(message));
+        }
+        match tap.gate() {
+            Gate::Hold => None,
+            Gate::Commit => {
+                self.log.first_content();
+                Some(Held::Commit)
             }
+            Gate::Empty => Some(Held::Empty),
+            Gate::Failed => Some(Held::Failed(tap.failed().cloned().unwrap_or_default())),
         }
     }
 
@@ -1021,7 +1035,9 @@ impl Flow<'_> {
         let idle = (status == StatusCode::BAD_REQUEST).then(|| self.snapshot.plugins.idle_converter(self.protocol));
         let message = match until - now {
             _ if status == StatusCode::UNAUTHORIZED => "这个渠道需要客户端自己登录".to_owned(),
-            wait @ 1.. => format!("能用的账号都在冷却，最早 {} 秒后恢复", (wait + 999) / 1000),
+            wait @ 1.. => {
+                format!("现在没有可用的账号，最早 {} 秒后恢复：{}", (wait + 999) / 1000, reasons.join("；"))
+            }
             _ if reasons.is_empty() => "没有可用的账号".to_owned(),
             _ => format!("没有可用的账号：{}", reasons.join("；")),
         };

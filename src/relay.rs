@@ -19,6 +19,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job};
 use crate::plugins::{Conversion, Converter, Ended};
+use crate::proxy::generates;
 use crate::redact::{self, Known};
 use crate::route::Pick;
 use crate::rules::{self, Lost, Seen, classify};
@@ -38,6 +39,8 @@ const BATCH: usize = 16;
 const BATCH_BYTES: usize = 64 * 1024;
 /// 转换时单个事件的上限。
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// 直通时没收完的事件最多扣这么多，再长就边收边发。
+const MAX_TAIL: usize = 1024 * 1024;
 
 pub(crate) fn millis(since: Instant) -> u32 {
     u32::try_from(since.elapsed().as_millis()).unwrap_or(u32::MAX)
@@ -105,13 +108,10 @@ impl Log {
         }
     }
 
-    /// 收到了上游的字节。流式请求在见到内容时会再记一次。
-    pub(crate) fn first_byte(&mut self, again: bool) {
+    /// 上游给出了第一段内容。流式的见到内容才算，非流式的收到正文就算。
+    pub(crate) fn first_content(&mut self) {
         let elapsed = millis(self.start).max(1);
-        let this = self.this();
-        if again || this.ttft_ms.is_none() {
-            this.ttft_ms = Some(elapsed);
-        }
+        self.this().ttft_ms.get_or_insert(elapsed);
     }
 
     pub(crate) fn keep(&mut self, (events, partial): (Vec<Bytes>, bool)) {
@@ -179,6 +179,9 @@ impl Log {
         let this = self.this();
         this.rule = rule;
         this.duration_ms = millis(live.sent);
+        if !committed && outcome != outcome::OK {
+            this.ttft_ms = None;
+        }
         let ended = Ended { outcome, rule, status: this.status, committed, duration_ms: this.duration_ms };
         let again = self.with_attempt(|record, attempt| record.plugins.end(attempt, &ended));
         Some((again.unwrap_or(Ok(false)), live.pick))
@@ -330,20 +333,77 @@ pub(crate) struct Answer {
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
+    /// 还没收完的事件。扣着它，断流时客户端手里就没有半截的数据。
+    tail: Vec<Bytes>,
+    tail_bytes: usize,
+    /// 有一个事件只交出去了一半。
+    torn: bool,
 }
 
 impl Answer {
-    pub(crate) fn feed(&mut self, chunk: Bytes) -> Result<(), String> {
-        if let Some(tap) = &mut self.tap {
-            tap.feed(&chunk);
+    pub(crate) fn new(head: Parts, source: Incoming, pipe: Pipe) -> Answer {
+        Answer {
+            head,
+            ready: VecDeque::new(),
+            source: Some(source),
+            pipe,
+            tap: None,
+            sse: false,
+            error: Bytes::new(),
+            tail: Vec::new(),
+            tail_bytes: 0,
+            torn: false,
         }
+    }
+
+    pub(crate) fn feed(&mut self, chunk: Bytes) -> Result<(), String> {
+        let whole = self.tap.as_mut().map_or(chunk.len(), |tap| tap.feed(&chunk));
         match &mut self.pipe {
             Pipe::Direct => {
-                self.ready.push_back(chunk);
+                self.pass(chunk, whole);
                 Ok(())
             }
             Pipe::Convert(convert) => convert.feed(&chunk, &mut self.ready),
         }
+    }
+
+    /// 交出前 `whole` 个字节，剩下的等收完整个事件。不复制。
+    fn pass(&mut self, mut chunk: Bytes, whole: usize) {
+        if whole > 0 {
+            self.flush();
+            self.torn = false;
+            self.ready.push_back(chunk.split_to(whole));
+        }
+        if chunk.is_empty() {
+            return;
+        }
+        self.tail_bytes += chunk.len();
+        self.tail.push(chunk);
+        if self.torn || self.tail_bytes > MAX_TAIL {
+            self.flush();
+            self.torn = true;
+        }
+    }
+
+    /// 扣着的字节原样交出去。
+    pub(crate) fn flush(&mut self) {
+        self.ready.extend(self.tail.drain(..));
+        self.tail_bytes = 0;
+    }
+
+    /// 上游关了流。最后一个事件没有空行收尾，但内容完整，就照样算数。返回有没有这样的事件。
+    pub(crate) fn last_event(&mut self) -> Result<bool, String> {
+        let Some(tap) = self.tap.as_mut().filter(|tap| tap.unclosed()) else { return Ok(false) };
+        let blank = Bytes::from_static(b"\n\n");
+        tap.feed(&blank);
+        match &mut self.pipe {
+            Pipe::Direct => {
+                self.flush();
+                self.torn = true;
+            }
+            Pipe::Convert(convert) => convert.feed(&blank, &mut self.ready)?,
+        }
+        Ok(true)
     }
 
     /// 非流式正文收完了，整个交给转换器。
@@ -353,11 +413,14 @@ impl Answer {
         convert.event(event::BODY, &body.concat(), &mut self.ready)
     }
 
-    /// 上游正常结束。
-    pub(crate) fn convert_end(&mut self) -> Result<(), String> {
+    /// 上游正常结束：直通的把剩下的原样交出，转换的由插件收尾。
+    pub(crate) fn end(&mut self) -> Result<(), String> {
         match &mut self.pipe {
             Pipe::Convert(convert) => convert.event(event::END, &[], &mut self.ready),
-            Pipe::Direct => Ok(()),
+            Pipe::Direct => {
+                self.flush();
+                Ok(())
+            }
         }
     }
 
@@ -448,15 +511,11 @@ impl Relay {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
-                    self.spoke = self.heard;
-                    self.emitting = true;
+                    self.emit();
                 }
                 Poll::Ready(Some(Err(e))) => self.cut(format!("上游流中断：{e}")),
                 Poll::Ready(None) => self.finish(),
-                Poll::Pending if !self.answer.ready.is_empty() => {
-                    self.spoke = self.heard;
-                    self.emitting = true;
-                }
+                Poll::Pending if !self.answer.ready.is_empty() => self.emit(),
                 Poll::Pending => {
                     if self.wait(cx).is_pending() {
                         return Poll::Pending;
@@ -464,6 +523,12 @@ impl Relay {
                 }
             }
         }
+    }
+
+    fn emit(&mut self) {
+        // 保活也走这里，那时最近的动静是网关自己，不能往回拨。
+        self.spoke = self.spoke.max(self.heard);
+        self.emitting = true;
     }
 
     fn take(&mut self, chunk: Bytes) {
@@ -521,6 +586,12 @@ impl Relay {
         }
     }
 
+    /// 这个路径的流说完时一定有结束标记。图片、语音这类子资源各有各的结尾，不替它们下结论。
+    fn marked(&self) -> bool {
+        let path = self.log.record.as_deref().map_or("", |r| &r.req.path);
+        matches!(self.upstream(), Protocol::Messages | Protocol::Responses) || generates(path) || path == "/completions"
+    }
+
     /// 这个协议的流是不是已经说完。
     fn done(&self) -> bool {
         let Some(tap) = &self.answer.tap else { return false };
@@ -534,25 +605,18 @@ impl Relay {
 
     /// 上游关了流。
     fn finish(&mut self) {
+        if let Err(e) = self.answer.last_event() {
+            return self.cut(e);
+        }
         if let Some(error) = self.answer.tap.as_ref().and_then(|tap| tap.failed()).cloned() {
             return self.failed_inside(&error);
         }
-        if let Some(tap) = &self.answer.tap
-            && !tap.finished()
-        {
-            let reason = "上游没有说完就关了流";
-            if matches!(self.upstream(), Protocol::Messages | Protocol::Responses) {
-                return self.cut(reason.into());
-            }
-            // 有的 Chat 和 Gemini 中转从来不发结束标记，只记下来，不报错也不冷却。
-            self.answer.source = None;
-            if let Err(e) = self.answer.convert_end() {
-                return self.cut(e);
-            }
-            return self.settle(outcome::INCOMPLETE, 15, reason.into());
+        // 只缺 `[DONE]` 的中转很多，说过停下的原因就算说完。两样都没有，客户端分不清是断了还是答完了。
+        if self.answer.tap.as_ref().is_some_and(|tap| !tap.finished()) && self.marked() {
+            return self.cut("上游没有说完就关了流".into());
         }
         self.answer.source = None;
-        match self.answer.convert_end() {
+        match self.answer.end() {
             Ok(()) => self.settle(outcome::OK, 0, String::new()),
             Err(e) => self.cut(e),
         }
@@ -561,6 +625,7 @@ impl Relay {
     /// 上游自己在流里报了错。原文已经给了客户端。
     fn failed_inside(&mut self, error: &Bytes) {
         self.answer.source = None;
+        self.answer.flush();
         let op = self.log.record().req.operation;
         let decision = classify(&Seen {
             status: rules::normalize(error),
@@ -579,14 +644,13 @@ impl Relay {
     }
 
     fn cut(&mut self, reason: String) {
-        if self.done() {
-            // 该说的都说完了，之后连接怎么断都不影响客户端。
-            self.answer.source = None;
-            if self.answer.convert_end().is_ok() {
-                return self.settle(outcome::OK, 0, String::new());
-            }
-        }
         self.answer.source = None;
+        // 收到一半的事件不给客户端，否则它会和后面的错误事件拼成一条坏数据。
+        self.answer.tail.clear();
+        // 该说的都说完了，之后连接怎么断都不影响客户端。
+        if self.done() && self.answer.end().is_ok() {
+            return self.settle(outcome::OK, 0, String::new());
+        }
         let decision = classify(&Seen {
             status: 0,
             headers: &HeaderMap::new(),
@@ -612,7 +676,7 @@ impl Relay {
                 _ => false,
             };
             if !told {
-                if self.answer.tap.as_ref().is_some_and(Tap::mid_event) {
+                if self.answer.torn {
                     self.answer.ready.push_back(Bytes::from_static(b"\n\n"));
                 }
                 self.answer.ready.push_back(native);

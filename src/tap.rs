@@ -8,6 +8,7 @@ use bytes::Bytes;
 use hyper::HeaderMap;
 use hyper::header::{HeaderName, HeaderValue};
 use memchr::{memchr, memmem};
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::scan::{filled, member};
@@ -33,10 +34,19 @@ pub struct Event<'a> {
     at: Option<Range<usize>>,
 }
 
+const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+
+/// 去掉流开头可以有的 BOM。
+pub fn without_bom(text: &[u8]) -> &[u8] {
+    text.strip_prefix(&BOM).unwrap_or(text)
+}
+
 /// SSE 分帧。`\n` 和 `\r\n` 都认；单独的 `\r` 不认，没见过服务商用。
 pub struct Frames {
     /// 一个事件最多攒这么多字节。
     limit: usize,
+    /// 开头的 BOM 认到第几个字节，到 3 就不再找。
+    bom: usize,
     /// 还没换行的半行。data 行一旦认出来就直接进 `data`。
     line: Vec<u8>,
     in_data: bool,
@@ -71,6 +81,7 @@ impl Frames {
     pub fn new(limit: usize) -> Frames {
         Frames {
             limit,
+            bom: 0,
             line: Vec::new(),
             in_data: false,
             name: Vec::new(),
@@ -80,9 +91,9 @@ impl Frames {
         }
     }
 
-    /// 停在一个事件中间。
-    pub fn mid_event(&self) -> bool {
-        self.in_data || self.has_data || !self.line.is_empty() || !self.name.is_empty()
+    /// 剩下的半个事件内容完整，只差收尾的空行。
+    pub fn unclosed(&self) -> bool {
+        self.has_data && (self.data.trim_ascii() == b"[DONE]" || serde_json::from_slice::<IgnoredAny>(&self.data).is_ok())
     }
 
     fn extend(&mut self, bytes: &[u8]) {
@@ -103,11 +114,19 @@ impl Frames {
         self.extend(value);
     }
 
-    /// 每个完整的事件调用一次 `each`。
-    pub fn feed(&mut self, chunk: &[u8], mut each: impl FnMut(&Event<'_>)) {
+    /// 每个完整的事件调用一次 `each`。返回这一块里到哪个字节为止都是完整的事件和注释。
+    pub fn feed(&mut self, chunk: &[u8], mut each: impl FnMut(&Event<'_>)) -> usize {
         // 只有一行 data、又整行在这一块里，是最常见的情形，不复制。
         let mut here: Option<Range<usize>> = None;
-        let mut i = 0;
+        let (mut i, mut whole) = (0, 0);
+        while self.bom < BOM.len() && i < chunk.len() {
+            if chunk[i] == BOM[self.bom] {
+                self.bom += 1;
+                i += 1;
+            } else {
+                self.bom = BOM.len();
+            }
+        }
         while let Some(n) = memchr(b'\n', &chunk[i..]) {
             let end = i + n;
             if self.in_data {
@@ -118,17 +137,18 @@ impl Frames {
                 self.in_data = false;
             } else {
                 let mut joined = mem::take(&mut self.line);
-                let whole = joined.is_empty();
-                if !whole {
+                let here_only = joined.is_empty();
+                if !here_only {
                     joined.extend_from_slice(&chunk[i..end]);
                 }
-                match parse_line(if whole { &chunk[i..end] } else { &joined }) {
+                match parse_line(if here_only { &chunk[i..end] } else { &joined }) {
+                    Line::Other if here.is_none() && !self.has_data && self.name.is_empty() => whole = end + 1,
                     Line::Other => {}
                     Line::Name(name) => {
                         self.name.clear();
                         self.name.extend_from_slice(name);
                     }
-                    Line::Data(value) if whole && here.is_none() && !self.has_data => {
+                    Line::Data(value) if here_only && here.is_none() && !self.has_data => {
                         let start = value.as_ptr() as usize - chunk.as_ptr() as usize;
                         here = Some(start..start + value.len());
                     }
@@ -138,7 +158,10 @@ impl Frames {
                         }
                         self.append(value);
                     }
-                    Line::Blank => self.dispatch(chunk, here.take(), &mut each),
+                    Line::Blank => {
+                        self.dispatch(chunk, here.take(), &mut each);
+                        whole = end + 1;
+                    }
                 }
                 joined.clear();
                 self.line = joined;
@@ -149,6 +172,7 @@ impl Frames {
             self.append(&chunk[first]);
         }
         self.half_line(&chunk[i..]);
+        whole
     }
 
     fn half_line(&mut self, rest: &[u8]) {
@@ -455,10 +479,11 @@ impl Tap {
         }
     }
 
-    pub fn feed(&mut self, chunk: &Bytes) {
+    /// 返回值同 [`Frames::feed`]。
+    pub fn feed(&mut self, chunk: &Bytes) -> usize {
         let Tap { frames, watch } = self;
         watch.bytes += chunk.len();
-        frames.feed(chunk, |event| watch.see(event, chunk));
+        frames.feed(chunk, |event| watch.see(event, chunk))
     }
 
     pub fn gate(&self) -> Gate {
@@ -491,8 +516,8 @@ impl Tap {
         self.watch.failed.as_ref()
     }
 
-    pub fn mid_event(&self) -> bool {
-        self.frames.mid_event()
+    pub fn unclosed(&self) -> bool {
+        self.frames.unclosed()
     }
 
     /// 刚在流里收到的一组头。

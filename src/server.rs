@@ -379,6 +379,8 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
         };
         let stream = match accepted {
             Ok((stream, _)) => stream,
+            // 客户端没等接上就走了，和网关无关，下一个照常接。
+            Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => continue,
             Err(e) => {
                 engine.app.notices.raise(
                     "error",

@@ -461,7 +461,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             upstream_request_id: name(header(&t.res_headers, &upstream_id)),
             ttft_ms: t.ttft_ms,
             body_bytes: t.body_bytes,
-            partial: t.partial || compressed(&t.res_headers),
+            partial: if compressed(&t.res_headers) { 2 } else { u8::from(t.partial) },
         },
         usage: found.usage,
         usage_state,

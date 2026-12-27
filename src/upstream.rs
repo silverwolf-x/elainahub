@@ -42,10 +42,21 @@ const DIRECT: &str = "direct";
 /// 不在 169.254.0.0/16 里的云元数据地址：阿里云、Azure、Oracle。
 const METADATA_V4: [Ipv4Addr; 3] =
     [Ipv4Addr::new(100, 100, 100, 200), Ipv4Addr::new(168, 63, 129, 16), Ipv4Addr::new(192, 0, 0, 192)];
-/// AWS 和 GCP。
-const METADATA_V6: [Ipv6Addr; 2] =
-    [Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254), Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)];
-const METADATA_NAMES: [&str; 2] = ["metadata.google.internal", "metadata.goog"];
+/// 都在私网段里，打开「允许内网地址」也不放行。
+const METADATA_V6: [Ipv6Addr; 7] = [
+    // AWS：EC2 和 EKS Pod Identity。
+    Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
+    Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23),
+    // GCP、Oracle、Scaleway、Linode。
+    Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+    Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+    Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42),
+    Ipv6Addr::new(0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 1),
+    // OpenStack 和 Hetzner。
+    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+];
+/// 走代理时只看得到域名。
+const METADATA_NAMES: [&str; 3] = ["metadata.google.internal", "metadata.goog", "metadata.tencentyun.com"];
 
 type BoxError = Box<dyn Error + Send + Sync>;
 type Tcp = TokioIo<TcpStream>;

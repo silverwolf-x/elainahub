@@ -31,7 +31,7 @@ label = { zh = "每次尝试的事实（上游自报，可被中转改写）", e
 sql = """
 SELECT seq, model_asked, model_sent, model_hdr, model_first, model_last, effort_sent, effort_reported,
   tier_sent, tier_reported, top_p_sent, top_p_reported, reasoning_tokens, cache_read, ttft_ms, duration_ms,
-  finish, fallback, safety, system_fingerprint, upstream_request_id, CASE partial WHEN 1 THEN 'partial' END AS partial
+  finish, fallback, safety, system_fingerprint, upstream_request_id, CASE partial WHEN 1 THEN 'partial' WHEN 2 THEN 'unreadable' END AS partial
 FROM ft_facts WHERE time_ms = (?1 >> 10) AND request_id = ?1 ORDER BY seq"""
 columns = [
     { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
@@ -55,5 +55,5 @@ columns = [
     { key = "safety", kind = "text", label = { zh = "安全缓冲", en = "Safety buffering" }, empty = { zh = "未报告", en = "Not reported" } },
     { key = "system_fingerprint", kind = "text", label = { zh = "指纹串", en = "System fingerprint" }, empty = { zh = "未报告", en = "Not reported" } },
     { key = "upstream_request_id", kind = "text", label = { zh = "上游请求编号", en = "Upstream request id" }, empty = { zh = "未报告", en = "Not reported" } },
-    { key = "partial", kind = "tag", label = { zh = "完整性", en = "Completeness" }, empty = { zh = "完整", en = "Complete" }, values = { partial = { zh = "有事件超出上限或读不了，不完整", en = "Some events were too large or unreadable" } } },
+    { key = "partial", kind = "tag", label = { zh = "完整性", en = "Completeness" }, empty = { zh = "完整", en = "Complete" }, values = { partial = { zh = "有事件超出上限，不完整", en = "Some events were too large" }, unreadable = { zh = "无法读取：上游压缩了响应", en = "Unreadable: the upstream compressed the response" } } },
 ]
