@@ -1,10 +1,10 @@
 const PAGES = {
   overview: [() => t('概览'), overviewPage],
+  requests: [() => t('请求'), requestsPage],
   channels: [() => t('渠道'), channelsPage],
   models: [() => t('模型'), modelsPage],
-  requests: [() => t('请求'), requestsPage],
   plugins: [() => t('插件'), pluginsPage],
-  connect: [() => t('接入'), connectPage],
+  settings: [() => t('设置'), settingsPage],
 };
 const to = (page, ...args) => '#/' + [page, ...args].map(encodeURIComponent).join('/');
 const go = (...where) => {
@@ -54,15 +54,31 @@ async function unlock() {
   locked = false;
   await refresh();
 }
-function lockScreen() {
-  return h('form.box.empty', { onsubmit: event => {
-    event.preventDefault();
+// 没带口令打开时的登录页。口令对了才存下来。
+function signIn() {
+  return run('sign-in', async () => {
+    const before = token;
     token = (typed('unlock', 'token') || '').trim().replace(/^.*#t=/, '');
+    try {
+      await api('GET', 'state');
+    } catch (error) {
+      token = before;
+      throw error.code === 'forbidden' ? new Error(t('口令不对，或者已经失效。')) : error;
+    }
     vault.setItem('token', token);
     drafts.delete('unlock');
-    unlock();
-  } }, h('h2', t('要口令才能看')), h('p', t('请从 elainahub 的窗口或托盘打开这个页面。用手机的话，把「接入 → 设置」里复制的链接粘到这里。窗口的口令每次重启都会变，手机的不会。')),
-  h('div.row', input('unlock', 'token', { type: 'password', 'aria-label': t('口令'), placeholder: t('口令或整条链接'), required: true }), h('button.primary', t('打开'))));
+    await unlock();
+  });
+}
+function signInPage() {
+  return h('form.box.signin', { onsubmit: event => {
+    event.preventDefault();
+    signIn();
+  } }, h('h1', 'elainahub'), h('p.dim', t('输入口令，管理这台电脑上的网关。')),
+  field(t('口令'), input('unlock', 'token', { type: 'password', autofocus: true, autocomplete: 'current-password', placeholder: t('口令或整条链接'), required: true })),
+  trouble('sign-in'),
+  h('button.primary', { disabled: busy('sign-in') }, busy('sign-in') ? t('正在登录…') : t('登录')),
+  h('details', h('summary', t('口令在哪')), h('p.sub', t('在电脑上打开 elainahub，到「设置 → 网络」生成手机口令，把复制的链接粘到这里。从窗口或托盘打开这个页面，不用输口令。'))));
 }
 
 const languagePicker = () => h('select', { 'aria-label': t('界面语言'), value: localStorage.getItem('lang') || '', onchange: event => {
@@ -72,14 +88,19 @@ const languagePicker = () => h('select', { 'aria-label': t('界面语言'), valu
   draw();
 } }, h('option', { value: '' }, t('跟随系统')), h('option', { value: 'zh' }, '中文'), h('option', { value: 'en' }, 'English'));
 
+// 不选就跟随系统。
+function setTheme() {
+  document.documentElement.style.colorScheme = localStorage.getItem('theme') || '';
+}
+
 function paint() {
   round += 1;
   seen.clear();
   const [, body] = PAGES[route.page];
-  const page = locked ? lockScreen()
+  const page = locked ? signInPage()
     : state ? guarded('page-' + route.page, () => h('div.page', { key: route.page }, body(route.args)))
       : ops.get('state')?.error ? h('div', h('button', { onclick: refresh }, t('重试')))
-        : h('p.dim', { role: 'status' }, t('正在读取…'));
+        : skeleton(6);
   const inside = dialogs.map(dialog => [dialog, guarded('dialog', dialog.body)]);
   for (const [key, op] of ops) {
     if (!op.error) continue;
@@ -87,7 +108,7 @@ function paint() {
     else if (op.shown) ops.delete(key);
   }
   leftovers = [...ops.entries()].filter(([key, op]) => op.error && !seen.has(key)).map(([key]) => trouble(key));
-  morph(document.getElementById('nav'), [h('b', 'elainahub'), ...Object.entries(PAGES).map(([name, [label]]) => h('a', { href: to(name), 'aria-current': name === route.page && 'page' }, label())),
+  morph(document.getElementById('nav'), locked ? [] : [h('b', 'elainahub'), ...Object.entries(PAGES).map(([name, [label]]) => h('a', { href: to(name), 'aria-current': name === route.page && 'page' }, icon(name), label())),
     h('div.foot', h('span', state ? 'v' + state.version : ''))]);
   morph(document.getElementById('notices'), kids(notices()).filter(node => node.nodeType === 1));
   morph(document.getElementById('page'), [page]);
@@ -110,6 +131,7 @@ matchMedia('(max-width:640px)').addEventListener('change', draw);
 setInterval(() => document.hidden || draw(), 15000);
 
 setLanguage();
+setTheme();
 route.page = Object.hasOwn(PAGES, localStorage.getItem('page')) ? localStorage.getItem('page') : 'channels';
 follow();
 refresh();

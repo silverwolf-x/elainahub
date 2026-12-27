@@ -59,14 +59,14 @@ async function rediscover(channel) {
   await refresh();
 }
 function channelDetail(channel, tab) {
-  const tabs = [['accounts', t('账号'), accountsTab], ['models', t('模型'), modelsTab], ['watch', t('观测'), watchTab], ['settings', t('设置'), settingsTab]];
-  const [current,, body] = tabs.find(([name]) => name === tab) || tabs[0];
+  const pages = [['accounts', t('账号'), accountsTab], ['models', t('模型'), modelsTab], ['watch', t('观测'), watchTab], ['settings', t('设置'), settingsTab]];
+  const [current,, body] = pages.find(([name]) => name === tab) || pages[0];
   const checking = 'rediscover' + channel.id;
   return [
     h('div.bar', h('a.button.back', { href: to('channels') }, t('返回')), h('h2.wrap', channel.name), vendor(channel), endpoints(channel),
       action(t('重新检测'), checking, () => rediscover(channel), { ok: t('检测完了'), title: t('重新看地址支持哪些接口和模型') })),
     trouble(checking),
-    h('nav.tabs', { 'aria-label': channel.name }, tabs.map(([name, label]) => h('a', { href: to('channels', channel.id, name), 'aria-current': name === current && 'page' }, label))),
+    tabs(channel.name, pages.map(([name, label]) => [name, label, to('channels', channel.id, name)]), current),
     guarded('channel-' + current, () => body(channel)),
   ];
 }
@@ -93,15 +93,14 @@ function watchTab(channel) {
     found.map(one => pluginView(one, channel.id, hours)),
     h('div.row', pluginActions('channel', { channel: channel.id })));
 }
-const spans = (key, now) => h('div.row', { role: 'group', 'aria-label': t('时间范围') }, [[24, t('24 小时')], [168, t('7 天')]].map(([hours, label]) => h('button', { 'aria-pressed': String(now === hours), class: now === hours ? 'primary' : '', onclick: () => {
+const spans = (key, now) => h('div', segmented(t('时间范围'), [[24, t('24 小时')], [168, t('7 天')]], now, hours => {
   spanOf[key] = hours;
   draw();
-} }, label)));
+}));
 
 function hiddenPrompt(channel) {
   const key = 'hidden' + channel.id;
   const measure = check => async () => {
-    if (!await ask({ title: t('重测隐藏提示词'), text: t('会向上游发一句 hi，看它计了多少输入 token。这一次会计费。'), yes: t('重测'), danger: false })) return;
     await run(key, async () => {
       await api('POST', 'upstreams/' + channel.id + '/rediscover', { hidden_only: true, ...(check && { account: check.account, model: check.model || undefined }) });
       reload('upstreams/' + channel.id + '/hidden');
@@ -124,7 +123,7 @@ function hiddenPrompt(channel) {
       history(check)),
     h('button', { disabled: busy(key), onclick: measure(check) }, busy(key) ? t('正在测…') : t('重测')))), { every: 60000 });
   return h('section.box.pad.tight', h('div.row', h('h2.grow', t('隐藏提示词')), !channel.hidden.length && h('button', { disabled: busy(key), onclick: measure() }, busy(key) ? t('正在测…') : t('测一次'))),
-    trouble(key),
+    trouble(key), h('p.sub', t('会向上游发一句 hi，看它计了多少输入 token。这一次会计费。')),
     known || h('p.dim', t('还没有测过。有的上游会偷偷塞一段提示词，让你多付输入 token。')));
 }
 
