@@ -909,6 +909,56 @@ try {
 '@
         Check '6 a refused change is explained and keeps what was typed' ($refused.note -match 'IP' -and $refused.kept -eq 'nonsense') $refused.note
         Save-Page 'form-refused'
+
+        # The phone key opens the page until it is revoked. Hidden header values survive an edit and cannot be saved as dots.
+        $phone = Invoke-Js @'
+(async () => {
+  const press = async text => { gui.button(text).click(); await gui.sleep(100); };
+  const status = key => fetch('/api/state', { headers: { 'x-elaina-admin': key } }).then(reply => reply.status);
+  await gui.open('connect/settings');
+  await press('生成手机口令');
+  await gui.click('生成');
+  const { key, addresses } = cache.get('phone').data;
+  const made = await status(key);
+  const row = () => [...document.querySelectorAll('#page li .row')].find(one => one.firstChild.textContent === addresses[0]).querySelector('button');
+  await gui.click(row());
+  return { key, made, allowed: state.allowed_hosts.includes(addresses[0]), link: row().textContent === '复制链接' && !row().disabled };
+})()
+'@
+        Save-Page 'phone-key'
+        $gone = Invoke-Js "(async () => { gui.button('作废').click(); await gui.sleep(100); await gui.click('作废'); return fetch('/api/state', { headers: { 'x-elaina-admin': '$($phone.key)' } }).then(reply => reply.status); })()"
+        Check '6 a phone key works until it is revoked' ($phone.made -eq 200 -and $phone.allowed -and $phone.link -and $gone -eq 403) "made $($phone.made), address allowed $($phone.allowed), link $($phone.link), revoked $gone"
+        $headers = Invoke-Js @'
+(async () => {
+  const channel = state.channels.at(-1), id = channel.accounts[0].id;
+  const path = at('upstream', channel.id, 'account', id, 'headers');
+  const now = () => state.channels.at(-1).accounts[0].headers;
+  const pairs = () => document.getElementById('headers' + id + path);
+  const set = async (index, value) => {
+    const field = pairs().querySelectorAll('input')[index];
+    field.value = value;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    await gui.sleep(60);
+  };
+  const save = async () => { pairs().closest('form').querySelector('button.primary').click(); await gui.idle(); };
+  await configure({ [path]: { 'x-one': 'first-hidden-value-1234' } });
+  accountDialog(channel.id, id);
+  await gui.idle();
+  pairs().closest('details').open = true;
+  [...pairs().querySelectorAll('button')].at(-1).click();
+  await gui.sleep(100);
+  await set(2, 'x-two');
+  await set(3, 'second-hidden-value-5678');
+  await save();
+  const kept = now();
+  await set(0, 'x-renamed');
+  await save();
+  return { one: kept['x-one'], two: kept['x-two'], note: pairs().closest('form').querySelector('.note.error')?.textContent || '', after: Object.keys(now()).join() };
+})()
+'@
+        Save-Page 'headers-refused'
+        Check '6 extra headers keep their hidden values' ($headers.one -match '1234$' -and $headers.two -match '5678$' -and $headers.note -match 'x-renamed' -and $headers.after -eq 'x-one,x-two') "kept '$($headers.one)' and '$($headers.two)', then: $($headers.note)"
+        Invoke-Js "document.querySelector('dialog').close(); drafts.clear(); gui.sleep(100)" | Out-Null
         [void](Invoke-Cdp 'Network.enable')
         [void](Invoke-Cdp 'Network.emulateNetworkConditions' @{ offline = $true; latency = 0; downloadThroughput = -1; uploadThroughput = -1 })
         Invoke-Js "stream.abort(); gui.sleep(300).then(() => { location.hash = '#/connect/data'; return gui.sleep(6500); })" | Out-Null

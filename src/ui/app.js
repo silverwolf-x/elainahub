@@ -16,7 +16,7 @@ function follow() {
   const secret = /^#t=(.+)$/.exec(location.hash);
   if (secret) {
     token = decodeURIComponent(secret[1]);
-    sessionStorage.setItem('token', token);
+    vault.setItem('token', token);
     history.replaceState(null, '', location.pathname);
     if (state || locked) unlock();
   }
@@ -58,10 +58,10 @@ function lockScreen() {
   return h('form.box.empty', { onsubmit: event => {
     event.preventDefault();
     token = (typed('unlock', 'token') || '').trim().replace(/^.*#t=/, '');
-    sessionStorage.setItem('token', token);
+    vault.setItem('token', token);
     drafts.delete('unlock');
     unlock();
-  } }, h('h2', t('要口令才能看')), h('p', t('请从 elainahub 的窗口或托盘打开这个页面。用手机的话，把「接入 → 设置」里复制的链接粘到这里。elainahub 每次重启，口令都会变。')),
+  } }, h('h2', t('要口令才能看')), h('p', t('请从 elainahub 的窗口或托盘打开这个页面。用手机的话，把「接入 → 设置」里复制的链接粘到这里。窗口的口令每次重启都会变，手机的不会。')),
   h('div.row', input('unlock', 'token', { type: 'password', 'aria-label': t('口令'), placeholder: t('口令或整条链接'), required: true }), h('button.primary', t('打开'))));
 }
 

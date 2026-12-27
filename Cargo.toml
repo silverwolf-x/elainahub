@@ -29,6 +29,7 @@ default = [
 ]
 agent-claude-code = ["dep:agent-claude-code"]
 agent-codex = ["dep:agent-codex"]
+bill-check = ["dep:bill-check"]
 cache-check = ["dep:cache-check"]
 ft-affinity = ["dep:ft-affinity"]
 ft-anchor = ["dep:ft-anchor"]
@@ -45,7 +46,10 @@ ft-model-check = ["dep:ft-model-check"]
 ft-quota-window = ["dep:ft-quota-window"]
 ft-scene = ["dep:ft-scene"]
 ft-turnstate = ["dep:ft-turnstate"]
+notify = ["dep:notify"]
 probe = ["dep:probe"]
+quota-forecast = ["dep:quota-forecast"]
+replay = ["dep:replay"]
 sample = ["dep:sample"]
 translate = ["dep:translate"]
 
@@ -54,6 +58,7 @@ agent-claude-code = { path = "plugins/agent-claude-code", optional = true }
 agent-codex = { path = "plugins/agent-codex", optional = true }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
+bill-check = { path = "plugins/bill-check", optional = true }
 bytes = "1"
 cache-check = { path = "plugins/cache-check", optional = true }
 elaina-plugin = { path = "sdk" }
@@ -77,8 +82,11 @@ hyper = { version = "1", default-features = false, features = ["client", "server
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
 memchr = "2"
+notify = { path = "plugins/notify", optional = true }
 percent-encoding = "2"
 probe = { path = "plugins/probe", optional = true }
+quota-forecast = { path = "plugins/quota-forecast", optional = true }
+replay = { path = "plugins/replay", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }
 serde = { version = "1", features = ["derive"] }
