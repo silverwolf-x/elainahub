@@ -8,12 +8,17 @@ use bytes::Bytes;
 use elaina_plugin::outcome;
 use elainahub::Gateway;
 use elainahub::config::FeatureConfig;
+use elainahub::cost::{self, CostState};
 use elainahub::parse::{Parsed, parse};
 use elainahub::plugins::Plugins;
 use elainahub::redact::HeaderRules;
 use elainahub::secrets::Secrets;
 use elainahub::sqlite::{Db, DbError};
-use elainahub::types::{Protocol, ReqFacts, RequestRecord, RequestState, Transport, Try, Usage, UsageState};
+use elainahub::store::Store;
+use elainahub::types::{
+    Protocol, ReqFacts, RequestFilter, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
+    UsageState,
+};
 use elainahub::upstream::http_client;
 use http_body_util::BodyExt;
 use hyper::{HeaderMap, Request};
@@ -129,12 +134,17 @@ fn names_fold_to_the_priced_model(dir: &Path) {
 fn cost_of_every_protocol_matches_hand_arithmetic() {
     let secrets = Secrets::new().map(Arc::new).expect("secrets");
     let rules = HeaderRules::from_feature(None).expect("rules");
-    let settings = json!({"prices": {"by-hand": "3/15/0.3/3.75/6"}}).as_object().expect("object").clone();
+    let prices = json!({"by-hand": "3/15/0.3/3.75/6", "tiny": "0.0015/0.0025/0.0005"});
+    let settings = json!({"prices": prices}).as_object().expect("object").clone();
     let feature = FeatureConfig { enabled: Some(true), settings, ..FeatureConfig::default() };
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cost-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
-    let plugins = Plugins::load(&dir, &BTreeMap::from([("ft-cost".to_owned(), feature)]));
-    plugins.attach(secrets.clone());
+    let load = |feature: &FeatureConfig| {
+        let plugins = Plugins::load(&dir, &BTreeMap::from([("ft-cost".to_owned(), feature.clone())]));
+        plugins.attach(secrets.clone());
+        plugins
+    };
+    let plugins = load(&feature);
     let db = Db::open(&dir.join("test.db"), false).expect("db");
     assert!(plugins.migrate(&db).is_empty());
     let save = |parsed: &Parsed| {
@@ -220,6 +230,73 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(db.int(last, &[]).expect("relay"), 2_670_000);
 
     drop(db);
+
+    // 从写进日志库到接口读出来：账单各行加起来就是那个请求的钱，按小时、模型、渠道汇总也都等于各请求之和。
+    let table: Value = serde_json::from_str(include_str!("../assets/prices.json")).expect("prices");
+    let long = |(name, entry): (&String, &Value)| Some((name.clone(), entry["more"][0]["over"].as_u64()?));
+    let (long, over) = table["models"].as_object().expect("models").iter().find_map(long).expect("over");
+    let event = format!(
+        r#"{{"choices":[{{"finish_reason":"stop"}}],"usage":{{"prompt_tokens":{},"completion_tokens":7,
+        "prompt_tokens_details":{{"cached_tokens":333}}}}}}"#,
+        over + 1
+    );
+    let event: &'static str = event.leak();
+    let mut records: Vec<_> =
+        (0..).zip(samples).map(|(n, (events, _))| record(n, "by-hand", events, &plugins)).collect();
+    records.push(record(4, &long, &[event], &plugins));
+    records.push(record(5, "nobody-knows-this", samples[0].0, &plugins));
+    // 1500 + 500 + 2500 皮美元，各行分别取整会多出一纳美元。
+    let tiny = r#"{"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,
+        "prompt_tokens_details":{"cached_tokens":1}}}"#;
+    records.push(record(6, "tiny", &[tiny], &plugins));
+    // 换过两次渠道：第一次失败不计费，第二次计了费，第三次成功。
+    let mut moved = record(7, "by-hand", samples[0].0, &plugins);
+    let last = moved.tries.remove(0);
+    moved.tries.push(Try { channel_id: 3, status: 500, events: Vec::new(), ..last.clone() });
+    moved.tries.push(Try { seq: 2, channel_id: 2, ..last.clone() });
+    moved.tries.push(Try { seq: 3, ..last });
+    records.push(moved);
+    let store = Store::open(&dir, secrets.clone()).expect("store");
+    store.configure(StorageConfig::default(), rules, plugins.clone());
+    let count = records.len();
+    records.into_iter().for_each(|r| store.submit(r));
+    store.close();
+
+    let nano = |usd: f64| (usd * 1e9).round() as i64;
+    let page = RequestFilter { limit: 100, ..RequestFilter::default() };
+    let mut items = store.list(&page).expect("list");
+    store.read(|db| cost::fill(db, &plugins, &mut items)).expect("fill");
+    assert_eq!(items.len(), count);
+    let mut spent = 0;
+    let mut notes = String::new();
+    for item in &items {
+        let bill = store.read(|db| cost::bill(db, &plugins, item.id)).expect("bill");
+        let lines = bill.iter().flat_map(|one| one["lines"].as_array().expect("lines"));
+        let sum: i64 = lines.map(|line| nano(line["usd"].as_f64().expect("usd"))).sum();
+        assert_eq!(sum, nano(item.cost_usd.unwrap_or_default()), "{bill:?}");
+        assert_eq!(item.cost_usd.is_none(), item.cost_state == CostState::Unpriced, "{item:?}");
+        spent += sum;
+        bill.iter().for_each(|one| notes.push_str(one["note"].as_str().expect("note")));
+    }
+    assert_eq!(items.iter().filter(|r| r.cost_state == CostState::Unpriced).count(), 1);
+    assert_eq!((nano(items[0].cost_usd.expect("moved")), nano(items[1].cost_usd.expect("tiny"))), (5_340_000, 5));
+    assert!(notes.contains("长上下文价"), "{notes}");
+    // 两个写法归到同一个名字，并成一行。
+    let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
+    for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Client] {
+        let range = (items[0].time_ms - HOUR, items[0].time_ms);
+        let mut rows = store.usage(by, range, &rename).expect("usage");
+        store.read(|db| cost::usage(db, &plugins, by, range, &rename, &mut rows)).expect("cost");
+        assert_eq!(rows.iter().map(|r| r.requests).sum::<u64>(), count as u64, "{by:?}");
+        let sum: i64 = rows.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum();
+        assert_eq!((sum, rows.iter().filter_map(|r| r.unpriced).sum::<u64>()), (spent, 1), "{by:?}");
+    }
+    // 关掉插件就没有花费，不是 0，也不出错。
+    let off = load(&FeatureConfig { enabled: Some(false), ..feature });
+    store.read(|db| cost::fill(db, &off, &mut items)).expect("off");
+    assert!(items.iter().all(|r| r.cost_usd.is_none() && r.cost_state == CostState::Off));
+
+    drop(store);
     names_fold_to_the_priced_model(&dir.join("gateway"));
     std::fs::remove_dir_all(&dir).expect("clean");
 }

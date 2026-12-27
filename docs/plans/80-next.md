@@ -121,7 +121,9 @@
 
 - `GET /api/requests` 每行，和 `/api/live` 推的 `request`：加 `client`、`cost_usd`、`cost_state`（`ok`、`partial` 用量不全、`unpriced` 没有价格、`unknown` 上游没报用量、`off`）。列表能按 `origin` 筛。
 - `GET /api/requests/{id}` 加 `bill: [{seq, state, usd, source, note, lines: [{kind, tokens, per_million, usd}]}]`，每次尝试一项。`kind` 是 `input`、`cache_read`、`cache_write`、`cache_write_1h`、`output`。`note` 写明用了长上下文价或低谷价。各行加起来等于 `usd`。
-- `GET /api/usage` 每行加 `cost_usd` 和 `unpriced`（没算出价钱的次数）。另收 `from_ms`，给“今天”用，时区以浏览器为准。
+- `GET /api/usage` 每行加 `cost_usd` 和 `unpriced`（没算出价钱的次数）。另收 `from_ms`，给“今天”用，时区以浏览器为准。汇总按整点存，差半小时的时区，“今天”会多算进零点前的半小时。
+- 状态的细则：失败又没报用量的尝试不计费，算 0 美元、`ok`。换过渠道的请求，花费记在每次尝试的渠道上，请求数只记在最后一个渠道上，所以可能有请求数是 0、花费不是 0 的行。按模型汇总时用量和花费都归到现在的官方名，没归类的用发出的名字。按客户端汇总时，网关自己发的合成 `key` 为空的一行。插件没开的那段时间，请求的状态也是 `off`。
+- 托盘面板用 `cost::since`（从某时起的合计）和 `cost::of`（按请求编号查）。
 
 ### F 界面
 
