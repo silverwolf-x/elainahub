@@ -53,6 +53,7 @@ function modelDialog(old, fresh = !old) {
   const save = async () => {
     const name = draft.name.trim();
     if (!name) throw new Error(t('先起个名字。'));
+    if (!fresh && JSON.stringify(state.models.find(model => model.name === old.name)?.tier) !== JSON.stringify(old.tier)) throw new Error(t('「{0}」在别处改过或删掉了，这次没有保存。关掉这个窗口再打开，在新的上面改。', old.name));
     if (state.models.some(model => model.name === name) && (fresh || name !== old.name)) throw new Error(t('已经有叫 {0} 的模型了。', name));
     const tier = draft.tiers.filter(one => one.targets.length).map(one => ({ targets: one.targets.map(({ upstream, model, weight }) => ({ upstream: Number(upstream), model: model.trim() || name, weight: Number(weight) })) }));
     if (!tier.length) throw new Error(t('至少要有一个上游。'));

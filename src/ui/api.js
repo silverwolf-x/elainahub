@@ -134,8 +134,9 @@ async function refresh() {
 }
 
 const at = (...parts) => '/' + parts.map(part => String(part).replaceAll('~', '~0').replaceAll('/', '~1')).join('/');
-async function configure(set) {
-  const { revision, restart_required } = await api('PATCH', 'config', { revision: state.revision, set });
+// `from` 是改动所依据的版本。网关的版本更新了就回 409，不会写。
+async function configure(set, from = state.revision) {
+  const { revision, restart_required } = await api('PATCH', 'config', { revision: from, set });
   await refresh();
   if (restart_required) toast(t('已保存。重启 elainahub 后生效。'), 'warn');
   return { revision };
@@ -154,7 +155,8 @@ async function live() {
       await rest(500);
       continue;
     }
-    if (!first) refresh();
+    const again = !first;
+    if (again) refresh();
     first = false;
     stream = new AbortController();
     let watchdog;
@@ -173,6 +175,7 @@ async function live() {
       if (!reply.ok) throw new Failure('HTTP ' + reply.status);
       const reader = reply.body.pipeThrough(new TextDecoderStream()).getReader();
       if (!online) reload('');
+      if (again) missed();
       online = true;
       draw();
       let pending = '';

@@ -82,7 +82,7 @@ function accountDialog(channelId, id) {
           pluginActions('account', { account: id, channel: channelId })),
         form('edit' + id, [
           { path: path('label'), type: 'text', label: t('名称'), value: account.label },
-          account.kind === 'api_key' && { path: path('secret'), type: 'secret', label: t('换一把密钥'), placeholder: account.key_tail ? t('现在的以 {0} 结尾', account.key_tail) : '' },
+          account.kind === 'api_key' && { path: path('secret'), type: 'secret', label: t('换一把密钥'), was: account.key_tail, placeholder: account.key_tail ? t('现在的以 {0} 结尾', account.key_tail) : '' },
           { path: path('priority'), type: 'int', label: t('优先级'), value: account.priority, min: 0, max: 65535, hint: t('选「用完一个再换」时，小的先用。') },
           { path: path('weight'), type: 'int', label: t('权重'), value: account.weight, min: 0, max: 65535, hint: t('选「轮询」时，大的多用。') },
           { path: path('concurrency'), type: 'int', label: t('同时最多几个请求'), value: account.concurrency, min: 0, hint: t('0 是不限。') },

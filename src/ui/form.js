@@ -67,6 +67,10 @@ function control(key, spec) {
   return h('input', { ...props, type: spec.type === 'secret' ? 'password' : spec.type === 'int' || spec.type === 'num' ? 'number' : 'text', step: spec.type === 'num' ? 'any' : undefined });
 }
 
+// 每个字段最后一次没被改时的值。开始改以后就不动，保存前拿它和现在的值比。
+const began = new Map();
+const current = spec => JSON.stringify(spec.was ?? spec.value ?? null);
+
 function changes(key, specs) {
   const set = {};
   for (const spec of specs) {
@@ -75,19 +79,27 @@ function changes(key, specs) {
     const value = parsed[spec.type] ? parsed[spec.type](draft, spec) : draft;
     if (value !== undefined && JSON.stringify(value) !== JSON.stringify(spec.value ?? null)) set[spec.path] = value;
   }
+  const moved = specs.filter(spec => spec.path in set && began.get(key + spec.path) !== current(spec));
+  if (moved.length) throw new Error(t('「{0}」在别处改过了，这次没有保存。点「放弃修改」看新的值，再改。', moved.map(spec => spec.label).join(t('、'))));
   return set;
 }
 
-// 只提交改过的字段。保存失败时，已填的内容留着。
+// 只提交改过的字段。保存失败时，已填的内容留着。保存期间又改的字段也留着。
 function form(key, specs, { save = configure, before, label } = {}) {
   const dirty = draftOf(key).size > 0;
+  const { revision } = state;
+  for (const spec of specs) if (typed(key, spec.path) === undefined || !began.has(key + spec.path)) began.set(key + spec.path, current(spec));
   return h('form.stack', { key: 'form-' + key, onsubmit: event => {
     event.preventDefault();
     run(key, async () => {
+      const sent = [...draftOf(key)];
       const set = changes(key, specs);
       if (before && !await before(set)) return;
-      if (Object.keys(set).length) await save(set);
-      drafts.delete(key);
+      if (Object.keys(set).length) await save(set, revision);
+      for (const [path, draft] of sent) {
+        if (typed(key, path) === draft) draftOf(key).delete(path);
+        else began.delete(key + path);
+      }
       toast(t('已保存'));
     });
   } },
