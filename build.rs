@@ -70,11 +70,11 @@ fn check_names(read: &impl Fn(&str) -> String) {
                 if let Some(first) = defined.insert(name.clone(), file.clone()) {
                     panic!("src/ui 里 {name} 定义了两次：{first} 和 {file}");
                 }
-            } else if file == "text.js" {
-                if let Some((key, _)) = line.strip_prefix("  '").and_then(|rest| rest.split_once("':")) {
-                    let entry = format!("{table} '{key}'");
-                    assert!(defined.insert(entry, file.clone()).is_none(), "src/ui/text.js 的 {table} 里键重复：{key}");
-                }
+            } else if file == "text.js"
+                && let Some((key, _)) = line.strip_prefix("  '").and_then(|rest| rest.split_once("':"))
+            {
+                let entry = format!("{table} '{key}'");
+                assert!(defined.insert(entry, file.clone()).is_none(), "src/ui/text.js 的 {table} 里键重复：{key}");
             }
         }
     }
