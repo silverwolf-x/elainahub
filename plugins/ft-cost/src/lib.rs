@@ -262,7 +262,12 @@ impl Plugin for Cost {
     /// 正在用的那份价表里的官方名，内嵌的或下载的。时间 O(型号数)。
     fn models(&self) -> Result<String, String> {
         let table = self.table.get();
-        let all = table.models.iter().map(|m| json!({ "name": m.name, "vendor": m.vendor, "same": m.same }));
+        let all = table.models.iter().map(|m| {
+            let row = m.rows.iter().find(|r| r.tier == table::Tier::Standard && r.over == 0);
+            // 皮美元每 token 换成美元每百万 token。
+            let price = row.map(|r| (r.rates.input + r.rates.output) as f64 / 1e6);
+            json!({ "name": m.name, "vendor": m.vendor, "same": m.same, "price": price })
+        });
         Ok(all.collect::<Json>().to_string())
     }
 

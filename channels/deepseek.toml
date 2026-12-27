@@ -6,6 +6,7 @@
 # - https://api-docs.deepseek.com/guides/thinking_mode （带工具时要传回 reasoning_content）
 # responses 的完整地址是推出来的：文档只写了 POST /responses，拼在上面的地址后面。
 id = "deepseek"
+vendor = "deepseek"
 name = "DeepSeek"
 base_url = "https://api.deepseek.com"
 hosts = ["deepseek.com"]

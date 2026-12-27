@@ -4,6 +4,7 @@
 # - https://platform.kimi.com/docs/api/responses
 # - https://platform.kimi.com/docs/guide/claude-code-kimi
 id = "kimi"
+vendor = "moonshotai"
 name = "Kimi"
 base_url = "https://api.moonshot.cn"
 hosts = ["moonshot.cn", "moonshot.ai"]

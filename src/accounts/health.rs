@@ -8,7 +8,7 @@ use crate::types::{Cause, HealthRow, Secret};
 
 const ACCOUNT: &str = "account";
 const ADDRESS: &str = "address";
-/// 停用的账号。键是 `[编号, 刷新令牌指纹, 分类, 停用时间, 原因]`。
+/// 停用的账号。键是 `[编号, 凭据指纹, 分类, 停用时间, 原因]`。
 const STOPPED: &str = "stopped";
 /// 上游最长的额度窗口是 7 天。存下的冷却比这还久，是当时电脑的时钟不对。
 const LONGEST_MS: i64 = 8 * 86_400_000;
@@ -30,18 +30,33 @@ impl Core {
         }
     }
 
-    fn refresh_mark(&self, a: &Account) -> u64 {
+    /// 停用记录认的是正在用的那份凭据：密钥，或刷新令牌（长期令牌没有，认访问令牌）。
+    fn mark(&self, a: &Account) -> u64 {
         match &read(&a.live).secret {
-            Some(Secret::OAuth(tokens)) => self.secrets.fingerprint(tokens.refresh.as_bytes()),
-            _ => 0,
+            Some(Secret::ApiKey(key)) => self.secrets.fingerprint(key.as_bytes()),
+            Some(Secret::OAuth(t)) if t.refresh.is_empty() => self.secrets.fingerprint(t.access.as_bytes()),
+            Some(Secret::OAuth(t)) => self.secrets.fingerprint(t.refresh.as_bytes()),
+            None => 0,
+        }
+    }
+
+    /// 账号换了凭据或删掉了：它存下的停用记录当场删掉。
+    pub(super) fn forget_stopped(&self, a: &Account) {
+        let Some(save) = self.save.get() else { return };
+        if let Some(key) = a.state().stopped_row.take() {
+            save(HealthRow { scope: STOPPED.into(), key, until_ms: 0, disabled: false, rule: 0 });
         }
     }
 
     /// 把停用状态写成和现在一致：停了就存，恢复了就删。
     pub(super) fn save_stopped(&self, a: &Account) {
         let Some(save) = self.save.get() else { return };
+        // 换下来的旧账号对象上还可能有在途请求，它的结果不能再写记录。
+        if !read(&self.accounts).get(&a.id).is_some_and(|now| std::ptr::eq(&**now, a)) {
+            return;
+        }
         let row = |key: String, disabled| HealthRow { scope: STOPPED.into(), key, until_ms: 0, disabled, rule: 0 };
-        let mark = self.refresh_mark(a);
+        let mark = self.mark(a);
         let mut state = a.state();
         let now = match (&state.stopped, state.stopped_as) {
             (Some(AuthError::NeedsLogin(why) | AuthError::Restricted(why)), Some((cause, at_ms))) => {
@@ -80,7 +95,7 @@ impl Pool {
             if scope == STOPPED {
                 let found = serde_json::from_str::<(u32, u64, Cause, i64, String)>(&key).ok().and_then(
                     |(id, mark, cause, at_ms, why)| {
-                        let a = self.get(id).filter(|a| self.0.refresh_mark(a) == mark)?;
+                        let a = self.get(id).filter(|a| self.0.mark(a) == mark)?;
                         Some((a, cause, at_ms, why))
                     },
                 );
@@ -93,7 +108,7 @@ impl Pool {
                         a.stop(why, cause, at_ms);
                         a.state().stopped_row = Some(key);
                     }
-                    // 账号删了或换了令牌，这条记录作废。
+                    // 账号删了或换了凭据，这条记录作废。
                     None => save(HealthRow { scope, key, until_ms: 0, disabled: false, rule }),
                 }
                 continue;

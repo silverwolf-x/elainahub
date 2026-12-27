@@ -167,7 +167,7 @@
 1. 不丢账号、说清原因。
    - 导入去重键改为 `kind + subject + 小写邮箱`。唯一值得加测试的一条：两个同 `account_id`、不同邮箱一起导入得到两个账号。
    - `HELD` 加 `account_deactivated`、`account has been deactivated`。
-   - 停用状态存进数据目录（和冷却同一处）：`{account_id, kind: "needs_login" | "restricted", cause: "reused" | "revoked" | "expired" | "refused" | "banned", reason, at_ms, fingerprint}`。`fingerprint` 是刷新令牌指纹，和现在的不同就作废这条记录。
+   - 停用状态存进数据目录（和冷却同一处）：`{account_id, kind: "needs_login" | "restricted", cause: "reused" | "revoked" | "expired" | "refused" | "banned", reason, at_ms, fingerprint}`。`fingerprint` 是正在用的凭据指纹（API 密钥或刷新令牌），和现在的不同就作废这条记录。
    - 账号视图的 `status` 加 `cause`、`at_ms`。新停用时写一条通知（`account.dead.<id>`），恢复或删除时撤掉。`cause = reused` 的按钮是“从本机重新导入”（现有 `POST /api/upstreams/{id}/import` 的 `local`）和“重新登录”。
 2. 定时查用量：Codex 账号用过的 10 分钟一次、空闲 30 分钟一次，停用的不查，失败退避到 6 小时，同时最多 4 个（沿用 `balance_due` 的写法）。账号视图加 `usage_checked_ms`、`usage_error`。查询不耗额度，失败不改账号状态。
 3. 订阅和重置券：账号视图加 `plan_expires_ms: number | null`、`reset_credits: {available, expires_ms} | null`（随第 2 步一起查，查不到为 null，不显示成 0）。`POST /api/accounts/{id}/reset-credit` 用掉一张，返回 `{message}`，用完立刻查用量；请求结果不明时不自动重试。界面要先确认。
@@ -175,7 +175,7 @@
 
 费用：后台 O(账号数)，请求路径不变。
 
-现状：第 1 步已做，账号状态带 `cause`、`at_ms`、`reason_en`，随停用记录存盘；界面上的原因文字还显示中文那份。第 2 步已做（登录账号含 Claude；长期令牌不查）。第 3 步已做：订阅到期只读接口的 `active_until`（id_token 里的字段没核对到，不读）；用券接口回复的 `code` 含义没核对，原样显示。第 4 步已做（备注、导出）。便携版实测还没做。
+现状：第 1 步已做，账号状态带 `cause`、`at_ms`、`reason_en`，随停用记录存盘；英文页面显示 `reason_en`。第 2 步已做（登录账号含 Claude；长期令牌不查）。第 3 步已做：订阅到期只读接口的 `active_until`（id_token 里的字段没核对到，不读）；用券接口回复的 `code` 含义没核对，原样显示。第 4 步已做（备注、导出）。便携版实测还没做。
 
 ## 页面（u-polish）
 
