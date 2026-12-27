@@ -442,6 +442,7 @@ impl Gateway {
         runtime.spawn(tasks::watch_config(app.clone()));
         runtime.spawn(tasks::watch_health(app.clone()));
         runtime.spawn(tasks::find_endpoints(app.clone()));
+        runtime.spawn(tasks::watch_balances(app.clone()));
         runtime.spawn(update::watch(app.clone()));
         runtime.spawn(admin::live::pump(app.clone()));
         {
