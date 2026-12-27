@@ -102,8 +102,8 @@ function condition(account) {
     case 'full': return ['warn', t('并发已满')];
     case 'refreshing': return ['warn', t('正在刷新登录')];
     case 'cooling': return ['bad', t('冷却中，{0}恢复', until(status.until_ms)), status.reason || meaning(status.rule)];
-    case 'needs_login': return ['bad', t('需要重新登录'), status.reason];
-    case 'restricted': return ['bad', t('受限制'), status.reason];
+    case 'needs_login': return ['bad', t('需要重新登录'), said({ zh: status.reason, en: status.reason_en })];
+    case 'restricted': return ['bad', t('受限制'), said({ zh: status.reason, en: status.reason_en })];
     default: return ['', status.state || t('未知')];
   }
 }

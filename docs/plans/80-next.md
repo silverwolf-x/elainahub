@@ -139,6 +139,44 @@
 - **检测**：能主动跑的检测集中放在插件页最上面，选渠道和模型就能跑，结果留在原处。
 - **设置**：网络、访问密钥、数据和备份、外观、关于。
 
+### N Codex 账号管理
+
+对照 codex-proxy-rs（下称 cpr，Apache-2.0，路径相对 `backend/crates/providers/openai/src/`）。这里只做了静态阅读，没有连过任何真实账号；标“未查”的没有核对。
+
+| 能力 | 它们怎么做（文件:行） | 我们现在（文件:行） | 做不做，为什么 |
+|---|---|---|---|
+| 提前刷新、单飞、先落盘 | `credential/refresh.rs:239`、`:527`；分布式租约 `credential/admin/refresh.rs:22` | 提前 10 分钟加打散 `accounts/refresh.rs:58`，单飞 `:138`，落盘 `:181`，请求前 60 秒兜底 `accounts.rs:712` | 已有。租约是多机的，不做 |
+| 临时失败重试 | 30 分钟窗口内 5 次退避，之后每 10 分钟；访问令牌过期后最多再救 2 小时 `credential/refresh.rs:36-42` | 30 秒翻倍到 10 分钟，一直试 `accounts/refresh.rs:76` | 不改。单机一直试更省事 |
+| 哪些错误是终局 | `refresh_token_expired/reused/invalidated`；非 401 且文字含 `account has been deactivated` 记为封禁；其余 401 有限重试 `credential/token_client.rs:817` | 7 个错误码判重登，4 个字样判受限 `oauth.rs:334-372` | **做**：受限字样里没有 `deactivated`，封号会被当成临时失败一直重试 |
+| 一个刷新令牌两个主人（codex CLI、AxonHub 还在用） | 只把 reused 记为失效 `credential/token_client.rs:835`；另一方的文件不去读（其余未查） | reused 直接判重登 `oauth.rs:334`；只有用户点按钮才读本机文件 `import.rs:86`；旧文件再导入不会覆盖新令牌 `accounts.rs:938` | **做提示**：reused 时说明“另一个程序用过这个令牌”，给“从本机重新导入”按钮。不自动读别人的文件（AGENTS.md），不回写别人的文件 |
+| 账号停用后落盘、告知 | 写账号状态和原因 `credential/refresh.rs:609` | 停用状态只在内存 `accounts.rs:389`，重启后忘记并重新撞一次；只有账号行显示 `ui/parts.js:102`，刷新路径不发通知 | **做**：状态落盘，横幅和托盘提醒 |
+| 空闲账号定时查用量 | 默认每 15 分钟 `config.rs:173`，挑选在 `credential/quota/scheduling.rs:380` | 只在点击和刚登录时查 `accounts.rs:810` | **做**：和余额同一节奏 |
+| 窗口到点恢复 | 查到用量降到 10% 以下才放回 `credential/quota/recovery.rs:16`、`:38` | 过了重置时间按 0 算 `accounts.rs:434`，冷却按响应头的重置时间 `rules.rs:244` | 不改。定时查用量会纠正提前放回 |
+| 重置券 | 列出和使用 `credential/quota/reset_credits.rs:119`、`:144`，接口 `transport/reset_credits.rs:93`、`:135` | 没有 | **做**：只显示数量，手动用，不自动花 |
+| 订阅到期、套餐变化 | 查 `/backend-api/subscriptions` `transport/subscription.rs:26` | 套餐名随刷新从令牌里更新 `oauth.rs:192`，没有到期时间 | **做**：显示到期日；先读 id_token 的字段，没有再查接口（字段名未验证） |
+| 工作区、组织 | 另存 `chatgpt_user_id` `credential/types.rs:60` | 账号编号取 `chatgpt_account_id`，再比邮箱 `oauth.rs:177`；但同一次导入只按 `subject` 去重 `admin/accounts.rs:232` | **做（修错）**：团队里两个人的文件一起导入会只剩一个，去重要带邮箱。登录时选工作区交给官方网页，不做 |
+| 每账号模型列表 | 每账号拉取，1 小时刷新 `credential/catalog/mod.rs:41` | 按预设的模型名前缀 `discover.rs:56`、`route.rs:164` | 暂不做。账号少，模型不可用时换号已够 |
+| 预热（发一次请求让窗口开始计时） | `credential/quota/warmup.rs:126` | 没有（`lib.rs:265` 的 warm 只是预连接） | 不做。自动花额度，用户没要求 |
+| 批量导入 | `credential/admin/import.rs:29` | 数组、多文件拼接，上限 1000 个 `import.rs:16` | 已有 |
+| 导出 | `admin/provider.rs:1096`，格式 `credential/admin/document.rs:78` | 没有 | **做**：换电脑要用；导出后两边共用一个刷新令牌，界面要写明 |
+| 账号备注 | `admin/credentials.rs:162` | 只有名字 `types.rs:183` | **做**：一个字段 |
+| 设备指纹、Cookie、亲和、租约 | `credential/devices`、`cookie.rs`、`affinity.rs` | 不对照 | 不做：多机或伪装用途 |
+
+**做的顺序和接口**
+
+1. 不丢账号、说清原因。
+   - 导入去重键改为 `kind + subject + 小写邮箱`。唯一值得加测试的一条：两个同 `account_id`、不同邮箱一起导入得到两个账号。
+   - `HELD` 加 `account_deactivated`、`account has been deactivated`。
+   - 停用状态存进数据目录（和冷却同一处）：`{account_id, kind: "needs_login" | "restricted", cause: "reused" | "revoked" | "expired" | "refused" | "banned", reason, at_ms, fingerprint}`。`fingerprint` 是正在用的凭据指纹（API 密钥或刷新令牌），和现在的不同就作废这条记录。
+   - 账号视图的 `status` 加 `cause`、`at_ms`。新停用时写一条通知（`account.dead.<id>`），恢复或删除时撤掉。`cause = reused` 的按钮是“从本机重新导入”（现有 `POST /api/upstreams/{id}/import` 的 `local`）和“重新登录”。
+2. 定时查用量：Codex 账号用过的 10 分钟一次、空闲 30 分钟一次，停用的不查，失败退避到 6 小时，同时最多 4 个（沿用 `balance_due` 的写法）。账号视图加 `usage_checked_ms`、`usage_error`。查询不耗额度，失败不改账号状态。
+3. 订阅和重置券：账号视图加 `plan_expires_ms: number | null`、`reset_credits: {available, expires_ms} | null`（随第 2 步一起查，查不到为 null，不显示成 0）。`POST /api/accounts/{id}/reset-credit` 用掉一张，返回 `{message}`，用完立刻查用量；请求结果不明时不自动重试。界面要先确认。
+4. 备注和导出：`AccountConfig` 加 `note: String`（默认空），`PATCH` 账号可改。`POST /api/accounts/export`，正文 `{ids}`，返回 `{content}`：CLIProxyAPI 格式的 JSON 数组（`type, access_token, refresh_token, account_id, email, expired`），现有导入直接认。只在用户点击时生成，不落盘、不进日志。
+
+费用：后台 O(账号数)，请求路径不变。
+
+现状：第 1 步已做，账号状态带 `cause`、`at_ms`、`reason_en`，随停用记录存盘；英文页面显示 `reason_en`。第 2 到 4 步和便携版实测还没做。
+
 ## 页面（u-polish）
 
 - 画整页出错写在页面上；动画帧 200 毫秒没来就用定时器画；读取途中要求重读，读完再读一次。
