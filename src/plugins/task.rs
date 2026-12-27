@@ -215,13 +215,13 @@ fn account(app: &App, channel: &Channel, id: u32) -> Result<Arc<Account>, &'stat
 }
 
 /// 要发的推理请求的日志，和客户端的一样记：它花了钱，花费估算和账单核对要看得到。
-/// 在 Drop 里交，发到一半退出也在。`headers` 是还没有加凭据的。O(正文长度)。
+/// 在 Drop 里交，发到一半退出也在。请求头由调用方在发送前填。O(正文长度)。
 fn log(
     app: &Arc<App>,
     plugin: &Instance,
     errand: &Errand,
     (channel, account, protocol): (&Channel, &Account, Protocol),
-    (headers, body): (&HeaderMap, &Bytes),
+    body: &Bytes,
 ) -> Log {
     let path = errand.path.split('?').next().unwrap_or_default();
     let mut scan = Scan::new(protocol == Protocol::Gemini);
@@ -340,7 +340,7 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
     let client = app.upstreams.for_account(&channel, &account)?;
     let auth = timeout_at(until, app.pool.auth(&account)).await.map_err(late)?.map_err(|e| e.to_string())?;
     // 余额之类的查询不花钱，不记。
-    let mut log = wanted.map(|protocol| log(app, plugin, errand, (&channel, &account, protocol), (&headers, &body)));
+    let mut log = wanted.map(|protocol| log(app, plugin, errand, (&channel, &account, protocol), &body));
     auth.apply(endpoint.protocol, &mut headers);
     crate::outgoing::wire_headers(&uri.to_string(), Some(body.len() as u64), &mut headers);
     if let Some(log) = &mut log {

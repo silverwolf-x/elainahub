@@ -30,7 +30,7 @@ enum Class {
 }
 
 const SECRET_ENDS: [&str; 4] = ["key", "auth", "authorization", "token"];
-const SECRET_PARTS: [&str; 5] = ["secret", "password", "signature", "cookie", "turn-state"];
+const SECRET_PARTS: [&str; 4] = ["secret", "password", "signature", "cookie"];
 const SIGNAL_PARTS: [&str; 3] = ["ratelimit", "request-id", "x-stainless-"];
 const SIGNALS: [&str; 27] = [
     "accept",
@@ -64,7 +64,8 @@ const SIGNALS: [&str; 27] = [
 
 fn classify(name: &str) -> Class {
     let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
-    if is_secret(name) {
+    // turn-state 只在落盘时遮住：它要照常转发，不能进 `is_secret`。
+    if is_secret(name) || name.contains("turn-state") {
         Class::Secret
     } else if SIGNALS.contains(&name) || has(&SIGNAL_PARTS) {
         Class::Signal
