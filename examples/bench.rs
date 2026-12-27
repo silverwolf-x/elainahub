@@ -754,6 +754,22 @@ fn exchange(arm: &mut Arm, req: &[u8], case: &Case, body: &mut Vec<u8>, out: &mu
     }
 }
 
+/// 流每多一块，多几次内存分配：长短两种流相减，剩下的就是多出来的 200 块花的。
+fn per_chunk(arm: &mut Arm, paced: &[Case; 2], body: &mut Vec<u8>) -> Result<f64, String> {
+    let mut counts = [0.0; 2];
+    for (count, case) in counts.iter_mut().zip(paced) {
+        let req = request(arm, case);
+        exchange(arm, &req, case, body, &mut Samples::default())?;
+        thread::sleep(SETTLE);
+        ALLOCATED.store(0, Relaxed);
+        COUNTING.store(true, Relaxed);
+        exchange(arm, &req, case, body, &mut Samples::default())?;
+        COUNTING.store(false, Relaxed);
+        *count = ALLOCATED.load(Relaxed) as f64;
+    }
+    Ok((counts[1] - counts[0]) / 200.0)
+}
+
 /// 第 22 节的不合格线，微秒：附加延迟的中位数和 p99。没有定的是无穷大。
 type Limits = (f64, f64);
 
@@ -848,23 +864,16 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
                     alone[at].extend(took(without));
                 }
             }
-            // 两种长度的流相减，剩下的就是多出来的 200 块花的。
-            let mut counts = [0.0; 2];
-            for (count, case) in counts.iter_mut().zip(&paced) {
-                let req = request(&proxied, case);
-                exchange(&mut proxied, &req, case, &mut body, &mut Samples::default())?;
-                thread::sleep(SETTLE);
-                ALLOCATED.store(0, Relaxed);
-                COUNTING.store(true, Relaxed);
-                exchange(&mut proxied, &req, case, &mut body, &mut Samples::default())?;
-                COUNTING.store(false, Relaxed);
-                *count = ALLOCATED.load(Relaxed) as f64;
-            }
+            let each = per_chunk(&mut proxied, &paced, &mut body)?;
             if round > 0 {
-                allocated[side].push((counts[1] - counts[0]) / 200.0);
+                allocated[side].push(each);
             }
         }
     }
+    // 最小中转只转发，它的次数就是 hyper 和运行时自己的。
+    let relay = start_relay(&mock, false).map_err(io_err)?;
+    let bare = per_chunk(&mut Arm::new("最小中转", &relay.0, "x")?, &paced, &mut body)?;
+    drop(relay);
     // 重新打开，插件自己的计数从零开始，只看一种请求。
     let (split, _) = &cases[1];
     switch(&mut control, &local, false)?;
@@ -918,7 +927,7 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
     let [off, on] = idle.map(|mut v| percentile(&mut v, 50));
     println!("\n没有请求时每秒用的 CPU：全关 {off:.0} 微秒，全开 {on:.0} 微秒。\n");
     let [off, on] = allocated.map(|mut v| percentile(&mut v, 50));
-    println!("直通流每多一块多几次内存分配（不合格线 0）：全关 {off:.3}，全开 {on:.3}。外部 DLL 自己的分配数不到。\n");
+    println!("直通流每多一块多几次内存分配（不合格线 0）：全关 {off:.3}，全开 {on:.3}，最小中转 {bare:.3}。外部 DLL 自己的分配数不到。\n");
     let plugins = state["plugins"].as_array().ok_or("状态里没有插件")?;
     let number = |plugin: &Value, key: &str| plugin[key].as_f64().unwrap_or(f64::NAN);
     let mut each: Vec<(f64, f64, &str)> = plugins
