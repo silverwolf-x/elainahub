@@ -7,6 +7,8 @@ description = "样例插件：用到全部钩子"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

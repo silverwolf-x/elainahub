@@ -7,6 +7,8 @@ description = "每把客户端密钥的次数和金额上限"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

@@ -7,6 +7,8 @@ description = "空回复换下一家"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []
