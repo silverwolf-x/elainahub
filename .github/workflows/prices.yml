@@ -5,16 +5,21 @@ name: prices
 on:
   schedule:
     - cron: "23 4 * * *"
+  # 进 main 就发第一份，不等到明天。
+  push:
+    branches: [main]
+    paths: &made
+      - ".github/workflows/prices.yml"
+      - ".github/scripts/prices.mjs"
+      - "assets/prices.json"
   workflow_dispatch:
     inputs:
       accept:
         description: 已确认没错的模型名，多个用逗号隔开
         default: ""
-  # 只试跑，不推送。
+  # 只试跑：推到临时分支再删掉，证明权限够。
   pull_request:
-    paths:
-      - ".github/workflows/prices.yml"
-      - ".github/scripts/prices.mjs"
+    paths: *made
 
 concurrency:
   group: prices-${{ github.ref }}
@@ -27,8 +32,12 @@ jobs:
   update:
     runs-on: ubuntu-latest
     steps:
+      # 要整段历史：和上次发布时 main 的价表比，才知道人改正了哪些。
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Merge both sources
+        id: merge
         shell: bash
         env:
           ACCEPT: ${{ inputs.accept }}
@@ -36,30 +45,54 @@ jobs:
         run: |
           set -euo pipefail
           # 接着上次推的价表算，确认过的价格和涨跌幅才有依据。第一次还没有这个分支。
-          if [ -n "$(git ls-remote --heads origin prices)" ]; then
-            git fetch --depth 1 origin prices
-            git show FETCH_HEAD:assets/prices.json > assets/prices.json
+          # 先存进变量：读不到时 set -e 当场停，不会当成“还没有这个分支”。
+          heads=$(git ls-remote --heads origin refs/heads/prices)
+          own=$(git rev-parse HEAD:assets/prices.json)
+          cp assets/prices.json "$TMP/own.json"
+          cp assets/prices.json "$TMP/last.json"
+          old="" last=""
+          if [ -n "$heads" ]; then
+            old=${heads%%[[:space:]]*}
+            git fetch origin "$old"
+            git cat-file blob "$old:assets/prices.json" > assets/prices.json
+            # 上次发布时用的是 main 的哪一份，写在提交说明里。
+            last=$(git log -1 --format='%(trailers:key=Main-Table,valueonly)' "$old")
+            if [ -z "$last" ]; then echo "::error::分支 prices 的提交没有 Main-Table，不知道 main 改正了什么"; exit 1; fi
+            git cat-file blob "$last" > "$TMP/last.json"
           fi
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "own=$own" >> "$GITHUB_OUTPUT"
+          echo "last=$last" >> "$GITHUB_OUTPUT"
           get() { curl --fail --silent --show-error --location --retry 3 --max-time 120 --output "$1" "$2"; }
           get "$TMP/litellm.json" https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json
           get "$TMP/modelsdev.json" https://models.dev/api.json
           cp assets/prices.json "$TMP/before.json"
-          node .github/scripts/prices.mjs assets/prices.json "$TMP/litellm.json" "$TMP/modelsdev.json" "$TMP/report.md" "$ACCEPT"
+          node .github/scripts/prices.mjs assets/prices.json "$TMP/litellm.json" "$TMP/modelsdev.json" "$TMP/report.md" "$ACCEPT" "$TMP/own.json" "$TMP/last.json"
           cat "$TMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+      # 分支 prices 只放价表这一个文件，不带程序和工作流：GITHUB_TOKEN 不能推送改了工作流的提交。
       - name: Push the table
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository
         shell: bash
         env:
           TMP: ${{ runner.temp }}
+          OLD: ${{ steps.merge.outputs.old }}
+          OWN: ${{ steps.merge.outputs.own }}
+          LAST: ${{ steps.merge.outputs.last }}
+          BRANCH: ${{ github.event_name == 'pull_request' && format('prices-try-{0}', github.run_id) || 'prices' }}
         run: |
           set -euo pipefail
-          if [ -n "$(git ls-remote --heads origin prices)" ] && cmp -s assets/prices.json "$TMP/before.json"; then
+          if [ "$BRANCH" != prices ]; then OLD=""; fi
+          # main 的价表变了，就算结果一样也要推，好记下已经看过它。
+          if [ -n "$OLD" ] && [ "$OWN" = "$LAST" ] && cmp -s assets/prices.json "$TMP/before.json"; then
             echo "价格没有变化"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c prices
+          export GIT_INDEX_FILE="$TMP/index"
           git add assets/prices.json
-          git commit --allow-empty -m "chore: 更新价格表"
-          git push --force origin prices
+          tree=$(git write-tree)
+          commit=$(git commit-tree "$tree" -m "chore: 更新价格表" -m "Main-Table: $OWN")
+          # 只盖掉刚才读过的那一份。期间别人推过，或读错了，就失败。
+          git push --force-with-lease="refs/heads/$BRANCH:$OLD" origin "$commit:refs/heads/$BRANCH"
+          if [ "$BRANCH" != prices ]; then git push origin --delete "$BRANCH"; fi

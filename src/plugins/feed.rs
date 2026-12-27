@@ -11,13 +11,13 @@ use http_body_util::{BodyExt, Limited};
 use hyper::header::{ACCEPT_ENCODING, ETAG, HeaderValue, IF_NONE_MATCH, USER_AGENT};
 use hyper::{Request, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::task::block_in_place;
 
 use super::instance::Instance;
 use super::manifest::Feed;
-use super::task::{Job, blocking};
+use super::task::{Job, action as task_action, blocking};
 use crate::config::disk;
+use crate::oauth;
 use crate::upload::SendBody;
 use crate::upstream::explain;
 use crate::{App, now_ms};
@@ -37,6 +37,24 @@ pub struct Fetched {
     checked_ms: i64,
     /// 上次失败的原因。空串表示正常。
     pub error: String,
+    pub error_en: String,
+}
+
+/// 失败的原因，页面按语言显示其中一句。
+struct Why {
+    zh: String,
+    en: String,
+}
+
+fn why(zh: impl Into<String>, en: impl Into<String>) -> Why {
+    Why { zh: zh.into(), en: en.into() }
+}
+
+/// 只有一种说法的，两种语言都给它。
+impl From<String> for Why {
+    fn from(text: String) -> Why {
+        Why { en: text.clone(), zh: text }
+    }
 }
 
 /// 数据文件和它的说明。
@@ -56,12 +74,24 @@ pub fn state(app: &App, plugin: &Instance, feed: &Feed) -> Fetched {
     }
 }
 
-async fn offer(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, data: Bytes) -> Result<(), String> {
-    let job = Job { kind: task::FEED, name: feed.name.clone(), data, ..Job::tick() };
-    match blocking(app.clone(), plugin.clone(), job).await? {
-        Value::String(why) => Err(why),
-        _ => Ok(()),
+/// 交给插件。`status` 是 0 表示上次存盘的。返回插件要存的内容，`None` 表示照原样存。
+async fn offer(
+    app: &Arc<App>,
+    plugin: &Arc<Instance>,
+    feed: &Feed,
+    status: u16,
+    data: Bytes,
+) -> Result<Option<Bytes>, Why> {
+    let job = Job { kind: task::FEED, status, name: feed.name.clone(), data, ..Job::tick() };
+    let told = blocking(app.clone(), plugin.clone(), job).await?;
+    let text = |field: &str| told[field].as_str().map(str::to_owned);
+    if let Some(why) = told.as_str() {
+        return Err(why.to_owned().into());
     }
+    if let (Some(zh), Some(en)) = (text("zh"), text("en")) {
+        return Err(why(zh, en));
+    }
+    Ok(text("save").map(Bytes::from))
 }
 
 enum Got {
@@ -71,10 +101,10 @@ enum Got {
     Missing,
 }
 
-async fn download(app: &App, feed: &Feed, etag: &str) -> Result<Got, String> {
-    let client = app.upstreams.client("", false)?;
+async fn download(app: &App, url: &str, etag: &str) -> Result<Got, Why> {
+    let client = app.upstreams.client("", oauth::endpoints().local)?;
     let mut request = Request::new(SendBody::from(Bytes::new()));
-    *request.uri_mut() = feed.url.parse().map_err(|e| format!("地址无效：{e}"))?;
+    *request.uri_mut() = url.parse().map_err(|e| format!("地址无效：{e}"))?;
     let headers = request.headers_mut();
     headers.insert(USER_AGENT, HeaderValue::from_static("elainahub"));
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
@@ -84,20 +114,35 @@ async fn download(app: &App, feed: &Feed, etag: &str) -> Result<Got, String> {
         headers.insert(IF_NONE_MATCH, etag);
     }
     let exchange = async {
-        let response = client.request(request).await.map_err(|e| format!("连接失败：{}", explain(&e)))?;
+        let response = client.request(request).await.map_err(|e| {
+            let en = "connection failed; check the network or the proxy in Settings";
+            why(format!("连接失败：{}", explain(&e)), en)
+        })?;
         let (head, body) = response.into_parts();
         match head.status {
             StatusCode::NOT_MODIFIED => return Ok(Got::Unchanged),
             StatusCode::NOT_FOUND => return Ok(Got::Missing),
             StatusCode::OK => {}
-            other => return Err(format!("HTTP {}", other.as_u16())),
+            other => return Err(refused(other)),
         }
         let body = Limited::new(body, MAX_BYTES).collect().await;
-        let body = body.map_err(|e| format!("没有收完，上限 4 MiB：{}", explain(&*e)))?.to_bytes();
+        let body = body.map_err(|e| {
+            let en = "the download stopped halfway, or the file is larger than 4 MiB";
+            why(format!("没有收完，或超过了 4 MiB：{}", explain(&*e)), en)
+        })?;
+        let body = body.to_bytes();
         let etag = head.headers.get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default();
         Ok(Got::New(body, etag.to_owned()))
     };
-    tokio::time::timeout(TIMEOUT, exchange).await.unwrap_or_else(|_| Err(format!("{} 秒没有下载完", TIMEOUT.as_secs())))
+    tokio::time::timeout(TIMEOUT, exchange).await.unwrap_or_else(|_| {
+        let limit = TIMEOUT.as_secs();
+        Err(why(format!("{limit} 秒没有下载完"), format!("the download did not finish within {limit} seconds")))
+    })
+}
+
+fn refused(status: StatusCode) -> Why {
+    let code = status.as_u16();
+    why(format!("网站回了 HTTP {code}"), format!("the server answered HTTP {code}"))
 }
 
 fn save(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -111,19 +156,24 @@ fn save(path: &Path, data: &[u8]) -> Result<(), String> {
 /// 插件刚启动时先交上次下载的，到期了再下载。`force` 是用户要马上取。
 async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool, force: bool) -> Result<(), String> {
     let (file, note) = paths(app, plugin, feed);
+    let url = oauth::download_url(&feed.url);
     let mut now = state(app, plugin, feed);
-    if now.url != feed.url {
-        now = Fetched { url: feed.url.clone(), ..Fetched::default() };
+    if now.url != url {
+        now = Fetched { url: url.to_string(), ..Fetched::default() };
     } else if first && now.fetched_ms > 0 {
         let old = std::fs::read(&file).map_err(|e| format!("读不了 {}：{e}", file.display()));
         let given = match old {
-            Ok(data) => offer(app, plugin, feed, data.into()).await,
-            Err(why) => Err(why),
+            Ok(data) => match offer(app, plugin, feed, 0, data.into()).await {
+                Ok(Some(better)) => save(&file, &better).map_err(Why::from),
+                Ok(None) => Ok(()),
+                Err(why) => Err(why),
+            },
+            Err(why) => Err(why.into()),
         };
-        if let Err(why) = given {
+        if let Err(Why { zh, en }) = given {
             // 上次的用不了，不能再带 ETag，否则只会得到“没有变化”。
-            plugin.complain(&why);
-            now = Fetched { url: feed.url.clone(), error: why, ..Fetched::default() };
+            plugin.complain(&zh);
+            now = Fetched { url: url.to_string(), error: zh, error_en: en, ..Fetched::default() };
         }
     }
     // 失败后一小时再试。
@@ -135,19 +185,19 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool,
     // 从没取到过、地址上也还没有：用内嵌的那份，不算出错，按平常的间隔再看。
     let mut unpublished = false;
     let done = async {
-        match download(app, feed, &now.etag).await? {
+        match download(app, &url, &now.etag).await? {
             Got::New(data, etag) => {
-                offer(app, plugin, feed, data.clone()).await?;
-                save(&file, &data)?;
+                let better = offer(app, plugin, feed, StatusCode::OK.as_u16(), data.clone()).await?;
+                save(&file, &better.unwrap_or(data))?;
                 now.etag = etag;
             }
             Got::Unchanged => {}
             Got::Missing if now.fetched_ms == 0 => unpublished = true,
-            Got::Missing => return Err("HTTP 404".to_owned()),
+            Got::Missing => return Err(refused(StatusCode::NOT_FOUND)),
         }
-        Ok::<(), String>(())
+        Ok::<(), Why>(())
     };
-    let done = done.await.map_err(|why| format!("取 {} 失败：{why}", feed.url));
+    let done = done.await;
     now.checked_ms = now_ms();
     match &done {
         Ok(()) => {
@@ -155,15 +205,25 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool,
                 now.fetched_ms = now.checked_ms;
             }
             now.error.clear();
+            now.error_en.clear();
         }
-        Err(why) => {
-            plugin.complain(why);
-            now.error.clone_from(why);
+        Err(Why { zh, en }) => {
+            plugin.complain(&format!("取 {url} 失败：{zh}"));
+            now.error.clone_from(zh);
+            now.error_en.clone_from(en);
         }
     }
     let text = serde_json::to_vec(&now).map_err(|e| e.to_string())?;
     save(&note, &text).inspect_err(|why| plugin.complain(why))?;
-    done
+    done.map_err(|why| why.zh)
+}
+
+/// 用户按的按钮会改存盘的内容，和下载排队，免得互相盖掉。
+pub async fn press(app: Arc<App>, plugin: Arc<Instance>, feed: &Feed, name: &str, args: &str) -> Result<(), String> {
+    let _turn = plugin.feeding.lock().await;
+    let told = task_action(app.clone(), plugin.clone(), name, args).await?;
+    let data = told["save"].as_str().ok_or("插件没有给出要存的内容")?;
+    save(&paths(&app, &plugin, feed).0, data.as_bytes())
 }
 
 /// 同一个插件同时只跑一份。定时来的遇上正在跑的就算了，用户按的排队等。

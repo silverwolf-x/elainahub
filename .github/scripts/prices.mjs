@@ -1,13 +1,18 @@
 // 合并 LiteLLM 和 models.dev 的公开价格，更新 assets/prices.json。异常的条目保持原样，列进报告等人看。
-// 用法：node prices.mjs <价表> <litellm.json> <modelsdev.json> <报告.md> [接受的模型，逗号分隔]
+// 用法：node prices.mjs <价表> <litellm.json> <modelsdev.json> <报告.md> [接受的模型，逗号分隔] [main 现在的价表] [上次发布时 main 的价表]
+// 后两份不同的地方是人在 main 里改正的，以它为准。
 import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 
-const [tablePath, litellmPath, modelsDevPath, reportPath, acceptText = ""] = process.argv.slice(2);
+const [tablePath, litellmPath, modelsDevPath, reportPath, acceptText = "", ownPath, lastPath] = process.argv.slice(2);
 if (!reportPath) throw new Error("参数不够");
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 const table = read(tablePath);
 const start = JSON.stringify(table.models);
+const today = new Date().toISOString().slice(0, 10);
+// 来源里从哪天起没有它。摊开比价时不带，最后再写回去。
+const keptSince = Object.fromEntries(Object.entries(table.models).filter(([, e]) => e.kept).map(([name, e]) => [name, e.kept]));
 table.models = unfold(table.models);
 const litellm = read(litellmPath);
 const modelsDev = read(modelsDevPath);
@@ -166,7 +171,7 @@ function disagreement(entry, other) {
 /** 价表里 `same` 是同一个模型的其他官方写法。比价时逐个比，所以先摊开。 */
 function unfold(models) {
   const flat = {};
-  for (const [name, { same = [], ...entry }] of Object.entries(models)) {
+  for (const [name, { same = [], kept, ...entry }] of Object.entries(models)) {
     for (const each of [name, ...same]) flat[each] = entry;
   }
   return flat;
@@ -199,16 +204,50 @@ function fold(flat) {
   return out;
 }
 
-function jump(before, after) {
-  return FIELDS.filter((f) => before[f] !== undefined && after[f] !== undefined && Math.abs(after[f] - before[f]) > JUMP * before[f])
-    .map((f) => `${f}：${before[f]} → ${after[f]}`).join("；");
+/** 现在在用的那批档，门槛低的在前。和插件 merge.rs 的规则一致。 */
+function live(entry) {
+  const rows = [entry, ...(entry.more ?? [])];
+  const from = (row) => (row.from ? Date.parse(row.from) : 0);
+  const since = Math.max(...rows.map(from).filter((t) => t <= Date.now()));
+  return rows.filter((row) => from(row) === since).sort((a, b) => (a.over ?? 0) - (b.over ?? 0));
 }
+const kind = (row) => [row.tier, row.over && "长上下文", row.week && "低谷"].filter(Boolean).join(" ");
+
+/** 每一档都比。返回 [变化太大的, 没了的]，都是给人看的话。 */
+function compare(before, after) {
+  const [old, now] = [live(before), live(after)];
+  const jumped = [], lost = [];
+  old.forEach((row, at) => {
+    const nth = old.slice(0, at).filter((r) => kind(r) === kind(row)).length;
+    const next = now.filter((r) => kind(r) === kind(row))[nth];
+    if (!next) return lost.push(`${kind(row) || "标准"}价`);
+    for (const f of FIELDS) {
+      if (row[f] === undefined) continue;
+      if (next[f] === undefined) lost.push(`${kind(row)} ${f}`.trim());
+      else if (Math.abs(next[f] - row[f]) > JUMP * row[f]) jumped.push(`${kind(row)} ${f}：${row[f]} → ${next[f]}`.trim());
+    }
+  });
+  return [jumped, lost];
+}
+
+const digest = (entry) => createHash("sha256").update(JSON.stringify(entry ?? null)).digest("hex").slice(0, 8);
 
 const found = fromLitellm();
 // 早先误收的托管价要删掉，不能当作“来源里已经没有”留着。
 const wrong = Object.keys(table.models).filter((name) => hosted(name, table.models[name].vendor));
 for (const name of [...wrong, ...ALIASED]) delete table.models[name];
 for (const name of ALIASED) found.delete(name);
+// 人在 main 里改正过的价。记下当时来源的价：来源没变就一直用改正的，来源变了才重新跟着走。
+const corrected = [];
+if (ownPath) {
+  const [own, last] = [unfold(read(ownPath).models), unfold(read(lastPath).models)];
+  for (const [name, entry] of Object.entries(own)) {
+    const same = (other) => JSON.stringify(other) === JSON.stringify(entry);
+    if (ALIASED.has(name) || same(last[name]) || same(table.models[name])) continue;
+    table.models[name] = { ...entry, hand: digest(found.get(name)) };
+    corrected.push(`${name}：in ${entry.in}，out ${entry.out}`);
+  }
+}
 const known = Object.keys(table.models);
 const still = known.filter((name) => found.has(name)).length;
 if (still < known.length * MIN_KEPT) throw new Error(`LiteLLM 里只剩 ${still}/${known.length} 个现有模型，来源可能坏了，不更新`);
@@ -232,7 +271,7 @@ for (const [name, entry] of Object.entries(REVIEWED)) {
 for (const [name, entry] of found) {
   if (Object.hasOwn(REVIEWED, name)) continue;
   const before = table.models[name];
-  if (before && JSON.stringify(before) === JSON.stringify(entry)) continue;
+  if (before && (before.hand === digest(entry) || JSON.stringify(before) === JSON.stringify(entry))) continue;
   const other = second(entry.vendor, name);
   const reasons = [];
   const rows = [entry, ...(entry.more ?? [])];
@@ -243,8 +282,9 @@ for (const [name, entry] of found) {
   if (differ) reasons.push(`两个来源相差超过 1%（${differ}）`);
   const twin = keyed.get(name.replace(/[.@]/g, "-"));
   if (twin && twin !== name && JSON.stringify(models[twin]) !== JSON.stringify(entry)) reasons.push(`和 ${twin} 只差标点，价格却不同`);
-  const jumped = before && jump(before, entry);
-  if (jumped) reasons.push(`单次变化超过 50%（${jumped}）`);
+  const [jumped, lost] = before ? compare(before, entry) : [[], []];
+  if (jumped.length) reasons.push(`单次变化超过 50%（${jumped.join("；")}）`);
+  if (lost.length) reasons.push(`少了原来有的价（${lost.join("；")}）`);
   if (reasons.length && (!accept.has(name) || reasons.some((r) => r.startsWith("和 ")))) {
     held.push(`${name}：${reasons.join("；")}。${before ? "保留原价" : "暂不收录"}`);
     continue;
@@ -258,12 +298,15 @@ const gone = known.filter((name) => !found.has(name) && !Object.hasOwn(REVIEWED,
 if (held.length) console.log(`::warning::${held.length} 个模型的价格没有自动更新，见运行摘要`);
 
 const folded = fold(models);
+for (const [name, entry] of Object.entries(folded)) {
+  if ([name, ...(entry.same ?? [])].every((each) => gone.includes(each))) entry.kept = keptSince[name] ?? today;
+}
 // 名字怎么归变了也算变动：插件只收日期不比现在旧的价表。
 const touched = JSON.stringify(folded) !== start;
 const lines = Object.keys(folded).sort().map((name) => `    ${JSON.stringify(name)}: ${JSON.stringify(folded[name])}`);
 const text = `{
   "about": "由 .github/scripts/prices.mjs 生成。单位是每一百万 token 多少美元。来源 LiteLLM（MIT）和 models.dev（MIT）",
-  "updated": ${JSON.stringify(touched ? new Date().toISOString().slice(0, 10) : table.updated)},
+  "updated": ${JSON.stringify(touched ? today : table.updated)},
   "models": {
 ${lines.join(",\n")}
   }
@@ -280,6 +323,7 @@ writeFileSync(reportPath, [
   section("没有自动更新，要人看", held),
   section("官网核对价要复查", recheck),
   section("不是原厂的价，已删掉", wrong),
+  section("main 里人改正的，以它为准", corrected),
   section("改了价", changed),
   section("新收录", fresh),
   section("来源里已经没有，保留旧价", gone),

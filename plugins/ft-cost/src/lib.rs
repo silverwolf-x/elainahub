@@ -3,24 +3,30 @@
 //! 用量由主程序归成互斥的几类：未命中的输入、缓存读、缓存写（分两种时长）、输出，各乘各的价再相加。
 //! 长上下文价优先于档位价，做法移植自 gpt-load `internal/pricing/quote.go`（MIT）。
 //! 金额是整数，单位是十亿分之一美元。
+mod merge;
 mod names;
 mod prices;
 mod table;
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use elaina_plugin::{
     Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, clock, hook, op, operation, plugin, task,
 };
 use serde_json::{Value as Json, json};
 
+use merge::merge;
 use prices::{Manual, Price, Terms, find, priced};
-use table::{Rates, Table, Tier};
+use table::{Rates, Table, Tier, Why, why};
 
 /// 联不上网时用的那份。
 const EMBEDDED: &str = include_str!("../../../assets/prices.json");
 
 const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+/// 价表的日期最多比今天晚几天。时区差一天，电脑的钟再慢一天。
+const AHEAD_DAYS: i64 = 2;
 /// `Tokens::state` 的值。
 const PARTIAL: u8 = 1;
 const MISSING: u8 = 2;
@@ -140,19 +146,61 @@ fn add(view: &RecordView<'_>, bill: &Bill, model: &str, new: Hour, out: &Out) {
 }
 
 impl Cost {
-    /// 换上下载的价表，返回换了没有。升级程序后，内嵌的可能比上次下载的新，那就不换。
-    fn renew(&self, data: Str<'_>) -> Result<bool, String> {
-        let table = Table::parse(Cow::Owned(data.text().ok_or("价表不是文字")?.to_owned()))?;
+    /// 换上下载的或上次存盘的价表。返回要存盘的内容，`None` 表示照原样存。
+    fn renew(&self, view: &TaskView<'_>, out: &Out) -> Result<Option<String>, Why> {
+        let text = view.data.text().ok_or_else(|| why("内容不是文字", "it is not text"))?;
+        let table = Table::parse(Cow::Owned(text.to_owned()))?;
+        let ahead = table.day - view.now_ms.div_euclid(DAY_MS);
+        if ahead > AHEAD_DAYS {
+            return Err(why(
+                format!("它写的更新日期 {} 比今天晚 {ahead} 天。电脑的日期不对也会这样", table.updated),
+                format!(
+                    "it is dated {}, {ahead} days ahead of today; a wrong PC clock also causes this",
+                    table.updated
+                ),
+            ));
+        }
         let now = self.table.get();
-        // 少了一大半，多半是来源坏了。
-        if table.models.len() * 2 < now.models.len() {
-            return Err(format!("价表里只有 {} 个模型，现在用的有 {} 个", table.models.len(), now.models.len()));
+        if table.updated < now.updated {
+            return match now.text {
+                // 刚升级程序时，内嵌的可以比网上的新，不算出错。
+                Cow::Borrowed(_) => Ok(None),
+                Cow::Owned(_) => Err(why(
+                    format!("它是 {} 的，比正在用的 {} 旧", table.updated, now.updated),
+                    format!("it is dated {}, older than the one in use ({})", table.updated, now.updated),
+                )),
+            };
         }
-        let newer = table.updated >= now.updated;
-        if newer {
+        // `status` 是 0 表示上次存盘的。并过的不再和内嵌的比，否则用户点过的“用新价”重启后又被扣下。
+        if view.status == 0 && table.checked {
             self.table.set(table);
+            out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+            return Ok(None);
         }
-        Ok(newer)
+        let table = merge(&table, &now, &HashSet::new(), view.now_ms)?;
+        let text = table.text.clone().into_owned();
+        self.table.set(table);
+        out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+        Ok(Some(text))
+    }
+
+    /// 用户确认了几个型号的新价。返回要存盘的内容。
+    fn accept(&self, view: &TaskView<'_>, out: &Out) -> Result<String, String> {
+        let args: Json = serde_json::from_str(view.data.text().unwrap_or_default()).map_err(|e| e.to_string())?;
+        let names: HashSet<&str> = args["models"].as_array().into_iter().flatten().filter_map(Json::as_str).collect();
+        let now = self.table.get();
+        let mut all: Json = serde_json::from_str(&now.text).map_err(|e| e.to_string())?;
+        let offered = all["offered"].take();
+        if offered.is_null() {
+            return Err("没有等着确认的价格".to_owned());
+        }
+        all["models"] = offered;
+        let table = Table::parse(all.to_string().into()).and_then(|next| merge(&next, &now, &names, view.now_ms));
+        let table = table.map_err(|why| why.zh)?;
+        let text = table.text.clone().into_owned();
+        self.table.set(table);
+        out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+        Ok(text)
     }
 
     /// 记下用到的单价，返回编号。每次都按主键查：库坏了会换成空的，记在内存里就再也不写了。
@@ -227,7 +275,7 @@ impl Plugin for Cost {
     type Convert = ();
 
     fn create(host: Host, text: &str) -> Result<Self, String> {
-        let table = Table::parse(Cow::Borrowed(EMBEDDED))?;
+        let table = Table::parse(Cow::Borrowed(EMBEDDED)).map_err(|why| why.zh)?;
         Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table) })
     }
 
@@ -236,22 +284,19 @@ impl Plugin for Cost {
         Ok(())
     }
 
-    /// 收下载的价表，或把正在用的价表给界面看。
+    /// 收下载的价表，用上用户确认的新价，或把正在用的价表给界面看。
     fn task(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
         let answer = match (view.kind, view.name.text()) {
-            (task::FEED, Some("prices")) => match self.renew(view.data) {
-                Ok(renewed) => {
-                    if renewed {
-                        out.put(op::MODELS, 0, Str::NONE, Str::NONE);
-                    }
-                    return Ok(());
-                }
-                Err(why) => Json::from(why),
+            (task::FEED, Some("prices")) => match self.renew(view, out) {
+                Ok(None) => return Ok(()),
+                Ok(Some(text)) => json!({ "save": text }),
+                Err(why) => json!({ "zh": why.zh, "en": why.en }),
             },
+            (task::ACTION, Some("accept")) => json!({ "save": self.accept(view, out)? }),
             (task::ACTION, Some("prices")) => {
                 let table = self.table.get();
                 let mut all: Json = serde_json::from_str(&table.text).map_err(|e| e.to_string())?;
-                json!({ "updated": &*table.updated, "models": all["models"].take() })
+                json!({ "updated": &*table.updated, "models": all["models"].take(), "held": all["held"].take() })
             }
             _ => return Ok(()),
         };
