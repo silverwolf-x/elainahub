@@ -513,8 +513,7 @@ pub(crate) async fn ask(
         let mut headers = headers.clone();
         crate::outgoing::wire_headers(url, Some(bytes.len() as u64), &mut headers);
         let mut log = payer.open(protocol, &url[prefix.len()..], model, &headers, &bytes);
-        let sent =
-            exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
+        let sent = exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
         let (id, outcome) = (log.record().req.id, log.record().outcome);
         let this = log.this();
         let (usage, state) = usage_of(this, outcome);
@@ -743,9 +742,7 @@ pub(crate) async fn discover(
     if let Some(first) = resolved.iter_mut().find(|r| r.endpoint.status == Availability::Yes) {
         let protocol = first.endpoint.protocol;
         let asked = match (first.asked.take(), pick_model(protocol, models)) {
-            (None, Some(model)) => {
-                Some(generate(payer, client, protocol, &first.endpoint.prefix, model, key).await)
-            }
+            (None, Some(model)) => Some(generate(payer, client, protocol, &first.endpoint.prefix, model, key).await),
             (asked, _) => asked,
         };
         let input = asked.as_ref().and_then(Asked::input);

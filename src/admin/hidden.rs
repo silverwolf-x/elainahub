@@ -134,7 +134,12 @@ pub(super) fn default_model(channel: &Channel, account: u32) -> Option<String> {
 }
 
 /// 发一句 hi。`Ok(None)` 是上游没有报告用量。
-pub(super) async fn measure(app: &Arc<App>, channel: &Channel, account: u32, model: &str) -> Result<Option<u32>, String> {
+pub(super) async fn measure(
+    app: &Arc<App>,
+    channel: &Channel,
+    account: u32,
+    model: &str,
+) -> Result<Option<u32>, String> {
     let (_, asked) = trial::ask(app, Origin::Hidden, channel, account, model, ("hi", 16)).await?;
     let input = asked.input();
     let reply = asked.sent.map_err(|failure| failure.message)?;

@@ -22,13 +22,7 @@ pub(crate) fn usable_key(app: &App, channel: &Channel, account: Option<u32>) -> 
     })
 }
 
-async fn probe(
-    payer: &Payer<'_>,
-    proxy: &str,
-    private: bool,
-    base_url: &str,
-    key: &str,
-) -> Result<Discovery, String> {
+async fn probe(payer: &Payer<'_>, proxy: &str, private: bool, base_url: &str, key: &str) -> Result<Discovery, String> {
     let client = payer.app.upstreams.client(proxy, private)?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
     let hide = |text: String| mask::mask(text, std::iter::once(key));
@@ -75,12 +69,7 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
             let base_url = ask.base_url.ok_or_else(|| Failure::bad("缺少地址"))?;
             let private = private_url(&base_url);
             let (_, host) = normalize(&base_url).map_err(Failure::upstream)?;
-            let payer = Payer {
-                app,
-                origin: Origin::Probe,
-                channel: (0, host.into()),
-                account: (0, "".into()),
-            };
+            let payer = Payer { app, origin: Origin::Probe, channel: (0, host.into()), account: (0, "".into()) };
             let proxy = if ask.proxy.is_empty() { config.proxy.as_str() } else { ask.proxy.as_str() };
             (base_url, given.map(|key| (0, key)), proxy, private, payer)
         }

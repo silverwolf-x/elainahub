@@ -34,24 +34,12 @@ impl<'a> Payer<'a> {
     /// 已经保存的渠道。账号 0 是还没有保存的密钥。
     pub(crate) fn of(app: &'a Arc<App>, origin: Origin, channel: &Channel, account: u32) -> Payer<'a> {
         let label = channel.accounts.iter().find(|a| a.id == account).map_or("", |a| a.label.as_str());
-        Payer {
-            app,
-            origin,
-            channel: (channel.id, channel.name.as_str().into()),
-            account: (account, label.into()),
-        }
+        Payer { app, origin, channel: (channel.id, channel.name.as_str().into()), account: (account, label.into()) }
     }
 
     /// 发之前先开好记录，在 Drop 里交：发到一半退出也在。`path` 接在前缀后面，`model` 在正文和路径里都没写时才用。
     /// `headers` 是真正发出去的，含凭据，落盘时遮住。O(正文长度)。
-    pub(crate) fn open(
-        &self,
-        protocol: Protocol,
-        path: &str,
-        model: &str,
-        headers: &HeaderMap,
-        body: &Bytes,
-    ) -> Log {
+    pub(crate) fn open(&self, protocol: Protocol, path: &str, model: &str, headers: &HeaderMap, body: &Bytes) -> Log {
         let path = path.split('?').next().unwrap_or_default();
         let mut scan = Scan::new(protocol == Protocol::Gemini);
         // 读不懂的正文也照发，只是记录里少几项。

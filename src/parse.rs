@@ -510,6 +510,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         tries.push(parsed);
     }
     let last = tries.last();
+    let from_client = r.origin.is_client();
     Parsed {
         id: r.req.id,
         origin: r.origin,
@@ -530,7 +531,11 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         duration_ms: r.duration_ms,
         // 凭据在收到时就移走了，记录里补回来，值照样遮住。
         req_headers: redact_pairs(
-            r.req.headers.iter().chain(r.credentials.iter().filter(|_| r.origin.is_client())).map(|(n, v)| (n.as_str(), v.as_bytes())),
+            r.req
+                .headers
+                .iter()
+                .chain(r.credentials.iter().filter(|_| from_client))
+                .map(|(n, v)| (n.as_str(), v.as_bytes())),
             known,
             Side::Request,
         ),

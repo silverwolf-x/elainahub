@@ -242,7 +242,8 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
         version.or_insert(HeaderValue::from_static("2023-06-01"));
     }
     let client = app.upstreams.for_account(&channel, &account)?;
-    let auth = timeout(SEND_TIMEOUT, app.pool.auth(&account)).await.map_err(|_| "等凭据超时")?.map_err(|e| e.to_string())?;
+    let auth =
+        timeout(SEND_TIMEOUT, app.pool.auth(&account)).await.map_err(|_| "等凭据超时")?.map_err(|e| e.to_string())?;
     // 余额之类的查询不花钱，不记。
     let origin = Origin::Plugin { plugin: plugin.id().into(), replay_of: errand.replay_of };
     let payer = Payer::of(app, origin, &channel, account.id);
