@@ -291,7 +291,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
 
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
-        ("POST", ["upstreams"]) => upstreams::add(app, parse(body)?),
+        ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
         ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?, parse(body)?).await,
         ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),

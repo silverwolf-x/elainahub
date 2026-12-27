@@ -367,6 +367,11 @@ impl Account {
         read(&self.live).headers.clone()
     }
 
+    /// `claude setup-token` 生成的令牌：按 OAuth 发送，没有刷新令牌。
+    fn long_lived(&self) -> bool {
+        matches!(&read(&self.live).secret, Some(Secret::OAuth(t)) if t.refresh.is_empty())
+    }
+
     /// 停用的原因。
     fn trouble(&self) -> Option<AuthError> {
         self.headers().err().or_else(|| self.state().stopped.clone())
@@ -730,6 +735,10 @@ impl Pool {
         if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
             return Err("这种账号没有可以刷新的令牌".into());
         }
+        // 走到刷新里会把还能用的账号停掉。
+        if a.long_lived() {
+            return Err("长期令牌不用刷新".into());
+        }
         let version = read(&a.live).version;
         self.0.refreshed(&a, version, true).await.map_err(|e| e.to_string())
     }
@@ -739,6 +748,9 @@ impl Pool {
         let a = self.find(id)?;
         if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
             return Err("只有登录账号能查官方用量".into());
+        }
+        if a.long_lived() {
+            return Err("长期令牌查不了官方用量，发一次请求才知道能不能用".into());
         }
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
         let client = self.0.upstreams.for_account(&channel, &a)?;
