@@ -796,7 +796,8 @@ fn client_tools_round_trip(kit: &Kit) -> Check {
         let whole = json!({"choices": [{"message": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]});
         for item in [streamed, turn.whole(&whole)?["output"][0].clone()] {
             let kind = item["type"].as_str().unwrap_or_default().to_owned();
-            same!((&*kind, &item["call_id"], &item[key]), (&*format!("{name}_call"), &json!("c1"), &wanted));
+            same!(kind, format!("{name}_call"));
+            same!((&item["call_id"], &item[key]), (&json!("c1"), &wanted));
             let mut output = result.clone();
             output["type"] = json!(if name == "tool_search" { "tool_search_output".into() } else { kind + "_output" });
             let mut next = body.clone();
@@ -864,7 +865,7 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
                 MESSAGES => &turn.sent["tool_choice"]["type"],
                 _ => &turn.sent["tool_choice"],
             };
-            same!(choice.as_str().map(str::to_lowercase).as_deref(), Some("auto"));
+            same!(choice.as_str().unwrap_or_default().to_lowercase(), "auto");
             body["tools"] = json!([hosted]);
             body["tool_choice"] = if client == MESSAGES { json!({"type": "any"}) } else { json!("required") };
             body["parallel_tool_calls"] = json!(true);
