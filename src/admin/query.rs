@@ -1,6 +1,6 @@
 //! 只读查询和检测接口。
-use hyper::StatusCode;
 use elaina_plugin::outcome;
+use hyper::StatusCode;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome};

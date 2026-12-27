@@ -80,7 +80,9 @@ pub fn report_panic(info: &PanicHookInfo<'_>) {
         "error",
         &code,
         format!("程序内部出错（{at}），正在做的那件事没有完成，软件还在运行。反复出现时请重启软件。"),
-        format!("Internal error ({at}). One task was not finished; the app is still running. Restart it if this repeats."),
+        format!(
+            "Internal error ({at}). One task was not finished; the app is still running. Restart it if this repeats."
+        ),
     );
 }
 
