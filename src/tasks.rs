@@ -77,7 +77,9 @@ fn troubles(app: &App) -> Banners {
 /// 有问题时说出来，好了就撤掉。
 pub(crate) async fn watch_health(app: Arc<App>) {
     let mut shown = Banners::new();
-    for tick in 1_u64.. {
+    let mut tick = 0_u64;
+    loop {
+        tick += 1;
         if tick.is_multiple_of(FOLDER) {
             let plugins = app.snapshot().plugins.clone();
             if !plugins.folder_trouble().is_empty() {
