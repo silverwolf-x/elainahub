@@ -26,10 +26,10 @@ function pluginList({ items, paused }) {
     }, t('已恢复')) }, t('恢复外部插件'))),
     trouble('resume'),
     h('p.dim', t('外部插件是一个 DLL，放进数据目录的 plugins 文件夹，再回到这一页点启用。')),
-    items.length ? h('div.box.scroll', h('table', h('thead', h('tr', h('th', t('插件')), h('th', t('来源')), h('th.r', t('调用')), h('th.r', t('平均耗时')), h('th.r', t('出错')), h('th', t('开关')))),
+    items.length ? h('div.box.scroll', h('table.accounts.plugins', h('thead', h('tr', h('th', t('插件')), h('th', t('来源')), h('th.r', t('调用')), h('th.r', t('平均耗时')), h('th.r', t('出错')), h('th', t('开关')))),
       h('tbody', items.map(plugin => h('tr', { key: plugin.id },
-        h('td', { style: 'min-width:220px' }, h('div.tight', h('a.wrap', { href: to('plugins', 'p', plugin.id) }, said(plugin.manifest.name) || plugin.id), h('span.sub.wrap', said(plugin.manifest.about)), plugin.stopped && plugin.enabled && h('span.err.wrap', plugin.stopped), plugin.warning && h('span.sub.wrap', plugin.warning))),
-        h('td', formOf(plugin)), h('td.r', num(plugin.calls)), h('td.r', plugin.calls ? nanos(plugin.mean_ns) : '—'), h('td.r', { class: plugin.errors ? 'err' : '' }, num(plugin.errors)),
+        h('td', h('div.tight', h('a.wrap', { href: to('plugins', 'p', plugin.id) }, said(plugin.manifest.name) || plugin.id), h('span.sub.wrap', said(plugin.manifest.about)), plugin.stopped && plugin.enabled && h('span.err.wrap', plugin.stopped), plugin.warning && h('span.sub.wrap', plugin.warning))),
+        h('td', formOf(plugin)), h('td.r', { 'data-label': t('调用') }, num(plugin.calls)), h('td.r', { 'data-label': t('平均耗时') }, plugin.calls ? nanos(plugin.mean_ns) : '—'), h('td.r', { class: plugin.errors ? 'err' : '', 'data-label': t('出错') }, num(plugin.errors)),
         h('td', toggle(plugin.enabled, t('启用 {0}', said(plugin.manifest.name) || plugin.id), 'plugin' + plugin.id, on => switchPlugin(plugin, on)))))))) : nothing(t('没有插件'), t('这个版本没有带内置插件。')));
 }
 

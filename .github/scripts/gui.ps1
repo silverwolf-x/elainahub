@@ -278,10 +278,10 @@ globalThis.gui = {
     document.querySelector('dialog form').requestSubmit();
     await gui.idle();
   },
-  // Widest thing that does not fit. Tables inside .scroll count only when `strict`.
+  // Widest thing that does not fit. Tables inside .scroll count only when `strict`, but a switch must always be in sight.
   overflow(strict) {
     const inside = strict ? [...document.querySelectorAll('#main .scroll')].map(one => one.scrollWidth - one.clientWidth) : [];
-    return Math.max(0, main.scrollWidth - main.clientWidth, document.documentElement.scrollWidth - innerWidth, ...inside, ...[...document.querySelectorAll('dialog')].map(one => one.scrollWidth - one.clientWidth));
+    return Math.max(0, main.scrollWidth - main.clientWidth, document.documentElement.scrollWidth - innerWidth, ...inside, ...[...document.querySelectorAll('#main .switch')].map(one => one.getBoundingClientRect().right - innerWidth), ...[...document.querySelectorAll('dialog')].map(one => one.scrollWidth - one.clientWidth));
   },
   errors() { return [...faults.values(), ...[...ops.values()].map(one => one.error), ...[...cache.values()].map(one => one.error)].filter(Boolean); },
   // Text under 4.5:1 against what is painted behind it (3:1 when large), and controls without a name.

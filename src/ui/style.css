@@ -114,6 +114,8 @@ td{padding:8px;vertical-align:middle;border-top:1px solid var(--line);font-size:
 .data tbody th{width:1%;border-top:1px solid var(--line)}
 .data tr.group th{text-align:center;border-left:1px solid var(--line)}
 .accounts td:first-child{width:38%}
+.plugins td:first-child{width:auto}
+.plugins td:not(:first-child){white-space:nowrap}
 .quota{display:grid;grid-template-columns:auto minmax(44px,1fr) auto;gap:1px 6px;align-items:center;font-size:12px;min-width:150px}
 .quota .sub{grid-column:1/4;font-size:11.5px}
 .meter{height:6px;border-radius:3px;background:var(--bar);overflow:hidden;min-width:44px}
