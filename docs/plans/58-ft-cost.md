@@ -11,7 +11,7 @@
 - 弱点：中转实际扣费与官方价不同，算出的只是估算。
 
 ## 选择
-Actions 每天合并 LiteLLM 与 models.dev，推到分支 `prices` 的 `assets/prices.json`，不开 PR。网关每 24 小时取一次（`[[feed]]`，带 ETag，走总代理，上限 4 MiB），整份检查通过才换。内嵌一份垫底，手写价格优先；整数纳美元；写线程计价；两源差超 1%、单次变超 50%、缓存读价高于输入价的条目不自动更新。别家托管的模型不收：模型名属于哪家，就只收哪家的价。
+Actions 每天合并 LiteLLM 与 models.dev，推到分支 `prices` 的 `assets/prices.json`，不开 PR。网关每 24 小时取一次（`[[feed]]`，带 ETag，走总代理，上限 4 MiB），整份检查通过才换。分支还没建出来（404 且从没取到过）时不报错，用内嵌表，24 小时后再看。两源对不上、但照官网核过的价写在 `prices.mjs` 的 `REVIEWED` 里，现在是 qwen4-max、qwen3.8-flash、qwen3.7-plus。gemini-2.5-pro、gemini-3.5-flash 不在 Google 现行价格页上，仍未定价。内嵌一份垫底，手写价格优先；整数纳美元；写线程计价；两源差超 1%、单次变超 50%、缓存读价高于输入价的条目不自动更新。别家托管的模型不收：模型名属于哪家，就只收哪家的价。
 价表的键就是官方名。带日期的、`-latest` 的、只差标点的写法，厂商和每一档价格都和不带日期的名字完全一样时，写进主名字的 `same`；有一档不同就各自留一条，没有不带日期的名字时也不并。
 用量按未缓存输入、缓存读、缓存写（分 TTL）、输出四类互斥归一。
 关掉插件就不联网。
@@ -41,7 +41,7 @@ Actions 每天合并 LiteLLM 与 models.dev，推到分支 `prices` 的 `assets/
 ## 和官网核对（2026-12-28）
 - OpenAI 定价页：“use Short for requests with up to 272,000 input tokens, including cached input. Above 272,000 input tokens, Long rates apply to all input and output tokens in that request.” 价表用 `over: 272000`，输入总量含缓存，超过才用，整个请求都按长上下文价，一致。
 - OpenAI Fast mode 页：“`service_tier: "priority"` and `service_tier: "fast"` have the same”价格，GPT-5.6 及更早的响应写 `priority`，之后的写 `fast`。价表没有 `fast` 那一档时用 `priority`。
-- DeepSeek 定价页：“Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays.” 价表的低谷时段一致，周末全天低谷。中国法定节假日全天低谷没有表达，节假日的高峰时段会多算一倍。
+- DeepSeek 定价页：“Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays.” 价表的低谷时段一致，周末全天低谷。中国法定节假日全天低谷没有表达，节假日的高峰时段会多算一倍。官网只写规则，没给日期清单，所以价表里不列。
 
 ## 文件
 `plugins/ft-cost/`、`assets/prices.json`、`.github/workflows/prices.yml`、存储、界面。
