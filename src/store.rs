@@ -401,6 +401,7 @@ impl Store {
     pub fn counters(&self) -> Counters {
         let s = &self.shared;
         Counters {
+            error: lock(&s.status).error.clone(),
             dropped: s.details_lost.load(Relaxed),
             write_errors: s.write_errors.load(Relaxed),
             truncated_bytes: s.set_aside.load(Relaxed),
