@@ -863,7 +863,10 @@ impl Flow<'_> {
             }
         }
         match answer {
-            Some(answer) if decision.next == Next::Stop => return Step::Deliver(answer, outcome::ERROR),
+            // 手上有空回复时交它：对客户端来说那是一次成功的回答。
+            Some(answer) if decision.next == Next::Stop && self.empty.is_none() => {
+                return Step::Deliver(answer, outcome::ERROR);
+            }
             Some(answer) => self.error = Some(answer),
             None => {
                 let status = match seen.lost {
