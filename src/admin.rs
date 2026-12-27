@@ -202,6 +202,8 @@ fn patch_channel(app: &App, id: u32, patch: ChannelPatch) -> Result<Value, Failu
     if !app.config().channels.iter().any(|c| c.id == id) {
         return Err(missing());
     }
+    // A cooldown earned with the old key or endpoints says nothing about the new ones.
+    let stale_health = key.is_some() || patch.discovery.is_some();
     app.update(|config| {
         let at = config.channels.iter().position(|c| c.id == id).ok_or("渠道不存在")?;
         let channel = &mut config.channels[at];
@@ -231,6 +233,9 @@ fn patch_channel(app: &App, id: u32, patch: ChannelPatch) -> Result<Value, Failu
         Ok(())
     })
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if stale_health {
+        app.health.reset(id);
+    }
     app.warm();
     Ok(json!({}))
 }
