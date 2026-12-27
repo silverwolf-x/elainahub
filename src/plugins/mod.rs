@@ -101,13 +101,6 @@ pub struct Ended {
     pub duration_ms: u32,
 }
 
-/// 插件交出、等写线程来写的东西。
-struct Pending {
-    plugin: Weak<Instance>,
-    manifest: Arc<manifest::Manifest>,
-    ops: Vec<Op>,
-}
-
 /// 各份配置快照共用的状态。
 struct Core {
     /// 数据目录里的 `plugins`。
@@ -115,7 +108,6 @@ struct Core {
     app: OnceLock<Weak<App>>,
     secrets: OnceLock<Arc<Secrets>>,
     state: Mutex<State>,
-    waiting: AtomicBool,
     faulted: AtomicBool,
 }
 
@@ -129,7 +121,6 @@ struct State {
     stops: BTreeMap<String, String>,
     files: Vec<Arc<dll::File>>,
     events: std::collections::VecDeque<Event>,
-    pending: Vec<Pending>,
     /// 选路时出错、又不能跳过的插件：请求编号和原因。到 `outbound` 时让请求失败。
     faults: std::collections::VecDeque<(u64, String)>,
 }
@@ -147,7 +138,6 @@ impl Core {
             app: OnceLock::new(),
             secrets: OnceLock::new(),
             state: Mutex::default(),
-            waiting: AtomicBool::new(false),
             faulted: AtomicBool::new(false),
         }
     }
@@ -196,6 +186,31 @@ impl Core {
             state.marked = true;
         }
         Ok(())
+    }
+
+    /// 一次调用交出的行要么全写，要么全不写。
+    pub fn save(&self, manifest: &manifest::Manifest, tx: &Tx<'_>, ops: Vec<Op>) -> Result<(), String> {
+        // 只有一条语句时它自己就是原子的。
+        let grouped = ops.len() > 1;
+        let sql = |text: &str| if grouped { tx.exec(text).map_err(|e| e.to_string()) } else { Ok(()) };
+        sql("SAVEPOINT plugin")?;
+        let wrote = ops.into_iter().try_for_each(|op| match op {
+            Op::Row(name, row) => {
+                let table = manifest.tables.iter().find(|t| t.name == name);
+                table.ok_or_else(|| format!("清单里没有表 \"{name}\""))?.write(tx, &row)
+            }
+            Op::Finding(finding) => put_finding(tx, &finding).map_err(|e| format!("写结论失败：{e}")),
+            Op::Notify(title, text) => {
+                self.event(&manifest.id, "notify", &title, &text);
+                Ok(())
+            }
+            _ => Ok(()),
+        });
+        if wrote.is_err() {
+            sql("ROLLBACK TO plugin")?;
+        }
+        sql("RELEASE plugin")?;
+        wrote
     }
 }
 
@@ -594,9 +609,9 @@ impl Plugins {
         Some(Converter(plugin.clone()))
     }
 
-    /// 在写线程上、一批请求共用的事务里调用。也顺便写后台任务攒下的东西。
+    /// 在写线程上、一批请求共用的事务里调用。
     pub fn record(&self, record: &Parsed, tx: &Tx<'_>) -> Vec<PluginError> {
-        let mut errors = self.flush(tx);
+        let mut errors = Vec::new();
         if self.record.is_empty() {
             return errors;
         }
@@ -604,70 +619,21 @@ impl Plugins {
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
-        let view = view::record(record, &request, tries);
         for plugin in self.record.iter().filter(|p| !p.stopped()) {
             let Some(hook) = plugin.vtable.record else { continue };
+            let view = view::record(record, &request, tries, plugin.manifest.needs_body());
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
             });
             let done = called
                 .map(|_| ())
-                .and_then(|()| self.save(&plugin.manifest, tx, sink.ops).inspect_err(|why| plugin.complain(why)));
+                .and_then(|()| self.core.save(&plugin.manifest, tx, sink.ops).inspect_err(|why| plugin.complain(why)));
             if let Err(reason) = done {
                 errors.push(PluginError { plugin: plugin.id().to_owned(), reason });
             }
         }
         errors
-    }
-
-    /// 写后台任务攒下的行和结论。写线程空闲时也要调用，否则按钮的结果要等下一个请求才看得到。
-    pub fn flush(&self, tx: &Tx<'_>) -> Vec<PluginError> {
-        if !self.core.waiting.swap(false, Relaxed) {
-            return Vec::new();
-        }
-        let pending = std::mem::take(&mut self.core.state().pending);
-        let mut errors = Vec::new();
-        for Pending { plugin, manifest, ops } in pending {
-            if let Err(reason) = self.save(&manifest, tx, ops) {
-                if let Some(plugin) = plugin.upgrade() {
-                    plugin.complain(&reason);
-                }
-                errors.push(PluginError { plugin: manifest.id.clone(), reason });
-            }
-        }
-        errors
-    }
-
-    fn save_later(&self, plugin: &Arc<Instance>, ops: Vec<Op>) {
-        let entry = Pending { plugin: Arc::downgrade(plugin), manifest: plugin.manifest.clone(), ops };
-        self.core.state().pending.push(entry);
-        self.core.waiting.store(true, Relaxed);
-    }
-
-    /// 一次调用交出的行要么全写，要么全不写。
-    fn save(&self, manifest: &manifest::Manifest, tx: &Tx<'_>, ops: Vec<Op>) -> Result<(), String> {
-        // 只有一条语句时它自己就是原子的。
-        let grouped = ops.len() > 1;
-        let sql = |text: &str| if grouped { tx.exec(text).map_err(|e| e.to_string()) } else { Ok(()) };
-        sql("SAVEPOINT plugin")?;
-        let wrote = ops.into_iter().try_for_each(|op| match op {
-            Op::Row(name, row) => {
-                let table = manifest.tables.iter().find(|t| t.name == name);
-                table.ok_or_else(|| format!("清单里没有表 \"{name}\""))?.write(tx, &row)
-            }
-            Op::Finding(finding) => put_finding(tx, &finding).map_err(|e| format!("写结论失败：{e}")),
-            Op::Notify(title, text) => {
-                self.core.event(&manifest.id, "notify", &title, &text);
-                Ok(())
-            }
-            _ => Ok(()),
-        });
-        if wrote.is_err() {
-            sql("ROLLBACK TO plugin")?;
-        }
-        sql("RELEASE plugin")?;
-        wrote
     }
 
     /// 有启用的插件要在选路前读完整的请求正文，转发要先收完再选路。

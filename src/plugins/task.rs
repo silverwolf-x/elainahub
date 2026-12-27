@@ -92,7 +92,12 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
         }
     }
     if !writes.is_empty() {
-        app.snapshot().plugins.save_later(plugin, writes);
+        let (core, manifest) = (plugin.core().clone(), plugin.manifest.clone());
+        let saved = match app.store.write(move |tx| Ok(core.save(&manifest, tx, writes))) {
+            Ok(saved) => saved,
+            Err(e) => Err(format!("写不进日志库：{e}")),
+        };
+        saved.inspect_err(|why| plugin.complain(why))?;
     }
     Ok(result)
 }

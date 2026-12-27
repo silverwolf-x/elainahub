@@ -9,7 +9,7 @@ use hyper::HeaderMap;
 use crate::parse::{HeaderList, Parsed, ParsedTry};
 use crate::route::MAX_TRIES;
 use crate::secrets::Secrets;
-use crate::types::{AttemptState, RequestState, UsageState};
+use crate::types::{AttemptState, RequestState, Usage, UsageState};
 
 /// 名字像凭据的头，插件看不到。和落盘脱敏用同一条规则。
 fn is_credential(name: &str) -> bool {
@@ -160,19 +160,19 @@ pub fn losses(record: &Parsed) -> Vec<String> {
     record.tries.iter().map(one).collect()
 }
 
-fn tokens(t: &ParsedTry) -> Tokens {
+fn tokens(usage: &Usage, state: UsageState) -> Tokens {
     Tokens {
-        state: match t.usage_state {
+        state: match state {
             UsageState::Complete => 0,
             UsageState::Partial => 1,
             UsageState::Missing => 2,
         },
-        input: t.usage.input,
-        cache_read: t.usage.cache_read,
-        cache_write: t.usage.cache_write,
-        cache_write_1h: 0,
-        output: t.usage.output,
-        reasoning: t.usage.reasoning,
+        input: usage.input,
+        cache_read: usage.cache_read,
+        cache_write: usage.cache_write,
+        cache_write_1h: usage.cache_write_1h,
+        output: usage.output,
+        reasoning: usage.reasoning,
     }
 }
 
@@ -221,7 +221,7 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             duration_ms: t.duration_ms,
             ttft_ms: f.ttft_ms.unwrap_or(u32::MAX),
             body_bytes: f.body_bytes,
-            tokens: tokens(t),
+            tokens: tokens(&t.usage, t.usage_state),
             model_sent: f.model_sent.as_str().into(),
             model_head: text(f.model_hdr.as_deref()),
             model_first: text(f.model_first.as_deref()),
@@ -243,30 +243,36 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             price_permille: t.price_permille,
             request_headers: recorded(&t.req_headers),
             response_headers: recorded(&t.res_headers),
+            stream_headers: recorded(&t.stream_headers),
             losses: text(losses.get(at).map(String::as_str).filter(|l| !l.is_empty())),
         }
     })
 }
 
-pub fn record<'a>(record: &'a Parsed, request: &'a RequestView<'a>, tries: &'a [TryView<'a>]) -> RecordView<'a> {
-    let last = record.tries.last();
+/// `body` 表示这个插件要请求正文。
+pub fn record<'a>(
+    record: &'a Parsed,
+    request: &'a RequestView<'a>,
+    tries: &'a [TryView<'a>],
+    body: bool,
+) -> RecordView<'a> {
+    let some = |text: &'a str| if text.is_empty() { Str::NONE } else { text.into() };
     RecordView {
         size: size_of::<RecordView<'_>>() as u32,
         outcome: record.outcome,
-        detail_lost: 0,
+        detail_lost: record.detail_lost,
         status: record.status,
         request,
         time_ms: record.time_ms,
         duration_ms: record.duration_ms,
         gateway_us: record.gw_us,
         prefix: record.facts.prefix,
-        channel: last.map_or(0, |t| t.channel_id),
-        account: last.map_or(0, |t| t.account_id),
-        tokens: last.map_or(Tokens { state: 2, ..Tokens::default() }, tokens),
+        channel: record.channel_id,
+        account: record.account_id,
+        tokens: tokens(&record.usage, record.usage_state),
         response_headers: recorded(&record.res_headers),
         tries: List::new(tries),
-        // 解析结果里还没有正文，见卡 59。
-        request_body: Str::NONE,
-        error_body: Str::NONE,
+        request_body: if body { some(&record.request_body) } else { Str::NONE },
+        error_body: some(&record.error_body),
     }
 }

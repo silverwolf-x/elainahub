@@ -380,6 +380,8 @@ pub struct TryView<'a> {
     pub price_permille: u32,
     pub request_headers: Headers<'a>,
     pub response_headers: Headers<'a>,
+    /// 流内事件带来的头。
+    pub stream_headers: Headers<'a>,
     /// 转换时丢掉的字段路径，JSON 数组。
     pub losses: Str<'a>,
 }
@@ -388,8 +390,8 @@ pub struct TryView<'a> {
 pub struct RecordView<'a> {
     pub size: u32,
     pub outcome: u8,
-    /// 1 表示队列满、明细已丢，只有用量可信，`tries` 为空。
-    pub detail_lost: u8,
+    /// 大于 0 表示队列满、明细已丢，这是这么多个请求合起来的用量。这时 `tries` 为空，`request.id` 没有意义。
+    pub detail_lost: u32,
     pub status: u16,
     pub request: &'a RequestView<'a>,
     pub time_ms: i64,
@@ -406,6 +408,7 @@ pub struct RecordView<'a> {
     pub tries: List<'a, TryView<'a>>,
     /// 只在提交前失败、且清单写了 `needs = ["body"]` 时有值。已脱敏。
     pub request_body: Str<'a>,
+    /// 上游的错误正文，至多 64 KiB。已脱敏。
     pub error_body: Str<'a>,
 }
 

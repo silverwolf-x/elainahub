@@ -166,7 +166,8 @@ fn map(path: &Path) -> Result<VTable, String> {
             // 恢复的是刚读出来的值，不会失败。
             let _ = SetThreadErrorMode(old, None);
         }
-        let module = module.map_err(|e| format!("加载失败：{e}"))?;
+        // 系统的文字里 %1 代表文件名。
+        let module = module.map_err(|e| format!("加载失败：{}", e.to_string().replace("%1", "文件")))?;
         let found = GetProcAddress(module, PCSTR(entry.as_ptr().cast()));
         let found = found.ok_or_else(|| format!("加载失败：文件没有导出 {ENTRY}"))?;
         let table = std::mem::transmute::<unsafe extern "system" fn() -> isize, EntryFn>(found)();

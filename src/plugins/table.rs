@@ -120,11 +120,17 @@ fn select<'a>(db: &'a Db, sql: &str, limit: usize) -> Result<Stmt<'a>, DbError> 
     db.prepare(&format!("SELECT * FROM (\n{sql}\n) LIMIT {}", limit + 1))
 }
 
-/// 替插件跑一条查询，逐行送回。时间 O(结果行数)，外加 SQLite 自己的开销。
-/// 两行之间才检查时限：一步就要很久的聚合停不下来。
+/// 替插件跑一条查询，逐行送回。时间 O(结果行数)，外加 SQLite 自己的开销。到了时限就中断。
 pub fn query(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) -> Result<(), String> {
-    let failed = |e: DbError| format!("查询失败：{e}");
+    db.bounded(QUERY_TIME, |db| Ok(walk(db, sql, args, rows))).unwrap_or_else(|e| Err(e.to_string()))
+}
+
+fn walk(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) -> Result<(), String> {
     let started = Instant::now();
+    let failed = |e: DbError| match started.elapsed() {
+        spent if spent >= QUERY_TIME => format!("查询超过 {} 秒", QUERY_TIME.as_secs()),
+        _ => format!("查询失败：{e}"),
+    };
     let mut stmt = select(db, sql, QUERY_ROWS).map_err(failed)?;
     for (at, arg) in (1..).zip(args) {
         stmt.bind(at, Cell::copy(arg)?.sql()).map_err(failed)?;
@@ -135,9 +141,6 @@ pub fn query(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) 
         }
         if count == QUERY_ROWS {
             return Err(format!("查询结果超过 {QUERY_ROWS} 行"));
-        }
-        if started.elapsed() > QUERY_TIME {
-            return Err(format!("查询超过 {} 秒", QUERY_TIME.as_secs()));
         }
         let row: Vec<elaina_plugin::Value<'_>> = (0..stmt.columns())
             .map(|at| match stmt.column(at) {
