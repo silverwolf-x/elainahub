@@ -68,6 +68,8 @@ pub struct Usage {
     pub input: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// `cache_write` 里按 1 小时计价的部分。
+    pub cache_write_1h: u64,
     /// 含推理。
     pub output: u64,
     pub reasoning: u64,
@@ -545,6 +547,167 @@ pub struct TryView {
     pub why: String,
     pub usage: Usage,
     pub usage_state: UsageState,
+    pub channel_id: u32,
+    pub account_id: u32,
+    pub body_bytes: u64,
+    /// 网关发给上游的头，不含凭据。过了保留期为空。
+    pub req_headers: Vec<(String, String)>,
+    pub res_headers: Vec<(String, String)>,
+    /// 流内事件带来的头。
+    pub stream_headers: Vec<(String, String)>,
+}
+
+/// 请求列表的筛选条件。`None` 表示不限。
+#[derive(Clone, Default, Debug)]
+pub struct RequestFilter {
+    pub limit: usize,
+    /// 只要编号比它小的，用来翻页。
+    pub before: Option<u64>,
+    pub channel: Option<u32>,
+    pub account: Option<u32>,
+    pub client: Option<String>,
+    /// 客户端要的模型名，完全相同才算。
+    pub model: Option<String>,
+    /// 编号见 `elaina_plugin::outcome`。
+    pub outcome: Option<u8>,
+    /// 列表里带上头。只有 v0.1 的界面需要。
+    pub headers: bool,
+}
+
+/// 一条请求的全部记录。插件写的数据由各自的视图给出。
+#[derive(Clone, Debug, Serialize)]
+pub struct RequestDetail {
+    #[serde(flatten)]
+    pub view: RequestView,
+    /// 网关发给客户端的头。
+    pub sent_headers: Vec<(String, String)>,
+    pub client: String,
+    pub operation: u8,
+    pub agent: u8,
+    pub class: u8,
+    /// 编号见 `elaina_plugin::outcome`。
+    pub outcome: u8,
+    /// 会话的 HMAC，十六进制。空串表示不知道。
+    pub session: String,
+    pub body_bytes: u64,
+    /// 跳过的账号和原因。
+    pub skipped: Vec<(u32, String)>,
+    pub tries: Vec<TryView>,
+}
+
+/// 用量按什么分组。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageBy {
+    Hour,
+    Model,
+    Upstream,
+    Account,
+    Client,
+}
+
+/// 小时汇总表按 `UsageBy` 合并后的一行。明细丢了也算在内。
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct UsageRow {
+    /// 小时起点的 Unix 毫秒、模型名、渠道或账号编号、客户端编号。
+    pub key: String,
+    /// 渠道和账号的名字，其余为空。
+    pub name: String,
+    pub requests: u64,
+    pub errors: u64,
+    /// 其中只剩用量、没有明细的请求。
+    pub no_detail: u64,
+    pub usage: Usage,
+    /// 首字平均毫秒。没有数据时为空。
+    pub ttft_ms: Option<u32>,
+    /// 首字之后每秒输出多少 token。没有数据时为空。
+    pub tokens_per_s: Option<f64>,
+    /// 网关自身耗时平均微秒。
+    pub gw_us: Option<u32>,
+}
+
+/// 对比页的一行：渠道、账号、上游模型。按尝试统计，不按请求。
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct CompareRow {
+    pub channel_id: u32,
+    pub account_id: u32,
+    pub channel: String,
+    pub account: String,
+    pub model: String,
+    pub tries: u64,
+    pub errors: u64,
+    /// 首字中位数。没有数据时为空。
+    pub ttft_ms: Option<u32>,
+    pub usage: Usage,
+    /// 成功但上游没有报告用量的次数。
+    pub usage_missing: u64,
+}
+
+/// 要跨重启保留的冷却或停用。只存上游明确给出恢复时间的，猜测的不存。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct HealthRow {
+    /// 由账号模块命名，例如 `account`、`account_model`。
+    pub scope: String,
+    pub key: String,
+    pub until_ms: i64,
+    pub disabled: bool,
+    pub rule: u8,
+}
+
+/// 日志保留多久、占多少磁盘。头的保留天数在 `ft-headers` 的设置里。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// 请求明细。插件表各自有清单里写的天数。
+    pub detail_days: u32,
+    pub finding_days: u32,
+    /// 数据库总上限。超了按正文、头、明细的顺序删最旧的，小时汇总不删。
+    pub max_mb: u32,
+}
+
+impl Default for StorageConfig {
+    fn default() -> StorageConfig {
+        StorageConfig { detail_days: 90, finding_days: 365, max_mb: 512 }
+    }
+}
+
+/// 设置页的存储一栏。
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct StorageView {
+    /// 现在写不进去的原因。空串表示正常。
+    pub error: String,
+    /// 最近一次出过的问题，已经恢复也留着。
+    pub last_error: String,
+    pub last_error_ms: i64,
+    /// 数据库和 v0.1 旧日志的大小。
+    pub disk_bytes: u64,
+    pub legacy_bytes: u64,
+    pub limit_bytes: u64,
+    /// 每张表的大小。读不出来时为空，原因在 `tables_error`。
+    pub tables: Vec<(String, u64)>,
+    pub tables_error: String,
+    /// 这个数据库从什么时候开始记。v0.1 的日志不迁移。
+    pub history_from_ms: i64,
+    /// 现存最早一条明细的时间。0 表示没有。
+    pub oldest_ms: i64,
+    /// 写不过来时先后丢掉的正文、头、明细条数。用量没有丢。
+    pub bodies_lost: u64,
+    pub headers_lost: u64,
+    pub details_lost: u64,
+    pub write_errors: u64,
+    /// 上游响应里读不懂的事件数。
+    pub parse_errors: u64,
+    pub plugin_errors: u64,
+    /// 写线程崩溃后重启的次数。
+    pub restarts: u64,
+    pub cleaning: bool,
+    pub last_clean_ms: i64,
+    /// 自动清理暂停的原因。空串表示没有暂停。
+    pub clean_paused: String,
+    /// 因为超过总上限删掉的正文、头、明细行数，累计。
+    pub trimmed: [u64; 3],
+    pub keep: StorageConfig,
+    pub keep_headers_days: u32,
 }
 
 /// 插件页的一行。
