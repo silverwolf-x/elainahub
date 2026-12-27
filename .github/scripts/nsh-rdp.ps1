@@ -52,10 +52,13 @@ $startup = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Sta
 $mstsc = Connect-Session
 $facts = [Collections.Generic.List[string]]::new()
 function Add-Fact([string]$text) { $facts.Add("- $text"); Write-Host $text }
-$app = Wait-Until -seconds 180 -what 'nsh.exe in the remote session' -test { Get-Process nsh -ErrorAction Ignore | Where-Object MainWindowHandle -ne $null | Select-Object -First 1 }
+$app = Wait-Until -seconds 180 -what 'nsh.exe in the remote session' -test { Get-Process nsh -ErrorAction Ignore | Select-Object -First 1 }
 Start-Sleep -Seconds 20
+$app.Refresh()
 Save-Screen 'rdp-nsh'
 Add-Fact "sessions: $((query session) -join ' / ' -replace '\s+', ' ')"
+# query.exe exits with 1 even when it worked, and the step would end with that code.
+$global:LASTEXITCODE = 0
 Add-Fact "nsh.exe runs in session $($app.SessionId), this script in $((Get-Process -Id $PID).SessionId)"
 Add-Fact "nsh.exe graphics modules: $(@($app.Modules.ModuleName | Where-Object { $_ -match '^(d3d|dxgi|d2d1|dcomp)' }) -join ', ')"
 Add-Fact "nsh.exe private MB in the session: $([math]::Round($app.PrivateMemorySize64 / 1MB, 1))"
