@@ -139,7 +139,7 @@ pub fn classify(status: u16, content_type: &str, body: &[u8]) -> Verdict {
 pub(crate) struct Reply {
     pub(crate) status: u16,
     content_type: String,
-    body: Bytes,
+    pub(crate) body: Bytes,
     truncated: bool,
     latency_ms: u32,
 }
@@ -738,6 +738,19 @@ pub(crate) async fn check_key(
     channel: &Channel,
     payer: &Payer<'_>,
     apply: Apply<'_>,
+) -> (Result<String, String>, Option<(String, String, Reply)>) {
+    let mut answered = None;
+    let result = probe_key(client, channel, payer, apply, &mut answered).await;
+    (result, answered)
+}
+
+/// `answered` 是能说明这把密钥状态的那次回答：接口前缀、模型、回答。
+async fn probe_key(
+    client: &HttpClient,
+    channel: &Channel,
+    payer: &Payer<'_>,
+    apply: Apply<'_>,
+    answered: &mut Option<(String, String, Reply)>,
 ) -> Result<String, String> {
     let own = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No && !e.prefix.is_empty());
     let own = own.map(|e| (e.protocol, e.prefix.trim_end_matches('/')));
@@ -760,23 +773,30 @@ pub(crate) async fn check_key(
     // 有些上游不带密钥也给模型列表，所以再不带密钥问一次，两次不一样才算数。
     let (with, without) = tokio::join!(list(true), list(false));
     let with = with.map_err(|failure| failure.message)?;
-    if with.status == 401 {
-        return Err(format!("密钥被拒绝：{}", with.describe("")));
-    }
-    if with.ok() && without.is_ok_and(|reply| matches!(reply.status, 401 | 403)) {
-        return Ok("密钥可用。只读了模型列表，没有计费".into());
-    }
     let models = &channel.discovery.models;
     let aliased = || channel.aliases.values().find(|to| !to.is_empty()).map(String::as_str);
     let price = |model: &str| payer.price(model);
-    let model = pick_model(protocol, models, &price).or_else(aliased).ok_or("这个渠道没有模型可以试，请先检测")?;
+    let picked = pick_model(protocol, models, &price).or_else(aliased);
+    // 模型列表回 401 时还有模型可试，就试发一次：和真实请求同一个接口，有的上游只是不让读列表。
+    if with.status == 401 && picked.is_none() {
+        let why = format!("密钥被拒绝：{}", with.describe(""));
+        *answered = Some((prefix.to_owned(), String::new(), with));
+        return Err(why);
+    }
+    if with.ok() && without.is_ok_and(|reply| matches!(reply.status, 401 | 403)) {
+        *answered = Some((prefix.to_owned(), String::new(), with));
+        return Ok("密钥可用。只读了模型列表，没有计费".into());
+    }
+    let model = picked.ok_or("这个渠道没有模型可以试，请先检测")?;
     let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), apply).await;
     let reply = asked.sent.map_err(|f| f.message)?;
-    if reply.ok() {
+    let result = if reply.ok() {
         Ok(format!("密钥可用。试发一次 {model} 成功，用时 {} 毫秒", reply.latency_ms))
     } else {
         Err(format!("试发 {model} 失败：{}", reply.describe("")))
-    }
+    };
+    *answered = Some((prefix.to_owned(), model.to_owned(), reply));
+    result
 }
 
 pub(crate) async fn discover(

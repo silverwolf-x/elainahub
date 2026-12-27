@@ -1003,13 +1003,41 @@ impl Pool {
                 let client = self.0.upstreams.for_account(&channel, &a)?;
                 let payer = Payer::of(app, Origin::Test, &channel, id);
                 let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
-                let result = discover::check_key(&client, &channel, &payer, &apply).await;
-                match &result {
-                    Ok(_) => a.revive(),
-                    Err(why) => a.state().last_error = self.0.secrets.mask(why.clone()),
+                let (result, answered) = discover::check_key(&client, &channel, &payer, &apply).await;
+                if let Some((prefix, model, reply)) = answered {
+                    self.tested(&a, &prefix, &model, &reply);
+                }
+                if let Err(why) = &result {
+                    a.state().last_error = self.0.secrets.mask(why.clone());
                 }
                 result.map_err(|why| self.0.secrets.mask(why))
             }
+        }
+    }
+
+    /// 手动测试的回答和真实请求记同一份账号状态。只记成功和账号本身的错（401、402、403、429）：
+    /// 别的错可能只是测试请求的写法上游不收，不能因此冷却好账号。
+    pub(crate) fn tested(&self, a: &Account, prefix: &str, model: &str, reply: &discover::Reply) {
+        let gate = self.gate(a.channel, &prefix.into());
+        let job = Job { model, op: elaina_plugin::operation::GENERATE, login: 0 };
+        let headers = HeaderMap::new();
+        if reply.ok() {
+            a.revive();
+            self.succeed(a, &gate, &job, &headers);
+        } else if matches!(reply.status, 401 | 402 | 403 | 429) {
+            let now_ms = now_ms();
+            let decision = rules::classify(&rules::Seen {
+                status: reply.status,
+                headers: &headers,
+                body: &reply.body,
+                lost: None,
+                op: job.op,
+                kind: a.kind,
+                now_ms,
+                renewed: false,
+                stripped: false,
+            });
+            self.punish(a, &gate, &job, &decision, now_ms);
         }
     }
 

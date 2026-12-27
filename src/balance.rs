@@ -172,7 +172,9 @@ pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Bal
         {
             Err(failure) => (1, format!("网络不通：{}", failure.message)),
             Ok(reply) if matches!(reply.status, 401 | 403) => (3, format!("密钥没有查余额的权限（{}）", reply.status)),
-            Ok(reply) if !reply.ok() => continue,
+            // 404 和网页是没有这个接口；别的错照实说。
+            Ok(reply) if matches!(reply.status, 404 | 405) || (reply.status < 400 && !reply.ok()) => continue,
+            Ok(reply) if !reply.ok() => (2, format!("余额接口 {} 回了 {}", kind.path, reply.describe(key))),
             Ok(reply) => match reply.json().as_ref().and_then(kind.read) {
                 Some(mut found) => {
                     if kind.id == "new-api" {

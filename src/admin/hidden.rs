@@ -45,10 +45,10 @@ pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
 }
 
 /// 记下一次测量。失败时旧的数值和日期留着，只写原因。
-pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result: Result<Option<u32>, String>) {
+pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result: Result<(Option<u32>, u64), String>) {
     let mine = |c: &HiddenCheck| c.account == account && (c.model == model || c.model.is_empty());
     match result {
-        Ok(tokens) => {
+        Ok((tokens, request)) => {
             let checked_at_ms = now_ms();
             let mut past = Vec::new();
             for old in all.iter().filter(|c| mine(c)) {
@@ -61,13 +61,14 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
             past.push((checked_at_ms, tokens));
             past.drain(..past.len().saturating_sub(PAST));
             all.retain(|c| !mine(c));
-            all.push(HiddenCheck { account, model: model.into(), tokens, checked_at_ms, error: String::new(), past });
+            all.push(HiddenCheck { account, model: model.into(), tokens, checked_at_ms, error: String::new(), past, request });
         }
         Err(error) => match all.iter_mut().find(|c| mine(c)) {
             Some(old) => old.error = error,
             None => {
                 let model = model.into();
-                all.push(HiddenCheck { account, model, tokens: None, checked_at_ms: 0, error, past: Vec::new() });
+                let past = Vec::new();
+                all.push(HiddenCheck { account, model, tokens: None, checked_at_ms: 0, error, past, request: 0 });
             }
         },
     }
@@ -80,6 +81,7 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?;
     let today = now_ms().div_euclid(86_400_000) * 24;
+    let plugins = app.snapshot().plugins.clone();
     let items = app.store.read(|db| {
         let one = |check: &HiddenCheck| {
             let sql = "SELECT sum(n - n_err) FROM usage_hourly
@@ -97,6 +99,8 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
             shown["extra_usd_per_request"] = json!(usd);
             shown["extra_usd_today"] = json!(usd.map(|both| both.map(|v| v * requests as f64)));
             shown["past"] = json!(check.past);
+            let spent = crate::cost::of(db, &plugins, &[check.request])?;
+            shown["cost_usd"] = json!(spent.get(&check.request).and_then(|cost| cost.usd));
             Ok(shown)
         };
         channel.hidden.iter().map(one).collect::<Result<Vec<_>, DbError>>()
@@ -117,15 +121,19 @@ pub(super) fn default_model(channel: &Channel, account: u32) -> Option<String> {
     last.map(|c| &c.model).or_else(first).cloned()
 }
 
-/// 发一句 hi。`Ok(None)` 是上游没有报告用量。
+/// 发一句 hi。返回上游计的输入 token（没报告用量是空的）和请求编号。
 pub(super) async fn measure(
     app: &Arc<App>,
     channel: &Channel,
     account: u32,
     model: &str,
-) -> Result<Option<u32>, String> {
+) -> Result<(Option<u32>, u64), String> {
     let (_, asked) = trial::ask(app, Origin::Hidden, channel, account, model, ("hi", 16)).await?;
-    let input = asked.input();
+    let (input, id) = (asked.input(), asked.id);
+    // 等记录落盘，页面马上就能读到这次花了多少。
+    if id > 0 {
+        trial::cost(app, id).await.map_err(|_| "读不到这次检测的花费".to_owned())?;
+    }
     let reply = asked.sent.map_err(|failure| failure.message)?;
     if !reply.ok() {
         return Err(reply.describe(""));
@@ -133,5 +141,5 @@ pub(super) async fn measure(
     if reply.json().is_none() {
         return Err("上游回的不是 JSON".into());
     }
-    Ok(input)
+    Ok((input, id))
 }

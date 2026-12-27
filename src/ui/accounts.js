@@ -20,7 +20,7 @@ function accountsSection(channel) {
 
 function expiry(account) {
   if (!subscription(account) || !account.token_expires_at_ms) return null;
-  return account.token_expires_at_ms > Date.now() ? t('令牌{0}到期', until(account.token_expires_at_ms)) : t('令牌已到期，下次请求时刷新');
+  return account.token_expires_at_ms > Date.now() ? t('令牌 {0}到期', until(account.token_expires_at_ms)) : t('令牌已到期，下次请求时刷新');
 }
 
 function balanceText(got) {
@@ -211,7 +211,7 @@ async function settle(dialog, done) {
   await refresh();
   closeDialog(dialog);
   if (done.rejected.length || done.notes.length) report(done);
-  else toast(t('加了 {0} 个，更新了 {1} 个', done.added.length, done.updated.length));
+  else toast(done.updated.length ? t('加了 {0} 个，更新了 {1} 个', done.added.length, done.updated.length) : t('加了 {0} 个', done.added.length));
 }
 
 const ONCE = () => t('刷新令牌只能用一次。导入后由网关负责刷新，原来的 Codex 或 Claude Code 可能要重新登录。想两边都用，请选浏览器登录。');

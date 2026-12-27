@@ -50,6 +50,8 @@ function channelItem(channel, tied, under, chosen, grip) {
     h('div.under', (tied || under) && h('span.sub', t('并列')), vendor(channel), channel.accounts.length === 1 && health(channel.accounts[0].recent),
       waiting.length > 0 && badge(waiting.length === channel.accounts.length ? waiting[0][1] : t('{0} 个账号有问题', waiting.length), waiting.some(([dot]) => dot === 'bad') ? 'bad' : ''),
       !channel.accounts.length && badge(t('没有账号')),
+      channel.accounts.length > 0 && channel.accounts.every(account => !account.enabled) && [badge(t('账号都停用了')),
+        h('button', { onclick: () => run('order', () => configure(Object.fromEntries(channel.accounts.map(account => [at('account', account.id, 'enabled'), true])))) }, t('启用账号'))],
       // 只有一个账号时总是写余额；多个账号只写不够用和查不到的。
       channel.accounts.filter(account => account.balance && (channel.accounts.length === 1 || balanceClass(account.balance)))
         .map(account => h('span.sub.wrap', { key: 'balance' + account.id, class: balanceClass(account.balance) }, t('余额：{0}', balanceText(account.balance)))),
@@ -113,14 +115,22 @@ function modelsSection(channel) {
     head('models' + channel.id, list).filter(model => tried.has(key(model)) || ops.get(key(model))?.error).map(model => h('div.tight', { key: model }, h('b.wrap', model), triedLine(key(model)))));
 }
 
-// 并列、分开放在详情标题的 ⋯ 里。第一个渠道上面没有别人，不给菜单。
+// 并列、分开放在详情标题的 ⋯ 里，并列的每一个都能分开。分开的那个排到这一组后面。
 function tieMenu(channel) {
   const index = state.channels.indexOf(channel);
-  if (index < 1) return null;
   const order = ordered();
   const { tied } = order[index];
-  return menu('channel-menu', t('更多'), [{ label: tied ? t('分开') : t('和上一个并列'), onclick: () => {
-    order[index].tied = !tied;
+  const grouped = tied || Boolean(order[index + 1]?.tied);
+  if (index < 1 && !grouped) return null;
+  return menu('channel-menu', t('更多'), [{ label: grouped ? t('分开') : t('和上一个并列'), onclick: () => {
+    if (!grouped) order[index].tied = true;
+    else if (!tied) order[index + 1].tied = false;
+    else {
+      let end = index;
+      while (order[end + 1]?.tied) end += 1;
+      const [own] = order.splice(index, 1);
+      order.splice(end, 0, { ...own, tied: false });
+    }
     run('order', () => reorder(order));
   } }]);
 }
@@ -166,6 +176,7 @@ function hiddenPrompt(channel) {
     h('div.grow.tight', h('span.wrap', check.tokens === null ? said({ zh: check.message_zh, en: check.message_en }) : t('发送 hi，上游计了 {0} 个输入 token。{1}', num(check.tokens), said({ zh: check.message_zh, en: check.message_en }))),
       check.extra_tokens_today > 0 && h('span', t('今天因此多计约 {0} token。', num(check.extra_tokens_today))),
       spent(check),
+      check.cost_usd != null && h('span.sub', t('这次检测花了 {0}', money(check.cost_usd))),
       h('span.sub.wrap', [labelOf(accountOf(check.account)?.label), check.model, check.checked_at_ms > 0 && t('{0}测的', moment(check.checked_at_ms))].filter(Boolean).join(' · ')),
       check.error && h('span.err.wrap', t('上次没测成：{0}', check.error)),
       history(check)),
@@ -241,7 +252,7 @@ function addBox() {
   // 渠道先建好，检测在网关后台做，模型和余额随后出现；检测失败会出横幅。
   const plain = () => run(key, async () => {
     if (!url) throw new Error(t('没认出地址。把地址和密钥一起粘进来。'));
-    await finish(await api('POST', 'upstreams', { name: hostOf(url), base_url: url, keys }));
+    await finish(await api('POST', 'upstreams', { name: freeName(hostOf(url)), base_url: url, keys }));
   });
   const typedKey = chosen && chosen.logins?.some(one => one === 'api_key' || one === 'setup_token');
   const names = { oauth: t('账号登录'), api_key: 'API key', setup_token: t('长期令牌'), client: t('用客户端的登录') };
@@ -272,6 +283,13 @@ function parsePaste(text) {
   if (!found.length) found = rest_.split(/[\s"',;{}=:]+/).filter(word => /^(?=.*\d)[A-Za-z0-9_\-.]{20,}$/.test(word));
   const bare = url || (/\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:\/[^\s"',;]*)?/i.exec(rest_) || [''])[0];
   return { url: url || (bare && !found.includes(bare) ? 'https://' + bare : ''), keys: [...new Set(found)].join('\n') };
+}
+// 同一个地址的第二个渠道叫“名字 2”，列表和横幅才分得清。
+function freeName(name) {
+  const taken = new Set(state.channels.map(channel => channel.name));
+  let next = name;
+  for (let n = 2; taken.has(next); n += 1) next = name + ' ' + n;
+  return next;
 }
 function hostOf(url) {
   try {

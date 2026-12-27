@@ -291,7 +291,6 @@ impl App {
 
     /// 给选路表里的每个上游预建一条连接。走账号自己的代理，绕过它就泄漏了真实 IP。
     pub(crate) fn warm(self: &Arc<Self>) {
-        self.notices.retain(|code| !code.starts_with("warm."));
         let round = self.warmed.fetch_add(1, Relaxed) + 1;
         let snapshot = self.snapshot();
         let mut targets = BTreeMap::new();
@@ -311,26 +310,13 @@ impl App {
         }
         let mut dials = JoinSet::new();
         for ((origin, ..), (client, users)) in targets {
-            let app = self.clone();
             dials.spawn(async move {
-                let code = format!("warm.{origin}");
                 let warmed = match client {
                     Ok(client) => connect(client, &origin).await,
                     Err(why) => Err((None, why)),
                 };
-                match warmed {
-                    Ok(()) => app.notices.clear(&code),
-                    // 代理用不了只说一次，由下面点名。
-                    Err((Some(proxy), why)) => return Some((proxy, why, users)),
-                    Err(_) if users.is_empty() => {}
-                    Err((None, why)) => app.notices.raise(
-                        "info",
-                        &code,
-                        format!("暂时连不上 {origin}（{why}）。有请求时会再试。"),
-                        format!("{origin} is not reachable right now ({why}). Requests will still try it."),
-                    ),
-                }
-                None
+                // 还没检测出接口的渠道没有记在 `users` 里，不重复说。
+                warmed.err().map(|(proxy, why)| (proxy, why, users))
             });
         }
         let app = self.clone();
@@ -340,7 +326,8 @@ impl App {
                 // 出错退出的由 `report_panic` 报出来。
                 let Ok(Some((proxy, why, users))) = done else { continue };
                 for (id, name) in users {
-                    let (cause, why) = (Fault::Proxy(proxy.clone()), format!("无法连接上游：{why}"));
+                    let cause = proxy.clone().map_or(Fault::Unreachable, Fault::Proxy);
+                    let why = format!("无法连接上游：{why}");
                     troubles.insert(id, Trouble { name, level: "info", cause, why, usable: true, again: true });
                 }
             }
@@ -359,9 +346,9 @@ async fn connect(client: HttpClient, origin: &str) -> Result<(), (Option<String>
     let exchange = async {
         let response = client.request(request).await.map_err(|e| match dead_proxy(&e) {
             Some(proxy) => (Some(proxy), explain(&e)),
-            None => (None, chain(&e)),
+            None => (None, format!("{}（{}）", explain(&e), chain(&e))),
         })?;
-        response.into_body().collect().await.map(|_| ()).map_err(|e| (None, chain(&e)))
+        response.into_body().collect().await.map(|_| ()).map_err(|e| (None, format!("{}（{}）", explain(&e), chain(&e))))
     };
     tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| (None, "10 秒超时".to_string()))?
 }

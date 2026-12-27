@@ -163,6 +163,7 @@ impl ConfigFile {
 
 fn found(c: &V1Channel) -> Found {
     let hidden = c.discovery.hidden_tokens.map(|tokens| HiddenCheck {
+        request: 0,
         account: c.id,
         model: String::new(),
         tokens: Some(tokens),

@@ -1024,6 +1024,9 @@ pub struct HiddenCheck {
     /// 每次测成的时间和结果，新的在后。
     #[serde(default)]
     pub past: Vec<(i64, Option<u32>)>,
+    /// 最近一次测成用的请求编号，查这次花了多少。0 是没记。
+    #[serde(default)]
+    pub request: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]

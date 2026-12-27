@@ -48,14 +48,21 @@ function follow() {
   });
   const known = Object.hasOwn(PAGES, page);
   const next = known ? page : route.page;
-  if (next !== route.page) document.getElementById('main').scrollTop = 0;
+  const main = document.getElementById('main');
+  if (next !== route.page) main.scrollTop = 0;
+  // 窄屏上列表和详情轮流占整页：进详情回到顶上，返回时回到列表原来的位置。
+  const turn = next === 'channels' && route.page === 'channels' && matchMedia('(max-width:800px)').matches;
+  if (turn && !route.args.length) listAt = main.scrollTop;
+  const opening = turn && args[0];
   route = { page: next, args: known ? args.filter(Boolean) : [] };
   localStorage.setItem('page', next);
   if (route.page === 'requests' && route.args[0]) openRequest(route.args[0]);
   else for (const dialog of [...dialogs]) closeDialog(dialog);
   draw();
+  if (turn) main.scrollTop = opening ? 0 : listAt;
 }
 
+let listAt = 0;
 const dismissed = new Set();
 function notices() {
   if (locked) return [];
@@ -66,7 +73,9 @@ function notices() {
     } }, '✕')));
   const lost = !online && h('div.note', { key: 'offline', role: 'status' }, h('div', t('和 elainahub 的连接断了，正在重连。下面的数字可能是旧的。')));
   const troubles = !dialogs.length && leftovers;
-  return [lost, banners, troubles];
+  // 横幅多了只露前 3 条，其余收起来。
+  const more = banners.length > 3 && h('details', { key: 'more-notices' }, h('summary', t('还有 {0} 个', banners.length - 3)), h('div.tight', banners.slice(3)));
+  return [lost, banners.slice(0, 3), more, troubles];
 }
 
 async function unlock() {

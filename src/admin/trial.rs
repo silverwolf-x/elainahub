@@ -83,7 +83,7 @@ fn answer(protocol: Protocol, body: &Value) -> String {
 }
 
 /// 这一次请求花了多少。记录由写线程落盘，最多等 1 秒；花费插件没开、没有单价或还没写完时是空。
-async fn cost(app: &App, id: u64) -> Result<Option<f64>, Failure> {
+pub(super) async fn cost(app: &App, id: u64) -> Result<Option<f64>, Failure> {
     let plugins = app.snapshot().plugins.clone();
     for _ in 0..40 {
         let costs = app.store.read(|db| cost::of(db, &plugins, &[id]))?;
@@ -124,6 +124,9 @@ pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
         Ok(reply) => (Value::Null, Some(reply.describe(""))),
         Err(failure) => (Value::Null, Some(failure.message.clone())),
     };
+    if let (Ok(reply), Some(used), Some(account)) = (&asked.sent, endpoint(channel, model), app.pool.get(account)) {
+        app.pool.tested(&account, used.prefix.trim_end_matches('/'), model, reply);
+    }
     // 什么都没发时没有记录，界面就不给链接，也没有花费可查。
     let sent = Some(asked.id).filter(|id| *id > 0);
     let cost_usd = match sent {
