@@ -18,7 +18,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::App;
 use crate::accounts::Account;
-use crate::plugins::Conversion;
+use crate::plugins::{Conversion, Converter, Ended};
 use crate::redact::{self, Known};
 use crate::route::Pick;
 use crate::rules::{self, Lost, Seen, classify};
@@ -58,6 +58,8 @@ pub(crate) struct Log {
     pub(crate) upload: Option<Arc<Upload>>,
     pub(crate) start: Instant,
     live: Option<Live>,
+    /// 已经有字节交给客户端。
+    committed: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -67,7 +69,7 @@ const MAX_GUESSES: u8 = 3;
 
 impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
-        Log { app, record: Some(Box::new(record)), upload: None, start, live: None, guesses: 0 }
+        Log { app, record: Some(Box::new(record)), upload: None, start, live: None, committed: false, guesses: 0 }
     }
 
     pub(crate) fn record(&mut self) -> &mut RequestRecord {
@@ -97,7 +99,7 @@ impl Log {
     pub(crate) fn keep_request(&mut self) {
         if let Some(upload) = &self.upload
             && let Some(record) = &mut self.record
-            && record.plugins.needs_body()
+            && record.plugins.keeps_body()
         {
             record.body = upload.kept();
         }
@@ -118,15 +120,14 @@ impl Log {
         this.partial = partial;
     }
 
-    /// 上游的响应头，或者流内事件带来的头。
-    pub(crate) fn upstream_headers(&mut self, headers: &HeaderMap, in_stream: bool) {
-        let Some(live) = &self.live else { return };
+    /// 上游的响应头，或者流内事件带来的头。出错表示请求必须失败（R01），前提是还没有提交。
+    pub(crate) fn upstream_headers(&mut self, headers: &HeaderMap, in_stream: bool) -> Result<(), String> {
+        let Some(live) = &self.live else { return Ok(()) };
         if in_stream || !(200..300).contains(&self.record.as_ref().map_or(0, |r| last_status(r))) {
             self.app.pool.observe(&live.pick.account, headers);
         }
-        self.with_attempt(|record, attempt| {
-            record.plugins.head(attempt, last_status(record), headers, in_stream);
-        });
+        self.with_attempt(|record, attempt| record.plugins.head(attempt, last_status(record), headers, in_stream))
+            .unwrap_or(Ok(()))
     }
 
     fn with_attempt<T>(&self, call: impl FnOnce(&RequestRecord, &AttemptState<'_>) -> T) -> Option<T> {
@@ -169,13 +170,16 @@ impl Log {
     }
 
     /// 当前这次尝试结束，每次尝试只有第一次调用有效。返回插件是否要求不算数，以及归还的候选。
-    pub(crate) fn end(&mut self, outcome: u8, rule: u8) -> Option<(bool, Pick)> {
+    /// 内层出错表示请求必须失败（R01），前提是还没有提交。
+    pub(crate) fn end(&mut self, outcome: u8, rule: u8) -> Option<(Result<bool, String>, Pick)> {
         let live = self.live.take()?;
+        let committed = self.committed;
         let this = self.this();
         this.rule = rule;
         this.duration_ms = millis(live.sent);
-        let again = self.with_attempt(|record, attempt| record.plugins.end(attempt, outcome, rule));
-        Some((again.unwrap_or(false), live.pick))
+        let ended = Ended { outcome, rule, status: this.status, committed, duration_ms: this.duration_ms };
+        let again = self.with_attempt(|record, attempt| record.plugins.end(attempt, &ended));
+        Some((again.unwrap_or(Ok(false)), live.pick))
     }
 
     /// 给客户端看的文字里不能有任何凭据。
@@ -244,29 +248,31 @@ pub(crate) struct Convert {
     conversion: Conversion,
     /// 出过错的转换不能再用。
     broken: bool,
+    /// 有它就能在转换出错之后改发原文：两边协议相同，插件又允许跳过。
+    fallback: Option<Converter>,
 }
 
 impl Convert {
-    pub(crate) fn new(conversion: Conversion) -> Convert {
-        Convert { frames: Frames::new(MAX_FRAME), conversion, broken: false }
+    pub(crate) fn new(conversion: Conversion, fallback: Option<Converter>) -> Convert {
+        Convert { frames: Frames::new(MAX_FRAME), conversion, broken: false, fallback }
     }
 
     fn event(&mut self, kind: u8, data: &[u8], out: &mut VecDeque<Bytes>) -> Result<(), String> {
         let mut pieces = Vec::new();
-        let done = self.conversion.event(kind, "", data, &mut pieces);
+        let done = translate(&mut self.conversion, &mut self.broken, &self.fallback, (kind, "", data), &mut pieces);
         out.extend(pieces);
-        done.inspect_err(|_| self.broken = true)
+        done
     }
 
     fn feed(&mut self, chunk: &Bytes, out: &mut VecDeque<Bytes>) -> Result<(), String> {
         let mut pieces = Vec::new();
         let mut done = Ok(());
-        let conversion = &mut self.conversion;
-        self.frames.feed(chunk, |e| {
+        let Convert { frames, conversion, broken, fallback } = self;
+        frames.feed(chunk, |e| {
             if done.is_ok() {
                 done = if e.cut.is_empty() {
                     let name = std::str::from_utf8(e.name).unwrap_or_default();
-                    conversion.event(event::SSE, name, e.data, &mut pieces)
+                    translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces)
                 } else {
                     Err(format!("上游的一个事件超过 {} MiB", MAX_FRAME >> 20))
                 };
@@ -275,6 +281,38 @@ impl Convert {
         out.extend(pieces);
         done.inspect_err(|_| self.broken = true)
     }
+}
+
+/// 转换一个事件。出错之后能改发原文就改发原文。
+fn translate(
+    conversion: &mut Conversion,
+    broken: &mut bool,
+    fallback: &Option<Converter>,
+    (kind, name, data): (u8, &str, &[u8]),
+    out: &mut Vec<Bytes>,
+) -> Result<(), String> {
+    if !*broken {
+        let Err(why) = conversion.event(kind, name, data, out) else { return Ok(()) };
+        *broken = true;
+        let Some(plugin) = fallback.as_ref().filter(|_| kind != event::CUT) else { return Err(why) };
+        plugin.complain(&why);
+    } else if fallback.is_none() || kind == event::CUT {
+        return Err("转换已经中断".into());
+    }
+    match kind {
+        event::SSE => {
+            if !name.is_empty() {
+                out.push(format!("event: {name}\n").into());
+            }
+            for line in data.split(|b| *b == b'\n') {
+                out.push([b"data: ", line, b"\n"].concat().into());
+            }
+            out.push(Bytes::from_static(b"\n"));
+        }
+        event::BODY => out.push(Bytes::copy_from_slice(data)),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// 上游的一个响应，可能还没收完。
@@ -368,8 +406,9 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
-    pub(crate) fn new(log: Log, answer: Answer) -> Relay {
+    pub(crate) fn new(mut log: Log, answer: Answer) -> Relay {
         let now = Instant::now();
+        log.committed = true;
         let mut relay = Relay {
             log,
             answer,
@@ -438,8 +477,9 @@ impl Relay {
     fn watch(&mut self) {
         let Some(tap) = &mut self.answer.tap else { return };
         let over = tap.ended() || tap.failed().is_some();
+        // 已经提交，插件报错也挽回不了这个请求。错误记在插件自己的账上。
         if let Some(headers) = tap.take_headers() {
-            self.log.upstream_headers(&headers, true);
+            let _ = self.log.upstream_headers(&headers, true);
         }
         if over && self.linger.is_none() {
             self.linger = Some(Instant::now() + LINGER);

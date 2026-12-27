@@ -297,10 +297,14 @@ enum Step {
 /// 这一次发不出去。
 enum Unsendable {
     Convert(String),
+    /// 插件出错又不能跳过。
+    Refused(String),
     Unread(Unread),
 }
 
 enum Held {
+    /// 插件出错又不能跳过，请求必须失败（R01）。
+    Refused(String),
     /// 出现了内容，后面边收边发。
     Commit,
     /// 收完了整个回复。
@@ -500,8 +504,7 @@ impl Flow<'_> {
         self.log.begin(pick, entry, started_ms);
         if let Err(message) = allowed {
             // 跳过这种插件会串号，所以整个请求失败（R01）。
-            self.log.end(outcome::ERROR, 1);
-            return Step::Reject(StatusCode::INTERNAL_SERVER_ERROR, message);
+            return self.refuse(message);
         }
 
         let (mut path, body, pipe) = match self.outgoing_body(target, &model_sent).await {
@@ -509,6 +512,7 @@ impl Flow<'_> {
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
             }
+            Err(Unsendable::Refused(message)) => return self.refuse(message),
             Err(Unsendable::Unread(unread)) => return self.unread(unread),
         };
         if target == self.protocol && !self.query.is_empty() {
@@ -523,9 +527,8 @@ impl Flow<'_> {
                 Ok(auth) => auth.apply(target, &mut headers),
                 Err(e) => {
                     // 号池自己记着这个账号为什么取不到凭据，这里只换人。
-                    self.log.end(outcome::ERROR, 31);
                     self.lost = Some((StatusCode::BAD_GATEWAY, e.to_string()));
-                    return Step::Next;
+                    return self.end(outcome::ERROR, 31).err().unwrap_or(Step::Next);
                 }
             }
         }
@@ -562,6 +565,22 @@ impl Flow<'_> {
         };
         engine.reused(response.extensions());
         self.receive(response, pipe).await
+    }
+
+    /// 这次尝试到此为止。插件出错又不能跳过时，整个请求失败。
+    fn end(&mut self, outcome: u8, rule: u8) -> Result<(bool, Pick), Step> {
+        match self.log.end(outcome, rule) {
+            Some((Ok(again), pick)) => Ok((again, pick)),
+            Some((Err(message), _)) => Err(self.refuse(message)),
+            None => Err(Step::Gone),
+        }
+    }
+
+    /// 插件出错又不能跳过（R01）。
+    fn refuse(&mut self, message: String) -> Step {
+        self.log.end(outcome::ERROR, 1);
+        self.log.this().rule = 1;
+        Step::Reject(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 
     fn unread(&mut self, unread: Unread) -> Step {
@@ -629,7 +648,9 @@ impl Flow<'_> {
         let this = self.log.this();
         this.status = status;
         this.res_headers.clone_from(&head.headers);
-        self.log.upstream_headers(&head.headers, false);
+        if let Err(message) = self.log.upstream_headers(&head.headers, false) {
+            return self.refuse(message);
+        }
         for name in HOP_BY_HOP {
             head.headers.remove(name);
         }
@@ -658,6 +679,7 @@ impl Flow<'_> {
         let held = self.hold(&mut answer).await;
         self.clock.resume();
         match held {
+            Held::Refused(message) => self.refuse(message),
             Held::Commit => {
                 self.log.succeed(&answer.head.headers);
                 self.log.this().partial = answer.tap.is_none();
@@ -669,8 +691,7 @@ impl Flow<'_> {
                     return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
                 }
                 self.log.this().losses = answer.take_losses();
-                self.log.end(outcome::OK, 0);
-                Step::Deliver(answer, outcome::OK)
+                self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
             }
             Held::Unreadable => {
                 let message = "上游回了成功，但正文读不懂".to_owned();
@@ -684,7 +705,10 @@ impl Flow<'_> {
                     self.log.keep(tap.into_events());
                 }
                 answer.source = None;
-                let Some((refused, _)) = self.log.end(outcome::EMPTY, 0) else { return Step::Gone };
+                let refused = match self.end(outcome::EMPTY, 0) {
+                    Ok((refused, _)) => refused,
+                    Err(step) => return step,
+                };
                 if let Err(message) = ended {
                     self.lost = Some((StatusCode::BAD_GATEWAY, message));
                     return Step::Stop;
@@ -800,8 +824,10 @@ impl Flow<'_> {
                 return Held::Lost(Lost::Undecodable, message);
             }
             let Some(tap) = &mut answer.tap else { continue };
-            if let Some(headers) = tap.take_headers() {
-                self.log.upstream_headers(&headers, true);
+            if let Some(headers) = tap.take_headers()
+                && let Err(message) = self.log.upstream_headers(&headers, true)
+            {
+                return Held::Refused(message);
             }
             match tap.gate() {
                 Gate::Hold => {}
@@ -858,7 +884,10 @@ impl Flow<'_> {
             self.engine.logins.cool(login, &self.log.this().model_sent, &decision);
         }
         self.log.punish(&decision);
-        let Some((_, pick)) = self.log.end(outcome::ERROR, decision.rule) else { return Step::Gone };
+        let pick = match self.end(outcome::ERROR, decision.rule) {
+            Ok((_, pick)) => pick,
+            Err(step) => return step,
+        };
         if decision.next == Next::StripOnce {
             match self.strip().await {
                 Ok(true) => {}
@@ -943,6 +972,13 @@ impl Flow<'_> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
         let converter = plugins.converter(self.protocol, target);
+        let renamed = self.found.clone().filter(|(name, _)| name != model);
+        let mut path = self.log.record().req.path.clone();
+        if self.protocol == Protocol::Gemini
+            && let Some((_, range)) = &renamed
+        {
+            path.replace_range(range.clone(), model);
+        }
         if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
             return Err(Unsendable::Convert("没有插件能把这个请求转成渠道的协议".into()));
         }
@@ -954,28 +990,34 @@ impl Flow<'_> {
                 None => self.whole().await.map_err(Unsendable::Unread)?,
             };
             // 同协议只有带着我们自己的签名标记时才需要清洗。
-            if target != self.protocol || memmem::find(&whole, b"elaina:").is_some() {
+            let same = target == self.protocol;
+            if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: "{}", model, body: &whole };
-                let (body, conversion) = converter.open(&opening).map_err(Unsendable::Convert)?;
-                let path = if target == self.protocol { req.path.clone() } else { native_path(target, model, stream) };
-                return Ok((path, body.into(), Pipe::Convert(Box::new(Convert::new(conversion)))));
+                match converter.open(&opening) {
+                    Ok((body, conversion)) => {
+                        let path = if same { path } else { native_path(target, model, stream) };
+                        let fallback = (same && !converter.must_not_skip()).then_some(converter);
+                        return Ok((path, body.into(), Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
+                    }
+                    Err(why) if !same => return Err(Unsendable::Convert(why)),
+                    Err(why) if converter.must_not_skip() => {
+                        return Err(Unsendable::Refused(format!("插件出错，请求不能继续（R01）：{why}")));
+                    }
+                    // 协议相同，不清洗也能发。
+                    Err(why) => converter.complain(&why),
+                }
             }
         }
-        let mut path = self.log.record().req.path.clone();
-        let renamed = self.found.as_ref().filter(|(name, _)| name != model);
         if self.protocol == Protocol::Gemini {
-            if let Some((_, range)) = renamed {
-                path.replace_range(range.clone(), model);
-            }
             return Ok((path, self.upload.attempt(None), Pipe::Direct));
         }
-        let name = renamed.map(|_| escaped(model));
+        let name = renamed.as_ref().map(|_| escaped(model));
         let body = match &self.stripped {
             Some((body, range)) => SendBody::new(vec![body.clone()], body.len() as u64, range.as_ref().zip(name)),
-            None => self.upload.attempt(renamed.map(|(_, range)| range).zip(name)),
+            None => self.upload.attempt(renamed.as_ref().map(|(_, range)| range).zip(name)),
         };
         Ok((path, body, Pipe::Direct))
     }

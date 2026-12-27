@@ -690,6 +690,16 @@ pub struct Opening<'a> {
 }
 
 impl Converter {
+    /// 出错时要不要让请求失败，而不是跳过。
+    pub fn must_not_skip(&self) -> bool {
+        self.0.must_not_skip()
+    }
+
+    /// 出了错但请求照走，记在插件上给用户看。
+    pub fn complain(&self, why: &str) {
+        self.0.complain(why);
+    }
+
     /// 返回发给上游的正文和这次转换的状态。出错表示这个请求转不了（R14）。
     pub fn open(&self, opening: &Opening<'_>) -> Result<(Bytes, Conversion), String> {
         let plugin = &self.0;
