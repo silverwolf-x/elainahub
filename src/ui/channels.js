@@ -40,15 +40,15 @@ function channelsPage([id]) {
 }
 
 function channelItem(channel, tied, under, chosen, grip) {
-  const waiting = channel.accounts.filter(account => condition(account)[0] === 'bad');
+  // 红色的状态之外，经常失败和余额用完也要在列表里写出来。
+  const waiting = channel.accounts.map(condition).filter(([dot, text]) => dot === 'bad' || text === t('经常失败') || text === t('余额用完'));
   const windows = channel.accounts.length === 1 && channel.accounts[0].enabled ? channel.accounts[0].windows : [];
   return h('div.item', { key: channel.id, 'data-drag': 'true', class: [chosen && 'on', !channel.enabled && 'off'].filter(Boolean).join(' ') },
-    (tied || under) && h('span.sr', t('并列')),
     grip,
     h('a.name.cut', { href: to('channels', channel.id), 'aria-current': chosen && 'true', title: channel.name }, channel.name),
     setter(channel.enabled, t('启用 {0}', channel.name), at('upstream', channel.id, 'enabled')),
-    h('div.under', vendor(channel), channel.accounts.length === 1 && health(channel.accounts[0].recent),
-      waiting.length > 0 && badge(waiting.length === channel.accounts.length ? condition(waiting[0])[1] : t('{0} 个账号有问题', waiting.length), 'bad'),
+    h('div.under', (tied || under) && h('span.sub', t('并列')), vendor(channel), channel.accounts.length === 1 && health(channel.accounts[0].recent),
+      waiting.length > 0 && badge(waiting.length === channel.accounts.length ? waiting[0][1] : t('{0} 个账号有问题', waiting.length), waiting.some(([dot]) => dot === 'bad') ? 'bad' : ''),
       !channel.accounts.length && badge(t('没有账号')),
       // 只有一个账号时总是写余额；多个账号只写不够用和查不到的。
       channel.accounts.filter(account => account.balance && (channel.accounts.length === 1 || balanceClass(account.balance)))
@@ -83,10 +83,11 @@ function triedLine(key) {
   if (!done) return trouble(key);
   if (done.note) return h('div.try.ok', h('span.wrap', done.note));
   const failed = done.error || done.status >= 400 || !done.status;
+  const facts = [done.model_reported, done.ttft_ms != null && t('首字 {0}', millis(done.ttft_ms)), done.cost_usd != null && money(done.cost_usd)].filter(Boolean).join(' · ');
   return [trouble(key), h('div.try', { class: failed ? 'bad' : 'ok', role: 'status' },
     h('span.wrap', failed ? done.error || t('上游返回 {0}', done.status) : done.text || t('通了')),
-    h('span.sub.wrap', [done.model_reported, done.ttft_ms != null && t('首字 {0}', millis(done.ttft_ms)), done.cost_usd != null && money(done.cost_usd)].filter(Boolean).join(' · '),
-      done.request_id != null && [' · ', h('a', { href: to('requests', done.request_id) }, t('看这次请求'))]))];
+    h('span.sub.wrap', facts,
+      done.request_id != null && [facts && ' · ', h('a', { href: to('requests', done.request_id) }, t('看这次请求'))]))];
 }
 
 // 检测到哪一步了，没成功就写原因。测完了什么都不写。

@@ -97,8 +97,11 @@ function draw() {
     clearTimeout(timer);
     cancelAnimationFrame(tick);
     drawing = false;
+    // 重画时挪动带焦点的节点，浏览器会把焦点丢到页面上。在这里还回去，所有列表都管到。
+    const held = document.activeElement;
     try {
       paint();
+      if (held?.isConnected && document.activeElement === document.body) held.focus({ preventScroll: true });
     } catch (error) {
       // 画整页时出错要写在页面上，不然页面停在旧内容，看起来像一直在读取。
       fault('paint', error);

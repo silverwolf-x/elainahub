@@ -463,6 +463,7 @@ const EN = {
   '已经发出，但没有结果': 'Sent, but no result came back',
   '额度窗口用完了': 'Quota window used up',
   '余额不足': 'Out of balance',
+  '余额用完': 'No balance left',
   '被限流（429）': 'Rate limited (429)',
   '要求付费（402）': 'Payment required (402)',
   '密钥无效（401）': 'Invalid key (401)',

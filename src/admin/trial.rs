@@ -1,15 +1,16 @@
 //! 手动测试：往一个渠道发一句真的话，看它答什么、用了多少。会计费，和别的请求一样记下来。
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Failure, Outcome};
-use crate::App;
 use crate::config::Channel;
 use crate::discover::{self, Asked};
 use crate::ledger::Payer;
 use crate::types::{AccountKind, Availability, Endpoint, Origin, Protocol};
+use crate::{App, cost};
 
 /// 会思考的模型要先想完才开口，太小就没有文字。
 const MOST: u32 = 256;
@@ -81,6 +82,19 @@ fn answer(protocol: Protocol, body: &Value) -> String {
     parts.iter().filter(|part| part["thought"] != true).filter_map(|part| part["text"].as_str()).collect()
 }
 
+/// 这一次请求花了多少。记录由写线程落盘，最多等 1 秒；花费插件没开、没有单价或还没写完时是空。
+async fn cost(app: &App, id: u64) -> Result<Option<f64>, Failure> {
+    let plugins = app.snapshot().plugins.clone();
+    for _ in 0..40 {
+        let costs = app.store.read(|db| cost::of(db, &plugins, &[id]))?;
+        if let Some(found) = costs.get(&id) {
+            return Ok(found.usd);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(None)
+}
+
 /// 上游答错了也回 200：状态码和原因都在正文里，请求已经记下。
 pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
     let config = app.config();
@@ -110,7 +124,9 @@ pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
         Ok(reply) => (Value::Null, Some(reply.describe(""))),
         Err(failure) => (Value::Null, Some(failure.message.clone())),
     };
+    let cost_usd = cost(app, asked.id).await?;
     Ok(json!({
+        "cost_usd": cost_usd,
         "request_id": asked.id,
         "status": asked.status,
         "ttft_ms": asked.ttft_ms,

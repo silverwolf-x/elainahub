@@ -107,6 +107,8 @@ function condition(account) {
   // 渠道还没测出接口，或检测说这把密钥不对时，密钥账号不能写「可用」。
   const channel = account.kind === 'api_key' && status.state === 'ready' && state.channels.find(channel => channel.accounts.some(one => one.id === account.id));
   if (channel?.check?.cause === 'key' && channel.check.account === account.id) return ['bad', t('密钥无效')];
+  // 和托盘面板同一条规则（balance.low）。只提醒，不停用：余额读数可能是旧的。最近都失败更要紧，先说它。
+  if (status.state === 'ready' && account.balance?.low && recently(account.recent)?.[0] !== 'bad') return ['warn', account.balance.left <= 0 ? t('余额用完') : t('余额不足')];
   if (channel?.check && !channel.discovery.endpoints.length && !account.recent?.length) return ['', t('还没测过')];
   switch (status.state) {
     case 'ready': return recently(account.recent) || (account.limited?.length ? ['warn', t('部分受限')] : ['ok', t('可用')]);
