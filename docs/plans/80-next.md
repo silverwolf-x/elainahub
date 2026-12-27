@@ -6,8 +6,9 @@
 
 ## 用户的决定
 
-- 桌面客户端用 NSH。浏览器打开网关地址，看到登录页，登录后是同一套功能的网页。
-- 点托盘图标弹出快览：今天的花费、请求数、各账号额度、最近的请求。用户的原话是“在后面这个夹里面展示类似这样的图”，没有收到图，按托盘理解。
+- 托盘面板用 NSH，照 AxonHub 桌面端的样子做，但只要最精炼的部分。
+- 管理页只有网页一套，在浏览器里打开，手机和别的电脑也是它。不用 NSH 再写一遍，每个功能只做一次。WebView2 窗口删掉。
+- 在本机测试时把所有按钮都按一遍，记下繁杂的地方，然后删减。
 - 只按官方美元价计价，不要倍率。
 - 去掉没有意义的确认框。能撤销的直接做，再给“撤销”；只有删数据和作废密钥才问。
 - 不要接入指南。不要 GPT-5.5 的降智检测（`ft-lattice`）。
@@ -44,11 +45,63 @@
 - 配置 `[update]`：`channel`（`release` 或 `prerelease`）、`auto`（默认开，启动后和每 24 小时查一次）。
 - `GET /api/update` 返回 `{current, latest, newer, prerelease, notes, url, published_ms, checked_ms, asset: {name, size, digest}, installed, error}`。
 - `POST /api/update/check` 立即查。`POST /api/update/install` 只给安装版用：下载安装包，核对 GitHub 给的 SHA-256，对上了才运行。便携版给下载地址。
+- 实现在 `src/update.rs`。`GET /api/update` 另带 `channel`、`auto`，`asset` 另带 `url`（便携版的下载地址）；两个开关用 `PATCH /api/config` 改 `update.channel`、`update.auto`。
+- 默认值：启动 30 秒后首查；查列表超时 30 秒、下载超时 600 秒；安装包上限 200 MB；最多跳转 5 次；只看最近 30 个发布。安装包存在数据目录的 `update/` 里，运行的是带界面的安装程序，由它关掉正在跑的网关。
 
 ### E 压测和清理
 
 - `bench` 不再链接网关，改为启动编译好的 `elainahub.exe --headless` 来测。现在是 269 秒，其中 238 秒在编译，要降到 27 秒以内。`bench.rs` 只用标准库，用 rustc 直接编；内存分配次数和最小中转对照不再测。CI 用 `--quick`（次数十分之一），完整次数手动跑。
 - 删掉 `ft-lattice` 和发布附件里的 `bench.exe`。
+
+### G Codex 防降智
+
+参照 cpr-jzjc（MIT，跑在 codex-proxy-rs 上）的整套流程，做成一个默认编译进来的插件 `codex-guard`，取代 `probe` 和 `ft-fingerprint`。
+
+- **流程**：被动信号命中 → 主动复测 → 确认后选路避开这个账号 → 定时再测 → 恢复正常后自动放回。避开不等于停用：没有别的账号可用时照样用它。
+- **被动信号**：上游回报的模型不同、`top_p`、安全缓冲头。研究里有正常账号也命中的例子，所以信号只触发复测，从不直接下结论。
+- **主动检测**：数字指纹（lm-detector，MIT）、10 毫秒音频、`top_p`。可以单独选，也可以设先后和复检方法。
+- **花额度的地方要说清**：每次检测发几个请求、花了多少，都写进请求记录。同一账号有冷却时间，每天有上限。
+- 不用客户端自带的登录做后台检测。不注入会话状态，不换 IP，不伪装客户端。
+- 状态 `GET /api/guard`：每个账号 `{account_id, state: unknown | clear | suspect | degraded, avoided, signals, checked_ms, next_ms, last: {method, model_seen, score, requests}}`。`POST /api/guard/{account_id}/check`，正文 `{methods?}`，马上测。`POST /api/guard/{account_id}/release` 手动放回。
+
+### H Claude 和 Codex 的官方登录
+
+两家都给两种方式，并排放，不分主次：**账号登录（OAuth）** 和 **官方 API key**。
+
+- Claude 还收 `claude setup-token` 生成的长期令牌，按 OAuth 令牌的方式发送。
+- 粘贴时按前缀认出是哪一种。认错家、少粘一截，当场说明。
+- 同一个官方渠道里两种账号可以混用，按优先级接力，例如订阅额度用完再走 API key。
+- 接口：`GET /api/state` 的 `presets` 每项加 `logins: ["oauth", "api_key", "setup_token", "client"]`。`POST /api/upstreams` 收 `{preset, login}`，一次建好渠道和账号。
+
+### I 余额
+
+- 移出 `discover.rs`，单独成 `src/balance.rs`。每种接口一行登记：怎么认、取哪个地址、怎么读。
+- 至少支持：new-api 和 one-api 系、sub2api、DeepSeek、Moonshot、OpenRouter、SiliconFlow。官方 OpenAI 和 Anthropic 的 API key 查不到余额，就直说。
+- 添加后立即查，之后按用量定时查，也能手动刷新。记住上次成功的接口，不每次把所有地址试一遍。
+- 失败要写明原因：不支持、密钥没权限、网络不通、格式变了。查不到绝不显示成 0。
+- 账号视图加 `balance: {left, used, total, currency, unlimited, source, checked_ms, error}`。`POST /api/accounts/{id}/balance` 立即查。`bill-check` 改用同一份读数。
+
+### J 真实的请求头和响应头
+
+- 请求列表每行有一个“头”按钮，点开侧栏只看头：发给上游的请求头、上游回的响应头放在最前，客户端那两个方向在下面。多次尝试可以切换，能搜索，能整份复制。
+- 存实际值，包括 `host`、`content-length` 这些发送时才加的。现在不认识的请求头默认只存长度，改为存原值。
+- 密钥、令牌、Cookie 仍然只露末尾，复制出来也一样。
+- `GET /api/requests/{id}/headers` 返回 `{attempts: [{seq, channel, account, status, sent, received, stream}], client: {received, sent}}`，每个头是 `{name, value, masked}`。
+
+### K 托盘面板
+
+参照 `tmp/ref/axonhub/designs/axonhub-desktop-panel` 和 `cmd/axonhub-desktop/panel_*.go`（Apache-2.0）。左键点托盘图标，在图标旁弹出；点别处或按 Esc 就收起。一屏看完，没有标签页。从上到下：
+
+1. 名字和运行状态。出错时这里直接写原因。
+2. 今天的四个数：花费、请求、词元（下面小字写缓存命中率）、失败。
+3. 最近一次请求的走向：客户端 → 网关 → 渠道，下面是模型、花费、用时。正在进行时线条有流动动画，用系统合成，空闲时不重画。
+4. 要留意的账号，最多三个：额度快用完、余额不足、降智、要重新登录。没有就不显示这一块。
+5. 最近五个请求：客户端 → 渠道、模型、花费、用时。点一下在管理页打开它。
+6. 底部：打开管理页、退出。
+
+不搬的：密钥、渠道、模型三个标签，手动刷新，“每 5 秒”。打开时由网关推送更新，收起后不取数据、不占 CPU。右键菜单只留：打开管理页、开机启动、退出。
+
+“打开管理页”用默认浏览器打开带一次性口令的地址，口令用过就作废，换成浏览器里的会话。
 
 ### F 界面
 
