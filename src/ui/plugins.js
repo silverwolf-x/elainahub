@@ -44,8 +44,9 @@ function pluginDetail(id) {
   const hours = spanOf[key] || 168;
   const pages = (manifest.view || []).map((view, index) => ({ plugin, view, index })).filter(({ view }) => view.slot === 'page');
   const actions = (manifest.action || []).filter(one => !one.slot || one.slot === 'page');
+  const { settings } = state.plugins.find(one => one.id === id) || plugin;
   const specs = (manifest.setting || []).map(one => ({
-    path: at('feature', plugin.id, one.key), type: one.type, label: said(one.label) || one.key, value: plugin.settings?.[one.key], default: one.default, min: one.min, max: one.max, choices: (one.choices || []).map(choice => [choice, choice]),
+    path: at('feature', plugin.id, one.key), type: one.type, label: said(one.label) || one.key, value: settings?.[one.key], default: one.default, min: one.min, max: one.max, choices: (one.choices || []).map(choice => [choice, choice]),
   }));
   return h('div.stack', { key: 'plugin-' + id },
     h('div.bar', back, h('h1.wrap', name), toggle(plugin.enabled, t('启用 {0}', name), key, on => switchPlugin(plugin, on))),
