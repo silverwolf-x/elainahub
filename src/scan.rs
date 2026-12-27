@@ -212,22 +212,20 @@ impl Scan {
             let c = b[i];
             match self.at {
                 At::End => break,
-                At::Nested => {
-                    match c {
-                        b'"' => self.at = At::Text,
-                        b'{' | b'[' => self.nested += 1,
-                        b'}' | b']' => {
-                            self.nested -= 1;
-                            if self.nested == 0 {
-                                self.at = At::After;
-                            }
-                        }
-                        _ => {
-                            i += b[i..].iter().position(|c| STOPS[usize::from(*c)]).unwrap_or(b.len() - i);
-                            continue;
+                At::Nested => match c {
+                    b'"' => self.at = At::Text,
+                    b'{' | b'[' => self.nested += 1,
+                    b'}' | b']' => {
+                        self.nested -= 1;
+                        if self.nested == 0 {
+                            self.at = At::After;
                         }
                     }
-                }
+                    _ => {
+                        i += b[i..].iter().position(|c| STOPS[usize::from(*c)]).unwrap_or(b.len() - i);
+                        continue;
+                    }
+                },
                 At::KeyText | At::Text => {
                     let close = self.close_quote(b, i);
                     let end = close.unwrap_or(b.len());

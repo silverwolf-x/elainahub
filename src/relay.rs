@@ -95,11 +95,12 @@ impl Log {
 
     /// 提交前就失败时，把请求正文留给要它的插件。
     pub(crate) fn keep_request(&mut self) {
-        let body = match &self.upload {
-            Some(upload) if self.record().plugins.needs_body() => upload.kept(),
-            _ => return,
-        };
-        self.record().body = body;
+        if let Some(upload) = &self.upload
+            && let Some(record) = &mut self.record
+            && record.plugins.needs_body()
+        {
+            record.body = upload.kept();
+        }
     }
 
     /// 收到了上游的字节。流式请求在见到内容时会再记一次。

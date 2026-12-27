@@ -274,9 +274,7 @@ fn messages(kind: &[u8], data: &[u8], hold: bool) -> Look {
             let keep = if has(data, "\"fallback\"") { Keep::Yes } else { Keep::No };
             Look { content: !text || any_filled(data, &MESSAGES_TEXT), keep, ..QUIET }
         }
-        b"message_delta" => {
-            Look { finished: filled(data, b"\"stop_reason\"") == Some(true), keep: Keep::Yes, ..QUIET }
-        }
+        b"message_delta" => Look { finished: filled(data, b"\"stop_reason\"") == Some(true), keep: Keep::Yes, ..QUIET },
         b"message_stop" => Look { finished: true, ended: true, ..QUIET },
         b"error" => Look { failed: true, ..QUIET },
         _ => content_if(true),

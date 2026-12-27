@@ -58,10 +58,7 @@ impl Logins {
             let uri = base.parse::<Uri>().ok();
             uri.is_some_and(|u| u.scheme_str() == Some("http") && u.host() == Some("127.0.0.1") && u.path() == "/")
         });
-        Logins {
-            cooldowns: Mutex::default(),
-            official: official.map(|base| base.trim_end_matches('/').to_owned()),
-        }
+        Logins { cooldowns: Mutex::default(), official: official.map(|base| base.trim_end_matches('/').to_owned()) }
     }
 
     /// 上游地址写死，不看渠道配置。

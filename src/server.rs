@@ -13,9 +13,7 @@ use bytes::Bytes;
 use elaina_plugin::{agent, operation};
 use http_body_util::Full;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
-};
+use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN};
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -184,7 +182,8 @@ fn bearer(value: &HeaderValue) -> Option<&[u8]> {
 
 /// 从五个位置取密钥，任何一处对上都算。
 fn authorize<'a>(headers: &HeaderMap, query: Option<&str>, clients: &'a Clients) -> Option<&'a Arc<Client>> {
-    let named = ["x-elaina-key", "x-api-key", "x-goog-api-key"].map(|name| headers.get(name).map(HeaderValue::as_bytes));
+    let named =
+        ["x-elaina-key", "x-api-key", "x-goog-api-key"].map(|name| headers.get(name).map(HeaderValue::as_bytes));
     let in_header = named.into_iter().chain([headers.get(AUTHORIZATION).and_then(bearer)]).flatten();
     let in_query = query.into_iter().flat_map(|q| q.split('&')).filter_map(|p| p.strip_prefix("key="));
     in_header.chain(in_query.map(str::as_bytes)).find_map(|key| clients.find(key))

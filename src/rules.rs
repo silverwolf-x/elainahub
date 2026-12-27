@@ -337,7 +337,12 @@ impl<'a> Facts<'a> {
         self.seen.status == 400
             && (self.code(&["invalid_encrypted_content"])
                 || self.text.contains("encrypted")
-                    && self.says(&["could not be verified", "could not decrypt", "could not be decrypted", "not issued to"])
+                    && self.says(&[
+                        "could not be verified",
+                        "could not decrypt",
+                        "could not be decrypted",
+                        "not issued to",
+                    ])
                 || self.text.contains("items are not persisted when"))
     }
 }

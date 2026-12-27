@@ -11,9 +11,7 @@ use bytes::Bytes;
 use elaina_plugin::{operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
-};
+use hyper::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use hyper::http::Extensions;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::connect::HttpInfo;
@@ -154,7 +152,11 @@ pub(crate) async fn forward(
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
     log.record().credentials = credentials;
     if compressed {
-        return reject(log, StatusCode::UNSUPPORTED_MEDIA_TYPE, "请求体是压缩过的，网关读不了，请关掉客户端的请求压缩".into());
+        return reject(
+            log,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "请求体是压缩过的，网关读不了，请关掉客户端的请求压缩".into(),
+        );
     }
     let upload = match Upload::new(body, Scan::new(protocol == Protocol::Gemini)) {
         Ok(upload) => upload,
@@ -468,14 +470,8 @@ impl Flow<'_> {
         if target != self.protocol {
             translate_headers(&mut headers, target);
         }
-        let attempt = AttemptState {
-            req,
-            seq,
-            protocol: target,
-            channel: channel.id,
-            account: account.id,
-            model: &model_sent,
-        };
+        let attempt =
+            AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
         let allowed = plugins.outbound(&attempt, &mut headers);
         let entry = Try {
             seq,
@@ -710,7 +706,8 @@ impl Flow<'_> {
                 let op = self.log.record().req.operation;
                 let status = rules::normalize(&error);
                 let message = rules::message(&error).unwrap_or_else(|| "上游在流里报错".to_owned());
-                self.fail(Seen { status, headers: &headers, body: &error, op, ..self.seen() }, Some(answer), message).await
+                self.fail(Seen { status, headers: &headers, body: &error, op, ..self.seen() }, Some(answer), message)
+                    .await
             }
             Held::Lost(lost, message) => {
                 if let Some(tap) = answer.tap.take() {
@@ -942,11 +939,7 @@ impl Flow<'_> {
     }
 
     /// 发给上游的路径、正文，以及响应怎么变回来。
-    async fn outgoing_body(
-        &mut self,
-        target: Protocol,
-        model: &str,
-    ) -> Result<(String, SendBody, Pipe), Unsendable> {
+    async fn outgoing_body(&mut self, target: Protocol, model: &str) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
         let converter = plugins.converter(self.protocol, target);
@@ -964,7 +957,8 @@ impl Flow<'_> {
             if target != self.protocol || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
-                let opening = Opening { from: self.protocol, to: target, stream, req, quirks: "{}", model, body: &whole };
+                let opening =
+                    Opening { from: self.protocol, to: target, stream, req, quirks: "{}", model, body: &whole };
                 let (body, conversion) = converter.open(&opening).map_err(Unsendable::Convert)?;
                 let path = if target == self.protocol { req.path.clone() } else { native_path(target, model, stream) };
                 return Ok((path, body.into(), Pipe::Convert(Box::new(Convert::new(conversion)))));
@@ -980,9 +974,7 @@ impl Flow<'_> {
         }
         let name = renamed.map(|_| escaped(model));
         let body = match &self.stripped {
-            Some((body, range)) => {
-                SendBody::new(vec![body.clone()], body.len() as u64, range.as_ref().zip(name))
-            }
+            Some((body, range)) => SendBody::new(vec![body.clone()], body.len() as u64, range.as_ref().zip(name)),
             None => self.upload.attempt(renamed.map(|(_, range)| range).zip(name)),
         };
         Ok((path, body, Pipe::Direct))
@@ -1010,7 +1002,11 @@ impl Flow<'_> {
         if self.login_refused && until == 0 {
             return reject(self.log, StatusCode::UNAUTHORIZED, "这个渠道需要客户端自己登录".into());
         }
-        let status = if self.login_until > now || self.limited() { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::SERVICE_UNAVAILABLE };
+        let status = if self.login_until > now || self.limited() {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
         let message = match until - now {
             wait @ 1.. => format!("能用的账号都在冷却，最早 {} 秒后恢复", (wait + 999) / 1000),
             _ => "没有可用的账号".to_owned(),
