@@ -26,8 +26,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -515,11 +515,10 @@ impl App {
         }
     }
 
-    /// Never takes the focus. The system queues it, or drops it when the user turned notifications off.
+    /// Never takes the focus. With "do not disturb" on, the system puts it in the notification centre without a popup.
     fn balloon(&self, title: &str, text: &str) {
         let mut data = self.tray_data();
         data.uFlags |= NIF_INFO;
-        data.dwInfoFlags = NIIF_RESPECT_QUIET_TIME;
         fill(&mut data.szInfoTitle, title);
         // An empty text would remove a balloon instead of showing one.
         fill(&mut data.szInfo, if text.is_empty() { title } else { text });

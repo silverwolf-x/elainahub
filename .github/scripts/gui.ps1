@@ -453,7 +453,7 @@ try {
         New-Item -ItemType Directory -Force $copy | Out-Null
         Copy-Item (Join-Path $store 'wpndatabase.db*') $copy -Force
         $read = Join-Path $env:RUNNER_TEMP 'toasts.py'
-        "import sqlite3, sys`nfor row in sqlite3.connect(sys.argv[1]).execute('SELECT Payload FROM Notification'): print(row[0].decode('utf-8', 'replace') if isinstance(row[0], bytes) else row[0])" | Set-Content $read -Encoding utf8
+        "import sqlite3, sys`nfor row in sqlite3.connect(sys.argv[1]).execute('SELECT h.PrimaryId, n.Payload FROM NotificationHandler h LEFT JOIN Notification n ON n.HandlerId = h.RecordId'): print(row[0], row[1].decode('utf-8', 'replace') if isinstance(row[1], bytes) else row[1])" | Set-Content $read -Encoding utf8
         (python -I -X utf8 $read (Join-Path $copy 'wpndatabase.db')) -join "`n"
     }
     Section 'notification' {
