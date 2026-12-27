@@ -494,8 +494,7 @@ async fn balance(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
                 .and_then(|r| r.json())
         }
     };
-    let (deepseek, sub2api) =
-        tokio::join!(get(format!("{base}/user/balance")), get(format!("{base}/v1/usage")));
+    let (deepseek, sub2api) = tokio::join!(get(format!("{base}/user/balance")), get(format!("{base}/v1/usage")));
     if let Some(body) = deepseek {
         let quota: Vec<Quota> = body
             .get("balance_infos")
