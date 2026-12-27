@@ -13,9 +13,9 @@ use crate::config::{Channel, is_reference};
 use crate::discover::{self, AuthHeader};
 use crate::ledger::Payer;
 use crate::secrets::Secrets;
-use crate::types::{ResetCredits, 
+use crate::types::{
     AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
-    QuotaWindow, Scope, Secret, Stop,
+    QuotaWindow, ResetCredits, Scope, Secret, Stop,
 };
 use crate::upstream::{HttpClient, Upstreams};
 use crate::{App, now_ms, oauth, rules};
@@ -937,10 +937,8 @@ impl Pool {
         let Ok(auth) = self.auth(a).await else { return };
         let mut headers = HeaderMap::new();
         auth.apply(Protocol::Messages, &mut headers);
-        let (expires, credits) = tokio::join!(
-            oauth::subscription(client, headers.clone(), &subject),
-            oauth::reset_credits(client, headers)
-        );
+        let (expires, credits) =
+            tokio::join!(oauth::subscription(client, headers.clone(), &subject), oauth::reset_credits(client, headers));
         let mut state = a.state();
         (state.plan_expires_ms, state.reset_credits) = (expires, credits);
     }
@@ -971,7 +969,9 @@ impl Pool {
                 AccountKind::Claude => "claude",
                 _ => return Err("只能导出登录账号".into()),
             };
-            let Some(Secret::OAuth(t)) = read(&a.live).secret.clone() else { return Err("读不出这个账号的令牌".into()) };
+            let Some(Secret::OAuth(t)) = read(&a.live).secret.clone() else {
+                return Err("读不出这个账号的令牌".into());
+            };
             if t.refresh.is_empty() {
                 return Err("长期令牌没有刷新令牌，导出后导不回来".into());
             }
