@@ -314,7 +314,7 @@ impl Plugins {
         let files = self.core.scan();
         let outside = files.iter().filter_map(|f| f.manifest.as_ref().ok());
         let mut all: BTreeMap<&str, &Arc<Manifest>> = outside.map(|m| (m.id.as_str(), m)).collect();
-        all.extend(BUILTINS.iter().filter_map(|(_, m)| m.as_ref().ok()).map(|m| (m.id.as_str(), m)));
+        all.extend(BUILTINS.iter().filter_map(|b| b.manifest.as_ref().ok()).map(|m| (m.id.as_str(), m)));
         // 两种形态的表可能不同，运行中的那份说了算。
         all.extend(self.all.iter().map(|p| (p.id(), &p.manifest)));
         all.into_values().cloned().collect()

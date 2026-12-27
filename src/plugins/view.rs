@@ -117,11 +117,7 @@ pub fn request<'a>(req: &'a RequestState, headers: Headers<'a>, models: &'a [Str
     }
 }
 
-pub fn attempt<'a>(
-    attempt: &AttemptState<'a>,
-    request: &'a RequestView<'a>,
-    headers: Headers<'a>,
-) -> AttemptView<'a> {
+pub fn attempt<'a>(attempt: &AttemptState<'a>, request: &'a RequestView<'a>, headers: Headers<'a>) -> AttemptView<'a> {
     AttemptView {
         size: size_of::<AttemptView<'_>>() as u32,
         seq: attempt.seq,

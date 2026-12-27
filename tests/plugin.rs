@@ -86,10 +86,8 @@ fn run(form: &str, dll: &Path, secrets: &Arc<Secrets>) -> String {
 /// 走一遍全部钩子，把看得到的结果都写下来。
 fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     let mut seen = String::new();
-    let chosen = BTreeMap::from([(
-        "sample".to_owned(),
-        FeatureConfig { source: form.into(), ..FeatureConfig::default() },
-    )]);
+    let chosen =
+        BTreeMap::from([("sample".to_owned(), FeatureConfig { source: form.into(), ..FeatureConfig::default() })]);
     let plugins = Plugins::load(dir, &chosen);
     plugins.attach(secrets.clone());
     assert!(!page(&plugins).enabled, "没有启用就在运行");
@@ -113,7 +111,8 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     };
     writeln!(seen, "{:?}", plugins.pick(&req, &[candidate(7, 0), candidate(8, 2), candidate(9, 1)])).expect("write");
 
-    let attempt = AttemptState { req: &req, seq: 1, protocol: Protocol::Messages, channel: 1, account: 8, model: "used" };
+    let attempt =
+        AttemptState { req: &req, seq: 1, protocol: Protocol::Messages, channel: 1, account: 8, model: "used" };
     let mut outgoing = headers(&[("x-sample-session", "s1"), ("user-agent", "test")]);
     plugins.outbound(&attempt, &mut outgoing).expect("outbound");
     writeln!(seen, "{outgoing:?}").expect("write");
@@ -206,7 +205,8 @@ fn dll_and_builtin_behave_the_same() {
     let builtin = run("builtin", Path::new(""), &secrets);
     let dll = run("dll", &build_dll(), &secrets);
     assert_eq!(builtin, dll);
-    for wanted in ["used ", "pong", "x-sample", "true false", "event: delta", "内部错误：设置要求 pick 出错"] {
+    for wanted in ["used ", "pong", "x-sample", "true false", "event: delta", "内部错误：设置要求 pick 出错"]
+    {
         assert!(builtin.contains(wanted), "缺少 {wanted}：\n{builtin}");
     }
     assert!(!builtin.contains(SECRET));

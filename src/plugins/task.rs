@@ -148,8 +148,7 @@ async fn deliver(app: Arc<App>, plugin: Arc<Instance>, tag: String, errand: Erra
     };
     // 上游可能把凭据原样写进错误正文。
     let data = app.secrets.mask(String::from_utf8_lossy(&data).into_owned()).into();
-    let job =
-        Job { kind: task::REPLY, status, channel: errand.channel, account: errand.account, name: tag, data };
+    let job = Job { kind: task::REPLY, status, channel: errand.channel, account: errand.account, name: tag, data };
     if !plugin.stopped() {
         let _ = blocking(app, plugin, job).await;
     }
@@ -178,9 +177,8 @@ async fn send(app: &App, errand: &Errand) -> Result<(u16, Vec<u8>), String> {
     let mut usable = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No);
     let endpoint = usable.find(|e| wanted.is_none_or(|p| p == e.protocol)).ok_or("渠道没有这种接口")?;
     let prefix = if wanted.is_some() { &endpoint.prefix } else { &channel.discovery.base_url };
-    let uri: Uri = format!("{}{}", prefix.trim_end_matches('/'), errand.path)
-        .parse()
-        .map_err(|e| format!("上游地址无效：{e}"))?;
+    let uri: Uri =
+        format!("{}{}", prefix.trim_end_matches('/'), errand.path).parse().map_err(|e| format!("上游地址无效：{e}"))?;
 
     let mut body = errand.body.clone();
     if let Some(fields) = body.as_object_mut()

@@ -54,7 +54,8 @@ fn embedded(data: &[u8]) -> Result<&str, String> {
     let mut other = None;
     for at in memchr::memmem::find_iter(data, stem) {
         let rest = &data[at + stem.len()..];
-        let Some((version, rest)) = rest.iter().take(10).position(|b| *b == 0).map(|end| (&rest[..end], &rest[end + 1..]))
+        let Some((version, rest)) =
+            rest.iter().take(10).position(|b| *b == 0).map(|end| (&rest[..end], &rest[end + 1..]))
         else {
             continue;
         };

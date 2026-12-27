@@ -28,7 +28,7 @@ use crate::parse::Parsed;
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
 use crate::store::put_finding;
-use crate::types::{AttemptState, PluginView, Protocol, RequestState};
+use crate::types::{AttemptState, Protocol, RequestState};
 use crate::{App, now_ms};
 
 use instance::{Instance, Op, Reads, Sink, allow, reading};
@@ -373,7 +373,8 @@ impl Plugins {
             if let Err(why) = result
                 && plugin.must_not_skip()
             {
-                let error = json!({"type": "error", "error": {"type": "gateway_error", "message": failure(plugin, &why)}});
+                let error =
+                    json!({"type": "error", "error": {"type": "gateway_error", "message": failure(plugin, &why)}});
                 return Some(Reply {
                     status: 500,
                     content_type: "application/json".into(),
@@ -605,9 +606,9 @@ impl Plugins {
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
             });
-            let done = called.map(|_| ()).and_then(|()| {
-                self.save(&plugin.manifest, tx, sink.ops).inspect_err(|why| plugin.complain(why))
-            });
+            let done = called
+                .map(|_| ())
+                .and_then(|()| self.save(&plugin.manifest, tx, sink.ops).inspect_err(|why| plugin.complain(why)));
             if let Err(reason) = done {
                 errors.push(PluginError { plugin: plugin.id().to_owned(), reason });
             }
@@ -741,7 +742,8 @@ impl Converter {
             state = open(this, &view, out);
             if state.is_null() { status::FAILED } else { status::OK }
         })?;
-        let mut conversion = Conversion { plugin: plugin.clone(), state, sink, losses: Vec::new(), timed, broken: false };
+        let mut conversion =
+            Conversion { plugin: plugin.clone(), state, sink, losses: Vec::new(), timed, broken: false };
         let mut parts = Vec::new();
         conversion.take(&mut parts);
         let body = match parts.len() {

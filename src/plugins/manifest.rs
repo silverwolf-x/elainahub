@@ -244,7 +244,9 @@ impl Manifest {
         for table in &mut self.tables {
             table.full = if table.name.is_empty() { base.clone() } else { format!("{base}_{}", table.name) };
             let names: Vec<&str> = table.columns().map(|(name, _)| name).collect();
-            if !(table.name.is_empty() || is_name(&table.name)) || names.is_empty() || names.len() != table.columns.len()
+            if !(table.name.is_empty() || is_name(&table.name))
+                || names.is_empty()
+                || names.len() != table.columns.len()
             {
                 return Err(format!("表 {} 的名字或列写得不对，列要写成 \"名字 int|real|text|blob\"", table.full));
             }
@@ -256,8 +258,12 @@ impl Manifest {
                 return Err(format!("表 {} 写了 keep_days，就要有 time_ms 列", table.full));
             }
             let marks: Vec<String> = (1..=names.len()).map(|n| format!("?{n}")).collect();
-            let insert =
-                format!("INSERT OR REPLACE INTO {} (\"{}\") VALUES ({})", table.full, names.join("\",\""), marks.join(","));
+            let insert = format!(
+                "INSERT OR REPLACE INTO {} (\"{}\") VALUES ({})",
+                table.full,
+                names.join("\",\""),
+                marks.join(",")
+            );
             table.insert = insert;
         }
         once("表", self.tables.iter().map(|t| t.full.as_str()))?;

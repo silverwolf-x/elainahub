@@ -73,7 +73,8 @@ impl Table {
             let tail = if self.key.len() > 1 { " WITHOUT ROWID" } else { "" };
             db.exec(&format!("CREATE TABLE {} ({}){tail}", self.full, parts.join(","))).map_err(failed)?;
         } else {
-            if old.iter().any(|(name, pk)| *pk != is_key(name)) || self.key.iter().any(|k| !old.iter().any(|o| o.0 == *k))
+            if old.iter().any(|(name, pk)| *pk != is_key(name))
+                || self.key.iter().any(|k| !old.iter().any(|o| o.0 == *k))
             {
                 return Err(format!("表 {} 的主键和旧数据不同，改不了。换一个表名", self.full));
             }
