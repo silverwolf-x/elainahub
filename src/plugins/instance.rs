@@ -1,5 +1,6 @@
 //! 一个运行中的插件：调用、收下它交出的操作、计数、出错自动停用。
 use std::cell::Cell as Local;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -9,10 +10,12 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use elaina_plugin::{Host, List, Out, Str, This, VTable, Value, op, status};
 use hyper::header::{HeaderName, HeaderValue};
-use serde::Deserialize;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
 
 use super::manifest::{Manifest, OnError};
 use super::table::{self, Cell};
+use super::view::is_credential;
 use super::{Core, Reply};
 use crate::now_ms;
 use crate::sqlite::Db;
@@ -56,6 +59,32 @@ pub struct Errand {
     pub path: String,
     #[serde(default)]
     pub body: serde_json::Value,
+    #[serde(default, deserialize_with = "extra_headers")]
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+/// 有一个不能设，整个请求就不发，免得插件以为它带上了。
+fn extra_headers<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<(HeaderName, HeaderValue)>, D::Error> {
+    let given = BTreeMap::<String, String>::deserialize(from)?;
+    let one = |(name, value): (String, String)| {
+        let name = settable(name.as_bytes())?;
+        if is_credential(name.as_str()) || name.as_str().starts_with("proxy-") {
+            return Err(format!("不允许设 {name} 头"));
+        }
+        let value = HeaderValue::from_str(&value).map_err(|_| format!("头 {name} 的值无效"))?;
+        Ok((name, value))
+    };
+    given.into_iter().map(one).collect::<Result<_, String>>().map_err(D::Error::custom)
+}
+
+fn header_name(name: &[u8]) -> Result<HeaderName, String> {
+    HeaderName::from_bytes(name).map_err(|_| format!("头名无效：{}", String::from_utf8_lossy(name)))
+}
+
+/// 插件能设的头名。
+fn settable(name: &[u8]) -> Result<HeaderName, String> {
+    let name = header_name(name)?;
+    if NOT_SETTABLE.contains(&name.as_str()) { Err(format!("不允许设 {name} 头")) } else { Ok(name) }
 }
 
 /// 复制过来、已检查过形状的操作。
@@ -129,10 +158,6 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
     fn text<'a>(value: Str<'a>, what: &str) -> Result<&'a str, String> {
         value.text().ok_or_else(|| format!("{what}不是文字"))
     }
-    fn header(name: Str<'_>) -> Result<HeaderName, String> {
-        let name = name.bytes().unwrap_or_default();
-        HeaderName::from_bytes(name).map_err(|_| format!("头名无效：{}", String::from_utf8_lossy(name)))
-    }
     Ok(match code {
         op::MODEL => match text(a, "模型名")? {
             "" => return Err("模型名是空的".into()),
@@ -147,12 +172,9 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
         }),
         op::PREFER => Op::Prefer(n),
         op::AVOID => Op::Avoid(n, text(a, "回避原因")?.into()),
-        op::REMOVE_HEADER => Op::RemoveHeader(header(a)?),
+        op::REMOVE_HEADER => Op::RemoveHeader(header_name(a.bytes().unwrap_or_default())?),
         op::SET_HEADER => {
-            let name = header(a)?;
-            if NOT_SETTABLE.contains(&name.as_str()) {
-                return Err(format!("不允许设 {name} 头"));
-            }
+            let name = settable(a.bytes().unwrap_or_default())?;
             let value = HeaderValue::from_bytes(b.bytes().unwrap_or_default());
             let value = value.map_err(|_| format!("头 {name} 的值无效"))?;
             Op::SetHeader(name, value)
@@ -164,7 +186,10 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
             Op::Row(text(a, "表名")?.to_owned(), row.iter().map(Cell::copy).collect::<Result<_, _>>()?)
         }
         op::FINDING => {
-            Op::Finding(serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| format!("结论读不懂：{e}"))?)
+            let finding: Finding =
+                serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| format!("结论读不懂：{e}"))?;
+            finding.verdict.check()?;
+            Op::Finding(finding)
         }
         op::NOTIFY => Op::Notify(text(a, "通知标题")?.to_owned(), text(b, "通知正文")?.to_owned()),
         op::SEND => {
@@ -242,6 +267,17 @@ extern "C" fn query(_ctx: *const c_void, sql: Str<'_>, args: List<'_, Value<'_>>
     }
 }
 
+extern "C" fn channels(ctx: *const c_void, out: Out) {
+    // SAFETY: `ctx` 是实例自己的 `Handle`，比实例活得久。
+    let handle = unsafe { &*ctx.cast::<Handle>() };
+    let told = match READS.get() {
+        None => Err("只能在 record 和 task 里读渠道".into()),
+        Some(_) => handle.core.channels(),
+    };
+    let (code, text) = told.map_or_else(|why| (op::ERROR, why), |json| (op::RESULT, json));
+    out.put(code, 0, text.as_str().into(), Str::NONE);
+}
+
 #[derive(Default)]
 struct Trouble {
     last_error: String,
@@ -265,6 +301,10 @@ pub struct Instance {
     samples: AtomicU64,
     nanos: AtomicU64,
     trouble: Mutex<Trouble>,
+    /// 表已经建好。在这之前不叫定时任务，它一查表就会出错。
+    pub ready: AtomicBool,
+    /// 叫过定时任务。
+    pub ticked: AtomicBool,
     /// 正在跑定时任务。
     pub ticking: AtomicBool,
     pub sends: super::task::Sends,
@@ -286,7 +326,8 @@ impl Instance {
         settings: serde_json::Value,
     ) -> Result<Instance, String> {
         let handle = Box::new(Handle { core: core.clone(), id: manifest.id.clone() });
-        let host = Host { size: size_of::<Host>() as u32, ctx: (&raw const *handle).cast(), log, query };
+        let ctx = (&raw const *handle).cast();
+        let host = Host { size: size_of::<Host>() as u32, ctx, log, query, channels: Some(channels) };
         let mut sink = Sink::new(allow::NONE);
         let this = (vtable.create)(&host, settings.to_string().as_str().into(), &sink.out());
         if this.is_null() {
@@ -305,6 +346,8 @@ impl Instance {
             samples: AtomicU64::new(0),
             nanos: AtomicU64::new(0),
             trouble: Mutex::default(),
+            ready: AtomicBool::new(false),
+            ticked: AtomicBool::new(false),
             ticking: AtomicBool::new(false),
             sends: super::task::Sends::default(),
             handle,
@@ -353,6 +396,13 @@ impl Instance {
     pub fn complain(&self, why: &str) {
         self.errors.fetch_add(1, Relaxed);
         why.clone_into(&mut self.trouble().last_error);
+    }
+
+    /// 停用之后要代发的请求。实例可能已经不在插件页上，所以也写进事件列表。
+    pub fn unsent(&self) {
+        let why = "插件已停用，不再代发请求";
+        self.complain(why);
+        self.handle.core.event(self.id(), "warn", "", why);
     }
 
     /// 计一次出错。时间窗内满了就停用。

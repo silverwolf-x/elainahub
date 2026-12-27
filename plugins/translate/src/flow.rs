@@ -1,0 +1,474 @@
+//! 上游的响应怎么变成客户端的响应。读取函数把每个事件拆成几步交给 `Flow`，它排好次序再写出。
+//! 每个增量当场写出，不等签名，也不等用量。时间 O(事件长度)。
+use std::collections::VecDeque;
+
+use elaina_plugin::protocol;
+
+use crate::carry;
+use crate::custom_tools::Decoder;
+use crate::ir::{Losses, Stop, Usage};
+use crate::json::Node;
+use crate::names::{Name, Names};
+use crate::signature;
+
+/// 读上游的响应。
+pub trait Reader: Send {
+    /// 流里的一个事件。
+    fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String>;
+    /// 非流式的整个正文。上游报错时返回 `Err`。
+    fn body(&mut self, data: &Node<'_>, flow: &mut Flow) -> Result<(), String>;
+    /// 流正常结束，把还攥着的几个字交出来。
+    fn done(&mut self, _flow: &mut Flow) {}
+}
+
+/// 按客户端的协议写。每个方法都把字节追加到 `out`。块一个一个来，不会交错。
+pub trait Writer: Send {
+    fn start(&mut self, id: &str, model: &str, out: &mut String);
+    fn text(&mut self, text: &str, out: &mut String);
+    fn thinking(&mut self, text: &str, out: &mut String);
+    /// 推理块结束，带着给客户端的签名。
+    fn seal(&mut self, seal: Option<&str>, out: &mut String);
+    fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, out: &mut String);
+    fn args(&mut self, text: &str, out: &mut String);
+    fn call_end(&mut self, out: &mut String);
+    fn finish(&mut self, stop: Stop, usage: &Usage, out: &mut String);
+    fn error(&mut self, message: &str, out: &mut String);
+}
+
+/// 工具参数的 JSON 有没有写完整。
+#[derive(Default)]
+struct Shape {
+    depth: u32,
+    quoted: bool,
+    escaped: bool,
+    started: bool,
+}
+
+impl Shape {
+    fn feed(&mut self, text: &str) {
+        for byte in text.bytes() {
+            match byte {
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.quoted => self.escaped = true,
+                b'"' => self.quoted = !self.quoted,
+                _ if self.quoted => {}
+                b'{' | b'[' => {
+                    self.depth += 1;
+                    self.started = true;
+                }
+                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+
+    fn whole(&self) -> bool {
+        self.started && self.depth == 0
+    }
+}
+
+struct Open {
+    slot: u64,
+    shape: Shape,
+    /// 要变回自定义工具时才有。
+    decoder: Option<Decoder>,
+    empty: bool,
+    custom: bool,
+}
+
+enum Waiting {
+    Call { slot: u64, id: String, name: String, args: String, ended: bool },
+    Text(String),
+    Thinking(String),
+    Seal(String, bool),
+}
+
+pub struct Flow {
+    client: u8,
+    upstream: u8,
+    vendor: String,
+    /// 上游没说模型名时用它。
+    model: String,
+    writer: Box<dyn Writer>,
+    names: Names,
+    keep_seals: bool,
+    carry: bool,
+    pub out: String,
+    pub losses: Losses,
+    pub usage: Usage,
+    stop: Option<Stop>,
+    begun: bool,
+    finished: bool,
+    called: bool,
+    open: Option<Open>,
+    waiting: VecDeque<Waiting>,
+    /// 正在写的推理块。封装 Claude 的签名时要原文，其余情况是空的。
+    thought: Option<String>,
+}
+
+pub struct Setup {
+    pub client: u8,
+    pub upstream: u8,
+    pub vendor: String,
+    pub model: String,
+    pub names: Names,
+    pub keep_seals: bool,
+    pub carry: bool,
+    pub losses: Losses,
+}
+
+impl Flow {
+    pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
+        let Setup { client, upstream, vendor, model, names, keep_seals, carry, losses } = setup;
+        Flow {
+            client,
+            upstream,
+            vendor,
+            model,
+            writer,
+            names,
+            keep_seals,
+            carry,
+            out: String::new(),
+            losses,
+            usage: Usage::default(),
+            stop: None,
+            begun: false,
+            finished: false,
+            called: false,
+            open: None,
+            waiting: VecDeque::new(),
+            thought: None,
+        }
+    }
+
+    /// 收到不是流的整个正文，改成攒好再一次写出。
+    pub fn whole(&mut self, writer: Box<dyn Writer>) {
+        self.writer = writer;
+    }
+
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// 上游说过它为什么停。
+    pub fn stopped(&self) -> bool {
+        self.stop.is_some()
+    }
+
+    pub fn start(&mut self, id: &str, model: &str) {
+        if !std::mem::replace(&mut self.begun, true) {
+            let model = if model.is_empty() { &self.model } else { model };
+            self.writer.start(id, model, &mut self.out);
+        }
+    }
+
+    pub fn text(&mut self, text: &str) {
+        if text.is_empty() || self.queued(|| Waiting::Text(text.to_owned())) {
+            return;
+        }
+        self.end_thought();
+        self.writer.text(text, &mut self.out);
+    }
+
+    pub fn thinking(&mut self, text: &str) {
+        if text.is_empty() || self.queued(|| Waiting::Thinking(text.to_owned())) {
+            return;
+        }
+        self.start("", "");
+        let thought = self.thought.get_or_insert_default();
+        if self.client == protocol::RESPONSES && self.upstream == protocol::MESSAGES && self.keep_seals {
+            thought.push_str(text);
+        }
+        self.writer.thinking(text, &mut self.out);
+    }
+
+    /// 上游对刚才那段推理的签名。推理可以是空的。
+    pub fn seal(&mut self, value: &str, redacted: bool) {
+        if value.is_empty() || self.queued(|| Waiting::Seal(value.to_owned(), redacted)) {
+            return;
+        }
+        if redacted {
+            self.end_thought();
+        }
+        self.start("", "");
+        let thought = self.thought.take();
+        let text = thought.as_deref().unwrap_or_default();
+        let sealed = self
+            .keep_seals
+            .then(|| signature::for_client(self.client, self.upstream, &self.vendor, text, value, redacted))
+            .flatten();
+        if sealed.is_some() || thought.is_some() {
+            self.writer.seal(sealed.as_deref(), &mut self.out);
+        }
+    }
+
+    /// 推理后面来了别的东西，还没有签名：做上记号，下一轮好放回去。
+    fn end_thought(&mut self) {
+        self.start("", "");
+        if self.thought.take().is_some() {
+            let mark =
+                self.carry.then(|| signature::for_client(self.client, self.upstream, carry::VENDOR, "", "", false));
+            self.writer.seal(mark.flatten().as_deref(), &mut self.out);
+        }
+    }
+
+    /// `slot` 由读取函数起，每个调用不同。
+    pub fn call(&mut self, slot: u64, id: &str, name: &str) {
+        while self.open.as_ref().is_some_and(|o| o.shape.whole()) {
+            self.close();
+            self.drain();
+        }
+        if self.open.is_some() {
+            let (id, name) = (id.to_owned(), name.to_owned());
+            self.waiting.push_back(Waiting::Call { slot, id, name, args: String::new(), ended: false });
+            return;
+        }
+        self.end_thought();
+        self.called = true;
+        let origin = self.names.find(name);
+        let custom = origin.is_some_and(|n| n.custom);
+        self.writer.call(id, name, origin, &mut self.out);
+        self.open =
+            Some(Open { slot, shape: Shape::default(), decoder: custom.then(Decoder::new), empty: true, custom });
+    }
+
+    pub fn args(&mut self, slot: u64, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if self.open.as_ref().is_some_and(|o| o.slot == slot) {
+            self.write_args(text);
+            return Ok(());
+        }
+        for waiting in &mut self.waiting {
+            if let Waiting::Call { slot: other, args, .. } = waiting
+                && *other == slot
+            {
+                args.push_str(text);
+                return Ok(());
+            }
+        }
+        // 写出去的块已经关上，再补只会让客户端执行错的命令。
+        if text.trim().is_empty() { Ok(()) } else { Err("上游在工具调用结束之后又发来参数".into()) }
+    }
+
+    fn write_args(&mut self, text: &str) {
+        let Some(open) = self.open.as_mut().filter(|_| !text.is_empty()) else { return };
+        open.shape.feed(text);
+        open.empty = false;
+        let Some(decoder) = &mut open.decoder else { return self.writer.args(text, &mut self.out) };
+        let mut plain = String::new();
+        decoder.feed(text, &mut plain);
+        if !plain.is_empty() {
+            self.writer.args(&plain, &mut self.out);
+        }
+    }
+
+    pub fn call_end(&mut self, slot: u64) {
+        if self.open.as_ref().is_some_and(|o| o.slot == slot) {
+            self.close();
+            return self.drain();
+        }
+        for waiting in &mut self.waiting {
+            if let Waiting::Call { slot: other, ended, .. } = waiting
+                && *other == slot
+            {
+                *ended = true;
+            }
+        }
+    }
+
+    /// 关上正在写的工具调用。
+    fn close(&mut self) {
+        let Some(open) = self.open.take() else { return };
+        if let Some(decoder) = open.decoder {
+            let mut plain = String::new();
+            decoder.finish(&mut plain);
+            if !plain.is_empty() {
+                self.writer.args(&plain, &mut self.out);
+            }
+        } else if open.empty && !open.custom {
+            // 没有参数的调用，有的客户端会去解析空串。
+            self.writer.args("{}", &mut self.out);
+        }
+        self.writer.call_end(&mut self.out);
+    }
+
+    /// 工具调用还没写完时，后来的内容先排队。参数已经完整的可以先关上。
+    fn queued(&mut self, item: impl FnOnce() -> Waiting) -> bool {
+        while self.open.as_ref().is_some_and(|o| o.empty || o.shape.whole()) {
+            self.close();
+            self.drain();
+        }
+        if self.open.is_none() {
+            return false;
+        }
+        self.waiting.push_back(item());
+        true
+    }
+
+    /// 写出排队的内容，直到又有一个没写完的调用。
+    fn drain(&mut self) {
+        while self.open.is_none()
+            && let Some(next) = self.waiting.pop_front()
+        {
+            match next {
+                Waiting::Text(text) => self.text(&text),
+                Waiting::Thinking(text) => self.thinking(&text),
+                Waiting::Seal(value, redacted) => self.seal(&value, redacted),
+                Waiting::Call { slot, id, name, args, ended } => {
+                    self.call(slot, &id, &name);
+                    self.write_args(&args);
+                    if ended || !self.waiting.is_empty() && self.open.as_ref().is_some_and(|o| o.shape.whole()) {
+                        self.close();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn stop(&mut self, stop: Stop) {
+        self.stop.get_or_insert(stop);
+    }
+
+    /// 上游说完了。
+    pub fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        while self.open.is_some() || !self.waiting.is_empty() {
+            self.close();
+            self.drain();
+        }
+        self.end_thought();
+        let stop = match self.stop.unwrap_or_default() {
+            Stop::End if self.called => Stop::ToolUse,
+            stop => stop,
+        };
+        self.finished = true;
+        self.writer.finish(stop, &self.usage, &mut self.out);
+    }
+
+    /// 用客户端协议的错误事件收尾，不补假的结束。
+    pub fn fail(&mut self, message: &str) {
+        if !std::mem::replace(&mut self.finished, true) {
+            self.writer.error(message, &mut self.out);
+        }
+    }
+}
+
+/// 本次转换里不重复的编号。
+pub struct Ids {
+    seed: u64,
+    next: u32,
+}
+
+impl Ids {
+    pub fn new(seed: u64) -> Ids {
+        Ids { seed, next: 0 }
+    }
+
+    pub fn next(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}{:016x}{:04x}", self.seed, self.next)
+    }
+
+    /// 上游给了就用上游的。
+    pub fn or_new(&mut self, id: &str, prefix: &str) -> String {
+        if id.is_empty() { self.next(prefix) } else { id.to_owned() }
+    }
+}
+
+/// 一次写完的响应里的一块。
+pub enum Piece {
+    Text(String),
+    Thinking { text: String, seal: Option<String> },
+    Call { id: String, name: String, namespace: Option<String>, custom: bool, args: String },
+}
+
+#[derive(Default)]
+pub struct Answer {
+    pub id: String,
+    pub model: String,
+    pub pieces: Vec<Piece>,
+    pub stop: Stop,
+    pub usage: Usage,
+}
+
+/// 非流式：先攒着，结束时一次写出。
+pub struct Collector {
+    answer: Answer,
+    write: fn(&Answer, &mut Ids, &mut String),
+    ids: Ids,
+    fresh: bool,
+}
+
+impl Collector {
+    pub fn new(ids: Ids, write: fn(&Answer, &mut Ids, &mut String)) -> Collector {
+        Collector { answer: Answer::default(), write, ids, fresh: true }
+    }
+}
+
+impl Writer for Collector {
+    fn start(&mut self, id: &str, model: &str, _out: &mut String) {
+        id.clone_into(&mut self.answer.id);
+        model.clone_into(&mut self.answer.model);
+    }
+
+    fn text(&mut self, text: &str, _out: &mut String) {
+        match self.answer.pieces.last_mut() {
+            Some(Piece::Text(last)) => last.push_str(text),
+            _ => self.answer.pieces.push(Piece::Text(text.to_owned())),
+        }
+    }
+
+    fn thinking(&mut self, text: &str, _out: &mut String) {
+        match self.answer.pieces.last_mut() {
+            Some(Piece::Thinking { text: last, .. }) if !self.fresh => last.push_str(text),
+            _ => self.answer.pieces.push(Piece::Thinking { text: text.to_owned(), seal: None }),
+        }
+        self.fresh = false;
+    }
+
+    fn seal(&mut self, value: Option<&str>, _out: &mut String) {
+        let value = value.map(str::to_owned);
+        match self.answer.pieces.last_mut() {
+            Some(Piece::Thinking { seal, .. }) if !self.fresh => *seal = value,
+            _ => self.answer.pieces.push(Piece::Thinking { text: String::new(), seal: value }),
+        }
+        self.fresh = true;
+    }
+
+    fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, _out: &mut String) {
+        self.answer.pieces.push(Piece::Call {
+            id: self.ids.or_new(id, "call_"),
+            name: origin.map_or(name, |n| &n.name).to_owned(),
+            namespace: origin.and_then(|n| n.namespace.clone()),
+            custom: origin.is_some_and(|n| n.custom),
+            args: String::new(),
+        });
+    }
+
+    fn args(&mut self, text: &str, _out: &mut String) {
+        if let Some(Piece::Call { args, .. }) = self.answer.pieces.last_mut() {
+            args.push_str(text);
+        }
+    }
+
+    fn call_end(&mut self, _out: &mut String) {}
+
+    fn finish(&mut self, stop: Stop, usage: &Usage, out: &mut String) {
+        self.answer.stop = stop;
+        self.answer.usage = *usage;
+        (self.write)(&self.answer, &mut self.ids, out);
+    }
+
+    /// 非流式的错误由主程序写，这里不会走到。
+    fn error(&mut self, _message: &str, _out: &mut String) {}
+}
+
+/// Unix 秒。
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs())
+}

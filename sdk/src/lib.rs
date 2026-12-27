@@ -35,7 +35,7 @@
 //! default = true              # 内置时默认开不开。DLL 总要用户点启用
 //! on_error = "skip"           # 或 "fail"：出错时让请求失败（R01），只给跳过会串号的插件用
 //! needs = ["body"]            # body：要请求正文。其余是别的插件的 id，没开时界面提示
-//! tick = true                 # 每分钟调用一次 task(TICK)
+//! tick = true                 # 启用后马上调用一次 task(TICK)，之后每分钟一次
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
 //! [[setting]]
@@ -62,6 +62,10 @@
 //! id = "check"
 //! label = { zh = "检查", en = "Check" }
 //! confirm = { zh = "会发一个请求并计费", en = "Sends one billed request" }  # 可省略
+//! slot = "request"            # 画在哪里，取值同 [[view]]。省略就在插件页
+//! ask = ["channel"]           # 按下后先让用户选一个渠道，可省略
+//! # 参数是 JSON 对象，编号都是整数：request 页给 {request}，channel 页给 {channel}，account 页给 {account, channel}，
+//! # 别处是空对象。写了 ask 就再加上选中的 channel，盖过页面给的。
 //! ```
 //!
 //! `src/lib.rs` 实现 [`Plugin`]，再用 [`plugin!`] 导出：
@@ -105,6 +109,8 @@
 //!   只想让用户看到一句话、不算出错，用 [`Out::error`] 再返回 `Ok`。
 //! - `record` 和 `task` 里写的行在调用返回后才落库，同一次调用里查不到；排在后面的插件查得到。
 //! - 一个插件看不到另一个插件的代码。要数据就读它的表，并在 `needs` 里写明。
+//! - `task` 里又写行又代发时，先写完再发。写失败就不发。
+//! - 有哪些渠道、模型和账号，用 [`Host::channels`] 问。
 //! - 不要自己开线程。周期工作用 `tick`，发请求用 [`Out::send`]，凭据由主程序补。
 //!
 //! # 跨边界的内存
@@ -420,7 +426,7 @@ pub mod task {
     pub const ACTION: u8 = 0;
     /// [`super::op::SEND`] 的结果。`name` 是当时给的标记，`data` 是响应正文，至多 1 MiB。
     pub const REPLY: u8 = 1;
-    /// 每分钟一次。清单写了 `tick = true` 才调用。
+    /// 清单写了 `tick = true` 才调用。表建好后马上一次，之后每分钟一次；头两次可能隔不到一分钟。
     pub const TICK: u8 = 2;
 }
 
@@ -491,9 +497,9 @@ pub mod op {
     pub const FINDING: u32 = 12;
     /// record、task：弹一条系统通知，a 标题，b 正文。
     pub const NOTIFY: u32 = 13;
-    /// task：发一个请求。a 是标记，b 是 `{channel, account, model, path, body}`。主程序补凭据。
+    /// task：发一个请求。a 是标记，b 是 `{channel, account, model, path, body, headers}`。主程序补凭据。
     pub const SEND: u32 = 14;
-    /// task ACTION：a 是显示给用户的结果 JSON。
+    /// task ACTION：a 是显示给用户的结果 JSON。也用来由 [`Host::channels`] 送回渠道列表。
     pub const RESULT: u32 = 15;
     /// 任何调用：a 是失败原因。界面上显示。n 是 1 表示外壳接住了 panic。
     pub const ERROR: u32 = 16;
@@ -535,6 +541,8 @@ pub struct Host {
     pub log: extern "C" fn(ctx: *const c_void, level: u8, text: Str<'_>),
     /// 只读查询，一条 SELECT。只能在 record 和 task 里调用，否则经 [`op::ERROR`] 报错。至多 1 万行或 2 秒。
     pub query: extern "C" fn(ctx: *const c_void, sql: Str<'_>, args: List<'_, Value<'_>>, rows: Out) -> u8,
+    /// 渠道列表，用 [`op::RESULT`] 或 [`op::ERROR`] 送回一次。只能在 record 和 task 里调用。旧主程序没有它。
+    pub channels: Option<extern "C" fn(ctx: *const c_void, out: Out)>,
 }
 
 // SAFETY: 主程序保证 `ctx` 指向可在任意线程共享的数据。

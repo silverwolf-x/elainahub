@@ -209,8 +209,11 @@ impl App {
         self.upstreams.set_fallback(&file.now.proxy);
         let plugins = plugins.rebuild(&file.now.features);
         let snapshot = Snapshot::new(file.now.clone(), routes, plugins, &self.secrets);
+        let mut current = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
+        // 写线程一收到就建表并叫醒定时任务，那时看到的必须已经是新的快照。
         snapshot.tune(&self.store);
-        *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+        *current = Arc::new(snapshot);
+        drop(current);
         self.changed.notify_one();
         Ok(())
     }
@@ -418,6 +421,11 @@ impl Gateway {
 
     pub fn close_to_tray(&self) -> bool {
         self.app.config().close_to_tray
+    }
+
+    /// 插件要弹系统通知时调用 `show`，给标题和正文，密钥已遮住。它在写线程上跑，不能等。只有第一次登记有效。
+    pub fn on_notify(&self, show: impl Fn(String, String) + Send + Sync + 'static) {
+        self.app.snapshot().plugins.on_notify(Box::new(show));
     }
 
     /// 给窗口程序报告不影响运行的问题，显示成横幅。

@@ -78,3 +78,11 @@ label = { zh = "数一数", en = "Count" }
 id = "ping"
 label = { zh = "发一个请求", en = "Send a request" }
 confirm = { zh = "会向上游发一个真实请求，可能计费。", en = "Sends one real request upstream, which may be billed." }
+
+[[action]]
+id = "channels"
+label = { zh = "列出渠道", en = "List channels" }
+
+[[action]]
+id = "notify"
+label = { zh = "弹一条通知", en = "Show a notification" }

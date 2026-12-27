@@ -9,14 +9,62 @@ license-file = "LICENSE"
 
 # 插件：写进 default 就编译进主程序。加新插件时在这里和 [dependencies] 各加一行。
 [features]
-default = []
+default = [
+    "agent-claude-code",
+    "agent-codex",
+    "cache-check",
+    "ft-affinity",
+    "ft-bodies",
+    "ft-cost",
+    "ft-empty-guard",
+    "ft-facts",
+    "ft-headers",
+    "ft-key-budget",
+    "ft-loss-report",
+    "ft-model-check",
+    "ft-quota-window",
+    "ft-scene",
+    "ft-turnstate",
+    "translate",
+]
+agent-claude-code = ["dep:agent-claude-code"]
+agent-codex = ["dep:agent-codex"]
+cache-check = ["dep:cache-check"]
+ft-affinity = ["dep:ft-affinity"]
+ft-bodies = ["dep:ft-bodies"]
+ft-cost = ["dep:ft-cost"]
+ft-empty-guard = ["dep:ft-empty-guard"]
+ft-facts = ["dep:ft-facts"]
+ft-headers = ["dep:ft-headers"]
+ft-key-budget = ["dep:ft-key-budget"]
+ft-loss-report = ["dep:ft-loss-report"]
+ft-model-check = ["dep:ft-model-check"]
+ft-quota-window = ["dep:ft-quota-window"]
+ft-scene = ["dep:ft-scene"]
+ft-turnstate = ["dep:ft-turnstate"]
 sample = ["dep:sample"]
+translate = ["dep:translate"]
 
 [dependencies]
+agent-claude-code = { path = "plugins/agent-claude-code", optional = true }
+agent-codex = { path = "plugins/agent-codex", optional = true }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 bytes = "1"
+cache-check = { path = "plugins/cache-check", optional = true }
 elaina-plugin = { path = "sdk" }
+ft-affinity = { path = "plugins/ft-affinity", optional = true }
+ft-bodies = { path = "plugins/ft-bodies", optional = true }
+ft-cost = { path = "plugins/ft-cost", optional = true }
+ft-empty-guard = { path = "plugins/ft-empty-guard", optional = true }
+ft-facts = { path = "plugins/ft-facts", optional = true }
+ft-headers = { path = "plugins/ft-headers", optional = true }
+ft-key-budget = { path = "plugins/ft-key-budget", optional = true }
+ft-loss-report = { path = "plugins/ft-loss-report", optional = true }
+ft-model-check = { path = "plugins/ft-model-check", optional = true }
+ft-quota-window = { path = "plugins/ft-quota-window", optional = true }
+ft-scene = { path = "plugins/ft-scene", optional = true }
+ft-turnstate = { path = "plugins/ft-turnstate", optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
@@ -30,6 +78,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
+translate = { path = "plugins/translate", optional = true }
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
