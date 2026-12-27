@@ -97,8 +97,6 @@ pub struct RequestView {
     pub duration_ms: u32,
     pub usage: Usage,
     pub error: String,
-    pub req_headers: Vec<(String, String)>,
-    pub res_headers: Vec<(String, String)>,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
@@ -137,13 +135,6 @@ pub struct ChannelView {
     pub price_permille: u32,
     /// 隐藏提示词的检测记录，带结论文字和今日影响。
     pub hidden: Vec<serde_json::Value>,
-    /// 下面四个是 v0.1 界面用的，取第一个账号的值。B5 换完界面后删。
-    pub key_tail: String,
-    /// 还要冷却多少秒。0 表示可用。
-    pub cooldown_s: u32,
-    pub cooldown_reason: String,
-    /// 最近至多 13 次结果，旧的在前，true 是成功。
-    pub recent: Vec<bool>,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
@@ -663,8 +654,6 @@ pub struct RequestFilter {
     pub model: Option<String>,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: Option<u8>,
-    /// 列表里带上头。只有 v0.1 的界面需要。
-    pub headers: bool,
 }
 
 /// 一条请求的全部记录。插件写的数据由各自的视图给出。
@@ -672,6 +661,8 @@ pub struct RequestFilter {
 pub struct RequestDetail {
     #[serde(flatten)]
     pub view: RequestView,
+    /// 客户端发来的头。
+    pub req_headers: Vec<(String, String)>,
     /// 网关发给客户端的头。
     pub sent_headers: Vec<(String, String)>,
     pub client: String,
@@ -855,6 +846,9 @@ pub struct HiddenCheck {
     pub checked_at_ms: i64,
     /// 最近一次没测成的原因。旧的数值和日期留着。
     pub error: String,
+    /// 每次测成的时间和结果，新的在后。
+    #[serde(default)]
+    pub past: Vec<(i64, Option<u32>)>,
 }
 
 #[derive(Clone, Debug, Serialize)]

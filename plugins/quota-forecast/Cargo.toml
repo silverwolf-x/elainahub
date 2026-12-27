@@ -13,4 +13,3 @@ dll = []
 
 [dependencies]
 elaina-plugin = { path = "../../sdk" }
-serde_json = "1"

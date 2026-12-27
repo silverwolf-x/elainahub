@@ -43,7 +43,7 @@ columns = [
     { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
     { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
     { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" }, empty = { zh = "未知", en = "Unknown" } },
-    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full", tone = "warn" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
     { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
 ]
 
@@ -60,7 +60,7 @@ columns = [
     { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
     { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
     { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" }, empty = { zh = "未知", en = "Unknown" } },
-    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full", tone = "warn" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
     { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
 ]
 
@@ -79,7 +79,7 @@ columns = [
     { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
     { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
     { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" }, empty = { zh = "未知", en = "Unknown" } },
-    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full", tone = "warn" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
     { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
 ]
 
@@ -97,6 +97,6 @@ columns = [
     { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
     { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
     { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" }, empty = { zh = "未知", en = "Unknown" } },
-    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full", tone = "warn" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
     { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
 ]

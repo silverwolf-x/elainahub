@@ -1,3 +1,7 @@
+# 依据（2026-12-27 查）：
+# - https://developers.openai.com/api/reference/overview
+# - https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create （max_tokens 已弃用）
+# - https://developers.openai.com/api/reference/resources/responses/methods/create
 id = "openai"
 name = "OpenAI"
 base_url = "https://api.openai.com"
@@ -12,4 +16,3 @@ responses = "https://api.openai.com/v1"
 [quirks]
 max_completion_tokens = true
 stream_options = true
-count_tokens = false

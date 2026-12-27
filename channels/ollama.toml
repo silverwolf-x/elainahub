@@ -1,3 +1,6 @@
+# 依据（2026-12-27 查）：
+# - https://docs.ollama.com/api/openai-compatibility
+# - https://docs.ollama.com/api/anthropic-compatibility
 id = "ollama"
 name = "Ollama"
 base_url = "http://127.0.0.1:11434"
@@ -6,7 +9,8 @@ auth_header = "bearer"
 
 [endpoints]
 chat = "http://127.0.0.1:11434/v1"
+responses = "http://127.0.0.1:11434/v1"
+messages = "http://127.0.0.1:11434/v1"
 
 [quirks]
-count_tokens = false
 stream_options = true

@@ -1,3 +1,5 @@
+# 依据（2026-12-27 查）：
+# - https://platform.claude.com/docs/en/api/overview
 id = "anthropic"
 name = "Anthropic"
 base_url = "https://api.anthropic.com"

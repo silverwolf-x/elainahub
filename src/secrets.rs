@@ -16,7 +16,7 @@ use windows::core::PCWSTR;
 
 use crate::config::{disk, random_hex};
 use crate::notice::Notices;
-use crate::types::Secret;
+use crate::types::{Finding, Secret};
 use crate::{mask, now_ms};
 
 /// 程序自己用的，不属于任何账号或客户端。
@@ -121,7 +121,12 @@ impl Secrets {
                     );
                     (slots, true)
                 }
-                Loaded::Missing => (Slots::new(), true),
+                Loaded::Missing => {
+                    if has_references(dir) {
+                        lost(&notices, "secrets.dat 和 secrets.bak 都不见了");
+                    }
+                    (Slots::new(), true)
+                }
                 Loaded::Damaged(why) => {
                     lost(&notices, &why);
                     (Slots::new(), true)
@@ -181,6 +186,11 @@ impl Secrets {
             );
         }
         Ok(secrets)
+    }
+
+    /// 横幅。日志线程没有别的路把失败告诉用户。
+    pub(crate) fn notices(&self) -> &Notices {
+        &self.notices
     }
 
     /// `reference` 是配置里的 `secret:名字` 或 `env:变量`。
@@ -247,10 +257,13 @@ impl Secrets {
 
     /// 从这一刻起，这个值不会再出现在日志、横幅和接口里。
     pub(crate) fn remember(&self, secret: &Secret) {
-        for value in values(secret).filter(|v| !v.is_empty()) {
-            if !read(&self.seen).contains(value) {
-                self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned());
-            }
+        values(secret).for_each(|value| self.remember_text(value));
+    }
+
+    /// 同上，值不在 `secrets.dat` 里，比如用户给账号加的请求头。
+    pub(crate) fn remember_text(&self, value: &str) {
+        if !value.is_empty() && !read(&self.seen).contains(value) {
+            self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned());
         }
     }
 
@@ -282,6 +295,23 @@ impl Secrets {
     /// 遮住管理接口的回答。只动文字值，不动字段名和 `ready` 这类固定的说法，界面还要认它们。
     pub(crate) fn mask_json(&self, value: &mut Value) {
         self.mask_field("", value);
+    }
+
+    /// 检测器写的结论，入库前遮住里面的密钥。只留 `verdict` 不动，它是固定的几种。
+    pub(crate) fn mask_finding(&self, finding: &Finding) -> Result<Finding, String> {
+        fn walk(secrets: &Secrets, value: &mut Value) {
+            match value {
+                Value::String(text) => *text = secrets.mask(std::mem::take(text)),
+                Value::Array(all) => all.iter_mut().for_each(|v| walk(secrets, v)),
+                Value::Object(all) => {
+                    all.iter_mut().filter(|(name, _)| *name != "verdict").for_each(|(_, v)| walk(secrets, v));
+                }
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(finding).map_err(|e| format!("结论写不成 JSON：{e}"))?;
+        walk(self, &mut value);
+        serde_json::from_value(value).map_err(|e| format!("结论读不懂：{e}"))
     }
 
     fn mask_field(&self, field: &str, value: &mut Value) {
@@ -317,12 +347,17 @@ fn values(secret: &Secret) -> impl Iterator<Item = &str> {
     std::iter::once(first).chain(second)
 }
 
+/// 配置里引用了保存的密钥，说明不是第一次用。配置读不出来时，配置模块自己会报。
+fn has_references(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("config.toml")).is_ok_and(|text| text.contains("\"secret:"))
+}
+
 fn lost(notices: &Notices, why: &str) {
     notices.raise(
         "error",
         "secrets",
-        format!("保存的密钥解不开（{why}）。换过 Windows 账户或电脑时会这样。渠道和设置都在，请重新填写各账号的密钥。"),
-        "Saved keys cannot be decrypted, which happens after changing the Windows account or PC. Channels and settings are intact; please enter the keys again.",
+        format!("保存的密钥用不了（{why}）。换过 Windows 账户或电脑时会这样。渠道和设置都在，请重新填写各账号的密钥，客户端的密钥也要重新生成。以前日志里的密钥指纹和以后的对不上。"),
+        "Saved keys cannot be used, which happens after changing the Windows account or PC. Channels and settings are intact; please enter the account keys again and create new client keys. Key fingerprints in earlier logs cannot be compared with new ones.",
     );
 }
 

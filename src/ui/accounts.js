@@ -5,7 +5,7 @@ const subscription = account => account.kind === 'codex' || account.kind === 'cl
 
 function accountsTab(channel) {
   const needle = (typed('find', channel.id) || '').toLowerCase();
-  const list = channel.accounts.filter(account => !needle || [account.label, account.email, account.key_tail].some(text => (text || '').toLowerCase().includes(needle)));
+  const list = channel.accounts.filter(account => !needle || [account.label, labelOf(account.label), account.email, account.key_tail].some(text => (text || '').toLowerCase().includes(needle)));
   const tools = h('div.row',
     h('button', { onclick: () => keysDialog(channel) }, t('添加密钥')),
     h('button', { onclick: () => importDialog(channel) }, t('导入登录')),
@@ -35,7 +35,7 @@ function accountRow(channel, account) {
   const key = 'account' + account.id;
   return h('tr', { key: account.id },
     h('td', h('div.tight',
-      h('div.row', h('span.dot', { class: dot }), h('button.plain.wrap', { onclick: () => accountDialog(channel.id, account.id) }, account.label), h('span.badge.calm', kindOf(account)), account.plan && h('span.badge.calm', account.plan)),
+      h('div.row', h('span.dot', { class: dot }), h('button.plain.wrap', { onclick: () => accountDialog(channel.id, account.id) }, labelOf(account.label)), h('span.badge.calm', kindOf(account)), account.plan && h('span.badge.calm', account.plan)),
       health(account.recent),
       h('span.sub.wrap', { title: why }, [text, account.email !== account.label && account.email, account.key_tail && '…' + account.key_tail, expiry(account)].filter(Boolean).join(' · ')),
       (account.limited || []).map(limit => h('span.sub.wrap', { key: limit.what }, t('{0} 暂时不用，{1}恢复', limit.what, until(limit.until_ms)))),
@@ -46,19 +46,19 @@ function accountRow(channel, account) {
     h('td.q', quota(account.windows) || h('span.dim', '—')),
     h('td.num', { 'data-label': t('并发') }, account.inflight + ' / ' + (account.concurrency || '∞')),
     h('td.num', { 'data-label': t('今天') }, num(account.requests), account.errors > 0 && h('span.err', ' ' + t('失败 {0}', num(account.errors)))),
-    h('td', setter(account.enabled, t('启用 {0}', account.label), at('upstream', channel.id, 'account', account.id, 'enabled'))),
+    h('td', setter(account.enabled, t('启用 {0}', labelOf(account.label)), at('upstream', channel.id, 'account', account.id, 'enabled'))),
     h('td', account.kind !== 'client_login' && tester(account, key)));
 }
 const tester = (account, key) => action(t('测试'), key, async () => {
   const { message } = await api('POST', 'accounts/' + account.id + '/test');
   await refresh();
-  toast(account.label + t('：') + message);
+  toast(labelOf(account.label) + t('：') + message);
 }, { title: account.kind === 'api_key' ? t('先取模型列表。看不出结果时会发一个很小的请求，会计费。') : t('查一次用量，不耗额度。') });
 
 function accountDialog(channelId, id) {
   const key = 'account' + id;
   const dialog = openDialog({
-    title: () => channelOf(channelId)?.accounts.find(account => account.id === id)?.label || t('账号'),
+    title: () => labelOf(accountOf(id)?.label) || t('账号'),
     big: true,
     closed: () => drafts.delete('edit' + id),
     body: () => {
@@ -97,7 +97,7 @@ function accountDialog(channelId, id) {
           return true;
         } })),
         views('account').map(found => pluginView(found, id, 168)),
-        h('div.row', remover(t('删除账号'), key, t('删除「{0}」，它的密钥或登录也一起删。', account.label), async () => {
+        h('div.row', remover(t('删除账号'), key, t('删除「{0}」，它的密钥或登录也一起删。', labelOf(account.label)), async () => {
           await api('DELETE', 'accounts/' + id);
           await refresh();
         }, () => closeDialog(dialog))));
@@ -112,7 +112,7 @@ function report(done) {
     body: () => h('div.stack',
       kv([[t('新增'), t('{0} 个', done.added.length)], [t('更新'), done.updated.length ? t('{0} 个', done.updated.length) : null], [t('空行'), done.blank || null]]),
       done.rejected.length > 0 && h('div.tight', h('h3', t('没有加进去的，{0} 个', done.rejected.length)), h('ul', reasons(done.rejected.map(([n, why]) => [t('第 {0} 个', n), why])))),
-      done.notes.length > 0 && h('div.tight', h('h3', t('说明')), h('ul', reasons(done.notes.map(([id, why]) => [state.channels.flatMap(channel => channel.accounts).find(account => account.id === id)?.label || String(id), why])))),
+      done.notes.length > 0 && h('div.tight', h('h3', t('说明')), h('ul', reasons(done.notes.map(([id, why]) => [labelOf(accountOf(id)?.label) || String(id), why])))),
       h('div.foot', h('button.primary', { autofocus: true, onclick: () => closeDialog(dialog) }, t('知道了')))),
   });
 }

@@ -111,7 +111,12 @@ td{padding:8px;vertical-align:middle;border-top:1px solid var(--line);font-size:
 .r{text-align:right;font-variant-numeric:tabular-nums}
 .data td{min-width:110px;max-width:340px;overflow-wrap:anywhere}
 .data td.r{min-width:0;white-space:nowrap}
+.data tbody .pin{font-size:13px}
 .data tbody th{width:1%;border-top:1px solid var(--line)}
+.data .pin{position:sticky;left:0;z-index:1;width:auto;min-width:170px;max-width:260px;background:var(--panel);border-right:1px solid var(--line);white-space:normal;overflow-wrap:anywhere;color:var(--text)}
+.data thead .pin{background:var(--head);color:var(--dim)}
+.data .pin span{display:block}
+.compare caption{text-align:left;padding:8px;position:sticky;left:0}
 .data tr.group th{white-space:normal;text-align:center;border-left:1px solid var(--line)}
 .accounts td:first-child{width:38%}
 .plugins td:first-child{width:auto}
@@ -187,6 +192,7 @@ body{flex-direction:column-reverse}
 #nav b,#nav .foot{display:none}
 #nav a{flex:1;min-width:0;text-align:center;padding:9px 0;font-size:12.5px}
 #main{padding:10px}
+.data .pin{min-width:120px;max-width:44vw}
 input,select,textarea{font-size:16px}
 .bar>select{flex:1 1 110px;width:110px;max-width:none}
 .fields{grid-template-columns:minmax(0,1fr);gap:4px}

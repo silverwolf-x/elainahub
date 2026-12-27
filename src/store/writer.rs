@@ -1,6 +1,7 @@
 //! 写线程：建表、批量写入、出错后的恢复。
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -29,6 +30,7 @@ const BUSY_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 /// 上次退出时没写完的条数。
 const UNSAVED: &str = "telemetry.lost";
+const RUNNING: &str = "running";
 
 const MAX_PAIRS: usize = 4096;
 /// 一个头名下值的种类超过它，就当作会变的头，值不再进字典。
@@ -313,8 +315,6 @@ fn summary(p: &Parsed) -> RequestView {
         duration_ms: p.duration_ms,
         usage: p.usage,
         error: p.error.clone(),
-        req_headers: Vec::new(),
-        res_headers: Vec::new(),
     }
 }
 
@@ -669,21 +669,45 @@ impl Writer {
     pub(super) fn start(&mut self) {
         self.show_settings();
         self.old_logs(false);
-        let file = self.shared.dir.join(UNSAVED);
-        if let Ok(text) = fs::read_to_string(&file) {
-            let n: u64 = text.trim().parse().unwrap_or(0);
-            self.shared.details_lost.fetch_add(n, Relaxed);
-            self.shared.note(format!("上次退出时有 {n} 条请求没来得及写进日志"));
-            if let Err(e) = fs::remove_file(&file) {
-                self.shared.note(format!("删不掉 {}：{e}", file.display()));
-            }
-        }
+        self.last_exit();
         match self.connect() {
             Ok(db) => {
                 self.db = Some(db);
                 self.measure();
             }
             Err(e) => self.postpone(&e),
+        }
+    }
+
+    /// 上次退出时丢了多少条。运行期间文件里是 `RUNNING`，正常退出才改掉，所以没机会报的失败这里也看得到。
+    fn last_exit(&self) {
+        let file = self.shared.dir.join(UNSAVED);
+        let lost = match fs::read_to_string(&file) {
+            Ok(text) => match text.trim().parse::<u64>() {
+                Ok(n) => {
+                    self.shared.details_lost.fetch_add(n, Relaxed);
+                    Some((
+                        format!("上次退出时有 {n} 条请求没来得及写进日志"),
+                        format!("{n} requests were not written to the log at the last exit"),
+                    ))
+                }
+                Err(_) => Some((
+                    "上次没有正常退出，最后几秒的请求可能没有写进日志".into(),
+                    "The last run did not exit normally; its last few seconds may be missing from the log".into(),
+                )),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => Some((
+                format!("读不出上次退出时丢了多少条日志：{e}"),
+                format!("Cannot read how many log entries the last exit lost: {e}"),
+            )),
+        };
+        if let Some((zh, en)) = lost {
+            self.shared.note(zh.clone());
+            self.shared.secrets.notices().raise("info", "log_lost", format!("{zh}。"), format!("{en}."));
+        }
+        if let Err(e) = fs::write(&file, RUNNING) {
+            self.shared.note(format!("写不了 {}：{e}", file.display()));
         }
     }
 
@@ -863,13 +887,21 @@ impl Writer {
             None => self.connect()?,
         };
         let result = self.save(&db);
-        if result.as_ref().err().is_some_and(DbError::is_corrupt) {
-            self.suspect = true;
-        } else {
-            self.db = Some(db);
-        }
+        self.keep(db, result.as_ref().err());
         self.measure();
         result
+    }
+
+    /// 留着连接下次用。只读、磁盘出错、文件损坏时，旧连接自己好不了，关掉等下次重新打开。
+    fn keep(&mut self, db: Db, failed: Option<&DbError>) {
+        let Some(e) = failed.filter(|e| e.is_environment() && !e.is_busy()) else {
+            self.db = Some(db);
+            return;
+        };
+        self.suspect |= e.is_corrupt();
+        drop(db);
+        // 同一进程的连接共用一份 WAL 索引，读连接还开着的话，新连接仍然是只读的。
+        *lock(&self.shared.reader) = None;
     }
 
     fn save(&mut self, db: &Db) -> Result<(), DbError> {
@@ -1013,11 +1045,7 @@ impl Writer {
             Err(e) => {
                 self.shared.write_errors.fetch_add(1, Relaxed);
                 self.shared.note(format!("清理失败，下一小时再试：{e}"));
-                if e.is_corrupt() {
-                    self.suspect = true;
-                } else {
-                    self.db = Some(db);
-                }
+                self.keep(db, Some(&e));
             }
         }
     }
@@ -1031,11 +1059,9 @@ impl Writer {
         let queue = lock(&self.shared.queue);
         let folded = |hours: &Hours| hours.values().map(|h| h.n).sum::<u64>();
         let left = (self.batch.len() + queue.items.len()) as u64 + folded(&self.extra.lost) + folded(&queue.lost);
-        if left > 0
-            && let Err(e) = fs::write(self.shared.dir.join(UNSAVED), left.to_string())
-        {
-            eprintln!("退出时有 {left} 条日志没写完，也没能记下来：{e}");
-        }
+        let file = self.shared.dir.join(UNSAVED);
+        // 改不掉也不用报：文件里还是 `RUNNING`，下次启动会说出来。
+        let _ = if left > 0 { fs::write(file, left.to_string()) } else { fs::remove_file(file) };
     }
 }
 
@@ -1061,6 +1087,15 @@ fn set_aside(shared: &Shared) -> Result<(), DbError> {
     }
     shared.set_aside.fetch_add(size, Relaxed);
     shared.note(format!("数据库损坏，已改名为 {} 并新建", bad.display()));
+    shared.secrets.notices().raise(
+        "error",
+        "store_damaged",
+        format!("请求日志的数据库坏了，已经换成新的，以前的记录看不到了。旧文件留在 {}。转发不受影响。", bad.display()),
+        format!(
+            "The request log database was damaged and has been replaced, so earlier history is gone from view. The old file is kept at {}. Requests are not affected.",
+            bad.display()
+        ),
+    );
     Ok(())
 }
 

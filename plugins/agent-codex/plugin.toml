@@ -10,4 +10,4 @@ repo = "https://github.com/openai/codex"
 commit = "b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e"
 path = "codex-rs/models-manager/prompt.md"
 license = "Apache-2.0"
-how = "原样复制为 src/instructions.md。目录的字段和取值对照 codex-rs/models-manager/src/model_info.rs 重写"
+how = { zh = "原样复制为 src/instructions.md。目录的字段和取值对照 codex-rs/models-manager/src/model_info.rs 重写", en = "Copied unchanged as src/instructions.md. The catalogue fields and values were rewritten after codex-rs/models-manager/src/model_info.rs" }

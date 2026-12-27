@@ -300,7 +300,7 @@ fn run(dir: &Path) -> Result<(), String> {
             "checked_at_ms": 0
         }
     });
-    admin(&mut control, addr, token, "POST", "/api/channels", &channel.to_string())?;
+    admin(&mut control, addr, token, "POST", "/api/upstreams", &channel.to_string())?;
     let client = admin(&mut control, addr, token, "GET", "/api/clients/default/key", "")?;
     let client_key = client["key"].as_str().ok_or("取不到客户端密钥")?.to_string();
 

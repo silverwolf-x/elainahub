@@ -1,0 +1,39 @@
+# 用真的 Claude Code 和 Codex 各做完一次带工具的对话，上游是本机的假服务。只能手动触发，不用任何真密钥。
+name: real
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: 用哪次 build 的产物，不填就用这个分支最近成功的一次
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  real:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm i -g @openai/codex @anthropic-ai/claude-code
+      - name: Get the built program
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: |
+          set -euo pipefail
+          run=${RUN:-$(gh run list --workflow build.yml --branch "$GITHUB_REF_NAME" --status success --limit 1 --json databaseId --jq '.[].databaseId')}
+          [ -n "$run" ] || { echo "::error::$GITHUB_REF_NAME 上没有成功的 build，先跑一次"; exit 1; }
+          echo "build run $run"
+          api="repos/$GITHUB_REPOSITORY/actions"
+          id=$(gh api "$api/runs/$run/artifacts" --jq '.artifacts[] | select(.name == "elainahub-portable-x64.zip").id')
+          mkdir -p "$RUNNER_TEMP/app"
+          gh api "$api/artifacts/$id/zip" > "$RUNNER_TEMP/portable.zip"
+          7z x -y "-o$(cygpath -w "$RUNNER_TEMP/app")" "$(cygpath -w "$RUNNER_TEMP/portable.zip")" > /dev/null
+      - run: node .github/scripts/real.mjs "$RUNNER_TEMP/app/elainahub.exe"

@@ -12,7 +12,7 @@ repo = "https://github.com/router-for-me/CLIProxyAPI"
 commit = "41c5a700726273757b3b754fea054f6ebc31e68d"
 path = "internal/api/middleware/request_logging.go"
 license = "MIT"
-how = "思路：只留失败的请求"
+how = { zh = "思路：只留失败的请求", en = "Idea: keep failed requests only" }
 
 [[setting]]
 key = "max_mb"

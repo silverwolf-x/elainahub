@@ -59,7 +59,7 @@ function pluginDetail(id) {
     h('section.box.pad.stack', h('h2', t('关于')), kv([
       [t('编号'), plugin.id], [t('版本'), plugin.version], [t('来源'), formOf(plugin)], ['SHA-256', plugin.sha256 && h('span.mono', plugin.sha256)], [t('依赖'), (manifest.needs || []).map(pluginName).join(t('、'))],
       [t('调用'), num(plugin.calls)], [t('平均耗时'), plugin.calls ? nanos(plugin.mean_ns) : null], [t('出错'), num(plugin.errors)], [t('被拒绝的操作'), plugin.ignored ? num(plugin.ignored) : null], [t('最近的错误'), plugin.last_error]]),
-    (manifest.source || []).length > 0 && h('details', h('summary', t('参考了哪些项目')), h('ul', manifest.source.map(source => h('li.wrap', h('a', { href: source.repo, target: '_blank', rel: 'noreferrer' }, source.repo), ' ', [source.path, source.license, source.how].filter(Boolean).join(' · '))))),
+    (manifest.source || []).length > 0 && h('details', h('summary', t('参考了哪些项目')), h('ul', manifest.source.map(source => h('li.wrap', h('a', { href: source.repo, target: '_blank', rel: 'noreferrer' }, source.repo), ' ', [source.path, source.license, said(source.how)].filter(Boolean).join(' · '))))),
     plugin.form !== 'builtin' && h('div', remover(t('卸载'), key, t('卸载「{0}」：删掉它的文件和设置。它记下的数据会留着。', name), async () => {
       await api('DELETE', 'plugins/' + encodeURIComponent(plugin.id));
       await refresh();
@@ -85,25 +85,31 @@ function comparePage() {
 function compareTable(rows, extra = []) {
   const groups = extra.map(({ view, entry }) => {
     const keys = ['channel_id', 'account_id', 'model'].map(key => entry.data.columns.findIndex(column => column.key === key));
-    const columns = entry.data.columns.map((column, i) => ({ column, i })).filter(({ i }) => !keys.includes(i));
-    return { label: said(view.label), columns, rows: new Map(entry.data.rows.map(row => [keys.map(i => row[i] || '').join('/'), row])) };
+    const all = entry.data.columns.map((column, i) => ({ column, i })).filter(({ i }) => !keys.includes(i));
+    const columns = all.filter(({ i }) => entry.data.rows.some(row => ![null, undefined, ''].includes(row[i])));
+    return { label: said(view.label), all: entry.data.columns, columns, hidden: all.length - columns.length, rows: new Map(entry.data.rows.map(row => [keys.map(i => row[i] || '').join('/'), row])) };
   });
+  const extraOf = row => channelOf(row.channel_id)?.hidden.find(one => one.account === row.account_id && one.model === row.model)?.tokens ?? null;
+  const tested = rows.some(row => extraOf(row) !== null);
+  const hidden = sum(groups, group => group.hidden);
+  const full = groups.filter(group => group.columns.length);
   const open = row => () => {
     restart({ upstream: row.channel_id, account: row.account_id, model: row.model });
     go('requests');
   };
-  return h('table.data',
+  return h('table.data.compare',
+    hidden > 0 && h('caption.sub', t('有 {0} 列还没有数据，没有显示。', hidden)),
     h('thead',
-      groups.length > 0 && h('tr.group', h('th', { colspan: 9 }), groups.map(group => h('th', { colspan: group.columns.length }, group.label))),
-      h('tr', [t('渠道'), t('账号'), t('模型')].map(label => h('th', label)), [t('次数'), t('失败率'), t('首字'), t('输入'), t('缓存命中'), t('没报用量')].map(label => h('th.r', label)),
-        groups.map(group => group.columns.map(({ column }) => h('th', { class: right(column) }, said(column.label) || column.key))))),
+      full.length > 0 && h('tr.group', h('th.pin'), h('th', { colspan: tested ? 7 : 6 }), full.map(group => h('th', { colspan: group.columns.length }, group.label))),
+      h('tr', h('th.pin', t('渠道、账号和模型')), [t('次数'), t('失败率'), t('首字'), t('输入'), t('缓存命中'), t('没报用量'), tested && t('一句 hi 的 token')].filter(Boolean).map(label => h('th.r', label)),
+        full.map(group => group.columns.map(({ column }) => h('th', { class: right(column) }, said(column.label) || column.key))))),
     h('tbody', paged('compare', rows, row => h('tr', { key: [row.channel_id, row.account_id, row.model].join('/') },
-      h('td', row.channel || row.channel_id, !channelOf(row.channel_id) && [' ', badge(t('已删除'), 'calm')]), h('td', row.account || row.account_id), h('td', row.model),
+      h('th.pin', { scope: 'row' }, h('span', row.model), h('span.sub', [row.channel || row.channel_id, labelOf(row.account) || row.account_id].join(' / ')), !channelOf(row.channel_id) && badge(t('已删除'), 'calm')),
       h('td.r', h('button.plain', { onclick: open(row), title: t('看这些请求') }, num(row.tries))), h('td.r', percent(row.errors / row.tries)), h('td.r', row.ttft_ms === null ? '—' : millis(row.ttft_ms)),
-      h('td.r', compact(taken(row.usage))), h('td.r', taken(row.usage) ? percent(row.usage.cache_read / taken(row.usage)) : '—'), h('td.r', num(row.usage_missing)),
-      groups.map(group => {
+      h('td.r', compact(taken(row.usage))), h('td.r', taken(row.usage) ? percent(row.usage.cache_read / taken(row.usage)) : '—'), h('td.r', num(row.usage_missing)), tested && h('td.r', num(extraOf(row) ?? '—')),
+      full.map(group => {
         // 有的结论是给整个渠道的，没有账号。
         const found = group.rows.get([row.channel_id, row.account_id, row.model].join('/')) || group.rows.get([row.channel_id, '', row.model].join('/'));
-        return group.columns.map(({ column, i }) => h('td', { class: right(column) }, found ? cell(column, found[i]) : h('span.dim', '—')));
+        return group.columns.map(({ column, i }) => h('td', { class: right(column) }, found ? reading(group.all, column, found, i) : h('span.dim', '—')));
       })))));
 }

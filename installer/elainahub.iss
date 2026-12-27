@@ -46,6 +46,8 @@ Source: "..\dist\app\data\plugins\*.dll"; DestDir: "{localappdata}\elainahub\plu
 [UninstallDelete]
 ; 程序运行时复制出来的那份。配置和日志由下面的提问决定。
 Type: filesandordirs; Name: "{localappdata}\elainahub\plugins\.loaded"
+; Left behind when the app was running. It would make the next install start with external plugins paused.
+Type: files; Name: "{localappdata}\elainahub\plugins\.running"
 Type: dirifempty; Name: "{localappdata}\elainahub\plugins"
 Type: dirifempty; Name: "{localappdata}\elainahub"
 

@@ -81,8 +81,6 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         client: query.text("client").map(str::to_owned),
         model: query.text("model").map(str::to_owned),
         outcome: None,
-        // v0.1 的界面直接从列表里取头。
-        headers: true,
     };
     let mut items = Vec::new();
     for outcome in outcomes {
@@ -231,6 +229,9 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
             let (zh, en) = (format!("先启用插件 {}", plugin.id), format!("Enable the plugin {} first", plugin.id));
             return Err(Failure::new(StatusCode::CONFLICT, "plugin_off", zh, en));
         }
+    }
+    for finding in &mut all {
+        *finding = app.secrets.mask_finding(finding).map_err(Failure::bad)?;
     }
     let saved = all.len();
     app.store.write(move |tx| all.iter().try_for_each(|finding| put_finding(tx, finding)))?;

@@ -167,6 +167,7 @@ fn found(c: &V1Channel) -> Found {
         tokens: Some(tokens),
         checked_at_ms: c.discovery.checked_at_ms,
         error: String::new(),
+        past: Vec::new(),
     });
     Found {
         from: c.discovery.base_url.clone(),

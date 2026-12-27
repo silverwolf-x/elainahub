@@ -1,4 +1,6 @@
 # 只给 ChatGPT 登录用。API 密钥请选 OpenAI。
+# 官方文档没有写这个地址。依据是官方客户端的源码（2026-12-27 查）：
+# - https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs
 id = "codex"
 name = "Codex（ChatGPT 登录）"
 base_url = "https://chatgpt.com/backend-api/codex"
@@ -24,6 +26,3 @@ auth_header = "bearer"
 
 [endpoints]
 responses = "https://chatgpt.com/backend-api/codex"
-
-[quirks]
-count_tokens = false

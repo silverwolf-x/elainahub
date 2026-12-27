@@ -28,7 +28,7 @@
 客户端发来压缩正文：`gzip`、`deflate`、`zstd` 都要解压才能改模型名。Codex 对官方供应商可能发 zstd，对自定义供应商是否会发**没有核实**。首版返回 415 并写明「请关闭请求压缩」，不引入解压库；实现时用真实 `codex` 试过，若默认就发，再加 `ruzstd`。
 
 ## 渠道预设与怪癖
-`channels/*.toml` 内嵌：Anthropic、OpenAI、Gemini、DeepSeek、Kimi、智谱、OpenRouter、Ollama、vLLM、通用 OpenAI 兼容、通用 Anthropic 兼容。字段：地址、鉴权头、怪癖（`carry_reasoning`、`count_tokens`、`max_completion_tokens`、`stream_options`）。加一家只加一个文件，由 `build.rs` 收集。预设只填默认值，发现结果和手写配置优先。`discover.rs` 现有的按域名猜厂商改为查预设。
+`channels/*.toml` 内嵌：Anthropic、OpenAI、Gemini、DeepSeek、Kimi、智谱、OpenRouter、Ollama、vLLM、通用 OpenAI 兼容、通用 Anthropic 兼容。字段：地址、鉴权头、怪癖（`carry_reasoning`、`max_completion_tokens`、`stream_options`）。加一家只加一个文件，由 `build.rs` 收集。预设只填默认值，发现结果和手写配置优先。`discover.rs` 现有的按域名猜厂商改为查预设。
 
 | 项 | 下界 | 计划（reqwest） | 本方案 |
 |---|---|---|---|

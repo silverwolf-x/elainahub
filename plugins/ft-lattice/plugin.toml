@@ -11,7 +11,7 @@ repo = "https://github.com/dzshzx/codexcomp"
 commit = "928722409a3b9ffed792b3e4cb7c2e235c1da2cb"
 path = "codexcomp/fold.py"
 license = "MIT"
-how = "思路：(tokens + 2) % 518 == 0。没有搬代码，不做折叠续写"
+how = { zh = "思路：(tokens + 2) % 518 == 0。没有搬代码，不做折叠续写", en = "Idea: (tokens + 2) % 518 == 0. No code taken, no folding and continuing" }
 
 # 阈值 50 次、5 次、1% 在这里和 src/lib.rs 各写了一遍，要一起改。
 [[view]]

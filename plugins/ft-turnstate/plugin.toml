@@ -25,4 +25,4 @@ repo = "https://github.com/openai/codex"
 commit = "b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e"
 path = "codex-rs/core/src/client.rs"
 license = "Apache-2.0"
-how = "只看约定：值只在同一轮内回传，不得跨轮次"
+how = { zh = "只看约定：值只在同一轮内回传，不得跨轮次", en = "Only the convention: the value is sent back within the same turn, never across turns" }

@@ -9,7 +9,7 @@ repo = "https://github.com/cpamp-hq/cpamp"
 commit = "0b7a8c15a198f840da35a5f7fcde92069b270585"
 path = "apps/manager-server/internal/usage/claude_quota_headers.go"
 license = "MIT"
-how = "思路：额度头的名字和有效范围。代码是自己写的"
+how = { zh = "思路：额度头的名字和有效范围。代码是自己写的", en = "Idea: names and valid ranges of the quota headers. The code is our own" }
 
 # 每个账号的每个窗口只留最新的一次估计。empty_ms 是 0 表示还估不出来。
 [[table]]

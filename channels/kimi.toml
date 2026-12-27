@@ -1,3 +1,8 @@
+# 依据（2026-12-27 查）：
+# - https://platform.kimi.com/docs/api/overview
+# - https://platform.kimi.com/docs/api/chat （max_tokens 已弃用，要传回 reasoning_content）
+# - https://platform.kimi.com/docs/api/responses
+# - https://platform.kimi.com/docs/guide/claude-code-kimi
 id = "kimi"
 name = "Kimi"
 base_url = "https://api.moonshot.cn"
@@ -7,9 +12,10 @@ auth_header = "bearer"
 
 [endpoints]
 chat = "https://api.moonshot.cn/v1"
+responses = "https://api.moonshot.cn/v1"
 messages = "https://api.moonshot.cn/anthropic/v1"
 
 [quirks]
 carry_reasoning = true
-count_tokens = false
+max_completion_tokens = true
 stream_options = true

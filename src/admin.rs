@@ -1,7 +1,6 @@
 //! 管理接口：谁能调、调哪个、出错怎么说。各资源在子模块里，约定见 docs/plans/17-admin-api-ui.md。
 mod accounts;
 mod hidden;
-mod legacy;
 pub(crate) mod live;
 mod phone;
 mod plugins;
@@ -276,6 +275,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["upstreams"]) => upstreams::add(app, parse(body)?),
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
         ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?, parse(body)?).await,
+        ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),
         ("POST", ["upstreams", n, "accounts"]) => accounts::add(app, id(n)?, parse(body)?),
         ("POST", ["upstreams", n, "import"]) => accounts::import(app, id(n)?, parse(body)?).await,
         ("POST", ["upstreams", n, "login"]) => accounts::login(app, id(n)?, parse(body)?).await,
@@ -316,28 +316,8 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["plugins", id, "action", name]) => plugins::action(app, &decode(id)?, &decode(name)?, body).await,
         ("DELETE", ["plugins", id]) => plugins::uninstall(app, &decode(id)?),
         ("GET", ["plugins", id, "view", at]) => query::plugin_view(app, &decode(id)?, at, query),
-
-        ("POST", ["channels"]) => legacy::add(app, parse(body)?),
-        ("PATCH", ["channels", n]) => legacy::patch(app, id(n)?, parse(body)?),
-        ("DELETE", ["channels", n]) => upstreams::delete(app, id(n)?),
-        ("POST", ["channels", n, "reset"]) => legacy::reset(app, id(n)?),
-        ("PATCH", ["settings"]) => legacy::settings(app, parse(body)?),
         _ => Err(Failure::missing("接口")),
     }
-}
-
-/// v0.1 的界面把 `error` 当文字显示。S2 换完界面后删。
-fn old_path(path: &[&str]) -> bool {
-    matches!(path, ["state" | "requests" | "discover" | "settings"] | ["channels", ..])
-}
-
-fn failed(path: &[&str], e: Failure) -> (StatusCode, Value) {
-    let body = if old_path(path) {
-        json!({ "error": e.zh, "code": e.code, "message_zh": e.zh, "message_en": e.en })
-    } else {
-        json!({ "error": { "code": e.code, "message_zh": e.zh, "message_en": e.en } })
-    };
-    (e.status, body)
 }
 
 enum Answer {
@@ -377,7 +357,7 @@ pub(crate) async fn handle(app: Arc<App>, request: Request<Incoming>) -> Respons
         Ok(Answer::Live(response)) => return response,
         Ok(Answer::Key(key)) => return no_store(json_reply(StatusCode::OK, &key)),
         Ok(Answer::Json(value)) => (StatusCode::OK, value),
-        Err(e) => failed(&path, e),
+        Err(e) => (e.status, json!({ "error": { "code": e.code, "message_zh": e.zh, "message_en": e.en } })),
     };
     app.secrets.mask_json(&mut body);
     no_store(json_reply(status, &body))

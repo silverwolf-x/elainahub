@@ -79,6 +79,22 @@ function quota(windows) {
 }
 const meter = part => h('div.meter', { class: part >= 0.95 ? 'full' : '' }, h('i', { style: 'width:' + Math.round(Math.min(1, Math.max(0, part)) * 100) + '%' }));
 
+// 网关自己起的账号名。用户起的原样显示。
+function labelOf(label) {
+  const [, id] = /^账号 (\d+)$/.exec(label || '') || [];
+  return id ? t('账号 {0}', id) : label === '客户端自带登录' ? t('客户端自带登录') : label;
+}
+
+// 有的数只看了一部分请求。列里的 rely 指着写比例的那一列，不到一半就标灰。
+function doubt(columns, column, row) {
+  const share = column.rely && row[columns.findIndex(one => one.key === column.rely)];
+  return typeof share === 'number' && share < 0.5 && t('只有 {0} 的请求有依据，这个数说明不了问题', percent(share));
+}
+function reading(columns, column, row, i) {
+  const why = doubt(columns, column, row);
+  const shown = cell(column, row[i]);
+  return why ? h('span.dim', { title: why }, shown) : shown;
+}
 function cell(column, value) {
   if (value === null || value === undefined) return column.empty === undefined ? h('span.dim', '—') : said(column.empty);
   if (column.key === 'request' && /^\d+$/.test(value)) return h('a', { href: to('requests', value) }, t('打开'));
@@ -88,8 +104,11 @@ function cell(column, value) {
     case 'money': return typeof value === 'number' ? money(value) : String(value);
     case 'time': return typeof value === 'number' ? moment(value) : String(value);
     case 'bar': return typeof value === 'number' ? h('div.row', meter(value), percent(value)) : String(value);
-    case 'tag': return said(Object.hasOwn(column.values || {}, value) ? column.values[value] : String(value));
-    default: return typeof value === 'object' ? JSON.stringify(value) : String(value);
+    case 'tag': {
+      const found = Object.hasOwn(column.values || {}, value) ? column.values[value] : String(value);
+      return found.tone ? badge(said(found), { bad: 'bad', calm: 'calm' }[found.tone]) : said(found);
+    }
+    default: return typeof value === 'object' ? JSON.stringify(value) : column.key === 'account' ? labelOf(value) : String(value);
   }
 }
 const right = column => ['number', 'percent', 'money'].includes(column.kind) && 'r';
@@ -98,9 +117,9 @@ function grid(columns, rows, more) {
   if (!rows.length) return h('p.dim', t('还没有数据。'));
   const flip = rows.length <= 3 && columns.length > 5;
   return h('div.tight', h('div.box.scroll', h('table.data', flip
-    ? h('tbody', columns.map((column, i) => h('tr', h('th', { scope: 'row' }, said(column.label) || column.key), rows.map(row => h('td', cell(column, row[i]))))))
+    ? h('tbody', columns.map((column, i) => h('tr', h('th', { scope: 'row' }, said(column.label) || column.key), rows.map(row => h('td', reading(columns, column, row, i))))))
     : [h('thead', h('tr', columns.map(column => h('th', { scope: 'col', class: right(column) }, said(column.label) || column.key)))),
-      h('tbody', rows.map(row => h('tr', columns.map((column, i) => h('td', { class: right(column) }, cell(column, row[i]))))))])),
+      h('tbody', rows.map(row => h('tr', columns.map((column, i) => h('td', { class: right(column) }, reading(columns, column, row, i))))))])),
   more && h('p.sub', t('只显示前 {0} 行。', rows.length)));
 }
 

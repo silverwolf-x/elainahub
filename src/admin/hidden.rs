@@ -7,13 +7,17 @@ use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Method, Request};
 use serde_json::{Value, json};
 
+use super::{Failure, Outcome};
 use crate::config::{Channel, Config};
+use crate::sqlite::{Db, DbError, Stmt, Value as Cell};
 use crate::types::{AccountKind, Availability, Endpoint, HiddenCheck, Protocol};
 use crate::{App, chain, now_ms, proxy_for};
 
 /// 一句 hi 不该超过这么多 token。
 pub(super) const THRESHOLD: u32 = 100;
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// 每个账号和模型留多少次测量。
+const PAST: usize = 20;
 const MAX_REPLY: usize = 4 * 1024 * 1024;
 const NOT_CHAT: [&str; 9] = ["embed", "image", "tts", "whisper", "audio", "rerank", "moderation", "realtime", "dall-e"];
 
@@ -51,17 +55,75 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
     let mine = |c: &HiddenCheck| c.account == account && (c.model == model || c.model.is_empty());
     match result {
         Ok(tokens) => {
-            all.retain(|c| !mine(c));
             let checked_at_ms = now_ms();
-            all.push(HiddenCheck { account, model: model.into(), tokens, checked_at_ms, error: String::new() });
+            let mut past = Vec::new();
+            for old in all.iter().filter(|c| mine(c)) {
+                past.extend(&old.past);
+                // 有历史之前测的那一次。
+                if old.past.is_empty() && old.checked_at_ms > 0 {
+                    past.push((old.checked_at_ms, old.tokens));
+                }
+            }
+            past.push((checked_at_ms, tokens));
+            past.drain(..past.len().saturating_sub(PAST));
+            all.retain(|c| !mine(c));
+            all.push(HiddenCheck { account, model: model.into(), tokens, checked_at_ms, error: String::new(), past });
         }
         Err(error) => match all.iter_mut().find(|c| mine(c)) {
             Some(old) => old.error = error,
             None => {
-                all.push(HiddenCheck { account, model: model.into(), tokens: None, checked_at_ms: 0, error });
+                let model = model.into();
+                all.push(HiddenCheck { account, model, tokens: None, checked_at_ms: 0, error, past: Vec::new() });
             }
         },
     }
+}
+
+/// 每百万 token 的美元价：缓存读和输入。只有 ft-cost 计过价的模型才有。
+fn price(db: &Db, model: &str) -> Result<Option<(Option<f64>, f64)>, DbError> {
+    if db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_price'", &[])? == 0 {
+        return Ok(None);
+    }
+    let sql = "SELECT json_extract(rates, '$.read'), json_extract(rates, '$.in') FROM ft_cost_price
+        WHERE model = ?1 ORDER BY from_ms DESC LIMIT 1";
+    let real = |r: &Stmt<'_>, at| match r.column(at) {
+        Cell::Real(v) => Some(v),
+        Cell::Int(v) => Some(v as f64),
+        _ => None,
+    };
+    let mut found = db.rows(sql, &[Cell::Text(model)], |r| real(r, 1).map(|input| (real(r, 0), input)))?;
+    Ok(found.pop().flatten())
+}
+
+/// 一个渠道的每项测量：历次结果，今天因此多计多少 token、折合多少美元。
+/// 钱给上下限：多出来的部分按缓存价还是按输入价收，从外面看不出来。没有缓存价时下限是 0。
+/// O(测量数 × 今天的汇总行数)。
+pub(super) fn history(app: &App, id: u32) -> Outcome {
+    let config = app.config();
+    let channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?;
+    let today = now_ms().div_euclid(86_400_000) * 24;
+    let items = app.store.read(|db| {
+        let one = |check: &HiddenCheck| {
+            let sql = "SELECT sum(n - n_err) FROM usage_hourly
+                WHERE hour >= ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4";
+            let which =
+                [Cell::Int(today), Cell::Int(id.into()), Cell::Int(check.account.into()), Cell::Text(&check.model)];
+            let requests = u64::try_from(db.int(sql, &which)?).unwrap_or_default();
+            let extra = f64::from(check.tokens.filter(|n| *n > THRESHOLD).unwrap_or_default());
+            let rate = extra * f64::from(channel.price_permille) / 1e9;
+            let usd = price(db, &check.model)?.map(|(read, input)| {
+                let (a, b) = (read.unwrap_or_default() * rate, input * rate);
+                [a.min(b), a.max(b)]
+            });
+            let mut shown = view(check, requests);
+            shown["extra_usd_per_request"] = json!(usd);
+            shown["extra_usd_today"] = json!(usd.map(|both| both.map(|v| v * requests as f64)));
+            shown["past"] = json!(check.past);
+            Ok(shown)
+        };
+        channel.hidden.iter().map(one).collect::<Result<Vec<_>, DbError>>()
+    })?;
+    Ok(json!({ "items": items }))
 }
 
 /// 从模型名猜该走哪个协议，和它的端点。

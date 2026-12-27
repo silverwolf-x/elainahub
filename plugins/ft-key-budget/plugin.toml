@@ -62,4 +62,4 @@ repo = "https://github.com/looplj/axonhub"
 commit = "19146b488d5bc4a442a20e36437450c1a511bd99"
 path = "internal/server/biz/quota.go"
 license = "Apache-2.0"
-how = "思路：先比上限再放行。它每个请求查库求和，这里改为比内存里的累计"
+how = { zh = "思路：先比上限再放行。它每个请求查库求和，这里改为比内存里的累计", en = "Idea: check the limit before letting a request through. It sums from the database each time; here a running total in memory is compared" }
