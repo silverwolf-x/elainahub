@@ -306,6 +306,7 @@ fn reject(mut log: Log, status: StatusCode, message: String) -> Response<Body> {
 // 试验 2
 // 试验 3
 // 试验 9
+// 普通改动 1
 static NO_HEADERS: LazyLock<HeaderMap> = LazyLock::new(HeaderMap::new);
 
 /// 换一条新连接重放。
@@ -1152,4 +1153,9 @@ pub fn lab_probe2() -> u32 {
 /// 试验。
 pub fn lab_probe3() -> u32 {
     3
+}
+
+/// 试验。
+pub fn lab_pr1() -> u32 {
+    1
 }
