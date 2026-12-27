@@ -11,14 +11,16 @@ use bytes::Bytes;
 use elaina_plugin::{operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use hyper::header::{
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
+};
 use hyper::http::Extensions;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::connect::HttpInfo;
 use memchr::memmem;
 use tokio::time::{Instant, timeout_at};
 
-use crate::client_login::{Login, Logins};
+use crate::client_login::Login;
 use crate::outgoing::{HOP_BY_HOP, escaped, native_path, outgoing_headers, translate_headers, upstream_uri};
 use crate::plugins::Opening;
 use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
@@ -28,16 +30,15 @@ use crate::scan::{self, Scan};
 use crate::server::{Body, error_reply};
 use crate::tap::{self, Gate, Reply, Tap};
 use crate::types::{
-    AccountKind, AccountStatus, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try,
+    AccountKind, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
 use crate::upload::{SendBody, Unread, Upload};
-use crate::{App, Snapshot, chain, now_ms, proxy_for};
+use crate::{App, Snapshot, chain, now_ms};
 
 const FIRST_EVENT: Duration = Duration::from_secs(120);
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
 const STREAM_BUDGET: Duration = Duration::from_secs(240);
 const PLAIN_BUDGET: Duration = Duration::from_secs(600);
-const LONGEST_WAIT_MS: i64 = 5_000;
 /// 非流式正文收到这么多还没完，就不再等，直接提交。
 const MAX_WHOLE: usize = 32 * 1024 * 1024;
 /// 上游错误正文读这么多就够判定了，剩下的边收边交给客户端。
@@ -50,12 +51,11 @@ pub(crate) struct Engine {
     /// 用过的本地端口，一个端口一位。响应来自见过的端口，说明是复用的连接。
     /// 系统重新分配同一个端口时会误判成复用，后果只是多允许一次重放。
     ports: Box<[AtomicU64]>,
-    logins: Logins,
 }
 
 impl Engine {
     pub(crate) fn new(app: Arc<App>) -> Engine {
-        Engine { app, ports: (0..1024).map(|_| AtomicU64::new(0)).collect(), logins: Logins::new() }
+        Engine { app, ports: (0..1024).map(|_| AtomicU64::new(0)).collect() }
     }
 
     /// 记下连接的本地端口，返回之前是否见过。
@@ -147,6 +147,7 @@ pub(crate) async fn forward(
         complete: false,
         body_bytes: 0,
         headers,
+        login: login.authorization.as_ref().map_or(0, |v| app.secrets.fingerprint(v.as_bytes())),
         models: Vec::new(),
     };
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
@@ -252,10 +253,9 @@ pub(crate) async fn forward(
         first: None,
         unknown: false,
         renewed: false,
+        version: 0,
         waited: false,
         stripped: None,
-        login_refused: false,
-        login_until: 0,
         empty: None,
         error: None,
         lost: None,
@@ -338,12 +338,10 @@ struct Flow<'a> {
     /// “结果未知”的那一次重放已经用掉。
     unknown: bool,
     renewed: bool,
+    version: u32,
     waited: bool,
     /// 剥掉加密推理后的正文，和模型名在里面的位置。
     stripped: Option<(Bytes, Option<Range<usize>>)>,
-    login_refused: bool,
-    /// 客户端自己的登录什么时候恢复。0 表示没有在冷却。
-    login_until: i64,
     /// 最近一次空回复，和最近一个真实的错误响应。
     empty: Option<Box<Answer>>,
     error: Option<Box<Answer>>,
@@ -390,67 +388,11 @@ impl Flow<'_> {
 
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
     async fn choose(&mut self) -> Result<Pick, i64> {
-        loop {
-            let now = now_ms();
-            let RequestRecord { req, skipped, .. } = self.log.record();
-            match self.route.next(req, &self.tried, &self.snapshot.plugins, now, skipped) {
-                Ok(pick) => {
-                    if pick.account.kind != AccountKind::ClientLogin {
-                        return Ok(pick);
-                    }
-                    match self.login_usable(&pick, now) {
-                        Ok(()) => return Ok(pick),
-                        Err(reason) => {
-                            self.tried.push(pick.account.id);
-                            self.log.record().skipped.push((pick.account.id, reason.into()));
-                        }
-                    }
-                }
-                Err(until) => {
-                    let until = if until == 0 { self.login_until } else { until };
-                    let wait = until - now;
-                    if self.waited || until == 0 || wait > LONGEST_WAIT_MS {
-                        return Err(until);
-                    }
-                    // 新的一轮：刚才失败的账号也可能恢复了。
-                    self.waited = true;
-                    self.tried.clear();
-                    self.clock.pause();
-                    tokio::time::sleep(Duration::from_millis(wait.max(0) as u64)).await;
-                    self.clock.resume();
-                }
-            }
-        }
-    }
-
-    fn login_usable(&mut self, pick: &Pick, now: i64) -> Result<(), &'static str> {
-        let agent = match self.protocol {
-            Protocol::Messages => elaina_plugin::agent::CLAUDE_CODE,
-            Protocol::Responses => elaina_plugin::agent::CODEX,
-            Protocol::Chat | Protocol::Gemini => return Err("登录直通只支持 Claude Code 和 Codex"),
-        };
-        if pick.protocol != self.protocol || self.log.record().req.agent != agent {
-            self.login_refused = true;
-            return Err("不是对应的官方客户端");
-        }
-        let Some(login) = self.login_key() else {
-            self.login_refused = true;
-            return Err("客户端没有带自己的登录");
-        };
-        let model = pick.rename.as_deref().unwrap_or(&self.log.record().req.model).to_owned();
-        match self.engine.logins.cooling(login, &model, now) {
-            Some(until) => {
-                self.login_until = until;
-                Err("这个登录在冷却")
-            }
-            None => Ok(()),
-        }
-    }
-
-    /// 用客户端登录的 HMAC 区分账号。
-    fn login_key(&self) -> Option<u64> {
-        let value = self.login.authorization.as_ref()?;
-        Some(self.engine.app.secrets.fingerprint(value.as_bytes()))
+        self.clock.pause();
+        let RequestRecord { req, skipped, .. } = self.log.record();
+        let picked = self.route.pick(req, &self.tried, &self.snapshot.plugins, skipped, &mut self.waited).await;
+        self.clock.resume();
+        picked
     }
 
     async fn attempt(&mut self, pick: Pick, why: &'static str) -> Step {
@@ -459,11 +401,10 @@ impl Flow<'_> {
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         let target = pick.protocol;
-        let is_login = account.kind == AccountKind::ClientLogin;
         let started_ms = now_ms();
         let first = *self.first.get_or_insert(account.id);
-        if !self.tried.contains(&account.id) {
-            self.tried.push(account.id);
+        if !self.tried.contains(&pick.slot) {
+            self.tried.push(pick.slot);
         }
 
         let record = self.log.record();
@@ -500,7 +441,7 @@ impl Flow<'_> {
             turnstate_removed,
             losses: Vec::new(),
         };
-        let prefix = if is_login { engine.logins.prefix(target).unwrap_or_default() } else { pick.prefix.to_string() };
+        let prefix = pick.prefix.clone();
         self.log.begin(pick, entry, started_ms);
         if let Err(message) = allowed {
             // 跳过这种插件会串号，所以整个请求失败（R01）。
@@ -520,20 +461,20 @@ impl Flow<'_> {
             path.push_str(&self.query);
         }
 
-        if is_login {
-            self.login.apply(&mut headers);
-        } else {
-            match app.pool.auth(&account).await {
-                Ok(auth) => auth.apply(target, &mut headers),
-                Err(e) => {
-                    // 号池自己记着这个账号为什么取不到凭据，这里只换人。
-                    self.lost = Some((StatusCode::BAD_GATEWAY, e.to_string()));
-                    return self.end(outcome::ERROR, 31).err().unwrap_or(Step::Next);
-                }
+        match app.pool.auth(&account).await {
+            Ok(auth) => {
+                self.version = auth.version;
+                auth.apply(target, &mut headers);
+            }
+            Err(e) => {
+                // 号池自己记着这个账号为什么取不到凭据，这里只换人。
+                self.lost = Some((StatusCode::BAD_GATEWAY, e.to_string()));
+                return self.end(outcome::ERROR, 31).err().unwrap_or(Step::Next);
             }
         }
-        let own = account.config();
-        let proxy = proxy_for(&self.snapshot.config, &channel, &own.proxy);
+        if account.kind == AccountKind::ClientLogin {
+            self.login.apply(&mut headers);
+        }
         let request = upstream_uri(&format!("{prefix}{path}"), why == REPLAY, &mut headers).map(|uri| {
             let mut request = Request::new(body);
             *request.method_mut() = self.method.clone();
@@ -543,7 +484,7 @@ impl Flow<'_> {
         });
         self.sent += 1;
         self.sent_at = Instant::now();
-        let ready = app.upstreams.client(proxy).and_then(|client| Ok((client, request?)));
+        let ready = app.upstreams.for_account(&channel, &account).and_then(|client| Ok((client, request?)));
         let sent = match ready {
             Err(message) => Err((Lost::Connect, message)),
             Ok((client, request)) => {
@@ -671,6 +612,15 @@ impl Flow<'_> {
             let (headers, body) = (answer.head.headers.clone(), answer.error.clone());
             let op = self.log.record().req.operation;
             let seen = Seen { status, headers: &headers, body: &body, op, ..self.seen() };
+            if answer.head.status.is_redirection() {
+                // 跳转地址不能交给客户端：它会带着网关密钥和对话内容找过去。
+                let message = format!(
+                    "渠道「{}」的地址不对：上游返回 {status}，要求跳转到{}。网关不跟随跳转，请检查渠道地址",
+                    self.log.this().channel,
+                    origin(&headers).map_or_else(|| "别的路径".to_owned(), |to| format!(" {to}")),
+                );
+                return self.fail(seen, None, message).await;
+            }
             let message = rules::message(&body).unwrap_or_else(|| format!("上游返回 {status}"));
             return self.fail(seen, Some(answer), message).await;
         }
@@ -871,17 +821,12 @@ impl Flow<'_> {
         {
             self.renewed = true;
             self.clock.pause();
-            let renewed = self.engine.app.pool.renew(&account, account.version).await;
+            let renewed = self.engine.app.pool.renew(&account, self.version).await;
             self.clock.resume();
             if renewed.is_err() {
                 // 为什么刷新不了，号池记在账号状态里。
                 decision = classify(&Seen { renewed: true, ..seen });
             }
-        }
-        if self.log.kind() == AccountKind::ClientLogin
-            && let Some(login) = self.login_key()
-        {
-            self.engine.logins.cool(login, &self.log.this().model_sent, &decision);
         }
         self.log.punish(&decision);
         let pick = match self.end(outcome::ERROR, decision.rule) {
@@ -912,7 +857,7 @@ impl Flow<'_> {
             Next::SameOnce | Next::UnknownOnce if self.unknown => Step::Stop,
             Next::Candidate => Step::Next,
             Next::Route | Next::Endpoint => {
-                self.exclude(&pick);
+                self.route.exclude(pick.slot, decision.next, &mut self.tried);
                 Step::Next
             }
             Next::RefreshOnce => Step::Same(self.renewed_pick(pick), "refresh"),
@@ -923,7 +868,7 @@ impl Flow<'_> {
             }
             Next::UnknownOnce => {
                 self.unknown = true;
-                self.exclude(&pick);
+                self.route.exclude(pick.slot, Next::Route, &mut self.tried);
                 Step::Next
             }
         }
@@ -935,15 +880,6 @@ impl Flow<'_> {
             pick.account = account;
         }
         pick
-    }
-
-    /// 这个地址上的账号这一轮都不再选。
-    fn exclude(&mut self, pick: &Pick) {
-        for account in &pick.channel.accounts {
-            if !self.tried.contains(&account.id) {
-                self.tried.push(account.id);
-            }
-        }
     }
 
     /// 收完整个请求体。
@@ -1041,35 +977,22 @@ impl Flow<'_> {
         if let Some((status, message)) = self.lost.take() {
             return reject(self.log, status, message);
         }
-        if self.login_refused && until == 0 {
-            return reject(self.log, StatusCode::UNAUTHORIZED, "这个渠道需要客户端自己登录".into());
-        }
-        let status = if self.login_until > now || self.limited() {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        };
+        let RequestRecord { req, skipped, .. } = self.log.record();
+        let status = self.route.refusal(req, &self.snapshot.plugins, now);
+        let mut reasons: Vec<&str> = skipped.iter().map(|(_, why)| &**why).collect();
+        reasons.sort_unstable();
+        reasons.dedup();
         let message = match until - now {
+            _ if status == StatusCode::UNAUTHORIZED => "这个渠道需要客户端自己登录".to_owned(),
             wait @ 1.. => format!("能用的账号都在冷却，最早 {} 秒后恢复", (wait + 999) / 1000),
-            _ => "没有可用的账号".to_owned(),
+            _ if reasons.is_empty() => "没有可用的账号".to_owned(),
+            _ => format!("没有可用的账号：{}", reasons.join("；")),
         };
         let mut response = reject(self.log, status, message);
         if let Some(after) = retry_after {
             response.headers_mut().insert(RETRY_AFTER, after);
         }
         response
-    }
-
-    /// 跳过的账号是不是都因为限流或额度在冷却。
-    fn limited(&mut self) -> bool {
-        let pool = &self.engine.app.pool;
-        let skipped = &self.log.record().skipped;
-        !skipped.is_empty()
-            && skipped.iter().all(|(id, _)| {
-                let views = pool.get(*id).map(|account| pool.views(account.channel)).unwrap_or_default();
-                let status = views.into_iter().find(|v| v.id == *id).map(|v| v.status);
-                matches!(status, Some(AccountStatus::Cooling { rule: 20..=23, .. } | AccountStatus::Full))
-            })
     }
 
     /// 把一个响应交给客户端。之后不再换上游。
@@ -1120,6 +1043,15 @@ impl Flow<'_> {
         *response.headers_mut() = headers;
         response
     }
+}
+
+/// 跳转去的协议、主机和端口。跳到同一主机的别的路径时是 `None`。
+fn origin(headers: &HeaderMap) -> Option<String> {
+    let to = headers.get(LOCATION)?.to_str().ok()?;
+    let to = if to.starts_with("//") { format!("https:{to}") } else { to.to_owned() };
+    let uri: Uri = to.parse().ok()?;
+    let port = uri.port().map_or_else(String::new, |port| format!(":{port}"));
+    Some(format!("{}://{}{port}", uri.scheme_str()?, uri.host()?))
 }
 
 /// 读错误正文的开头。读不完的留给客户端接着收。

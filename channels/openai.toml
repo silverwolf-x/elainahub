@@ -1,0 +1,15 @@
+id = "openai"
+name = "OpenAI"
+base_url = "https://api.openai.com"
+hosts = ["api.openai.com"]
+models = ["gpt", "o1", "o3", "o4"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://api.openai.com/v1"
+responses = "https://api.openai.com/v1"
+
+[quirks]
+max_completion_tokens = true
+stream_options = true
+count_tokens = false

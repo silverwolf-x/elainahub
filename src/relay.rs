@@ -17,7 +17,7 @@ use tokio::runtime::Handle;
 use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::App;
-use crate::accounts::Account;
+use crate::accounts::{Account, Job};
 use crate::plugins::{Conversion, Converter, Ended};
 use crate::redact::{self, Known};
 use crate::route::Pick;
@@ -150,23 +150,25 @@ impl Log {
         let Some(record) = self.record.as_deref() else { return };
         let Some(this) = record.tries.last() else { return };
         let pick = &live.pick;
-        self.app.pool.succeed(&pick.account, &pick.channel, &this.model_sent, record.req.operation, headers);
+        let job = Job { model: &this.model_sent, op: record.req.operation, login: record.req.login };
+        self.app.pool.succeed(&pick.account, &pick.gate, &job, headers);
     }
 
-    /// 登录直通的账号不归号池管，冷却由调用方按凭据记。请求自己的错和还能就地修好的，不算账号的错。
+    /// 请求自己的错和还能就地修好的，不算账号的错。
     pub(crate) fn punish(&mut self, decision: &Decision) {
         let harmless = decision.scope == Scope::None
             && matches!(decision.next, Next::Stop | Next::SameOnce | Next::StripOnce | Next::RefreshOnce);
         let guessed = decision.scope != Scope::None && decision.until_ms.is_none();
         let enough = guessed && self.guesses >= MAX_GUESSES;
-        if harmless || enough || self.kind() == AccountKind::ClientLogin {
+        if harmless || enough {
             return;
         }
         self.guesses += u8::from(guessed);
         let (Some(live), Some(record)) = (&self.live, self.record.as_deref()) else { return };
         let Some(this) = record.tries.last() else { return };
-        let (pick, op) = (&live.pick, record.req.operation);
-        self.app.pool.punish(&pick.account, &pick.channel, &this.model_sent, op, decision, live.started_ms);
+        let pick = &live.pick;
+        let job = Job { model: &this.model_sent, op: record.req.operation, login: record.req.login };
+        self.app.pool.punish(&pick.account, &pick.gate, &job, decision, live.started_ms);
     }
 
     /// 当前这次尝试结束，每次尝试只有第一次调用有效。返回插件是否要求不算数，以及归还的候选。

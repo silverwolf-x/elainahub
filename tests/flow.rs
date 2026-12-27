@@ -102,6 +102,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
                         *response.body_mut() = Full::new(Bytes::from(format!("old zq7marble, {CANARY}")));
                         response.headers_mut().insert("x-echo", CANARY.parse().expect("header"));
+                    } else if path.starts_with("/moved/") {
+                        *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;
+                        response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
                     } else if path.starts_with("/bad/") {
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -184,6 +187,12 @@ fn channel(base: String) -> Value {
             "endpoints": [{"protocol": "messages", "status": "yes", "prefix": base, "reason": "test"}]
         }
     })
+}
+
+fn moved_channel(mock: &str) -> Value {
+    let mut moved = channel(format!("{mock}/moved/v1"));
+    moved["discovery"]["models"] = json!(["moved-model"]);
+    moved
 }
 
 fn slow_channel(mock: &str) -> Value {
@@ -278,6 +287,13 @@ fn failover_stream_usage_and_restart() {
         admin.admin(&gateway, "PATCH", &format!("/api/channels/{}", slow["id"]), json!({"key": "replaced"}));
         assert_eq!(sent.join().expect("request").0, 400);
     });
+    // 客户端拿到跳转就会带着网关密钥去别的主机，所以只能收到网关自己的错误。
+    api.admin(&gateway, "POST", "/api/channels", moved_channel(&mock));
+    let messages = format!("{}/v1/messages", gateway.url().split_once("/#t=").expect("url").0);
+    let headers = [("authorization", bearer.as_str())];
+    let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
+    assert_eq!(status, 502);
+    assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");

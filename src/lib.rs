@@ -49,8 +49,8 @@ use crate::plugins::Plugins;
 use crate::route::Routes;
 use crate::secrets::Secrets;
 use crate::store::Store;
-use crate::types::{Availability, Secret};
-use crate::upstream::Upstreams;
+use crate::types::{AccountKind, Secret};
+use crate::upstream::{HttpClient, Upstreams};
 
 /// Unix 毫秒。
 pub fn now_ms() -> i64 {
@@ -206,6 +206,7 @@ impl App {
         let routes = routes.and_then(|routes| file.commit(&next).map(|()| routes)).inspect_err(|_| {
             self.pool.sync(&file.now.channels);
         })?;
+        self.upstreams.set_fallback(&file.now.proxy);
         let plugins = plugins.rebuild(&file.now.features);
         let snapshot = Snapshot::new(file.now.clone(), routes, plugins, &self.secrets);
         snapshot.tune(&self.store);
@@ -224,26 +225,29 @@ impl App {
         Ok(())
     }
 
-    /// 给每个启用渠道的上游预建一条连接，走渠道自己的代理。
+    /// 给选路表里的每个上游预建一条连接。走账号自己的代理，绕过它就泄漏了真实 IP。
     pub(crate) fn warm(self: &Arc<Self>) {
-        let config = self.config();
-        let origin = |prefix: &str| {
-            let uri: Uri = prefix.parse().ok()?;
-            Some(format!("{}://{}/", uri.scheme_str()?, uri.authority()?))
-        };
         self.notices.retain(|code| !code.starts_with("warm."));
-        let mut targets = BTreeSet::new();
-        for channel in config.channels.iter().filter(|c| c.enabled) {
-            let Some(account) = channel.accounts.iter().find(|a| a.enabled) else { continue };
-            let proxy = proxy_for(&config, channel, &account.proxy);
-            let used = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No);
-            targets.extend(used.filter_map(|e| Some((origin(&e.prefix)?, proxy.to_owned()))));
-        }
-        for (origin, proxy) in targets {
+        let snapshot = self.snapshot();
+        let mut seen = BTreeSet::new();
+        for (channel, account, prefix) in snapshot.routes.origins() {
+            let Ok(uri) = prefix.parse::<Uri>() else { continue };
+            let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else { continue };
+            let origin = format!("{scheme}://{authority}/");
+            let own = account.config();
+            let proxy = proxy_for(&snapshot.config, channel, &own.proxy).to_owned();
+            if !seen.insert((origin.clone(), proxy, channel.allow_private, account.kind == AccountKind::ApiKey)) {
+                continue;
+            }
+            let client = self.upstreams.for_account(channel, account);
             let app = self.clone();
             tokio::spawn(async move {
                 let code = format!("warm.{origin}");
-                match app.connect(&origin, &proxy).await {
+                let warmed = match client {
+                    Ok(client) => connect(client, &origin).await,
+                    Err(why) => Err(why),
+                };
+                match warmed {
                     Ok(()) => app.notices.clear(&code),
                     Err(why) => app.notices.raise(
                         "info",
@@ -255,17 +259,16 @@ impl App {
             });
         }
     }
+}
 
-    async fn connect(&self, origin: &str, proxy: &str) -> Result<(), String> {
-        let client = self.upstreams.client(proxy)?;
-        let request = Request::builder().method(Method::HEAD).uri(origin).body(Bytes::new().into());
-        let request = request.map_err(|e| e.to_string())?;
-        let exchange = async {
-            let response = client.request(request).await.map_err(|e| chain(&e))?;
-            response.into_body().collect().await.map(|_| ()).map_err(|e| chain(&e))
-        };
-        tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| "10 秒超时".to_string())?
-    }
+async fn connect(client: HttpClient, origin: &str) -> Result<(), String> {
+    let request = Request::builder().method(Method::HEAD).uri(origin).body(Bytes::new().into());
+    let request = request.map_err(|e| e.to_string())?;
+    let exchange = async {
+        let response = client.request(request).await.map_err(|e| chain(&e))?;
+        response.into_body().collect().await.map(|_| ()).map_err(|e| chain(&e))
+    };
+    tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| "10 秒超时".to_string())?
 }
 
 /// 账号的代理优先，其次渠道，最后全局。
@@ -346,8 +349,22 @@ impl Gateway {
         let addr = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
         let store = Store::open(&data_dir, secrets.clone()).map_err(|e| format!("无法启动日志线程：{e}"))?;
         let upstreams = Arc::new(Upstreams::new());
+        upstreams.set_fallback(&config.proxy);
         let pool = Pool::new(secrets.clone(), upstreams.clone());
         pool.sync(&config.channels);
+        let saved = store.health().unwrap_or_else(|e| {
+            notices.raise(
+                "warn",
+                "health",
+                format!("读不出上次存下的冷却，限流中的账号可能会多试一次：{e}"),
+                format!("Saved cooldowns could not be read, so a rate-limited account may be tried once more: {e}"),
+            );
+            Vec::new()
+        });
+        pool.keep_health(saved, {
+            let store = store.clone();
+            move |row| store.put_health(row)
+        });
         let plugins = Plugins::load(&data_dir, &config.features);
         plugins.attach(secrets.clone());
         let routes = match Routes::build(&config, &pool) {
@@ -391,6 +408,7 @@ impl Gateway {
             app.warm();
             Plugins::start(&app);
         }
+        runtime.spawn(app.pool.background());
         Ok(Gateway { runtime, app, stop, serving, _claim: claim })
     }
 

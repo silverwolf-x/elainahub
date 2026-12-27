@@ -279,6 +279,7 @@ fn list_models(snapshot: &Snapshot, client: &Client, id: u64, agent: u8, headers
         complete: true,
         body_bytes: 0,
         headers,
+        login: 0,
         models: snapshot.routes.names.iter().filter(|name| client.allows(name)).cloned().collect(),
     };
     match snapshot.plugins.request(&mut req) {

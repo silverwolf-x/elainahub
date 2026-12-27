@@ -112,6 +112,7 @@ pub static RULES: &[Rule] = rules! {
     };
     40 AccountModel Candidate   cool(600, 21600, 1), "模型不存在或没有权限", |f| f.no_model();
     43 None         Route       None,               "地址不存在（404），请检查渠道地址", |f| f.seen.status == 404;
+    44 None         Route       None,               "上游要求跳转，请检查渠道地址", |f| (300..400).contains(&f.seen.status);
     34 Account      Candidate   cool(300, 3600, 1), "被拒绝（403）", |f| f.seen.status == 403;
     41 None         StripOnce   None,               "加密的推理内容被拒，去掉后重试", |f| {
         !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
