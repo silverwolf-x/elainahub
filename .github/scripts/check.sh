@@ -140,8 +140,10 @@ job_exe() {
   release --bin elainahub
 }
 
+# 压测程序只用标准库，直接用 rustc 编，测的是现成的主程序。参数是 elainahub.exe 的路径。
 job_bench() {
-  release --example bench
+  rustc --edition 2024 -O -D warnings examples/bench.rs -o "$RUNNER_TEMP/bench.exe"
+  "$RUNNER_TEMP/bench.exe" "$1" --quick | tee -a "$GITHUB_STEP_SUMMARY"
 }
 
 # 清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。

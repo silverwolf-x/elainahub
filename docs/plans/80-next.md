@@ -60,7 +60,7 @@
 
 ### E 压测和清理
 
-- `bench` 不再链接网关，改为启动编译好的 `elainahub.exe --headless` 来测。现在是 269 秒，其中 238 秒在编译，要降到 27 秒以内。
+- `bench` 不再链接网关，改为启动编译好的 `elainahub.exe --headless` 来测。现在是 269 秒，其中 238 秒在编译，要降到 27 秒以内。`bench.rs` 只用标准库，用 rustc 直接编；内存分配次数和最小中转对照不再测。CI 用 `--quick`（次数十分之一），完整次数手动跑。
 - 删掉 `ft-lattice` 和发布附件里的 `bench.exe`。
 
 ### G Codex 防降智

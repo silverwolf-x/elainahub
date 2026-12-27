@@ -22,7 +22,7 @@
 | `lint` | 格式、全部目标的 clippy，再在一个插件都不带时查一遍。格式不对时给 fmt.patch | 跑 | 跑 | 跑 |
 | `test` | 全部测试，附不优化的 elainahub.exe | 跑 | 跑 | 跑，另加文档测试 |
 | `bare` | 一个插件都不带时的转发测试 | 跑 | 跑 | 跑 |
-| `exe`、`dll`、`bench` | 主程序、全部插件 DLL、压测程序 | 不跑 | 跑，不做 LTO | 跑，做 LTO |
+| `exe`、`dll` | 主程序、全部插件 DLL。做了 LTO 时，`exe` 编完就地快速压测一遍 | 不跑 | 跑，不做 LTO | 跑，做 LTO |
 | `rest` | 默认插件逐个去掉各跑一次 clippy，分给三台机器 | 不跑 | 不跑 | 跑 |
 | `package` | 用 `exe` 和 `dll` 的产物装配便携包、插件包、安装包 | 不跑 | 不跑 | 跑 |
 
@@ -38,7 +38,7 @@
 
 主程序的源码里没有按插件写的条件编译，登记表由 `build.rs` 生成。所以一个插件都不带能编译，去掉其中一个几乎必然也能编译。
 
-PR 里要拿安装包或压测程序，就手动触发一次：`gh workflow run build.yml --ref 分支名 -f full=true`。
+PR 里要拿安装包，就手动触发一次：`gh workflow run build.yml --ref 分支名 -f full=true`。
 
 产物不再打包，`gh run download` 取不了，用 API：
 
@@ -49,7 +49,7 @@ gh api repos/silverwolf-x/elainahub/actions/artifacts/ID/zip > 文件名
 
 ## 跨运行复用编译结果
 
-除 `package` 外都用 `.github/scripts/check.sh`。s1 和 main 每次推送后保存整个 `target/`，包括增量数据。PR 从最近一份接着编译，自己不保存。`rest` 读 `lint` 的缓存，`bench` 读 `exe` 的。不同 LTO 的产物不能共用，缓存分开存。
+除 `package` 外都用 `.github/scripts/check.sh`。s1 和 main 每次推送后保存整个 `target/`，包括增量数据。PR 从最近一份接着编译，自己不保存。`rest` 读 `lint` 的缓存。不同 LTO 的产物不能共用，缓存分开存。
 
 - cargo 按修改时间判断要不要重编，而检出的文件时间都是现在。存缓存时用 `git ls-tree` 记下每个文件的哈希，恢复后把没变的文件和目录改回 2000 年。cargo 的 `checksum-freshness` 能做同样的事，但只有 nightly 能用。
 - 工具链单独存一份缓存，所有 job 共用，恢复到 D 盘。它在 C 盘上第一次读要十几秒。s1 和 main 推送时，如果 runner 预装的 stable 换了，就换成新的。

@@ -40,7 +40,6 @@ ft-facts = ["dep:ft-facts"]
 ft-fingerprint = ["dep:ft-fingerprint"]
 ft-headers = ["dep:ft-headers"]
 ft-key-budget = ["dep:ft-key-budget"]
-ft-lattice = ["dep:ft-lattice"]
 ft-loss-report = ["dep:ft-loss-report"]
 ft-model-check = ["dep:ft-model-check"]
 ft-quota-window = ["dep:ft-quota-window"]
@@ -71,7 +70,6 @@ ft-facts = { path = "plugins/ft-facts", optional = true }
 ft-fingerprint = { path = "plugins/ft-fingerprint", optional = true }
 ft-headers = { path = "plugins/ft-headers", optional = true }
 ft-key-budget = { path = "plugins/ft-key-budget", optional = true }
-ft-lattice = { path = "plugins/ft-lattice", optional = true }
 ft-loss-report = { path = "plugins/ft-loss-report", optional = true }
 ft-model-check = { path = "plugins/ft-model-check", optional = true }
 ft-quota-window = { path = "plugins/ft-quota-window", optional = true }
