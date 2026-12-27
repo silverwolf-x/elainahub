@@ -13,8 +13,8 @@ inputs() {
   git ls-tree -r HEAD | grep -E $'\t(.*Cargo\\.toml|\\.cargo/.*|\\.github/(workflows/build\\.yml|scripts/check\\.sh))$'
 }
 
-# 工具链在 C 盘，第一次读要十几秒，比编译还慢。所以和 target/ 一起进缓存，恢复到 D 盘。
-# PR 直接用缓存里的，版本总和缓存里的产物一致。其他触发看预装的 stable 换了没有。
+# 工具链在 C 盘，第一次读要十几秒，比编译还慢。所以单独存一份缓存，恢复到 D 盘。
+# PR 直接用缓存里的，版本和缓存里的产物一致。其他触发看预装的 stable 换了没有。
 toolchain() {
   local home installed
   home=$(cygpath -u "$USERPROFILE")/.rustup
@@ -34,6 +34,7 @@ toolchain() {
     fi
   fi
   cygpath -w "$rust/bin" >> "$GITHUB_PATH"
+  echo "toolchain=$(< "$rust/installed")" >> "$GITHUB_OUTPUT"
 }
 
 restore() {
@@ -64,16 +65,16 @@ save() {
 
 # 编译一次，所有测试程序同时跑。工作目录和 cargo test 一样，是各自的包目录。
 run_tests() {
-  local list out failed=0 i=0 dir manifest exe
+  local list out failed=0 i=0 manifest exe
   local -a pids=() names=()
   out=$(mktemp -d)
   cargo test "$@" --no-run --message-format=json-render-diagnostics > "$out/build.json" || return 1
-  list=$(jq -r 'select(.profile.test and .executable) | [.manifest_path, .executable] | @tsv' "$out/build.json" | tr -d '\r')
+  # 反斜杠在这里一次换完。每个程序单独调 cygpath 要多花两秒。
+  list=$(jq -r 'select(.profile.test and .executable) | [.manifest_path, .executable] | map(gsub("\\\\"; "/")) | join("|")' "$out/build.json" | tr -d '\r')
   [[ -n $list ]] || { echo "没有编出测试程序"; return 1; }
-  while IFS=$'\t' read -r manifest exe; do
-    dir=$(cygpath -u "$manifest")
-    (cd "${dir%/*}" && "$(cygpath -u "$exe")") > "$out/$i" 2>&1 &
-    pids+=($!) names+=("$(basename "$exe")") i=$((i + 1))
+  while IFS='|' read -r manifest exe; do
+    (cd "${manifest%/*}" && "$exe") > "$out/$i" 2>&1 &
+    pids+=($!) names+=("${exe##*/}") i=$((i + 1))
   done <<< "$list"
   for i in "${!pids[@]}"; do
     if ! wait "${pids[i]}"; then failed=1; echo "::error::测试失败：${names[i]}"; cat "$out/$i"; fi
@@ -88,7 +89,14 @@ job_lint() {
   cargo fmt --all
   git diff --exit-code --output=fmt.patch || { failed=1; echo "::error::格式不对，补丁在 fmt.patch"; }
   cargo clippy --workspace --all-targets --features sample -- -D warnings || failed=1
+  # 一个插件都不带。
+  cargo clippy --no-default-features --all-targets -- -D warnings || failed=1
   return $failed
+}
+
+# 先编译好，程序就能在跑测试的同时上传。
+build_test() {
+  cargo test --workspace --tests --features sample --no-run
 }
 
 job_test() {
@@ -97,12 +105,9 @@ job_test() {
   if [[ $LTO != off ]]; then cargo test --workspace --doc --features sample; fi
 }
 
-# 一个插件都不带。
+# 一个插件都不带，照样能转发。
 job_bare() {
-  local failed=0
-  cargo clippy --no-default-features --all-targets -- -D warnings || failed=1
-  run_tests --no-default-features --test flow || failed=1
-  return $failed
+  run_tests --no-default-features --test flow
 }
 
 # 默认插件逐个去掉。组合分给几台机器，参数是“第几台/共几台”。每种组合只编译一次，不用增量。
