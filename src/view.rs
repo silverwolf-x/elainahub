@@ -118,8 +118,11 @@ fn numbers(panel: &Panel) -> View {
 fn route(panel: &Panel, last: &Recent) -> View {
     let running = !panel.running.is_empty();
     let line = || view().flex_1().h(px(2.0)).bg(if running { ACCENT } else { LINE });
-    let (from, channel) =
-        if running { ("客户端".to_owned(), panel.running.join("、")) } else { (last.client.clone(), last.channel.clone()) };
+    let (from, channel) = if running {
+        ("客户端".to_owned(), panel.running.join("、"))
+    } else {
+        (last.client.clone(), last.channel.clone())
+    };
     let under = if running { "正在进行".to_owned() } else { format!("{} · {}", last.model, spent(last)) };
     card()
         .gap(px(8.0))
@@ -175,11 +178,11 @@ fn footer(window: usize) -> View {
             .hover(|s| s.opacity(0.85))
             .child(text(label).text_color(if primary { ON_ACCENT } else { TEXT }))
     };
-    view()
-        .flex_row()
-        .justify_between()
-        .child(one("打开管理页", true, Action::Open(None)))
-        .child(one("退出", false, Action::Quit))
+    view().flex_row().justify_between().child(one("打开管理页", true, Action::Open(None))).child(one(
+        "退出",
+        false,
+        Action::Quit,
+    ))
 }
 
 fn spent(one: &Recent) -> String {

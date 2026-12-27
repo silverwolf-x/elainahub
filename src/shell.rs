@@ -207,7 +207,10 @@ fn browse(hwnd: HWND, url: &str) {
     let code = unsafe { ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(url), none, none, SW_SHOWNORMAL) };
     // By contract a result above 32 is success.
     if code.0 as usize <= 32 {
-        message_box(&format!("打不开浏览器（错误码 {}）。请在一分钟内复制这个网址，自己打开：\n{url}", code.0 as usize));
+        message_box(&format!(
+            "打不开浏览器（错误码 {}）。请在一分钟内复制这个网址，自己打开：\n{url}",
+            code.0 as usize
+        ));
     }
 }
 
@@ -579,11 +582,7 @@ pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool
     result
 }
 
-fn create(
-    instance: &Instance,
-    autostart: String,
-    notes: mpsc::Receiver<(String, String)>,
-) -> Result<Rc<App>, String> {
+fn create(instance: &Instance, autostart: String, notes: mpsc::Receiver<(String, String)>) -> Result<Rc<App>, String> {
     let failed = |e: windows::core::Error| format!("无法创建窗口：{e}");
     unsafe {
         OleInitialize(None).map_err(|e| format!("无法初始化 OLE：{e}"))?;
