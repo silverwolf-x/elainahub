@@ -1,0 +1,76 @@
+# 加固：攻击脚本、插件全开对全关的压测、60 分钟浸泡、体积和内存，四项各占一台机器同时跑。只能手动触发，上游是本机的假服务。
+name: soak
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: 用哪次完整 build 的产物，不填就用这个分支最近的一次
+        type: string
+      minutes:
+        description: 浸泡几分钟
+        type: string
+        default: "60"
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  soak:
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [attack, bench, size, soak]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Get the built program
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: |
+          set -euo pipefail
+          node -v
+          api="repos/$GITHUB_REPOSITORY/actions"
+          # 只有完整运行才出便携包和压测程序。
+          read -r run id < <(gh api "$api/artifacts?name=elainahub-portable-x64.zip&per_page=100" |
+            jq -r '[.artifacts[] | select(if env.RUN == "" then .workflow_run.head_branch == env.GITHUB_REF_NAME else (.workflow_run.id | tostring) == env.RUN end)][0] | "\(.workflow_run.id // "") \(.id // "")"' | tr -d '\r')
+          [ -n "$id" ] || { echo "::error::没有便携包，先运行 gh workflow run build.yml --ref $GITHUB_REF_NAME -f full=true -f lto=fat"; exit 1; }
+          echo "产物来自 build 运行 $run" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/app" "$RUNNER_TEMP/out"
+          gh api "$api/artifacts/$id/zip" > "$RUNNER_TEMP/portable.zip"
+          7z x -y "-o$(cygpath -w "$RUNNER_TEMP/app")" "$(cygpath -w "$RUNNER_TEMP/portable.zip")" > /dev/null
+          mv "$RUNNER_TEMP/app/data/plugins" "$RUNNER_TEMP/dll"
+          if [ '${{ matrix.job }}' = bench ]; then
+            id=$(gh api "$api/runs/$run/artifacts?name=bench.exe" | jq -r '.artifacts[0].id // empty' | tr -d '\r')
+            [ -n "$id" ] || { echo "::error::运行 $run 没有 bench.exe"; exit 1; }
+            gh api "$api/artifacts/$id/zip" > "$RUNNER_TEMP/bench.exe"
+          fi
+      - name: Attack
+        if: matrix.job == 'attack'
+        run: node .github/scripts/attack.mjs "$RUNNER_TEMP/app/elainahub.exe" "$RUNNER_TEMP/dll" "$RUNNER_TEMP/out/attack.md"
+      - name: All plugins on against all off
+        if: matrix.job == 'bench'
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/bench.exe" --all-on "$(cygpath -w "$RUNNER_TEMP/dll")" | tee "$RUNNER_TEMP/out/bench.md"
+      - name: Size, cold start and memory
+        if: matrix.job == 'size'
+        run: node .github/scripts/soak.mjs size "$RUNNER_TEMP/app/elainahub.exe" "$RUNNER_TEMP/dll" "$RUNNER_TEMP/out"
+      - name: Soak
+        if: matrix.job == 'soak'
+        run: node .github/scripts/soak.mjs run "$RUNNER_TEMP/app/elainahub.exe" "$RUNNER_TEMP/dll" "$RUNNER_TEMP/out" ${{ inputs.minutes || '60' }}
+      - if: always()
+        run: cat "$RUNNER_TEMP"/out/*.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.job }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error

@@ -1,11 +1,14 @@
 //! 直连与经网关的延迟对比。单个可执行文件，拷到别的机器上直接运行。
+//! `--all-on <外部插件目录>` 换成另一项：插件全关和全开轮流测，比延迟、CPU 时间和内存分配。
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::error::Error;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::thread;
@@ -32,6 +35,7 @@ static HEADED: AtomicU64 = AtomicU64::new(0);
 const MARK: &[u8] = b"\"content\":\"token";
 const CHAT: &str = "/v1/chat/completions";
 const RESPONSES: &str = "/v1/responses";
+const MESSAGES: &str = "/v1/messages";
 
 /// 从程序开始算起的纳秒数，各个线程可以直接相减。
 fn now() -> u64 {
@@ -146,12 +150,14 @@ fn pace(body: &[u8]) -> Option<(u64, usize)> {
     Some((gap.parse().ok()?, count.parse().ok()?))
 }
 
-fn mock_reply(conn: &mut Conn, responses: bool, pace: Option<(u64, usize)>) -> io::Result<()> {
+fn mock_reply(conn: &mut Conn, line: &str, pace: Option<(u64, usize)>) -> io::Result<()> {
     const HEADERS: &str = "HTTP/1.1 200 OK\r\nserver: mock\r\ndate: Thu, 01 Jan 2026 00:00:00 GMT\r\n\
         x-request-id: req_0123456789abcdef0123456789abcdef\r\ncf-ray: 8f0000000000abcd-SJC\r\n\
         cache-control: no-cache\r\n";
     let Some((gap, count)) = pace else {
-        let body = if responses {
+        let body = if line.contains(MESSAGES) {
+            r#"{"id":"msg_bench","type":"message","role":"assistant","model":"bench","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":1}}"#
+        } else if line.contains(RESPONSES) {
             r#"{"id":"resp_bench","object":"response","status":"completed","model":"bench","output":[{"type":"message","id":"msg_bench","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":12,"output_tokens":1,"total_tokens":13}}"#
         } else {
             r#"{"id":"chatcmpl-bench","object":"chat.completion","model":"bench","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":1,"total_tokens":13}}"#
@@ -180,12 +186,13 @@ fn mock_reply(conn: &mut Conn, responses: bool, pace: Option<(u64, usize)>) -> i
 }
 
 fn mock_serve(stream: TcpStream) -> io::Result<()> {
+    OURS.set(true);
     let mut conn = Conn::new(stream)?;
     let mut body = Vec::new();
     loop {
         let line = conn.message(&mut body)?;
         HEADED.store(conn.headed, Relaxed);
-        mock_reply(&mut conn, line.contains(RESPONSES), pace(&body))?;
+        mock_reply(&mut conn, &line, pace(&body))?;
     }
 }
 
@@ -222,9 +229,16 @@ fn request(arm: &Arm, case: &Case) -> Vec<u8> {
     let prefix = format!(r#"{{"model":"{model}","stream":{stream},{open}"#);
     let fill = case.size.saturating_sub(prefix.len() + close.len());
     let body = format!("{prefix}{}{close}", "x".repeat(fill));
+    // Messages 请求装作 Claude Code，认客户端和粘性会话的插件才有活干。
+    let agent = match *path {
+        MESSAGES => {
+            "claude-cli/2.0.0 (external, cli)\r\nx-claude-code-session-id: 0b7a8c15-a198-4840-9a35-a5f7fcde9206"
+        }
+        _ => "elainahub-bench/1",
+    };
     format!(
         "POST {path} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {key}\r\n\
-         content-type: application/json\r\naccept: application/json\r\nuser-agent: elainahub-bench/1\r\n\
+         content-type: application/json\r\naccept: application/json\r\nuser-agent: {agent}\r\n\
          x-stainless-lang: js\r\nx-stainless-os: Windows\r\nx-stainless-arch: x64\r\n\
          x-stainless-runtime: node\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
@@ -556,7 +570,7 @@ fn admin(conn: &mut Conn, addr: &str, token: &str, method: &str, path: &str, bod
     serde_json::from_slice(&out).map_err(|e| format!("{method} {path} 返回的不是 JSON：{e}"))
 }
 
-const MODELS: [&str; 3] = ["bench", "bench-g0x200", "bench-g1000x10"];
+const MODELS: [&str; 4] = ["bench", "bench-g0x200", "bench-g1000x10", "bench-g1000x210"];
 
 /// 在本进程里跑的一个网关。
 struct Local {
@@ -586,7 +600,7 @@ fn start_gateway(dir: &Path, mock: &str, plugins: bool) -> Result<Local, String>
         "discovery": {
             "base_url": base,
             "vendor": "other",
-            "endpoints": [endpoint("chat"), endpoint("responses")],
+            "endpoints": [endpoint("chat"), endpoint("responses"), endpoint("messages")],
             "models": MODELS,
             "quota": [],
             "hidden_tokens": null,
@@ -628,6 +642,327 @@ fn log_report(local: &Local, dir: &Path, sent: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// 数网关的线程分配了几次内存。平时只多一次读标志。
+struct Counting;
+
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// 压测客户端和模拟上游自己的线程，不算。
+    static OURS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn note_allocation() {
+    if COUNTING.load(Relaxed) && !OURS.try_with(Cell::get).unwrap_or(true) {
+        ALLOCATED.fetch_add(1, Relaxed);
+    }
+}
+
+// SAFETY: 参数原样交给系统分配器，只多数一次。
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note_allocation();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(at, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        note_allocation();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        note_allocation();
+        unsafe { System.realloc(at, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn GetCurrentThread() -> isize;
+    fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
+    fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+}
+
+/// 本进程所有线程用掉的 CPU 周期。`GetProcessTimes` 按 15.6 毫秒的时钟抽样，量不了微秒。
+fn process_cycles() -> u64 {
+    let mut cycles = 0;
+    // SAFETY: 伪句柄总是有效，指针指向活着的变量。
+    let ok = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
+    assert_ne!(ok, 0, "读取进程周期数失败：{}", io::Error::last_os_error());
+    cycles
+}
+
+/// 每微秒多少周期。空转 5 次各 50 毫秒，取最大的：被打断只会让它变小。
+fn cycles_per_us() -> f64 {
+    let read = || {
+        let mut cycles = 0;
+        // SAFETY: 同上。
+        let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+        assert_ne!(ok, 0, "读取线程周期数失败：{}", io::Error::last_os_error());
+        cycles
+    };
+    let once = |_| {
+        let (from, start) = (read(), Instant::now());
+        while start.elapsed() < Duration::from_millis(50) {
+            std::hint::spin_loop();
+        }
+        (read() - from) as f64 / (start.elapsed().as_secs_f64() * 1e6)
+    };
+    (0..5).map(once).fold(0.0, f64::max)
+}
+
+/// 前三个一按按钮就花钱，sample 是写插件的例子，都不开。
+const LEFT_OUT: [&str; 4] = ["ft-anchor", "probe", "replay", "sample"];
+/// 架构第 22 节：全开比全关，每个直通请求多花的 CPU 不合格线。
+const CPU_LIMIT_US: f64 = 100.0;
+const PAIRS: usize = 8;
+/// 等写线程把日志写完，它的 CPU 也算在请求头上。
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// 打开或关掉所有不花钱的插件，返回开着几个。
+fn switch(control: &mut Conn, local: &Local, on: bool) -> Result<usize, String> {
+    let list = admin(control, &local.addr, &local.token, "GET", "/api/plugins", "")?;
+    let mut running = 0;
+    for plugin in list["items"].as_array().ok_or("插件列表格式不符")? {
+        let id = plugin["id"].as_str().ok_or("插件没有编号")?;
+        let on = on && !LEFT_OUT.contains(&id);
+        let (action, body) =
+            if on { ("enable", json!({"sha256": plugin["sha256"]}).to_string()) } else { ("disable", "{}".into()) };
+        let path = format!("/api/plugins/{id}/{action}");
+        let now = admin(control, &local.addr, &local.token, "POST", &path, &body)?;
+        if on && now["stopped"] != "" {
+            return Err(format!("插件 {id} 没有运行：{}", now["stopped"]));
+        }
+        running += usize::from(on);
+    }
+    Ok(running)
+}
+
+fn exchange(arm: &mut Arm, req: &[u8], case: &Case, body: &mut Vec<u8>, out: &mut Samples) -> Result<(), String> {
+    match case.chunks {
+        0 => plain(arm, req, 0, body, out),
+        count => stream(arm, req, count, body, out),
+    }
+}
+
+/// 流每多一块，多几次内存分配：长短两种流相减，剩下的就是多出来的 200 块花的。
+fn per_chunk(arm: &mut Arm, paced: &[Case; 2], body: &mut Vec<u8>) -> Result<f64, String> {
+    let mut counts = [0.0; 2];
+    for (count, case) in counts.iter_mut().zip(paced) {
+        let req = request(arm, case);
+        exchange(arm, &req, case, body, &mut Samples::default())?;
+        thread::sleep(SETTLE);
+        ALLOCATED.store(0, Relaxed);
+        COUNTING.store(true, Relaxed);
+        exchange(arm, &req, case, body, &mut Samples::default())?;
+        COUNTING.store(false, Relaxed);
+        *count = ALLOCATED.load(Relaxed) as f64;
+    }
+    Ok((counts[1] - counts[0]) / 200.0)
+}
+
+/// 第 22 节的不合格线，微秒：附加延迟的中位数和 p99。没有定的是无穷大。
+type Limits = (f64, f64);
+
+/// 插件全关和全开轮流测。每轮两边各跑一遍，先后顺序逐轮对调，机器忽快忽慢时两边一起变。
+fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
+    let io_err = |e: io::Error| e.to_string();
+    let folder = dir.join("plugins");
+    std::fs::create_dir_all(&folder).map_err(io_err)?;
+    for entry in std::fs::read_dir(dlls).map_err(io_err)? {
+        let from = entry.map_err(io_err)?.path();
+        if let Some(name) = from.file_name().filter(|_| from.extension().is_some_and(|e| e == "dll")) {
+            std::fs::copy(&from, folder.join(name)).map_err(io_err)?;
+        }
+    }
+    OURS.set(true);
+    let rate = cycles_per_us();
+    let mock = start_mock(0).map_err(io_err)?;
+    let local = start_gateway(dir, &mock, true)?;
+    let mut control = Conn::connect(&local.addr).map_err(io_err)?;
+    let mut ask = |method: &str, path: &str, body: &Value| {
+        admin(&mut control, &local.addr, &local.token, method, path, &body.to_string())
+    };
+    // 两个账号，选账号的插件才有得选。预算只为让插件真的去数。
+    let upstream = ask("GET", "/api/state", &json!({}))?["channels"][0]["id"].clone();
+    ask("POST", &format!("/api/upstreams/{upstream}/accounts"), &json!({"keys": "not-a-real-key-2"}))?;
+    let revision = ask("GET", "/api/state", &json!({}))?["revision"].clone();
+    let budget = json!({"feature.ft-key-budget.day_requests": {"default": 1_000_000_000}});
+    ask("PATCH", "/api/config", &json!({"revision": revision, "set": budget}))?;
+
+    let case = |name, path, model, size, chunks, block| Case {
+        name,
+        path,
+        model,
+        size,
+        chunks,
+        pause: 0,
+        rounds: PAIRS,
+        block,
+    };
+    let none = f64::INFINITY;
+    let cases: [(Case, Limits); 5] = [
+        (case("Chat 1 KB", CHAT, "bench", 1 << 10, 0, 1000), (250.0, 500.0)),
+        (case("Messages 1 KB", MESSAGES, "bench", 1 << 10, 0, 1000), (250.0, 500.0)),
+        (case("Chat 1 MiB", CHAT, "bench", 1 << 20, 0, 60), (5000.0, none)),
+        (case("Messages 1 MiB", MESSAGES, "bench", 1 << 20, 0, 60), (5000.0, none)),
+        (case("Chat 流式 200 块，首块", CHAT, "bench-g0x200", 1 << 10, 200, 100), (none, 500.0)),
+    ];
+    let paced =
+        [case("短流", CHAT, "bench-g1000x10", 1 << 10, 10, 1), case("长流", CHAT, "bench-g1000x210", 1 << 10, 210, 1)];
+
+    let mut direct = Arm::new("直连", &mock, "x")?;
+    let mut proxied = Arm::new("网关", &local.addr, &local.key)?;
+    let mut body = Vec::new();
+    let mut alone: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
+    let mut through: Vec<[Vec<f64>; 2]> = vec![Default::default(); cases.len()];
+    let mut cpu: Vec<[Vec<f64>; 2]> = vec![Default::default(); cases.len()];
+    let mut idle: [Vec<f64>; 2] = Default::default();
+    let mut allocated: [Vec<f64>; 2] = Default::default();
+    let mut running = 0;
+    let used = |from: u64| (process_cycles() - from) as f64 / rate;
+    // 第 0 轮是预热，不算。
+    for round in 0..=PAIRS {
+        for on in [round % 2 == 1, round % 2 == 0] {
+            let side = usize::from(on);
+            running = running.max(switch(&mut control, &local, on)?);
+            thread::sleep(SETTLE);
+            let from = process_cycles();
+            thread::sleep(SETTLE);
+            if round > 0 {
+                idle[side].push(used(from) / SETTLE.as_secs_f64());
+            }
+            for (at, (case, _)) in cases.iter().enumerate() {
+                let (straight, req) = (request(&direct, case), request(&proxied, case));
+                for _ in 0..case.block / 10 {
+                    exchange(&mut proxied, &req, case, &mut body, &mut Samples::default())?;
+                }
+                thread::sleep(SETTLE);
+                let (mut with, mut without) = (Samples::default(), Samples::default());
+                let from = process_cycles();
+                for _ in 0..case.block {
+                    exchange(&mut proxied, &req, case, &mut body, &mut with)?;
+                }
+                thread::sleep(SETTLE);
+                let spent = used(from) / case.block as f64;
+                for _ in 0..case.block / 2 {
+                    exchange(&mut direct, &straight, case, &mut body, &mut without)?;
+                }
+                if round > 0 {
+                    let took = |s: Samples| if case.chunks > 0 { s.first } else { s.total };
+                    cpu[at][side].push(spent);
+                    through[at][side].extend(took(with));
+                    alone[at].extend(took(without));
+                }
+            }
+            let each = per_chunk(&mut proxied, &paced, &mut body)?;
+            if round > 0 {
+                allocated[side].push(each);
+            }
+        }
+    }
+    // 最小中转只转发，它的次数就是 hyper 和运行时自己的。
+    let relay = start_relay(&mock, false).map_err(io_err)?;
+    let bare = per_chunk(&mut Arm::new("最小中转", &relay.0, "x")?, &paced, &mut body)?;
+    drop(relay);
+    // 重新打开，插件自己的计数从零开始，只看一种请求。
+    let (split, _) = &cases[1];
+    switch(&mut control, &local, false)?;
+    switch(&mut control, &local, true)?;
+    let req = request(&proxied, split);
+    for _ in 0..split.block {
+        exchange(&mut proxied, &req, split, &mut body, &mut Samples::default())?;
+    }
+    thread::sleep(SETTLE);
+    let state = admin(&mut control, &local.addr, &local.token, "GET", "/api/state", "")?;
+    local.gateway.shutdown();
+
+    let limit = |v: f64| if v.is_finite() { format!("{v:.0}") } else { "没有定".into() };
+    println!("\n插件全关对全开（开 {running} 个）。{PAIRS} 轮，每轮两边各测一遍，先后逐轮对调。单位微秒。");
+    println!("附加延迟是经网关减直连，只报告，不判定：公用机器的底噪到 500 微秒。\n");
+    println!("| 场景 | 直连 p50 / p99 | 全关多出 p50 / p99 | 全开多出 p50 / p99 | 不合格线 p50 / p99 |");
+    println!("|---|---|---|---|---|");
+    for (((case, limits), alone), [off, on]) in cases.iter().zip(&mut alone).zip(&mut through) {
+        let [d, off, on] = [alone, off, on].map(|v| (percentile(v, 50), percentile(v, 99)));
+        println!(
+            "| {} | {:.0} / {:.0} | {:.0} / {:.0} | {:.0} / {:.0} | {} / {} |",
+            case.name,
+            d.0,
+            d.1,
+            off.0 - d.0,
+            off.1 - d.1,
+            on.0 - d.0,
+            on.1 - d.1,
+            limit(limits.0),
+            limit(limits.1),
+        );
+    }
+    println!("\nCPU 时间是整个进程的，含写日志的线程，也含压测客户端和模拟上游。后两样两边一样多，相减就没了。\n");
+    println!("| 场景 | 全关 | 全开 | 多花，{PAIRS} 轮的中位数 | 最小到最大 | 不合格线 | 理想值 | 结果 |");
+    println!("|---|---|---|---|---|---|---|---|");
+    let mut good = true;
+    for ((case, _), [off, on]) in cases.iter().zip(&mut cpu) {
+        let mut more: Vec<f64> = off.iter().zip(on.iter()).map(|(off, on)| on - off).collect();
+        let mid = percentile(&mut more, 50);
+        good &= mid <= CPU_LIMIT_US;
+        println!(
+            "| {} | {:.1} | {:.1} | {mid:.1} | {:.1} 到 {:.1} | {CPU_LIMIT_US:.0} | 30 | {} |",
+            case.name,
+            percentile(off, 50),
+            percentile(on, 50),
+            more[0],
+            more[more.len() - 1],
+            if mid <= CPU_LIMIT_US { "合格" } else { "不合格" },
+        );
+    }
+    let [off, on] = idle.map(|mut v| percentile(&mut v, 50));
+    println!("\n没有请求时每秒用的 CPU：全关 {off:.0} 微秒，全开 {on:.0} 微秒。\n");
+    let [off, on] = allocated.map(|mut v| percentile(&mut v, 50));
+    println!(
+        "直通流每多一块多几次内存分配（不合格线 0）：全关 {off:.3}，全开 {on:.3}，最小中转 {bare:.3}。外部 DLL 自己的分配数不到。\n"
+    );
+    let plugins = state["plugins"].as_array().ok_or("状态里没有插件")?;
+    let number = |plugin: &Value, key: &str| plugin[key].as_f64().unwrap_or(f64::NAN);
+    let mut each: Vec<(f64, f64, &str)> = plugins
+        .iter()
+        .map(|p| (number(p, "calls") / split.block as f64, number(p, "mean_ns") / 1e3, p["id"].as_str().unwrap_or("?")))
+        .map(|(calls, took, id)| (calls * took, calls, id))
+        .filter(|(took, ..)| *took >= 0.1)
+        .collect();
+    each.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("{}，插件自己的调用每个请求共用多少微秒（抽样估算，不含写库和框架），小于 0.1 的不列：\n", split.name);
+    println!("| 插件 | 微秒 | 调用次数 |");
+    println!("|---|---|---|");
+    for (took, calls, id) in &each {
+        println!("| {id} | {took:.1} | {calls:.1} |");
+    }
+    println!(
+        "| 合计 | {:.1} | {:.1} |\n",
+        each.iter().map(|e| e.0).sum::<f64>(),
+        each.iter().map(|e| e.1).sum::<f64>()
+    );
+    for plugin in plugins {
+        if plugin["errors"] != 0 || plugin["enabled"] == true && plugin["stopped"] != "" {
+            good = false;
+            println!(
+                "插件 {} 出错 {} 次：{} {}",
+                plugin["id"], plugin["errors"], plugin["stopped"], plugin["last_error"]
+            );
+        }
+    }
+    println!("日志丢弃 {}，写失败 {}。", state["dropped"], state["write_errors"]);
+    if good && state["dropped"] == 0 && state["write_errors"] == 0 { Ok(()) } else { Err("有一项不合格".into()) }
+}
+
 fn run(dir: &Path) -> Result<(), String> {
     let io_err = |e: io::Error| e.to_string();
     let (mut port, mut targets) = (0, Vec::new());
@@ -638,6 +973,7 @@ fn run(dir: &Path) -> Result<(), String> {
             "--mock-port" => port = value()?.parse().map_err(|e| format!("端口不对：{e}"))?,
             // 另外起好的网关：名字=地址=客户端密钥。
             "--target" => targets.push(value()?),
+            "--all-on" => return compare(dir, Path::new(&value()?)),
             _ => return Err(format!("不认识的参数 {arg}")),
         }
     }
