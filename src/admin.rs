@@ -321,6 +321,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
 
         ("GET", ["requests"]) => query::requests(app, query),
         ("GET", ["requests", id]) => query::request(app, id),
+        ("GET", ["requests", id, "headers"]) => query::headers(app, id),
         ("GET", ["usage"]) => query::usage(app, query),
         ("GET", ["compare"]) => query::compare(app, query),
         ("GET", ["facts"]) => query::facts(app, query),

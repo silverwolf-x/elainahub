@@ -22,7 +22,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::client_login::Login;
 use crate::config::Channel;
 use crate::outgoing::{
-    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
+    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri, wire_headers,
 };
 use crate::plugins::Opening;
 use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
@@ -465,7 +465,8 @@ impl Flow<'_> {
             rule: 0,
             why,
             body_bytes: req.body_bytes,
-            req_headers: headers.clone(),
+            // 凭据加上以后、发送之前才抄下来。
+            req_headers: HeaderMap::new(),
             res_headers: HeaderMap::new(),
             events: Vec::new(),
             partial: false,
@@ -506,13 +507,18 @@ impl Flow<'_> {
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
         }
-        let request = upstream_uri(&format!("{prefix}{path}"), why == REPLAY, &mut headers).map(|uri| {
+        let url = format!("{prefix}{path}");
+        wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
+        let request = upstream_uri(&url, why == REPLAY, &mut headers).map(|uri| {
             let mut request = Request::new(body);
             *request.method_mut() = self.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
             request
         });
+        if let Ok(request) = &request {
+            self.log.this().req_headers = request.headers().clone();
+        }
         self.sent += 1;
         self.sent_at = Instant::now();
         let ready = app.upstreams.for_account(&channel, &account).and_then(|client| Ok((client, request?)));

@@ -10,9 +10,7 @@ use crate::config::FeatureConfig;
 use crate::mask;
 use crate::secrets::Secrets;
 
-const MAX_VALUE: usize = 256;
-/// 用户在 `record` 里点名要的头，放宽到这么长。
-const MAX_RECORDED: usize = 4096;
+const MAX_VALUE: usize = 4096;
 /// 一组头存下来的上限，超出的截断并标记。
 const MAX_TOTAL: usize = 16 * 1024;
 
@@ -27,25 +25,12 @@ pub enum Side {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
     Secret,
-    Identity,
     Signal,
     Unknown,
 }
 
 const SECRET_ENDS: [&str; 4] = ["key", "auth", "authorization", "token"];
-const SECRET_PARTS: [&str; 4] = ["secret", "password", "signature", "cookie"];
-const IDENTITY_PARTS: [&str; 8] =
-    ["account", "organization", "project", "session", "install", "conversation", "thread", "turn-state"];
-const IDENTITY: [&str; 8] = [
-    "x-forwarded-for",
-    "x-real-ip",
-    "forwarded",
-    "traceparent",
-    "x-client-request-id",
-    "x-claude-code-agent-id",
-    "x-codex-turn-metadata",
-    "x-codex-window-id",
-];
+const SECRET_PARTS: [&str; 5] = ["secret", "password", "signature", "cookie", "turn-state"];
 const SIGNAL_PARTS: [&str; 3] = ["ratelimit", "request-id", "x-stainless-"];
 const SIGNALS: [&str; 27] = [
     "accept",
@@ -81,8 +66,6 @@ fn classify(name: &str) -> Class {
     let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
     if is_secret(name) {
         Class::Secret
-    } else if IDENTITY.contains(&name) || has(&IDENTITY_PARTS) {
-        Class::Identity
     } else if SIGNALS.contains(&name) || has(&SIGNAL_PARTS) {
         Class::Signal
     } else {
@@ -112,7 +95,7 @@ static DEFAULT_RULES: HeaderRules = HeaderRules {
     enabled: true,
     keep_days: 14,
     show_unknown_response: true,
-    show_unknown_request: false,
+    show_unknown_request: true,
     record: Vec::new(),
 };
 
@@ -209,9 +192,8 @@ impl<'a> Known<'a> {
         let length = || format!("[{} 字节]", raw.len());
         let recorded = self.rules.record.iter().any(|r| r == name);
         let show = match classify(name) {
-            Class::Secret => return format!("[已隐藏，{} 字节]", raw.len()),
+            Class::Secret => return hidden(raw),
             _ if recorded => true,
-            Class::Identity => return format!("#{:016x}", self.secrets.fingerprint(raw)),
             Class::Signal => true,
             Class::Unknown if side == Side::Request => self.rules.show_unknown_request,
             Class::Unknown => self.rules.show_unknown_response,
@@ -221,7 +203,7 @@ impl<'a> Known<'a> {
             return length();
         }
         let text = if name == "location" { lossy.split(['?', '#']).next().unwrap_or_default() } else { lossy.as_ref() };
-        let mut text = cut(text.to_owned(), if recorded { MAX_RECORDED } else { MAX_VALUE });
+        let mut text = cut(text.to_owned(), MAX_VALUE);
         if matches!(lossy, Cow::Owned(_)) {
             text.push_str(" [含非 UTF-8 字节]");
         }
@@ -229,9 +211,28 @@ impl<'a> Known<'a> {
     }
 }
 
+/// 密钥只露末尾 4 个字符；短于 12 个字符的一个也不露。
+fn hidden(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let tail = text.char_indices().rev().nth(3).filter(|_| text.len() >= 12).map_or("", |(at, _)| &text[at..]);
+    format!("[已隐藏，{} 字节]{tail}", raw.len())
+}
+
+/// 这个存下来的值是不是遮过的。
+pub fn is_masked(value: &str) -> bool {
+    value.starts_with("[已隐藏") || value.starts_with('[') && value.ends_with(" 字节]")
+}
+
 /// 时间 O(头数 × (头名长 + 值长 × 密钥数))。在写线程上跑。
 pub fn redact(headers: &HeaderMap, known: &Known<'_>, side: Side) -> HeaderList {
-    redact_pairs(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())), known, side)
+    let mut out = redact_pairs(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())), known, side);
+    // 标了 sensitive 的值（账号里自定义的请求头）不看名字，一律按密钥遮。
+    for (shown, (_, value)) in out.iter_mut().zip(headers) {
+        if value.is_sensitive() {
+            shown.1 = hidden(value.as_bytes());
+        }
+    }
+    out
 }
 
 /// 头名要是小写。出错时整组丢弃，原值不会漏出去。

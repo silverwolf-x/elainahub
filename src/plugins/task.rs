@@ -267,7 +267,7 @@ fn log(
         rule: 0,
         why: "plugin",
         body_bytes: body.len() as u64,
-        req_headers: headers.clone(),
+        req_headers: HeaderMap::new(),
         res_headers: HeaderMap::new(),
         events: Vec::new(),
         partial: false,
@@ -342,6 +342,10 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
     // 余额之类的查询不花钱，不记。
     let mut log = wanted.map(|protocol| log(app, plugin, errand, (&channel, &account, protocol), (&headers, &body)));
     auth.apply(endpoint.protocol, &mut headers);
+    crate::outgoing::wire_headers(&uri.to_string(), Some(body.len() as u64), &mut headers);
+    if let Some(log) = &mut log {
+        log.this().req_headers = headers.clone();
+    }
     let mut request = Request::new(SendBody::from(body));
     *request.method_mut() = method;
     *request.uri_mut() = uri;

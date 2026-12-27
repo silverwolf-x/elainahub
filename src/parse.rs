@@ -530,7 +530,12 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         status: r.status,
         gw_us: r.gw_us,
         duration_ms: r.duration_ms,
-        req_headers: redact(&r.req.headers, known, Side::Request),
+        // 凭据在收到时就移走了，记录里补回来，值照样遮住。
+        req_headers: redact_pairs(
+            r.req.headers.iter().chain(&r.credentials).map(|(n, v)| (n.as_str(), v.as_bytes())),
+            known,
+            Side::Request,
+        ),
         res_headers: redact(&r.res_headers, known, Side::Response),
         skipped: r.skipped,
         error: redact::text(error, known, MAX_ERROR),

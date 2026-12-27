@@ -1011,19 +1011,18 @@ axonhub 的转换代码 `llm/` 是 LGPL-3.0。我们学它的行为，自己造�
 
 | 档 | 哪些头 | 存什么 |
 |---|---|---|
-| 密钥 | `authorization`、`x-api-key`、`cookie`、`set-cookie`、`x-elaina-key`，以及名字以 key、auth、authorization、token 结尾或含 secret、password、signature 的头 | 名字和长度 |
-| 身份 | 账号、组织、会话、安装编号、`x-codex-turn-state`、`x-forwarded-for` | 用本机随机密钥算的 HMAC 前 64 位。能看出“是不是同一个”，看不出是谁 |
+| 密钥 | `authorization`、`x-api-key`、`cookie`、`set-cookie`、`x-elaina-key`，以及名字以 key、auth、authorization、token 结尾或含 secret、password、signature 的头，以及 `x-codex-turn-state`、账号里自定义的请求头 | 长度；满 12 个字符的再露末尾 4 个 |
 | 已知信号 | `openai-model`、`x-codex-*` 的额度和安全字段、限流头、`user-agent`、beta 开关、请求 ID | 原值 |
-| 未知 | 其余 | 响应头存原值，至多 256 字节。请求头只存名字和长度。`location` 去掉查询串 |
+| 未知 | 其余 | 请求头和响应头都存原值，至多 4096 字节。`location` 去掉查询串 |
 
-未知的响应头默认存原值，因为以后的检测方法很可能要用到今天还不认识的头。**不论哪一档，存原值之前都先查一遍**：值里只要含有任何已知密钥，就只存长度。`record` 里指定的头也不例外。两个默认值都能改：
+未知的头默认存原值，因为以后的检测方法很可能要用到今天还不认识的头。**不论哪一档，存原值之前都先查一遍**：值里只要含有任何已知密钥，就只存长度。`record` 里指定的头也不例外。两个默认值都能改：
 
 ```toml
 [feature.ft-headers]
 enabled = true
 keep_days = 14
 unknown_response = "value"            # value、length 二选一
-unknown_request = "length"
+unknown_request = "value"
 record = ["x-my-header"]              # 指定的头存原值。密钥档不可覆盖
 ```
 
