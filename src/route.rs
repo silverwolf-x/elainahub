@@ -544,6 +544,8 @@ struct Source {
     /// 启用着的账号。凭据坏了的也在，选到时会写明原因。
     accounts: Vec<Arc<Account>>,
     models: BTreeSet<String>,
+    /// 官方名到这个渠道自己的写法，只收渠道没有直接列出官方名的。
+    officials: BTreeMap<&'static str, String>,
 }
 
 impl Source {
@@ -563,6 +565,9 @@ impl Source {
     fn serves<'a>(&'a self, name: &'a str) -> Option<(&'a str, bool)> {
         if let Some(to) = self.channel.aliases.get(name) {
             return Some((if to.contains('*') { "" } else { to.as_str() }, true));
+        }
+        if let Some(to) = self.officials.get(name) {
+            return Some((to.as_str(), true));
         }
         let listed = self.models.contains(name);
         (listed || self.models.is_empty()).then_some((if name.ends_with('*') { "" } else { name }, listed))
@@ -690,12 +695,25 @@ impl Routes {
             }
         }
         let mut sources: Vec<Source> = Vec::new();
+        // 归到了官方名下的原名：还能请求，但不在模型列表里单独列出。
+        let mut folded: BTreeSet<String> = BTreeSet::new();
         for channel in config.channels.iter().filter(|c| c.enabled) {
             let enabled = channel.accounts.iter().filter(|a| a.enabled);
             let accounts: Vec<_> = enabled.filter_map(|a| pool.get(a.id)).collect();
             if !accounts.is_empty() {
-                let models = channel.discovery.models.iter().map(|m| bare(m).to_owned()).collect();
-                sources.push(Source { channel: Arc::new(channel.clone()), accounts, models });
+                let models: BTreeSet<String> = channel.discovery.models.iter().map(|m| bare(m).to_owned()).collect();
+                let mut officials = BTreeMap::new();
+                for model in &models {
+                    let Some(official) = crate::names::official(model)? else { continue };
+                    if official == model {
+                        continue;
+                    }
+                    folded.insert(model.clone());
+                    if !models.contains(official) {
+                        officials.entry(official).or_insert_with(|| model.clone());
+                    }
+                }
+                sources.push(Source { channel: Arc::new(channel.clone()), accounts, models, officials });
             }
         }
         sources.sort_by_key(|s| s.channel.priority);
@@ -704,6 +722,7 @@ impl Routes {
         for source in &sources {
             all.extend(source.models.iter().map(String::as_str));
             all.extend(source.channel.aliases.keys().map(String::as_str));
+            all.extend(source.officials.keys().copied());
         }
         let table = |from: Protocol| {
             let route = |name: &str, asked: &str| match own.get(name) {
@@ -737,7 +756,8 @@ impl Routes {
             }
         };
         let tables = Protocol::ALL.map(table);
-        let names = all.iter().filter(|name| !name.ends_with('*')).map(|name| (*name).to_owned()).collect();
+        let listed = |name: &&&str| !name.ends_with('*') && (own.contains_key(**name) || !folded.contains(**name));
+        let names = all.iter().filter(listed).map(|name| (*name).to_owned()).collect();
         Ok(Routes { tables, names })
     }
 
