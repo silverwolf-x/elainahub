@@ -1,0 +1,14 @@
+# 只给 ChatGPT 登录用。API 密钥请选 OpenAI。
+id = "codex"
+name = "Codex（ChatGPT 登录）"
+base_url = "https://chatgpt.com/backend-api/codex"
+hosts = ["chatgpt.com"]
+marks = ["codex"]
+login_models = ["gpt", "o1", "o3", "o4", "codex"]
+auth_header = "bearer"
+
+[endpoints]
+responses = "https://chatgpt.com/backend-api/codex"
+
+[quirks]
+count_tokens = false

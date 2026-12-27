@@ -21,8 +21,8 @@ pub(crate) fn usable_key(app: &App, channel: &Channel, account: Option<u32>) -> 
     })
 }
 
-async fn probe(app: &App, proxy: &str, base_url: &str, key: &str) -> Result<Discovery, String> {
-    let client = app.upstreams.client(proxy)?;
+async fn probe(app: &App, proxy: &str, private: bool, base_url: &str, key: &str) -> Result<Discovery, String> {
+    let client = app.upstreams.client(proxy, private)?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
     let hide = |text: String| if key.is_empty() { text } else { text.replace(key, "[redacted]") };
     discover(&client, base_url, key).await.map_err(hide)
@@ -31,7 +31,7 @@ async fn probe(app: &App, proxy: &str, base_url: &str, key: &str) -> Result<Disc
 /// 按渠道自己的地址和代理探测。结果还没有保存。
 pub(crate) async fn discover_channel(app: &App, channel: &Channel, key: &str) -> Result<Found, String> {
     let config = app.config();
-    let discovery = probe(app, proxy_for(&config, channel, ""), &channel.base_url, key).await?;
+    let discovery = probe(app, proxy_for(&config, channel, ""), channel.allow_private, &channel.base_url, key).await?;
     Ok(Found { from: channel.base_url.clone(), discovery: Some(discovery), hidden: channel.hidden.clone() })
 }
 
@@ -42,26 +42,29 @@ pub(super) struct Address {
     key: Option<String>,
     #[serde(default)]
     proxy: String,
+    #[serde(default)]
+    allow_private: bool,
 }
 
 /// 新建渠道前先看看这个地址能做什么。
 pub(super) async fn discover_address(app: &App, ask: Address) -> Outcome {
     let config = app.config();
     let given = ask.key.map(|k| k.trim().to_owned());
-    let (base_url, key, proxy) = match ask.id {
+    let (base_url, key, proxy, private) = match ask.id {
         Some(id) => {
             let channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?;
             let saved = || usable_key(app, channel, None).map(|(_, key)| key);
             let base_url = ask.base_url.unwrap_or_else(|| channel.base_url.clone());
-            (base_url, given.or_else(saved), proxy_for(&config, channel, &ask.proxy))
+            (base_url, given.or_else(saved), proxy_for(&config, channel, &ask.proxy), channel.allow_private)
         }
         None => {
             let base_url = ask.base_url.ok_or_else(|| Failure::bad("缺少地址"))?;
-            (base_url, given, if ask.proxy.is_empty() { config.proxy.as_str() } else { ask.proxy.as_str() })
+            let private = private_url(&base_url);
+            (base_url, given, if ask.proxy.is_empty() { config.proxy.as_str() } else { ask.proxy.as_str() }, private)
         }
     };
     let key = key.filter(|k| !k.is_empty()).ok_or_else(|| Failure::bad("缺少密钥"))?;
-    let found = probe(app, proxy, &base_url, &key).await.map_err(Failure::upstream)?;
+    let found = probe(app, proxy, private || ask.allow_private, &base_url, &key).await.map_err(Failure::upstream)?;
     Ok(json!(found))
 }
 

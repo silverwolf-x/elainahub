@@ -1,13 +1,93 @@
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+//! 渠道预设，和按地址加密钥认出上游的协议、模型、余额。不在请求路径上。
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
+use crate::config::Channel;
+use crate::now_ms;
 use crate::types::{Availability, Discovery, Endpoint, Protocol, Quota};
-use crate::upstream::HttpClient;
+use crate::upstream::{HttpClient, explain};
+
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/presets.rs"));
+}
+
+/// API 密钥放在哪个头里。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthHeader {
+    Bearer,
+    XApiKey,
+    XGoogApiKey,
+}
+
+/// 每种协议的完整前缀。空串表示没有这种接口。
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Prefixes {
+    pub chat: String,
+    pub responses: String,
+    pub messages: String,
+    pub gemini: String,
+}
+
+/// `channels/` 里的一个文件。都是默认值，发现结果和手写配置优先。
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Preset {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    /// 域名以它结尾就是这一家。
+    pub hosts: Vec<String>,
+    /// 全部模型都以其中之一开头，就当作这一家。
+    pub models: Vec<String>,
+    /// 任何一个模型名里有它，就当作这一家。
+    pub marks: Vec<String>,
+    /// 登录账号能用的模型的开头。
+    pub login_models: Vec<String>,
+    pub allow_private: bool,
+    /// 没写时按协议来，拿不准就两个头都发。
+    pub auth_header: Option<AuthHeader>,
+    pub endpoints: Prefixes,
+    /// 转换插件要知道的怪癖。
+    pub quirks: Map<String, Value>,
+}
+
+impl Preset {
+    pub fn prefix(&self, protocol: Protocol) -> &str {
+        match protocol {
+            Protocol::Chat => &self.endpoints.chat,
+            Protocol::Responses => &self.endpoints.responses,
+            Protocol::Messages => &self.endpoints.messages,
+            Protocol::Gemini => &self.endpoints.gemini,
+        }
+    }
+}
+
+/// 全部预设，按文件名排序。写错的文件在第一次启动时就会崩溃，测试拦得住。
+pub fn presets() -> &'static [Preset] {
+    static ALL: OnceLock<Vec<Preset>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let parse = |(name, text): &(&str, &str)| {
+            let preset: Preset =
+                toml_edit::de::from_str(text).unwrap_or_else(|e| panic!("channels/{name}.toml 写错了：{e}"));
+            assert_eq!(preset.id, *name, "channels/{name}.toml 的 id 要和文件名一样");
+            preset
+        };
+        embedded::PRESETS.iter().map(parse).collect()
+    })
+}
+
+pub fn preset(id: &str) -> Option<&'static Preset> {
+    presets().iter().find(|p| p.id == id)
+}
 
 const BODY_CAP: usize = 4 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -67,6 +147,9 @@ impl Reply {
     }
 
     fn describe(&self, key: &str) -> String {
+        if (300..400).contains(&self.status) {
+            return format!("HTTP {} 跳转到别处，请检查地址", self.status);
+        }
         if is_html(&self.content_type, &self.body) {
             return format!("HTTP {} 返回网页", self.status);
         }
@@ -77,7 +160,8 @@ impl Reply {
         });
         match message {
             Some(m) => {
-                let short: String = m.replace(key, "***").chars().take(80).collect();
+                let shown = if key.is_empty() { m } else { m.replace(key, "***") };
+                let short: String = shown.chars().take(80).collect();
                 format!("HTTP {}：{short}", self.status)
             }
             None => format!("HTTP {}", self.status),
@@ -92,40 +176,25 @@ struct Failure {
 
 type Sent = Result<Reply, Failure>;
 
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(inner) = source {
-        text.push_str(": ");
-        text.push_str(&inner.to_string());
-        source = inner.source();
-    }
-    text
-}
-
-async fn send(
+async fn exchange(
     client: &HttpClient,
     method: Method,
     url: &str,
-    headers: &[(&'static str, String)],
+    mut headers: HeaderMap,
     body: Bytes,
     limit: Duration,
 ) -> Sent {
     let fail = |message: String| Failure { connect: false, message };
-    let mut builder = Request::builder().method(method).uri(url);
-    for (name, value) in headers {
-        builder = builder.header(*name, value.as_str());
-    }
     if !body.is_empty() {
-        builder = builder.header(CONTENT_TYPE, "application/json");
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
-    let request = builder.body(body.into()).map_err(|e| fail(format!("请求无法构造：{e}")))?;
+    let request = Request::builder().method(method).uri(url).body(body.into());
+    let mut request = request.map_err(|_| fail("地址里有不能用的字符".to_owned()))?;
+    *request.headers_mut() = headers;
     let started = Instant::now();
     let exchange = async {
-        let response = client
-            .request(request)
-            .await
-            .map_err(|e| Failure { connect: e.is_connect(), message: format!("请求失败：{}", error_chain(&e)) })?;
+        let response =
+            client.request(request).await.map_err(|e| Failure { connect: e.is_connect(), message: explain(&e) })?;
         let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let status = response.status().as_u16();
         let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
@@ -133,7 +202,7 @@ async fn send(
         let mut body = Vec::new();
         let mut truncated = false;
         while let Some(frame) = incoming.frame().await {
-            let frame = frame.map_err(|e| fail(format!("读取响应失败：{}", error_chain(&e))))?;
+            let frame = frame.map_err(|e| fail(format!("读取响应失败，{}", explain(&e))))?;
             if let Ok(data) = frame.into_data() {
                 let room = BODY_CAP - body.len();
                 if data.len() > room {
@@ -152,15 +221,18 @@ async fn send(
     }
 }
 
-fn auth_headers(protocol: Protocol, key: &str) -> Vec<(&'static str, String)> {
+/// 密钥已经在 `discover` 开头查过，都能放进请求头。
+fn auth_headers(protocol: Protocol, key: &str) -> HeaderMap {
     let bearer = ("authorization", format!("Bearer {key}"));
-    match protocol {
+    let all = match protocol {
         Protocol::Messages => {
             vec![bearer, ("x-api-key", key.to_owned()), ("anthropic-version", "2023-06-01".to_owned())]
         }
         Protocol::Gemini => vec![("x-goog-api-key", key.to_owned())],
         Protocol::Chat | Protocol::Responses => vec![bearer],
-    }
+    };
+    let parsed = all.into_iter().filter_map(|(name, value)| Some((HeaderName::from_static(name), value.parse().ok()?)));
+    parsed.collect()
 }
 
 fn normalize(input: &str) -> Result<(String, String), String> {
@@ -181,7 +253,7 @@ fn normalize(input: &str) -> Result<(String, String), String> {
         let keep = rest.len();
         base.truncate(keep);
     }
-    let uri: Uri = base.parse().map_err(|e| format!("地址无效：{e}"))?;
+    let uri: Uri = base.parse().map_err(|_| "地址的写法不对，应该像 https://api.example.com".to_owned())?;
     // The address is stored and shown in clear text, so a password must not hide in it.
     if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
         return Err("地址里不能带用户名或密码".to_owned());
@@ -227,12 +299,15 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     let shared = auth_headers(Protocol::Messages, key);
     // Google rejects an API key sent as a Bearer token, so its path gets its own header only.
     let google = auth_headers(Protocol::Gemini, key);
-    let urls = [format!("{base}/v1/models"), format!("{base}/models"), format!("{base}/v1beta/models")];
+    // 有的服务商把版本号放在别处，预设里写着。
+    let v1 = known(base).map(|p| p.prefix(Protocol::Chat)).filter(|prefix| !prefix.is_empty());
+    let v1 = v1.map_or_else(|| format!("{base}/v1/models"), |prefix| format!("{prefix}/models"));
+    let urls = [v1, format!("{base}/models"), format!("{base}/v1beta/models")];
     // All at once, so a silent upstream costs one timeout and not three.
     let (v1, bare, v1beta) = tokio::join!(
-        send(client, Method::GET, &urls[0], &shared, Bytes::new(), PROBE_TIMEOUT),
-        send(client, Method::GET, &urls[1], &shared, Bytes::new(), PROBE_TIMEOUT),
-        send(client, Method::GET, &urls[2], &google, Bytes::new(), PROBE_TIMEOUT),
+        exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT),
+        exchange(client, Method::GET, &urls[1], shared.clone(), Bytes::new(), PROBE_TIMEOUT),
+        exchange(client, Method::GET, &urls[2], google, Bytes::new(), PROBE_TIMEOUT),
     );
     let mut out = ModelList {
         models: Vec::new(),
@@ -306,7 +381,24 @@ fn endpoint_url(protocol: Protocol, prefix: &str, model: Option<&str>) -> String
     }
 }
 
+/// 地址以 `base` 开头，并且正好断在一段的末尾。
+fn under(url: &str, base: &str) -> bool {
+    url.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// 用户填的地址属于哪个预设。
+fn known(base: &str) -> Option<&'static Preset> {
+    presets().iter().find(|p| {
+        let own = |protocol| !p.prefix(protocol).is_empty() && under(p.prefix(protocol), base);
+        !p.base_url.is_empty() && (under(base, &p.base_url) || Protocol::ALL.into_iter().any(own))
+    })
+}
+
+/// 可能的前缀，至多两个。预设里有的只信预设。
 fn prefixes(protocol: Protocol, base: &str, versioned: bool) -> Vec<String> {
+    if let Some(prefix) = known(base).map(|p| p.prefix(protocol)).filter(|prefix| !prefix.is_empty()) {
+        return vec![prefix.to_owned()];
+    }
     let openai = if versioned { "" } else { "/v1" };
     match protocol {
         Protocol::Chat | Protocol::Responses => vec![format!("{base}{openai}")],
@@ -340,7 +432,7 @@ async fn probe(
         async move {
             let url = endpoint_url(protocol, &prefix, model);
             let body = Bytes::from_static(b"{}");
-            match send(client, Method::POST, &url, headers, body, PROBE_TIMEOUT).await {
+            match exchange(client, Method::POST, &url, headers.clone(), body, PROBE_TIMEOUT).await {
                 Ok(reply) => {
                     let verdict = classify(reply.status, &reply.content_type, &reply.body);
                     let note = match verdict {
@@ -383,6 +475,16 @@ async fn probe(
 }
 
 async fn generate(client: &HttpClient, protocol: Protocol, prefix: &str, model: &str, key: &str) -> Sent {
+    generate_with(client, protocol, prefix, model, &auth_headers(protocol, key)).await
+}
+
+async fn generate_with(
+    client: &HttpClient,
+    protocol: Protocol,
+    prefix: &str,
+    model: &str,
+    headers: &HeaderMap,
+) -> Sent {
     let messages = json!([{"role": "user", "content": "hi"}]);
     let body = match protocol {
         Protocol::Chat | Protocol::Messages => {
@@ -395,10 +497,9 @@ async fn generate(client: &HttpClient, protocol: Protocol, prefix: &str, model: 
         }),
     };
     let url = endpoint_url(protocol, prefix, Some(model));
-    let headers = auth_headers(protocol, key);
     let post = |body: Value| {
         let bytes = Bytes::from(body.to_string());
-        send(client, Method::POST, &url, &headers, bytes, GENERATE_TIMEOUT)
+        exchange(client, Method::POST, &url, headers.clone(), bytes, GENERATE_TIMEOUT)
     };
     let reply = post(body).await?;
     // Some models reject the usual output limit field; retry once in the form they accept.
@@ -487,7 +588,7 @@ async fn balance(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
     let get = |url: String| {
         let headers = &headers;
         async move {
-            send(client, Method::GET, &url, headers, Bytes::new(), PROBE_TIMEOUT)
+            exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT)
                 .await
                 .ok()
                 .filter(Reply::ok)
@@ -523,31 +624,62 @@ async fn balance(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
     vec![Quota { label: format!("剩余额度 · {unit}"), value }]
 }
 
+/// 先看域名，再看模型名。认不出是 `other`。
 fn vendor(host: &str, models: &[String]) -> &'static str {
-    const HOSTS: [(&str, &str); 5] = [
-        ("deepseek.com", "deepseek"),
-        ("api.openai.com", "openai"),
-        ("chatgpt.com", "codex"),
-        ("anthropic.com", "anthropic"),
-        ("googleapis.com", "gemini"),
-    ];
-    if let Some((_, name)) = HOSTS.iter().find(|(domain, _)| host.ends_with(domain)) {
-        return name;
+    let starts = |p: &Preset, model: &String| p.models.iter().any(|start| model.starts_with(start.as_str()));
+    let on_host = |p: &&Preset| {
+        p.hosts.iter().any(|h| host.strip_suffix(h.as_str()).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')))
+    };
+    let marked = |p: &&Preset| p.marks.iter().any(|mark| models.iter().any(|m| m.contains(mark.as_str())));
+    let all = |p: &&Preset| !models.is_empty() && models.iter().all(|m| starts(p, m));
+    let mut found = presets().iter().find(on_host);
+    found = found.or_else(|| presets().iter().find(marked));
+    found = found.or_else(|| presets().iter().find(all));
+    found.map_or("other", |p| p.id.as_str())
+}
+
+/// 用渠道已有的地址测一把密钥。先取模型列表；列表看不出密钥对不对时才发一个最小请求，会计费。
+/// `apply` 往请求里放凭据，和转发时放的一样。
+pub(crate) async fn check_key(
+    client: &HttpClient,
+    channel: &Channel,
+    apply: impl Fn(Protocol, &mut HeaderMap),
+) -> Result<String, String> {
+    let own = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No && !e.prefix.is_empty());
+    let own = own.map(|e| (e.protocol, e.prefix.trim_end_matches('/')));
+    let default =
+        preset(&channel.preset).into_iter().flat_map(|p| Protocol::ALL.map(|protocol| (protocol, p.prefix(protocol))));
+    let (protocol, prefix) =
+        own.chain(default).find(|(_, prefix)| !prefix.is_empty()).ok_or("这个渠道还没有可用的地址，请先检测")?;
+    let headers = |keyed: bool| {
+        let mut headers = HeaderMap::new();
+        if protocol == Protocol::Messages {
+            headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
+        }
+        if keyed {
+            apply(protocol, &mut headers);
+        }
+        headers
+    };
+    let url = format!("{prefix}/models");
+    let list = |keyed| exchange(client, Method::GET, &url, headers(keyed), Bytes::new(), PROBE_TIMEOUT);
+    // 有些上游不带密钥也给模型列表，所以再不带密钥问一次，两次不一样才算数。
+    let (with, without) = tokio::join!(list(true), list(false));
+    let with = with.map_err(|failure| failure.message)?;
+    if with.status == 401 {
+        return Err(format!("密钥被拒绝：{}", with.describe("")));
     }
-    if models.iter().any(|m| m.contains("codex")) {
-        return "codex";
+    if with.ok() && without.is_ok_and(|reply| matches!(reply.status, 401 | 403)) {
+        return Ok("密钥可用。只读了模型列表，没有计费".into());
     }
-    let all = |starts: &[&str]| !models.is_empty() && models.iter().all(|m| starts.iter().any(|s| m.starts_with(s)));
-    if all(&["deepseek"]) {
-        "deepseek"
-    } else if all(&["claude"]) {
-        "anthropic"
-    } else if all(&["gemini"]) {
-        "gemini"
-    } else if all(&["gpt", "o1", "o3", "o4"]) {
-        "openai"
+    let models = &channel.discovery.models;
+    let aliased = || channel.aliases.values().find(|to| !to.is_empty()).map(String::as_str);
+    let model = pick_model(protocol, models).or_else(aliased).ok_or("这个渠道没有模型可以试，请先检测")?;
+    let reply = generate_with(client, protocol, prefix, model, &headers(true)).await.map_err(|f| f.message)?;
+    if reply.ok() {
+        Ok(format!("密钥可用。试发一次 {model} 成功，用时 {} 毫秒", reply.latency_ms))
     } else {
-        "other"
+        Err(format!("试发 {model} 失败：{}", reply.describe("")))
     }
 }
 
@@ -631,8 +763,6 @@ pub async fn discover(client: &HttpClient, base_url: &str, key: &str) -> Result<
     }
 
     let vendor = vendor(&host, models).to_owned();
-    let checked_at_ms =
-        SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| format!("系统时间异常：{e}"))?.as_millis() as i64;
     Ok(Discovery {
         base_url: base,
         vendor,
@@ -641,6 +771,6 @@ pub async fn discover(client: &HttpClient, base_url: &str, key: &str) -> Result<
         quota,
         hidden_tokens,
         latency_ms,
-        checked_at_ms,
+        checked_at_ms: now_ms(),
     })
 }

@@ -16,20 +16,23 @@ translate = ["dep:translate"]
 
 [dependencies]
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.23"
 bytes = "1"
 elaina-plugin = { path = "sdk" }
 ft-loss-report = { path = "plugins/ft-loss-report", optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "server", "tokio"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
 memchr = "2"
+percent-encoding = "2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml_edit = { version = "0.25", features = ["serde"] }
+tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
 webview2-com = "0.39"
 windows = { version = "0.62", features = [

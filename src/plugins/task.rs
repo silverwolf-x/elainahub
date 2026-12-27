@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
 use crate::types::{Availability, Protocol};
 use crate::upload::SendBody;
+use crate::upstream::explain;
 use crate::{App, now_ms};
 
 const TICK: Duration = Duration::from_secs(60);
@@ -206,9 +207,8 @@ async fn send(app: &App, errand: &Errand) -> Result<(u16, Vec<u8>), String> {
     }
     app.pool.auth(&account).await.map_err(|e| e.to_string())?.apply(endpoint.protocol, headers);
 
-    let config = account.config();
-    let proxy = if config.proxy.is_empty() { &channel.proxy } else { &config.proxy };
-    let response = app.upstreams.client(proxy)?.request(request).await.map_err(|e| format!("上游连接失败：{e}"))?;
+    let client = app.upstreams.for_account(&channel, &account)?;
+    let response = client.request(request).await.map_err(|e| format!("上游连接失败：{}", explain(&e)))?;
     let status = response.status().as_u16();
     let mut incoming = response.into_body();
     let mut all = BytesMut::new();
