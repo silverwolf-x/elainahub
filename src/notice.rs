@@ -136,7 +136,9 @@ fn tell(cause: &Fault, all: &[&Trouble]) -> (String, String) {
         reasons.entry(&trouble.why).or_default().push(trouble);
     }
     let (state, state_en) = match cause {
-        Fault::Proxy(_) | Fault::Unreachable => ("检测没成功，暂时不能用", "could not be checked and cannot be used yet"),
+        Fault::Proxy(_) | Fault::Unreachable => {
+            ("检测没成功，暂时不能用", "could not be checked and cannot be used yet")
+        }
         _ if all.iter().all(|t| t.usable) => ("没检测完，但已经能用", "only partly checked but already usable"),
         _ if all.iter().any(|t| t.usable) => ("没检测完", "not fully checked"),
         _ => ("检测没成功，暂时不能用", "could not be checked and cannot be used yet"),

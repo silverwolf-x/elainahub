@@ -308,7 +308,9 @@ fn unready(app: &App, config: &Config) -> String {
         let name = &channel.name;
         match checks.get(&channel.id) {
             Some(check) if check.state == "running" => said.push(format!("；渠道「{name}」正在检测，请稍后再试")),
-            Some(check) if check.state == "failed" => said.push(format!("；渠道「{name}」检测没成功：{}", check.reason)),
+            Some(check) if check.state == "failed" => {
+                said.push(format!("；渠道「{name}」检测没成功：{}", check.reason))
+            }
             _ => queued.push_str(&format!("「{name}」")),
         }
     }
