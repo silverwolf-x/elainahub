@@ -661,11 +661,14 @@ function t(text, ...parts) {
     if (Object.hasOwn(EN, text)) shape = EN[text];
     else untranslated.add(text);
   }
-  return parts.length ? shape.replace(/\{(\d)\}/g, (_, n) => String(parts[n])) : shape;
+  return parts.length ? shape.replace(/\{(\d)\}/g, (_, n) => relayed(String(parts[n]))) : shape;
 }
 // 后端拼好发来的中文句子。{0} 是任意内容（里面还是这些句子就接着换），{#} 只认数字。
 // 只换这张表里写着的整句：用户起的名字和上游写的话原样留着。
 const RELAYED = {
+  '冷却中': 'cooling down',
+  '插件已停用，不再代发请求': 'The plugin is stopped and sends no more requests',
+  '取 {0} 失败：{1}': 'Fetching {0} failed: {1}',
   '客户端取消': 'The client cancelled',
   '网关本地错误': 'Local gateway error',
   '客户端自己的登录被拒，原样返回': 'The client\'s own sign-in was refused; passed through',
