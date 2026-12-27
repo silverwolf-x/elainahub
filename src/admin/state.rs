@@ -2,9 +2,11 @@
 use serde_json::{Value, json};
 
 use super::hidden;
+use crate::accounts::key_tail;
 use crate::config::{Channel, Role};
 use crate::discover;
 use crate::types::{ChannelView, Quota, Secret};
+use crate::upstream::mask_proxy;
 use crate::{App, sqlite};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
@@ -29,7 +31,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         weight: channel.weight,
         strategy: channel.strategy,
         sticky: channel.sticky,
-        proxy: without_password(&channel.proxy),
+        proxy: mask_proxy(&channel.proxy),
         discovery,
         aliases: channel.aliases.clone(),
         base_url: channel.base_url.clone(),
@@ -39,20 +41,6 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         hidden: hidden.collect(),
         accounts,
     }
-}
-
-/// 代理网址去掉账号和密码。
-fn without_password(url: &str) -> String {
-    match url.split_once("://").and_then(|(scheme, rest)| Some((scheme, rest.rsplit_once('@')?.1))) {
-        Some((scheme, host)) => format!("{scheme}://{host}"),
-        None => url.to_owned(),
-    }
-}
-
-/// 末 4 位。太短的密钥一位都不给。
-fn tail(key: &str) -> String {
-    let count = key.chars().count();
-    if count < 12 { String::new() } else { key.chars().skip(count - 4).collect() }
 }
 
 fn clients(app: &App) -> Vec<Value> {
@@ -67,7 +55,7 @@ fn clients(app: &App) -> Vec<Value> {
             "models": c.models,
             "enabled": c.enabled,
             "role": if c.role == Role::Detector { "detector" } else { "inference" },
-            "key_tail": key.as_deref().map(tail).unwrap_or_default(),
+            "key_tail": key.as_deref().map(key_tail).unwrap_or_default(),
             // false 时密钥解不开，要重新生成。
             "usable": key.is_some(),
         })
@@ -105,7 +93,7 @@ pub(super) fn state(app: &App) -> Value {
         // 实际监听的地址。和 listen 不同说明端口被占，或改了还没重启。
         "address": app.addr.to_string(),
         "allowed_hosts": config.allowed_hosts,
-        "proxy": without_password(&config.proxy),
+        "proxy": mask_proxy(&config.proxy),
         "replay_unknown": config.replay_unknown,
         "close_to_tray": config.close_to_tray,
         "storage": config.storage,
@@ -116,7 +104,7 @@ pub(super) fn state(app: &App) -> Value {
         "channels": channels,
         "clients": clients(app),
         "models": config.models,
-        "plugins": app.snapshot().plugins.views(),
+        "plugins": app.snapshot().plugins.listed(),
         "plugins_paused": app.snapshot().plugins.paused(),
         "banners": app.notices.list(),
     });

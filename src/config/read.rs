@@ -12,6 +12,7 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 use super::{
     Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier, Role,
 };
+use crate::discover;
 use crate::redact::HeaderRules;
 use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig};
 
@@ -40,7 +41,7 @@ impl std::fmt::Display for Problem {
 /// 从引用取出密钥。
 pub(super) type Lookup<'a> = &'a dyn Fn(&str) -> Option<Secret>;
 
-pub(super) fn is_reference(text: &str) -> bool {
+pub(crate) fn is_reference(text: &str) -> bool {
     text.starts_with("secret:") || text.starts_with("env:")
 }
 
@@ -258,8 +259,12 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         "headers",
     ])?;
     let id = node.id()?;
-    let headers = node.map("headers")?;
-    for (name, value) in &headers {
+    let mut headers = node.map("headers")?;
+    for (name, value) in &mut headers {
+        // 解不开就留着引用原文，这个账号会停用并说明原因，不会把引用当成值发出去。
+        if let Some(Secret::ApiKey(real)) = is_reference(value).then(|| secret(value)).flatten() {
+            *value = real;
+        }
         if HeaderName::try_from(name).is_err() || HeaderValue::from_str(value).is_err() {
             return Err(node.wrong("headers", format!("{name} 不能用作请求头")));
         }
@@ -300,6 +305,11 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         "account",
     ])?;
     let id = node.id()?;
+    let preset = node.text("channel")?;
+    if !preset.is_empty() && discover::preset(&preset).is_none() {
+        let all: Vec<&str> = discover::presets().iter().map(|p| p.id.as_str()).collect();
+        return Err(node.wrong("channel", format!("没有叫 {preset} 的预设，可以写 {}，或去掉这一行", all.join("、"))));
+    }
     let found = cache.get(&id).cloned().unwrap_or_default();
     let mut base_url = node.text("base_url")?;
     if !base_url.is_empty() {
@@ -345,7 +355,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         id,
         name: node.required("name")?,
         enabled: node.flag("enabled")?.unwrap_or(true),
-        preset: node.text("channel")?,
+        preset,
         priority: node.number("priority", 0, "0 到 65535")?,
         weight: node.number("weight", 1, "0 到 65535")?,
         strategy: node.choice("strategy", "priority、weighted、least_used、least_inflight")?.unwrap_or_default(),
@@ -435,8 +445,16 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             max_mb: storage.positive("max_mb", usual.max_mb)?,
         };
     }
+    let mut keys: BTreeMap<String, String> = BTreeMap::new();
     for node in root.rows("client")? {
         let client = client(&node)?;
+        // 停用的不参与认人，启用时会再查。
+        if let Some(Secret::ApiKey(key)) = client.enabled.then(|| secret(&client.key)).flatten()
+            && let Some(other) = keys.insert(key, client.id.clone())
+        {
+            let message = format!("客户端 {other} 和 {} 的密钥相同，分不清请求是谁发的", client.id);
+            return Err(node.wrong("key", message));
+        }
         if config.clients.iter().any(|c| c.id == client.id) {
             return Err(node.wrong("id", format!("客户端 {} 重复了", client.id)));
         }

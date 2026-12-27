@@ -8,6 +8,8 @@ use crate::types::{HealthRow, Secret};
 
 const ACCOUNT: &str = "account";
 const ADDRESS: &str = "address";
+/// 上游最长的额度窗口是 7 天。存下的冷却比这还久，是当时电脑的时钟不对。
+const LONGEST_MS: i64 = 8 * 86_400_000;
 
 /// 冷却记在谁身上。
 #[derive(Clone, Copy)]
@@ -41,7 +43,11 @@ impl Pool {
     /// 恢复上次存下的冷却，以后有新的就交给 `save`。启动时在 `sync` 之后调用一次。
     pub fn keep_health(&self, saved: Vec<HealthRow>, save: impl Fn(HealthRow) + Send + Sync + 'static) {
         let now_ms = now_ms();
-        for HealthRow { scope, key, until_ms, rule, .. } in saved {
+        for HealthRow { scope, key, until_ms, disabled, rule } in saved {
+            if until_ms > now_ms + LONGEST_MS {
+                save(HealthRow { scope, key, until_ms: 0, disabled, rule });
+                continue;
+            }
             // 账号或渠道删了、密钥换了，就不用再遵守。
             if scope == ACCOUNT
                 && let Ok((id, who, login, model, op)) = serde_json::from_str::<(u32, u64, u64, String, u8)>(&key)

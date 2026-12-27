@@ -24,6 +24,7 @@ use crate::accounts::{MASK, masked};
 use crate::config::{self, Config, EditError, Role};
 use crate::server::{Body, json_reply};
 use crate::types::Secret;
+use crate::upstream::unmask_proxy;
 
 pub(crate) use upstreams::{discover_channel, usable_key};
 
@@ -219,24 +220,40 @@ struct Patch {
     set: Map<String, Value>,
 }
 
-/// 界面拿到的请求头是遮住的。没改的那几个原样交回来，这里换成真的值。改了名或改了一半的认不出，拒绝。
-fn unmask(now: &Config, path: &str, mut value: Value) -> Result<Value, EditError> {
-    let parts = config::split(path);
-    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-    if let (["upstream", _, "account", id, "headers"], Value::Object(given)) = (parts.as_slice(), &mut value) {
-        let account = id.parse().ok().and_then(|id| now.account(id));
-        for (name, value) in given {
-            let real = account.and_then(|(_, a)| a.headers.get(name));
-            match real.filter(|real| *value == masked(real)) {
-                Some(real) => *value = real.as_str().into(),
-                None if value.as_str().is_some_and(|v| v.starts_with(MASK)) => {
+/// 界面拿到的请求头和代理密码是遮住的。没改的原样交回来，这里换成真的值。请求头改了名或改了一半的认不出，拒绝。
+/// 对整个条目写一个对象时，里面的也换。
+fn unmask(now: &Config, path: &[&str], value: &mut Value) -> Result<(), EditError> {
+    let text = match value {
+        Value::Object(given) => {
+            return given.iter_mut().try_for_each(|(name, value)| {
+                let deeper: Vec<&str> = path.iter().copied().chain([name.as_str()]).collect();
+                unmask(now, &deeper, value)
+            });
+        }
+        Value::String(text) => text,
+        _ => return Ok(()),
+    };
+    let channel = |id: &str| now.channel(id.parse().ok()?);
+    let account = |id: &str| Some(now.account(id.parse().ok()?)?.1);
+    let real = match path {
+        ["server", "proxy"] => Some(&now.proxy),
+        ["upstream", id, "proxy"] => channel(id).map(|c| &c.proxy),
+        ["upstream", _, "account", id, "proxy"] => account(id).map(|a| &a.proxy),
+        ["upstream", _, "account", id, "headers", name] => {
+            let real = account(id).and_then(|a| a.headers.get(*name));
+            match real.filter(|real| *text == masked(real)) {
+                Some(real) => text.clone_from(real),
+                None if text.starts_with(MASK) => {
                     return Err(EditError::Invalid(format!("请求头 {name} 的值是遮住的，请填完整的值")));
                 }
                 None => {}
             }
+            return Ok(());
         }
-    }
-    Ok(value)
+        _ => return Ok(()),
+    };
+    *text = unmask_proxy(text, real.map(String::as_str)).map_err(EditError::Invalid)?;
+    Ok(())
 }
 
 fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
@@ -245,8 +262,10 @@ fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
     };
     let listen = app.config().listen.clone();
     app.update(Some(revision), |draft| {
-        patch.set.into_iter().try_for_each(|(path, value)| {
-            let value = unmask(&draft.now, &path, value)?;
+        patch.set.into_iter().try_for_each(|(path, mut value)| {
+            let parts = config::split(&path);
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            unmask(&draft.now, &parts, &mut value)?;
             draft.set_path(&path, &value)
         })
     })?;

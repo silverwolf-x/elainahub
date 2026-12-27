@@ -443,7 +443,7 @@ fn duration(text: &str) -> Option<f64> {
 
 /// `2026-01-02T03:04:05Z`、`2026-01-02 03:04:05`、带时差的 RFC 3339，以及 HTTP 日期
 /// `Fri, 02 Jan 2026 03:04:05 GMT`。没写时差当作 UTC。
-fn date_ms(text: &str) -> Option<i64> {
+pub(crate) fn date_ms(text: &str) -> Option<i64> {
     const MONTHS: &str = "janfebmaraprmayjunjulaugsepoctnovdec";
     let text = text.trim().to_lowercase();
     let (year, month, day, clock, zone) = if let Some((_, date)) = text.split_once(", ") {
@@ -468,7 +468,9 @@ fn date_ms(text: &str) -> Option<i64> {
     };
     let mut clock = clock.split(':').map(|n| n.parse::<i64>().ok());
     let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    // 上游写什么年份都可能，不设界乘法会溢出。
+    let day_ok = (1970..10_000).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day);
+    if !day_ok || !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..=60).contains(&s) {
         return None;
     }
     // Howard Hinnant 的 days_from_civil，公有领域。

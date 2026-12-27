@@ -1,12 +1,12 @@
-//! 认出各种账号文件和成批粘贴的密钥。规则见 docs/plans/04-login-import.md。时间 O(文字长)。
+//! 认出各种账号文件。规则见 docs/plans/04-login-import.md。时间 O(文字长)。
 //! 原因里从不带凭据。
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde_json::Value;
 
 use crate::accounts::header_value;
 use crate::oauth;
+use crate::rules::date_ms;
 use crate::types::{AccountKind, OAuthTokens, Secret};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -41,7 +41,7 @@ pub fn parse_import(text: &str) -> Vec<Result<(AccountKind, Secret), String>> {
 fn one(value: &Value) -> Result<(AccountKind, Secret), String> {
     let text = |pointer: &str| value.pointer(pointer).and_then(Value::as_str).map(str::trim).unwrap_or_default();
     let first = |pointers: &[&str]| pointers.iter().map(|p| text(p)).find(|t| !t.is_empty()).unwrap_or_default();
-    let time = |pointer: &str| oauth::parse_time(text(pointer)).unwrap_or(0);
+    let time = |pointer: &str| date_ms(text(pointer)).unwrap_or(0);
     let (kind, access, refresh, expires_at_ms) = if value.get("claudeAiOauth").is_some_and(Value::is_object) {
         let expires = value["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(0);
         (AccountKind::Claude, text("/claudeAiOauth/accessToken"), text("/claudeAiOauth/refreshToken"), expires)
@@ -80,43 +80,6 @@ fn one(value: &Value) -> Result<(AccountKind, Secret), String> {
         tokens.expires_at_ms = 1;
     }
     Ok((kind, Secret::OAuth(tokens)))
-}
-
-/// 成批粘贴的一把密钥。
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct NewKey {
-    pub key: String,
-    /// 没写时为空。
-    pub name: String,
-}
-
-/// 一行一把，可以写成 `密钥,名称`。空行跳过。失败的给出第几行和原因。
-pub fn parse_keys(text: &str) -> Vec<Result<NewKey, (u32, String)>> {
-    let mut seen: HashMap<&str, u32> = HashMap::new();
-    let lines = (1..).zip(text.trim_start_matches('\u{feff}').lines().map(str::trim));
-    let mut out = Vec::new();
-    for (line, content) in lines.filter(|(_, content)| !content.is_empty()) {
-        if out.len() == MAX_ENTRIES {
-            out.push(Err((line, format!("一次最多 {MAX_ENTRIES} 把，从这一行起没有导入"))));
-            break;
-        }
-        let (key, name) = content.split_once([',', '，']).unwrap_or((content, ""));
-        let (key, name) = (key.trim(), name.trim());
-        let checked = if key.is_empty() {
-            Err("这一行没有密钥".to_owned())
-        } else if key.contains(char::is_whitespace) {
-            Err("密钥中间有空格，可能粘贴了别的内容".to_owned())
-        } else if let Some(first) = seen.get(key) {
-            Err(format!("和第 {first} 行重复"))
-        } else {
-            header_value(key).map(|_| NewKey { key: key.to_owned(), name: name.to_owned() })
-        };
-        if checked.is_ok() {
-            seen.insert(key, line);
-        }
-        out.push(checked.map_err(|why| (line, why)));
-    }
-    out
 }
 
 /// 读本机的登录文件。只有用户点了按钮才能调用。

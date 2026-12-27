@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 pub(crate) use edit::{Draft, EditError, Prepared, split};
 pub(crate) use file::{Backup, ConfigFile};
-pub(crate) use read::check_listen;
+pub(crate) use read::{check_listen, is_reference};
 pub(crate) use upgrade::private_url;
 
 use crate::now_ms;

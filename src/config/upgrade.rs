@@ -126,7 +126,8 @@ impl ConfigFile {
         if !same {
             return Err("旧配置转换后和原来对不上，没有保存。请把 config.json 发给开发者（里面的密钥是加密的）".into());
         }
-        let written = self.commit(&next).map_err(|e| e.to_string()).and_then(|()| match self.read_disk()? {
+        let written = self.keep_secrets(&next).and_then(|()| self.commit(&next)).map_err(|e| e.to_string());
+        let written = written.and_then(|()| match self.read_disk()? {
             Some(text) if text == next.text => Ok(()),
             _ => Err("写出的 config.toml 读回来不一样".to_owned()),
         });

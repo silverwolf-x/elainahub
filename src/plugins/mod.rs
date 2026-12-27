@@ -301,6 +301,8 @@ pub struct Plugins {
     all: Vec<Arc<Instance>>,
     /// 本来要运行、却没能启动的，以及原因。
     failed: BTreeMap<String, String>,
+    /// 用户要它运行、生成这一份时就不能运行的，以及原因。整体暂停的不算。
+    refused: BTreeMap<String, String>,
     request: Vec<Arc<Instance>>,
     pick: Vec<Arc<Instance>>,
     outbound: Vec<Arc<Instance>>,
@@ -368,6 +370,17 @@ impl Plugins {
     /// 现在读不了插件目录的原因。空串表示正常。
     pub fn folder_trouble(&self) -> String {
         self.core.state().folder.clone()
+    }
+
+    /// 插件目录又能读了，就撤掉那条原因。只列名字，不读文件。
+    pub(crate) fn recheck_folder(&self) {
+        let readable = match std::fs::read_dir(&self.core.dir) {
+            Ok(mut all) => all.all(|entry| entry.is_ok()),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if readable {
+            self.core.state().folder.clear();
+        }
     }
 
     /// 恢复外部插件。之后要重新生成快照才会加载。

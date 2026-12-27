@@ -312,10 +312,10 @@ fn to_toml(value: &Json) -> Result<Value, String> {
     })
 }
 
-/// 代理网址里带了密码。
-fn has_password(url: &str) -> bool {
-    let authority = url.split_once("://").map_or(url, |(_, rest)| rest).split('/').next().unwrap_or_default();
-    authority.rsplit_once('@').is_some_and(|(user, _)| user.contains(':'))
+/// 代理网址里带了账号。有的代理只凭用户名放行，所以没有密码也算密钥。
+fn has_login(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.rsplit_once('@').is_some_and(|(login, _)| !login.is_empty())
 }
 
 /// 把 `table` 里的明文换成引用，明文放进 `staged`。
@@ -370,7 +370,7 @@ fn scrub(text: &str, staged: &mut Vec<(String, Secret)>, secrets: &Secrets) -> S
         None => "0".to_owned(),
     };
     if let Some(server) = doc.get_mut("server").and_then(Item::as_table_like_mut) {
-        take(server, ("proxy", "proxy.default"), has_password, staged, secrets);
+        take(server, ("proxy", "proxy.default"), has_login, staged, secrets);
     }
     for client in rows(doc.as_table_mut(), "client") {
         let name = format!("client.{}", id(client));
@@ -378,11 +378,17 @@ fn scrub(text: &str, staged: &mut Vec<(String, Secret)>, secrets: &Secrets) -> S
     }
     for upstream in rows(doc.as_table_mut(), "upstream") {
         let name = format!("proxy.{}", id(upstream));
-        take(upstream, ("proxy", &name), has_password, staged, secrets);
+        take(upstream, ("proxy", &name), has_login, staged, secrets);
         for account in rows(upstream, "account") {
             let id = id(account);
             take(account, ("secret", &format!("account.{id}")), |_| true, staged, secrets);
-            take(account, ("proxy", &format!("proxy.account.{id}")), has_password, staged, secrets);
+            take(account, ("proxy", &format!("proxy.account.{id}")), has_login, staged, secrets);
+            let Some(headers) = account.get_mut("headers").and_then(Item::as_table_like_mut) else { continue };
+            let names: Vec<String> = headers.iter().map(|(name, _)| name.to_owned()).collect();
+            for name in names {
+                let base = format!("header.{}.{id}", name.to_ascii_lowercase());
+                take(headers, (&name, &base), |_| true, staged, secrets);
+            }
         }
     }
     if staged.len() == before { text.to_owned() } else { weave(text, &doc.to_string()) }

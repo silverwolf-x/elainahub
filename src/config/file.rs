@@ -105,7 +105,7 @@ impl ConfigFile {
     /// 只有内容有错才失败。存不了盘时先用着。
     fn adopt(&mut self, text: &str) -> Result<(), String> {
         let next = self.check(text).map_err(|e| e.to_string())?;
-        if let Err(e) = self.commit(&next) {
+        if let Err(e) = self.keep_secrets(&next).and_then(|()| self.commit(&next)) {
             self.run_unsaved(next, &e.to_string());
         }
         Ok(())
@@ -168,7 +168,10 @@ impl ConfigFile {
         draft
             .set(&["client", DEFAULT_CLIENT], &json!({"key": key, "models": ["*"]}))
             .and_then(|()| self.finish(draft))
-            .and_then(|next| self.commit(&next))
+            .and_then(|next| {
+                self.keep_secrets(&next)?;
+                self.commit(&next)
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -222,7 +225,7 @@ impl ConfigFile {
         draft.finish(&self.secrets)
     }
 
-    /// 先于配置保存，配置里的引用才不会指向不存在的密钥。
+    /// 每次都在 `commit` 之前调用，配置里的引用才不会指向不存在的密钥。
     pub(crate) fn keep_secrets(&self, next: &Prepared) -> Result<(), EditError> {
         if next.secrets.is_empty() {
             return Ok(());
@@ -231,9 +234,8 @@ impl ConfigFile {
         self.secrets.put_many(staged).map_err(|e| EditError::Disk(format!("保存密钥失败：{e}")))
     }
 
-    /// 存密钥、备份、写文件、换上新配置。任何一步失败，手上的和磁盘上的配置都还是旧的。
+    /// 备份、写文件、换上新配置。任何一步失败，手上的和磁盘上的配置都还是旧的。
     pub(crate) fn commit(&mut self, next: &Prepared) -> Result<(), EditError> {
-        self.keep_secrets(next)?;
         if next.text != self.text && !self.text.is_empty() {
             self.back_up().map_err(|e| EditError::Disk(format!("备份失败，所以没有保存：{e}")))?;
         }
@@ -340,25 +342,27 @@ impl ConfigFile {
         Ok(())
     }
 
+    pub(crate) fn backup(&self, n: u64) -> Result<String, EditError> {
+        fs::read_to_string(self.backup_path(n)).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => EditError::Missing("没有这份备份".into()),
+            _ => EditError::Disk(format!("读不出这份备份：{e}")),
+        })
+    }
+
     /// 准备回滚到一份备份。现在的配置会先被备份，所以回滚也能撤销。
-    pub(crate) fn restore(&self, n: u64) -> Result<Prepared, EditError> {
-        let text = match fs::read_to_string(self.backup_path(n)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(EditError::Missing("没有这份备份".into())),
-            Err(e) => return Err(EditError::Disk(format!("读不出这份备份：{e}"))),
-        };
+    pub(crate) fn restore(&self, text: &str) -> Result<Prepared, EditError> {
         if self.broken.is_some() && self.path().exists() {
             let copied = fs::copy(self.path(), self.dir.join("config.bad.toml"));
             copied.map_err(|e| EditError::Disk(format!("留存有错的 config.toml 失败，所以没有回滚：{e}")))?;
         }
-        let mut draft = Draft::new(&text, &self.cache, self.now.clone())?;
+        let mut draft = Draft::new(text, &self.cache, self.now.clone())?;
         draft.set(&["next_id"], &self.now.next_id.into())?;
         draft.finish(&self.secrets)
     }
 
     /// 删掉配置和备份都不再引用的密钥。备份还引用着的留下，回滚后账号才能用。
     pub(crate) fn tidy(&self) {
-        let unused = |texts: &[String], name: &str| !texts.iter().any(|t| t.contains(&format!("secret:{name}")));
+        let unused = |texts: &[String], name: &str| !texts.iter().any(|text| mentions(text, name));
         let tidied = (|| {
             if self.broken.is_some()
                 || !self.secrets.names().iter().any(|n| unused(std::slice::from_ref(&self.text), n))
@@ -381,6 +385,15 @@ impl ConfigFile {
             ),
         }
     }
+}
+
+/// 原文里提到了这个密钥。连收尾的引号一起找，否则 `account.1` 会被当成 `account.10`。
+/// 不解析 TOML：注释掉的账号，密钥也要留着。
+fn mentions(text: &str, name: &str) -> bool {
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    ['"', '\'']
+        .iter()
+        .any(|end| text.contains(&format!("secret:{name}{end}")) || text.contains(&format!("secret:{escaped}{end}")))
 }
 
 fn load_cache(dir: &Path, notices: &Notices) -> Cache {

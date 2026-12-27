@@ -108,10 +108,6 @@ impl Snapshot {
                 _ => None,
             })
             .collect();
-        let headers = config.channels.iter().flat_map(|c| &c.accounts).flat_map(|a| &a.headers);
-        for (_, value) in headers.filter(|(name, _)| redact::is_secret(&name.to_ascii_lowercase())) {
-            secrets.remember_text(value);
-        }
         let by_key = clients.iter().enumerate().map(|(at, c)| (sha256(&c.key), at)).collect();
         Snapshot { config, clients, by_key, routes, plugins }
     }
@@ -185,7 +181,11 @@ impl App {
     pub(crate) fn restore(&self, n: u64) -> Result<(), EditError> {
         block_in_place(|| {
             let mut file = self.file();
-            let next = file.restore(n)?;
+            // 先读出来：收下手改时会多存一份备份，最旧的那份可能就是它。
+            let text = file.backup(n)?;
+            // 手改有错也照样回滚：原因已写进横幅，那份文件会留作 config.bad.toml。
+            let _ = self.catch_up(&mut file);
+            let next = file.restore(&text)?;
             self.apply(&mut file, next)
         })
     }
