@@ -44,7 +44,8 @@ tbody tr.req{cursor:pointer;border-top:1px solid var(--line)}
 #reqs th,#reqs td{padding:8px 6px;font-size:13px}
 .exp{background:none;border:0;padding:2px 8px;font-size:18px;line-height:1}
 .exp[aria-expanded=true] span{display:inline-block;transform:rotate(90deg)}
-.name{font-size:15px;word-break:break-all}
+.name{display:block;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:200px;min-width:6em}
+.bar input[type=search]{padding-left:36px;background:var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%23888' stroke-width='1.6'%3E%3Ccircle cx='7' cy='7' r='5'/%3E%3Cpath d='M11 11l4 4'/%3E%3C/svg%3E") no-repeat 12px center}
 .sub{display:block;font-size:12px;color:var(--dim)}
 .pill{display:inline-flex;align-items:center;gap:6px;border-radius:99px;padding:3px 12px 3px 6px;font-weight:600;font-size:13px;border:1px solid transparent;white-space:nowrap}
 .pill i{font-style:normal;width:18px;height:18px;border-radius:50%;display:grid;place-items:center;font-size:11px;background:#fff6;color:inherit}
@@ -99,7 +100,7 @@ pre{background:var(--card);border:1px solid var(--line);border-radius:10px;paddi
 .kv{display:flex;gap:10px;align-items:center;margin-bottom:8px}
 .kv>span:first-child{width:80px;flex:none;color:var(--dim)}
 .kv code{flex:1;min-width:0}
-@media (max-width:1100px){nav{width:108px}main{padding:12px}#chs td,#chs th{padding-inline:4px}.health{gap:2px}.health i{width:3px}.ep{width:26px;height:26px}.eps{gap:4px}}
+@media (max-width:1100px){nav{width:108px}main{padding:12px}#chs td,#chs th{padding-inline:4px}.health{gap:1px}.health i{width:3px}#chs .chips{min-width:200px}.ep{width:26px;height:26px}.eps{gap:4px}}
 dialog{width:min(640px,calc(100vw - 32px));max-height:calc(100vh - 32px);border:1px solid var(--line);border-radius:14px;background:var(--bg);color:var(--text);padding:18px 20px}
 dialog.wide{width:min(920px,calc(100vw - 32px))}
 dialog::backdrop{background:#0006}
@@ -284,7 +285,7 @@ function mainRow(c) {
   const healthText = recent.length ? "最近 " + recent.length + " 次，成功 " + good + " 次" : "还没有请求";
   return h("tr", { class: "main" },
     h("td", null, btn(h("span", null, "›"), () => { isOpen ? open.delete(c.id) : open.add(c.id); renderChannels(); }, { class: "exp", "data-k": "exp", "aria-expanded": String(isOpen), "aria-label": "展开 " + c.name })),
-    h("td", { class: "l" }, h("span", { class: "name" }, c.name), c.cooldown_s > 0 && h("span", null, " ", h("span", { class: "badge", title: c.cooldown_reason }, "冷却 " + c.cooldown_s + " 秒"))),
+    h("td", { class: "l" }, h("span", { class: "name", title: c.name }, c.name), c.cooldown_s > 0 && h("span", null, " ", h("span", { class: "badge", title: c.cooldown_reason }, "冷却 " + c.cooldown_s + " 秒"))),
     h("td", null, vendorPill(c.discovery.vendor)),
     h("td", null, btn("", () => mutate("PATCH", "/channels/" + c.id, { enabled: !c.enabled }), { class: "switch", role: "switch", "data-k": "on", "aria-checked": String(c.enabled), "aria-label": "启用 " + c.name })),
     h("td", null, quotaCell(c.discovery.quota)),
@@ -516,7 +517,6 @@ function addDialog() {
       if (ctrl !== mine) return;
       stop();
       out.replaceChildren(h("div", { class: "note" }, e.message));
-      fail(e);
     }
   };
   url.addEventListener("input", reset);
