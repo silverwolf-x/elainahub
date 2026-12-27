@@ -41,7 +41,7 @@ jobs:
           git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
       # 被 release.yml 调用时，产物就在这次运行里。
-      # 代码有变化的推送都会触发 build，所以最近一次就是现在的代码。它没跑完就等，没通过就报错。
+      # 代码有变化的推送都会触发 build，所以最近一次就是现在的代码。推送 next 不编主程序，那里要先手动跑一次。它没跑完就等，没通过就报错。
       - name: Find the build
         id: build
         if: github.event_name == 'workflow_dispatch'
@@ -51,7 +51,7 @@ jobs:
           set -euo pipefail
           if [ -z "$RUN" ]; then
             RUN=$(gh run list --workflow build.yml --branch "$GITHUB_REF_NAME" --limit 20 --json databaseId,event \
-              --jq 'map(select(.event != "pull_request"))[0].databaseId // empty')
+              --jq 'map(select(.event == "workflow_dispatch" or .event == "push" and env.GITHUB_REF_NAME != "next"))[0].databaseId // empty')
           fi
           if [ -z "$RUN" ]; then
             echo "::error::$GITHUB_REF_NAME 上没有带主程序的 build 运行，先跑 gh workflow run build.yml --ref $GITHUB_REF_NAME"
