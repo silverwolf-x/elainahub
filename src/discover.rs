@@ -237,7 +237,7 @@ pub(crate) fn auth_headers(protocol: Protocol, key: &str) -> HeaderMap {
     parsed.collect()
 }
 
-fn normalize(input: &str) -> Result<(String, String), String> {
+pub(crate) fn normalize(input: &str) -> Result<(String, String), String> {
     let trimmed = input.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("地址不能为空".to_owned());

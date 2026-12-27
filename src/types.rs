@@ -310,6 +310,8 @@ pub struct AccountView {
     /// 要让用户知道的问题，比如令牌没能保存。空串表示没有。
     pub notice: String,
     pub windows: Vec<QuotaWindow>,
+    /// 用密钥的账号查到的余额。还没查过是空。
+    pub balance: Option<crate::balance::Balance>,
     pub inflight: u32,
     pub token_expires_at_ms: Option<i64>,
     pub last_error: String,

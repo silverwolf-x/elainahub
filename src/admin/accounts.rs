@@ -407,6 +407,10 @@ pub(super) async fn act(app: &App, id: u32, action: &str) -> Outcome {
     if app.pool.get(id).is_none() {
         return Err(Failure::missing("账号"));
     }
+    if action == "balance" {
+        let balance = app.pool.balance(id).await.map_err(Failure::upstream)?;
+        return Ok(json!({ "balance": balance }));
+    }
     let message = match action {
         "reset" => {
             app.pool.reset(id);
