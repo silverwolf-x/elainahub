@@ -30,6 +30,7 @@
 //! id = "foo"                  # 等于目录名和 crate 名
 //! version = "0.1.0"
 //! order = 700                 # 越小越先，不能和别的启用的插件相同
+//! group = "record"            # 必填：client route convert cost detect record notify
 //! name = { zh = "名字", en = "Name" }
 //! about = { zh = "一句话说明", en = "One sentence" }
 //! default = true              # 内置时默认开不开。DLL 总要用户点启用

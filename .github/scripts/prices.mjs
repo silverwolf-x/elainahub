@@ -33,6 +33,15 @@ const MIN_KEPT = 0.8; // 来源里认得的模型少于现有的八成，当作�
 const MAX_GZIP = 300 * 1024;
 const FIELDS = ["in", "read", "write", "write_1h", "out"];
 
+// 两个来源对不上、但人已经照官网核过的价。每天的运行直接用它，不会再扣下。价格是美元每百万 token。
+// qwen：https://www.alibabacloud.com/help/en/model-studio/model-pricing 新加坡（国际）原价，2026-12-28 核对。
+// 官网页面没列缓存价，read、write 沿用 LiteLLM，没有照官网核过。qwen3.7-plus 页面标着限时八折，这里记原价。
+const REVIEWED = {
+  "qwen4-max": { vendor: "alibaba", in: 1.5, read: 0.075, write: 1.875, out: 4.5 },
+  "qwen3.8-flash": { vendor: "alibaba", in: 0.15, read: 0.016, write: 0.2, out: 0.47 },
+  "qwen3.7-plus": { vendor: "alibaba", in: 0.4, read: 0.08, write: 0.5, out: 1.6, more: [{ over: 256000, in: 1.2, read: 0.24, write: 1.5, out: 4.8 }] },
+};
+
 const bare = (name) => name.toLowerCase().split("/").at(-1);
 const perMillion = (v) => Number((v * 1e6).toPrecision(12));
 const near = (a, b, limit) => a === b || Math.abs(a - b) <= limit * Math.min(Math.abs(a), Math.abs(b)) + 1e-12;
@@ -200,7 +209,19 @@ if (checked < 100) throw new Error(`models.dev 只对得上 ${checked} 个模型
 const models = { ...table.models };
 const keyed = new Map(Object.keys(models).map((name) => [name.replace(/[.@]/g, "-"), name]));
 const added = [], changed = [], held = [];
+// 来源的价变了，可能是官网调价了，提醒人回去核对。
+const recheck = Object.entries(REVIEWED)
+  .filter(([name, e]) => found.has(name) && (found.get(name).in !== e.in || found.get(name).out !== e.out))
+  .map(([name, e]) => `${name}：官网核对价 in ${e.in} out ${e.out}，LiteLLM in ${found.get(name).in} out ${found.get(name).out}`);
+if (recheck.length) console.log(`::warning::${recheck.length} 个官网核对过的价和 LiteLLM 不同，见运行摘要`);
+for (const [name, entry] of Object.entries(REVIEWED)) {
+  if (JSON.stringify(table.models[name]) === JSON.stringify(entry)) continue;
+  models[name] = entry;
+  keyed.set(name.replace(/[.@]/g, "-"), name);
+  (table.models[name] ? changed : added).push(name);
+}
 for (const [name, entry] of found) {
+  if (Object.hasOwn(REVIEWED, name)) continue;
   const before = table.models[name];
   if (before && JSON.stringify(before) === JSON.stringify(entry)) continue;
   const other = second(entry.vendor, name);
@@ -223,7 +244,7 @@ for (const [name, entry] of found) {
   keyed.set(name.replace(/[.@]/g, "-"), name);
   (before ? changed : added).push(before ? `${name}：in ${before.in} → ${entry.in}，out ${before.out} → ${entry.out}` : name);
 }
-const gone = known.filter((name) => !found.has(name));
+const gone = known.filter((name) => !found.has(name) && !Object.hasOwn(REVIEWED, name));
 
 if (held.length) console.log(`::warning::${held.length} 个模型的价格没有自动更新，见运行摘要`);
 
@@ -247,6 +268,7 @@ const fresh = added.length > 40 ? [...added.slice(0, 40), `另外 ${added.length
 writeFileSync(reportPath, [
   `共 ${lines.length} 个模型，压缩后 ${packed} 字节。${checked} 个有 models.dev 对照，其余只有 LiteLLM 一个来源。\n`,
   section("没有自动更新，要人看", held),
+  section("官网核对价要复查", recheck),
   section("不是原厂的价，已删掉", wrong),
   section("改了价", changed),
   section("新收录", fresh),

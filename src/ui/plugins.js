@@ -10,31 +10,120 @@ async function switchPlugin(plugin, on) {
 }
 
 function pluginsPage([tab, id]) {
-  const pages = [[undefined, t('插件')], ['compare', t('对比渠道')], ['events', t('消息')]];
   if (tab === 'p') return pluginDetail(id);
-  return h('div.stack',
-    h('div.bar', h('h1', t('插件'))),
-    tabs(t('插件'), pages.map(([name, label]) => [name, label, to('plugins', ...(name ? [name] : []))]), tab),
-    tab === 'compare' ? comparePage() : tab === 'events' ? eventsPage() : show('plugins', pluginList, { every: 30000 }));
+  return h('div.stack', h('div.bar', h('h1', t('插件'))), checkBox(), show('plugins', pluginList, { every: 30000 }));
 }
 
-function pluginList({ items, paused }) {
+// 检测：选好对象按一个按钮，结果留在原处。
+const checked = {};
+function checkKinds() {
+  const own = state.plugins.filter(one => pluginOn(one) && one.id !== 'codex-guard' && (one.manifest.action || []).some(a => a.id === 'check'))
+    .map(one => [one.id, said(one.manifest.name) || one.id]);
+  const guard = state.plugins.some(one => one.id === 'codex-guard' && pluginOn(one));
+  return [...(guard ? [['codex-guard', t('Codex 降智')]] : []), ['hidden', t('隐藏提示词')], ...own];
+}
+
+function checkBox() {
+  const kinds = checkKinds();
+  const now = (name, options) => options.some(([value]) => value === typed('check', name)) ? typed('check', name) : options[0]?.[0] ?? '';
+  const pick = (name, label, options) => field(label, h('select', { id: 'check' + name, value: now(name, options), onchange: event => {
+    type('check', name, event.target.value);
+    draw();
+  } }, options.map(([value, text]) => h('option', { value }, text))));
+  const kind = now('kind', kinds);
+  const codex = kind === 'codex-guard';
+  const guard = codex ? get('guard', 30000) : null;
+  const usable = codex ? new Set((guard.data?.items || []).map(one => String(one.account_id))) : null;
+  const channels = state.channels.filter(one => !codex || one.accounts.some(a => usable.has(String(a.id))));
+  const channelOptions = channels.map(one => [String(one.id), one.name]);
+  const channel = channelOf(now('channel', channelOptions));
+  const accounts = (channel?.accounts || []).filter(a => !codex || usable.has(String(a.id))).map(a => [String(a.id), labelOf(a.label) || String(a.id)]);
+  const account = now('account', accounts);
+  const models = (channel?.discovery?.models || []).map(one => [one, one]);
+  const model = now('model', models);
+  const methods = [['audio', t('音频')], ['top_p', 'top_p'], ['both', t('两种都测')]];
+  const method = now('method', methods);
+  const sends = codex ? (method === 'both' ? 2 : 1) : kind === 'ft-anchor' ? 40 : 1;
+  const key = 'check-' + kind;
+  const start = () => run(key, async () => {
+    const began = Date.now();
+    const target = { upstream: channel.id, account: Number(account), ...(!codex && model && { model }) };
+    let answer;
+    if (codex) await api('POST', 'guard/' + account + '/check', { methods: method === 'both' ? ['audio', 'top_p'] : [method] });
+    else if (kind === 'hidden') await api('POST', 'upstreams/' + channel.id + '/rediscover', { hidden_only: true, account: Number(account), model: model || undefined });
+    else answer = await api('POST', 'plugins/' + encodeURIComponent(kind) + '/action/check', { account: Number(account), channel: channel.id, model: model || undefined });
+    let text;
+    if (codex) {
+      const found = (await api('GET', 'guard')).items.find(one => String(one.account_id) === account);
+      text = found ? [guardState(found.state), found.avoided && t('已先用别的账号'), found.checking && t('还在测')].filter(Boolean).join(' · ') : t('没有读到结果');
+      reload('guard');
+    } else if (kind === 'hidden') {
+      const found = (await api('GET', 'upstreams/' + channel.id + '/hidden')).items.find(one => String(one.account) === account && (!model || one.model === model));
+      text = !found ? t('没有读到结果') : found.error ? t('上次没测成：{0}', found.error) : said({ zh: found.message_zh, en: found.message_en });
+      await refresh();
+    }
+    const query = new URLSearchParams({ upstream: target.upstream, account: target.account, limit: 1 });
+    const last = (await api('GET', 'requests?' + query)).items[0];
+    checked[kind] = { text, answer, target, at: began, request: last && last.time_ms >= began - 2000 ? last : null };
+  });
+  const done = checked[kind];
+  const request = done?.request;
+  return h('section.box.pad.stack',
+    h('h2', t('检测')),
+    h('div.row', pick('kind', t('查什么'), kinds), channelOptions.length > 0 && [pick('channel', t('渠道'), channelOptions), pick('account', t('账号'), accounts), codex ? pick('method', t('方法'), methods) : pick('model', t('模型'), models)]),
+    codex && guard.error && h('p.err.wrap', t('读取失败：{0}', guard.error)),
+    !channelOptions.length && !(codex && !guard.data) && h('p.dim', codex ? t('没有可以检测的 Codex 账号') : t('还没有渠道')),
+    h('div.row', h('button.primary', { disabled: !account || busy(key), onclick: start }, busy(key) ? t('正在测…') : t('开始检测')), h('span.sub', t('会发 {0} 个请求', sends))),
+    trouble(key),
+    done && h('div.tight',
+      done.text && h('span.wrap', done.text),
+      done.answer !== undefined && result(done.answer),
+      h('span.sub.wrap', [moment(done.at), request && (typeof request.cost_usd === 'number' ? money(request.cost_usd) : t('花费未知')), request && millis(request.duration_ms)].filter(Boolean).join(' · ')),
+      h('div', h('button', { onclick: () => {
+        restart({ upstream: done.target.upstream, account: done.target.account });
+        go('requests');
+      } }, t('看请求记录')))));
+}
+const guardState = value => ({ clear: t('正常'), suspect: t('可疑'), degraded: t('像是降智了') })[value] || t('还不知道');
+
+const GROUPS = () => [['detect', t('检测类')], ['route', t('选路')], ['convert', t('转换')], ['cost', t('计费')], ['record', t('记录')], ['notify', t('通知')], ['client', t('客户端')], [undefined, t('其他')]];
+// 网关正常运转要靠它们，平时不用管，收在最后一行里。
+const PLUMBING = ['agent-claude-code', 'agent-codex', 'ft-turnstate', 'ft-facts', 'ft-loss-report', 'sample'];
+
+function pluginRow(plugin) {
+  const name = said(plugin.manifest.name) || plugin.id;
+  return h('div.row', { key: plugin.id },
+    h('div.grow.tight', h('a.wrap', { href: to('plugins', 'p', plugin.id) }, name), h('span.sub.wrap', said(plugin.manifest.about)),
+      plugin.stopped && plugin.enabled && h('span.err.wrap', plugin.stopped), plugin.warning && h('span.sub.wrap', plugin.warning)),
+    toggle(plugin.enabled, t('启用 {0}', name), 'plugin' + plugin.id, on => switchPlugin(plugin, on)),
+    trouble('plugin' + plugin.id));
+}
+
+const eventLines = (key, events) => paged(key, [...events].sort((a, b) => b.time_ms - a.time_ms), event => h('p.wrap', { class: event.kind === 'error' ? 'err' : '' },
+  h('span.sub', moment(event.time_ms), ' ', pluginName(event.plugin), ' '), [event.title, event.text].filter(Boolean).join(t('：'))), 20);
+
+function pluginList({ items, paused, events = [] }) {
+  const main = items.filter(one => !PLUMBING.includes(one.id));
+  const inner = items.filter(one => PLUMBING.includes(one.id));
+  const known = GROUPS().map(([group]) => group);
   return h('div.stack',
     paused && h('div.note', h('div', paused), h('button', { disabled: busy('resume'), onclick: () => run('resume', async () => {
       await api('POST', 'plugins/resume');
       await refresh();
     }, t('已恢复')) }, t('恢复外部插件'))),
     trouble('resume'),
-    h('p.dim.wrap', t('外部插件是一个 DLL，放进 {0}，再回到这一页点启用。', state.data_dir + '\\plugins')),
-    items.length ? h('div.box.scroll', h('table.accounts.plugins', h('thead', h('tr', h('th', t('插件')), h('th', t('来源')), h('th.r', t('调用')), h('th.r', t('平均耗时')), h('th.r', t('出错')), h('th', t('开关')))),
-      h('tbody', items.map(plugin => h('tr', { key: plugin.id },
-        h('td', h('div.tight', h('a.wrap', { href: to('plugins', 'p', plugin.id) }, said(plugin.manifest.name) || plugin.id), h('span.sub.wrap', said(plugin.manifest.about)), plugin.stopped && plugin.enabled && h('span.err.wrap', plugin.stopped), plugin.warning && h('span.sub.wrap', plugin.warning))),
-        h('td', formOf(plugin)), h('td.r', { 'data-label': t('调用') }, num(plugin.calls)), h('td.r', { 'data-label': t('平均耗时') }, plugin.calls ? nanos(plugin.mean_ns) : '—'), h('td.r', { class: plugin.errors ? 'err' : '', 'data-label': t('出错') }, num(plugin.errors)),
-        h('td', toggle(plugin.enabled, t('启用 {0}', said(plugin.manifest.name) || plugin.id), 'plugin' + plugin.id, on => switchPlugin(plugin, on)))))))) : nothing(t('没有插件'), t('这个版本没有带内置插件。')));
+    !items.length && nothing(t('没有插件'), t('这个版本没有带内置插件。')),
+    GROUPS().map(([group, label]) => {
+      const mine = main.filter(one => (known.includes(one.manifest.group) ? one.manifest.group : undefined) === group);
+      return mine.length > 0 && h('section.box.pad.stack', { key: label }, h('h2', label), mine.map(pluginRow));
+    }),
+    inner.length > 0 && h('details.box.pad', h('summary', t('内部')), h('div.stack', inner.map(pluginRow))),
+    events.length > 0 && h('details.box.pad', h('summary', t('最近的消息')), eventLines('events', events)));
 }
 
 function pluginDetail(id) {
-  const plugin = (cache.get('plugins')?.data?.items || state.plugins).find(one => one.id === id);
+  const data = cache.get('plugins')?.data;
+  const plugin = (data?.items || state.plugins).find(one => one.id === id);
   const back = h('a.button', { href: to('plugins') }, t('返回'));
   get('plugins', 30000);
   if (!plugin) return h('div.stack', h('div.bar', back), nothing(t('没有这个插件'), t('它可能已经卸载了。')));
@@ -42,45 +131,31 @@ function pluginDetail(id) {
   const name = said(manifest.name) || plugin.id;
   const key = 'plugin' + plugin.id;
   const hours = spanOf[key] || 168;
-  const pages = (manifest.view || []).map((view, index) => ({ plugin, view, index })).filter(({ view }) => view.slot === 'page');
-  const actions = (manifest.action || []).filter(one => !one.slot || one.slot === 'page');
+  const pages = (manifest.view || []).map((view, index) => ({ plugin, view, index })).filter(({ view }) => view.slot === 'page' || view.slot === 'compare');
+  const actions = (manifest.action || []).filter(one => !one.slot || one.slot === 'page' || one.slot === 'compare');
   const { settings } = state.plugins.find(one => one.id === id) || plugin;
   const specs = (manifest.setting || []).map(one => ({
     path: at('feature', plugin.id, one.key), type: one.type, label: said(one.label) || one.key, value: settings?.[one.key], default: one.default, min: one.min, max: one.max, choices: (one.choices || []).map(choice => [choice, choice]),
   }));
+  const plain = specs.filter(one => one.type !== 'int' && one.type !== 'num');
+  const limits = specs.filter(one => one.type === 'int' || one.type === 'num');
+  const events = (data?.events || []).filter(one => one.plugin === id);
   return h('div.stack', { key: 'plugin-' + id },
     h('div.bar', back, h('h1.wrap', name), toggle(plugin.enabled, t('启用 {0}', name), key, on => switchPlugin(plugin, on))),
     trouble(key),
     plugin.enabled && plugin.stopped && h('div.note.error', h('div', t('已停用：{0}', plugin.stopped))),
     plugin.warning && h('div.note', h('div', plugin.warning)),
     h('p.wrap', said(manifest.about)),
-    specs.length > 0 && h('section.box.pad.stack', h('h2', t('设置')), form('settings-' + plugin.id, specs)),
-    actions.length > 0 && h('div.row', actions.map(one => pluginAction(plugin, one))),
+    specs.length > 0 && h('section.box.pad.stack', h('h2', t('设置')), plain.length > 0 && form('settings-' + plugin.id, plain),
+      limits.length > 0 && h('details', h('summary', t('高级')), form('limits-' + plugin.id, limits))),
     pages.length > 0 && pluginOn(plugin) && [spans(key, hours), pages.map(found => pluginView(found, undefined, hours))],
-    h('section.box.pad.stack', h('h2', t('关于')), kv([
-      [t('编号'), plugin.id], [t('版本'), plugin.version], [t('来源'), formOf(plugin)], ['SHA-256', plugin.sha256 && h('span.mono', plugin.sha256)], [t('依赖'), (manifest.needs || []).map(pluginName).join(t('、'))],
-      [t('调用'), num(plugin.calls)], [t('平均耗时'), plugin.calls ? nanos(plugin.mean_ns) : null], [t('出错'), num(plugin.errors)], [t('被拒绝的操作'), plugin.ignored ? num(plugin.ignored) : null], [t('最近的错误'), plugin.last_error]]),
-    (manifest.source || []).length > 0 && h('details', h('summary', t('参考了哪些项目')), h('ul', manifest.source.map(source => h('li.wrap', h('a', { href: source.repo, target: '_blank', rel: 'noreferrer' }, source.repo), ' ', [source.path, source.license, said(source.how)].filter(Boolean).join(' · '))))),
+    events.length > 0 && h('section.box.pad.tight', h('h2', t('消息')), eventLines('events-' + id, events)),
+    actions.length > 0 && h('div.row', actions.map(one => pluginAction(plugin, one))),
     plugin.form !== 'builtin' && h('div', remover(t('卸载'), key, t('卸载「{0}」：删掉它的文件和设置。它记下的数据会留着。', name), async () => {
       await api('DELETE', 'plugins/' + encodeURIComponent(plugin.id));
       await refresh();
-    }, () => go('plugins')))));
-}
-
-function eventsPage() {
-  return show('plugins', ({ events }) => events.length ? h('div.box.scroll', h('table.data', h('thead', h('tr', h('th', t('时间')), h('th', t('插件')), h('th', t('内容')))),
-    h('tbody', paged('events', [...events].sort((a, b) => b.time_ms - a.time_ms), event => h('tr', h('td.num', moment(event.time_ms)), h('td', pluginName(event.plugin)), h('td.wrap', { class: event.kind === 'error' ? 'err' : '' }, [event.title, event.text].filter(Boolean).join(t('：')))))))) : nothing(t('没有消息'), t('插件有话要说时，会写在这里。')), { every: 30000 });
-}
-
-function comparePage() {
-  const hours = spanOf.compare || 24;
-  const extra = views('compare').map(found => ({ ...found, entry: get('plugins/' + encodeURIComponent(found.plugin.id) + '/view/' + found.index + '?hours=' + hours, 60000) }));
-  return h('div.stack', spans('compare', hours),
-    h('p.dim', t('各渠道处理的请求不同，差异不等于优劣。')),
-    h('div.row', pluginActions('compare', {})),
-    state.dropped > 0 && h('p.dim', t('有 {0} 条明细没来得及写，这里没有算它们。', num(state.dropped))),
-    extra.filter(({ entry }) => entry.error).map(({ plugin, entry }) => h('div.note.error', { key: plugin.id }, h('div', t('{0} 的数据读取失败：{1}', pluginName(plugin.id), entry.error)))),
-    show('compare?window=' + hours, ({ items }) => items.length ? h('div.box.scroll', compareTable(items, extra.filter(({ entry }) => entry.data?.rows))) : nothing(t('这段时间没有请求'), t('换个时间范围，或先用一会儿。')), { every: 60000 }));
+    }, () => go('plugins'))),
+    h('p.sub.wrap', [plugin.id, plugin.version, formOf(plugin), plugin.sha256 && 'SHA-256 ' + plugin.sha256].filter(Boolean).join(' · ')));
 }
 
 function compareTable(rows, extra = []) {

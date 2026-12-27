@@ -1,11 +1,12 @@
 id = "ft-model-check"
 version = "0.1.0"
 order = 720
+group = "detect"
 default = true
 needs = ["ft-facts"]
 tick = true
-name = { zh = "模型不一致", en = "Model check" }
-about = { zh = "比对网关发出的和上游报告的模型、强度、档位。只提示，不换号，不冷却。一致只表示未见证据，不表示没有降级。", en = "Compares the model, effort and tier sent with what the upstream reports. It only reports: no switching, no cooldown. A match means no evidence was seen, not that nothing was downgraded." }
+name = { zh = "模型被换提醒", en = "Swapped model warning" }
+about = { zh = "上游报告的模型和你要的不一样时提醒。", en = "Warns when the upstream reports a different model than requested." }
 
 [[source]]
 repo = "https://github.com/openai/codex"

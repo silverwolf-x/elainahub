@@ -1,9 +1,10 @@
 id = "replay"
 version = "0.1.0"
 order = 1130
+group = "detect"
 needs = ["ft-bodies"]
-name = { zh = "换渠道重放", en = "Replay on another channel" }
-about = { zh = "把一个失败的请求发给你选的渠道一次，看结果有没有不同。会计费，正文会发给那个渠道。只在你按下按钮时发，不影响选路和冷却。", en = "Sends a failed request once to a channel you choose, to see whether the result differs. It is billed, and the content goes to that channel. It only sends when you press the button and does not affect routing or cooldowns." }
+name = { zh = "换渠道重发", en = "Replay elsewhere" }
+about = { zh = "把失败的请求发给另一个渠道对比结果。", en = "Sends a failed request to another channel to compare." }
 
 [[setting]]
 key = "per_day"

@@ -1,9 +1,10 @@
 id = "cache-check"
 version = "0.1.0"
 order = 740
+group = "cost"
 default = true
-name = { zh = "缓存未生效", en = "Cache check" }
-about = { zh = "数一数本该命中缓存的连续请求命中了几对。上游缓存时间短、中转在多个账号间轮换、客户端改了前面的历史，都会造成没命中。只提示。", en = "Counts how many follow-up requests that should hit the cache actually did. Short cache lifetimes, a relay rotating accounts, or a client editing earlier history can all cause misses. It only reports." }
+name = { zh = "缓存有没有生效", en = "Cache check" }
+about = { zh = "发现本该省钱的缓存没有用上时提醒你。", en = "Tells you when the prompt cache that should save money is missed." }
 
 [[setting]]
 key = "gap_min"
