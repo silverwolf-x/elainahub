@@ -112,6 +112,14 @@ fn only_believable_prices_are_used(dir: &Path) {
     };
     let mut fewer = good.clone();
     fewer["models"].as_object_mut().expect("models").remove("gpt-5.2");
+    let entry = &good["models"][&long];
+    let mut flat = entry["more"][0].clone();
+    for field in ["in", "out", "read", "write", "write_1h"] {
+        if flat.get(field).is_some() {
+            flat[field] = entry[field].clone();
+        }
+    }
+    let over = format!("/models/{long}/more/0/over");
     // 正常的调价收下。变成 0、差一千倍、未来的日期、少了型号、少了长上下文价，都仍按原来的价。
     let cases = [
         (set(PRICE, (old * 2.0).into()), PRICE, Some(old * 2.0)),
@@ -119,6 +127,8 @@ fn only_believable_prices_are_used(dir: &Path) {
         (set("/updated", "2099-01-01".into()), PRICE, Some(old)),
         (fewer, PRICE, Some(old)),
         (set(&format!("/models/{long}/more"), json!([])), &surcharge, price(&good, &surcharge)),
+        (set(&over, 1_000_000.into()), &over, price(&good, &over)),
+        (set(&format!("/models/{long}/more/0"), flat), &surcharge, price(&good, &surcharge)),
         (set(PRICE, (old * 1000.0).into()), PRICE, Some(old)),
     ];
     for (table, at, used) in cases {
@@ -137,7 +147,8 @@ fn only_believable_prices_are_used(dir: &Path) {
     assert_eq!((price(&got, PRICE), &got["held"]), (Some(old * 1000.0), &json!([])));
     gateway.shutdown();
     let gateway = start();
-    let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
+    // 一启动就得是存盘的价，不等定时任务。
+    let got = ask(&rt, &gateway, "GET", "/api/prices", String::new());
     assert_eq!(price(&got, PRICE), Some(old * 1000.0));
     gateway.shutdown();
 }

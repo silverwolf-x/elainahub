@@ -199,9 +199,14 @@ function advanced(channel) {
   // 换了地址以后，还指着别处的手写接口要写明。
   const origin = url => url.split('/').slice(0, 3).join('/').toLowerCase();
   const elsewhere = channel.base_url ? channel.discovery.endpoints.filter(one => one.manual && origin(one.prefix) !== origin(channel.base_url)) : [];
+  // 同一主机上只换路径，手写接口留在自己的路径上，也写明。
+  const rest = url => url.slice(origin(url).length).replace(/\/+$/, '') + '/';
+  const kept = channel.base_url ? channel.discovery.endpoints.filter(one => one.manual && origin(one.prefix) === origin(channel.base_url) && !rest(one.prefix).startsWith(rest(channel.base_url))) : [];
+  const listed = all => all.map(one => PROTOCOLS[one.protocol][1] + ' ' + one.prefix).join(' · ');
   return h('div.stack',
     endpoints(channel),
-    elsewhere.length > 0 && h('p.sub.wrap', { role: 'status' }, t('这些手写接口不在渠道地址上，请求和密钥仍发到那里：{0}', elsewhere.map(one => PROTOCOLS[one.protocol][1] + ' ' + one.prefix).join(' · '))),
+    kept.length > 0 && h('p.sub.wrap', { role: 'status' }, t('这些手写接口不跟着地址里的路径走，仍发到：{0}', listed(kept))),
+    elsewhere.length > 0 && h('p.sub.wrap', { role: 'status' }, t('这些手写接口不在渠道地址上，请求和密钥仍发到那里：{0}', listed(elsewhere))),
     form(key, [
       { path: path('name'), type: 'text', label: t('名称'), value: channel.name },
       { path: path('strategy'), type: 'choice', label: t('账号怎么用'), value: channel.strategy, choices: strategies() },
@@ -212,7 +217,7 @@ function advanced(channel) {
       { path: path('allow_private'), type: 'bool', label: t('允许内网地址'), value: channel.allow_private, hint: t('地址在本机或局域网时打开。') },
     ], { save: async (set, revision) => {
       await configure(set, revision);
-      if (path('base_url') in set && !await run('rediscover' + channel.id, () => rediscover(channel))) toast(t('地址存好了，但没检测成。请点上面的「重新检测」。'), 'warn');
+      if (path('base_url') in set && !await run('rediscover' + channel.id, () => rediscover(channel))) toast(t('地址存好了，但检测没成功。请点上面的「重新检测」。'), 'warn');
     } }),
     h('details', h('summary', t('手写接口和模型')), form('manual' + channel.id, [
       ...Object.entries(PROTOCOLS).map(([protocol, [, name]]) => ({ path: at('upstream', channel.id, 'endpoints', protocol), type: 'text', label: t('{0} 的地址', name), value: manual(protocol) ? found(protocol).prefix : null, placeholder: found(protocol)?.prefix || 'https://…', hint: manual(protocol) ? t('手写的。清空就改回自动检测的。') : undefined })),

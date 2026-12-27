@@ -72,11 +72,15 @@ fn doubts(old: &[Row], new: &[Row], now_ms: i64) -> Vec<Json> {
         for (at, row) in after.iter().enumerate() {
             let twin = twin(&after, at, &before);
             if let Some(twin) = twin
-                && wild(twin.over, row.over)
+                && twin.over != row.over
             {
                 all.push(change(row, "over", twin.over.into(), row.over.into()));
             }
             let was = twin.map_or(base, |r| r.rates);
+            // 长上下文价变得和标准价一样，等于丢了加价。
+            let flat = row.over > 0
+                && twin.is_some_and(|t| Some(t.rates) != standard(&before))
+                && standard(&after) == Some(row.rates);
             for ((field, old), (_, new)) in fields(&was).into_iter().zip(fields(&row.rates)) {
                 let doubt = match (old, new) {
                     // 原来没有这一项或免费，没有旧价可比，和输入价比。
@@ -85,7 +89,7 @@ fn doubts(old: &[Row], new: &[Row], now_ms: i64) -> Vec<Json> {
                     (Some(_), None) => twin.is_some(),
                     (None, None) => false,
                 };
-                if doubt {
+                if doubt || (flat && old != new) {
                     all.push(change(row, field, dollars(old), dollars(new)));
                 }
             }

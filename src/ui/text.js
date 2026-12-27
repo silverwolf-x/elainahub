@@ -83,6 +83,7 @@ const EN = {
   '加了 {0} 个': 'Added {0}',
   '还有 {0} 个': '{0} more',
   '这些手写接口不在渠道地址上，请求和密钥仍发到那里：{0}': 'These hand-written endpoints are not on the channel address; requests and the key still go there: {0}',
+  '这些手写接口不跟着地址里的路径走，仍发到：{0}': 'These hand-written endpoints keep their own path instead of following the address; requests still go to: {0}',
   '这次检测花了 {0}': 'This check cost {0}',
   '令牌已到期，下次请求时刷新': 'Token expired; the next request refreshes it',
   '{0} 暂时不用，{1}恢复': '{0} paused, back {1}',
@@ -508,7 +509,7 @@ const EN = {
   '插件代发': 'Sent by a plugin',
   '重放': 'Replay',
   '重放的请求': 'Replay of',
-  '地址存好了，但没检测成。请点上面的「重新检测」。': 'The address was saved, but the check failed. Click "Check again" above.',
+  '地址存好了，但检测没成功。请点上面的「重新检测」。': 'The address was saved, but the check failed. Click "Check again" above.',
   '请求详情': 'Request details',
   '输入 {0}': 'Input {0}',
   '缓存读 {0}': 'Cache read {0}',
@@ -1007,8 +1008,11 @@ const RELAYED_SHAPES = Object.keys(RELAYED).filter(key => /\{[0-9#]\}/.test(key)
     });
     return [new RegExp('^' + source + '$'), slots, RELAYED[key]];
   });
+// 状态码和上游原话之间的全角冒号：原话不带中文时下面的句式认不到，单独换。
+const colon = text => text.replace(/(HTTP \d+)：/g, '$1: ');
 function relayed(text) {
-  if (lang !== 'en' || !/[一-龥]/.test(text)) return text;
+  if (lang !== 'en') return text;
+  if (!/[一-龥]/.test(text)) return colon(text);
   if (Object.hasOwn(RELAYED, text)) return RELAYED[text];
   // 几条原因用分号或逗号连成一串：每一段都认得才拆开换。
   for (const joint of ['；', '，']) {
@@ -1023,7 +1027,7 @@ function relayed(text) {
 }
 // 清单和后端给的双语文字。
 // 英文句子里夹着的中文原因（横幅把原因原样拼进去）逐段换掉。
-const english = text => text.replace(/[一-龥][^"]*?(?=\. [A-Z]|\.$|; |$)/g, relayed);
+const english = text => colon(text.replace(/[一-龥][^"]*?(?=\. [A-Z一-龥]|\.$|; |$)/g, relayed));
 const said = text => typeof text === 'object' && text !== null ? (lang === 'en' ? english(String(text.en || text.zh || '')) : String(text.zh || text.en || '')) : text === undefined || text === null ? '' : String(text);
 
 const round2 = value => value >= 100 ? Math.round(value) : Number(value.toFixed(value >= 10 ? 1 : 2));

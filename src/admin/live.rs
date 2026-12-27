@@ -16,7 +16,7 @@ use crate::App;
 use crate::notice::{Banner, frame};
 use crate::plugins::Event;
 use crate::server::Body;
-use crate::types::Check;
+use crate::types::{AccountView, Check};
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
 const TICK: Duration = Duration::from_millis(250);
@@ -51,7 +51,8 @@ fn push(app: &App, event: &str, mut data: Value) {
 /// 上次推出去的样子。
 struct Seen {
     revision: u64,
-    accounts: BTreeMap<u32, Value>,
+    /// 渠道编号和账号。
+    accounts: BTreeMap<u32, (u32, AccountView)>,
     banners: Vec<Banner>,
     checks: BTreeMap<u32, Check>,
     /// 最后推过的插件消息。
@@ -82,9 +83,12 @@ impl Seen {
             push(app, "config", json!({ "revision": revision, "checks": checked }));
         }
         let accounts = accounts(app);
-        for (id, view) in &accounts {
-            if self.accounts.get(id) != Some(view) {
-                push(app, "account", view.clone());
+        for (id, now) in &accounts {
+            if self.accounts.get(id) != Some(now) {
+                let (channel, account) = now;
+                let mut view = json!(account);
+                view["channel_id"] = (*channel).into();
+                push(app, "account", view);
             }
         }
         self.accounts = accounts;
@@ -103,19 +107,11 @@ impl Seen {
     }
 }
 
-/// 每个账号一份，带上渠道编号。
-fn accounts(app: &App) -> BTreeMap<u32, Value> {
+/// 每个账号一份。每个 `TICK` 都要取，变了的才转成 JSON。
+fn accounts(app: &App) -> BTreeMap<u32, (u32, AccountView)> {
     let config = app.config();
-    let mut all = BTreeMap::new();
-    for channel in &config.channels {
-        for account in app.pool.views(channel.id) {
-            let id = account.id;
-            let mut view = json!(account);
-            view["channel_id"] = channel.id.into();
-            all.insert(id, view);
-        }
-    }
-    all
+    let views = |channel: u32| app.pool.views(channel).into_iter().map(move |a| (a.id, (channel, a)));
+    config.channels.iter().flat_map(|c| views(c.id)).collect()
 }
 
 pub(crate) async fn pump(app: Arc<App>) {

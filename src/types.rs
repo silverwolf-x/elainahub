@@ -370,14 +370,14 @@ pub struct LimitView {
 }
 
 /// Codex 账号手里的额度重置券。
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize)]
 pub struct ResetCredits {
     pub available: u64,
     /// 最早到期的一张。
     pub expires_ms: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct AccountView {
     pub id: u32,
     pub label: String,
@@ -943,9 +943,8 @@ pub struct StorageView {
     pub disk_bytes: u64,
     pub legacy_bytes: u64,
     pub limit_bytes: u64,
-    /// 每张表的大小。读不出来时为空，原因在 `tables_error`。
-    pub tables: Vec<(String, u64)>,
-    pub tables_error: String,
+    /// 下面两个时间读不出来的原因。空串表示正常。
+    pub times_error: String,
     /// 这个数据库从什么时候开始记。v0.1 的日志不迁移。
     pub history_from_ms: i64,
     /// 现存最早一条明细的时间。0 表示没有。

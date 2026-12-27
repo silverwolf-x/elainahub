@@ -431,7 +431,7 @@ impl Plugins {
         let plugin = self.running(PRICES)?;
         let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
         let feed = plugin.manifest.feeds.first().ok_or("价格插件没有写从哪里取")?;
-        let fetched = feed::state(&app, &plugin, feed);
+        let fetched = feed::state(&app.data_dir, &plugin, feed);
         let mut all = task::action(app, plugin.clone(), "prices", "").await?;
         all["fetched_ms"] = fetched.fetched_ms.into();
         all["error"] = fetched.error.into();

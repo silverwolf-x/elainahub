@@ -184,6 +184,7 @@ svg.chart line{stroke:var(--line)}
 pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0;overflow:auto;font:12.5px/1.5 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px}
 details>summary{cursor:pointer;color:var(--dim)}
 details[open]>summary{margin-bottom:8px}
+summary.hit{width:max-content;line-height:36px;padding:0 10px}
 .vlist{overflow-anchor:none;flex:1;min-height:240px;overflow:auto;position:relative;outline-offset:-2px}
 .vhead,.vrow{display:grid;grid-template-columns:104px minmax(70px,1.1fr) 78px minmax(100px,2fr) 66px 34px repeat(3,58px) repeat(3,64px);gap:0 8px;align-items:center;padding:0 12px;font-size:13px}
 .vhead{position:sticky;top:0;z-index:1;background:var(--head);color:var(--dim);height:36px;font-size:12.5px;border-radius:13px 13px 0 0}

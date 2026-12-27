@@ -258,7 +258,13 @@ impl Plugins {
                     }
                     Ok(old.clone())
                 }
-                None => start(&core, row).map(Arc::new),
+                None => start(&core, row).map(|plugin| {
+                    // 进快照之前就换上存盘的价表，第一笔账单不会用内嵌的。
+                    if let Some(data_dir) = core.dir.parent() {
+                        super::feed::restore(data_dir, &plugin);
+                    }
+                    Arc::new(plugin)
+                }),
             };
             match made {
                 Ok(plugin) => next.all.push(plugin),

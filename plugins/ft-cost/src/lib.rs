@@ -10,6 +10,7 @@ mod table;
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use elaina_plugin::{
     Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, clock, hook, op, operation, plugin, task,
@@ -100,6 +101,8 @@ struct Cost {
     host: Host,
     manual: Live<Manual>,
     table: Live<Table>,
+    /// 内嵌价表的日期。
+    built: Arc<str>,
 }
 
 fn settings(text: &str) -> Result<Manual, String> {
@@ -161,7 +164,10 @@ impl Cost {
             ));
         }
         let now = self.table.get();
-        if table.updated < now.updated {
+        // 正在用的日期比今天晚（收下时允许晚两天）就不拿它比，免得之后的好表被挡住。
+        // 比程序内嵌的还旧的任何时候都不收。
+        let older = table.updated < now.updated && now.day <= view.now_ms.div_euclid(DAY_MS);
+        if older || table.updated < self.built {
             return match now.text {
                 // 刚升级程序时，内嵌的可以比网上的新，不算出错。
                 Cow::Borrowed(_) => Ok(None),
@@ -222,11 +228,20 @@ impl Cost {
         Ok(id)
     }
 
-    fn bill(&self, model: &str, tokens: &Tokens, terms: Terms, blank: Bill, out: &Out) -> Result<Bill, String> {
+    /// `prices` 是这笔账取的那一份手写价和价表：认名字和查价用同一份，中途换表也不会串。
+    fn bill(
+        &self,
+        prices: (&Manual, &Table),
+        model: &str,
+        tokens: &Tokens,
+        terms: Terms,
+        blank: Bill,
+        out: &Out,
+    ) -> Result<Bill, String> {
         if tokens.state == MISSING {
             return Ok(Bill { state: State::Unknown, ..blank });
         }
-        let Some(price) = find(&self.manual.get(), &self.table.get(), blank.channel, model, terms) else {
+        let Some(price) = find(prices.0, prices.1, blank.channel, model, terms) else {
             return Ok(Bill { state: State::Unpriced, ..blank });
         };
         let (pico, guessed) = charge(tokens, &price.rates);
@@ -241,7 +256,14 @@ impl Cost {
     }
 
     /// 失败的尝试没报用量就当作没计费。成功却没报用量的，金额未知。
-    fn attempt(&self, view: &RecordView<'_>, t: &TryView<'_>, model: &str, out: &Out) -> Result<Option<Bill>, String> {
+    fn attempt(
+        &self,
+        prices: (&Manual, &Table),
+        view: &RecordView<'_>,
+        t: &TryView<'_>,
+        model: &str,
+        out: &Out,
+    ) -> Result<Option<Bill>, String> {
         if t.tokens.state == MISSING && !(200..300).contains(&t.status) {
             return Ok(None);
         }
@@ -254,7 +276,7 @@ impl Cost {
         let context = n.input.saturating_add(n.cache_read).saturating_add(n.cache_write);
         let terms = Terms { tier, context, time_ms: view.time_ms, late: view.late() };
         let blank = Bill { channel: t.channel, account: t.account, cost: None, price: None, state: State::Unknown };
-        let bill = self.bill(model, n, terms, blank, out)?;
+        let bill = self.bill(prices, model, n, terms, blank, out)?;
         out.row(
             "",
             &[
@@ -276,7 +298,8 @@ impl Plugin for Cost {
 
     fn create(host: Host, text: &str) -> Result<Self, String> {
         let table = Table::parse(Cow::Borrowed(EMBEDDED)).map_err(|why| why.zh)?;
-        Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table) })
+        let built = table.updated.clone();
+        Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table), built })
     }
 
     fn configure(&self, text: &str) -> Result<(), String> {
@@ -318,13 +341,15 @@ impl Plugin for Cost {
 
     /// 时间 O(尝试数 × 档数)。
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
+        let (manual, table) = (self.manual.get(), self.table.get());
+        let prices: (&Manual, &Table) = (&manual, &table);
         if view.detail_lost > 0 {
             let model = view.request.model.text().unwrap_or_default();
             let blank =
                 Bill { channel: view.channel, account: view.account, cost: None, price: None, state: State::Unknown };
             // 合起来的用量超过长上下文的门槛，不说明单个请求超过。档位也不知道。都按标准价。
             let terms = Terms { tier: Tier::Standard, context: 0, time_ms: view.time_ms, late: view.late() };
-            let bill = self.bill(model, &view.tokens, terms, blank, out)?;
+            let bill = self.bill(prices, model, &view.tokens, terms, blank, out)?;
             let mut hour = Hour::default();
             hour.add(&bill, view.detail_lost.into(), true);
             add(view, &bill, model, hour, out);
@@ -337,10 +362,9 @@ impl Plugin for Cost {
         for (at, t) in view.tries.items().iter().enumerate() {
             // 按官方名计价。用户给中转的写法单独定过价就照他的；官方名没有价（用户自己起的名字）就看原来的写法。
             let sent = t.model_sent.text().unwrap_or_default();
-            let manual = self.manual.get();
             let official = view.try_official(at).filter(|_| !manual.has(t.channel, sent));
-            let model = official.filter(|name| priced(&manual, &self.table.get(), t.channel, name)).unwrap_or(sent);
-            let Some(bill) = self.attempt(view, t, model, out)? else { continue };
+            let model = official.filter(|name| priced(&manual, &table, t.channel, name)).unwrap_or(sent);
+            let Some(bill) = self.attempt(prices, view, t, model, out)? else { continue };
             let same = |b: &Bill, m: &str| (b.channel, b.account, m) == (bill.channel, bill.account, model);
             if let Some(at) = hours.iter().position(|(b, m, _)| same(b, m)) {
                 hours[at].2.add(&bill, 1, false);
