@@ -474,6 +474,8 @@ impl Account {
         }
         let retry_ms = self.retry_ms.load(Relaxed);
         let full = self.full(config.concurrency, config.rpm, now_ms).is_some();
+        let expires_ms = self.expires_ms.load(Relaxed);
+        let expired = expires_ms != 0 && expires_ms <= now_ms;
         let live = read(&self.live);
         let mut s = self.state();
         s.roll(now_ms);
@@ -488,6 +490,11 @@ impl Account {
                     until_ms: b.until_ms,
                     rule: b.rule,
                     reason: rules::describe(b.rule).into(),
+                },
+                None if expired && retry_ms > now_ms => AccountStatus::Cooling {
+                    until_ms: retry_ms,
+                    rule: 35,
+                    reason: "令牌已过期，上次刷新没有成功".into(),
                 },
                 None if full => AccountStatus::Full,
                 None => AccountStatus::Ready,

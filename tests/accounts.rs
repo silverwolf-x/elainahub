@@ -28,6 +28,9 @@ async fn token_server(listener: TcpListener, hits: Arc<AtomicUsize>) {
                 format!(r#"{{"access_token":"access-{hit}","refresh_token":"refresh-{hit}","expires_in":3600}}"#);
             let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
             stream.write_all((head + &body).as_bytes()).await.expect("write");
+            stream.shutdown().await.expect("shutdown");
+            // 请求没读完就关，Windows 会发 RST，对方连回复都收不到。
+            while stream.read_buf(&mut request).await.is_ok_and(|n| n > 0) {}
         });
     }
 }
