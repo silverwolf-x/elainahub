@@ -693,7 +693,10 @@ impl Pool {
                 next.insert(config.id, account);
             }
         }
-        *write(&core.accounts) = next;
+        let old = std::mem::replace(&mut *write(&core.accounts), next);
+        for account in old.values().filter(|a| !core.current(a)) {
+            core.forget_stopped(account);
+        }
         *write(&core.channels) = channels.iter().map(|c| (c.id, Arc::new(c.clone()))).collect();
         lock(&core.gates).retain(|id, _| channels.iter().any(|c| c.id == *id));
         core.wake.notify_one();
