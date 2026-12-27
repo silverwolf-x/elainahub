@@ -288,8 +288,9 @@ impl Plugins {
             if !loadable || row.manifest.is_none() || given(&self.features) == given(features) {
                 continue;
             }
-            start(&self.core, &row, row.settings.clone())
-                .map_err(|why| format!("插件 {} 不收这份设置，没有保存：{}", row.id, why.trim_start_matches("启动失败：")))?;
+            start(&self.core, &row, row.settings.clone()).map_err(|why| {
+                format!("插件 {} 不收这份设置，没有保存：{}", row.id, why.trim_start_matches("启动失败："))
+            })?;
         }
         Ok(())
     }
