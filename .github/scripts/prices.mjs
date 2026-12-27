@@ -30,6 +30,7 @@ const hosted = (name, vendor) => BRANDS.some(([mark, owner]) => owner !== vendor
 const NOT_TEXT = /^ft:|container|audio|realtime|tts|image|live|lyria|robotics|omni|transcribe|deep-research/;
 const DIFFER = 0.01; // 两个来源相差超过它就不自动更新
 const JUMP = 0.5; // 一次变化超过它就不自动更新
+const WILD = 100; // 和网关里 table.rs 的 WILD 一致：差这么多，网关整份不收，人确认了也不能发
 const MIN_KEPT = 0.8; // 来源里认得的模型少于现有的八成，当作来源坏了
 const MAX_GZIP = 300 * 1024;
 const FIELDS = ["in", "read", "write", "write_1h", "out"];
@@ -204,6 +205,11 @@ function jump(before, after) {
     .map((f) => `${f}：${before[f]} → ${after[f]}`).join("；");
 }
 
+function refused(before, after) {
+  return FIELDS.some((f) => before[f] > 0 && after[f] !== undefined
+    && (after[f] === 0 ? f === "in" || f === "out" : after[f] >= WILD * before[f] || before[f] >= WILD * after[f]));
+}
+
 const found = fromLitellm();
 // 早先误收的托管价要删掉，不能当作“来源里已经没有”留着。
 const wrong = Object.keys(table.models).filter((name) => hosted(name, table.models[name].vendor));
@@ -245,7 +251,8 @@ for (const [name, entry] of found) {
   if (twin && twin !== name && JSON.stringify(models[twin]) !== JSON.stringify(entry)) reasons.push(`和 ${twin} 只差标点，价格却不同`);
   const jumped = before && jump(before, entry);
   if (jumped) reasons.push(`单次变化超过 50%（${jumped}）`);
-  if (reasons.length && (!accept.has(name) || reasons.some((r) => r.startsWith("和 ")))) {
+  if (before && refused(before, entry)) reasons.push("网关不收变成 0 或差一百倍以上的价");
+  if (reasons.length && (!accept.has(name) || reasons.some((r) => /^(和 |网关)/.test(r)))) {
     held.push(`${name}：${reasons.join("；")}。${before ? "保留原价" : "暂不收录"}`);
     continue;
   }

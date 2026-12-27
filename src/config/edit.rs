@@ -179,7 +179,15 @@ fn set(table: &mut dyn TableLike, level: Level, path: &[&str], value: &Json) -> 
     }
     let child = table.get_mut(key).and_then(Item::as_table_like_mut);
     let child = child.ok_or_else(|| EditError::Invalid(format!("{key} 不是一张表")))?;
-    set(child, below, rest, value)
+    set(child, below, rest, value)?;
+    // 一个模型名的改动都删掉以后，不留空表。
+    if (level, *key) == (Level::Root, "name")
+        && value.is_null()
+        && child.get(rest[0]).and_then(Item::as_table_like).is_some_and(TableLike::is_empty)
+    {
+        child.remove(rest[0]);
+    }
+    Ok(())
 }
 
 fn set_entry(

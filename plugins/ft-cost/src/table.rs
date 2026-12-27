@@ -130,6 +130,9 @@ fn row(row: &Json) -> Result<Row, String> {
     })
 }
 
+/// 差到一百倍，多半是来源把单位写错了。
+const WILD: u64 = 100;
+
 impl Table {
     /// 有一处不对就整份不要。时间和空间都是 O(字节数)。
     pub fn parse(text: Cow<'static, str>) -> Result<Table, String> {
@@ -160,6 +163,35 @@ impl Table {
         }
         let updated = updated.into();
         Ok(Table { text, updated, models, index })
+    }
+
+    /// 和正在用的 `now` 比：价钱突然没了，或差一百倍以上，就整份不要。新型号没有旧价，拿它自己的标准价比各档。
+    /// 时间 O(档数)。
+    pub fn believable(&self, now: &Table) -> Result<(), String> {
+        for model in &self.models {
+            let Some(base) = now.rows(&key(&model.name)).unwrap_or(&model.rows).first() else { continue };
+            for row in &model.rows {
+                let (old, new) = (&base.rates, &row.rates);
+                let pairs = [
+                    ("in", Some(old.input), Some(new.input)),
+                    ("out", Some(old.output), Some(new.output)),
+                    ("read", old.read, new.read),
+                    ("write", old.write, new.write),
+                    ("write_1h", old.write_1h, new.write_1h),
+                ];
+                for (field, old, new) in pairs {
+                    let (Some(old @ 1..), Some(new)) = (old, new) else { continue };
+                    // 缓存可以变成免费的，输入和输出不会。
+                    let gone = new == 0 && matches!(field, "in" | "out");
+                    if gone || new > 0 && (new / WILD >= old || old / WILD >= new) {
+                        let dollars = |v: u64| v as f64 / 1e6;
+                        let (old, new) = (dollars(old), dollars(new));
+                        return Err(format!("{} 的 {field} 从 {old} 美元变成 {new} 美元，不像真的", model.name));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `key` 是 `names::key` 的结果。O(1)。

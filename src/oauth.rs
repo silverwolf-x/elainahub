@@ -1,5 +1,6 @@
 //! 官方账号的登录、刷新和用量接口。规则见 docs/plans/04-login-import.md 和 05-token-refresh.md。
 //! 都不在请求路径上。令牌接口的正文从不写进错误信息，只留状态码和已知的错误代码。
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -47,6 +48,8 @@ struct Vendor {
 pub(crate) struct Endpoints {
     codex: Vendor,
     claude: Vendor,
+    /// 测试开关打开时，假服务器的地址。写错时是一个谁也连不上的地址。
+    base: Option<String>,
     /// 测试开关打开了。
     pub local: bool,
     /// 测试开关写错了。
@@ -76,6 +79,7 @@ pub(crate) fn endpoints() -> &'static Endpoints {
                     "https://api.anthropic.com/api/oauth/usage",
                     "https://api.anthropic.com/v1",
                 ),
+                base: None,
                 local: false,
                 broken: false,
             };
@@ -91,8 +95,15 @@ pub(crate) fn endpoints() -> &'static Endpoints {
                 &format!("{base}/{name}/v1"),
             )
         };
-        Endpoints { codex: at("codex"), claude: at("claude"), local: port.is_some(), broken: port.is_none() }
+        let (codex, claude) = (at("codex"), at("claude"));
+        Endpoints { codex, claude, local: port.is_some(), broken: port.is_none(), base: Some(base) }
     })
+}
+
+/// 插件清单里的下载地址。测试开关打开时换成假服务器上的同一个路径。
+pub(crate) fn download_url(url: &str) -> Cow<'_, str> {
+    let path = || url.parse::<Uri>().ok().map(|uri| uri.path().to_owned()).unwrap_or_default();
+    endpoints().base.as_ref().map_or(Cow::Borrowed(url), |base| Cow::Owned(base.clone() + &path()))
 }
 
 /// 是不是官方服务的主机，协议和端口也要对得上。换新连接重放时端口写成 `0443`，所以按数字比。

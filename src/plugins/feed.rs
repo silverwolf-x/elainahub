@@ -18,6 +18,7 @@ use super::instance::Instance;
 use super::manifest::Feed;
 use super::task::{Job, blocking};
 use crate::config::disk;
+use crate::oauth;
 use crate::upload::SendBody;
 use crate::upstream::explain;
 use crate::{App, now_ms};
@@ -71,10 +72,10 @@ enum Got {
     Missing,
 }
 
-async fn download(app: &App, feed: &Feed, etag: &str) -> Result<Got, String> {
-    let client = app.upstreams.client("", false)?;
+async fn download(app: &App, url: &str, etag: &str) -> Result<Got, String> {
+    let client = app.upstreams.client("", oauth::endpoints().local)?;
     let mut request = Request::new(SendBody::from(Bytes::new()));
-    *request.uri_mut() = feed.url.parse().map_err(|e| format!("地址无效：{e}"))?;
+    *request.uri_mut() = url.parse().map_err(|e| format!("地址无效：{e}"))?;
     let headers = request.headers_mut();
     headers.insert(USER_AGENT, HeaderValue::from_static("elainahub"));
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
@@ -111,9 +112,10 @@ fn save(path: &Path, data: &[u8]) -> Result<(), String> {
 /// 插件刚启动时先交上次下载的，到期了再下载。`force` 是用户要马上取。
 async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool, force: bool) -> Result<(), String> {
     let (file, note) = paths(app, plugin, feed);
+    let url = oauth::download_url(&feed.url);
     let mut now = state(app, plugin, feed);
-    if now.url != feed.url {
-        now = Fetched { url: feed.url.clone(), ..Fetched::default() };
+    if now.url != url {
+        now = Fetched { url: url.to_string(), ..Fetched::default() };
     } else if first && now.fetched_ms > 0 {
         let old = std::fs::read(&file).map_err(|e| format!("读不了 {}：{e}", file.display()));
         let given = match old {
@@ -123,7 +125,7 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool,
         if let Err(why) = given {
             // 上次的用不了，不能再带 ETag，否则只会得到“没有变化”。
             plugin.complain(&why);
-            now = Fetched { url: feed.url.clone(), error: why, ..Fetched::default() };
+            now = Fetched { url: url.to_string(), error: why, ..Fetched::default() };
         }
     }
     // 失败后一小时再试。
@@ -135,7 +137,7 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool,
     // 从没取到过、地址上也还没有：用内嵌的那份，不算出错，按平常的间隔再看。
     let mut unpublished = false;
     let done = async {
-        match download(app, feed, &now.etag).await? {
+        match download(app, &url, &now.etag).await? {
             Got::New(data, etag) => {
                 offer(app, plugin, feed, data.clone()).await?;
                 save(&file, &data)?;
@@ -147,7 +149,7 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool,
         }
         Ok::<(), String>(())
     };
-    let done = done.await.map_err(|why| format!("取 {} 失败：{why}", feed.url));
+    let done = done.await.map_err(|why| format!("取 {url} 失败：{why}"));
     now.checked_ms = now_ms();
     match &done {
         Ok(()) => {

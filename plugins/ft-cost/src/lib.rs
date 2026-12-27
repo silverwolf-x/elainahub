@@ -140,19 +140,24 @@ fn add(view: &RecordView<'_>, bill: &Bill, model: &str, new: Hour, out: &Out) {
 }
 
 impl Cost {
-    /// 换上下载的价表，返回换了没有。升级程序后，内嵌的可能比上次下载的新，那就不换。
+    /// 换上下载的价表，返回换了没有。
     fn renew(&self, data: Str<'_>) -> Result<bool, String> {
         let table = Table::parse(Cow::Owned(data.text().ok_or("价表不是文字")?.to_owned()))?;
         let now = self.table.get();
+        if table.updated < now.updated {
+            return match now.text {
+                // 刚升级程序时，内嵌的可以比网上的新，不算出错。
+                Cow::Borrowed(_) => Ok(false),
+                Cow::Owned(_) => Err(format!("价表是 {} 的，比正在用的 {} 旧", table.updated, now.updated)),
+            };
+        }
         // 少了一大半，多半是来源坏了。
         if table.models.len() * 2 < now.models.len() {
             return Err(format!("价表里只有 {} 个模型，现在用的有 {} 个", table.models.len(), now.models.len()));
         }
-        let newer = table.updated >= now.updated;
-        if newer {
-            self.table.set(table);
-        }
-        Ok(newer)
+        table.believable(&now)?;
+        self.table.set(table);
+        Ok(true)
     }
 
     /// 记下用到的单价，返回编号。每次都按主键查：库坏了会换成空的，记在内存里就再也不写了。
