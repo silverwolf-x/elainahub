@@ -5,6 +5,7 @@ use bytes::Bytes;
 use hyper::HeaderMap;
 use serde::{Deserialize, Serialize};
 
+use crate::cost::CostState;
 use crate::plugins::Plugins;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -103,6 +104,11 @@ pub struct RequestView {
     pub plugin: String,
     /// 重放的是哪个请求。
     pub replay_of: Option<u64>,
+    /// 用的哪个访问密钥。网关自己发的是空的。
+    pub client: String,
+    /// 官方价折合多少美元，由 `cost` 填。没算出来时为空。
+    pub cost_usd: Option<f64>,
+    pub cost_state: CostState,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
@@ -715,6 +721,8 @@ pub struct RequestFilter {
     pub model: Option<String>,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: Option<u8>,
+    /// 谁发的，写法同 `Origin::name`。
+    pub origin: Option<String>,
 }
 
 /// 一条请求的全部记录。插件写的数据由各自的视图给出。
@@ -726,7 +734,6 @@ pub struct RequestDetail {
     pub req_headers: Vec<(String, String)>,
     /// 网关发给客户端的头。
     pub sent_headers: Vec<(String, String)>,
-    pub client: String,
     pub operation: u8,
     pub agent: u8,
     pub class: u8,
@@ -751,6 +758,19 @@ pub enum UsageBy {
     Client,
 }
 
+impl UsageBy {
+    /// 分组的列和名字，`usage_hourly` 和 `ft_cost_hourly` 都用它，两边才对得上。
+    pub(crate) fn columns(self) -> (&'static str, &'static str) {
+        match self {
+            UsageBy::Hour => ("hour * 3600000", "NULL"),
+            UsageBy::Model => ("model", "NULL"),
+            UsageBy::Client => ("client", "NULL"),
+            UsageBy::Upstream => ("channel_id", "(SELECT name FROM label WHERE kind = 0 AND label.id = channel_id)"),
+            UsageBy::Account => ("account_id", "(SELECT name FROM label WHERE kind = 1 AND label.id = account_id)"),
+        }
+    }
+}
+
 /// 小时汇总表按 `UsageBy` 合并后的一行。明细丢了也算在内。
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct UsageRow {
@@ -769,6 +789,10 @@ pub struct UsageRow {
     pub tokens_per_s: Option<f64>,
     /// 网关自身耗时平均微秒。
     pub gw_us: Option<u32>,
+    /// 官方价折合多少美元，由 `cost` 填。一次都没算出来时为空。
+    pub cost_usd: Option<f64>,
+    /// 没算出价钱的次数。没有花费数据时为空。
+    pub unpriced: Option<u64>,
 }
 
 /// 对比页的一行：渠道、账号、上游模型。按尝试统计，不按请求。

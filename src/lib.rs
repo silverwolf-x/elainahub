@@ -3,6 +3,7 @@ pub mod admin;
 pub mod balance;
 mod client_login;
 pub mod config;
+pub mod cost;
 pub mod discover;
 pub mod import;
 mod ledger;

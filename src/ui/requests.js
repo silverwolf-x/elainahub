@@ -239,7 +239,7 @@ const tokens = usage => !taken(usage) && !usage.output ? '—' : [t('输入 {0}'
 function formula(bill) {
   const kinds = { input: t('输入'), cache_read: t('缓存读'), cache_write: t('缓存写'), cache_write_1h: t('缓存写（1 小时）'), output: t('输出') };
   return h('div.tight', { key: bill.seq },
-    h('div.row', h('b', '#' + bill.seq), h('b', costOf({ cost_usd: bill.usd, cost_state: bill.state })), bill.note && badge(bill.note, 'calm')),
+    h('div.row', h('b', '#' + bill.seq), h('b', costOf({ cost_usd: bill.usd, cost_state: bill.state })), bill.note && bill.note.split('、').map(part => badge(t(part), 'calm'))),
     bill.lines.map(line => h('div.sub.num.wrap', { key: line.kind }, t('{0}：{1} × {2}/百万 = {3}', kinds[line.kind] || line.kind, num(line.tokens), money(line.per_million), money(line.usd)))));
 }
 
