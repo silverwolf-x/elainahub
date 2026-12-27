@@ -131,6 +131,8 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     /// 全局代理。渠道和账号没有写自己的代理时用它。
     pub proxy: String,
+    /// 请求发出去却不知道结果时，要不要再发一次。可能多付一次输入的钱，换来对话不中断。
+    pub replay_unknown: bool,
     pub close_to_tray: bool,
     pub next_id: u32,
     pub clients: Vec<ClientConfig>,
@@ -150,6 +152,7 @@ impl Default for Config {
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
             proxy: String::new(),
+            replay_unknown: true,
             close_to_tray: false,
             next_id: 1,
             clients: Vec::new(),

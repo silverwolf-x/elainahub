@@ -10,6 +10,7 @@
 schema = 2
 [server]
 listen = "127.0.0.1:8417"
+replay_unknown = true          # 发出去却不知道结果时，换个地方再发一次
 [[client]]
 id = "default"
 key = "secret:client.default"

@@ -105,7 +105,7 @@ impl Skip {
         match self {
             Skip::Never(_) | Skip::Account(Unfit::Stopped) => None,
             Skip::Gate(b) | Skip::Account(Unfit::Cooling(b)) => Some(b.until_ms),
-            Skip::Account(Unfit::Token(until) | Unfit::Full(until)) => Some(*until),
+            Skip::Account(Unfit::Token(until) | Unfit::Busy(until) | Unfit::Minute(until)) => Some(*until),
         }
     }
 
@@ -120,7 +120,8 @@ impl Skip {
             Skip::Account(Unfit::Cooling(b)) => cooling("", b),
             Skip::Account(Unfit::Stopped) => "账号已停用，需要处理".into(),
             Skip::Account(Unfit::Token(_)) => "令牌过期，刷新还没成功".into(),
-            Skip::Account(Unfit::Full(_)) => "达到并发或每分钟上限".into(),
+            Skip::Account(Unfit::Busy(_)) => "并发已满".into(),
+            Skip::Account(Unfit::Minute(_)) => "这一分钟的请求数已满".into(),
         }
     }
 }
@@ -142,10 +143,24 @@ fn own_client(from: Protocol, req: &RequestState) -> bool {
     starts("user-agent") || (from == Protocol::Responses && starts("originator"))
 }
 
+/// 登录账号为什么不能给这个请求用。
+fn login_refused(from: Protocol, req: &RequestState, kind: AccountKind) -> Option<&'static str> {
+    if !own_client(from, req) {
+        Some("登录账号只给对应的官方客户端用")
+    } else if kind == AccountKind::ClientLogin && req.login == 0 {
+        Some("客户端没有带自己的登录")
+    } else {
+        None
+    }
+}
+
+fn official_preset(from: Protocol) -> Option<&'static discover::Preset> {
+    discover::preset(if from == Protocol::Responses { "codex" } else { "anthropic" })
+}
+
 /// 官方有这个模型。渠道没写模型列表时，靠它不把别家的模型发给登录账号。
 fn official_model(from: Protocol, model: &str) -> bool {
-    let id = if from == Protocol::Responses { "codex" } else { "anthropic" };
-    discover::preset(id).is_some_and(|p| p.login_models.iter().any(|start| model.starts_with(start.as_str())))
+    official_preset(from).is_some_and(|p| p.login_models.iter().any(|start| model.starts_with(start.as_str())))
 }
 
 /// 平滑加权轮询：每人加上自己的权重，最大的当选，再减去总和。
@@ -308,11 +323,8 @@ impl Route {
         let model = lane.rename.as_deref().unwrap_or(&req.model);
         let job = Job { model, op: req.operation, login: req.login };
         if seat.account.kind != AccountKind::ApiKey {
-            if !own_client(self.from, req) {
-                return Some(Skip::Never("登录账号只给对应的官方客户端用"));
-            }
-            if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
-                return Some(Skip::Never("客户端没有带自己的登录"));
+            if let Some(why) = login_refused(self.from, req, seat.account.kind) {
+                return Some(Skip::Never(why));
             }
             if !lane.listed && !official_model(self.from, model) {
                 return Some(Skip::Never("登录账号没有这个模型"));
@@ -334,7 +346,7 @@ impl Route {
             Some(unfit) => return Some(Skip::Account(unfit)),
             None => {}
         }
-        seat.account.full(seat.concurrency, seat.rpm, now_ms).map(|until| Skip::Account(Unfit::Full(until)))
+        seat.account.full(seat.concurrency, seat.rpm, now_ms).map(Skip::Account)
     }
 
     /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
@@ -349,7 +361,7 @@ impl Route {
                         let own = seat.account.kind == AccountKind::ClientLogin;
                         login |= own && (req.login == 0 || !own_client(self.from, req));
                     }
-                    Some(Skip::Account(Unfit::Full(_))) => limited = true,
+                    Some(Skip::Account(Unfit::Busy(_) | Unfit::Minute(_))) => limited = true,
                     Some(Skip::Gate(b) | Skip::Account(Unfit::Cooling(b))) if (20..=23).contains(&b.rule) => {
                         limited = true;
                     }
@@ -363,6 +375,15 @@ impl Route {
             (false, false, false) => StatusCode::BAD_REQUEST,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         }
+    }
+
+    /// 能给这个请求用的登录账号，和它的渠道。
+    fn logins<'a>(&'a self, req: &RequestState) -> impl Iterator<Item = (&'a Channel, &'a Account)> {
+        let usable = move |seat: &&Seat| {
+            seat.account.kind != AccountKind::ApiKey && login_refused(self.from, req, seat.account.kind).is_none()
+        };
+        let lanes = self.tiers.iter().flatten();
+        lanes.flat_map(move |lane| lane.seats.iter().filter(usable).map(move |seat| (&*lane.channel, &*seat.account)))
     }
 
     fn choose<C: Fn(Protocol) -> bool>(
@@ -722,6 +743,25 @@ impl Routes {
     /// 不带模型名的请求用。
     pub fn any(&self, protocol: Protocol) -> Option<&Route> {
         Some(&self.tables[protocol as usize].any).filter(|route| !route.is_empty())
+    }
+
+    /// 列给这个客户端看的模型：自己定义的、渠道列出的，再加上它能用的登录账号的。
+    /// 登录账号的渠道没有模型列表，名字来自预设的 `login_names`。
+    pub fn listed(&self, req: &RequestState) -> Vec<String> {
+        let mut all: BTreeSet<&str> = self.names.iter().map(String::as_str).collect();
+        for from in [Protocol::Responses, Protocol::Messages] {
+            if self.tables[from as usize].rest.logins(req).next().is_some() {
+                let names = official_preset(from).into_iter().flat_map(|p| &p.login_names);
+                all.extend(names.map(String::as_str));
+            }
+        }
+        all.into_iter().map(str::to_owned).collect()
+    }
+
+    /// 这个请求来自 Codex、带着自己的登录，又有渠道接受它时，是哪个渠道和账号。
+    pub fn codex_login(&self, req: &RequestState) -> Option<(&Channel, &Account)> {
+        let all = &self.tables[Protocol::Responses as usize].any;
+        all.logins(req).find(|(_, account)| account.kind == AccountKind::ClientLogin)
     }
 
     /// 每个上游前缀，和一个会用它的账号。预建连接时要走这个账号的代理。

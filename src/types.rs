@@ -434,7 +434,8 @@ pub struct AttemptFacts {
     pub upstream_request_id: Option<String>,
     pub ttft_ms: Option<u32>,
     pub body_bytes: u64,
-    pub partial: bool,
+    /// 0 完整，1 有事件没留全，2 响应压缩过，读不了。
+    pub partial: u8,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]

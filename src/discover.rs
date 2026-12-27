@@ -52,6 +52,8 @@ pub struct Preset {
     pub marks: Vec<String>,
     /// 登录账号能用的模型的开头。
     pub login_models: Vec<String>,
+    /// 登录账号的模型名，从官方公开的列表抄来，只用来列给客户端看。没有列出的照样能用。
+    pub login_names: Vec<String>,
     pub allow_private: bool,
     /// 没写时按协议来，拿不准就两个头都发。
     pub auth_header: Option<AuthHeader>,
