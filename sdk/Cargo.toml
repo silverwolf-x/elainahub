@@ -1,0 +1,9 @@
+[package]
+name = "elaina-plugin"
+version = "0.1.0"
+edition = "2024"
+license-file = "../LICENSE"
+description = "elainahub 插件契约"
+
+[lib]
+doctest = false

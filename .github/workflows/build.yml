@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths: &code
       - "src/**"
+      - "sdk/**"
+      - "plugins/**"
+      - "channels/**"
       - "tests/**"
       - "examples/**"
       - "assets/**"
@@ -39,9 +42,15 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: lint
-      - run: cargo fmt --check
+      # The patch lets someone without a local toolchain fix formatting with `git apply`.
+      - run: cargo fmt --all && git diff --exit-code --output=fmt.patch
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          path: fmt.patch
+          archive: false
       - if: ${{ !cancelled() }}
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
     runs-on: windows-latest
@@ -50,7 +59,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: test
-      - run: cargo test
+      - run: cargo test --workspace
 
   package:
     runs-on: windows-latest

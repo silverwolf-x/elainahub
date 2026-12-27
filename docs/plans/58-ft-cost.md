@@ -1,5 +1,7 @@
 # 58 ft-cost：花费
 
+**形态**（卡 01、02）：内置插件，`record`；`detail_lost` 时按用量估算。
+
 ## 用户看到什么
 请求、渠道、账号、按天的美元金额。查不到价写「未定价」，不写 0。渠道可填倍率。
 
@@ -36,7 +38,7 @@
 工作流任一来源拉不到：任务失败可见，沿用旧价表。内嵌表解析失败：构建期就失败。用量缺失或部分：金额标「不完整」。乘法溢出用饱和运算并标记。队列丢明细：按汇总估算并计 `n_estimated`。
 
 ## 文件
-`src/features/cost.rs`、`assets/prices.json`、`.github/workflows/prices.yml`、存储、界面。
+`plugins/ft-cost/`、`assets/prices.json`、`.github/workflows/prices.yml`、存储、界面。
 
 ## 验收（mock）
 四种协议各一个用量样本，金额与手算一致；未知模型「未定价」；队列满时小时花费仍增加。

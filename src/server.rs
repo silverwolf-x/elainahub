@@ -17,8 +17,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use crate::App;
+use crate::config::Role;
 use crate::types::Protocol;
+use crate::{App, Client};
 use crate::{admin, proxy};
 
 pub(crate) enum Body {
@@ -87,12 +88,14 @@ fn protocol_of(path: &str) -> Option<(Protocol, &str)> {
     }
 }
 
-fn authorized(headers: &HeaderMap, query: Option<&str>, key: &str) -> bool {
+fn authorized<'a>(headers: &HeaderMap, query: Option<&str>, clients: &'a [Client]) -> Option<&'a Client> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer ")) == Some(key)
-        || header("x-api-key") == Some(key)
-        || header("x-goog-api-key") == Some(key)
-        || query.is_some_and(|q| q.split('&').any(|p| p.strip_prefix("key=") == Some(key)))
+    let bearer = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
+    let given = [bearer, header("x-api-key"), header("x-goog-api-key")];
+    clients.iter().find(|client| {
+        let key = Some(client.key.as_str());
+        given.contains(&key) || query.is_some_and(|q| q.split('&').any(|p| p.strip_prefix("key=") == key))
+    })
 }
 
 fn model_list(names: &[String]) -> Value {
@@ -124,12 +127,14 @@ async fn route(app: Arc<App>, request: Request<Incoming>) -> Response<Body> {
         return gateway_error(StatusCode::NOT_FOUND, "未知路径");
     }
     let snapshot = app.snapshot();
-    if !authorized(request.headers(), request.uri().query(), &snapshot.client_key) {
+    let client = authorized(request.headers(), request.uri().query(), &snapshot.clients);
+    let Some(client) = client.filter(|c| c.config.role == Role::Inference) else {
         return gateway_error(StatusCode::UNAUTHORIZED, "网关密钥无效");
-    }
+    };
+    let client = client.id.clone();
     match protocol {
-        Some((protocol, rest)) => proxy::forward(app, snapshot, protocol, rest, request).await,
-        None => json_reply(StatusCode::OK, &model_list(&snapshot.model_names)),
+        Some((protocol, rest)) => proxy::forward(app, snapshot, client, protocol, rest, request).await,
+        None => json_reply(StatusCode::OK, &model_list(&snapshot.routes.names)),
     }
 }
 

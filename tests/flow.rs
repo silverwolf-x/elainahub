@@ -21,6 +21,51 @@ data: {\"type\":\"message_start\",\"message\":{\"model\":\"real-model-20250101\"
 event: message_delta\n\
 data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
 
+const CANARY: &str = "canary-5f1e7c0a9b";
+const SECRET_NAMES: [&str; 30] = [
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "x-elaina-key",
+    "api-key",
+    "openai-api-key",
+    "x-functions-key",
+    "ocp-apim-subscription-key",
+    "x-auth",
+    "x-auth-token",
+    "x-access-token",
+    "x-refresh-token",
+    "x-csrf-token",
+    "x-amz-security-token",
+    "x-session-token",
+    "x-vault-token",
+    "private-token",
+    "x-client-secret",
+    "x-secret-id",
+    "x-password",
+    "x-signature",
+    "x-hub-signature-256",
+    "cookie",
+    "set-cookie",
+    "x-codex-turn-state",
+    "chatgpt-account-id",
+    "openai-organization",
+    "x-session-id",
+    "x-forwarded-for",
+];
+
+fn contains(dir: &Path, needle: &[u8]) -> bool {
+    std::fs::read_dir(dir).expect("dir").any(|entry| {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            contains(&path, needle)
+        } else {
+            std::fs::read(&path).expect("file").windows(needle.len()).any(|w| w == needle)
+        }
+    })
+}
+
 #[derive(Default)]
 struct Seen {
     path: String,
@@ -43,9 +88,20 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                     if parts.method != Method::POST {
                         return Ok::<_, Infallible>(response);
                     }
-                    if path.starts_with("/bad/") {
+                    if path.starts_with("/slow/") {
+                        // 等测试把密钥换掉，再回显旧密钥和客户端凭据。
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from(format!("old zq7marble, {CANARY}")));
+                        response.headers_mut().insert("x-echo", CANARY.parse().expect("header"));
+                    } else if path.starts_with("/bad/") {
                         *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
                     } else {
+                        for name in SECRET_NAMES {
+                            response.headers_mut().append(name, CANARY.parse().expect("header"));
+                        }
+                        // 名字看不出是密钥，但值里有网关知道的密钥。
+                        response.headers_mut().insert("x-echo", "got sk-upstream-good".parse().expect("header"));
                         *response.body_mut() = Full::new(Bytes::from_static(SSE.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     }
@@ -121,6 +177,14 @@ fn channel(base: String) -> Value {
     })
 }
 
+fn slow_channel(mock: &str) -> Value {
+    let mut slow = channel(format!("{mock}/slow/v1"));
+    // 先粘了半截，下面再改成完整的。两个都是网关见过的密钥，长的不能因为短的先换掉而漏出半截。
+    slow["key"] = json!("zq7");
+    slow["discovery"]["models"] = json!(["slow-model"]);
+    slow
+}
+
 fn start(dir: &Path) -> Gateway {
     Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start")
 }
@@ -149,12 +213,11 @@ fn failover_stream_usage_and_restart() {
         r#"{{"messages":[{{"role":"user","content":"\"model\"{}"}}],"model":"my-alias","stream":true}}"#,
         "x".repeat(300_000)
     );
-    let (status, received) = api.send(
-        "POST",
-        &format!("{base}/v1/messages"),
-        &[("x-api-key", &key), ("content-type", "application/json")],
-        sent.clone(),
-    );
+    let bearer = format!("Bearer {key}");
+    let mut headers = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
+    headers.push(("anthropic-beta", "oauth-2025-04-20,context-1m"));
+    headers.extend(SECRET_NAMES[1..].iter().map(|name| (*name, CANARY)));
+    let (status, received) = api.send("POST", &format!("{base}/v1/messages"), &headers, sent.clone());
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
     {
@@ -164,6 +227,11 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(seen[1].body, sent.replace("my-alias", "real-model"));
         assert!(seen[1].headers.contains("sk-upstream-good"));
         assert!(!seen.iter().any(|s| s.headers.contains(&key)));
+        // 会话状态只能给签发它的账号，换了渠道就不能带过去。
+        for bound in ["x-codex-turn-state", "chatgpt-account-id", "oauth-"] {
+            assert!(seen[0].headers.contains(bound) && !seen[1].headers.contains(bound), "{bound}");
+        }
+        assert!(seen[1].headers.contains("context-1m"));
     }
 
     let check = |items: Vec<Value>| {
@@ -184,5 +252,23 @@ fn failover_stream_usage_and_restart() {
     let gateway = start(&dir);
     check(api.records(&gateway));
     gateway.shutdown();
+    let gateway = start(&dir);
+    let slow = api.admin(&gateway, "POST", "/api/channels", slow_channel(&mock));
+    api.admin(&gateway, "PATCH", &format!("/api/channels/{}", slow["id"]), json!({"key": "zq7marble"}));
+    let (url, admin) = (gateway.url(), Api { rt: Runtime::new().expect("runtime"), client: http_client() });
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| {
+            let base = url.split_once("/#t=").expect("url").0;
+            let headers = [("authorization", bearer.as_str()), ("cookie", concat!("id=", "canary-5f1e7c0a9b"))];
+            api.send("POST", &format!("{base}/v1/messages"), &headers, r#"{"model":"slow-model"}"#.into())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        admin.admin(&gateway, "PATCH", &format!("/api/channels/{}", slow["id"]), json!({"key": "replaced"}));
+        assert_eq!(sent.join().expect("request").0, 400);
+    });
+    gateway.shutdown();
+    for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
+        assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");
+    }
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }
