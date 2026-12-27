@@ -52,7 +52,7 @@ impl Core {
     pub(super) fn save_stopped(&self, a: &Account) {
         let Some(save) = self.save.get() else { return };
         // 换下来的旧账号对象上还可能有在途请求，它的结果不能再写记录。
-        if !self.current(a) {
+        if !read(&self.accounts).get(&a.id).is_some_and(|now| std::ptr::eq(&**now, a)) {
             return;
         }
         let row = |key: String, disabled| HealthRow { scope: STOPPED.into(), key, until_ms: 0, disabled, rule: 0 };
