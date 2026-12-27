@@ -80,7 +80,8 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
             }
         }
     }
-    let rules = index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || !rule.enabled || !members.is_empty());
+    let rules =
+        index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || !rule.enabled || !members.is_empty());
     let names = rules.map(|(rule, members)| {
         json!({
             "official": &*rule.official,

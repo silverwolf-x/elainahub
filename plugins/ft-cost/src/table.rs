@@ -81,7 +81,7 @@ pub struct Table {
 fn pico(row: &Json, field: &str) -> Result<Option<u64>, String> {
     let Some(value) = row.get(field) else { return Ok(None) };
     let dollars = value.as_f64().filter(|v| (0.0..=1e6).contains(v));
-    dollars.map(|v| Some((v * 1e6).round() as u64)).ok_or_else(|| format!("{field} 不对：{row}"))
+    dollars.map(|v| Some((v * 1e6).round() as u64)).ok_or_else(|| format!("{field} 不对：{value}"))
 }
 
 /// `2027-01-01T08:00:00Z` → Unix 毫秒。
