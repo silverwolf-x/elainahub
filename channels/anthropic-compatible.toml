@@ -1,0 +1,3 @@
+# 地址由用户填，协议靠探测。中转读哪个头不一定，所以不写 auth_header，两个都发。
+id = "anthropic-compatible"
+name = "通用 Anthropic 兼容"
