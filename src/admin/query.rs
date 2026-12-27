@@ -226,7 +226,8 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
             return Err(Failure::bad(format!("没有编号 {} 的渠道", finding.channel_id)));
         }
         // 插件自己的结论，插件关掉就不收。
-        if let Some(plugin) = plugins.iter().find(|p| p.id == finding.detector && !(p.enabled && p.stopped.is_empty())) {
+        if let Some(plugin) = plugins.iter().find(|p| p.id == finding.detector && !(p.enabled && p.stopped.is_empty()))
+        {
             let (zh, en) = (format!("先启用插件 {}", plugin.id), format!("Enable the plugin {} first", plugin.id));
             return Err(Failure::new(StatusCode::CONFLICT, "plugin_off", zh, en));
         }

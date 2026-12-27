@@ -450,12 +450,30 @@ pub enum UsageState {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Verdict {
-    Mismatch { field: String, sent: String, reported: String },
-    DeclaredFallback { from: String, to: String },
-    Drift { metric: String, before: f64, after: f64 },
-    Signal { kind: String, detail: String },
+    Mismatch {
+        field: String,
+        sent: String,
+        reported: String,
+    },
+    DeclaredFallback {
+        from: String,
+        to: String,
+    },
+    Drift {
+        metric: String,
+        before: f64,
+        after: f64,
+    },
+    Signal {
+        kind: String,
+        detail: String,
+    },
     /// 指纹这类闭集排名，分数高的在前。
-    Ranking { top: Vec<Ranked>, challenges: u32, built_at: String },
+    Ranking {
+        top: Vec<Ranked>,
+        challenges: u32,
+        built_at: String,
+    },
     NoEvidence,
     Insufficient,
 }

@@ -711,9 +711,8 @@ impl Plugins {
 
     /// 要定时调用的。
     fn ticking(&self) -> Vec<Arc<Instance>> {
-        let wants = |p: &&Arc<Instance>| {
-            p.manifest.tick && p.vtable.task.is_some() && p.ready.load(Relaxed) && !p.stopped()
-        };
+        let wants =
+            |p: &&Arc<Instance>| p.manifest.tick && p.vtable.task.is_some() && p.ready.load(Relaxed) && !p.stopped();
         self.all.iter().filter(wants).cloned().collect()
     }
 

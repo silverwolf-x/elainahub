@@ -14,6 +14,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
 use crate::accounts::Account;
+use crate::config::Channel;
 use crate::types::{AccountKind, Availability, Protocol};
 use crate::upload::SendBody;
 use crate::upstream::explain;
@@ -198,14 +199,18 @@ fn protocol_of(path: &str) -> Option<Protocol> {
     }
 }
 
+/// `id` 是 0 时用渠道里第一个网关有凭据的账号。
+fn account(app: &App, channel: &Channel, id: u32) -> Result<Arc<Account>, &'static str> {
+    let mine = channel.accounts.iter().filter(|a| id == 0 || a.id == id);
+    let mut mine = mine.filter_map(|a| app.pool.get(a.id)).peekable();
+    mine.peek().ok_or("渠道里没有这个账号")?;
+    mine.find(|a| a.kind != AccountKind::ClientLogin).ok_or("这个账号用客户端自己的登录，网关没有凭据")
+}
+
 /// 发往这个渠道自己的地址，走它自己的代理，凭据由账号模块给出。不影响冷却，也不进请求日志。
 async fn send(app: &App, errand: &Errand) -> Result<(u16, Vec<u8>), String> {
     let channel = app.config().channels.iter().find(|c| c.id == errand.channel).cloned().ok_or("渠道不存在")?;
-    let mine = channel.accounts.iter().filter(|a| errand.account == 0 || a.id == errand.account);
-    let mut mine = mine.filter_map(|a| app.pool.get(a.id)).peekable();
-    mine.peek().ok_or("渠道里没有这个账号")?;
-    let stored = |a: &Arc<Account>| a.kind != AccountKind::ClientLogin;
-    let account = mine.find(stored).ok_or("这个账号用客户端自己的登录，网关没有凭据")?;
+    let account = account(app, &channel, errand.account)?;
     let wanted = protocol_of(&errand.path);
     let mut usable = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No);
     let endpoint = usable.find(|e| wanted.is_none_or(|p| p == e.protocol)).ok_or("渠道没有这种接口")?;
