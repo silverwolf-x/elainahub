@@ -9,10 +9,13 @@ use http_body_util::BodyExt;
 use hyper::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
+use tokio::time::{Instant, MissedTickBehavior};
 
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
-use crate::types::{Availability, Protocol};
+use crate::accounts::Account;
+use crate::config::Channel;
+use crate::types::{AccountKind, Availability, Protocol};
 use crate::upload::SendBody;
 use crate::upstream::explain;
 use crate::{App, now_ms};
@@ -83,11 +86,10 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
     reading(Reads::Store(&app.store), || plugin.call(&mut sink, false, false, |this, out| hook(this, &view, out)))?;
     let mut result = Value::Null;
     let mut writes = Vec::new();
+    let mut sends = Vec::new();
     for op in sink.ops {
         match op {
-            Op::Send(tag, errand) => {
-                tokio::spawn(deliver(app.clone(), plugin.clone(), tag, errand));
-            }
+            Op::Send(tag, errand) => sends.push((tag, errand)),
             Op::Result(value) => result = value,
             op => writes.push(op),
         }
@@ -99,6 +101,10 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
             Err(e) => Err(format!("写不进日志库：{e}")),
         };
         saved.inspect_err(|why| plugin.complain(why))?;
+    }
+    // 先写后发：写不进去就不花钱，回信再快也晚于这次写的行。
+    for (tag, errand) in sends {
+        tokio::spawn(deliver(app.clone(), plugin.clone(), tag, errand));
     }
     Ok(result)
 }
@@ -119,12 +125,23 @@ pub async fn action(app: Arc<App>, plugin: Arc<Instance>, name: &str, args: &str
     blocking(app, plugin, Job { kind: task::ACTION, name: name.to_owned(), data, ..Job::tick() }).await
 }
 
-/// 每分钟叫一次写了 `tick = true` 的插件。程序退出后自己结束。
-pub async fn ticker(app: Weak<App>) {
+/// 每分钟叫一次写了 `tick = true` 的插件。`migrated` 表示有插件的表刚建好：第一次马上叫，不等下一分钟。
+/// 程序退出后自己结束。
+pub async fn ticker(app: Weak<App>, migrated: Arc<Notify>) {
+    // 第一次只由 `migrated` 叫：同时叫两次，后一次会误报上一次没跑完。
+    let mut minute = tokio::time::interval_at(Instant::now() + TICK, TICK);
+    minute.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tokio::time::sleep(TICK).await;
+        let everyone = tokio::select! {
+            _ = minute.tick() => true,
+            () = migrated.notified() => false,
+        };
         let Some(app) = app.upgrade() else { return };
         for plugin in app.snapshot().plugins.ticking() {
+            let first = !plugin.ticked.swap(true, Relaxed);
+            if !first && !everyone {
+                continue;
+            }
             if plugin.ticking.swap(true, Relaxed) {
                 plugin.complain("上一次定时任务还没有结束，这次跳过");
                 continue;
@@ -140,8 +157,15 @@ pub async fn ticker(app: Weak<App>) {
 
 /// 代发一个请求，把回信交还给插件。
 async fn deliver(app: Arc<App>, plugin: Arc<Instance>, tag: String, errand: Errand) {
+    let slot = match plugin.sends.slots.acquire().await {
+        Ok(slot) => slot,
+        Err(e) => return plugin.complain(&e.to_string()),
+    };
+    // 用户可能已经关掉它，或在排队期间换了版本：回信还会送到，但不能再花钱。
+    if !app.snapshot().plugins.is_live(&plugin) {
+        return plugin.unsent();
+    }
     let sent = async {
-        let _slot = plugin.sends.slots.acquire().await.map_err(|e| e.to_string())?;
         if !plugin.sends.take() {
             return Err(format!("一小时内已代发 {PER_HOUR} 个请求，不再发"));
         }
@@ -153,6 +177,7 @@ async fn deliver(app: Arc<App>, plugin: Arc<Instance>, tag: String, errand: Erra
         Ok((status, body)) => (status, body),
         Err(why) => (0, why.into_bytes()),
     };
+    drop(slot);
     // 上游可能把凭据原样写进错误正文。
     let data = app.secrets.mask(String::from_utf8_lossy(&data).into_owned()).into();
     let job = Job { kind: task::REPLY, status, channel: errand.channel, account: errand.account, name: tag, data };
@@ -175,11 +200,18 @@ fn protocol_of(path: &str) -> Option<Protocol> {
     }
 }
 
+/// `id` 是 0 时用渠道里第一个网关有凭据的账号。
+fn account(app: &App, channel: &Channel, id: u32) -> Result<Arc<Account>, &'static str> {
+    let mine = channel.accounts.iter().filter(|a| id == 0 || a.id == id);
+    let mut mine = mine.filter_map(|a| app.pool.get(a.id)).peekable();
+    mine.peek().ok_or("渠道里没有这个账号")?;
+    mine.find(|a| a.kind != AccountKind::ClientLogin).ok_or("这个账号用客户端自己的登录，网关没有凭据")
+}
+
 /// 发往这个渠道自己的地址，走它自己的代理，凭据由账号模块给出。不影响冷却，也不进请求日志。
 async fn send(app: &App, errand: &Errand) -> Result<(u16, Vec<u8>), String> {
     let channel = app.config().channels.iter().find(|c| c.id == errand.channel).cloned().ok_or("渠道不存在")?;
-    let mut mine = channel.accounts.iter().filter(|a| errand.account == 0 || a.id == errand.account);
-    let account = mine.find_map(|a| app.pool.get(a.id)).ok_or("渠道里没有这个账号")?;
+    let account = account(app, &channel, errand.account)?;
     let wanted = protocol_of(&errand.path);
     let mut usable = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No);
     let endpoint = usable.find(|e| wanted.is_none_or(|p| p == e.protocol)).ok_or("渠道没有这种接口")?;
@@ -194,16 +226,21 @@ async fn send(app: &App, errand: &Errand) -> Result<(u16, Vec<u8>), String> {
     {
         fields.entry("model").or_insert_with(|| errand.model.as_str().into());
     }
-    let (method, body) =
-        if body.is_null() { (Method::GET, Bytes::new()) } else { (Method::POST, body.to_string().into()) };
+    let (method, body) = match body {
+        Value::Null => (Method::GET, Bytes::new()),
+        Value::String(raw) => (Method::POST, raw.into()),
+        body => (Method::POST, body.to_string().into()),
+    };
     let mut request = Request::new(SendBody::from(body));
     *request.method_mut() = method;
     *request.uri_mut() = uri;
     let headers = request.headers_mut();
+    headers.extend(errand.headers.iter().cloned());
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     if endpoint.protocol == Protocol::Messages {
-        headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
+        let version = headers.entry(HeaderName::from_static("anthropic-version"));
+        version.or_insert(HeaderValue::from_static("2023-06-01"));
     }
     app.pool.auth(&account).await.map_err(|e| e.to_string())?.apply(endpoint.protocol, headers);
 

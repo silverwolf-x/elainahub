@@ -159,6 +159,12 @@ impl Plugin for Sample {
                 out.send("ping", view.data.text().ok_or("参数不是文字")?);
                 out.result(&json!({ "sent": true }).to_string());
             }
+            (task::ACTION, "channels") => out.result(&self.host.channels()?),
+            (task::ACTION, "notify") => {
+                let args = view.data.text().unwrap_or_default();
+                out.notify("样例通知", &format!("按钮带来的参数是 {args}"));
+                out.result(&json!({ "sent": true }).to_string());
+            }
             (task::REPLY, tag) => {
                 let body = view.data.text().unwrap_or_default();
                 let short: String = body.chars().take(200).collect();
