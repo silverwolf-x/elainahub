@@ -1,0 +1,439 @@
+//! 一个运行中的插件：调用、收下它交出的操作、计数、出错自动停用。
+use std::cell::Cell as Local;
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use elaina_plugin::{Host, List, Out, Str, This, VTable, Value, op, status};
+use hyper::header::{HeaderName, HeaderValue};
+use serde::Deserialize;
+
+use super::manifest::{Manifest, OnError};
+use super::table::{self, Cell};
+use super::{Core, Reply};
+use crate::now_ms;
+use crate::sqlite::Db;
+use crate::store::Store;
+use crate::types::Finding;
+
+/// 时间窗内出错这么多次就停用。
+const STRIKES: usize = 3;
+const STRIKE_WINDOW_MS: i64 = 10 * 60 * 1000;
+/// 热路径上一次调用超过它就算出错。只在抽样到时才量。
+const SLOW: Duration = Duration::from_millis(100);
+
+/// 插件不能设的头：凭据由主程序注入，其余由连接层自己写。
+const NOT_SETTABLE: [&str; 16] = [
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "cookie",
+    "host",
+    "content-length",
+    "accept-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// `op::SEND` 的正文：插件托主程序代发的请求。
+#[derive(Deserialize)]
+pub struct Errand {
+    pub channel: u32,
+    #[serde(default)]
+    pub account: u32,
+    #[serde(default)]
+    pub model: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: serde_json::Value,
+}
+
+/// 复制过来、已检查过形状的操作。
+pub enum Op {
+    Model(String),
+    Session(Vec<u8>),
+    Identity(u8, u8),
+    Respond(Reply),
+    Prefer(u64),
+    Avoid(u64, Box<str>),
+    RemoveHeader(HeaderName),
+    SetHeader(HeaderName, HeaderValue),
+    Bytes(Bytes),
+    Loss(Box<str>),
+    Row(String, Vec<Cell>),
+    Finding(Finding),
+    Notify(String, String),
+    Send(String, Errand),
+    Result(serde_json::Value),
+}
+
+/// 各钩子能用的操作，按编号的位。
+pub mod allow {
+    use elaina_plugin::op;
+
+    pub const NONE: u32 = 0;
+    pub const REQUEST: u32 = 1 << op::MODEL | 1 << op::SESSION | 1 << op::IDENTITY | 1 << op::RESPOND;
+    pub const PICK: u32 = 1 << op::PREFER | 1 << op::AVOID;
+    pub const OUTBOUND: u32 = 1 << op::REMOVE_HEADER | 1 << op::SET_HEADER;
+    pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS;
+    pub const RECORD: u32 = 1 << op::ROW | 1 << op::FINDING | 1 << op::NOTIFY;
+    pub const TASK: u32 = RECORD | 1 << op::SEND | 1 << op::RESULT;
+}
+
+/// 接住一次调用里插件交出的东西。没有操作时不分配。
+pub struct Sink {
+    allowed: u32,
+    pub ops: Vec<Op>,
+    error: Option<String>,
+    panicked: bool,
+    refused: Vec<String>,
+}
+
+impl Sink {
+    pub fn new(allowed: u32) -> Sink {
+        Sink { allowed, ops: Vec::new(), error: None, panicked: false, refused: Vec::new() }
+    }
+
+    fn out(&mut self) -> Out {
+        Out { ctx: ptr::from_mut(self).cast(), put }
+    }
+}
+
+extern "C" fn put(ctx: *mut c_void, code: u32, n: u64, a: Str<'_>, b: Str<'_>) {
+    // SAFETY: `ctx` 来自 `Sink::out`，只在那次调用期间交给插件。
+    let sink = unsafe { &mut *ctx.cast::<Sink>() };
+    if code == op::ERROR {
+        sink.error = Some(a.text().unwrap_or("没有给出原因").to_owned());
+        sink.panicked |= n == 1;
+    } else if code >= u32::BITS || sink.allowed & (1 << code) == 0 {
+        sink.refused.push(format!("操作 {code} 不认识，或不能在这个钩子里用"));
+    } else {
+        match read(code, n, a, b) {
+            Ok(op) => sink.ops.push(op),
+            Err(why) => sink.refused.push(why),
+        }
+    }
+}
+
+fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
+    fn text<'a>(value: Str<'a>, what: &str) -> Result<&'a str, String> {
+        value.text().ok_or_else(|| format!("{what}不是文字"))
+    }
+    fn header(name: Str<'_>) -> Result<HeaderName, String> {
+        let name = name.bytes().unwrap_or_default();
+        HeaderName::from_bytes(name).map_err(|_| format!("头名无效：{}", String::from_utf8_lossy(name)))
+    }
+    Ok(match code {
+        op::MODEL => match text(a, "模型名")? {
+            "" => return Err("模型名是空的".into()),
+            name => Op::Model(name.to_owned()),
+        },
+        op::SESSION => Op::Session(a.bytes().unwrap_or_default().to_vec()),
+        op::IDENTITY => Op::Identity(n as u8, (n >> 8) as u8),
+        op::RESPOND => Op::Respond(Reply {
+            status: u16::try_from(n).ok().filter(|s| (200..600).contains(s)).ok_or(format!("状态码 {n} 无效"))?,
+            content_type: text(a, "content-type")?.to_owned(),
+            body: Bytes::copy_from_slice(b.bytes().unwrap_or_default()),
+        }),
+        op::PREFER => Op::Prefer(n),
+        op::AVOID => Op::Avoid(n, text(a, "回避原因")?.into()),
+        op::REMOVE_HEADER => Op::RemoveHeader(header(a)?),
+        op::SET_HEADER => {
+            let name = header(a)?;
+            if NOT_SETTABLE.contains(&name.as_str()) {
+                return Err(format!("不允许设 {name} 头"));
+            }
+            let value = HeaderValue::from_bytes(b.bytes().unwrap_or_default());
+            let value = value.map_err(|_| format!("头 {name} 的值无效"))?;
+            Op::SetHeader(name, value)
+        }
+        op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default())),
+        op::LOSS => Op::Loss(text(a, "字段路径")?.into()),
+        op::ROW => {
+            let row = elaina_plugin::shell::values(b, n).ok_or("一行数据的长度不对")?;
+            Op::Row(text(a, "表名")?.to_owned(), row.iter().map(Cell::copy).collect::<Result<_, _>>()?)
+        }
+        op::FINDING => {
+            Op::Finding(serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| format!("结论读不懂：{e}"))?)
+        }
+        op::NOTIFY => Op::Notify(text(a, "通知标题")?.to_owned(), text(b, "通知正文")?.to_owned()),
+        op::SEND => {
+            let send: Errand =
+                serde_json::from_slice(b.bytes().unwrap_or_default()).map_err(|e| format!("代发请求读不懂：{e}"))?;
+            if !send.path.starts_with('/') {
+                return Err("代发请求的 path 要以 / 开头".into());
+            }
+            Op::Send(text(a, "标记")?.to_owned(), send)
+        }
+        op::RESULT => {
+            Op::Result(serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| format!("结果读不懂：{e}"))?)
+        }
+        _ => return Err(format!("操作 {code} 不认识")),
+    })
+}
+
+/// `Host::query` 这时该读哪里。
+#[derive(Clone, Copy)]
+pub enum Reads<'a> {
+    /// 写线程，读得到同一批里刚写的行。
+    Writer(&'a Db),
+    /// 后台任务，用只读连接。
+    Store(&'a Store),
+}
+
+thread_local! {
+    static READS: Local<Option<Reads<'static>>> = const { Local::new(None) };
+}
+
+/// 在 `work` 期间允许插件查询。
+pub fn reading<T>(from: Reads<'_>, work: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            READS.set(None);
+        }
+    }
+    // SAFETY: 只延长到 `work` 返回为止，`Reset` 保证之后没人再读得到它。
+    READS.set(Some(unsafe { std::mem::transmute::<Reads<'_>, Reads<'static>>(from) }));
+    let _reset = Reset;
+    work()
+}
+
+/// `Host::ctx` 指向它。
+struct Handle {
+    core: Arc<Core>,
+    id: String,
+}
+
+extern "C" fn log(ctx: *const c_void, level: u8, text: Str<'_>) {
+    // SAFETY: `ctx` 是实例自己的 `Handle`，比实例活得久。
+    let handle = unsafe { &*ctx.cast::<Handle>() };
+    let level = match level {
+        0 => "info",
+        1 => "warn",
+        _ => "error",
+    };
+    handle.core.event(&handle.id, level, "", text.text().unwrap_or("（不是文字）"));
+}
+
+extern "C" fn query(_ctx: *const c_void, sql: Str<'_>, args: List<'_, Value<'_>>, rows: Out) -> u8 {
+    let run = |db: &Db| table::query(db, sql.text().unwrap_or_default(), args.items(), &rows);
+    let result = match READS.get() {
+        None => Err("只能在 record 和 task 里查询".into()),
+        Some(Reads::Writer(db)) => run(db),
+        Some(Reads::Store(store)) => store.read(|db| Ok(run(db))).unwrap_or_else(|e| Err(e.to_string())),
+    };
+    match result {
+        Ok(()) => status::OK,
+        Err(why) => {
+            rows.put(op::ERROR, 0, why.as_str().into(), Str::NONE);
+            status::FAILED
+        }
+    }
+}
+
+#[derive(Default)]
+struct Trouble {
+    last_error: String,
+    warning: String,
+    /// 最近几次出错的时间。
+    strikes: [i64; STRIKES],
+}
+
+pub struct Instance {
+    pub manifest: Arc<Manifest>,
+    /// 外部文件的 SHA-256。内置的是空串。
+    pub sha256: String,
+    pub vtable: VTable,
+    pub this: This,
+    pub settings: Mutex<serde_json::Value>,
+    stopped: AtomicBool,
+    pub calls: AtomicU64,
+    pub errors: AtomicU64,
+    /// 被拒绝、被忽略或撞车的操作数。
+    pub ignored: AtomicU64,
+    samples: AtomicU64,
+    nanos: AtomicU64,
+    trouble: Mutex<Trouble>,
+    /// 正在跑定时任务。
+    pub ticking: AtomicBool,
+    pub sends: super::task::Sends,
+    /// 放在最后：实例销毁之后才能释放。
+    handle: Box<Handle>,
+}
+
+// SAFETY: `this` 指向插件的实例，契约要求它能被多个线程同时使用。
+unsafe impl Send for Instance {}
+// SAFETY: 同上。
+unsafe impl Sync for Instance {}
+
+impl Instance {
+    pub fn create(
+        core: &Arc<Core>,
+        manifest: Arc<Manifest>,
+        vtable: VTable,
+        sha256: String,
+        settings: serde_json::Value,
+    ) -> Result<Instance, String> {
+        let handle = Box::new(Handle { core: core.clone(), id: manifest.id.clone() });
+        let host = Host { size: size_of::<Host>() as u32, ctx: (&raw const *handle).cast(), log, query };
+        let mut sink = Sink::new(allow::NONE);
+        let this = (vtable.create)(&host, settings.to_string().as_str().into(), &sink.out());
+        if this.is_null() {
+            return Err(format!("启动失败：{}", sink.error.as_deref().unwrap_or("没有给出原因")));
+        }
+        Ok(Instance {
+            manifest,
+            sha256,
+            vtable,
+            this,
+            settings: Mutex::new(settings),
+            stopped: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            ignored: AtomicU64::new(0),
+            samples: AtomicU64::new(0),
+            nanos: AtomicU64::new(0),
+            trouble: Mutex::default(),
+            ticking: AtomicBool::new(false),
+            sends: super::task::Sends::default(),
+            handle,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.manifest.id
+    }
+
+    pub fn core(&self) -> &Arc<Core> {
+        &self.handle.core
+    }
+
+    fn trouble(&self) -> MutexGuard<'_, Trouble> {
+        self.trouble.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Relaxed)
+    }
+
+    pub fn must_not_skip(&self) -> bool {
+        self.manifest.on_error == OnError::Fail
+    }
+
+    pub fn last_error(&self) -> String {
+        self.trouble().last_error.clone()
+    }
+
+    pub fn warning(&self) -> String {
+        self.trouble().warning.clone()
+    }
+
+    pub fn mean_ns(&self) -> u64 {
+        self.nanos.load(Relaxed).checked_div(self.samples.load(Relaxed)).unwrap_or(0)
+    }
+
+    /// 记一次不算出错的问题：操作被拒绝或撞车。
+    pub fn refuse(&self, why: String) {
+        self.ignored.fetch_add(1, Relaxed);
+        self.trouble().warning = why;
+    }
+
+    /// 只给用户看，不计入停用。
+    pub fn complain(&self, why: &str) {
+        self.errors.fetch_add(1, Relaxed);
+        why.clone_into(&mut self.trouble().last_error);
+    }
+
+    /// 计一次出错。时间窗内满了就停用。
+    fn strike(&self, why: &str) {
+        self.complain(why);
+        if self.must_not_skip() {
+            return;
+        }
+        let now = now_ms();
+        let mut trouble = self.trouble();
+        trouble.strikes.rotate_left(1);
+        trouble.strikes[STRIKES - 1] = now;
+        // 初值 0 代表没有出过错。
+        if trouble.strikes[0] == 0 || now - trouble.strikes[0] > STRIKE_WINDOW_MS {
+            return;
+        }
+        drop(trouble);
+        if !self.stopped.swap(true, Relaxed) {
+            let minutes = STRIKE_WINDOW_MS / 60_000;
+            let reason = format!("{minutes} 分钟内出错 {STRIKES} 次，已自动停用。最后一次：{why}");
+            self.handle.core.stop(self.id(), &reason);
+        }
+    }
+
+    /// 调用一次钩子。`timed` 是抽样到了要计时，`hot` 是在转发路径上。
+    /// 返回插件的状态码；失败和 panic 是 `Err`，这次交出的操作作废。
+    pub fn call(
+        &self,
+        sink: &mut Sink,
+        timed: bool,
+        hot: bool,
+        run: impl FnOnce(This, *const Out) -> u8,
+    ) -> Result<u8, String> {
+        self.calls.fetch_add(1, Relaxed);
+        let started = timed.then(Instant::now);
+        let code = run(self.this, &sink.out());
+        if let Some(took) = started.map(|s| s.elapsed()) {
+            self.samples.fetch_add(1, Relaxed);
+            self.nanos.fetch_add(took.as_nanos() as u64, Relaxed);
+            if hot && took > SLOW {
+                self.strike(&format!("一次调用用了 {} 毫秒，会卡住转发", took.as_millis()));
+            }
+        }
+        sink.refused.drain(..).for_each(|why| self.refuse(why));
+        let error = sink.error.take();
+        if matches!(code, status::OK | status::RETRY) {
+            if let Some(why) = error {
+                self.complain(&why);
+            }
+            return Ok(code);
+        }
+        sink.ops.clear();
+        let why = error.unwrap_or_else(|| "没有给出原因".into());
+        // 转换报错多半是这个请求本来就转不了，由调用方处理，不算插件的错。
+        if sink.allowed != allow::CONVERT || sink.panicked {
+            self.strike(&why);
+        }
+        Err(why)
+    }
+
+    /// 换设置。失败时插件继续用旧的。
+    pub fn configure(&self, settings: serde_json::Value) -> Result<(), String> {
+        let mut current = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
+        if *current == settings {
+            return Ok(());
+        }
+        let mut sink = Sink::new(allow::NONE);
+        let code = (self.vtable.configure)(self.this, settings.to_string().as_str().into(), &sink.out());
+        if code != status::OK {
+            let why = sink.error.take().unwrap_or_else(|| "没有给出原因".into());
+            return Err(format!("新设置没有生效：{why}"));
+        }
+        *current = settings;
+        Ok(())
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if (self.vtable.destroy)(self.this) != status::OK {
+            self.handle.core.event(&self.handle.id, "error", "", "停用时内部出错");
+        }
+    }
+}

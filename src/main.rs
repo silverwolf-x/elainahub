@@ -50,6 +50,8 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         } else if arg == "--data" {
             let dir = args.next().ok_or("--data 后面需要一个目录。")?;
             parsed.data = Some(PathBuf::from(dir));
+        } else if arg == "--safe" {
+            elainahub::plugins::safe_start();
         } else {
             return Err(format!("无法识别的参数：{}", arg.to_string_lossy()));
         }

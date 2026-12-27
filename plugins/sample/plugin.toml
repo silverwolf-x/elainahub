@@ -1,0 +1,80 @@
+id = "sample"
+version = "0.1.0"
+order = 9000
+name = { zh = "样例", en = "Sample" }
+about = { zh = "给写插件的人看的例子，用到全部钩子。平时不用开。", en = "An example for plugin authors that uses every hook. Leave it off." }
+tick = true
+converts = ["gemini>gemini"]
+
+[[setting]]
+key = "tag"
+type = "text"
+default = "hello"
+label = { zh = "发给上游的 x-sample 头，空的就不发", en = "x-sample header sent upstream, empty for none" }
+
+[[setting]]
+key = "rename"
+type = "map"
+default = {}
+label = { zh = "换模型：客户端要的 → 实际用的", en = "Model renames: asked → used" }
+
+[[setting]]
+key = "avoid"
+type = "list"
+default = []
+label = { zh = "回避的账号编号", en = "Account ids to avoid" }
+
+[[setting]]
+key = "retry_empty"
+type = "bool"
+default = false
+label = { zh = "空回复换下一家", en = "Try the next account after an empty reply" }
+
+[[setting]]
+key = "note_ms"
+type = "int"
+default = 60000
+min = 1
+max = 3600000
+label = { zh = "请求超过多少毫秒记一条事件", en = "Log requests slower than this many ms" }
+
+[[setting]]
+key = "panic"
+type = "choice"
+choices = ["none", "request", "pick", "outbound", "head", "end", "convert", "record", "task"]
+default = "none"
+label = { zh = "故意出错的钩子，用来看停用机制", en = "Hook that fails on purpose" }
+
+[[table]]
+columns = ["time_ms int", "request int", "seq int", "account int", "model text", "status int", "session int", "answered int"]
+key = ["request", "seq"]
+keep_days = 7
+
+[[view]]
+slot = "request"
+sql = "SELECT seq, model, status FROM ft_sample WHERE request = ?1 ORDER BY seq"
+label = { zh = "样例", en = "Sample" }
+columns = [
+    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "status", kind = "number", label = { zh = "状态", en = "Status" } },
+]
+
+[[view]]
+slot = "page"
+sql = "SELECT model, count(*) AS n, max(time_ms) AS last FROM ft_sample WHERE time_ms >= ?2 GROUP BY model ORDER BY n DESC, model"
+label = { zh = "按模型计数", en = "By model" }
+columns = [
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "n", kind = "number", label = { zh = "次数", en = "Count" } },
+    { key = "last", kind = "time", label = { zh = "最近一次", en = "Last" } },
+]
+
+[[action]]
+id = "count"
+label = { zh = "数一数", en = "Count" }
+
+[[action]]
+id = "ping"
+label = { zh = "发一个请求", en = "Send a request" }
+confirm = { zh = "会向上游发一个真实请求，可能计费。", en = "Sends one real request upstream, which may be billed." }
