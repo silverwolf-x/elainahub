@@ -88,7 +88,7 @@ jobs:
           path: D:\rust
       # actions/checkout 在 Windows 上要 5 到 9 秒，收尾 2 秒。仓库是公开的，不需要登录。
       - name: Checkout
-        run: |
+        run: &checkout |
           git init -q .
           git config core.quotepath off
           git config core.autocrlf false
@@ -175,7 +175,9 @@ jobs:
     if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout
+        shell: bash
+        run: *checkout
       - uses: actions/download-artifact@v8
         with:
           name: elainahub-exe
