@@ -36,6 +36,7 @@ const EN = {
   '已是最新': 'Up to date',
   '检查更新': 'Check for updates',
   '预发布': 'Pre-release',
+  '24 小时': '24 hours',
   '安装 {0}': 'Install {0}',
   '安装时网关会关闭，正在进行的请求会中断。': 'Installing closes the gateway; requests in progress are cut off.',
   '查于 {0}': 'Checked {0}',

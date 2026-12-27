@@ -124,6 +124,12 @@ function pluginList({ items, paused, events = [] }) {
     events.length > 0 && h('details.box.pad', h('summary', t('最近的消息')), eventLines('events', events)));
 }
 
+// 插件页上的表看多长时间。
+const spans = (key, hours) => segmented(t('时间范围'), [[24, t('24 小时')], [168, t('7 天')], [720, t('30 天')]], hours, value => {
+  spanOf[key] = value;
+  draw();
+});
+
 function pluginDetail(id, slot, subject) {
   const data = cache.get('plugins')?.data;
   const plugin = (data?.items || state.plugins).find(one => one.id === id);
