@@ -10,10 +10,10 @@ use super::{Failure, Outcome};
 use crate::accounts::{Place, header_value};
 use crate::config::{Config, Draft, EditError};
 use crate::import::{parse_import, read_local};
-use crate::oauth::OnLogin;
+use crate::oauth::{self, OnLogin};
 use crate::secrets::Secrets;
-use crate::types::{AccountKind, ImportReport, Secret};
-use crate::{App, now_ms, proxy_for};
+use crate::types::{AccountKind, ImportReport, OAuthTokens, Secret};
+use crate::{App, discover, now_ms, proxy_for};
 
 /// 一次最多导入多少个。
 const MAX_IMPORT: usize = 1000;
@@ -55,6 +55,36 @@ fn problem(key: &str, value: &str) -> Option<String> {
     }
 }
 
+/// 官方渠道是哪一家。别的渠道（中转、本地）返回空，密钥的样子不做限制。
+fn family(config: &Config, channel: u32) -> &'static str {
+    let Some(channel) = config.channel(channel) else { return "" };
+    ["anthropic", "openai", "codex"]
+        .into_iter()
+        .find(|id| {
+            let official = discover::preset(id).map(|p| p.base_url.as_str());
+            channel.preset == *id || official.is_some_and(|url| channel.base_url.starts_with(url))
+        })
+        .unwrap_or_default()
+}
+
+/// 按前缀认出粘贴的是什么。`true` 是 Claude 的长期令牌。认错家、少粘一截在这里说明。
+/// 前缀和长度没有官方文档，长度下限 80 是按常见长度（约 108）留的余量。
+fn recognize(family: &str, value: &str) -> Result<bool, String> {
+    let anthropic = value.starts_with("sk-ant-");
+    let openai = value.starts_with("sk-proj-") || value.starts_with("sk-svcacct-");
+    match family {
+        "anthropic" if openai => Err("这是 OpenAI 的密钥，请加到 OpenAI 渠道".into()),
+        "openai" | "codex" if anthropic => Err("这是 Anthropic 的密钥，请加到 Anthropic 渠道".into()),
+        "codex" => Err("这个渠道只收 ChatGPT 账号登录，API key 请加到 OpenAI 渠道".into()),
+        "anthropic" if value.starts_with("sk-ant-ort") => {
+            Err("这是刷新令牌，单独用不了。请用账号登录，或粘贴 claude setup-token 生成的令牌".into())
+        }
+        "anthropic" if anthropic && value.len() < 80 => Err("这串太短，多半少粘了一截".into()),
+        "anthropic" => Ok(value.starts_with("sk-ant-oat")),
+        _ => Ok(false),
+    }
+}
+
 /// 每行一把密钥，可以写成 `密钥,名称`。空行跳过，重复和写错的逐条说明。时间 O(行数 × 账号数)。
 pub(super) fn paste(
     app: &App,
@@ -64,6 +94,7 @@ pub(super) fn paste(
     report: &mut ImportReport,
 ) -> Result<(), EditError> {
     let mut known = known_keys(&draft.now, &app.secrets, channel);
+    let family = family(&draft.now, channel);
     for (line, text) in (1u32..).zip(text.lines()) {
         let text = text.trim();
         if text.is_empty() {
@@ -77,16 +108,28 @@ pub(super) fn paste(
             _ if report.added.len() >= MAX_IMPORT => Err(format!("一次最多添加 {MAX_IMPORT} 个")),
             _ => Ok(value),
         });
-        let value = match checked {
-            Ok(value) => value,
+        let checked = checked.and_then(|value| Ok((recognize(family, &value)?, value)));
+        let (setup_token, value) = match checked {
+            Ok(found) => found,
             Err(problem) => {
                 report.rejected.push((line, problem));
                 continue;
             }
         };
-        let id = draft.new_id();
+        let id = if setup_token {
+            match put_setup_token(app, draft, channel, label, &value)? {
+                Ok(id) => id,
+                Err(problem) => {
+                    report.rejected.push((line, problem));
+                    continue;
+                }
+            }
+        } else {
+            let id = draft.new_id();
+            put_key(draft, channel, id, label, key)?;
+            id
+        };
         known.insert(value, id);
-        put_key(draft, channel, id, label, key)?;
         if let Some(name) = key.strip_prefix("env:") {
             report.notes.push((id, format!("第 {line} 行存的是对环境变量 {name} 的引用，用的是它的值")));
         }
@@ -102,14 +145,43 @@ fn put_key(draft: &mut Draft, channel: u32, id: u32, label: &str, key: &str) -> 
     draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)
 }
 
+/// Claude 的长期令牌存成没有刷新令牌、不会到期的 Claude 账号。
+fn put_setup_token(
+    app: &App,
+    draft: &mut Draft,
+    channel: u32,
+    label: &str,
+    token: &str,
+) -> Result<Result<u32, String>, EditError> {
+    let secret = Secret::OAuth(OAuthTokens {
+        access: token.to_owned(),
+        refresh: String::new(),
+        expires_at_ms: 0,
+        subject: String::new(),
+        email: String::new(),
+        plan: "setup-token".into(),
+        origin: oauth::origin(token),
+    });
+    if let Place::Keep(id) | Place::Update(id) = app.pool.place(channel, &secret) {
+        return Ok(Err(format!("这个令牌已经有了，是账号 {id}")));
+    }
+    let id = draft.new_id();
+    let label = if label.is_empty() { format!("账号 {id}") } else { label.to_owned() };
+    let name = format!("account.{id}");
+    let account = json!({ "label": label, "kind": "claude", "secret": format!("secret:{name}") });
+    draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)?;
+    draft.keep(name, secret);
+    Ok(Ok(id))
+}
+
 #[derive(Deserialize)]
 pub(super) struct NewAccounts {
     #[serde(default)]
-    keys: String,
+    pub(super) keys: String,
     /// 只接受 `client_login`：用客户端自带的登录，网关不保存凭据。
-    kind: Option<AccountKind>,
+    pub(super) kind: Option<AccountKind>,
     #[serde(default)]
-    label: String,
+    pub(super) label: String,
 }
 
 pub(super) fn add(app: &Arc<App>, channel: u32, new: NewAccounts) -> Outcome {
@@ -260,7 +332,7 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
 
 #[derive(Deserialize)]
 pub(super) struct Login {
-    kind: AccountKind,
+    pub(super) kind: AccountKind,
 }
 
 pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome {
