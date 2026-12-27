@@ -60,6 +60,7 @@ columns = [
     "n_unpriced int", "n_unknown int", "n_incomplete int", "n_estimated int",
 ]
 key = ["hour", "channel_id", "account_id", "model", "client"]
+add = ["n", "cost_nano", "n_unpriced", "n_unknown", "n_incomplete", "n_estimated"]
 
 [[view]]
 slot = "overview"

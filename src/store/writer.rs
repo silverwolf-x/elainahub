@@ -398,15 +398,15 @@ struct Inserts<'a> {
 impl<'a> Inserts<'a> {
     fn new(tx: &'a Tx<'_>) -> Result<Inserts<'a>, DbError> {
         Ok(Inserts {
-            request: tx.prepare(
+            request: tx.cached(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
                  ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
             )?,
-            attempt: tx.prepare(
+            attempt: tx.cached(
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             )?,
-            headers: tx.prepare("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
-            pair: tx.prepare("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
+            headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
+            pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
         })
     }
 
@@ -499,7 +499,7 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
     if hours.is_empty() {
         return Ok(());
     }
-    let mut upsert = tx.prepare(
+    let mut upsert = tx.cached(
         "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
          ON CONFLICT DO UPDATE SET n = n + ?6, n_err = n_err + ?7, n_no_detail = n_no_detail + ?8,
          in_uncached = in_uncached + ?9, in_cache_read = in_cache_read + ?10, in_cache_write = in_cache_write + ?11,

@@ -9,7 +9,7 @@ mod prices;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use elaina_plugin::{Host, Live, Out, Plugin, RecordView, Str, Tokens, TryView, Value, clock, hook, operation, plugin};
+use elaina_plugin::{Host, Live, Out, Plugin, RecordView, Str, Tokens, TryView, clock, hook, operation, plugin};
 use serde_json::{Value as Json, json};
 
 use prices::{Manual, Price, Rates, Terms, Tier, find};
@@ -103,23 +103,48 @@ fn settings(text: &str) -> Result<Manual, String> {
     Manual::parse(&all["prices"])
 }
 
-/// FNV-1a。同一种单价算出同一个编号，不用先查最大编号。
-fn fingerprint(text: &str) -> i64 {
-    let hash = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, hash).cast_signed()
+/// FNV-1a。同一种单价算出同一个编号，不用先查最大编号。文字前面带长度，不知道的价和 0 不一样。
+fn fingerprint(model: &str, price: &Price) -> i64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut eat = |bytes: &[u8]| {
+        hash = bytes.iter().fold(hash, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    };
+    for text in [model, price.source, &price.note] {
+        eat(&(text.len() as u64).to_le_bytes());
+        eat(text.as_bytes());
+    }
+    let r = &price.rates;
+    for rate in [Some(r.input), r.read, r.write, r.write_1h, Some(r.output)] {
+        eat(&rate.unwrap_or(u64::MAX).to_le_bytes());
+    }
+    hash.cast_signed()
+}
+
+/// 加到小时汇总上。清单里写了这几列往上加，所以不用先读旧值；整批回滚时加的也一起撤掉，重写不会多加。
+fn add(view: &RecordView<'_>, bill: &Bill, model: &str, new: Hour, out: &Out) {
+    out.row(
+        "hourly",
+        &[
+            view.time_ms.div_euclid(HOUR_MS).into(),
+            bill.channel.into(),
+            bill.account.into(),
+            model.into(),
+            view.request.client.text().unwrap_or_default().into(),
+            clock::day(clock::local_ms(view.time_ms)).into(),
+            new.n.into(),
+            new.cost.into(),
+            new.unpriced.into(),
+            new.unknown.into(),
+            new.incomplete.into(),
+            new.estimated.into(),
+        ],
+    );
 }
 
 impl Cost {
     /// 记下用到的单价，返回编号。平时只查一次内存；每种单价头两次要查一次库。
     fn price_id(&self, model: &str, price: &Price, time_ms: i64, out: &Out) -> Result<i64, String> {
-        let dollars = |v: u64| v as f64 / 1e6;
-        let r = &price.rates;
-        let rates = json!({
-            "in": dollars(r.input), "read": r.read.map(dollars), "write": r.write.map(dollars),
-            "write_1h": r.write_1h.map(dollars), "out": dollars(r.output), "note": price.note,
-        })
-        .to_string();
-        let id = fingerprint(&format!("{model}|{}|{rates}", price.source));
+        let id = fingerprint(model, price);
         if lock(&self.stored).contains(&id) {
             return Ok(id);
         }
@@ -129,6 +154,13 @@ impl Cost {
             // 查得到才记住：刚写的那行可能随事务回滚。
             lock(&self.stored).insert(id);
         } else {
+            let dollars = |v: u64| v as f64 / 1e6;
+            let r = &price.rates;
+            let rates = json!({
+                "in": dollars(r.input), "read": r.read.map(dollars), "write": r.write.map(dollars),
+                "write_1h": r.write_1h.map(dollars), "out": dollars(r.output), "note": price.note,
+            })
+            .to_string();
             let row = [id.into(), time_ms.into(), model.into(), price.source.into(), rates.as_str().into()];
             out.row("price", &row);
         }
@@ -187,27 +219,6 @@ impl Cost {
         );
         Ok(Some(bill))
     }
-
-    /// 加到小时汇总上。每格一次查询、一次写入。
-    fn add(&self, view: &RecordView<'_>, bill: &Bill, model: &str, new: Hour, out: &Out) -> Result<(), String> {
-        let hour = view.time_ms.div_euclid(HOUR_MS);
-        let client = view.request.client.text().unwrap_or_default();
-        let key: [Value<'_>; 5] = [hour.into(), bill.channel.into(), bill.account.into(), model.into(), client.into()];
-        let mut old = [0; 6];
-        self.host.select(
-            "SELECT n, cost_nano, n_unpriced, n_unknown, n_incomplete, n_estimated FROM ft_cost_hourly
-             WHERE hour = ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4 AND client = ?5",
-            &key,
-            |row| old.iter_mut().zip(row).for_each(|(slot, v)| *slot = v.int().unwrap_or(0)),
-        )?;
-        let added = [new.n, new.cost, new.unpriced, new.unknown, new.incomplete, new.estimated];
-        let sums = [0, 1, 2, 3, 4, 5].map(|at| Value::Int(added[at].saturating_add(old[at])));
-        let mut row = key.to_vec();
-        row.push(clock::day(clock::local_ms(view.time_ms)).into());
-        row.extend(sums);
-        out.row("hourly", &row);
-        Ok(())
-    }
 }
 
 impl Plugin for Cost {
@@ -240,7 +251,8 @@ impl Plugin for Cost {
             let bill = self.bill(model, &view.tokens, terms, blank, out)?;
             let mut hour = Hour::default();
             hour.add(&bill, view.detail_lost.into(), true);
-            return self.add(view, &bill, model, hour, out);
+            add(view, &bill, model, hour, out);
+            return Ok(());
         }
         if !matches!(view.request.operation, operation::GENERATE | operation::COMPACT) {
             return Ok(());
@@ -258,7 +270,8 @@ impl Plugin for Cost {
                 hours.push((bill, model, hour));
             }
         }
-        hours.iter().try_for_each(|(bill, model, hour)| self.add(view, bill, model, *hour, out))
+        hours.iter().for_each(|(bill, model, hour)| add(view, bill, model, *hour, out));
+        Ok(())
     }
 }
 

@@ -23,6 +23,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use memchr::memmem;
 use serde_json::{Value, json};
+use tokio::net::TcpSocket;
 use tokio::runtime::Runtime;
 
 /// 模拟上游写出每一块的时刻。
@@ -190,7 +191,13 @@ fn mock_serve(stream: TcpStream) -> io::Result<()> {
 }
 
 fn start_mock(port: u16) -> io::Result<String> {
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    // 接收缓冲写成固定的，原因见 `src/lib.rs` 的 `RECEIVE_BUFFER`。不然长尾里量到的是系统的等待。
+    let socket = TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(256 * 1024)?;
+    socket.bind(([127, 0, 0, 1], port).into())?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    let listener = runtime.block_on(async { socket.listen(128)?.into_std() })?;
+    listener.set_nonblocking(false)?;
     let addr = listener.local_addr()?.to_string();
     thread::spawn(move || {
         for stream in listener.incoming() {

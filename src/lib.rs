@@ -38,7 +38,7 @@ use aws_lc_rs::digest;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Uri};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Notify, watch};
 use tokio::task::block_in_place;
 
@@ -306,17 +306,29 @@ fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, String> {
     }
 }
 
+/// 接收缓冲写成固定的。留给系统自动调时，从本机一次发来 1 MiB 的请求体，每一百个有一到七个要多等一个时钟周期，约 15 毫秒。
+/// 代价是一条连接在路上的数据至多这么多。
+const RECEIVE_BUFFER: u32 = 256 * 1024;
+
+fn bind(at: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if at.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+    socket.set_recv_buffer_size(RECEIVE_BUFFER)?;
+    socket.bind(at)?;
+    socket.listen(1024)
+}
+
 /// 端口被占也要打开：先试后面 20 个，再让系统挑。
 async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> {
-    let taken = match TcpListener::bind(wanted).await {
+    let address = wanted.parse::<SocketAddr>();
+    let taken = match address.clone().map_err(std::io::Error::other).and_then(bind) {
         Ok(listener) => return Ok(listener),
         Err(e) => e,
     };
     let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let (ip, port) = wanted.parse::<SocketAddr>().map_or((local, 0), |a| (a.ip(), a.port()));
+    let (ip, port) = address.map_or((local, 0), |a| (a.ip(), a.port()));
     let near = (1..=20).filter_map(|n| port.checked_add(n)).filter(|_| port != 0).map(|port| (ip, port));
     for at in near.chain([(ip, 0), (local, 0)]) {
-        let Ok(listener) = TcpListener::bind(at).await else { continue };
+        let Ok(listener) = bind(at.into()) else { continue };
         let used = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
         notices.raise(
             "error",

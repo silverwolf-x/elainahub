@@ -6,7 +6,7 @@ use elaina_plugin::{Out, Str, op};
 use serde_json::{Value as Json, json};
 
 use super::manifest::{Table, View};
-use crate::sqlite::{Db, DbError, Stmt, Value};
+use crate::sqlite::{Db, DbError, Value};
 
 /// 插件一次查询的上限。
 const QUERY_ROWS: usize = 10_000;
@@ -109,15 +109,15 @@ impl Table {
             return Err(format!("往 {} 写了 {} 个值，它有 {} 列", self.full, row.len(), self.columns.len()));
         }
         let values: Vec<Value<'_>> = row.iter().map(Cell::sql).collect();
-        db.prepare(&self.insert)
+        db.cached(&self.insert)
             .and_then(|mut stmt| stmt.run(&values))
             .map_err(|e| format!("写 {} 失败：{e}", self.full))
     }
 }
 
 /// 只读查询。包进子查询后，能通过编译的只有 SELECT，写不了任何东西。
-fn select<'a>(db: &'a Db, sql: &str, limit: usize) -> Result<Stmt<'a>, DbError> {
-    db.prepare(&format!("SELECT * FROM (\n{sql}\n) LIMIT {}", limit + 1))
+fn select(sql: &str, limit: usize) -> String {
+    format!("SELECT * FROM (\n{sql}\n) LIMIT {}", limit + 1)
 }
 
 /// 替插件跑一条查询，逐行送回。时间 O(结果行数)，外加 SQLite 自己的开销。到了时限就中断。
@@ -131,7 +131,7 @@ fn walk(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) -> Re
         spent if spent >= QUERY_TIME => format!("查询超过 {} 秒", QUERY_TIME.as_secs()),
         _ => format!("查询失败：{e}"),
     };
-    let mut stmt = select(db, sql, QUERY_ROWS).map_err(failed)?;
+    let mut stmt = db.cached(&select(sql, QUERY_ROWS)).map_err(failed)?;
     for (at, arg) in (1..).zip(args) {
         stmt.bind(at, Cell::copy(arg)?.sql()).map_err(failed)?;
     }
@@ -159,7 +159,7 @@ fn walk(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) -> Re
 /// 跑一个视图。`subject` 绑到 ?1，`since_ms` 绑到 ?2。
 pub fn view(db: &Db, view: &View, subject: i64, since_ms: i64) -> Result<Json, String> {
     let failed = |e: DbError| format!("视图查询失败：{e}");
-    let mut stmt = select(db, &view.sql, VIEW_ROWS).map_err(failed)?;
+    let mut stmt = db.prepare(&select(&view.sql, VIEW_ROWS)).map_err(failed)?;
     // 语句里最大的参数是几，SQLite 就允许绑到几。
     let used = if view.sql.contains("?2") { 2 } else { usize::from(view.sql.contains("?1")) };
     for (at, value) in (1..).zip([subject, since_ms].into_iter().take(used)) {

@@ -55,6 +55,9 @@ pub struct Table {
     pub columns: Vec<String>,
     #[serde(default)]
     pub key: Vec<String>,
+    /// 主键相同时往上加的整数列，别的列换成新的。加在库里做，插件不用先读旧值，回滚重写也不会多加。
+    #[serde(default)]
+    pub add: Vec<String>,
     pub keep_days: Option<u32>,
     /// 数据库里的全名。
     #[serde(skip)]
@@ -274,13 +277,25 @@ impl Manifest {
             if table.keep_days.is_some() && !names.contains(&"time_ms") {
                 return Err(format!("表 {} 写了 keep_days，就要有 time_ms 列", table.full));
             }
+            let is_key = |name: &str| table.key.iter().any(|k| k == name);
+            let adds = |name: &str| table.add.iter().any(|a| a == name);
+            let sums = table.columns().filter(|(name, kind)| adds(name) && !is_key(name) && *kind == "INTEGER");
+            if sums.count() != table.add.len() || (table.key.is_empty() && !table.add.is_empty()) {
+                return Err(format!("表 {} 的 add 只能写主键以外的 int 列，每列一次，表还要有主键", table.full));
+            }
             let marks: Vec<String> = (1..=names.len()).map(|n| format!("?{n}")).collect();
-            let insert = format!(
-                "INSERT OR REPLACE INTO {} (\"{}\") VALUES ({})",
-                table.full,
-                names.join("\",\""),
-                marks.join(",")
-            );
+            let rest = names.iter().filter(|name| !is_key(name)).map(|name| {
+                // 加到放不下时 SQLite 会改用小数，封顶在最大的整数。
+                let sum = format!("min({}, ifnull(\"{name}\", 0) + excluded.\"{name}\")", i64::MAX);
+                format!("\"{name}\" = {}", if adds(name) { sum } else { format!("excluded.\"{name}\"") })
+            });
+            let (verb, tail) = if table.add.is_empty() {
+                ("INSERT OR REPLACE", String::new())
+            } else {
+                ("INSERT", format!(" ON CONFLICT DO UPDATE SET {}", rest.collect::<Vec<_>>().join(",")))
+            };
+            let (into, marks) = (names.join("\",\""), marks.join(","));
+            let insert = format!("{verb} INTO {} (\"{into}\") VALUES ({marks}){tail}", table.full);
             table.insert = insert;
         }
         once("表", self.tables.iter().map(|t| t.full.as_str()))?;
