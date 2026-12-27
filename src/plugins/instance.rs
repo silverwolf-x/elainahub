@@ -315,6 +315,10 @@ impl Instance {
         &self.manifest.id
     }
 
+    pub fn core(&self) -> &Arc<Core> {
+        &self.handle.core
+    }
+
     fn trouble(&self) -> MutexGuard<'_, Trouble> {
         self.trouble.lock().unwrap_or_else(PoisonError::into_inner)
     }

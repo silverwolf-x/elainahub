@@ -78,7 +78,8 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
         data: elaina_plugin::Str::new(&job.data),
     };
     let mut sink = Sink::new(allow::TASK);
-    reading(Reads::Store(&app.store), || plugin.call(&mut sink, true, false, |this, out| hook(this, &view, out)))?;
+    // 不计时：后台任务慢得多，混进来会让平均耗时看不出转发路径的开销。
+    reading(Reads::Store(&app.store), || plugin.call(&mut sink, false, false, |this, out| hook(this, &view, out)))?;
     let mut result = Value::Null;
     let mut writes = Vec::new();
     for op in sink.ops {

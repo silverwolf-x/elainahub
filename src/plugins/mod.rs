@@ -156,6 +156,10 @@ impl Core {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn known(&self) -> Option<&Secrets> {
+        self.secrets.get().map(|s| &**s)
+    }
+
     fn event(&self, plugin: &str, kind: &'static str, title: &str, text: &str) {
         let now = now_ms();
         let mut state = self.state();
@@ -366,7 +370,7 @@ impl Plugins {
             let mut sink = Sink::new(allow::REQUEST);
             let result = {
                 let models: Vec<Str<'_>> = req.models.iter().map(|m| m.as_str().into()).collect();
-                let shown = view::Shown::request(&req.headers);
+                let shown = view::Shown::new(&req.headers, self.core.known());
                 let view = view::request(req, shown.headers(), &models);
                 plugin.call(&mut sink, timed, true, |this, out| hook(this, &view, out))
             };
@@ -415,7 +419,7 @@ impl Plugins {
             return advice;
         }
         let timed = sampled(req.id);
-        let shown = view::Shown::request(&req.headers);
+        let shown = view::Shown::new(&req.headers, self.core.known());
         let request = view::request(req, shown.headers(), &[]);
         let view = elaina_plugin::PickView {
             size: size_of::<elaina_plugin::PickView<'_>>() as u32,
@@ -483,9 +487,9 @@ impl Plugins {
         let mut removed = Vec::new();
         let mut set: Vec<(HeaderName, HeaderValue, &Instance)> = Vec::new();
         {
-            let shown = view::Shown::request(&attempt.req.headers);
+            let shown = view::Shown::new(&attempt.req.headers, self.core.known());
             let request = view::request(attempt.req, shown.headers(), &[]);
-            let outgoing = view::Shown::request(headers);
+            let outgoing = view::Shown::new(headers, self.core.known());
             let view = view::attempt(attempt, &request, outgoing.headers());
             for plugin in self.outbound.iter().filter(|p| !p.stopped()) {
                 let Some(hook) = plugin.vtable.outbound else { continue };
@@ -530,10 +534,10 @@ impl Plugins {
             return Ok(());
         }
         let timed = sampled(attempt.req.id);
-        let sent = view::Shown::request(&attempt.req.headers);
+        let sent = view::Shown::new(&attempt.req.headers, self.core.known());
         let request = view::request(attempt.req, sent.headers(), &[]);
         let attempt = view::attempt(attempt, &request, view::NO_HEADERS);
-        let shown = view::Shown::response(headers, self.core.secrets.get().map(|s| &**s));
+        let shown = view::Shown::new(headers, self.core.known());
         let view = elaina_plugin::HeadView {
             size: size_of::<elaina_plugin::HeadView<'_>>() as u32,
             in_stream: u8::from(in_stream),
@@ -559,7 +563,7 @@ impl Plugins {
             return Ok(false);
         }
         let timed = sampled(attempt.req.id);
-        let shown = view::Shown::request(&attempt.req.headers);
+        let shown = view::Shown::new(&attempt.req.headers, self.core.known());
         let request = view::request(attempt.req, shown.headers(), &[]);
         let attempt = view::attempt(attempt, &request, view::NO_HEADERS);
         let view = elaina_plugin::EndView {
@@ -597,9 +601,10 @@ impl Plugins {
             return errors;
         }
         let losses = view::losses(record);
-        let tries = view::Tries::new(record, &losses);
+        let mut room = view::Tries::default();
+        let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
-        let view = view::record(record, &request, tries.items());
+        let view = view::record(record, &request, tries);
         for plugin in self.record.iter().filter(|p| !p.stopped()) {
             let Some(hook) = plugin.vtable.record else { continue };
             let mut sink = Sink::new(allow::RECORD);
@@ -724,7 +729,7 @@ impl Converter {
         let plugin = &self.0;
         let open = plugin.vtable.convert_open.ok_or("插件没有转换功能")?;
         let timed = sampled(opening.req.id);
-        let shown = view::Shown::request(&opening.req.headers);
+        let shown = view::Shown::new(&opening.req.headers, plugin.core().known());
         let request = view::request(opening.req, shown.headers(), &[]);
         let view = elaina_plugin::ConvertView {
             size: size_of::<elaina_plugin::ConvertView<'_>>() as u32,

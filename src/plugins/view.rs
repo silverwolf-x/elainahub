@@ -20,16 +20,12 @@ fn is_credential(name: &str) -> bool {
 /// 给插件看的一组头。读到哪个查哪个，插件不读就没有开销。
 pub struct Shown<'a> {
     map: &'a HeaderMap,
-    /// 上游可能在名字普通的响应头里回显凭据，所以响应还要查值。
+    /// 客户端可能把密钥放进自定义头，上游可能在普通的头里回显它，所以名字和值都要查。
     known: Option<&'a Secrets>,
 }
 
 impl<'a> Shown<'a> {
-    pub fn request(map: &'a HeaderMap) -> Shown<'a> {
-        Shown { map, known: None }
-    }
-
-    pub fn response(map: &'a HeaderMap, known: Option<&'a Secrets>) -> Shown<'a> {
+    pub fn new(map: &'a HeaderMap, known: Option<&'a Secrets>) -> Shown<'a> {
         Shown { map, known }
     }
 
@@ -180,33 +176,31 @@ fn tokens(t: &ParsedTry) -> Tokens {
     }
 }
 
-/// 一个请求的各次尝试。放在栈上，超出平常的次数才分配。
+/// 放一个请求的各次尝试。平常的次数放在栈上，再多才分配。
 pub struct Tries<'a> {
     room: [MaybeUninit<TryView<'a>>; MAX_TRIES],
-    used: usize,
     many: Vec<TryView<'a>>,
 }
 
-impl<'a> Tries<'a> {
-    pub fn new(record: &'a Parsed, losses: &'a [String]) -> Tries<'a> {
-        let mut own = Tries { room: [const { MaybeUninit::uninit() }; MAX_TRIES], used: 0, many: Vec::new() };
-        if record.tries.len() > MAX_TRIES {
-            own.many.extend(tries(record, losses));
-            return own;
-        }
-        for (slot, view) in own.room.iter_mut().zip(tries(record, losses)) {
-            slot.write(view);
-            own.used += 1;
-        }
-        own
+impl Default for Tries<'_> {
+    fn default() -> Self {
+        Tries { room: [const { MaybeUninit::uninit() }; MAX_TRIES], many: Vec::new() }
     }
+}
 
-    pub fn items(&self) -> &[TryView<'a>] {
-        if !self.many.is_empty() {
+impl<'a> Tries<'a> {
+    pub fn fill(&mut self, record: &'a Parsed, losses: &'a [String]) -> &[TryView<'a>] {
+        if record.tries.len() > MAX_TRIES {
+            self.many.extend(tries(record, losses));
             return &self.many;
         }
-        // SAFETY: 前 `used` 个已经写好。
-        unsafe { std::slice::from_raw_parts(self.room.as_ptr().cast(), self.used) }
+        let mut used = 0;
+        for (slot, view) in self.room.iter_mut().zip(tries(record, losses)) {
+            slot.write(view);
+            used += 1;
+        }
+        // SAFETY: 前 `used` 个刚写好。
+        unsafe { std::slice::from_raw_parts(self.room.as_ptr().cast(), used) }
     }
 }
 
