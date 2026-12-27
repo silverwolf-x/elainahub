@@ -106,10 +106,7 @@ impl Draft {
 
     /// `upstream.1.name`；名字里有点号时写成 `/model/gpt-4.1/tier`，其中 `~1` 是斜杠，`~0` 是波浪号。
     pub(crate) fn set_path(&mut self, path: &str, value: &Json) -> Result<(), EditError> {
-        let parts: Vec<String> = match path.strip_prefix('/') {
-            Some(rest) => rest.split('/').map(|p| p.replace("~1", "/").replace("~0", "~")).collect(),
-            None => path.split('.').map(str::to_owned).collect(),
-        };
+        let parts = split(path);
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         if matches!(parts.as_slice(), ["schema" | "next_id", ..]) {
             return Err(EditError::Invalid(format!("{path} 由程序维护，不能改")));
@@ -123,6 +120,14 @@ impl Draft {
         }
         let text = weave(&self.text, &self.doc.to_string());
         Ok(prepare(&text, self.cache, self.secrets, secrets)?)
+    }
+}
+
+/// 见 [`Draft::set_path`]。
+pub(crate) fn split(path: &str) -> Vec<String> {
+    match path.strip_prefix('/') {
+        Some(rest) => rest.split('/').map(|p| p.replace("~1", "/").replace("~0", "~")).collect(),
+        None => path.split('.').map(str::to_owned).collect(),
     }
 }
 

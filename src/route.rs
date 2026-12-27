@@ -804,6 +804,7 @@ mod tests {
                 status: Availability::Yes,
                 prefix: format!("https://{id}.example.com/v1"),
                 reason: String::new(),
+                manual: false,
             };
             let discovery = Discovery {
                 base_url: String::new(),

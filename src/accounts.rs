@@ -539,8 +539,18 @@ impl Account {
             last_used_ms: s.last_used_ms,
             requests: s.requests,
             errors: s.errors,
+            headers: config.headers.iter().map(|(name, value)| (name.clone(), masked(value))).collect(),
+            recent: s.recent.iter().copied().collect(),
         }
     }
+}
+
+/// 界面上的请求头的值：短的一个字都不给，长的给末 4 位。真的值不会用这几个圆点开头。
+pub(crate) const MASK: &str = "••••";
+
+/// 遮住后的样子。
+pub(crate) fn masked(value: &str) -> String {
+    format!("{MASK}{}", if value.chars().count() < 12 { String::new() } else { key_tail(value) })
 }
 
 fn key_tail(key: &str) -> String {

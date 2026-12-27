@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    ProcessFailedEventHandler, take_pwstr,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{
     COLORREF, E_POINTER, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
@@ -27,7 +27,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -180,6 +180,19 @@ unsafe extern "system" fn quit_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Only web addresses: anything else would let the page start programs.
+fn browse(hwnd: HWND, uri: &str) {
+    if !uri.starts_with("https://") && !uri.starts_with("http://") {
+        return;
+    }
+    let none = PCWSTR::null();
+    let code = unsafe { ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(uri), none, none, SW_SHOWNORMAL) };
+    // By contract a result above 32 is success.
+    if code.0 as usize <= 32 {
+        message_box(&format!("打不开浏览器（错误码 {}）。请复制这个网址，自己打开：\n{uri}", code.0 as usize));
+    }
 }
 
 enum Web {
@@ -394,6 +407,17 @@ impl App {
             }));
             let mut token = 0;
             webview.add_ProcessFailed(&failed, &mut token)?;
+            // The page opens sign-in and source links in a new tab. Those belong in the user's browser,
+            // where they are already signed in.
+            let opened = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                args.SetHandled(true)?;
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                browse(hwnd, &take_pwstr(uri));
+                Ok(())
+            }));
+            webview.add_NewWindowRequested(&opened, &mut token)?;
             webview.Navigate(&self.url)?;
             controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
         }

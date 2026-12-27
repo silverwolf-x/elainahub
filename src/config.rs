@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub(crate) use edit::{Draft, EditError, Prepared};
+pub(crate) use edit::{Draft, EditError, Prepared, split};
 pub(crate) use file::{Backup, ConfigFile};
 pub(crate) use read::check_listen;
 pub(crate) use upgrade::private_url;

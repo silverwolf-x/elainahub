@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use super::hidden;
 use crate::config::{Channel, Role};
+use crate::discover;
 use crate::types::{AccountStatus, ChannelView, Quota, Secret};
 use crate::{App, now_ms, sqlite};
 
@@ -101,6 +102,14 @@ pub(super) fn totals(app: &App) -> Value {
 
 pub(super) fn state(app: &App) -> Value {
     let config = app.config();
+    let preset = |p: &discover::Preset| {
+        json!({
+            "id": p.id,
+            "name": p.name,
+            "base_url": p.base_url,
+            "allow_private": p.allow_private,
+        })
+    };
     let channels: Vec<ChannelView> = config.channels.iter().map(|c| channel(app, c)).collect();
     let mut state = json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -115,6 +124,8 @@ pub(super) fn state(app: &App) -> Value {
         "storage": config.storage,
         "uptime_s": app.started.elapsed().as_secs(),
         "sqlite": sqlite::version(),
+        "data_dir": app.data_dir.display().to_string(),
+        "presets": discover::presets().iter().map(preset).collect::<Vec<_>>(),
         "channels": channels,
         "clients": clients(app),
         "models": config.models,

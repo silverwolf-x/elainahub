@@ -99,11 +99,17 @@ jobs:
           done
           (cd dist/plugins && 7z a -tzip -mx=9 ../elainahub-plugins-x64.zip .)
           stat -c '%n: %s 字节' dist/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
+          # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
+          cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' |
+            tr -d '\r' > dist/external.txt
+          test -s dist/external.txt
+          mkdir -p dist/app/data/plugins
+          sed 's|.*|dist/plugins/&.dll|' dist/external.txt | xargs cp -t dist/app/data/plugins
       - name: Portable zip
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/app
           cp target/release/elainahub.exe LICENSE README.md dist/app/
           touch dist/app/portable.txt
           (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .)

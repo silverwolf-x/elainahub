@@ -13,7 +13,7 @@ use crate::names::Name;
 use crate::{Context, chat, custom_tools, models, signature};
 
 /// Google 文档给的占位值，用在别家模型发起的工具调用上。不是签名。
-const NO_SIGNATURE: &str = "skip_thought_signature_validator";
+pub const NO_SIGNATURE: &str = "skip_thought_signature_validator";
 /// 2.5 Pro 的推理关不掉，这是它收的最小预算。
 const MIN_BUDGET: u64 = 128;
 const MAX_BUDGET: u64 = 24_576;

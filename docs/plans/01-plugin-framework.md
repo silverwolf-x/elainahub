@@ -62,7 +62,7 @@ crate 数由脚本按 crates.io 索引解析得出，近似值。计划否决动
 `plugin.toml`：`id, version, order, default, on_error, needs, tick`，加 `[[source]]`（仓库、提交、路径、许可证、方式，沿用计划 6.3），以及：
 - `[[setting]]`：`key, type(bool|int|num|text|choice|map|list), default, min, max, label.zh, label.en`。存在 `config.toml` 的 `[feature.<id>]`，主程序按此校验。
 - `[[table]]`：`name, columns, key, keep_days`。表名 `ft_<id>` 或 `ft_<id>_<name>`。主程序建表、加新列、按 `time_ms` 清理，从不删列。
-- `[[view]]`：`slot(request|account|channel|compare|page), sql, columns(key, label, kind), needs`。一条只读 SELECT，主程序执行，界面按 `kind`（文字、数字、百分比、金额、时间、条、标签）画出来。
+- `[[view]]`：`slot(request|account|channel|compare|overview|page), sql, columns(key, label, kind), needs`。一条只读 SELECT，主程序执行，界面按 `kind`（文字、数字、百分比、金额、时间、条、标签）画出来。
 - `[[action]]`：`id, label, confirm, slot, ask`。`slot` 决定按钮画在哪里，`ask = ["channel"]` 让用户先选一个渠道。参数见 `sdk/src/lib.rs`。
 插件不写界面代码。需要自定义图形的插件做不到，这是有意的限制。
 

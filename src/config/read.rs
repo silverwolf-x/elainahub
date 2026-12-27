@@ -325,6 +325,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
             status: Availability::Yes,
             prefix: prefix(protocol, &url),
             reason: "写在 config.toml 里".into(),
+            manual: true,
         };
         match discovery.endpoints.iter_mut().find(|e| e.protocol == protocol) {
             Some(old) => *old = endpoint,

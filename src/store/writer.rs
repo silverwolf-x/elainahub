@@ -39,7 +39,8 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 第 n 项把核心表从版本 n 升到 n + 1。只增不改。
-const SCHEMA: [&str; 1] = ["
+const SCHEMA: [&str; 2] = [
+    "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE request (
   id INTEGER PRIMARY KEY,
@@ -87,7 +88,14 @@ CREATE TABLE ft_findings (
   sample_request INTEGER, sample_seq INTEGER, dedup_key TEXT NOT NULL,
   UNIQUE (detector, version, dedup_key));
 CREATE INDEX ft_findings_sample ON ft_findings (sample_request) WHERE sample_request IS NOT NULL;
-"];
+",
+    // 按结果翻页：每种失败各自倒着走，翻一页只读一页。
+    "
+ALTER TABLE attempt ADD COLUMN protocol INTEGER;
+DROP INDEX request_err;
+CREATE INDEX request_outcome ON request (outcome, id) WHERE outcome <> 0;
+",
+];
 
 /// 请求编号的高位就是开始时间。
 pub(super) fn id_at(ms: i64) -> i64 {
@@ -301,7 +309,7 @@ fn summary(p: &Parsed) -> RequestView {
         stream: p.stream,
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
         gw_us: p.gw_us,
-        ttft_ms: last.and_then(|t| t.facts.ttft_ms).unwrap_or(0),
+        ttft_ms: last.and_then(|t| t.facts.ttft_ms),
         duration_ms: p.duration_ms,
         usage: p.usage,
         error: p.error.clone(),
@@ -386,7 +394,7 @@ impl<'a> Inserts<'a> {
                  ?21,?22,?23,?24,?25,?26,?27,?28,?29)",
             )?,
             attempt: tx.prepare(
-                "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             )?,
             headers: tx.prepare("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             pair: tx.prepare("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
@@ -453,6 +461,7 @@ impl<'a> Inserts<'a> {
                 e,
                 f,
                 Value::Int(state_code(t.usage_state)),
+                Value::Int(t.protocol as i64),
             ])?;
         }
         if !keep_headers {

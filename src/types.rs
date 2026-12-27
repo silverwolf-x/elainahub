@@ -38,6 +38,9 @@ pub struct Endpoint {
     pub prefix: String,
     /// 判定依据，给人看。
     pub reason: String,
+    /// 用户在配置里写的，不是探测出来的。
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,7 +92,8 @@ pub struct RequestView {
     pub stream: bool,
     pub aborted: bool,
     pub gw_us: u32,
-    pub ttft_ms: u32,
+    /// 首字用了多久。没等到内容时为空。
+    pub ttft_ms: Option<u32>,
     pub duration_ms: u32,
     pub usage: Usage,
     pub error: String,
@@ -318,6 +322,10 @@ pub struct AccountView {
     /// 今天（UTC）。
     pub requests: u64,
     pub errors: u64,
+    /// 另外要带的请求头。值已遮住，原样交回来就是不改。
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// 最近几次成没成，新的在后。
+    pub recent: Vec<bool>,
 }
 
 /// 冷却落在哪里。
@@ -638,6 +646,8 @@ pub struct TryView {
     pub res_headers: Vec<(String, String)>,
     /// 流内事件带来的头。
     pub stream_headers: Vec<(String, String)>,
+    /// 发往上游的协议。和请求的不同就是经过了转换。旧记录没有。
+    pub protocol: Option<Protocol>,
 }
 
 /// 请求列表的筛选条件。`None` 表示不限。
