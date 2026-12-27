@@ -121,18 +121,22 @@ function networkSettings() {
   ];
 }
 
-const lookSettings = () => h('section.box.pad.fields',
+function lookSettings() {
+  return h('section.box.pad.fields',
   h('span.label', t('界面语言')), h('div', languagePicker()),
   h('span.label', t('深浅色')), h('div', segmented(t('深浅色'), [['', t('跟随系统')], ['light', t('浅色')], ['dark', t('深色')]], localStorage.getItem('theme') || '', theme => {
     localStorage.setItem('theme', theme);
     setTheme();
     draw();
   })));
+}
 
-const aboutSettings = () => h('section.box.pad.stack', h('h2', 'elainahub'), kv([
+function aboutSettings() {
+  return h('section.box.pad.stack', h('h2', 'elainahub'), kv([
   [t('版本'), state.version], ['SQLite', state.sqlite], [t('已运行'), span(Date.now() - state.started_ms)], [t('数据目录'), h('span.mono', state.data_dir)],
   [t('项目主页'), h('a', { href: 'https://github.com/silverwolf-x/elainahub', target: '_blank', rel: 'noreferrer' }, 'github.com/silverwolf-x/elainahub')],
 ]));
+}
 
 function dataSettings() {
   const shorter = async set => {
