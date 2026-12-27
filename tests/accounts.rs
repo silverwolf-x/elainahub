@@ -82,6 +82,7 @@ fn many_requests_refresh_once_and_save_first() {
         rpm: 0,
         proxy: String::new(),
         headers: BTreeMap::new(),
+        note: String::new(),
     };
     let channel = Channel {
         id: 1,
