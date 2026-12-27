@@ -138,9 +138,9 @@ pub(super) async fn measure(
 ) -> Result<(Option<u32>, u64), String> {
     let (_, asked) = trial::ask(app, Origin::Hidden, channel, account, model, ("hi", 16)).await?;
     let (input, id) = (asked.input(), asked.id);
-    // 等记录落盘，页面马上就能读到这次花了多少。
+    // 等记录落盘，页面马上就能读到这次花了多少。这里读不到不算没测成：页面取历史时会再读，那时报错。
     if id > 0 {
-        trial::cost(app, id).await.map_err(|_| "读不到这次检测的花费".to_owned())?;
+        drop(trial::cost(app, id).await);
     }
     let reply = asked.sent.map_err(|failure| failure.message)?;
     if !reply.ok() {
