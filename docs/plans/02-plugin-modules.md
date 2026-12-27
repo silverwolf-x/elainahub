@@ -26,7 +26,7 @@
 | `ft-bodies` | 内置插件，`needs = ["body"]` | record | 开 | 59 |
 | `ft-limits` | 核心（账号字段 `concurrency`、`rpm`） | | 不限 | 06 |
 | `ft-key-budget` | 内置插件 | request、record | 关 | 14 |
-| `ft-fingerprint` | 外部插件起步 | task | 关 | 61 |
+| `ft-fingerprint` | 已删 | 无 | 无 | 66 |
 | `ft-anchor` | 外部插件起步 | task | 关 | 62 |
 
 ## 观测卡里计划之外的

@@ -153,6 +153,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
             protocol: Protocol::Messages,
             transport: Transport::Sse,
             model_sent: "used".into(),
+            official: None,
             status,
             duration_ms: 5,
             ttft_ms: Some(1),

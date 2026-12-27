@@ -30,6 +30,7 @@ pub struct ParsedTry {
     pub account_id: u32,
     pub channel: Arc<str>,
     pub account: Arc<str>,
+    pub official: Option<Arc<str>>,
     pub protocol: Protocol,
     /// 0 表示没有收到响应头。
     pub status: u16,
@@ -49,7 +50,7 @@ pub struct ParsedTry {
 
 pub struct Parsed {
     pub id: u64,
-    pub origin: Option<Origin>,
+    pub origin: Origin,
     pub time_ms: i64,
     pub client: Arc<str>,
     pub protocol: Protocol,
@@ -433,6 +434,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         account_id: t.account_id,
         channel: t.channel,
         account: t.account,
+        official: t.official,
         protocol: t.protocol,
         status: t.status,
         duration_ms: t.duration_ms,
@@ -510,6 +512,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         tries.push(parsed);
     }
     let last = tries.last();
+    let from_client = r.origin.is_client();
     Parsed {
         id: r.req.id,
         origin: r.origin,
@@ -530,7 +533,11 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         duration_ms: r.duration_ms,
         // 凭据在收到时就移走了，记录里补回来，值照样遮住。
         req_headers: redact_pairs(
-            r.req.headers.iter().chain(&r.credentials).map(|(n, v)| (n.as_str(), v.as_bytes())),
+            r.req
+                .headers
+                .iter()
+                .chain(r.credentials.iter().filter(|_| from_client))
+                .map(|(n, v)| (n.as_str(), v.as_bytes())),
             known,
             Side::Request,
         ),

@@ -61,7 +61,7 @@
 | [Victor-Tau/cpr-jzjc](https://github.com/Victor-Tau/cpr-jzjc/tree/546e761cd95634f45738ecbde7007e637a4cce2b) | MIT | 降智检测插件。看它关注哪些响应头，不取它的判定阈值 |
 | [lilos/cpr-jzjc](https://github.com/lilos/cpr-jzjc/tree/a78ead75a34a06cd3320e8ac89d8936fc9fce467) | MIT | 上一项的分支，用于对照 |
 | [pansy-ai/pansy](https://github.com/pansy-ai/pansy/tree/2c32011859d269d193d3d02636bf33f5b47eb4be) | MIT | magpie 的 Rust 重写。取签名厂商标记和自定义工具转换 |
-| [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector/tree/8256f190c9cccb72e16ad0d2827e057644f657df) | MIT | 数字指纹识别模型。在网关外面运行，只导入报告 |
+| [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector/tree/8256f190c9cccb72e16ad0d2827e057644f657df) | MIT | 数字指纹识别模型。没有并入，理由见 docs/plans/66 |
 | [HoneyMeta/ccfingerprint](https://github.com/HoneyMeta/ccfingerprint/tree/12c8a64d16a749f0b5b24dce70beccc4ca5c7cca) | MIT | 自有基线的长期对比。以后再做 |
 | [dzshzx/codexcomp](https://github.com/dzshzx/codexcomp/tree/928722409a3b9ffed792b3e4cb7c2e235c1da2cb) | MIT | 推理长度异常的统计方法。不取折叠续写 |
 | [neteroster/CodexCont](https://github.com/neteroster/CodexCont/tree/4f3439aabd111b9542e283364ebb18b7bd1f1f3d) | MIT | 折叠续写。不做 |

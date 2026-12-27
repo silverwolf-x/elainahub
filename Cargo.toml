@@ -39,7 +39,6 @@ ft-bodies = ["dep:ft-bodies"]
 ft-cost = ["dep:ft-cost"]
 ft-empty-guard = ["dep:ft-empty-guard"]
 ft-facts = ["dep:ft-facts"]
-ft-fingerprint = ["dep:ft-fingerprint"]
 ft-headers = ["dep:ft-headers"]
 ft-key-budget = ["dep:ft-key-budget"]
 ft-loss-report = ["dep:ft-loss-report"]
@@ -69,7 +68,6 @@ ft-bodies = { path = "plugins/ft-bodies", optional = true }
 ft-cost = { path = "plugins/ft-cost", optional = true }
 ft-empty-guard = { path = "plugins/ft-empty-guard", optional = true }
 ft-facts = { path = "plugins/ft-facts", optional = true }
-ft-fingerprint = { path = "plugins/ft-fingerprint", optional = true }
 ft-headers = { path = "plugins/ft-headers", optional = true }
 ft-key-budget = { path = "plugins/ft-key-budget", optional = true }
 ft-loss-report = { path = "plugins/ft-loss-report", optional = true }

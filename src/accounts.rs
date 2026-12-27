@@ -8,15 +8,17 @@ use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use tokio::sync::Notify;
 
+use crate::balance::{self, Balance};
 use crate::config::{Channel, is_reference};
 use crate::discover::{self, AuthHeader};
+use crate::ledger::Payer;
 use crate::secrets::Secrets;
 use crate::types::{
-    AccountConfig, AccountKind, AccountStatus, AccountView, Decision, HealthRow, LimitView, Protocol, QuotaWindow,
-    Scope, Secret,
+    AccountConfig, AccountKind, AccountStatus, AccountView, Decision, HealthRow, LimitView, Origin, Protocol,
+    QuotaWindow, Scope, Secret,
 };
 use crate::upstream::Upstreams;
-use crate::{now_ms, oauth, rules};
+use crate::{App, now_ms, oauth, rules};
 
 mod cooling;
 mod health;
@@ -35,6 +37,8 @@ const MARGIN_MS: i64 = 60_000;
 /// 连续几次 401 就停用。
 const MAX_REFUSED: u32 = 3;
 const DAY_MS: i64 = 86_400_000;
+const BALANCE_USED_MS: i64 = 600_000;
+const BALANCE_IDLE_MS: i64 = 6 * 3_600_000;
 const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const CHATGPT_ACCOUNT: HeaderName = HeaderName::from_static("chatgpt-account-id");
@@ -233,6 +237,9 @@ struct State {
     bad_quota: u32,
     last_error: String,
     last_used_ms: i64,
+    /// 最近一次查到的余额，和连续查不到的次数。换了凭据就清掉。
+    balance: Option<Balance>,
+    balance_failed: u32,
     /// `requests` 和 `errors` 属于哪一天（UTC）。
     day: i64,
     requests: u64,
@@ -547,6 +554,7 @@ impl Account {
             limited,
             notice,
             windows: s.windows.clone(),
+            balance: s.balance.clone(),
             inflight: self.inflight.load(Relaxed),
             token_expires_at_ms,
             last_error: s.last_error.clone(),
@@ -745,6 +753,59 @@ impl Pool {
         self.0.refreshed(&a, version, true).await.map_err(|e| e.to_string())
     }
 
+    /// 现在就查一次余额。只有用密钥的账号有余额；结果（包括查不到的原因）记在账号上。
+    pub async fn balance(&self, id: u32) -> Result<Balance, String> {
+        let a = self.find(id)?;
+        let key = match &read(&a.live).secret {
+            Some(Secret::ApiKey(key)) => key.clone(),
+            _ => return Err("只有用密钥的账号能查余额".into()),
+        };
+        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
+        let client = self.0.upstreams.for_account(&channel, &a)?;
+        let (base, _) = discover::normalize(&channel.base_url)?;
+        let last = a.state().balance.as_ref().map_or("", |b| b.source);
+        let mut found = balance::read(&client, &base, &key, last).await;
+        let mut state = a.state();
+        if found.error.is_some() {
+            state.balance_failed = state.balance_failed.saturating_add(1);
+            // 这次没读到，下次还是先试上次成功的接口。
+            found.source = last;
+        } else {
+            state.balance_failed = 0;
+        }
+        state.balance = Some(found.clone());
+        Ok(found)
+    }
+
+    /// 连请求都发不出去（代理或地址写错）：同样记在账号上，免得每两秒重试。
+    pub(crate) fn balance_broken(&self, id: u32, why: String) {
+        let Some(a) = self.get(id) else { return };
+        let mut state = a.state();
+        state.balance_failed = state.balance_failed.saturating_add(1);
+        let source = state.balance.as_ref().map_or("", |b| b.source);
+        state.balance = Some(Balance { source, checked_ms: now_ms(), error: Some(why), ..Balance::default() });
+    }
+
+    /// 到时间该查余额的账号。没查过的马上查；用过的最多 10 分钟一次，没用的 6 小时一次；
+    /// 连续查不到就逐次加倍，最长 6 小时。O(账号数)，不在请求路径上。
+    pub(crate) fn balance_due(&self, now_ms: i64) -> Vec<u32> {
+        let accounts = read(&self.0.accounts);
+        let due = accounts.values().filter(|a| {
+            if a.kind != AccountKind::ApiKey || !a.active.load(Relaxed) {
+                return false;
+            }
+            let s = a.state();
+            let Some(last) = &s.balance else { return true };
+            let wait = match s.balance_failed {
+                0 if s.last_used_ms > last.checked_ms => BALANCE_USED_MS,
+                0 => BALANCE_IDLE_MS,
+                n => (BALANCE_USED_MS << (n - 1).min(6)).min(BALANCE_IDLE_MS),
+            };
+            now_ms - last.checked_ms >= wait
+        });
+        due.map(|a| a.id).collect()
+    }
+
     /// 查官方用量接口，更新额度窗口。点击时和刚登录后调用，不定时。
     pub async fn usage(&self, id: u32) -> Result<(), String> {
         let a = self.find(id)?;
@@ -777,7 +838,7 @@ impl Pool {
     }
 
     /// 测试账号，返回给人看的结果。登录账号查用量接口，不耗额度；API 密钥判断不了时才发一个最小请求。
-    pub async fn test(&self, id: u32) -> Result<String, String> {
+    pub(crate) async fn test(&self, app: &Arc<App>, id: u32) -> Result<String, String> {
         let a = self.find(id)?;
         match a.kind {
             AccountKind::ClientLogin => Err("这个账号用客户端自己的登录，网关没有凭据可以测".into()),
@@ -791,8 +852,9 @@ impl Pool {
                 let auth = self.auth(&a).await.map_err(|e| e.to_string())?;
                 let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
                 let client = self.0.upstreams.for_account(&channel, &a)?;
-                let result =
-                    discover::check_key(&client, &channel, |protocol, headers| auth.apply(protocol, headers)).await;
+                let payer = Payer::of(app, Origin::Test, &channel, id);
+                let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
+                let result = discover::check_key(&client, &channel, &payer, &apply).await;
                 match &result {
                     Ok(_) => a.revive(),
                     Err(why) => a.state().last_error = self.0.secrets.mask(why.clone()),

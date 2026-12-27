@@ -5,6 +5,7 @@ use bytes::Bytes;
 use hyper::HeaderMap;
 use serde::{Deserialize, Serialize};
 
+use crate::cost::CostState;
 use crate::plugins::Plugins;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -97,10 +98,17 @@ pub struct RequestView {
     pub duration_ms: u32,
     pub usage: Usage,
     pub error: String,
-    /// 代发它的插件。客户端发来的是空的。
+    /// 谁发的：`client`、`plugin`、`probe`、`hidden`、`test`。
+    pub origin: String,
+    /// 代发它的插件。别人发的是空的。
     pub plugin: String,
     /// 重放的是哪个请求。
     pub replay_of: Option<u64>,
+    /// 用的哪个访问密钥。网关自己发的是空的。
+    pub client: String,
+    /// 官方价折合多少美元，由 `cost` 填。没算出来时为空。
+    pub cost_usd: Option<f64>,
+    pub cost_state: CostState,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
@@ -308,6 +316,8 @@ pub struct AccountView {
     /// 要让用户知道的问题，比如令牌没能保存。空串表示没有。
     pub notice: String,
     pub windows: Vec<QuotaWindow>,
+    /// 用密钥的账号查到的余额。还没查过是空。
+    pub balance: Option<crate::balance::Balance>,
     pub inflight: u32,
     pub token_expires_at_ms: Option<i64>,
     pub last_error: String,
@@ -392,6 +402,8 @@ pub struct Try {
     pub protocol: Protocol,
     pub transport: Transport,
     pub model_sent: String,
+    /// `model_sent` 归到的官方名，计价用它。
+    pub official: Option<Arc<str>>,
     /// 0 表示没有收到响应头。
     pub status: u16,
     pub duration_ms: u32,
@@ -565,19 +577,62 @@ pub struct AttemptState<'a> {
     pub model: &'a str,
 }
 
-/// 插件代发的请求是哪来的。客户端发来的没有它。
-#[derive(Clone, Debug)]
-pub struct Origin {
-    pub plugin: Arc<str>,
-    /// 重放的是哪个请求。
-    pub replay_of: Option<u64>,
+/// 请求是谁发的。除了客户端，都是网关自己发的，不影响选路，也不算进客户端的统计。
+#[derive(Clone, Default, PartialEq, Eq, Hash, Debug)]
+pub enum Origin {
+    #[default]
+    Client,
+    Plugin {
+        plugin: Arc<str>,
+        /// 重放的是哪个请求。
+        replay_of: Option<u64>,
+    },
+    /// 看地址支持哪些接口。
+    Probe,
+    /// 测隐藏提示词。
+    Hidden,
+    /// 用户点了测试。
+    Test,
+}
+
+impl Origin {
+    /// 界面和日志库里的写法。
+    pub fn name(&self) -> &'static str {
+        match self {
+            Origin::Client => "client",
+            Origin::Plugin { .. } => "plugin",
+            Origin::Probe => "probe",
+            Origin::Hidden => "hidden",
+            Origin::Test => "test",
+        }
+    }
+
+    pub fn is_client(&self) -> bool {
+        matches!(self, Origin::Client)
+    }
+
+    /// 代发它的插件和重放的请求。不是插件发的就是空的。
+    pub fn plugin(&self) -> (&str, Option<u64>) {
+        match self {
+            Origin::Plugin { plugin, replay_of } => (plugin, *replay_of),
+            _ => ("", None),
+        }
+    }
+
+    /// 汇总时用：不分重放的是哪个请求。
+    pub fn group(&self) -> Origin {
+        match self {
+            Origin::Plugin { plugin, .. } => Origin::Plugin { plugin: plugin.clone(), replay_of: None },
+            other => other.clone(),
+        }
+    }
 }
 
 /// 一次请求结束后交给写线程的记录。
 #[derive(Clone)]
 pub struct RequestRecord {
     pub req: RequestState,
-    pub origin: Option<Origin>,
+    pub origin: Origin,
     /// 从 `req.headers` 里拿走的客户端凭据，只用来在落盘前遮住上游的回显。
     /// S0 还没有拿走，所以是空的；A1 填。
     pub credentials: HeaderMap,
@@ -607,7 +662,7 @@ impl RequestRecord {
     pub fn new(req: RequestState, time_ms: i64, plugins: Arc<Plugins>) -> RequestRecord {
         RequestRecord {
             req,
-            origin: None,
+            origin: Origin::Client,
             credentials: HeaderMap::new(),
             time_ms,
             outcome: elaina_plugin::outcome::CANCELED,
@@ -632,6 +687,8 @@ pub struct TryView {
     pub channel: String,
     pub account: String,
     pub model_sent: String,
+    /// 归到的官方名。没有归类和旧记录是 `None`。
+    pub official: Option<String>,
     pub status: u16,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
@@ -664,6 +721,8 @@ pub struct RequestFilter {
     pub model: Option<String>,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: Option<u8>,
+    /// 谁发的，写法同 `Origin::name`。
+    pub origin: Option<String>,
 }
 
 /// 一条请求的全部记录。插件写的数据由各自的视图给出。
@@ -675,7 +734,6 @@ pub struct RequestDetail {
     pub req_headers: Vec<(String, String)>,
     /// 网关发给客户端的头。
     pub sent_headers: Vec<(String, String)>,
-    pub client: String,
     pub operation: u8,
     pub agent: u8,
     pub class: u8,
@@ -700,6 +758,19 @@ pub enum UsageBy {
     Client,
 }
 
+impl UsageBy {
+    /// 分组的列和名字，`usage_hourly` 和 `ft_cost_hourly` 都用它，两边才对得上。
+    pub(crate) fn columns(self) -> (&'static str, &'static str) {
+        match self {
+            UsageBy::Hour => ("hour * 3600000", "NULL"),
+            UsageBy::Model => ("model", "NULL"),
+            UsageBy::Client => ("client", "NULL"),
+            UsageBy::Upstream => ("channel_id", "(SELECT name FROM label WHERE kind = 0 AND label.id = channel_id)"),
+            UsageBy::Account => ("account_id", "(SELECT name FROM label WHERE kind = 1 AND label.id = account_id)"),
+        }
+    }
+}
+
 /// 小时汇总表按 `UsageBy` 合并后的一行。明细丢了也算在内。
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct UsageRow {
@@ -718,6 +789,10 @@ pub struct UsageRow {
     pub tokens_per_s: Option<f64>,
     /// 网关自身耗时平均微秒。
     pub gw_us: Option<u32>,
+    /// 官方价折合多少美元，由 `cost` 填。一次都没算出来时为空。
+    pub cost_usd: Option<f64>,
+    /// 没算出价钱的次数。没有花费数据时为空。
+    pub unpriced: Option<u64>,
 }
 
 /// 对比页的一行：渠道、账号、上游模型。按尝试统计，不按请求。

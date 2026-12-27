@@ -87,12 +87,23 @@ impl Manual {
         Ok(Manual(all))
     }
 
+    /// 用户给这个写法单独定过价。
+    pub fn has(&self, channel: u32, model: &str) -> bool {
+        self.find(channel, &key(model)).is_some()
+    }
+
     fn find(&self, channel: u32, model: &str) -> Option<Rates> {
         if self.0.is_empty() {
             return None;
         }
         self.0.get(&format!("{channel}/{model}")).or_else(|| self.0.get(model)).copied()
     }
+}
+
+/// 这个名字有没有价：用户定的，或价表里的。O(1)。
+pub fn priced(manual: &Manual, table: &Table, channel: u32, model: &str) -> bool {
+    let model = key(model);
+    manual.find(channel, &model).is_some() || listed(table, &model).is_some()
 }
 
 /// 查到的价，和给人看的来源说明。

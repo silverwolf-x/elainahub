@@ -1,0 +1,118 @@
+//! 手动测试：往一个渠道发一句真的话，看它答什么、用了多少。会计费，和别的请求一样记下来。
+use std::sync::Arc;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Failure, Outcome};
+use crate::App;
+use crate::config::Channel;
+use crate::discover::{self, Asked};
+use crate::ledger::Payer;
+use crate::types::{AccountKind, Availability, Endpoint, Origin, Protocol};
+
+/// 会思考的模型要先想完才开口，太小就没有文字。
+const MOST: u32 = 256;
+const MAX_TEXT: usize = 4000;
+
+#[derive(Deserialize)]
+pub(super) struct Trial {
+    channel_id: u32,
+    /// 没写就用第一个启用的 API 密钥账号。
+    account_id: Option<u32>,
+    model: String,
+    #[serde(default)]
+    text: String,
+}
+
+/// 从模型名猜该走哪个协议，和它的端点。
+fn endpoint<'a>(channel: &'a Channel, model: &str) -> Option<&'a Endpoint> {
+    let family = if model.contains("claude") {
+        Some(Protocol::Messages)
+    } else if model.contains("gemini") {
+        Some(Protocol::Gemini)
+    } else {
+        None
+    };
+    let all = &channel.discovery.endpoints;
+    let usable = |e: &&Endpoint| e.status != Availability::No && !e.prefix.is_empty();
+    all.iter()
+        .filter(usable)
+        .find(|e| Some(e.protocol) == family)
+        .or_else(|| all.iter().filter(usable).find(|e| e.status == Availability::Yes))
+        .or_else(|| all.iter().find(usable))
+}
+
+/// 用一个账号问一句话。出错表示没有发出去。
+pub(super) async fn ask(
+    app: &Arc<App>,
+    origin: Origin,
+    channel: &Channel,
+    account: u32,
+    model: &str,
+    say: (&str, u32),
+) -> Result<(Protocol, Asked), String> {
+    let account = app.pool.get(account).filter(|a| a.channel == channel.id).ok_or("渠道里没有这个账号")?;
+    if account.kind != AccountKind::ApiKey {
+        return Err("登录账号只服务官方客户端，不能用来测试".into());
+    }
+    let endpoint = endpoint(channel, model).ok_or("渠道没有可用的端点")?;
+    let client = app.upstreams.for_account(channel, &account)?;
+    let auth = app.pool.auth(&account).await.map_err(|e| e.to_string())?;
+    let payer = Payer::of(app, origin, channel, account.id);
+    let apply = |protocol, headers: &mut hyper::HeaderMap| auth.apply(protocol, headers);
+    let to = (endpoint.protocol, endpoint.prefix.trim_end_matches('/'), model);
+    Ok((endpoint.protocol, discover::ask(&payer, &client, to, say, &apply).await))
+}
+
+/// 答的文字，不含思考。
+fn answer(protocol: Protocol, body: &Value) -> String {
+    let list = |value: &Value, at: &str| value.pointer(at).and_then(Value::as_array).cloned().unwrap_or_default();
+    let parts: Vec<Value> = match protocol {
+        Protocol::Chat => {
+            return body.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or_default().into();
+        }
+        Protocol::Responses => list(body, "/output").iter().flat_map(|one| list(one, "/content")).collect(),
+        Protocol::Messages => list(body, "/content"),
+        Protocol::Gemini => list(body, "/candidates/0/content/parts"),
+    };
+    parts.iter().filter(|part| part["thought"] != true).filter_map(|part| part["text"].as_str()).collect()
+}
+
+/// 上游答错了也回 200：状态码和原因都在正文里，请求已经记下。
+pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
+    let config = app.config();
+    let channel = config.channel(trial.channel_id).ok_or_else(|| Failure::missing("渠道"))?;
+    let given = trial.model.trim();
+    if given.is_empty() {
+        return Err(Failure::bad("缺少模型名"));
+    }
+    if trial.text.chars().count() > MAX_TEXT {
+        return Err(Failure::bad(format!("text 最多 {MAX_TEXT} 个字")));
+    }
+    let model = channel.aliases.get(given).filter(|to| !to.is_empty()).map_or(given, String::as_str);
+    let first = || channel.accounts.iter().find(|a| a.enabled && a.kind == AccountKind::ApiKey).map(|a| a.id);
+    let account = trial.account_id.or_else(first);
+    let account = account.ok_or_else(|| Failure::bad("这个渠道没有启用的 API 密钥账号"))?;
+    let text = if trial.text.trim().is_empty() { "hi" } else { trial.text.as_str() };
+    let asked = ask(app, Origin::Test, channel, account, model, (text, MOST)).await;
+    let (protocol, asked) = asked.map_err(Failure::bad)?;
+    let (body, error) = match &asked.sent {
+        Ok(reply) if reply.ok() => match reply.json() {
+            Some(body) => (body, None),
+            None => (Value::Null, Some("上游回的不是 JSON".to_owned())),
+        },
+        Ok(reply) => (Value::Null, Some(reply.describe(""))),
+        Err(failure) => (Value::Null, Some(failure.message.clone())),
+    };
+    Ok(json!({
+        "request_id": asked.id,
+        "status": asked.status,
+        "ttft_ms": asked.ttft_ms,
+        "duration_ms": asked.duration_ms,
+        "model_reported": body["model"].as_str().or_else(|| body["modelVersion"].as_str()),
+        "usage": asked.usage,
+        "text": answer(protocol, &body),
+        "error": error,
+    }))
+}

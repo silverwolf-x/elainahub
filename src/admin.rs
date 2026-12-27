@@ -6,6 +6,7 @@ mod phone;
 mod plugins;
 mod query;
 mod state;
+mod trial;
 mod upstreams;
 
 use std::sync::Arc;
@@ -280,17 +281,31 @@ fn backups(app: &App) -> Outcome {
     Ok(json!({ "items": all }))
 }
 
+#[derive(Deserialize)]
+struct Preview {
+    pattern: String,
+}
+
+/// 渠道列出的名字里，这个正则会匹配哪些。
+fn preview(app: &App, ask: Preview) -> Outcome {
+    let snapshot = app.snapshot();
+    let models = snapshot.routes.index.preview(&ask.pattern).map_err(Failure::bad)?;
+    Ok(json!({ "models": models }))
+}
+
 async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&str>, body: &[u8]) -> Outcome {
     let id = |s: &str| s.parse::<u32>().map_err(|_| Failure::missing("编号"));
     match (method, path) {
         ("GET", ["state"]) => Ok(state::state(app)),
         ("PATCH", ["config"]) => patch_config(app, parse(body)?),
         ("GET", ["config", "backups"]) => backups(app),
+        ("POST", ["names", "preview"]) => preview(app, parse(body)?),
         ("POST", ["config", "backups", n, "restore"]) => {
             app.restore(n.parse().map_err(|_| Failure::missing("备份"))?)?;
             Ok(json!({ "revision": app.config().revision }))
         }
 
+        ("POST", ["try"]) => trial::run(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
         ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
@@ -308,7 +323,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["login", ticket, "callback"]) => accounts::login_callback(app, ticket, parse(body)?).await,
 
         ("DELETE", ["accounts", n]) => accounts::delete(app, id(n)?),
-        ("POST", ["accounts", n, action @ ("reset" | "test" | "refresh" | "usage")]) => {
+        ("POST", ["accounts", n, action @ ("reset" | "test" | "refresh" | "usage" | "balance")]) => {
             accounts::act(app, id(n)?, action).await
         }
 

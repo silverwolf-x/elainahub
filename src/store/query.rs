@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use elaina_plugin::outcome;
 
 use super::writer::{header_key, id_at, state_code};
-use super::{HOUR_MS, Store, add_usage, lock};
+use super::{HOUR_MS, Hour, Store, add_usage, lock};
+use crate::cost::CostState;
 use crate::now_ms;
 use crate::redact::HeaderList;
 use crate::sqlite::{Db, DbError, Stmt, Value};
@@ -15,9 +16,10 @@ use crate::types::{
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
-const LIST: &str = "SELECT r.id, r.protocol, l.name, r.model, r.reported, r.mismatch, r.status, r.attempts, r.stream,
+const LIST: &str = "SELECT r.id, r.protocol, coalesce(l.name, r.host), r.model, r.reported, r.mismatch, r.status, r.attempts, r.stream,
     r.outcome, r.gw_us, r.ttft_ms, r.duration_ms, r.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
-    r.in_cache_write_1h, r.out_tokens, r.out_reasoning, r.plugin, r.replay_of
+    r.in_cache_write_1h, r.out_tokens, r.out_reasoning, r.plugin, r.replay_of,
+    coalesce(r.origin, iif(r.plugin IS NULL, 'client', 'plugin')), r.client
     FROM request r LEFT JOIN label l ON l.kind = 0 AND l.id = r.channel_id";
 
 /// 装不下的数字当作 0，只会来自被别的程序改过的库。
@@ -135,8 +137,12 @@ fn view(row: &Stmt<'_>) -> RequestView {
         duration_ms: small(row, 12),
         error: row.text(13),
         usage: usage(row, 14),
+        origin: row.text(22),
         plugin: row.text(20),
         replay_of: (!row.is_null(21)).then(|| small(row, 21)),
+        client: row.text(23),
+        cost_usd: None,
+        cost_state: CostState::Off,
     }
 }
 
@@ -163,6 +169,7 @@ fn list(db: &Db, f: &RequestFilter) -> Result<Vec<RequestView>, DbError> {
         (outcome, number(f.outcome.map(i64::from))),
         ("r.client = ?", f.client.as_deref().map(Value::Text)),
         ("r.model = ?", f.model.as_deref().map(Value::Text)),
+        ("coalesce(r.origin, iif(r.plugin IS NULL, 'client', 'plugin')) = ?", f.origin.as_deref().map(Value::Text)),
     ];
     let mut sql = format!("{LIST} WHERE 1");
     let mut values = Vec::new();
@@ -184,8 +191,8 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let Some(view) = views.pop() else { return Ok(None) };
     let mut all: HashMap<u8, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
-        "SELECT a.seq, c.name, k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
-         a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol FROM attempt a
+        "SELECT a.seq, coalesce(c.name, (SELECT host FROM request WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
+         a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official FROM attempt a
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
          WHERE a.request_id = ?1 ORDER BY a.seq"
@@ -198,6 +205,7 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
             channel: r.text(1),
             account: r.text(2),
             model_sent: r.text(3),
+            official: (!r.is_null(20)).then(|| r.text(20)),
             status: small(r, 4),
             duration_ms: small(r, 5),
             ttft_ms: maybe(r, 6),
@@ -215,61 +223,83 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
         }
     })?;
     let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();
-    let mut rest = db.prepare(
-        "SELECT client, operation, agent, class, outcome, session, body_bytes, skipped FROM request WHERE id = ?1",
-    )?;
+    let mut rest =
+        db.prepare("SELECT operation, agent, class, outcome, session, body_bytes, skipped FROM request WHERE id = ?1")?;
     rest.bind(1, Value::Int(key))?;
     if !rest.step()? {
         // 两次查询之间被清理掉了。
         return Ok(None);
     }
     let bad = |e| DbError::new(1, format!("跳过的账号读不出来：{e}"));
-    let skipped = if rest.is_null(7) { Vec::new() } else { serde_json::from_str(&rest.text(7)).map_err(bad)? };
+    let skipped = if rest.is_null(6) { Vec::new() } else { serde_json::from_str(&rest.text(6)).map_err(bad)? };
     Ok(Some(RequestDetail {
         view,
         req_headers,
         sent_headers,
-        client: rest.text(0),
-        operation: small(&rest, 1),
-        agent: small(&rest, 2),
-        class: small(&rest, 3),
-        outcome: small(&rest, 4),
-        session: if rest.is_null(5) { String::new() } else { format!("{:016x}", rest.int(5)) },
-        body_bytes: small(&rest, 6),
+        operation: small(&rest, 0),
+        agent: small(&rest, 1),
+        class: small(&rest, 2),
+        outcome: small(&rest, 3),
+        session: if rest.is_null(4) { String::new() } else { format!("{:016x}", rest.int(4)) },
+        body_bytes: small(&rest, 5),
         skipped,
         tries,
     }))
 }
 
-fn usage_rows(db: &Db, by: UsageBy, from_ms: i64, to_ms: i64) -> Result<Vec<UsageRow>, DbError> {
-    let (key, name) = match by {
-        UsageBy::Hour => ("hour * 3600000", "NULL"),
-        UsageBy::Model => ("model", "NULL"),
-        UsageBy::Client => ("client", "NULL"),
-        UsageBy::Upstream => ("channel_id", "(SELECT name FROM label WHERE kind = 0 AND label.id = channel_id)"),
-        UsageBy::Account => ("account_id", "(SELECT name FROM label WHERE kind = 1 AND label.id = account_id)"),
-    };
-    // 插件代发的没有客户端。
-    let mine = if key == "client" { "AND client <> ''" } else { "" };
+fn usage_rows(
+    db: &Db,
+    by: UsageBy,
+    (from_ms, to_ms): (i64, i64),
+    rename: &dyn Fn(String) -> String,
+) -> Result<Vec<UsageRow>, DbError> {
+    let (key, name) = by.columns();
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_no_detail), sum(in_uncached),
          sum(in_cache_read), sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning),
          sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), sum(gw_sum_us), sum(gw_n)
-         FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 {mine} GROUP BY {key} ORDER BY {key}"
+         FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {key} ORDER BY {key}"
     );
     let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
-    let mean = |r: &Stmt<'_>, at: i32| r.int(at).checked_div(r.int(at + 1)).and_then(|v| u32::try_from(v).ok());
-    db.rows(&sql, &hours, |r| UsageRow {
-        key: r.text(0),
-        name: r.text(1),
-        requests: small(r, 2),
-        errors: small(r, 3),
-        no_detail: small(r, 4),
-        usage: usage(r, 5),
-        ttft_ms: mean(r, 11),
-        tokens_per_s: (r.int(13) > 0).then(|| r.int(14) as f64 * 1000.0 / r.int(13) as f64),
-        gw_us: mean(r, 15),
-    })
+    let found = db.rows(&sql, &hours, |r| {
+        let sums = Hour {
+            n: small(r, 2),
+            errors: small(r, 3),
+            no_detail: small(r, 4),
+            usage: usage(r, 5),
+            ttft_sum: small(r, 11),
+            ttft_n: small(r, 12),
+            gen_ms: small(r, 13),
+            gen_tokens: small(r, 14),
+            gw_sum: small(r, 15),
+            gw_n: small(r, 16),
+        };
+        (rename(r.text(0)), r.text(1), sums)
+    })?;
+    let mut at: HashMap<String, usize> = HashMap::with_capacity(found.len());
+    let mut all: Vec<(String, String, Hour)> = Vec::with_capacity(found.len());
+    for (key, name, sums) in found {
+        if let Some(at) = at.get(&key) {
+            all[*at].2.add(&sums);
+        } else {
+            at.insert(key.clone(), all.len());
+            all.push((key, name, sums));
+        }
+    }
+    let mean = |sum: u64, n: u64| sum.checked_div(n).and_then(|v| u32::try_from(v).ok());
+    let row = |(key, name, sums): (String, String, Hour)| UsageRow {
+        key,
+        name,
+        requests: sums.n,
+        errors: sums.errors,
+        no_detail: sums.no_detail,
+        usage: sums.usage,
+        ttft_ms: mean(sums.ttft_sum, sums.ttft_n),
+        tokens_per_s: (sums.gen_ms > 0).then(|| sums.gen_tokens as f64 * 1000.0 / sums.gen_ms as f64),
+        gw_us: mean(sums.gw_sum, sums.gw_n),
+        ..UsageRow::default()
+    };
+    Ok(all.into_iter().map(row).collect())
 }
 
 /// O(窗口内的尝试数)。
@@ -316,9 +346,14 @@ impl Store {
         self.read(|db| detail(db, id))
     }
 
-    /// 小时汇总。O(时间段内的汇总行数)。
-    pub fn usage(&self, by: UsageBy, from_ms: i64, to_ms: i64) -> Result<Vec<UsageRow>, DbError> {
-        self.read(|db| usage_rows(db, by, from_ms, to_ms))
+    /// 小时汇总。`rename` 之后同名的并成一行。O(时间段内的汇总行数)。
+    pub fn usage(
+        &self,
+        by: UsageBy,
+        range: (i64, i64),
+        rename: &dyn Fn(String) -> String,
+    ) -> Result<Vec<UsageRow>, DbError> {
+        self.read(|db| usage_rows(db, by, range, rename))
     }
 
     /// 从 `from_ms` 到现在，各渠道、账号、模型的对比。

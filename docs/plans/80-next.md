@@ -48,7 +48,8 @@
 - 归一只合并写法：厂商前缀、大小写、标点、日期、中转加的后缀。版本不同、价格不同的模型不能合并。
 - 客户端用官方名或原来的名字都能请求。`/v1/models` 只列启用的官方名和没归类但启用的名字。停用的名字请求时回 404。
 - 每次尝试记下官方名（`Try` 和 SDK 的 `TryView` 各加一个字段），计价用它。
-- `/api/state` 加 `names: [{official, vendor, pattern, builtin, changed, enabled, members: [{channel_id, model}]}]` 和 `unnamed: [{model, channel_ids, enabled}]`。`POST /api/names/preview`，正文 `{pattern}`，返回会匹配到的名字，正则写错时说明错在哪。
+- `/api/state` 加 `names: [{official, vendor, pattern, builtin, changed, enabled, members: [{channel_id, model}]}]` 和 `unnamed: [{model, channel_ids, enabled}]`。`POST /api/names/preview`，正文 `{pattern}`，返回 `{models: ["渠道里的原名"]}`，去重；正则写错时回 400，说明错在哪。
+- 现状：`ft-cost` 的 `models()` 给的是正在用的价表，内嵌的或下载的；换了价表就重新归类。退役旧名（如 `deepseek-v4-flash`）写在 `prices.mjs` 的 `ALIASES`，每天同步都并进主名字。
 
 ### D 更新
 
@@ -89,8 +90,8 @@
 - 至少支持：new-api 和 one-api 系、sub2api、DeepSeek、Moonshot、OpenRouter、SiliconFlow。官方 OpenAI 和 Anthropic 的 API key 查不到余额，就直说。
 - 添加后立即查，之后按用量定时查，也能手动刷新。记住上次成功的接口，不每次把所有地址试一遍。
 - 失败要写明原因：不支持、密钥没权限、网络不通、格式变了。查不到绝不显示成 0。
-- 现状（第一步）：`src/balance.rs` 登记表已接到渠道检测，查不到写明原因。定时查询、手动刷新接口、账号视图字段、记住上次的接口、`bill-check` 改用同一份读数还没做。new-api 按默认 500000 额度合 1 美元换算。
-- 账号视图加 `balance: {left, used, total, currency, unlimited, source, checked_ms, error}`。`POST /api/accounts/{id}/balance` 立即查。`bill-check` 改用同一份读数。
+- 现状：登记表、账号视图的 `balance`、`POST /api/accounts/{id}/balance`、定时查询和记住上次的接口已做。用过的账号最多 10 分钟一次，没用的 6 小时一次，连续查不到加倍到 6 小时，同时最多 4 个。new-api 按站点 `/api/status` 的 `quota_per_unit` 换算，读到一次记到退出。读数只在内存里，重启后重新查。还没做：`bill-check` 改用同一份读数（它走插件代发，要主程序给插件新接口）；DeepSeek、Moonshot、OpenRouter、SiliconFlow 的路径和字段还没对照官网复核。
+- 账号视图加 `balance: {left, used, total, currency, low, unlimited, source, checked_ms, error}`。`POST /api/accounts/{id}/balance` 立即查。`bill-check` 改用同一份读数。
 
 ### J 真实的请求头和响应头
 
@@ -122,7 +123,9 @@
 
 - `GET /api/requests` 每行，和 `/api/live` 推的 `request`：加 `client`、`cost_usd`、`cost_state`（`ok`、`partial` 用量不全、`unpriced` 没有价格、`unknown` 上游没报用量、`off`）。列表能按 `origin` 筛。
 - `GET /api/requests/{id}` 加 `bill: [{seq, state, usd, source, note, lines: [{kind, tokens, per_million, usd}]}]`，每次尝试一项。`kind` 是 `input`、`cache_read`、`cache_write`、`cache_write_1h`、`output`。`note` 写明用了长上下文价或低谷价。各行加起来等于 `usd`。
-- `GET /api/usage` 每行加 `cost_usd` 和 `unpriced`（没算出价钱的次数）。另收 `from_ms`，给“今天”用，时区以浏览器为准。
+- `GET /api/usage` 每行加 `cost_usd` 和 `unpriced`（没算出价钱的次数）。另收 `from_ms`，给“今天”用，时区以浏览器为准。汇总按整点存，差半小时的时区，“今天”会多算进零点前的半小时。
+- 状态的细则：失败又没报用量的尝试不计费，算 0 美元、`ok`。换过渠道的请求，花费记在每次尝试的渠道上，请求数只记在最后一个渠道上，所以可能有请求数是 0、花费不是 0 的行。按模型汇总时用量和花费都归到现在的官方名，没归类的用发出的名字。按客户端汇总时，网关自己发的合成 `key` 为空的一行。插件没开的那段时间，请求的状态也是 `off`。
+- 托盘面板用 `cost::since`（从某时起的合计）和 `cost::of`（按请求编号查）。
 
 ### F 界面
 

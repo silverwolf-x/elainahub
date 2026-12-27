@@ -167,7 +167,7 @@ fn set(table: &mut dyn TableLike, level: Level, path: &[&str], value: &Json) -> 
             _ => put(table, key, value),
         };
     }
-    let below = if level == Level::Root && *key == "feature" { Level::Feature } else { Level::Other };
+    let below = if level == Level::Root && matches!(*key, "feature" | "name") { Level::Feature } else { Level::Other };
     if !table.contains_key(key) {
         if value.is_null() {
             return Ok(());

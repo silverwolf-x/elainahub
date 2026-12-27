@@ -98,6 +98,36 @@ pub(crate) async fn watch_health(app: Arc<App>) {
     }
 }
 
+/// 一次最多同时查几个账号的余额。
+const BALANCES: usize = 4;
+
+/// 按 `Pool::balance_due` 查余额。新加的账号几秒内查到。
+pub(crate) async fn watch_balances(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(WATCH).await;
+        for batch in app.pool.balance_due(crate::now_ms()).chunks(BALANCES) {
+            let mut reads = tokio::task::JoinSet::new();
+            for &id in batch {
+                let app = app.clone();
+                reads.spawn(async move { app.pool.balance(id).await.map_err(|why| (id, why)) });
+            }
+            while let Some(done) = reads.join_next().await {
+                // 查不到的原因记在账号上；这里只会是账号刚被删，或代理、地址写错。
+                match done {
+                    Ok(Ok(_)) => {}
+                    Ok(Err((id, why))) => app.pool.balance_broken(id, why),
+                    Err(e) => app.notices.raise(
+                        "error",
+                        "balance",
+                        format!("查余额的任务出错：{e}"),
+                        format!("Reading balances failed: {e}"),
+                    ),
+                }
+            }
+        }
+    }
+}
+
 /// 有地址却没有端点的渠道（手写的，或 `discovery.json` 被删）在后台探测。同一地址和密钥只试一次。
 pub(crate) async fn find_endpoints(app: Arc<App>) {
     let mut tried: BTreeMap<u32, u64> = BTreeMap::new();
@@ -114,13 +144,13 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             if !channel.discovery.endpoints.is_empty() {
                 continue;
             }
-            let Some((_, key)) = admin::usable_key(&app, channel, None) else { continue };
+            let Some((account, key)) = admin::usable_key(&app, channel, None) else { continue };
             let mark = app.secrets.fingerprint(format!("{}\n{key}", channel.base_url).as_bytes());
             if tried.insert(channel.id, mark) == Some(mark) {
                 continue;
             }
             let code = format!("discover.{}", channel.id);
-            let done = match admin::discover_channel(&app, channel, &key).await {
+            let done = match admin::discover_channel(&app, channel, (account, &key)).await {
                 Ok(found) => app.update(None, |draft| {
                     if let Some(at) = draft.now.channel(channel.id).filter(|c| c.base_url == channel.base_url) {
                         draft.cache.insert(channel.id, config::Found { hidden: at.hidden.clone(), ..found });

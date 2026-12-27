@@ -37,7 +37,7 @@
 //! on_error = "skip"           # 或 "fail"：出错时让请求失败（R01），只给跳过会串号的插件用
 //! needs = ["body"]            # body：要请求正文。其余是别的插件的 id，没开时界面提示
 //! tick = true                 # 启用后马上调用一次 task(TICK)，之后每分钟一次
-//! plugin_requests = true      # record 也看插件代发的推理请求，它们的 client 是空的。省略就只看客户端发来的
+//! plugin_requests = true      # record 也看插件代发的和网关自己发的（探测、检测、测试）推理请求，它们的 client 是空的。省略就只看客户端发来的
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
 //! [[setting]]
@@ -432,9 +432,17 @@ pub struct RecordView<'a> {
     pub error_body: Str<'a>,
     /// 每次尝试发往上游的协议，一次一个字节，次序同 `tries`。旧的主程序没有它，用 [`RecordView::try_protocol`] 读。
     pub try_protocols: Str<'a>,
+    /// 每次尝试的模型归到的官方名，次序同 `tries`，没有归类的是 [`Str::NONE`]。用 [`RecordView::try_official`] 读。
+    pub try_officials: List<'a, Str<'a>>,
 }
 
-impl RecordView<'_> {
+impl<'a> RecordView<'a> {
+    /// 第 `at` 次尝试（从 0 数）的模型归到的官方名。没有归类，或主程序太旧时是 `None`。
+    pub fn try_official(&self, at: usize) -> Option<&'a str> {
+        let told = self.size as usize >= offset_of!(RecordView<'_>, try_officials) + size_of::<List<'_, Str<'_>>>();
+        told.then(|| self.try_officials.items().get(at)?.text())?
+    }
+
     /// 第 `at` 次尝试（从 0 数）发往上游的协议。和 `request.protocol` 不同就是经过了转换。
     /// 主程序太旧、没有告诉时是 `None`。
     pub fn try_protocol(&self, at: usize) -> Option<u8> {
@@ -532,6 +540,8 @@ pub mod op {
     pub const QUERY_ROW: u32 = 17;
     /// request：和 [`RESPOND`] 一起用，n 是让客户端过多少秒再来，写进 `retry-after` 头。旧的主程序不认识，会忽略。
     pub const RETRY_AFTER: u32 = 18;
+    /// task：[`Plugin::models`](super::Plugin::models) 的结果变了，请主程序重新取一次。
+    pub const MODELS: u32 = 19;
 }
 
 #[repr(C)]
@@ -624,6 +634,8 @@ pub struct VTable {
     pub convert_open: Option<extern "C" fn(This, *const ConvertView<'_>, *const Out) -> *mut c_void>,
     pub convert_event: Option<extern "C" fn(This, *mut c_void, u8, Str<'_>, Str<'_>, *const Out) -> u8>,
     pub convert_close: Option<extern "C" fn(This, *mut c_void) -> u8>,
+    /// 用 [`op::RESULT`] 送回官方型号的列表，见 [`Plugin::models`]。旧插件没有它。
+    pub models: Option<extern "C" fn(This, *const Out) -> u8>,
 }
 
 pub type EntryFn = extern "C" fn() -> *const VTable;
@@ -667,6 +679,11 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     }
     fn task(&self, _view: &TaskView<'_>, _out: &Out) -> Result<(), String> {
         Ok(())
+    }
+    /// 官方型号，JSON 数组：`[{name, vendor, same: [..]}]`。`same` 是同一个模型的别的官方写法，价格也相同。
+    /// 主程序用它把中转起的名字归到官方名。建配置快照时取一次；之后变了就在 task 里送一次 [`op::MODELS`]。
+    fn models(&self) -> Result<String, String> {
+        Ok(String::new())
     }
     fn convert_open(&self, _view: &ConvertView<'_>, _out: &Out) -> Result<Self::Convert, String> {
         Err("不支持转换".into())

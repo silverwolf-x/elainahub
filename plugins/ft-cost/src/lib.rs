@@ -8,15 +8,13 @@ mod prices;
 mod table;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use elaina_plugin::{
     Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, clock, hook, op, operation, plugin, task,
 };
 use serde_json::{Value as Json, json};
 
-use prices::{Manual, Price, Terms, find};
+use prices::{Manual, Price, Terms, find, priced};
 use table::{Rates, Table, Tier};
 
 /// 联不上网时用的那份。
@@ -95,13 +93,7 @@ impl Hour {
 struct Cost {
     host: Host,
     manual: Live<Manual>,
-    /// 确认已在 `ft_cost_price` 里的编号。
-    stored: Mutex<HashSet<i64>>,
     table: Live<Table>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn settings(text: &str) -> Result<Manual, String> {
@@ -148,32 +140,27 @@ fn add(view: &RecordView<'_>, bill: &Bill, model: &str, new: Hour, out: &Out) {
 }
 
 impl Cost {
-    /// 换上下载的价表。升级程序后，内嵌的可能比上次下载的新，那就不换。
-    fn renew(&self, data: Str<'_>) -> Result<(), String> {
+    /// 换上下载的价表，返回换了没有。升级程序后，内嵌的可能比上次下载的新，那就不换。
+    fn renew(&self, data: Str<'_>) -> Result<bool, String> {
         let table = Table::parse(Cow::Owned(data.text().ok_or("价表不是文字")?.to_owned()))?;
         let now = self.table.get();
         // 少了一大半，多半是来源坏了。
         if table.models.len() * 2 < now.models.len() {
             return Err(format!("价表里只有 {} 个模型，现在用的有 {} 个", table.models.len(), now.models.len()));
         }
-        if table.updated >= now.updated {
+        let newer = table.updated >= now.updated;
+        if newer {
             self.table.set(table);
         }
-        Ok(())
+        Ok(newer)
     }
 
-    /// 记下用到的单价，返回编号。平时只查一次内存；每种单价头两次要查一次库。
+    /// 记下用到的单价，返回编号。每次都按主键查：库坏了会换成空的，记在内存里就再也不写了。
     fn price_id(&self, model: &str, price: &Price, time_ms: i64, out: &Out) -> Result<i64, String> {
         let id = fingerprint(model, price);
-        if lock(&self.stored).contains(&id) {
-            return Ok(id);
-        }
         let mut found = false;
         self.host.select("SELECT id FROM ft_cost_price WHERE id = ?1", &[id.into()], |_| found = true)?;
-        if found {
-            // 查得到才记住：刚写的那行可能随事务回滚。
-            lock(&self.stored).insert(id);
-        } else {
+        if !found {
             let dollars = |v: u64| v as f64 / 1e6;
             let r = &price.rates;
             let rates = json!({
@@ -206,7 +193,7 @@ impl Cost {
     }
 
     /// 失败的尝试没报用量就当作没计费。成功却没报用量的，金额未知。
-    fn attempt(&self, view: &RecordView<'_>, t: &TryView<'_>, out: &Out) -> Result<Option<Bill>, String> {
+    fn attempt(&self, view: &RecordView<'_>, t: &TryView<'_>, model: &str, out: &Out) -> Result<Option<Bill>, String> {
         if t.tokens.state == MISSING && !(200..300).contains(&t.status) {
             return Ok(None);
         }
@@ -219,7 +206,7 @@ impl Cost {
         let context = n.input.saturating_add(n.cache_read).saturating_add(n.cache_write);
         let terms = Terms { tier, context, time_ms: view.time_ms };
         let blank = Bill { channel: t.channel, account: t.account, cost: None, price: None, state: State::Unknown };
-        let bill = self.bill(t.model_sent.text().unwrap_or_default(), n, terms, blank, out)?;
+        let bill = self.bill(model, n, terms, blank, out)?;
         out.row(
             "",
             &[
@@ -241,7 +228,7 @@ impl Plugin for Cost {
 
     fn create(host: Host, text: &str) -> Result<Self, String> {
         let table = Table::parse(Cow::Borrowed(EMBEDDED))?;
-        Ok(Cost { host, manual: Live::new(settings(text)?), stored: Mutex::default(), table: Live::new(table) })
+        Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table) })
     }
 
     fn configure(&self, text: &str) -> Result<(), String> {
@@ -253,7 +240,12 @@ impl Plugin for Cost {
     fn task(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
         let answer = match (view.kind, view.name.text()) {
             (task::FEED, Some("prices")) => match self.renew(view.data) {
-                Ok(()) => return Ok(()),
+                Ok(renewed) => {
+                    if renewed {
+                        out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+                    }
+                    return Ok(());
+                }
                 Err(why) => Json::from(why),
             },
             (task::ACTION, Some("prices")) => {
@@ -265,6 +257,13 @@ impl Plugin for Cost {
         };
         out.put(op::RESULT, 0, answer.to_string().as_str().into(), Str::NONE);
         Ok(())
+    }
+
+    /// 正在用的那份价表里的官方名，内嵌的或下载的。时间 O(型号数)。
+    fn models(&self) -> Result<String, String> {
+        let table = self.table.get();
+        let all = table.models.iter().map(|m| json!({ "name": m.name, "vendor": m.vendor, "same": m.same }));
+        Ok(all.collect::<Json>().to_string())
     }
 
     /// 时间 O(尝试数 × 档数)。
@@ -285,9 +284,13 @@ impl Plugin for Cost {
             return Ok(());
         }
         let mut hours: Vec<(Bill, &str, Hour)> = Vec::new();
-        for t in view.tries.items() {
-            let Some(bill) = self.attempt(view, t, out)? else { continue };
-            let model = t.model_sent.text().unwrap_or_default();
+        for (at, t) in view.tries.items().iter().enumerate() {
+            // 按官方名计价。用户给中转的写法单独定过价就照他的；官方名没有价（用户自己起的名字）就看原来的写法。
+            let sent = t.model_sent.text().unwrap_or_default();
+            let manual = self.manual.get();
+            let official = view.try_official(at).filter(|_| !manual.has(t.channel, sent));
+            let model = official.filter(|name| priced(&manual, &self.table.get(), t.channel, name)).unwrap_or(sent);
+            let Some(bill) = self.attempt(view, t, model, out)? else { continue };
             let same = |b: &Bill, m: &str| (b.channel, b.account, m) == (bill.channel, bill.account, model);
             if let Some(at) = hours.iter().position(|(b, m, _)| same(b, m)) {
                 hours[at].2.add(&bill, 1, false);

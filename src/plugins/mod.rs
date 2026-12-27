@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::config::FeatureConfig;
+use crate::names::Model;
 use crate::parse::Parsed;
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
@@ -457,6 +458,11 @@ impl Plugins {
         found.cloned().ok_or_else(|| format!("插件 {id} 没有在运行"))
     }
 
+    /// 算花费的插件在不在运行。
+    pub(crate) fn prices_running(&self) -> bool {
+        self.running(PRICES).is_ok()
+    }
+
     /// 查一个视图。`subject` 是请求、账号或渠道的编号，`since_ms` 是时间窗的起点。
     /// 返回 `{label, columns, rows, more}`；要的插件没开时返回 `{needs: [编号]}`。
     pub fn view(&self, id: &str, at: usize, subject: i64, since_ms: i64, db: &Db) -> Result<Value, String> {
@@ -759,14 +765,16 @@ impl Plugins {
         }
         let losses = view::losses(record);
         let protocols: Vec<u8> = record.tries.iter().map(|t| t.protocol as u8).collect();
+        let officials: Vec<Str<'_>> =
+            record.tries.iter().map(|t| t.official.as_deref().map_or(Str::NONE, Str::from)).collect();
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
-        // 插件代发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
-        let everyone = record.origin.is_none();
+        // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
+        let everyone = record.origin.is_client();
         for plugin in self.record.iter().filter(|p| !p.stopped() && (everyone || p.manifest.plugin_requests)) {
             let Some(hook) = plugin.vtable.record else { continue };
-            let view = view::record(record, &request, (tries, &protocols), plugin.manifest.needs_body());
+            let view = view::record(record, &request, (tries, &protocols, &officials), plugin.manifest.needs_body());
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
@@ -779,6 +787,27 @@ impl Plugins {
             }
         }
         errors
+    }
+
+    /// 启用的插件给出的官方型号。没有就是空的，模型名不归类。时间 O(型号数)。
+    pub(crate) fn models(&self) -> Vec<Model> {
+        let mut all = Vec::new();
+        for plugin in self.all.iter().filter(|p| !p.stopped()) {
+            let Some(models) = plugin.vtable.models else { continue };
+            let mut sink = Sink::new(allow::MODELS);
+            // 出错的原因 `call` 已经记在插件上。
+            if plugin.call(&mut sink, false, false, |this, out| models(this, out)).is_err() {
+                continue;
+            }
+            for op in sink.ops {
+                let Op::Result(list) = op else { continue };
+                match serde_json::from_value::<Vec<Model>>(list) {
+                    Ok(list) => all.extend(list),
+                    Err(e) => plugin.complain(&format!("型号列表读不懂：{e}")),
+                }
+            }
+        }
+        all
     }
 
     /// 有启用的插件要参与选账号。

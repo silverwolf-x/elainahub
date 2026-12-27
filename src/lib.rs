@@ -3,8 +3,10 @@ pub mod admin;
 pub mod balance;
 mod client_login;
 pub mod config;
+pub mod cost;
 pub mod discover;
 pub mod import;
+mod ledger;
 mod mask;
 mod names;
 pub mod notice;
@@ -229,12 +231,20 @@ impl App {
         plugins.check(&next.config.features).map_err(EditError::Invalid)?;
         file.keep_secrets(&next)?;
         self.pool.sync(&next.config.channels);
-        let routes = Routes::build(&next.config, &self.pool).map_err(EditError::Invalid);
+        let models = plugins.models();
+        let build = |config: &Config, models: &[names::Model]| {
+            let index = names::Names::new(models, &config.names)?;
+            Routes::build(config, &self.pool, index)
+        };
+        let routes = build(&next.config, &models).map_err(EditError::Invalid);
         let routes = routes.and_then(|routes| file.commit(&next).map(|()| routes)).inspect_err(|_| {
             self.pool.sync(&file.now.channels);
         })?;
         self.upstreams.set_fallback(&file.now.proxy);
         let plugins = plugins.rebuild(&file.now.features);
+        // 开关了给出官方名的插件，归类就变了。
+        let fresh = plugins.models();
+        let routes = if fresh == models { routes } else { build(&file.now, &fresh).map_err(EditError::Invalid)? };
         let snapshot = Snapshot::new(file.now.clone(), routes, plugins, &self.secrets);
         let mut current = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
         // 写线程一收到就建表并叫醒定时任务，那时看到的必须已经是新的快照。
@@ -243,6 +253,20 @@ impl App {
         drop(current);
         self.changed.notify_one();
         Ok(())
+    }
+
+    /// 官方型号变了：配置不动，重新归类。时间同建一次选路表。
+    pub(crate) fn rename(&self) -> Result<(), String> {
+        block_in_place(|| {
+            // 拿着它，就不会和改配置的人互相覆盖。
+            let _file = self.file();
+            let now = self.snapshot();
+            let index = names::Names::new(&now.plugins.models(), &now.config.names)?;
+            let routes = Routes::build(&now.config, &self.pool, index)?;
+            let next = Snapshot::new(now.config.clone(), routes, now.plugins.clone(), &self.secrets);
+            *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+            Ok(())
+        })
     }
 
     /// 存下一个绑不上的地址，下次启动就要换端口，客户端全都连不上。
@@ -400,7 +424,9 @@ impl Gateway {
         });
         let plugins = Plugins::load(&data_dir, &config.features);
         plugins.attach(secrets.clone());
-        let routes = match Routes::build(&config, &pool) {
+        let models = plugins.models();
+        let index = names::Names::new(&models, &config.names);
+        let routes = match index.and_then(|index| Routes::build(&config, &pool, index)) {
             Ok(routes) => routes,
             Err(e) => {
                 notices.raise(
@@ -410,7 +436,7 @@ impl Gateway {
                     format!("The configured channels cannot be used, so none is active: {e}"),
                 );
                 config = Arc::new(Config { channels: Vec::new(), models: Vec::new(), ..(*config).clone() });
-                Routes::build(&config, &pool)?
+                Routes::build(&config, &pool, names::Names::default())?
             }
         };
         let snapshot = Snapshot::new(config, routes, plugins, &secrets);
@@ -438,6 +464,7 @@ impl Gateway {
         runtime.spawn(tasks::watch_config(app.clone()));
         runtime.spawn(tasks::watch_health(app.clone()));
         runtime.spawn(tasks::find_endpoints(app.clone()));
+        runtime.spawn(tasks::watch_balances(app.clone()));
         runtime.spawn(update::watch(app.clone()));
         runtime.spawn(admin::live::pump(app.clone()));
         {

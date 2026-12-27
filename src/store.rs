@@ -24,7 +24,7 @@ use crate::plugins::Plugins;
 use crate::redact::{HeaderRules, keep_credentials};
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
-use crate::types::{Counters, Finding, HealthRow, RequestRecord, RequestView, Stats, StorageConfig, Usage};
+use crate::types::{Counters, Finding, HealthRow, Origin, RequestRecord, RequestView, Stats, StorageConfig, Usage};
 
 const FILE: &str = "telemetry.db";
 const QUEUE: usize = 4096;
@@ -53,8 +53,8 @@ struct HourKey {
     /// 发给上游的模型名。没有选出渠道时是客户端要的。
     model: String,
     client: Arc<str>,
-    /// 插件代发的，这时 `client` 是空的。表里不分是哪个插件。
-    plugin: Option<Arc<str>>,
+    /// 不是客户端发的，`client` 就是空的。表里不分是谁。
+    origin: Origin,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -220,13 +220,13 @@ impl Queue {
             account: last.map_or(0, |t| t.account_id),
             model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
             client: r.req.client.clone(),
-            plugin: r.origin.as_ref().map(|o| o.plugin.clone()),
+            origin: r.origin.group(),
         };
         let bad = failed(r.status, r.outcome);
         let one = Hour { n: 1, errors: u64::from(bad), no_detail: 1, usage, ..Hour::default() };
         self.lost.entry(key).or_default().add(&one);
         self.lost_plugins = Some(r.plugins.clone());
-        if r.origin.is_none() {
+        if r.origin.is_client() {
             lock(&shared.totals).count(r.time_ms, bad, &usage, r.gw_us);
         }
     }
