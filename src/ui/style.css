@@ -259,3 +259,11 @@ input,select,textarea{font-size:16px}
 .charts{grid-template-columns:minmax(0,1fr)}
 }
 @media (prefers-reduced-motion:reduce){*,::before,::after,::backdrop{animation:none!important;transition:none!important}button:active:not(:disabled){transform:none}}
+/* 概览页 */
+.overview .cards{grid-template-columns:2fr 1fr 1fr 1fr}
+.overview .card:first-child b{font-size:var(--f5)}
+.overview .axis{display:flex;justify-content:space-between}
+.overview svg.chart~details{display:none}
+.shares td:first-child{width:100%;max-width:0;min-width:120px}
+.shares td.r,.shares th.r{white-space:nowrap}
+@media (max-width:640px){.overview .cards{grid-template-columns:repeat(3,minmax(0,1fr))}.overview .card:first-child{grid-column:1/-1}}
