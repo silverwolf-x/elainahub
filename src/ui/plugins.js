@@ -93,7 +93,7 @@ const PLUMBING = ['agent-claude-code', 'agent-codex', 'ft-turnstate', 'ft-facts'
 function pluginRow(plugin) {
   const name = said(plugin.manifest.name) || plugin.id;
   return h('div.row', { key: plugin.id },
-    h('div.grow.tight', h('a.wrap', { href: to('plugins', 'p', plugin.id) }, name), h('span.sub.wrap', said(plugin.manifest.about)),
+    h('div.grow.tight.plug', h('a.wrap', { href: to('plugins', 'p', plugin.id) }, name), h('span.sub.wrap', said(plugin.manifest.about)),
       plugin.stopped && plugin.enabled && h('span.err.wrap', plugin.stopped), plugin.warning && h('span.sub.wrap', plugin.warning)),
     toggle(plugin.enabled, t('启用 {0}', name), 'plugin' + plugin.id, on => switchPlugin(plugin, on)),
     trouble('plugin' + plugin.id));
