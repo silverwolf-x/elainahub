@@ -626,9 +626,8 @@ fn start_gateway(exe: &Path, dir: &Path, mock: &str, plugins: bool) -> Result<Lo
     let (addr, token) = (addr.to_owned(), token.to_owned());
     let mut control = Conn::connect(&addr).map_err(|e| e.to_string())?;
     let base = format!("http://{mock}");
-    let endpoint = |protocol: &str| {
-        format!(r#"{{"protocol":"{protocol}","status":"yes","prefix":"{base}/v1","reason":""}}"#)
-    };
+    let endpoint =
+        |protocol: &str| format!(r#"{{"protocol":"{protocol}","status":"yes","prefix":"{base}/v1","reason":""}}"#);
     let endpoints = ["chat", "responses", "messages"].map(endpoint).join(",");
     let models = MODELS.map(|m| format!("\"{m}\"")).join(",");
     let channel = format!(
@@ -762,9 +761,8 @@ fn compare(exe: &Path, dir: &Path, dlls: &Path) -> Result<(), String> {
     let mock = start_mock(0).map_err(io_err)?;
     let local = start_gateway(exe, dir, &mock, true)?;
     let mut control = Conn::connect(&local.addr).map_err(io_err)?;
-    let mut ask = |method: &str, path: &str, body: &str| {
-        admin(&mut control, &local.addr, &local.token, method, path, body)
-    };
+    let mut ask =
+        |method: &str, path: &str, body: &str| admin(&mut control, &local.addr, &local.token, method, path, body);
     // 两个账号，选账号的插件才有得选。预算只为让插件真的去数。
     let state = ask("GET", "/api/state", "")?;
     let upstream = state.get("channels").arr().and_then(|c| c.first()).and_then(|c| c.get("id").num());
@@ -897,7 +895,9 @@ fn compare(exe: &Path, dir: &Path, dlls: &Path) -> Result<(), String> {
     let number = |plugin: &Value, key: &str| plugin.get(key).num().unwrap_or(f64::NAN);
     let mut each: Vec<(f64, f64, &str)> = plugins
         .iter()
-        .map(|p| (number(p, "calls") / split.block as f64, number(p, "mean_ns") / 1e3, p.get("id").str().unwrap_or("?")))
+        .map(|p| {
+            (number(p, "calls") / split.block as f64, number(p, "mean_ns") / 1e3, p.get("id").str().unwrap_or("?"))
+        })
         .map(|(calls, took, id)| (calls * took, calls, id))
         .filter(|(took, ..)| *took >= 0.1)
         .collect();
