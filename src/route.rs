@@ -220,7 +220,8 @@ impl Route {
 
     /// 首选账号有没有意义：最高层里不止一个账号，而且有渠道开着粘性。
     pub fn sticky(&self) -> bool {
-        let Some(top) = self.tiers.first() else { return false };
+        // 优先级更高的渠道没有这个模型时，前面几层是空的。
+        let Some(top) = self.tiers.iter().find(|tier| !tier.is_empty()) else { return false };
         top.iter().map(|lane| lane.seats.len()).sum::<usize>() > 1 && top.iter().any(|lane| lane.channel.sticky)
     }
 
