@@ -564,6 +564,7 @@ impl Account {
         AccountView {
             id: self.id,
             label: config.label.clone(),
+            note: config.note.clone(),
             kind: self.kind,
             key_tail,
             email,
@@ -674,6 +675,20 @@ pub enum Place {
 }
 
 pub struct Pool(Arc<Core>);
+
+/// Unix 毫秒写成 RFC 3339（公历换算照 Howard Hinnant 的算法）。
+fn utc(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    let z = secs / 86_400 + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (h, m, s) = (secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
+}
 
 impl Pool {
     pub fn new(secrets: Arc<Secrets>, upstreams: Arc<Upstreams>) -> Pool {
@@ -944,6 +959,28 @@ impl Pool {
         let code = oauth::consume_reset_credit(&client, headers).await?;
         let after = self.usage(id).await.err().map(|why| format!("；刷新额度失败：{why}")).unwrap_or_default();
         Ok(format!("上游回复：{code}{after}"))
+    }
+
+    /// 登录账号的 CLIProxyAPI 格式，现有导入直接认。结果带令牌，只能交给点了导出的用户。
+    pub(crate) fn export(&self, ids: &[u32]) -> Result<String, String> {
+        let mut files = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let a = self.find(id)?;
+            let kind = match a.kind {
+                AccountKind::Codex => "codex",
+                AccountKind::Claude => "claude",
+                _ => return Err("只能导出登录账号".into()),
+            };
+            let Some(Secret::OAuth(t)) = read(&a.live).secret.clone() else { return Err("读不出这个账号的令牌".into()) };
+            if t.refresh.is_empty() {
+                return Err("长期令牌没有刷新令牌，导出后导不回来".into());
+            }
+            files.push(serde_json::json!({
+                "type": kind, "access_token": t.access, "refresh_token": t.refresh,
+                "account_id": t.subject, "email": t.email, "expired": utc(t.expires_at_ms),
+            }));
+        }
+        serde_json::to_string_pretty(&files).map_err(|e| format!("生成导出内容失败：{e}"))
     }
 
     /// 测试账号，返回给人看的结果。登录账号查用量接口，不耗额度；API 密钥判断不了时才发一个最小请求。

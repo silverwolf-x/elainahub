@@ -70,6 +70,7 @@ function accountRow(channel, account, guard) {
     (account.limited || []).map(limit => h('span.sub.wrap', { key: limit.what }, t('{0} 暂时不用，{1}恢复', limit.what, until(limit.until_ms)))),
     health(account.recent),
     quota(account.windows),
+    account.note && h('span.sub.wrap', account.note),
     account.plan_expires_ms && h('span.sub', t('订阅到 {0}', moment(account.plan_expires_ms))),
     account.reset_credits && h('span.sub', t('重置券 {0} 张', account.reset_credits.available)),
     account.usage_error && h('span.err.sub.wrap', t('额度查询失败：{0}', account.usage_error)),
@@ -153,10 +154,18 @@ function accountDialog(channelId, id) {
                 await refresh();
                 toast(message);
               });
-            } }, t('用重置券')), h('button', { onclick: () => loginDialog(channelId, account.kind) }, t('重新登录'))],
+            } }, t('用重置券')),
+            account.kind !== 'api_key' && action(t('导出'), key, async () => {
+              const { content } = await api('POST', 'accounts/export', { ids: [id] });
+              const link = h('a', { href: URL.createObjectURL(new Blob([content], { type: 'application/json' })), download: 'account-' + id + '.json' });
+              link.click();
+              URL.revokeObjectURL(link.href);
+              toast(t('文件里是登录令牌，别发给别人；导出后两边共用一个刷新令牌。'));
+            }, { title: t('换电脑时用') }), h('button', { onclick: () => loginDialog(channelId, account.kind) }, t('重新登录'))],
           pluginActions('account', { account: id, channel: channelId })),
         form('edit' + id, [
           { path: path('label'), type: 'text', label: t('名称'), value: account.label },
+          { path: path('note'), type: 'text', label: t('备注'), value: account.note },
           account.kind === 'api_key' && { path: path('secret'), type: 'secret', label: t('换一把密钥'), was: account.key_tail, placeholder: account.key_tail ? t('现在的以 {0} 结尾', account.key_tail) : '' },
           { path: path('priority'), type: 'int', label: t('优先级'), value: account.priority, min: 0, max: 65535, hint: t('选「用完一个再换」时，小的先用。') },
           { path: path('weight'), type: 'int', label: t('权重'), value: account.weight, min: 0, max: 65535, hint: t('选「轮询」时，大的多用。') },

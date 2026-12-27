@@ -438,7 +438,7 @@ pub(crate) async fn reset_credits(client: &HttpClient, headers: HeaderMap) -> Op
 pub(crate) async fn consume_reset_credit(client: &HttpClient, mut headers: HeaderMap) -> Result<String, String> {
     let id = random_hex(16)?;
     let id = format!("{}-{}-4{}-a{}-{}", &id[..8], &id[8..12], &id[13..16], &id[17..20], &id[20..]);
-    headers.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let body = serde_json::json!({ "redeem_request_id": id }).to_string();
     let url = beside_usage("rate-limit-reset-credits/consume");
     let reply = call(client, Method::POST, &url, headers, body)

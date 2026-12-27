@@ -212,6 +212,9 @@ pub struct AccountConfig {
     /// 只给这个账号加的头。
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, String>,
+    /// 用户自己写的备注。
+    #[serde(default)]
+    pub note: String,
 }
 
 fn yes() -> bool {
@@ -344,6 +347,7 @@ pub struct ResetCredits {
 pub struct AccountView {
     pub id: u32,
     pub label: String,
+    pub note: String,
     pub kind: AccountKind,
     /// API 密钥的末 4 位。登录账号为空。
     pub key_tail: String,

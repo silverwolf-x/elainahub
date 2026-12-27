@@ -880,6 +880,7 @@ mod tests {
                 secrets.put(&name, Secret::ApiKey(name.clone())).expect("put");
                 accounts.push(AccountConfig {
                     id: account,
+                    note: String::new(),
                     label: String::new(),
                     kind: AccountKind::ApiKey,
                     secret: format!("secret:{name}"),

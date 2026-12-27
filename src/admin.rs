@@ -282,6 +282,11 @@ fn backups(app: &App) -> Outcome {
 }
 
 #[derive(Deserialize)]
+struct Export {
+    ids: Vec<u32>,
+}
+
+#[derive(Deserialize)]
 struct Preview {
     pattern: String,
 }
@@ -402,6 +407,12 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
     let body = body.map_err(|e| Failure::bad(format!("读取请求失败：{e}")))?.to_bytes();
     if let ["phone"] = path {
         return phone::handle(app, parts.method.as_str()).await.map(Answer::Key);
+    }
+    // 导出的内容就是令牌，走不打码的回复（带 no-store，不进日志）。
+    if let ("POST", ["accounts", "export"]) = (parts.method.as_str(), path) {
+        let ask: Export = parse(&body)?;
+        let content = app.pool.export(&ask.ids).map_err(Failure::bad)?;
+        return Ok(Answer::Key(json!({ "content": content })));
     }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
 }
