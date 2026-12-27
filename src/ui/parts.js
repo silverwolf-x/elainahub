@@ -13,7 +13,7 @@ function remover(label, key, question, work, then) {
 }
 const badge = (text, kind = '', title) => h('span.badge', { class: kind, title }, text);
 const field = (label, control) => h('label.field', label, control);
-const kv = pairs => h('div.kv', pairs.filter(pair => pair && pair[1] !== undefined && pair[1] !== null && pair[1] !== '').map(([name, value]) => [h('span', name), h('span.wrap', value)]));
+const kv = pairs => h('div.kv', pairs.filter(pair => pair && ![undefined, null, false, ''].includes(pair[1])).map(([name, value]) => [h('span', name), h('span.wrap', value)]));
 const nothing = (title, text, ...actions) => h('div.box.empty', h('h2', title), h('p', text), h('div.row', actions));
 
 async function copy(text) {

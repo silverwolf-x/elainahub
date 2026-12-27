@@ -123,6 +123,7 @@ function show(path, render, { every, empty } = {}) {
 async function refresh() {
   try {
     state = await api('GET', 'state');
+    state.started_ms = Date.now() - state.uptime_s * 1000;
     ops.delete('state');
   } catch (error) {
     ops.set('state', { error: t('读不到当前状态：{0}', explain(error)) });

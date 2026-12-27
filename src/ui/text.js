@@ -236,7 +236,7 @@ const EN = {
   '能用的模型，一行一个。* 是全部': 'Models allowed, one per line. * means all',
   '模型名': 'model-name',
   '在 PowerShell 里执行，然后在同一个窗口启动。': 'Run this in PowerShell, then start it in the same window.',
-  '写进 %USERPROFILE%\\.codex\\config.toml，前两行放在文件开头。换了 model_provider，旧会话不会出现在列表里。': 'Put this in %USERPROFILE%\\.codex\\config.toml, with the first two lines at the top of the file. After changing model_provider, old sessions are not listed.',
+  '写进 %USERPROFILE%\\.codex\\config.toml，前两行放在文件开头。换了 model_provider，旧会话不会出现在列表里。以前写过 model_catalog_json 的话要删掉，它会挡住网关的模型列表。': 'Put this in %USERPROFILE%\\.codex\\config.toml, with the first two lines at the top of the file. After changing model_provider, old sessions are not listed. Remove any model_catalog_json: it hides the gateway\'s model list.',
   '在 Settings → Models 里打开 Override OpenAI Base URL。Cursor 从它自己的服务器发请求，连不到你电脑上的 127.0.0.1，要先给网关一个公网地址。': 'In Settings → Models, turn on Override OpenAI Base URL. Cursor sends requests from its own servers and cannot reach 127.0.0.1 on your computer, so the gateway needs a public address first.',
   '写进项目里的 opencode.json。': 'Put this in opencode.json in your project.',
   '在 PowerShell 里试一下通不通。': 'Try the connection in PowerShell.',

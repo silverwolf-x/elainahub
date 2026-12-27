@@ -48,5 +48,5 @@ function overview({ items }) {
       chart('ttft', t('首字时间'), points(row => row.ttft_ms), millis),
       chart('gateway', t('网关耗时'), points(row => row.gw_us), micros),
       chart('cache', t('缓存命中率'), points(row => taken(row.usage) ? row.usage.cache_read / taken(row.usage) : null), percent)),
-    h('p.sub', t('已运行 {0}。数据占用 {1}。', span(state.uptime_s * 1000), bytes(state.disk_bytes))));
+    h('p.sub', t('已运行 {0}。数据占用 {1}。', span(Date.now() - state.started_ms), bytes(state.disk_bytes))));
 }

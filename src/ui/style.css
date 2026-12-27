@@ -33,7 +33,11 @@ p{margin:0}
 #page{flex:1;min-width:0;min-height:0;display:grid}
 .page{min-width:0;min-height:0;display:flex;flex-direction:column;gap:12px}
 .bar,.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.bar h1,.bar h2,.grow{flex:1;min-width:0}
+.grow{flex:1;min-width:0}
+.bar h1,.bar h2{flex:1 1 140px}
+.bar h2.wrap{flex-basis:200px}
+.bar>*,.stack>*,.tight>*{min-width:0;max-width:100%}
+.bar>select{max-width:200px}
 .stack{display:grid;gap:12px;align-content:start;min-width:0}
 .tight{display:grid;gap:6px;min-width:0}
 .box{background:var(--panel);border:1px solid var(--line);border-radius:14px;min-width:0}
@@ -44,6 +48,7 @@ input[type=search]{border-radius:12px;padding:8px 12px 8px 34px;background:var(-
 .sub{font-size:12px;color:var(--dim)}
 .cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .wrap{overflow-wrap:anywhere}
+button.wrap{white-space:normal}
 .mono{font-family:Consolas,monospace;font-size:12.5px;overflow-wrap:anywhere}
 .num{font-variant-numeric:tabular-nums}
 .badge{display:inline-block;border-radius:6px;padding:0 6px;font-size:12px;background:var(--warnbg);color:var(--warn);max-width:100%;overflow-wrap:anywhere}
@@ -68,6 +73,7 @@ input[type=search]{border-radius:12px;padding:8px 12px 8px 34px;background:var(-
 .v-anthropic{background:#fbe6d8;border-color:#f3cdb2;color:#8f3e15}
 .v-gemini{background:#e6e3fb;border-color:#cfc9f6;color:#4b3bb5}
 .v-other{background:var(--chip);color:var(--text)}
+.v-other i{background:var(--card)}
 .chips{display:flex;flex-wrap:wrap;gap:5px}
 .chip{background:var(--chip);border:0;border-radius:99px;padding:2px 10px;font-size:12.5px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .eps{display:inline-flex;gap:5px}
@@ -103,9 +109,9 @@ table{width:100%;border-collapse:collapse}
 th{background:var(--head);font-weight:400;color:var(--dim);padding:8px;text-align:left;font-size:12.5px;white-space:nowrap}
 td{padding:8px;vertical-align:middle;border-top:1px solid var(--line);font-size:13px}
 .r{text-align:right;font-variant-numeric:tabular-nums}
-.box>table th:first-child,.scroll>table th:first-child{border-top-left-radius:13px}
-.box>table th:last-child,.scroll>table th:last-child{border-top-right-radius:13px}
-.data td{max-width:340px;overflow-wrap:anywhere}
+.data td{min-width:110px;max-width:340px;overflow-wrap:anywhere}
+.data td.r{min-width:0;white-space:nowrap}
+.data tbody th{width:1%;border-top:1px solid var(--line)}
 .data tr.group th{text-align:center;border-left:1px solid var(--line)}
 .accounts td:first-child{width:38%}
 .quota{display:grid;grid-template-columns:auto minmax(44px,1fr) auto;gap:1px 6px;align-items:center;font-size:12px;min-width:150px}
@@ -124,7 +130,7 @@ td{padding:8px;vertical-align:middle;border-top:1px solid var(--line);font-size:
 .pair{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto;gap:6px;align-items:center}
 .pair.one{grid-template-columns:minmax(0,1fr) auto}
 .pair input{max-width:none!important}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px;min-width:0}
 .card b{display:block;font-size:21px;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(max(300px,40%),1fr));gap:12px}
@@ -165,6 +171,12 @@ dialog>.stack{padding:4px 18px 18px}
 .toast{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--ok);border-radius:10px;padding:9px 12px;color:var(--text);box-shadow:0 4px 14px #0003;overflow-wrap:anywhere}
 .toast.warn{border-left-color:#d99a1c}
 .back{display:none}
+@media (max-width:800px){
+.split{grid-template-columns:minmax(0,1fr)}
+.split.open>.side{display:none}
+.split:not(.open)>.stack{display:none}
+.back{display:inline-block}
+}
 @media (max-width:1100px){.vhead,.vrow{grid-template-columns:96px minmax(60px,1fr) 74px minmax(90px,1.8fr) 60px 30px repeat(3,50px) repeat(3,54px);gap:0 6px}}
 @media (max-width:640px){
 :root{--row:58px}
@@ -174,10 +186,7 @@ body{flex-direction:column-reverse}
 #nav a{flex:1;min-width:0;text-align:center;padding:9px 0;font-size:12.5px}
 #main{padding:10px}
 input,select,textarea{font-size:16px}
-.split{grid-template-columns:minmax(0,1fr)}
-.split.open>.side{display:none}
-.split:not(.open)>.stack{display:none}
-.back{display:inline-block}
+.bar>select{flex:1 1 110px;width:110px;max-width:none}
 .fields{grid-template-columns:minmax(0,1fr);gap:4px}
 .fields>:nth-child(even){margin-bottom:8px}
 .fields>label,.fields>.label{max-width:none;padding:0}

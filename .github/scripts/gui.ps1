@@ -717,7 +717,7 @@ try {
         foreach ($i in 1..300) { [void](Invoke-Chat $script:key 'gpt-6.2-sol') }
         foreach ($model in $markup, 'evil-echo', 'evil-fail') { [void](Invoke-Chat $script:key $model) }
 
-        $script:tour = @('overview', 'channels', "channels/$(Invoke-Js 'state.channels.at(-1).id')", "channels/$(Invoke-Js 'state.channels.at(-1).id')/models", "channels/$(Invoke-Js 'state.channels.at(-1).id')/watch", "channels/$(Invoke-Js 'state.channels.at(-1).id')/settings", 'models', 'requests', 'plugins', 'plugins/p/sample', 'plugins/compare', 'plugins/events', 'connect', 'connect/settings', 'connect/data')
+        $script:tour = @('overview', 'channels', "channels/$(Invoke-Js 'state.channels.at(-1).id')", "channels/$(Invoke-Js 'state.channels.at(-1).id')/models", "channels/$(Invoke-Js 'state.channels.at(-1).id')/watch", "channels/$(Invoke-Js 'state.channels.at(-1).id')/settings", 'models', 'requests', 'plugins', 'plugins/compare', 'plugins/events', 'connect', 'connect/settings', 'connect/data') + @(Invoke-Js "state.plugins.map(one => 'plugins/p/' + one.id)")
         $layouts = [ordered]@{
             light = @{ width = 1280; height = 800; scale = 1; phone = $false; theme = 'light'; lang = 'zh' }
             dark  = @{ width = 1280; height = 800; scale = 1; phone = $false; theme = 'dark'; lang = 'zh' }
@@ -818,6 +818,7 @@ try {
 (async () => {
   await gui.open('connect/settings');
   gui.fill('[id$="/server/listen"]', 'nonsense');
+  await gui.idle();
   await gui.click('保存');
   const note = document.querySelector('form .note.error');
   return { note: note?.textContent || '', kept: document.querySelector('[id$="/server/listen"]').value };
