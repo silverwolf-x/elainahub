@@ -22,7 +22,9 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::client_login::Login;
 use crate::config::Channel;
-use crate::outgoing::{HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri};
+use crate::outgoing::{
+    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
+};
 use crate::plugins::Opening;
 use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
 use crate::route::{CLOSED, MAX_TRIES, Pick, Route};
@@ -1071,6 +1073,7 @@ impl Flow<'_> {
         }
         if failed {
             self.log.keep_request();
+            answer.mask(&self.engine.app.secrets);
         }
         self.upload.release();
         let headers = &mut answer.head.headers;

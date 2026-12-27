@@ -93,7 +93,8 @@ impl Frames {
 
     /// 剩下的半个事件内容完整，只差收尾的空行。
     pub fn unclosed(&self) -> bool {
-        self.has_data && (self.data.trim_ascii() == b"[DONE]" || serde_json::from_slice::<IgnoredAny>(&self.data).is_ok())
+        self.has_data
+            && (self.data.trim_ascii() == b"[DONE]" || serde_json::from_slice::<IgnoredAny>(&self.data).is_ok())
     }
 
     fn extend(&mut self, bytes: &[u8]) {

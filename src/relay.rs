@@ -11,6 +11,7 @@ use bytes::Bytes;
 use elaina_plugin::{event, outcome};
 use hyper::HeaderMap;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
+use hyper::header::CONTENT_LENGTH;
 use hyper::http::response::Parts;
 use serde_json::json;
 use tokio::runtime::Handle;
@@ -23,6 +24,7 @@ use crate::proxy::generates;
 use crate::redact::{self, Known};
 use crate::route::Pick;
 use crate::rules::{self, Lost, Seen, classify};
+use crate::secrets::Secrets;
 use crate::tap::{Frames, Tap};
 use crate::types::{AccountKind, AttemptState, Decision, Next, Protocol, RequestRecord, Scope, Try};
 use crate::upload::Upload;
@@ -389,6 +391,16 @@ impl Answer {
     pub(crate) fn flush(&mut self) {
         self.ready.extend(self.tail.drain(..));
         self.tail_bytes = 0;
+    }
+
+    /// 上游的错误里可能带着我们的密钥，交给客户端之前遮住。没有就一个字节都不动。
+    pub(crate) fn mask(&mut self, secrets: &Secrets) {
+        let whole = self.ready.make_contiguous().concat();
+        let text = String::from_utf8_lossy(&whole);
+        if secrets.found_in(&text) {
+            self.ready = VecDeque::from([secrets.mask(text.into_owned()).into()]);
+            self.head.headers.remove(CONTENT_LENGTH);
+        }
     }
 
     /// 上游关了流。最后一个事件没有空行收尾，但内容完整，就照样算数。返回有没有这样的事件。
