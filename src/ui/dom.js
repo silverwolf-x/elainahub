@@ -5,7 +5,7 @@ function kids(list, out = []) {
   for (const kid of list) {
     if (Array.isArray(kid)) kids(kid, out);
     else if (kid instanceof Node) out.push(kid);
-    else out.push(document.createTextNode(kid === undefined || kid === null || kid === false ? '' : String(kid)));
+    else out.push(document.createTextNode(kid === undefined || kid === null || kid === false ? '' : relayed(String(kid))));
   }
   return out;
 }
@@ -27,7 +27,7 @@ function h(tag, props, ...rest) {
       (node._on ||= {})[key] = value;
       node[key] = value;
     } else if (key === 'href' && !/^(https?:\/\/|#)/i.test(value)) continue;
-    else node.setAttribute(key, value === true ? '' : String(value));
+    else node.setAttribute(key, value === true ? '' : key === 'title' || key === 'aria-label' ? relayed(String(value)) : String(value));
   }
   node.append(...kids(rest));
   if (node._value !== undefined) node.value = node._value;
