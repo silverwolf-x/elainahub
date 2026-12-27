@@ -226,6 +226,10 @@ fn failover_stream_usage_and_restart() {
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);
+    // 管理页按预设登录时发的就是这种请求，以前一律被配置层拒掉。建完就删，不影响下面的选路。
+    let preset = json!({"preset": "openai", "login": "api_key", "key": "sk-preset-test", "base_url": format!("{mock}/good/v1")});
+    let made = api.admin(&gateway, "POST", "/api/upstreams", preset);
+    api.admin(&gateway, "DELETE", &format!("/api/upstreams/{}", made["id"]), json!(null));
     let first = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/bad/v1")));
     let second = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/good/v1")));
     for id in [&first["id"], &second["id"]] {
