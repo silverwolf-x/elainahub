@@ -2,7 +2,6 @@
 //! 只有启用着的插件才下载。插件不收就继续用旧的，原因留给界面看。
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -15,7 +14,7 @@ use tokio::task::block_in_place;
 
 use super::instance::Instance;
 use super::manifest::Feed;
-use super::task::{Job, action as task_action, blocking};
+use super::task::{Job, action as task_action, blocking, boot};
 use crate::config::disk;
 use crate::oauth;
 use crate::upload::SendBody;
@@ -58,14 +57,14 @@ impl From<String> for Why {
 }
 
 /// 数据文件和它的说明。
-fn paths(app: &App, plugin: &Instance, feed: &Feed) -> (PathBuf, PathBuf) {
-    let base = app.data_dir.join("feeds").join(format!("{}.{}", plugin.id(), feed.name));
+fn paths(data_dir: &Path, plugin: &Instance, feed: &Feed) -> (PathBuf, PathBuf) {
+    let base = data_dir.join("feeds").join(format!("{}.{}", plugin.id(), feed.name));
     (base.with_added_extension("data"), base.with_added_extension("json"))
 }
 
 /// 读不懂就当作没有下载过，重新下载会盖掉它。
-pub fn state(app: &App, plugin: &Instance, feed: &Feed) -> Fetched {
-    let (_, note) = paths(app, plugin, feed);
+pub fn state(data_dir: &Path, plugin: &Instance, feed: &Feed) -> Fetched {
+    let (_, note) = paths(data_dir, plugin, feed);
     match std::fs::read(&note) {
         Ok(text) => serde_json::from_slice(&text)
             .unwrap_or_else(|e| Fetched { error: format!("{} 读不懂：{e}", note.display()), ..Fetched::default() }),
@@ -153,28 +152,43 @@ fn save(path: &Path, data: &[u8]) -> Result<(), String> {
     block_in_place(write).map_err(|e| format!("写不了 {}：{e}", path.display()))
 }
 
-/// 插件刚启动时先交上次下载的，到期了再下载。`force` 是用户要马上取。
-async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool, force: bool) -> Result<(), String> {
-    let (file, note) = paths(app, plugin, feed);
-    let url = oauth::download_url(&feed.url);
-    let mut now = state(app, plugin, feed);
-    if now.url != url {
-        now = Fetched { url: url.to_string(), ..Fetched::default() };
-    } else if first && now.fetched_ms > 0 {
-        let old = std::fs::read(&file).map_err(|e| format!("读不了 {}：{e}", file.display()));
-        let given = match old {
-            Ok(data) => match offer(app, plugin, feed, 0, data.into()).await {
-                Ok(Some(better)) => save(&file, &better).map_err(Why::from),
-                Ok(None) => Ok(()),
-                Err(why) => Err(why),
-            },
-            Err(why) => Err(why.into()),
-        };
+/// 插件一建好就交上次下载的，在它处理第一条记录之前。启动、重新打开、换文件都经过这里。
+/// 不联网。时间 O(文件字节数)。
+pub fn restore(data_dir: &Path, plugin: &Instance) {
+    for feed in &plugin.manifest.feeds {
+        let (file, note) = paths(data_dir, plugin, feed);
+        let url = oauth::download_url(&feed.url);
+        let now = state(data_dir, plugin, feed);
+        if now.url != url || now.fetched_ms <= 0 {
+            continue;
+        }
+        let given =
+            std::fs::read(&file).map_err(|e| Why::from(format!("读不了 {}：{e}", file.display()))).and_then(|data| {
+                let told = boot(plugin, &feed.name, data.into())?;
+                match (told["zh"].as_str(), told["en"].as_str()) {
+                    (Some(zh), Some(en)) => Err(why(zh, en)),
+                    _ => told["save"].as_str().map_or(Ok(()), |new| save(&file, new.as_bytes()).map_err(Why::from)),
+                }
+            });
         if let Err(Why { zh, en }) = given {
             // 上次的用不了，不能再带 ETag，否则只会得到“没有变化”。
             plugin.complain(&zh);
-            now = Fetched { url: url.to_string(), error: zh, error_en: en, ..Fetched::default() };
+            let lost = Fetched { url: url.to_string(), error: zh, error_en: en, ..Fetched::default() };
+            let kept = serde_json::to_vec(&lost).map_err(|e| e.to_string());
+            if let Err(why) = kept.and_then(|text| save(&note, &text)) {
+                plugin.complain(&why);
+            }
         }
+    }
+}
+
+/// 到期了就下载。`force` 是用户要马上取。
+async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, force: bool) -> Result<(), String> {
+    let (file, note) = paths(&app.data_dir, plugin, feed);
+    let url = oauth::download_url(&feed.url);
+    let mut now = state(&app.data_dir, plugin, feed);
+    if now.url != url {
+        now = Fetched { url: url.to_string(), ..Fetched::default() };
     }
     // 失败后一小时再试。
     let wait = if now.error.is_empty() { i64::from(feed.hours) * HOUR_MS } else { HOUR_MS };
@@ -223,7 +237,7 @@ pub async fn press(app: Arc<App>, plugin: Arc<Instance>, feed: &Feed, name: &str
     let _turn = plugin.feeding.lock().await;
     let told = task_action(app.clone(), plugin.clone(), name, args).await?;
     let data = told["save"].as_str().ok_or("插件没有给出要存的内容")?;
-    save(&paths(&app, &plugin, feed).0, data.as_bytes())
+    save(&paths(&app.data_dir, &plugin, feed).0, data.as_bytes())
 }
 
 /// 同一个插件同时只跑一份。定时来的遇上正在跑的就算了，用户按的排队等。
@@ -233,10 +247,9 @@ pub async fn run(app: Arc<App>, plugin: Arc<Instance>, force: bool) -> Result<()
         Err(_) if force => plugin.feeding.lock().await,
         Err(_) => return Ok(()),
     };
-    let first = !plugin.fed.swap(true, Relaxed);
     let mut all = Ok(());
     for feed in &plugin.manifest.feeds {
-        all = all.and(renew(&app, &plugin, feed, first, force).await);
+        all = all.and(renew(&app, &plugin, feed, force).await);
     }
     all
 }

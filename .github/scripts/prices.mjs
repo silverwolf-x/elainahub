@@ -221,10 +221,14 @@ function compare(before, after) {
     const nth = old.slice(0, at).filter((r) => kind(r) === kind(row)).length;
     const next = now.filter((r) => kind(r) === kind(row))[nth];
     if (!next) return lost.push(`${kind(row) || "标准"}价`);
+    if ((row.over ?? 0) !== (next.over ?? 0)) jumped.push(`${kind(row)} 门槛：${row.over ?? 0} → ${next.over ?? 0}`);
+    // 长上下文价变得和标准价一样，等于丢了加价。
+    const flat = (a, b) => FIELDS.every((f) => a[f] === b[f]);
+    if (row.over && !flat(row, old[0]) && flat(next, now[0])) lost.push(`${kind(row)}加价`);
     for (const f of FIELDS) {
       if (row[f] === undefined) continue;
       if (next[f] === undefined) lost.push(`${kind(row)} ${f}`.trim());
-      else if (Math.abs(next[f] - row[f]) > JUMP * row[f]) jumped.push(`${kind(row)} ${f}：${row[f]} → ${next[f]}`.trim());
+      else if (Math.abs(next[f] - row[f]) >= JUMP * row[f] && next[f] !== row[f]) jumped.push(`${kind(row)} ${f}：${row[f]} → ${next[f]}`.trim());
     }
   });
   return [jumped, lost];
@@ -283,7 +287,7 @@ for (const [name, entry] of found) {
   const twin = keyed.get(name.replace(/[.@]/g, "-"));
   if (twin && twin !== name && JSON.stringify(models[twin]) !== JSON.stringify(entry)) reasons.push(`和 ${twin} 只差标点，价格却不同`);
   const [jumped, lost] = before ? compare(before, entry) : [[], []];
-  if (jumped.length) reasons.push(`单次变化超过 50%（${jumped.join("；")}）`);
+  if (jumped.length) reasons.push(`单次变化达到 50% 或改了门槛（${jumped.join("；")}）`);
   if (lost.length) reasons.push(`少了原来有的价（${lost.join("；")}）`);
   if (reasons.length && (!accept.has(name) || reasons.some((r) => r.startsWith("和 ")))) {
     held.push(`${name}：${reasons.join("；")}。${before ? "保留原价" : "暂不收录"}`);
