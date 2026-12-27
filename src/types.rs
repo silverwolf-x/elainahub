@@ -489,6 +489,9 @@ pub struct AttemptState<'a> {
 #[derive(Clone)]
 pub struct RequestRecord {
     pub req: RequestState,
+    /// 从 `req.headers` 里拿走的客户端凭据，只用来在落盘前遮住上游的回显。
+    /// S0 还没有拿走，所以是空的；A1 填。
+    pub credentials: HeaderMap,
     pub time_ms: i64,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: u8,
@@ -515,6 +518,7 @@ impl RequestRecord {
     pub fn new(req: RequestState, time_ms: i64, plugins: Arc<Plugins>) -> RequestRecord {
         RequestRecord {
             req,
+            credentials: HeaderMap::new(),
             time_ms,
             outcome: elaina_plugin::outcome::CANCELED,
             status: 0,
