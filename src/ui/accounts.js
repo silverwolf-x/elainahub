@@ -39,6 +39,12 @@ function balanceLine(account) {
   }, { kind: 'quiet' })), trouble(key)];
 }
 
+// 用量接口的失败原因网关只给中文，认得出的这一句换成当前语言。
+function usageReason(why) {
+  const [, got] = /^用量接口返回 (.*)$/.exec(why) || [];
+  return got ? t('用量接口返回 {0}', got) : why;
+}
+
 function guardLine(account, found) {
   if (!found) return null;
   const key = 'guard' + account.id;
@@ -69,11 +75,11 @@ function accountRow(channel, account, guard) {
     account.notice && h('span.err.sub.wrap', account.notice),
     (account.limited || []).map(limit => h('span.sub.wrap', { key: limit.what }, t('{0} 暂时不用，{1}恢复', limit.what, until(limit.until_ms)))),
     health(account.recent),
-    quota(account.windows),
+    account.enabled && quota(account.windows),
     account.note && h('span.sub.wrap', account.note),
     account.plan_expires_ms && h('span.sub', t('订阅到 {0}', moment(account.plan_expires_ms))),
-    account.reset_credits && h('span.sub', t('重置券 {0} 张', account.reset_credits.available)),
-    account.usage_error && h('span.err.sub.wrap', t('额度查询失败：{0}', account.usage_error)),
+    account.enabled && account.reset_credits && h('span.sub', t('重置券 {0} 张', account.reset_credits.available)),
+    account.usage_error && h('span.err.sub.wrap', t('额度查询失败：{0}', usageReason(account.usage_error))),
     account.kind === 'api_key' && balanceLine(account),
     account.kind === 'codex' && guardLine(account, guard),
     account.status.state === 'needs_login' && subscription(account) && h('div', h('button', { onclick: () => loginDialog(channel.id, account.kind) }, t('重新登录'))),
@@ -143,7 +149,7 @@ function accountDialog(channelId, id) {
       return h('div.stack',
         kv([[t('类型'), kindOf(account)], [t('邮箱'), account.email], [t('套餐'), account.plan], [t('状态'), [text, why].filter(Boolean).join(t('：'))], [t('令牌'), expiry(account)],
           [t('上次使用'), account.last_used_ms > 0 && moment(account.last_used_ms)], [t('最近的错误'), account.last_error], [t('提醒'), account.notice]]),
-        quota(account.windows), trouble(key),
+        account.enabled && quota(account.windows), trouble(key),
         h('div.row', 
           ['cooling', 'restricted', 'needs_login'].includes(account.status.state) || account.limited?.length ? act('reset', t('清掉冷却'), t('马上再试这个账号')) : null,
           subscription(account) && [act('usage', t('查额度'), t('问官方还剩多少，不耗额度')), act('refresh', t('刷新令牌')),

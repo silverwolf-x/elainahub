@@ -307,10 +307,6 @@ a.plain{color:inherit;text-decoration:none}
 .row.hit:hover,tr.hit:hover,.data tbody tr:hover{background:var(--hover)}
 .hit a.plain::after{content:"";position:absolute;inset:0}
 .hit button,.hit span[title]{position:relative;z-index:1}
-/* 并列的渠道在左边用一个小括号连起来 */
-.item.tie-up::before,.item.tie-down::before{content:"";position:absolute;left:-6px;top:-4px;bottom:-4px;width:4px;border-left:2px solid var(--off)}
-.item.tie-down:not(.tie-up)::before{top:10px;border-top:2px solid var(--off)}
-.item.tie-up:not(.tie-down)::before{bottom:10px;border-bottom:2px solid var(--off)}
 .addbox{max-width:640px}
 .addbox textarea{min-height:0}
 @media (min-width:800px){.plug{grid-template-columns:minmax(12em,auto) minmax(0,1fr);align-items:baseline}.plug>.err,.plug>.sub~.sub{grid-column:2}}

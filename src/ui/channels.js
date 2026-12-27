@@ -41,8 +41,8 @@ function channelsPage([id]) {
 
 function channelItem(channel, tied, under, chosen, grip) {
   const waiting = channel.accounts.filter(account => condition(account)[0] === 'bad');
-  const windows = channel.accounts.length === 1 ? channel.accounts[0].windows : [];
-  return h('div.item', { key: channel.id, 'data-drag': 'true', class: [chosen && 'on', !channel.enabled && 'off', tied && 'tie-up', under && 'tie-down'].filter(Boolean).join(' ') },
+  const windows = channel.accounts.length === 1 && channel.accounts[0].enabled ? channel.accounts[0].windows : [];
+  return h('div.item', { key: channel.id, 'data-drag': 'true', class: [chosen && 'on', !channel.enabled && 'off'].filter(Boolean).join(' ') },
     (tied || under) && h('span.sr', t('并列')),
     grip,
     h('a.name.cut', { href: to('channels', channel.id), 'aria-current': chosen && 'true', title: channel.name }, channel.name),
@@ -56,9 +56,15 @@ function channelItem(channel, tied, under, chosen, grip) {
       windows.length > 0 && h('div.grow', quota(windows))));
 }
 
+// 这一页里刚检测完的：在按钮旁边写结果。
+const detected = new Set();
+const doneNote = key => detected.has(key) && !busy(key) && !ops.get(key)?.error && h('span.sub', { role: 'status' }, t('检测完了'));
 async function rediscover(channel) {
+  const key = 'rediscover' + channel.id;
+  detected.delete(key);
   await api('POST', 'upstreams/' + channel.id + '/rediscover');
   await refresh();
+  detected.add(key);
 }
 
 const tried = new Map();
@@ -89,7 +95,7 @@ function modelsSection(channel) {
   const only = channel.accounts.length > 0 && channel.accounts.every(account => account.kind !== 'api_key');
   const key = model => 'try' + channel.id + '/' + model;
   return h('section.tight',
-    h('div.row', h('h3.grow', t('模型 {0}', all.length)), action(t('重新检测'), 'rediscover' + channel.id, () => rediscover(channel), { ok: t('检测完了') })),
+    h('div.row', h('h3.grow', t('模型 {0}', all.length)), doneNote('rediscover' + channel.id), action(t('重新检测'), 'rediscover' + channel.id, () => rediscover(channel))),
     trouble('rediscover' + channel.id),
     all.length > 12 && h('input', { type: 'search', placeholder: t('找模型'), 'aria-label': t('找模型'), value: typed('find', 'm' + channel.id) || '', oninput: event => type('find', 'm' + channel.id, event.target.value) }),
     all.length ? h('div.chips', paged('models' + channel.id, list, model => h('button.chip', { key: model, disabled: only || busy(key(model)), title: only ? t('订阅账号请在账号上点测试') : t('测试 {0}', model), onclick: () => tryModel(key(model), channel, model) }, busy(key(model)) ? t('{0}…', model) : model)))
@@ -131,11 +137,13 @@ const spanOf = {};
 function hiddenPrompt(channel) {
   const key = 'hidden' + channel.id;
   const measure = check => async () => {
+    detected.delete(key);
     await run(key, async () => {
       await api('POST', 'upstreams/' + channel.id + '/rediscover', { hidden_only: true, ...(check && { account: check.account, model: check.model || undefined }) });
       reload('upstreams/' + channel.id + '/hidden');
       await refresh();
-    }, t('检测完了'));
+      detected.add(key);
+    });
   };
   const range = ([low, high]) => money(low) === money(high) ? money(high) : t('{0} 到 {1}', money(low), money(high));
   const spent = check => {
@@ -152,7 +160,7 @@ function hiddenPrompt(channel) {
       check.error && h('span.err.wrap', t('上次没测成：{0}', check.error)),
       history(check)),
     h('button', { disabled: busy(key), onclick: measure(check) }, busy(key) ? t('正在测…') : t('重测')))), { every: 60000 });
-  return h('section.box.pad.tight', h('div.row', h('h2.grow', t('隐藏提示词')), !channel.hidden.length && h('button', { disabled: busy(key), onclick: measure() }, busy(key) ? t('正在测…') : t('测一次'))),
+  return h('section.box.pad.tight', h('div.row', h('h2.grow', t('隐藏提示词')), doneNote(key), !channel.hidden.length && h('button', { disabled: busy(key), onclick: measure() }, busy(key) ? t('正在测…') : t('测一次'))),
     trouble(key), h('p.sub', t('会向上游发一句 hi，看它计了多少输入 token。这一次会计费。')),
     known || h('p.dim', t('还没有测过。有的上游会偷偷塞一段提示词，让你多付输入 token。')));
 }
