@@ -1,0 +1,100 @@
+id = "probe"
+version = "0.1.0"
+order = 1030
+default = false
+name = { zh = "音频和 top_p 探测", en = "Audio and top_p probes" }
+about = { zh = "在账号页点按钮，向这个账号发 2 个 gpt-6.3-astra 请求：一个带 10 毫秒音频，一个看上游回报的默认 top_p。只对能收 Responses 请求的渠道有效。永不自动运行，不停用账号，不换号。规则来自社区经验，绑定这一个模型，会过时。", en = "A button on the account page sends two gpt-6.3-astra requests to that account: one with 10 ms of audio, one to read the default top_p the upstream reports. Only for channels that accept Responses requests. Never runs by itself, never disables or switches accounts. The rules are community experience, tied to this one model, and will go stale." }
+
+[[source]]
+repo = "https://github.com/Victor-Tau/cpr-jzjc"
+commit = "546e761cd95634f45738ecbde7007e637a4cce2b"
+path = "backend/src/host.rs, backend/src/manager.rs, demo.wav"
+license = "MIT"
+how = "移植两种探测的请求、提示词、音频和判定规则。没有移植队列、计划、复检和移组"
+
+[[table]]
+columns = [
+    "time_ms int", "channel_id int", "account_id int", "model text", "audio text", "audio_detail text",
+    "top_p real", "top_p_state text", "top_p_detail text",
+]
+key = ["time_ms", "account_id"]
+keep_days = 365
+
+[[action]]
+id = "probe"
+slot = "account"
+label = { zh = "探测", en = "Probe" }
+confirm = { zh = "会向这个账号先后发 2 个 gpt-6.3-astra 请求并计费。输入各约几十个 token，输出由模型决定，没有设上限，一般很短（估计）。结果是经验规则，不能证明降级。", en = "Sends 2 gpt-6.3-astra requests to this account, one after the other, which are billed. A few dozen input tokens each. Output is up to the model and not capped, usually short (estimate). The result is a rule of thumb, not proof." }
+
+[[view]]
+slot = "account"
+label = { zh = "手动探测（经验规则，不能单独证明降级）", en = "Manual probes (rules of thumb, not proof on their own)" }
+sql = """
+SELECT time_ms AS time,
+  CASE WHEN audio IN ('rejected', 'absent') OR top_p_state = 'low' THEN 'signal'
+    WHEN audio = 'accepted' AND top_p_state = 'normal' THEN 'clear'
+    WHEN 'waiting' IN (audio, top_p_state) AND time_ms > CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 600000 THEN 'waiting' ELSE 'unknown' END AS verdict,
+  CASE WHEN audio = 'waiting' AND time_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 600000 THEN 'lost' ELSE audio END AS audio, audio_detail,
+  top_p, CASE WHEN top_p_state = 'waiting' AND time_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 600000 THEN 'lost' ELSE top_p_state END AS top_p_state,
+  top_p_detail
+FROM ft_probe WHERE account_id = ?1 ORDER BY time_ms DESC LIMIT 20"""
+columns = [
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "verdict", kind = "tag", label = { zh = "合起来看", en = "Overall" }, values = { signal = { zh = "有降级特征（未经证实）", en = "Shows signs of a downgrade (unproven)" }, clear = { zh = "未见证据（不代表没有降级）", en = "No evidence (does not rule out a downgrade)" }, unknown = { zh = "无法判断", en = "Inconclusive" }, waiting = { zh = "等结果", en = "Waiting" } } },
+    { key = "audio", kind = "tag", label = { zh = "音频信号", en = "Audio signal" }, values = { rejected = { zh = "拒收音频：呈现降级特征（经验规则，中转丢音频也会这样）", en = "Audio refused: a sign of a downgrade (rule of thumb, a relay dropping audio looks the same)" }, absent = { zh = "说没有音频：呈现降级特征（经验规则，中转丢音频也会这样）", en = "Says there is no audio: a sign of a downgrade (rule of thumb, a relay dropping audio looks the same)" }, accepted = { zh = "收到了音频", en = "Audio received" }, unclear = { zh = "无法判断", en = "Inconclusive" }, failed = { zh = "探测失败", en = "Probe failed" }, waiting = { zh = "等结果", en = "Waiting" }, lost = { zh = "没有等到结果，程序可能重启过", en = "No result, the program may have restarted" } } },
+    { key = "audio_detail", kind = "text", label = { zh = "音频说明", en = "Audio detail" }, empty = { zh = "", en = "" } },
+    { key = "top_p", kind = "number", label = { zh = "采样值 top_p", en = "Reported top_p" }, empty = { zh = "没有", en = "None" } },
+    { key = "top_p_state", kind = "tag", label = { zh = "采样值说明", en = "About top_p" }, values = { low = { zh = "社区认为是降级特征，未经证实", en = "The community reads this as a sign of a downgrade, unproven" }, normal = { zh = "没有这个特征", en = "Without that sign" }, unclear = { zh = "无法判断", en = "Inconclusive" }, failed = { zh = "探测失败", en = "Probe failed" }, waiting = { zh = "等结果", en = "Waiting" }, lost = { zh = "没有等到结果，程序可能重启过", en = "No result, the program may have restarted" } } },
+    { key = "top_p_detail", kind = "text", label = { zh = "采样值原因", en = "top_p detail" }, empty = { zh = "", en = "" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "手动探测（经验规则，不能单独证明降级）", en = "Manual probes (rules of thumb, not proof on their own)" }
+sql = """
+SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel,
+  (SELECT name FROM label WHERE kind = 1 AND label.id = account_id) AS account,
+  time_ms AS time,
+  CASE WHEN audio IN ('rejected', 'absent') OR top_p_state = 'low' THEN 'signal'
+    WHEN audio = 'accepted' AND top_p_state = 'normal' THEN 'clear'
+    WHEN 'waiting' IN (audio, top_p_state) AND time_ms > CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 600000 THEN 'waiting' ELSE 'unknown' END AS verdict,
+  CASE WHEN audio = 'waiting' AND time_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 600000 THEN 'lost' ELSE audio END AS audio, audio_detail,
+  top_p, CASE WHEN top_p_state = 'waiting' AND time_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 600000 THEN 'lost' ELSE top_p_state END AS top_p_state,
+  top_p_detail
+FROM ft_probe ORDER BY time_ms DESC LIMIT 200"""
+columns = [
+    { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
+    { key = "account", kind = "text", label = { zh = "账号", en = "Account" } },
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "verdict", kind = "tag", label = { zh = "合起来看", en = "Overall" }, values = { signal = { zh = "有降级特征（未经证实）", en = "Shows signs of a downgrade (unproven)" }, clear = { zh = "未见证据（不代表没有降级）", en = "No evidence (does not rule out a downgrade)" }, unknown = { zh = "无法判断", en = "Inconclusive" }, waiting = { zh = "等结果", en = "Waiting" } } },
+    { key = "audio", kind = "tag", label = { zh = "音频信号", en = "Audio signal" }, values = { rejected = { zh = "拒收音频：呈现降级特征（经验规则，中转丢音频也会这样）", en = "Audio refused: a sign of a downgrade (rule of thumb, a relay dropping audio looks the same)" }, absent = { zh = "说没有音频：呈现降级特征（经验规则，中转丢音频也会这样）", en = "Says there is no audio: a sign of a downgrade (rule of thumb, a relay dropping audio looks the same)" }, accepted = { zh = "收到了音频", en = "Audio received" }, unclear = { zh = "无法判断", en = "Inconclusive" }, failed = { zh = "探测失败", en = "Probe failed" }, waiting = { zh = "等结果", en = "Waiting" }, lost = { zh = "没有等到结果，程序可能重启过", en = "No result, the program may have restarted" } } },
+    { key = "audio_detail", kind = "text", label = { zh = "音频说明", en = "Audio detail" }, empty = { zh = "", en = "" } },
+    { key = "top_p", kind = "number", label = { zh = "采样值 top_p", en = "Reported top_p" }, empty = { zh = "没有", en = "None" } },
+    { key = "top_p_state", kind = "tag", label = { zh = "采样值说明", en = "About top_p" }, values = { low = { zh = "社区认为是降级特征，未经证实", en = "The community reads this as a sign of a downgrade, unproven" }, normal = { zh = "没有这个特征", en = "Without that sign" }, unclear = { zh = "无法判断", en = "Inconclusive" }, failed = { zh = "探测失败", en = "Probe failed" }, waiting = { zh = "等结果", en = "Waiting" }, lost = { zh = "没有等到结果，程序可能重启过", en = "No result, the program may have restarted" } } },
+    { key = "top_p_detail", kind = "text", label = { zh = "采样值原因", en = "top_p detail" }, empty = { zh = "", en = "" } },
+]
+
+[[view]]
+slot = "compare"
+label = { zh = "最近一次手动探测（经验规则）", en = "Latest manual probe (rule of thumb)" }
+sql = """
+SELECT channel_id, account_id, model, time_ms AS time,
+  CASE WHEN audio IN ('rejected', 'absent') OR top_p_state = 'low' THEN 'signal'
+    WHEN audio = 'accepted' AND top_p_state = 'normal' THEN 'clear'
+    WHEN 'waiting' IN (audio, top_p_state) AND time_ms > CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 600000 THEN 'waiting' ELSE 'unknown' END AS verdict,
+  CASE WHEN audio = 'waiting' AND time_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 600000 THEN 'lost' ELSE audio END AS audio, audio_detail,
+  top_p, CASE WHEN top_p_state = 'waiting' AND time_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 600000 THEN 'lost' ELSE top_p_state END AS top_p_state,
+  top_p_detail
+FROM ft_probe p WHERE time_ms = (SELECT max(time_ms) FROM ft_probe WHERE account_id = p.account_id)"""
+columns = [
+    { key = "channel_id", kind = "number", label = { zh = "渠道", en = "Channel" } },
+    { key = "account_id", kind = "number", label = { zh = "账号", en = "Account" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "verdict", kind = "tag", label = { zh = "合起来看", en = "Overall" }, values = { signal = { zh = "有降级特征（未经证实）", en = "Shows signs of a downgrade (unproven)" }, clear = { zh = "未见证据（不代表没有降级）", en = "No evidence (does not rule out a downgrade)" }, unknown = { zh = "无法判断", en = "Inconclusive" }, waiting = { zh = "等结果", en = "Waiting" } } },
+    { key = "audio", kind = "tag", label = { zh = "音频信号", en = "Audio signal" }, values = { rejected = { zh = "拒收音频：呈现降级特征（经验规则，中转丢音频也会这样）", en = "Audio refused: a sign of a downgrade (rule of thumb, a relay dropping audio looks the same)" }, absent = { zh = "说没有音频：呈现降级特征（经验规则，中转丢音频也会这样）", en = "Says there is no audio: a sign of a downgrade (rule of thumb, a relay dropping audio looks the same)" }, accepted = { zh = "收到了音频", en = "Audio received" }, unclear = { zh = "无法判断", en = "Inconclusive" }, failed = { zh = "探测失败", en = "Probe failed" }, waiting = { zh = "等结果", en = "Waiting" }, lost = { zh = "没有等到结果，程序可能重启过", en = "No result, the program may have restarted" } } },
+    { key = "audio_detail", kind = "text", label = { zh = "音频说明", en = "Audio detail" }, empty = { zh = "", en = "" } },
+    { key = "top_p", kind = "number", label = { zh = "采样值 top_p", en = "Reported top_p" }, empty = { zh = "没有", en = "None" } },
+    { key = "top_p_state", kind = "tag", label = { zh = "采样值说明", en = "About top_p" }, values = { low = { zh = "社区认为是降级特征，未经证实", en = "The community reads this as a sign of a downgrade, unproven" }, normal = { zh = "没有这个特征", en = "Without that sign" }, unclear = { zh = "无法判断", en = "Inconclusive" }, failed = { zh = "探测失败", en = "Probe failed" }, waiting = { zh = "等结果", en = "Waiting" }, lost = { zh = "没有等到结果，程序可能重启过", en = "No result, the program may have restarted" } } },
+    { key = "top_p_detail", kind = "text", label = { zh = "采样值原因", en = "top_p detail" }, empty = { zh = "", en = "" } },
+]
