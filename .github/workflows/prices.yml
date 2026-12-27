@@ -65,4 +65,4 @@ jobs:
           else
             gh pr edit prices --title "chore: 更新价格表" --body-file "$REPORT"
           fi
-          gh workflow run build.yml --ref prices
+          gh workflow run build.yml --ref prices -f full=true
