@@ -193,10 +193,8 @@ async fn exchange(
     *request.headers_mut() = headers;
     let started = Instant::now();
     let exchange = async {
-        let response = client
-            .request(request)
-            .await
-            .map_err(|e| Failure { connect: e.is_connect(), message: explain(&e) })?;
+        let response =
+            client.request(request).await.map_err(|e| Failure { connect: e.is_connect(), message: explain(&e) })?;
         let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let status = response.status().as_u16();
         let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
@@ -649,7 +647,8 @@ pub(crate) async fn check_key(
 ) -> Result<String, String> {
     let own = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No && !e.prefix.is_empty());
     let own = own.map(|e| (e.protocol, e.prefix.trim_end_matches('/')));
-    let default = preset(&channel.preset).into_iter().flat_map(|p| Protocol::ALL.map(|protocol| (protocol, p.prefix(protocol))));
+    let default =
+        preset(&channel.preset).into_iter().flat_map(|p| Protocol::ALL.map(|protocol| (protocol, p.prefix(protocol))));
     let (protocol, prefix) =
         own.chain(default).find(|(_, prefix)| !prefix.is_empty()).ok_or("这个渠道还没有可用的地址，请先检测")?;
     let headers = |keyed: bool| {

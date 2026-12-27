@@ -223,9 +223,9 @@ impl Service<Uri> for Dial {
             }
             Via::Socks(tunnel) => {
                 let connecting = tunnel.call(uri);
-                Box::pin(async move {
-                    connecting.await.map(MaybeHttpsStream::Http).map_err(|e| proxy_error(&proxy, &e))
-                })
+                Box::pin(
+                    async move { connecting.await.map(MaybeHttpsStream::Http).map_err(|e| proxy_error(&proxy, &e)) },
+                )
             }
         }
     }

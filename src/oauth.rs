@@ -731,9 +731,7 @@ async fn answer_browser(mut stream: TcpStream, path: &'static str, flows: Flows,
     let (status, text) = match &answer {
         None => ("404 Not Found", "这里只接收登录结果。"),
         Some(answer) if !ours(answer) => ("400 Bad Request", "这不是当前的登录。请回到 elainahub 重新开始。"),
-        Some(Answer { code: Ok(_), .. }) => {
-            ("200 OK", "已经收到登录结果，可以关掉这个页面，回到 elainahub 查看。")
-        }
+        Some(Answer { code: Ok(_), .. }) => ("200 OK", "已经收到登录结果，可以关掉这个页面，回到 elainahub 查看。"),
         Some(_) => ("200 OK", "登录没有完成。请回到 elainahub 查看原因。"),
     };
     let page = format!("<!doctype html><meta charset=utf-8><title>elainahub</title><p>{text}</p>");

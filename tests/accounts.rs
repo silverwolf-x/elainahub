@@ -24,7 +24,8 @@ async fn token_server(listener: TcpListener, hits: Arc<AtomicUsize>) {
             }
             let hit = hits.fetch_add(1, SeqCst) + 1;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let body = format!(r#"{{"access_token":"access-{hit}","refresh_token":"refresh-{hit}","expires_in":3600}}"#);
+            let body =
+                format!(r#"{{"access_token":"access-{hit}","refresh_token":"refresh-{hit}","expires_in":3600}}"#);
             let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
             stream.write_all((head + &body).as_bytes()).await.expect("write");
         });

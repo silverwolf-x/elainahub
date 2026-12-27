@@ -662,9 +662,8 @@ impl Routes {
             Table {
                 models,
                 patterns,
-                rest: Draft::new(pool, from, false).by_priority(&sources, "", |s| {
-                    s.models.is_empty().then_some(("", false))
-                }),
+                rest: Draft::new(pool, from, false)
+                    .by_priority(&sources, "", |s| s.models.is_empty().then_some(("", false))),
                 any: Draft::new(pool, from, true).by_priority(&sources, "", |_| Some(("", true))),
             }
         };

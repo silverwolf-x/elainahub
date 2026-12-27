@@ -49,9 +49,18 @@ fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 enum Auth {
-    Key { key: HeaderValue, bearer: HeaderValue, only: Option<AuthHeader> },
-    Codex { bearer: HeaderValue, account: HeaderValue },
-    Claude { bearer: HeaderValue },
+    Key {
+        key: HeaderValue,
+        bearer: HeaderValue,
+        only: Option<AuthHeader>,
+    },
+    Codex {
+        bearer: HeaderValue,
+        account: HeaderValue,
+    },
+    Claude {
+        bearer: HeaderValue,
+    },
     /// 客户端自带的登录，由转发那一步从请求里取回。
     Client,
 }
@@ -72,7 +81,12 @@ pub fn header_value(text: &str) -> Result<HeaderValue, String> {
 }
 
 impl HeaderSet {
-    fn new(version: u32, config: &AccountConfig, preset: &str, secret: Option<&Secret>) -> Result<HeaderSet, AuthError> {
+    fn new(
+        version: u32,
+        config: &AccountConfig,
+        preset: &str,
+        secret: Option<&Secret>,
+    ) -> Result<HeaderSet, AuthError> {
         let bearer = |token: &str| header_value(&format!("Bearer {token}")).map_err(AuthError::Failed);
         let auth = match (config.kind, secret) {
             (AccountKind::ClientLogin, _) => Auth::Client,
@@ -276,7 +290,13 @@ pub struct Account {
 }
 
 impl Account {
-    fn new(channel: &Channel, config: &AccountConfig, secret: Option<Secret>, old: Option<&Account>, freed: &Arc<Notify>) -> Account {
+    fn new(
+        channel: &Channel,
+        config: &AccountConfig,
+        secret: Option<Secret>,
+        old: Option<&Account>,
+        freed: &Arc<Notify>,
+    ) -> Account {
         let version = old.map_or(1, |old| read(&old.live).version + 1);
         let mut state = State::default();
         if let Some(old) = old {
@@ -441,7 +461,10 @@ impl Account {
         }
         for (prefix, gate) in gates {
             for (model, _, block) in gate.cooling.active(now_ms) {
-                limit(if model.is_empty() { format!("地址 {prefix}") } else { format!("地址 {prefix} 的 {model}") }, block);
+                limit(
+                    if model.is_empty() { format!("地址 {prefix}") } else { format!("地址 {prefix} 的 {model}") },
+                    block,
+                );
             }
         }
         let retry_ms = self.retry_ms.load(Relaxed);
@@ -456,9 +479,11 @@ impl Account {
             Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.to_string() },
             None if s.token.busy => AccountStatus::Refreshing,
             None => match whole {
-                Some(b) => {
-                    AccountStatus::Cooling { until_ms: b.until_ms, rule: b.rule, reason: rules::describe(b.rule).into() }
-                }
+                Some(b) => AccountStatus::Cooling {
+                    until_ms: b.until_ms,
+                    rule: b.rule,
+                    reason: rules::describe(b.rule).into(),
+                },
                 None if full => AccountStatus::Full,
                 None => AccountStatus::Ready,
             },
@@ -472,7 +497,9 @@ impl Account {
         }
         let (key_tail, email, plan, token_expires_at_ms) = match &live.secret {
             Some(Secret::ApiKey(key)) => (key_tail(key), String::new(), String::new(), None),
-            Some(Secret::OAuth(t)) => (String::new(), t.email.clone(), t.plan.clone(), Some(t.expires_at_ms).filter(|at| *at != 0)),
+            Some(Secret::OAuth(t)) => {
+                (String::new(), t.email.clone(), t.plan.clone(), Some(t.expires_at_ms).filter(|at| *at != 0))
+            }
             None => Default::default(),
         };
         AccountView {
@@ -715,7 +742,8 @@ impl Pool {
                 let auth = self.auth(&a).await.map_err(|e| e.to_string())?;
                 let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
                 let client = self.0.upstreams.for_account(&channel, &a)?;
-                let result = discover::check_key(&client, &channel, |protocol, headers| auth.apply(protocol, headers)).await;
+                let result =
+                    discover::check_key(&client, &channel, |protocol, headers| auth.apply(protocol, headers)).await;
                 match &result {
                     Ok(_) => a.revive(),
                     Err(why) => a.state().last_error = self.0.secrets.mask(why.clone()),
@@ -801,9 +829,8 @@ impl Pool {
                 }
                 (Secret::OAuth(new), Some(Secret::OAuth(old))) if oauth::same_account(new, old) => {
                     let usable = !account.stopped.load(Relaxed);
-                    let known = new.refresh == old.refresh
-                        || new.origin == old.origin
-                        || self.0.spent(account, &new.refresh);
+                    let known =
+                        new.refresh == old.refresh || new.origin == old.origin || self.0.spent(account, &new.refresh);
                     let older = usable && new.expires_at_ms <= old.expires_at_ms;
                     return if known || older { Place::Keep(*id) } else { Place::Update(*id) };
                 }

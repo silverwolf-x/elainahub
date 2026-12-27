@@ -814,6 +814,7 @@ mod tests {
             path: "/chat/completions".into(),
             model: "m".into(),
             facts: ReqFacts::default(),
+            login: 0,
             stream: false,
             complete: true,
             body_bytes: 0,
