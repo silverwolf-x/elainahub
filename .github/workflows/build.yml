@@ -196,7 +196,7 @@ jobs:
           test -s dist/external.txt
           mkdir -p dist/app/data/plugins
           sed 's|.*|dist/plugins/&.dll|' dist/external.txt | xargs cp -t dist/app/data/plugins
-          cp LICENSE README.md dist/app/
+          cp LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
           touch dist/app/portable.txt
           stat -c '%n: %s 字节' dist/app/elainahub.exe dist/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
       # 三个包互不依赖，同时压缩。

@@ -287,7 +287,6 @@ const EN = {
   '名称，比如 laptop': 'Name, such as laptop',
   '能用的模型，一行一个。* 是全部': 'Models allowed, one per line. * means all',
   '窗口和网络': 'Window and network',
-  '关窗口时留在托盘': 'Keep running in the tray when closed',
   '监听地址': 'Listen address',
   '重启后生效。': 'Takes effect after a restart.',
   '现在用的是 {0}。': 'Now using {0}.',

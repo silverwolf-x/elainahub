@@ -18,13 +18,13 @@ permissions:
   actions: read
 
 jobs:
-  # 每台机器先做首次运行和托盘，再做自己那一份。分法写在 gui.ps1 开头。
+  # 每台机器先造数据，再做自己那一份。分法写在 gui.ps1 开头。
   gui:
     name: ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
-        part: [desk, window, looks, use]
+        part: [panel, installer]
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
@@ -75,18 +75,18 @@ jobs:
           run-id: ${{ steps.build.outputs.run || github.run_id }}
           github-token: ${{ github.token }}
       - name: Installers (current version, and a higher one to upgrade to)
-        if: matrix.part == 'looks'
+        if: matrix.part == 'installer'
         run: |
           set -euo pipefail
           mkdir -p dist/app/data/plugins
           cp dist/plugins/sample.dll dist/app/data/plugins/
-          cp LICENSE README.md dist/app/
+          cp LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
           export MSYS_NO_PATHCONV=1
           iscc='/c/Program Files (x86)/Inno Setup 6/ISCC.exe'
           "$iscc" /Qp /DAppVersion=0.0.1 'installer\elainahub.iss' & first=$!
           "$iscc" /Qp /DAppVersion=0.0.2 '/Odist\upgrade' 'installer\elainahub.iss'
           wait $first
-      - name: Drive the window, tray and installer
+      - name: Drive the tray, panel and installer
         shell: pwsh
         run: ./.github/scripts/gui.ps1 -Part ${{ matrix.part }} -Exe dist/app/elainahub.exe -Plugin dist/plugins/sample.dll -Setup dist/elainahub-setup-x64.exe -Upgrade dist/upgrade/elainahub-setup-x64.exe -Out gui-out
       - uses: actions/upload-artifact@v7
