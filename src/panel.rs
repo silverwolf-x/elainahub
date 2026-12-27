@@ -6,9 +6,9 @@ use tokio::sync::{broadcast::error::RecvError, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::MissedTickBehavior;
 
-use crate::sqlite::{Db, DbError, Value};
+use crate::sqlite::DbError;
 use crate::types::{AccountStatus, RequestFilter, UsageBy};
-use crate::{App, now_ms};
+use crate::{App, cost, now_ms};
 
 const TICK: Duration = Duration::from_millis(500);
 /// 每隔多少个 `TICK` 问一次防降智插件，合 10 秒。
@@ -94,6 +94,7 @@ fn live(app: &App, degraded: &[u32]) -> Live {
                 (AccountStatus::Restricted { reason }, _) => (1, format!("被上游限制：{reason}")),
                 _ if degraded.contains(&account.id) => (2, "Codex 降智，先用别的账号".to_owned()),
                 (_, Some(w)) => (3, format!("{} 额度已用 {}%", w.label, w.used_permille / 10)),
+                _ if account.balance.as_ref().is_some_and(|b| b.low) => (4, "余额不足".to_owned()),
                 _ => continue,
             };
             attention.push((rank, Attention { account: format!("{} · {}", channel.name, account.label), why }));
@@ -102,12 +103,6 @@ fn live(app: &App, degraded: &[u32]) -> Live {
     attention.sort_by_key(|(rank, _)| *rank);
     let attention = attention.into_iter().take(ATTENTION).map(|(_, one)| one).collect();
     Live { problem, running, attention }
-}
-
-/// 一笔都没算出价钱时为空，不显示成 0。
-fn dollars(db: &Db, sql: &str, values: &[Value<'_>]) -> Result<Option<f64>, DbError> {
-    let rows = db.rows(sql, values, |r| (r.int(0), r.int(1)))?;
-    Ok(rows.first().filter(|(priced, _)| *priced > 0).map(|(_, nano)| *nano as f64 / 1e9))
 }
 
 /// 今天的汇总和最近几条。O(今天的小时汇总行数)。
@@ -135,23 +130,17 @@ fn read(app: &App, live: Live) -> Result<Panel, DbError> {
         client: None,
         model: None,
         outcome: None,
+        origin: None,
     };
     let recent = store.list(&filter)?;
-    let priced = app.snapshot().plugins.listed().iter().any(|p| p.id == "ft-cost" && p.enabled && p.stopped.is_empty());
+    let plugins = app.snapshot().plugins.clone();
+    let ids: Vec<u64> = recent.iter().map(|r| r.id).collect();
     store.read(|db| {
-        let priced = priced && db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0;
-        if priced {
-            let sql = "SELECT sum(n) - sum(n_unpriced) - sum(n_unknown), sum(cost_nano) FROM ft_cost_hourly
-                WHERE hour >= ?1 / 3600000";
-            panel.cost = dollars(db, sql, &[Value::Int(from)])?;
-        }
+        panel.cost = cost::since(db, &plugins, from)?.and_then(|total| total.usd);
+        let costs = cost::of(db, &plugins, &ids)?;
         for r in recent {
-            let id = Value::Int(r.id as i64);
-            let sql = "SELECT sum(state NOT IN (2, 3)), sum(cost_nano) FROM ft_cost
-                WHERE time_ms = (?1 >> 10) AND request_id = ?1";
-            let cost = if priced { dollars(db, sql, &[id])? } else { None };
-            let client = db.rows("SELECT client FROM request WHERE id = ?1", &[id], |row| row.text(0))?;
-            let client = client.into_iter().next().filter(|c| !c.is_empty()).unwrap_or(r.plugin);
+            let client = Some(r.client).filter(|c| !c.is_empty()).unwrap_or(r.plugin);
+            let cost = costs.get(&r.id).and_then(|c| c.usd);
             panel.recent.push(Recent {
                 id: r.id,
                 client: if client.is_empty() { "网关".into() } else { client },

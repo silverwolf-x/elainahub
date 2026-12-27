@@ -256,7 +256,7 @@ class Mock(BaseHTTPRequestHandler):
             self.send(200, {"object": "list", "data": [{"id": m} for m in MODELS]})
         elif self.path == "/user/balance" and PORT == 9401:
             self.send(200, {"is_available": True, "balance_infos": [
-                {"currency": "CNY", "total_balance": "480.38"}, {"currency": "USD", "total_balance": "0.00"}]})
+                {"currency": "CNY", "total_balance": "0.38"}, {"currency": "USD", "total_balance": "0.00"}]})
         else:
             self.send(404, {"error": {"message": "not found"}})
 
@@ -295,7 +295,7 @@ try {
         $null = $app.Handle
         $script:started.Add($app)
         $admin = Wait-Until -what 'the address' -test { if ((Get-Content $printed -Raw) -match '#t=(\S+)') { $Matches[1] } }
-        foreach ($one in @{ name = '主力中转'; base_url = 'http://127.0.0.1:9400'; keys = 'sk-mock-1' }, @{ name = 'deepseek'; base_url = 'http://127.0.0.1:9401'; keys = 'sk-mock-2' }, @{ name = '名字特别特别长的备用中转站 long-name-relay'; base_url = 'http://127.0.0.1:9402'; keys = 'sk-mock-3' }) {
+        foreach ($one in @{ name = '主力中转'; base_url = 'http://127.0.0.1:9400'; keys = 'sk-mock-1' }, @{ name = 'deepseek'; base_url = 'http://127.0.0.1:9401'; keys = "sk-mock-2`nsk-mock-2b`nsk-mock-2c" }, @{ name = '名字特别特别长的备用中转站 long-name-relay'; base_url = 'http://127.0.0.1:9402'; keys = 'sk-mock-3' }) {
             $made = Invoke-Gateway POST '/api/upstreams' ($one + @{ allow_private = $true }) '' $admin
             Check "1 channel $($one.name)" ($made.status -eq 200) $(if ($made.status -ne 200) { $made.text })
         }
@@ -491,7 +491,7 @@ try {
             $app = Start-App
             $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
             Wait-Panel $hwnd
-            Start-Sleep -Seconds 2
+            Start-Sleep -Seconds 4
             $text = (Get-Names $hwnd) -join ' '
             Check $name ($text -match $expect) $text
             Save-Screen 'panel-problem' $hwnd

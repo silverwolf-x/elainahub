@@ -77,7 +77,8 @@ fn body(panel: &Panel, window: usize) -> View {
         all = all.child(card().gap(px(6.0)).children(panel.attention.iter().map(attention)));
     }
     if panel.recent.is_empty() {
-        return all.child(small("还没有请求。"));
+        let empty = view().flex_1().items_center().justify_center().gap(px(6.0));
+        return all.child(empty.child(text("还没有请求")).child(small("把客户端接到网关，发一句话，这里就会出现。")));
     }
     all.child(view().children(panel.recent.iter().map(|one| recent(one, window))))
 }

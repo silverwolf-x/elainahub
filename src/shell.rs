@@ -34,7 +34,7 @@ const CONTROL_MESSAGE: PCWSTR = w!("elainahub.control");
 const CONTROL_SHOW: usize = 0;
 const CONTROL_QUIT: usize = 1;
 /// 96 dpi 时的大小，屏幕放不下就缩。
-const SIZE: (i32, i32) = (380, 620);
+const SIZE: (i32, i32) = (380, 660);
 /// 点图标收起面板时，按下的那一刻窗口先失去焦点。这段时间内的按下算“收起”，不再打开。
 const TOGGLE: Duration = Duration::from_millis(250);
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
