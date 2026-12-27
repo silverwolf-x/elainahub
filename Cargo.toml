@@ -31,17 +31,21 @@ agent-claude-code = ["dep:agent-claude-code"]
 agent-codex = ["dep:agent-codex"]
 cache-check = ["dep:cache-check"]
 ft-affinity = ["dep:ft-affinity"]
+ft-anchor = ["dep:ft-anchor"]
 ft-bodies = ["dep:ft-bodies"]
 ft-cost = ["dep:ft-cost"]
 ft-empty-guard = ["dep:ft-empty-guard"]
 ft-facts = ["dep:ft-facts"]
+ft-fingerprint = ["dep:ft-fingerprint"]
 ft-headers = ["dep:ft-headers"]
 ft-key-budget = ["dep:ft-key-budget"]
+ft-lattice = ["dep:ft-lattice"]
 ft-loss-report = ["dep:ft-loss-report"]
 ft-model-check = ["dep:ft-model-check"]
 ft-quota-window = ["dep:ft-quota-window"]
 ft-scene = ["dep:ft-scene"]
 ft-turnstate = ["dep:ft-turnstate"]
+probe = ["dep:probe"]
 sample = ["dep:sample"]
 translate = ["dep:translate"]
 
@@ -54,12 +58,15 @@ bytes = "1"
 cache-check = { path = "plugins/cache-check", optional = true }
 elaina-plugin = { path = "sdk" }
 ft-affinity = { path = "plugins/ft-affinity", optional = true }
+ft-anchor = { path = "plugins/ft-anchor", optional = true }
 ft-bodies = { path = "plugins/ft-bodies", optional = true }
 ft-cost = { path = "plugins/ft-cost", optional = true }
 ft-empty-guard = { path = "plugins/ft-empty-guard", optional = true }
 ft-facts = { path = "plugins/ft-facts", optional = true }
+ft-fingerprint = { path = "plugins/ft-fingerprint", optional = true }
 ft-headers = { path = "plugins/ft-headers", optional = true }
 ft-key-budget = { path = "plugins/ft-key-budget", optional = true }
+ft-lattice = { path = "plugins/ft-lattice", optional = true }
 ft-loss-report = { path = "plugins/ft-loss-report", optional = true }
 ft-model-check = { path = "plugins/ft-model-check", optional = true }
 ft-quota-window = { path = "plugins/ft-quota-window", optional = true }
@@ -71,6 +78,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
 memchr = "2"
 percent-encoding = "2"
+probe = { path = "plugins/probe", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }
 serde = { version = "1", features = ["derive"] }
