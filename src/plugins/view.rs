@@ -214,7 +214,7 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             size: size_of::<TryView<'_>>() as u32,
             seq: t.seq,
             rule: t.rule,
-            partial: u8::from(f.partial),
+            partial: f.partial,
             stream: u8::from(f.transport == crate::types::Transport::Sse),
             status: t.status,
             channel: t.channel_id,

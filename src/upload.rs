@@ -1,19 +1,45 @@
 //! 客户端请求体的直通转发。收到一块就扫一遍、往上游送一块，已收到的块按引用计数保留到提交，换候选时重放。
-//! 时间 O(请求体)，不拷贝；保留的块最多 MAX_BODY 字节。
+//! 时间 O(请求体)，不拷贝；一个请求最多保留 MAX_BODY 字节，全进程最多 MAX_KEPT 字节。
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
 
 use bytes::Bytes;
 use hyper::StatusCode;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
+use tokio::runtime::Handle;
 
 use crate::scan::Scan;
 
 pub const MAX_BODY: u64 = 64 * 1024 * 1024;
+/// 全进程留着等重放的请求体，合起来最多这么多。
+const MAX_KEPT: u64 = 128 * 1024 * 1024;
+
+static KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// 占着的一份额度。不管请求怎么结束，丢掉它就归还。
+#[derive(Default)]
+struct Share(u64);
+
+impl Share {
+    /// 再占 `bytes` 字节。返回 false 表示全进程的额度不够了，什么都没占。
+    fn grow(&mut self, bytes: u64) -> bool {
+        let fits = |kept: u64| kept.checked_add(bytes).filter(|kept| *kept <= MAX_KEPT);
+        let taken = KEPT.try_update(Relaxed, Relaxed, fits).is_ok();
+        self.0 += if taken { bytes } else { 0 };
+        taken
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        KEPT.fetch_sub(self.0, Relaxed);
+    }
+}
 
 /// 客户端没有把一个能用的请求体发完：该回的状态码和原因。
 #[derive(Clone, Debug)]
@@ -30,6 +56,11 @@ impl Unread {
         Unread { status: StatusCode::PAYLOAD_TOO_LARGE, reason, gone: false }
     }
 
+    fn busy() -> Unread {
+        let reason = format!("正在处理的请求体合计超过 {} MiB，请稍后再试", MAX_KEPT >> 20);
+        Unread { status: StatusCode::TOO_MANY_REQUESTS, reason, gone: false }
+    }
+
     fn bad(reason: String) -> Unread {
         Unread { status: StatusCode::BAD_REQUEST, reason, gone: false }
     }
@@ -43,6 +74,8 @@ struct State {
     source: Option<Incoming>,
     chunks: Vec<Bytes>,
     keep: bool,
+    /// 长度已知的一开始就占满，未知的收一块占一块。
+    share: Share,
     received: u64,
     /// 分块编码的请求体要收完才知道长度。
     total: Option<u64>,
@@ -71,6 +104,8 @@ impl State {
                     self.received += chunk.len() as u64;
                     if self.received > MAX_BODY {
                         Unread::too_large()
+                    } else if self.keep && self.total.is_none() && !self.share.grow(chunk.len() as u64) {
+                        Unread::busy()
                     } else if let Err(reason) = self.scan.feed(&chunk) {
                         Unread::bad(reason.into())
                     } else {
@@ -91,7 +126,11 @@ impl State {
                 }
                 None => Unread::gone("请求体没有发完".into()),
             };
-            self.source = None;
+            if let Some(source) = self.source.take()
+                && !unread.gone
+            {
+                drain(source);
+            }
             let error = io::Error::other(unread.reason.clone());
             self.failed = Some(unread);
             return Poll::Ready(Some(Err(error)));
@@ -99,14 +138,20 @@ impl State {
     }
 }
 
-/// 读掉并丢弃剩下的请求体，仍受 MAX_BODY 限制。
-async fn discard(mut source: Incoming, mut received: u64) {
-    while received <= MAX_BODY {
-        match std::future::poll_fn(|cx| Pin::new(&mut source).poll_frame(cx)).await {
-            Some(Ok(frame)) => received += frame.data_ref().map_or(0, |d| d.len() as u64),
-            _ => return,
+/// 没收完就回了响应时，把剩下的请求体读掉并丢弃，最多再读 MAX_BODY。
+/// 直接关连接会让还在发送的客户端收到复位，看不到响应。
+fn drain(mut source: Incoming) {
+    // 运行时关闭时没有句柄，连接本来就要断。
+    let Ok(runtime) = Handle::try_current() else { return };
+    runtime.spawn(async move {
+        let mut dropped = 0;
+        while dropped <= MAX_BODY {
+            match std::future::poll_fn(|cx| Pin::new(&mut source).poll_frame(cx)).await {
+                Some(Ok(frame)) => dropped += frame.data_ref().map_or(0, |d| d.len() as u64),
+                _ => return,
+            }
         }
-    }
+    });
 }
 
 pub(crate) struct Upload(Mutex<State>);
@@ -114,13 +159,21 @@ pub(crate) struct Upload(Mutex<State>);
 impl Upload {
     pub(crate) fn new(source: Incoming, scan: Scan) -> Result<Arc<Upload>, Unread> {
         let total = source.size_hint().exact();
-        if total.is_some_and(|n| n > MAX_BODY) {
-            return Err(Unread::too_large());
+        let mut share = Share::default();
+        let refused = match total.unwrap_or(0) {
+            n if n > MAX_BODY => Some(Unread::too_large()),
+            n if !share.grow(n) => Some(Unread::busy()),
+            _ => None,
+        };
+        if let Some(unread) = refused {
+            drain(source);
+            return Err(unread);
         }
         Ok(Arc::new(Upload(Mutex::new(State {
             source: (total != Some(0)).then_some(source),
             chunks: Vec::new(),
             keep: true,
+            share,
             received: 0,
             total,
             scan,
@@ -197,19 +250,15 @@ impl Upload {
     pub(crate) fn release(&self) {
         let mut state = self.lock();
         state.keep = false;
+        state.share = Share::default();
         state.chunks = Vec::new();
     }
 }
 
 impl Drop for Upload {
-    /// 提前回了响应时把剩下的请求体读掉。直接关连接会让还在发送的客户端收到复位，看不到响应。
     fn drop(&mut self) {
-        let state = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
-        // 运行时关闭时没有句柄，连接本来就要断。
-        if let Some(source) = state.source.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(discard(source, state.received));
+        if let Some(source) = self.0.get_mut().unwrap_or_else(PoisonError::into_inner).source.take() {
+            drain(source);
         }
     }
 }

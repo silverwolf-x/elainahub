@@ -119,6 +119,7 @@ pub(super) fn state(app: &App) -> Value {
         "address": app.addr.to_string(),
         "allowed_hosts": config.allowed_hosts,
         "proxy": without_password(&config.proxy),
+        "replay_unknown": config.replay_unknown,
         "close_to_tray": config.close_to_tray,
         "storage": config.storage,
         "uptime_s": app.started.elapsed().as_secs(),

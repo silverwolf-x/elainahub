@@ -359,7 +359,7 @@ pub struct TryView<'a> {
     pub size: u32,
     pub seq: u8,
     pub rule: u8,
-    /// 1 表示事件超出上限，事实不完整。
+    /// 1 表示事件超出上限，事实不完整。2 表示响应压缩过，读不了。
     pub partial: u8,
     pub stream: u8,
     pub status: u16,

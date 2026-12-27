@@ -4,6 +4,8 @@ base_url = "https://api.anthropic.com"
 hosts = ["anthropic.com"]
 models = ["claude"]
 login_models = ["claude"]
+# 抄自 https://platform.claude.com/docs/en/about-claude/models/overview，2026-12-27。
+login_names = ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
 auth_header = "x-api-key"
 
 [endpoints]

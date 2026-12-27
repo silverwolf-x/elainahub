@@ -207,8 +207,10 @@ pub(crate) enum Unfit {
     Cooling(Block),
     /// 令牌过期了，刚刷新失败，这个时间之后再试。
     Token(i64),
-    /// 到了并发或每分钟上限，最早这时会空出来。
-    Full(i64),
+    /// 并发位都在用，最早这时会空出来。
+    Busy(i64),
+    /// 这一分钟的请求数到了上限，下一分钟再试。
+    Minute(i64),
 }
 
 struct Live {
@@ -399,14 +401,14 @@ impl Account {
     }
 
     /// 达到上限时返回最早什么时候会空出来。并发位说不准，按一秒后算。
-    pub(crate) fn full(&self, concurrency: u32, rpm: u32, now_ms: i64) -> Option<i64> {
+    pub(crate) fn full(&self, concurrency: u32, rpm: u32, now_ms: i64) -> Option<Unfit> {
         if concurrency != 0 && self.inflight.load(Relaxed) >= concurrency {
-            return Some(now_ms + 1000);
+            return Some(Unfit::Busy(now_ms + 1000));
         }
         let minute = now_ms / 60_000;
         let packed = self.minute.load(Relaxed);
         let full = rpm != 0 && packed >> 32 == minute as u64 && packed as u32 >= rpm;
-        full.then(|| (minute + 1) * 60_000)
+        full.then(|| Unfit::Minute((minute + 1) * 60_000))
     }
 
     /// 最满窗口的千分比和重置时间。不知道时是 `(u16::MAX, 0)`。

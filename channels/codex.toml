@@ -5,6 +5,21 @@ base_url = "https://chatgpt.com/backend-api/codex"
 hosts = ["chatgpt.com"]
 marks = ["codex"]
 login_models = ["gpt", "o1", "o3", "o4", "codex"]
+# 抄自 openai/codex 的 codex-rs/models-manager/models.json（219674a，2026-12-11）里公开显示的模型。
+login_names = [
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-5.5",
+]
 auth_header = "bearer"
 
 [endpoints]

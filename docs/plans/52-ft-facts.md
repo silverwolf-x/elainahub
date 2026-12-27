@@ -34,7 +34,7 @@
 事实不下结论。注明「上游自报，可被中转改写」。
 
 ## 失败路径
-事件超 256 KiB：丢该事件并记 `partial`。JSON 解析失败：字段留空并累加解析错误计数。上游忽略 `accept-encoding: identity` 返回压缩体：记「无法读取」。客户端中断：按已收事件落库。
+事件超 256 KiB：丢该事件并记 `partial`。JSON 解析失败：字段留空并累加解析错误计数。上游忽略 `accept-encoding: identity` 返回压缩体：完整性一栏写「无法读取」（`partial` 为 2）。客户端中断：按已收事件落库。
 
 ## 文件
 `src/scan.rs`、`src/proxy.rs`、新 `src/tap.rs`、`plugins/ft-facts/`、存储、`src/types.rs`。

@@ -414,12 +414,13 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     }
     let mut config = Config { next_id: root.number("next_id", 1u32, "1 到 4294967295")?, ..Config::default() };
     if let Some(server) = root.child("server")? {
-        server.known(&["listen", "allowed_hosts", "proxy"])?;
+        server.known(&["listen", "allowed_hosts", "proxy", "replay_unknown"])?;
         let listen = server.text("listen")?;
         config.listen = if listen.is_empty() { DEFAULT_LISTEN.into() } else { listen };
         check_listen(&config.listen).map_err(|e| server.wrong("listen", e))?;
         config.allowed_hosts = server.list("allowed_hosts")?.unwrap_or_default();
         config.proxy = proxy(&server, secret)?;
+        config.replay_unknown = server.flag("replay_unknown")?.unwrap_or(true);
     }
     if let Some(window) = root.child("window")? {
         window.known(&["close_to_tray"])?;
