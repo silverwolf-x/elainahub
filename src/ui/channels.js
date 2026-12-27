@@ -217,16 +217,16 @@ function addBox() {
     if (!made.login) toast(t('渠道已添加'));
   };
   const byPreset = login => run(key, async () => finish(await api('POST', 'upstreams', { preset: chosen.id, login, ...((login === 'api_key' || login === 'setup_token') && { keys }) })));
-  const plain = detect => run(key, async () => {
+  // 渠道先建好，检测在网关后台做，模型和余额随后出现；检测失败会出横幅。
+  const plain = () => run(key, async () => {
     if (!url) throw new Error(t('没认出地址。把地址和密钥一起粘进来。'));
-    const found = detect ? await api('POST', 'discover', { base_url: url, key: keys.split('\n')[0] || undefined }) : undefined;
-    await finish(await api('POST', 'upstreams', { name: hostOf(url), base_url: found?.base_url || url, keys, discovery: found }));
+    await finish(await api('POST', 'upstreams', { name: hostOf(url), base_url: url, keys }));
   });
   const typedKey = chosen && chosen.logins?.some(one => one === 'api_key' || one === 'setup_token');
   const names = { oauth: t('账号登录'), api_key: 'API key', setup_token: t('长期令牌'), client: t('用客户端的登录') };
   return h('form.box.pad.stack.addbox', { key: 'addbox', onsubmit: event => {
     event.preventDefault();
-    if (!chosen) plain(true);
+    if (!chosen) plain();
     else if (typedKey) byPreset(keys.startsWith('sk-ant-oat') ? 'setup_token' : 'api_key');
   } },
     h('div.chips', state.presets.filter(preset => preset.base_url).map(preset => h('button.chip', { type: 'button', key: preset.id, 'aria-pressed': String(preset === chosen), class: preset === chosen ? 'on' : '', onclick: () => {
@@ -238,8 +238,8 @@ function addBox() {
     ((!chosen || typedKey) && (pasted || keys)) && field(t('密钥'), input(key, 'keys', { value: keys, type: 'password' })),
     trouble(key),
     chosen ? h('div.row', (chosen.logins || ['api_key']).map(login => h('button', { type: 'button', key: login, class: (keys ? login === 'api_key' : login === 'oauth') ? 'primary' : '', disabled: busy(key), onclick: () => byPreset(login) }, names[login] || login)))
-      : h('div.row', h('button.primary', { disabled: busy(key) }, busy(key) ? t('正在检测…') : t('添加')),
-        ops.get(key)?.error && url && h('button', { type: 'button', onclick: () => plain(false) }, t('不检测，直接添加'))),
+      : h('div.row', h('button.primary', { disabled: busy(key) }, busy(key) ? t('正在添加…') : t('添加'))),
+    busy(key) && chosen && h('p.sub', { role: 'status' }, t('正在建渠道，登录窗口马上打开…')),
     chosen?.logins?.includes('oauth') && h('p.sub', RISK()));
 }
 // 从随手粘的一段里认出地址和密钥：裸文字、环境变量、JSON 都行。时间 O(文字长)。

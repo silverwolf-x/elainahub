@@ -91,7 +91,7 @@ function endpoints(channel) {
   }));
 }
 
-const health = recent => recent?.length > 0 && h('span.health', { role: 'img', 'aria-label': t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length), title: t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length) },
+const health = recent => (recent?.length > 1 || recent?.[0] === false) && h('span.health', { role: 'img', 'aria-label': t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length), title: t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length) },
   recent.map(ok => h('i', { class: ok ? 'ok' : 'bad' })));
 
 function condition(account) {

@@ -215,7 +215,11 @@ pub(crate) async fn forward(
         let message = if snapshot.routes.is_off(&req.model) {
             format!("模型 {} 已停用", req.model)
         } else {
-            format!("没有渠道提供模型 {}", req.model)
+            let checking = snapshot.config.channels.iter().find(|c| c.enabled && c.discovery.endpoints.is_empty());
+            match checking {
+                Some(c) => format!("没有渠道提供模型 {}；渠道「{}」还没检测好，请稍后再试", req.model, c.name),
+                None => format!("没有渠道提供模型 {}", req.model),
+            }
         };
         return reject(log, StatusCode::NOT_FOUND, message);
     };
