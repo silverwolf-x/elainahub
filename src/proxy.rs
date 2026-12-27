@@ -31,7 +31,7 @@ use crate::types::{
     AccountKind, AccountStatus, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
 use crate::upload::{SendBody, Unread, Upload};
-use crate::{App, Snapshot, now_ms};
+use crate::{App, Snapshot, chain, now_ms, proxy_for};
 
 const FIRST_EVENT: Duration = Duration::from_secs(120);
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
@@ -69,9 +69,9 @@ impl Engine {
 }
 
 /// 一次推理请求。已经过鉴权，凭据已经拿走。
-pub(crate) struct Call {
+pub(crate) struct Call<'a> {
     pub(crate) id: u64,
-    pub(crate) client: Arc<crate::Client>,
+    pub(crate) client: &'a crate::Client,
     pub(crate) protocol: Protocol,
     pub(crate) agent: u8,
     pub(crate) method: Method,
@@ -120,7 +120,7 @@ fn generates(path: &str) -> bool {
 pub(crate) async fn forward(
     engine: &Arc<Engine>,
     snapshot: &Arc<Snapshot>,
-    call: Call,
+    call: Call<'_>,
     body: Incoming,
 ) -> Response<Body> {
     let start = Instant::now();
@@ -532,8 +532,8 @@ impl Flow<'_> {
                 }
             }
         }
-        let own_proxy = account.config();
-        let proxy = if own_proxy.proxy.is_empty() { &channel.proxy } else { &own_proxy.proxy };
+        let own = account.config();
+        let proxy = proxy_for(&self.snapshot.config, &channel, &own.proxy);
         let request = upstream_uri(&format!("{prefix}{path}"), why == REPLAY, &mut headers).map(|uri| {
             let mut request = Request::new(body);
             *request.method_mut() = self.method.clone();
@@ -637,7 +637,7 @@ impl Flow<'_> {
                 } else {
                     Lost::Timeout
                 };
-                Err((lost, format!("上游连接失败：{}", error_chain(&e))))
+                Err((lost, format!("上游连接失败：{}", chain(&e))))
             }
         }
     }
@@ -1142,15 +1142,4 @@ async fn read_error(answer: &mut Answer) {
         }
     }
     answer.error = text.into();
-}
-
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut text = e.to_string();
-    let mut source = e.source();
-    while let Some(s) = source {
-        text.push('：');
-        text.push_str(&s.to_string());
-        source = s.source();
-    }
-    text
 }

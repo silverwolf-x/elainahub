@@ -1,5 +1,4 @@
 //! 监听、鉴权、拆凭据和分派。
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::IpAddr;
@@ -8,7 +7,6 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aws_lc_rs::digest;
 use bytes::Bytes;
 use elaina_plugin::{agent, operation};
 use http_body_util::Full;
@@ -38,6 +36,7 @@ const ANTHROPIC_BETA: &str = "anthropic-beta";
 pub(crate) enum Body {
     Full(Full<Bytes>),
     Proxied(Box<Relay>),
+    Live(admin::live::Feed),
 }
 
 impl Body {
@@ -54,6 +53,7 @@ impl HttpBody for Body {
         match self.get_mut() {
             Body::Full(full) => Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {}))),
             Body::Proxied(relay) => relay.poll_frame(cx),
+            Body::Live(feed) => feed.poll(cx).map(|chunk| chunk.map(|bytes| Ok(Frame::data(bytes)))),
         }
     }
 
@@ -61,6 +61,7 @@ impl HttpBody for Body {
         match self {
             Body::Full(full) => full.is_end_stream(),
             Body::Proxied(relay) => relay.is_end_stream(),
+            Body::Live(_) => false,
         }
     }
 
@@ -68,6 +69,7 @@ impl HttpBody for Body {
         match self {
             Body::Full(full) => full.size_hint(),
             Body::Proxied(relay) => relay.size_hint(),
+            Body::Live(_) => SizeHint::default(),
         }
     }
 }
@@ -151,42 +153,22 @@ impl Client {
     }
 }
 
-type Digest = [u8; 32];
-
-fn digest_of(key: &[u8]) -> Digest {
-    let mut out = [0; 32];
-    out.copy_from_slice(digest::digest(&digest::SHA256, key).as_ref());
-    out
-}
-
-/// 按密钥的 SHA-256 查客户端。O(1)，查找的耗时也不会透露密钥对了几位。
-#[derive(Default)]
-pub(crate) struct Clients(HashMap<Digest, Arc<Client>>);
-
-impl FromIterator<Client> for Clients {
-    fn from_iter<T: IntoIterator<Item = Client>>(clients: T) -> Clients {
-        Clients(clients.into_iter().map(|c| (digest_of(c.key.as_bytes()), Arc::new(c))).collect())
-    }
-}
-
-impl Clients {
-    fn find(&self, key: &[u8]) -> Option<&Arc<Client>> {
-        self.0.get(&digest_of(key))
-    }
-}
-
 fn bearer(value: &HeaderValue) -> Option<&[u8]> {
     let (scheme, token) = value.as_bytes().split_at_checked(7)?;
     scheme.eq_ignore_ascii_case(b"bearer ").then(|| token.trim_ascii())
 }
 
 /// 从五个位置取密钥，任何一处对上都算。
-fn authorize<'a>(headers: &HeaderMap, query: Option<&str>, clients: &'a Clients) -> Option<&'a Arc<Client>> {
+fn authorize<'a>(headers: &HeaderMap, query: Option<&str>, snapshot: &'a Snapshot) -> Option<&'a Client> {
     let named =
         ["x-elaina-key", "x-api-key", "x-goog-api-key"].map(|name| headers.get(name).map(HeaderValue::as_bytes));
     let in_header = named.into_iter().chain([headers.get(AUTHORIZATION).and_then(bearer)]).flatten();
     let in_query = query.into_iter().flat_map(|q| q.split('&')).filter_map(|p| p.strip_prefix("key="));
-    in_header.chain(in_query.map(str::as_bytes)).find_map(|key| clients.find(key))
+    in_header.chain(in_query.map(str::as_bytes)).find_map(|key| client_of(snapshot, key))
+}
+
+fn client_of<'a>(snapshot: &'a Snapshot, key: &[u8]) -> Option<&'a Client> {
+    snapshot.client(std::str::from_utf8(key).ok()?)
 }
 
 fn is_credential(name: &str) -> bool {
@@ -197,7 +179,7 @@ fn is_credential(name: &str) -> bool {
 
 /// 把所有凭据移出 `headers`。以后任何转发和记录都从没有凭据的头出发，忘了删也不会漏。
 /// 第二项是客户端自己的登录，只有登录直通的账号拿得到。
-fn take_credentials(headers: &mut HeaderMap, clients: &Clients) -> (HeaderMap, Login) {
+fn take_credentials(headers: &mut HeaderMap, snapshot: &Snapshot) -> (HeaderMap, Login) {
     let names: Vec<HeaderName> = headers.keys().filter(|name| is_credential(name.as_str())).cloned().collect();
     let mut credentials = HeaderMap::with_capacity(names.len());
     for name in names {
@@ -212,7 +194,7 @@ fn take_credentials(headers: &mut HeaderMap, clients: &Clients) -> (HeaderMap, L
             .filter(|value| {
                 // `sk-ant-oat` 是 Claude 登录，其余 `sk-` 开头的是 API 密钥。
                 bearer(value).is_some_and(|token| {
-                    clients.find(token).is_none() && (!token.starts_with(b"sk-") || token.starts_with(b"sk-ant-oat"))
+                    client_of(snapshot, token).is_none() && (!token.starts_with(b"sk-") || token.starts_with(b"sk-ant-oat"))
                 })
             })
             .cloned(),
@@ -253,8 +235,9 @@ fn agent_of(headers: &HeaderMap) -> u8 {
     }
 }
 
-/// 只认 IP 地址、本机名和 Docker 里指回宿主机的名字。恶意网页能把自己的域名解析到本机，但改不了 Host。
-fn host_allowed(headers: &HeaderMap) -> bool {
+/// 只认 IP 地址、本机名、Docker 里指回宿主机的名字，以及用户允许的名字。
+/// 恶意网页能把自己的域名解析到本机，但改不了 Host。
+fn host_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
     static MACHINE: LazyLock<String> =
         LazyLock::new(|| std::env::var("COMPUTERNAME").unwrap_or_default().to_ascii_lowercase());
     let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else { return false };
@@ -265,6 +248,7 @@ fn host_allowed(headers: &HeaderMap) -> bool {
         || name == "localhost"
         || name == "host.docker.internal"
         || !machine.is_empty() && name.strip_suffix(".local").unwrap_or(&name) == machine
+        || allowed.iter().any(|h| h.eq_ignore_ascii_case(host) || h.eq_ignore_ascii_case(&name))
 }
 
 fn model_list(names: &[String]) -> Value {
@@ -322,20 +306,20 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     if !lists_models && target.is_none() {
         return refuse(StatusCode::NOT_FOUND, "未知路径");
     }
-    if !host_allowed(&headers) {
-        return refuse(StatusCode::FORBIDDEN, "Host 不是本机地址，已拒绝");
+    let snapshot = engine.app.snapshot();
+    if !host_allowed(&headers, &snapshot.config.allowed_hosts) {
+        return refuse(StatusCode::FORBIDDEN, "Host 不是本机地址，已拒绝。反向代理用的名字要加进 allowed_hosts");
     }
     if headers.contains_key(ORIGIN) {
         return refuse(StatusCode::FORBIDDEN, "推理接口不接受网页发来的请求");
     }
-    let snapshot = engine.app.snapshot();
-    let Some(client) = authorize(&headers, uri.query(), &snapshot.clients) else {
+    let Some(client) = authorize(&headers, uri.query(), &snapshot) else {
         return refuse(StatusCode::UNAUTHORIZED, "网关密钥无效");
     };
     if client.config.role != Role::Inference {
         return refuse(StatusCode::FORBIDDEN, "检测密钥不能用来推理");
     }
-    let (credentials, login) = take_credentials(&mut headers, &snapshot.clients);
+    let (credentials, login) = take_credentials(&mut headers, &snapshot);
     let agent = agent_of(&headers);
     let Some((protocol, path)) = target.filter(|_| !lists_models) else {
         return list_models(&snapshot, client, id, agent, headers);
@@ -343,7 +327,7 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     let query = uri.query().unwrap_or_default().split('&').filter(|p| !p.starts_with("key="));
     let call = Call {
         id,
-        client: client.clone(),
+        client,
         protocol,
         agent,
         method,
@@ -377,6 +361,7 @@ async fn route(engine: &Arc<Engine>, request: Request<Incoming>) -> Response<Bod
 pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: watch::Receiver<bool>) {
     let engine = Arc::new(Engine::new(app));
     let (alive, mut drained) = mpsc::channel::<()>(1);
+    let mut failing = false;
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
@@ -385,14 +370,22 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
         let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(e) => {
-                eprintln!("接受连接失败：{e}");
+                engine.app.notices.raise(
+                    "error",
+                    "accept",
+                    format!("接不了新连接：{e}。客户端可能连不上网关。"),
+                    format!("Cannot accept new connections: {e}. Clients may fail to connect."),
+                );
+                failing = true;
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };
-        if let Err(e) = stream.set_nodelay(true) {
-            eprintln!("设置 TCP_NODELAY 失败：{e}");
+        if std::mem::take(&mut failing) {
+            engine.app.notices.clear("accept");
         }
+        // 只有连接已经断了才会失败，后面读的时候自然会发现。
+        let _ = stream.set_nodelay(true);
         let engine = engine.clone();
         let alive = alive.clone();
         let mut stopped = stopped.clone();
@@ -417,8 +410,6 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
     }
     drop(listener);
     drop(alive);
-    // 所有连接任务丢掉发送端后 recv 返回 None。超时的由运行时关闭时中止。
-    if tokio::time::timeout(Duration::from_secs(3), drained.recv()).await.is_err() {
-        eprintln!("仍有请求未完成，强制结束");
-    }
+    // 所有连接任务丢掉发送端后 recv 返回 None。超时的由运行时关闭时中止，日志里记成取消。
+    let _ = tokio::time::timeout(Duration::from_secs(3), drained.recv()).await;
 }

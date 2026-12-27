@@ -214,7 +214,8 @@ fn failover_stream_usage_and_restart() {
         let path = format!("/api/channels/{id}");
         api.admin(&gateway, "PATCH", &path, json!({"aliases": {"my-alias": "real-model"}}));
     }
-    let key = api.admin(&gateway, "GET", "/api/state", json!(null))["client_key"].as_str().expect("key").to_owned();
+    let key =
+        api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"].as_str().expect("key").to_owned();
 
     let base = gateway.url().split_once("/#t=").expect("url").0.to_owned();
     // 大到要分多次收，重放和替换模型名时要跨块。
