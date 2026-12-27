@@ -408,6 +408,10 @@ const EN = {
   '还没测过': 'Not checked yet',
   '排队等检测…': 'Waiting to be checked…',
   '检测没成功：{0}': 'The check did not succeed: {0}',
+  '检测没成功': 'Check failed',
+  '{0}自动再试': 'Retries {0}',
+  '把跳转后的网址粘到这里': 'Paste the final address here',
+  '还没有模型，暂时测不了': 'No models yet, so it cannot be tested',
   '花费未知': 'cost unknown',
   '看请求记录': 'View requests',
   '正常': 'Normal',
@@ -867,6 +871,30 @@ const RELAYED = {
   'HTTP {0} 跳转到别处，请检查地址': 'HTTP {0} redirects elsewhere; check the address',
   'HTTP {0} 返回网页': 'HTTP {0} returned a web page',
   '无法连接上游：{0}': 'Cannot connect to the upstream: {0}',
+  '对方拒绝连接': 'connection refused',
+  '连接超时': 'connection timed out',
+  '连接被对方断开': 'connection reset by the other side',
+  '连接提前关闭': 'connection closed early',
+  '网络不通': 'network unreachable',
+  '建立连接超过 {0} 秒': 'connecting took more than {0} s',
+  '代理拒绝转发，或中途断开': 'the proxy refused to forward or dropped the connection',
+  '上游的证书已过期': 'the upstream certificate has expired',
+  '上游的证书不是受信任的机构签发的': 'the upstream certificate is not from a trusted authority',
+  '上游的证书和域名不符': 'the upstream certificate does not match the domain',
+  '上游的证书无效': 'invalid upstream certificate',
+  '对方不是 HTTPS 服务，地址可能要写成 http://': 'not an HTTPS service; the address may need http://',
+  'TLS 握手失败': 'TLS handshake failed',
+  '对方没有返回完整的响应就断开了': 'disconnected before the full response',
+  '对方返回的不是有效的 HTTP 响应': 'not a valid HTTP response',
+  '等待响应超时': 'timed out waiting for the response',
+  '协议转换': 'Protocol conversion',
+  '第 {0} 行起不是完整的 JSON，请粘贴整个文件': 'Not complete JSON from line {0}; paste the whole file',
+  '里面没有账号': 'No account in it',
+  '不是 Codex、Claude Code 或 CLIProxyAPI 的账号文件': 'Not a Codex, Claude Code or CLIProxyAPI account file',
+  '缺少刷新令牌，导入后用不了多久就会失效': 'No refresh token; the import would soon stop working',
+  '这一行没有密钥': 'No key on this line',
+  '密钥里有空格或引号，多半是多复制了别的文字': 'The key has spaces or quotes; probably extra text was copied',
+  '这把密钥已经有了，是账号 {0}': 'This key already exists as account {0}',
   '该端点拒绝了密钥': 'The endpoint refused the key',
   '接口校验了请求字段': 'The endpoint validated the request fields',
   '无可用模型名，未确认（{0}）': 'No model name to try, unconfirmed ({0})',
@@ -988,7 +1016,9 @@ function relayed(text) {
   return text;
 }
 // 清单和后端给的双语文字。
-const said = text => typeof text === 'object' && text !== null ? String((lang === 'en' ? text.en || text.zh : text.zh || text.en) || '') : text === undefined || text === null ? '' : String(text);
+// 英文句子里夹着的中文原因（横幅把原因原样拼进去）逐段换掉。
+const english = text => text.replace(/[一-龥][^"]*?(?=\. [A-Z]|\.$|; |$)/g, relayed);
+const said = text => typeof text === 'object' && text !== null ? (lang === 'en' ? english(String(text.en || text.zh || '')) : String(text.zh || text.en || '')) : text === undefined || text === null ? '' : String(text);
 
 const round2 = value => value >= 100 ? Math.round(value) : Number(value.toFixed(value >= 10 ? 1 : 2));
 const num = value => typeof value === 'number' ? value.toLocaleString('en-US', { maximumFractionDigits: 4 }) : String(value ?? '—');

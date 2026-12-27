@@ -182,6 +182,8 @@ struct Job {
     failed: u32,
     /// 到点就开始。正在检测，或不再重试时是空的。
     due: Option<Instant>,
+    /// 同一个时刻的毫秒时间戳，给页面看。
+    retry_ms: i64,
     /// 正在检测，从什么时候开始的。
     since: Option<Instant>,
     /// 上次怎么失败的。
@@ -207,7 +209,8 @@ fn keep(app: &App, id: u32, found: Found) -> Result<(), EditError> {
 /// 一次检测结束：存下结果，或记下原因，定下什么时候再试。
 fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>, JoinError>) {
     let done = match found {
-        Ok(Ok(found)) => keep(app, id, found).map_err(|e| Broken::later(Fault::Internal, e.to_string())),
+        // 检测通了，之前查余额留下的错就过时了。
+        Ok(Ok(found)) => keep(app, id, found).inspect(|()| app.pool.forget_balance(id, true)).map_err(|e| Broken::later(Fault::Internal, e.to_string())),
         Ok(Err(broken)) => Err(broken),
         // 出错的位置由 `report_panic` 另外报出来。
         Err(_) => Err(Broken::fixed(Fault::Internal, "检测时程序内部出错")),
@@ -219,8 +222,12 @@ fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>
         ..broken
     });
     if job.broken.as_ref().is_some_and(|broken| broken.again) {
-        job.due = Some(Instant::now() + RETRY_FIRST.saturating_mul(1 << job.failed).min(RETRY_LONGEST));
+        let wait = RETRY_FIRST.saturating_mul(1 << job.failed).min(RETRY_LONGEST);
+        job.due = Some(Instant::now() + wait);
+        job.retry_ms = crate::now_ms() + i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
         job.failed += 1;
+    } else {
+        job.retry_ms = 0;
     }
 }
 
@@ -236,7 +243,8 @@ fn publish(app: &App, config: &Config, jobs: &BTreeMap<u32, Job>, now: Instant) 
             _ => continue,
         };
         let (cause, reason) = job.broken.as_ref().map(|b| (b.cause.clone(), b.why.clone())).unzip();
-        checks.insert(id, Check { state, account: job.account, cause, reason: reason.unwrap_or_default() });
+        let retry_ms = if state == "failed" { job.retry_ms } else { 0 };
+        checks.insert(id, Check { state, account: job.account, cause, reason: reason.unwrap_or_default(), retry_ms });
         if let (Some(broken), Some(channel)) = (&job.broken, config.channel(id)) {
             let trouble = Trouble {
                 name: channel.name.clone(),
@@ -279,7 +287,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             let proxy = proxy_for(&config, channel, "");
             let mark = format!("{}\n{key}\n{proxy}\n{}", channel.base_url, channel.allow_private);
             let mark = app.secrets.fingerprint(mark.as_bytes());
-            let fresh = || Job { mark, account, failed: 0, due: Some(now), since: None, broken: None };
+            let fresh = || Job { mark, account, failed: 0, due: Some(now), retry_ms: 0, since: None, broken: None };
             let job = jobs.entry(id).or_insert_with(fresh);
             if job.mark != mark {
                 *job = fresh();

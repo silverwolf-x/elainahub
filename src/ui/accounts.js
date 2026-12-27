@@ -71,6 +71,7 @@ function accountRow(channel, account, guard) {
     h('div.row', h('span.dot', { class: dot }), h('button.plain.wrap.grow', { onclick: () => accountDialog(channel.id, account.id) }, labelOf(account.label)),
       account.kind !== 'client_login' && h('button', { disabled: busy(test) || (account.kind === 'api_key' && !model), onclick: () => tryModel(test, channel, '', account) }, busy(test) ? t('正在测…') : t('测试')),
       setter(account.enabled, t('启用 {0}', labelOf(account.label)), at('upstream', channel.id, 'account', account.id, 'enabled'))),
+    account.kind === 'api_key' && !model && h('span.sub', t('还没有模型，暂时测不了')),
     h('span.sub.wrap', [text, kindOf(account), account.plan, account.key_tail && '…' + account.key_tail, expiry(account)].filter(Boolean).join(' · ')),
     dot === 'bad' && why && h('span.sub.wrap', why),
     account.notice && h('span.err.sub.wrap', account.notice),
@@ -196,7 +197,7 @@ function accountDialog(channelId, id) {
   });
 }
 
-const reasons = list => list.map(([which, why]) => h('li', which + t('：') + why));
+const reasons = list => list.map(([which, why]) => h('li', which + t('：'), why));
 function report(done) {
   const dialog = openDialog({
     title: () => t('导入结果'),
@@ -274,7 +275,7 @@ function loginDialog(channelId, only, started, fresh) {
           run(key, async () => {
             now = { ...now, ...await api('POST', 'login/' + encodeURIComponent(now.ticket) + '/callback', { url: typed(key, 'url') || '' }) };
           });
-        } }, field(t('没有自动回来？把跳转后的网址粘到这里'), input(key, 'url', { required: true })), h('div.foot', h('button', { disabled: busy(key) }, t('提交网址'))))),
+        } }, field(t('把跳转后的网址粘到这里'), input(key, 'url', { required: true })), h('div.foot', h('button', { disabled: busy(key) }, t('提交网址'))))),
         h('p.dim', { role: 'status' }, t('正在等你登录…')))
         : h('div.row', buttons())),
   });

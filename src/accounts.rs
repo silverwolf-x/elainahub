@@ -729,7 +729,12 @@ impl Pool {
         for account in old.values().filter(|a| !core.current(a)) {
             core.forget_stopped(account);
         }
-        *write(&core.channels) = channels.iter().map(|c| (c.id, Arc::new(c.clone()))).collect();
+        let new = channels.iter().map(|c| (c.id, Arc::new(c.clone()))).collect();
+        let before = std::mem::replace(&mut *write(&core.channels), new);
+        // 地址改了，读过的余额是旧地址的。
+        for channel in channels.iter().filter(|c| before.get(&c.id).is_some_and(|old| old.base_url != c.base_url)) {
+            self.forget_balance(channel.id, false);
+        }
         lock(&core.gates).retain(|id, _| channels.iter().any(|c| c.id == *id));
         core.wake.notify_one();
     }
@@ -799,6 +804,16 @@ impl Pool {
         self.0.refreshed(&a, version, true).await.map_err(|e| e.to_string())
     }
 
+    /// 丢掉这个渠道读过的余额，下一轮重新查。`failed` 时只丢读失败的。O(账号数)。
+    pub(crate) fn forget_balance(&self, channel: u32, failed: bool) {
+        for a in read(&self.0.accounts).values().filter(|a| a.channel == channel) {
+            let mut state = a.state();
+            if !failed || state.balance.as_ref().is_some_and(|b| b.error.is_some()) {
+                (state.balance, state.balance_failed) = (None, 0);
+            }
+        }
+    }
+
     /// 现在就查一次余额。只有用密钥的账号有余额；结果（包括查不到的原因）记在账号上。
     pub async fn balance(&self, id: u32) -> Result<Balance, String> {
         let a = self.find(id)?;
@@ -811,6 +826,10 @@ impl Pool {
         let (base, _) = discover::normalize(&channel.base_url)?;
         let last = a.state().balance.as_ref().map_or("", |b| b.source);
         let mut found = balance::read(&client, &base, &key, last).await;
+        // 读的时候地址改了，这次读到的是旧地址的。
+        if read(&self.0.channels).get(&a.channel).is_none_or(|now| now.base_url != channel.base_url) {
+            return Ok(found);
+        }
         let mut state = a.state();
         if found.error.is_some() {
             state.balance_failed = state.balance_failed.saturating_add(1);

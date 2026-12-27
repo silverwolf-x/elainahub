@@ -162,6 +162,8 @@ pub struct Check {
     /// 上次没成的原因，和它的说明。
     pub cause: Option<Fault>,
     pub reason: String,
+    /// 什么时候自动再试（毫秒时间戳）。0 表示不会。
+    pub retry_ms: i64,
 }
 
 /// 渠道用不了是哪一类原因。同一类的渠道并成一条横幅，界面也按它判断，不认文字。

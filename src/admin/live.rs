@@ -74,10 +74,12 @@ impl Seen {
         let revision = app.config().revision;
         let checks = app.checks().clone();
         // 检测进度变了，页面也要重读一次。
-        if revision != self.revision || checks != self.checks {
+        let checked = checks != self.checks;
+        if revision != self.revision || checked {
             self.revision = revision;
             self.checks = checks;
-            push(app, "config", json!({ "revision": revision }));
+            // 检测进度变了版本号不变，要另外说一声，页面才会重读。
+            push(app, "config", json!({ "revision": revision, "checks": checked }));
         }
         let accounts = accounts(app);
         for (id, view) in &accounts {

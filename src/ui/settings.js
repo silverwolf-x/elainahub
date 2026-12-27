@@ -41,7 +41,7 @@ function clientRow(client) {
   const today = usage.data?.items.find(row => row.key === client.id || row.name === client.id);
   return h('tr', { key: client.id, onclick: event => event.target.closest('button,a,.q') || clientPanel(client) },
     h('td', h('button.plain.wrap', { title: t('修改'), onclick: () => clientPanel(client) }, client.id), client.role === 'detector' && [' ', badge(t('检测专用'), 'calm')], trouble(key)),
-    h('td.q', client.usable ? h('div.row', h('span.mono.grow', showing || '••••' + client.key_tail),
+    h('td.q', client.usable ? h('div.row', h('span.mono.grow.secret', showing || '••••' + client.key_tail),
       h('button', { disabled: busy(key), onclick: () => run(key, async () => {
         if (showing) shownKeys.delete(client.id);
         else shownKeys.set(client.id, await keyOf(client.id));

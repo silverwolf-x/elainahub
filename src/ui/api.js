@@ -232,7 +232,7 @@ function frame(text) {
 const heard = {
   hello: body => body.revision !== state.revision && refresh(),
   config: body => {
-    if (body.revision !== state.revision) refresh();
+    if (body.checks || body.revision !== state.revision) refresh();
     reload('plugins');
     reload('config');
   },
