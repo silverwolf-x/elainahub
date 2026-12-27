@@ -144,7 +144,7 @@ SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS chan
   model, nullif(effort, '') AS effort, metric,
   CASE WHEN n_new < 30 OR n_old < 30 THEN 'few' WHEN mid_new = mid_old THEN 'steady'
     WHEN mid_old = 0 OR mid_new / mid_old <= 0.5 OR mid_new / mid_old >= 2 THEN 'changed' ELSE 'steady' END AS verdict,
-  round(mid_new, 3) AS mid_new, round(mid_old, 3) AS mid_old, round(mid_new / nullif(mid_old, 0), 2) AS ratio, n_new, n_old
+  round(mid_new / nullif(mid_old, 0), 2) AS ratio, round(mid_new, 3) AS mid_new, round(mid_old, 3) AS mid_old, n_new, n_old
 FROM m ORDER BY verdict = 'changed' DESC, verdict = 'few', n_new DESC, channel_id, account_id, model, effort, metric"""
 columns = [
     { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },

@@ -26,11 +26,11 @@ ft-fingerprint = { path = "plugins/ft-fingerprint", optional = true }
 ft-lattice = { path = "plugins/ft-lattice", optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
-hyper-probe = { path = "plugins/probe", optional = true }
-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
 memchr = "2"
 percent-encoding = "2"
+probe = { path = "plugins/probe", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }
 serde = { version = "1", features = ["derive"] }
