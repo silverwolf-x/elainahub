@@ -76,6 +76,72 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
     record
 }
 
+fn ask(rt: &Runtime, gateway: &Gateway, method: &str, path: &str, body: String) -> Value {
+    let url = gateway.url();
+    let (base, token) = url.split_once("/#t=").expect("url");
+    let request = Request::builder().method(method).uri(format!("{base}{path}")).header("x-elaina-admin", token);
+    let request = request.body(Bytes::from(body).into()).expect("request");
+    rt.block_on(async {
+        let response = http_client().request(request).await.expect("send");
+        let status = response.status();
+        let body = response.into_body().collect().await.expect("read").to_bytes();
+        assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+        serde_json::from_slice(&body).expect("json")
+    })
+}
+
+/// 收下一份错的价表，之后每个请求都会算错钱。放一份“上次下载的”，重启网关，看用的是哪个价。
+fn only_believable_prices_are_used(dir: &Path) {
+    const URL: &str = "https://raw.githubusercontent.com/silverwolf-x/elainahub/prices/assets/prices.json";
+    const PRICE: &str = "/models/gpt-5.2/in";
+    let good: Value = serde_json::from_str(include_str!("../assets/prices.json")).expect("prices");
+    let old = good.pointer(PRICE).and_then(Value::as_f64).expect("price");
+    let long = |(name, entry): (&String, &Value)| entry["more"][0]["over"].as_u64().map(|_| name.clone());
+    let long = good["models"].as_object().expect("models").iter().find_map(long).expect("long");
+    let surcharge = format!("/models/{long}/more/0/in");
+    std::fs::create_dir_all(dir.join("feeds")).expect("dir");
+    // 代理连不上，不会真的去下载。
+    std::fs::write(dir.join("config.toml"), "[server]\nproxy = \"http://127.0.0.1:9\"\n").expect("config");
+    let rt = Runtime::new().expect("runtime");
+    let start = || Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start");
+    let price = |all: &Value, at: &str| all.pointer(at).and_then(Value::as_f64);
+    let set = |at: &str, to: Value| {
+        let mut table = good.clone();
+        *table.pointer_mut(at).expect("field") = to;
+        table
+    };
+    let mut fewer = good.clone();
+    fewer["models"].as_object_mut().expect("models").remove("gpt-5.2");
+    // 正常的调价收下。变成 0、差一千倍、未来的日期、少了型号、少了长上下文价，都仍按原来的价。
+    let cases = [
+        (set(PRICE, (old * 2.0).into()), PRICE, Some(old * 2.0)),
+        (set(PRICE, 0.into()), PRICE, Some(old)),
+        (set("/updated", "2099-01-01".into()), PRICE, Some(old)),
+        (fewer, PRICE, Some(old)),
+        (set(&format!("/models/{long}/more"), json!([])), &surcharge, price(&good, &surcharge)),
+        (set(PRICE, (old * 1000.0).into()), PRICE, Some(old)),
+    ];
+    for (table, at, used) in cases {
+        std::fs::write(dir.join("feeds/ft-cost.prices.data"), table.to_string()).expect("data");
+        let note = json!({"url": URL, "fetched_ms": 1}).to_string();
+        std::fs::write(dir.join("feeds/ft-cost.prices.json"), note).expect("note");
+        let gateway = start();
+        let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
+        assert_eq!(price(&got, at), used, "{at}");
+        gateway.shutdown();
+    }
+    // 最后那份还存着。用户确认了千倍价，就用它，重启也不变回去。
+    let gateway = start();
+    ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
+    let got = ask(&rt, &gateway, "POST", "/api/prices/accept", json!({"models": ["gpt-5.2"]}).to_string());
+    assert_eq!((price(&got, PRICE), &got["held"]), (Some(old * 1000.0), &json!([])));
+    gateway.shutdown();
+    let gateway = start();
+    let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
+    assert_eq!(price(&got, PRICE), Some(old * 1000.0));
+    gateway.shutdown();
+}
+
 /// 归错了就按别人的价收钱。走真实的网关：渠道列出这些写法，看 `/api/state` 归到谁。
 fn names_fold_to_the_priced_model(dir: &Path) {
     let folded = [
@@ -94,20 +160,8 @@ fn names_fold_to_the_priced_model(dir: &Path) {
     // 代理连不上，下载不到新价表，只用内嵌的那份。
     std::fs::write(dir.join("config.toml"), "[server]\nproxy = \"http://127.0.0.1:9\"\n").expect("config");
     let gateway = Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start");
-    let url = gateway.url();
-    let (base, token) = url.split_once("/#t=").expect("url");
     let rt = Runtime::new().expect("runtime");
-    let ask = |method: &str, path: &str, body: String| -> Value {
-        let request = Request::builder().method(method).uri(format!("{base}{path}")).header("x-elaina-admin", token);
-        let request = request.body(Bytes::from(body).into()).expect("request");
-        rt.block_on(async {
-            let response = http_client().request(request).await.expect("send");
-            let status = response.status();
-            let body = response.into_body().collect().await.expect("read").to_bytes();
-            assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
-            serde_json::from_slice(&body).expect("json")
-        })
-    };
+    let ask = |method: &str, path: &str, body: String| ask(&rt, &gateway, method, path, body);
     let channel = json!({
         "name": "relay", "base_url": "http://127.0.0.1:9", "key": "sk-relay-test",
         "discovery": {
@@ -350,5 +404,6 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
 
     drop(store);
     names_fold_to_the_priced_model(&dir.join("gateway"));
+    only_believable_prices_are_used(&dir.join("saved"));
     std::fs::remove_dir_all(&dir).expect("clean");
 }

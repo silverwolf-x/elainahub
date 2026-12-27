@@ -27,7 +27,7 @@ pub(crate) struct Rule {
     price: Option<f64>,
     pub pattern: String,
     pub builtin: bool,
-    /// 用户在配置里写过它。
+    /// 用户写了自己的正则。只开关过的不算。
     pub changed: bool,
     pub enabled: bool,
     /// 用户写了正则才有，这时不再用默认规则。
@@ -182,7 +182,7 @@ impl Names {
             price: None,
             pattern: pattern.map_or_else(|| hyphens(&clean(name).0, "-?"), str::to_owned),
             builtin: false,
-            changed: own.is_some(),
+            changed: pattern.is_some(),
             enabled: own.is_none_or(|own| own.enabled),
             regex: pattern.map(compile).transpose().map_err(|why| format!("模型名 {name} 的{why}"))?,
             strict: false,

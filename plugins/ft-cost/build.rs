@@ -16,6 +16,6 @@ fn main() {
     println!("cargo:rerun-if-changed=src/table.rs");
     let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("读不了 {}：{e}", path.display()));
     if let Err(why) = table::Table::parse(text.into()) {
-        panic!("{}：{why}", path.display());
+        panic!("{}：{}", path.display(), why.zh);
     }
 }

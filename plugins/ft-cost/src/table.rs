@@ -68,11 +68,36 @@ pub struct Model {
     pub rows: Vec<Row>,
 }
 
+/// 不收的原因，页面按语言显示其中一句。
+#[derive(Debug)]
+pub struct Why {
+    pub zh: String,
+    pub en: String,
+}
+
+pub fn why(zh: impl Into<String>, en: impl Into<String>) -> Why {
+    Why { zh: zh.into(), en: en.into() }
+}
+
+impl From<serde_json::Error> for Why {
+    fn from(e: serde_json::Error) -> Why {
+        let (line, column) = (e.line(), e.column());
+        why(
+            format!("内容不是有效的 JSON，第 {line} 行第 {column} 列读不下去，可能没有下载完整"),
+            format!("not valid JSON (stopped at line {line}, column {column}); the download may be incomplete"),
+        )
+    }
+}
+
 pub struct Table {
     /// 原文，界面要看时才再解析。
     pub text: Cow<'static, str>,
     /// 价格最后变动的日期，`2027-01-01`。
     pub updated: Arc<str>,
+    /// 同一天，从 1970-01-01 数的天数。
+    pub day: i64,
+    /// 是 `merge` 并好存下来的，不是刚下载的。
+    pub checked: bool,
     pub models: Vec<Model>,
     /// 每种写法的键在 `models` 里的下标。
     index: HashMap<String, usize>,
@@ -81,7 +106,33 @@ pub struct Table {
 fn pico(row: &Json, field: &str) -> Result<Option<u64>, String> {
     let Some(value) = row.get(field) else { return Ok(None) };
     let dollars = value.as_f64().filter(|v| (0.0..=1e6).contains(v));
-    dollars.map(|v| Some((v * 1e6).round() as u64)).ok_or_else(|| format!("{field} 不对：{row}"))
+    dollars.map(|v| Some((v * 1e6).round() as u64)).ok_or_else(|| format!("{field} = {value}"))
+}
+
+/// 从 `shape` 那样的文字里取一段数字。只收数字，`+1` 这种不收。
+fn part(text: &str, range: Range<usize>) -> Option<i64> {
+    text.get(range).filter(|t| t.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
+}
+
+/// `2027-01-01` → 从 1970-01-01 数的天数。没有的日子（2 月 30 日）不收。
+fn day(text: &str) -> Option<i64> {
+    if text.len() != 10 || text.get(4..5) != Some("-") || text.get(7..8) != Some("-") {
+        return None;
+    }
+    let (year, month, day) = (part(text, 0..4)?, part(text, 5..7)?, part(text, 8..10)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let longest = match month {
+        2 => 28 + i64::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=longest).contains(&day) {
+        return None;
+    }
+    // 从三月起算，闰日落在年末。
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468)
 }
 
 /// `2027-01-01T08:00:00Z` → Unix 毫秒。
@@ -89,12 +140,10 @@ fn moment(text: &str) -> Option<i64> {
     if text.len() != 20 || !text.ends_with('Z') {
         return None;
     }
-    let part = |range: Range<usize>| text.get(range)?.parse::<i64>().ok();
-    let (year, month, day) = (part(0..4)?, part(5..7)?, part(8..10)?);
-    // 从三月起算，闰日落在年末。
-    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
-    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468;
-    Some(((days * 24 + part(11..13)?) * 60 + part(14..16)?) * 60_000 + part(17..19)? * 1000)
+    let days = day(text.get(..10)?)?;
+    let (hour, minute, second) = (part(text, 11..13)?, part(text, 14..16)?, part(text, 17..19)?);
+    let real = hour < 24 && minute < 60 && second < 60;
+    real.then_some(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000)
 }
 
 fn span(pair: &Json) -> Option<(u16, u16)> {
@@ -104,8 +153,8 @@ fn span(pair: &Json) -> Option<(u16, u16)> {
 }
 
 fn row(row: &Json) -> Result<Row, String> {
-    let must = |field| pico(row, field)?.ok_or_else(|| format!("缺 {field}：{row}"));
-    let bad = |what: &str| format!("{what} 不对：{row}");
+    let must = |field| pico(row, field)?.ok_or_else(|| field.to_owned());
+    let bad = |what: &str| format!("{what} = {}", row[what]);
     Ok(Row {
         tier: match row.get("tier") {
             None => Tier::Standard,
@@ -132,34 +181,44 @@ fn row(row: &Json) -> Result<Row, String> {
 
 impl Table {
     /// 有一处不对就整份不要。时间和空间都是 O(字节数)。
-    pub fn parse(text: Cow<'static, str>) -> Result<Table, String> {
-        let all: Json = serde_json::from_str(&text).map_err(|e| format!("价表不是有效的 JSON：{e}"))?;
-        let updated = all["updated"].as_str().filter(|d| d.len() == 10).ok_or("价表没有 updated")?;
-        let given = all["models"].as_object().filter(|m| !m.is_empty()).ok_or("价表里没有模型")?;
+    pub fn parse(text: Cow<'static, str>) -> Result<Table, Why> {
+        let all: Json = serde_json::from_str(&text)?;
+        let date = all["updated"].as_str().unwrap_or_default();
+        let day = day(date).ok_or_else(|| {
+            why(format!("更新日期“{date}”不是真实的日期"), format!("the update date \"{date}\" is not a real date"))
+        })?;
+        let given = all["models"].as_object().filter(|m| !m.is_empty());
+        let given = given.ok_or_else(|| why("里面没有模型", "it lists no models"))?;
         let mut models: Vec<Model> = Vec::with_capacity(given.len());
         let mut index = HashMap::new();
         for (name, entry) in given {
+            // 具体哪里不对给两种语言同一段：字段名和数字。
+            let bad = |what: String| {
+                why(format!("模型 {name} 的内容不对：{what}"), format!("model {name} has a bad entry: {what}"))
+            };
             let more = entry["more"].as_array().into_iter().flatten();
-            let rows = std::iter::once(entry).chain(more).map(row).collect::<Result<Vec<_>, _>>();
-            let rows = rows.map_err(|why| format!("{name} 的 {why}"))?;
-            let vendor = entry["vendor"].as_str().ok_or_else(|| format!("{name} 没有 vendor"))?.to_owned();
+            let rows = std::iter::once(entry).chain(more).map(row).collect::<Result<Vec<_>, _>>().map_err(bad)?;
+            let vendor = entry["vendor"].as_str().ok_or_else(|| bad("vendor".to_owned()))?.to_owned();
             let text = |v: &Json| v.as_str().map(str::to_owned);
             let same = match entry.get("same") {
                 None => Some(Vec::new()),
                 Some(all) => all.as_array().and_then(|all| all.iter().map(text).collect()),
             };
-            let same: Vec<String> = same.ok_or_else(|| format!("{name} 的 same 不对"))?;
+            let same: Vec<String> = same.ok_or_else(|| bad("same".to_owned()))?;
             for each in std::iter::once(name).chain(&same) {
                 if let Some(old) = index.insert(key(each), models.len()).and_then(|at: usize| models.get(at))
                     && old.rows != rows
                 {
-                    return Err(format!("{each} 和 {} 是同一个键，价格却不同", old.name));
+                    return Err(why(
+                        format!("{each} 和 {} 是同一个模型，价格却不同", old.name),
+                        format!("{each} and {} are the same model but have different prices", old.name),
+                    ));
                 }
             }
             models.push(Model { name: name.clone(), vendor, same, rows });
         }
-        let updated = updated.into();
-        Ok(Table { text, updated, models, index })
+        let (updated, checked) = (date.into(), all["checked"] == true);
+        Ok(Table { text, updated, day, checked, models, index })
     }
 
     /// `key` 是 `names::key` 的结果。O(1)。
