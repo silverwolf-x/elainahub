@@ -8,8 +8,6 @@ mod prices;
 mod table;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use elaina_plugin::{
     Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, clock, hook, op, operation, plugin, task,
@@ -95,13 +93,7 @@ impl Hour {
 struct Cost {
     host: Host,
     manual: Live<Manual>,
-    /// 确认已在 `ft_cost_price` 里的编号。
-    stored: Mutex<HashSet<i64>>,
     table: Live<Table>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn settings(text: &str) -> Result<Manual, String> {
@@ -163,18 +155,12 @@ impl Cost {
         Ok(newer)
     }
 
-    /// 记下用到的单价，返回编号。平时只查一次内存；每种单价头两次要查一次库。
+    /// 记下用到的单价，返回编号。每次都按主键查：库坏了会换成空的，记在内存里就再也不写了。
     fn price_id(&self, model: &str, price: &Price, time_ms: i64, out: &Out) -> Result<i64, String> {
         let id = fingerprint(model, price);
-        if lock(&self.stored).contains(&id) {
-            return Ok(id);
-        }
         let mut found = false;
         self.host.select("SELECT id FROM ft_cost_price WHERE id = ?1", &[id.into()], |_| found = true)?;
-        if found {
-            // 查得到才记住：刚写的那行可能随事务回滚。
-            lock(&self.stored).insert(id);
-        } else {
+        if !found {
             let dollars = |v: u64| v as f64 / 1e6;
             let r = &price.rates;
             let rates = json!({
@@ -242,7 +228,7 @@ impl Plugin for Cost {
 
     fn create(host: Host, text: &str) -> Result<Self, String> {
         let table = Table::parse(Cow::Borrowed(EMBEDDED))?;
-        Ok(Cost { host, manual: Live::new(settings(text)?), stored: Mutex::default(), table: Live::new(table) })
+        Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table) })
     }
 
     fn configure(&self, text: &str) -> Result<(), String> {

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{Failure, Outcome, trial};
 use crate::config::Channel;
-use crate::sqlite::{Db, DbError, Stmt, Value as Cell};
+use crate::sqlite::{DbError, Value as Cell};
 use crate::types::{HiddenCheck, Origin};
 use crate::{App, now_ms};
 
@@ -73,22 +73,6 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
     }
 }
 
-/// 每百万 token 的美元价：缓存读和输入。只有 ft-cost 计过价的模型才有。
-fn price(db: &Db, model: &str) -> Result<Option<(Option<f64>, f64)>, DbError> {
-    if db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_price'", &[])? == 0 {
-        return Ok(None);
-    }
-    let sql = "SELECT json_extract(rates, '$.read'), json_extract(rates, '$.in') FROM ft_cost_price
-        WHERE model = ?1 ORDER BY from_ms DESC LIMIT 1";
-    let real = |r: &Stmt<'_>, at| match r.column(at) {
-        Cell::Real(v) => Some(v),
-        Cell::Int(v) => Some(v as f64),
-        _ => None,
-    };
-    let mut found = db.rows(sql, &[Cell::Text(model)], |r| real(r, 1).map(|input| (real(r, 0), input)))?;
-    Ok(found.pop().flatten())
-}
-
 /// 一个渠道的每项测量：历次结果，今天因此多计多少 token、折合多少美元。
 /// 钱给上下限：多出来的部分按缓存价还是按输入价收，从外面看不出来。没有缓存价时下限是 0。
 /// O(测量数 × 今天的汇总行数)。
@@ -105,7 +89,7 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
             let requests = u64::try_from(db.int(sql, &which)?).unwrap_or_default();
             let extra = f64::from(check.tokens.filter(|n| *n > THRESHOLD).unwrap_or_default());
             let rate = extra / 1e6;
-            let usd = price(db, &check.model)?.map(|(read, input)| {
+            let usd = crate::cost::price(db, &check.model)?.map(|(read, input)| {
                 let (a, b) = (read.unwrap_or_default() * rate, input * rate);
                 [a.min(b), a.max(b)]
             });
