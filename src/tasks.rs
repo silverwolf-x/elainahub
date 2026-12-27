@@ -164,7 +164,8 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             };
             // 第一段结果先落盘，渠道立刻能接请求。存不下时记到横幅，不吞掉。
             let early = |discovery| {
-                let found = config::Found { from: channel.base_url.clone(), discovery: Some(discovery), hidden: Vec::new() };
+                let found =
+                    config::Found { from: channel.base_url.clone(), discovery: Some(discovery), hidden: Vec::new() };
                 match save(found) {
                     Ok(()) => app.warm(),
                     Err(why) => app.notices.raise("warn", &code, why.to_string(), why.to_string()),

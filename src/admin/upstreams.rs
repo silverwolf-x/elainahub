@@ -83,7 +83,8 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
         }
     };
     let (_, key) = found.filter(|(_, key)| !key.is_empty()).ok_or_else(|| Failure::bad("缺少密钥"))?;
-    let found = probe(&payer, proxy, private || ask.allow_private, &base_url, &key, None).await.map_err(Failure::upstream)?;
+    let found =
+        probe(&payer, proxy, private || ask.allow_private, &base_url, &key, None).await.map_err(Failure::upstream)?;
     Ok(json!(found))
 }
 
