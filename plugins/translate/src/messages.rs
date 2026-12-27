@@ -15,6 +15,8 @@ use crate::{Context, cache_marks, custom_tools, models, signature};
 
 /// Claude Code 放在 system 开头的计费标记，每个请求都变，会让别家的前缀缓存失效。
 const BILLING: &str = "x-anthropic-billing-header:";
+/// 推理预算之外，至少给回答留这么多 token。
+const ANSWER: u64 = 4096;
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
@@ -380,9 +382,13 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 effort = reasoning.effort();
             }
             Some(reasoning) => {
-                let budget = reasoning.budget().max(1024);
+                let mut budget = reasoning.budget().max(1024);
+                // 要给回答留出位置，加起来又不能超过这些型号的输出上限。
+                if request.max_tokens.is_none() || max_tokens <= budget {
+                    budget = budget.min(models::claude_output(context.model) - ANSWER);
+                }
                 if max_tokens <= budget {
-                    max_tokens = budget + 4096;
+                    max_tokens = budget + ANSWER;
                 }
                 o.object("thinking", |o| {
                     o.str("type", "enabled");

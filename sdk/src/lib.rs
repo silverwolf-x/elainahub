@@ -36,6 +36,7 @@
 //! on_error = "skip"           # 或 "fail"：出错时让请求失败（R01），只给跳过会串号的插件用
 //! needs = ["body"]            # body：要请求正文。其余是别的插件的 id，没开时界面提示
 //! tick = true                 # 启用后马上调用一次 task(TICK)，之后每分钟一次
+//! plugin_requests = true      # record 也看插件代发的推理请求，它们的 client 是空的。省略就只看客户端发来的
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
 //! [[setting]]
@@ -111,6 +112,7 @@
 //! - 一个插件看不到另一个插件的代码。要数据就读它的表，并在 `needs` 里写明。
 //! - `task` 里又写行又代发时，先写完再发。写失败就不发。
 //! - 有哪些渠道、模型和账号，用 [`Host::channels`] 问。
+//! - 压缩用 `xpress`，本机时区用 `clock`：在 `elaina-plugin` 的依赖里写 `features = ["xpress"]`。
 //! - 不要自己开线程。周期工作用 `tick`，发请求用 [`Out::send`]，凭据由主程序补。
 //!
 //! # 跨边界的内存
@@ -121,9 +123,13 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::offset_of;
 
+#[cfg(feature = "clock")]
+pub mod clock;
 mod help;
 #[doc(hidden)]
 pub mod shell;
+#[cfg(feature = "xpress")]
+pub mod xpress;
 
 pub use help::Live;
 

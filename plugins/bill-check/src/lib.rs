@@ -163,7 +163,9 @@ impl Bill {
 
     /// 24 小时内还能发几个请求。
     fn room(&self, now: i64, out: &Out) -> Result<i64, String> {
-        let sent = self.number("SELECT sum(sent) FROM ft_bill_check WHERE time_ms > ?1", &[(now - DAY_MS).into()])?;
+        // 比现在还晚的是钟走快时写的，不算。
+        let sql = "SELECT sum(sent) FROM ft_bill_check WHERE time_ms > ?1 AND time_ms <= ?2";
+        let sent = self.number(sql, &[(now - DAY_MS).into(), now.into()])?;
         let most = self.settings.get().per_day;
         let full = sent >= most;
         if !self.capped.swap(full, Relaxed) && full {

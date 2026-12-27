@@ -1,11 +1,12 @@
 //! 每把客户端密钥的次数和金额上限。规则见 docs/plans/14-client-keys.md 的「预算」。
 //!
 //! `request` 是 O(1)：查两次哈希表，锁里只比几个整数。`record` 是 O(这个客户端在途的请求数)，另有一次按主键的查询。
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use elaina_plugin::{
-    Host, Live, Out, Plugin, RecordView, RequestView, TaskView, Value, hook, operation, plugin, protocol, task,
+    Host, Live, Out, Plugin, RecordView, RequestView, TaskView, Value, clock, hook, operation, plugin, protocol, task,
 };
 use serde_json::{Value as Json, json};
 
@@ -64,10 +65,28 @@ impl Used {
 
 #[derive(Default)]
 struct Client {
+    /// 每天的累计，和表里的行一样。换日时从这里重算，钟拨回去也接得上。
+    days: BTreeMap<i64, Used>,
     day: Used,
     month: Used,
     /// 放行了还没有记账的请求。次数上限把它们也算上，所以并发时也不会超。
     running: Vec<u64>,
+}
+
+impl Client {
+    fn add(&mut self, today: i64, more: Used) {
+        self.days.entry(today).or_default().add(more);
+        self.day.add(more);
+        self.month.add(more);
+    }
+
+    /// O(这个月有记录的天数)。
+    fn turn(&mut self, today: i64) {
+        let first = today / 100 * 100;
+        self.day = self.days.get(&today).copied().unwrap_or_default();
+        self.month = Used::default();
+        self.days.range(first..first + 100).for_each(|(_, used)| self.month.add(*used));
+    }
 }
 
 #[derive(Default)]
@@ -80,18 +99,12 @@ struct Books {
 }
 
 impl Books {
-    /// 过了零点就清零。
+    /// 换了日子才重算。往前是过了零点，往回是钟拨准了或换了时区。
     fn roll(&mut self, today: i64) {
-        if self.day == today {
-            return;
+        if self.day != today {
+            self.clients.values_mut().for_each(|client| client.turn(today));
+            self.day = today;
         }
-        for client in self.clients.values_mut() {
-            client.day = Used::default();
-            if self.day / 100 != today / 100 {
-                client.month = Used::default();
-            }
-        }
-        self.day = today;
     }
 }
 
@@ -109,34 +122,10 @@ struct Now {
     shift: i64,
 }
 
-/// 系统自带的 SQLite 没有编入时区换算，向 Windows 要。
 fn now() -> Now {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetSystemTimeAsFileTime(utc: *mut [u32; 2]);
-        fn FileTimeToLocalFileTime(utc: *const [u32; 2], local: *mut [u32; 2]) -> i32;
-        fn FileTimeToSystemTime(time: *const [u32; 2], parts: *mut [u16; 8]) -> i32;
-    }
-    /// 100 纳秒一格，一毫秒有多少格。
-    const MS: i64 = 10_000;
-    /// 1601 年到 1970 年。
-    const EPOCH_MS: i64 = 11_644_473_600_000;
-    let ticks = |time: [u32; 2]| i64::from(time[1]) << 32 | i64::from(time[0]);
-    let (mut utc, mut local, mut parts) = ([0; 2], [0; 2], [0; 8]);
-    // SAFETY: FILETIME 是两个 u32，低位在前；SYSTEMTIME 是八个 u16。指针都指向上面的数组。
-    unsafe {
-        GetSystemTimeAsFileTime(&mut utc);
-        if FileTimeToLocalFileTime(&utc, &mut local) == 0 {
-            local = utc;
-        }
-        FileTimeToSystemTime(&local, &mut parts);
-    }
-    let [year, month, _, day, ..] = parts.map(i64::from);
-    Now {
-        time_ms: ticks(utc) / MS - EPOCH_MS,
-        day: year * 10_000 + month * 100 + day,
-        shift: (ticks(local) - ticks(utc)) / (60_000 * MS),
-    }
+    let time_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let local = clock::local_ms(time_ms);
+    Now { time_ms, day: clock::date(local), shift: (local - time_ms) / 60_000 }
 }
 
 /// `month` 是 202612 这样的数。
@@ -189,20 +178,18 @@ impl Budget {
         self.books.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn saved(&self, today: i64) -> Result<HashMap<String, Client>, String> {
-        const SQL: &str = "SELECT client, day, n, cost_nano, unpriced FROM ft_key_budget WHERE day / 100 = ?1 / 100";
+    /// 表里留着的每一天。钟可能拨来拨去，所以不只读本月。
+    fn saved(&self) -> Result<HashMap<String, Client>, String> {
+        const SQL: &str = "SELECT client, day, n, cost_nano, unpriced FROM ft_key_budget";
         let mut clients: HashMap<String, Client> = HashMap::new();
         let mut whole = true;
-        self.host.select(SQL, &[today.into()], |row| {
+        self.host.select(SQL, &[], |row| {
             if let [Value::Text(client), Value::Int(day), Value::Int(count), Value::Int(nano), Value::Int(unpriced)] =
                 row
             {
                 let used = Used { count: *count, nano: *nano, unpriced: *unpriced };
                 let client = clients.entry(client.text().unwrap_or_default().to_owned()).or_default();
-                client.month.add(used);
-                if *day == today {
-                    client.day = used;
-                }
+                client.days.insert(*day, used);
             } else {
                 whole = false;
             }
@@ -215,12 +202,12 @@ impl Budget {
         if self.books().day != 0 {
             return Ok(());
         }
-        let clients = self.saved(today)?;
+        let clients = self.saved()?;
         let mut books = self.books();
         // 另一个线程可能刚读过，它的数已经在往上加。
         if books.day == 0 {
             books.clients = clients;
-            books.day = today;
+            books.roll(today);
         }
         Ok(())
     }
@@ -319,8 +306,7 @@ impl Plugin for Budget {
         if more.count == 0 {
             return Ok(());
         }
-        client.day.add(more);
-        client.month.add(more);
+        client.add(now.day, more);
         let used = client.day;
         drop(books);
         out.row(

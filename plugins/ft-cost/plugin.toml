@@ -1,6 +1,7 @@
 id = "ft-cost"
 version = "0.1.0"
 order = 90
+plugin_requests = true
 default = true
 name = { zh = "花费", en = "Cost" }
 about = { zh = "按公开价估算每次尝试的美元金额。不是账单：中转按倍率扣费，倍率在渠道里填；订阅账号显示的是按 API 价折算。查不到价写未定价，不写 0。", en = "Estimates the US dollar cost of every attempt from public prices. This is not a bill: set the relay's multiplier on the channel, and for subscription accounts the figure is what the API would have cost. Models without a price are shown as not priced, never as 0." }

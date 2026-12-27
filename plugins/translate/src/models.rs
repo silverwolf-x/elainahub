@@ -15,6 +15,12 @@ pub fn claude(model: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// 收推理预算的 Claude（4.6 之前）一次至多输出多少 token。
+pub fn claude_output(model: &str) -> u64 {
+    let old = claude(model).is_some_and(|v| v < (4, 5)) && base(model).contains("opus");
+    if old { 32_000 } else { 64_000 }
+}
+
 fn base(model: &str) -> String {
     model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase()
 }

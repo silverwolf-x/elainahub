@@ -97,6 +97,10 @@ pub struct RequestView {
     pub duration_ms: u32,
     pub usage: Usage,
     pub error: String,
+    /// 代发它的插件。客户端发来的是空的。
+    pub plugin: String,
+    /// 重放的是哪个请求。
+    pub replay_of: Option<u64>,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
@@ -565,10 +569,19 @@ pub struct AttemptState<'a> {
     pub model: &'a str,
 }
 
+/// 插件代发的请求是哪来的。客户端发来的没有它。
+#[derive(Clone, Debug)]
+pub struct Origin {
+    pub plugin: Arc<str>,
+    /// 重放的是哪个请求。
+    pub replay_of: Option<u64>,
+}
+
 /// 一次请求结束后交给写线程的记录。
 #[derive(Clone)]
 pub struct RequestRecord {
     pub req: RequestState,
+    pub origin: Option<Origin>,
     /// 从 `req.headers` 里拿走的客户端凭据，只用来在落盘前遮住上游的回显。
     /// S0 还没有拿走，所以是空的；A1 填。
     pub credentials: HeaderMap,
@@ -598,6 +611,7 @@ impl RequestRecord {
     pub fn new(req: RequestState, time_ms: i64, plugins: Arc<Plugins>) -> RequestRecord {
         RequestRecord {
             req,
+            origin: None,
             credentials: HeaderMap::new(),
             time_ms,
             outcome: elaina_plugin::outcome::CANCELED,

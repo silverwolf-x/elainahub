@@ -138,6 +138,8 @@ struct State {
     /// 自动停用的插件和原因。
     stops: BTreeMap<String, String>,
     files: Vec<Arc<dll::File>>,
+    /// 现在读不了插件目录的原因。空串表示正常。
+    folder: String,
     events: std::collections::VecDeque<Event>,
     /// 选路时出错、又不能跳过的插件：请求编号和原因。到 `outbound` 时让请求失败。
     faults: std::collections::VecDeque<(u64, String)>,
@@ -174,7 +176,7 @@ impl Core {
         let now = now_ms();
         let mut state = self.state();
         let same = |e: &Event| e.kind == kind && e.plugin == plugin && e.title == title && e.text == text;
-        if kind == "notify" && state.events.iter().any(|e| same(e) && now - e.time_ms < REPEAT_MS) {
+        if kind == "notify" && state.events.iter().any(|e| same(e) && (0..REPEAT_MS).contains(&(now - e.time_ms))) {
             return;
         }
         if state.events.len() == EVENTS {
@@ -361,6 +363,11 @@ impl Plugins {
     /// 外部插件暂停的原因。空串表示没有暂停。
     pub fn paused(&self) -> String {
         self.core.state().paused.clone()
+    }
+
+    /// 现在读不了插件目录的原因。空串表示正常。
+    pub fn folder_trouble(&self) -> String {
+        self.core.state().folder.clone()
     }
 
     /// 恢复外部插件。之后要重新生成快照才会加载。
@@ -706,7 +713,9 @@ impl Plugins {
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
-        for plugin in self.record.iter().filter(|p| !p.stopped()) {
+        // 插件代发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
+        let everyone = record.origin.is_none();
+        for plugin in self.record.iter().filter(|p| !p.stopped() && (everyone || p.manifest.plugin_requests)) {
             let Some(hook) = plugin.vtable.record else { continue };
             let view = view::record(record, &request, (tries, &protocols), plugin.manifest.needs_body());
             let mut sink = Sink::new(allow::RECORD);

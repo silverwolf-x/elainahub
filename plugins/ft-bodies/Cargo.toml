@@ -12,5 +12,5 @@ doctest = false
 dll = []
 
 [dependencies]
-elaina-plugin = { path = "../../sdk" }
+elaina-plugin = { path = "../../sdk", features = ["xpress"] }
 serde_json = "1"

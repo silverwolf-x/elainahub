@@ -17,7 +17,7 @@ use crate::types::{
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
 const LIST: &str = "SELECT r.id, r.protocol, l.name, r.model, r.reported, r.mismatch, r.status, r.attempts, r.stream,
     r.outcome, r.gw_us, r.ttft_ms, r.duration_ms, r.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
-    r.in_cache_write_1h, r.out_tokens, r.out_reasoning
+    r.in_cache_write_1h, r.out_tokens, r.out_reasoning, r.plugin, r.replay_of
     FROM request r LEFT JOIN label l ON l.kind = 0 AND l.id = r.channel_id";
 
 /// 装不下的数字当作 0，只会来自被别的程序改过的库。
@@ -135,6 +135,8 @@ fn view(row: &Stmt<'_>) -> RequestView {
         duration_ms: small(row, 12),
         error: row.text(13),
         usage: usage(row, 14),
+        plugin: row.text(20),
+        replay_of: (!row.is_null(21)).then(|| small(row, 21)),
     }
 }
 
@@ -247,11 +249,13 @@ fn usage_rows(db: &Db, by: UsageBy, from_ms: i64, to_ms: i64) -> Result<Vec<Usag
         UsageBy::Upstream => ("channel_id", "(SELECT name FROM label WHERE kind = 0 AND label.id = channel_id)"),
         UsageBy::Account => ("account_id", "(SELECT name FROM label WHERE kind = 1 AND label.id = account_id)"),
     };
+    // 插件代发的没有客户端。
+    let mine = if key == "client" { "AND client <> ''" } else { "" };
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_no_detail), sum(in_uncached),
          sum(in_cache_read), sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning),
          sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), sum(gw_sum_us), sum(gw_n)
-         FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {key} ORDER BY {key}"
+         FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 {mine} GROUP BY {key} ORDER BY {key}"
     );
     let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
     let mean = |r: &Stmt<'_>, at: i32| r.int(at).checked_div(r.int(at + 1)).and_then(|v| u32::try_from(v).ok());

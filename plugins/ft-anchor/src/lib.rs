@@ -21,9 +21,12 @@ const MAX_FAILED: usize = 4;
 const PER_HOUR: i64 = 200;
 const HOUR_MS: i64 = 3_600_000;
 const WEEK_MS: i64 = 7 * 86_400_000;
+/// 这么久没有新的回音就不等了。主程序的代发至多等 2 分钟，再加上排队。
+const GIVE_UP_MS: i64 = 600_000;
 
 const USUAL: &str = "SELECT a.model_sent, r.protocol FROM attempt a JOIN request r ON r.id = a.request_id
 WHERE a.request_id >= ?1 AND a.account_id = ?2 AND a.status BETWEEN 200 AND 299 AND r.operation = 0
+  AND r.plugin IS NULL
 GROUP BY a.model_sent, r.protocol ORDER BY count(*) DESC, a.model_sent LIMIT 1";
 
 const BASELINE: &str = "SELECT model, protocol, version, right_n, answered, time_ms FROM ft_anchor
@@ -94,6 +97,8 @@ fn gap(a: Score, b: Score) -> f64 {
 struct Run {
     /// 开始时间，也是编号和行的主键。
     id: i64,
+    /// 开始或最近一次有回音的时间。
+    heard_ms: i64,
     pin: bool,
     /// running stopped void done
     state: &'static str,
@@ -224,6 +229,19 @@ impl Anchor {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// 放弃一直没有回音的。写库失败时主程序不会发出请求，回音也就不会来。
+    fn give_up(state: &mut State, now_ms: i64, out: &Out) {
+        for mut run in state.runs.extract_if(.., |run| (now_ms - run.heard_ms).abs() >= GIVE_UP_MS) {
+            if run.state == "running" {
+                run.state = "void";
+                run.error = "10 分钟没有等到回音，不再等了".into();
+            }
+            // 这一行要是也没写成，下一分钟会当作中断的收拾掉。
+            state.started.remove(&run.id);
+            run.finish(out);
+        }
+    }
+
     /// 第一行。没有行时是空的。
     fn first(&self, sql: &str, args: &[Value<'_>]) -> Result<Vec<Json>, String> {
         let mut found = Vec::new();
@@ -305,6 +323,7 @@ impl Anchor {
         }
         Ok(Ok(Run {
             id: now_ms,
+            heard_ms: now_ms,
             pin,
             state: "running",
             channel,
@@ -330,6 +349,7 @@ impl Anchor {
         let (channel, account) = (number("channel"), number("account"));
         let say = |key: &str, text: &str| out.result(&json!({ key: text }).to_string());
         let mut state = self.state();
+        Anchor::give_up(&mut state, view.now_ms, out);
         let current = state.runs.iter_mut().find(|run| run.account == account);
         if view.name.text() == Some("stop") {
             match current {
@@ -374,6 +394,7 @@ impl Anchor {
             return self.host.note(1, "收到一个对不上号的回信，没有用");
         };
         let run = &mut state.runs[place];
+        run.heard_ms = view.now_ms;
         let data = String::from_utf8_lossy(view.data.bytes().unwrap_or_default());
         run.take(at, wire::read(run.protocol, view.status, &data));
         run.send_next(out);
@@ -420,7 +441,12 @@ impl Plugin for Anchor {
                 self.reply(view, out);
                 Ok(())
             }
-            task::TICK => self.sweep(out),
+            task::TICK => {
+                // 先收拾上次留下的，才不会把这次放弃的也当成中断。
+                self.sweep(out)?;
+                Anchor::give_up(&mut self.state(), view.now_ms, out);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

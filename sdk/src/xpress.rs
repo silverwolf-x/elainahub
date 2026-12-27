@@ -1,4 +1,4 @@
-//! Windows 自带的压缩，不用带一个压缩库。
+//! Windows 自带的压缩，不用带一个压缩库。特性 `xpress` 打开才编译。
 use std::ffi::c_void;
 use std::io::Error;
 use std::ptr;
