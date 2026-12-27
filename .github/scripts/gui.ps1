@@ -147,6 +147,16 @@ function Save-Screen([string]$name, $hwnd) {
     $bmp.Save((Join-Path $Out "$name.png"))
     $bmp.Dispose()
 }
+function Get-CaptionBrightness($hwnd) {
+    $r = [Win+RECT]::new()
+    [void][Win]::DwmGetWindowAttribute($hwnd, 9, [ref]$r, 16)
+    $bmp = [Drawing.Bitmap]::new(1, 1)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    try { $g.CopyFromScreen([int](($r.Left + $r.Right) / 2), $r.Top + 12, 0, 0, $bmp.Size) } finally { $g.Dispose() }
+    $c = $bmp.GetPixel(0, 0)
+    $bmp.Dispose()
+    [int](($c.R + $c.G + $c.B) / 3)
+}
 function Show-OnTop($hwnd) {
     # HWND_TOPMOST, keep size, move to the corner so the whole window is on screen.
     [void][Win]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0001)
@@ -554,11 +564,13 @@ try {
         Connect-Page
         Start-Sleep -Seconds 1
         Save-Screen 'window-dark' $hwnd
+        $dark = Get-CaptionBrightness $hwnd
         Set-ItemProperty $themes AppsUseLightTheme 1 -Type DWord
         [void][Win]::PostMessage($hwnd, 0x1A, 0, 0)
         Start-Sleep -Seconds 2
         Save-Screen 'window-back-to-light' $hwnd
-        Check '5 dark and light theme screenshots taken' $true 'window-dark.png, window-back-to-light.png'
+        $light = Get-CaptionBrightness $hwnd
+        Check '5 title bar follows the system theme, live' ($dark -lt 90 -and $light -gt 180) "caption brightness $dark when dark, $light after switching back"
         Close-Page
         Stop-App
 

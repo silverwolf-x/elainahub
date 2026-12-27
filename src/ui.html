@@ -517,7 +517,6 @@ function addDialog() {
       if (ctrl !== mine) return;
       stop();
       out.replaceChildren(h("div", { class: "note" }, e.message));
-      fail(e);
     }
   };
   url.addEventListener("input", reset);

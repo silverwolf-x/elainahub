@@ -425,6 +425,10 @@ impl App {
             )
         };
         self.report("设置标题栏颜色", titled);
+        // The caption keeps its old colour until the frame is recalculated.
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        let framed = unsafe { SetWindowPos(self.hwnd, None, 0, 0, 0, 0, flags) };
+        self.report("刷新标题栏", framed);
         // Fails only for a destroyed window.
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, true) };
     }
