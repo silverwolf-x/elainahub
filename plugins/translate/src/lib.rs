@@ -53,7 +53,6 @@ impl Settings {
 /// 一次请求转换要知道的事。
 struct Context<'c> {
     client: u8,
-    upstream: u8,
     /// 上游的模型名。
     model: &'c str,
     stream: bool,
@@ -216,7 +215,6 @@ impl Plugin for Translate {
         let (client, upstream) = (view.from, view.to);
         let mut context = Context {
             client,
-            upstream,
             model: view.model.text().unwrap_or_default(),
             stream: view.stream != 0,
             quirks: &quirks,
