@@ -1,9 +1,7 @@
-const keys = new Map();
-async function keyOf(id) {
-  if (!keys.has(id)) keys.set(id, (await api('GET', 'clients/' + encodeURIComponent(id) + '/key')).key);
-  return keys.get(id);
-}
-const shownKeys = new Set();
+const keyOf = async id => (await api('GET', 'clients/' + encodeURIComponent(id) + '/key')).key;
+const shownKeys = new Map();
+// 密钥换过以后末尾对不上，旧的就不再露出来。
+const shownKey = client => shownKeys.get(client.id)?.endsWith(client.key_tail) ? shownKeys.get(client.id) : undefined;
 const chosen = { client: '', model: '' };
 
 function connectPage([tab = 'clients']) {
@@ -27,16 +25,15 @@ function clientsTab() {
 
 function clientRow(client) {
   const key = 'client-' + client.id;
-  const showing = shownKeys.has(client.id) && keys.get(client.id);
-  const midnight = Math.ceil((Date.now() - new Date().setHours(0, 0, 0, 0)) / HOUR) || 1;
+  const showing = shownKey(client);
+  const midnight = Math.floor((Date.now() - new Date().setHours(0, 0, 0, 0)) / HOUR);
   const today = get('usage?by=client&hours=' + midnight, 60000).data?.items.find(row => row.key === client.id || row.name === client.id);
   return h('tr', { key: client.id },
     h('td', h('button.plain.wrap', { onclick: () => clientDialog(client) }, client.id), client.role === 'detector' && [' ', badge(t('检测专用'), 'calm')], trouble(key)),
     h('td.q', client.usable ? h('div.row', h('span.mono.grow', showing || '••••' + client.key_tail),
       h('button', { disabled: busy(key), onclick: () => run(key, async () => {
-        if (shownKeys.delete(client.id)) return;
-        await keyOf(client.id);
-        shownKeys.add(client.id);
+        if (showing) shownKeys.delete(client.id);
+        else shownKeys.set(client.id, await keyOf(client.id));
       }) }, showing ? t('隐藏') : t('显示')),
       h('button', { disabled: busy(key), onclick: () => run(key, async () => copy(await keyOf(client.id))) }, t('复制'))) : h('span.err', t('密钥解不开，请重新生成'))),
     h('td.wrap', { 'data-label': t('能用的模型') }, client.models.includes('*') ? t('全部') : client.models.join(t('、')) || t('没有')),
@@ -63,12 +60,12 @@ function clientDialog(client) {
       ]), h('div.row', h('button', { disabled: busy(key), onclick: async () => {
         if (!await ask({ title: t('重新生成密钥'), text: t('「{0}」现在的密钥马上失效，已接好的客户端要换成新的。', client.id), yes: t('重新生成') })) return;
         run(key, async () => {
-          keys.delete(client.id);
           await api('POST', 'clients/' + encodeURIComponent(client.id) + '/key');
           await refresh();
         }, t('已换新密钥'));
       } }, t('重新生成密钥')), remover(t('删除'), key, t('删除「{0}」，用它的客户端马上连不上。', client.id), async () => {
         await api('DELETE', 'clients/' + encodeURIComponent(client.id));
+        shownKeys.delete(client.id);
         await refresh();
       }, () => closeDialog(dialog))));
       return h('form.stack', { onsubmit: event => {
@@ -108,7 +105,7 @@ function snippets(client) {
     [t('Claude Code，用它自己的登录'), t('渠道里先加「用客户端自己的登录」账号。Claude Code 保持官方登录。'), key => ['$env:ANTHROPIC_BASE_URL = ' + single(base), '$env:ANTHROPIC_CUSTOM_HEADERS = ' + single('x-elaina-key: ' + key), 'claude'].join('\n')],
     [t('Codex，用它自己的登录'), t('渠道里先加「用客户端自己的登录」账号。Codex 保持 ChatGPT 登录。'), key => 'model_provider = "elainahub-login"\n\n[model_providers.elainahub-login]\nname = "elainahub"\nbase_url = ' + quoted(base + '/v1') + '\nwire_api = "responses"\nrequires_openai_auth = true\nhttp_headers = { "x-elaina-key" = ' + quoted(key) + ' }'],
   ];
-  const masked = shownKeys.has(client.id) && keys.get(client.id) || t('你的密钥');
+  const masked = shownKey(client) || t('你的密钥');
   return h('section.stack', { key: 'snippets' },
     h('div.bar', h('h2', t('怎么接')),
       h('select', { 'aria-label': t('客户端'), value: client.id, onchange: event => {

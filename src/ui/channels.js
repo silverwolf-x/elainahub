@@ -144,8 +144,8 @@ function settingsTab(channel) {
       { path: path('price_permille'), type: 'num', scale: 1000, label: t('价格倍率'), value: channel.price_permille, min: 0, max: 4000000, hint: t('中转站按几倍收费就填几。只影响花费估算。') },
       { path: path('base_url'), type: 'text', label: t('地址'), value: channel.base_url, hint: t('改了会重新检测。') },
       { path: path('allow_private'), type: 'bool', label: t('允许内网地址'), value: channel.allow_private, hint: t('地址在本机或局域网时打开。') },
-    ], { save: async set => {
-      await configure(set);
+    ], { save: async (set, revision) => {
+      await configure(set, revision);
       if (path('base_url') in set) {
         await api('POST', 'upstreams/' + channel.id + '/rediscover');
         await refresh();
@@ -154,7 +154,7 @@ function settingsTab(channel) {
     h('details', h('summary', t('手写接口和模型')), form('manual' + channel.id, [
       ...Object.entries(PROTOCOLS).map(([protocol, [, name]]) => ({ path: at('upstream', channel.id, 'endpoints', protocol), type: 'text', label: t('{0} 的地址', name), value: manual(protocol) ? found(protocol).prefix : null, placeholder: found(protocol)?.prefix || 'https://…', hint: manual(protocol) ? t('手写的。清空就改回自动检测的。') : undefined })),
       { path: path('models'), type: 'list', label: t('模型列表'), value: channel.discovery.models, hint: t('一行一个。全部删掉就改回自动检测的。') },
-    ], { save: set => configure(Object.fromEntries(Object.entries(set).map(([name, value]) => [name, Array.isArray(value) && !value.length ? null : value]))) })),
+    ], { save: (set, revision) => configure(Object.fromEntries(Object.entries(set).map(([name, value]) => [name, Array.isArray(value) && !value.length ? null : value])), revision) })),
     trouble('delete' + channel.id),
     h('div.row', remover(t('删除渠道'), 'delete' + channel.id, t('删除「{0}」和它的 {1} 个账号，密钥也一起删。以前的请求记录会留着。', channel.name, channel.accounts.length), async () => {
       await api('DELETE', 'upstreams/' + channel.id);
