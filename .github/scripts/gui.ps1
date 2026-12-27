@@ -162,11 +162,19 @@ $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
 $script:ws = $null
 $script:cdpId = 0
 $script:pageErrors = [Collections.Generic.List[string]]::new()
+function Write-Diagnostics {
+    Get-Process msedgewebview2, elainahub -ErrorAction Ignore | ForEach-Object { Write-Host "diag process $($_.Id) $($_.Name) title='$($_.MainWindowTitle)'" }
+    Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ForEach-Object { Write-Host "diag cmd $($_.CommandLine)" }
+    [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { Write-Host "diag listen $_" }
+    try { Write-Host "diag targets $(Invoke-WebRequest http://127.0.0.1:9222/json/list -TimeoutSec 5)" }
+    catch { Write-Host "diag targets unavailable: $($_.Exception.Message)" }
+}
 function Connect-Page {
-    $target = Wait-Until -what 'the DevTools page target' -ms 20000 -test {
+    try { $target = Wait-Until -what 'the DevTools page target' -ms 20000 -test {
         if (-not ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -eq 9222)) { return }
         Invoke-RestMethod http://127.0.0.1:9222/json/list | ForEach-Object { $_ } | Where-Object { $_.type -eq 'page' -and $_.url -like "$Gateway*" } | Select-Object -First 1
-    }
+    } }
+    catch { Write-Diagnostics; throw }
     $script:ws = [Net.WebSockets.ClientWebSocket]::new()
     $script:ws.ConnectAsync($target.webSocketDebuggerUrl, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
     [void](Invoke-Cdp 'Runtime.enable')
@@ -282,7 +290,7 @@ try {
         Show-OnTop $hwnd
         Connect-Page
         $numbers['cold start to page loaded ms (first ever run)'] = $clock.ElapsedMilliseconds
-        Check '1 WebView2 loads the page' ((Invoke-Js 'document.title') -eq 'elainahub' -and (Get-WebViews).Count -gt 0) "$((Get-WebViews).Count) msedgewebview2 processes"
+        Check '1 WebView2 loads the page' ((Invoke-Js 'document.title') -eq 'elainahub' -and @(Get-WebViews).Count -gt 0) "$(@(Get-WebViews).Count) msedgewebview2 processes"
         $tray = [Win+NotifyIconId]::new(); $tray.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($tray); $tray.hWnd = $hwnd; $tray.uID = 1
         $rect = [Win+RECT]::new()
         $hr = [Win]::Shell_NotifyIconGetRect([ref]$tray, [ref]$rect)
@@ -345,7 +353,7 @@ try {
         $numbers['WM_CLOSE to process exit ms'] = $clock.ElapsedMilliseconds
         Check '2 WM_CLOSE exits within 3 s' ($exited -and $app.ExitCode -eq 0) "$($clock.ElapsedMilliseconds) ms"
         Check '2 port is free after exit' (Test-PortFree)
-        [void](Wait-Until -what 'WebView2 to exit' -test { (Get-WebViews).Count -eq 0 })
+        [void](Wait-Until -what 'WebView2 to exit' -test { @(Get-WebViews).Count -eq 0 })
 
         $app = Start-App
         [void](Wait-Until -what 'the port' -test { Test-Listening })
@@ -366,7 +374,7 @@ try {
         [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
         [void](Wait-Until -what 'the window to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        [void](Wait-Until -what 'the WebView2 processes to exit' -test { (Get-WebViews).Count -eq 0 })
+        [void](Wait-Until -what 'the WebView2 processes to exit' -test { @(Get-WebViews).Count -eq 0 })
         Check '2 tray: WebView2 processes gone' $true "$($clock.ElapsedMilliseconds) ms after hiding"
         $answer = Invoke-Chat $script:key
         Check '2 tray: gateway still answers' (-not $app.HasExited -and $answer.status -eq 200) "status $($answer.status)"
@@ -402,7 +410,7 @@ try {
     Section 'start-up time and headless memory' {
         foreach ($mode in 'window', 'headless') {
             $times = foreach ($i in 1..5) {
-                [void](Wait-Until -what 'the port to be free' -test { -not (Test-Listening) -and (Get-WebViews).Count -eq 0 })
+                [void](Wait-Until -what 'the port to be free' -test { -not (Test-Listening) -and @(Get-WebViews).Count -eq 0 })
                 $clock = [Diagnostics.Stopwatch]::StartNew()
                 $app = if ($mode -eq 'window') { Start-App } else { Start-App $Exe @('--headless', '--data', (Join-Path $env:RUNNER_TEMP 'headless-data')) }
                 while (-not (Test-Listening)) {
