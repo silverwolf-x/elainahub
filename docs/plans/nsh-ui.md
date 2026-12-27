@@ -116,7 +116,8 @@ WebView2 运行时在 Windows 11 上自带。只有缺它的老系统才要另�
 | 运行 | 内容 |
 |---|---|
 | [52096858574](https://github.com/silverwolf-x/elainahub/actions/runs/52096858574) | 表里全部数字，`nsh-out/raw.json` 是每次的值，`build-time-1` 到 `5` 是编译时间，`rdp-out` 是远程桌面 |
-| [52093839709](https://github.com/silverwolf-x/elainahub/actions/runs/52093839709) | 输入法截图 `ime-out` |
+| 同上 | `ime-out` 是输入法截图。`rdp` 标红是脚本最后的退出码错了，画面和数据都完整，已修 |
+| [52100790366](https://github.com/silverwolf-x/elainahub/actions/runs/52100790366) | 合并 v0.2 骨架后各测 1 次：开窗 100.5 对 24.2 MB，托盘 5.0 对 9.8 MB，和上面一致 |
 
 开窗私有内存，MB，按次序：
 
