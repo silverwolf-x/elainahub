@@ -215,7 +215,14 @@ function pluginView({ plugin, view, index }, subject, hours) {
 }
 const viewBody = data => data.error ? h('div.note.error', h('div', data.error.message_zh ? said({ zh: data.error.message_zh, en: data.error.message_en }) : String(data.error)))
   : data.needs ? h('p.dim', t('要先启用插件：{0}', data.needs.map(pluginName).join(t('、'))))
-    : grid(data.columns, data.rows, data.more);
+    : grid(...liveRows(data), data.more);
+// 带 account_id 列的插件表不列已经删掉的账号，这一列本身不画。
+function liveRows({ columns, rows }) {
+  const at = columns.findIndex(column => column.key === 'account_id');
+  if (at < 0) return [columns, rows];
+  const without = list => list.filter((_, i) => i !== at);
+  return [without(columns), rows.filter(row => accountOf(row[at])).map(without)];
+}
 // 渠道和账号的插件表放在插件自己的页面上，这里只留一行链接。
 function pluginLinks(slot, subject, leave) {
   const plugins = [...new Set(views(slot).map(one => one.plugin))];

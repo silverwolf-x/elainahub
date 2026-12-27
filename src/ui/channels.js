@@ -245,7 +245,7 @@ function addBox() {
     h('div.chips', state.presets.filter(preset => preset.base_url).map(preset => h('button.chip', { type: 'button', key: preset.id, 'aria-pressed': String(preset === chosen), class: preset === chosen ? 'on' : '', onclick: () => {
       ops.delete(key);
       type(key, 'preset', preset === chosen ? '' : preset.id);
-    } }, preset === chosen ? '✓ ' + preset.name : preset.name))),
+    } }, preset === chosen ? '✓ ' + heard(preset.name) : preset.name))),
     (!chosen || typedKey) && input(key, 'text', { area: true, rows: 3, autofocus: true, 'aria-label': t('粘贴地址和密钥'), placeholder: chosen ? t('粘贴密钥') : t('粘贴地址和密钥，顺序不限，整段配置也行') }),
     (!chosen && (pasted || url || keys)) && h('div.stack', field(t('地址'), input(key, 'url', { value: url, inputmode: 'url' }))),
     ((!chosen || typedKey) && (pasted || keys)) && field(t('密钥'), input(key, 'keys', { value: keys, type: 'password' })),

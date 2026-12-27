@@ -5,7 +5,7 @@ function kids(list, out = []) {
   for (const kid of list) {
     if (Array.isArray(kid)) kids(kid, out);
     else if (kid instanceof Node) out.push(kid);
-    else out.push(document.createTextNode(kid === undefined || kid === null || kid === false ? '' : String(kid)));
+    else out.push(document.createTextNode(kid === undefined || kid === null || kid === false ? '' : heard(String(kid))));
   }
   return out;
 }
