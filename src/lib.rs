@@ -239,6 +239,8 @@ impl App {
         }
         let plugins = self.snapshot().plugins.clone();
         plugins.check(&next.config.features).map_err(EditError::Invalid)?;
+        // 插件不收的设置不写盘：旧设置继续用，原因回给改的人（手改的写进横幅）。
+        plugins.try_settings(&next.config.features).map_err(EditError::Invalid)?;
         file.keep_secrets(&next)?;
         self.pool.sync(&next.config.channels);
         let models = plugins.models();
@@ -247,13 +249,7 @@ impl App {
             Routes::build(config, &self.pool, index)
         };
         let routes = build(&next.config, &models).map_err(EditError::Invalid);
-        // 插件不收的设置不写盘：旧设置继续用，原因回给改的人。
-        let routes = routes.and_then(|routes| {
-            let tried = plugins.try_settings(&next.config.features).map_err(EditError::Invalid)?;
-            file.commit(&next).inspect_err(|_| crate::plugins::Plugins::put_back(tried))?;
-            Ok(routes)
-        });
-        let routes = routes.inspect_err(|_| {
+        let routes = routes.and_then(|routes| file.commit(&next).map(|()| routes)).inspect_err(|_| {
             self.pool.sync(&file.now.channels);
         })?;
         self.upstreams.set_fallback(&file.now.proxy);

@@ -3,7 +3,7 @@
 //! 结果只由配置、`plugins/` 目录和自动停用记录决定，和先后顺序无关，所以重启前后一致。
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, LazyLock, PoisonError};
+use std::sync::{Arc, LazyLock};
 
 use elaina_plugin::Entry;
 use serde_json::Value;
@@ -258,7 +258,7 @@ impl Plugins {
                     }
                     Ok(old.clone())
                 }
-                None => start(&core, row).map(|plugin| {
+                None => start_or_default(&core, &row).map(|plugin| {
                     // 进快照之前就换上存盘的价表，第一笔账单不会用内嵌的。
                     if let Some(data_dir) = core.dir.parent() {
                         super::feed::restore(data_dir, &plugin);
@@ -279,32 +279,19 @@ impl Plugins {
         Arc::new(next)
     }
 
-    /// 写盘之前让改了设置、正在运行的插件先收一遍。有一个不收，收过的换回旧的，返回它的原因。
-    /// 返回收过的插件和它们原来的设置，写盘失败时用 `put_back` 换回去。
-    pub fn try_settings(&self, features: &Features) -> Result<Vec<(Arc<Instance>, Value)>, String> {
-        let mut tried = Vec::new();
+    /// 写盘之前，用改过的设置另建一个不进快照的实例试一遍，有一个不收就整份不写。
+    /// 关着的内置插件也查，不然打开时才发现。没在运行的外部插件不为此加载。
+    pub fn try_settings(&self, features: &Features) -> Result<(), String> {
         for row in plan(&self.core, &self.core.scan(), features, &self.all) {
-            let json = |all: &Features| all.get(&row.id).and_then(|f| serde_json::to_value(f).ok());
-            if !row.runs() || json(&self.features) == json(features) {
+            let given = |all: &Features| all.get(&row.id).map(|f| f.settings.clone()).unwrap_or_default();
+            let loadable = matches!(row.source, Source::Builtin(_)) || row.runs();
+            if !loadable || row.manifest.is_none() || given(&self.features) == given(features) {
                 continue;
             }
-            let Some(old) = self.all.iter().find(|p| row.is(p) && !p.stopped()) else { continue };
-            let before = old.settings.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            if let Err(why) = old.configure(row.settings) {
-                Self::put_back(tried);
-                return Err(format!("插件 {}：{why}", old.id()));
-            }
-            tried.push((old.clone(), before));
+            start(&self.core, &row, row.settings.clone())
+                .map_err(|why| format!("插件 {} 不收这份设置，没有保存。{why}", row.id))?;
         }
-        Ok(tried)
-    }
-
-    pub fn put_back(tried: Vec<(Arc<Instance>, Value)>) {
-        for (plugin, before) in tried {
-            if let Err(why) = plugin.configure(before) {
-                plugin.complain(&why);
-            }
-        }
+        Ok(())
     }
 
     /// 保存配置之前调用：改动过的插件，设置要合清单，开着的不能和别的撞车。
@@ -442,7 +429,20 @@ impl Plugins {
     }
 }
 
-fn start(core: &Arc<Core>, row: Row) -> Result<Instance, String> {
+/// 配置里的设置插件不收（手改写错，程序启动时没有上一份好的）：按默认设置运行并写明，不能停掉计价。
+fn start_or_default(core: &Arc<Core>, row: &Row) -> Result<Instance, String> {
+    start(core, row, row.settings.clone()).or_else(|why| {
+        let Some(manifest) = &row.manifest else { return Err(why) };
+        let (defaults, _) = manifest.settings(&Default::default())?;
+        let plugin = start(core, row, defaults)?;
+        let said = format!("配置里的设置没有用上，先按默认设置运行。{why}");
+        plugin.complain(&said);
+        core.event(&row.id, "error", "", &said);
+        Ok(plugin)
+    })
+}
+
+fn start(core: &Arc<Core>, row: &Row, settings: Value) -> Result<Instance, String> {
     let sha256 = row.sha256().to_owned();
     let vtable = match &row.source {
         Source::Builtin(entry) => *entry.vtable,
@@ -452,9 +452,9 @@ fn start(core: &Arc<Core>, row: Row) -> Result<Instance, String> {
         }
         Source::Missing => return Err("找不到插件".into()),
     };
-    let manifest = row.manifest.ok_or("插件没有清单")?;
+    let manifest = row.manifest.clone().ok_or("插件没有清单")?;
     if vtable.hooks & elaina_plugin::hook::CONVERT != 0 && manifest.pairs.is_empty() {
         return Err("插件有转换功能，清单里却没有写 converts".into());
     }
-    Instance::create(core, manifest, vtable, sha256, row.settings)
+    Instance::create(core, manifest, vtable, sha256, settings)
 }

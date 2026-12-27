@@ -69,7 +69,7 @@ key = "hosted_tools"
 type = "choice"
 choices = ["refuse", "drop"]
 default = "drop"
-label = { zh = "网页搜索这类只有原厂能执行的工具：drop 去掉它继续，并记进丢失报告；refuse 换下一个渠道，都不行就报错", en = "Tools only the vendor can run, such as web search: drop removes the tool, goes on and lists it as lost; refuse tries another channel or fails" }
+label = { zh = "网页搜索这类只有原厂能执行的工具。去掉后继续：记进丢失报告；换一个渠道：都不行就报错", en = "Tools only the vendor can run, such as web search. Drop and go on lists it as lost; try another channel fails if none can" }
 
 [[setting]]
 key = "max_tokens"

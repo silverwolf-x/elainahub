@@ -107,7 +107,7 @@ function signInPage() {
   field(t('口令'), input('unlock', 'token', { type: 'password', autofocus: true, autocomplete: 'current-password', placeholder: t('口令或整条链接'), required: true })),
   trouble('sign-in'),
   h('button.primary', { disabled: busy('sign-in') }, busy('sign-in') ? t('正在登录…') : t('登录')),
-  h('details', h('summary', t('口令在哪')), h('p.sub', t('在电脑上打开 elainahub，到「设置 → 网络」生成手机口令，把复制的链接粘到这里。从窗口或托盘打开这个页面，不用输口令。'))));
+  h('details', h('summary', t('口令在哪')), h('p.sub', t('在电脑上打开 elainahub，到「设置 → 网络」生成手机口令，把复制的链接粘到这里。从托盘图标打开这个页面，不用输口令。'))));
 }
 
 const languagePicker = () => h('select', { 'aria-label': t('界面语言'), value: localStorage.getItem('lang') || '', onchange: event => {

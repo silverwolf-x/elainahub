@@ -215,6 +215,11 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let plugins = load(&feature);
     let db = Db::open(&dir.join("test.db"), false).expect("db");
     assert!(plugins.migrate(&db).is_empty());
+    // 写错的手写价：写盘前就拒收；程序启动时配置里已经是错的，按默认设置照常运行，不能停掉计价。
+    let mut bad = feature.clone();
+    bad.settings = json!({"prices": {"by-hand": "abc"}}).as_object().expect("object").clone();
+    assert!(plugins.try_settings(&BTreeMap::from([("ft-cost".to_owned(), bad.clone())])).is_err());
+    assert!(load(&bad).views().iter().any(|one| one.id == "ft-cost" && one.stopped.is_empty()));
     let save = |parsed: &Parsed| {
         let errors = db.transaction(|tx| Ok(plugins.record(parsed, tx).errors)).expect("transaction");
         assert!(errors.is_empty(), "{errors:?}");

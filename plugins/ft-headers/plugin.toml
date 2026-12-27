@@ -27,14 +27,14 @@ key = "unknown_response"
 type = "choice"
 choices = ["value", "length"]
 default = "value"
-label = { zh = "不认识的响应头：value 存原值，length 只存长度", en = "Unknown response headers: store the value or only its length" }
+label = { zh = "不认识的响应头存什么", en = "What to keep for unknown response headers" }
 
 [[setting]]
 key = "unknown_request"
 type = "choice"
 choices = ["value", "length"]
 default = "value"
-label = { zh = "不认识的请求头：value 存原值，length 只存长度", en = "Unknown request headers: store the value or only its length" }
+label = { zh = "不认识的请求头存什么", en = "What to keep for unknown request headers" }
 
 [[setting]]
 key = "record"
