@@ -10,11 +10,11 @@ async function switchPlugin(plugin, on) {
 }
 
 function pluginsPage([tab, id]) {
-  const tabs = [[undefined, t('插件')], ['compare', t('对比渠道')], ['events', t('消息')]];
+  const pages = [[undefined, t('插件')], ['compare', t('对比渠道')], ['events', t('消息')]];
   if (tab === 'p') return pluginDetail(id);
   return h('div.stack',
     h('div.bar', h('h1', t('插件'))),
-    h('nav.tabs', { 'aria-label': t('插件') }, tabs.map(([name, label]) => h('a', { href: to('plugins', ...(name ? [name] : [])), 'aria-current': name === tab && 'page' }, label))),
+    tabs(t('插件'), pages.map(([name, label]) => [name, label, to('plugins', ...(name ? [name] : []))]), tab),
     tab === 'compare' ? comparePage() : tab === 'events' ? eventsPage() : show('plugins', pluginList, { every: 30000 }));
 }
 

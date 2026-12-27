@@ -1,5 +1,5 @@
 const SVG = 'http://www.w3.org/2000/svg';
-const DRAWN = new Set(['svg', 'rect', 'line']);
+const DRAWN = new Set(['svg', 'rect', 'line', 'path']);
 
 function kids(list, out = []) {
   for (const kid of list) {
@@ -130,22 +130,30 @@ function closeDialog(dialog) {
   draw();
 }
 
+// 右边的侧栏。不挡住页面，按 Esc 关。
+const openPanel = panel => openDialog({ ...panel, side: true });
+addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !event.defaultPrevented && dialogs.at(-1)?.side && !document.querySelector('.menu:popover-open')) closeDialog(dialogs.at(-1));
+});
+
 function paintDialogs(all) {
   for (const [dialog, body] of all) {
     const top = dialog === dialogs.at(-1);
     const parts = [
-      h('div.head', h('h1', dialog.title()), h('button', { onclick: () => closeDialog(dialog), 'aria-label': t('关闭') }, '✕')),
+      h('div.head', h('h1', dialog.title()), iconButton('close', t('关闭'), () => closeDialog(dialog))),
       h('div.stack', top && leftovers.length ? h('div.tight', leftovers) : null, body),
     ];
     if (!dialog.node) {
-      dialog.node = h('dialog', { class: dialog.big ? 'big' : '', onclose: () => closeDialog(dialog) }, parts);
+      dialog.node = h('dialog', { class: dialog.side ? 'side-panel' : dialog.big ? 'big' : '', onclose: () => closeDialog(dialog) }, parts);
       document.body.append(dialog.node);
-      dialog.node.showModal();
+      if (dialog.side) dialog.node.show();
+      else dialog.node.showModal();
       dialog.node.querySelector('[autofocus]')?.focus();
     } else morph(dialog.node, kids(parts));
   }
 }
 
+// 只在删数据和作废密钥前用。别的操作直接做，用 undoable 给「撤销」。
 function ask({ title, text, yes, danger = true }) {
   return new Promise(resolve => {
     let answer = false;
@@ -165,15 +173,26 @@ function ask({ title, text, yes, danger = true }) {
   });
 }
 
-function toast(text, kind = 'ok') {
+// undo 是撤销时做的事，给了就多一个「撤销」按钮，也停得久一点。
+function toast(text, kind = 'ok', undo) {
   const box = document.getElementById('toasts');
-  const item = h('div.toast', { class: kind }, text);
+  const close = () => {
+    item.remove();
+    if (!box.firstElementChild.childElementCount && box.matches(':popover-open')) box.hidePopover();
+  };
+  const item = h('div.toast', { class: kind }, h('span', text), undo && h('button', { onclick: () => {
+    close();
+    undo();
+  } }, icon('undo'), t('撤销')));
   if (!box.firstElementChild) box.append(h('div'));
   box.firstElementChild.append(item);
   if (box.matches(':popover-open')) box.hidePopover();
   box.showPopover();
-  setTimeout(() => {
-    item.remove();
-    if (!box.firstElementChild.childElementCount) box.hidePopover();
-  }, 4000);
+  setTimeout(close, undo ? 9000 : 4000);
+}
+// 直接做，做完给「撤销」。work 的返回值交给 undo。两边出错都写在 trouble(key) 的位置。
+async function undoable(key, text, work, undo) {
+  const result = await run(key, work);
+  if (result !== undefined) toast(text, 'ok', () => run(key, () => undo(result), t('已撤销')));
+  return result;
 }

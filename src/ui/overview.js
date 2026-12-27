@@ -5,17 +5,10 @@ const taken = usage => usage.input + usage.cache_read + usage.cache_write;
 function overviewPage() {
   return h('div.stack',
     h('div.bar', h('h1', t('概览'))),
-    state.channels.length ? null : guide(),
+    !state.channels.length && nothing(t('还没有渠道'), t('渠道就是上游：一个地址加一把密钥，或一个订阅账号。'), h('a.button', { href: to('channels') }, t('去添加'))),
     attention(),
     show('usage?by=hour&hours=24', overview, { every: log.latest > (cache.get('usage?by=hour&hours=24')?.at || 0) ? 5000 : 60000 }),
     views('overview').map(found => pluginView(found, undefined, 24)));
-}
-
-function guide() {
-  return h('section.box.pad.stack', h('h2', t('三步开始')), h('ol.steps',
-    h('li', t('添加一个渠道：填上游的地址和密钥，或登录订阅账号。'), ' ', h('a', { href: to('channels') }, t('去添加'))),
-    h('li', t('把客户端接到网关：复制一段设置就行。'), ' ', h('a', { href: to('connect') }, t('看怎么接'))),
-    h('li', t('发一句话，然后在「请求」里看它走了哪里。'))));
 }
 
 function attention() {

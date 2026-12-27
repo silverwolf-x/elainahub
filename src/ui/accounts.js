@@ -143,9 +143,7 @@ function importDialog(channel) {
   const key = 'import' + channel.id;
   let files = [];
   const send = body => run(key, async () => settle(dialog, await api('POST', 'upstreams/' + channel.id + '/import', body)));
-  const local = (kind, name, where) => h('button', { type: 'button', disabled: busy(key), onclick: async () => {
-    if (await ask({ title: t('从本机导入 {0}', name), text: t('会读一次 {0}。', where) + ONCE(), yes: t('读取并导入'), danger: false })) send({ local: kind });
-  } }, t('从本机导入 {0}', name));
+  const local = (kind, name, where) => h('button', { type: 'button', disabled: busy(key), title: t('会读一次 {0}。', where) + ONCE(), onclick: () => send({ local: kind }) }, t('从本机导入 {0}', name));
   const dialog = openDialog({
     title: () => t('给「{0}」导入登录', channel.name),
     closed: () => {
