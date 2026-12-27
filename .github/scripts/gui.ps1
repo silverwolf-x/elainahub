@@ -123,6 +123,7 @@ function Measure-Memory([string]$label, $p) {
         $live = Get-Process -Id $c.ProcessId -ErrorAction Ignore
         if ($live) { [pscustomobject]@{ name = $c.Name; private = $live.PrivateMemorySize64 } }
     }
+    if (-not $rows) { throw "$label : the app is not running, nothing to measure" }
     $total = ($rows | Measure-Object private -Sum).Sum
     $own = ($rows | Where-Object name -eq 'elainahub.exe' | Measure-Object private -Sum).Sum
     $numbers["$label private MB (tree)"] = [math]::Round($total / 1MB, 1)
@@ -186,7 +187,8 @@ function Connect-Page {
     } }
     catch { Write-Diagnostics; throw }
     $script:ws = [Net.WebSockets.ClientWebSocket]::new()
-    $script:ws.ConnectAsync($target.webSocketDebuggerUrl, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    # GetResult() of a plain Task still emits an object, which would leak into the callers' return values.
+    $null = $script:ws.ConnectAsync($target.webSocketDebuggerUrl, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
     [void](Invoke-Cdp 'Runtime.enable')
     [void](Invoke-Cdp 'Log.enable')
     [void](Wait-Until -what 'the page to load its state' -test { Invoke-Js "typeof state !== 'undefined' && !!state" })
@@ -195,7 +197,7 @@ function Invoke-Cdp([string]$method, [hashtable]$params = @{}) {
     $id = ++$script:cdpId
     $bytes = [Text.Encoding]::UTF8.GetBytes((@{ id = $id; method = $method; params = $params } | ConvertTo-Json -Depth 8 -Compress))
     $cancel = [Threading.CancellationTokenSource]::new(90000).Token
-    $script:ws.SendAsync([ArraySegment[byte]]::new($bytes), 'Text', $true, $cancel).GetAwaiter().GetResult()
+    $null = $script:ws.SendAsync([ArraySegment[byte]]::new($bytes), 'Text', $true, $cancel).GetAwaiter().GetResult()
     $buffer = [byte[]]::new(65536)
     while ($true) {
         $message = [IO.MemoryStream]::new()
