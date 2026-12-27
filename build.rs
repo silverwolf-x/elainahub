@@ -61,9 +61,10 @@ fn check_names(read: &impl Fn(&str) -> String) {
         let mut table = String::new();
         for line in read(&file).lines() {
             let code = line.strip_prefix("async ").unwrap_or(line);
-            let name = ["function ", "const ", "let ", "class "].iter().find_map(|k| code.strip_prefix(k)).map(|rest| {
-                rest.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$')).collect::<String>()
-            });
+            let name =
+                ["function ", "const ", "let ", "class "].iter().find_map(|k| code.strip_prefix(k)).map(|rest| {
+                    rest.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$')).collect::<String>()
+                });
             if let Some(name) = name.filter(|n| !n.is_empty()) {
                 table.clone_from(&name);
                 if let Some(first) = defined.insert(name.clone(), file.clone()) {
