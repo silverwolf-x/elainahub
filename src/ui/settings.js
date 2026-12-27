@@ -233,7 +233,7 @@ function storageBody(data) {
     data.error && h('div.note.error', h('div', t('记录功能停了：{0}', data.error))),
     data.last_error && h('div.note', h('div', t('最近一次写入出错（{0}）：{1}', moment(data.last_error_ms), data.last_error))),
     data.clean_paused && h('div.note', h('div', said(data.clean_paused === true ? t('系统时间跳得太多，先不清理。') : String(data.clean_paused)))),
-    h('div.tight', h('div.row', h('span.grow', t('{0}，上限 {1}', bytes(data.disk_bytes), bytes(data.limit_bytes))), data.cleaning && h('span.dim', { role: 'status' }, t('正在清理…'))), meter(data.disk_bytes / data.limit_bytes)),
+    data.disk_bytes === undefined ? h('p.dim', t('读不到占用情况。')) : h('div.tight', h('div.row', h('span.grow', t('{0}，上限 {1}', bytes(data.disk_bytes), bytes(data.limit_bytes))), data.cleaning && h('span.dim', { role: 'status' }, t('正在清理…'))), meter(data.disk_bytes / data.limit_bytes)),
     kv([[t('最早的明细'), data.oldest_ms > 0 && moment(data.oldest_ms)],
       [t('因为超过上限提前删的'), data.trimmed?.some(Boolean) && t('正文 {0}，头 {1}，明细 {2}', ...data.trimmed.map(num))], [t('旧版日志'), data.legacy_bytes > 0 && bytes(data.legacy_bytes)], ...lost.map(([label, count]) => [label, h('span.err', num(count))])]),
     data.tables_error && h('div.note.error', h('div', data.tables_error)));

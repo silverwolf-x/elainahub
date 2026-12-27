@@ -1,5 +1,6 @@
 // 界面文字只有这一张表：左边是中文，也是代码里写的那句；右边是英文。
 const EN = {
+  '读不到占用情况。': 'Storage usage is unavailable.',
   '高级': 'Advanced',
   '复制手机链接': 'Copy phone link',
   '拿到链接的人能改所有设置。': 'Anyone with the link can change every setting.',
