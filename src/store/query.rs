@@ -132,6 +132,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         attempts: small(row, 7),
         stream: row.int(8) != 0,
         aborted: [outcome::CANCELED, outcome::INCOMPLETE].map(i64::from).contains(&row.int(9)),
+        incomplete: row.int(9) == i64::from(outcome::INCOMPLETE),
         gw_us: small(row, 10),
         ttft_ms: maybe(row, 11),
         duration_ms: small(row, 12),
@@ -168,7 +169,7 @@ fn list(db: &Db, f: &RequestFilter) -> Result<Vec<RequestView>, DbError> {
         ("r.account_id = ?", number(f.account.map(i64::from))),
         (outcome, number(f.outcome.map(i64::from))),
         ("r.client = ?", f.client.as_deref().map(Value::Text)),
-        ("r.model = ?", f.model.as_deref().map(Value::Text)),
+        ("instr(lower(r.model), lower(?)) > 0", f.model.as_deref().map(Value::Text)),
         ("coalesce(r.origin, iif(r.plugin IS NULL, 'client', 'plugin')) = ?", f.origin.as_deref().map(Value::Text)),
     ];
     let mut sql = format!("{LIST} WHERE 1");

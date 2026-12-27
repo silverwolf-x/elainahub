@@ -42,3 +42,7 @@
 - 网关里打分要移植它的打分代码（Rust SDK 共 2420 行），还要下载参考数据（`unified_bank.json` 24 MB，`shared_detector.bin` 13 MB）。
 
 `ft-fingerprint` 和 `examples/fingerprint_import.py` 已删。用户少掉的只有一样：在渠道页和插件页看外部 lm-detector 报告的排名（默认关）。想测仍可直接运行 lm-detector，结果在它自己的输出里。以前导入的记录留在库里，按保留期清掉，界面不再显示。
+
+## 页面显示
+
+没有被动信号时显示“—”，不显示 null。状态变化的消息在页面上换成话，中英文都有。首字时间和总用时都向下取整，首字不会晚于总用时。

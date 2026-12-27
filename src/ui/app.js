@@ -12,12 +12,31 @@ const go = (...where) => {
 };
 let route = { page: 'channels', args: [] };
 
+// 换不成就留着原来的口令：刷新页面或点了旧链接时，这个标签页可能本来就进得去。进不去会显示锁定页。
+async function enter(ticket) {
+  try {
+    const reply = await fetch('/api/session', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket }), signal: AbortSignal.timeout(15000) });
+    const data = await reply.json();
+    if (!reply.ok) throw new Error(said({ zh: data.error.message_zh, en: data.error.message_en }));
+    token = data.token;
+    vault.setItem('token', token);
+  } catch (error) {
+    console.warn(error);
+  }
+}
+
 function follow() {
   const secret = /^#t=(.+)$/.exec(location.hash);
   if (secret) {
     token = decodeURIComponent(secret[1]);
     vault.setItem('token', token);
     history.replaceState(null, '', location.pathname);
+    if (state || locked) unlock();
+  }
+  const once = /^#o=([0-9a-f]+)(\/.*)?$/.exec(location.hash);
+  if (once) {
+    history.replaceState(null, '', location.pathname + (once[2] ? '#' + once[2] : ''));
+    entering = enter(once[1]);
     if (state || locked) unlock();
   }
   const [page, ...args] = location.hash.replace(/^#\/?/, '').split('/').map(part => {

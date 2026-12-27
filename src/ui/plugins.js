@@ -57,8 +57,17 @@ function checkBox() {
     else answer = await api('POST', 'plugins/' + encodeURIComponent(kind) + '/action/check', { account: Number(account), channel: channel.id, model: model || undefined });
     let text;
     if (codex) {
-      const found = (await api('GET', 'guard')).items.find(one => String(one.account_id) === account);
-      text = found ? [guardState(found.state), found.avoided && t('已先用别的账号'), found.checking && t('还在测')].filter(Boolean).join(' · ') : t('没有读到结果');
+      const read = async () => (await api('GET', 'guard')).items.find(one => String(one.account_id) === account);
+      const say = one => one ? [guardState(one.state), one.avoided && t('已先用别的账号'), one.checking && t('还在测')].filter(Boolean).join(' · ') : t('没有读到结果');
+      let found = await read();
+      // 还在测就两秒读一次，测完或离开这一页就停。
+      while (found?.checking && route.page === 'plugins' && route.args[0] !== 'p') {
+        checked[kind] = { text: say(found), target, at: began };
+        draw();
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        found = await read();
+      }
+      text = say(found);
       reload('guard');
     } else if (kind === 'hidden') {
       const found = (await api('GET', 'upstreams/' + channel.id + '/hidden')).items.find(one => String(one.account) === account && (!model || one.model === model));
@@ -102,8 +111,16 @@ function pluginRow(plugin) {
     trouble('plugin' + plugin.id));
 }
 
+// 降智检测记下的状态变化用的是内部名字，这里换成话。
+function eventText(text) {
+  const found = /^账号 (\d+)：(unknown|clear|suspect|degraded) → (unknown|clear|suspect|degraded)$/.exec(text || '');
+  if (!found) return text;
+  const words = { unknown: t('没有检测过'), clear: t('未见降智'), suspect: t('可疑，等复测'), degraded: t('有降智特征，已避开') };
+  return t('账号 {0}：{1} → {2}', found[1], words[found[2]], words[found[3]]);
+}
+
 const eventLines = (key, events) => paged(key, [...events].sort((a, b) => b.time_ms - a.time_ms), event => h('p.wrap', { class: event.kind === 'error' ? 'err' : '' },
-  h('span.sub', moment(event.time_ms), ' ', pluginName(event.plugin), ' '), [event.title, event.text].filter(Boolean).join(t('：'))), 20);
+  h('span.sub', moment(event.time_ms), ' ', pluginName(event.plugin), ' '), [event.title, event.text].map(eventText).filter(Boolean).join(t('：'))), 20);
 
 function pluginList({ items, paused, events = [] }) {
   const main = items.filter(one => !PLUMBING.includes(one.id));
@@ -144,7 +161,7 @@ function pluginDetail(id, slot, subject) {
   const actions = (manifest.action || []).filter(one => !one.slot || one.slot === 'page' || one.slot === 'compare');
   const { settings } = state.plugins.find(one => one.id === id) || plugin;
   const specs = (manifest.setting || []).map(one => ({
-    path: at('feature', plugin.id, one.key), type: one.type, label: said(one.label) || one.key, value: settings?.[one.key], default: one.default, min: one.min, max: one.max, choices: (one.choices || []).map(choice => [choice, choice]),
+    path: at('feature', plugin.id, one.key), type: one.type, label: said(one.label) || one.key, value: settings?.[one.key], default: one.default, min: one.min, max: one.max, choices: (one.choices || []).map(choice => [choice, { audio: t('音频'), both: t('两种都测') }[choice] || choice]),
   }));
   const plain = specs.filter(one => one.type !== 'int' && one.type !== 'num');
   const limits = specs.filter(one => one.type === 'int' || one.type === 'num');
@@ -161,7 +178,7 @@ function pluginDetail(id, slot, subject) {
     scoped.length > 0 && h('section.box.pad.stack', h('h2', of || subject), scoped.map(found => pluginView(found, subject, slot === 'channel' ? 24 : 168))),
     specs.length > 0 && h('section.box.pad.stack', h('h2', t('设置')), plain.length > 0 && form('settings-' + plugin.id, plain),
       limits.length > 0 && h('details', h('summary', t('高级')), form('limits-' + plugin.id, limits))),
-    pages.length > 0 && pluginOn(plugin) && [spans(key, hours), pages.map(found => pluginView(found, undefined, hours))],
+    pages.length > 0 && pluginOn(plugin) && [h('div.row', spans(key, hours)), pages.map(found => pluginView(found, undefined, hours))],
     events.length > 0 && h('section.box.pad.tight', h('h2', t('消息')), eventLines('events-' + id, events)),
     actions.length > 0 && h('div.row', actions.map(one => pluginAction(plugin, one))),
     plugin.form !== 'builtin' && h('div', remover(t('卸载'), key, t('卸载「{0}」：删掉它的文件和设置。它记下的数据会留着。', name), async () => {

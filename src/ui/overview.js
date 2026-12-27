@@ -38,7 +38,7 @@ function attention() {
   const found = state.channels.filter(channel => channel.enabled).flatMap(channel => channel.accounts.map(account => ({ channel, account, now: condition(account) }))).filter(({ now }) => now[0] === 'bad');
   if (!found.length) return null;
   return h('section.box.pad.tight', h('h2', t('需要处理的账号')), paged('attention', found, ({ channel, account, now }) => h('div.row.hit', { key: account.id }, h('span.dot.bad'),
-    h('a.plain.wrap', { href: to('channels', channel.id) }, channel.name + ' / ' + labelOf(account.label)), h('span', now[1]), now[2] && h('span.sub.cut.grow', { title: now[2] }, now[2])), 3));
+    h('a.plain.wrap', { href: to('channels', channel.id) }, channel.name + ' / ' + labelOf(account.label)), h('span', now[1]), now[2] && h('span.sub.wrap', t(now[2]))), 3));
 }
 
 function summary(rows, from) {
@@ -87,6 +87,8 @@ function breakdown(items) {
   };
   const nameOf = row => {
     if (by === 'upstream') {
+      // 编号 0：还没选到渠道就被拒了。
+      if (String(row.key) === '0') return h('span.dim', t('没选到渠道'));
       const name = row.name || channelOf(row.key)?.name || t('渠道 {0}', row.key);
       return h('a.plain', { href: to('channels', row.key), title: name }, name);
     }

@@ -6,18 +6,18 @@
 
 | 工作流 | 触发 | 做什么 |
 |---|---|---|
-| `build.yml` | 推送 s1 和 main、PR（都只在代码或构建文件变化时）、手动、被调用 | 见下面两张表 |
+| `build.yml` | 推送 next、s1 和 main、PR（都只在代码或构建文件变化时）、手动、被调用 | 见下面两张表 |
 | `guard.yml` | 发往 main 的 PR | 只改了文档就失败。main 的分支规则要求它通过 |
 | `release.yml` | 标签 `v*` | 先核对标签和 `Cargo.toml` 的版本一致、`docs/releases/标签名.md` 存在，再调用 `build.yml`，用那份说明建 GitHub Release，同时用同一份产物跑 `gui.yml` |
-| `gui.yml` | 手动、被 `release.yml` 调用 | 四台机器分着测窗口、托盘、界面、安装包。不编译，用这个分支最近一次 build 的产物，也可以用 `-f run=编号` 指定 |
+| `gui.yml` | 手动、被 `release.yml` 调用 | 两台机器分着测托盘面板和安装包。不编译，用这个分支最近一次 build 的产物，也可以用 `-f run=编号` 指定 |
 | `real.yml` | 手动 | 装官方的 claude 和 codex，各做完一次带工具的对话，上游是假的，不用真密钥。工作流进了 main 才能触发 |
 | `soak.yml` | 手动 | 加固：攻击脚本、插件全开对全关的压测、6 分钟浸泡（`-f minutes=` 可以加长）、体积和内存，四项同时跑。用一次完整运行的产物，数字要加 `-f lto=fat`。结果见 [security.md](security.md)。工作流进了 main 才能触发 |
 
-同一分支的旧运行自动取消。分支上只改文档的提交加 `[skip ci]`，PR 的最后一个提交不要加，不然必过的 `guard` 不会跑，合不了。用户下令之前不打标签。
+同一分支的旧运行自动取消。推送 next 的例外：在跑的跑完，好把缓存存下，排队的只留最新一个。分支上只改文档的提交加 `[skip ci]`，PR 的最后一个提交不要加，不然必过的 `guard` 不会跑，合不了。用户下令之前不打标签。
 
 ## 什么时候跑什么
 
-| job | 内容 | 发往 s1 的 PR | 推送 s1、手动 | 完整运行 |
+| job | 内容 | PR、推送 next | 推送 s1、手动 | 完整运行 |
 |---|---|---|---|---|
 | `lint` | 格式、全部目标的 clippy，再在一个插件都不带时查一遍。格式不对时给 fmt.patch | 跑 | 跑 | 跑 |
 | `test` | 全部测试，附不优化的 elainahub.exe | 跑 | 跑 | 跑，另加文档测试 |
@@ -49,7 +49,7 @@ gh api repos/silverwolf-x/elainahub/actions/artifacts/ID/zip > 文件名
 
 ## 跨运行复用编译结果
 
-除 `package` 外都用 `.github/scripts/check.sh`。s1 和 main 每次推送后保存整个 `target/`，包括增量数据。PR 从最近一份接着编译，自己不保存。`rest` 读 `lint` 的缓存。不同 LTO 的产物不能共用，缓存分开存。
+除 `package` 外都用 `.github/scripts/check.sh`。next、s1 和 main 每次推送后保存整个 `target/`，包括增量数据。PR 从目标分支最近的一份接着编译，自己不保存。GitHub 只让 PR 读目标分支和 main 的缓存，所以收 PR 的分支必须自己存一份。`rest` 读 `lint` 的缓存。不同 LTO 的产物不能共用，缓存分开存。
 
 - cargo 按修改时间判断要不要重编，而检出的文件时间都是现在。存缓存时用 `git ls-tree` 记下每个文件的哈希，恢复后把没变的文件和目录改回 2000 年。cargo 的 `checksum-freshness` 能做同样的事，但只有 nightly 能用。
 - 工具链单独存一份缓存，所有 job 共用，恢复到 D 盘。它在 C 盘上第一次读要十几秒。s1 和 main 推送时，如果 runner 预装的 stable 换了，就换成新的。

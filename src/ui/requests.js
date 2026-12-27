@@ -53,7 +53,8 @@ function missed() {
 }
 
 function outcomeOf(item) {
-  if (item.aborted) return ['warn', t('已取消')];
+  // aborted 包括客户端取消和上游中途断开两种。
+  if (item.aborted) return ['warn', item.incomplete ? t('中途断开') : t('已取消')];
   if (item.status >= 200 && item.status < 300 && !item.error) return ['good', String(item.status)];
   return ['err', String(item.status || t('失败'))];
 }
@@ -105,7 +106,7 @@ function requestsPage(args) {
     h('div.bar', { key: 'bar' }, h('h1', t('请求')),
       pick('upstream', t('所有渠道'), state.channels.map(channel => [channel.id, channel.name])),
       h('input', { type: 'search', placeholder: t('模型名，按回车'), 'aria-label': t('按模型找'), value: typed('find', 'log') ?? log.filter.model ?? '', style: 'width:180px', oninput: event => type('find', 'log', event.target.value), onchange: set('model') }),
-      pick('outcome', t('所有结果'), [['ok', t('成功')], ['error', t('失败')], ['empty', t('空回复')], ['canceled', t('已取消')], ['incomplete', t('没说完')]]),
+      pick('outcome', t('所有结果'), [['ok', t('成功')], ['error', t('失败')], ['empty', t('空回复')], ['canceled', t('已取消')], ['incomplete', t('中途断开')]]),
       pick('origin', t('所有来源'), ORIGINS()),
       pick('client', t('所有客户端'), state.clients.map(client => [client.id, client.id])),
       log.filter.account && badge(t('账号：{0}', labelOf(named?.label) || log.filter.account), 'calm'),
@@ -151,7 +152,7 @@ function requestRow(item) {
     h('button.quiet.hd', { type: 'button', title: t('请求头和响应头'), onclick: event => {
       event.stopPropagation();
       openHeaders(item.id);
-    } }, t('头')));
+    } }, t('请求头')));
 }
 
 let side = null;
@@ -244,7 +245,7 @@ function formula(bill) {
 }
 
 function requestDetail(one) {
-  const outcomes = [t('成功'), t('空回复'), t('失败'), t('已取消'), t('没说完')];
+  const outcomes = [t('成功'), t('空回复'), t('失败'), t('已取消'), t('中途断开')];
   const views = one.views.filter(view => view.error || view.needs || view.rows.length);
   const actions = pluginActions('request', { request: one.id });
   return h('div.stack',

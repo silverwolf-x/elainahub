@@ -146,7 +146,11 @@ function closeDialog(dialog) {
 // 右边的侧栏。不挡住页面，按 Esc 关。
 const openPanel = panel => openDialog({ ...panel, side: true });
 addEventListener('keydown', event => {
-  if (event.key === 'Escape' && !event.defaultPrevented && dialogs.at(-1)?.side && !document.querySelector('.menu:popover-open')) closeDialog(dialogs.at(-1));
+  if (event.key === 'Escape' && !event.defaultPrevented && dialogs.at(-1)?.side && !document.querySelector('.menu:popover-open')) {
+    // 不拦下默认动作，浏览器会接着把下面的模态框也关掉。
+    event.preventDefault();
+    closeDialog(dialogs.at(-1));
+  }
 });
 
 function paintDialogs(all) {
@@ -159,7 +163,8 @@ function paintDialogs(all) {
     if (!dialog.node) {
       dialog.node = h('dialog', { class: dialog.side ? 'side-panel' : dialog.big ? 'big' : '', onclose: () => closeDialog(dialog) }, parts);
       document.body.append(dialog.node);
-      if (dialog.side) dialog.node.show();
+      // 下面有模态框时侧栏也要进顶层，不然被它盖住。
+      if (dialog.side && !dialogs.some(other => other !== dialog && !other.side)) dialog.node.show();
       else dialog.node.showModal();
       dialog.node.querySelector('[autofocus]')?.focus();
     } else morph(dialog.node, kids(parts));
