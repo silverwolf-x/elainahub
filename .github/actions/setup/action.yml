@@ -1,0 +1,36 @@
+name: setup
+description: 准备 Rust 工具链和依赖缓存
+inputs:
+  cache:
+    description: 缓存名，产物可以共用的 job 用同一个
+    required: true
+  save:
+    description: 本 job 是否保存缓存
+    default: "true"
+runs:
+  using: composite
+  steps:
+    # aws-lc-sys records 8.3 short paths for rerun-if-changed, and names like AWS-LC~2 depend on the order
+    # directories are created, so a restored cache rebuilds it. Must run before the cache is restored.
+    - shell: pwsh
+      run: fsutil 8dot3name set 1
+    # The preinstalled stable is used unless it is two releases old; release tags always take the newest.
+    - shell: bash
+      run: |
+        set -euo pipefail
+        commit=$(rustc -vV | sed -n 's/^commit-date: //p')
+        : "${commit:?rustc 没有给出 commit-date}"
+        age=$(( ($(date +%s) - $(date -d "$commit" +%s)) / 86400 ))
+        if [[ $GITHUB_REF == refs/tags/* ]] || (( age > 84 )); then
+          rustup update stable --no-self-update
+          rustup default stable
+        fi
+        rustc -V
+    # Before rust-cache: its key hashes the lock file, so new dependency releases save a fresh cache
+    # on top of the previous one instead of being rebuilt on every run.
+    - shell: bash
+      run: cargo generate-lockfile
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.cache }}
+        save-if: ${{ inputs.save == 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request') }}

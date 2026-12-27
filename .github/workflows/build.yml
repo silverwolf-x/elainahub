@@ -11,11 +11,14 @@ on:
       - "installer/**"
       - "build.rs"
       - "Cargo.toml"
+      - "rustfmt.toml"
       - ".cargo/**"
+      - ".github/actions/**"
       - ".github/workflows/build.yml"
   pull_request:
     paths: *code
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: build-${{ github.ref }}
@@ -29,44 +32,51 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  lint:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          cache: lint
+      - run: cargo fmt --check
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --all-targets -- -D warnings
+
   test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update stable --no-self-update && rustup default stable
-      # Before rust-cache: its key hashes the lock file, so new dependency releases save a fresh cache
-      # on top of the previous one instead of being rebuilt on every run.
-      - run: cargo generate-lockfile
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache: test
       - run: cargo test
 
   package:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo generate-lockfile
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --release --bin elainahub --example bench
+          cache: release
+      - run: cargo build --release --bin elainahub
       - name: Portable zip
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist/app
           cp target/release/elainahub.exe LICENSE README.md dist/app/
-          cp target/release/examples/bench.exe dist/
           touch dist/app/portable.txt
           (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .)
           size=$(stat -c %s dist/app/elainahub.exe)
-          echo "elainahub.exe: $size 字节" >> "$GITHUB_STEP_SUMMARY"
+          echo "elainahub.exe: $size 字节" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Installer
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" installer\elainahub.iss
+          if (-not $version) { throw "读不到版本号" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" installer\elainahub.iss 2>&1 | Tee-Object -Variable iscc
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 退出码 $LASTEXITCODE" }
+          if ($iscc | Select-String -Pattern '^\s*Warning') { throw "Inno Setup 有警告" }
       - uses: actions/upload-artifact@v7
         with:
           path: dist/elainahub-portable-x64.zip
@@ -77,27 +87,18 @@ jobs:
           path: dist/elainahub-setup-x64.exe
           archive: false
           if-no-files-found: error
+
+  bench:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          cache: release
+          save: "false"
+      - run: cargo build --release --example bench
       - uses: actions/upload-artifact@v7
         with:
-          path: dist/bench.exe
+          path: target/release/examples/bench.exe
           archive: false
           if-no-files-found: error
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, package]
-    runs-on: windows-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            dist/elainahub-portable-x64.zip
-            dist/elainahub-setup-x64.exe
-            dist/bench.exe
-          fail_on_unmatched_files: true

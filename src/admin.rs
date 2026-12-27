@@ -68,9 +68,9 @@ fn allowed(headers: &HeaderMap) -> bool {
         _ => host,
     };
     matches!(name, "127.0.0.1" | "localhost" | "[::1]")
-        && headers.get(ORIGIN).is_none_or(|origin| {
-            origin.to_str().is_ok_and(|o| o.strip_prefix("http://") == Some(host))
-        })
+        && headers
+            .get(ORIGIN)
+            .is_none_or(|origin| origin.to_str().is_ok_and(|o| o.strip_prefix("http://") == Some(host)))
 }
 
 fn host_port(headers: &HeaderMap) -> u16 {
@@ -158,15 +158,11 @@ async fn run_discovery(app: &App, request: DiscoverRequest) -> Result<Value, Fai
             let base = request.base_url.unwrap_or_else(|| channel.discovery.base_url.clone());
             (base, request.key.unwrap_or_else(|| channel.key.clone()))
         }
-        None => (
-            request.base_url.ok_or_else(|| bad("缺少地址"))?,
-            request.key.ok_or_else(|| bad("缺少密钥"))?,
-        ),
+        None => (request.base_url.ok_or_else(|| bad("缺少地址"))?, request.key.ok_or_else(|| bad("缺少密钥"))?),
     };
     let key = clean_key(key)?;
-    let discovery = discover(&app.client, &base_url, &key)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.replace(&key, "***")))?;
+    let discovery =
+        discover(&app.client, &base_url, &key).await.map_err(|e| (StatusCode::BAD_GATEWAY, e.replace(&key, "***")))?;
     serde_json::to_value(discovery).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
@@ -278,9 +274,7 @@ fn check_listen(listen: &str, live_port: u16) -> Result<(), Failure> {
 fn patch_settings(app: &App, patch: SettingsPatch, live_port: u16) -> Result<Value, Failure> {
     let client_key = match patch.client_key.as_deref() {
         None => None,
-        Some("regenerate") => {
-            Some(config::new_client_key().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?)
-        }
+        Some("regenerate") => Some(config::new_client_key().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?),
         Some(_) => return Err(bad("client_key 只接受 regenerate")),
     };
     if let Some(listen) = &patch.listen {
@@ -315,11 +309,8 @@ async fn dispatch(app: &App, request: Request<Incoming>) -> Result<Value, Failur
     if !allowed(&parts.headers) || token != Some(app.admin_token.as_str()) {
         return Err((StatusCode::FORBIDDEN, "无权访问".into()));
     }
-    let body: Bytes = Limited::new(body, 4 * 1024 * 1024)
-        .collect()
-        .await
-        .map_err(|e| bad(format!("读取请求失败：{e}")))?
-        .to_bytes();
+    let body: Bytes =
+        Limited::new(body, 4 * 1024 * 1024).collect().await.map_err(|e| bad(format!("读取请求失败：{e}")))?.to_bytes();
     let path = parts.uri.path().strip_prefix("/api/").unwrap_or_default();
     let segments: Vec<&str> = path.split('/').collect();
     let id = |s: &str| s.parse::<u32>().map_err(|_| missing());
@@ -334,9 +325,7 @@ async fn dispatch(app: &App, request: Request<Incoming>) -> Result<Value, Failur
             app.health.reset(id(n)?);
             Ok(json!({}))
         }
-        (&Method::PATCH, ["settings"]) => {
-            patch_settings(app, parse(&body)?, host_port(&parts.headers))
-        }
+        (&Method::PATCH, ["settings"]) => patch_settings(app, parse(&body)?, host_port(&parts.headers)),
         _ => Err(missing()),
     }
 }

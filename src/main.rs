@@ -7,13 +7,13 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::io::IntoRawHandle;
 use std::path::PathBuf;
-use std::sync::{mpsc, OnceLock};
-use windows::core::BOOL;
+use std::sync::{OnceLock, mpsc};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{
-    AttachConsole, GetStdHandle, SetConsoleCtrlHandler, SetStdHandle, ATTACH_PARENT_PROCESS,
-    CTRL_BREAK_EVENT, CTRL_C_EVENT, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE,
+    STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
 };
+use windows::core::BOOL;
 
 struct Args {
     headless: bool,
@@ -95,8 +95,7 @@ fn run(args: Args) -> Result<(), String> {
 fn run_headless(dir: PathBuf) -> Result<(), String> {
     let (stop, stopped) = mpsc::channel();
     STOP.set(stop).map_err(|_| "停止信号被重复初始化。")?;
-    unsafe { SetConsoleCtrlHandler(Some(on_console), true) }
-        .map_err(|e| format!("无法注册 Ctrl+C 处理：{e}"))?;
+    unsafe { SetConsoleCtrlHandler(Some(on_console), true) }.map_err(|e| format!("无法注册 Ctrl+C 处理：{e}"))?;
     let gateway = Gateway::start(dir, None)?;
     let mut out = std::io::stdout();
     let printed = writeln!(out, "elainahub 已启动：{}", gateway.url()).and_then(|()| out.flush());
