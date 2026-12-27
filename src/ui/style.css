@@ -259,6 +259,10 @@ input,select,textarea{font-size:16px}
 .charts{grid-template-columns:minmax(0,1fr)}
 }
 @media (prefers-reduced-motion:reduce){*,::before,::after,::backdrop{animation:none!important;transition:none!important}button:active:not(:disabled){transform:none}}
+
+/* settings.js：整行可点开密钥。 */
+.settings-keys tbody tr{cursor:pointer}
+@media (max-width:640px){#nav a{position:relative}#nav a>.dot{position:absolute;top:6px;left:calc(50% + 10px);width:7px;height:7px}}
 /* 概览页 */
 .overview .cards{grid-template-columns:2fr 1fr 1fr 1fr}
 .overview .card:first-child b{font-size:var(--f5)}
