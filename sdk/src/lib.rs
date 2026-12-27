@@ -53,7 +53,7 @@
 //! keep_days = 90              # 按 time_ms 列清理。省略就永久保留
 //!
 //! [[view]]
-//! slot = "request"            # request account channel compare page
+//! slot = "request"            # request account channel compare overview page。compare 的前几列要有 channel_id、account_id、model
 //! sql = "SELECT model FROM ft_foo WHERE request = ?1"     # ?1 是请求、渠道或账号编号，?2 是起始时间（毫秒）
 //! columns = [{ key = "model", kind = "text", label = { zh = "模型", en = "Model" } }]
 //! needs = ["ft-facts"]        # 读了谁的表。没开时界面说明，不执行
@@ -119,6 +119,7 @@
 //! 任何一方都不释放对方分配的内存。凭据不出现在任何视图里。
 use std::ffi::c_void;
 use std::marker::PhantomData;
+use std::mem::offset_of;
 
 mod help;
 #[doc(hidden)]
@@ -127,6 +128,9 @@ pub mod shell;
 pub use help::Live;
 
 /// 主版本。改动已有字段或含义时加一；在结构末尾加字段、加 [`op`] 编号不算。
+///
+/// [`TryView`] 和 [`Candidate`] 是数组里的元素，末尾也不能加字段：旧插件按旧的大小走下一个，会读错位。
+/// 要加就在外层加一列，像 [`RecordView::try_protocols`]。
 pub const ABI: u32 = 1;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
@@ -419,6 +423,17 @@ pub struct RecordView<'a> {
     pub request_body: Str<'a>,
     /// 上游的错误正文，至多 64 KiB。已脱敏。
     pub error_body: Str<'a>,
+    /// 每次尝试发往上游的协议，一次一个字节，次序同 `tries`。旧的主程序没有它，用 [`RecordView::try_protocol`] 读。
+    pub try_protocols: Str<'a>,
+}
+
+impl RecordView<'_> {
+    /// 第 `at` 次尝试（从 0 数）发往上游的协议。和 `request.protocol` 不同就是经过了转换。
+    /// 主程序太旧、没有告诉时是 `None`。
+    pub fn try_protocol(&self, at: usize) -> Option<u8> {
+        let told = self.size as usize >= offset_of!(RecordView<'_>, try_protocols) + size_of::<Str<'_>>();
+        told.then(|| self.try_protocols.bytes()?.get(at).copied())?
+    }
 }
 
 pub mod task {
@@ -505,6 +520,8 @@ pub mod op {
     pub const ERROR: u32 = 16;
     /// record、task：查询的一行，由 [`Host::query`] 送回，b 是 [`Value`] 数组，n 是个数。
     pub const QUERY_ROW: u32 = 17;
+    /// request：和 [`RESPOND`] 一起用，n 是让客户端过多少秒再来，写进 `retry-after` 头。旧的主程序不认识，会忽略。
+    pub const RETRY_AFTER: u32 = 18;
 }
 
 #[repr(C)]

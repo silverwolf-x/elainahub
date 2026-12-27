@@ -520,7 +520,7 @@ struct Resolved {
 
 async fn resolve(client: &HttpClient, protocol: Protocol, probed: &Probed, model: Option<&str>, key: &str) -> Resolved {
     let done = |status, prefix: &str, reason: String, reply| Resolved {
-        endpoint: Endpoint { protocol, status, prefix: prefix.to_owned(), reason },
+        endpoint: Endpoint { protocol, status, prefix: prefix.to_owned(), reason, manual: false },
         reply,
     };
     if let Some(c) = probed.candidates.iter().find(|c| c.verdict == Verdict::Yes) {

@@ -740,6 +740,13 @@ fn foreign_seal_is_dropped(kit: &Kit) -> Check {
             }
         }
     }
+    // Gemini 直通：自家的去掉标记，别家的推理整段去掉，工具调用换成官方占位值。
+    let call = |seal: &str| json!({"functionCall": {"name": "run", "args": {}}, "thoughtSignature": seal});
+    let history = |parts: Value| json!({"contents": [{"role": "model", "parts": parts}]}).to_string();
+    let foreign = json!({"text": "想", "thought": true, "thoughtSignature": "elaina:anthropic:SEAL"});
+    let sent = history(json!([foreign, call("elaina:openai:SEAL"), call("elaina:gemini:OWN"), call("PLAIN")]));
+    let turn = kit.open((GEMINI, GEMINI), "gemini-3-pro", true, &sent)?;
+    same!(turn.raw, history(json!([call("skip_thought_signature_validator"), call("OWN"), call("PLAIN")])));
     Ok(())
 }
 

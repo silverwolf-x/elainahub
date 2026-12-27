@@ -10,7 +10,7 @@ converts = [
     "messages>chat", "messages>responses", "messages>gemini",
     "gemini>chat", "gemini>responses", "gemini>messages",
     # 同协议：只去掉我们写进历史的签名标记。
-    "messages>messages", "responses>responses",
+    "messages>messages", "responses>responses", "gemini>gemini",
 ]
 
 [[source]]

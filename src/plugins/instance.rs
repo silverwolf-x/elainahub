@@ -93,6 +93,7 @@ pub enum Op {
     Session(Vec<u8>),
     Identity(u8, u8),
     Respond(Reply),
+    RetryAfter(u32),
     Prefer(u64),
     Avoid(u64, Box<str>),
     RemoveHeader(HeaderName),
@@ -111,7 +112,8 @@ pub mod allow {
     use elaina_plugin::op;
 
     pub const NONE: u32 = 0;
-    pub const REQUEST: u32 = 1 << op::MODEL | 1 << op::SESSION | 1 << op::IDENTITY | 1 << op::RESPOND;
+    pub const REQUEST: u32 =
+        1 << op::MODEL | 1 << op::SESSION | 1 << op::IDENTITY | 1 << op::RESPOND | 1 << op::RETRY_AFTER;
     pub const PICK: u32 = 1 << op::PREFER | 1 << op::AVOID;
     pub const OUTBOUND: u32 = 1 << op::REMOVE_HEADER | 1 << op::SET_HEADER;
     pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS;
@@ -169,7 +171,9 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
             status: u16::try_from(n).ok().filter(|s| (200..600).contains(s)).ok_or(format!("状态码 {n} 无效"))?,
             content_type: text(a, "content-type")?.to_owned(),
             body: Bytes::copy_from_slice(b.bytes().unwrap_or_default()),
+            retry_after: None,
         }),
+        op::RETRY_AFTER => Op::RetryAfter(u32::try_from(n).unwrap_or(u32::MAX)),
         op::PREFER => Op::Prefer(n),
         op::AVOID => Op::Avoid(n, text(a, "回避原因")?.into()),
         op::REMOVE_HEADER => Op::RemoveHeader(header_name(a.bytes().unwrap_or_default())?),

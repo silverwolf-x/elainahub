@@ -3,6 +3,7 @@ mod accounts;
 mod hidden;
 mod legacy;
 pub(crate) mod live;
+mod phone;
 mod plugins;
 mod query;
 mod state;
@@ -20,7 +21,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::App;
-use crate::config::{self, EditError, Role};
+use crate::accounts::masked;
+use crate::config::{self, Config, EditError, Role};
 use crate::server::{Body, json_reply};
 use crate::types::Secret;
 
@@ -150,7 +152,7 @@ fn caller(app: &App, headers: &HeaderMap) -> Result<Caller, Failure> {
         return Err(refused());
     }
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    if text("x-elaina-admin") == Some(app.admin_token.as_str()) {
+    if text("x-elaina-admin").is_some_and(|token| token == app.admin_token || phone::knows(app, token)) {
         return Ok(Caller::Admin);
     }
     let bearer = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
@@ -218,12 +220,33 @@ struct Patch {
     set: Map<String, Value>,
 }
 
+/// 界面拿到的请求头是遮住的。没改的那几个原样交回来，这里换成真的值。
+fn unmask(now: &Config, path: &str, mut value: Value) -> Value {
+    let parts = config::split(path);
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    if let (["upstream", _, "account", id, "headers"], Value::Object(given)) = (parts.as_slice(), &mut value) {
+        let account = id.parse().ok().and_then(|id| now.account(id));
+        for (name, value) in given {
+            let real = account.and_then(|(_, a)| a.headers.get(name));
+            if let Some(real) = real.filter(|real| *value == masked(real)) {
+                *value = real.as_str().into();
+            }
+        }
+    }
+    value
+}
+
 fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
     let Some(revision) = patch.revision else {
         return Err(Failure::bad("缺少 revision，先读一次 /api/state"));
     };
     let listen = app.config().listen.clone();
-    app.update(Some(revision), |draft| patch.set.iter().try_for_each(|(path, value)| draft.set_path(path, value)))?;
+    app.update(Some(revision), |draft| {
+        patch.set.into_iter().try_for_each(|(path, value)| {
+            let value = unmask(&draft.now, &path, value);
+            draft.set_path(&path, &value)
+        })
+    })?;
     app.warm();
     let now = app.config();
     Ok(json!({ "revision": now.revision, "restart_required": now.listen != listen }))
@@ -315,7 +338,7 @@ fn failed(path: &[&str], e: Failure) -> (StatusCode, Value) {
 
 enum Answer {
     Json(Value),
-    /// 唯一会给出密钥的回答，不能遮。
+    /// 会给出密钥的回答，不能遮。
     Key(Value),
     Live(Response<Body>),
 }
@@ -337,6 +360,9 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
     }
     let body = Limited::new(body, MAX_BODY).collect().await;
     let body = body.map_err(|e| Failure::bad(format!("读取请求失败：{e}")))?.to_bytes();
+    if let ["phone"] = path {
+        return phone::handle(app, parts.method.as_str()).await.map(Answer::Key);
+    }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
 }
 

@@ -537,8 +537,15 @@ impl Account {
             last_used_ms: s.last_used_ms,
             requests: s.requests,
             errors: s.errors,
+            headers: config.headers.iter().map(|(name, value)| (name.clone(), masked(value))).collect(),
+            recent: s.recent.iter().copied().collect(),
         }
     }
+}
+
+/// 界面上的请求头的值：短的一个字都不给，长的给末 4 位。圆点不能出现在真的头里，所以不会和真值弄混。
+pub(crate) fn masked(value: &str) -> String {
+    format!("••••{}", if value.chars().count() < 12 { String::new() } else { key_tail(value) })
 }
 
 fn key_tail(key: &str) -> String {

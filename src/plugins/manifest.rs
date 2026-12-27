@@ -77,6 +77,7 @@ enum Slot {
     Account,
     Channel,
     Compare,
+    Overview,
     Page,
 }
 
