@@ -20,15 +20,22 @@ pub const MAX_BODY: u64 = 64 * 1024 * 1024;
 pub(crate) struct Unread {
     pub(crate) status: StatusCode,
     pub(crate) reason: String,
+    /// 客户端断开了，回什么都收不到。
+    pub(crate) gone: bool,
 }
 
 impl Unread {
     fn too_large() -> Unread {
-        Unread { status: StatusCode::PAYLOAD_TOO_LARGE, reason: format!("请求体超过 {} MiB", MAX_BODY >> 20) }
+        let reason = format!("请求体超过 {} MiB", MAX_BODY >> 20);
+        Unread { status: StatusCode::PAYLOAD_TOO_LARGE, reason, gone: false }
     }
 
     fn bad(reason: String) -> Unread {
-        Unread { status: StatusCode::BAD_REQUEST, reason }
+        Unread { status: StatusCode::BAD_REQUEST, reason, gone: false }
+    }
+
+    fn gone(reason: String) -> Unread {
+        Unread { status: StatusCode::BAD_REQUEST, reason, gone: true }
     }
 }
 
@@ -47,6 +54,14 @@ struct State {
 }
 
 impl State {
+    /// 让还在读的那次尝试停下。
+    fn supersede(&mut self) {
+        self.attempt += 1;
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         loop {
             let Some(source) = &mut self.source else { return Poll::Ready(None) };
@@ -68,13 +83,13 @@ impl State {
                         return Poll::Ready(Some(Ok(chunk)));
                     }
                 }
-                Some(Err(e)) => Unread::bad(format!("读取请求体失败：{e}")),
+                Some(Err(e)) => Unread::gone(format!("读取请求体失败：{e}")),
                 None if self.total.is_none_or(|total| total == self.received) => {
                     self.total = Some(self.received);
                     self.source = None;
                     return Poll::Ready(None);
                 }
-                None => Unread::bad("请求体没有发完".into()),
+                None => Unread::gone("请求体没有发完".into()),
             };
             self.source = None;
             let error = io::Error::other(unread.reason.clone());
@@ -128,7 +143,7 @@ impl Upload {
         match std::future::poll_fn(|cx| self.lock().poll_next(cx)).await {
             None => self.failed().map_or(Ok(false), Err),
             Some(Ok(_)) => Ok(true),
-            Some(Err(e)) => Err(self.failed().unwrap_or_else(|| Unread::bad(e.to_string()))),
+            Some(Err(e)) => Err(self.failed().unwrap_or_else(|| Unread::gone(e.to_string()))),
         }
     }
 
@@ -173,20 +188,16 @@ impl Upload {
         body
     }
 
+    /// 目前留着的请求体。
+    pub(crate) fn kept(&self) -> Vec<Bytes> {
+        self.lock().chunks.clone()
+    }
+
     /// 已经提交，不会再重放。
     pub(crate) fn release(&self) {
         let mut state = self.lock();
         state.keep = false;
         state.chunks = Vec::new();
-    }
-}
-
-impl State {
-    fn supersede(&mut self) {
-        self.attempt += 1;
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
     }
 }
 

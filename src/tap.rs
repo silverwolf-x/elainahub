@@ -1,5 +1,6 @@
 //! 响应的旁路：给 SSE 分帧，认出内容、结束和错误，决定什么时候提交，留下日志要用的事件。
 //! 只认事件名和几个字段，不建 JSON 树。时间 O(响应)，额外空间不超过 8 个事件。
+use std::collections::VecDeque;
 use std::mem;
 use std::ops::Range;
 
@@ -522,13 +523,28 @@ fn stream_headers(data: &[u8]) -> Option<HeaderMap> {
     Some(pairs.collect())
 }
 
-/// 非流式正文留给写线程的部分，以及是不是不完整。
-pub fn keep_body(body: &Bytes) -> (Vec<Bytes>, bool) {
-    if body.len() <= MAX_EVENT {
-        (vec![body.clone()], false)
-    } else {
-        (vec![body.slice(..LONG_HEAD), body.slice(body.len() - LONG_TAIL..)], true)
+/// 非流式正文留给写线程的部分，以及是不是不完整。不长的顺手拼成一段。
+pub fn keep_body(chunks: &mut VecDeque<Bytes>) -> (Vec<Bytes>, bool) {
+    let total: usize = chunks.iter().map(Bytes::len).sum();
+    if total <= MAX_EVENT {
+        if chunks.len() > 1 {
+            let whole: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+            *chunks = VecDeque::from([whole.into()]);
+        }
+        return (chunks.front().cloned().into_iter().collect(), false);
     }
+    let mut head = Vec::with_capacity(LONG_HEAD);
+    for chunk in &*chunks {
+        head.extend_from_slice(&chunk[..chunk.len().min(LONG_HEAD - head.len())]);
+    }
+    let mut tail = VecDeque::new();
+    let mut wanted = LONG_TAIL;
+    for chunk in chunks.iter().rev() {
+        let part = &chunk[chunk.len().saturating_sub(wanted)..];
+        wanted -= part.len();
+        tail.push_front(part);
+    }
+    (vec![head.into(), tail.make_contiguous().concat().into()], true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
