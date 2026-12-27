@@ -303,6 +303,7 @@ fn reject(mut log: Log, status: StatusCode, message: String) -> Response<Body> {
 }
 
 // 试验 1
+// 试验 2
 static NO_HEADERS: LazyLock<HeaderMap> = LazyLock::new(HeaderMap::new);
 
 /// 换一条新连接重放。
@@ -1139,4 +1140,9 @@ async fn read_error(answer: &mut Answer) {
 /// 试验。
 pub fn lab_probe1() -> u32 {
     1
+}
+
+/// 试验。
+pub fn lab_probe2() -> u32 {
+    2
 }
