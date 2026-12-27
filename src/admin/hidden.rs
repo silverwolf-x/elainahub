@@ -110,7 +110,7 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
                 [Cell::Int(today), Cell::Int(id.into()), Cell::Int(check.account.into()), Cell::Text(&check.model)];
             let requests = u64::try_from(db.int(sql, &which)?).unwrap_or_default();
             let extra = f64::from(check.tokens.filter(|n| *n > THRESHOLD).unwrap_or_default());
-            let rate = extra * f64::from(channel.price_permille) / 1e9;
+            let rate = extra / 1e6;
             let usd = price(db, &check.model)?.map(|(read, input)| {
                 let (a, b) = (read.unwrap_or_default() * rate, input * rate);
                 [a.min(b), a.max(b)]

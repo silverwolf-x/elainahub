@@ -135,8 +135,6 @@ pub struct ChannelView {
     /// 预设名。空串表示没有用预设。
     pub preset: String,
     pub allow_private: bool,
-    /// 中转倍率，千分比。
-    pub price_permille: u32,
     /// 隐藏提示词的检测记录，带结论文字和今日影响。
     pub hidden: Vec<serde_json::Value>,
 }
@@ -391,8 +389,6 @@ pub struct Try {
     pub account_id: u32,
     pub channel: Arc<str>,
     pub account: Arc<str>,
-    /// 渠道的价格倍率，千分比。
-    pub price_permille: u32,
     pub protocol: Protocol,
     pub transport: Transport,
     pub model_sent: String,

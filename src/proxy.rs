@@ -456,7 +456,6 @@ impl Flow<'_> {
             account_id: account.id,
             channel: channel.name.as_str().into(),
             account: account.config().label.as_str().into(),
-            price_permille: channel.price_permille,
             protocol: target,
             transport: Transport::Http,
             model_sent: model_sent.clone(),
