@@ -28,34 +28,32 @@ function channelsPage([id]) {
   const channel = channelOf(id) || state.channels[0];
   const grip = arranger(moveChannel);
   const needle = (typed('find', 'channels') || '').toLowerCase();
-  const list = ordered().map((one, i) => ({ ...one, i })).filter(({ channel: one }) => !needle || (one.name + ' ' + one.base_url).toLowerCase().includes(needle));
+  const list = ordered().map((one, i, all) => ({ ...one, i, under: Boolean(all[i + 1]?.tied) })).filter(({ channel: one }) => !needle || (one.name + ' ' + one.base_url).toLowerCase().includes(needle));
   return h('div.split', { class: id ? 'open' : '' },
     h('section.side', { key: 'list', 'aria-label': t('渠道') },
       h('div.bar', h('h1', t('渠道')), h('a.button', { href: to('channels', 'new'), id: 'add' }, t('添加渠道'))),
       trouble('order'),
       state.channels.length > 12 && h('input', { type: 'search', placeholder: t('找渠道'), 'aria-label': t('找渠道'), value: typed('find', 'channels') || '', oninput: event => type('find', 'channels', event.target.value) }),
-      h('div.side', paged('channels', list, ({ channel: one, tied, i }) => channelItem(one, tied, i, !adding && one === channel, grip(i))))),
+      h('div.side', paged('channels', list, ({ channel: one, tied, under, i }) => channelItem(one, tied, under, !adding && one === channel, grip(i))))),
     adding ? h('section.stack', { key: 'add' }, h('div.bar', h('a.button.back', { href: to('channels') }, t('返回')), h('h2', t('添加渠道'))), addBox())
       : h('section.stack', { key: 'detail-' + channel.id }, guarded('channel', () => channelDetail(channel))));
 }
 
-function channelItem(channel, tied, index, chosen, grip) {
+function channelItem(channel, tied, under, chosen, grip) {
   const waiting = channel.accounts.filter(account => condition(account)[0] === 'bad');
   const windows = channel.accounts.length === 1 ? channel.accounts[0].windows : [];
-  return h('div.item', { key: channel.id, 'data-drag': 'true', class: [chosen && 'on', !channel.enabled && 'off'].filter(Boolean).join(' ') },
+  return h('div.item', { key: channel.id, 'data-drag': 'true', class: [chosen && 'on', !channel.enabled && 'off', tied && 'tie-up', under && 'tie-down'].filter(Boolean).join(' ') },
+    (tied || under) && h('span.sr', t('并列')),
     grip,
     h('a.name.cut', { href: to('channels', channel.id), 'aria-current': chosen && 'true', title: channel.name }, channel.name),
     setter(channel.enabled, t('启用 {0}', channel.name), at('upstream', channel.id, 'enabled')),
     h('div.under', vendor(channel), channel.accounts.length === 1 && health(channel.accounts[0].recent),
-      tied && h('span.sub', t('并列')),
       waiting.length > 0 && badge(waiting.length === channel.accounts.length ? condition(waiting[0])[1] : t('{0} 个账号有问题', waiting.length), 'bad'),
       !channel.accounts.length && badge(t('没有账号')),
-      windows.length > 0 && h('div.grow', quota(windows)),
-      index > 0 && h('button.plain.sub', { onclick: () => {
-        const order = ordered();
-        order[index].tied = !tied;
-        run('order', () => reorder(order));
-      } }, tied ? t('分开') : t('和上一个并列'))));
+      // 只有一个账号时总是写余额；多个账号只写不够用和查不到的。
+      channel.accounts.filter(account => account.balance && (channel.accounts.length === 1 || balanceClass(account.balance)))
+        .map(account => h('span.sub.wrap', { key: 'balance' + account.id, class: balanceClass(account.balance) }, t('余额：{0}', balanceText(account.balance)))),
+      windows.length > 0 && h('div.grow', quota(windows))));
 }
 
 async function rediscover(channel) {
@@ -99,9 +97,29 @@ function modelsSection(channel) {
     head('models' + channel.id, list).filter(model => tried.has(key(model)) || ops.get(key(model))?.error).map(model => h('div.tight', { key: model }, h('b.wrap', model), triedLine(key(model)))));
 }
 
+// 并列、分开放在详情标题的 ⋯ 里。第一个渠道上面没有别人，不给菜单。
+function tieMenu(channel) {
+  const index = state.channels.indexOf(channel);
+  if (index < 1) return null;
+  const order = ordered();
+  const { tied } = order[index];
+  return menu('channel-menu', t('更多'), [{ label: tied ? t('分开') : t('和上一个并列'), onclick: () => {
+    order[index].tied = !tied;
+    run('order', () => reorder(order));
+  } }]);
+}
+
+// 旧「观测」页的对比：这个渠道里每个账号和模型最近 7 天的表现。
+function comparison(channel) {
+  return h('section.box.pad.tight', h('h2', t('账号和模型对比')), show('compare?window=168', ({ items }) => {
+    const rows = items.filter(row => row.channel_id === channel.id);
+    return rows.length ? h('div.scroll', compareTable(rows)) : h('p.dim', t('这 7 天没有请求。'));
+  }, { every: 60000 }));
+}
+
 function channelDetail(channel) {
   return [
-    h('div.bar', h('a.button.back', { href: to('channels') }, t('返回')), h('h2.wrap', channel.name), vendor(channel)),
+    h('div.bar', h('a.button.back', { href: to('channels') }, t('返回')), h('h2.wrap.grow', channel.name), tieMenu(channel)),
     accountsSection(channel),
     modelsSection(channel),
     h('details', { key: 'advanced' }, h('summary', t('高级')), advanced(channel)),
@@ -164,8 +182,9 @@ function advanced(channel) {
       ...Object.entries(PROTOCOLS).map(([protocol, [, name]]) => ({ path: at('upstream', channel.id, 'endpoints', protocol), type: 'text', label: t('{0} 的地址', name), value: manual(protocol) ? found(protocol).prefix : null, placeholder: found(protocol)?.prefix || 'https://…', hint: manual(protocol) ? t('手写的。清空就改回自动检测的。') : undefined })),
       { path: path('models'), type: 'list', label: t('模型列表'), value: channel.discovery.models, hint: t('一行一个。全部删掉就改回自动检测的。') },
     ], { save: (set, revision) => configure(Object.fromEntries(Object.entries(set).map(([name, value]) => [name, Array.isArray(value) && !value.length ? null : value])), revision) })),
+    comparison(channel),
     hiddenPrompt(channel),
-    views('channel').map(one => pluginView(one, channel.id, 24)),
+    pluginLinks('channel', channel.id),
     h('div.row', pluginActions('channel', { channel: channel.id })),
     trouble('delete' + channel.id),
     h('div.row', remover(t('删除渠道'), 'delete' + channel.id, t('删除「{0}」和它的 {1} 个账号，密钥也一起删。以前的请求记录会留着。', channel.name, channel.accounts.length), async () => {
@@ -205,7 +224,7 @@ function addBox() {
   });
   const typedKey = chosen && chosen.logins?.some(one => one === 'api_key' || one === 'setup_token');
   const names = { oauth: t('账号登录'), api_key: 'API key', setup_token: t('长期令牌'), client: t('用客户端的登录') };
-  return h('form.box.pad.stack', { key: 'addbox', onsubmit: event => {
+  return h('form.box.pad.stack.addbox', { key: 'addbox', onsubmit: event => {
     event.preventDefault();
     if (!chosen) plain(true);
     else if (typedKey) byPreset(keys.startsWith('sk-ant-oat') ? 'setup_token' : 'api_key');

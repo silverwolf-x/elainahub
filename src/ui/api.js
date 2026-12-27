@@ -92,6 +92,11 @@ async function load(path) {
   entry.busy = false;
   entry.at = Date.now();
   draw();
+  // 读的途中又要求重读（刚保存或刚同步过），手上这份可能是旧的，再读一次。
+  if (entry.again) {
+    entry.again = false;
+    await load(path);
+  }
 }
 function get(path, every) {
   let entry = cache.get(path);
@@ -106,8 +111,9 @@ function get(path, every) {
 function reload(prefix) {
   for (const [path, entry] of cache) {
     if (!path.startsWith(prefix)) continue;
-    if (entry.round === round) load(path);
-    else cache.delete(path);
+    if (entry.round !== round) cache.delete(path);
+    else if (entry.busy) entry.again = true;
+    else load(path);
   }
 }
 function forget() {

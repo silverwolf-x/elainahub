@@ -64,7 +64,7 @@ const originTag = item => originOf(item) === 'client' ? null : h('span.badge.cal
 
 function costOf(item) {
   if (item.cost_state === 'unpriced') return t('没有价格');
-  if (item.cost_state === 'unknown') return t('没报用量');
+  if (item.cost_state === 'unknown') return item.error || item.aborted || item.status >= 400 ? '—' : t('没报用量');
   if (typeof item.cost_usd !== 'number') return '—';
   return item.cost_state === 'partial' ? t('至少 {0}', money(item.cost_usd)) : money(item.cost_usd);
 }
@@ -144,7 +144,7 @@ function requestRow(item) {
     h('a.at.num', { href: to('requests', item.id), title: moment(item.time_ms) }, moment(item.time_ms)),
     h('span.ch.cut', { title: path }, path),
     h('span.m', h('span.cut', { title: item.model }, item.model || '—'), wrong && h('span.badge', { title: wrong, 'aria-label': wrong }, t('不符')), originTag(item), item.replay_of && badge(t('重放'), 'calm')),
-    h('span.tk.r', { title: tokens(item.usage) }, compact(input) + ' / ' + compact(item.usage.output), cached > 0 && h('small.dim', ' ' + t('缓存 {0}', percent(cached / input)))),
+    h('span.tk.r', { title: tokens(item.usage) }, input || item.usage.output ? compact(input) + ' / ' + compact(item.usage.output) : '—', cached > 0 && h('small.dim', ' ' + t('缓存 {0}', percent(cached / input)))),
     h('span.cost.r', costOf(item)),
     h('span.du.r', millis(item.duration_ms)),
     h('span.st.r', { class: kind, title: item.error }, text),
@@ -167,6 +167,9 @@ function openHeaders(id) {
   });
 }
 
+// 遮盖的写法是网关按中文存的，显示和复制时换成当前语言。
+const unmask = value => value.replace(/\[已隐藏，(\d+) 字节\]/g, (_, size) => t('[已隐藏，{0} 字节]', size));
+
 function headerPanel({ attempts, client }, view) {
   const one = attempts.find(found => found.seq === view.seq) || attempts.at(-1);
   const find = (typed('headers', 'find') || '').toLowerCase();
@@ -174,7 +177,7 @@ function headerPanel({ attempts, client }, view) {
     ...(one ? [[t('发给上游的'), one.sent], [t('上游回的'), one.received], [t('回复内容里带的'), one.stream]] : []),
     [t('客户端发来的'), client.received], [t('回给客户端的'), client.sent],
   ].filter(([, list]) => list?.length);
-  const whole = groups.map(([label, list]) => ['# ' + label, ...list.map(header => header.name + ': ' + header.value)].join('\n')).join('\n\n');
+  const whole = groups.map(([label, list]) => ['# ' + label, ...list.map(header => header.name + ': ' + unmask(header.value))].join('\n')).join('\n\n');
   return h('div.stack',
     attempts.length > 1 && h('div.row', attempts.map(found => h(found === one ? 'button.primary' : 'button', { key: found.seq, type: 'button', 'aria-pressed': String(found === one), onclick: () => {
       view.seq = found.seq;
@@ -186,8 +189,8 @@ function headerPanel({ attempts, client }, view) {
       draw();
     } }), h('button', { type: 'button', onclick: () => copy(whole) }, t('整份复制'))),
     groups.length ? groups.map(([label, list]) => {
-      const found = list.filter(header => (header.name + ': ' + header.value).toLowerCase().includes(find));
-      return found.length > 0 && h('section.tight', { key: label }, h('h2', label), h('div.kv.heads', found.map(header => [h('span.mono', header.name), h('span.mono.wrap', header.value, header.masked && badge(t('已打码'), 'calm'))])));
+      const found = list.filter(header => (header.name + ': ' + unmask(header.value)).toLowerCase().includes(find));
+      return found.length > 0 && h('section.tight', { key: label }, h('h2', label), h('div.kv.heads', found.map(header => [h('span.mono', header.name), h('span.mono.wrap', unmask(header.value), header.masked && badge(t('已打码'), 'calm'))])));
     }) : h('p.dim', t('没有记下请求头。')));
 }
 
@@ -231,7 +234,7 @@ function openRequest(id) {
   });
 }
 
-const tokens = usage => [t('输入 {0}', num(usage.input)), usage.cache_read && t('缓存读 {0}', num(usage.cache_read)), usage.cache_write && t('缓存写 {0}', num(usage.cache_write)), t('输出 {0}', num(usage.output)), usage.reasoning && t('其中推理 {0}', num(usage.reasoning))].filter(Boolean).join(' · ');
+const tokens = usage => !taken(usage) && !usage.output ? '—' : [t('输入 {0}', num(usage.input)), usage.cache_read && t('缓存读 {0}', num(usage.cache_read)), usage.cache_write && t('缓存写 {0}', num(usage.cache_write)), t('输出 {0}', num(usage.output)), usage.reasoning && t('其中推理 {0}', num(usage.reasoning))].filter(Boolean).join(' · ');
 
 function formula(bill) {
   const kinds = { input: t('输入'), cache_read: t('缓存读'), cache_write: t('缓存写'), cache_write_1h: t('缓存写（1 小时）'), output: t('输出') };
@@ -264,5 +267,5 @@ function attempt(one, asked) {
   const good = one.status >= 200 && one.status < 300 && !one.rule;
   return h('div.try', { key: one.seq, class: good ? 'ok' : 'bad' },
     h('div.row', h('b', '#' + one.seq), h('a', { href: to('channels', one.channel_id) }, one.channel), h('span', labelOf(one.account)), h('span', { class: good ? 'good' : 'err' }, one.status || t('没有回应')), one.rule > 0 && badge(meaning(one.rule), 'bad')),
-    h('span.sub.wrap', [reasonOf(one.why), one.protocol && one.protocol !== asked && t('转成 {0} 接口', PROTOCOLS[one.protocol]?.[1] || one.protocol), one.model_sent && t('发出的模型 {0}', one.model_sent), one.ttft_ms !== null && t('首字 {0}', millis(one.ttft_ms)), t('用时 {0}', millis(one.duration_ms)), one.usage_state === 'missing' ? t('上游没报用量') : tokens(one.usage)].filter(Boolean).join(' · ')));
+    h('span.sub.wrap', [reasonOf(one.why), one.protocol && one.protocol !== asked && t('转成 {0} 接口', PROTOCOLS[one.protocol]?.[1] || one.protocol), one.model_sent && t('发出的模型 {0}', one.model_sent), one.ttft_ms !== null && t('首字 {0}', millis(one.ttft_ms)), t('用时 {0}', millis(one.duration_ms)), taken(one.usage) || one.usage.output ? tokens(one.usage) : good && t('上游没报用量')].filter(Boolean).join(' · ')));
 }
