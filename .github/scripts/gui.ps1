@@ -201,7 +201,7 @@ function Write-Diagnostics {
 function Connect-Page {
     try { $target = Wait-Until -what 'the DevTools page target' -ms 20000 -test {
         if (-not ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -eq 9222)) { return }
-        Invoke-RestMethod http://127.0.0.1:9222/json/list | ForEach-Object { $_ } | Where-Object { $_.type -eq 'page' -and $_.url -like "$Gateway*" } | Select-Object -First 1
+        Invoke-RestMethod http://127.0.0.1:9222/json/list | ForEach-Object { $_ } | Where-Object { $_.type -eq 'page' -and $_.url -like 'http://127.0.0.1:*' } | Select-Object -First 1
     } }
     catch { Write-Diagnostics; throw }
     $script:ws = [Net.WebSockets.ClientWebSocket]::new()

@@ -360,7 +360,9 @@ impl ConfigFile {
     pub(crate) fn tidy(&self) {
         let unused = |texts: &[String], name: &str| !texts.iter().any(|t| t.contains(&format!("secret:{name}")));
         let tidied = (|| {
-            if self.broken.is_some() || !self.secrets.names().iter().any(|n| unused(std::slice::from_ref(&self.text), n)) {
+            if self.broken.is_some()
+                || !self.secrets.names().iter().any(|n| unused(std::slice::from_ref(&self.text), n))
+            {
                 return Ok(());
             }
             let mut texts = vec![self.text.clone()];

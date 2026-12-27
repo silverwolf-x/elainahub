@@ -61,7 +61,7 @@ fn discovery() -> Value {
 /// 名称、别名和密钥里写同一个数，重启后三个必须仍是同一个数。
 fn save_forever(dir: &Path) {
     let (rt, gateway) = (Runtime::new().expect("runtime"), start(dir));
-    for n in 0u64.. {
+    for n in 0..=9999 {
         let name = format!("n{n:04}");
         let body = json!({"name": name, "aliases": {"a": name}, "key": format!("sk-crash-{n:04}")});
         admin(&rt, &gateway, "PATCH", "/api/channels/3", body);
