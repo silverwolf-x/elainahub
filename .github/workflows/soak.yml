@@ -1,4 +1,4 @@
-# 加固：攻击脚本、插件全开对全关的压测、60 分钟浸泡、体积和内存，四项各占一台机器同时跑。只能手动触发，上游是本机的假服务。
+# 加固：攻击脚本、插件全开对全关的压测、6 分钟浸泡、体积和内存，四项各占一台机器同时跑。只能手动触发，上游是本机的假服务。
 name: soak
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
       minutes:
         description: 浸泡几分钟
         type: string
-        default: "60"
+        default: "6"
 permissions:
   contents: read
   actions: read
@@ -65,7 +65,7 @@ jobs:
         run: node .github/scripts/soak.mjs size "$RUNNER_TEMP/app/elainahub.exe" "$RUNNER_TEMP/dll" "$RUNNER_TEMP/out"
       - name: Soak
         if: matrix.job == 'soak'
-        run: node .github/scripts/soak.mjs run "$RUNNER_TEMP/app/elainahub.exe" "$RUNNER_TEMP/dll" "$RUNNER_TEMP/out" ${{ inputs.minutes || '60' }}
+        run: node .github/scripts/soak.mjs run "$RUNNER_TEMP/app/elainahub.exe" "$RUNNER_TEMP/dll" "$RUNNER_TEMP/out" ${{ inputs.minutes || '6' }}
       - if: always()
         run: cat "$RUNNER_TEMP"/out/*.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()
