@@ -163,7 +163,10 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
             };
             (Role::Assistant, vec![Part::Call(call)])
         }
-        "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" | "shell_call_output"
+        "function_call_output"
+        | "custom_tool_call_output"
+        | "local_shell_call_output"
+        | "shell_call_output"
         | "apply_patch_call_output" => {
             item.skip(&["name", "max_output_length", "caller", "created_by"]);
             let parts = match item.take("output") {
@@ -188,7 +191,8 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 .iter()
                 .map(|tool| qualified(tool.namespace.as_deref(), tool.name.clone()))
                 .collect();
-            let found = if names.is_empty() { "No tools found.".into() } else { format!("Found tools: {}", names.join(", ")) };
+            let found =
+                if names.is_empty() { "No tools found.".into() } else { format!("Found tools: {}", names.join(", ")) };
             let id = item.text("call_id").unwrap_or_default();
             let parts = vec![Part::Text(Block::new(found))];
             (Role::User, vec![Part::Result(ToolResult { id, name: None, parts, failed: false, cache: None })])

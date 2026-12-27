@@ -869,7 +869,8 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
             body["tool_choice"] = if client == MESSAGES { json!({"type": "any"}) } else { json!("required") };
             body["parallel_tool_calls"] = json!(true);
             let turn = kit.open((client, upstream), "m", false, &body.to_string())?;
-            let left = ["tools", "tool_choice", "parallel_tool_calls", "toolConfig"].map(|k| turn.sent.get(k).is_some());
+            let left =
+                ["tools", "tool_choice", "parallel_tool_calls", "toolConfig"].map(|k| turn.sent.get(k).is_some());
             same!(left, [false; 4]);
         }
     }
@@ -911,7 +912,11 @@ const CASES: [Case; 20] = [
 fn conversion_is_consistent() {
     let mut wrong = Vec::new();
     for off in ["", "signature", "reasoning_carry", "custom_tools", "cache_marks", "loss_report"] {
-        let kit = Kit::new(&if off.is_empty() { json!({"hosted_tools": "drop"}) } else { json!({"hosted_tools": "drop", off: false}) });
+        let kit = Kit::new(&if off.is_empty() {
+            json!({"hosted_tools": "drop"})
+        } else {
+            json!({"hosted_tools": "drop", off: false})
+        });
         for (name, run, switch) in CASES {
             let changes = !off.is_empty() && switch == off;
             match run(&kit) {
