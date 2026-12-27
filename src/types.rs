@@ -92,6 +92,8 @@ pub struct RequestView {
     pub attempts: u8,
     pub stream: bool,
     pub aborted: bool,
+    /// `aborted` 里的这一种：上游回到一半断了，不是客户端取消的。
+    pub incomplete: bool,
     pub gw_us: u32,
     /// 首字用了多久。没等到内容时为空。
     pub ttft_ms: Option<u32>,
@@ -755,7 +757,7 @@ pub struct RequestFilter {
     pub channel: Option<u32>,
     pub account: Option<u32>,
     pub client: Option<String>,
-    /// 客户端要的模型名，完全相同才算。
+    /// 客户端要的模型名里含这一段就算，不分大小写（只折叠英文字母）。
     pub model: Option<String>,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: Option<u8>,

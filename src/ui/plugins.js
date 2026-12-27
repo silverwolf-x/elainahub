@@ -57,8 +57,17 @@ function checkBox() {
     else answer = await api('POST', 'plugins/' + encodeURIComponent(kind) + '/action/check', { account: Number(account), channel: channel.id, model: model || undefined });
     let text;
     if (codex) {
-      const found = (await api('GET', 'guard')).items.find(one => String(one.account_id) === account);
-      text = found ? [guardState(found.state), found.avoided && t('已先用别的账号'), found.checking && t('还在测')].filter(Boolean).join(' · ') : t('没有读到结果');
+      const read = async () => (await api('GET', 'guard')).items.find(one => String(one.account_id) === account);
+      const say = one => one ? [guardState(one.state), one.avoided && t('已先用别的账号'), one.checking && t('还在测')].filter(Boolean).join(' · ') : t('没有读到结果');
+      let found = await read();
+      // 还在测就两秒读一次，测完或离开这一页就停。
+      while (found?.checking && route.page === 'plugins' && route.args[0] !== 'p') {
+        checked[kind] = { text: say(found), target, at: began };
+        draw();
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        found = await read();
+      }
+      text = say(found);
       reload('guard');
     } else if (kind === 'hidden') {
       const found = (await api('GET', 'upstreams/' + channel.id + '/hidden')).items.find(one => String(one.account) === account && (!model || one.model === model));
@@ -144,7 +153,7 @@ function pluginDetail(id, slot, subject) {
   const actions = (manifest.action || []).filter(one => !one.slot || one.slot === 'page' || one.slot === 'compare');
   const { settings } = state.plugins.find(one => one.id === id) || plugin;
   const specs = (manifest.setting || []).map(one => ({
-    path: at('feature', plugin.id, one.key), type: one.type, label: said(one.label) || one.key, value: settings?.[one.key], default: one.default, min: one.min, max: one.max, choices: (one.choices || []).map(choice => [choice, choice]),
+    path: at('feature', plugin.id, one.key), type: one.type, label: said(one.label) || one.key, value: settings?.[one.key], default: one.default, min: one.min, max: one.max, choices: (one.choices || []).map(choice => [choice, { audio: t('音频'), both: t('两种都测') }[choice] || choice]),
   }));
   const plain = specs.filter(one => one.type !== 'int' && one.type !== 'num');
   const limits = specs.filter(one => one.type === 'int' || one.type === 'num');

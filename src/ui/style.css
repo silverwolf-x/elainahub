@@ -255,13 +255,13 @@ input,select,textarea{font-size:16px}
 @media (prefers-reduced-motion:reduce){*,::before,::after,::backdrop{animation:none!important;transition:none!important}button:active:not(:disabled){transform:none}}
 
 /* 请求页：列和窄屏的两行排法 */
-.reqs .vhead,.reqs .vrow{grid-template-columns:104px minmax(90px,1.2fr) minmax(120px,1.6fr) 140px 112px 56px 40px 32px;gap:0 8px}
+.reqs .vhead,.reqs .vrow{grid-template-columns:104px minmax(90px,1.2fr) minmax(120px,1.6fr) 140px 112px 56px 40px 52px;gap:0 8px}
 .reqs .vrow>*{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .reqs .vrow .at{color:inherit;text-decoration:none}
 .reqs .vrow .hd{min-height:0;padding:2px 6px}
 .heads{grid-template-columns:minmax(0,max-content) minmax(0,1fr)}
 .heads>span{overflow-wrap:anywhere;min-width:0}
-@media (max-width:1100px){.reqs .vhead,.reqs .vrow{grid-template-columns:96px minmax(70px,1fr) minmax(90px,1.4fr) 92px 100px 50px 36px 30px}.reqs .tk small{display:none}}
+@media (max-width:1100px){.reqs .vhead,.reqs .vrow{grid-template-columns:96px minmax(70px,1fr) minmax(90px,1.4fr) 92px 100px 50px 36px 50px}.reqs .tk small{display:none}}
 @media (max-width:640px){
 .reqs .vrow{grid-template-columns:auto minmax(0,1fr) auto auto;grid-template-areas:"m m cost hd" "at ch st hd";gap:2px 8px}
 .reqs .vrow>.at{grid-area:at}

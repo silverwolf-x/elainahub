@@ -326,6 +326,7 @@ fn summary(p: &Parsed) -> RequestView {
         attempts: u8::try_from(p.tries.len()).unwrap_or(u8::MAX),
         stream: p.stream,
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
+        incomplete: p.outcome == outcome::INCOMPLETE,
         gw_us: p.gw_us,
         ttft_ms: last.and_then(|t| t.facts.ttft_ms),
         duration_ms: p.duration_ms,
