@@ -1,8 +1,9 @@
 id = "ft-empty-guard"
 version = "0.1.0"
 order = 500
-name = { zh = "空回复换家", en = "Retry empty replies" }
-about = { zh = "上游说成功却没有任何内容时，换下一家重试。换家会对同一请求再次收费，一个请求最多发 4 次。都是空的就交回最后一次。", en = "When an upstream succeeds with no content, tries the next one. Each retry of the same request is billed again, up to 4 attempts. If all are empty, the last one is returned." }
+group = "route"
+name = { zh = "空回复换一家", en = "Retry empty replies" }
+about = { zh = "回复是空的就换一家重试，重试会再次收费。", en = "Retries an empty reply elsewhere; retries are billed." }
 
 [[source]]
 repo = "https://github.com/decolua/9router"

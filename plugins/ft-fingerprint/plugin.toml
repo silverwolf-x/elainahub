@@ -1,9 +1,10 @@
 id = "ft-fingerprint"
 version = "0.1.0"
 order = 1010
+group = "detect"
 default = false
-name = { zh = "指纹报告", en = "Fingerprint reports" }
-about = { zh = "显示在网关外面用 lm-detector 测出的指纹排名。先照常把它指向网关跑一遍，再用 examples/fingerprint_import.py 把报告交进来。关掉后网关拒收新结果。作者自测里，置信 75% 以上的组仍有 4.8% 认错，那也不是独立测出来的准确率。", en = "Shows fingerprint rankings measured outside the gateway with lm-detector. Point it at the gateway, then hand the report in with examples/fingerprint_import.py. New results are refused while this is off. In the author's own test 4.8% of groups at 75% confidence or more were still wrong, and that is not an independent accuracy figure." }
+name = { zh = "模型指纹报告", en = "Fingerprint reports" }
+about = { zh = "显示外部工具测出的模型真伪结果。", en = "Shows model identity results measured by an external tool." }
 
 [[source]]
 repo = "https://github.com/Ikaleio/lm-detector"

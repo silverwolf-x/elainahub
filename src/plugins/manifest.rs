@@ -122,12 +122,27 @@ pub struct Action {
     confirm: Value,
 }
 
+/// 插件页按它分组。写了别的值，加载时报错。
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Group {
+    Client,
+    Route,
+    Convert,
+    Cost,
+    Detect,
+    Record,
+    Notify,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
     pub version: String,
     pub order: u32,
+    #[expect(dead_code, reason = "界面从清单 JSON 里读；列在这里是为了认出写错的值")]
+    group: Group,
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     name: Value,

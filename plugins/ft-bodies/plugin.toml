@@ -1,11 +1,12 @@
 id = "ft-bodies"
 version = "0.1.0"
 order = 730
+group = "record"
 default = true
 needs = ["body"]
 tick = true
-name = { zh = "失败请求的正文", en = "Bodies of failed requests" }
-about = { zh = "会在本机保存失败请求的全文 7 天，里面有你的提示词和代码。只存还没有向客户端发出内容就失败的请求，和上游的错误正文。脱敏只挡网关认识的密钥。", en = "Keeps the full text of failed requests on this computer for 7 days, including your prompts and code. Only requests that failed before anything reached the client are kept, along with the upstream's error body. Redaction only catches secrets the gateway knows." }
+name = { zh = "失败请求全文", en = "Bodies of failed requests" }
+about = { zh = "在本机保存失败请求的全文 7 天，里面有你的提示词。", en = "Keeps failed requests, including your prompts, for 7 days." }
 
 [[source]]
 repo = "https://github.com/router-for-me/CLIProxyAPI"

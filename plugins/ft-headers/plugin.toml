@@ -1,9 +1,10 @@
 id = "ft-headers"
 version = "0.1.0"
 order = 710
+group = "record"
 default = true
-name = { zh = "往返头", en = "Headers" }
-about = { zh = "记录四个方向的头。脱敏由主程序做，关不掉。藏在陌生响应头里、网关从没见过的秘密挡不住。关掉后不再记录新的头。", en = "Records headers in all four directions. Redaction is done by the gateway and cannot be turned off. It cannot catch a secret the gateway has never seen inside an unfamiliar response header. Turning this off stops recording new headers." }
+name = { zh = "请求头记录", en = "Headers" }
+about = { zh = "记下收发的请求头和响应头，密钥打码。", en = "Records request and response headers with secrets masked." }
 
 [[source]]
 repo = "https://github.com/ENTERPILOT/GoModel"
