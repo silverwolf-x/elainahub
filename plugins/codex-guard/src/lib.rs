@@ -41,9 +41,8 @@ impl Settings {
     fn parse(text: &str) -> Result<Settings, String> {
         let all: Json = serde_json::from_str(text).map_err(|e| format!("设置读不懂：{e}"))?;
         let number = |key: &str| all[key].as_i64().ok_or_else(|| format!("设置 {key} 要是整数"));
-        let list = |key: &str| {
-            all[key].as_str().and_then(methods).ok_or_else(|| format!("设置 {key} 不是认识的检测方法"))
-        };
+        let list =
+            |key: &str| all[key].as_str().and_then(methods).ok_or_else(|| format!("设置 {key} 不是认识的检测方法"));
         Ok(Settings {
             auto: all["auto"].as_bool().unwrap_or(false),
             first: list("first")?,
@@ -360,7 +359,8 @@ impl Guard {
     }
 
     fn action(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
-        let args: Json = serde_json::from_str(view.data.text().unwrap_or("{}")).map_err(|e| format!("参数读不懂：{e}"))?;
+        let args: Json =
+            serde_json::from_str(view.data.text().unwrap_or("{}")).map_err(|e| format!("参数读不懂：{e}"))?;
         let now = view.now_ms;
         let all = self.channels()?;
         let mut book = self.book()?;
