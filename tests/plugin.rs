@@ -51,6 +51,7 @@ fn request(id: u64, extra: &[(&'static str, &str)]) -> RequestState {
         complete: true,
         body_bytes: 2,
         headers: headers(&all),
+        login: 0,
         models: Vec::new(),
     }
 }

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Failure, Outcome};
-use crate::accounts::header_value;
+use crate::accounts::{Place, header_value};
 use crate::config::{Config, Draft, EditError};
 use crate::import::{parse_import, read_local};
 use crate::oauth::OnLogin;
@@ -144,10 +144,17 @@ fn place(
         draft.keep(old.map_or_else(|| format!("account.{id}"), str::to_owned), Secret::OAuth(tokens));
         return Ok(());
     }
-    let same = |reference: &str| matches!(app.secrets.resolve(reference), Some(Secret::OAuth(old)) if old.subject == tokens.subject);
-    let old =
-        now.channels.iter().find_map(|c| Some((c, c.accounts.iter().find(|a| a.kind == kind && same(&a.secret))?)));
-    if let Some((owner, account)) = old.filter(|_| !tokens.subject.is_empty())
+    let found = app.pool.place(channel, &Secret::OAuth(tokens.clone()));
+    if let Place::Keep(id) = found {
+        seen.insert(who, id);
+        report.updated.push(id);
+        return Ok(());
+    }
+    let old = match found {
+        Place::Update(id) => now.account(id),
+        _ => None,
+    };
+    if let Some((owner, account)) = old
         && let Some(name) = account.secret.strip_prefix("secret:")
     {
         seen.insert(who, account.id);
@@ -216,7 +223,7 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
         if matches!(secret, Some(Secret::OAuth(t)) if t.expires_at_ms <= now_ms())
             && let Err(why) = app.pool.refresh(id).await
         {
-            report.notes.push((id, format!("令牌已过期，刷新也失败了，需要重新登录：{why}")));
+            report.notes.push((id, format!("令牌已过期，刷新没有成功：{why}")));
         }
     }
     app.warm();
@@ -235,7 +242,6 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
     if !matches!(kind, AccountKind::Codex | AccountKind::Claude) {
         return Err(Failure::bad("只有 codex 和 claude 能登录"));
     }
-    let client = app.upstreams.client(proxy_for(&config, owner, "")).map_err(Failure::upstream)?;
     // 登录流程由 App 持有，这里只能弱引用，否则互相引用谁也释放不了。
     let weak = Arc::downgrade(app);
     let done: OnLogin = Box::new(move |secret| {
@@ -262,7 +268,8 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
         });
         Ok(id)
     });
-    let (ticket, status) = app.logins.start(kind, client, done).await.map_err(login_failed)?;
+    let proxy = proxy_for(&config, owner, "");
+    let (ticket, status) = app.logins.start(kind, &app.upstreams, proxy, done).await.map_err(login_failed)?;
     let mut body = json!(status);
     body["ticket"] = ticket.into();
     Ok(body)

@@ -147,7 +147,7 @@ pub(super) async fn measure(
         .map_err(|e| format!("请求无法构造：{e}"))?;
     *request.headers_mut() = headers;
     let own = account.config();
-    let client = app.upstreams.client(proxy_for(config, channel, &own.proxy))?;
+    let client = app.upstreams.client(proxy_for(config, channel, &own.proxy), channel.allow_private)?;
     let exchange = async {
         let response = client.request(request).await.map_err(|e| format!("请求失败：{}", chain(&e)))?;
         let status = response.status();
