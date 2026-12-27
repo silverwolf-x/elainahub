@@ -233,7 +233,6 @@ const EN = {
   '删除渠道': 'Delete channel',
   '删除「{0}」和它的 {1} 个账号，密钥也一起删。以前的请求记录会留着。': 'Delete "{0}" and its {1} accounts, including their keys. Past request records stay.',
   '渠道已添加': 'Channel added',
-  '正在检测…': 'Checking…',
   '用时': 'Took',
   '客户端': 'Client',
   '数据和备份': 'Data and backups',
