@@ -11,7 +11,7 @@
 - 现状 `scan.rs` 只读正文首个 `model`，不读 `openai-model` 头和末值。
 
 ## 选择
-逐次尝试比较 `model_sent` 与头、正文首、正文末、`fallback`。只忽略大小写、路由前缀、日期后缀；其余别名用户在渠道 `aliases` 里填。不做模糊匹配。
+逐次尝试比较 `model_sent` 与头、正文首、正文末、`fallback`。只忽略大小写、路由前缀、日期后缀，和 `:free`、`:thinking` 这类路由标签，`:8b` 这样的大小标签要比较；其余别名用户在渠道 `aliases` 里填。不做模糊匹配。
 Claude 回退记 `declared_fallback`。同一会话 `model_sent` 变了单列「客户端换了模型」。只提示，不换号不冷却（计划）。
 一并做计划 PR 12 的 `GET /facts`、`POST /findings`、检测密钥角色、30 行内 Python 示例。
 

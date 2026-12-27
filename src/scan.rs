@@ -546,13 +546,25 @@ pub fn filled(hay: &[u8], quoted_key: &[u8]) -> Option<bool> {
     found
 }
 
-fn bare(model: &str) -> &str {
-    model.rsplit([':', '/']).next().unwrap_or(model)
+/// 冒号后面只说明怎么路由、不改变模型的词。别的标签可能是大小，例如 `llama3:8b`，要比较。
+const ROUTING_TAGS: [&str; 9] =
+    ["free", "thinking", "online", "nitro", "floor", "extended", "beta", "exacto", "latest"];
+
+/// 去掉路由前缀，分成名字和标签。
+fn name_and_tag(model: &str) -> (&str, &str) {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let (name, tag) = name.split_once(':').unwrap_or((name, ""));
+    let routing = ROUTING_TAGS.iter().any(|word| tag.eq_ignore_ascii_case(word));
+    (name, if routing { "" } else { tag })
 }
 
 pub fn same_model(requested: &str, reported: &str) -> bool {
-    let (want, got) = (bare(requested).as_bytes(), bare(reported).as_bytes());
-    if got.len() < want.len() || !got[..want.len()].eq_ignore_ascii_case(want) {
+    let ((want, want_tag), (got, got_tag)) = (name_and_tag(requested), name_and_tag(reported));
+    let (want, got) = (want.as_bytes(), got.as_bytes());
+    if !want_tag.eq_ignore_ascii_case(got_tag)
+        || got.len() < want.len()
+        || !got[..want.len()].eq_ignore_ascii_case(want)
+    {
         return false;
     }
     let suffix = &got[want.len()..];
