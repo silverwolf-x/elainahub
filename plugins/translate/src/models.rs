@@ -5,9 +5,10 @@ pub fn claude(model: &str) -> Option<(u32, u32)> {
     let model = model.to_ascii_lowercase();
     let (_, rest) = model.split_once("claude")?;
     // 日期也是数字，超过两位的不算版本。
-    let mut numbers = rest.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(|n| {
-        if n.len() <= 2 { n.parse().ok() } else { None }
-    });
+    let mut numbers = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|n| !n.is_empty())
+        .map(|n| if n.len() <= 2 { n.parse().ok() } else { None });
     match numbers.next().flatten() {
         Some(major) => Some((major, numbers.next().flatten().unwrap_or(0))),
         None => Some((u32::MAX, 0)),

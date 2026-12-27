@@ -127,9 +127,7 @@ pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str,
         losses.add(crate::ir::Field::Thinking.path(client));
     }
     // 旧款 Claude 要求带工具的那一轮以自己签名的推理开头，去掉之后只能不推理。
-    if bare_tools
-        && let Some(thinking) = root.get("thinking").filter(|t| t.str("type") == Some("enabled"))
-    {
+    if bare_tools && let Some(thinking) = root.get("thinking").filter(|t| t.str("type") == Some("enabled")) {
         edits.push((span(body, thinking.raw), r#"{"type":"disabled"}"#.to_owned()));
         losses.add("thinking");
     }
@@ -167,7 +165,8 @@ fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
     let Some(sealed) = block.get(key) else { return Cleaned::Same };
     let text = sealed.text().unwrap_or_default();
     let Some(tagged) = text.strip_prefix(TAG) else { return Cleaned::Same };
-    match tagged.strip_prefix(vendor).and_then(|t| t.strip_prefix(':')).filter(|v| !v.is_empty() && !v.starts_with('[')) {
+    match tagged.strip_prefix(vendor).and_then(|t| t.strip_prefix(':')).filter(|v| !v.is_empty() && !v.starts_with('['))
+    {
         Some(own) => {
             let mut new = String::new();
             json::quote(&mut new, own);

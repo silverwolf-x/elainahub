@@ -72,7 +72,8 @@ impl Decoder {
 }
 
 fn opening(raw: &str) -> Option<usize> {
-    let rest = ["{", "\"input\"", ":", "\""].iter().try_fold(raw, |rest, token| rest.trim_start().strip_prefix(token))?;
+    let rest =
+        ["{", "\"input\"", ":", "\""].iter().try_fold(raw, |rest, token| rest.trim_start().strip_prefix(token))?;
     Some(raw.len() - rest.len())
 }
 

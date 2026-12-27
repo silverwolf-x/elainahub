@@ -171,12 +171,7 @@ impl<'a> Calls<'a> {
     }
 }
 
-fn read_part<'a>(
-    mut item: Fields<'a>,
-    parts: &mut Vec<Part<'a>>,
-    calls: &mut Calls<'a>,
-    context: &mut Context<'_>,
-) {
+fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Calls<'a>, context: &mut Context<'_>) {
     let seal = either(&mut item, "thoughtSignature", "thought_signature").and_then(Node::into_text);
     let seal = seal.filter(|s| !s.is_empty() && s != NO_SIGNATURE);
     let thought = item.take("thought").and_then(|n| n.as_bool()).unwrap_or(false);
@@ -206,7 +201,8 @@ fn read_part<'a>(
             custom: false,
             cache: None,
         }));
-    } else if let Some(mut done) = either(&mut item, "functionResponse", "function_response").and_then(Node::into_fields)
+    } else if let Some(mut done) =
+        either(&mut item, "functionResponse", "function_response").and_then(Node::into_fields)
     {
         let name = done.text("name").unwrap_or_default();
         let (text, failed) = done.take("response").map(outcome).unwrap_or_default();
@@ -388,11 +384,14 @@ fn write_tools(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<
     if let Some(choice) = &request.tool_choice {
         o.object("toolConfig", |o| {
             o.object("functionCallingConfig", |o| {
-                o.str("mode", match choice {
-                    Choice::Auto => "AUTO",
-                    Choice::None => "NONE",
-                    Choice::Required | Choice::Tool(_) => "ANY",
-                });
+                o.str(
+                    "mode",
+                    match choice {
+                        Choice::Auto => "AUTO",
+                        Choice::None => "NONE",
+                        Choice::Required | Choice::Tool(_) => "ANY",
+                    },
+                );
                 if let Choice::Tool(name) = choice {
                     o.list("allowedFunctionNames", |l| l.str(name));
                 }

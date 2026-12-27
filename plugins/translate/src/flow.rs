@@ -207,7 +207,8 @@ impl Flow {
     fn end_thought(&mut self) {
         self.start("", "");
         if self.thought.take().is_some() {
-            let mark = self.carry.then(|| signature::for_client(self.client, self.upstream, carry::VENDOR, "", "", false));
+            let mark =
+                self.carry.then(|| signature::for_client(self.client, self.upstream, carry::VENDOR, "", "", false));
             self.writer.seal(mark.flatten().as_deref(), &mut self.out);
         }
     }
@@ -228,13 +229,8 @@ impl Flow {
         let origin = self.names.find(name);
         let custom = origin.is_some_and(|n| n.custom);
         self.writer.call(id, name, origin, &mut self.out);
-        self.open = Some(Open {
-            slot,
-            shape: Shape::default(),
-            decoder: custom.then(Decoder::new),
-            empty: true,
-            custom,
-        });
+        self.open =
+            Some(Open { slot, shape: Shape::default(), decoder: custom.then(Decoder::new), empty: true, custom });
     }
 
     pub fn args(&mut self, slot: u64, text: &str) -> Result<(), String> {

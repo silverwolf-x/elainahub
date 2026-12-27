@@ -5,8 +5,8 @@ use elaina_plugin::protocol;
 
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
 use crate::ir::{
-    Block, Call, Choice, Effort, Field, Format, Mark, Media, Part, Reasoning, Request, Role, Seal, Source,
-    Stop, Text, Thinking, Tool, ToolResult, Usage, push,
+    Block, Call, Choice, Effort, Field, Format, Mark, Media, Part, Reasoning, Request, Role, Seal, Source, Stop, Text,
+    Thinking, Tool, ToolResult, Usage, push,
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::Name;
@@ -54,7 +54,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         let role = if message.text("role").as_deref() == Some("assistant") { Role::Assistant } else { Role::User };
         let parts = match message.take("content").map(|n| n.kind) {
             Some(Kind::Text(text)) if !text.is_empty() => vec![Part::Text(Block::new(text))],
-            Some(Kind::List(blocks)) => blocks.into_iter().filter_map(|b| part(b, "messages[].content[]", context)).collect(),
+            Some(Kind::List(blocks)) => {
+                blocks.into_iter().filter_map(|b| part(b, "messages[].content[]", context)).collect()
+            }
             _ => Vec::new(),
         };
         context.losses.rest("messages[].", message);
@@ -129,7 +131,8 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
     let inner = prefix.len() > "messages[].content[]".len();
     let mut fields = block.into_fields()?;
     let kind = fields.text("type").unwrap_or_default();
-    let path = if inner { "messages[].content[].content[].cache_control" } else { "messages[].content[].cache_control" };
+    let path =
+        if inner { "messages[].content[].content[].cache_control" } else { "messages[].content[].cache_control" };
     let cache = cache_marks::read(&mut fields, path);
     let part = match &*kind {
         "text" => {
@@ -403,13 +406,16 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if effort.is_some() || schema.is_some() {
             o.object("output_config", |o| {
                 if let Some(effort) = effort {
-                    o.str("effort", match effort {
-                        Effort::None | Effort::Minimal | Effort::Low => "low",
-                        Effort::Medium => "medium",
-                        Effort::High => "high",
-                        Effort::Xhigh if modern => "xhigh",
-                        Effort::Xhigh | Effort::Max => "max",
-                    });
+                    o.str(
+                        "effort",
+                        match effort {
+                            Effort::None | Effort::Minimal | Effort::Low => "low",
+                            Effort::Medium => "medium",
+                            Effort::High => "high",
+                            Effort::Xhigh if modern => "xhigh",
+                            Effort::Xhigh | Effort::Max => "max",
+                        },
+                    );
                 }
                 if let Some(schema) = schema {
                     o.object("format", |o| {
@@ -479,13 +485,13 @@ fn bare_tools(request: &Request<'_>, context: &Context<'_>) -> bool {
     let last = request.messages.iter().rev().find(|m| m.role == Role::Assistant);
     last.is_some_and(|m| {
         let own = |p: &Part<'_>| matches!(p, Part::Thinking(t) if t.own(&context.vendor).is_some());
-        m.parts.iter().any(|p| matches!(p, Part::Call(_)))
-            && !(context.settings.signature && m.parts.iter().any(own))
+        m.parts.iter().any(|p| matches!(p, Part::Call(_))) && !(context.settings.signature && m.parts.iter().any(own))
     })
 }
 
 fn usage_of(node: &Node<'_>) -> Usage {
-    let (cache_read, cache_write) = (node.number("cache_read_input_tokens"), node.number("cache_creation_input_tokens"));
+    let (cache_read, cache_write) =
+        (node.number("cache_read_input_tokens"), node.number("cache_creation_input_tokens"));
     Usage {
         input: node.number("input_tokens") + cache_read + cache_write,
         output: node.number("output_tokens"),

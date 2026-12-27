@@ -433,7 +433,8 @@ impl List<'_> {
 
     pub fn str(&mut self, text: &str) {
         quote(self.item(), text);
-    }}
+    }
+}
 
 /// 一个 SSE 事件。`name` 是空串时不写事件名，否则也写进 `type`。
 pub fn sse(out: &mut String, name: &str, fill: impl FnOnce(&mut Object<'_>)) {

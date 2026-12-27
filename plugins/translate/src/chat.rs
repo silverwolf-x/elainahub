@@ -309,7 +309,11 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, co
     }
     list.object(|o| {
         o.str("role", "assistant");
-        if text.is_empty() && has_calls { o.raw("content", "null") } else { o.str("content", &text) }
+        if text.is_empty() && has_calls {
+            o.raw("content", "null")
+        } else {
+            o.str("content", &text)
+        }
         if let Some(reasoning) = reasoning {
             o.str("reasoning_content", &reasoning);
         }
@@ -826,7 +830,11 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 o.put("index", 0);
                 o.object("message", |o| {
                     o.str("role", "assistant");
-                    if text.is_empty() && !calls.is_empty() { o.raw("content", "null") } else { o.str("content", &text) }
+                    if text.is_empty() && !calls.is_empty() {
+                        o.raw("content", "null")
+                    } else {
+                        o.str("content", &text)
+                    }
                     if !reasoning.is_empty() {
                         o.str("reasoning_content", &reasoning);
                     }

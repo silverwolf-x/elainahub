@@ -105,12 +105,15 @@ fn writer(client: u8, ids: Ids, usage_chunk: bool) -> Box<dyn Writer> {
 }
 
 fn collector(client: u8, ids: Ids) -> Box<dyn Writer> {
-    Box::new(Collector::new(ids, match client {
-        protocol::RESPONSES => responses::answer,
-        protocol::MESSAGES => messages::answer,
-        protocol::GEMINI => gemini::answer,
-        _ => chat::answer,
-    }))
+    Box::new(Collector::new(
+        ids,
+        match client {
+            protocol::RESPONSES => responses::answer,
+            protocol::MESSAGES => messages::answer,
+            protocol::GEMINI => gemini::answer,
+            _ => chat::answer,
+        },
+    ))
 }
 
 fn error(client: u8, message: &str, out: &mut String) {
@@ -270,14 +273,7 @@ impl Plugin for Translate {
     }
 
     /// 时间 O(事件长度)。流的空间是没写完的那一块；写给 Responses 客户端时是整个输出。
-    fn convert_event(
-        &self,
-        state: &mut Convert,
-        kind: u8,
-        name: &str,
-        data: &[u8],
-        out: &Out,
-    ) -> Result<(), String> {
+    fn convert_event(&self, state: &mut Convert, kind: u8, name: &str, data: &[u8], out: &Out) -> Result<(), String> {
         match state {
             Convert::Turn(turn) => {
                 turn.event(kind, name, data)?;

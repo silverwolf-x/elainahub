@@ -101,11 +101,7 @@ fn read_tool<'a>(
     Ok(())
 }
 
-fn read_item<'a>(
-    mut item: Fields<'a>,
-    request: &mut Request<'a>,
-    context: &mut Context<'_>,
-) -> Result<(), String> {
+fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
     let kind = item.text("type").unwrap_or("message".into());
     item.skip(&["id", "status"]);
     let (role, parts) = match &*kind {
@@ -194,9 +190,7 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     let kind = fields.text("type").unwrap_or_default();
     fields.skip(&["annotations", "logprobs"]);
     let part = match &*kind {
-        "input_text" | "output_text" | "text" => {
-            Part::Text(Block::new(fields.text("text").filter(|t| !t.is_empty())?))
-        }
+        "input_text" | "output_text" | "text" => Part::Text(Block::new(fields.text("text").filter(|t| !t.is_empty())?)),
         "refusal" => Part::Text(Block::new(fields.text("refusal")?)),
         "input_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
             Part::Media(Media { image: true, source: source_of(fields.text("image_url")?), name: None, cache: None })
@@ -735,7 +729,15 @@ impl Client {
         });
     }
 
-    fn whole(&mut self, name: &str, status: &str, stop: Stop, usage: Option<&Usage>, error: Option<&str>, out: &mut String) {
+    fn whole(
+        &mut self,
+        name: &str,
+        status: &str,
+        stop: Stop,
+        usage: Option<&Usage>,
+        error: Option<&str>,
+        out: &mut String,
+    ) {
         let sequence = self.sequence;
         self.sequence += 1;
         let head = Head { id: &self.id, model: &self.model, created: self.created, status, output: &self.output };

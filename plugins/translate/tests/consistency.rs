@@ -676,7 +676,8 @@ fn custom_tool_round_trip(kit: &Kit) -> Check {
     });
     let args = json!({ "input": patch }).to_string();
     // 有的上游把非 ASCII 字符写成转义，表情是一对代理。
-    let escaped = args.replace('\u{1F600}', &["", "ud83d", "uDE00"].join("\\")).replace('旧', &["", "u65e7"].join("\\"));
+    let escaped =
+        args.replace('\u{1F600}', &["", "ud83d", "uDE00"].join("\\")).replace('旧', &["", "u65e7"].join("\\"));
     for (upstream, args) in [(CHAT, &args), (CHAT, &escaped), (MESSAGES, &args), (MESSAGES, &escaped)] {
         let pieces: Vec<String> = args.chars().collect::<Vec<_>>().chunks(3).map(|c| c.iter().collect()).collect();
         let tool = json!({"type": "tool_use", "id": "c1", "name": "apply_patch", "input": {}});
