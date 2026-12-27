@@ -16,7 +16,7 @@ function accountsTab(channel) {
     }, { ok: t('已添加'), title: t('Claude Code 或 Codex 保持官方登录，经网关走。网关不保存登录。'), disabled: channel.accounts.some(account => account.kind === 'client_login') }));
   if (!channel.accounts.length) return h('div.stack', trouble('client' + channel.id), nothing(t('这个渠道没有账号'), t('添加一把密钥，或登录一个订阅账号。'), tools));
   return h('div.stack',
-    h('p.dim', strategies().find(([id]) => id === channel.strategy)?.[1], channel.sticky ? t('。同一会话用同一个账号。') : t('。每个请求都重新选。'), ' ', h('a', { href: to('channels', channel.id, 'settings') }, t('修改'))),
+    h('p.dim', strategies().find(([id]) => id === channel.strategy)?.[1], ' · ', channel.sticky ? t('同一会话用同一个账号。') : t('每个请求都重新选。'), ' ', h('a', { href: to('channels', channel.id, 'settings') }, t('修改'))),
     channel.accounts.length > 12 && h('input', { type: 'search', placeholder: t('找账号'), 'aria-label': t('找账号'), value: typed('find', channel.id) || '', oninput: event => type('find', channel.id, event.target.value) }),
     channel.accounts.map(account => trouble('account' + account.id)),
     h('div.box.scroll', h('table.accounts', h('thead', h('tr', [t('账号'), t('额度'), t('并发'), t('今天'), t('开关'), ''].map(label => h('th', { scope: 'col' }, label)))),
@@ -51,7 +51,7 @@ function accountRow(channel, account) {
 const tester = (account, key) => action(t('测试'), key, async () => {
   const { message } = await api('POST', 'accounts/' + account.id + '/test');
   await refresh();
-  toast(account.label + '：' + message);
+  toast(account.label + t('：') + message);
 }, { title: account.kind === 'api_key' ? t('先取模型列表。看不出结果时会发一个很小的请求，会计费。') : t('查一次用量，不耗额度。') });
 
 function accountDialog(channelId, id) {
@@ -72,7 +72,7 @@ function accountDialog(channelId, id) {
         toast(message);
       }, { title });
       return h('div.stack',
-        kv([[t('类型'), kindOf(account)], [t('邮箱'), account.email], [t('套餐'), account.plan], [t('状态'), [text, why].filter(Boolean).join('：')], [t('令牌'), expiry(account)],
+        kv([[t('类型'), kindOf(account)], [t('邮箱'), account.email], [t('套餐'), account.plan], [t('状态'), [text, why].filter(Boolean).join(t('：'))], [t('令牌'), expiry(account)],
           [t('上次使用'), account.last_used_ms > 0 && moment(account.last_used_ms)], [t('最近的错误'), account.last_error], [t('提醒'), account.notice]]),
         quota(account.windows), trouble(key),
         h('div.row', account.kind !== 'client_login' && tester(account, key),
@@ -100,7 +100,7 @@ function accountDialog(channelId, id) {
   });
 }
 
-const reasons = list => list.map(([which, why]) => h('li', which + '：' + why));
+const reasons = list => list.map(([which, why]) => h('li', which + t('：') + why));
 function report(done) {
   const dialog = openDialog({
     title: () => t('导入结果'),

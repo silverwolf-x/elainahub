@@ -162,6 +162,11 @@ async function live() {
     try {
       alive();
       const reply = await fetch('/api/live', { headers: { 'x-elaina-admin': token }, signal: stream.signal });
+      if (reply.status === 403) {
+        locked = true;
+        draw();
+        continue;
+      }
       if (!reply.ok) throw new Failure('HTTP ' + reply.status);
       const reader = reply.body.pipeThrough(new TextDecoderStream()).getReader();
       if (!online) reload('');
@@ -178,8 +183,9 @@ async function live() {
       }
     } catch (error) {
       if (error.name !== 'AbortError') console.warn('live', error);
+    } finally {
+      clearTimeout(watchdog);
     }
-    clearTimeout(watchdog);
     if (document.hidden) continue;
     online = false;
     draw();
@@ -218,10 +224,7 @@ const heard = {
   banners: body => {
     state.banners = body;
   },
-  plugin: body => {
-    if (body.kind === 'notify') toast([body.title, body.text].filter(Boolean).join('：'), 'warn');
-    reload('plugins');
-  },
+  plugin: () => reload('plugins'),
   request: body => arrived(body),
   totals: body => {
     const { skipped, ...totals } = body;

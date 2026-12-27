@@ -46,7 +46,7 @@ function number(draft, spec) {
 function control(key, spec) {
   const id = key + spec.path;
   const draft = typed(key, spec.path);
-  const hint = spec.default !== undefined && spec.default !== null && spec.default !== '' ? t('默认 {0}', Array.isArray(spec.default) ? spec.default.join('、') : typeof spec.default === 'object' ? '' : spec.default) : spec.placeholder;
+  const hint = spec.default !== undefined && spec.default !== null && spec.default !== '' ? t('默认 {0}', Array.isArray(spec.default) ? spec.default.join(t('、')) : typeof spec.default === 'object' ? '' : spec.default) : spec.placeholder;
   if (spec.type === 'bool') {
     const on = draft ?? spec.value ?? false;
     return h('button.switch', { id, role: 'switch', type: 'button', 'aria-checked': String(Boolean(on)), 'aria-label': spec.label, onclick: () => type(key, spec.path, !on) });

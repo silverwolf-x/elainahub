@@ -47,7 +47,7 @@ function endpoints(channel) {
   return h('span.eps', { role: 'list', 'aria-label': t('支持的接口') }, (channel.discovery?.endpoints || []).map(found => {
     const [mark, name] = PROTOCOLS[found.protocol];
     const word = { yes: t('可用'), no: t('不支持') }[found.status] || t('没测出来');
-    const text = [name + '：' + word, found.prefix, found.reason].filter(Boolean).join('\n');
+    const text = [name + t('：') + word, found.prefix, found.reason].filter(Boolean).join('\n');
     return h('span.ep', { role: 'listitem', class: found.status + ' ' + found.protocol, title: text, 'aria-label': text }, mark);
   }));
 }
@@ -145,7 +145,7 @@ function pluginView({ plugin, view, index }, subject, hours) {
   return h('section.tight', { key: plugin.id + index }, h('h3', said(view.label) || said(plugin.manifest.name) || plugin.id), show(path, viewBody, { every: 60000 }));
 }
 const viewBody = data => data.error ? h('div.note.error', h('div', data.error.message_zh ? said({ zh: data.error.message_zh, en: data.error.message_en }) : String(data.error)))
-  : data.needs ? h('p.dim', t('要先启用插件：{0}', data.needs.map(pluginName).join('、')))
+  : data.needs ? h('p.dim', t('要先启用插件：{0}', data.needs.map(pluginName).join(t('、'))))
     : grid(data.columns, data.rows, data.more);
 const pluginName = id => said(state.plugins.find(plugin => plugin.id === id)?.manifest.name) || id;
 
@@ -175,13 +175,38 @@ function result(value) {
   return text.length > 200 || text.includes('\n') ? h('pre', { tabindex: '0' }, text) : h('span.wrap', text);
 }
 
-// 插件的按钮。清单写了 slot 的画在对应的地方，并带上当前的请求、账号或渠道。
+// 选一个渠道，不选就回 undefined。
+function pickChannel(title) {
+  return new Promise(resolve => {
+    let chosen = String(state.channels[0]?.id ?? '');
+    let answer;
+    const dialog = openDialog({
+      title: () => title,
+      closed: () => resolve(answer),
+      body: () => state.channels.length ? h('form.stack', { onsubmit: event => {
+        event.preventDefault();
+        answer = Number(chosen);
+        closeDialog(dialog);
+      } }, field(t('用哪个渠道'), h('select', { autofocus: true, value: chosen, onchange: event => {
+        chosen = event.target.value;
+        draw();
+      } }, state.channels.map(channel => h('option', { value: channel.id }, channel.name)))), h('div.foot', h('button.primary', t('下一步')))) : h('p.dim', t('还没有渠道')),
+    });
+  });
+}
+
+// 插件的按钮。清单写了 slot 的画在对应的地方，并带上当前的请求、账号或渠道；写了 ask 的先问。
 function pluginAction(plugin, one, context = {}) {
   const key = 'action-' + plugin.id + '-' + one.id + JSON.stringify(context);
   const label = said(one.label) || one.id;
   return h('button', { key, disabled: busy(key), onclick: async () => {
+    const args = { ...context };
+    if (one.ask?.includes('channel')) {
+      args.channel = await pickChannel(label);
+      if (args.channel === undefined) return;
+    }
     if (one.confirm && !await ask({ title: label, text: said(one.confirm), yes: label, danger: false })) return;
-    const answer = await run(key, () => api('POST', 'plugins/' + encodeURIComponent(plugin.id) + '/action/' + encodeURIComponent(one.id), context));
+    const answer = await run(key, () => api('POST', 'plugins/' + encodeURIComponent(plugin.id) + '/action/' + encodeURIComponent(one.id), args));
     if (answer === undefined) return;
     reload('plugins');
     if (answer === true || !Object.keys(answer).length) return toast(t('已完成'));

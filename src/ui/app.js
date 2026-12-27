@@ -39,6 +39,7 @@ function follow() {
 
 const dismissed = new Set();
 function notices() {
+  if (locked) return [];
   const banners = (state?.banners || []).filter(banner => !dismissed.has(banner.code + banner.time_ms)).map(banner => h('div.note', { key: banner.code, class: banner.level === 'warn' ? '' : banner.level, role: banner.level === 'error' ? 'alert' : 'status' },
     h('div', said({ zh: banner.message_zh, en: banner.message_en })), h('button', { 'aria-label': t('关闭提示'), onclick: () => {
       dismissed.add(banner.code + banner.time_ms);
@@ -74,18 +75,19 @@ const languagePicker = () => h('select', { 'aria-label': t('界面语言'), valu
 function paint() {
   round += 1;
   seen.clear();
-  const [title, body] = PAGES[route.page];
-  const page = locked ? lockScreen() : state ? guarded('page-' + route.page, () => h('div', body(route.args))) : ops.get('state')?.error ? h('div', h('button', { onclick: refresh }, t('重试'))) : h('p.dim', { role: 'status' }, t('正在读取…'));
-  const content = page.nodeName === 'DIV' && !page.className ? [...page.childNodes] : [page];
+  const [, body] = PAGES[route.page];
+  const page = locked ? lockScreen()
+    : state ? guarded('page-' + route.page, () => h('div.page', { key: route.page }, body(route.args)))
+      : ops.get('state')?.error ? h('div', h('button', { onclick: refresh }, t('重试')))
+        : h('p.dim', { role: 'status' }, t('正在读取…'));
   const inside = dialogs.map(dialog => [dialog, guarded('dialog', dialog.body)]);
   leftovers = [...ops.entries()].filter(([key, op]) => op.error && !seen.has(key)).map(([key]) => trouble(key));
   morph(document.getElementById('nav'), [h('b', 'elainahub'), ...Object.entries(PAGES).map(([name, [label]]) => h('a', { href: to(name), 'aria-current': name === route.page && 'page' }, label())),
     h('div.foot', h('span', state ? 'v' + state.version : ''))]);
   morph(document.getElementById('notices'), kids(notices()).filter(node => node.nodeType === 1));
-  morph(document.getElementById('page'), content);
+  morph(document.getElementById('page'), [page]);
   paintDialogs(inside);
   if (route.page === 'requests') placeLog();
-  document.title = title() + ' · elainahub';
   forget();
 }
 

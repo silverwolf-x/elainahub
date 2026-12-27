@@ -57,7 +57,7 @@ function pluginDetail(id) {
     actions.length > 0 && h('div.row', actions.map(one => pluginAction(plugin, one))),
     pages.length > 0 && pluginOn(plugin) && [spans(key, hours), pages.map(found => pluginView(found, undefined, hours))],
     h('section.box.pad.stack', h('h2', t('关于')), kv([
-      [t('编号'), plugin.id], [t('版本'), plugin.version], [t('来源'), formOf(plugin)], ['SHA-256', plugin.sha256 && h('span.mono', plugin.sha256)], [t('依赖'), (manifest.needs || []).map(pluginName).join('、')],
+      [t('编号'), plugin.id], [t('版本'), plugin.version], [t('来源'), formOf(plugin)], ['SHA-256', plugin.sha256 && h('span.mono', plugin.sha256)], [t('依赖'), (manifest.needs || []).map(pluginName).join(t('、'))],
       [t('调用'), num(plugin.calls)], [t('平均耗时'), plugin.calls ? nanos(plugin.mean_ns) : null], [t('出错'), num(plugin.errors)], [t('被拒绝的操作'), plugin.ignored ? num(plugin.ignored) : null], [t('最近的错误'), plugin.last_error]]),
     (manifest.source || []).length > 0 && h('details', h('summary', t('参考了哪些项目')), h('ul', manifest.source.map(source => h('li.wrap', h('a', { href: source.repo, target: '_blank', rel: 'noreferrer' }, source.repo), ' ', [source.path, source.license, source.how].filter(Boolean).join(' · '))))),
     plugin.form !== 'builtin' && h('div', remover(t('卸载'), key, t('卸载「{0}」：删掉它的文件和设置。它记下的数据会留着。', name), async () => {
@@ -68,7 +68,7 @@ function pluginDetail(id) {
 
 function eventsPage() {
   return show('plugins', ({ events }) => events.length ? h('div.box.scroll', h('table.data', h('thead', h('tr', h('th', t('时间')), h('th', t('插件')), h('th', t('内容')))),
-    h('tbody', paged('events', [...events].sort((a, b) => b.time_ms - a.time_ms), event => h('tr', h('td.num', moment(event.time_ms)), h('td', pluginName(event.plugin)), h('td.wrap', { class: event.kind === 'error' ? 'err' : '' }, [event.title, event.text].filter(Boolean).join('：'))))))) : nothing(t('没有消息'), t('插件有话要说时，会写在这里。')), { every: 30000 });
+    h('tbody', paged('events', [...events].sort((a, b) => b.time_ms - a.time_ms), event => h('tr', h('td.num', moment(event.time_ms)), h('td', pluginName(event.plugin)), h('td.wrap', { class: event.kind === 'error' ? 'err' : '' }, [event.title, event.text].filter(Boolean).join(t('：')))))))) : nothing(t('没有消息'), t('插件有话要说时，会写在这里。')), { every: 30000 });
 }
 
 function comparePage() {

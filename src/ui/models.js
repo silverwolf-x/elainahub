@@ -1,4 +1,4 @@
-const chain = model => model.tier.map(tier => tier.targets.map(target => (channelOf(target.upstream)?.name || t('渠道 {0}', target.upstream)) + ' / ' + target.model).join('、'));
+const chain = model => model.tier.map(tier => tier.targets.map(target => (channelOf(target.upstream)?.name || t('渠道 {0}', target.upstream)) + ' / ' + target.model).join(t('、')));
 
 function offered() {
   const all = new Map();
@@ -27,7 +27,7 @@ function modelsPage() {
     h('section.tight', { key: 'offered' },
       h('div.bar', h('h2', t('渠道自己有的模型')), h('input', { type: 'search', placeholder: t('找模型'), 'aria-label': t('找模型'), value: typed('find', 'models') || '', oninput: event => type('find', 'models', event.target.value) })),
       own.length ? h('div.box.scroll', h('table', h('thead', h('tr', h('th', t('名字')), h('th', t('哪些渠道有')), h('th'))),
-        h('tbody', head('offered', own).map(([name, owners]) => h('tr', { key: name }, h('td.wrap', name), h('td.wrap', [...owners].map(channel => channel.name).join('、')),
+        h('tbody', head('offered', own).map(([name, owners]) => h('tr', { key: name }, h('td.wrap', name), h('td.wrap', [...owners].map(channel => channel.name).join(t('、'))),
           h('td.r', !state.models.some(model => model.name === name) && h('button', { onclick: () => modelDialog({ name, tier: [...owners].map(channel => ({ targets: [{ upstream: channel.id, model: channel.aliases[name] || name, weight: 1 }] })) }, true) }, t('排先后')))))))) : h('p.dim', needle ? t('没有名字里带「{0}」的模型。', needle) : t('渠道还没有报告任何模型。')),
       more('offered', own)));
 }

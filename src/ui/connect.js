@@ -39,7 +39,7 @@ function clientRow(client) {
         shownKeys.add(client.id);
       }) }, showing ? t('隐藏') : t('显示')),
       h('button', { disabled: busy(key), onclick: () => run(key, async () => copy(await keyOf(client.id))) }, t('复制'))) : h('span.err', t('密钥解不开，请重新生成'))),
-    h('td.wrap', { 'data-label': t('能用的模型') }, client.models.includes('*') ? t('全部') : client.models.join('、') || t('没有')),
+    h('td.wrap', { 'data-label': t('能用的模型') }, client.models.includes('*') ? t('全部') : client.models.join(t('、')) || t('没有')),
     h('td.num', { 'data-label': t('今天') }, num(today?.requests || 0)),
     h('td', setter(client.enabled, t('启用 {0}', client.id), at('client', client.id, 'enabled'))),
     h('td', h('button', { onclick: () => clientDialog(client) }, t('编辑'))));
