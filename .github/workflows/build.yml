@@ -77,7 +77,15 @@ jobs:
           path: &built |
             ${{ github.workspace }}\target
             D:\cargo\registry
-            D:\rust
+      # 所有 job 共用一份，和上面那份同时下载。
+      - name: Restore the toolchain
+        id: rust
+        background: true
+        uses: actions/cache/restore@v6
+        with:
+          key: rust-
+          restore-keys: rust-
+          path: D:\rust
       # actions/checkout 在 Windows 上要 5 到 9 秒，收尾 2 秒。仓库是公开的，不需要登录。
       - name: Checkout
         run: |
@@ -86,8 +94,20 @@ jobs:
           git config core.autocrlf false
           git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - wait: [cache]
-      - run: bash .github/scripts/check.sh restore
+      - wait: [cache, rust]
+      - id: restore
+        run: bash .github/scripts/check.sh restore
+      - if: matrix.job == 'test'
+        run: bash .github/scripts/check.sh build_test
+      - if: matrix.job == 'test'
+        id: upload
+        background: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: elainahub-debug
+          path: target/debug/elainahub.exe
+          if-no-files-found: error
+          retention-days: 7
       - name: Check
         run: bash .github/scripts/check.sh job_${{ matrix.job }}
       - if: failure() && matrix.job == 'lint'
@@ -96,13 +116,7 @@ jobs:
           path: fmt.patch
           archive: false
           if-no-files-found: ignore
-      - if: matrix.job == 'test'
-        uses: actions/upload-artifact@v7
-        with:
-          name: elainahub-debug
-          path: target/debug/elainahub.exe
-          if-no-files-found: error
-          retention-days: 7
+      - wait: [upload]
       # package 从这里取。推送 s1 时它没做 LTO，只给试用。
       - if: matrix.job == 'exe'
         uses: actions/upload-artifact@v7
@@ -132,6 +146,12 @@ jobs:
         with:
           key: check-${{ matrix.job }}${{ contains('exe dll', matrix.job) && format('-{0}', env.LTO) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: *built
+      # 名字里有工具链的指纹。没换过就已经有了，不再存。
+      - if: github.event_name == 'push' && github.ref_type == 'branch' && matrix.job == 'lint' && steps.rust.outputs.cache-matched-key != format('rust-{0}', steps.restore.outputs.toolchain)
+        uses: actions/cache/save@v6
+        with:
+          key: rust-${{ steps.restore.outputs.toolchain }}
+          path: D:\rust
 
   # 每份缓存只留最新的，加上这次要存的，每份最多两个。免得占满 10 GB。
   prune:

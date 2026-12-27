@@ -16,9 +16,9 @@
 
 | job | 内容 | 发往 s1 的 PR | 推送 s1、手动 | 完整运行 |
 |---|---|---|---|---|
-| `lint` | 格式、全部目标的 clippy。格式不对时给 fmt.patch | 跑 | 跑 | 跑 |
+| `lint` | 格式、全部目标的 clippy，再在一个插件都不带时查一遍。格式不对时给 fmt.patch | 跑 | 跑 | 跑 |
 | `test` | 全部测试，附不优化的 elainahub.exe | 跑 | 跑 | 跑，另加文档测试 |
-| `bare` | 一个插件都不带：clippy，加转发测试 | 跑 | 跑 | 跑 |
+| `bare` | 一个插件都不带时的转发测试 | 跑 | 跑 | 跑 |
 | `exe`、`dll`、`bench` | 主程序、全部插件 DLL、压测程序 | 不跑 | 跑，不做 LTO | 跑，做 LTO |
 | `rest` | 默认插件逐个去掉各跑一次 clippy，分给三台机器 | 不跑 | 不跑 | 跑 |
 | `package` | 用 `exe` 和 `dll` 的产物装配便携包、插件包、安装包 | 不跑 | 不跑 | 跑 |
@@ -33,7 +33,7 @@
 
 用户拿到的程序只出自 fat。同一份源码，三台机器各测五轮，1 KB 请求经过网关的中位数：fat 是 67、68、122 微秒，thin 是 68、69、131 微秒，不做 LTO 是 78、81、142 微秒。所以 thin 的压测数字只会偏慢，不做 LTO 的数字不能用。体积分别是 9.75、11.07、11.39 MB。
 
-主程序的源码里没有按插件写的条件编译，登记表由 `build.rs` 生成。所以 `bare` 能编译，去掉其中一个插件几乎必然也能编译。
+主程序的源码里没有按插件写的条件编译，登记表由 `build.rs` 生成。所以一个插件都不带能编译，去掉其中一个几乎必然也能编译。
 
 PR 里要拿安装包或压测程序，就手动触发一次：`gh workflow run build.yml --ref 分支名 -f full=true`。
 
@@ -49,7 +49,7 @@ gh api repos/silverwolf-x/elainahub/actions/artifacts/ID/zip > 文件名
 除 `package` 外都用 `.github/scripts/check.sh`。s1 和 main 每次推送后保存整个 `target/`，包括增量数据。PR 从最近一份接着编译，自己不保存。`rest` 读 `lint` 的缓存，`bench` 读 `exe` 的。不同 LTO 的产物不能共用，缓存分开存。
 
 - cargo 按修改时间判断要不要重编，而检出的文件时间都是现在。存缓存时用 `git ls-tree` 记下每个文件的哈希，恢复后把没变的文件和目录改回 2000 年。cargo 的 `checksum-freshness` 能做同样的事，但只有 nightly 能用。
-- 工具链也在缓存里，恢复到 D 盘。它在 C 盘上第一次读要十几秒。s1 和 main 推送时，如果 runner 预装的 stable 换了，就换成新的。
+- 工具链单独存一份缓存，所有 job 共用，恢复到 D 盘。它在 C 盘上第一次读要十几秒。s1 和 main 推送时，如果 runner 预装的 stable 换了，就换成新的。
 - 依赖的源码不进缓存，只留 `Cargo.toml` 和入口文件。工具链、`Cargo.lock`、`Cargo.toml`、`.cargo/`、`build.yml` 或 `check.sh` 有变化时，从 `registry/cache` 重新解开。
 - PR 沿用缓存里的 `Cargo.lock`。s1 和 main 每次取最新的依赖版本。
 - 上面几样变过，并且 `target/` 超过 2.5 GB 时，从头编译，免得旧产物越积越多。
