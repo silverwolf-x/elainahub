@@ -326,6 +326,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     records.push(moved);
     // 别名挪了家：账单记在当时的官方名下，用量按今天的名字归，两边要并在同一行。
     let mut shifted = record(3, "shifted-alias", samples[0].0, &plugins);
+    shifted.req.id += 1; // 编号按时间生成，这个时间已经有一个请求了
     shifted.tries[0].official = Some("claude-sonnet-4-5".into());
     records.push(shifted);
     let store = Store::open(&dir, secrets.clone()).expect("store");
