@@ -788,7 +788,7 @@ impl Pool {
         if cooling.punish(key, d.rule, d.until_ms, started_ms, now_ms)
             && let Some(until_ms) = d.until_ms
         {
-            self.0.save(owner, key, until_ms, d.rule);
+            self.0.save_cooldown(owner, key, until_ms, d.rule);
         }
     }
 
@@ -822,11 +822,11 @@ impl Pool {
     /// 解除冷却和停用，连同渠道地址上的冷却。
     pub fn reset(&self, id: u32) {
         let Some(account) = self.get(id) else { return };
-        account.cooling.reset(|key| self.0.save(Owner::Account(&account), key, 0, 0));
+        account.cooling.reset(|key| self.0.save_cooldown(Owner::Account(&account), key, 0, 0));
         account.retry_ms.store(0, Relaxed);
         account.revive();
         for gate in lock(&self.0.gates).get(&account.channel).into_iter().flatten() {
-            gate.cooling.reset(|key| self.0.save(Owner::Gate(gate), key, 0, 0));
+            gate.cooling.reset(|key| self.0.save_cooldown(Owner::Gate(gate), key, 0, 0));
         }
         self.0.wake.notify_one();
     }

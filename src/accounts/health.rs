@@ -27,7 +27,7 @@ impl Core {
     }
 
     /// `until_ms` 为 0 表示删掉。
-    pub(super) fn save(&self, owner: Owner<'_>, key: Key<'_>, until_ms: i64, rule: u8) {
+    pub(super) fn save_cooldown(&self, owner: Owner<'_>, key: Key<'_>, until_ms: i64, rule: u8) {
         let Some(save) = self.save.get() else { return };
         let (scope, key) = match owner {
             Owner::Account(a) => (ACCOUNT, json!([a.id, self.who(a), key.login, key.model, key.op])),
