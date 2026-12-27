@@ -114,6 +114,14 @@
 
 “打开管理页”用默认浏览器打开带一次性口令的地址，口令用过就作废，换成浏览器里的会话。
 
+### M 接口里的花费
+
+花费由 `ft-cost` 算，存在它的表里。主程序在 `src/cost.rs` 一处读，网页和托盘面板都从这里拿。插件关掉时，下面的字段是 null，`cost_state` 是 `off`。
+
+- `GET /api/requests` 每行，和 `/api/live` 推的 `request`：加 `client`、`cost_usd`、`cost_state`（`ok`、`partial` 用量不全、`unpriced` 没有价格、`unknown` 上游没报用量、`off`）。列表能按 `origin` 筛。
+- `GET /api/requests/{id}` 加 `bill: [{seq, state, usd, source, note, lines: [{kind, tokens, per_million, usd}]}]`，每次尝试一项。`kind` 是 `input`、`cache_read`、`cache_write`、`cache_write_1h`、`output`。`note` 写明用了长上下文价或低谷价。各行加起来等于 `usd`。
+- `GET /api/usage` 每行加 `cost_usd` 和 `unpriced`（没算出价钱的次数）。另收 `from_ms`，给“今天”用，时区以浏览器为准。
+
 ### F 界面
 
 导航六项：概览、请求、渠道、模型、插件、设置。“关于”放在设置里。
@@ -128,4 +136,4 @@
 
 ## 验收
 
-由没写代码的 agent 逐条实测。界面在 Actions 上截图，数据要极端：200 个渠道、2000 个模型、超长名字、全部失败、空数据、窄屏、深色、英文。
+由没写代码的 agent 逐条实测。界面用本机的 agent-browser 无头打开、点按钮、截图，最后一轮对着编译好的程序跑。数据要极端：200 个渠道、2000 个模型、超长名字、全部失败、空数据、窄屏、深色、英文。
