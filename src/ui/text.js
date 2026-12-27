@@ -942,7 +942,7 @@ const RELAYED = {
   '这个渠道不收 Responses 请求，检测用不了': 'This channel takes no Responses requests, so the check cannot run',
   '检测要用 {0}（判定规则只在这个模型上验证过），这个渠道的模型列表里没有它': 'The check needs {0} (the rules are only verified on it), which is not in this channel\'s model list',
   '这个账号上一轮检测还没有结果': 'The last check of this account has no result yet',
-  '这个账号今天已经发了 {#} 个检测请求，上限 {#} 个，这次要 {#} 个': 'This account has sent {#} check requests today (limit {#}); this check needs {#}',
+  '这个账号今天已经发了 {0} 个检测请求，上限 {1} 个，这次要 {2} 个': 'This account has sent {0} check requests today (limit {1}); this check needs {2}',
   '检测没有等到结果': 'The check got no result',
   '有一个检测的回信来得太晚，没有用': 'A check reply came too late and was ignored',
   '账号 {#} 的检测没有等到结果': 'The check of account {#} got no result',
