@@ -111,6 +111,11 @@ impl Snapshot {
         Snapshot { config, clients, by_key, routes, plugins }
     }
 
+    /// 保留期、头的规则和插件都交给日志。
+    fn tune(&self, store: &Store) {
+        store.configure(self.config.storage.clone(), self.config.headers.clone(), self.plugins.clone());
+    }
+
     /// 按密钥找客户端。先算摘要再查表，时间 O(密钥长)，和密钥数无关，也不泄漏比较到第几个字符。
     pub(crate) fn client(&self, key: &str) -> Option<&Client> {
         self.by_key.get(&sha256(key)).map(|at| &self.clients[*at])
@@ -201,6 +206,7 @@ impl App {
         })?;
         let plugins = self.snapshot().plugins.rebuild(&file.now.features);
         let snapshot = Snapshot::new(file.now.clone(), routes, plugins, &self.secrets);
+        snapshot.tune(&self.store);
         *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
         self.changed.notify_one();
         Ok(())
@@ -282,6 +288,28 @@ async fn watch_config(app: Arc<App>) {
             }
             // 出错的原因 `catch_up` 已经写进横幅。
         });
+    }
+}
+
+/// 日志写不进去时说出来，恢复后撤掉。每次只读几个计数。
+async fn watch_store(app: Arc<App>) {
+    let mut shown = String::new();
+    loop {
+        let error = app.store.counters().error;
+        if error != shown {
+            if error.is_empty() {
+                app.notices.clear("store");
+            } else {
+                app.notices.raise(
+                    "error",
+                    "store",
+                    format!("请求日志暂时写不进去：{error}。转发不受影响，会自动重试。"),
+                    format!("The request log cannot be written right now: {error}. Requests still work; retrying."),
+                );
+            }
+            shown = error;
+        }
+        tokio::time::sleep(WATCH).await;
     }
 }
 
@@ -374,26 +402,6 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> 
     Err(format!("无法监听 {wanted}，换端口也不行：{taken}"))
 }
 
-/// 日志写不进数据目录时换个地方写，不能因此打不开窗口。
-fn open_store(dir: &Path, secrets: &Arc<Secrets>, notices: &Notices) -> Result<Store, String> {
-    let failed = match Store::open(dir, secrets.clone()) {
-        Ok(store) => return Ok(store),
-        Err(e) => e,
-    };
-    for other in [dir.join("fallback"), std::env::temp_dir().join("elainahub")] {
-        let opened = std::fs::create_dir_all(&other).and_then(|()| Store::open(&other, secrets.clone()));
-        let Ok(store) = opened else { continue };
-        notices.raise(
-            "error",
-            "log",
-            format!("请求日志写不进原来的位置（{failed}），这次记到 {}。", other.display()),
-            format!("The request log cannot be written ({failed}); logging to {} for now.", other.display()),
-        );
-        return Ok(store);
-    }
-    Err(format!("打开请求日志失败：{failed}"))
-}
-
 pub struct Gateway {
     runtime: tokio::runtime::Runtime,
     app: Arc<App>,
@@ -407,6 +415,7 @@ impl Gateway {
     pub fn start(data_dir: PathBuf, listen_override: Option<String>) -> Result<Gateway, String> {
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录 {}：{e}", data_dir.display()))?;
         let notices = Arc::new(Notices::default());
+        notice::take_panics(&notices);
         let claim = claim(&data_dir, &notices)?;
         let secrets = Arc::new(Secrets::open(&data_dir, notices.clone())?);
         let file = ConfigFile::open(&data_dir, secrets.clone(), notices.clone())?;
@@ -420,7 +429,7 @@ impl Gateway {
         let wanted = listen_override.unwrap_or_else(|| config.listen.clone());
         let listener = runtime.block_on(listen(&wanted, &notices))?;
         let addr = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
-        let store = open_store(&data_dir, &secrets, &notices)?;
+        let store = Store::open(&data_dir, secrets.clone()).map_err(|e| format!("无法启动日志线程：{e}"))?;
         let upstreams = Arc::new(Upstreams::new());
         let pool = Pool::new(secrets.clone(), upstreams.clone());
         pool.sync(&config.channels);
@@ -439,6 +448,7 @@ impl Gateway {
             }
         };
         let snapshot = Snapshot::new(config, routes, plugins, &secrets);
+        snapshot.tune(&store);
         let app = Arc::new(App {
             snapshot: RwLock::new(Arc::new(snapshot)),
             file: Mutex::new(file),
@@ -457,6 +467,7 @@ impl Gateway {
         let (stop, stopped) = watch::channel(false);
         let serving = runtime.spawn(server::serve(listener, app.clone(), stopped));
         runtime.spawn(watch_config(app.clone()));
+        runtime.spawn(watch_store(app.clone()));
         runtime.spawn(find_endpoints(app.clone()));
         runtime.spawn(admin::live::pump(app.clone()));
         {

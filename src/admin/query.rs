@@ -1,17 +1,19 @@
 //! 只读查询和检测接口。
 use hyper::StatusCode;
+use elaina_plugin::outcome;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome};
-use crate::App;
 use crate::sqlite::{Db, DbError, Value as Cell};
 use crate::store::put_finding;
-use crate::types::Finding;
+use crate::types::{Finding, RequestFilter, UsageBy};
+use crate::{App, now_ms};
 
 /// 一页最多多少行。
 const PAGE: usize = 1000;
-/// 筛选只看内存里最近的这么多条。
-const SCAN: usize = 10_000;
+const HOUR_MS: i64 = 3_600_000;
+/// 十年。
+const MAX_HOURS: u64 = 24 * 3660;
 
 /// 要等别的部分合进来才有的功能。写明白，不假装成功。
 pub(super) fn unavailable(what: &str) -> Failure {
@@ -48,42 +50,64 @@ impl Query {
         self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
-    fn number(&self, name: &str) -> Result<Option<u64>, Failure> {
+    fn number<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, Failure> {
         let parse = |v: &str| v.parse().map_err(|_| Failure::bad(format!("{name} 无效")));
         self.text(name).map(parse).transpose()
     }
+
+    /// 往前数这么多小时，从什么时候开始。
+    fn since(&self, name: &str, default: u64) -> Result<i64, Failure> {
+        let hours = self.number(name)?.unwrap_or(default).min(MAX_HOURS);
+        Ok(now_ms() - hours as i64 * HOUR_MS)
+    }
 }
 
-/// 新的在前。`upstream` 是渠道名，`outcome` 是 ok 或 error。
+/// 渠道名或编号。删掉的渠道只能用编号查。
+fn upstream(app: &App, given: &str) -> Result<u32, Failure> {
+    let config = app.config();
+    let named = config.channels.iter().find(|c| c.name == given).map(|c| c.id);
+    named.or_else(|| given.parse().ok()).ok_or_else(|| Failure::bad(format!("没有叫 {given} 的渠道")))
+}
+
+/// 新的在前。`outcome` 的 error 包括一切没有成功的，每种结果各走一次索引再合并。
 pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
-    let limit = query.number("limit")?.map_or(100, |n| usize::try_from(n).unwrap_or(PAGE)).min(PAGE);
-    let before = query.number("before")?;
-    let (upstream, model) = (query.text("upstream"), query.text("model"));
-    let failed = match query.text("outcome") {
-        None => None,
-        Some("ok") => Some(false),
-        Some("error") => Some(true),
-        Some(_) => return Err(Failure::bad("outcome 只能是 ok 或 error")),
+    let outcomes: &[Option<u8>] = match query.text("outcome") {
+        None => &[None],
+        Some("ok") => &[Some(outcome::OK)],
+        Some("error") => {
+            &[Some(outcome::EMPTY), Some(outcome::ERROR), Some(outcome::CANCELED), Some(outcome::INCOMPLETE)]
+        }
+        Some("empty") => &[Some(outcome::EMPTY)],
+        Some("canceled") => &[Some(outcome::CANCELED)],
+        Some("incomplete") => &[Some(outcome::INCOMPLETE)],
+        Some(_) => return Err(Failure::bad("outcome 只能是 ok、error、empty、canceled、incomplete")),
     };
-    if upstream.is_none() && model.is_none() && failed.is_none() {
-        return Ok(json!({ "items": app.store.recent(limit, before) }));
+    let mut filter = RequestFilter {
+        limit: query.number::<usize>("limit")?.unwrap_or(100).clamp(1, PAGE),
+        before: query.number("before")?,
+        channel: query.text("upstream").map(|given| upstream(app, given)).transpose()?,
+        account: query.number("account")?,
+        client: query.text("client").map(str::to_owned),
+        model: query.text("model").map(str::to_owned),
+        outcome: None,
+        // v0.1 的界面直接从列表里取头。
+        headers: true,
+    };
+    let mut items = Vec::new();
+    for outcome in outcomes {
+        filter.outcome = *outcome;
+        items.extend(app.store.list(&filter)?);
     }
-    let mut items = app.store.recent(SCAN, before);
-    items.retain(|r| {
-        upstream.is_none_or(|u| r.channel == u)
-            && model.is_none_or(|m| r.model == m)
-            && failed.is_none_or(|f| f == (r.aborted || !(200..300).contains(&r.status)))
-    });
-    items.truncate(limit);
+    items.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
+    items.truncate(filter.limit);
     Ok(json!({ "items": items }))
 }
 
 pub(super) fn request(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("这条请求");
-    let id: u64 = id.parse().map_err(|_| missing())?;
-    let found = app.store.recent(1, id.checked_add(1));
-    found.into_iter().find(|r| r.id == id).map(|r| json!(r)).ok_or_else(missing)
+    let id = id.parse().map_err(|_| missing())?;
+    app.store.detail(id)?.map(|detail| json!(detail)).ok_or_else(missing)
 }
 
 /// 每行一个对象，列名由调用方给。
@@ -109,54 +133,27 @@ fn rows(db: &Db, sql: &str, args: &[Cell<'_>], names: &[String]) -> Result<Vec<V
     Ok(all)
 }
 
-const SUMS: &str = "SUM(in_uncached), SUM(in_cache_read), SUM(in_cache_write), SUM(out_tokens), SUM(out_reasoning)";
-const SUM_NAMES: [&str; 5] = ["input", "cache_read", "cache_write", "output", "reasoning"];
-
-fn names(first: &[&str]) -> Vec<String> {
-    first.iter().chain(&SUM_NAMES).map(|name| (*name).to_owned()).collect()
-}
-
-/// 从小时汇总表分组求和。默认最近 7 天。
+/// 小时汇总，默认最近 7 天。
 pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
-    let key = match query.text("by").unwrap_or("hour") {
-        "hour" => "hour * 3600000",
-        "model" => "model",
-        "upstream" => "channel_id",
-        "account" => "account_id",
-        "client" => "client",
-        _ => return Err(Failure::bad("by 只能是 hour、model、upstream、account、client")),
-    };
-    let hours = query.number("hours")?.unwrap_or(7 * 24).min(24 * 3660) as i64;
-    let from = crate::now_ms().div_euclid(3_600_000) - hours;
-    let sql = format!(
-        "SELECT {key}, SUM(n), SUM(n_err), {SUMS}, SUM(ttft_sum_ms) / NULLIF(SUM(ttft_n), 0) \
-         FROM usage_hourly WHERE hour > ?1 GROUP BY 1 ORDER BY 1"
-    );
-    let mut names = names(&["key", "requests", "errors"]);
-    names.push("ttft_ms".into());
-    Ok(json!({ "items": app.store.read(|db| rows(db, &sql, &[Cell::Int(from)], &names))? }))
+    let by = query.text("by").unwrap_or("hour");
+    let by: UsageBy = serde_json::from_value(by.into())
+        .map_err(|_| Failure::bad("by 只能是 hour、model、upstream、account、client"))?;
+    let from = query.since("hours", 7 * 24)?;
+    Ok(json!({ "items": app.store.usage(by, from, now_ms())? }))
 }
 
 /// 同一段时间里各渠道、账号、模型的表现，按尝试统计。`window` 是小时数，默认 24。
 pub(super) fn compare(app: &App, query: Option<&str>) -> Outcome {
-    let hours = Query::parse(query)?.number("window")?.unwrap_or(24).min(24 * 3660) as i64;
-    // 请求编号的高位就是开始时间。
-    let from = (crate::now_ms() - hours * 3_600_000) << 10;
-    let sql = format!(
-        "SELECT channel_id, account_id, model_sent, COUNT(*), SUM(status NOT BETWEEN 200 AND 299), {SUMS}, \
-         CAST(AVG(ttft_ms) AS INTEGER) FROM attempt WHERE request_id >= ?1 GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
-    );
-    let mut names = names(&["channel_id", "account_id", "model", "tries", "errors"]);
-    names.push("ttft_ms".into());
-    Ok(json!({ "items": app.store.read(|db| rows(db, &sql, &[Cell::Int(from)], &names))? }))
+    let from = Query::parse(query)?.since("window", 24)?;
+    Ok(json!({ "items": app.store.compare(from)? }))
 }
 
 /// 检测程序按游标读事实。`next` 是下一页的 `after`。
 pub(super) fn facts(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
-    let after = query.number("after")?.and_then(|n| i64::try_from(n).ok()).unwrap_or(0);
-    let limit = query.number("limit")?.unwrap_or(100).clamp(1, PAGE as u64) as i64;
+    let after: i64 = query.number("after")?.unwrap_or(0);
+    let limit = query.number::<i64>("limit")?.unwrap_or(100).clamp(1, PAGE as i64);
     let items = app.store.read(|db| {
         let columns = rows(db, "SELECT name FROM pragma_table_info('ft_facts')", &[], &["name".to_owned()])?;
         if columns.is_empty() {
@@ -202,15 +199,12 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
         }
     }
     let saved = all.len();
-    // 读连接将来是只读的。A3 的写入口合进来后换成它。
-    app.store.read(|db| db.transaction(|tx| all.iter().try_for_each(|finding| put_finding(tx, finding))))?;
+    app.store.write(move |tx| all.iter().try_for_each(|finding| put_finding(tx, finding)))?;
     Ok(json!({ "saved": saved }))
 }
 
-pub(super) fn storage(app: &App) -> Value {
-    json!(app.store.counters())
-}
-
-pub(super) fn clean(_app: &App) -> Outcome {
-    Err(unavailable("手动清理日志"))
+/// 清理在后台做，进度看 `GET storage` 的 `cleaning`。
+pub(super) fn clean(app: &App) -> Value {
+    app.store.clean();
+    json!({})
 }

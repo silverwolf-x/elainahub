@@ -12,7 +12,8 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 use super::{
     Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier, Role,
 };
-use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret};
+use crate::redact::HeaderRules;
+use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig};
 
 /// 配置哪里不对。
 #[derive(Clone, Debug)]
@@ -95,6 +96,12 @@ impl<'a> Node<'a> {
     fn number<T: TryFrom<i64>>(&self, key: &str, default: T, range: &str) -> Result<T, Problem> {
         let what = format!(" {range} 的整数");
         Ok(self.get(key, &what, |item| T::try_from(item.as_integer()?).ok())?.unwrap_or(default))
+    }
+
+    fn positive(&self, key: &str, default: u32) -> Result<u32, Problem> {
+        let range = "1 到 4294967295";
+        let value = self.number(key, default, range)?;
+        if value == 0 { Err(self.wrong(key, format!("{key} 应为 {range} 的整数"))) } else { Ok(value) }
     }
 
     fn id(&self) -> Result<u32, Problem> {
@@ -399,7 +406,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         message: format!("TOML 写法有误（{}）", e.message()),
     })?;
     let root = Node { text, table: doc.as_table(), span: None };
-    root.known(&["schema", "next_id", "server", "window", "client", "upstream", "model", "feature"])?;
+    root.known(&["schema", "next_id", "server", "window", "storage", "client", "upstream", "model", "feature"])?;
     let schema = root.number("schema", 2u32, "0 到 4294967295")?;
     if schema != 2 {
         return Err(root.wrong("schema", format!("这个版本只认识 schema = 2，文件里是 {schema}")));
@@ -416,6 +423,15 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     if let Some(window) = root.child("window")? {
         window.known(&["close_to_tray"])?;
         config.close_to_tray = window.flag("close_to_tray")?.unwrap_or(false);
+    }
+    if let Some(storage) = root.child("storage")? {
+        storage.known(&["detail_days", "finding_days", "max_mb"])?;
+        let usual = StorageConfig::default();
+        config.storage = StorageConfig {
+            detail_days: storage.positive("detail_days", usual.detail_days)?,
+            finding_days: storage.positive("finding_days", usual.finding_days)?,
+            max_mb: storage.positive("max_mb", usual.max_mb)?,
+        };
     }
     for node in root.rows("client")? {
         let client = client(&node)?;
@@ -455,6 +471,8 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             };
             config.features.insert(id.to_owned(), feature);
         }
+        let headers = HeaderRules::from_feature(config.features.get("ft-headers"));
+        config.headers = headers.map_err(|e| features.wrong("ft-headers", e))?;
     }
     let used = config.channels.iter().map(|c| c.id).chain(accounts).max().unwrap_or(0);
     config.next_id = config.next_id.max(used.saturating_add(1));

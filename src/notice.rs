@@ -1,6 +1,7 @@
 //! 给用户看的横幅，和推给界面的实时事件。窗口程序没有控制台，出错只能从这里让人看见。
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::panic::PanicHookInfo;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -56,6 +57,31 @@ impl Notices {
         });
         all
     }
+}
+
+/// 恐慌钩子全进程只有一个，它要报到哪里去。
+static PANICS: Mutex<Weak<Notices>> = Mutex::new(Weak::new());
+
+pub(crate) fn take_panics(notices: &Arc<Notices>) {
+    *PANICS.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(notices);
+}
+
+/// 后台任务恐慌后进程还在跑，用横幅说出来，不占住出错的线程。
+/// 只有写死的原因才显示：拼出来的可能带着请求内容或密钥。
+pub fn report_panic(info: &PanicHookInfo<'_>) {
+    let notices = PANICS.lock().unwrap_or_else(PoisonError::into_inner).upgrade();
+    let Some(notices) = notices else { return };
+    let mut at = info.location().map_or_else(|| "?".to_owned(), |l| format!("{}:{}", l.file(), l.line()));
+    let code = format!("panic.{at}");
+    if let Some(why) = info.payload().downcast_ref::<&'static str>() {
+        at = format!("{at}，{why}");
+    }
+    notices.raise(
+        "error",
+        &code,
+        format!("程序内部出错（{at}），正在做的那件事没有完成，软件还在运行。反复出现时请重启软件。"),
+        format!("Internal error ({at}). One task was not finished; the app is still running. Restart it if this repeats."),
+    );
 }
 
 /// 打开着的 `GET /api/live` 连接。

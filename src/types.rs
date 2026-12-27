@@ -142,8 +142,10 @@ pub struct ChannelView {
     pub recent: Vec<bool>,
 }
 
-#[derive(Clone, Copy, Default, Debug, Serialize)]
+#[derive(Clone, Default, Debug, Serialize)]
 pub struct Counters {
+    /// 日志现在写不进去的原因。空串表示正常。
+    pub error: String,
     pub dropped: u64,
     pub write_errors: u64,
     pub truncated_bytes: u64,

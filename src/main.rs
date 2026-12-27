@@ -26,11 +26,17 @@ fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let headless = args.iter().any(|a| a == "--headless");
     let console = if headless { attach_console() } else { Ok(()) };
-    if !headless {
-        std::panic::set_hook(Box::new(|info| {
-            shell::message_box(&format!("程序内部错误：{info}"));
-        }));
-    }
+    let main_thread = std::thread::current().id();
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // 只有主线程恐慌才会结束进程。别的线程有外壳接住，弹窗会一直卡住它们。
+        if std::thread::current().id() != main_thread {
+            elainahub::notice::report_panic(info);
+        } else if !headless {
+            return shell::message_box(&format!("程序内部错误：{info}"));
+        }
+        print(info);
+    }));
     if let Err(error) = console.and_then(|()| parse(args)).and_then(run) {
         // Writing to a missing handle "succeeds", so check that there is somewhere to write.
         let has_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_ok_and(|h| !h.is_invalid());

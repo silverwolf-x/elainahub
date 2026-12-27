@@ -8,7 +8,8 @@ use bytes::Bytes;
 use hyper::Response;
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast::error::RecvError, mpsc};
+use tokio::time::MissedTickBehavior;
 
 use super::state;
 use crate::App;
@@ -19,8 +20,8 @@ use crate::server::Body;
 const TICK: Duration = Duration::from_millis(250);
 /// 定时发一条注释，尽早发现断掉的连接，也让中间的代理不掐线。
 const PING: Duration = Duration::from_secs(15);
-/// 一次最多推多少条请求。更多的由界面翻页去取。
-const BURST: usize = 64;
+/// 每个 `TICK` 最多推多少条请求。多出来的只报条数，由界面翻页去取。
+const BURST: u64 = 64;
 
 pub(crate) struct Feed(mpsc::Receiver<Bytes>);
 
@@ -40,54 +41,40 @@ pub(super) fn open(app: &App) -> Response<Body> {
     response
 }
 
+fn push(app: &App, event: &str, mut data: Value) {
+    app.secrets.mask_json(&mut data);
+    app.live.send(Bytes::from(frame(event, &data)));
+}
+
 /// 上次推出去的样子。
 struct Seen {
     revision: u64,
-    request: u64,
     accounts: BTreeMap<u32, Value>,
     banners: Vec<Banner>,
 }
 
 impl Seen {
     fn new(app: &App) -> Seen {
-        Seen {
-            revision: app.config().revision,
-            request: app.store.recent(1, None).first().map_or(0, |r| r.id),
-            accounts: accounts(app),
-            banners: app.notices.list(),
-        }
+        Seen { revision: app.config().revision, accounts: accounts(app), banners: app.notices.list() }
     }
 
-    /// 时间 O(账号数)，外加新请求数。
+    /// 时间 O(账号数)。
     fn step(&mut self, app: &App) {
-        let send = |event: &str, mut data: Value| {
-            app.secrets.mask_json(&mut data);
-            app.live.send(Bytes::from(frame(event, &data)));
-        };
         let revision = app.config().revision;
         if revision != self.revision {
             self.revision = revision;
-            send("config", json!({ "revision": revision }));
-        }
-        if app.store.recent(1, None).first().is_some_and(|r| r.id > self.request) {
-            let mut fresh = app.store.recent(BURST, None);
-            fresh.retain(|r| r.id > self.request);
-            for request in fresh.into_iter().rev() {
-                self.request = request.id;
-                send("request", json!(request));
-            }
-            send("totals", state::totals(app));
+            push(app, "config", json!({ "revision": revision }));
         }
         let accounts = accounts(app);
         for (id, view) in &accounts {
             if self.accounts.get(id) != Some(view) {
-                send("account", view.clone());
+                push(app, "account", view.clone());
             }
         }
         self.accounts = accounts;
         let banners = app.notices.list();
         if banners != self.banners {
-            send("banners", json!(banners));
+            push(app, "banners", json!(banners));
             self.banners = banners;
         }
     }
@@ -111,14 +98,37 @@ fn accounts(app: &App) -> BTreeMap<u32, Value> {
 pub(crate) async fn pump(app: Arc<App>) {
     loop {
         app.live.opened().await;
+        let mut written = app.store.live();
         let mut seen = Seen::new(&app);
         let mut pinged = Instant::now();
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut fresh = 0;
         while app.live.watched() {
-            tokio::time::sleep(TICK).await;
-            seen.step(&app);
-            if pinged.elapsed() >= PING {
-                pinged = Instant::now();
-                app.live.send(Bytes::from_static(b": ping\n\n"));
+            tokio::select! {
+                request = written.recv() => match request {
+                    Ok(request) => {
+                        fresh += 1;
+                        if fresh <= BURST {
+                            push(&app, "request", json!(*request));
+                        }
+                    }
+                    Err(RecvError::Lagged(missed)) => fresh += missed,
+                    Err(RecvError::Closed) => return,
+                },
+                _ = tick.tick() => {
+                    if fresh > 0 {
+                        let mut totals = state::totals(&app);
+                        totals["skipped"] = fresh.saturating_sub(BURST).into();
+                        push(&app, "totals", totals);
+                        fresh = 0;
+                    }
+                    seen.step(&app);
+                    if pinged.elapsed() >= PING {
+                        pinged = Instant::now();
+                        app.live.send(Bytes::from_static(b": ping\n\n"));
+                    }
+                }
             }
         }
     }

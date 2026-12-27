@@ -111,6 +111,7 @@ pub(super) fn state(app: &App) -> Value {
         "allowed_hosts": config.allowed_hosts,
         "proxy": without_password(&config.proxy),
         "close_to_tray": config.close_to_tray,
+        "storage": config.storage,
         "uptime_s": app.started.elapsed().as_secs(),
         "sqlite": sqlite::version(),
         "channels": channels,

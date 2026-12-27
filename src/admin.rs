@@ -300,8 +300,8 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("GET", ["compare"]) => query::compare(app, query),
         ("GET", ["facts"]) => query::facts(app, query),
         ("POST", ["findings"]) => query::findings(app, parse(body)?),
-        ("GET", ["storage"]) => Ok(query::storage(app)),
-        ("POST", ["storage", "clean"]) => query::clean(app),
+        ("GET", ["storage"]) => Ok(json!(app.store.storage())),
+        ("POST", ["storage", "clean"]) => Ok(query::clean(app)),
 
         ("GET", ["plugins"]) => Ok(json!({ "items": app.snapshot().plugins.views() })),
         ("POST", ["plugins", id, "enable"]) => plugin_switch(app, &decode(id)?, true, &parse(body)?),

@@ -18,8 +18,9 @@ pub(crate) use read::check_listen;
 pub(crate) use upgrade::private_url;
 
 use crate::now_ms;
+use crate::redact::HeaderRules;
 use crate::secrets::hex;
-use crate::types::{AccountConfig, Discovery, HiddenCheck, Strategy};
+use crate::types::{AccountConfig, Discovery, HiddenCheck, StorageConfig, Strategy};
 
 /// 一个渠道的发现缓存。
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -137,6 +138,9 @@ pub struct Config {
     pub channels: Vec<Channel>,
     pub models: Vec<ModelConfig>,
     pub features: BTreeMap<String, FeatureConfig>,
+    pub storage: StorageConfig,
+    /// 从 `[feature.ft-headers]` 读出来的规则。
+    pub headers: HeaderRules,
 }
 
 impl Default for Config {
@@ -152,6 +156,8 @@ impl Default for Config {
             channels: Vec::new(),
             models: Vec::new(),
             features: BTreeMap::new(),
+            storage: StorageConfig::default(),
+            headers: HeaderRules::default(),
         }
     }
 }

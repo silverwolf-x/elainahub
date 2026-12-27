@@ -617,7 +617,7 @@ function renderOverview() {
   const warns = [
     state.dropped && "日志队列已满，丢弃了 " + fmt(state.dropped) + " 条记录。",
     state.write_errors && "日志写入失败 " + fmt(state.write_errors) + " 次，请检查磁盘空间和数据目录权限。",
-    state.truncated_bytes && "日志文件尾部损坏，已截掉 " + bytes(state.truncated_bytes) + "。",
+    state.truncated_bytes && "请求日志的数据库损坏过，已换新的。旧文件（" + bytes(state.truncated_bytes) + "）改名为 telemetry.*.bad，留在数据目录里。",
   ].filter(Boolean);
   $("warns").replaceChildren(...warns.map((w) => h("div", { class: "note", role: "alert" }, w)));
   const input = u.input + u.cache_read + u.cache_write;
