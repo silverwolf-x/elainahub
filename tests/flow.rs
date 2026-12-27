@@ -88,7 +88,13 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                     if parts.method != Method::POST {
                         return Ok::<_, Infallible>(response);
                     }
-                    if path.starts_with("/bad/") {
+                    if path.starts_with("/slow/") {
+                        // 等测试把密钥换掉，再回显旧密钥和客户端凭据。
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from(format!("old s3cret, {CANARY}")));
+                        response.headers_mut().insert("x-echo", CANARY.parse().expect("header"));
+                    } else if path.starts_with("/bad/") {
                         *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
                     } else {
                         for name in SECRET_NAMES {
@@ -171,6 +177,13 @@ fn channel(base: String) -> Value {
     })
 }
 
+fn slow_channel(mock: &str) -> Value {
+    let mut slow = channel(format!("{mock}/slow/v1"));
+    slow["key"] = json!("s3cret");
+    slow["discovery"]["models"] = json!(["slow-model"]);
+    slow
+}
+
 fn start(dir: &Path) -> Gateway {
     Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start")
 }
@@ -238,7 +251,21 @@ fn failover_stream_usage_and_restart() {
     let gateway = start(&dir);
     check(api.records(&gateway));
     gateway.shutdown();
-    for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", key.as_str()] {
+    let gateway = start(&dir);
+    let slow = api.admin(&gateway, "POST", "/api/channels", slow_channel(&mock));
+    let (url, admin) = (gateway.url(), Api { rt: Runtime::new().expect("runtime"), client: http_client() });
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| {
+            let base = url.split_once("/#t=").expect("url").0;
+            let headers = [("authorization", bearer.as_str()), ("cookie", concat!("id=", "canary-5f1e7c0a9b"))];
+            api.send("POST", &format!("{base}/v1/messages"), &headers, r#"{"model":"slow-model"}"#.into())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        admin.admin(&gateway, "PATCH", &format!("/api/channels/{}", slow["id"]), json!({"key": "replaced"}));
+        assert_eq!(sent.join().expect("request").0, 400);
+    });
+    gateway.shutdown();
+    for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "s3cret", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");
     }
     std::fs::remove_dir_all(&dir).expect("cleanup");

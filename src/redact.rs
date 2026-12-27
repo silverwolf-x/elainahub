@@ -2,7 +2,7 @@
 //! 挡不住藏在陌生响应头里、网关从没见过的秘密。
 use hyper::HeaderMap;
 
-use crate::secrets::Secrets;
+use crate::secrets::{Secrets, mask};
 
 const MAX_VALUE: usize = 256;
 
@@ -72,8 +72,42 @@ fn cut(mut text: String, max: usize) -> String {
     text
 }
 
+/// 一条记录要遮住的全部值：网关见过的密钥，加上客户端这次带来的凭据。
+pub struct Known<'a> {
+    secrets: &'a Secrets,
+    given: Vec<String>,
+}
+
+/// 短于它的客户端头值不当作凭据去匹配正文，否则 `1` 这样的值会盖掉普通文字。它在头里照样隐藏。
+const MIN_GIVEN: usize = 6;
+
+impl<'a> Known<'a> {
+    pub fn new(secrets: &'a Secrets, client: [&HeaderMap; 2]) -> Known<'a> {
+        let given = client
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| classify(name.as_str()) == Class::Secret)
+            .flat_map(|(name, value)| {
+                let text = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                // cookie 的每一段、`Bearer x` 里的 x 都可能被单独回显。
+                let parts: Vec<String> = match name.as_str() {
+                    "cookie" => text.split(';').filter_map(|p| p.split_once('=')).map(|(_, v)| v.trim().into()).collect(),
+                    _ => text.split_whitespace().map(str::to_owned).collect(),
+                };
+                parts.into_iter().chain([text])
+            })
+            .filter(|value| value.len() >= MIN_GIVEN)
+            .collect();
+        Known { secrets, given }
+    }
+
+    fn found_in(&self, text: &str) -> bool {
+        self.given.iter().any(|value| text.contains(value)) || self.secrets.found_in(text)
+    }
+}
+
 /// 时间 O(头数 × (头名长 + 值长 × 密钥数))。在写线程上跑。
-pub fn redact(headers: &HeaderMap, known: &Secrets, side: Side) -> Vec<(String, String)> {
+pub fn redact(headers: &HeaderMap, known: &Known<'_>, side: Side) -> Vec<(String, String)> {
     headers
         .iter()
         .map(|(name, value)| {
@@ -81,7 +115,7 @@ pub fn redact(headers: &HeaderMap, known: &Secrets, side: Side) -> Vec<(String, 
             let length = || format!("[{} 字节]", raw.len());
             let shown = match classify(name.as_str()) {
                 Class::Secret => format!("[已隐藏，{} 字节]", raw.len()),
-                Class::Identity => format!("#{:016x}", known.fingerprint(raw)),
+                Class::Identity => format!("#{:016x}", known.secrets.fingerprint(raw)),
                 Class::Unknown if side == Side::Request => length(),
                 Class::Signal | Class::Unknown => {
                     let text = String::from_utf8_lossy(raw).into_owned();
@@ -100,6 +134,6 @@ pub fn redact(headers: &HeaderMap, known: &Secrets, side: Side) -> Vec<(String, 
 }
 
 /// 错误文字和正文：已知密钥换成占位，再截断。
-pub fn text(text: String, known: &Secrets, max: usize) -> String {
-    cut(known.mask(text), max)
+pub fn text(text: String, known: &Known<'_>, max: usize) -> String {
+    cut(mask(known.secrets.mask(text), known.given.iter().map(String::as_str)), max)
 }

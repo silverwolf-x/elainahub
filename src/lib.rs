@@ -110,10 +110,10 @@ impl App {
             let mut next = current.clone();
             next.revision += 1;
             let undo = self.secrets.save_point();
-            let plugins = self.snapshot().plugins.rebuild(&next.features);
             let changed = change(&mut next).and_then(|out| {
                 next.save(&self.config_path, &self.secrets)?;
                 self.pool.sync(&next.channels);
+                let plugins = self.snapshot().plugins.rebuild(&next.features);
                 Ok((out, Snapshot::build(&next, &self.pool, &self.secrets, plugins)?))
             });
             match changed {

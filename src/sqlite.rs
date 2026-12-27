@@ -7,7 +7,7 @@ mod ffi {
     use super::{c_char, c_int, c_void};
 
     #[link(name = "winsqlite3", kind = "raw-dylib")]
-    unsafe extern "C" {
+    unsafe extern "system" {
         pub fn sqlite3_libversion() -> *const c_char;
         pub fn sqlite3_open_v2(path: *const c_char, db: *mut *mut c_void, flags: c_int, vfs: *const c_char) -> c_int;
         pub fn sqlite3_close_v2(db: *mut c_void) -> c_int;

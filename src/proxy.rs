@@ -85,10 +85,15 @@ impl Log {
         &mut self.entry().record
     }
 
+    /// 当前这次尝试。
+    fn this(&mut self) -> &mut Try {
+        self.record().tries.last_mut().expect("a try is recorded before it is sent")
+    }
+
     fn tap(&mut self, chunk: &[u8]) {
         let entry = self.entry();
         if let Some(last) = entry.record.tries.last_mut().filter(|t| t.ttft_ms.is_none()) {
-            last.ttft_ms = Some(millis(entry.start));
+            last.ttft_ms = Some(millis(entry.start).max(1));
         }
         let room = HEAD - entry.head.len();
         entry.head.extend_from_slice(&chunk[..chunk.len().min(room)]);
@@ -128,7 +133,7 @@ impl Drop for Log {
         let mut record = entry.record;
         record.duration_ms = millis(entry.start);
         let head = Bytes::from(entry.head);
-        if record.status >= 400 {
+        if record.status >= 300 {
             record.error_body = head.clone();
         }
         if let Some(last) = record.tries.last_mut() {
@@ -218,13 +223,17 @@ fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, bool) {
         }
         if moved
             && *name == ANTHROPIC_BETA
-            && let Ok(all) = value.to_str()
-            && all.contains("oauth-")
+            && memchr::memmem::find(value.as_bytes(), b"oauth-").is_some()
         {
             removed = true;
-            let kept: Vec<&str> = all.split(',').map(str::trim).filter(|b| !b.starts_with("oauth-")).collect();
+            let kept: Vec<&[u8]> = value
+                .as_bytes()
+                .split(|b| *b == b',')
+                .map(<[u8]>::trim_ascii)
+                .filter(|beta| !beta.starts_with(b"oauth-"))
+                .collect();
             if !kept.is_empty()
-                && let Ok(kept) = HeaderValue::from_str(&kept.join(","))
+                && let Ok(kept) = HeaderValue::from_bytes(&kept.join(&b","[..]))
             {
                 out.append(ANTHROPIC_BETA, kept);
             }
@@ -417,7 +426,7 @@ pub(crate) async fn forward(
             model: &model_sent,
         };
         let allowed = plugins.outbound(&attempt, &mut headers);
-        let mut this = Try {
+        let this = Try {
             seq: attempt.seq,
             channel_id: channel.id,
             account_id: account.id,
@@ -440,10 +449,11 @@ pub(crate) async fn forward(
             turnstate_removed,
             losses: Vec::new(),
         };
+        // 先记下再发：客户端在等响应头时断开，日志里也要有这次尝试。
+        log.record().tries.push(this);
         if let Err(message) = allowed {
             // 跳过这种插件会串号，所以整个请求失败（R01）。
-            this.rule = 1;
-            log.record().tries.push(this);
+            log.this().rule = 1;
             return reject(log, StatusCode::INTERNAL_SERVER_ERROR, message);
         }
 
@@ -488,16 +498,14 @@ pub(crate) async fn forward(
                 // 客户端中途断开：不算渠道失败，也没有完整内容可以重试。状态留 0，表示没等到响应。
                 if let Some(reason) = upload.failed() {
                     let message = format!("读取请求体失败：{reason}");
-                    let record = log.record();
-                    record.tries.push(this);
-                    record.error.clone_from(&message);
+                    log.record().error.clone_from(&message);
                     return gateway_error(StatusCode::BAD_REQUEST, &message);
                 }
                 seen.lost = Some(lost);
                 let decision = classify(&seen);
+                let this = log.this();
                 this.rule = decision.rule;
                 app.pool.punish(&account, &channel, &this.model_sent, op, &decision, started_ms);
-                log.record().tries.push(this);
                 match next(&mut log, &tried) {
                     Some(other) if tried.len() < MAX_TRIES => {
                         pick = other;
@@ -510,6 +518,7 @@ pub(crate) async fn forward(
 
         let (mut head, inner) = response.into_parts();
         let status = head.status.as_u16();
+        let this = log.this();
         this.status = status;
         this.res_headers.clone_from(&head.headers);
         let event_stream =
@@ -531,7 +540,6 @@ pub(crate) async fn forward(
                 app.pool.punish(&account, &channel, &this.model_sent, op, &decision, started_ms);
             }
         }
-        log.record().tries.push(this);
         if retry
             && tried.len() < MAX_TRIES
             && let Some(other) = next(&mut log, &tried)

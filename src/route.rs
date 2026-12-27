@@ -47,8 +47,9 @@ impl Route {
         self.0.is_empty()
     }
 
-    /// 选下一个没试过的账号。`tried` 是试过的账号编号。没有可用的就返回最早恢复时间，0 表示没有候选。
-    /// 冷却中的跳过；第一次选时如果全在冷却，就试最早恢复的那一个。时间 O(候选数)。
+    /// 选下一个没试过的账号。`tried` 是试过的账号编号。没有可用的就返回最早恢复时间，0 表示不知道。
+    /// 开始时就在冷却的跳过，记进 `skipped`；全在冷却就试最早恢复的那一个。
+    /// 请求途中才进冷却的仍然试，那是别的请求造成的。时间 O(候选数)。
     pub fn next(
         &self,
         _req: &RequestState,
@@ -67,6 +68,8 @@ impl Route {
                 Some(until) => {
                     if tried.is_empty() {
                         skipped.push((target.account.id, "冷却中".into()));
+                    } else if skipped.iter().any(|(id, _)| *id == target.account.id) {
+                        continue;
                     }
                     if soonest.is_none_or(|(t, _)| until < t) {
                         soonest = Some((until, target));
@@ -74,11 +77,7 @@ impl Route {
                 }
             }
         }
-        match soonest {
-            Some((_, target)) if tried.is_empty() => Ok(target.pick("tier")),
-            Some((until, _)) => Err(until),
-            None => Err(0),
-        }
+        soonest.map(|(_, target)| target.pick("tier")).ok_or(0)
     }
 }
 
