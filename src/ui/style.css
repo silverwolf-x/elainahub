@@ -67,9 +67,6 @@ p{margin:0}
 .menu:popover-open{display:grid;animation:enter var(--fast) var(--ease)}
 .menu button{border:0;background:none;justify-content:flex-start;border-radius:var(--r1)}
 .menu button:hover{background:var(--hover)}
-button.edit{justify-content:flex-start;background:none;border-color:transparent;padding:3px 6px;max-width:100%;text-align:left}
-button.edit .icon{color:var(--dim);opacity:.6}
-button.edit:hover .icon{opacity:1}
 .skeleton{display:grid;gap:var(--s2);padding:var(--s2) 0}
 .skeleton i{height:14px;border-radius:var(--r1);background:var(--chip);animation:pulse 1.4s ease-in-out infinite}
 .skeleton i:nth-of-type(3n+2){width:82%}
@@ -90,7 +87,6 @@ button.wrap{white-space:normal}
 .note{background:var(--warnbg);color:var(--warn);border-radius:10px;padding:9px 12px;display:flex;gap:10px;align-items:flex-start;overflow-wrap:anywhere}
 .note>:first-child{flex:1;min-width:0}
 .note.error{background:none;border:1px solid var(--bad);color:var(--bad)}
-.note.info{background:var(--chip);color:var(--text)}
 .note button{padding:1px 9px;color:var(--text)}
 .empty .icon{width:28px;height:28px;color:var(--dim)}
 .empty{text-align:center;padding:44px 20px;color:var(--dim);display:grid;gap:10px;justify-items:center}
@@ -175,7 +171,6 @@ td{padding:8px;vertical-align:middle;border-top:1px solid var(--line);font-size:
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px;min-width:0}
 .card b{display:block;font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(max(300px,40%),1fr));gap:12px}
 .axis{display:grid;grid-template-columns:repeat(4,1fr);font-size:11px;color:var(--dim)}
 svg.chart{width:100%;height:auto;display:block;touch-action:pan-y}
 svg.chart rect.bar-v{fill:var(--accent)}
@@ -197,7 +192,6 @@ details[open]>summary{margin-bottom:8px}
 .try.bad{border-color:var(--bad)}
 .tier{display:grid;gap:6px;padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
 .target{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,1.4fr) 74px auto;gap:6px;align-items:center}
-.steps{display:grid;gap:10px;margin:0;padding-left:20px;text-align:left}
 dialog{width:min(640px,calc(100vw - 24px));max-height:calc(100dvh - 24px);border:1px solid var(--line);border-radius:14px;background:var(--bg);color:var(--text);padding:0}
 dialog.big{width:min(960px,calc(100vw - 24px))}
 dialog::backdrop{background:#0006}
@@ -256,7 +250,6 @@ input,select,textarea{font-size:16px}
 .target{grid-template-columns:auto minmax(0,1fr) auto}
 .target>:nth-child(3){grid-column:2/4}
 .target>:nth-child(4){grid-column:2}
-.charts{grid-template-columns:minmax(0,1fr)}
 }
 @media (prefers-reduced-motion:reduce){*,::before,::after,::backdrop{animation:none!important;transition:none!important}button:active:not(:disabled){transform:none}}
 
