@@ -96,7 +96,8 @@ pub(super) async fn guard(app: &App, name: &str, account: u32, mut args: Value) 
     let plugins = app.snapshot().plugins.clone();
     let mut answer = plugins.action("codex-guard", name, &args.to_string()).await.map_err(plugin_failed)?;
     // 「避开」的账号在没有别人可用时照样收请求。这要问选路，插件自己不知道。
-    if let Some(items) = answer["items"].as_array_mut() {
+    // 用 `get_mut`：放回和检测的回答没有 `items`，下标写法会给它们添一个空的。
+    if let Some(items) = answer.get_mut("items").and_then(Value::as_array_mut) {
         let avoided: Vec<u32> = items
             .iter()
             .filter(|one| one["avoided"] == true)
