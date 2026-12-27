@@ -24,7 +24,7 @@ use crate::plugins::Plugins;
 use crate::redact::{HeaderRules, keep_credentials};
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
-use crate::types::{Counters, Finding, HealthRow, RequestRecord, RequestView, Stats, StorageConfig, Usage};
+use crate::types::{Counters, Finding, HealthRow, Origin, RequestRecord, RequestView, Stats, StorageConfig, Usage};
 
 const FILE: &str = "telemetry.db";
 const QUEUE: usize = 4096;
