@@ -34,6 +34,7 @@ fn record(n: u64, model: &str, permille: u32, events: &[&'static str], plugins: 
         complete: true,
         body_bytes: 2,
         headers: HeaderMap::new(),
+        login: 0,
         models: Vec::new(),
     };
     let mut record = RequestRecord::new(request, time_ms, plugins.clone());
