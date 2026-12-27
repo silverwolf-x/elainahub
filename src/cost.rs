@@ -182,6 +182,12 @@ pub fn usage(
         row.cost_usd = [row.cost_usd, cost.usd].into_iter().flatten().reduce(|a, b| a + b);
         row.unpriced = Some(row.unpriced.unwrap_or_default() + cost.unpriced);
     }
+    // 没发给任何上游就失败的请求没有花费记录。整行都是失败、也没有算不出价钱的尝试时，花费是 0。
+    for row in rows.iter_mut() {
+        if row.cost_usd.is_none() && row.unpriced == Some(0) && row.requests > 0 && row.errors == row.requests {
+            row.cost_usd = Some(0.0);
+        }
+    }
     Ok(())
 }
 

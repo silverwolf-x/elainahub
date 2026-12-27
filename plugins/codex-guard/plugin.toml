@@ -25,14 +25,14 @@ key = "first"
 type = "choice"
 choices = ["audio", "top_p", "both"]
 default = "audio"
-label = { zh = "第一轮用的方法。audio 和 top_p 各 1 个请求，both 是 2 个", en = "Method for the first round. audio and top_p send 1 request each, both sends 2" }
+label = { zh = "第一轮用的方法。音频和 top_p 各 1 个请求，两种都测是 2 个", en = "Method for the first round. Audio and top_p send 1 request each, Both sends 2" }
 
 [[setting]]
 key = "confirm"
 type = "choice"
 choices = ["audio", "top_p", "both"]
 default = "both"
-label = { zh = "复检用的方法。both 要两种结果一致才算数", en = "Method for later rounds. With both, the two results must agree" }
+label = { zh = "复检用的方法。两种都测要两种结果一致才算数", en = "Method for later rounds. With Both, the two results must agree" }
 
 [[setting]]
 key = "cooldown_hours"
@@ -92,7 +92,7 @@ label = { zh = "全部账号的状态", en = "Status of all accounts" }
 [[view]]
 slot = "account"
 label = { zh = "防降智", en = "Downgrade guard" }
-sql = "SELECT state, nullif(checked_ms, 0) AS checked, nullif(next_ms, 0) AS next, sent, signals FROM ft_codex_guard WHERE account = ?1"
+sql = "SELECT state, nullif(checked_ms, 0) AS checked, nullif(next_ms, 0) AS next, sent, nullif(signals, 'null') AS signals FROM ft_codex_guard WHERE account = ?1"
 columns = [
     { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "没有检测过", en = "Not checked" }, clear = { zh = "未见降智", en = "No sign of a downgrade" }, suspect = { zh = "可疑，等复测", en = "Suspect, waiting for a check" }, degraded = { zh = "有降智特征，已避开", en = "Shows downgrade signs, avoided" } } },
     { key = "checked", kind = "time", label = { zh = "上次检测", en = "Last check" }, empty = { zh = "没有", en = "None" } },
@@ -117,7 +117,7 @@ columns = [
 [[view]]
 slot = "page"
 label = { zh = "各账号的状态", en = "Status by account" }
-sql = "SELECT (SELECT name FROM label WHERE kind = 1 AND label.id = account) AS name, state, nullif(checked_ms, 0) AS checked, nullif(next_ms, 0) AS next, sent, signals FROM ft_codex_guard ORDER BY state = 'degraded' DESC, time_ms DESC LIMIT 200"
+sql = "SELECT (SELECT name FROM label WHERE kind = 1 AND label.id = account) AS name, state, nullif(checked_ms, 0) AS checked, nullif(next_ms, 0) AS next, sent, nullif(signals, 'null') AS signals FROM ft_codex_guard ORDER BY state = 'degraded' DESC, time_ms DESC LIMIT 200"
 columns = [
     { key = "name", kind = "text", label = { zh = "账号", en = "Account" } },
     { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "没有检测过", en = "Not checked" }, clear = { zh = "未见降智", en = "No sign of a downgrade" }, suspect = { zh = "可疑，等复测", en = "Suspect, waiting for a check" }, degraded = { zh = "有降智特征，已避开", en = "Shows downgrade signs, avoided" } } },

@@ -1,5 +1,10 @@
 // 界面文字只有这一张表：左边是中文，也是代码里写的那句；右边是英文。
 const EN = {
+  '没有检测过': 'Not checked',
+  '未见降智': 'No sign of a downgrade',
+  '可疑，等复测': 'Suspect, waiting for a check',
+  '有降智特征，已避开': 'Shows downgrade signs, avoided',
+  '账号 {0}：{1} → {2}': 'Account {0}: {1} → {2}',
   '客户端请求': 'Client requests',
   '探测': 'Probe',
   '隐藏提示词检测': 'Hidden prompt check',
@@ -8,7 +13,6 @@ const EN = {
   '客户端 → 渠道': 'Client → channel',
   '输入 / 输出': 'In / out',
   '缓存 {0}': '{0} cached',
-  '头': 'Headers',
   '发给上游的': 'Sent to upstream',
   '上游回的': 'Received from upstream',
   '客户端发来的': 'Received from client',
@@ -428,7 +432,8 @@ const EN = {
   '所有结果': 'All results',
   '成功': 'Succeeded',
   '空回复': 'Empty reply',
-  '没说完': 'Cut short',
+  '中途断开': 'Cut short',
+  '没选到渠道': 'No channel chosen',
   '所有客户端': 'All clients',
   '模型名，按回车': 'Model name, then Enter',
   '按模型找': 'Find by model',
