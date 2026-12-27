@@ -9,13 +9,25 @@ license-file = "LICENSE"
 
 # 插件：写进 default 就编译进主程序。加新插件时在这里和 [dependencies] 各加一行。
 [features]
-default = []
+default = ["cache-check", "ft-bodies", "ft-cost", "ft-facts", "ft-headers", "ft-model-check"]
+cache-check = ["dep:cache-check"]
+ft-bodies = ["dep:ft-bodies"]
+ft-cost = ["dep:ft-cost"]
+ft-facts = ["dep:ft-facts"]
+ft-headers = ["dep:ft-headers"]
+ft-model-check = ["dep:ft-model-check"]
 sample = ["dep:sample"]
 
 [dependencies]
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 bytes = "1"
+cache-check = { path = "plugins/cache-check", optional = true }
 elaina-plugin = { path = "sdk" }
+ft-bodies = { path = "plugins/ft-bodies", optional = true }
+ft-cost = { path = "plugins/ft-cost", optional = true }
+ft-facts = { path = "plugins/ft-facts", optional = true }
+ft-headers = { path = "plugins/ft-headers", optional = true }
+ft-model-check = { path = "plugins/ft-model-check", optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }

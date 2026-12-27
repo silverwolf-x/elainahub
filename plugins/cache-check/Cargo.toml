@@ -1,0 +1,16 @@
+[package]
+name = "cache-check"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "检查缓存是否生效"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }
+serde_json = "1"

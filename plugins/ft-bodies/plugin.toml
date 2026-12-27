@@ -1,0 +1,90 @@
+id = "ft-bodies"
+version = "0.1.0"
+order = 730
+default = true
+needs = ["body"]
+tick = true
+name = { zh = "失败请求的正文", en = "Bodies of failed requests" }
+about = { zh = "会在本机保存失败请求的全文 7 天，里面有你的提示词和代码。只存还没有向客户端发出内容就失败的请求，和上游的错误正文。脱敏只挡网关认识的密钥。", en = "Keeps the full text of failed requests on this computer for 7 days, including your prompts and code. Only requests that failed before anything reached the client are kept, along with the upstream's error body. Redaction only catches secrets the gateway knows." }
+
+[[source]]
+repo = "https://github.com/router-for-me/CLIProxyAPI"
+commit = "41c5a700726273757b3b754fea054f6ebc31e68d"
+path = "internal/api/middleware/request_logging.go"
+license = "MIT"
+how = "思路：只留失败的请求"
+
+[[setting]]
+key = "max_mb"
+type = "int"
+default = 256
+min = 1
+max = 10240
+label = { zh = "至多占多少 MiB，超出就先删最旧的", en = "Size limit in MiB; the oldest are deleted first" }
+
+# 相同的正文只存一份。data 是文字就是原文，是 blob 就是压缩过的，NULL 表示删掉了。
+# state 是几个标志相加：1 截断过，2 压缩失败，存的是原文。
+[[table]]
+columns = ["hash int", "time_ms int", "raw_len int", "state int", "data blob"]
+key = ["hash"]
+keep_days = 7
+
+# kind：0 请求正文，1 上游的错误正文。
+[[table]]
+name = "ref"
+columns = ["time_ms int", "request_id int", "kind int", "hash int"]
+key = ["time_ms", "request_id", "kind"]
+keep_days = 7
+
+[[view]]
+slot = "request"
+label = { zh = "正文", en = "Bodies" }
+sql = """
+SELECT CASE r.kind WHEN 0 THEN 'request' ELSE 'error' END AS kind, b.raw_len,
+  CASE WHEN b.data IS NULL THEN 'gone' WHEN b.state & 1 THEN 'truncated' WHEN b.state & 2 THEN 'raw' ELSE 'whole' END AS note,
+  CASE typeof(b.data) WHEN 'text' THEN b.data END AS text
+FROM ft_bodies_ref r LEFT JOIN ft_bodies b ON b.hash = r.hash
+WHERE r.time_ms = (?1 >> 10) AND r.request_id = ?1 ORDER BY r.kind"""
+columns = [
+    { key = "kind", kind = "tag", label = { zh = "哪一份", en = "Which" }, values = { request = { zh = "请求", en = "Request" }, error = { zh = "上游的错误", en = "Upstream error" } } },
+    { key = "raw_len", kind = "number", label = { zh = "字节", en = "Bytes" } },
+    { key = "note", kind = "tag", label = { zh = "说明", en = "Note" }, values = { whole = { zh = "完整", en = "Complete" }, truncated = { zh = "太长，只留了前面", en = "Too long, only the beginning is kept" }, raw = { zh = "压缩失败，存的是原文", en = "Compression failed, stored as is" }, gone = { zh = "已删除", en = "Deleted" } } },
+    { key = "text", kind = "text", label = { zh = "内容", en = "Content" }, empty = { zh = "较长，点「展开」看", en = "Long; use Expand" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "占用", en = "Storage" }
+sql = """
+SELECT count(*) AS n, ifnull(sum(raw_len), 0) AS raw, ifnull(sum(length(data)), 0) AS stored, min(time_ms) AS oldest
+FROM ft_bodies WHERE data IS NOT NULL"""
+columns = [
+    { key = "n", kind = "number", label = { zh = "多少份正文", en = "Bodies" } },
+    { key = "raw", kind = "number", label = { zh = "原文字节", en = "Bytes before compression" } },
+    { key = "stored", kind = "number", label = { zh = "占用字节", en = "Bytes stored" } },
+    { key = "oldest", kind = "time", label = { zh = "最早的一份", en = "Oldest" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "最近 100 份", en = "Latest 100" }
+sql = """
+SELECT r.time_ms AS time, CASE r.kind WHEN 0 THEN 'request' ELSE 'error' END AS kind, b.raw_len, CAST(r.request_id AS TEXT) AS request
+FROM ft_bodies_ref r JOIN ft_bodies b ON b.hash = r.hash
+WHERE b.data IS NOT NULL ORDER BY r.time_ms DESC, r.request_id DESC, r.kind LIMIT 100"""
+columns = [
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "kind", kind = "tag", label = { zh = "哪一份", en = "Which" }, values = { request = { zh = "请求", en = "Request" }, error = { zh = "上游的错误", en = "Upstream error" } } },
+    { key = "raw_len", kind = "number", label = { zh = "字节", en = "Bytes" } },
+    { key = "request", kind = "text", label = { zh = "请求编号", en = "Request id" } },
+]
+
+# 参数是 {"request": 编号}。不写编号就给最近一个失败的请求。
+[[action]]
+id = "show"
+label = { zh = "展开", en = "Expand" }
+
+[[action]]
+id = "clear"
+label = { zh = "清空", en = "Clear" }
+confirm = { zh = "删掉所有保存的正文，不能恢复", en = "Deletes every saved body. This cannot be undone" }

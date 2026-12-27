@@ -1,0 +1,102 @@
+id = "cache-check"
+version = "0.1.0"
+order = 740
+default = true
+name = { zh = "缓存未生效", en = "Cache check" }
+about = { zh = "数一数本该命中缓存的连续请求命中了几对。上游缓存时间短、中转在多个账号间轮换、客户端改了前面的历史，都会造成没命中。只提示。", en = "Counts how many follow-up requests that should hit the cache actually did. Short cache lifetimes, a relay rotating accounts, or a client editing earlier history can all cause misses. It only reports." }
+
+[[setting]]
+key = "gap_min"
+type = "int"
+default = 5
+min = 1
+max = 60
+label = { zh = "两次请求至多隔几分钟才算连续", en = "Longest gap in minutes between two requests in a pair" }
+
+[[setting]]
+key = "min_input"
+type = "int"
+default = 2048
+min = 1024
+max = 1000000
+label = { zh = "前一次的输入至少多少 token 才算可缓存", en = "Fewest input tokens in the first request for it to be cacheable" }
+
+# 每对连续请求一行，记在后一次上。
+[[table]]
+columns = [
+    "time_ms int", "request_id int", "channel_id int", "account_id int", "model text", "hit int", "gap_ms int",
+    "input int", "cache_read int",
+]
+key = ["time_ms", "request_id"]
+keep_days = 90
+
+[[view]]
+slot = "channel"
+label = { zh = "缓存", en = "Cache" }
+sql = """
+SELECT model, count(*) AS n, sum(hit) AS hits, avg(hit) AS rate,
+  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(*) < 5 THEN 'few' ELSE 'cold' END AS verdict,
+  sum(CASE hit WHEN 0 THEN input ELSE 0 END) AS input
+FROM ft_cache_check WHERE time_ms >= ?2 AND channel_id = ?1 GROUP BY model ORDER BY n DESC, model"""
+columns = [
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
+    { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
+    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计；上游若不报缓存字段则无法判断", en = "No cache hits seen, input may be billed in full; cannot tell if the upstream does not report cache usage" } } },
+    { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
+]
+
+[[view]]
+slot = "account"
+label = { zh = "缓存", en = "Cache" }
+sql = """
+SELECT model, count(*) AS n, sum(hit) AS hits, avg(hit) AS rate,
+  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(*) < 5 THEN 'few' ELSE 'cold' END AS verdict,
+  sum(CASE hit WHEN 0 THEN input ELSE 0 END) AS input
+FROM ft_cache_check WHERE time_ms >= ?2 AND account_id = ?1 GROUP BY model ORDER BY n DESC, model"""
+columns = [
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
+    { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
+    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计；上游若不报缓存字段则无法判断", en = "No cache hits seen, input may be billed in full; cannot tell if the upstream does not report cache usage" } } },
+    { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
+]
+
+[[view]]
+slot = "compare"
+label = { zh = "缓存", en = "Cache" }
+sql = """
+SELECT channel_id, account_id, model, count(*) AS n, sum(hit) AS hits, avg(hit) AS rate,
+  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(*) < 5 THEN 'few' ELSE 'cold' END AS verdict,
+  sum(CASE hit WHEN 0 THEN input ELSE 0 END) AS input
+FROM ft_cache_check WHERE time_ms >= ?2 GROUP BY channel_id, account_id, model"""
+columns = [
+    { key = "channel_id", kind = "number", label = { zh = "渠道", en = "Channel" } },
+    { key = "account_id", kind = "number", label = { zh = "账号", en = "Account" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
+    { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
+    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计；上游若不报缓存字段则无法判断", en = "No cache hits seen, input may be billed in full; cannot tell if the upstream does not report cache usage" } } },
+    { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "各渠道", en = "By channel" }
+sql = """
+SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel, model, count(*) AS n, sum(hit) AS hits, avg(hit) AS rate,
+  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(*) < 5 THEN 'few' ELSE 'cold' END AS verdict,
+  sum(CASE hit WHEN 0 THEN input ELSE 0 END) AS input
+FROM ft_cache_check WHERE time_ms >= ?2 GROUP BY channel_id, model ORDER BY n DESC, model"""
+columns = [
+    { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
+    { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
+    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计；上游若不报缓存字段则无法判断", en = "No cache hits seen, input may be billed in full; cannot tell if the upstream does not report cache usage" } } },
+    { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
+]
