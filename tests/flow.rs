@@ -228,9 +228,12 @@ fn failover_stream_usage_and_restart() {
         assert!(seen[1].headers.contains("sk-upstream-good"));
         assert!(!seen.iter().any(|s| s.headers.contains(&key)));
         // 会话状态只能给签发它的账号，换了渠道就不能带过去。
-        for bound in ["x-codex-turn-state", "chatgpt-account-id", "oauth-"] {
+        for bound in ["chatgpt-account-id", "oauth-"] {
             assert!(seen[0].headers.contains(bound) && !seen[1].headers.contains(bound), "{bound}");
         }
+        // 编译进了 ft-turnstate，来历不明的状态第一次就不带。
+        assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "ft-turnstate")));
+        assert!(!seen[1].headers.contains("x-codex-turn-state"));
         assert!(seen[1].headers.contains("context-1m"));
     }
 

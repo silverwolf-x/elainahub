@@ -157,7 +157,8 @@ impl Budget {
         const SQL: &str = "SELECT client, day, n, cost_nano, unpriced FROM ft_key_budget WHERE day / 100 = ?1 / 100";
         let mut clients: HashMap<String, Client> = HashMap::new();
         self.host.select(SQL, &[today.into()], |row| {
-            if let [Value::Text(client), Value::Int(day), Value::Int(count), Value::Int(nano), Value::Int(unpriced)] = row
+            if let [Value::Text(client), Value::Int(day), Value::Int(count), Value::Int(nano), Value::Int(unpriced)] =
+                row
             {
                 let used = Used { count: *count, nano: *nano, unpriced: *unpriced };
                 let client = clients.entry(client.text().unwrap_or_default().to_owned()).or_default();
