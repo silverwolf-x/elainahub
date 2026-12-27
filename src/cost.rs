@@ -25,7 +25,8 @@ const BILLED: &str = "(a.usage_state <> 2 OR a.status BETWEEN 200 AND 299)";
 /// 请求 `r` 有几次尝试没算成。
 const OWED: &str = "(SELECT count(*) FROM unbilled u WHERE u.request_id = r.id)";
 /// 小时汇总，加上没算成的。
-const HOURS: &str = "(SELECT hour, channel_id, account_id, model, client, cost_nano, n, n_unpriced + n_unknown AS missing
+const HOURS: &str =
+    "(SELECT hour, channel_id, account_id, model, client, cost_nano, n, n_unpriced + n_unknown AS missing
     FROM ft_cost_hourly
     UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, client, 0, n, n FROM unbilled)";
 
