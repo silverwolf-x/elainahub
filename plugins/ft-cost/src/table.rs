@@ -62,10 +62,8 @@ pub struct Row {
 pub struct Model {
     /// 官方名，原样。
     pub name: String,
-    #[expect(dead_code, reason = "归类模型名时用")]
     pub vendor: String,
     /// 同一个模型的其他官方写法：带日期的、别名。价格完全一样。
-    #[expect(dead_code, reason = "归类模型名时用")]
     pub same: Vec<String>,
     pub rows: Vec<Row>,
 }

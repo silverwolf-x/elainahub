@@ -1,13 +1,16 @@
 //! `GET /api/state`：界面一次拿全的数据。里面没有任何密钥。
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{Value, json};
 
 use super::{hidden, upstreams};
 use crate::accounts::key_tail;
 use crate::config::{Channel, Role};
 use crate::discover;
+use crate::route::bare;
 use crate::types::{ChannelView, Quota, Secret};
 use crate::upstream::mask_proxy;
-use crate::{App, sqlite};
+use crate::{App, Snapshot, sqlite};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
     let accounts = app.pool.views(channel.id);
@@ -62,6 +65,39 @@ fn clients(app: &App) -> Vec<Value> {
     config.clients.iter().map(view).collect()
 }
 
+/// 归好类的和没归类的模型名。默认规则只列渠道里有的，不然几百条全是空的。
+fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
+    let index = &snapshot.routes.index;
+    let mut members: Vec<Vec<Value>> = vec![Vec::new(); index.rules.len()];
+    let mut loose: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for channel in &snapshot.config.channels {
+        for model in channel.discovery.models.iter().map(|model| bare(model)) {
+            match index.find(model) {
+                Some(at) => members[at].push(json!({ "channel_id": channel.id, "model": model })),
+                None => {
+                    loose.entry(model).or_default().insert(channel.id);
+                }
+            }
+        }
+    }
+    let rules = index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || !members.is_empty());
+    let names = rules.map(|(rule, members)| {
+        json!({
+            "official": &*rule.official,
+            "vendor": rule.vendor,
+            "pattern": rule.pattern,
+            "builtin": rule.builtin,
+            "changed": rule.changed,
+            "enabled": rule.enabled,
+            "members": members,
+        })
+    });
+    let unnamed = loose.into_iter().map(
+        |(model, channel_ids)| json!({ "model": model, "channel_ids": channel_ids, "enabled": !index.is_off(model) }),
+    );
+    (names.collect(), unnamed.collect())
+}
+
 /// 概览的数字，实时接口也推这一份。
 pub(super) fn totals(app: &App) -> Value {
     let counters = app.store.counters();
@@ -75,7 +111,9 @@ pub(super) fn totals(app: &App) -> Value {
 }
 
 pub(super) fn state(app: &App) -> Value {
-    let config = app.config();
+    let snapshot = app.snapshot();
+    let config = &snapshot.config;
+    let (names, unnamed) = names(&snapshot);
     let preset = |p: &discover::Preset| {
         json!({
             "id": p.id,
@@ -104,6 +142,8 @@ pub(super) fn state(app: &App) -> Value {
         "channels": channels,
         "clients": clients(app),
         "models": config.models,
+        "names": names,
+        "unnamed": unnamed,
         "plugins": app.snapshot().plugins.listed(),
         "plugins_paused": app.snapshot().plugins.paused(),
         "banners": app.notices.list(),

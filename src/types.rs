@@ -310,6 +310,8 @@ pub struct AccountView {
     /// 要让用户知道的问题，比如令牌没能保存。空串表示没有。
     pub notice: String,
     pub windows: Vec<QuotaWindow>,
+    /// 用密钥的账号查到的余额。还没查过是空。
+    pub balance: Option<crate::balance::Balance>,
     pub inflight: u32,
     pub token_expires_at_ms: Option<i64>,
     pub last_error: String,
@@ -394,6 +396,8 @@ pub struct Try {
     pub protocol: Protocol,
     pub transport: Transport,
     pub model_sent: String,
+    /// `model_sent` 归到的官方名，计价用它。
+    pub official: Option<Arc<str>>,
     /// 0 表示没有收到响应头。
     pub status: u16,
     pub duration_ms: u32,
@@ -677,6 +681,8 @@ pub struct TryView {
     pub channel: String,
     pub account: String,
     pub model_sent: String,
+    /// 归到的官方名。没有归类和旧记录是 `None`。
+    pub official: Option<String>,
     pub status: u16,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
