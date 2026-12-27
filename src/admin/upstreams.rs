@@ -119,12 +119,14 @@ fn check_keys(login: &str, fields: &Map<String, Value>) -> Result<(), Failure> {
 pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     let Some(login) = fields.remove("login") else { return add(app, fields) };
     let login = login.as_str().unwrap_or_default().to_owned();
-    let id = fields.get("preset").and_then(Value::as_str).unwrap_or_default().to_owned();
+    // 接口里叫 preset，配置文件里这个键叫 channel。
+    let id = fields.remove("preset").as_ref().and_then(Value::as_str).unwrap_or_default().to_owned();
     let preset = discover::preset(&id).ok_or_else(|| Failure::bad("login 要和 preset 一起写"))?;
     if !logins(&id).contains(&login.as_str()) {
         return Err(Failure::bad(format!("{} 不支持这种登录方式", preset.name)));
     }
     check_keys(&login, &fields)?;
+    fields.insert("channel".into(), id.as_str().into());
     fields.entry("name").or_insert_with(|| preset.name.as_str().into());
     fields.entry("base_url").or_insert_with(|| preset.base_url.as_str().into());
     let mut made = add(app, fields)?;
