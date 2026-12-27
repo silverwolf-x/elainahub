@@ -127,8 +127,7 @@ impl Manual {
                 .collect();
             let prices = prices.filter(|p| (2..=5).contains(&p.len())).ok_or_else(bad)?;
             let rest = |at: usize| prices.get(at).copied();
-            let rates =
-                Rates { input: prices[0], output: prices[1], read: rest(2), write: rest(3), write_1h: rest(4) };
+            let rates = Rates { input: prices[0], output: prices[1], read: rest(2), write: rest(3), write_1h: rest(4) };
             let name = name.trim();
             let channel = name.split_once('/').and_then(|(id, model)| Some((id.parse::<u32>().ok()?, model)));
             all.insert(channel.map_or_else(|| key(name), |(id, model)| format!("{id}/{}", key(model))), rates);

@@ -21,7 +21,7 @@ min = 1024
 max = 1000000
 label = { zh = "前一次的输入至少多少 token 才算可缓存", en = "Fewest input tokens in the first request for it to be cacheable" }
 
-# 每对连续请求一行，记在后一次上。
+# 每对连续请求一行，记在后一次上。hit 是 NULL 表示上游没报缓存用量。
 [[table]]
 columns = [
     "time_ms int", "request_id int", "channel_id int", "account_id int", "model text", "hit int", "gap_ms int",
@@ -34,16 +34,16 @@ keep_days = 90
 slot = "channel"
 label = { zh = "缓存", en = "Cache" }
 sql = """
-SELECT model, count(*) AS n, sum(hit) AS hits, avg(hit) AS rate,
-  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(*) < 5 THEN 'few' ELSE 'cold' END AS verdict,
+SELECT model, count(*) AS n, ifnull(sum(hit), 0) AS hits, avg(hit) AS rate,
+  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(hit) = 0 THEN 'unreported' WHEN count(hit) < 5 THEN 'few' ELSE 'cold' END AS verdict,
   sum(CASE hit WHEN 0 THEN input ELSE 0 END) AS input
 FROM ft_cache_check WHERE time_ms >= ?2 AND channel_id = ?1 GROUP BY model ORDER BY n DESC, model"""
 columns = [
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
     { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
-    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" } },
-    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计；上游若不报缓存字段则无法判断", en = "No cache hits seen, input may be billed in full; cannot tell if the upstream does not report cache usage" } } },
+    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" }, empty = { zh = "未知", en = "Unknown" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
     { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
 ]
 
@@ -51,16 +51,16 @@ columns = [
 slot = "account"
 label = { zh = "缓存", en = "Cache" }
 sql = """
-SELECT model, count(*) AS n, sum(hit) AS hits, avg(hit) AS rate,
-  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(*) < 5 THEN 'few' ELSE 'cold' END AS verdict,
+SELECT model, count(*) AS n, ifnull(sum(hit), 0) AS hits, avg(hit) AS rate,
+  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(hit) = 0 THEN 'unreported' WHEN count(hit) < 5 THEN 'few' ELSE 'cold' END AS verdict,
   sum(CASE hit WHEN 0 THEN input ELSE 0 END) AS input
 FROM ft_cache_check WHERE time_ms >= ?2 AND account_id = ?1 GROUP BY model ORDER BY n DESC, model"""
 columns = [
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
     { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
-    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" } },
-    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计；上游若不报缓存字段则无法判断", en = "No cache hits seen, input may be billed in full; cannot tell if the upstream does not report cache usage" } } },
+    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" }, empty = { zh = "未知", en = "Unknown" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
     { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
 ]
 
@@ -68,8 +68,8 @@ columns = [
 slot = "compare"
 label = { zh = "缓存", en = "Cache" }
 sql = """
-SELECT channel_id, account_id, model, count(*) AS n, sum(hit) AS hits, avg(hit) AS rate,
-  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(*) < 5 THEN 'few' ELSE 'cold' END AS verdict,
+SELECT channel_id, account_id, model, count(*) AS n, ifnull(sum(hit), 0) AS hits, avg(hit) AS rate,
+  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(hit) = 0 THEN 'unreported' WHEN count(hit) < 5 THEN 'few' ELSE 'cold' END AS verdict,
   sum(CASE hit WHEN 0 THEN input ELSE 0 END) AS input
 FROM ft_cache_check WHERE time_ms >= ?2 GROUP BY channel_id, account_id, model"""
 columns = [
@@ -78,8 +78,8 @@ columns = [
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
     { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
-    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" } },
-    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计；上游若不报缓存字段则无法判断", en = "No cache hits seen, input may be billed in full; cannot tell if the upstream does not report cache usage" } } },
+    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" }, empty = { zh = "未知", en = "Unknown" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
     { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
 ]
 
@@ -87,8 +87,8 @@ columns = [
 slot = "page"
 label = { zh = "各渠道", en = "By channel" }
 sql = """
-SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel, model, count(*) AS n, sum(hit) AS hits, avg(hit) AS rate,
-  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(*) < 5 THEN 'few' ELSE 'cold' END AS verdict,
+SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel, model, count(*) AS n, ifnull(sum(hit), 0) AS hits, avg(hit) AS rate,
+  CASE WHEN sum(hit) > 0 THEN 'hit' WHEN count(hit) = 0 THEN 'unreported' WHEN count(hit) < 5 THEN 'few' ELSE 'cold' END AS verdict,
   sum(CASE hit WHEN 0 THEN input ELSE 0 END) AS input
 FROM ft_cache_check WHERE time_ms >= ?2 GROUP BY channel_id, model ORDER BY n DESC, model"""
 columns = [
@@ -96,7 +96,7 @@ columns = [
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "n", kind = "number", label = { zh = "可缓存的连续请求", en = "Cacheable follow-ups" } },
     { key = "hits", kind = "number", label = { zh = "命中", en = "Hits" } },
-    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" } },
-    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计；上游若不报缓存字段则无法判断", en = "No cache hits seen, input may be billed in full; cannot tell if the upstream does not report cache usage" } } },
+    { key = "rate", kind = "percent", label = { zh = "命中率", en = "Hit rate" }, empty = { zh = "未知", en = "Unknown" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { hit = { zh = "有命中", en = "Cache hits seen" }, few = { zh = "数据不足", en = "Not enough data" }, cold = { zh = "缓存未见生效，输入可能按全价计", en = "No cache hits seen; input may be billed in full" }, unreported = { zh = "无法判断（上游不报缓存）", en = "Cannot tell (the upstream does not report cache usage)" } } },
     { key = "input", kind = "number", label = { zh = "没命中的输入 token", en = "Input tokens in misses" } },
 ]

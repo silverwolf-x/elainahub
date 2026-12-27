@@ -125,7 +125,8 @@ impl Bodies {
             let latest = "SELECT request_id FROM ft_bodies_ref ORDER BY time_ms DESC, request_id DESC LIMIT 1";
             self.host.select(latest, &[], |row| request = row.first().and_then(Value::int).unwrap_or(0))?;
         }
-        let sql = "SELECT r.kind, b.raw_len, b.state, b.data FROM ft_bodies_ref r LEFT JOIN ft_bodies b ON b.hash = r.hash
+        let sql =
+            "SELECT r.kind, b.raw_len, b.state, b.data FROM ft_bodies_ref r LEFT JOIN ft_bodies b ON b.hash = r.hash
             WHERE r.time_ms = (?1 >> 10) AND r.request_id = ?1 ORDER BY r.kind";
         let mut all = Vec::new();
         self.host.select(sql, &[request.into()], |row| {

@@ -88,6 +88,8 @@ WHERE pos > ?1 AND pos <= ?2 AND status BETWEEN 200 AND 299 AND ifnull(kind, '')
   AND NOT EXISTS (SELECT 1 FROM ft_model_check c WHERE c.time_ms = f.time_ms AND c.request_id = f.request_id
     AND c.seq = f.seq AND c.version = ?3)";
 
+type Rank = fn(&str) -> Option<usize>;
+
 /// 认识的强度从低到高。不认识的词不比。
 fn effort_rank(name: &str) -> Option<usize> {
     let all = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -102,7 +104,7 @@ fn tier_rank(name: &str) -> Option<usize> {
 }
 
 /// 请求写明了、上游也报了，而且报的更低。
-fn lowered<'a>([sent, back]: [Option<&'a str>; 2], rank: fn(&str) -> Option<usize>) -> Option<(&'a str, &'a str)> {
+fn lowered([sent, back]: [Option<&str>; 2], rank: Rank) -> Option<(&str, &str)> {
     let (sent, back) = (sent?, back?);
     (rank(back)? < rank(sent)?).then_some((sent, back))
 }
@@ -180,7 +182,7 @@ impl Check {
             flags |= MODEL;
             finding(json!({"verdict": "mismatch", "field": field, "sent": fact.model, "reported": model}), field);
         }
-        let ranked: [(u8, &str, _, fn(&str) -> Option<usize>); 2] =
+        let ranked: [(u8, &str, _, Rank); 2] =
             [(EFFORT, "effort", fact.effort, effort_rank), (TIER, "tier", fact.tier, tier_rank)];
         for (flag, field, pair, rank) in ranked {
             if let Some((sent, back)) = lowered(pair, rank) {

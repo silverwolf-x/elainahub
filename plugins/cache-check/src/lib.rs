@@ -10,6 +10,8 @@ use serde_json::Value as Json;
 
 /// 记住多少个会话，两代各一半。
 const SESSIONS: usize = 1024;
+/// `Tokens::reported` 的位。
+const CACHE_READ: u8 = 1;
 
 struct Settings {
     gap_ms: i64,
@@ -99,17 +101,22 @@ impl Plugin for CacheCheck {
         let Some(before) = before.filter(|b| b.input >= settings.min_input) else { return Ok(()) };
         let gap_ms = view.time_ms - before.end_ms;
         if (0..=settings.gap_ms).contains(&gap_ms) {
-            out.row("", &[
-                (view.request.id >> 10).into(),
-                view.request.id.into(),
-                last.channel.into(),
-                last.account.into(),
-                model.into(),
-                (tokens.cache_read > 0).into(),
-                gap_ms.into(),
-                input.into(),
-                tokens.cache_read.into(),
-            ]);
+            // 上游没报这个字段就是不知道，不能当成没命中。
+            let hit = (tokens.reported & CACHE_READ != 0).then_some(tokens.cache_read > 0);
+            out.row(
+                "",
+                &[
+                    (view.request.id >> 10).into(),
+                    view.request.id.into(),
+                    last.channel.into(),
+                    last.account.into(),
+                    model.into(),
+                    hit.into(),
+                    gap_ms.into(),
+                    input.into(),
+                    tokens.cache_read.into(),
+                ],
+            );
         }
         Ok(())
     }

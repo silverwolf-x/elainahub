@@ -82,18 +82,37 @@ function weekMinutes(off) {
   return spans.sort((a, b) => a[0] - b[0]);
 }
 
+/** 和插件里 `names::key`、`undated` 的规则一致：两个名字查到同一条价格，就算同一个模型。 */
+function plain(name) {
+  let key = name.replace(/[.@]/g, "-");
+  for (let at = key.lastIndexOf("-"); at > 0; at = key.lastIndexOf("-", at - 1)) {
+    const tail = key.slice(at).replaceAll("-", "");
+    if (/\D/.test(tail)) break;
+    if (tail.length >= 3) {
+      key = key.slice(0, at);
+      at = key.length;
+    }
+  }
+  return key;
+}
+
 function fromLitellm() {
   const all = new Map();
+  const owners = new Map();
   for (const [provider, vendor] of VENDORS) {
     for (const [key, raw] of Object.entries(litellm)) {
       const name = bare(key);
       if (raw.litellm_provider !== provider || !["chat", "responses"].includes(raw.mode) || NOT_TEXT.test(name)) continue;
+      // 别家托管的同一个模型不收。
+      const owner = owners.get(plain(name)) ?? vendor;
+      if (owner !== vendor) continue;
       const [base, ...more] = rowsOf(raw).sort((a, b) => (a.over ?? 0) - (b.over ?? 0) || Number(!!a.tier) - Number(!!b.tier));
       if (!base || base.over || base.tier) continue;
       if (raw.off_peak_pricing) more.push(...rowsOf(raw.off_peak_pricing, { week: weekMinutes(raw.off_peak_pricing) }));
       for (const next of raw.scheduled_pricing ?? []) more.push(...rowsOf(next, { from: next.effective_at }));
       const old = all.get(name);
       if (old && (old.vendor !== vendor || key.includes("/"))) continue;
+      owners.set(plain(name), vendor);
       all.set(name, { vendor, ...base, ...(more.length && { more }) });
     }
   }
@@ -130,6 +149,7 @@ const checked = [...found].filter(([name, e]) => second(e.vendor, name)).length;
 if (checked < 100) throw new Error(`models.dev 只对得上 ${checked} 个模型，来源可能坏了，不更新`);
 
 const models = { ...table.models };
+const keyed = new Map(Object.keys(models).map((name) => [name.replace(/[.@]/g, "-"), name]));
 const added = [], changed = [], held = [];
 for (const [name, entry] of found) {
   const before = table.models[name];
@@ -142,13 +162,16 @@ for (const [name, entry] of found) {
   if (entry.in === 0 && entry.out === 0 && !(other?.in === 0 && other?.out === 0)) reasons.push("价格是 0，另一来源没有证实");
   const differ = other && disagreement(entry, other);
   if (differ) reasons.push(`两个来源相差超过 1%（${differ}）`);
+  const twin = keyed.get(name.replace(/[.@]/g, "-"));
+  if (twin && twin !== name && JSON.stringify(models[twin]) !== JSON.stringify(entry)) reasons.push(`和 ${twin} 只差标点，价格却不同`);
   const jumped = before && jump(before, entry);
   if (jumped) reasons.push(`单次变化超过 50%（${jumped}）`);
-  if (reasons.length && !accept.has(name)) {
+  if (reasons.length && (!accept.has(name) || reasons.some((r) => r.startsWith("和 ")))) {
     held.push(`${name}：${reasons.join("；")}。${before ? "保留原价" : "暂不收录"}`);
     continue;
   }
   models[name] = entry;
+  keyed.set(name.replace(/[.@]/g, "-"), name);
   (before ? changed : added).push(before ? `${name}：in ${before.in} → ${entry.in}，out ${before.out} → ${entry.out}` : name);
 }
 const gone = known.filter((name) => !found.has(name));

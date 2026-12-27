@@ -1,8 +1,9 @@
 //! 每次尝试写一行事实。解析在主程序里做过了，这里只管写表。不下结论。
 use elaina_plugin::{Host, Out, Plugin, RecordView, TryView, Value, class, hook, operation, plugin};
 
-/// `Tokens::state` 的值：上游没有报用量。
-const MISSING: u8 = 2;
+/// `Tokens::reported` 的位。
+const CACHE_READ: u8 = 1;
+const REASONING: u8 = 1 << 1;
 
 struct Facts;
 
@@ -26,7 +27,7 @@ fn print(v: u64) -> Option<Value<'static>> {
 }
 
 fn write(view: &RecordView<'_>, t: &TryView<'_>, out: &Out) {
-    let counted = |v: u64| (t.tokens.state != MISSING).then_some(v);
+    let counted = |bit: u8, v: u64| (t.tokens.reported & bit != 0).then_some(v);
     let row = [
         Value::Null,
         // 编号的高位就是开始时间。按请求查时先用它走索引。
@@ -49,8 +50,8 @@ fn write(view: &RecordView<'_>, t: &TryView<'_>, out: &Out) {
         t.tier_reported.into(),
         t.top_p_sent.into(),
         t.top_p_reported.into(),
-        counted(t.tokens.reasoning).into(),
-        counted(t.tokens.cache_read).into(),
+        counted(REASONING, t.tokens.reasoning).into(),
+        counted(CACHE_READ, t.tokens.cache_read).into(),
         t.finish.into(),
         t.fallback.into(),
         t.safety.into(),

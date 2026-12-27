@@ -80,7 +80,8 @@ fn main() {
     }
     let rows: String = all.iter().map(|(key, rows)| format!("    ({key:?}, {rows}),\n")).collect();
     let updated = table["updated"].as_str().expect("价表没有 updated");
-    let code = format!("pub static UPDATED: &str = {updated:?};\npub static PRICES: &[(&str, &[Row])] = &[\n{rows}];\n");
+    let code =
+        format!("pub static UPDATED: &str = {updated:?};\npub static PRICES: &[(&str, &[Row])] = &[\n{rows}];\n");
     let out = Path::new(&env::var("OUT_DIR").expect("cargo sets it")).join("prices.rs");
     fs::write(&out, code).unwrap_or_else(|e| panic!("写不了 {}：{e}", out.display()));
 }
