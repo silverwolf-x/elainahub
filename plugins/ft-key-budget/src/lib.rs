@@ -1,6 +1,6 @@
 //! 每把客户端密钥的次数和金额上限。规则见 docs/plans/14-client-keys.md 的「预算」。
 //!
-//! `request` 是 O(1)：查两次哈希表，锁里只比几个整数。`record` 是 O(这个客户端在途的请求数)，另有一次按主键的查询。
+//! `request` 是 O(1)：查两次哈希表，锁里只比几个整数。`record` 是 O(这个客户端在途的请求数)，另有两次按主键的查询。
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,12 +74,6 @@ struct Client {
 }
 
 impl Client {
-    fn add(&mut self, today: i64, more: Used) {
-        self.days.entry(today).or_default().add(more);
-        self.day.add(more);
-        self.month.add(more);
-    }
-
     /// O(这个月有记录的天数)。
     fn turn(&mut self, today: i64) {
         let first = today / 100 * 100;
@@ -212,6 +206,18 @@ impl Budget {
         Ok(())
     }
 
+    /// 表里这个客户端某一天的累计。和要写的行在同一个事务里读：上一批没写成时读到的是回滚后的数，重写不会多算。
+    fn counted(&self, name: &str, day: i64) -> Result<Used, String> {
+        const SQL: &str = "SELECT n, cost_nano, unpriced FROM ft_key_budget WHERE client = ?1 AND day = ?2";
+        let mut used = Used::default();
+        self.host.select(SQL, &[name.into(), day.into()], |row| {
+            if let [Value::Int(count), Value::Int(nano), Value::Int(unpriced)] = row {
+                used = Used { count: *count, nano: *nano, unpriced: *unpriced };
+            }
+        })?;
+        Ok(used)
+    }
+
     /// 这个请求花了多少。没有价格时没有值。编号的高位就是时间，带上它才用得到主键。
     fn cost(&self, id: u64, out: &Out) -> Option<i64> {
         const SQL: &str = "SELECT sum(cost_nano) FROM ft_cost WHERE time_ms = (?1 >> 10) AND request_id = ?1";
@@ -292,10 +298,11 @@ impl Plugin for Budget {
             Used::default()
         };
 
-        let mut books = self.books();
-        // 拿到锁再看时间，不然过零点时可能退回前一天。
         let now = now();
-        books.roll(now.day);
+        // 查询时不拿锁，不挡转发。
+        let old = self.counted(name, now.day);
+        let mut books = self.books();
+        let today = books.day;
         let client = books.clients.entry(name.to_owned()).or_default();
         if lost > 0 {
             // 不知道是哪几个，去掉最早的。
@@ -306,8 +313,14 @@ impl Plugin for Budget {
         if more.count == 0 {
             return Ok(());
         }
-        client.add(now.day, more);
-        let used = client.day;
+        let mut used = old.unwrap_or_else(|why| {
+            out.error(&format!("读不出今天的累计，先按内存里的算：{why}"));
+            client.days.get(&now.day).copied().unwrap_or_default()
+        });
+        used.add(more);
+        client.days.insert(now.day, used);
+        // 日子由 `request` 去换，这里只按它现在算到的那天重算。
+        client.turn(today);
         drop(books);
         out.row(
             "",

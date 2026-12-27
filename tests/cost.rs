@@ -11,7 +11,7 @@ use elainahub::parse::{Parsed, parse};
 use elainahub::plugins::Plugins;
 use elainahub::redact::HeaderRules;
 use elainahub::secrets::Secrets;
-use elainahub::sqlite::Db;
+use elainahub::sqlite::{Db, DbError};
 use elainahub::types::{Protocol, ReqFacts, RequestRecord, RequestState, Transport, Try, Usage, UsageState};
 use hyper::HeaderMap;
 use serde_json::json;
@@ -133,6 +133,18 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(db.int("SELECT count(*) FROM ft_cost WHERE cost_nano IS NULL", &[]).expect("null"), 1);
     assert_eq!((hourly("n_unpriced"), hourly("cost_nano")), (1, total));
 
+    // 一批没提交成会整批回滚，再写一次。明细和汇总都只能算一次：又是 2670。
+    let again = parse(record(10, "by-hand", 1000, samples[0].1, &plugins), &secrets, &rules);
+    let failed = db.transaction(|tx| {
+        assert!(plugins.record(&again, tx).is_empty());
+        Err::<(), _>(DbError::new(13, "磁盘满"))
+    });
+    assert!(failed.is_err());
+    assert_eq!((hourly("n"), hourly("cost_nano")), (5, total));
+    save(&again);
+    let total = total + 2_670_000;
+    assert_eq!((hourly("n"), hourly("cost_nano")), (6, total));
+
     // 队列满时只剩合起来的用量，钱照样要加上：1000×3 + 100×15 = 4500。
     let mut lost = parse(record(HOUR as u64, "by-hand", 1000, &[], &plugins), &secrets, &rules);
     lost.detail_lost = 7;
@@ -140,7 +152,10 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     lost.usage = Usage { input: 1000, output: 100, ..Usage::default() };
     lost.usage_state = UsageState::Partial;
     save(&lost);
-    assert_eq!((hourly("n_estimated"), hourly("n"), hourly("cost_nano")), (7, 12, total + 4_500_000));
+    assert_eq!((hourly("n_estimated"), hourly("n"), hourly("cost_nano")), (7, 13, total + 4_500_000));
+    // 同一小时同一格只有一行，换了小时另起一行。
+    let cells = "SELECT n FROM ft_cost_hourly WHERE model = 'by-hand' ORDER BY hour";
+    assert_eq!(db.rows(cells, &[], |r| r.int(0)).expect("cells"), [5, 7]);
 
     drop(db);
     std::fs::remove_dir_all(&dir).expect("clean");

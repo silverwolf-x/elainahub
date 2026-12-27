@@ -249,7 +249,10 @@ impl Core {
     pub fn save(&self, manifest: &manifest::Manifest, tx: &Tx<'_>, ops: Vec<Op>) -> Result<(), String> {
         // 只有一条语句时它自己就是原子的。
         let grouped = ops.len() > 1;
-        let sql = |text: &str| if grouped { tx.exec(text).map_err(|e| e.to_string()) } else { Ok(()) };
+        let sql = |text: &str| {
+            let run = || tx.cached(text)?.run(&[]);
+            if grouped { run().map_err(|e| e.to_string()) } else { Ok(()) }
+        };
         sql("SAVEPOINT plugin")?;
         let wrote = ops.into_iter().try_for_each(|op| match op {
             Op::Row(name, row) => {
