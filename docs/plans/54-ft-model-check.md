@@ -1,5 +1,7 @@
 # 54 ft-model-check：模型不一致，含强度和档位
 
+**形态**（卡 01、02）：内置插件，`record`。`/api/facts`、`/api/findings` 和检测密钥在核心。
+
 ## 用户看到什么
 请求行标记与结论页：「上游回报的模型是 X，网关发的是 Y」。每渠道、账号显示覆盖率「带模型报告 n/N」。
 
@@ -41,7 +43,7 @@ Claude 回退记 `declared_fallback`。同一会话 `model_sent` 变了单列「
 `/findings` 收到超限或缺字段：400 带原因。检测密钥访问其他接口：403。消费者 panic：停用、界面显示，游标不前移，修好后补算。
 
 ## 文件
-`src/features/model_check.rs`、`src/admin.rs`、`src/ui.html`、`examples/detector.py`。
+`plugins/ft-model-check/`、`src/admin.rs`、`src/ui.html`、`examples/detector.py`。
 
 ## 验收（mock）
 六样本：一致、头不一致、正文末不一致、Claude 流中途回退、标题请求用小模型、完全无报告→「数据不足」。

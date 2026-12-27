@@ -1,5 +1,7 @@
 # 52 ft-facts：每次尝试的事实
 
+**形态**（卡 01、02）：内置插件，`record`。请求扫描、事件口、解析（`Parsed`）在核心，因为多个插件共用；本插件只管写表。
+
 ## 用户看到什么
 请求详情里每次尝试一栏：客户端要的、实际发出的、响应头报告的、正文首个和末个报告的模型；强度与档位（发出/报告）；推理 token；首事件与总时长；结束原因；回退；安全缓冲；指纹串。缺的显示「未报告」。
 
@@ -35,7 +37,7 @@
 事件超 256 KiB：丢该事件并记 `partial`。JSON 解析失败：字段留空并累加解析错误计数。上游忽略 `accept-encoding: identity` 返回压缩体：记「无法读取」。客户端中断：按已收事件落库。
 
 ## 文件
-`src/scan.rs`、`src/proxy.rs`、新 `src/tap.rs`、`src/features/facts.rs`、存储、`src/types.rs`。
+`src/scan.rs`、`src/proxy.rs`、新 `src/tap.rs`、`plugins/ft-facts/`、存储、`src/types.rs`。
 
 ## 验收（mock）
 mock 发 200 KiB 指令回显的流，模型只在事件里：首末模型、强度、推理 token 齐全；换家的请求有两行；任意切块边界结果相同；直通字节与上游一致。

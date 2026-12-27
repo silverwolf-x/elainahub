@@ -1,4 +1,6 @@
 //! 模块之间共享的类型。序列化形状就是管理 API 的契约。
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -161,4 +163,394 @@ pub struct Counters {
     pub write_errors: u64,
     pub truncated_bytes: u64,
     pub disk_bytes: u64,
+}
+
+// ───────────────────────── v0.2 契约 ─────────────────────────
+// 上面的旧类型在骨架步骤（docs/design-v0.2.md 第 7 节 S0）里逐个被下面的取代：
+// `Record` → `RequestRecord`，`ChannelView` 的单密钥字段 → `AccountView`，`Quota` → `QuotaWindow`。
+
+/// 平滑加权轮询之外的选择都只在同一渠道的账号之间起作用。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    /// 按 `priority` 从小到大，用不了才换下一个。
+    Priority,
+    /// 平滑加权轮询。权重相同就是普通轮询。
+    #[default]
+    Weighted,
+    /// 剩余额度最多的先用。没有额度数据的按 50% 算。
+    LeastUsed,
+    /// 正在进行的请求最少的先用。
+    LeastInflight,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind {
+    ApiKey,
+    /// ChatGPT 登录。只接受 Codex 客户端的 Responses 请求。
+    Codex,
+    /// claude.ai 登录。只接受 Claude Code 客户端的 Messages 请求。
+    Claude,
+    /// 客户端自带的登录，网关不保存。
+    ClientLogin,
+}
+
+/// 配置文件里的一个账号。密钥只有引用。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountConfig {
+    pub id: u32,
+    pub label: String,
+    pub kind: AccountKind,
+    /// `secret:名字` 或 `env:变量`。`ClientLogin` 为空。
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// 小的先用。
+    #[serde(default)]
+    pub priority: u16,
+    #[serde(default = "one")]
+    pub weight: u16,
+    /// 同时进行的请求上限。0 表示不限。
+    #[serde(default)]
+    pub concurrency: u32,
+    /// 每分钟请求上限。0 表示不限。
+    #[serde(default)]
+    pub rpm: u32,
+    /// 覆盖渠道的代理。空串表示沿用渠道的。
+    #[serde(default)]
+    pub proxy: String,
+    /// 只给这个账号加的头。
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn one() -> u16 {
+    1
+}
+
+/// 解开后的凭据。只在账号模块和注入凭据的那一步出现。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Secret {
+    ApiKey(String),
+    OAuth(OAuthTokens),
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OAuthTokens {
+    pub access: String,
+    pub refresh: String,
+    pub expires_at_ms: i64,
+    /// ChatGPT 的 account_id，或 Anthropic 的 account uuid。导入去重靠它。
+    pub subject: String,
+    pub email: String,
+    pub plan: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AccountStatus {
+    Ready,
+    Disabled,
+    /// 达到并发或每分钟上限。
+    Full,
+    Refreshing,
+    Cooling { until_ms: i64, rule: u8, reason: String },
+    /// 刷新令牌失效，要重新登录。
+    NeedsLogin { reason: String },
+    /// 上游明确说账号被限制或停用。
+    Restricted { reason: String },
+}
+
+/// 上游自报的一个额度窗口。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    /// `5h`、`7d`，或上游给的名字。
+    pub label: String,
+    pub used_permille: u16,
+    /// 0 表示不知道。
+    pub reset_at_ms: i64,
+    pub seen_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountView {
+    pub id: u32,
+    pub label: String,
+    pub kind: AccountKind,
+    /// API 密钥的末 4 位。登录账号为空。
+    pub key_tail: String,
+    pub email: String,
+    pub plan: String,
+    pub enabled: bool,
+    pub priority: u16,
+    pub weight: u16,
+    pub concurrency: u32,
+    pub rpm: u32,
+    /// 代理里的密码已遮住。
+    pub proxy: String,
+    pub status: AccountStatus,
+    pub windows: Vec<QuotaWindow>,
+    pub inflight: u32,
+    pub token_expires_at_ms: Option<i64>,
+    pub last_error: String,
+    pub last_used_ms: i64,
+    /// 今天（UTC）。
+    pub requests: u64,
+    pub errors: u64,
+}
+
+/// 冷却落在哪里。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    None,
+    /// 渠道加协议地址。
+    Endpoint,
+    /// 地址加上游模型。
+    Route,
+    Account,
+    /// 账号、上游模型和操作。
+    AccountModel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Next {
+    /// 原样交给客户端。
+    Stop,
+    Candidate,
+    Route,
+    Endpoint,
+    /// 同一候选换一条新连接，全程至多一次。
+    SameOnce,
+    /// 剥掉加密推理后同一候选重试，全程至多一次。
+    StripOnce,
+    /// 刷新登录后同一账号重试，全程至多一次。
+    RefreshOnce,
+    /// 可能已送达。允许换候选重放一次。
+    UnknownOnce,
+}
+
+/// 判定表的一行结果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Decision {
+    /// 61 对应 R61。
+    pub rule: u8,
+    pub scope: Scope,
+    pub next: Next,
+    /// 上游明确给出的恢复时间。`None` 时按表里的基数和上限退避。
+    pub until_ms: Option<i64>,
+}
+
+/// 请求正文一遍扫描得到的事实。
+#[derive(Clone, Debug, Default)]
+pub struct ReqFacts {
+    pub effort: Option<Box<str>>,
+    pub tier: Option<Box<str>>,
+    pub top_p: Option<f64>,
+    /// 0 表示不知道。
+    pub session: u64,
+    /// 正文前 4 KiB 的 HMAC 前 64 位。不足 4 KiB 为 0。
+    pub prefix: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Http,
+    Sse,
+}
+
+/// 热路径交给写线程的一次尝试。写线程解析后得到 `AttemptFacts`。
+#[derive(Clone, Debug)]
+pub struct Try {
+    pub seq: u8,
+    pub channel_id: u32,
+    pub account_id: u32,
+    pub protocol: Protocol,
+    pub transport: Transport,
+    pub model_sent: String,
+    /// 0 表示没有收到响应头。
+    pub status: u16,
+    pub duration_ms: u32,
+    pub ttft_ms: Option<u32>,
+    pub rule: u8,
+    /// 为什么选它：tier、prefer、avoid、replay、strip、refresh。
+    pub why: &'static str,
+    pub body_bytes: u64,
+    /// 不含凭据。
+    pub req_headers: hyper::HeaderMap,
+    pub res_headers: hyper::HeaderMap,
+    /// 元数据与结束事件的切片，至多 8 条、256 KiB。
+    pub events: Vec<bytes::Bytes>,
+    pub partial: bool,
+    pub turnstate_removed: bool,
+    pub losses: Vec<Box<str>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AttemptFacts {
+    pub transport: Transport,
+    pub kind: Option<String>,
+    pub model_sent: String,
+    pub model_hdr: Option<String>,
+    pub model_first: Option<String>,
+    pub model_last: Option<String>,
+    pub effort_sent: Option<String>,
+    pub effort_reported: Option<String>,
+    pub tier_sent: Option<String>,
+    pub tier_reported: Option<String>,
+    pub top_p_sent: Option<f64>,
+    pub top_p_reported: Option<f64>,
+    pub reasoning_tokens: Option<u32>,
+    pub cache_read: Option<u64>,
+    pub finish: Option<String>,
+    pub fallback: Option<String>,
+    pub safety: Option<String>,
+    pub system_fingerprint: Option<String>,
+    pub upstream_request_id: Option<String>,
+    pub ttft_ms: Option<u32>,
+    pub body_bytes: u64,
+    pub partial: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageState {
+    Complete,
+    Partial,
+    #[default]
+    Missing,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum Verdict {
+    Mismatch { field: String, sent: String, reported: String },
+    DeclaredFallback { from: String, to: String },
+    Drift { metric: String, before: f64, after: f64 },
+    Signal { kind: String, detail: String },
+    NoEvidence,
+    Insufficient,
+}
+
+/// `POST /api/findings` 的正文，也是插件写结论的形状。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Finding {
+    pub detector: String,
+    pub version: u32,
+    pub created_ms: i64,
+    pub channel_id: u32,
+    /// 0 表示整个渠道。
+    pub account_id: u32,
+    pub model: String,
+    #[serde(flatten)]
+    pub verdict: Verdict,
+    /// 请求编号和第几次尝试。
+    pub sample: Option<(u64, u8)>,
+    pub dedup_key: String,
+}
+
+/// 一次请求结束后交给写线程的记录。取代 `Record`。
+#[derive(Clone, Debug)]
+pub struct RequestRecord {
+    /// `max(上次 + 1, unix_ms << 10)`，小于 2^53。
+    pub id: u64,
+    pub time_ms: i64,
+    pub client: Arc<str>,
+    pub protocol: Protocol,
+    /// 编号见 `elaina_plugin::agent` 和 `class`。
+    pub agent: u8,
+    pub class: u8,
+    /// 客户端要的模型名。
+    pub model: String,
+    pub req: ReqFacts,
+    pub stream: bool,
+    /// 编号见 `elaina_plugin::outcome`。
+    pub outcome: u8,
+    /// 返回给客户端的状态码。0 表示客户端在收到响应前断开。
+    pub status: u16,
+    pub gw_us: u32,
+    pub duration_ms: u32,
+    /// 客户端请求头，不含凭据。
+    pub req_headers: hyper::HeaderMap,
+    /// 发给客户端的头。
+    pub res_headers: hyper::HeaderMap,
+    pub tries: Vec<Try>,
+    /// 选路时跳过了谁：账号、规则或功能给出的原因。
+    pub skipped: Vec<(u32, Box<str>)>,
+    /// 网关自己产生的错误文字，不含上游正文。
+    pub error: String,
+    /// 提交前失败时的请求正文，只在有插件需要时保留。
+    pub body: Vec<bytes::Bytes>,
+    /// 提交前失败时的上游错误正文，至多 64 KiB。
+    pub error_body: bytes::Bytes,
+}
+
+/// 请求详情里的一次尝试。
+#[derive(Clone, Debug, Serialize)]
+pub struct TryView {
+    pub seq: u8,
+    pub channel: String,
+    pub account: String,
+    pub model_sent: String,
+    pub status: u16,
+    pub duration_ms: u32,
+    pub ttft_ms: Option<u32>,
+    pub rule: u8,
+    pub why: String,
+    pub usage: Usage,
+    pub usage_state: UsageState,
+}
+
+/// 插件页的一行。
+#[derive(Clone, Debug, Serialize)]
+pub struct PluginView {
+    pub id: String,
+    pub version: String,
+    /// builtin、dll、missing。
+    pub form: String,
+    pub enabled: bool,
+    /// 停用、拒绝加载或安全启动的原因。空串表示正常。
+    pub stopped: String,
+    /// 清单原文转成 JSON，界面据此画设置、视图和按钮。
+    pub manifest: serde_json::Value,
+    pub settings: serde_json::Value,
+    /// 外部文件的 SHA-256。
+    pub sha256: String,
+    pub calls: u64,
+    pub errors: u64,
+    /// 抽样得到的平均每次调用纳秒数。
+    pub mean_ns: u64,
+    pub last_error: String,
+}
+
+/// 导入一批账号的结果。不含任何凭据。
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct ImportReport {
+    pub added: Vec<u32>,
+    /// 同一个账号已存在，令牌已更新。
+    pub updated: Vec<u32>,
+    /// 第几条、为什么没导入。
+    pub rejected: Vec<(u32, String)>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LoginStatus {
+    /// 等用户在浏览器里完成。
+    Waiting { url: String, expires_at_ms: i64, listening: bool },
+    Done { account: u32 },
+    Failed { reason: String },
 }
