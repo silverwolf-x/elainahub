@@ -11,6 +11,8 @@ use crate::types::{AccountStatus, RequestFilter, UsageBy};
 use crate::{App, now_ms};
 
 const TICK: Duration = Duration::from_millis(500);
+/// 每隔多少个 `TICK` 问一次防降智插件，合 10 秒。
+const GUARD_EVERY: u32 = 20;
 const RECENT: usize = 5;
 const ATTENTION: usize = 3;
 /// 额度用掉这么多就提醒，千分之几。
@@ -59,8 +61,20 @@ struct Live {
     attention: Vec<Attention>,
 }
 
-/// O(账号数)。
-fn live(app: &App) -> Live {
+/// 确认降智的账号编号，和 `GET /api/guard` 同一份数据。插件没开时为空。
+async fn degraded(app: &App) -> Result<Vec<u32>, String> {
+    let plugins = app.snapshot().plugins.clone();
+    if !plugins.listed().iter().any(|p| p.id == "codex-guard" && p.enabled && p.stopped.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let all = plugins.action("codex-guard", "list", "{}").await?;
+    let items = all["items"].as_array().ok_or("防降智插件没有给出账号列表")?;
+    let bad = items.iter().filter(|one| one["state"] == "degraded");
+    Ok(bad.filter_map(|one| one["account_id"].as_u64()?.try_into().ok()).collect())
+}
+
+/// O(账号数)。`degraded` 只有几个。
+fn live(app: &App, degraded: &[u32]) -> Live {
     let banners = app.notices.list();
     let problem = banners.into_iter().find(|b| b.level == "error").map(|b| b.message_zh).unwrap_or_default();
     let now = now_ms();
@@ -78,7 +92,8 @@ fn live(app: &App) -> Live {
                 (AccountStatus::Disabled, _) => continue,
                 (AccountStatus::NeedsLogin { .. }, _) => (0, "要重新登录".to_owned()),
                 (AccountStatus::Restricted { reason }, _) => (1, format!("被上游限制：{reason}")),
-                (_, Some(w)) => (2, format!("{} 额度已用 {}%", w.label, w.used_permille / 10)),
+                _ if degraded.contains(&account.id) => (2, "Codex 降智，先用别的账号".to_owned()),
+                (_, Some(w)) => (3, format!("{} 额度已用 {}%", w.label, w.used_permille / 10)),
                 _ => continue,
             };
             attention.push((rank, Attention { account: format!("{} · {}", channel.name, account.label), why }));
@@ -159,6 +174,7 @@ pub(crate) async fn feed(app: Arc<App>, out: watch::Sender<Option<Arc<Panel>>>) 
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut shown = None;
     let mut fresh = true;
+    let (mut ticks, mut dull, mut unread) = (0u32, Vec::new(), String::new());
     loop {
         tokio::select! {
             () = out.closed() => return,
@@ -167,7 +183,19 @@ pub(crate) async fn feed(app: Arc<App>, out: watch::Sender<Option<Arc<Panel>>>) 
                 Err(RecvError::Closed) => return,
             },
             _ = tick.tick() => {
-                let now = live(&app);
+                if ticks.is_multiple_of(GUARD_EVERY) {
+                    match degraded(&app).await {
+                        Ok(found) => (dull, unread) = (found, String::new()),
+                        // 留着上次的结果。同一个原因只记一次。
+                        Err(why) if why != unread => {
+                            log::warn!("托盘面板读不出降智状态：{why}");
+                            unread = why;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                ticks = ticks.wrapping_add(1);
+                let now = live(&app, &dull);
                 if !fresh && shown.as_ref() == Some(&now) {
                     continue;
                 }
