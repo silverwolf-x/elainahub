@@ -35,7 +35,8 @@ const COOLING: &str = "SELECT max(until_ms) FROM health_state WHERE until_ms > ?
   OR scope = 'address' AND json_extract(key, '$[0]') = ?3 AND json_extract(key, '$[2]') IN ('', ?4))";
 
 /// 最近一小时发了多少，没跑完的按整次算。
-const SPENT: &str = "SELECT ifnull(sum(CASE WHEN state IN ('running', 'interrupted') THEN ?2 ELSE sent END), 0), min(time_ms)
+const SPENT: &str =
+    "SELECT ifnull(sum(CASE WHEN state IN ('running', 'interrupted') THEN ?2 ELSE sent END), 0), min(time_ms)
 FROM ft_anchor WHERE time_ms > ?1";
 
 const ABANDONED: &str = "SELECT time_ms, channel_id, account_id, model, protocol, kind, version, state, sent, answered,
