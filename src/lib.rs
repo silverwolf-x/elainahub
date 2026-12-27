@@ -16,10 +16,10 @@ pub mod secrets;
 pub mod server;
 pub mod sqlite;
 pub mod store;
+mod tasks;
 pub mod types;
 pub mod upload;
 pub mod upstream;
-mod watch;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
@@ -378,9 +378,9 @@ impl Gateway {
         });
         let (stop, stopped) = watch::channel(false);
         let serving = runtime.spawn(server::serve(listener, app.clone(), stopped));
-        runtime.spawn(watch::watch_config(app.clone()));
-        runtime.spawn(watch::watch_health(app.clone()));
-        runtime.spawn(watch::find_endpoints(app.clone()));
+        runtime.spawn(tasks::watch_config(app.clone()));
+        runtime.spawn(tasks::watch_health(app.clone()));
+        runtime.spawn(tasks::find_endpoints(app.clone()));
         runtime.spawn(admin::live::pump(app.clone()));
         {
             let _guard = runtime.enter();

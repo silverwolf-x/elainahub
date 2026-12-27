@@ -85,7 +85,7 @@ pub(crate) async fn watch_health(app: Arc<App>) {
         for code in shown.keys().filter(|code| !now.contains_key(*code)) {
             app.notices.clear(code);
         }
-        for (code, (zh, en)) in now.iter().filter(|(code, text)| shown.get(*code) != Some(text)) {
+        for (code, (zh, en)) in now.iter().filter(|(code, text)| shown.get(*code) != Some(*text)) {
             app.notices.raise("error", code, zh.as_str(), en.as_str());
         }
         shown = now;
