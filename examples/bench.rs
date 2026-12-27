@@ -934,7 +934,11 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
     for (took, calls, id) in &each {
         println!("| {id} | {took:.1} | {calls:.1} |");
     }
-    println!("| 合计 | {:.1} | {:.1} |\n", each.iter().map(|e| e.0).sum::<f64>(), each.iter().map(|e| e.1).sum::<f64>());
+    println!(
+        "| 合计 | {:.1} | {:.1} |\n",
+        each.iter().map(|e| e.0).sum::<f64>(),
+        each.iter().map(|e| e.1).sum::<f64>()
+    );
     for plugin in plugins {
         if plugin["errors"] != 0 || plugin["enabled"] == true && plugin["stopped"] != "" {
             good = false;
