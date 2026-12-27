@@ -1,0 +1,15 @@
+[package]
+name = "ft-headers"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "四个方向的头：设置和视图"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }

@@ -3,23 +3,14 @@
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::rules::{self, Cool};
+
 const MAX_MARKS: usize = 64;
 /// 不分操作。
 pub(super) const ANY_OP: u8 = u8::MAX;
 
-/// 基数、上限（秒）、连续失败几次才冷却。见 docs/architecture.md 10.5。
-fn backoff(rule: u8) -> (i64, i64, u32) {
-    match rule {
-        12 => (30, 300, 2),
-        21 | 33 => (1800, 21_600, 1),
-        22 => (10, 1800, 1),
-        23 => (60, 300, 2),
-        31 | 34 => (300, 3600, 1),
-        32 => (60, 600, 1),
-        40 => (600, 21_600, 1),
-        _ => (10, 300, 3),
-    }
-}
+/// 判定表那一行没写退避时用的。
+const DEFAULT: Cool = Cool { base_ms: 10_000, max_ms: 300_000, after: 3 };
 
 /// 冷却落在哪一格。模型为空串表示不分模型，`login` 只有用客户端自带登录的账号才有。
 #[derive(Clone, Copy)]
@@ -114,13 +105,13 @@ impl Cooling {
             // 恢复之前发出的请求晚到，不加重，也不重新冷却。
             None if started_ms < mark.block.until_ms => {}
             None => {
-                let (base, cap, threshold) = backoff(rule);
+                let cool = rules::rule(rule).and_then(|r| r.cool).unwrap_or(DEFAULT);
                 mark.fails += 1;
                 mark.block.rule = rule;
-                if mark.fails >= threshold {
-                    let seconds = (base << mark.rounds.min(16)).min(cap);
+                if mark.fails >= u32::from(cool.after) {
+                    let wait_ms = (cool.base_ms << mark.rounds.min(16)).min(cool.max_ms);
                     mark.rounds += 1;
-                    mark.block = Block { until_ms: now_ms + seconds * 1000, sure: false, rule };
+                    mark.block = Block { until_ms: now_ms + wait_ms, sure: false, rule };
                 }
             }
         }

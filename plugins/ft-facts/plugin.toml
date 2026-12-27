@@ -1,0 +1,59 @@
+id = "ft-facts"
+version = "0.1.0"
+order = 700
+default = true
+name = { zh = "请求事实", en = "Attempt facts" }
+about = { zh = "记下每次尝试实际发出的和上游报告的模型、强度、档位、用时。都是上游自报，可能被中转改写。", en = "Records what each attempt sent and what the upstream reported: model, effort, tier, timing. All self-reported and may be rewritten by a relay." }
+
+[[source]]
+repo = "https://github.com/openai/codex"
+commit = "0b24cbb599bfce78ebcde2736dac3182bdb2e810"
+path = "codex-rs/codex-api/src/sse/responses.rs"
+license = "Apache-2.0"
+how = "思路：流内的头也报告模型。解析在主程序里"
+
+# pos 是检测程序的游标，只增不减。
+[[table]]
+columns = [
+    "pos int", "time_ms int", "request_id int", "seq int", "channel_id int", "account_id int", "status int",
+    "transport text", "kind text", "model_asked text", "model_sent text", "model_hdr text", "model_first text",
+    "model_last text", "effort_sent text", "effort_reported text", "tier_sent text", "tier_reported text",
+    "top_p_sent real", "top_p_reported real", "reasoning_tokens int", "cache_read int", "finish text",
+    "fallback text", "safety text", "system_fingerprint text", "upstream_request_id text", "ttft_ms int",
+    "duration_ms int", "body_bytes int", "partial int", "session int", "prefix int",
+]
+key = ["pos"]
+keep_days = 90
+
+[[view]]
+slot = "request"
+label = { zh = "每次尝试的事实（上游自报，可被中转改写）", en = "Facts per attempt (self-reported, a relay may rewrite them)" }
+sql = """
+SELECT seq, model_asked, model_sent, model_hdr, model_first, model_last, effort_sent, effort_reported,
+  tier_sent, tier_reported, top_p_sent, top_p_reported, reasoning_tokens, cache_read, ttft_ms, duration_ms,
+  finish, fallback, safety, system_fingerprint, upstream_request_id, CASE partial WHEN 1 THEN 'partial' END AS partial
+FROM ft_facts WHERE time_ms = (?1 >> 10) AND request_id = ?1 ORDER BY seq"""
+columns = [
+    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "model_asked", kind = "text", label = { zh = "客户端要的模型", en = "Model asked" } },
+    { key = "model_sent", kind = "text", label = { zh = "发出的模型", en = "Model sent" } },
+    { key = "model_hdr", kind = "text", label = { zh = "响应头报告的模型", en = "Model in headers" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "model_first", kind = "text", label = { zh = "正文首个模型", en = "First model in body" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "model_last", kind = "text", label = { zh = "正文末个模型", en = "Last model in body" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "effort_sent", kind = "text", label = { zh = "发出的强度", en = "Effort sent" }, empty = { zh = "未指定", en = "Not set" } },
+    { key = "effort_reported", kind = "text", label = { zh = "报告的强度", en = "Effort reported" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "tier_sent", kind = "text", label = { zh = "发出的档位", en = "Tier sent" }, empty = { zh = "未指定", en = "Not set" } },
+    { key = "tier_reported", kind = "text", label = { zh = "报告的档位", en = "Tier reported" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "top_p_sent", kind = "number", label = { zh = "发出的 top_p", en = "top_p sent" }, empty = { zh = "未指定", en = "Not set" } },
+    { key = "top_p_reported", kind = "number", label = { zh = "报告的 top_p", en = "top_p reported" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "reasoning_tokens", kind = "number", label = { zh = "推理 token（0 也可能是没报告）", en = "Reasoning tokens (0 may mean not reported)" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "cache_read", kind = "number", label = { zh = "缓存读 token（0 也可能是没报告）", en = "Cached tokens read (0 may mean not reported)" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "ttft_ms", kind = "number", label = { zh = "首个内容，毫秒", en = "First content, ms" }, empty = { zh = "没有内容", en = "No content" } },
+    { key = "duration_ms", kind = "number", label = { zh = "总时长，毫秒", en = "Duration, ms" } },
+    { key = "finish", kind = "text", label = { zh = "结束原因", en = "Finish reason" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "fallback", kind = "text", label = { zh = "声明的回退", en = "Declared fallback" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "safety", kind = "text", label = { zh = "安全缓冲", en = "Safety buffering" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "system_fingerprint", kind = "text", label = { zh = "指纹串", en = "System fingerprint" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "upstream_request_id", kind = "text", label = { zh = "上游请求编号", en = "Upstream request id" }, empty = { zh = "未报告", en = "Not reported" } },
+    { key = "partial", kind = "tag", label = { zh = "完整性", en = "Completeness" }, empty = { zh = "完整", en = "Complete" }, values = { partial = { zh = "有事件超出上限或读不了，不完整", en = "Some events were too large or unreadable" } } },
+]
