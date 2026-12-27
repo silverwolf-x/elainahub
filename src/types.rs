@@ -125,6 +125,14 @@ pub struct ChannelView {
     pub discovery: Discovery,
     /// 客户端模型名到上游模型名。
     pub aliases: std::collections::BTreeMap<String, String>,
+    pub base_url: String,
+    /// 预设名。空串表示没有用预设。
+    pub preset: String,
+    pub allow_private: bool,
+    /// 中转倍率，千分比。
+    pub price_permille: u32,
+    /// 隐藏提示词的检测记录，带结论文字和今日影响。
+    pub hidden: Vec<serde_json::Value>,
     /// 下面四个是 v0.1 界面用的，取第一个账号的值。B5 换完界面后删。
     pub key_tail: String,
     /// 还要冷却多少秒。0 表示可用。
@@ -134,8 +142,10 @@ pub struct ChannelView {
     pub recent: Vec<bool>,
 }
 
-#[derive(Clone, Copy, Default, Debug, Serialize)]
+#[derive(Clone, Default, Debug, Serialize)]
 pub struct Counters {
+    /// 日志现在写不进去的原因。空串表示正常。
+    pub error: String,
     pub dropped: u64,
     pub write_errors: u64,
     pub truncated_bytes: u64,
@@ -748,6 +758,24 @@ pub struct ImportReport {
     pub updated: Vec<u32>,
     /// 第几条、为什么没导入。
     pub rejected: Vec<(u32, String)>,
+    /// 跳过的空行数。
+    pub blank: u32,
+    /// 已导入，但有话要说的账号：编号和原因。
+    pub notes: Vec<(u32, String)>,
+}
+
+/// 发一句 hi，看上游计了多少输入 token。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HiddenCheck {
+    pub account: u32,
+    /// 空串是 v0.1 留下的，那时没有记。
+    pub model: String,
+    /// `None` 表示上游没有报告用量，无法判断。
+    pub tokens: Option<u32>,
+    /// 0 表示还没有测成过。
+    pub checked_at_ms: i64,
+    /// 最近一次没测成的原因。旧的数值和日期留着。
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
