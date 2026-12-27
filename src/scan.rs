@@ -5,7 +5,7 @@ use memchr::{memchr2, memmem};
 use serde_json::Value;
 
 use crate::secrets::Secrets;
-use crate::types::{ReqFacts, Usage};
+use crate::types::ReqFacts;
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
@@ -544,101 +544,6 @@ pub fn filled(hay: &[u8], quoted_key: &[u8]) -> Option<bool> {
         found = Some(false);
     }
     found
-}
-
-fn objects(hay: &[u8], quoted_key: &[u8], mut each: impl FnMut(&Value)) {
-    for start in values_of(hay, quoted_key) {
-        if hay.get(start) != Some(&b'{') {
-            continue;
-        }
-        // 被旁路边界截断的对象解析不出来，跳过即可。
-        let Some(end) = value_end(hay, start) else { continue };
-        if let Ok(value) = serde_json::from_slice::<Value>(&hay[start..end]) {
-            each(&value);
-        }
-    }
-}
-
-fn num(v: &Value, path: &str) -> Option<u64> {
-    v.pointer(path).and_then(Value::as_u64)
-}
-
-fn openai_or_anthropic(v: &Value) -> Usage {
-    let mut u = Usage::default();
-    let cached = num(v, "/prompt_tokens_details/cached_tokens")
-        .or_else(|| num(v, "/input_tokens_details/cached_tokens"))
-        .or_else(|| num(v, "/prompt_cache_hit_tokens"));
-    if let Some(prompt) = num(v, "/prompt_tokens") {
-        u.cache_read = cached.unwrap_or(0);
-        u.input = prompt.saturating_sub(u.cache_read);
-    } else if let Some(input) = num(v, "/input_tokens") {
-        match cached {
-            Some(c) => {
-                u.cache_read = c;
-                u.input = input.saturating_sub(c);
-            }
-            None => {
-                u.cache_read = num(v, "/cache_read_input_tokens").unwrap_or(0);
-                u.input = input;
-            }
-        }
-    }
-    u.cache_write = num(v, "/cache_creation_input_tokens").unwrap_or(0);
-    u.output = num(v, "/completion_tokens").or_else(|| num(v, "/output_tokens")).unwrap_or(0);
-    u.reasoning = num(v, "/completion_tokens_details/reasoning_tokens")
-        .or_else(|| num(v, "/output_tokens_details/reasoning_tokens"))
-        .unwrap_or(0);
-    u
-}
-
-fn gemini(v: &Value) -> Usage {
-    let cached = num(v, "/cachedContentTokenCount").unwrap_or(0);
-    let thoughts = num(v, "/thoughtsTokenCount").unwrap_or(0);
-    Usage {
-        input: num(v, "/promptTokenCount").unwrap_or(0).saturating_sub(cached),
-        cache_read: cached,
-        cache_write: 0,
-        cache_write_1h: 0,
-        output: num(v, "/candidatesTokenCount").unwrap_or(0) + thoughts,
-        reasoning: thoughts,
-    }
-}
-
-fn merge(into: &mut Usage, u: Usage) {
-    into.input = into.input.max(u.input);
-    into.cache_read = into.cache_read.max(u.cache_read);
-    into.cache_write = into.cache_write.max(u.cache_write);
-    into.output = into.output.max(u.output);
-    into.reasoning = into.reasoning.max(u.reasoning);
-}
-
-/// Messages 流的输入在开头、输出在结尾，所以逐字段取最大值合并。
-pub fn usage(head: &[u8], tail: &[u8]) -> Usage {
-    let mut total = Usage::default();
-    for hay in [head, tail] {
-        objects(hay, b"\"usage\"", |v| merge(&mut total, openai_or_anthropic(v)));
-        objects(hay, b"\"usageMetadata\"", |v| merge(&mut total, gemini(v)));
-    }
-    total
-}
-
-pub fn reported_model(head: &[u8], tail: &[u8]) -> Option<String> {
-    for hay in [head, tail] {
-        for key in [&b"\"model\""[..], &b"\"modelVersion\""[..]] {
-            for start in values_of(hay, key) {
-                if hay.get(start) != Some(&b'"') {
-                    continue;
-                }
-                let Some(end) = string_end(hay, start) else { continue };
-                if let Ok(name) = serde_json::from_slice::<String>(&hay[start..=end])
-                    && !name.is_empty()
-                {
-                    return Some(name);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn bare(model: &str) -> &str {
