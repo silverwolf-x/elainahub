@@ -49,6 +49,13 @@ public static class Win {
         }, IntPtr.Zero);
         return found.ToArray();
     }
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessage(string name);
+    public static string ChildText(IntPtr parent) {
+        var all = new StringBuilder();
+        EnumChildWindows(parent, (h, l) => { all.Append(Title(h)).Append(' '); return true; }, IntPtr.Zero);
+        return all.ToString();
+    }
     public static string Title(IntPtr h) { var s = new StringBuilder(512); GetWindowText(h, s, 512); return s.ToString(); }
 }
 '@
@@ -225,6 +232,13 @@ function Save-Page([string]$name) {
     $shot = Invoke-Cdp 'Page.captureScreenshot' @{ format = 'png' }
     [IO.File]::WriteAllBytes((Join-Path $Out "$name.png"), [Convert]::FromBase64String($shot.data))
 }
+function Measure-Load([string]$label, $p) {
+    # Taken from the page's own clock, so the script's polling is not in the number.
+    $end = Invoke-Js "performance.timeOrigin + performance.getEntriesByType('resource').find(e => e.name.endsWith('/api/state')).responseEnd"
+    $start = [DateTimeOffset]::new($p.StartTime).ToUnixTimeMilliseconds()
+    $numbers["$label start to page showing data ms"] = [math]::Round($end - $start)
+    $numbers["$label start to page navigation ms"] = [math]::Round((Invoke-Js 'performance.timeOrigin') - $start)
+}
 function Close-Page {
     if ($script:ws) { $script:ws.Dispose(); $script:ws = $null }
 }
@@ -301,7 +315,7 @@ try {
         Check '1 window appears' ([Win]::IsWindowVisible($hwnd) -and $first.status -eq 200) "title '$([Win]::Title($hwnd))'"
         Show-OnTop $hwnd
         Connect-Page
-        $numbers['cold start to page loaded ms (first ever run)'] = $clock.ElapsedMilliseconds
+        Measure-Load 'first ever run:' $app
         Check '1 WebView2 loads the page' ((Invoke-Js 'document.title') -eq 'elainahub' -and @(Get-WebViews).Count -gt 0) "$(@(Get-WebViews).Count) msedgewebview2 processes"
         $tray = [Win+NotifyIconId]::new(); $tray.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($tray); $tray.hWnd = $hwnd; $tray.uID = 1
         $rect = [Win+RECT]::new()
@@ -377,6 +391,7 @@ try {
         $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
         Show-OnTop $hwnd
         Connect-Page
+        Measure-Load 'warm:' $app
         Invoke-Js "location.hash = 'setup'" | Out-Null
         [void](Wait-Until -what 'the settings page' -test { Invoke-Js "document.getElementById('base').textContent !== ''" })
         Invoke-Js "document.getElementById('tray').click()" | Out-Null
@@ -450,6 +465,135 @@ try {
         Check '3 memory and start-up time measured' $true
     }
 
+    function Get-Renderer { Get-WebViews | Where-Object CommandLine -like '*--type=renderer*' | Select-Object -First 1 }
+    function Get-Browser { Get-WebViews | Where-Object CommandLine -notlike '*--type=*' | Select-Object -First 1 }
+    function Stop-WebView($which, $p) {
+        Close-Page
+        $old = (& $which).ProcessId
+        Stop-Process -Id $old -Force
+        $old
+    }
+    function Wait-Dialog($p) {
+        Wait-Until -what 'a message box' -ms 20000 -test { $d = [Win]::Windows($p.Id, '#32770'); if ($d.Count) { $d[0] } }
+    }
+
+    Section 'window behaviour' {
+        Set-DebugPort $true
+        $app = Start-App
+        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
+        Show-OnTop $hwnd
+        Connect-Page
+
+        [void][Win]::PostMessage($hwnd, [Win]::RegisterWindowMessage('TaskbarCreated'), 0, 0)
+        Start-Sleep -Milliseconds 800
+        $tray = [Win+NotifyIconId]::new(); $tray.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($tray); $tray.hWnd = $hwnd; $tray.uID = 1
+        $rect = [Win+RECT]::new()
+        Check '5 TaskbarCreated with the icon present is harmless' ([Win]::Title($hwnd) -eq 'elainahub' -and [Win]::Shell_NotifyIconGetRect([ref]$tray, [ref]$rect) -eq 0) "title '$([Win]::Title($hwnd))'"
+
+        [void][Win]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 200, 200, 0x0006)
+        Start-Sleep -Milliseconds 800
+        [void][Win]::GetWindowRect($hwnd, [ref]$rect)
+        $size = "$($rect.Right - $rect.Left) x $($rect.Bottom - $rect.Top)"
+        Check '5 window has a minimum size' (($rect.Right - $rect.Left) -ge 900 -and ($rect.Bottom - $rect.Top) -ge 560) "asked for 200 x 200, got $size"
+        foreach ($page in 'channels', 'requests', 'overview', 'setup') {
+            Invoke-Js "location.hash = '$page'" | Out-Null
+            Start-Sleep -Milliseconds 1200
+            $overflow = Invoke-Js "(() => { const m = document.querySelector('main'); const wide = [...m.querySelectorAll('.scroll')].map(s => s.scrollWidth - s.clientWidth); return Math.max(m.scrollWidth - m.clientWidth, ...wide, 0); })()"
+            Check "5 minimum size: page $page" ($overflow -le 0) "horizontal overflow $overflow px at $(Invoke-Js 'innerWidth') px"
+            Save-Page "min-$page"
+        }
+
+        Invoke-Js "location.hash = 'channels'; document.getElementById('add').click()" | Out-Null
+        Invoke-Js @'
+(() => {
+  const [url, key] = document.querySelectorAll('#dlg input');
+  url.value = 'http://127.0.0.1:9'; key.value = 'x';
+  document.querySelector('#dlg form').requestSubmit();
+})()
+'@ | Out-Null
+        $note = Wait-Until -what 'the discovery error' -ms 60000 -test { Invoke-Js "document.querySelector('#dlg .note')?.textContent || ''" }
+        Check '5 unreachable upstream is explained in the dialog' (Invoke-Js "[...document.querySelectorAll('#dlg button')].some(b => b.textContent === '自动发现' && !b.disabled)") $note
+        Save-Page 'dialog-error'
+        Invoke-Js "document.getElementById('dlg').close()" | Out-Null
+
+        $old = Stop-WebView { Get-Renderer } $app
+        [void](Wait-Until -what 'a new renderer' -ms 20000 -test { $r = Get-Renderer; $r -and $r.ProcessId -ne $old })
+        Connect-Page
+        Check '5 page comes back after its renderer dies' $true
+        Start-Sleep -Seconds 31
+        $old = Stop-WebView { Get-Browser } $app
+        [void](Wait-Until -what 'a new browser process' -ms 20000 -test { $b = Get-Browser; $b -and $b.ProcessId -ne $old })
+        Connect-Page
+        Check '5 page comes back after the WebView2 browser dies' $true
+        [void](Stop-WebView { Get-Renderer } $app)
+        $box = Wait-Dialog $app
+        Check '5 a second death in a row is reported, not looped' ((Invoke-Gateway GET '/').status -eq 200) "$([Win]::ChildText($box))"
+        [void][Win]::PostMessage($box, $WM_CLOSE, 0, 0)
+        Start-Sleep -Milliseconds 500
+        [void][Win]::PostMessage($hwnd, $TRAY, 0, $WM_LBUTTONUP)
+        Connect-Page
+        Check '5 tray click reopens the page afterwards' ([Win]::IsWindowVisible($hwnd))
+        Close-Page
+        Stop-App
+
+        Set-DisplayResolution -Width 1024 -Height 768 -Force | Out-Null
+        $app = Start-App
+        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
+        Start-Sleep -Seconds 3
+        [void][Win]::DwmGetWindowAttribute($hwnd, 9, [ref]$rect, 16)
+        Check '5 window fits a 1024x768 screen' ($rect.Left -ge 0 -and $rect.Top -ge 0 -and $rect.Right -le 1024 -and $rect.Bottom -le 768) "$($rect.Left),$($rect.Top) to $($rect.Right),$($rect.Bottom)"
+        Stop-App
+        Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Null
+
+        $themes = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+        New-Item $themes -ErrorAction Ignore | Out-Null
+        Set-ItemProperty $themes AppsUseLightTheme 0 -Type DWord
+        $app = Start-App
+        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
+        Show-OnTop $hwnd
+        Connect-Page
+        Start-Sleep -Seconds 1
+        Save-Screen 'window-dark' $hwnd
+        Set-ItemProperty $themes AppsUseLightTheme 1 -Type DWord
+        [void][Win]::PostMessage($hwnd, 0x1A, 0, 0)
+        Start-Sleep -Seconds 2
+        Save-Screen 'window-back-to-light' $hwnd
+        Check '5 dark and light theme screenshots taken' $true 'window-dark.png, window-back-to-light.png'
+        Close-Page
+    }
+
+    Section 'start-up errors are shown, not swallowed' {
+        Set-DebugPort $false
+        function Test-StartError([string]$name, [string]$expect) {
+            $app = Start-App
+            $box = Wait-Dialog $app
+            $text = [Win]::ChildText($box)
+            [void][Win]::PostMessage($box, $WM_CLOSE, 0, 0)
+            $exited = $app.WaitForExit(5000)
+            Check $name ($text -match $expect) "exited $exited; $($text.Trim())"
+            Stop-App
+        }
+        $blocker = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
+        $blocker.Start()
+        try { Test-StartError '5 occupied port is reported' '8417' }
+        finally { $blocker.Stop() }
+
+        $config = Join-Path $Data 'config.json'
+        $saved = [IO.File]::ReadAllBytes($config)
+        [IO.File]::WriteAllText($config, '{')
+        try {
+            Test-StartError '5 damaged config is reported' 'config|配置'
+            Check '5 damaged config is left for the user' ([IO.File]::ReadAllText($config) -eq '{')
+        }
+        finally { [IO.File]::WriteAllBytes($config, $saved) }
+
+        $folder = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder'
+        New-Item $folder -Force | Out-Null
+        Set-ItemProperty $folder -Name 'elainahub.exe' -Value 'C:\no-webview2-here'
+        try { Test-StartError '5 missing WebView2 runtime is explained' 'WebView2|界面' }
+        finally { Remove-Item $folder -Recurse }
+    }
+
     Section 'installer' {
         Set-DebugPort $true
         $app = $null
@@ -470,6 +614,7 @@ try {
 
         [void](Start-Process $menuLink)
         $app = Wait-Until -what 'the installed app' -test { Get-Process elainahub -ErrorAction Ignore | Where-Object Path -eq $installed | Select-Object -First 1 }
+        $null = $app.Handle
         $script:started.Add($app)
         $hwnd = Wait-Until -what 'its window' -test { Get-Window $app }
         Connect-Page
@@ -482,7 +627,7 @@ try {
         $code = Invoke-Setup $Upgrade 'upgrade.log'
         $version = (Get-ItemProperty $uninstallKey).DisplayVersion
         $gone = $app.WaitForExit(3000)
-        Check '4 upgrade over a running instance' ($code -eq 0 -and $gone -and $version -eq '0.0.2') "exit $code, old process exited $gone, version $version"
+        Check '4 upgrade over a running instance' ($code -eq 0 -and $gone -and $version -eq '0.0.2') "exit $code, old process exited $gone with $($app.ExitCode), version $version"
 
         $app = Start-App $installed
         $hwnd = Wait-Until -what 'the upgraded window' -test { Get-Window $app }
@@ -495,6 +640,22 @@ try {
         [void](Wait-Until -what 'the uninstaller to finish' -ms 30000 -test { -not (Test-Path $uninstallKey) -and -not (Test-Path $install) })
         $left = @($install, $menuLink, $deskLink, $uninstallKey | Where-Object { Test-Path $_ })
         Check '4 silent uninstall over a running instance' ($code -eq 0 -and $app.WaitForExit(3000) -and $left.Count -eq 0) "exit $code, left: $(if ($left) { $left -join ', ' } else { 'nothing' }); user data kept: $(Test-Path $Data)"
+
+        # A --headless instance has no visible window; setup and uninstall still have to stop it.
+        $code = Invoke-Setup $Setup 'install-headless.log'
+        $app = Start-App $installed @('--headless')
+        [void](Wait-Until -what 'the port' -test { Test-Listening })
+        $code = Invoke-Setup $Upgrade 'upgrade-headless.log'
+        $gone = $app.WaitForExit(3000)
+        Check '4 upgrade over a headless instance' ($code -eq 0 -and $gone -and (Get-ItemProperty $uninstallKey).DisplayVersion -eq '0.0.2') "exit $code, old process exited $gone$(if ($gone) { " with $($app.ExitCode)" })"
+        Stop-App
+        $app = Start-App $installed @('--headless')
+        [void](Wait-Until -what 'the port' -test { Test-Listening })
+        $code = Invoke-Setup (Get-ItemProperty $uninstallKey).UninstallString.Trim('"') 'uninstall-headless.log'
+        $gone = $app.WaitForExit(15000)
+        [void](Wait-Until -what 'the uninstaller to finish' -ms 30000 -test { -not (Test-Path $uninstallKey) })
+        Start-Sleep -Seconds 2
+        Check '4 uninstall over a headless instance' ($code -eq 0 -and $gone -and -not (Test-Path $install)) "exit $code, process exited $gone, program folder left: $(Test-Path $install)"
     }
 }
 finally {
@@ -502,7 +663,7 @@ finally {
     Set-DebugPort $false
     foreach ($m in $mocks) { if (-not $m.HasExited) { $m.Kill() } }
     $lines = @('| check | result | evidence |', '|---|---|---|')
-    foreach ($k in $results.Keys) { $lines += "| $k | $(if ($results[$k].ok) { 'pass' } else { 'FAIL' }) | $($results[$k].evidence -replace '\|', '/') |" }
+    foreach ($k in $results.Keys) { $lines += "| $k | $(if ($results[$k].ok) { 'pass' } else { 'FAIL' }) | $($results[$k].evidence -replace '\|', '/' -replace '\s+', ' ') |" }
     $lines += '', '| measure | value |', '|---|---|'
     foreach ($k in $numbers.Keys) { $lines += "| $k | $($numbers[$k]) |" }
     $lines | Set-Content (Join-Path $Out 'results.md') -Encoding utf8
