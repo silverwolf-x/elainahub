@@ -94,14 +94,22 @@ function endpoints(channel) {
 const health = recent => (recent?.length > 1 || recent?.[0] === false) && h('span.health', { role: 'img', 'aria-label': t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length), title: t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length) },
   recent.map(ok => h('i', { class: ok ? 'ok' : 'bad' })));
 
+// 状态是「可用」时还要看最近的结果（旧的在前）：最后 3 次（至少 2 次）全失败标红，
+// 失败占一半及以上标黄。用的就是网关记的那份，不另存一套。
+function recently(recent = []) {
+  const last = recent.slice(-3);
+  if (last.length > 1 && !last.includes(true)) return ['bad', t('最近都失败')];
+  if (recent.length && recent.filter(ok => !ok).length * 2 >= recent.length) return ['warn', t('经常失败')];
+}
+
 function condition(account) {
   const status = account.status || {};
   switch (status.state) {
-    case 'ready': return account.limited?.length ? ['warn', t('部分受限')] : ['ok', t('可用')];
+    case 'ready': return recently(account.recent) || (account.limited?.length ? ['warn', t('部分受限')] : ['ok', t('可用')]);
     case 'disabled': return ['', t('已停用')];
     case 'full': return ['warn', t('并发已满')];
     case 'refreshing': return ['warn', t('正在刷新登录')];
-    case 'cooling': return ['bad', t('冷却中，{0}恢复', until(status.until_ms)), status.reason || meaning(status.rule)];
+    case 'cooling': return ['bad', t('冷却中，{0}恢复', until(status.until_ms)), said({ zh: status.reason, en: meaning(status.rule) }) || meaning(status.rule)];
     case 'needs_login': return ['bad', t('需要重新登录'), said({ zh: status.reason, en: status.reason_en })];
     case 'restricted': return ['bad', t('受限制'), said({ zh: status.reason, en: status.reason_en })];
     default: return ['', status.state || t('未知')];
@@ -275,7 +283,8 @@ function pluginAction(plugin, one, context = {}) {
     const dialog = openDialog({ title: () => label, big: true, body: () => h('div.stack', result(answer), h('div.foot', h('button', { onclick: () => closeDialog(dialog) }, t('关闭')))) });
   } }, busy(key) ? t('{0}…', label) : label);
 }
-const pluginActions = (slot, context) => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped)
+// codex-guard 的账号按钮不在这里画：账号卡片上已经有，只给 Codex 账号，避开时才有「放回」。
+const pluginActions = (slot, context) => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped && !(slot === 'account' && plugin.id === 'codex-guard'))
   .flatMap(plugin => (plugin.manifest.action || []).filter(one => one.slot === slot).map(one => pluginAction(plugin, one, context)));
 
 function arranger(move) {
