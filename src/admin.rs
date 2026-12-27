@@ -282,6 +282,11 @@ fn backups(app: &App) -> Outcome {
 }
 
 #[derive(Deserialize)]
+struct Export {
+    ids: Vec<u32>,
+}
+
+#[derive(Deserialize)]
 struct Preview {
     pattern: String,
 }
@@ -323,7 +328,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["login", ticket, "callback"]) => accounts::login_callback(app, ticket, parse(body)?).await,
 
         ("DELETE", ["accounts", n]) => accounts::delete(app, id(n)?),
-        ("POST", ["accounts", n, action @ ("reset" | "test" | "refresh" | "usage" | "balance")]) => {
+        ("POST", ["accounts", n, action @ ("reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit")]) => {
             accounts::act(app, id(n)?, action).await
         }
 
@@ -383,7 +388,31 @@ enum Answer {
     Live(Response<Body>),
 }
 
+#[derive(Deserialize)]
+struct Ticket {
+    ticket: String,
+}
+
+/// 用托盘给的一次性口令换管理口令。
+async fn session(app: &App, headers: &HeaderMap, body: Incoming) -> Outcome {
+    let refused = || {
+        let en = "This link has already been used or has expired. Open the page from the tray again.";
+        Failure::new(StatusCode::FORBIDDEN, "ticket", "这个链接用过了或已过期，请从托盘重新打开", en)
+    };
+    if !same_site(headers, &app.config().allowed_hosts) {
+        return Err(refused());
+    }
+    let body = Limited::new(body, 1024).collect().await;
+    let body = body.map_err(|e| Failure::bad(format!("读取请求失败：{e}")))?.to_bytes();
+    let token = app.redeem(&parse::<Ticket>(&body)?.ticket).ok_or_else(refused)?;
+    Ok(json!({ "token": token }))
+}
+
 async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) -> Result<Answer, Failure> {
+    // 还没有口令，只查来源。
+    if (parts.method.as_str(), path) == ("POST", &["session"][..]) {
+        return session(app, &parts.headers, body).await.map(Answer::Key);
+    }
     let caller = caller(app, &parts.headers)?;
     if caller == Caller::Detector && !matches!(path, ["facts" | "findings"]) {
         return Err(Failure::new(
@@ -402,6 +431,12 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
     let body = body.map_err(|e| Failure::bad(format!("读取请求失败：{e}")))?.to_bytes();
     if let ["phone"] = path {
         return phone::handle(app, parts.method.as_str()).await.map(Answer::Key);
+    }
+    // 导出的内容就是令牌，走不打码的回复（带 no-store，不进日志）。
+    if let ("POST", ["accounts", "export"]) = (parts.method.as_str(), path) {
+        let ask: Export = parse(&body)?;
+        let content = app.pool.export(&ask.ids).map_err(Failure::bad)?;
+        return Ok(Answer::Key(json!({ "content": content })));
     }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
 }

@@ -1,13 +1,15 @@
 #![windows_subsystem = "windows"]
 
 mod shell;
+mod view;
 
 use elainahub::Gateway;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::Write;
 use std::os::windows::io::IntoRawHandle;
 use std::path::PathBuf;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE,
@@ -17,6 +19,8 @@ use windows::core::BOOL;
 
 struct Args {
     headless: bool,
+    /// 开机启动时带上，只留托盘图标。
+    tray: bool,
     data: Option<PathBuf>,
 }
 
@@ -48,11 +52,13 @@ fn main() {
 }
 
 fn parse(args: Vec<OsString>) -> Result<Args, String> {
-    let mut parsed = Args { headless: false, data: None };
+    let mut parsed = Args { headless: false, tray: false, data: None };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--headless" {
             parsed.headless = true;
+        } else if arg == "--tray" {
+            parsed.tray = true;
         } else if arg == "--data" {
             let dir = args.next().ok_or("--data 后面需要一个目录。")?;
             parsed.data = Some(PathBuf::from(dir));
@@ -89,7 +95,19 @@ fn listen_override() -> Option<String> {
     std::env::var("ELAINA_LISTEN").ok().filter(|v| !v.is_empty())
 }
 
+/// 开机启动时运行的命令，数据目录和这次一样。
+fn autostart(data: Option<&PathBuf>) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
+    let mut command = format!("\"{}\" --tray", exe.display());
+    if let Some(dir) = data {
+        let dir = std::path::absolute(dir).map_err(|e| format!("数据目录无效 {}：{e}", dir.display()))?;
+        command += &format!(" --data \"{}\"", dir.display().to_string().trim_end_matches('\\'));
+    }
+    Ok(command)
+}
+
 fn run(args: Args) -> Result<(), String> {
+    let autostart = autostart(args.data.as_ref())?;
     let (dir, problem) = match data_dir(args.data) {
         Ok(dir) => (dir, None),
         Err(why) if args.headless => return Err(why),
@@ -101,12 +119,13 @@ fn run(args: Args) -> Result<(), String> {
         if args.headless {
             return Err("这个数据目录已经有一个 elainahub 在运行。".into());
         }
-        return instance.activate();
+        return if args.tray { Ok(()) } else { instance.activate() };
     }
     if args.headless {
         return run_headless(dir);
     }
     shell::set_dpi_awareness()?;
+    let logging = start_log(&dir);
     let gateway = Gateway::start(dir.clone(), listen_override())?;
     if let Some(why) = problem {
         gateway.warn(
@@ -115,9 +134,45 @@ fn run(args: Args) -> Result<(), String> {
             format!("The data folder is unavailable ({why}); using {} for now.", dir.display()),
         );
     }
-    shell::run(gateway, &dir, &instance)
+    if let Err(why) = logging {
+        gateway.warn("panel_log", why.clone(), format!("Panel errors will not be logged: {why}"));
+    }
+    shell::run(gateway, &instance, autostart, args.tray)
 }
 
+/// 每次启动重写。NSH 只用 `log` 报告自己的错误，不接就看不到。
+struct FileLog(Mutex<File>);
+
+impl log::Log for FileLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let line = format!("{} {}: {}\n", record.level(), record.target(), record.args());
+        nsh_platform_windows::debug_output(&line);
+        let written = self
+            .0
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|mut file| file.write_all(line.as_bytes()).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            nsh_platform_windows::debug_output(&format!("写 panel.log 失败：{e}\n"));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn start_log(dir: &std::path::Path) -> Result<(), String> {
+    let file = File::create(dir.join("panel.log")).map_err(|e| format!("无法打开 panel.log：{e}"))?;
+    log::set_boxed_logger(Box::new(FileLog(Mutex::new(file)))).map_err(|e| format!("无法启用日志：{e}"))?;
+    log::set_max_level(log::LevelFilter::Warn);
+    Ok(())
+}
 fn run_headless(dir: PathBuf) -> Result<(), String> {
     let (stop, stopped) = mpsc::channel();
     STOP.set(stop).map_err(|_| "停止信号被重复初始化。")?;
