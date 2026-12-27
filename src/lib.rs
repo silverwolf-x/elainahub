@@ -46,10 +46,7 @@ impl App {
     }
 
     /// 改配置、写盘、换快照。写盘失败时内存配置保持原样。
-    pub(crate) fn update<T>(
-        &self,
-        change: impl FnOnce(&mut Config) -> Result<T, String>,
-    ) -> Result<T, String> {
+    pub(crate) fn update<T>(&self, change: impl FnOnce(&mut Config) -> Result<T, String>) -> Result<T, String> {
         let mut current = self.config();
         let mut next = current.clone();
         let out = change(&mut next)?;
@@ -77,10 +74,8 @@ impl App {
         for origin in origins {
             let client = self.client.clone();
             tokio::spawn(async move {
-                let Ok(request) = Request::builder()
-                    .method(Method::HEAD)
-                    .uri(origin.as_str())
-                    .body(Full::new(Bytes::new()))
+                let Ok(request) =
+                    Request::builder().method(Method::HEAD).uri(origin.as_str()).body(Full::new(Bytes::new()))
                 else {
                     return;
                 };
@@ -108,8 +103,7 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn start(data_dir: PathBuf, listen_override: Option<String>) -> Result<Gateway, String> {
-        std::fs::create_dir_all(&data_dir)
-            .map_err(|e| format!("无法创建数据目录 {}：{e}", data_dir.display()))?;
+        std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录 {}：{e}", data_dir.display()))?;
         let config_path = data_dir.join("config.json");
         let config = Config::load(&config_path)?;
         let listen = listen_override.unwrap_or_else(|| config.listen.clone());

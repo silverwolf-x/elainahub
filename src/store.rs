@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -66,9 +66,7 @@ impl Store {
         prune(&dir, today, &shared);
         let writer = Writer::open(dir, today, shared.clone())?;
         let (tx, rx) = sync_channel(QUEUE);
-        let handle = thread::Builder::new()
-            .name("elaina-log".into())
-            .spawn(move || writer.run(rx))?;
+        let handle = thread::Builder::new().name("elaina-log".into()).spawn(move || writer.run(rx))?;
         *lock(&shared.writer) = Some(handle);
         Ok(Store { tx, shared })
     }
@@ -272,10 +270,10 @@ impl Writer {
         let mut days = Vec::new();
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "elog") {
-                if let Some(day) = file_day(&path) {
-                    days.push(day);
-                }
+            if path.extension().is_some_and(|e| e == "elog")
+                && let Some(day) = file_day(&path)
+            {
+                days.push(day);
             }
         }
         days.sort_unstable_by(|a, b| b.cmp(a));
@@ -444,12 +442,7 @@ fn view(id: u64, r: Record) -> RequestView {
 }
 
 /// 打开（不存在则创建）一天的文件，重放全部记录，截掉坏尾巴，返回可以继续追加的句柄。
-fn load(
-    dir: &Path,
-    day: i64,
-    shared: &Shared,
-    sink: &mut dyn FnMut(RequestView),
-) -> io::Result<(File, Segment)> {
+fn load(dir: &Path, day: i64, shared: &Shared, sink: &mut dyn FnMut(RequestView)) -> io::Result<(File, Segment)> {
     let path = dir.join(file_name(day));
     let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
     let mut file = open()?;
@@ -464,11 +457,7 @@ fn load(
         file = open()?;
     }
     let mut seg = Segment::default();
-    let good = if data.len() < HEADER.len() {
-        0
-    } else {
-        replay(&data, day, &mut seg, sink)
-    };
+    let good = if data.len() < HEADER.len() { 0 } else { replay(&data, day, &mut seg, sink) };
     if good < data.len() {
         file.set_len(good as u64)?;
         shared.truncated_bytes.fetch_add((data.len() - good) as u64, Relaxed);
@@ -756,19 +745,15 @@ fn prune(dir: &Path, today: i64, shared: &Shared) {
             continue;
         };
         let path = entry.path();
-        if file_day(&path).is_some_and(|d| d <= today - KEEP_DAYS) && fs::remove_file(&path).is_err()
-        {
+        if file_day(&path).is_some_and(|d| d <= today - KEEP_DAYS) && fs::remove_file(&path).is_err() {
             failed();
         }
     }
 }
 
 fn refresh_disk(dir: &Path, shared: &Shared) {
-    let total = fs::read_dir(dir).and_then(|entries| {
-        entries
-            .map(|e| e.and_then(|e| e.metadata()).map(|m| m.len()))
-            .sum::<io::Result<u64>>()
-    });
+    let total = fs::read_dir(dir)
+        .and_then(|entries| entries.map(|e| e.and_then(|e| e.metadata()).map(|m| m.len())).sum::<io::Result<u64>>());
     match total {
         Ok(n) => shared.disk_bytes.store(n, Relaxed),
         Err(_) => {

@@ -2,9 +2,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{HeaderValue, CONTENT_TYPE};
+use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Uri};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::types::{Availability, Discovery, Endpoint, Protocol, Quota};
 use crate::upstream::HttpClient;
@@ -14,15 +14,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
 const HIDDEN_TOKEN_THRESHOLD: u64 = 100;
 
-const KNOWN_SUFFIXES: [&str; 6] =
-    ["/chat/completions", "/responses", "/messages", "/models", "/v1", "/v1beta"];
+const KNOWN_SUFFIXES: [&str; 6] = ["/chat/completions", "/responses", "/messages", "/models", "/v1", "/v1beta"];
 const STATUS_RULES: [(u16, Verdict); 4] =
     [(401, Verdict::BadKey), (404, Verdict::No), (405, Verdict::No), (501, Verdict::No)];
 const REQUIRED_FIELDS: [&str; 5] = ["model", "messages", "input", "contents", "max_tokens"];
-const NON_CHAT_MARKS: [&str; 10] = [
-    "embed", "image", "dall-e", "tts", "whisper", "rerank", "moderation", "audio", "realtime",
-    "transcribe",
-];
+const NON_CHAT_MARKS: [&str; 10] =
+    ["embed", "image", "dall-e", "tts", "whisper", "rerank", "moderation", "audio", "realtime", "transcribe"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {
@@ -33,8 +30,7 @@ pub enum Verdict {
 }
 
 fn is_html(content_type: &str, body: &[u8]) -> bool {
-    content_type.to_ascii_lowercase().contains("text/html")
-        || body.trim_ascii_start().starts_with(b"<")
+    content_type.to_ascii_lowercase().contains("text/html") || body.trim_ascii_start().starts_with(b"<")
 }
 
 pub fn classify(status: u16, content_type: &str, body: &[u8]) -> Verdict {
@@ -123,23 +119,16 @@ async fn send(
     if !body.is_empty() {
         builder = builder.header(CONTENT_TYPE, "application/json");
     }
-    let request = builder
-        .body(Full::new(body))
-        .map_err(|e| fail(format!("请求无法构造：{e}")))?;
+    let request = builder.body(Full::new(body)).map_err(|e| fail(format!("请求无法构造：{e}")))?;
     let started = Instant::now();
     let exchange = async {
-        let response = client.request(request).await.map_err(|e| Failure {
-            connect: e.is_connect(),
-            message: format!("请求失败：{}", error_chain(&e)),
-        })?;
+        let response = client
+            .request(request)
+            .await
+            .map_err(|e| Failure { connect: e.is_connect(), message: format!("请求失败：{}", error_chain(&e)) })?;
         let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
+        let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
         let mut incoming = response.into_body();
         let mut body = Vec::new();
         let mut truncated = false;
@@ -166,11 +155,9 @@ async fn send(
 fn auth_headers(protocol: Protocol, key: &str) -> Vec<(&'static str, String)> {
     let bearer = ("authorization", format!("Bearer {key}"));
     match protocol {
-        Protocol::Messages => vec![
-            bearer,
-            ("x-api-key", key.to_owned()),
-            ("anthropic-version", "2023-06-01".to_owned()),
-        ],
+        Protocol::Messages => {
+            vec![bearer, ("x-api-key", key.to_owned()), ("anthropic-version", "2023-06-01".to_owned())]
+        }
         Protocol::Gemini => vec![("x-goog-api-key", key.to_owned())],
         Protocol::Chat | Protocol::Responses => vec![bearer],
     }
@@ -184,11 +171,7 @@ fn normalize(input: &str) -> Result<(String, String), String> {
     if trimmed.contains(['?', '#']) {
         return Err("地址不能带查询参数或 #".to_owned());
     }
-    let mut base = if trimmed.contains("://") {
-        trimmed.to_owned()
-    } else {
-        format!("https://{trimmed}")
-    };
+    let mut base = if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
     let authority_start = base.find("://").map_or(0, |i| i + 3);
     while let Some(rest) = KNOWN_SUFFIXES.iter().find_map(|s| base.strip_suffix(s)) {
         let rest = rest.trim_end_matches('/');
@@ -220,19 +203,12 @@ fn ends_with_version(base: &str) -> bool {
 }
 
 fn parse_models(value: &Value) -> Option<Vec<String>> {
-    let list = value
-        .get("data")
-        .or_else(|| value.get("models"))
-        .unwrap_or(value)
-        .as_array()?;
+    let list = value.get("data").or_else(|| value.get("models")).unwrap_or(value).as_array()?;
     Some(
         list.iter()
             .filter_map(|item| {
-                item.as_str().or_else(|| {
-                    ["id", "name", "slug"]
-                        .iter()
-                        .find_map(|k| item.get(k).and_then(Value::as_str))
-                })
+                item.as_str()
+                    .or_else(|| ["id", "name", "slug"].iter().find_map(|k| item.get(k).and_then(Value::as_str)))
             })
             .map(|id| id.strip_prefix("models/").unwrap_or(id).to_owned())
             .collect(),
@@ -271,11 +247,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
             Ok(reply) => {
                 out.responded = true;
                 out.rejected |= reply.status == 401;
-                let parsed = if reply.ok() {
-                    reply.json().as_ref().and_then(parse_models)
-                } else {
-                    None
-                };
+                let parsed = if reply.ok() { reply.json().as_ref().and_then(parse_models) } else { None };
                 if let Some(models) = parsed {
                     out.models = models;
                     out.versioned = versioned;
@@ -320,9 +292,7 @@ fn pick_model(protocol: Protocol, models: &[String]) -> Option<&str> {
         Protocol::Chat | Protocol::Responses => None,
     };
     family
-        .and_then(|f| {
-            chat().find(|m| m.rsplit('/').next().is_some_and(|name| name.starts_with(f)))
-        })
+        .and_then(|f| chat().find(|m| m.rsplit('/').next().is_some_and(|name| name.starts_with(f))))
         .or_else(|| chat().next())
         .map(String::as_str)
 }
@@ -332,10 +302,7 @@ fn endpoint_url(protocol: Protocol, prefix: &str, model: Option<&str>) -> String
         Protocol::Chat => format!("{prefix}/chat/completions"),
         Protocol::Responses => format!("{prefix}/responses"),
         Protocol::Messages => format!("{prefix}/messages"),
-        Protocol::Gemini => format!(
-            "{prefix}/models/{}:generateContent",
-            model.unwrap_or("gemini-2.5-flash")
-        ),
+        Protocol::Gemini => format!("{prefix}/models/{}:generateContent", model.unwrap_or("gemini-2.5-flash")),
     }
 }
 
@@ -415,13 +382,7 @@ async fn probe(
     probed
 }
 
-async fn generate(
-    client: &HttpClient,
-    protocol: Protocol,
-    prefix: &str,
-    model: &str,
-    key: &str,
-) -> Sent {
+async fn generate(client: &HttpClient, protocol: Protocol, prefix: &str, model: &str, key: &str) -> Sent {
     let messages = json!([{"role": "user", "content": "hi"}]);
     let body = match protocol {
         Protocol::Chat | Protocol::Messages => {
@@ -441,16 +402,12 @@ async fn generate(
     };
     let reply = post(body).await?;
     // Some models reject the usual output limit field; retry once in the form they accept.
-    let rejects = |field: &str| {
-        reply.status == 400 && String::from_utf8_lossy(&reply.body).contains(field)
-    };
+    let rejects = |field: &str| reply.status == 400 && String::from_utf8_lossy(&reply.body).contains(field);
     match protocol {
         Protocol::Chat if rejects("max_completion_tokens") => {
             post(json!({"model": model, "messages": messages, "max_completion_tokens": 16})).await
         }
-        Protocol::Responses if rejects("max_output_tokens") => {
-            post(json!({"model": model, "input": "hi"})).await
-        }
+        Protocol::Responses if rejects("max_output_tokens") => post(json!({"model": model, "input": "hi"})).await,
         _ => Ok(reply),
     }
 }
@@ -460,13 +417,7 @@ struct Resolved {
     reply: Option<Reply>,
 }
 
-async fn resolve(
-    client: &HttpClient,
-    protocol: Protocol,
-    probed: &Probed,
-    model: Option<&str>,
-    key: &str,
-) -> Resolved {
+async fn resolve(client: &HttpClient, protocol: Protocol, probed: &Probed, model: Option<&str>, key: &str) -> Resolved {
     let done = |status, prefix: &str, reason: String, reply| Resolved {
         endpoint: Endpoint { protocol, status, prefix: prefix.to_owned(), reason },
         reply,
@@ -543,8 +494,7 @@ async fn balance(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
                 .and_then(|r| r.json())
         }
     };
-    let (deepseek, sub2api) =
-        tokio::join!(get(format!("{base}/user/balance")), get(format!("{base}/v1/usage")));
+    let (deepseek, sub2api) = tokio::join!(get(format!("{base}/user/balance")), get(format!("{base}/v1/usage")));
     if let Some(body) = deepseek {
         let quota: Vec<Quota> = body
             .get("balance_infos")
@@ -554,10 +504,7 @@ async fn balance(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
             .filter_map(|info| {
                 let total = info.get("total_balance").and_then(amount)?;
                 let currency = info.get("currency").and_then(Value::as_str).unwrap_or("?");
-                Some(Quota {
-                    label: format!("账户余额 · {currency}"),
-                    value: format!("{total:.2}"),
-                })
+                Some(Quota { label: format!("账户余额 · {currency}"), value: format!("{total:.2}") })
             })
             .collect();
         if !quota.is_empty() {
@@ -585,14 +532,12 @@ fn vendor(host: &str, models: &[String]) -> &'static str {
         ("googleapis.com", "gemini"),
     ];
     if let Some((_, name)) = HOSTS.iter().find(|(domain, _)| host.ends_with(domain)) {
-        return *name;
+        return name;
     }
     if models.iter().any(|m| m.contains("codex")) {
         return "codex";
     }
-    let all = |starts: &[&str]| {
-        !models.is_empty() && models.iter().all(|m| starts.iter().any(|s| m.starts_with(s)))
-    };
+    let all = |starts: &[&str]| !models.is_empty() && models.iter().all(|m| starts.iter().any(|s| m.starts_with(s)));
     if all(&["deepseek"]) {
         "deepseek"
     } else if all(&["claude"]) {
@@ -642,27 +587,19 @@ pub async fn discover(client: &HttpClient, base_url: &str, key: &str) -> Result<
     let mut resolved = [r_chat, r_responses, r_messages, r_gemini];
 
     // One endpoint refusing the key is not proof the key is wrong: gateways differ in which header they read.
-    let key_refused = list.rejected
-        || probes
-            .iter()
-            .any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
+    let key_refused = list.rejected || probes.iter().any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
     if key_refused && !resolved.iter().any(|r| r.endpoint.status == Availability::Yes) {
         return Err("密钥无效：上游返回 401".to_owned());
     }
 
     let mut hidden_tokens = None;
     let mut latency_ms = None;
-    if let Some(first) = resolved
-        .iter_mut()
-        .find(|r| r.endpoint.status == Availability::Yes)
-    {
+    if let Some(first) = resolved.iter_mut().find(|r| r.endpoint.status == Availability::Yes) {
         let protocol = first.endpoint.protocol;
         let sent = match first.reply.take() {
             Some(reply) => Some(Ok(reply)),
             None => match pick_model(protocol, models) {
-                Some(model) => {
-                    Some(generate(client, protocol, &first.endpoint.prefix, model, key).await)
-                }
+                Some(model) => Some(generate(client, protocol, &first.endpoint.prefix, model, key).await),
                 None => None,
             },
         };
@@ -694,10 +631,8 @@ pub async fn discover(client: &HttpClient, base_url: &str, key: &str) -> Result<
     }
 
     let vendor = vendor(&host, models).to_owned();
-    let checked_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| format!("系统时间异常：{e}"))?
-        .as_millis() as i64;
+    let checked_at_ms =
+        SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| format!("系统时间异常：{e}"))?.as_millis() as i64;
     Ok(Discovery {
         base_url: base,
         vendor,

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use elainahub::Gateway;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const ROUNDS: usize = 5;
 const CHUNKS: usize = 200;
@@ -116,21 +116,22 @@ fn mock_reply(conn: &mut Conn, stream: bool) -> io::Result<()> {
         cache-control: no-cache\r\n";
     if !stream {
         let body = r#"{"id":"chatcmpl-bench","object":"chat.completion","model":"bench","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":1,"total_tokens":13}}"#;
-        let response = format!(
-            "{HEADERS}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-            body.len()
-        );
+        let response =
+            format!("{HEADERS}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
         return conn.stream.write_all(response.as_bytes());
     }
-    let head =
-        format!("{HEADERS}content-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n");
+    let head = format!("{HEADERS}content-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n");
     conn.stream.write_all(head.as_bytes())?;
     let chunk = |data: &str| format!("{:x}\r\n{data}\r\n", data.len());
-    let delta = chunk("data: {\"id\":\"chatcmpl-bench\",\"object\":\"chat.completion.chunk\",\"model\":\"bench-stream\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token \"}}]}\n\n");
+    let delta = chunk(
+        "data: {\"id\":\"chatcmpl-bench\",\"object\":\"chat.completion.chunk\",\"model\":\"bench-stream\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token \"}}]}\n\n",
+    );
     for _ in 0..CHUNKS - 1 {
         conn.stream.write_all(delta.as_bytes())?;
     }
-    let last = chunk("data: {\"model\":\"bench-stream\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":199}}\n\ndata: [DONE]\n\n");
+    let last = chunk(
+        "data: {\"model\":\"bench-stream\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":199}}\n\ndata: [DONE]\n\n",
+    );
     conn.stream.write_all(last.as_bytes())?;
     conn.stream.write_all(b"0\r\n\r\n")
 }
@@ -169,9 +170,7 @@ fn start_mock() -> io::Result<String> {
 }
 
 fn request(addr: &str, auth: &str, model: &str, size: usize, stream: bool) -> Vec<u8> {
-    let prefix = format!(
-        r#"{{"model":"{model}","stream":{stream},"messages":[{{"role":"user","content":""#
-    );
+    let prefix = format!(r#"{{"model":"{model}","stream":{stream},"messages":[{{"role":"user","content":""#);
     let suffix = r#""}]}"#;
     let fill = size.saturating_sub(prefix.len() + suffix.len());
     let body = format!("{prefix}{}{suffix}", "x".repeat(fill));
@@ -212,11 +211,7 @@ fn percentile(v: &mut [f64], p: usize) -> f64 {
 fn row(name: &str, direct: &mut [f64], gateway: &mut [f64]) {
     let (d50, d99) = (percentile(direct, 50), percentile(direct, 99));
     let (g50, g99) = (percentile(gateway, 50), percentile(gateway, 99));
-    println!(
-        "| {name} | {d50:.1} | {d99:.1} | {g50:.1} | {g99:.1} | {:.1} | {:.1} |",
-        g50 - d50,
-        g99 - d99
-    );
+    println!("| {name} | {d50:.1} | {d99:.1} | {g50:.1} | {g99:.1} | {:.1} | {:.1} |", g50 - d50, g99 - d99);
 }
 
 #[cfg(windows)]
@@ -257,14 +252,7 @@ fn memory() -> Result<(f64, f64), String> {
     Err("只支持在 Windows 上读取进程内存".into())
 }
 
-fn admin(
-    conn: &mut Conn,
-    addr: &str,
-    token: &str,
-    method: &str,
-    path: &str,
-    body: &str,
-) -> Result<Value, String> {
+fn admin(conn: &mut Conn, addr: &str, token: &str, method: &str, path: &str, body: &str) -> Result<Value, String> {
     let req = format!(
         "{method} {path} HTTP/1.1\r\nhost: {addr}\r\nx-elaina-admin: {token}\r\n\
          content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
@@ -280,9 +268,7 @@ fn admin(
 }
 
 fn log_bytes(dir: &Path) -> io::Result<u64> {
-    std::fs::read_dir(dir.join("log"))?
-        .map(|e| e.and_then(|e| e.metadata()).map(|m| m.len()))
-        .sum()
+    std::fs::read_dir(dir.join("log"))?.map(|e| e.and_then(|e| e.metadata()).map(|m| m.len())).sum()
 }
 
 fn run(dir: &Path) -> Result<(), String> {
@@ -290,16 +276,11 @@ fn run(dir: &Path) -> Result<(), String> {
     let mock = start_mock().map_err(io_err)?;
     let before = memory()?;
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map_err(io_err)?
-        .port();
+    let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(io_err)?.port();
     let gateway = Gateway::start(dir.to_path_buf(), Some(format!("127.0.0.1:{port}")))?;
     let url = gateway.url();
-    let (addr, token) = url
-        .strip_prefix("http://")
-        .and_then(|u| u.split_once("/#t="))
-        .ok_or_else(|| "网关地址格式不符".to_string())?;
+    let (addr, token) =
+        url.strip_prefix("http://").and_then(|u| u.split_once("/#t=")).ok_or_else(|| "网关地址格式不符".to_string())?;
     let idle = memory()?;
 
     let mut control = Conn::connect(addr).map_err(io_err)?;
