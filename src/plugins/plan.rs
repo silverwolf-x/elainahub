@@ -289,7 +289,7 @@ impl Plugins {
                 continue;
             }
             start(&self.core, &row, row.settings.clone())
-                .map_err(|why| format!("插件 {} 不收这份设置，没有保存。{why}", row.id))?;
+                .map_err(|why| format!("插件 {} 不收这份设置，没有保存：{}", row.id, why.trim_start_matches("启动失败：")))?;
         }
         Ok(())
     }
@@ -435,7 +435,7 @@ fn start_or_default(core: &Arc<Core>, row: &Row) -> Result<Instance, String> {
         let Some(manifest) = &row.manifest else { return Err(why) };
         let (defaults, _) = manifest.settings(&Default::default())?;
         let plugin = start(core, row, defaults)?;
-        let said = format!("配置里的设置没有用上，先按默认设置运行。{why}");
+        let said = format!("配置里的设置没有用上，先按默认设置运行：{}", why.trim_start_matches("启动失败："));
         plugin.complain(&said);
         core.event(&row.id, "error", "", &said);
         Ok(plugin)
