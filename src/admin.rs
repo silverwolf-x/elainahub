@@ -6,6 +6,7 @@ mod phone;
 mod plugins;
 mod query;
 mod state;
+mod trial;
 mod upstreams;
 
 use std::sync::Arc;
@@ -290,6 +291,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
             Ok(json!({ "revision": app.config().revision }))
         }
 
+        ("POST", ["try"]) => trial::run(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
         ("POST", ["upstreams"]) => upstreams::add(app, parse(body)?),
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),

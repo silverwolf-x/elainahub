@@ -50,7 +50,7 @@ pub struct ParsedTry {
 
 pub struct Parsed {
     pub id: u64,
-    pub origin: Option<Origin>,
+    pub origin: Origin,
     pub time_ms: i64,
     pub client: Arc<str>,
     pub protocol: Protocol,

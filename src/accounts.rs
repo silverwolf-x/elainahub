@@ -10,13 +10,14 @@ use tokio::sync::Notify;
 
 use crate::config::{Channel, is_reference};
 use crate::discover::{self, AuthHeader};
+use crate::ledger::Payer;
 use crate::secrets::Secrets;
 use crate::types::{
-    AccountConfig, AccountKind, AccountStatus, AccountView, Decision, HealthRow, LimitView, Protocol, QuotaWindow,
-    Scope, Secret,
+    AccountConfig, AccountKind, AccountStatus, AccountView, Decision, HealthRow, LimitView, Origin, Protocol,
+    QuotaWindow, Scope, Secret,
 };
 use crate::upstream::Upstreams;
-use crate::{now_ms, oauth, rules};
+use crate::{App, now_ms, oauth, rules};
 
 mod cooling;
 mod health;
@@ -763,7 +764,7 @@ impl Pool {
     }
 
     /// 测试账号，返回给人看的结果。登录账号查用量接口，不耗额度；API 密钥判断不了时才发一个最小请求。
-    pub async fn test(&self, id: u32) -> Result<String, String> {
+    pub(crate) async fn test(&self, app: &Arc<App>, id: u32) -> Result<String, String> {
         let a = self.find(id)?;
         match a.kind {
             AccountKind::ClientLogin => Err("这个账号用客户端自己的登录，网关没有凭据可以测".into()),
@@ -777,8 +778,9 @@ impl Pool {
                 let auth = self.auth(&a).await.map_err(|e| e.to_string())?;
                 let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
                 let client = self.0.upstreams.for_account(&channel, &a)?;
-                let result =
-                    discover::check_key(&client, &channel, |protocol, headers| auth.apply(protocol, headers)).await;
+                let payer = Payer::of(app, Origin::Test, &channel, id);
+                let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
+                let result = discover::check_key(&client, &channel, &payer, &apply).await;
                 match &result {
                     Ok(_) => a.revive(),
                     Err(why) => a.state().last_error = self.0.secrets.mask(why.clone()),
