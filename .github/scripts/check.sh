@@ -1,4 +1,4 @@
-# 检查、测试和快速发布构建。用法：check.sh restore，再 check.sh job_名字，最后 check.sh save。
+# 检查、测试和发布构建。用法：check.sh restore，再 check.sh job_名字，最后 check.sh save。
 # target/ 连同增量数据跨运行复用。cargo 按修改时间判断要不要重编，而检出的文件时间都是现在，
 # 所以存缓存时记下每个文件的 git 哈希，恢复后把没变的文件和目录改回很早的时间。
 set -euo pipefail
@@ -92,7 +92,9 @@ job_lint() {
 }
 
 job_test() {
-  run_tests --workspace --tests --features sample
+  run_tests --workspace --tests --features sample || return 1
+  # 文档测试只在完整运行里跑。
+  if [[ $LTO != off ]]; then cargo test --workspace --doc --features sample; fi
 }
 
 # 一个插件都不带。
@@ -103,31 +105,45 @@ job_bare() {
   return $failed
 }
 
-# 慢的检查：默认插件逐个去掉，再跑文档测试。
+# 默认插件逐个去掉。组合分给几台机器，参数是“第几台/共几台”。每种组合只编译一次，不用增量。
 job_rest() {
   local all left kept failed=0
+  export CARGO_INCREMENTAL=0
   all=$(cargo metadata --no-deps --format-version 1 |
     jq -r '.packages[] | select(.name == "elainahub") | .features.default[]' | tr -d '\r')
-  for left in $all; do
+  for left in $(awk -v n="${1#*/}" -v i="${1%/*}" 'NR % n == i % n' <<< "$all"); do
     kept=$(tr ' ' '\n' <<< "$all" | sed "/^$left$/d" | paste -sd,)
     echo "::group::没有 $left"
     cargo clippy --no-default-features --features "$kept" --all-targets -- -D warnings || failed=1
     echo "::endgroup::"
   done
-  cargo test --workspace --doc --features sample || failed=1
   return $failed
 }
 
-# 发布参数，但不做 LTO，只证明能编译。
+# LTO 由工作流给。off：推送 s1，只证明能编译。thin：进 main 之前。fat：发布，参数全按 Cargo.toml。
+release() {
+  if [[ $LTO != fat ]]; then export CARGO_PROFILE_RELEASE_LTO=$LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; fi
+  # 增量编译和 LTO 不能同时用。用户拿到的程序用系统自带的链接器。
+  if [[ $LTO != off ]]; then
+    export CARGO_INCREMENTAL=0
+    unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
+  fi
+  cargo build --release "$@"
+}
+
 job_exe() {
-  cargo build --release --bin elainahub --example bench
+  release --bin elainahub
+}
+
+job_bench() {
+  release --example bench
 }
 
 # 清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。
 job_dll() {
   local dir id
   sed -i '/^\[lib\]$/a crate-type = ["cdylib"]' plugins/*/Cargo.toml
-  cargo build --release --workspace --exclude elainahub --exclude elaina-plugin --features dll
+  release --workspace --exclude elainahub --exclude elaina-plugin --features dll
   git checkout -q plugins
   mkdir -p dist/plugins
   for dir in plugins/*/; do
@@ -136,4 +152,4 @@ job_dll() {
   done
 }
 
-"$1"
+"$@"
