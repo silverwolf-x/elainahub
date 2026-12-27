@@ -160,6 +160,32 @@ fn total(row: &Stmt<'_>, at: i32) -> Total {
     Total { usd: (real(row, at + 1) > unpriced).then(|| real(row, at) / NANO), unpriced: unpriced as u64 }
 }
 
+/// 别名挪了家时，旧账单记在当时的官方名下，用量却按今天的名字归，次数和钱会分成两行。
+/// 这里查出这样的名字对，把两个并成一行。返回的表：今天的名字到并到的那个名字。
+/// 一次查询，O(时间段内的尝试数)。过了保留期的尝试查不到，那部分还按今天的名字归。
+pub fn joined(
+    db: &Db,
+    (from_ms, to_ms): (i64, i64),
+    current: &dyn Fn(String) -> String,
+) -> Result<HashMap<String, String>, DbError> {
+    let first_id = |hour: i64| Value::Int((hour * HOUR_MS) << 10);
+    let range = [first_id(from_ms.div_euclid(HOUR_MS)), first_id(to_ms.div_euclid(HOUR_MS) + 1)];
+    let sql = "SELECT DISTINCT model_sent, official FROM attempt
+        WHERE request_id >= ?1 AND request_id < ?2 AND official IS NOT NULL";
+    let mut map: HashMap<String, String> = HashMap::new();
+    for (sent, billed) in db.rows(sql, &range, |r| (r.text(0), r.text(1)))? {
+        let (sent, billed) = (current(sent), current(billed));
+        let to = map.get(&sent).cloned().unwrap_or(sent);
+        let from = map.get(&billed).cloned().unwrap_or_else(|| billed.clone());
+        if from != to {
+            map.values_mut().filter(|name| **name == from).for_each(|name| name.clone_from(&to));
+            map.insert(billed, to.clone());
+            map.insert(from, to);
+        }
+    }
+    Ok(map)
+}
+
 /// 给用量汇总的每一行填上花费，`rename` 要和取用量时的一样。花费按每次尝试记，用量记在最后一次上，
 /// 所以换过渠道或模型的请求会让花费多出几格；那几格单独成行，合计才不会少。
 pub fn usage(

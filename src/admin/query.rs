@@ -196,9 +196,17 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
     let to = now_ms();
     let snapshot = app.snapshot();
     // 用量按发出的名字存，花费按官方名存，读的时候都归到官方名。
-    let rename = |key: String| match snapshot.routes.index.official(&key).filter(|_| by == UsageBy::Model) {
+    let current = |key: String| match snapshot.routes.index.official(&key).filter(|_| by == UsageBy::Model) {
         Some(official) => official.to_string(),
         None => key,
+    };
+    let joined = match by {
+        UsageBy::Model => app.store.read(|db| cost::joined(db, (from, to), &current))?,
+        _ => Default::default(),
+    };
+    let rename = |key: String| {
+        let name = current(key);
+        joined.get(&name).cloned().unwrap_or(name)
     };
     let mut items = app.store.usage(by, (from, to), &rename)?;
     app.store.read(|db| cost::usage(db, &snapshot.plugins, by, (from, to), &rename, &mut items))?;

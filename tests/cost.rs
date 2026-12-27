@@ -324,6 +324,10 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     moved.tries.push(Try { seq: 2, channel_id: 2, ..last.clone() });
     moved.tries.push(Try { seq: 3, ..last });
     records.push(moved);
+    // 别名挪了家：账单记在当时的官方名下，用量按今天的名字归，两边要并在同一行。
+    let mut shifted = record(3, "shifted-alias", samples[0].0, &plugins);
+    shifted.tries[0].official = Some("claude-sonnet-4-5".into());
+    records.push(shifted);
     let store = Store::open(&dir, secrets.clone()).expect("store");
     store.configure(StorageConfig::default(), rules, plugins.clone());
     let count = records.len();
@@ -402,8 +406,16 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Client] {
         let range = (items[0].time_ms - HOUR, items[0].time_ms);
-        let mut rows = store.usage(by, range, &rename).expect("usage");
-        store.read(|db| cost::usage(db, &plugins, by, range, &rename, &mut rows)).expect("cost");
+        let joined = store.read(|db| cost::joined(db, range, &rename)).expect("joined");
+        let one = |key: String| {
+            let name = rename(key);
+            joined.get(&name).cloned().unwrap_or(name)
+        };
+        let mut rows = store.usage(by, range, &one).expect("usage");
+        store.read(|db| cost::usage(db, &plugins, by, range, &one, &mut rows)).expect("cost");
+        if by == UsageBy::Model {
+            assert!(rows.iter().all(|r| r.requests > 0), "{rows:?}");
+        }
         assert_eq!(rows.iter().map(|r| r.requests).sum::<u64>(), count as u64, "{by:?}");
         let sum: i64 = rows.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum();
         assert_eq!((sum, rows.iter().filter_map(|r| r.unpriced).sum::<u64>()), (spent, 1), "{by:?}");
