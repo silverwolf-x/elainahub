@@ -549,12 +549,14 @@ try {
     }
 
     # The banners on screen now; the system forgets a tray notification once it is gone.
-    # The database is copied first, because Windows keeps it open.
+    # The database is copied first, because Windows keeps it open. Not its -shm: Windows locks parts of that,
+    # and SQLite rebuilds it from the -wal.
     function Get-Toasts {
         $store = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Notifications'
         $copy = Join-Path $env:RUNNER_TEMP 'toasts'
-        New-Item -ItemType Directory -Force $copy | Out-Null
-        Copy-Item (Join-Path $store 'wpndatabase.db*') $copy -Force
+        if (Test-Path $copy) { Remove-Item $copy -Recurse -Force }
+        New-Item -ItemType Directory $copy | Out-Null
+        Get-ChildItem $store -Filter 'wpndatabase.db*' | Where-Object Name -NotLike '*-shm' | Copy-Item -Destination $copy
         $read = Join-Path $env:RUNNER_TEMP 'toasts.py'
         "import sqlite3, sys`nfor row in sqlite3.connect(sys.argv[1]).execute('SELECT Payload FROM Notification'): print(row[0].decode('utf-8', 'replace') if isinstance(row[0], bytes) else row[0])" | Set-Content $read -Encoding utf8
         (python -I -X utf8 $read (Join-Path $copy 'wpndatabase.db')) -join "`n"
