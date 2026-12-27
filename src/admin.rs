@@ -1,5 +1,6 @@
 //! 管理 API。
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -70,6 +71,11 @@ fn allowed(headers: &HeaderMap) -> bool {
         && headers.get(ORIGIN).is_none_or(|origin| {
             origin.to_str().is_ok_and(|o| o.strip_prefix("http://") == Some(host))
         })
+}
+
+fn host_port(headers: &HeaderMap) -> u16 {
+    let host = headers.get(HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    host.rsplit_once(':').and_then(|(_, port)| port.parse().ok()).unwrap_or(80)
 }
 
 fn key_tail(key: &str) -> String {
@@ -202,6 +208,8 @@ fn patch_channel(app: &App, id: u32, patch: ChannelPatch) -> Result<Value, Failu
     if !app.config().channels.iter().any(|c| c.id == id) {
         return Err(missing());
     }
+    // A cooldown earned with the old key or endpoints says nothing about the new ones.
+    let stale_health = key.is_some() || patch.discovery.is_some();
     app.update(|config| {
         let at = config.channels.iter().position(|c| c.id == id).ok_or("渠道不存在")?;
         let channel = &mut config.channels[at];
@@ -231,6 +239,9 @@ fn patch_channel(app: &App, id: u32, patch: ChannelPatch) -> Result<Value, Failu
         Ok(())
     })
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if stale_health {
+        app.health.reset(id);
+    }
     app.warm();
     Ok(json!({}))
 }
@@ -248,7 +259,23 @@ fn delete_channel(app: &App, id: u32) -> Result<Value, Failure> {
     Ok(json!({}))
 }
 
-fn patch_settings(app: &App, patch: SettingsPatch) -> Result<Value, Failure> {
+/// A saved address that fails at the next start leaves no window to repair it from.
+fn check_listen(listen: &str, live_port: u16) -> Result<(), Failure> {
+    let address: SocketAddr = listen.parse().map_err(|_| bad("监听地址格式应为 IP:端口"))?;
+    // The window always connects to 127.0.0.1.
+    if !matches!(address.ip(), IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST || ip.is_unspecified())
+        || address.port() == 0
+    {
+        return Err(bad("监听地址只能是 127.0.0.1:端口 或 0.0.0.0:端口"));
+    }
+    // The port serving this request is ours, so binding it again would always fail.
+    if address.port() != live_port {
+        TcpListener::bind(address).map_err(|e| bad(format!("无法监听 {listen}：{e}")))?;
+    }
+    Ok(())
+}
+
+fn patch_settings(app: &App, patch: SettingsPatch, live_port: u16) -> Result<Value, Failure> {
     let client_key = match patch.client_key.as_deref() {
         None => None,
         Some("regenerate") => {
@@ -257,9 +284,7 @@ fn patch_settings(app: &App, patch: SettingsPatch) -> Result<Value, Failure> {
         Some(_) => return Err(bad("client_key 只接受 regenerate")),
     };
     if let Some(listen) = &patch.listen {
-        listen
-            .parse::<std::net::SocketAddr>()
-            .map_err(|_| bad("监听地址格式应为 IP:端口"))?;
+        check_listen(listen, live_port)?;
     }
     let restart_required = app
         .update(|config| {
@@ -309,7 +334,9 @@ async fn dispatch(app: &App, request: Request<Incoming>) -> Result<Value, Failur
             app.health.reset(id(n)?);
             Ok(json!({}))
         }
-        (&Method::PATCH, ["settings"]) => patch_settings(app, parse(&body)?),
+        (&Method::PATCH, ["settings"]) => {
+            patch_settings(app, parse(&body)?, host_port(&parts.headers))
+        }
         _ => Err(missing()),
     }
 }
