@@ -400,7 +400,6 @@ const EN = {
   '没有读到结果': 'No result yet',
   '密钥无效': 'Invalid key',
   '还没测过': 'Not checked yet',
-  '正在检测…': 'Checking…',
   '排队等检测…': 'Waiting to be checked…',
   '检测没成功，原因见上面的提示。': 'The check did not succeed. See the notice above.',
   '花费未知': 'cost unknown',
