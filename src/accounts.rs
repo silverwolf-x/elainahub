@@ -13,11 +13,11 @@ use crate::config::{Channel, is_reference};
 use crate::discover::{self, AuthHeader};
 use crate::ledger::Payer;
 use crate::secrets::Secrets;
-use crate::types::{
+use crate::types::{ResetCredits, 
     AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
     QuotaWindow, Scope, Secret, Stop,
 };
-use crate::upstream::Upstreams;
+use crate::upstream::{HttpClient, Upstreams};
 use crate::{App, now_ms, oauth, rules};
 
 mod cooling;
@@ -248,6 +248,8 @@ struct State {
     usage_checked_ms: i64,
     usage_failed: u32,
     usage_error: String,
+    plan_expires_ms: Option<i64>,
+    reset_credits: Option<ResetCredits>,
     /// `requests` 和 `errors` 属于哪一天（UTC）。
     day: i64,
     requests: u64,
@@ -338,6 +340,7 @@ impl Account {
                 (old.last_used_ms, old.day, old.requests, old.errors);
             (state.usage_checked_ms, state.usage_failed) = (old.usage_checked_ms, old.usage_failed);
             state.usage_error.clone_from(&old.usage_error);
+            (state.plan_expires_ms, state.reset_credits) = (old.plan_expires_ms, old.reset_credits);
         }
         state.token.obtained_ms = now_ms();
         let expires_ms = match &secret {
@@ -578,6 +581,8 @@ impl Account {
             balance: s.balance.clone(),
             usage_checked_ms: s.usage_checked_ms,
             usage_error: s.usage_error.clone(),
+            plan_expires_ms: s.plan_expires_ms,
+            reset_credits: s.reset_credits,
             inflight: self.inflight.load(Relaxed),
             token_expires_at_ms,
             last_error: s.last_error.clone(),
@@ -894,6 +899,9 @@ impl Pool {
                 Ok(windows) => {
                     a.revive();
                     a.windows(windows, 0, now_ms());
+                    if a.kind == AccountKind::Codex {
+                        self.codex_extras(&a, &client).await;
+                    }
                     return Ok(());
                 }
                 Err((401, _)) if !renewed => {
@@ -903,6 +911,39 @@ impl Pool {
                 Err((_, why)) => return Err(why),
             }
         }
+    }
+
+    /// 订阅到期和重置券。查不到记为空。
+    async fn codex_extras(&self, a: &Arc<Account>, client: &HttpClient) {
+        let subject = match &read(&a.live).secret {
+            Some(Secret::OAuth(t)) => t.subject.clone(),
+            _ => return,
+        };
+        let Ok(auth) = self.auth(a).await else { return };
+        let mut headers = HeaderMap::new();
+        auth.apply(Protocol::Messages, &mut headers);
+        let (expires, credits) = tokio::join!(
+            oauth::subscription(client, headers.clone(), &subject),
+            oauth::reset_credits(client, headers)
+        );
+        let mut state = a.state();
+        (state.plan_expires_ms, state.reset_credits) = (expires, credits);
+    }
+
+    /// 用户确认后用掉一张重置券，然后马上查用量。
+    pub async fn use_reset_credit(&self, id: u32) -> Result<String, String> {
+        let a = self.find(id)?;
+        if a.kind != AccountKind::Codex {
+            return Err("只有 Codex 登录账号有重置券".into());
+        }
+        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
+        let client = self.0.upstreams.for_account(&channel, &a)?;
+        let auth = self.auth(&a).await.map_err(|e| e.to_string())?;
+        let mut headers = HeaderMap::new();
+        auth.apply(Protocol::Messages, &mut headers);
+        let code = oauth::consume_reset_credit(&client, headers).await?;
+        let after = self.usage(id).await.err().map(|why| format!("；刷新额度失败：{why}")).unwrap_or_default();
+        Ok(format!("上游回复：{code}{after}"))
     }
 
     /// 测试账号，返回给人看的结果。登录账号查用量接口，不耗额度；API 密钥判断不了时才发一个最小请求。

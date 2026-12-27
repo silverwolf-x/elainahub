@@ -332,6 +332,14 @@ pub struct LimitView {
     pub reason: String,
 }
 
+/// Codex 账号手里的额度重置券。
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ResetCredits {
+    pub available: u64,
+    /// 最早到期的一张。
+    pub expires_ms: Option<i64>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AccountView {
     pub id: u32,
@@ -359,6 +367,9 @@ pub struct AccountView {
     /// 登录账号最近一次查官方用量的时间（0 是还没查过）和失败原因。
     pub usage_checked_ms: i64,
     pub usage_error: String,
+    /// 订阅到期时间和重置券。查不到是空，不当成 0。
+    pub plan_expires_ms: Option<i64>,
+    pub reset_credits: Option<ResetCredits>,
     pub inflight: u32,
     pub token_expires_at_ms: Option<i64>,
     pub last_error: String,

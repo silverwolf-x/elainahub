@@ -70,6 +70,9 @@ function accountRow(channel, account, guard) {
     (account.limited || []).map(limit => h('span.sub.wrap', { key: limit.what }, t('{0} 暂时不用，{1}恢复', limit.what, until(limit.until_ms)))),
     health(account.recent),
     quota(account.windows),
+    account.plan_expires_ms && h('span.sub', t('订阅到 {0}', moment(account.plan_expires_ms))),
+    account.reset_credits && h('span.sub', t('重置券 {0} 张', account.reset_credits.available)),
+    account.usage_error && h('span.err.sub.wrap', t('额度查询失败：{0}', account.usage_error)),
     account.kind === 'api_key' && balanceLine(account),
     account.kind === 'codex' && guardLine(account, guard),
     account.status.state === 'needs_login' && subscription(account) && h('div', h('button', { onclick: () => loginDialog(channel.id, account.kind) }, t('重新登录'))),
@@ -142,7 +145,15 @@ function accountDialog(channelId, id) {
         quota(account.windows), trouble(key),
         h('div.row', 
           ['cooling', 'restricted', 'needs_login'].includes(account.status.state) || account.limited?.length ? act('reset', t('清掉冷却'), t('马上再试这个账号')) : null,
-          subscription(account) && [act('usage', t('查额度'), t('问官方还剩多少，不耗额度')), act('refresh', t('刷新令牌')), h('button', { onclick: () => loginDialog(channelId, account.kind) }, t('重新登录'))],
+          subscription(account) && [act('usage', t('查额度'), t('问官方还剩多少，不耗额度')), act('refresh', t('刷新令牌')),
+            account.reset_credits?.available > 0 && h('button', { onclick: async () => {
+              if (!await ask({ title: t('用一张重置券'), text: t('用掉就收不回来。确定现在用吗？'), yes: t('用一张'), danger: false })) return;
+              await run(key, async () => {
+                const { message } = await api('POST', 'accounts/' + id + '/reset-credit');
+                await refresh();
+                toast(message);
+              });
+            } }, t('用重置券')), h('button', { onclick: () => loginDialog(channelId, account.kind) }, t('重新登录'))],
           pluginActions('account', { account: id, channel: channelId })),
         form('edit' + id, [
           { path: path('label'), type: 'text', label: t('名称'), value: account.label },
