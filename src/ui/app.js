@@ -108,7 +108,8 @@ function paint() {
     else if (op.shown) ops.delete(key);
   }
   leftovers = [...ops.entries()].filter(([key, op]) => op.error && !seen.has(key)).map(([key]) => trouble(key));
-  morph(document.getElementById('nav'), locked ? [] : [h('b', 'elainahub'), ...Object.entries(PAGES).map(([name, [label]]) => h('a', { href: to(name), 'aria-current': name === route.page && 'page' }, icon(name), label())),
+  morph(document.getElementById('nav'), locked ? [] : [h('b', 'elainahub'), ...Object.entries(PAGES).map(([name, [label]]) => h('a', { href: to(name), 'aria-current': name === route.page && 'page' }, icon(name), label(),
+    name === 'settings' && state && get('update', 3600000).data?.newer && h('i.dot.warn', { title: t('有新版本') }))),
     h('div.foot', h('span', state ? 'v' + state.version : ''))]);
   morph(document.getElementById('notices'), kids(notices()).filter(node => node.nodeType === 1));
   morph(document.getElementById('page'), [page]);
