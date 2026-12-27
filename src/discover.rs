@@ -248,13 +248,16 @@ struct ModelList {
 }
 
 async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<ModelList, String> {
-    let mut common = auth_headers(Protocol::Messages, key);
+    let shared = auth_headers(Protocol::Messages, key);
+    // Google rejects an API key sent as a Bearer token, so its path gets its own header only.
     let google = auth_headers(Protocol::Gemini, key);
-    let attempts = [
-        (format!("{base}/v1/models"), false),
-        (format!("{base}/models"), true),
-        (format!("{base}/v1beta/models"), false),
-    ];
+    let urls = [format!("{base}/v1/models"), format!("{base}/models"), format!("{base}/v1beta/models")];
+    // All at once, so a silent upstream costs one timeout and not three.
+    let (v1, bare, v1beta) = tokio::join!(
+        send(client, Method::GET, &urls[0], &shared, Bytes::new(), PROBE_TIMEOUT),
+        send(client, Method::GET, &urls[1], &shared, Bytes::new(), PROBE_TIMEOUT),
+        send(client, Method::GET, &urls[2], &google, Bytes::new(), PROBE_TIMEOUT),
+    );
     let mut out = ModelList {
         models: Vec::new(),
         versioned: ends_with_version(base),
@@ -262,12 +265,8 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         rejected: false,
         responded: false,
     };
-    for (index, (url, versioned)) in attempts.iter().enumerate() {
-        // Google rejects an API key sent as a Bearer token, so the last attempt uses its own header only.
-        if index == 2 {
-            common = google.clone();
-        }
-        let sent = send(client, Method::GET, url, &common, Bytes::new(), PROBE_TIMEOUT).await;
+    let mut unreachable = None;
+    for (sent, versioned) in [(v1, false), (bare, true), (v1beta, false)] {
         let problem = match sent {
             Ok(reply) => {
                 out.responded = true;
@@ -279,7 +278,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
                 };
                 if let Some(models) = parsed {
                     out.models = models;
-                    out.versioned = *versioned;
+                    out.versioned = versioned;
                     out.problem = None;
                     return Ok(out);
                 }
@@ -291,16 +290,21 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
                     reply.describe(key)
                 }
             }
-            Err(failure) if failure.connect => {
-                return Err(format!("无法连接上游：{}", failure.message));
+            Err(failure) => {
+                if failure.connect {
+                    unreachable.get_or_insert_with(|| failure.message.clone());
+                }
+                failure.message
             }
-            Err(failure) => failure.message,
         };
         if out.problem.is_none() {
             out.problem = Some(problem);
         }
     }
-    Ok(out)
+    match unreachable {
+        Some(message) if !out.responded => Err(format!("无法连接上游：{message}")),
+        _ => Ok(out),
+    }
 }
 
 fn pick_model(protocol: Protocol, models: &[String]) -> Option<&str> {
@@ -539,7 +543,9 @@ async fn balance(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
                 .and_then(|r| r.json())
         }
     };
-    if let Some(body) = get(format!("{base}/user/balance")).await {
+    let (deepseek, sub2api) =
+        tokio::join!(get(format!("{base}/user/balance")), get(format!("{base}/v1/usage")));
+    if let Some(body) = deepseek {
         let quota: Vec<Quota> = body
             .get("balance_infos")
             .and_then(Value::as_array)
@@ -558,7 +564,7 @@ async fn balance(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
             return quota;
         }
     }
-    let Some(body) = get(format!("{base}/v1/usage")).await else {
+    let Some(body) = sub2api else {
         return Vec::new();
     };
     let Some(left) = body.get("remaining").or_else(|| body.get("balance")).and_then(amount) else {
