@@ -178,6 +178,9 @@ impl Tap {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     self.log.tap(data);
+                } else {
+                    // 尾部字段是最后一帧，hyper 发完就不再轮询。
+                    self.log.record().aborted = false;
                 }
             }
             Poll::Ready(Some(Err(e))) => {
@@ -434,10 +437,11 @@ pub(crate) async fn forward(
         let response = match sent {
             Ok(Ok(response)) => response,
             failed => {
-                // 请求体没收全是客户端的问题，不算渠道失败，也没有完整内容可以重试。
+                // 客户端中途断开：不算渠道失败，也没有完整内容可以重试。状态留 0，表示没等到响应。
                 if let Some(reason) = upload.failed() {
                     let message = format!("读取请求体失败：{reason}");
-                    return reject(log, StatusCode::BAD_REQUEST, message);
+                    log.record().error.clone_from(&message);
+                    return gateway_error(StatusCode::BAD_REQUEST, &message);
                 }
                 let message = match failed {
                     Ok(Err(e)) => format!("上游连接失败：{}", error_chain(&e)),

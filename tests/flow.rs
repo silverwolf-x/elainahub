@@ -144,12 +144,16 @@ fn failover_stream_usage_and_restart() {
     let key = api.admin(&gateway, "GET", "/api/state", json!(null))["client_key"].as_str().expect("key").to_owned();
 
     let base = gateway.url().split_once("/#t=").expect("url").0.to_owned();
-    let sent = r#"{"messages":[{"role":"user","content":"\"model\""}],"model":"my-alias","stream":true}"#;
+    // 大到要分多次收，重放和替换模型名时要跨块。
+    let sent = format!(
+        r#"{{"messages":[{{"role":"user","content":"\"model\"{}"}}],"model":"my-alias","stream":true}}"#,
+        "x".repeat(300_000)
+    );
     let (status, received) = api.send(
         "POST",
         &format!("{base}/v1/messages"),
         &[("x-api-key", &key), ("content-type", "application/json")],
-        sent.to_owned(),
+        sent.clone(),
     );
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
