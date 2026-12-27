@@ -1,0 +1,784 @@
+//! 协议转换的一致性用例，来自 docs/research/01-protocol.md 第 4 节的 15 类，外加历史推理、自定义工具、跨厂商签名。
+//! 全部经过插件的函数表，和主程序调用时一样。再把五个开关逐个关掉：只有归它管的用例会变。
+use std::ffi::c_void;
+
+use elaina_plugin::{
+    ConvertView, Headers, Host, List, Out, RequestView, Str, This, VTable, Value as Cell, Visit, event, op, status,
+};
+use serde_json::{Value, json};
+
+const CHAT: u8 = 0;
+const RESPONSES: u8 = 1;
+const MESSAGES: u8 = 2;
+const GEMINI: u8 = 3;
+
+type Check = Result<(), String>;
+
+macro_rules! same {
+    ($left:expr, $right:expr) => {
+        let (left, right) = (&$left, &$right);
+        if left != right {
+            return Err(format!("第 {} 行：\n  得到 {left:?}\n  应为 {right:?}", line!()));
+        }
+    };
+}
+
+macro_rules! holds {
+    ($what:expr, $($seen:tt)*) => {
+        if !$what {
+            return Err(format!("第 {} 行：{} 不成立：{}", line!(), stringify!($what), format!($($seen)*)));
+        }
+    };
+}
+
+#[derive(Default)]
+struct Sink {
+    bytes: Vec<u8>,
+    losses: Vec<String>,
+    error: String,
+}
+
+extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, _b: Str<'_>) {
+    // SAFETY: `ctx` 是 `out` 里的 `Sink`，调用期间有效。
+    let sink = unsafe { &mut *ctx.cast::<Sink>() };
+    let text = || a.text().unwrap_or_default().to_owned();
+    match op {
+        op::BYTES => sink.bytes.extend(a.bytes().unwrap_or_default()),
+        op::LOSS => sink.losses.push(text()),
+        op::ERROR => sink.error = text(),
+        _ => sink.error = format!("转换插件用了操作 {op}"),
+    }
+}
+
+fn out(sink: &mut Sink) -> Out {
+    Out { ctx: (&raw mut *sink).cast(), put }
+}
+
+extern "C" fn log(_: *const c_void, _: u8, _: Str<'_>) {}
+extern "C" fn query(_: *const c_void, _: Str<'_>, _: List<'_, Cell<'_>>, _: Out) -> u8 {
+    status::FAILED
+}
+extern "C" fn no_header(_: *const c_void, _: Str<'_>) -> Str<'static> {
+    Str::NONE
+}
+extern "C" fn no_headers(_: *const c_void, _: Visit, _: *mut c_void) {}
+
+struct Kit {
+    table: &'static VTable,
+    plugin: This,
+}
+
+struct Turn<'k> {
+    kit: &'k Kit,
+    state: *mut c_void,
+    /// 发给上游的正文。
+    raw: String,
+    sent: Value,
+    losses: Vec<String>,
+}
+
+impl Kit {
+    fn new(settings: &Value) -> Kit {
+        let table = translate::ENTRY.vtable;
+        let host = Host { size: 0, ctx: std::ptr::null(), log, query };
+        let mut sink = Sink::default();
+        let plugin = (table.create)(&host, settings.to_string().as_str().into(), &out(&mut sink));
+        assert!(!plugin.is_null(), "{}", sink.error);
+        Kit { table, plugin }
+    }
+
+    fn open(&self, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
+        let request = RequestView {
+            size: 0,
+            protocol: from,
+            operation: 0,
+            agent: 0,
+            class: 0,
+            complete: 1,
+            stream: stream.into(),
+            id: 1,
+            client: Str::NONE,
+            model: Str::NONE,
+            session: 0,
+            effort: Str::NONE,
+            tier: Str::NONE,
+            top_p: f64::NAN,
+            body_bytes: body.len() as u64,
+            path: Str::NONE,
+            headers: Headers { ctx: std::ptr::null(), get: no_header, each: no_headers },
+            models: List::new(&[]),
+        };
+        let view = ConvertView {
+            size: 0,
+            from,
+            to,
+            stream: stream.into(),
+            request: &request,
+            quirks: "{}".into(),
+            model: model.into(),
+            body: body.into(),
+        };
+        let mut sink = Sink::default();
+        let state = self.table.convert_open.expect("convert_open")(self.plugin, &view, &out(&mut sink));
+        if state.is_null() {
+            return Err(sink.error);
+        }
+        let raw = String::from_utf8(sink.bytes).map_err(|e| e.to_string())?;
+        let sent = serde_json::from_str(&raw).map_err(|e| format!("{e}：{raw}"))?;
+        Ok(Turn { kit: self, state, raw, sent, losses: sink.losses })
+    }
+}
+
+impl Drop for Kit {
+    fn drop(&mut self) {
+        (self.table.destroy)(self.plugin);
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.kit.table.convert_close.expect("convert_close")(self.kit.plugin, self.state);
+    }
+}
+
+impl Turn<'_> {
+    fn event(&mut self, kind: u8, name: &str, data: &str) -> Result<String, String> {
+        let mut sink = Sink::default();
+        let run = self.kit.table.convert_event.expect("convert_event");
+        let code = run(self.kit.plugin, self.state, kind, name.into(), data.into(), &out(&mut sink));
+        self.losses.append(&mut sink.losses);
+        if code != status::OK {
+            return Err(sink.error);
+        }
+        String::from_utf8(sink.bytes).map_err(|e| e.to_string())
+    }
+
+    fn sse(&mut self, data: &Value) -> Result<Vec<Value>, String> {
+        let name = data["type"].as_str().unwrap_or_default();
+        parse(&self.event(event::SSE, name, &data.to_string())?)
+    }
+
+    /// 上游逐个发完这些事件，然后关上连接。
+    fn play(&mut self, events: &[Value]) -> Result<Vec<Value>, String> {
+        let mut seen = Vec::new();
+        for data in events {
+            seen.extend(self.sse(data)?);
+        }
+        seen.extend(parse(&self.event(event::END, "", "")?)?);
+        Ok(seen)
+    }
+
+    fn whole(&mut self, body: &Value) -> Result<Value, String> {
+        let text = self.event(event::BODY, "", &body.to_string())?;
+        serde_json::from_str(&text).map_err(|e| format!("{e}：{text}"))
+    }
+}
+
+/// 拆开写给客户端的流。有事件名时必须和 `type` 相同。
+fn parse(text: &str) -> Result<Vec<Value>, String> {
+    let mut events = Vec::new();
+    for frame in text.split_terminator("\n\n") {
+        let (name, data) = match frame.split_once('\n') {
+            Some((name, data)) => (name.strip_prefix("event: "), data),
+            None => (None, frame),
+        };
+        let data = data.strip_prefix("data: ").ok_or_else(|| format!("不是 SSE：{frame}"))?;
+        let value =
+            if data == "[DONE]" { json!(data) } else { serde_json::from_str(data).map_err(|e| e.to_string())? };
+        if name.is_some() && name != value["type"].as_str() {
+            return Err(format!("事件名和 type 不同：{frame}"));
+        }
+        events.push(value);
+    }
+    Ok(events)
+}
+
+fn texts(events: &[Value], kind: &str, path: &str) -> String {
+    events.iter().filter(|e| e["type"] == kind).filter_map(|e| e.pointer(path)).filter_map(Value::as_str).collect()
+}
+
+/// Messages 客户端收完流之后手里的内容块。
+fn blocks(events: &[Value]) -> Vec<Value> {
+    let mut all: Vec<Value> = Vec::new();
+    let mut args = String::new();
+    for event in events {
+        let delta = &event["delta"];
+        match event["type"].as_str().unwrap_or_default() {
+            "content_block_start" => all.push(event["content_block"].clone()),
+            "content_block_delta" => {
+                let last = all.last_mut().expect("block");
+                for key in ["text", "thinking", "signature"] {
+                    if let Some(more) = delta[key].as_str() {
+                        last[key] = json!(last[key].as_str().unwrap_or_default().to_owned() + more);
+                    }
+                }
+                args.push_str(delta["partial_json"].as_str().unwrap_or_default());
+            }
+            "content_block_stop" if !args.is_empty() => {
+                all.last_mut().expect("block")["input"] =
+                    serde_json::from_str(&std::mem::take(&mut args)).expect("tool input");
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+fn chunk(delta: &Value) -> Value {
+    json!({"id": "c1", "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": null}]})
+}
+
+fn chat_end(reason: &str) -> Value {
+    json!({"id": "c1", "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
+}
+
+fn chat_call(index: u64, id: &str, name: &str, args: &str) -> Value {
+    chunk(&json!({"tool_calls": [{"index": index, "id": id, "type": "function",
+        "function": {"name": name, "arguments": args}}]}))
+}
+
+fn chat_args(index: u64, args: &str) -> Value {
+    chunk(&json!({"tool_calls": [{"index": index, "function": {"arguments": args}}]}))
+}
+
+fn messages(parts: &[Value]) -> Value {
+    json!({"model": "a", "max_tokens": 64, "stream": true, "messages": parts,
+        "tools": [{"name": "run", "input_schema": {"type": "object", "properties": {"n": {"type": "integer"}}}}]})
+}
+
+fn ask(client: u8) -> String {
+    match client {
+        RESPONSES => json!({"model": "a", "input": "hi"}),
+        GEMINI => json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+        _ => json!({"model": "a", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}),
+    }
+    .to_string()
+}
+
+/// 上一轮的内容加上工具结果，组成下一轮。
+fn next_turn(content: &[Value]) -> String {
+    let id = content.iter().find_map(|b| b["id"].as_str()).unwrap_or_default();
+    messages(&[
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": content}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}),
+    ])
+    .to_string()
+}
+
+fn claude(blocks: &[Value]) -> Vec<Value> {
+    let mut events = vec![json!({"type": "message_start", "message": {"id": "msg_1", "model": "m",
+        "usage": {"input_tokens": 3, "output_tokens": 1}}})];
+    for (index, block) in blocks.iter().enumerate() {
+        let (start, deltas) = match block["type"].as_str().unwrap_or_default() {
+            "thinking" => (
+                json!({"type": "thinking", "thinking": "", "signature": ""}),
+                vec![
+                    json!({"type": "thinking_delta", "thinking": block["thinking"]}),
+                    json!({"type": "signature_delta", "signature": block["signature"]}),
+                ],
+            ),
+            "tool_use" => (
+                json!({"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}),
+                vec![json!({"type": "input_json_delta", "partial_json": block["input"].to_string()})],
+            ),
+            _ => (json!({"type": "text", "text": ""}), vec![json!({"type": "text_delta", "text": block["text"]})]),
+        };
+        events.push(json!({"type": "content_block_start", "index": index, "content_block": start}));
+        events.extend(deltas.iter().map(|d| json!({"type": "content_block_delta", "index": index, "delta": d})));
+        events.push(json!({"type": "content_block_stop", "index": index}));
+    }
+    events.push(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}}));
+    events.push(json!({"type": "message_stop"}));
+    events
+}
+
+/// 1. 签名逐字节还给出具它的厂商，两种客户端都一样。
+fn seal_returns(kit: &Kit) -> Check {
+    let seal = "gAAAA+/=_-\"x";
+    let mut turn = kit.open((MESSAGES, RESPONSES), "gpt-5.6", true, &ask(MESSAGES))?;
+    let item = json!({"type": "reasoning", "id": "rs_1", "encrypted_content": seal});
+    let call = json!({"type": "function_call", "call_id": "c1", "name": "run", "arguments": "{\"n\":1}"});
+    let seen = turn.play(&[
+        json!({"type": "response.created", "response": {"id": "r", "model": "m"}}),
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning"}}),
+        json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "想"}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        json!({"type": "response.output_item.added", "output_index": 1, "item": call}),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": call}),
+        json!({"type": "response.completed", "response": {"usage": {"input_tokens": 1, "output_tokens": 2}}}),
+    ])?;
+    let content = blocks(&seen);
+    same!(content[0]["signature"], json!(format!("elaina:openai:{seal}")));
+    let next = kit.open((MESSAGES, RESPONSES), "gpt-5.6", true, &next_turn(&content))?;
+    same!(next.sent["input"][1]["encrypted_content"], json!(seal));
+    same!(next.sent["input"][1]["summary"][0]["text"], json!("想"));
+
+    let thinking = json!({"type": "thinking", "thinking": "想\"过\"", "signature": "EqQB+/="});
+    let tool = json!({"type": "tool_use", "id": "toolu_1", "name": "run", "input": {"n": 1}});
+    let mut turn = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &ask(RESPONSES))?;
+    let seen = turn.play(&claude(&[thinking.clone(), tool.clone()]))?;
+    let mut input = vec![json!({"type": "message", "role": "user", "content": "hi"})];
+    input.extend(seen.last().and_then(|e| e["response"]["output"].as_array()).cloned().unwrap_or_default());
+    input.push(json!({"type": "function_call_output", "call_id": "toolu_1", "output": "ok"}));
+    let body = json!({"model": "a", "input": input}).to_string();
+    let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &body)?;
+    same!(next.sent["messages"][1]["content"], json!([thinking, tool]));
+    Ok(())
+}
+
+/// 2. Gemini 写在调用上的签名，下一轮回到同一个调用上。
+fn gemini_seal_returns(kit: &Kit) -> Check {
+    let mut turn = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &ask(MESSAGES))?;
+    let part = json!({"functionCall": {"name": "run", "args": {"n": 1}}, "thoughtSignature": "Gx+/="});
+    let seen = turn.play(&[
+        json!({"candidates": [{"content": {"parts": [{"text": "想", "thought": true}]}}]}),
+        json!({"candidates": [{"content": {"parts": [part]}, "finishReason": "STOP"}]}),
+    ])?;
+    let content = blocks(&seen);
+    let next = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &next_turn(&content))?;
+    same!(next.sent["contents"][1]["parts"], json!([part]));
+    same!(next.sent["contents"][2]["parts"][0]["functionResponse"]["name"], json!("run"));
+    Ok(())
+}
+
+/// 3. 客户端把推理弄丢了，带工具的那一轮仍要有这个字段。
+fn lost_reasoning_is_empty(kit: &Kit) -> Check {
+    let content = [json!({"type": "tool_use", "id": "c1", "name": "run", "input": {"n": 1}})];
+    let next = kit.open((MESSAGES, CHAT), "deepseek-v4", true, &next_turn(&content))?;
+    same!(next.sent["messages"][1]["reasoning_content"], json!(""));
+    Ok(())
+}
+
+/// 4. 推理的三种字段名都读得懂。同一段给了几遍时只取一遍。
+fn reasoning_names(kit: &Kit) -> Check {
+    for delta in [
+        json!({"reasoning_content": "想"}),
+        json!({"reasoning": "想"}),
+        json!({"reasoning_details": [{"type": "reasoning.text", "text": "想"}]}),
+        json!({"reasoning_content": "想", "reasoning": "想", "reasoning_details": [{"text": "想"}]}),
+        json!({"content": "<think>想</think>"}),
+    ] {
+        let mut turn = kit.open((MESSAGES, CHAT), "m", true, &ask(MESSAGES))?;
+        let content = blocks(&turn.play(&[chunk(&delta), chunk(&json!({"content": "答"})), chat_end("stop")])?);
+        same!((content.len(), &content[0]["thinking"], &content[1]["text"]), (2, &json!("想"), &json!("答")));
+    }
+    Ok(())
+}
+
+/// 5. 每个增量当场写出，不等签名，也不等结束。
+fn nothing_held_back(kit: &Kit) -> Check {
+    for client in [CHAT, RESPONSES, MESSAGES, GEMINI] {
+        let mut turn = kit.open((client, if client == CHAT { MESSAGES } else { CHAT }), "m", true, &ask(client))?;
+        for word in ["一", "二", "三"] {
+            for key in ["reasoning_content", "content"] {
+                let kind = if key == "content" { "text" } else { "thinking" };
+                let data = if client == CHAT {
+                    let delta = json!({"type": format!("{kind}_delta"), kind: word});
+                    json!({"type": "content_block_delta", "index": 0, "delta": delta})
+                } else {
+                    chunk(&json!({ key: word }))
+                };
+                let seen = turn.event(event::SSE, data["type"].as_str().unwrap_or_default(), &data.to_string())?;
+                holds!(seen.contains(word), "{seen}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 6. 块的次序和类型同上游一致。
+fn order_is_kept(kit: &Kit) -> Check {
+    let mut turn = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &ask(RESPONSES))?;
+    let seen = turn.play(&claude(&[
+        json!({"type": "text", "text": "先说"}),
+        json!({"type": "thinking", "thinking": "再想", "signature": "s"}),
+        json!({"type": "tool_use", "id": "t1", "name": "run", "input": {}}),
+        json!({"type": "text", "text": "后说"}),
+    ]))?;
+    let done: Vec<(&Value, &Value)> = seen
+        .iter()
+        .filter(|e| e["type"] == "response.output_item.done")
+        .map(|e| (&e["output_index"], &e["item"]["type"]))
+        .collect();
+    same!(json!(done), json!([[0, "message"], [1, "reasoning"], [2, "function_call"], [3, "message"]]));
+    Ok(())
+}
+
+/// 7. 每个调用恰好一个结果，次序相同，紧跟在调用后面。
+fn calls_are_answered(kit: &Kit) -> Check {
+    let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "run", "input": {}});
+    let result = |id: &str, text: &str| json!({"type": "tool_result", "tool_use_id": id, "content": text});
+    let body = messages(&[
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": [call("a"), call("b"), call("c")]}),
+        json!({"role": "user", "content": [result("b", "B"), {"type": "text", "text": "go"}, result("a", "A"),
+            result("a", "A2"), result("z", "Z")]}),
+    ]);
+    let turn = kit.open((MESSAGES, CHAT), "m", true, &body.to_string())?;
+    let seen: Vec<Value> = turn.sent["messages"].as_array().into_iter().flatten().skip(2).cloned().collect();
+    same!(
+        json!(seen),
+        json!([
+            {"role": "tool", "tool_call_id": "a", "content": "A"},
+            {"role": "tool", "tool_call_id": "b", "content": "B"},
+            {"role": "tool", "tool_call_id": "c", "content": "[no result]"},
+            {"role": "user", "content": "go"},
+        ])
+    );
+    Ok(())
+}
+
+/// 8. 两个并行工具的参数交错到达，还原后完全一致。
+fn parallel_calls(kit: &Kit) -> Check {
+    let script = [
+        chat_call(0, "a", "run", ""),
+        chat_args(0, "{\"n\":"),
+        chat_call(1, "b", "run", "{\"n\""),
+        chat_args(0, "1}"),
+        chat_args(1, ":2}"),
+        chat_end("tool_calls"),
+    ];
+    let mut turn = kit.open((MESSAGES, CHAT), "m", true, &ask(MESSAGES))?;
+    same!(
+        json!(blocks(&turn.play(&script)?)),
+        json!([{"type": "tool_use", "id": "a", "name": "run", "input": {"n": 1}},
+            {"type": "tool_use", "id": "b", "name": "run", "input": {"n": 2}}])
+    );
+    let mut turn = kit.open((GEMINI, CHAT), "m", true, &ask(GEMINI))?;
+    let seen = turn.play(&script)?;
+    let calls: Vec<&Value> =
+        seen.iter().filter_map(|e| e.pointer("/candidates/0/content/parts/0/functionCall")).collect();
+    same!(
+        json!(calls),
+        json!([{"id": "a", "name": "run", "args": {"n": 1}}, {"id": "b", "name": "run", "args": {"n": 2}}])
+    );
+    Ok(())
+}
+
+/// 9. 工具的 schema 一个字节不变，键的次序也不变。没有参数的工具也说得清。
+fn schema_is_untouched(kit: &Kit) -> Check {
+    let schema = r#"{"type":"object","properties":{"zeta":{"type":"array","items":{"type":"array","items":{"type":"string"}}},"type":{"type":"string","enum":["b","a"]}},"required":["zeta"],"additionalProperties":false}"#;
+    let body = format!(
+        r#"{{"model":"a","max_tokens":9,"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"name":"z","input_schema":{schema}}},{{"name":"a","input_schema":{{}}}}]}}"#
+    );
+    for (upstream, bare) in [
+        (CHAT, "/tools/1/function/parameters"),
+        (RESPONSES, "/tools/1/parameters"),
+        (GEMINI, "/tools/0/functionDeclarations/1/parametersJsonSchema"),
+    ] {
+        let turn = kit.open((MESSAGES, upstream), "m", false, &body)?;
+        holds!(turn.raw.contains(schema), "{}", turn.raw);
+        same!(turn.sent.pointer(bare), Some(&json!({"type": "object", "properties": {}})));
+    }
+    Ok(())
+}
+
+/// 10. 六个断点裁成四个，留下最后的，有效期也留着。
+fn cache_marks(kit: &Kit) -> Check {
+    let mark = json!({"type": "ephemeral"});
+    let long = json!({"type": "ephemeral", "ttl": "1h"});
+    let text = |text: &str, mark: &Value| json!({"type": "text", "text": text, "cache_control": mark});
+    let call = json!({"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}});
+    let body = json!({
+        "model": "a",
+        "messages": [
+            {"role": "system", "content": [text("一", &mark), text("二", &long)]},
+            {"role": "user", "content": [text("三", &mark)]},
+            {"role": "assistant", "content": null, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": "四", "cache_control": mark},
+            {"role": "user", "content": [text("五", &long)]},
+        ],
+        "tools": [{"type": "function", "function": {"name": "run", "parameters": {}}, "cache_control": mark}],
+    });
+    let turn = kit.open((CHAT, MESSAGES), "claude-opus-5", false, &body.to_string())?;
+    same!(turn.raw.matches("cache_control").count(), 4);
+    for (path, wanted) in [
+        ("/system/0/cache_control", None),
+        ("/system/1/cache_control", Some(&long)),
+        ("/tools/0/cache_control", Some(&mark)),
+        ("/messages/0/content/0/cache_control", None),
+        ("/messages/2/content/0/cache_control", Some(&mark)),
+        ("/messages/2/content/1/cache_control", Some(&long)),
+    ] {
+        same!((path, turn.sent.pointer(path)), (path, wanted));
+    }
+    let top = json!({"model": "a", "messages": [{"role": "user", "content": "hi"}], "cache_control": long});
+    let turn = kit.open((CHAT, MESSAGES), "claude-opus-5", false, &top.to_string())?;
+    same!(turn.sent["cache_control"], long);
+    Ok(())
+}
+
+/// 11. 事件次序合乎协议：开头一次，块成对，结尾一次。
+fn event_grammar(kit: &Kit) -> Check {
+    let script = [
+        chunk(&json!({"role": "assistant", "content": ""})),
+        chunk(&json!({"reasoning_content": "想"})),
+        chunk(&json!({"content": "答"})),
+        chat_call(0, "a", "run", "{\"n\":1}"),
+        chat_end("tool_calls"),
+    ];
+    let mut turn = kit.open((MESSAGES, CHAT), "m", true, &ask(MESSAGES))?;
+    let kinds: Vec<String> = turn
+        .play(&script)?
+        .iter()
+        .map(|e| e["type"].as_str().unwrap_or_default().replace("content_block_", ""))
+        .filter(|kind| kind != "delta")
+        .collect();
+    same!(kinds.join(" "), "message_start start stop start stop start stop message_delta message_stop");
+    let mut turn = kit.open((RESPONSES, CHAT), "m", true, &ask(RESPONSES))?;
+    let seen = turn.play(&script)?;
+    let numbers: Vec<Option<u64>> = seen.iter().map(|e| e["sequence_number"].as_u64()).collect();
+    same!(numbers, (0..seen.len() as u64).map(Some).collect::<Vec<_>>());
+    let count = |kind: &str| seen.iter().filter(|e| e["type"] == kind).count();
+    let counts = ["response.created", "response.output_item.added", "response.output_item.done"].map(count);
+    same!(counts, [1, 3, 3]);
+    same!(seen.last().map(|e| &e["type"]), Some(&json!("response.completed")));
+    let mut turn = kit.open((CHAT, MESSAGES), "claude-opus-5", true, &ask(CHAT))?;
+    let seen = turn.play(&claude(&[json!({"type": "text", "text": "答"})]))?;
+    same!(seen[0]["choices"][0]["delta"]["role"], json!("assistant"));
+    same!(seen.last(), Some(&json!("[DONE]")));
+    Ok(())
+}
+
+/// 12. 结尾的快照等于增量累加的结果。
+fn snapshot_is_complete(kit: &Kit) -> Check {
+    let mut turn = kit.open((RESPONSES, CHAT), "m", true, &ask(RESPONSES))?;
+    let seen = turn.play(&[
+        chunk(&json!({"reasoning_content": "想\n"})),
+        chunk(&json!({"reasoning_content": "\"完\""})),
+        chunk(&json!({"content": "答"})),
+        chunk(&json!({"content": "\\案"})),
+        chat_call(0, "a", "run", "{\"n\""),
+        chat_args(0, ":1}"),
+        chat_end("tool_calls"),
+    ])?;
+    let output = &seen.last().ok_or("没有事件")?["response"]["output"];
+    let deltas = |kind: &str| json!(texts(&seen, kind, "/delta"));
+    same!(output[0]["summary"][0]["text"], deltas("response.reasoning_summary_text.delta"));
+    same!(output[1]["content"][0]["text"], deltas("response.output_text.delta"));
+    same!(output[2]["arguments"], deltas("response.function_call_arguments.delta"));
+    same!(output[2]["arguments"], json!("{\"n\":1}"));
+    Ok(())
+}
+
+/// 13. 流断在半路时报错，不补假的结束。上游自己报的错也传下去。
+fn cut_is_an_error(kit: &Kit) -> Check {
+    for client in [CHAT, RESPONSES, MESSAGES, GEMINI] {
+        for upstream in [CHAT, RESPONSES, MESSAGES, GEMINI].into_iter().filter(|u| *u != client) {
+            let half = json!({"type": "text_delta", "text": "半"});
+            let first = match upstream {
+                CHAT => chunk(&json!({"content": "半"})),
+                RESPONSES => json!({"type": "response.output_text.delta", "output_index": 0, "delta": "半"}),
+                MESSAGES => json!({"type": "content_block_delta", "index": 0, "delta": half}),
+                _ => json!({"candidates": [{"content": {"parts": [{"text": "半"}]}}]}),
+            };
+            let failure = match upstream {
+                RESPONSES => json!({"type": "response.failed", "response": {"error": {"message": "炸了"}}}),
+                MESSAGES => json!({"type": "error", "error": {"message": "炸了"}}),
+                _ => json!({"error": {"message": "炸了"}}),
+            };
+            for (kind, data, why) in [
+                (event::END, String::new(), "断开"),
+                (event::CUT, "网断了".to_owned(), "网断了"),
+                (event::SSE, failure.to_string(), "炸了"),
+            ] {
+                let mut turn = kit.open((client, upstream), "m", true, &ask(client))?;
+                turn.sse(&first)?;
+                let end = turn.event(kind, "", &data)? + &turn.event(event::END, "", "")?;
+                holds!(end.contains(why) && end.contains("error"), "{client}<{upstream} {end}");
+                for fake in ["message_stop", "[DONE]", "response.completed", "finishReason"] {
+                    holds!(!end.contains(fake), "{client}<{upstream} {end}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 14. 用量写在哪里都读得到，缓存命中的部分不重复计。
+fn usage_is_right(kit: &Kit) -> Check {
+    let usage = json!({"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 60},
+        "completion_tokens_details": {"reasoning_tokens": 5}});
+    let text = chunk(&json!({"content": "答"}));
+    let with = |mut event: Value, path: &str| {
+        event.pointer_mut(path).expect("path")["usage"] = usage.clone();
+        event
+    };
+    for script in [
+        vec![text.clone(), with(chat_end("stop"), "")],
+        vec![text.clone(), chat_end("stop"), json!({"id": "c1", "choices": [], "usage": usage})],
+        vec![text, with(chat_end("stop"), "/choices/0")],
+    ] {
+        let mut turn = kit.open((MESSAGES, CHAT), "m", true, &ask(MESSAGES))?;
+        let seen = turn.play(&script)?;
+        let end = seen.iter().find(|e| e["type"] == "message_delta").ok_or("没有 message_delta")?;
+        let counts = ["input_tokens", "cache_read_input_tokens", "output_tokens"].map(|k| end["usage"][k].as_u64());
+        same!(counts, [Some(40), Some(60), Some(20)]);
+        let mut turn = kit.open((RESPONSES, CHAT), "m", true, &ask(RESPONSES))?;
+        let seen = turn.play(&script)?;
+        let end = &seen.last().ok_or("没有事件")?["response"]["usage"];
+        same!((&end["input_tokens"], &end["total_tokens"]), (&json!(100), &json!(120)));
+        same!(end["input_tokens_details"]["cached_tokens"], json!(60));
+    }
+    Ok(())
+}
+
+/// 15. 丢掉的字段一个不漏，没丢的一个不报。同协议只换模型名。
+fn losses_are_told(kit: &Kit) -> Check {
+    let body = json!({
+        "model": "a", "max_tokens": 9, "top_k": 5, "temperature": 0.5,
+        "context_management": {"edits": [{"type": "x"}]},
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "citations": [{"a": 1}]}]}],
+        "tools": [{"name": "run", "input_schema": {"type": "object"}, "eager_input_streaming": true}],
+    });
+    let mut turn = kit.open((MESSAGES, CHAT), "m", false, &body.to_string())?;
+    turn.losses.sort();
+    same!(
+        turn.losses,
+        ["context_management", "messages[].content[].citations", "thinking", "tools[].eager_input_streaming", "top_k"]
+    );
+    let raw = "{ \"messages\" : [{\"role\":\"user\",\"content\":\"a\\/b\"}],  \"model\":\"a\", \"x\":1.50 }";
+    let turn = kit.open((MESSAGES, MESSAGES), "b", false, raw)?;
+    same!(turn.raw, raw.replace("\"a\"", "\"b\""));
+    same!(turn.losses, Vec::<String>::new());
+    Ok(())
+}
+
+/// 16. 没有签名的推理，下一轮原样放回去。
+fn reasoning_comes_back(kit: &Kit) -> Check {
+    let script = [
+        chunk(&json!({"reasoning_content": "想\n"})),
+        chunk(&json!({"reasoning_content": "好了"})),
+        chat_call(0, "c1", "run", "{\"n\":1}"),
+        chat_end("tool_calls"),
+    ];
+    let mut turn = kit.open((MESSAGES, CHAT), "deepseek-v4", true, &ask(MESSAGES))?;
+    let content = blocks(&turn.play(&script)?);
+    let next = kit.open((MESSAGES, CHAT), "deepseek-v4", true, &next_turn(&content))?;
+    same!(next.sent["messages"][1]["reasoning_content"], json!("想\n好了"));
+    let mut turn = kit.open((RESPONSES, CHAT), "kimi-k3", true, &ask(RESPONSES))?;
+    let seen = turn.play(&script)?;
+    let body = json!({"model": "a", "input": seen.last().ok_or("没有事件")?["response"]["output"]});
+    let next = kit.open((RESPONSES, CHAT), "kimi-k3", true, &body.to_string())?;
+    same!(next.sent["messages"][0]["reasoning_content"], json!("想\n好了"));
+    Ok(())
+}
+
+/// 17. apply_patch 经过别的协议往返一次，逐字节相同，流式和非流式都是。
+fn custom_tool_round_trip(kit: &Kit) -> Check {
+    let patch = "*** Begin Patch\n*** Update File: a\\b.rs\n-\t\"旧\"\n+\t'新' \u{1F600}\u{1}\n*** End Patch\n";
+    let body = json!({
+        "model": "a", "input": "hi",
+        "tools": [{"type": "custom", "name": "apply_patch", "description": "改文件",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: begin"}}],
+    });
+    let args = json!({ "input": patch }).to_string();
+    // 有的上游把非 ASCII 字符写成转义，表情是一对代理。
+    let escaped = args.replace('\u{1F600}', &["", "ud83d", "uDE00"].join("\\")).replace('旧', &["", "u65e7"].join("\\"));
+    for (upstream, args) in [(CHAT, &args), (CHAT, &escaped), (MESSAGES, &args), (MESSAGES, &escaped)] {
+        let pieces: Vec<String> = args.chars().collect::<Vec<_>>().chunks(3).map(|c| c.iter().collect()).collect();
+        let tool = json!({"type": "tool_use", "id": "c1", "name": "apply_patch", "input": {}});
+        let mut script = vec![if upstream == CHAT {
+            chat_call(0, "c1", "apply_patch", "")
+        } else {
+            json!({"type": "content_block_start", "index": 0, "content_block": tool})
+        }];
+        script.extend(pieces.iter().map(|piece| {
+            if upstream == CHAT {
+                return chat_args(0, piece);
+            }
+            let delta = json!({"type": "input_json_delta", "partial_json": piece});
+            json!({"type": "content_block_delta", "index": 0, "delta": delta})
+        }));
+        let whole = if upstream == CHAT {
+            script.push(chat_end("tool_calls"));
+            json!({"choices": [{"message": {"tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "apply_patch", "arguments": args}}]}, "finish_reason": "tool_calls"}]})
+        } else {
+            script.push(json!({"type": "content_block_stop", "index": 0}));
+            script.push(json!({"type": "message_stop"}));
+            json!({"content": [{"type": "tool_use", "id": "c1", "name": "apply_patch", "input": {"input": patch}}],
+                "stop_reason": "tool_use"})
+        };
+        let mut turn = kit.open((RESPONSES, upstream), "m", true, &body.to_string())?;
+        holds!(turn.raw.contains("start: begin"), "{}", turn.raw);
+        let seen = turn.play(&script)?;
+        same!(texts(&seen, "response.custom_tool_call_input.delta", "/delta"), patch);
+        same!(texts(&seen, "response.custom_tool_call_input.done", "/input"), patch);
+        let streamed = seen.last().ok_or("没有事件")?["response"]["output"][0].clone();
+        let mut turn = kit.open((RESPONSES, upstream), "m", false, &body.to_string())?;
+        let item = turn.whole(&whole)?["output"][0].clone();
+        for item in [streamed, item] {
+            same!((&item["type"], &item["call_id"]), (&json!("custom_tool_call"), &json!("c1")));
+            same!(item["input"], json!(patch));
+            let mut next = body.clone();
+            next["input"] = json!([item, {"type": "custom_tool_call_output", "call_id": "c1", "output": "done"}]);
+            let turn = kit.open((RESPONSES, upstream), "m", true, &next.to_string())?;
+            let sent = &turn.sent["messages"][0];
+            let input = match sent["tool_calls"][0]["function"]["arguments"].as_str() {
+                Some(text) => serde_json::from_str(text).map_err(|e| e.to_string())?,
+                None => sent["content"][0]["input"].clone(),
+            };
+            same!(input, json!({ "input": patch }));
+        }
+    }
+    Ok(())
+}
+
+/// 18. 别家的签名谁也收不到，连同我们自己的标记。
+fn foreign_seal_is_dropped(kit: &Kit) -> Check {
+    let tool = json!({"type": "tool_use", "id": "t1", "name": "run", "input": {}});
+    for seal in ["elaina:gemini:SEAL", "elaina:carry:", "elaina:", "elaina:x", "elaina:nobody:[1"] {
+        let content = [json!({"type": "thinking", "thinking": "想", "signature": seal}), tool.clone()];
+        for upstream in [CHAT, RESPONSES, MESSAGES] {
+            let turn = kit.open((MESSAGES, upstream), "claude-opus-5", true, &next_turn(&content))?;
+            for gone in ["elaina:", "SEAL", "signature"] {
+                holds!(!turn.raw.contains(gone), "{}", turn.raw);
+            }
+        }
+    }
+    Ok(())
+}
+
+type Case = (&'static str, fn(&Kit) -> Check, &'static str);
+
+/// 用例和管它的开关。开关是空的，表示关掉哪个都不受影响。
+const CASES: [Case; 18] = [
+    ("1 签名逐字节归还", seal_returns, "signature"),
+    ("2 Gemini 签名回到原处", gemini_seal_returns, "signature"),
+    ("3 推理丢了给空串", lost_reasoning_is_empty, "reasoning_carry"),
+    ("4 推理的字段名", reasoning_names, ""),
+    ("5 不攒着", nothing_held_back, ""),
+    ("6 块的次序", order_is_kept, ""),
+    ("7 调用和结果配对", calls_are_answered, ""),
+    ("8 并行工具", parallel_calls, ""),
+    ("9 工具的 schema", schema_is_untouched, ""),
+    ("10 缓存断点", cache_marks, "cache_marks"),
+    ("11 事件次序", event_grammar, ""),
+    ("12 结尾快照", snapshot_is_complete, ""),
+    ("13 断流报错", cut_is_an_error, ""),
+    ("14 用量", usage_is_right, ""),
+    ("15 丢失报告", losses_are_told, "loss_report"),
+    ("16 历史推理回传", reasoning_comes_back, "reasoning_carry"),
+    ("17 自定义工具往返", custom_tool_round_trip, "custom_tools"),
+    ("18 跨厂商签名", foreign_seal_is_dropped, ""),
+];
+
+#[test]
+fn conversion_is_consistent() {
+    let mut wrong = Vec::new();
+    for off in ["", "signature", "reasoning_carry", "custom_tools", "cache_marks", "loss_report"] {
+        let kit = Kit::new(&if off.is_empty() { json!({}) } else { json!({ off: false }) });
+        for (name, run, switch) in CASES {
+            let changes = !off.is_empty() && switch == off;
+            match run(&kit) {
+                Ok(()) if changes => wrong.push(format!("{name}：关掉 {off} 却没有变化")),
+                Err(why) if !changes => wrong.push(format!("{name}（关掉的是“{off}”）：{why}")),
+                _ => {}
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -1,0 +1,17 @@
+[package]
+name = "translate"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "Chat、Responses、Messages 和 Gemini 互相转换"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }
+memchr = "2"
+serde_json = { version = "1", features = ["raw_value"] }

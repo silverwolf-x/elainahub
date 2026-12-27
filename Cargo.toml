@@ -9,13 +9,16 @@ license-file = "LICENSE"
 
 # 插件：写进 default 就编译进主程序。加新插件时在这里和 [dependencies] 各加一行。
 [features]
-default = []
+default = ["ft-loss-report", "translate"]
+ft-loss-report = ["dep:ft-loss-report"]
 sample = ["dep:sample"]
+translate = ["dep:translate"]
 
 [dependencies]
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 bytes = "1"
 elaina-plugin = { path = "sdk" }
+ft-loss-report = { path = "plugins/ft-loss-report", optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
@@ -27,6 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 toml_edit = { version = "0.25", features = ["serde"] }
+translate = { path = "plugins/translate", optional = true }
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",

@@ -1,0 +1,33 @@
+id = "ft-loss-report"
+version = "0.1.0"
+order = 750
+default = true
+name = { zh = "丢失报告", en = "Conversion losses" }
+about = { zh = "协议转换时，目标协议没有的字段会丢掉。这里记下丢了哪些，在请求详情里列出。关掉只是不再记录，不影响转发。", en = "Fields the target protocol lacks are lost in conversion. This records which ones and lists them in the request details. Turning it off only stops recording." }
+needs = ["translate"]
+
+[[table]]
+columns = ["time_ms int", "request int", "seq int", "path text", "channel int", "model text"]
+key = ["request", "seq", "path"]
+keep_days = 90
+
+[[view]]
+slot = "request"
+label = { zh = "转换丢掉的字段", en = "Fields lost in conversion" }
+sql = "SELECT seq, path, model FROM ft_loss_report WHERE request = ?1 ORDER BY seq, path"
+columns = [
+    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "path", kind = "text", label = { zh = "字段", en = "Field" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "按字段计数", en = "By field" }
+sql = "SELECT path, count(DISTINCT request) AS n, group_concat(DISTINCT model) AS models, max(time_ms) AS last FROM ft_loss_report WHERE time_ms >= ?2 GROUP BY path ORDER BY n DESC, path LIMIT 200"
+columns = [
+    { key = "path", kind = "text", label = { zh = "字段", en = "Field" } },
+    { key = "n", kind = "number", label = { zh = "多少个请求", en = "Requests" } },
+    { key = "models", kind = "text", label = { zh = "发给哪些模型", en = "Models" } },
+    { key = "last", kind = "time", label = { zh = "最近一次", en = "Last" } },
+]

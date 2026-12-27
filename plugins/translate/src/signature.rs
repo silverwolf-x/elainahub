@@ -1,0 +1,239 @@
+//! 签名标记。推理签名只有出具它的厂商认，所以写给客户端时加上来源，读回来时只还给本厂。
+//!
+//! 写成 `elaina:厂商:签名`。Claude 的签名覆盖原文，写给 Responses 客户端时把原文一起封装：
+//! `elaina:厂商:["原文","签名"]`，整段是密文时只有一项。从不编造签名。
+//! 标记的做法来自 pansy `proto/mod.rs:134-201`（MIT，提交 2c32011），封装的做法来自
+//! Switchyard `switchyard-translation/src/codecs/responses/mod.rs:85-103`（Apache-2.0，提交 718e0ef）。
+use std::ops::Range;
+
+use elaina_plugin::protocol;
+
+use crate::ir::{Losses, Seal, Text, Thinking};
+use crate::json::{self, Kind, Node};
+
+pub const TAG: &str = "elaina:";
+
+/// 没有说明是哪家时，按协议认。
+pub fn vendor_of(protocol: u8) -> &'static str {
+    match protocol {
+        protocol::MESSAGES => "anthropic",
+        protocol::RESPONSES => "openai",
+        protocol::GEMINI => "gemini",
+        _ => "chat",
+    }
+}
+
+/// 写给客户端的签名。Chat 客户端没有放它的地方；Gemini 客户端发回来时没人能去掉标记，所以也不给。
+pub fn for_client(client: u8, upstream: u8, vendor: &str, text: &str, value: &str, redacted: bool) -> Option<String> {
+    if !matches!(client, protocol::MESSAGES | protocol::RESPONSES) {
+        return None;
+    }
+    let mut out = format!("{TAG}{vendor}:");
+    if client == protocol::RESPONSES && upstream == protocol::MESSAGES {
+        json::list(&mut out, |l| {
+            if !redacted {
+                l.str(text);
+            }
+            l.str(value);
+        });
+    } else {
+        out.push_str(value);
+    }
+    Some(out)
+}
+
+/// 读客户端发回来的签名。`own` 是没有标记时的出处。标记后面读不懂时，这个签名谁也不给。
+pub fn read<'a>(text: Text<'a>, sealed: Text<'a>, own: &'static str) -> Thinking<'a> {
+    let unreadable = |text| Thinking { text, seal: Some(seal("", "".into())) };
+    let Some(tagged) = sealed.strip_prefix(TAG) else {
+        return Thinking { text, seal: Some(seal(own, sealed)) };
+    };
+    let Some((vendor, value)) = tagged.split_once(':') else { return unreadable(text) };
+    let from = sealed.len() - value.len();
+    let vendor = vendor.to_owned();
+    if !value.starts_with('[') {
+        let value = match sealed {
+            Text::Borrowed(all) => all[from..].into(),
+            Text::Owned(mut all) => all.split_off(from).into(),
+        };
+        return Thinking { text, seal: Some(Seal { vendor: vendor.into(), value, redacted: false }) };
+    }
+    let items = json::parse(value.as_bytes()).map(Node::into_list).unwrap_or_default();
+    let mut items: Vec<String> = items.into_iter().filter_map(Node::into_text).map(Text::into_owned).collect();
+    let Some(value) = items.pop() else { return unreadable(text) };
+    let whole = items.pop();
+    let redacted = whole.is_none();
+    Thinking {
+        text: whole.unwrap_or_default().into(),
+        seal: Some(Seal { vendor: vendor.into(), value: value.into(), redacted }),
+    }
+}
+
+fn seal<'a>(vendor: &'static str, value: Text<'a>) -> Seal<'a> {
+    Seal { vendor: vendor.into(), value, redacted: false }
+}
+
+impl Thinking<'_> {
+    /// 这家厂商自己的签名。
+    pub fn own(&self, vendor: &str) -> Option<&Seal<'_>> {
+        self.seal.as_ref().filter(|s| s.vendor == vendor && !s.value.is_empty())
+    }
+}
+
+/// 工具调用编号里 Anthropic 不收的字符换成下划线。
+pub fn plain_id(id: &str) -> Text<'_> {
+    let fine = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if id.chars().all(fine) { id.into() } else { id.replace(|c| !fine(c), "_").into() }
+}
+
+/// 同协议直通前的清洗：本厂的签名去掉标记，别家的连推理一起去掉。其余字节不动。
+/// 时间 O(正文)，只复制一次。
+pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, losses: &mut Losses) -> String {
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    if let Some(old) = root.get("model") {
+        let mut name = String::new();
+        json::quote(&mut name, model);
+        edits.push((span(body, old.raw), name));
+    }
+    let key = if client == protocol::RESPONSES { "input" } else { "messages" };
+    let items = root.list(key);
+    let mut kept: Vec<Option<String>> = Vec::with_capacity(items.len());
+    let mut bare_tools = false;
+    for item in items {
+        let cleaned = if client == protocol::RESPONSES {
+            reasoning_item(item, vendor)
+        } else {
+            message(item, vendor, &mut bare_tools)
+        };
+        kept.push(match cleaned {
+            Cleaned::Same => Some(String::new()),
+            Cleaned::Changed(text) => Some(text),
+            Cleaned::Dropped => None,
+        });
+    }
+    let lost = kept.iter().any(Option::is_none);
+    if let Some(node) = root.get(key).filter(|_| kept.iter().any(|k| k.as_ref().is_none_or(|t| !t.is_empty()))) {
+        let mut text = String::with_capacity(node.raw.len());
+        json::list(&mut text, |l| {
+            for (item, new) in items.iter().zip(&kept) {
+                if let Some(new) = new {
+                    l.item().push_str(if new.is_empty() { item.raw } else { new });
+                }
+            }
+        });
+        edits.push((span(body, node.raw), text));
+    }
+    if lost && client == protocol::RESPONSES {
+        losses.add(crate::ir::Field::Thinking.path(client));
+    }
+    // 旧款 Claude 要求带工具的那一轮以自己签名的推理开头，去掉之后只能不推理。
+    if bare_tools
+        && let Some(thinking) = root.get("thinking").filter(|t| t.str("type") == Some("enabled"))
+    {
+        edits.push((span(body, thinking.raw), r#"{"type":"disabled"}"#.to_owned()));
+        losses.add("thinking");
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(body.len());
+    let mut from = 0;
+    for (range, text) in edits {
+        out.push_str(&body[from..range.start]);
+        out.push_str(&text);
+        from = range.end;
+    }
+    out.push_str(&body[from..]);
+    out
+}
+
+enum Cleaned {
+    Same,
+    Changed(String),
+    Dropped,
+}
+
+/// `part` 是 `whole` 的一段，返回它的位置。
+fn span(whole: &str, part: &str) -> Range<usize> {
+    let start = part.as_ptr() as usize - whole.as_ptr() as usize;
+    start..start + part.len()
+}
+
+fn replaced(whole: &str, part: &str, new: &str) -> String {
+    let range = span(whole, part);
+    [&whole[..range.start], new, &whole[range.end..]].concat()
+}
+
+/// 一个签名：原样留下，换成去掉标记的，或者整块去掉。
+fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
+    let Some(sealed) = block.get(key) else { return Cleaned::Same };
+    let text = sealed.text().unwrap_or_default();
+    let Some(tagged) = text.strip_prefix(TAG) else { return Cleaned::Same };
+    match tagged.strip_prefix(vendor).and_then(|t| t.strip_prefix(':')).filter(|v| !v.is_empty() && !v.starts_with('[')) {
+        Some(own) => {
+            let mut new = String::new();
+            json::quote(&mut new, own);
+            Cleaned::Changed(replaced(block.raw, sealed.raw, &new))
+        }
+        None => Cleaned::Dropped,
+    }
+}
+
+fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
+    if item.str("type") != Some("reasoning") {
+        return Cleaned::Same;
+    }
+    unsealed(item, "encrypted_content", vendor)
+}
+
+/// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。
+fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
+    let Some(content) = item.get("content") else { return Cleaned::Same };
+    let Kind::List(blocks) = &content.kind else { return Cleaned::Same };
+    let (mut changed, mut lost, mut thinks, mut tools) = (false, false, false, false);
+    let mut text = String::new();
+    json::list(&mut text, |l| {
+        for block in blocks {
+            let cleaned = match block.str("type").unwrap_or_default() {
+                // 没有签名的推理原厂也不收。
+                "thinking" if block.str("signature").is_none() => Cleaned::Dropped,
+                "thinking" => unsealed(block, "signature", vendor),
+                "tool_use" => {
+                    tools = true;
+                    renumbered(block, "id")
+                }
+                "tool_result" => renumbered(block, "tool_use_id"),
+                kind => {
+                    thinks |= kind == "redacted_thinking";
+                    Cleaned::Same
+                }
+            };
+            thinks |= block.str("type") == Some("thinking") && !matches!(cleaned, Cleaned::Dropped);
+            match cleaned {
+                Cleaned::Same => l.item().push_str(block.raw),
+                Cleaned::Changed(new) => {
+                    changed = true;
+                    l.item().push_str(&new);
+                }
+                Cleaned::Dropped => {
+                    changed = true;
+                    lost = true;
+                }
+            }
+        }
+    });
+    if item.str("role") == Some("assistant") {
+        *bare_tools = lost && tools && !thinks;
+    }
+    match text.as_str() {
+        _ if !changed => Cleaned::Same,
+        "[]" => Cleaned::Dropped,
+        _ => Cleaned::Changed(replaced(item.raw, content.raw, &text)),
+    }
+}
+
+fn renumbered(block: &Node<'_>, key: &str) -> Cleaned {
+    let Some(id) = block.get(key) else { return Cleaned::Same };
+    match plain_id(id.text().unwrap_or_default()) {
+        Text::Borrowed(_) => Cleaned::Same,
+        Text::Owned(new) => Cleaned::Changed(replaced(block.raw, id.raw, &format!("\"{new}\""))),
+    }
+}

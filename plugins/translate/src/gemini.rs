@@ -1,0 +1,685 @@
+//! Gemini `generateContent` 和 `streamGenerateContent`。
+//! 移植自 pansy `proto/gemini.rs`（MIT，提交 2c32011）。工具返回的图片、结构化输出和丢失报告是补的。
+use elaina_plugin::protocol;
+
+use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
+use crate::ir::{
+    Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Seal, Source, Stop,
+    Text, Thinking, Tool, ToolResult, Usage, joined, push, text_of,
+};
+use crate::json::{self, Fields, Kind, List, Node, Object, sse};
+use crate::messages::object_text;
+use crate::names::Name;
+use crate::{Context, chat, custom_tools, models, signature};
+
+/// Google 文档给的占位值，用在别家模型发起的工具调用上。不是签名。
+const NO_SIGNATURE: &str = "skip_thought_signature_validator";
+/// 2.5 Pro 的推理关不掉，这是它收的最小预算。
+const MIN_BUDGET: u64 = 128;
+const MAX_BUDGET: u64 = 24_576;
+
+/// Gemini 两种写法都收。
+fn either<'a>(fields: &mut Fields<'a>, camel: &str, snake: &str) -> Option<Node<'a>> {
+    fields.take(camel).or_else(|| fields.take(snake))
+}
+
+pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
+    let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
+    body.skip(&["model"]);
+    if either(&mut body, "cachedContent", "cached_content").is_some() {
+        return Err("cachedContent 指向 Google 保存的缓存，转不了".into());
+    }
+    let config = either(&mut body, "generationConfig", "generation_config");
+    let mut config = config.and_then(Node::into_fields).unwrap_or_default();
+    if config.take("candidateCount").and_then(|n| n.as_u64()).is_some_and(|n| n > 1) {
+        return Err("转换时不支持 candidateCount 大于 1".into());
+    }
+    let mut request = Request {
+        max_tokens: config.take("maxOutputTokens").and_then(|n| n.as_u64()),
+        temperature: config.take("temperature").map(|n| n.raw),
+        top_p: config.take("topP").map(|n| n.raw),
+        top_k: config.take("topK").map(|n| n.raw),
+        stop: config.list("stopSequences").into_iter().filter_map(Node::into_text).collect(),
+        ..Request::default()
+    };
+    if let Some(mut thinking) = config.fields("thinkingConfig") {
+        let effort = thinking.text("thinkingLevel").and_then(|e| Effort::parse(&e));
+        // 负数是让模型自己定。
+        let budget = thinking.take("thinkingBudget").and_then(|n| n.as_u64());
+        thinking.skip(&["includeThoughts"]);
+        context.losses.rest("generationConfig.thinkingConfig.", thinking);
+        request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
+    }
+    let schema = config.take("responseJsonSchema").map(|n| Text::Borrowed(n.raw));
+    let schema = schema.or_else(|| config.take("responseSchema").map(|n| lowered(&n).into()));
+    let json = config.text("responseMimeType").is_some_and(|m| m == "application/json");
+    request.format = match schema {
+        Some(schema) => Some(Format::Schema { name: None, description: None, schema, strict: true }),
+        None => json.then_some(Format::Json),
+    };
+    context.losses.rest("generationConfig.", config);
+    if let Some(mut system) = either(&mut body, "systemInstruction", "system_instruction").and_then(Node::into_fields) {
+        let texts = system.list("parts").into_iter().filter_map(Node::into_fields).filter_map(|mut p| p.text("text"));
+        request.system.extend(texts.filter(|t| !t.is_empty()).map(Block::new));
+    }
+    let mut calls = Calls::default();
+    for content in body.take("contents").ok_or("没有 contents")?.into_list() {
+        let Some(mut content) = content.into_fields() else { continue };
+        let role = if content.text("role").as_deref() == Some("model") { Role::Assistant } else { Role::User };
+        let mut parts = Vec::new();
+        for item in content.list("parts").into_iter().filter_map(Node::into_fields) {
+            read_part(item, &mut parts, &mut calls, context);
+        }
+        context.losses.rest("contents[].", content);
+        push(&mut request.messages, role, parts);
+    }
+    for tool in body.list("tools") {
+        read_tools(tool, &mut request, context)?;
+    }
+    let config = either(&mut body, "toolConfig", "tool_config").and_then(Node::into_fields);
+    let config = config.and_then(|mut c| either(&mut c, "functionCallingConfig", "function_calling_config"));
+    if let Some(mut config) = config.and_then(Node::into_fields) {
+        let mut allowed = config.list("allowedFunctionNames");
+        request.tool_choice = match config.text("mode").as_deref() {
+            Some("NONE") => Some(Choice::None),
+            Some("ANY") if allowed.len() == 1 => allowed.remove(0).into_text().map(Choice::Tool),
+            Some("ANY") => {
+                if !allowed.is_empty() {
+                    context.losses.add("toolConfig.functionCallingConfig.allowedFunctionNames");
+                }
+                Some(Choice::Required)
+            }
+            Some("AUTO") => Some(Choice::Auto),
+            _ => None,
+        };
+    }
+    context.losses.rest("", body);
+    Ok(request)
+}
+
+fn read_tools<'a>(tool: Node<'a>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
+    let Some(mut tool) = tool.into_fields() else { return Ok(()) };
+    let declared = either(&mut tool, "functionDeclarations", "function_declarations").map(Node::into_list);
+    for mut one in declared.unwrap_or_default().into_iter().filter_map(Node::into_fields) {
+        let raw = either(&mut one, "parametersJsonSchema", "parameters_json_schema").map(|n| Text::Borrowed(n.raw));
+        let schema = raw.or_else(|| one.take("parameters").map(|n| lowered(&n).into()));
+        request.tools.push(Tool {
+            name: one.text("name").unwrap_or_default(),
+            namespace: None,
+            description: one.text("description"),
+            schema: schema.unwrap_or_default(),
+            strict: false,
+            custom: false,
+            cache: None,
+        });
+        context.losses.rest("tools[].functionDeclarations[].", one);
+    }
+    // 剩下的键都是 Google 自己执行的工具，例如 googleSearch。
+    for (kind, _) in tool.0 {
+        context.hosted(&kind)?;
+        context.losses.add(&format!("tools[].{kind}"));
+    }
+    Ok(())
+}
+
+/// Gemini 的 schema 把类型写成大写，JSON Schema 是小写。键的次序不变。
+fn lowered(node: &Node<'_>) -> String {
+    let mut out = String::with_capacity(node.raw.len());
+    lower(node, &mut out);
+    out
+}
+
+fn lower(node: &Node<'_>, out: &mut String) {
+    match &node.kind {
+        Kind::Object(fields) => json::object(out, |o| {
+            for (key, value) in &fields.0 {
+                match value.text() {
+                    Some(name) if key == "type" => o.str(key, &name.to_ascii_lowercase()),
+                    _ => lower(value, o.key(key)),
+                }
+            }
+        }),
+        Kind::List(items) => json::list(out, |l| items.iter().for_each(|i| lower(i, l.item()))),
+        _ => out.push_str(node.raw),
+    }
+}
+
+/// 没有编号的调用由我们编。没有编号的结果，归给同名调用里最早还没有结果的那个。
+#[derive(Default)]
+struct Calls<'a> {
+    pending: Vec<(Text<'a>, Text<'a>)>,
+    count: u32,
+}
+
+impl<'a> Calls<'a> {
+    fn made(&mut self, id: Option<Text<'a>>, name: &Text<'a>) -> Text<'a> {
+        let id = id.unwrap_or_else(|| {
+            self.count += 1;
+            format!("call_{}", self.count).into()
+        });
+        self.pending.push((id.clone(), name.clone()));
+        id
+    }
+
+    fn answered(&mut self, id: Option<Text<'a>>, name: &Text<'a>) -> Text<'a> {
+        let at = self.pending.iter().position(|(made, called)| match &id {
+            Some(id) => made == id,
+            None => called == name,
+        });
+        let made = at.map(|at| self.pending.remove(at).0);
+        id.or(made).unwrap_or_default()
+    }
+}
+
+fn read_part<'a>(
+    mut item: Fields<'a>,
+    parts: &mut Vec<Part<'a>>,
+    calls: &mut Calls<'a>,
+    context: &mut Context<'_>,
+) {
+    let seal = either(&mut item, "thoughtSignature", "thought_signature").and_then(Node::into_text);
+    let seal = seal.filter(|s| !s.is_empty() && s != NO_SIGNATURE);
+    let thought = item.take("thought").and_then(|n| n.as_bool()).unwrap_or(false);
+    let text = item.text("text");
+    if thought || seal.is_some() {
+        let words = if thought { text.clone().unwrap_or_default() } else { "".into() };
+        parts.push(Part::Thinking(match seal {
+            Some(seal) => signature::read(words, seal, signature::vendor_of(protocol::GEMINI)),
+            None => Thinking { text: words, seal: None },
+        }));
+    }
+    if thought {
+        return;
+    }
+    if let Some(text) = text {
+        if !text.is_empty() {
+            parts.push(Part::Text(Block::new(text)));
+        }
+    } else if let Some(media) = read_media(&mut item) {
+        parts.push(Part::Media(media));
+    } else if let Some(mut call) = either(&mut item, "functionCall", "function_call").and_then(Node::into_fields) {
+        let name = call.text("name").unwrap_or_default();
+        parts.push(Part::Call(Call {
+            id: calls.made(call.text("id"), &name),
+            name,
+            args: call.take("args").map_or("{}", |n| n.raw).into(),
+            custom: false,
+            cache: None,
+        }));
+    } else if let Some(mut done) = either(&mut item, "functionResponse", "function_response").and_then(Node::into_fields)
+    {
+        let name = done.text("name").unwrap_or_default();
+        let (text, failed) = done.take("response").map(outcome).unwrap_or_default();
+        let mut content = vec![Part::Text(Block::new(text))];
+        let more = done.list("parts").into_iter().filter_map(Node::into_fields);
+        content.extend(more.filter_map(|mut p| read_media(&mut p)).map(Part::Media));
+        let id = calls.answered(done.text("id"), &name);
+        parts.push(Part::Result(ToolResult { id, name: Some(name), parts: content, failed, cache: None }));
+        context.losses.rest("contents[].parts[].functionResponse.", done);
+    }
+    context.losses.rest("contents[].parts[].", item);
+}
+
+fn read_media<'a>(item: &mut Fields<'a>) -> Option<Media<'a>> {
+    if let Some(mut data) = either(item, "inlineData", "inline_data").and_then(Node::into_fields) {
+        let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or("image/png".into());
+        let name = data.text("displayName");
+        let source = Source::Data { mime: mime.clone(), data: data.text("data")? };
+        return Some(Media { image: mime.starts_with("image/"), source, name, cache: None });
+    }
+    let mut data = either(item, "fileData", "file_data")?.into_fields()?;
+    let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or_default();
+    let url = either(&mut data, "fileUri", "file_uri")?.into_text()?;
+    let image = mime.is_empty() || mime.starts_with("image/");
+    Some(Media { image, source: Source::Url(url), name: None, cache: None })
+}
+
+/// 工具结果的文字，和是不是出错。
+fn outcome(response: Node<'_>) -> (Text<'_>, bool) {
+    let raw = response.raw;
+    let Some(mut fields) = response.into_fields() else { return (raw.into(), false) };
+    let plain = |n: Node<'_>| match n.kind {
+        Kind::Text(_) => n.into_text().unwrap_or_default().into_owned().into(),
+        _ => Text::Owned(n.raw.to_owned()),
+    };
+    if let Some(output) = fields.take("output") {
+        (plain(output), false)
+    } else if let Some(error) = fields.take("error") {
+        (plain(error), true)
+    } else if let Some(content) = fields.take("content") {
+        (text_of(content), false)
+    } else {
+        (raw.into(), false)
+    }
+}
+
+fn write_media(o: &mut Object<'_>, media: &Media<'_>, context: &mut Context<'_>) {
+    if media.name.is_some() {
+        context.lose(Field::FileName);
+    }
+    match &media.source {
+        Source::Data { mime, data } => o.object("inlineData", |o| {
+            o.str("mimeType", mime);
+            o.str("data", data);
+        }),
+        Source::Url(url) => o.object("fileData", |o| o.str("fileUri", url)),
+    }
+}
+
+fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
+    let own = |p: &Part<'_>| matches!(p, Part::Thinking(t) if t.own(&context.vendor).is_some());
+    let sealed = context.settings.signature && message.parts.iter().any(own);
+    // 3 代起每一轮的第一个调用必须有签名。别家发起的调用没有，用官方的占位值。
+    let mut spare = !sealed && !models::gemini_budget(context.model);
+    let mut seal: Option<&Seal<'_>> = None;
+    for part in &message.parts {
+        match part {
+            Part::Thinking(thinking) => {
+                match thinking.own(&context.vendor).filter(|_| context.settings.signature) {
+                    Some(own) => seal = Some(own),
+                    None => context.lose(Field::Thinking),
+                }
+                continue;
+            }
+            Part::Text(block) if block.text.is_empty() => continue,
+            _ => {}
+        }
+        list.object(|o| {
+            match part {
+                Part::Text(block) => o.str("text", &block.text),
+                Part::Media(media) => write_media(o, media, context),
+                Part::Call(call) => {
+                    o.object("functionCall", |o| {
+                        o.str("name", &call.name);
+                        if call.custom {
+                            o.raw("args", &custom_tools::arguments(&call.args));
+                        } else {
+                            o.raw("args", object_text(&call.args));
+                        }
+                    });
+                    if std::mem::take(&mut spare) {
+                        o.str("thoughtSignature", NO_SIGNATURE);
+                    }
+                }
+                Part::Result(result) => o.object("functionResponse", |o| {
+                    o.str("name", result.name.as_deref().unwrap_or("tool"));
+                    o.object("response", |o| o.str(if result.failed { "error" } else { "output" }, &result.text()));
+                }),
+                Part::Thinking(_) => {}
+            }
+            if let Some(seal) = seal.take() {
+                o.str("thoughtSignature", &seal.value);
+            }
+        });
+    }
+    if let Some(seal) = seal {
+        list.object(|o| {
+            o.str("text", "");
+            o.str("thoughtSignature", &seal.value);
+        });
+    }
+    // 工具返回的图片排在所有结果后面，结果之间不能夹别的。
+    for part in &message.parts {
+        if let Part::Result(result) = part {
+            result.media().for_each(|m| list.object(|o| write_media(o, m, context)));
+        }
+    }
+}
+
+pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
+    json::object(out, |o| {
+        if !request.system.is_empty() {
+            o.object("systemInstruction", |o| {
+                o.list("parts", |l| {
+                    l.object(|o| o.str("text", &joined(request.system.iter().map(|b| &b.text), "\n\n")));
+                });
+            });
+        }
+        if !request.tools.is_empty() {
+            write_tools(o, request, context);
+        }
+        o.list("contents", |l| {
+            for message in &request.messages {
+                let mut parts = String::new();
+                json::list(&mut parts, |l| write_parts(l, message, context));
+                if parts != "[]" {
+                    l.object(|o| {
+                        o.str("role", if message.role == Role::User { "user" } else { "model" });
+                        o.raw("parts", &parts);
+                    });
+                }
+            }
+        });
+        o.object("generationConfig", |o| write_config(o, request, context));
+    });
+    for (dropped, field) in [
+        (request.parallel == Some(false), Field::Parallel),
+        (request.verbosity.is_some(), Field::Verbosity),
+        (request.tier.is_some(), Field::Tier),
+        (request.user.is_some(), Field::User),
+    ] {
+        if dropped {
+            context.lose(field);
+        }
+    }
+}
+
+fn write_tools(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<'_>) {
+    o.list("tools", |l| {
+        l.object(|o| {
+            o.list("functionDeclarations", |l| {
+                for tool in &request.tools {
+                    l.object(|o| {
+                        o.str("name", &tool.name);
+                        if tool.custom {
+                            o.str("description", &custom_tools::description(tool));
+                        } else if let Some(text) = &tool.description {
+                            o.str("description", text);
+                        }
+                        chat::write_schema(o.key("parametersJsonSchema"), tool);
+                    });
+                    if tool.strict {
+                        context.lose(Field::Strict);
+                    }
+                }
+            });
+        });
+    });
+    if let Some(choice) = &request.tool_choice {
+        o.object("toolConfig", |o| {
+            o.object("functionCallingConfig", |o| {
+                o.str("mode", match choice {
+                    Choice::Auto => "AUTO",
+                    Choice::None => "NONE",
+                    Choice::Required | Choice::Tool(_) => "ANY",
+                });
+                if let Choice::Tool(name) = choice {
+                    o.list("allowedFunctionNames", |l| l.str(name));
+                }
+            });
+        });
+    }
+}
+
+fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<'_>) {
+    if let Some(limit) = request.max_tokens {
+        o.put("maxOutputTokens", limit);
+    }
+    for (key, value) in [("temperature", request.temperature), ("topP", request.top_p), ("topK", request.top_k)] {
+        if let Some(raw) = value {
+            o.raw(key, raw);
+        }
+    }
+    if !request.stop.is_empty() {
+        o.list("stopSequences", |l| request.stop.iter().for_each(|s| l.str(s)));
+    }
+    if let Some(reasoning) = request.reasoning {
+        let off = reasoning.off();
+        o.object("thinkingConfig", |o| {
+            o.put("includeThoughts", !off);
+            if models::gemini_budget(context.model) {
+                let pro = context.model.contains("pro");
+                let least = if off && !pro { 0 } else { MIN_BUDGET };
+                o.put("thinkingBudget", reasoning.budget().clamp(least, MAX_BUDGET));
+                if off && pro {
+                    context.lose(Field::Reasoning);
+                }
+            } else {
+                let low = reasoning.effort().is_some_and(|e| e <= Effort::Low);
+                o.str("thinkingLevel", if low { "low" } else { "high" });
+                if off {
+                    context.lose(Field::Reasoning);
+                }
+            }
+        });
+    }
+    if let Some(format) = &request.format {
+        o.str("responseMimeType", "application/json");
+        if let Format::Schema { schema, .. } = format {
+            o.raw("responseJsonSchema", schema);
+        }
+    }
+}
+
+fn usage_of(node: &Node<'_>) -> Usage {
+    let reasoning = node.number("thoughtsTokenCount");
+    Usage {
+        input: node.number("promptTokenCount") + node.number("toolUsePromptTokenCount"),
+        output: node.number("candidatesTokenCount") + reasoning,
+        cache_read: node.number("cachedContentTokenCount"),
+        cache_write: 0,
+        reasoning,
+    }
+}
+
+fn write_usage(o: &mut Object<'_>, usage: &Usage) {
+    o.object("usageMetadata", |o| {
+        o.put("promptTokenCount", usage.input);
+        o.put("candidatesTokenCount", usage.output.saturating_sub(usage.reasoning));
+        o.put("thoughtsTokenCount", usage.reasoning);
+        o.put("cachedContentTokenCount", usage.cache_read);
+        o.put("totalTokenCount", usage.input + usage.output);
+    });
+}
+
+fn stop_text(stop: Stop) -> &'static str {
+    match stop {
+        Stop::MaxTokens => "MAX_TOKENS",
+        Stop::Refusal => "SAFETY",
+        Stop::End | Stop::ToolUse | Stop::Sequence => "STOP",
+    }
+}
+
+/// 读 Gemini 的响应。流里的每一块和整个正文同形。
+#[derive(Default)]
+pub struct Upstream {
+    calls: u64,
+}
+
+impl Upstream {
+    fn part(&mut self, part: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        let seal = part.str("thoughtSignature").unwrap_or_default();
+        if part.get("thought").and_then(Node::as_bool) == Some(true) {
+            flow.thinking(part.str("text").unwrap_or_default());
+            flow.seal(seal, false);
+            return Ok(());
+        }
+        // 签名写在它后面那一块上，盖的是前面的推理。
+        flow.seal(seal, false);
+        if let Some(call) = part.get("functionCall") {
+            self.calls += 1;
+            flow.call(self.calls, call.str("id").unwrap_or_default(), call.str("name").unwrap_or_default());
+            flow.args(self.calls, call.get("args").map_or("{}", |n| n.raw))?;
+            flow.call_end(self.calls);
+        } else if let Some(text) = part.get("text") {
+            flow.text(text.text().unwrap_or_default());
+        } else if let Kind::Object(fields) = &part.kind {
+            for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
+                flow.losses.add(&format!("candidates[].content.parts[].{kind}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// 上游没有给出回复时，返回给用户看的原因。
+    fn chunk(&mut self, data: &Node<'_>, flow: &mut Flow) -> Result<Option<String>, String> {
+        // Code Assist 在外面包了一层。
+        let data = data.get("response").filter(|_| data.get("candidates").is_none()).unwrap_or(data);
+        if let Some(message) = chat::message_of(data) {
+            return Ok(Some(message.to_owned()));
+        }
+        if let Some(reason) = data.at(&["promptFeedback", "blockReason"]).and_then(Node::text) {
+            return Ok(Some(format!("Gemini 拒绝了这段输入：{reason}")));
+        }
+        flow.start(data.str("responseId").unwrap_or_default(), data.str("modelVersion").unwrap_or_default());
+        if let Some(usage) = data.get("usageMetadata") {
+            flow.usage.merge(usage_of(usage));
+        }
+        let Some(candidate) = data.list("candidates").first() else { return Ok(None) };
+        for part in candidate.get("content").map(|c| c.list("parts")).unwrap_or_default() {
+            self.part(part, flow)?;
+        }
+        match candidate.str("finishReason") {
+            None | Some("FINISH_REASON_UNSPECIFIED") => {}
+            Some("MAX_TOKENS") => flow.stop(Stop::MaxTokens),
+            Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY") => {
+                flow.stop(Stop::Refusal);
+            }
+            // 模型写坏了工具调用，回复里什么也没有。
+            Some(reason @ ("MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL")) => {
+                return Ok(Some(format!("Gemini 写坏了工具调用：{reason}")));
+            }
+            Some(_) => flow.stop(Stop::End),
+        }
+        Ok(None)
+    }
+}
+
+impl Reader for Upstream {
+    fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        if let Some(why) = self.chunk(data, flow)? {
+            flow.fail(&why);
+        }
+        Ok(())
+    }
+
+    fn body(&mut self, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        if let Some(why) = self.chunk(data, flow)? {
+            return Err(why);
+        }
+        if !flow.stopped() {
+            return Err("上游的回复里没有 candidates".into());
+        }
+        flow.finish();
+        Ok(())
+    }
+}
+
+/// 写给 Gemini 客户端的流。工具调用要整个写，所以先攒着参数。
+pub struct Client {
+    ids: Ids,
+    id: String,
+    model: String,
+    call: Option<(String, String, String)>,
+}
+
+impl Client {
+    pub fn new(mut ids: Ids) -> Client {
+        let id = ids.next("");
+        Client { ids, id, model: String::new(), call: None }
+    }
+
+    fn chunk(&self, stop: Option<(Stop, &Usage)>, out: &mut String, part: Option<impl FnOnce(&mut Object<'_>)>) {
+        sse(out, "", |o| {
+            write_candidate(o, stop.map(|(s, _)| s), |l| {
+                if let Some(part) = part {
+                    l.object(part);
+                }
+            });
+            if let Some((_, usage)) = stop {
+                write_usage(o, usage);
+            }
+            o.str("modelVersion", &self.model);
+            o.str("responseId", &self.id);
+        });
+    }
+}
+
+fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, parts: impl FnOnce(&mut List<'_>)) {
+    o.list("candidates", |l| {
+        l.object(|o| {
+            o.object("content", |o| {
+                o.str("role", "model");
+                o.list("parts", parts);
+            });
+            if let Some(stop) = stop {
+                o.str("finishReason", stop_text(stop));
+            }
+            o.put("index", 0);
+        });
+    });
+}
+
+fn write_thought(o: &mut Object<'_>, text: &str) {
+    o.str("text", text);
+    o.put("thought", true);
+}
+
+fn write_call(o: &mut Object<'_>, id: &str, name: &str, args: &str) {
+    o.object("functionCall", |o| {
+        o.str("id", id);
+        o.str("name", name);
+        o.raw("args", object_text(args));
+    });
+}
+
+impl Write for Client {
+    fn start(&mut self, _id: &str, model: &str, _out: &mut String) {
+        model.clone_into(&mut self.model);
+    }
+
+    fn text(&mut self, text: &str, out: &mut String) {
+        self.chunk(None, out, Some(|o: &mut Object<'_>| o.str("text", text)));
+    }
+
+    fn thinking(&mut self, text: &str, out: &mut String) {
+        self.chunk(None, out, Some(|o: &mut Object<'_>| write_thought(o, text)));
+    }
+
+    /// Gemini 客户端不拿签名，见 `signature::for_client`。
+    fn seal(&mut self, _seal: Option<&str>, _out: &mut String) {}
+
+    fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, _out: &mut String) {
+        let name = origin.map_or(name, |n| &n.name).to_owned();
+        self.call = Some((self.ids.or_new(id, "call_"), name, String::new()));
+    }
+
+    fn args(&mut self, text: &str, _out: &mut String) {
+        if let Some((_, _, args)) = &mut self.call {
+            args.push_str(text);
+        }
+    }
+
+    fn call_end(&mut self, out: &mut String) {
+        if let Some((id, name, args)) = self.call.take() {
+            self.chunk(None, out, Some(|o: &mut Object<'_>| write_call(o, &id, &name, &args)));
+        }
+    }
+
+    fn finish(&mut self, stop: Stop, usage: &Usage, out: &mut String) {
+        self.chunk(Some((stop, usage)), out, None::<fn(&mut Object<'_>)>);
+    }
+
+    fn error(&mut self, message: &str, out: &mut String) {
+        error(message, out);
+    }
+}
+
+pub fn error(message: &str, out: &mut String) {
+    sse(out, "", |o| {
+        o.object("error", |o| {
+            o.put("code", 502);
+            o.str("message", message);
+            o.str("status", "INTERNAL");
+        });
+    });
+}
+
+/// 写给 Gemini 客户端的整个响应。
+pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
+    json::object(out, |o| {
+        write_candidate(o, Some(answer.stop), |l| {
+            for piece in &answer.pieces {
+                match piece {
+                    Piece::Text(text) => l.object(|o| o.str("text", text)),
+                    Piece::Thinking { text, .. } if text.is_empty() => {}
+                    Piece::Thinking { text, .. } => l.object(|o| write_thought(o, text)),
+                    Piece::Call { id, name, args, .. } => l.object(|o| write_call(o, id, name, args)),
+                }
+            }
+        });
+        write_usage(o, &answer.usage);
+        o.str("modelVersion", &answer.model);
+        o.str("responseId", &ids.next(""));
+    });
+}

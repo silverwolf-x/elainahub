@@ -1,0 +1,939 @@
+//! OpenAI Responses，Codex 用的协议。
+//! 移植自 pansy `proto/responses.rs`（MIT，提交 2c32011）。自定义工具的输入改成边到边写，
+//! 补了 MCP 工具分组、工具返回的图片、结构化输出和丢失报告。
+use elaina_plugin::protocol;
+
+use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, now};
+use crate::ir::{
+    Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop, Text,
+    Thinking, Tool, ToolResult, Usage, joined, push, source_of, text_of, write_url,
+};
+use crate::json::{self, Fields, Kind, List, Node, Object, sse};
+use crate::names::{Name, qualified};
+use crate::{Context, chat, custom_tools, messages, models, signature};
+
+pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
+    let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
+    for key in ["previous_response_id", "conversation", "prompt"] {
+        if body.take(key).is_some() {
+            return Err(format!("{key} 指向原厂保存的对话，转不了"));
+        }
+    }
+    body.skip(&["model", "stream", "stream_options", "include", "store"]);
+    let mut request = Request {
+        max_tokens: body.take("max_output_tokens").and_then(|n| n.as_u64()),
+        temperature: body.take("temperature").map(|n| n.raw),
+        top_p: body.take("top_p").map(|n| n.raw),
+        parallel: body.take("parallel_tool_calls").and_then(|n| n.as_bool()),
+        tier: body.text("service_tier"),
+        ..Request::default()
+    };
+    let key = body.text("prompt_cache_key");
+    request.user = key.or(body.text("user"));
+    if let Some(text) = body.text("instructions").filter(|t| !t.is_empty()) {
+        request.system.push(Block::new(text));
+    }
+    if let Some(mut reasoning) = body.fields("reasoning") {
+        let effort = reasoning.text("effort").and_then(|e| Effort::parse(&e));
+        reasoning.skip(&["summary", "generate_summary"]);
+        context.losses.rest("reasoning.", reasoning);
+        request.reasoning = effort.map(|e| Reasoning { effort: Some(e), budget: None });
+    }
+    if let Some(mut text) = body.fields("text") {
+        request.verbosity = text.text("verbosity");
+        if let Some(mut format) = text.fields("format") {
+            request.format = match format.text("type").as_deref() {
+                Some("json_object") => Some(Format::Json),
+                Some("json_schema") => chat::read_format(format),
+                _ => None,
+            };
+        }
+    }
+    match body.take("input").map(|n| n.kind) {
+        Some(Kind::Text(text)) => push(&mut request.messages, Role::User, vec![Part::Text(Block::new(text))]),
+        Some(Kind::List(items)) => {
+            for item in items.into_iter().filter_map(Node::into_fields) {
+                read_item(item, &mut request, context)?;
+            }
+        }
+        _ => return Err("没有 input".into()),
+    }
+    for tool in body.list("tools") {
+        let Some(mut tool) = tool.into_fields() else { continue };
+        if tool.0.iter().any(|(k, v)| k == "type" && v.text() == Some("namespace")) {
+            let space = tool.text("name").unwrap_or_default();
+            for inner in tool.list("tools").into_iter().filter_map(Node::into_fields) {
+                read_tool(inner, Some(space.clone()), &mut request, context)?;
+            }
+        } else {
+            read_tool(tool, None, &mut request, context)?;
+        }
+    }
+    request.tool_choice = body.take("tool_choice").and_then(chat::choice_of);
+    context.losses.rest("", body);
+    Ok(request)
+}
+
+fn read_tool<'a>(
+    mut tool: Fields<'a>,
+    namespace: Option<Text<'a>>,
+    request: &mut Request<'a>,
+    context: &mut Context<'_>,
+) -> Result<(), String> {
+    let kind = tool.text("type").unwrap_or_default();
+    let custom = kind == "custom";
+    if !custom && kind != "function" || custom && !context.settings.custom_tools {
+        let name = if custom { tool.text("name").unwrap_or_default() } else { kind };
+        context.hosted(&name)?;
+        context.losses.add("tools[]");
+        return Ok(());
+    }
+    request.tools.push(Tool {
+        name: tool.text("name").unwrap_or_default(),
+        namespace,
+        description: tool.text("description"),
+        schema: tool.take(if custom { "format" } else { "parameters" }).map_or("", |n| n.raw).into(),
+        strict: tool.take("strict").and_then(|n| n.as_bool()).unwrap_or(false),
+        custom,
+        cache: None,
+    });
+    context.losses.rest("tools[].", tool);
+    Ok(())
+}
+
+fn read_item<'a>(
+    mut item: Fields<'a>,
+    request: &mut Request<'a>,
+    context: &mut Context<'_>,
+) -> Result<(), String> {
+    let kind = item.text("type").unwrap_or("message".into());
+    item.skip(&["id", "status"]);
+    let (role, parts) = match &*kind {
+        "message" => {
+            let role = item.text("role").unwrap_or_default();
+            let parts = item.take("content").map(|c| content_parts(c, context)).unwrap_or_default();
+            match &*role {
+                "system" | "developer" if request.messages.is_empty() => {
+                    request.system.extend(parts.into_iter().filter_map(|p| match p {
+                        Part::Text(block) => Some(block),
+                        _ => None,
+                    }));
+                    (Role::User, Vec::new())
+                }
+                "assistant" => (Role::Assistant, parts),
+                // Codex 在对话中间也发 developer 消息，留在原位。
+                _ => (Role::User, parts),
+            }
+        }
+        "function_call" | "custom_tool_call" => {
+            let custom = kind == "custom_tool_call";
+            let space = item.text("namespace");
+            let args = item.take(if custom { "input" } else { "arguments" }).map(|n| match n.kind {
+                Kind::Text(text) => text,
+                _ => n.raw.into(),
+            });
+            let call = Call {
+                id: item.text("call_id").unwrap_or_default(),
+                name: qualified(space.as_deref(), item.text("name").unwrap_or_default()),
+                args: args.unwrap_or_default(),
+                custom,
+                cache: None,
+            };
+            (Role::Assistant, vec![Part::Call(call)])
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            item.skip(&["name"]);
+            let parts = match item.take("output") {
+                Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
+                Some(output) => content_parts(output, context),
+                None => Vec::new(),
+            };
+            let id = item.text("call_id").unwrap_or_default();
+            (Role::User, vec![Part::Result(ToolResult { id, name: None, parts, failed: false, cache: None })])
+        }
+        "reasoning" => {
+            let texts = ["content", "summary"].map(|key| {
+                let parts = item.list(key).into_iter().filter_map(Node::into_fields);
+                let texts: Vec<Text<'a>> = parts.filter_map(|mut p| p.text("text")).collect();
+                match <[Text<'a>; 1]>::try_from(texts) {
+                    Ok([one]) => one,
+                    Err(texts) => joined(texts.iter(), "\n\n").into_owned().into(),
+                }
+            });
+            let text = texts.into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+            let thinking = match item.text("encrypted_content").filter(|s| !s.is_empty()) {
+                Some(seal) => signature::read(text, seal, signature::vendor_of(protocol::RESPONSES)),
+                None => Thinking { text, seal: None },
+            };
+            (Role::Assistant, vec![Part::Thinking(thinking)])
+        }
+        "compaction" | "compaction_summary" | "context_compaction" => {
+            return Err("这段对话被原厂压缩成了密文，别家读不了。请新开对话，或换回原来的渠道".into());
+        }
+        "item_reference" => return Err("item_reference 指向原厂保存的内容，转不了".into()),
+        kind => {
+            context.losses.add(&format!("input[].{kind}"));
+            return Ok(());
+        }
+    };
+    context.losses.rest("input[].", item);
+    push(&mut request.messages, role, parts);
+    Ok(())
+}
+
+fn content_parts<'a>(content: Node<'a>, context: &mut Context<'_>) -> Vec<Part<'a>> {
+    match content.kind {
+        Kind::Text(text) if !text.is_empty() => vec![Part::Text(Block::new(text))],
+        Kind::List(items) => items.into_iter().filter_map(|item| content_part(item, context)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a>> {
+    let mut fields = item.into_fields()?;
+    let kind = fields.text("type").unwrap_or_default();
+    fields.skip(&["annotations", "logprobs"]);
+    let part = match &*kind {
+        "input_text" | "output_text" | "text" => {
+            Part::Text(Block::new(fields.text("text").filter(|t| !t.is_empty())?))
+        }
+        "refusal" => Part::Text(Block::new(fields.text("refusal")?)),
+        "input_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
+            Part::Media(Media { image: true, source: source_of(fields.text("image_url")?), name: None, cache: None })
+        }
+        "input_file" if fields.0.iter().any(|(k, _)| k == "file_data" || k == "file_url") => {
+            let source = source_of(fields.text("file_data").or_else(|| fields.text("file_url"))?);
+            Part::Media(Media { image: false, source, name: fields.text("filename"), cache: None })
+        }
+        kind => {
+            context.losses.add(&format!("input[].content[].{kind}"));
+            return None;
+        }
+    };
+    context.losses.rest("input[].content[].", fields);
+    Some(part)
+}
+
+fn write_media(list: &mut List<'_>, media: &Media<'_>) {
+    list.object(|o| {
+        if media.image {
+            o.str("type", "input_image");
+            return write_url(o.key("image_url"), &media.source);
+        }
+        o.str("type", "input_file");
+        if let Source::Data { .. } = media.source {
+            o.str("filename", &messages::file_name(media));
+            write_url(o.key("file_data"), &media.source);
+        } else {
+            write_url(o.key("file_url"), &media.source);
+        }
+    });
+}
+
+fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
+    match part {
+        Part::Text(block) => list.object(|o| {
+            o.str("type", kind);
+            o.str("text", &block.text);
+        }),
+        Part::Media(media) => write_media(list, media),
+        _ => {}
+    }
+}
+
+fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
+    let (role, kind) = if message.role == Role::User { ("user", "input_text") } else { ("assistant", "output_text") };
+    let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Media(_));
+    // 相邻的文字和图片合成一条消息，其余各自成项。
+    for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
+        match &group[0] {
+            Part::Text(_) | Part::Media(_) => list.object(|o| {
+                o.str("type", "message");
+                o.str("role", role);
+                o.list("content", |l| group.iter().for_each(|p| write_content(l, p, kind)));
+            }),
+            Part::Thinking(thinking) => {
+                match thinking.own(&context.vendor).filter(|s| context.settings.signature && !s.redacted) {
+                    Some(seal) => list.object(|o| {
+                        o.str("type", "reasoning");
+                        o.list("summary", |l| {
+                            if !thinking.text.is_empty() {
+                                l.object(|o| {
+                                    o.str("type", "summary_text");
+                                    o.str("text", &thinking.text);
+                                });
+                            }
+                        });
+                        o.str("encrypted_content", &seal.value);
+                    }),
+                    None => context.lose(Field::Thinking),
+                }
+            }
+            Part::Call(call) => list.object(|o| {
+                o.str("type", "function_call");
+                o.str("call_id", &call.id);
+                o.str("name", &call.name);
+                match call.args.trim() {
+                    _ if call.custom => o.str("arguments", &custom_tools::arguments(&call.args)),
+                    "" => o.str("arguments", "{}"),
+                    _ => o.str("arguments", &call.args),
+                }
+            }),
+            Part::Result(result) => {
+                list.object(|o| {
+                    o.str("type", "function_call_output");
+                    o.str("call_id", &result.id);
+                    if result.media().next().is_some() {
+                        o.list("output", |l| result.parts.iter().for_each(|p| write_content(l, p, "input_text")));
+                    } else {
+                        o.str("output", &result.text());
+                    }
+                });
+                if result.failed {
+                    context.lose(Field::Failed);
+                }
+            }
+        }
+    }
+}
+
+/// OpenAI 收的 `max_output_tokens` 下限。Claude Code 会发 1 来探额度。
+const MIN_OUTPUT: u64 = 16;
+
+pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
+    let plain = models::openai_plain(context.model);
+    let reasoner = models::openai_reasoner(context.model);
+    json::object(out, |o| {
+        o.str("model", context.model);
+        if !request.system.is_empty() {
+            o.str("instructions", &joined(request.system.iter().map(|b| &b.text), "\n\n"));
+        }
+        o.list("input", |l| request.messages.iter().for_each(|m| write_message(l, m, context)));
+        if !request.tools.is_empty() {
+            o.list("tools", |l| {
+                for tool in &request.tools {
+                    l.object(|o| {
+                        o.str("type", "function");
+                        o.str("name", &tool.name);
+                        if tool.custom {
+                            o.str("description", &custom_tools::description(tool));
+                        } else if let Some(text) = &tool.description {
+                            o.str("description", text);
+                        }
+                        chat::write_schema(o.key("parameters"), tool);
+                        // 不写就是 true，会改动客户端的 schema。
+                        o.put("strict", tool.strict);
+                    });
+                }
+            });
+            match &request.tool_choice {
+                Some(Choice::Tool(name)) => o.object("tool_choice", |o| {
+                    o.str("type", "function");
+                    o.str("name", name);
+                }),
+                Some(choice) => o.str("tool_choice", chat::choice_text(choice)),
+                None => {}
+            }
+            if let Some(parallel) = request.parallel {
+                o.put("parallel_tool_calls", parallel);
+            }
+        }
+        // 网关不替上游保存对话。
+        o.put("store", false);
+        if let Some(limit) = request.max_tokens {
+            o.put("max_output_tokens", limit.max(MIN_OUTPUT));
+        }
+        chat::write_sampling(o, request, reasoner, context);
+        if !request.stop.is_empty() {
+            context.lose(Field::Stop);
+        }
+        match request.reasoning.and_then(|r| r.effort()) {
+            Some(_) if plain => context.lose(Field::Reasoning),
+            // 关不掉，只能用各型号都收的最低一档。
+            Some(Effort::None) => {
+                o.object("reasoning", |o| o.str("effort", "low"));
+                context.lose(Field::Reasoning);
+            }
+            Some(effort) => {
+                o.object("reasoning", |o| {
+                    o.str("effort", effort.openai());
+                    o.str("summary", "auto");
+                });
+                if context.settings.signature {
+                    o.list("include", |l| l.str("reasoning.encrypted_content"));
+                }
+            }
+            None => {}
+        }
+        if request.format.is_some() || request.verbosity.is_some() {
+            o.object("text", |o| {
+                if let Some(format) = &request.format {
+                    o.object("format", |o| {
+                        let schema = matches!(format, Format::Schema { .. });
+                        o.str("type", if schema { "json_schema" } else { "json_object" });
+                        chat::write_format(o, format);
+                    });
+                }
+                if let Some(verbosity) = &request.verbosity {
+                    o.str("verbosity", verbosity);
+                }
+            });
+        }
+        if let Some(tier) = &request.tier {
+            chat::write_tier(o, tier, context);
+        }
+        if let Some(user) = &request.user {
+            if user.len() <= chat::MAX_USER { o.str("prompt_cache_key", user) } else { context.lose(Field::User) }
+        }
+        if context.stream {
+            o.put("stream", true);
+        }
+    });
+}
+
+fn usage_of(node: &Node<'_>) -> Usage {
+    let nested = |path: [&str; 2]| node.at(&path).and_then(Node::as_u64).unwrap_or(0);
+    Usage {
+        input: node.number("input_tokens"),
+        output: node.number("output_tokens"),
+        cache_read: nested(["input_tokens_details", "cached_tokens"]),
+        cache_write: nested(["input_tokens_details", "cache_write_tokens"]),
+        reasoning: nested(["output_tokens_details", "reasoning_tokens"]),
+    }
+}
+
+fn stop_of(response: &Node<'_>) -> Stop {
+    match response.at(&["incomplete_details", "reason"]).and_then(Node::text) {
+        Some("max_output_tokens") => Stop::MaxTokens,
+        Some("content_filter") => Stop::Refusal,
+        _ => Stop::End,
+    }
+}
+
+/// 读 Responses 上游的响应。
+#[derive(Default)]
+pub struct Upstream {
+    /// 已经有增量的输出项。没有增量的，在它结束时一次补上。
+    seen: Vec<u64>,
+    /// 当前推理项里有几段摘要。
+    parts: u32,
+}
+
+impl Upstream {
+    fn see(&mut self, index: u64) {
+        if self.seen.last() != Some(&index) {
+            self.seen.push(index);
+        }
+    }
+
+    /// 一个完整的输出项。
+    fn item(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        let streamed = self.seen.contains(&index);
+        match item.str("type").unwrap_or_default() {
+            "message" => {
+                for part in item.list("content").iter().filter(|_| !streamed) {
+                    flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                }
+            }
+            "reasoning" => {
+                if !streamed {
+                    for (at, part) in item.list("summary").iter().chain(item.list("content")).enumerate() {
+                        if at > 0 {
+                            flow.thinking("\n\n");
+                        }
+                        flow.thinking(part.str("text").unwrap_or_default());
+                    }
+                }
+                flow.seal(item.str("encrypted_content").unwrap_or_default(), false);
+            }
+            "function_call" => {
+                if !streamed {
+                    flow.args(index, item.str("arguments").unwrap_or_default())?;
+                }
+                flow.call_end(index);
+            }
+            kind => flow.losses.add(&format!("response.output[].{kind}")),
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) {
+        match item.str("type") {
+            Some("function_call") => {
+                flow.call(index, item.str("call_id").unwrap_or_default(), item.str("name").unwrap_or_default());
+            }
+            Some("reasoning") => self.parts = 0,
+            _ => {}
+        }
+    }
+}
+
+impl Reader for Upstream {
+    fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        let index = data.number("output_index");
+        let delta = data.str("delta").unwrap_or_default();
+        match data.str("type").unwrap_or(name) {
+            "response.created" => {
+                let of = |key| data.at(&["response", key]).and_then(Node::text).unwrap_or_default();
+                flow.start(of("id"), of("model"));
+            }
+            "response.output_item.added" => {
+                if let Some(item) = data.get("item") {
+                    self.open(index, item, flow);
+                }
+            }
+            "response.output_text.delta" | "response.refusal.delta" => {
+                self.see(index);
+                flow.text(delta);
+            }
+            "response.reasoning_summary_part.added" => {
+                if self.parts > 0 {
+                    flow.thinking("\n\n");
+                }
+                self.parts += 1;
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                self.see(index);
+                flow.thinking(delta);
+            }
+            "response.function_call_arguments.delta" => {
+                self.see(index);
+                flow.args(index, delta)?;
+            }
+            "response.output_item.done" => {
+                if let Some(item) = data.get("item") {
+                    self.item(index, item, flow)?;
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                if let Some(response) = data.get("response") {
+                    if let Some(usage) = response.get("usage") {
+                        flow.usage.merge(usage_of(usage));
+                    }
+                    flow.stop(stop_of(response));
+                }
+                flow.finish();
+            }
+            "response.failed" => {
+                let why = data.at(&["response", "error", "message"]).and_then(Node::text);
+                flow.fail(why.unwrap_or("上游报错，没有说明原因"));
+            }
+            "error" => {
+                let why = data.str("message").or_else(|| chat::message_of(data));
+                flow.fail(why.unwrap_or("上游报错，没有说明原因"));
+            }
+            // 下面这些只是同一内容的另一种报告。
+            "response.queued"
+            | "response.in_progress"
+            | "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.done"
+            | "response.refusal.done"
+            | "response.reasoning_text.done"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.done"
+            | "response.function_call_arguments.done"
+            | "response.metadata"
+            | "response.headers"
+            | "keepalive" => {}
+            kind => flow.losses.add(&format!("event:{kind}")),
+        }
+        Ok(())
+    }
+
+    fn body(&mut self, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        if let Some(message) = chat::message_of(data) {
+            return Err(message.to_owned());
+        }
+        if !matches!(data.get("output").map(|n| &n.kind), Some(Kind::List(_))) {
+            return Err("上游的回复里没有 output".into());
+        }
+        flow.start(data.str("id").unwrap_or_default(), data.str("model").unwrap_or_default());
+        for (index, item) in (0..).zip(data.list("output")) {
+            self.open(index, item, flow);
+            self.item(index, item, flow)?;
+        }
+        if let Some(usage) = data.get("usage") {
+            flow.usage.merge(usage_of(usage));
+        }
+        flow.stop(stop_of(data));
+        flow.finish();
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Message,
+    Reasoning,
+    Call,
+    Custom,
+}
+
+/// 一个输出项。`text` 是已经转义过的正文、推理、参数或输入。
+struct Item {
+    shape: Shape,
+    id: String,
+    text: String,
+    call_id: String,
+    name: String,
+    namespace: Option<String>,
+    seal: Option<String>,
+}
+
+impl Item {
+    fn new(shape: Shape, ids: &mut Ids) -> Item {
+        let prefix = match shape {
+            Shape::Message => "msg_",
+            Shape::Reasoning => "rs_",
+            Shape::Call => "fc_",
+            Shape::Custom => "ctc_",
+        };
+        let (text, call_id, name) = Default::default();
+        Item { shape, id: ids.next(prefix), text, call_id, name, namespace: None, seal: None }
+    }
+
+    fn write(&self, o: &mut Object<'_>, done: bool) {
+        let kind = match self.shape {
+            Shape::Message => "message",
+            Shape::Reasoning => "reasoning",
+            Shape::Call => "function_call",
+            Shape::Custom => "custom_tool_call",
+        };
+        o.str("id", &self.id);
+        o.str("type", kind);
+        if self.shape != Shape::Reasoning {
+            o.str("status", if done { "completed" } else { "in_progress" });
+        }
+        match self.shape {
+            Shape::Message => {
+                o.str("role", "assistant");
+                o.list("content", |l| {
+                    if done {
+                        l.object(|o| write_part(o, &self.text));
+                    }
+                });
+            }
+            Shape::Reasoning => {
+                o.list("summary", |l| {
+                    if !self.text.is_empty() {
+                        l.object(|o| write_summary(o, &self.text));
+                    }
+                });
+                if let Some(seal) = &self.seal {
+                    o.str("encrypted_content", seal);
+                }
+            }
+            Shape::Call | Shape::Custom => {
+                o.str("call_id", &self.call_id);
+                o.str("name", &self.name);
+                if let Some(space) = &self.namespace {
+                    o.str("namespace", space);
+                }
+                o.escaped(if self.shape == Shape::Custom { "input" } else { "arguments" }, &self.text);
+            }
+        }
+    }
+}
+
+fn write_part(o: &mut Object<'_>, text: &str) {
+    o.str("type", "output_text");
+    o.escaped("text", text);
+    o.raw("annotations", "[]");
+}
+
+fn write_summary(o: &mut Object<'_>, text: &str) {
+    o.str("type", "summary_text");
+    o.escaped("text", text);
+}
+
+struct Head<'h> {
+    id: &'h str,
+    model: &'h str,
+    created: u64,
+    status: &'h str,
+    /// 写好的输出项，用逗号隔开。
+    output: &'h str,
+}
+
+fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option<&Usage>, error: Option<&str>) {
+    o.str("id", head.id);
+    o.str("object", "response");
+    o.put("created_at", head.created);
+    o.str("status", head.status);
+    o.str("model", head.model);
+    let out = o.key("output");
+    out.push('[');
+    out.push_str(head.output);
+    out.push(']');
+    match error {
+        Some(message) => o.object("error", |o| {
+            o.str("code", "server_error");
+            o.str("message", message);
+        }),
+        None => o.raw("error", "null"),
+    }
+    match head.status {
+        "incomplete" => o.object("incomplete_details", |o| {
+            o.str("reason", if stop == Stop::Refusal { "content_filter" } else { "max_output_tokens" });
+        }),
+        _ => o.raw("incomplete_details", "null"),
+    }
+    o.raw("parallel_tool_calls", "true");
+    o.str("tool_choice", "auto");
+    o.raw("tools", "[]");
+    if let Some(usage) = usage {
+        o.object("usage", |o| {
+            o.put("input_tokens", usage.input);
+            o.object("input_tokens_details", |o| o.put("cached_tokens", usage.cache_read));
+            o.put("output_tokens", usage.output);
+            o.object("output_tokens_details", |o| o.put("reasoning_tokens", usage.reasoning));
+            o.put("total_tokens", usage.input + usage.output);
+        });
+    }
+}
+
+fn status_of(stop: Stop) -> &'static str {
+    if matches!(stop, Stop::MaxTokens | Stop::Refusal) { "incomplete" } else { "completed" }
+}
+
+/// 写给 Responses 客户端的流。结尾的快照要完整的输出，所以空间是 O(输出长度)。
+pub struct Client {
+    ids: Ids,
+    id: String,
+    model: String,
+    created: u64,
+    sequence: u64,
+    output: String,
+    index: u32,
+    open: Option<Item>,
+}
+
+impl Client {
+    pub fn new(mut ids: Ids) -> Client {
+        let id = ids.next("resp_");
+        let (model, output) = Default::default();
+        Client { ids, id, model, created: now(), sequence: 0, output, index: 0, open: None }
+    }
+
+    fn emit(&mut self, name: &str, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
+        let sequence = self.sequence;
+        self.sequence += 1;
+        sse(out, name, |o| {
+            o.put("sequence_number", sequence);
+            fill(o);
+        });
+    }
+
+    /// 带上输出项编号的事件。
+    fn about(&mut self, name: &str, id: &str, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
+        let index = self.index;
+        self.emit(name, out, |o| {
+            o.str("item_id", id);
+            o.put("output_index", index);
+            fill(o);
+        });
+    }
+
+    fn whole(&mut self, name: &str, status: &str, stop: Stop, usage: Option<&Usage>, error: Option<&str>, out: &mut String) {
+        let sequence = self.sequence;
+        self.sequence += 1;
+        let head = Head { id: &self.id, model: &self.model, created: self.created, status, output: &self.output };
+        sse(out, name, |o| {
+            o.put("sequence_number", sequence);
+            o.object("response", |o| write_response(o, &head, stop, usage, error));
+        });
+    }
+
+    fn begin(&mut self, item: Item, out: &mut String) {
+        self.close(out);
+        let index = self.index;
+        self.emit("response.output_item.added", out, |o| {
+            o.put("output_index", index);
+            o.object("item", |o| item.write(o, false));
+        });
+        if item.shape == Shape::Message {
+            self.about("response.content_part.added", &item.id, out, |o| {
+                o.put("content_index", 0);
+                o.object("part", |o| write_part(o, ""));
+            });
+        }
+        self.open = Some(item);
+    }
+
+    /// 增量写出去，同时留一份给结尾的快照。
+    fn delta(&mut self, name: &str, place: &str, text: &str, out: &mut String) {
+        let Some(mut item) = self.open.take() else { return };
+        let from = item.text.len();
+        json::escape(&mut item.text, text);
+        self.about(name, &item.id, out, |o| {
+            if !place.is_empty() {
+                o.put(place, 0);
+            }
+            o.escaped("delta", &item.text[from..]);
+        });
+        self.open = Some(item);
+    }
+
+    fn close(&mut self, out: &mut String) {
+        let Some(item) = self.open.take() else { return };
+        let (id, text) = (&item.id, &item.text);
+        match item.shape {
+            Shape::Message => {
+                self.about("response.output_text.done", id, out, |o| {
+                    o.put("content_index", 0);
+                    o.escaped("text", text);
+                });
+                self.about("response.content_part.done", id, out, |o| {
+                    o.put("content_index", 0);
+                    o.object("part", |o| write_part(o, text));
+                });
+            }
+            Shape::Reasoning if !text.is_empty() => {
+                self.about("response.reasoning_summary_text.done", id, out, |o| {
+                    o.put("summary_index", 0);
+                    o.escaped("text", text);
+                });
+                self.about("response.reasoning_summary_part.done", id, out, |o| {
+                    o.put("summary_index", 0);
+                    o.object("part", |o| write_summary(o, text));
+                });
+            }
+            Shape::Reasoning => {}
+            Shape::Call => {
+                self.about("response.function_call_arguments.done", id, out, |o| o.escaped("arguments", text));
+            }
+            Shape::Custom => {
+                self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
+            }
+        }
+        let index = self.index;
+        self.emit("response.output_item.done", out, |o| {
+            o.put("output_index", index);
+            o.object("item", |o| item.write(o, true));
+        });
+        if index > 0 {
+            self.output.push(',');
+        }
+        json::object(&mut self.output, |o| item.write(o, true));
+        self.index += 1;
+    }
+
+    fn shape(&self) -> Option<Shape> {
+        self.open.as_ref().map(|i| i.shape)
+    }
+}
+
+impl Write for Client {
+    fn start(&mut self, _id: &str, model: &str, out: &mut String) {
+        model.clone_into(&mut self.model);
+        self.whole("response.created", "in_progress", Stop::End, None, None, out);
+        self.whole("response.in_progress", "in_progress", Stop::End, None, None, out);
+    }
+
+    fn text(&mut self, text: &str, out: &mut String) {
+        if self.shape() != Some(Shape::Message) {
+            let item = Item::new(Shape::Message, &mut self.ids);
+            self.begin(item, out);
+        }
+        self.delta("response.output_text.delta", "content_index", text, out);
+    }
+
+    fn thinking(&mut self, text: &str, out: &mut String) {
+        if self.shape() != Some(Shape::Reasoning) {
+            let item = Item::new(Shape::Reasoning, &mut self.ids);
+            let id = item.id.clone();
+            self.begin(item, out);
+            self.about("response.reasoning_summary_part.added", &id, out, |o| {
+                o.put("summary_index", 0);
+                o.object("part", |o| write_summary(o, ""));
+            });
+        }
+        self.delta("response.reasoning_summary_text.delta", "summary_index", text, out);
+    }
+
+    fn seal(&mut self, seal: Option<&str>, out: &mut String) {
+        if self.shape() != Some(Shape::Reasoning) {
+            let item = Item::new(Shape::Reasoning, &mut self.ids);
+            self.begin(item, out);
+        }
+        if let Some(item) = &mut self.open {
+            item.seal = seal.map(str::to_owned);
+        }
+        self.close(out);
+    }
+
+    fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, out: &mut String) {
+        let custom = origin.is_some_and(|n| n.custom);
+        let mut item = Item::new(if custom { Shape::Custom } else { Shape::Call }, &mut self.ids);
+        item.call_id = self.ids.or_new(id, "call_");
+        item.name = origin.map_or(name, |n| &n.name).to_owned();
+        item.namespace = origin.and_then(|n| n.namespace.clone());
+        self.begin(item, out);
+    }
+
+    fn args(&mut self, text: &str, out: &mut String) {
+        let custom = self.shape() == Some(Shape::Custom);
+        let name =
+            if custom { "response.custom_tool_call_input.delta" } else { "response.function_call_arguments.delta" };
+        self.delta(name, "", text, out);
+    }
+
+    fn call_end(&mut self, out: &mut String) {
+        self.close(out);
+    }
+
+    fn finish(&mut self, stop: Stop, usage: &Usage, out: &mut String) {
+        self.close(out);
+        let status = status_of(stop);
+        self.whole(&format!("response.{status}"), status, stop, Some(usage), None, out);
+    }
+
+    fn error(&mut self, message: &str, out: &mut String) {
+        self.whole("response.failed", "failed", Stop::End, None, Some(message), out);
+    }
+}
+
+/// 写给 Responses 客户端的整个响应。
+pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
+    let mut output = String::new();
+    for piece in &answer.pieces {
+        let item = match piece {
+            Piece::Text(text) => {
+                let mut item = Item::new(Shape::Message, ids);
+                json::escape(&mut item.text, text);
+                item
+            }
+            Piece::Thinking { text, seal } => {
+                let mut item = Item::new(Shape::Reasoning, ids);
+                json::escape(&mut item.text, text);
+                item.seal.clone_from(seal);
+                item
+            }
+            Piece::Call { id, name, namespace, custom, args } => {
+                let mut item = Item::new(if *custom { Shape::Custom } else { Shape::Call }, ids);
+                json::escape(&mut item.text, args);
+                item.call_id.clone_from(id);
+                item.name.clone_from(name);
+                item.namespace.clone_from(namespace);
+                item
+            }
+        };
+        if !output.is_empty() {
+            output.push(',');
+        }
+        json::object(&mut output, |o| item.write(o, true));
+    }
+    let id = ids.next("resp_");
+    let head = Head { id: &id, model: &answer.model, created: now(), status: status_of(answer.stop), output: &output };
+    json::object(out, |o| write_response(o, &head, answer.stop, Some(&answer.usage), None));
+}
+
+/// 流内报错，还没有写过任何东西时用。
+pub fn error(message: &str, out: &mut String) {
+    let head = Head { id: "resp_failed", model: "", created: now(), status: "failed", output: "" };
+    sse(out, "response.failed", |o| {
+        o.put("sequence_number", 0);
+        o.object("response", |o| write_response(o, &head, Stop::End, None, Some(message)));
+    });
+}
