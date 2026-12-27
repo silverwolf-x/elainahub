@@ -8,7 +8,7 @@ mod ffi {
     use super::{c_char, c_int, c_void};
 
     #[link(name = "winsqlite3", kind = "raw-dylib")]
-    unsafe extern "C" {
+    unsafe extern "system" {
         pub fn sqlite3_libversion() -> *const c_char;
         pub fn sqlite3_open_v2(path: *const c_char, db: *mut *mut c_void, flags: c_int, vfs: *const c_char) -> c_int;
         pub fn sqlite3_close_v2(db: *mut c_void) -> c_int;
@@ -19,7 +19,7 @@ mod ffi {
         pub fn sqlite3_progress_handler(
             db: *mut c_void,
             every: c_int,
-            check: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+            check: Option<unsafe extern "system" fn(*mut c_void) -> c_int>,
             ctx: *mut c_void,
         );
         pub fn sqlite3_exec(
@@ -213,7 +213,7 @@ impl Db {
         limit: Duration,
         work: impl FnOnce(&Db) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
-        unsafe extern "C" fn late(end: *mut c_void) -> c_int {
+        unsafe extern "system" fn late(end: *mut c_void) -> c_int {
             // SAFETY: `end` points to the Instant below, which outlives the handler.
             c_int::from(Instant::now() >= unsafe { *end.cast::<Instant>() })
         }
