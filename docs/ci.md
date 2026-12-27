@@ -58,10 +58,10 @@ gh api repos/silverwolf-x/elainahub/actions/artifacts/ID/zip > 文件名
 
 - cargo 按修改时间判断要不要重编，而检出的文件时间都是现在。存缓存时用 `git ls-tree` 记下每个文件的哈希，恢复后把没变的文件和目录改回 2000 年。cargo 的 `checksum-freshness` 能做同样的事，但只有 nightly 能用。
 - 工具链单独存一份缓存，所有 job 共用，恢复到 D 盘。它在 C 盘上第一次读要十几秒。推送 next 和 main 时，如果 runner 预装的 stable 换了，就换成新的。推送 main 还会先升到最新的 stable。
-- 依赖的源码不进缓存，只留 `Cargo.toml` 和入口文件。工具链、`Cargo.lock`、`Cargo.toml`、`.cargo/`、`build.yml` 或 `check.sh` 有变化时，从 `registry/cache` 重新解开。
+- 依赖的源码不进缓存，只留 `Cargo.toml` 和 `cargo metadata` 列出的入口文件。删完用 `cargo metadata --offline` 再读一遍，读不出或结果变了就失败，不存。工具链、`Cargo.lock`、`Cargo.toml`、`.cargo/`、`build.yml` 或 `check.sh` 有变化时，从 `registry/cache` 重新解开。
 - 推送 next 和 main 时取最新的依赖版本，其他触发沿用缓存里的 `Cargo.lock`。
 - 没有单元测试的目标在清单里写 `test = false`、`bench = false`，不然每个都会再编一遍测试版。往里加 `#[test]` 不会跑，`lint` 看到就判为失败。
-- 上面几样变过，并且 `target/` 超过 2.5 GB 时，从头编译，免得旧产物越积越多。
+- 上面几样变过时，推送的运行从头编译，存下的缓存里就没有旧产物。PR 和手动运行接着缓存里的编译，只重编变了的部分。
 - 测试和检查的编译参数：不优化，不带调试信息，开增量，用 rust-lld 链接。这些只写在工作流的环境变量里，不影响发布构建。
 - 每份缓存在每个分支上只留最新的一个，新的存好以后由 `prune` 删掉旧的。总共只有 10 GB，满了 GitHub 会删最久没用的。
 
