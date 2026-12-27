@@ -1,0 +1,14 @@
+id = "ft-turnstate"
+version = "0.1.0"
+order = 400
+name = { zh = "会话状态隔离", en = "Turn state isolation" }
+about = { zh = "Codex 会带回上游发的会话状态。换了账号，或不知道是谁发的，就删掉它。关掉会违反官方约定。", en = "Codex echoes the turn state an upstream issued. It is dropped when the account changed or the issuer is unknown. Turning this off breaks the official contract." }
+default = true
+on_error = "fail"
+
+[[source]]
+repo = "https://github.com/openai/codex"
+commit = "b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e"
+path = "codex-rs/core/src/client.rs"
+license = "Apache-2.0"
+how = "只看约定：值只在同一轮内回传，不得跨轮次"

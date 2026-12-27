@@ -1,0 +1,13 @@
+id = "agent-codex"
+version = "0.1.0"
+order = 101
+name = { zh = "认出 Codex", en = "Codex" }
+about = { zh = "认出 Codex 的请求、会话和类别，并给它看得懂的模型目录。要在 Codex 里看到目录，供应商配置里写 model_catalog_url。", en = "Recognizes Codex requests, sessions and request classes, and serves a model catalog it can read. Set model_catalog_url in the Codex provider to see it." }
+default = true
+
+[[source]]
+repo = "https://github.com/openai/codex"
+commit = "b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e"
+path = "codex-rs/models-manager/prompt.md"
+license = "Apache-2.0"
+how = "原样复制为 src/instructions.md。目录的字段和取值对照 codex-rs/models-manager/src/model_info.rs 重写"

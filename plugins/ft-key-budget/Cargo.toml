@@ -1,0 +1,16 @@
+[package]
+name = "ft-key-budget"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "每把客户端密钥的次数和金额上限"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }
+serde_json = "1"
