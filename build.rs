@@ -5,8 +5,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=channels");
+    println!("cargo:rerun-if-changed=src/ui");
     generate("plugins.rs", &plugins());
     generate("presets.rs", &presets());
+    generate("ui.html", &page());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -38,6 +40,17 @@ fn plugins() -> String {
         .map(|id| format!("    &{}::ENTRY,\n", id.replace('-', "_")))
         .collect();
     format!("pub static BUILTIN: &[&Entry] = &[\n{entries}];\n")
+}
+
+/// 把 `src/ui/` 拼成一个页面。`@include 文件名` 独占一行，换成那个文件的内容。
+fn page() -> String {
+    let read = |name: &str| {
+        fs::read_to_string(Path::new("src/ui").join(name)).unwrap_or_else(|e| panic!("读 src/ui/{name} 失败：{e}"))
+    };
+    read("index.html")
+        .lines()
+        .map(|line| line.strip_prefix("@include ").map_or_else(|| format!("{line}\n"), read))
+        .collect()
 }
 
 /// 渠道预设：名字和 TOML 原文。

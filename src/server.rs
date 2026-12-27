@@ -120,8 +120,11 @@ async fn route(app: Arc<App>, request: Request<Incoming>) -> Response<Body> {
         return admin::handle(app, request).await;
     }
     if request.method() == Method::GET && (path == "/" || path == "/index.html") {
-        let mut page =
-            reply(StatusCode::OK, "text/html; charset=utf-8", Bytes::from_static(include_str!("ui.html").as_bytes()));
+        let mut page = reply(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            Bytes::from_static(include_str!(concat!(env!("OUT_DIR"), "/ui.html")).as_bytes()),
+        );
         page.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return page;
     }
