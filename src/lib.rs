@@ -142,8 +142,14 @@ impl App {
             if !seen.insert((channel.id, origin.clone())) {
                 continue;
             }
-            // 走这个账号的代理：预热绕过代理就泄漏了真实 IP。代理不能用时请求会报出原因。
-            let Ok(client) = self.upstreams.for_account(channel, account) else { continue };
+            // 走这个账号的代理：预热绕过代理就泄漏了真实 IP。
+            let client = match self.upstreams.for_account(channel, account) {
+                Ok(client) => client,
+                Err(e) => {
+                    eprintln!("预热 {origin} 失败：{e}");
+                    continue;
+                }
+            };
             tokio::spawn(async move {
                 let Ok(request) =
                     Request::builder().method(Method::HEAD).uri(origin.as_str()).body(Bytes::new().into())
