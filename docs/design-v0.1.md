@@ -1,6 +1,6 @@
 # elainahub v0.1 实现契约
 
-本文是 v0.1 的唯一实现依据。与 PLAN.md、architecture.md 冲突时以本文为准。
+**本文只记录 v0.1 已经写成的样子，不是依据。** 依据是 [PLAN.md](../PLAN.md)、[architecture.md](architecture.md) 和 [features.md](features.md)。两者不一致的地方都是 v0.1 的欠账，要按计划补回，只有用户后来明确提出的要求可以改计划。
 
 ## 1. 取舍
 

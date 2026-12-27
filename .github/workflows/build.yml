@@ -3,9 +3,23 @@ name: build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    paths: &code
+      - "src/**"
+      - "tests/**"
+      - "examples/**"
+      - "assets/**"
+      - "installer/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - ".cargo/**"
+      - ".github/workflows/build.yml"
   pull_request:
+    paths: *code
   workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
