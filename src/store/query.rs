@@ -377,7 +377,7 @@ impl Store {
         })
     }
 
-    /// 存储的现状。要逐页统计各表大小，O(数据库页数)，只给设置页用。
+    /// 存储的现状，O(log 请求数)。设置页开着时几秒读一次，不能逐页统计。
     pub fn storage(&self) -> StorageView {
         let s = &self.shared;
         let get = |n: &AtomicU64| n.load(Relaxed);
@@ -385,12 +385,7 @@ impl Store {
             let created = db.int("SELECT value FROM meta WHERE key = 'created_ms'", &[])?;
             Ok((created, db.int("SELECT min(id) FROM request", &[])? >> 10))
         });
-        let tables = self.read(|db| {
-            let sql = "SELECT m.tbl_name, sum(s.pgsize) FROM dbstat s JOIN sqlite_master m ON m.name = s.name
-                WHERE s.aggregate = TRUE GROUP BY 1 ORDER BY 2 DESC";
-            db.rows(sql, &[], |r| (r.text(0), small(r, 1)))
-        });
-        let tables_error = times.as_ref().err().or(tables.as_ref().err()).map(ToString::to_string).unwrap_or_default();
+        let times_error = times.as_ref().err().map(ToString::to_string).unwrap_or_default();
         let (history_from_ms, oldest_ms) = times.unwrap_or_default();
         let status = lock(&s.status);
         StorageView {
@@ -400,8 +395,7 @@ impl Store {
             disk_bytes: get(&s.db_bytes) + get(&s.legacy_bytes),
             legacy_bytes: get(&s.legacy_bytes),
             limit_bytes: u64::from(status.keep.max_mb.max(1)) * 1024 * 1024,
-            tables: tables.unwrap_or_default(),
-            tables_error,
+            times_error,
             history_from_ms,
             oldest_ms,
             bodies_lost: get(&s.bodies_lost),
