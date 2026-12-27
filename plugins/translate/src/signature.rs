@@ -197,7 +197,8 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
     let mut text = String::new();
     json::list(&mut text, |l| {
         for part in all {
-            let Some(key) = ["thoughtSignature", "thought_signature"].into_iter().find(|k| part.get(k).is_some()) else {
+            let Some(key) = ["thoughtSignature", "thought_signature"].into_iter().find(|k| part.get(k).is_some())
+            else {
                 l.item().push_str(part.raw);
                 continue;
             };
