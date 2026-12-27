@@ -388,38 +388,22 @@ fn channel_row(ctx: Ctx, c: ReadSignal<ChannelView>) -> impl IntoElement {
                 ))
                 .child(when(move || rest() > 0, move || chip(move || format!("+{}", rest())))),
         )
-        .child(
-            column(140.0)
-                .flex_row()
-                .gap(px(4.0))
-                .child(Protocol::ALL.map(|p| endpoint_icon(p, c).into_element())),
-        )
-        .child(
-            column(132.0)
-                .flex_row()
-                .gap(px(3.0))
-                .label(move || c.with(|c| health_text(&c.recent)))
-                .child(each(
-                    move || c.with(|c| health_bars(&c.recent)),
-                    |bar: &(usize, Option<bool>)| bar.0,
-                    |bar, _| {
-                        view().w(px(6.0)).h(px(32.0)).rounded(px(3.0)).bg(move || match bar.get().1 {
-                            None => BAR,
-                            Some(true) => OK,
-                            Some(false) => BAD,
-                        })
-                    },
-                )),
-        )
+        .child(column(140.0).flex_row().gap(px(4.0)).child(Protocol::ALL.map(|p| endpoint_icon(p, c).into_element())))
+        .child(column(132.0).flex_row().gap(px(3.0)).label(move || c.with(|c| health_text(&c.recent))).child(each(
+            move || c.with(|c| health_bars(&c.recent)),
+            |bar: &(usize, Option<bool>)| bar.0,
+            |bar, _| {
+                view().w(px(6.0)).h(px(32.0)).rounded(px(3.0)).bg(move || match bar.get().1 {
+                    None => BAR,
+                    Some(true) => OK,
+                    Some(false) => BAD,
+                })
+            },
+        )))
 }
 
 fn chip(label: impl IntoReactive<SharedString>) -> impl IntoElement {
-    view()
-        .px(px(9.0))
-        .py(px(2.0))
-        .rounded(px(12.0))
-        .bg(CHIP)
-        .child(text(label).text_size(px(12.0)).truncate())
+    view().px(px(9.0)).py(px(2.0)).rounded(px(12.0)).bg(CHIP).child(text(label).text_size(px(12.0)).truncate())
 }
 
 fn health_bars(recent: &[bool]) -> Vec<(usize, Option<bool>)> {
@@ -582,36 +566,26 @@ fn request_row(ctx: Ctx, at: Position) -> impl IntoElement {
         .on_press(move || ctx.selected.set(row.get_untracked()))
         .child(cells)
         .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .px(px(6.0))
-                .child(
-                    text(move || row.with(|r| r.as_ref().map(|r| r.model.clone()).unwrap_or_default()))
-                        .text_size(px(13.0))
-                        .truncate(),
-                ),
+            view().flex_1().min_w(px(0.0)).px(px(6.0)).child(
+                text(move || row.with(|r| r.as_ref().map(|r| r.model.clone()).unwrap_or_default()))
+                    .text_size(px(13.0))
+                    .truncate(),
+            ),
         )
 }
 
 fn detail(ctx: Ctx) -> impl IntoElement {
-    let show = move |read: fn(&RequestView) -> String| {
-        move || ctx.selected.with(|r| r.as_ref().map(read).unwrap_or_default())
-    };
+    let show =
+        move |read: fn(&RequestView) -> String| move || ctx.selected.with(|r| r.as_ref().map(read).unwrap_or_default());
     let headers = move |title: &'static str, read: fn(&RequestView) -> &Vec<(String, String)>| {
         let rows = move || -> Vec<(usize, (String, String))> {
             ctx.selected.with(|r| r.as_ref().map(|r| read(r).iter().cloned().enumerate().collect()).unwrap_or_default())
         };
-        view()
-            .flex_1()
-            .min_w(px(0.0))
-            .gap(px(3.0))
-            .child(heading(title))
-            .child(each(
-                rows,
-                |row: &(usize, (String, String))| row.0,
-                |row, _| text(move || row.with(|(_, (name, value))| format!("{name}: {value}"))).text_size(px(12.0)),
-            ))
+        view().flex_1().min_w(px(0.0)).gap(px(3.0)).child(heading(title)).child(each(
+            rows,
+            |row: &(usize, (String, String))| row.0,
+            |row, _| text(move || row.with(|(_, (name, value))| format!("{name}: {value}"))).text_size(px(12.0)),
+        ))
     };
     view()
         .h(px(250.0))
@@ -667,44 +641,40 @@ fn setup(ctx: Ctx) -> impl IntoElement {
             None => key,
         }
     };
-    view()
-        .flex_1()
-        .gap(px(12.0))
-        .child(text("接入与设置").text_size(px(18.0)).font_weight(FontWeight::BOLD))
-        .child(
-            view()
-                .rounded(px(14.0))
-                .border_1()
-                .border_color(LINE)
-                .bg(PANEL)
-                .p(px(16.0))
-                .gap(px(12.0))
-                .child(row("接口地址").child(text(move || {
-                    ctx.setting(|s| format!("http://{}", s.listen.replacen("0.0.0.0", "127.0.0.1", 1))).unwrap_or_default()
-                })))
-                .child(
-                    row("客户端密钥")
-                        .child(text(key).flex_1())
-                        .child(action("显示或隐藏", false, move || revealed.update(|r| *r = !*r))),
-                )
-                .child(
-                    row("托盘")
-                        .child(toggle(
-                            "关闭窗口后留在托盘",
-                            move || ctx.setting(|s| s.close_to_tray).unwrap_or_default(),
-                            move |on| change(ctx, SETTINGS, json!({ "close_to_tray": on }), "设置已保存"),
-                        ))
-                        .child(text("关闭窗口后留在托盘，网关继续运行")),
-                )
-                .child(
-                    row("监听地址")
-                        .child(field(listen, "监听地址", "127.0.0.1:8417").w(px(220.0)))
-                        .child(action("保存监听地址", false, move || {
-                            let body = json!({ "listen": listen.with_untracked(|l| l.trim().to_owned()) });
-                            change(ctx, SETTINGS, body, "监听地址已保存");
-                        })),
-                ),
-        )
+    view().flex_1().gap(px(12.0)).child(text("接入与设置").text_size(px(18.0)).font_weight(FontWeight::BOLD)).child(
+        view()
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(LINE)
+            .bg(PANEL)
+            .p(px(16.0))
+            .gap(px(12.0))
+            .child(row("接口地址").child(text(move || {
+                ctx.setting(|s| format!("http://{}", s.listen.replacen("0.0.0.0", "127.0.0.1", 1))).unwrap_or_default()
+            })))
+            .child(
+                row("客户端密钥")
+                    .child(text(key).flex_1())
+                    .child(action("显示或隐藏", false, move || revealed.update(|r| *r = !*r))),
+            )
+            .child(
+                row("托盘")
+                    .child(toggle(
+                        "关闭窗口后留在托盘",
+                        move || ctx.setting(|s| s.close_to_tray).unwrap_or_default(),
+                        move |on| change(ctx, SETTINGS, json!({ "close_to_tray": on }), "设置已保存"),
+                    ))
+                    .child(text("关闭窗口后留在托盘，网关继续运行")),
+            )
+            .child(row("监听地址").child(field(listen, "监听地址", "127.0.0.1:8417").w(px(220.0))).child(action(
+                "保存监听地址",
+                false,
+                move || {
+                    let body = json!({ "listen": listen.with_untracked(|l| l.trim().to_owned()) });
+                    change(ctx, SETTINGS, body, "监听地址已保存");
+                },
+            ))),
+    )
 }
 
 fn add_dialog(ctx: Ctx) -> impl IntoElement {
@@ -785,7 +755,10 @@ fn add_dialog(ctx: Ctx) -> impl IntoElement {
                 .child(labelled("密钥", field(key, "密钥", "").masked(true)))
                 .child(labelled("名称", field(name, "名称", "留空时按地址取名")))
                 .child(when(busy, || text("正在读取模型列表并探测四个端点，通常几秒到几十秒。").text_color(DIM)))
-                .child(when(move || problem.with(|p| !p.is_empty()), move || text(move || problem.get()).text_color(BAD)))
+                .child(when(
+                    move || problem.with(|p| !p.is_empty()),
+                    move || text(move || problem.get()).text_color(BAD),
+                ))
                 .child(when(move || found.with(Option::is_some), move || text(summary)))
                 .child(
                     view()

@@ -16,11 +16,8 @@ static GATEWAY: OnceLock<Endpoint> = OnceLock::new();
 
 /// `url` 是 `Gateway::url()`：`http://地址/#t=令牌`。
 pub fn connect(url: &str) -> Result<(), String> {
-    let (address, token) =
-        url.strip_prefix("http://").and_then(|u| u.split_once("/#t=")).ok_or("网关地址格式不符")?;
-    GATEWAY
-        .set(Endpoint { address: address.into(), token: token.into() })
-        .map_err(|_| "网关地址被重复设置".into())
+    let (address, token) = url.strip_prefix("http://").and_then(|u| u.split_once("/#t=")).ok_or("网关地址格式不符")?;
+    GATEWAY.set(Endpoint { address: address.into(), token: token.into() }).map_err(|_| "网关地址被重复设置".into())
 }
 
 /// 会阻塞，要放在后台线程上调用。

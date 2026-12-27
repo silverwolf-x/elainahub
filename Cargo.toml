@@ -26,7 +26,7 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "server", "tokio"] }
-log = { version = "0.4", optional = true }
+log = { version = "0.4", features = ["std"], optional = true }
 memchr = "2"
 nsh-base = { version = "0.11", default-features = false, optional = true }
 nsh-core = { version = "0.11", optional = true }

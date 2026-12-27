@@ -49,9 +49,11 @@ impl log::Log for FileLog {
         }
         let line = format!("{} {}: {}\n", record.level(), record.target(), record.args());
         nsh_platform_windows::debug_output(&line);
-        let written = self.0.lock().map_err(|e| e.to_string()).and_then(|mut file| {
-            file.write_all(line.as_bytes()).map_err(|e| e.to_string())
-        });
+        let written = self
+            .0
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|mut file| file.write_all(line.as_bytes()).map_err(|e| e.to_string()));
         if let Err(e) = written {
             nsh_platform_windows::debug_output(&format!("写 nsh.log 失败：{e}\n"));
         }
