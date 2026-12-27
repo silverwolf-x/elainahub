@@ -1,0 +1,221 @@
+//! 后台部分：按钮、每分钟一次的定时调用、代发请求。都不在转发路径上。
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use elaina_plugin::{TaskView, task};
+use http_body_util::BodyExt;
+use hyper::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
+use hyper::{Method, Request, Uri};
+use serde_json::Value;
+use tokio::sync::Semaphore;
+
+use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
+use crate::types::{Availability, Protocol};
+use crate::upload::SendBody;
+use crate::{App, now_ms};
+
+const TICK: Duration = Duration::from_secs(60);
+/// 代发请求会花钱：每个插件同时至多 4 个，每小时至多 200 个。
+const PARALLEL: usize = 4;
+const PER_HOUR: u32 = 200;
+const HOUR_MS: i64 = 3_600_000;
+const SEND_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_REPLY: usize = 1024 * 1024;
+
+pub struct Sends {
+    slots: Semaphore,
+    /// 本小时的开始时间和已发个数。
+    hour: Mutex<(i64, u32)>,
+}
+
+impl Default for Sends {
+    fn default() -> Sends {
+        Sends { slots: Semaphore::new(PARALLEL), hour: Mutex::default() }
+    }
+}
+
+impl Sends {
+    fn take(&self) -> bool {
+        let mut hour = self.hour.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = now_ms();
+        if now - hour.0 >= HOUR_MS {
+            *hour = (now, 0);
+        }
+        hour.1 += 1;
+        hour.1 <= PER_HOUR
+    }
+}
+
+/// 一次 `task` 调用的输入。
+pub struct Job {
+    pub kind: u8,
+    pub status: u16,
+    pub channel: u32,
+    pub account: u32,
+    pub name: String,
+    pub data: Bytes,
+}
+
+impl Job {
+    fn tick() -> Job {
+        Job { kind: task::TICK, status: 0, channel: 0, account: 0, name: String::new(), data: Bytes::new() }
+    }
+}
+
+/// 在能阻塞的线程上跑一次 `task`，返回按钮的结果。
+fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, String> {
+    let Some(hook) = plugin.vtable.task else { return Err("这个插件没有后台任务".into()) };
+    let view = TaskView {
+        size: size_of::<TaskView<'_>>() as u32,
+        kind: job.kind,
+        status: job.status,
+        channel: job.channel,
+        account: job.account,
+        now_ms: now_ms(),
+        name: job.name.as_str().into(),
+        data: elaina_plugin::Str::new(&job.data),
+    };
+    let mut sink = Sink::new(allow::TASK);
+    reading(Reads::Store(&app.store), || plugin.call(&mut sink, true, false, |this, out| hook(this, &view, out)))?;
+    let mut result = Value::Null;
+    let mut writes = Vec::new();
+    for op in sink.ops {
+        match op {
+            Op::Send(tag, errand) => {
+                tokio::spawn(deliver(app.clone(), plugin.clone(), tag, errand));
+            }
+            Op::Result(value) => result = value,
+            op => writes.push(op),
+        }
+    }
+    if !writes.is_empty() {
+        app.snapshot().plugins.save_later(plugin, writes);
+    }
+    Ok(result)
+}
+
+/// 失败都已经记在插件上，调用方只在要告诉用户时才看返回值。
+async fn blocking(app: Arc<App>, plugin: Arc<Instance>, job: Job) -> Result<Value, String> {
+    let worker = plugin.clone();
+    tokio::task::spawn_blocking(move || run(&app, &worker, &job)).await.unwrap_or_else(|e| {
+        let why = format!("后台任务没有跑完：{e}");
+        plugin.complain(&why);
+        Err(why)
+    })
+}
+
+/// 用户按了按钮。
+pub async fn action(app: Arc<App>, plugin: Arc<Instance>, name: &str, args: &str) -> Result<Value, String> {
+    let data = Bytes::copy_from_slice(args.as_bytes());
+    blocking(app, plugin, Job { kind: task::ACTION, name: name.to_owned(), data, ..Job::tick() }).await
+}
+
+/// 每分钟叫一次写了 `tick = true` 的插件。程序退出后自己结束。
+pub async fn ticker(app: Weak<App>) {
+    loop {
+        tokio::time::sleep(TICK).await;
+        let Some(app) = app.upgrade() else { return };
+        for plugin in app.snapshot().plugins.ticking() {
+            if plugin.ticking.swap(true, Relaxed) {
+                plugin.complain("上一次定时任务还没有结束，这次跳过");
+                continue;
+            }
+            let app = app.clone();
+            tokio::spawn(async move {
+                let _ = blocking(app, plugin.clone(), Job::tick()).await;
+                plugin.ticking.store(false, Relaxed);
+            });
+        }
+    }
+}
+
+/// 代发一个请求，把回信交还给插件。
+async fn deliver(app: Arc<App>, plugin: Arc<Instance>, tag: String, errand: Errand) {
+    let sent = async {
+        let _slot = plugin.sends.slots.acquire().await.map_err(|e| e.to_string())?;
+        if !plugin.sends.take() {
+            return Err(format!("一小时内已代发 {PER_HOUR} 个请求，不再发"));
+        }
+        tokio::time::timeout(SEND_TIMEOUT, send(&app, &errand))
+            .await
+            .unwrap_or_else(|_| Err(format!("{} 秒没有收完响应", SEND_TIMEOUT.as_secs())))
+    };
+    let (status, data) = match sent.await {
+        Ok((status, body)) => (status, body),
+        Err(why) => (0, why.into_bytes()),
+    };
+    // 上游可能把凭据原样写进错误正文。
+    let data = app.secrets.mask(String::from_utf8_lossy(&data).into_owned()).into();
+    let job =
+        Job { kind: task::REPLY, status, channel: errand.channel, account: errand.account, name: tag, data };
+    if !plugin.stopped() {
+        let _ = blocking(app, plugin, job).await;
+    }
+}
+
+fn protocol_of(path: &str) -> Option<Protocol> {
+    if path.starts_with("/chat/") {
+        Some(Protocol::Chat)
+    } else if path.starts_with("/responses") {
+        Some(Protocol::Responses)
+    } else if path.starts_with("/messages") {
+        Some(Protocol::Messages)
+    } else if path.starts_with("/models/") && path.contains(':') {
+        Some(Protocol::Gemini)
+    } else {
+        None
+    }
+}
+
+/// 发往这个渠道自己的地址，走它自己的代理，凭据由账号模块给出。不影响冷却，也不进请求日志。
+async fn send(app: &App, errand: &Errand) -> Result<(u16, Vec<u8>), String> {
+    let channel = app.config().channels.iter().find(|c| c.id == errand.channel).cloned().ok_or("渠道不存在")?;
+    let mut mine = channel.accounts.iter().filter(|a| errand.account == 0 || a.id == errand.account);
+    let account = mine.find_map(|a| app.pool.get(a.id)).ok_or("渠道里没有这个账号")?;
+    let wanted = protocol_of(&errand.path);
+    let mut usable = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No);
+    let endpoint = usable.find(|e| wanted.is_none_or(|p| p == e.protocol)).ok_or("渠道没有这种接口")?;
+    let prefix = if wanted.is_some() { &endpoint.prefix } else { &channel.discovery.base_url };
+    let uri: Uri = format!("{}{}", prefix.trim_end_matches('/'), errand.path)
+        .parse()
+        .map_err(|e| format!("上游地址无效：{e}"))?;
+
+    let mut body = errand.body.clone();
+    if let Some(fields) = body.as_object_mut()
+        && !errand.model.is_empty()
+        && wanted.is_some_and(|p| p != Protocol::Gemini)
+    {
+        fields.entry("model").or_insert_with(|| errand.model.as_str().into());
+    }
+    let (method, body) =
+        if body.is_null() { (Method::GET, Bytes::new()) } else { (Method::POST, body.to_string().into()) };
+    let mut request = Request::new(SendBody::from(body));
+    *request.method_mut() = method;
+    *request.uri_mut() = uri;
+    let headers = request.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    if endpoint.protocol == Protocol::Messages {
+        headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
+    }
+    app.pool.auth(&account).await.map_err(|e| e.to_string())?.apply(endpoint.protocol, headers);
+
+    let config = account.config();
+    let proxy = if config.proxy.is_empty() { &channel.proxy } else { &config.proxy };
+    let response = app.upstreams.client(proxy)?.request(request).await.map_err(|e| format!("上游连接失败：{e}"))?;
+    let status = response.status().as_u16();
+    let mut incoming = response.into_body();
+    let mut all = BytesMut::new();
+    while let Some(frame) = incoming.frame().await {
+        if let Ok(chunk) = frame.map_err(|e| format!("读响应失败：{e}"))?.into_data() {
+            all.extend_from_slice(&chunk);
+        }
+        if all.len() >= MAX_REPLY {
+            all.truncate(MAX_REPLY);
+            break;
+        }
+    }
+    Ok((status, all.into()))
+}
