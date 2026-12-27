@@ -83,7 +83,8 @@ log = { version = "0.4", features = ["std"] }
 memchr = "2"
 notify = { path = "plugins/notify", optional = true }
 nsh-base = { version = "0.11", default-features = false }
-nsh-core = "0.11"
+# woff-gate：不链接网络字体的解码器和 brotli 字典。面板只用系统字体。
+nsh-core = { version = "0.11", features = ["woff-gate"] }
 nsh-platform-windows = { version = "0.11", default-features = false }
 percent-encoding = "2"
 quota-forecast = { path = "plugins/quota-forecast", optional = true }
@@ -126,53 +127,20 @@ codegen-units = 1
 panic = "unwind"
 strip = true
 
-# 只有托盘面板用的 crate，按体积编译。转发路径上的一个都不在这里，仍是 3。
+# 只有托盘面板用的 crate 按体积编译。转发路径上的 crate 一个都不能写进来，它们仍是 3。
 [profile.release.package]
-brotli-decompressor = { opt-level = "z" }
-cap-primitives = { opt-level = "z" }
-cap-std = { opt-level = "z" }
-chrono = { opt-level = "z" }
 crossbeam-channel = { opt-level = "z" }
-env_filter = { opt-level = "z" }
 fdeflate = { opt-level = "z" }
-flate2 = { opt-level = "z" }
-font-types = { opt-level = "z" }
-fs-set-times = { opt-level = "z" }
-gif = { opt-level = "z" }
-icu_collections = { opt-level = "z" }
-icu_locale_core = { opt-level = "z" }
 icu_normalizer = { opt-level = "z" }
-icu_properties = { opt-level = "z" }
-icu_provider = { opt-level = "z" }
 idna = { opt-level = "z" }
-idna_adapter = { opt-level = "z" }
 image = { opt-level = "z" }
-imagesize = { opt-level = "z" }
 miniz_oxide = { opt-level = "z" }
-moxcms = { opt-level = "z" }
 nsh-base = { opt-level = "z" }
 nsh-core = { opt-level = "z" }
 nsh-engine = { opt-level = "z" }
 nsh-platform-windows = { opt-level = "z" }
-png = { opt-level = "z" }
-pxfm = { opt-level = "z" }
-read-fonts = { opt-level = "z" }
-regex = { opt-level = "z" }
-regex-automata = { opt-level = "z" }
-regex-syntax = { opt-level = "z" }
-rust-i18n = { opt-level = "z" }
-rust-i18n-support = { opt-level = "z" }
-sha2 = { opt-level = "z" }
-skrifa = { opt-level = "z" }
 taffy = { opt-level = "z" }
-unicode-bidi = { opt-level = "z" }
-unicode-linebreak = { opt-level = "z" }
-unicode-segmentation = { opt-level = "z" }
 url = { opt-level = "z" }
-weezl = { opt-level = "z" }
-winx = { opt-level = "z" }
-wuff = { opt-level = "z" }
-zerovec = { opt-level = "z" }
 
 [profile.dev]
 debug = "line-tables-only"
