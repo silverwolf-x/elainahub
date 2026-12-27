@@ -1,0 +1,15 @@
+[package]
+name = "ft-empty-guard"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "空回复换下一家"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }

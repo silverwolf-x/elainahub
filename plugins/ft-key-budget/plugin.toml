@@ -1,0 +1,63 @@
+id = "ft-key-budget"
+version = "0.1.0"
+order = 210
+name = { zh = "密钥预算", en = "Key budgets" }
+about = { zh = "给每个客户端设每天、每月的次数和金额上限，到了就回 429。金额按公开价估算，没有价格的请求只计次数。", en = "Caps requests and spend per client, per day and per month, then replies 429. Spend is estimated from public prices; unpriced requests only count as requests." }
+needs = ["ft-cost"]
+tick = true
+
+[[setting]]
+key = "day_requests"
+type = "map"
+default = {}
+label = { zh = "每天多少次：客户端 = 上限，没写的不限", en = "Requests per day: client = limit, unlisted clients are unlimited" }
+
+[[setting]]
+key = "day_cost"
+type = "map"
+default = {}
+label = { zh = "每天多少美元：客户端 = 上限，没写的不限", en = "US dollars per day: client = limit, unlisted clients are unlimited" }
+
+[[setting]]
+key = "month_requests"
+type = "map"
+default = {}
+label = { zh = "每月多少次：客户端 = 上限，没写的不限", en = "Requests per month: client = limit, unlisted clients are unlimited" }
+
+[[setting]]
+key = "month_cost"
+type = "map"
+default = {}
+label = { zh = "每月多少美元：客户端 = 上限，没写的不限", en = "US dollars per month: client = limit, unlisted clients are unlimited" }
+
+# 每个客户端每天一行，是当天的累计。day 是本地日期，例如 20261227。
+[[table]]
+columns = ["time_ms int", "client text", "day int", "n int", "cost_nano int", "unpriced int"]
+key = ["client", "day"]
+keep_days = 92
+
+[[view]]
+slot = "page"
+label = { zh = "各客户端用了多少", en = "Usage by client" }
+sql = """
+SELECT client,
+  sum(CASE WHEN day = today THEN n ELSE 0 END) AS day_n,
+  sum(CASE WHEN day = today THEN cost_nano ELSE 0 END) / 1e9 AS day_cost,
+  sum(n) AS month_n, sum(cost_nano) / 1e9 AS month_cost, sum(unpriced) AS unpriced
+FROM ft_key_budget, (SELECT CAST(strftime('%Y%m%d', 'now', 'localtime') AS INTEGER) AS today)
+WHERE day / 100 = today / 100 GROUP BY client ORDER BY client"""
+columns = [
+    { key = "client", kind = "text", label = { zh = "客户端", en = "Client" } },
+    { key = "day_n", kind = "number", label = { zh = "今天次数", en = "Requests today" } },
+    { key = "day_cost", kind = "money", label = { zh = "今天花费（估算）", en = "Spend today (estimate)" } },
+    { key = "month_n", kind = "number", label = { zh = "本月次数", en = "Requests this month" } },
+    { key = "month_cost", kind = "money", label = { zh = "本月花费（估算）", en = "Spend this month (estimate)" } },
+    { key = "unpriced", kind = "number", label = { zh = "本月没有价格的次数", en = "Unpriced requests this month" } },
+]
+
+[[source]]
+repo = "https://github.com/looplj/axonhub"
+commit = "19146b488d5bc4a442a20e36437450c1a511bd99"
+path = "internal/server/biz/quota.go"
+license = "Apache-2.0"
+how = "思路：先比上限再放行。它每个请求查库求和，这里改为比内存里的累计"
