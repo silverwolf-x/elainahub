@@ -10,6 +10,7 @@ use crate::config::Channel;
 use crate::rules;
 use crate::secrets::Secrets;
 use crate::types::{AccountConfig, AccountKind, AccountStatus, AccountView, Decision, Protocol, QuotaWindow, Secret};
+use crate::upstream::Upstreams;
 
 const RECENT: usize = 13;
 /// 头名、窗口名、换算成千分比的倍数。
@@ -205,6 +206,8 @@ impl Drop for InFlight {
 
 pub struct Pool {
     secrets: Arc<Secrets>,
+    /// 刷新令牌、查额度和测试账号时用，走账号自己的代理。
+    pub(crate) upstreams: Arc<Upstreams>,
     accounts: RwLock<HashMap<u32, Arc<Account>>>,
 }
 
@@ -218,8 +221,8 @@ fn same_secret(a: &Option<Secret>, b: &Option<Secret>) -> bool {
 }
 
 impl Pool {
-    pub fn new(secrets: Arc<Secrets>) -> Pool {
-        Pool { secrets, accounts: RwLock::default() }
+    pub fn new(secrets: Arc<Secrets>, upstreams: Arc<Upstreams>) -> Pool {
+        Pool { secrets, upstreams, accounts: RwLock::default() }
     }
 
     /// 让账号集合和配置一致。凭据没变的账号保留运行状态。
@@ -273,6 +276,21 @@ impl Pool {
     /// 401 之后刷新一次。`seen_version` 是发请求时用的凭据版本（A2）。
     pub async fn renew(&self, _account: &Account, _seen_version: u32) -> Result<(), AuthError> {
         Err(AuthError::NeedsLogin("API 密钥不能刷新".into()))
+    }
+
+    /// 立即刷新令牌（A2）。
+    pub async fn refresh(&self, _id: u32) -> Result<(), String> {
+        Err("这个版本还不支持刷新".into())
+    }
+
+    /// 查官方用量接口，更新额度窗口（A2）。
+    pub async fn usage(&self, _id: u32) -> Result<(), String> {
+        Err("这个版本还不支持查额度".into())
+    }
+
+    /// 测试账号，返回给人看的结果（A2）。
+    pub async fn test(&self, _id: u32) -> Result<String, String> {
+        Err("这个版本还不支持测试".into())
     }
 
     /// `started_ms` 是请求发出的时间。`model` 和 `op` 给细分的冷却范围用（A2）。

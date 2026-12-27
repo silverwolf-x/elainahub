@@ -2,6 +2,8 @@ pub mod accounts;
 pub mod admin;
 pub mod config;
 pub mod discover;
+pub mod import;
+pub mod oauth;
 pub mod parse;
 pub mod plugins;
 pub mod proxy;
@@ -30,6 +32,7 @@ use tokio::sync::watch;
 
 use crate::accounts::Pool;
 use crate::config::{ClientConfig, Config};
+use crate::oauth::Logins;
 use crate::plugins::Plugins;
 use crate::route::Routes;
 use crate::secrets::Secrets;
@@ -83,7 +86,8 @@ pub(crate) struct App {
     pub(crate) secrets: Arc<Secrets>,
     pub(crate) pool: Pool,
     pub(crate) store: Store,
-    pub(crate) upstreams: Upstreams,
+    pub(crate) upstreams: Arc<Upstreams>,
+    pub(crate) logins: Logins,
     pub(crate) admin_token: String,
     pub(crate) started: Instant,
 }
@@ -105,7 +109,7 @@ impl App {
             let mut next = current.clone();
             next.revision += 1;
             let undo = self.secrets.save_point();
-            let plugins = self.snapshot().plugins.clone();
+            let plugins = self.snapshot().plugins.rebuild(&next.features);
             let changed = change(&mut next).and_then(|out| {
                 next.save(&self.config_path, &self.secrets)?;
                 self.pool.sync(&next.channels);
@@ -191,9 +195,11 @@ impl Gateway {
             .map_err(|e| format!("无法监听 {listen}，端口可能已被占用：{e}"))?;
         let addr = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
         let store = Store::open(&data_dir, secrets.clone()).map_err(|e| format!("打开请求日志失败：{e}"))?;
-        let pool = Pool::new(secrets.clone());
+        let upstreams = Arc::new(Upstreams::new());
+        let pool = Pool::new(secrets.clone(), upstreams.clone());
         pool.sync(&config.channels);
-        let snapshot = Snapshot::build(&config, &pool, &secrets, Arc::default())?;
+        let plugins = Plugins::load(&data_dir, &config.features);
+        let snapshot = Snapshot::build(&config, &pool, &secrets, plugins)?;
         let app = Arc::new(App {
             snapshot: RwLock::new(Arc::new(snapshot)),
             config: Mutex::new(config),
@@ -201,7 +207,8 @@ impl Gateway {
             secrets,
             pool,
             store,
-            upstreams: Upstreams::new(),
+            upstreams,
+            logins: Logins::default(),
             admin_token: config::random_hex(32)?,
             started: Instant::now(),
         });

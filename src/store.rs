@@ -16,7 +16,8 @@ use crate::now_ms;
 use crate::parse::{Parsed, parse};
 use crate::scan;
 use crate::secrets::Secrets;
-use crate::types::{Counters, Protocol, RequestRecord, RequestView, Stats, Usage};
+use crate::sqlite::{Db, DbError, Tx};
+use crate::types::{Counters, Finding, Protocol, RequestRecord, RequestView, Stats, Usage};
 
 const HEADER: &[u8; 5] = b"ELOG\x01";
 const QUEUE: usize = 4096;
@@ -91,6 +92,11 @@ impl Store {
         let state = lock(&self.shared.state);
         let end = before.map_or(state.ring.len(), |b| state.ring.partition_point(|v| v.id < b));
         state.ring.range(..end).rev().take(limit).cloned().collect()
+    }
+
+    /// 在独立的只读连接上查询，不占写线程（A3）。
+    pub fn read<T>(&self, _work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
+        Err(DbError { code: 1, message: "这个版本还没有数据库".into() })
     }
 
     pub fn stats(&self) -> Stats {
@@ -718,6 +724,11 @@ impl<'a> Reader<'a> {
         }
         Some(out)
     }
+}
+
+/// 写一条结论。`dedup_key` 相同的更新原来那条（A3 建表）。
+pub fn put_finding(_tx: &Tx<'_>, _finding: &Finding) -> Result<(), DbError> {
+    Err(DbError { code: 1, message: "这个版本还没有数据库".into() })
 }
 
 /// 请求编号：`max(上次 + 1, 毫秒 << 10)`，小于 2^53，界面的数字存得下。

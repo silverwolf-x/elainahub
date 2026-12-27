@@ -1,11 +1,16 @@
 //! 插件的登记与分发。规则见 docs/plans/01-plugin-framework.md。
 //! S0 只有接口：每个钩子都是空操作。A4 填实现。
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
 use bytes::Bytes;
 use hyper::HeaderMap;
 
+use crate::config::FeatureConfig;
 use crate::parse::Parsed;
-use crate::sqlite::Tx;
-use crate::types::{AttemptState, Protocol, RequestState};
+use crate::sqlite::{Db, DbError, Tx};
+use crate::types::{AttemptState, PluginView, Protocol, RequestState};
 
 mod registry {
     use elaina_plugin::Entry;
@@ -81,6 +86,36 @@ impl Conversion {
 pub struct Plugins {}
 
 impl Plugins {
+    /// 启动时调用一次。`dir` 是数据目录，外部插件在它的 `plugins/` 里。
+    pub fn load(_dir: &Path, _features: &BTreeMap<String, FeatureConfig>) -> Arc<Plugins> {
+        Arc::default()
+    }
+
+    /// 按新配置生成一份。没变的插件沿用原来的实例和状态。
+    pub fn rebuild(self: &Arc<Self>, _features: &BTreeMap<String, FeatureConfig>) -> Arc<Plugins> {
+        self.clone()
+    }
+
+    /// 插件页的数据，包括停用的和加载失败的。
+    pub fn views(&self) -> Vec<PluginView> {
+        Vec::new()
+    }
+
+    /// 用户按了清单里的按钮，返回插件给出的结果。
+    pub async fn action(&self, _id: &str, _name: &str, _args: &str) -> Result<serde_json::Value, String> {
+        Err("没有这个插件".into())
+    }
+
+    /// 建表、加新列。写线程第一次见到这份插件时调用。
+    pub fn migrate(&self, _db: &Db) -> Vec<PluginError> {
+        Vec::new()
+    }
+
+    /// 删掉各插件表里过期的行，至多 `limit` 行，返回删了多少。
+    pub fn prune(&self, _db: &Db, _now_ms: i64, _limit: usize) -> Result<usize, DbError> {
+        Ok(0)
+    }
+
     /// 选路前调用一次。返回值不为空时直接回复客户端。
     pub fn request(&self, _req: &mut RequestState) -> Option<Reply> {
         None
