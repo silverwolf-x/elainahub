@@ -269,8 +269,8 @@ impl<'a> Facts<'a> {
     /// 普通限流的恢复时间。
     fn retry_after(&self) -> Option<i64> {
         // 负数和写错的当作没有。
-        let plain = || match self.header("retry-after")?.parse::<u32>() {
-            Ok(secs) => self.after(f64::from(secs).max(1.0)),
+        let plain = || match self.header("retry-after")?.parse::<u64>() {
+            Ok(secs) => self.after((secs as f64).max(1.0)),
             Err(_) => self.future(date_ms(self.header("retry-after")?)?),
         };
         let millis = || self.after(f64::from(self.header("retry-after-ms")?.parse::<u32>().ok()?) / 1000.0);
