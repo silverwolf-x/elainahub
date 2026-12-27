@@ -1,6 +1,8 @@
 // 手机的口令重启后不变，所以存久一点。本机窗口的每次都换，关掉就忘。
 const vault = ['127.0.0.1', 'localhost'].includes(location.hostname) ? sessionStorage : localStorage;
 let token = vault.getItem('token') || '';
+// 正在用一次性口令换会话。
+let entering = null;
 let state = null;
 let locked = false;
 let online = true;
@@ -20,6 +22,7 @@ function explain(error) {
 }
 
 async function api(method, path, body) {
+  await entering;
   const reply = await fetch('/api/' + path, {
     method,
     headers: { 'x-elaina-admin': token, ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) },

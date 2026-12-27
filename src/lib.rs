@@ -10,6 +10,7 @@ mod names;
 pub mod notice;
 pub mod oauth;
 mod outgoing;
+pub mod panel;
 pub mod parse;
 pub mod plugins;
 pub mod proxy;
@@ -141,12 +142,28 @@ pub(crate) struct App {
     /// 配置变了，看看有没有渠道还没探测过。
     changed: Notify,
     pub(crate) admin_token: String,
+    /// 打开管理页用的一次性口令，和发出的时间。
+    tickets: Mutex<Vec<(String, Instant)>>,
     pub(crate) started: Instant,
     /// 实际监听的地址。端口被占时和配置里的不同。
     pub(crate) addr: SocketAddr,
 }
 
 impl App {
+    fn tickets(&self) -> MutexGuard<'_, Vec<(String, Instant)>> {
+        let mut all = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|(_, made)| made.elapsed() < TICKET_LIFE);
+        all
+    }
+
+    /// 口令对就换成管理口令，同一个只能换一次。比摘要，不泄漏比较到第几个字符。
+    pub(crate) fn redeem(&self, ticket: &str) -> Option<&str> {
+        let mut all = self.tickets();
+        let at = all.iter().position(|(one, _)| sha256(one) == sha256(ticket))?;
+        all.swap_remove(at);
+        Some(&self.admin_token)
+    }
+
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -333,6 +350,9 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> 
     Err(format!("无法监听 {wanted}，换端口也不行：{taken}"))
 }
 
+/// 浏览器冷启动也够用，抄走的地址很快失效。
+const TICKET_LIFE: Duration = Duration::from_secs(60);
+
 pub struct Gateway {
     runtime: tokio::runtime::Runtime,
     app: Arc<App>,
@@ -409,6 +429,7 @@ impl Gateway {
             live: Live::default(),
             changed: Notify::new(),
             admin_token: config::random_hex(32)?,
+            tickets: Mutex::default(),
             started: Instant::now(),
             addr,
         });
@@ -432,8 +453,19 @@ impl Gateway {
         format!("http://127.0.0.1:{}/#t={}", self.app.addr.port(), self.app.admin_token)
     }
 
-    pub fn close_to_tray(&self) -> bool {
-        self.app.config().close_to_tray
+    /// 在浏览器里打开管理页的地址，口令用一次就作废。给了请求编号就直接打开那一条。
+    pub fn open_url(&self, request: Option<u64>) -> Result<String, String> {
+        let ticket = config::random_hex(16)?;
+        self.app.tickets().push((ticket.clone(), Instant::now()));
+        let page = request.map(|id| format!("/requests/{id}")).unwrap_or_default();
+        Ok(format!("http://127.0.0.1:{}/#o={ticket}{page}", self.app.addr.port()))
+    }
+
+    /// 托盘面板的数据，有变化就推。接收端丢掉后不再取。
+    pub fn panel(&self) -> watch::Receiver<Option<Arc<panel::Panel>>> {
+        let (send, receive) = watch::channel(None);
+        self.runtime.spawn(panel::feed(self.app.clone(), send));
+        receive
     }
 
     /// 插件要弹系统通知时调用 `show`，给标题和正文，密钥已遮住。它在写线程上跑，不能等。只有第一次登记有效。

@@ -112,7 +112,6 @@ function phoneSteps({ key, addresses, error }) {
 function networkSettings() {
   return [
     h('section.box.pad.stack', h('h2', t('窗口和网络')), form('server', [
-      { path: '/window/close_to_tray', type: 'bool', label: t('关窗口时留在托盘'), value: state.close_to_tray },
       { path: '/server/listen', type: 'text', label: t('监听地址'), value: state.listen, hint: state.address === state.listen ? t('重启后生效。') : t('现在用的是 {0}。', state.address) },
       { path: '/server/proxy', type: 'text', label: t('总代理'), value: state.proxy, placeholder: 'http://127.0.0.1:7890', hint: t('渠道和账号可以单独设。留空是不用代理。') },
       { path: '/server/allowed_hosts', type: 'list', label: t('还可以用哪些地址打开'), value: state.allowed_hosts, hint: t('一行一个，比如 192.168.1.5。不写的话，手机打不开这个页面。') },
