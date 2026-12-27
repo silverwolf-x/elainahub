@@ -25,6 +25,7 @@ use crate::{admin, proxy};
 pub(crate) enum Body {
     Full(Full<Bytes>),
     Proxied(Box<proxy::Tap>),
+    Live(admin::live::Feed),
 }
 
 impl HttpBody for Body {
@@ -35,6 +36,7 @@ impl HttpBody for Body {
         match self.get_mut() {
             Body::Full(full) => Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {}))),
             Body::Proxied(tap) => tap.poll_frame(cx),
+            Body::Live(feed) => feed.poll(cx).map(|chunk| chunk.map(|bytes| Ok(Frame::data(bytes)))),
         }
     }
 
@@ -42,6 +44,7 @@ impl HttpBody for Body {
         match self {
             Body::Full(full) => full.is_end_stream(),
             Body::Proxied(tap) => tap.is_end_stream(),
+            Body::Live(_) => false,
         }
     }
 
@@ -49,6 +52,7 @@ impl HttpBody for Body {
         match self {
             Body::Full(full) => full.size_hint(),
             Body::Proxied(tap) => tap.size_hint(),
+            Body::Live(_) => SizeHint::default(),
         }
     }
 }
