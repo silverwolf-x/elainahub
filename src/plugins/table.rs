@@ -2,10 +2,11 @@
 use std::time::{Duration, Instant};
 
 use elaina_plugin::shell::raw;
-use elaina_plugin::{Out, Str, op};
+use elaina_plugin::{Out, Str, clock, op};
 use serde_json::{Value as Json, json};
 
 use super::manifest::{Table, View};
+use crate::now_ms;
 use crate::sqlite::{Db, DbError, Value};
 
 /// 插件一次查询的上限。
@@ -156,13 +157,14 @@ fn walk(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) -> Re
     Ok(())
 }
 
-/// 跑一个视图。`subject` 绑到 ?1，`since_ms` 绑到 ?2。
+/// 跑一个视图。`subject` 绑到 ?1，`since_ms` 绑到 ?2，本机时间比 UTC 早多少毫秒绑到 ?3。
 pub fn view(db: &Db, view: &View, subject: i64, since_ms: i64) -> Result<Json, String> {
     let failed = |e: DbError| format!("视图查询失败：{e}");
     let mut stmt = db.prepare(&select(&view.sql, VIEW_ROWS)).map_err(failed)?;
     // 语句里最大的参数是几，SQLite 就允许绑到几。
-    let used = if view.sql.contains("?2") { 2 } else { usize::from(view.sql.contains("?1")) };
-    for (at, value) in (1..).zip([subject, since_ms].into_iter().take(used)) {
+    let used = (1..=3).rev().find(|n| view.sql.contains(&format!("?{n}"))).unwrap_or(0);
+    let now = now_ms();
+    for (at, value) in (1..).zip([subject, since_ms, clock::local_ms(now) - now].into_iter().take(used)) {
         stmt.bind(at, Value::Int(value)).map_err(failed)?;
     }
     let mut rows = Vec::new();

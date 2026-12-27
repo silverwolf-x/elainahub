@@ -124,10 +124,15 @@ pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
         Ok(reply) => (Value::Null, Some(reply.describe(""))),
         Err(failure) => (Value::Null, Some(failure.message.clone())),
     };
-    let cost_usd = cost(app, asked.id).await?;
+    // 什么都没发时没有记录，界面就不给链接，也没有花费可查。
+    let sent = Some(asked.id).filter(|id| *id > 0);
+    let cost_usd = match sent {
+        Some(id) => cost(app, id).await?,
+        None => None,
+    };
     Ok(json!({
         "cost_usd": cost_usd,
-        "request_id": asked.id,
+        "request_id": sent,
         "status": asked.status,
         "ttft_ms": asked.ttft_ms,
         "duration_ms": asked.duration_ms,

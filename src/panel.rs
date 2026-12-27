@@ -2,6 +2,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use elaina_plugin::clock;
 use tokio::sync::{broadcast::error::RecvError, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::MissedTickBehavior;
@@ -24,6 +25,8 @@ pub struct Panel {
     pub problem: String,
     /// 今天（本机时区）的花费，美元。没有一笔算得出价钱时为空。
     pub cost: Option<f64>,
+    /// 没算出价钱的次数，不在 `cost` 里。
+    pub unpriced: u64,
     pub requests: u64,
     pub errors: u64,
     pub tokens: u64,
@@ -136,7 +139,8 @@ fn read(app: &App, live: Live) -> Result<Panel, DbError> {
     let plugins = app.snapshot().plugins.clone();
     let ids: Vec<u64> = recent.iter().map(|r| r.id).collect();
     store.read(|db| {
-        panel.cost = cost::since(db, &plugins, from)?.and_then(|total| total.usd);
+        let total = cost::since(db, &plugins, from)?.unwrap_or_default();
+        (panel.cost, panel.unpriced) = (total.usd, total.unpriced);
         let costs = cost::of(db, &plugins, &ids)?;
         for r in recent {
             let client = Some(r.client).filter(|c| !c.is_empty()).unwrap_or(r.plugin);
@@ -156,13 +160,14 @@ fn read(app: &App, live: Live) -> Result<Panel, DbError> {
     Ok(panel)
 }
 
-/// 有变化才查一次数据库，一秒最多两次。接收端没了就结束。
+/// 有变化或过了零点才查一次数据库，一秒最多两次。接收端没了就结束。
 pub(crate) async fn feed(app: Arc<App>, out: watch::Sender<Option<Arc<Panel>>>) {
     let mut written = app.store.live();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut shown = None;
     let mut fresh = true;
+    let mut day = 0;
     let (mut ticks, mut dull, mut unread) = (0u32, Vec::new(), String::new());
     loop {
         tokio::select! {
@@ -185,6 +190,9 @@ pub(crate) async fn feed(app: Arc<App>, out: watch::Sender<Option<Arc<Panel>>>) 
                 }
                 ticks = ticks.wrapping_add(1);
                 let now = live(&app, &dull);
+                let today = clock::day(clock::local_ms(now_ms()));
+                fresh |= today != day;
+                day = today;
                 if !fresh && shown.as_ref() == Some(&now) {
                     continue;
                 }

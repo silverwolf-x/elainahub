@@ -64,7 +64,7 @@ const originOf = item => item.origin || (item.plugin ? 'plugin' : 'client');
 const originTag = item => originOf(item) === 'client' ? null : h('span.badge.calm.cut', item.plugin ? pluginName(item.plugin) : new Map(ORIGINS()).get(originOf(item)) || originOf(item));
 
 function costOf(item) {
-  if (item.cost_state === 'unpriced') return t('没有价格');
+  if (item.cost_state === 'unpriced') return item.cost_pending ? t('待补算') : t('没有价格');
   if (item.cost_state === 'unknown') return item.error || item.aborted || item.status >= 400 ? '—' : t('没报用量');
   if (typeof item.cost_usd !== 'number') return '—';
   return item.cost_state === 'partial' ? t('至少 {0}', money(item.cost_usd)) : money(item.cost_usd);
@@ -237,10 +237,17 @@ function openRequest(id) {
 
 const tokens = usage => !taken(usage) && !usage.output ? '—' : [t('输入 {0}', num(usage.input)), usage.cache_read && t('缓存读 {0}', num(usage.cache_read)), usage.cache_write && t('缓存写 {0}', num(usage.cache_write)), t('输出 {0}', num(usage.output)), usage.reasoning && t('其中推理 {0}', num(usage.reasoning))].filter(Boolean).join(' · ');
 
+// 后端给的计价说明，补算的带着日期。
+function noted(part) {
+  const late = /^事后补算（(.+) 的(价表|手写价)）$/.exec(part);
+  if (!late) return t(part);
+  return late[2] === '价表' ? t('事后补算（{0} 的价表）', late[1]) : t('事后补算（{0} 的手写价）', late[1]);
+}
+
 function formula(bill) {
   const kinds = { input: t('输入'), cache_read: t('缓存读'), cache_write: t('缓存写'), cache_write_1h: t('缓存写（1 小时）'), output: t('输出') };
   return h('div.tight', { key: bill.seq },
-    h('div.row', h('b', '#' + bill.seq), h('b', costOf({ cost_usd: bill.usd, cost_state: bill.state })), bill.note && bill.note.split('、').map(part => badge(t(part), 'calm'))),
+    h('div.row', h('b', '#' + bill.seq), h('b', costOf({ cost_usd: bill.usd, cost_state: bill.state, cost_pending: bill.pending })), bill.note && bill.note.split('、').map(part => badge(noted(part), 'calm'))),
     bill.lines.map(line => h('div.sub.num.wrap', { key: line.kind }, t('{0}：{1} × {2}/百万 = {3}', kinds[line.kind] || line.kind, num(line.tokens), money(line.per_million), money(line.usd)))));
 }
 

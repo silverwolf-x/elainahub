@@ -7,6 +7,8 @@ description = "认出 Claude Code"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

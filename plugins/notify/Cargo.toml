@@ -7,6 +7,8 @@ description = "出问题时弹系统通知"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

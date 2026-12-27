@@ -419,6 +419,8 @@ const EN = {
   '没有这个插件': 'No such plugin',
   '它可能已经卸载了。': 'It may have been uninstalled.',
   '已停用：{0}': 'Stopped: {0}',
+  '关掉再打开会重新运行。': 'Turn it off and on again to restart it.',
+  '最近一次出错（{0}）：{1}': 'Latest error ({0}): {1}',
   '关于': 'About',
   '版本': 'Version',
   '卸载': 'Uninstall',
@@ -556,6 +558,7 @@ const EN = {
   // 模型页
   '{0} 全部开关': 'Switch all {0} models',
   '没有价格': 'No price',
+  '待补算': 'Waiting to be priced',
   '长上下文加价': 'Long-context rate',
   // 后端给的计价说明
   '长上下文价': 'Long-context price',
@@ -568,6 +571,10 @@ const EN = {
   '缓存价未知，按相近的价算': 'Cache price unknown, nearest price used',
   '数字太大，已封顶': 'Too large, capped',
   '没有计费': 'Not billed',
+  '计价时出错，稍后会再算': 'Pricing failed, will be retried later',
+  '计价插件停了，还没算。到插件页把「模型和价格」关掉再打开，约一分钟后补算': 'The pricing plugin has stopped, so this is not calculated yet. On the Plugins page, turn "Models and prices" off and on again; it is calculated about a minute later',
+  '事后补算（{0} 的价表）': 'Calculated later, with the price list of {0}',
+  '事后补算（{0} 的手写价）': 'Calculated later, with your own price as of {0}',
   '当时的单价没有存下来': 'The price used was not kept',
   '算式和入账的金额对不上': 'The lines do not add up to the recorded amount',
   '有低谷价': 'Off-peak rate',

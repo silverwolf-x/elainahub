@@ -104,11 +104,14 @@ const GROUPS = () => [['detect', t('检测类')], ['route', t('选路')], ['conv
 // 网关正常运转要靠它们，平时不用管，收在最后一行里。
 const PLUMBING = ['agent-claude-code', 'agent-codex', 'ft-turnstate', 'ft-facts', 'ft-loss-report', 'sample'];
 
+// 停用的原因里已经带着最后一次的错。
+const lastError = plugin => pluginOn(plugin) && plugin.last_error && t('最近一次出错（{0}）：{1}', moment(plugin.last_error_ms), plugin.last_error);
+
 function pluginRow(plugin) {
   const name = said(plugin.manifest.name) || plugin.id;
   return h('div.row.hit', { key: plugin.id },
     h('div.grow.tight.plug', h('a.plain.wrap', { href: to('plugins', 'p', plugin.id) }, name), h('span.sub.wrap', said(plugin.manifest.about)),
-      plugin.stopped && plugin.enabled && h('span.err.wrap', plugin.stopped), plugin.warning && h('span.sub.wrap', plugin.warning)),
+      plugin.stopped && plugin.enabled && h('span.err.wrap', plugin.stopped), lastError(plugin) && h('span.sub.wrap', lastError(plugin)), plugin.warning && h('span.sub.wrap', plugin.warning)),
     toggle(plugin.enabled, t('启用 {0}', name), 'plugin' + plugin.id, on => switchPlugin(plugin, on)),
     trouble('plugin' + plugin.id));
 }
@@ -174,7 +177,8 @@ function pluginDetail(id, slot, subject) {
   return h('div.stack', { key: 'plugin-' + id },
     h('div.bar', back, h('h1.wrap', name), toggle(plugin.enabled, t('启用 {0}', name), key, on => switchPlugin(plugin, on))),
     trouble(key),
-    plugin.enabled && plugin.stopped && h('div.note.error', h('div', t('已停用：{0}', plugin.stopped))),
+    plugin.enabled && plugin.stopped && h('div.note.error', h('div', t('已停用：{0}', plugin.stopped), ' ', t('关掉再打开会重新运行。'))),
+    lastError(plugin) && h('div.note', h('div', lastError(plugin))),
     plugin.warning && h('div.note', h('div', plugin.warning)),
     h('p.wrap', said(manifest.about)),
     scoped.length > 0 && h('section.box.pad.stack', h('h2', of || subject), scoped.map(found => pluginView(found, subject, slot === 'channel' ? 24 : 168))),

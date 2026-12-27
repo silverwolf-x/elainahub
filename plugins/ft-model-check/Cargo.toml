@@ -7,6 +7,8 @@ description = "比对发出的和上游报告的模型、强度、档位"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

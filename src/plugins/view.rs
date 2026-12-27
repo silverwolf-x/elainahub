@@ -258,6 +258,7 @@ pub fn record<'a>(
     request: &'a RequestView<'a>,
     (tries, protocols, officials): (&'a [TryView<'a>], &'a [u8], &'a [Str<'a>]),
     body: bool,
+    late: bool,
 ) -> RecordView<'a> {
     let some = |text: &'a str| if text.is_empty() { Str::NONE } else { text.into() };
     RecordView {
@@ -279,5 +280,6 @@ pub fn record<'a>(
         error_body: some(&record.error_body),
         try_protocols: Str::new(protocols),
         try_officials: List::new(officials),
+        late: late.into(),
     }
 }

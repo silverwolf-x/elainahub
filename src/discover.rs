@@ -191,6 +191,10 @@ pub(crate) struct Failure {
 
 type Sent = Result<Reply, Failure>;
 
+fn bad_url() -> Failure {
+    Failure { connect: false, proxy: None, message: "地址里有不能用的字符".to_owned() }
+}
+
 /// 花钱的要带 `log`。
 pub(crate) async fn exchange(
     client: &HttpClient,
@@ -205,10 +209,7 @@ pub(crate) async fn exchange(
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
     let request = Request::builder().method(method).uri(url).body(body.into());
-    let mut request =
-        request.map_err(|_| Failure {
-            connect: false, proxy: None, message: "地址里有不能用的字符".to_owned()
-        })?;
+    let mut request = request.map_err(|_| bad_url())?;
     *request.headers_mut() = headers;
     let got = ledger::send(client, request, limit, BODY_CAP, log).await;
     if let Some(message) = got.error {
@@ -581,6 +582,18 @@ pub(crate) async fn ask(
     }
     apply(protocol, &mut headers);
     let url = endpoint_url(protocol, prefix, Some(model.strip_prefix("models/").unwrap_or(model)));
+    if url.parse::<Uri>().is_err() {
+        // 什么都没发，不开记录，编号是 0。
+        return Asked {
+            id: 0,
+            sent: Err(bad_url()),
+            status: 0,
+            usage: Usage::default(),
+            reported: false,
+            ttft_ms: None,
+            duration_ms: 0,
+        };
+    }
     let (url, headers) = (&url, &headers);
     let post = |body: Value| async move {
         let bytes = Bytes::from(body.to_string());

@@ -290,6 +290,7 @@ extern "C" fn channels(ctx: *const c_void, out: Out) {
 #[derive(Default)]
 struct Trouble {
     last_error: String,
+    last_error_ms: i64,
     warning: String,
     /// 最近几次出错的时间。
     strikes: [i64; STRIKES],
@@ -393,6 +394,10 @@ impl Instance {
         self.trouble().last_error.clone()
     }
 
+    pub fn last_error_ms(&self) -> i64 {
+        self.trouble().last_error_ms
+    }
+
     pub fn warning(&self) -> String {
         self.trouble().warning.clone()
     }
@@ -410,7 +415,9 @@ impl Instance {
     /// 只给用户看，不计入停用。
     pub fn complain(&self, why: &str) {
         self.errors.fetch_add(1, Relaxed);
-        why.clone_into(&mut self.trouble().last_error);
+        let mut trouble = self.trouble();
+        why.clone_into(&mut trouble.last_error);
+        trouble.last_error_ms = now_ms();
     }
 
     /// 停用之后要代发的请求。实例可能已经不在插件页上，所以也写进事件列表。

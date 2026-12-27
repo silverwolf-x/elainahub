@@ -91,6 +91,8 @@ async function load(path) {
   const entry = cache.get(path);
   if (!entry || entry.busy) return;
   entry.busy = true;
+  // 从开始读的时候算起：读的途中写进来的请求，这份数据里可能没有。
+  const started = Date.now();
   try {
     entry.data = await api('GET', path);
     entry.error = undefined;
@@ -98,7 +100,7 @@ async function load(path) {
     entry.error = explain(error);
   }
   entry.busy = false;
-  entry.at = Date.now();
+  entry.at = started;
   draw();
   // 读的途中又要求重读（刚保存或刚同步过），手上这份可能是旧的，再读一次。
   if (entry.again) {
@@ -246,6 +248,11 @@ const heard = {
   },
   plugin: () => reload('plugins'),
   request: body => arrived(body),
+  // 以前没算成的花费补上了。
+  costs: () => {
+    reload('usage');
+    reload('plugins');
+  },
   totals: body => {
     const { skipped, ...totals } = body;
     Object.assign(state, totals);

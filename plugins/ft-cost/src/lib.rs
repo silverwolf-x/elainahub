@@ -204,7 +204,7 @@ impl Cost {
             .map_or(Tier::Standard, |name| Tier::known(name).unwrap_or(Tier::Standard));
         let n = &t.tokens;
         let context = n.input.saturating_add(n.cache_read).saturating_add(n.cache_write);
-        let terms = Terms { tier, context, time_ms: view.time_ms };
+        let terms = Terms { tier, context, time_ms: view.time_ms, late: view.late() };
         let blank = Bill { channel: t.channel, account: t.account, cost: None, price: None, state: State::Unknown };
         let bill = self.bill(model, n, terms, blank, out)?;
         out.row(
@@ -278,7 +278,7 @@ impl Plugin for Cost {
             let blank =
                 Bill { channel: view.channel, account: view.account, cost: None, price: None, state: State::Unknown };
             // 合起来的用量超过长上下文的门槛，不说明单个请求超过。档位也不知道。都按标准价。
-            let terms = Terms { tier: Tier::Standard, context: 0, time_ms: view.time_ms };
+            let terms = Terms { tier: Tier::Standard, context: 0, time_ms: view.time_ms, late: view.late() };
             let bill = self.bill(model, &view.tokens, terms, blank, out)?;
             let mut hour = Hour::default();
             hour.add(&bill, view.detail_lost.into(), true);
