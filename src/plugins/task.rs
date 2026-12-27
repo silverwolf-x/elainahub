@@ -68,8 +68,14 @@ impl Job {
     }
 }
 
-/// 在能阻塞的线程上跑一次 `task`，返回按钮的结果。
-fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, String> {
+/// 插件刚建好、还没进快照时交给它一份存盘的下载文件，当场跑完。归类在快照生成时取，这里不用管。
+pub fn boot(plugin: &Instance, name: &str, data: Bytes) -> Result<Value, String> {
+    let job = Job { kind: task::FEED, name: name.to_owned(), data, ..Job::tick() };
+    let sink = invoke(plugin, &job)?;
+    Ok(sink.ops.into_iter().find_map(|op| if let Op::Result(v) = op { Some(v) } else { None }).unwrap_or_default())
+}
+
+fn invoke(plugin: &Instance, job: &Job) -> Result<Sink, String> {
     let Some(hook) = plugin.vtable.task else { return Err("这个插件没有后台任务".into()) };
     let view = TaskView {
         size: size_of::<TaskView<'_>>() as u32,
@@ -83,7 +89,13 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
     };
     let mut sink = Sink::new(allow::TASK);
     // 不计时：后台任务慢得多，混进来会让平均耗时看不出转发路径的开销。
-    reading(Reads::Store(&app.store), || plugin.call(&mut sink, false, false, |this, out| hook(this, &view, out)))?;
+    plugin.call(&mut sink, false, false, |this, out| hook(this, &view, out))?;
+    Ok(sink)
+}
+
+/// 在能阻塞的线程上跑一次 `task`，返回按钮的结果。
+fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, String> {
+    let sink = reading(Reads::Store(&app.store), || invoke(plugin, job))?;
     let mut result = Value::Null;
     let mut writes = Vec::new();
     let mut sends = Vec::new();

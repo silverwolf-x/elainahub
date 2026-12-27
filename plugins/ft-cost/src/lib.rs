@@ -161,7 +161,8 @@ impl Cost {
             ));
         }
         let now = self.table.get();
-        if table.updated < now.updated {
+        // 正在用的日期比今天晚（收下时允许晚两天）就不拿它比，免得之后的好表被挡住。
+        if table.updated < now.updated && now.day <= view.now_ms.div_euclid(DAY_MS) {
             return match now.text {
                 // 刚升级程序时，内嵌的可以比网上的新，不算出错。
                 Cow::Borrowed(_) => Ok(None),
