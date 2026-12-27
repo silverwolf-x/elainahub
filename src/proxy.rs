@@ -212,7 +212,11 @@ pub(crate) async fn forward(
         None => return reject(log, StatusCode::BAD_REQUEST, "请求里没有 model 字段".into()),
     };
     let Some(route) = route else {
-        let message = format!("没有渠道提供模型 {}", req.model);
+        let message = if snapshot.routes.is_off(&req.model) {
+            format!("模型 {} 已停用", req.model)
+        } else {
+            format!("没有渠道提供模型 {}", req.model)
+        };
         return reject(log, StatusCode::NOT_FOUND, message);
     };
     let generates = generates(&req.path);
@@ -459,6 +463,7 @@ impl Flow<'_> {
             protocol: target,
             transport: Transport::Http,
             model_sent: model_sent.clone(),
+            official: self.snapshot.routes.index.official(&model_sent).cloned(),
             status: 0,
             duration_ms: 0,
             ttft_ms: None,

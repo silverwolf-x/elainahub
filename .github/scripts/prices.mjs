@@ -7,6 +7,7 @@ const [tablePath, litellmPath, modelsDevPath, reportPath, acceptText = ""] = pro
 if (!reportPath) throw new Error("参数不够");
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 const table = read(tablePath);
+const start = JSON.stringify(table.models);
 table.models = unfold(table.models);
 const litellm = read(litellmPath);
 const modelsDev = read(modelsDevPath);
@@ -41,6 +42,13 @@ const REVIEWED = {
   "qwen3.8-flash": { vendor: "alibaba", in: 0.15, read: 0.016, write: 0.2, out: 0.47 },
   "qwen3.7-plus": { vendor: "alibaba", in: 0.4, read: 0.08, write: 0.5, out: 1.6, more: [{ over: 256000, in: 1.2, read: 0.24, write: 1.5, out: 4.8 }] },
 };
+
+// 官网写明已经退役、由另一个型号代答并按它收费的旧名，和官网给同一个型号的别的写法。来源的价和它们无关，每天都并进主名字。
+// deepseek：https://api-docs.deepseek.com/quick_start/pricing ，2026-12-28 核对。
+const ALIASES = {
+  "deepseek-flash": ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash"],
+};
+const ALIASED = new Set(Object.values(ALIASES).flat());
 
 const bare = (name) => name.toLowerCase().split("/").at(-1);
 const perMillion = (v) => Number((v * 1e6).toPrecision(12));
@@ -175,7 +183,7 @@ function fold(flat) {
     if (!old || (listed(name) && !listed(old))) mains.set(key, name);
   }
   const out = {};
-  const same = new Map();
+  const same = new Map(Object.entries(ALIASES).map(([main, names]) => [main, [...names]]));
   for (const name of Object.keys(flat).sort()) {
     const key = name.replace(/[.@]/g, "-");
     const bases = [key.replace(/-(latest|\d{4}-\d{2}-\d{2}|\d{8}|\d{4})$/, ""), key];
@@ -184,9 +192,9 @@ function fold(flat) {
     else same.set(main, [...(same.get(main) ?? []), name]);
   }
   for (const [main, names] of same) {
-    if (!out[main]) throw new Error(`${main} 自己也并进了别的名字`);
+    if (!out[main]) throw new Error(`${main} 不在价表里，或自己也并进了别的名字`);
     const { vendor, ...rest } = out[main];
-    out[main] = { vendor, same: names, ...rest };
+    out[main] = { vendor, same: names.sort(), ...rest };
   }
   return out;
 }
@@ -199,7 +207,8 @@ function jump(before, after) {
 const found = fromLitellm();
 // 早先误收的托管价要删掉，不能当作“来源里已经没有”留着。
 const wrong = Object.keys(table.models).filter((name) => hosted(name, table.models[name].vendor));
-for (const name of wrong) delete table.models[name];
+for (const name of [...wrong, ...ALIASED]) delete table.models[name];
+for (const name of ALIASED) found.delete(name);
 const known = Object.keys(table.models);
 const still = known.filter((name) => found.has(name)).length;
 if (still < known.length * MIN_KEPT) throw new Error(`LiteLLM 里只剩 ${still}/${known.length} 个现有模型，来源可能坏了，不更新`);
@@ -248,8 +257,9 @@ const gone = known.filter((name) => !found.has(name) && !Object.hasOwn(REVIEWED,
 
 if (held.length) console.log(`::warning::${held.length} 个模型的价格没有自动更新，见运行摘要`);
 
-const touched = added.length + changed.length + wrong.length > 0;
 const folded = fold(models);
+// 名字怎么归变了也算变动：插件只收日期不比现在旧的价表。
+const touched = JSON.stringify(folded) !== start;
 const lines = Object.keys(folded).sort().map((name) => `    ${JSON.stringify(name)}: ${JSON.stringify(folded[name])}`);
 const text = `{
   "about": "由 .github/scripts/prices.mjs 生成。单位是每一百万 token 多少美元。来源 LiteLLM（MIT）和 models.dev（MIT）",

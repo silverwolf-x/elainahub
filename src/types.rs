@@ -392,6 +392,8 @@ pub struct Try {
     pub protocol: Protocol,
     pub transport: Transport,
     pub model_sent: String,
+    /// `model_sent` 归到的官方名，计价用它。
+    pub official: Option<Arc<str>>,
     /// 0 表示没有收到响应头。
     pub status: u16,
     pub duration_ms: u32,
@@ -632,6 +634,8 @@ pub struct TryView {
     pub channel: String,
     pub account: String,
     pub model_sent: String,
+    /// 归到的官方名。没有归类和旧记录是 `None`。
+    pub official: Option<String>,
     pub status: u16,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,

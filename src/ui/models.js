@@ -9,12 +9,9 @@ const inUse = one => one.enabled && one.members.length > 0;
 function cleaned(model) {
   const untag = text => text.replace(/^(\s*(\[[^\]]*\]|【[^】]*】))+/, '');
   return untag(untag(model).split('/').pop()).trim().toLowerCase().replace(/(\d)p(?=\d)/g, '$1-')
-    .replace(/[-._:@\s]+/g, '-').replace(/^-|-$/g, '').replace(/(-free)+$/, '');
+    .replace(/[-._:@\s]+/g, '-').replace(/^-|-$/g, '').replace(/(-free)+$/, '').replace(/^(claude.*?)(-(free|thinking))+$/, '$1');
 }
-const previewNames = async pattern => {
-  const got = await api('POST', 'names/preview', { pattern });
-  return got.models || [...new Set((got.items || []).map(one => one.model))];
-};
+const previewNames = async pattern => (await api('POST', 'names/preview', { pattern })).models;
 
 // 改一项名字配置，给撤销。原来没改过的，撤销就是删掉回到默认。
 const setName = (name, leaf, value, before, text) => undoable('name' + name, text,

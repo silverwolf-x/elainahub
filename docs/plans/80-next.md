@@ -48,7 +48,8 @@
 - 归一只合并写法：厂商前缀、大小写、标点、日期、中转加的后缀。版本不同、价格不同的模型不能合并。
 - 客户端用官方名或原来的名字都能请求。`/v1/models` 只列启用的官方名和没归类但启用的名字。停用的名字请求时回 404。
 - 每次尝试记下官方名（`Try` 和 SDK 的 `TryView` 各加一个字段），计价用它。
-- `/api/state` 加 `names: [{official, vendor, pattern, builtin, changed, enabled, members: [{channel_id, model}]}]` 和 `unnamed: [{model, channel_ids, enabled}]`。`POST /api/names/preview`，正文 `{pattern}`，返回会匹配到的名字，正则写错时说明错在哪。
+- `/api/state` 加 `names: [{official, vendor, pattern, builtin, changed, enabled, members: [{channel_id, model}]}]` 和 `unnamed: [{model, channel_ids, enabled}]`。`POST /api/names/preview`，正文 `{pattern}`，返回 `{models: ["渠道里的原名"]}`，去重；正则写错时回 400，说明错在哪。
+- 现状：`ft-cost` 的 `models()` 给的是正在用的价表，内嵌的或下载的；换了价表就重新归类。退役旧名（如 `deepseek-v4-flash`）写在 `prices.mjs` 的 `ALIASES`，每天同步都并进主名字。
 
 ### D 更新
 
