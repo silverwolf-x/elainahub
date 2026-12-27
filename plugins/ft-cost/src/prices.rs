@@ -1,7 +1,9 @@
 //! 价表、手写价格和选哪一档。
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use elaina_plugin::clock;
 use serde_json::Value as Json;
 
 use crate::names::key;
@@ -17,17 +19,19 @@ impl Row {
     }
 }
 
-/// 决定用哪一档的三件事。
+/// 决定用哪一档的几件事。
 #[derive(Clone, Copy)]
 pub struct Terms {
     pub tier: Tier,
     /// 输入总量，含缓存。
     pub context: u64,
     pub time_ms: i64,
+    /// 是事后补算的，要在说明里写出用的是哪天的价。
+    pub late: bool,
 }
 
 /// 先看生效时间，再看长上下文，再看档位，最后看低谷时段。O(档数)，档数至多十几。
-fn pick(rows: &[Row], Terms { tier, context, time_ms }: Terms) -> Option<&Row> {
+fn pick(rows: &[Row], Terms { tier, context, time_ms, .. }: Terms) -> Option<&Row> {
     // OpenAI 把 `priority` 改名叫 `fast`，新模型的响应里写 `fast`，价表还叫 `priority`。
     let renamed = tier == Tier::Fast && !rows.iter().any(|r| r.tier == Tier::Fast);
     let tier = if renamed { Tier::Priority } else { tier };
@@ -113,11 +117,19 @@ pub struct Price {
     pub note: String,
 }
 
+/// 本机日期，例如 2026-12-28。
+fn today() -> String {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let date = clock::date(clock::local_ms(ms));
+    format!("{}-{:02}-{:02}", date / 10_000, date / 100 % 100, date % 100)
+}
+
 /// 时间 O(档数)。
 pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Terms) -> Option<Price> {
     let model = key(model);
     if let Some(rates) = manual.find(channel, &model) {
-        return Some(Price { rates, source: "手写".into(), note: String::new() });
+        let note = if terms.late { format!("late own {}", today()) } else { String::new() };
+        return Some(Price { rates, source: "手写".into(), note });
     }
     let row = pick(listed(table, &model)?, terms)?;
     let mut note = Vec::new();
@@ -131,6 +143,9 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
     }
     if !row.week.is_empty() {
         note.push("off-peak".to_owned());
+    }
+    if terms.late {
+        note.push(format!("late {}", table.updated));
     }
     Some(Price { rates: row.rates, source: table.updated.clone(), note: note.join(", ") })
 }

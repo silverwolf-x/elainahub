@@ -1,5 +1,6 @@
 //! 花费。钱由 `ft-cost` 插件算好，存在它自己的表里；主程序只在这里读那几张表，管理接口和托盘面板都从这里拿。
-//! 插件没在运行或表还没建时，金额是空的，状态是 `off`，不算出错。
+//! 插件没开或表还没建时，金额是空的，状态是 `off`，不算出错。
+//! 开着却出错没算成的，记在主程序的 `unbilled` 里，算作没有价格。
 use std::collections::HashMap;
 
 use serde::Serialize;
@@ -21,6 +22,13 @@ const CAPPED: i64 = 5;
 const PRICED: &str = "r.operation IN (0, 2)";
 /// 插件会计价的尝试：报了用量，或者成功了。失败又没报用量的不计费。
 const BILLED: &str = "(a.usage_state <> 2 OR a.status BETWEEN 200 AND 299)";
+/// 请求 `r` 有几次尝试没算成。
+const OWED: &str = "(SELECT count(*) FROM unbilled u WHERE u.request_id = r.id)";
+/// 小时汇总，加上没算成的。
+const HOURS: &str =
+    "(SELECT hour, channel_id, account_id, model, client, cost_nano, n, n_unpriced + n_unknown AS missing
+    FROM ft_cost_hourly
+    UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, client, 0, n, n FROM unbilled)";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,6 +49,8 @@ pub enum CostState {
 pub struct Cost {
     pub usd: Option<f64>,
     pub state: CostState,
+    /// 有尝试记在 `unbilled` 里，之后会补算。
+    pub pending: bool,
 }
 
 /// 一段时间的合计。
@@ -54,7 +64,7 @@ pub struct Total {
 
 /// 有没有花费可读。三张表里 `ft_cost_hourly` 最后建。
 fn on(db: &Db, plugins: &Plugins) -> Result<bool, DbError> {
-    Ok(plugins.prices_running() && db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
+    Ok(plugins.prices_wanted() && db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
 }
 
 /// 数字太大时 SQLite 会给浮点数。
@@ -83,8 +93,10 @@ pub fn of(db: &Db, plugins: &Plugins, ids: &[u64]) -> Result<HashMap<u64, Cost>,
     }
     // 用 CROSS JOIN 定死顺序：先走这一页的编号，再各按主键去取。
     let sql = format!(
-        "SELECT r.id, count(c.seq), count(c.cost_nano), total(c.cost_nano), total(c.state IN ({PARTIAL}, {CAPPED})),
-           total(c.state = {UNPRICED}), {PRICED} AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id AND {BILLED})
+        "SELECT r.id, count(c.seq) + {OWED}, count(c.cost_nano), total(c.cost_nano),
+           total(c.state IN ({PARTIAL}, {CAPPED})), total(c.state = {UNPRICED}) + {OWED},
+           {PRICED} AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id AND {BILLED}),
+           {OWED}
          FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value
          LEFT JOIN ft_cost c ON c.time_ms = (r.id >> 10) AND c.request_id = r.id GROUP BY r.id"
     );
@@ -103,7 +115,7 @@ pub fn of(db: &Db, plugins: &Plugins, ids: &[u64]) -> Result<HashMap<u64, Cost>,
             _ => CostState::Ok,
         };
         let known = matches!(state, CostState::Ok | CostState::Partial);
-        let cost = Cost { usd: known.then(|| real(&stmt, 3) / NANO), state };
+        let cost = Cost { usd: known.then(|| real(&stmt, 3) / NANO), state, pending: stmt.int(7) > 0 };
         all.insert(u64::try_from(stmt.int(0)).unwrap_or_default(), cost);
     }
     Ok(all)
@@ -115,7 +127,7 @@ pub fn fill(db: &Db, plugins: &Plugins, rows: &mut [RequestView]) -> Result<(), 
     let costs = of(db, plugins, &ids)?;
     for row in rows {
         let cost = costs.get(&row.id).copied().unwrap_or_default();
-        (row.cost_usd, row.cost_state) = (cost.usd, cost.state);
+        (row.cost_usd, row.cost_state, row.cost_pending) = (cost.usd, cost.state, cost.pending);
     }
     Ok(())
 }
@@ -137,8 +149,8 @@ pub fn since(db: &Db, plugins: &Plugins, from_ms: i64) -> Result<Option<Total>, 
     if !on(db, plugins)? {
         return Ok(None);
     }
-    let sql = "SELECT total(cost_nano), total(n), total(n_unpriced + n_unknown) FROM ft_cost_hourly WHERE hour >= ?1";
-    let all = db.rows(sql, &[Value::Int(from_ms.div_euclid(HOUR_MS))], |r| total(r, 0))?;
+    let sql = format!("SELECT total(cost_nano), total(n), total(missing) FROM {HOURS} WHERE hour >= ?1");
+    let all = db.rows(&sql, &[Value::Int(from_ms.div_euclid(HOUR_MS))], |r| total(r, 0))?;
     Ok(all.first().copied())
 }
 
@@ -163,8 +175,8 @@ pub fn usage(
     }
     let (key, name) = by.columns();
     let sql = format!(
-        "SELECT CAST({key} AS TEXT), {name}, total(cost_nano), total(n), total(n_unpriced + n_unknown)
-         FROM ft_cost_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {key} ORDER BY {key}"
+        "SELECT CAST({key} AS TEXT), {name}, total(cost_nano), total(n), total(missing)
+         FROM {HOURS} WHERE hour BETWEEN ?1 AND ?2 GROUP BY {key} ORDER BY {key}"
     );
     let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
     let costs = db.rows(&sql, &hours, |r| (rename(r.text(0)), r.text(1), total(r, 2)))?;
@@ -193,11 +205,19 @@ pub fn usage(
 
 /// 插件存的价格说明换成界面上的话，各段用顿号隔开。
 fn spell(note: &str) -> Vec<String> {
-    let one = |part: &str| match part {
-        "off-peak" => "低谷价".to_owned(),
-        _ if part.starts_with("> ") => "长上下文价".to_owned(),
-        _ if part.starts_with("no ") => "没有这一档的价，按标准价".to_owned(),
-        tier => format!("{tier} 档价"),
+    let one = |part: &str| {
+        if let Some(date) = part.strip_prefix("late own ") {
+            return format!("事后补算（{date} 的手写价）");
+        }
+        if let Some(date) = part.strip_prefix("late ") {
+            return format!("事后补算（{date} 的价表）");
+        }
+        match part {
+            "off-peak" => "低谷价".to_owned(),
+            _ if part.starts_with("> ") => "长上下文价".to_owned(),
+            _ if part.starts_with("no ") => "没有这一档的价，按标准价".to_owned(),
+            tier => format!("{tier} 档价"),
+        }
     };
     note.split(", ").filter(|part| !part.is_empty()).map(one).collect()
 }
@@ -235,18 +255,28 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
     }
     let sql = format!(
         "SELECT a.seq, {PRICED} AND {BILLED}, c.seq, c.cost_nano, c.state, p.source, p.rates,
-           a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens
+           a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
+           EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq)
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
          LEFT JOIN ft_cost_price p ON p.id = c.price_id WHERE a.request_id = ?1 ORDER BY a.seq"
     );
     let id = Value::Int(i64::try_from(id).unwrap_or(i64::MAX));
     let bad = |e| DbError::new(1, format!("存下的单价读不懂：{e}"));
+    let owed = if plugins.prices_running() {
+        "计价时出错，稍后会再算"
+    } else {
+        "计价插件停了，还没算。到插件页把「模型和价格」关掉再打开，约一分钟后补算"
+    };
     let all = db.rows(&sql, &[id], |r| {
         let mut one = json!({ "seq": r.int(0), "state": CostState::Off, "usd": null, "source": r.text(5),
             "note": "", "lines": [] });
         if r.is_null(2) {
-            if r.int(1) == 0 {
+            if r.int(12) != 0 {
+                one["state"] = json!(CostState::Unpriced);
+                one["pending"] = true.into();
+                one["note"] = owed.into();
+            } else if r.int(1) == 0 {
                 one["state"] = json!(CostState::Ok);
                 one["usd"] = 0.0.into();
                 one["note"] = "没有计费".into();

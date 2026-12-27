@@ -38,6 +38,7 @@
 //! needs = ["body"]            # body：要请求正文。其余是别的插件的 id，没开时界面提示
 //! tick = true                 # 启用后马上调用一次 task(TICK)，之后每分钟一次
 //! plugin_requests = true      # record 也看插件代发的和网关自己发的（探测、检测、测试）推理请求，它们的 client 是空的。省略就只看客户端发来的
+//! late_costs = true           # 花费补算成功后再叫一次 record，`RecordView::late` 为真。省略就不叫
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
 //! [[setting]]
@@ -57,7 +58,7 @@
 //!
 //! [[view]]
 //! slot = "request"            # request account channel compare overview page。compare 的前几列要有 channel_id、account_id、model
-//! sql = "SELECT model FROM ft_foo WHERE request = ?1"     # ?1 是请求、渠道或账号编号，?2 是起始时间（毫秒）
+//! sql = "SELECT model FROM ft_foo WHERE request = ?1"     # ?1 是请求、渠道或账号编号，?2 是起始时间（毫秒），?3 是本机时间比 UTC 早多少毫秒
 //! columns = [{ key = "model", kind = "text", label = { zh = "模型", en = "Model" } }]
 //! needs = ["ft-facts"]        # 读了谁的表。没开时界面说明，不执行
 //!
@@ -434,6 +435,8 @@ pub struct RecordView<'a> {
     pub try_protocols: Str<'a>,
     /// 每次尝试的模型归到的官方名，次序同 `tries`，没有归类的是 [`Str::NONE`]。用 [`RecordView::try_official`] 读。
     pub try_officials: List<'a, Str<'a>>,
+    /// 不是新请求，是以前没算成的花费在补算。用 [`RecordView::late`] 读。
+    pub late: u8,
 }
 
 impl<'a> RecordView<'a> {
@@ -441,6 +444,11 @@ impl<'a> RecordView<'a> {
     pub fn try_official(&self, at: usize) -> Option<&'a str> {
         let told = self.size as usize >= offset_of!(RecordView<'_>, try_officials) + size_of::<List<'_, Str<'_>>>();
         told.then(|| self.try_officials.items().get(at)?.text())?
+    }
+
+    /// 不是新请求，是以前没算成的花费在补算，`tries` 里只有要补的那一次。只叫花费插件和清单写了 `late_costs` 的。
+    pub fn late(&self) -> bool {
+        self.size as usize > offset_of!(RecordView<'_>, late) && self.late != 0
     }
 
     /// 第 `at` 次尝试（从 0 数）发往上游的协议。和 `request.protocol` 不同就是经过了转换。

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::query::each_pair;
 use super::writer::{Writer, header_key, id_at};
-use super::{DAY_MS, lock};
+use super::{DAY_MS, lock, owed};
 use crate::now_ms;
 use crate::sqlite::{Db, DbError, Value};
 
@@ -40,6 +40,7 @@ enum Step {
     Findings,
     Plugins,
     Trim,
+    Unbilled,
     Pairs,
     Vacuum,
     Finish,
@@ -79,6 +80,11 @@ impl Cleaner {
         if self.last.is_none_or(|last| now >= last + HURRY) {
             self.next = self.next.min(now);
         }
+    }
+
+    /// 花费插件重新运行了，等价表交给它就去补算，不等到整点。
+    pub(super) fn soon(&mut self) {
+        self.next = self.next.min(Instant::now() + FIRST);
     }
 
     fn done(&mut self) {
@@ -231,8 +237,25 @@ impl Writer {
                 let goal = if self.cleaner.trimming { limit / 10 * 9 } else { limit };
                 self.cleaner.trimming = used > goal && self.trim(db)?;
                 self.cleaner.trimmed |= self.cleaner.trimming;
-                if self.cleaner.trimming { Step::Trim } else { Step::Pairs }
+                if self.cleaner.trimming { Step::Trim } else { Step::Unbilled }
             }
+            // 第一次清理在启动一分钟后，那时上次下载的价表已经交给插件。
+            Step::Unbilled => match self.plugins.as_ref().filter(|p| p.prices_running()).map(|p| owed::settle(db, p)) {
+                None => Step::Pairs,
+                Some(Ok(all)) => {
+                    self.report(all.errors);
+                    if all.done > 0 {
+                        // 发送失败只会是没有人订阅。
+                        let _ = self.shared.live.send(None);
+                    }
+                    if all.more { Step::Unbilled } else { Step::Pairs }
+                }
+                Some(Err(e)) => {
+                    self.shared.write_errors.fetch_add(1, Relaxed);
+                    self.shared.note(format!("补算花费失败：{e}"));
+                    Step::Pairs
+                }
+            },
             Step::Pairs => {
                 let last = meta(db, "pairs_ms")?.unwrap_or(0);
                 let many = db.int("SELECT count(*) FROM header_pair", &[])? > MIN_PAIRS;

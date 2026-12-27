@@ -68,7 +68,7 @@ bill-check = { path = "plugins/bill-check", optional = true }
 bytes = "1"
 cache-check = { path = "plugins/cache-check", optional = true }
 codex-guard = { path = "plugins/codex-guard", optional = true }
-elaina-plugin = { path = "sdk" }
+elaina-plugin = { path = "sdk", features = ["clock"] }
 ft-affinity = { path = "plugins/ft-affinity", optional = true }
 ft-anchor = { path = "plugins/ft-anchor", optional = true }
 ft-bodies = { path = "plugins/ft-bodies", optional = true }

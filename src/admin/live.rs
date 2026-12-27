@@ -122,7 +122,8 @@ pub(crate) async fn pump(app: Arc<App>) {
         while app.live.watched() {
             tokio::select! {
                 request = written.recv() => match request {
-                    Ok(request) => {
+                    Ok(None) => push(&app, "costs", json!({})),
+                    Ok(Some(request)) => {
                         fresh += 1;
                         if fresh <= BURST {
                             push(&app, "request", json!(*request));
