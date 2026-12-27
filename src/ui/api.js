@@ -49,7 +49,12 @@ async function api(method, path, body) {
 const ops = new Map();
 const seen = new Set();
 async function run(key, work, ok) {
-  if (ops.get(key)?.busy) return undefined;
+  // 丢掉的点击一定要让人看见：正常情况下按钮忙时是灰的，走到这里多半是同一个 key 套了两层。
+  if (ops.get(key)?.busy) {
+    console.warn('run: busy, dropped', key);
+    toast(t('上一步还没做完，这次没有执行。'), 'warn');
+    return undefined;
+  }
   ops.set(key, { busy: true });
   draw();
   try {
