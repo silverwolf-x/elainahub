@@ -86,9 +86,12 @@ function breakdown(items) {
     go('requests');
   };
   const nameOf = row => {
-    if (by === 'upstream') return h('a', { href: to('channels', row.key) }, row.name || channelOf(Number(row.key))?.name || t('渠道 {0}', row.key));
+    if (by === 'upstream') {
+      const name = row.name || channelOf(row.key)?.name || t('渠道 {0}', row.key);
+      return h('a', { href: to('channels', row.key), title: name }, name);
+    }
     if (!row.key) return h('span.dim', t('网关自己'));
-    return h('a', { href: to('requests'), onclick: open({ [by]: row.key }) }, row.key);
+    return h('a', { href: to('requests'), title: row.key, onclick: open({ [by]: row.key }) }, row.key);
   };
   const columns = [
     [t('花费'), row => dollars(typeof row.cost_usd === 'number' ? row.cost_usd : null)],
