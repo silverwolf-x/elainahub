@@ -596,10 +596,10 @@ impl Plugins {
         if self.record.is_empty() {
             return errors;
         }
-        let losses: Vec<String> = record.tries.iter().map(view::losses).collect();
-        let tries = view::tries(record, &losses);
+        let losses = view::losses(record);
+        let tries = view::Tries::new(record, &losses);
         let request = view::recorded_request(record);
-        let view = view::record(record, &request, &tries);
+        let view = view::record(record, &request, tries.items());
         for plugin in self.record.iter().filter(|p| !p.stopped()) {
             let Some(hook) = plugin.vtable.record else { continue };
             let mut sink = Sink::new(allow::RECORD);

@@ -1,11 +1,13 @@
 //! 把主程序的类型借成插件看得懂的视图，不复制正文和头。凭据在这里挡下。
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::ptr;
 
 use elaina_plugin::{AttemptView, Headers, List, RecordView, RequestView, Str, Tokens, TryView, Visit};
 use hyper::HeaderMap;
 
 use crate::parse::{HeaderList, Parsed, ParsedTry};
+use crate::route::MAX_TRIES;
 use crate::secrets::Secrets;
 use crate::types::{AttemptState, RequestState, UsageState};
 
@@ -153,9 +155,13 @@ pub fn recorded_request(record: &Parsed) -> RequestView<'_> {
     }
 }
 
-/// 丢掉的字段路径，JSON 数组。没有丢时是空串。
-pub fn losses(t: &ParsedTry) -> String {
-    if t.losses.is_empty() { String::new() } else { serde_json::json!(t.losses).to_string() }
+/// 每次尝试丢掉的字段路径，JSON 数组。都没有丢时是空的，不分配。
+pub fn losses(record: &Parsed) -> Vec<String> {
+    let one = |t: &ParsedTry| if t.losses.is_empty() { String::new() } else { serde_json::json!(t.losses).to_string() };
+    if record.tries.iter().all(|t| t.losses.is_empty()) {
+        return Vec::new();
+    }
+    record.tries.iter().map(one).collect()
 }
 
 fn tokens(t: &ParsedTry) -> Tokens {
@@ -174,11 +180,40 @@ fn tokens(t: &ParsedTry) -> Tokens {
     }
 }
 
-/// `losses` 和 `record.tries` 一一对应。
-pub fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> Vec<TryView<'a>> {
+/// 一个请求的各次尝试。放在栈上，超出平常的次数才分配。
+pub struct Tries<'a> {
+    room: [MaybeUninit<TryView<'a>>; MAX_TRIES],
+    used: usize,
+    many: Vec<TryView<'a>>,
+}
+
+impl<'a> Tries<'a> {
+    pub fn new(record: &'a Parsed, losses: &'a [String]) -> Tries<'a> {
+        let mut own = Tries { room: [const { MaybeUninit::uninit() }; MAX_TRIES], used: 0, many: Vec::new() };
+        if record.tries.len() > MAX_TRIES {
+            own.many.extend(tries(record, losses));
+            return own;
+        }
+        for (slot, view) in own.room.iter_mut().zip(tries(record, losses)) {
+            slot.write(view);
+            own.used += 1;
+        }
+        own
+    }
+
+    pub fn items(&self) -> &[TryView<'a>] {
+        if !self.many.is_empty() {
+            return &self.many;
+        }
+        // SAFETY: 前 `used` 个已经写好。
+        unsafe { std::slice::from_raw_parts(self.room.as_ptr().cast(), self.used) }
+    }
+}
+
+/// `losses` 要么是空的，要么和 `record.tries` 一一对应。
+fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = TryView<'a>> {
     let last = record.tries.len().saturating_sub(1);
-    let all = record.tries.iter().zip(losses).enumerate();
-    all.map(|(at, (t, losses))| {
+    record.tries.iter().enumerate().map(move |(at, t)| {
         let f = &t.facts;
         TryView {
             size: size_of::<TryView<'_>>() as u32,
@@ -214,10 +249,9 @@ pub fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> Vec<TryView<'a>> {
             price_permille: t.price_permille,
             request_headers: recorded(&t.req_headers),
             response_headers: recorded(&t.res_headers),
-            losses: text(Some(losses.as_str()).filter(|l| !l.is_empty())),
+            losses: text(losses.get(at).map(String::as_str).filter(|l| !l.is_empty())),
         }
     })
-    .collect()
 }
 
 pub fn record<'a>(record: &'a Parsed, request: &'a RequestView<'a>, tries: &'a [TryView<'a>]) -> RecordView<'a> {
