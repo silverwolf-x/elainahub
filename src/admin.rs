@@ -431,7 +431,10 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
         ));
     }
     match (parts.method.as_str(), path) {
-        ("GET", ["live"]) => return Ok(Answer::Live(live::open(app))),
+        ("GET", ["live"]) => {
+            let token = parts.headers.get("x-elaina-admin").and_then(|v| v.to_str().ok());
+            return Ok(Answer::Live(live::open(app, token.filter(|token| *token != app.admin_token))));
+        }
         ("GET", ["clients", id, "key"]) => return client_key(app, &decode(id)?).map(Answer::Key),
         _ => {}
     }

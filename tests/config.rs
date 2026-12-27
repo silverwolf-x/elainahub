@@ -126,6 +126,22 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
             });
             let done = admin(&rt, &gateway, "POST", "/api/upstreams/7/import", json!({ "content": files }));
             assert_eq!(done["added"].as_array().map(Vec::len), Some(2), "{done}");
+            // 换掉手机口令，用旧口令开着的事件流要马上结束。
+            let phone = admin(&rt, &gateway, "POST", "/api/phone", json!({}));
+            let url = gateway.url();
+            let (base, _) = url.split_once("/#t=").expect("url");
+            let request = Request::builder()
+                .uri(format!("{base}/api/live"))
+                .header("x-elaina-admin", phone["key"].as_str().expect("key"))
+                .body(Bytes::new().into())
+                .expect("request");
+            let stream = rt.block_on(http_client().request(request)).expect("send");
+            assert_eq!(stream.status().as_u16(), 200);
+            admin(&rt, &gateway, "POST", "/api/phone", json!({}));
+            let rest =
+                rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), stream.into_body().collect()).await });
+            let rest = rest.expect("旧口令的事件流没有结束").expect("read").to_bytes();
+            assert!(String::from_utf8_lossy(&rest).contains("event: revoked"));
         }
         gateway.shutdown();
         assert!(!dir.join("config.json").exists() && dir.join("config.v1.json").exists());

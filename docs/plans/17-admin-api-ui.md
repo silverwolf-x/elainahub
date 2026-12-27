@@ -21,14 +21,14 @@
 | `DELETE /api/accounts/{id}`、`POST .../reset`、`.../test`、`.../refresh`、`.../usage` | 删除、清冷却、测试、刷新令牌、查额度 |
 | `POST /api/clients`、`DELETE`、`GET /api/clients/{id}/key` | 客户端密钥 |
 | `GET /api/requests?before=&upstream=&model=&outcome=`、`GET /api/requests/{id}` | 列表；详情含每次尝试和各插件视图 |
-| `GET /api/live` | SSE：新请求、账号状态变化、横幅。界面不轮询 |
+| `GET /api/live` | SSE：新请求、账号状态变化、横幅。界面不轮询。订上事件后才读 `state`，中间的变化不会漏；标签页隐藏 5 秒就放开事件连接（浏览器对一个主机最多 6 条），切回来时补读 |
 | `GET /api/usage?by=hour\|model\|upstream\|account\|client`、`GET /api/compare?window=` | 汇总 |
 | `GET /api/plugins`、`POST /api/plugins/{id}/enable`（外部的带 `sha256`）、`/disable`、`/action/{name}`、`DELETE` | 插件（卡 01） |
 | `GET /api/plugins/{id}/view/{n}` | 视图数据：列定义加行 |
 | `GET /api/facts`、`POST /api/findings` | 检测密钥专用（卡 54） |
 | `GET /api/storage`、`POST /api/storage/clean` | 占用与清理（68） |
 | `GET /api/update`、`POST /api/update/check`、`POST /api/update/install` | 查新版本、安装（80 的 D） |
-| `GET`、`POST`、`DELETE /api/phone` | 手机用的长期口令：看、换一把、作废。回 `{key, addresses, error}`，`key` 是 null 表示没有，`addresses` 是这台电脑的局域网地址。默认没有，存法同别的密钥，不能拿来推理 |
+| `GET`、`POST`、`DELETE /api/phone` | 手机用的长期口令：看、换一把、作废。回 `{key, addresses, error}`，`key` 是 null 表示没有，`addresses` 是这台电脑的局域网地址。默认没有，存法同别的密钥，不能拿来推理。换掉或作废时，用旧口令开的 `/api/live` 先收到 `revoked` 然后立即结束，页面直接回到登录；电脑上页面的连接不受影响。别的回答都是一次性的，没有其他长连接。“允许局域网和手机访问”开关重启后才生效，重启本身就断开所有连接 |
 
 v0.1 的 `/api/channels`、`/api/settings` 已删除，列表也不再带请求头，头在详情里。
 
