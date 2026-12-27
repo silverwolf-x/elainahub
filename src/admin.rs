@@ -182,7 +182,8 @@ async fn run_discovery(app: &App, request: DiscoverRequest) -> Result<Value, Fai
         None => (request.base_url.ok_or_else(|| bad("缺少地址"))?, request.key.ok_or_else(|| bad("缺少密钥"))?),
     };
     let key = clean_key(key)?;
-    let client = app.upstreams.client("").map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let private = crate::upstream::looks_private(&base_url);
+    let client = app.upstreams.client("", private).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let discovery =
         discover(&client, &base_url, &key).await.map_err(|e| (StatusCode::BAD_GATEWAY, e.replace(&key, "***")))?;
     serde_json::to_value(discovery).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

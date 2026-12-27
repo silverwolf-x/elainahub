@@ -73,7 +73,7 @@ impl Channel {
             strategy: Strategy::default(),
             sticky: true,
             proxy: String::new(),
-            allow_private: false,
+            allow_private: crate::upstream::looks_private(&discovery.base_url),
             price_permille: 1000,
             aliases: BTreeMap::new(),
             accounts: Vec::new(),

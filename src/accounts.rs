@@ -718,9 +718,9 @@ impl Pool {
                 let result = discover::check_key(&client, &channel, |protocol, headers| auth.apply(protocol, headers)).await;
                 match &result {
                     Ok(_) => a.revive(),
-                    Err(why) => a.state().last_error.clone_from(why),
+                    Err(why) => a.state().last_error = self.0.secrets.mask(why.clone()),
                 }
-                result
+                result.map_err(|why| self.0.secrets.mask(why))
             }
         }
     }

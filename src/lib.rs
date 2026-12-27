@@ -133,23 +133,17 @@ impl App {
 
     /// 给每个启用渠道的上游预建一条连接。
     pub(crate) fn warm(&self) {
-        let client = match self.upstreams.client("") {
-            Ok(client) => client,
-            Err(e) => return eprintln!("预热失败：{e}"),
-        };
-        let mut origins: Vec<String> = self
-            .snapshot()
-            .routes
-            .prefixes()
-            .filter_map(|prefix| {
-                let uri: Uri = prefix.parse().ok()?;
-                Some(format!("{}://{}/", uri.scheme_str()?, uri.authority()?))
-            })
-            .collect();
-        origins.sort();
-        origins.dedup();
-        for origin in origins {
-            let client = client.clone();
+        let snapshot = self.snapshot();
+        let mut seen = std::collections::HashSet::new();
+        for (channel, account, prefix) in snapshot.routes.origins() {
+            let Ok(uri) = prefix.parse::<Uri>() else { continue };
+            let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else { continue };
+            let origin = format!("{scheme}://{authority}/");
+            if !seen.insert((channel.id, origin.clone())) {
+                continue;
+            }
+            // 走这个账号的代理：预热绕过代理就泄漏了真实 IP。代理不能用时请求会报出原因。
+            let Ok(client) = self.upstreams.for_account(channel, account) else { continue };
             tokio::spawn(async move {
                 let Ok(request) =
                     Request::builder().method(Method::HEAD).uri(origin.as_str()).body(Bytes::new().into())
@@ -219,6 +213,7 @@ impl Gateway {
             let _guard = runtime.enter();
             app.warm();
         }
+        runtime.spawn(app.pool.background());
         Ok(Gateway { runtime, app, stop, serving, addr })
     }
 
