@@ -577,7 +577,8 @@ impl Source {
         let base = self.channel.discovery.base_url.as_str();
         let authority = base.split_once("://").map_or(base, |(_, rest)| rest).split('/').next().unwrap_or_default();
         let host = authority.split(':').next().unwrap_or_default();
-        let official = |h: &String| host.strip_suffix(h.as_str()).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
+        let official =
+            |h: &String| host.strip_suffix(h.as_str()).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
         base.is_empty() || preset.hosts.iter().any(official)
     }
 
@@ -775,9 +776,8 @@ impl Routes {
             }
             patterns.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
             let open = |vendor: &str| {
-                Draft::new(pool, from, false).by_priority(&sources, "", |s| {
-                    (s.models.is_empty() && !s.foreign(vendor)).then_some(("", false))
-                })
+                Draft::new(pool, from, false)
+                    .by_priority(&sources, "", |s| (s.models.is_empty() && !s.foreign(vendor)).then_some(("", false)))
             };
             let rest = open("");
             let vendors: BTreeSet<&str> = index.rules.iter().map(|rule| rule.vendor.as_str()).collect();
@@ -980,7 +980,8 @@ mod tests {
         }
         let pool = Pool::new(secrets.clone(), upstreams.clone());
         pool.sync(&config.channels);
-        let other = crate::names::Model { name: "gpt-x".into(), vendor: "openai".into(), same: Vec::new(), price: None };
+        let other =
+            crate::names::Model { name: "gpt-x".into(), vendor: "openai".into(), same: Vec::new(), price: None };
         let index = Names::new(&[other], &BTreeMap::new()).expect("names");
         let routes = Routes::build(&config, &pool, index).expect("routes");
         assert!(routes.find(Protocol::Messages, "gpt-x").is_none(), "别家的模型发给了官方渠道");

@@ -364,10 +364,7 @@ pub(crate) fn pick_model<'a>(
         .filter_map(|m| price(m).map(|p| (p, m)))
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, m)| m);
-    cheapest
-        .or_else(|| family.and_then(|f| chat().find(|m| of(f, m))))
-        .or_else(|| chat().next())
-        .map(String::as_str)
+    cheapest.or_else(|| family.and_then(|f| chat().find(|m| of(f, m)))).or_else(|| chat().next()).map(String::as_str)
 }
 
 fn endpoint_url(protocol: Protocol, prefix: &str, model: Option<&str>) -> String {
