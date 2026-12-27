@@ -105,10 +105,12 @@ fn numbers(panel: &Panel) -> View {
     };
     let cached = panel.cached_permille.map(|p| format!("缓存 {}%", p / 10)).unwrap_or_default();
     let failed = if panel.errors > 0 { BAD } else { TEXT };
+    // 今天还没有请求时没有花费可言，不写“未定价”。
+    let today = if panel.requests == 0 { "—".into() } else { money(panel.cost) };
     card()
         .flex_row()
         .gap(px(8.0))
-        .child(one("今日花费", money(panel.cost), String::new(), TEXT))
+        .child(one("今日花费", today, String::new(), TEXT))
         .child(one("请求", short(panel.requests), String::new(), TEXT))
         .child(one("词元", short(panel.tokens), cached, TEXT))
         .child(one("失败", short(panel.errors), String::new(), failed))
@@ -154,7 +156,7 @@ fn recent(one: &Recent, window: usize) -> ButtonElement {
     button()
         .on_press(move || post(window, Action::Open(Some(id))))
         .px(px(8.0))
-        .py(px(6.0))
+        .py(px(3.0))
         .rounded(px(8.0))
         .hover(|s| s.bg(HOVER))
         .child(text(title).text_color(if one.ok { TEXT } else { BAD }).truncate())
@@ -186,7 +188,11 @@ fn footer(window: usize) -> View {
 }
 
 fn spent(one: &Recent) -> String {
-    format!("{} · {:.1} 秒", money(one.cost), f64::from(one.duration_ms) / 1000.0)
+    let took = match one.duration_ms {
+        0..100 => "<0.1".to_owned(),
+        ms => format!("{:.1}", f64::from(ms) / 1000.0),
+    };
+    format!("{} · {took} 秒", money(one.cost))
 }
 
 /// 小额多留几位，免得都显示成 0。
