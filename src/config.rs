@@ -115,7 +115,7 @@ pub struct ModelConfig {
 pub struct FeatureConfig {
     /// `None` 表示用清单里的默认值。
     pub enabled: Option<bool>,
-    /// `dll` 表示同名时用外部文件。
+    /// `dll` 表示同名时用外部文件，`builtin` 和空串用内置的。别的值读配置时就拒绝。
     #[serde(default, rename = "use")]
     pub source: String,
     #[serde(flatten)]

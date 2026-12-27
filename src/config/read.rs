@@ -484,9 +484,14 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         for (id, _) in features.table.iter() {
             let Some(node) = features.child(id)? else { continue };
             let settings = node.table.iter().filter(|(k, _)| !matches!(*k, "enabled" | "use"));
+            let source = node.text("use")?;
+            if !matches!(source.as_str(), "" | "builtin" | "dll") {
+                let message = format!("插件 {id} 的 use 不能是 {source}，可以写 builtin、dll，或去掉这一行");
+                return Err(node.wrong("use", message));
+            }
             let feature = FeatureConfig {
                 enabled: node.flag("enabled")?,
-                source: node.text("use")?,
+                source,
                 settings: settings.map(|(k, v)| (k.to_owned(), to_json(v))).collect(),
             };
             config.features.insert(id.to_owned(), feature);
