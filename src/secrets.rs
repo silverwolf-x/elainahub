@@ -140,7 +140,10 @@ impl Secrets {
                             "warn",
                             "secrets",
                             format!("secrets.dat 打不开（{why}），已改用备份。原文件留作 {}。", kept.display()),
-                            format!("secrets.dat could not be opened; the backup is in use. Original kept as {}.", kept.display()),
+                            format!(
+                                "secrets.dat could not be opened; the backup is in use. Original kept as {}.",
+                                kept.display()
+                            ),
                         );
                         (slots, true)
                     }

@@ -223,6 +223,7 @@ impl App {
             let uri: Uri = prefix.parse().ok()?;
             Some(format!("{}://{}/", uri.scheme_str()?, uri.authority()?))
         };
+        self.notices.retain(|code| !code.starts_with("warm."));
         let mut targets = BTreeSet::new();
         for channel in config.channels.iter().filter(|c| c.enabled) {
             let Some(account) = channel.accounts.iter().find(|a| a.enabled) else { continue };
@@ -289,6 +290,13 @@ async fn find_endpoints(app: Arc<App>) {
     let mut tried: BTreeMap<u32, u64> = BTreeMap::new();
     loop {
         let config = app.config();
+        app.notices.retain(|code| match code.split_once('.') {
+            Some(("discover", id)) => {
+                config.channels.iter().any(|c| c.id.to_string() == id && c.discovery.endpoints.is_empty())
+            }
+            Some(("usage", id)) => id.parse().is_ok_and(|id| config.account(id).is_some()),
+            _ => true,
+        });
         for channel in config.channels.iter().filter(|c| c.enabled && !c.base_url.is_empty()) {
             if !channel.discovery.endpoints.is_empty() {
                 continue;

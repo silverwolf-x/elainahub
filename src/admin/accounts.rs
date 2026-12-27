@@ -144,10 +144,9 @@ fn place(
         draft.keep(old.map_or_else(|| format!("account.{id}"), str::to_owned), Secret::OAuth(tokens));
         return Ok(());
     }
-    let same = |reference: &str| {
-        matches!(app.secrets.resolve(reference), Some(Secret::OAuth(old)) if old.subject == tokens.subject)
-    };
-    let old = now.channels.iter().find_map(|c| Some((c, c.accounts.iter().find(|a| a.kind == kind && same(&a.secret))?)));
+    let same = |reference: &str| matches!(app.secrets.resolve(reference), Some(Secret::OAuth(old)) if old.subject == tokens.subject);
+    let old =
+        now.channels.iter().find_map(|c| Some((c, c.accounts.iter().find(|a| a.kind == kind && same(&a.secret))?)));
     if let Some((owner, account)) = old.filter(|_| !tokens.subject.is_empty())
         && let Some(name) = account.secret.strip_prefix("secret:")
     {

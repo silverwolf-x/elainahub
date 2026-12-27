@@ -75,7 +75,7 @@ impl ConfigFile {
         let hosts: Vec<&str> = old.channels.iter().map(|c| c.discovery.base_url.as_str()).collect();
         let private = resolve_private(&hosts);
         let mut draft = Draft::new(TEMPLATE, &cache, self.now.clone()).map_err(|e| e.to_string())?;
-        let mut write = || {
+        let write = || {
             draft.set(&["next_id"], &old.next_id.into())?;
             if check_listen(&old.listen).is_ok() {
                 draft.set(&["server", "listen"], &old.listen.as_str().into())?;
@@ -168,7 +168,11 @@ fn found(c: &V1Channel) -> Found {
         checked_at_ms: c.discovery.checked_at_ms,
         error: String::new(),
     });
-    Found { from: c.discovery.base_url.clone(), discovery: Some(c.discovery.clone()), hidden: hidden.into_iter().collect() }
+    Found {
+        from: c.discovery.base_url.clone(),
+        discovery: Some(c.discovery.clone()),
+        hidden: hidden.into_iter().collect(),
+    }
 }
 
 fn private_ip(ip: IpAddr) -> bool {
@@ -187,7 +191,9 @@ fn host(url: &str) -> Option<String> {
 pub(crate) fn private_url(url: &str) -> bool {
     host(url).is_some_and(|host| match host.parse::<IpAddr>() {
         Ok(ip) => private_ip(ip),
-        Err(_) => !host.contains('.') || [".local", ".lan", ".internal", ".home.arpa"].iter().any(|s| host.ends_with(s)),
+        Err(_) => {
+            !host.contains('.') || [".local", ".lan", ".internal", ".home.arpa"].iter().any(|s| host.ends_with(s))
+        }
     })
 }
 
@@ -195,7 +201,8 @@ pub(crate) fn private_url(url: &str) -> bool {
 fn resolve_private(urls: &[&str]) -> Vec<bool> {
     let mut private: Vec<bool> = urls.iter().map(|url| private_url(url)).collect();
     let (tx, rx) = mpsc::channel();
-    for (at, host) in urls.iter().enumerate().filter(|(at, _)| !private[*at]).filter_map(|(at, u)| Some((at, host(u)?))) {
+    for (at, host) in urls.iter().enumerate().filter(|(at, _)| !private[*at]).filter_map(|(at, u)| Some((at, host(u)?)))
+    {
         let tx = tx.clone();
         std::thread::spawn(move || {
             let inside = (host.as_str(), 443).to_socket_addrs().is_ok_and(|mut all| all.any(|a| private_ip(a.ip())));

@@ -1,6 +1,5 @@
 //! 只读查询和检测接口。
 use hyper::StatusCode;
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome};
@@ -176,20 +175,19 @@ pub(super) fn facts(app: &App, query: Option<&str>) -> Outcome {
     Ok(json!({ "items": items, "next": next }))
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(super) enum Findings {
-    Many(Vec<Finding>),
-    One(Box<Finding>),
-}
-
-pub(super) fn findings(app: &App, given: Findings) -> Outcome {
-    let all = match given {
-        Findings::Many(all) => all,
-        Findings::One(one) => vec![*one],
+/// 正文是一条结论，或一组。
+pub(super) fn findings(app: &App, given: Value) -> Outcome {
+    let given = match given {
+        Value::Array(all) => all,
+        one => vec![one],
     };
-    if all.is_empty() || all.len() > 100 {
+    if given.is_empty() || given.len() > 100 {
         return Err(Failure::bad("一次写 1 到 100 条结论"));
+    }
+    let mut all: Vec<Finding> = Vec::new();
+    for (at, finding) in given.into_iter().enumerate() {
+        let finding = serde_json::from_value(finding);
+        all.push(finding.map_err(|e| Failure::bad(format!("第 {} 条结论无效：{e}", at + 1)))?);
     }
     for (at, finding) in all.iter().enumerate() {
         let limits = [("detector", &finding.detector, 64), ("dedup_key", &finding.dedup_key, 200)];

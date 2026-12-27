@@ -59,7 +59,8 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
 
 /// 先看 `--data`，再看 `ELAINA_DATA_DIR`。
 fn data_dir(chosen: Option<PathBuf>) -> Result<PathBuf, String> {
-    let dir = match chosen.or_else(|| std::env::var_os("ELAINA_DATA_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)) {
+    let dir = match chosen.or_else(|| std::env::var_os("ELAINA_DATA_DIR").filter(|d| !d.is_empty()).map(PathBuf::from))
+    {
         Some(dir) => dir,
         None => {
             let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;

@@ -153,7 +153,8 @@ fn caller(app: &App, headers: &HeaderMap) -> Result<Caller, Failure> {
         return Ok(Caller::Admin);
     }
     let bearer = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
-    let client = [bearer, text("x-api-key"), text("x-elaina-key")].into_iter().flatten().find_map(|k| snapshot.client(k));
+    let client =
+        [bearer, text("x-api-key"), text("x-elaina-key")].into_iter().flatten().find_map(|k| snapshot.client(k));
     match client {
         Some(client) if client.config.role == Role::Detector => Ok(Caller::Detector),
         _ => Err(refused()),

@@ -219,7 +219,10 @@ fn set_entry(
                 }
             };
             let entry = all.get_mut(at).ok_or_else(missing)?;
-            for (field, value) in fields.iter().filter(|(field, _)| *field != id_key) {
+            // 名字写在最前面，手改时好认。
+            let mut fields: Vec<_> = fields.iter().filter(|(field, _)| *field != id_key).collect();
+            fields.sort_by_key(|(field, _)| !matches!(field.as_str(), "name" | "label"));
+            for (field, value) in fields {
                 set(entry, below, &[field.as_str()], value)?;
             }
             Ok(())

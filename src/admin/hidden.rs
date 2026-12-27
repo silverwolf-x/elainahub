@@ -15,8 +15,7 @@ use crate::{App, chain, now_ms, proxy_for};
 pub(super) const THRESHOLD: u32 = 100;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REPLY: usize = 4 * 1024 * 1024;
-const NOT_CHAT: [&str; 9] =
-    ["embed", "image", "tts", "whisper", "audio", "rerank", "moderation", "realtime", "dall-e"];
+const NOT_CHAT: [&str; 9] = ["embed", "image", "tts", "whisper", "audio", "rerank", "moderation", "realtime", "dall-e"];
 
 /// 界面要的结论文字和今日影响。`requests` 是这个账号今天的请求数。
 pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
@@ -24,7 +23,9 @@ pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
         Some(n) if n > THRESHOLD => (
             "signal",
             format!("上游每次多计约 {n} 输入 token（可能注入了提示词，也可能是计费规则）"),
-            format!("The upstream counts about {n} extra input tokens per request (an injected prompt or a billing rule)"),
+            format!(
+                "The upstream counts about {n} extra input tokens per request (an injected prompt or a billing rule)"
+            ),
         ),
         Some(_) => ("no_evidence", "未见证据".into(), "No evidence".into()),
         None if check.checked_at_ms == 0 => ("insufficient", "还没有测成过".into(), "Not measured yet".into()),

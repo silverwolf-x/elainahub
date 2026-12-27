@@ -113,7 +113,7 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     Ok(json!({ "id": id, "accounts": report }))
 }
 
-pub(super) fn delete(app: &App, id: u32) -> Outcome {
+pub(super) fn delete(app: &Arc<App>, id: u32) -> Outcome {
     let config = app.config();
     let users = config.models.iter().filter(|m| m.tiers.iter().any(|t| t.targets.iter().any(|t| t.upstream == id)));
     let users: Vec<&str> = users.map(|m| m.name.as_str()).collect();
@@ -130,6 +130,7 @@ pub(super) fn delete(app: &App, id: u32) -> Outcome {
         draft.now.channel(id).ok_or_else(missing)?;
         draft.set(&["upstream", &id.to_string()], &Value::Null)
     })?;
+    app.warm();
     Ok(json!({}))
 }
 

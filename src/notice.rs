@@ -32,18 +32,18 @@ impl Notices {
     }
 
     pub fn raise(&self, level: &'static str, code: &str, zh: impl Into<String>, en: impl Into<String>) {
-        let banner = Banner {
-            code: code.to_owned(),
-            level,
-            message_zh: zh.into(),
-            message_en: en.into(),
-            time_ms: now_ms(),
-        };
+        let banner =
+            Banner { code: code.to_owned(), level, message_zh: zh.into(), message_en: en.into(), time_ms: now_ms() };
         self.lock().insert(banner.code.clone(), banner);
     }
 
     pub fn clear(&self, code: &str) {
         self.lock().remove(code);
+    }
+
+    /// 删掉说的事已经不存在的横幅。
+    pub(crate) fn retain(&self, keep: impl Fn(&str) -> bool) {
+        self.lock().retain(|code, _| keep(code));
     }
 
     /// 最严重的在前。
