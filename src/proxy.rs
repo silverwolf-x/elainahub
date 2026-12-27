@@ -1,432 +1,446 @@
-//! 转发、故障转移和响应旁路。
-//! 请求体边收边发：找到 `model` 就选渠道并开始发送。时间 O(请求体)，旁路每请求 O(1) 额外空间。
-//! 日志的整理（提取用量、脱敏）推迟到写线程。
-use std::io;
+//! 转发：选候选、发送、判定、换人，直到提交。规则见 docs/architecture.md 9.2、10.5、10.6。
+//! 请求体边收边发：找到 `model` 就选候选并开始发送。时间 O(请求体 + 尝试次数 × 候选数)，不查数据库。
+use std::collections::VecDeque;
 use std::ops::Range;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use bytes::Bytes;
-use elaina_plugin::outcome;
-use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use elaina_plugin::{operation, outcome};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::header::{
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
+};
+use hyper::http::Extensions;
 use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper_util::client::legacy::connect::HttpInfo;
+use memchr::memmem;
+use tokio::time::{Instant, timeout_at};
 
-use crate::accounts::{InFlight, Job};
-use crate::redact::{self, Known};
-use crate::route::{MAX_TRIES, Pick};
-use crate::rules::{Lost, Seen, classify};
-use crate::scan::{Found, ModelScan};
-use crate::server::{Body, gateway_error};
-use crate::store::{Store, next_id};
-use crate::types::{AttemptState, Next, Protocol, ReqFacts, RequestRecord, RequestState, Transport, Try};
-use crate::upload::Upload;
-use crate::{App, Snapshot, now_ms};
+use crate::client_login::Login;
+use crate::config::Channel;
+use crate::outgoing::{HOP_BY_HOP, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri};
+use crate::plugins::Opening;
+use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
+use crate::route::{CLOSED, MAX_TRIES, Pick, Route};
+use crate::rules::{self, Lost, Seen, classify};
+use crate::scan::{self, Scan};
+use crate::server::{Body, error_reply};
+use crate::tap::{self, Gate, Reply, Tap};
+use crate::types::{AccountKind, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try};
+use crate::upload::{SendBody, Unread, Upload};
+use crate::{App, Snapshot, chain, now_ms};
 
-const HEAD: usize = 4 * 1024;
-const TAIL: usize = 16 * 1024;
-const MAX_ERROR: usize = 300;
-const HEADER_TIMEOUT: Duration = Duration::from_secs(600);
+const FIRST_EVENT: Duration = Duration::from_secs(120);
+/// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
+const STREAM_BUDGET: Duration = Duration::from_secs(240);
+const PLAIN_BUDGET: Duration = Duration::from_secs(600);
+/// 非流式正文收到这么多还没完，就不再等，直接提交。
+const MAX_WHOLE: usize = 32 * 1024 * 1024;
+/// 上游错误正文读这么多就够判定了，剩下的边收边交给客户端。
+const MAX_ERROR_BODY: usize = 64 * 1024;
+const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
 
-const HOP_BY_HOP: [&str; 8] = [
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
-const NOT_FORWARDED: [&str; 9] = [
-    "host",
-    "content-length",
-    "accept-encoding",
-    "expect",
-    "authorization",
-    "proxy-authorization",
-    "x-api-key",
-    "x-goog-api-key",
-    "cookie",
-];
-/// 属于签发它的那个账号，换了账号就不能带过去。
-const ACCOUNT_BOUND: [&str; 2] = ["x-codex-turn-state", "chatgpt-account-id"];
-const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
-
-fn millis(since: Instant) -> u32 {
-    u32::try_from(since.elapsed().as_millis()).unwrap_or(u32::MAX)
+/// 跨请求共用的转发状态。
+pub(crate) struct Engine {
+    pub(crate) app: Arc<App>,
+    /// 用过的本地端口，一个端口一位。响应来自见过的端口，说明是复用的连接。
+    /// 系统重新分配同一个端口时会误判成复用，后果只是多允许一次重放。
+    ports: Box<[AtomicU64]>,
 }
 
-/// 一个请求的记录。无论正常结束、出错还是客户端断开，都在 Drop 里提交一次。
-struct Log {
-    store: Store,
-    entry: Option<Entry>,
-}
-
-struct Entry {
-    record: RequestRecord,
-    start: Instant,
-    /// 当前这次尝试的开始时间。
-    sent: Instant,
-    /// 占着账号的一个并发位，直到响应结束。
-    guard: Option<InFlight>,
-    head: Vec<u8>,
-    tail: Vec<u8>,
-}
-
-impl Log {
-    fn entry(&mut self) -> &mut Entry {
-        self.entry.as_mut().expect("entry is only taken in drop")
+impl Engine {
+    pub(crate) fn new(app: Arc<App>) -> Engine {
+        Engine { app, ports: (0..1024).map(|_| AtomicU64::new(0)).collect() }
     }
 
-    fn record(&mut self) -> &mut RequestRecord {
-        &mut self.entry().record
-    }
-
-    /// 当前这次尝试。
-    fn this(&mut self) -> &mut Try {
-        self.record().tries.last_mut().expect("a try is recorded before it is sent")
-    }
-
-    fn tap(&mut self, chunk: &[u8]) {
-        let entry = self.entry();
-        if let Some(last) = entry.record.tries.last_mut().filter(|t| t.ttft_ms.is_none()) {
-            last.ttft_ms = Some(millis(entry.start).max(1));
-        }
-        let room = HEAD - entry.head.len();
-        entry.head.extend_from_slice(&chunk[..chunk.len().min(room)]);
-        if chunk.len() >= TAIL {
-            entry.tail.clear();
-            entry.tail.extend_from_slice(&chunk[chunk.len() - TAIL..]);
-        } else {
-            entry.tail.extend_from_slice(chunk);
-            if entry.tail.len() > 2 * TAIL {
-                entry.tail.drain(..entry.tail.len() - TAIL);
-            }
-        }
-    }
-
-    /// 响应完整交付了。
-    fn complete(&mut self) {
-        let record = self.record();
-        record.outcome = if (200..400).contains(&record.status) { outcome::OK } else { outcome::ERROR };
+    /// 记下连接的本地端口，返回之前是否见过。
+    fn reused(&self, extensions: &Extensions) -> bool {
+        let Some(info) = extensions.get::<HttpInfo>() else { return false };
+        let port = usize::from(info.local_addr().port());
+        let bit = 1 << (port % 64);
+        let word = &self.ports[port / 64];
+        word.load(Relaxed) & bit != 0 || word.fetch_or(bit, Relaxed) & bit != 0
     }
 }
 
-impl Entry {
-    /// 当前这次尝试结束。
-    fn close_try(&mut self) {
-        self.guard = None;
-        let elapsed = millis(self.sent);
-        if let Some(last) = self.record.tries.last_mut().filter(|t| t.duration_ms == 0) {
-            last.duration_ms = elapsed;
-        }
-    }
+/// 一次推理请求。已经过鉴权，凭据已经拿走。
+pub(crate) struct Call<'a> {
+    pub(crate) id: u64,
+    pub(crate) client: &'a crate::Client,
+    pub(crate) protocol: Protocol,
+    pub(crate) agent: u8,
+    pub(crate) method: Method,
+    /// 拼在上游前缀后面的路径。
+    pub(crate) path: String,
+    /// 不含凭据参数。
+    pub(crate) query: String,
+    pub(crate) headers: HeaderMap,
+    pub(crate) credentials: HeaderMap,
+    pub(crate) login: Login,
 }
 
-impl Drop for Log {
-    fn drop(&mut self) {
-        let Some(mut entry) = self.entry.take() else { return };
-        entry.close_try();
-        let mut record = entry.record;
-        record.duration_ms = millis(entry.start);
-        let head = Bytes::from(entry.head);
-        if record.status >= 300 {
-            record.error_body = head.clone();
-        }
-        if let Some(last) = record.tries.last_mut() {
-            let skip = entry.tail.len().saturating_sub(TAIL);
-            last.events = vec![head, Bytes::from(entry.tail).slice(skip..)];
-        }
-        self.store.submit(record);
-    }
+/// 网关自己花的时间，不含等客户端和等上游。
+struct Clock {
+    mark: Instant,
+    spent: Duration,
 }
 
-pub(crate) struct Tap {
-    inner: Incoming,
-    log: Log,
-}
-
-impl Tap {
-    pub(crate) fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        match &polled {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    self.log.tap(data);
-                } else {
-                    // 尾部字段是最后一帧，hyper 发完就不再轮询。
-                    self.log.complete();
-                }
-            }
-            Poll::Ready(Some(Err(e))) => {
-                let record = self.log.record();
-                record.error = format!("上游流中断：{e}");
-                record.outcome = outcome::INCOMPLETE;
-            }
-            Poll::Ready(None) => self.log.complete(),
-            Poll::Pending => {}
-        }
-        polled
+impl Clock {
+    fn pause(&mut self) {
+        self.spent += self.mark.elapsed();
     }
 
-    pub(crate) fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+    fn resume(&mut self) {
+        self.mark = Instant::now();
     }
-
-    pub(crate) fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-impl Drop for Tap {
-    fn drop(&mut self) {
-        // hyper 在长度已知且读完时不会再轮询到 None。
-        if self.inner.is_end_stream() {
-            self.log.complete();
-        }
-    }
-}
-
-fn upstream_uri(prefix: &str, path: &str, query: Option<&str>) -> Result<Uri, String> {
-    let mut url = format!("{prefix}{path}");
-    let kept = query.into_iter().flat_map(|q| q.split('&')).filter(|p| !p.starts_with("key="));
-    for (i, part) in kept.enumerate() {
-        url.push(if i == 0 { '?' } else { '&' });
-        url.push_str(part);
-    }
-    url.parse().map_err(|e| format!("上游地址无效：{e}"))
-}
-
-/// 从客户端的头得到发给上游的头，还没有凭据。`moved` 表示这个请求已经换过账号。
-/// 返回值第二项表示删掉了别的账号的会话状态。
-fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, bool) {
-    let listed: Vec<&str> = client
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .collect();
-    let mut out = HeaderMap::with_capacity(client.len() + 2);
-    let mut removed = false;
-    for (name, value) in client {
-        let n = name.as_str();
-        if HOP_BY_HOP.contains(&n) || NOT_FORWARDED.contains(&n) || listed.iter().any(|l| l.eq_ignore_ascii_case(n)) {
-            continue;
-        }
-        if moved && ACCOUNT_BOUND.contains(&n) {
-            removed = true;
-            continue;
-        }
-        if moved && *name == ANTHROPIC_BETA && memchr::memmem::find(value.as_bytes(), b"oauth-").is_some() {
-            removed = true;
-            let kept: Vec<&[u8]> = value
-                .as_bytes()
-                .split(|b| *b == b',')
-                .map(<[u8]>::trim_ascii)
-                .filter(|beta| !beta.starts_with(b"oauth-"))
-                .collect();
-            if !kept.is_empty()
-                && let Ok(kept) = HeaderValue::from_bytes(&kept.join(&b","[..]))
-            {
-                out.append(ANTHROPIC_BETA, kept);
-            }
-            continue;
-        }
-        out.append(name.clone(), value.clone());
-    }
-    out.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    (out, removed)
-}
-
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut text = e.to_string();
-    let mut source = e.source();
-    while let Some(s) = source {
-        text.push('：');
-        text.push_str(&s.to_string());
-        source = s.source();
-    }
-    text
-}
-
-/// 把模型名写成 JSON 字符串的内容（不含引号）。
-fn escaped(name: &str) -> Bytes {
-    let quoted = Bytes::from(serde_json::Value::from(name).to_string());
-    quoted.slice(1..quoted.len() - 1)
 }
 
 fn operation(path: &str) -> u8 {
     if path.ends_with("/count_tokens") || path.ends_with(":countTokens") {
-        elaina_plugin::operation::COUNT_TOKENS
+        operation::COUNT_TOKENS
     } else if path.ends_with("/compact") {
-        elaina_plugin::operation::COMPACT
+        operation::COMPACT
     } else {
-        elaina_plugin::operation::GENERATE
+        operation::GENERATE
     }
 }
 
+/// 回复里应该有内容的路径。向量、图片和子资源没有“空回复”这回事。
+fn generates(path: &str) -> bool {
+    matches!(path, "/chat/completions" | "/responses" | "/messages")
+        || path.ends_with(":generateContent")
+        || path.ends_with(":streamGenerateContent")
+}
+
 pub(crate) async fn forward(
-    app: Arc<App>,
-    snapshot: Arc<Snapshot>,
-    client: Arc<str>,
-    protocol: Protocol,
-    path: String,
-    request: Request<Incoming>,
+    engine: &Arc<Engine>,
+    snapshot: &Arc<Snapshot>,
+    call: Call<'_>,
+    body: Incoming,
 ) -> Response<Body> {
     let start = Instant::now();
-    let mut mark = start;
-    let mut gateway_time = Duration::ZERO;
-    let (parts, body) = request.into_parts();
+    let mut clock = Clock { mark: start, spent: Duration::ZERO };
+    let app = &engine.app;
+    let plugins = &snapshot.plugins;
+    let Call { id, client, protocol, agent, method, path, query, headers, credentials, login } = call;
 
-    let unread = |e: io::Error| {
-        let status = match e.kind() {
-            io::ErrorKind::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            _ => StatusCode::BAD_REQUEST,
-        };
-        gateway_error(status, &format!("读取请求体失败：{e}"))
+    let in_path = (protocol == Protocol::Gemini)
+        .then(|| "/models/".len()..path.rfind(':').unwrap_or(path.len()))
+        .filter(|range| path.get(range.clone()).is_some());
+    let compressed = headers.get(CONTENT_ENCODING).is_some_and(|v| v != "identity");
+    let req = RequestState {
+        id,
+        client: client.id.clone(),
+        protocol,
+        operation: operation(&path),
+        agent,
+        class: elaina_plugin::class::UNKNOWN,
+        stream: path.ends_with(":streamGenerateContent"),
+        path,
+        model: String::new(),
+        facts: Default::default(),
+        complete: false,
+        body_bytes: 0,
+        headers,
+        login: login.authorization.as_ref().map_or(0, |v| app.secrets.fingerprint(v.as_bytes())),
+        models: Vec::new(),
     };
-    let upload = match Upload::new(body) {
-        Ok(upload) => upload,
-        Err(e) => return unread(e),
-    };
-    let mut found: Option<(String, Range<usize>)> = None;
-    let mut searching = protocol != Protocol::Gemini;
-    if !searching {
-        let name = "/models/".len()..path.rfind(':').unwrap_or(0);
-        found = path.get(name.clone()).map(|model| (model.to_owned(), name));
+    let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
+    log.record().credentials = credentials;
+    if compressed {
+        return reject(
+            log,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "请求体是压缩过的，网关读不了，请关掉客户端的请求压缩".into(),
+        );
     }
-    let mut scan = ModelScan::default();
-    loop {
-        gateway_time += mark.elapsed();
-        let received = upload.next().await;
-        mark = Instant::now();
-        match received {
-            None => break,
-            Some(Err(e)) => return unread(e),
-            Some(Ok(chunk)) if searching => match scan.feed(&chunk) {
-                Found::More => {}
-                Found::Absent => searching = false,
-                Found::Model(name, range) => {
-                    found = Some((name, range));
-                    searching = false;
-                }
-            },
-            Some(Ok(_)) => {}
+    let upload = match Upload::new(body, Scan::new(protocol == Protocol::Gemini)) {
+        Ok(upload) => upload,
+        Err(unread) => return reject(log, unread.status, unread.reason),
+    };
+    log.upload = Some(upload.clone());
+
+    // 长度未知的请求体收完再发，上游就总能拿到 content-length。
+    let eager = upload.sized() && !plugins.needs_body();
+    let enough = |scan: &Scan| eager && (in_path.is_some() || scan.model().is_some());
+    if let Err(unread) = read(&upload, &mut clock, enough).await {
+        return cut_short(log, unread);
+    }
+
+    let found = match &in_path {
+        Some(range) => log.record().req.path.get(range.clone()).map(|name| (name.to_owned(), range.clone())),
+        None => upload.scan(|scan| scan.model().cloned()),
+    };
+    let req = &mut log.record().req;
+    note(req, &upload, app);
+    let allowed = match &found {
+        Some((name, _)) => {
+            req.model.clone_from(name);
+            client.allows(name)
         }
-        // 长度未知的请求体收完再发，上游就总能拿到 content-length。
-        if !searching && upload.sized() {
+        None => client.allows_all(),
+    };
+    if !allowed {
+        let message = match found {
+            Some((name, _)) => format!("这把客户端密钥不能用模型 {name}"),
+            None => "这把客户端密钥只能用指定的模型，但请求里没有写模型名".to_owned(),
+        };
+        return reject(log, StatusCode::FORBIDDEN, message);
+    }
+    let offers = |name: &str| found.is_none() || snapshot.routes.find(protocol, name).is_some();
+    if let Some(reply) = plugins.request(&mut log.record().req, &offers) {
+        let response = crate::server::plugin_reply(reply);
+        let status = response.status();
+        let record = log.record();
+        record.status = status.as_u16();
+        record.outcome = if status.is_success() { outcome::OK } else { outcome::ERROR };
+        record.res_headers.clone_from(response.headers());
+        return response;
+    }
+
+    let req = &log.record().req;
+    let subpath = req.path.trim_start_matches('/').contains('/') && protocol != Protocol::Chat;
+    let route = match &found {
+        Some(_) => snapshot.routes.find(protocol, &req.model),
+        None if subpath || method != Method::POST => snapshot.routes.any(protocol),
+        None => return reject(log, StatusCode::BAD_REQUEST, "请求里没有 model 字段".into()),
+    };
+    let Some(route) = route else {
+        let message = format!("没有渠道提供模型 {}", req.model);
+        return reject(log, StatusCode::NOT_FOUND, message);
+    };
+    let generates = generates(&req.path);
+    // 会话写在正文里，又要靠它在几个账号里选：只有这时等正文收完。
+    if !req.complete && req.facts.session == 0 && plugins.picks() && route.sticky() {
+        if let Err(unread) = read(&upload, &mut clock, |_| false).await {
+            return cut_short(log, unread);
+        }
+        note(&mut log.record().req, &upload, app);
+    }
+    let flow = Flow {
+        engine,
+        snapshot,
+        route,
+        upload,
+        protocol,
+        method,
+        query,
+        login,
+        found,
+        generates,
+        log,
+        clock,
+        tried: Vec::with_capacity(MAX_TRIES),
+        sent: 0,
+        sent_at: start,
+        first: None,
+        unknown: false,
+        renewed: false,
+        version: 0,
+        waited: false,
+        stripped: None,
+        empty: None,
+        error: None,
+        lost: None,
+    };
+    flow.run().await
+}
+
+/// 收请求体，直到够用或收完。
+async fn read(upload: &Upload, clock: &mut Clock, enough: impl Fn(&Scan) -> bool) -> Result<(), Unread> {
+    while !upload.complete() && !upload.scan(&enough) {
+        clock.pause();
+        let more = upload.more().await;
+        clock.resume();
+        if !more? {
             break;
         }
     }
+    Ok(())
+}
 
-    let model = found.as_ref().map_or("", |(name, _)| name.as_str());
-    let subpath = path.trim_start_matches('/').contains('/') && protocol != Protocol::Chat;
-    let route = match &found {
-        Some(_) => snapshot.routes.find(protocol, model),
-        None if subpath || parts.method != Method::POST => snapshot.routes.any(protocol),
-        None => return gateway_error(StatusCode::BAD_REQUEST, "请求里没有 model 字段"),
-    };
-
-    let mut req = RequestState {
-        id: next_id(),
-        client,
-        protocol,
-        operation: operation(&path),
-        agent: 0,
-        class: 0,
-        stream: path.ends_with(":streamGenerateContent"),
-        path,
-        model: model.to_owned(),
-        facts: ReqFacts::default(),
-        complete: false,
-        body_bytes: upload.size(),
-        headers: parts.headers,
-        login: 0,
-        models: Vec::new(),
-    };
-    let plugins = &snapshot.plugins;
-    let replied = plugins.request(&mut req);
-    let mut log = Log {
-        store: app.store.clone(),
-        entry: Some(Entry {
-            record: RequestRecord::new(req, now_ms(), plugins.clone()),
-            start,
-            sent: start,
-            guard: None,
-            head: Vec::new(),
-            tail: Vec::new(),
-        }),
-    };
-    if let Some(reply) = replied {
-        let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        log.record().status = status.as_u16();
-        log.complete();
-        let content_type = HeaderValue::from_str(&reply.content_type);
-        let mut response = crate::server::reply(status, "application/json", reply.body);
-        if let Ok(value) = content_type {
-            response.headers_mut().insert(CONTENT_TYPE, value);
+/// 记下目前收到的正文说明了什么。
+fn note(req: &mut RequestState, upload: &Upload, app: &App) {
+    req.complete = upload.complete();
+    req.body_bytes = upload.size();
+    upload.scan(|scan| {
+        req.stream |= scan.stream();
+        if req.complete {
+            req.facts = scan.facts(&app.secrets);
         }
-        return response;
+    });
+}
+
+/// 选候选之前请求体就断了，或者不能用。
+fn cut_short(mut log: Log, unread: Unread) -> Response<Body> {
+    if unread.gone {
+        log.record().error = unread.reason;
+        return Response::new(Body::empty());
     }
-    let reject = |mut log: Log, status: StatusCode, message: String| {
-        let record = log.record();
-        let known = Known::new(&app.secrets, [&record.req.headers, &record.credentials]);
-        let message = redact::text(message, &known, MAX_ERROR);
-        record.status = status.as_u16();
-        record.outcome = outcome::ERROR;
-        record.error.clone_from(&message);
-        gateway_error(status, &message)
-    };
+    reject(log, unread.status, unread.reason)
+}
 
-    let mut tried: Vec<u32> = Vec::with_capacity(MAX_TRIES);
-    let next = |log: &mut Log, tried: &[u32]| -> Option<Pick> {
-        let RequestRecord { req, skipped, .. } = log.record();
-        route?.next(req, tried, plugins, now_ms(), skipped).ok()
-    };
-    let Some(mut pick) = next(&mut log, &tried) else {
-        let message = format!("没有渠道提供模型 {}", log.record().req.model);
-        return reject(log, StatusCode::NOT_FOUND, message);
-    };
-    let count = route.map_or(0, |r| r.len());
+/// 网关自己拒绝这个请求。
+fn reject(mut log: Log, status: StatusCode, message: String) -> Response<Body> {
+    log.keep_request();
+    let message = log.masked(message);
+    let record = log.record();
+    record.status = status.as_u16();
+    record.outcome = outcome::ERROR;
+    record.error.clone_from(&message);
+    let response = error_reply(record.req.protocol, status, &message);
+    record.res_headers.clone_from(response.headers());
+    response
+}
 
-    loop {
-        let moved = !tried.is_empty();
-        tried.push(pick.slot);
-        let last = tried.len() >= count;
-        let Pick { account, channel, prefix, gate, rename, protocol: target, why, guard, .. } = pick;
-        let started_ms = now_ms();
-        let entry = log.entry();
-        entry.close_try();
-        entry.guard = Some(guard);
-        entry.sent = Instant::now();
-        let req = &entry.record.req;
+static NO_HEADERS: LazyLock<HeaderMap> = LazyLock::new(HeaderMap::new);
 
-        let mut send_path = req.path.clone();
-        let mut replace = None;
-        if let (Some(name), Some((_, range))) = (&rename, &found) {
-            if target == Protocol::Gemini {
-                send_path.replace_range(range.clone(), name);
-            } else {
-                replace = Some((range, escaped(name)));
+/// 换一条新连接重放。
+const REPLAY: &str = "replay";
+
+enum Step {
+    Next,
+    /// 同一个候选再来一次，以及为什么。
+    Same(Pick, &'static str),
+    /// 不再试了，交付手上最好的结果。
+    Stop,
+    Deliver(Box<Answer>, u8),
+    /// 网关自己的错误，或请求体本身不能用。
+    Reject(StatusCode, String),
+    /// 客户端走了。
+    Gone,
+}
+
+/// 这一次发不出去。
+enum Unsendable {
+    Convert(String),
+    /// 插件出错又不能跳过。
+    Refused(String),
+    Unread(Unread),
+}
+
+enum Held {
+    /// 插件出错又不能跳过，请求必须失败（R01）。
+    Refused(String),
+    /// 出现了内容，后面边收边发。
+    Commit,
+    /// 收完了整个回复。
+    Good,
+    Empty,
+    Unreadable,
+    /// 内容之前就报错了，正文是错误事件或错误 JSON。
+    Failed(Bytes),
+    Lost(Lost, String),
+}
+
+struct Flow<'a> {
+    engine: &'a Arc<Engine>,
+    snapshot: &'a Snapshot,
+    route: &'a Route,
+    upload: Arc<Upload>,
+    protocol: Protocol,
+    method: Method,
+    query: String,
+    login: Login,
+    /// 客户端写的模型名，和它在正文（Gemini 是路径）里的位置。
+    found: Option<(String, Range<usize>)>,
+    generates: bool,
+    log: Log,
+    clock: Clock,
+    /// 这一轮不再选的账号。
+    tried: Vec<u32>,
+    sent: usize,
+    sent_at: Instant,
+    first: Option<u32>,
+    /// “结果未知”的那一次重放已经用掉。
+    unknown: bool,
+    renewed: bool,
+    version: u32,
+    waited: bool,
+    /// 剥掉加密推理后的正文，和模型名在里面的位置。
+    stripped: Option<(Bytes, Option<Range<usize>>)>,
+    /// 最近一次空回复，和最近一个真实的错误响应。
+    empty: Option<Box<Answer>>,
+    error: Option<Box<Answer>>,
+    lost: Option<(StatusCode, String)>,
+}
+
+impl Flow<'_> {
+    async fn run(mut self) -> Response<Body> {
+        let mut same: Option<(Pick, &'static str)> = None;
+        let mut until = 0;
+        while self.sent < MAX_TRIES && Instant::now() < self.deadline() {
+            let (pick, why) = match same.take() {
+                Some(again) => again,
+                None => match self.choose().await {
+                    Ok(pick) => {
+                        let why = pick.why;
+                        (pick, why)
+                    }
+                    Err(earliest) => {
+                        until = earliest;
+                        break;
+                    }
+                },
+            };
+            match self.attempt(pick, why).await {
+                Step::Next => {}
+                Step::Same(pick, why) => same = Some((pick, why)),
+                Step::Stop => break,
+                Step::Deliver(answer, outcome) => return self.deliver(*answer, outcome),
+                Step::Reject(status, message) => return reject(self.log, status, message),
+                Step::Gone => return Response::new(Body::empty()),
             }
         }
-        let model_sent = rename.as_deref().unwrap_or(&req.model).to_owned();
-        let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, moved);
-        let attempt = AttemptState {
-            req,
-            seq: u8::try_from(tried.len()).unwrap_or(u8::MAX),
-            protocol: target,
-            channel: channel.id,
-            account: account.id,
-            model: &model_sent,
-        };
+        self.give_up(until)
+    }
+
+    fn streaming(&mut self) -> bool {
+        self.log.record().req.stream || self.upload.scan(|scan| scan.stream())
+    }
+
+    fn deadline(&mut self) -> Instant {
+        self.log.start + if self.streaming() { STREAM_BUDGET } else { PLAIN_BUDGET }
+    }
+
+    /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
+    async fn choose(&mut self) -> Result<Pick, i64> {
+        self.clock.pause();
+        let RequestRecord { req, skipped, .. } = self.log.record();
+        let picked = self.route.pick(req, &self.tried, &self.snapshot.plugins, skipped, &mut self.waited).await;
+        self.clock.resume();
+        picked
+    }
+
+    async fn attempt(&mut self, pick: Pick, why: &'static str) -> Step {
+        let engine = self.engine;
+        let app = &engine.app;
+        let plugins = &self.snapshot.plugins;
+        let (account, channel) = (pick.account.clone(), pick.channel.clone());
+        let target = pick.protocol;
+        let started_ms = now_ms();
+        let first = *self.first.get_or_insert(account.id);
+        if !self.tried.contains(&pick.slot) {
+            self.tried.push(pick.slot);
+        }
+
+        let record = self.log.record();
+        let seq = u8::try_from(record.tries.len() + 1).unwrap_or(u8::MAX);
+        let req = &record.req;
+        let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
+        let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
+        if target != self.protocol {
+            translate_headers(&mut headers, target);
+        }
+        let attempt =
+            AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
         let allowed = plugins.outbound(&attempt, &mut headers);
-        let this = Try {
-            seq: attempt.seq,
+        let entry = Try {
+            seq,
             channel_id: channel.id,
             account_id: account.id,
             channel: channel.name.as_str().into(),
@@ -434,7 +448,7 @@ pub(crate) async fn forward(
             price_permille: channel.price_permille,
             protocol: target,
             transport: Transport::Http,
-            model_sent,
+            model_sent: model_sent.clone(),
             status: 0,
             duration_ms: 0,
             ttft_ms: None,
@@ -448,114 +462,653 @@ pub(crate) async fn forward(
             turnstate_removed,
             losses: Vec::new(),
         };
-        // 先记下再发：客户端在等响应头时断开，日志里也要有这次尝试。
-        log.record().tries.push(this);
+        let prefix = pick.prefix.clone();
+        self.log.begin(pick, entry, started_ms);
         if let Err(message) = allowed {
             // 跳过这种插件会串号，所以整个请求失败（R01）。
-            log.this().rule = 1;
-            return reject(log, StatusCode::INTERNAL_SERVER_ERROR, message);
+            return self.refuse(message);
         }
 
-        // 任何一步没拿到响应头，都落到同一处处理。
-        let auth = app.pool.auth(&account).await.map_err(|e| e.to_string());
-        let outgoing = auth.and_then(|auth| {
-            auth.apply(target, &mut headers);
-            let client = app.upstreams.for_account(&channel, &account)?;
-            let mut outgoing = Request::new(upload.attempt(replace, last));
-            *outgoing.method_mut() = parts.method.clone();
-            *outgoing.uri_mut() = upstream_uri(&prefix, &send_path, parts.uri.query())?;
-            *outgoing.headers_mut() = headers;
-            Ok((client, outgoing))
-        });
-        let sent = match outgoing {
-            Err(message) => Err((Lost::Connect, message)),
-            Ok((client, outgoing)) => {
-                gateway_time += mark.elapsed();
-                let sent = tokio::time::timeout(HEADER_TIMEOUT, client.request(outgoing)).await;
-                mark = Instant::now();
-                match sent {
-                    Ok(Ok(response)) => Ok(response),
-                    Ok(Err(e)) => Err((Lost::Connect, format!("上游连接失败：{}", error_chain(&e)))),
-                    Err(_) => Err((Lost::Timeout, "等待上游响应超时".to_owned())),
-                }
+        let (mut path, body, pipe) = match self.outgoing_body(&channel, target, &model_sent).await {
+            Ok(prepared) => prepared,
+            Err(Unsendable::Convert(message)) => {
+                return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
             }
+            Err(Unsendable::Refused(message)) => return self.refuse(message),
+            Err(Unsendable::Unread(unread)) => return self.unread(unread),
         };
+        if target == self.protocol && !self.query.is_empty() {
+            path.push('?');
+            path.push_str(&self.query);
+        }
 
-        let op = log.record().req.operation;
-        let mut seen = Seen {
-            status: 0,
-            headers: &HeaderMap::new(),
-            body: &[],
-            lost: None,
-            op,
-            kind: account.kind,
-            now_ms: now_ms(),
+        match app.pool.auth(&account).await {
+            Ok(auth) => {
+                self.version = auth.version;
+                auth.apply(target, &mut headers);
+            }
+            Err(e) => {
+                // 号池自己记着这个账号为什么取不到凭据，这里只换人。
+                self.lost = Some((StatusCode::BAD_GATEWAY, e.to_string()));
+                return self.end(outcome::ERROR, 31).err().unwrap_or(Step::Next);
+            }
+        }
+        if account.kind == AccountKind::ClientLogin {
+            self.login.apply(&mut headers);
+        }
+        let request = upstream_uri(&format!("{prefix}{path}"), why == REPLAY, &mut headers).map(|uri| {
+            let mut request = Request::new(body);
+            *request.method_mut() = self.method.clone();
+            *request.uri_mut() = uri;
+            *request.headers_mut() = headers;
+            request
+        });
+        self.sent += 1;
+        self.sent_at = Instant::now();
+        let ready = app.upstreams.for_account(&channel, &account).and_then(|client| Ok((client, request?)));
+        let sent = match ready {
+            Err(message) => Err((Lost::Connect, message)),
+            Ok((client, request)) => {
+                self.clock.pause();
+                let sent = self.response(client.request(request)).await;
+                self.clock.resume();
+                sent
+            }
         };
         let response = match sent {
             Ok(response) => response,
             Err((lost, message)) => {
-                // 客户端中途断开：不算渠道失败，也没有完整内容可以重试。状态留 0，表示没等到响应。
-                if let Some(reason) = upload.failed() {
-                    let message = format!("读取请求体失败：{reason}");
-                    log.record().error.clone_from(&message);
-                    return gateway_error(StatusCode::BAD_REQUEST, &message);
+                // 请求体没有收全：不是上游的错，也没有完整内容可以重试。
+                if let Some(unread) = self.upload.failed() {
+                    return self.unread(unread);
                 }
-                seen.lost = Some(lost);
-                let decision = classify(&seen);
-                let this = log.this();
-                this.rule = decision.rule;
-                app.pool.punish(&account, &gate, &Job { model: &this.model_sent, op, login: 0 }, &decision, started_ms);
-                match next(&mut log, &tried) {
-                    Some(other) if tried.len() < MAX_TRIES => {
-                        pick = other;
-                        continue;
-                    }
-                    _ => return reject(log, StatusCode::BAD_GATEWAY, message),
-                }
+                return self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await;
             }
         };
+        engine.reused(response.extensions());
+        self.receive(response, pipe).await
+    }
 
-        let (mut head, inner) = response.into_parts();
-        let status = head.status.as_u16();
-        let this = log.this();
-        this.status = status;
-        this.res_headers.clone_from(&head.headers);
-        let event_stream =
-            head.headers.get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
-        if event_stream {
-            this.transport = Transport::Sse;
+    /// 这次尝试到此为止。插件出错又不能跳过时，整个请求失败。
+    fn end(&mut self, outcome: u8, rule: u8) -> Result<(bool, Pick), Step> {
+        match self.log.end(outcome, rule) {
+            Some((Ok(again), pick)) => Ok((again, pick)),
+            Some((Err(message), _)) => Err(self.refuse(message)),
+            None => Err(Step::Gone),
         }
-        let mut retry = false;
-        if head.status.is_success() {
-            app.pool.succeed(&account, &gate, &Job { model: &this.model_sent, op, login: 0 }, &head.headers);
-        } else {
-            app.pool.observe(&account, &head.headers);
-            seen.status = status;
-            seen.headers = &head.headers;
-            let decision = classify(&seen);
-            this.rule = decision.rule;
-            retry = decision.next != Next::Stop;
-            if retry {
-                app.pool.punish(&account, &gate, &Job { model: &this.model_sent, op, login: 0 }, &decision, started_ms);
+    }
+
+    /// 插件出错又不能跳过（R01）。
+    fn refuse(&mut self, message: String) -> Step {
+        self.log.end(outcome::ERROR, 1);
+        self.log.this().rule = 1;
+        Step::Reject(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+
+    fn unread(&mut self, unread: Unread) -> Step {
+        if unread.gone {
+            self.log.record().error = unread.reason;
+            return Step::Gone;
+        }
+        self.log.end(outcome::ERROR, 1);
+        Step::Reject(unread.status, unread.reason)
+    }
+
+    fn seen(&self) -> Seen<'static> {
+        Seen {
+            status: 0,
+            headers: &NO_HEADERS,
+            body: &[],
+            lost: None,
+            op: operation::GENERATE,
+            kind: self.log.kind(),
+            now_ms: now_ms(),
+            renewed: self.renewed,
+            stripped: self.stripped.is_some(),
+        }
+    }
+
+    /// 等响应头。
+    async fn response(
+        &mut self,
+        sending: impl Future<Output = Result<Response<Incoming>, hyper_util::client::legacy::Error>>,
+    ) -> Result<Response<Incoming>, (Lost, String)> {
+        let mut sending = pin!(sending);
+        let sent = self.sent_at;
+        let soon = (sent + FIRST_EVENT).min(self.log.start + STREAM_BUDGET);
+        let mut result = timeout_at(soon, &mut sending).await;
+        // 是不是流式，可能要等请求体收完才知道。
+        if result.is_err() && !self.streaming() {
+            result = timeout_at(self.log.start + PLAIN_BUDGET, &mut sending).await;
+        }
+        match result {
+            Ok(Ok(response)) => Ok(response),
+            Err(_) => {
+                let lost = if self.streaming() { Lost::FirstEvent } else { Lost::Timeout };
+                Err((lost, format!("上游 {} 秒没有响应", sent.elapsed().as_secs())))
+            }
+            Ok(Err(e)) => {
+                let mut connection = Extensions::new();
+                if let Some(info) = e.connect_info() {
+                    info.get_extras(&mut connection);
+                }
+                let lost = if e.is_connect() {
+                    Lost::Connect
+                } else if self.engine.reused(&connection) {
+                    Lost::Reused
+                } else {
+                    Lost::Timeout
+                };
+                Err((lost, format!("上游连接失败：{}", chain(&e))))
             }
         }
-        if retry
-            && tried.len() < MAX_TRIES
-            && let Some(other) = next(&mut log, &tried)
-        {
-            pick = other;
-            continue;
-        }
+    }
 
+    async fn receive(&mut self, response: Response<Incoming>, pipe: Pipe) -> Step {
+        let (mut head, source) = response.into_parts();
+        let status = head.status.as_u16();
+        let this = self.log.this();
+        this.status = status;
+        this.res_headers.clone_from(&head.headers);
+        if let Err(message) = self.log.upstream_headers(&head.headers, false) {
+            return self.refuse(message);
+        }
         for name in HOP_BY_HOP {
             head.headers.remove(name);
         }
-        gateway_time += mark.elapsed();
-        let record = log.record();
-        record.res_headers.clone_from(&head.headers);
-        record.status = status;
-        record.req.stream |= event_stream;
-        record.gw_us = u32::try_from(gateway_time.as_micros()).unwrap_or(u32::MAX);
-        return Response::from_parts(head, Body::Proxied(Box::new(Tap { inner, log })));
+        // 客户端会带着网关密钥和对话内容去跳转的地址，所以只留在日志里。
+        head.headers.remove(LOCATION);
+        let mut answer = Box::new(Answer {
+            head,
+            ready: VecDeque::new(),
+            source: Some(source),
+            pipe,
+            tap: None,
+            sse: false,
+            error: Bytes::new(),
+        });
+        if !answer.head.status.is_success() {
+            self.clock.pause();
+            read_error(&mut answer).await;
+            self.clock.resume();
+            self.log.keep((vec![answer.error.clone()], false));
+            let (headers, body) = (answer.head.headers.clone(), answer.error.clone());
+            let op = self.log.record().req.operation;
+            let seen = Seen { status, headers: &headers, body: &body, op, ..self.seen() };
+            if answer.head.status.is_redirection() {
+                let this = self.log.this();
+                let message = format!(
+                    "渠道「{}」的地址不对：上游返回 {status}，要求跳转到{}。网关不跟随跳转，请检查渠道地址",
+                    this.channel,
+                    origin(&this.res_headers).map_or_else(|| "别的路径".to_owned(), |to| format!(" {to}")),
+                );
+                return self.fail(seen, None, message).await;
+            }
+            let message = rules::message(&body).unwrap_or_else(|| format!("上游返回 {status}"));
+            return self.fail(seen, Some(answer), message).await;
+        }
+
+        self.clock.pause();
+        let held = self.hold(&mut answer).await;
+        self.clock.resume();
+        match held {
+            Held::Refused(message) => self.refuse(message),
+            Held::Commit => {
+                self.log.succeed(&answer.head.headers);
+                self.log.this().partial = answer.tap.is_none();
+                Step::Deliver(answer, outcome::OK)
+            }
+            Held::Good => {
+                self.log.succeed(&answer.head.headers);
+                if let Err(message) = answer.convert_body() {
+                    return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
+                }
+                self.log.this().losses = answer.take_losses();
+                self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
+            }
+            Held::Unreadable => {
+                let message = "上游回了成功，但正文读不懂".to_owned();
+                answer.error = answer.ready.front().map(|b| b.slice(..b.len().min(MAX_ERROR_BODY))).unwrap_or_default();
+                self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, Some(answer), message).await
+            }
+            Held::Empty => {
+                self.log.succeed(&answer.head.headers);
+                let ended = if answer.sse { answer.convert_end() } else { answer.convert_body() };
+                if let Some(tap) = answer.tap.take() {
+                    self.log.keep(tap.into_events());
+                }
+                answer.source = None;
+                let refused = match self.end(outcome::EMPTY, 0) {
+                    Ok((refused, _)) => refused,
+                    Err(step) => return step,
+                };
+                if let Err(message) = ended {
+                    self.lost = Some((StatusCode::BAD_GATEWAY, message));
+                    return Step::Stop;
+                }
+                if refused {
+                    self.log.this().rule = classify(&Seen { lost: Some(Lost::Empty), ..self.seen() }).rule;
+                    self.empty = Some(answer);
+                    return Step::Next;
+                }
+                Step::Deliver(answer, outcome::EMPTY)
+            }
+            Held::Failed(error) => {
+                if let Some(tap) = answer.tap.take() {
+                    self.log.keep(tap.into_events());
+                }
+                answer.source = None;
+                answer.error = error.clone();
+                let headers = answer.head.headers.clone();
+                let op = self.log.record().req.operation;
+                let status = rules::normalize(&error);
+                let message = rules::message(&error).unwrap_or_else(|| "上游在流里报错".to_owned());
+                self.fail(Seen { status, headers: &headers, body: &error, op, ..self.seen() }, Some(answer), message)
+                    .await
+            }
+            Held::Lost(lost, message) => {
+                if let Some(tap) = answer.tap.take() {
+                    self.log.keep(tap.into_events());
+                }
+                self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await
+            }
+        }
     }
+
+    /// 扣住响应，直到能判定提交还是换人。
+    async fn hold(&mut self, answer: &mut Answer) -> Held {
+        let header = |name: HeaderName| answer.head.headers.get(name).map(HeaderValue::as_bytes);
+        if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
+            // 压缩过的读不懂，用量也就记不到。
+            return match answer.pipe {
+                Pipe::Direct => Held::Commit,
+                Pipe::Convert(_) => Held::Lost(Lost::Undecodable, "上游返回了压缩过的内容，转换不了".into()),
+            };
+        }
+        let target = self.log.this().protocol;
+        if header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream")) {
+            self.open_stream(answer, target);
+        }
+        let mut heard = None;
+        let mut total = 0;
+        loop {
+            let sse = answer.sse;
+            let deadline = self.log.start + if sse { STREAM_BUDGET } else { PLAIN_BUDGET };
+            let patience = match heard {
+                _ if !sse => deadline,
+                None => self.sent_at + FIRST_EVENT,
+                Some(last) => last + IDLE,
+            };
+            let Some(source) = &mut answer.source else { return self.judge(answer) };
+            let frame = match timeout_at(patience.min(deadline), source.frame()).await {
+                Ok(frame) => frame,
+                Err(_) if sse && heard.is_some() && Instant::now() >= deadline => return Held::Commit,
+                Err(_) if sse && heard.is_none() => {
+                    return Held::Lost(Lost::FirstEvent, "上游一直没有发出首个事件".into());
+                }
+                Err(_) => return Held::Lost(Lost::Timeout, "上游说到一半没了动静".into()),
+            };
+            let chunk = match frame {
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(chunk) => chunk,
+                    Err(_) => continue,
+                },
+                Some(Err(e)) => {
+                    let lost = if sse && heard.is_some() { Lost::Preamble } else { Lost::Timeout };
+                    return Held::Lost(lost, format!("上游流中断：{e}"));
+                }
+                None if sse => {
+                    let tap = answer.tap.as_ref();
+                    if tap.is_some_and(Tap::finished) {
+                        return Held::Empty;
+                    }
+                    let lost = if heard.is_some() { Lost::Preamble } else { Lost::Timeout };
+                    return Held::Lost(lost, "上游没有给出内容就关了流".into());
+                }
+                None => {
+                    answer.source = None;
+                    continue;
+                }
+            };
+            self.log.first_byte(false);
+            total += chunk.len();
+            if heard.is_none() && !sse && self.streaming() {
+                // 有的中转不写 content-type。
+                if [&b"data:"[..], b"event:", b":"].iter().any(|p| chunk.starts_with(p)) {
+                    self.open_stream(answer, target);
+                } else if target == Protocol::Gemini && matches!(answer.pipe, Pipe::Direct) {
+                    // 没带 alt=sse 的 Gemini 流是一个慢慢长大的 JSON 数组，不能等它收完。
+                    answer.ready.push_back(chunk);
+                    return Held::Commit;
+                }
+            }
+            heard = Some(Instant::now());
+            if !answer.sse {
+                answer.ready.push_back(chunk);
+                if total > MAX_WHOLE {
+                    return match answer.pipe {
+                        Pipe::Direct => Held::Commit,
+                        Pipe::Convert(_) => Held::Lost(Lost::Undecodable, "上游的回复太大，转换不了".into()),
+                    };
+                }
+                continue;
+            }
+            if let Err(message) = answer.feed(chunk) {
+                return Held::Lost(Lost::Undecodable, message);
+            }
+            let Some(tap) = &mut answer.tap else { continue };
+            if let Some(headers) = tap.take_headers()
+                && let Err(message) = self.log.upstream_headers(&headers, true)
+            {
+                return Held::Refused(message);
+            }
+            match tap.gate() {
+                Gate::Hold => {}
+                Gate::Commit => {
+                    self.log.first_byte(true);
+                    return Held::Commit;
+                }
+                Gate::Empty => return Held::Empty,
+                Gate::Failed => return Held::Failed(tap.failed().cloned().unwrap_or_default()),
+            }
+        }
+    }
+
+    fn open_stream(&mut self, answer: &mut Answer, protocol: Protocol) {
+        answer.sse = true;
+        answer.tap = Some(Tap::new(protocol));
+        self.log.this().transport = Transport::Sse;
+    }
+
+    /// 非流式正文收完了。
+    fn judge(&mut self, answer: &mut Answer) -> Held {
+        let (events, partial) = tap::keep_body(&mut answer.ready);
+        let body = events.first().cloned().unwrap_or_default();
+        self.log.keep((events, partial));
+        if !self.generates || partial {
+            return Held::Good;
+        }
+        match tap::judge_body(self.log.this().protocol, &body) {
+            Reply::Good => Held::Good,
+            Reply::Empty => Held::Empty,
+            Reply::Unreadable => Held::Unreadable,
+            Reply::Failed => Held::Failed(body),
+        }
+    }
+
+    /// 这次尝试没有成。定下编号、冷却和下一步。
+    async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, message: String) -> Step {
+        let mut decision = classify(&seen);
+        if decision.next == Next::RefreshOnce
+            && let Some(account) = self.log.account()
+        {
+            self.renewed = true;
+            self.clock.pause();
+            let renewed = self.engine.app.pool.renew(&account, self.version).await;
+            self.clock.resume();
+            if renewed.is_err() {
+                // 为什么刷新不了，号池记在账号状态里。
+                decision = classify(&Seen { renewed: true, ..seen });
+            }
+        }
+        self.log.punish(&decision);
+        let pick = match self.end(outcome::ERROR, decision.rule) {
+            Ok((_, pick)) => pick,
+            Err(step) => return step,
+        };
+        if decision.next == Next::StripOnce {
+            match self.strip().await {
+                Ok(true) => {}
+                Ok(false) => decision.next = Next::Stop,
+                Err(unread) => return self.unread(unread),
+            }
+        }
+        match answer {
+            // 手上有空回复时交它：对客户端来说那是一次成功的回答。
+            Some(answer) if decision.next == Next::Stop && self.empty.is_none() => {
+                return Step::Deliver(answer, outcome::ERROR);
+            }
+            Some(answer) => self.error = Some(answer),
+            None => {
+                let status = match seen.lost {
+                    Some(Lost::Convert) => StatusCode::BAD_REQUEST,
+                    Some(Lost::FirstEvent | Lost::Timeout) => StatusCode::GATEWAY_TIMEOUT,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                self.lost = Some((status, message));
+            }
+        }
+        match decision.next {
+            Next::Stop => Step::Stop,
+            Next::SameOnce | Next::UnknownOnce if self.unknown => Step::Stop,
+            Next::Candidate => Step::Next,
+            Next::Route | Next::Endpoint => {
+                self.route.exclude(pick.slot, decision.next, &mut self.tried);
+                Step::Next
+            }
+            Next::RefreshOnce => Step::Same(self.renewed_pick(pick), "refresh"),
+            Next::StripOnce => Step::Same(pick, "strip"),
+            Next::SameOnce => {
+                self.unknown = true;
+                Step::Same(pick, REPLAY)
+            }
+            Next::UnknownOnce => {
+                self.unknown = true;
+                self.route.exclude(pick.slot, Next::Route, &mut self.tried);
+                Step::Next
+            }
+        }
+    }
+
+    /// 刷新之后账号对象可能换了一个。
+    fn renewed_pick(&self, mut pick: Pick) -> Pick {
+        if let Some(account) = self.engine.app.pool.get(pick.account.id) {
+            pick.account = account;
+        }
+        pick
+    }
+
+    /// 收完整个请求体。
+    async fn whole(&mut self) -> Result<Bytes, Unread> {
+        self.clock.pause();
+        let whole = self.upload.whole().await;
+        self.clock.resume();
+        whole
+    }
+
+    /// 剥掉加密推理。返回 false 表示没有可剥的。
+    async fn strip(&mut self) -> Result<bool, Unread> {
+        let body = self.whole().await?;
+        let Some(body) = scan::without_encrypted_reasoning(&body) else { return Ok(false) };
+        let mut scan = Scan::new(false);
+        // 原来的正文已经扫过一遍，去掉几个条目不会带来新的错误；万一有，就当作没剥成。
+        if scan.feed(&body).is_err() {
+            return Ok(false);
+        }
+        self.stripped = Some((body.into(), scan.model().map(|(_, range)| range.clone())));
+        Ok(true)
+    }
+
+    /// 发给上游的路径、正文，以及响应怎么变回来。
+    async fn outgoing_body(
+        &mut self,
+        channel: &Channel,
+        target: Protocol,
+        model: &str,
+    ) -> Result<(String, SendBody, Pipe), Unsendable> {
+        let plugins = &self.snapshot.plugins;
+        let op = self.log.record().req.operation;
+        let converter = plugins.converter(self.protocol, target);
+        let renamed = self.found.clone().filter(|(name, _)| name != model);
+        let mut path = self.log.record().req.path.clone();
+        if self.protocol == Protocol::Gemini
+            && let Some((_, range)) = &renamed
+        {
+            path.replace_range(range.clone(), model);
+        }
+        if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
+            return Err(Unsendable::Convert("没有插件能把这个请求转成渠道的协议".into()));
+        }
+        if let Some(converter) = converter
+            && self.generates
+        {
+            let whole = match &self.stripped {
+                Some((body, _)) => body.clone(),
+                None => self.whole().await.map_err(Unsendable::Unread)?,
+            };
+            // 同协议只有带着我们自己的签名标记时才需要清洗。
+            let same = target == self.protocol;
+            if !same || memmem::find(&whole, b"elaina:").is_some() {
+                let stream = self.streaming();
+                let req = &self.log.record().req;
+                let quirks = quirks(channel);
+                let opening =
+                    Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole };
+                match converter.open(&opening) {
+                    Ok((body, conversion)) => {
+                        let path = if same { path } else { native_path(target, model, stream) };
+                        let fallback = (same && !converter.must_not_skip()).then_some(converter);
+                        return Ok((path, body.into(), Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
+                    }
+                    Err(why) if !same => return Err(Unsendable::Convert(why)),
+                    Err(why) if converter.must_not_skip() => {
+                        return Err(Unsendable::Refused(format!("插件出错，请求不能继续（R01）：{why}")));
+                    }
+                    // 协议相同，不清洗也能发。
+                    Err(why) => converter.complain(&why),
+                }
+            }
+        }
+        if self.protocol == Protocol::Gemini {
+            return Ok((path, self.upload.attempt(None), Pipe::Direct));
+        }
+        let name = renamed.as_ref().map(|_| escaped(model));
+        let body = match &self.stripped {
+            Some((body, range)) => SendBody::new(vec![body.clone()], body.len() as u64, range.as_ref().zip(name)),
+            None => self.upload.attempt(renamed.as_ref().map(|(_, range)| range).zip(name)),
+        };
+        Ok((path, body, Pipe::Direct))
+    }
+
+    /// 候选用完，或者不该再试。
+    fn give_up(mut self, until: i64) -> Response<Body> {
+        if let Some(answer) = self.empty.take() {
+            return self.deliver(*answer, outcome::EMPTY);
+        }
+        let now = now_ms();
+        let retry_after = (until > now).then(|| HeaderValue::from((until - now + 999) / 1000));
+        if let Some(mut answer) = self.error.take() {
+            // 换了几家都在限流时，客户端要等的是最早恢复的那一家。
+            if matches!(answer.head.status.as_u16(), 429 | 503 | 529)
+                && let Some(after) = retry_after
+            {
+                answer.head.headers.insert(RETRY_AFTER, after);
+            }
+            return self.deliver(*answer, outcome::ERROR);
+        }
+        if let Some((status, message)) = self.lost.take() {
+            return reject(self.log, status, message);
+        }
+        let RequestRecord { req, skipped, .. } = self.log.record();
+        let status = self.route.refusal(req, &self.snapshot.plugins, now);
+        let mut reasons: Vec<&str> = skipped.iter().map(|(_, why)| &**why).collect();
+        reasons.sort_unstable();
+        reasons.dedup();
+        let idle = (status == StatusCode::BAD_REQUEST).then(|| self.snapshot.plugins.idle_converter(self.protocol));
+        let message = match until - now {
+            _ if status == StatusCode::UNAUTHORIZED => "这个渠道需要客户端自己登录".to_owned(),
+            wait @ 1.. => format!("能用的账号都在冷却，最早 {} 秒后恢复", (wait + 999) / 1000),
+            _ if reasons.is_empty() => "没有可用的账号".to_owned(),
+            _ => format!("没有可用的账号：{}", reasons.join("；")),
+        };
+        let message = match idle.flatten() {
+            Some(plugin) if reasons.contains(&CLOSED) => format!("{message}。请在插件页启用 {plugin}"),
+            _ => message,
+        };
+        let mut response = reject(self.log, status, message);
+        if let Some(after) = retry_after {
+            response.headers_mut().insert(RETRY_AFTER, after);
+        }
+        response
+    }
+
+    /// 把一个响应交给客户端。之后不再换上游。
+    fn deliver(mut self, mut answer: Answer, outcome: u8) -> Response<Body> {
+        let failed = outcome == outcome::ERROR;
+        if failed && matches!(answer.pipe, Pipe::Convert(_)) {
+            // 上游的错误是另一种协议的形状，客户端读不懂，换成它自己的。
+            let status = match answer.head.status.is_success() {
+                true => StatusCode::from_u16(rules::normalize(&answer.error)).unwrap_or(StatusCode::BAD_GATEWAY),
+                false => answer.head.status,
+            };
+            let message = rules::message(&answer.error).unwrap_or_else(|| format!("上游返回 {}", status.as_u16()));
+            self.log.record().error_body = answer.error;
+            let mut response = reject(self.log, status, message);
+            if let Some(after) = answer.head.headers.remove(RETRY_AFTER) {
+                response.headers_mut().insert(RETRY_AFTER, after);
+            }
+            return response;
+        }
+        if failed {
+            self.log.keep_request();
+        }
+        self.upload.release();
+        let headers = &mut answer.head.headers;
+        if let Pipe::Convert(_) = &answer.pipe {
+            headers.remove(CONTENT_LENGTH);
+            let kind = if answer.sse { "text/event-stream" } else { "application/json" };
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind));
+        } else if answer.sse || answer.source.is_none() {
+            // 收完的由正文自己报长度。流可能要在末尾补一个错误事件，不能写死长度。
+            headers.remove(CONTENT_LENGTH);
+        }
+        self.clock.pause();
+        let record = self.log.record();
+        record.res_headers.clone_from(headers);
+        record.status = answer.head.status.as_u16();
+        record.req.stream |= answer.sse;
+        record.gw_us = u32::try_from(self.clock.spent.as_micros()).unwrap_or(u32::MAX);
+        if failed || outcome == outcome::EMPTY || answer.source.is_none() {
+            record.outcome = outcome;
+        }
+        if failed {
+            record.error_body = answer.error.clone();
+        }
+        let (status, headers) = (answer.head.status, std::mem::take(&mut answer.head.headers));
+        let mut response = Response::new(Body::Proxied(Box::new(Relay::new(self.log, answer))));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
+    }
+}
+
+/// 跳转去的协议、主机和端口。跳到同一主机的别的路径时是 `None`。
+fn origin(headers: &HeaderMap) -> Option<String> {
+    let to = headers.get(LOCATION)?.to_str().ok()?;
+    let to = if to.starts_with("//") { format!("https:{to}") } else { to.to_owned() };
+    let uri: Uri = to.parse().ok()?;
+    let port = uri.port().map_or_else(String::new, |port| format!(":{port}"));
+    Some(format!("{}://{}{port}", uri.scheme_str()?, uri.host()?))
+}
+
+/// 读错误正文的开头。读不完的留给客户端接着收。
+async fn read_error(answer: &mut Answer) {
+    let until = Instant::now() + ERROR_BODY_WAIT;
+    let mut text = Vec::new();
+    while text.len() < MAX_ERROR_BODY
+        && let Some(source) = &mut answer.source
+    {
+        match timeout_at(until, source.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(chunk) = frame.into_data() {
+                    text.extend_from_slice(&chunk[..chunk.len().min(MAX_ERROR_BODY - text.len())]);
+                    answer.ready.push_back(chunk);
+                }
+            }
+            // 正文断在半路：状态码已经有了，照样判定，把收到的部分交出去。
+            Ok(Some(Err(_)) | None) => answer.source = None,
+            Err(_) => break,
+        }
+    }
+    answer.error = text.into();
 }

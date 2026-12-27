@@ -89,6 +89,11 @@ fn classify(name: &str) -> Class {
     }
 }
 
+/// 名字看上去就装着凭据的头。
+pub fn is_secret(name: &str) -> bool {
+    classify(name) == Class::Secret
+}
+
 /// `[feature.ft-headers]` 里的设置。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HeaderRules {

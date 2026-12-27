@@ -1,17 +1,43 @@
-//! 客户端请求体的直通转发。收到一块就往上游送一块，已收到的块按引用计数保留，换渠道时重放。
-//! 时间 O(请求体)，不拷贝；保留的块最多 MAX_BODY 字节，最后一个候选不保留。
+//! 客户端请求体的直通转发。收到一块就扫一遍、往上游送一块，已收到的块按引用计数保留到提交，换候选时重放。
+//! 时间 O(请求体)，不拷贝；保留的块最多 MAX_BODY 字节。
 use std::collections::VecDeque;
 use std::io;
-use std::mem;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
 
 use bytes::Bytes;
+use hyper::StatusCode;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 
+use crate::scan::Scan;
+
 pub const MAX_BODY: u64 = 64 * 1024 * 1024;
+
+/// 客户端没有把一个能用的请求体发完：该回的状态码和原因。
+#[derive(Clone, Debug)]
+pub(crate) struct Unread {
+    pub(crate) status: StatusCode,
+    pub(crate) reason: String,
+    /// 客户端断开了，回什么都收不到。
+    pub(crate) gone: bool,
+}
+
+impl Unread {
+    fn too_large() -> Unread {
+        let reason = format!("请求体超过 {} MiB", MAX_BODY >> 20);
+        Unread { status: StatusCode::PAYLOAD_TOO_LARGE, reason, gone: false }
+    }
+
+    fn bad(reason: String) -> Unread {
+        Unread { status: StatusCode::BAD_REQUEST, reason, gone: false }
+    }
+
+    fn gone(reason: String) -> Unread {
+        Unread { status: StatusCode::BAD_REQUEST, reason, gone: true }
+    }
+}
 
 struct State {
     source: Option<Incoming>,
@@ -20,21 +46,34 @@ struct State {
     received: u64,
     /// 分块编码的请求体要收完才知道长度。
     total: Option<u64>,
+    scan: Scan,
     /// 只有编号等于它的那次尝试可以继续读 `source`。
     attempt: u32,
     waker: Option<Waker>,
-    failed: Option<String>,
+    failed: Option<Unread>,
 }
 
 impl State {
+    /// 让还在读的那次尝试停下。
+    fn supersede(&mut self) {
+        self.attempt += 1;
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         loop {
             let Some(source) = &mut self.source else { return Poll::Ready(None) };
-            let error = match ready!(Pin::new(source).poll_frame(cx)) {
+            let unread = match ready!(Pin::new(source).poll_frame(cx)) {
                 Some(Ok(frame)) => {
                     let Ok(chunk) = frame.into_data() else { continue };
                     self.received += chunk.len() as u64;
-                    if self.received <= MAX_BODY {
+                    if self.received > MAX_BODY {
+                        Unread::too_large()
+                    } else if let Err(reason) = self.scan.feed(&chunk) {
+                        Unread::bad(reason.into())
+                    } else {
                         if self.total == Some(self.received) {
                             self.source = None;
                         }
@@ -43,38 +82,40 @@ impl State {
                         }
                         return Poll::Ready(Some(Ok(chunk)));
                     }
-                    too_large()
                 }
-                Some(Err(e)) => io::Error::other(e),
+                Some(Err(e)) => Unread::gone(format!("读取请求体失败：{e}")),
                 None if self.total.is_none_or(|total| total == self.received) => {
                     self.total = Some(self.received);
                     self.source = None;
                     return Poll::Ready(None);
                 }
-                None => io::ErrorKind::UnexpectedEof.into(),
+                None => Unread::gone("请求体没有发完".into()),
             };
             self.source = None;
-            self.failed = Some(error.to_string());
+            let error = io::Error::other(unread.reason.clone());
+            self.failed = Some(unread);
             return Poll::Ready(Some(Err(error)));
         }
     }
-
-    async fn discard(mut self) {
-        while let Some(Ok(_)) = std::future::poll_fn(|cx| self.poll_next(cx)).await {}
-    }
 }
 
-fn too_large() -> io::Error {
-    io::Error::new(io::ErrorKind::FileTooLarge, format!("超过 {} MiB", MAX_BODY >> 20))
+/// 读掉并丢弃剩下的请求体，仍受 MAX_BODY 限制。
+async fn discard(mut source: Incoming, mut received: u64) {
+    while received <= MAX_BODY {
+        match std::future::poll_fn(|cx| Pin::new(&mut source).poll_frame(cx)).await {
+            Some(Ok(frame)) => received += frame.data_ref().map_or(0, |d| d.len() as u64),
+            _ => return,
+        }
+    }
 }
 
 pub(crate) struct Upload(Mutex<State>);
 
 impl Upload {
-    pub(crate) fn new(source: Incoming) -> io::Result<Arc<Upload>> {
+    pub(crate) fn new(source: Incoming, scan: Scan) -> Result<Arc<Upload>, Unread> {
         let total = source.size_hint().exact();
         if total.is_some_and(|n| n > MAX_BODY) {
-            return Err(too_large());
+            return Err(Unread::too_large());
         }
         Ok(Arc::new(Upload(Mutex::new(State {
             source: (total != Some(0)).then_some(source),
@@ -82,6 +123,7 @@ impl Upload {
             keep: true,
             received: 0,
             total,
+            scan,
             attempt: 0,
             waker: None,
             failed: None,
@@ -92,9 +134,17 @@ impl Upload {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 选定渠道之前由转发循环自己读。
-    pub(crate) async fn next(&self) -> Option<io::Result<Bytes>> {
-        std::future::poll_fn(|cx| self.lock().poll_next(cx)).await
+    pub(crate) fn scan<T>(&self, read: impl FnOnce(&Scan) -> T) -> T {
+        read(&self.lock().scan)
+    }
+
+    /// 再收一块。返回 false 表示已经收完。选定候选之前由转发循环自己读。
+    pub(crate) async fn more(&self) -> Result<bool, Unread> {
+        match std::future::poll_fn(|cx| self.lock().poll_next(cx)).await {
+            None => self.failed().map_or(Ok(false), Err),
+            Some(Ok(_)) => Ok(true),
+            Some(Err(e)) => Err(self.failed().unwrap_or_else(|| Unread::gone(e.to_string()))),
+        }
     }
 
     /// 请求体的长度。分块编码且没收完时是已收到的字节数。
@@ -107,29 +157,47 @@ impl Upload {
         self.lock().total.is_some()
     }
 
-    /// 客户端没有把请求体发完的原因。
-    pub(crate) fn failed(&self) -> Option<String> {
+    pub(crate) fn complete(&self) -> bool {
+        let state = self.lock();
+        state.source.is_none() && state.failed.is_none()
+    }
+
+    pub(crate) fn failed(&self) -> Option<Unread> {
         self.lock().failed.clone()
     }
 
-    /// 开始一次新的尝试，上一次随即失效。`rename` 是要替换的字节范围和新内容。
-    pub(crate) fn attempt(self: &Arc<Self>, rename: Option<(&Range<usize>, Bytes)>, last: bool) -> SendBody {
+    /// 收完整个请求体并拼成一段。提交之后不能再用。
+    pub(crate) async fn whole(&self) -> Result<Bytes, Unread> {
+        // 上一次尝试可能还在读，让它停下。
+        self.lock().supersede();
+        while self.more().await? {}
         let mut state = self.lock();
-        state.attempt += 1;
-        state.keep = !last;
-        if let Some(waker) = state.waker.take() {
-            waker.wake();
+        if state.chunks.len() > 1 {
+            state.chunks = vec![state.chunks.concat().into()];
         }
-        let chunks = if last { mem::take(&mut state.chunks) } else { state.chunks.clone() };
-        let mut remaining = state.total.unwrap_or(state.received);
-        let queue = match rename {
-            Some((range, name)) => {
-                remaining = remaining - range.len() as u64 + name.len() as u64;
-                splice(chunks, range, &name)
-            }
-            None => chunks.into(),
-        };
-        SendBody { queue, remaining, rest: Some((self.clone(), state.attempt)) }
+        Ok(state.chunks.first().cloned().unwrap_or_default())
+    }
+
+    /// 开始一次新的尝试，上一次随即失效。`rename` 是要替换的字节范围和新内容。
+    pub(crate) fn attempt(self: &Arc<Self>, rename: Option<(&Range<usize>, Bytes)>) -> SendBody {
+        let mut state = self.lock();
+        state.supersede();
+        let sent = state.total.unwrap_or(state.received);
+        let mut body = SendBody::new(state.chunks.clone(), sent, rename);
+        body.rest = Some((self.clone(), state.attempt));
+        body
+    }
+
+    /// 目前留着的请求体。
+    pub(crate) fn kept(&self) -> Vec<Bytes> {
+        self.lock().chunks.clone()
+    }
+
+    /// 已经提交，不会再重放。
+    pub(crate) fn release(&self) {
+        let mut state = self.lock();
+        state.keep = false;
+        state.chunks = Vec::new();
     }
 }
 
@@ -137,22 +205,11 @@ impl Drop for Upload {
     /// 提前回了响应时把剩下的请求体读掉。直接关连接会让还在发送的客户端收到复位，看不到响应。
     fn drop(&mut self) {
         let state = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if state.source.is_none() {
-            return;
-        }
         // 运行时关闭时没有句柄，连接本来就要断。
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let rest = State {
-                source: state.source.take(),
-                chunks: Vec::new(),
-                keep: false,
-                received: state.received,
-                total: state.total,
-                attempt: 0,
-                waker: None,
-                failed: None,
-            };
-            runtime.spawn(rest.discard());
+        if let Some(source) = state.source.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(discard(source, state.received));
         }
     }
 }
@@ -185,6 +242,19 @@ pub struct SendBody {
     rest: Option<(Arc<Upload>, u32)>,
 }
 
+impl SendBody {
+    pub(crate) fn new(chunks: Vec<Bytes>, length: u64, rename: Option<(&Range<usize>, Bytes)>) -> SendBody {
+        match rename {
+            Some((range, name)) => SendBody {
+                remaining: length - range.len() as u64 + name.len() as u64,
+                queue: splice(chunks, range, &name),
+                rest: None,
+            },
+            None => SendBody { queue: chunks.into(), remaining: length, rest: None },
+        }
+    }
+}
+
 impl From<Bytes> for SendBody {
     fn from(body: Bytes) -> SendBody {
         SendBody { remaining: body.len() as u64, queue: VecDeque::from([body]), rest: None }
@@ -202,7 +272,7 @@ impl HttpBody for SendBody {
             (None, Some((upload, attempt))) if this.remaining > 0 => {
                 let mut state = upload.lock();
                 if state.attempt != *attempt {
-                    return Poll::Ready(Some(Err(io::Error::other("已换到下一个渠道"))));
+                    return Poll::Ready(Some(Err(io::Error::other("已换到下一次尝试"))));
                 }
                 match state.poll_next(cx) {
                     Poll::Ready(Some(Ok(chunk))) => chunk,
