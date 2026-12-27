@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::{Account, AuthError, Core, HeaderSet, lock, read, write};
 use crate::now_ms;
 use crate::oauth::{self, RefreshError};
-use crate::types::{AccountKind, OAuthTokens, Secret};
+use crate::types::{AccountKind, Cause, OAuthTokens, Secret};
 
 /// 请求最多等这么久，等不到就换账号。刷新本身不会因此中断。
 const WAIT: Duration = Duration::from_secs(10);
@@ -77,15 +77,15 @@ impl Account {
         let mut state = self.state();
         let lost = state.token.lost;
         let (why, after_ms) = match error {
-            RefreshError::Login(why) => {
+            RefreshError::Login(cause, why) => {
                 drop(state);
                 let why = if lost { format!("刷新结果丢失，需要重新登录（{why}）") } else { why };
-                self.stop(AuthError::NeedsLogin(why.clone()));
+                self.stop(AuthError::NeedsLogin(why.clone()), cause, now_ms());
                 return AuthError::NeedsLogin(why);
             }
             RefreshError::Restricted(why) => {
                 drop(state);
-                self.stop(AuthError::Restricted(why.clone()));
+                self.stop(AuthError::Restricted(why.clone()), Cause::Banned, now_ms());
                 return AuthError::Restricted(why);
             }
             RefreshError::Lost(why) => {

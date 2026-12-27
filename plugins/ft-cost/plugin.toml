@@ -71,7 +71,7 @@ add = ["n", "cost_nano", "n_unpriced", "n_unknown", "n_incomplete", "n_estimated
 
 [[view]]
 slot = "overview"
-label = { zh = "最近一天的花费（按公开价估算）", en = "Cost on the latest day (estimated from public prices)" }
+label = { zh = "最近一天的花费（按官方美元价）", en = "Cost on the latest day (at official USD prices)" }
 sql = """
 SELECT date(day * 86400, 'unixepoch') AS date, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
   sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown
@@ -86,7 +86,7 @@ columns = [
 
 [[view]]
 slot = "request"
-label = { zh = "花费（按公开价估算）", en = "Cost (estimated from public prices)" }
+label = { zh = "花费（按官方美元价）", en = "Cost (at official USD prices)" }
 sql = """
 SELECT c.seq, c.cost_nano / 1e9 AS usd,
   CASE c.state WHEN 0 THEN 'ok' WHEN 1 THEN 'partial' WHEN 2 THEN 'unpriced' WHEN 3 THEN 'unknown' WHEN 4 THEN 'cache' ELSE 'capped' END AS state,
@@ -109,7 +109,7 @@ columns = [
 
 [[view]]
 slot = "channel"
-label = { zh = "花费（按公开价估算）", en = "Cost (estimated from public prices)" }
+label = { zh = "花费（按官方美元价）", en = "Cost (at official USD prices)" }
 sql = """
 SELECT model, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
   sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
@@ -127,7 +127,7 @@ columns = [
 
 [[view]]
 slot = "account"
-label = { zh = "花费（按公开价估算，订阅账号是折算价）", en = "Cost (estimated from public prices; for subscriptions, what the API would have cost)" }
+label = { zh = "花费（按官方美元价，订阅账号是折算价）", en = "Cost (at official USD prices; for subscriptions, what the API would have cost)" }
 sql = """
 SELECT model, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
   sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
@@ -165,7 +165,7 @@ columns = [
 
 [[view]]
 slot = "page"
-label = { zh = "每天（按公开价估算）", en = "By day (estimated from public prices)" }
+label = { zh = "每天（按官方美元价）", en = "By day (at official USD prices)" }
 sql = """
 SELECT date(day * 86400, 'unixepoch') AS date, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
   sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,

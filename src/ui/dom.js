@@ -90,10 +90,23 @@ let drawing = false;
 function draw() {
   if (drawing) return;
   drawing = true;
-  requestAnimationFrame(() => {
+  let timer = 0, tick = 0;
+  // 页面在后台时浏览器可能迟迟不给动画帧，读到的数据会一直画不上去，所以另有定时器兜底。
+  const now = () => {
+    if (!drawing) return;
+    clearTimeout(timer);
+    cancelAnimationFrame(tick);
     drawing = false;
-    paint();
-  });
+    try {
+      paint();
+    } catch (error) {
+      // 画整页时出错要写在页面上，不然页面停在旧内容，看起来像一直在读取。
+      fault('paint', error);
+      document.getElementById('notices').replaceChildren(h('div.note.error', { role: 'alert' }, t('界面出错了：{0}', faults.get('paint'))));
+    }
+  };
+  tick = requestAnimationFrame(now);
+  timer = setTimeout(now, 200);
 }
 
 const faults = new Map();

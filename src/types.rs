@@ -250,6 +250,40 @@ pub struct OAuthTokens {
     pub origin: String,
 }
 
+/// 账号为什么停用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// 刷新令牌被另一个程序用过。
+    Reused,
+    Revoked,
+    Expired,
+    /// 连续 401。
+    Refused,
+    /// 账号被限制或封停。
+    Banned,
+}
+
+impl Cause {
+    pub(crate) fn en(self) -> &'static str {
+        match self {
+            Cause::Reused => "Another program (for example codex CLI) already used this refresh token. Sign in again.",
+            Cause::Revoked => "The sign-in was revoked. Sign in again.",
+            Cause::Expired => "The sign-in expired. Sign in again.",
+            Cause::Refused => "The upstream kept rejecting this account (401). Sign in again.",
+            Cause::Banned => "The account is restricted or deactivated.",
+        }
+    }
+}
+
+/// 停用记录里界面要用的部分。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    pub cause: Cause,
+    pub at_ms: i64,
+    pub reason_en: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AccountStatus {
@@ -266,10 +300,14 @@ pub enum AccountStatus {
     /// 刷新令牌失效，要重新登录。
     NeedsLogin {
         reason: String,
+        #[serde(flatten)]
+        stop: Option<Stop>,
     },
     /// 上游明确说账号被限制或停用。
     Restricted {
         reason: String,
+        #[serde(flatten)]
+        stop: Option<Stop>,
     },
 }
 

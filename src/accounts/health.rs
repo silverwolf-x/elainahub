@@ -4,11 +4,11 @@ use serde_json::json;
 use super::cooling::Key;
 use super::{Account, AuthError, Core, Gate, Pool, read};
 use crate::now_ms;
-use crate::types::{HealthRow, Secret};
+use crate::types::{Cause, HealthRow, Secret};
 
 const ACCOUNT: &str = "account";
 const ADDRESS: &str = "address";
-/// 停用的账号。键是 `[编号, 刷新令牌指纹, 是否受限, 原因]`。
+/// 停用的账号。键是 `[编号, 刷新令牌指纹, 分类, 停用时间, 原因]`。
 const STOPPED: &str = "stopped";
 /// 上游最长的额度窗口是 7 天。存下的冷却比这还久，是当时电脑的时钟不对。
 const LONGEST_MS: i64 = 8 * 86_400_000;
@@ -43,9 +43,10 @@ impl Core {
         let row = |key: String, disabled| HealthRow { scope: STOPPED.into(), key, until_ms: 0, disabled, rule: 0 };
         let mark = self.refresh_mark(a);
         let mut state = a.state();
-        let now = match &state.stopped {
-            Some(AuthError::NeedsLogin(why)) => Some(json!([a.id, mark, false, why]).to_string()),
-            Some(AuthError::Restricted(why)) => Some(json!([a.id, mark, true, why]).to_string()),
+        let now = match (&state.stopped, state.stopped_as) {
+            (Some(AuthError::NeedsLogin(why) | AuthError::Restricted(why)), Some((cause, at_ms))) => {
+                Some(json!([a.id, mark, cause, at_ms, why]).to_string())
+            }
             _ => None,
         };
         if state.stopped_row == now {
@@ -78,13 +79,19 @@ impl Pool {
         for HealthRow { scope, key, until_ms, disabled, rule } in saved {
             if scope == STOPPED {
                 let found =
-                    serde_json::from_str::<(u32, u64, bool, String)>(&key).ok().and_then(|(id, mark, held, why)| {
-                        let a = self.get(id).filter(|a| self.0.refresh_mark(a) == mark)?;
-                        Some((a, held, why))
-                    });
+                    serde_json::from_str::<(u32, u64, Cause, i64, String)>(&key).ok().and_then(
+                        |(id, mark, cause, at_ms, why)| {
+                            let a = self.get(id).filter(|a| self.0.refresh_mark(a) == mark)?;
+                            Some((a, cause, at_ms, why))
+                        },
+                    );
                 match found {
-                    Some((a, held, why)) => {
-                        a.stop(if held { AuthError::Restricted(why) } else { AuthError::NeedsLogin(why) });
+                    Some((a, cause, at_ms, why)) => {
+                        let why = match cause {
+                            Cause::Banned => AuthError::Restricted(why),
+                            _ => AuthError::NeedsLogin(why),
+                        };
+                        a.stop(why, cause, at_ms);
                         a.state().stopped_row = Some(key);
                     }
                     // 账号删了或换了令牌，这条记录作废。

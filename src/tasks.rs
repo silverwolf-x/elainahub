@@ -71,8 +71,8 @@ fn troubles(app: &App) -> Banners {
         };
         add(format!("plugin.{id}"), zh, en);
     }
-    for (id, label, why) in app.pool.dead() {
-        let en = format!("Account {label} is no longer usable: {why}");
+    for (id, label, why, why_en) in app.pool.dead() {
+        let en = format!("Account {label} is no longer usable. {why_en}");
         add(format!("account.dead.{id}"), format!("账号「{label}」停用了。{why}"), en);
     }
     all

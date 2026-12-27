@@ -14,8 +14,8 @@ use crate::discover::{self, AuthHeader};
 use crate::ledger::Payer;
 use crate::secrets::Secrets;
 use crate::types::{
-    AccountConfig, AccountKind, AccountStatus, AccountView, Decision, HealthRow, LimitView, Origin, Protocol,
-    QuotaWindow, Scope, Secret,
+    AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
+    QuotaWindow, Scope, Secret, Stop,
 };
 use crate::upstream::Upstreams;
 use crate::{App, now_ms, oauth, rules};
@@ -245,6 +245,8 @@ struct State {
     requests: u64,
     errors: u64,
     stopped: Option<AuthError>,
+    /// 停用的分类和时间，只在 `stopped` 有值时有意义。
+    stopped_as: Option<(Cause, i64)>,
     /// 已经存盘的停用记录的键，撤销时按它删。
     stopped_row: Option<String>,
     /// 连续几次 401，和最后一次的时间。
@@ -388,8 +390,11 @@ impl Account {
         self.headers().err().or_else(|| self.state().stopped.clone())
     }
 
-    fn stop(&self, why: AuthError) {
-        self.state().stopped = Some(why);
+    fn stop(&self, why: AuthError, cause: Cause, at_ms: i64) {
+        let mut state = self.state();
+        state.stopped = Some(why);
+        state.stopped_as = Some((cause, at_ms));
+        drop(state);
         self.stopped.store(true, Relaxed);
     }
 
@@ -504,11 +509,13 @@ impl Account {
         let live = read(&self.live);
         let mut s = self.state();
         s.roll(now_ms);
+        let stop = s.stopped_as.filter(|_| s.stopped.is_some());
+        let stop = stop.map(|(cause, at_ms)| Stop { cause, at_ms, reason_en: cause.en().into() });
         let status = match trouble {
             _ if !config.enabled => AccountStatus::Disabled,
-            Some(AuthError::Restricted(reason)) => AccountStatus::Restricted { reason },
-            Some(AuthError::NeedsLogin(reason) | AuthError::Failed(reason)) => AccountStatus::NeedsLogin { reason },
-            Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.to_string() },
+            Some(AuthError::Restricted(reason)) => AccountStatus::Restricted { reason, stop },
+            Some(AuthError::NeedsLogin(reason) | AuthError::Failed(reason)) => AccountStatus::NeedsLogin { reason, stop },
+            Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.to_string(), stop: None },
             None if s.token.busy => AccountStatus::Refreshing,
             None => match whole {
                 Some(b) => AccountStatus::Cooling {
@@ -882,7 +889,7 @@ impl Pool {
         drop(s);
         if stop {
             let why = format!("连续 {MAX_REFUSED} 次被上游拒绝（401），已停用");
-            a.stop(AuthError::NeedsLogin(why));
+            a.stop(AuthError::NeedsLogin(why), Cause::Refused, now_ms());
             self.0.save_stopped(a);
         }
         let (cooling, key, owner) = match d.scope {
@@ -926,14 +933,17 @@ impl Pool {
     }
 
     /// 停用了、要告诉用户的账号：编号、名称和原因。
-    pub(crate) fn dead(&self) -> Vec<(u32, String, String)> {
+    pub(crate) fn dead(&self) -> Vec<(u32, String, String, &'static str)> {
         let accounts = read(&self.0.accounts);
         let dead = accounts.values().filter(|a| a.config().enabled);
         dead.filter_map(|a| {
-            let why = a.state().stopped.clone()?;
+            let state = a.state();
+            let why = state.stopped.clone()?;
+            let en = state.stopped_as.map_or("", |(cause, _)| cause.en());
+            drop(state);
             let config = a.config();
             let label = if config.label.is_empty() { format!("账号 {}", a.id) } else { config.label.clone() };
-            Some((a.id, label, why.to_string()))
+            Some((a.id, label, why.to_string(), en))
         })
         .collect()
     }

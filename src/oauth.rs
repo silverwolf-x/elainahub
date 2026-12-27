@@ -20,7 +20,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::accounts::quota;
 use crate::config::random_hex;
 use crate::now_ms;
-use crate::types::{AccountKind, LoginStatus, OAuthTokens, Protocol, QuotaWindow, Secret};
+use crate::types::{AccountKind, Cause, LoginStatus, OAuthTokens, Protocol, QuotaWindow, Secret};
 use crate::upstream::{HttpClient, Upstreams, explain};
 
 /// 把官方地址全部指到本机的假服务器，只给测试用。只认 `http://127.0.0.1:端口`，
@@ -317,7 +317,7 @@ fn describe(status: u16, code: &str) -> String {
 
 pub(crate) enum RefreshError {
     /// 刷新令牌作废了。
-    Login(String),
+    Login(Cause, String),
     /// 账号被限制或停用。
     Restricted(String),
     /// 旧令牌还有效，过一会儿再试。第二项是上游要求等多久，毫秒。
@@ -353,6 +353,7 @@ pub(crate) async fn refresh(
     };
     if old.refresh.is_empty() {
         return Err(RefreshError::Login(
+            Cause::Expired,
             "长期令牌失效了，没法刷新。请重新运行 claude setup-token，再粘贴新令牌".into(),
         ));
     }
@@ -377,12 +378,12 @@ pub(crate) async fn refresh(
         return Err(RefreshError::Restricted(why));
     }
     if (400..500).contains(&reply.status) && DEAD.contains(&code.as_str()) {
-        let why = if code == "refresh_token_reused" {
-            format!("另一个程序用过这个刷新令牌（比如 codex CLI）。{why}")
-        } else {
-            why
+        let (cause, why) = match code.as_str() {
+            "refresh_token_reused" => (Cause::Reused, format!("另一个程序用过这个刷新令牌（比如 codex CLI）。{why}")),
+            "refresh_token_expired" | "token_expired" => (Cause::Expired, why),
+            _ => (Cause::Revoked, why),
         };
-        return Err(RefreshError::Login(why));
+        return Err(RefreshError::Login(cause, why));
     }
     let after = reply.headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<u32>().ok());
     Err(RefreshError::Later(why, after.map(|seconds| i64::from(seconds) * 1000)))

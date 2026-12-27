@@ -37,8 +37,8 @@ function usage(by, from, render) {
 function attention() {
   const found = state.channels.filter(channel => channel.enabled).flatMap(channel => channel.accounts.map(account => ({ channel, account, now: condition(account) }))).filter(({ now }) => now[0] === 'bad');
   if (!found.length) return null;
-  return h('section.box.pad.tight', h('h2', t('需要处理的账号')), paged('attention', found, ({ channel, account, now }) => h('div.row', { key: account.id }, h('span.dot.bad'),
-    h('a.wrap', { href: to('channels', channel.id) }, channel.name + ' / ' + labelOf(account.label)), h('span', now[1]), now[2] && h('span.sub.cut.grow', { title: now[2] }, now[2])), 3));
+  return h('section.box.pad.tight', h('h2', t('需要处理的账号')), paged('attention', found, ({ channel, account, now }) => h('div.row.hit', { key: account.id }, h('span.dot.bad'),
+    h('a.plain.wrap', { href: to('channels', channel.id) }, channel.name + ' / ' + labelOf(account.label)), h('span', now[1]), now[2] && h('span.sub.cut.grow', { title: now[2] }, now[2])), 3));
 }
 
 function summary(rows, from) {
@@ -88,10 +88,10 @@ function breakdown(items) {
   const nameOf = row => {
     if (by === 'upstream') {
       const name = row.name || channelOf(row.key)?.name || t('渠道 {0}', row.key);
-      return h('a', { href: to('channels', row.key), title: name }, name);
+      return h('a.plain', { href: to('channels', row.key), title: name }, name);
     }
     if (!row.key) return h('span.dim', t('网关自己'));
-    return h('a', { href: to('requests'), title: row.key, onclick: open({ [by]: row.key }) }, row.key);
+    return h('a.plain', { href: to('requests'), title: row.key, onclick: open({ [by]: row.key }) }, row.key);
   };
   const columns = [
     [t('花费'), row => dollars(typeof row.cost_usd === 'number' ? row.cost_usd : null)],
@@ -103,7 +103,7 @@ function breakdown(items) {
   return h('div.tight', { key: by },
     h('div.box.scroll', h('table.shares',
       h('thead', h('tr', h('th', { scope: 'col' }, { model: t('模型'), upstream: t('渠道'), client: t('客户端') }[by]), columns.map(([label]) => h('th.r', { scope: 'col' }, label)))),
-      h('tbody', head(key, sorted, 10).map(row => h('tr', { key: row.key },
+      h('tbody', head(key, sorted, 10).map(row => h('tr.hit', { key: row.key },
         h('td', h('div.wrap', nameOf(row)), whole > 0 && meter((row.cost_usd || 0) / whole)),
         columns.map(([, value]) => h('td.r', value(row)))))))),
     more(key, sorted, 10));
