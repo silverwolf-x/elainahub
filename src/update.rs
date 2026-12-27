@@ -5,7 +5,7 @@ use std::time::Duration;
 use aws_lc_rs::digest;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
-use hyper::header::{ACCEPT, HeaderValue, LOCATION, USER_AGENT};
+use hyper::header::{ACCEPT, ETAG, HeaderValue, IF_NONE_MATCH, LOCATION, USER_AGENT};
 use hyper::{Request, Uri};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,6 +56,8 @@ pub(crate) struct Updates {
     last: Mutex<Last>,
     /// 同一时间只下载一份安装包。
     installing: tokio::sync::Mutex<()>,
+    /// 上次的发布列表和它的 ETag。没变时 GitHub 回 304，不算查询次数。
+    list: Mutex<Option<(HeaderValue, Bytes)>>,
 }
 
 /// 预发布版本里的一段。数字段排在文字段前面，数字按大小比。
@@ -100,18 +102,39 @@ async fn download(app: &App, url: &str, limit: usize) -> Result<Bytes, String> {
         let headers = request.headers_mut();
         headers.insert(USER_AGENT, HeaderValue::from_static(concat!("elainahub/", env!("CARGO_PKG_VERSION"))));
         headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
+        let cached = (url == RELEASES).then(|| app.updates.list.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        let cached = cached.flatten();
+        if let Some((tag, _)) = &cached {
+            headers.insert(IF_NONE_MATCH, tag.clone());
+        }
         let response = client.request(request).await.map_err(|e| format!("连不上 GitHub：{}", chain(&e)))?;
         let status = response.status();
+        if status.as_u16() == 304
+            && let Some((_, body)) = cached
+        {
+            return Ok(body);
+        }
         if status.is_redirection() {
             let next = response.headers().get(LOCATION).and_then(|v| v.to_str().ok());
             url = next.ok_or("GitHub 的跳转没有给地址")?.to_owned();
             continue;
         }
         if !status.is_success() {
+            let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
+            if matches!(status.as_u16(), 403 | 429) && header("x-ratelimit-remaining") == Some("0") {
+                let reset = header("x-ratelimit-reset").and_then(|v| v.parse::<i64>().ok());
+                let wait = reset.map_or(60, |at| ((at - now_ms() as i64 / 1000).max(0) + 59) / 60);
+                return Err(format!("这个网络地址查 GitHub 太频繁，被限流了，约 {wait} 分钟后再试"));
+            }
             return Err(format!("GitHub 回了 {}", status.as_u16()));
         }
+        let tag = (url == RELEASES).then(|| response.headers().get(ETAG).cloned()).flatten();
         let body = Limited::new(response.into_body(), limit).collect().await;
-        return body.map(|b| b.to_bytes()).map_err(|e| format!("下载中断：{e}"));
+        let body = body.map_err(|e| format!("下载中断：{e}"))?.to_bytes();
+        if let Some(tag) = tag {
+            *app.updates.list.lock().unwrap_or_else(PoisonError::into_inner) = Some((tag, body.clone()));
+        }
+        return Ok(body);
     }
     Err("跳转次数太多".into())
 }

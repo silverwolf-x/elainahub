@@ -154,13 +154,24 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
                 continue;
             }
             let code = format!("discover.{}", channel.id);
-            let done = match admin::discover_channel(&app, channel, (account, &key)).await {
-                Ok(found) => app.update(None, |draft| {
+            let save = |found: config::Found| {
+                app.update(None, |draft| {
                     if let Some(at) = draft.now.channel(channel.id).filter(|c| c.base_url == channel.base_url) {
                         draft.cache.insert(channel.id, config::Found { hidden: at.hidden.clone(), ..found });
                     }
                     Ok(())
-                }),
+                })
+            };
+            // 第一段结果先落盘，渠道立刻能接请求。存不下时记到横幅，不吞掉。
+            let early = |discovery| {
+                let found = config::Found { from: channel.base_url.clone(), discovery: Some(discovery), hidden: Vec::new() };
+                match save(found) {
+                    Ok(()) => app.warm(),
+                    Err(why) => app.notices.raise("warn", &code, why.to_string(), why.to_string()),
+                }
+            };
+            let done = match admin::discover_channel(&app, channel, (account, &key), Some(&early)).await {
+                Ok(found) => save(found),
                 Err(why) => Err(EditError::Invalid(why)),
             };
             match done {

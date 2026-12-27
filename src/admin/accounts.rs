@@ -140,7 +140,7 @@ pub(super) fn paste(
 
 /// 新账号。写进配置的明文在保存时会换成引用。
 fn put_key(draft: &mut Draft, channel: u32, id: u32, label: &str, key: &str) -> Result<(), EditError> {
-    let label = if label.is_empty() { format!("账号 {id}") } else { label.to_owned() };
+    let label = label.to_owned();
     let account = json!({ "label": label, "kind": "api_key", "secret": key });
     draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)
 }
@@ -166,7 +166,7 @@ fn put_setup_token(
         return Ok(Err(format!("这个令牌已经有了，是账号 {id}")));
     }
     let id = draft.new_id();
-    let label = if label.is_empty() { format!("账号 {id}") } else { label.to_owned() };
+    let label = label.to_owned();
     let name = format!("account.{id}");
     let account = json!({ "label": label, "kind": "claude", "secret": format!("secret:{name}") });
     draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)?;
@@ -265,7 +265,7 @@ fn place(
         return Ok(());
     }
     let id = draft.new_id();
-    let label = if tokens.email.is_empty() { format!("账号 {id}") } else { tokens.email.clone() };
+    let label = tokens.email.clone();
     let name = format!("account.{id}");
     let account = json!({ "label": label, "kind": kind, "secret": format!("secret:{name}") });
     draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)?;

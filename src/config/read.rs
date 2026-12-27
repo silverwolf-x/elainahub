@@ -275,7 +275,7 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
     let label = node.text("label")?;
     Ok(AccountConfig {
         id,
-        label: if label.is_empty() { format!("账号 {id}") } else { label },
+        label,
         kind: node.choice("kind", "api_key、codex、claude、client_login")?.unwrap_or(AccountKind::ApiKey),
         secret: node.text("secret")?,
         enabled: node.flag("enabled")?.unwrap_or(true),
@@ -286,6 +286,16 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         proxy: proxy(node, secret)?,
         headers,
     })
+}
+
+/// 没起名的账号按它在渠道里的顺序编号，账号和渠道共用的内部编号不给人看。
+fn numbered(mut accounts: Vec<AccountConfig>) -> Vec<AccountConfig> {
+    for (n, account) in accounts.iter_mut().enumerate() {
+        if account.label.is_empty() {
+            account.label = format!("账号 {}", n + 1);
+        }
+    }
+    accounts
 }
 
 fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channel, Problem> {
@@ -367,7 +377,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
         aliases: node.map("aliases")?,
-        accounts: node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?,
+        accounts: numbered(node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?),
         base_url,
         discovery,
         hidden: found.hidden,

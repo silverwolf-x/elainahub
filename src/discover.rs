@@ -707,6 +707,7 @@ pub(crate) async fn discover(
     client: &HttpClient,
     base_url: &str,
     key: &str,
+    early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
 ) -> Result<Discovery, String> {
     let (base, host) = normalize(base_url)?;
     let key = key.trim();
@@ -722,12 +723,11 @@ pub(crate) async fn discover(
     let price = |model: &str| payer.price(model);
     let [chat, responses, messages, gemini] = Protocol::ALL.map(|p| pick_model(p, models, &price));
     let versioned = list.versioned;
-    let (p_chat, p_responses, p_messages, p_gemini, quota) = tokio::join!(
+    let (p_chat, p_responses, p_messages, p_gemini) = tokio::join!(
         probe(client, Protocol::Chat, &base, versioned, chat, key),
         probe(client, Protocol::Responses, &base, versioned, responses, key),
         probe(client, Protocol::Messages, &base, versioned, messages, key),
         probe(client, Protocol::Gemini, &base, versioned, gemini, key),
-        balance_quota(client, &base, key),
     );
     let probes = [&p_chat, &p_responses, &p_messages, &p_gemini];
     if !list.responded && !probes.iter().any(|p| p.responded) {
@@ -748,6 +748,21 @@ pub(crate) async fn discover(
     if key_refused && !resolved.iter().any(|r| r.endpoint.status == Availability::Yes) {
         return Err("密钥无效：上游返回 401".to_owned());
     }
+
+    // 端点和模型已经够接请求了，先交出去；余额、延迟和隐藏提示词随后补上。
+    if let Some(early) = early {
+        early(Discovery {
+            base_url: base.clone(),
+            vendor: vendor(&host, models).to_owned(),
+            endpoints: resolved.iter().map(|r| r.endpoint.clone()).collect(),
+            models: models.clone(),
+            quota: Vec::new(),
+            hidden_tokens: None,
+            latency_ms: None,
+            checked_at_ms: now_ms(),
+        });
+    }
+    let quota = balance_quota(client, &base, key).await;
 
     let mut hidden_tokens = None;
     let mut latency_ms = None;
