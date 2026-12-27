@@ -1,0 +1,412 @@
+//! 在 TOML 原文上改字段。没碰到的字节，包括注释、空行和换行符，原样保留。
+use std::sync::Arc;
+
+use serde_json::Value as Json;
+use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
+
+use super::read::{Problem, is_reference, read, to_json};
+use super::{Cache, Config};
+use crate::secrets::Secrets;
+use crate::types::Secret;
+
+/// 改不成的原因。
+#[derive(Debug)]
+pub(crate) enum EditError {
+    /// 别处先改了。
+    Conflict,
+    /// 磁盘上的文件有错，还没修好。
+    Broken(String),
+    Invalid(String),
+    /// 要改的东西不存在。
+    Missing(String),
+    Disk(String),
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EditError::Conflict => f.write_str("配置已被修改，刷新后再试"),
+            EditError::Broken(why) => write!(f, "config.toml 现在有错，先修好或回滚一份备份：{why}"),
+            EditError::Invalid(why) | EditError::Missing(why) | EditError::Disk(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<Problem> for EditError {
+    fn from(problem: Problem) -> EditError {
+        EditError::Invalid(problem.to_string())
+    }
+}
+
+/// 检查过、可以落盘的一份新配置。
+pub(crate) struct Prepared {
+    pub(crate) text: String,
+    pub(crate) cache: Cache,
+    pub(crate) config: Config,
+    /// 落盘前要先存好的密钥。
+    pub(crate) secrets: Vec<(String, Secret)>,
+}
+
+/// 把原文里的明文密钥换成引用，再解析检查。
+pub(super) fn prepare(
+    text: &str,
+    cache: Cache,
+    mut staged: Vec<(String, Secret)>,
+    secrets: &Secrets,
+) -> Result<Prepared, Problem> {
+    let text = scrub(text, &mut staged, secrets);
+    let config = {
+        let lookup = |reference: &str| {
+            let fresh = reference
+                .strip_prefix("secret:")
+                .and_then(|name| staged.iter().rev().find(|(n, _)| n == name).map(|(_, s)| s.clone()));
+            fresh.or_else(|| secrets.resolve(reference))
+        };
+        read(&text, &cache, &lookup)?
+    };
+    Ok(Prepared { text, cache, config, secrets: staged })
+}
+
+/// 改了一半的配置。
+pub(crate) struct Draft {
+    /// 改之前的样子。
+    pub(crate) now: Arc<Config>,
+    pub(crate) cache: Cache,
+    text: String,
+    doc: DocumentMut,
+    secrets: Vec<(String, Secret)>,
+    next_id: u32,
+}
+
+impl Draft {
+    pub(super) fn new(text: &str, cache: &Cache, now: Arc<Config>) -> Result<Draft, EditError> {
+        let doc = text.trim_start_matches('\u{feff}').parse::<DocumentMut>();
+        let doc = doc.map_err(|e| EditError::Invalid(format!("TOML 写法有误（{}）", e.message())))?;
+        Ok(Draft { next_id: now.next_id, now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
+    }
+
+    /// 渠道和账号共用一套编号，用过的不再用，否则旧日志会算到新账号头上。
+    pub(crate) fn new_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = id.saturating_add(1);
+        id
+    }
+
+    /// 和这次改动一起保存一个密钥。配置里用 `secret:名字` 引用它。
+    pub(crate) fn keep(&mut self, name: String, secret: Secret) {
+        self.secrets.push((name, secret));
+    }
+
+    /// 改一个字段。`null` 是删掉它，恢复默认值。
+    /// `upstream`、`client`、`account`、`model` 后面跟编号或名字；对整个条目写一个对象时，没有就新建。
+    pub(crate) fn set(&mut self, path: &[&str], value: &Json) -> Result<(), EditError> {
+        set(self.doc.as_table_mut(), Level::Root, path, value)
+    }
+
+    /// `upstream.1.name`；名字里有点号时写成 `/model/gpt-4.1/tier`，其中 `~1` 是斜杠，`~0` 是波浪号。
+    pub(crate) fn set_path(&mut self, path: &str, value: &Json) -> Result<(), EditError> {
+        let parts: Vec<String> = match path.strip_prefix('/') {
+            Some(rest) => rest.split('/').map(|p| p.replace("~1", "/").replace("~0", "~")).collect(),
+            None => path.split('.').map(str::to_owned).collect(),
+        };
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        if matches!(parts.as_slice(), ["schema" | "next_id", ..]) {
+            return Err(EditError::Invalid(format!("{path} 由程序维护，不能改")));
+        }
+        self.set(&parts, value)
+    }
+
+    pub(super) fn finish(mut self, secrets: &Secrets) -> Result<Prepared, EditError> {
+        if self.next_id != self.now.next_id {
+            self.set(&["next_id"], &self.next_id.into())?;
+        }
+        let text = weave(&self.text, &self.doc.to_string());
+        Ok(prepare(&text, self.cache, self.secrets, secrets)?)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Root,
+    Upstream,
+    Feature,
+    Other,
+}
+
+/// 由条目组成的键，和条目里当编号用的键。
+fn entry_key(level: Level, key: &str) -> Option<&'static str> {
+    match (level, key) {
+        (Level::Root, "upstream" | "client") | (Level::Upstream, "account") => Some("id"),
+        (Level::Root, "model") => Some("name"),
+        _ => None,
+    }
+}
+
+fn set(table: &mut dyn TableLike, level: Level, path: &[&str], value: &Json) -> Result<(), EditError> {
+    let Some((key, rest)) = path.split_first().filter(|(key, _)| !key.is_empty()) else {
+        return Err(EditError::Invalid("路径是空的".into()));
+    };
+    if let Some(id_key) = entry_key(level, key) {
+        let Some((id, rest)) = rest.split_first() else {
+            return Err(EditError::Invalid(format!("要写明改哪一个，例如 {key}.1")));
+        };
+        let below = if *key == "upstream" { Level::Upstream } else { Level::Other };
+        return set_entry(entries(table, key)?, (*key, id_key, *id), below, rest, value);
+    }
+    if rest.is_empty() {
+        return match value {
+            Json::Object(fields) if level == Level::Feature => {
+                fields.iter().try_for_each(|(field, value)| set(table, level, &[*key, field.as_str()], value))
+            }
+            _ => put(table, key, value),
+        };
+    }
+    let below = if level == Level::Root && *key == "feature" { Level::Feature } else { Level::Other };
+    if !table.contains_key(key) {
+        if value.is_null() {
+            return Ok(());
+        }
+        let mut child = Table::new();
+        child.set_implicit(below == Level::Feature);
+        let whole = matches!(level, Level::Root | Level::Feature);
+        table.insert(key, if whole { child.into() } else { Item::Value(InlineTable::new().into()) });
+    }
+    let child = table.get_mut(key).and_then(Item::as_table_like_mut);
+    let child = child.ok_or_else(|| EditError::Invalid(format!("{key} 不是一张表")))?;
+    set(child, below, rest, value)
+}
+
+fn set_entry(
+    all: &mut ArrayOfTables,
+    (key, id_key, id): (&str, &str, &str),
+    below: Level,
+    rest: &[&str],
+    value: &Json,
+) -> Result<(), EditError> {
+    let label = |table: &Table| match table.get(id_key).map(to_json) {
+        Some(Json::String(text)) => text,
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    let at = all.iter().position(|table| label(table) == id);
+    let missing = || EditError::Missing(format!("没有 {key} {id}"));
+    if rest.first().is_some_and(|field| *field == "id") {
+        return Err(EditError::Invalid("编号不能改".into()));
+    }
+    if !rest.is_empty() {
+        let entry = at.and_then(|at| all.get_mut(at)).ok_or_else(missing)?;
+        return set(entry, below, rest, value);
+    }
+    match value {
+        Json::Null => {
+            all.remove(at.ok_or_else(missing)?);
+            Ok(())
+        }
+        Json::Object(fields) => {
+            let at = match at {
+                Some(at) => at,
+                None => {
+                    let numbered = matches!(key, "upstream" | "account");
+                    let name = match id.parse::<i64>() {
+                        Ok(number) if numbered => Value::from(number),
+                        _ => Value::from(id),
+                    };
+                    let mut entry = Table::new();
+                    entry.insert(id_key, Item::Value(name));
+                    all.push(entry);
+                    all.len() - 1
+                }
+            };
+            let entry = all.get_mut(at).ok_or_else(missing)?;
+            for (field, value) in fields.iter().filter(|(field, _)| *field != id_key) {
+                set(entry, below, &[field.as_str()], value)?;
+            }
+            Ok(())
+        }
+        _ => Err(EditError::Invalid(format!("{key}.{id} 要写成一个对象，或用 null 删除"))),
+    }
+}
+
+/// 取出 `[[key]]`，没有就新建。写成一行的列表会改成分开的表。
+fn entries<'t>(table: &'t mut dyn TableLike, key: &str) -> Result<&'t mut ArrayOfTables, EditError> {
+    if table.get(key).is_none_or(|item| item.as_array().is_some_and(Array::is_empty)) {
+        table.insert(key, ArrayOfTables::new().into());
+    }
+    let wrong = || EditError::Invalid(format!("{key} 不是一组表"));
+    let item = table.get_mut(key).ok_or_else(wrong)?;
+    if !item.is_array_of_tables() {
+        match std::mem::take(item).into_array_of_tables() {
+            Ok(all) => *item = all.into(),
+            Err(old) => {
+                *item = old;
+                return Err(wrong());
+            }
+        }
+    }
+    item.as_array_of_tables_mut().ok_or_else(wrong)
+}
+
+/// 写一个值。旧值前后的空白和注释留着；值没变就一个字节都不动。
+fn put(table: &mut dyn TableLike, key: &str, value: &Json) -> Result<(), EditError> {
+    if value.is_null() {
+        table.remove(key);
+        return Ok(());
+    }
+    if table.get(key).is_some_and(|old| to_json(old) == *value) {
+        return Ok(());
+    }
+    if key == "tier"
+        && let Some(tiers) = value.as_array()
+    {
+        let mut all = ArrayOfTables::new();
+        for tier in tiers {
+            let mut entry = Table::new();
+            for (field, value) in tier.as_object().into_iter().flatten() {
+                put(&mut entry, field, value)?;
+            }
+            all.push(entry);
+        }
+        table.insert(key, all.into());
+        return Ok(());
+    }
+    let mut value = to_toml(value).map_err(|e| EditError::Invalid(format!("{key}：{e}")))?;
+    match table.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
+        }
+        None => {
+            table.insert(key, Item::Value(value));
+        }
+    }
+    Ok(())
+}
+
+fn to_toml(value: &Json) -> Result<Value, String> {
+    Ok(match value {
+        Json::Null => return Err("列表和对象里不能有 null".into()),
+        Json::Bool(v) => (*v).into(),
+        Json::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(v), _) => v.into(),
+            (None, Some(v)) if !n.is_u64() => v.into(),
+            _ => return Err("数字太大".into()),
+        },
+        Json::String(v) => v.into(),
+        Json::Array(all) => all.iter().map(to_toml).collect::<Result<Array, String>>()?.into(),
+        Json::Object(all) => {
+            let mut table = InlineTable::new();
+            for (key, value) in all {
+                table.insert(key.as_str(), to_toml(value)?);
+            }
+            table.into()
+        }
+    })
+}
+
+/// 代理网址里带了密码。
+fn has_password(url: &str) -> bool {
+    let authority = url.split_once("://").map_or(url, |(_, rest)| rest).split('/').next().unwrap_or_default();
+    authority.rsplit_once('@').is_some_and(|(user, _)| user.contains(':'))
+}
+
+/// 把 `table` 里的明文换成引用，明文放进 `staged`。
+fn take(
+    table: &mut dyn TableLike,
+    (key, base): (&str, &str),
+    plain: fn(&str) -> bool,
+    staged: &mut Vec<(String, Secret)>,
+    secrets: &Secrets,
+) {
+    let Some(text) = table.get(key).and_then(Item::as_str).filter(|t| !t.is_empty() && !is_reference(t) && plain(t))
+    else {
+        return;
+    };
+    let text = text.to_owned();
+    // 同名的旧密钥可能还被备份引用，不覆盖它。
+    let free = |name: &String| {
+        !staged.iter().any(|(n, _)| n == name)
+            && match secrets.get(name) {
+                None => true,
+                Some(Secret::ApiKey(old)) => old == text,
+                Some(Secret::OAuth(_)) => false,
+            }
+    };
+    let name = std::iter::once(base.to_owned()).chain((2..).map(|n| format!("{base}-{n}"))).find(free);
+    let Some(name) = name else { return };
+    let mut reference = Value::from(format!("secret:{name}"));
+    if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
+        *reference.decor_mut() = old.decor().clone();
+        *old = reference;
+        staged.push((name, Secret::ApiKey(text)));
+    }
+}
+
+fn rows<'t>(table: &'t mut dyn TableLike, key: &str) -> Vec<&'t mut dyn TableLike> {
+    match table.get_mut(key) {
+        Some(Item::ArrayOfTables(all)) => all.iter_mut().map(|t| t as &mut dyn TableLike).collect(),
+        Some(Item::Value(Value::Array(all))) => {
+            all.iter_mut().filter_map(|v| v.as_inline_table_mut()).map(|t| t as &mut dyn TableLike).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// 原文里没有明文密钥时一个字节都不变。写法有错时原样返回，由 `read` 报告。
+fn scrub(text: &str, staged: &mut Vec<(String, Secret)>, secrets: &Secrets) -> String {
+    let Ok(mut doc) = text.trim_start_matches('\u{feff}').parse::<DocumentMut>() else { return text.to_owned() };
+    let before = staged.len();
+    let id = |table: &dyn TableLike| match table.get("id").map(to_json) {
+        Some(Json::String(text)) => text,
+        Some(other) => other.to_string(),
+        None => "0".to_owned(),
+    };
+    for client in rows(doc.as_table_mut(), "client") {
+        let name = format!("client.{}", id(client));
+        take(client, ("key", &name), |_| true, staged, secrets);
+    }
+    for upstream in rows(doc.as_table_mut(), "upstream") {
+        let name = format!("proxy.{}", id(upstream));
+        take(upstream, ("proxy", &name), has_password, staged, secrets);
+        for account in rows(upstream, "account") {
+            let id = id(account);
+            take(account, ("secret", &format!("account.{id}")), |_| true, staged, secrets);
+            take(account, ("proxy", &format!("proxy.account.{id}")), has_password, staged, secrets);
+        }
+    }
+    if staged.len() == before { text.to_owned() } else { weave(text, &doc.to_string()) }
+}
+
+/// `toml_edit` 只写 \n，也不写 BOM。开头和结尾没变的行取原文，改过的行用原文的换行符。
+fn weave(old: &str, new: &str) -> String {
+    let (bom, old) = match old.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", old),
+    };
+    let ending = if old.contains("\r\n") { "\r\n" } else { "\n" };
+    let bare = |line: &str| line.trim_end_matches(['\r', '\n']).len();
+    let same = |(a, b): &(&&str, &&str)| a[..bare(a)] == b[..bare(b)];
+    let old: Vec<&str> = old.split_inclusive('\n').collect();
+    let new: Vec<&str> = new.split_inclusive('\n').collect();
+    let head = old.iter().zip(&new).take_while(same).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(same).count();
+    let mut out = String::from(bom);
+    for line in &old[..head] {
+        push_line(&mut out, line, ending);
+    }
+    for line in &new[head..new.len() - tail] {
+        push_line(&mut out, &line[..bare(line)], ending);
+        out.push_str(ending);
+    }
+    for line in &old[old.len() - tail..] {
+        push_line(&mut out, line, ending);
+    }
+    out
+}
+
+/// 上一行可能是没有换行符的旧末行，先补上。
+fn push_line(out: &mut String, line: &str, ending: &str) {
+    if !out.is_empty() && !out.ends_with('\n') && out != "\u{feff}" {
+        out.push_str(ending);
+    }
+    out.push_str(line);
+}

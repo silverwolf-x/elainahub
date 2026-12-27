@@ -1,12 +1,13 @@
 //! 解开后的凭据，和存放它们的 `secrets.dat`。凭据只在账号模块、鉴权和脱敏里出现。
 //!
 //! 文件是 `{名字: Secret}` 的 JSON，整体用 DPAPI 加密，换电脑或 Windows 账户就解不开。
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use aws_lc_rs::hmac;
+use serde_json::Value;
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -18,10 +19,6 @@ use crate::notice::Notices;
 use crate::now_ms;
 use crate::types::Secret;
 
-/// 短于它的值不拿来做全文匹配，否则会把普通文字一起盖掉。
-const MIN_KNOWN: usize = 8;
-/// 换掉的旧值再记住多少个，上游可能还会回显它们。
-const RETIRED: usize = 64;
 /// 程序自己用的，不属于任何账号或客户端。
 const HMAC_KEY: &str = "internal.hmac";
 
@@ -32,9 +29,8 @@ pub struct Secrets {
     path: Option<PathBuf>,
     notices: Arc<Notices>,
     slots: RwLock<Slots>,
-    /// 用过的环境变量。它们的值也要脱敏。
-    env: RwLock<BTreeMap<String, String>>,
-    retired: RwLock<VecDeque<String>>,
+    /// 这次运行里见过的全部明文。换掉或删掉的也留着：用旧密钥发出的请求可能还没写日志。
+    seen: RwLock<BTreeSet<String>>,
     /// 写文件期间持有，读的人不用等。
     writing: Mutex<()>,
     /// 文件读不出来又没能改名留存时，写入会盖掉它，所以一律拒绝。
@@ -88,17 +84,19 @@ impl Secrets {
             Some(Secret::ApiKey(hex)) => hex.clone(),
             _ => random_hex(32)?,
         };
-        slots.insert(HMAC_KEY.into(), Secret::ApiKey(hex.clone()));
-        Ok(Secrets {
+        let fingerprint = hmac::Key::new(hmac::HMAC_SHA256, hex.as_bytes());
+        slots.insert(HMAC_KEY.into(), Secret::ApiKey(hex));
+        let secrets = Secrets {
             path,
             notices,
-            slots: RwLock::new(slots),
-            env: RwLock::default(),
-            retired: RwLock::default(),
+            slots: RwLock::default(),
+            seen: RwLock::default(),
             writing: Mutex::default(),
             blocked,
-            fingerprint: hmac::Key::new(hmac::HMAC_SHA256, hex.as_bytes()),
-        })
+            fingerprint,
+        };
+        secrets.adopt(slots);
+        Ok(secrets)
     }
 
     /// 打开数据目录里的 `secrets.dat`。坏了就用备份，都不行就从空的开始，原因写进横幅，不会失败。
@@ -184,9 +182,9 @@ impl Secrets {
         match reference.split_once(':')? {
             ("secret", name) => self.get(name),
             ("env", name) => {
-                let value = std::env::var(name).ok().filter(|v| !v.is_empty())?;
-                self.env.write().unwrap_or_else(PoisonError::into_inner).insert(name.to_owned(), value.clone());
-                Some(Secret::ApiKey(value))
+                let secret = Secret::ApiKey(std::env::var(name).ok().filter(|v| !v.is_empty())?);
+                self.remember(&secret);
+                Some(secret)
             }
             _ => None,
         }
@@ -236,53 +234,48 @@ impl Secrets {
     }
 
     fn adopt(&self, next: Slots) {
-        let mut slots = self.slots.write().unwrap_or_else(PoisonError::into_inner);
-        let mut retired = self.retired.write().unwrap_or_else(PoisonError::into_inner);
-        let old: Vec<String> = slots.values().flat_map(values).map(str::to_owned).collect();
-        for value in old {
-            if value.len() >= MIN_KNOWN && !next.values().flat_map(values).any(|v| v == value) {
-                retired.push_back(value);
+        next.values().for_each(|secret| self.remember(secret));
+        *self.slots.write().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
+    /// 从这一刻起，这个值不会再出现在日志、横幅和接口里。
+    pub(crate) fn remember(&self, secret: &Secret) {
+        for value in values(secret).filter(|v| !v.is_empty()) {
+            if !read(&self.seen).contains(value) {
+                self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned());
             }
         }
-        let extra = retired.len().saturating_sub(RETIRED);
-        retired.drain(..extra);
-        *slots = next;
     }
 
-    /// 删掉没人引用的，返回删了几个。
-    pub(crate) fn retain(&self, used: impl Fn(&str) -> bool) -> io::Result<usize> {
-        let gone: Vec<(String, Option<Secret>)> = read(&self.slots)
-            .keys()
-            .filter(|name| *name != HMAC_KEY && !used(name))
-            .map(|name| (name.clone(), None))
-            .collect();
-        let count = gone.len();
-        if count > 0 {
-            self.put_many(gone)?;
-        }
-        Ok(count)
+    /// 账号和客户端的密钥名。
+    pub(crate) fn names(&self) -> Vec<String> {
+        read(&self.slots).keys().filter(|name| *name != HMAC_KEY).cloned().collect()
     }
 
-    fn any(&self, mut hit: impl FnMut(&str) -> bool) -> bool {
-        let mut known = |v: &str| v.len() >= MIN_KNOWN && hit(v);
-        read(&self.slots).values().flat_map(values).any(&mut known)
-            || read(&self.env).values().any(|v| known(v))
-            || read(&self.retired).iter().any(|v| known(v))
+    /// 删掉没人引用的。
+    pub(crate) fn retain(&self, used: impl Fn(&str) -> bool) -> io::Result<()> {
+        let gone: Vec<_> = self.names().into_iter().filter(|name| !used(name)).map(|name| (name, None)).collect();
+        if gone.is_empty() { Ok(()) } else { self.put_many(gone) }
     }
 
     pub fn found_in(&self, text: &str) -> bool {
-        self.any(|known| text.contains(known))
+        read(&self.seen).iter().any(|known| text.contains(known.as_str()))
     }
 
-    /// 把已知的每个密钥换成 `[redacted]`。
-    pub fn mask(&self, mut text: String) -> String {
-        self.any(|known| {
-            if text.contains(known) {
-                text = text.replace(known, "[redacted]");
-            }
-            false
-        });
-        text
+    /// 把见过的每个密钥换成 `[redacted]`。
+    pub fn mask(&self, text: String) -> String {
+        // 倒序：一个密钥是另一个的开头时，先遮长的。
+        mask(text, read(&self.seen).iter().rev().map(String::as_str))
+    }
+
+    /// 只遮 JSON 里的文字值，不会弄坏结构。
+    pub(crate) fn mask_json(&self, value: &mut Value) {
+        match value {
+            Value::String(text) if self.found_in(text) => *text = self.mask(std::mem::take(text)),
+            Value::Array(all) => all.iter_mut().for_each(|v| self.mask_json(v)),
+            Value::Object(all) => all.values_mut().for_each(|v| self.mask_json(v)),
+            _ => {}
+        }
     }
 
     /// 能看出“是不是同一个”，看不出是谁。重启后不变。
@@ -299,6 +292,10 @@ fn apply(slots: &mut Slots, changes: Vec<(String, Option<Secret>)>) {
             None => slots.remove(&name),
         };
     }
+}
+
+pub(crate) fn mask<'a>(text: String, known: impl Iterator<Item = &'a str>) -> String {
+    known.fold(text, |text, value| if text.contains(value) { text.replace(value, "[redacted]") } else { text })
 }
 
 fn values(secret: &Secret) -> impl Iterator<Item = &str> {

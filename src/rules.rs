@@ -29,8 +29,8 @@ pub struct Seen<'a> {
 pub fn classify(seen: &Seen<'_>) -> Decision {
     let after = |secs: i64| Some(seen.now_ms + secs * 1000);
     let retry_after = || {
-        let secs = seen.headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<i64>().ok());
-        after(secs.unwrap_or(30).clamp(0, 3600))
+        let secs = seen.headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<u32>().ok());
+        after(secs.map_or(30, i64::from).min(3600))
     };
     let (rule, scope, next, until_ms) = match seen.status {
         0 => (10, Scope::Account, Next::Candidate, None),

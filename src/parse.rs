@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use crate::plugins::Plugins;
-use crate::redact::{self, Side, redact};
+use crate::redact::{self, Known, Side, redact};
 use crate::scan;
 use crate::secrets::Secrets;
 use crate::types::{AttemptFacts, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState};
@@ -62,7 +62,7 @@ pub struct Parsed {
     pub plugins: Arc<Plugins>,
 }
 
-fn attempt(t: Try, known: &Secrets) -> ParsedTry {
+fn attempt(t: Try, known: &Known<'_>) -> ParsedTry {
     let (head, tail) = match t.events.as_slice() {
         [] => (&[][..], &[][..]),
         [one] => (&one[..], &[][..]),
@@ -117,7 +117,8 @@ fn attempt(t: Try, known: &Secrets) -> ParsedTry {
     }
 }
 
-pub fn parse(r: RequestRecord, known: &Secrets) -> Parsed {
+pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
+    let known = &Known::new(secrets, [&r.req.headers, &r.credentials]);
     let error = if r.error.is_empty() { String::from_utf8_lossy(&r.error_body).into_owned() } else { r.error };
     Parsed {
         id: r.req.id,
