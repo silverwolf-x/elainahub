@@ -114,7 +114,7 @@ impl Log {
 
     /// 上游给出了第一段内容。流式的见到内容才算，非流式的收到正文就算。
     pub(crate) fn first_content(&mut self) {
-        let elapsed = millis(self.start).max(1);
+        let elapsed = millis(self.start);
         self.this().ttft_ms.get_or_insert(elapsed);
     }
 

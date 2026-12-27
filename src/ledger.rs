@@ -142,7 +142,7 @@ pub(crate) async fn send(
         while let Some(frame) = incoming.frame().await {
             let frame = frame.map_err(|e| (false, format!("读响应失败：{}", explain(&e))))?;
             if let Ok(chunk) = frame.into_data() {
-                got.first_ms.get_or_insert_with(|| millis(start).max(1));
+                got.first_ms.get_or_insert_with(|| millis(start));
                 let room = cap - all.len();
                 all.extend_from_slice(&chunk[..chunk.len().min(room)]);
                 if chunk.len() > room {

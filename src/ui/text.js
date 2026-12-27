@@ -1,5 +1,10 @@
 // 界面文字只有这一张表：左边是中文，也是代码里写的那句；右边是英文。
 const EN = {
+  '没有检测过': 'Not checked',
+  '未见降智': 'No sign of a downgrade',
+  '可疑，等复测': 'Suspect, waiting for a check',
+  '有降智特征，已避开': 'Shows downgrade signs, avoided',
+  '账号 {0}：{1} → {2}': 'Account {0}: {1} → {2}',
   '客户端请求': 'Client requests',
   '探测': 'Probe',
   '隐藏提示词检测': 'Hidden prompt check',
