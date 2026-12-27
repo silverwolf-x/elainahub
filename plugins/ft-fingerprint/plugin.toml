@@ -19,7 +19,7 @@ sql = """
 WITH r AS (
   SELECT channel_id, account_id, model, created_ms, json_extract(detail, '$.top[0].model') AS top,
     json_extract(detail, '$.top[0].score') AS score, json_extract(detail, '$.top[1].model') AS second,
-    json_extract(detail, '$.challenges') AS challenges, nullif(json_extract(detail, '$.built_at'), '') AS built_at,
+    json_extract(detail, '$.challenges') AS challenges, json_extract(detail, '$.built_at') AS built_at,
     row_number() OVER w AS nth, first_value(json_extract(detail, '$.top[0].model')) OVER w AS latest,
     first_value(created_ms) OVER w AS newest
   FROM ft_findings WHERE detector = 'ft-fingerprint' AND verdict = 'ranking' AND channel_id = ?1
@@ -29,7 +29,7 @@ g AS (
     ifnull(min(CASE WHEN top <> latest THEN nth END) - 1, count(*)) AS same
   FROM r WHERE created_ms >= newest - 2592000000 GROUP BY channel_id, account_id, model)
 SELECT (SELECT name FROM label WHERE kind = 1 AND label.id = account_id) AS account, model, top, score, second, challenges, built_at, same, rounds,
-  CASE WHEN top IS NULL THEN 'none' WHEN created_ms < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 2592000000 THEN 'stale'
+  CASE WHEN created_ms < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 2592000000 THEN 'stale'
     WHEN same >= 2 THEN 'match' WHEN rounds = 1 THEN 'single' ELSE 'mixed' END AS state, created_ms AS time
 FROM r JOIN g USING (channel_id, account_id, model) WHERE nth = 1 ORDER BY created_ms DESC"""
 columns = [
@@ -39,10 +39,10 @@ columns = [
     { key = "score", kind = "number", label = { zh = "分数", en = "Score" } },
     { key = "second", kind = "text", label = { zh = "第二像", en = "Second closest" }, empty = { zh = "", en = "" } },
     { key = "challenges", kind = "number", label = { zh = "挑战数", en = "Challenges" } },
-    { key = "built_at", kind = "text", label = { zh = "参考库", en = "Reference bank" }, empty = { zh = "未写", en = "Not given" } },
+    { key = "built_at", kind = "text", label = { zh = "参考库", en = "Reference bank" } },
     { key = "same", kind = "number", label = { zh = "连着一致的轮数", en = "Agreeing rounds" } },
     { key = "rounds", kind = "number", label = { zh = "30 天内的轮数", en = "Rounds in 30 days" } },
-    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { match = { zh = "匹配：至少两轮都最像它", en = "Match: at least two rounds agree" }, single = { zh = "单次结果，再测一轮才算数", en = "Single result, run another round" }, mixed = { zh = "几轮结果不一致", en = "Rounds disagree" }, stale = { zh = "过期：超过 30 天", en = "Stale: over 30 days old" }, none = { zh = "这一轮没有排名", en = "No ranking in this round" } } },
+    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { match = { zh = "匹配：至少两轮都最像它", en = "Match: at least two rounds agree" }, single = { zh = "单次结果，再测一轮才算数", en = "Single result, run another round" }, mixed = { zh = "几轮结果不一致", en = "Rounds disagree" }, stale = { zh = "过期：超过 30 天", en = "Stale: over 30 days old" } } },
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
 ]
 
@@ -53,7 +53,7 @@ sql = """
 WITH r AS (
   SELECT channel_id, account_id, model, created_ms, json_extract(detail, '$.top[0].model') AS top,
     json_extract(detail, '$.top[0].score') AS score, json_extract(detail, '$.top[1].model') AS second,
-    json_extract(detail, '$.challenges') AS challenges, nullif(json_extract(detail, '$.built_at'), '') AS built_at,
+    json_extract(detail, '$.challenges') AS challenges, json_extract(detail, '$.built_at') AS built_at,
     row_number() OVER w AS nth, first_value(json_extract(detail, '$.top[0].model')) OVER w AS latest,
     first_value(created_ms) OVER w AS newest
   FROM ft_findings WHERE detector = 'ft-fingerprint' AND verdict = 'ranking'
@@ -64,7 +64,7 @@ g AS (
   FROM r WHERE created_ms >= newest - 2592000000 GROUP BY channel_id, account_id, model)
 SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel,
   (SELECT name FROM label WHERE kind = 1 AND label.id = account_id) AS account, model, top, score, second, challenges, built_at, same, rounds,
-  CASE WHEN top IS NULL THEN 'none' WHEN created_ms < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 2592000000 THEN 'stale'
+  CASE WHEN created_ms < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 2592000000 THEN 'stale'
     WHEN same >= 2 THEN 'match' WHEN rounds = 1 THEN 'single' ELSE 'mixed' END AS state, created_ms AS time
 FROM r JOIN g USING (channel_id, account_id, model) WHERE nth = 1 ORDER BY created_ms DESC"""
 columns = [
@@ -75,10 +75,10 @@ columns = [
     { key = "score", kind = "number", label = { zh = "分数", en = "Score" } },
     { key = "second", kind = "text", label = { zh = "第二像", en = "Second closest" }, empty = { zh = "", en = "" } },
     { key = "challenges", kind = "number", label = { zh = "挑战数", en = "Challenges" } },
-    { key = "built_at", kind = "text", label = { zh = "参考库", en = "Reference bank" }, empty = { zh = "未写", en = "Not given" } },
+    { key = "built_at", kind = "text", label = { zh = "参考库", en = "Reference bank" } },
     { key = "same", kind = "number", label = { zh = "连着一致的轮数", en = "Agreeing rounds" } },
     { key = "rounds", kind = "number", label = { zh = "30 天内的轮数", en = "Rounds in 30 days" } },
-    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { match = { zh = "匹配：至少两轮都最像它", en = "Match: at least two rounds agree" }, single = { zh = "单次结果，再测一轮才算数", en = "Single result, run another round" }, mixed = { zh = "几轮结果不一致", en = "Rounds disagree" }, stale = { zh = "过期：超过 30 天", en = "Stale: over 30 days old" }, none = { zh = "这一轮没有排名", en = "No ranking in this round" } } },
+    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { match = { zh = "匹配：至少两轮都最像它", en = "Match: at least two rounds agree" }, single = { zh = "单次结果，再测一轮才算数", en = "Single result, run another round" }, mixed = { zh = "几轮结果不一致", en = "Rounds disagree" }, stale = { zh = "过期：超过 30 天", en = "Stale: over 30 days old" } } },
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
 ]
 
@@ -89,7 +89,7 @@ sql = """
 WITH r AS (
   SELECT channel_id, account_id, model, created_ms, json_extract(detail, '$.top[0].model') AS top,
     json_extract(detail, '$.top[0].score') AS score, json_extract(detail, '$.top[1].model') AS second,
-    json_extract(detail, '$.challenges') AS challenges, nullif(json_extract(detail, '$.built_at'), '') AS built_at,
+    json_extract(detail, '$.challenges') AS challenges, json_extract(detail, '$.built_at') AS built_at,
     row_number() OVER w AS nth, first_value(json_extract(detail, '$.top[0].model')) OVER w AS latest,
     first_value(created_ms) OVER w AS newest
   FROM ft_findings WHERE detector = 'ft-fingerprint' AND verdict = 'ranking'
@@ -99,7 +99,7 @@ g AS (
     ifnull(min(CASE WHEN top <> latest THEN nth END) - 1, count(*)) AS same
   FROM r WHERE created_ms >= newest - 2592000000 GROUP BY channel_id, account_id, model)
 SELECT channel_id, account_id, model, top, score, second, challenges, built_at, same, rounds,
-  CASE WHEN top IS NULL THEN 'none' WHEN created_ms < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 2592000000 THEN 'stale'
+  CASE WHEN created_ms < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 2592000000 THEN 'stale'
     WHEN same >= 2 THEN 'match' WHEN rounds = 1 THEN 'single' ELSE 'mixed' END AS state, created_ms AS time
 FROM r JOIN g USING (channel_id, account_id, model) WHERE nth = 1"""
 columns = [
@@ -110,9 +110,9 @@ columns = [
     { key = "score", kind = "number", label = { zh = "分数", en = "Score" } },
     { key = "second", kind = "text", label = { zh = "第二像", en = "Second closest" }, empty = { zh = "", en = "" } },
     { key = "challenges", kind = "number", label = { zh = "挑战数", en = "Challenges" } },
-    { key = "built_at", kind = "text", label = { zh = "参考库", en = "Reference bank" }, empty = { zh = "未写", en = "Not given" } },
+    { key = "built_at", kind = "text", label = { zh = "参考库", en = "Reference bank" } },
     { key = "same", kind = "number", label = { zh = "连着一致的轮数", en = "Agreeing rounds" } },
     { key = "rounds", kind = "number", label = { zh = "30 天内的轮数", en = "Rounds in 30 days" } },
-    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { match = { zh = "匹配：至少两轮都最像它", en = "Match: at least two rounds agree" }, single = { zh = "单次结果，再测一轮才算数", en = "Single result, run another round" }, mixed = { zh = "几轮结果不一致", en = "Rounds disagree" }, stale = { zh = "过期：超过 30 天", en = "Stale: over 30 days old" }, none = { zh = "这一轮没有排名", en = "No ranking in this round" } } },
+    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { match = { zh = "匹配：至少两轮都最像它", en = "Match: at least two rounds agree" }, single = { zh = "单次结果，再测一轮才算数", en = "Single result, run another round" }, mixed = { zh = "几轮结果不一致", en = "Rounds disagree" }, stale = { zh = "过期：超过 30 天", en = "Stale: over 30 days old" } } },
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
 ]

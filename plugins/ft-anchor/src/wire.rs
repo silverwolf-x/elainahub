@@ -118,7 +118,12 @@ pub fn read(kind: u8, status: u16, data: &str) -> Result<Reply, String> {
         }
         protocol::MESSAGES => {
             let input = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"];
-            (texts(&body["content"]), body["stop_reason"] == "max_tokens", sum(usage, &input), sum(usage, &["output_tokens"]))
+            (
+                texts(&body["content"]),
+                body["stop_reason"] == "max_tokens",
+                sum(usage, &input),
+                sum(usage, &["output_tokens"]),
+            )
         }
         protocol::GEMINI => {
             let (one, usage) = (&body["candidates"][0], &body["usageMetadata"]);

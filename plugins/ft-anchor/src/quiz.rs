@@ -69,7 +69,8 @@ fn sort_words(dice: &mut Dice) -> Quiz {
         }
     }
     let place = dice.roll(3, 10) as usize;
-    let prompt = format!("Sort these words alphabetically (a→z). Which word is in position {place}?\n{}", words.join(" "));
+    let prompt =
+        format!("Sort these words alphabetically (a→z). Which word is in position {place}?\n{}", words.join(" "));
     words.sort();
     Quiz { prompt, answer: words.swap_remove(place - 1) }
 }

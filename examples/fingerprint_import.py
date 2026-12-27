@@ -12,7 +12,7 @@ with open(path, encoding="utf-8") as file:
 found = []
 for report in data.get("results", [data]):  # 一次测多个模型时是一组报告
     # 报告里没有参考库的日期，只有它的哈希。
-    bank = sys.argv[4] if len(sys.argv) > 4 else (report["bank"].get("reference_sha256") or "")[:12]
+    bank = sys.argv[4] if len(sys.argv) > 4 else (report["bank"].get("reference_sha256") or "未写")[:12]
     for turn in report["rounds"]:
         ranking = (turn.get("analysis") or {}).get("results")
         if not ranking:
