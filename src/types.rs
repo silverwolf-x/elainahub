@@ -1,7 +1,11 @@
 //! 模块之间共享的类型。序列化形状就是管理 API 的契约。
 use std::sync::Arc;
 
+use bytes::Bytes;
+use hyper::HeaderMap;
 use serde::{Deserialize, Serialize};
+
+use crate::plugins::Plugins;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -69,36 +73,6 @@ pub struct Usage {
     pub reasoning: u64,
 }
 
-/// 一次请求结束后交给写线程的记录。
-#[derive(Clone, Debug)]
-pub struct Record {
-    pub time_ms: i64,
-    pub protocol: Protocol,
-    pub channel: String,
-    pub model: String,
-    /// 响应里自报的模型。空串表示没有读到。
-    pub reported_model: String,
-    pub model_mismatch: bool,
-    /// 返回给客户端的状态码。0 表示客户端在收到响应前断开。
-    pub status: u16,
-    /// 尝试过几个候选。
-    pub attempts: u8,
-    pub stream: bool,
-    /// 流没有正常结束。
-    pub aborted: bool,
-    /// 网关自身耗时，微秒。
-    pub gw_us: u32,
-    pub ttft_ms: u32,
-    pub duration_ms: u32,
-    pub usage: Usage,
-    /// 失败原因，已脱敏，至多 300 字节。
-    pub error: String,
-    /// 客户端请求头，已去掉凭据。
-    pub req_headers: Vec<(String, String)>,
-    /// 上游响应头。
-    pub res_headers: Vec<(String, String)>,
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestView {
     pub id: u64,
@@ -139,10 +113,18 @@ pub struct ChannelView {
     pub id: u32,
     pub name: String,
     pub enabled: bool,
-    pub key_tail: String,
+    pub priority: u16,
+    pub weight: u16,
+    pub strategy: Strategy,
+    pub sticky: bool,
+    /// 代理里的密码已遮住。
+    pub proxy: String,
+    pub accounts: Vec<AccountView>,
     pub discovery: Discovery,
     /// 客户端模型名到上游模型名。
     pub aliases: std::collections::BTreeMap<String, String>,
+    /// 下面四个是 v0.1 界面用的，取第一个账号的值。B5 换完界面后删。
+    pub key_tail: String,
     /// 还要冷却多少秒。0 表示可用。
     pub cooldown_s: u32,
     pub cooldown_reason: String,
@@ -150,13 +132,6 @@ pub struct ChannelView {
     pub recent: Vec<bool>,
 }
 
-/// store.rs 对外的接口：
-/// `Store::open(dir: &Path) -> io::Result<Store>`，`Store` 可廉价 Clone。
-/// `store.submit(|| Record)` 不阻塞，满了丢弃并计数。闭包在写线程上执行。
-/// `store.recent(limit: usize, before: Option<u64>) -> Vec<RequestView>`
-/// `store.stats() -> Stats`
-/// `store.counters() -> Counters`
-/// `store.close()` 写完队列后返回，可重复调用。
 #[derive(Clone, Copy, Default, Debug, Serialize)]
 pub struct Counters {
     pub dropped: u64,
@@ -164,10 +139,6 @@ pub struct Counters {
     pub truncated_bytes: u64,
     pub disk_bytes: u64,
 }
-
-// ───────────────────────── v0.2 契约 ─────────────────────────
-// 上面的旧类型在骨架步骤（docs/design-v0.2.md 第 7 节 S0）里逐个被下面的取代：
-// `Record` → `RequestRecord`，`ChannelView` 的单密钥字段 → `AccountView`，`Quota` → `QuotaWindow`。
 
 /// 平滑加权轮询之外的选择都只在同一渠道的账号之间起作用。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -378,6 +349,10 @@ pub struct Try {
     pub seq: u8,
     pub channel_id: u32,
     pub account_id: u32,
+    pub channel: Arc<str>,
+    pub account: Arc<str>,
+    /// 渠道的价格倍率，千分比。
+    pub price_permille: u32,
     pub protocol: Protocol,
     pub transport: Transport,
     pub model_sent: String,
@@ -390,10 +365,10 @@ pub struct Try {
     pub why: &'static str,
     pub body_bytes: u64,
     /// 不含凭据。
-    pub req_headers: hyper::HeaderMap,
-    pub res_headers: hyper::HeaderMap,
+    pub req_headers: HeaderMap,
+    pub res_headers: HeaderMap,
     /// 元数据与结束事件的切片，至多 8 条、256 KiB。
-    pub events: Vec<bytes::Bytes>,
+    pub events: Vec<Bytes>,
     pub partial: bool,
     pub turnstate_removed: bool,
     pub losses: Vec<Box<str>>,
@@ -462,40 +437,90 @@ pub struct Finding {
     pub dedup_key: String,
 }
 
-/// 一次请求结束后交给写线程的记录。取代 `Record`。
+/// 收到请求后逐步填好的事实。选路、插件和写线程读同一份。
 #[derive(Clone, Debug)]
-pub struct RequestRecord {
+pub struct RequestState {
     /// `max(上次 + 1, unix_ms << 10)`，小于 2^53。
     pub id: u64,
-    pub time_ms: i64,
+    /// 客户端密钥的编号，不是密钥。
     pub client: Arc<str>,
     pub protocol: Protocol,
+    /// 编号见 `elaina_plugin::operation`。
+    pub operation: u8,
     /// 编号见 `elaina_plugin::agent` 和 `class`。
     pub agent: u8,
     pub class: u8,
+    /// 拼在上游前缀后面的路径。
+    pub path: String,
     /// 客户端要的模型名。
     pub model: String,
-    pub req: ReqFacts,
+    pub facts: ReqFacts,
     pub stream: bool,
+    /// 正文已收完，`facts` 可信。
+    pub complete: bool,
+    pub body_bytes: u64,
+    /// 客户端请求头。
+    pub headers: HeaderMap,
+    /// 只在 `operation::MODELS` 时非空。
+    pub models: Vec<String>,
+}
+
+/// 插件看到的一次尝试。
+pub struct AttemptState<'a> {
+    pub req: &'a RequestState,
+    /// 从 1 开始。
+    pub seq: u8,
+    /// 发往上游的协议。
+    pub protocol: Protocol,
+    pub channel: u32,
+    pub account: u32,
+    pub model: &'a str,
+}
+
+/// 一次请求结束后交给写线程的记录。
+#[derive(Clone)]
+pub struct RequestRecord {
+    pub req: RequestState,
+    pub time_ms: i64,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: u8,
     /// 返回给客户端的状态码。0 表示客户端在收到响应前断开。
     pub status: u16,
     pub gw_us: u32,
     pub duration_ms: u32,
-    /// 客户端请求头，不含凭据。
-    pub req_headers: hyper::HeaderMap,
     /// 发给客户端的头。
-    pub res_headers: hyper::HeaderMap,
+    pub res_headers: HeaderMap,
     pub tries: Vec<Try>,
     /// 选路时跳过了谁：账号、规则或功能给出的原因。
     pub skipped: Vec<(u32, Box<str>)>,
     /// 网关自己产生的错误文字，不含上游正文。
     pub error: String,
     /// 提交前失败时的请求正文，只在有插件需要时保留。
-    pub body: Vec<bytes::Bytes>,
-    /// 提交前失败时的上游错误正文，至多 64 KiB。
-    pub error_body: bytes::Bytes,
+    pub body: Vec<Bytes>,
+    /// 失败时的上游错误正文，至多 64 KiB。
+    pub error_body: Bytes,
+    /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
+    pub plugins: Arc<Plugins>,
+}
+
+impl RequestRecord {
+    pub fn new(req: RequestState, time_ms: i64, plugins: Arc<Plugins>) -> RequestRecord {
+        RequestRecord {
+            req,
+            time_ms,
+            outcome: elaina_plugin::outcome::CANCELED,
+            status: 0,
+            gw_us: 0,
+            duration_ms: 0,
+            res_headers: HeaderMap::new(),
+            tries: Vec::new(),
+            skipped: Vec::new(),
+            error: String::new(),
+            body: Vec::new(),
+            error_body: Bytes::new(),
+            plugins,
+        }
+    }
 }
 
 /// 请求详情里的一次尝试。

@@ -1,10 +1,17 @@
+pub mod accounts;
 pub mod admin;
 pub mod config;
 pub mod discover;
-pub mod health;
+pub mod parse;
+pub mod plugins;
 pub mod proxy;
+pub mod redact;
+pub mod route;
+pub mod rules;
 pub mod scan;
+pub mod secrets;
 pub mod server;
+pub mod sqlite;
 pub mod store;
 pub mod types;
 pub mod upload;
@@ -13,7 +20,7 @@ pub mod upstream;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -21,18 +28,62 @@ use hyper::{Method, Request, Uri};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::config::{Config, Snapshot};
-use crate::health::Health;
+use crate::accounts::Pool;
+use crate::config::{ClientConfig, Config};
+use crate::plugins::Plugins;
+use crate::route::Routes;
+use crate::secrets::Secrets;
 use crate::store::Store;
-use crate::upstream::HttpClient;
+use crate::types::Secret;
+use crate::upstream::Upstreams;
+
+/// Unix 毫秒。
+pub fn now_ms() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_millis() as i64),
+    }
+}
+
+/// 一把可用的客户端密钥。
+pub(crate) struct Client {
+    pub(crate) id: Arc<str>,
+    pub(crate) key: String,
+    pub(crate) config: ClientConfig,
+}
+
+/// 由配置生成的只读快照。一个请求从头到尾用同一份。
+pub(crate) struct Snapshot {
+    pub(crate) clients: Vec<Client>,
+    pub(crate) routes: Routes,
+    pub(crate) plugins: Arc<Plugins>,
+}
+
+impl Snapshot {
+    fn build(config: &Config, pool: &Pool, secrets: &Secrets, plugins: Arc<Plugins>) -> Result<Snapshot, String> {
+        let clients = config
+            .clients
+            .iter()
+            .filter(|c| c.enabled)
+            .filter_map(|c| match secrets.resolve(&c.key) {
+                Some(Secret::ApiKey(key)) if !key.is_empty() => {
+                    Some(Client { id: c.id.as_str().into(), key, config: c.clone() })
+                }
+                _ => None,
+            })
+            .collect();
+        Ok(Snapshot { clients, routes: Routes::build(config, pool)?, plugins })
+    }
+}
 
 pub(crate) struct App {
     config_path: PathBuf,
     config: Mutex<Config>,
     snapshot: RwLock<Arc<Snapshot>>,
-    pub(crate) health: Health,
+    pub(crate) secrets: Arc<Secrets>,
+    pub(crate) pool: Pool,
     pub(crate) store: Store,
-    pub(crate) client: HttpClient,
+    pub(crate) upstreams: Upstreams,
     pub(crate) admin_token: String,
     pub(crate) started: Instant,
 }
@@ -46,37 +97,54 @@ impl App {
         self.config.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 改配置、写盘、换快照。写盘失败时内存配置保持原样。
+    /// 改配置、写盘、换快照。`change` 里也可以改 `secrets`。任何一步失败，配置和密钥都保持原样。
     pub(crate) fn update<T>(&self, change: impl FnOnce(&mut Config) -> Result<T, String>) -> Result<T, String> {
         // 落盘要几毫秒。工作线程只有一个，让出来，别卡住正在转发的流。
         tokio::task::block_in_place(|| {
             let mut current = self.config();
             let mut next = current.clone();
-            let out = change(&mut next)?;
-            next.save(&self.config_path)?;
-            let snapshot = Arc::new(Snapshot::build(&next));
-            *current = next;
-            *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = snapshot;
-            Ok(out)
+            next.revision += 1;
+            let undo = self.secrets.save_point();
+            let plugins = self.snapshot().plugins.clone();
+            let changed = change(&mut next).and_then(|out| {
+                next.save(&self.config_path, &self.secrets)?;
+                self.pool.sync(&next.channels);
+                Ok((out, Snapshot::build(&next, &self.pool, &self.secrets, plugins)?))
+            });
+            match changed {
+                Ok((out, snapshot)) => {
+                    *current = next;
+                    *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+                    Ok(out)
+                }
+                Err(e) => {
+                    self.secrets.roll_back(undo);
+                    self.pool.sync(&current.channels);
+                    Err(e)
+                }
+            }
         })
     }
 
     /// 给每个启用渠道的上游预建一条连接。
     pub(crate) fn warm(&self) {
+        let client = match self.upstreams.client("") {
+            Ok(client) => client,
+            Err(e) => return eprintln!("预热失败：{e}"),
+        };
         let mut origins: Vec<String> = self
             .snapshot()
-            .tables
-            .iter()
-            .flat_map(|t| &t.any)
-            .filter_map(|c| {
-                let uri: Uri = c.upstream.prefix.parse().ok()?;
+            .routes
+            .prefixes()
+            .filter_map(|prefix| {
+                let uri: Uri = prefix.parse().ok()?;
                 Some(format!("{}://{}/", uri.scheme_str()?, uri.authority()?))
             })
             .collect();
         origins.sort();
         origins.dedup();
         for origin in origins {
-            let client = self.client.clone();
+            let client = client.clone();
             tokio::spawn(async move {
                 let Ok(request) =
                     Request::builder().method(Method::HEAD).uri(origin.as_str()).body(Bytes::new().into())
@@ -109,7 +177,8 @@ impl Gateway {
     pub fn start(data_dir: PathBuf, listen_override: Option<String>) -> Result<Gateway, String> {
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录 {}：{e}", data_dir.display()))?;
         let config_path = data_dir.join("config.json");
-        let config = Config::load(&config_path)?;
+        let secrets = Arc::new(Secrets::new()?);
+        let config = Config::load(&config_path, &secrets)?;
         let listen = listen_override.unwrap_or_else(|| config.listen.clone());
         // 转发几乎只等网络。单线程省掉跨线程唤醒，实测比两个线程快。
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -121,14 +190,18 @@ impl Gateway {
             .block_on(TcpListener::bind(listen.as_str()))
             .map_err(|e| format!("无法监听 {listen}，端口可能已被占用：{e}"))?;
         let addr = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
-        let store = Store::open(&data_dir).map_err(|e| format!("打开请求日志失败：{e}"))?;
+        let store = Store::open(&data_dir, secrets.clone()).map_err(|e| format!("打开请求日志失败：{e}"))?;
+        let pool = Pool::new(secrets.clone());
+        pool.sync(&config.channels);
+        let snapshot = Snapshot::build(&config, &pool, &secrets, Arc::default())?;
         let app = Arc::new(App {
-            snapshot: RwLock::new(Arc::new(Snapshot::build(&config))),
+            snapshot: RwLock::new(Arc::new(snapshot)),
             config: Mutex::new(config),
             config_path,
-            health: Health::default(),
+            secrets,
+            pool,
             store,
-            client: upstream::http_client(),
+            upstreams: Upstreams::new(),
             admin_token: config::random_hex(32)?,
             started: Instant::now(),
         });

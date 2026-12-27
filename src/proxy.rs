@@ -6,22 +6,24 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use elaina_plugin::outcome;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
-};
+use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 
-use crate::App;
-use crate::config::{Candidate, Snapshot, Upstream};
-use crate::scan::{self, Found, ModelScan};
+use crate::accounts::InFlight;
+use crate::redact;
+use crate::route::{MAX_TRIES, Pick};
+use crate::rules::{Lost, Seen, classify};
+use crate::scan::{Found, ModelScan};
 use crate::server::{Body, gateway_error};
-use crate::store::Store;
-use crate::types::{Protocol, Record, Usage};
+use crate::store::{Store, next_id};
+use crate::types::{AttemptState, Next, Protocol, ReqFacts, RequestRecord, RequestState, Transport, Try};
 use crate::upload::Upload;
+use crate::{App, Snapshot, now_ms};
 
 const HEAD: usize = 4 * 1024;
 const TAIL: usize = 16 * 1024;
@@ -49,40 +51,9 @@ const NOT_FORWARDED: [&str; 9] = [
     "x-goog-api-key",
     "cookie",
 ];
-const SECRET_HEADERS: [&str; 6] =
-    ["authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "cookie", "set-cookie"];
-
-fn redact(mut text: String, secrets: &[&str]) -> String {
-    for secret in secrets {
-        if !secret.is_empty() && text.contains(secret) {
-            text = text.replace(secret, "***");
-        }
-    }
-    if text.len() > MAX_ERROR {
-        let mut end = MAX_ERROR;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
-}
-
-fn loggable(headers: &HeaderMap, secrets: &[&str]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .filter(|(name, _)| !SECRET_HEADERS.contains(&name.as_str()))
-        .map(|(name, value)| {
-            let mut v = String::from_utf8_lossy(value.as_bytes()).into_owned();
-            for secret in secrets {
-                if !secret.is_empty() && v.contains(secret) {
-                    v = v.replace(secret, "***");
-                }
-            }
-            (name.as_str().to_owned(), v)
-        })
-        .collect()
-}
+/// 属于签发它的那个账号，换了账号就不能带过去。
+const ACCOUNT_BOUND: [&str; 2] = ["x-codex-turn-state", "chatgpt-account-id"];
+const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 
 fn millis(since: Instant) -> u32 {
     u32::try_from(since.elapsed().as_millis()).unwrap_or(u32::MAX)
@@ -95,16 +66,14 @@ struct Log {
 }
 
 struct Entry {
-    record: Record,
+    record: RequestRecord,
     start: Instant,
+    /// 当前这次尝试的开始时间。
+    sent: Instant,
+    /// 占着账号的一个并发位，直到响应结束。
+    guard: Option<InFlight>,
     head: Vec<u8>,
     tail: Vec<u8>,
-    snapshot: Arc<Snapshot>,
-    /// 最近一次尝试的上游和改过的模型名。
-    upstream: Option<Arc<Upstream>>,
-    rename: Option<Arc<str>>,
-    req_headers: HeaderMap,
-    res_headers: HeaderMap,
 }
 
 impl Log {
@@ -112,14 +81,14 @@ impl Log {
         self.entry.as_mut().expect("entry is only taken in drop")
     }
 
-    fn record(&mut self) -> &mut Record {
+    fn record(&mut self) -> &mut RequestRecord {
         &mut self.entry().record
     }
 
     fn tap(&mut self, chunk: &[u8]) {
         let entry = self.entry();
-        if entry.record.ttft_ms == 0 {
-            entry.record.ttft_ms = millis(entry.start).max(1);
+        if let Some(last) = entry.record.tries.last_mut().filter(|t| t.ttft_ms.is_none()) {
+            last.ttft_ms = Some(millis(entry.start));
         }
         let room = HEAD - entry.head.len();
         entry.head.extend_from_slice(&chunk[..chunk.len().min(room)]);
@@ -133,36 +102,40 @@ impl Log {
             }
         }
     }
+
+    /// 响应完整交付了。
+    fn complete(&mut self) {
+        let record = self.record();
+        record.outcome = if (200..400).contains(&record.status) { outcome::OK } else { outcome::ERROR };
+    }
 }
 
 impl Entry {
-    fn finish(self) -> Record {
-        let mut record = self.record;
-        let upstream_key = self.upstream.as_ref().map_or("", |u| u.key.as_str());
-        let secrets = [upstream_key, self.snapshot.client_key.as_str()];
-        record.req_headers = loggable(&self.req_headers, &secrets[1..]);
-        record.res_headers = loggable(&self.res_headers, &secrets);
-        let tail = &self.tail[self.tail.len().saturating_sub(TAIL)..];
-        if (200..300).contains(&record.status) {
-            record.usage = scan::usage(&self.head, tail);
-            if let Some(model) = scan::reported_model(&self.head, tail) {
-                let sent = self.rename.as_deref().unwrap_or(&record.model);
-                record.model_mismatch = !sent.is_empty() && !scan::same_model(sent, &model);
-                record.reported_model = model;
-            }
-        } else if record.error.is_empty() && !self.head.is_empty() {
-            record.error = String::from_utf8_lossy(&self.head).into_owned();
+    /// 当前这次尝试结束。
+    fn close_try(&mut self) {
+        self.guard = None;
+        let elapsed = millis(self.sent);
+        if let Some(last) = self.record.tries.last_mut().filter(|t| t.duration_ms == 0) {
+            last.duration_ms = elapsed;
         }
-        record.error = redact(record.error, &secrets);
-        record
     }
 }
 
 impl Drop for Log {
     fn drop(&mut self) {
         let Some(mut entry) = self.entry.take() else { return };
-        entry.record.duration_ms = millis(entry.start);
-        self.store.submit(move || entry.finish());
+        entry.close_try();
+        let mut record = entry.record;
+        record.duration_ms = millis(entry.start);
+        let head = Bytes::from(entry.head);
+        if record.status >= 400 {
+            record.error_body = head.clone();
+        }
+        if let Some(last) = record.tries.last_mut() {
+            let skip = entry.tail.len().saturating_sub(TAIL);
+            last.events = vec![head, Bytes::from(entry.tail).slice(skip..)];
+        }
+        self.store.submit(record);
     }
 }
 
@@ -180,14 +153,15 @@ impl Tap {
                     self.log.tap(data);
                 } else {
                     // 尾部字段是最后一帧，hyper 发完就不再轮询。
-                    self.log.record().aborted = false;
+                    self.log.complete();
                 }
             }
             Poll::Ready(Some(Err(e))) => {
-                let message = format!("上游流中断：{e}");
-                self.log.record().error = message;
+                let record = self.log.record();
+                record.error = format!("上游流中断：{e}");
+                record.outcome = outcome::INCOMPLETE;
             }
-            Poll::Ready(None) => self.log.record().aborted = false,
+            Poll::Ready(None) => self.log.complete(),
             Poll::Pending => {}
         }
         polled
@@ -206,7 +180,7 @@ impl Drop for Tap {
     fn drop(&mut self) {
         // hyper 在长度已知且读完时不会再轮询到 None。
         if self.inner.is_end_stream() {
-            self.log.record().aborted = false;
+            self.log.complete();
         }
     }
 }
@@ -221,7 +195,9 @@ fn upstream_uri(prefix: &str, path: &str, query: Option<&str>) -> Result<Uri, St
     url.parse().map_err(|e| format!("上游地址无效：{e}"))
 }
 
-fn upstream_headers(client: &HeaderMap, protocol: Protocol, upstream: &Upstream) -> HeaderMap {
+/// 从客户端的头得到发给上游的头，还没有凭据。`moved` 表示这个请求已经换过账号。
+/// 返回值第二项表示删掉了别的账号的会话状态。
+fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, bool) {
     let listed: Vec<&str> = client
         .get_all(CONNECTION)
         .iter()
@@ -230,27 +206,34 @@ fn upstream_headers(client: &HeaderMap, protocol: Protocol, upstream: &Upstream)
         .map(str::trim)
         .collect();
     let mut out = HeaderMap::with_capacity(client.len() + 2);
+    let mut removed = false;
     for (name, value) in client {
         let n = name.as_str();
-        if !HOP_BY_HOP.contains(&n) && !NOT_FORWARDED.contains(&n) && !listed.iter().any(|l| l.eq_ignore_ascii_case(n))
-        {
-            out.append(name.clone(), value.clone());
+        if HOP_BY_HOP.contains(&n) || NOT_FORWARDED.contains(&n) || listed.iter().any(|l| l.eq_ignore_ascii_case(n)) {
+            continue;
         }
+        if moved && ACCOUNT_BOUND.contains(&n) {
+            removed = true;
+            continue;
+        }
+        if moved
+            && *name == ANTHROPIC_BETA
+            && let Ok(all) = value.to_str()
+            && all.contains("oauth-")
+        {
+            removed = true;
+            let kept: Vec<&str> = all.split(',').map(str::trim).filter(|b| !b.starts_with("oauth-")).collect();
+            if !kept.is_empty()
+                && let Ok(kept) = HeaderValue::from_str(&kept.join(","))
+            {
+                out.append(ANTHROPIC_BETA, kept);
+            }
+            continue;
+        }
+        out.append(name.clone(), value.clone());
     }
     out.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    match protocol {
-        Protocol::Messages => {
-            out.insert(HeaderName::from_static("x-api-key"), upstream.key_header.clone());
-            out.insert(AUTHORIZATION, upstream.bearer.clone());
-        }
-        Protocol::Gemini => {
-            out.insert(HeaderName::from_static("x-goog-api-key"), upstream.key_header.clone());
-        }
-        Protocol::Chat | Protocol::Responses => {
-            out.insert(AUTHORIZATION, upstream.bearer.clone());
-        }
-    }
-    out
+    (out, removed)
 }
 
 fn error_chain(e: &dyn std::error::Error) -> String {
@@ -264,36 +247,26 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     text
 }
 
-/// 冷却中的跳过；全部在冷却时只试最早恢复的那一个。
-fn usable<'a>(app: &App, all: &'a [Candidate]) -> Vec<&'a Candidate> {
-    let now = Instant::now();
-    let mut ready = Vec::with_capacity(all.len());
-    let mut soonest: Option<(Instant, &Candidate)> = None;
-    for candidate in all {
-        match app.health.cooling(candidate.upstream.id, now) {
-            None => ready.push(candidate),
-            Some(until) => {
-                if soonest.is_none_or(|(t, _)| until < t) {
-                    soonest = Some((until, candidate));
-                }
-            }
-        }
-    }
-    if ready.is_empty() {
-        ready.extend(soonest.map(|(_, c)| c));
-    }
-    ready
-}
-
 /// 把模型名写成 JSON 字符串的内容（不含引号）。
 fn escaped(name: &str) -> Bytes {
     let quoted = Bytes::from(serde_json::Value::from(name).to_string());
     quoted.slice(1..quoted.len() - 1)
 }
 
+fn operation(path: &str) -> u8 {
+    if path.ends_with("/count_tokens") || path.ends_with(":countTokens") {
+        elaina_plugin::operation::COUNT_TOKENS
+    } else if path.ends_with("/compact") {
+        elaina_plugin::operation::COMPACT
+    } else {
+        elaina_plugin::operation::GENERATE
+    }
+}
+
 pub(crate) async fn forward(
     app: Arc<App>,
     snapshot: Arc<Snapshot>,
+    client: Arc<str>,
     protocol: Protocol,
     path: String,
     request: Request<Incoming>,
@@ -345,144 +318,237 @@ pub(crate) async fn forward(
     }
 
     let model = found.as_ref().map_or("", |(name, _)| name.as_str());
-    let table = &snapshot.tables[protocol as usize];
     let subpath = path.trim_start_matches('/').contains('/') && protocol != Protocol::Chat;
-    let candidates: &[Candidate] = match &found {
-        Some(_) => table.candidates(model),
-        None if subpath || parts.method != Method::POST => &table.any,
+    let route = match &found {
+        Some(_) => snapshot.routes.find(protocol, model),
+        None if subpath || parts.method != Method::POST => snapshot.routes.any(protocol),
         None => return gateway_error(StatusCode::BAD_REQUEST, "请求里没有 model 字段"),
     };
 
+    let mut req = RequestState {
+        id: next_id(),
+        client,
+        protocol,
+        operation: operation(&path),
+        agent: 0,
+        class: 0,
+        stream: path.ends_with(":streamGenerateContent"),
+        path,
+        model: model.to_owned(),
+        facts: ReqFacts::default(),
+        complete: false,
+        body_bytes: upload.size(),
+        headers: parts.headers,
+        models: Vec::new(),
+    };
+    let plugins = &snapshot.plugins;
+    let replied = plugins.request(&mut req);
     let mut log = Log {
         store: app.store.clone(),
         entry: Some(Entry {
-            record: Record {
-                time_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
-                protocol,
-                channel: String::new(),
-                model: model.to_owned(),
-                reported_model: String::new(),
-                model_mismatch: false,
-                status: 0,
-                attempts: 0,
-                stream: false,
-                aborted: true,
-                gw_us: 0,
-                ttft_ms: 0,
-                duration_ms: 0,
-                usage: Usage::default(),
-                error: String::new(),
-                req_headers: Vec::new(),
-                res_headers: Vec::new(),
-            },
+            record: RequestRecord::new(req, now_ms(), plugins.clone()),
             start,
+            sent: start,
+            guard: None,
             head: Vec::new(),
             tail: Vec::new(),
-            snapshot: snapshot.clone(),
-            upstream: None,
-            rename: None,
-            req_headers: parts.headers,
-            res_headers: HeaderMap::new(),
         }),
     };
+    if let Some(reply) = replied {
+        let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        log.record().status = status.as_u16();
+        log.complete();
+        let content_type = HeaderValue::from_str(&reply.content_type);
+        let mut response = crate::server::reply(status, "application/json", reply.body);
+        if let Ok(value) = content_type {
+            response.headers_mut().insert(CONTENT_TYPE, value);
+        }
+        return response;
+    }
     let reject = |mut log: Log, status: StatusCode, message: String| {
-        let entry = log.entry();
-        entry.record.status = status.as_u16();
-        entry.record.aborted = false;
-        entry.record.error.clone_from(&message);
+        let message = redact::text(message, &app.secrets, MAX_ERROR);
+        let record = log.record();
+        record.status = status.as_u16();
+        record.outcome = outcome::ERROR;
+        record.error.clone_from(&message);
         gateway_error(status, &message)
     };
 
-    let usable = usable(&app, candidates);
-    let Some(last) = usable.len().checked_sub(1) else {
-        return reject(log, StatusCode::NOT_FOUND, format!("没有渠道提供模型 {model}"));
+    let mut tried: Vec<u32> = Vec::with_capacity(MAX_TRIES);
+    let next = |log: &mut Log, tried: &[u32]| -> Option<Pick> {
+        let RequestRecord { req, skipped, .. } = log.record();
+        route?.next(req, tried, plugins, now_ms(), skipped).ok()
     };
+    let Some(mut pick) = next(&mut log, &tried) else {
+        let message = format!("没有渠道提供模型 {}", log.record().req.model);
+        return reject(log, StatusCode::NOT_FOUND, message);
+    };
+    let count = route.map_or(0, |r| r.len());
 
-    for (index, candidate) in usable.into_iter().enumerate() {
-        let upstream = &candidate.upstream;
-        let mut send_path = path.clone();
-        let mut rename = None;
-        if let (Some(name), Some((_, range))) = (&candidate.rename, &found) {
-            if protocol == Protocol::Gemini {
+    loop {
+        let moved = !tried.is_empty();
+        tried.push(pick.account.id);
+        let last = tried.len() >= count;
+        let Pick { account, channel, prefix, rename, protocol: target, why, guard } = pick;
+        let started_ms = now_ms();
+        let entry = log.entry();
+        entry.close_try();
+        entry.guard = Some(guard);
+        entry.sent = Instant::now();
+        let req = &entry.record.req;
+
+        let mut send_path = req.path.clone();
+        let mut replace = None;
+        if let (Some(name), Some((_, range))) = (&rename, &found) {
+            if target == Protocol::Gemini {
                 send_path.replace_range(range.clone(), name);
             } else {
-                rename = Some((range, escaped(name)));
+                replace = Some((range, escaped(name)));
             }
         }
-        let entry = log.entry();
-        entry.upstream = Some(upstream.clone());
-        entry.rename.clone_from(&candidate.rename);
-        entry.record.channel.clone_from(&upstream.name);
-        entry.record.attempts = u8::try_from(index + 1).unwrap_or(u8::MAX);
+        let model_sent = rename.as_deref().unwrap_or(&req.model).to_owned();
+        let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, moved);
+        let attempt = AttemptState {
+            req,
+            seq: u8::try_from(tried.len()).unwrap_or(u8::MAX),
+            protocol: target,
+            channel: channel.id,
+            account: account.id,
+            model: &model_sent,
+        };
+        let allowed = plugins.outbound(&attempt, &mut headers);
+        let mut this = Try {
+            seq: attempt.seq,
+            channel_id: channel.id,
+            account_id: account.id,
+            channel: channel.name.as_str().into(),
+            account: account.config().label.as_str().into(),
+            price_permille: channel.price_permille,
+            protocol: target,
+            transport: Transport::Http,
+            model_sent,
+            status: 0,
+            duration_ms: 0,
+            ttft_ms: None,
+            rule: 0,
+            why,
+            body_bytes: req.body_bytes,
+            req_headers: headers.clone(),
+            res_headers: HeaderMap::new(),
+            events: Vec::new(),
+            partial: false,
+            turnstate_removed,
+            losses: Vec::new(),
+        };
+        if let Err(message) = allowed {
+            // 跳过这种插件会串号，所以整个请求失败（R01）。
+            this.rule = 1;
+            log.record().tries.push(this);
+            return reject(log, StatusCode::INTERNAL_SERVER_ERROR, message);
+        }
 
-        let uri = match upstream_uri(&upstream.prefix, &send_path, parts.uri.query()) {
-            Ok(uri) => uri,
-            Err(message) => {
-                app.health.failure(upstream.id, 0, None);
-                if index < last {
-                    continue;
+        // 任何一步没拿到响应头，都落到同一处处理。
+        let auth = app.pool.auth(&account).await.map_err(|e| e.to_string());
+        let outgoing = auth.and_then(|auth| {
+            auth.apply(target, &mut headers);
+            let client = app.upstreams.client(&channel.proxy)?;
+            let mut outgoing = Request::new(upload.attempt(replace, last));
+            *outgoing.method_mut() = parts.method.clone();
+            *outgoing.uri_mut() = upstream_uri(&prefix, &send_path, parts.uri.query())?;
+            *outgoing.headers_mut() = headers;
+            Ok((client, outgoing))
+        });
+        let sent = match outgoing {
+            Err(message) => Err((Lost::Connect, message)),
+            Ok((client, outgoing)) => {
+                gateway_time += mark.elapsed();
+                let sent = tokio::time::timeout(HEADER_TIMEOUT, client.request(outgoing)).await;
+                mark = Instant::now();
+                match sent {
+                    Ok(Ok(response)) => Ok(response),
+                    Ok(Err(e)) => Err((Lost::Connect, format!("上游连接失败：{}", error_chain(&e)))),
+                    Err(_) => Err((Lost::Timeout, "等待上游响应超时".to_owned())),
                 }
-                return reject(log, StatusCode::BAD_GATEWAY, message);
             }
         };
-        let mut outgoing = Request::new(upload.attempt(rename, index == last));
-        *outgoing.method_mut() = parts.method.clone();
-        *outgoing.uri_mut() = uri;
-        *outgoing.headers_mut() = upstream_headers(&entry.req_headers, protocol, upstream);
 
-        gateway_time += mark.elapsed();
-        let sent = tokio::time::timeout(HEADER_TIMEOUT, app.client.request(outgoing)).await;
-        mark = Instant::now();
-
+        let op = log.record().req.operation;
+        let mut seen = Seen {
+            status: 0,
+            headers: &HeaderMap::new(),
+            body: &[],
+            lost: None,
+            op,
+            kind: account.kind,
+            now_ms: now_ms(),
+        };
         let response = match sent {
-            Ok(Ok(response)) => response,
-            failed => {
+            Ok(response) => response,
+            Err((lost, message)) => {
                 // 客户端中途断开：不算渠道失败，也没有完整内容可以重试。状态留 0，表示没等到响应。
                 if let Some(reason) = upload.failed() {
                     let message = format!("读取请求体失败：{reason}");
-                    log.record().error.clone_from(&message);
+                    let record = log.record();
+                    record.tries.push(this);
+                    record.error.clone_from(&message);
                     return gateway_error(StatusCode::BAD_REQUEST, &message);
                 }
-                let message = match failed {
-                    Ok(Err(e)) => format!("上游连接失败：{}", error_chain(&e)),
-                    _ => "等待上游响应超时".to_owned(),
-                };
-                app.health.failure(upstream.id, 0, None);
-                if index < last {
-                    continue;
+                seen.lost = Some(lost);
+                let decision = classify(&seen);
+                this.rule = decision.rule;
+                app.pool.punish(&account, &channel, &this.model_sent, op, &decision, started_ms);
+                log.record().tries.push(this);
+                match next(&mut log, &tried) {
+                    Some(other) if tried.len() < MAX_TRIES => {
+                        pick = other;
+                        continue;
+                    }
+                    _ => return reject(log, StatusCode::BAD_GATEWAY, message),
                 }
-                let message = redact(message, &[&upstream.key, &snapshot.client_key]);
-                return reject(log, StatusCode::BAD_GATEWAY, message);
             }
         };
 
         let (mut head, inner) = response.into_parts();
         let status = head.status.as_u16();
-        app.health.observe(upstream.id, &head.headers);
-        let retryable = matches!(status, 401..=404 | 408 | 429 | 500..=599);
-        if head.status.is_success() {
-            app.health.success(upstream.id);
-        } else if retryable {
-            let retry_after = head.headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
-            app.health.failure(upstream.id, status, retry_after);
-            if index < last {
-                continue;
-            }
-        }
-
+        this.status = status;
+        this.res_headers.clone_from(&head.headers);
         let event_stream =
             head.headers.get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
-        let entry = log.entry();
-        entry.res_headers.clone_from(&head.headers);
+        if event_stream {
+            this.transport = Transport::Sse;
+        }
+        let mut retry = false;
+        if head.status.is_success() {
+            app.pool.succeed(&account, &channel, &this.model_sent, op, &head.headers);
+        } else {
+            app.pool.observe(&account, &head.headers);
+            seen.status = status;
+            seen.headers = &head.headers;
+            let decision = classify(&seen);
+            this.rule = decision.rule;
+            retry = decision.next != Next::Stop;
+            if retry {
+                app.pool.punish(&account, &channel, &this.model_sent, op, &decision, started_ms);
+            }
+        }
+        log.record().tries.push(this);
+        if retry
+            && tried.len() < MAX_TRIES
+            && let Some(other) = next(&mut log, &tried)
+        {
+            pick = other;
+            continue;
+        }
+
         for name in HOP_BY_HOP {
             head.headers.remove(name);
         }
         gateway_time += mark.elapsed();
-        let record = &mut entry.record;
+        let record = log.record();
+        record.res_headers.clone_from(&head.headers);
         record.status = status;
-        record.stream = event_stream || path.ends_with(":streamGenerateContent");
+        record.req.stream |= event_stream;
         record.gw_us = u32::try_from(gateway_time.as_micros()).unwrap_or(u32::MAX);
         return Response::from_parts(head, Body::Proxied(Box::new(Tap { inner, log })));
     }
-    unreachable!("the last candidate always returns")
 }

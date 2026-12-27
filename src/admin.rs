@@ -12,11 +12,12 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::App;
+use crate::accounts::header_value;
 use crate::config::{self, Channel, Config};
 use crate::discover::discover;
 use crate::server::{Body, json_reply};
-use crate::types::{ChannelView, Discovery};
+use crate::types::{AccountStatus, ChannelView, Discovery, Quota, Secret};
+use crate::{App, now_ms, sqlite};
 
 type Failure = (StatusCode, String);
 
@@ -78,35 +79,53 @@ fn host_port(headers: &HeaderMap) -> u16 {
     host.rsplit_once(':').and_then(|(_, port)| port.parse().ok()).unwrap_or(80)
 }
 
-fn key_tail(key: &str) -> String {
-    let skip = key.chars().count().saturating_sub(4);
-    key.chars().skip(skip).collect()
-}
-
 fn channel_view(app: &App, channel: &Channel) -> ChannelView {
-    let health = app.health.view(channel.id);
+    let accounts = app.pool.views(channel.id);
     let mut discovery = channel.discovery.clone();
-    for quota in health.quota {
-        match discovery.quota.iter_mut().find(|q| q.label == quota.label) {
-            Some(q) => q.value = quota.value,
-            None => discovery.quota.push(quota),
+    for window in accounts.iter().flat_map(|a| &a.windows) {
+        let value = format!("{:.0}%", f64::from(window.used_permille) / 10.0);
+        match discovery.quota.iter_mut().find(|q| q.label == window.label) {
+            Some(q) => q.value = value,
+            None => discovery.quota.push(Quota { label: window.label.clone(), value }),
         }
     }
+    let first = accounts.first();
+    let (cooldown_s, cooldown_reason) = match first.map(|a| &a.status) {
+        Some(AccountStatus::Cooling { until_ms, reason, .. }) => {
+            let left = (until_ms - now_ms()).max(0);
+            (u32::try_from((left + 999) / 1000).unwrap_or(u32::MAX), reason.clone())
+        }
+        Some(AccountStatus::NeedsLogin { reason }) => (0, reason.clone()),
+        _ => (0, String::new()),
+    };
     ChannelView {
         id: channel.id,
         name: channel.name.clone(),
         enabled: channel.enabled,
-        key_tail: key_tail(&channel.key),
+        priority: channel.priority,
+        weight: channel.weight,
+        strategy: channel.strategy,
+        sticky: channel.sticky,
+        proxy: channel.proxy.clone(),
         discovery,
         aliases: channel.aliases.clone(),
-        cooldown_s: health.cooldown_s,
-        cooldown_reason: if channel.key.is_empty() {
-            "密钥无法解密，请重新填写".into()
-        } else {
-            health.cooldown_reason
-        },
-        recent: health.recent,
+        key_tail: first.map(|a| a.key_tail.clone()).unwrap_or_default(),
+        cooldown_s,
+        cooldown_reason,
+        recent: first.and_then(|a| app.pool.get(a.id)).map(|a| a.recent()).unwrap_or_default(),
+        accounts,
     }
+}
+
+fn api_key(app: &App, reference: &str) -> Option<String> {
+    match app.secrets.resolve(reference)? {
+        Secret::ApiKey(key) => Some(key),
+        Secret::OAuth(_) => None,
+    }
+}
+
+fn client_key(app: &App) -> String {
+    app.config().clients.first().and_then(|c| api_key(app, &c.key)).unwrap_or_default()
 }
 
 fn state(app: &App) -> Value {
@@ -116,13 +135,14 @@ fn state(app: &App) -> Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "listen": config.listen,
-        "client_key": config.client_key,
+        "client_key": client_key(app),
         "close_to_tray": config.close_to_tray,
         "uptime_s": app.started.elapsed().as_secs(),
         "dropped": counters.dropped,
         "write_errors": counters.write_errors,
         "truncated_bytes": counters.truncated_bytes,
         "disk_bytes": counters.disk_bytes,
+        "sqlite": sqlite::version(),
         "channels": channels,
         "stats": app.store.stats(),
     })
@@ -146,7 +166,7 @@ fn clean_key(key: String) -> Result<String, Failure> {
     if key.is_empty() {
         return Err(bad("密钥不能为空"));
     }
-    config::header_value(&key).map_err(bad)?;
+    header_value(&key).map_err(bad)?;
     Ok(key)
 }
 
@@ -156,14 +176,20 @@ async fn run_discovery(app: &App, request: DiscoverRequest) -> Result<Value, Fai
             let config = app.config();
             let channel = config.channels.iter().find(|c| c.id == id).ok_or_else(missing)?;
             let base = request.base_url.unwrap_or_else(|| channel.discovery.base_url.clone());
-            (base, request.key.unwrap_or_else(|| channel.key.clone()))
+            let saved = || channel.accounts.first().and_then(|a| api_key(app, &a.secret)).unwrap_or_default();
+            (base, request.key.unwrap_or_else(saved))
         }
         None => (request.base_url.ok_or_else(|| bad("缺少地址"))?, request.key.ok_or_else(|| bad("缺少密钥"))?),
     };
     let key = clean_key(key)?;
+    let client = app.upstreams.client("").map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let discovery =
-        discover(&app.client, &base_url, &key).await.map_err(|e| (StatusCode::BAD_GATEWAY, e.replace(&key, "***")))?;
+        discover(&client, &base_url, &key).await.map_err(|e| (StatusCode::BAD_GATEWAY, e.replace(&key, "***")))?;
     serde_json::to_value(discovery).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn put_key(app: &App, name: &str, key: String) -> Result<(), String> {
+    app.secrets.put(name, Secret::ApiKey(key)).map_err(|e| format!("保存密钥失败：{e}"))
 }
 
 fn add_channel(app: &App, new: NewChannel) -> Result<Value, Failure> {
@@ -180,15 +206,10 @@ fn add_channel(app: &App, new: NewChannel) -> Result<Value, Failure> {
         .update(|config| {
             let id = config.next_id;
             config.next_id += 1;
-            config.channels.push(Channel {
-                id,
-                name,
-                enabled: true,
-                key,
-                sealed: String::new(),
-                discovery,
-                aliases: BTreeMap::new(),
-            });
+            let mut channel = Channel::new(id, name, discovery);
+            put_key(app, &channel.add_api_key(id), key)?;
+            config.channels.push(channel);
+            config.renumber();
             Ok(id)
         })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -216,8 +237,11 @@ fn patch_channel(app: &App, id: u32, patch: ChannelPatch) -> Result<Value, Failu
             channel.enabled = enabled;
         }
         if let Some(key) = key {
-            channel.key = key;
-            channel.sealed.clear();
+            let name = match channel.accounts.first().and_then(|a| a.secret.strip_prefix("secret:")) {
+                Some(name) => name.to_owned(),
+                None => channel.add_api_key(id),
+            };
+            put_key(app, &name, key)?;
         }
         if let Some(discovery) = patch.discovery {
             channel.discovery = discovery;
@@ -231,15 +255,22 @@ fn patch_channel(app: &App, id: u32, patch: ChannelPatch) -> Result<Value, Failu
         if let Some(position) = patch.position {
             let channel = config.channels.remove(at);
             config.channels.insert(position.min(config.channels.len()), channel);
+            config.renumber();
         }
         Ok(())
     })
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if stale_health {
-        app.health.reset(id);
+        reset(app, id);
     }
     app.warm();
     Ok(json!({}))
+}
+
+fn reset(app: &App, channel: u32) {
+    for account in app.pool.views(channel) {
+        app.pool.reset(account.id);
+    }
 }
 
 fn delete_channel(app: &App, id: u32) -> Result<Value, Failure> {
@@ -247,11 +278,15 @@ fn delete_channel(app: &App, id: u32) -> Result<Value, Failure> {
         return Err(missing());
     }
     app.update(|config| {
+        let gone = config.channels.iter().filter(|c| c.id == id).flat_map(|c| &c.accounts);
+        for name in gone.filter_map(|a| a.secret.strip_prefix("secret:")) {
+            app.secrets.remove(name);
+        }
         config.channels.retain(|c| c.id != id);
+        config.renumber();
         Ok(())
     })
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    app.health.remove(id);
     Ok(json!({}))
 }
 
@@ -286,7 +321,7 @@ fn patch_settings(app: &App, patch: SettingsPatch, live_port: u16) -> Result<Val
                 config.close_to_tray = v;
             }
             if let Some(key) = client_key {
-                config.client_key = key;
+                put_key(app, "client.default", key)?;
             }
             let mut changed = false;
             if let Some(listen) = patch.listen {
@@ -322,7 +357,7 @@ async fn dispatch(app: &App, request: Request<Incoming>) -> Result<Value, Failur
         (&Method::PATCH, ["channels", n]) => patch_channel(app, id(n)?, parse(&body)?),
         (&Method::DELETE, ["channels", n]) => delete_channel(app, id(n)?),
         (&Method::POST, ["channels", n, "reset"]) => {
-            app.health.reset(id(n)?);
+            reset(app, id(n)?);
             Ok(json!({}))
         }
         (&Method::PATCH, ["settings"]) => patch_settings(app, parse(&body)?, host_port(&parts.headers)),

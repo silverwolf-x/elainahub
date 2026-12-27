@@ -97,6 +97,12 @@ impl Upload {
         std::future::poll_fn(|cx| self.lock().poll_next(cx)).await
     }
 
+    /// 请求体的长度。分块编码且没收完时是已收到的字节数。
+    pub(crate) fn size(&self) -> u64 {
+        let state = self.lock();
+        state.total.unwrap_or(state.received)
+    }
+
     pub(crate) fn sized(&self) -> bool {
         self.lock().total.is_some()
     }

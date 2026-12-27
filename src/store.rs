@@ -8,9 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use crate::types::{Counters, Protocol, Record, RequestView, Stats, Usage};
+use elaina_plugin::outcome;
+
+use crate::now_ms;
+use crate::parse::{Parsed, parse};
+use crate::scan;
+use crate::secrets::Secrets;
+use crate::types::{Counters, Protocol, RequestRecord, RequestView, Stats, Usage};
 
 const HEADER: &[u8; 5] = b"ELOG\x01";
 const QUEUE: usize = 4096;
@@ -27,11 +33,12 @@ const TAG_DICT: u8 = 0;
 const TAG_RECORD: u8 = 1;
 
 enum Msg {
-    Record(Box<dyn FnOnce() -> Record + Send>),
+    Record(Box<RequestRecord>),
     Close,
 }
 
 struct Shared {
+    secrets: Arc<Secrets>,
     state: Mutex<State>,
     dropped: AtomicU64,
     write_errors: AtomicU64,
@@ -51,11 +58,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Store {
-    pub fn open(dir: &Path) -> io::Result<Store> {
+    pub fn open(dir: &Path, secrets: Arc<Secrets>) -> io::Result<Store> {
         let dir = dir.join("log");
         fs::create_dir_all(&dir)?;
         let today = now_ms().div_euclid(DAY_MS);
         let shared = Arc::new(Shared {
+            secrets,
             state: Mutex::new(State::new(today)),
             dropped: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
@@ -71,9 +79,9 @@ impl Store {
         Ok(Store { tx, shared })
     }
 
-    /// 不阻塞，满了丢弃并计数。`finish` 在写线程上执行，提取用量和脱敏不占转发线程。
-    pub fn submit(&self, finish: impl FnOnce() -> Record + Send + 'static) {
-        if self.tx.try_send(Msg::Record(Box::new(finish))).is_err() {
+    /// 不阻塞，满了丢弃并计数。解析和脱敏在写线程上做，不占转发线程。
+    pub fn submit(&self, record: RequestRecord) {
+        if self.tx.try_send(Msg::Record(Box::new(record))).is_err() {
             self.shared.dropped.fetch_add(1, Relaxed);
         }
     }
@@ -337,7 +345,7 @@ impl Writer {
             let mut next = Some(first);
             while let Some(msg) = next {
                 match msg {
-                    Msg::Record(finish) => self.add(finish()),
+                    Msg::Record(record) => self.add(parse(*record, &self.shared.secrets)),
                     Msg::Close => closing = true,
                 }
                 if self.buf.len() >= BATCH {
@@ -357,7 +365,7 @@ impl Writer {
         }
     }
 
-    fn add(&mut self, r: Record) {
+    fn add(&mut self, r: Parsed) {
         let day = r.time_ms.div_euclid(DAY_MS).max(self.day);
         let rotated = day != self.day;
         if rotated {
@@ -419,27 +427,40 @@ impl Writer {
     }
 }
 
-fn view(id: u64, r: Record) -> RequestView {
-    RequestView {
+/// v0.1 的日志一条请求只有一行，取最后一次尝试。
+fn view(id: u64, r: Parsed) -> RequestView {
+    let attempts = u8::try_from(r.tries.len()).unwrap_or(u8::MAX);
+    let mut view = RequestView {
         id,
         time_ms: r.time_ms,
         protocol: r.protocol,
-        channel: r.channel,
+        channel: String::new(),
         model: r.model,
-        reported_model: r.reported_model,
-        model_mismatch: r.model_mismatch,
+        reported_model: String::new(),
+        model_mismatch: false,
         status: r.status,
-        attempts: r.attempts,
+        attempts,
         stream: r.stream,
-        aborted: r.aborted,
+        aborted: matches!(r.outcome, outcome::CANCELED | outcome::INCOMPLETE),
         gw_us: r.gw_us,
-        ttft_ms: r.ttft_ms,
+        ttft_ms: 0,
         duration_ms: r.duration_ms,
-        usage: r.usage,
+        usage: Usage::default(),
         error: r.error,
         req_headers: r.req_headers,
-        res_headers: r.res_headers,
+        res_headers: Vec::new(),
+    };
+    if let Some(last) = r.tries.into_iter().last() {
+        let sent = &last.facts.model_sent;
+        view.channel = last.channel.as_ref().to_owned();
+        view.ttft_ms = last.facts.ttft_ms.unwrap_or(0);
+        view.usage = last.usage;
+        view.res_headers = last.res_headers;
+        view.reported_model = last.facts.model_first.unwrap_or_default();
+        view.model_mismatch =
+            !sent.is_empty() && !view.reported_model.is_empty() && !scan::same_model(sent, &view.reported_model);
     }
+    view
 }
 
 /// 打开（不存在则创建）一天的文件，重放全部记录，截掉坏尾巴，返回可以继续追加的句柄。
@@ -699,11 +720,13 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn now_ms() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_millis() as i64,
-        Err(e) => -(e.duration().as_millis() as i64),
-    }
+/// 请求编号：`max(上次 + 1, 毫秒 << 10)`，小于 2^53，界面的数字存得下。
+pub fn next_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let floor = (now_ms().max(0) as u64) << 10;
+    let next = |last: u64| (last + 1).max(floor);
+    let last = LAST.fetch_update(Relaxed, Relaxed, |last| Some(next(last))).unwrap_or_else(|last| last);
+    next(last)
 }
 
 // 公历换算用 Howard Hinnant 的 civil_from_days 算法。
@@ -765,36 +788,44 @@ fn refresh_disk(dir: &Path, shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use hyper::HeaderMap;
 
-    fn record(n: u32) -> Record {
-        Record {
-            time_ms: now_ms(),
+    use super::*;
+    use crate::types::{ReqFacts, RequestState};
+
+    fn record(n: u32) -> RequestRecord {
+        let req = RequestState {
+            id: next_id(),
+            client: "default".into(),
             protocol: Protocol::Chat,
-            channel: "c".into(),
+            operation: 0,
+            agent: 0,
+            class: 0,
+            path: "/chat/completions".into(),
             model: "m".into(),
-            reported_model: "m".into(),
-            model_mismatch: false,
-            status: 200,
-            attempts: 1,
+            facts: ReqFacts::default(),
             stream: false,
-            aborted: false,
-            gw_us: n,
-            ttft_ms: 1,
-            duration_ms: 2,
-            usage: Usage { input: 3, ..Usage::default() },
-            error: String::new(),
-            req_headers: vec![("user-agent".into(), "t".into())],
-            res_headers: vec![("x-request-id".into(), format!("r{n}"))],
-        }
+            complete: true,
+            body_bytes: 0,
+            headers: HeaderMap::new(),
+            models: Vec::new(),
+        };
+        let mut record = RequestRecord::new(req, now_ms(), Arc::default());
+        record.status = 200;
+        record.gw_us = n;
+        record
+    }
+
+    fn open(dir: &Path) -> Store {
+        Store::open(dir, Arc::new(Secrets::new().unwrap())).unwrap()
     }
 
     #[test]
     fn torn_tail_is_cut_and_appending_continues() {
         let dir = std::env::temp_dir().join(format!("elainahub-store-{}", std::process::id()));
-        let store = Store::open(&dir).unwrap();
+        let store = open(&dir);
         for n in 0..10 {
-            store.submit(move || record(n));
+            store.submit(record(n));
         }
         store.close();
 
@@ -803,13 +834,13 @@ mod tests {
         file.set_len(file.metadata().unwrap().len() - 3).unwrap();
         drop(file);
 
-        let store = Store::open(&dir).unwrap();
+        let store = open(&dir);
         assert_eq!(store.recent(100, None).len(), 9);
         assert!(store.counters().truncated_bytes > 0);
-        store.submit(|| record(10));
+        store.submit(record(10));
         store.close();
 
-        let store = Store::open(&dir).unwrap();
+        let store = open(&dir);
         let items = store.recent(100, None);
         let gw: Vec<u32> = items.iter().map(|v| v.gw_us).collect();
         assert_eq!(gw, [10, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
