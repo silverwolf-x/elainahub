@@ -87,11 +87,13 @@ function morph(parent, list) {
 }
 
 let drawing = false;
+// 看不见的标签页不画：每个请求都会推来几条变化，画了也没人看。切回来时画最新的。
+document.addEventListener('visibilitychange', () => document.hidden || draw());
 function draw() {
-  if (drawing) return;
+  if (drawing || document.hidden) return;
   drawing = true;
   let timer = 0, tick = 0;
-  // 页面在后台时浏览器可能迟迟不给动画帧，读到的数据会一直画不上去，所以另有定时器兜底。
+  // 浏览器可能迟迟不给动画帧，读到的数据会一直画不上去，所以另有定时器兜底。
   const now = () => {
     if (!drawing) return;
     clearTimeout(timer);

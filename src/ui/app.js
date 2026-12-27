@@ -148,7 +148,7 @@ addEventListener('unhandledrejection', event => {
   draw();
 });
 matchMedia('(max-width:640px)').addEventListener('change', draw);
-setInterval(() => document.hidden || draw(), 15000);
+setInterval(draw, 15000);
 
 setLanguage();
 setTheme();

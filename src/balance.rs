@@ -15,7 +15,7 @@ use crate::types::Protocol;
 use crate::upstream::HttpClient;
 
 /// 一次读到的余额。读不到时只有 `error`，数字都空着，绝不写 0。
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, PartialEq, Debug, Default, Serialize)]
 pub struct Balance {
     pub left: Option<f64>,
     pub used: Option<f64>,
