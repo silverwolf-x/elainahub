@@ -270,6 +270,7 @@ pub struct QuotaWindow {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "nsh", derive(Deserialize, PartialEq))]
 pub struct AccountView {
     pub id: u32,
     pub label: String,
