@@ -556,7 +556,7 @@ fn admin(conn: &mut Conn, addr: &str, token: &str, method: &str, path: &str, bod
     serde_json::from_slice(&out).map_err(|e| format!("{method} {path} 返回的不是 JSON：{e}"))
 }
 
-const MODELS: [&str; 4] = ["bench", "bench-g0x200", "bench-g1000x10", "bench-g20000x3"];
+const MODELS: [&str; 3] = ["bench", "bench-g0x200", "bench-g1000x10"];
 
 /// 在本进程里跑的一个网关。
 struct Local {
@@ -567,8 +567,8 @@ struct Local {
     key: String,
 }
 
-/// 起一个网关，配好指向模拟上游的渠道。`keys` 是渠道里有几把密钥。
-fn start_gateway(dir: &Path, mock: &str, plugins: bool, keys: usize) -> Result<Local, String> {
+/// 起一个网关，配好指向模拟上游的渠道。
+fn start_gateway(dir: &Path, mock: &str, plugins: bool) -> Result<Local, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
     let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let gateway = Gateway::start(dir.to_path_buf(), Some(format!("127.0.0.1:{port}")))?;
@@ -582,7 +582,7 @@ fn start_gateway(dir: &Path, mock: &str, plugins: bool, keys: usize) -> Result<L
     let channel = json!({
         "name": "bench",
         "base_url": base,
-        "keys": (0..keys).map(|i| format!("not-a-real-key-{i:04}\n")).collect::<String>(),
+        "key": "not-a-real-key",
         "discovery": {
             "base_url": base,
             "vendor": "other",
@@ -630,7 +630,7 @@ fn log_report(local: &Local, dir: &Path, sent: usize) -> Result<(), String> {
 
 fn run(dir: &Path) -> Result<(), String> {
     let io_err = |e: io::Error| e.to_string();
-    let (mut port, mut targets, mut inside) = (0, Vec::new(), true);
+    let (mut port, mut targets) = (0, Vec::new());
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} 后面缺少内容"));
@@ -638,7 +638,6 @@ fn run(dir: &Path) -> Result<(), String> {
             "--mock-port" => port = value()?.parse().map_err(|e| format!("端口不对：{e}"))?,
             // 另外起好的网关：名字=地址=客户端密钥。
             "--target" => targets.push(value()?),
-            "--only-targets" => inside = false,
             _ => return Err(format!("不认识的参数 {arg}")),
         }
     }
@@ -646,9 +645,8 @@ fn run(dir: &Path) -> Result<(), String> {
     println!("内存 MiB（工作集, 私有）：{:.1?}", memory()?);
     let relay = start_relay(&mock, false).map_err(io_err)?;
     let holding = start_relay(&mock, true).map_err(io_err)?;
-    let on = start_gateway(&dir.join("on"), &mock, true, 1)?;
-    let many = start_gateway(&dir.join("many"), &mock, true, 50)?;
-    let off = start_gateway(&dir.join("off"), &mock, false, 1)?;
+    let on = start_gateway(&dir.join("on"), &mock, true)?;
+    let off = start_gateway(&dir.join("off"), &mock, false)?;
 
     let arms = |streaming: bool| -> Result<Vec<Arm>, String> {
         let mut arms = vec![Arm::new("直连", &mock, "x")?, Arm::new("最小中转", &relay.0, "x")?];
@@ -662,11 +660,8 @@ fn run(dir: &Path) -> Result<(), String> {
             };
             arms.push(Arm::new(name, addr, key)?);
         }
-        if inside {
-            arms.push(Arm::new("网关", &on.addr, &on.key)?);
-            arms.push(Arm::new("网关，插件全关", &off.addr, &off.key)?);
-            arms.push(Arm::new("网关，50 把密钥", &many.addr, &many.key)?);
-        }
+        arms.push(Arm::new("网关", &on.addr, &on.key)?);
+        arms.push(Arm::new("网关，插件全关", &off.addr, &off.key)?);
         Ok(arms)
     };
     let case = |name, path, model, size, (chunks, pause), (rounds, block)| Case {
@@ -682,20 +677,16 @@ fn run(dir: &Path) -> Result<(), String> {
     let cases = [
         case("1 KB 非流式", CHAT, "bench", 1 << 10, (0, 0), (60, 40)),
         case("1 MiB 非流式", CHAT, "bench", 1 << 20, (0, 0), (60, 4)),
-        case("1 MiB 非流式，Responses", RESPONSES, "bench", 1 << 20, (0, 0), (60, 4)),
         case("1 MiB 非流式，Responses，发到一半停 5 ms", RESPONSES, "bench", 1 << 20, (0, 5), (30, 2)),
         case("连发 200 块", CHAT, "bench-g0x200", 1 << 10, (200, 0), (60, 10)),
         case("隔 1 ms 发 10 块", CHAT, "bench-g1000x10", 1 << 10, (10, 0), (100, 4)),
-        case("隔 20 ms 发 3 块", CHAT, "bench-g20000x3", 1 << 10, (3, 0), (30, 2)),
     ];
     for case in &cases {
         measure(case, &mut arms(case.chunks > 0)?)?;
     }
     println!("\n内存 MiB（工作集, 私有）：{:.1?}", memory()?);
-    if inside {
-        log_report(&on, &dir.join("on"), cases.iter().map(|case| (case.rounds + 2) * case.block).sum())?;
-    }
-    for local in [on, many, off] {
+    log_report(&on, &dir.join("on"), cases.iter().map(|case| (case.rounds + 2) * case.block).sum())?;
+    for local in [on, off] {
         local.gateway.shutdown();
     }
     Ok(())
