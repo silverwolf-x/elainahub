@@ -26,7 +26,6 @@ strategy = "weighted"          # priority | weighted | least_used | least_inflig
 sticky = true
 proxy = ""
 allow_private = false
-price_permille = 1000          # 中转倍率，卡 58
 aliases = { "sonnet" = "claude-sonnet-x" }
 [[upstream.account]]           # 计划里叫 upstream.key，字段见 types.rs 的 AccountConfig
 id = 7

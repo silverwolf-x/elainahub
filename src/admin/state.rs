@@ -37,7 +37,6 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         base_url: channel.base_url.clone(),
         preset: channel.preset.clone(),
         allow_private: channel.allow_private,
-        price_permille: channel.price_permille,
         hidden: hidden.collect(),
         accounts,
     }
