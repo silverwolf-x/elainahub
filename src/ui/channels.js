@@ -50,6 +50,9 @@ function channelItem(channel, tied, under, chosen, grip) {
     h('div.under', vendor(channel), channel.accounts.length === 1 && health(channel.accounts[0].recent),
       waiting.length > 0 && badge(waiting.length === channel.accounts.length ? condition(waiting[0])[1] : t('{0} 个账号有问题', waiting.length), 'bad'),
       !channel.accounts.length && badge(t('没有账号')),
+      // 只有一个账号时总是写余额；多个账号只写不够用和查不到的。
+      channel.accounts.filter(account => account.balance && (channel.accounts.length === 1 || balanceClass(account.balance)))
+        .map(account => h('span.sub.wrap', { key: 'balance' + account.id, class: balanceClass(account.balance) }, t('余额：{0}', balanceText(account.balance)))),
       windows.length > 0 && h('div.grow', quota(windows))));
 }
 
@@ -181,7 +184,7 @@ function advanced(channel) {
     ], { save: (set, revision) => configure(Object.fromEntries(Object.entries(set).map(([name, value]) => [name, Array.isArray(value) && !value.length ? null : value])), revision) })),
     comparison(channel),
     hiddenPrompt(channel),
-    views('channel').map(one => pluginView(one, channel.id, 24)),
+    pluginLinks('channel', channel.id),
     h('div.row', pluginActions('channel', { channel: channel.id })),
     trouble('delete' + channel.id),
     h('div.row', remover(t('删除渠道'), 'delete' + channel.id, t('删除「{0}」和它的 {1} 个账号，密钥也一起删。以前的请求记录会留着。', channel.name, channel.accounts.length), async () => {

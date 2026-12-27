@@ -204,6 +204,11 @@ function pluginView({ plugin, view, index }, subject, hours) {
 const viewBody = data => data.error ? h('div.note.error', h('div', data.error.message_zh ? said({ zh: data.error.message_zh, en: data.error.message_en }) : String(data.error)))
   : data.needs ? h('p.dim', t('要先启用插件：{0}', data.needs.map(pluginName).join(t('、'))))
     : grid(data.columns, data.rows, data.more);
+// 渠道和账号的插件表放在插件自己的页面上，这里只留一行链接。
+function pluginLinks(slot, subject, leave) {
+  const plugins = [...new Set(views(slot).map(one => one.plugin))];
+  return plugins.length > 0 && h('p.sub.wrap', t('插件数据：'), plugins.map(plugin => [h('a', { href: to('plugins', 'p', plugin.id, slot, subject), onclick: leave }, said(plugin.manifest.name) || plugin.id), ' ']));
+}
 const pluginName = id => said(state.plugins.find(plugin => plugin.id === id)?.manifest.name) || id;
 
 const limits = {};

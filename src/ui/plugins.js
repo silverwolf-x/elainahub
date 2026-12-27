@@ -9,8 +9,8 @@ async function switchPlugin(plugin, on) {
   if (on && after?.stopped) throw new Error(t('没能运行：{0}', after.stopped));
 }
 
-function pluginsPage([tab, id]) {
-  if (tab === 'p') return pluginDetail(id);
+function pluginsPage([tab, id, slot, subject]) {
+  if (tab === 'p') return pluginDetail(id, slot, subject);
   return h('div.stack', h('div.bar', h('h1', t('插件'))), checkBox(), show('plugins', pluginList, { every: 30000 }));
 }
 
@@ -33,7 +33,7 @@ function checkBox() {
   const kind = now('kind', kinds);
   const codex = kind === 'codex-guard';
   const guard = codex ? get('guard', 30000) : null;
-  const usable = codex ? new Set((guard.data?.items || []).map(one => String(one.account_id))) : null;
+  const usable = codex ? new Set((guard.data?.items || []).filter(one => state.channels.some(c => c.accounts.some(a => a.id === one.account_id && a.kind === 'codex'))).map(one => String(one.account_id))) : null;
   const channels = state.channels.filter(one => !codex || one.accounts.some(a => usable.has(String(a.id))));
   const channelOptions = channels.map(one => [String(one.id), one.name]);
   const channel = channelOf(now('channel', channelOptions));
@@ -121,7 +121,7 @@ function pluginList({ items, paused, events = [] }) {
     events.length > 0 && h('details.box.pad', h('summary', t('最近的消息')), eventLines('events', events)));
 }
 
-function pluginDetail(id) {
+function pluginDetail(id, slot, subject) {
   const data = cache.get('plugins')?.data;
   const plugin = (data?.items || state.plugins).find(one => one.id === id);
   const back = h('a.button', { href: to('plugins') }, t('返回'));
@@ -140,12 +140,16 @@ function pluginDetail(id) {
   const plain = specs.filter(one => one.type !== 'int' && one.type !== 'num');
   const limits = specs.filter(one => one.type === 'int' || one.type === 'num');
   const events = (data?.events || []).filter(one => one.plugin === id);
+  const scoped = subject ? views(slot).filter(one => one.plugin.id === id) : [];
+  const of = slot === 'channel' ? channelOf(subject)?.name
+    : labelOf(state.channels.flatMap(channel => channel.accounts).find(account => account.id === Number(subject))?.label);
   return h('div.stack', { key: 'plugin-' + id },
     h('div.bar', back, h('h1.wrap', name), toggle(plugin.enabled, t('启用 {0}', name), key, on => switchPlugin(plugin, on))),
     trouble(key),
     plugin.enabled && plugin.stopped && h('div.note.error', h('div', t('已停用：{0}', plugin.stopped))),
     plugin.warning && h('div.note', h('div', plugin.warning)),
     h('p.wrap', said(manifest.about)),
+    scoped.length > 0 && h('section.box.pad.stack', h('h2', of || subject), scoped.map(found => pluginView(found, subject, slot === 'channel' ? 24 : 168))),
     specs.length > 0 && h('section.box.pad.stack', h('h2', t('设置')), plain.length > 0 && form('settings-' + plugin.id, plain),
       limits.length > 0 && h('details', h('summary', t('高级')), form('limits-' + plugin.id, limits))),
     pages.length > 0 && pluginOn(plugin) && [spans(key, hours), pages.map(found => pluginView(found, undefined, hours))],

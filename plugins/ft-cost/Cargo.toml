@@ -3,7 +3,7 @@ name = "ft-cost"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../LICENSE"
-description = "按公开价估算花费"
+description = "按官方美元价算花费"
 
 [lib]
 doctest = false

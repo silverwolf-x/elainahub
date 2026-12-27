@@ -209,6 +209,7 @@ dialog>.stack{padding:4px 18px 18px}
 #toasts>div{display:grid;gap:8px}
 .toast{display:flex;align-items:center;gap:var(--s2);animation:enter var(--slow) var(--ease);background:var(--card);border:1px solid var(--line);border-left:4px solid var(--ok);border-radius:10px;padding:9px 12px;color:var(--text);box-shadow:0 4px 14px #0003;overflow-wrap:anywhere}
 .toast.warn{border-left-color:#d99a1c}
+.sub.low{color:#b57d10}
 .toast>span{flex:1;min-width:0}
 .back{display:none}
 @media (max-width:800px){
