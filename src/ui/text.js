@@ -259,6 +259,8 @@ const EN = {
   '删除「{0}」，用它的客户端马上连不上。': 'Delete "{0}". Clients using it lose access right away.',
   '已新建': 'Created',
   '名称，比如 laptop': 'Name, such as laptop',
+  '能用的模型，一行一个。* 是全部': 'Models allowed, one per line. * means all',
+  '窗口和网络': 'Window and network',
   '监听地址': 'Listen address',
   '总代理': 'Default proxy',
   '渠道和账号可以单独设。留空是不用代理。': 'Channels and accounts can have their own. Empty means no proxy.',

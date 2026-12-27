@@ -79,8 +79,13 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
+log = { version = "0.4", features = ["std"] }
 memchr = "2"
 notify = { path = "plugins/notify", optional = true }
+nsh-base = { version = "0.11", default-features = false }
+# woff-gate：不链接网络字体的解码器和 brotli 字典。面板只用系统字体。
+nsh-core = { version = "0.11", features = ["woff-gate"] }
+nsh-platform-windows = { version = "0.11", default-features = false }
 percent-encoding = "2"
 quota-forecast = { path = "plugins/quota-forecast", optional = true }
 regex-lite = "0.1"
@@ -93,7 +98,6 @@ tokio = { version = "1", default-features = false, features = ["io-util", "macro
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
-webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -122,6 +126,21 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+# 只有托盘面板用的 crate 按体积编译。转发路径上的 crate 一个都不能写进来，它们仍是 3。
+[profile.release.package]
+crossbeam-channel = { opt-level = "z" }
+fdeflate = { opt-level = "z" }
+icu_normalizer = { opt-level = "z" }
+idna = { opt-level = "z" }
+image = { opt-level = "z" }
+miniz_oxide = { opt-level = "z" }
+nsh-base = { opt-level = "z" }
+nsh-core = { opt-level = "z" }
+nsh-engine = { opt-level = "z" }
+nsh-platform-windows = { opt-level = "z" }
+taffy = { opt-level = "z" }
+url = { opt-level = "z" }
 
 [profile.dev]
 debug = "line-tables-only"
