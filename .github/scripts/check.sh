@@ -24,8 +24,10 @@ toolchain() {
     bash .github/scripts/toolchain.sh
     if ! cmp "$installed" "$rust/installed"; then
       rm -rf "$rust"
-      mkdir -p "$rust"
-      cp -r "$home/toolchains/stable-x86_64-pc-windows-msvc/"{bin,lib} "$rust"
+      mkdir -p "$rust/lib/rustlib"
+      # 预装的还有别的平台的标准库，用不上。
+      cp -r "$home/toolchains/stable-x86_64-pc-windows-msvc/bin" "$rust"
+      cp -r "$home/toolchains/stable-x86_64-pc-windows-msvc/lib/rustlib/x86_64-pc-windows-msvc" "$rust/lib/rustlib"
       cp "$installed" "$rust/installed"
       PATH=$rust/bin:$PATH
       hash -r
