@@ -110,6 +110,28 @@ pub struct ModelConfig {
     pub tiers: Vec<ModelTier>,
 }
 
+/// 更新查哪一类版本。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Release,
+    Prerelease,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UpdateConfig {
+    pub channel: UpdateChannel,
+    /// 启动后和每 24 小时查一次。
+    pub auto: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> UpdateConfig {
+        UpdateConfig { channel: UpdateChannel::Release, auto: true }
+    }
+}
+
 /// 一个插件的开关和设置。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FeatureConfig {
@@ -141,6 +163,7 @@ pub struct Config {
     pub models: Vec<ModelConfig>,
     pub features: BTreeMap<String, FeatureConfig>,
     pub storage: StorageConfig,
+    pub update: UpdateConfig,
     /// 从 `[feature.ft-headers]` 读出来的规则。
     pub headers: HeaderRules,
 }
@@ -160,6 +183,7 @@ impl Default for Config {
             models: Vec::new(),
             features: BTreeMap::new(),
             storage: StorageConfig::default(),
+            update: UpdateConfig::default(),
             headers: HeaderRules::default(),
         }
     }
