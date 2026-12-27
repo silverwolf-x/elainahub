@@ -1,9 +1,8 @@
 // 界面文字只有这一张表：左边是中文，也是代码里写的那句；右边是英文。
 const EN = {
-  '没有检测过': 'Not checked',
-  '未见降智': 'No sign of a downgrade',
-  '可疑，等复测': 'Suspect, waiting for a check',
-  '有降智特征，已避开': 'Shows downgrade signs, avoided',
+  '{0}（手动放回）': '{0} (by hand)',
+  '这个账号用客户端自己的登录，不拿它检测': 'This account uses the client\'s own login and is not checked',
+  '检测要用 gpt-6.3-astra（判定规则只在这个模型上验证过），这个渠道的模型列表里没有它': 'The check needs gpt-6.3-astra (the rules are only verified on it), which is not in this channel\'s model list',
   '账号 {0}：{1} → {2}': 'Account {0}: {1} → {2}',
   '客户端请求': 'Client requests',
   '探测': 'Probe',
@@ -402,8 +401,6 @@ const EN = {
   '花费未知': 'cost unknown',
   '看请求记录': 'View requests',
   '正常': 'Normal',
-  '像是降智了': 'Looks downgraded',
-  '还不知道': 'Unknown',
   '检测类': 'Detection',
   '选路': 'Routing',
   '转换': 'Conversion',

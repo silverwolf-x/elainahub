@@ -157,7 +157,7 @@ fn refuse(found: Option<(&Json, &Json)>) -> Option<String> {
     let models = list(&channel["models"]);
     let mut names = models.iter().chain(channel["aliases"].as_object().into_iter().flat_map(|a| a.values()));
     if !models.is_empty() && !names.any(|m| m.as_str().is_some_and(|m| same_model(m, MODEL))) {
-        return Some(format!("这个渠道的模型列表里没有 {MODEL}，规则只对它有效"));
+        return Some(format!("检测要用 {MODEL}（判定规则只在这个模型上验证过），这个渠道的模型列表里没有它"));
     }
     None
 }
@@ -343,7 +343,12 @@ impl Guard {
                     // 用户自己测出来的结论留着，只是不再自动测。
                     account.next_ms = 0;
                 } else {
+                    let before = account.state;
                     account.step(&Event::Release, now, &settings.pace);
+                    if account.state != before {
+                        let text = format!("账号 {id}：{} → {}", before.name(), account.state.name());
+                        self.host.note(0, &text);
+                    }
                 }
                 save(id, account, now, out);
                 continue;
@@ -372,8 +377,13 @@ impl Guard {
         let settings = self.settings.get();
         if view.name.text() == Some("release") {
             if let Some(account) = book.accounts.get_mut(&id) {
+                let before = account.state;
                 account.step(&Event::Release, now, &settings.pace);
                 save(id, account, now, out);
+                if account.state != before {
+                    let text = format!("账号 {id}：手动放回，{} → {}", before.name(), account.state.name());
+                    self.host.note(0, &text);
+                }
             }
             book.runs.remove(&id);
             self.publish(&book);
@@ -421,6 +431,7 @@ impl Guard {
                     "account_id": id, "state": a.state.name(), "avoided": a.state == State::Degraded,
                     "signals": a.signals, "checked_ms": a.checked_ms, "next_ms": a.next_ms, "last": a.last,
                     "checking": book.runs.contains_key(&id),
+                    "blocked": refuse(Some((channel, account))),
                 }));
             }
         }
