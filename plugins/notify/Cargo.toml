@@ -1,0 +1,16 @@
+[package]
+name = "notify"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "出问题时弹系统通知"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }
+serde_json = "1"
