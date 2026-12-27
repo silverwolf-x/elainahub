@@ -3,6 +3,7 @@
 //! 文件是 `{名字: Secret}` 的 JSON，整体用 DPAPI 加密，换电脑或 Windows 账户就解不开。
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
@@ -264,8 +265,12 @@ impl Secrets {
 
     /// 把见过的每个密钥换成 `[redacted]`。
     pub fn mask(&self, text: String) -> String {
-        // 倒序：一个密钥是另一个的开头时，先遮长的。
-        mask(text, read(&self.seen).iter().rev().map(String::as_str))
+        self.mask_with(text, &[])
+    }
+
+    /// 同上，另外再遮住 `more` 里的值。
+    pub fn mask_with(&self, text: String, more: &[String]) -> String {
+        mask(text, read(&self.seen).iter().chain(more))
     }
 
     /// 只遮 JSON 里的文字值，不会弄坏结构。
@@ -294,8 +299,36 @@ fn apply(slots: &mut Slots, changes: Vec<(String, Option<Secret>)>) {
     }
 }
 
-pub(crate) fn mask<'a>(text: String, known: impl Iterator<Item = &'a str>) -> String {
-    known.fold(text, |text, value| if text.contains(value) { text.replace(value, "[redacted]") } else { text })
+/// 先在原文上找出全部命中，合并重叠的，再一次换掉。逐个替换会漏：短的先换掉，长的就只剩半截认不出来。
+/// 时间 O(文字长 × 密钥数)。
+fn mask<'a>(text: String, known: impl Iterator<Item = &'a String>) -> String {
+    let mut hits: Vec<Range<usize>> = Vec::new();
+    for value in known.filter(|v| !v.is_empty()) {
+        let mut from = 0;
+        while let Some(at) = text.get(from..).and_then(|rest| rest.find(value.as_str())) {
+            let start = from + at;
+            hits.push(start..start + value.len());
+            // 只前进一个字符，自己和自己重叠的也要找到。
+            from = text.ceil_char_boundary(start + 1);
+        }
+    }
+    if hits.is_empty() {
+        return text;
+    }
+    hits.sort_by_key(|hit| hit.start);
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for hit in hits {
+        if hit.start >= done {
+            out.push_str(&text[done..hit.start]);
+            if hit.start > done || done == 0 {
+                out.push_str("[redacted]");
+            }
+        }
+        done = done.max(hit.end);
+    }
+    out.push_str(&text[done..]);
+    out
 }
 
 fn values(secret: &Secret) -> impl Iterator<Item = &str> {
@@ -347,7 +380,6 @@ fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
         Ok(copy)
     }
 }
-
 
 /// v0.1 把每个密钥单独加密成十六进制。
 pub(crate) fn open_v1(sealed: &str) -> Result<String, String> {
