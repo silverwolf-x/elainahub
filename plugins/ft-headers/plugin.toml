@@ -32,7 +32,7 @@ label = { zh = "不认识的响应头：value 存原值，length 只存长度", 
 key = "unknown_request"
 type = "choice"
 choices = ["value", "length"]
-default = "length"
+default = "value"
 label = { zh = "不认识的请求头：value 存原值，length 只存长度", en = "Unknown request headers: store the value or only its length" }
 
 [[setting]]

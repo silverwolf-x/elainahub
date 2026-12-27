@@ -113,7 +113,9 @@ impl HeaderSet {
             if is_reference(value) {
                 return Err(AuthError::Failed(format!("自定义头 {name} 的值取不出来，请重新填写")));
             }
-            let value = HeaderValue::from_str(value).map_err(|_| wrong())?;
+            let mut value = HeaderValue::from_str(value).map_err(|_| wrong())?;
+            // 落盘时按密钥遮住。
+            value.set_sensitive(true);
             Ok((name.parse::<HeaderName>().map_err(|_| wrong())?, value))
         });
         Ok(HeaderSet { version, auth, extra: extra.collect::<Result<_, AuthError>>()? })
