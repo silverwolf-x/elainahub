@@ -211,17 +211,14 @@ impl Cost {
             return Ok(None);
         }
         // 按上游报的档位计价，没报才看请求里写的。
-        let tier = [t.tier_reported, t.tier_sent].iter().find_map(Str::text).map_or(Tier::Standard, |name| Tier::known(name).unwrap_or(Tier::Standard));
+        let tier = [t.tier_reported, t.tier_sent]
+            .iter()
+            .find_map(Str::text)
+            .map_or(Tier::Standard, |name| Tier::known(name).unwrap_or(Tier::Standard));
         let n = &t.tokens;
         let context = n.input.saturating_add(n.cache_read).saturating_add(n.cache_write);
         let terms = Terms { tier, context, time_ms: view.time_ms };
-        let blank = Bill {
-            channel: t.channel,
-            account: t.account,
-            cost: None,
-            price: None,
-            state: State::Unknown,
-        };
+        let blank = Bill { channel: t.channel, account: t.account, cost: None, price: None, state: State::Unknown };
         let bill = self.bill(t.model_sent.text().unwrap_or_default(), n, terms, blank, out)?;
         out.row(
             "",
@@ -274,13 +271,8 @@ impl Plugin for Cost {
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
         if view.detail_lost > 0 {
             let model = view.request.model.text().unwrap_or_default();
-            let blank = Bill {
-                channel: view.channel,
-                account: view.account,
-                cost: None,
-                price: None,
-                state: State::Unknown,
-            };
+            let blank =
+                Bill { channel: view.channel, account: view.account, cost: None, price: None, state: State::Unknown };
             // 合起来的用量超过长上下文的门槛，不说明单个请求超过。档位也不知道。都按标准价。
             let terms = Terms { tier: Tier::Standard, context: 0, time_ms: view.time_ms };
             let bill = self.bill(model, &view.tokens, terms, blank, out)?;
