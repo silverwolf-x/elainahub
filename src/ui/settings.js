@@ -178,7 +178,7 @@ function updateBody(data) {
     data.error && h('div.note.error', { role: 'alert' }, h('div', data.error)),
     data.newer && h('section.box.pad.stack', h('h3', data.latest, data.prerelease && [' ', badge(t('预发布'), 'calm')]),
       releaseNotes(data.notes),
-      h('div.row', data.installed && data.asset ? action(t('安装 {0}', data.latest), 'update-install', () => api('POST', 'update/install'), { kind: 'primary', ok: t('安装程序已启动，网关会自动关闭。') })
+      h('div.row', data.installed && data.asset ? action(t('安装 {0} 并关闭网关', data.latest), 'update-install', () => api('POST', 'update/install'), { kind: 'primary', ok: t('安装程序已启动，网关会自动关闭。') })
         : data.asset?.url ? outside(data.asset.url, t('下载便携版')) : null,
       data.url && outside(data.url, t('发布页'))),
       data.installed && data.asset && h('p.sub', t('安装时网关会关闭，正在进行的请求会中断。')),

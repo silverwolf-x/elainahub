@@ -51,7 +51,8 @@ function guardLine(account, found) {
   };
   return [h('div.row', badge(found.avoided ? t('{0}，已避开', word) : word, found.state === 'degraded' ? 'bad' : ''),
     found.checking ? h('span.sub', { role: 'status' }, t('正在检测…')) : action(t('检测降智'), key, act('check'), { kind: 'quiet' }),
-    !found.checking && found.checked_ms > 0 && h('span.sub', t('查于 {0}', moment(found.checked_ms))), found.avoided && action(t('放回'), key, act('release'), { kind: 'quiet' })), trouble(key)];
+    !found.checking && found.checked_ms > 0 && h('span.sub', t('查于 {0}', moment(found.checked_ms))),
+    !found.checking && found.last?.requests > 0 && h('span.sub', t('发了 {0} 个请求', found.last.requests)), found.avoided && action(t('放回'), key, act('release'), { kind: 'quiet' })), trouble(key)];
 }
 
 function accountRow(channel, account, guard) {
