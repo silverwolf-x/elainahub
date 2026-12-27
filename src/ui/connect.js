@@ -125,9 +125,30 @@ function snippets(client) {
       h('div', h('button', { disabled: busy('snippet') || !client.usable, onclick: () => run('snippet', async () => copy(text(await keyOf(client.id)))) }, t('复制')))))));
 }
 
-function settingsPage() {
+function phoneSteps({ key, addresses, error }) {
   const port = state.listen.split(':').at(-1);
-  const wide = state.listen.startsWith('0.0.0.0');
+  const change = method => () => run('phone', async () => {
+    cache.get('phone').data = await api(method, 'phone');
+  });
+  const asked = async (title, text, yes, method, danger = true) => await ask({ title, text, yes, danger }) && change(method)();
+  const allowed = address => state.allowed_hosts.includes(address);
+  return h('ol.steps',
+    h('li', state.listen.startsWith('0.0.0.0') ? [t('监听地址已经放开。'), state.address !== state.listen && t('重启 elainahub 后生效。')] : [t('让局域网能连进来：'), ' ', action(t('改成 0.0.0.0:{0}', port), 'wide', async () => {
+      if (await ask({ title: t('让局域网能连进来'), text: t('同一网络里的设备都能连到网关。没有密钥的人用不了，但内容是明文传的，只在信得过的网络里开。'), yes: t('打开'), danger: false })) await configure({ '/server/listen': '0.0.0.0:' + port });
+    }), trouble('wide')]),
+    h('li', key ? h('div.row', h('span', t('手机口令已经生成，重启后还能用。')),
+      h('button', { disabled: busy('phone'), onclick: () => asked(t('换一把'), t('旧的链接马上失效，手机要用新的链接打开。'), t('换一把'), 'POST') }, t('换一把')),
+      h('button.danger', { disabled: busy('phone'), onclick: () => asked(t('作废手机口令'), t('手机马上打不开这个页面。'), t('作废'), 'DELETE') }, t('作废')))
+      : h('button', { disabled: busy('phone'), onclick: () => asked(t('生成手机口令'), t('拿到链接的人能改所有设置。它一直有效，直到你换一把或作废。'), t('生成'), 'POST', false) }, t('生成手机口令'))),
+    h('li', h('div.tight', t('允许这台电脑的地址，再把链接发到手机上打开：'),
+      error && h('div.note.error', h('div', error)),
+      !error && !addresses.length && h('p.dim', t('没找到局域网地址。先连上网络。')),
+      addresses.map(address => h('div.row', { key: address }, h('span.mono', address),
+        allowed(address) ? h('button', { disabled: !key, title: key ? '' : t('先生成手机口令'), onclick: () => copy('http://' + address + ':' + port + '/#t=' + key) }, t('复制链接'))
+          : h('button', { disabled: busy('phone'), onclick: () => run('phone', () => configure({ '/server/allowed_hosts': [...state.allowed_hosts, address] })) }, t('允许')))))));
+}
+
+function settingsPage() {
   return [
     h('section.box.pad.stack', h('h2', t('窗口和网络')), form('server', [
       { path: '/window/close_to_tray', type: 'bool', label: t('关窗口时留在托盘'), value: state.close_to_tray },
@@ -135,12 +156,7 @@ function settingsPage() {
       { path: '/server/proxy', type: 'text', label: t('总代理'), value: state.proxy, placeholder: 'http://127.0.0.1:7890', hint: t('渠道和账号可以单独设。留空是不用代理。') },
       { path: '/server/allowed_hosts', type: 'list', label: t('还可以用哪些地址打开'), value: state.allowed_hosts, hint: t('一行一个，比如 192.168.1.5。不写的话，手机打不开这个页面。') },
     ])),
-    h('section.box.pad.tight', { key: 'phone' }, h('h2', t('在手机上看')), h('ol.steps',
-      h('li', wide ? t('监听地址已经放开。') : [t('让局域网能连进来：'), ' ', action(t('改成 0.0.0.0:{0}', port), 'wide', async () => {
-        if (await ask({ title: t('让局域网能连进来'), text: t('同一网络里的设备都能连到网关。没有密钥的人用不了，但内容是明文传的，只在信得过的网络里开。'), yes: t('打开'), danger: false })) await configure({ '/server/listen': '0.0.0.0:' + port });
-      }), trouble('wide')]),
-      h('li', t('在上面「还可以用哪些地址打开」里写上这台电脑的局域网地址，保存，然后重启 elainahub。')),
-      h('li', t('复制下面这一段，把前面换成你的地址，在手机浏览器里打开。每次重启都会变。拿到它的人能改所有设置。'), h('div', h('button', { onclick: () => copy('http://192.168.1.5:' + port + '/#t=' + token) }, t('复制带口令的链接')))))),
+    h('section.box.pad.tight', { key: 'phone' }, h('h2', t('在手机上看')), trouble('phone'), show('phone', phoneSteps, { every: 30000 })),
     h('section.box.pad.row', h('h2.grow', t('界面语言')), languagePicker()),
     h('p.sub', 'elainahub ' + state.version + ' · SQLite ' + state.sqlite),
   ];

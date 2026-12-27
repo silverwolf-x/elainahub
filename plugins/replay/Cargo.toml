@@ -1,0 +1,16 @@
+[package]
+name = "replay"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "把失败的请求原样发给另一个渠道，看结果有没有不同"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }
+serde_json = { version = "1", features = ["raw_value"] }
