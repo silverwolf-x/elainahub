@@ -49,7 +49,7 @@ impl Route {
 
     /// 选下一个没试过的账号。`tried` 是试过的账号编号。没有可用的就返回最早恢复时间，0 表示不知道。
     /// 开始时就在冷却的跳过，记进 `skipped`；全在冷却就试最早恢复的那一个。
-    /// 请求途中才进冷却的仍然试，那是别的请求造成的。时间 O(候选数)。
+    /// 第一次选要看完全部候选，才分得清谁是开始时就在冷却。途中才进冷却的仍然试，那是别的请求造成的。时间 O(候选数)。
     pub fn next(
         &self,
         _req: &RequestState,
@@ -58,12 +58,14 @@ impl Route {
         now_ms: i64,
         skipped: &mut Vec<(u32, Box<str>)>,
     ) -> Result<Pick, i64> {
+        let mut ready = None;
         let mut soonest: Option<(i64, &Target)> = None;
         for target in &self.0 {
             if tried.contains(&target.account.id) {
                 continue;
             }
             match target.account.cooling(now_ms) {
+                None if tried.is_empty() => ready = ready.or(Some(target)),
                 None => return Ok(target.pick("tier")),
                 Some(until) => {
                     if tried.is_empty() {
@@ -77,7 +79,7 @@ impl Route {
                 }
             }
         }
-        soonest.map(|(_, target)| target.pick("tier")).ok_or(0)
+        ready.or(soonest.map(|(_, target)| target)).map(|target| target.pick("tier")).ok_or(0)
     }
 }
 
