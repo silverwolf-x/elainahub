@@ -228,6 +228,9 @@ pub struct OAuthTokens {
     pub subject: String,
     pub email: String,
     pub plan: String,
+    /// 刚导入时那个刷新令牌的摘要。刷新之后靠它认出同一个文件又导入了一次。
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +267,16 @@ pub struct QuotaWindow {
     pub seen_at_ms: i64,
 }
 
+/// 账号的一部分暂时不能用：某个地址，或某个模型。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LimitView {
+    /// 给人看的范围。
+    pub what: String,
+    pub until_ms: i64,
+    pub rule: u8,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AccountView {
     pub id: u32,
@@ -281,6 +294,10 @@ pub struct AccountView {
     /// 代理里的密码已遮住。
     pub proxy: String,
     pub status: AccountStatus,
+    /// 只影响一部分请求的冷却，整个账号仍可用。
+    pub limited: Vec<LimitView>,
+    /// 要让用户知道的问题，比如令牌没能保存。空串表示没有。
+    pub notice: String,
     pub windows: Vec<QuotaWindow>,
     pub inflight: u32,
     pub token_expires_at_ms: Option<i64>,
@@ -369,7 +386,8 @@ pub struct Try {
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
     pub rule: u8,
-    /// 为什么选它：tier、prefer、avoid、replay、strip、refresh。
+    /// 为什么选它。选路给出 weighted、priority、least_used、least_inflight、prefer、avoid、guess、login；
+    /// 同一候选重试时是 replay、strip、refresh。
     pub why: &'static str,
     pub body_bytes: u64,
     /// 不含凭据。
@@ -469,6 +487,8 @@ pub struct RequestState {
     pub body_bytes: u64,
     /// 客户端请求头。
     pub headers: HeaderMap,
+    /// 客户端自带登录的 HMAC 前 64 位。0 表示没有带。
+    pub login: u64,
     /// 只在 `operation::MODELS` 时非空。
     pub models: Vec<String>,
 }
@@ -590,7 +610,10 @@ pub enum LoginStatus {
     Waiting {
         url: String,
         expires_at_ms: i64,
+        /// 在等浏览器跳回来。没在等时只能粘贴网址。
         listening: bool,
+        /// 要让用户知道的情况，比如哪个端口被占用。
+        note: String,
     },
     Done {
         account: u32,
