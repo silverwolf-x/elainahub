@@ -22,7 +22,8 @@ use tokio::time::{Instant, timeout_at};
 use crate::client_login::Login;
 use crate::config::Channel;
 use crate::outgoing::{
-    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri, wire_headers,
+    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
+    wire_headers,
 };
 use crate::plugins::Opening;
 use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
