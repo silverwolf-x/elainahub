@@ -107,6 +107,11 @@ impl Out {
         self.put(op::RESPOND, u64::from(status), content_type.into(), Str::new(body));
     }
 
+    /// request：和 [`Out::respond`] 一起用，让客户端过这么多秒再来。
+    pub fn retry_after(&self, seconds: u32) {
+        self.put(op::RETRY_AFTER, u64::from(seconds), Str::NONE, Str::NONE);
+    }
+
     /// pick：首选这个账号。
     pub fn prefer(&self, account: u32) {
         self.put(op::PREFER, u64::from(account), Str::NONE, Str::NONE);

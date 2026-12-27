@@ -124,15 +124,15 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     let late = plugins.end(&attempt, &Ended { committed: true, ..ended }).expect("end");
     writeln!(seen, "{again} {late}").expect("write");
 
-    let converter = plugins.converter(Protocol::Gemini, Protocol::Gemini).expect("converter");
+    let converter = plugins.converter(Protocol::Chat, Protocol::Chat).expect("converter");
     let opening = Opening {
-        from: Protocol::Gemini,
-        to: Protocol::Gemini,
+        from: Protocol::Chat,
+        to: Protocol::Chat,
         stream: true,
         req: &req,
         quirks: "{}",
         model: "used",
-        body: b"{\"contents\":[]}",
+        body: br#"{"messages":[],"model":"asked"}"#,
     };
     let (body, mut conversion) = converter.open(&opening).expect("open");
     let mut chunks = vec![body];
@@ -207,8 +207,15 @@ fn dll_and_builtin_behave_the_same() {
     let builtin = run("builtin", Path::new(""), &secrets);
     let dll = run("dll", &build_dll(), &secrets);
     assert_eq!(builtin, dll);
-    for wanted in ["used ", "pong", "x-sample", "true false", "event: delta", "内部错误：设置要求 pick 出错"]
-    {
+    for wanted in [
+        "used ",
+        "pong",
+        "x-sample",
+        "true false",
+        r#"\"model\":\"used\""#,
+        "event: delta",
+        "内部错误：设置要求 pick 出错",
+    ] {
         assert!(builtin.contains(wanted), "缺少 {wanted}：\n{builtin}");
     }
     assert!(!builtin.contains(SECRET));

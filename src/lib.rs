@@ -123,6 +123,7 @@ impl Snapshot {
 }
 
 pub(crate) struct App {
+    pub(crate) data_dir: PathBuf,
     file: Mutex<ConfigFile>,
     snapshot: RwLock<Arc<Snapshot>>,
     pub(crate) secrets: Arc<Secrets>,
@@ -386,6 +387,7 @@ impl Gateway {
         let snapshot = Snapshot::new(config, routes, plugins, &secrets);
         snapshot.tune(&store);
         let app = Arc::new(App {
+            data_dir,
             snapshot: RwLock::new(Arc::new(snapshot)),
             file: Mutex::new(file),
             secrets,

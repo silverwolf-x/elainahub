@@ -191,7 +191,13 @@ impl Writer {
                 let go = paused.is_none();
                 lock(&self.shared.status).clean_paused = paused.unwrap_or_default();
                 self.old_logs(go);
-                if go { Step::Headers } else { Step::Trim }
+                if go {
+                    // 过期的冷却只在同一个账号再出事时才会被盖掉，删掉的账号就永远留着。
+                    db.run("DELETE FROM health_state WHERE disabled = 0 AND until_ms <= ?1", &[Value::Int(now)])?;
+                    Step::Headers
+                } else {
+                    Step::Trim
+                }
             }
             Step::Headers => {
                 let gone = delete_headers(db, header_key(id_at(before(self.headers.keep_days)), 0))?;

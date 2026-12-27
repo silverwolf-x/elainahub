@@ -41,6 +41,11 @@ pub(super) fn usage(row: &Stmt<'_>, at: i32) -> Usage {
     }
 }
 
+fn protocol(row: &Stmt<'_>, at: i32) -> Option<Protocol> {
+    let known = Protocol::ALL.into_iter().find(|p| *p as i64 == row.int(at));
+    known.filter(|_| !row.is_null(at))
+}
+
 fn usage_state(code: i64) -> UsageState {
     let known = [UsageState::Complete, UsageState::Partial];
     known.into_iter().find(|s| state_code(*s) == code).unwrap_or(UsageState::Missing)
@@ -116,7 +121,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
     RequestView {
         id: small(row, 0),
         time_ms: row.int(0) >> 10,
-        protocol: Protocol::ALL.into_iter().find(|p| *p as i64 == row.int(1)).unwrap_or(Protocol::Chat),
+        protocol: protocol(row, 1).unwrap_or(Protocol::Chat),
         channel: row.text(2),
         model: row.text(3),
         reported_model: row.text(4),
@@ -126,7 +131,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         stream: row.int(8) != 0,
         aborted: [outcome::CANCELED, outcome::INCOMPLETE].map(i64::from).contains(&row.int(9)),
         gw_us: small(row, 10),
-        ttft_ms: small(row, 11),
+        ttft_ms: maybe(row, 11),
         duration_ms: small(row, 12),
         error: row.text(13),
         usage: usage(row, 14),
@@ -148,7 +153,7 @@ fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<Vec<(u8, [HeaderLi
 }
 
 fn list(db: &Db, f: &RequestFilter) -> Result<Vec<RequestView>, DbError> {
-    // 带上 <> 0 才用得到 request_err 索引。
+    // 带上 <> 0 才用得到 request_outcome 索引。
     let outcome = if f.outcome == Some(outcome::OK) { "r.outcome = ?" } else { "r.outcome <> 0 AND r.outcome = ?" };
     let number = |v: Option<i64>| v.map(Value::Int);
     let given = [
@@ -194,7 +199,7 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let mut all: HashMap<u8, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
         "SELECT a.seq, c.name, k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
-         a.channel_id, a.account_id, a.body_bytes, {TOKENS} FROM attempt a
+         a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol FROM attempt a
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
          WHERE a.request_id = ?1 ORDER BY a.seq"
@@ -220,6 +225,7 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
             req_headers,
             res_headers,
             stream_headers,
+            protocol: protocol(r, 19),
         }
     })?;
     let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();
@@ -324,7 +330,7 @@ impl Store {
         })
     }
 
-    /// 新的在前。按编号翻页是 O(log n + limit)；按模型、渠道筛选要往回扫，至多 O(n)。
+    /// 新的在前。按编号或失败的结果翻页是 O(log n + limit)；按模型、渠道筛选要往回扫，至多 O(n)。
     pub fn list(&self, filter: &RequestFilter) -> Result<Vec<RequestView>, DbError> {
         self.read(|db| list(db, filter))
     }
