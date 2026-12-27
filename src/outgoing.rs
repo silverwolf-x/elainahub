@@ -2,7 +2,10 @@
 use bytes::Bytes;
 use hyper::Uri;
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
+use serde_json::Value;
 
+use crate::config::Channel;
+use crate::discover;
 use crate::types::Protocol;
 
 pub(crate) const HOP_BY_HOP: [&str; 8] = [
@@ -21,6 +24,17 @@ const TURN_STATE: &str = "x-codex-turn-state";
 /// 换协议时不能带过去的头。
 const NATIVE_PREFIXES: [&str; 7] =
     ["anthropic-", "openai-", "x-stainless-", "x-codex-", "x-claude-", "x-goog-", "content-type"];
+
+/// 转换插件要知道的渠道信息：预设里的怪癖，加上厂商名。通用预设说不出是哪家，就不写厂商。O(怪癖数)。
+pub(crate) fn quirks(channel: &Channel) -> String {
+    let id = if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset };
+    let Some(preset) = discover::preset(id) else { return "{}".into() };
+    let mut all = preset.quirks.clone();
+    if !id.ends_with("-compatible") {
+        all.insert("vendor".into(), id.as_str().into());
+    }
+    Value::Object(all).to_string()
+}
 
 /// `fresh` 表示不用连接池里的旧连接。端口前补一个 0，地址不变，但连接池当它是另一个地址。
 pub(crate) fn upstream_uri(url: &str, fresh: bool, headers: &mut HeaderMap) -> Result<Uri, String> {

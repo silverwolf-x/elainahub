@@ -613,6 +613,13 @@ impl Plugins {
         Some(Converter(plugin.clone()))
     }
 
+    /// 装了但没启用、能转换这个协议的插件。会看一遍插件目录，只在请求已经失败时用。
+    pub fn idle_converter(&self, from: Protocol) -> Option<String> {
+        let mut known = self.known().into_iter();
+        let idle = |id: &str| self.running(id).is_err();
+        known.find(|m| m.pairs.iter().any(|(f, t)| *f == from && t != f) && idle(&m.id)).map(|m| m.id.clone())
+    }
+
     /// 在写线程上、一批请求共用的事务里调用。
     pub fn record(&self, record: &Parsed, tx: &Tx<'_>) -> Vec<PluginError> {
         let mut errors = Vec::new();

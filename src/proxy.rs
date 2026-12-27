@@ -21,10 +21,11 @@ use memchr::memmem;
 use tokio::time::{Instant, timeout_at};
 
 use crate::client_login::Login;
-use crate::outgoing::{HOP_BY_HOP, escaped, native_path, outgoing_headers, translate_headers, upstream_uri};
+use crate::config::Channel;
+use crate::outgoing::{HOP_BY_HOP, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri};
 use crate::plugins::Opening;
 use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
-use crate::route::{MAX_TRIES, Pick, Route};
+use crate::route::{CLOSED, MAX_TRIES, Pick, Route};
 use crate::rules::{self, Lost, Seen, classify};
 use crate::scan::{self, Scan};
 use crate::server::{Body, error_reply};
@@ -468,7 +469,7 @@ impl Flow<'_> {
             return self.refuse(message);
         }
 
-        let (mut path, body, pipe) = match self.outgoing_body(target, &model_sent).await {
+        let (mut path, body, pipe) = match self.outgoing_body(&channel, target, &model_sent).await {
             Ok(prepared) => prepared,
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
@@ -929,7 +930,12 @@ impl Flow<'_> {
     }
 
     /// 发给上游的路径、正文，以及响应怎么变回来。
-    async fn outgoing_body(&mut self, target: Protocol, model: &str) -> Result<(String, SendBody, Pipe), Unsendable> {
+    async fn outgoing_body(
+        &mut self,
+        channel: &Channel,
+        target: Protocol,
+        model: &str,
+    ) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
         let converter = plugins.converter(self.protocol, target);
@@ -955,8 +961,9 @@ impl Flow<'_> {
             if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
+                let quirks = quirks(channel);
                 let opening =
-                    Opening { from: self.protocol, to: target, stream, req, quirks: "{}", model, body: &whole };
+                    Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole };
                 match converter.open(&opening) {
                     Ok((body, conversion)) => {
                         let path = if same { path } else { native_path(target, model, stream) };
@@ -1007,11 +1014,16 @@ impl Flow<'_> {
         let mut reasons: Vec<&str> = skipped.iter().map(|(_, why)| &**why).collect();
         reasons.sort_unstable();
         reasons.dedup();
+        let idle = (status == StatusCode::BAD_REQUEST).then(|| self.snapshot.plugins.idle_converter(self.protocol));
         let message = match until - now {
             _ if status == StatusCode::UNAUTHORIZED => "这个渠道需要客户端自己登录".to_owned(),
             wait @ 1.. => format!("能用的账号都在冷却，最早 {} 秒后恢复", (wait + 999) / 1000),
             _ if reasons.is_empty() => "没有可用的账号".to_owned(),
             _ => format!("没有可用的账号：{}", reasons.join("；")),
+        };
+        let message = match idle.flatten() {
+            Some(plugin) if reasons.contains(&CLOSED) => format!("{message}。请在插件页启用 {plugin}"),
+            _ => message,
         };
         let mut response = reject(self.log, status, message);
         if let Some(after) = retry_after {

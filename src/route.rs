@@ -18,6 +18,8 @@ use crate::{discover, now_ms, oauth, rules};
 
 /// 一次请求最多尝试几次。
 pub const MAX_TRIES: usize = 4;
+/// 跳过的原因里唯一能靠启用插件解决的。
+pub(crate) const CLOSED: &str = "要转换协议，但转换插件没有启用";
 /// 没有可用的账号时，每个请求最多等这么久。
 const WAIT: Duration = Duration::from_secs(5);
 /// Claude Code 只显示名字里有 claude 的模型，列表里给别的模型加上这个前缀。
@@ -320,7 +322,7 @@ impl Route {
                 return Some(Skip::Never("这个操作不能转换协议"));
             }
             if !(ask.converts)(seat.protocol) {
-                return Some(Skip::Never("要转换协议，但转换插件没有启用"));
+                return Some(Skip::Never(CLOSED));
             }
         }
         let holds = |b: &Block| b.sure || !guess;
@@ -335,7 +337,8 @@ impl Route {
         seat.account.full(seat.concurrency, seat.rpm, now_ms).map(|until| Skip::Account(Unfit::Full(until)))
     }
 
-    /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，其余 503。O(候选数)。
+    /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
+    /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
         let ask = Ask { req, tried: &[], now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
         let (mut limited, mut login, mut other) = (false, false, false);
@@ -357,6 +360,7 @@ impl Route {
         match (limited, login, other) {
             (true, _, false) => StatusCode::TOO_MANY_REQUESTS,
             (false, true, false) => StatusCode::UNAUTHORIZED,
+            (false, false, false) => StatusCode::BAD_REQUEST,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
