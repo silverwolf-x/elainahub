@@ -133,31 +133,52 @@ fn restore(row: &Stmt<'_>, plugins: &Arc<Plugins>) -> Result<Parsed, String> {
     Ok(p)
 }
 
-/// 补算最旧的一批，返回要不要接着算下一批。出错就停：那条排到最后，下次清理再试，免得插件因此被停用。
-pub(super) fn settle(db: &Db, plugins: &Arc<Plugins>) -> Result<(bool, Vec<PluginError>), DbError> {
+/// 补算一批的结果。
+#[derive(Default)]
+pub(super) struct Settled {
+    /// 算成了几条。
+    pub done: usize,
+    /// 要不要接着算下一批。
+    pub more: bool,
+    pub errors: Vec<PluginError>,
+}
+
+/// 补算最旧的一批。出错就停：那条排到最后，下次清理再试，免得插件因此被停用。
+pub(super) fn settle(db: &Db, plugins: &Arc<Plugins>) -> Result<Settled, DbError> {
     let sql = "SELECT id, time_ms, request_id, channel_id, account_id, model, client, n, detail
         FROM unbilled ORDER BY id LIMIT ?1";
     let rows = db.rows(sql, &[Value::Int(CHUNK as i64)], |r| (r.int(0), restore(r, plugins)))?;
     if rows.is_empty() {
-        return Ok((false, Vec::new()));
+        return Ok(Settled::default());
     }
     db.transaction(|tx| {
+        let mut all = Settled::default();
         for (id, owed) in &rows {
-            let failed = match owed {
-                Ok(p) => plugins.price(p, tx),
-                Err(why) => Some(why.clone()),
+            let (failed, mut errors) = match owed {
+                Ok(p) => {
+                    let got = plugins.price(p, tx);
+                    (got.unbilled, got.errors)
+                }
+                Err(why) => (true, vec![PluginError { plugin: PRICES.to_owned(), reason: why.clone() }]),
             };
             if !tx.in_transaction() {
                 return Err(DbError::new(13, "磁盘满或读写出错，这一批已回滚"));
             }
-            if let Some(reason) = failed {
+            if failed {
                 let last = "UPDATE unbilled SET id = (SELECT max(id) + 1 FROM unbilled) WHERE id = ?1";
                 tx.run(last, &[Value::Int(*id)])?;
-                let reason = format!("补算花费失败，下次清理再试：{reason}");
-                return Ok((false, vec![PluginError { plugin: PRICES.to_owned(), reason }]));
+                let why = errors.iter_mut().find(|e| e.plugin == PRICES).map(|e| std::mem::take(&mut e.reason));
+                let why = why.unwrap_or_else(|| "插件没在运行".into());
+                let reason = format!("补算花费失败，下次清理再试：{why}");
+                all.errors.push(PluginError { plugin: PRICES.to_owned(), reason });
+                return Ok(all);
             }
+            // 价钱已经算成，跟着它走的插件（预算）没记上：不拖住补算，只报出来。
+            all.errors.append(&mut errors);
+            all.done += 1;
             tx.run("DELETE FROM unbilled WHERE id = ?1", &[Value::Int(*id)])?;
         }
-        Ok((rows.len() == CHUNK, Vec::new()))
+        all.more = rows.len() == CHUNK;
+        Ok(all)
     })
 }

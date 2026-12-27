@@ -773,17 +773,15 @@ impl Plugins {
 
     /// 在写线程上、一批请求共用的事务里调用。
     pub fn record(&self, record: &Parsed, tx: &Tx<'_>) -> Recorded {
-        self.tell(record, tx, None)
+        self.tell(record, tx, false)
     }
 
-    /// 只让花费插件再算一次。返回没算成的原因。
-    pub(crate) fn price(&self, record: &Parsed, tx: &Tx<'_>) -> Option<String> {
-        let done = self.tell(record, tx, Some(PRICES));
-        let why = done.errors.into_iter().next().map(|e| e.reason);
-        done.unbilled.then(|| why.unwrap_or_else(|| "插件没在运行".into()))
+    /// 补算一次尝试的花费：让花费插件再算，再告诉跟着花费走的插件（预算）。
+    pub(crate) fn price(&self, record: &Parsed, tx: &Tx<'_>) -> Recorded {
+        self.tell(record, tx, true)
     }
 
-    fn tell(&self, record: &Parsed, tx: &Tx<'_>, only: Option<&str>) -> Recorded {
+    fn tell(&self, record: &Parsed, tx: &Tx<'_>, late: bool) -> Recorded {
         let mut done = Recorded { errors: Vec::new(), unbilled: self.prices_wanted() };
         if self.record.is_empty() {
             return done;
@@ -797,11 +795,12 @@ impl Plugins {
         let request = view::recorded_request(record);
         // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
         let everyone = record.origin.is_client();
-        let asked = |p: &&Arc<Instance>| only.is_none_or(|id| p.id() == id);
+        let asked = |p: &&Arc<Instance>| !late || p.id() == PRICES || p.manifest.late_costs;
         let wants = |p: &&Arc<Instance>| !p.stopped() && (everyone || p.manifest.plugin_requests);
         for plugin in self.record.iter().filter(asked).filter(wants) {
             let Some(hook) = plugin.vtable.record else { continue };
-            let view = view::record(record, &request, (tries, &protocols, &officials), plugin.manifest.needs_body());
+            let view =
+                view::record(record, &request, (tries, &protocols, &officials), plugin.manifest.needs_body(), late);
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))

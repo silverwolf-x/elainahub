@@ -69,13 +69,16 @@ columns = [
 key = ["hour", "channel_id", "account_id", "model", "client"]
 add = ["n", "cost_nano", "n_unpriced", "n_unknown", "n_incomplete", "n_estimated"]
 
+# 出错没算成的在主程序的 unbilled 表里，合计都把它们算进“未定价”。?3 把时间换成本机日期。
 [[view]]
 slot = "overview"
 label = { zh = "最近一天的花费（按官方美元价）", en = "Cost on the latest day (at official USD prices)" }
 sql = """
 SELECT date(day * 86400, 'unixepoch') AS date, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
   sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown
-FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 GROUP BY day ORDER BY day DESC LIMIT 1"""
+FROM (SELECT hour, channel_id, account_id, model, day, cost_nano, n, n_unpriced, n_unknown, n_incomplete, n_estimated FROM ft_cost_hourly
+  UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, (time_ms + ?3) / 86400000, 0, n, n, 0, 0, 0 FROM unbilled)
+WHERE hour >= ?2 / 3600000 GROUP BY day ORDER BY day DESC LIMIT 1"""
 columns = [
     { key = "date", kind = "text", label = { zh = "日期", en = "Date" } },
     { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
@@ -114,7 +117,9 @@ sql = """
 SELECT model, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
   sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
   sum(n_estimated) AS estimated
-FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 AND channel_id = ?1 GROUP BY model ORDER BY usd DESC, model"""
+FROM (SELECT hour, channel_id, account_id, model, day, cost_nano, n, n_unpriced, n_unknown, n_incomplete, n_estimated FROM ft_cost_hourly
+  UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, (time_ms + ?3) / 86400000, 0, n, n, 0, 0, 0 FROM unbilled)
+WHERE hour >= ?2 / 3600000 AND channel_id = ?1 GROUP BY model ORDER BY usd DESC, model"""
 columns = [
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
@@ -132,7 +137,9 @@ sql = """
 SELECT model, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
   sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
   sum(n_estimated) AS estimated
-FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 AND account_id = ?1 GROUP BY model ORDER BY usd DESC, model"""
+FROM (SELECT hour, channel_id, account_id, model, day, cost_nano, n, n_unpriced, n_unknown, n_incomplete, n_estimated FROM ft_cost_hourly
+  UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, (time_ms + ?3) / 86400000, 0, n, n, 0, 0, 0 FROM unbilled)
+WHERE hour >= ?2 / 3600000 AND account_id = ?1 GROUP BY model ORDER BY usd DESC, model"""
 columns = [
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
@@ -150,7 +157,9 @@ sql = """
 SELECT channel_id, account_id, model, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
   sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
   sum(n_estimated) AS estimated
-FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 GROUP BY channel_id, account_id, model"""
+FROM (SELECT hour, channel_id, account_id, model, day, cost_nano, n, n_unpriced, n_unknown, n_incomplete, n_estimated FROM ft_cost_hourly
+  UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, (time_ms + ?3) / 86400000, 0, n, n, 0, 0, 0 FROM unbilled)
+WHERE hour >= ?2 / 3600000 GROUP BY channel_id, account_id, model"""
 columns = [
     { key = "channel_id", kind = "number", label = { zh = "渠道", en = "Channel" } },
     { key = "account_id", kind = "number", label = { zh = "账号", en = "Account" } },
@@ -170,7 +179,9 @@ sql = """
 SELECT date(day * 86400, 'unixepoch') AS date, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
   sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
   sum(n_estimated) AS estimated
-FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 GROUP BY day ORDER BY day DESC"""
+FROM (SELECT hour, channel_id, account_id, model, day, cost_nano, n, n_unpriced, n_unknown, n_incomplete, n_estimated FROM ft_cost_hourly
+  UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, (time_ms + ?3) / 86400000, 0, n, n, 0, 0, 0 FROM unbilled)
+WHERE hour >= ?2 / 3600000 GROUP BY day ORDER BY day DESC"""
 columns = [
     { key = "date", kind = "text", label = { zh = "日期", en = "Date" } },
     { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
@@ -183,12 +194,15 @@ columns = [
 
 [[view]]
 slot = "page"
-label = { zh = "没有价格的模型", en = "Models without a price" }
+label = { zh = "没有价格和还没算的模型", en = "Models without a price or not calculated yet" }
 sql = """
-SELECT model, (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel, sum(n_unpriced) AS n
-FROM ft_cost_hourly WHERE hour >= ?2 / 3600000 AND n_unpriced > 0 GROUP BY model, channel_id ORDER BY n DESC, model"""
+SELECT model, (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel, why, sum(n) AS n
+FROM (SELECT hour, channel_id, model, 'none' AS why, n_unpriced AS n FROM ft_cost_hourly WHERE n_unpriced > 0
+  UNION ALL SELECT time_ms / 3600000, channel_id, model, 'failed', n FROM unbilled)
+WHERE hour >= ?2 / 3600000 GROUP BY model, channel_id, why ORDER BY n DESC, model"""
 columns = [
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
+    { key = "why", kind = "tag", label = { zh = "原因", en = "Reason" }, values = { none = { zh = "价表里没有", en = "Not in the price list" }, failed = { zh = "计价时出错，会补算", en = "Pricing failed, will be calculated later", tone = "warn" } } },
     { key = "n", kind = "number", label = { zh = "次数", en = "Count" } },
 ]

@@ -202,11 +202,19 @@ pub fn usage(
 
 /// 插件存的价格说明换成界面上的话，各段用顿号隔开。
 fn spell(note: &str) -> Vec<String> {
-    let one = |part: &str| match part {
-        "off-peak" => "低谷价".to_owned(),
-        _ if part.starts_with("> ") => "长上下文价".to_owned(),
-        _ if part.starts_with("no ") => "没有这一档的价，按标准价".to_owned(),
-        tier => format!("{tier} 档价"),
+    let one = |part: &str| {
+        if let Some(date) = part.strip_prefix("late own ") {
+            return format!("事后补算（{date} 的手写价）");
+        }
+        if let Some(date) = part.strip_prefix("late ") {
+            return format!("事后补算（{date} 的价表）");
+        }
+        match part {
+            "off-peak" => "低谷价".to_owned(),
+            _ if part.starts_with("> ") => "长上下文价".to_owned(),
+            _ if part.starts_with("no ") => "没有这一档的价，按标准价".to_owned(),
+            tier => format!("{tier} 档价"),
+        }
     };
     note.split(", ").filter(|part| !part.is_empty()).map(one).collect()
 }
@@ -252,13 +260,18 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
     );
     let id = Value::Int(i64::try_from(id).unwrap_or(i64::MAX));
     let bad = |e| DbError::new(1, format!("存下的单价读不懂：{e}"));
+    let owed = if plugins.prices_running() {
+        "计价时出错，稍后会再算"
+    } else {
+        "计价插件停了，还没算。到插件页把「模型和价格」关掉再打开，约一分钟后补算"
+    };
     let all = db.rows(&sql, &[id], |r| {
         let mut one = json!({ "seq": r.int(0), "state": CostState::Off, "usd": null, "source": r.text(5),
             "note": "", "lines": [] });
         if r.is_null(2) {
             if r.int(12) != 0 {
                 one["state"] = json!(CostState::Unpriced);
-                one["note"] = "计价时出错，稍后会再算".into();
+                one["note"] = owed.into();
             } else if r.int(1) == 0 {
                 one["state"] = json!(CostState::Ok);
                 one["usd"] = 0.0.into();

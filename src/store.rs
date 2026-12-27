@@ -269,7 +269,7 @@ struct Shared {
     totals: Mutex<Totals>,
     status: Mutex<Status>,
     reader: Mutex<Option<Db>>,
-    live: broadcast::Sender<Arc<RequestView>>,
+    live: broadcast::Sender<Option<Arc<RequestView>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     bodies_lost: AtomicU64,
     headers_lost: AtomicU64,
@@ -395,8 +395,8 @@ impl Store {
         self.shared.wake.notify_one();
     }
 
-    /// 刚写完的请求，不带头。没有人订阅时不花时间。
-    pub fn live(&self) -> broadcast::Receiver<Arc<RequestView>> {
+    /// 刚写完的请求，不带头。`None` 是补算了一批花费，旧请求的钱变了。没有人订阅时不花时间。
+    pub fn live(&self) -> broadcast::Receiver<Option<Arc<RequestView>>> {
         self.shared.live.subscribe()
     }
 

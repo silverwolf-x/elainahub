@@ -82,6 +82,11 @@ impl Cleaner {
         }
     }
 
+    /// 花费插件重新运行了，等价表交给它就去补算，不等到整点。
+    pub(super) fn soon(&mut self) {
+        self.next = self.next.min(Instant::now() + FIRST);
+    }
+
     fn done(&mut self) {
         let now = Instant::now();
         *self = Cleaner { next: now + EVERY, last: Some(now), ..Cleaner::new() };
@@ -237,9 +242,13 @@ impl Writer {
             // 第一次清理在启动一分钟后，那时上次下载的价表已经交给插件。
             Step::Unbilled => match self.plugins.as_ref().filter(|p| p.prices_running()).map(|p| owed::settle(db, p)) {
                 None => Step::Pairs,
-                Some(Ok((more, errors))) => {
-                    self.report(errors);
-                    if more { Step::Unbilled } else { Step::Pairs }
+                Some(Ok(all)) => {
+                    self.report(all.errors);
+                    if all.done > 0 {
+                        // 发送失败只会是没有人订阅。
+                        let _ = self.shared.live.send(None);
+                    }
+                    if all.more { Step::Unbilled } else { Step::Pairs }
                 }
                 Some(Err(e)) => {
                     self.shared.write_errors.fetch_add(1, Relaxed);

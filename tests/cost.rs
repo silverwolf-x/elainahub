@@ -1,9 +1,9 @@
 //! 四种协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
-#![cfg(feature = "ft-cost")]
+#![cfg(all(feature = "ft-cost", feature = "ft-key-budget"))]
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use elaina_plugin::outcome;
@@ -141,7 +141,9 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cost-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let load = |feature: &FeatureConfig| {
-        let plugins = Plugins::load(&dir, &BTreeMap::from([("ft-cost".to_owned(), feature.clone())]));
+        let budget = FeatureConfig { enabled: Some(true), ..FeatureConfig::default() };
+        let all = BTreeMap::from([("ft-cost".to_owned(), feature.clone()), ("ft-key-budget".to_owned(), budget)]);
+        let plugins = Plugins::load(&dir, &all);
         plugins.attach(secrets.clone());
         plugins
     };
@@ -274,13 +276,43 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         (total.unpriced, one.state)
     };
     assert_eq!(missing(), (2, CostState::Unpriced));
+    // 花费插件自己的页面（按天那张表）也要说少了几个。
+    let page = |store: &Store| {
+        let page = store.read(|db| Ok(plugins.view("ft-cost", 5, 0, 0, db))).expect("read").expect("page");
+        page["rows"].as_array().expect("rows").iter().map(|row| row[3].as_i64().expect("unpriced")).sum::<i64>()
+    };
+    assert_eq!(page(&store), 2);
     store.clean();
     let started = Instant::now();
     while missing() != (1, CostState::Ok) {
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", missing());
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(page(&store), 1);
     store.close();
+
+    // 补算出来的钱也要加到密钥的累计里，不然能超过上限。预算按现在的日期记，所以这个请求是现在的。
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_millis() as i64;
+    let late = dir.join("budget");
+    std::fs::create_dir_all(&late).expect("dir");
+    let store2 = Store::open(&late, secrets.clone()).expect("store");
+    store2.configure(StorageConfig::default(), HeaderRules::from_feature(None).expect("rules"), plugins.clone());
+    let run = |sql: &'static str| store2.write(move |tx| tx.exec(sql)).expect("sql");
+    let used = || {
+        let sql = "SELECT n, cost_nano, unpriced FROM ft_key_budget";
+        store2.read(|db| db.rows(sql, &[], |r| (r.int(0), r.int(1), r.int(2)))).expect("budget")
+    };
+    run("CREATE TRIGGER broken BEFORE INSERT ON ft_cost BEGIN SELECT RAISE(ABORT, 'broken'); END");
+    store2.submit(record((now - 1_800_000_000_000) as u64, "by-hand", samples[0].0, &plugins));
+    run("DROP TRIGGER broken");
+    assert_eq!(used(), [(1, 0, 1)]);
+    store2.clean();
+    let started = Instant::now();
+    while used() != [(1, samples[0].1, 0)] {
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", used());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    store2.close();
 
     let nano = |usd: f64| (usd * 1e9).round() as i64;
     let page = RequestFilter { limit: 100, ..RequestFilter::default() };
@@ -300,7 +332,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     }
     assert_eq!(items.iter().filter(|r| r.cost_state == CostState::Unpriced).count(), 1);
     assert_eq!((nano(items[0].cost_usd.expect("moved")), nano(items[1].cost_usd.expect("tiny"))), (5_340_000, 5));
-    assert!(notes.contains("长上下文价"), "{notes}");
+    assert!(notes.contains("长上下文价、事后补算（"), "{notes}");
     // 两个写法归到同一个名字，并成一行。
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Client] {

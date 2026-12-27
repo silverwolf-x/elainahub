@@ -836,6 +836,9 @@ impl Writer {
             if let Some(Settings { storage, headers, plugins }) = queue.settings.take() {
                 self.storage = storage;
                 self.headers = headers;
+                if plugins.prices_running() && self.plugins.as_ref().is_some_and(|old| !old.prices_running()) {
+                    self.cleaner.soon();
+                }
                 self.plugins = Some(plugins);
                 self.show_settings();
             }
@@ -1047,7 +1050,7 @@ impl Writer {
                 self.shared.note(format!("读不出请求的花费：{e}"));
             }
             // 发送失败只会是最后一个订阅者刚走。
-            let _ = self.shared.live.send(Arc::new(view));
+            let _ = self.shared.live.send(Some(Arc::new(view)));
         }
     }
 

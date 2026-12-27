@@ -233,6 +233,58 @@ impl Budget {
         }
         cost
     }
+
+    /// 以前没算成的一次尝试补算出了钱，加到当时记的那天，免得超过金额上限。次数当时已经记过。
+    fn late(&self, view: &RecordView<'_>, name: &str, out: &Out) -> Result<(), String> {
+        const COST: &str = "SELECT sum(cost_nano) FILTER (WHERE seq = ?2), count(cost_nano) FROM ft_cost
+            WHERE time_ms = (?1 >> 10) AND request_id = ?1";
+        // 请求完成时才记，可能已经过了零点。
+        const DAY: &str = "SELECT day FROM ft_key_budget WHERE client = ?1 AND day IN (?2, ?3)
+            ORDER BY unpriced = 0, day LIMIT 1";
+        // 丢了明细的本来就只记次数。
+        let Some(one) = view.tries.items().first() else { return Ok(()) };
+        let mut found = None;
+        self.host.select(COST, &[view.request.id.into(), one.seq.into()], |row| {
+            if let [Value::Int(nano), Value::Int(priced)] = row {
+                found = Some((*nano, *priced));
+            }
+        })?;
+        let Some((nano, priced)) = found else { return Ok(()) };
+        let day = |ms: i64| clock::date(clock::local_ms(ms));
+        let days = [name.into(), day(view.time_ms).into(), day(view.time_ms + 86_400_000).into()];
+        let mut day = None;
+        self.host.select(DAY, &days, |row| day = row.first().and_then(Value::int))?;
+        // 当时预算没开，没有记过这个请求。
+        let Some(day) = day else { return Ok(()) };
+        let mut used = self.counted(name, day)?;
+        used.nano = used.nano.saturating_add(nano);
+        // 一个请求只记过一次“没有价格”，算出第一笔钱时去掉。
+        used.unpriced = (used.unpriced - i64::from(priced == 1)).max(0);
+        let mut books = self.books();
+        let today = books.day;
+        let client = books.clients.entry(name.to_owned()).or_default();
+        client.days.insert(day, used);
+        client.turn(today);
+        drop(books);
+        save(name, day, used, out);
+        Ok(())
+    }
+}
+
+fn save(name: &str, day: i64, used: Used, out: &Out) {
+    let now = now();
+    out.row(
+        "",
+        &[
+            now.time_ms.into(),
+            now.shift.into(),
+            name.into(),
+            day.into(),
+            used.count.into(),
+            used.nano.into(),
+            used.unpriced.into(),
+        ],
+    );
 }
 
 impl Plugin for Budget {
@@ -284,6 +336,13 @@ impl Plugin for Budget {
             return Ok(());
         }
         let Some(name) = view.request.client.text() else { return Ok(()) };
+        if view.late() {
+            // 不算插件出错，理由同上。
+            if let Err(why) = self.late(view, name, out) {
+                out.error(&format!("补算的花费没有加到累计里，金额上限会偏松：{why}"));
+            }
+            return Ok(());
+        }
         let lost = view.detail_lost;
         if lost == 0 && matches!(view.request.operation, operation::MODELS | operation::COUNT_TOKENS) {
             return Ok(());
@@ -322,18 +381,7 @@ impl Plugin for Budget {
         // 日子由 `request` 去换，这里只按它现在算到的那天重算。
         client.turn(today);
         drop(books);
-        out.row(
-            "",
-            &[
-                now.time_ms.into(),
-                now.shift.into(),
-                name.into(),
-                now.day.into(),
-                used.count.into(),
-                used.nano.into(),
-                used.unpriced.into(),
-            ],
-        );
+        save(name, now.day, used, out);
         Ok(())
     }
 

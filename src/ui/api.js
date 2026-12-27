@@ -248,6 +248,11 @@ const heard = {
   },
   plugin: () => reload('plugins'),
   request: body => arrived(body),
+  // 以前没算成的花费补上了。
+  costs: () => {
+    reload('usage');
+    reload('plugins');
+  },
   totals: body => {
     const { skipped, ...totals } = body;
     Object.assign(state, totals);
