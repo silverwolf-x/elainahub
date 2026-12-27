@@ -665,7 +665,7 @@ function t(text, ...parts) {
 }
 // 后端拼好发来的中文句子。{0} 是任意内容（里面还是这些句子就接着换），{#} 只认数字。
 // 只换这张表里写着的整句：用户起的名字和上游写的话原样留着。
-const HEARD = {
+const RELAYED = {
   '客户端取消': 'The client cancelled',
   '网关本地错误': 'Local gateway error',
   '客户端自己的登录被拒，原样返回': 'The client\'s own sign-in was refused; passed through',
@@ -908,7 +908,7 @@ const HEARD = {
   '这个渠道没有启用的 API 密钥账号': 'This channel has no enabled API key account',
 };
 // 固定字多的先试，免得短句把长句吃掉。
-const HEARD_SHAPES = Object.keys(HEARD).filter(key => /\{[0-9#]\}/.test(key))
+const RELAYED_SHAPES = Object.keys(RELAYED).filter(key => /\{[0-9#]\}/.test(key))
   .sort((a, b) => b.replace(/\{.\}/g, '').length - a.replace(/\{.\}/g, '').length)
   .map(key => {
     const slots = [];
@@ -916,19 +916,19 @@ const HEARD_SHAPES = Object.keys(HEARD).filter(key => /\{[0-9#]\}/.test(key))
       slots.push(n);
       return n === '#' ? '(\\d+)' : '([\\s\\S]*?)';
     });
-    return [new RegExp('^' + source + '$'), slots, HEARD[key]];
+    return [new RegExp('^' + source + '$'), slots, RELAYED[key]];
   });
-function heard(text) {
+function relayed(text) {
   if (lang !== 'en' || !/[一-龥]/.test(text)) return text;
-  if (Object.hasOwn(HEARD, text)) return HEARD[text];
+  if (Object.hasOwn(RELAYED, text)) return RELAYED[text];
   // 几条原因用分号或逗号连成一串：每一段都认得才拆开换。
   for (const joint of ['；', '，']) {
     const parts = text.split(joint);
-    if (parts.length > 1 && parts.every(part => heard(part) !== part)) return parts.map(heard).join('; ');
+    if (parts.length > 1 && parts.every(part => relayed(part) !== part)) return parts.map(relayed).join('; ');
   }
-  for (const [pattern, slots, english] of HEARD_SHAPES) {
+  for (const [pattern, slots, english] of RELAYED_SHAPES) {
     const found = pattern.exec(text);
-    if (found) return english.replace(/\{([0-9#])\}/g, (_, n) => heard(found[slots.indexOf(n) + 1]));
+    if (found) return english.replace(/\{([0-9#])\}/g, (_, n) => relayed(found[slots.indexOf(n) + 1]));
   }
   return text;
 }
