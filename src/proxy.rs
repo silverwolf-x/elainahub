@@ -9,8 +9,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
-    RETRY_AFTER,
+    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
 };
 use hyper::{Method, Request, Response, StatusCode, Uri};
 
@@ -131,8 +130,7 @@ impl Drop for Log {
         if (200..300).contains(&record.status) {
             record.usage = scan::usage(&self.head, tail);
             if let Some(model) = scan::reported_model(&self.head, tail) {
-                record.model_mismatch = !self.sent_model.is_empty()
-                    && !scan::same_model(&self.sent_model, &model);
+                record.model_mismatch = !self.sent_model.is_empty() && !scan::same_model(&self.sent_model, &model);
                 record.reported_model = model;
             }
         } else if record.error.is_empty() && !self.head.is_empty() {
@@ -149,10 +147,7 @@ pub(crate) struct Tap {
 }
 
 impl Tap {
-    pub(crate) fn poll_frame(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    pub(crate) fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
         match &polled {
             Poll::Ready(Some(Ok(frame))) => {
@@ -209,9 +204,7 @@ fn upstream_headers(client: &HeaderMap, protocol: Protocol, upstream: &Upstream)
     let mut out = HeaderMap::with_capacity(client.len() + 2);
     for (name, value) in client {
         let n = name.as_str();
-        if !HOP_BY_HOP.contains(&n)
-            && !NOT_FORWARDED.contains(&n)
-            && !listed.iter().any(|l| l.eq_ignore_ascii_case(n))
+        if !HOP_BY_HOP.contains(&n) && !NOT_FORWARDED.contains(&n) && !listed.iter().any(|l| l.eq_ignore_ascii_case(n))
         {
             out.append(name.clone(), value.clone());
         }
@@ -236,7 +229,7 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     let mut text = e.to_string();
     let mut source = e.source();
     while let Some(s) = source {
-        text.push_str("：");
+        text.push('：');
         text.push_str(&s.to_string());
         source = s.source();
     }
@@ -265,11 +258,7 @@ fn usable<'a>(app: &App, all: &'a [Candidate]) -> Vec<&'a Candidate> {
 }
 
 /// 请求体里的模型名及其字节范围，或 Gemini 路径里的模型名。
-fn requested_model(
-    protocol: Protocol,
-    path: &str,
-    body: &[u8],
-) -> Option<(String, std::ops::Range<usize>)> {
+fn requested_model(protocol: Protocol, path: &str, body: &[u8]) -> Option<(String, std::ops::Range<usize>)> {
     if protocol == Protocol::Gemini {
         let start = "/models/".len();
         let end = path.rfind(':')?;
@@ -316,9 +305,7 @@ pub(crate) async fn forward(
     let mut log = Log {
         store: app.store.clone(),
         record: Some(Record {
-            time_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64),
+            time_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
             protocol,
             channel: String::new(),
             model: model.to_owned(),
@@ -426,20 +413,15 @@ pub(crate) async fn forward(
         if head.status.is_success() {
             app.health.success(upstream.id);
         } else if retryable {
-            let retry_after = head
-                .headers
-                .get(RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+            let retry_after = head.headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
             app.health.failure(upstream.id, status, retry_after);
             if index < last {
                 continue;
             }
         }
 
-        let event_stream = head
-            .headers
-            .get(CONTENT_TYPE)
-            .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+        let event_stream =
+            head.headers.get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
         let res_headers = loggable(&head.headers, &[&upstream.key, &snapshot.client_key]);
         for name in HOP_BY_HOP {
             head.headers.remove(name);

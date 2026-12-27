@@ -4,25 +4,23 @@ use std::path::Path;
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, take_pwstr,
 };
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, E_POINTER, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
+    E_POINTER, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 const CONTROL_MESSAGE: PCWSTR = w!("elainahub.control");
 const CONTROL_SHOW: usize = 0;
@@ -52,8 +50,8 @@ pub struct Instance {
 
 impl Instance {
     pub fn claim(data_dir: &Path) -> Result<Self, String> {
-        let canonical = std::fs::canonicalize(data_dir)
-            .map_err(|e| format!("无法访问数据目录 {}：{e}", data_dir.display()))?;
+        let canonical =
+            std::fs::canonicalize(data_dir).map_err(|e| format!("无法访问数据目录 {}：{e}", data_dir.display()))?;
         let hash = canonical
             .to_string_lossy()
             .to_lowercase()
@@ -61,8 +59,7 @@ impl Instance {
             .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         let name = HSTRING::from(format!("elainahub-{hash:016x}"));
         let mutex = HSTRING::from(format!("Local\\elainahub-{hash:016x}"));
-        unsafe { CreateMutexW(None, false, &mutex) }
-            .map_err(|e| format!("无法创建单实例锁：{e}"))?;
+        unsafe { CreateMutexW(None, false, &mutex) }.map_err(|e| format!("无法创建单实例锁：{e}"))?;
         let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         // The uninstaller waits on this fixed name, whatever the data directory is.
         unsafe { CreateMutexW(None, false, w!("Local\\elainahub-running")) }
@@ -151,19 +148,17 @@ impl App {
         self.generation.set(generation);
         *self.web.borrow_mut() = Web::Pending(generation);
         let app = self.clone();
-        let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-            move |result, environment| {
-                if app.is_pending(generation) {
-                    let created = result
-                        .and_then(|()| environment.ok_or_else(|| E_POINTER.into()))
-                        .and_then(|environment| app.create_controller(environment, generation));
-                    if let Err(e) = created {
-                        app.web_failed(e);
-                    }
+        let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, environment| {
+            if app.is_pending(generation) {
+                let created = result
+                    .and_then(|()| environment.ok_or_else(|| E_POINTER.into()))
+                    .and_then(|environment| app.create_controller(environment, generation));
+                if let Err(e) = created {
+                    app.web_failed(e);
                 }
-                Ok(())
-            },
-        ));
+            }
+            Ok(())
+        }));
         let started = unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
@@ -183,26 +178,24 @@ impl App {
         generation: u64,
     ) -> windows::core::Result<()> {
         let app = self.clone();
-        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-            move |result, controller| {
-                let created: windows::core::Result<ICoreWebView2Controller> =
-                    result.and_then(|()| controller.ok_or_else(|| E_POINTER.into()));
-                match created {
-                    // The window went to the tray while WebView2 was starting.
-                    Ok(controller) if !app.is_pending(generation) => {
-                        app.report("关闭界面", unsafe { controller.Close() });
-                    }
-                    Ok(controller) => {
-                        if let Err(e) = app.attach(controller) {
-                            app.web_failed(e);
-                        }
-                    }
-                    Err(e) if app.is_pending(generation) => app.web_failed(e),
-                    Err(_) => {}
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
+            let created: windows::core::Result<ICoreWebView2Controller> =
+                result.and_then(|()| controller.ok_or_else(|| E_POINTER.into()));
+            match created {
+                // The window went to the tray while WebView2 was starting.
+                Ok(controller) if !app.is_pending(generation) => {
+                    app.report("关闭界面", unsafe { controller.Close() });
                 }
-                Ok(())
-            },
-        ));
+                Ok(controller) => {
+                    if let Err(e) = app.attach(controller) {
+                        app.web_failed(e);
+                    }
+                }
+                Err(e) if app.is_pending(generation) => app.web_failed(e),
+                Err(_) => {}
+            }
+            Ok(())
+        }));
         unsafe { environment.CreateCoreWebView2Controller(self.hwnd, &handler) }
     }
 
@@ -289,15 +282,7 @@ impl App {
                 GetCursorPos(&mut at)?;
                 // Without foreground status the menu does not close on an outside click.
                 let _ = SetForegroundWindow(self.hwnd);
-                let chosen = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                    at.x,
-                    at.y,
-                    None,
-                    self.hwnd,
-                    None,
-                );
+                let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, self.hwnd, None);
                 PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0))?;
                 DestroyMenu(menu)?;
                 Ok(chosen.0)
@@ -336,9 +321,7 @@ impl App {
             }
             WM_SETFOCUS => {
                 if let Some(controller) = self.controller() {
-                    let focused = unsafe {
-                        controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
-                    };
+                    let focused = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
                     self.report("切换焦点", focused);
                 }
             }
@@ -406,12 +389,7 @@ impl App {
     }
 }
 
-unsafe extern "system" fn window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let app = APP.with(|app| app.borrow().clone());
     match app.and_then(|app| app.handle(message, wparam, lparam)) {
         Some(result) => result,
@@ -460,7 +438,7 @@ fn create(url: String, data_dir: &Path, instance: &Instance) -> Result<Rc<App>, 
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(failed)?;
         let module = HINSTANCE(GetModuleHandleW(PCWSTR::null()).map_err(failed)?.0);
         // Resource id 1 is what build.rs gives the icon.
-        let resource = PCWSTR(1 as *const u16);
+        let resource = PCWSTR(std::ptr::without_provenance(1));
         let large = LoadIconW(Some(module), resource).map_err(failed)?;
         let small = LoadImageW(
             Some(module),

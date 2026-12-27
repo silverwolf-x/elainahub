@@ -47,10 +47,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
                     } else {
                         *response.body_mut() = Full::new(Bytes::from_static(SSE.as_bytes()));
-                        response.headers_mut().insert(
-                            "content-type",
-                            "text/event-stream".parse().expect("header"),
-                        );
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     }
                     seen.lock().expect("lock").push(Seen {
                         path,
@@ -144,10 +141,7 @@ fn failover_stream_usage_and_restart() {
         let path = format!("/api/channels/{id}");
         api.admin(&gateway, "PATCH", &path, json!({"aliases": {"my-alias": "real-model"}}));
     }
-    let key = api.admin(&gateway, "GET", "/api/state", json!(null))["client_key"]
-        .as_str()
-        .expect("key")
-        .to_owned();
+    let key = api.admin(&gateway, "GET", "/api/state", json!(null))["client_key"].as_str().expect("key").to_owned();
 
     let base = gateway.url().split_once("/#t=").expect("url").0.to_owned();
     let sent = r#"{"messages":[{"role":"user","content":"\"model\""}],"model":"my-alias","stream":true}"#;
