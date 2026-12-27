@@ -86,7 +86,8 @@ fn answer(protocol: Protocol, body: &Value) -> String {
 async fn cost(app: &App, id: u64) -> Result<Option<f64>, Failure> {
     let plugins = app.snapshot().plugins.clone();
     for _ in 0..40 {
-        if let Some(found) = app.store.read(|db| cost::of(db, &plugins, &[id]))?.get(&id) {
+        let costs = app.store.read(|db| cost::of(db, &plugins, &[id]))?;
+        if let Some(found) = costs.get(&id) {
             return Ok(found.usd);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
