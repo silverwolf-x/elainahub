@@ -773,8 +773,9 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
     let mock = start_mock(0).map_err(io_err)?;
     let local = start_gateway(dir, &mock, true)?;
     let mut control = Conn::connect(&local.addr).map_err(io_err)?;
-    let mut ask =
-        |method: &str, path: &str, body: &Value| admin(&mut control, &local.addr, &local.token, method, path, &body.to_string());
+    let mut ask = |method: &str, path: &str, body: &Value| {
+        admin(&mut control, &local.addr, &local.token, method, path, &body.to_string())
+    };
     // 两个账号，选账号的插件才有得选。预算只为让插件真的去数。
     let upstream = ask("GET", "/api/state", &json!({}))?["channels"][0]["id"].clone();
     ask("POST", &format!("/api/upstreams/{upstream}/accounts"), &json!({"keys": "not-a-real-key-2"}))?;
@@ -782,7 +783,16 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
     let budget = json!({"feature.ft-key-budget.day_requests": {"default": 1_000_000_000}});
     ask("PATCH", "/api/config", &json!({"revision": revision, "set": budget}))?;
 
-    let case = |name, path, model, size, chunks, block| Case { name, path, model, size, chunks, pause: 0, rounds: PAIRS, block };
+    let case = |name, path, model, size, chunks, block| Case {
+        name,
+        path,
+        model,
+        size,
+        chunks,
+        pause: 0,
+        rounds: PAIRS,
+        block,
+    };
     let none = f64::INFINITY;
     let cases: [(Case, Limits); 5] = [
         (case("Chat 1 KB", CHAT, "bench", 1 << 10, 0, 1000), (250.0, 500.0)),
@@ -791,7 +801,8 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
         (case("Messages 1 MiB", MESSAGES, "bench", 1 << 20, 0, 60), (5000.0, none)),
         (case("Chat 流式 200 块，首块", CHAT, "bench-g0x200", 1 << 10, 200, 100), (none, 500.0)),
     ];
-    let paced = [case("短流", CHAT, "bench-g1000x10", 1 << 10, 10, 1), case("长流", CHAT, "bench-g1000x210", 1 << 10, 210, 1)];
+    let paced =
+        [case("短流", CHAT, "bench-g1000x10", 1 << 10, 10, 1), case("长流", CHAT, "bench-g1000x210", 1 << 10, 210, 1)];
 
     let mut direct = Arm::new("直连", &mock, "x")?;
     let mut proxied = Arm::new("网关", &local.addr, &local.key)?;
@@ -854,6 +865,15 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
             }
         }
     }
+    // 重新打开，插件自己的计数从零开始，只看一种请求。
+    let (split, _) = &cases[1];
+    switch(&mut control, &local, false)?;
+    switch(&mut control, &local, true)?;
+    let req = request(&proxied, split);
+    for _ in 0..split.block {
+        exchange(&mut proxied, &req, split, &mut body, &mut Samples::default())?;
+    }
+    thread::sleep(SETTLE);
     let state = admin(&mut control, &local.addr, &local.token, "GET", "/api/state", "")?;
     local.gateway.shutdown();
 
@@ -899,10 +919,29 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
     println!("\n没有请求时每秒用的 CPU：全关 {off:.0} 微秒，全开 {on:.0} 微秒。\n");
     let [off, on] = allocated.map(|mut v| percentile(&mut v, 50));
     println!("直通流每多一块多几次内存分配（不合格线 0）：全关 {off:.3}，全开 {on:.3}。外部 DLL 自己的分配数不到。\n");
-    for plugin in state["plugins"].as_array().ok_or("状态里没有插件")? {
+    let plugins = state["plugins"].as_array().ok_or("状态里没有插件")?;
+    let number = |plugin: &Value, key: &str| plugin[key].as_f64().unwrap_or(f64::NAN);
+    let mut each: Vec<(f64, f64, &str)> = plugins
+        .iter()
+        .map(|p| (number(p, "calls") / split.block as f64, number(p, "mean_ns") / 1e3, p["id"].as_str().unwrap_or("?")))
+        .map(|(calls, took, id)| (calls * took, calls, id))
+        .filter(|(took, ..)| *took >= 0.1)
+        .collect();
+    each.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("{}，插件自己的调用每个请求共用多少微秒（抽样估算，不含写库和框架），小于 0.1 的不列：\n", split.name);
+    println!("| 插件 | 微秒 | 调用次数 |");
+    println!("|---|---|---|");
+    for (took, calls, id) in &each {
+        println!("| {id} | {took:.1} | {calls:.1} |");
+    }
+    println!("| 合计 | {:.1} | {:.1} |\n", each.iter().map(|e| e.0).sum::<f64>(), each.iter().map(|e| e.1).sum::<f64>());
+    for plugin in plugins {
         if plugin["errors"] != 0 || plugin["enabled"] == true && plugin["stopped"] != "" {
             good = false;
-            println!("插件 {} 出错 {} 次：{} {}", plugin["id"], plugin["errors"], plugin["stopped"], plugin["last_error"]);
+            println!(
+                "插件 {} 出错 {} 次：{} {}",
+                plugin["id"], plugin["errors"], plugin["stopped"], plugin["last_error"]
+            );
         }
     }
     println!("日志丢弃 {}，写失败 {}。", state["dropped"], state["write_errors"]);
