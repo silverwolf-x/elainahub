@@ -302,7 +302,11 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             };
             (id, Check { state, reason })
         };
-        *app.checks() = jobs.iter().filter(|(_, job)| job.running || job.due.is_some() || !job.reason.is_empty()).map(check).collect();
+        *app.checks() = jobs
+            .iter()
+            .filter(|(_, job)| job.running || job.due.is_some() || !job.reason.is_empty())
+            .map(check)
+            .collect();
         app.notices.retain(|code| match code.split_once('.') {
             Some(("discover", id)) => id.parse().is_ok_and(|id| open.contains(&id)),
             Some(("usage", id)) => id.parse().is_ok_and(|id| config.account(id).is_some()),
