@@ -1,0 +1,251 @@
+function toggle(on, label, key, change) {
+  return h('button.switch', { role: 'switch', 'aria-checked': String(Boolean(on)), 'aria-label': label, title: label, disabled: busy(key), onclick: () => run(key, () => change(!on)) });
+}
+const setter = (on, label, path) => toggle(on, label, 'set' + path, value => configure({ [path]: value }));
+
+function action(label, key, work, { kind = '', ok, disabled, title } = {}) {
+  return h('button', { class: kind, disabled: disabled || busy(key), title, 'aria-busy': busy(key) && 'true', onclick: () => run(key, work, ok) }, busy(key) ? t('{0}…', label) : label);
+}
+function remover(label, key, question, work, then) {
+  return h('button.danger', { disabled: busy(key), onclick: async () => {
+    if (await ask({ title: label, text: question, yes: label }) && await run(key, work, t('已删除')) !== undefined) then?.();
+  } }, label);
+}
+const badge = (text, kind = '', title) => h('span.badge', { class: kind, title }, text);
+const field = (label, control) => h('label.field', label, control);
+const kv = pairs => h('div.kv', pairs.filter(pair => pair && ![undefined, null, false, ''].includes(pair[1])).map(([name, value]) => [h('span', name), h('span.wrap', value)]));
+const nothing = (title, text, ...actions) => h('div.box.empty', h('h2', title), h('p', text), h('div.row', actions));
+
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return toast(t('已复制'));
+  } catch {
+    const area = h('textarea', { value: text, style: 'position:fixed;opacity:0' });
+    (dialogs.at(-1)?.node || document.body).append(area);
+    area.select();
+    const done = document.execCommand('copy');
+    area.remove();
+    toast(done ? t('已复制') : t('这个浏览器不让复制。请手动选中文字。'), done ? 'ok' : 'warn');
+  }
+}
+const copyable = text => h('div.row', h('span.mono.grow', text), h('button', { onclick: () => copy(text) }, t('复制')));
+
+const VENDORS = {
+  codex: ['Codex', '⌘'], openai: ['OpenAI', '✿'], deepseek: ['DeepSeek', '◆'], anthropic: ['Anthropic', 'A'], gemini: ['Gemini', '✦'],
+  zhipu: ['Zhipu', '智'], ollama: ['Ollama', 'O'], openrouter: ['OpenRouter', '⇄'], kimi: ['Kimi', 'K'], vllm: ['vLLM', 'V'],
+};
+function vendor(channel) {
+  const known = [channel.preset, channel.discovery?.vendor].find(id => Object.hasOwn(VENDORS, id));
+  const [name, mark] = VENDORS[known] || [t('兼容'), '·'];
+  const color = ['codex', 'openai', 'deepseek', 'anthropic', 'gemini'].includes(known) ? known : 'other';
+  return h('span.pill', { class: 'v-' + color }, h('i', { 'aria-hidden': 'true' }, mark), name);
+}
+
+const PROTOCOLS = { chat: ['C', 'Chat Completions'], responses: ['R', 'Responses'], messages: ['M', 'Messages'], gemini: ['G', 'Gemini'] };
+function endpoints(channel) {
+  return h('span.eps', { role: 'list', 'aria-label': t('支持的接口') }, (channel.discovery?.endpoints || []).map(found => {
+    const [mark, name] = PROTOCOLS[found.protocol];
+    const word = { yes: t('可用'), no: t('不支持') }[found.status] || t('没测出来');
+    const text = [name + t('：') + word, found.prefix, found.reason].filter(Boolean).join('\n');
+    return h('span.ep', { role: 'listitem', class: found.status + ' ' + found.protocol, title: text, 'aria-label': text }, mark);
+  }));
+}
+
+const health = recent => recent?.length > 0 && h('span.health', { role: 'img', 'aria-label': t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length), title: t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length) },
+  recent.map(ok => h('i', { class: ok ? 'ok' : 'bad' })));
+
+function condition(account) {
+  const status = account.status || {};
+  switch (status.state) {
+    case 'ready': return account.limited?.length ? ['warn', t('部分受限')] : ['ok', t('可用')];
+    case 'disabled': return ['', t('已停用')];
+    case 'full': return ['warn', t('并发已满')];
+    case 'refreshing': return ['warn', t('正在刷新登录')];
+    case 'cooling': return ['bad', t('冷却中，{0}恢复', until(status.until_ms)), status.reason || meaning(status.rule)];
+    case 'needs_login': return ['bad', t('需要重新登录'), status.reason];
+    case 'restricted': return ['bad', t('受限制'), status.reason];
+    default: return ['', status.state || t('未知')];
+  }
+}
+
+function quota(windows) {
+  if (!windows?.length) return null;
+  return h('div.tight', windows.map(win => {
+    const used = win.used_permille / 1000;
+    return h('div.quota', { key: win.label, title: t('数据时间 {0}', moment(win.seen_at_ms)) }, h('span', win.label), meter(used), h('span.num', percent(used)),
+      win.reset_at_ms ? h('span.sub', t('{0}重置', until(win.reset_at_ms))) : null);
+  }));
+}
+const meter = part => h('div.meter', { class: part >= 0.95 ? 'full' : '' }, h('i', { style: 'width:' + Math.round(Math.min(1, Math.max(0, part)) * 100) + '%' }));
+
+function cell(column, value) {
+  if (value === null || value === undefined) return column.empty === undefined ? h('span.dim', '—') : said(column.empty);
+  if (column.key === 'request' && /^\d+$/.test(value)) return h('a', { href: to('requests', value) }, t('打开'));
+  switch (column.kind) {
+    case 'number': return typeof value === 'number' ? num(value) : String(value);
+    case 'percent': return typeof value === 'number' ? percent(value) : String(value);
+    case 'money': return typeof value === 'number' ? money(value) : String(value);
+    case 'time': return typeof value === 'number' ? moment(value) : String(value);
+    case 'bar': return typeof value === 'number' ? h('div.row', meter(value), percent(value)) : String(value);
+    case 'tag': return said(Object.hasOwn(column.values || {}, value) ? column.values[value] : String(value));
+    default: return typeof value === 'object' ? JSON.stringify(value) : String(value);
+  }
+}
+const right = column => ['number', 'percent', 'money'].includes(column.kind) && 'r';
+
+function grid(columns, rows, more) {
+  if (!rows.length) return h('p.dim', t('还没有数据。'));
+  const flip = rows.length <= 3 && columns.length > 5;
+  return h('div.tight', h('div.box.scroll', h('table.data', flip
+    ? h('tbody', columns.map((column, i) => h('tr', h('th', { scope: 'row' }, said(column.label) || column.key), rows.map(row => h('td', cell(column, row[i]))))))
+    : [h('thead', h('tr', columns.map(column => h('th', { scope: 'col', class: right(column) }, said(column.label) || column.key)))),
+      h('tbody', rows.map(row => h('tr', columns.map((column, i) => h('td', { class: right(column) }, cell(column, row[i]))))))])),
+  more && h('p.sub', t('只显示前 {0} 行。', rows.length)));
+}
+
+const picked = {};
+function chart(id, title, points, format) {
+  const width = 480, height = 118, left = 4, foot = 4, top = 16;
+  const most = Math.max(...points.map(point => point.value || 0), 0);
+  const step = (width - left * 2) / points.length;
+  const chosen = picked[id];
+  const point = points[chosen];
+  const y = value => top + (height - top - foot) * (1 - value / (most || 1));
+  const pick = index => () => {
+    if (picked[id] === index) return;
+    picked[id] = index;
+    draw();
+  };
+  const known = points.filter(p => p.value !== null).length;
+  return h('div.box.pad.tight', { key: id }, h('div.row', h('h2.grow', title), h('span.num.dim', { 'aria-live': 'polite' }, point ? point.label + '  ' + (point.value === null ? t('没有数据') : format(point.value)) : t('最高 {0}', known ? format(most) : '—'))),
+    h('svg.chart', { viewBox: '0 0 ' + width + ' ' + height, role: 'img', tabindex: '0', 'aria-label': t('{0}，最近 24 小时，最高 {1}。左右键看每小时。', title, format(most)),
+      onpointerleave: pick(undefined),
+      onkeydown: event => {
+        const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+        if (!move) return;
+        event.preventDefault();
+        pick(Math.min(points.length - 1, Math.max(0, (chosen ?? points.length) + move)))();
+      } },
+    h('line', { x1: left, x2: width - left, y1: height - foot, y2: height - foot }),
+    points.map((p, i) => [
+      p.value > 0 && h('rect.bar-v', { x: (left + i * step + 1).toFixed(1), width: (step - 2).toFixed(1), y: y(p.value).toFixed(1), height: (height - foot - y(p.value)).toFixed(1), rx: 2 }),
+      h('rect.hit', { class: chosen === i ? 'on' : '', x: (left + i * step).toFixed(1), width: step.toFixed(1), y: 0, height: height - foot, onpointerenter: pick(i), onclick: pick(i) }),
+    ])),
+    h('div.axis', { 'aria-hidden': 'true' }, points.filter((_, i) => i % 6 === 0).map(p => h('span', p.label))),
+    h('details', h('summary', t('看数字')), h('div.scroll', h('table', h('thead', h('tr', h('th', t('时间')), h('th.r', title))), h('tbody', points.map(p => h('tr', h('td', p.label), h('td.r', p.value === null ? '—' : format(p.value)))))))));
+}
+
+const views = slot => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped)
+  .flatMap(plugin => (plugin.manifest.view || []).map((view, index) => ({ plugin, view, index })).filter(({ view }) => view.slot === slot));
+
+function pluginView({ plugin, view, index }, subject, hours) {
+  const query = new URLSearchParams({ ...(subject && { subject }), ...(hours && { hours }) });
+  const path = 'plugins/' + encodeURIComponent(plugin.id) + '/view/' + index + '?' + query;
+  return h('section.tight', { key: plugin.id + index }, h('h3', said(view.label) || said(plugin.manifest.name) || plugin.id), show(path, viewBody, { every: 60000 }));
+}
+const viewBody = data => data.error ? h('div.note.error', h('div', data.error.message_zh ? said({ zh: data.error.message_zh, en: data.error.message_en }) : String(data.error)))
+  : data.needs ? h('p.dim', t('要先启用插件：{0}', data.needs.map(pluginName).join(t('、'))))
+    : grid(data.columns, data.rows, data.more);
+const pluginName = id => said(state.plugins.find(plugin => plugin.id === id)?.manifest.name) || id;
+
+const limits = {};
+// 长列表先画一段，点按钮再画下一段。
+const head = (key, list, size = 100) => list.slice(0, limits[key] || size);
+function more(key, list, size = 100) {
+  const count = limits[key] || size;
+  return list.length > count && h('button', { key: 'more-' + key, onclick: () => {
+    limits[key] = count + size;
+    draw();
+  } }, t('再显示 {0} 个，共 {1} 个', Math.min(size, list.length - count), list.length));
+}
+const paged = (key, list, render, size) => [head(key, list, size).map(render), more(key, list, size)];
+
+function result(value) {
+  if (Array.isArray(value)) {
+    if (!value.length) return h('p.dim', t('还没有数据。'));
+    if (value.every(row => row && typeof row === 'object' && !Array.isArray(row) && !Object.values(row).some(part => String(part).length > 200))) {
+      const names = [...new Set(value.flatMap(Object.keys))];
+      return grid(names.map(key => ({ key })), value.map(row => names.map(name => row[name])));
+    }
+    return h('div.stack', value.map(result));
+  }
+  if (value && typeof value === 'object') return h('div.kv', Object.entries(value).map(([name, part]) => [h('span', name), result(part)]));
+  const text = value === null ? '—' : String(value);
+  return text.length > 200 || text.includes('\n') ? h('pre', { tabindex: '0' }, text) : h('span.wrap', text);
+}
+
+// 选一个渠道，不选就回 undefined。
+function pickChannel(title) {
+  return new Promise(resolve => {
+    let chosen = String(state.channels[0]?.id ?? '');
+    let answer;
+    const dialog = openDialog({
+      title: () => title,
+      closed: () => resolve(answer),
+      body: () => state.channels.length ? h('form.stack', { onsubmit: event => {
+        event.preventDefault();
+        answer = Number(chosen);
+        closeDialog(dialog);
+      } }, field(t('用哪个渠道'), h('select', { autofocus: true, value: chosen, onchange: event => {
+        chosen = event.target.value;
+        draw();
+      } }, state.channels.map(channel => h('option', { value: channel.id }, channel.name)))), h('div.foot', h('button.primary', t('下一步')))) : h('p.dim', t('还没有渠道')),
+    });
+  });
+}
+
+// 插件的按钮。清单写了 slot 的画在对应的地方，并带上当前的请求、账号或渠道；写了 ask 的先问。
+function pluginAction(plugin, one, context = {}) {
+  const key = 'action-' + plugin.id + '-' + one.id + JSON.stringify(context);
+  const label = said(one.label) || one.id;
+  return h('button', { key, disabled: busy(key), onclick: async () => {
+    const args = { ...context };
+    if (one.ask?.includes('channel')) {
+      args.channel = await pickChannel(label);
+      if (args.channel === undefined) return;
+    }
+    if (one.confirm && !await ask({ title: label, text: said(one.confirm), yes: label, danger: false })) return;
+    const answer = await run(key, () => api('POST', 'plugins/' + encodeURIComponent(plugin.id) + '/action/' + encodeURIComponent(one.id), args));
+    if (answer === undefined) return;
+    reload('plugins');
+    if (answer === true || !Object.keys(answer).length) return toast(t('已完成'));
+    const dialog = openDialog({ title: () => label, big: true, body: () => h('div.stack', result(answer), h('div.foot', h('button', { onclick: () => closeDialog(dialog) }, t('关闭')))) });
+  } }, busy(key) ? t('{0}…', label) : label);
+}
+const pluginActions = (slot, context) => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped)
+  .flatMap(plugin => (plugin.manifest.action || []).filter(one => one.slot === slot).map(one => pluginAction(plugin, one, context)));
+
+function arranger(move) {
+  return index => h('button.grip', {
+    'aria-label': t('调整顺序。按上下键移动。'),
+    title: t('拖动，或按上下键'),
+    onkeydown: event => {
+      const step = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      move(index, index + step);
+    },
+    onpointerdown: event => {
+      const grip = event.currentTarget;
+      const item = grip.closest('[data-drag]');
+      const list = [...item.parentElement.children].filter(node => node.matches('[data-drag]'));
+      const from = list.indexOf(item);
+      const tops = list.map(node => node.getBoundingClientRect());
+      const start = event.clientY;
+      let target = from;
+      grip.setPointerCapture(event.pointerId);
+      item.classList.add('dragging');
+      grip.onpointermove = move => {
+        item.style.transform = 'translateY(' + (move.clientY - start) + 'px)';
+        target = tops.filter((box, i) => i !== from && move.clientY > box.top + box.height / 2).length;
+      };
+      grip.onpointerup = grip.onpointercancel = up => {
+        grip.onpointermove = grip.onpointerup = grip.onpointercancel = null;
+        item.classList.remove('dragging');
+        item.style.transform = '';
+        if (up.type === 'pointerup' && target !== from) move(from, target);
+      };
+    },
+  }, '⠿');
+}
