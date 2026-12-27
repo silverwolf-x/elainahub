@@ -208,11 +208,7 @@ impl Db {
     }
 
     /// 里面的语句总共超过 `limit` 就中断，返回 `SQLITE_INTERRUPT`。
-    pub fn bounded<T>(
-        &self,
-        limit: Duration,
-        work: impl FnOnce(&Db) -> Result<T, DbError>,
-    ) -> Result<T, DbError> {
+    pub fn bounded<T>(&self, limit: Duration, work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
         unsafe extern "system" fn late(end: *mut c_void) -> c_int {
             // SAFETY: `end` points to the Instant below, which outlives the handler.
             c_int::from(Instant::now() >= unsafe { *end.cast::<Instant>() })

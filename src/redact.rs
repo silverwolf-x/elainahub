@@ -247,8 +247,7 @@ pub fn redact_pairs<'h>(
         }
         out
     };
-    catch_unwind(AssertUnwindSafe(all))
-        .unwrap_or_else(|_| vec![("[脱敏出错，这组头已丢弃]".to_owned(), String::new())])
+    catch_unwind(AssertUnwindSafe(all)).unwrap_or_else(|_| vec![("[脱敏出错，这组头已丢弃]".to_owned(), String::new())])
 }
 
 /// 只留下凭据头。写不过来时丢掉别的头，但遮盖回显还要用到它们。

@@ -34,7 +34,8 @@ const MAX_PAIRS: usize = 4096;
 /// 一个头名下值的种类超过它，就当作会变的头，值不再进字典。
 const MAX_VALUES: usize = 16;
 const MAX_PAIR_VALUE: usize = 256;
-const VOLATILE: [&str; 8] = ["date", "age", "etag", "expires", "last-modified", "content-length", "cf-ray", "traceparent"];
+const VOLATILE: [&str; 8] =
+    ["date", "age", "etag", "expires", "last-modified", "content-length", "cf-ray", "traceparent"];
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 第 n 项把核心表从版本 n 升到 n + 1。只增不改。
@@ -127,7 +128,9 @@ pub(super) fn state_code(state: UsageState) -> i64 {
 }
 
 fn migrate(db: &Db) -> Result<(), DbError> {
-    db.exec("CREATE TABLE IF NOT EXISTS module_schema (module TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID")?;
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS module_schema (module TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID",
+    )?;
     let have = db.int("SELECT version FROM module_schema WHERE module = 'core'", &[])?;
     let steps = usize::try_from(have).ok().and_then(|n| SCHEMA.get(n..));
     let Some(steps) = steps else {
@@ -518,10 +521,7 @@ fn put_health(tx: &Tx<'_>, row: &HealthRow) -> Result<(), DbError> {
         return tx.run("DELETE FROM health_state WHERE scope = ?1 AND key = ?2", &[scope, key]);
     }
     let rest = [Value::Int(row.until_ms), Value::Int(row.disabled.into()), Value::Int(row.rule.into())];
-    tx.run(
-        "INSERT OR REPLACE INTO health_state VALUES (?1,?2,?3,?4,?5)",
-        &[scope, key, rest[0], rest[1], rest[2]],
-    )
+    tx.run("INSERT OR REPLACE INTO health_state VALUES (?1,?2,?3,?4,?5)", &[scope, key, rest[0], rest[1], rest[2]])
 }
 
 pub(super) fn put_finding(tx: &Tx<'_>, f: &Finding) -> Result<(), DbError> {
@@ -581,7 +581,11 @@ fn save(
     let mut hours = extra.lost.clone();
     // 磁盘满时 SQLite 会自己回滚，再写就成了一条一个事务。
     let alive = || {
-        if tx.in_transaction() { Ok(()) } else { Err(DbError::new(13, "磁盘满或读写出错，这一批已回滚")) }
+        if tx.in_transaction() {
+            Ok(())
+        } else {
+            Err(DbError::new(13, "磁盘满或读写出错，这一批已回滚"))
+        }
     };
     if !records.is_empty() {
         let mut inserts = Inserts::new(tx)?;
