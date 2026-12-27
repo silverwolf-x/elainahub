@@ -317,9 +317,9 @@ try {
         Connect-Page
         Measure-Load 'first ever run:' $app
         Check '1 WebView2 loads the page' ((Invoke-Js 'document.title') -eq 'elainahub' -and @(Get-WebViews).Count -gt 0) "$(@(Get-WebViews).Count) msedgewebview2 processes"
-        $tray = [Win+NotifyIconId]::new(); $tray.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($tray); $tray.hWnd = $hwnd; $tray.uID = 1
+        $icon = [Win+NotifyIconId]::new(); $icon.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($icon); $icon.hWnd = $hwnd; $icon.uID = 1
         $rect = [Win+RECT]::new()
-        $hr = [Win]::Shell_NotifyIconGetRect([ref]$tray, [ref]$rect)
+        $hr = [Win]::Shell_NotifyIconGetRect([ref]$icon, [ref]$rect)
         Check '2 tray icon registered' ($hr -eq 0) ('HRESULT 0x{0:X8}' -f $hr)
         Save-Page 'empty-channels'
 
@@ -486,15 +486,15 @@ try {
 
         [void][Win]::PostMessage($hwnd, [Win]::RegisterWindowMessage('TaskbarCreated'), 0, 0)
         Start-Sleep -Milliseconds 800
-        $tray = [Win+NotifyIconId]::new(); $tray.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($tray); $tray.hWnd = $hwnd; $tray.uID = 1
+        $icon = [Win+NotifyIconId]::new(); $icon.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($icon); $icon.hWnd = $hwnd; $icon.uID = 1
         $rect = [Win+RECT]::new()
-        Check '5 TaskbarCreated with the icon present is harmless' ([Win]::Title($hwnd) -eq 'elainahub' -and [Win]::Shell_NotifyIconGetRect([ref]$tray, [ref]$rect) -eq 0) "title '$([Win]::Title($hwnd))'"
+        Check '5 TaskbarCreated with the icon present is harmless' ([Win]::Title($hwnd) -eq 'elainahub' -and [Win]::Shell_NotifyIconGetRect([ref]$icon, [ref]$rect) -eq 0) "title '$([Win]::Title($hwnd))'"
 
         [void][Win]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 200, 200, 0x0006)
         Start-Sleep -Milliseconds 800
         [void][Win]::GetWindowRect($hwnd, [ref]$rect)
         $size = "$($rect.Right - $rect.Left) x $($rect.Bottom - $rect.Top)"
-        Check '5 window has a minimum size' (($rect.Right - $rect.Left) -ge 900 -and ($rect.Bottom - $rect.Top) -ge 560) "asked for 200 x 200, got $size"
+        Check '5 window has a minimum size' (($rect.Right - $rect.Left) -ge 1000 -and ($rect.Bottom - $rect.Top) -ge 560) "asked for 200 x 200, got $size"
         foreach ($page in 'channels', 'requests', 'overview', 'setup') {
             Invoke-Js "location.hash = '$page'" | Out-Null
             Start-Sleep -Milliseconds 1200
@@ -559,6 +559,16 @@ try {
         Start-Sleep -Seconds 2
         Save-Screen 'window-back-to-light' $hwnd
         Check '5 dark and light theme screenshots taken' $true 'window-dark.png, window-back-to-light.png'
+        Close-Page
+        Stop-App
+
+        # Separates the cost of a new WebView2 profile from the runner's cold disk on the very first run.
+        [void](Wait-Until -what 'WebView2 to exit' -test { @(Get-WebViews).Count -eq 0 })
+        Remove-Item (Join-Path $Data 'webview') -Recurse -Force
+        $app = Start-App
+        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
+        Connect-Page
+        Measure-Load 'new profile:' $app
         Close-Page
     }
 

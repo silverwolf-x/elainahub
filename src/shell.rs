@@ -40,7 +40,7 @@ const CONTROL_RESTART_UI: usize = 2;
 const RESTART_LOOP: Duration = Duration::from_secs(30);
 // At 96 dpi. The minimum keeps the channel table free of a horizontal scroll bar.
 const DEFAULT_SIZE: (i32, i32) = (1100, 760);
-const MIN_SIZE: (i32, i32) = (900, 560);
+const MIN_SIZE: (i32, i32) = (1000, 560);
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const TRAY_ID: u32 = 1;
 const MENU_OPEN: i32 = 1;
