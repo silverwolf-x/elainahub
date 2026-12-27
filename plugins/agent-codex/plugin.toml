@@ -1,8 +1,9 @@
 id = "agent-codex"
 version = "0.1.0"
 order = 101
+group = "client"
 name = { zh = "认出 Codex", en = "Codex" }
-about = { zh = "认出 Codex 的请求、会话和类别，并给它看得懂的模型目录。要在 Codex 里看到目录，供应商配置里写 model_catalog_url。", en = "Recognizes Codex requests, sessions and request classes, and serves a model catalog it can read. Set model_catalog_url in the Codex provider to see it." }
+about = { zh = "认出 Codex 发来的请求，并给它模型列表。", en = "Recognizes Codex requests and gives it a model list." }
 default = true
 
 [[source]]

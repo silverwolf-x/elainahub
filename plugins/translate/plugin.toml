@@ -1,9 +1,10 @@
 id = "translate"
 version = "0.1.0"
 order = 600
+group = "convert"
 default = true
 name = { zh = "协议转换", en = "Protocol conversion" }
-about = { zh = "让只有一种接口的渠道也能给别的客户端用，例如只有 Chat 的便宜渠道给 Claude Code 和 Codex。渠道有原生接口时不经过这里。关掉后只能选协议相同的渠道。", en = "Lets a channel that speaks one API serve clients that speak another, such as a Chat-only channel behind Claude Code or Codex. Native channels skip it. When off, only channels that speak the client's own protocol can be used." }
+about = { zh = "让一种接口的渠道也能给另一种客户端用。", en = "Lets a channel serve clients that speak another API." }
 converts = [
     "chat>responses", "chat>messages", "chat>gemini",
     "responses>chat", "responses>messages", "responses>gemini",

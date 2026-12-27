@@ -1,8 +1,9 @@
 id = "quota-forecast"
 version = "0.1.0"
 order = 1110
-name = { zh = "额度耗尽预测", en = "Quota forecast" }
-about = { zh = "按最近 30 分钟的速率，估计 Claude 和 Codex 账号的额度大约什么时候用完。只看上游响应头，不发请求，不影响选路。用量是突发的，结果只是量级。", en = "Estimates when a Claude or Codex account runs out of quota at the rate of the last 30 minutes. It only reads response headers, sends nothing and does not affect routing. Usage comes in bursts, so this is a rough figure." }
+group = "cost"
+name = { zh = "额度还能用多久", en = "Quota forecast" }
+about = { zh = "估计订阅账号的额度什么时候用完。", en = "Estimates when a subscription account runs out." }
 
 [[source]]
 repo = "https://github.com/cpamp-hq/cpamp"
