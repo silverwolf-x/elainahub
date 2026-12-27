@@ -64,7 +64,7 @@ const originTag = item => originOf(item) === 'client' ? null : h('span.badge.cal
 
 function costOf(item) {
   if (item.cost_state === 'unpriced') return t('没有价格');
-  if (item.cost_state === 'unknown') return t('没报用量');
+  if (item.cost_state === 'unknown') return item.error || item.aborted || item.status >= 400 ? '—' : t('没报用量');
   if (typeof item.cost_usd !== 'number') return '—';
   return item.cost_state === 'partial' ? t('至少 {0}', money(item.cost_usd)) : money(item.cost_usd);
 }
@@ -144,7 +144,7 @@ function requestRow(item) {
     h('a.at.num', { href: to('requests', item.id), title: moment(item.time_ms) }, moment(item.time_ms)),
     h('span.ch.cut', { title: path }, path),
     h('span.m', h('span.cut', { title: item.model }, item.model || '—'), wrong && h('span.badge', { title: wrong, 'aria-label': wrong }, t('不符')), originTag(item), item.replay_of && badge(t('重放'), 'calm')),
-    h('span.tk.r', { title: tokens(item.usage) }, compact(input) + ' / ' + compact(item.usage.output), cached > 0 && h('small.dim', ' ' + t('缓存 {0}', percent(cached / input)))),
+    h('span.tk.r', { title: tokens(item.usage) }, input || item.usage.output ? compact(input) + ' / ' + compact(item.usage.output) : '—', cached > 0 && h('small.dim', ' ' + t('缓存 {0}', percent(cached / input)))),
     h('span.cost.r', costOf(item)),
     h('span.du.r', millis(item.duration_ms)),
     h('span.st.r', { class: kind, title: item.error }, text),
@@ -231,7 +231,7 @@ function openRequest(id) {
   });
 }
 
-const tokens = usage => [t('输入 {0}', num(usage.input)), usage.cache_read && t('缓存读 {0}', num(usage.cache_read)), usage.cache_write && t('缓存写 {0}', num(usage.cache_write)), t('输出 {0}', num(usage.output)), usage.reasoning && t('其中推理 {0}', num(usage.reasoning))].filter(Boolean).join(' · ');
+const tokens = usage => !taken(usage) && !usage.output ? '—' : [t('输入 {0}', num(usage.input)), usage.cache_read && t('缓存读 {0}', num(usage.cache_read)), usage.cache_write && t('缓存写 {0}', num(usage.cache_write)), t('输出 {0}', num(usage.output)), usage.reasoning && t('其中推理 {0}', num(usage.reasoning))].filter(Boolean).join(' · ');
 
 function formula(bill) {
   const kinds = { input: t('输入'), cache_read: t('缓存读'), cache_write: t('缓存写'), cache_write_1h: t('缓存写（1 小时）'), output: t('输出') };
@@ -264,5 +264,5 @@ function attempt(one, asked) {
   const good = one.status >= 200 && one.status < 300 && !one.rule;
   return h('div.try', { key: one.seq, class: good ? 'ok' : 'bad' },
     h('div.row', h('b', '#' + one.seq), h('a', { href: to('channels', one.channel_id) }, one.channel), h('span', labelOf(one.account)), h('span', { class: good ? 'good' : 'err' }, one.status || t('没有回应')), one.rule > 0 && badge(meaning(one.rule), 'bad')),
-    h('span.sub.wrap', [reasonOf(one.why), one.protocol && one.protocol !== asked && t('转成 {0} 接口', PROTOCOLS[one.protocol]?.[1] || one.protocol), one.model_sent && t('发出的模型 {0}', one.model_sent), one.ttft_ms !== null && t('首字 {0}', millis(one.ttft_ms)), t('用时 {0}', millis(one.duration_ms)), one.usage_state === 'missing' ? t('上游没报用量') : tokens(one.usage)].filter(Boolean).join(' · ')));
+    h('span.sub.wrap', [reasonOf(one.why), one.protocol && one.protocol !== asked && t('转成 {0} 接口', PROTOCOLS[one.protocol]?.[1] || one.protocol), one.model_sent && t('发出的模型 {0}', one.model_sent), one.ttft_ms !== null && t('首字 {0}', millis(one.ttft_ms)), t('用时 {0}', millis(one.duration_ms)), taken(one.usage) || one.usage.output ? tokens(one.usage) : good && t('上游没报用量')].filter(Boolean).join(' · ')));
 }

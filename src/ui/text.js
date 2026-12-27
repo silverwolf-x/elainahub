@@ -745,7 +745,13 @@ const round2 = value => value >= 100 ? Math.round(value) : Number(value.toFixed(
 const num = value => typeof value === 'number' ? value.toLocaleString('en-US', { maximumFractionDigits: 4 }) : String(value ?? '—');
 const compact = value => value >= 1e9 ? round2(value / 1e9) + 'B' : value >= 1e6 ? round2(value / 1e6) + 'M' : value >= 1e4 ? round2(value / 1e3) + 'K' : num(value);
 const percent = part => round2(part * 100) + '%';
-const money = value => '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: value !== 0 && Math.abs(value) < 1 ? 6 : 2 });
+// 全站只有这一种写法：小于 1 美元最多 4 位小数，再小写 <$0.0001，1 美元起 2 位。
+function money(value) {
+  const size = Math.abs(value);
+  const sign = value < 0 ? '-' : '';
+  if (size > 0 && size < 0.0001) return sign + '<$0.0001';
+  return sign + '$' + size.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: size < 1 ? 4 : 2 });
+}
 const millis = value => value >= 1000 ? round2(value / 1000) + ' s' : Math.round(value) + ' ms';
 const micros = value => value >= 1000 ? round2(value / 1000) + ' ms' : Math.round(value) + ' µs';
 const nanos = value => value >= 1000 ? micros(value / 1000) : Math.round(value) + ' ns';

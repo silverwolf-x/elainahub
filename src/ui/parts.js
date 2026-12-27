@@ -71,9 +71,12 @@ const VENDORS = {
   codex: ['Codex', '⌘'], openai: ['OpenAI', '✿'], deepseek: ['DeepSeek', '◆'], anthropic: ['Anthropic', 'A'], gemini: ['Gemini', '✦'],
   zhipu: ['Zhipu', '智'], ollama: ['Ollama', 'O'], openrouter: ['OpenRouter', '⇄'], kimi: ['Kimi', 'K'], vllm: ['vLLM', 'V'],
 };
+// 认不出厂商，或名字已经写着厂商，就不画。
 function vendor(channel) {
   const known = [channel.preset, channel.discovery?.vendor].find(id => Object.hasOwn(VENDORS, id));
-  const [name, mark] = VENDORS[known] || [t('兼容'), '·'];
+  if (!known) return null;
+  const [name, mark] = VENDORS[known];
+  if (channel.name === name) return null;
   const color = ['codex', 'openai', 'deepseek', 'anthropic', 'gemini'].includes(known) ? known : 'other';
   return h('span.pill', { class: 'v-' + color }, h('i', { 'aria-hidden': 'true' }, mark), name);
 }
@@ -161,7 +164,7 @@ function grid(columns, rows, more) {
 
 const picked = {};
 function chart(id, title, points, format) {
-  const width = 480, height = 118, left = 4, foot = 4, top = 16;
+  const width = 480, height = 180, left = 4, foot = 4, top = 8;
   const most = Math.max(...points.map(point => point.value || 0), 0);
   const step = (width - left * 2) / points.length;
   const chosen = picked[id];
@@ -174,7 +177,7 @@ function chart(id, title, points, format) {
   };
   const known = points.filter(p => p.value !== null).length;
   return h('div.box.pad.tight', { key: id }, h('div.row', h('h2.grow', title), h('span.num.dim', { 'aria-live': 'polite' }, point ? point.label + '  ' + (point.value === null ? t('没有数据') : format(point.value)) : t('最高 {0}', known ? format(most) : '—'))),
-    h('svg.chart', { viewBox: '0 0 ' + width + ' ' + height, role: 'img', tabindex: '0', 'aria-label': t('{0}，最近 24 小时，最高 {1}。左右键看每小时。', title, format(most)),
+    h('svg.chart', { viewBox: '0 0 ' + width + ' ' + height, role: 'img', tabindex: '0', preserveAspectRatio: 'none', 'aria-label': t('{0}，{1} 到 {2}，最高 {3}。左右键逐个看。', title, points[0].label, points.at(-1).label, known ? format(most) : '—'),
       onpointerleave: pick(undefined),
       onkeydown: event => {
         const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
@@ -184,11 +187,10 @@ function chart(id, title, points, format) {
       } },
     h('line', { x1: left, x2: width - left, y1: height - foot, y2: height - foot }),
     points.map((p, i) => [
-      p.value > 0 && h('rect.bar-v', { x: (left + i * step + 1).toFixed(1), width: (step - 2).toFixed(1), y: y(p.value).toFixed(1), height: (height - foot - y(p.value)).toFixed(1), rx: 2 }),
+      p.value > 0 && h('rect.bar-v', { x: (left + i * step + 1).toFixed(1), width: (step - 2).toFixed(1), y: y(p.value).toFixed(1), height: (height - foot - y(p.value)).toFixed(1) }),
       h('rect.hit', { class: chosen === i ? 'on' : '', x: (left + i * step).toFixed(1), width: step.toFixed(1), y: 0, height: height - foot, onpointerenter: pick(i), onclick: pick(i) }),
     ])),
-    h('div.axis', { 'aria-hidden': 'true' }, points.filter((_, i) => i % 6 === 0).map(p => h('span', p.label))),
-    h('details', h('summary', t('看数字')), h('div.scroll', h('table', h('thead', h('tr', h('th', t('时间')), h('th.r', title))), h('tbody', points.map(p => h('tr', h('td', p.label), h('td.r', p.value === null ? '—' : format(p.value)))))))));
+    h('div.axis', { 'aria-hidden': 'true', style: 'grid-template-columns:repeat(' + points.length + ',minmax(0,1fr))' }, points.map((p, i) => (points.length < 10 || i % 6 === 0) && h('span', { style: 'grid-column:' + (i + 1) }, p.label)).filter(Boolean)));
 }
 
 const views = slot => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped)
