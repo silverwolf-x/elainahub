@@ -165,22 +165,9 @@ pub(crate) async fn forward(
 
     // 长度未知的请求体收完再发，上游就总能拿到 content-length。
     let eager = upload.sized() && !plugins.needs_body();
-    while !upload.complete() {
-        if eager && (in_path.is_some() || upload.scan(|scan| scan.model().is_some())) {
-            break;
-        }
-        clock.pause();
-        let more = upload.more().await;
-        clock.resume();
-        match more {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(unread) if unread.gone => {
-                log.record().error = unread.reason;
-                return Response::new(Body::empty());
-            }
-            Err(unread) => return reject(log, unread.status, unread.reason),
-        }
+    let enough = |scan: &Scan| eager && (in_path.is_some() || scan.model().is_some());
+    if let Err(unread) = read(&upload, &mut clock, enough).await {
+        return cut_short(log, unread);
     }
 
     let found = match &in_path {
@@ -188,14 +175,7 @@ pub(crate) async fn forward(
         None => upload.scan(|scan| scan.model().cloned()),
     };
     let req = &mut log.record().req;
-    req.complete = upload.complete();
-    req.body_bytes = upload.size();
-    upload.scan(|scan| {
-        req.stream |= scan.stream();
-        if req.complete {
-            req.facts = scan.facts(&app.secrets);
-        }
-    });
+    note(req, &upload, app);
     let allowed = match &found {
         Some((name, _)) => {
             req.model.clone_from(name);
@@ -210,7 +190,8 @@ pub(crate) async fn forward(
         };
         return reject(log, StatusCode::FORBIDDEN, message);
     }
-    if let Some(reply) = plugins.request(&mut log.record().req) {
+    let offers = |name: &str| found.is_none() || snapshot.routes.find(protocol, name).is_some();
+    if let Some(reply) = plugins.request(&mut log.record().req, &offers) {
         let response = crate::server::plugin_reply(reply);
         let status = response.status();
         let record = log.record();
@@ -232,6 +213,13 @@ pub(crate) async fn forward(
         return reject(log, StatusCode::NOT_FOUND, message);
     };
     let generates = generates(&req.path);
+    // 会话写在正文里，又要靠它在几个账号里选：只有这时等正文收完。
+    if !req.complete && req.facts.session == 0 && plugins.picks() && route.sticky() {
+        if let Err(unread) = read(&upload, &mut clock, |_| false).await {
+            return cut_short(log, unread);
+        }
+        note(&mut log.record().req, &upload, app);
+    }
     let flow = Flow {
         engine,
         snapshot,
@@ -259,6 +247,40 @@ pub(crate) async fn forward(
         lost: None,
     };
     flow.run().await
+}
+
+/// 收请求体，直到够用或收完。
+async fn read(upload: &Upload, clock: &mut Clock, enough: impl Fn(&Scan) -> bool) -> Result<(), Unread> {
+    while !upload.complete() && !upload.scan(&enough) {
+        clock.pause();
+        let more = upload.more().await;
+        clock.resume();
+        if !more? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// 记下目前收到的正文说明了什么。
+fn note(req: &mut RequestState, upload: &Upload, app: &App) {
+    req.complete = upload.complete();
+    req.body_bytes = upload.size();
+    upload.scan(|scan| {
+        req.stream |= scan.stream();
+        if req.complete {
+            req.facts = scan.facts(&app.secrets);
+        }
+    });
+}
+
+/// 选候选之前请求体就断了，或者不能用。
+fn cut_short(mut log: Log, unread: Unread) -> Response<Body> {
+    if unread.gone {
+        log.record().error = unread.reason;
+        return Response::new(Body::empty());
+    }
+    reject(log, unread.status, unread.reason)
 }
 
 /// 网关自己拒绝这个请求。

@@ -373,8 +373,8 @@ impl Plugins {
         Ok(gone)
     }
 
-    /// 选路前调用一次。返回值不为空时直接回复客户端。
-    pub fn request(&self, req: &mut RequestState) -> Option<Reply> {
+    /// 选路前调用一次。返回值不为空时直接回复客户端。`offers` 说有没有渠道提供一个模型，没有的不许换过去。
+    pub fn request(&self, req: &mut RequestState, offers: &dyn Fn(&str) -> bool) -> Option<Reply> {
         if self.request.is_empty() {
             return None;
         }
@@ -403,6 +403,10 @@ impl Plugins {
             for op in sink.ops {
                 let (slot, what) = match op {
                     Op::Respond(reply) => return Some(reply),
+                    Op::Model(name) if !offers(&name) => {
+                        plugin.complain(&format!("没有渠道提供模型 {name}，这次仍用 {}", req.model));
+                        continue;
+                    }
                     Op::Model(_) => (0, "模型名"),
                     Op::Session(_) => (1, "会话"),
                     Op::Identity(..) => (2, "客户端身份"),
@@ -634,6 +638,11 @@ impl Plugins {
             }
         }
         errors
+    }
+
+    /// 有启用的插件要参与选账号。
+    pub fn picks(&self) -> bool {
+        self.pick.iter().any(|p| !p.stopped())
     }
 
     /// 有启用的插件要在选路前读完整的请求正文，转发要先收完再选路。

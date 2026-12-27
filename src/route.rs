@@ -218,6 +218,12 @@ impl Route {
         self.seats == 0
     }
 
+    /// 首选账号有没有意义：最高层里不止一个账号，而且有渠道开着粘性。
+    pub fn sticky(&self) -> bool {
+        let Some(top) = self.tiers.first() else { return false };
+        top.iter().map(|lane| lane.seats.len()).sum::<usize>() > 1 && top.iter().any(|lane| lane.channel.sticky)
+    }
+
     /// 选下一个没试过的候选。`tried` 是试过的 `Pick::slot`。没有可用的就返回最早恢复时间，0 表示不知道。
     /// 都不可用时才越过猜测的冷却。上游明确给了时间的永远不越过，不管它是什么时候开始的。
     /// 第一次选时把用不了的都记进 `skipped`。
@@ -437,7 +443,8 @@ impl Route {
         let avoided = |at: usize| at < 64 && (advice.avoid >> at) & 1 == 1;
         // 回避只在还有别人可用时算数，不会因此换到下一层。
         let avoiding = advice.avoid != 0 && (0..spots.len()).any(|at| !avoided(at));
-        let prefer = advice.prefer.filter(|at| ask.tried.is_empty() && !(avoiding && avoided(*at)));
+        let sticky = |at: usize| spots.get(at).is_some_and(|(l, _)| tier[*l].channel.sticky);
+        let prefer = advice.prefer.filter(|at| ask.tried.is_empty() && !(avoiding && avoided(*at)) && sticky(*at));
         if let Some(skipped) = skipped.filter(|_| avoiding) {
             skipped.extend(advice.reasons.iter().cloned());
         }

@@ -98,9 +98,9 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     assert_eq!((info.form.as_str(), info.stopped.as_str()), (if form == "dll" { "dll" } else { "builtin" }, ""));
 
     let mut req = request(1 << 20, &[]);
-    assert!(plugins.request(&mut req).is_none());
+    assert!(plugins.request(&mut req, &|_| true).is_none());
     writeln!(seen, "{} {:016x}", req.model, req.facts.session).expect("write");
-    let reply = plugins.request(&mut request(2 << 20, &[("x-sample-reply", "pong")]));
+    let reply = plugins.request(&mut request(2 << 20, &[("x-sample-reply", "pong")]), &|_| true);
     writeln!(seen, "{reply:?}").expect("write");
 
     let candidate = |account, inflight| Candidate {

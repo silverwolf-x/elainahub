@@ -282,7 +282,7 @@ fn list_models(snapshot: &Snapshot, client: &Client, id: u64, agent: u8, headers
         login: 0,
         models: snapshot.routes.names.iter().filter(|name| client.allows(name)).cloned().collect(),
     };
-    match snapshot.plugins.request(&mut req) {
+    match snapshot.plugins.request(&mut req, &|_| true) {
         Some(plugin) => plugin_reply(plugin),
         None => json_reply(StatusCode::OK, &model_list(&req.models)),
     }
