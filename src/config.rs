@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub(crate) use edit::{Draft, EditError, Prepared};
-pub(crate) use file::ConfigFile;
+pub(crate) use file::{Backup, ConfigFile};
 pub(crate) use read::check_listen;
 pub(crate) use upgrade::private_url;
 
@@ -24,6 +24,9 @@ use crate::types::{AccountConfig, Discovery, HiddenCheck, Strategy};
 /// 一个渠道的发现缓存。
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Found {
+    /// 用哪个地址探测的。和配置里的 `base_url` 不同就作废重测。
+    #[serde(default)]
+    pub from: String,
     pub discovery: Option<Discovery>,
     #[serde(default)]
     pub hidden: Vec<HiddenCheck>,
@@ -125,6 +128,8 @@ pub struct Config {
     pub listen: String,
     /// 除本机名字以外，管理接口还接受哪些 Host。反向代理和局域网访问用。
     pub allowed_hosts: Vec<String>,
+    /// 全局代理。渠道和账号没有写自己的代理时用它。
+    pub proxy: String,
     pub close_to_tray: bool,
     pub next_id: u32,
     pub clients: Vec<ClientConfig>,
@@ -140,6 +145,7 @@ impl Default for Config {
             revision: now_ms().unsigned_abs(),
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
+            proxy: String::new(),
             close_to_tray: false,
             next_id: 1,
             clients: Vec::new(),

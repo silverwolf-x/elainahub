@@ -102,9 +102,28 @@ impl ConfigFile {
         }
     }
 
+    /// 只有内容有错才失败。存不了盘时先用着。
     fn adopt(&mut self, text: &str) -> Result<(), String> {
         let next = self.check(text).map_err(|e| e.to_string())?;
-        self.commit(&next, Some(text)).map_err(|e| e.to_string())
+        if let Err(e) = self.commit(&next) {
+            self.run_unsaved(next, &e.to_string());
+        }
+        Ok(())
+    }
+
+    /// 磁盘写不进去也要能用：配置和密钥先放在内存里，下次保存成功时一起写出。
+    pub(super) fn run_unsaved(&mut self, next: Prepared, why: &str) {
+        self.secrets.hold(next.secrets.into_iter().map(|(name, secret)| (name, Some(secret))).collect());
+        self.text = next.text;
+        self.cache = next.cache;
+        self.now = Arc::new(next.config);
+        self.stamp = self.stamp_now();
+        self.notices.raise(
+            "error",
+            "config_unsaved",
+            format!("配置没能保存，现在只在内存里，关掉软件就会丢：{why}"),
+            format!("The configuration could not be saved and exists only in memory: {why}"),
+        );
     }
 
     /// 解析检查一份原文，不改动任何东西。
@@ -132,7 +151,12 @@ impl ConfigFile {
             let key = Secret::ApiKey(new_client_key()?);
             if let Err(e) = self.secrets.put(&name, key.clone()) {
                 self.secrets.hold(vec![(name, Some(key))]);
-                return Err(format!("保存网关密钥失败：{e}"));
+                self.notices.raise(
+                    "error",
+                    "secrets_write",
+                    format!("网关密钥没能保存，重新打开软件后会变：{e}"),
+                    format!("The gateway key could not be saved and will change after a restart: {e}"),
+                );
             }
         }
         Ok(())
@@ -140,12 +164,12 @@ impl ConfigFile {
 
     fn add_client(&mut self) -> Result<(), String> {
         let key = new_client_key()?;
-        let added = self.draft().and_then(|mut draft| {
-            draft.set(&["client", DEFAULT_CLIENT], &json!({"key": key, "models": ["*"]}))?;
-            let next = draft.finish(&self.secrets)?;
-            self.commit(&next, Some(&self.text.clone()))
-        });
-        added.map_err(|e| e.to_string())
+        let mut draft = self.draft().map_err(|e| e.to_string())?;
+        draft
+            .set(&["client", DEFAULT_CLIENT], &json!({"key": key, "models": ["*"]}))
+            .and_then(|()| self.finish(draft))
+            .and_then(|next| self.commit(&next))
+            .map_err(|e| e.to_string())
     }
 
     fn fall_back(&mut self, why: String) -> Result<(), String> {
@@ -168,6 +192,11 @@ impl ConfigFile {
         self.stamp = self.stamp_now();
         self.mark_broken(why, from);
         Ok(())
+    }
+
+    /// 手改的文件解析得过，但用不了。
+    pub(crate) fn reject(&mut self, why: String) {
+        self.mark_broken(why, "改动之前的配置");
     }
 
     /// 继续用手上的配置，并让用户看到文件哪里不对。
@@ -203,8 +232,7 @@ impl ConfigFile {
     }
 
     /// 存密钥、备份、写文件、换上新配置。任何一步失败，手上的和磁盘上的配置都还是旧的。
-    /// `on_disk` 是磁盘上现在的内容，一样就不写。
-    pub(crate) fn commit(&mut self, next: &Prepared, on_disk: Option<&str>) -> Result<(), EditError> {
+    pub(crate) fn commit(&mut self, next: &Prepared) -> Result<(), EditError> {
         self.keep_secrets(next)?;
         if next.text != self.text && !self.text.is_empty() {
             self.back_up().map_err(|e| EditError::Disk(format!("备份失败，所以没有保存：{e}")))?;
@@ -215,7 +243,7 @@ impl ConfigFile {
         if found != cache(&self.cache)? {
             disk::replace(&self.dir.join("discovery.json"), &found).map_err(|e| failed("discovery.json", e))?;
         }
-        if on_disk != Some(next.text.as_str()) {
+        if !matches!(self.read_disk(), Ok(Some(text)) if text == next.text) {
             disk::replace(&self.path(), next.text.as_bytes()).map_err(|e| failed("config.toml", e))?;
         }
         self.text = next.text.clone();
@@ -223,13 +251,13 @@ impl ConfigFile {
         self.now = Arc::new(Config { revision: self.now.revision + 1, ..next.config.clone() });
         self.stamp = self.stamp_now();
         self.broken = None;
-        for code in ["config", "config_missing"] {
+        for code in ["config", "config_missing", "config_unsaved"] {
             self.notices.clear(code);
         }
         Ok(())
     }
 
-    fn stamp_now(&self) -> Option<(SystemTime, u64)> {
+    pub(crate) fn stamp_now(&self) -> Option<(SystemTime, u64)> {
         let meta = fs::metadata(self.path()).ok()?;
         Some((meta.modified().ok()?, meta.len()))
     }
@@ -239,8 +267,8 @@ impl ConfigFile {
         self.stamp_now() != self.stamp
     }
 
-    /// 读手改过的文件。返回新配置和磁盘原文；没有变化时是 `None`。
-    pub(crate) fn reread(&mut self) -> Result<Option<(Prepared, String)>, EditError> {
+    /// 读手改过的文件，没有变化时是 `None`。出错时横幅已经写好。
+    pub(crate) fn reread(&mut self) -> Result<Option<Prepared>, EditError> {
         self.stamp = self.stamp_now();
         let text = match self.read_disk() {
             Ok(Some(text)) => text,
@@ -254,7 +282,7 @@ impl ConfigFile {
                 return Ok(None);
             }
             Err(why) => {
-                self.mark_broken(why.clone(), "改动之前的配置");
+                self.reject(why.clone());
                 return Err(EditError::Broken(why));
             }
         };
@@ -264,10 +292,10 @@ impl ConfigFile {
             return Ok(None);
         }
         match self.check(&text) {
-            Ok(next) => Ok(Some((next, text))),
+            Ok(next) => Ok(Some(next)),
             Err(e) => {
                 let why = e.to_string();
-                self.mark_broken(why.clone(), "改动之前的配置");
+                self.reject(why.clone());
                 Err(EditError::Broken(why))
             }
         }

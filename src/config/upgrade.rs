@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use hyper::Uri;
@@ -126,22 +126,13 @@ impl ConfigFile {
         if !same {
             return Err("旧配置转换后和原来对不上，没有保存。请把 config.json 发给开发者（里面的密钥是加密的）".into());
         }
-        let written = self.commit(&next, None).map_err(|e| e.to_string()).and_then(|()| match self.read_disk()? {
+        let written = self.commit(&next).map_err(|e| e.to_string()).and_then(|()| match self.read_disk()? {
             Some(text) if text == next.text => Ok(()),
             _ => Err("写出的 config.toml 读回来不一样".to_owned()),
         });
         if let Err(why) = written {
-            // 磁盘写不进去也要能用：转换结果先放在内存里，下次启动重新转换。
-            self.secrets.hold(next.secrets.into_iter().map(|(name, secret)| (name, Some(secret))).collect());
-            self.text = next.text;
-            self.now = Arc::new(next.config);
-            self.notices.raise(
-                "error",
-                "config",
-                format!("从 v0.1 升级时没能保存新配置：{why}。旧配置照常使用，处理好后重新打开软件会再试。"),
-                format!("The configuration upgraded from v0.1 could not be saved: {why}. It is in use from memory; reopen the app to retry."),
-            );
-            self.broken = Some(why);
+            // 旧文件没动，下次启动会重新转换。
+            self.run_unsaved(next, &why);
             return Ok(());
         }
         self.shelve_v1();
@@ -177,7 +168,7 @@ fn found(c: &V1Channel) -> Found {
         checked_at_ms: c.discovery.checked_at_ms,
         error: String::new(),
     });
-    Found { discovery: Some(c.discovery.clone()), hidden: hidden.into_iter().collect() }
+    Found { from: c.discovery.base_url.clone(), discovery: Some(c.discovery.clone()), hidden: hidden.into_iter().collect() }
 }
 
 fn private_ip(ip: IpAddr) -> bool {

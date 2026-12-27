@@ -1,0 +1,132 @@
+//! 丢数据的两种可能：从 v0.1 升级，和保存到一半被强杀。
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use bytes::Bytes;
+use elainahub::Gateway;
+use elainahub::upstream::http_client;
+use http_body_util::BodyExt;
+use hyper::Request;
+use serde_json::{Value, json};
+use tokio::runtime::Runtime;
+use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData};
+use windows::core::PCWSTR;
+
+const CHILD: &str = "ELAINA_TEST_SAVE_LOOP";
+const KILLS: u64 = 20;
+
+/// v0.1 的写法：每个密钥单独用 DPAPI 加密，存成十六进制。
+fn seal(text: &str) -> String {
+    let input = CRYPT_INTEGER_BLOB { cbData: text.len() as u32, pbData: text.as_ptr().cast_mut() };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: both blobs outlive the call. The small output buffer is left to the end of the test process.
+    let sealed = unsafe {
+        CryptProtectData(&input, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).expect("seal");
+        std::slice::from_raw_parts(out.pbData, out.cbData as usize)
+    };
+    sealed.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn start(dir: &Path) -> Gateway {
+    Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start")
+}
+
+fn admin(rt: &Runtime, gateway: &Gateway, method: &str, path: &str, body: Value) -> Value {
+    let url = gateway.url();
+    let (base, token) = url.split_once("/#t=").expect("url");
+    let request = Request::builder()
+        .method(method)
+        .uri(format!("{base}{path}"))
+        .header("x-elaina-admin", token)
+        .body(Bytes::from(body.to_string()).into())
+        .expect("request");
+    rt.block_on(async {
+        let response = http_client().request(request).await.expect("send");
+        let status = response.status().as_u16();
+        let body = response.into_body().collect().await.expect("read").to_bytes();
+        assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+        serde_json::from_slice(&body).expect("json")
+    })
+}
+
+fn discovery() -> Value {
+    json!({
+        "base_url": "http://127.0.0.1:9", "vendor": "other", "models": ["m"], "quota": [], "hidden_tokens": null,
+        "latency_ms": null, "checked_at_ms": 5,
+        "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": ""}]
+    })
+}
+
+/// 名称、别名和密钥里写同一个数，重启后三个必须仍是同一个数。
+fn save_forever(dir: &Path) {
+    let (rt, gateway) = (Runtime::new().expect("runtime"), start(dir));
+    for n in 0u64.. {
+        let name = format!("n{n:04}");
+        let body = json!({"name": name, "aliases": {"a": name}, "key": format!("sk-crash-{n:04}")});
+        admin(&rt, &gateway, "PATCH", "/api/channels/3", body);
+    }
+}
+
+#[test]
+fn upgrade_from_v01_and_survive_kills_while_saving() {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        return save_forever(Path::new(&dir));
+    }
+    let rt = Runtime::new().expect("runtime");
+    let dir = std::env::temp_dir().join(format!("elainahub-config-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let old = json!({
+        "listen": "127.0.0.1:8417", "client_key": seal("eh-old-client-key"), "close_to_tray": true, "next_id": 9,
+        "channels": [
+            {"id": 7, "name": "甲", "enabled": false, "key": seal("sk-old-first"),
+             "discovery": discovery(), "aliases": {"x": "m"}},
+            {"id": 3, "name": "乙", "enabled": true, "key": seal("sk-old-second"),
+             "discovery": discovery(), "aliases": {}}
+        ]
+    });
+    std::fs::write(dir.join("config.json"), old.to_string()).expect("write");
+
+    for run in 1..=2 {
+        let gateway = start(&dir);
+        let state = admin(&rt, &gateway, "GET", "/api/state", json!({}));
+        let key = admin(&rt, &gateway, "GET", "/api/clients/default/key", json!({}));
+        assert_eq!(key["key"], "eh-old-client-key", "第 {run} 次启动");
+        let channels = state["channels"].as_array().expect("channels").iter();
+        let shape = channels.map(|c| {
+            let accounts = c["accounts"].as_array().map(Vec::len);
+            json!([c["id"], c["name"], c["enabled"], c["aliases"], c["key_tail"], accounts])
+        });
+        let shape: Vec<Value> = shape.collect();
+        assert_eq!(json!(shape), json!([[7, "甲", false, {"x": "m"}, "irst", 1], [3, "乙", true, {}, "cond", 1]]));
+        assert_eq!(state["close_to_tray"], true);
+        gateway.shutdown();
+        assert!(!dir.join("config.json").exists() && dir.join("config.v1.json").exists());
+    }
+
+    for kill in 0..KILLS {
+        let mut child = Command::new(std::env::current_exe().expect("exe"))
+            .args(["--exact", "upgrade_from_v01_and_survive_kills_while_saving"])
+            .env(CHILD, &dir)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        std::thread::sleep(Duration::from_millis(400 + kill * 37 % 150));
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        let gateway = start(&dir);
+        let state = admin(&rt, &gateway, "GET", "/api/state", json!({}));
+        // 连不上那个假上游只是提示。
+        let problems = state["banners"].as_array().expect("banners").iter().filter(|b| b["level"] != "info");
+        assert_eq!(problems.collect::<Vec<_>>(), Vec::<&Value>::new(), "第 {kill} 次强杀");
+        let channel = &state["channels"][1];
+        let name = channel["name"].as_str().expect("name");
+        if name != "乙" {
+            assert_eq!(channel["aliases"]["a"], name);
+            assert_eq!(channel["key_tail"], name[1..]);
+        }
+        assert_eq!(channel["accounts"][0]["status"]["state"], "ready");
+        gateway.shutdown();
+    }
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}

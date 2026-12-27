@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use bytes::Bytes;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::now_ms;
 
@@ -60,17 +60,29 @@ impl Notices {
 
 /// 打开着的 `GET /api/live` 连接。
 #[derive(Default)]
-pub(crate) struct Live(Mutex<Vec<mpsc::Sender<Bytes>>>);
+pub(crate) struct Live {
+    all: Mutex<Vec<mpsc::Sender<Bytes>>>,
+    opened: Notify,
+}
 
 impl Live {
     fn lock(&self) -> MutexGuard<'_, Vec<mpsc::Sender<Bytes>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.all.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn subscribe(&self) -> mpsc::Receiver<Bytes> {
+    /// `first` 是连上后马上收到的内容。
+    pub(crate) fn subscribe(&self, first: Bytes) -> mpsc::Receiver<Bytes> {
         let (tx, rx) = mpsc::channel(BACKLOG);
+        // 刚建的通道是空的，一定放得下。
+        let _ = tx.try_send(first);
         self.lock().push(tx);
+        self.opened.notify_one();
         rx
+    }
+
+    /// 等到有人连上来。
+    pub(crate) async fn opened(&self) {
+        self.opened.notified().await;
     }
 
     pub(crate) fn watched(&self) -> bool {

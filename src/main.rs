@@ -57,8 +57,9 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
     Ok(parsed)
 }
 
+/// 先看 `--data`，再看 `ELAINA_DATA_DIR`。
 fn data_dir(chosen: Option<PathBuf>) -> Result<PathBuf, String> {
-    let dir = match chosen {
+    let dir = match chosen.or_else(|| std::env::var_os("ELAINA_DATA_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)) {
         Some(dir) => dir,
         None => {
             let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
@@ -75,8 +76,17 @@ fn data_dir(chosen: Option<PathBuf>) -> Result<PathBuf, String> {
     std::path::absolute(&dir).map_err(|e| format!("数据目录无效 {}：{e}", dir.display()))
 }
 
+fn listen_override() -> Option<String> {
+    std::env::var("ELAINA_LISTEN").ok().filter(|v| !v.is_empty())
+}
+
 fn run(args: Args) -> Result<(), String> {
-    let dir = data_dir(args.data)?;
+    let (dir, problem) = match data_dir(args.data) {
+        Ok(dir) => (dir, None),
+        Err(why) if args.headless => return Err(why),
+        // 打不开窗口，用户就没有地方看原因。先用临时目录开起来。
+        Err(why) => (data_dir(Some(std::env::temp_dir().join("elainahub")))?, Some(why)),
+    };
     let instance = shell::Instance::claim(&dir)?;
     if instance.already_running {
         if args.headless {
@@ -88,7 +98,14 @@ fn run(args: Args) -> Result<(), String> {
         return run_headless(dir);
     }
     shell::set_dpi_awareness()?;
-    let gateway = Gateway::start(dir.clone(), None)?;
+    let gateway = Gateway::start(dir.clone(), listen_override())?;
+    if let Some(why) = problem {
+        gateway.warn(
+            "data_dir_fallback",
+            format!("{why}。这次用的是临时目录 {}，原来的设置没有载入。", dir.display()),
+            format!("The data folder is unavailable ({why}); using {} for now.", dir.display()),
+        );
+    }
     shell::run(gateway, &dir, &instance)
 }
 
@@ -97,7 +114,7 @@ fn run_headless(dir: PathBuf) -> Result<(), String> {
     STOP.set(stop).map_err(|_| "停止信号被重复初始化。")?;
     unsafe { SetConsoleCtrlHandler(Some(on_console), true) }.map_err(|e| format!("无法注册 Ctrl+C 处理：{e}"))?;
     shell::watch_quit(STOP.get().ok_or("停止信号丢失。")?.clone())?;
-    let gateway = Gateway::start(dir, None)?;
+    let gateway = Gateway::start(dir, listen_override())?;
     let mut out = std::io::stdout();
     let printed = writeln!(out, "elainahub 已启动：{}", gateway.url()).and_then(|()| out.flush());
     let waited = match &printed {

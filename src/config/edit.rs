@@ -26,7 +26,7 @@ impl std::fmt::Display for EditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EditError::Conflict => f.write_str("配置已被修改，刷新后再试"),
-            EditError::Broken(why) => write!(f, "config.toml 现在有错，先修好或回滚一份备份：{why}"),
+            EditError::Broken(why) => write!(f, "config.toml 没有被采用，先修好它或回滚一份备份：{why}"),
             EditError::Invalid(why) | EditError::Missing(why) | EditError::Disk(why) => f.write_str(why),
         }
     }
@@ -50,7 +50,7 @@ pub(crate) struct Prepared {
 /// 把原文里的明文密钥换成引用，再解析检查。
 pub(super) fn prepare(
     text: &str,
-    cache: Cache,
+    mut cache: Cache,
     mut staged: Vec<(String, Secret)>,
     secrets: &Secrets,
 ) -> Result<Prepared, Problem> {
@@ -64,6 +64,7 @@ pub(super) fn prepare(
         };
         read(&text, &cache, &lookup)?
     };
+    cache.retain(|id, _| config.channel(*id).is_some());
     Ok(Prepared { text, cache, config, secrets: staged })
 }
 
@@ -360,6 +361,9 @@ fn scrub(text: &str, staged: &mut Vec<(String, Secret)>, secrets: &Secrets) -> S
         Some(other) => other.to_string(),
         None => "0".to_owned(),
     };
+    if let Some(server) = doc.get_mut("server").and_then(Item::as_table_like_mut) {
+        take(server, ("proxy", "proxy.default"), has_password, staged, secrets);
+    }
     for client in rows(doc.as_table_mut(), "client") {
         let name = format!("client.{}", id(client));
         take(client, ("key", &name), |_| true, staged, secrets);
@@ -383,8 +387,6 @@ fn weave(old: &str, new: &str) -> String {
         None => ("", old),
     };
     let ending = if old.contains("\r\n") { "\r\n" } else { "\n" };
-    let bare = |line: &str| line.trim_end_matches(['\r', '\n']).len();
-    let same = |(a, b): &(&&str, &&str)| a[..bare(a)] == b[..bare(b)];
     let old: Vec<&str> = old.split_inclusive('\n').collect();
     let new: Vec<&str> = new.split_inclusive('\n').collect();
     let head = old.iter().zip(&new).take_while(same).count();
@@ -394,13 +396,21 @@ fn weave(old: &str, new: &str) -> String {
         push_line(&mut out, line, ending);
     }
     for line in &new[head..new.len() - tail] {
-        push_line(&mut out, &line[..bare(line)], ending);
+        push_line(&mut out, bare(line), ending);
         out.push_str(ending);
     }
     for line in &old[old.len() - tail..] {
         push_line(&mut out, line, ending);
     }
     out
+}
+
+fn bare(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}
+
+fn same(pair: &(&&str, &&str)) -> bool {
+    bare(pair.0) == bare(pair.1)
 }
 
 /// 上一行可能是没有换行符的旧末行，先补上。
