@@ -3,7 +3,7 @@ name: build
 # 每种触发跑什么，见 docs/ci.md。
 on:
   push:
-    branches: [main, s1]
+    branches: [main, next, s1]
     paths: &code
       - "src/**"
       - "sdk/**"
@@ -36,8 +36,9 @@ on:
   workflow_call:
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  # 推送 next 的运行要跑完才存得下缓存，不取消。排队的只留最新一个。
+  cancel-in-progress: ${{ github.ref != 'refs/heads/next' }}
 
 permissions:
   contents: read
@@ -54,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll"]' || github.event_name == 'pull_request' && '["lint", "test", "bare"]' || '["lint", "test", "bare", "exe", "dll"]') }}
+        job: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll"]' || (github.event_name == 'pull_request' || github.ref == 'refs/heads/next' && github.event_name == 'push') && '["lint", "test", "bare"]' || '["lint", "test", "bare", "exe", "dll"]') }}
     runs-on: windows-latest
     env:
       CARGO_HOME: D:\cargo
@@ -137,7 +138,7 @@ jobs:
           path: dist/plugins
           if-no-files-found: error
           retention-days: 7
-      # 只有 s1 和 main 保存，PR 都从它们的结果接着编译。
+      # 只有推送 next、s1 和 main 时保存。PR 读得到的是目标分支和 main 的缓存。
       - if: &save github.event_name == 'push' && github.ref_type == 'branch' && !startsWith(matrix.job, 'rest')
         run: bash .github/scripts/check.sh save
       - if: *save
