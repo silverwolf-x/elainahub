@@ -108,7 +108,7 @@ opt-level = 1          # 先例 agentgateway/Cargo.toml
 - abort 下一个请求里的 panic 会杀掉整个进程，所有在途流一起断。
 - `catch_unwind` 抓不到 abort（https://doc.rust-lang.org/std/panic/fn.catch_unwind.html ）。
 - codex 设了 abort，又在 gateway-host/src/workers.rs:530、562 用 `catch_unwind`。推断：发布版里这层隔离无效。
-- 做法：HTTP 层放 `CatchPanicLayer` 返回 500（响应头已发出时只能断流，推断）。每个功能钩子外包一层 catch，出错就停用该功能并计数，参考 respan/crates/core/src/gateway.rs:128-165。写线程 panic 要重启并计数。
+- 做法：HTTP 层放 `CatchPanicLayer` 返回 500（响应头已发出时只能断流，推断）。每个功能钩子外包一层 catch，出错就停用该功能并计数，逐个隔离的写法参考 respan/crates/core/src/lifecycle.rs:90-94，停用是我们自己加的。写线程 panic 要重启并计数。
 - 代价：展开表增大体积，数值未测。
 
 ### 1.5 目标、分配器、链接器
@@ -227,7 +227,7 @@ CPA 的静默丢弃正是我们要禁止的：日志缺块却没人知道。
 - 上限 2,048 条且 8 MiB，先到为准（数值是提议，未测）。
 - 其中 1/4 预留给失败记录（参考 codex :72-100、:259）。
 - 只用 `try_send`。满了丢弃、计数、界面显示。绝不阻塞请求。
-- 写失败重试 3 次；整批仍失败就二分，隔离坏记录（GoModel store_sql.go:339-370）。错误进日志和计数器，不吞。
+- 写失败重试 3 次；整批仍失败就逐条重试，隔离坏记录（GoModel store_sql.go:339-370）。错误进日志和计数器，不吞。
 - 关闭时限时 2 秒排空，没写完的报数（codex :26、:646 起）。
 
 **批规则。** 阻塞取 1 条，再 `try_recv` 到 256 条或队空，立即提交。不设定时器。低负载时批 1，NORMAL 下 0.027 ms；高负载自然变大。
@@ -319,13 +319,13 @@ DELETE FROM header_set WHERE id NOT IN (SELECT req_set FROM attempt_header
 | 有界非阻塞记录队列 | 慢盘只丢记录，不拖请求，丢多少可见 | aisix-obs/src/log_writer.rs:56-110 @b2a819c；GoModel requestlog/logger.go:60-88 @51e11f6 | 可移植 | elaina-telemetry | after completion | 一次移动加 try_send | 转发字节与时序 |
 | 字节预算 + 失败记录预留 | 大记录撑不爆内存；出事时记录最不容易丢 | codex …/execution_buffer.rs:21-24,72-100,259 @f292d40 | 可移植 | elaina-telemetry | 无 | 两次原子操作 | 端口签名 |
 | 按量成批 | 一次提交摊多行 | gpt-load requestlog/worker.go:807-838 @d100660 | 可移植 | elaina-telemetry | 无 | 0（写线程） | 请求线程 |
-| 失败批二分重试 | 一条坏记录不拖垮整批 | GoModel requestlog/store_sql.go:339-370 @51e11f6 | 可移植 | elaina-telemetry | 无 | 0 | 正常路径 |
+| 失败批逐条重试 | 一条坏记录不拖垮整批 | GoModel requestlog/store_sql.go:339-370 @51e11f6 | 可移植 | elaina-telemetry | 无 | 0 | 正常路径 |
 | 限时排空 | 退出不挂死，未写数量可见 | codex …/execution_buffer.rs:26,646-690 @f292d40 | 可移植 | elaina-telemetry | 无 | 0 | 请求路径 |
 | 宽匹配脱敏 | 宁可多删，未知密钥头也拦住 | GoModel requestlog/header_redaction.go:1-60 @51e11f6 | 可移植 | elaina-contract | attempt end | 每头一次名字匹配 | 强制项，不可关 |
 | 查询串脱敏 | 密钥也常在 URL 里 | aisix-obs/src/genai.rs:77 @b2a819c | 可移植 | elaina-contract | inbound scanned | 有查询串才做 | 同上 |
 | 中断也有记录 | 流被丢弃时由 Drop 补记，不漏取消请求 | aisix-obs/src/access_log.rs:24-55 @b2a819c | 可移植 | elaina-relay | after completion | 一个守卫对象 | 记录关闭时为空操作 |
 | 头字典去重 | 稳定部分只存一次，体积 4,820→570 B | 本次实测设计，无外部来源 | 自研 | elaina-f-headers | attempt end | 请求线程只搬头；编码在写线程 | request/attempt 表、日志页其余部分 |
-| 钩子 panic 隔离 | 插件出错只停插件 | respan crates/core/src/gateway.rs:128-175 @1bfda57 | 可移植 | elaina-relay | 全部钩子 | 不 panic 时近似 0 | 其他钩子 |
+| 钩子 panic 隔离 | 插件出错只停插件 | respan crates/core/src/lifecycle.rs:90-94 @1bfda57（只有隔离，停用是自研） | 可移植 | elaina-relay | 全部钩子 | 不 panic 时近似 0 | 其他钩子 |
 | 失败正文落盘（非逐块丢） | 大响应不占内存 | CPA internal/logging/request_logger_streaming.go:86-105,270-280 @41c5a70 | 只按行为重写，改掉静默丢 | elaina-f-bodies | event tap, attempt end | 开启时每块一次 Bytes 克隆 | 转发流 |
 | 堆统计与画像 | 线上查内存问题 | aisix-server/src/main.rs:19-60 @b2a819c | 按行为 | elaina-f-diag（与 jemalloc 绑定，先不做） | 无 | 采样开销未测 | 默认构建 |
 | 冷代码按体积优化 | 二进制变小，热路径不动 | nsh/Cargo.toml:750 起 @e89cf5f | 只取做法 | 根 Cargo.toml | 无 | 冷代码变慢 | 源码 |

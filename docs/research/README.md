@@ -23,11 +23,11 @@
 
 | 项目 | star | 语言 | 许可证 | 我们从它这里得到 |
 |---|---|---|---|---|
-| [farion1231/cc-switch](https://github.com/farion1231/cc-switch/tree/6738a51ed00cf52aeae624c042a33f571826e2ee) | 164,313 | Rust | MIT | 各客户端的配置写法、备份与回滚 |
+| [farion1231/cc-switch](https://github.com/farion1231/cc-switch/tree/6738a51ed00cf52aeae624c042a33f571826e2ee) | 164,313 | Rust | MIT | 改客户端配置的教训。它的写配置功能不采用，网关不碰客户端文件 |
 | [headroomlabs-ai/headroom](https://github.com/headroomlabs-ai/headroom/tree/3249bb0de80f23eec91e6c68a50ac537c7b05844) | 82,644 | Python | Apache-2.0 | 上下文压缩的利弊证据 |
 | [router-for-me/CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/tree/41c5a700726273757b3b754fea054f6ebc31e68d) | 61,363 | Go | MIT | 协议细节、`/v1/models` 按客户端换形状、可选的外部上游 |
 | [QuantumNous/new-api](https://github.com/QuantumNous/new-api/tree/47c24526664ac48bb851670f39020f603bc1064b) | 54,264 | Go | AGPL-3.0 | 只看思路：渠道与价格同步 |
-| [yetone/magpie](https://github.com/yetone/magpie/tree/2cd4f5c330c40ec4e31f9fae2fd7243bd47a0ac7) | 52,629 | Go | MIT | “所有套餐一个池”的体验、只改需要的键、完整卸载 |
+| [yetone/magpie](https://github.com/yetone/magpie/tree/2cd4f5c330c40ec4e31f9fae2fd7243bd47a0ac7) | 52,629 | Go | MIT | “所有套餐一个池”的体验。它改客户端配置的做法不采用 |
 | [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api/tree/97961b43669befc1e4f8eb8771405adcc60d889c) | 48,202 | Go | LGPL-3.0 | 只看思路：额度窗口、Codex 目录分流 |
 | [musistudio/claude-code-router](https://github.com/musistudio/claude-code-router/tree/6b6ca0cbc47398fb95d55cf01cc5734d45da1130) | 38,720 | TypeScript | MIT | 声明式规则、子代理选模型 |
 | [decolua/9router](https://github.com/decolua/9router/tree/e6214d74f5830fb8f2301cdf449d471031f0e154) | 33,710 | JavaScript | MIT | 空响应预读 |
@@ -58,7 +58,7 @@
 |---|---|---|
 | [zyycn/codex-proxy-rs](https://github.com/zyycn/codex-proxy-rs/tree/f292d403b49d8739a429bc8ee1ca1f1d588b889e) | Apache-2.0 | 专门服务 Codex 的 Rust 网关。取依赖检查、队列字节上限、复用连接时清旧头 |
 | [zyycn/codex-proxy-plugins](https://github.com/zyycn/codex-proxy-plugins/tree/b02d267a19fd39bd004f408a685c4db51b555c99) | Apache-2.0 | 它的官方插件集。取“插件拿不到的字段会逼插件进热路径”这条教训 |
-| [Victor-Tau/cpr-jzjc](https://github.com/Victor-Tau/cpr-jzjc/tree/546e761cd95634f45738ecbde7007e637a4cce2b) | MIT | 降智检测插件。取头快照的做法，不取它的判定阈值 |
+| [Victor-Tau/cpr-jzjc](https://github.com/Victor-Tau/cpr-jzjc/tree/546e761cd95634f45738ecbde7007e637a4cce2b) | MIT | 降智检测插件。看它关注哪些响应头，不取它的判定阈值 |
 | [lilos/cpr-jzjc](https://github.com/lilos/cpr-jzjc/tree/a78ead75a34a06cd3320e8ac89d8936fc9fce467) | MIT | 上一项的分支，用于对照 |
 | [pansy-ai/pansy](https://github.com/pansy-ai/pansy/tree/2c32011859d269d193d3d02636bf33f5b47eb4be) | MIT | magpie 的 Rust 重写。取签名厂商标记和自定义工具转换 |
 | [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector/tree/8256f190c9cccb72e16ad0d2827e057644f657df) | MIT | 数字指纹识别模型。在网关外面运行，只导入报告 |
@@ -76,7 +76,9 @@
 
 “未找到”表示仓库文件列表里没有许可证，只能借想法，不能复制代码。
 
-## 2. 借鉴清单
+## 2. 借鉴清单（第一轮）
+
+**每个功能的最终来源和所属模块以 [features.md](../features.md) 为准。** 下表是第一轮调研的记录，保留它是为了能查到当时的理由。
 
 “方式”一列里，**依赖**是直接引用已发布的库，**移植**是带版权声明改写代码，**思路**是只学设计、自己实现。
 
@@ -92,9 +94,8 @@
 | 按官方请求头区分主会话和子代理 | ccx、Claude Code 官方文档 | 场景路由 | 思路 |
 | 配置文件为准，原子写，备份失败就拒绝保存 | ccx | `elaina-config` | 思路 |
 | `/v1/models` 按客户端返回不同形状 | CLIProxyAPI、sub2api | `elaina-server` | 思路 |
-| 解释“为什么选这条路由” | metapi | `/explain`、请求详情 | 思路 |
-| 首页直接生成客户端配置 | gpt-load、sub2api | 接入页 | 思路 |
-| 只改需要的键，先预览，可完整还原 | magpie、ThinkWatch-Lite | `elainahub connect`（第二阶段） | 思路 |
+| 解释“为什么选这条路由” | metapi | 请求详情。`/explain` 放第二版 | 思路 |
+| 首页给出可复制的客户端示例 | gpt-load、sub2api | 接入页，只显示不写入 | 思路 |
 | 轻量控制台，只在 CI 构建 | GoModel | `ui/` | 思路 |
 | 分配次数超限就让 PR 失败 | GoModel | PR 门禁 | 思路 |
 | 真实上游录制样本 | GoModel `tests/contract/testdata`（MIT） | 一致性测试 | 移植 |
@@ -130,7 +131,7 @@
 4. **额度可见。** 什么时候恢复，为什么有额度还报 429。
 5. **失败后换谁。** 取消不能算上游失败，空响应要能识别。
 
-这五条决定了首版的重点：少依赖、字节直通、分开的超时、从响应头读额度、可解释的故障转移。
+这五条加上你提出的降智检测和往返头，决定了首版的重点：少依赖、字节直通、分开的超时、从响应头读额度、可解释的故障转移。
 
 ## 5. 许可证
 
@@ -138,11 +139,13 @@
 
 | 许可证 | 项目 | 我们能做什么 |
 |---|---|---|
-| MIT | CLIProxyAPI、GoModel、gpt-load、ccLoad、magpie、claude-code-router、cc-switch、9router、ccx、claude-code-hub、metapi、cpamp、llmio | 可引用、可移植，保留版权声明 |
-| Apache-2.0 | agentgateway、bifrost、aisix、olla、Switchyard、smg、headroom、axonhub 根目录 | 同上，另保留 NOTICE 并注明修改 |
+| MIT | pansy、cpr-jzjc、lm-detector、ccfingerprint、codexcomp、CodexCont、CLIProxyAPI、GoModel、gpt-load、ccLoad、magpie、claude-code-router、cc-switch、9router、ccx、claude-code-hub、metapi、cpamp、llmio | 可引用、可移植，保留版权声明 |
+| Apache-2.0 | openai/codex、codex-proxy-rs、nsh、agentgateway、bifrost、aisix、olla、Switchyard、smg、headroom、axonhub 根目录 | 同上，另保留 NOTICE 并注明修改 |
 | MIT 或 Apache-2.0 | respan-gateway | 作为依赖使用 |
 | LGPL-3.0 | sub2api、`axonhub/llm` | 只看思路 |
 | AGPL-3.0 | new-api、octopus、gproxy、Agent2API | 只看思路，不复制，也不逐行改写 |
+| GPL-3.0 | ccodex-sleep-state | 不使用 |
+| 无许可证 | codex-retry-gateway、chatgpt-route-inspector、codex-candy-eval | 只看思路 |
 
 执行方式：移植的文件在文件头写来源仓库和 commit，根目录放 `THIRD_PARTY_NOTICES.md`，CI 用许可证白名单拦截新依赖。
 
@@ -152,6 +155,6 @@
 
 1. 查许可证、活跃度、二进制大小。
 2. 找出它独有的一到三个长处，写明源码位置。
-3. 在第 2 节的表里加一行，注明落在哪个 crate。
-4. 如果现有 crate 都放不下，才讨论新增模块或外部进程。
+3. 在 `features/` 下建一个模块，写清单文件，注明来源仓库、提交和许可证。[features.md](../features.md) 由清单生成。
+4. 八个钩子和其他零件都放不下时，才讨论改核心或用外部程序。
 5. 需要改动已定的决策时，在 [PLAN.md](../../PLAN.md) 的决定表里改，并写明原因。
