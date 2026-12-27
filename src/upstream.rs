@@ -74,6 +74,25 @@ enum Reach {
     Metadata,
 }
 
+/// 一个客户端可以连哪些主机。每种一个连接池。
+#[derive(Clone, Copy)]
+enum Allow {
+    Public,
+    Private,
+    /// 只连官方服务。登录账号用它，地址写成什么令牌都到不了别处。
+    Official,
+}
+
+impl Allow {
+    fn private(self) -> bool {
+        match self {
+            Allow::Public => false,
+            Allow::Private => true,
+            Allow::Official => oauth::endpoints().local,
+        }
+    }
+}
+
 /// 198.18.0.0/15 算公网：Clash 的 fake-ip 用这一段。
 fn reach(ip: IpAddr) -> Reach {
     let ip = match ip.to_canonical() {
@@ -127,8 +146,12 @@ fn check_ip(host: &str, ip: IpAddr, allow_private: bool) -> Result<(), DialError
 }
 
 /// 不解析域名就能判断的部分。走代理时域名由代理解析，只有这一道检查。
-fn check_host(uri: &Uri, allow_private: bool) -> Result<(), DialError> {
+fn check_host(uri: &Uri, allow: Allow) -> Result<(), DialError> {
     let host = uri.host().unwrap_or_default();
+    if matches!(allow, Allow::Official) && !oauth::is_official(uri) {
+        return Err(DialError(format!("登录账号的令牌只发给官方地址，不发给 {host}")));
+    }
+    let allow_private = allow.private();
     let bare = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
     if let Ok(ip) = bare.parse() {
         return check_ip(host, ip, allow_private);
@@ -197,7 +220,7 @@ enum Via {
 #[derive(Clone)]
 struct Dial {
     via: Via,
-    allow_private: bool,
+    allow: Allow,
     /// 代理的地址，不含账号密码。
     proxy: Arc<str>,
 }
@@ -212,7 +235,7 @@ impl Service<Uri> for Dial {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        if let Err(e) = check_host(&uri, self.allow_private) {
+        if let Err(e) = check_host(&uri, self.allow) {
             return Box::pin(async move { Err(e.into()) });
         }
         let proxy = self.proxy.clone();
@@ -373,12 +396,12 @@ fn pooled(dial: Dial, tls: &Arc<ClientConfig>) -> HttpClient {
         .build(Connect(HttpsConnector::from((dial, tls.clone()))))
 }
 
-fn direct(allow_private: bool, tls: &Arc<ClientConfig>) -> HttpClient {
-    let via = Via::Direct(tcp(HttpConnector::new_with_resolver(Checked { allow_private })));
-    pooled(Dial { via, allow_private, proxy: "".into() }, tls)
+fn direct(allow: Allow, tls: &Arc<ClientConfig>) -> HttpClient {
+    let via = Via::Direct(tcp(HttpConnector::new_with_resolver(Checked { allow_private: allow.private() })));
+    pooled(Dial { via, allow, proxy: "".into() }, tls)
 }
 
-fn through(proxy: Proxy, allow_private: bool, tls: &Arc<ClientConfig>) -> Result<HttpClient, String> {
+fn through(proxy: Proxy, allow: Allow, tls: &Arc<ClientConfig>) -> Result<HttpClient, String> {
     let Proxy { socks, address, login, label } = proxy;
     // 代理自己的地址由用户指定，常在本机，不检查。
     let first = tcp(HttpConnector::new());
@@ -398,7 +421,7 @@ fn through(proxy: Proxy, allow_private: bool, tls: &Arc<ClientConfig>) -> Result
             None => tunnel,
         })
     };
-    Ok(pooled(Dial { via, allow_private, proxy: label.into() }, tls))
+    Ok(pooled(Dial { via, allow, proxy: label.into() }, tls))
 }
 
 struct Held {
@@ -409,9 +432,9 @@ struct Held {
 /// 每个代理地址一个连接池，按需创建。
 pub struct Upstreams {
     tls: Arc<ClientConfig>,
-    /// 下标是「允许内网地址」。
-    direct: [HttpClient; 2],
-    proxied: Mutex<HashMap<String, [Option<Held>; 2]>>,
+    /// 下标是 `Allow`。
+    direct: [HttpClient; 3],
+    proxied: Mutex<HashMap<String, [Option<Held>; 3]>>,
     /// 全局代理。
     fallback: RwLock<Arc<str>>,
 }
@@ -420,7 +443,7 @@ impl Upstreams {
     pub fn new() -> Upstreams {
         let tls = tls();
         Upstreams {
-            direct: [direct(false, &tls), direct(true, &tls)],
+            direct: [Allow::Public, Allow::Private, Allow::Official].map(|allow| direct(allow, &tls)),
             tls,
             proxied: Mutex::default(),
             fallback: RwLock::new("".into()),
@@ -434,6 +457,10 @@ impl Upstreams {
 
     /// 空串用全局代理，`direct` 是直连。代理用不了时报错，绝不改走直连，否则真实 IP 会泄漏。
     pub fn client(&self, proxy: &str, allow_private: bool) -> Result<HttpClient, String> {
+        self.pick(proxy, if allow_private { Allow::Private } else { Allow::Public })
+    }
+
+    fn pick(&self, proxy: &str, allow: Allow) -> Result<HttpClient, String> {
         let fallback;
         let proxy = if proxy.is_empty() {
             fallback = self.fallback.read().unwrap_or_else(PoisonError::into_inner).clone();
@@ -441,7 +468,7 @@ impl Upstreams {
         } else {
             proxy
         };
-        let slot = usize::from(allow_private);
+        let slot = allow as usize;
         if proxy.is_empty() || proxy == DIRECT {
             return Ok(self.direct[slot].clone());
         }
@@ -450,7 +477,7 @@ impl Upstreams {
             held.used = Instant::now();
             return Ok(held.client.clone());
         }
-        let client = through(parse_proxy(proxy)?, allow_private, &self.tls)?;
+        let client = through(parse_proxy(proxy)?, allow, &self.tls)?;
         let held = Held { client: client.clone(), used: Instant::now() };
         proxied.entry(proxy.to_owned()).or_default()[slot] = Some(held);
         Ok(client)
@@ -466,13 +493,12 @@ impl Upstreams {
         }
     }
 
-    /// 连官方登录和用量接口用。
+    /// 只连得上官方服务，别的主机在拨号前就拒绝。
     pub fn official(&self, proxy: &str) -> Result<HttpClient, String> {
-        let endpoints = oauth::endpoints();
-        if endpoints.broken {
+        if oauth::endpoints().broken {
             return Err("测试开关 ELAINAHUB_TEST_ENDPOINT 只能写成 http://127.0.0.1:端口".into());
         }
-        self.client(proxy, endpoints.local)
+        self.pick(proxy, Allow::Official)
     }
 
     /// 关掉很久没用的代理连接池。正在进行的请求不受影响。
@@ -496,7 +522,7 @@ impl Default for Upstreams {
 
 /// 直连、不限制内网的客户端，给测试和工具用。
 pub fn http_client() -> HttpClient {
-    direct(true, &tls())
+    direct(Allow::Private, &tls())
 }
 
 fn tls_reason(error: &rustls::Error) -> String {

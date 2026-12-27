@@ -10,7 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
-use hyper::{Method, Request};
+use hyper::{Method, Request, Uri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -93,6 +93,14 @@ pub(crate) fn endpoints() -> &'static Endpoints {
         };
         Endpoints { codex: at("codex"), claude: at("claude"), local: port.is_some(), broken: port.is_none() }
     })
+}
+
+/// 是不是官方服务的主机，协议和端口也要对得上。
+pub(crate) fn is_official(uri: &Uri) -> bool {
+    let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else { return false };
+    let origin = format!("{scheme}://{authority}/");
+    let Endpoints { codex, claude, .. } = endpoints();
+    [codex, claude].into_iter().flat_map(|v| [&*v.token, &*v.usage, &*v.api]).any(|url| url.starts_with(&origin))
 }
 
 /// 登录账号固定走的官方地址。这种账号接不了这个协议时是 `None`。
