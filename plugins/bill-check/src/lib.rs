@@ -276,13 +276,18 @@ impl Bill {
             200 => format!("{} 的回答里没有认识的余额：{short}", PATHS[usize::from(reading.path == 1)]),
             status => format!("{} 回了 {status}：{short}", PATHS[usize::from(reading.path == 1)]),
         };
-        if !knew && view.status != 0 && reading.sent == 1 && self.room(view.now_ms, out)? > 0 {
+        let untried = !knew && view.status != 0 && reading.sent == 1;
+        if untried && self.room(view.now_ms, out)? > 0 {
             reading.path = 1 - reading.path;
             reading.sent = 2;
             Bill::ask(&reading, out);
             return Ok(());
         }
-        reading.state = if broken || knew { "failed".into() } else { "none".into() };
+        if untried {
+            reading.note.push_str("。到了 24 小时的上限，另一个地址还没有试");
+        }
+        // 两个地址都试过，才能说没有余额接口。
+        reading.state = if broken || knew || untried { "failed".into() } else { "none".into() };
         reading.save(out);
         Ok(())
     }
