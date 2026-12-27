@@ -112,7 +112,7 @@ td{padding:8px;vertical-align:middle;border-top:1px solid var(--line);font-size:
 .data td{min-width:110px;max-width:340px;overflow-wrap:anywhere}
 .data td.r{min-width:0;white-space:nowrap}
 .data tbody th{width:1%;border-top:1px solid var(--line)}
-.data tr.group th{text-align:center;border-left:1px solid var(--line)}
+.data tr.group th{white-space:normal;text-align:center;border-left:1px solid var(--line)}
 .accounts td:first-child{width:38%}
 .plugins td:first-child{width:auto}
 .plugins td:not(:first-child){white-space:nowrap}

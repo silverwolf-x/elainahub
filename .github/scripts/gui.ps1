@@ -567,9 +567,9 @@ try {
         Connect-Page
         $enabled = Invoke-Js @'
 (async () => {
-  const all = await api('GET', '/plugins');
+  const all = await api('GET', 'plugins');
   const one = all.items.find(p => p.id === 'sample');
-  return JSON.stringify(await api('POST', '/plugins/sample/enable', { sha256: one.sha256 }));
+  return JSON.stringify(await api('POST', 'plugins/sample/enable', { sha256: one.sha256 }));
 })()
 '@
         Check '6 the plugin file runs' (($enabled | ConvertFrom-Json).stopped -eq '') $enabled
@@ -582,7 +582,7 @@ try {
             $f = [Win]::GetForegroundWindow()
             if ($f -ne 0 -and $f -ne $hwnd) { $f }
         }
-        Invoke-Js "setTimeout(() => api('POST', '/plugins/sample/action/notify', { from: 'gui test' }), 1500); true" | Out-Null
+        Invoke-Js "setTimeout(() => api('POST', 'plugins/sample/action/notify', { from: 'gui test' }), 1500); true" | Out-Null
         $moved = $false
         $toasts = ''
         $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -599,7 +599,7 @@ try {
         Check '6 the system got the notification' ($toasts -match '样例通知' -and $toasts -match 'gui test') "$toasts"
         Check '6 it did not take the focus' (-not $moved) "front window before $front, after $([Win]::GetForegroundWindow()), ours $hwnd '$([Win]::Title($hwnd))'"
         # The later sections measure the app without plugins.
-        Invoke-Js "api('POST', '/plugins/sample/disable', {})" | Out-Null
+        Invoke-Js "api('POST', 'plugins/sample/disable', {})" | Out-Null
         Close-Page
         [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
         [void](Wait-Until -what 'the window to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
@@ -748,10 +748,8 @@ try {
     }
 
     Section 'interface' {
-        cargo rustc -p sample --release --features dll --crate-type cdylib
-        if ($LASTEXITCODE) { throw 'the sample plugin did not build' }
         New-Item -ItemType Directory -Force (Join-Path $Data 'plugins') | Out-Null
-        Copy-Item target/release/sample.dll (Join-Path $Data 'plugins')
+        Copy-Item $Plugin (Join-Path $Data 'plugins\sample.dll')
         $app = Start-App
         $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
         Show-OnTop $hwnd

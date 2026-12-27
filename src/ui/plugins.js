@@ -86,7 +86,7 @@ function compareTable(rows, extra = []) {
   const groups = extra.map(({ view, entry }) => {
     const keys = ['channel_id', 'account_id', 'model'].map(key => entry.data.columns.findIndex(column => column.key === key));
     const columns = entry.data.columns.map((column, i) => ({ column, i })).filter(({ i }) => !keys.includes(i));
-    return { label: said(view.label), columns, rows: new Map(entry.data.rows.map(row => [keys.map(i => row[i]).join('/'), row])) };
+    return { label: said(view.label), columns, rows: new Map(entry.data.rows.map(row => [keys.map(i => row[i] || '').join('/'), row])) };
   });
   const open = row => () => {
     restart({ upstream: row.channel_id, account: row.account_id, model: row.model });
@@ -102,7 +102,8 @@ function compareTable(rows, extra = []) {
       h('td.r', h('button.plain', { onclick: open(row), title: t('看这些请求') }, num(row.tries))), h('td.r', percent(row.errors / row.tries)), h('td.r', row.ttft_ms === null ? '—' : millis(row.ttft_ms)),
       h('td.r', compact(taken(row.usage))), h('td.r', taken(row.usage) ? percent(row.usage.cache_read / taken(row.usage)) : '—'), h('td.r', num(row.usage_missing)),
       groups.map(group => {
-        const found = group.rows.get([row.channel_id, row.account_id, row.model].join('/'));
+        // 有的结论是给整个渠道的，没有账号。
+        const found = group.rows.get([row.channel_id, row.account_id, row.model].join('/')) || group.rows.get([row.channel_id, '', row.model].join('/'));
         return group.columns.map(({ column, i }) => h('td', { class: right(column) }, found ? cell(column, found[i]) : h('span.dim', '—')));
       })))));
 }
