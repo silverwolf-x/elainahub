@@ -19,7 +19,15 @@ use tokio::runtime::Runtime;
 const SSE: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"model\":\"real-model-20250101\",\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+/// 状态码是 200，开了头才报错。客户端一个字节都不该看到。
+const OVERLOADED: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"model\":\"wrong-model\",\"usage\":{\"input_tokens\":1}}}\n\n\
+event: error\n\
+data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
 const SECRET_NAMES: [&str; 30] = [
@@ -95,7 +103,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         *response.body_mut() = Full::new(Bytes::from(format!("old zq7marble, {CANARY}")));
                         response.headers_mut().insert("x-echo", CANARY.parse().expect("header"));
                     } else if path.starts_with("/bad/") {
-                        *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+                        *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else {
                         for name in SECRET_NAMES {
                             response.headers_mut().append(name, CANARY.parse().expect("header"));
@@ -228,8 +237,10 @@ fn failover_stream_usage_and_restart() {
         assert!(seen[1].headers.contains("sk-upstream-good"));
         assert!(!seen.iter().any(|s| s.headers.contains(&key)));
         // 会话状态只能给签发它的账号，换了渠道就不能带过去。
-        for bound in ["x-codex-turn-state", "chatgpt-account-id", "oauth-"] {
-            assert!(seen[0].headers.contains(bound) && !seen[1].headers.contains(bound), "{bound}");
+        assert!(seen[0].headers.contains("x-codex-turn-state") && !seen[1].headers.contains("x-codex-turn-state"));
+        // 客户端自己的登录谁都拿不到，除非渠道用的就是它。
+        for login in ["chatgpt-account-id", "oauth-"] {
+            assert!(!seen.iter().any(|s| s.headers.contains(login)), "{login}");
         }
         assert!(seen[1].headers.contains("context-1m"));
     }

@@ -1,54 +1,75 @@
-//! 监听、鉴权和分派。
+//! 监听、鉴权、拆凭据和分派。
+use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use aws_lc_rs::digest;
 use bytes::Bytes;
+use elaina_plugin::{agent, operation};
 use http_body_util::Full;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderMap, HeaderValue};
+use hyper::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
+};
+use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use memchr::memmem;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+use crate::client_login::Login;
 use crate::config::Role;
-use crate::types::Protocol;
-use crate::{App, Client};
-use crate::{admin, proxy};
+use crate::proxy::{Call, Engine};
+use crate::relay::Relay;
+use crate::store::next_id;
+use crate::types::{Protocol, ReqFacts, RequestState};
+use crate::{App, Client, Snapshot};
+use crate::{admin, proxy, redact};
+
+const ANTHROPIC_BETA: &str = "anthropic-beta";
 
 pub(crate) enum Body {
     Full(Full<Bytes>),
-    Proxied(Box<proxy::Tap>),
+    Proxied(Box<Relay>),
+}
+
+impl Body {
+    pub(crate) fn empty() -> Body {
+        Body::Full(Full::default())
+    }
 }
 
 impl HttpBody for Body {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = io::Error;
 
-    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         match self.get_mut() {
             Body::Full(full) => Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {}))),
-            Body::Proxied(tap) => tap.poll_frame(cx),
+            Body::Proxied(relay) => relay.poll_frame(cx),
         }
     }
 
     fn is_end_stream(&self) -> bool {
         match self {
             Body::Full(full) => full.is_end_stream(),
-            Body::Proxied(tap) => tap.is_end_stream(),
+            Body::Proxied(relay) => relay.is_end_stream(),
         }
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
             Body::Full(full) => full.size_hint(),
-            Body::Proxied(tap) => tap.size_hint(),
+            Body::Proxied(relay) => relay.size_hint(),
         }
     }
 }
@@ -64,9 +85,38 @@ pub(crate) fn json_reply(status: StatusCode, value: &Value) -> Response<Body> {
     reply(status, "application/json", Bytes::from(value.to_string()))
 }
 
-/// 代理路径上由网关自己产生的错误，形状兼容 OpenAI 和 Anthropic 客户端。
-pub(crate) fn gateway_error(status: StatusCode, message: &str) -> Response<Body> {
-    json_reply(status, &json!({"type": "error", "error": {"type": "gateway_error", "message": message}}))
+/// 推理接口上由网关自己产生的错误，用客户端那种协议的形状。
+pub(crate) fn error_reply(protocol: Protocol, status: StatusCode, message: &str) -> Response<Body> {
+    let kind = match status.as_u16() {
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        400..=499 => "invalid_request_error",
+        503 => "overloaded_error",
+        _ => "api_error",
+    };
+    let value = match protocol {
+        Protocol::Messages => json!({"type": "error", "error": {"type": kind, "message": message}}),
+        Protocol::Chat | Protocol::Responses => {
+            json!({"error": {"message": message, "type": kind, "param": null, "code": null}})
+        }
+        Protocol::Gemini => {
+            let name = match status.as_u16() {
+                401 => "UNAUTHENTICATED",
+                403 => "PERMISSION_DENIED",
+                404 => "NOT_FOUND",
+                429 => "RESOURCE_EXHAUSTED",
+                400..=499 => "INVALID_ARGUMENT",
+                503 => "UNAVAILABLE",
+                504 => "DEADLINE_EXCEEDED",
+                _ => "INTERNAL",
+            };
+            json!({"error": {"code": status.as_u16(), "message": message, "status": name}})
+        }
+    };
+    json_reply(status, &value)
 }
 
 /// 返回协议和拼在上游前缀后面的路径。
@@ -77,7 +127,8 @@ fn protocol_of(path: &str) -> Option<(Protocol, &str)> {
     }
     let rest = path.strip_prefix("/v1").filter(|r| r.starts_with('/')).unwrap_or(path);
     let under = |base: &str| rest.strip_prefix(base).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'));
-    if rest == "/chat/completions" {
+    // 向量和图片没有自己的协议，走 Chat 的地址，原样转发。
+    if matches!(rest, "/chat/completions" | "/embeddings" | "/images/generations") {
         Some((Protocol::Chat, rest))
     } else if under("/responses") {
         Some((Protocol::Responses, rest))
@@ -88,14 +139,133 @@ fn protocol_of(path: &str) -> Option<(Protocol, &str)> {
     }
 }
 
-fn authorized<'a>(headers: &HeaderMap, query: Option<&str>, clients: &'a [Client]) -> Option<&'a Client> {
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let bearer = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
-    let given = [bearer, header("x-api-key"), header("x-goog-api-key")];
-    clients.iter().find(|client| {
-        let key = Some(client.key.as_str());
-        given.contains(&key) || query.is_some_and(|q| q.split('&').any(|p| p.strip_prefix("key=") == key))
-    })
+impl Client {
+    pub(crate) fn allows_all(&self) -> bool {
+        self.config.models.iter().any(|pattern| pattern == "*")
+    }
+
+    /// 末尾的 `*` 匹配任意后缀。
+    pub(crate) fn allows(&self, model: &str) -> bool {
+        self.config.models.iter().any(|pattern| match pattern.strip_suffix('*') {
+            Some(prefix) => model.starts_with(prefix),
+            None => pattern == model,
+        })
+    }
+}
+
+type Digest = [u8; 32];
+
+fn digest_of(key: &[u8]) -> Digest {
+    let mut out = [0; 32];
+    out.copy_from_slice(digest::digest(&digest::SHA256, key).as_ref());
+    out
+}
+
+/// 按密钥的 SHA-256 查客户端。O(1)，查找的耗时也不会透露密钥对了几位。
+#[derive(Default)]
+pub(crate) struct Clients(HashMap<Digest, Arc<Client>>);
+
+impl FromIterator<Client> for Clients {
+    fn from_iter<T: IntoIterator<Item = Client>>(clients: T) -> Clients {
+        Clients(clients.into_iter().map(|c| (digest_of(c.key.as_bytes()), Arc::new(c))).collect())
+    }
+}
+
+impl Clients {
+    fn find(&self, key: &[u8]) -> Option<&Arc<Client>> {
+        self.0.get(&digest_of(key))
+    }
+}
+
+fn bearer(value: &HeaderValue) -> Option<&[u8]> {
+    let (scheme, token) = value.as_bytes().split_at_checked(7)?;
+    scheme.eq_ignore_ascii_case(b"bearer ").then(|| token.trim_ascii())
+}
+
+/// 从五个位置取密钥，任何一处对上都算。
+fn authorize<'a>(headers: &HeaderMap, query: Option<&str>, clients: &'a Clients) -> Option<&'a Arc<Client>> {
+    let named = ["x-elaina-key", "x-api-key", "x-goog-api-key"].map(|name| headers.get(name).map(HeaderValue::as_bytes));
+    let in_header = named.into_iter().chain([headers.get(AUTHORIZATION).and_then(bearer)]).flatten();
+    let in_query = query.into_iter().flat_map(|q| q.split('&')).filter_map(|p| p.strip_prefix("key="));
+    in_header.chain(in_query.map(str::as_bytes)).find_map(|key| clients.find(key))
+}
+
+fn is_credential(name: &str) -> bool {
+    name.starts_with("x-elaina-")
+        || name == "chatgpt-account-id"
+        || name != "idempotency-key" && redact::is_secret(name)
+}
+
+/// 把所有凭据移出 `headers`。以后任何转发和记录都从没有凭据的头出发，忘了删也不会漏。
+/// 第二项是客户端自己的登录，只有登录直通的账号拿得到。
+fn take_credentials(headers: &mut HeaderMap, clients: &Clients) -> (HeaderMap, Login) {
+    let names: Vec<HeaderName> = headers.keys().filter(|name| is_credential(name.as_str())).cloned().collect();
+    let mut credentials = HeaderMap::with_capacity(names.len());
+    for name in names {
+        for value in headers.get_all(&name) {
+            credentials.append(name.clone(), value.clone());
+        }
+        headers.remove(&name);
+    }
+    let mut login = Login {
+        authorization: credentials
+            .get(AUTHORIZATION)
+            .filter(|value| {
+                // `sk-ant-oat` 是 Claude 登录，其余 `sk-` 开头的是 API 密钥。
+                bearer(value).is_some_and(|token| {
+                    clients.find(token).is_none() && (!token.starts_with(b"sk-") || token.starts_with(b"sk-ant-oat"))
+                })
+            })
+            .cloned(),
+        account: credentials.get("chatgpt-account-id").cloned(),
+        betas: Vec::new(),
+    };
+    let marked = |v: &HeaderValue| memmem::find(v.as_bytes(), b"oauth-").is_some();
+    if headers.get_all(ANTHROPIC_BETA).iter().any(marked) {
+        let all: Vec<HeaderValue> = headers.get_all(ANTHROPIC_BETA).iter().cloned().collect();
+        headers.remove(ANTHROPIC_BETA);
+        for value in all {
+            let parts = value.as_bytes().split(|b| *b == b',').map(<[u8]>::trim_ascii);
+            let (oauth, kept): (Vec<&[u8]>, Vec<&[u8]>) = parts.partition(|beta| beta.starts_with(b"oauth-"));
+            login.betas.extend(oauth.into_iter().map(Bytes::copy_from_slice));
+            // 逗号拆开再拼回去，每个字节都还是合法的头值。
+            if !kept.is_empty()
+                && let Ok(kept) = HeaderValue::from_bytes(&kept.join(&b","[..]))
+            {
+                headers.append(ANTHROPIC_BETA, kept);
+            }
+        }
+    }
+    (credentials, login)
+}
+
+/// 认出官方客户端。S2 的 agent 插件可以改判。
+fn agent_of(headers: &HeaderMap) -> u8 {
+    let starts = |name: &str, prefix: &str| {
+        let value = headers.get(name).map(HeaderValue::as_bytes).unwrap_or_default();
+        value.get(..prefix.len()).is_some_and(|v| v.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
+    if starts("user-agent", "claude-cli/") {
+        agent::CLAUDE_CODE
+    } else if starts("originator", "codex") || starts("user-agent", "codex") {
+        agent::CODEX
+    } else {
+        agent::OTHER
+    }
+}
+
+/// 只认 IP 地址、本机名和 Docker 里指回宿主机的名字。恶意网页能把自己的域名解析到本机，但改不了 Host。
+fn host_allowed(headers: &HeaderMap) -> bool {
+    static MACHINE: LazyLock<String> =
+        LazyLock::new(|| std::env::var("COMPUTERNAME").unwrap_or_default().to_ascii_lowercase());
+    let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else { return false };
+    let Ok(authority) = host.parse::<Authority>() else { return false };
+    let name = authority.host().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let machine = MACHINE.as_str();
+    name.parse::<IpAddr>().is_ok()
+        || name == "localhost"
+        || name == "host.docker.internal"
+        || !machine.is_empty() && name.strip_suffix(".local").unwrap_or(&name) == machine
 }
 
 fn model_list(names: &[String]) -> Value {
@@ -110,10 +280,87 @@ fn model_list(names: &[String]) -> Value {
            "first_id": names.first(), "last_id": names.last()})
 }
 
-async fn route(app: Arc<App>, request: Request<Incoming>) -> Response<Body> {
+fn list_models(snapshot: &Snapshot, client: &Client, id: u64, agent: u8, headers: HeaderMap) -> Response<Body> {
+    let mut req = RequestState {
+        id,
+        client: client.id.clone(),
+        protocol: Protocol::Chat,
+        operation: operation::MODELS,
+        agent,
+        class: elaina_plugin::class::UNKNOWN,
+        path: "/models".into(),
+        model: String::new(),
+        facts: ReqFacts::default(),
+        stream: false,
+        complete: true,
+        body_bytes: 0,
+        headers,
+        models: snapshot.routes.names.iter().filter(|name| client.allows(name)).cloned().collect(),
+    };
+    match snapshot.plugins.request(&mut req) {
+        Some(plugin) => plugin_reply(plugin),
+        None => json_reply(StatusCode::OK, &model_list(&req.models)),
+    }
+}
+
+/// 插件要求直接回复。
+pub(crate) fn plugin_reply(plugin: crate::plugins::Reply) -> Response<Body> {
+    let status = StatusCode::from_u16(plugin.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = reply(status, "application/json", plugin.body);
+    if let Ok(kind) = HeaderValue::from_str(&plugin.content_type) {
+        response.headers_mut().insert(CONTENT_TYPE, kind);
+    }
+    response
+}
+
+async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let (method, uri, mut headers) = (parts.method, parts.uri, parts.headers);
+    let lists_models = method == Method::GET && matches!(uri.path(), "/v1/models" | "/models");
+    let target = protocol_of(uri.path());
+    let protocol = target.map_or(Protocol::Chat, |(protocol, _)| protocol);
+    let refuse = |status, message: &str| error_reply(protocol, status, message);
+    if !lists_models && target.is_none() {
+        return refuse(StatusCode::NOT_FOUND, "未知路径");
+    }
+    if !host_allowed(&headers) {
+        return refuse(StatusCode::FORBIDDEN, "Host 不是本机地址，已拒绝");
+    }
+    if headers.contains_key(ORIGIN) {
+        return refuse(StatusCode::FORBIDDEN, "推理接口不接受网页发来的请求");
+    }
+    let snapshot = engine.app.snapshot();
+    let Some(client) = authorize(&headers, uri.query(), &snapshot.clients) else {
+        return refuse(StatusCode::UNAUTHORIZED, "网关密钥无效");
+    };
+    if client.config.role != Role::Inference {
+        return refuse(StatusCode::FORBIDDEN, "检测密钥不能用来推理");
+    }
+    let (credentials, login) = take_credentials(&mut headers, &snapshot.clients);
+    let agent = agent_of(&headers);
+    let Some((protocol, path)) = target.filter(|_| !lists_models) else {
+        return list_models(&snapshot, client, id, agent, headers);
+    };
+    let query = uri.query().unwrap_or_default().split('&').filter(|p| !p.starts_with("key="));
+    let call = Call {
+        id,
+        client: client.clone(),
+        protocol,
+        agent,
+        method,
+        path: path.to_owned(),
+        query: query.collect::<Vec<_>>().join("&"),
+        headers,
+        credentials,
+        login,
+    };
+    proxy::forward(engine, &snapshot, call, body).await
+}
+
+async fn route(engine: &Arc<Engine>, request: Request<Incoming>) -> Response<Body> {
     let path = request.uri().path();
     if path.starts_with("/api/") {
-        return admin::handle(app, request).await;
+        return admin::handle(engine.app.clone(), request).await;
     }
     if request.method() == Method::GET && (path == "/" || path == "/index.html") {
         let mut page =
@@ -121,24 +368,15 @@ async fn route(app: Arc<App>, request: Request<Incoming>) -> Response<Body> {
         page.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return page;
     }
-    let lists_models = request.method() == Method::GET && matches!(path, "/v1/models" | "/models");
-    let protocol = protocol_of(path).map(|(p, rest)| (p, rest.to_owned()));
-    if !lists_models && protocol.is_none() {
-        return gateway_error(StatusCode::NOT_FOUND, "未知路径");
-    }
-    let snapshot = app.snapshot();
-    let client = authorized(request.headers(), request.uri().query(), &snapshot.clients);
-    let Some(client) = client.filter(|c| c.config.role == Role::Inference) else {
-        return gateway_error(StatusCode::UNAUTHORIZED, "网关密钥无效");
-    };
-    let client = client.id.clone();
-    match protocol {
-        Some((protocol, rest)) => proxy::forward(app, snapshot, client, protocol, rest, request).await,
-        None => json_reply(StatusCode::OK, &model_list(&snapshot.routes.names)),
-    }
+    let id = next_id();
+    let mut response = infer(engine, id, request).await;
+    // 日志里的编号，方便用户拿着报错去找那一条。
+    response.headers_mut().insert(HeaderName::from_static("x-elaina-request-id"), HeaderValue::from(id));
+    response
 }
 
 pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: watch::Receiver<bool>) {
+    let engine = Arc::new(Engine::new(app));
     let (alive, mut drained) = mpsc::channel::<()>(1);
     loop {
         let accepted = tokio::select! {
@@ -156,13 +394,13 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
         if let Err(e) = stream.set_nodelay(true) {
             eprintln!("设置 TCP_NODELAY 失败：{e}");
         }
-        let app = app.clone();
+        let engine = engine.clone();
         let alive = alive.clone();
         let mut stopped = stopped.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request| {
-                let app = app.clone();
-                async move { Ok::<_, Infallible>(route(app, request).await) }
+                let engine = engine.clone();
+                async move { Ok::<_, Infallible>(route(&engine, request).await) }
             });
             // 不给 hyper 定时器：它会在空闲 30 秒后关掉客户端的长连接。
             let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);

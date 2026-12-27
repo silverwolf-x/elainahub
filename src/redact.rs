@@ -64,6 +64,11 @@ fn classify(name: &str) -> Class {
     }
 }
 
+/// 名字看上去就装着凭据的头。
+pub fn is_secret(name: &str) -> bool {
+    classify(name) == Class::Secret
+}
+
 fn cut(mut text: String, max: usize) -> String {
     if text.len() > max {
         text.truncate(text.floor_char_boundary(max));

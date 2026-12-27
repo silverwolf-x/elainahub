@@ -528,7 +528,8 @@ pub fn keep_body(chunks: &mut VecDeque<Bytes>) -> (Vec<Bytes>, bool) {
     let total: usize = chunks.iter().map(Bytes::len).sum();
     if total <= MAX_EVENT {
         if chunks.len() > 1 {
-            let whole: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+            let mut whole = Vec::with_capacity(total);
+            chunks.iter().for_each(|c| whole.extend_from_slice(c));
             *chunks = VecDeque::from([whole.into()]);
         }
         return (chunks.front().cloned().into_iter().collect(), false);

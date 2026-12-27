@@ -1,13 +1,16 @@
 pub mod accounts;
 pub mod admin;
+mod client_login;
 pub mod config;
 pub mod discover;
 pub mod import;
 pub mod oauth;
+mod outgoing;
 pub mod parse;
 pub mod plugins;
 pub mod proxy;
 pub mod redact;
+mod relay;
 pub mod route;
 pub mod rules;
 pub mod scan;
@@ -15,6 +18,7 @@ pub mod secrets;
 pub mod server;
 pub mod sqlite;
 pub mod store;
+pub mod tap;
 pub mod types;
 pub mod upload;
 pub mod upstream;
@@ -57,7 +61,7 @@ pub(crate) struct Client {
 
 /// 由配置生成的只读快照。一个请求从头到尾用同一份。
 pub(crate) struct Snapshot {
-    pub(crate) clients: Vec<Client>,
+    pub(crate) clients: server::Clients,
     pub(crate) routes: Routes,
     pub(crate) plugins: Arc<Plugins>,
 }

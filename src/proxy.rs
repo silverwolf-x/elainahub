@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,15 +12,16 @@ use elaina_plugin::{operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap,
-    HeaderName, HeaderValue, RETRY_AFTER,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
 };
 use hyper::http::Extensions;
-use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::connect::HttpInfo;
 use memchr::memmem;
 use tokio::time::{Instant, timeout_at};
 
+use crate::client_login::{Login, Logins};
+use crate::outgoing::{HOP_BY_HOP, escaped, native_path, outgoing_headers, translate_headers, upstream_uri};
 use crate::plugins::Opening;
 use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
 use crate::route::{MAX_TRIES, Pick, Route};
@@ -29,8 +30,7 @@ use crate::scan::{self, Scan};
 use crate::server::{Body, error_reply};
 use crate::tap::{self, Gate, Reply, Tap};
 use crate::types::{
-    AccountKind, AccountStatus, AttemptState, Decision, Next, Protocol, RequestRecord, RequestState, Scope, Transport,
-    Try,
+    AccountKind, AccountStatus, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
 use crate::upload::{SendBody, Unread, Upload};
 use crate::{App, Snapshot, now_ms};
@@ -46,82 +46,18 @@ const MAX_WHOLE: usize = 32 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
 
-const HOP_BY_HOP: [&str; 8] = [
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
-const NOT_FORWARDED: [&str; 4] = ["host", "content-length", "accept-encoding", "expect"];
-/// 属于签发它的那个账号，换了账号就不能带过去。
-const TURN_STATE: &str = "x-codex-turn-state";
-const ACCOUNT_ID: &str = "chatgpt-account-id";
-const ANTHROPIC_BETA: &str = "anthropic-beta";
-/// 换协议时不能带过去的头。
-const NATIVE_PREFIXES: [&str; 7] =
-    ["anthropic-", "openai-", "x-stainless-", "x-codex-", "x-claude-", "x-goog-", "content-type"];
-
-/// 客户端自带的登录。只有 `ClientLogin` 账号能用，别的地方拿不到。
-#[derive(Default)]
-pub(crate) struct Login {
-    pub(crate) authorization: Option<HeaderValue>,
-    pub(crate) account: Option<HeaderValue>,
-    pub(crate) betas: Vec<Bytes>,
-}
-
-impl Login {
-    fn apply(&self, headers: &mut HeaderMap) {
-        if let Some(value) = &self.authorization {
-            headers.insert(AUTHORIZATION, value.clone());
-        }
-        if let Some(value) = &self.account {
-            headers.insert(HeaderName::from_static(ACCOUNT_ID), value.clone());
-        }
-        for beta in &self.betas {
-            if let Ok(value) = HeaderValue::from_maybe_shared(beta.clone()) {
-                headers.append(HeaderName::from_static(ANTHROPIC_BETA), value);
-            }
-        }
-    }
-}
-
-/// 一个凭据在某个模型上的冷却。
-struct LoginCooldown {
-    login: u64,
-    /// 空串表示整个账号。
-    model: String,
-    until_ms: i64,
-}
-
-const MAX_LOGINS: usize = 256;
-
 /// 跨请求共用的转发状态。
 pub(crate) struct Engine {
     pub(crate) app: Arc<App>,
     /// 用过的本地端口，一个端口一位。响应来自见过的端口，说明是复用的连接。
     /// 系统重新分配同一个端口时会误判成复用，后果只是多允许一次重放。
     ports: Box<[AtomicU64]>,
-    logins: Mutex<VecDeque<LoginCooldown>>,
-    /// 测试时代替官方主机的地址，只接受回环地址。
-    official: Option<String>,
+    logins: Logins,
 }
 
 impl Engine {
     pub(crate) fn new(app: Arc<App>) -> Engine {
-        let official = std::env::var("ELAINA_TEST_OFFICIAL").ok().filter(|base| {
-            let uri = base.parse::<Uri>().ok();
-            uri.is_some_and(|u| u.scheme_str() == Some("http") && u.host() == Some("127.0.0.1") && u.path() == "/")
-        });
-        Engine {
-            app,
-            ports: (0..1024).map(|_| AtomicU64::new(0)).collect(),
-            logins: Mutex::default(),
-            official: official.map(|base| base.trim_end_matches('/').to_owned()),
-        }
+        Engine { app, ports: (0..1024).map(|_| AtomicU64::new(0)).collect(), logins: Logins::new() }
     }
 
     /// 记下连接的本地端口，返回之前是否见过。
@@ -131,38 +67,6 @@ impl Engine {
         let bit = 1 << (port % 64);
         let word = &self.ports[port / 64];
         word.load(Relaxed) & bit != 0 || word.fetch_or(bit, Relaxed) & bit != 0
-    }
-
-    /// 登录直通的地址写死。
-    fn official(&self, protocol: Protocol) -> Option<String> {
-        let (host, path) = match protocol {
-            Protocol::Messages => ("https://api.anthropic.com", "/v1"),
-            Protocol::Responses => ("https://chatgpt.com", "/backend-api/codex"),
-            Protocol::Chat | Protocol::Gemini => return None,
-        };
-        Some(format!("{}{path}", self.official.as_deref().unwrap_or(host)))
-    }
-
-    fn login_cooling(&self, login: u64, model: &str, now_ms: i64) -> Option<i64> {
-        let mut logins = self.logins.lock().unwrap_or_else(PoisonError::into_inner);
-        logins.retain(|c| c.until_ms > now_ms);
-        let hit = logins.iter().filter(|c| c.login == login && (c.model.is_empty() || c.model == model));
-        hit.map(|c| c.until_ms).max()
-    }
-
-    fn cool_login(&self, login: u64, model: &str, decision: &Decision) {
-        let model = match decision.scope {
-            Scope::Account => "",
-            Scope::AccountModel => model,
-            Scope::None | Scope::Endpoint | Scope::Route => return,
-        };
-        let guess = || rules::rule(decision.rule)?.cool.filter(|c| c.after == 1).map(|c| now_ms() + c.base_ms);
-        let Some(until_ms) = decision.until_ms.or_else(guess) else { return };
-        let mut logins = self.logins.lock().unwrap_or_else(PoisonError::into_inner);
-        if logins.len() == MAX_LOGINS {
-            logins.pop_front();
-        }
-        logins.push_back(LoginCooldown { login, model: model.to_owned(), until_ms });
     }
 }
 
@@ -306,14 +210,12 @@ pub(crate) async fn forward(
         return reject(log, StatusCode::FORBIDDEN, message);
     }
     if let Some(reply) = plugins.request(&mut log.record().req) {
-        let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut response = crate::server::reply(status, "application/json", reply.body);
-        if let Ok(kind) = HeaderValue::from_str(&reply.content_type) {
-            response.headers_mut().insert(CONTENT_TYPE, kind);
-        }
+        let response = crate::server::plugin_reply(reply);
+        let status = response.status();
         let record = log.record();
         record.status = status.as_u16();
         record.outcome = if status.is_success() { outcome::OK } else { outcome::ERROR };
+        record.res_headers.clone_from(response.headers());
         return response;
     }
 
@@ -351,6 +253,7 @@ pub(crate) async fn forward(
         waited: false,
         stripped: None,
         login_refused: false,
+        login_until: 0,
         empty: None,
         error: None,
         lost: None,
@@ -396,8 +299,12 @@ enum Unsendable {
 }
 
 enum Held {
+    /// 出现了内容，后面边收边发。
     Commit,
-    Whole(Reply),
+    /// 收完了整个回复。
+    Good,
+    Empty,
+    Unreadable,
     /// 内容之前就报错了，正文是错误事件或错误 JSON。
     Failed(Bytes),
     Lost(Lost, String),
@@ -429,6 +336,8 @@ struct Flow<'a> {
     /// 剥掉加密推理后的正文，和模型名在里面的位置。
     stripped: Option<(Bytes, Option<Range<usize>>)>,
     login_refused: bool,
+    /// 客户端自己的登录什么时候恢复。0 表示没有在冷却。
+    login_until: i64,
     /// 最近一次空回复，和最近一个真实的错误响应。
     empty: Option<Box<Answer>>,
     error: Option<Box<Answer>>,
@@ -492,6 +401,7 @@ impl Flow<'_> {
                     }
                 }
                 Err(until) => {
+                    let until = if until == 0 { self.login_until } else { until };
                     let wait = until - now;
                     if self.waited || until == 0 || wait > LONGEST_WAIT_MS {
                         return Err(until);
@@ -522,8 +432,11 @@ impl Flow<'_> {
             return Err("客户端没有带自己的登录");
         };
         let model = pick.rename.as_deref().unwrap_or(&self.log.record().req.model).to_owned();
-        match self.engine.login_cooling(login, &model, now) {
-            Some(_) => Err("冷却中"),
+        match self.engine.logins.cooling(login, &model, now) {
+            Some(until) => {
+                self.login_until = until;
+                Err("这个登录在冷却")
+            }
             None => Ok(()),
         }
     }
@@ -587,7 +500,7 @@ impl Flow<'_> {
             turnstate_removed,
             losses: Vec::new(),
         };
-        let prefix = if is_login { engine.official(target).unwrap_or_default() } else { pick.prefix.to_string() };
+        let prefix = if is_login { engine.logins.prefix(target).unwrap_or_default() } else { pick.prefix.to_string() };
         self.log.begin(pick, entry, started_ms);
         if let Err(message) = allowed {
             // 跳过这种插件会串号，所以整个请求失败（R01）。
@@ -754,7 +667,7 @@ impl Flow<'_> {
                 self.log.this().partial = answer.tap.is_none();
                 Step::Deliver(answer, outcome::OK)
             }
-            Held::Whole(Reply::Good) => {
+            Held::Good => {
                 self.log.succeed(&answer.head.headers);
                 if let Err(message) = answer.convert_body() {
                     return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
@@ -763,12 +676,12 @@ impl Flow<'_> {
                 self.log.end(outcome::OK, 0);
                 Step::Deliver(answer, outcome::OK)
             }
-            Held::Whole(Reply::Unreadable) => {
+            Held::Unreadable => {
                 let message = "上游回了成功，但正文读不懂".to_owned();
                 answer.error = answer.ready.front().map(|b| b.slice(..b.len().min(MAX_ERROR_BODY))).unwrap_or_default();
                 self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, Some(answer), message).await
             }
-            Held::Whole(Reply::Empty) => {
+            Held::Empty => {
                 self.log.succeed(&answer.head.headers);
                 let ended = if answer.sse { answer.convert_end() } else { answer.convert_body() };
                 if let Some(tap) = answer.tap.take() {
@@ -853,7 +766,7 @@ impl Flow<'_> {
                 None if sse => {
                     let tap = answer.tap.as_ref();
                     if tap.is_some_and(Tap::finished) {
-                        return Held::Whole(Reply::Empty);
+                        return Held::Empty;
                     }
                     let lost = if heard.is_some() { Lost::Preamble } else { Lost::Timeout };
                     return Held::Lost(lost, "上游没有给出内容就关了流".into());
@@ -899,7 +812,7 @@ impl Flow<'_> {
                     self.log.first_byte(true);
                     return Held::Commit;
                 }
-                Gate::Empty => return Held::Whole(Reply::Empty),
+                Gate::Empty => return Held::Empty,
                 Gate::Failed => return Held::Failed(tap.failed().cloned().unwrap_or_default()),
             }
         }
@@ -917,11 +830,13 @@ impl Flow<'_> {
         let body = events.first().cloned().unwrap_or_default();
         self.log.keep((events, partial));
         if !self.generates || partial {
-            return Held::Whole(Reply::Good);
+            return Held::Good;
         }
         match tap::judge_body(self.log.this().protocol, &body) {
+            Reply::Good => Held::Good,
+            Reply::Empty => Held::Empty,
+            Reply::Unreadable => Held::Unreadable,
             Reply::Failed => Held::Failed(body),
-            reply => Held::Whole(reply),
         }
     }
 
@@ -943,7 +858,7 @@ impl Flow<'_> {
         if self.log.kind() == AccountKind::ClientLogin
             && let Some(login) = self.login_key()
         {
-            self.engine.cool_login(login, &self.log.this().model_sent, &decision);
+            self.engine.logins.cool(login, &self.log.this().model_sent, &decision);
         }
         self.log.punish(&decision);
         let Some((_, pick)) = self.log.end(outcome::ERROR, decision.rule) else { return Step::Gone };
@@ -1095,7 +1010,7 @@ impl Flow<'_> {
         if self.login_refused && until == 0 {
             return reject(self.log, StatusCode::UNAUTHORIZED, "这个渠道需要客户端自己登录".into());
         }
-        let status = if self.limited() { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::SERVICE_UNAVAILABLE };
+        let status = if self.login_until > now || self.limited() { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::SERVICE_UNAVAILABLE };
         let message = match until - now {
             wait @ 1.. => format!("能用的账号都在冷却，最早 {} 秒后恢复", (wait + 999) / 1000),
             _ => "没有可用的账号".to_owned(),
@@ -1161,8 +1076,11 @@ impl Flow<'_> {
         if failed {
             record.error_body = answer.error.clone();
         }
-        let head = std::mem::replace(&mut answer.head, Response::new(()).into_parts().0);
-        Response::from_parts(head, Body::Proxied(Box::new(Relay::new(self.log, answer))))
+        let (status, headers) = (answer.head.status, std::mem::take(&mut answer.head.headers));
+        let mut response = Response::new(Body::Proxied(Box::new(Relay::new(self.log, answer))));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
     }
 }
 
@@ -1188,69 +1106,6 @@ async fn read_error(answer: &mut Answer) {
     answer.error = text.into();
 }
 
-/// `fresh` 表示不用连接池里的旧连接。端口前补一个 0，地址不变，但连接池当它是另一个地址。
-fn upstream_uri(url: &str, fresh: bool, headers: &mut HeaderMap) -> Result<Uri, String> {
-    let invalid = |e: hyper::http::uri::InvalidUri| format!("上游地址无效：{e}");
-    let uri: Uri = url.parse().map_err(invalid)?;
-    let Some(authority) = uri.authority().filter(|_| fresh) else { return Ok(uri) };
-    let host = HeaderValue::from_str(authority.as_str()).map_err(|e| format!("上游地址无效：{e}"))?;
-    headers.insert(HOST, host);
-    headers.insert(CONNECTION, HeaderValue::from_static("close"));
-    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("http") { 80 } else { 443 });
-    let renamed = format!("{}:0{port}", authority.host());
-    url.replacen(authority.as_str(), &renamed, 1).parse().map_err(invalid)
-}
-
-/// 从客户端的头得到发给上游的头，还没有凭据。`moved` 表示这个请求已经换过账号。
-/// 返回值第二项表示删掉了别的账号的会话状态。
-fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, bool) {
-    let listed: Vec<&str> = client
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .collect();
-    let mut out = HeaderMap::with_capacity(client.len() + 3);
-    let mut removed = false;
-    for (name, value) in client {
-        let n = name.as_str();
-        if HOP_BY_HOP.contains(&n) || NOT_FORWARDED.contains(&n) || listed.iter().any(|l| l.eq_ignore_ascii_case(n)) {
-            continue;
-        }
-        if moved && n == TURN_STATE {
-            removed = true;
-            continue;
-        }
-        out.append(name.clone(), value.clone());
-    }
-    out.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    (out, removed)
-}
-
-/// 换协议时，只留下和协议无关的头。
-fn translate_headers(headers: &mut HeaderMap, target: Protocol) {
-    let native = |name: &&HeaderName| NATIVE_PREFIXES.iter().any(|p| name.as_str().starts_with(p));
-    let names: Vec<HeaderName> = headers.keys().filter(native).cloned().collect();
-    for name in names {
-        headers.remove(name);
-    }
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if target == Protocol::Messages {
-        headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
-    }
-}
-
-fn native_path(protocol: Protocol, model: &str, stream: bool) -> String {
-    match protocol {
-        Protocol::Chat => "/chat/completions".into(),
-        Protocol::Responses => "/responses".into(),
-        Protocol::Messages => "/messages".into(),
-        Protocol::Gemini if stream => format!("/models/{model}:streamGenerateContent?alt=sse"),
-        Protocol::Gemini => format!("/models/{model}:generateContent"),
-    }
-}
-
 fn error_chain(e: &dyn std::error::Error) -> String {
     let mut text = e.to_string();
     let mut source = e.source();
@@ -1260,10 +1115,4 @@ fn error_chain(e: &dyn std::error::Error) -> String {
         source = s.source();
     }
     text
-}
-
-/// 把模型名写成 JSON 字符串的内容（不含引号）。
-fn escaped(name: &str) -> Bytes {
-    let quoted = Bytes::from(serde_json::Value::from(name).to_string());
-    quoted.slice(1..quoted.len() - 1)
 }
