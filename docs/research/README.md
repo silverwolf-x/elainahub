@@ -1,6 +1,6 @@
 # 调研总结：借鉴了什么，避开了什么
 
-本文汇总 2026-12-27 的调研。它回答三个问题：看了哪些项目，每个好点子用在哪里，哪些做法我们不学。详细证据在六份分报告里。
+本文汇总 2026-12-27 的两轮调研。它回答三个问题：看了哪些项目，每个好点子用在哪里，哪些做法我们不学。详细证据在十份分报告里。
 
 | 报告 | 内容 |
 |---|---|
@@ -10,8 +10,12 @@
 | [04-storage-obs.md](04-storage-obs.md) | 数据库、日志、价格、缓存 |
 | [05-extensibility.md](05-extensibility.md) | 插件机制、模块边界、MCP、上下文压缩 |
 | [06-perf-sec-ci.md](06-perf-sec-ci.md) | 性能数据、安全事件、合规、许可证、CI |
+| [07-codex-proxy-pansy.md](07-codex-proxy-pansy.md) | Codex Proxy RS、它的插件和 pansy 的机制 |
+| [08-degradation.md](08-degradation.md) | 降智的已知事实、检测信号、缓解办法和不能做的事 |
+| [09-axonhub-latency.md](09-axonhub-latency.md) | axonhub 变慢的根因、转换质量对比、功能抽取表 |
+| [10-build-and-write-path.md](10-build-and-write-path.md) | 构建配置对比、日志写入基准、头的存储 |
 
-方法：用 GitHub 搜索筛出 258 个仓库，查了约 55 个网关的元数据，浅克隆 26 个并阅读源码。没有构建或运行其中任何一个，所以它们的性能数字都是自报或第三方数据。分报告里的 `仓库/路径:行号` 对应下表的 commit。
+方法：用 GitHub 搜索筛出 258 个仓库，查了约 55 个网关的元数据，浅克隆 26 个并阅读源码。第二轮又读了 17 个。没有构建或运行其中任何一个，所以它们的性能数字都是自报或第三方数据。分报告里的 `仓库/路径:行号` 对应下表的 commit。
 
 ## 1. 精读的 26 个项目
 
@@ -47,6 +51,30 @@
 | [api7/aisix](https://github.com/api7/aisix/tree/b2a819c6de0397f732b21733a197ca19da1e701b) | 256 | Rust | Apache-2.0 | 同协议直通、JSON 拼接 |
 
 另外查过但没有精读的有：LiteLLM、Portkey、OmniRoute、Plano、higress、Helicone、one-api、one-hub、claude-relay-service、RouteLLM、opencodex、ThinkWatch-Lite、model-hotel 等。tensorzero 已归档。
+
+### 1.1 第二轮核实增加的 17 个项目
+
+| 项目 | 许可证 | 看它的原因和结论 |
+|---|---|---|
+| [zyycn/codex-proxy-rs](https://github.com/zyycn/codex-proxy-rs/tree/f292d403b49d8739a429bc8ee1ca1f1d588b889e) | Apache-2.0 | 专门服务 Codex 的 Rust 网关。取依赖检查、队列字节上限、复用连接时清旧头 |
+| [zyycn/codex-proxy-plugins](https://github.com/zyycn/codex-proxy-plugins/tree/b02d267a19fd39bd004f408a685c4db51b555c99) | Apache-2.0 | 它的官方插件集。取“插件拿不到的字段会逼插件进热路径”这条教训 |
+| [Victor-Tau/cpr-jzjc](https://github.com/Victor-Tau/cpr-jzjc/tree/546e761cd95634f45738ecbde7007e637a4cce2b) | MIT | 降智检测插件。取头快照的做法，不取它的判定阈值 |
+| [lilos/cpr-jzjc](https://github.com/lilos/cpr-jzjc/tree/a78ead75a34a06cd3320e8ac89d8936fc9fce467) | MIT | 上一项的分支，用于对照 |
+| [pansy-ai/pansy](https://github.com/pansy-ai/pansy/tree/2c32011859d269d193d3d02636bf33f5b47eb4be) | MIT | magpie 的 Rust 重写。取签名厂商标记和自定义工具转换 |
+| [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector/tree/8256f190c9cccb72e16ad0d2827e057644f657df) | MIT | 数字指纹识别模型。在网关外面运行，只导入报告 |
+| [HoneyMeta/ccfingerprint](https://github.com/HoneyMeta/ccfingerprint/tree/12c8a64d16a749f0b5b24dce70beccc4ca5c7cca) | MIT | 自有基线的长期对比。以后再做 |
+| [dzshzx/codexcomp](https://github.com/dzshzx/codexcomp/tree/928722409a3b9ffed792b3e4cb7c2e235c1da2cb) | MIT | 推理长度异常的统计方法。不取折叠续写 |
+| [neteroster/CodexCont](https://github.com/neteroster/CodexCont/tree/4f3439aabd111b9542e283364ebb18b7bd1f1f3d) | MIT | 折叠续写。不做 |
+| [uf-hy/cpa-plugin-codexcomp](https://github.com/uf-hy/cpa-plugin-codexcomp/tree/0de0a365b19c78f81e3436d60fbe9f405c51fa8c) | MIT | 折叠续写。不做 |
+| [nonononull/codex-retry-gateway](https://github.com/nonononull/codex-retry-gateway/tree/ef7fc5a0f9da125b91431cd99bcf6fd9387a53b2) | 未找到 | 命中即重试。不做；多处读取模型名的思路只按行为重写 |
+| [Liu-Bot24/chatgpt-route-inspector](https://github.com/Liu-Bot24/chatgpt-route-inspector/tree/e674207f35838d564b8c6a7742f5c3367cbbc643) | 未找到 | 排除后台任务的思路，只按行为重写 |
+| [haowang02/codex-candy-eval](https://github.com/haowang02/codex-candy-eval/tree/55905f38b5e20ef73eae6796f4eda7857fe26dbc) | 未找到 | 固定考题。题目和答案已公开，不用 |
+| [gylive/ccodex-sleep-state](https://github.com/gylive/ccodex-sleep-state/tree/dab37ce36c48818f81ec15fc152a6c7058991ace) | GPL-3.0 | 采集并注入 turn-state。不做 |
+| [ChinaGuCheng/GPT-downgrade-notes](https://github.com/ChinaGuCheng/GPT-downgrade-notes/tree/051f98d7737a7d097629fc932f89ee6d22f18a8c) | MIT | 降智现象笔记。其中规避检测的建议不做 |
+| [longbridge/nsh](https://github.com/longbridge/nsh/tree/e89cf5ff3eede5eb614814305775af6fe3307ca0) | Apache-2.0 | NSH 界面框架。取冷代码按体积优化、记录体积变化、只由 main 保存缓存 |
+| [huacnlee/cargo](https://github.com/huacnlee/cargo/tree/50f80389b0479e134d39be6d42eb1a939731124b) | MIT 或 Apache-2.0 | NSH 使用的 Cargo 分支。解决多工作区占盘，托管 runner 用不上，不采用 |
+
+“未找到”表示仓库文件列表里没有许可证，只能借想法，不能复制代码。
 
 ## 2. 借鉴清单
 
