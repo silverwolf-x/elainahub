@@ -40,6 +40,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\dist\app\elainahub.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\app\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\app\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\app\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; 外部插件放进数据目录，装好后都没启用。文件换过之后，用过它的人要在插件页再确认一次。
 Source: "..\dist\app\data\plugins\*.dll"; DestDir: "{localappdata}\elainahub\plugins"; Flags: ignoreversion
 
