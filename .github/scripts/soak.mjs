@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { MIB, START, STOP, answer, ask, bodies, channel, chunk, event, files, folder, hub, median, mock, now, paths, protocolOf, rank, reply, sleep, text, watch } from './attack.mjs';
 
 // 这三个只有点了按钮才发请求，一发就花钱。sample 是给写插件的人看的，不随包发布。
-const LEFT_OUT = ['ft-anchor', 'probe', 'replay', 'sample'];
+const LEFT_OUT = ['ft-anchor', 'codex-guard', 'replay', 'sample'];
 const EVERY = 30_000;
 const PER_SECOND = 50;
 const WORKERS = 16;
