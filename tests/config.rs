@@ -14,7 +14,9 @@ use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI
 use windows::core::PCWSTR;
 
 const CHILD: &str = "ELAINA_TEST_SAVE_LOOP";
-const KILLS: u64 = 20;
+/// 四组同时进行，各用各的目录，每组连续强杀五次。
+const LANES: u64 = 4;
+const KILLS: u64 = 5;
 
 /// v0.1 的写法：每个密钥单独用 DPAPI 加密，存成十六进制。
 fn seal(text: &str) -> String {
@@ -91,7 +93,8 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
              "discovery": discovery(), "aliases": {}}
         ]
     });
-    std::fs::write(dir.join("config.json"), old.to_string()).expect("write");
+    let old = old.to_string();
+    std::fs::write(dir.join("config.json"), &old).expect("write");
 
     for run in 1..=2 {
         let gateway = start(&dir);
@@ -110,17 +113,32 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
         assert!(!dir.join("config.json").exists() && dir.join("config.v1.json").exists());
     }
 
-    for kill in 0..KILLS {
+    std::thread::scope(|scope| {
+        for lane in 0..LANES {
+            let (dir, old) = (dir.join(format!("lane{lane}")), &old);
+            scope.spawn(move || kill_while_saving(lane, &dir, old));
+        }
+    });
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+fn kill_while_saving(lane: u64, dir: &Path, old: &str) {
+    let rt = Runtime::new().expect("runtime");
+    std::fs::create_dir_all(dir).expect("dir");
+    std::fs::write(dir.join("config.json"), old).expect("write");
+    start(dir).shutdown();
+    let mut saved = false;
+    for kill in (0..KILLS).map(|k| k * LANES + lane) {
         let mut child = Command::new(std::env::current_exe().expect("exe"))
             .args(["--exact", "upgrade_from_v01_and_survive_kills_while_saving"])
-            .env(CHILD, &dir)
+            .env(CHILD, dir)
             .stdout(Stdio::null())
             .spawn()
             .expect("spawn");
         std::thread::sleep(Duration::from_millis(400 + kill * 37 % 150));
         child.kill().expect("kill");
         child.wait().expect("wait");
-        let gateway = start(&dir);
+        let gateway = start(dir);
         let state = admin(&rt, &gateway, "GET", "/api/state", json!({}));
         // 连不上那个假上游只是提示。
         let problems = state["banners"].as_array().expect("banners").iter().filter(|b| b["level"] != "info");
@@ -128,11 +146,12 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
         let channel = &state["channels"][1];
         let name = channel["name"].as_str().expect("name");
         if name != "乙" {
+            saved = true;
             assert_eq!(channel["aliases"]["a"], name);
             assert_eq!(channel["accounts"][0]["key_tail"], name[1..]);
         }
         assert_eq!(channel["accounts"][0]["status"]["state"], "ready");
         gateway.shutdown();
     }
-    std::fs::remove_dir_all(&dir).expect("cleanup");
+    assert!(saved, "第 {lane} 组一次都没存上，强杀没有杀在保存中间");
 }
