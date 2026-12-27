@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::{Account, AuthError, Core, HeaderSet, lock, read, write};
 use crate::now_ms;
 use crate::oauth::{self, RefreshError};
-use crate::types::{AccountKind, OAuthTokens, Secret};
+use crate::types::{AccountKind, Cause, OAuthTokens, Secret};
 
 /// 请求最多等这么久，等不到就换账号。刷新本身不会因此中断。
 const WAIT: Duration = Duration::from_secs(10);
@@ -77,15 +77,15 @@ impl Account {
         let mut state = self.state();
         let lost = state.token.lost;
         let (why, after_ms) = match error {
-            RefreshError::Login(why) => {
+            RefreshError::Login(cause, why) => {
                 drop(state);
                 let why = if lost { format!("刷新结果丢失，需要重新登录（{why}）") } else { why };
-                self.stop(AuthError::NeedsLogin(why.clone()));
+                self.stop(AuthError::NeedsLogin(why.clone()), cause, now_ms());
                 return AuthError::NeedsLogin(why);
             }
             RefreshError::Restricted(why) => {
                 drop(state);
-                self.stop(AuthError::Restricted(why.clone()));
+                self.stop(AuthError::Restricted(why.clone()), Cause::Banned, now_ms());
                 return AuthError::Restricted(why);
             }
             RefreshError::Lost(why) => {
@@ -120,7 +120,7 @@ impl Core {
         a.state().token.spent.contains(&self.secrets.fingerprint(refresh.as_bytes()))
     }
 
-    fn current(&self, a: &Arc<Account>) -> bool {
+    pub(super) fn current(&self, a: &Arc<Account>) -> bool {
         read(&self.accounts).get(&a.id).is_some_and(|now| Arc::ptr_eq(now, a))
     }
 
@@ -156,7 +156,11 @@ impl Core {
         a.state().token.busy = true;
         let result = self.exchange(a, &old).await;
         let result = match result {
-            Err(error) => Err(a.refresh_failed(error)),
+            Err(error) => {
+                let why = a.refresh_failed(error);
+                self.save_stopped(a);
+                Err(why)
+            }
             Ok(new) => {
                 let (core, account) = (self.clone(), a.clone());
                 let install = move || core.install(&account, &old, new);
@@ -208,6 +212,7 @@ impl Core {
             token.error.clear();
         }
         a.revive();
+        self.save_stopped(a);
         if retry {
             // 叫醒后台，由它每 30 秒重试。不叫的话，它要睡完这一觉才知道。要等上面记好了再叫，早了它看不到。
             self.wake.notify_one();

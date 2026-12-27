@@ -16,11 +16,15 @@ pub(crate) struct Model {
     pub vendor: String,
     #[serde(default)]
     pub same: Vec<String>,
+    /// 标准档每百万 token 的输入价加输出价，只用来挑最便宜的模型做测试。
+    #[serde(default)]
+    pub price: Option<f64>,
 }
 
 pub(crate) struct Rule {
     pub official: Arc<str>,
     pub vendor: String,
+    price: Option<f64>,
     pub pattern: String,
     pub builtin: bool,
     /// 用户在配置里写过它。
@@ -142,6 +146,7 @@ impl Names {
             names.add(&model.name, &model.vendor, pattern, own)?;
             let at = names.rules.len() - 1;
             names.rules[at].builtin = true;
+            names.rules[at].price = model.price;
             if pattern.is_none() {
                 for name in std::iter::once(&model.name).chain(&model.same) {
                     names.keys.entry(key(&clean(name).0)).or_insert(at);
@@ -174,6 +179,7 @@ impl Names {
         self.rules.push(Rule {
             official: name.into(),
             vendor: vendor.to_owned(),
+            price: None,
             pattern: pattern.map_or_else(|| hyphens(&clean(name).0, "-?"), str::to_owned),
             builtin: false,
             changed: own.is_some(),
@@ -223,6 +229,16 @@ impl Names {
 
     pub fn official(&self, model: &str) -> Option<&Arc<str>> {
         self.find(model).map(|at| &self.rules[at].official)
+    }
+
+    /// 价表里这个模型是哪家的，不认识就是空串。
+    pub fn vendor(&self, model: &str) -> &str {
+        self.find(model).map_or("", |at| &self.rules[at].vendor)
+    }
+
+    /// 价表里这个模型的价钱（输入加输出），不认识就没有。
+    pub fn price(&self, model: &str) -> Option<f64> {
+        self.find(model).and_then(|at| self.rules[at].price)
     }
 
     /// 用户停用了这个名字，或它归到的官方名。

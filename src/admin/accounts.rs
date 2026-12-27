@@ -234,7 +234,8 @@ fn place(
         Secret::OAuth(tokens) => tokens,
     };
     let own = [&tokens.subject, &tokens.refresh, &tokens.access].into_iter().find(|s| !s.is_empty());
-    let who = format!("{kind:?} {}", own.map_or("", String::as_str));
+    // 团队里的几个人共用一个账号编号，靠邮箱区分。
+    let who = format!("{kind:?} {} {}", own.map_or("", String::as_str), tokens.email.to_lowercase());
     let now = draft.now.clone();
     if let Some(id) = seen.get(&who) {
         let old = now.account(*id).and_then(|(_, a)| a.secret.strip_prefix("secret:"));

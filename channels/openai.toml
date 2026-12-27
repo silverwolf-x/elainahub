@@ -3,6 +3,7 @@
 # - https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create （max_tokens 已弃用）
 # - https://developers.openai.com/api/reference/resources/responses/methods/create
 id = "openai"
+vendor = "openai"
 name = "OpenAI"
 base_url = "https://api.openai.com"
 hosts = ["api.openai.com"]

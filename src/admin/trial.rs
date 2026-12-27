@@ -20,6 +20,8 @@ pub(super) struct Trial {
     channel_id: u32,
     /// 没写就用第一个启用的 API 密钥账号。
     account_id: Option<u32>,
+    /// 空着就挑渠道里最便宜的模型。
+    #[serde(default)]
     model: String,
     #[serde(default)]
     text: String,
@@ -83,7 +85,10 @@ fn answer(protocol: Protocol, body: &Value) -> String {
 pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
     let config = app.config();
     let channel = config.channel(trial.channel_id).ok_or_else(|| Failure::missing("渠道"))?;
-    let given = trial.model.trim();
+    let snapshot = app.snapshot();
+    let price = |model: &str| snapshot.routes.index.price(model);
+    let cheapest = || discover::pick_model(Protocol::Chat, &channel.discovery.models, &price);
+    let given = Some(trial.model.trim()).filter(|model| !model.is_empty()).or_else(cheapest).unwrap_or_default();
     if given.is_empty() {
         return Err(Failure::bad("缺少模型名"));
     }

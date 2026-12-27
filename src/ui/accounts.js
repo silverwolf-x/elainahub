@@ -62,7 +62,7 @@ function accountRow(channel, account, guard) {
   const model = channel.discovery.models[0];
   return h('div.box.pad.tight', { key: account.id },
     h('div.row', h('span.dot', { class: dot }), h('button.plain.wrap.grow', { onclick: () => accountDialog(channel.id, account.id) }, labelOf(account.label)),
-      account.kind !== 'client_login' && h('button', { disabled: busy(test) || (account.kind === 'api_key' && !model), onclick: () => tryModel(test, channel, model, account) }, busy(test) ? t('正在测…') : t('测试')),
+      account.kind !== 'client_login' && h('button', { disabled: busy(test) || (account.kind === 'api_key' && !model), onclick: () => tryModel(test, channel, '', account) }, busy(test) ? t('正在测…') : t('测试')),
       setter(account.enabled, t('启用 {0}', labelOf(account.label)), at('upstream', channel.id, 'account', account.id, 'enabled'))),
     h('span.sub.wrap', [text, kindOf(account), account.plan, account.key_tail && '…' + account.key_tail, expiry(account)].filter(Boolean).join(' · ')),
     dot === 'bad' && why && h('span.sub.wrap', why),
@@ -73,6 +73,11 @@ function accountRow(channel, account, guard) {
     account.kind === 'api_key' && balanceLine(account),
     account.kind === 'codex' && guardLine(account, guard),
     account.status.state === 'needs_login' && subscription(account) && h('div', h('button', { onclick: () => loginDialog(channel.id, account.kind) }, t('重新登录'))),
+    account.status.state === 'needs_login' && account.status.cause === 'reused' ? h('div', h('button', { onclick: () => run(key, async () => {
+      const done = await api('POST', 'upstreams/' + channel.id + '/import', { local: account.kind });
+      await refresh();
+      if (!done.updated.length && !done.added.length) throw new Error(done.rejected[0]?.[1] || t('本机的登录没有更新这个账号。'));
+    }) }, t('从本机重新导入'))) : null,
     triedLine(test), trouble(key));
 }
 
