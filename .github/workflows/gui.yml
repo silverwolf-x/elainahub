@@ -1,0 +1,44 @@
+name: gui
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: gui-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gui:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo generate-lockfile
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --bin elainahub
+      - name: Installers (current version, and a higher one to upgrade to)
+        run: |
+          New-Item -ItemType Directory -Force dist/app | Out-Null
+          Copy-Item target/release/elainahub.exe, LICENSE, README.md dist/app/
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc /Qp /DAppVersion=0.0.1 installer\elainahub.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $iscc /Qp /DAppVersion=0.0.2 /Odist\upgrade installer\elainahub.iss
+      - name: Drive the window, tray and installer
+        run: ./.github/scripts/gui.ps1 -Exe target/release/elainahub.exe -Setup dist/elainahub-setup-x64.exe -Upgrade dist/upgrade/elainahub-setup-x64.exe -Out gui-out
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gui-out
+          path: gui-out
+          if-no-files-found: error
