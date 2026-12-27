@@ -7,7 +7,11 @@
 - **严格验收。** 写代码的 agent 不验收自己的活，由另一个 agent 按 plan 的验收标准逐条实测。有一条不过就退回。
 - **先 plan 后代码。** 每个功能先有 `docs/plans/` 里的一份 plan。
 - **不隐瞒。** 砍掉的范围、默认值、阈值、没验证的地方，全部写进 PR 和最终汇报。
-- **分支名。** `类型/主题`，类型和 PR 标题一致（`feat`、`fix`、`perf`、`refactor`、`build`、`ci`、`docs`、`test`），主题用两到四个英文小写单词，连字符隔开，看名字就知道改什么，例如 `fix/models-page-buttons`。不用编号、字母代号和 agent 的名字。验收用的临时分支叫 `try/主题`，用完就删。工作区放在 `tmp/wt-主题`。
+- **分支名。** 按[约定式分支](https://conventionalbranch.org/zh/) 1.1.0：`类型/描述`，例如 `fix/models-page-buttons`。
+  - 类型只用 `feat`、`fix`、`hotfix`、`release`、`chore`。性能问题算 `fix`；行为不变的重构、构建、CI、依赖和验收用的临时分支算 `chore`。
+  - 描述用小写英文、数字和连字符，看名字就知道改什么，不用编号和字母代号。有 issue 就带上，例如 `fix/issue-123-login`。
+  - `main` 和集成分支 `next` 不加前缀。工作区放在 `tmp/wt-描述`。
+- **提交和 PR 标题。** 按[约定式提交](https://www.conventionalcommits.org/zh-hans/v1.0.0/) 1.0.0：`类型(范围): 说明`，说明用中文，例如 `fix(ui): 模型页的开关点了没反应`。
 - **合并。** 每个分支开 PR，用 squash merge。用户另外指定时才用别的方式。
 - **main 只收功能。** 进 main 的每个提交都要改变程序、插件、测试或构建。
   - 只改文档的提交和 PR 不进 main，包括交接摘要、计划、研究记录、错别字和格式。文档跟着它说明的那个功能，放进同一个 PR。
