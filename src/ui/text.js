@@ -584,7 +584,7 @@ const EN = {
   '还没有渠道有它。': 'No channel has it yet.',
   '可用，{0} 毫秒': 'Works, {0} ms',
   '发一次真实请求，会计费': 'Sends a real, billed request',
-  '{0} 个渠道': '{0} channels',
+  '{0} 个渠道': 'Channels: {0}',
   '归到…': 'Assign to…',
   '把 {0} 归到': 'Assign {0} to',
   '没能归进去，请点开那个模型改规则。': 'Could not assign it. Open that model and edit its rule.',

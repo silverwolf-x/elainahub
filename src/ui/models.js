@@ -118,7 +118,7 @@ function strayRow(one, names) {
   return h('div.models-item', { key: one.model },
     h('div.models-row.stray',
       h('span.wrap', one.model),
-      h('span.sub.wrap', one.channel_ids.slice(0, 3).map(channelName).join(t('、')) + (one.channel_ids.length > 3 ? ' +' + (one.channel_ids.length - 3) : '')),
+      h('span.sub.cut', one.channel_ids.slice(0, 3).map(channelName).join(t('、')) + (one.channel_ids.length > 3 ? ' +' + (one.channel_ids.length - 3) : '')),
       h('input', { list: 'officials', placeholder: t('归到…'), 'aria-label': t('把 {0} 归到', one.model), disabled: busy(key), onchange: event => {
         const target = names.find(name => name.official === event.target.value.trim());
         if (!target) return;
