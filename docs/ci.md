@@ -8,7 +8,7 @@
 |---|---|---|
 | `build.yml` | 推送 s1 和 main、PR（都只在代码或构建文件变化时）、手动、被调用 | 见下面两张表 |
 | `guard.yml` | 发往 main 的 PR | 只改了文档就失败。main 的分支规则要求它通过 |
-| `release.yml` | 标签 `v*` | 调用 `build.yml`，再建 GitHub Release，同时用同一份产物跑 `gui.yml` |
+| `release.yml` | 标签 `v*` | 先核对标签和 `Cargo.toml` 的版本一致、`docs/releases/标签名.md` 存在，再调用 `build.yml`，用那份说明建 GitHub Release，同时用同一份产物跑 `gui.yml` |
 | `gui.yml` | 手动、被 `release.yml` 调用 | 四台机器分着测窗口、托盘、界面、安装包。不编译，用这个分支最近一次 build 的产物，也可以用 `-f run=编号` 指定 |
 | `real.yml` | 手动 | 装官方的 claude 和 codex，各做完一次带工具的对话，上游是假的，不用真密钥。工作流进了 main 才能触发 |
 | `soak.yml` | 手动 | 加固：攻击脚本、插件全开对全关的压测、6 分钟浸泡（`-f minutes=` 可以加长）、体积和内存，四项同时跑。用一次完整运行的产物，数字要加 `-f lto=fat`。结果见 [security.md](security.md)。工作流进了 main 才能触发 |
