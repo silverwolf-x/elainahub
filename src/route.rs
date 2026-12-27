@@ -523,6 +523,8 @@ struct Table {
     patterns: Vec<(String, Route)>,
     /// 没有模型列表的渠道，接受任何模型。
     rest: Route,
+    /// 同 `rest`，按价表里模型的厂商分开，去掉了别家官方的渠道。
+    by_vendor: HashMap<String, Route>,
     /// 支持该协议的全部渠道，给不带模型的子路径用。
     any: Route,
     /// 有候选要转成别的协议。
@@ -566,8 +568,21 @@ impl Source {
         (!prefix.is_empty()).then(|| prefix.into())
     }
 
+    /// `vendor` 的模型不该发给这个渠道：它是另一家官方的地址。中转和认不出厂商的模型不算。
+    fn foreign(&self, vendor: &str) -> bool {
+        let Some(preset) = discover::preset(&self.channel.preset) else { return false };
+        if vendor.is_empty() || preset.vendor.is_empty() || preset.vendor == vendor {
+            return false;
+        }
+        let base = self.channel.discovery.base_url.as_str();
+        let authority = base.split_once("://").map_or(base, |(_, rest)| rest).split('/').next().unwrap_or_default();
+        let host = authority.split(':').next().unwrap_or_default();
+        let official = |h: &String| host.strip_suffix(h.as_str()).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
+        base.is_empty() || preset.hosts.iter().any(official)
+    }
+
     /// 这个渠道怎么提供 `name`：上游的名字（空串表示照客户端给的），和是不是自己列出来的。
-    fn serves<'a>(&'a self, name: &'a str) -> Option<(&'a str, bool)> {
+    fn serves<'a>(&'a self, name: &'a str, vendor: &str) -> Option<(&'a str, bool)> {
         if let Some(to) = self.channel.aliases.get(name) {
             return Some((if to.contains('*') { "" } else { to.as_str() }, true));
         }
@@ -575,7 +590,8 @@ impl Source {
             return Some((to.as_str(), true));
         }
         let listed = self.models.contains(name);
-        (listed || self.models.is_empty()).then_some((if name.ends_with('*') { "" } else { name }, listed))
+        let open = self.models.is_empty() && !self.foreign(vendor);
+        (listed || open).then_some((if name.ends_with('*') { "" } else { name }, listed))
     }
 }
 
@@ -739,7 +755,9 @@ impl Routes {
         let table = |from: Protocol| {
             let route = |name: &str, asked: &str| match own.get(name) {
                 Some(model) => Draft::new(pool, from, false).by_model(&sources, model, asked),
-                None => Draft::new(pool, from, false).by_priority(&sources, asked, |s| s.serves(name)),
+                None => {
+                    Draft::new(pool, from, false).by_priority(&sources, asked, |s| s.serves(name, index.vendor(name)))
+                }
             };
             let mut models = HashMap::new();
             let mut patterns = Vec::new();
@@ -756,13 +774,20 @@ impl Routes {
                 }
             }
             patterns.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
-            let rest =
-                Draft::new(pool, from, false).by_priority(&sources, "", |s| s.models.is_empty().then_some(("", false)));
+            let open = |vendor: &str| {
+                Draft::new(pool, from, false).by_priority(&sources, "", |s| {
+                    (s.models.is_empty() && !s.foreign(vendor)).then_some(("", false))
+                })
+            };
+            let rest = open("");
+            let vendors: BTreeSet<&str> = index.rules.iter().map(|rule| rule.vendor.as_str()).collect();
+            let by_vendor = vendors.into_iter().filter(|v| !v.is_empty()).map(|v| (v.to_owned(), open(v))).collect();
             let mixed = models.values().chain(patterns.iter().map(|(_, route)| route)).chain([&rest]).any(Route::mixed);
             Table {
                 models,
                 patterns,
                 rest,
+                by_vendor,
                 mixed,
                 any: Draft::new(pool, from, true).by_priority(&sources, "", |_| Some(("", true))),
             }
@@ -787,7 +812,7 @@ impl Routes {
         let route = match table.models.get(model) {
             Some(route) => route,
             None if self.is_off(model) => return None,
-            None => pattern().unwrap_or(&table.rest),
+            None => pattern().unwrap_or_else(|| table.by_vendor.get(self.index.vendor(model)).unwrap_or(&table.rest)),
         };
         Some(route).filter(|route| !route.is_empty())
     }
@@ -806,8 +831,11 @@ impl Routes {
     /// 登录账号的渠道没有模型列表，名字来自预设的 `login_names`。
     pub fn listed(&self, req: &RequestState) -> Vec<String> {
         let mut all: BTreeSet<&str> = self.names.iter().map(String::as_str).collect();
-        for from in [Protocol::Responses, Protocol::Messages] {
-            if self.tables[from as usize].rest.logins(req).next().is_some() {
+        for (from, kind) in [(Protocol::Responses, AccountKind::Codex), (Protocol::Messages, AccountKind::Claude)] {
+            let table = &self.tables[from as usize];
+            // 网关里存着的登录账号，不带这种登录的客户端也要看得到它的模型。
+            let mut own = table.any.tiers.iter().flatten().flat_map(|lane| &lane.seats);
+            if own.any(|seat| seat.account.kind == kind) || table.rest.logins(req).next().is_some() {
                 let names = official_preset(from).into_iter().flat_map(|p| &p.login_names);
                 all.extend(names.map(String::as_str).filter(|name| !self.is_off(name)));
             }
@@ -942,6 +970,21 @@ mod tests {
         let upstreams = Arc::new(Upstreams::new());
         let req = request();
         let job = Job { model: "m", op: operation::GENERATE, login: 0 };
+
+        // 官方渠道还没有模型列表时，不接价表里别家的模型；不认识的名字照旧接。
+        let mut config = random_config(&mut dice, &secrets);
+        for channel in &mut config.channels {
+            channel.preset = "anthropic".into();
+            channel.discovery.models.clear();
+            channel.accounts.iter_mut().for_each(|account| account.enabled = true);
+        }
+        let pool = Pool::new(secrets.clone(), upstreams.clone());
+        pool.sync(&config.channels);
+        let other = crate::names::Model { name: "gpt-x".into(), vendor: "openai".into(), same: Vec::new(), price: None };
+        let index = Names::new(&[other], &BTreeMap::new()).expect("names");
+        let routes = Routes::build(&config, &pool, index).expect("routes");
+        assert!(routes.find(Protocol::Messages, "gpt-x").is_none(), "别家的模型发给了官方渠道");
+        assert!(routes.find(Protocol::Messages, "unknown").is_some());
         let mut picks = 0;
         let mut configs = 0;
         while configs < 4000 || picks < 160_000 {

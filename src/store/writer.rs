@@ -343,6 +343,8 @@ fn summary(p: &Parsed) -> RequestView {
 fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let last = p.tries.last();
     let ttft = last.and_then(|t| t.facts.ttft_ms);
+    // 不是流式的请求，首字和整段回答一起到，算不出速度。
+    let timed = ttft.filter(|_| p.stream);
     let key = HourKey {
         hour: p.time_ms.div_euclid(HOUR_MS),
         channel: p.channel_id,
@@ -358,8 +360,8 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
-        gen_ms: ttft.map_or(0, |t| p.duration_ms.saturating_sub(t)).into(),
-        gen_tokens: if ttft.is_some() { p.usage.output } else { 0 },
+        gen_ms: timed.map_or(0, |t| p.duration_ms.saturating_sub(t)).into(),
+        gen_tokens: if timed.is_some() { p.usage.output } else { 0 },
         gw_sum: p.gw_us.into(),
         gw_n: u64::from(p.origin.is_client()),
     };
