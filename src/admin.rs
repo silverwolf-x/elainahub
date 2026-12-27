@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::App;
-use crate::accounts::masked;
+use crate::accounts::{MASK, masked};
 use crate::config::{self, Config, EditError, Role};
 use crate::server::{Body, json_reply};
 use crate::types::Secret;
@@ -220,20 +220,24 @@ struct Patch {
     set: Map<String, Value>,
 }
 
-/// 界面拿到的请求头是遮住的。没改的那几个原样交回来，这里换成真的值。
-fn unmask(now: &Config, path: &str, mut value: Value) -> Value {
+/// 界面拿到的请求头是遮住的。没改的那几个原样交回来，这里换成真的值。改了名或改了一半的认不出，拒绝。
+fn unmask(now: &Config, path: &str, mut value: Value) -> Result<Value, EditError> {
     let parts = config::split(path);
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     if let (["upstream", _, "account", id, "headers"], Value::Object(given)) = (parts.as_slice(), &mut value) {
         let account = id.parse().ok().and_then(|id| now.account(id));
         for (name, value) in given {
             let real = account.and_then(|(_, a)| a.headers.get(name));
-            if let Some(real) = real.filter(|real| *value == masked(real)) {
-                *value = real.as_str().into();
+            match real.filter(|real| *value == masked(real)) {
+                Some(real) => *value = real.as_str().into(),
+                None if value.as_str().is_some_and(|v| v.starts_with(MASK)) => {
+                    return Err(EditError::Invalid(format!("请求头 {name} 的值是遮住的，请填完整的值")));
+                }
+                None => {}
             }
         }
     }
-    value
+    Ok(value)
 }
 
 fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
@@ -243,7 +247,7 @@ fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
     let listen = app.config().listen.clone();
     app.update(Some(revision), |draft| {
         patch.set.into_iter().try_for_each(|(path, value)| {
-            let value = unmask(&draft.now, &path, value);
+            let value = unmask(&draft.now, &path, value)?;
             draft.set_path(&path, &value)
         })
     })?;
