@@ -86,7 +86,7 @@ fn read_tool<'a>(
     if !custom && kind != "function" || custom && !context.settings.custom_tools {
         let name = if custom { tool.text("name").unwrap_or_default() } else { kind };
         context.hosted(&name)?;
-        context.losses.add("tools[]");
+        context.losses.add(&format!("tools[].{name}"));
         return Ok(());
     }
     request.tools.push(Tool {

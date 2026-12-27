@@ -64,7 +64,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         let outer = cache_marks::read(&mut tool, "tools[].cache_control");
         let Some(mut function) = tool.fields("function") else {
             context.hosted(&kind)?;
-            context.losses.add("tools[]");
+            context.losses.add(&format!("tools[].{kind}"));
             continue;
         };
         request.tools.push(Tool {

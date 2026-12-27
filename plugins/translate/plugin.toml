@@ -68,8 +68,8 @@ label = { zh = "报告转换丢掉的字段", en = "Report fields lost in conver
 key = "hosted_tools"
 type = "choice"
 choices = ["refuse", "drop"]
-default = "refuse"
-label = { zh = "网页搜索这类只有原厂能执行的工具：refuse 换下一个渠道，都不行就报错；drop 去掉它继续", en = "Tools only the vendor can run, such as web search: refuse tries another channel or fails; drop removes the tool and goes on" }
+default = "drop"
+label = { zh = "网页搜索这类只有原厂能执行的工具：drop 去掉它继续，并记进丢失报告；refuse 换下一个渠道，都不行就报错", en = "Tools only the vendor can run, such as web search: drop removes the tool, goes on and lists it as lost; refuse tries another channel or fails" }
 
 [[setting]]
 key = "max_tokens"

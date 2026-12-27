@@ -111,7 +111,7 @@ fn read_tool<'a>(tool: Node<'a>, context: &mut Context<'_>) -> Result<Option<Too
     let Some(schema) = fields.take("input_schema") else {
         let kind = if kind.is_empty() { name } else { kind };
         context.hosted(&kind)?;
-        context.losses.add("tools[]");
+        context.losses.add(&format!("tools[].{kind}"));
         return Ok(None);
     };
     let tool = Tool {
