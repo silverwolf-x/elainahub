@@ -19,7 +19,15 @@ use tokio::runtime::Runtime;
 const SSE: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"model\":\"real-model-20250101\",\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+/// 状态码是 200，开了头才报错。客户端一个字节都不该看到。
+const OVERLOADED: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"model\":\"wrong-model\",\"usage\":{\"input_tokens\":1}}}\n\n\
+event: error\n\
+data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
 const SECRET_NAMES: [&str; 30] = [
@@ -89,13 +97,18 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         return Ok::<_, Infallible>(response);
                     }
                     if path.starts_with("/slow/") {
-                        // 等测试把密钥换掉，再回显旧密钥和客户端凭据。
+                        // 等测试把密钥换掉，再回显旧密钥（原样和转义过的）和客户端凭据。
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
-                        *response.body_mut() = Full::new(Bytes::from(format!("old zq7marble, {CANARY}")));
+                        *response.body_mut() =
+                            Full::new(Bytes::from(format!("old zq7marble, \\u007aq7marble, {CANARY}")));
                         response.headers_mut().insert("x-echo", CANARY.parse().expect("header"));
+                    } else if path.starts_with("/moved/") {
+                        *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;
+                        response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
                     } else if path.starts_with("/bad/") {
-                        *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+                        *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else {
                         for name in SECRET_NAMES {
                             response.headers_mut().append(name, CANARY.parse().expect("header"));
@@ -151,6 +164,12 @@ impl Api {
         serde_json::from_slice(&bytes).expect("json")
     }
 
+    /// 改配置里的一项。
+    fn set(&self, gateway: &Gateway, path: &str, value: &Value) {
+        let revision = self.admin(gateway, "GET", "/api/state", json!(null))["revision"].clone();
+        self.admin(gateway, "PATCH", "/api/config", json!({"revision": revision, "set": {path: value}}));
+    }
+
     fn records(&self, gateway: &Gateway) -> Vec<Value> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -177,6 +196,12 @@ fn channel(base: String) -> Value {
     })
 }
 
+fn moved_channel(mock: &str) -> Value {
+    let mut moved = channel(format!("{mock}/moved/v1"));
+    moved["discovery"]["models"] = json!(["moved-model"]);
+    moved
+}
+
 fn slow_channel(mock: &str) -> Value {
     let mut slow = channel(format!("{mock}/slow/v1"));
     // 先粘了半截，下面再改成完整的。两个都是网关见过的密钥，长的不能因为短的先换掉而漏出半截。
@@ -199,13 +224,13 @@ fn failover_stream_usage_and_restart() {
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);
-    let first = api.admin(&gateway, "POST", "/api/channels", channel(format!("{mock}/bad/v1")));
-    let second = api.admin(&gateway, "POST", "/api/channels", channel(format!("{mock}/good/v1")));
+    let first = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/bad/v1")));
+    let second = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/good/v1")));
     for id in [&first["id"], &second["id"]] {
-        let path = format!("/api/channels/{id}");
-        api.admin(&gateway, "PATCH", &path, json!({"aliases": {"my-alias": "real-model"}}));
+        api.set(&gateway, &format!("/upstream/{id}/aliases"), &json!({"my-alias": "real-model"}));
     }
-    let key = api.admin(&gateway, "GET", "/api/state", json!(null))["client_key"].as_str().expect("key").to_owned();
+    let key =
+        api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"].as_str().expect("key").to_owned();
 
     let base = gateway.url().split_once("/#t=").expect("url").0.to_owned();
     // 大到要分多次收，重放和替换模型名时要跨块。
@@ -228,9 +253,13 @@ fn failover_stream_usage_and_restart() {
         assert!(seen[1].headers.contains("sk-upstream-good"));
         assert!(!seen.iter().any(|s| s.headers.contains(&key)));
         // 会话状态只能给签发它的账号，换了渠道就不能带过去。
-        for bound in ["x-codex-turn-state", "chatgpt-account-id", "oauth-"] {
-            assert!(seen[0].headers.contains(bound) && !seen[1].headers.contains(bound), "{bound}");
+        // 客户端自己的登录谁都拿不到，除非渠道用的就是它。
+        for login in ["chatgpt-account-id", "oauth-"] {
+            assert!(!seen.iter().any(|s| s.headers.contains(login)), "{login}");
         }
+        // 编译进了 ft-turnstate，来历不明的状态第一次就不带。
+        assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "ft-turnstate")));
+        assert!(!seen[1].headers.contains("x-codex-turn-state"));
         assert!(seen[1].headers.contains("context-1m"));
     }
 
@@ -253,8 +282,9 @@ fn failover_stream_usage_and_restart() {
     check(api.records(&gateway));
     gateway.shutdown();
     let gateway = start(&dir);
-    let slow = api.admin(&gateway, "POST", "/api/channels", slow_channel(&mock));
-    api.admin(&gateway, "PATCH", &format!("/api/channels/{}", slow["id"]), json!({"key": "zq7marble"}));
+    let slow = api.admin(&gateway, "POST", "/api/upstreams", slow_channel(&mock));
+    let secret = format!("/upstream/{}/account/{}/secret", slow["id"], slow["accounts"]["added"][0]);
+    api.set(&gateway, &secret, &json!("zq7marble"));
     let (url, admin) = (gateway.url(), Api { rt: Runtime::new().expect("runtime"), client: http_client() });
     std::thread::scope(|scope| {
         let sent = scope.spawn(|| {
@@ -263,9 +293,19 @@ fn failover_stream_usage_and_restart() {
             api.send("POST", &format!("{base}/v1/messages"), &headers, r#"{"model":"slow-model"}"#.into())
         });
         std::thread::sleep(Duration::from_millis(200));
-        admin.admin(&gateway, "PATCH", &format!("/api/channels/{}", slow["id"]), json!({"key": "replaced"}));
-        assert_eq!(sent.join().expect("request").0, 400);
+        admin.set(&gateway, &secret, &json!("replaced"));
+        let (status, body) = sent.join().expect("request");
+        assert_eq!(status, 400);
+        // 上游回显的密钥，转义过的也不能到客户端手里。
+        assert!(!String::from_utf8_lossy(&body).contains("marble"));
     });
+    // 客户端拿到跳转就会带着网关密钥去别的主机，所以只能收到网关自己的错误。
+    api.admin(&gateway, "POST", "/api/upstreams", moved_channel(&mock));
+    let messages = format!("{}/v1/messages", gateway.url().split_once("/#t=").expect("url").0);
+    let headers = [("authorization", bearer.as_str())];
+    let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
+    assert_eq!(status, 502);
+    assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");

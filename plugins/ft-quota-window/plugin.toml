@@ -1,0 +1,21 @@
+id = "ft-quota-window"
+version = "0.1.0"
+order = 310
+name = { zh = "额度窗口", en = "Quota windows" }
+about = { zh = "账号的 5 小时或 7 天额度快用完时，同层还有别的账号就先用别的。额度是上游自报的，没有报就不猜。", en = "Skips an account whose 5-hour or 7-day quota is nearly used up while others in the same tier are available. Upstreams report the numbers; nothing is guessed." }
+default = true
+
+[[setting]]
+key = "percent"
+type = "int"
+default = 95
+min = 1
+max = 100
+label = { zh = "已用到百分之几就先用别的账号", en = "Prefer other accounts once this percent is used" }
+
+[[source]]
+repo = "https://github.com/cpamp-hq/cpamp"
+commit = "0b7a8c15a198f840da35a5f7fcde92069b270585"
+path = "apps/manager-server/internal/usage/claude_quota_headers.go"
+license = "MIT"
+how = { zh = "思路：窗口从响应头读，读头在主程序里", en = "Idea: read the windows from response headers. Reading them is in the core" }

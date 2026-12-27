@@ -1,0 +1,19 @@
+# 依据（2026-12-27 查）：
+# - https://openrouter.ai/docs/api/reference/overview
+# - https://openrouter.ai/docs/api/reference/authentication
+# - https://openrouter.ai/docs/api/reference/responses/overview
+# - https://openrouter.ai/docs/guides/coding-agents/claude-code-integration （messages）
+# 流式的用量总在最后一块，文档没有提 stream_options。
+id = "openrouter"
+name = "OpenRouter"
+base_url = "https://openrouter.ai/api"
+hosts = ["openrouter.ai"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://openrouter.ai/api/v1"
+responses = "https://openrouter.ai/api/v1"
+messages = "https://openrouter.ai/api/v1"
+
+[quirks]
+stream_options = true

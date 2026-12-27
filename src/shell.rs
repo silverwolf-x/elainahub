@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    ProcessFailedEventHandler, take_pwstr,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{
     COLORREF, E_POINTER, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
@@ -26,7 +26,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -41,6 +42,8 @@ const RESTART_LOOP: Duration = Duration::from_secs(30);
 const DEFAULT_SIZE: (i32, i32) = (1100, 760);
 const MIN_SIZE: (i32, i32) = (1000, 560);
 const TRAY_MESSAGE: u32 = WM_APP + 1;
+/// `App::notes` has something to show.
+const NOTE_MESSAGE: u32 = WM_APP + 2;
 const TRAY_ID: u32 = 1;
 const MENU_OPEN: i32 = 1;
 const MENU_QUIT: i32 = 2;
@@ -179,6 +182,19 @@ unsafe extern "system" fn quit_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Only web addresses: anything else would let the page start programs.
+fn browse(hwnd: HWND, uri: &str) {
+    if !uri.starts_with("https://") && !uri.starts_with("http://") {
+        return;
+    }
+    let none = PCWSTR::null();
+    let code = unsafe { ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(uri), none, none, SW_SHOWNORMAL) };
+    // By contract a result above 32 is success.
+    if code.0 as usize <= 32 {
+        message_box(&format!("打不开浏览器（错误码 {}）。请复制这个网址，自己打开：\n{uri}", code.0 as usize));
+    }
+}
+
 enum Web {
     Closed,
     Pending(u64),
@@ -196,9 +212,25 @@ struct App {
     web: RefCell<Web>,
     generation: Cell<u64>,
     restarted: Cell<Option<Instant>>,
+    /// Title and text of the notifications plugins asked for.
+    notes: mpsc::Receiver<(String, String)>,
 }
 
-fn system_dark() -> bool {
+/// Cuts what does not fit, between characters, and keeps the closing zero.
+fn fill(slot: &mut [u16], text: &str) {
+    let mut at = 0;
+    for c in text.chars() {
+        let mut pair = [0; 2];
+        let units = c.encode_utf16(&mut pair);
+        if at + units.len() >= slot.len() {
+            break;
+        }
+        slot[at..at + units.len()].copy_from_slice(units);
+        at += units.len();
+    }
+}
+
+fn system_dark() -> Result<bool, u32> {
     let mut light = 1u32;
     let mut size = std::mem::size_of::<u32>() as u32;
     let status = unsafe {
@@ -214,9 +246,9 @@ fn system_dark() -> bool {
     };
     // A missing value means the user never left the light default.
     if status.is_err() && status != ERROR_FILE_NOT_FOUND {
-        eprintln!("读取系统主题失败：{}", status.0);
+        return Err(status.0);
     }
-    status.is_ok() && light == 0
+    Ok(status.is_ok() && light == 0)
 }
 
 /// The page's `--bg`, so neither the empty window nor a loading WebView flashes another colour.
@@ -340,7 +372,7 @@ impl App {
     fn attach(&self, controller: ICoreWebView2Controller) -> windows::core::Result<()> {
         *self.web.borrow_mut() = Web::Ready(controller.clone());
         unsafe {
-            let (r, g, b) = background(system_dark());
+            let (r, g, b) = background(system_dark().unwrap_or(false));
             controller.cast::<ICoreWebView2Controller2>()?.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
                 A: 255,
                 R: r,
@@ -359,7 +391,7 @@ impl App {
                 settings.SetAreDevToolsEnabled(false)?;
                 settings.SetAreDefaultContextMenusEnabled(false)?;
             }
-            let (hwnd, restart) = (self.hwnd, self.control_message);
+            let (hwnd, restart, page) = (self.hwnd, self.control_message, self.generation.get());
             let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
@@ -369,12 +401,23 @@ impl App {
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                     || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                 {
-                    PostMessageW(Some(hwnd), restart, WPARAM(CONTROL_RESTART_UI), LPARAM(0))?;
+                    PostMessageW(Some(hwnd), restart, WPARAM(CONTROL_RESTART_UI), LPARAM(page as isize))?;
                 }
                 Ok(())
             }));
             let mut token = 0;
             webview.add_ProcessFailed(&failed, &mut token)?;
+            // The page opens sign-in and source links in a new tab. Those belong in the user's browser,
+            // where they are already signed in.
+            let opened = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                args.SetHandled(true)?;
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                browse(hwnd, &take_pwstr(uri));
+                Ok(())
+            }));
+            webview.add_NewWindowRequested(&opened, &mut token)?;
             webview.Navigate(&self.url)?;
             controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
         }
@@ -395,9 +438,10 @@ impl App {
         message_box(&format!("无法打开界面：{error}\n网关仍在运行，可从托盘图标重试或退出。"));
     }
 
-    fn restart_web(self: &Rc<Self>) {
-        // Both a dead renderer and a dead browser can report for the same crash.
-        if !matches!(*self.web.borrow(), Web::Ready(_)) {
+    fn restart_web(self: &Rc<Self>, page: u64) {
+        // Both a dead renderer and a dead browser can report for the same crash. On a slow machine the second
+        // report arrives after the next page is up, and must not count as that page crashing too.
+        if page != self.generation.get() || !matches!(*self.web.borrow(), Web::Ready(_)) {
             return;
         }
         let now = Instant::now();
@@ -416,7 +460,16 @@ impl App {
     }
 
     fn apply_theme(&self) {
-        let dark = system_dark();
+        let dark = system_dark().unwrap_or_else(|code| {
+            if let Some(gateway) = self.gateway.borrow().as_ref() {
+                gateway.warn(
+                    "theme",
+                    format!("读不出系统的深浅色设置，先用浅色（错误码 {code}）。"),
+                    format!("The system colour theme could not be read, using light (error {code})."),
+                );
+            }
+            false
+        });
         let value = BOOL::from(dark);
         let titled = unsafe {
             DwmSetWindowAttribute(
@@ -436,7 +489,7 @@ impl App {
     }
 
     fn erase(&self, dc: HDC) -> bool {
-        let (r, g, b) = background(system_dark());
+        let (r, g, b) = background(system_dark().unwrap_or(false));
         unsafe {
             let mut all = RECT::default();
             if GetClientRect(self.hwnd, &mut all).is_err() {
@@ -477,15 +530,26 @@ impl App {
             hIcon: self.icon,
             ..Default::default()
         };
-        for (slot, unit) in data.szTip.iter_mut().zip("elainahub".encode_utf16()) {
-            *slot = unit;
-        }
+        fill(&mut data.szTip, "elainahub");
         data
     }
 
     fn add_tray(&self) {
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray_data()) }.as_bool() {
             self.report("添加托盘图标", Err(windows::core::Error::from_thread()));
+        }
+    }
+
+    /// Never takes the focus. The system keeps no copy, and shows nothing while "do not disturb" is on: the event list
+    /// is what the user can always come back to.
+    fn balloon(&self, title: &str, text: &str) {
+        let mut data = self.tray_data();
+        data.uFlags |= NIF_INFO;
+        fill(&mut data.szInfoTitle, title);
+        // An empty text would remove a balloon instead of showing one.
+        fill(&mut data.szInfo, if text.is_empty() { title } else { text });
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            self.report("弹出通知", Err(windows::core::Error::from_thread()));
         }
     }
 
@@ -601,9 +665,15 @@ impl App {
             }
             TRAY_MESSAGE => {
                 match lparam.0 as u32 {
-                    WM_LBUTTONUP => self.show(),
+                    WM_LBUTTONUP | NIN_BALLOONUSERCLICK => self.show(),
                     WM_RBUTTONUP => self.tray_menu(),
                     _ => {}
+                }
+                return Some(LRESULT(0));
+            }
+            NOTE_MESSAGE => {
+                while let Ok((title, text)) = self.notes.try_recv() {
+                    self.balloon(&title, &text);
                 }
                 return Some(LRESULT(0));
             }
@@ -611,7 +681,7 @@ impl App {
                 match wparam.0 {
                     CONTROL_SHOW => self.show(),
                     CONTROL_QUIT => self.destroy(),
-                    CONTROL_RESTART_UI => self.restart_web(),
+                    CONTROL_RESTART_UI => self.restart_web(lparam.0 as u64),
                     _ => {}
                 }
                 return Some(LRESULT(0));
@@ -639,13 +709,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 
 /// Runs the window until the user quits, then shuts the gateway down.
 pub fn run(gateway: Gateway, data_dir: &Path, instance: &Instance) -> Result<(), String> {
-    let app = match create(gateway.url(), data_dir, instance) {
+    let (tell, notes) = mpsc::channel();
+    let app = match create(gateway.url(), data_dir, instance, notes) {
         Ok(app) => app,
         Err(e) => {
             gateway.shutdown();
             return Err(e);
         }
     };
+    let window = app.hwnd.0 as usize;
+    gateway.on_notify(move |title, text| {
+        // Both fail only after the window is gone, and the tray icon with it. The event list still has the message.
+        let _ = tell.send((title, text));
+        let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), NOTE_MESSAGE, WPARAM(0), LPARAM(0)) };
+    });
     *app.gateway.borrow_mut() = Some(gateway);
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
     app.apply_theme();
@@ -669,7 +746,12 @@ pub fn run(gateway: Gateway, data_dir: &Path, instance: &Instance) -> Result<(),
     result
 }
 
-fn create(url: String, data_dir: &Path, instance: &Instance) -> Result<Rc<App>, String> {
+fn create(
+    url: String,
+    data_dir: &Path,
+    instance: &Instance,
+    notes: mpsc::Receiver<(String, String)>,
+) -> Result<Rc<App>, String> {
     let mut version = PWSTR::null();
     let found = unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) };
     if found.is_err() || take_pwstr(version).is_empty() {
@@ -731,6 +813,7 @@ fn create(url: String, data_dir: &Path, instance: &Instance) -> Result<Rc<App>, 
             web: RefCell::new(Web::Closed),
             generation: Cell::new(0),
             restarted: Cell::new(None),
+            notes,
         }))
     }
 }

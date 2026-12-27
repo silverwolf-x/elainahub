@@ -1,0 +1,1136 @@
+//! 写线程：建表、批量写入、出错后的恢复。
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::ErrorKind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use elaina_plugin::outcome;
+
+use super::clean::Cleaner;
+use super::{DAY_MS, HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock};
+use crate::now_ms;
+use crate::parse::{Parsed, ParsedTry, parse};
+use crate::plugins::{PluginError, Plugins};
+use crate::redact::{HeaderList, HeaderRules};
+use crate::scan::same_model;
+use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
+use crate::types::{Finding, HealthRow, Origin, Protocol, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
+
+/// 一个事务至多写这么多条。
+const BATCH: usize = 256;
+const LINGER: Duration = Duration::from_millis(10);
+/// 别的程序占着数据库时，每次等这么久，再隔这么久重试。
+const BUSY_WAIT: Duration = Duration::from_millis(250);
+const BUSY_RETRY: Duration = Duration::from_millis(100);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+/// 上次退出时没写完的条数。
+const UNSAVED: &str = "telemetry.lost";
+const RUNNING: &str = "running";
+
+const MAX_PAIRS: usize = 4096;
+/// 一个头名下值的种类超过它，就当作会变的头，值不再进字典。
+const MAX_VALUES: usize = 16;
+const MAX_PAIR_VALUE: usize = 256;
+const VOLATILE: [&str; 8] =
+    ["date", "age", "etag", "expires", "last-modified", "content-length", "cf-ray", "traceparent"];
+const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
+
+/// 第 n 项把核心表从版本 n 升到 n + 1。只增不改。
+const SCHEMA: [&str; 3] = [
+    "
+CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
+CREATE TABLE request (
+  id INTEGER PRIMARY KEY,
+  duration_ms INTEGER NOT NULL, ttft_ms INTEGER, gw_us INTEGER NOT NULL,
+  client TEXT NOT NULL, protocol INTEGER NOT NULL, operation INTEGER NOT NULL,
+  agent INTEGER NOT NULL, class INTEGER NOT NULL, session INTEGER,
+  stream INTEGER NOT NULL, status INTEGER NOT NULL, outcome INTEGER NOT NULL,
+  model TEXT NOT NULL, reported TEXT, mismatch INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, attempts INTEGER NOT NULL,
+  body_bytes INTEGER NOT NULL, error TEXT, skipped TEXT,
+  in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
+  in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
+  usage_state INTEGER NOT NULL);
+CREATE INDEX request_err ON request (id) WHERE outcome <> 0;
+CREATE TABLE attempt (
+  request_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, model_sent TEXT NOT NULL,
+  why TEXT NOT NULL, status INTEGER NOT NULL, rule INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL, ttft_ms INTEGER, body_bytes INTEGER NOT NULL,
+  in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
+  in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
+  usage_state INTEGER NOT NULL,
+  PRIMARY KEY (request_id, seq)) WITHOUT ROWID;
+CREATE TABLE header_pair (id INTEGER PRIMARY KEY, name TEXT NOT NULL, value TEXT);
+CREATE TABLE headers (key INTEGER PRIMARY KEY, req BLOB, res BLOB, stream BLOB);
+CREATE TABLE label (kind INTEGER NOT NULL, id INTEGER NOT NULL, name TEXT NOT NULL,
+  PRIMARY KEY (kind, id)) WITHOUT ROWID;
+CREATE TABLE usage_hourly (
+  hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+  model TEXT NOT NULL, client TEXT NOT NULL,
+  n INTEGER NOT NULL, n_err INTEGER NOT NULL, n_no_detail INTEGER NOT NULL,
+  in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
+  in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
+  ttft_sum_ms INTEGER NOT NULL, ttft_n INTEGER NOT NULL, gen_sum_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL,
+  gw_sum_us INTEGER NOT NULL, gw_n INTEGER NOT NULL,
+  PRIMARY KEY (hour, channel_id, account_id, model, client)) WITHOUT ROWID;
+CREATE TABLE health_state (
+  scope TEXT NOT NULL, key TEXT NOT NULL, until_ms INTEGER NOT NULL,
+  disabled INTEGER NOT NULL, rule INTEGER NOT NULL,
+  PRIMARY KEY (scope, key)) WITHOUT ROWID;
+CREATE TABLE ft_findings (
+  id INTEGER PRIMARY KEY, detector TEXT NOT NULL, version INTEGER NOT NULL, created_ms INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, model TEXT NOT NULL,
+  verdict TEXT NOT NULL, detail TEXT NOT NULL,
+  sample_request INTEGER, sample_seq INTEGER, dedup_key TEXT NOT NULL,
+  UNIQUE (detector, version, dedup_key));
+CREATE INDEX ft_findings_sample ON ft_findings (sample_request) WHERE sample_request IS NOT NULL;
+",
+    // 按结果翻页：每种失败各自倒着走，翻一页只读一页。
+    "
+ALTER TABLE attempt ADD COLUMN protocol INTEGER;
+DROP INDEX request_err;
+CREATE INDEX request_outcome ON request (outcome, id) WHERE outcome <> 0;
+",
+    // 插件代发的请求：哪个插件，重放的是哪个请求。客户端发来的两列都是空的。
+    "
+ALTER TABLE request ADD COLUMN plugin TEXT;
+ALTER TABLE request ADD COLUMN replay_of INTEGER;
+",
+];
+
+/// 请求编号的高位就是开始时间。
+pub(super) fn id_at(ms: i64) -> i64 {
+    ms.max(0) << 10
+}
+
+/// `headers` 的主键。第 0 次是客户端一侧。
+pub(super) fn header_key(request: i64, seq: u8) -> i64 {
+    request << 8 | i64::from(seq)
+}
+
+fn int(v: u64) -> Value<'static> {
+    Value::Int(i64::try_from(v).unwrap_or(i64::MAX))
+}
+
+fn maybe(v: Option<u32>) -> Value<'static> {
+    v.map_or(Value::Null, |v| Value::Int(v.into()))
+}
+
+fn nonempty(text: &str) -> Value<'_> {
+    if text.is_empty() { Value::Null } else { Value::Text(text) }
+}
+
+fn blob(bytes: &[u8]) -> Value<'_> {
+    if bytes.is_empty() { Value::Null } else { Value::Blob(bytes) }
+}
+
+fn tokens(u: &Usage) -> [Value<'static>; 6] {
+    [int(u.input), int(u.cache_read), int(u.cache_write), int(u.cache_write_1h), int(u.output), int(u.reasoning)]
+}
+
+pub(super) fn state_code(state: UsageState) -> i64 {
+    match state {
+        UsageState::Complete => 0,
+        UsageState::Partial => 1,
+        UsageState::Missing => 2,
+    }
+}
+
+fn migrate(db: &Db) -> Result<(), DbError> {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS module_schema (module TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID",
+    )?;
+    let have = db.int("SELECT version FROM module_schema WHERE module = 'core'", &[])?;
+    let steps = usize::try_from(have).ok().and_then(|n| SCHEMA.get(n..));
+    let Some(steps) = steps else {
+        return Err(DbError::new(1, format!("{} 来自更新的版本，请升级 elainahub", super::FILE)));
+    };
+    if steps.is_empty() {
+        return Ok(());
+    }
+    db.transaction(|tx| {
+        steps.iter().try_for_each(|step| tx.exec(step))?;
+        if have == 0 {
+            tx.run("INSERT INTO meta VALUES ('created_ms', ?1)", &[Value::Int(now_ms())])?;
+        }
+        let version = Value::Int(SCHEMA.len() as i64);
+        tx.run("INSERT OR REPLACE INTO module_schema VALUES ('core', ?1)", &[version])
+    })
+}
+
+fn open(path: &Path) -> Result<Db, DbError> {
+    let db = Db::open(path, false)?;
+    db.busy_timeout(BUSY_WAIT)?;
+    // auto_vacuum 只在建第一张表之前有效。
+    db.exec(
+        "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+         PRAGMA journal_size_limit = 4194304; PRAGMA cache_size = -1024",
+    )?;
+    migrate(&db)?;
+    Ok(db)
+}
+
+/// 头字典和名字，和表里的内容一致。事务失败后整个丢掉重读。
+struct Cache {
+    names: HashMap<String, Names>,
+    pairs: usize,
+    next: i64,
+    labels: HashMap<(i64, u32), String>,
+}
+
+#[derive(Default)]
+struct Names {
+    /// 只有名字、值写在行里的那一项。
+    id: Option<i64>,
+    values: HashMap<String, i64>,
+}
+
+fn volatile(name: &str) -> bool {
+    VOLATILE.contains(&name) || VOLATILE_PARTS.iter().any(|part| name.contains(part))
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    put_varint(out, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
+}
+
+impl Cache {
+    fn load(db: &Db) -> Result<Cache, DbError> {
+        let mut cache = Cache { names: HashMap::new(), pairs: 0, next: 1, labels: HashMap::new() };
+        let mut stmt = db.prepare("SELECT id, name, value FROM header_pair")?;
+        while stmt.step()? {
+            let id = stmt.int(0);
+            let names = cache.names.entry(stmt.text(1)).or_default();
+            if stmt.is_null(2) {
+                names.id = Some(id);
+            } else {
+                names.values.insert(stmt.text(2), id);
+            }
+            cache.pairs += 1;
+            cache.next = cache.next.max(id + 1);
+        }
+        for (key, name) in db.rows("SELECT kind, id, name FROM label", &[], |r| {
+            ((r.int(0), u32::try_from(r.int(1)).unwrap_or(0)), r.text(2))
+        })? {
+            cache.labels.insert(key, name);
+        }
+        Ok(cache)
+    }
+
+    /// 返回字典编号，0 表示名字也写在行里；第二项表示值写在行里。
+    fn pair(&mut self, name: &str, value: &str, add: &mut Stmt<'_>) -> Result<(i64, bool), DbError> {
+        let room = self.pairs < MAX_PAIRS;
+        if !room && !self.names.contains_key(name) {
+            return Ok((0, true));
+        }
+        let names = self.names.entry(name.to_owned()).or_default();
+        let whole = value.len() <= MAX_PAIR_VALUE && !volatile(name);
+        if whole && let Some(id) = names.values.get(value) {
+            return Ok((*id, false));
+        }
+        let whole = whole && room && names.values.len() < MAX_VALUES;
+        if !whole && let Some(id) = names.id {
+            return Ok((id, true));
+        }
+        if !room {
+            return Ok((0, true));
+        }
+        let id = self.next;
+        add.run(&[Value::Int(id), Value::Text(name), if whole { Value::Text(value) } else { Value::Null }])?;
+        self.next += 1;
+        self.pairs += 1;
+        if whole {
+            names.values.insert(value.to_owned(), id);
+        } else {
+            names.id = Some(id);
+        }
+        Ok((id, !whole))
+    }
+
+    /// 每个头是变长整数 `编号 << 1 | 值在行里`，后面按需跟名字和值。O(头数)。
+    fn encode(&mut self, list: &HeaderList, add: &mut Stmt<'_>) -> Result<Vec<u8>, DbError> {
+        let mut out = Vec::with_capacity(list.len() * 2);
+        for (name, value) in list {
+            let (id, inline) = self.pair(name, value, add)?;
+            put_varint(&mut out, (id as u64) << 1 | u64::from(inline));
+            if id == 0 {
+                put_text(&mut out, name);
+            }
+            if inline {
+                put_text(&mut out, value);
+            }
+        }
+        Ok(out)
+    }
+
+    fn label(&mut self, tx: &Tx<'_>, kind: i64, id: u32, name: &str) -> Result<(), DbError> {
+        if self.labels.get(&(kind, id)).is_some_and(|old| old == name) {
+            return Ok(());
+        }
+        tx.run(
+            "INSERT OR REPLACE INTO label VALUES (?1, ?2, ?3)",
+            &[Value::Int(kind), Value::Int(id.into()), Value::Text(name)],
+        )?;
+        self.labels.insert((kind, id), name.to_owned());
+        Ok(())
+    }
+}
+
+/// 上游报告的模型，和它是否与发出的不同。几处报告不一致时给出不同的那个。
+fn reported(t: &ParsedTry) -> (&str, bool) {
+    let f = &t.facts;
+    let all = [&f.model_last, &f.model_first, &f.model_hdr].map(|m| m.as_deref().unwrap_or_default());
+    let mut given = all.into_iter().filter(|m| !m.is_empty());
+    let odd = given.clone().find(|m| !f.model_sent.is_empty() && !same_model(&f.model_sent, m));
+    (odd.or_else(|| given.next()).unwrap_or_default(), odd.is_some())
+}
+
+/// 列表里的一行，不带头。
+fn summary(p: &Parsed) -> RequestView {
+    let last = p.tries.last();
+    let (reported_model, model_mismatch) = last.map(reported).unwrap_or_default();
+    RequestView {
+        id: p.id,
+        time_ms: p.time_ms,
+        protocol: p.protocol,
+        channel: last.map(|t| t.channel.as_ref().to_owned()).unwrap_or_default(),
+        model: p.model.clone(),
+        reported_model: reported_model.to_owned(),
+        model_mismatch,
+        status: p.status,
+        attempts: u8::try_from(p.tries.len()).unwrap_or(u8::MAX),
+        stream: p.stream,
+        aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
+        gw_us: p.gw_us,
+        ttft_ms: last.and_then(|t| t.facts.ttft_ms),
+        duration_ms: p.duration_ms,
+        usage: p.usage,
+        error: p.error.clone(),
+        plugin: p.origin.as_ref().map(|o| o.plugin.as_ref().to_owned()).unwrap_or_default(),
+        replay_of: p.origin.as_ref().and_then(|o| o.replay_of),
+    }
+}
+
+fn hour_of(p: &Parsed) -> (HourKey, Hour) {
+    let last = p.tries.last();
+    let ttft = last.and_then(|t| t.facts.ttft_ms);
+    let key = HourKey {
+        hour: p.time_ms.div_euclid(HOUR_MS),
+        channel: p.channel_id,
+        account: p.account_id,
+        model: last.map_or(&p.model, |t| &t.facts.model_sent).clone(),
+        client: p.client.clone(),
+        plugin: p.origin.as_ref().map(|o| o.plugin.clone()),
+    };
+    let hour = Hour {
+        n: 1,
+        errors: u64::from(failed(p.status, p.outcome)),
+        no_detail: 0,
+        usage: p.usage,
+        ttft_sum: ttft.unwrap_or(0).into(),
+        ttft_n: u64::from(ttft.is_some()),
+        gen_ms: ttft.map_or(0, |t| p.duration_ms.saturating_sub(t)).into(),
+        gen_tokens: if ttft.is_some() { p.usage.output } else { 0 },
+        gw_sum: p.gw_us.into(),
+        gw_n: u64::from(p.origin.is_none()),
+    };
+    (key, hour)
+}
+
+/// 丢了明细的那些请求，合成一条只有用量的记录给插件，花费才不会漏算。
+fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) -> Parsed {
+    Parsed {
+        id: 0,
+        origin: key.plugin.clone().map(|plugin| Origin { plugin, replay_of: None }),
+        time_ms: key.hour * HOUR_MS,
+        client: key.client.clone(),
+        protocol: Protocol::Chat,
+        operation: 0,
+        agent: 0,
+        class: 0,
+        path: String::new(),
+        model: key.model.clone(),
+        facts: ReqFacts::default(),
+        stream: false,
+        body_bytes: 0,
+        outcome: outcome::OK,
+        status: 0,
+        gw_us: 0,
+        duration_ms: 0,
+        req_headers: HeaderList::new(),
+        res_headers: HeaderList::new(),
+        tries: Vec::new(),
+        skipped: Vec::new(),
+        error: String::new(),
+        plugins: plugins.clone(),
+        detail_lost: u32::try_from(hour.n).unwrap_or(u32::MAX),
+        channel_id: key.channel,
+        account_id: key.account,
+        usage: hour.usage,
+        usage_state: UsageState::Partial,
+        request_body: String::new(),
+        error_body: String::new(),
+        unread: 0,
+    }
+}
+
+struct Inserts<'a> {
+    request: Stmt<'a>,
+    attempt: Stmt<'a>,
+    headers: Stmt<'a>,
+    pair: Stmt<'a>,
+}
+
+impl<'a> Inserts<'a> {
+    fn new(tx: &'a Tx<'_>) -> Result<Inserts<'a>, DbError> {
+        Ok(Inserts {
+            request: tx.cached(
+                "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
+            )?,
+            attempt: tx.cached(
+                "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            )?,
+            headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
+            pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
+        })
+    }
+
+    fn add(&mut self, tx: &Tx<'_>, p: &Parsed, cache: &mut Cache, keep_headers: bool) -> Result<(), DbError> {
+        let id = p.id as i64;
+        let view = summary(p);
+        let skipped = if p.skipped.is_empty() { String::new() } else { serde_json::json!(p.skipped).to_string() };
+        let [a, b, c, d, e, f] = tokens(&p.usage);
+        self.request.run(&[
+            Value::Int(id),
+            Value::Int(p.duration_ms.into()),
+            maybe(p.tries.last().and_then(|t| t.facts.ttft_ms)),
+            Value::Int(p.gw_us.into()),
+            Value::Text(&p.client),
+            Value::Int(p.protocol as i64),
+            Value::Int(p.operation.into()),
+            Value::Int(p.agent.into()),
+            Value::Int(p.class.into()),
+            // 位模式不变，读的时候再转回无符号。
+            if p.facts.session == 0 { Value::Null } else { Value::Int(p.facts.session as i64) },
+            Value::Int(p.stream.into()),
+            Value::Int(p.status.into()),
+            Value::Int(p.outcome.into()),
+            Value::Text(&p.model),
+            nonempty(&view.reported_model),
+            Value::Int(view.model_mismatch.into()),
+            Value::Int(p.channel_id.into()),
+            Value::Int(p.account_id.into()),
+            Value::Int(view.attempts.into()),
+            int(p.body_bytes),
+            nonempty(&p.error),
+            nonempty(&skipped),
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            Value::Int(state_code(p.usage_state)),
+            nonempty(&view.plugin),
+            view.replay_of.map_or(Value::Null, int),
+        ])?;
+        for t in &p.tries {
+            cache.label(tx, 0, t.channel_id, &t.channel)?;
+            cache.label(tx, 1, t.account_id, &t.account)?;
+            let [a, b, c, d, e, f] = tokens(&t.usage);
+            self.attempt.run(&[
+                Value::Int(id),
+                Value::Int(t.seq.into()),
+                Value::Int(t.channel_id.into()),
+                Value::Int(t.account_id.into()),
+                Value::Text(&t.facts.model_sent),
+                Value::Text(t.why),
+                Value::Int(t.status.into()),
+                Value::Int(t.rule.into()),
+                Value::Int(t.duration_ms.into()),
+                maybe(t.facts.ttft_ms),
+                int(t.facts.body_bytes),
+                a,
+                b,
+                c,
+                d,
+                e,
+                f,
+                Value::Int(state_code(t.usage_state)),
+                Value::Int(t.protocol as i64),
+            ])?;
+        }
+        if !keep_headers {
+            return Ok(());
+        }
+        let none = HeaderList::new();
+        let client = [(0, &p.req_headers, &p.res_headers, &none)];
+        for (seq, req, res, stream) in
+            client.into_iter().chain(p.tries.iter().map(|t| (t.seq, &t.req_headers, &t.res_headers, &t.stream_headers)))
+        {
+            if req.is_empty() && res.is_empty() && stream.is_empty() {
+                continue;
+            }
+            let req = cache.encode(req, &mut self.pair)?;
+            let res = cache.encode(res, &mut self.pair)?;
+            let stream = cache.encode(stream, &mut self.pair)?;
+            self.headers.run(&[Value::Int(header_key(id, seq)), blob(&req), blob(&res), blob(&stream)])?;
+        }
+        Ok(())
+    }
+}
+
+fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
+    if hours.is_empty() {
+        return Ok(());
+    }
+    let mut upsert = tx.cached(
+        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+         ON CONFLICT DO UPDATE SET n = n + ?6, n_err = n_err + ?7, n_no_detail = n_no_detail + ?8,
+         in_uncached = in_uncached + ?9, in_cache_read = in_cache_read + ?10, in_cache_write = in_cache_write + ?11,
+         in_cache_write_1h = in_cache_write_1h + ?12, out_tokens = out_tokens + ?13,
+         out_reasoning = out_reasoning + ?14, ttft_sum_ms = ttft_sum_ms + ?15, ttft_n = ttft_n + ?16,
+         gen_sum_ms = gen_sum_ms + ?17, gen_tokens = gen_tokens + ?18, gw_sum_us = gw_sum_us + ?19, gw_n = gw_n + ?20",
+    )?;
+    for (key, h) in hours {
+        let [a, b, c, d, e, f] = tokens(&h.usage);
+        upsert.run(&[
+            Value::Int(key.hour),
+            Value::Int(key.channel.into()),
+            Value::Int(key.account.into()),
+            Value::Text(&key.model),
+            Value::Text(&key.client),
+            int(h.n),
+            int(h.errors),
+            int(h.no_detail),
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            int(h.ttft_sum),
+            int(h.ttft_n),
+            int(h.gen_ms),
+            int(h.gen_tokens),
+            int(h.gw_sum),
+            int(h.gw_n),
+        ])?;
+    }
+    Ok(())
+}
+
+fn put_health(tx: &Tx<'_>, row: &HealthRow) -> Result<(), DbError> {
+    let (scope, key) = (Value::Text(&row.scope), Value::Text(&row.key));
+    if row.until_ms <= now_ms() && !row.disabled {
+        return tx.run("DELETE FROM health_state WHERE scope = ?1 AND key = ?2", &[scope, key]);
+    }
+    let rest = [Value::Int(row.until_ms), Value::Int(row.disabled.into()), Value::Int(row.rule.into())];
+    tx.run("INSERT OR REPLACE INTO health_state VALUES (?1,?2,?3,?4,?5)", &[scope, key, rest[0], rest[1], rest[2]])
+}
+
+pub(super) fn put_finding(tx: &Tx<'_>, f: &Finding) -> Result<(), DbError> {
+    let bad = |e: serde_json::Error| DbError::new(1, format!("结论写不成 JSON：{e}"));
+    let mut detail = serde_json::to_value(&f.verdict).map_err(bad)?;
+    let verdict = detail.as_object_mut().and_then(|o| o.remove("verdict"));
+    let verdict = verdict.as_ref().and_then(|v| v.as_str()).unwrap_or_default();
+    let (request, seq) = f.sample.map_or((Value::Null, Value::Null), |(id, seq)| (int(id), Value::Int(seq.into())));
+    tx.run(
+        "INSERT INTO ft_findings (detector, version, created_ms, channel_id, account_id, model, verdict, detail,
+         sample_request, sample_seq, dedup_key) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT (detector, version, dedup_key) DO UPDATE SET created_ms = ?3, channel_id = ?4, account_id = ?5,
+         model = ?6, verdict = ?7, detail = ?8, sample_request = ?9, sample_seq = ?10",
+        &[
+            Value::Text(&f.detector),
+            Value::Int(f.version.into()),
+            Value::Int(f.created_ms),
+            Value::Int(f.channel_id.into()),
+            Value::Int(f.account_id.into()),
+            Value::Text(&f.model),
+            Value::Text(verdict),
+            Value::Text(&detail.to_string()),
+            request,
+            seq,
+            Value::Text(&f.dedup_key),
+        ],
+    )
+}
+
+/// 丢了明细的用量、要存的冷却，跟着下一个事务写。
+#[derive(Default)]
+struct Extra {
+    lost: Hours,
+    plugins: Option<Arc<Plugins>>,
+    health: HashMap<(String, String), HealthRow>,
+}
+
+impl Extra {
+    fn is_empty(&self) -> bool {
+        self.lost.is_empty() && self.health.is_empty()
+    }
+}
+
+/// 一个事务：记录、插件的行、小时汇总、冷却。时间 O(记录数 × 尝试数 × 头数)。
+fn save(
+    tx: &Tx<'_>,
+    records: &[Box<Parsed>],
+    extra: &Extra,
+    slot: &mut Option<Cache>,
+    keep_headers: bool,
+) -> Result<Vec<PluginError>, DbError> {
+    let cache = match slot {
+        Some(cache) => cache,
+        None => slot.insert(Cache::load(tx)?),
+    };
+    let mut errors = Vec::new();
+    let mut hours = extra.lost.clone();
+    // 磁盘满时 SQLite 会自己回滚，再写就成了一条一个事务。
+    let alive = || {
+        if tx.in_transaction() {
+            Ok(())
+        } else {
+            Err(DbError::new(13, "磁盘满或读写出错，这一批已回滚"))
+        }
+    };
+    if !records.is_empty() {
+        let mut inserts = Inserts::new(tx)?;
+        for p in records {
+            inserts.add(tx, p, cache, keep_headers)?;
+            let (key, hour) = hour_of(p);
+            hours.entry(key).or_default().add(&hour);
+            errors.extend(p.plugins.record(p, tx));
+            alive()?;
+        }
+    }
+    if let Some(plugins) = &extra.plugins {
+        for (key, hour) in &extra.lost {
+            errors.extend(plugins.record(&lost_record(key, hour, plugins), tx));
+            alive()?;
+        }
+    }
+    add_hours(tx, &hours)?;
+    extra.health.values().try_for_each(|row| put_health(tx, row))?;
+    Ok(errors)
+}
+
+pub(super) struct Writer {
+    pub(super) shared: Arc<Shared>,
+    db: Option<Db>,
+    cache: Option<Cache>,
+    /// 已经建好表的插件快照。只留弱引用，不拖住旧快照的销毁。
+    migrated: Vec<Weak<Plugins>>,
+    pub(super) plugins: Option<Arc<Plugins>>,
+    pub(super) headers: HeaderRules,
+    pub(super) storage: StorageConfig,
+    batch: VecDeque<Box<Parsed>>,
+    /// 逐条写时正在写的那条。写它时崩溃就不再试。
+    current: Option<Box<Parsed>>,
+    careful: bool,
+    extra: Extra,
+    jobs: VecDeque<Job>,
+    retry: Duration,
+    retry_at: Option<Instant>,
+    /// 写入时报过损坏，重新打开前要检查。
+    suspect: bool,
+    loaded: bool,
+    closing: Option<Instant>,
+    pub(super) cleaner: Cleaner,
+}
+
+impl Writer {
+    pub(super) fn new(shared: Arc<Shared>) -> Writer {
+        Writer {
+            shared,
+            db: None,
+            cache: None,
+            migrated: Vec::new(),
+            plugins: None,
+            headers: HeaderRules::default(),
+            storage: StorageConfig::default(),
+            batch: VecDeque::new(),
+            current: None,
+            careful: false,
+            extra: Extra::default(),
+            jobs: VecDeque::new(),
+            retry: Duration::ZERO,
+            retry_at: None,
+            suspect: false,
+            loaded: false,
+            closing: None,
+            cleaner: Cleaner::new(),
+        }
+    }
+
+    /// 在启动线程上打开一次，界面第一次取数时就有历史。
+    pub(super) fn start(&mut self) {
+        self.show_settings();
+        self.old_logs(false);
+        self.last_exit();
+        match self.connect() {
+            Ok(db) => {
+                self.db = Some(db);
+                self.measure();
+            }
+            Err(e) => self.postpone(&e),
+        }
+    }
+
+    /// 上次退出时丢了多少条。运行期间文件里是 `RUNNING`，正常退出才改掉，所以没机会报的失败这里也看得到。
+    fn last_exit(&self) {
+        let file = self.shared.dir.join(UNSAVED);
+        let lost = match fs::read_to_string(&file) {
+            Ok(text) => match text.trim().parse::<u64>() {
+                Ok(n) => {
+                    self.shared.details_lost.fetch_add(n, Relaxed);
+                    Some((
+                        format!("上次退出时有 {n} 条请求没来得及写进日志"),
+                        format!("{n} requests were not written to the log at the last exit"),
+                    ))
+                }
+                Err(_) => Some((
+                    "上次没有正常退出，最后几秒的请求可能没有写进日志".into(),
+                    "The last run did not exit normally; its last few seconds may be missing from the log".into(),
+                )),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => Some((
+                format!("读不出上次退出时丢了多少条日志：{e}"),
+                format!("Cannot read how many log entries the last exit lost: {e}"),
+            )),
+        };
+        if let Some((zh, en)) = lost {
+            self.shared.note(zh.clone());
+            self.shared.secrets.notices().raise("info", "log_lost", format!("{zh}。"), format!("{en}."));
+        }
+        if let Err(e) = fs::write(&file, RUNNING) {
+            self.shared.note(format!("写不了 {}：{e}", file.display()));
+        }
+    }
+
+    fn show_settings(&self) {
+        let mut status = lock(&self.shared.status);
+        status.keep = self.storage.clone();
+        status.keep_headers_days = self.headers.keep_days;
+    }
+
+    pub(super) fn supervise(mut self) {
+        while catch_unwind(AssertUnwindSafe(|| self.run())).is_err() {
+            self.shared.restarts.fetch_add(1, Relaxed);
+            self.shared.note("写日志的线程崩溃，已重启".into());
+            if self.current.take().is_some() {
+                self.shared.details_lost.fetch_add(1, Relaxed);
+            }
+            // 连接在展开时已经关掉，没提交的事务随之回滚。
+            self.db = None;
+            self.cache = None;
+            self.careful = true;
+            thread::sleep(BUSY_RETRY);
+        }
+        self.leave();
+    }
+
+    fn run(&mut self) {
+        loop {
+            let taken = self.receive();
+            let full = taken.len() == BATCH;
+            self.parse(taken);
+            self.answer();
+            if self.due() {
+                self.attempt();
+                // 睡着时不等在条件变量上，submit 就不用付唤醒线程的开销。
+                if self.closing.is_none() && !full {
+                    thread::sleep(LINGER);
+                }
+            } else if self.closing.is_none() {
+                self.clean();
+            }
+            if let Some(end) = self.closing {
+                let empty = self.batch.is_empty() && self.extra.is_empty() && lock(&self.shared.queue).items.is_empty();
+                if empty || Instant::now() >= end {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn attempt(&mut self) {
+        match self.flush() {
+            Ok(()) => self.recovered(),
+            Err(e) => self.postpone(&e),
+        }
+    }
+
+    /// 有东西要写，也不在等待重试。
+    fn due(&self) -> bool {
+        self.retry_at.is_none_or(|at| at <= Instant::now())
+            && (self.db.is_none() || !self.batch.is_empty() || !self.extra.is_empty() || self.unmigrated())
+    }
+
+    fn unmigrated(&self) -> bool {
+        self.plugins.as_ref().is_some_and(|p| !self.is_migrated(p))
+    }
+
+    fn is_migrated(&self, plugins: &Arc<Plugins>) -> bool {
+        self.migrated.iter().any(|old| std::ptr::eq(old.as_ptr(), Arc::as_ptr(plugins)))
+    }
+
+    /// 等到有事可做，取走至多一批。上一批还没写成时不再取，让队列去决定丢什么。
+    fn receive(&mut self) -> VecDeque<Box<Item>> {
+        let shared = self.shared.clone();
+        let mut queue = lock(&shared.queue);
+        loop {
+            self.closing = queue.closing;
+            if let Some(Settings { storage, headers, plugins }) = queue.settings.take() {
+                self.storage = storage;
+                self.headers = headers;
+                self.plugins = Some(plugins);
+                self.show_settings();
+            }
+            self.jobs.append(&mut queue.jobs);
+            for (key, row) in queue.health.drain() {
+                self.extra.health.insert(key, row);
+            }
+            for (key, hour) in queue.lost.drain() {
+                self.extra.lost.entry(key).or_default().add(&hour);
+            }
+            self.extra.plugins = queue.lost_plugins.take().or(self.extra.plugins.take());
+            if std::mem::take(&mut queue.clean) {
+                self.cleaner.force();
+            }
+            let now = Instant::now();
+            if self.batch.is_empty() && !queue.items.is_empty() {
+                return queue.take(BATCH);
+            }
+            if self.due() || !self.jobs.is_empty() || self.closing.is_some_and(|end| end <= now) {
+                return VecDeque::new();
+            }
+            let waiting_retry = self.retry_at.filter(|at| *at > now);
+            let next = match (waiting_retry, self.closing) {
+                (None, Some(_)) => return VecDeque::new(),
+                (Some(at), end) => end.map_or(at, |end| end.min(at)),
+                (None, None) if self.cleaner.is_due(now) => return VecDeque::new(),
+                (None, None) => self.cleaner.next_at(),
+            };
+            queue.waiting = waiting_retry.is_none();
+            queue = shared.wake.wait_timeout(queue, next - now).unwrap_or_else(|e| e.into_inner()).0;
+            queue.waiting = false;
+        }
+    }
+
+    fn parse(&mut self, taken: VecDeque<Box<Item>>) {
+        for item in taken {
+            let (secrets, rules) = (&self.shared.secrets, &self.headers);
+            let Ok(p) = catch_unwind(AssertUnwindSafe(|| parse(item.record, secrets, rules))) else {
+                self.shared.details_lost.fetch_add(1, Relaxed);
+                self.shared.parse_errors.fetch_add(1, Relaxed);
+                self.shared.note("解析一条请求时出错，已跳过".into());
+                continue;
+            };
+            self.shared.parse_errors.fetch_add(p.unread.into(), Relaxed);
+            let bad = failed(p.status, p.outcome);
+            if p.origin.is_none() {
+                lock(&self.shared.totals).count(p.time_ms, bad, &p.usage, p.gw_us);
+            }
+            self.batch.push_back(Box::new(p));
+        }
+    }
+
+    /// 执行 `Store::write` 交来的事。数据库用不了时立刻回答。
+    fn answer(&mut self) {
+        while let Some(job) = self.jobs.pop_front() {
+            // 先写完排在前面的记录，结论才找得到它们。
+            if self.due() {
+                self.attempt();
+            }
+            let why = || lock(&self.shared.status).error.clone();
+            job(self.db.as_ref().ok_or_else(|| DbError::new(14, why())));
+        }
+    }
+
+    fn connect(&mut self) -> Result<Db, DbError> {
+        let shared = self.shared.clone();
+        let opened = {
+            // 同一进程的连接共用一份 WAL 索引。只读时打开的读连接还在的话，新连接也只能读。
+            // 界面随时会重开读连接，所以打开期间一直占着它的锁。
+            let mut reader = lock(&shared.reader);
+            *reader = None;
+            open(&shared.path)
+        };
+        let checked = opened.and_then(|db| {
+            if self.suspect && db.rows("PRAGMA quick_check(1)", &[], |r| r.text(0))? != ["ok"] {
+                return Err(DbError::new(11, "数据库文件损坏"));
+            }
+            Ok(db)
+        });
+        let db = match checked {
+            Err(e) if e.is_corrupt() => {
+                set_aside(&shared)?;
+                self.loaded = true;
+                open(&shared.path)?
+            }
+            checked => checked?,
+        };
+        self.suspect = false;
+        self.cache = None;
+        self.migrated.clear();
+        if !self.loaded {
+            load_totals(&db, &shared)?;
+            self.loaded = true;
+        }
+        let mut status = lock(&shared.status);
+        status.last_clean_ms = db.int("SELECT value FROM meta WHERE key = 'last_clean_ms'", &[])?;
+        for (at, key) in super::clean::TRIMMED.iter().enumerate() {
+            let n = db.int("SELECT value FROM meta WHERE key = ?1", &[Value::Text(key)])?;
+            status.trimmed[at] = u64::try_from(n).unwrap_or(0);
+        }
+        Ok(db)
+    }
+
+    fn flush(&mut self) -> Result<(), DbError> {
+        let db = match self.db.take() {
+            Some(db) => db,
+            None => self.connect()?,
+        };
+        let result = self.save(&db);
+        self.keep(db, result.as_ref().err());
+        self.measure();
+        result
+    }
+
+    /// 留着连接下次用。只读、磁盘出错、文件损坏时，旧连接自己好不了，关掉等下次重新打开。
+    fn keep(&mut self, db: Db, failed: Option<&DbError>) {
+        match failed.filter(|e| e.is_environment() && !e.is_busy()) {
+            Some(e) => self.suspect |= e.is_corrupt(),
+            None => self.db = Some(db),
+        }
+    }
+
+    fn save(&mut self, db: &Db) -> Result<(), DbError> {
+        let mut fresh: Vec<Arc<Plugins>> = self.plugins.iter().cloned().collect();
+        fresh.extend(self.batch.iter().map(|p| p.plugins.clone()));
+        for plugins in fresh {
+            if !self.is_migrated(&plugins) {
+                self.migrated.retain(|old| old.strong_count() > 0);
+                self.migrated.push(Arc::downgrade(&plugins));
+                let errors = plugins.migrate(db);
+                self.report(errors);
+                self.plugins = Some(plugins);
+            }
+        }
+        if !self.careful {
+            let n = self.batch.len();
+            match self.commit(db, n) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.is_environment() => return Err(e),
+                Err(e) => self.shared.note(format!("一批日志写入失败，改为逐条写：{e}")),
+            }
+            self.careful = true;
+        }
+        if !self.extra.is_empty()
+            && let Err(e) = self.commit(db, 0)
+        {
+            if e.is_environment() {
+                return Err(e);
+            }
+            self.shared.write_errors.fetch_add(1, Relaxed);
+            self.shared.note(format!("用量汇总或冷却写不进去，已放弃：{e}"));
+            self.extra = Extra::default();
+        }
+        while let Some(p) = self.batch.pop_front() {
+            let current = self.current.insert(p);
+            let one = std::slice::from_ref(&*current);
+            let extra = Extra::default();
+            let result = db.transaction(|tx| save(tx, one, &extra, &mut self.cache, self.headers.enabled));
+            if result.is_err() {
+                self.cache = None;
+            }
+            let Some(p) = self.current.take() else { continue };
+            match result {
+                Ok(errors) => self.written(&p, errors),
+                Err(e) if e.is_environment() => {
+                    self.batch.push_front(p);
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.shared.write_errors.fetch_add(1, Relaxed);
+                    self.shared.details_lost.fetch_add(1, Relaxed);
+                    self.shared.note(format!("一条日志写不进去，只留下用量：{e}"));
+                    let (key, hour) = hour_of(&p);
+                    self.extra.lost.entry(key).or_default().add(&Hour { no_detail: 1, ..hour });
+                    self.extra.plugins = Some(p.plugins.clone());
+                }
+            }
+        }
+        self.careful = false;
+        Ok(())
+    }
+
+    /// 把前 `n` 条和附带的数据放进一个事务。失败时什么都不丢。
+    fn commit(&mut self, db: &Db, n: usize) -> Result<(), DbError> {
+        let records = &self.batch.make_contiguous()[..n];
+        let (extra, cache, keep) = (&self.extra, &mut self.cache, self.headers.enabled);
+        match db.transaction(|tx| save(tx, records, extra, cache, keep)) {
+            Ok(errors) => {
+                self.report(errors);
+                self.extra = Extra::default();
+                for p in self.batch.drain(..n).collect::<Vec<_>>() {
+                    self.written(&p, Vec::new());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.cache = None;
+                Err(e)
+            }
+        }
+    }
+
+    fn written(&self, p: &Parsed, errors: Vec<PluginError>) {
+        self.report(errors);
+        if self.shared.live.receiver_count() > 0 {
+            // 发送失败只会是最后一个订阅者刚走。
+            let _ = self.shared.live.send(Arc::new(summary(p)));
+        }
+    }
+
+    fn report(&self, errors: Vec<PluginError>) {
+        for e in errors {
+            self.shared.plugin_errors.fetch_add(1, Relaxed);
+            self.shared.note(format!("插件 {}：{}", e.plugin, e.reason));
+        }
+    }
+
+    fn recovered(&mut self) {
+        self.retry = Duration::ZERO;
+        self.retry_at = None;
+        lock(&self.shared.status).error.clear();
+    }
+
+    /// 环境问题：什么都不丢，过一会儿再试。
+    fn postpone(&mut self, e: &DbError) {
+        if e.is_busy() || self.closing.is_some() {
+            self.retry = BUSY_RETRY;
+        } else {
+            self.retry = (self.retry * 2).clamp(Duration::from_secs(1), MAX_RETRY);
+        }
+        self.retry_at = Some(Instant::now() + self.retry);
+        if !e.is_busy() {
+            self.shared.write_errors.fetch_add(1, Relaxed);
+        }
+        lock(&self.shared.status).error = e.to_string();
+        self.shared.note(e.to_string());
+    }
+
+    /// 刷新磁盘占用。两次文件属性查询。
+    pub(super) fn measure(&mut self) {
+        let size = |path: PathBuf| fs::metadata(path).map_or(0, |m| m.len());
+        let bytes = size(self.shared.path.clone()) + size(beside(&self.shared.path, "-wal"));
+        self.shared.db_bytes.store(bytes, Relaxed);
+        if bytes > self.limit_bytes() {
+            self.cleaner.hurry();
+        }
+    }
+
+    pub(super) fn limit_bytes(&self) -> u64 {
+        u64::from(self.storage.max_mb.max(1)) * 1024 * 1024
+    }
+
+    /// 空闲时清理一小步。
+    fn clean(&mut self) {
+        if !self.cleaner.is_due(Instant::now()) {
+            return;
+        }
+        let Some(db) = self.db.take() else { return };
+        match self.clean_step(&db) {
+            Ok(()) => self.db = Some(db),
+            Err(e) => {
+                self.shared.write_errors.fetch_add(1, Relaxed);
+                self.shared.note(format!("清理失败，下一小时再试：{e}"));
+                self.keep(db, Some(&e));
+            }
+        }
+    }
+
+    /// 字典表变了，下次写之前重读。
+    pub(super) fn forget_cache(&mut self) {
+        self.cache = None;
+    }
+
+    fn leave(&mut self) {
+        let queue = lock(&self.shared.queue);
+        let folded = |hours: &Hours| hours.values().map(|h| h.n).sum::<u64>();
+        let left = (self.batch.len() + queue.items.len()) as u64 + folded(&self.extra.lost) + folded(&queue.lost);
+        let file = self.shared.dir.join(UNSAVED);
+        // 改不掉也不用报：文件里还是 `RUNNING`，下次启动会说出来。
+        let _ = if left > 0 { fs::write(file, left.to_string()) } else { fs::remove_file(file) };
+    }
+}
+
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// 损坏的库改名留存，不覆盖。
+fn set_aside(shared: &Shared) -> Result<(), DbError> {
+    // 读连接占着文件就改不了名。
+    *lock(&shared.reader) = None;
+    let bad = shared.dir.join(format!("telemetry.{}.bad", now_ms()));
+    let failed = |e: std::io::Error| DbError::new(14, format!("数据库损坏，且无法改名：{e}"));
+    let size = fs::metadata(&shared.path).map_err(failed)?.len();
+    fs::rename(&shared.path, &bad).map_err(failed)?;
+    for suffix in ["-wal", "-shm"] {
+        let from = beside(&shared.path, suffix);
+        if from.exists() {
+            fs::rename(from, beside(&bad, suffix)).map_err(failed)?;
+        }
+    }
+    shared.set_aside.fetch_add(size, Relaxed);
+    shared.note(format!("数据库损坏，已改名为 {} 并新建", bad.display()));
+    shared.secrets.notices().raise(
+        "error",
+        "store_damaged",
+        format!("请求日志的数据库坏了，已经换成新的，以前的记录看不到了。旧文件留在 {}。转发不受影响。", bad.display()),
+        format!(
+            "The request log database was damaged and has been replaced, so earlier history is gone from view. The old file is kept at {}. Requests are not affected.",
+            bad.display()
+        ),
+    );
+    Ok(())
+}
+
+/// O(最近 24 小时的请求数)。
+fn load_totals(db: &Db, shared: &Shared) -> Result<(), DbError> {
+    let now = now_ms();
+    let from = (now - DAY_MS).min(now.div_euclid(DAY_MS) * DAY_MS);
+    let mut stmt = db.prepare(
+        "SELECT id, status, outcome, gw_us, in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens,
+         out_reasoning FROM request WHERE id >= ?1 AND id < ?2 AND plugin IS NULL",
+    )?;
+    stmt.bind(1, Value::Int(id_at(from)))?;
+    // 时钟曾经走快时记下的请求在将来，算进来会把“今天”也推到将来。
+    stmt.bind(2, Value::Int(id_at(now + 1)))?;
+    let mut totals = lock(&shared.totals);
+    while stmt.step()? {
+        let bad = failed(u16::try_from(stmt.int(1)).unwrap_or(0), stmt.int(2) as u8);
+        let gw_us = u32::try_from(stmt.int(3)).unwrap_or(0);
+        totals.count(stmt.int(0) >> 10, bad, &super::query::usage(&stmt, 4), gw_us);
+    }
+    Ok(())
+}

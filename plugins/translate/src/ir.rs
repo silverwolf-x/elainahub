@@ -1,0 +1,449 @@
+//! 中间表示。每个协议只要一个读取函数和一个写出函数，不必两两互写。
+//! 文本都借用请求原文，图片只在写出时复制一次。
+//! 移植自 pansy `crates/pansy-gateway/src/ir.rs`（MIT，提交 2c32011），改成借用，补了缓存断点、结构化输出和来源标记。
+use std::borrow::Cow;
+
+use elaina_plugin::protocol;
+
+use crate::custom_tools::Form;
+use crate::json::{Fields, Kind, Node, escape};
+
+pub type Text<'a> = Cow<'a, str>;
+
+#[derive(Default)]
+pub struct Request<'a> {
+    pub system: Vec<Block<'a>>,
+    pub messages: Vec<Message<'a>>,
+    pub tools: Vec<Tool<'a>>,
+    pub tool_choice: Option<Choice<'a>>,
+    pub parallel: Option<bool>,
+    pub max_tokens: Option<u64>,
+    /// 数字照原文搬，不换算、不改写法。
+    pub temperature: Option<&'a str>,
+    pub top_p: Option<&'a str>,
+    pub top_k: Option<&'a str>,
+    pub stop: Vec<Text<'a>>,
+    pub reasoning: Option<Reasoning>,
+    pub format: Option<Format<'a>>,
+    pub verbosity: Option<Text<'a>>,
+    pub tier: Option<Text<'a>>,
+    pub user: Option<Text<'a>>,
+    /// Messages 顶层的自动断点。
+    pub cache: Option<Mark<'a>>,
+    /// Chat 客户端要不要末尾的用量块。
+    pub usage_chunk: bool,
+}
+
+/// 一段文字，和它后面的缓存断点。
+#[derive(Clone)]
+pub struct Block<'a> {
+    pub text: Text<'a>,
+    pub cache: Option<Mark<'a>>,
+}
+
+impl<'a> Block<'a> {
+    pub fn new(text: impl Into<Text<'a>>) -> Self {
+        Block { text: text.into(), cache: None }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Mark<'a> {
+    /// `cache_control` 的原文，带着有效期。
+    pub raw: &'a str,
+    /// 丢掉时报告的路径。
+    pub path: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+pub struct Message<'a> {
+    pub role: Role,
+    pub parts: Vec<Part<'a>>,
+}
+
+pub enum Part<'a> {
+    Text(Block<'a>),
+    Media(Media<'a>),
+    Thinking(Thinking<'a>),
+    Call(Call<'a>),
+    Result(ToolResult<'a>),
+}
+
+/// 图片或文件。
+pub struct Media<'a> {
+    pub image: bool,
+    pub source: Source<'a>,
+    pub name: Option<Text<'a>>,
+    pub cache: Option<Mark<'a>>,
+}
+
+pub enum Source<'a> {
+    Data { mime: Text<'a>, data: Text<'a> },
+    Url(Text<'a>),
+}
+
+pub struct Thinking<'a> {
+    pub text: Text<'a>,
+    pub seal: Option<Seal<'a>>,
+}
+
+/// 厂商对推理的签名，只有它自己认。
+pub struct Seal<'a> {
+    pub vendor: Text<'a>,
+    pub value: Text<'a>,
+    /// 整段推理都是密文（`redacted_thinking`）。
+    pub redacted: bool,
+}
+
+pub struct Call<'a> {
+    pub id: Text<'a>,
+    pub name: Text<'a>,
+    /// JSON 原文。自定义工具是原始输入。
+    pub args: Text<'a>,
+    pub custom: bool,
+    pub cache: Option<Mark<'a>>,
+}
+
+pub struct ToolResult<'a> {
+    pub id: Text<'a>,
+    /// Gemini 靠名字配对。
+    pub name: Option<Text<'a>>,
+    /// 只有文字和图片。
+    pub parts: Vec<Part<'a>>,
+    pub failed: bool,
+    pub cache: Option<Mark<'a>>,
+}
+
+impl ToolResult<'_> {
+    /// 文字部分拼成一段，给只收字符串的协议。
+    pub fn text(&self) -> Text<'_> {
+        joined(self.parts.iter().filter_map(|p| if let Part::Text(b) = p { Some(&b.text) } else { None }), "\n")
+    }
+
+    pub fn media(&self) -> impl Iterator<Item = &Media<'_>> {
+        self.parts.iter().filter_map(|p| if let Part::Media(m) = p { Some(m) } else { None })
+    }
+}
+
+pub struct Tool<'a> {
+    pub name: Text<'a>,
+    /// Codex 给 MCP 工具分的组。
+    pub namespace: Option<Text<'a>>,
+    pub description: Option<Text<'a>>,
+    /// 参数的 JSON Schema 原文。自定义工具是它的语法。
+    pub schema: Text<'a>,
+    pub strict: bool,
+    pub form: Form,
+    pub cache: Option<Mark<'a>>,
+}
+
+pub enum Choice<'a> {
+    Auto,
+    None,
+    Required,
+    Tool(Text<'a>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Effort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub fn parse(name: &str) -> Option<Effort> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "none" => Effort::None,
+            "minimal" => Effort::Minimal,
+            "low" => Effort::Low,
+            "medium" => Effort::Medium,
+            "high" => Effort::High,
+            "xhigh" => Effort::Xhigh,
+            "max" => Effort::Max,
+            _ => return None,
+        })
+    }
+
+    /// OpenAI 的写法，最高一档叫 xhigh。
+    pub fn openai(self) -> &'static str {
+        match self {
+            Effort::None => "none",
+            Effort::Minimal => "minimal",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh | Effort::Max => "xhigh",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Reasoning {
+    pub effort: Option<Effort>,
+    pub budget: Option<u64>,
+}
+
+impl Reasoning {
+    pub fn off(&self) -> bool {
+        self.effort == Some(Effort::None) || self.budget == Some(0)
+    }
+
+    /// 只给了预算时折算成强度。档位照 pansy。
+    pub fn effort(&self) -> Option<Effort> {
+        self.effort.or_else(|| {
+            self.budget.map(|b| match b {
+                0 => Effort::None,
+                1..4096 => Effort::Low,
+                4096..16384 => Effort::Medium,
+                _ => Effort::High,
+            })
+        })
+    }
+
+    /// 只给了强度时折算成预算。
+    pub fn budget(&self) -> u64 {
+        self.budget.unwrap_or(match self.effort {
+            Some(Effort::None) => 0,
+            Some(Effort::Minimal) => 1024,
+            Some(Effort::Low) => 4096,
+            Some(Effort::Medium) | None => 10_240,
+            Some(Effort::High) => 31_999,
+            Some(Effort::Xhigh | Effort::Max) => 63_999,
+        })
+    }
+}
+
+pub enum Format<'a> {
+    Json,
+    Schema { name: Option<Text<'a>>, description: Option<Text<'a>>, schema: Text<'a>, strict: bool },
+}
+
+/// 目标协议没有的字段，在客户端协议里叫什么。
+#[derive(Clone, Copy)]
+pub enum Field {
+    Temperature,
+    TopP,
+    TopK,
+    Stop,
+    Parallel,
+    Reasoning,
+    Verbosity,
+    Tier,
+    User,
+    Format,
+    Strict,
+    Thinking,
+    Failed,
+    Orphan,
+    Unanswered,
+    FileName,
+    Choice,
+}
+
+impl Field {
+    pub fn path(self, client: u8) -> &'static str {
+        let all: [&'static str; 4] = match self {
+            Field::Temperature => ["temperature", "temperature", "temperature", "generationConfig.temperature"],
+            Field::TopP => ["top_p", "top_p", "top_p", "generationConfig.topP"],
+            Field::TopK => ["top_k", "top_k", "top_k", "generationConfig.topK"],
+            Field::Stop => ["stop", "stop", "stop_sequences", "generationConfig.stopSequences"],
+            Field::Parallel => [
+                "parallel_tool_calls",
+                "parallel_tool_calls",
+                "tool_choice.disable_parallel_tool_use",
+                "toolConfig.functionCallingConfig",
+            ],
+            Field::Reasoning => ["reasoning_effort", "reasoning", "thinking", "generationConfig.thinkingConfig"],
+            Field::Verbosity => ["verbosity", "text.verbosity", "verbosity", "verbosity"],
+            Field::Tier => ["service_tier", "service_tier", "service_tier", "service_tier"],
+            Field::User => ["user", "prompt_cache_key", "metadata.user_id", "user"],
+            Field::Format => {
+                ["response_format", "text.format", "output_config.format", "generationConfig.responseJsonSchema"]
+            }
+            Field::Strict => {
+                ["tools[].function.strict", "tools[].strict", "tools[].strict", "tools[].functionDeclarations[].strict"]
+            }
+            Field::Thinking => [
+                "messages[].reasoning_content",
+                "input[].reasoning",
+                "messages[].content[].thinking",
+                "contents[].parts[].thought",
+            ],
+            Field::Failed => [
+                "messages[].is_error",
+                "input[].is_error",
+                "messages[].content[].is_error",
+                "contents[].parts[].functionResponse.response.error",
+            ],
+            Field::Orphan => [
+                "messages[].tool_call_id",
+                "input[].call_id",
+                "messages[].content[].tool_use_id",
+                "contents[].parts[].functionResponse",
+            ],
+            Field::Unanswered => [
+                "messages[].tool_calls[]",
+                "input[].function_call",
+                "messages[].content[].tool_use",
+                "contents[].parts[].functionCall",
+            ],
+            Field::FileName => [
+                "messages[].content[].file.filename",
+                "input[].content[].filename",
+                "messages[].content[].title",
+                "contents[].parts[].inlineData.displayName",
+            ],
+            Field::Choice => ["tool_choice", "tool_choice", "tool_choice", "toolConfig.functionCallingConfig"],
+        };
+        all[usize::from(client.min(protocol::GEMINI))]
+    }
+}
+
+/// 转换时丢掉的字段。去重，至多 32 条。
+#[derive(Default)]
+pub struct Losses {
+    pub list: Vec<String>,
+    /// 前多少条已经报给主程序。
+    pub told: usize,
+}
+
+const MAX_LOSSES: usize = 32;
+
+impl Losses {
+    pub fn add(&mut self, path: &str) {
+        if self.list.len() < MAX_LOSSES && !self.list.iter().any(|p| p == path) {
+            self.list.push(path.to_owned());
+        }
+    }
+
+    /// 对象里剩下的都是没读懂的键。空值和 false 写不写都一样，不算丢失。
+    pub fn rest(&mut self, prefix: &str, fields: Fields<'_>) {
+        for (key, value) in fields.0 {
+            let blank = match &value.kind {
+                Kind::Null | Kind::Bool(false) => true,
+                Kind::List(items) => items.is_empty(),
+                Kind::Object(fields) => fields.0.is_empty(),
+                _ => false,
+            };
+            if !blank {
+                self.add(&format!("{prefix}{key}"));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Stop {
+    #[default]
+    End,
+    MaxTokens,
+    ToolUse,
+    Sequence,
+    Refusal,
+}
+
+/// `input` 含缓存读写，`output` 含推理。
+#[derive(Clone, Copy, Default)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+}
+
+impl Usage {
+    /// 流里分几次报告，每次只有一部分，取最大的。
+    pub fn merge(&mut self, other: Usage) {
+        self.input = self.input.max(other.input);
+        self.output = self.output.max(other.output);
+        self.cache_read = self.cache_read.max(other.cache_read);
+        self.cache_write = self.cache_write.max(other.cache_write);
+        self.reasoning = self.reasoning.max(other.reasoning);
+    }
+}
+
+/// 接在同角色的上一条后面，或另起一条。
+pub fn push<'a>(messages: &mut Vec<Message<'a>>, role: Role, parts: Vec<Part<'a>>) {
+    match messages.last_mut() {
+        _ if parts.is_empty() => {}
+        Some(last) if last.role == role => last.parts.extend(parts),
+        _ => messages.push(Message { role, parts }),
+    }
+}
+
+/// 只有一段时不复制。
+pub fn joined<'b>(texts: impl Iterator<Item = &'b Text<'b>>, between: &str) -> Text<'b> {
+    let mut out = Cow::Borrowed("");
+    for text in texts.filter(|t| !t.is_empty()) {
+        if out.is_empty() {
+            out = Cow::Borrowed(&**text);
+        } else {
+            let whole = out.to_mut();
+            whole.push_str(between);
+            whole.push_str(text);
+        }
+    }
+    out
+}
+
+/// `data:` 网址拆成类型和 base64。
+pub fn source_of<'a>(url: Text<'a>) -> Source<'a> {
+    let split = |url: &str| {
+        let (meta, _) = url.strip_prefix("data:")?.split_once(',')?;
+        Some((meta.strip_suffix(";base64")?.len(), meta.len()))
+    };
+    let Some((mime, meta)) = split(&url) else { return Source::Url(url) };
+    let (mime, data) = ("data:".len().."data:".len() + mime, "data:".len() + meta + 1);
+    match url {
+        Cow::Borrowed(url) => Source::Data { mime: url[mime].into(), data: url[data..].into() },
+        Cow::Owned(url) => Source::Data { mime: url[mime].to_owned().into(), data: url[data..].to_owned().into() },
+    }
+}
+
+/// 图片写成网址。
+pub fn write_url(out: &mut String, source: &Source<'_>) {
+    out.push('"');
+    match source {
+        Source::Url(url) => escape(out, url),
+        Source::Data { mime, data } => {
+            out.push_str("data:");
+            escape(out, mime);
+            out.push_str(";base64,");
+            escape(out, data);
+        }
+    }
+    out.push('"');
+}
+
+/// 字符串，或一组带 `text` 的块。
+pub fn text_of<'a>(node: Node<'a>) -> Text<'a> {
+    match node.kind {
+        Kind::Text(text) => text,
+        Kind::List(items) => {
+            let texts: Vec<Text<'a>> = items
+                .into_iter()
+                .filter_map(|item| match item.kind {
+                    Kind::Text(text) => Some(text),
+                    Kind::Object(mut fields) => fields.text("text"),
+                    _ => None,
+                })
+                .collect();
+            match <[Text<'a>; 1]>::try_from(texts) {
+                Ok([one]) => one,
+                Err(texts) => joined(texts.iter(), "\n").into_owned().into(),
+            }
+        }
+        _ => "".into(),
+    }
+}

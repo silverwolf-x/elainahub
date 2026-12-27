@@ -6,19 +6,39 @@
 
 | 工作流 | 触发 | 做什么 |
 |---|---|---|
-| `build.yml` | 推送 main、PR（都只在代码或构建文件变化时）、手动、被调用 | 检查、测试、打包 |
-| `release.yml` | 标签 `v*` | 调用 `build.yml`，再建 GitHub Release |
+| `build.yml` | 推送 s1 和 main、PR（都只在代码或构建文件变化时）、手动、被调用 | 见下面两张表 |
+| `guard.yml` | 发往 main 的 PR | 只改了文档就失败。main 的分支规则要求它通过 |
+| `release.yml` | 标签 `v*` | 调用 `build.yml`，再建 GitHub Release，同时用同一份产物跑 `gui.yml` |
+| `gui.yml` | 手动、被 `release.yml` 调用 | 四台机器分着测窗口、托盘、界面、安装包。不编译，用这个分支最近一次 build 的产物，也可以用 `-f run=编号` 指定 |
+| `real.yml` | 手动 | 装官方的 claude 和 codex，各做完一次带工具的对话，上游是假的，不用真密钥。工作流进了 main 才能触发 |
+| `soak.yml` | 手动 | 加固：攻击脚本、插件全开对全关的压测、6 分钟浸泡（`-f minutes=` 可以加长）、体积和内存，四项同时跑。用一次完整运行的产物，数字要加 `-f lto=fat`。结果见 [security.md](security.md)。工作流进了 main 才能触发 |
 
-同一分支的旧运行自动取消。只改文档的提交加 `[skip ci]`。用户下令之前不打标签。
+同一分支的旧运行自动取消。分支上只改文档的提交加 `[skip ci]`，PR 的最后一个提交不要加，不然必过的 `guard` 不会跑，合不了。用户下令之前不打标签。
 
-## 四个并行 job
+## 什么时候跑什么
 
-| job | 内容 | 产物 | 缓存 |
-|---|---|---|---|
-| `lint` | `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 无 | `lint` |
-| `test` | `cargo test` | 无 | `test` |
-| `package` | 发布构建、便携包、安装包 | zip、setup.exe | `release` |
-| `bench` | 发布参数编译 `examples/bench.rs`，不拖慢打包 | bench.exe | 读 `release`，不保存 |
+| job | 内容 | 发往 s1 的 PR | 推送 s1、手动 | 完整运行 |
+|---|---|---|---|---|
+| `lint` | 格式、全部目标的 clippy，再在一个插件都不带时查一遍。格式不对时给 fmt.patch | 跑 | 跑 | 跑 |
+| `test` | 全部测试，附不优化的 elainahub.exe | 跑 | 跑 | 跑，另加文档测试 |
+| `bare` | 一个插件都不带时的转发测试 | 跑 | 跑 | 跑 |
+| `exe`、`dll`、`bench` | 主程序、全部插件 DLL、压测程序 | 不跑 | 跑，不做 LTO | 跑，做 LTO |
+| `rest` | 默认插件逐个去掉各跑一次 clippy，分给三台机器 | 不跑 | 不跑 | 跑 |
+| `package` | 用 `exe` 和 `dll` 的产物装配便携包、插件包、安装包 | 不跑 | 不跑 | 跑 |
+
+完整运行指：发往 main 的 PR、推送 main、发布标签，或者手动加 `-f full=true`。
+
+| LTO | 用在哪 | 参数 |
+|---|---|---|
+| 不做 | 推送 s1、手动 | 16 个编译单元，增量编译，rust-lld |
+| thin | 发布以外的完整运行 | 16 个编译单元，系统链接器 |
+| fat | 发布标签，或手动加 `-f full=true -f lto=fat` | 和 `Cargo.toml` 一致，1 个编译单元 |
+
+用户拿到的程序只出自 fat。同一份源码，三台机器各测五轮，1 KB 请求经过网关的中位数：fat 是 67、68、122 微秒，thin 是 68、69、131 微秒，不做 LTO 是 78、81、142 微秒。所以 thin 的压测数字只会偏慢，不做 LTO 的数字不能用。体积分别是 9.75、11.07、11.39 MB。
+
+主程序的源码里没有按插件写的条件编译，登记表由 `build.rs` 生成。所以一个插件都不带能编译，去掉其中一个几乎必然也能编译。
+
+PR 里要拿安装包或压测程序，就手动触发一次：`gh workflow run build.yml --ref 分支名 -f full=true`。
 
 产物不再打包，`gh run download` 取不了，用 API：
 
@@ -27,12 +47,17 @@ gh api repos/silverwolf-x/elainahub/actions/runs/RUN/artifacts
 gh api repos/silverwolf-x/elainahub/actions/artifacts/ID/zip > 文件名
 ```
 
-## 公共准备步骤（`.github/actions/setup`）
+## 跨运行复用编译结果
 
-1. 关掉 8.3 短文件名。`aws-lc-sys` 用短路径登记依赖文件，缓存恢复后短名会换序号，导致它和 rustls 全部重编。
-2. runner 预装的 stable 超过 84 天（约两个版本）才 `rustup update`；标签构建总是更新。
-3. `cargo generate-lockfile`，让缓存键跟着依赖版本走。
-4. `rust-cache`：只有 main 和 PR 保存。手动触发的分支运行只读，能读到 main 的缓存。
+除 `package` 外都用 `.github/scripts/check.sh`。s1 和 main 每次推送后保存整个 `target/`，包括增量数据。PR 从最近一份接着编译，自己不保存。`rest` 读 `lint` 的缓存，`bench` 读 `exe` 的。不同 LTO 的产物不能共用，缓存分开存。
+
+- cargo 按修改时间判断要不要重编，而检出的文件时间都是现在。存缓存时用 `git ls-tree` 记下每个文件的哈希，恢复后把没变的文件和目录改回 2000 年。cargo 的 `checksum-freshness` 能做同样的事，但只有 nightly 能用。
+- 工具链单独存一份缓存，所有 job 共用，恢复到 D 盘。它在 C 盘上第一次读要十几秒。s1 和 main 推送时，如果 runner 预装的 stable 换了，就换成新的。
+- 依赖的源码不进缓存，只留 `Cargo.toml` 和入口文件。工具链、`Cargo.lock`、`Cargo.toml`、`.cargo/`、`build.yml` 或 `check.sh` 有变化时，从 `registry/cache` 重新解开。
+- PR 沿用缓存里的 `Cargo.lock`。s1 和 main 每次取最新的依赖版本。
+- 上面几样变过，并且 `target/` 超过 2.5 GB 时，从头编译，免得旧产物越积越多。
+- 测试和检查的编译参数：不优化，不带调试信息，开增量，用 rust-lld 链接。这些只写在工作流的环境变量里，不影响发布构建。
+- 每份缓存在每个分支上最多留两个，由 `prune` 删掉更旧的。
 
 ## 警告
 
@@ -42,5 +67,5 @@ gh api repos/silverwolf-x/elainahub/actions/artifacts/ID/zip > 文件名
 
 ## 构建参数
 
-- `lto = "fat"`、`codegen-units = 1`。实测 thin 在冷缓存时快 40 秒，热缓存只快 6 秒，而运行速度优先，所以保留 fat。
+- 发布用 `lto = "fat"`、`codegen-units = 1`：体积最小，速度和 thin 相同或略快。代价是只重编主程序也要约 140 秒，thin 是 53 秒。
 - TLS 用 rustls 的 aws-lc-rs 后端，带后量子密钥交换。它比 ring 大约多 0.96 MB。

@@ -1,0 +1,162 @@
+id = "ft-anchor"
+version = "0.1.0"
+order = 1020
+default = false
+tick = true
+name = { zh = "和自己的过去比", en = "Compare with the past" }
+about = { zh = "被动部分只查已有记录，不花钱：比较近 7 天和之前 30 天的中位数。主动部分在账号页点按钮才跑：向这个账号发 40 道现场出的算术和字符串题，比较正确率。它只能看出大的下降，看不出小于约 18 个百分点的变化，也不能说明下降的原因。", en = "The passive part only reads existing records and costs nothing: medians of the last 7 days against the 30 days before. The active part runs only when you press a button on the account page: 40 freshly made arithmetic and string questions go to that account and accuracy is compared. It only sees large drops, nothing under about 18 percentage points, and does not explain why." }
+
+[[source]]
+repo = "https://github.com/HoneyMeta/ccfingerprint"
+commit = "12c8a64d16a749f0b5b24dce70beccc4ca5c7cca"
+path = "src/iq.js, src/baseline.js"
+license = "MIT"
+how = { zh = "改写了乘法、进制、数字母、排序四种出题方法和答案格式。固定基线再复查、给出最小可检出降幅是它的思路，公式按卡 62 简化", en = "Rewrote four kinds of questions (multiplication, number bases, letter counting, sorting) and the answer format. Fixing a baseline, checking again and stating the smallest visible drop are its ideas; the formula is simplified per card 62" }
+
+[[setting]]
+key = "model"
+type = "text"
+default = ""
+label = { zh = "测哪个模型（上游的名字）。空着就用这个账号最近 7 天用得最多的", en = "Model to test (upstream name). Empty: the one this account used most in the last 7 days" }
+
+[[setting]]
+key = "protocol"
+type = "choice"
+choices = ["auto", "responses", "chat", "messages", "gemini"]
+default = "auto"
+label = { zh = "记基线走哪个接口。auto 是平时用的那个", en = "API used for the baseline. auto is the usual one" }
+
+# 记基线和复查各一行，永久保留。最近一条做完的 pin 就是基线。
+[[table]]
+columns = [
+    "time_ms int", "channel_id int", "account_id int", "model text", "protocol int", "kind text", "version int",
+    "state text", "sent int", "answered int", "right_n int", "failed int", "tokens_in int", "tokens_out int",
+    "base_right int", "base_answered int", "base_ms int", "gap real", "error text",
+]
+key = ["time_ms", "account_id"]
+
+[[action]]
+id = "pin"
+slot = "account"
+label = { zh = "记基线", en = "Pin baseline" }
+confirm = { zh = "会向这个账号发 40 个请求并计费，用它最近 7 天用得最多的模型，或插件设置里填的。输入共约 6 千 token；输出估计 2 千到 6 万，每题上限 4096，最多 16 万。ChatGPT 登录不收上限参数，输出没有封顶。同时发 2 个，失败超过 4 个就停。", en = "Sends 40 billed requests to this account, using the model it used most in the last 7 days or the one in the plugin settings. About 6,000 input tokens in total. Output is estimated at 2,000 to 60,000, capped at 4,096 per question, 160,000 at most. ChatGPT logins do not accept a cap, so output is not limited there. Two at a time, stops after more than 4 failures." }
+
+[[action]]
+id = "check"
+slot = "account"
+label = { zh = "复查", en = "Check again" }
+confirm = { zh = "会向这个账号发 40 个请求并计费，用记基线时的模型和接口，题目是新的。输入共约 6 千 token；输出估计 2 千到 6 万，每题上限 4096，最多 16 万。ChatGPT 登录不收上限参数，输出没有封顶。同时发 2 个，失败超过 4 个就停。", en = "Sends 40 billed requests to this account with the baseline's model and API and new questions. About 6,000 input tokens in total. Output is estimated at 2,000 to 60,000, capped at 4,096 per question, 160,000 at most. ChatGPT logins do not accept a cap, so output is not limited there. Two at a time, stops after more than 4 failures." }
+
+[[action]]
+id = "stop"
+slot = "account"
+label = { zh = "中止锚点测试", en = "Stop anchor test" }
+
+[[view]]
+slot = "account"
+label = { zh = "锚点：现场出题，和自己的基线比正确率", en = "Anchor: fresh questions, accuracy against your own baseline" }
+sql = """
+SELECT time_ms AS time, model,
+  CASE WHEN state <> 'done' THEN state WHEN kind = 'pin' THEN iif(version = 1, 'pinned', 'old')
+    WHEN base_share - share >= gap / 100 THEN 'lower' WHEN share - base_share >= gap / 100 THEN 'higher' ELSE 'same' END AS verdict,
+  share, base_share, iif(gap IS NULL, NULL, round((share - base_share) * 100, 1)) AS points, round(gap, 1) AS gap, answered, right_n, failed, sent,
+  tokens_in, tokens_out, nullif(error, '') AS error
+FROM (SELECT *, right_n * 1.0 / nullif(answered, 0) AS share, base_right * 1.0 / nullif(base_answered, 0) AS base_share FROM ft_anchor) WHERE account_id = ?1 ORDER BY time_ms DESC LIMIT 20"""
+columns = [
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "verdict", kind = "tag", label = { zh = "结果", en = "Result" }, values = { pinned = { zh = "基线", en = "Baseline" }, old = { zh = "旧题型的基线，已作废", en = "Baseline of older questions, no longer valid" }, lower = { zh = "比基线低", en = "Below the baseline" }, higher = { zh = "比基线高", en = "Above the baseline" }, same = { zh = "没看出变化（更小的变化看不出来）", en = "No visible change (smaller ones go unseen)" }, running = { zh = "正在进行", en = "Running" }, void = { zh = "失败太多或一直没有回音，作废，不下结论", en = "Too many failures or no replies, void" }, stopped = { zh = "你中止了，不下结论", en = "Stopped by you, no verdict" }, interrupted = { zh = "程序关过，中断了。可能已花掉一部分", en = "Interrupted by a restart, some of it may be spent" } } },
+    { key = "share", kind = "percent", label = { zh = "正确率", en = "Accuracy" }, empty = { zh = "", en = "" } },
+    { key = "base_share", kind = "percent", label = { zh = "基线正确率", en = "Baseline accuracy" }, empty = { zh = "", en = "" } },
+    { key = "points", kind = "number", label = { zh = "比基线高几个百分点", en = "Points above the baseline" }, empty = { zh = "", en = "" } },
+    { key = "gap", kind = "number", label = { zh = "看不出小于这么多点的变化", en = "Changes under this many points go unseen" }, empty = { zh = "", en = "" } },
+    { key = "answered", kind = "number", label = { zh = "有回答的题", en = "Answered" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "right_n", kind = "number", label = { zh = "答对", en = "Correct" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "failed", kind = "number", label = { zh = "失败的请求", en = "Failed requests" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "sent", kind = "number", label = { zh = "发出的请求", en = "Requests sent" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "tokens_in", kind = "number", label = { zh = "输入 token", en = "Input tokens" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "tokens_out", kind = "number", label = { zh = "输出 token", en = "Output tokens" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "error", kind = "text", label = { zh = "最后一次失败", en = "Last failure" }, empty = { zh = "", en = "" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "锚点：现场出题，和自己的基线比正确率", en = "Anchor: fresh questions, accuracy against your own baseline" }
+sql = """
+SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel,
+  (SELECT name FROM label WHERE kind = 1 AND label.id = account_id) AS account,
+  time_ms AS time, model,
+  CASE WHEN state <> 'done' THEN state WHEN kind = 'pin' THEN iif(version = 1, 'pinned', 'old')
+    WHEN base_share - share >= gap / 100 THEN 'lower' WHEN share - base_share >= gap / 100 THEN 'higher' ELSE 'same' END AS verdict,
+  share, base_share, iif(gap IS NULL, NULL, round((share - base_share) * 100, 1)) AS points, round(gap, 1) AS gap, answered, right_n, failed, sent,
+  tokens_in, tokens_out, nullif(error, '') AS error
+FROM (SELECT *, right_n * 1.0 / nullif(answered, 0) AS share, base_right * 1.0 / nullif(base_answered, 0) AS base_share FROM ft_anchor) ORDER BY time_ms DESC LIMIT 200"""
+columns = [
+    { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
+    { key = "account", kind = "text", label = { zh = "账号", en = "Account" } },
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+    { key = "verdict", kind = "tag", label = { zh = "结果", en = "Result" }, values = { pinned = { zh = "基线", en = "Baseline" }, old = { zh = "旧题型的基线，已作废", en = "Baseline of older questions, no longer valid" }, lower = { zh = "比基线低", en = "Below the baseline" }, higher = { zh = "比基线高", en = "Above the baseline" }, same = { zh = "没看出变化（更小的变化看不出来）", en = "No visible change (smaller ones go unseen)" }, running = { zh = "正在进行", en = "Running" }, void = { zh = "失败太多或一直没有回音，作废，不下结论", en = "Too many failures or no replies, void" }, stopped = { zh = "你中止了，不下结论", en = "Stopped by you, no verdict" }, interrupted = { zh = "程序关过，中断了。可能已花掉一部分", en = "Interrupted by a restart, some of it may be spent" } } },
+    { key = "share", kind = "percent", label = { zh = "正确率", en = "Accuracy" }, empty = { zh = "", en = "" } },
+    { key = "base_share", kind = "percent", label = { zh = "基线正确率", en = "Baseline accuracy" }, empty = { zh = "", en = "" } },
+    { key = "points", kind = "number", label = { zh = "比基线高几个百分点", en = "Points above the baseline" }, empty = { zh = "", en = "" } },
+    { key = "gap", kind = "number", label = { zh = "看不出小于这么多点的变化", en = "Changes under this many points go unseen" }, empty = { zh = "", en = "" } },
+    { key = "answered", kind = "number", label = { zh = "有回答的题", en = "Answered" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "right_n", kind = "number", label = { zh = "答对", en = "Correct" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "failed", kind = "number", label = { zh = "失败的请求", en = "Failed requests" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "sent", kind = "number", label = { zh = "发出的请求", en = "Requests sent" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "tokens_in", kind = "number", label = { zh = "输入 token", en = "Input tokens" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "tokens_out", kind = "number", label = { zh = "输出 token", en = "Output tokens" }, empty = { zh = "没有记录", en = "Not recorded" } },
+    { key = "error", kind = "text", label = { zh = "最后一次失败", en = "Last failure" }, empty = { zh = "", en = "" } },
+]
+
+# 阈值：两段各至少 30 条，中位数之比不大于 0.5 或不小于 2。输出速度不算推理 token，生成不到 100 毫秒的不算。
+[[view]]
+slot = "page"
+label = { zh = "近 7 天比之前 30 天（中位数）。有变化多半是你的任务变了", en = "Last 7 days against the 30 days before (medians). A change most often means your tasks changed" }
+sql = """
+WITH f AS (
+  SELECT f.channel_id, f.account_id, f.model_sent AS model, ifnull(f.effort_sent, '') AS effort,
+    f.time_ms >= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 604800000 AS recent, f.reasoning_tokens AS reasoning, f.ttft_ms AS ttft,
+    CASE WHEN a.usage_state = 0 AND a.out_tokens > a.out_reasoning AND f.duration_ms - f.ttft_ms >= 100
+      THEN (a.out_tokens - a.out_reasoning) * 1000.0 / (f.duration_ms - f.ttft_ms) END AS speed,
+    CASE WHEN f.cache_read IS NOT NULL THEN
+      a.in_cache_read * 1.0 / nullif(a.in_uncached + a.in_cache_read + a.in_cache_write, 0) END AS cached
+  FROM ft_facts f JOIN attempt a ON a.request_id = f.request_id AND a.seq = f.seq
+  WHERE f.time_ms >= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 3196800000 AND f.status BETWEEN 200 AND 299 AND f.partial = 0
+    AND ifnull(f.kind, '') NOT IN ('count_tokens', 'models')),
+v AS (
+  SELECT channel_id, account_id, model, effort, recent, 'reasoning' AS metric, reasoning AS value FROM f
+  UNION ALL SELECT channel_id, account_id, model, effort, recent, 'ttft', ttft FROM f
+  UNION ALL SELECT channel_id, account_id, model, effort, recent, 'speed', speed FROM f
+  UNION ALL SELECT channel_id, account_id, model, effort, recent, 'cached', cached FROM f),
+r AS (
+  SELECT *, row_number() OVER (PARTITION BY channel_id, account_id, model, effort, metric, recent ORDER BY value) AS nth,
+    count(*) OVER (PARTITION BY channel_id, account_id, model, effort, metric, recent) AS n
+  FROM v WHERE value IS NOT NULL),
+m AS (
+  SELECT channel_id, account_id, model, effort, metric,
+    ifnull(max(n) FILTER (WHERE recent), 0) AS n_new, ifnull(max(n) FILTER (WHERE NOT recent), 0) AS n_old,
+    avg(value) FILTER (WHERE recent) AS mid_new, avg(value) FILTER (WHERE NOT recent) AS mid_old
+  FROM r WHERE nth IN ((n + 1) / 2, n / 2 + 1) GROUP BY channel_id, account_id, model, effort, metric)
+SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel,
+  (SELECT name FROM label WHERE kind = 1 AND label.id = account_id) AS account,
+  model, nullif(effort, '') AS effort, metric,
+  CASE WHEN n_new < 30 OR n_old < 30 THEN 'few' WHEN mid_new = mid_old THEN 'steady'
+    WHEN mid_old = 0 OR mid_new / mid_old <= 0.5 OR mid_new / mid_old >= 2 THEN 'changed' ELSE 'steady' END AS verdict,
+  round(mid_new / nullif(mid_old, 0), 2) AS ratio, round(mid_new, 3) AS mid_new, round(mid_old, 3) AS mid_old, n_new, n_old
+FROM m ORDER BY verdict = 'changed' DESC, verdict = 'few', n_new DESC, channel_id, account_id, model, effort, metric"""
+columns = [
+    { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
+    { key = "account", kind = "text", label = { zh = "账号", en = "Account" } },
+    { key = "model", kind = "text", label = { zh = "发出的模型", en = "Model sent" } },
+    { key = "effort", kind = "text", label = { zh = "强度", en = "Effort" }, empty = { zh = "未指定", en = "Not set" } },
+    { key = "metric", kind = "tag", label = { zh = "比什么", en = "Metric" }, values = { reasoning = { zh = "推理 token", en = "Reasoning tokens" }, ttft = { zh = "首字时间，毫秒", en = "First content, ms" }, speed = { zh = "输出速度，token/秒", en = "Output tokens per second" }, cached = { zh = "缓存读占输入的比例", en = "Share of input read from cache" } } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { changed = { zh = "有变化（可能是你的任务变了）", en = "Changed (your tasks may have changed)" }, steady = { zh = "没有大的变化", en = "No large change" }, few = { zh = "样本不足，两段各要 30 条", en = "Not enough samples, 30 needed in each period" } } },
+    { key = "ratio", kind = "number", label = { zh = "倍数", en = "Ratio" }, empty = { zh = "", en = "" } },
+    { key = "mid_new", kind = "number", label = { zh = "近 7 天中位数", en = "Median, last 7 days" }, empty = { zh = "没有", en = "None" } },
+    { key = "mid_old", kind = "number", label = { zh = "之前 30 天中位数", en = "Median, 30 days before" }, empty = { zh = "没有", en = "None" } },
+    { key = "n_new", kind = "number", label = { zh = "近 7 天条数", en = "Samples, last 7 days" } },
+    { key = "n_old", kind = "number", label = { zh = "之前 30 天条数", en = "Samples, 30 days before" } },
+]
+needs = ["ft-facts"]

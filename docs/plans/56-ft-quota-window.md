@@ -11,7 +11,7 @@
 - 现状 `health.rs` 只存百分比字符串，没有重置时间，不参与选路。
 
 ## 选择
-从每次响应头读，零额外请求。读 `anthropic-ratelimit-unified-{5h,7d}-{utilization,reset}`、`x-codex-{primary,secondary}-{used-percent,window-minutes,reset-at}`。结构 `{used_permille:u16, reset_at:i64, seen_at:i64}`，每账号最多 2 个。
+从每次响应头读，零额外请求。读 `anthropic-ratelimit-unified-{5h,7d}-{utilization,reset}`、`x-codex-{primary,secondary}-{used-percent,window-minutes,reset-at}`。结构 `{used_permille:u16, reset_at:i64, seen_at:i64}`，每账号最多记 8 个，满了换掉重置时间最早的。
 选路：任一窗口 ≥95% 且未过重置时间，且**同层**还有别的可用候选，则回避（计划语义）。过了重置时间视为未知。键为账号；多账号落地前为渠道。
 放弃：主动查额度接口；跨层下沉（计划明确不做）。
 

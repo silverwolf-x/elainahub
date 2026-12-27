@@ -1,0 +1,21 @@
+id = "ft-affinity"
+version = "0.1.0"
+order = 300
+name = { zh = "粘性会话", en = "Sticky sessions" }
+about = { zh = "同一个会话一直用同一个账号，提示词缓存不浪费。那个账号用不了时换一个，之后留在新账号。", en = "Keeps a session on one account so its prompt cache is reused. If that account is unavailable, the session moves and stays on the new one." }
+default = true
+
+[[setting]]
+key = "minutes"
+type = "int"
+default = 60
+min = 1
+max = 1440
+label = { zh = "会话多少分钟没有请求就忘掉它的账号", en = "Forget a session's account after this many idle minutes" }
+
+[[source]]
+repo = "https://github.com/caidaoli/ccLoad"
+commit = "86c91c586a019be2e9c5486e4844c08ce328b5f3"
+path = "internal/app/session_affinity.go"
+license = "MIT"
+how = { zh = "思路：成功后才绑定，只在最高可用层内有效，1 小时", en = "Idea: bind only after success, valid only in the highest usable tier, for 1 hour" }

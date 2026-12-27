@@ -7,3 +7,8 @@ description = "elainahub 插件契约"
 
 [lib]
 doctest = false
+
+# 几个插件共用、别的插件用不到的代码。要用的在自己的依赖里打开。
+[features]
+clock = []
+xpress = []

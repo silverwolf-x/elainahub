@@ -1,0 +1,11 @@
+# 依据（2026-12-27 查）：
+# - https://aistudio.google.com/api-reference
+id = "gemini"
+name = "Google Gemini"
+base_url = "https://generativelanguage.googleapis.com"
+hosts = ["googleapis.com"]
+models = ["gemini"]
+auth_header = "x-goog-api-key"
+
+[endpoints]
+gemini = "https://generativelanguage.googleapis.com/v1beta"

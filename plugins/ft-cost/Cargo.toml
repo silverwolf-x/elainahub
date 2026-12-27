@@ -1,0 +1,19 @@
+[package]
+name = "ft-cost"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "按公开价估算花费"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk", features = ["clock"] }
+serde_json = "1"
+
+[build-dependencies]
+serde_json = "1"

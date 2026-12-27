@@ -1,0 +1,115 @@
+//! `GET /api/state`：界面一次拿全的数据。里面没有任何密钥。
+use serde_json::{Value, json};
+
+use super::hidden;
+use crate::accounts::key_tail;
+use crate::config::{Channel, Role};
+use crate::discover;
+use crate::types::{ChannelView, Quota, Secret};
+use crate::upstream::mask_proxy;
+use crate::{App, sqlite};
+
+pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
+    let accounts = app.pool.views(channel.id);
+    let mut discovery = channel.discovery.clone();
+    for window in accounts.iter().flat_map(|a| &a.windows) {
+        let value = format!("{:.0}%", f64::from(window.used_permille) / 10.0);
+        match discovery.quota.iter_mut().find(|q| q.label == window.label) {
+            Some(q) => q.value = value,
+            None => discovery.quota.push(Quota { label: window.label.clone(), value }),
+        }
+    }
+    let hidden = channel.hidden.iter().map(|check| {
+        let today = accounts.iter().find(|a| a.id == check.account).map_or(0, |a| a.requests);
+        hidden::view(check, today)
+    });
+    ChannelView {
+        id: channel.id,
+        name: channel.name.clone(),
+        enabled: channel.enabled,
+        priority: channel.priority,
+        weight: channel.weight,
+        strategy: channel.strategy,
+        sticky: channel.sticky,
+        proxy: mask_proxy(&channel.proxy),
+        discovery,
+        aliases: channel.aliases.clone(),
+        base_url: channel.base_url.clone(),
+        preset: channel.preset.clone(),
+        allow_private: channel.allow_private,
+        price_permille: channel.price_permille,
+        hidden: hidden.collect(),
+        accounts,
+    }
+}
+
+fn clients(app: &App) -> Vec<Value> {
+    let config = app.config();
+    let view = |c: &crate::config::ClientConfig| {
+        let key = match app.secrets.resolve(&c.key) {
+            Some(Secret::ApiKey(key)) => Some(key),
+            _ => None,
+        };
+        json!({
+            "id": c.id,
+            "models": c.models,
+            "enabled": c.enabled,
+            "role": if c.role == Role::Detector { "detector" } else { "inference" },
+            "key_tail": key.as_deref().map(key_tail).unwrap_or_default(),
+            // false 时密钥解不开，要重新生成。
+            "usable": key.is_some(),
+        })
+    };
+    config.clients.iter().map(view).collect()
+}
+
+/// 概览的数字，实时接口也推这一份。
+pub(super) fn totals(app: &App) -> Value {
+    let counters = app.store.counters();
+    json!({
+        "dropped": counters.dropped,
+        "write_errors": counters.write_errors,
+        "truncated_bytes": counters.truncated_bytes,
+        "disk_bytes": counters.disk_bytes,
+        "stats": app.store.stats(),
+    })
+}
+
+pub(super) fn state(app: &App) -> Value {
+    let config = app.config();
+    let preset = |p: &discover::Preset| {
+        json!({
+            "id": p.id,
+            "name": p.name,
+            "base_url": p.base_url,
+            "allow_private": p.allow_private,
+        })
+    };
+    let channels: Vec<ChannelView> = config.channels.iter().map(|c| channel(app, c)).collect();
+    let mut state = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "revision": config.revision,
+        "listen": config.listen,
+        // 实际监听的地址。和 listen 不同说明端口被占，或改了还没重启。
+        "address": app.addr.to_string(),
+        "allowed_hosts": config.allowed_hosts,
+        "proxy": mask_proxy(&config.proxy),
+        "replay_unknown": config.replay_unknown,
+        "close_to_tray": config.close_to_tray,
+        "storage": config.storage,
+        "uptime_s": app.started.elapsed().as_secs(),
+        "sqlite": sqlite::version(),
+        "data_dir": app.data_dir.display().to_string(),
+        "presets": discover::presets().iter().map(preset).collect::<Vec<_>>(),
+        "channels": channels,
+        "clients": clients(app),
+        "models": config.models,
+        "plugins": app.snapshot().plugins.listed(),
+        "plugins_paused": app.snapshot().plugins.paused(),
+        "banners": app.notices.list(),
+    });
+    if let (Some(all), Value::Object(totals)) = (state.as_object_mut(), totals(app)) {
+        all.extend(totals);
+    }
+    state
+}

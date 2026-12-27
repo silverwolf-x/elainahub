@@ -1,0 +1,36 @@
+id = "quota-forecast"
+version = "0.1.0"
+order = 1110
+name = { zh = "额度耗尽预测", en = "Quota forecast" }
+about = { zh = "按最近 30 分钟的速率，估计 Claude 和 Codex 账号的额度大约什么时候用完。只看上游响应头，不发请求，不影响选路。用量是突发的，结果只是量级。", en = "Estimates when a Claude or Codex account runs out of quota at the rate of the last 30 minutes. It only reads response headers, sends nothing and does not affect routing. Usage comes in bursts, so this is a rough figure." }
+
+[[source]]
+repo = "https://github.com/cpamp-hq/cpamp"
+commit = "0b7a8c15a198f840da35a5f7fcde92069b270585"
+path = "apps/manager-server/internal/usage/claude_quota_headers.go"
+license = "MIT"
+how = { zh = "思路：额度头的名字和有效范围。代码是自己写的", en = "Idea: names and valid ranges of the quota headers. The code is our own" }
+
+# 每个账号的每个窗口只留最新的一次估计。empty_ms 是 0 表示还估不出来。
+[[table]]
+columns = ["account int", "quota text", "time_ms int", "used real", "reset_ms int", "empty_ms int", "points int", "span_ms int"]
+key = ["account", "quota"]
+keep_days = 8
+
+[[view]]
+slot = "account"
+label = { zh = "按最近速率，约什么时候用完", en = "Runs out at about, at the recent rate" }
+sql = """
+SELECT quota, used, CASE WHEN reset_ms = 0 OR empty_ms < reset_ms THEN empty_ms END AS empty,
+  nullif(reset_ms, 0) AS reset, CASE WHEN reset_ms = 0 THEN 'unknown' WHEN empty_ms < reset_ms THEN 'early' ELSE 'enough' END AS note,
+  span_ms / 60000 AS span
+FROM ft_quota_forecast, (SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000 AS now)
+WHERE account = ?1 AND empty_ms > 0 AND time_ms > now - 1800000 AND (reset_ms = 0 OR reset_ms > now) ORDER BY quota"""
+columns = [
+    { key = "quota", kind = "text", label = { zh = "窗口", en = "Window" } },
+    { key = "used", kind = "percent", label = { zh = "已用", en = "Used" } },
+    { key = "empty", kind = "time", label = { zh = "约用完", en = "Runs out at about" }, empty = { zh = "重置前用不完", en = "Not before the reset" } },
+    { key = "reset", kind = "time", label = { zh = "重置", en = "Resets" }, empty = { zh = "未知", en = "Unknown" } },
+    { key = "note", kind = "tag", label = { zh = "提醒", en = "Note" }, values = { early = { zh = "约在重置前用完", en = "Runs out before the reset", tone = "warn" }, enough = { zh = "够用到重置", en = "Lasts until the reset" }, unknown = { zh = "不知道何时重置", en = "Reset time unknown" } } },
+    { key = "span", kind = "number", label = { zh = "依据最近几分钟", en = "Based on the last minutes" } },
+]

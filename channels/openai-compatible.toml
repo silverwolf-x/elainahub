@@ -1,0 +1,4 @@
+# 没有官方文档可查：地址由用户填，协议靠探测。
+id = "openai-compatible"
+name = "通用 OpenAI 兼容"
+auth_header = "bearer"

@@ -1,7 +1,10 @@
 //! 系统自带 `winsqlite3.dll` 的薄封装。一个连接只在一个线程上用。
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 mod ffi {
     use super::{c_char, c_int, c_void};
@@ -14,6 +17,13 @@ mod ffi {
         pub fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
         pub fn sqlite3_errmsg(db: *mut c_void) -> *const c_char;
         pub fn sqlite3_changes(db: *mut c_void) -> c_int;
+        pub fn sqlite3_get_autocommit(db: *mut c_void) -> c_int;
+        pub fn sqlite3_progress_handler(
+            db: *mut c_void,
+            every: c_int,
+            check: Option<unsafe extern "system" fn(*mut c_void) -> c_int>,
+            ctx: *mut c_void,
+        );
         pub fn sqlite3_exec(
             db: *mut c_void,
             sql: *const c_char,
@@ -31,6 +41,7 @@ mod ffi {
         pub fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
         pub fn sqlite3_step(stmt: *mut c_void) -> c_int;
         pub fn sqlite3_reset(stmt: *mut c_void) -> c_int;
+        pub fn sqlite3_clear_bindings(stmt: *mut c_void) -> c_int;
         pub fn sqlite3_bind_null(stmt: *mut c_void, at: c_int) -> c_int;
         pub fn sqlite3_bind_int64(stmt: *mut c_void, at: c_int, value: i64) -> c_int;
         pub fn sqlite3_bind_double(stmt: *mut c_void, at: c_int, value: f64) -> c_int;
@@ -55,11 +66,35 @@ const OPEN_READWRITE_CREATE: c_int = 2 | 4;
 const OPEN_NOMUTEX: c_int = 0x8000;
 /// 让 SQLite 在绑定时复制一份。
 const TRANSIENT: isize = -1;
+/// 每执行这么多条虚拟机指令看一次时间，约合几十微秒。
+const STEPS_PER_CHECK: c_int = 4096;
+/// 一个连接至多留这么多条编译好的语句。满了就全部丢掉重来：平时只有三十来条，满了说明有插件在拼语句。
+const MAX_KEPT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbError {
     pub code: i32,
     pub message: String,
+}
+
+impl DbError {
+    pub fn new(code: i32, message: impl Into<String>) -> DbError {
+        DbError { code, message: message.into() }
+    }
+
+    /// 别的连接占着，过一会儿就好。
+    pub fn is_busy(&self) -> bool {
+        matches!(self.code & 0xff, 5 | 6)
+    }
+
+    /// 和数据内容无关的失败：权限、内存、只读、读写错误、磁盘满、打不开、文件损坏。逐条重试没有用。
+    pub fn is_environment(&self) -> bool {
+        self.is_busy() || self.is_corrupt() || matches!(self.code & 0xff, 3 | 7 | 8 | 10 | 13 | 14 | 15 | 23)
+    }
+
+    pub fn is_corrupt(&self) -> bool {
+        matches!(self.code & 0xff, 11 | 26)
+    }
 }
 
 impl std::fmt::Display for DbError {
@@ -84,7 +119,11 @@ pub fn version() -> &'static str {
     unsafe { CStr::from_ptr(ffi::sqlite3_libversion()) }.to_str().unwrap_or("未知")
 }
 
-pub struct Db(*mut c_void);
+pub struct Db {
+    raw: *mut c_void,
+    /// 编译好、现在没人用的语句。
+    kept: RefCell<HashMap<Box<str>, *mut c_void>>,
+}
 
 // SAFETY: `Db` is not `Sync`, so a connection is only ever used by the thread that owns it.
 unsafe impl Send for Db {}
@@ -102,10 +141,10 @@ impl Db {
         // SAFETY: `name` outlives the call and `raw` is a valid out pointer.
         let code = unsafe { ffi::sqlite3_open_v2(name.as_ptr(), &mut raw, flags, ptr::null()) };
         // Even a failed open returns a handle that has to be closed, which `Db` does on drop.
-        let db = Db(raw);
+        let db = Db { raw, kept: RefCell::default() };
         db.check(code)?;
         // SAFETY: the handle is open.
-        db.check(unsafe { ffi::sqlite3_busy_timeout(db.0, 5000) })?;
+        db.check(unsafe { ffi::sqlite3_busy_timeout(db.raw, 5000) })?;
         Ok(db)
     }
 
@@ -115,7 +154,7 @@ impl Db {
 
     fn error(&self, code: c_int) -> DbError {
         // SAFETY: errmsg accepts a null handle and always returns a NUL-terminated string.
-        let message = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(self.0)) }.to_string_lossy().into_owned();
+        let message = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(self.raw)) }.to_string_lossy().into_owned();
         DbError { code, message }
     }
 
@@ -123,25 +162,102 @@ impl Db {
     pub fn exec(&self, sql: &str) -> Result<(), DbError> {
         let sql = c_text(sql)?;
         // SAFETY: the handle is open and `sql` outlives the call.
-        self.check(unsafe { ffi::sqlite3_exec(self.0, sql.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null_mut()) })
+        self.check(unsafe { ffi::sqlite3_exec(self.raw, sql.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null_mut()) })
     }
 
     pub fn prepare(&self, sql: &str) -> Result<Stmt<'_>, DbError> {
         let len = c_int::try_from(sql.len()).map_err(|_| DbError { code: TOO_BIG, message: "语句太长".into() })?;
         let mut raw = ptr::null_mut();
         // SAFETY: `sql` outlives the call and its length is given.
-        let code = unsafe { ffi::sqlite3_prepare_v2(self.0, sql.as_ptr().cast(), len, &mut raw, ptr::null_mut()) };
+        let code = unsafe { ffi::sqlite3_prepare_v2(self.raw, sql.as_ptr().cast(), len, &mut raw, ptr::null_mut()) };
         self.check(code)?;
         if raw.is_null() {
             return Err(DbError { code: MISUSE, message: "语句是空的".into() });
         }
-        Ok(Stmt { raw, db: self })
+        Ok(Stmt { raw, db: self, keep: None })
+    }
+
+    /// 和 `prepare` 一样，但用完留给下一次，同一句不再编译。给每个请求都要执行的语句用。
+    /// 表结构变了由 SQLite 自己重新编译。
+    pub fn cached(&self, sql: &str) -> Result<Stmt<'_>, DbError> {
+        if let Some((sql, raw)) = self.kept.borrow_mut().remove_entry(sql) {
+            return Ok(Stmt { raw, db: self, keep: Some(sql) });
+        }
+        let mut stmt = self.prepare(sql)?;
+        stmt.keep = Some(sql.into());
+        Ok(stmt)
+    }
+
+    fn forget(&self) {
+        // SAFETY: the statements in the map are ours, and nobody is using them.
+        self.kept.borrow_mut().drain().for_each(|(_, raw)| unsafe {
+            ffi::sqlite3_finalize(raw);
+        });
+    }
+
+    /// 执行一条写语句。
+    pub fn run(&self, sql: &str, values: &[Value<'_>]) -> Result<(), DbError> {
+        self.prepare(sql)?.run(values)
+    }
+
+    /// 查询全部行，每行交给 `each`。
+    pub fn rows<T>(
+        &self,
+        sql: &str,
+        values: &[Value<'_>],
+        mut each: impl FnMut(&Stmt<'_>) -> T,
+    ) -> Result<Vec<T>, DbError> {
+        let mut stmt = self.prepare(sql)?;
+        stmt.bind_all(values)?;
+        let mut out = Vec::new();
+        while stmt.step()? {
+            out.push(each(&stmt));
+        }
+        Ok(out)
+    }
+
+    /// 第一行第一列。没有行或是 NULL 时为 0。
+    pub fn int(&self, sql: &str, values: &[Value<'_>]) -> Result<i64, DbError> {
+        let mut stmt = self.prepare(sql)?;
+        stmt.bind_all(values)?;
+        Ok(if stmt.step()? { stmt.int(0) } else { 0 })
+    }
+
+    pub fn busy_timeout(&self, limit: Duration) -> Result<(), DbError> {
+        let ms = c_int::try_from(limit.as_millis()).unwrap_or(c_int::MAX);
+        // SAFETY: the handle is open.
+        self.check(unsafe { ffi::sqlite3_busy_timeout(self.raw, ms) })
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        // SAFETY: the handle is open.
+        unsafe { ffi::sqlite3_get_autocommit(self.raw) == 0 }
+    }
+
+    /// 里面的语句总共超过 `limit` 就中断，返回 `SQLITE_INTERRUPT`。
+    pub fn bounded<T>(&self, limit: Duration, work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
+        unsafe extern "system" fn late(end: *mut c_void) -> c_int {
+            // SAFETY: `end` points to the Instant below, which outlives the handler.
+            c_int::from(Instant::now() >= unsafe { *end.cast::<Instant>() })
+        }
+        struct Clear<'a>(&'a Db);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                // SAFETY: the handle is open; a null callback removes the handler.
+                unsafe { ffi::sqlite3_progress_handler(self.0.raw, 0, None, ptr::null_mut()) };
+            }
+        }
+        let mut end = Instant::now() + limit;
+        // SAFETY: the handle is open, and `Clear` removes the handler before `end` goes away.
+        unsafe { ffi::sqlite3_progress_handler(self.raw, STEPS_PER_CHECK, Some(late), (&raw mut end).cast()) };
+        let _clear = Clear(self);
+        work(self)
     }
 
     /// 上一条写语句改了几行。
     pub fn changes(&self) -> i32 {
         // SAFETY: the handle is open.
-        unsafe { ffi::sqlite3_changes(self.0) }
+        unsafe { ffi::sqlite3_changes(self.raw) }
     }
 
     /// 出错就整个回滚。
@@ -149,7 +265,10 @@ impl Db {
         self.exec("BEGIN IMMEDIATE")?;
         let result = work(&Tx(self)).and_then(|value| self.exec("COMMIT").map(|()| value));
         result.map_err(|mut error| {
-            if let Err(e) = self.exec("ROLLBACK") {
+            // 磁盘满这类错误，SQLite 自己已经回滚了。
+            if self.in_transaction()
+                && let Err(e) = self.exec("ROLLBACK")
+            {
                 error.message = format!("{}；回滚也失败：{}", error.message, e.message);
             }
             error
@@ -159,8 +278,9 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
+        self.forget();
         // SAFETY: the handle is ours and closed once; close_v2 accepts null.
-        unsafe { ffi::sqlite3_close_v2(self.0) };
+        unsafe { ffi::sqlite3_close_v2(self.raw) };
     }
 }
 
@@ -178,6 +298,8 @@ impl std::ops::Deref for Tx<'_> {
 pub struct Stmt<'a> {
     raw: *mut c_void,
     db: &'a Db,
+    /// 用完留着时是它的原文。
+    keep: Option<Box<str>>,
 }
 
 impl Stmt<'_> {
@@ -207,11 +329,16 @@ impl Stmt<'_> {
         }
     }
 
-    /// 绑定全部参数，执行到底，再复位，供反复使用的写语句。
-    pub fn run(&mut self, values: &[Value<'_>]) -> Result<(), DbError> {
+    pub fn bind_all(&mut self, values: &[Value<'_>]) -> Result<(), DbError> {
         for (at, value) in (1..).zip(values) {
             self.bind(at, *value)?;
         }
+        Ok(())
+    }
+
+    /// 绑定全部参数，执行到底，再复位，供反复使用的写语句。
+    pub fn run(&mut self, values: &[Value<'_>]) -> Result<(), DbError> {
+        self.bind_all(values)?;
         let stepped = self.step();
         self.reset();
         stepped.map(|_| ())
@@ -220,6 +347,20 @@ impl Stmt<'_> {
     pub fn reset(&mut self) {
         // SAFETY: the statement is live. reset repeats the error that step already returned.
         unsafe { ffi::sqlite3_reset(self.raw) };
+    }
+
+    /// 不是整数时为 0。
+    pub fn int(&self, at: i32) -> i64 {
+        if let Value::Int(v) = self.column(at) { v } else { 0 }
+    }
+
+    pub fn is_null(&self, at: i32) -> bool {
+        self.column(at) == Value::Null
+    }
+
+    /// 不是文字时为空串。
+    pub fn text(&self, at: i32) -> String {
+        if let Value::Text(v) = self.column(at) { v.to_owned() } else { String::new() }
     }
 
     pub fn columns(&self) -> i32 {
@@ -249,7 +390,21 @@ impl Stmt<'_> {
 
 impl Drop for Stmt<'_> {
     fn drop(&mut self) {
-        // SAFETY: the statement is ours and finalized once. finalize repeats the error that step already returned.
-        unsafe { ffi::sqlite3_finalize(self.raw) };
+        let Some(sql) = self.keep.take() else {
+            // SAFETY: the statement is ours and finalized once. finalize repeats the error that step already returned.
+            unsafe { ffi::sqlite3_finalize(self.raw) };
+            return;
+        };
+        self.reset();
+        // SAFETY: the statement is live. 绑着的正文可能很大，不留着。
+        unsafe { ffi::sqlite3_clear_bindings(self.raw) };
+        if self.db.kept.borrow().len() >= MAX_KEPT {
+            self.db.forget();
+        }
+        if let Some(twin) = self.db.kept.borrow_mut().insert(sql, self.raw) {
+            // 同一句同时用了两份，只留一份。
+            // SAFETY: `twin` came out of the map, so nobody else has it.
+            unsafe { ffi::sqlite3_finalize(twin) };
+        }
     }
 }

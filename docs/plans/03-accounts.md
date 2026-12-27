@@ -24,7 +24,7 @@ pub struct Account {               // Arc，按 id 存在 accounts::Pool
     models: Mutex<Vec<ModelCool>>, // 账号加模型加操作，通常为空
     has_model_cool: AtomicBool,    // 空时不加锁
     pub inflight: AtomicU32, rpm: AtomicU64, // 分钟号和计数压在一个字里
-    windows: Mutex<[Option<QuotaWindow>; 4]>, pub used: AtomicU16,
+    windows: Mutex<Vec<QuotaWindow>>, pub used: AtomicU16, // 最多 8 个窗口
     refresh: tokio::sync::Mutex<()>,         // 卡 05
 }
 ```

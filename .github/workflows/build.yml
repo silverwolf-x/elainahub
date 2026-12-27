@@ -1,8 +1,9 @@
 name: build
 
+# 每种触发跑什么，见 docs/ci.md。
 on:
   push:
-    branches: [main]
+    branches: [main, s1]
     paths: &code
       - "src/**"
       - "sdk/**"
@@ -16,11 +17,22 @@ on:
       - "Cargo.toml"
       - "rustfmt.toml"
       - ".cargo/**"
-      - ".github/actions/**"
+      - ".github/scripts/check.sh"
+      - ".github/scripts/toolchain.sh"
       - ".github/workflows/build.yml"
   pull_request:
     paths: *code
   workflow_dispatch:
+    inputs:
+      full:
+        description: 跑进 main 之前的全部检查，并出安装包和压测程序
+        type: boolean
+        default: false
+      lto:
+        description: 完整运行用哪种 LTO。fat 和发布一样，慢几分钟
+        type: choice
+        options: [thin, fat]
+        default: thin
   workflow_call:
 
 concurrency:
@@ -31,61 +43,180 @@ permissions:
   contents: read
 
 env:
-  CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  # 发布标签用 fat，和 Cargo.toml 一致。进 main 之前用 thin。推送 s1 和 PR 不做。
+  LTO: ${{ (github.ref_type == 'tag' || inputs.full && inputs.lto == 'fat') && 'fat' || (github.base_ref == 'main' || github.ref == 'refs/heads/main' || inputs.full) && 'thin' || 'off' }}
 
 jobs:
-  lint:
+  # 每项占一台机器，互不等待。
+  check:
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll", "bench"]' || github.event_name == 'pull_request' && '["lint", "test", "bare"]' || '["lint", "test", "bare", "exe", "dll", "bench"]') }}
     runs-on: windows-latest
+    env:
+      CARGO_HOME: D:\cargo
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      # target/ 用绝对路径，恢复缓存和检出可以同时进行。
+      # rest 用 lint 的缓存，bench 用 exe 的，自己不存。不同 LTO 的产物不能共用，分开存。
+      - name: Restore the last build
+        id: cache
+        background: true
+        uses: actions/cache/restore@v6
         with:
-          cache: lint
-      # The patch lets someone without a local toolchain fix formatting with `git apply`.
-      - run: cargo fmt --all && git diff --exit-code --output=fmt.patch
-      - if: failure()
+          key: &name check-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job == 'bench' && 'exe' || matrix.job }}${{ contains('exe dll bench', matrix.job) && format('-{0}', env.LTO) || '' }}-
+          restore-keys: *name
+          path: &built |
+            ${{ github.workspace }}\target
+            D:\cargo\registry
+      # 所有 job 共用一份，和上面那份同时下载。
+      - name: Restore the toolchain
+        id: rust
+        background: true
+        uses: actions/cache/restore@v6
+        with:
+          key: rust-
+          restore-keys: rust-
+          path: D:\rust
+      # actions/checkout 在 Windows 上要 5 到 9 秒，收尾 2 秒。仓库是公开的，不需要登录。
+      - name: Checkout
+        run: &checkout |
+          git init -q .
+          git config core.quotepath off
+          git config core.autocrlf false
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - wait: [cache, rust]
+      - id: restore
+        run: bash .github/scripts/check.sh restore
+      - if: matrix.job == 'test'
+        run: bash .github/scripts/check.sh build_test
+      - if: matrix.job == 'test'
+        id: upload
+        background: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: elainahub-debug
+          path: target/debug/elainahub.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check
+        run: bash .github/scripts/check.sh job_${{ matrix.job }}
+      - if: failure() && matrix.job == 'lint'
         uses: actions/upload-artifact@v7
         with:
           path: fmt.patch
           archive: false
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-  test:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+          if-no-files-found: ignore
+      - wait: [upload]
+      # package 从这里取。推送 s1 时它没做 LTO，只给试用。
+      - if: matrix.job == 'exe'
+        uses: actions/upload-artifact@v7
         with:
-          cache: test
-      - run: cargo test --workspace
+          name: elainahub-exe
+          path: target/release/elainahub.exe
+          if-no-files-found: error
+          retention-days: 7
+      # gui.yml 从这里取 sample.dll。
+      - if: matrix.job == 'dll'
+        uses: actions/upload-artifact@v7
+        with:
+          name: elainahub-dll
+          path: dist/plugins
+          if-no-files-found: error
+          retention-days: 7
+      - if: matrix.job == 'bench' && env.LTO != 'off'
+        uses: actions/upload-artifact@v7
+        with:
+          path: target/release/examples/bench.exe
+          archive: false
+          if-no-files-found: error
+      # 只有 s1 和 main 保存，PR 都从它们的结果接着编译。
+      - if: &save github.event_name == 'push' && github.ref_type == 'branch' && matrix.job != 'bench' && !startsWith(matrix.job, 'rest')
+        run: bash .github/scripts/check.sh save
+      - if: *save
+        uses: actions/cache/save@v6
+        with:
+          key: check-${{ matrix.job }}${{ contains('exe dll', matrix.job) && format('-{0}', env.LTO) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: *built
+      # 名字里有工具链的指纹。没换过就已经有了，不再存。
+      - if: github.event_name == 'push' && github.ref_type == 'branch' && matrix.job == 'lint' && steps.rust.outputs.cache-matched-key != format('rust-{0}', steps.restore.outputs.toolchain)
+        uses: actions/cache/save@v6
+        with:
+          key: rust-${{ steps.restore.outputs.toolchain }}
+          path: D:\rust
 
+  # 每份缓存只留最新的，加上这次要存的，每份最多两个。免得占满 10 GB。
+  prune:
+    if: github.event_name == 'push' && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          set -euo pipefail
+          gh cache list --ref "$GITHUB_REF" --key check- --sort created_at --order desc --limit 100 --json id,key |
+            jq -r 'group_by(.key | sub("-[0-9]+-[0-9]+$"; ""))[] | .[1:][].id' |
+            xargs -r -n 1 gh cache delete
+
+  # 只装配，不编译。
   package:
+    needs: check
+    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      - name: Checkout
+        shell: bash
+        run: *checkout
+      - uses: actions/download-artifact@v8
         with:
-          cache: release
-      - run: cargo build --release --bin elainahub
-      - name: Portable zip
+          name: elainahub-exe
+          path: dist/app
+      - uses: actions/download-artifact@v8
+        with:
+          name: elainahub-dll
+          path: dist/plugins
+      - name: Collect the files
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/app
-          cp target/release/elainahub.exe LICENSE README.md dist/app/
+          cargo metadata --no-deps --format-version 1 > dist/metadata.json
+          # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
+          jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
+            tr -d '\r' > dist/external.txt
+          test -s dist/external.txt
+          mkdir -p dist/app/data/plugins
+          sed 's|.*|dist/plugins/&.dll|' dist/external.txt | xargs cp -t dist/app/data/plugins
+          cp LICENSE README.md dist/app/
           touch dist/app/portable.txt
-          (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .)
-          size=$(stat -c %s dist/app/elainahub.exe)
-          echo "elainahub.exe: $size 字节" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Installer
+          stat -c '%n: %s 字节' dist/app/elainahub.exe dist/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
+      # 三个包互不依赖，同时压缩。
+      - name: Plugin zip, portable zip and installer
+        shell: bash
         run: |
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if (-not $version) { throw "读不到版本号" }
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" installer\elainahub.iss 2>&1 | Tee-Object -Variable iscc
-          if ($LASTEXITCODE -ne 0) { throw "ISCC 退出码 $LASTEXITCODE" }
-          if ($iscc | Select-String -Pattern '^\s*Warning') { throw "Inno Setup 有警告" }
+          set -euo pipefail
+          version=$(jq -er '.packages[] | select(.name == "elainahub") | .version' dist/metadata.json | tr -d '\r')
+          (cd dist/plugins && 7z a -tzip -mx=9 ../elainahub-plugins-x64.zip .) > dist/plugins.log 2>&1 & plugins=$!
+          (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .) > dist/portable.log 2>&1 & portable=$!
+          MSYS_NO_PATHCONV=1 '/c/Program Files (x86)/Inno Setup 6/ISCC.exe' "/DAppVersion=$version" 'installer\elainahub.iss' > dist/installer.log 2>&1 & installer=$!
+          failed=
+          wait $plugins || failed+=" 插件包"
+          wait $portable || failed+=" 便携包"
+          wait $installer || failed+=" 安装包"
+          cat dist/plugins.log dist/portable.log dist/installer.log
+          if [ -n "$failed" ]; then echo "::error::打包失败：$failed"; exit 1; fi
+          if grep -E '^\s*Warning' dist/installer.log; then echo "::error::Inno Setup 有警告"; exit 1; fi
       - uses: actions/upload-artifact@v7
         with:
           path: dist/elainahub-portable-x64.zip
@@ -93,21 +224,11 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
-          path: dist/elainahub-setup-x64.exe
+          path: dist/elainahub-plugins-x64.zip
           archive: false
           if-no-files-found: error
-
-  bench:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          cache: release
-          save: "false"
-      - run: cargo build --release --example bench
       - uses: actions/upload-artifact@v7
         with:
-          path: target/release/examples/bench.exe
+          path: dist/elainahub-setup-x64.exe
           archive: false
           if-no-files-found: error

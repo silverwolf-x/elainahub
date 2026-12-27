@@ -1,0 +1,15 @@
+[package]
+name = "quota-forecast"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "按最近速率估计额度什么时候用完"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }

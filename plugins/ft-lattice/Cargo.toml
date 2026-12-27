@@ -1,0 +1,16 @@
+[package]
+name = "ft-lattice"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "推理长度格点"
+
+[lib]
+doctest = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }
+serde_json = "1"

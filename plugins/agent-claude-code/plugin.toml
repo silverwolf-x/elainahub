@@ -1,0 +1,13 @@
+id = "agent-claude-code"
+version = "0.1.0"
+order = 100
+name = { zh = "认出 Claude Code", en = "Claude Code" }
+about = { zh = "认出 Claude Code 的请求、会话和类别，并给它看得懂的模型列表。显示模型列表要设 CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1，报类别要设 CLAUDE_CODE_GATEWAY_HINT_HEADERS=1。", en = "Recognizes Claude Code requests, sessions and request classes, and serves a model list it can read. Set CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 for the list and CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 for classes." }
+default = true
+
+[[source]]
+repo = "https://github.com/router-for-me/CLIProxyAPI"
+commit = "41c5a700726273757b3b754fea054f6ebc31e68d"
+path = "internal/api/server_routes.go"
+license = "MIT"
+how = { zh = "思路：有 anthropic-version 头或 claude-cli 前缀就给 Anthropic 形状的模型列表", en = "Idea: give the Anthropic-shaped model list to requests with an anthropic-version header or a claude-cli prefix" }

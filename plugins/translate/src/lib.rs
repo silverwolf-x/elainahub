@@ -1,0 +1,326 @@
+//! 协议转换：Chat、Responses、Messages、Gemini 四种协议互转，流式和非流式都行。
+//! 先读成中间表示（`ir`），再按目标协议写出。每个协议一个读取函数、一个写出函数。
+//!
+//! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
+use elaina_plugin::{ConvertView, Host, Live, Out, Plugin, event, hook, plugin, protocol};
+
+mod cache_marks;
+mod carry;
+mod chat;
+mod custom_tools;
+mod flow;
+mod gemini;
+mod ir;
+mod json;
+mod messages;
+mod models;
+mod names;
+mod pairs;
+mod responses;
+mod signature;
+
+use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
+use ir::{Choice, Field, Losses, Request};
+use json::Node;
+
+struct Settings {
+    signature: bool,
+    reasoning_carry: bool,
+    custom_tools: bool,
+    cache_marks: bool,
+    loss_report: bool,
+    /// 只有原厂能执行的工具：拒绝整个请求，还是去掉它继续。
+    drop_hosted: bool,
+    max_tokens: u64,
+}
+
+impl Settings {
+    fn parse(text: &str) -> Result<Settings, String> {
+        let all = json::parse(text.as_bytes())?;
+        let on = |key: &str| all.get(key).and_then(Node::as_bool).unwrap_or(true);
+        Ok(Settings {
+            signature: on("signature"),
+            reasoning_carry: on("reasoning_carry"),
+            custom_tools: on("custom_tools"),
+            cache_marks: on("cache_marks"),
+            loss_report: on("loss_report"),
+            drop_hosted: all.str("hosted_tools") == Some("drop"),
+            max_tokens: all.get("max_tokens").and_then(Node::as_u64).unwrap_or(32_000),
+        })
+    }
+}
+
+/// 一次请求转换要知道的事。
+struct Context<'c> {
+    client: u8,
+    /// 上游的模型名。
+    model: &'c str,
+    stream: bool,
+    quirks: &'c Node<'c>,
+    settings: &'c Settings,
+    /// 上游是哪家，写在签名标记里。
+    vendor: String,
+    losses: Losses,
+}
+
+impl Context<'_> {
+    fn lose(&mut self, field: Field) {
+        self.losses.add(field.path(self.client));
+    }
+
+    fn quirk(&self, key: &str) -> Option<bool> {
+        self.quirks.get(key).and_then(Node::as_bool)
+    }
+
+    /// 转换后没人能执行的工具。
+    fn hosted(&self, kind: &str) -> Result<(), String> {
+        if self.settings.drop_hosted {
+            return Ok(());
+        }
+        Err(format!("工具 {kind} 转换后没有人执行。换用原生渠道，或在协议转换的设置里选“去掉它继续”"))
+    }
+
+    fn max_tokens(&self) -> u64 {
+        self.quirks.get("max_tokens").and_then(Node::as_u64).unwrap_or(self.settings.max_tokens)
+    }
+}
+
+fn reader(upstream: u8) -> Box<dyn Reader> {
+    match upstream {
+        protocol::RESPONSES => Box::new(responses::Upstream::default()),
+        protocol::MESSAGES => Box::new(messages::Upstream::default()),
+        protocol::GEMINI => Box::new(gemini::Upstream::default()),
+        _ => Box::new(chat::Upstream::default()),
+    }
+}
+
+fn writer(client: u8, ids: Ids, usage_chunk: bool) -> Box<dyn Writer> {
+    match client {
+        protocol::RESPONSES => Box::new(responses::Client::new(ids)),
+        protocol::MESSAGES => Box::new(messages::Client::new(ids)),
+        protocol::GEMINI => Box::new(gemini::Client::new(ids)),
+        _ => Box::new(chat::Client::new(ids, usage_chunk)),
+    }
+}
+
+fn collector(client: u8, ids: Ids) -> Box<dyn Writer> {
+    Box::new(Collector::new(
+        ids,
+        match client {
+            protocol::RESPONSES => responses::answer,
+            protocol::MESSAGES => messages::answer,
+            protocol::GEMINI => gemini::answer,
+            _ => chat::answer,
+        },
+    ))
+}
+
+fn error(client: u8, message: &str, out: &mut String) {
+    match client {
+        protocol::RESPONSES => responses::error(message, out),
+        protocol::MESSAGES => messages::error(message, out),
+        protocol::GEMINI => gemini::error(message, out),
+        _ => chat::error(message, out),
+    }
+}
+
+struct Translate {
+    settings: Live<Settings>,
+}
+
+struct Turn {
+    client: u8,
+    seed: u64,
+    reader: Box<dyn Reader>,
+    flow: Flow,
+    report: bool,
+}
+
+enum Convert {
+    /// 同协议，正文清洗过了，响应原样放过。
+    Same(u8),
+    Turn(Box<Turn>),
+}
+
+impl Turn {
+    fn event(&mut self, kind: u8, name: &str, data: &[u8]) -> Result<(), String> {
+        let flow = &mut self.flow;
+        if flow.finished() {
+            return Ok(());
+        }
+        match kind {
+            event::SSE => match data.trim_ascii() {
+                b"" => {}
+                b"[DONE]" => {
+                    self.reader.done(flow);
+                    flow.finish();
+                }
+                data => match json::parse(data) {
+                    Ok(node) => self.reader.event(name, &node, flow)?,
+                    Err(_) => flow.losses.add("event:(不是 JSON)"),
+                },
+            },
+            event::BODY => {
+                flow.whole(collector(self.client, Ids::new(self.seed)));
+                self.reader.body(&json::parse(data)?, flow)?;
+            }
+            event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("上游断开了")),
+            // Chat 和 Gemini 的流没有单独的结束事件，断开前说过为什么停就算说完。
+            event::END if flow.stopped() => {
+                self.reader.done(flow);
+                flow.finish();
+            }
+            event::END => flow.fail("上游没有说完就断开了"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 把这次写出的字节和新丢的字段交出去。
+    fn hand_over(&mut self, out: &Out) {
+        if !self.flow.out.is_empty() {
+            out.bytes(self.flow.out.as_bytes());
+            self.flow.out.clear();
+        }
+        report(&mut self.flow.losses, self.report, out);
+    }
+}
+
+/// 点名的工具可能没有带过去，留着会被上游拒绝，改成由模型自己选。
+/// 一个工具都不剩时，写出函数不写 `tools`、`tool_choice` 和并行开关。O(工具数)。
+fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
+    let gone = match &request.tool_choice {
+        Some(Choice::Tool(name)) => !request.tools.iter().any(|tool| tool.name == *name),
+        Some(Choice::Required) => request.tools.is_empty(),
+        _ => false,
+    };
+    if gone {
+        request.tool_choice = Some(Choice::Auto);
+        context.lose(Field::Choice);
+    }
+}
+
+fn report(losses: &mut Losses, on: bool, out: &Out) {
+    for path in losses.list.iter().skip(losses.told).filter(|_| on) {
+        out.loss(path);
+    }
+    losses.told = losses.list.len();
+}
+
+impl Plugin for Translate {
+    const HOOKS: u32 = hook::CONVERT;
+    type Convert = Convert;
+
+    fn create(_host: Host, settings: &str) -> Result<Self, String> {
+        Ok(Translate { settings: Live::new(Settings::parse(settings)?) })
+    }
+
+    fn configure(&self, settings: &str) -> Result<(), String> {
+        self.settings.set(Settings::parse(settings)?);
+        Ok(())
+    }
+
+    /// 时间和空间 O(正文字节数)：解析一次，写一次。
+    fn convert_open(&self, view: &ConvertView<'_>, out: &Out) -> Result<Convert, String> {
+        let settings = self.settings.get();
+        let body = json::parse(view.body.bytes().unwrap_or_default())?;
+        let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
+            .map_err(|e| format!("渠道的怪癖{e}"))?;
+        let (client, upstream) = (view.from, view.to);
+        let mut context = Context {
+            client,
+            model: view.model.text().unwrap_or_default(),
+            stream: view.stream != 0,
+            quirks: &quirks,
+            settings: &settings,
+            vendor: quirks.str("vendor").unwrap_or(signature::vendor_of(upstream)).to_owned(),
+            losses: Losses::default(),
+        };
+        if client == upstream {
+            let Context { model, vendor, mut losses, .. } = context;
+            let clean = signature::scrub(body.raw, &body, client, model, &vendor, &mut losses);
+            out.bytes(clean.as_bytes());
+            report(&mut losses, settings.loss_report, out);
+            return Ok(Convert::Same(client));
+        }
+        let mut request = match client {
+            protocol::RESPONSES => responses::read(body, &mut context),
+            protocol::MESSAGES => messages::read(body, &mut context),
+            protocol::GEMINI => gemini::read(body, &mut context),
+            _ => chat::read(body, &mut context),
+        }?;
+        pairs::apply(&mut request, client, &mut context.losses);
+        let names = names::apply(&mut request, upstream);
+        settle_choice(&mut request, &mut context);
+        if upstream == protocol::MESSAGES && settings.cache_marks {
+            cache_marks::trim(&mut request, &mut context.losses);
+        } else {
+            cache_marks::clear(&mut request, &mut context.losses);
+        }
+        let mut text = String::with_capacity(view.body.bytes().map_or(0, <[u8]>::len) + 1024);
+        match upstream {
+            protocol::RESPONSES => responses::write(&request, &mut context, &mut text),
+            protocol::MESSAGES => messages::write(&request, &mut context, &mut text),
+            protocol::GEMINI => gemini::write(&request, &mut context, &mut text),
+            _ => chat::write(&request, &mut context, &mut text),
+        }
+        out.bytes(text.as_bytes());
+        let Context { model, vendor, mut losses, .. } = context;
+        report(&mut losses, settings.loss_report, out);
+        let seed = seed(view.request.id);
+        let flow = Flow::new(
+            Setup {
+                client,
+                upstream,
+                vendor,
+                model: model.to_owned(),
+                names,
+                keep_seals: settings.signature,
+                carry: settings.reasoning_carry,
+                losses,
+            },
+            writer(client, Ids::new(seed), request.usage_chunk),
+        );
+        let turn = Turn { client, seed, reader: reader(upstream), flow, report: settings.loss_report };
+        Ok(Convert::Turn(Box::new(turn)))
+    }
+
+    /// 时间 O(事件长度)。流的空间是没写完的那一块；写给 Responses 客户端时是整个输出。
+    fn convert_event(&self, state: &mut Convert, kind: u8, name: &str, data: &[u8], out: &Out) -> Result<(), String> {
+        match state {
+            Convert::Turn(turn) => {
+                turn.event(kind, name, data)?;
+                turn.hand_over(out);
+            }
+            Convert::Same(client) => match kind {
+                event::SSE => {
+                    let mut frame = Vec::with_capacity(name.len() + data.len() + 16);
+                    if !name.is_empty() {
+                        frame.extend([b"event: ", name.as_bytes(), b"\n"].concat());
+                    }
+                    for line in data.split(|b| *b == b'\n') {
+                        frame.extend([b"data: ", line, b"\n"].concat());
+                    }
+                    frame.push(b'\n');
+                    out.bytes(&frame);
+                }
+                event::BODY => out.bytes(data),
+                event::CUT => {
+                    let mut text = String::new();
+                    error(*client, std::str::from_utf8(data).unwrap_or("上游断开了"), &mut text);
+                    out.bytes(text.as_bytes());
+                }
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+}
+
+/// 编号的种子。两次请求不同就行，不用随机。
+fn seed(request: u64) -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos() as u64);
+    (now ^ request.rotate_left(40)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+plugin!(Translate);

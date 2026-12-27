@@ -1,0 +1,21 @@
+# 依据（2026-12-27 查）：
+# - https://docs.bigmodel.cn/cn/guide/develop/http/introduction
+# - https://docs.bigmodel.cn/api-reference/模型-api/对话补全
+# - https://docs.bigmodel.cn/cn/guide/develop/claude/introduction （messages）
+# - https://docs.bigmodel.cn/cn/coding-plan/tool/claude （messages 也收 bearer）
+# - https://docs.bigmodel.cn/cn/guide/capabilities/thinking-mode （要传回 reasoning_content）
+# 流式默认在最后一块给用量，它的 stream_options 是别的意思，所以不发。
+id = "zhipu"
+name = "智谱"
+base_url = "https://open.bigmodel.cn"
+hosts = ["bigmodel.cn"]
+models = ["glm"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://open.bigmodel.cn/api/paas/v4"
+messages = "https://open.bigmodel.cn/api/anthropic/v1"
+
+[quirks]
+carry_reasoning = true
+stream_options = false

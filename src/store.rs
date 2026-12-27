@@ -1,130 +1,449 @@
-//! 追加写二进制日志（按 UTC 天分文件）和常驻内存的最近记录与统计。格式见设计文档第 6 节。
+//! 请求日志：`telemetry.db`、唯一的写线程和独立的只读连接。
+//! 转发线程只把记录放进队列。解析、脱敏、插件和写盘都在写线程上。
+//! 数据库打不开或写不进去时转发照常，记录留在内存里等恢复，队列满了按正文、头、明细的顺序丢，用量不丢。
+
+mod clean;
+mod query;
+mod writer;
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use elaina_plugin::outcome;
+use hyper::HeaderMap;
+use tokio::sync::broadcast;
+use tokio::task::block_in_place;
 
 use crate::now_ms;
-use crate::parse::{Parsed, parse};
-use crate::scan;
+use crate::parse::usage_of;
+use crate::plugins::Plugins;
+use crate::redact::{HeaderRules, keep_credentials};
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
-use crate::types::{Counters, Finding, Protocol, RequestRecord, RequestView, Stats, Usage};
+use crate::types::{Counters, Finding, HealthRow, RequestRecord, RequestView, Stats, StorageConfig, Usage};
 
-const HEADER: &[u8; 5] = b"ELOG\x01";
+const FILE: &str = "telemetry.db";
 const QUEUE: usize = 4096;
-const RING: usize = 1000;
-const BATCH: usize = 64 * 1024;
-const LINGER: Duration = Duration::from_millis(10);
-const DICT_MAX: usize = 65536;
-const DICT_VALUE_MAX: usize = 64;
-const KEEP_DAYS: i64 = 30;
+const QUEUE_BYTES: usize = 32 * 1024 * 1024;
+/// 估算内存用，一个头连同哈希表的开销。
+const HEADER_BYTES: usize = 128;
+const RECORD_BYTES: usize = 1024;
+/// 单次查询的上限，免得一条慢查询占住读连接。
+const READ_LIMIT: Duration = Duration::from_secs(5);
+const WRITE_WAIT: Duration = Duration::from_secs(10);
+const EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
 const BUCKETS: usize = 240;
-const TAG_DICT: u8 = 0;
-const TAG_RECORD: u8 = 1;
 
-enum Msg {
-    Record(Box<RequestRecord>),
-    Close,
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 小时汇总的一格。
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct HourKey {
+    hour: i64,
+    channel: u32,
+    account: u32,
+    /// 发给上游的模型名。没有选出渠道时是客户端要的。
+    model: String,
+    client: Arc<str>,
+    /// 插件代发的，这时 `client` 是空的。表里不分是哪个插件。
+    plugin: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Hour {
+    n: u64,
+    errors: u64,
+    no_detail: u64,
+    usage: Usage,
+    ttft_sum: u64,
+    ttft_n: u64,
+    /// 首字之后的毫秒数，和这段时间里的输出。
+    gen_ms: u64,
+    gen_tokens: u64,
+    gw_sum: u64,
+    gw_n: u64,
+}
+
+impl Hour {
+    fn add(&mut self, o: &Hour) {
+        self.n += o.n;
+        self.errors += o.errors;
+        self.no_detail += o.no_detail;
+        add_usage(&mut self.usage, &o.usage);
+        self.ttft_sum += o.ttft_sum;
+        self.ttft_n += o.ttft_n;
+        self.gen_ms += o.gen_ms;
+        self.gen_tokens += o.gen_tokens;
+        self.gw_sum += o.gw_sum;
+        self.gw_n += o.gw_n;
+    }
+}
+
+type Hours = HashMap<HourKey, Hour>;
+
+fn add_usage(all: &mut Usage, u: &Usage) {
+    all.input = all.input.saturating_add(u.input);
+    all.cache_read = all.cache_read.saturating_add(u.cache_read);
+    all.cache_write = all.cache_write.saturating_add(u.cache_write);
+    all.cache_write_1h = all.cache_write_1h.saturating_add(u.cache_write_1h);
+    all.output = all.output.saturating_add(u.output);
+    all.reasoning = all.reasoning.saturating_add(u.reasoning);
+}
+
+fn failed(status: u16, outcome: u8) -> bool {
+    outcome != elaina_plugin::outcome::OK || status == 0 || status >= 400
+}
+
+/// 一条排队的记录，以及它各部分大约占多少内存。
+struct Item {
+    record: RequestRecord,
+    body: usize,
+    headers: usize,
+    rest: usize,
+}
+
+impl Item {
+    /// O(尝试数 + 正文块数)。
+    fn new(record: RequestRecord) -> Box<Item> {
+        let body = record.body.iter().map(|c| c.len()).sum::<usize>() + record.error_body.len();
+        let mut headers = record.req.headers.len() + record.res_headers.len();
+        let mut rest = RECORD_BYTES;
+        for t in &record.tries {
+            headers += t.req_headers.len() + t.res_headers.len();
+            rest += t.events.iter().map(|e| e.len()).sum::<usize>();
+        }
+        Box::new(Item { record, body, headers: headers * HEADER_BYTES, rest })
+    }
+
+    fn bytes(&self) -> usize {
+        self.body + self.headers + self.rest
+    }
+
+    fn strip_body(&mut self) -> usize {
+        self.record.body = Vec::new();
+        // 失败原因取自错误正文的开头。留得比要用的长，免得切开密钥。
+        let head = &self.record.error_body[..self.record.error_body.len().min(4096)];
+        self.record.error_body = bytes::Bytes::copy_from_slice(head);
+        std::mem::take(&mut self.body)
+    }
+
+    fn strip_headers(&mut self) -> usize {
+        let r = &mut self.record;
+        keep_credentials(&mut r.req.headers);
+        r.res_headers = HeaderMap::new();
+        for t in &mut r.tries {
+            t.req_headers = HeaderMap::new();
+            t.res_headers = HeaderMap::new();
+        }
+        std::mem::take(&mut self.headers)
+    }
+}
+
+type Job = Box<dyn FnOnce(Result<&Db, DbError>) + Send>;
+
+struct Settings {
+    storage: StorageConfig,
+    headers: HeaderRules,
+    plugins: Arc<Plugins>,
+}
+
+#[derive(Default)]
+struct Queue {
+    items: VecDeque<Box<Item>>,
+    bytes: usize,
+    bodies: usize,
+    headers: usize,
+    /// 从这里往后才可能有没丢的正文、头。只往后走，所以丢弃的总代价是 O(记录数)。
+    body_at: usize,
+    header_at: usize,
+    /// 丢了明细的请求只剩用量。
+    lost: Hours,
+    lost_plugins: Option<Arc<Plugins>>,
+    health: HashMap<(String, String), HealthRow>,
+    jobs: VecDeque<Job>,
+    settings: Option<Settings>,
+    clean: bool,
+    /// 写线程正在等新记录。
+    waiting: bool,
+    closing: Option<Instant>,
+}
+
+impl Queue {
+    fn push(&mut self, item: Box<Item>, shared: &Shared) {
+        if self.items.len() >= QUEUE {
+            return self.fold(&item.record, shared);
+        }
+        self.bytes += item.bytes();
+        self.bodies += item.body;
+        self.headers += item.headers;
+        self.items.push_back(item);
+        while self.bytes > QUEUE_BYTES && self.bodies > 0 {
+            let gone = self.items[self.body_at].strip_body();
+            self.body_at += 1;
+            self.bodies -= gone;
+            self.bytes -= gone;
+            shared.bodies_lost.fetch_add(u64::from(gone > 0), Relaxed);
+        }
+        while self.bytes > QUEUE_BYTES && self.headers > 0 {
+            let gone = self.items[self.header_at].strip_headers();
+            self.header_at += 1;
+            self.headers -= gone;
+            self.bytes -= gone;
+            shared.headers_lost.fetch_add(u64::from(gone > 0), Relaxed);
+        }
+        if self.bytes > QUEUE_BYTES
+            && let Some(item) = self.items.pop_back()
+        {
+            self.bytes -= item.bytes();
+            self.body_at = self.body_at.min(self.items.len());
+            self.header_at = self.header_at.min(self.items.len());
+            self.fold(&item.record, shared);
+        }
+    }
+
+    /// 丢掉明细，用量并进内存里的小时汇总。
+    fn fold(&mut self, r: &RequestRecord, shared: &Shared) {
+        shared.details_lost.fetch_add(1, Relaxed);
+        let last = r.tries.last();
+        let (usage, _) = last.map(|t| usage_of(t, r.outcome)).unwrap_or_default();
+        let key = HourKey {
+            hour: r.time_ms.div_euclid(HOUR_MS),
+            channel: last.map_or(0, |t| t.channel_id),
+            account: last.map_or(0, |t| t.account_id),
+            model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
+            client: r.req.client.clone(),
+            plugin: r.origin.as_ref().map(|o| o.plugin.clone()),
+        };
+        let bad = failed(r.status, r.outcome);
+        let one = Hour { n: 1, errors: u64::from(bad), no_detail: 1, usage, ..Hour::default() };
+        self.lost.entry(key).or_default().add(&one);
+        self.lost_plugins = Some(r.plugins.clone());
+        if r.origin.is_none() {
+            lock(&shared.totals).count(r.time_ms, bad, &usage, r.gw_us);
+        }
+    }
+
+    fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {
+        let n = self.items.len().min(max);
+        self.body_at = self.body_at.saturating_sub(n);
+        self.header_at = self.header_at.saturating_sub(n);
+        let taken: VecDeque<_> = self.items.drain(..n).collect();
+        for item in &taken {
+            self.bytes -= item.bytes();
+            self.bodies -= item.body;
+            self.headers -= item.headers;
+        }
+        taken
+    }
+}
+
+/// 写线程的近况，给设置页看。
+#[derive(Default)]
+struct Status {
+    /// 现在写不进去的原因。
+    error: String,
+    last_error: String,
+    last_error_ms: i64,
+    clean_paused: String,
+    last_clean_ms: i64,
+    trimmed: [u64; 3],
+    keep: StorageConfig,
+    keep_headers_days: u32,
 }
 
 struct Shared {
+    dir: PathBuf,
+    path: PathBuf,
     secrets: Arc<Secrets>,
-    state: Mutex<State>,
-    dropped: AtomicU64,
-    write_errors: AtomicU64,
-    truncated_bytes: AtomicU64,
-    disk_bytes: AtomicU64,
+    queue: Mutex<Queue>,
+    wake: Condvar,
+    totals: Mutex<Totals>,
+    status: Mutex<Status>,
+    reader: Mutex<Option<Db>>,
+    live: broadcast::Sender<Arc<RequestView>>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    bodies_lost: AtomicU64,
+    headers_lost: AtomicU64,
+    details_lost: AtomicU64,
+    write_errors: AtomicU64,
+    parse_errors: AtomicU64,
+    plugin_errors: AtomicU64,
+    restarts: AtomicU64,
+    /// 损坏后改名留存的旧库大小。
+    set_aside: AtomicU64,
+    db_bytes: AtomicU64,
+    legacy_bytes: AtomicU64,
+    cleaning: AtomicBool,
+}
+
+impl Shared {
+    fn note(&self, message: String) {
+        let mut status = lock(&self.status);
+        status.last_error = message;
+        status.last_error_ms = now_ms();
+    }
 }
 
 #[derive(Clone)]
 pub struct Store {
-    tx: SyncSender<Msg>,
     shared: Arc<Shared>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 impl Store {
+    /// 只有起不了线程才失败。数据库打不开时照样返回，原因在 `storage()` 里，之后自动重试。
     pub fn open(dir: &Path, secrets: Arc<Secrets>) -> io::Result<Store> {
-        let dir = dir.join("log");
-        fs::create_dir_all(&dir)?;
-        let today = now_ms().div_euclid(DAY_MS);
         let shared = Arc::new(Shared {
+            dir: dir.to_owned(),
+            path: dir.join(FILE),
             secrets,
-            state: Mutex::new(State::new(today)),
-            dropped: AtomicU64::new(0),
+            queue: Mutex::default(),
+            wake: Condvar::new(),
+            totals: Mutex::new(Totals::new(now_ms().div_euclid(DAY_MS))),
+            status: Mutex::default(),
+            reader: Mutex::default(),
+            live: broadcast::channel(256).0,
+            writer: Mutex::default(),
+            bodies_lost: AtomicU64::new(0),
+            headers_lost: AtomicU64::new(0),
+            details_lost: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
-            truncated_bytes: AtomicU64::new(0),
-            disk_bytes: AtomicU64::new(0),
-            writer: Mutex::new(None),
+            parse_errors: AtomicU64::new(0),
+            plugin_errors: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
+            set_aside: AtomicU64::new(0),
+            db_bytes: AtomicU64::new(0),
+            legacy_bytes: AtomicU64::new(0),
+            cleaning: AtomicBool::new(false),
         });
-        prune(&dir, today, &shared);
-        let writer = Writer::open(dir, today, shared.clone())?;
-        let (tx, rx) = sync_channel(QUEUE);
-        let handle = thread::Builder::new().name("elaina-log".into()).spawn(move || writer.run(rx))?;
+        let mut writer = writer::Writer::new(shared.clone());
+        writer.start();
+        let handle = thread::Builder::new().name("elaina-store".into()).spawn(move || writer.supervise())?;
         *lock(&shared.writer) = Some(handle);
-        Ok(Store { tx, shared })
+        Ok(Store { shared })
     }
 
-    /// 不阻塞，满了丢弃并计数。解析和脱敏在写线程上做，不占转发线程。
+    /// 启动时和每次改配置后调用。新插件的表随即建好，不等第一个请求。
+    pub fn configure(&self, storage: StorageConfig, headers: HeaderRules, plugins: Arc<Plugins>) {
+        lock(&self.shared.queue).settings = Some(Settings { storage, headers, plugins });
+        self.shared.wake.notify_one();
+    }
+
+    /// 不阻塞。时间 O(尝试数)；队列满时丢弃旧正文和头，均摊仍是 O(1)。
     pub fn submit(&self, record: RequestRecord) {
-        if self.tx.try_send(Msg::Record(Box::new(record))).is_err() {
-            self.shared.dropped.fetch_add(1, Relaxed);
+        let item = Item::new(record);
+        let mut queue = lock(&self.shared.queue);
+        queue.push(item, &self.shared);
+        let wake = std::mem::take(&mut queue.waiting);
+        drop(queue);
+        if wake {
+            self.shared.wake.notify_one();
         }
     }
 
-    /// 新的在前。O(log n + limit)。
-    pub fn recent(&self, limit: usize, before: Option<u64>) -> Vec<RequestView> {
-        let state = lock(&self.shared.state);
-        let end = before.map_or(state.ring.len(), |b| state.ring.partition_point(|v| v.id < b));
-        state.ring.range(..end).rev().take(limit).cloned().collect()
+    /// 只读查询，不占写线程，也不占转发线程。至多 5 秒。
+    pub fn read<T>(&self, work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
+        block_in_place(|| {
+            let mut slot = lock(&self.shared.reader);
+            let db = match slot.take() {
+                Some(db) => db,
+                None => Db::open(&self.shared.path, true)?,
+            };
+            let result = db.bounded(READ_LIMIT, work);
+            // 库坏了会被换掉，不留着旧连接。
+            if result.as_ref().err().is_none_or(|e| !e.is_corrupt()) {
+                *slot = Some(db);
+            }
+            result
+        })
     }
 
-    /// 在独立的只读连接上查询，不占写线程（A3）。
-    pub fn read<T>(&self, _work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
-        Err(DbError { code: 1, message: "这个版本还没有数据库".into() })
+    /// 在写线程上、单独的事务里执行，等到结果才返回。结论入库、删插件表都走这里。
+    pub fn write<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Tx<'_>) -> Result<T, DbError> + Send + 'static,
+    ) -> Result<T, DbError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job: Job = Box::new(move |db: Result<&Db, DbError>| {
+            // 发不出去说明等的人已经拿到超时错误走了。
+            let _ = tx.send(db.and_then(|db| db.transaction(work)));
+        });
+        lock(&self.shared.queue).jobs.push_back(job);
+        self.shared.wake.notify_one();
+        let late = |_| DbError::new(5, "写日志的线程没有及时回应");
+        block_in_place(|| rx.recv_timeout(WRITE_WAIT)).map_err(late)?
+    }
+
+    /// 存下要跨重启遵守的冷却。`until_ms` 已过且没有停用时删掉那一行。
+    pub fn put_health(&self, row: HealthRow) {
+        lock(&self.shared.queue).health.insert((row.scope.clone(), row.key.clone()), row);
+        self.shared.wake.notify_one();
+    }
+
+    /// 立即清理一次，在写线程空闲时做。进度看 `storage()` 的 `cleaning`。
+    pub fn clean(&self) {
+        self.shared.cleaning.store(true, Relaxed);
+        lock(&self.shared.queue).clean = true;
+        self.shared.wake.notify_one();
+    }
+
+    /// 刚写完的请求，不带头。没有人订阅时不花时间。
+    pub fn live(&self) -> broadcast::Receiver<Arc<RequestView>> {
+        self.shared.live.subscribe()
     }
 
     pub fn stats(&self) -> Stats {
-        lock(&self.shared.state).stats(now_ms())
+        lock(&self.shared.totals).stats(now_ms())
     }
 
     pub fn counters(&self) -> Counters {
+        let s = &self.shared;
         Counters {
-            dropped: self.shared.dropped.load(Relaxed),
-            write_errors: self.shared.write_errors.load(Relaxed),
-            truncated_bytes: self.shared.truncated_bytes.load(Relaxed),
-            disk_bytes: self.shared.disk_bytes.load(Relaxed),
+            error: lock(&s.status).error.clone(),
+            dropped: s.details_lost.load(Relaxed),
+            write_errors: s.write_errors.load(Relaxed),
+            truncated_bytes: s.set_aside.load(Relaxed),
+            disk_bytes: s.db_bytes.load(Relaxed) + s.legacy_bytes.load(Relaxed),
         }
     }
 
+    /// 至多 2 秒写完，没写完的条数下次启动时显示。
     pub fn close(&self) {
         // 锁一直持有到 join 结束，并发的第二个调用者也要等到写完。
         let mut writer = lock(&self.shared.writer);
         let Some(handle) = writer.take() else { return };
-        let sent = self.tx.send(Msg::Close).is_ok();
-        if handle.join().is_err() || !sent {
+        // 写线程最后一个关连接，WAL 才会并回主文件。
+        *lock(&self.shared.reader) = None;
+        lock(&self.shared.queue).closing = Some(Instant::now() + EXIT_LIMIT);
+        self.shared.wake.notify_one();
+        if handle.join().is_err() {
             self.shared.write_errors.fetch_add(1, Relaxed);
         }
     }
 }
 
-struct State {
-    ring: VecDeque<RequestView>,
+/// 写一条结论。`detector`、`version`、`dedup_key` 都相同的更新原来那条。
+pub fn put_finding(tx: &Tx<'_>, finding: &Finding) -> Result<(), DbError> {
+    writer::put_finding(tx, finding)
+}
+
+/// 请求编号：`max(上次 + 1, 毫秒 << 10)`，小于 2^53，界面的数字存得下。
+pub fn next_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let floor = (now_ms().max(0) as u64) << 10;
+    let next = |last: u64| (last + 1).max(floor);
+    next(LAST.update(Relaxed, Relaxed, next))
+}
+
+/// 概览页的数字，常驻内存，不含插件代发的。启动时从数据库补上今天和最近 24 小时的。
+struct Totals {
     day: i64,
     requests: u64,
     errors: u64,
@@ -133,42 +452,23 @@ struct State {
     hourly: [(i64, u32); 24],
 }
 
-impl State {
-    fn new(day: i64) -> State {
-        State {
-            ring: VecDeque::with_capacity(RING),
-            day,
-            requests: 0,
-            errors: 0,
-            usage: Usage::default(),
-            gw: [0; BUCKETS],
-            hourly: [(0, 0); 24],
-        }
+impl Totals {
+    fn new(day: i64) -> Totals {
+        Totals { day, requests: 0, errors: 0, usage: Usage::default(), gw: [0; BUCKETS], hourly: [(0, 0); 24] }
     }
 
-    fn count(&mut self, v: &RequestView) {
-        let day = v.time_ms.div_euclid(DAY_MS);
+    fn count(&mut self, time_ms: i64, bad: bool, usage: &Usage, gw_us: u32) {
+        let day = time_ms.div_euclid(DAY_MS);
         if day > self.day {
-            self.day = day;
-            self.requests = 0;
-            self.errors = 0;
-            self.usage = Usage::default();
-            self.gw = [0; BUCKETS];
+            *self = Totals { hourly: self.hourly, ..Totals::new(day) };
         }
         if day == self.day {
             self.requests += 1;
-            if v.status == 0 || v.status >= 400 || v.aborted {
-                self.errors += 1;
-            }
-            let u = &mut self.usage;
-            u.input = u.input.saturating_add(v.usage.input);
-            u.cache_read = u.cache_read.saturating_add(v.usage.cache_read);
-            u.cache_write = u.cache_write.saturating_add(v.usage.cache_write);
-            u.output = u.output.saturating_add(v.usage.output);
-            u.reasoning = u.reasoning.saturating_add(v.usage.reasoning);
-            self.gw[bucket(v.gw_us)] += 1;
+            self.errors += u64::from(bad);
+            add_usage(&mut self.usage, usage);
+            self.gw[bucket(gw_us)] += 1;
         }
-        let hour = v.time_ms.div_euclid(HOUR_MS);
+        let hour = time_ms.div_euclid(HOUR_MS);
         let slot = &mut self.hourly[hour.rem_euclid(24) as usize];
         if hour > slot.0 {
             *slot = (hour, 0);
@@ -176,14 +476,6 @@ impl State {
         if hour == slot.0 {
             slot.1 += 1;
         }
-    }
-
-    fn push(&mut self, v: RequestView) {
-        self.count(&v);
-        if self.ring.len() == RING {
-            self.ring.pop_front();
-        }
-        self.ring.push_back(v);
     }
 
     fn stats(&self, now: i64) -> Stats {
@@ -240,623 +532,4 @@ fn percentile(hist: &[u32; BUCKETS], p: u64) -> u32 {
         }
     }
     0
-}
-
-/// 一个日文件的编码状态。`len`、`saved_dict`、`saved_time` 是最后一次成功落盘时的值，写失败时回滚到这里。
-#[derive(Default)]
-struct Segment {
-    dict: Vec<String>,
-    ids: HashMap<String, u32>,
-    last_time: i64,
-    next_seq: u64,
-    len: u64,
-    saved_dict: usize,
-    saved_time: i64,
-}
-
-impl Segment {
-    fn intern(&mut self, s: &str) {
-        self.ids.insert(s.to_owned(), self.dict.len() as u32);
-        self.dict.push(s.to_owned());
-    }
-
-    fn rollback(&mut self) {
-        for s in self.dict.drain(self.saved_dict..) {
-            self.ids.remove(&s);
-        }
-        self.last_time = self.saved_time;
-    }
-}
-
-struct Writer {
-    dir: PathBuf,
-    shared: Arc<Shared>,
-    day: i64,
-    seg: Segment,
-    file: Option<File>,
-    buf: Vec<u8>,
-    scratch: Vec<u8>,
-    buffered: u64,
-    pending: Vec<RequestView>,
-}
-
-impl Writer {
-    fn open(dir: PathBuf, today: i64, shared: Arc<Shared>) -> io::Result<Writer> {
-        let mut days = Vec::new();
-        for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "elog")
-                && let Some(day) = file_day(&path)
-            {
-                days.push(day);
-            }
-        }
-        days.sort_unstable_by(|a, b| b.cmp(a));
-        let day = days.first().map_or(today, |&d| d.max(today));
-        if days.first() != Some(&day) {
-            days.insert(0, day);
-        }
-        let mut writer = Writer {
-            dir,
-            shared,
-            day,
-            seg: Segment::default(),
-            file: None,
-            buf: Vec::with_capacity(BATCH + 4096),
-            scratch: Vec::with_capacity(1024),
-            buffered: 0,
-            pending: Vec::new(),
-        };
-        {
-            let shared = writer.shared.clone();
-            let mut state = lock(&shared.state);
-            for d in days {
-                // 昨天的文件要读，小时图跨天。
-                if d != day && state.ring.len() >= RING && d < today - 1 {
-                    break;
-                }
-                let room = RING - state.ring.len();
-                let mut tail = VecDeque::new();
-                let loaded = load(&writer.dir, d, &shared, &mut |v| {
-                    state.count(&v);
-                    tail.push_back(v);
-                    if tail.len() > room {
-                        tail.pop_front();
-                    }
-                });
-                match loaded {
-                    Ok((file, seg)) if d == day => {
-                        writer.file = Some(file);
-                        writer.seg = seg;
-                    }
-                    Ok(_) => {}
-                    Err(e) if d == day => return Err(e),
-                    Err(_) => {
-                        shared.write_errors.fetch_add(1, Relaxed);
-                    }
-                }
-                while let Some(v) = tail.pop_back() {
-                    state.ring.push_front(v);
-                }
-            }
-        }
-        refresh_disk(&writer.dir, &writer.shared);
-        Ok(writer)
-    }
-
-    fn run(mut self, rx: Receiver<Msg>) {
-        let mut closing = false;
-        while !closing {
-            let Ok(first) = rx.recv() else { break };
-            let mut next = Some(first);
-            while let Some(msg) = next {
-                match msg {
-                    Msg::Record(record) => self.add(parse(*record, &self.shared.secrets)),
-                    Msg::Close => closing = true,
-                }
-                if self.buf.len() >= BATCH {
-                    break;
-                }
-                next = rx.try_recv().ok();
-            }
-            let full = self.buf.len() >= BATCH;
-            self.commit();
-            // 睡着时不挂在通道上，submit 就不用付唤醒线程的开销。
-            if !closing && !full {
-                thread::sleep(LINGER);
-            }
-        }
-        while rx.try_recv().is_ok() {
-            self.shared.dropped.fetch_add(1, Relaxed);
-        }
-    }
-
-    fn add(&mut self, r: Parsed) {
-        let day = r.time_ms.div_euclid(DAY_MS).max(self.day);
-        let rotated = day != self.day;
-        if rotated {
-            self.commit();
-            self.day = day;
-            self.file = None;
-            self.seg = Segment::default();
-            prune(&self.dir, now_ms().div_euclid(DAY_MS), &self.shared);
-        }
-        if self.file.is_none() {
-            match load(&self.dir, self.day, &self.shared, &mut |_| {}) {
-                Ok((file, mut seg)) => {
-                    seg.next_seq = seg.next_seq.max(self.seg.next_seq);
-                    self.seg = seg;
-                    self.file = Some(file);
-                    refresh_disk(&self.dir, &self.shared);
-                }
-                Err(_) => {
-                    self.shared.write_errors.fetch_add(1, Relaxed);
-                }
-            }
-        }
-        let id = (self.day as u64) << 32 | self.seg.next_seq;
-        self.seg.next_seq += 1;
-        let view = view(id, r);
-        if self.file.is_some() {
-            encode(&mut self.seg, &mut self.buf, &mut self.scratch, &view);
-            self.buffered += 1;
-        }
-        self.pending.push(view);
-    }
-
-    fn commit(&mut self) {
-        if let (false, Some(file)) = (self.buf.is_empty(), self.file.as_mut()) {
-            if file.write_all(&self.buf).is_ok() {
-                self.seg.len += self.buf.len() as u64;
-                self.seg.saved_dict = self.seg.dict.len();
-                self.seg.saved_time = self.seg.last_time;
-                self.shared.disk_bytes.fetch_add(self.buf.len() as u64, Relaxed);
-            } else {
-                self.shared.write_errors.fetch_add(self.buffered, Relaxed);
-                self.seg.rollback();
-                let len = self.seg.len;
-                if file.set_len(len).and_then(|()| file.seek(SeekFrom::Start(len))).is_err() {
-                    // 下次重新打开时由重放截掉半截帧。
-                    self.shared.write_errors.fetch_add(1, Relaxed);
-                    self.file = None;
-                }
-            }
-        }
-        self.buf.clear();
-        self.buffered = 0;
-        if !self.pending.is_empty() {
-            let mut state = lock(&self.shared.state);
-            for v in self.pending.drain(..) {
-                state.push(v);
-            }
-        }
-    }
-}
-
-/// v0.1 的日志一条请求只有一行，取最后一次尝试。
-fn view(id: u64, r: Parsed) -> RequestView {
-    let attempts = u8::try_from(r.tries.len()).unwrap_or(u8::MAX);
-    let mut view = RequestView {
-        id,
-        time_ms: r.time_ms,
-        protocol: r.protocol,
-        channel: String::new(),
-        model: r.model,
-        reported_model: String::new(),
-        model_mismatch: false,
-        status: r.status,
-        attempts,
-        stream: r.stream,
-        aborted: matches!(r.outcome, outcome::CANCELED | outcome::INCOMPLETE),
-        gw_us: r.gw_us,
-        ttft_ms: 0,
-        duration_ms: r.duration_ms,
-        usage: Usage::default(),
-        error: r.error,
-        req_headers: r.req_headers,
-        res_headers: Vec::new(),
-    };
-    if let Some(last) = r.tries.into_iter().last() {
-        let sent = &last.facts.model_sent;
-        view.channel = last.channel.as_ref().to_owned();
-        view.ttft_ms = last.facts.ttft_ms.unwrap_or(0);
-        view.usage = last.usage;
-        view.res_headers = last.res_headers;
-        view.reported_model = last.facts.model_first.unwrap_or_default();
-        view.model_mismatch =
-            !sent.is_empty() && !view.reported_model.is_empty() && !scan::same_model(sent, &view.reported_model);
-    }
-    view
-}
-
-/// 打开（不存在则创建）一天的文件，重放全部记录，截掉坏尾巴，返回可以继续追加的句柄。
-fn load(dir: &Path, day: i64, shared: &Shared, sink: &mut dyn FnMut(RequestView)) -> io::Result<(File, Segment)> {
-    let path = dir.join(file_name(day));
-    let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
-    let mut file = open()?;
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)?;
-    if !data.starts_with(HEADER) && !HEADER.starts_with(&data) {
-        // 认不出的文件头可能来自别的版本，改名保留，不覆盖。
-        drop(file);
-        fs::rename(&path, path.with_extension("bad"))?;
-        shared.truncated_bytes.fetch_add(data.len() as u64, Relaxed);
-        data.clear();
-        file = open()?;
-    }
-    let mut seg = Segment::default();
-    let good = if data.len() < HEADER.len() { 0 } else { replay(&data, day, &mut seg, sink) };
-    if good < data.len() {
-        file.set_len(good as u64)?;
-        shared.truncated_bytes.fetch_add((data.len() - good) as u64, Relaxed);
-    }
-    file.seek(SeekFrom::Start(good as u64))?;
-    seg.len = good as u64;
-    if good == 0 {
-        file.write_all(HEADER)?;
-        seg.len = HEADER.len() as u64;
-    }
-    seg.saved_dict = seg.dict.len();
-    seg.saved_time = seg.last_time;
-    Ok((file, seg))
-}
-
-/// 返回最后一个完好帧结束处的偏移。
-fn replay(data: &[u8], day: i64, seg: &mut Segment, sink: &mut dyn FnMut(RequestView)) -> usize {
-    let mut r = Reader(&data[HEADER.len()..]);
-    let mut good = HEADER.len();
-    while let Some(payload) = r.frame() {
-        match payload.split_first() {
-            Some((&TAG_DICT, s)) => {
-                let Ok(s) = std::str::from_utf8(s) else { break };
-                seg.intern(s);
-            }
-            Some((&TAG_RECORD, body)) => {
-                let id = (day as u64) << 32 | seg.next_seq;
-                let Some(v) = decode(&mut Reader(body), seg, id) else { break };
-                seg.next_seq += 1;
-                seg.last_time = v.time_ms;
-                sink(v);
-            }
-            _ => break,
-        }
-        good = data.len() - r.0.len();
-    }
-    good
-}
-
-fn encode(seg: &mut Segment, out: &mut Vec<u8>, p: &mut Vec<u8>, v: &RequestView) {
-    p.clear();
-    p.push(TAG_RECORD);
-    let delta = v.time_ms.wrapping_sub(seg.last_time);
-    seg.last_time = v.time_ms;
-    put_varint(p, ((delta << 1) ^ (delta >> 63)) as u64);
-    p.push(v.protocol as u8);
-    p.push(u8::from(v.model_mismatch) | u8::from(v.stream) << 1 | u8::from(v.aborted) << 2);
-    put_str(seg, out, p, &v.channel, true);
-    put_str(seg, out, p, &v.model, true);
-    put_str(seg, out, p, &v.reported_model, true);
-    let u = v.usage;
-    for n in [
-        u64::from(v.status),
-        u64::from(v.attempts),
-        u64::from(v.gw_us),
-        u64::from(v.ttft_ms),
-        u64::from(v.duration_ms),
-        u.input,
-        u.cache_read,
-        u.cache_write,
-        u.output,
-        u.reasoning,
-    ] {
-        put_varint(p, n);
-    }
-    put_str(seg, out, p, &v.error, v.error.len() <= DICT_VALUE_MAX);
-    for headers in [&v.req_headers, &v.res_headers] {
-        put_varint(p, headers.len() as u64);
-        for (name, value) in headers {
-            put_str(seg, out, p, name, true);
-            let lower = name.to_ascii_lowercase();
-            let value = match lower.as_str() {
-                "date" | "nel" | "report-to" | "set-cookie" => "",
-                _ => value.as_str(),
-            };
-            let volatile = matches!(lower.as_str(), "cf-ray" | "content-length")
-                || lower.contains("request-id")
-                || lower.contains("trace");
-            let stable = value.is_empty() || (!volatile && value.len() <= DICT_VALUE_MAX);
-            put_str(seg, out, p, value, stable);
-        }
-    }
-    put_frame(out, p);
-}
-
-fn decode(r: &mut Reader<'_>, seg: &Segment, id: u64) -> Option<RequestView> {
-    let z = r.varint()?;
-    let time_ms = seg.last_time.wrapping_add((z >> 1) as i64 ^ -((z & 1) as i64));
-    let protocol = *Protocol::ALL.get(usize::from(r.byte()?))?;
-    let flags = r.byte()?;
-    let channel = r.string(&seg.dict)?;
-    let model = r.string(&seg.dict)?;
-    let reported_model = r.string(&seg.dict)?;
-    let status = r.varint()? as u16;
-    let attempts = r.varint()? as u8;
-    let gw_us = r.varint()? as u32;
-    let ttft_ms = r.varint()? as u32;
-    let duration_ms = r.varint()? as u32;
-    let usage = Usage {
-        input: r.varint()?,
-        cache_read: r.varint()?,
-        cache_write: r.varint()?,
-        output: r.varint()?,
-        reasoning: r.varint()?,
-    };
-    let error = r.string(&seg.dict)?;
-    let req_headers = r.headers(&seg.dict)?;
-    let res_headers = r.headers(&seg.dict)?;
-    Some(RequestView {
-        id,
-        time_ms,
-        protocol,
-        channel,
-        model,
-        reported_model,
-        model_mismatch: flags & 1 != 0,
-        status,
-        attempts,
-        stream: flags & 2 != 0,
-        aborted: flags & 4 != 0,
-        gw_us,
-        ttft_ms,
-        duration_ms,
-        usage,
-        error,
-        req_headers,
-        res_headers,
-    })
-}
-
-/// 偶数是字典编号左移一位，奇数是内联长度左移一位加一。
-fn put_str(seg: &mut Segment, out: &mut Vec<u8>, p: &mut Vec<u8>, s: &str, dictable: bool) {
-    if dictable {
-        if let Some(&id) = seg.ids.get(s) {
-            put_varint(p, u64::from(id) << 1);
-            return;
-        }
-        if seg.dict.len() < DICT_MAX {
-            let mut entry = Vec::with_capacity(s.len() + 1);
-            entry.push(TAG_DICT);
-            entry.extend_from_slice(s.as_bytes());
-            put_frame(out, &entry);
-            put_varint(p, (seg.dict.len() as u64) << 1);
-            seg.intern(s);
-            return;
-        }
-    }
-    put_varint(p, (s.len() as u64) << 1 | 1);
-    p.extend_from_slice(s.as_bytes());
-}
-
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push(v as u8 | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn put_frame(out: &mut Vec<u8>, payload: &[u8]) {
-    put_varint(out, payload.len() as u64);
-    out.extend_from_slice(payload);
-    out.extend_from_slice(&(crc32(payload) as u16).to_le_bytes());
-}
-
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-};
-
-fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |c, &b| CRC_TABLE[usize::from(c as u8 ^ b)] ^ (c >> 8))
-}
-
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: u64) -> Option<&'a [u8]> {
-        let n = usize::try_from(n).ok()?;
-        if n > self.0.len() {
-            return None;
-        }
-        let (head, rest) = self.0.split_at(n);
-        self.0 = rest;
-        Some(head)
-    }
-
-    fn byte(&mut self) -> Option<u8> {
-        self.take(1).map(|b| b[0])
-    }
-
-    fn varint(&mut self) -> Option<u64> {
-        let mut v = 0u64;
-        for shift in (0..64).step_by(7) {
-            let b = self.byte()?;
-            v |= u64::from(b & 0x7f) << shift;
-            if b < 0x80 {
-                return Some(v);
-            }
-        }
-        None
-    }
-
-    fn frame(&mut self) -> Option<&'a [u8]> {
-        let len = self.varint()?;
-        let payload = self.take(len)?;
-        let crc = self.take(2)?;
-        (crc == (crc32(payload) as u16).to_le_bytes()).then_some(payload)
-    }
-
-    fn string(&mut self, dict: &[String]) -> Option<String> {
-        let tag = self.varint()?;
-        if tag & 1 == 0 {
-            return dict.get(usize::try_from(tag >> 1).ok()?).cloned();
-        }
-        let bytes = self.take(tag >> 1)?;
-        std::str::from_utf8(bytes).ok().map(str::to_owned)
-    }
-
-    fn headers(&mut self, dict: &[String]) -> Option<Vec<(String, String)>> {
-        let n = self.varint()?;
-        let mut out = Vec::new();
-        for _ in 0..n {
-            out.push((self.string(dict)?, self.string(dict)?));
-        }
-        Some(out)
-    }
-}
-
-/// 写一条结论。`dedup_key` 相同的更新原来那条（A3 建表）。
-pub fn put_finding(_tx: &Tx<'_>, _finding: &Finding) -> Result<(), DbError> {
-    Err(DbError { code: 1, message: "这个版本还没有数据库".into() })
-}
-
-/// 请求编号：`max(上次 + 1, 毫秒 << 10)`，小于 2^53，界面的数字存得下。
-pub fn next_id() -> u64 {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let floor = (now_ms().max(0) as u64) << 10;
-    let next = |last: u64| (last + 1).max(floor);
-    next(LAST.update(Relaxed, Relaxed, next))
-}
-
-// 公历换算用 Howard Hinnant 的 civil_from_days 算法。
-fn file_name(day: i64) -> String {
-    let z = day + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}{m:02}{d:02}.elog")
-}
-
-fn file_day(path: &Path) -> Option<i64> {
-    let stem = path.file_stem()?.to_str()?;
-    if stem.len() != 8 || !stem.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let n: i64 = stem.parse().ok()?;
-    let (y, m, d) = (n / 10_000, n / 100 % 100, n % 100);
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
-}
-
-fn prune(dir: &Path, today: i64, shared: &Shared) {
-    let failed = || {
-        shared.write_errors.fetch_add(1, Relaxed);
-    };
-    let Ok(entries) = fs::read_dir(dir) else { return failed() };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            failed();
-            continue;
-        };
-        let path = entry.path();
-        if file_day(&path).is_some_and(|d| d <= today - KEEP_DAYS) && fs::remove_file(&path).is_err() {
-            failed();
-        }
-    }
-}
-
-fn refresh_disk(dir: &Path, shared: &Shared) {
-    let total = fs::read_dir(dir)
-        .and_then(|entries| entries.map(|e| e.and_then(|e| e.metadata()).map(|m| m.len())).sum::<io::Result<u64>>());
-    match total {
-        Ok(n) => shared.disk_bytes.store(n, Relaxed),
-        Err(_) => {
-            shared.write_errors.fetch_add(1, Relaxed);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use hyper::HeaderMap;
-
-    use super::*;
-    use crate::types::{ReqFacts, RequestState};
-
-    fn record(n: u32) -> RequestRecord {
-        let req = RequestState {
-            id: next_id(),
-            client: "default".into(),
-            protocol: Protocol::Chat,
-            operation: 0,
-            agent: 0,
-            class: 0,
-            path: "/chat/completions".into(),
-            model: "m".into(),
-            facts: ReqFacts::default(),
-            stream: false,
-            complete: true,
-            body_bytes: 0,
-            headers: HeaderMap::new(),
-            models: Vec::new(),
-        };
-        let mut record = RequestRecord::new(req, now_ms(), Arc::default());
-        record.status = 200;
-        record.gw_us = n;
-        record
-    }
-
-    fn open(dir: &Path) -> Store {
-        Store::open(dir, Arc::new(Secrets::new().unwrap())).unwrap()
-    }
-
-    #[test]
-    fn torn_tail_is_cut_and_appending_continues() {
-        let dir = std::env::temp_dir().join(format!("elainahub-store-{}", std::process::id()));
-        let store = open(&dir);
-        for n in 0..10 {
-            store.submit(record(n));
-        }
-        store.close();
-
-        let path = fs::read_dir(dir.join("log")).unwrap().next().unwrap().unwrap().path();
-        let file = OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_len(file.metadata().unwrap().len() - 3).unwrap();
-        drop(file);
-
-        let store = open(&dir);
-        assert_eq!(store.recent(100, None).len(), 9);
-        assert!(store.counters().truncated_bytes > 0);
-        store.submit(record(10));
-        store.close();
-
-        let store = open(&dir);
-        let items = store.recent(100, None);
-        let gw: Vec<u32> = items.iter().map(|v| v.gw_us).collect();
-        assert_eq!(gw, [10, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
-        assert!(items.windows(2).all(|w| w[0].id > w[1].id));
-        assert_eq!(store.counters().truncated_bytes, 0);
-        store.close();
-        fs::remove_dir_all(&dir).unwrap();
-    }
 }

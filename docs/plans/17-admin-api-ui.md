@@ -13,6 +13,7 @@
 | `GET /api/config/backups`、`POST .../{n}/restore` | 备份与回滚 |
 | `POST /api/discover`、`POST /api/upstreams` | 探测；新建渠道 |
 | `DELETE /api/upstreams/{id}`、`POST .../{id}/rediscover` | 删除；重测（含隐藏提示词） |
+| `GET /api/upstreams/{id}/hidden` | 隐藏提示词：每个账号和模型最近 20 次测量，今天多计的 token 和折合美元的上下限。没计过价的模型金额是 null |
 | `POST /api/upstreams/{id}/accounts` | `{keys: "多行文本"}`，批量粘贴 |
 | `POST /api/upstreams/{id}/import` | `{content}` 或 `{local: "codex" \| "claude"}`，回 `ImportReport` |
 | `POST /api/upstreams/{id}/login` → `GET`/`DELETE /api/login/{ticket}`、`POST .../callback` | 开始、查进度、取消、粘贴网址。回 `LoginStatus` |
@@ -25,8 +26,11 @@
 | `GET /api/plugins/{id}/view/{n}` | 视图数据：列定义加行 |
 | `GET /api/facts`、`POST /api/findings` | 检测密钥专用（卡 54） |
 | `GET /api/storage`、`POST /api/storage/clean` | 占用与清理（68） |
+| `GET`、`POST`、`DELETE /api/phone` | 手机用的长期口令：看、换一把、作废。回 `{key, addresses, error}`，`key` 是 null 表示没有，`addresses` 是这台电脑的局域网地址。默认没有，存法同别的密钥，不能拿来推理 |
 
-错误统一 `{error: {code, message_zh, message_en}}`。密钥只在 `GET .../key` 返回。所有改动先验证再落盘。
+v0.1 的 `/api/channels`、`/api/settings` 已删除，列表也不再带请求头，头在详情里。
+
+错误统一 `{error: {code, message_zh, message_en}}`。密钥只在 `GET .../key` 和 `/api/phone` 返回。账号的请求头遮住值，保存时原样交回来的就是没改。代理的账号和密码显示成 `***`，保存时 `***` 换回真的，端口和主机可以照改。所有改动先验证再落盘。
 
 ## 界面（计划的六页，「功能」并入「插件」）
 - **概览**：今日请求、错误、花费、网关耗时；横幅；24 小时图。

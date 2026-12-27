@@ -50,7 +50,7 @@ crate 数由脚本按 crates.io 索引解析得出，近似值。计划否决动
 - **DLL 里的野指针、栈溢出、死循环会让整个程序崩溃或卡住，进程内无法隔离。** 恢复办法：只要启用了外部插件，启动时写 `plugins/.running`，正常退出删掉。下次启动看到它，就不加载外部插件并显示「上次没有正常退出，外部插件已暂停」，一键恢复。也可用 `elainahub --safe`。断电会误触发一次，代价是点一下。
 
 ## 安全
-- 只认数据目录 `plugins/` 里的 `.dll`。启用时记下 SHA-256，文件变了就不加载并提示重新确认。
+- 只认数据目录 `plugins/` 里的 `.dll`。启用时记下 SHA-256，文件变了就不加载并提示重新确认。目录在启动、打开插件页、启用或停用插件、改配置时才看，平时不扫；文件被删或被换，横幅也到那时才更新。目录读不了时出横幅，之后每分钟再试一次，好了就撤掉。
 - 清单嵌在 DLL 里、前面有 16 字节标记，主程序当普通文件读，**启用前不执行任何代码**。
 - 加载的是按哈希命名的副本 `plugins/.loaded/<sha256>.dll`，用完整路径和 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`，所以原文件随时能替换，也堵住检查与加载之间的替换。
 - 视图里没有任何凭据；代发请求由主程序补。但**原生代码有你这个用户的全部权限**，能自己读文件。启用按钮旁写明这句话，这是本方案最大的弱点。
@@ -59,11 +59,11 @@ crate 数由脚本按 crates.io 索引解析得出，近似值。计划否决动
 `VTable` 开头是 `abi` 和 `size`。`abi` 不同：拒绝，写「插件需要接口 2，本程序是 1，请更新主程序」或反过来。`size` 较小：缺的钩子当没有。视图带 `size`，SDK 对新字段先查长度。
 
 ## 设置、表、界面都由清单描述
-`plugin.toml`：`id, version, order, default, on_error, needs, tick`，加 `[[source]]`（仓库、提交、路径、许可证、方式，沿用计划 6.3），以及：
+`plugin.toml`：`id, version, order, default, on_error, needs, tick, plugin_requests`，加 `[[source]]`（仓库、提交、路径、许可证、方式，沿用计划 6.3），以及：
 - `[[setting]]`：`key, type(bool|int|num|text|choice|map|list), default, min, max, label.zh, label.en`。存在 `config.toml` 的 `[feature.<id>]`，主程序按此校验。
-- `[[table]]`：`name, columns, key, keep_days`。表名 `ft_<id>` 或 `ft_<id>_<name>`。主程序建表、加新列、按 `time_ms` 清理，从不删列。
-- `[[view]]`：`slot(request|account|channel|compare|page), sql, columns(key, label, kind), needs`。一条只读 SELECT，主程序执行，界面按 `kind`（文字、数字、百分比、金额、时间、条、标签）画出来。
-- `[[action]]`：`id, label, confirm`。
+- `[[table]]`：`name, columns, key, add, keep_days`。主键相同的行整行替换；写进 `add` 的整数列是往上加，在库里加，和这一批一起提交或回滚。表名 `ft_<id>` 或 `ft_<id>_<name>`。主程序建表、加新列、按 `time_ms` 清理，从不删列。
+- `[[view]]`：`slot(request|account|channel|compare|overview|page), sql, columns(key, label, kind, empty, values, rely), needs`。一条只读 SELECT，主程序执行，界面按 `kind`（文字、数字、百分比、金额、时间、条、标签）画出来。`values` 给标签的每个取值写文字，可加 `tone = "warn" | "bad" | "calm"` 画成色块。`rely = "列名"` 指向写比例的那一列，比例低于 50% 时这个数标灰。
+- `[[action]]`：`id, label, confirm, slot, ask`。`slot` 决定按钮画在哪里，`ask = ["channel"]` 让用户先选一个渠道。参数见 `sdk/src/lib.rs`。
 插件不写界面代码。需要自定义图形的插件做不到，这是有意的限制。
 
 ## 热插拔
@@ -74,7 +74,7 @@ crate 数由脚本按 crates.io 索引解析得出，近似值。计划否决动
 1. 实验：`cargo rustc -p foo --release --features dll --crate-type cdylib`，得到 `foo.dll`。由 Actions 出包。
 2. 转正：根 `Cargo.toml` 的 `default = [...]` 里加 `"foo"`。**就这一行。** 可选依赖那行在插件进仓库时已写好；登记表由 `build.rs` 按启用的 Cargo 特性生成。来自仓库外的插件，先把目录拷进来并加那行依赖。
 3. 降级：删掉这个词。目录整个删除时再删依赖行。
-`id` 不变，所以 `[feature.foo]` 和 `ft_foo` 表原样接着用。内置与外部同名时用内置的，设 `use = "dll"` 可反过来，方便试新版。
+`id` 不变，所以 `[feature.foo]` 和 `ft_foo` 表原样接着用。内置与外部同名时用内置的，设 `use = "dll"` 可反过来，方便试新版。`use` 只能写 `builtin` 或 `dll`，写别的整份配置不生效，指出哪一行。它不是路径，指定不了别处的文件。
 
 ## 代码量（估）
 SDK 契约约 460 行（已写）加外壳 90；主程序加载、分发、计数、清单校验约 380，其中只为 DLL 服务的约 130；建表与视图查询 90；界面通用渲染 130；样例插件 60。新增外部 crate 0。只做静态可以省约 130 行，但失去「不重编就能试」。

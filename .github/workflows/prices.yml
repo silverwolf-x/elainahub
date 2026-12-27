@@ -1,0 +1,68 @@
+# 每周合并 LiteLLM 和 models.dev 的公开价格，有变化就开一个 PR。异常的条目不更新，列在运行摘要里等人确认。
+name: prices
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      accept:
+        description: 已确认没错的模型名，多个用逗号隔开
+        default: ""
+  # 只试跑，不开 PR。
+  pull_request:
+    paths:
+      - ".github/workflows/prices.yml"
+      - ".github/scripts/prices.mjs"
+
+concurrency:
+  group: prices-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Merge both sources
+        shell: bash
+        env:
+          ACCEPT: ${{ inputs.accept }}
+          TMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          get() { curl --fail --silent --show-error --location --retry 3 --max-time 120 --output "$1" "$2"; }
+          get "$TMP/litellm.json" https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json
+          get "$TMP/modelsdev.json" https://models.dev/api.json
+          node .github/scripts/prices.mjs assets/prices.json "$TMP/litellm.json" "$TMP/modelsdev.json" "$TMP/report.md" "$ACCEPT"
+          cat "$TMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+      # 用 GITHUB_TOKEN 开的 PR 不会触发构建，所以自己叫一次。
+      - name: Open a pull request
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT: ${{ runner.temp }}/report.md
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- assets/prices.json; then
+            echo "价格没有变化"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c prices
+          git commit -m "chore: 更新价格表" -- assets/prices.json
+          git push --force origin prices
+          if [ "$(gh pr list --head prices --state open --json number --jq length)" = 0 ]; then
+            gh pr create --head prices --title "chore: 更新价格表" --body-file "$REPORT" ||
+              { echo "::error::分支 prices 已推送，但开不了 PR。请在仓库设置 Actions 里允许 GitHub Actions 创建 PR"; exit 1; }
+          else
+            gh pr edit prices --title "chore: 更新价格表" --body-file "$REPORT"
+          fi
+          gh workflow run build.yml --ref prices -f full=true

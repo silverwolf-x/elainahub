@@ -1,0 +1,25 @@
+name: guard
+
+# main 只收功能。只改文档的 PR 在这里失败，规则见 AGENTS.md 的“main 只收功能”。
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: repos/${{ github.repository }}/pulls/${{ github.event.number }}/files
+        run: |
+          set -euo pipefail
+          gh api --paginate "$FILES" --jq '.[].filename' > files.txt
+          if ! grep -qvE '^docs/|\.md$' files.txt; then
+            echo "::error::这个 PR 只改了文档。把它并进相关的功能 PR，不单独进 main。"
+            exit 1
+          fi
