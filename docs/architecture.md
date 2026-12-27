@@ -1059,7 +1059,6 @@ flowchart LR
     end
     hk -->|"入队"| db[("事实和头")]
     db --> d1["ft-model-check<br/>模型不一致"]
-    db --> d2["ft-lattice<br/>推理长度统计"]
     db --> d3["你以后写的检测模块"]
     db -->|"GET /facts，检测密钥"| ext["外部检测程序<br/>Python、JS 都行"]
     fp["lm-detector<br/>主动指纹，手动运行"] -.->|"像普通客户端一样连网关"| hot
