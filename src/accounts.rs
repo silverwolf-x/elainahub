@@ -39,6 +39,10 @@ const MAX_REFUSED: u32 = 3;
 const DAY_MS: i64 = 86_400_000;
 const BALANCE_USED_MS: i64 = 600_000;
 const BALANCE_IDLE_MS: i64 = 6 * 3_600_000;
+/// 登录账号查用量的间隔：用过的、空闲的、失败退避的上限。
+const USAGE_USED_MS: i64 = 600_000;
+const USAGE_IDLE_MS: i64 = 30 * 60_000;
+const USAGE_BACKOFF_MS: i64 = 6 * 3_600_000;
 const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const CHATGPT_ACCOUNT: HeaderName = HeaderName::from_static("chatgpt-account-id");
@@ -240,6 +244,10 @@ struct State {
     /// 最近一次查到的余额，和连续查不到的次数。换了凭据就清掉。
     balance: Option<Balance>,
     balance_failed: u32,
+    /// 最近一次查官方用量的时间、连续失败次数和原因。
+    usage_checked_ms: i64,
+    usage_failed: u32,
+    usage_error: String,
     /// `requests` 和 `errors` 属于哪一天（UTC）。
     day: i64,
     requests: u64,
@@ -328,6 +336,8 @@ impl Account {
             state.recent.clone_from(&old.recent);
             (state.last_used_ms, state.day, state.requests, state.errors) =
                 (old.last_used_ms, old.day, old.requests, old.errors);
+            (state.usage_checked_ms, state.usage_failed) = (old.usage_checked_ms, old.usage_failed);
+            state.usage_error.clone_from(&old.usage_error);
         }
         state.token.obtained_ms = now_ms();
         let expires_ms = match &secret {
@@ -566,6 +576,8 @@ impl Account {
             notice,
             windows: s.windows.clone(),
             balance: s.balance.clone(),
+            usage_checked_ms: s.usage_checked_ms,
+            usage_error: s.usage_error.clone(),
             inflight: self.inflight.load(Relaxed),
             token_expires_at_ms,
             last_error: s.last_error.clone(),
@@ -817,8 +829,53 @@ impl Pool {
         due.map(|a| a.id).collect()
     }
 
-    /// 查官方用量接口，更新额度窗口。点击时和刚登录后调用，不定时。
+    /// 到时间该查官方用量的登录账号：没查过的、窗口刚重置的马上查；用过的 10 分钟一次，空闲的 30 分钟一次；
+    /// 停用的不查；连续失败逐次加倍，最长 6 小时。O(账号数)，不在请求路径上。
+    pub(crate) fn usage_due(&self, now_ms: i64) -> Vec<u32> {
+        let accounts = read(&self.0.accounts);
+        let due = accounts.values().filter(|a| {
+            if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude)
+                || !a.active.load(Relaxed)
+                || a.stopped.load(Relaxed)
+                || a.long_lived()
+            {
+                return false;
+            }
+            let s = a.state();
+            let checked = s.usage_checked_ms;
+            if checked == 0 {
+                return true;
+            }
+            let reset = || s.windows.iter().any(|w| w.reset_at_ms > checked && w.reset_at_ms <= now_ms);
+            let wait = match s.usage_failed {
+                0 if reset() => 0,
+                0 if s.last_used_ms > checked => USAGE_USED_MS,
+                0 => USAGE_IDLE_MS,
+                n => (USAGE_USED_MS << (n - 1).min(6)).min(USAGE_BACKOFF_MS),
+            };
+            now_ms - checked >= wait
+        });
+        due.map(|a| a.id).collect()
+    }
+
+    /// 查官方用量接口，更新额度窗口，并记下时间和失败原因。点击、刚登录和定时任务调用。
     pub async fn usage(&self, id: u32) -> Result<(), String> {
+        let done = self.ask_usage(id).await;
+        if let Some(a) = self.get(id) {
+            let mut state = a.state();
+            state.usage_checked_ms = now_ms();
+            match &done {
+                Ok(()) => (state.usage_failed, state.usage_error) = (0, String::new()),
+                Err(why) => {
+                    state.usage_failed = state.usage_failed.saturating_add(1);
+                    state.usage_error = self.0.secrets.mask(why.clone());
+                }
+            }
+        }
+        done
+    }
+
+    async fn ask_usage(&self, id: u32) -> Result<(), String> {
         let a = self.find(id)?;
         if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
             return Err("只有登录账号能查官方用量".into());

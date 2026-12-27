@@ -356,6 +356,9 @@ pub struct AccountView {
     pub windows: Vec<QuotaWindow>,
     /// 用密钥的账号查到的余额。还没查过是空。
     pub balance: Option<crate::balance::Balance>,
+    /// 登录账号最近一次查官方用量的时间（0 是还没查过）和失败原因。
+    pub usage_checked_ms: i64,
+    pub usage_error: String,
     pub inflight: u32,
     pub token_expires_at_ms: Option<i64>,
     pub last_error: String,
