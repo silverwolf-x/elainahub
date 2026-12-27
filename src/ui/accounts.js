@@ -62,7 +62,7 @@ function accountRow(channel, account, guard) {
   const model = channel.discovery.models[0];
   return h('div.box.pad.tight', { key: account.id },
     h('div.row', h('span.dot', { class: dot }), h('button.plain.wrap.grow', { onclick: () => accountDialog(channel.id, account.id) }, labelOf(account.label)),
-      account.kind !== 'client_login' && h('button', { disabled: busy(test) || (account.kind === 'api_key' && !model), onclick: () => tryModel(test, channel, model, account) }, busy(test) ? t('正在测…') : t('测试')),
+      account.kind !== 'client_login' && h('button', { disabled: busy(test) || (account.kind === 'api_key' && !model), onclick: () => tryModel(test, channel, '', account) }, busy(test) ? t('正在测…') : t('测试')),
       setter(account.enabled, t('启用 {0}', labelOf(account.label)), at('upstream', channel.id, 'account', account.id, 'enabled'))),
     h('span.sub.wrap', [text, kindOf(account), account.plan, account.key_tail && '…' + account.key_tail, expiry(account)].filter(Boolean).join(' · ')),
     dot === 'bad' && why && h('span.sub.wrap', why),

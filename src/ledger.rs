@@ -37,6 +37,11 @@ impl<'a> Payer<'a> {
         Payer { app, origin, channel: (channel.id, channel.name.as_str().into()), account: (account, label.into()) }
     }
 
+    /// 价表里这个模型的价钱，挑测试模型用。
+    pub(crate) fn price(&self, model: &str) -> Option<f64> {
+        self.app.snapshot().routes.index.price(model)
+    }
+
     /// 发之前先开好记录，在 Drop 里交：发到一半退出也在。`path` 接在前缀后面，`model` 在正文和路径里都没写时才用。
     /// `headers` 是真正发出去的，含凭据，落盘时遮住。O(正文长度)。
     pub(crate) fn open(&self, protocol: Protocol, path: &str, model: &str, headers: &HeaderMap, body: &Bytes) -> Log {

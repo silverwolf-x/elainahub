@@ -1,6 +1,7 @@
 # 依据（2026-12-27 查）：
 # - https://aistudio.google.com/api-reference
 id = "gemini"
+vendor = "google"
 name = "Google Gemini"
 base_url = "https://generativelanguage.googleapis.com"
 hosts = ["googleapis.com"]

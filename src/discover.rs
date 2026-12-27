@@ -56,6 +56,8 @@ pub struct Preset {
     pub login_models: Vec<String>,
     /// 登录账号的模型名，从官方公开的列表抄来，只用来列给客户端看。没有列出的照样能用。
     pub login_names: Vec<String>,
+    /// 官方渠道的厂商，写法同价表的 `vendor`。中转和不认识的地址留空。
+    pub vendor: String,
     pub allow_private: bool,
     /// 没写时按协议来，拿不准就两个头都发。
     pub auth_header: Option<AuthHeader>,
@@ -339,7 +341,12 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     }
 }
 
-fn pick_model(protocol: Protocol, models: &[String]) -> Option<&str> {
+/// 做测试用的模型：价表认识的里面挑最便宜的，都没有价钱才按名字挑。O(型号数)。
+pub(crate) fn pick_model<'a>(
+    protocol: Protocol,
+    models: &'a [String],
+    price: &dyn Fn(&str) -> Option<f64>,
+) -> Option<&'a str> {
     let chat = || {
         models.iter().filter(|m| {
             let lower = m.to_ascii_lowercase();
@@ -351,10 +358,13 @@ fn pick_model(protocol: Protocol, models: &[String]) -> Option<&str> {
         Protocol::Gemini => Some("gemini"),
         Protocol::Chat | Protocol::Responses => None,
     };
-    family
-        .and_then(|f| chat().find(|m| m.rsplit('/').next().is_some_and(|name| name.starts_with(f))))
-        .or_else(|| chat().next())
-        .map(String::as_str)
+    let of = |f: &str, m: &String| m.rsplit('/').next().is_some_and(|name| name.starts_with(f));
+    let cheapest = chat()
+        .filter(|m| family.is_none_or(|f| of(f, m)))
+        .filter_map(|m| price(m).map(|p| (p, m)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, m)| m);
+    cheapest.or_else(|| family.and_then(|f| chat().find(|m| of(f, m)))).or_else(|| chat().next()).map(String::as_str)
 }
 
 fn endpoint_url(protocol: Protocol, prefix: &str, model: Option<&str>) -> String {
@@ -681,7 +691,8 @@ pub(crate) async fn check_key(
     }
     let models = &channel.discovery.models;
     let aliased = || channel.aliases.values().find(|to| !to.is_empty()).map(String::as_str);
-    let model = pick_model(protocol, models).or_else(aliased).ok_or("这个渠道没有模型可以试，请先检测")?;
+    let price = |model: &str| payer.price(model);
+    let model = pick_model(protocol, models, &price).or_else(aliased).ok_or("这个渠道没有模型可以试，请先检测")?;
     let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), apply).await;
     let reply = asked.sent.map_err(|f| f.message)?;
     if reply.ok() {
@@ -708,7 +719,8 @@ pub(crate) async fn discover(
 
     let list = list_models(client, &base, key).await?;
     let models = &list.models;
-    let [chat, responses, messages, gemini] = Protocol::ALL.map(|p| pick_model(p, models));
+    let price = |model: &str| payer.price(model);
+    let [chat, responses, messages, gemini] = Protocol::ALL.map(|p| pick_model(p, models, &price));
     let versioned = list.versioned;
     let (p_chat, p_responses, p_messages, p_gemini, quota) = tokio::join!(
         probe(client, Protocol::Chat, &base, versioned, chat, key),
@@ -741,7 +753,7 @@ pub(crate) async fn discover(
     let mut latency_ms = None;
     if let Some(first) = resolved.iter_mut().find(|r| r.endpoint.status == Availability::Yes) {
         let protocol = first.endpoint.protocol;
-        let asked = match (first.asked.take(), pick_model(protocol, models)) {
+        let asked = match (first.asked.take(), pick_model(protocol, models, &price)) {
             (None, Some(model)) => Some(generate(payer, client, protocol, &first.endpoint.prefix, model, key).await),
             (asked, _) => asked,
         };
