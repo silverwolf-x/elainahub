@@ -296,8 +296,10 @@
     "qwen3.6-plus-2026-04-02": {"vendor":"alibaba","in":0.5,"out":3,"more":[{"over":256000,"in":2,"out":6}]},
     "qwen3.7-flash": {"vendor":"alibaba","same":["qwen3.7-flash-2026-07-15"],"in":0.03,"read":0.006,"write":0.0375,"out":0.13,"more":[{"over":32000,"in":0.1,"read":0.02,"write":0.125,"out":0.4},{"over":256000,"in":0.2,"read":0.04,"write":0.25,"out":0.8}]},
     "qwen3.7-max": {"vendor":"alibaba","same":["qwen3.7-max-2026-05-20","qwen3.7-max-2026-06-08"],"in":2.5,"read":0.5,"write":3.125,"out":7.5},
-    "qwen3.7-plus-2026-05-26": {"vendor":"alibaba","in":0.4,"read":0.08,"write":0.5,"out":1.6,"more":[{"over":256000,"in":1.2,"read":0.24,"write":1.5,"out":4.8}]},
+    "qwen3.7-plus": {"vendor":"alibaba","same":["qwen3.7-plus-2026-05-26"],"in":0.4,"read":0.08,"write":0.5,"out":1.6,"more":[{"over":256000,"in":1.2,"read":0.24,"write":1.5,"out":4.8}]},
+    "qwen3.8-flash": {"vendor":"alibaba","in":0.15,"read":0.016,"write":0.2,"out":0.47},
     "qwen3.8-max": {"vendor":"alibaba","in":2,"read":0.25,"out":6},
+    "qwen4-max": {"vendor":"alibaba","in":1.5,"read":0.075,"write":1.875,"out":4.5},
     "qwq-plus": {"vendor":"alibaba","in":0.8,"out":2.4},
     "voxtral-small-2507": {"vendor":"mistral","in":0.1,"read":0.01,"out":0.3},
     "voxtral-small-latest": {"vendor":"mistral","in":0.1,"read":0.01,"out":0.3}

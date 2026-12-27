@@ -64,8 +64,14 @@ async fn offer(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, data: Bytes)
     }
 }
 
-/// 没有变化时返回 `None`。
-async fn download(app: &App, feed: &Feed, etag: &str) -> Result<Option<(Bytes, String)>, String> {
+enum Got {
+    New(Bytes, String),
+    Unchanged,
+    /// 地址上还没有这个文件。
+    Missing,
+}
+
+async fn download(app: &App, feed: &Feed, etag: &str) -> Result<Got, String> {
     let client = app.upstreams.client("", false)?;
     let mut request = Request::new(SendBody::from(Bytes::new()));
     *request.uri_mut() = feed.url.parse().map_err(|e| format!("地址无效：{e}"))?;
@@ -81,14 +87,15 @@ async fn download(app: &App, feed: &Feed, etag: &str) -> Result<Option<(Bytes, S
         let response = client.request(request).await.map_err(|e| format!("连接失败：{}", explain(&e)))?;
         let (head, body) = response.into_parts();
         match head.status {
-            StatusCode::NOT_MODIFIED => return Ok(None),
+            StatusCode::NOT_MODIFIED => return Ok(Got::Unchanged),
+            StatusCode::NOT_FOUND => return Ok(Got::Missing),
             StatusCode::OK => {}
             other => return Err(format!("HTTP {}", other.as_u16())),
         }
         let body = Limited::new(body, MAX_BYTES).collect().await;
         let body = body.map_err(|e| format!("没有收完，上限 4 MiB：{}", explain(&*e)))?.to_bytes();
         let etag = head.headers.get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default();
-        Ok(Some((body, etag.to_owned())))
+        Ok(Got::New(body, etag.to_owned()))
     };
     tokio::time::timeout(TIMEOUT, exchange).await.unwrap_or_else(|_| Err(format!("{} 秒没有下载完", TIMEOUT.as_secs())))
 }
@@ -125,11 +132,18 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool,
     if !(due || force) || !app.snapshot().plugins.is_live(plugin) {
         return Ok(());
     }
+    // 从没取到过、地址上也还没有：用内嵌的那份，不算出错，按平常的间隔再看。
+    let mut unpublished = false;
     let done = async {
-        if let Some((data, etag)) = download(app, feed, &now.etag).await? {
-            offer(app, plugin, feed, data.clone()).await?;
-            save(&file, &data)?;
-            now.etag = etag;
+        match download(app, feed, &now.etag).await? {
+            Got::New(data, etag) => {
+                offer(app, plugin, feed, data.clone()).await?;
+                save(&file, &data)?;
+                now.etag = etag;
+            }
+            Got::Unchanged => {}
+            Got::Missing if now.fetched_ms == 0 => unpublished = true,
+            Got::Missing => return Err("HTTP 404".to_owned()),
         }
         Ok::<(), String>(())
     };
@@ -137,7 +151,9 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, first: bool,
     now.checked_ms = now_ms();
     match &done {
         Ok(()) => {
-            now.fetched_ms = now.checked_ms;
+            if !unpublished {
+                now.fetched_ms = now.checked_ms;
+            }
             now.error.clear();
         }
         Err(why) => {
