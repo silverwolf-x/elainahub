@@ -98,7 +98,7 @@ function triedLine(key) {
 // 检测到哪一步了，没成功就写原因。测完了什么都不写。
 function checkLine({ check }) {
   if (!check) return null;
-  if (check.state === 'failed') return h('p.err.wrap', { role: 'status' }, t('检测没成功：{0}', check.reason), check.retry_ms > 0 && [' ', t('{0}自动再试', until(check.retry_ms))]);
+  if (check.state === 'failed') return h('p.err.wrap', { role: 'status' }, t('检测没成功：{0}', check.reason), check.retry_ms > 0 && [' ', t('{0} 自动再试', moment(check.retry_ms).slice(-8))]);
   return h('p.sub', { role: 'status' }, check.state === 'running' ? t('正在检测…') : t('排队等检测…'));
 }
 

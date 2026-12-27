@@ -136,16 +136,21 @@ fn tell(cause: &Fault, all: &[&Trouble]) -> (String, String) {
         reasons.entry(&trouble.why).or_default().push(trouble);
     }
     let (state, state_en) = match cause {
-        Fault::Proxy(_) | Fault::Unreachable => ("暂时用不了", "cannot be used right now"),
+        Fault::Proxy(_) | Fault::Unreachable => ("检测没成功，暂时不能用", "could not be checked and cannot be used yet"),
         _ if all.iter().all(|t| t.usable) => ("没检测完，但已经能用", "only partly checked but already usable"),
         _ if all.iter().any(|t| t.usable) => ("没检测完", "not fully checked"),
-        _ => ("检测失败，暂时不能用", "could not be checked and cannot be used yet"),
+        _ => ("检测没成功，暂时不能用", "could not be checked and cannot be used yet"),
     };
+    // 几种原因后面跟着同一句解释时，解释只写一遍。
+    let tail = reasons.keys().next().and_then(|why| why.rsplit_once('。')).map(|(_, tail)| tail);
+    let ending = tail.map(|tail| format!("。{tail}"));
+    let shared = ending.as_deref().filter(|end| reasons.len() > 1 && reasons.keys().all(|why| why.ends_with(end)));
     let (why, why_en) = if let [(why, _)] = reasons.iter().collect::<Vec<_>>()[..] {
         ((*why).to_owned(), (*why).to_owned())
     } else {
         let each = reasons.iter().take(REASONS).map(|(why, group)| {
             let (zh, en) = names(group);
+            let why = shared.and_then(|end| why.strip_suffix(end)).unwrap_or(why);
             (format!("{zh}{why}"), format!("{en} {why}"))
         });
         let (mut zh, mut en): (Vec<String>, Vec<String>) = each.unzip();
@@ -153,7 +158,12 @@ fn tell(cause: &Fault, all: &[&Trouble]) -> (String, String) {
             zh.push("其余的原因在各自的渠道页上".to_owned());
             en.push("see each channel's page for the rest".to_owned());
         }
-        (zh.join("；"), en.join("; "))
+        let (mut zh, mut en) = (zh.join("；"), en.join("; "));
+        if let (Some(end), Some(tail)) = (shared, tail) {
+            zh.push_str(end);
+            en = format!("{en}. {tail}");
+        }
+        (zh, en)
     };
     let (next, next_en) = if all.iter().all(|t| t.again) {
         ("会自动再试", "This will be retried automatically.")

@@ -263,6 +263,8 @@ pub(super) async fn rediscover(app: &Arc<App>, id: u32, again: Again) -> Outcome
             draft.cache.insert(id, found);
             Ok(())
         })?;
+        // 检测通了，之前查余额留下的错就过时了；丢掉后几秒内重新查。和自动检测一样。
+        app.pool.forget_balance(id, true);
         app.warm();
         let config = app.config();
         channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?.clone();

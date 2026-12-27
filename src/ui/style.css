@@ -81,6 +81,7 @@ input[type=search]{border-radius:12px;padding:8px 12px 8px 34px;background:var(-
 button.wrap{white-space:normal}
 .mono{font-family:Consolas,monospace;font-size:12.5px;overflow-wrap:anywhere}
 .secret{white-space:nowrap;overflow-x:auto;user-select:all}
+@media (max-width:640px){.secret{white-space:normal;overflow-wrap:anywhere;min-width:0}}
 .num{font-variant-numeric:tabular-nums}
 .badge{display:inline-block;border-radius:6px;padding:0 6px;font-size:12px;background:var(--warnbg);color:var(--warn);max-width:100%;overflow-wrap:anywhere}
 .badge.bad{background:none;border:1px solid var(--bad);color:var(--bad)}

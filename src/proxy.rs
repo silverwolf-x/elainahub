@@ -294,7 +294,7 @@ fn cut_short(mut log: Log, unread: Unread) -> Response<Body> {
     response
 }
 
-/// 还不能用的渠道各说一句：正在检测，或检测失败和原因，最多三个；排队的全部点名。
+/// 还不能用的渠道各说一句：正在检测，或检测没成功和原因，最多三个；排队的全部点名。
 /// 时间 O(渠道数)，只在找不到模型时用。
 fn unready(app: &App, config: &Config) -> String {
     let checks = app.checks();
@@ -308,7 +308,7 @@ fn unready(app: &App, config: &Config) -> String {
         let name = &channel.name;
         match checks.get(&channel.id) {
             Some(check) if check.state == "running" => said.push(format!("；渠道「{name}」正在检测，请稍后再试")),
-            Some(check) if check.state == "failed" => said.push(format!("；渠道「{name}」检测失败：{}", check.reason)),
+            Some(check) if check.state == "failed" => said.push(format!("；渠道「{name}」检测没成功：{}", check.reason)),
             _ => queued.push_str(&format!("「{name}」")),
         }
     }
