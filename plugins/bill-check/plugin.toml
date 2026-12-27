@@ -67,7 +67,7 @@ v AS (
   SELECT *, CASE WHEN state IN ('none', 'unlimited', 'failed') THEN state WHEN est IS NULL THEN 'wait'
     WHEN usd IS NULL THEN 'rate' WHEN est < 0.5 THEN 'small' ELSE 'ok' END AS verdict FROM s)
 SELECT coalesce((SELECT name FROM label WHERE kind = 1 AND id = account_id), account_id) AS account, verdict,
-  est, lost, CASE WHEN est >= 0.5 THEN round(usd / est, 2) END AS ratio, idle, blind, balance, currency, time, nullif(note, '') AS note
+  est, round(lost, 4) AS lost, CASE WHEN est >= 0.5 THEN round(usd / est, 2) END AS ratio, round(idle, 4) AS idle, blind, balance, currency, time, nullif(note, '') AS note
 FROM v ORDER BY account_id"""
 columns = [
     { key = "account", kind = "text", label = { zh = "账号", en = "Account" } },
@@ -89,7 +89,7 @@ label = { zh = "最近 100 次查询", en = "Latest 100 readings" }
 sql = """
 SELECT time_ms AS time, coalesce((SELECT name FROM label WHERE kind = 0 AND id = channel_id), channel_id) AS channel,
   coalesce((SELECT name FROM label WHERE kind = 1 AND id = account_id), account_id) AS account,
-  state, balance, currency, lost, est_nano / 1e9 AS est, nullif(note, '') AS note
+  state, balance, currency, round(lost, 4) AS lost, est_nano / 1e9 AS est, nullif(note, '') AS note
 FROM ft_bill_check ORDER BY time_ms DESC, account_id LIMIT 100"""
 columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
