@@ -1,4 +1,6 @@
-let token = sessionStorage.getItem('token') || '';
+// 手机的口令重启后不变，所以存久一点。本机窗口的每次都换，关掉就忘。
+const vault = ['127.0.0.1', 'localhost'].includes(location.hostname) ? sessionStorage : localStorage;
+let token = vault.getItem('token') || '';
 let state = null;
 let locked = false;
 let online = true;
