@@ -7,6 +7,7 @@ pub mod scan;
 pub mod server;
 pub mod store;
 pub mod types;
+pub mod upload;
 pub mod upstream;
 
 use std::net::SocketAddr;
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::{Method, Request, Uri};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -47,14 +48,17 @@ impl App {
 
     /// 改配置、写盘、换快照。写盘失败时内存配置保持原样。
     pub(crate) fn update<T>(&self, change: impl FnOnce(&mut Config) -> Result<T, String>) -> Result<T, String> {
-        let mut current = self.config();
-        let mut next = current.clone();
-        let out = change(&mut next)?;
-        next.save(&self.config_path)?;
-        let snapshot = Arc::new(Snapshot::build(&next));
-        *current = next;
-        *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = snapshot;
-        Ok(out)
+        // 落盘要几毫秒。工作线程只有一个，让出来，别卡住正在转发的流。
+        tokio::task::block_in_place(|| {
+            let mut current = self.config();
+            let mut next = current.clone();
+            let out = change(&mut next)?;
+            next.save(&self.config_path)?;
+            let snapshot = Arc::new(Snapshot::build(&next));
+            *current = next;
+            *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = snapshot;
+            Ok(out)
+        })
     }
 
     /// 给每个启用渠道的上游预建一条连接。
@@ -75,7 +79,7 @@ impl App {
             let client = self.client.clone();
             tokio::spawn(async move {
                 let Ok(request) =
-                    Request::builder().method(Method::HEAD).uri(origin.as_str()).body(Full::new(Bytes::new()))
+                    Request::builder().method(Method::HEAD).uri(origin.as_str()).body(Bytes::new().into())
                 else {
                     return;
                 };
@@ -107,8 +111,9 @@ impl Gateway {
         let config_path = data_dir.join("config.json");
         let config = Config::load(&config_path)?;
         let listen = listen_override.unwrap_or_else(|| config.listen.clone());
+        // 转发几乎只等网络。单线程省掉跨线程唤醒，实测比两个线程快。
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| format!("无法启动运行时：{e}"))?;

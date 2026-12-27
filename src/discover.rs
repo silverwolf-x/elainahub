@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Uri};
 use serde_json::{Value, json};
@@ -119,7 +119,7 @@ async fn send(
     if !body.is_empty() {
         builder = builder.header(CONTENT_TYPE, "application/json");
     }
-    let request = builder.body(Full::new(body)).map_err(|e| fail(format!("请求无法构造：{e}")))?;
+    let request = builder.body(body.into()).map_err(|e| fail(format!("请求无法构造：{e}")))?;
     let started = Instant::now();
     let exchange = async {
         let response = client

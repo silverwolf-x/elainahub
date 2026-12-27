@@ -50,37 +50,133 @@ fn value_end(b: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-/// 顶层 `model` 字符串内容的字节范围（不含引号）。单次线性扫描，找到即停。
-pub fn find_model(body: &[u8]) -> Option<Range<usize>> {
-    let mut i = skip_ws(body, 0);
-    if body.get(i) != Some(&b'{') {
-        return None;
-    }
-    i += 1;
-    loop {
-        i = skip_ws(body, i);
-        match body.get(i)? {
-            b',' => {
+#[derive(Clone, Copy, Default, PartialEq)]
+enum At {
+    #[default]
+    Open,
+    Key,
+    KeyText,
+    Colon,
+    Value,
+    Model,
+    Text,
+    Nested,
+    Scalar,
+}
+
+pub enum Found {
+    More,
+    Absent,
+    /// 名字，以及它在请求体里的字节范围（不含引号）。
+    Model(String, Range<usize>),
+}
+
+/// 找顶层 `model` 的增量扫描器。跨块保留状态，每个字节只看一次，找到即停。
+#[derive(Default)]
+pub struct ModelScan {
+    at: At,
+    depth: usize,
+    escaped: bool,
+    offset: usize,
+    text: Vec<u8>,
+}
+
+impl ModelScan {
+    fn close_quote(&mut self, b: &[u8], mut i: usize) -> Option<usize> {
+        while i < b.len() {
+            if std::mem::take(&mut self.escaped) {
                 i += 1;
                 continue;
             }
-            b'"' => {}
-            _ => return None,
-        }
-        let key_end = string_end(body, i)?;
-        let is_model = &body[i + 1..key_end] == b"model";
-        i = skip_ws(body, key_end + 1);
-        if body.get(i) != Some(&b':') {
-            return None;
-        }
-        i = skip_ws(body, i + 1);
-        if is_model {
-            if body.get(i) != Some(&b'"') {
-                return None;
+            i += memchr2(b'"', b'\\', &b[i..])?;
+            if b[i] == b'"' {
+                return Some(i);
             }
-            return Some(i + 1..string_end(body, i)?);
+            self.escaped = true;
+            i += 1;
         }
-        i = value_end(body, i)?;
+        None
+    }
+
+    fn model(&self, end: usize) -> Found {
+        let name = if self.text.contains(&b'\\') {
+            serde_json::from_slice(&[b"\"", &self.text[..], b"\""].concat()).ok()
+        } else {
+            std::str::from_utf8(&self.text).ok().map(str::to_owned)
+        };
+        name.map_or(Found::Absent, |name| Found::Model(name, end - self.text.len()..end))
+    }
+
+    /// 返回 `More` 以外的结果后不要再调用。
+    pub fn feed(&mut self, b: &[u8]) -> Found {
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            match self.at {
+                At::KeyText | At::Model | At::Text => {
+                    let close = self.close_quote(b, i);
+                    let end = close.unwrap_or(b.len());
+                    if self.at != At::Text {
+                        self.text.extend_from_slice(&b[i..end]);
+                    }
+                    if close.is_none() {
+                        break;
+                    }
+                    i = end;
+                    self.at = match self.at {
+                        At::Model => return self.model(self.offset + end),
+                        At::KeyText => At::Colon,
+                        _ if self.depth > 0 => At::Nested,
+                        _ => At::Key,
+                    };
+                }
+                _ if matches!(c, b' ' | b'\t' | b'\r' | b'\n') => {}
+                At::Open if c == b'{' => self.at = At::Key,
+                At::Key if c == b',' => {}
+                At::Key if c == b'"' => {
+                    self.text.clear();
+                    self.at = At::KeyText;
+                }
+                At::Colon if c == b':' => self.at = At::Value,
+                At::Value if self.text == b"model" => {
+                    if c != b'"' {
+                        return Found::Absent;
+                    }
+                    self.text.clear();
+                    self.at = At::Model;
+                }
+                At::Value => {
+                    self.at = match c {
+                        b'"' => At::Text,
+                        b'{' | b'[' => {
+                            self.depth = 1;
+                            At::Nested
+                        }
+                        _ => At::Scalar,
+                    }
+                }
+                At::Nested => match c {
+                    b'"' => self.at = At::Text,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            self.at = At::Key;
+                        }
+                    }
+                    _ => {}
+                },
+                At::Scalar => match c {
+                    b',' => self.at = At::Key,
+                    b'}' => return Found::Absent,
+                    _ => {}
+                },
+                At::Open | At::Key | At::Colon => return Found::Absent,
+            }
+            i += 1;
+        }
+        self.offset += b.len();
+        Found::More
     }
 }
 

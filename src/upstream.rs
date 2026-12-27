@@ -1,13 +1,13 @@
 use std::time::Duration;
 
-use bytes::Bytes;
-use http_body_util::Full;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
-pub type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+use crate::upload::SendBody;
+
+pub type HttpClient = Client<HttpsConnector<HttpConnector>, SendBody>;
 
 pub fn http_client() -> HttpClient {
     let mut http = HttpConnector::new();
