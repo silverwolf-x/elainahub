@@ -19,7 +19,7 @@ $Port = 8417
 $Gateway = "http://127.0.0.1:$Port"
 $Data = Join-Path $env:LOCALAPPDATA 'elainahub'
 
-Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -39,6 +39,9 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
+    public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(300); mouse_event(2, 0, 0, 0, UIntPtr.Zero); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT r, int size);
     [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref NotifyIconId id, out RECT r);
@@ -446,17 +449,34 @@ try {
         Check '2 tray menu exit' ($exited -and $app.ExitCode -eq 0 -and (Test-PortFree)) "exited $exited, port free $(Test-PortFree)"
     }
 
-    # What the system stored of our notifications. The database is copied first, because Windows keeps it open.
+    # The banners on screen now; the system forgets a tray notification once it is gone.
+    # The database is copied first, because Windows keeps it open.
     function Get-Toasts {
         $store = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Notifications'
         $copy = Join-Path $env:RUNNER_TEMP 'toasts'
         New-Item -ItemType Directory -Force $copy | Out-Null
         Copy-Item (Join-Path $store 'wpndatabase.db*') $copy -Force
         $read = Join-Path $env:RUNNER_TEMP 'toasts.py'
-        "import sqlite3, sys`nfor row in sqlite3.connect(sys.argv[1]).execute('SELECT h.PrimaryId, n.Payload FROM NotificationHandler h LEFT JOIN Notification n ON n.HandlerId = h.RecordId'): print(row[0], row[1].decode('utf-8', 'replace') if isinstance(row[1], bytes) else row[1])" | Set-Content $read -Encoding utf8
+        "import sqlite3, sys`nfor row in sqlite3.connect(sys.argv[1]).execute('SELECT Payload FROM Notification'): print(row[0].decode('utf-8', 'replace') if isinstance(row[0], bytes) else row[0])" | Set-Content $read -Encoding utf8
         (python -I -X utf8 $read (Join-Path $copy 'wpndatabase.db')) -join "`n"
     }
+    # Runners start with "do not disturb" on, which hides every banner. The switch has no name, so it is found by its place.
+    function Stop-DoNotDisturb {
+        $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $kind = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+        $bell = { [Windows.Automation.AutomationElement]::RootElement.FindAll('Descendants', $kind) | Where-Object { $_.Current.Name -match 'Do not disturb on' } | Select-Object -First 1 }
+        $found = & $bell
+        if (-not $found) { return }
+        $at = $found.Current.BoundingRectangle
+        [Win]::Click($at.X + $at.Width / 2, $at.Y + $at.Height / 2)
+        Start-Sleep 3
+        [Win]::Click($screen.Width - 41, $screen.Height - 379)
+        Start-Sleep 1
+        [Win]::Click($at.X + $at.Width / 2, $at.Y + $at.Height / 2)
+        Wait-Until -what 'do not disturb to be off' -test { -not (& $bell) } | Out-Null
+    }
     Section 'notification' {
+        Stop-DoNotDisturb
         Set-DebugPort $true
         New-Item -ItemType Directory -Force (Join-Path $Data 'plugins') | Out-Null
         Copy-Item $Plugin (Join-Path $Data 'plugins\sample.dll')
@@ -482,16 +502,18 @@ try {
         }
         Invoke-Js "setTimeout(() => api('POST', '/plugins/sample/action/notify', { from: 'gui test' }), 1500); true" | Out-Null
         $moved = $false
+        $toasts = ''
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        while ($clock.ElapsedMilliseconds -lt 6000) {
+        while ($clock.ElapsedMilliseconds -lt 10000 -and $toasts -notmatch 'gui test') {
             if ([Win]::GetForegroundWindow() -eq $hwnd) { $moved = $true }
-            Start-Sleep -Milliseconds 50
+            $toasts = Get-Toasts
         }
+        Start-Sleep 1
+        if ([Win]::GetForegroundWindow() -eq $hwnd) { $moved = $true }
         $bmp = [Drawing.Bitmap]::new(1920, 1080)
         $g = [Drawing.Graphics]::FromImage($bmp)
         try { $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size) } finally { $g.Dispose() }
         $bmp.Save((Join-Path $Out 'notification.png')); $bmp.Dispose()
-        $toasts = Get-Toasts
         Check '6 the system got the notification' ($toasts -match '样例通知' -and $toasts -match 'gui test') "$toasts"
         Check '6 it did not take the focus' (-not $moved) "front window before $front, after $([Win]::GetForegroundWindow()), ours $hwnd '$([Win]::Title($hwnd))'"
         # The later sections measure the app without plugins.
