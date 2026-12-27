@@ -8,6 +8,7 @@
 |---|---|---|
 | `build.yml` | 推送 s1 和 main、PR（都只在代码或构建文件变化时）、手动、被调用 | 检查、测试、打包 |
 | `release.yml` | 标签 `v*` | 调用 `build.yml`，再建 GitHub Release |
+| `real.yml` | 手动 | 装官方的 claude 和 codex，各做完一次带工具的对话，上游是假的，不用真密钥。工作流进了 main 才能触发 |
 
 同一分支的旧运行自动取消。只改文档的提交加 `[skip ci]`。用户下令之前不打标签。
 
