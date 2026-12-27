@@ -114,10 +114,14 @@ fn private(host: &str) -> DialError {
     DialError(format!("{host} 是内网或本机地址。确认要用的话，请给这个渠道打开「允许内网地址」"))
 }
 
+fn named(host: &str, ip: IpAddr) -> String {
+    if host.trim_matches(['[', ']']).parse() == Ok(ip) { host.to_owned() } else { format!("{host}（{ip}）") }
+}
+
 fn check_ip(host: &str, ip: IpAddr, allow_private: bool) -> Result<(), DialError> {
     match reach(ip) {
-        Reach::Metadata => Err(metadata(&format!("{host}（{ip}）"))),
-        Reach::Private if !allow_private => Err(private(&format!("{host}（{ip}）"))),
+        Reach::Metadata => Err(metadata(&named(host, ip))),
+        Reach::Private if !allow_private => Err(private(&named(host, ip))),
         _ => Ok(()),
     }
 }
