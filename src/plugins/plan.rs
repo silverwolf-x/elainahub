@@ -253,7 +253,10 @@ impl Plugins {
             let id = row.id.clone();
             let made = match old {
                 Some(old) => {
-                    if let Err(why) = old.configure(row.settings) {
+                    // 本来就按默认设置运行的，仍然不收时保留原来的说法。
+                    if let Err(why) = old.configure(row.settings)
+                        && old.defaults().is_empty()
+                    {
                         old.complain(&why);
                     }
                     Ok(old.clone())
@@ -383,6 +386,16 @@ impl Plugins {
         all
     }
 
+    /// 按默认设置运行着的插件：编号、页面上的中英文名、设置没收下的原因。O(启用的插件数)。
+    pub(crate) fn on_defaults(&self) -> Vec<(String, String, String, String)> {
+        let each = self.all.iter().filter_map(|plugin| {
+            let why = plugin.defaults();
+            let name = |lang: &str| plugin.manifest.name[lang].as_str().unwrap_or(plugin.id()).to_owned();
+            (!why.is_empty()).then(|| (plugin.id().to_owned(), name("zh"), name("en"), why))
+        });
+        each.collect()
+    }
+
     fn page(&self, row: Row) -> PluginView {
         let live = self.all.iter().find(|p| p.id() == row.id && row.manifest.is_some());
         let count = |of: fn(&Instance) -> u64| live.map_or(0, |p| of(p));
@@ -436,7 +449,9 @@ fn start_or_default(core: &Arc<Core>, row: &Row) -> Result<Instance, String> {
         let Some(manifest) = &row.manifest else { return Err(why) };
         let (defaults, _) = manifest.settings(&Default::default())?;
         let plugin = start(core, row, defaults)?;
-        let said = format!("配置里的设置没有用上，先按默认设置运行：{}", why.trim_start_matches("启动失败："));
+        let why = why.trim_start_matches("启动失败：");
+        plugin.run_on_defaults(why);
+        let said = format!("配置里的设置没有用上，先按默认设置运行：{why}");
         plugin.complain(&said);
         core.event(&row.id, "error", "", &said);
         Ok(plugin)
