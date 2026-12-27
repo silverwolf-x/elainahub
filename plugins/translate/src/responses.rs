@@ -48,6 +48,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 _ => None,
             };
         }
+        context.losses.rest("text.", text);
     }
     match body.take("input").map(|n| n.kind) {
         Some(Kind::Text(text)) => push(&mut request.messages, Role::User, vec![Part::Text(Block::new(text))]),

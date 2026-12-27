@@ -441,7 +441,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             None => {}
         }
         if let Some(verbosity) = &request.verbosity {
-            o.str("verbosity", verbosity);
+            if reasoner { o.str("verbosity", verbosity) } else { context.lose(Field::Verbosity) }
         }
         if let Some(tier) = &request.tier {
             write_tier(o, tier, context);
