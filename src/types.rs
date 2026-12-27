@@ -97,7 +97,9 @@ pub struct RequestView {
     pub duration_ms: u32,
     pub usage: Usage,
     pub error: String,
-    /// 代发它的插件。客户端发来的是空的。
+    /// 谁发的：`client`、`plugin`、`probe`、`hidden`、`test`。
+    pub origin: String,
+    /// 代发它的插件。别人发的是空的。
     pub plugin: String,
     /// 重放的是哪个请求。
     pub replay_of: Option<u64>,
@@ -567,19 +569,62 @@ pub struct AttemptState<'a> {
     pub model: &'a str,
 }
 
-/// 插件代发的请求是哪来的。客户端发来的没有它。
-#[derive(Clone, Debug)]
-pub struct Origin {
-    pub plugin: Arc<str>,
-    /// 重放的是哪个请求。
-    pub replay_of: Option<u64>,
+/// 请求是谁发的。除了客户端，都是网关自己发的，不影响选路，也不算进客户端的统计。
+#[derive(Clone, Default, PartialEq, Eq, Hash, Debug)]
+pub enum Origin {
+    #[default]
+    Client,
+    Plugin {
+        plugin: Arc<str>,
+        /// 重放的是哪个请求。
+        replay_of: Option<u64>,
+    },
+    /// 看地址支持哪些接口。
+    Probe,
+    /// 测隐藏提示词。
+    Hidden,
+    /// 用户点了测试。
+    Test,
+}
+
+impl Origin {
+    /// 界面和日志库里的写法。
+    pub fn name(&self) -> &'static str {
+        match self {
+            Origin::Client => "client",
+            Origin::Plugin { .. } => "plugin",
+            Origin::Probe => "probe",
+            Origin::Hidden => "hidden",
+            Origin::Test => "test",
+        }
+    }
+
+    pub fn is_client(&self) -> bool {
+        matches!(self, Origin::Client)
+    }
+
+    /// 代发它的插件和重放的请求。不是插件发的就是空的。
+    pub fn plugin(&self) -> (&str, Option<u64>) {
+        match self {
+            Origin::Plugin { plugin, replay_of } => (plugin, *replay_of),
+            _ => ("", None),
+        }
+    }
+
+    /// 汇总时用：不分重放的是哪个请求。
+    pub fn group(&self) -> Origin {
+        match self {
+            Origin::Plugin { plugin, .. } => Origin::Plugin { plugin: plugin.clone(), replay_of: None },
+            other => other.clone(),
+        }
+    }
 }
 
 /// 一次请求结束后交给写线程的记录。
 #[derive(Clone)]
 pub struct RequestRecord {
     pub req: RequestState,
-    pub origin: Option<Origin>,
+    pub origin: Origin,
     /// 从 `req.headers` 里拿走的客户端凭据，只用来在落盘前遮住上游的回显。
     /// S0 还没有拿走，所以是空的；A1 填。
     pub credentials: HeaderMap,
@@ -609,7 +654,7 @@ impl RequestRecord {
     pub fn new(req: RequestState, time_ms: i64, plugins: Arc<Plugins>) -> RequestRecord {
         RequestRecord {
             req,
-            origin: None,
+            origin: Origin::Client,
             credentials: HeaderMap::new(),
             time_ms,
             outcome: elaina_plugin::outcome::CANCELED,

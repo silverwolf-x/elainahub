@@ -114,13 +114,13 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             if !channel.discovery.endpoints.is_empty() {
                 continue;
             }
-            let Some((_, key)) = admin::usable_key(&app, channel, None) else { continue };
+            let Some((account, key)) = admin::usable_key(&app, channel, None) else { continue };
             let mark = app.secrets.fingerprint(format!("{}\n{key}", channel.base_url).as_bytes());
             if tried.insert(channel.id, mark) == Some(mark) {
                 continue;
             }
             let code = format!("discover.{}", channel.id);
-            let done = match admin::discover_channel(&app, channel, &key).await {
+            let done = match admin::discover_channel(&app, channel, (account, &key)).await {
                 Ok(found) => app.update(None, |draft| {
                     if let Some(at) = draft.now.channel(channel.id).filter(|c| c.base_url == channel.base_url) {
                         draft.cache.insert(channel.id, config::Found { hidden: at.hidden.clone(), ..found });

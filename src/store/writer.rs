@@ -19,7 +19,7 @@ use crate::plugins::{PluginError, Plugins};
 use crate::redact::{HeaderList, HeaderRules};
 use crate::scan::same_model;
 use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{Finding, HealthRow, Origin, Protocol, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
+use crate::types::{Finding, HealthRow, Protocol, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
 
 /// 一个事务至多写这么多条。
 const BATCH: usize = 256;
@@ -41,7 +41,7 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 第 n 项把核心表从版本 n 升到 n + 1。只增不改。
-const SCHEMA: [&str; 4] = [
+const SCHEMA: [&str; 5] = [
     "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE request (
@@ -101,6 +101,11 @@ CREATE INDEX request_outcome ON request (outcome, id) WHERE outcome <> 0;
     "
 ALTER TABLE request ADD COLUMN plugin TEXT;
 ALTER TABLE request ADD COLUMN replay_of INTEGER;
+",
+    // 谁发的，客户端发来的和旧记录是空的。渠道还没保存时没有编号，记下主机名。
+    "
+ALTER TABLE request ADD COLUMN origin TEXT;
+ALTER TABLE request ADD COLUMN host TEXT;
 ",
     // 发出的模型名归到的官方名。没有归类和旧记录是空的。
     "
@@ -282,7 +287,8 @@ impl Cache {
     }
 
     fn label(&mut self, tx: &Tx<'_>, kind: i64, id: u32, name: &str) -> Result<(), DbError> {
-        if self.labels.get(&(kind, id)).is_some_and(|old| old == name) {
+        // 没有编号的各有各的名字，不能共用一个。
+        if id == 0 || self.labels.get(&(kind, id)).is_some_and(|old| old == name) {
             return Ok(());
         }
         tx.run(
@@ -324,8 +330,9 @@ fn summary(p: &Parsed) -> RequestView {
         duration_ms: p.duration_ms,
         usage: p.usage,
         error: p.error.clone(),
-        plugin: p.origin.as_ref().map(|o| o.plugin.as_ref().to_owned()).unwrap_or_default(),
-        replay_of: p.origin.as_ref().and_then(|o| o.replay_of),
+        origin: p.origin.name().into(),
+        plugin: p.origin.plugin().0.to_owned(),
+        replay_of: p.origin.plugin().1,
     }
 }
 
@@ -338,7 +345,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         account: p.account_id,
         model: last.map_or(&p.model, |t| &t.facts.model_sent).clone(),
         client: p.client.clone(),
-        plugin: p.origin.as_ref().map(|o| o.plugin.clone()),
+        origin: p.origin.group(),
     };
     let hour = Hour {
         n: 1,
@@ -350,7 +357,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         gen_ms: ttft.map_or(0, |t| p.duration_ms.saturating_sub(t)).into(),
         gen_tokens: if ttft.is_some() { p.usage.output } else { 0 },
         gw_sum: p.gw_us.into(),
-        gw_n: u64::from(p.origin.is_none()),
+        gw_n: u64::from(p.origin.is_client()),
     };
     (key, hour)
 }
@@ -359,7 +366,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
 fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) -> Parsed {
     Parsed {
         id: 0,
-        origin: key.plugin.clone().map(|plugin| Origin { plugin, replay_of: None }),
+        origin: key.origin.clone(),
         time_ms: key.hour * HOUR_MS,
         client: key.client.clone(),
         protocol: Protocol::Chat,
@@ -404,7 +411,7 @@ impl<'a> Inserts<'a> {
         Ok(Inserts {
             request: tx.cached(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)",
             )?,
             attempt: tx.cached(
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
@@ -452,6 +459,8 @@ impl<'a> Inserts<'a> {
             Value::Int(state_code(p.usage_state)),
             nonempty(&view.plugin),
             view.replay_of.map_or(Value::Null, int),
+            if p.origin.is_client() { Value::Null } else { Value::Text(p.origin.name()) },
+            if p.channel_id == 0 { nonempty(&view.channel) } else { Value::Null },
         ])?;
         for t in &p.tries {
             cache.label(tx, 0, t.channel_id, &t.channel)?;
@@ -848,7 +857,7 @@ impl Writer {
             };
             self.shared.parse_errors.fetch_add(p.unread.into(), Relaxed);
             let bad = failed(p.status, p.outcome);
-            if p.origin.is_none() {
+            if p.origin.is_client() {
                 lock(&self.shared.totals).count(p.time_ms, bad, &p.usage, p.gw_us);
             }
             self.batch.push_back(Box::new(p));

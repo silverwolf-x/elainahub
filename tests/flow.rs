@@ -110,7 +110,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else {
-                        for name in SECRET_NAMES {
+                        // 回显客户端的凭据。网关自己发的请求（不是流式）没带，就没有可回显的。
+                        let from_client = body.windows(13).any(|w| w == br#""stream":true"#);
+                        for name in SECRET_NAMES.into_iter().filter(|_| from_client) {
                             response.headers_mut().append(name, CANARY.parse().expect("header"));
                         }
                         // 名字看不出是密钥，但值里有网关知道的密钥。
@@ -315,6 +317,16 @@ fn failover_stream_usage_and_restart() {
     let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
     assert_eq!(status, 502);
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
+    // 网关自己发的也花钱，漏记了看不出来。
+    let ask = json!({"channel_id": second["id"], "model": "my-alias"});
+    let tried = api.admin(&gateway, "POST", "/api/try", ask);
+    assert_eq!(tried["usage"]["output"], 7, "{tried}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let billed = |r: &Value| r["id"] == tried["request_id"] && r["origin"] == "test" && r["usage"] == tried["usage"];
+    while !api.records(&gateway).iter().any(billed) {
+        assert!(Instant::now() < deadline, "没有入账：{tried}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");

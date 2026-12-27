@@ -765,8 +765,8 @@ impl Plugins {
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
-        // 插件代发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
-        let everyone = record.origin.is_none();
+        // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
+        let everyone = record.origin.is_client();
         for plugin in self.record.iter().filter(|p| !p.stopped() && (everyone || p.manifest.plugin_requests)) {
             let Some(hook) = plugin.vtable.record else { continue };
             let view = view::record(record, &request, (tries, &protocols, &officials), plugin.manifest.needs_body());
