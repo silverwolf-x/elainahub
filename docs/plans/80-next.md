@@ -50,6 +50,41 @@
 - `bench` 不再链接网关，改为启动编译好的 `elainahub.exe --headless` 来测。现在是 269 秒，其中 238 秒在编译，要降到 27 秒以内。
 - 删掉 `ft-lattice` 和发布附件里的 `bench.exe`。
 
+### G Codex 防降智
+
+参照 cpr-jzjc（MIT，跑在 codex-proxy-rs 上）的整套流程，做成一个默认编译进来的插件 `codex-guard`，取代 `probe` 和 `ft-fingerprint`。
+
+- **流程**：被动信号命中 → 主动复测 → 确认后选路避开这个账号 → 定时再测 → 恢复正常后自动放回。避开不等于停用：没有别的账号可用时照样用它。
+- **被动信号**：上游回报的模型不同、`top_p`、安全缓冲头。研究里有正常账号也命中的例子，所以信号只触发复测，从不直接下结论。
+- **主动检测**：数字指纹（lm-detector，MIT）、10 毫秒音频、`top_p`。可以单独选，也可以设先后和复检方法。
+- **花额度的地方要说清**：每次检测发几个请求、花了多少，都写进请求记录。同一账号有冷却时间，每天有上限。
+- 不用客户端自带的登录做后台检测。不注入会话状态，不换 IP，不伪装客户端。
+- 状态 `GET /api/guard`：每个账号 `{account_id, state: unknown | clear | suspect | degraded, avoided, signals, checked_ms, next_ms, last: {method, model_seen, score, requests}}`。`POST /api/guard/{account_id}/check`，正文 `{methods?}`，马上测。`POST /api/guard/{account_id}/release` 手动放回。
+
+### H Claude 和 Codex 的官方登录
+
+两家都给两种方式，并排放，不分主次：**账号登录（OAuth）** 和 **官方 API key**。
+
+- Claude 还收 `claude setup-token` 生成的长期令牌，按 OAuth 令牌的方式发送。
+- 粘贴时按前缀认出是哪一种。认错家、少粘一截，当场说明。
+- 同一个官方渠道里两种账号可以混用，按优先级接力，例如订阅额度用完再走 API key。
+- 接口：`GET /api/state` 的 `presets` 每项加 `logins: ["oauth", "api_key", "setup_token", "client"]`。`POST /api/upstreams` 收 `{preset, login}`，一次建好渠道和账号。
+
+### I 余额
+
+- 移出 `discover.rs`，单独成 `src/balance.rs`。每种接口一行登记：怎么认、取哪个地址、怎么读。
+- 至少支持：new-api 和 one-api 系、sub2api、DeepSeek、Moonshot、OpenRouter、SiliconFlow。官方 OpenAI 和 Anthropic 的 API key 查不到余额，就直说。
+- 添加后立即查，之后按用量定时查，也能手动刷新。记住上次成功的接口，不每次把所有地址试一遍。
+- 失败要写明原因：不支持、密钥没权限、网络不通、格式变了。查不到绝不显示成 0。
+- 账号视图加 `balance: {left, used, total, currency, unlimited, source, checked_ms, error}`。`POST /api/accounts/{id}/balance` 立即查。`bill-check` 改用同一份读数。
+
+### J 真实的请求头和响应头
+
+- 请求列表每行有一个“头”按钮，点开侧栏只看头：发给上游的请求头、上游回的响应头放在最前，客户端那两个方向在下面。多次尝试可以切换，能搜索，能整份复制。
+- 存实际值，包括 `host`、`content-length` 这些发送时才加的。现在不认识的请求头默认只存长度，改为存原值。
+- 密钥、令牌、Cookie 仍然只露末尾，复制出来也一样。
+- `GET /api/requests/{id}/headers` 返回 `{attempts: [{seq, channel, account, status, sent, received, stream}], client: {received, sent}}`，每个头是 `{name, value, masked}`。
+
 ### F 界面
 
 导航六项：概览、请求、渠道、模型、插件、设置。“关于”放在设置里。
