@@ -5,6 +5,9 @@ set -euo pipefail
 
 seen=target/seen.txt
 rust=/d/rust
+# 推送分支的运行取最新的依赖和工具链，并存下缓存。PR、手动和发布标签沿用缓存里的，编译结果才接得上。
+fresh=
+if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF != refs/tags/* ]]; then fresh=1; fi
 
 # 这些一变，依赖就可能要重编。
 inputs() {
@@ -14,13 +17,13 @@ inputs() {
 }
 
 # 工具链在 C 盘，第一次读要十几秒，比编译还慢。所以单独存一份缓存，恢复到 D 盘。
-# PR 直接用缓存里的，版本和缓存里的产物一致。其他触发看预装的 stable 换了没有。
+# 推送分支时看预装的 stable 换了没有，其他触发直接用缓存里的。
 toolchain() {
   local home installed
   home=$(cygpath -u "$USERPROFILE")/.rustup
   installed=$home/update-hashes/stable-x86_64-pc-windows-msvc
   if [[ -f $rust/installed ]]; then PATH=$rust/bin:$PATH; fi
-  if [[ $GITHUB_EVENT_NAME != pull_request || ! -f $rust/installed ]]; then
+  if [[ -n $fresh || ! -f $rust/installed ]]; then
     bash .github/scripts/toolchain.sh
     if ! cmp "$installed" "$rust/installed"; then
       rm -rf "$rust"
@@ -43,8 +46,8 @@ restore() {
     cp target/Cargo.lock Cargo.lock
     git ls-tree -rt HEAD | grep -Fxf "$seen" | cut -f2 | xargs -d '\n' touch -c -d 2000-01-01
   fi
-  # 依赖版本不锁：s1 和 main 每次取最新，PR 沿用它们的。
-  if [[ $GITHUB_EVENT_NAME != pull_request || ! -f $seen ]]; then cargo generate-lockfile; fi
+  # 依赖版本不锁：推送 next 和 main 时取最新。
+  if [[ -n $fresh || ! -f $seen ]]; then cargo generate-lockfile; fi
   if [[ -f $seen ]] && inputs | cmp - target/inputs.txt; then return; fi
   echo "没有缓存，或者工具链、依赖、构建参数变了，依赖可能要重编"
   # 缓存里的源码不全，删掉后 cargo 会从 registry/cache 重新解开。
@@ -61,6 +64,16 @@ save() {
   find "$CARGO_HOME/registry/src" -type f ! -name Cargo.toml ! -name .cargo-ok ! -name lib.rs ! -name main.rs ! -name build.rs -delete
   find "$CARGO_HOME/registry/src" -type d -empty -delete
   find target -name '*.pdb' -delete
+}
+
+# 存缓存的那次已经全部通过。从那以后只改了页面或文档时，Rust 的检查和测试结果不会变，不用重跑。
+# 推送分支时不跳过：跳过就没有重编，存下的产物会和源码对不上。
+only_page() {
+  local changed
+  [[ -z $fresh && -f $seen ]] && inputs | cmp -s - target/inputs.txt || return 1
+  changed=$({ grep ' blob ' "$seen"; git ls-tree -r HEAD; } | sort | uniq -u | cut -f2 | sort -u)
+  if grep -qvE '^(src/ui|docs|installer)/|\.md$' <<< "$changed"; then return 1; fi
+  echo "和上次通过的比，只改了页面或文档，跳过：" $changed
 }
 
 # 编译一次，所有测试程序同时跑。工作目录和 cargo test 一样，是各自的包目录。
@@ -83,30 +96,43 @@ run_tests() {
   return $failed
 }
 
+# 除了库的单元测试以外的全部目标。
+targets=(--lib --bins --examples --test '*')
+
 job_lint() {
+  if only_page; then return; fi
   # 本机没有工具链的人可以用 git apply 套用这个补丁修格式。
   local failed=0
   cargo fmt --all
   git diff --exit-code --output=fmt.patch || { failed=1; echo "::error::格式不对，补丁在 fmt.patch"; }
   cargo clippy --workspace --all-targets --features sample -- -D warnings || failed=1
-  # 一个插件都不带。
-  cargo clippy --no-default-features --all-targets -- -D warnings || failed=1
+  # 一个插件都不带。库里的单元测试上面查过了，不再编一遍。
+  cargo clippy --no-default-features "${targets[@]}" -- -D warnings || failed=1
   return $failed
 }
 
-# 先编译好，程序就能在跑测试的同时上传。
+# 先编译好，程序就能在跑测试的同时上传。传上去的是便携版，解开就能试用。
 build_test() {
-  cargo test --workspace --tests --features sample --no-run
+  if only_page; then
+    cargo build --workspace --bins --features sample
+  else
+    cargo test --workspace --tests --features sample --no-run
+  fi
+  mkdir -p dist/debug
+  cp target/debug/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/debug/
+  touch dist/debug/portable.txt
 }
 
 job_test() {
+  if only_page; then return; fi
   run_tests --workspace --tests --features sample || return 1
   # 文档测试只在完整运行里跑。
-  if [[ $LTO != off ]]; then cargo test --workspace --doc --features sample; fi
+  if [[ $FULL == true ]]; then cargo test --workspace --doc --features sample; fi
 }
 
 # 一个插件都不带，照样能转发。
 job_bare() {
+  if only_page; then return; fi
   run_tests --no-default-features --test flow
 }
 
@@ -119,20 +145,18 @@ job_rest() {
   for left in $(awk -v n="${1#*/}" -v i="${1%/*}" 'NR % n == i % n' <<< "$all"); do
     kept=$(tr ' ' '\n' <<< "$all" | sed "/^$left$/d" | paste -sd,)
     echo "::group::没有 $left"
-    cargo clippy --no-default-features --features "$kept" --all-targets -- -D warnings || failed=1
+    cargo clippy --no-default-features --features "$kept" "${targets[@]}" -- -D warnings || failed=1
     echo "::endgroup::"
   done
   return $failed
 }
 
-# LTO 由工作流给。off：推送 s1，只证明能编译。thin：进 main 之前。fat：发布，参数全按 Cargo.toml。
+# LTO 由工作流给。thin：进 main 之前。fat：发布，参数全按 Cargo.toml。
 release() {
-  if [[ $LTO != fat ]]; then export CARGO_PROFILE_RELEASE_LTO=$LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; fi
+  if [[ $LTO == thin ]]; then export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; fi
   # 增量编译和 LTO 不能同时用。用户拿到的程序用系统自带的链接器。
-  if [[ $LTO != off ]]; then
-    export CARGO_INCREMENTAL=0
-    unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
-  fi
+  export CARGO_INCREMENTAL=0
+  unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
   cargo build --release "$@"
 }
 

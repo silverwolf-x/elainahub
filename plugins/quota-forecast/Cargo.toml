@@ -7,6 +7,8 @@ description = "按最近速率估计额度什么时候用完"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

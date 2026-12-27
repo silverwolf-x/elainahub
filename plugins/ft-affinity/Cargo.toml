@@ -7,6 +7,8 @@ description = "粘性会话：同一个会话一直用同一个账号"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

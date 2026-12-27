@@ -7,6 +7,8 @@ description = "按请求类别换模型"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []
