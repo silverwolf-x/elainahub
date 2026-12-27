@@ -82,6 +82,8 @@ const EN = {
   '{0} 暂时不用，{1}恢复': '{0} paused, back {1}',
   '最近的错误：{0}': 'Last error: {0}',
   '重新登录': 'Sign in again',
+  '从本机重新导入': 'Import again from this computer',
+  '本机的登录没有更新这个账号。': 'The sign-in on this computer did not update this account.',
   '失败 {0}': '{0} failed',
   '启用 {0}': 'Enable {0}',
   '测试': 'Test',

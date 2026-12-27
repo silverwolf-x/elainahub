@@ -156,7 +156,11 @@ impl Core {
         a.state().token.busy = true;
         let result = self.exchange(a, &old).await;
         let result = match result {
-            Err(error) => Err(a.refresh_failed(error)),
+            Err(error) => {
+                let why = a.refresh_failed(error);
+                self.save_stopped(a);
+                Err(why)
+            }
             Ok(new) => {
                 let (core, account) = (self.clone(), a.clone());
                 let install = move || core.install(&account, &old, new);
@@ -208,6 +212,7 @@ impl Core {
             token.error.clear();
         }
         a.revive();
+        self.save_stopped(a);
         if retry {
             // 叫醒后台，由它每 30 秒重试。不叫的话，它要睡完这一觉才知道。要等上面记好了再叫，早了它看不到。
             self.wake.notify_one();

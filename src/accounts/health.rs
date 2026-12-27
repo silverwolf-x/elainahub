@@ -2,12 +2,14 @@
 use serde_json::json;
 
 use super::cooling::Key;
-use super::{Account, Core, Gate, Pool, read};
+use super::{Account, AuthError, Core, Gate, Pool, read};
 use crate::now_ms;
 use crate::types::{HealthRow, Secret};
 
 const ACCOUNT: &str = "account";
 const ADDRESS: &str = "address";
+/// 停用的账号。键是 `[编号, 刷新令牌指纹, 是否受限, 原因]`。
+const STOPPED: &str = "stopped";
 /// 上游最长的额度窗口是 7 天。存下的冷却比这还久，是当时电脑的时钟不对。
 const LONGEST_MS: i64 = 8 * 86_400_000;
 
@@ -28,6 +30,36 @@ impl Core {
         }
     }
 
+    fn refresh_mark(&self, a: &Account) -> u64 {
+        match &read(&a.live).secret {
+            Some(Secret::OAuth(tokens)) => self.secrets.fingerprint(tokens.refresh.as_bytes()),
+            _ => 0,
+        }
+    }
+
+    /// 把停用状态写成和现在一致：停了就存，恢复了就删。
+    pub(super) fn save_stopped(&self, a: &Account) {
+        let Some(save) = self.save.get() else { return };
+        let row = |key: String, disabled| HealthRow { scope: STOPPED.into(), key, until_ms: 0, disabled, rule: 0 };
+        let mark = self.refresh_mark(a);
+        let mut state = a.state();
+        let now = match &state.stopped {
+            Some(AuthError::NeedsLogin(why)) => Some(json!([a.id, mark, false, why]).to_string()),
+            Some(AuthError::Restricted(why)) => Some(json!([a.id, mark, true, why]).to_string()),
+            _ => None,
+        };
+        if state.stopped_row == now {
+            return;
+        }
+        if let Some(old) = state.stopped_row.take() {
+            save(row(old, false));
+        }
+        if let Some(key) = &now {
+            save(row(key.clone(), true));
+        }
+        state.stopped_row = now;
+    }
+
     /// `until_ms` 为 0 表示删掉。
     pub(super) fn save_cooldown(&self, owner: Owner<'_>, key: Key<'_>, until_ms: i64, rule: u8) {
         let Some(save) = self.save.get() else { return };
@@ -44,6 +76,21 @@ impl Pool {
     pub fn keep_health(&self, saved: Vec<HealthRow>, save: impl Fn(HealthRow) + Send + Sync + 'static) {
         let now_ms = now_ms();
         for HealthRow { scope, key, until_ms, disabled, rule } in saved {
+            if scope == STOPPED {
+                let found = serde_json::from_str::<(u32, u64, bool, String)>(&key).ok().and_then(|(id, mark, held, why)| {
+                    let a = self.get(id).filter(|a| self.0.refresh_mark(a) == mark)?;
+                    Some((a, held, why))
+                });
+                match found {
+                    Some((a, held, why)) => {
+                        a.stop(if held { AuthError::Restricted(why) } else { AuthError::NeedsLogin(why) });
+                        a.state().stopped_row = Some(key);
+                    }
+                    // 账号删了或换了令牌，这条记录作废。
+                    None => save(HealthRow { scope, key, until_ms: 0, disabled: false, rule }),
+                }
+                continue;
+            }
             if until_ms > now_ms + LONGEST_MS {
                 save(HealthRow { scope, key, until_ms: 0, disabled, rule });
                 continue;

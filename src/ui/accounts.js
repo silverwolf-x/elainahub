@@ -62,6 +62,11 @@ function accountRow(channel, account, guard) {
     account.kind === 'api_key' && balanceLine(account),
     guardLine(account, guard),
     account.status.state === 'needs_login' && subscription(account) && h('div', h('button', { onclick: () => loginDialog(channel.id, account.kind) }, t('重新登录'))),
+    account.status.state === 'needs_login' && account.status.reason?.includes('另一个程序用过') ? h('div', h('button', { onclick: () => run(key, async () => {
+      const done = await api('POST', 'upstreams/' + channel.id + '/import', { local: account.kind });
+      await refresh();
+      if (!done.updated.length && !done.added.length) throw new Error(done.rejected[0]?.[1] || t('本机的登录没有更新这个账号。'));
+    }) }, t('从本机重新导入'))) : null,
     triedLine(test), trouble(key));
 }
 

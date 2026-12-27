@@ -245,6 +245,8 @@ struct State {
     requests: u64,
     errors: u64,
     stopped: Option<AuthError>,
+    /// 已经存盘的停用记录的键，撤销时按它删。
+    stopped_row: Option<String>,
     /// 连续几次 401，和最后一次的时间。
     refused: u32,
     refused_ms: i64,
@@ -881,6 +883,7 @@ impl Pool {
         if stop {
             let why = format!("连续 {MAX_REFUSED} 次被上游拒绝（401），已停用");
             a.stop(AuthError::NeedsLogin(why));
+            self.0.save_stopped(a);
         }
         let (cooling, key, owner) = match d.scope {
             Scope::None => return,
@@ -922,12 +925,26 @@ impl Pool {
         views
     }
 
+    /// 停用了、要告诉用户的账号：编号、名称和原因。
+    pub(crate) fn dead(&self) -> Vec<(u32, String, String)> {
+        let accounts = read(&self.0.accounts);
+        let dead = accounts.values().filter(|a| a.config().enabled);
+        dead.filter_map(|a| {
+            let why = a.state().stopped.clone()?;
+            let config = a.config();
+            let label = if config.label.is_empty() { format!("账号 {}", a.id) } else { config.label.clone() };
+            Some((a.id, label, why.to_string()))
+        })
+        .collect()
+    }
+
     /// 解除冷却和停用，连同渠道地址上的冷却。
     pub fn reset(&self, id: u32) {
         let Some(account) = self.get(id) else { return };
         account.cooling.reset(|key| self.0.save_cooldown(Owner::Account(&account), key, 0, 0));
         account.retry_ms.store(0, Relaxed);
         account.revive();
+        self.0.save_stopped(&account);
         for gate in lock(&self.0.gates).get(&account.channel).into_iter().flatten() {
             gate.cooling.reset(|key| self.0.save_cooldown(Owner::Gate(gate), key, 0, 0));
         }

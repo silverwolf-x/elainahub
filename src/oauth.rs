@@ -340,7 +340,14 @@ pub(crate) async fn refresh(
         "token_expired",
         "invalid_refresh_token",
     ];
-    const HELD: [&str; 4] = ["account_on_hold", "account_disabled", "account_suspended", "organization_disabled"];
+    const HELD: [&str; 6] = [
+        "account_on_hold",
+        "account_disabled",
+        "account_suspended",
+        "organization_disabled",
+        "account_deactivated",
+        "account has been deactivated",
+    ];
     let Some((login, vendor)) = login(kind) else {
         return Err(RefreshError::Later("这种账号没有可以刷新的令牌".into(), None));
     };
@@ -370,6 +377,11 @@ pub(crate) async fn refresh(
         return Err(RefreshError::Restricted(why));
     }
     if (400..500).contains(&reply.status) && DEAD.contains(&code.as_str()) {
+        let why = if code == "refresh_token_reused" {
+            format!("另一个程序用过这个刷新令牌（比如 codex CLI）。{why}")
+        } else {
+            why
+        };
         return Err(RefreshError::Login(why));
     }
     let after = reply.headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<u32>().ok());
