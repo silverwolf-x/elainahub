@@ -342,7 +342,7 @@ setLanguage();
 draw();
 '@
 function Use-PageTools { Invoke-Js $pageTools | Out-Null; Invoke-Js 'gui.idle()' | Out-Null }
-$pages = [ordered]@{ channels = 'channels'; requests = 'requests'; overview = 'overview'; setup = 'connect' }
+$pages = [ordered]@{ channels = 'channels'; requests = 'requests'; overview = 'overview'; setup = 'settings' }
 function Measure-Load([string]$label, $p) {
     # Taken from the page's own clock, so the script's polling is not in the number.
     $end = Invoke-Js "performance.timeOrigin + performance.getEntriesByType('resource').find(e => e.name.endsWith('/api/state')).responseEnd"
@@ -437,7 +437,7 @@ try {
         $hr = [Win]::Shell_NotifyIconGetRect([ref]$icon, [ref]$rect)
         Check '2 tray icon registered' ($hr -eq 0) ('HRESULT 0x{0:X8}' -f $hr)
         Use-PageTools
-        foreach ($page in 'overview', 'channels', 'models', 'requests', 'plugins', 'connect') {
+        foreach ($page in 'overview', 'channels', 'models', 'requests', 'plugins', 'settings') {
             Invoke-Js "gui.open('$page')" | Out-Null
             Save-Page "empty-$page"
         }
@@ -509,7 +509,7 @@ try {
         Connect-Page
         Measure-Load 'warm:' $app
         Use-PageTools
-        Invoke-Js "gui.open('connect/settings')" | Out-Null
+        Invoke-Js "gui.open('settings/network')" | Out-Null
         Invoke-Js "document.querySelector('#page [role=switch]').click(); gui.idle().then(() => gui.click('保存'))" | Out-Null
         [void](Wait-Until -what 'close_to_tray to be saved' -test { Invoke-Js 'state.close_to_tray === true' })
         Close-Page
@@ -819,7 +819,7 @@ try {
         foreach ($i in 1..300) { [void](Invoke-Chat $script:key 'gpt-6.2-sol') }
         foreach ($model in $markup, 'evil-echo', 'evil-fail') { [void](Invoke-Chat $script:key $model) }
 
-        $script:tour = @('overview', 'channels', "channels/$(Invoke-Js 'state.channels.at(-1).id')", "channels/$(Invoke-Js 'state.channels.at(-1).id')/models", "channels/$(Invoke-Js 'state.channels.at(-1).id')/watch", "channels/$(Invoke-Js 'state.channels.at(-1).id')/settings", 'models', 'requests', 'plugins', 'plugins/compare', 'plugins/events', 'connect', 'connect/settings', 'connect/data') + @(Invoke-Js "state.plugins.map(one => 'plugins/p/' + one.id)")
+        $script:tour = @('overview', 'channels', "channels/$(Invoke-Js 'state.channels.at(-1).id')", "channels/$(Invoke-Js 'state.channels.at(-1).id')/models", "channels/$(Invoke-Js 'state.channels.at(-1).id')/watch", "channels/$(Invoke-Js 'state.channels.at(-1).id')/settings", 'models', 'requests', 'plugins', 'plugins/compare', 'plugins/events', 'settings/network', 'settings/keys', 'settings/data', 'settings/look', 'settings/about') + @(Invoke-Js "state.plugins.map(one => 'plugins/p/' + one.id)")
         $layouts = [ordered]@{
             light = @{ width = 1280; height = 800; scale = 1; phone = $false; theme = 'light'; lang = 'zh' }
             dark  = @{ width = 1280; height = 800; scale = 1; phone = $false; theme = 'dark'; lang = 'zh' }
@@ -914,7 +914,7 @@ try {
         Send-Key 'Escape' 27
         $closed = Invoke-Js "!document.querySelector('dialog')"
         $focused = 0
-        Invoke-Js "gui.open('connect/settings').then(() => { document.querySelector('#nav a').focus(); globalThis.reached = new Set(); })" | Out-Null
+        Invoke-Js "gui.open('settings/network').then(() => { document.querySelector('#nav a').focus(); globalThis.reached = new Set(); })" | Out-Null
         foreach ($i in 1..30) { Send-Key 'Tab' 9; Invoke-Js 'reached.add(document.activeElement)' | Out-Null }
         $focused = Invoke-Js "[...document.querySelectorAll('#page button:not([disabled]), #page input, #page select, #page textarea, #page a')].filter(one => one.checkVisibility() && !reached.has(one)).length"
         Check '6 usable with the keyboard alone' ($moved -and $opened -and $closed -and $focused -eq 0) "reordered $moved, detail opened $opened, Esc closed it $closed, controls Tab cannot reach: $focused"
@@ -922,7 +922,7 @@ try {
         # A failure is said where it happened, and a lost connection is said too.
         $refused = Invoke-Js @'
 (async () => {
-  await gui.open('connect/settings');
+  await gui.open('settings/network');
   gui.fill('[id$="/server/listen"]', 'nonsense');
   await gui.idle();
   await gui.click('保存');
@@ -936,11 +936,9 @@ try {
         # The phone key opens the page until it is revoked. Hidden header values survive an edit and cannot be saved as dots.
         $phone = Invoke-Js @'
 (async () => {
-  const press = async text => { gui.button(text).click(); await gui.sleep(100); };
   const status = key => fetch('/api/state', { headers: { 'x-elaina-admin': key } }).then(reply => reply.status);
-  await gui.open('connect/settings');
-  await press('生成手机口令');
-  await gui.click('生成');
+  await gui.open('settings/network');
+  await gui.click('生成手机口令');
   const { key, addresses } = cache.get('phone').data;
   const made = await status(key);
   const row = () => [...document.querySelectorAll('#page li .row')].find(one => one.firstChild.textContent === addresses[0]).querySelector('button');
@@ -984,7 +982,7 @@ try {
         Invoke-Js "document.querySelector('dialog').close(); drafts.clear(); gui.sleep(100)" | Out-Null
         [void](Invoke-Cdp 'Network.enable')
         [void](Invoke-Cdp 'Network.emulateNetworkConditions' @{ offline = $true; latency = 0; downloadThroughput = -1; uploadThroughput = -1 })
-        Invoke-Js "stream.abort(); gui.sleep(300).then(() => { location.hash = '#/connect/data'; return gui.sleep(6500); })" | Out-Null
+        Invoke-Js "stream.abort(); gui.sleep(300).then(() => { location.hash = '#/settings/data'; return gui.sleep(6500); })" | Out-Null
         $said = Invoke-Js "document.getElementById('main').textContent"
         Save-Page 'offline'
         [void](Invoke-Cdp 'Network.emulateNetworkConditions' @{ offline = $false; latency = 0; downloadThroughput = -1; uploadThroughput = -1 })

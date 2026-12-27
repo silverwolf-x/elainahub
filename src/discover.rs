@@ -1,4 +1,4 @@
-//! 渠道预设，和按地址加密钥认出上游的协议、模型、余额。不在请求路径上。
+//! 渠道预设，和按地址加密钥认出上游的协议、模型。不在请求路径上。
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -94,7 +94,7 @@ pub fn preset(id: &str) -> Option<&'static Preset> {
 }
 
 const BODY_CAP: usize = 4 * 1024 * 1024;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
 const HIDDEN_TOKEN_THRESHOLD: u32 = 100;
 
@@ -181,7 +181,7 @@ pub(crate) struct Failure {
 type Sent = Result<Reply, Failure>;
 
 /// 花钱的要带 `log`。
-async fn exchange(
+pub(crate) async fn exchange(
     client: &HttpClient,
     method: Method,
     url: &str,
@@ -206,7 +206,7 @@ async fn exchange(
 }
 
 /// 密钥已经在 `discover` 开头查过，都能放进请求头。
-fn auth_headers(protocol: Protocol, key: &str) -> HeaderMap {
+pub(crate) fn auth_headers(protocol: Protocol, key: &str) -> HeaderMap {
     let bearer = ("authorization", format!("Bearer {key}"));
     let all = match protocol {
         Protocol::Messages => {
@@ -500,20 +500,21 @@ pub(crate) async fn ask(
             "generationConfig": {"maxOutputTokens": most}
         }),
     };
-    let mut plain = HeaderMap::new();
-    plain.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if protocol == Protocol::Messages {
-        plain.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
+        headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
     }
-    let mut keyed = plain.clone();
-    apply(protocol, &mut keyed);
+    apply(protocol, &mut headers);
     let url = endpoint_url(protocol, prefix, Some(model.strip_prefix("models/").unwrap_or(model)));
-    let (url, plain, keyed) = (&url, &plain, &keyed);
+    let (url, headers) = (&url, &headers);
     let post = |body: Value| async move {
         let bytes = Bytes::from(body.to_string());
-        let mut log = payer.open(protocol, &url[prefix.len()..], model, (plain, keyed), &bytes);
+        let mut headers = headers.clone();
+        crate::outgoing::wire_headers(url, Some(bytes.len() as u64), &mut headers);
+        let mut log = payer.open(protocol, &url[prefix.len()..], model, &headers, &bytes);
         let sent =
-            exchange(client, Method::POST, url, keyed.clone(), bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
+            exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
         let (id, outcome) = (log.record().req.id, log.record().outcome);
         let this = log.this();
         let (usage, state) = usage_of(this, outcome);
@@ -615,49 +616,19 @@ async fn resolve(
     }
 }
 
-fn amount(value: &Value) -> Option<f64> {
-    value.as_f64().or_else(|| value.as_str()?.parse().ok())
-}
-
-async fn balance(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
-    let headers = auth_headers(Protocol::Chat, key);
-    let get = |url: String| {
-        let headers = &headers;
-        async move {
-            exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT, None)
-                .await
-                .ok()
-                .filter(Reply::ok)
-                .and_then(|r| r.json())
-        }
+/// 读一次余额，写成账号页能显示的一行。查不到时写原因。
+async fn balance_quota(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
+    let found = crate::balance::read(client, base, key, "").await;
+    let label = match found.currency.as_str() {
+        "" => "账户余额".to_owned(),
+        currency => format!("账户余额 · {currency}"),
     };
-    let (deepseek, sub2api) = tokio::join!(get(format!("{base}/user/balance")), get(format!("{base}/v1/usage")));
-    if let Some(body) = deepseek {
-        let quota: Vec<Quota> = body
-            .get("balance_infos")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|info| {
-                let total = info.get("total_balance").and_then(amount)?;
-                let currency = info.get("currency").and_then(Value::as_str).unwrap_or("?");
-                Some(Quota { label: format!("账户余额 · {currency}"), value: format!("{total:.2}") })
-            })
-            .collect();
-        if !quota.is_empty() {
-            return quota;
-        }
-    }
-    let Some(body) = sub2api else {
-        return Vec::new();
+    let value = match (found.error, found.left) {
+        (Some(error), _) => format!("查不到：{error}"),
+        (None, Some(left)) => format!("{left:.2}"),
+        (None, None) => "不限".to_owned(),
     };
-    let Some(left) = body.get("remaining").or_else(|| body.get("balance")).and_then(amount) else {
-        return Vec::new();
-    };
-    let unit = body.get("unit").and_then(Value::as_str).unwrap_or("USD");
-    // sub2api reports -1 for a subscription without a limit.
-    let value = if left < 0.0 { "不限".to_owned() } else { format!("{left:.2}") };
-    vec![Quota { label: format!("剩余额度 · {unit}"), value }]
+    vec![Quota { label, value }]
 }
 
 /// 先看域名，再看模型名。认不出是 `other`。
@@ -745,7 +716,7 @@ pub(crate) async fn discover(
         probe(client, Protocol::Responses, &base, versioned, responses, key),
         probe(client, Protocol::Messages, &base, versioned, messages, key),
         probe(client, Protocol::Gemini, &base, versioned, gemini, key),
-        balance(client, &base, key),
+        balance_quota(client, &base, key),
     );
     let probes = [&p_chat, &p_responses, &p_messages, &p_gemini];
     if !list.responded && !probes.iter().any(|p| p.responded) {

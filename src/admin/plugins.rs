@@ -77,6 +77,14 @@ pub(super) fn resume(app: &App) -> Outcome {
     Ok(list(app))
 }
 
+/// 防降智插件的几个固定地址，都转成它的按钮。插件没开时报错说明。
+pub(super) async fn guard(app: &App, name: &str, account: u32, mut args: Value) -> Outcome {
+    let fields = args.as_object_mut().ok_or_else(|| Failure::bad("正文要是一个 JSON 对象"))?;
+    fields.insert("account".into(), account.into());
+    let plugins = app.snapshot().plugins.clone();
+    plugins.action("codex-guard", name, &args.to_string()).await.map_err(plugin_failed)
+}
+
 pub(super) async fn action(app: &App, id: &str, name: &str, body: &[u8]) -> Outcome {
     let args: Value = parse(body)?;
     let plugins = app.snapshot().plugins.clone();

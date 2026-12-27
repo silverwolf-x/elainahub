@@ -7,9 +7,9 @@ use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, hidden, state};
 use crate::config::{Channel, Config, EditError, Found, private_url};
-use crate::discover::{discover, normalize};
+use crate::discover::{self, discover, normalize};
 use crate::ledger::Payer;
-use crate::types::{Discovery, ImportReport, Origin, Secret};
+use crate::types::{AccountKind, Discovery, ImportReport, Origin, Secret};
 use crate::{App, mask, proxy_for};
 
 /// 探测用哪个账号的密钥：指定的，否则第一个启用的 API 密钥账号。
@@ -80,7 +80,6 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
                 origin: Origin::Probe,
                 channel: (0, host.into()),
                 account: (0, "".into()),
-                price_permille: 1000,
             };
             let proxy = if ask.proxy.is_empty() { config.proxy.as_str() } else { ask.proxy.as_str() };
             (base_url, given.map(|key| (0, key)), proxy, private, payer)
@@ -94,6 +93,76 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
 /// 新渠道排在最后一层。
 fn last_priority(config: &Config) -> u16 {
     config.channels.iter().map(|c| c.priority).max().map_or(0, |p| p.saturating_add(1))
+}
+
+/// 官方预设有哪几种登录方式。
+pub(super) fn logins(preset: &str) -> &'static [&'static str] {
+    match preset {
+        "anthropic" => &["oauth", "api_key", "setup_token", "client"],
+        "openai" => &["oauth", "api_key", "client"],
+        "codex" => &["oauth", "client"],
+        _ => &["api_key"],
+    }
+}
+
+/// 密钥和登录方式对不对得上。时间 O(文字长)。
+fn check_keys(login: &str, fields: &Map<String, Value>) -> Result<(), Failure> {
+    let keys = ["key", "keys"].iter().filter_map(|name| fields.get(*name)?.as_str()).collect::<Vec<_>>().join("\n");
+    let mut lines = keys.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
+    let needs_keys = matches!(login, "api_key" | "setup_token");
+    if needs_keys && lines.peek().is_none() {
+        return Err(Failure::bad("缺少密钥"));
+    }
+    if !needs_keys && lines.peek().is_some() {
+        return Err(Failure::bad("这种登录方式不用填密钥"));
+    }
+    if login == "setup_token" && lines.any(|line| !line.starts_with("sk-ant-oat")) {
+        return Err(Failure::bad("长期令牌以 sk-ant-oat 开头，用 claude setup-token 生成"));
+    }
+    if login == "api_key" && lines.any(|line| line.starts_with("sk-ant-oat")) {
+        return Err(Failure::bad("这是长期令牌，不是 API key，请选长期令牌"));
+    }
+    Ok(())
+}
+
+/// `POST /api/upstreams`。带 `login` 时按预设一次建好渠道和账号，没建成账号就不留渠道。
+/// `oauth` 的账号在网页上登录完才出现，回答里的 `login` 和 `upstreams/{id}/login` 的回答一样。
+pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
+    let Some(login) = fields.remove("login") else { return add(app, fields) };
+    let login = login.as_str().unwrap_or_default().to_owned();
+    let id = fields.get("preset").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let preset = discover::preset(&id).ok_or_else(|| Failure::bad("login 要和 preset 一起写"))?;
+    if !logins(&id).contains(&login.as_str()) {
+        return Err(Failure::bad(format!("{} 不支持这种登录方式", preset.name)));
+    }
+    check_keys(&login, &fields)?;
+    fields.entry("name").or_insert_with(|| preset.name.as_str().into());
+    fields.entry("base_url").or_insert_with(|| preset.base_url.as_str().into());
+    let mut made = add(app, fields)?;
+    let channel =
+        made["id"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| Failure::bad("渠道没有建好"))?;
+    let finished = match login.as_str() {
+        "client" => {
+            let new = accounts::NewAccounts {
+                keys: String::new(),
+                kind: Some(AccountKind::ClientLogin),
+                label: String::new(),
+            };
+            accounts::add(app, channel, new).map(|report| made["accounts"] = report)
+        }
+        "oauth" => {
+            let kind = if id == "anthropic" { AccountKind::Claude } else { AccountKind::Codex };
+            let started = accounts::login(app, channel, accounts::Login { kind }).await;
+            started.map(|status| made["login"] = status)
+        }
+        _ if made["accounts"]["added"].as_array().is_some_and(|added| !added.is_empty()) => Ok(()),
+        _ => Err(Failure::bad(made["accounts"]["rejected"][0][1].as_str().unwrap_or("没有可用的密钥"))),
+    };
+    if let Err(why) = finished {
+        delete(app, channel)?;
+        return Err(why);
+    }
+    Ok(made)
 }
 
 /// 正文是 `[[upstream]]` 的字段，另加 `keys`（每行一把）和 `discovery`（探测结果，没有就在后台探测）。

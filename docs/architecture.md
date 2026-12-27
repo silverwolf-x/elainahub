@@ -940,7 +940,7 @@ enabled = true
 - 上游不支持 `count_tokens` 时返回 404，让 Claude Code 用自己的估算。上游不支持 `compact` 时明确报错，不悄悄降级。
 - 登录直通时，Codex 的 `/models` 要转发给 `chatgpt.com/backend-api/codex`，由 relay 发出这个请求，`agent-codex` 把网关自己的别名追加进去。Claude Code 会跳过模型发现，需要用户自己设模型变量。
 
-**网关不写客户端配置。** 接入页只显示地址和几段可以复制的示例，不读也不写客户端的任何文件。Codex 按供应商 ID 给历史会话分组，换 ID 后旧会话不在列表里，示例旁边会写明这一点：
+**网关不写客户端配置。** 界面只给地址和密钥，不读也不写客户端的任何文件。Codex 按供应商 ID 给历史会话分组，换 ID 后旧会话不在列表里：
 
 | 接法 | 旧会话 | ChatGPT 登录直通 |
 |---|---|---|
@@ -1011,19 +1011,18 @@ axonhub 的转换代码 `llm/` 是 LGPL-3.0。我们学它的行为，自己造�
 
 | 档 | 哪些头 | 存什么 |
 |---|---|---|
-| 密钥 | `authorization`、`x-api-key`、`cookie`、`set-cookie`、`x-elaina-key`，以及名字以 key、auth、authorization、token 结尾或含 secret、password、signature 的头 | 名字和长度 |
-| 身份 | 账号、组织、会话、安装编号、`x-codex-turn-state`、`x-forwarded-for` | 用本机随机密钥算的 HMAC 前 64 位。能看出“是不是同一个”，看不出是谁 |
+| 密钥 | `authorization`、`x-api-key`、`cookie`、`set-cookie`、`x-elaina-key`，以及名字以 key、auth、authorization、token 结尾或含 secret、password、signature 的头，以及 `x-codex-turn-state`、账号里自定义的请求头 | 长度；满 12 个字符的再露末尾 4 个 |
 | 已知信号 | `openai-model`、`x-codex-*` 的额度和安全字段、限流头、`user-agent`、beta 开关、请求 ID | 原值 |
-| 未知 | 其余 | 响应头存原值，至多 256 字节。请求头只存名字和长度。`location` 去掉查询串 |
+| 未知 | 其余 | 请求头和响应头都存原值，至多 4096 字节。`location` 去掉查询串 |
 
-未知的响应头默认存原值，因为以后的检测方法很可能要用到今天还不认识的头。**不论哪一档，存原值之前都先查一遍**：值里只要含有任何已知密钥，就只存长度。`record` 里指定的头也不例外。两个默认值都能改：
+未知的头默认存原值，因为以后的检测方法很可能要用到今天还不认识的头。**不论哪一档，存原值之前都先查一遍**：值里只要含有任何已知密钥，就只存长度。`record` 里指定的头也不例外。两个默认值都能改：
 
 ```toml
 [feature.ft-headers]
 enabled = true
 keep_days = 14
 unknown_response = "value"            # value、length 二选一
-unknown_request = "length"
+unknown_request = "value"
 record = ["x-my-header"]              # 指定的头存原值。密钥档不可覆盖
 ```
 
@@ -1059,7 +1058,6 @@ flowchart LR
     end
     hk -->|"入队"| db[("事实和头")]
     db --> d1["ft-model-check<br/>模型不一致"]
-    db --> d2["ft-lattice<br/>推理长度统计"]
     db --> d3["你以后写的检测模块"]
     db -->|"GET /facts，检测密钥"| ext["外部检测程序<br/>Python、JS 都行"]
     fp["lm-detector<br/>主动指纹，手动运行"] -.->|"像普通客户端一样连网关"| hot
@@ -1451,12 +1449,12 @@ CREATE INDEX body_day ON body (day);
 
 “输入一个模型，预告会选谁”的 `/explain` 放到第二版。真实选路会先经过粘性和额度这些钩子，预告做不到完全一致。首版在每条请求里记下真实的选择原因，比预告更可靠。
 
-界面共六页：概览、上游、模型、请求、功能、接入。中文和英文，深色和浅色，手机可用。
+界面共六页：概览、请求、渠道、模型、插件、设置。中文和英文，深色和浅色，手机可用。
 
 - 概览只有四张图：花费、首 token 时间、网关自身耗时、缓存命中率。
 - 请求页显示路由过程：试了谁、为什么失败、为什么换。旁边是往返头和检测结论。
 - 功能页就是模块清单，每个模块一行，有开关和来源链接。
-- 接入页显示地址和示例片段，只供复制。
+- 设置页管网络、访问密钥、数据和备份、外观、关于。
 - 用 Svelte 5 静态构建，压缩后不超过 150 KB。编译时可以整个去掉。
 
 ## 20. 安全

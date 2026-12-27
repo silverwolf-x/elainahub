@@ -1,11 +1,13 @@
 pub mod accounts;
 pub mod admin;
+pub mod balance;
 mod client_login;
 pub mod config;
 pub mod discover;
 pub mod import;
 mod ledger;
 mod mask;
+mod names;
 pub mod notice;
 pub mod oauth;
 mod outgoing;
@@ -24,6 +26,7 @@ pub mod store;
 pub mod tap;
 mod tasks;
 pub mod types;
+mod update;
 pub mod upload;
 pub mod upstream;
 
@@ -133,6 +136,7 @@ pub(crate) struct App {
     pub(crate) store: Store,
     pub(crate) upstreams: Arc<Upstreams>,
     pub(crate) logins: Logins,
+    pub(crate) updates: update::Updates,
     pub(crate) notices: Arc<Notices>,
     pub(crate) live: Live,
     /// 配置变了，看看有没有渠道还没探测过。
@@ -401,6 +405,7 @@ impl Gateway {
             store,
             upstreams,
             logins: Logins::default(),
+            updates: update::Updates::default(),
             notices,
             live: Live::default(),
             changed: Notify::new(),
@@ -413,6 +418,7 @@ impl Gateway {
         runtime.spawn(tasks::watch_config(app.clone()));
         runtime.spawn(tasks::watch_health(app.clone()));
         runtime.spawn(tasks::find_endpoints(app.clone()));
+        runtime.spawn(update::watch(app.clone()));
         runtime.spawn(admin::live::pump(app.clone()));
         {
             let _guard = runtime.enter();

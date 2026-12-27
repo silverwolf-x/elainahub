@@ -1,0 +1,1266 @@
+# 默认的模型名归类规则：一个官方型号一条。匹配前名字先转小写。
+# 版本、价格不同的型号各写各的，不合并。
+
+[name."chat-latest"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*chat[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-fable-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?fable[-._ ]?5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-fable-5-1"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?fable[-._ ]?5[-._p]1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-fable-5-2"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?fable[-._ ]?5[-._p]2(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-haiku-4-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?haiku[-._ ]?4[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-haiku-5-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?haiku[-._ ]?5[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-mythos-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?mythos[-._ ]?5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-mythos-5-1"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?mythos[-._ ]?5[-._p]1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-mythos-5-2"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?mythos[-._ ]?5[-._p]2(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-mythos-preview"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?mythos[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-opus-4-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?opus[-._ ]?4[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-opus-4-6"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?opus[-._ ]?4[-._p]6(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-opus-4-7"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?opus[-._ ]?4[-._p]7(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-opus-4-8"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?opus[-._ ]?4[-._p]8(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-opus-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?opus[-._ ]?5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-opus-5-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?opus[-._ ]?5[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-opus-5-6"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?opus[-._ ]?5[-._p]6(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-sonnet-4-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?sonnet[-._ ]?4[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-sonnet-4-6"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?sonnet[-._ ]?4[-._p]6(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-sonnet-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?sonnet[-._ ]?5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-sonnet-5-5"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?sonnet[-._ ]?5[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."claude-sonnet-5-6"]
+vendor = "anthropic"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*claude[-._ ]?sonnet[-._ ]?5[-._p]6(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."codestral-2508"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*codestral[-._ ]?2508(?:[-:@_](?:free))*$'
+
+[name."codestral-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*codestral[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."codestral-mamba-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*codestral[-._ ]?mamba[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."computer-use-preview"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*computer[-._ ]?use[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."daybreak-blue-latest"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*daybreak[-._ ]?blue[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."daybreak-red-latest"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*daybreak[-._ ]?red[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-chat"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?chat(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-coder"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?coder(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-flash"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-r1"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?r1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-reasoner"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?reasoner(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-v3"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?v3(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-v3.2"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?v3[-._p]2(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-v4-flash"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?v4[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-v4-flash-vision-exp"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?v4[-._ ]?flash[-._ ]?vision[-._ ]?exp(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."deepseek-v4-pro"]
+vendor = "deepseek"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*deepseek[-._ ]?v4[-._ ]?pro(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."devstral-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*devstral[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."devstral-medium-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*devstral[-._ ]?medium[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."devstral-small-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*devstral[-._ ]?small[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-2.5-computer-use-preview-10-2025"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?2[-._p]5[-._ ]?computer[-._ ]?use[-._ ]?preview[-._ ]?10[-._p]2025(?:[-:@_](?:free))*$'
+
+[name."gemini-2.5-flash"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?2[-._p]5[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-2.5-flash-lite"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?2[-._p]5[-._ ]?flash[-._ ]?lite(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-3-flash-preview"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?3[-._ ]?flash[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-3.1-flash-lite"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?3[-._p]1[-._ ]?flash[-._ ]?lite(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-3.1-flash-lite-preview"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?3[-._p]1[-._ ]?flash[-._ ]?lite[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-3.1-pro-preview"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?3[-._p]1[-._ ]?pro[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-3.1-pro-preview-customtools"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?3[-._p]1[-._ ]?pro[-._ ]?preview[-._ ]?customtools(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-3.5-flash-lite"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?3[-._p]5[-._ ]?flash[-._ ]?lite(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-3.6-flash"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?3[-._p]6[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-3.7-flash"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?3[-._p]7[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-3.8-flash"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?3[-._p]8[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-4-argon"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?4[-._ ]?argon(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-4-carbon"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?4[-._ ]?carbon(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-4-hydrogen"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?4[-._ ]?hydrogen(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-4-neon"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?4[-._ ]?neon(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-exp-1206"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?exp[-._ ]?1206(?:[-:@_](?:free))*$'
+
+[name."gemini-flash-lite-latest"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?flash[-._ ]?lite[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-gemma-2-27b-it"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?gemma[-._ ]?2[-._p]27b[-._ ]?it(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-gemma-2-9b-it"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?gemma[-._ ]?2[-._p]9b[-._ ]?it(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-helium"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?helium(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemini-pro-latest"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemini[-._ ]?pro[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemma-4-26b-a4b-it"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemma[-._ ]?4[-._p]26b[-._ ]?a4b[-._ ]?it(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gemma-4-31b-it"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gemma[-._ ]?4[-._p]31b[-._ ]?it(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."genie-4"]
+vendor = "google"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*genie[-._ ]?4(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4-32b-0414-128k"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]32b[-._ ]?0414[-._p]128k(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4.5"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4.5-air"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]5[-._ ]?air(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4.5-airx"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]5[-._ ]?airx(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4.5-flash"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]5[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4.5-x"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]5[-._ ]?x(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4.5v"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]5v(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4.6"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]6(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4.7"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]7(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-4.7-flash"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?4[-._p]7[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5-code"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5[-._ ]?code(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5.1"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5[-._p]1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5.2"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5[-._p]2(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5.2-fast-preview"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5[-._p]2[-._ ]?fast[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5.3"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5[-._p]3(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5.3-flash"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5[-._p]3[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5.4"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5[-._p]4(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."glm-5v-turbo"]
+vendor = "zai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*glm[-._ ]?5v[-._ ]?turbo(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-3.5-turbo"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?3[-._p]5[-._ ]?turbo(?:[-:@_](?:free))*$'
+
+[name."gpt-3.5-turbo-0125"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?3[-._p]5[-._ ]?turbo[-._ ]?0125(?:[-:@_](?:free))*$'
+
+[name."gpt-3.5-turbo-1106"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?3[-._p]5[-._ ]?turbo[-._ ]?1106(?:[-:@_](?:free))*$'
+
+[name."gpt-3.5-turbo-16k"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?3[-._p]5[-._ ]?turbo[-._ ]?16k(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-4"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-4-1106-preview"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4[-._p]1106[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-4-turbo"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4[-._ ]?turbo(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-4.1"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4[-._p]1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-4.1-mini"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4[-._p]1[-._ ]?mini(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-4.1-nano"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4[-._p]1[-._ ]?nano(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-4o"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4o(?:[-:@_](?:free))*$'
+
+[name."gpt-4o-2024-05-13"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4o[-._ ]?2024[-._p]05[-._p]13(?:[-:@_](?:free))*$'
+
+[name."gpt-4o-2024-08-06"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4o[-._ ]?2024[-._p]08[-._p]06(?:[-:@_](?:free))*$'
+
+[name."gpt-4o-2024-11-20"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4o[-._ ]?2024[-._p]11[-._p]20(?:[-:@_](?:free))*$'
+
+[name."gpt-4o-mini"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4o[-._ ]?mini(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-4o-mini-search-preview"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4o[-._ ]?mini[-._ ]?search[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-4o-search-preview"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?4o[-._ ]?search[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5-chat"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._ ]?chat(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5-chat-latest"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._ ]?chat[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5-codex"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._ ]?codex(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5-mini"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._ ]?mini(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5-nano"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._ ]?nano(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5-pro"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._ ]?pro(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5-search-api"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._ ]?search[-._ ]?api(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.1"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.1-chat-latest"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]1[-._ ]?chat[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.1-codex"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]1[-._ ]?codex(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.1-codex-max"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]1[-._ ]?codex[-._ ]?max(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.1-codex-mini"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]1[-._ ]?codex[-._ ]?mini(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.2"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]2(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.2-chat-latest"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]2[-._ ]?chat[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.2-codex"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]2[-._ ]?codex(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.2-pro"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]2[-._ ]?pro(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.3-chat-latest"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]3[-._ ]?chat[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.3-codex"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]3[-._ ]?codex(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.4"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]4(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.4-mini"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]4[-._ ]?mini(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.4-nano"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]4[-._ ]?nano(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.4-pro"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]4[-._ ]?pro(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.5"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.5-cyber"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]5[-._ ]?cyber(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.5-cyber-preview"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]5[-._ ]?cyber[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.5-pro"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]5[-._ ]?pro(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.6"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]6(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.6-cyber"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]6[-._ ]?cyber(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.6-luna"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]6[-._ ]?luna(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.6-sol"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]6[-._ ]?sol(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-5.6-terra"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?5[-._p]6[-._ ]?terra(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6-astra"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._ ]?astra(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6-astra-healthcare"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._ ]?astra[-._ ]?healthcare(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6-astra-law"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._ ]?astra[-._ ]?law(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6-cyber"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._ ]?cyber(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6-luna"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._ ]?luna(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6-luna-healthcare"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._ ]?luna[-._ ]?healthcare(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6-rosalind"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._ ]?rosalind(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6-sol"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._ ]?sol(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.1-sol"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]1[-._ ]?sol(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.1-sol-healthcare"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]1[-._ ]?sol[-._ ]?healthcare(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.1-terra"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]1[-._ ]?terra(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.1-terra-healthcare"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]1[-._ ]?terra[-._ ]?healthcare(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.2-astra"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]2[-._ ]?astra(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.2-astra-healthcare"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]2[-._ ]?astra[-._ ]?healthcare(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.2-astra-law"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]2[-._ ]?astra[-._ ]?law(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.2-cyber"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]2[-._ ]?cyber(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.2-sol"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]2[-._ ]?sol(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.2-sol-healthcare"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]2[-._ ]?sol[-._ ]?healthcare(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.3-astra"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]3[-._ ]?astra(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.3-astra-healthcare"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]3[-._ ]?astra[-._ ]?healthcare(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-6.3-astra-law"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?6[-._p]3[-._ ]?astra[-._ ]?law(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-daybreak-blue-latest"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?daybreak[-._ ]?blue[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-daybreak-red-latest"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?daybreak[-._ ]?red[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-rosalind-discovery"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?rosalind[-._ ]?discovery(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."gpt-rosalind-research"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*gpt[-._ ]?rosalind[-._ ]?research(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-0309-non-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._p]0309[-._ ]?non[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-0309-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._p]0309[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-beta"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?beta(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-beta-0309-non-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?beta[-._ ]?0309[-._ ]?non[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-beta-0309-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?beta[-._ ]?0309[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-beta-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?beta[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-beta-latest-non-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?beta[-._ ]?latest[-._ ]?non[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-beta-latest-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?beta[-._ ]?latest[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-beta-non-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?beta[-._ ]?non[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-beta-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?beta[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-experimental-beta-0304"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?experimental[-._ ]?beta[-._ ]?0304(?:[-:@_](?:free))*$'
+
+[name."grok-4.20-experimental-beta-0304-non-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?experimental[-._ ]?beta[-._ ]?0304[-._ ]?non[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-experimental-beta-0304-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?experimental[-._ ]?beta[-._ ]?0304[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-experimental-beta-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?experimental[-._ ]?beta[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-experimental-beta-non-reasoning-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?experimental[-._ ]?beta[-._ ]?non[-._ ]?reasoning[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-experimental-beta-reasoning-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?experimental[-._ ]?beta[-._ ]?reasoning[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-multi-agent"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?multi[-._ ]?agent(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-multi-agent-beta-0309"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?multi[-._ ]?agent[-._ ]?beta[-._ ]?0309(?:[-:@_](?:free))*$'
+
+[name."grok-4.20-multi-agent-beta-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?multi[-._ ]?agent[-._ ]?beta[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-multi-agent-experimental-beta-0304"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?multi[-._ ]?agent[-._ ]?experimental[-._ ]?beta[-._ ]?0304(?:[-:@_](?:free))*$'
+
+[name."grok-4.20-multi-agent-experimental-beta-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?multi[-._ ]?agent[-._ ]?experimental[-._ ]?beta[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-multi-agent-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?multi[-._ ]?agent[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-non-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?non[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-non-reasoning-gv2"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?non[-._ ]?reasoning[-._ ]?gv2(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-non-reasoning-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?non[-._ ]?reasoning[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-reasoning"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?reasoning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-reasoning-gv2"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?reasoning[-._ ]?gv2(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.20-reasoning-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]20[-._ ]?reasoning[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.3"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]3(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.3-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]3[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.5"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.5-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]5[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.6"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]6(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.6-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]6[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.7"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]7(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-4.7-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?4[-._p]7[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-build-0.1"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?build[-._ ]?0[-._p]1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-build-latest"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?build[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-code-fast"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?code[-._ ]?fast(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."grok-code-fast-1"]
+vendor = "xai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*grok[-._ ]?code[-._ ]?fast[-._ ]?1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."kimi-k2.5"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*kimi[-._ ]?k2[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."kimi-k2.6"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*kimi[-._ ]?k2[-._p]6(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."kimi-k2.7-code"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*kimi[-._ ]?k2[-._p]7[-._ ]?code(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."kimi-k3"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*kimi[-._ ]?k3(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."kimi-k3.1-pro"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*kimi[-._ ]?k3[-._p]1[-._ ]?pro(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."kimi-k3.1-pro-highspeed"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*kimi[-._ ]?k3[-._p]1[-._ ]?pro[-._ ]?highspeed(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."magistral-medium-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*magistral[-._ ]?medium[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."magistral-small-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*magistral[-._ ]?small[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mimo-v2.6-flash"]
+vendor = "xiaomi"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mimo[-._ ]?v2[-._p]6[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mimo-v2.6-pro"]
+vendor = "xiaomi"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mimo[-._ ]?v2[-._p]6[-._ ]?pro(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."minimax-m2"]
+vendor = "minimax"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*minimax[-._ ]?m2(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."minimax-m2.1"]
+vendor = "minimax"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*minimax[-._ ]?m2[-._p]1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."minimax-m2.1-lightning"]
+vendor = "minimax"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*minimax[-._ ]?m2[-._p]1[-._ ]?lightning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."minimax-m2.5"]
+vendor = "minimax"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*minimax[-._ ]?m2[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."minimax-m2.5-lightning"]
+vendor = "minimax"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*minimax[-._ ]?m2[-._p]5[-._ ]?lightning(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."minimax-m3"]
+vendor = "minimax"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*minimax[-._ ]?m3(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."minimax-m3.1-flash"]
+vendor = "minimax"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*minimax[-._ ]?m3[-._p]1[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."ministral-14b-2512"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*ministral[-._ ]?14b[-._ ]?2512(?:[-:@_](?:free))*$'
+
+[name."ministral-14b-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*ministral[-._ ]?14b[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."ministral-3-14b-2512"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*ministral[-._ ]?3[-._p]14b[-._ ]?2512(?:[-:@_](?:free))*$'
+
+[name."ministral-3-3b-2512"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*ministral[-._ ]?3[-._p]3b[-._ ]?2512(?:[-:@_](?:free))*$'
+
+[name."ministral-3-8b-2512"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*ministral[-._ ]?3[-._p]8b[-._ ]?2512(?:[-:@_](?:free))*$'
+
+[name."ministral-3b-2512"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*ministral[-._ ]?3b[-._ ]?2512(?:[-:@_](?:free))*$'
+
+[name."ministral-3b-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*ministral[-._ ]?3b[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."ministral-8b-2512"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*ministral[-._ ]?8b[-._ ]?2512(?:[-:@_](?:free))*$'
+
+[name."ministral-8b-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*ministral[-._ ]?8b[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-5-0-flash"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?5[-._p]0[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-5-0-nano"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?5[-._p]0[-._ ]?nano(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-5-flash"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?5[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-5-nano"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?5[-._ ]?nano(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-code-agent-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?code[-._ ]?agent[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-code-fim-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?code[-._ ]?fim[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-code-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?code[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-large-2512"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?large[-._ ]?2512(?:[-:@_](?:free))*$'
+
+[name."mistral-large-3"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?large[-._ ]?3(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-large-4"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?large[-._ ]?4(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-large-4-0"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?large[-._ ]?4[-._p]0(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-large-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?large[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-medium"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?medium(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-medium-3"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?medium[-._ ]?3(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-medium-3-5"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?medium[-._ ]?3[-._p]5(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-medium-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?medium[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-small"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?small(?:[-:@_](?:free))*$'
+
+[name."mistral-small-2603"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?small[-._ ]?2603(?:[-:@_](?:free))*$'
+
+[name."mistral-small-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?small[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-tiny"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?tiny(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-vibe-cli-fast"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?vibe[-._ ]?cli[-._ ]?fast(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-vibe-cli-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?vibe[-._ ]?cli[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."mistral-vibe-cli-with-tools"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*mistral[-._ ]?vibe[-._ ]?cli[-._ ]?with[-._ ]?tools(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."moonshot-v1-128k"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*moonshot[-._ ]?v1[-._p]128k(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."moonshot-v1-128k-vision-preview"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*moonshot[-._ ]?v1[-._p]128k[-._ ]?vision[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."moonshot-v1-32k"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*moonshot[-._ ]?v1[-._p]32k(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."moonshot-v1-32k-vision-preview"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*moonshot[-._ ]?v1[-._p]32k[-._ ]?vision[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."moonshot-v1-8k"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*moonshot[-._ ]?v1[-._p]8k(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."moonshot-v1-8k-vision-preview"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*moonshot[-._ ]?v1[-._p]8k[-._ ]?vision[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."moonshot-v1-auto"]
+vendor = "moonshotai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*moonshot[-._ ]?v1[-._ ]?auto(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."muse-ember-1.0"]
+vendor = "meta"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*muse[-._ ]?ember[-._ ]?1[-._p]0(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."muse-ember-1.1"]
+vendor = "meta"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*muse[-._ ]?ember[-._ ]?1[-._p]1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."muse-spark-1.1"]
+vendor = "meta"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*muse[-._ ]?spark[-._ ]?1[-._p]1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."muse-spark-1.2"]
+vendor = "meta"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*muse[-._ ]?spark[-._ ]?1[-._p]2(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."muse-spark-1.2-contributor"]
+vendor = "meta"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*muse[-._ ]?spark[-._ ]?1[-._p]2[-._ ]?contributor(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."muse-spark-1.3"]
+vendor = "meta"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*muse[-._ ]?spark[-._ ]?1[-._p]3(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."muse-spark-1.3-contributor"]
+vendor = "meta"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*muse[-._ ]?spark[-._ ]?1[-._p]3[-._ ]?contributor(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."muse-wonder-1.0"]
+vendor = "meta"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*muse[-._ ]?wonder[-._ ]?1[-._p]0(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."o1"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*o1(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."o1-pro"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*o1[-._ ]?pro(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."o3"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*o3(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."o3-mini"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*o3[-._ ]?mini(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."o3-pro"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*o3[-._ ]?pro(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."o4-mini"]
+vendor = "openai"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*o4[-._ ]?mini(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."open-mistral-nemo"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*open[-._ ]?mistral[-._ ]?nemo(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."pixtral-large-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*pixtral[-._ ]?large[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen-coder"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?coder(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen-flash"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?flash(?:[-:@_](?:free))*$'
+
+[name."qwen-flash-2025-07-28"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?flash[-._ ]?2025[-._p]07[-._p]28(?:[-:@_](?:free))*$'
+
+[name."qwen-max"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?max(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen-plus"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?plus(?:[-:@_](?:free))*$'
+
+[name."qwen-plus-2025-01-25"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?plus[-._ ]?2025[-._p]01[-._p]25(?:[-:@_](?:free))*$'
+
+[name."qwen-plus-2025-04-28"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?plus[-._ ]?2025[-._p]04[-._p]28(?:[-:@_](?:free))*$'
+
+[name."qwen-plus-2025-07-14"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?plus[-._ ]?2025[-._p]07[-._p]14(?:[-:@_](?:free))*$'
+
+[name."qwen-plus-2025-07-28"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?plus[-._ ]?2025[-._p]07[-._p]28(?:[-:@_](?:free))*$'
+
+[name."qwen-plus-2025-09-11"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?plus[-._ ]?2025[-._p]09[-._p]11(?:[-:@_](?:free))*$'
+
+[name."qwen-plus-2025-12-01"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?plus[-._ ]?2025[-._p]12[-._p]01(?:[-:@_](?:free))*$'
+
+[name."qwen-plus-latest"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?plus[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen-turbo"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?turbo(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen-turbo-latest"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen[-._ ]?turbo[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3-coder-flash"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?coder[-._ ]?flash(?:[-:@_](?:free))*$'
+
+[name."qwen3-coder-flash-2025-07-28"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?coder[-._ ]?flash[-._ ]?2025[-._p]07[-._p]28(?:[-:@_](?:free))*$'
+
+[name."qwen3-coder-plus"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?coder[-._ ]?plus(?:[-:@_](?:free))*$'
+
+[name."qwen3-coder-plus-2025-07-22"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?coder[-._ ]?plus[-._ ]?2025[-._p]07[-._p]22(?:[-:@_](?:free))*$'
+
+[name."qwen3-max"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?max(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3-max-preview"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?max[-._ ]?preview(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3-next-80b-a3b-instruct"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?next[-._ ]?80b[-._ ]?a3b[-._ ]?instruct(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3-next-80b-a3b-thinking"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?next[-._ ]?80b[-._ ]?a3b[-._ ]?thinking(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3-vl-235b-a22b-instruct"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?vl[-._ ]?235b[-._ ]?a22b[-._ ]?instruct(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3-vl-235b-a22b-thinking"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?vl[-._ ]?235b[-._ ]?a22b[-._ ]?thinking(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3-vl-32b-instruct"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?vl[-._ ]?32b[-._ ]?instruct(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3-vl-32b-thinking"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?vl[-._ ]?32b[-._ ]?thinking(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3-vl-plus"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._ ]?vl[-._ ]?plus(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3.5-flash"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]5[-._ ]?flash(?:[-:@_](?:free))*$'
+
+[name."qwen3.5-flash-2026-02-23"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]5[-._ ]?flash[-._ ]?2026[-._p]02[-._p]23(?:[-:@_](?:free))*$'
+
+[name."qwen3.5-plus"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]5[-._ ]?plus(?:[-:@_](?:free))*$'
+
+[name."qwen3.5-plus-2026-02-15"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]5[-._ ]?plus[-._ ]?2026[-._p]02[-._p]15(?:[-:@_](?:free))*$'
+
+[name."qwen3.5-plus-2026-04-20"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]5[-._ ]?plus[-._ ]?2026[-._p]04[-._p]20(?:[-:@_](?:free))*$'
+
+[name."qwen3.6-flash"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]6[-._ ]?flash(?:[-:@_](?:free))*$'
+
+[name."qwen3.6-flash-2026-04-16"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]6[-._ ]?flash[-._ ]?2026[-._p]04[-._p]16(?:[-:@_](?:free))*$'
+
+[name."qwen3.6-plus"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]6[-._ ]?plus(?:[-:@_](?:free))*$'
+
+[name."qwen3.6-plus-2026-04-02"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]6[-._ ]?plus[-._ ]?2026[-._p]04[-._p]02(?:[-:@_](?:free))*$'
+
+[name."qwen3.7-flash"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]7[-._ ]?flash(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3.7-max"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]7[-._ ]?max(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwen3.7-plus-2026-05-26"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]7[-._ ]?plus[-._ ]?2026[-._p]05[-._p]26(?:[-:@_](?:free))*$'
+
+[name."qwen3.8-max"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwen3[-._p]8[-._ ]?max(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."qwq-plus"]
+vendor = "alibaba"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*qwq[-._ ]?plus(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'
+
+[name."voxtral-small-2507"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*voxtral[-._ ]?small[-._ ]?2507(?:[-:@_](?:free))*$'
+
+[name."voxtral-small-latest"]
+vendor = "mistral"
+pattern = '^(?:[^/]*/)*(?:(?:\[[^\]]*\]|【[^】]*】)\s*)*voxtral[-._ ]?small[-._ ]?latest(?:[-:@_](?:free|\d{4}-\d\d-\d\d|\d{8}|\d{6}|\d{4}))*$'

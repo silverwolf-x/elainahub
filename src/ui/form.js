@@ -67,6 +67,34 @@ function control(key, spec) {
   return h('input', { ...props, type: spec.type === 'secret' ? 'password' : spec.type === 'int' || spec.type === 'num' ? 'number' : 'text', step: spec.type === 'num' ? 'any' : undefined });
 }
 
+// 点一下就地改。回车或移开就保存，Esc 放弃。没改就不保存。
+function inlineEdit(key, label, value, save) {
+  const draft = typed(key, 'inline');
+  const drop = () => {
+    drafts.delete(key);
+    draw();
+  };
+  if (draft === undefined) return h('div.tight', h('button.edit', { type: 'button', title: label, disabled: busy(key), onclick: () => {
+    ops.delete(key);
+    type(key, 'inline', value);
+    requestAnimationFrame(() => document.getElementById(key + 'inline')?.select());
+  } }, h('span.cut', value || label), icon('edit')), trouble(key));
+  const commit = async () => {
+    const next = typed(key, 'inline')?.trim();
+    if (next === undefined || busy(key)) return;
+    if (next === value || await run(key, () => save(next)) !== undefined) drop();
+  };
+  return h('div.tight', input(key, 'inline', { 'aria-label': label, disabled: busy(key), onblur: commit, onkeydown: event => {
+    if (event.key === 'Enter' && !event.isComposing) event.currentTarget.blur();
+    else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      ops.delete(key);
+      drop();
+    }
+  } }), trouble(key));
+}
+
 // 每个字段最后一次没被改时的值。开始改以后就不动，保存前拿它和现在的值比。
 const began = new Map();
 const current = spec => JSON.stringify(spec.was ?? spec.value ?? null);

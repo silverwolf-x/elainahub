@@ -28,7 +28,6 @@ pub(crate) struct Payer<'a> {
     pub(crate) origin: Origin,
     pub(crate) channel: (u32, Arc<str>),
     pub(crate) account: (u32, Arc<str>),
-    pub(crate) price_permille: u32,
 }
 
 impl<'a> Payer<'a> {
@@ -40,18 +39,17 @@ impl<'a> Payer<'a> {
             origin,
             channel: (channel.id, channel.name.as_str().into()),
             account: (account, label.into()),
-            price_permille: channel.price_permille,
         }
     }
 
     /// 发之前先开好记录，在 Drop 里交：发到一半退出也在。`path` 接在前缀后面，`model` 在正文和路径里都没写时才用。
-    /// `headers` 不含凭据；`keyed` 是带凭据的，只用来遮住上游的回显。O(正文长度)。
+    /// `headers` 是真正发出去的，含凭据，落盘时遮住。O(正文长度)。
     pub(crate) fn open(
         &self,
         protocol: Protocol,
         path: &str,
         model: &str,
-        (headers, keyed): (&HeaderMap, &HeaderMap),
+        headers: &HeaderMap,
         body: &Bytes,
     ) -> Log {
         let path = path.split('?').next().unwrap_or_default();
@@ -82,14 +80,14 @@ impl<'a> Payer<'a> {
         };
         let mut record = RequestRecord::new(req, now_ms(), self.app.snapshot().plugins.clone());
         record.origin = self.origin.clone();
-        record.credentials = keyed.clone();
+        // 渠道没保存时这把密钥还不在保险箱里，靠它遮住上游的回显。
+        record.credentials = headers.clone();
         record.tries.push(Try {
             seq: 1,
             channel_id: self.channel.0,
             account_id: self.account.0,
             channel: self.channel.1.clone(),
             account: self.account.1.clone(),
-            price_permille: self.price_permille,
             protocol,
             transport: Transport::Http,
             model_sent: model,

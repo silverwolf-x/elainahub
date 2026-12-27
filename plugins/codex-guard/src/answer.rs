@@ -5,6 +5,8 @@ pub struct Answer {
     pub text: String,
     /// 结束事件里的，没有就用开始事件里的。
     pub top_p: Option<f64>,
+    /// 上游说是哪个模型答的。没说是空的。
+    pub model: String,
 }
 
 #[derive(Default)]
@@ -69,7 +71,8 @@ pub fn read(text: &str) -> Result<Answer, Fault> {
                 }
                 let full = written(response);
                 let text = if full.is_empty() { said } else { full };
-                return Ok(Answer { text, top_p: response["top_p"].as_f64().or(early) });
+                let model = response["model"].as_str().map(short).unwrap_or_default();
+                return Ok(Answer { text, top_p: response["top_p"].as_f64().or(early), model });
             }
             "response.incomplete" => {
                 let why = response.pointer("/incomplete_details/reason").and_then(Value::as_str);

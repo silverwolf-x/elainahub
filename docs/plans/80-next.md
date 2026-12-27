@@ -6,8 +6,9 @@
 
 ## 用户的决定
 
-- 桌面客户端用 NSH。浏览器打开网关地址，看到登录页，登录后是同一套功能的网页。
-- 点托盘图标弹出快览：今天的花费、请求数、各账号额度、最近的请求。用户的原话是“在后面这个夹里面展示类似这样的图”，没有收到图，按托盘理解。
+- 托盘面板用 NSH，照 AxonHub 桌面端的样子做，但只要最精炼的部分。
+- 管理页只有网页一套，在浏览器里打开，手机和别的电脑也是它。不用 NSH 再写一遍，每个功能只做一次。WebView2 窗口删掉。
+- 在本机测试时把所有按钮都按一遍，记下繁杂的地方，然后删减。
 - 只按官方美元价计价，不要倍率。
 - 去掉没有意义的确认框。能撤销的直接做，再给“撤销”；只有删数据和作废密钥才问。
 - 不要接入指南。不要 GPT-5.5 的降智检测（`ft-lattice`）。
@@ -21,6 +22,16 @@
 - `Origin` 能说明来源：`client`、`plugin`、`probe`、`hidden`、`test`。请求列表的接口带 `origin`。渠道还没保存时，渠道编号是 0，名字写主机名。
 - `POST /api/try`，正文 `{channel_id, account_id?, model, text?}`，发一次真实的小请求，返回 `{request_id, status, ttft_ms, duration_ms, model_reported, usage, text, error?}`。
 
+### B 和 C 是同一个模块
+
+官方名字和官方价格来自同一份价表，由同一个插件（`ft-cost`，界面上叫“模型和价格”）提供。不另外维护名字表，`assets/names.toml` 删掉。
+
+- 价表的键就是官方名。同步一次，名字和价格一起更新，新模型自动出现。
+- 默认正则由官方名自动生成，不写进文件。配置里只存用户改过的规则和开关。
+- 价表里同一个模型有几个官方写法时（带日期的、别名），用 `same` 指向主名字，由 `prices.mjs` 生成。
+- 插件给主程序一份 `models()`：`[{name, vendor, same: [..]}]`。主程序在生成配置快照时和价表更新后各取一次，用来归类。请求路径上仍然只查表。
+- 插件关掉时不归类，所有名字原样可用，也没有花费。
+
 ### B 价格
 
 - `prices.yml` 改成每天跑，通过现有异常检查后，把价表推到分支 `prices` 的 `assets/prices.json`，不开 PR。
@@ -32,7 +43,7 @@
 
 ### C 模型名
 
-- 新配置 `[name."官方名"]`：`pattern`（正则）、`enabled`。默认规则内嵌，用户改过的覆盖默认的，删掉就回到默认。
+- 新配置 `[name."官方名"]`：`pattern`（正则）、`enabled`。默认规则由官方名自动生成，用户改过的覆盖默认的，删掉就回到默认。
 - 用 `regex-lite`。只在生成配置快照时匹配，请求路径上只查表。
 - 归一只合并写法：厂商前缀、大小写、标点、日期、中转加的后缀。版本不同、价格不同的模型不能合并。
 - 客户端用官方名或原来的名字都能请求。`/v1/models` 只列启用的官方名和没归类但启用的名字。停用的名字请求时回 404。
@@ -44,11 +55,72 @@
 - 配置 `[update]`：`channel`（`release` 或 `prerelease`）、`auto`（默认开，启动后和每 24 小时查一次）。
 - `GET /api/update` 返回 `{current, latest, newer, prerelease, notes, url, published_ms, checked_ms, asset: {name, size, digest}, installed, error}`。
 - `POST /api/update/check` 立即查。`POST /api/update/install` 只给安装版用：下载安装包，核对 GitHub 给的 SHA-256，对上了才运行。便携版给下载地址。
+- 实现在 `src/update.rs`。`GET /api/update` 另带 `channel`、`auto`，`asset` 另带 `url`（便携版的下载地址）；两个开关用 `PATCH /api/config` 改 `update.channel`、`update.auto`。
+- 默认值：启动 30 秒后首查；查列表超时 30 秒、下载超时 600 秒；安装包上限 200 MB；最多跳转 5 次；只看最近 30 个发布。安装包存在数据目录的 `update/` 里，运行的是带界面的安装程序，由它关掉正在跑的网关。
 
 ### E 压测和清理
 
-- `bench` 不再链接网关，改为启动编译好的 `elainahub.exe --headless` 来测。现在是 269 秒，其中 238 秒在编译，要降到 27 秒以内。
+- `bench` 不再链接网关，改为启动编译好的 `elainahub.exe --headless` 来测。现在是 269 秒，其中 238 秒在编译，要降到 27 秒以内。`bench.rs` 只用标准库，用 rustc 直接编；内存分配次数和最小中转对照不再测。CI 用 `--quick`（次数十分之一），完整次数手动跑。
 - 删掉 `ft-lattice` 和发布附件里的 `bench.exe`。
+
+### G Codex 防降智
+
+参照 cpr-jzjc（MIT，跑在 codex-proxy-rs 上）的整套流程，做成一个默认编译进来的插件 `codex-guard`，取代 `probe` 和 `ft-fingerprint`。
+
+- **流程**：被动信号命中 → 主动复测 → 确认后选路避开这个账号 → 定时再测 → 恢复正常后自动放回。避开不等于停用：没有别的账号可用时照样用它。
+- **被动信号**：上游回报的模型不同、`top_p`、安全缓冲头。研究里有正常账号也命中的例子，所以信号只触发复测，从不直接下结论。
+- **主动检测**：数字指纹（lm-detector，MIT）、10 毫秒音频、`top_p`。可以单独选，也可以设先后和复检方法。
+- **花额度的地方要说清**：每次检测发几个请求、花了多少，都写进请求记录。同一账号有冷却时间，每天有上限。
+- 不用客户端自带的登录做后台检测。不注入会话状态，不换 IP，不伪装客户端。
+- 状态 `GET /api/guard`：每个账号 `{account_id, state: unknown | clear | suspect | degraded, avoided, signals, checked_ms, next_ms, last: {method, model_seen, score, requests}}`。`POST /api/guard/{account_id}/check`，正文 `{methods?}`，马上测。`POST /api/guard/{account_id}/release` 手动放回。
+
+### H Claude 和 Codex 的官方登录
+
+两家都给两种方式，并排放，不分主次：**账号登录（OAuth）** 和 **官方 API key**。
+
+- Claude 还收 `claude setup-token` 生成的长期令牌，按 OAuth 令牌的方式发送。
+- 粘贴时按前缀认出是哪一种。认错家、少粘一截，当场说明。
+- 同一个官方渠道里两种账号可以混用，按优先级接力，例如订阅额度用完再走 API key。
+- 接口：`GET /api/state` 的 `presets` 每项加 `logins: ["oauth", "api_key", "setup_token", "client"]`。`POST /api/upstreams` 收 `{preset, login}`，一次建好渠道和账号。
+
+### I 余额
+
+- 移出 `discover.rs`，单独成 `src/balance.rs`。每种接口一行登记：怎么认、取哪个地址、怎么读。
+- 至少支持：new-api 和 one-api 系、sub2api、DeepSeek、Moonshot、OpenRouter、SiliconFlow。官方 OpenAI 和 Anthropic 的 API key 查不到余额，就直说。
+- 添加后立即查，之后按用量定时查，也能手动刷新。记住上次成功的接口，不每次把所有地址试一遍。
+- 失败要写明原因：不支持、密钥没权限、网络不通、格式变了。查不到绝不显示成 0。
+- 现状（第一步）：`src/balance.rs` 登记表已接到渠道检测，查不到写明原因。定时查询、手动刷新接口、账号视图字段、记住上次的接口、`bill-check` 改用同一份读数还没做。new-api 按默认 500000 额度合 1 美元换算。
+- 账号视图加 `balance: {left, used, total, currency, unlimited, source, checked_ms, error}`。`POST /api/accounts/{id}/balance` 立即查。`bill-check` 改用同一份读数。
+
+### J 真实的请求头和响应头
+
+- 请求列表每行有一个“头”按钮，点开侧栏只看头：发给上游的请求头、上游回的响应头放在最前，客户端那两个方向在下面。多次尝试可以切换，能搜索，能整份复制。
+- 存实际值，包括 `host`、`content-length` 这些发送时才加的。现在不认识的请求头默认只存长度，改为存原值。
+- 密钥、令牌、Cookie 仍然只露末尾，复制出来也一样。
+- `GET /api/requests/{id}/headers` 返回 `{attempts: [{seq, channel, account, status, sent, received, stream}], client: {received, sent}}`，每个头是 `{name, value, masked}`。
+
+### K 托盘面板
+
+参照 `tmp/ref/axonhub/designs/axonhub-desktop-panel` 和 `cmd/axonhub-desktop/panel_*.go`（Apache-2.0）。左键点托盘图标，在图标旁弹出；点别处或按 Esc 就收起。一屏看完，没有标签页。从上到下：
+
+1. 名字和运行状态。出错时这里直接写原因。
+2. 今天的四个数：花费、请求、词元（下面小字写缓存命中率）、失败。
+3. 最近一次请求的走向：客户端 → 网关 → 渠道，下面是模型、花费、用时。正在进行时线条有流动动画，用系统合成，空闲时不重画。
+4. 要留意的账号，最多三个：额度快用完、余额不足、降智、要重新登录。没有就不显示这一块。
+5. 最近五个请求：客户端 → 渠道、模型、花费、用时。点一下在管理页打开它。
+6. 底部：打开管理页、退出。
+
+不搬的：密钥、渠道、模型三个标签，手动刷新，“每 5 秒”。打开时由网关推送更新，收起后不取数据、不占 CPU。右键菜单只留：打开管理页、开机启动、退出。
+
+“打开管理页”用默认浏览器打开带一次性口令的地址，口令用过就作废，换成浏览器里的会话。
+
+### M 接口里的花费
+
+花费由 `ft-cost` 算，存在它的表里。主程序在 `src/cost.rs` 一处读，网页和托盘面板都从这里拿。插件关掉时，下面的字段是 null，`cost_state` 是 `off`。
+
+- `GET /api/requests` 每行，和 `/api/live` 推的 `request`：加 `client`、`cost_usd`、`cost_state`（`ok`、`partial` 用量不全、`unpriced` 没有价格、`unknown` 上游没报用量、`off`）。列表能按 `origin` 筛。
+- `GET /api/requests/{id}` 加 `bill: [{seq, state, usd, source, note, lines: [{kind, tokens, per_million, usd}]}]`，每次尝试一项。`kind` 是 `input`、`cache_read`、`cache_write`、`cache_write_1h`、`output`。`note` 写明用了长上下文价或低谷价。各行加起来等于 `usd`。
+- `GET /api/usage` 每行加 `cost_usd` 和 `unpriced`（没算出价钱的次数）。另收 `from_ms`，给“今天”用，时区以浏览器为准。
 
 ### F 界面
 
@@ -64,4 +136,4 @@
 
 ## 验收
 
-由没写代码的 agent 逐条实测。界面在 Actions 上截图，数据要极端：200 个渠道、2000 个模型、超长名字、全部失败、空数据、窄屏、深色、英文。
+由没写代码的 agent 逐条实测。界面用本机的 agent-browser 无头打开、点按钮、截图，最后一轮对着编译好的程序跑。数据要极端：200 个渠道、2000 个模型、超长名字、全部失败、空数据、窄屏、深色、英文。

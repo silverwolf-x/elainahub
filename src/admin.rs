@@ -25,6 +25,7 @@ use crate::accounts::{MASK, masked};
 use crate::config::{self, Config, EditError, Role};
 use crate::server::{Body, json_reply};
 use crate::types::Secret;
+use crate::update;
 use crate::upstream::unmask_proxy;
 
 pub(crate) use upstreams::{discover_channel, usable_key};
@@ -293,7 +294,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
 
         ("POST", ["try"]) => trial::run(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
-        ("POST", ["upstreams"]) => upstreams::add(app, parse(body)?),
+        ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
         ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?, parse(body)?).await,
         ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),
@@ -321,14 +322,33 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
         ("POST", ["clients", id, "key"]) => new_key(app, &decode(id)?),
 
+        ("GET", ["update"]) => Ok(update::status(app)),
+        ("POST", ["update", "check"]) => {
+            update::check(app).await;
+            Ok(update::status(app))
+        }
+        ("POST", ["update", "install"]) => {
+            update::install(app).await.map_err(|why| {
+                let en = format!("Could not install the update: {why}");
+                Failure::new(StatusCode::CONFLICT, "update", why, en)
+            })?;
+            Ok(json!({}))
+        }
+
         ("GET", ["requests"]) => query::requests(app, query),
         ("GET", ["requests", id]) => query::request(app, id),
+        ("GET", ["requests", id, "headers"]) => query::headers(app, id),
         ("GET", ["usage"]) => query::usage(app, query),
         ("GET", ["compare"]) => query::compare(app, query),
         ("GET", ["facts"]) => query::facts(app, query),
         ("POST", ["findings"]) => query::findings(app, parse(body)?),
         ("GET", ["storage"]) => Ok(json!(app.store.storage())),
         ("POST", ["storage", "clean"]) => Ok(query::clean(app)),
+
+        ("GET", ["guard"]) => plugins::guard(app, "list", 0, json!({})).await,
+        ("POST", ["guard", n, action @ ("check" | "release")]) => {
+            plugins::guard(app, action, id(n)?, parse(body)?).await
+        }
 
         ("GET", ["plugins"]) => Ok(plugins::list(app)),
         ("POST", ["plugins", "resume"]) => plugins::resume(app),

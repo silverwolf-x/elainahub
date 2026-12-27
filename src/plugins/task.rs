@@ -242,9 +242,9 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
     // 余额之类的查询不花钱，不记。
     let origin = Origin::Plugin { plugin: plugin.id().into(), replay_of: errand.replay_of };
     let payer = Payer::of(app, origin, &channel, account.id);
-    let plain = headers.clone();
     auth.apply(endpoint.protocol, &mut headers);
-    let mut log = wanted.map(|p| payer.open(p, &errand.path, &errand.model, (&plain, &headers), &body));
+    crate::outgoing::wire_headers(&uri.to_string(), Some(body.len() as u64), &mut headers);
+    let mut log = wanted.map(|p| payer.open(p, &errand.path, &errand.model, &headers, &body));
     let mut request = Request::new(SendBody::from(body));
     *request.method_mut() = method;
     *request.uri_mut() = uri;

@@ -242,6 +242,8 @@ fn failover_stream_usage_and_restart() {
     let mut headers = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
     headers.push(("anthropic-beta", "oauth-2025-04-20,context-1m"));
     headers.extend(SECRET_NAMES[1..].iter().map(|name| (*name, CANARY)));
+    // 不认识的头现在存原值：普通值要查得到，夹着密钥的照样不能落盘。
+    headers.extend([("x-note", "plain-note"), ("x-leak", CANARY)]);
     let (status, received) = api.send("POST", &format!("{base}/v1/messages"), &headers, sent.clone());
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
@@ -275,7 +277,14 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(r["usage"]["cache_read"], 3);
         assert_eq!(r["usage"]["output"], 7);
     };
-    check(api.records(&gateway));
+    let items = api.records(&gateway);
+    let path = format!("/api/requests/{}/headers", items[0]["id"]);
+    let shown = api.admin(&gateway, "GET", &path, json!(null)).to_string();
+    for real in ["plain-note", "content-length", "\"host\"", "authorization"] {
+        assert!(shown.contains(real), "{real}");
+    }
+    assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good"));
+    check(items);
     gateway.shutdown();
 
     let gateway = start(&dir);

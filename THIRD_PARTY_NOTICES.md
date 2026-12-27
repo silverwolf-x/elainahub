@@ -310,7 +310,7 @@ Copyright (c) 2023-2025 The Ratatui Developers
 ## cpr-jzjc
 
 - 仓库：https://github.com/Victor-Tau/cpr-jzjc ，提交 546e761cd95634f45738ecbde7007e637a4cce2b
-- 用在 `plugins/probe`：两种探测的请求、提示词、音频和判定规则。移植后改过。
+- 用在 `plugins/codex-guard`：音频和 top_p 两种检测的请求、提示词、音频和判定规则。移植后改过。
 
 ```text
 MIT License
