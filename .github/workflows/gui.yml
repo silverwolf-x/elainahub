@@ -15,6 +15,9 @@ permissions:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  # 平时只看界面行为，不等 LTO。发布标签用正式参数。
+  CARGO_PROFILE_RELEASE_LTO: ${{ github.ref_type == 'tag' && 'fat' || 'off' }}
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.ref_type == 'tag' && '1' || '16' }}
 
 jobs:
   gui:

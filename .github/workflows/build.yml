@@ -1,6 +1,6 @@
 name: build
 
-# PR 和合并前后跑的东西不一样，见 docs/ci.md：PR 只跑 lint 和 test；进 s1、main 的推送、合进 main 的 PR、手动触发和发布跑全部。
+# 每种触发跑什么，见 docs/ci.md。
 on:
   push:
     branches: [main, s1]
@@ -22,6 +22,11 @@ on:
   pull_request:
     paths: *code
   workflow_dispatch:
+    inputs:
+      full:
+        description: 跑进 main 之前的全部检查，并出正式的安装包和压测程序
+        type: boolean
+        default: false
   workflow_call:
 
 concurrency:
@@ -32,75 +37,124 @@ permissions:
   contents: read
 
 env:
-  CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
 
 jobs:
-  lint:
+  # 每项占一台机器，互不等待。
+  check:
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest"]' || github.event_name == 'pull_request' && '["lint", "test", "bare"]' || '["lint", "test", "bare", "exe", "dll"]') }}
     runs-on: windows-latest
+    env:
+      CARGO_HOME: D:\cargo
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+      # exe 和 dll 用。正式的包在 package 里，用 Cargo.toml 的参数。
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      # target/ 用绝对路径，恢复缓存和检出可以同时进行。
+      - name: Restore the last build
+        id: cache
+        background: true
+        uses: actions/cache/restore@v6
         with:
-          cache: lint
-      # The patch lets someone without a local toolchain fix formatting with `git apply`.
-      - run: cargo fmt --all && git diff --exit-code --output=fmt.patch
-      - if: failure()
+          key: check-${{ matrix.job == 'rest' && 'lint' || matrix.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: check-${{ matrix.job == 'rest' && 'lint' || matrix.job }}-
+          path: &built |
+            ${{ github.workspace }}\target
+            D:\cargo\registry
+            D:\rust
+      # actions/checkout 在 Windows 上要 5 到 9 秒，收尾 2 秒。仓库是公开的，不需要登录。
+      - name: Checkout
+        run: |
+          git init -q .
+          git config core.quotepath off
+          git config core.autocrlf false
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - wait: [cache]
+      - run: bash .github/scripts/check.sh restore
+      - name: Check
+        run: bash .github/scripts/check.sh job_${{ matrix.job }}
+      - if: failure() && matrix.job == 'lint'
         uses: actions/upload-artifact@v7
         with:
           path: fmt.patch
           archive: false
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --workspace --all-targets --features sample -- -D warnings
-      - name: All plugins can be left out
-        if: ${{ !cancelled() }}
-        run: cargo clippy --no-default-features --all-targets -- -D warnings
-      # 默认特性逐个去掉。依赖都已编译好，每种组合只重查主程序。
-      - name: Every plugin can be left out
-        if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          all=$(cargo metadata --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "elainahub") | .features.default[]' | tr -d '\r')
-          for left in $all; do
-            rest=$(tr ' ' '\n' <<< "$all" | sed "/^$left$/d" | paste -sd,)
-            echo "::group::没有 $left"
-            cargo clippy --no-default-features --features "$rest" --all-targets -- -D warnings
-            echo "::endgroup::"
-          done
-
-  test:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+          if-no-files-found: ignore
+      - if: matrix.job == 'test'
+        uses: actions/upload-artifact@v7
         with:
-          cache: test
-      - run: cargo test --workspace --features sample
-      - name: Forwarding without any plugin
-        run: cargo test --no-default-features --test flow
+          name: elainahub-debug
+          path: target/debug/elainahub.exe
+          if-no-files-found: error
+          retention-days: 7
+      # 只给试用。正式的程序和压测数字都出自 package 和 bench。
+      - if: matrix.job == 'exe'
+        uses: actions/upload-artifact@v7
+        with:
+          name: elainahub-fast
+          path: target/release/elainahub.exe
+          if-no-files-found: error
+          retention-days: 7
+      # 只有 s1 和 main 保存，PR 都从它们的结果接着编译。
+      - if: github.event_name == 'push' && github.ref_type == 'branch' && matrix.job != 'rest'
+        run: bash .github/scripts/check.sh save
+      - if: github.event_name == 'push' && github.ref_type == 'branch' && matrix.job != 'rest'
+        uses: actions/cache/save@v6
+        with:
+          key: check-${{ matrix.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: *built
+
+  # 每份缓存只留最新的，加上这次要存的，每份最多两个。免得占满 10 GB。
+  prune:
+    if: github.event_name == 'push' && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          set -euo pipefail
+          gh cache list --ref "$GITHUB_REF" --key check- --sort created_at --order desc --limit 100 --json id,key |
+            jq -r 'group_by(.key | split("-")[1])[] | .[1:][].id' |
+            xargs -r -n 1 gh cache delete
 
   package:
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           cache: release
-      - run: cargo build --release --bin elainahub
-      # 依赖和主程序共用。cargo rustc 一次只能编译一个包，所以逐个来。
-      - name: Plugin DLLs
+      # DLL 在另一个目录里同时编译。主程序最后的 LTO 只用一个核，正好空出三个。
+      - name: Program and plugin DLLs
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/plugins
-          for dir in plugins/*/; do
-            id=$(basename "$dir")
-            cargo rustc -p "$id" --release --features dll --crate-type cdylib
-            cp "target/release/${id//-/_}.dll" "dist/plugins/$id.dll"
-          done
+          git worktree add -q "$RUNNER_TEMP/dll"
+          cp Cargo.lock "$RUNNER_TEMP/dll"
+          (cd "$RUNNER_TEMP/dll" && bash .github/scripts/check.sh job_dll) &
+          dll=$!
+          cargo build --release --bin elainahub
+          wait "$dll"
+          mkdir -p dist
+          mv "$RUNNER_TEMP/dll/dist/plugins" dist/plugins
+      - name: Plugin zip
+        shell: bash
+        run: |
+          set -euo pipefail
           (cd dist/plugins && 7z a -tzip -mx=9 ../elainahub-plugins-x64.zip .)
           stat -c '%n: %s 字节' dist/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
           # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
@@ -143,7 +197,7 @@ jobs:
           if-no-files-found: error
 
   bench:
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7

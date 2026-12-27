@@ -9,13 +9,12 @@ mod prices;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use elaina_plugin::{Host, Live, Out, Plugin, RecordView, Str, Tokens, TryView, Value, hook, operation, plugin};
+use elaina_plugin::{Host, Live, Out, Plugin, RecordView, Str, Tokens, TryView, Value, clock, hook, operation, plugin};
 use serde_json::{Value as Json, json};
 
 use prices::{Manual, Price, Rates, Terms, Tier, find};
 
 const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 86_400_000;
 /// `Tokens::state` 的值。
 const PARTIAL: u8 = 1;
 const MISSING: u8 = 2;
@@ -51,22 +50,6 @@ fn charge(tokens: &Tokens, rates: &Rates) -> (u128, bool) {
 fn nano(pico: u128, permille: u32) -> (i64, bool) {
     let nano = (pico * u128::from(permille) + 500_000) / 1_000_000;
     i64::try_from(nano).map_or((i64::MAX, true), |v| (v, false))
-}
-
-/// 本机时区的第几天。winsqlite3 没有编入时区换算，所以写的时候就算好。
-fn local_day(ms: i64) -> i64 {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn FileTimeToLocalFileTime(utc: *const [u32; 2], local: *mut [u32; 2]) -> i32;
-    }
-    /// 1601 年到 1970 年，单位 100 纳秒。
-    const OFFSET: i64 = 116_444_736_000_000_000;
-    let utc = (ms * 10_000 + OFFSET).cast_unsigned();
-    let mut local = [0; 2];
-    // SAFETY: FILETIME 是两个 u32，低位在前；两个指针都指向本函数里的数组。
-    let done = unsafe { FileTimeToLocalFileTime(&[utc as u32, (utc >> 32) as u32], &mut local) } != 0;
-    let shifted = (i64::from(local[1]) << 32 | i64::from(local[0])) - OFFSET;
-    if done { shifted.div_euclid(DAY_MS * 10_000) } else { ms.div_euclid(DAY_MS) }
 }
 
 /// 一次尝试要不要计、怎么计。
@@ -220,7 +203,7 @@ impl Cost {
         let added = [new.n, new.cost, new.unpriced, new.unknown, new.incomplete, new.estimated];
         let sums = [0, 1, 2, 3, 4, 5].map(|at| Value::Int(added[at].saturating_add(old[at])));
         let mut row = key.to_vec();
-        row.push(local_day(view.time_ms).into());
+        row.push(clock::day(clock::local_ms(view.time_ms)).into());
         row.extend(sums);
         out.row("hourly", &row);
         Ok(())

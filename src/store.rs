@@ -53,6 +53,8 @@ struct HourKey {
     /// 发给上游的模型名。没有选出渠道时是客户端要的。
     model: String,
     client: Arc<str>,
+    /// 插件代发的，这时 `client` 是空的。表里不分是哪个插件。
+    plugin: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -218,12 +220,15 @@ impl Queue {
             account: last.map_or(0, |t| t.account_id),
             model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
             client: r.req.client.clone(),
+            plugin: r.origin.as_ref().map(|o| o.plugin.clone()),
         };
         let bad = failed(r.status, r.outcome);
         let one = Hour { n: 1, errors: u64::from(bad), no_detail: 1, usage, ..Hour::default() };
         self.lost.entry(key).or_default().add(&one);
         self.lost_plugins = Some(r.plugins.clone());
-        lock(&shared.totals).count(r.time_ms, bad, &usage, r.gw_us);
+        if r.origin.is_none() {
+            lock(&shared.totals).count(r.time_ms, bad, &usage, r.gw_us);
+        }
     }
 
     fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {
@@ -437,7 +442,7 @@ pub fn next_id() -> u64 {
     next(LAST.update(Relaxed, Relaxed, next))
 }
 
-/// 概览页的数字，常驻内存。启动时从数据库补上今天和最近 24 小时的。
+/// 概览页的数字，常驻内存，不含插件代发的。启动时从数据库补上今天和最近 24 小时的。
 struct Totals {
     day: i64,
     requests: u64,

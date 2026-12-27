@@ -100,7 +100,7 @@ impl Clock {
     }
 }
 
-fn operation(path: &str) -> u8 {
+pub(crate) fn operation(path: &str) -> u8 {
     if path.ends_with("/count_tokens") || path.ends_with(":countTokens") {
         operation::COUNT_TOKENS
     } else if path.ends_with("/compact") {

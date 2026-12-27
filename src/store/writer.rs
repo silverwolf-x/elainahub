@@ -19,7 +19,7 @@ use crate::plugins::{PluginError, Plugins};
 use crate::redact::{HeaderList, HeaderRules};
 use crate::scan::same_model;
 use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{Finding, HealthRow, Protocol, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
+use crate::types::{Finding, HealthRow, Origin, Protocol, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
 
 /// 一个事务至多写这么多条。
 const BATCH: usize = 256;
@@ -41,7 +41,7 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 第 n 项把核心表从版本 n 升到 n + 1。只增不改。
-const SCHEMA: [&str; 2] = [
+const SCHEMA: [&str; 3] = [
     "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE request (
@@ -96,6 +96,11 @@ CREATE INDEX ft_findings_sample ON ft_findings (sample_request) WHERE sample_req
 ALTER TABLE attempt ADD COLUMN protocol INTEGER;
 DROP INDEX request_err;
 CREATE INDEX request_outcome ON request (outcome, id) WHERE outcome <> 0;
+",
+    // 插件代发的请求：哪个插件，重放的是哪个请求。客户端发来的两列都是空的。
+    "
+ALTER TABLE request ADD COLUMN plugin TEXT;
+ALTER TABLE request ADD COLUMN replay_of INTEGER;
 ",
 ];
 
@@ -315,6 +320,8 @@ fn summary(p: &Parsed) -> RequestView {
         duration_ms: p.duration_ms,
         usage: p.usage,
         error: p.error.clone(),
+        plugin: p.origin.as_ref().map(|o| o.plugin.as_ref().to_owned()).unwrap_or_default(),
+        replay_of: p.origin.as_ref().and_then(|o| o.replay_of),
     }
 }
 
@@ -327,6 +334,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         account: p.account_id,
         model: last.map_or(&p.model, |t| &t.facts.model_sent).clone(),
         client: p.client.clone(),
+        plugin: p.origin.as_ref().map(|o| o.plugin.clone()),
     };
     let hour = Hour {
         n: 1,
@@ -338,7 +346,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         gen_ms: ttft.map_or(0, |t| p.duration_ms.saturating_sub(t)).into(),
         gen_tokens: if ttft.is_some() { p.usage.output } else { 0 },
         gw_sum: p.gw_us.into(),
-        gw_n: 1,
+        gw_n: u64::from(p.origin.is_none()),
     };
     (key, hour)
 }
@@ -347,6 +355,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
 fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) -> Parsed {
     Parsed {
         id: 0,
+        origin: key.plugin.clone().map(|plugin| Origin { plugin, replay_of: None }),
         time_ms: key.hour * HOUR_MS,
         client: key.client.clone(),
         protocol: Protocol::Chat,
@@ -391,7 +400,7 @@ impl<'a> Inserts<'a> {
         Ok(Inserts {
             request: tx.prepare(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
             )?,
             attempt: tx.prepare(
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
@@ -437,6 +446,8 @@ impl<'a> Inserts<'a> {
             e,
             f,
             Value::Int(state_code(p.usage_state)),
+            nonempty(&view.plugin),
+            view.replay_of.map_or(Value::Null, int),
         ])?;
         for t in &p.tries {
             cache.label(tx, 0, t.channel_id, &t.channel)?;
@@ -832,7 +843,9 @@ impl Writer {
             };
             self.shared.parse_errors.fetch_add(p.unread.into(), Relaxed);
             let bad = failed(p.status, p.outcome);
-            lock(&self.shared.totals).count(p.time_ms, bad, &p.usage, p.gw_us);
+            if p.origin.is_none() {
+                lock(&self.shared.totals).count(p.time_ms, bad, &p.usage, p.gw_us);
+            }
             self.batch.push_back(Box::new(p));
         }
     }
@@ -1105,7 +1118,7 @@ fn load_totals(db: &Db, shared: &Shared) -> Result<(), DbError> {
     let from = (now - DAY_MS).min(now.div_euclid(DAY_MS) * DAY_MS);
     let mut stmt = db.prepare(
         "SELECT id, status, outcome, gw_us, in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens,
-         out_reasoning FROM request WHERE id >= ?1",
+         out_reasoning FROM request WHERE id >= ?1 AND plugin IS NULL",
     )?;
     stmt.bind(1, Value::Int(id_at(from)))?;
     let mut totals = lock(&shared.totals);

@@ -70,19 +70,26 @@ impl Row {
 }
 
 impl Core {
-    /// 目录里现在有哪些 DLL。读不了目录时记一条事件，当作没有。
+    /// 目录里现在有哪些 DLL。读不了目录时沿用上一次的，同一个原因只记一条事件。
     pub fn scan(&self) -> Vec<Arc<dll::File>> {
         let known = self.state().files.clone();
-        match dll::scan(&self.dir, &known) {
+        let found = dll::scan(&self.dir, &known);
+        let mut state = self.state();
+        let why = match found {
             Ok(files) => {
-                self.state().files.clone_from(&files);
-                files
+                state.folder.clear();
+                state.files.clone_from(&files);
+                return files;
             }
-            Err(why) => {
-                self.event("", "error", "", &why);
-                Vec::new()
-            }
+            Err(why) => why,
+        };
+        let fresh = state.folder != why;
+        state.folder.clone_from(&why);
+        drop(state);
+        if fresh {
+            self.event("", "error", "", &why);
         }
+        known
     }
 }
 

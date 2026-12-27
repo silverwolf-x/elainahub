@@ -245,12 +245,14 @@ impl Check {
             return Ok(());
         }
         let cursor = "SELECT pos FROM ft_model_check_cursor WHERE version = ?1";
-        let from = self.number(cursor, &[VERSION.into()])?;
+        let saved = self.number(cursor, &[VERSION.into()])?;
         let last = self.number("SELECT max(pos) FROM ft_facts", &[])?;
-        if last <= from {
+        // 表清空后行号从头再来，游标也回到头。重看过的行主键和去重键相同，不会多出来。
+        let from = if last < saved { 0 } else { saved };
+        let to = last.min(from + PAGE);
+        if to == saved {
             return Ok(());
         }
-        let to = last.min(from + PAGE);
         let mut bad = 0;
         self.host.select(REPLAY, &[from.into(), to.into(), VERSION.into()], |row| match Fact::row(row) {
             Some(fact) => self.judge(&fact, out),

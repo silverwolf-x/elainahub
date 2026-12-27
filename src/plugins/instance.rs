@@ -61,6 +61,8 @@ pub struct Errand {
     pub body: serde_json::Value,
     #[serde(default, deserialize_with = "extra_headers")]
     pub headers: Vec<(HeaderName, HeaderValue)>,
+    #[serde(default)]
+    pub replay_of: Option<u64>,
 }
 
 /// 有一个不能设，整个请求就不发，免得插件以为它带上了。
