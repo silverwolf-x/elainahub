@@ -281,12 +281,25 @@ fn backups(app: &App) -> Outcome {
     Ok(json!({ "items": all }))
 }
 
+#[derive(Deserialize)]
+struct Preview {
+    pattern: String,
+}
+
+/// 渠道列出的名字里，这个正则会匹配哪些。
+fn preview(app: &App, ask: Preview) -> Outcome {
+    let snapshot = app.snapshot();
+    let models = snapshot.routes.index.preview(&ask.pattern).map_err(Failure::bad)?;
+    Ok(json!({ "models": models }))
+}
+
 async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&str>, body: &[u8]) -> Outcome {
     let id = |s: &str| s.parse::<u32>().map_err(|_| Failure::missing("编号"));
     match (method, path) {
         ("GET", ["state"]) => Ok(state::state(app)),
         ("PATCH", ["config"]) => patch_config(app, parse(body)?),
         ("GET", ["config", "backups"]) => backups(app),
+        ("POST", ["names", "preview"]) => preview(app, parse(body)?),
         ("POST", ["config", "backups", n, "restore"]) => {
             app.restore(n.parse().map_err(|_| Failure::missing("备份"))?)?;
             Ok(json!({ "revision": app.config().revision }))

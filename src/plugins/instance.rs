@@ -107,6 +107,7 @@ pub enum Op {
     Notify(String, String),
     Send(String, Errand),
     Result(serde_json::Value),
+    Models,
 }
 
 /// 各钩子能用的操作，按编号的位。
@@ -120,7 +121,8 @@ pub mod allow {
     pub const OUTBOUND: u32 = 1 << op::REMOVE_HEADER | 1 << op::SET_HEADER;
     pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS;
     pub const RECORD: u32 = 1 << op::ROW | 1 << op::FINDING | 1 << op::NOTIFY;
-    pub const TASK: u32 = RECORD | 1 << op::SEND | 1 << op::RESULT;
+    pub const MODELS: u32 = 1 << op::RESULT;
+    pub const TASK: u32 = RECORD | 1 << op::SEND | 1 << op::RESULT | 1 << op::MODELS;
 }
 
 /// 接住一次调用里插件交出的东西。没有操作时不分配。
@@ -209,6 +211,7 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
         op::RESULT => {
             Op::Result(serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| format!("结果读不懂：{e}"))?)
         }
+        op::MODELS => Op::Models,
         _ => return Err(format!("操作 {code} 不认识")),
     })
 }

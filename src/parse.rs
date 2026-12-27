@@ -30,6 +30,7 @@ pub struct ParsedTry {
     pub account_id: u32,
     pub channel: Arc<str>,
     pub account: Arc<str>,
+    pub official: Option<Arc<str>>,
     pub protocol: Protocol,
     /// 0 表示没有收到响应头。
     pub status: u16,
@@ -433,6 +434,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         account_id: t.account_id,
         channel: t.channel,
         account: t.account,
+        official: t.official,
         protocol: t.protocol,
         status: t.status,
         duration_ms: t.duration_ms,
