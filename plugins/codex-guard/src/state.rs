@@ -7,7 +7,7 @@ const ROUNDS: u32 = 2;
 const GIVE_UP: u32 = 3;
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
-const DAY: i64 = 24 * HOUR;
+pub const DAY: i64 = 24 * HOUR;
 /// 第一次命中后隔多久复检。
 const CONFIRM_AFTER: i64 = 30 * MINUTE;
 

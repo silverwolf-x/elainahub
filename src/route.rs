@@ -354,6 +354,28 @@ impl Route {
         seat.account.full(seat.concurrency, seat.rpm, now_ms).map(Skip::Account)
     }
 
+    /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的层里只剩名单上的账号。
+    fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
+        let ask = Ask { req, tried: &[], now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        for tier in &self.tiers {
+            let seats = tier.iter().flat_map(|lane| lane.seats.iter().map(move |seat| (lane, seat)));
+            let mut open: Vec<&Seat> = seats
+                .filter(|(lane, seat)| self.skip(&ask, lane, seat, false).is_none())
+                .map(|(_, seat)| seat)
+                .collect();
+            if open.iter().any(|seat| seat.protocol == self.from) {
+                open.retain(|seat| seat.protocol == self.from);
+            }
+            if open.is_empty() {
+                continue;
+            }
+            if open.iter().all(|seat| avoid.contains(&seat.account.id)) {
+                used.extend(open.iter().map(|seat| seat.account.id));
+            }
+            return;
+        }
+    }
+
     /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
     /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
@@ -704,6 +726,48 @@ impl<'a> Draft<'a> {
 }
 
 impl Routes {
+    /// 要回避的账号里，哪几个因为没有别人可用仍在收请求。按官方客户端来问，登录账号才算得进去。
+    /// O(路由数 × 候选数)，只在读降智状态时算。
+    pub(crate) fn still_used(&self, plugins: &Plugins, avoid: &[u32], now_ms: i64) -> BTreeSet<u32> {
+        let mut used = BTreeSet::new();
+        if avoid.is_empty() {
+            return used;
+        }
+        for (from, table) in Protocol::ALL.into_iter().zip(&self.tables) {
+            let mut req = RequestState {
+                id: 0,
+                client: "".into(),
+                protocol: from,
+                operation: operation::GENERATE,
+                agent: match from {
+                    Protocol::Responses => agent::CODEX,
+                    Protocol::Messages => agent::CLAUDE_CODE,
+                    _ => agent::OTHER,
+                },
+                class: 0,
+                path: String::new(),
+                model: String::new(),
+                facts: Default::default(),
+                stream: true,
+                complete: true,
+                body_bytes: 0,
+                headers: Default::default(),
+                login: 0,
+                models: Vec::new(),
+            };
+            // 没写模型列表的渠道，登录账号只接官方模型。
+            let official = official_preset(from).and_then(|p| p.login_models.first()).map_or("", |m| m.as_str());
+            let named = table.models.iter().map(|(name, route)| (name.as_str(), route));
+            let patterns = table.patterns.iter().map(|(start, route)| (start.as_str(), route));
+            for (model, route) in named.chain(patterns).chain([(official, &table.rest)]) {
+                req.model.clear();
+                req.model.push_str(model);
+                route.still_used(&req, plugins, avoid, now_ms, &mut used);
+            }
+        }
+        used
+    }
+
     pub(crate) fn build(config: &Config, pool: &Pool, mut index: Names) -> Result<Routes, String> {
         let mut own: HashMap<&str, &ModelConfig> = HashMap::new();
         for model in &config.models {

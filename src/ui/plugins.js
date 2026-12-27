@@ -43,8 +43,10 @@ function checkBox() {
   const model = now('model', models);
   const methods = [['audio', t('音频')], ['top_p', 'top_p'], ['both', t('两种都测')]];
   const method = now('method', methods);
-  const blocked = codex && guard.data?.items.find(one => String(one.account_id) === account)?.blocked;
+  const chosen = codex ? guard.data?.items.find(one => String(one.account_id) === account) : null;
   const sends = codex ? (method === 'both' ? 2 : 1) : kind === 'ft-anchor' ? 40 : 1;
+  const blocked = chosen?.blocked;
+  const full = overLimit(chosen, sends);
   const key = 'check-' + kind;
   const start = () => run(key, async () => {
     const began = Date.now();
@@ -56,10 +58,10 @@ function checkBox() {
     }
     else if (kind === 'hidden') await api('POST', 'upstreams/' + channel.id + '/rediscover', { hidden_only: true, account: Number(account), model: model || undefined });
     else answer = await api('POST', 'plugins/' + encodeURIComponent(kind) + '/action/check', { account: Number(account), channel: channel.id, model: model || undefined });
-    let text;
+    let text, failed, requests;
     if (codex) {
       const read = async () => (await api('GET', 'guard')).items.find(one => String(one.account_id) === account);
-      const say = one => one ? [guardState(one.state), one.avoided && t('已先用别的账号'), one.checking && t('还在测')].filter(Boolean).join(' · ') : t('没有读到结果');
+      const say = one => one ? [guardState(one.state), one.still_used ? t('没有别的账号，仍在用') : one.avoided && t('已先用别的账号'), one.checking && t('还在测')].filter(Boolean).join(' · ') : t('没有读到结果');
       let found = await read();
       // 还在测就两秒读一次，测完或离开这一页就停。
       while (found?.checking && route.page === 'plugins' && route.args[0] !== 'p') {
@@ -69,30 +71,42 @@ function checkBox() {
         found = await read();
       }
       text = say(found);
+      failed = found?.last?.error;
+      requests = found?.last?.requests;
       reload('guard');
     } else if (kind === 'hidden') {
       const found = (await api('GET', 'upstreams/' + channel.id + '/hidden')).items.find(one => String(one.account) === account && (!model || one.model === model));
       text = !found ? t('没有读到结果') : found.error ? t('上次没测成：{0}', found.error) : said({ zh: found.message_zh, en: found.message_en });
       await refresh();
     }
-    const query = new URLSearchParams({ upstream: target.upstream, account: target.account, limit: 1 });
-    const last = (await api('GET', 'requests?' + query)).items[0];
-    checked[kind] = { text, answer, target, at: began, request: last && last.time_ms >= began - 2000 ? last : null };
+    // 一次检测可能发好几个请求，花费和耗时要全部加起来。客户端自己的请求不算。
+    const query = new URLSearchParams({ upstream: target.upstream, account: target.account, limit: 100 });
+    const read = async () => (await api('GET', 'requests?' + query)).items.filter(one => one.time_ms >= began - 2000 && originOf(one) !== 'client');
+    let mine = await read();
+    // 记录落盘最多晚 1 秒。
+    if (mine.length < requests) {
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      mine = await read();
+    }
+    const sum = name => mine.every(one => typeof one[name] === 'number') ? mine.reduce((total, one) => total + one[name], 0) : null;
+    checked[kind] = { text, failed, answer, target, at: began, spent: mine.length ? { cost: sum('cost_usd'), ms: sum('duration_ms') } : null };
   });
   const done = checked[kind];
-  const request = done?.request;
+  const spent = done?.spent;
   return h('section.box.pad.stack',
     h('h2', t('检测')),
     h('div.row', pick('kind', t('查什么'), kinds), channelOptions.length > 0 && [pick('channel', t('渠道'), channelOptions), pick('account', t('账号'), accounts), codex ? pick('method', t('方法'), methods) : pick('model', t('模型'), models)]),
     codex && guard.error && h('p.err.wrap', t('读取失败：{0}', guard.error)),
     !channelOptions.length && !(codex && !guard.data) && h('p.dim', codex ? t('没有可以检测的 Codex 账号') : t('还没有渠道')),
-    h('div.row', h('button.primary', { disabled: !account || !!blocked || busy(key), onclick: start }, busy(key) ? t('正在测…') : t('开始检测')), h('span.sub', t('会发 {0} 个请求', sends))),
+    h('div.row', h('button.primary', { disabled: !account || !!blocked || !!full || busy(key), onclick: start }, busy(key) ? t('正在测…') : t('开始检测')), h('span.sub', t('会发 {0} 个请求', sends))),
     blocked && h('p.dim.wrap', t(blocked)),
+    full && h('p.dim.wrap', full),
     trouble(key),
     done && h('div.tight',
       done.text && h('span.wrap', done.text),
+      done.failed && h('span.err.wrap', t('没测成：{0}', t(done.failed))),
       done.answer !== undefined && result(done.answer),
-      h('span.sub.wrap', [moment(done.at), request && (typeof request.cost_usd === 'number' ? money(request.cost_usd) : t('花费未知')), request && millis(request.duration_ms)].filter(Boolean).join(' · ')),
+      h('span.sub.wrap', [moment(done.at), spent && (spent.cost === null ? t('花费未知') : money(spent.cost)), spent && spent.ms !== null && millis(spent.ms)].filter(Boolean).join(' · ')),
       h('div', h('button', { onclick: () => {
         restart({ upstream: done.target.upstream, account: done.target.account });
         go('requests');

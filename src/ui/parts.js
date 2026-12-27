@@ -163,7 +163,7 @@ function cell(column, value) {
     case 'bar': return typeof value === 'number' ? h('div.row', meter(value), percent(value)) : String(value);
     case 'tag': {
       const found = Object.hasOwn(column.values || {}, value) ? column.values[value] : String(value);
-      return found.tone ? badge(said(found), { bad: 'bad', calm: 'calm' }[found.tone]) : said(found);
+      return found.tone ? badge(said(found), { bad: 'bad', calm: 'calm', ok: 'ok' }[found.tone]) : said(found);
     }
     default: return typeof value === 'object' ? JSON.stringify(value) : column.key === 'account' ? labelOf(value) : String(value);
   }
