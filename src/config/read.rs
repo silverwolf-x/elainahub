@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json};
 use toml_edit::{Document, Item, Key, TableLike, Value};
 
+use super::UpdateChannel;
 use super::{
     Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier, Role,
 };
@@ -417,7 +418,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         message: format!("TOML 写法有误（{}）", e.message()),
     })?;
     let root = Node { text, table: doc.as_table(), span: None };
-    root.known(&["schema", "next_id", "server", "window", "storage", "client", "upstream", "model", "feature"])?;
+    root.known(&["schema", "next_id", "server", "window", "storage", "update", "client", "upstream", "model", "feature"])?;
     let schema = root.number("schema", 2u32, "0 到 4294967295")?;
     if schema != 2 {
         return Err(root.wrong("schema", format!("这个版本只认识 schema = 2，文件里是 {schema}")));
@@ -435,6 +436,15 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     if let Some(window) = root.child("window")? {
         window.known(&["close_to_tray"])?;
         config.close_to_tray = window.flag("close_to_tray")?.unwrap_or(false);
+    }
+    if let Some(update) = root.child("update")? {
+        update.known(&["channel", "auto"])?;
+        config.update.channel = match update.text("channel")?.as_str() {
+            "" | "release" => UpdateChannel::Release,
+            "prerelease" => UpdateChannel::Prerelease,
+            _ => return Err(update.wrong("channel", "channel 只能是 release 或 prerelease")),
+        };
+        config.update.auto = update.flag("auto")?.unwrap_or(true);
     }
     if let Some(storage) = root.child("storage")? {
         storage.known(&["detail_days", "finding_days", "max_mb"])?;

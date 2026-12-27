@@ -44,6 +44,8 @@
 - 配置 `[update]`：`channel`（`release` 或 `prerelease`）、`auto`（默认开，启动后和每 24 小时查一次）。
 - `GET /api/update` 返回 `{current, latest, newer, prerelease, notes, url, published_ms, checked_ms, asset: {name, size, digest}, installed, error}`。
 - `POST /api/update/check` 立即查。`POST /api/update/install` 只给安装版用：下载安装包，核对 GitHub 给的 SHA-256，对上了才运行。便携版给下载地址。
+- 实现在 `src/update.rs`。`GET /api/update` 另带 `channel`、`auto`，`asset` 另带 `url`（便携版的下载地址）；两个开关用 `PATCH /api/config` 改 `update.channel`、`update.auto`。
+- 默认值：启动 30 秒后首查；查列表超时 30 秒、下载超时 600 秒；安装包上限 200 MB；最多跳转 5 次；只看最近 30 个发布。安装包存在数据目录的 `update/` 里，运行的是带界面的安装程序，由它关掉正在跑的网关。
 
 ### E 压测和清理
 

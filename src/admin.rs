@@ -24,6 +24,7 @@ use crate::accounts::{MASK, masked};
 use crate::config::{self, Config, EditError, Role};
 use crate::server::{Body, json_reply};
 use crate::types::Secret;
+use crate::update;
 use crate::upstream::unmask_proxy;
 
 pub(crate) use upstreams::{discover_channel, usable_key};
@@ -318,6 +319,19 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
             Ok(json!({}))
         }
         ("POST", ["clients", id, "key"]) => new_key(app, &decode(id)?),
+
+        ("GET", ["update"]) => Ok(update::status(app)),
+        ("POST", ["update", "check"]) => {
+            update::check(app).await;
+            Ok(update::status(app))
+        }
+        ("POST", ["update", "install"]) => {
+            update::install(app).await.map_err(|why| {
+                let en = format!("Could not install the update: {why}");
+                Failure::new(StatusCode::CONFLICT, "update", why, en)
+            })?;
+            Ok(json!({}))
+        }
 
         ("GET", ["requests"]) => query::requests(app, query),
         ("GET", ["requests", id]) => query::request(app, id),
