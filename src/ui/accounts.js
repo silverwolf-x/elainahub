@@ -45,6 +45,10 @@ function usageReason(why) {
   return got ? t('用量接口返回 {0}', got) : why;
 }
 
+// 今天剩下的次数不够这一轮时，按之前就说发了几个、几点（本地时间）起可以再测。
+const overLimit = (one, need) => one && one.daily - one.sent_today < need
+  ? t('今天发了 {0} 个检测请求（上限 {1}），这次要 {2} 个，{3} 起可以再测', one.sent_today, one.daily, need, moment(one.reset_ms)) : '';
+
 function guardLine(account, found) {
   if (!found) return null;
   const key = 'guard' + account.id;
@@ -55,11 +59,15 @@ function guardLine(account, found) {
     if (answer?.['没有发出请求']) throw new Error(answer['没有发出请求']);
     await load('guard');
   };
-  return [h('div.row', badge(found.avoided ? t('{0}，已避开', word) : word, found.state === 'degraded' ? 'bad' : ''),
-    found.checking ? h('span.sub', { role: 'status' }, t('正在检测…')) : action(t('检测降智'), key, act('check'), { kind: 'quiet', disabled: !!found.blocked }),
+  const full = overLimit(found, found.need);
+  const state = found.still_used ? t('{0}，没有别的账号，仍在用', word) : found.avoided ? t('{0}，已避开', word) : word;
+  return [h('div.row', badge(state, { degraded: 'bad', clear: 'ok' }[found.state] || ''),
+    found.checking ? h('span.sub', { role: 'status' }, t('正在检测…')) : action(t('检测降智'), key, act('check'), { kind: 'quiet', disabled: !!found.blocked || !!full }),
     found.blocked && h('span.sub.wrap', t(found.blocked)),
+    full && h('span.sub.wrap', full),
+    !found.checking && found.last?.error && h('span.err.wrap', t('没测成：{0}', t(found.last.error))),
     !found.checking && found.checked_ms > 0 && h('span.sub', t('查于 {0}', moment(found.checked_ms))),
-    !found.checking && found.last?.requests > 0 && h('span.sub', t('发了 {0} 个请求', found.last.requests)), found.avoided && action(t('放回'), key, act('release'), { kind: 'quiet' })), trouble(key)];
+    !found.checking && found.last?.requests > 0 && h('span.sub', found.last.requests === 1 ? t('发了 1 个请求') : t('发了 {0} 个请求', found.last.requests)), found.avoided && action(t('放回'), key, act('release'), { kind: 'quiet' })), trouble(key)];
 }
 
 function accountRow(channel, account, guard) {

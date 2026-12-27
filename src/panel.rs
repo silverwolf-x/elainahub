@@ -78,6 +78,8 @@ async fn degraded(app: &App) -> Result<Vec<u32>, String> {
 
 /// O(账号数)。`degraded` 只有几个。
 fn live(app: &App, degraded: &[u32]) -> Live {
+    let snapshot = app.snapshot();
+    let still_used = snapshot.routes.still_used(&snapshot.plugins, degraded, now_ms());
     let banners = app.notices.list();
     let problem = banners.into_iter().find(|b| b.level == "error").map(|b| b.message_zh).unwrap_or_default();
     let now = now_ms();
@@ -95,6 +97,7 @@ fn live(app: &App, degraded: &[u32]) -> Live {
                 (AccountStatus::Disabled, _) => continue,
                 (AccountStatus::NeedsLogin { .. }, _) => (0, "要重新登录".to_owned()),
                 (AccountStatus::Restricted { reason, .. }, _) => (1, format!("被上游限制：{reason}")),
+                _ if still_used.contains(&account.id) => (2, "Codex 降智，没有别的账号，仍在用".to_owned()),
                 _ if degraded.contains(&account.id) => (2, "Codex 降智，先用别的账号".to_owned()),
                 (_, Some(w)) => (3, format!("{} 额度已用 {}%", w.label, w.used_permille / 10)),
                 _ if account.balance.as_ref().is_some_and(|b| b.low) => (4, "余额不足".to_owned()),

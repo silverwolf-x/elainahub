@@ -214,12 +214,14 @@ impl Guard {
         }
         let daily = self.settings.get().daily;
         let account = book.accounts.entry(id).or_default();
-        if (account.left(now, daily) as usize) < methods.len() {
+        let left = account.left(now, daily) as usize;
+        if left < methods.len() {
             if account.next_ms != 0 {
                 account.next_ms = account.tomorrow();
             }
             save(id, account, now, out);
-            return Some(format!("这个账号今天的检测请求已到上限 {daily} 个"));
+            let (sent, need) = (account.sent, methods.len());
+            return Some(format!("这个账号今天已经发了 {sent} 个检测请求，上限 {daily} 个，这次要 {need} 个"));
         }
         if account.next_ms != 0 {
             // 程序中途退出时，过一会儿重来。
@@ -258,8 +260,11 @@ impl Guard {
         let seen = run.done.iter().map(|(_, found)| found.model.as_str()).find(|m| !m.is_empty());
         let score = (!sure.is_empty()).then(|| hits as f64 / sure.len() as f64);
         account.checked_ms = now;
-        account.last =
-            json!({"method": names.join("+"), "model_seen": seen, "score": score, "requests": run.done.len()});
+        // 没测成的原因跟着这次结果走：状态不变时页面靠它说明。
+        let failed = run.done.iter().find(|(_, f)| f.state == "failed").map(|(_, f)| f.detail.as_str());
+        let error = failed.or(run.done.is_empty().then_some("检测没有等到结果"));
+        account.last = json!({"method": names.join("+"), "model_seen": seen, "score": score,
+            "requests": run.done.len(), "error": error});
         let before = account.state;
         account.step(&event, now, &self.settings.get().pace);
         save(id, account, now, out);
@@ -370,7 +375,7 @@ impl Guard {
         let all = self.channels()?;
         let mut book = self.book()?;
         if view.name.text() == Some("list") {
-            out.result(&self.list(&all, &book).to_string());
+            out.result(&self.list(&all, &book, now).to_string());
             return Ok(());
         }
         let id = args["account"].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("没有说是哪个账号")?;
@@ -420,7 +425,9 @@ impl Guard {
     }
 
     /// `GET /api/guard` 的内容。没检测过的账号也列出来。
-    fn list(&self, all: &Json, book: &Book) -> Json {
+    fn list(&self, all: &Json, book: &Book, now: i64) -> Json {
+        let settings = self.settings.get();
+        let today = now / state::DAY;
         let empty = Account::default();
         let mut items = Vec::new();
         for channel in list(all).iter().filter(|c| takes_responses(c)) {
@@ -432,6 +439,9 @@ impl Guard {
                     "signals": a.signals, "checked_ms": a.checked_ms, "next_ms": a.next_ms, "last": a.last,
                     "checking": book.runs.contains_key(&id),
                     "blocked": refuse(Some((channel, account))),
+                    // 今天的次数按 UTC 的天算，页面据此在按之前就说清楚。
+                    "sent_today": if a.day == today { a.sent } else { 0 }, "daily": settings.daily,
+                    "need": settings.confirm.len(), "reset_ms": (today + 1) * state::DAY,
                 }));
             }
         }

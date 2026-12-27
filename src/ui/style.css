@@ -85,6 +85,7 @@ button.wrap{white-space:normal}
 .num{font-variant-numeric:tabular-nums}
 .badge{display:inline-block;border-radius:6px;padding:0 6px;font-size:12px;background:var(--warnbg);color:var(--warn);max-width:100%;overflow-wrap:anywhere}
 .badge.bad{background:none;border:1px solid var(--bad);color:var(--bad)}
+.badge.ok{background:none;border:1px solid var(--ok);color:var(--ok)}
 .badge.calm{background:var(--chip);color:var(--text)}
 .note{background:var(--warnbg);color:var(--warn);border-radius:10px;padding:9px 12px;display:flex;gap:10px;align-items:flex-start;overflow-wrap:anywhere}
 .note>:first-child{flex:1;min-width:0}
