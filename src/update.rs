@@ -123,7 +123,7 @@ async fn download(app: &App, url: &str, limit: usize) -> Result<Bytes, String> {
             let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
             if matches!(status.as_u16(), 403 | 429) && header("x-ratelimit-remaining") == Some("0") {
                 let reset = header("x-ratelimit-reset").and_then(|v| v.parse::<i64>().ok());
-                let wait = reset.map_or(60, |at| ((at - now_ms() as i64 / 1000).max(0) + 59) / 60);
+                let wait = reset.map_or(60, |at| ((at - now_ms() / 1000).max(0) + 59) / 60);
                 return Err(format!("这个网络地址查 GitHub 太频繁，被限流了，约 {wait} 分钟后再试"));
             }
             return Err(format!("GitHub 回了 {}", status.as_u16()));
