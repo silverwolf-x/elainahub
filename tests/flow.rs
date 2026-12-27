@@ -100,7 +100,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         // 等测试把密钥换掉，再回显旧密钥（原样和转义过的）和客户端凭据。
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
-                        *response.body_mut() = Full::new(Bytes::from(format!("old zq7marble, \\u007aq7marble, {CANARY}")));
+                        *response.body_mut() =
+                            Full::new(Bytes::from(format!("old zq7marble, \\u007aq7marble, {CANARY}")));
                         response.headers_mut().insert("x-echo", CANARY.parse().expect("header"));
                     } else if path.starts_with("/moved/") {
                         *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;
