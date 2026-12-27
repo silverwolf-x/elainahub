@@ -1,7 +1,7 @@
 //! 丢数据的两种可能：从 v0.1 升级，和保存到一半被强杀。
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use elainahub::Gateway;
@@ -60,6 +60,11 @@ fn discovery() -> Value {
     })
 }
 
+/// 子进程存上第一次之后写这个文件，父进程看到了才开始数时间。
+fn saving(dir: &Path) -> PathBuf {
+    dir.with_extension("saving")
+}
+
 /// 名称、别名和密钥里写同一个数，重启后三个必须仍是同一个数。
 fn save_forever(dir: &Path) {
     let (rt, gateway) = (Runtime::new().expect("runtime"), start(dir));
@@ -73,6 +78,9 @@ fn save_forever(dir: &Path) {
         });
         let saved = admin(&rt, &gateway, "PATCH", "/api/config", json!({"revision": revision, "set": set}));
         revision = saved["revision"].clone();
+        if n == 0 {
+            std::fs::write(saving(dir), "").expect("write");
+        }
     }
 }
 
@@ -127,7 +135,6 @@ fn kill_while_saving(lane: u64, dir: &Path, old: &str) {
     std::fs::create_dir_all(dir).expect("dir");
     std::fs::write(dir.join("config.json"), old).expect("write");
     start(dir).shutdown();
-    let mut saved = false;
     for kill in (0..KILLS).map(|k| k * LANES + lane) {
         let mut child = Command::new(std::env::current_exe().expect("exe"))
             .args(["--exact", "upgrade_from_v01_and_survive_kills_while_saving"])
@@ -135,9 +142,15 @@ fn kill_while_saving(lane: u64, dir: &Path, old: &str) {
             .stdout(Stdio::null())
             .spawn()
             .expect("spawn");
-        std::thread::sleep(Duration::from_millis(400 + kill * 37 % 150));
+        let began = Instant::now();
+        while !saving(dir).exists() {
+            assert!(began.elapsed() < Duration::from_secs(30), "第 {kill} 次：子进程 30 秒都没存上");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(kill * 37 % 150));
         child.kill().expect("kill");
         child.wait().expect("wait");
+        std::fs::remove_file(saving(dir)).expect("remove");
         let gateway = start(dir);
         let state = admin(&rt, &gateway, "GET", "/api/state", json!({}));
         // 连不上那个假上游只是提示。
@@ -145,13 +158,10 @@ fn kill_while_saving(lane: u64, dir: &Path, old: &str) {
         assert_eq!(problems.collect::<Vec<_>>(), Vec::<&Value>::new(), "第 {kill} 次强杀");
         let channel = &state["channels"][1];
         let name = channel["name"].as_str().expect("name");
-        if name != "乙" {
-            saved = true;
-            assert_eq!(channel["aliases"]["a"], name);
-            assert_eq!(channel["accounts"][0]["key_tail"], name[1..]);
-        }
+        assert_ne!(name, "乙", "第 {kill} 次：存好的又丢了");
+        assert_eq!(channel["aliases"]["a"], name);
+        assert_eq!(channel["accounts"][0]["key_tail"], name[1..]);
         assert_eq!(channel["accounts"][0]["status"]["state"], "ready");
         gateway.shutdown();
     }
-    assert!(saved, "第 {lane} 组一次都没存上，强杀没有杀在保存中间");
 }
