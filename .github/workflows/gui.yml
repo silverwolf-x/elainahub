@@ -29,7 +29,8 @@ jobs:
       - run: cargo rustc -p sample --release --features dll --crate-type cdylib
       - name: Installers (current version, and a higher one to upgrade to)
         run: |
-          New-Item -ItemType Directory -Force dist/app | Out-Null
+          New-Item -ItemType Directory -Force dist/app/data/plugins | Out-Null
+          Copy-Item target/release/sample.dll dist/app/data/plugins/
           Copy-Item target/release/elainahub.exe, LICENSE, README.md dist/app/
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           & $iscc /Qp /DAppVersion=0.0.1 installer\elainahub.iss
