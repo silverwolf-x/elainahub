@@ -3,26 +3,16 @@ const KINDS = { api_key: () => t('密钥'), codex: () => 'Codex', claude: () => 
 const kindOf = account => KINDS[account.kind]();
 const subscription = account => account.kind === 'codex' || account.kind === 'claude';
 
-function accountsTab(channel) {
+function accountsSection(channel) {
   const needle = (typed('find', channel.id) || '').toLowerCase();
   const list = channel.accounts.filter(account => !needle || [account.label, labelOf(account.label), account.email, account.key_tail].some(text => (text || '').toLowerCase().includes(needle)));
-  const tools = h('div.row',
-    h('button', { onclick: () => keysDialog(channel) }, t('添加密钥')),
-    h('button', { onclick: () => importDialog(channel) }, t('导入登录')),
-    h('button', { onclick: () => loginDialog(channel.id) }, t('登录')),
-    action(t('用客户端自己的登录'), 'client' + channel.id, async () => {
-      await api('POST', 'upstreams/' + channel.id + '/accounts', { kind: 'client_login', label: t('客户端登录') });
-      await refresh();
-    }, { ok: t('已添加'), title: t('Claude Code 或 Codex 保持官方登录，经网关走。网关不保存登录。'), disabled: channel.accounts.some(account => account.kind === 'client_login') }));
-  if (!channel.accounts.length) return h('div.stack', trouble('client' + channel.id), nothing(t('这个渠道没有账号'), t('添加一把密钥，或登录一个订阅账号。'), tools));
-  return h('div.stack',
-    h('p.dim', strategies().find(([id]) => id === channel.strategy)?.[1], ' · ', channel.sticky ? t('同一会话用同一个账号。') : t('每个请求都重新选。'), ' ', h('a', { href: to('channels', channel.id, 'settings') }, t('修改'))),
+  const guard = channel.accounts.some(account => account.kind === 'codex') ? get('guard', 30000).data?.items || [] : [];
+  return h('section.tight',
+    h('div.row', h('h3.grow', t('账号 {0}', channel.accounts.length)), h('button', { onclick: () => addAccount(channel) }, t('添加账号'))),
     channel.accounts.length > 12 && h('input', { type: 'search', placeholder: t('找账号'), 'aria-label': t('找账号'), value: typed('find', channel.id) || '', oninput: event => type('find', channel.id, event.target.value) }),
-    channel.accounts.map(account => trouble('account' + account.id)),
-    h('div.box.scroll', h('table.accounts', h('thead', h('tr', [t('账号'), t('额度'), t('并发'), t('今天'), t('开关'), ''].map(label => h('th', { scope: 'col' }, label)))),
-      h('tbody', head('accounts' + channel.id, list).map(account => accountRow(channel, account))))),
-    more('accounts' + channel.id, list),
-    tools, trouble('client' + channel.id));
+    !channel.accounts.length && h('p.dim', t('这个渠道没有账号')),
+    head('accounts' + channel.id, list, 30).map(account => accountRow(channel, account, guard.find(one => one.account_id === account.id))),
+    more('accounts' + channel.id, list, 30));
 }
 
 function expiry(account) {
@@ -30,30 +20,88 @@ function expiry(account) {
   return account.token_expires_at_ms > Date.now() ? t('令牌{0}到期', until(account.token_expires_at_ms)) : t('令牌已到期，下次请求时刷新');
 }
 
-function accountRow(channel, account) {
+function balanceLine(account) {
+  const key = 'balance' + account.id;
+  const got = account.balance;
+  const amount = value => got.currency === 'USD' ? money(value) : num(value) + ' ' + got.currency;
+  const text = !got ? t('还没查') : got.error ? got.error : got.unlimited ? t('不限额') : got.left == null ? t('查不到')
+    : got.total != null ? t('剩 {0}，共 {1}', amount(got.left), amount(got.total)) : t('剩 {0}', amount(got.left));
+  return [h('div.row', h('span.sub.wrap', { class: got?.error ? 'err' : '' }, t('余额：{0}', text)), action(t('刷新'), key, async () => {
+    await api('POST', 'accounts/' + account.id + '/balance');
+    await refresh();
+  }, { kind: 'quiet' })), trouble(key)];
+}
+
+function guardLine(account, found) {
+  if (!found) return null;
+  const key = 'guard' + account.id;
+  const word = { clear: t('没有降智'), suspect: t('可疑'), degraded: t('降智了'), unknown: t('还没测') }[found.state] || found.state;
+  const act = name => async () => {
+    await api('POST', 'guard/' + account.id + '/' + name);
+    await load('guard');
+  };
+  return [h('div.row', badge(found.avoided ? t('{0}，已避开', word) : word, found.state === 'degraded' ? 'bad' : ''),
+    action(t('检测'), key, act('check'), { kind: 'quiet' }), found.avoided && action(t('放回'), key, act('release'), { kind: 'quiet' })), trouble(key)];
+}
+
+function accountRow(channel, account, guard) {
   const [dot, text, why] = condition(account);
   const key = 'account' + account.id;
-  return h('tr', { key: account.id },
-    h('td', h('div.tight',
-      h('div.row', h('span.dot', { class: dot }), h('button.plain.wrap', { onclick: () => accountDialog(channel.id, account.id) }, labelOf(account.label)), h('span.badge.calm', kindOf(account)), account.plan && h('span.badge.calm', account.plan)),
-      health(account.recent),
-      h('span.sub.wrap', { title: why }, [text, account.email !== account.label && account.email, account.key_tail && '…' + account.key_tail, expiry(account)].filter(Boolean).join(' · ')),
-      (account.limited || []).map(limit => h('span.sub.wrap', { key: limit.what }, t('{0} 暂时不用，{1}恢复', limit.what, until(limit.until_ms)))),
-      account.notice && h('span.err.sub.wrap', account.notice),
-      dot === 'bad' && why && h('span.sub.wrap', why),
-      dot !== 'bad' && account.last_error && h('span.sub.wrap', t('最近的错误：{0}', account.last_error)),
-      account.status.state === 'needs_login' && subscription(account) && h('div', h('button', { onclick: () => loginDialog(channel.id, account.kind) }, t('重新登录'))))),
-    h('td.q', quota(account.windows) || h('span.dim', '—')),
-    h('td.num', { 'data-label': t('并发') }, account.inflight + ' / ' + (account.concurrency || '∞')),
-    h('td.num', { 'data-label': t('今天') }, num(account.requests), account.errors > 0 && h('span.err', ' ' + t('失败 {0}', num(account.errors)))),
-    h('td', setter(account.enabled, t('启用 {0}', labelOf(account.label)), at('upstream', channel.id, 'account', account.id, 'enabled'))),
-    h('td', account.kind !== 'client_login' && tester(account, key)));
+  const test = 'test' + account.id;
+  const model = channel.discovery.models[0];
+  return h('div.box.pad.tight', { key: account.id },
+    h('div.row', h('span.dot', { class: dot }), h('button.plain.wrap.grow', { onclick: () => accountDialog(channel.id, account.id) }, labelOf(account.label)),
+      account.kind !== 'client_login' && h('button', { disabled: busy(test) || (account.kind === 'api_key' && !model), onclick: () => tryModel(test, channel, model, account) }, busy(test) ? t('正在测…') : t('测试')),
+      setter(account.enabled, t('启用 {0}', labelOf(account.label)), at('upstream', channel.id, 'account', account.id, 'enabled'))),
+    h('span.sub.wrap', [text, kindOf(account), account.plan, account.key_tail && '…' + account.key_tail, expiry(account)].filter(Boolean).join(' · ')),
+    dot === 'bad' && why && h('span.sub.wrap', why),
+    account.notice && h('span.err.sub.wrap', account.notice),
+    (account.limited || []).map(limit => h('span.sub.wrap', { key: limit.what }, t('{0} 暂时不用，{1}恢复', limit.what, until(limit.until_ms)))),
+    health(account.recent),
+    quota(account.windows),
+    account.kind === 'api_key' && balanceLine(account),
+    guardLine(account, guard),
+    account.status.state === 'needs_login' && subscription(account) && h('div', h('button', { onclick: () => loginDialog(channel.id, account.kind) }, t('重新登录'))),
+    triedLine(test), trouble(key));
 }
-const tester = (account, key) => action(t('测试'), key, async () => {
-  const { message } = await api('POST', 'accounts/' + account.id + '/test');
-  await refresh();
-  toast(labelOf(account.label) + t('：') + message);
-}, { title: account.kind === 'api_key' ? t('先取模型列表。看不出结果时会发一个很小的请求，会计费。') : t('查一次用量，不耗额度。') });
+
+// 一个入口：粘密钥或登录内容，选文件，从本机导入，或浏览器登录。
+function addAccount(channel) {
+  const key = 'add' + channel.id;
+  let files = [];
+  const offered = state.presets.find(one => one.id === channel.preset)?.logins || ['api_key'];
+  const send = (path, body) => run(key, async () => settle(dialog, await api('POST', 'upstreams/' + channel.id + '/' + path, body)));
+  const dialog = openDialog({
+    title: () => t('添加账号'),
+    closed: () => {
+      drafts.delete(key);
+      ops.delete(key);
+    },
+    body: () => h('form.stack', { onsubmit: event => {
+      event.preventDefault();
+      const text = (typed(key, 'text') || '').trim();
+      run(key, async () => {
+        const content = [...await Promise.all(files.map(one => one.text())), ...(text.startsWith('{') || text.startsWith('[') ? [text] : [])];
+        if (content.length) await settle(dialog, await api('POST', 'upstreams/' + channel.id + '/import', { content }));
+        else if (text) await settle(dialog, await api('POST', 'upstreams/' + channel.id + '/accounts', { keys: text }));
+        else throw new Error(t('先选文件，或把内容粘进来。'));
+      });
+    } },
+      input(key, 'text', { area: true, autofocus: true, 'aria-label': t('密钥或登录内容'), placeholder: t('密钥一行一把，或粘登录文件的内容') }),
+      trouble(key),
+      h('div.foot', h('button.primary', { disabled: busy(key) }, busy(key) ? t('正在添加…') : t('添加'))),
+      offered.includes('oauth') && h('div.tight', h('p.sub', RISK()), h('div.row', h('button', { type: 'button', onclick: () => {
+        closeDialog(dialog);
+        loginDialog(channel.id, channel.preset === 'anthropic' ? 'claude' : 'codex');
+      } }, t('账号登录')))),
+      h('details', h('summary', t('导入登录')), h('div.tight', h('p.sub', ONCE()),
+        h('input', { type: 'file', multiple: true, accept: '.json,application/json', 'aria-label': t('选文件'), onchange: event => {
+          files = [...event.target.files];
+        } }),
+        h('div.row', [['codex', 'Codex'], ['claude', 'Claude']].map(([kind, name]) => h('button', { type: 'button', disabled: busy(key), onclick: () => send('import', { local: kind }) }, t('从本机导入 {0}', name)))))),
+      offered.includes('client') && !channel.accounts.some(account => account.kind === 'client_login') && h('div.row', h('button', { type: 'button', onclick: () => send('accounts', { kind: 'client_login', label: t('客户端登录') }) }, t('用客户端自己的登录')))),
+  });
+}
 
 function accountDialog(channelId, id) {
   const key = 'account' + id;
@@ -76,7 +124,7 @@ function accountDialog(channelId, id) {
         kv([[t('类型'), kindOf(account)], [t('邮箱'), account.email], [t('套餐'), account.plan], [t('状态'), [text, why].filter(Boolean).join(t('：'))], [t('令牌'), expiry(account)],
           [t('上次使用'), account.last_used_ms > 0 && moment(account.last_used_ms)], [t('最近的错误'), account.last_error], [t('提醒'), account.notice]]),
         quota(account.windows), trouble(key),
-        h('div.row', account.kind !== 'client_login' && tester(account, key),
+        h('div.row', 
           ['cooling', 'restricted', 'needs_login'].includes(account.status.state) || account.limited?.length ? act('reset', t('清掉冷却'), t('马上再试这个账号')) : null,
           subscription(account) && [act('usage', t('查额度'), t('问官方还剩多少，不耗额度')), act('refresh', t('刷新令牌')), h('button', { onclick: () => loginDialog(channelId, account.kind) }, t('重新登录'))],
           pluginActions('account', { account: id, channel: channelId })),
@@ -123,59 +171,11 @@ async function settle(dialog, done) {
   else toast(t('加了 {0} 个，更新了 {1} 个', done.added.length, done.updated.length));
 }
 
-function keysDialog(channel) {
-  const key = 'keys' + channel.id;
-  const dialog = openDialog({
-    title: () => t('给「{0}」添加密钥', channel.name),
-    closed: () => {
-      drafts.delete(key);
-      ops.delete(key);
-    },
-    body: () => h('form.stack', { onsubmit: event => {
-      event.preventDefault();
-      run(key, async () => settle(dialog, await api('POST', 'upstreams/' + channel.id + '/accounts', { keys: typed(key, 'keys') || '' })));
-    } }, field(t('一行一把，可以一次粘很多'), input(key, 'keys', { area: true, autofocus: true, required: true })), trouble(key),
-    h('div.foot', h('button.primary', { disabled: busy(key) }, busy(key) ? t('正在添加…') : t('添加')))),
-  });
-}
-
-function importDialog(channel) {
-  const key = 'import' + channel.id;
-  let files = [];
-  const send = body => run(key, async () => settle(dialog, await api('POST', 'upstreams/' + channel.id + '/import', body)));
-  const local = (kind, name, where) => h('button', { type: 'button', disabled: busy(key), title: t('会读一次 {0}。', where) + ONCE(), onclick: () => send({ local: kind }) }, t('从本机导入 {0}', name));
-  const dialog = openDialog({
-    title: () => t('给「{0}」导入登录', channel.name),
-    closed: () => {
-      drafts.delete(key);
-      ops.delete(key);
-    },
-    body: () => h('div.stack',
-      h('div.note', h('div', RISK())), h('div.note.info', h('div', ONCE())),
-      h('form.stack', { onsubmit: event => {
-        event.preventDefault();
-        const pasted = (typed(key, 'text') || '').trim();
-        run(key, async () => {
-          const content = [...await Promise.all(files.map(file => file.text())), ...(pasted ? [pasted] : [])];
-          if (!content.length) throw new Error(t('先选文件，或把内容粘进来。'));
-          await settle(dialog, await api('POST', 'upstreams/' + channel.id + '/import', { content }));
-        });
-      } },
-      field(t('选文件，可以多选。Codex 的 auth.json、Claude Code 的 .credentials.json、CLIProxyAPI 的单账号 JSON'), h('input', { type: 'file', multiple: true, accept: '.json,application/json', onchange: event => {
-        files = [...event.target.files];
-        draw();
-      } })),
-      field(t('或者粘贴内容'), input(key, 'text', { area: true })),
-      trouble(key),
-      h('div.foot', h('button.primary', { disabled: busy(key) }, busy(key) ? t('正在导入…') : t('导入')))),
-      h('div.tight', h('h3', t('从本机导入。不点就不读。')), h('div.row', local('codex', 'Codex', '~/.codex/auth.json'), local('claude', 'Claude', '~/.claude/.credentials.json')))),
-  });
-}
 const ONCE = () => t('刷新令牌只能用一次。导入后由网关负责刷新，原来的 Codex 或 Claude Code 可能要重新登录。想两边都用，请选浏览器登录。');
 
-function loginDialog(channelId, only) {
+function loginDialog(channelId, only, started, fresh) {
   const key = 'login' + channelId;
-  let now = null;
+  let now = started || null;
   let open = true;
   const start = kind => run(key, async () => {
     now = await api('POST', 'upstreams/' + channelId + '/login', { kind });
@@ -208,7 +208,16 @@ function loginDialog(channelId, only) {
       open = false;
       drafts.delete(key);
       ops.delete(key);
-      if (now?.state === 'waiting') run('cancel-login', () => api('DELETE', 'login/' + encodeURIComponent(now.ticket)));
+      const pending = now?.state === 'waiting' && now.ticket;
+      if (pending || fresh) run('cancel-login', async () => {
+        if (pending) await api('DELETE', 'login/' + encodeURIComponent(pending));
+        await refresh();
+        if (fresh && channelOf(channelId)?.accounts.length === 0) {
+          await api('DELETE', 'upstreams/' + channelId);
+          await refresh();
+          go('channels', 'new');
+        }
+      });
     },
     body: () => h('div.stack', h('div.note', h('div', RISK())), trouble(key), trouble('login-progress'),
       now?.state === 'failed' && h('div.note.error', { role: 'alert' }, h('div', t('没有登录成：{0}', now.reason))),
@@ -217,14 +226,15 @@ function loginDialog(channelId, only) {
         h('div.row', h('a.button', { href: now.url, target: '_blank', rel: 'noreferrer' }, t('打开浏览器')), h('button', { onclick: () => copy(now.url) }, t('复制链接'))),
         now.note && h('p.sub.wrap', said(now.note)),
         now.listening === false && h('div.note', h('div', t('本机的回调端口被占用，登录后不会自动回来。请把浏览器最后停住的网址粘到下面。'))),
-        h('form.tight', { onsubmit: event => {
+        h('details', h('summary', t('没有自动回来？')), h('form.tight', { onsubmit: event => {
           event.preventDefault();
           run(key, async () => {
             now = { ...now, ...await api('POST', 'login/' + encodeURIComponent(now.ticket) + '/callback', { url: typed(key, 'url') || '' }) };
           });
-        } }, field(t('没有自动回来？把跳转后的网址粘到这里'), input(key, 'url', { required: true })), h('div.foot', h('button', { disabled: busy(key) }, t('提交网址')))),
+        } }, field(t('没有自动回来？把跳转后的网址粘到这里'), input(key, 'url', { required: true })), h('div.foot', h('button', { disabled: busy(key) }, t('提交网址'))))),
         h('p.dim', { role: 'status' }, t('正在等你登录…')))
         : h('div.row', buttons())),
   });
-  if (only) start(only);
+  if (started) watch(started.ticket);
+  else if (only) start(only);
 }

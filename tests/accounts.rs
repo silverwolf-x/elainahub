@@ -94,7 +94,6 @@ fn many_requests_refresh_once_and_save_first() {
         sticky: true,
         proxy: String::new(),
         allow_private: false,
-        price_permille: 1000,
         aliases: BTreeMap::new(),
         accounts: vec![account],
         base_url: String::new(),
