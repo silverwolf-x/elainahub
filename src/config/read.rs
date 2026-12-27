@@ -418,7 +418,9 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         message: format!("TOML 写法有误（{}）", e.message()),
     })?;
     let root = Node { text, table: doc.as_table(), span: None };
-    root.known(&["schema", "next_id", "server", "window", "storage", "update", "client", "upstream", "model", "feature"])?;
+    root.known(&[
+        "schema", "next_id", "server", "window", "storage", "update", "client", "upstream", "model", "feature",
+    ])?;
     let schema = root.number("schema", 2u32, "0 到 4294967295")?;
     if schema != 2 {
         return Err(root.wrong("schema", format!("这个版本只认识 schema = 2，文件里是 {schema}")));

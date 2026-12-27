@@ -204,8 +204,7 @@ pub(crate) async fn install(app: &App) -> Result<(), String> {
     };
     let expected = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"));
     let expected = expected.ok_or("GitHub 没有给出安装包的 SHA-256，不运行")?;
-    let within =
-        tokio::time::timeout(Duration::from_secs(600), download(app, &asset.browser_download_url, MAX_SETUP));
+    let within = tokio::time::timeout(Duration::from_secs(600), download(app, &asset.browser_download_url, MAX_SETUP));
     let bytes = within.await.map_err(|_| "下载安装包超时".to_owned())??;
     tokio::task::block_in_place(|| {
         if !hex(digest::digest(&digest::SHA256, &bytes).as_ref()).eq_ignore_ascii_case(expected) {
