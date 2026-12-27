@@ -210,7 +210,9 @@ fn keep(app: &App, id: u32, found: Found) -> Result<(), EditError> {
 fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>, JoinError>) {
     let done = match found {
         // 检测通了，之前查余额留下的错就过时了。
-        Ok(Ok(found)) => keep(app, id, found).inspect(|()| app.pool.forget_balance(id, true)).map_err(|e| Broken::later(Fault::Internal, e.to_string())),
+        Ok(Ok(found)) => keep(app, id, found)
+            .inspect(|()| app.pool.forget_balance(id, true))
+            .map_err(|e| Broken::later(Fault::Internal, e.to_string())),
         Ok(Err(broken)) => Err(broken),
         // 出错的位置由 `report_panic` 另外报出来。
         Err(_) => Err(Broken::fixed(Fault::Internal, "检测时程序内部出错")),

@@ -778,7 +778,8 @@ impl Plugins {
     pub fn idle_converter(&self, from: Protocol) -> Option<String> {
         let mut known = self.known().into_iter();
         let idle = |id: &str| self.running(id).is_err();
-        known.find(|m| m.pairs.iter().any(|(f, t)| *f == from && t != f) && idle(&m.id))
+        known
+            .find(|m| m.pairs.iter().any(|(f, t)| *f == from && t != f) && idle(&m.id))
             .map(|m| m.name["zh"].as_str().map_or_else(|| m.id.clone(), str::to_owned))
     }
 
