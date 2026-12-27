@@ -15,9 +15,9 @@ use crate::ledger::Payer;
 use crate::secrets::Secrets;
 use crate::types::{
     AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
-    QuotaWindow, Scope, Secret, Stop,
+    QuotaWindow, ResetCredits, Scope, Secret, Stop,
 };
-use crate::upstream::Upstreams;
+use crate::upstream::{HttpClient, Upstreams};
 use crate::{App, now_ms, oauth, rules};
 
 mod cooling;
@@ -39,6 +39,10 @@ const MAX_REFUSED: u32 = 3;
 const DAY_MS: i64 = 86_400_000;
 const BALANCE_USED_MS: i64 = 600_000;
 const BALANCE_IDLE_MS: i64 = 6 * 3_600_000;
+/// 登录账号查用量的间隔：用过的、空闲的、失败退避的上限。
+const USAGE_USED_MS: i64 = 600_000;
+const USAGE_IDLE_MS: i64 = 30 * 60_000;
+const USAGE_BACKOFF_MS: i64 = 6 * 3_600_000;
 const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const CHATGPT_ACCOUNT: HeaderName = HeaderName::from_static("chatgpt-account-id");
@@ -240,6 +244,12 @@ struct State {
     /// 最近一次查到的余额，和连续查不到的次数。换了凭据就清掉。
     balance: Option<Balance>,
     balance_failed: u32,
+    /// 最近一次查官方用量的时间、连续失败次数和原因。
+    usage_checked_ms: i64,
+    usage_failed: u32,
+    usage_error: String,
+    plan_expires_ms: Option<i64>,
+    reset_credits: Option<ResetCredits>,
     /// `requests` 和 `errors` 属于哪一天（UTC）。
     day: i64,
     requests: u64,
@@ -328,6 +338,9 @@ impl Account {
             state.recent.clone_from(&old.recent);
             (state.last_used_ms, state.day, state.requests, state.errors) =
                 (old.last_used_ms, old.day, old.requests, old.errors);
+            (state.usage_checked_ms, state.usage_failed) = (old.usage_checked_ms, old.usage_failed);
+            state.usage_error.clone_from(&old.usage_error);
+            (state.plan_expires_ms, state.reset_credits) = (old.plan_expires_ms, old.reset_credits);
         }
         state.token.obtained_ms = now_ms();
         let expires_ms = match &secret {
@@ -551,6 +564,7 @@ impl Account {
         AccountView {
             id: self.id,
             label: config.label.clone(),
+            note: config.note.clone(),
             kind: self.kind,
             key_tail,
             email,
@@ -566,6 +580,10 @@ impl Account {
             notice,
             windows: s.windows.clone(),
             balance: s.balance.clone(),
+            usage_checked_ms: s.usage_checked_ms,
+            usage_error: s.usage_error.clone(),
+            plan_expires_ms: s.plan_expires_ms,
+            reset_credits: s.reset_credits,
             inflight: self.inflight.load(Relaxed),
             token_expires_at_ms,
             last_error: s.last_error.clone(),
@@ -657,6 +675,20 @@ pub enum Place {
 }
 
 pub struct Pool(Arc<Core>);
+
+/// Unix 毫秒写成 RFC 3339（公历换算照 Howard Hinnant 的算法）。
+fn utc(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    let z = secs / 86_400 + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (h, m, s) = (secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
+}
 
 impl Pool {
     pub fn new(secrets: Arc<Secrets>, upstreams: Arc<Upstreams>) -> Pool {
@@ -820,8 +852,53 @@ impl Pool {
         due.map(|a| a.id).collect()
     }
 
-    /// 查官方用量接口，更新额度窗口。点击时和刚登录后调用，不定时。
+    /// 到时间该查官方用量的登录账号：没查过的、窗口刚重置的马上查；用过的 10 分钟一次，空闲的 30 分钟一次；
+    /// 停用的不查；连续失败逐次加倍，最长 6 小时。O(账号数)，不在请求路径上。
+    pub(crate) fn usage_due(&self, now_ms: i64) -> Vec<u32> {
+        let accounts = read(&self.0.accounts);
+        let due = accounts.values().filter(|a| {
+            if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude)
+                || !a.active.load(Relaxed)
+                || a.stopped.load(Relaxed)
+                || a.long_lived()
+            {
+                return false;
+            }
+            let s = a.state();
+            let checked = s.usage_checked_ms;
+            if checked == 0 {
+                return true;
+            }
+            let reset = || s.windows.iter().any(|w| w.reset_at_ms > checked && w.reset_at_ms <= now_ms);
+            let wait = match s.usage_failed {
+                0 if reset() => 0,
+                0 if s.last_used_ms > checked => USAGE_USED_MS,
+                0 => USAGE_IDLE_MS,
+                n => (USAGE_USED_MS << (n - 1).min(6)).min(USAGE_BACKOFF_MS),
+            };
+            now_ms - checked >= wait
+        });
+        due.map(|a| a.id).collect()
+    }
+
+    /// 查官方用量接口，更新额度窗口，并记下时间和失败原因。点击、刚登录和定时任务调用。
     pub async fn usage(&self, id: u32) -> Result<(), String> {
+        let done = self.ask_usage(id).await;
+        if let Some(a) = self.get(id) {
+            let mut state = a.state();
+            state.usage_checked_ms = now_ms();
+            match &done {
+                Ok(()) => (state.usage_failed, state.usage_error) = (0, String::new()),
+                Err(why) => {
+                    state.usage_failed = state.usage_failed.saturating_add(1);
+                    state.usage_error = self.0.secrets.mask(why.clone());
+                }
+            }
+        }
+        done
+    }
+
+    async fn ask_usage(&self, id: u32) -> Result<(), String> {
         let a = self.find(id)?;
         if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
             return Err("只有登录账号能查官方用量".into());
@@ -840,6 +917,9 @@ impl Pool {
                 Ok(windows) => {
                     a.revive();
                     a.windows(windows, 0, now_ms());
+                    if a.kind == AccountKind::Codex {
+                        self.codex_extras(&a, &client).await;
+                    }
                     return Ok(());
                 }
                 Err((401, _)) if !renewed => {
@@ -849,6 +929,61 @@ impl Pool {
                 Err((_, why)) => return Err(why),
             }
         }
+    }
+
+    /// 订阅到期和重置券。查不到记为空。
+    async fn codex_extras(&self, a: &Arc<Account>, client: &HttpClient) {
+        let subject = match &read(&a.live).secret {
+            Some(Secret::OAuth(t)) => t.subject.clone(),
+            _ => return,
+        };
+        let Ok(auth) = self.auth(a).await else { return };
+        let mut headers = HeaderMap::new();
+        auth.apply(Protocol::Messages, &mut headers);
+        let (expires, credits) =
+            tokio::join!(oauth::subscription(client, headers.clone(), &subject), oauth::reset_credits(client, headers));
+        let mut state = a.state();
+        (state.plan_expires_ms, state.reset_credits) = (expires, credits);
+    }
+
+    /// 用户确认后用掉一张重置券，然后马上查用量。
+    pub async fn use_reset_credit(&self, id: u32) -> Result<String, String> {
+        let a = self.find(id)?;
+        if a.kind != AccountKind::Codex {
+            return Err("只有 Codex 登录账号有重置券".into());
+        }
+        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
+        let client = self.0.upstreams.for_account(&channel, &a)?;
+        let auth = self.auth(&a).await.map_err(|e| e.to_string())?;
+        let mut headers = HeaderMap::new();
+        auth.apply(Protocol::Messages, &mut headers);
+        let code = oauth::consume_reset_credit(&client, headers).await?;
+        let after = self.usage(id).await.err().map(|why| format!("；刷新额度失败：{why}")).unwrap_or_default();
+        Ok(format!("上游回复：{code}{after}"))
+    }
+
+    /// 登录账号的 CLIProxyAPI 格式，现有导入直接认。结果带令牌，只能交给点了导出的用户。
+    pub(crate) fn export(&self, ids: &[u32]) -> Result<String, String> {
+        let mut files = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let a = self.find(id)?;
+            let kind = match a.kind {
+                AccountKind::Codex => "codex",
+                AccountKind::Claude => "claude",
+                _ => return Err("只能导出登录账号".into()),
+            };
+            let Some(Secret::OAuth(t)) = read(&a.live).secret.clone() else {
+                return Err("读不出这个账号的令牌".into());
+            };
+            if t.refresh.is_empty() {
+                return Err("长期令牌没有刷新令牌，导出后导不回来".into());
+            }
+            files.push(serde_json::json!({
+                "type": kind, "access_token": t.access, "refresh_token": t.refresh,
+                "account_id": t.subject, "email": t.email, "expired": utc(t.expires_at_ms),
+            }));
+        }
+        serde_json::to_string_pretty(&files).map_err(|e| format!("生成导出内容失败：{e}"))
     }
 
     /// 测试账号，返回给人看的结果。登录账号查用量接口，不耗额度；API 密钥判断不了时才发一个最小请求。
