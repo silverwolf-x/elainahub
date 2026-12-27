@@ -11,7 +11,9 @@ use bytes::Bytes;
 use elaina_plugin::{agent, operation};
 use http_body_util::Full;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN};
+use hyper::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN, RETRY_AFTER,
+};
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -294,6 +296,9 @@ pub(crate) fn plugin_reply(plugin: crate::plugins::Reply) -> Response<Body> {
     let mut response = reply(status, "application/json", plugin.body);
     if let Ok(kind) = HeaderValue::from_str(&plugin.content_type) {
         response.headers_mut().insert(CONTENT_TYPE, kind);
+    }
+    if let Some(seconds) = plugin.retry_after {
+        response.headers_mut().insert(RETRY_AFTER, seconds.into());
     }
     response
 }

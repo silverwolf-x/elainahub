@@ -175,10 +175,19 @@ impl Plugin for Sample {
         Ok(())
     }
 
-    /// 同协议，原样放过。
+    /// 同协议，只换模型名：正文归插件写，主程序不再替它换。
     fn convert_open(&self, view: &ConvertView<'_>, out: &Out) -> Result<bool, String> {
         self.settings.get().trip("convert");
-        out.bytes(view.body.bytes().unwrap_or_default());
+        let body = view.body.bytes().unwrap_or_default();
+        let mut parsed: Json = serde_json::from_slice(body).map_err(|e| format!("正文读不懂：{e}"))?;
+        let wanted = view.model.text().unwrap_or_default();
+        match parsed.get_mut("model") {
+            Some(model) if *model != wanted => {
+                *model = wanted.into();
+                out.bytes(parsed.to_string().as_bytes());
+            }
+            _ => out.bytes(body),
+        }
         Ok(view.stream != 0)
     }
 
