@@ -3,7 +3,8 @@ const chain = model => model.tier.map(tier => tier.targets.map(target => (channe
 const mv = { tab: 'on', folded: new Set(), open: '', rule: '', hits: null, wrong: '', timer: 0 };
 const mvRedraw = change => () => { change(); draw(); };
 const channelName = id => channelOf(id)?.name || t('渠道 {0}', id);
-const inUse = one => one.enabled && one.members.length > 0;
+// 停用的也留在“在用”里，开关显示关着，好再打开。
+const inUse = one => one.members.length > 0;
 
 // 和网关归类时一样清理名字：正则比的是清理后的写法。
 function cleaned(model) {
@@ -14,9 +15,16 @@ function cleaned(model) {
 const previewNames = async pattern => (await api('POST', 'names/preview', { pattern })).models;
 
 // 改一项名字配置，给撤销。原来没改过的，撤销就是删掉回到默认。
-const setName = (name, leaf, value, before, text) => undoable('name' + name, text,
-  () => configure({ [at('name', name, leaf)]: value }),
-  () => configure({ [at('name', name, leaf)]: before }));
+// 这里不调 run：调用它的开关和按钮已经用 'name' + 名字 占着 run，再套一层同名的会被丢掉。
+async function setName(name, leaf, value, before, text) {
+  const set = next => configure({ [at('name', name, leaf)]: next });
+  await set(value);
+  // 撤销时那一行可能已经不在眼前，出错另外弹出来。
+  toast(text, 'ok', () => run('name' + name, () => set(before).catch(error => {
+    toast(explain(error), 'warn');
+    throw error;
+  }), t('已撤销')));
+}
 
 function vendorSwitch(vendor, list) {
   const on = list.every(one => one.enabled);
@@ -137,12 +145,17 @@ function priceLine() {
   const data = entry.data;
   const failed = entry.error || data?.error;
   return [h('div.row', { key: 'synced' },
-    h('span.sub.grow', data?.fetched_ms ? t('价格同步于 {0}', moment(data.fetched_ms)) : data?.updated ? t('用的是内置价格，{0}', data.updated) : entry.busy ? t('正在读取…') : t('还没有价格')),
+    failed ? h('span.err.grow.wrap', { role: 'alert' }, t('价格同步失败：{0}', failed))
+      : h('span.sub.grow', data?.fetched_ms ? t('价格同步于 {0}', moment(data.fetched_ms)) : data?.updated ? t('用的是内置价格，{0}', data.updated) : entry.busy ? t('正在读取…') : t('还没有价格')),
     action(t('立即同步'), 'prices', async () => {
-      await api('POST', 'prices/refresh');
+      const got = await api('POST', 'prices/refresh');
       reload('prices');
+      // 价表没变化时上面那行几乎不动，每次都要给个回话。失败的原因就写在按钮旁。
+      if (got.error) return;
+      if (got.fetched_ms) toast(t('价格已是最新。'));
+      else toast(t('网上还没有价表，继续用内置价格。'), 'warn');
     }, { kind: 'quiet' })),
-  failed && h('div.err', { key: 'price-error' }, t('价格同步失败：{0}', failed)), trouble('prices')];
+  trouble('prices')];
 }
 
 function layerPanel() {
@@ -176,6 +189,9 @@ function modelsPage() {
       segmented(t('看哪些'), [['on', t('在用')], ['all', t('全部')], ['stray', t('没归类') + (stray.length ? ' ' + stray.length : '')]], mv.tab, value => mvRedraw(() => { mv.tab = value; })())),
     priceLine(),
     !state.names ? h('p.dim', { key: 'old' }, t('这个版本的网关还不会归类模型名。'))
+      : !list.length && !needle && mv.tab !== 'stray' && stray.length ? h('div.row', { key: 'unsorted' },
+        h('span.dim', t('这里没有归了类的模型，有 {0} 个名字没归类。', stray.length)),
+        h('button', { onclick: mvRedraw(() => { mv.tab = 'stray'; }) }, t('去看没归类')))
       : !list.length ? h('p.dim', { key: 'none' }, empty)
         : mv.tab === 'stray' ? h('div.box', { key: 'stray' }, paged('stray', list, one => strayRow(one, names)), h('datalist', { id: 'officials' }, names.map(one => h('option', { value: one.official }))))
           : [...groups].map(([vendor, group]) => {
