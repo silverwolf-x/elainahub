@@ -86,6 +86,8 @@ $script:started = [Collections.Generic.List[Diagnostics.Process]]::new()
 function Start-App([string]$path = $Exe, [string[]]$arguments = @()) {
     # No redirection: Start-Process then goes through ShellExecute, as a double click does.
     $p = if ($arguments) { Start-Process $path -ArgumentList $arguments -PassThru } else { Start-Process $path -PassThru }
+    # Without a handle taken while it runs, ExitCode reads as null later.
+    $null = $p.Handle
     $script:started.Add($p)
     $p
 }
@@ -158,7 +160,15 @@ function Invoke-Chat([string]$key, [string]$model = 'gpt-6.2-sol') {
 }
 
 # ---- page driving (WebView2 specific: DevTools protocol) ----
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
+# The runner is elevated, where WebView2 ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS; the machine policy still applies.
+$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+function Set-DebugPort([bool]$on) {
+    if ($on) {
+        if (-not (Test-Path $policy)) { New-Item $policy -Force | Out-Null }
+        Set-ItemProperty $policy -Name 'elainahub.exe' -Value '--remote-debugging-port=9222'
+    } elseif (Test-Path $policy) { Remove-Item $policy -Recurse }
+}
+Set-DebugPort $true
 $script:ws = $null
 $script:cdpId = 0
 $script:pageErrors = [Collections.Generic.List[string]]::new()
@@ -345,7 +355,6 @@ try {
         Invoke-Js "document.getElementById('dlg').close(); location.hash = 'channels'" | Out-Null
         Check '1 no script errors on the page' ($script:pageErrors.Count -eq 0) ($script:pageErrors -join ' | ')
 
-        Measure-Memory 'window open' $app
         Close-Page
         $clock.Restart()
         [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
@@ -378,7 +387,6 @@ try {
         Check '2 tray: WebView2 processes gone' $true "$($clock.ElapsedMilliseconds) ms after hiding"
         $answer = Invoke-Chat $script:key
         Check '2 tray: gateway still answers' (-not $app.HasExited -and $answer.status -eq 200) "status $($answer.status)"
-        Measure-Memory 'hidden in tray' $app
 
         $second = Start-App
         $done = $second.WaitForExit(8000)
@@ -407,7 +415,17 @@ try {
         Check '2 tray menu exit' ($exited -and $app.ExitCode -eq 0 -and (Test-PortFree)) "exited $exited, port free $(Test-PortFree)"
     }
 
-    Section 'start-up time and headless memory' {
+    Section 'start-up time and memory' {
+        Close-Page
+        # Measured without the DevTools port, as users run it. close_to_tray is still on from the tray section.
+        Set-DebugPort $false
+        $app = Start-App
+        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
+        Measure-Memory 'window open' $app
+        [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
+        [void](Wait-Until -what 'the WebView2 processes to exit' -test { @(Get-WebViews).Count -eq 0 })
+        Measure-Memory 'hidden in tray' $app
+        Stop-App
         foreach ($mode in 'window', 'headless') {
             $times = foreach ($i in 1..5) {
                 [void](Wait-Until -what 'the port to be free' -test { -not (Test-Listening) -and @(Get-WebViews).Count -eq 0 })
@@ -431,6 +449,7 @@ try {
     }
 
     Section 'installer' {
+        Set-DebugPort $true
         $app = $null
         $install = Join-Path $env:LOCALAPPDATA 'Programs\elainahub'
         $installed = Join-Path $install 'elainahub.exe'
@@ -439,6 +458,7 @@ try {
         $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C1B5E0A-3F62-4B8E-9D4A-E1A1A0B5C2D7}_is1'
         function Invoke-Setup([string]$file, [string]$log, [string[]]$extra = @()) {
             $p = Start-Process $file -ArgumentList (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$(Join-Path $Out $log)") + $extra) -PassThru
+            $null = $p.Handle
             if (-not $p.WaitForExit(120000)) { $p.Kill($true); throw "$log did not finish in 120 s" }
             $p.ExitCode
         }
@@ -477,6 +497,7 @@ try {
 }
 finally {
     Stop-App
+    Set-DebugPort $false
     foreach ($m in $mocks) { if (-not $m.HasExited) { $m.Kill() } }
     $lines = @('| check | result | evidence |', '|---|---|---|')
     foreach ($k in $results.Keys) { $lines += "| $k | $(if ($results[$k].ok) { 'pass' } else { 'FAIL' }) | $($results[$k].evidence -replace '\|', '/') |" }
