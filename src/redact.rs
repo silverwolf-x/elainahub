@@ -2,7 +2,7 @@
 //! 挡不住藏在陌生响应头里、网关从没见过的秘密。
 use hyper::HeaderMap;
 
-use crate::secrets::{Secrets, mask};
+use crate::secrets::Secrets;
 
 const MAX_VALUE: usize = 256;
 
@@ -81,6 +81,10 @@ pub struct Known<'a> {
 /// 短于它的客户端头值不当作凭据去匹配正文，否则 `1` 这样的值会盖掉普通文字。它在头里照样隐藏。
 const MIN_GIVEN: usize = 6;
 
+fn is_scheme(word: &str) -> bool {
+    ["bearer", "basic", "token"].iter().any(|scheme| word.eq_ignore_ascii_case(scheme))
+}
+
 impl<'a> Known<'a> {
     pub fn new(secrets: &'a Secrets, client: [&HeaderMap; 2]) -> Known<'a> {
         let given = client
@@ -89,12 +93,12 @@ impl<'a> Known<'a> {
             .filter(|(name, _)| classify(name.as_str()) == Class::Secret)
             .flat_map(|(name, value)| {
                 let text = String::from_utf8_lossy(value.as_bytes()).into_owned();
-                // cookie 的每一段、`Bearer x` 里的 x 都可能被单独回显。
+                // cookie 的每一段、`Bearer x` 里的 x 都可能被单独回显。`Bearer` 这个词本身不是凭据。
                 let parts: Vec<String> = match name.as_str() {
                     "cookie" => {
                         text.split(';').filter_map(|p| p.split_once('=')).map(|(_, v)| v.trim().into()).collect()
                     }
-                    _ => text.split_whitespace().map(str::to_owned).collect(),
+                    _ => text.split_whitespace().filter(|w| !is_scheme(w)).map(str::to_owned).collect(),
                 };
                 parts.into_iter().chain([text])
             })
@@ -137,5 +141,5 @@ pub fn redact(headers: &HeaderMap, known: &Known<'_>, side: Side) -> Vec<(String
 
 /// 错误文字和正文：已知密钥换成占位，再截断。
 pub fn text(text: String, known: &Known<'_>, max: usize) -> String {
-    cut(mask(known.secrets.mask(text), known.given.iter().map(String::as_str)), max)
+    cut(known.secrets.mask_with(text, &known.given), max)
 }

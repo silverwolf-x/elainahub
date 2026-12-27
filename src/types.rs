@@ -490,6 +490,7 @@ pub struct AttemptState<'a> {
 pub struct RequestRecord {
     pub req: RequestState,
     /// 从 `req.headers` 里拿走的客户端凭据，只用来在落盘前遮住上游的回显。
+    /// S0 还没有拿走，所以是空的；A1 填。
     pub credentials: HeaderMap,
     pub time_ms: i64,
     /// 编号见 `elaina_plugin::outcome`。
