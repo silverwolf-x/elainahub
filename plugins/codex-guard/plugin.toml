@@ -1,0 +1,127 @@
+id = "codex-guard"
+version = "0.1.0"
+order = 1030
+default = true
+tick = true
+name = { zh = "Codex 防降智", en = "Codex downgrade guard" }
+about = { zh = "平时只看响应。有可疑信号时向那个 Codex 账号发检测请求（会用掉额度，都写进请求记录），连着两轮有降智特征就先用别的账号，之后定时再测，正常了自动放回。没有别的账号时照样用它。规则来自社区经验，绑定 gpt-6.3-astra，不能证明降智。", en = "Normally only reads responses. On a suspicious signal it sends check requests to that Codex account (they use quota and are logged). After two rounds with downgrade signs other accounts go first; it is rechecked on a timer and put back once normal. With no other account it is still used. The rules are community experience tied to gpt-6.3-astra, not proof." }
+
+[[source]]
+repo = "https://github.com/Victor-Tau/cpr-jzjc"
+commit = "546e761cd95634f45738ecbde7007e637a4cce2b"
+path = "backend/src/host.rs, backend/src/manager.rs, backend/src/passive.rs, demo.wav"
+license = "MIT"
+how = { zh = "移植音频和 top_p 检测的请求、提示词、音频和判定规则，被动信号参照它的思路。状态机是自己写的，不停用账号，不移组", en = "Ported the requests, prompts, audio and rules of the audio and top_p checks; passive signals follow its idea. The state machine is our own; accounts are never disabled or moved" }
+
+[[setting]]
+key = "auto"
+type = "bool"
+default = true
+label = { zh = "有可疑信号时自动检测 Codex 登录的账号。关掉后只能手动检测和放回", en = "Check accounts signed in to Codex automatically on a suspicious signal. Off: check and put back by hand" }
+
+[[setting]]
+key = "first"
+type = "choice"
+choices = ["audio", "top_p", "both"]
+default = "audio"
+label = { zh = "第一轮用的方法。audio 和 top_p 各 1 个请求，both 是 2 个", en = "Method for the first round. audio and top_p send 1 request each, both sends 2" }
+
+[[setting]]
+key = "confirm"
+type = "choice"
+choices = ["audio", "top_p", "both"]
+default = "both"
+label = { zh = "复检用的方法。both 要两种结果一致才算数", en = "Method for later rounds. With both, the two results must agree" }
+
+[[setting]]
+key = "cooldown_hours"
+type = "int"
+default = 12
+min = 1
+max = 168
+label = { zh = "测完或放回后，多少小时内的信号只记录", en = "Hours after a check or release during which signals are only recorded" }
+
+[[setting]]
+key = "recheck_hours"
+type = "int"
+default = 6
+min = 1
+max = 168
+label = { zh = "避开的账号每隔多少小时再测", en = "Hours between checks of an avoided account" }
+
+[[setting]]
+key = "daily"
+type = "int"
+default = 8
+min = 1
+max = 100
+label = { zh = "每个账号每天至多发几个检测请求", en = "Most check requests per account per day" }
+
+[[table]]
+columns = [
+    "account int", "channel int", "state text", "streak int", "unsure int", "checked_ms int", "next_ms int",
+    "quiet_ms int", "day int", "sent int", "signals text", "last text", "time_ms int",
+]
+key = ["account"]
+
+[[table]]
+name = "check"
+columns = [
+    "time_ms int", "channel int", "account int", "method text", "result text", "detail text", "top_p real",
+    "model_seen text",
+]
+key = ["time_ms", "account", "method"]
+keep_days = 365
+
+[[action]]
+id = "check"
+slot = "account"
+label = { zh = "检测降智", en = "Check for a downgrade" }
+confirm = { zh = "会用复检方法向这个账号发至多 2 个 gpt-6.3-astra 请求并计费，输出一般很短。", en = "Sends at most 2 billed gpt-6.3-astra requests to this account. The output is usually short." }
+
+[[action]]
+id = "release"
+slot = "account"
+label = { zh = "放回", en = "Put back" }
+
+[[action]]
+id = "list"
+label = { zh = "全部账号的状态", en = "Status of all accounts" }
+
+[[view]]
+slot = "account"
+label = { zh = "防降智", en = "Downgrade guard" }
+sql = "SELECT state, nullif(checked_ms, 0) AS checked, nullif(next_ms, 0) AS next, sent, signals FROM ft_codex_guard WHERE account = ?1"
+columns = [
+    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "没有检测过", en = "Not checked" }, clear = { zh = "未见降智", en = "No sign of a downgrade" }, suspect = { zh = "可疑，等复测", en = "Suspect, waiting for a check" }, degraded = { zh = "有降智特征，已避开", en = "Shows downgrade signs, avoided" } } },
+    { key = "checked", kind = "time", label = { zh = "上次检测", en = "Last check" }, empty = { zh = "没有", en = "None" } },
+    { key = "next", kind = "time", label = { zh = "下次检测", en = "Next check" }, empty = { zh = "没有安排", en = "Not scheduled" } },
+    { key = "sent", kind = "number", label = { zh = "最近一天发的检测请求", en = "Check requests on the last day" } },
+    { key = "signals", kind = "text", label = { zh = "被动信号", en = "Passive signals" } },
+]
+
+[[view]]
+slot = "account"
+label = { zh = "检测记录（经验规则，不能单独证明降智）", en = "Checks (rules of thumb, not proof on their own)" }
+sql = "SELECT time_ms AS time, method, result, detail, top_p, model_seen FROM ft_codex_guard_check WHERE account = ?1 ORDER BY time_ms DESC LIMIT 20"
+columns = [
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "method", kind = "text", label = { zh = "方法", en = "Method" } },
+    { key = "result", kind = "tag", label = { zh = "结果", en = "Result" }, values = { rejected = { zh = "拒收音频（中转丢音频也会这样）", en = "Audio refused (a relay dropping audio looks the same)" }, absent = { zh = "说没有音频（中转丢音频也会这样）", en = "Says there is no audio (a relay dropping audio looks the same)" }, accepted = { zh = "收到了音频", en = "Audio received" }, low = { zh = "采样值是 0.98，社区认为是降智特征", en = "top_p is 0.98, which the community reads as a downgrade sign" }, normal = { zh = "采样值正常", en = "top_p is normal" }, unclear = { zh = "说不准", en = "Inconclusive" }, failed = { zh = "请求失败", en = "Request failed" } } },
+    { key = "detail", kind = "text", label = { zh = "说明", en = "Detail" }, empty = { zh = "", en = "" } },
+    { key = "top_p", kind = "number", label = { zh = "采样值 top_p", en = "Reported top_p" }, empty = { zh = "没有", en = "None" } },
+    { key = "model_seen", kind = "text", label = { zh = "上游回报的模型", en = "Model the upstream reported" }, empty = { zh = "没有", en = "None" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "各账号的状态", en = "Status by account" }
+sql = "SELECT (SELECT name FROM label WHERE kind = 1 AND label.id = account) AS name, state, nullif(checked_ms, 0) AS checked, nullif(next_ms, 0) AS next, sent, signals FROM ft_codex_guard ORDER BY state = 'degraded' DESC, time_ms DESC LIMIT 200"
+columns = [
+    { key = "name", kind = "text", label = { zh = "账号", en = "Account" } },
+    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "没有检测过", en = "Not checked" }, clear = { zh = "未见降智", en = "No sign of a downgrade" }, suspect = { zh = "可疑，等复测", en = "Suspect, waiting for a check" }, degraded = { zh = "有降智特征，已避开", en = "Shows downgrade signs, avoided" } } },
+    { key = "checked", kind = "time", label = { zh = "上次检测", en = "Last check" }, empty = { zh = "没有", en = "None" } },
+    { key = "next", kind = "time", label = { zh = "下次检测", en = "Next check" }, empty = { zh = "没有安排", en = "Not scheduled" } },
+    { key = "sent", kind = "number", label = { zh = "最近一天发的检测请求", en = "Check requests on the last day" } },
+    { key = "signals", kind = "text", label = { zh = "被动信号", en = "Passive signals" } },
+]

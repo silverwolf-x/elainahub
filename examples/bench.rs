@@ -721,7 +721,7 @@ fn cycles_per_us() -> f64 {
 }
 
 /// 前三个一按按钮就花钱，sample 是写插件的例子，都不开。
-const LEFT_OUT: [&str; 4] = ["ft-anchor", "probe", "replay", "sample"];
+const LEFT_OUT: [&str; 4] = ["ft-anchor", "codex-guard", "replay", "sample"];
 /// 架构第 22 节：全开比全关，每个直通请求多花的 CPU 不合格线。
 const CPU_LIMIT_US: f64 = 100.0;
 const PAIRS: usize = 8;
