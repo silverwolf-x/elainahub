@@ -78,13 +78,12 @@ impl Pool {
         let now_ms = now_ms();
         for HealthRow { scope, key, until_ms, disabled, rule } in saved {
             if scope == STOPPED {
-                let found =
-                    serde_json::from_str::<(u32, u64, Cause, i64, String)>(&key).ok().and_then(
-                        |(id, mark, cause, at_ms, why)| {
-                            let a = self.get(id).filter(|a| self.0.refresh_mark(a) == mark)?;
-                            Some((a, cause, at_ms, why))
-                        },
-                    );
+                let found = serde_json::from_str::<(u32, u64, Cause, i64, String)>(&key).ok().and_then(
+                    |(id, mark, cause, at_ms, why)| {
+                        let a = self.get(id).filter(|a| self.0.refresh_mark(a) == mark)?;
+                        Some((a, cause, at_ms, why))
+                    },
+                );
                 match found {
                     Some((a, cause, at_ms, why)) => {
                         let why = match cause {

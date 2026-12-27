@@ -514,7 +514,9 @@ impl Account {
         let status = match trouble {
             _ if !config.enabled => AccountStatus::Disabled,
             Some(AuthError::Restricted(reason)) => AccountStatus::Restricted { reason, stop },
-            Some(AuthError::NeedsLogin(reason) | AuthError::Failed(reason)) => AccountStatus::NeedsLogin { reason, stop },
+            Some(AuthError::NeedsLogin(reason) | AuthError::Failed(reason)) => {
+                AccountStatus::NeedsLogin { reason, stop }
+            }
             Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.to_string(), stop: None },
             None if s.token.busy => AccountStatus::Refreshing,
             None => match whole {
@@ -889,7 +891,7 @@ impl Pool {
         drop(s);
         if stop {
             let why = format!("连续 {MAX_REFUSED} 次被上游拒绝（401），已停用");
-            a.stop(AuthError::NeedsLogin(why), Cause::Refused, now_ms());
+            a.stop(AuthError::NeedsLogin(why), Cause::Refused, now_ms);
             self.0.save_stopped(a);
         }
         let (cooling, key, owner) = match d.scope {
