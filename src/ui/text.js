@@ -486,6 +486,7 @@ const EN = {
   '加密的推理内容被拒，去掉后重试': 'Encrypted reasoning refused; retried without it',
   '请求本身有误': 'The request itself is invalid',
   '地址不存在（404），请检查渠道地址': 'Address not found (404); check the channel address',
+  '上游要求跳转，请检查渠道地址': 'The upstream redirects; check the channel address',
   '上游过载': 'Upstream overloaded',
   '上游内部错误': 'Upstream internal error',
   '上游回了成功，但正文读不懂': 'Upstream said success, but the reply is unreadable',
