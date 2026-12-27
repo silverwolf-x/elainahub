@@ -7,6 +7,7 @@ use hyper::HeaderMap;
 use serde_json::Value;
 
 use crate::config::FeatureConfig;
+use crate::mask;
 use crate::secrets::Secrets;
 
 const MAX_VALUE: usize = 256;
@@ -201,7 +202,7 @@ impl<'a> Known<'a> {
     }
 
     fn found_in(&self, text: &str) -> bool {
-        self.given.iter().any(|value| text.contains(value)) || self.secrets.found_in(text)
+        mask::appears(text, self.given.iter().map(String::as_str)) || self.secrets.found_in(text)
     }
 
     fn header(&self, name: &str, raw: &[u8], side: Side) -> String {

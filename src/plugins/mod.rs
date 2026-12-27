@@ -219,7 +219,9 @@ impl Core {
             })
         });
         // 名字和别名是用户写的，里面可能有密钥。
-        Ok(app.secrets.mask(all.collect::<Value>().to_string()))
+        let mut all: Value = all.collect();
+        app.secrets.mask_json(&mut all);
+        Ok(all.to_string())
     }
 
     fn stop(&self, plugin: &str, reason: &str) {

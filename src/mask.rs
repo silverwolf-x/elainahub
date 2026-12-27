@@ -1,0 +1,221 @@
+//! 在文字里找出密钥并遮住，转义过的写法也算。
+//!
+//! 上游回显密钥时常按 JSON 或网址的规矩转义：`+` 写成 `\u002b`，`/` 写成 `\/` 或 `%2F`。
+//! 做法是把文字解开，记住每个字节来自原文哪里，在解开的文字里找，再换掉原文的那一段。
+//! 解法有七种：JSON 一层或两层，网址一层，以及谁套着谁。更深的嵌套和 base64 认不出。
+use std::ops::Range;
+
+use memchr::{memchr, memchr2, memmem};
+
+/// 短于它的密钥（本机服务常用 `none`、`ollama`）只在单独出现时才遮，否则普通的词会被挖空。
+const SHORT: usize = 8;
+
+/// 解开的文字。`at[i]` 是第 i 个字节在原文的起点，末尾多一项，是原文的长度。
+struct View {
+    text: Vec<u8>,
+    at: Vec<usize>,
+}
+
+impl View {
+    /// 解开一层。`step` 看着从 `mark` 开始的文字，把它代表的字节放进去，返回占了多少；0 表示不是转义，原样留下。
+    /// 一处都没解开就返回 `None`。时间 O(文字长)。
+    fn decode(&self, mark: u8, step: impl Fn(&[u8], &mut Vec<u8>) -> usize) -> Option<View> {
+        let (text, end) = (&self.text, self.text.len());
+        let mut next = memchr(mark, text)?;
+        let mut out = View { text: Vec::with_capacity(end), at: Vec::with_capacity(end + 1) };
+        let (mut done, mut changed) = (0, false);
+        while next < end {
+            out.text.extend_from_slice(&text[done..next]);
+            out.at.extend_from_slice(&self.at[done..next]);
+            let used = step(&text[next..], &mut out.text);
+            if used == 0 {
+                out.text.push(mark);
+            }
+            out.at.resize(out.text.len(), self.at[next]);
+            changed |= used > 0;
+            done = next + used.max(1);
+            next = memchr(mark, &text[done..]).map_or(end, |n| done + n);
+        }
+        out.text.extend_from_slice(&text[done..]);
+        out.at.extend_from_slice(&self.at[done..]);
+        changed.then_some(out)
+    }
+
+    fn json(&self) -> Option<View> {
+        self.decode(b'\\', |s, out| {
+            let plain = match s.get(1).copied() {
+                Some(b @ (b'"' | b'\\' | b'/')) => b,
+                Some(b'b') => 8,
+                Some(b'f') => 12,
+                Some(b'n') => b'\n',
+                Some(b'r') => b'\r',
+                Some(b't') => b'\t',
+                Some(b'u') => return unicode(s, out),
+                _ => return 0,
+            };
+            out.push(plain);
+            2
+        })
+    }
+
+    fn percent(&self) -> Option<View> {
+        self.decode(b'%', |s, out| match s.get(1..3).and_then(hex) {
+            Some(byte) => {
+                out.push(byte as u8);
+                3
+            }
+            None => 0,
+        })
+    }
+}
+
+fn hex(digits: &[u8]) -> Option<u32> {
+    digits.iter().try_fold(0, |n, d| Some(n << 4 | char::from(*d).to_digit(16)?))
+}
+
+/// `\u` 加四位十六进制，或者两个拼成的一个字。
+fn unicode(s: &[u8], out: &mut Vec<u8>) -> usize {
+    let unit = |at: usize| hex(s.get(at + 2..at + 6)?).filter(|_| s[at..].starts_with(b"\\u"));
+    let Some(first) = unit(0) else { return 0 };
+    let (code, used) = match unit(6) {
+        Some(low @ 0xDC00..0xE000) if (0xD800..0xDC00).contains(&first) => {
+            (0x10000 + ((first - 0xD800) << 10) + (low - 0xDC00), 12)
+        }
+        _ => (first, 6),
+    };
+    let Some(c) = char::from_u32(code) else { return 0 };
+    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    used
+}
+
+/// 逐个给出解开的样子，看完就扔。没有转义的文字一个都没有。
+fn each_view(text: &str, mut look: impl FnMut(&View)) {
+    if memchr2(b'\\', b'%', text.as_bytes()).is_none() {
+        return;
+    }
+    let raw = View { text: text.into(), at: (0..=text.len()).collect() };
+    let mut json = raw.json();
+    for _ in 0..2 {
+        let Some(view) = json else { break };
+        look(&view);
+        if let Some(inner) = view.percent() {
+            look(&inner);
+        }
+        json = view.json();
+    }
+    let mut percent = raw.percent();
+    for _ in 0..3 {
+        let Some(view) = percent else { break };
+        look(&view);
+        percent = view.json();
+    }
+}
+
+fn is_short(known: &str) -> bool {
+    known.chars().count() < SHORT
+}
+
+/// 前后都不是字母和数字。中文算分隔，它常常紧挨着密钥。
+fn is_alone(text: &[u8], at: &Range<usize>) -> bool {
+    let part = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+    !part(at.start.checked_sub(1).and_then(|before| text.get(before))) && !part(text.get(at.end))
+}
+
+fn search(text: &[u8], known: &str, mut hit: impl FnMut(Range<usize>)) {
+    if memmem::find(text, known.as_bytes()).is_none() {
+        return;
+    }
+    let short = is_short(known);
+    each_match(text, known.as_bytes(), |at| {
+        if !short || is_alone(text, &at) {
+            hit(at);
+        }
+    });
+}
+
+/// KMP：找出全部命中，包括自己和自己重叠的。
+fn each_match(text: &[u8], word: &[u8], mut hit: impl FnMut(Range<usize>)) {
+    if word.is_empty() || word.len() > text.len() {
+        return;
+    }
+    // `back[i]`：word 的前 i + 1 个字节里，最长的既是前缀又是后缀的长度。
+    let mut back = vec![0; word.len()];
+    let mut len = 0;
+    for i in 1..word.len() {
+        while len > 0 && word[i] != word[len] {
+            len = back[len - 1];
+        }
+        len += usize::from(word[i] == word[len]);
+        back[i] = len;
+    }
+    let mut len = 0;
+    for (at, byte) in text.iter().enumerate() {
+        while len > 0 && *byte != word[len] {
+            len = back[len - 1];
+        }
+        len += usize::from(*byte == word[len]);
+        if len == word.len() {
+            hit(at + 1 - len..at + 1);
+            len = back[len - 1];
+        }
+    }
+}
+
+/// 每一处命中在原文里的位置，没有排序，可能重叠。
+/// 时间 O(密钥数 × 文字长)，内容再重复也一样。没有转义的文字只看一遍，有转义的至多看八遍。
+fn find<'a>(text: &str, known: impl Iterator<Item = &'a str> + Clone) -> Vec<Range<usize>> {
+    let mut hits: Vec<Range<usize>> = Vec::new();
+    let mut add = |hit: Range<usize>| match hits.last_mut() {
+        Some(last) if last.end >= hit.start && last.start <= hit.start => last.end = last.end.max(hit.end),
+        _ => hits.push(hit),
+    };
+    known.clone().for_each(|known| search(text.as_bytes(), known, &mut add));
+    each_view(text, |view| {
+        known.clone().for_each(|known| search(&view.text, known, |hit| add(view.at[hit.start]..view.at[hit.end])));
+    });
+    hits
+}
+
+pub(crate) fn appears<'a>(text: &str, known: impl Iterator<Item = &'a str> + Clone) -> bool {
+    !find(text, known).is_empty()
+}
+
+/// 先找出全部命中，合并重叠的，再一次换成 `[redacted]`。逐个替换会漏：短的先换掉，长的就只剩半截认不出来。
+pub(crate) fn mask<'a>(text: String, known: impl Iterator<Item = &'a str> + Clone) -> String {
+    let mut hits = find(&text, known);
+    if hits.is_empty() {
+        return text;
+    }
+    hits.sort_by_key(|hit| hit.start);
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for hit in hits {
+        if hit.start >= done {
+            out.push_str(&text[done..hit.start]);
+            if hit.start > done || done == 0 {
+                out.push_str("[redacted]");
+            }
+        }
+        done = done.max(hit.end);
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+/// 管理接口里会转述外面文字的字段。短密钥只在这些里面遮，别的字段是名字、编号和固定的说法。
+const PROSE: [&str; 11] = [
+    "error", "last_error", "message", "message_zh", "message_en", "reason", "why", "text", "notice", "notes", "body",
+];
+
+/// 程序自己的固定说法，比如 `ready`，只有小写字母和下划线。界面要认它们，不能遮。
+fn is_code(text: &str) -> bool {
+    text.len() <= 24 && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// 遮住管理接口的一个字段。
+pub(crate) fn mask_field<'a>(field: &str, text: &mut String, known: impl Iterator<Item = &'a str> + Clone) {
+    if !is_code(text) {
+        let prose = PROSE.contains(&field);
+        *text = mask(std::mem::take(text), known.filter(|known| prose || !is_short(known)));
+    }
+}

@@ -3,7 +3,6 @@
 //! 文件是 `{名字: Secret}` 的 JSON，整体用 DPAPI 加密，换电脑或 Windows 账户就解不开。
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
@@ -17,8 +16,8 @@ use windows::core::PCWSTR;
 
 use crate::config::{disk, random_hex};
 use crate::notice::Notices;
-use crate::now_ms;
 use crate::types::Secret;
+use crate::{mask, now_ms};
 
 /// 程序自己用的，不属于任何账号或客户端。
 const INTERNAL: &str = "internal.";
@@ -267,7 +266,7 @@ impl Secrets {
     }
 
     pub fn found_in(&self, text: &str) -> bool {
-        read(&self.seen).iter().any(|known| text.contains(known.as_str()))
+        mask::appears(text, read(&self.seen).iter().map(String::as_str))
     }
 
     /// 把见过的每个密钥换成 `[redacted]`。
@@ -277,15 +276,19 @@ impl Secrets {
 
     /// 同上，另外再遮住 `more` 里的值。
     pub fn mask_with(&self, text: String, more: &[String]) -> String {
-        mask(text, read(&self.seen).iter().chain(more))
+        mask::mask(text, read(&self.seen).iter().chain(more).map(String::as_str))
     }
 
-    /// 只遮 JSON 里的文字值，不会弄坏结构。
+    /// 遮住管理接口的回答。只动文字值，不动字段名和 `ready` 这类固定的说法，界面还要认它们。
     pub(crate) fn mask_json(&self, value: &mut Value) {
+        self.mask_field("", value);
+    }
+
+    fn mask_field(&self, field: &str, value: &mut Value) {
         match value {
-            Value::String(text) if self.found_in(text) => *text = self.mask(std::mem::take(text)),
-            Value::Array(all) => all.iter_mut().for_each(|v| self.mask_json(v)),
-            Value::Object(all) => all.values_mut().for_each(|v| self.mask_json(v)),
+            Value::String(text) => mask::mask_field(field, text, read(&self.seen).iter().map(String::as_str)),
+            Value::Array(all) => all.iter_mut().for_each(|v| self.mask_field(field, v)),
+            Value::Object(all) => all.iter_mut().for_each(|(name, v)| self.mask_field(name, v)),
             _ => {}
         }
     }
@@ -304,63 +307,6 @@ fn apply(slots: &mut Slots, changes: Vec<(String, Option<Secret>)>) {
             None => slots.remove(&name),
         };
     }
-}
-
-/// KMP：找出全部命中，包括自己和自己重叠的。
-fn each_match(text: &[u8], word: &[u8], mut hit: impl FnMut(Range<usize>)) {
-    if word.is_empty() || word.len() > text.len() {
-        return;
-    }
-    // `back[i]`：word 的前 i + 1 个字节里，最长的既是前缀又是后缀的长度。
-    let mut back = vec![0; word.len()];
-    let mut len = 0;
-    for i in 1..word.len() {
-        while len > 0 && word[i] != word[len] {
-            len = back[len - 1];
-        }
-        len += usize::from(word[i] == word[len]);
-        back[i] = len;
-    }
-    let mut len = 0;
-    for (at, byte) in text.iter().enumerate() {
-        while len > 0 && *byte != word[len] {
-            len = back[len - 1];
-        }
-        len += usize::from(*byte == word[len]);
-        if len == word.len() {
-            hit(at + 1 - len..at + 1);
-            len = back[len - 1];
-        }
-    }
-}
-
-/// 先在原文上找出全部命中，合并重叠的，再一次换掉。逐个替换会漏：短的先换掉，长的就只剩半截认不出来。
-/// 时间 O(密钥数 × 文字长 + 命中数 log 命中数)，内容再重复也一样。
-fn mask<'a>(text: String, known: impl Iterator<Item = &'a String>) -> String {
-    let mut hits: Vec<Range<usize>> = Vec::new();
-    for value in known {
-        each_match(text.as_bytes(), value.as_bytes(), |hit| match hits.last_mut() {
-            Some(last) if last.end >= hit.start && last.start <= hit.start => last.end = last.end.max(hit.end),
-            _ => hits.push(hit),
-        });
-    }
-    if hits.is_empty() {
-        return text;
-    }
-    hits.sort_by_key(|hit| hit.start);
-    let mut out = String::with_capacity(text.len());
-    let mut done = 0;
-    for hit in hits {
-        if hit.start >= done {
-            out.push_str(&text[done..hit.start]);
-            if hit.start > done || done == 0 {
-                out.push_str("[redacted]");
-            }
-        }
-        done = done.max(hit.end);
-    }
-    out.push_str(&text[done..]);
-    out
 }
 
 fn values(secret: &Secret) -> impl Iterator<Item = &str> {

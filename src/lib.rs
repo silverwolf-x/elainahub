@@ -4,6 +4,7 @@ mod client_login;
 pub mod config;
 pub mod discover;
 pub mod import;
+mod mask;
 pub mod notice;
 pub mod oauth;
 mod outgoing;

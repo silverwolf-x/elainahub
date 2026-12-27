@@ -9,7 +9,7 @@ use super::{Failure, Outcome, accounts, hidden, state};
 use crate::config::{Channel, Config, EditError, Found, private_url};
 use crate::discover::discover;
 use crate::types::{Discovery, ImportReport, Secret};
-use crate::{App, proxy_for};
+use crate::{App, mask, proxy_for};
 
 /// 探测用哪个账号的密钥：指定的，否则第一个启用的 API 密钥账号。
 pub(crate) fn usable_key(app: &App, channel: &Channel, account: Option<u32>) -> Option<(u32, String)> {
@@ -24,7 +24,7 @@ pub(crate) fn usable_key(app: &App, channel: &Channel, account: Option<u32>) -> 
 async fn probe(app: &App, proxy: &str, private: bool, base_url: &str, key: &str) -> Result<Discovery, String> {
     let client = app.upstreams.client(proxy, private)?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
-    let hide = |text: String| if key.is_empty() { text } else { text.replace(key, "[redacted]") };
+    let hide = |text: String| mask::mask(text, std::iter::once(key));
     discover(&client, base_url, key).await.map_err(hide)
 }
 
