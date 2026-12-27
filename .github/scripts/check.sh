@@ -62,9 +62,9 @@ packages() {
 }
 
 # 依赖已经编译好，cargo 以后只读它们的 Cargo.toml，并看每个目标的入口文件在不在。其余源码不进缓存，要重编时从 registry/cache 解开。
-# 入口文件照 cargo 自己列的留，删完再读一遍，和删之前不一样就失败，不存坏的缓存。
+# 入口文件照 cargo 自己列的留，删完再读一遍，构建要用的部分和删之前不一样就失败，不存坏的缓存。
 trim_sources() {
-  local tmp
+  local tmp used='.packages[] | {id, manifest_path, targets, features, dependencies}'
   tmp=$(mktemp -d)
   packages > "$tmp/before.json"
   jq -r '.packages[] | select(.source) | (.manifest_path | ., sub("Cargo\\.toml$"; ".cargo-ok")), .targets[].src_path
@@ -76,7 +76,14 @@ trim_sources() {
     find . -mindepth 1 -type d -empty -delete
   )
   packages --offline > "$tmp/after.json"
-  cmp "$tmp/before.json" "$tmp/after.json" || { echo "::error::删掉依赖的源码后，cargo 读到的和之前不一样，不存这份缓存"; return 1; }
+  # readme 这类字段是 cargo 看文件在不在填的，删了自然会变，不比。
+  jq -S "$used" "$tmp/before.json" > "$tmp/before"
+  jq -S "$used" "$tmp/after.json" > "$tmp/after"
+  if ! diff "$tmp/before" "$tmp/after" > "$tmp/diff"; then
+    head -n 20 "$tmp/diff"
+    echo "::error::删掉依赖的源码后，cargo 读到的和之前不一样，不存这份缓存"
+    return 1
+  fi
 }
 
 save() {
