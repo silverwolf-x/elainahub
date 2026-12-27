@@ -725,8 +725,8 @@ impl Routes {
                 }
             }
             patterns.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
-            let rest = Draft::new(pool, from, false)
-                .by_priority(&sources, "", |s| s.models.is_empty().then_some(("", false)));
+            let rest =
+                Draft::new(pool, from, false).by_priority(&sources, "", |s| s.models.is_empty().then_some(("", false)));
             let mixed = models.values().chain(patterns.iter().map(|(_, route)| route)).chain([&rest]).any(Route::mixed);
             Table {
                 models,
