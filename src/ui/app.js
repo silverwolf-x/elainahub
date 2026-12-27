@@ -81,6 +81,11 @@ function paint() {
       : ops.get('state')?.error ? h('div', h('button', { onclick: refresh }, t('重试')))
         : h('p.dim', { role: 'status' }, t('正在读取…'));
   const inside = dialogs.map(dialog => [dialog, guarded('dialog', dialog.body)]);
+  for (const [key, op] of ops) {
+    if (!op.error) continue;
+    if (seen.has(key)) op.shown = true;
+    else if (op.shown) ops.delete(key);
+  }
   leftovers = [...ops.entries()].filter(([key, op]) => op.error && !seen.has(key)).map(([key]) => trouble(key));
   morph(document.getElementById('nav'), [h('b', 'elainahub'), ...Object.entries(PAGES).map(([name, [label]]) => h('a', { href: to(name), 'aria-current': name === route.page && 'page' }, label())),
     h('div.foot', h('span', state ? 'v' + state.version : ''))]);

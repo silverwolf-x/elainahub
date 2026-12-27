@@ -1,4 +1,4 @@
-const log = { items: [], filter: {}, turn: 0, busy: false, done: false, error: '', fresh: 0, latest: 0, scroll: 0, box: null };
+const log = { items: [], filter: {}, turn: 0, busy: false, done: false, error: '', fresh: 0, latest: 0, scroll: 0, shown: 0, box: null };
 const PAGE = 100, KEEP = 5000;
 const filtered = () => Object.values(log.filter).some(Boolean);
 const rowHeight = () => matchMedia('(max-width:640px)').matches ? 58 : 38;
@@ -81,8 +81,10 @@ function requestsPage() {
     log.fresh > 0 && h('div', { key: 'fresh' }, h('button', { onclick: () => restart() }, t('有新的请求，点这里看'))),
     log.error && h('div.note.error', { key: 'error', role: 'alert' }, h('div', t('读取失败：{0}', log.error)), h('button', { onclick: older }, t('重试'))),
     log.items.length || log.busy || log.error ? h('div.box.vlist', { key: 'list', id: 'log', role: 'list', 'aria-label': t('请求'), onscroll: event => {
-      if (log.scroll === event.target.scrollTop) return;
-      log.scroll = event.target.scrollTop;
+      const moved = event.target.scrollTop - log.shown;
+      if (!moved) return;
+      log.shown += moved;
+      log.scroll += moved;
       draw();
     } },
     h('div.vhead', { key: 'head', 'aria-hidden': 'true' }, [t('时间'), t('渠道'), t('结果'), t('模型')].map(label => h('span', label)), [t('首字'), t('次数'), t('输入'), t('缓存'), t('输出'), t('总时长'), t('网关'), t('接口')].map(label => h('span.r', label))),
@@ -93,9 +95,12 @@ function requestsPage() {
       : h('div', { key: 'none' }, filtered() ? nothing(t('没有符合的请求'), t('换个条件试试。')) : nothing(t('还没有请求'), t('把客户端接到网关，发一句话，这里就会出现。'), h('a.button', { href: to('connect') }, t('看怎么接')))),
   ];
 }
+// 滚动事件晚到。新请求可能已经又挪了 log.scroll，所以事件里只加上和 log.shown 的差。
 function placeLog() {
   log.box = document.getElementById('log');
-  if (log.box && Math.abs(log.box.scrollTop - log.scroll) > 1) log.box.scrollTop = log.scroll;
+  if (!log.box) return;
+  if (Math.abs(log.box.scrollTop - log.scroll) > 1) log.box.scrollTop = log.scroll;
+  log.scroll = log.shown = log.box.scrollTop;
 }
 
 function requestRow(item) {
