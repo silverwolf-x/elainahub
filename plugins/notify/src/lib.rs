@@ -2,7 +2,9 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use elaina_plugin::{Host, Live, Out, Plugin, RecordView, TaskView, TryView, Value, hook, operation, outcome, plugin, task};
+use elaina_plugin::{
+    Host, Live, Out, Plugin, RecordView, TaskView, TryView, Value, hook, operation, outcome, plugin, task,
+};
 use serde_json::{Value as Json, json};
 
 const HOUR_MS: i64 = 3_600_000;
@@ -101,7 +103,8 @@ impl Notify {
 
     /// 读 ft-model-check 刚写下的结论。O(这个请求的结论数)，走索引。
     fn changed(&self, view: &RecordView<'_>, now: i64, out: &Out) -> Result<(), String> {
-        const SQL: &str = "SELECT channel_id, account_id, json_extract(detail, '$.sent'), json_extract(detail, '$.reported')
+        const SQL: &str =
+            "SELECT channel_id, account_id, json_extract(detail, '$.sent'), json_extract(detail, '$.reported')
             FROM ft_findings WHERE sample_request = ?1 AND detector = 'ft-model-check' AND verdict = 'mismatch'
             AND json_extract(detail, '$.field') LIKE 'model%'";
         let mut found = Vec::new();

@@ -4,7 +4,9 @@ mod codec;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use elaina_plugin::{Host, Live, Out, Plugin, RecordView, TaskView, Value, hook, operation, outcome, plugin, protocol, task};
+use elaina_plugin::{
+    Host, Live, Out, Plugin, RecordView, TaskView, Value, hook, operation, outcome, plugin, protocol, task,
+};
 use serde_json::value::RawValue;
 use serde_json::{Value as Json, json};
 
@@ -66,10 +68,10 @@ fn read_reply(body: &str) -> (Option<String>, bool) {
         return (model(&whole), wrong(&whole));
     }
     let mut events = body.lines().filter_map(|line| line.strip_prefix("data:"));
-    let first = events.clone().take(5).filter_map(|data| serde_json::from_str::<Json>(data).ok()).find_map(|e| model(&e));
-    let failed = events.any(|data| {
-        data.contains("\"error\"") && serde_json::from_str::<Json>(data).is_ok_and(|event| wrong(&event))
-    });
+    let first =
+        events.clone().take(5).filter_map(|data| serde_json::from_str::<Json>(data).ok()).find_map(|e| model(&e));
+    let failed = events
+        .any(|data| data.contains("\"error\"") && serde_json::from_str::<Json>(data).is_ok_and(|event| wrong(&event)));
     (first, failed)
 }
 
@@ -124,7 +126,8 @@ impl Replay {
         let mut row = None;
         let sql = "SELECT protocol, operation, model, body_bytes, outcome FROM request WHERE id = ?1";
         self.host.select(sql, &[request.into()], |r| {
-            if let [Value::Int(protocol), Value::Int(what), Value::Text(model), Value::Int(bytes), Value::Int(how)] = r {
+            if let [Value::Int(protocol), Value::Int(what), Value::Text(model), Value::Int(bytes), Value::Int(how)] = r
+            {
                 row = Some((*protocol, *what, model.text().unwrap_or_default().to_owned(), *bytes, *how));
             }
         })?;
@@ -237,7 +240,9 @@ impl Replay {
             "body": plan.body,
         });
         out.send(&now.to_string(), &errand.to_string());
-        Ok(json!({ "sent": true, "note": format!("已发给「{}」，结果出现在这个请求的「重放对比」里", plan.channel_name) }))
+        Ok(
+            json!({ "sent": true, "note": format!("已发给「{}」，结果出现在这个请求的「重放对比」里", plan.channel_name) }),
+        )
     }
 
     fn reply(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
@@ -296,12 +301,13 @@ impl Plugin for Replay {
         if view.outcome == outcome::OK || view.detail_lost > 0 || !wanted {
             return Ok(());
         }
-        let kept: serde_json::Map<String, Json> = HEADERS
-            .iter()
-            .filter_map(|name| Some(((*name).to_owned(), request.headers.find(name)?.into())))
-            .collect();
+        let kept: serde_json::Map<String, Json> =
+            HEADERS.iter().filter_map(|name| Some(((*name).to_owned(), request.headers.find(name)?.into()))).collect();
         let headers = Json::Object(kept).to_string();
-        out.row("origin", &[(request.id >> 10).into(), request.id.into(), request.path.into(), headers.as_str().into()]);
+        out.row(
+            "origin",
+            &[(request.id >> 10).into(), request.id.into(), request.path.into(), headers.as_str().into()],
+        );
         Ok(())
     }
 
@@ -312,8 +318,8 @@ impl Plugin for Replay {
         if view.kind != task::ACTION {
             return Ok(());
         }
-        let args: Json = serde_json::from_str(view.data.text().unwrap_or_default())
-            .map_err(|e| format!("参数读不懂：{e}"))?;
+        let args: Json =
+            serde_json::from_str(view.data.text().unwrap_or_default()).map_err(|e| format!("参数读不懂：{e}"))?;
         // 不能重放不算插件出错，原因直接告诉用户。
         let answer = match (view.name.text().unwrap_or_default(), args["request"].as_i64()) {
             (_, None) => Err("没有说是哪个请求".into()),

@@ -182,7 +182,8 @@ impl Bill {
     fn ask(reading: &Reading, out: &Out) {
         let path = PATHS[usize::from(reading.path == 1)];
         reading.save(out);
-        let request = json!({ "channel": reading.channel, "account": reading.account, "model": "", "path": path, "body": null });
+        let request =
+            json!({ "channel": reading.channel, "account": reading.account, "model": "", "path": path, "body": null });
         out.send(&reading.time.to_string(), &request.to_string());
     }
 
