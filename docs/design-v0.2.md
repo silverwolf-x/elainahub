@@ -66,7 +66,7 @@
 
 | 状态 | 模块 |
 |---|---|
-| 完全没有 | `agent-claude-code`、`agent-codex`、`cred-client-login`、`translate-respan`、`ft-signature`、`ft-reasoning-carry`、`ft-custom-tools`、`ft-cache-marks`、`ft-loss-report`、`ft-affinity`、`ft-scene`、`ft-empty-guard`、`ft-turnstate`、`ft-cost`、`ft-bodies`、`ft-limits`、`ft-key-budget`、`ft-lattice`、`ft-fingerprint`、`ft-anchor` |
+| 完全没有 | `agent-claude-code`、`agent-codex`、`cred-client-login`、`translate-respan`、`ft-signature`、`ft-reasoning-carry`、`ft-custom-tools`、`ft-cache-marks`、`ft-loss-report`、`ft-affinity`、`ft-scene`、`ft-empty-guard`、`ft-turnstate`、`ft-cost`、`ft-bodies`、`ft-limits`、`ft-key-budget`、`ft-fingerprint`、`ft-anchor` |
 | 只有一角 | `ft-quota-window`（百分比，无重置时间，不参与选路）、`ft-facts`（正文首个模型和用量）、`ft-headers`（两个方向，脱敏不全）、`ft-model-check`（只比首个名字） |
 
 24 个都有去处，没有放弃的。第二版的五个里，`ft-limits` 和 `ft-key-budget` 提前，其余三个作为外部插件起步。
@@ -224,7 +224,7 @@ impl Secrets { pub fn get(&self, name: &str) -> Option<Secret>; pub fn put(&self
 v0.1 的旧接口在 S2 换完界面后已删除。
 计划的 19 个第一版模块到 S2 结束全部就位。
 
-**S3 外部插件（2 到 3 个并行）。** `ft-lattice`、`ft-fingerprint`、`ft-anchor`、`probe`（60 到 62、66）；待批的 `bill-check`、`quota-forecast`、`notify`、`replay`（71 到 74）。安装包和便携包带上 `plugins/*.dll`，默认不启用。
+**S3 外部插件（2 到 3 个并行）。** `ft-fingerprint`、`ft-anchor`、`probe`（60 到 62、66）；待批的 `bill-check`、`quota-forecast`、`notify`、`replay`（71 到 74）。安装包和便携包带上 `plugins/*.dll`，默认不启用。
 **S4 加固（计划 PR 18）。** 全部功能打开重跑性能指标；架构 20 节逐条攻击；5 小时压测；全仓库审查。然后等用户下令发布。
 
 ### 常驻测试（共 7 个，上限 10）

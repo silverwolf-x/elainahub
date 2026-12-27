@@ -1,7 +1,7 @@
 //! `GET /api/state`：界面一次拿全的数据。里面没有任何密钥。
 use serde_json::{Value, json};
 
-use super::hidden;
+use super::{hidden, upstreams};
 use crate::accounts::key_tail;
 use crate::config::{Channel, Role};
 use crate::discover;
@@ -82,6 +82,7 @@ pub(super) fn state(app: &App) -> Value {
             "name": p.name,
             "base_url": p.base_url,
             "allow_private": p.allow_private,
+            "logins": upstreams::logins(&p.id),
         })
     };
     let channels: Vec<ChannelView> = config.channels.iter().map(|c| channel(app, c)).collect();

@@ -8,6 +8,15 @@
 
 导入时显示：「刷新令牌只能用一次。导入后由网关负责刷新，原来的 Codex 或 Claude Code 可能要重新登录。想两边都用，请选浏览器登录。」
 
+## 官方渠道的两种登录
+账号登录（OAuth）和官方 API key 并排，不分主次。`/api/state` 的每个预设带 `logins`，`POST /api/upstreams` 收 `{preset, login}` 一次建好渠道和账号；`api_key` 和 `setup_token` 另带 `keys`，一个账号也没建成就不留渠道。`oauth` 的回答多一个 `login`（含 `ticket`），账号在网页登录完才出现，中途放弃会留下空渠道。
+
+同一个官方渠道里两类账号可以混用，按账号优先级接力。订阅账号仍然只给对应的官方客户端用。
+
+`claude setup-token` 的长期令牌按 OAuth 令牌发送（`Authorization: Bearer` 加 `anthropic-beta: oauth-2025-04-20`），不刷新、不查用量；上游回 401 时账号停下，提示重新生成。官方文档见 <https://code.claude.com/docs/en/authentication>（本机打不开该域名，发送方式按现有 OAuth 账号的做法，未对官方实测）。
+
+粘贴密钥时按前缀认（只对官方渠道）：`sk-ant-oat` 是长期令牌，`sk-ant-ort` 是刷新令牌（拒收），`sk-proj-`、`sk-svcacct-` 是 OpenAI；`sk-ant-` 开头但不足 80 个字符当作少粘了一截。前缀和长度没有官方文档。
+
 ## 别人怎么做，弱在哪
 - CLIProxyAPI `internal/auth/codex/openai_auth.go`、`internal/auth/claude/anthropic_auth.go`（MIT）：流程完整；请求伪装成官方客户端标识，我们不照做。
 - pansy `crates/pansy-core/src/subscription/flow.rs`（MIT）：本机回调、校验 state、15 分钟超时、可取消。照它的结构写。

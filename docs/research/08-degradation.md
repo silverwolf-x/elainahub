@@ -203,7 +203,6 @@ pub trait Detector: Send {               // 每个检测 crate 实现一个。�
 | 排除后台任务 | 标题等专用任务本来就用小模型，不拿来判降级 | `chatgpt-route-inspector@e674207 src/core/assessment.ts:24-28` | 无许可证，只按行为重写 | 并入 `ft-model-check` | 完成后 | 0 | 同上 |
 | turn-state 隔离 | 该值属于签发它的账号和轮次。换账号就清空，避免串号 | `codex@0b24cbb core/src/client.rs:414-425` | Apache-2.0，可移植 | `ft-turnstate` | 响应头记签发者，出站请求比对 | 一次 HMAC 加一次查表，O(1) | 路由选择。关掉后原样转发，会违反官方约定，所以默认开 |
 | 复用 WS 时清掉旧响应头 | 头归响应，不归连接。否则上一轮的模型会算到下一轮 | `codex-proxy-rs@f292d40 …/websocket/exchange/mod.rs:68-85` | Apache-2.0，可移植 | 并入 WS 传输模块，不单独开关 | 响应头 | 每轮 O(头数) | HTTP 路径 |
-| `518n-2` 占比 | 一个整数取模就能统计，不看正文 | `codexcomp@9287224 codexcomp/fold.py:24, 56-65` | MIT，可移植 | `ft-lattice` | 完成后 | 0 | 全部。不续写，不重试 |
 | 指纹报告导入 | 模型“随机”选数时有稳定偏好，靠分布认模型，不信自报名字 | `lm-detector@8256f19 sdk/rust/src/lib.rs:237, 268`、`sample.rs:545` | MIT，可移植。首版只读它的 JSON | `ft-fingerprint` | 无 | 0 | 网关全部。探测由外部 `fpd` 当普通客户端发起 |
 | 自有基线长期对比 | 先钉住自己的正常表现，再少量复查。不依赖别人的榜单，还能算出最小可检出降幅 | `ccfingerprint@12c8a64 src/baseline.js:113, 120, 150, 204` | MIT，可移植 | `ft-anchor`，以后做 | 无 | 0 | 同上 |
 
@@ -229,7 +228,6 @@ pub trait Detector: Send {               // 每个检测 crate 实现一个。�
 
 **第二：** `ft-headers` 和 `ft-turnstate`。后者要在多账号切换上线之前完成。
 **第三：** `ft-fingerprint`，和被动结果并排显示。
-**第四：** `ft-lattice`，只对 gpt-5.5。
 **暂缓：** `top_p`、安全缓冲、推理量漂移。先积累事实，有标注样本再决定。
 
 ## 11. 没能证明的

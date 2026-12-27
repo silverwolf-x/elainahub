@@ -292,7 +292,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
 
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
-        ("POST", ["upstreams"]) => upstreams::add(app, parse(body)?),
+        ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
         ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?, parse(body)?).await,
         ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),
@@ -335,6 +335,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
 
         ("GET", ["requests"]) => query::requests(app, query),
         ("GET", ["requests", id]) => query::request(app, id),
+        ("GET", ["requests", id, "headers"]) => query::headers(app, id),
         ("GET", ["usage"]) => query::usage(app, query),
         ("GET", ["compare"]) => query::compare(app, query),
         ("GET", ["facts"]) => query::facts(app, query),
@@ -344,6 +345,10 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
 
         ("GET", ["prices"]) => plugins::prices(app, false).await,
         ("POST", ["prices", "refresh"]) => plugins::prices(app, true).await,
+        ("GET", ["guard"]) => plugins::guard(app, "list", 0, json!({})).await,
+        ("POST", ["guard", n, action @ ("check" | "release")]) => {
+            plugins::guard(app, action, id(n)?, parse(body)?).await
+        }
 
         ("GET", ["plugins"]) => Ok(plugins::list(app)),
         ("POST", ["plugins", "resume"]) => plugins::resume(app),

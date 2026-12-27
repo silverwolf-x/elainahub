@@ -60,7 +60,7 @@
 
 ### E 压测和清理
 
-- `bench` 不再链接网关，改为启动编译好的 `elainahub.exe --headless` 来测。现在是 269 秒，其中 238 秒在编译，要降到 27 秒以内。
+- `bench` 不再链接网关，改为启动编译好的 `elainahub.exe --headless` 来测。现在是 269 秒，其中 238 秒在编译，要降到 27 秒以内。`bench.rs` 只用标准库，用 rustc 直接编；内存分配次数和最小中转对照不再测。CI 用 `--quick`（次数十分之一），完整次数手动跑。
 - 删掉 `ft-lattice` 和发布附件里的 `bench.exe`。
 
 ### G Codex 防降智
@@ -89,6 +89,7 @@
 - 至少支持：new-api 和 one-api 系、sub2api、DeepSeek、Moonshot、OpenRouter、SiliconFlow。官方 OpenAI 和 Anthropic 的 API key 查不到余额，就直说。
 - 添加后立即查，之后按用量定时查，也能手动刷新。记住上次成功的接口，不每次把所有地址试一遍。
 - 失败要写明原因：不支持、密钥没权限、网络不通、格式变了。查不到绝不显示成 0。
+- 现状（第一步）：`src/balance.rs` 登记表已接到渠道检测，查不到写明原因。定时查询、手动刷新接口、账号视图字段、记住上次的接口、`bill-check` 改用同一份读数还没做。new-api 按默认 500000 额度合 1 美元换算。
 - 账号视图加 `balance: {left, used, total, currency, unlimited, source, checked_ms, error}`。`POST /api/accounts/{id}/balance` 立即查。`bill-check` 改用同一份读数。
 
 ### J 真实的请求头和响应头
@@ -113,6 +114,14 @@
 
 “打开管理页”用默认浏览器打开带一次性口令的地址，口令用过就作废，换成浏览器里的会话。
 
+### M 接口里的花费
+
+花费由 `ft-cost` 算，存在它的表里。主程序在 `src/cost.rs` 一处读，网页和托盘面板都从这里拿。插件关掉时，下面的字段是 null，`cost_state` 是 `off`。
+
+- `GET /api/requests` 每行，和 `/api/live` 推的 `request`：加 `client`、`cost_usd`、`cost_state`（`ok`、`partial` 用量不全、`unpriced` 没有价格、`unknown` 上游没报用量、`off`）。列表能按 `origin` 筛。
+- `GET /api/requests/{id}` 加 `bill: [{seq, state, usd, source, note, lines: [{kind, tokens, per_million, usd}]}]`，每次尝试一项。`kind` 是 `input`、`cache_read`、`cache_write`、`cache_write_1h`、`output`。`note` 写明用了长上下文价或低谷价。各行加起来等于 `usd`。
+- `GET /api/usage` 每行加 `cost_usd` 和 `unpriced`（没算出价钱的次数）。另收 `from_ms`，给“今天”用，时区以浏览器为准。
+
 ### F 界面
 
 导航六项：概览、请求、渠道、模型、插件、设置。“关于”放在设置里。
@@ -127,4 +136,4 @@
 
 ## 验收
 
-由没写代码的 agent 逐条实测。界面在 Actions 上截图，数据要极端：200 个渠道、2000 个模型、超长名字、全部失败、空数据、窄屏、深色、英文。
+由没写代码的 agent 逐条实测。界面用本机的 agent-browser 无头打开、点按钮、截图，最后一轮对着编译好的程序跑。数据要极端：200 个渠道、2000 个模型、超长名字、全部失败、空数据、窄屏、深色、英文。

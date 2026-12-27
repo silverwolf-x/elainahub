@@ -92,6 +92,25 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     Ok(json!({ "items": items }))
 }
 
+/// 一条请求每次尝试的头，和客户端收发的头。
+pub(super) fn headers(app: &App, id: &str) -> Outcome {
+    let missing = || Failure::missing("这条请求");
+    let detail = app.store.detail(id.parse().map_err(|_| missing())?)?.ok_or_else(missing)?;
+    let list = |all: &[(String, String)]| -> Value {
+        all.iter().map(|(n, v)| json!({ "name": n, "value": v, "masked": crate::redact::is_masked(v) })).collect()
+    };
+    let attempts: Vec<Value> = detail
+        .tries
+        .iter()
+        .map(|t| {
+            json!({ "seq": t.seq, "channel": t.channel, "account": t.account, "status": t.status,
+                "sent": list(&t.req_headers), "received": list(&t.res_headers), "stream": list(&t.stream_headers) })
+        })
+        .collect();
+    let client = json!({ "received": list(&detail.req_headers), "sent": list(&detail.sent_headers) });
+    Ok(json!({ "attempts": attempts, "client": client }))
+}
+
 /// 一条请求，连同各插件对它的说法。一个插件的视图出错只影响它自己那一块。
 pub(super) fn request(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("这条请求");

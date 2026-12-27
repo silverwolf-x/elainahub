@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll", "bench"]' || github.event_name == 'pull_request' && '["lint", "test", "bare"]' || '["lint", "test", "bare", "exe", "dll", "bench"]') }}
+        job: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll"]' || github.event_name == 'pull_request' && '["lint", "test", "bare"]' || '["lint", "test", "bare", "exe", "dll"]') }}
     runs-on: windows-latest
     env:
       CARGO_HOME: D:\cargo
@@ -66,13 +66,13 @@ jobs:
         shell: bash
     steps:
       # target/ 用绝对路径，恢复缓存和检出可以同时进行。
-      # rest 用 lint 的缓存，bench 用 exe 的，自己不存。不同 LTO 的产物不能共用，分开存。
+      # rest 用 lint 的缓存，自己不存。不同 LTO 的产物不能共用，分开存。
       - name: Restore the last build
         id: cache
         background: true
         uses: actions/cache/restore@v6
         with:
-          key: &name check-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job == 'bench' && 'exe' || matrix.job }}${{ contains('exe dll bench', matrix.job) && format('-{0}', env.LTO) || '' }}-
+          key: &name check-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job }}${{ contains('exe dll', matrix.job) && format('-{0}', env.LTO) || '' }}-
           restore-keys: *name
           path: &built |
             ${{ github.workspace }}\target
@@ -125,6 +125,10 @@ jobs:
           path: target/release/elainahub.exe
           if-no-files-found: error
           retention-days: 7
+      # 测刚编好的主程序。放在这台机器上，编译器已经热了，不用另开一台。没做 LTO 的数字不能用，不测。
+      - if: matrix.job == 'exe' && env.LTO != 'off'
+        name: Bench
+        run: bash .github/scripts/check.sh job_bench target/release/elainahub.exe
       # gui.yml 从这里取 sample.dll。
       - if: matrix.job == 'dll'
         uses: actions/upload-artifact@v7
@@ -133,14 +137,8 @@ jobs:
           path: dist/plugins
           if-no-files-found: error
           retention-days: 7
-      - if: matrix.job == 'bench' && env.LTO != 'off'
-        uses: actions/upload-artifact@v7
-        with:
-          path: target/release/examples/bench.exe
-          archive: false
-          if-no-files-found: error
       # 只有 s1 和 main 保存，PR 都从它们的结果接着编译。
-      - if: &save github.event_name == 'push' && github.ref_type == 'branch' && matrix.job != 'bench' && !startsWith(matrix.job, 'rest')
+      - if: &save github.event_name == 'push' && github.ref_type == 'branch' && !startsWith(matrix.job, 'rest')
         run: bash .github/scripts/check.sh save
       - if: *save
         uses: actions/cache/save@v6
