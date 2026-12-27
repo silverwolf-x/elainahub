@@ -17,6 +17,9 @@ use quiz::{COUNT, Quiz, VERSION, paper};
 const PARALLEL: usize = 2;
 /// 失败超过这么多题，整次作废。
 const MAX_FAILED: usize = 4;
+/// 主程序每小时替一个插件至多代发这么多。不够一整次就不开始，免得花了钱又作废。
+const PER_HOUR: i64 = 200;
+const HOUR_MS: i64 = 3_600_000;
 const WEEK_MS: i64 = 7 * 86_400_000;
 
 const USUAL: &str = "SELECT a.model_sent, r.protocol FROM attempt a JOIN request r ON r.id = a.request_id
@@ -30,6 +33,10 @@ WHERE account_id = ?1 AND kind = 'pin' AND state = 'done' AND ?2 IN ('', model) 
 const COOLING: &str = "SELECT max(until_ms) FROM health_state WHERE until_ms > ?1 AND (
   scope = 'account' AND json_extract(key, '$[0]') = ?2 AND json_extract(key, '$[3]') IN ('', ?4)
   OR scope = 'address' AND json_extract(key, '$[0]') = ?3 AND json_extract(key, '$[2]') IN ('', ?4))";
+
+/// 最近一小时发了多少，没跑完的按整次算。
+const SPENT: &str = "SELECT ifnull(sum(CASE WHEN state IN ('running', 'interrupted') THEN ?2 ELSE sent END), 0), min(time_ms)
+FROM ft_anchor WHERE time_ms > ?1";
 
 const ABANDONED: &str = "SELECT time_ms, channel_id, account_id, model, protocol, kind, version, state, sent, answered,
   right_n, failed, tokens_in, tokens_out, base_right, base_answered, base_ms, gap, error
@@ -284,6 +291,15 @@ impl Anchor {
         if let Some(until) = self.first(COOLING, &args)?.first().and_then(Json::as_i64) {
             let minutes = (until - now_ms) / 60_000 + 1;
             return Ok(Err(format!("账号或渠道在冷却，大约 {minutes} 分钟后再试")));
+        }
+        let row = self.first(SPENT, &[(now_ms - HOUR_MS).into(), (COUNT as u64).into()])?;
+        let number = |at: usize| row.get(at).and_then(Json::as_i64).unwrap_or(0);
+        let spent = number(0);
+        if spent + COUNT as i64 > PER_HOUR {
+            let minutes = (number(1) + HOUR_MS - now_ms) / 60_000 + 1;
+            return Ok(Err(format!(
+                "插件一小时至多代发 {PER_HOUR} 个请求，已用 {spent} 个，不够再测一次。大约 {minutes} 分钟后再试"
+            )));
         }
         Ok(Ok(Run {
             id: now_ms,
