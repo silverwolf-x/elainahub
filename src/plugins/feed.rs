@@ -1,6 +1,6 @@
 //! 清单里的 `[[feed]]`：定时下载一个文件交给插件。不在转发路径上。
 //! 只有启用着的插件才下载。插件不收就继续用旧的，原因留给界面看。
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -93,7 +93,7 @@ async fn download(app: &App, feed: &Feed, etag: &str) -> Result<Option<(Bytes, S
     tokio::time::timeout(TIMEOUT, exchange).await.unwrap_or_else(|_| Err(format!("{} 秒没有下载完", TIMEOUT.as_secs())))
 }
 
-fn save(path: &PathBuf, data: &[u8]) -> Result<(), String> {
+fn save(path: &Path, data: &[u8]) -> Result<(), String> {
     let write = || {
         path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
         disk::replace(path, data)
