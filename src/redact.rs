@@ -79,7 +79,7 @@ const SIGNALS: [&str; 27] = [
 
 fn classify(name: &str) -> Class {
     let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
-    if SECRET_ENDS.iter().any(|end| name.ends_with(end)) || has(&SECRET_PARTS) {
+    if is_secret(name) {
         Class::Secret
     } else if IDENTITY.contains(&name) || has(&IDENTITY_PARTS) {
         Class::Identity
@@ -92,7 +92,7 @@ fn classify(name: &str) -> Class {
 
 /// 名字看上去就装着凭据的头。
 pub fn is_secret(name: &str) -> bool {
-    classify(name) == Class::Secret
+    SECRET_ENDS.iter().any(|end| name.ends_with(end)) || SECRET_PARTS.iter().any(|part| name.contains(part))
 }
 
 /// `[feature.ft-headers]` 里的设置。
@@ -180,7 +180,7 @@ impl<'a> Known<'a> {
         let given = client
             .into_iter()
             .flatten()
-            .filter(|(name, _)| classify(name.as_str()) == Class::Secret)
+            .filter(|(name, _)| is_secret(name.as_str()))
             .flat_map(|(name, value)| {
                 let text = String::from_utf8_lossy(value.as_bytes()).into_owned();
                 // cookie 的每一段、`Bearer x` 里的 x 都可能被单独回显。`Bearer` 这个词本身不是凭据。
@@ -259,7 +259,7 @@ pub fn redact_pairs<'h>(
 
 /// 只留下凭据头。写不过来时丢掉别的头，但遮盖回显还要用到它们。
 pub fn keep_credentials(headers: &mut HeaderMap) {
-    let kept = headers.iter().filter(|(name, _)| classify(name.as_str()) == Class::Secret);
+    let kept = headers.iter().filter(|(name, _)| is_secret(name.as_str()));
     *headers = kept.map(|(name, value)| (name.clone(), value.clone())).collect();
 }
 
