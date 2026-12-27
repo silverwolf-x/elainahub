@@ -121,10 +121,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
     for one in state["unnamed"].as_array().expect("unnamed") {
         got.insert(one["model"].as_str().expect("model"), "");
     }
-    println!("{got:#?}");
-    // 接口里的名字已经去掉厂商路径。
-    let want = folded.map(|(sent, official)| (sent.rsplit('/').next().unwrap_or(sent), official));
-    assert_eq!(got, BTreeMap::from(want));
+    assert_eq!(got, BTreeMap::from(folded));
     gateway.shutdown();
 }
 
