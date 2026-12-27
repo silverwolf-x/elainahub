@@ -96,11 +96,12 @@ function modelsSection(channel) {
   const only = channel.accounts.length > 0 && channel.accounts.every(account => account.kind !== 'api_key');
   const key = model => 'try' + channel.id + '/' + model;
   return h('section.tight',
-    h('div.row', h('h3.grow', t('模型 {0}', all.length)), doneNote('rediscover' + channel.id), action(t('重新检测'), 'rediscover' + channel.id, () => rediscover(channel))),
+    h('div.row', h('h3.grow', t('模型 {0}', all.length)), all.length === 0 || !channel.check ? null : channel.check.state === 'running' && h('span.sub', { role: 'status' }, t('正在检测…')), doneNote('rediscover' + channel.id), action(t('重新检测'), 'rediscover' + channel.id, () => rediscover(channel))),
     trouble('rediscover' + channel.id),
     all.length > 12 && h('input', { type: 'search', placeholder: t('找模型'), 'aria-label': t('找模型'), value: typed('find', 'm' + channel.id) || '', oninput: event => type('find', 'm' + channel.id, event.target.value) }),
     all.length ? h('div.chips', paged('models' + channel.id, list, model => h('button.chip', { key: model, disabled: only || busy(key(model)), title: only ? t('订阅账号请在账号上点测试') : t('测试 {0}', model), onclick: () => tryModel(key(model), channel, model) }, busy(key(model)) ? t('{0}…', model) : model)))
-      : h('p.dim', t('没有读到模型列表。可以在「高级」里手写。')),
+      : h('p.dim', { role: 'status' }, channel.check?.state === 'running' ? t('正在检测…') : channel.check?.state === 'waiting' ? t('排队等检测…')
+        : channel.check ? t('检测没成功，原因见上面的提示。') : t('没有读到模型列表。可以在「高级」里手写。')),
     head('models' + channel.id, list).filter(model => tried.has(key(model)) || ops.get(key(model))?.error).map(model => h('div.tight', { key: model }, h('b.wrap', model), triedLine(key(model)))));
 }
 

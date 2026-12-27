@@ -32,7 +32,7 @@ mod update;
 pub mod upload;
 pub mod upstream;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::windows::fs::OpenOptionsExt;
@@ -75,7 +75,8 @@ pub(crate) fn chain(error: &dyn std::error::Error) -> String {
         text.push_str(&format!("：{inner}"));
         source = inner.source();
     }
-    text
+    // 底层的英文看不懂，换成人话。
+    text.replace("client error (Connect)", "连接建立失败，请检查网络和代理")
 }
 
 /// 一把可用的客户端密钥。
@@ -143,6 +144,8 @@ pub(crate) struct App {
     pub(crate) live: Live,
     /// 配置变了，看看有没有渠道还没探测过。
     changed: Notify,
+    /// 还没检测完的渠道。
+    checks: Mutex<BTreeMap<u32, types::Check>>,
     pub(crate) admin_token: String,
     /// 打开管理页用的一次性口令，和发出的时间。
     tickets: Mutex<Vec<(String, Instant)>>,
@@ -152,6 +155,10 @@ pub(crate) struct App {
 }
 
 impl App {
+    pub(crate) fn checks(&self) -> MutexGuard<'_, BTreeMap<u32, types::Check>> {
+        self.checks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn tickets(&self) -> MutexGuard<'_, Vec<(String, Instant)>> {
         let mut all = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|(_, made)| made.elapsed() < TICKET_LIFE);
@@ -295,6 +302,8 @@ impl App {
             }
             let client = self.upstreams.for_account(channel, account);
             let app = self.clone();
+            // 还没检测出接口的渠道由检测的横幅说，不重复。
+            let unchecked = channel.discovery.endpoints.is_empty();
             tokio::spawn(async move {
                 let code = format!("warm.{origin}");
                 let warmed = match client {
@@ -303,6 +312,7 @@ impl App {
                 };
                 match warmed {
                     Ok(()) => app.notices.clear(&code),
+                    Err(_) if unchecked => {}
                     Err(why) => app.notices.raise(
                         "info",
                         &code,
@@ -454,6 +464,7 @@ impl Gateway {
             notices,
             live: Live::default(),
             changed: Notify::new(),
+            checks: Mutex::default(),
             admin_token: config::random_hex(32)?,
             tickets: Mutex::default(),
             started: Instant::now(),

@@ -16,6 +16,7 @@ use crate::App;
 use crate::notice::{Banner, frame};
 use crate::plugins::Event;
 use crate::server::Body;
+use crate::types::Check;
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
 const TICK: Duration = Duration::from_millis(250);
@@ -52,6 +53,7 @@ struct Seen {
     revision: u64,
     accounts: BTreeMap<u32, Value>,
     banners: Vec<Banner>,
+    checks: BTreeMap<u32, Check>,
     /// 最后推过的插件消息。
     event: Option<Event>,
 }
@@ -62,6 +64,7 @@ impl Seen {
             revision: app.config().revision,
             accounts: accounts(app),
             banners: app.notices.list(),
+            checks: app.checks().clone(),
             event: app.snapshot().plugins.events().pop(),
         }
     }
@@ -69,8 +72,11 @@ impl Seen {
     /// 时间 O(账号数 + 插件消息数)，消息至多 200 条。
     fn step(&mut self, app: &App) {
         let revision = app.config().revision;
-        if revision != self.revision {
+        let checks = app.checks().clone();
+        // 检测进度变了，页面也要重读一次。
+        if revision != self.revision || checks != self.checks {
             self.revision = revision;
+            self.checks = checks;
             push(app, "config", json!({ "revision": revision }));
         }
         let accounts = accounts(app);

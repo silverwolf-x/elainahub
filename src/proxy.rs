@@ -299,11 +299,19 @@ fn unready(app: &App, config: &Config) -> String {
     // 登录账号的渠道不用检测。
     let waiting =
         |c: &&Channel| c.enabled && c.discovery.endpoints.is_empty() && admin::usable_key(app, c, None).is_some();
+    let checks = app.checks();
+    let queued: Vec<String> = config
+        .channels
+        .iter()
+        .filter(|c| checks.get(&c.id).is_some_and(|check| check.state == "waiting"))
+        .map(|c| format!("「{}」", c.name))
+        .collect();
+    let queued = if queued.is_empty() { String::new() } else { format!("；渠道{}排队等检测", queued.join("")) };
     let say = |c: &Channel| {
         let failed = app.notices.text(&tasks::discover_code(c.id));
         failed.unwrap_or_else(|| format!("渠道「{}」还没检测好，请稍后再试", c.name))
     };
-    config.channels.iter().filter(waiting).take(3).map(|c| format!("；{}", say(c))).collect()
+    config.channels.iter().filter(waiting).take(3).map(|c| format!("；{}", say(c))).collect::<String>() + &queued
 }
 
 /// 网关自己拒绝这个请求。

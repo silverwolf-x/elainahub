@@ -55,6 +55,31 @@ impl Notices {
     /// 最严重的在前。
     pub fn list(&self) -> Vec<Banner> {
         let mut all: Vec<Banner> = self.lock().values().cloned().collect();
+        // 几个渠道同一个原因，并成一条。时间 O(横幅数²)。
+        let cause = |b: &Banner| {
+            let tail = b.message_zh.split_once('」')?.1.to_owned();
+            b.code.starts_with("discover.").then_some(tail)
+        };
+        let mut merged: Vec<Banner> = Vec::with_capacity(all.len());
+        for next in all {
+            let same = cause(&next).and_then(|tail| merged.iter_mut().find(|b| cause(b).as_ref() == Some(&tail)));
+            let Some(first) = same else {
+                merged.push(next);
+                continue;
+            };
+            if let (Some((name, _)), Some((head, tail))) =
+                (next.message_zh.split_once('」'), first.message_zh.split_once('」'))
+            {
+                let name = name.trim_start_matches("渠道");
+                first.message_zh = format!("{head}」{name}」{tail}");
+            }
+            if let (Some(name), Some((head, tail))) =
+                (next.message_en.split('"').nth(1), first.message_en.split_once("\" "))
+            {
+                first.message_en = format!("{head}\", \"{name}\" {tail}");
+            }
+        }
+        let mut all = merged;
         all.sort_by_key(|b| match b.level {
             "error" => 0,
             "warn" => 1,

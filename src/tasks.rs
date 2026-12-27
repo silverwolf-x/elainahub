@@ -9,6 +9,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::config::{EditError, Found};
 use crate::discover::Broken;
+use crate::types::Check;
 use crate::{App, admin, proxy_for};
 
 /// 每隔多久看一次。
@@ -175,6 +176,9 @@ struct Job {
     failed: u32,
     /// 到点就开始。正在检测，或不再重试时是空的。
     due: Option<Instant>,
+    running: bool,
+    /// 上次失败的原因。
+    reason: String,
 }
 
 /// 检测失败的横幅。
@@ -207,6 +211,8 @@ fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>
         Err(_) => Err(Broken { why: "检测时程序内部出错".into(), again: false }),
     };
     let code = discover_code(id);
+    job.running = false;
+    job.reason.clear();
     let Err(Broken { why, again }) = done else { return app.notices.clear(&code) };
     let config = app.config();
     let Some(channel) = config.channel(id) else { return };
@@ -216,6 +222,7 @@ fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>
         job.failed += 1;
     }
     let why = app.secrets.mask(why);
+    job.reason.clone_from(&why);
     let (state, state_en) = if channel.discovery.endpoints.is_empty() {
         ("检测失败，暂时不能用", "could not be checked, so it cannot be used yet")
     } else {
@@ -248,7 +255,10 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
         let config = app.config();
         let partial = block_in_place(|| app.file().partial());
         let mut open = BTreeSet::new();
-        for channel in config.channels.iter().filter(|c| c.enabled && !c.base_url.is_empty()) {
+        // 没失败过、还没有接口的新渠道排在重试和旧渠道复查前面。
+        let mut order: Vec<_> = config.channels.iter().filter(|c| c.enabled && !c.base_url.is_empty()).collect();
+        order.sort_by_key(|c| !c.discovery.endpoints.is_empty() || jobs.get(&c.id).is_some_and(|job| job.failed > 0));
+        for channel in order {
             let id = channel.id;
             if !channel.discovery.endpoints.is_empty() && !partial.contains(&id) {
                 continue;
@@ -258,7 +268,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             let proxy = proxy_for(&config, channel, "");
             let mark = format!("{}\n{key}\n{proxy}\n{}", channel.base_url, channel.allow_private);
             let mark = app.secrets.fingerprint(mark.as_bytes());
-            let fresh = || Job { mark, failed: 0, due: Some(Instant::now()) };
+            let fresh = || Job { mark, failed: 0, due: Some(Instant::now()), running: false, reason: String::new() };
             let job = jobs.entry(id).or_insert_with(fresh);
             if job.mark != mark {
                 *job = fresh();
@@ -268,6 +278,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
                 continue;
             }
             job.due = None;
+            job.running = true;
             let (app, channel, early_in) = (app.clone(), channel.clone(), early_in.clone());
             let work = async move {
                 let early = |discovery| {
@@ -282,6 +293,16 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             running.spawn(async move { (id, mark, tokio::spawn(work).await) });
         }
         jobs.retain(|id, _| open.contains(id));
+        let check = |(&id, job): (&u32, &Job)| {
+            let reason = job.reason.clone();
+            let state = match job.due {
+                None if job.running => "running",
+                Some(due) if due <= Instant::now() => "waiting",
+                _ => "failed",
+            };
+            (id, Check { state, reason })
+        };
+        *app.checks() = jobs.iter().filter(|(_, job)| job.running || job.due.is_some() || !job.reason.is_empty()).map(check).collect();
         app.notices.retain(|code| match code.split_once('.') {
             Some(("discover", id)) => id.parse().is_ok_and(|id| open.contains(&id)),
             Some(("usage", id)) => id.parse().is_ok_and(|id| config.account(id).is_some()),

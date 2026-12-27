@@ -791,6 +791,11 @@ pub(crate) async fn discover(
         return Err(broken);
     }
 
+    if models.is_empty() && resolved.iter().all(|r| r.endpoint.status == Availability::No) {
+        let why = "这个地址对模型列表和每一种接口都回了 404，请检查路径，例如要不要带 /v1";
+        return Err(Broken { why: why.to_owned(), again: true });
+    }
+
     // 端点和模型已经够接请求了，先交出去；余额、延迟和隐藏提示词随后补上。
     if let Some(early) = early {
         early(Discovery {

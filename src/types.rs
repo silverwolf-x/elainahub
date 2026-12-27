@@ -147,6 +147,15 @@ pub struct ChannelView {
     pub allow_private: bool,
     /// 隐藏提示词的检测记录，带结论文字和今日影响。
     pub hidden: Vec<serde_json::Value>,
+    /// 检测到哪一步了。空的是测完了，或不用检测。
+    pub check: Option<Check>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct Check {
+    /// waiting、running、failed。
+    pub state: &'static str,
+    pub reason: String,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
