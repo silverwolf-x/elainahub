@@ -83,19 +83,11 @@ pub(super) fn logins(preset: &str) -> &'static [&'static str] {
     }
 }
 
-/// `POST /api/upstreams`。带 `login` 时按预设一次建好渠道和账号，没建成账号就不留渠道。
-/// `oauth` 的账号在网页上登录完才出现，回答里的 `login` 和 `upstreams/{id}/login` 的回答一样。
-pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
-    let Some(login) = fields.remove("login") else { return add(app, fields) };
-    let login = login.as_str().unwrap_or_default().to_owned();
-    let id = fields.get("preset").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let preset = discover::preset(&id).ok_or_else(|| Failure::bad("login 要和 preset 一起写"))?;
-    if !logins(&id).contains(&login.as_str()) {
-        return Err(Failure::bad(format!("{} 不支持这种登录方式", preset.name)));
-    }
+/// 密钥和登录方式对不对得上。时间 O(文字长)。
+fn check_keys(login: &str, fields: &Map<String, Value>) -> Result<(), Failure> {
     let keys = ["key", "keys"].iter().filter_map(|name| fields.get(*name)?.as_str()).collect::<Vec<_>>().join("\n");
     let mut lines = keys.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
-    let needs_keys = matches!(login.as_str(), "api_key" | "setup_token");
+    let needs_keys = matches!(login, "api_key" | "setup_token");
     if needs_keys && lines.peek().is_none() {
         return Err(Failure::bad("缺少密钥"));
     }
@@ -108,6 +100,20 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
     if login == "api_key" && lines.any(|line| line.starts_with("sk-ant-oat")) {
         return Err(Failure::bad("这是长期令牌，不是 API key，请选长期令牌"));
     }
+    Ok(())
+}
+
+/// `POST /api/upstreams`。带 `login` 时按预设一次建好渠道和账号，没建成账号就不留渠道。
+/// `oauth` 的账号在网页上登录完才出现，回答里的 `login` 和 `upstreams/{id}/login` 的回答一样。
+pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
+    let Some(login) = fields.remove("login") else { return add(app, fields) };
+    let login = login.as_str().unwrap_or_default().to_owned();
+    let id = fields.get("preset").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let preset = discover::preset(&id).ok_or_else(|| Failure::bad("login 要和 preset 一起写"))?;
+    if !logins(&id).contains(&login.as_str()) {
+        return Err(Failure::bad(format!("{} 不支持这种登录方式", preset.name)));
+    }
+    check_keys(&login, &fields)?;
     fields.entry("name").or_insert_with(|| preset.name.as_str().into());
     fields.entry("base_url").or_insert_with(|| preset.base_url.as_str().into());
     let mut made = add(app, fields)?;
