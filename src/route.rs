@@ -700,6 +700,7 @@ mod tests {
     use hyper::HeaderMap;
 
     use super::*;
+    use crate::config::AccountConfig;
     use crate::secrets::Secrets;
     use crate::types::{Decision, Discovery, Endpoint, ReqFacts, Scope, Secret};
     use crate::upstream::Upstreams;
@@ -718,16 +719,7 @@ mod tests {
     fn random_config(dice: &mut Dice, secrets: &Secrets) -> Config {
         const STRATEGIES: [Strategy; 4] =
             [Strategy::Priority, Strategy::Weighted, Strategy::LeastUsed, Strategy::LeastInflight];
-        let mut config = Config {
-            revision: 0,
-            listen: String::new(),
-            close_to_tray: false,
-            next_id: 0,
-            clients: Vec::new(),
-            channels: Vec::new(),
-            models: Vec::new(),
-            features: BTreeMap::new(),
-        };
+        let mut config = Config::default();
         for id in 1..=1 + dice.roll(4) as u32 {
             let endpoint = Endpoint {
                 protocol: Protocol::Messages,
@@ -745,18 +737,43 @@ mod tests {
                 latency_ms: None,
                 checked_at_ms: 0,
             };
-            let mut channel = Channel::new(id, String::new(), discovery);
-            channel.priority = dice.roll(3) as u16;
-            channel.weight = dice.roll(4) as u16;
-            channel.strategy = STRATEGIES[dice.roll(4) as usize];
+            let mut accounts = Vec::new();
             for account in 0..=dice.roll(4) as u32 {
-                let name = channel.add_api_key(id * 100 + account);
+                let account = id * 100 + account;
+                let name = format!("account.{account}");
                 secrets.put(&name, Secret::ApiKey(name.clone())).expect("put");
-                let account = channel.accounts.last_mut().expect("just added");
-                account.weight = dice.roll(4) as u16;
-                account.priority = dice.roll(3) as u16;
+                accounts.push(AccountConfig {
+                    id: account,
+                    label: String::new(),
+                    kind: AccountKind::ApiKey,
+                    secret: format!("secret:{name}"),
+                    enabled: true,
+                    priority: dice.roll(3) as u16,
+                    weight: dice.roll(4) as u16,
+                    concurrency: 0,
+                    rpm: 0,
+                    proxy: String::new(),
+                    headers: BTreeMap::new(),
+                });
             }
-            config.channels.push(channel);
+            config.channels.push(Channel {
+                id,
+                name: String::new(),
+                enabled: true,
+                preset: String::new(),
+                priority: dice.roll(3) as u16,
+                weight: dice.roll(4) as u16,
+                strategy: STRATEGIES[dice.roll(4) as usize],
+                sticky: true,
+                proxy: String::new(),
+                allow_private: false,
+                price_permille: 1000,
+                aliases: BTreeMap::new(),
+                accounts,
+                base_url: String::new(),
+                discovery,
+                hidden: Vec::new(),
+            });
         }
         config
     }

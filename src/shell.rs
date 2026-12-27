@@ -198,7 +198,7 @@ struct App {
     restarted: Cell<Option<Instant>>,
 }
 
-fn system_dark() -> bool {
+fn system_dark() -> Result<bool, u32> {
     let mut light = 1u32;
     let mut size = std::mem::size_of::<u32>() as u32;
     let status = unsafe {
@@ -214,9 +214,9 @@ fn system_dark() -> bool {
     };
     // A missing value means the user never left the light default.
     if status.is_err() && status != ERROR_FILE_NOT_FOUND {
-        eprintln!("读取系统主题失败：{}", status.0);
+        return Err(status.0);
     }
-    status.is_ok() && light == 0
+    Ok(status.is_ok() && light == 0)
 }
 
 /// The page's `--bg`, so neither the empty window nor a loading WebView flashes another colour.
@@ -340,7 +340,7 @@ impl App {
     fn attach(&self, controller: ICoreWebView2Controller) -> windows::core::Result<()> {
         *self.web.borrow_mut() = Web::Ready(controller.clone());
         unsafe {
-            let (r, g, b) = background(system_dark());
+            let (r, g, b) = background(system_dark().unwrap_or(false));
             controller.cast::<ICoreWebView2Controller2>()?.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
                 A: 255,
                 R: r,
@@ -416,7 +416,16 @@ impl App {
     }
 
     fn apply_theme(&self) {
-        let dark = system_dark();
+        let dark = system_dark().unwrap_or_else(|code| {
+            if let Some(gateway) = self.gateway.borrow().as_ref() {
+                gateway.warn(
+                    "theme",
+                    format!("读不出系统的深浅色设置，先用浅色（错误码 {code}）。"),
+                    format!("The system colour theme could not be read, using light (error {code})."),
+                );
+            }
+            false
+        });
         let value = BOOL::from(dark);
         let titled = unsafe {
             DwmSetWindowAttribute(
@@ -436,7 +445,7 @@ impl App {
     }
 
     fn erase(&self, dc: HDC) -> bool {
-        let (r, g, b) = background(system_dark());
+        let (r, g, b) = background(system_dark().unwrap_or(false));
         unsafe {
             let mut all = RECT::default();
             if GetClientRect(self.hwnd, &mut all).is_err() {

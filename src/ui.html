@@ -127,6 +127,7 @@ dialog::backdrop{background:#0006}
 </nav>
 <main>
 <div class="note" id="offline" role="status" hidden>连接不上网关，页面上的数据可能已过时。</div>
+<div id="banners" role="status"></div>
 
 <section id="p-channels">
 <div class="bar"><input type="search" id="filter" placeholder="按名称筛选" aria-label="按名称筛选渠道"><button class="primary" id="add">添加渠道</button></div>
@@ -227,7 +228,7 @@ async function api(method, path, body, signal) {
   try { data = JSON.parse(text); } catch (e) {
     if (res.ok) throw new Error("网关返回的内容不是 JSON：" + path);
   }
-  if (!res.ok) throw new Error((data && data.error) || "请求失败，状态码 " + res.status);
+  if (!res.ok) throw new Error((data && (data.message_zh || data.error.message_zh)) || "请求失败，状态码 " + res.status);
   return data;
 }
 async function mutate(method, path, body, done) {
@@ -607,7 +608,7 @@ $("more").addEventListener("click", async () => {
   b.disabled = false;
 });
 
-let overviewSig = "";
+let overviewSig = "", bannerSig = "[]";
 function renderOverview() {
   const s = state.stats, u = s.usage;
   const sig = JSON.stringify([s, state.disk_bytes, state.dropped, state.write_errors, state.truncated_bytes, new Date().getHours()]);
@@ -616,7 +617,7 @@ function renderOverview() {
   const warns = [
     state.dropped && "日志队列已满，丢弃了 " + fmt(state.dropped) + " 条记录。",
     state.write_errors && "日志写入失败 " + fmt(state.write_errors) + " 次，请检查磁盘空间和数据目录权限。",
-    state.truncated_bytes && "日志文件尾部损坏，已截掉 " + bytes(state.truncated_bytes) + "。",
+    state.truncated_bytes && "请求日志的数据库损坏过，已换新的。旧文件（" + bytes(state.truncated_bytes) + "）改名为 telemetry.*.bad，留在数据目录里。",
   ].filter(Boolean);
   $("warns").replaceChildren(...warns.map((w) => h("div", { class: "note", role: "alert" }, w)));
   const input = u.input + u.cache_read + u.cache_write;
@@ -659,7 +660,7 @@ function snippets(base, key) {
   ];
 }
 function renderSetup() {
-  values.base = "http://" + state.listen.replace(/^(0\.0\.0\.0|\[::\])/, "127.0.0.1");
+  values.base = "http://" + state.address.replace(/^(0\.0\.0\.0|\[::\])/, "127.0.0.1");
   values.ckey = state.client_key;
   $("base").textContent = values.base;
   const masked = (k) => k.slice(0, 4) + "••••••••" + k.slice(-4);
@@ -700,6 +701,11 @@ $("regen").addEventListener("click", () => confirmBox("重新生成客户端密�
 function render() {
   if (!state) return;
   $("ver").textContent = "版本 " + state.version;
+  const banners = state.banners.map((b) => b.message_zh);
+  if (JSON.stringify(banners) !== bannerSig) {
+    bannerSig = JSON.stringify(banners);
+    $("banners").replaceChildren(...banners.map((text) => h("div", { class: "note" }, text)));
+  }
   if (page === "channels") renderChannels();
   if (page === "overview") renderOverview();
   if (page === "setup") renderSetup();
@@ -710,6 +716,8 @@ async function poll() {
   const mine = ++seq;
   try {
     const next = await api("GET", "/state");
+    if (!state || state.revision !== next.revision) next.client_key = (await api("GET", "/clients/default/key").catch(() => ({ key: "" }))).key;
+    else next.client_key = state.client_key;
     if (mine !== seq) return;
     state = next;
     render();

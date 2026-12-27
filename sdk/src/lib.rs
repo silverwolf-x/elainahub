@@ -330,6 +330,9 @@ pub struct EndView<'a> {
 pub struct Tokens {
     /// 0 完整，1 部分，2 缺失。
     pub state: u8,
+    /// 上游报了哪些字段：第 0 位是 `cache_read`，第 1 位是 `reasoning`。
+    /// 只有 [`TryView`] 填它，整条记录的合计里恒为 0。
+    pub reported: u8,
     pub input: u64,
     pub cache_read: u64,
     pub cache_write: u64,

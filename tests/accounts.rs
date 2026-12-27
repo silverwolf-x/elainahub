@@ -1,12 +1,14 @@
 //! 坏了会无声地丢失用户账号的那一件事：刷新令牌只能用一次，新的必须先存好再用。
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use elainahub::accounts::Pool;
-use elainahub::config::Channel;
+use elainahub::config::{AccountConfig, Channel};
 use elainahub::secrets::Secrets;
-use elainahub::types::{AccountKind, Discovery, OAuthTokens, Protocol, Secret};
+use elainahub::types::{AccountKind, Discovery, OAuthTokens, Protocol, Secret, Strategy};
 use elainahub::upstream::Upstreams;
 use hyper::HeaderMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -45,7 +47,9 @@ fn many_requests_refresh_once_and_save_first() {
     let hits = Arc::new(AtomicUsize::new(0));
     runtime.spawn(token_server(listener, hits.clone()));
 
-    let secrets = Arc::new(Secrets::new().expect("secrets"));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("accounts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let secrets = Arc::new(Secrets::open(&dir, Arc::default()).expect("secrets"));
     let expired = OAuthTokens {
         access: "old-access".into(),
         refresh: "old-refresh".into(),
@@ -66,9 +70,37 @@ fn many_requests_refresh_once_and_save_first() {
         latency_ms: None,
         checked_at_ms: 0,
     };
-    let mut channel = Channel::new(1, "codex".into(), discovery);
-    channel.add_api_key(1);
-    channel.accounts[0].kind = AccountKind::Codex;
+    let account = AccountConfig {
+        id: 1,
+        label: String::new(),
+        kind: AccountKind::Codex,
+        secret: "secret:account.1".into(),
+        enabled: true,
+        priority: 0,
+        weight: 1,
+        concurrency: 0,
+        rpm: 0,
+        proxy: String::new(),
+        headers: BTreeMap::new(),
+    };
+    let channel = Channel {
+        id: 1,
+        name: "codex".into(),
+        enabled: true,
+        preset: String::new(),
+        priority: 0,
+        weight: 1,
+        strategy: Strategy::default(),
+        sticky: true,
+        proxy: String::new(),
+        allow_private: false,
+        price_permille: 1000,
+        aliases: BTreeMap::new(),
+        accounts: vec![account],
+        base_url: String::new(),
+        discovery,
+        hidden: Vec::new(),
+    };
     let pool = Arc::new(Pool::new(secrets.clone(), Arc::new(Upstreams::new())));
     pool.sync(&[channel]);
 
@@ -89,4 +121,8 @@ fn many_requests_refresh_once_and_save_first() {
         runtime.block_on(request).expect("request");
     }
     assert_eq!(hits.load(SeqCst), 1);
+    let reopened = Secrets::open(&dir, Arc::default()).expect("reopen");
+    let Some(Secret::OAuth(kept)) = reopened.get("account.1") else { panic!("重新打开后令牌不见了") };
+    assert_eq!(kept.refresh, "refresh-1", "新令牌没有存到磁盘");
+    std::fs::remove_dir_all(&dir).expect("cleanup");
 }

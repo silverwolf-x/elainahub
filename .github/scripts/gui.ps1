@@ -201,7 +201,7 @@ function Write-Diagnostics {
 function Connect-Page {
     try { $target = Wait-Until -what 'the DevTools page target' -ms 20000 -test {
         if (-not ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -eq 9222)) { return }
-        Invoke-RestMethod http://127.0.0.1:9222/json/list | ForEach-Object { $_ } | Where-Object { $_.type -eq 'page' -and $_.url -like "$Gateway*" } | Select-Object -First 1
+        Invoke-RestMethod http://127.0.0.1:9222/json/list | ForEach-Object { $_ } | Where-Object { $_.type -eq 'page' -and $_.url -like 'http://127.0.0.1:*' } | Select-Object -First 1
     } }
     catch { Write-Diagnostics; throw }
     $script:ws = [Net.WebSockets.ClientWebSocket]::new()
@@ -587,7 +587,32 @@ try {
         Close-Page
     }
 
-    Section 'start-up errors are shown, not swallowed' {
+    Section 'start-up problems still open the window' {
+        Set-DebugPort $true
+        function Test-StartBanner([string]$name, [string]$expect) {
+            $app = Start-App
+            $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
+            Connect-Page
+            $text = Wait-Until -what 'a banner' -test { Invoke-Js "document.getElementById('banners').textContent" }
+            Check $name ([Win]::IsWindowVisible($hwnd) -and $text -match $expect) $text
+            Close-Page
+            Stop-App
+            [void](Wait-Until -what 'WebView2 to exit' -test { @(Get-WebViews).Count -eq 0 })
+        }
+        $blocker = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
+        $blocker.Start()
+        try { Test-StartBanner '5 occupied port still opens the window, with a banner' '8417' }
+        finally { $blocker.Stop() }
+
+        $config = Join-Path $Data 'config.toml'
+        $saved = [IO.File]::ReadAllBytes($config)
+        [IO.File]::WriteAllText($config, '{')
+        try {
+            Test-StartBanner '5 damaged config still opens the window, with a banner' 'config.toml'
+            Check '5 damaged config is left for the user' ([IO.File]::ReadAllText($config) -eq '{')
+        }
+        finally { [IO.File]::WriteAllBytes($config, $saved) }
+
         Set-DebugPort $false
         function Test-StartError([string]$name, [string]$expect) {
             $app = Start-App
@@ -598,20 +623,6 @@ try {
             Check $name ($text -match $expect) "exited $exited; $($text.Trim())"
             Stop-App
         }
-        $blocker = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
-        $blocker.Start()
-        try { Test-StartError '5 occupied port is reported' '8417' }
-        finally { $blocker.Stop() }
-
-        $config = Join-Path $Data 'config.json'
-        $saved = [IO.File]::ReadAllBytes($config)
-        [IO.File]::WriteAllText($config, '{')
-        try {
-            Test-StartError '5 damaged config is reported' 'config|配置'
-            Check '5 damaged config is left for the user' ([IO.File]::ReadAllText($config) -eq '{')
-        }
-        finally { [IO.File]::WriteAllBytes($config, $saved) }
-
         $folder = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder'
         New-Item $folder -Force | Out-Null
         Set-ItemProperty $folder -Name 'elainahub.exe' -Value 'C:\no-webview2-here'

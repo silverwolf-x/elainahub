@@ -46,7 +46,6 @@ const METADATA_V4: [Ipv4Addr; 3] =
 const METADATA_V6: [Ipv6Addr; 2] =
     [Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254), Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)];
 const METADATA_NAMES: [&str; 2] = ["metadata.google.internal", "metadata.goog"];
-const PRIVATE_SUFFIXES: [&str; 5] = [".localhost", ".local", ".lan", ".internal", ".home.arpa"];
 
 type BoxError = Box<dyn Error + Send + Sync>;
 type Tcp = TokioIo<TcpStream>;
@@ -167,16 +166,6 @@ fn check_host(uri: &Uri, allow: Allow) -> Result<(), DialError> {
         return Err(DialError(format!("地址 {host} 的写法不对")));
     }
     Ok(())
-}
-
-/// 从地址的写法看是不是内网。升级和新建渠道时用它决定「允许内网地址」的默认值。
-pub fn looks_private(url: &str) -> bool {
-    let Ok(uri) = url.parse::<Uri>() else { return false };
-    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']).to_ascii_lowercase();
-    match host.parse() {
-        Ok(ip) => matches!(reach(ip), Reach::Private),
-        Err(_) => !host.is_empty() && (!host.contains('.') || PRIVATE_SUFFIXES.iter().any(|s| host.ends_with(s))),
-    }
 }
 
 /// 解析域名，任何一个结果不许访问就整个拒绝。
