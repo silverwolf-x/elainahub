@@ -1,10 +1,12 @@
 # Drives the real window, tray and installer. It clicks, installs and uninstalls, so it only runs on CI.
+# -Part runs one share of the sections, so that four machines can split the work.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Plugin,
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$Upgrade,
-    [Parameter(Mandatory)][string]$Out
+    [Parameter(Mandatory)][string]$Out,
+    [Parameter(Mandatory)][ValidateSet('desk', 'window', 'looks', 'use')][string]$Part
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -12,8 +14,21 @@ if ($env:GITHUB_ACTIONS -ne 'true') { throw 'gui.ps1 takes over the desktop; run
 
 $Exe = (Resolve-Path $Exe).Path
 $Plugin = (Resolve-Path $Plugin).Path
-$Setup = (Resolve-Path $Setup).Path
-$Upgrade = (Resolve-Path $Upgrade).Path
+# Every part starts with the first two: the rest need the channels they add and close_to_tray.
+$parts = @{
+    'first run' = 'desk', 'window', 'looks', 'use'
+    'tray' = 'desk', 'window', 'looks', 'use'
+    'notification' = @('desk')
+    'start-up time and memory' = @('desk')
+    'window behaviour' = @('window')
+    'interface' = 'looks', 'use'
+    'start-up problems still open the window' = @('looks')
+    'installer' = @('looks')
+}
+if ($Part -in $parts['installer']) {
+    $Setup = (Resolve-Path $Setup).Path
+    $Upgrade = (Resolve-Path $Upgrade).Path
+}
 $Out = (New-Item -ItemType Directory -Force $Out).FullName
 $Port = 8417
 $Gateway = "http://127.0.0.1:$Port"
@@ -80,6 +95,8 @@ function Check([string]$name, [bool]$ok, [string]$evidence = '') {
     Write-Host ('{0}  {1}  {2}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name, $evidence)
 }
 function Section([string]$name, [scriptblock]$body) {
+    if (-not $parts.ContainsKey($name)) { throw "section '$name' belongs to no part" }
+    if ($Part -notin $parts[$name]) { return }
     Write-Host "::group::$name"
     try { . $body }
     catch { Check "$name (aborted)" $false "$($_.Exception.Message) @ line $($_.InvocationInfo.ScriptLineNumber)" }
@@ -808,7 +825,8 @@ try {
             phone = @{ width = 390; height = 844; scale = 2; phone = $true; theme = 'light'; lang = 'zh' }
             en    = @{ width = 1000; height = 700; scale = 1; phone = $false; theme = 'dark'; lang = 'en' }
         }
-        foreach ($name in $layouts.Keys) {
+        $mine = if ($Part -eq 'looks') { 'light', 'dark', 'zoom' } else { 'phone', 'en' }
+        foreach ($name in $mine) {
             $l = $layouts[$name]
             [void](Invoke-Cdp 'Emulation.setDeviceMetricsOverride' @{ width = $l.width; height = $l.height; deviceScaleFactor = $l.scale; mobile = $l.phone })
             [void](Invoke-Cdp 'Emulation.setEmulatedMedia' @{ features = @(@{ name = 'prefers-color-scheme'; value = $l.theme }) })
@@ -835,14 +853,17 @@ try {
             Check "6 $name : text is readable, controls have names" ($looks.Count -eq 0) (($looks | Select-Object -Unique -First 12) -join '; ')
             Check "6 $name : no errors on any page" ($errors.Count -eq 0) (($errors | Select-Object -Unique -First 12) -join '; ')
         }
-        $missing = Invoke-Js "[...untranslated].join(' | ')"
-        Check '6 every text has an English version' ($missing -eq '') $missing
+        if ('en' -in $mine) {
+            $missing = Invoke-Js "[...untranslated].join(' | ')"
+            Check '6 every text has an English version' ($missing -eq '') $missing
+        }
         [void](Invoke-Cdp 'Emulation.clearDeviceMetricsOverride')
         [void](Invoke-Cdp 'Emulation.setEmulatedMedia' @{ features = @() })
         Invoke-Js "localStorage.setItem('lang', 'zh'); setLanguage(); draw()" | Out-Null
         $hacked = Invoke-Js "globalThis.hacked === undefined && !document.querySelector('#page img, dialog img, #page script, dialog script')"
         $seen = Invoke-Js "gui.open('requests').then(() => document.getElementById('log').textContent.includes(markup) || log.items.some(one => one.model === markup))"
         Check '6 markup from outside stays text' ($hacked -and $seen) "sent as a channel, account, client and model name, a header value and an error body; statuses $($codes -join ' ')"
+        if ($Part -eq 'looks') { Close-Page; return }
 
         # The list keeps its place and what was typed while requests arrive.
         $before = Invoke-Js @'
