@@ -66,10 +66,17 @@ fn paths(data_dir: &Path, plugin: &Instance, feed: &Feed) -> (PathBuf, PathBuf) 
 pub fn state(data_dir: &Path, plugin: &Instance, feed: &Feed) -> Fetched {
     let (_, note) = paths(data_dir, plugin, feed);
     match std::fs::read(&note) {
-        Ok(text) => serde_json::from_slice(&text)
-            .unwrap_or_else(|e| Fetched { error: format!("{} 读不懂：{e}", note.display()), ..Fetched::default() }),
+        Ok(text) => serde_json::from_slice(&text).unwrap_or_else(|e| Fetched {
+            error: format!("{} 读不懂：{e}", note.display()),
+            error_en: format!("Cannot parse {}: {e}", note.display()),
+            ..Fetched::default()
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Fetched::default(),
-        Err(e) => Fetched { error: format!("读不了 {}：{e}", note.display()), ..Fetched::default() },
+        Err(e) => Fetched {
+            error: format!("读不了 {}：{e}", note.display()),
+            error_en: format!("Cannot read {}: {e}", note.display()),
+            ..Fetched::default()
+        },
     }
 }
 

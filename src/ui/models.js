@@ -217,7 +217,7 @@ function heldPrices() {
     head('held', held).map(one => h('div.row', { key: one.name },
       h('span.grow.wrap', one.name, ' ', h('span.sub', one.known ? t('仍按旧价算') : t('新模型，暂不计价')),
         h('div.sub.wrap', one.changes.slice(0, 4).map(priceChange).join(t('；'))),
-        one.changes.length > 4 && h('details.sub.wrap', h('summary', '+' + (one.changes.length - 4)),
+        one.changes.length > 4 && h('details.sub.wrap', h('summary.hit', '+' + (one.changes.length - 4)),
           one.changes.slice(4).map(priceChange).join(t('；')))),
       action(t('用新价'), 'held' + one.name, accept([one.name]), { ok: t('已换成新价') }),
       trouble('held' + one.name))),
