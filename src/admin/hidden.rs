@@ -106,12 +106,8 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
         let one = |check: &HiddenCheck| {
             let sql = "SELECT sum(n - n_err) FROM usage_hourly
                 WHERE hour >= ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4";
-            let which = [
-                Cell::Int(today),
-                Cell::Int(id.into()),
-                Cell::Int(check.account.into()),
-                Cell::Text(&check.model),
-            ];
+            let which =
+                [Cell::Int(today), Cell::Int(id.into()), Cell::Int(check.account.into()), Cell::Text(&check.model)];
             let requests = u64::try_from(db.int(sql, &which)?).unwrap_or_default();
             let extra = f64::from(check.tokens.filter(|n| *n > THRESHOLD).unwrap_or_default());
             let rate = extra * f64::from(channel.price_permille) / 1e9;

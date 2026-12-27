@@ -187,10 +187,7 @@ impl Core {
             return Err(AuthError::Failed("刷新期间账号被删除或换了凭据".into()));
         }
         let unsaved = self.save(a, &secret).err();
-        if unsaved.is_some() {
-            // 叫醒后台，由它每 30 秒重试。不叫的话，它要睡完这一觉才知道。
-            self.wake.notify_one();
-        }
+        let retry = unsaved.is_some();
         let config = a.config();
         let preset = read(&self.channels).get(&a.channel).map(|c| c.preset.clone()).unwrap_or_default();
         let mut live = write(&a.live);
@@ -211,6 +208,10 @@ impl Core {
             token.error.clear();
         }
         a.revive();
+        if retry {
+            // 叫醒后台，由它每 30 秒重试。不叫的话，它要睡完这一觉才知道。要等上面记好了再叫，早了它看不到。
+            self.wake.notify_one();
+        }
         Ok(())
     }
 

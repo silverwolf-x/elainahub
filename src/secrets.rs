@@ -188,6 +188,11 @@ impl Secrets {
         Ok(secrets)
     }
 
+    /// 横幅。日志线程没有别的路把失败告诉用户。
+    pub(crate) fn notices(&self) -> &Notices {
+        &self.notices
+    }
+
     /// `reference` 是配置里的 `secret:名字` 或 `env:变量`。
     pub fn resolve(&self, reference: &str) -> Option<Secret> {
         match reference.split_once(':')? {
