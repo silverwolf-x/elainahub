@@ -162,9 +162,8 @@ pub fn restore(data_dir: &Path, plugin: &Instance) {
         if now.url != url || now.fetched_ms <= 0 {
             continue;
         }
-        let given = std::fs::read(&file)
-            .map_err(|e| Why::from(format!("读不了 {}：{e}", file.display())))
-            .and_then(|data| {
+        let given =
+            std::fs::read(&file).map_err(|e| Why::from(format!("读不了 {}：{e}", file.display()))).and_then(|data| {
                 let told = boot(plugin, &feed.name, data.into())?;
                 match (told["zh"].as_str(), told["en"].as_str()) {
                     (Some(zh), Some(en)) => Err(why(zh, en)),
