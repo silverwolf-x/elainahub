@@ -56,15 +56,16 @@ function channelItem(channel, tied, under, chosen, grip) {
       windows.length > 0 && h('div.grow', quota(windows))));
 }
 
-// 这一页里刚检测完的：在按钮旁边写结果。
-const detected = new Set();
-const doneNote = key => detected.has(key) && !busy(key) && !ops.get(key)?.error && h('span.sub', { role: 'status' }, t('检测完了'));
+// 刚检测完的：在按钮旁边写结果。离开页面就清掉，过 10 秒也不再写，由页面的定时重画收走。
+const detected = new Map();
+addEventListener('hashchange', () => detected.clear());
+const doneNote = key => Date.now() - detected.get(key) < 10000 && !busy(key) && !ops.get(key)?.error && h('span.sub', { role: 'status' }, t('检测完了'));
 async function rediscover(channel) {
   const key = 'rediscover' + channel.id;
   detected.delete(key);
   await api('POST', 'upstreams/' + channel.id + '/rediscover');
   await refresh();
-  detected.add(key);
+  detected.set(key, Date.now());
 }
 
 const tried = new Map();
@@ -142,7 +143,7 @@ function hiddenPrompt(channel) {
       await api('POST', 'upstreams/' + channel.id + '/rediscover', { hidden_only: true, ...(check && { account: check.account, model: check.model || undefined }) });
       reload('upstreams/' + channel.id + '/hidden');
       await refresh();
-      detected.add(key);
+      detected.set(key, Date.now());
     });
   };
   const range = ([low, high]) => money(low) === money(high) ? money(high) : t('{0} 到 {1}', money(low), money(high));

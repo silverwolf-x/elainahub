@@ -95,11 +95,11 @@ const health = recent => (recent?.length > 1 || recent?.[0] === false) && h('spa
   recent.map(ok => h('i', { class: ok ? 'ok' : 'bad' })));
 
 // 状态是「可用」时还要看最近的结果（旧的在前）：最后 3 次（至少 2 次）全失败标红，
-// 失败占一半及以上标黄。用的就是网关记的那份，不另存一套。
+// 至少 3 次结果且失败占一半及以上标黄。结果更少时不下结论。用的就是网关记的那份，不另存一套。
 function recently(recent = []) {
   const last = recent.slice(-3);
   if (last.length > 1 && !last.includes(true)) return ['bad', t('最近都失败')];
-  if (recent.length && recent.filter(ok => !ok).length * 2 >= recent.length) return ['warn', t('经常失败')];
+  if (recent.length > 2 && recent.filter(ok => !ok).length * 2 >= recent.length) return ['warn', t('经常失败')];
 }
 
 function condition(account) {
