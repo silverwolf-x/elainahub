@@ -110,6 +110,14 @@ pub struct ModelConfig {
     pub tiers: Vec<ModelTier>,
 }
 
+/// 用户对一个模型名的改动，配置里是 `[name."官方名"]`。
+#[derive(Clone, Debug)]
+pub struct NameConfig {
+    /// 匹配整个干净的名字。`None` 沿用默认规则。
+    pub pattern: Option<String>,
+    pub enabled: bool,
+}
+
 /// 更新查哪一类版本。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -161,6 +169,7 @@ pub struct Config {
     /// 按 `priority` 排好，相同的按文件里的先后。
     pub channels: Vec<Channel>,
     pub models: Vec<ModelConfig>,
+    pub names: BTreeMap<String, NameConfig>,
     pub features: BTreeMap<String, FeatureConfig>,
     pub storage: StorageConfig,
     pub update: UpdateConfig,
@@ -181,6 +190,7 @@ impl Default for Config {
             clients: Vec::new(),
             channels: Vec::new(),
             models: Vec::new(),
+            names: BTreeMap::new(),
             features: BTreeMap::new(),
             storage: StorageConfig::default(),
             update: UpdateConfig::default(),

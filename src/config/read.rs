@@ -11,9 +11,10 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 
 use super::UpdateChannel;
 use super::{
-    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier, Role,
+    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier, NameConfig, Role,
 };
 use crate::discover;
+use crate::names;
 use crate::redact::HeaderRules;
 use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig};
 
@@ -419,7 +420,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     })?;
     let root = Node { text, table: doc.as_table(), span: None };
     root.known(&[
-        "schema", "next_id", "server", "window", "storage", "update", "client", "upstream", "model", "feature",
+        "schema", "next_id", "server", "window", "storage", "update", "client", "upstream", "model", "name", "feature",
     ])?;
     let schema = root.number("schema", 2u32, "0 到 4294967295")?;
     if schema != 2 {
@@ -491,6 +492,18 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             return Err(node.wrong("name", format!("模型 {} 重复了", model.name)));
         }
         config.models.push(model);
+    }
+    if let Some(all) = root.child("name")? {
+        for (name, _) in all.table.iter() {
+            let Some(node) = all.child(name)? else { continue };
+            node.known(&["pattern", "enabled"])?;
+            let pattern = Some(node.text("pattern")?).filter(|pattern| !pattern.is_empty());
+            if let Some(pattern) = &pattern {
+                names::compile(pattern).map_err(|why| node.wrong("pattern", why))?;
+            }
+            let enabled = node.flag("enabled")?.unwrap_or(true);
+            config.names.insert(name.to_owned(), NameConfig { pattern, enabled });
+        }
     }
     if let Some(features) = root.child("feature")? {
         for (id, _) in features.table.iter() {

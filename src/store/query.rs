@@ -185,7 +185,7 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let mut all: HashMap<u8, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
         "SELECT a.seq, c.name, k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
-         a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol FROM attempt a
+         a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official FROM attempt a
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
          WHERE a.request_id = ?1 ORDER BY a.seq"
@@ -198,6 +198,7 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
             channel: r.text(1),
             account: r.text(2),
             model_sent: r.text(3),
+            official: (!r.is_null(20)).then(|| r.text(20)),
             status: small(r, 4),
             duration_ms: small(r, 5),
             ttft_ms: maybe(r, 6),

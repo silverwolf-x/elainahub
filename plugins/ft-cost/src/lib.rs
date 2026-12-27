@@ -186,7 +186,7 @@ impl Cost {
     }
 
     /// 失败的尝试没报用量就当作没计费。成功却没报用量的，金额未知。
-    fn attempt(&self, view: &RecordView<'_>, t: &TryView<'_>, out: &Out) -> Result<Option<Bill>, String> {
+    fn attempt(&self, view: &RecordView<'_>, t: &TryView<'_>, model: &str, out: &Out) -> Result<Option<Bill>, String> {
         lock(&self.permille).insert(t.channel, t.price_permille);
         if t.tokens.state == MISSING && !(200..300).contains(&t.status) {
             return Ok(None);
@@ -204,7 +204,7 @@ impl Cost {
             permille: t.price_permille,
             state: State::Unknown,
         };
-        let bill = self.bill(t.model_sent.text().unwrap_or_default(), n, terms, blank, out)?;
+        let bill = self.bill(model, n, terms, blank, out)?;
         out.row(
             "",
             &[
@@ -234,6 +234,10 @@ impl Plugin for Cost {
         Ok(())
     }
 
+    fn models(&self) -> Result<String, String> {
+        Ok(prices::MODELS.to_owned())
+    }
+
     /// 时间 O(尝试数 × log 模型数)。
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
         if view.detail_lost > 0 {
@@ -258,9 +262,12 @@ impl Plugin for Cost {
             return Ok(());
         }
         let mut hours: Vec<(Bill, &str, Hour)> = Vec::new();
-        for t in view.tries.items() {
-            let Some(bill) = self.attempt(view, t, out)? else { continue };
-            let model = t.model_sent.text().unwrap_or_default();
+        for (at, t) in view.tries.items().iter().enumerate() {
+            // 按官方名计价。用户给中转的写法单独定过价就照他的。
+            let sent = t.model_sent.text().unwrap_or_default();
+            let own = self.manual.get().has(t.channel, sent);
+            let model = view.try_official(at).filter(|_| !own).unwrap_or(sent);
+            let Some(bill) = self.attempt(view, t, model, out)? else { continue };
             let same = |b: &Bill, m: &str| (b.channel, b.account, m) == (bill.channel, bill.account, model);
             if let Some(at) = hours.iter().position(|(b, m, _)| same(b, m)) {
                 hours[at].2.add(&bill, 1, false);

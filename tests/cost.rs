@@ -50,6 +50,7 @@ fn record(n: u64, model: &str, permille: u32, events: &[&'static str], plugins: 
         protocol: Protocol::Chat,
         transport: Transport::Sse,
         model_sent: model.into(),
+        official: None,
         status: 200,
         duration_ms: 5,
         ttft_ms: Some(1),

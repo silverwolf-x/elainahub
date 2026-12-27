@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit};
 use crate::config::{Channel, Config, ModelConfig};
+use crate::names::{Names, is_free};
 use crate::plugins::{Advice, Plugins};
 use crate::types::{AccountKind, Availability, Next, Protocol, RequestState, Strategy};
 use crate::{discover, now_ms, oauth, rules};
@@ -532,9 +533,13 @@ pub struct Routes {
     tables: [Table; 4],
     /// 对外列出的模型名，已排序去重。
     pub names: Vec<String>,
+    /// 模型名怎么归类。
+    pub(crate) index: Names,
+    /// 用户自己定义的模型，停用名字管不到它们。
+    own: BTreeSet<String>,
 }
 
-fn bare(model: &str) -> &str {
+pub(crate) fn bare(model: &str) -> &str {
     model.strip_prefix("models/").unwrap_or(model)
 }
 
@@ -545,7 +550,7 @@ struct Source {
     accounts: Vec<Arc<Account>>,
     models: BTreeSet<String>,
     /// 官方名到这个渠道自己的写法，只收渠道没有直接列出官方名的。
-    officials: BTreeMap<&'static str, String>,
+    officials: BTreeMap<Arc<str>, String>,
 }
 
 impl Source {
@@ -682,7 +687,7 @@ impl<'a> Draft<'a> {
 }
 
 impl Routes {
-    pub fn build(config: &Config, pool: &Pool) -> Result<Routes, String> {
+    pub(crate) fn build(config: &Config, pool: &Pool, mut index: Names) -> Result<Routes, String> {
         let mut own: HashMap<&str, &ModelConfig> = HashMap::new();
         for model in &config.models {
             if own.insert(model.name.as_str(), model).is_some() {
@@ -694,6 +699,7 @@ impl Routes {
                 }
             }
         }
+        config.channels.iter().flat_map(|c| &c.discovery.models).for_each(|model| index.learn(bare(model)));
         let mut sources: Vec<Source> = Vec::new();
         // 归到了官方名下的原名：还能请求，但不在模型列表里单独列出。
         let mut folded: BTreeSet<String> = BTreeSet::new();
@@ -702,15 +708,20 @@ impl Routes {
             let accounts: Vec<_> = enabled.filter_map(|a| pool.get(a.id)).collect();
             if !accounts.is_empty() {
                 let models: BTreeSet<String> = channel.discovery.models.iter().map(|m| bare(m).to_owned()).collect();
-                let mut officials = BTreeMap::new();
+                let mut officials: BTreeMap<Arc<str>, String> = BTreeMap::new();
                 for model in &models {
-                    let Some(official) = crate::names::official(model)? else { continue };
-                    if official == model {
+                    let Some(official) = index.official(model) else { continue };
+                    if **official == **model {
                         continue;
                     }
                     folded.insert(model.clone());
-                    if !models.contains(official) {
-                        officials.entry(official).or_insert_with(|| model.clone());
+                    if models.contains(&**official) {
+                        continue;
+                    }
+                    // 几个写法里先用不是免费版的，免费版常常限速。
+                    let better = |old: &String| is_free(old) && !is_free(model);
+                    if officials.get(official).is_none_or(better) {
+                        officials.insert(official.clone(), model.clone());
                     }
                 }
                 sources.push(Source { channel: Arc::new(channel.clone()), accounts, models, officials });
@@ -722,8 +733,9 @@ impl Routes {
         for source in &sources {
             all.extend(source.models.iter().map(String::as_str));
             all.extend(source.channel.aliases.keys().map(String::as_str));
-            all.extend(source.officials.keys().copied());
+            all.extend(source.officials.keys().map(|name| &**name));
         }
+        all.retain(|name| own.contains_key(name) || !index.is_off(name));
         let table = |from: Protocol| {
             let route = |name: &str, asked: &str| match own.get(name) {
                 Some(model) => Draft::new(pool, from, false).by_model(&sources, model, asked),
@@ -758,14 +770,25 @@ impl Routes {
         let tables = Protocol::ALL.map(table);
         let listed = |name: &&&str| !name.ends_with('*') && (own.contains_key(**name) || !folded.contains(**name));
         let names = all.iter().filter(listed).map(|name| (*name).to_owned()).collect();
-        Ok(Routes { tables, names })
+        let own = own.keys().map(|name| (*name).to_owned()).collect();
+        Ok(Routes { tables, names, index, own })
     }
 
-    /// 先找一模一样的名字，再找最长的通配，最后是没写模型列表的渠道。
+    /// 用户停用了这个名字。
+    pub fn is_off(&self, model: &str) -> bool {
+        let model = model.strip_prefix(VIA).unwrap_or(model);
+        self.index.is_off(model) && !self.own.contains(model)
+    }
+
+    /// 先找一模一样的名字，再找最长的通配，最后是没写模型列表的渠道。停用的名字不给后两种。
     pub fn find(&self, protocol: Protocol, model: &str) -> Option<&Route> {
         let table = &self.tables[protocol as usize];
         let pattern = || table.patterns.iter().find(|(start, _)| model.starts_with(start.as_str())).map(|(_, r)| r);
-        let route = table.models.get(model).or_else(pattern).unwrap_or(&table.rest);
+        let route = match table.models.get(model) {
+            Some(route) => route,
+            None if self.is_off(model) => return None,
+            None => pattern().unwrap_or(&table.rest),
+        };
         Some(route).filter(|route| !route.is_empty())
     }
 
@@ -786,7 +809,7 @@ impl Routes {
         for from in [Protocol::Responses, Protocol::Messages] {
             if self.tables[from as usize].rest.logins(req).next().is_some() {
                 let names = official_preset(from).into_iter().flat_map(|p| &p.login_names);
-                all.extend(names.map(String::as_str));
+                all.extend(names.map(String::as_str).filter(|name| !self.is_off(name)));
             }
         }
         all.into_iter().map(str::to_owned).collect()
@@ -927,7 +950,7 @@ mod tests {
             let config = random_config(&mut dice, &secrets);
             let pool = Pool::new(secrets.clone(), upstreams.clone());
             pool.sync(&config.channels);
-            let routes = Routes::build(&config, &pool).expect("routes");
+            let routes = Routes::build(&config, &pool, Names::default()).expect("routes");
             let route = routes.find(Protocol::Messages, "m").expect("route");
             let seats: Vec<&Seat> = route.tiers.iter().flatten().flat_map(|lane| &lane.seats).collect();
             let (mut stated, mut guessed) = (HashSet::new(), HashSet::new());

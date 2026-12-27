@@ -23,13 +23,19 @@
 渠道内别名保留：`aliases = { "sonnet" = "claude-sonnet-x" }`，它只是自动生成一条模型目标。
 
 ## 模型名归类
-中转把同一个型号写成 `DeepSeek-V4-Flash`、`deepseek/deepseek-v4-flash`、`deepseek-v4-flash-free`、`[xx]deepseek-v4-flash-1017`。默认规则在 `assets/names.toml`，价表里主要厂商的型号一条一个正则（`regex-lite`），只在生成配置快照时匹配，请求路径仍是一次查表。匹配是 O(名字数 × 规则数 × 名字长度)。
+中转把同一个型号写成 `DeepSeek-Flash`、`deepseek/deepseek-v4-flash`、`deepseek-flash-free`、`[xx]deepseek-flash-1017`。官方名和价格同一个来源：插件的 `models()` 给出 `[{name, vendor, same}]`，由 `ft-cost` 的价表提供，不另存名字表。插件关掉就不归类。
 
-- 和官方名只差大小写的直接算；否则恰好一条规则匹配才归类，匹配两条的不归类。不认识的名字照原样用。
-- 版本不同不合并（`deepseek-v4-1-flash` 不是 `deepseek-v4-flash`）。带日期的型号价格和不带日期的一样才合并；一个系列里只要有日期版价格不同（如 `gpt-4o`、`qwen-plus`），这个系列就不认任意日期后缀。
-- 客户端用官方名或原名都能请求，模型列表只列官方名和没归类的名字。同一渠道有多个写法时取排序第一个；渠道本来就列出官方名时用官方名。
+- 先洗干净：小写，去掉厂商路径、方括号标签和 `free`，点、下划线、冒号、空格都写成横线。洗完先查表，再试去掉末尾日期的。横线有没有都算同一个，但数字之间的不能少（`gpt-5-6` 不是 `gpt-56`）。
+- 默认正则由官方名生成，例如 `gpt-5.6-sol` 是 `gpt-?5-6-?sol`，只给人看和改。用户写了 `[name."…"] pattern` 才真的跑正则，匹配整个干净的名字；用户的规则在前，同时匹配两条就不归类。
+- 价表里有带日期的版本，又没有用 `same` 说明是同一个模型时，这个名字不认别的日期（如 `gpt-4o`）。版本不同不合并。
+- `deepseek-v4-flash` 和 `deepseek-v4-flash-vision-exp` 归到 `deepseek-flash`。DeepSeek 的价格页（2026-12-28 查）写着这两个旧型号已下线，请求由 DeepSeek-V4.1-Flash-1214 处理，按 Flash 的价格收费。
+- `enabled = false` 停用一个官方名和它的所有写法，请求时回 404。没归类的名字也能这样停用。自己定义的 `[[model]]` 不受影响。
+- 同一渠道有多个写法时，先用官方名，再用不带 `free` 的。
+- 每次尝试记下官方名，存在 `attempt.official`，计价用它。用户给中转的写法单独写过价格时照用户的。SDK 里它在 `RecordView::try_officials`：`TryView` 是数组元素，加字段会让旧插件读错位。
+- `/api/state` 的 `names` 只列渠道里有的和用户改过的。`POST /api/names/preview` 返回 `{models}`。
+- 插件换了价表后送一次 `op::MODELS`，主程序重新归类。
 
-还没做：`[name."…"]` 用户覆盖和开关、停用回 404、`Try` 记官方名并据此计价、`/api/state` 的 `names`/`unnamed`、`POST /api/names/preview`。
+每个不同的名字只归一次类，O(名字长度 × (1 + 用户规则数))，其余是查表。200 个渠道各 2000 个相同的名字时，40 万次出现只归类 2000 次；原来是 40 万 × 316 = 1.26 亿次正则匹配。名字全不相同时是 40 万次归类，没有用户规则就不跑正则。
 
 ## 响应里的模型名
 直通时不改响应里的模型名（改了就不是原样字节，也会骗过降智检测）。转换时写客户端要的名字。
@@ -47,7 +53,7 @@ Codex 的后台任务同样按卡 10 的类别走。
 `[[model]]` 引用不存在的渠道：保存时拒绝并写明；手改文件时整份不生效，旧配置继续用。某层所有目标都不支持客户端协议且转换插件关着：该层视为空。场景指向不存在的模型：保留原模型并在插件错误里显示，不让请求失败。
 
 ## 文件
-`src/route.rs`、`src/config.rs`、`plugins/ft-scene/`、`src/ui.html`。
+`src/route.rs`、`src/names.rs`、`src/config.rs`、`plugins/ft-scene/`、`src/ui.html`。
 
 ## 验收（mock）
 两层转移；同层 2:1 分流；`gpt-*` 命中且精确名优先；五种类别进五个模型；权限只允许 `a` 时请求 `b` 返回 403，场景把 `a` 改成 `b` 时放行；循环引用无法保存；改名后请求其余字节不变。

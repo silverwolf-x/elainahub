@@ -95,10 +95,12 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
     let mut result = Value::Null;
     let mut writes = Vec::new();
     let mut sends = Vec::new();
+    let mut renamed = false;
     for op in sink.ops {
         match op {
             Op::Send(tag, errand) => sends.push((tag, errand)),
             Op::Result(value) => result = value,
+            Op::Models => renamed = true,
             op => writes.push(op),
         }
     }
@@ -109,6 +111,9 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
             Err(e) => Err(format!("写不进日志库：{e}")),
         };
         saved.inspect_err(|why| plugin.complain(why))?;
+    }
+    if renamed {
+        app.rename().inspect_err(|why| plugin.complain(why))?;
     }
     // 先写后发：写不进去就不花钱，回信再快也晚于这次写的行。
     for (tag, errand) in sends {
@@ -249,7 +254,9 @@ fn log(
         login: 0,
         models: Vec::new(),
     };
-    let mut record = RequestRecord::new(req, now_ms(), app.snapshot().plugins.clone());
+    let snapshot = app.snapshot();
+    let official = snapshot.routes.index.official(&model).cloned();
+    let mut record = RequestRecord::new(req, now_ms(), snapshot.plugins.clone());
     record.origin = Some(Origin { plugin: plugin.id().into(), replay_of: errand.replay_of });
     record.tries.push(Try {
         seq: 1,
@@ -265,6 +272,7 @@ fn log(
         duration_ms: 0,
         ttft_ms: None,
         rule: 0,
+        official,
         why: "plugin",
         body_bytes: body.len() as u64,
         req_headers: headers.clone(),

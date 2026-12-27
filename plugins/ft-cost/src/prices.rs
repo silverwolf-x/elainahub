@@ -135,6 +135,11 @@ impl Manual {
         Ok(Manual(all))
     }
 
+    /// 用户给这个写法单独定过价。
+    pub fn has(&self, channel: u32, model: &str) -> bool {
+        self.find(channel, &key(model)).is_some()
+    }
+
     fn find(&self, channel: u32, model: &str) -> Option<Rates> {
         if self.0.is_empty() {
             return None;

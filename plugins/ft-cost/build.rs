@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::{env, fs};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[path = "src/names.rs"]
 mod names;
@@ -70,7 +70,15 @@ fn main() {
     let table: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("价表不是有效的 JSON：{e}"));
     let models = table["models"].as_object().filter(|m| !m.is_empty()).expect("价表里没有模型");
     let mut all = BTreeMap::new();
+    let mut official: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (name, entry) in models {
+        match entry["same"].as_str() {
+            Some(main) if models.contains_key(main) => official.entry(main).or_default().push(name),
+            Some(main) => panic!("{name} 的 same 指向价表里没有的 {main}"),
+            None => {
+                official.entry(name).or_default();
+            }
+        }
         let more = entry["more"].as_array().into_iter().flatten().map(row);
         let rows: Vec<String> = std::iter::once(row(entry)).chain(more).collect();
         let line = format!("&[{}]", rows.join(", "));
@@ -80,8 +88,12 @@ fn main() {
     }
     let rows: String = all.iter().map(|(key, rows)| format!("    ({key:?}, {rows}),\n")).collect();
     let updated = table["updated"].as_str().expect("价表没有 updated");
-    let code =
-        format!("pub static UPDATED: &str = {updated:?};\npub static PRICES: &[(&str, &[Row])] = &[\n{rows}];\n");
+    let official = official.iter().map(|(name, same)| json!({"name": name, "vendor": models[*name]["vendor"], "same": same}));
+    let official = official.collect::<Value>().to_string();
+    let code = format!(
+        "pub static UPDATED: &str = {updated:?};\npub static MODELS: &str = {official:?};\n\
+         pub static PRICES: &[(&str, &[Row])] = &[\n{rows}];\n"
+    );
     let out = Path::new(&env::var("OUT_DIR").expect("cargo sets it")).join("prices.rs");
     fs::write(&out, code).unwrap_or_else(|e| panic!("写不了 {}：{e}", out.display()));
 }

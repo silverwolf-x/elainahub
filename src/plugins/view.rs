@@ -257,7 +257,7 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
 pub fn record<'a>(
     record: &'a Parsed,
     request: &'a RequestView<'a>,
-    (tries, protocols): (&'a [TryView<'a>], &'a [u8]),
+    (tries, protocols, officials): (&'a [TryView<'a>], &'a [u8], &'a [Str<'a>]),
     body: bool,
 ) -> RecordView<'a> {
     let some = |text: &'a str| if text.is_empty() { Str::NONE } else { text.into() };
@@ -279,5 +279,6 @@ pub fn record<'a>(
         request_body: if body { some(&record.request_body) } else { Str::NONE },
         error_body: some(&record.error_body),
         try_protocols: Str::new(protocols),
+        try_officials: List::new(officials),
     }
 }

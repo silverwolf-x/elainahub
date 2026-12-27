@@ -168,6 +168,18 @@ extern "C" fn convert_close<P: Plugin>(_this: This, state: *mut c_void) -> u8 {
     guard(move || drop(state)).map_or(status::PANICKED, |()| status::OK)
 }
 
+extern "C" fn models<P: Plugin>(this: This, out: *const Out) -> u8 {
+    let (plugin, out) = unsafe { (&*this.cast::<P>(), &*out) };
+    let run = || {
+        let list = plugin.models()?;
+        if !list.is_empty() {
+            out.put(op::RESULT, 0, list.as_str().into(), Str::NONE);
+        }
+        Ok(status::OK)
+    };
+    finish(out, guard(run))
+}
+
 /// 没写进 `HOOKS` 的钩子在表里是空的。
 pub const fn vtable<P: Plugin>() -> VTable {
     const fn on<P: Plugin>(bit: u32) -> bool {
@@ -191,6 +203,7 @@ pub const fn vtable<P: Plugin>() -> VTable {
         convert_open: if convert { Some(convert_open::<P>) } else { None },
         convert_event: if convert { Some(convert_event::<P>) } else { None },
         convert_close: if convert { Some(convert_close::<P>) } else { None },
+        models: Some(models::<P>),
     }
 }
 
