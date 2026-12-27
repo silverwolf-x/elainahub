@@ -165,6 +165,10 @@ pub struct Known<'a> {
 /// 短于它的客户端头值不当作凭据去匹配正文，否则 `1` 这样的值会盖掉普通文字。它在头里照样隐藏。
 const MIN_GIVEN: usize = 6;
 
+fn is_scheme(word: &str) -> bool {
+    ["bearer", "basic", "token"].iter().any(|scheme| word.eq_ignore_ascii_case(scheme))
+}
+
 impl<'a> Known<'a> {
     pub fn new(secrets: &'a Secrets, client: [&HeaderMap; 2]) -> Known<'a> {
         let given = client
@@ -178,10 +182,7 @@ impl<'a> Known<'a> {
                     "cookie" => {
                         text.split(';').filter_map(|p| p.split_once('=')).map(|(_, v)| v.trim().into()).collect()
                     }
-                    _ => {
-                        let skip = usize::from(name == "authorization" || name == "proxy-authorization");
-                        text.split_whitespace().skip(skip).map(str::to_owned).collect()
-                    }
+                    _ => text.split_whitespace().filter(|w| !is_scheme(w)).map(str::to_owned).collect(),
                 };
                 parts.into_iter().chain([text])
             })
