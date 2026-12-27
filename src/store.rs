@@ -725,8 +725,7 @@ pub fn next_id() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let floor = (now_ms().max(0) as u64) << 10;
     let next = |last: u64| (last + 1).max(floor);
-    let last = LAST.fetch_update(Relaxed, Relaxed, |last| Some(next(last))).unwrap_or_else(|last| last);
-    next(last)
+    next(LAST.update(Relaxed, Relaxed, next))
 }
 
 // 公历换算用 Howard Hinnant 的 civil_from_days 算法。

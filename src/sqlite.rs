@@ -123,9 +123,7 @@ impl Db {
     pub fn exec(&self, sql: &str) -> Result<(), DbError> {
         let sql = c_text(sql)?;
         // SAFETY: the handle is open and `sql` outlives the call.
-        self.check(unsafe {
-            ffi::sqlite3_exec(self.0, sql.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null_mut())
-        })
+        self.check(unsafe { ffi::sqlite3_exec(self.0, sql.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null_mut()) })
     }
 
     pub fn prepare(&self, sql: &str) -> Result<Stmt<'_>, DbError> {
@@ -185,9 +183,7 @@ pub struct Stmt<'a> {
 impl Stmt<'_> {
     /// `at` 从 1 开始。值会被复制。
     pub fn bind(&mut self, at: i32, value: Value<'_>) -> Result<(), DbError> {
-        let len = |n: usize| {
-            c_int::try_from(n).map_err(|_| DbError { code: TOO_BIG, message: "值太大".into() })
-        };
+        let len = |n: usize| c_int::try_from(n).map_err(|_| DbError { code: TOO_BIG, message: "值太大".into() });
         // SAFETY: the statement is live; SQLite copies text and blobs before returning (TRANSIENT).
         let code = unsafe {
             match value {

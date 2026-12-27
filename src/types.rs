@@ -238,11 +238,19 @@ pub enum AccountStatus {
     /// 达到并发或每分钟上限。
     Full,
     Refreshing,
-    Cooling { until_ms: i64, rule: u8, reason: String },
+    Cooling {
+        until_ms: i64,
+        rule: u8,
+        reason: String,
+    },
     /// 刷新令牌失效，要重新登录。
-    NeedsLogin { reason: String },
+    NeedsLogin {
+        reason: String,
+    },
     /// 上游明确说账号被限制或停用。
-    Restricted { reason: String },
+    Restricted {
+        reason: String,
+    },
 }
 
 /// 上游自报的一个额度窗口。
@@ -575,7 +583,15 @@ pub struct ImportReport {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum LoginStatus {
     /// 等用户在浏览器里完成。
-    Waiting { url: String, expires_at_ms: i64, listening: bool },
-    Done { account: u32 },
-    Failed { reason: String },
+    Waiting {
+        url: String,
+        expires_at_ms: i64,
+        listening: bool,
+    },
+    Done {
+        account: u32,
+    },
+    Failed {
+        reason: String,
+    },
 }
