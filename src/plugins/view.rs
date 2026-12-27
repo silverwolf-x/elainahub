@@ -167,6 +167,7 @@ fn tokens(usage: &Usage, state: UsageState) -> Tokens {
             UsageState::Partial => 1,
             UsageState::Missing => 2,
         },
+        reported: 0,
         input: usage.input,
         cache_read: usage.cache_read,
         cache_write: usage.cache_write,
@@ -221,7 +222,10 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             duration_ms: t.duration_ms,
             ttft_ms: f.ttft_ms.unwrap_or(u32::MAX),
             body_bytes: f.body_bytes,
-            tokens: tokens(&t.usage, t.usage_state),
+            tokens: Tokens {
+                reported: u8::from(f.cache_read.is_some()) | u8::from(f.reasoning_tokens.is_some()) << 1,
+                ..tokens(&t.usage, t.usage_state)
+            },
             model_sent: f.model_sent.as_str().into(),
             model_head: text(f.model_hdr.as_deref()),
             model_first: text(f.model_first.as_deref()),
