@@ -43,6 +43,7 @@ function checkBox() {
   const model = now('model', models);
   const methods = [['audio', t('音频')], ['top_p', 'top_p'], ['both', t('两种都测')]];
   const method = now('method', methods);
+  const blocked = codex && guard.data?.items.find(one => String(one.account_id) === account)?.blocked;
   const sends = codex ? (method === 'both' ? 2 : 1) : kind === 'ft-anchor' ? 40 : 1;
   const key = 'check-' + kind;
   const start = () => run(key, async () => {
@@ -85,7 +86,8 @@ function checkBox() {
     h('div.row', pick('kind', t('查什么'), kinds), channelOptions.length > 0 && [pick('channel', t('渠道'), channelOptions), pick('account', t('账号'), accounts), codex ? pick('method', t('方法'), methods) : pick('model', t('模型'), models)]),
     codex && guard.error && h('p.err.wrap', t('读取失败：{0}', guard.error)),
     !channelOptions.length && !(codex && !guard.data) && h('p.dim', codex ? t('没有可以检测的 Codex 账号') : t('还没有渠道')),
-    h('div.row', h('button.primary', { disabled: !account || busy(key), onclick: start }, busy(key) ? t('正在测…') : t('开始检测')), h('span.sub', t('会发 {0} 个请求', sends))),
+    h('div.row', h('button.primary', { disabled: !account || !!blocked || busy(key), onclick: start }, busy(key) ? t('正在测…') : t('开始检测')), h('span.sub', t('会发 {0} 个请求', sends))),
+    blocked && h('p.dim.wrap', t(blocked)),
     trouble(key),
     done && h('div.tight',
       done.text && h('span.wrap', done.text),
@@ -96,7 +98,7 @@ function checkBox() {
         go('requests');
       } }, t('看请求记录')))));
 }
-const guardState = value => ({ clear: t('正常'), suspect: t('可疑'), degraded: t('像是降智了') })[value] || t('还不知道');
+const guardState = value => ({ clear: t('没有降智'), suspect: t('可疑'), degraded: t('降智了') })[value] || t('还没测');
 
 const GROUPS = () => [['detect', t('检测类')], ['route', t('选路')], ['convert', t('转换')], ['cost', t('计费')], ['record', t('记录')], ['notify', t('通知')], ['client', t('客户端')], [undefined, t('其他')]];
 // 网关正常运转要靠它们，平时不用管，收在最后一行里。
@@ -113,10 +115,10 @@ function pluginRow(plugin) {
 
 // 降智检测记下的状态变化用的是内部名字，这里换成话。
 function eventText(text) {
-  const found = /^账号 (\d+)：(unknown|clear|suspect|degraded) → (unknown|clear|suspect|degraded)$/.exec(text || '');
+  const found = /^账号 (\d+)：(手动放回，)?(unknown|clear|suspect|degraded) → (unknown|clear|suspect|degraded)$/.exec(text || '');
   if (!found) return text;
-  const words = { unknown: t('没有检测过'), clear: t('未见降智'), suspect: t('可疑，等复测'), degraded: t('有降智特征，已避开') };
-  return t('账号 {0}：{1} → {2}', found[1], words[found[2]], words[found[3]]);
+  const said = t('账号 {0}：{1} → {2}', found[1], guardState(found[3]), guardState(found[4]));
+  return found[2] ? t('{0}（手动放回）', said) : said;
 }
 
 const eventLines = (key, events) => paged(key, [...events].sort((a, b) => b.time_ms - a.time_ms), event => h('p.wrap', { class: event.kind === 'error' ? 'err' : '' },
