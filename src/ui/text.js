@@ -666,6 +666,8 @@ function t(text, ...parts) {
 // 后端拼好发来的中文句子。{0} 是任意内容（里面还是这些句子就接着换），{#} 只认数字。
 // 只换这张表里写着的整句：用户起的名字和上游写的话原样留着。
 const RELAYED = {
+  '{0} 分钟内出错 {1} 次，已自动停用。最后一次：{2}': 'Failed {1} times within {0} min and was stopped. Last: {2}',
+  '还没有运行，再点一次启用': 'Not running yet; enable it again',
   '冷却中': 'cooling down',
   '插件已停用，不再代发请求': 'The plugin is stopped and sends no more requests',
   '取 {0} 失败：{1}': 'Fetching {0} failed: {1}',
