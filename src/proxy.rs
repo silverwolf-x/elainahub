@@ -1,12 +1,14 @@
 //! 转发、故障转移和响应旁路。
-//! 请求路径的开销是 O(请求体) 时间（一次扫描，改名时一次拷贝），旁路每请求 O(1) 额外空间。
+//! 请求体边收边发：找到 `model` 就选渠道并开始发送。时间 O(请求体)，旁路每请求 O(1) 额外空间。
+//! 日志的整理（提取用量、脱敏）推迟到写线程。
+use std::io;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
@@ -15,14 +17,14 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 
 use crate::App;
 use crate::config::{Candidate, Snapshot, Upstream};
-use crate::scan;
+use crate::scan::{self, Found, ModelScan};
 use crate::server::{Body, gateway_error};
 use crate::store::Store;
 use crate::types::{Protocol, Record, Usage};
+use crate::upload::Upload;
 
 const HEAD: usize = 4 * 1024;
 const TAIL: usize = 16 * 1024;
-const MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_ERROR: usize = 300;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -89,55 +91,78 @@ fn millis(since: Instant) -> u32 {
 /// 一个请求的记录。无论正常结束、出错还是客户端断开，都在 Drop 里提交一次。
 struct Log {
     store: Store,
-    record: Option<Record>,
+    entry: Option<Entry>,
+}
+
+struct Entry {
+    record: Record,
     start: Instant,
     head: Vec<u8>,
     tail: Vec<u8>,
-    sent_model: String,
-    secrets: [String; 2],
+    snapshot: Arc<Snapshot>,
+    /// 最近一次尝试的上游和改过的模型名。
+    upstream: Option<Arc<Upstream>>,
+    rename: Option<Arc<str>>,
+    req_headers: HeaderMap,
+    res_headers: HeaderMap,
 }
 
 impl Log {
+    fn entry(&mut self) -> &mut Entry {
+        self.entry.as_mut().expect("entry is only taken in drop")
+    }
+
     fn record(&mut self) -> &mut Record {
-        self.record.as_mut().expect("record is only taken in drop")
+        &mut self.entry().record
     }
 
     fn tap(&mut self, chunk: &[u8]) {
-        let start = self.start;
-        let record = self.record();
-        if record.ttft_ms == 0 {
-            record.ttft_ms = millis(start).max(1);
+        let entry = self.entry();
+        if entry.record.ttft_ms == 0 {
+            entry.record.ttft_ms = millis(entry.start).max(1);
         }
-        let room = HEAD - self.head.len();
-        self.head.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let room = HEAD - entry.head.len();
+        entry.head.extend_from_slice(&chunk[..chunk.len().min(room)]);
         if chunk.len() >= TAIL {
-            self.tail.clear();
-            self.tail.extend_from_slice(&chunk[chunk.len() - TAIL..]);
+            entry.tail.clear();
+            entry.tail.extend_from_slice(&chunk[chunk.len() - TAIL..]);
         } else {
-            self.tail.extend_from_slice(chunk);
-            if self.tail.len() > 2 * TAIL {
-                self.tail.drain(..self.tail.len() - TAIL);
+            entry.tail.extend_from_slice(chunk);
+            if entry.tail.len() > 2 * TAIL {
+                entry.tail.drain(..entry.tail.len() - TAIL);
             }
         }
+    }
+}
+
+impl Entry {
+    fn finish(self) -> Record {
+        let mut record = self.record;
+        let upstream_key = self.upstream.as_ref().map_or("", |u| u.key.as_str());
+        let secrets = [upstream_key, self.snapshot.client_key.as_str()];
+        record.req_headers = loggable(&self.req_headers, &secrets[1..]);
+        record.res_headers = loggable(&self.res_headers, &secrets);
+        let tail = &self.tail[self.tail.len().saturating_sub(TAIL)..];
+        if (200..300).contains(&record.status) {
+            record.usage = scan::usage(&self.head, tail);
+            if let Some(model) = scan::reported_model(&self.head, tail) {
+                let sent = self.rename.as_deref().unwrap_or(&record.model);
+                record.model_mismatch = !sent.is_empty() && !scan::same_model(sent, &model);
+                record.reported_model = model;
+            }
+        } else if record.error.is_empty() && !self.head.is_empty() {
+            record.error = String::from_utf8_lossy(&self.head).into_owned();
+        }
+        record.error = redact(record.error, &secrets);
+        record
     }
 }
 
 impl Drop for Log {
     fn drop(&mut self) {
-        let Some(mut record) = self.record.take() else { return };
-        record.duration_ms = millis(self.start);
-        let tail = &self.tail[self.tail.len().saturating_sub(TAIL)..];
-        if (200..300).contains(&record.status) {
-            record.usage = scan::usage(&self.head, tail);
-            if let Some(model) = scan::reported_model(&self.head, tail) {
-                record.model_mismatch = !self.sent_model.is_empty() && !scan::same_model(&self.sent_model, &model);
-                record.reported_model = model;
-            }
-        } else if record.error.is_empty() && !self.head.is_empty() {
-            let text = String::from_utf8_lossy(&self.head).into_owned();
-            record.error = redact(text, &[&self.secrets[0], &self.secrets[1]]);
-        }
-        self.store.submit(record);
+        let Some(mut entry) = self.entry.take() else { return };
+        entry.record.duration_ms = millis(entry.start);
+        self.store.submit(move || entry.finish());
     }
 }
 
@@ -153,6 +178,9 @@ impl Tap {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     self.log.tap(data);
+                } else {
+                    // 尾部字段是最后一帧，hyper 发完就不再轮询。
+                    self.log.record().aborted = false;
                 }
             }
             Poll::Ready(Some(Err(e))) => {
@@ -257,21 +285,10 @@ fn usable<'a>(app: &App, all: &'a [Candidate]) -> Vec<&'a Candidate> {
     ready
 }
 
-/// 请求体里的模型名及其字节范围，或 Gemini 路径里的模型名。
-fn requested_model(protocol: Protocol, path: &str, body: &[u8]) -> Option<(String, std::ops::Range<usize>)> {
-    if protocol == Protocol::Gemini {
-        let start = "/models/".len();
-        let end = path.rfind(':')?;
-        return Some((path.get(start..end)?.to_owned(), start..end));
-    }
-    let range = scan::find_model(body)?;
-    let raw = &body[range.clone()];
-    let name = if raw.contains(&b'\\') {
-        serde_json::from_slice(&body[range.start - 1..=range.end]).ok()?
-    } else {
-        std::str::from_utf8(raw).ok()?.to_owned()
-    };
-    Some((name, range))
+/// 把模型名写成 JSON 字符串的内容（不含引号）。
+fn escaped(name: &str) -> Bytes {
+    let quoted = Bytes::from(serde_json::Value::from(name).to_string());
+    quoted.slice(1..quoted.len() - 1)
 }
 
 pub(crate) async fn forward(
@@ -281,18 +298,52 @@ pub(crate) async fn forward(
     path: String,
     request: Request<Incoming>,
 ) -> Response<Body> {
-    let (parts, body) = request.into_parts();
-    let body = match Limited::new(body, MAX_BODY).collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(e) => {
-            return gateway_error(StatusCode::PAYLOAD_TOO_LARGE, &format!("读取请求体失败：{e}"));
-        }
-    };
     let start = Instant::now();
     let mut mark = start;
     let mut gateway_time = Duration::ZERO;
+    let (parts, body) = request.into_parts();
 
-    let found = requested_model(protocol, &path, &body);
+    let unread = |e: io::Error| {
+        let status = match e.kind() {
+            io::ErrorKind::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        gateway_error(status, &format!("读取请求体失败：{e}"))
+    };
+    let upload = match Upload::new(body) {
+        Ok(upload) => upload,
+        Err(e) => return unread(e),
+    };
+    let mut found: Option<(String, Range<usize>)> = None;
+    let mut searching = protocol != Protocol::Gemini;
+    if !searching {
+        let name = "/models/".len()..path.rfind(':').unwrap_or(0);
+        found = path.get(name.clone()).map(|model| (model.to_owned(), name));
+    }
+    let mut scan = ModelScan::default();
+    loop {
+        gateway_time += mark.elapsed();
+        let received = upload.next().await;
+        mark = Instant::now();
+        match received {
+            None => break,
+            Some(Err(e)) => return unread(e),
+            Some(Ok(chunk)) if searching => match scan.feed(&chunk) {
+                Found::More => {}
+                Found::Absent => searching = false,
+                Found::Model(name, range) => {
+                    found = Some((name, range));
+                    searching = false;
+                }
+            },
+            Some(Ok(_)) => {}
+        }
+        // 长度未知的请求体收完再发，上游就总能拿到 content-length。
+        if !searching && upload.sized() {
+            break;
+        }
+    }
+
     let model = found.as_ref().map_or("", |(name, _)| name.as_str());
     let table = &snapshot.tables[protocol as usize];
     let subpath = path.trim_start_matches('/').contains('/') && protocol != Protocol::Chat;
@@ -304,64 +355,65 @@ pub(crate) async fn forward(
 
     let mut log = Log {
         store: app.store.clone(),
-        record: Some(Record {
-            time_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
-            protocol,
-            channel: String::new(),
-            model: model.to_owned(),
-            reported_model: String::new(),
-            model_mismatch: false,
-            status: 0,
-            attempts: 0,
-            stream: false,
-            aborted: true,
-            gw_us: 0,
-            ttft_ms: 0,
-            duration_ms: 0,
-            usage: Usage::default(),
-            error: String::new(),
-            req_headers: loggable(&parts.headers, &[&snapshot.client_key]),
-            res_headers: Vec::new(),
+        entry: Some(Entry {
+            record: Record {
+                time_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
+                protocol,
+                channel: String::new(),
+                model: model.to_owned(),
+                reported_model: String::new(),
+                model_mismatch: false,
+                status: 0,
+                attempts: 0,
+                stream: false,
+                aborted: true,
+                gw_us: 0,
+                ttft_ms: 0,
+                duration_ms: 0,
+                usage: Usage::default(),
+                error: String::new(),
+                req_headers: Vec::new(),
+                res_headers: Vec::new(),
+            },
+            start,
+            head: Vec::new(),
+            tail: Vec::new(),
+            snapshot: snapshot.clone(),
+            upstream: None,
+            rename: None,
+            req_headers: parts.headers,
+            res_headers: HeaderMap::new(),
         }),
-        start,
-        head: Vec::new(),
-        tail: Vec::new(),
-        sent_model: String::new(),
-        secrets: [snapshot.client_key.clone(), String::new()],
+    };
+    let reject = |mut log: Log, status: StatusCode, message: String| {
+        let entry = log.entry();
+        entry.record.status = status.as_u16();
+        entry.record.aborted = false;
+        entry.record.error.clone_from(&message);
+        gateway_error(status, &message)
     };
 
     let usable = usable(&app, candidates);
     let Some(last) = usable.len().checked_sub(1) else {
-        let message = format!("没有渠道提供模型 {model}");
-        let record = log.record();
-        record.status = 404;
-        record.aborted = false;
-        record.error = redact(message.clone(), &[&snapshot.client_key]);
-        return gateway_error(StatusCode::NOT_FOUND, &message);
+        return reject(log, StatusCode::NOT_FOUND, format!("没有渠道提供模型 {model}"));
     };
 
     for (index, candidate) in usable.into_iter().enumerate() {
         let upstream = &candidate.upstream;
         let mut send_path = path.clone();
-        let mut send_body = body.clone();
-        if let (Some(rename), Some((_, range))) = (&candidate.rename, &found) {
+        let mut rename = None;
+        if let (Some(name), Some((_, range))) = (&candidate.rename, &found) {
             if protocol == Protocol::Gemini {
-                send_path.replace_range(range.clone(), rename);
+                send_path.replace_range(range.clone(), name);
             } else {
-                let quoted = serde_json::Value::from(&**rename).to_string();
-                let escaped = &quoted[1..quoted.len() - 1];
-                let mut spliced = Vec::with_capacity(body.len() + escaped.len());
-                spliced.extend_from_slice(&body[..range.start]);
-                spliced.extend_from_slice(escaped.as_bytes());
-                spliced.extend_from_slice(&body[range.end..]);
-                send_body = Bytes::from(spliced);
+                rename = Some((range, escaped(name)));
             }
         }
-        log.sent_model = candidate.rename.as_deref().unwrap_or(model).to_owned();
-        log.secrets[1].clone_from(&upstream.key);
-        let record = log.record();
-        record.channel.clone_from(&upstream.name);
-        record.attempts = u8::try_from(index + 1).unwrap_or(u8::MAX);
+        let entry = log.entry();
+        entry.upstream = Some(upstream.clone());
+        entry.rename.clone_from(&candidate.rename);
+        entry.record.channel.clone_from(&upstream.name);
+        entry.record.attempts = u8::try_from(index + 1).unwrap_or(u8::MAX);
 
         let uri = match upstream_uri(&upstream.prefix, &send_path, parts.uri.query()) {
             Ok(uri) => uri,
@@ -370,17 +422,13 @@ pub(crate) async fn forward(
                 if index < last {
                     continue;
                 }
-                let record = log.record();
-                record.status = 502;
-                record.aborted = false;
-                record.error = redact(message.clone(), &[&upstream.key]);
-                return gateway_error(StatusCode::BAD_GATEWAY, &message);
+                return reject(log, StatusCode::BAD_GATEWAY, message);
             }
         };
-        let mut outgoing = Request::new(Full::new(send_body));
+        let mut outgoing = Request::new(upload.attempt(rename, index == last));
         *outgoing.method_mut() = parts.method.clone();
         *outgoing.uri_mut() = uri;
-        *outgoing.headers_mut() = upstream_headers(&parts.headers, protocol, upstream);
+        *outgoing.headers_mut() = upstream_headers(&entry.req_headers, protocol, upstream);
 
         gateway_time += mark.elapsed();
         let sent = tokio::time::timeout(HEADER_TIMEOUT, app.client.request(outgoing)).await;
@@ -389,20 +437,22 @@ pub(crate) async fn forward(
         let response = match sent {
             Ok(Ok(response)) => response,
             failed => {
+                // 客户端中途断开：不算渠道失败，也没有完整内容可以重试。状态留 0，表示没等到响应。
+                if let Some(reason) = upload.failed() {
+                    let message = format!("读取请求体失败：{reason}");
+                    log.record().error.clone_from(&message);
+                    return gateway_error(StatusCode::BAD_REQUEST, &message);
+                }
                 let message = match failed {
                     Ok(Err(e)) => format!("上游连接失败：{}", error_chain(&e)),
                     _ => "等待上游响应超时".to_owned(),
                 };
-                let message = redact(message, &[&upstream.key, &snapshot.client_key]);
                 app.health.failure(upstream.id, 0, None);
                 if index < last {
                     continue;
                 }
-                let record = log.record();
-                record.status = 502;
-                record.aborted = false;
-                record.error.clone_from(&message);
-                return gateway_error(StatusCode::BAD_GATEWAY, &message);
+                let message = redact(message, &[&upstream.key, &snapshot.client_key]);
+                return reject(log, StatusCode::BAD_GATEWAY, message);
             }
         };
 
@@ -422,15 +472,15 @@ pub(crate) async fn forward(
 
         let event_stream =
             head.headers.get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
-        let res_headers = loggable(&head.headers, &[&upstream.key, &snapshot.client_key]);
+        let entry = log.entry();
+        entry.res_headers.clone_from(&head.headers);
         for name in HOP_BY_HOP {
             head.headers.remove(name);
         }
         gateway_time += mark.elapsed();
-        let record = log.record();
+        let record = &mut entry.record;
         record.status = status;
         record.stream = event_stream || path.ends_with(":streamGenerateContent");
-        record.res_headers = res_headers;
         record.gw_us = u32::try_from(gateway_time.as_micros()).unwrap_or(u32::MAX);
         return Response::from_parts(head, Body::Proxied(Box::new(Tap { inner, log })));
     }
