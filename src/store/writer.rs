@@ -42,7 +42,7 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 第 n 项把核心表从版本 n 升到 n + 1。只增不改。
-const SCHEMA: [&str; 4] = [
+const SCHEMA: [&str; 5] = [
     "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE request (
@@ -107,6 +107,10 @@ ALTER TABLE request ADD COLUMN replay_of INTEGER;
     "
 ALTER TABLE request ADD COLUMN origin TEXT;
 ALTER TABLE request ADD COLUMN host TEXT;
+",
+    // 发出的模型名归到的官方名。没有归类和旧记录是空的。
+    "
+ALTER TABLE attempt ADD COLUMN official TEXT;
 ",
 ];
 
@@ -414,7 +418,7 @@ impl<'a> Inserts<'a> {
                  ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)",
             )?,
             attempt: tx.cached(
-                "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             )?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
@@ -486,6 +490,7 @@ impl<'a> Inserts<'a> {
                 f,
                 Value::Int(state_code(t.usage_state)),
                 Value::Int(t.protocol as i64),
+                t.official.as_deref().map_or(Value::Null, Value::Text),
             ])?;
         }
         if !keep_headers {

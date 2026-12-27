@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use elaina_plugin::outcome;
+use elainahub::Gateway;
 use elainahub::config::FeatureConfig;
 use elainahub::cost::{self, CostState};
 use elainahub::parse::{Parsed, parse};
@@ -18,8 +19,11 @@ use elainahub::types::{
     Protocol, ReqFacts, RequestFilter, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
     UsageState,
 };
-use hyper::HeaderMap;
+use elainahub::upstream::http_client;
+use http_body_util::BodyExt;
+use hyper::{HeaderMap, Request};
 use serde_json::{Value, json};
+use tokio::runtime::Runtime;
 
 const HOUR: i64 = 3_600_000;
 
@@ -54,6 +58,7 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         protocol: Protocol::Chat,
         transport: Transport::Sse,
         model_sent: model.into(),
+        official: None,
         status: 200,
         duration_ms: 5,
         ttft_ms: Some(1),
@@ -68,6 +73,61 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         losses: Vec::new(),
     });
     record
+}
+
+/// 归错了就按别人的价收钱。走真实的网关：渠道列出这些写法，看 `/api/state` 归到谁。
+fn names_fold_to_the_priced_model(dir: &Path) {
+    let folded = [
+        ("deepseek-v4-flash", "deepseek-flash"),
+        ("DeepSeek-V4.1-Flash", "deepseek-flash"),
+        ("deepseek-ai/DeepSeek-Flash", "deepseek-flash"),
+        ("[官转]claude-sonnet-4-5", "claude-sonnet-4-5"),
+        ("claude-opus-4-5-20251101-thinking", "claude-opus-4-5"),
+        ("openai/gpt-5.2-2025-12-11", "gpt-5.2"),
+        // 单独的型号，价格不同，不能并。
+        ("qwen3-next-80b-a3b-thinking", "qwen3-next-80b-a3b-thinking"),
+        // 价表里没有，不能猜。
+        ("gemini-3-pro-preview", ""),
+    ];
+    std::fs::create_dir_all(dir).expect("dir");
+    // 代理连不上，下载不到新价表，只用内嵌的那份。
+    std::fs::write(dir.join("config.toml"), "[server]\nproxy = \"http://127.0.0.1:9\"\n").expect("config");
+    let gateway = Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start");
+    let url = gateway.url();
+    let (base, token) = url.split_once("/#t=").expect("url");
+    let rt = Runtime::new().expect("runtime");
+    let ask = |method: &str, path: &str, body: String| -> Value {
+        let request = Request::builder().method(method).uri(format!("{base}{path}")).header("x-elaina-admin", token);
+        let request = request.body(Bytes::from(body).into()).expect("request");
+        rt.block_on(async {
+            let response = http_client().request(request).await.expect("send");
+            let status = response.status();
+            let body = response.into_body().collect().await.expect("read").to_bytes();
+            assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+            serde_json::from_slice(&body).expect("json")
+        })
+    };
+    let channel = json!({
+        "name": "relay", "base_url": "http://127.0.0.1:9", "key": "sk-relay-test",
+        "discovery": {
+            "base_url": "http://127.0.0.1:9", "vendor": "other", "models": folded.map(|(sent, _)| sent), "quota": [],
+            "hidden_tokens": null, "latency_ms": null, "checked_at_ms": 0,
+            "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": ""}]
+        }
+    });
+    ask("POST", "/api/upstreams", channel.to_string());
+    let state = ask("GET", "/api/state", String::new());
+    let mut got = BTreeMap::new();
+    for name in state["names"].as_array().expect("names") {
+        for member in name["members"].as_array().expect("members") {
+            got.insert(member["model"].as_str().expect("model"), name["official"].as_str().expect("official"));
+        }
+    }
+    for one in state["unnamed"].as_array().expect("unnamed") {
+        got.insert(one["model"].as_str().expect("model"), "");
+    }
+    assert_eq!(got, BTreeMap::from(folded));
+    gateway.shutdown();
 }
 
 #[test]
@@ -162,6 +222,13 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let cells = "SELECT n FROM ft_cost_hourly WHERE model = 'by-hand' ORDER BY hour";
     assert_eq!(db.rows(cells, &[], |r| r.int(0)).expect("cells"), [5, 7]);
 
+    // 中转的写法按官方名计价：claude-sonnet-4-5 也是 3/15/0.3。
+    let mut relay = record(11, "[官转]claude-sonnet-4-5", samples[0].0, &plugins);
+    relay.tries[0].official = Some("claude-sonnet-4-5".into());
+    save(&parse(relay, &secrets, &rules));
+    let last = "SELECT cost_nano FROM ft_cost ORDER BY time_ms DESC LIMIT 1";
+    assert_eq!(db.int(last, &[]).expect("relay"), 2_670_000);
+
     drop(db);
 
     // 从写进日志库到接口读出来：账单各行加起来就是那个请求的钱，按小时、模型、渠道汇总也都等于各请求之和。
@@ -214,10 +281,13 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(items.iter().filter(|r| r.cost_state == CostState::Unpriced).count(), 1);
     assert_eq!((nano(items[0].cost_usd.expect("moved")), nano(items[1].cost_usd.expect("tiny"))), (5_340_000, 5));
     assert!(notes.contains("长上下文价"), "{notes}");
+    // 两个写法归到同一个名字，并成一行。
+    let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Client] {
         let range = (items[0].time_ms - HOUR, items[0].time_ms);
-        let mut rows = store.usage(by, range.0, range.1).expect("usage");
-        store.read(|db| cost::usage(db, &plugins, by, range, &mut rows)).expect("cost");
+        let mut rows = store.usage(by, range, &rename).expect("usage");
+        store.read(|db| cost::usage(db, &plugins, by, range, &rename, &mut rows)).expect("cost");
+        assert_eq!(rows.iter().map(|r| r.requests).sum::<u64>(), count as u64, "{by:?}");
         let sum: i64 = rows.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum();
         assert_eq!((sum, rows.iter().filter_map(|r| r.unpriced).sum::<u64>()), (spent, 1), "{by:?}");
     }
@@ -227,5 +297,6 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert!(items.iter().all(|r| r.cost_usd.is_none() && r.cost_state == CostState::Off));
 
     drop(store);
+    names_fold_to_the_priced_model(&dir.join("gateway"));
     std::fs::remove_dir_all(&dir).expect("clean");
 }

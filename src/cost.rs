@@ -149,13 +149,14 @@ fn total(row: &Stmt<'_>, at: i32) -> Total {
     Total { usd: (real(row, at + 1) > unpriced).then(|| real(row, at) / NANO), unpriced: unpriced as u64 }
 }
 
-/// 给用量汇总的每一行填上花费。花费按每次尝试记，用量记在最后一次上，
+/// 给用量汇总的每一行填上花费，`rename` 要和取用量时的一样。花费按每次尝试记，用量记在最后一次上，
 /// 所以换过渠道或模型的请求会让花费多出几格；那几格单独成行，合计才不会少。
 pub fn usage(
     db: &Db,
     plugins: &Plugins,
     by: UsageBy,
     (from_ms, to_ms): (i64, i64),
+    rename: &dyn Fn(String) -> String,
     rows: &mut Vec<UsageRow>,
 ) -> Result<(), DbError> {
     if !on(db, plugins)? {
@@ -167,18 +168,20 @@ pub fn usage(
          FROM ft_cost_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {key} ORDER BY {key}"
     );
     let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
-    let costs = db.rows(&sql, &hours, |r| (r.text(0), r.text(1), total(r, 2)))?;
+    let costs = db.rows(&sql, &hours, |r| (rename(r.text(0)), r.text(1), total(r, 2)))?;
     let mut at: HashMap<String, usize> = HashMap::with_capacity(rows.len());
     for (n, row) in rows.iter_mut().enumerate() {
         row.unpriced = Some(0);
         at.insert(row.key.clone(), n);
     }
     for (key, name, cost) in costs {
-        let n = at.get(&key).copied().unwrap_or_else(|| {
+        let n = *at.entry(key.clone()).or_insert_with(|| {
             rows.push(UsageRow { key, name, ..UsageRow::default() });
             rows.len() - 1
         });
-        (rows[n].cost_usd, rows[n].unpriced) = (cost.usd, Some(cost.unpriced));
+        let row = &mut rows[n];
+        row.cost_usd = [row.cost_usd, cost.usd].into_iter().flatten().reduce(|a, b| a + b);
+        row.unpriced = Some(row.unpriced.unwrap_or_default() + cost.unpriced);
     }
     Ok(())
 }

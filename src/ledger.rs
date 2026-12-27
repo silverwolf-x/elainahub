@@ -66,7 +66,9 @@ impl<'a> Payer<'a> {
             login: 0,
             models: Vec::new(),
         };
-        let mut record = RequestRecord::new(req, now_ms(), self.app.snapshot().plugins.clone());
+        let snapshot = self.app.snapshot();
+        let official = snapshot.routes.index.official(&model).cloned();
+        let mut record = RequestRecord::new(req, now_ms(), snapshot.plugins.clone());
         record.origin = self.origin.clone();
         // 渠道没保存时这把密钥还不在保险箱里，靠它遮住上游的回显。
         record.credentials = headers.clone();
@@ -83,6 +85,7 @@ impl<'a> Payer<'a> {
             duration_ms: 0,
             ttft_ms: None,
             rule: 0,
+            official,
             why: self.origin.name(),
             body_bytes: body.len() as u64,
             req_headers: headers.clone(),

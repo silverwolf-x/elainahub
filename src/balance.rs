@@ -1,5 +1,8 @@
 //! 渠道余额：每种接口登记一行，写明怎么认、取哪个地址、怎么读。查余额不花钱，不记请求。
 //! 一次读取最多按表发几个 GET，和模型数、请求量无关。
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+
 use bytes::Bytes;
 use hyper::Method;
 use hyper::header::HeaderMap;
@@ -18,6 +21,8 @@ pub struct Balance {
     pub used: Option<f64>,
     pub total: Option<f64>,
     pub currency: String,
+    /// 剩得不多：不到 1 美元或 7 元，或不到已知总额的 5%。给“要留意的账号”用。
+    pub low: bool,
     pub unlimited: bool,
     /// 读成功的接口，下次先试它。
     pub source: &'static str,
@@ -86,11 +91,12 @@ fn openrouter(body: &Value) -> Option<Balance> {
     Some(Balance { used, total: amount(limit), ..money(left, "USD") })
 }
 
-/// new-api 给的是额度单位，500000 合 1 美元（common/constants.go:22）。
-/// 站点可以改这个数（/api/status 的 quota_per_unit），改过的站这里会算偏。
+/// new-api 给的是额度单位，默认 500000 合 1 美元（common/constants.go:22）。
+const DEFAULT_PER_UNIT: f64 = 500_000.0;
+
 fn new_api(body: &Value) -> Option<Balance> {
     let data = body.get("data")?;
-    let usd = |name: &str| data.get(name).and_then(amount).map(|n| n / 500_000.0);
+    let usd = |name: &str| data.get(name).and_then(amount).map(|n| n / DEFAULT_PER_UNIT);
     let used = usd("total_used");
     if data.get("unlimited_quota")?.as_bool()? {
         return Some(Balance { used, unlimited: true, currency: "USD".into(), ..Balance::default() });
@@ -106,6 +112,41 @@ fn sub2api(body: &Value) -> Option<Balance> {
         return Some(Balance { unlimited: true, currency: currency.to_owned(), ..Balance::default() });
     }
     Some(money(left, currency))
+}
+
+fn low(found: &Balance) -> bool {
+    let Some(left) = found.left else { return false };
+    let floor = match found.currency.as_str() {
+        "USD" => 1.0,
+        "CNY" => 7.0,
+        _ => 0.0,
+    };
+    left < floor || found.total.is_some_and(|total| total > 0.0 && left < total * 0.05)
+}
+
+/// new-api 站点可以改“多少额度合 1 美元”，读到一次就记住。
+static PER_UNIT: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(Mutex::default);
+
+async fn per_unit(client: &HttpClient, base: &str) -> Result<f64, String> {
+    if let Some(known) = PER_UNIT.lock().unwrap_or_else(PoisonError::into_inner).get(base) {
+        return Ok(*known);
+    }
+    let url = format!("{base}/api/status");
+    let reply = exchange(client, Method::GET, &url, HeaderMap::new(), Bytes::new(), PROBE_TIMEOUT, None)
+        .await
+        .map_err(|failure| format!("读不到站点的额度换算：{}", failure.message))?;
+    let found = reply.json().filter(|_| reply.ok()).and_then(|body| amount(body.pointer("/data/quota_per_unit")?));
+    let per = found
+        .filter(|n| *n > 0.0)
+        .ok_or_else(|| format!("读不到站点的额度换算（/api/status 回了 {}）", reply.status))?;
+    PER_UNIT.lock().unwrap_or_else(PoisonError::into_inner).insert(base.to_owned(), per);
+    Ok(per)
+}
+
+/// new-api 先按默认值读出来，这里换成站点自己的换算。
+fn rescale(found: Balance, per: f64) -> Balance {
+    let fix = |n: Option<f64>| n.map(|n| n * DEFAULT_PER_UNIT / per);
+    Balance { left: fix(found.left), used: fix(found.used), total: fix(found.total), ..found }
 }
 
 /// `base` 是不带 `/v1` 的站点地址。`last` 是上次成功的接口。
@@ -133,7 +174,16 @@ pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Bal
             Ok(reply) if matches!(reply.status, 401 | 403) => (3, format!("密钥没有查余额的权限（{}）", reply.status)),
             Ok(reply) if !reply.ok() => continue,
             Ok(reply) => match reply.json().as_ref().and_then(kind.read) {
-                Some(found) => return Balance { source: kind.id, checked_ms, ..found },
+                Some(mut found) => {
+                    if kind.id == "new-api" {
+                        match per_unit(client, base).await {
+                            Ok(per) => found = rescale(found, per),
+                            Err(why) => return failed(why),
+                        }
+                    }
+                    let low = low(&found);
+                    return Balance { source: kind.id, checked_ms, low, ..found };
+                }
                 None => (2, format!("{} 的回答格式认不出", kind.path)),
             },
         };
