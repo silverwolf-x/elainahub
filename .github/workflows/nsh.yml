@@ -10,7 +10,7 @@ on:
       - "build.rs"
       - "Cargo.toml"
       - ".github/workflows/nsh.yml"
-      - ".github/scripts/nsh.ps1"
+      - ".github/scripts/nsh*.ps1"
   workflow_dispatch:
 
 concurrency:
@@ -119,6 +119,23 @@ jobs:
         with:
           name: ime-out
           path: ime-out
+
+  rdp:
+    needs: app
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: exes
+          path: exes
+      - run: ./.github/scripts/nsh-rdp.ps1 -Web exes/target/release/elainahub.exe -Nsh exes/target/release/elainahub-nsh.exe -Out rdp-out
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rdp-out
+          path: rdp-out
 
   build-time:
     if: contains(github.event.head_commit.message, '[measure]')
