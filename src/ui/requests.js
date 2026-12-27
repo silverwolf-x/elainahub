@@ -159,6 +159,8 @@ let side = null;
 function openHeaders(id) {
   if (side) closeDialog(side);
   const view = { seq: null };
+  // 上一个请求的搜索词不带过来，不然看起来像没记下请求头。
+  drafts.delete('headers');
   const mine = side = openPanel({
     title: () => t('请求头和响应头'),
     body: () => show('requests/' + encodeURIComponent(id) + '/headers', data => headerPanel(data, view)),
@@ -178,6 +180,7 @@ function headerPanel({ attempts, client }, view) {
     ...(one ? [[t('发给上游的'), one.sent], [t('上游回的'), one.received], [t('回复内容里带的'), one.stream]] : []),
     [t('客户端发来的'), client.received], [t('回给客户端的'), client.sent],
   ].filter(([, list]) => list?.length);
+  const matched = list => list.filter(header => (header.name + ': ' + unmask(header.value)).toLowerCase().includes(find));
   const whole = groups.map(([label, list]) => ['# ' + label, ...list.map(header => header.name + ': ' + unmask(header.value))].join('\n')).join('\n\n');
   return h('div.stack',
     attempts.length > 1 && h('div.row', attempts.map(found => h(found === one ? 'button.primary' : 'button', { key: found.seq, type: 'button', 'aria-pressed': String(found === one), onclick: () => {
@@ -189,8 +192,9 @@ function headerPanel({ attempts, client }, view) {
       type('headers', 'find', event.target.value);
       draw();
     } }), h('button', { type: 'button', onclick: () => copy(whole) }, t('整份复制'))),
+    groups.length > 0 && !groups.some(([, list]) => matched(list).length) && h('p.dim', t('没有匹配')),
     groups.length ? groups.map(([label, list]) => {
-      const found = list.filter(header => (header.name + ': ' + unmask(header.value)).toLowerCase().includes(find));
+      const found = matched(list);
       return found.length > 0 && h('section.tight', { key: label }, h('h2', label), h('div.kv.heads', found.map(header => [h('span.mono', header.name), h('span.mono.wrap', unmask(header.value), header.masked && badge(t('已打码'), 'calm'))])));
     }) : h('p.dim', t('没有记下请求头。')));
 }

@@ -208,7 +208,7 @@ function chart(id, title, points, format) {
       p.value > 0 && h('rect.bar-v', { x: (left + i * step + 1).toFixed(1), width: (step - 2).toFixed(1), y: y(p.value).toFixed(1), height: (height - foot - y(p.value)).toFixed(1) }),
       h('rect.hit', { class: chosen === i ? 'on' : '', x: (left + i * step).toFixed(1), width: step.toFixed(1), y: 0, height: height - foot, onpointerenter: pick(i), onclick: pick(i) }),
     ])),
-    h('div.axis', { 'aria-hidden': 'true', style: 'grid-template-columns:repeat(' + points.length + ',minmax(0,1fr))' }, points.map((p, i) => (points.length < 10 || i % 6 === 0) && h('span', { style: 'grid-column:' + (i + 1) }, p.label)).filter(Boolean)));
+    h('div.axis', { 'aria-hidden': 'true', style: 'padding:0 ' + (left / width * 100) + '%;grid-template-columns:repeat(' + points.length + ',minmax(0,1fr))' }, points.map((p, i) => (points.length < 10 || i % 6 === 0) && h('span', { style: 'grid-column:' + (i + 1) }, p.label)).filter(Boolean)));
 }
 
 const views = slot => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped)
@@ -222,10 +222,17 @@ function pluginView({ plugin, view, index }, subject, hours) {
 const viewBody = data => data.error ? h('div.note.error', h('div', data.error.message_zh ? said({ zh: data.error.message_zh, en: data.error.message_en }) : String(data.error)))
   : data.needs ? h('p.dim', t('要先启用插件：{0}', data.needs.map(pluginName).join(t('、'))))
     : grid(...liveRows(data), data.more);
-// 带 account_id 列的插件表不列已经删掉的账号，这一列本身不画。
+// 带 account_id 列的插件表不列已经删掉的账号。同时带 channel_id 的（对比视图放在插件页上）
+// 把两个编号写成名字，不然同一渠道同一模型的两行分不开；只带 account_id 的这一列不画。
 function liveRows({ columns, rows }) {
   const at = columns.findIndex(column => column.key === 'account_id');
   if (at < 0) return [columns, rows];
+  const channel = columns.findIndex(column => column.key === 'channel_id');
+  if (channel >= 0) {
+    return [columns.map((column, i) => i === at || i === channel ? { ...column, kind: 'text' } : column),
+      rows.filter(row => accountOf(row[at])).map(row => row.map((value, i) => i === channel ? channelOf(value)?.name ?? value
+        : i === at ? labelOf(accountOf(value).label) : value))];
+  }
   const without = list => list.filter((_, i) => i !== at);
   return [without(columns), rows.filter(row => accountOf(row[at])).map(without)];
 }

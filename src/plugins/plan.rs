@@ -3,7 +3,7 @@
 //! 结果只由配置、`plugins/` 目录和自动停用记录决定，和先后顺序无关，所以重启前后一致。
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, PoisonError};
 
 use elaina_plugin::Entry;
 use serde_json::Value;
@@ -277,6 +277,34 @@ impl Plugins {
         next.all.sort_by_key(|p| p.manifest.order);
         next.arrange();
         Arc::new(next)
+    }
+
+    /// 写盘之前让改了设置、正在运行的插件先收一遍。有一个不收，收过的换回旧的，返回它的原因。
+    /// 返回收过的插件和它们原来的设置，写盘失败时用 `put_back` 换回去。
+    pub fn try_settings(&self, features: &Features) -> Result<Vec<(Arc<Instance>, Value)>, String> {
+        let mut tried = Vec::new();
+        for row in plan(&self.core, &self.core.scan(), features, &self.all) {
+            let json = |all: &Features| all.get(&row.id).and_then(|f| serde_json::to_value(f).ok());
+            if !row.runs() || json(&self.features) == json(features) {
+                continue;
+            }
+            let Some(old) = self.all.iter().find(|p| row.is(p) && !p.stopped()) else { continue };
+            let before = old.settings.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Err(why) = old.configure(row.settings) {
+                Self::put_back(tried);
+                return Err(format!("插件 {}：{why}", old.id()));
+            }
+            tried.push((old.clone(), before));
+        }
+        Ok(tried)
+    }
+
+    pub fn put_back(tried: Vec<(Arc<Instance>, Value)>) {
+        for (plugin, before) in tried {
+            if let Err(why) = plugin.configure(before) {
+                plugin.complain(&why);
+            }
+        }
     }
 
     /// 保存配置之前调用：改动过的插件，设置要合清单，开着的不能和别的撞车。

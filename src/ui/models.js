@@ -175,7 +175,10 @@ async function syncPrices() {
     else if (!got.fetched_ms) text = t('网上还没有价表，继续用内置价格。');
     else {
       bad = false;
-      text = JSON.stringify((await api('GET', 'prices')).models) === before ? t('没有新内容，价格已是最新。') : t('价格已更新。');
+      const same = JSON.stringify((await api('GET', 'prices')).models) === before;
+      const held = got.held?.length || 0;
+      if (held) text = same ? t('{0} 个模型的新价先扣下了，等你确认。', held) : t('价格已更新。另有 {0} 个模型的新价先扣下了，等你确认。', held);
+      else text = same ? t('没有新内容，价格已是最新。') : t('价格已更新。');
     }
   } catch (error) {
     text = t('价格同步失败：{0}', explain(error));
