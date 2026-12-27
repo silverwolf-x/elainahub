@@ -11,7 +11,8 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 
 use super::UpdateChannel;
 use super::{
-    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier, NameConfig, Role,
+    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier,
+    NameConfig, Role,
 };
 use crate::discover;
 use crate::names;

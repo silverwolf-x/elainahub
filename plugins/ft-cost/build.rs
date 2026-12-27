@@ -88,7 +88,8 @@ fn main() {
     }
     let rows: String = all.iter().map(|(key, rows)| format!("    ({key:?}, {rows}),\n")).collect();
     let updated = table["updated"].as_str().expect("价表没有 updated");
-    let official = official.iter().map(|(name, same)| json!({"name": name, "vendor": models[*name]["vendor"], "same": same}));
+    let official =
+        official.iter().map(|(name, same)| json!({"name": name, "vendor": models[*name]["vendor"], "same": same}));
     let official = official.collect::<Value>().to_string();
     let code = format!(
         "pub static UPDATED: &str = {updated:?};\npub static MODELS: &str = {official:?};\n\

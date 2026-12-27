@@ -93,9 +93,9 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
             "members": members,
         })
     });
-    let unnamed = loose.into_iter().map(|(model, channel_ids)| {
-        json!({ "model": model, "channel_ids": channel_ids, "enabled": !index.is_off(model) })
-    });
+    let unnamed = loose.into_iter().map(
+        |(model, channel_ids)| json!({ "model": model, "channel_ids": channel_ids, "enabled": !index.is_off(model) }),
+    );
     (names.collect(), unnamed.collect())
 }
 
