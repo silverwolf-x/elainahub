@@ -346,6 +346,7 @@ fn summary(p: &Parsed) -> RequestView {
         client: p.client.as_ref().to_owned(),
         cost_usd: None,
         cost_state: CostState::Off,
+        cost_pending: false,
     }
 }
 

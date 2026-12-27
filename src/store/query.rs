@@ -144,6 +144,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         client: row.text(23),
         cost_usd: None,
         cost_state: CostState::Off,
+        cost_pending: false,
     }
 }
 

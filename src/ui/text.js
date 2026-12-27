@@ -414,7 +414,7 @@ const EN = {
   '它可能已经卸载了。': 'It may have been uninstalled.',
   '已停用：{0}': 'Stopped: {0}',
   '关掉再打开会重新运行。': 'Turn it off and on again to restart it.',
-  '最近一次出错：{0}': 'Latest error: {0}',
+  '最近一次出错（{0}）：{1}': 'Latest error ({0}): {1}',
   '关于': 'About',
   '版本': 'Version',
   '卸载': 'Uninstall',
@@ -550,6 +550,7 @@ const EN = {
   // 模型页
   '{0} 全部开关': 'Switch all {0} models',
   '没有价格': 'No price',
+  '待补算': 'Waiting to be priced',
   '长上下文加价': 'Long-context rate',
   // 后端给的计价说明
   '长上下文价': 'Long-context price',

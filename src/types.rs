@@ -111,6 +111,8 @@ pub struct RequestView {
     /// 官方价折合多少美元，由 `cost` 填。没算出来时为空。
     pub cost_usd: Option<f64>,
     pub cost_state: CostState,
+    /// 有尝试出错没算成、等着补算。
+    pub cost_pending: bool,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
@@ -962,6 +964,7 @@ pub struct PluginView {
     /// 抽样得到的平均每次调用纳秒数。
     pub mean_ns: u64,
     pub last_error: String,
+    pub last_error_ms: i64,
 }
 
 /// 导入一批账号的结果。不含任何凭据。

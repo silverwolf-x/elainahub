@@ -105,7 +105,7 @@ const GROUPS = () => [['detect', t('检测类')], ['route', t('选路')], ['conv
 const PLUMBING = ['agent-claude-code', 'agent-codex', 'ft-turnstate', 'ft-facts', 'ft-loss-report', 'sample'];
 
 // 停用的原因里已经带着最后一次的错。
-const lastError = plugin => pluginOn(plugin) && plugin.last_error && t('最近一次出错：{0}', plugin.last_error);
+const lastError = plugin => pluginOn(plugin) && plugin.last_error && t('最近一次出错（{0}）：{1}', moment(plugin.last_error_ms), plugin.last_error);
 
 function pluginRow(plugin) {
   const name = said(plugin.manifest.name) || plugin.id;

@@ -49,6 +49,8 @@ pub enum CostState {
 pub struct Cost {
     pub usd: Option<f64>,
     pub state: CostState,
+    /// 有尝试记在 `unbilled` 里，之后会补算。
+    pub pending: bool,
 }
 
 /// 一段时间的合计。
@@ -93,7 +95,8 @@ pub fn of(db: &Db, plugins: &Plugins, ids: &[u64]) -> Result<HashMap<u64, Cost>,
     let sql = format!(
         "SELECT r.id, count(c.seq) + {OWED}, count(c.cost_nano), total(c.cost_nano),
            total(c.state IN ({PARTIAL}, {CAPPED})), total(c.state = {UNPRICED}) + {OWED},
-           {PRICED} AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id AND {BILLED})
+           {PRICED} AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id AND {BILLED}),
+           {OWED}
          FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value
          LEFT JOIN ft_cost c ON c.time_ms = (r.id >> 10) AND c.request_id = r.id GROUP BY r.id"
     );
@@ -112,7 +115,7 @@ pub fn of(db: &Db, plugins: &Plugins, ids: &[u64]) -> Result<HashMap<u64, Cost>,
             _ => CostState::Ok,
         };
         let known = matches!(state, CostState::Ok | CostState::Partial);
-        let cost = Cost { usd: known.then(|| real(&stmt, 3) / NANO), state };
+        let cost = Cost { usd: known.then(|| real(&stmt, 3) / NANO), state, pending: stmt.int(7) > 0 };
         all.insert(u64::try_from(stmt.int(0)).unwrap_or_default(), cost);
     }
     Ok(all)
@@ -124,7 +127,7 @@ pub fn fill(db: &Db, plugins: &Plugins, rows: &mut [RequestView]) -> Result<(), 
     let costs = of(db, plugins, &ids)?;
     for row in rows {
         let cost = costs.get(&row.id).copied().unwrap_or_default();
-        (row.cost_usd, row.cost_state) = (cost.usd, cost.state);
+        (row.cost_usd, row.cost_state, row.cost_pending) = (cost.usd, cost.state, cost.pending);
     }
     Ok(())
 }
@@ -271,6 +274,7 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         if r.is_null(2) {
             if r.int(12) != 0 {
                 one["state"] = json!(CostState::Unpriced);
+                one["pending"] = true.into();
                 one["note"] = owed.into();
             } else if r.int(1) == 0 {
                 one["state"] = json!(CostState::Ok);

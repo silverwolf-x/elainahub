@@ -402,6 +402,7 @@ impl Plugins {
             ignored: count(|p| p.ignored.load(Relaxed)),
             mean_ns: count(Instance::mean_ns),
             last_error: live.map(|p| p.last_error()).unwrap_or_default(),
+            last_error_ms: live.map(|p| p.last_error_ms()).unwrap_or_default(),
             id: row.id,
         }
     }
