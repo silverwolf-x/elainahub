@@ -563,6 +563,7 @@ const EN = {
   '缓存价未知，按相近的价算': 'Cache price unknown, nearest price used',
   '数字太大，已封顶': 'Too large, capped',
   '没有计费': 'Not billed',
+  '计价时出错，稍后会再算': 'Pricing failed, will be retried later',
   '当时的单价没有存下来': 'The price used was not kept',
   '算式和入账的金额对不上': 'The lines do not add up to the recorded amount',
   '有低谷价': 'Off-peak rate',

@@ -50,7 +50,7 @@ pub use registry::BUILTIN;
 pub const PIN: &str = "sha256";
 
 /// 管价格的插件。
-const PRICES: &str = "ft-cost";
+pub(crate) const PRICES: &str = "ft-cost";
 
 /// 事件列表的长度。
 const EVENTS: usize = 200;
@@ -82,6 +82,13 @@ pub struct Advice {
 pub struct PluginError {
     pub plugin: String,
     pub reason: String,
+}
+
+/// 各插件记完一个请求的结果。
+pub struct Recorded {
+    pub errors: Vec<PluginError>,
+    /// 用户开着花费插件，这个请求却没算成。
+    pub unbilled: bool,
 }
 
 /// 插件留给用户看的一条消息。
@@ -463,6 +470,13 @@ impl Plugins {
         self.running(PRICES).is_ok()
     }
 
+    /// 用户开着算花费的插件。它可能因为出错没在运行，那时的请求要算作没有价格，不能当作没开。
+    pub(crate) fn prices_wanted(&self) -> bool {
+        self.all.iter().any(|p| p.id() == PRICES)
+            || self.refused.contains_key(PRICES)
+            || self.failed.contains_key(PRICES)
+    }
+
     /// 查一个视图。`subject` 是请求、账号或渠道的编号，`since_ms` 是时间窗的起点。
     /// 返回 `{label, columns, rows, more}`；要的插件没开时返回 `{needs: [编号]}`。
     pub fn view(&self, id: &str, at: usize, subject: i64, since_ms: i64, db: &Db) -> Result<Value, String> {
@@ -758,10 +772,21 @@ impl Plugins {
     }
 
     /// 在写线程上、一批请求共用的事务里调用。
-    pub fn record(&self, record: &Parsed, tx: &Tx<'_>) -> Vec<PluginError> {
-        let mut errors = Vec::new();
+    pub fn record(&self, record: &Parsed, tx: &Tx<'_>) -> Recorded {
+        self.tell(record, tx, None)
+    }
+
+    /// 只让花费插件再算一次。返回没算成的原因。
+    pub(crate) fn price(&self, record: &Parsed, tx: &Tx<'_>) -> Option<String> {
+        let done = self.tell(record, tx, Some(PRICES));
+        let why = done.errors.into_iter().next().map(|e| e.reason);
+        done.unbilled.then(|| why.unwrap_or_else(|| "插件没在运行".into()))
+    }
+
+    fn tell(&self, record: &Parsed, tx: &Tx<'_>, only: Option<&str>) -> Recorded {
+        let mut done = Recorded { errors: Vec::new(), unbilled: self.prices_wanted() };
         if self.record.is_empty() {
-            return errors;
+            return done;
         }
         let losses = view::losses(record);
         let protocols: Vec<u8> = record.tries.iter().map(|t| t.protocol as u8).collect();
@@ -772,21 +797,24 @@ impl Plugins {
         let request = view::recorded_request(record);
         // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
         let everyone = record.origin.is_client();
-        for plugin in self.record.iter().filter(|p| !p.stopped() && (everyone || p.manifest.plugin_requests)) {
+        let asked = |p: &&Arc<Instance>| only.is_none_or(|id| p.id() == id);
+        let wants = |p: &&Arc<Instance>| !p.stopped() && (everyone || p.manifest.plugin_requests);
+        for plugin in self.record.iter().filter(asked).filter(wants) {
             let Some(hook) = plugin.vtable.record else { continue };
             let view = view::record(record, &request, (tries, &protocols, &officials), plugin.manifest.needs_body());
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
             });
-            let done = called
+            let saved = called
                 .map(|_| ())
                 .and_then(|()| self.core.save(&plugin.manifest, tx, sink.ops).inspect_err(|why| plugin.complain(why)));
-            if let Err(reason) = done {
-                errors.push(PluginError { plugin: plugin.id().to_owned(), reason });
+            match saved {
+                Ok(()) => done.unbilled &= plugin.id() != PRICES,
+                Err(reason) => done.errors.push(PluginError { plugin: plugin.id().to_owned(), reason }),
             }
         }
-        errors
+        done
     }
 
     /// 启用的插件给出的官方型号。没有就是空的，模型名不归类。时间 O(型号数)。

@@ -108,10 +108,11 @@ fn numbers(panel: &Panel) -> View {
     let failed = if panel.errors > 0 { BAD } else { TEXT };
     // 今天还没有请求时没有花费可言，不写“未定价”。
     let today = if panel.requests == 0 { "—".into() } else { money(panel.cost) };
+    let missing = if panel.unpriced > 0 { format!("{} 个没有价格", short(panel.unpriced)) } else { String::new() };
     card()
         .flex_row()
         .gap(px(8.0))
-        .child(one("今日花费", today, String::new(), TEXT))
+        .child(one("今日花费", today, missing, TEXT))
         .child(one("请求", short(panel.requests), String::new(), TEXT))
         .child(one("词元", short(panel.tokens), cached, TEXT))
         .child(one("失败", short(panel.errors), String::new(), failed))

@@ -442,9 +442,10 @@ pub struct ReqFacts {
     pub prefix: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Transport {
+    #[default]
     Http,
     Sse,
 }
@@ -481,7 +482,7 @@ pub struct Try {
     pub losses: Vec<Box<str>>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Default, Debug, Serialize)]
 pub struct AttemptFacts {
     pub transport: Transport,
     pub kind: Option<String>,
@@ -508,7 +509,7 @@ pub struct AttemptFacts {
     pub partial: u8,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UsageState {
     Complete,

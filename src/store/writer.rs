@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use elaina_plugin::outcome;
 
 use super::clean::Cleaner;
-use super::{DAY_MS, HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock};
+use super::{DAY_MS, HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock, owed};
 use crate::cost::{self, CostState};
 use crate::now_ms;
 use crate::parse::{Parsed, ParsedTry, parse};
@@ -42,7 +42,7 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 第 n 项把核心表从版本 n 升到 n + 1。只增不改。
-const SCHEMA: [&str; 5] = [
+const SCHEMA: [&str; 6] = [
     "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE request (
@@ -111,6 +111,14 @@ ALTER TABLE request ADD COLUMN host TEXT;
     // 发出的模型名归到的官方名。没有归类和旧记录是空的。
     "
 ALTER TABLE attempt ADD COLUMN official TEXT;
+",
+    // 花费没算成的尝试，见 `owed.rs`。
+    "
+CREATE TABLE unbilled (
+  id INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL, request_id INTEGER, seq INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, model TEXT NOT NULL, client TEXT NOT NULL,
+  n INTEGER NOT NULL, detail TEXT NOT NULL);
+CREATE INDEX unbilled_request ON unbilled (request_id);
 ",
 ];
 
@@ -370,7 +378,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
 }
 
 /// 丢了明细的那些请求，合成一条只有用量的记录给插件，花费才不会漏算。
-fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) -> Parsed {
+pub(super) fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) -> Parsed {
     Parsed {
         id: 0,
         origin: key.origin.clone(),
@@ -634,14 +642,23 @@ fn save(
             inserts.add(tx, p, cache, keep_headers)?;
             let (key, hour) = hour_of(p);
             hours.entry(key).or_default().add(&hour);
-            errors.extend(p.plugins.record(p, tx));
+            let done = p.plugins.record(p, tx);
+            errors.extend(done.errors);
             alive()?;
+            if done.unbilled {
+                owed::put(tx, p)?;
+            }
         }
     }
     if let Some(plugins) = &extra.plugins {
         for (key, hour) in &extra.lost {
-            errors.extend(plugins.record(&lost_record(key, hour, plugins), tx));
+            let lost = lost_record(key, hour, plugins);
+            let done = plugins.record(&lost, tx);
+            errors.extend(done.errors);
             alive()?;
+            if done.unbilled {
+                owed::put(tx, &lost)?;
+            }
         }
     }
     add_hours(tx, &hours)?;
@@ -1034,7 +1051,7 @@ impl Writer {
         }
     }
 
-    fn report(&self, errors: Vec<PluginError>) {
+    pub(super) fn report(&self, errors: Vec<PluginError>) {
         for e in errors {
             self.shared.plugin_errors.fetch_add(1, Relaxed);
             self.shared.note(format!("插件 {}：{}", e.plugin, e.reason));

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use elaina_plugin::outcome;
@@ -148,7 +149,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let db = Db::open(&dir.join("test.db"), false).expect("db");
     assert!(plugins.migrate(&db).is_empty());
     let save = |parsed: &Parsed| {
-        let errors = db.transaction(|tx| Ok(plugins.record(parsed, tx))).expect("transaction");
+        let errors = db.transaction(|tx| Ok(plugins.record(parsed, tx).errors)).expect("transaction");
         assert!(errors.is_empty(), "{errors:?}");
     };
 
@@ -201,7 +202,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // 一批没提交成会整批回滚，再写一次。明细和汇总都只能算一次：又是 2670。
     let again = parse(record(10, "by-hand", samples[0].0, &plugins), &secrets, &rules);
     let failed = db.transaction(|tx| {
-        assert!(plugins.record(&again, tx).is_empty());
+        assert!(plugins.record(&again, tx).errors.is_empty());
         Err::<(), _>(DbError::new(13, "磁盘满"))
     });
     assert!(failed.is_err());
@@ -259,7 +260,26 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let store = Store::open(&dir, secrets.clone()).expect("store");
     store.configure(StorageConfig::default(), rules, plugins.clone());
     let count = records.len();
+    let held = records.remove(4);
+    let id = held.req.id;
     records.into_iter().for_each(|r| store.submit(r));
+    // 写不进花费表的请求算作没有价格，不会悄悄少一笔；修好后清理时补算，下面的合计里就有它。
+    let run = |sql: &'static str| store.write(move |tx| tx.exec(sql)).expect("sql");
+    run("CREATE TRIGGER broken BEFORE INSERT ON ft_cost BEGIN SELECT RAISE(ABORT, 'broken'); END");
+    store.submit(held);
+    run("DROP TRIGGER broken");
+    let missing = || {
+        let total = store.read(|db| cost::since(db, &plugins, 0)).expect("since").expect("on");
+        let one = store.read(|db| cost::of(db, &plugins, &[id])).expect("of")[&id];
+        (total.unpriced, one.state)
+    };
+    assert_eq!(missing(), (2, CostState::Unpriced));
+    store.clean();
+    let started = Instant::now();
+    while missing() != (1, CostState::Ok) {
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", missing());
+        std::thread::sleep(Duration::from_millis(5));
+    }
     store.close();
 
     let nano = |usd: f64| (usd * 1e9).round() as i64;

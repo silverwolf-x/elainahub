@@ -1,5 +1,6 @@
 //! 花费。钱由 `ft-cost` 插件算好，存在它自己的表里；主程序只在这里读那几张表，管理接口和托盘面板都从这里拿。
-//! 插件没在运行或表还没建时，金额是空的，状态是 `off`，不算出错。
+//! 插件没开或表还没建时，金额是空的，状态是 `off`，不算出错。
+//! 开着却出错没算成的，记在主程序的 `unbilled` 里，算作没有价格。
 use std::collections::HashMap;
 
 use serde::Serialize;
@@ -21,6 +22,12 @@ const CAPPED: i64 = 5;
 const PRICED: &str = "r.operation IN (0, 2)";
 /// 插件会计价的尝试：报了用量，或者成功了。失败又没报用量的不计费。
 const BILLED: &str = "(a.usage_state <> 2 OR a.status BETWEEN 200 AND 299)";
+/// 请求 `r` 有几次尝试没算成。
+const OWED: &str = "(SELECT count(*) FROM unbilled u WHERE u.request_id = r.id)";
+/// 小时汇总，加上没算成的。
+const HOURS: &str = "(SELECT hour, channel_id, account_id, model, client, cost_nano, n, n_unpriced + n_unknown AS missing
+    FROM ft_cost_hourly
+    UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, client, 0, n, n FROM unbilled)";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -54,7 +61,7 @@ pub struct Total {
 
 /// 有没有花费可读。三张表里 `ft_cost_hourly` 最后建。
 fn on(db: &Db, plugins: &Plugins) -> Result<bool, DbError> {
-    Ok(plugins.prices_running() && db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
+    Ok(plugins.prices_wanted() && db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
 }
 
 /// 数字太大时 SQLite 会给浮点数。
@@ -83,8 +90,9 @@ pub fn of(db: &Db, plugins: &Plugins, ids: &[u64]) -> Result<HashMap<u64, Cost>,
     }
     // 用 CROSS JOIN 定死顺序：先走这一页的编号，再各按主键去取。
     let sql = format!(
-        "SELECT r.id, count(c.seq), count(c.cost_nano), total(c.cost_nano), total(c.state IN ({PARTIAL}, {CAPPED})),
-           total(c.state = {UNPRICED}), {PRICED} AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id AND {BILLED})
+        "SELECT r.id, count(c.seq) + {OWED}, count(c.cost_nano), total(c.cost_nano),
+           total(c.state IN ({PARTIAL}, {CAPPED})), total(c.state = {UNPRICED}) + {OWED},
+           {PRICED} AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id AND {BILLED})
          FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value
          LEFT JOIN ft_cost c ON c.time_ms = (r.id >> 10) AND c.request_id = r.id GROUP BY r.id"
     );
@@ -137,8 +145,8 @@ pub fn since(db: &Db, plugins: &Plugins, from_ms: i64) -> Result<Option<Total>, 
     if !on(db, plugins)? {
         return Ok(None);
     }
-    let sql = "SELECT total(cost_nano), total(n), total(n_unpriced + n_unknown) FROM ft_cost_hourly WHERE hour >= ?1";
-    let all = db.rows(sql, &[Value::Int(from_ms.div_euclid(HOUR_MS))], |r| total(r, 0))?;
+    let sql = format!("SELECT total(cost_nano), total(n), total(missing) FROM {HOURS} WHERE hour >= ?1");
+    let all = db.rows(&sql, &[Value::Int(from_ms.div_euclid(HOUR_MS))], |r| total(r, 0))?;
     Ok(all.first().copied())
 }
 
@@ -163,8 +171,8 @@ pub fn usage(
     }
     let (key, name) = by.columns();
     let sql = format!(
-        "SELECT CAST({key} AS TEXT), {name}, total(cost_nano), total(n), total(n_unpriced + n_unknown)
-         FROM ft_cost_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {key} ORDER BY {key}"
+        "SELECT CAST({key} AS TEXT), {name}, total(cost_nano), total(n), total(missing)
+         FROM {HOURS} WHERE hour BETWEEN ?1 AND ?2 GROUP BY {key} ORDER BY {key}"
     );
     let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
     let costs = db.rows(&sql, &hours, |r| (rename(r.text(0)), r.text(1), total(r, 2)))?;
@@ -235,7 +243,8 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
     }
     let sql = format!(
         "SELECT a.seq, {PRICED} AND {BILLED}, c.seq, c.cost_nano, c.state, p.source, p.rates,
-           a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens
+           a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
+           EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq)
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
          LEFT JOIN ft_cost_price p ON p.id = c.price_id WHERE a.request_id = ?1 ORDER BY a.seq"
@@ -246,7 +255,10 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         let mut one = json!({ "seq": r.int(0), "state": CostState::Off, "usd": null, "source": r.text(5),
             "note": "", "lines": [] });
         if r.is_null(2) {
-            if r.int(1) == 0 {
+            if r.int(12) != 0 {
+                one["state"] = json!(CostState::Unpriced);
+                one["note"] = "计价时出错，稍后会再算".into();
+            } else if r.int(1) == 0 {
                 one["state"] = json!(CostState::Ok);
                 one["usd"] = 0.0.into();
                 one["note"] = "没有计费".into();

@@ -175,7 +175,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
         .expect("old table");
     assert!(plugins.migrate(&db).is_empty());
     let parsed = parse(record, secrets, &HeaderRules::from_feature(None).expect("rules"));
-    let errors = db.transaction(|tx| Ok(plugins.record(&parsed, tx))).expect("transaction");
+    let errors = db.transaction(|tx| Ok(plugins.record(&parsed, tx).errors)).expect("transaction");
     assert!(errors.is_empty(), "{errors:?}");
     for at in 0..2 {
         writeln!(seen, "{}", plugins.view("sample", at, 1 << 20, 0, &db).expect("view")).expect("write");

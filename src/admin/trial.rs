@@ -111,7 +111,8 @@ pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
         Err(failure) => (Value::Null, Some(failure.message.clone())),
     };
     Ok(json!({
-        "request_id": asked.id,
+        // 什么都没发时没有记录，界面就不给链接。
+        "request_id": Some(asked.id).filter(|id| *id > 0),
         "status": asked.status,
         "ttft_ms": asked.ttft_ms,
         "duration_ms": asked.duration_ms,

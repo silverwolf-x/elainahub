@@ -1,0 +1,163 @@
+//! 没算成的花费。花费插件出错或被自动停用时，算钱要用的东西记在 `unbilled`，和请求在同一个事务里写。
+//! 合计把它们算进“没有价格”（见 `cost.rs`）。写线程清理时补算，算成一条删一条。
+use std::sync::Arc;
+
+use elaina_plugin::operation;
+use serde::{Deserialize, Serialize};
+
+use super::writer::lost_record;
+use super::{HOUR_MS, Hour, HourKey};
+use crate::parse::{Parsed, ParsedTry};
+use crate::plugins::{PRICES, PluginError, Plugins};
+use crate::redact::HeaderList;
+use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
+use crate::types::{AttemptFacts, Origin, Usage, UsageState};
+
+/// 一个事务补算这么多条。
+const CHUNK: usize = 256;
+
+/// 一次尝试里决定价钱的东西。`attempt` 表没有档位，明细也会先过期，所以自己存一份。
+#[derive(Serialize, Deserialize)]
+struct Owed {
+    seq: u8,
+    status: u16,
+    sent: String,
+    official: Option<String>,
+    tier_sent: Option<String>,
+    tier_reported: Option<String>,
+    usage: Usage,
+    state: UsageState,
+}
+
+/// 每次要计费的尝试一行；丢了明细的合成一行，`request_id` 是空的。O(尝试数)。
+pub(super) fn put(tx: &Tx<'_>, p: &Parsed) -> Result<(), DbError> {
+    let mut add = tx.cached(
+        "INSERT INTO unbilled (time_ms, request_id, seq, channel_id, account_id, model, client, n, detail)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    )?;
+    let mut add = |(channel, account): (u32, u32), model: &str, owed: &Owed| {
+        let lost = p.detail_lost > 0;
+        let detail = serde_json::to_string(owed).map_err(|e| DbError::new(1, format!("用量存不下来：{e}")))?;
+        add.run(&[
+            Value::Int(p.time_ms),
+            if lost { Value::Null } else { Value::Int(p.id as i64) },
+            Value::Int(owed.seq.into()),
+            Value::Int(channel.into()),
+            Value::Int(account.into()),
+            Value::Text(model),
+            Value::Text(&p.client),
+            Value::Int(p.detail_lost.max(1).into()),
+            Value::Text(&detail),
+        ])
+    };
+    if p.detail_lost > 0 {
+        let owed = Owed {
+            seq: 0,
+            status: 0,
+            sent: String::new(),
+            official: None,
+            tier_sent: None,
+            tier_reported: None,
+            usage: p.usage,
+            state: p.usage_state,
+        };
+        return add((p.channel_id, p.account_id), &p.model, &owed);
+    }
+    if !matches!(p.operation, operation::GENERATE | operation::COMPACT) {
+        return Ok(());
+    }
+    // 失败又没报用量的不计费，和 `ft-cost` 一样。
+    let billed = |t: &&ParsedTry| t.usage_state != UsageState::Missing || (200..300).contains(&t.status);
+    p.tries.iter().filter(billed).try_for_each(|t| {
+        let owed = Owed {
+            seq: t.seq,
+            status: t.status,
+            sent: t.facts.model_sent.clone(),
+            official: t.official.as_deref().map(str::to_owned),
+            tier_sent: t.facts.tier_sent.clone(),
+            tier_reported: t.facts.tier_reported.clone(),
+            usage: t.usage,
+            state: t.usage_state,
+        };
+        add((t.channel_id, t.account_id), t.official.as_deref().unwrap_or(&t.facts.model_sent), &owed)
+    })
+}
+
+/// 还原成只有这一次尝试的记录。小时汇总只往上加，所以逐次补和当时一起算的结果相同。
+fn restore(row: &Stmt<'_>, plugins: &Arc<Plugins>) -> Result<Parsed, String> {
+    let owed: Owed = serde_json::from_str(&row.text(8)).map_err(|e| format!("存下的用量读不懂：{e}"))?;
+    let id = |at| u32::try_from(row.int(at)).unwrap_or_default();
+    let time_ms = row.int(1);
+    let key = HourKey {
+        hour: time_ms.div_euclid(HOUR_MS),
+        channel: id(3),
+        account: id(4),
+        model: row.text(5),
+        client: row.text(6).into(),
+        origin: Origin::Client,
+    };
+    let hour = Hour { n: row.int(7).unsigned_abs(), usage: owed.usage, ..Hour::default() };
+    let mut p = lost_record(&key, &hour, plugins);
+    if row.is_null(2) {
+        return Ok(p);
+    }
+    p.id = row.int(2) as u64;
+    p.time_ms = time_ms;
+    p.detail_lost = 0;
+    p.tries.push(ParsedTry {
+        seq: owed.seq,
+        channel_id: key.channel,
+        account_id: key.account,
+        channel: "".into(),
+        account: "".into(),
+        official: owed.official.map(Into::into),
+        protocol: p.protocol,
+        status: owed.status,
+        duration_ms: 0,
+        rule: 0,
+        why: "",
+        facts: AttemptFacts {
+            model_sent: owed.sent,
+            tier_sent: owed.tier_sent,
+            tier_reported: owed.tier_reported,
+            ..AttemptFacts::default()
+        },
+        usage: owed.usage,
+        usage_state: owed.state,
+        req_headers: HeaderList::new(),
+        res_headers: HeaderList::new(),
+        stream_headers: HeaderList::new(),
+        turnstate_removed: false,
+        losses: Vec::new(),
+    });
+    Ok(p)
+}
+
+/// 补算最旧的一批，返回要不要接着算下一批。出错就停：那条排到最后，下次清理再试，免得插件因此被停用。
+pub(super) fn settle(db: &Db, plugins: &Arc<Plugins>) -> Result<(bool, Vec<PluginError>), DbError> {
+    let sql = "SELECT id, time_ms, request_id, channel_id, account_id, model, client, n, detail
+        FROM unbilled ORDER BY id LIMIT ?1";
+    let rows = db.rows(sql, &[Value::Int(CHUNK as i64)], |r| (r.int(0), restore(r, plugins)))?;
+    if rows.is_empty() {
+        return Ok((false, Vec::new()));
+    }
+    db.transaction(|tx| {
+        for (id, owed) in &rows {
+            let failed = match owed {
+                Ok(p) => plugins.price(p, tx),
+                Err(why) => Some(why.clone()),
+            };
+            if !tx.in_transaction() {
+                return Err(DbError::new(13, "磁盘满或读写出错，这一批已回滚"));
+            }
+            if let Some(reason) = failed {
+                let last = "UPDATE unbilled SET id = (SELECT max(id) + 1 FROM unbilled) WHERE id = ?1";
+                tx.run(last, &[Value::Int(*id)])?;
+                let reason = format!("补算花费失败，下次清理再试：{reason}");
+                return Ok((false, vec![PluginError { plugin: PRICES.to_owned(), reason }]));
+            }
+            tx.run("DELETE FROM unbilled WHERE id = ?1", &[Value::Int(*id)])?;
+        }
+        Ok((rows.len() == CHUNK, Vec::new()))
+    })
+}
