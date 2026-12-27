@@ -112,7 +112,7 @@ fn sub2api(body: &Value) -> Option<Balance> {
 pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Balance {
     let checked_ms = now_ms();
     let failed = |error: String| Balance { checked_ms, error: Some(error), ..Balance::default() };
-    let host = base.split("://").next_back().unwrap_or(base).split(['/', ':']).next().unwrap_or_default();
+    let host = base.rsplit("://").next().unwrap_or(base).split(['/', ':']).next().unwrap_or_default();
     if matches!(host, "api.openai.com" | "api.anthropic.com") {
         return failed("官方 API 密钥查不到余额".into());
     }
