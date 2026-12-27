@@ -217,6 +217,7 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
         if size > 8 * 1024 {
             return Err(Failure::bad(format!("第 {} 条有 {size} 字节，最多 8192", at + 1)));
         }
+        finding.verdict.check().map_err(|why| Failure::bad(format!("第 {} 条的 {why}", at + 1)))?;
     }
     let plugins = app.snapshot().plugins.views();
     let config = app.config();

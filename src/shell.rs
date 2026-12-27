@@ -26,7 +26,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -41,6 +42,8 @@ const RESTART_LOOP: Duration = Duration::from_secs(30);
 const DEFAULT_SIZE: (i32, i32) = (1100, 760);
 const MIN_SIZE: (i32, i32) = (1000, 560);
 const TRAY_MESSAGE: u32 = WM_APP + 1;
+/// `App::notes` has something to show.
+const NOTE_MESSAGE: u32 = WM_APP + 2;
 const TRAY_ID: u32 = 1;
 const MENU_OPEN: i32 = 1;
 const MENU_QUIT: i32 = 2;
@@ -196,6 +199,22 @@ struct App {
     web: RefCell<Web>,
     generation: Cell<u64>,
     restarted: Cell<Option<Instant>>,
+    /// Title and text of the notifications plugins asked for.
+    notes: mpsc::Receiver<(String, String)>,
+}
+
+/// Cuts what does not fit, between characters, and keeps the closing zero.
+fn fill(slot: &mut [u16], text: &str) {
+    let mut at = 0;
+    for c in text.chars() {
+        let mut pair = [0; 2];
+        let units = c.encode_utf16(&mut pair);
+        if at + units.len() >= slot.len() {
+            break;
+        }
+        slot[at..at + units.len()].copy_from_slice(units);
+        at += units.len();
+    }
 }
 
 fn system_dark() -> Result<bool, u32> {
@@ -486,15 +505,26 @@ impl App {
             hIcon: self.icon,
             ..Default::default()
         };
-        for (slot, unit) in data.szTip.iter_mut().zip("elainahub".encode_utf16()) {
-            *slot = unit;
-        }
+        fill(&mut data.szTip, "elainahub");
         data
     }
 
     fn add_tray(&self) {
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray_data()) }.as_bool() {
             self.report("添加托盘图标", Err(windows::core::Error::from_thread()));
+        }
+    }
+
+    /// Never takes the focus. The system queues it, or drops it when the user turned notifications off.
+    fn balloon(&self, title: &str, text: &str) {
+        let mut data = self.tray_data();
+        data.uFlags |= NIF_INFO;
+        data.dwInfoFlags = NIIF_RESPECT_QUIET_TIME;
+        fill(&mut data.szInfoTitle, title);
+        // An empty text would remove a balloon instead of showing one.
+        fill(&mut data.szInfo, if text.is_empty() { title } else { text });
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            self.report("弹出通知", Err(windows::core::Error::from_thread()));
         }
     }
 
@@ -610,9 +640,15 @@ impl App {
             }
             TRAY_MESSAGE => {
                 match lparam.0 as u32 {
-                    WM_LBUTTONUP => self.show(),
+                    WM_LBUTTONUP | NIN_BALLOONUSERCLICK => self.show(),
                     WM_RBUTTONUP => self.tray_menu(),
                     _ => {}
+                }
+                return Some(LRESULT(0));
+            }
+            NOTE_MESSAGE => {
+                while let Ok((title, text)) = self.notes.try_recv() {
+                    self.balloon(&title, &text);
                 }
                 return Some(LRESULT(0));
             }
@@ -648,13 +684,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 
 /// Runs the window until the user quits, then shuts the gateway down.
 pub fn run(gateway: Gateway, data_dir: &Path, instance: &Instance) -> Result<(), String> {
-    let app = match create(gateway.url(), data_dir, instance) {
+    let (tell, notes) = mpsc::channel();
+    let app = match create(gateway.url(), data_dir, instance, notes) {
         Ok(app) => app,
         Err(e) => {
             gateway.shutdown();
             return Err(e);
         }
     };
+    let window = app.hwnd.0 as usize;
+    gateway.on_notify(move |title, text| {
+        // Both fail only after the window is gone, and the tray icon with it. The event list still has the message.
+        let _ = tell.send((title, text));
+        let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), NOTE_MESSAGE, WPARAM(0), LPARAM(0)) };
+    });
     *app.gateway.borrow_mut() = Some(gateway);
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
     app.apply_theme();
@@ -678,7 +721,12 @@ pub fn run(gateway: Gateway, data_dir: &Path, instance: &Instance) -> Result<(),
     result
 }
 
-fn create(url: String, data_dir: &Path, instance: &Instance) -> Result<Rc<App>, String> {
+fn create(
+    url: String,
+    data_dir: &Path,
+    instance: &Instance,
+    notes: mpsc::Receiver<(String, String)>,
+) -> Result<Rc<App>, String> {
     let mut version = PWSTR::null();
     let found = unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) };
     if found.is_err() || take_pwstr(version).is_empty() {
@@ -740,6 +788,7 @@ fn create(url: String, data_dir: &Path, instance: &Instance) -> Result<Rc<App>, 
             web: RefCell::new(Web::Closed),
             generation: Cell::new(0),
             restarted: Cell::new(None),
+            notes,
         }))
     }
 }

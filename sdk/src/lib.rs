@@ -35,7 +35,7 @@
 //! default = true              # 内置时默认开不开。DLL 总要用户点启用
 //! on_error = "skip"           # 或 "fail"：出错时让请求失败（R01），只给跳过会串号的插件用
 //! needs = ["body"]            # body：要请求正文。其余是别的插件的 id，没开时界面提示
-//! tick = true                 # 每分钟调用一次 task(TICK)
+//! tick = true                 # 启用后马上调用一次 task(TICK)，之后每分钟一次
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
 //! [[setting]]
@@ -109,6 +109,7 @@
 //!   只想让用户看到一句话、不算出错，用 [`Out::error`] 再返回 `Ok`。
 //! - `record` 和 `task` 里写的行在调用返回后才落库，同一次调用里查不到；排在后面的插件查得到。
 //! - 一个插件看不到另一个插件的代码。要数据就读它的表，并在 `needs` 里写明。
+//! - `task` 里又写行又代发时，先写完再发。写失败就不发。
 //! - 有哪些渠道、模型和账号，用 [`Host::channels`] 问。
 //! - 不要自己开线程。周期工作用 `tick`，发请求用 [`Out::send`]，凭据由主程序补。
 //!
@@ -425,7 +426,7 @@ pub mod task {
     pub const ACTION: u8 = 0;
     /// [`super::op::SEND`] 的结果。`name` 是当时给的标记，`data` 是响应正文，至多 1 MiB。
     pub const REPLY: u8 = 1;
-    /// 每分钟一次。清单写了 `tick = true` 才调用。
+    /// 清单写了 `tick = true` 才调用。表建好后马上一次，之后每分钟一次；头两次可能隔不到一分钟。
     pub const TICK: u8 = 2;
 }
 

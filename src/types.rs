@@ -466,6 +466,28 @@ pub struct Ranked {
     pub score: f64,
 }
 
+impl Verdict {
+    /// 形状对、但内容不能收的，说出原因。
+    pub fn check(&self) -> Result<(), String> {
+        const MOST: usize = 50;
+        let Verdict::Ranking { top, built_at, .. } = self else { return Ok(()) };
+        let fits = |text: &str, max: usize| (1..=max).contains(&text.chars().count());
+        if !(1..=MOST).contains(&top.len()) {
+            return Err(format!("top 要有 1 到 {MOST} 个"));
+        }
+        if !fits(built_at, 64) {
+            return Err("built_at 要有 1 到 64 个字".into());
+        }
+        if top.iter().any(|one| !fits(&one.model, 200)) {
+            return Err("top 里的 model 要有 1 到 200 个字".into());
+        }
+        if top.iter().any(|one| !one.score.is_finite()) {
+            return Err("top 里的 score 要是有限的数".into());
+        }
+        Ok(())
+    }
+}
+
 /// `POST /api/findings` 的正文，也是插件写结论的形状。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
