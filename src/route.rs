@@ -791,7 +791,9 @@ mod tests {
         let req = request();
         let job = Job { model: "m", op: operation::GENERATE, login: 0 };
         let mut picks = 0;
-        for _ in 0..4000 {
+        let mut configs = 0;
+        while configs < 4000 || picks < 160_000 {
+            configs += 1;
             let config = random_config(&mut dice, &secrets);
             let pool = Pool::new(secrets.clone(), upstreams.clone());
             pool.sync(&config.channels);
@@ -845,6 +847,5 @@ mod tests {
                 }
             }
         }
-        assert!(picks > 40_000, "只选了 {picks} 次，覆盖不够");
     }
 }

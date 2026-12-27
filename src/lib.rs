@@ -110,10 +110,12 @@ impl App {
             let mut next = current.clone();
             next.revision += 1;
             let undo = self.secrets.save_point();
+            let plugins = self.snapshot().plugins.clone();
             let changed = change(&mut next).and_then(|out| {
+                plugins.check(&next.features)?;
                 next.save(&self.config_path, &self.secrets)?;
                 self.pool.sync(&next.channels);
-                let plugins = self.snapshot().plugins.rebuild(&next.features);
+                let plugins = plugins.rebuild(&next.features);
                 Ok((out, Snapshot::build(&next, &self.pool, &self.secrets, plugins)?))
             });
             match changed {
@@ -124,6 +126,8 @@ impl App {
                 }
                 Err(e) => {
                     self.secrets.roll_back(undo);
+                    // 新设置可能已经交给运行中的插件，换回旧的。
+                    plugins.rebuild(&current.features);
                     self.pool.sync(&current.channels);
                     Err(e)
                 }
@@ -218,6 +222,7 @@ impl Gateway {
         {
             let _guard = runtime.enter();
             app.warm();
+            Plugins::start(&app);
         }
         runtime.spawn(app.pool.background());
         Ok(Gateway { runtime, app, stop, serving, addr })

@@ -744,6 +744,8 @@ pub struct PluginView {
     pub enabled: bool,
     /// 停用、拒绝加载或安全启动的原因。空串表示正常。
     pub stopped: String,
+    /// 不影响运行、但用户该知道的事，例如依赖的插件没开、操作被拒绝。
+    pub warning: String,
     /// 清单原文转成 JSON，界面据此画设置、视图和按钮。
     pub manifest: serde_json::Value,
     pub settings: serde_json::Value,
@@ -751,6 +753,8 @@ pub struct PluginView {
     pub sha256: String,
     pub calls: u64,
     pub errors: u64,
+    /// 被拒绝、不认识或和别的插件撞车的操作数。
+    pub ignored: u64,
     /// 抽样得到的平均每次调用纳秒数。
     pub mean_ns: u64,
     pub last_error: String,
