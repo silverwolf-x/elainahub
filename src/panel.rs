@@ -114,7 +114,7 @@ fn read(app: &App, live: Live) -> Result<Panel, DbError> {
     let mut panel =
         Panel { problem: live.problem, running: live.running, attention: live.attention, ..Panel::default() };
     let (mut input, mut cached) = (0, 0);
-    for row in store.usage(UsageBy::Hour, from, now)? {
+    for row in store.usage(UsageBy::Hour, (from, now), &|name| name)? {
         panel.requests += row.requests;
         panel.errors += row.errors;
         cached += row.usage.cache_read;
