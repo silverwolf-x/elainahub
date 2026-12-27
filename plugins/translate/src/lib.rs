@@ -20,7 +20,7 @@ mod responses;
 mod signature;
 
 use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
-use ir::{Field, Losses};
+use ir::{Choice, Field, Losses, Request};
 use json::Node;
 
 struct Settings {
@@ -186,6 +186,20 @@ impl Turn {
     }
 }
 
+/// 点名的工具可能没有带过去，留着会被上游拒绝，改成由模型自己选。
+/// 一个工具都不剩时，写出函数不写 `tools`、`tool_choice` 和并行开关。O(工具数)。
+fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
+    let gone = match &request.tool_choice {
+        Some(Choice::Tool(name)) => !request.tools.iter().any(|tool| tool.name == *name),
+        Some(Choice::Required) => request.tools.is_empty(),
+        _ => false,
+    };
+    if gone {
+        request.tool_choice = Some(Choice::Auto);
+        context.lose(Field::Choice);
+    }
+}
+
 fn report(losses: &mut Losses, on: bool, out: &Out) {
     for path in losses.list.iter().skip(losses.told).filter(|_| on) {
         out.loss(path);
@@ -237,6 +251,7 @@ impl Plugin for Translate {
         }?;
         pairs::apply(&mut request, client, &mut context.losses);
         let names = names::apply(&mut request, upstream);
+        settle_choice(&mut request, &mut context);
         if upstream == protocol::MESSAGES && settings.cache_marks {
             cache_marks::trim(&mut request, &mut context.losses);
         } else {

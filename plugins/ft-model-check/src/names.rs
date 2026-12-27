@@ -1,4 +1,5 @@
-//! 两个模型名是不是同一个。只忽略大小写、路由前缀和日期后缀，其余靠用户写的别名，不做模糊匹配。
+//! 两个模型名是不是同一个。只忽略大小写、路由前缀、`:free` 这类路由标签和日期后缀，
+//! 其余靠用户写的别名，不做模糊匹配。
 use std::collections::HashMap;
 
 use serde_json::Value as Json;
@@ -37,9 +38,24 @@ fn bare(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
+/// 只影响怎么选路，不是另一个模型。和核心 `scan.rs` 的那份相同。
+const ROUTING_TAGS: [&str; 9] =
+    ["free", "thinking", "online", "nitro", "floor", "extended", "beta", "exacto", "latest"];
+
+/// 去掉路由前缀，分成名字和标签。`:8b` 是大小，不同就是另一个模型。
+fn name_and_tag(model: &str) -> (&str, &str) {
+    let (name, tag) = bare(model).split_once(':').unwrap_or((bare(model), ""));
+    let routing = ROUTING_TAGS.iter().any(|word| tag.eq_ignore_ascii_case(word));
+    (name, if routing { "" } else { tag })
+}
+
 /// 两边都带日期时，日期也要相同。
 pub fn same_model(a: &str, b: &str) -> bool {
-    let (a, b) = (bare(a).replace('@', "-"), bare(b).replace('@', "-"));
+    let ((a, tag), (b, other)) = (name_and_tag(a), name_and_tag(b));
+    if !tag.eq_ignore_ascii_case(other) {
+        return false;
+    }
+    let (a, b) = (a.replace('@', "-"), b.replace('@', "-"));
     let (a, b) = (a.as_str(), b.as_str());
     if a.eq_ignore_ascii_case(b) {
         return true;

@@ -3,6 +3,7 @@
 //! 新款 Claude 改用 adaptive 推理。
 use elaina_plugin::protocol;
 
+use crate::custom_tools::Form;
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Part, Reasoning, Request, Role, Seal, Source, Stop, Text,
@@ -107,8 +108,13 @@ fn read_tool<'a>(tool: Node<'a>, context: &mut Context<'_>) -> Result<Option<Too
     let Some(mut fields) = tool.into_fields() else { return Ok(None) };
     let name = fields.text("name").unwrap_or_default();
     let kind = fields.text("type").unwrap_or_default();
-    // 有 type 又没有 schema 的都是 Anthropic 定义的工具，别家不认识。
-    let Some(schema) = fields.take("input_schema") else {
+    // 有 type 又没有 schema 的都是 Anthropic 定义的工具，别家不认识。客户端执行的补上 schema。
+    let known = custom_tools::anthropic(&kind).filter(|_| context.settings.custom_tools);
+    let (description, schema) = if let Some(schema) = fields.take("input_schema") {
+        (fields.text("description"), schema.raw)
+    } else if let Some((description, schema)) = known {
+        (Some(description.into()), schema)
+    } else {
         let kind = if kind.is_empty() { name } else { kind };
         context.hosted(&kind)?;
         context.losses.add(&format!("tools[].{kind}"));
@@ -117,10 +123,10 @@ fn read_tool<'a>(tool: Node<'a>, context: &mut Context<'_>) -> Result<Option<Too
     let tool = Tool {
         name,
         namespace: None,
-        description: fields.text("description"),
-        schema: schema.raw.into(),
+        description,
+        schema: schema.into(),
         strict: fields.take("strict").and_then(|n| n.as_bool()).unwrap_or(false),
-        custom: false,
+        form: Form::Function,
         cache: cache_marks::read(&mut fields, "tools[].cache_control"),
     };
     context.losses.rest("tools[].", fields);
@@ -286,7 +292,7 @@ pub fn object_text(args: &str) -> &str {
 /// Anthropic 要求 schema 是写明 `type` 的对象。其余原样搬，键的次序不变。
 fn write_schema(o: &mut Object<'_>, tool: &Tool<'_>) {
     let out = o.key("input_schema");
-    if tool.custom {
+    if tool.form == Form::Custom {
         return out.push_str(custom_tools::SCHEMA);
     }
     match json::parse(tool.schema.as_bytes()).ok() {
@@ -318,7 +324,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 for tool in &request.tools {
                     l.object(|o| {
                         o.str("name", &tool.name);
-                        if tool.custom {
+                        if tool.form == Form::Custom {
                             o.str("description", &custom_tools::description(tool));
                         } else if let Some(text) = &tool.description {
                             o.str("description", text);

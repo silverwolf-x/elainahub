@@ -1,8 +1,11 @@
 //! OpenAI Responses，Codex 用的协议。
 //! 移植自 pansy `proto/responses.rs`（MIT，提交 2c32011）。自定义工具的输入改成边到边写，
 //! 补了 MCP 工具分组、工具返回的图片、结构化输出和丢失报告。
+use std::collections::HashSet;
+
 use elaina_plugin::protocol;
 
+use crate::custom_tools::Form;
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop, Text,
@@ -50,6 +53,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         }
         context.losses.rest("text.", text);
     }
+    // 历史里搜出来的工具接在后面，声明过的次序不变。
+    read_tools(body.list("tools"), &mut request, context)?;
     match body.take("input").map(|n| n.kind) {
         Some(Kind::Text(text)) => push(&mut request.messages, Role::User, vec![Part::Text(Block::new(text))]),
         Some(Kind::List(items)) => {
@@ -59,20 +64,26 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         }
         _ => return Err("没有 input".into()),
     }
-    for tool in body.list("tools") {
-        let Some(mut tool) = tool.into_fields() else { continue };
-        if tool.0.iter().any(|(k, v)| k == "type" && v.text() == Some("namespace")) {
-            let space = tool.text("name").unwrap_or_default();
-            for inner in tool.list("tools").into_iter().filter_map(Node::into_fields) {
-                read_tool(inner, Some(space.clone()), &mut request, context)?;
-            }
-        } else {
-            read_tool(tool, None, &mut request, context)?;
-        }
-    }
+    // 同一个工具会被搜出来好几次。
+    let mut seen = HashSet::new();
+    request.tools.retain(|tool| seen.insert((tool.namespace.clone(), tool.name.clone())));
     request.tool_choice = body.take("tool_choice").and_then(chat::choice_of);
     context.losses.rest("", body);
     Ok(request)
+}
+
+fn read_tools<'a>(tools: Vec<Node<'a>>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
+    for mut tool in tools.into_iter().filter_map(Node::into_fields) {
+        if tool.0.iter().any(|(k, v)| k == "type" && v.text() == Some("namespace")) {
+            let space = tool.text("name").unwrap_or_default();
+            for inner in tool.list("tools").into_iter().filter_map(Node::into_fields) {
+                read_tool(inner, Some(space.clone()), request, context)?;
+            }
+        } else {
+            read_tool(tool, None, request, context)?;
+        }
+    }
+    Ok(())
 }
 
 fn read_tool<'a>(
@@ -82,29 +93,40 @@ fn read_tool<'a>(
     context: &mut Context<'_>,
 ) -> Result<(), String> {
     let kind = tool.text("type").unwrap_or_default();
-    let custom = kind == "custom";
-    if !custom && kind != "function" || custom && !context.settings.custom_tools {
-        let name = if custom { tool.text("name").unwrap_or_default() } else { kind };
+    let form = Form::of_tool(&kind, &tool).filter(|f| *f == Form::Function || context.settings.custom_tools);
+    let Some(form) = form else {
+        let name = if kind == "custom" { tool.text("name").unwrap_or_default() } else { kind };
         context.hosted(&name)?;
         context.losses.add(&format!("tools[].{name}"));
         return Ok(());
+    };
+    let name = tool.text("name").unwrap_or(form.name().into());
+    let (description, schema) = match form.documented() {
+        Some((description, schema)) => (Some(description.into()), schema),
+        None => {
+            let schema = tool.take(if form == Form::Custom { "format" } else { "parameters" });
+            (tool.text("description"), schema.map_or("", |n| n.raw))
+        }
+    };
+    let strict = tool.take("strict").and_then(|n| n.as_bool()).unwrap_or(false);
+    request.tools.push(Tool { name, namespace, description, schema: schema.into(), strict, form, cache: None });
+    tool.skip(&["execution"]);
+    if let Some(mut place) = tool.fields("environment") {
+        place.skip(&["type"]);
+        context.losses.rest("tools[].environment.", place);
     }
-    request.tools.push(Tool {
-        name: tool.text("name").unwrap_or_default(),
-        namespace,
-        description: tool.text("description"),
-        schema: tool.take(if custom { "format" } else { "parameters" }).map_or("", |n| n.raw).into(),
-        strict: tool.take("strict").and_then(|n| n.as_bool()).unwrap_or(false),
-        custom,
-        cache: None,
-    });
     context.losses.rest("tools[].", tool);
     Ok(())
 }
 
 fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
     let kind = item.text("type").unwrap_or("message".into());
-    item.skip(&["id", "status"]);
+    let (own, status) = (item.text("id"), item.text("status"));
+    if kind.starts_with("tool_search_") && item.text("execution").as_deref() != Some("client") {
+        // 原厂自己搜的。搜出来的工具本来就在 tools 里。
+        context.losses.add(&format!("input[].{kind}"));
+        return Ok(());
+    }
     let (role, parts) = match &*kind {
         "message" => {
             let role = item.text("role").unwrap_or_default();
@@ -122,31 +144,64 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 _ => (Role::User, parts),
             }
         }
-        "function_call" | "custom_tool_call" => {
-            let custom = kind == "custom_tool_call";
+        "function_call" | "custom_tool_call" | "local_shell_call" | "shell_call" | "apply_patch_call"
+        | "tool_search_call" => {
+            let form = Form::of_call(&kind);
             let space = item.text("namespace");
-            let args = item.take(if custom { "input" } else { "arguments" }).map(|n| match n.kind {
+            let args = item.take(form.key()).map(|n| match n.kind {
                 Kind::Text(text) => text,
-                _ => n.raw.into(),
+                _ if form.streams() => n.raw.into(),
+                _ => form.arguments(n),
             });
+            item.skip(&["environment", "caller", "created_by"]);
             let call = Call {
-                id: item.text("call_id").unwrap_or_default(),
-                name: qualified(space.as_deref(), item.text("name").unwrap_or_default()),
+                id: item.text("call_id").or(own).unwrap_or_default(),
+                name: qualified(space.as_deref(), item.text("name").unwrap_or(form.name().into())),
                 args: args.unwrap_or_default(),
-                custom,
+                custom: form == Form::Custom,
                 cache: None,
             };
             (Role::Assistant, vec![Part::Call(call)])
         }
-        "function_call_output" | "custom_tool_call_output" => {
-            item.skip(&["name"]);
+        "function_call_output"
+        | "custom_tool_call_output"
+        | "local_shell_call_output"
+        | "shell_call_output"
+        | "apply_patch_call_output" => {
+            item.skip(&["name", "max_output_length", "caller", "created_by"]);
             let parts = match item.take("output") {
                 Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
+                // 每条命令的 stdout、stderr 和退出码。
+                Some(Node { raw, .. }) if kind == "shell_call_output" => vec![Part::Text(Block::new(raw))],
                 Some(output) => content_parts(output, context),
+                None if kind == "apply_patch_call_output" => {
+                    vec![Part::Text(Block::new(status.clone().unwrap_or("completed".into())))]
+                }
                 None => Vec::new(),
             };
+            let id = item.text("call_id").or(own).unwrap_or_default();
+            let failed = kind == "apply_patch_call_output" && status.as_deref() == Some("failed");
+            (Role::User, vec![Part::Result(ToolResult { id, name: None, parts, failed, cache: None })])
+        }
+        // 搜到的工具从这一轮起可以用。
+        "tool_search_output" => {
+            let from = request.tools.len();
+            read_tools(item.list("tools"), request, context)?;
+            let names: Vec<Text<'a>> = request.tools[from..]
+                .iter()
+                .map(|tool| qualified(tool.namespace.as_deref(), tool.name.clone()))
+                .collect();
+            let found =
+                if names.is_empty() { "No tools found.".into() } else { format!("Found tools: {}", names.join(", ")) };
             let id = item.text("call_id").unwrap_or_default();
+            let parts = vec![Part::Text(Block::new(found))];
             (Role::User, vec![Part::Result(ToolResult { id, name: None, parts, failed: false, cache: None })])
+        }
+        // Codex 对有的模型把工具放在这里，不放在 tools 里。
+        "additional_tools" => {
+            read_tools(item.list("tools"), request, context)?;
+            item.skip(&["role"]);
+            (Role::User, Vec::new())
         }
         "reasoning" => {
             let texts = ["content", "summary"].map(|key| {
@@ -310,7 +365,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     l.object(|o| {
                         o.str("type", "function");
                         o.str("name", &tool.name);
-                        if tool.custom {
+                        if tool.form == Form::Custom {
                             o.str("description", &custom_tools::description(tool));
                         } else if let Some(text) = &tool.description {
                             o.str("description", text);
@@ -561,11 +616,10 @@ impl Reader for Upstream {
 enum Shape {
     Message,
     Reasoning,
-    Call,
-    Custom,
+    Call(Form),
 }
 
-/// 一个输出项。`text` 是已经转义过的正文、推理、参数或输入。
+/// 一个输出项。`text` 是已经转义过的正文、推理、参数或输入；参数是对象的工具，是 JSON 原文。
 struct Item {
     shape: Shape,
     id: String,
@@ -581,19 +635,34 @@ impl Item {
         let prefix = match shape {
             Shape::Message => "msg_",
             Shape::Reasoning => "rs_",
-            Shape::Call => "fc_",
-            Shape::Custom => "ctc_",
+            Shape::Call(Form::Function) => "fc_",
+            Shape::Call(Form::Custom) => "ctc_",
+            Shape::Call(Form::LocalShell) => "lsh_",
+            Shape::Call(Form::Shell) => "sh_",
+            Shape::Call(Form::Patch) => "apc_",
+            Shape::Call(Form::Search) => "tsc_",
         };
         let (text, call_id, name) = Default::default();
         Item { shape, id: ids.next(prefix), text, call_id, name, namespace: None, seal: None }
+    }
+
+    fn call(form: Form, id: &str, name: &str, namespace: Option<&String>, ids: &mut Ids) -> Item {
+        let mut item = Item::new(Shape::Call(form), ids);
+        item.call_id = ids.or_new(id, "call_");
+        if form == Form::LocalShell {
+            // 这种结果没有 `call_id`，靠 `id` 配对。
+            item.id.clone_from(&item.call_id);
+        }
+        name.clone_into(&mut item.name);
+        item.namespace = namespace.cloned();
+        item
     }
 
     fn write(&self, o: &mut Object<'_>, done: bool) {
         let kind = match self.shape {
             Shape::Message => "message",
             Shape::Reasoning => "reasoning",
-            Shape::Call => "function_call",
-            Shape::Custom => "custom_tool_call",
+            Shape::Call(form) => form.item(),
         };
         o.str("id", &self.id);
         o.str("type", kind);
@@ -619,13 +688,20 @@ impl Item {
                     o.str("encrypted_content", seal);
                 }
             }
-            Shape::Call | Shape::Custom => {
+            Shape::Call(form) if !form.streams() => {
+                o.str("call_id", &self.call_id);
+                if form == Form::Search {
+                    o.str("execution", "client");
+                }
+                o.raw(form.key(), &self.text);
+            }
+            Shape::Call(form) => {
                 o.str("call_id", &self.call_id);
                 o.str("name", &self.name);
                 if let Some(space) = &self.namespace {
                     o.str("namespace", space);
                 }
-                o.escaped(if self.shape == Shape::Custom { "input" } else { "arguments" }, &self.text);
+                o.escaped(form.key(), &self.text);
             }
         }
     }
@@ -802,13 +878,13 @@ impl Client {
                     o.object("part", |o| write_summary(o, text));
                 });
             }
-            Shape::Reasoning => {}
-            Shape::Call => {
+            Shape::Call(Form::Function) => {
                 self.about("response.function_call_arguments.done", id, out, |o| o.escaped("arguments", text));
             }
-            Shape::Custom => {
+            Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
             }
+            Shape::Reasoning | Shape::Call(_) => {}
         }
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
@@ -867,22 +943,33 @@ impl Write for Client {
     }
 
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, out: &mut String) {
-        let custom = origin.is_some_and(|n| n.custom);
-        let mut item = Item::new(if custom { Shape::Custom } else { Shape::Call }, &mut self.ids);
-        item.call_id = self.ids.or_new(id, "call_");
-        item.name = origin.map_or(name, |n| &n.name).to_owned();
-        item.namespace = origin.and_then(|n| n.namespace.clone());
-        self.begin(item, out);
+        let form = origin.map_or(Form::Function, |n| n.form);
+        let (name, namespace) = (origin.map_or(name, |n| &n.name), origin.and_then(|n| n.namespace.as_ref()));
+        let item = Item::call(form, id, name, namespace, &mut self.ids);
+        if form.streams() {
+            self.begin(item, out);
+        } else {
+            self.close(out);
+            self.open = Some(item);
+        }
     }
 
     fn args(&mut self, text: &str, out: &mut String) {
-        let custom = self.shape() == Some(Shape::Custom);
-        let name =
-            if custom { "response.custom_tool_call_input.delta" } else { "response.function_call_arguments.delta" };
+        let name = match &mut self.open {
+            Some(Item { shape: Shape::Call(form), text: args, .. }) if !form.streams() => return args.push_str(text),
+            Some(Item { shape: Shape::Call(Form::Custom), .. }) => "response.custom_tool_call_input.delta",
+            _ => "response.function_call_arguments.delta",
+        };
         self.delta(name, "", text, out);
     }
 
     fn call_end(&mut self, out: &mut String) {
+        if let Some(Shape::Call(form)) = self.shape().filter(|s| !matches!(s, Shape::Call(f) if f.streams()))
+            && let Some(mut item) = self.open.take()
+        {
+            item.text = form.payload(&item.text);
+            self.begin(item, out);
+        }
         self.close(out);
     }
 
@@ -913,12 +1000,13 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 item.seal.clone_from(seal);
                 item
             }
-            Piece::Call { id, name, namespace, custom, args } => {
-                let mut item = Item::new(if *custom { Shape::Custom } else { Shape::Call }, ids);
-                json::escape(&mut item.text, args);
-                item.call_id.clone_from(id);
-                item.name.clone_from(name);
-                item.namespace.clone_from(namespace);
+            Piece::Call { id, name, namespace, form, args } => {
+                let mut item = Item::call(*form, id, name, namespace.as_ref(), ids);
+                if form.streams() {
+                    json::escape(&mut item.text, args);
+                } else {
+                    item.text = form.payload(args);
+                }
                 item
             }
         };

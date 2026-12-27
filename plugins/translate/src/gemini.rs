@@ -2,6 +2,7 @@
 //! 移植自 pansy `proto/gemini.rs`（MIT，提交 2c32011）。工具返回的图片、结构化输出和丢失报告是补的。
 use elaina_plugin::protocol;
 
+use crate::custom_tools::Form;
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Seal, Source, Stop,
@@ -109,7 +110,7 @@ fn read_tools<'a>(tool: Node<'a>, request: &mut Request<'a>, context: &mut Conte
             description: one.text("description"),
             schema: schema.unwrap_or_default(),
             strict: false,
-            custom: false,
+            form: Form::Function,
             cache: None,
         });
         context.losses.rest("tools[].functionDeclarations[].", one);
@@ -367,7 +368,7 @@ fn write_tools(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<
                 for tool in &request.tools {
                     l.object(|o| {
                         o.str("name", &tool.name);
-                        if tool.custom {
+                        if tool.form == Form::Custom {
                             o.str("description", &custom_tools::description(tool));
                         } else if let Some(text) = &tool.description {
                             o.str("description", text);

@@ -15,7 +15,7 @@ use serde_json::{Value as Json, json};
 
 use names::{Aliases, same_model};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// 补算时一次看多少行事实。
 const PAGE: i64 = 5000;
 /// 记住多少个会话最近用的模型，两代各一半。
@@ -124,7 +124,7 @@ struct Sessions {
 }
 
 impl Sessions {
-    /// 新模型连着用了两次才算换，返回原来的。标题这类一次性的小请求混在中间不算。
+    /// 旧的和新的都连着用过两次才算换，返回原来的。标题这类一次性的小请求排在开头或混在中间都不算。
     fn changed(&mut self, session: u64, model: &str) -> Option<String> {
         let mut used = self.young.remove(&session).or_else(|| self.old.remove(&session)).unwrap_or_default();
         let mut before = None;

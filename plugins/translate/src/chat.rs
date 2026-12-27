@@ -1,5 +1,6 @@
 //! OpenAI Chat Completions，多数兼容站点说的协议。
 //! 移植自 pansy `proto/chat.rs`（MIT，提交 2c32011）。补了缓存断点、结构化输出、文件、并行工具排队和丢失报告。
+use crate::custom_tools::Form;
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Message, Part, Reasoning, Request, Role, Source, Stop,
@@ -62,7 +63,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         let Some(mut tool) = tool.into_fields() else { continue };
         let kind = tool.text("type").unwrap_or_default();
         let outer = cache_marks::read(&mut tool, "tools[].cache_control");
-        let Some(mut function) = tool.fields("function") else {
+        let custom = kind == "custom" && context.settings.custom_tools;
+        let Some(mut function) = tool.fields(if custom { "custom" } else { "function" }) else {
             context.hosted(&kind)?;
             context.losses.add(&format!("tools[].{kind}"));
             continue;
@@ -71,9 +73,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             name: function.text("name").unwrap_or_default(),
             namespace: None,
             description: function.text("description"),
-            schema: function.take("parameters").map_or("", |n| n.raw).into(),
+            schema: function.take(if custom { "format" } else { "parameters" }).map_or("", |n| n.raw).into(),
             strict: function.take("strict").and_then(|n| n.as_bool()).unwrap_or(false),
-            custom: false,
+            form: if custom { Form::Custom } else { Form::Function },
             cache: outer.or(cache_marks::read(&mut function, "tools[].cache_control")),
         });
         context.losses.rest("tools[].", tool);
@@ -102,9 +104,11 @@ pub fn choice_of(node: Node<'_>) -> Option<Choice<'_>> {
             _ => Choice::Auto,
         }),
         Kind::Object(mut fields) => {
-            let mut inner = fields.fields("function").unwrap_or(fields);
+            let kind = fields.text("type");
+            let mut inner = fields.fields("function").or_else(|| fields.fields("custom")).unwrap_or(fields);
             let space = inner.text("namespace");
-            inner.text("name").map(|name| Choice::Tool(crate::names::qualified(space.as_deref(), name)))
+            // 厂商定义的工具只写 `type`。
+            inner.text("name").or(kind).map(|name| Choice::Tool(crate::names::qualified(space.as_deref(), name)))
         }
         _ => None,
     }
@@ -153,10 +157,11 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
             parts.extend(content.map(|c| content_parts(c, context)).unwrap_or_default());
             for call in message.list("tool_calls") {
                 let Some(mut call) = call.into_fields() else { continue };
-                call.skip(&["type", "index"]);
+                let custom = call.text("type").as_deref() == Some("custom");
+                call.skip(&["index"]);
                 let id = call.text("id").unwrap_or_default();
-                let mut function = call.fields("function").unwrap_or_default();
-                let args = function.take("arguments").map(|n| match n.kind {
+                let mut function = call.fields(if custom { "custom" } else { "function" }).unwrap_or_default();
+                let args = function.take(if custom { "input" } else { "arguments" }).map(|n| match n.kind {
                     Kind::Text(text) => text,
                     _ => n.raw.into(),
                 });
@@ -164,7 +169,7 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
                     id,
                     name: function.text("name").unwrap_or_default(),
                     args: args.unwrap_or_default(),
-                    custom: false,
+                    custom,
                     cache: None,
                 }));
                 context.losses.rest("messages[].tool_calls[].", call);
@@ -343,7 +348,7 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, co
 /// 参数的 schema。没有参数的工具，OpenAI 也要求写明是空对象。
 pub fn write_schema(out: &mut String, tool: &Tool<'_>) {
     out.push_str(match tool.schema.trim() {
-        _ if tool.custom => custom_tools::SCHEMA,
+        _ if tool.form == Form::Custom => custom_tools::SCHEMA,
         "" | "{}" | "null" => r#"{"type":"object","properties":{}}"#,
         schema => schema,
     });
@@ -390,7 +395,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                         o.str("type", "function");
                         o.object("function", |o| {
                             o.str("name", &tool.name);
-                            if tool.custom {
+                            if tool.form == Form::Custom {
                                 o.str("description", &custom_tools::description(tool));
                             } else if let Some(text) = &tool.description {
                                 o.str("description", text);
@@ -701,11 +706,13 @@ pub struct Client {
     head: String,
     usage_chunk: bool,
     calls: i32,
+    /// 正在写的是自定义工具。
+    custom: bool,
 }
 
 impl Client {
     pub fn new(ids: Ids, usage_chunk: bool) -> Client {
-        Client { ids, head: String::new(), usage_chunk, calls: -1 }
+        Client { ids, head: String::new(), usage_chunk, calls: -1, custom: false }
     }
 
     fn chunk(&self, finish: Option<&str>, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
@@ -731,6 +738,20 @@ impl Client {
             });
         });
     }
+}
+
+/// 调用写在哪个键里，参数又写在哪个键里。
+fn call_keys(custom: bool) -> (&'static str, &'static str) {
+    if custom { ("custom", "input") } else { ("function", "arguments") }
+}
+
+fn write_call(o: &mut Object<'_>, name: &str, args: &str, custom: bool) {
+    let (kind, key) = call_keys(custom);
+    o.str("type", kind);
+    o.object(kind, |o| {
+        o.str("name", name);
+        o.str(key, args);
+    });
 }
 
 fn head(o: &mut Object<'_>, id: &str, kind: &str, model: &str) {
@@ -766,18 +787,16 @@ impl Write for Client {
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, out: &mut String) {
         self.calls += 1;
         let id = self.ids.or_new(id, "call_");
+        self.custom = origin.is_some_and(|n| n.form == Form::Custom);
         self.tool(out, |o| {
             o.str("id", &id);
-            o.str("type", "function");
-            o.object("function", |o| {
-                o.str("name", origin.map_or(name, |n| &n.name));
-                o.str("arguments", "");
-            });
+            write_call(o, origin.map_or(name, |n| &n.name), "", self.custom);
         });
     }
 
     fn args(&mut self, text: &str, out: &mut String) {
-        self.tool(out, |o| o.object("function", |o| o.str("arguments", text)));
+        let (kind, key) = call_keys(self.custom);
+        self.tool(out, |o| o.object(kind, |o| o.str(key, text)));
     }
 
     fn call_end(&mut self, _out: &mut String) {}
@@ -820,7 +839,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         match piece {
             Piece::Text(more) => text.push_str(more),
             Piece::Thinking { text: more, .. } => reasoning.push_str(more),
-            Piece::Call { id, name, args, .. } => calls.push((id, name, args)),
+            Piece::Call { id, name, args, form, .. } => calls.push((id, name, args, *form == Form::Custom)),
         }
     }
     json::object(out, |o| {
@@ -840,14 +859,10 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                     }
                     if !calls.is_empty() {
                         o.list("tool_calls", |l| {
-                            for (id, name, args) in &calls {
+                            for (id, name, args, custom) in &calls {
                                 l.object(|o| {
                                     o.str("id", id);
-                                    o.str("type", "function");
-                                    o.object("function", |o| {
-                                        o.str("name", name);
-                                        o.str("arguments", args);
-                                    });
+                                    write_call(o, name, args, *custom);
                                 });
                             }
                         });
