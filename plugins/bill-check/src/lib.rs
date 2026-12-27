@@ -262,6 +262,8 @@ impl Bill {
             reading.state = if left < 0.0 { "unlimited".into() } else { "new".into() };
             reading.balance = (left >= 0.0).then_some(left);
             reading.currency = currency;
+            // 第一个地址没有读到时留下的话，不再有用。
+            reading.note.clear();
             reading.save(out);
             return Ok(());
         }
