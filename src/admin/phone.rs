@@ -54,6 +54,7 @@ pub(super) async fn handle(app: &App, method: &str) -> Outcome {
     if let Some(secret) = change {
         let saved = block_in_place(|| app.secrets.put_many(vec![(PHONE.into(), secret)]));
         saved.map_err(|e| EditError::Disk(format!("口令没有存下：{e}")))?;
+        app.live.revoke_phones();
     }
     // 问系统要地址可能要等，不能占着转发用的线程。
     let found = spawn_blocking(addresses).await.map_err(|e| Failure::internal(e.to_string()))?;

@@ -226,7 +226,8 @@ async function live() {
     } finally {
       clearTimeout(watchdog);
     }
-    if (document.hidden) continue;
+    // 口令作废了，不算断线，不用等。
+    if (document.hidden || locked) continue;
     // 自己放开的连接：刚放开就切回来了，直接重连，不算断线。
     if (parked) continue;
     online = false;
@@ -250,6 +251,9 @@ function frame(text) {
 }
 
 const heard = {
+  revoked: () => {
+    locked = true;
+  },
   hello: body => body.revision !== state.revision && refresh(),
   config: body => {
     if (body.revision !== state.revision) refresh();

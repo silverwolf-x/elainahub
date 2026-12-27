@@ -33,9 +33,11 @@ impl Feed {
     }
 }
 
-pub(super) fn open(app: &App) -> Response<Body> {
+/// `phone` 是请求用的手机口令，电脑上的页面是 None。
+pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
     let hello = frame("hello", &json!({ "revision": app.config().revision }));
-    let feed = Feed(app.live.subscribe(Bytes::from(format!("retry: 5000\n{hello}"))));
+    let first = Bytes::from(format!("retry: 5000\n{hello}"));
+    let feed = Feed(app.live.subscribe(first, phone, |token| super::phone::knows(app, token)));
     let mut response = Response::new(Body::Live(feed));
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));

@@ -12,6 +12,8 @@ use crate::now_ms;
 
 /// 每个界面连接最多积压多少条。满了就断开，界面会重连并重拉状态。
 const BACKLOG: usize = 256;
+/// 告诉页面口令作废了，直接显示登录，不当成断线。
+const REVOKED: &[u8] = b"event: revoked\ndata: {}\n\n";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Banner {
@@ -89,22 +91,34 @@ pub fn report_panic(info: &PanicHookInfo<'_>) {
 /// 打开着的 `GET /api/live` 连接。
 #[derive(Default)]
 pub(crate) struct Live {
-    all: Mutex<Vec<mpsc::Sender<Bytes>>>,
+    /// 前一项是“用手机口令连上的”。
+    all: Mutex<Vec<(bool, mpsc::Sender<Bytes>)>>,
     opened: Notify,
 }
 
 impl Live {
-    fn lock(&self) -> MutexGuard<'_, Vec<mpsc::Sender<Bytes>>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<(bool, mpsc::Sender<Bytes>)>> {
         self.all.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `first` 是连上后马上收到的内容。
-    pub(crate) fn subscribe(&self, first: Bytes) -> mpsc::Receiver<Bytes> {
+    /// `first` 是连上后马上收到的内容。`phone` 是用的手机口令，电脑上的页面是 None。
+    /// `known` 在锁里再认一次口令：认完身份到订上之间口令可能刚被作废，那样的连接收完就结束。
+    pub(crate) fn subscribe(
+        &self,
+        first: Bytes,
+        phone: Option<&str>,
+        known: impl FnOnce(&str) -> bool,
+    ) -> mpsc::Receiver<Bytes> {
         let (tx, rx) = mpsc::channel(BACKLOG);
         // 刚建的通道是空的，一定放得下。
         let _ = tx.try_send(first);
-        self.lock().push(tx);
-        self.opened.notify_one();
+        let mut all = self.lock();
+        if phone.is_none_or(known) {
+            all.push((phone.is_some(), tx));
+            self.opened.notify_one();
+        } else {
+            let _ = tx.try_send(Bytes::from_static(REVOKED));
+        }
         rx
     }
 
@@ -115,12 +129,23 @@ impl Live {
 
     pub(crate) fn watched(&self) -> bool {
         let mut all = self.lock();
-        all.retain(|tx| !tx.is_closed());
+        all.retain(|(_, tx)| !tx.is_closed());
         !all.is_empty()
     }
 
     pub(crate) fn send(&self, frame: Bytes) {
-        self.lock().retain(|tx| tx.try_send(frame.clone()).is_ok());
+        self.lock().retain(|(_, tx)| tx.try_send(frame.clone()).is_ok());
+    }
+
+    /// 手机口令换了或作废了：用它开的连接马上结束。
+    pub(crate) fn revoke_phones(&self) {
+        self.lock().retain(|(phone, tx)| {
+            // 积压满了放不下也照样关掉；页面重连时得到 403，一样回到登录。
+            if *phone {
+                let _ = tx.try_send(Bytes::from_static(REVOKED));
+            }
+            !*phone
+        });
     }
 
     /// 结束所有连接，退出时不用等它们。
