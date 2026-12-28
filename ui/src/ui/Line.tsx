@@ -25,7 +25,7 @@ export function Mini(props: { icon: IconName; tip: string; text?: string; tone?:
   return (
     <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-1">
       <Icon name={props.icon} size="sm" tone={props.tone ?? "muted"} />
-      <If when={props.text}><Text class={`text-xs tabular-nums ${TEXT[props.tone ?? "muted"]}`}>{props.text}</Text></If>
+      <If when={props.text}><Text class={`text-right text-xs tabular-nums ${TEXT[props.tone ?? "muted"]}`}>{props.text}</Text></If>
     </View>
   );
 }
