@@ -9,7 +9,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 | 发往 `dev` 或 main 的 PR | `build` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
 | 合并进 `dev` 或 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `cache` | 编同样的东西，存缓存 |
 | 手动，在 `dev` 或 main 上 | `cache` | 编同样的东西，缓存名变了才存 |
-| 标签 `v*` | `release` | 核对标签、版本和发布说明，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
+| 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。PR 的最后一个提交不要写 `[skip ci]`。
 - `build` 按 PR 改到的文件分流：只改 `ui/` 和文档时不恢复 Rust 缓存、不跑 cargo；改了 `ui/`、`ci.yml` 或 `ui.sh` 才打包界面（`ui.sh`：`nsh check`、`build`、`test`、`package` 打网页和托盘面板，打包时 `CARGO=none`）。NSH 用官方的 `native-shell/setup-nsh` 装最新正式版。
@@ -47,8 +47,10 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 
 ## 发新版
 
-1. 版本号和 `docs/releases/标签名.md` 用一个 PR 合进 `dev`。
+1. 版本号用 PR 合进 `dev`。
 2. 开 `dev` 到 main 的 PR。它的 `build` 会用最新的工具链和依赖编一遍，没通过先修。
 3. 用普通 merge 合并，合并提交就是新版本的提交：`gh pr merge 号 --merge --subject "release: v版本号"`。标签打在这个提交上，等 `release` 建出草稿。
 4. 下载草稿里的便携包，解到项目的 `tmp/` 里在本机测，测完删掉。
 5. 通过后公开草稿：`gh release edit 标签名 --draft=false`。
+
+发版说明按 `.github/cliff.toml` 自动生成，发布后可以在网页上改。不兼容的提交标题加 `!`，会单列一组。
