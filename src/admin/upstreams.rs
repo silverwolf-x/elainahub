@@ -1,32 +1,35 @@
 //! 渠道：探测、新建、删除、重测。
 use std::sync::Arc;
 
-use hyper::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, hidden, state};
 use crate::channels::discover::{self, Broken, discover, normalize};
-use crate::config::{Channel, EditError, Found, private_url};
+use crate::config::{Channel, Found, private_url};
 use crate::forward::upstream::mask_proxy;
 use crate::said::Said;
 use crate::store::ledger::Payer;
 use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, ImportReport, Origin, Secret};
 use crate::{App, accounts::oauth, proxy_for};
 
-/// 只有登录账号的渠道没有可读的模型列表和接口，页面上给它 `listed_models` 和唯一的官方接口。
+/// 页面上看到的型号和接口。登录账号的官方接口是写死的，检测不到，在这里补上；
+/// 没有密钥的渠道只有它，手写的别的接口用不了，不列。
 pub(super) fn shown(channel: &Channel) -> Discovery {
     let mut discovery = channel.discovery.clone();
-    let Some(protocol) = discover::login_protocol(channel) else { return discovery };
     discovery.models = discover::listed_models(channel).to_vec();
-    if let Some(prefix) = oauth::official(AccountKind::ClientLogin, protocol) {
-        discovery.endpoints = vec![Endpoint {
+    let Some(protocol) = discover::login_protocol(channel) else { return discovery };
+    let Some(prefix) = oauth::official(AccountKind::ClientLogin, protocol) else { return discovery };
+    let keyed = channel.has_api_key();
+    discovery.endpoints.retain(|e| keyed && (e.protocol != protocol || e.status == Availability::Yes));
+    if discovery.endpoints.iter().all(|e| e.protocol != protocol) {
+        discovery.endpoints.push(Endpoint {
             protocol,
             status: Availability::Yes,
             prefix: prefix.to_string(),
             reason: Said::new("detect.login_fixed"),
             manual: false,
-        }];
+        });
     }
     discovery
 }
@@ -194,7 +197,7 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
 }
 
 /// 正文是 `[[upstream]]` 的字段，另加 `keys`（每行一把）和 `discovery`（探测结果，没有就在后台探测）。
-pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
+fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     let text = |value: Option<Value>| match value {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(text)) => Ok(text),
@@ -227,11 +230,12 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
             fields.insert("allow_private".into(), true.into());
         }
     }
+    let family = accounts::family(&text(fields.get("channel").cloned())?, &base_url);
     let mut report = ImportReport::default();
     let id = app.update(None, |draft| {
         let id = draft.new_id();
         draft.set(&["upstream", &id.to_string()], &Value::Object(fields))?;
-        accounts::paste(app, draft, id, &keys, &mut report)?;
+        accounts::paste(app, draft, (id, family), &keys, &mut report)?;
         if discovery.is_some() {
             draft.cache.insert(id, Found { from: base_url, discovery, ..Found::default() });
         }
@@ -242,21 +246,7 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
 }
 
 pub(super) fn delete(app: &Arc<App>, id: u32) -> Outcome {
-    let config = app.config();
-    let users = config.models.iter().filter(|m| m.targets.iter().any(|t| t.upstream == id));
-    let users: Vec<&str> = users.map(|m| m.name.as_str()).collect();
-    if !users.is_empty() {
-        return Err(Failure::new(
-            StatusCode::CONFLICT,
-            "in_use",
-            Said::new("error.channel_in_use").with("models", users),
-        ));
-    }
-    app.update(None, |draft| {
-        let missing = || EditError::Missing(Said::new("error.channel_missing"));
-        draft.now.channel(id).ok_or_else(missing)?;
-        draft.set(&["upstream", &id.to_string()], &Value::Null)
-    })?;
+    app.update(None, |draft| draft.set_path(&format!("upstream.{id}"), &Value::Null))?;
     app.warm();
     Ok(json!({}))
 }

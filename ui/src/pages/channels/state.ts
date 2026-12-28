@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { type Account, type Channel, configureServer, Failure, getState, listRequests, pointer, type Preset, tryChannel, accountAction, deleteChannel, type UsageRow, usageSince, say, why } from "../../api";
+import { type Account, type Channel, configureServer, Failure, getState, listRequests, pointer, type Preset, tryChannel, accountAction, type UsageRow, usageSince, say, why } from "../../api";
 import { go, route } from "../../shell/routes";
 import * as T from "../../text";
 import { complain, toast } from "../../ui";
@@ -20,19 +20,26 @@ export const place = computed(() => {
 });
 export const find = (id: number | undefined) => channels().find((one) => one.id === id);
 
-let turn = 0;
-export async function load() {
-  const mine = ++turn;
+/** 正在存的改动有几件。眼前的比服务器新，这时读到的列表不能盖上去，存完再读。 */
+let saving = 0;
+let stale = false;
+async function read() {
   try {
     const got = await getState();
-    if (mine !== turn) return;
     revision = got.revision;
+    if (saving) { stale = true; return; }
     batch(() => { channels.set(got.channels); presets.set(got.presets); phase.set("ready"); });
   } catch (error) {
-    if (mine !== turn) return;
     if (phase() === "ready") return console.warn("channels", error); // 手上的还能看，断线另有提示
     batch(() => { phase.set("failed"); problem.set(why(error)); });
   }
+}
+let reading: Promise<void> | undefined;
+let next: Promise<void> | undefined;
+/** 同时只读一份。读的途中再来的要看到之后的样子，合成一次，等这份读完再读。 */
+export function load(): Promise<void> {
+  if (reading) return next ??= reading.then(() => { next = undefined; return load(); });
+  return reading = read().finally(() => { reading = undefined; });
 }
 
 // ---- 今天的用量和最近的成败
@@ -55,6 +62,11 @@ export async function loadToday() {
     console.warn("today", error); // 数字旧一会儿不要紧，下一条请求会再取
   }
 }
+let later: ReturnType<typeof setTimeout> | undefined;
+/** 别处改了配置：半秒内只重读一次。检测一批新渠道时每秒会来好几条。 */
+function reload() {
+  later ??= setTimeout(() => { later = undefined; void load(); }, 500);
+}
 let due: ReturnType<typeof setTimeout> | undefined;
 /** 一秒内只取一次。 */
 function soon() {
@@ -62,7 +74,7 @@ function soon() {
 }
 export function hear(event: string, data: unknown) {
   if (event === "open") { void load(); void loadToday(); }
-  else if (event === "config") void load();
+  else if (event === "config") reload();
   else if (event === "account") {
     const now = data as Account & { channel_id: number };
     channels.update((all) => all.map((one) => (one.id === now.channel_id ? { ...one, accounts: one.accounts.map((account) => (account.id === now.id ? now : account)) } : one)));
@@ -94,6 +106,7 @@ const before = (one: Edit): Edit => {
 let queue: Promise<unknown> = Promise.resolve();
 /** 存进配置，text 是成了以后说的话。不成就用 revert 把眼前的改回来。 */
 function commit(set: Record<string, unknown>, text: string, revert: () => void, undo?: () => void) {
+  saving++;
   const work = async () => {
     try {
       const done = await configureServer(revision, set).catch(async (error) => {
@@ -108,6 +121,8 @@ function commit(set: Record<string, unknown>, text: string, revert: () => void, 
       revert();
       toast({ text: t("channels.save_failed", { why: why(error) }), tone: "red" });
       return false;
+    } finally {
+      if (!--saving && stale) { stale = false; void load(); }
     }
   };
   // 排队存：连着点两下时，第二次要用第一次给的版本号。
@@ -175,15 +190,13 @@ export async function testAll(list: Channel[]) {
   const bad = list.filter((one) => tests()[`c${one.id}`]?.ok === false).map((one) => one.name);
   toast(bad.length ? { text: t("channels.tests_failed", { names: bad.join(", ") }), tone: "red" } : t("channels.tests_ok", { n: list.length }));
 }
-/** 一个个删，删不掉的点名并说原因。 */
-export async function removeAll(list: Channel[]) {
-  const bad: string[] = [];
-  for (const one of list) {
-    try { await deleteChannel(one.id); }
-    catch (error) { bad.push(`${one.name}: ${why(error)}`); }
-  }
-  await load();
-  toast(bad.length ? { text: t("channels.deletes_failed", { names: bad.join("; ") }), tone: "red" } : t("channels.deleted_n", { n: list.length }));
+/** 一次删掉一批：先从眼前拿掉，有一个删不掉就都不删，放回原位并说原因。 */
+export function removeAll(list: Channel[]) {
+  const old = channels();
+  const gone = new Set(list.map((one) => one.id));
+  channels.set(old.filter((one) => !gone.has(one.id)));
+  const set = Object.fromEntries(list.map((one) => [pointer("upstream", String(one.id)), null]));
+  return commit(set, t("channels.deleted_n", { n: list.length }), () => { channels.set(old); void load(); });
 }
 export function seeRequest(id: number) {
   go("requests");

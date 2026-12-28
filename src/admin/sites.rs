@@ -3,15 +3,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+use tokio::task::{JoinError, JoinSet};
 
-use super::{Failure, Outcome, accounts, upstreams};
+use super::{Failure, Outcome, accounts};
 use crate::App;
 use crate::channels::discover::normalize;
-use crate::channels::sites::{self, Site};
-use crate::config::{EditError, private_url};
+use crate::channels::sites::{self, Group, Site};
+use crate::config::{Config, EditError, private_url};
 use crate::said::Said;
 use crate::types::{ImportReport, Secret};
+
+/// 导入时同时向站点要几个分组的密钥。没有密钥的分组要先建一把，真实站点上约 3 秒一个。
+const KEYS_AT_ONCE: usize = 4;
 
 #[derive(Deserialize)]
 pub(super) struct Ask {
@@ -30,6 +34,10 @@ pub(super) struct Ask {
 /// 回给界面的原因里不能带密码和令牌。
 fn hidden(app: &App, why: Said, secret: &str) -> Said {
     app.secrets.mask_said(why, &[secret.to_owned()])
+}
+
+pub(super) fn crashed(e: JoinError) -> Failure {
+    Failure::internal(Said::new("site.crashed").with("detail", e.to_string()))
 }
 
 async fn open(app: &App, base: &str, user: &str, user_id: Option<u64>, secret: &str) -> Result<Site, Failure> {
@@ -69,50 +77,80 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
     Ok(json!({ "kind": site.kind, "base_url": base, "groups": all }))
 }
 
-/// 建好的渠道马上记进站点；一个分组不成不影响别的，原因放在 `skipped`。
-pub(super) async fn import(app: &Arc<App>, ask: Ask) -> Outcome {
+/// 先把各分组的密钥拿齐，再把站点和渠道一次写进配置。中途断了什么都不留，再导一次会用上已建好的密钥。
+/// 一个分组不成不影响别的，原因放在 `skipped`。写盘一次，和分组数无关。
+pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
     let (base, host) = normalize(&ask.base_url).map_err(Failure::bad)?;
     let (user, secret) = (ask.user.trim(), ask.secret.trim());
     if secret.is_empty() {
         return Err(Failure::bad(Said::new("error.key_missing")));
     }
-    if app.config().sites.iter().any(|s| s.base_url == base && s.user == user) {
+    let taken = |config: &Config| config.sites.iter().any(|s| s.base_url == base && s.user == user);
+    if taken(&app.config()) {
         return Err(Failure::bad(Said::new("site.exists")));
     }
-    let site = open(app, &base, user, ask.user_id, secret).await?;
-    let fail = |why| Failure::upstream(hidden(app, why, secret));
+    let site = open(&app, &base, user, ask.user_id, secret).await?;
+    let fail = |why| Failure::upstream(hidden(&app, why, secret));
     let groups = site.groups().await.map_err(fail)?;
     let tokens = site.tokens(&groups).await.map_err(fail)?;
-    let mut made = BTreeMap::new();
+    let wanted = |g: &Group| ask.groups.is_empty() || ask.groups.contains(&g.name);
+    let mut waiting = (0..groups.len()).filter(|&at| wanted(&groups[at])).collect::<Vec<_>>().into_iter();
+    let site = Arc::new((site, groups, tokens));
+    let mut asking = JoinSet::new();
+    // 按分组原来的次序放，渠道的先后就是它。
+    let mut keys = BTreeMap::new();
+    loop {
+        for at in waiting.by_ref().take(KEYS_AT_ONCE - asking.len()) {
+            let site = site.clone();
+            asking.spawn(async move {
+                let (site, groups, tokens) = &*site;
+                (at, site.key_for(groups, tokens, &groups[at]).await)
+            });
+        }
+        let Some(done) = asking.join_next().await else { break };
+        let (at, key) = done.map_err(crashed)?;
+        keys.insert(at, key);
+    }
+    let (site, groups, _) = &*site;
     let mut skipped = Vec::new();
-    for group in groups.iter().filter(|g| ask.groups.is_empty() || ask.groups.contains(&g.name)) {
-        let key = match site.key_for(&groups, &tokens, group).await {
-            Ok(key) => key,
-            Err(why) => {
-                skipped.push(json!({ "group": group.name, "why": hidden(app, why, secret) }));
-                continue;
-            }
-        };
-        let fields = Map::from_iter([
-            ("name".to_owned(), Value::from(format!("{host} · {}", group.name))),
-            ("base_url".to_owned(), Value::from(base.as_str())),
-            ("keys".to_owned(), Value::from(key)),
-        ]);
-        match upstreams::add(app, fields) {
-            Ok(channel) => {
-                // 渠道建成了但密钥没收下，也要说出来。
-                if let Some(why) = channel["accounts"]["rejected"][0].get(1) {
-                    skipped.push(json!({ "group": group.name, "why": why }));
-                }
-                made.insert(group.name.clone(), channel["id"].clone());
-            }
-            Err(why) => skipped.push(json!({ "group": group.name, "why": why.say })),
+    let mut skip = |group: &str, why| skipped.push(json!({ "group": group, "why": hidden(&app, why, secret) }));
+    let mut ready = Vec::new();
+    for (at, key) in keys {
+        match key {
+            Ok(key) => ready.push((&groups[at].name, key)),
+            Err(why) => skip(&groups[at].name, why),
         }
     }
-    if made.is_empty() {
-        return Ok(json!({ "id": null, "channels": made, "skipped": skipped }));
+    if ready.is_empty() {
+        return Ok(json!({ "id": null, "channels": {}, "skipped": skipped }));
     }
-    let id = app.update(None, |draft| {
+    let (id, made) = app.update(None, |draft| {
+        // 等站点回话的时候，别处可能已经导过它了。
+        if taken(&draft.now) {
+            return Err(EditError::Invalid(Said::new("site.exists")));
+        }
+        let mut made = BTreeMap::new();
+        for (group, key) in ready {
+            let channel = draft.new_id();
+            let number = channel.to_string();
+            let mut fields = json!({ "name": format!("{host} · {group}"), "base_url": base });
+            if private_url(&base) {
+                fields["allow_private"] = true.into();
+            }
+            draft.set(&["upstream", &number], &fields)?;
+            let mut report = ImportReport::default();
+            accounts::paste(&app, draft, (channel, accounts::family("", &base)), &key, &mut report)?;
+            // 密钥没收下的渠道用不了，不留。
+            if let Some((_, why)) = report.rejected.pop() {
+                draft.set(&["upstream", &number], &Value::Null)?;
+                skip(group, why);
+                continue;
+            }
+            made.insert(group.clone(), channel);
+        }
+        if made.is_empty() {
+            return Ok((None, made));
+        }
         let id = draft.new_id();
         let name = format!("site.{id}");
         draft.keep(name.clone(), Secret::ApiKey(secret.to_owned()));
@@ -124,8 +162,9 @@ pub(super) async fn import(app: &Arc<App>, ask: Ask) -> Outcome {
             entry["user_id"] = user_id.into();
         }
         draft.set(&["site", &id.to_string()], &entry)?;
-        Ok(id)
+        Ok((Some(id), made))
     })?;
+    app.warm();
     Ok(json!({ "id": id, "channels": made, "skipped": skipped }))
 }
 
@@ -188,7 +227,8 @@ pub(super) async fn sync(app: &Arc<App>, id: u32) -> Outcome {
                         let path = ["upstream", &channel_id.to_string(), "account", &account.to_string(), "enabled"];
                         draft.set(&path, &false.into())?;
                     }
-                    accounts::paste(app, draft, channel_id, &key, &mut report)?;
+                    let family = accounts::family(&channel.preset, &channel.base_url);
+                    accounts::paste(app, draft, (channel_id, family), &key, &mut report)?;
                     // 新密钥收不下就整个不改，旧账号照旧。
                     match report.rejected.first() {
                         Some((_, why)) => Err(EditError::Invalid(why.clone())),

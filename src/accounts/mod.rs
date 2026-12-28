@@ -1133,12 +1133,13 @@ impl Pool {
         a.windows(windows, bad, now_ms);
     }
 
-    pub fn views(&self, channel: u32) -> Vec<AccountView> {
-        let gates = lock(&self.0.gates).get(&channel).cloned().unwrap_or_default();
+    /// 按编号直接取，O(这个渠道的账号数)。
+    pub fn views(&self, channel: &Channel) -> Vec<AccountView> {
+        let gates = lock(&self.0.gates).get(&channel.id).cloned().unwrap_or_default();
         let accounts = read(&self.0.accounts);
         let now_ms = now_ms();
-        let mut views: Vec<AccountView> =
-            accounts.values().filter(|a| a.channel == channel).map(|a| a.view(&gates, now_ms)).collect();
+        let mine = channel.accounts.iter().filter_map(|a| accounts.get(&a.id));
+        let mut views: Vec<AccountView> = mine.map(|a| a.view(&gates, now_ms)).collect();
         views.sort_by_key(|v| (v.priority, v.id));
         views
     }

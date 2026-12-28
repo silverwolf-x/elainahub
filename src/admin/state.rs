@@ -13,7 +13,7 @@ use crate::types::{ChannelView, Secret};
 use crate::{App, Snapshot};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
-    let accounts = app.pool.views(channel.id);
+    let accounts = app.pool.views(channel);
     ChannelView {
         id: channel.id,
         name: channel.name.clone(),
