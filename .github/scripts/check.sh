@@ -1,4 +1,4 @@
-# 检查、测试和发布构建。用法：check.sh restore，再 check.sh job_名字，最后 check.sh save。
+# 检查、测试和发布构建，由 ci.yml 调用。先 check.sh restore，再 check.sh job_名字，main 上最后 check.sh save。
 # target/ 连同增量数据跨运行复用。cargo 按修改时间判断要不要重编，而检出的文件时间都是现在，
 # 所以存缓存时记下每个文件的 git 哈希，恢复后把没变的文件和目录改回很早的时间。
 set -euo pipefail
@@ -8,7 +8,7 @@ seen=target/seen.txt
 rust=/d/rust
 refresh=
 if [[ $REFRESH == true ]]; then refresh=1; fi
-# 这次要存缓存：main 的后台运行接着旧的编，REFRESH 从头编。
+# 这次要存缓存：main 上的运行接着旧的编，REFRESH 从头编。
 keep=
 if [[ $SAVE == true ]]; then keep=1; fi
 
@@ -57,22 +57,19 @@ lockfile() {
   else
     cargo generate-lockfile
     cp Cargo.lock "$rust/Cargo.lock"
-    ours=$GITHUB_RUN_ID
-    echo "$ours" > "$rust/deps"
+    echo "$GITHUB_RUN_ID" > "$rust/deps"
   fi
-  echo "deps=$ours" >> "$GITHUB_OUTPUT"
 }
 
 restore() {
   local size
   toolchain
-  echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
   # 换依赖时从头编，不用上一套的任何东西。
   if [[ -n $refresh ]]; then
     rm -rf target
   elif [[ ! -f $seen ]]; then
     echo "::warning::没有编译缓存，这次从头编，要几分钟"
-    echo "没有编译缓存，这次从头编。恢复：`gh workflow run build.yml --ref main -f full=true`，通过后大家就又有了。" >> "$GITHUB_STEP_SUMMARY"
+    echo "没有编译缓存，这次从头编。main 上的运行通过后就又有了，也可以手动跑：gh workflow run ci.yml --ref main" >> "$GITHUB_STEP_SUMMARY"
   fi
   lockfile
   # 一次次接着编，旧产物会越积越多。比从头编那次大出一半，就再从头编一次，依赖版本不变。
@@ -124,29 +121,24 @@ save() {
   git ls-tree -rt HEAD > "$seen"
   inputs > target/inputs.txt
   cp Cargo.lock target/Cargo.lock
-  if [[ -f $rust/deps ]]; then cp "$rust/deps" target/deps; fi
+  # 旧流程存的工具链没有编号，在这里补上。
+  if [[ ! -f $rust/deps ]]; then
+    cp Cargo.lock "$rust/Cargo.lock"
+    echo "$GITHUB_RUN_ID" > "$rust/deps"
+  fi
+  cp "$rust/deps" target/deps
+  echo "deps=$(< "$rust/deps")" >> "$GITHUB_OUTPUT"
   trim_sources
   find target -name '*.pdb' -delete
   if [[ ! -f target/size.txt ]]; then du -sm target | cut -f1 > target/size.txt; fi
 }
 
-# 存缓存的那次已经全部通过。从那以后只改了页面或文档时，Rust 的检查和测试结果不会变，不用重跑。
-# 要存缓存时不跳过：跳过就没有重编，存下的产物会和源码对不上。
-only_page() {
-  local changed
-  [[ -z $keep && -f $seen ]] && inputs | cmp -s - target/inputs.txt || return 1
-  changed=$({ grep ' blob ' "$seen"; git ls-tree -r HEAD; } | sort | uniq -u | cut -f2 | sort -u)
-  if grep -qvE '^(src/ui|docs|installer)/|\.md$' <<< "$changed"; then return 1; fi
-  echo "和上次通过的比，只改了页面或文档，跳过：" $changed
-}
-
 # 编译一次，每个测试各占一个进程，全部同时跑：有的会改环境变量，有的会把自己再启动一遍然后强杀。
-# 第一个参数是名字的正则，其余给 cargo。跑过的名字留在 ran 里。工作目录和 cargo test 一样，是各自的包目录。
+# 参数给 cargo。跑过的名字留在 ran 里。工作目录和 cargo test 一样，是各自的包目录。
 ran=()
 run_tests() {
-  local only=$1 out list tests manifest exe name i failed=0
+  local out list tests manifest exe name i failed=0
   local -a pids=()
-  shift
   mkdir -p target/tmp
   out=$(mktemp -d)
   cargo test "$@" --no-run --message-format=json-render-diagnostics > "$out/build.json" || return 1
@@ -154,7 +146,7 @@ run_tests() {
   list=$(jq -r 'select(.profile.test and .executable) | [.manifest_path, .executable] | map(gsub("\\\\"; "/")) | join("|")' "$out/build.json" | tr -d '\r')
   [[ -n $list ]] || { echo "::error::没有编出测试程序"; return 1; }
   while IFS='|' read -r manifest exe; do
-    tests=$("$exe" --list | tr -d '\r' | sed -n 's/: test$//p' | grep -E "$only") || { echo "::error::${exe##*/} 没有列出测试"; return 1; }
+    tests=$("$exe" --list | tr -d '\r' | sed -n 's/: test$//p' | grep .) || { echo "::error::${exe##*/} 没有列出测试"; return 1; }
     while read -r name; do
       (cd "${manifest%/*}" && exec "$exe" --exact "$name") > "$out/${#ran[@]}" 2>&1 &
       pids+=($!) ran+=("$name")
@@ -181,11 +173,8 @@ tests_in_source() {
 
 # tests/ 里的测试并在库的测试程序里（见 src/lib.rs 末尾），本仓库的代码只编一遍，只链接一个程序。
 test_targets=(--workspace --tests --features sample)
-# clippy 查的目标。库里的测试由 --all-targets 那一遍查。
-targets=(--lib --bins --examples)
 
 job_lint() {
-  if only_page; then return; fi
   # 本机没有工具链的人可以用 git apply 套用这个补丁修格式。
   local failed=0
   cargo fmt --all
@@ -197,12 +186,11 @@ job_lint() {
   fi
   cargo clippy --workspace --all-targets --features sample -- -D warnings || failed=1
   # 一个插件都不带。库里的单元测试上面查过了，不再编一遍。
-  cargo clippy --no-default-features "${targets[@]}" -- -D warnings || failed=1
+  cargo clippy --no-default-features --lib --bins -- -D warnings || failed=1
   return $failed
 }
 
 build_test() {
-  if only_page; then return; fi
   cargo test "${test_targets[@]}" --no-run
   # tests/plugin.rs 要用这个 DLL。参数和它里面的一样，它再编时什么都不用做。
   cargo rustc -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
@@ -210,42 +198,12 @@ build_test() {
 
 job_test() {
   local differ
-  if only_page; then return; fi
-  run_tests . "${test_targets[@]}" || return 1
+  run_tests "${test_targets[@]}" || return 1
   differ=$(LC_ALL=C comm -3 <(tests_in_source) <(printf '%s\n' "${ran[@]##*::}" | LC_ALL=C sort))
   if [[ -n $differ ]]; then echo "::error::源码里的测试和跑过的对不上：" $differ; return 1; fi
 }
 
-# 给人试用的便携版，不优化，插件和发布的一样。
-job_trial() {
-  cargo build --bin elainahub
-  mkdir -p dist/debug
-  cp target/debug/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/debug/
-  touch dist/debug/portable.txt
-}
-
-# 一个插件都不带，照样能转发。
-job_bare() {
-  if only_page; then return; fi
-  run_tests '^it::flow::' --no-default-features --lib
-}
-
-# 默认插件逐个去掉。组合分给几台机器，参数是“第几台/共几台”。每种组合只编译一次，不用增量。
-job_rest() {
-  local all left kept failed=0
-  export CARGO_INCREMENTAL=0
-  all=$(cargo metadata --no-deps --format-version 1 |
-    jq -r '.packages[] | select(.name == "elainahub") | .features.default[]' | tr -d '\r')
-  for left in $(awk -v n="${1#*/}" -v i="${1%/*}" 'NR % n == i % n' <<< "$all"); do
-    kept=$(tr ' ' '\n' <<< "$all" | sed "/^$left$/d" | paste -sd,)
-    echo "::group::没有 $left"
-    cargo clippy --no-default-features --features "$kept" "${targets[@]}" -- -D warnings || failed=1
-    echo "::endgroup::"
-  done
-  return $failed
-}
-
-# 主程序只有这一种编法：测的、压测的、发布的是同一份。
+# 主程序只有这一种编法：测的和发布的是同一份。
 # 跨 crate 的优化由 rust-lld 在链接时做，结果按模块存在 target/ltocache，没变的模块不重做。
 # 依赖各编成一个单元。本仓库的 crate 分成 256 个，开增量，改一处只重编那几个。
 # ltocache 超过 300 MB 就删最久没用的。
@@ -257,12 +215,6 @@ job_exe() {
   cargo rustc --release --bin elainahub --target x86_64-pc-windows-msvc --config 'profile.release.package."*".codegen-units=1' -- \
     "-Clink-arg=-lldltocache:$(cygpath -m "$PWD")/target/ltocache" -Clink-arg=-lldltocachepolicy:prune_interval=0s:cache_size_bytes=300m \
     -Clink-arg=-opt:lldlto=3 -Clink-arg=-opt:lldltojobs=all -Clink-arg=-mllvm:-import-instr-limit=30
-}
-
-# 压测程序只用标准库，直接用 rustc 编，测的是现成的主程序。参数是 elainahub.exe 的路径。
-job_bench() {
-  rustc --edition 2024 -O -D warnings examples/bench.rs -o "$RUNNER_TEMP/bench.exe"
-  "$RUNNER_TEMP/bench.exe" "$1" --quick | tee -a "$GITHUB_STEP_SUMMARY"
 }
 
 # 插件 DLL 按 Cargo.toml 的 [profile.release] 编，用系统自带的链接器。增量编译和 fat LTO 不能同时用。

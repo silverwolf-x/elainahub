@@ -1,12 +1,13 @@
 # Drives the real window, tray and installer. It clicks, installs and uninstalls, so it only runs on CI.
-# -Part runs one share, so that two machines can split the work. The admin page itself is a web page and is not tested here.
+# -Setup is any older version, -Upgrade is the installer to publish and -Version its version.
+# The admin page itself is a web page and is not tested here.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Plugin,
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$Upgrade,
-    [Parameter(Mandatory)][string]$Out,
-    [Parameter(Mandatory)][ValidateSet('panel', 'installer')][string]$Part
+    [Parameter(Mandatory)][string]$Version,
+    [Parameter(Mandatory)][string]$Out
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -14,18 +15,8 @@ if ($env:GITHUB_ACTIONS -ne 'true') { throw 'gui.ps1 takes over the desktop; run
 
 $Exe = (Resolve-Path $Exe).Path
 $Plugin = (Resolve-Path $Plugin).Path
-$parts = @{
-    'data' = 'panel', 'installer'
-    'panel' = @('panel')
-    'notification' = @('panel')
-    'start-up time and memory' = @('panel')
-    'start-up problems' = @('panel')
-    'installer' = @('installer')
-}
-if ($Part -in $parts['installer']) {
-    $Setup = (Resolve-Path $Setup).Path
-    $Upgrade = (Resolve-Path $Upgrade).Path
-}
+$Setup = (Resolve-Path $Setup).Path
+$Upgrade = (Resolve-Path $Upgrade).Path
 $Out = (New-Item -ItemType Directory -Force $Out).FullName
 $Port = 8417
 $Gateway = "http://127.0.0.1:$Port"
@@ -92,8 +83,6 @@ function Check([string]$name, [bool]$ok, [string]$evidence = '') {
     Write-Host ('{0}  {1}  {2}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name, $evidence)
 }
 function Section([string]$name, [scriptblock]$body) {
-    if (-not $parts.ContainsKey($name)) { throw "section '$name' belongs to no part" }
-    if ($Part -notin $parts[$name]) { return }
     Write-Host "::group::$name"
     try { . $body }
     catch { Check "$name (aborted)" $false "$($_.Exception.Message) @ line $($_.InvocationInfo.ScriptLineNumber)" }
@@ -525,8 +514,8 @@ try {
             $p.ExitCode
         }
         $code = Invoke-Setup $Setup 'install.log' @('/TASKS=desktopicon')
-        $version = (Get-ItemProperty $uninstallKey).DisplayVersion
-        Check '4 silent per-user install' ($code -eq 0 -and (Test-Path $installed) -and (Test-Path $menuLink) -and (Test-Path $deskLink) -and $version -eq '0.0.1') "exit $code, version $version, files, both shortcuts, HKCU entry"
+        $shown = (Get-ItemProperty $uninstallKey).DisplayVersion
+        Check '4 silent per-user install' ($code -eq 0 -and (Test-Path $installed) -and (Test-Path $menuLink) -and (Test-Path $deskLink) -and $shown -eq '0.0.1') "exit $code, version $shown, files, both shortcuts, HKCU entry"
 
         [void](Start-Process $menuLink)
         $app = Wait-Until -what 'the installed app' -test { Get-Process elainahub -ErrorAction Ignore | Where-Object Path -eq $installed | Select-Object -First 1 }
@@ -539,9 +528,9 @@ try {
         Hide-Panel $hwnd
 
         $code = Invoke-Setup $Upgrade 'upgrade.log'
-        $version = (Get-ItemProperty $uninstallKey).DisplayVersion
+        $shown = (Get-ItemProperty $uninstallKey).DisplayVersion
         $gone = $app.WaitForExit(3000)
-        Check '4 upgrade over a running instance' ($code -eq 0 -and $gone -and $version -eq '0.0.2') "exit $code, old process exited $gone with $($app.ExitCode), version $version"
+        Check '4 upgrade over a running instance' ($code -eq 0 -and $gone -and $shown -eq $Version) "exit $code, old process exited $gone with $($app.ExitCode), version $shown"
 
         $app = Start-App $installed
         $hwnd = Wait-Until -what 'the upgraded window' -test { Get-Window $app }
@@ -561,7 +550,7 @@ try {
         [void](Wait-Until -what 'the port' -test { Test-Listening })
         $code = Invoke-Setup $Upgrade 'upgrade-headless.log'
         $gone = $app.WaitForExit(3000)
-        Check '4 upgrade over a headless instance' ($code -eq 0 -and $gone -and (Get-ItemProperty $uninstallKey).DisplayVersion -eq '0.0.2') "exit $code, old process exited $gone$(if ($gone) { " with $($app.ExitCode)" })"
+        Check '4 upgrade over a headless instance' ($code -eq 0 -and $gone -and (Get-ItemProperty $uninstallKey).DisplayVersion -eq $Version) "exit $code, old process exited $gone$(if ($gone) { " with $($app.ExitCode)" })"
         Stop-App
         $app = Start-App $installed @('--headless')
         [void](Wait-Until -what 'the port' -test { Test-Listening })

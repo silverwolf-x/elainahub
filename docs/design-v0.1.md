@@ -35,7 +35,6 @@
 | `src/store.rs` | 日志写线程、段文件编解码、统计 |
 | `src/ui.html` | 界面，单文件，无外部资源 |
 | `tests/flow.rs` | 端到端测试。全仓库测试不超过 4 个 |
-| `examples/bench.rs` | 直连与经网关的延迟对比 |
 
 库入口 `src/lib.rs` 导出除 shell、main 以外的模块。
 
