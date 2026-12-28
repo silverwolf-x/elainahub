@@ -29,6 +29,7 @@ export const ICONS = {
   up: "M3 10l5-5 5 5",
   down: "M3 6l5 5 5-5",
   next: "M6 3l5 5-5 5",
+  to: "M2.5 8h11M9.5 4l4 4-4 4",
   back: "M10 3 5 8l5 5",
   input: "M8 13V3M4 7l4-4 4 4",
   output: "M8 3v10M4 9l4 4 4-4",

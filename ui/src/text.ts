@@ -53,8 +53,17 @@ export function date(at: number) {
   return `${two(day.getMonth() + 1)}-${two(day.getDate())}`;
 }
 
-export type AmountKind = "money" | "price" | "tokens" | "count" | "time" | "percent" | "ratio";
-const DIGITS: Record<AmountKind, number> = { money: 2, price: 4, tokens: 1, count: 0, time: 2, percent: 1, ratio: 2 };
+// 分档照 AxonHub 的默认值：缓存率 50/80/90/95，首字 3/5/10/20 秒，速度 10/20/60/100。
+const LEVEL = ["red", "yellow", "default", "blue", "green"] as const;
+const tier = (value: number, cuts: number[]) => LEVEL[cuts.filter((cut) => value >= cut).length];
+export const level = {
+  cache: (ratio: number) => tier(ratio * 100, [50, 80, 90, 95]),
+  speed: (value: number) => tier(value, [10, 20, 60, 100]),
+  first: (ms: number) => tier(-ms, [-20000, -10000, -5000, -3000]),
+};
+
+export type AmountKind = "money" | "price" | "tokens" | "count" | "time" | "percent" | "ratio" | "speed";
+const DIGITS: Record<AmountKind, number> = { money: 2, price: 4, tokens: 1, count: 0, time: 2, percent: 1, ratio: 2, speed: 0 };
 /** 数字拆成四段，竖着排时每段各占固定宽度。 */
 export interface AmountParts { sign: string; int: string; frac: string; unit: string }
 
@@ -63,6 +72,7 @@ export function parts(kind: AmountKind, value: number, digits = DIGITS[kind]): A
   let n = Math.abs(value);
   let unit = "";
   if (kind === "time") { n /= 1000; unit = "s"; }
+  if (kind === "speed") unit = "t/s";
   if (kind === "percent") { n *= 100; unit = "%"; }
   if (kind === "tokens") {
     for (const [size, name] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) if (n >= size * 0.9995) { n /= size; unit = name; break; }

@@ -1,8 +1,9 @@
-import { computed, type JSX, List, signal, Text, View, windowSize } from "nsh";
-import { Button as Base, DataTable as BaseTable } from "nsh/base";
+import { computed, effect, type JSX, List, type ListRef, signal, Text, View, windowSize } from "nsh";
+import { Button as Base, DataTable as BaseTable, type DataTableRef } from "nsh/base";
 import type { AmountKind } from "../text";
 import { Amount, widest } from "./Amount";
 import { Pill, type PillSpec } from "./Badge";
+import { Tap } from "./Line";
 import { RING, SIZE } from "./tokens";
 
 export interface Column<T> {
@@ -29,6 +30,9 @@ export interface Column<T> {
   /** 第二行，小图标加字。 */
   second?: (row: () => T) => JSX.Element;
   hidden?: boolean;
+  /** 点这一格做什么，不给就是点整行。hint 是悬停时说会做什么。 */
+  press?: (row: T) => void;
+  hint?: (row: T) => string;
 }
 
 function Pills(props: { list: PillSpec[]; end?: boolean }) {
@@ -53,7 +57,16 @@ export function DataTable<T extends { id: string | number }>(props: {
   empty?: JSX.Element;
   /** 窄屏（小于 760）改画成一条条卡片。row 是函数，理由同上。 */
   card?: (row: () => T) => JSX.Element;
+  /** 每行两行字，两条基线全表对齐。 */
+  twoLines?: boolean;
+  /** 离顶上多远。 */
+  onOffset?: (offset: number) => void;
+  /** 变了就回到最上面。 */
+  topKey?: string | number;
 }) {
+  let table: DataTableRef | undefined;
+  let list: ListRef | undefined;
+  effect(() => { void props.topKey; table?.scrollToOffset({ x: 0, y: 0 }, false); list?.scrollTo({ y: 0, animated: false }); });
   const sort = signal<{ key: string; direction?: "ascending" | "descending" } | null>(null);
   const view = computed(() => {
     const now = sort();
@@ -84,36 +97,38 @@ export function DataTable<T extends { id: string | number }>(props: {
         if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} value={one.amount.value(row())} int={slots()[one.key]} />;
         return <Text class="truncate min-w-0 shrink text-sm text-card-foreground">{one.text(row())}</Text>;
       };
-      if (!one.tags && !one.second) return first();
-      return (
-        <View class={`w-full gap-0.5 ${end ? "items-end" : ""}`}>
-          <View class={one.tags ? "w-full flex-row items-center justify-between gap-2" : "flex-row items-center"}>
+      const inside = () => (!one.tags && !one.second && !props.twoLines ? first() : (
+        <View class={`w-full ${end ? "items-end" : ""}`}>
+          <View class={props.twoLines ? "h-5 max-w-full flex-row items-center" : one.tags ? "w-full flex-row items-center justify-between gap-2" : "flex-row items-center"}>
             {first()}
             <If when={one.tags}>{(tags) => <Pills list={tags()(row())} end />}</If>
           </View>
-          {one.second?.(row)}
+          <If when={props.twoLines} else={one.second?.(row)}><View class="h-5 max-w-full flex-row items-center">{one.second?.(row)}</View></If>
         </View>
-      );
+      ));
+      if (!one.press) return <View class={`size-full justify-center px-2 ${end ? "items-end" : "items-start"}`}>{inside()}</View>;
+      return <Tap fill end={end} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{inside()}</Tap>;
     },
   }));
   const open = (at: number) => { const row = view()[at]; if (row) props.onRow?.(row); };
   return (
     <If when={props.card && windowSize().width < 760} else={
       <BaseTable
+        ref={(ref: DataTableRef) => (table = ref)} onScroll={({ offset }) => props.onOffset?.(offset.y)} columnSelectable={false} movableColumns={false} resizableColumns={false}
         data={data()} columns={columns()} accessibilityLabel={props.label} class="min-h-0 flex-1"
-        rowHeight={props.rowHeight ?? 44} headerHeight={34} fontSize={13} rowHeader={false}
+        rowHeight={props.rowHeight ?? (props.twoLines ? 52 : 44)} headerHeight={34} fontSize={13} rowHeader={false}
         sort={sort()} onSortChange={(event) => sort.set(event.sort)}
         onRowPress={({ row }) => open(row)} onRowActivate={({ row }) => open(row)}
         hasMore={props.hasMore} loading={props.loading} onLoadMore={() => props.onLoadMore?.()}
         empty={props.empty}
         classes={{
-          root: "bg-card", header: "border-b border-border bg-head", headerCell: "px-3 text-xs text-muted-foreground",
-          row: "border-b border-line bg-card", rowHover: "bg-accent", cell: "px-3 text-sm text-card-foreground", fixedEdge: "border-border",
+          root: "bg-card", header: "border-b border-border bg-head", headerCell: "px-2 text-xs text-muted-foreground",
+          row: "border-b border-line bg-card", rowHover: "bg-accent", cell: "px-0 text-sm text-card-foreground", fixedEdge: "border-border",
         }}
       />
     }>
       <If when={view().length} else={props.empty}>
-        <List each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1" onLoadMore={() => { if (props.hasMore && !props.loading) props.onLoadMore?.(); }}>
+        <List ref={(ref: ListRef) => (list = ref)} onScroll={(event) => props.onOffset?.(event.offset.y)} each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1" onLoadMore={() => { if (props.hasMore && !props.loading) props.onLoadMore?.(); }}>
           {(row) => (
             <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>
               {props.card!(row)}

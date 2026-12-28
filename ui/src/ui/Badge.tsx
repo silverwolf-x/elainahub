@@ -47,9 +47,11 @@ const FACES: { id: Protocol; text: string; short: string; full: string }[] = [
   { id: "gemini", text: "Gemini", short: "Gem", full: "Gemini" },
 ];
 
-/** 接口药丸。 */
+/** 接口药丸。表格的 pills 直接用 protocolPill。 */
+export const protocolPill = (id: Protocol): PillSpec => ({ text: FACES.find((one) => one.id === id)?.full ?? id, tone: id });
 export function ProtocolPill(props: { protocol: Protocol }) {
-  return <Pill text={FACES.find((one) => one.id === props.protocol)?.full ?? props.protocol} tone={props.protocol} />;
+  const spec = () => protocolPill(props.protocol);
+  return <Pill text={spec().text} tone={spec().tone} />;
 }
 
 /** 四种接口各占一个固定位置，没有的空着，上下行才对得齐。 */

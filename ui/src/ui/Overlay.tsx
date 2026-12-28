@@ -72,7 +72,7 @@ export function Confirm(props: { open: boolean; onClose: () => void; title: stri
 export function Drawer(props: PanelProps) {
   return (
     <Sheet open={props.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }} side="right" accessibilityLabel={props.title} backdropClass="bg-scrim"
-      popupClass="h-full w-120 max-w-full border-l border-border bg-popover shadow-2xl">
+      popupClass="h-full w-144 max-w-full border-l border-border bg-popover shadow-2xl">
       <Head title={props.title} note={props.note} onClose={props.onClose} />
       <Scroll class="min-h-0 flex-1" contentClass="gap-3.5 px-5 py-4">{props.children}</Scroll>
       <If when={props.footer}><View class="flex-row justify-end gap-2 border-t border-line px-5 py-3">{props.footer}</View></If>

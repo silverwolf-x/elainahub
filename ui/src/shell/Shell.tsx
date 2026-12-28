@@ -1,28 +1,39 @@
-import { colorScheme, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { colorScheme, effect, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
-import { adminToken, locked, restore, signIn } from "../api";
+import { adminToken, locked, redeem, restore, signIn } from "../api";
 import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
+import { RequestsHead } from "../pages/Requests";
 import { Button, Card, Field, Icon, IconButton, TextField, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
-import { go, PAGES, route, takeToken } from "./routes";
+import { go, login, PAGES, route, takeLogin } from "./routes";
 
 const ready = signal(false);
-const fail = (error: unknown) => toast({ text: `浏览器没存下来，下次要重来：${error instanceof Error ? error.message : String(error)}`, tone: "red" });
-const enter = (token: string) => signIn(token).catch(fail);
+const say = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const fail = (error: unknown) => toast({ text: `浏览器没存下来，下次要重来：${say(error)}`, tone: "red" });
 
 async function boot() {
-  const given = takeToken();
   try {
     const theme = await Storage.getItem("theme");
     if (theme === "light" || theme === "dark") setColorScheme(theme);
-    if (given) await signIn(given);
-    else await restore();
+    await restore();
   } catch (error) {
     fail(error);
   }
+  await enter();
   ready.set(true);
 }
 void boot();
+
+/** 地址里带来的登录。换不成就留着原来的口令：点了旧链接时本来可能就进得去。 */
+async function enter() {
+  const given = takeLogin();
+  if (!given) return;
+  try {
+    await (given.kind === "o" ? redeem(given.value) : signIn(given.value));
+  } catch (error) {
+    toast({ text: say(error), tone: "red" });
+  }
+}
 
 function flip() {
   const next = colorScheme() === "dark" ? "light" : "dark";
@@ -50,15 +61,28 @@ function Links() {
 
 function SignIn() {
   const text = signal("");
-  const submit = () => { const token = text().trim().replace(/^.*#t=/, ""); if (token) enter(token); };
+  const busy = signal(false);
+  const wrong = signal("");
+  const submit = async () => {
+    const token = text().trim().replace(/^.*#t=/, "");
+    if (!token || busy()) return;
+    busy.set(true);
+    wrong.set("");
+    try {
+      await signIn(token);
+    } catch (error) {
+      wrong.set(say(error));
+    }
+    busy.set(false);
+  };
   return (
     <View class="flex-1 items-center justify-center bg-background p-4">
       <Card title="elainahub" class="w-96 max-w-full">
         <Text class="text-sm text-muted-foreground">输入口令，管理这台电脑上的网关。</Text>
-        <Field label="口令" error={locked() ? "口令不对，或者已经失效。" : null}>
+        <Field label="口令" error={wrong() || (locked() ? "口令不对，或者已经失效。" : null)}>
           <TextField secret label="口令" placeholder="口令或整条链接" value={text()} onChange={(value) => text.set(value)} onSubmit={submit} />
         </Field>
-        <Button text="登录" variant="primary" disabled={!text().trim()} onPress={submit} />
+        <Button text="登录" variant="primary" busy={busy()} disabled={!text().trim()} onPress={submit} />
       </Card>
     </View>
   );
@@ -66,6 +90,7 @@ function SignIn() {
 
 export function Shell() {
   const at = (id: string) => route().page === id;
+  effect(() => { if (ready() && login()) void enter(); });
   return (
     <View class="flex-1 bg-background font-sans">
       <If when={adminToken() && !locked()} else={<If when={ready()}><SignIn /></If>}>
@@ -82,6 +107,7 @@ export function Shell() {
           <View class="min-h-0 min-w-0 flex-1">
             <View class="h-14 flex-row items-center gap-3 border-b border-border bg-card px-5">
               <Text role="header" accessibilityLevel={1} class="flex-1 text-xl font-semibold text-foreground">{PAGES.find((one) => one.id === route().page)!.title}</Text>
+              <If when={at("requests")}><RequestsHead /></If>
               <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? "换成浅色" : "换成深色"} onPress={flip} />
             </View>
             <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3" : "px-5 pb-6 pt-3.5"}`}>
