@@ -6,13 +6,13 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 
 | 触发 | 任务 | 做什么 |
 |---|---|---|
-| 发往 `dev` 或 main 的 PR | `guard` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
+| 发往 `dev` 或 main 的 PR | `build` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
 | 合并进 `dev` 或 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `cache` | 编同样的东西，存缓存 |
 | 手动，在 `dev` 或 main 上 | `cache` | 编同样的东西，缓存名变了才存 |
 | 标签 `v*` | `release` | 核对标签、版本和发布说明，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
-- main 的分支规则要求名叫 `guard` 的检查通过，所以它不能改名，也不能加路径过滤。PR 的最后一个提交不要写 `[skip ci]`。
-- `guard` 按 PR 改到的文件分流：只改 `ui/` 和文档时不恢复 Rust 缓存、不跑 cargo；改了 `ui/`、`ci.yml` 或 `ui.sh` 才打包界面（`ui.sh`：`nsh check`、`build`、`test`、`package` 打网页和托盘面板，打包时 `CARGO=none`）。NSH 用官方的 `native-shell/setup-nsh` 装最新正式版。
+- main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。PR 的最后一个提交不要写 `[skip ci]`。
+- `build` 按 PR 改到的文件分流：只改 `ui/` 和文档时不恢复 Rust 缓存、不跑 cargo；改了 `ui/`、`ci.yml` 或 `ui.sh` 才打包界面（`ui.sh`：`nsh check`、`build`、`test`、`package` 打网页和托盘面板，打包时 `CARGO=none`）。NSH 用官方的 `native-shell/setup-nsh` 装最新正式版。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
 
 ## 本机测试

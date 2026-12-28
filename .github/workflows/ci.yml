@@ -24,8 +24,8 @@ defaults:
     shell: bash
 
 jobs:
-  # main 的分支规则要求名叫 guard 的检查通过，所以不能改名，也不能加路径过滤：跳过了就合不了。
-  guard:
+  # main 的分支规则按名字要求这个检查通过。改名要连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。
+  build:
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 30
