@@ -92,12 +92,14 @@ const CLIENTS: Record<string, BrandName> = {
   "cherry-studio": "cherrystudio", "open-webui": "openwebui",
 };
 const TILE = {
-  sm: { box: "size-4 rounded-sm", mark: "size-3", text: "text-xs" },
-  md: { box: "size-4.5 rounded-sm", mark: "size-3.25", text: "text-xs" },
-  lg: { box: "size-8.5 rounded-lg", mark: "size-5.75", text: "text-base" },
-};
+  sm: { box: "size-4 rounded-sm", mark: "size-3", text: "text-xs", icon: "xs" },
+  md: { box: "size-4.5 rounded-sm", mark: "size-3.25", text: "text-xs", icon: "sm" },
+  lg: { box: "size-8.5 rounded-lg", mark: "size-5.75", text: "text-base", icon: "lg" },
+} as const;
+/** 不是哪家公司的两种渠道。 */
+const GLYPH = new Map<string, IconName>([["site", "site"], ["custom", "address"]]);
 
-/** 品牌方块。认不出的用名字的第一个字，中转站用站点图标。 */
+/** 品牌方块。认不出的用名字的第一个字，中转站和自定义渠道画图标。 */
 export function Brand(props: { name: string; title?: string; size?: keyof typeof TILE }) {
   const size = () => TILE[props.size ?? "md"];
   const known = () => (Object.hasOwn(BRANDS, props.name) ? (props.name as BrandName) : undefined);
@@ -105,8 +107,8 @@ export function Brand(props: { name: string; title?: string; size?: keyof typeof
   return (
     <View role="image" accessibilityLabel={label()} tooltip={tip(label())} class={`shrink-0 items-center justify-center border border-border bg-card ${size().box}`}>
       <If when={known()} else={
-        <If when={props.name === "site"} else={<Text class={`font-semibold text-muted-foreground ${size().text}`}>{(label() || "?").slice(0, 1)}</Text>}>
-          <Icon name="site" size="sm" />
+        <If when={GLYPH.get(props.name)} else={<Text class={`font-semibold text-muted-foreground ${size().text}`}>{(label() || "?").slice(0, 1)}</Text>}>
+          {(name) => <Icon name={name()} size={size().icon} tone="muted" />}
         </If>
       }>
         {(name) => <BrandMark name={name()} class={size().mark} />}

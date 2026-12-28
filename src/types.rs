@@ -195,6 +195,17 @@ pub struct ChannelView {
     pub check: Option<Check>,
 }
 
+/// 整站导入到哪了，按分组数。
+#[derive(Default, Serialize)]
+pub struct Importing {
+    pub done: usize,
+    pub total: usize,
+    pub failed: usize,
+    /// 用户叫停了，不再开新的。
+    #[serde(skip)]
+    pub stop: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct Check {
     /// waiting、running、failed。

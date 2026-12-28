@@ -19,7 +19,7 @@ export function ChannelsTitle() {
   const step = () => <Icon name="next" size="sm" tone="muted" />;
   return (
     <If when={place().at !== "list"} else={heading(t("nav.channels"))}>
-      <If when={!narrow()} else={<IconButton icon="back" size="md" label={t("nav.channels")} onPress={() => (place().at === "add" ? go("channels", String(one()?.id)) : go("channels"))} />}>
+      <If when={!narrow()} else={<IconButton icon="back" size="md" label={t("nav.channels")} onPress={() => { const now = place(); if (now.at === "add") go("channels", String(now.id)); else if (now.at === "new" && now.preset) go("channels", "new"); else go("channels"); }} />}>
         <PressArea role="link" accessibilityLabel={t("nav.channels")} onPress={() => go("channels")} class="shrink-0 rounded-sm hover:opacity-70 focus-visible:outline-2 focus-visible:outline-ring"><Text class="text-sm text-muted-foreground">{t("nav.channels")}</Text></PressArea>{step()}
       </If>
       <If when={one()} else={heading(place().at === "new" ? t("channels.add") : t("channels.missing"))}>

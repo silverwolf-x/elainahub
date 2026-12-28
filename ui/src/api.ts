@@ -76,14 +76,14 @@ function explain(error: unknown) {
 }
 
 /** 调用 /api 下的一个接口。失败抛 Failure。 */
-export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, token = adminToken()): Promise<T> {
+export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, token = adminToken(), wait = method === "GET" ? 15_000 : 180_000): Promise<T> {
   // x-elaina-admin 是本机管理接口认的口令头，不会发给上游。
   const headers: Record<string, string> = { "x-elaina-admin": token };
   if (body !== undefined) headers["content-type"] = "application/json";
   let status = 0;
   let text = "";
   try {
-    const response = await fetch(address(path), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(method === "GET" ? 15000 : 180000) });
+    const response = await fetch(address(path), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(wait) });
     status = response.status;
     text = await response.text();
   } catch (error) {
@@ -333,14 +333,17 @@ export const getState = () => call<ServerState>("GET", "state");
 
 // ---- 整站导入（new-api、sub2api）
 export interface Site { id: number; kind: "new_api" | "sub2api"; base_url: string; user: string; groups: Record<string, number> }
-export interface SiteGroup { name: string; description: string; ratio: number | null; models: string[]; keys: number }
-/** user 空着时 secret 是访问令牌。 */
-export interface SiteLogin { base_url: string; user: string; secret: string; user_id?: number }
+export interface SiteGroup { name: string; description: string; ratio: number | null; models: string[]; keys: number; /** 已经导成的渠道。 */ channel: number | null }
+/** user 空着时 secret 是访问令牌。导过的给编号就行。 */
+export type SiteLogin = { id: number } | { base_url: string; user: string; secret: string; user_id?: number };
+export interface Importing { done: number; total: number; failed: number }
 export interface Skipped { group: string; why: Said }
 export interface Synced { disabled: string[]; rekeyed: string[]; deleted_here: string[]; new: string[]; skipped: Skipped[] }
-export const listSites = () => call<{ items: Site[] }>("GET", "sites");
+export const listSites = () => call<{ items: Site[]; importing: Importing | null }>("GET", "sites");
+export const stopImport = () => call("POST", "sites/stop");
 export const lookSite = (login: SiteLogin) => call<{ kind: Site["kind"]; base_url: string; groups: SiteGroup[] }>("POST", "sites/look", login);
-export const importSite = (login: SiteLogin, groups: string[]) => call<{ id: number | null; channels: Record<string, number>; skipped: Skipped[] }>("POST", "sites/import", { ...login, groups });
+/** 几百个分组要导好几分钟，最多等一小时。 */
+export const importSite = (login: SiteLogin, groups: string[]) => call<{ id: number | null; channels: Record<string, number>; skipped: Skipped[] }>("POST", "sites/import", { ...login, groups }, undefined, 3_600_000);
 export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`);
 
 /** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */

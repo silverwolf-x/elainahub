@@ -990,7 +990,7 @@ pub(crate) async fn discover(
         }
     }
 
-    // 端点和模型已经够接请求了，先交出去；余额和延迟随后补上。
+    // 端点和模型已经够接请求了，先交出去；延迟随后补上。
     if let Some(early) = early {
         early(Discovery {
             base_url: base.clone(),
@@ -1005,7 +1005,8 @@ pub(crate) async fn discover(
     if let Some(broken) = flaky() {
         return Err(broken);
     }
-    let quota = balance_quota(client, &base, key).await;
+    // 后台检测不读余额：账号自己会查，再读一遍请求就翻倍。
+    let quota = if early.is_some() { Vec::new() } else { balance_quota(client, &base, key).await };
 
     let mut latency_ms = None;
     if let Some(first) = resolved.iter_mut().find(|r| r.endpoint.status == Availability::Yes) {
