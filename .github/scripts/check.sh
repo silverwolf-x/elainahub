@@ -4,10 +4,13 @@
 set -euo pipefail
 
 seen=target/seen.txt
+# 编译环境：工具链、Cargo.lock 和这一套的编号 deps。只有 REFRESH 的运行（手动）换它，其他运行都用缓存里的这一套。
 rust=/d/rust
-# 只有 REFRESH 的运行（每天一次，或手动）取最新的工具链和依赖，并存缓存。其他运行沿用缓存里的，编译结果才接得上。
 refresh=
 if [[ $REFRESH == true ]]; then refresh=1; fi
+# 这次要存缓存：main 的后台运行接着旧的编，REFRESH 从头编。
+keep=
+if [[ $SAVE == true ]]; then keep=1; fi
 
 # 这些一变，依赖就可能要重编。脚本里只算带编译参数的行，改别的不影响。
 inputs() {
@@ -19,7 +22,6 @@ inputs() {
 }
 
 # 工具链在 C 盘，第一次读要十几秒，比编译还慢。所以单独存一份缓存，恢复到 D 盘。
-# 只有 REFRESH 的运行看 stable 换了没有，其他触发直接用缓存里的。
 toolchain() {
   local home installed
   home=$(cygpath -u "$USERPROFILE")/.rustup
@@ -27,6 +29,7 @@ toolchain() {
   if [[ -f $rust/installed ]]; then PATH=$rust/bin:$PATH; fi
   if [[ -n $refresh || ! -f $rust/installed ]]; then
     bash .github/scripts/toolchain.sh
+    rm -f "$rust/Cargo.lock" "$rust/deps"
     if ! cmp "$installed" "$rust/installed"; then
       rm -rf "$rust"
       mkdir -p "$rust/lib/rustlib"
@@ -39,27 +42,50 @@ toolchain() {
     fi
   fi
   cygpath -w "$rust/bin" >> "$GITHUB_PATH"
-  echo "toolchain=$(< "$rust/installed")" >> "$GITHUB_OUTPUT"
+}
+
+# 依赖的版本。编译结果和编译环境是同一套时用编译结果里的，它带着后来新加的依赖。
+# 两边都没有编号的是改流程之前存的缓存，它们也是同一套。
+lockfile() {
+  local ours='' theirs=''
+  if [[ -f $rust/deps ]]; then ours=$(< "$rust/deps"); fi
+  if [[ -f target/deps ]]; then theirs=$(< target/deps); fi
+  if [[ -f target/Cargo.lock && $ours == "$theirs" ]]; then
+    cp target/Cargo.lock Cargo.lock
+  elif [[ -f $rust/Cargo.lock ]]; then
+    cp "$rust/Cargo.lock" Cargo.lock
+  else
+    cargo generate-lockfile
+    cp Cargo.lock "$rust/Cargo.lock"
+    ours=$GITHUB_RUN_ID
+    echo "$ours" > "$rust/deps"
+  fi
+  echo "deps=$ours" >> "$GITHUB_OUTPUT"
 }
 
 restore() {
+  local size
   toolchain
   echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
-  # 要存缓存的从头编译，里面才没有旧版本的产物，增量数据和 ltocache 也不会越积越多。
+  # 换依赖时从头编，不用上一套的任何东西。
   if [[ -n $refresh ]]; then
-    rm -rf target "$CARGO_HOME/registry/src"
-    cargo generate-lockfile
-    return
+    rm -rf target
+  elif [[ ! -f $seen ]]; then
+    echo "::warning::没有编译缓存，这次从头编，要几分钟"
+    echo "没有编译缓存，这次从头编。恢复：`gh workflow run build.yml --ref main -f full=true`，通过后大家就又有了。" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  lockfile
+  # 一次次接着编，旧产物会越积越多。比从头编那次大出一半，就再从头编一次，依赖版本不变。
+  if [[ -n $keep && -f target/size.txt ]]; then
+    size=$(du -sm target | cut -f1)
+    echo "target/ 现在 $size MB，从头编那次是 $(< target/size.txt) MB"
+    if ((size * 2 > $(< target/size.txt) * 3)); then rm -rf target; fi
   fi
   if [[ -f $seen ]]; then
-    cp target/Cargo.lock Cargo.lock
     git ls-tree -rt HEAD | grep -Fxf "$seen" | cut -f2 | xargs -d '\n' touch -c -d 2000-01-01
-    # 依赖沿用缓存里的版本，Cargo.toml 里新加的由 cargo 补进 Cargo.lock。
     if inputs | cmp - target/inputs.txt; then return; fi
-  else
-    cargo generate-lockfile
   fi
-  echo "没有缓存，或者工具链、依赖、构建参数变了，依赖可能要重编"
+  echo "从头编，或者工具链、依赖、构建参数变了，依赖可能要重编"
   # 缓存里的源码不全，删掉后 cargo 会从 registry/cache 重新解开。
   rm -rf "$CARGO_HOME/registry/src"
 }
@@ -98,15 +124,17 @@ save() {
   git ls-tree -rt HEAD > "$seen"
   inputs > target/inputs.txt
   cp Cargo.lock target/Cargo.lock
+  if [[ -f $rust/deps ]]; then cp "$rust/deps" target/deps; fi
   trim_sources
   find target -name '*.pdb' -delete
+  if [[ ! -f target/size.txt ]]; then du -sm target | cut -f1 > target/size.txt; fi
 }
 
 # 存缓存的那次已经全部通过。从那以后只改了页面或文档时，Rust 的检查和测试结果不会变，不用重跑。
 # 要存缓存时不跳过：跳过就没有重编，存下的产物会和源码对不上。
 only_page() {
   local changed
-  [[ -z $refresh && -f $seen ]] && inputs | cmp -s - target/inputs.txt || return 1
+  [[ -z $keep && -f $seen ]] && inputs | cmp -s - target/inputs.txt || return 1
   changed=$({ grep ' blob ' "$seen"; git ls-tree -r HEAD; } | sort | uniq -u | cut -f2 | sort -u)
   if grep -qvE '^(src/ui|docs|installer)/|\.md$' <<< "$changed"; then return 1; fi
   echo "和上次通过的比，只改了页面或文档，跳过：" $changed
@@ -220,14 +248,15 @@ job_rest() {
 # 主程序只有这一种编法：测的、压测的、发布的是同一份。
 # 跨 crate 的优化由 rust-lld 在链接时做，结果按模块存在 target/ltocache，没变的模块不重做。
 # 依赖各编成一个单元。本仓库的 crate 分成 256 个，开增量，改一处只重编那几个。
+# ltocache 超过 300 MB 就删最久没用的。
 # import-instr-limit 是跨模块内联的上限。默认 100，改一个常用的小函数要重做几百个模块。
 job_exe() {
   export CARGO_INCREMENTAL=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Ctarget-feature=+crt-static -Clinker-plugin-lto"
   cargo rustc --release --bin elainahub --target x86_64-pc-windows-msvc --config 'profile.release.package."*".codegen-units=1' -- \
-    "-Clink-arg=-lldltocache:$(cygpath -m "$PWD")/target/ltocache" -Clink-arg=-opt:lldlto=3 -Clink-arg=-opt:lldltojobs=all \
-    -Clink-arg=-mllvm:-import-instr-limit=30
+    "-Clink-arg=-lldltocache:$(cygpath -m "$PWD")/target/ltocache" -Clink-arg=-lldltocachepolicy:prune_interval=0s:cache_size_bytes=300m \
+    -Clink-arg=-opt:lldlto=3 -Clink-arg=-opt:lldltojobs=all -Clink-arg=-mllvm:-import-instr-limit=30
 }
 
 # 压测程序只用标准库，直接用 rustc 编，测的是现成的主程序。参数是 elainahub.exe 的路径。
