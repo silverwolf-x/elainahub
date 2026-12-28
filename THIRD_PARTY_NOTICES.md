@@ -336,15 +336,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## ccfingerprint
+## lm-detector
 
-- 仓库：https://github.com/HoneyMeta/ccfingerprint ，提交 12c8a64d16a749f0b5b24dce70beccc4ca5c7cca
-- 用在 `plugins/ft-anchor`：四种出题方法和答案格式。由 JavaScript 改写成 Rust。
+- 提交 `ab2d3fb9b32a6d296f1bc723cd4b2342331a3681`，MIT 许可证。
+- 用在 `plugins/model-fingerprint`：问法、解析和打分移植自它，`bank.bin` 和 `models.txt` 从它的 `data/unified_bank.json` 里取出。版权声明如下。
 
 ```text
 MIT License
 
-Copyright (c) 2026 HoneyMeta
+Copyright (c) 2026 xqy2006
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -367,8 +367,8 @@ SOFTWARE.
 
 ## NSH
 
-- 仓库：https://github.com/longbridge/nsh ，0.11，编译进主程序的有 `nsh-core`、`nsh-base`、`nsh-platform-windows` 和它们依赖的 `nsh-engine`。
-- 用在 `src/shell.rs`、`src/view.rs`：画托盘面板。没有改它的代码。
+- 仓库：https://github.com/longbridge/nsh 。网页和托盘面板带着它的运行库，版本见 `ui/nsh-version.txt`。
+- 用在 `ui/`。没有改它的代码。
 - 许可证是 Apache License 2.0，全文见上面 Switchyard 一节。它没有 NOTICE 文件，版权声明如下。
 
 ```text
@@ -378,5 +378,5 @@ Copyright 2026 Longbridge <https://longbridge.com>
 ## AxonHub
 
 - 仓库：https://github.com/looplj/axonhub
-- 用在 `src/view.rs`：托盘面板的布局参照它的桌面端，没有复制代码。
+- 用在 `ui/src/tray/Panel.tsx`：托盘面板的布局参照它的桌面端，没有复制代码。
 - 参照的部分按 Apache License 2.0 发布，全文见上面 Switchyard 一节。

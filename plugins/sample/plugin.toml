@@ -2,35 +2,40 @@ id = "sample"
 version = "0.1.0"
 order = 9000
 group = "record"
-name = { zh = "样例插件", en = "Sample" }
-about = { zh = "给写插件的人看的例子，平时不用开。", en = "An example for plugin authors; leave it off." }
+name = { zh = "示例插件", en = "Sample" }
+about = { zh = "供插件开发者参考的示例，日常无需启用。", en = "An example for plugin developers. Not needed for daily use." }
+off = { zh = "无影响", en = "No effect" }
 tick = true
 # 每对协议只能有一个插件管。这一对没有别人要，主程序也只在正文带签名标记时才叫它。
 converts = ["chat>chat"]
+
+[text]
+took = { zh = "请求 %{id} 耗时 %{duration} 毫秒", en = "Request %{id} took %{duration} ms" }
+reply = { zh = "%{tag} 的响应：%{status} %{short}", en = "Reply to %{tag}: %{status} %{short}" }
+settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }
+avoid_setting = { zh = "示例插件设置", en = "Sample plugin setting" }
+args_not_text = { zh = "参数不是字符串", en = "The argument is not text" }
+notify_title = { zh = "示例通知", en = "Sample notification" }
+notify_body = { zh = "操作传入的参数：%{args}", en = "The button passed %{args}" }
+body_bad = { zh = "请求体解析失败：%{detail}", en = "Cannot read the body: %{detail}" }
 
 [[setting]]
 key = "tag"
 type = "text"
 default = "hello"
-label = { zh = "发给上游的 x-sample 头，空的就不发", en = "x-sample header sent upstream, empty for none" }
+label = { zh = "上游 x-sample 请求头（留空则不发送）", en = "x-sample header sent upstream, empty for none" }
 
 [[setting]]
 key = "rename"
 type = "map"
 default = {}
-label = { zh = "换模型：客户端要的 → 实际用的", en = "Model renames: asked → used" }
+label = { zh = "模型映射（请求模型 → 实际模型）", en = "Model renames: asked → used" }
 
 [[setting]]
 key = "avoid"
 type = "list"
 default = []
-label = { zh = "回避的账号编号", en = "Account ids to avoid" }
-
-[[setting]]
-key = "retry_empty"
-type = "bool"
-default = false
-label = { zh = "空回复换下一家", en = "Try the next account after an empty reply" }
+label = { zh = "排除的账号 ID", en = "Account ids to avoid" }
 
 [[setting]]
 key = "note_ms"
@@ -38,14 +43,14 @@ type = "int"
 default = 60000
 min = 1
 max = 3600000
-label = { zh = "请求超过多少毫秒记一条事件", en = "Log requests slower than this many ms" }
+label = { zh = "慢请求记录阈值（毫秒）", en = "Log requests slower than this many ms" }
 
 [[setting]]
 key = "panic"
 type = "choice"
-choices = ["none", "request", "pick", "outbound", "head", "end", "convert", "record", "task"]
+choices = ["none", "request", "pick", "outbound", "head", "convert", "record", "task"]
 default = "none"
-label = { zh = "故意出错的钩子，用来看停用机制", en = "Hook that fails on purpose" }
+label = { zh = "故障注入钩子（验证自动禁用机制）", en = "Hook that fails on purpose" }
 
 [[table]]
 columns = ["time_ms int", "request int", "seq int", "account int", "model text", "status int", "session int", "answered int"]
@@ -55,9 +60,9 @@ keep_days = 7
 [[view]]
 slot = "request"
 sql = "SELECT seq, model, status FROM ft_sample WHERE request = ?1 ORDER BY seq"
-label = { zh = "样例", en = "Sample" }
+label = { zh = "示例", en = "Sample" }
 columns = [
-    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "seq", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "status", kind = "number", label = { zh = "状态", en = "Status" } },
 ]
@@ -74,12 +79,12 @@ columns = [
 
 [[action]]
 id = "count"
-label = { zh = "数一数", en = "Count" }
+label = { zh = "计数", en = "Count" }
 
 [[action]]
 id = "ping"
-label = { zh = "发一个请求", en = "Send a request" }
-confirm = { zh = "会向上游发一个真实请求，可能计费。", en = "Sends one real request upstream, which may be billed." }
+label = { zh = "发送请求", en = "Send a request" }
+confirm = { zh = "将向上游发送一个真实请求，可能产生费用。", en = "Sends one real request upstream, which may be billed." }
 
 [[action]]
 id = "channels"
@@ -87,4 +92,4 @@ label = { zh = "列出渠道", en = "List channels" }
 
 [[action]]
 id = "notify"
-label = { zh = "弹一条通知", en = "Show a notification" }
+label = { zh = "发送通知", en = "Show a notification" }

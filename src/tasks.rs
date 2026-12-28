@@ -7,11 +7,12 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet, block_in_place};
 use tokio::time::{Instant, sleep_until};
 
+use crate::channels::discover::Broken;
 use crate::config::{Config, EditError, Found};
-use crate::discover::Broken;
 use crate::notice::{Finder, Trouble};
+use crate::said::Said;
 use crate::types::{Check, Fault};
-use crate::{App, admin, proxy_for};
+use crate::{App, admin, proxy_for, said};
 
 /// 每隔多久看一次。
 const WATCH: Duration = Duration::from_secs(2);
@@ -40,57 +41,40 @@ pub(crate) async fn watch_config(app: Arc<App>) {
     }
 }
 
-type Banners = BTreeMap<String, (String, String)>;
+type Banners = BTreeMap<String, Said>;
 
 /// 现在该挂出来的问题：日志写不进去、外部插件暂停、插件停用或出错。只看内存，O(插件数)。
 fn troubles(app: &App) -> Banners {
     let mut all = Banners::new();
-    let mut add = |code: String, zh: String, en: String| all.insert(code, (zh, en));
+    let mut add = |code: String, say: Said| all.insert(code, say);
+    let config = app.config();
+    let language = config.language.as_str();
+    if !said::known(language) {
+        add("language".into(), Said::new("notice.language_unknown").with("language", language));
+    }
     let error = app.store.counters().error;
-    if !error.is_empty() {
-        add(
-            "store".into(),
-            format!("请求日志暂时写不进去：{error}。转发不受影响，会自动重试。"),
-            format!("The request log cannot be written right now: {error}. Requests still work; retrying."),
-        );
+    if let Some(error) = error {
+        add("store".into(), Said::new("notice.store").with("detail", error));
     }
     let plugins = app.snapshot().plugins.clone();
     let paused = plugins.paused();
-    if !paused.is_empty() {
-        add(
-            "plugins_paused".into(),
-            format!("{paused}。可以在插件页恢复。"),
-            format!("External plugins are paused ({paused}). Resume them on the plugins page."),
-        );
+    if let Some(paused) = paused {
+        add("plugins_paused".into(), Said::new("notice.plugins_paused").with("detail", paused));
     }
     let folder = plugins.folder_trouble();
-    if !folder.is_empty() {
-        add("plugins".into(), folder.clone(), format!("Plugin folder problem: {folder}"));
+    if let Some(folder) = folder {
+        add("plugins".into(), folder);
     }
     for (id, off, why) in plugins.troubles() {
-        let (zh, en) = if off {
-            (format!("插件 {id} 没有运行：{why}"), format!("Plugin {id} is off: {why}"))
-        } else {
-            let en = format!("Plugin {id} failed and so did a request: {why}");
-            (format!("插件 {id} 出错，有请求因此失败：{why}"), en)
-        };
-        add(format!("plugin.{id}"), zh, en);
+        let key = if off { "notice.plugin_off" } else { "notice.plugin_failed" };
+        add(format!("plugin.{id}"), Said::new(key).with("id", id.to_string()).with("detail", why));
     }
-    for (id, name, name_en, why) in plugins.on_defaults() {
-        add(
-            format!("plugin_defaults.{id}"),
-            format!(
-                "插件「{name}」的设置没有生效，现在按默认设置运行，你在它那里填的内容（比如预算、手写价）都不算数：{why}"
-            ),
-            format!(
-                "The settings of plugin \"{name_en}\" are not in force. It runs on its defaults, so what you \
-                 entered there (such as budgets or your own prices) does not apply: {why}"
-            ),
-        );
+    for (id, name, why) in plugins.on_defaults(&config.language) {
+        let say = Said::new("notice.plugin_defaults").with("name", name.to_string()).with("detail", why);
+        add(format!("plugin_defaults.{id}"), say);
     }
-    for (id, label, why, why_en) in app.pool.dead() {
-        let en = format!("Account {label} is no longer usable. {why_en}");
-        add(format!("account.dead.{id}"), format!("账号「{label}」停用了。{why}"), en);
+    for (id, label, why) in app.pool.dead() {
+        add(format!("account.dead.{id}"), Said::new("notice.account_dead").with("name", label).with("why", why));
     }
     all
 }
@@ -103,7 +87,7 @@ pub(crate) async fn watch_health(app: Arc<App>) {
         tick += 1;
         if tick.is_multiple_of(FOLDER) {
             let plugins = app.snapshot().plugins.clone();
-            if !plugins.folder_trouble().is_empty() {
+            if plugins.folder_trouble().is_some() {
                 block_in_place(|| plugins.recheck_folder());
             }
         }
@@ -111,8 +95,8 @@ pub(crate) async fn watch_health(app: Arc<App>) {
         for code in shown.keys().filter(|code| !now.contains_key(*code)) {
             app.notices.clear(code);
         }
-        for (code, (zh, en)) in now.iter().filter(|(code, text)| shown.get(*code) != Some(*text)) {
-            app.notices.raise("error", code, zh.as_str(), en.as_str());
+        for (code, say) in now.iter().filter(|(code, say)| shown.get(*code) != Some(*say)) {
+            app.notices.raise("error", code, say.clone());
         }
         shown = now;
         tokio::time::sleep(WATCH).await;
@@ -140,8 +124,7 @@ pub(crate) async fn watch_balances(app: Arc<App>) {
                     Err(e) => app.notices.raise(
                         "error",
                         "balance",
-                        format!("查余额的任务出错：{e}"),
-                        format!("Reading balances failed: {e}"),
+                        Said::new("notice.balance_task").with("detail", e.to_string()),
                     ),
                 }
             }
@@ -165,8 +148,7 @@ pub(crate) async fn watch_usage(app: Arc<App>) {
                     app.notices.raise(
                         "error",
                         "usage",
-                        format!("查用量的任务出错：{e}"),
-                        format!("Reading usage failed: {e}"),
+                        Said::new("notice.usage_task").with("detail", e.to_string()),
                     );
                 }
             }
@@ -224,14 +206,14 @@ fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>
         // 检测通了，之前查余额留下的错就过时了。
         Ok(Ok(found)) => keep(app, id, found)
             .inspect(|()| app.pool.forget_balance(id, true))
-            .map_err(|e| Broken::later(Fault::Internal, e.to_string())),
+            .map_err(|e| Broken::later(Fault::Internal, e)),
         Ok(Err(broken)) => Err(broken),
         // 出错的位置由 `report_panic` 另外报出来。
-        Err(_) => Err(Broken::fixed(Fault::Internal, "检测时程序内部出错")),
+        Err(_) => Err(Broken::fixed(Fault::Internal, Said::new("detect.crashed"))),
     };
     job.since = None;
     job.broken = done.err().map(|broken| Broken {
-        why: app.secrets.mask(broken.why),
+        why: app.secrets.mask_said(broken.why, &[]),
         again: broken.again && job.failed < RETRIES,
         ..broken
     });
@@ -258,7 +240,7 @@ fn publish(app: &App, config: &Config, jobs: &BTreeMap<u32, Job>, now: Instant) 
         };
         let (cause, reason) = job.broken.as_ref().map(|b| (b.cause.clone(), b.why.clone())).unzip();
         let retry_ms = if state == "failed" { job.retry_ms } else { 0 };
-        checks.insert(id, Check { state, account: job.account, cause, reason: reason.unwrap_or_default(), retry_ms });
+        checks.insert(id, Check { state, account: job.account, cause, reason, retry_ms });
         if let (Some(broken), Some(channel)) = (&job.broken, config.channel(id)) {
             let trouble = Trouble {
                 name: channel.name.clone(),
@@ -355,7 +337,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
                     // 端点和模型先存下，渠道立刻能接请求。
                     match keep(&app, id, found) {
                         Ok(()) => app.warm(),
-                        Err(e) => job.broken = Some(Broken::later(Fault::Internal, e.to_string())),
+                        Err(e) => job.broken = Some(Broken::later(Fault::Internal, e)),
                     }
                 }
             }
@@ -368,8 +350,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
                 Err(e) => app.notices.raise(
                     "error",
                     "discover",
-                    format!("检测渠道的任务出错：{e}"),
-                    format!("Checking a channel failed: {e}"),
+                    Said::new("notice.discover_task").with("detail", e.to_string()),
                 ),
             },
             () = retry => {}

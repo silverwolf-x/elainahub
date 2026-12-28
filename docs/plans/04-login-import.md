@@ -11,7 +11,7 @@
 ## 官方渠道的两种登录
 账号登录（OAuth）和官方 API key 并排，不分主次。`/api/state` 的每个预设带 `logins`，`POST /api/upstreams` 收 `{preset, login}` 一次建好渠道和账号；`api_key` 和 `setup_token` 另带 `keys`，一个账号也没建成就不留渠道。`oauth` 的回答多一个 `login`（含 `ticket`），账号在网页登录完才出现，中途放弃会留下空渠道。
 
-同一个官方渠道里两类账号可以混用，按账号优先级接力。订阅账号仍然只给对应的官方客户端用。
+同一个官方渠道里两类账号可以混用，按账号优先级接力。网关里存着的 Codex 和 Claude 登录账号给任何客户端用（用户要求）：后端分别只有 Responses 和 Messages，别家协议走转换，非流式由网关收完再合成。正文要求写在预设的 `[forced]`（对照表见卡 11），身份头和身份提示词不补不改。
 
 `claude setup-token` 的长期令牌按 OAuth 令牌发送（`Authorization: Bearer` 加 `anthropic-beta: oauth-2025-04-20`），不刷新、不查用量；上游回 401 时账号停下，提示重新生成。官方文档见 <https://code.claude.com/docs/en/authentication>（本机打不开该域名，发送方式按现有 OAuth 账号的做法，未对官方实测）。
 
@@ -53,7 +53,7 @@ SHA-256 用 `ring::digest`（ring 已在依赖树里，直接声明不新增编�
 端口被占（比如正开着 `codex login`）：写明是哪个端口，仍给链接，走粘贴网址。`state` 不符：丢弃并继续等。用户拒绝或 15 分钟没完成：显示原因，监听关闭。换令牌失败：授权码只能用一次，提示重新开始。文件不是 JSON、缺刷新令牌、只有 API 密钥：逐条说明；`auth.json` 里只有 `OPENAI_API_KEY` 时按 API 密钥导入。导入的访问令牌已过期：立即刷新一次，失败就标「需要重新登录」但仍留下账号。
 
 ## 文件
-`src/oauth.rs`、`src/import.rs`、`src/admin.rs`、`src/ui.html`。浏览器由界面打开，后端只给网址。
+`src/accounts/oauth.rs`、`src/accounts/import.rs`、`src/admin/mod.rs`、`ui/src/`。浏览器由界面打开，后端只给网址。
 
 ## 验收（mock 授权服务器）
 两家各走通一次；错误 `state` 不生效；粘贴网址可用；端口被占时粘贴仍可用；同一账号导入两次只有一个；整个数据目录和日志里搜不到令牌明文；不点按钮时用文件监视确认没有读过本机登录文件。真实登录只能由用户在自己机器上确认。

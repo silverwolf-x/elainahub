@@ -10,8 +10,9 @@ use serde_json::Value;
 
 use super::instance::Instance;
 use super::manifest::Manifest;
-use super::{BUILTIN, Core, PIN, Plugins, dll};
+use super::{BUILTIN, Core, PIN, Plugins, coded, dll, said};
 use crate::config::FeatureConfig;
+use crate::said::Said;
 use crate::types::PluginView;
 
 type Features = BTreeMap<String, FeatureConfig>;
@@ -121,14 +122,14 @@ fn plan(core: &Core, files: &[Arc<dll::File>], features: &Features, running: &[A
     for Builtin { entry, manifest } in BUILTINS.iter() {
         match manifest {
             Ok(m) => found.entry(&m.id).or_default().builtin = Some((*entry, m)),
-            Err(why) => rows.push(broken("（内置）", Source::Builtin(entry), why.clone())),
+            Err(why) => rows.push(broken("builtin", Source::Builtin(entry), why.clone())),
         }
     }
     for file in files {
         match &file.manifest {
             Ok(m) => match &mut found.entry(&m.id).or_default().file {
                 Some((first, _)) => {
-                    let why = format!("编号 {} 和 {} 相同，只用后者", m.id, first.name);
+                    let why = coded(Said::new("error.plugins.duplicate").with("id", m.id.as_str()).with("name", first.name.as_str()));
                     rows.push(broken(&file.name, Source::Dll(file.clone()), why));
                 }
                 empty => *empty = Some((file, m)),
@@ -145,7 +146,7 @@ fn plan(core: &Core, files: &[Arc<dll::File>], features: &Features, running: &[A
         let (source, manifest) = match (choice.builtin, choice.file) {
             (Some((entry, m)), None) => {
                 if prefers_file {
-                    warning = "设置了用外部文件，但找不到它，先用内置的".into();
+                    warning = coded(Said::new("error.plugins.no_file"));
                 }
                 (Source::Builtin(entry), m)
             }
@@ -156,7 +157,7 @@ fn plan(core: &Core, files: &[Arc<dll::File>], features: &Features, running: &[A
         let (settings, bad) = match manifest.settings(&feature.settings) {
             Ok((settings, unknown)) => {
                 if !unknown.is_empty() {
-                    warning = format!("不认识的设置，没有使用：{}", unknown.join("、"));
+                    warning = coded(Said::new("error.plugins.unknown_settings").with("names", unknown.join(", ")));
                 }
                 (settings, String::new())
             }
@@ -179,7 +180,7 @@ fn plan(core: &Core, files: &[Arc<dll::File>], features: &Features, running: &[A
                 if row.wanted && !paused.is_empty() {
                     row.refused.clone_from(&paused);
                 } else if row.wanted && pin != file.sha256 {
-                    row.refused = "文件和你确认过的不同，确认后点启用才会运行".into();
+                    row.refused = coded(Said::new("error.plugins.file_changed"));
                 }
             }
             _ => row.wanted = feature.enabled.unwrap_or(manifest.default),
@@ -190,7 +191,7 @@ fn plan(core: &Core, files: &[Arc<dll::File>], features: &Features, running: &[A
         rows.push(row);
     }
     for (id, feature) in features.iter().filter(|(id, _)| !seen.contains(id.as_str())) {
-        let mut row = broken(id, Source::Missing, "配置里有它，但找不到插件".into());
+        let mut row = broken(id, Source::Missing, coded(Said::new("error.plugins.not_found")));
         row.settings = Value::Object(feature.settings.clone());
         row.wanted = feature.enabled == Some(true);
         rows.push(row);
@@ -210,15 +211,18 @@ fn refuse_conflicts(rows: &mut [Row], running: &[Arc<Instance>]) {
     let mut taken: BTreeMap<String, String> = BTreeMap::new();
     for at in turn {
         let Some(manifest) = rows[at].manifest.clone() else { continue };
-        let mut claims = vec![(format!("次序 {}", manifest.order), format!("order = {}", manifest.order))];
-        claims.extend(manifest.tables.iter().map(|t| (format!("表 {}", t.full), format!("表 {}", t.full))));
+        let order = Said::new("error.plugin.claim_order").with("n", manifest.order);
+        let mut claims = vec![(format!("order {}", manifest.order), order)];
+        claims.extend(manifest.tables.iter().map(|t| {
+            (format!("table {}", t.full), Said::new("error.plugin.claim_table").with("name", t.full.as_str()))
+        }));
         claims.extend(manifest.pairs.iter().map(|(from, to)| {
-            let pair = format!("{from:?} 到 {to:?} 的转换");
-            (pair.clone(), pair)
+            let pair = Said::new("error.plugin.claim_pair").with("from", format!("{from:?}"));
+            (format!("{from:?}>{to:?}"), pair.with("to", format!("{to:?}")))
         }));
         match claims.iter().find_map(|(key, what)| taken.get(key).map(|owner| (what, owner))) {
             Some((what, owner)) => {
-                rows[at].refused = format!("{what} 已经被 {owner} 占用");
+                rows[at].refused = coded(Said::new("error.plugins.taken").with("what", what.clone()).with("owner", owner.as_str()));
                 rows[at].clash = true;
             }
             None => taken.extend(claims.into_iter().map(|(key, _)| (key, manifest.id.clone()))),
@@ -230,7 +234,7 @@ fn refuse_conflicts(rows: &mut [Row], running: &[Arc<Instance>]) {
         let absent: Vec<&str> =
             manifest.needs.iter().map(String::as_str).filter(|n| *n != "body" && !on.contains(*n)).collect();
         if !absent.is_empty() {
-            row.warning = format!("需要先打开 {}", absent.join("、"));
+            row.warning = coded(Said::new("error.plugins.needs").with("names", absent.join(", ")));
         }
     }
 }
@@ -272,6 +276,7 @@ impl Plugins {
             match made {
                 Ok(plugin) => next.all.push(plugin),
                 Err(why) => {
+                    let why = coded(Said::new("error.plugins.start_failed").with("why", said(&id, &why)));
                     core.event(&id, "error", "", &why);
                     next.failed.insert(id, why);
                 }
@@ -284,7 +289,7 @@ impl Plugins {
 
     /// 写盘之前，用改过的设置另建一个不进快照的实例试一遍，有一个不收就整份不写。
     /// 关着的内置插件也查，不然打开时才发现。没在运行的外部插件不为此加载。
-    pub fn try_settings(&self, features: &Features) -> Result<(), String> {
+    pub fn try_settings(&self, features: &Features) -> Result<(), Said> {
         for row in plan(&self.core, &self.core.scan(), features, &self.all) {
             let given = |all: &Features| all.get(&row.id).map(|f| f.settings.clone()).unwrap_or_default();
             let loadable = matches!(row.source, Source::Builtin(_)) || row.runs();
@@ -292,14 +297,14 @@ impl Plugins {
                 continue;
             }
             start(&self.core, &row, row.settings.clone()).map_err(|why| {
-                format!("插件 {} 不收这份设置，没有保存：{}", row.id, why.trim_start_matches("启动失败："))
+                Said::new("error.plugin.settings_refused").with("id", row.id.as_str()).with("why", said(&row.id, &why))
             })?;
         }
         Ok(())
     }
 
     /// 保存配置之前调用：改动过的插件，设置要合清单，开着的不能和别的撞车。
-    pub fn check(&self, features: &Features) -> Result<(), String> {
+    pub fn check(&self, features: &Features) -> Result<(), Said> {
         let same = |id: &str| {
             let json = |all: &Features| all.get(id).and_then(|f| serde_json::to_value(f).ok());
             json(&self.features) == json(features)
@@ -307,10 +312,10 @@ impl Plugins {
         for row in plan(&self.core, &self.core.scan(), features, &self.all).iter().filter(|r| !same(&r.id)) {
             let Some(manifest) = &row.manifest else { continue };
             if let Some(feature) = features.get(&row.id) {
-                manifest.settings(&feature.settings).map_err(|why| format!("插件 {}：{why}", row.id))?;
+                manifest.settings(&feature.settings).map_err(|why| bad_plugin(&row.id, &why))?;
             }
             if row.clash {
-                return Err(format!("插件 {}：{}", row.id, row.refused));
+                return Err(bad_plugin(&row.id, &row.refused));
             }
         }
         Ok(())
@@ -318,15 +323,15 @@ impl Plugins {
 
     /// 用户点了启用：改好它的配置，并忘掉自动停用的原因。外部文件要给出界面上显示的哈希，
     /// 和现在的文件不同就拒绝。
-    pub fn approve(&self, id: &str, sha256: Option<&str>, feature: &mut FeatureConfig) -> Result<(), String> {
+    pub fn approve(&self, id: &str, sha256: Option<&str>, feature: &mut FeatureConfig) -> Result<(), Said> {
         // 用内置还是外部文件由 `feature` 说了算，它可能刚改过。
         let mut features = self.features.clone();
         features.insert(id.to_owned(), feature.clone());
         let rows = plan(&self.core, &self.core.scan(), &features, &self.all);
-        let row = rows.iter().find(|r| r.id == id && r.manifest.is_some()).ok_or_else(|| format!("没有插件 {id}"))?;
+        let row = rows.iter().find(|r| r.id == id && r.manifest.is_some()).ok_or_else(|| Said::new("error.plugin.unknown").with("id", id))?;
         if let Source::Dll(file) = &row.source {
             if sha256 != Some(file.sha256.as_str()) {
-                return Err("文件已经变了，请刷新后重新确认".into());
+                return Err(Said::new("error.plugin.stale"));
             }
             feature.settings.insert(PIN.to_owned(), file.sha256.clone().into());
         }
@@ -336,11 +341,13 @@ impl Plugins {
     }
 
     /// 删掉外部插件的文件。它写过的表留着。
-    pub fn uninstall(&self, id: &str) -> Result<(), String> {
+    pub fn uninstall(&self, id: &str) -> Result<(), Said> {
         let files = self.core.scan();
         let mine = |f: &&Arc<dll::File>| f.name == id || f.manifest.as_ref().is_ok_and(|m| m.id == id);
-        let file = files.iter().find(mine).ok_or_else(|| format!("插件 {id} 没有外部文件"))?;
-        std::fs::remove_file(&file.path).map_err(|e| format!("删除 {} 失败：{e}", file.path.display()))
+        let file = files.iter().find(mine).ok_or_else(|| Said::new("error.plugin.no_external").with("id", id))?;
+        std::fs::remove_file(&file.path).map_err(|e| {
+            Said::new("error.plugin.delete").with("path", file.path.display().to_string()).with("detail", e.to_string())
+        })
     }
 
     /// 认得的所有插件的清单，不管开没开。
@@ -372,7 +379,7 @@ impl Plugins {
 
     /// 启用了却没有运行的，和正在让请求失败的：编号、是不是停着、原因。只看内存，O(启用的插件数)。
     /// 文件在这之后被换掉或删掉，要到打开插件页或改配置时才看得到。
-    pub(crate) fn troubles(&self) -> Vec<(String, bool, String)> {
+    pub(crate) fn troubles(&self) -> Vec<(String, bool, Said)> {
         let off = self.refused.iter().chain(&self.failed).map(|(id, why)| (id.clone(), true, why.clone()));
         let mut all: Vec<_> = off.collect();
         for plugin in &self.all {
@@ -383,15 +390,20 @@ impl Plugins {
                 all.push((plugin.id().to_owned(), false, plugin.last_error()));
             }
         }
-        all
+        all.into_iter().map(|(id, off, why)| {
+            let why = said(&id, &why);
+            (id, off, why)
+        })
+        .collect()
     }
 
-    /// 按默认设置运行着的插件：编号、页面上的中英文名、设置没收下的原因。O(启用的插件数)。
-    pub(crate) fn on_defaults(&self) -> Vec<(String, String, String, String)> {
+    /// 按默认设置运行着的插件：编号、这种语言的名字、设置没收下的原因。O(启用的插件数)。
+    pub(crate) fn on_defaults(&self, language: &str) -> Vec<(String, String, Said)> {
         let each = self.all.iter().filter_map(|plugin| {
             let why = plugin.defaults();
-            let name = |lang: &str| plugin.manifest.name[lang].as_str().unwrap_or(plugin.id()).to_owned();
-            (!why.is_empty()).then(|| (plugin.id().to_owned(), name("zh"), name("en"), why))
+            let named = &plugin.manifest.name;
+            let name = named[language].as_str().or_else(|| named["zh"].as_str()).unwrap_or(plugin.id()).to_owned();
+            (!why.is_empty()).then(|| (plugin.id().to_owned(), name, said(plugin.id(), &why)))
         });
         each.collect()
     }
@@ -405,7 +417,7 @@ impl Plugins {
         }
         if stopped.is_empty() && row.wanted && !live.is_some_and(|p| row.is(p) && !p.stopped()) {
             let failed = self.failed.get(&row.id).cloned();
-            stopped = failed.unwrap_or_else(|| "还没有运行，再点一次启用".into());
+            stopped = failed.unwrap_or_else(|| coded(Said::new("error.plugins.not_running")));
         }
         let mut warning = row.warning.clone();
         if let Some(plugin) = live {
@@ -415,10 +427,14 @@ impl Plugins {
                     warning = own;
                 }
             } else {
-                warning = "正在运行的还是旧文件".into();
+                warning = coded(Said::new("error.plugins.old_file"));
             }
         }
+        let told = |why: &str| (!why.is_empty()).then(|| said(&row.id, why));
         PluginView {
+            stopped: told(&stopped),
+            warning: told(&warning),
+            last_error: told(&live.map(|p| p.last_error()).unwrap_or_default()),
             version: row.manifest.as_ref().map(|m| m.version.clone()).unwrap_or_default(),
             form: match row.source {
                 Source::Builtin(_) => "builtin",
@@ -427,8 +443,6 @@ impl Plugins {
             }
             .into(),
             enabled: row.wanted,
-            stopped,
-            warning,
             manifest: row.manifest.as_ref().map(|m| m.json.clone()).unwrap_or_default(),
             sha256: row.sha256().to_owned(),
             settings: row.settings,
@@ -436,11 +450,14 @@ impl Plugins {
             errors: count(|p| p.errors.load(Relaxed)),
             ignored: count(|p| p.ignored.load(Relaxed)),
             mean_ns: count(Instance::mean_ns),
-            last_error: live.map(|p| p.last_error()).unwrap_or_default(),
             last_error_ms: live.map(|p| p.last_error_ms()).unwrap_or_default(),
             id: row.id,
         }
     }
+}
+
+fn bad_plugin(id: &str, why: &str) -> Said {
+    Said::new("error.plugin.bad").with("id", id).with("why", said(id, why))
 }
 
 /// 配置里的设置插件不收（手改写错，程序启动时没有上一份好的）：按默认设置运行并写明，不能停掉计价。
@@ -449,11 +466,10 @@ fn start_or_default(core: &Arc<Core>, row: &Row) -> Result<Instance, String> {
         let Some(manifest) = &row.manifest else { return Err(why) };
         let (defaults, _) = manifest.settings(&Default::default())?;
         let plugin = start(core, row, defaults)?;
-        let why = why.trim_start_matches("启动失败：");
-        plugin.run_on_defaults(why);
-        let said = format!("配置里的设置没有用上，先按默认设置运行：{why}");
-        plugin.complain(&said);
-        core.event(&row.id, "error", "", &said);
+        plugin.run_on_defaults(&why);
+        let told = coded(Said::new("error.plugins.defaults").with("why", super::said(&row.id, &why)));
+        plugin.complain(&told);
+        core.event(&row.id, "error", "", &told);
         Ok(plugin)
     })
 }
@@ -466,11 +482,11 @@ fn start(core: &Arc<Core>, row: &Row, settings: Value) -> Result<Instance, Strin
             core.mark()?;
             dll::load(&core.dir, file)?
         }
-        Source::Missing => return Err("找不到插件".into()),
+        Source::Missing => return Err(coded(Said::new("error.plugin.gone"))),
     };
-    let manifest = row.manifest.clone().ok_or("插件没有清单")?;
+    let manifest = row.manifest.clone().ok_or_else(|| coded(Said::new("error.plugin.no_manifest")))?;
     if vtable.hooks & elaina_plugin::hook::CONVERT != 0 && manifest.pairs.is_empty() {
-        return Err("插件有转换功能，清单里却没有写 converts".into());
+        return Err(coded(Said::new("error.plugin.no_converts")));
     }
     Instance::create(core, manifest, vtable, sha256, settings)
 }

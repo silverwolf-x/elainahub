@@ -19,8 +19,11 @@ const BILLING: &str = "x-anthropic-billing-header:";
 const ANSWER: u64 = 4096;
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
-    let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
+    let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     body.skip(&["model", "stream"]);
+    if body.take("compaction").is_some() {
+        return Err(elaina_plugin::said!("compact_messages").to_string());
+    }
     let mut request = Request {
         max_tokens: body.take("max_tokens").and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
@@ -52,7 +55,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         }
         _ => {}
     }
-    for message in body.take("messages").ok_or("没有 messages")?.into_list() {
+    for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
         let Some(mut message) = message.into_fields() else { continue };
         let role = if message.text("role").as_deref() == Some("assistant") { Role::Assistant } else { Role::User };
         let parts = match message.take("content").map(|n| n.kind) {
@@ -100,7 +103,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         None => effort.map(|e| Reasoning { effort: Some(e), budget: None }),
     };
     if !body.list("mcp_servers").is_empty() {
-        return Err("mcp_servers 只有 Anthropic 能执行，转不了".into());
+        return Err(elaina_plugin::said!("mcp_servers").to_string());
     }
     context.losses.rest("", body);
     Ok(request)
@@ -150,6 +153,14 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             }
             Part::Text(Block { text, cache })
         }
+        // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。
+        "compaction" => match fields.text("content").filter(|text| !text.is_empty()) {
+            Some(text) => Part::Text(Block { text, cache }),
+            None => {
+                context.losses.add(&format!("{prefix}.compaction"));
+                return None;
+            }
+        },
         "image" | "document" => {
             let name = fields.text("title");
             let mut source = fields.fields("source")?;
@@ -311,7 +322,12 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     let version = models::claude(context.model);
     let adaptive = version.is_some_and(|v| v >= (4, 6));
     let modern = version.is_some_and(|v| v >= (4, 7));
-    let mut max_tokens = request.max_tokens.unwrap_or(context.max_tokens());
+    // 客户端没给上限：渠道写了的优先，再是价表里这个模型的，最后是插件设置。
+    let most = match context.about.output {
+        output if output > 0 && context.quirks.get("max_tokens").is_none() => output.into(),
+        _ => context.max_tokens(),
+    };
+    let mut max_tokens = request.max_tokens.unwrap_or(most);
     let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_))) && !request.tools.is_empty();
     let mut thinks = request.reasoning.filter(|r| !r.off());
     if thinks.is_some() && !adaptive && (forced || bare_tools(request, context)) {
@@ -385,7 +401,11 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 let mut budget = reasoning.budget().max(1024);
                 // 要给回答留出位置，加起来又不能超过这些型号的输出上限。
                 if request.max_tokens.is_none() || max_tokens <= budget {
-                    budget = budget.min(models::claude_output(context.model) - ANSWER);
+                    let cap = match context.about.output {
+                        0 => models::claude_output(context.model),
+                        output => output.into(),
+                    };
+                    budget = budget.min(cap.saturating_sub(ANSWER)).max(1024);
                 }
                 if max_tokens <= budget {
                     max_tokens = budget + ANSWER;
@@ -543,7 +563,7 @@ fn stop_text(stop: Stop) -> &'static str {
 }
 
 fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
-    node.at(&["error", "message"]).and_then(Node::text).unwrap_or("上游报错，没有说明原因")
+    node.at(&["error", "message"]).and_then(Node::text).unwrap_or("The upstream reported an error without a reason")
 }
 
 /// 读 Anthropic 的响应。

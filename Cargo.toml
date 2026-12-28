@@ -3,13 +3,20 @@ members = ["sdk", "plugins/*"]
 
 [package]
 name = "elainahub"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license-file = "LICENSE"
-# tests/ 由 src/lib.rs 并进库的测试程序，不各编一个。
+# tests/ 只编成 tests/main.rs 这一个测试程序。
 autotests = false
 
-# 单元测试只在库里，程序不用再编一遍测试版。
+# 测试只走公开接口，库和程序都不另编测试版。
+[lib]
+test = false
+
+[[test]]
+name = "it"
+path = "tests/main.rs"
+
 [[bin]]
 name = "elainahub"
 path = "src/main.rs"
@@ -21,96 +28,62 @@ bench = false
 default = [
     "agent-claude-code",
     "agent-codex",
-    "cache-check",
+    "bodies",
     "codex-guard",
-    "ft-affinity",
-    "ft-bodies",
-    "ft-cost",
-    "ft-empty-guard",
-    "ft-facts",
-    "ft-headers",
-    "ft-key-budget",
-    "ft-loss-report",
-    "ft-model-check",
-    "ft-quota-window",
-    "ft-scene",
-    "ft-turnstate",
+    "cost",
+    "model-check",
+    "model-fingerprint",
+    "scene",
     "translate",
+    "turnstate",
 ]
 agent-claude-code = ["dep:agent-claude-code"]
 agent-codex = ["dep:agent-codex"]
-bill-check = ["dep:bill-check"]
-cache-check = ["dep:cache-check"]
+bodies = ["dep:bodies"]
 codex-guard = ["dep:codex-guard"]
-ft-affinity = ["dep:ft-affinity"]
-ft-anchor = ["dep:ft-anchor"]
-ft-bodies = ["dep:ft-bodies"]
-ft-cost = ["dep:ft-cost"]
-ft-empty-guard = ["dep:ft-empty-guard"]
-ft-facts = ["dep:ft-facts"]
-ft-headers = ["dep:ft-headers"]
-ft-key-budget = ["dep:ft-key-budget"]
-ft-loss-report = ["dep:ft-loss-report"]
-ft-model-check = ["dep:ft-model-check"]
-ft-quota-window = ["dep:ft-quota-window"]
-ft-scene = ["dep:ft-scene"]
-ft-turnstate = ["dep:ft-turnstate"]
+cost = ["dep:cost"]
+model-check = ["dep:model-check"]
+model-fingerprint = ["dep:model-fingerprint"]
 notify = ["dep:notify"]
-quota-forecast = ["dep:quota-forecast"]
-replay = ["dep:replay"]
 sample = ["dep:sample"]
+scene = ["dep:scene"]
 translate = ["dep:translate"]
+turnstate = ["dep:turnstate"]
 
 [dependencies]
 agent-claude-code = { path = "plugins/agent-claude-code", optional = true }
 agent-codex = { path = "plugins/agent-codex", optional = true }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
-bill-check = { path = "plugins/bill-check", optional = true }
+bodies = { path = "plugins/bodies", optional = true }
 bytes = "1"
-cache-check = { path = "plugins/cache-check", optional = true }
 codex-guard = { path = "plugins/codex-guard", optional = true }
+cost = { path = "plugins/cost", optional = true }
 elaina-plugin = { path = "sdk", features = ["clock"] }
 flate2 = "1"
-ft-affinity = { path = "plugins/ft-affinity", optional = true }
-ft-anchor = { path = "plugins/ft-anchor", optional = true }
-ft-bodies = { path = "plugins/ft-bodies", optional = true }
-ft-cost = { path = "plugins/ft-cost", optional = true }
-ft-empty-guard = { path = "plugins/ft-empty-guard", optional = true }
-ft-facts = { path = "plugins/ft-facts", optional = true }
-ft-headers = { path = "plugins/ft-headers", optional = true }
-ft-key-budget = { path = "plugins/ft-key-budget", optional = true }
-ft-loss-report = { path = "plugins/ft-loss-report", optional = true }
-ft-model-check = { path = "plugins/ft-model-check", optional = true }
-ft-quota-window = { path = "plugins/ft-quota-window", optional = true }
-ft-scene = { path = "plugins/ft-scene", optional = true }
-ft-turnstate = { path = "plugins/ft-turnstate", optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
 log = { version = "0.4", features = ["std"] }
 memchr = "2"
+model-check = { path = "plugins/model-check", optional = true }
+model-fingerprint = { path = "plugins/model-fingerprint", optional = true }
 notify = { path = "plugins/notify", optional = true }
-nsh-base = { version = "0.11", default-features = false }
-# woff-gate：不链接网络字体的解码器和 brotli 字典。面板只用系统字体。
-nsh-core = { version = "0.11", features = ["woff-gate"] }
-nsh-platform-windows = { version = "0.11", default-features = false }
 percent-encoding = "2"
-quota-forecast = { path = "plugins/quota-forecast", optional = true }
 regex-lite = "0.1"
-replay = { path = "plugins/replay", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }
+scene = { path = "plugins/scene", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
-windows = { version = "0.62", features = [
+turnstate = { path = "plugins/turnstate", optional = true }
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinSock",
     "Win32_Security",
@@ -120,11 +93,11 @@ windows = { version = "0.62", features = [
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -139,21 +112,6 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
-
-# 只有托盘面板用的 crate 按体积编译。转发路径上的 crate 一个都不能写进来，它们仍是 3。
-[profile.release.package]
-crossbeam-channel = { opt-level = "z" }
-fdeflate = { opt-level = "z" }
-icu_normalizer = { opt-level = "z" }
-idna = { opt-level = "z" }
-image = { opt-level = "z" }
-miniz_oxide = { opt-level = "z" }
-nsh-base = { opt-level = "z" }
-nsh-core = { opt-level = "z" }
-nsh-engine = { opt-level = "z" }
-nsh-platform-windows = { opt-level = "z" }
-taffy = { opt-level = "z" }
-url = { opt-level = "z" }
 
 [profile.dev]
 debug = "line-tables-only"

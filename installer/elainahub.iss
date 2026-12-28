@@ -11,11 +11,10 @@ DefaultDirName={localappdata}\Programs\elainahub
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+SetupArchitecture=x64
 OutputDir=..\dist
 OutputBaseFilename=elainahub-setup-x64
-SetupIconFile=..\assets\icon.ico
+SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\elainahub.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -24,7 +23,7 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
@@ -41,8 +40,15 @@ Source: "..\dist\app\elainahub.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\app\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\app\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\app\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\app\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\app\tray\*"; DestDir: "{app}\tray"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 外部插件放进数据目录，装好后都没启用。文件换过之后，用过它的人要在插件页再确认一次。
 Source: "..\dist\app\data\plugins\*.dll"; DestDir: "{localappdata}\elainahub\plugins"; Flags: ignoreversion
+
+; 界面文件名带哈希，升级时先删旧的，不然越积越多。
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\ui"
+Type: filesandordirs; Name: "{app}\tray"
 
 ; 托盘菜单里打开过“开机启动”就有这一项。
 [Registry]

@@ -46,7 +46,7 @@ pub struct Account {               // Arc，按 id 存在 accounts::Pool
 密钥解不开（换了 Windows 账户）：状态「密钥不可用，请重填」，其他账号照常。渠道没有可用账号：返回最早恢复时间。重复添加同一密钥：提示已存在，不重复建。删除账号时在途请求跑完；粘性绑定下次命中时发现无效即失效。
 
 ## 文件
-`src/accounts.rs`、`src/config.rs`、`src/admin.rs`、`src/ui.html`。
+`src/accounts/mod.rs`、`src/config/mod.rs`、`src/admin/mod.rs`、`ui/src/`。
 
 ## 验收（mock）
 - 粘贴 20 行密钥（含空行、重复、`密钥,名称`）：得到正确条数和逐条原因。

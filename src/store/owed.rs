@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use super::writer::lost_record;
 use super::{HOUR_MS, Hour, HourKey};
-use crate::parse::{Parsed, ParsedTry};
 use crate::plugins::{PRICES, PluginError, Plugins};
-use crate::redact::HeaderList;
-use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{AttemptFacts, Origin, Usage, UsageState};
+use crate::said::Said;
+use crate::store::parse::{Parsed, ParsedTry};
+use crate::store::redact::HeaderList;
+use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
+use crate::types::{AttemptFacts, Origin, Protocol, Usage, UsageState};
 
 /// 一个事务补算这么多条。
 const CHUNK: usize = 256;
@@ -27,6 +28,7 @@ struct Owed {
     tier_reported: Option<String>,
     usage: Usage,
     state: UsageState,
+    context: u64,
 }
 
 /// 每次要计费的尝试一行；丢了明细的合成一行，`request_id` 是空的。O(尝试数)。
@@ -37,7 +39,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed) -> Result<(), DbError> {
     )?;
     let mut add = |(channel, account): (u32, u32), model: &str, owed: &Owed| {
         let lost = p.detail_lost > 0;
-        let detail = serde_json::to_string(owed).map_err(|e| DbError::new(1, format!("用量存不下来：{e}")))?;
+        let detail = serde_json::to_string(owed).map_err(|e| DbError::new(1, Said::new("error.db.usage_write").with("detail", e.to_string())))?;
         add.run(&[
             Value::Int(p.time_ms),
             if lost { Value::Null } else { Value::Int(p.id as i64) },
@@ -60,13 +62,14 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed) -> Result<(), DbError> {
             tier_reported: None,
             usage: p.usage,
             state: p.usage_state,
+            context: 0,
         };
         return add((p.channel_id, p.account_id), &p.model, &owed);
     }
     if !matches!(p.operation, operation::GENERATE | operation::COMPACT) {
         return Ok(());
     }
-    // 失败又没报用量的不计费，和 `ft-cost` 一样。
+    // 失败又没报用量的不计费，和 `cost` 一样。
     let billed = |t: &&ParsedTry| t.usage_state != UsageState::Missing || (200..300).contains(&t.status);
     p.tries.iter().filter(billed).try_for_each(|t| {
         let owed = Owed {
@@ -78,14 +81,15 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed) -> Result<(), DbError> {
             tier_reported: t.facts.tier_reported.clone(),
             usage: t.usage,
             state: t.usage_state,
+            context: t.context,
         };
         add((t.channel_id, t.account_id), t.official.as_deref().unwrap_or(&t.facts.model_sent), &owed)
     })
 }
 
 /// 还原成只有这一次尝试的记录。小时汇总只往上加，所以逐次补和当时一起算的结果相同。
-fn restore(row: &Stmt<'_>, plugins: &Arc<Plugins>) -> Result<Parsed, String> {
-    let owed: Owed = serde_json::from_str(&row.text(8)).map_err(|e| format!("存下的用量读不懂：{e}"))?;
+fn restore(row: &Stmt<'_>, plugins: &Arc<Plugins>) -> Result<Parsed, Said> {
+    let owed: Owed = serde_json::from_str(&row.text(8)).map_err(|e| Said::new("error.db.usage_read").with("detail", e.to_string()))?;
     let id = |at| u32::try_from(row.int(at)).unwrap_or_default();
     let time_ms = row.int(1);
     let key = HourKey {
@@ -95,6 +99,8 @@ fn restore(row: &Stmt<'_>, plugins: &Arc<Plugins>) -> Result<Parsed, String> {
         model: row.text(5),
         client: row.text(6).into(),
         origin: Origin::Client,
+        // 花费不看接口。
+        protocol: Protocol::Chat,
     };
     let hour = Hour { n: row.int(7).unsigned_abs(), usage: owed.usage, ..Hour::default() };
     let mut p = lost_record(&key, &hour, plugins);
@@ -124,6 +130,8 @@ fn restore(row: &Stmt<'_>, plugins: &Arc<Plugins>) -> Result<Parsed, String> {
         },
         usage: owed.usage,
         usage_state: owed.state,
+        compacted: None,
+        context: owed.context,
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
         stream_headers: HeaderList::new(),
@@ -159,17 +167,17 @@ pub(super) fn settle(db: &Db, plugins: &Arc<Plugins>) -> Result<Settled, DbError
                     let got = plugins.price(p, tx);
                     (got.unbilled, got.errors)
                 }
-                Err(why) => (true, vec![PluginError { plugin: PRICES.to_owned(), reason: why.clone() }]),
+                Err(why) => (true, vec![PluginError { plugin: PRICES.to_owned(), reason: serde_json::Value::from(why.clone()).to_string() }]),
             };
             if !tx.in_transaction() {
-                return Err(DbError::new(13, "磁盘满或读写出错，这一批已回滚"));
+                return Err(DbError::new(13, Said::new("error.db.rolled_back")));
             }
             if failed {
                 let last = "UPDATE unbilled SET id = (SELECT max(id) + 1 FROM unbilled) WHERE id = ?1";
                 tx.run(last, &[Value::Int(*id)])?;
                 let why = errors.iter_mut().find(|e| e.plugin == PRICES).map(|e| std::mem::take(&mut e.reason));
-                let why = why.unwrap_or_else(|| "插件没在运行".into());
-                let reason = format!("补算花费失败，下次清理再试：{why}");
+                let why = why.map_or_else(|| Said::new("error.db.no_plugin"), |why| crate::plugins::said(PRICES, &why));
+                let reason = serde_json::Value::from(Said::new("error.db.owed_retry").with("why", why)).to_string();
                 all.errors.push(PluginError { plugin: PRICES.to_owned(), reason });
                 return Ok(all);
             }

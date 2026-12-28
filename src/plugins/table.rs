@@ -5,9 +5,11 @@ use elaina_plugin::shell::raw;
 use elaina_plugin::{Out, Str, clock, op};
 use serde_json::{Value as Json, json};
 
+use super::coded;
 use super::manifest::{Table, View};
 use crate::now_ms;
-use crate::sqlite::{Db, DbError, Value};
+use crate::said::Said;
+use crate::store::sqlite::{Db, DbError, Value};
 
 /// 插件一次查询的上限。
 const QUERY_ROWS: usize = 10_000;
@@ -30,7 +32,7 @@ impl Cell {
             elaina_plugin::Value::Null => Cell::Null,
             elaina_plugin::Value::Int(v) => Cell::Int(*v),
             elaina_plugin::Value::Real(v) => Cell::Real(*v),
-            elaina_plugin::Value::Text(v) => Cell::Text(v.text().ok_or("文字不是 UTF-8")?.to_owned()),
+            elaina_plugin::Value::Text(v) => Cell::Text(v.text().ok_or_else(|| coded(Said::new("error.plugin.not_utf8")))?.to_owned()),
             elaina_plugin::Value::Blob(v) => Cell::Blob(v.bytes().unwrap_or_default().to_vec()),
         })
     }
@@ -62,7 +64,7 @@ impl Table {
 
     /// 建表，或给旧表补上新列。从不删列。
     pub fn migrate(&self, db: &Db) -> Result<(), String> {
-        let failed = |e: DbError| format!("建表 {} 失败：{e}", self.full);
+        let failed = |e: DbError| coded(Said::new("error.plugin.create_table").with("name", self.full.as_str()).with("detail", e.to_string()));
         let old = self.existing(db).map_err(failed)?;
         let is_key = |name: &str| self.key.iter().any(|k| k == name);
         if old.is_empty() {
@@ -77,7 +79,7 @@ impl Table {
             if old.iter().any(|(name, pk)| *pk != is_key(name))
                 || self.key.iter().any(|k| !old.iter().any(|o| o.0 == *k))
             {
-                return Err(format!("表 {} 的主键和旧数据不同，改不了。换一个表名", self.full));
+                return Err(coded(Said::new("error.plugin.key_changed").with("name", self.full.as_str())));
             }
             for (name, kind) in self.columns().filter(|(name, _)| !old.iter().any(|o| o.0 == *name)) {
                 db.exec(&format!("ALTER TABLE {} ADD COLUMN \"{name}\" {kind}", self.full)).map_err(failed)?;
@@ -107,12 +109,13 @@ impl Table {
 
     pub fn write(&self, db: &Db, row: &[Cell]) -> Result<(), String> {
         if row.len() != self.columns.len() {
-            return Err(format!("往 {} 写了 {} 个值，它有 {} 列", self.full, row.len(), self.columns.len()));
+            let width = Said::new("error.plugin.width").with("name", self.full.as_str()).with("n", row.len());
+            return Err(coded(width.with("columns", self.columns.len())));
         }
         let values: Vec<Value<'_>> = row.iter().map(Cell::sql).collect();
         db.cached(&self.insert)
             .and_then(|mut stmt| stmt.run(&values))
-            .map_err(|e| format!("写 {} 失败：{e}", self.full))
+            .map_err(|e| coded(Said::new("error.plugin.write_table").with("name", self.full.as_str()).with("detail", e.to_string())))
     }
 }
 
@@ -129,8 +132,8 @@ pub fn query(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) 
 fn walk(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) -> Result<(), String> {
     let started = Instant::now();
     let failed = |e: DbError| match started.elapsed() {
-        spent if spent >= QUERY_TIME => format!("查询超过 {} 秒", QUERY_TIME.as_secs()),
-        _ => format!("查询失败：{e}"),
+        spent if spent >= QUERY_TIME => coded(Said::new("error.plugin.query_slow").with("n", QUERY_TIME.as_secs())),
+        _ => coded(Said::new("error.plugin.query").with("detail", e.to_string())),
     };
     let mut stmt = db.cached(&select(sql, QUERY_ROWS)).map_err(failed)?;
     for (at, arg) in (1..).zip(args) {
@@ -141,7 +144,7 @@ fn walk(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) -> Re
             break;
         }
         if count == QUERY_ROWS {
-            return Err(format!("查询结果超过 {QUERY_ROWS} 行"));
+            return Err(coded(Said::new("error.plugin.query_rows").with("n", QUERY_ROWS)));
         }
         let row: Vec<elaina_plugin::Value<'_>> = (0..stmt.columns())
             .map(|at| match stmt.column(at) {
@@ -159,7 +162,7 @@ fn walk(db: &Db, sql: &str, args: &[elaina_plugin::Value<'_>], rows: &Out) -> Re
 
 /// 跑一个视图。`subject` 绑到 ?1，`since_ms` 绑到 ?2，本机时间比 UTC 早多少毫秒绑到 ?3。
 pub fn view(db: &Db, view: &View, subject: i64, since_ms: i64) -> Result<Json, String> {
-    let failed = |e: DbError| format!("视图查询失败：{e}");
+    let failed = |e: DbError| coded(Said::new("error.plugin.view").with("detail", e.to_string()));
     let mut stmt = db.prepare(&select(&view.sql, VIEW_ROWS)).map_err(failed)?;
     // 语句里最大的参数是几，SQLite 就允许绑到几。
     let used = (1..=3).rev().find(|n| view.sql.contains(&format!("?{n}"))).unwrap_or(0);
@@ -175,7 +178,7 @@ pub fn view(db: &Db, view: &View, subject: i64, since_ms: i64) -> Result<Json, S
                 Value::Int(v) => v.into(),
                 Value::Real(v) => v.into(),
                 Value::Text(v) => v.into(),
-                Value::Blob(v) => format!("[{} 字节]", v.len()).into(),
+                Value::Blob(v) => coded(Said::new("error.plugin.blob").with("n", v.len())).into(),
             })
             .collect();
         rows.push(row);

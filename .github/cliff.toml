@@ -1,0 +1,31 @@
+[changelog]
+body = """
+## 下载
+
+[![Setup x64](https://img.shields.io/badge/Setup-x64-0078D4?style=flat&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAgMGgxMS40djExLjRIMHpNMTIuNiAwSDI0djExLjRIMTIuNnpNMCAxMi42aDExLjRWMjRIMHpNMTIuNiAxMi42SDI0VjI0SDEyLjZ6Ii8%2BPC9zdmc%2B&logoColor=white)](https://github.com/silverwolf-x/elainahub/releases/download/{{ version }}/elainahub-setup-x64.exe) [![Portable x64](https://img.shields.io/badge/Portable-x64-4BA3D9?style=flat&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAgMGgxMS40djExLjRIMHpNMTIuNiAwSDI0djExLjRIMTIuNnpNMCAxMi42aDExLjRWMjRIMHpNMTIuNiAxMi42SDI0VjI0SDEyLjZ6Ii8%2BPC9zdmc%2B&logoColor=white)](https://github.com/silverwolf-x/elainahub/releases/download/{{ version }}/elainahub-portable-x64.zip)
+
+## 全部提交
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+
+{% for commit in commits -%}
+- {% if commit.scope %}**{{ commit.scope }}**：{% endif %}{{ commit.message | split(pat="\n") | first | trim }}
+{% endfor %}{% endfor %}
+**完整对比**：<REPO>/compare/{{ previous.version }}...{{ version }}
+"""
+trim = true
+postprocessors = [{ pattern = '<REPO>', replace = "https://github.com/silverwolf-x/elainahub" }]
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+sort_commits = "newest"
+commit_preprocessors = [{ pattern = '\(#([0-9]+)\)', replace = "([#${1}](<REPO>/pull/${1}))" }]
+commit_parsers = [
+  { message = "^release", skip = true },
+  { field = "breaking", pattern = "true", group = "<!-- 0 -->不兼容改动" },
+  { message = "^feat", group = "<!-- 1 -->新功能" },
+  { message = "^fix", group = "<!-- 2 -->修复" },
+  { message = "^perf", group = "<!-- 3 -->性能" },
+  { message = ".*", group = "<!-- 4 -->其他" },
+]

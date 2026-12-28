@@ -5,8 +5,10 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use super::{Account, AuthError, Core, HeaderSet, lock, read, write};
+use crate::accounts::oauth::{self, RefreshError};
 use crate::now_ms;
-use crate::oauth::{self, RefreshError};
+use crate::said::Said;
+use crate::secrets::raw;
 use crate::types::{AccountKind, Cause, OAuthTokens, Secret};
 
 /// 请求最多等这么久，等不到就换账号。刷新本身不会因此中断。
@@ -30,9 +32,9 @@ pub(super) struct Token {
     pub obtained_ms: i64,
     /// 连续失败几次。
     fails: u32,
-    error: String,
+    error: Option<Said>,
     /// 没能写盘的原因。
-    unsaved: Option<String>,
+    unsaved: Option<Said>,
     /// 有一次刷新发出去了却没收到回复，旧令牌可能已经作废。
     lost: bool,
     /// 换下来的刷新令牌的指纹。配置或备份里还留着它时，不能当成新凭据装回来。
@@ -40,16 +42,32 @@ pub(super) struct Token {
 }
 
 impl Token {
-    pub fn notice(&self, retry_ms: i64, now_ms: i64) -> String {
-        let mut notice = String::new();
+    pub fn notice(&self, retry_ms: i64, now_ms: i64) -> Vec<Said> {
+        let mut notice = Vec::new();
         if let Some(why) = &self.unsaved {
-            notice.push_str(&format!("令牌未能保存，退出会丢失登录：{why}。"));
+            notice.push(Said::new("login.token_unsaved").with("why", why.clone()));
         }
-        if !self.error.is_empty() {
+        if let Some(why) = &self.error {
             let wait = (retry_ms - now_ms).max(0) / 1000;
-            notice.push_str(&format!("刷新令牌失败，{wait} 秒后再试：{}。", self.error));
+            notice.push(Said::new("login.refresh_failed").with("seconds", wait).with("why", why.clone()));
         }
         notice
+    }
+}
+
+/// 界面上的“刷新中”。用 Drop 复位，刷新中途崩溃或任务被丢掉也不会卡住。
+struct Busy<'a>(&'a Account);
+
+impl<'a> Busy<'a> {
+    fn new(a: &'a Account) -> Busy<'a> {
+        a.state().token.busy = true;
+        Busy(a)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.state().token.busy = false;
     }
 }
 
@@ -79,7 +97,7 @@ impl Account {
         let (why, after_ms) = match error {
             RefreshError::Login(cause, why) => {
                 drop(state);
-                let why = if lost { format!("刷新结果丢失，需要重新登录（{why}）") } else { why };
+                let why = if lost { Said::new("login.refresh_lost").with("why", why) } else { why };
                 self.stop(AuthError::NeedsLogin(why.clone()), cause, now_ms());
                 return AuthError::NeedsLogin(why);
             }
@@ -96,7 +114,7 @@ impl Account {
         };
         let backoff = (FIRST_RETRY_MS << state.token.fails.min(8)).min(LAST_RETRY_MS);
         state.token.fails += 1;
-        state.token.error.clone_from(&why);
+        state.token.error = Some(why.clone());
         let wait = backoff.max(after_ms.unwrap_or(0).min(MAX_RETRY_MS));
         self.retry_ms.store(now_ms() + wait, Relaxed);
         AuthError::Failed(why)
@@ -130,8 +148,8 @@ impl Core {
         let task = tokio::spawn(async move { core.refresh(&account, seen, force).await });
         match tokio::time::timeout(WAIT, task).await {
             Ok(Ok(done)) => done,
-            Ok(Err(e)) => Err(AuthError::Failed(format!("刷新任务异常退出：{e}"))),
-            Err(_) => Err(AuthError::Failed(format!("刷新令牌超过 {} 秒", WAIT.as_secs()))),
+            Ok(Err(e)) => Err(AuthError::Failed(Said::new("login.refresh_crashed").with("detail", e.to_string()))),
+            Err(_) => Err(AuthError::Failed(Said::new("login.refresh_slow").with("seconds", WAIT.as_secs()))),
         }
     }
 
@@ -150,12 +168,13 @@ impl Core {
                 return Err(why);
             }
             if a.retry_ms.load(Relaxed) > now_ms() {
-                return Err(AuthError::Failed(a.state().token.error.clone()));
+                let why = a.state().token.error.clone();
+                return Err(AuthError::Failed(why.unwrap_or_else(|| Said::new("reason.refresh_failed"))));
             }
         }
-        a.state().token.busy = true;
+        let _busy = Busy::new(a);
         let result = self.exchange(a, &old).await;
-        let result = match result {
+        match result {
             Err(error) => {
                 let why = a.refresh_failed(error);
                 self.save_stopped(a);
@@ -166,18 +185,16 @@ impl Core {
                 let install = move || core.install(&account, &old, new);
                 tokio::task::spawn_blocking(install).await.unwrap_or_else(|e| {
                     a.state().token.lost = true;
-                    Err(AuthError::Failed(format!("保存令牌时异常退出：{e}")))
+                    Err(AuthError::Failed(Said::new("login.save_crashed").with("detail", e.to_string())))
                 })
             }
-        };
-        a.state().token.busy = false;
-        result
+        }
     }
 
     async fn exchange(&self, a: &Account, old: &OAuthTokens) -> Result<OAuthTokens, RefreshError> {
         let channel = read(&self.channels).get(&a.channel).cloned();
-        let channel = channel.ok_or_else(|| RefreshError::Later("渠道已经删除".into(), None))?;
-        let client = self.upstreams.for_account(&channel, a).map_err(|why| RefreshError::Later(why, None))?;
+        let channel = channel.ok_or_else(|| RefreshError::Later(Said::new("error.channel_missing"), None))?;
+        let client = self.upstreams.for_account(&channel, a, &read(&self.proxy)).map_err(|why| RefreshError::Later(why, None))?;
         oauth::refresh(&client, a.kind, old).await
     }
 
@@ -188,7 +205,7 @@ impl Core {
         let secret = Secret::OAuth(new);
         self.secrets.remember(&secret);
         if !self.current(a) {
-            return Err(AuthError::Failed("刷新期间账号被删除或换了凭据".into()));
+            return Err(AuthError::Failed(Said::new("login.changed_meanwhile")));
         }
         let unsaved = self.save(a, &secret).err();
         let retry = unsaved.is_some();
@@ -209,10 +226,9 @@ impl Core {
             }
             token.spent.push(self.secrets.fingerprint(old.refresh.as_bytes()));
             (token.obtained_ms, token.fails, token.lost, token.unsaved) = (now_ms(), 0, false, unsaved);
-            token.error.clear();
+            token.error = None;
         }
-        a.revive();
-        self.save_stopped(a);
+        self.revive(a);
         if retry {
             // 叫醒后台，由它每 30 秒重试。不叫的话，它要睡完这一觉才知道。要等上面记好了再叫，早了它看不到。
             self.wake.notify_one();
@@ -220,10 +236,10 @@ impl Core {
         Ok(())
     }
 
-    fn save(&self, a: &Account, secret: &Secret) -> Result<(), String> {
+    fn save(&self, a: &Account, secret: &Secret) -> Result<(), Said> {
         let config = a.config();
-        let name = config.secret.strip_prefix("secret:").ok_or("配置里没有写保存在哪")?;
-        self.secrets.put(name, secret.clone()).map_err(|e| e.to_string())
+        let name = config.secret.strip_prefix("secret:").ok_or_else(|| Said::new("login.no_place"))?;
+        self.secrets.put(name, secret.clone())
     }
 
     /// 上次没写进去的再写一次。
@@ -244,7 +260,7 @@ impl Core {
             if a.state().token.unsaved.is_some() {
                 let (core, account) = (self.clone(), a.clone());
                 if let Err(e) = tokio::task::spawn_blocking(move || core.save_again(&account)).await {
-                    a.state().token.unsaved = Some(format!("写盘时异常退出：{e}"));
+                    a.state().token.unsaved = Some(raw(e));
                 }
                 if a.state().token.unsaved.is_some() {
                     next = next.min(now_ms() + SAVE_RETRY_MS);

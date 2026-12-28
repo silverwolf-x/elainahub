@@ -57,7 +57,7 @@
 代理拒绝、认证失败、超时：都按 R10，错误写明是代理的问题。域名解析到被拒 IP：写出 IP 和怎么放行。证书错误：按 R10 并显示原因，不提供「忽略证书」。
 
 ## 文件
-`src/upstream.rs`、`channels/`、`src/discover.rs`、`build.rs`。
+`src/forward/upstream.rs`、`channels/`、`src/channels/discover.rs`、`build.rs`。
 
 ## 验收（mock）
 mock 代理断开时直连 mock 收到 0 个连接；三种代理各通一次；元数据地址被拒；内网开关有效；重定向到别的主机时密钥没跟过去；新增一个 TOML 文件就多一个预设。

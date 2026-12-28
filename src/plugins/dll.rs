@@ -3,24 +3,26 @@
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::mem::{MaybeUninit, offset_of};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use aws_lc_rs::digest;
 use elaina_plugin::{ABI, ENTRY, EntryFn, MANIFEST_MAGIC, VTable};
-use windows::Win32::System::Diagnostics::Debug::{
-    SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode, THREAD_ERROR_MODE,
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
 };
-use windows::Win32::System::LibraryLoader::{
+use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::core::{HSTRING, PCSTR};
 
+use super::coded;
 use super::manifest::Manifest;
+use crate::said::Said;
 use crate::secrets::hex;
+use crate::wide;
 
 /// 比它大的不看，免得把别的大文件整个读进内存。
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -44,8 +46,8 @@ fn sha256(data: &[u8]) -> String {
 }
 
 fn wrong_abi(theirs: u32) -> String {
-    let advice = if theirs > ABI { "请更新主程序" } else { "请更新插件" };
-    format!("插件需要接口 {theirs}，本程序是 {ABI}，{advice}")
+    let key = if theirs > ABI { "error.plugin.host_old" } else { "error.plugin.abi_old" };
+    coded(Said::new(key).with("theirs", theirs).with("ours", ABI))
 }
 
 /// 标记后面是 4 字节小端长度和清单原文。标记末尾的数字是接口版本。O(文件长度)。
@@ -72,12 +74,14 @@ fn embedded(data: &[u8]) -> Result<&str, String> {
             return Ok(text);
         }
     }
-    Err(other.map_or_else(|| "不是 elainahub 插件：文件里没有清单".into(), wrong_abi))
+    Err(other.map_or_else(|| coded(Said::new("error.plugin.not_plugin")), wrong_abi))
 }
 
 /// 列出目录里的 DLL。没变过的沿用 `known` 里的结果，所以常见情况只有一次列目录。
 pub fn scan(dir: &Path, known: &[Arc<File>]) -> Result<Vec<Arc<File>>, String> {
-    let failed = |e: std::io::Error| format!("读插件目录 {} 失败：{e}", dir.display());
+    let failed = |e: std::io::Error| {
+        coded(Said::new("error.plugin.read_dir").with("path", dir.display().to_string()).with("detail", e.to_string()))
+    };
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -99,8 +103,8 @@ pub fn scan(dir: &Path, known: &[Arc<File>]) -> Result<Vec<Arc<File>>, String> {
             continue;
         }
         let read = match &meta {
-            Ok(_) if len > MAX_FILE => Err(format!("文件超过 {} MiB", MAX_FILE >> 20)),
-            _ => fs::read(&path).map_err(|e| format!("读不了：{e}")),
+            Ok(_) if len > MAX_FILE => Err(coded(Said::new("error.plugin.too_big").with("mib", MAX_FILE >> 20))),
+            _ => fs::read(&path).map_err(|e| coded(Said::new("error.plugin.read").with("detail", e.to_string()))),
         };
         let (sha256, manifest) = match read {
             Err(why) => (String::new(), Err(why)),
@@ -112,17 +116,23 @@ pub fn scan(dir: &Path, known: &[Arc<File>]) -> Result<Vec<Arc<File>>, String> {
     Ok(files)
 }
 
+fn stuck(e: std::io::Error) -> String {
+    coded(Said::new("error.plugin.clean").with("detail", e.to_string()))
+}
+
 /// 删掉不再对应任何文件的旧副本。只在启动时调用，那时还没有加载任何东西。
 pub fn clean(dir: &Path, files: &[Arc<File>]) -> Result<(), String> {
     let entries = match fs::read_dir(dir.join(LOADED)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("清理旧插件副本失败：{e}")),
+        Err(e) => return Err(stuck(e)),
     };
     for entry in entries {
-        let path = entry.map_err(|e| format!("清理旧插件副本失败：{e}"))?.path();
+        let path = entry.map_err(stuck)?.path();
         if !files.iter().any(|f| path.file_stem().is_some_and(|stem| stem == f.sha256.as_str())) {
-            fs::remove_file(&path).map_err(|e| format!("删除 {} 失败：{e}", path.display()))?;
+            fs::remove_file(&path).map_err(|e| {
+                coded(Said::new("error.plugin.delete").with("path", path.display().to_string()).with("detail", e.to_string()))
+            })?;
         }
     }
     Ok(())
@@ -132,7 +142,9 @@ pub fn clean(dir: &Path, files: &[Arc<File>]) -> Result<(), String> {
 pub fn load(dir: &Path, file: &File) -> Result<VTable, String> {
     let folder = dir.join(LOADED);
     let copy = folder.join(format!("{}.dll", file.sha256));
-    let failed = |e: std::io::Error| format!("准备插件副本 {} 失败：{e}", copy.display());
+    let failed = |e: std::io::Error| {
+        coded(Said::new("error.plugin.copy").with("path", copy.display().to_string()).with("detail", e.to_string()))
+    };
     let open = || -> std::io::Result<(fs::File, bool)> {
         let mut held = OpenOptions::new().read(true).share_mode(SHARE_READ).open(&copy)?;
         let mut data = Vec::new();
@@ -147,60 +159,54 @@ pub fn load(dir: &Path, file: &File) -> Result<VTable, String> {
         held = Some(open().map_err(failed)?).filter(|(_, good)| *good);
     }
     // 握着文件直到加载完。
-    let Some(_held) = held else { return Err("文件刚刚又变了，请刷新后重新确认".into()) };
+    let Some(_held) = held else { return Err(coded(Said::new("error.plugin.stale"))) };
     map(&copy)
 }
 
 fn map(path: &Path) -> Result<VTable, String> {
     // 相对路径会让系统去别的目录找，这里必须是完整路径。
-    let path = std::path::absolute(path).map_err(|e| format!("插件路径无效：{e}"))?;
+    let path = std::path::absolute(path).map_err(|e| coded(Said::new("error.plugin.path").with("detail", e.to_string())))?;
     let entry = CString::new(ENTRY).map_err(|e| e.to_string())?;
     // SAFETY: 用户确认过这个文件。句柄从不释放，所以取到的函数指针一直有效。
     unsafe {
-        let mut old = THREAD_ERROR_MODE::default();
+        let mut old = 0;
         // 坏文件会让系统弹窗并卡住这个线程。设不上时最多是弹窗，照常加载。
-        let quiet = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, Some(&mut old)).is_ok();
+        let quiet = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &mut old) != 0;
         let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-        let module = LoadLibraryExW(&HSTRING::from(path.as_path()), None, flags);
+        let module = LoadLibraryExW(wide(&path).as_ptr(), null_mut(), flags);
+        let why = std::io::Error::last_os_error();
         if quiet {
             // 恢复的是刚读出来的值，不会失败。
-            let _ = SetThreadErrorMode(old, None);
+            SetThreadErrorMode(old, null_mut());
         }
-        // 系统的文字里 %1 代表文件名。
-        let module = module.map_err(|e| format!("加载失败：{}", e.to_string().replace("%1", "文件")))?;
-        let found = GetProcAddress(module, PCSTR(entry.as_ptr().cast()));
-        let found = found.ok_or_else(|| format!("加载失败：文件没有导出 {ENTRY}"))?;
+        if module.is_null() {
+            // 系统的文字里 %1 代表文件名。
+            // 系统的文字里 %1 代表文件名。
+            return Err(coded(Said::new("error.plugin.load").with("detail", why.to_string().replace("%1", "DLL"))));
+        }
+        let found = GetProcAddress(module, entry.as_ptr().cast());
+        let found = found.ok_or_else(|| coded(Said::new("error.plugin.no_export").with("name", ENTRY)))?;
         let table = std::mem::transmute::<unsafe extern "system" fn() -> isize, EntryFn>(found)();
         read_table(table)
     }
 }
 
-/// 旧插件的表比较短，缺的钩子当作没有。
+/// 版本和表大小都要和本程序一致。
 ///
 /// # Safety
 /// `table` 是插件入口返回的指针，至少前 8 字节可读，`size` 如实填写。
 unsafe fn read_table(table: *const VTable) -> Result<VTable, String> {
     if table.is_null() {
-        return Err("插件没有给出函数表".into());
+        return Err(coded(Said::new("error.plugin.no_vtable")));
     }
     // SAFETY: 由调用方保证。
     let (abi, size) = unsafe { ((*table).abi, (*table).size as usize) };
     if abi != ABI {
         return Err(wrong_abi(abi));
     }
-    let required = offset_of!(VTable, request);
-    if size < required {
-        return Err("插件的函数表不完整".into());
+    if size != size_of::<VTable>() {
+        return Err(coded(Said::new("error.plugin.vtable")));
     }
-    let mut own = MaybeUninit::<VTable>::zeroed();
-    // SAFETY: 两边都至少有这么长。没有复制到的部分是零，也就是 `None`。
-    unsafe {
-        std::ptr::copy_nonoverlapping(table.cast::<u8>(), own.as_mut_ptr().cast::<u8>(), size.min(size_of::<VTable>()));
-        let start = own.as_ptr().cast::<usize>();
-        let must = [offset_of!(VTable, create), offset_of!(VTable, configure), offset_of!(VTable, destroy)];
-        if must.into_iter().any(|at| *start.byte_add(at) == 0) {
-            return Err("插件的函数表不完整".into());
-        }
-        Ok(own.assume_init())
-    }
+    // SAFETY: 大小一致，整张表可读。
+    Ok(unsafe { *table })
 }

@@ -1,15 +1,14 @@
 //! 过期清理和磁盘预算。写线程空闲时一次做一小步，有新记录就先写记录。从不执行 VACUUM。
 use std::collections::HashSet;
-use std::fs;
-use std::io::ErrorKind;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::query::each_pair;
 use super::writer::{Writer, header_key, id_at};
 use super::{DAY_MS, lock, owed};
 use crate::now_ms;
-use crate::sqlite::{Db, DbError, Value};
+use crate::said::Said;
+use crate::store::sqlite::{Db, DbError, Value};
 
 /// `meta` 表里的键，累计删掉的正文、头、明细行数。
 pub(super) const TRIMMED: [&str; 3] = ["trimmed_bodies", "trimmed_headers", "trimmed_details"];
@@ -25,8 +24,6 @@ const SPARE_PAGES: i64 = 1024;
 const VACUUM_PAGES: i64 = 256;
 /// 时间往前跳超过它就先停下，过一天仍是这个时间才信。
 const JUMP_MS: i64 = 7 * DAY_MS;
-/// v0.1 的 `.elog` 日志留这么久。
-const OLD_LOG_DAYS: u64 = 30;
 /// 头字典不超过它就不值得回收。
 const MIN_PAIRS: i64 = 1024;
 /// 正文插件的表。它的行最先删。
@@ -42,6 +39,8 @@ enum Step {
     Trim,
     Unbilled,
     Pairs,
+    /// 扫到了这个键，一次读一块头。
+    Sweep(i64),
     Vacuum,
     Finish,
 }
@@ -107,7 +106,7 @@ fn set_meta(db: &Db, key: &str, value: Option<i64>) -> Result<(), DbError> {
 }
 
 /// 时间可信时返回 `None`，否则返回暂停清理的原因。
-fn check_clock(db: &Db, now: i64, forced: bool) -> Result<Option<String>, DbError> {
+fn check_clock(db: &Db, now: i64, forced: bool) -> Result<Option<Said>, DbError> {
     let last = meta(db, "last_seen_ms")?.unwrap_or(now);
     let jump = meta(db, "jump_ms")?.filter(|at| *at <= now);
     if forced || now - last <= JUMP_MS || jump.is_some_and(|at| now - at >= DAY_MS) {
@@ -119,7 +118,7 @@ fn check_clock(db: &Db, now: i64, forced: bool) -> Result<Option<String>, DbErro
         set_meta(db, "jump_ms", Some(now))?;
     }
     let days = (now - last) / DAY_MS;
-    Ok(Some(format!("系统时间比上次记录往前跳了 {days} 天，自动清理先暂停一天。时间没错的话可以点「立即清理」")))
+    Ok(Some(Said::new("attempt.clock_jump").with("days", days)))
 }
 
 /// 插件表里带 `time_ms` 列的那些，名字已加引号。
@@ -154,12 +153,15 @@ fn delete_details(db: &Db, before: i64) -> Result<Option<(i64, i64)>, DbError> {
     })
 }
 
-/// 删掉不再有行引用的字典项。O(头的总字节 + 字典项数)。
-fn drop_unused_pairs(db: &Db) -> Result<(), DbError> {
-    let mut used = HashSet::new();
-    let mut rows = db.prepare("SELECT req, res, stream FROM headers")?;
+/// 记下键大于 `after` 的一块头用到的字典项。返回这块最后的键，扫完了是 `None`。O(这块头的字节)。
+fn mark_pairs(db: &Db, after: i64, used: &mut HashSet<i64>) -> Result<Option<i64>, DbError> {
+    let mut rows = db.prepare("SELECT key, req, res, stream FROM headers WHERE key > ?1 ORDER BY key LIMIT ?2")?;
+    rows.bind_all(&[Value::Int(after), Value::Int(CHUNK)])?;
+    let (mut last, mut seen) = (after, 0);
     while rows.step()? {
-        for at in 0..3 {
+        last = rows.int(0);
+        seen += 1;
+        for at in 1..4 {
             if let Value::Blob(blob) = rows.column(at) {
                 each_pair(blob, |id, _, _| {
                     used.insert(id);
@@ -167,7 +169,11 @@ fn drop_unused_pairs(db: &Db) -> Result<(), DbError> {
             }
         }
     }
-    drop(rows);
+    Ok((seen == CHUNK).then_some(last))
+}
+
+/// 删掉没用到的字典项。O(字典项数)。
+fn delete_pairs(db: &Db, used: &HashSet<i64>) -> Result<(), DbError> {
     let all = db.rows("SELECT id FROM header_pair", &[], |r| r.int(0))?;
     db.transaction(|tx| {
         let mut delete = tx.prepare("DELETE FROM header_pair WHERE id = ?1")?;
@@ -196,8 +202,7 @@ impl Writer {
             Step::Start => {
                 let paused = check_clock(db, now, self.cleaner.forced)?;
                 let go = paused.is_none();
-                lock(&self.shared.status).clean_paused = paused.unwrap_or_default();
-                self.old_logs(go);
+                lock(&self.shared.status).clean_paused = paused;
                 if go {
                     // 过期的冷却只在同一个账号再出事时才会被盖掉，删掉的账号就永远留着。
                     db.run("DELETE FROM health_state WHERE disabled = 0 AND until_ms <= ?1", &[Value::Int(now)])?;
@@ -226,7 +231,7 @@ impl Writer {
                 Ok(_) => Step::Plugins,
                 Err(e) => {
                     self.shared.plugin_errors.fetch_add(1, Relaxed);
-                    self.shared.note(format!("插件表清理失败：{e}"));
+                    self.shared.note(Said::new("error.db.plugin_clean").with("detail", e.to_string()));
                     Step::Trim
                 }
             },
@@ -253,20 +258,30 @@ impl Writer {
                 }
                 Some(Err(e)) => {
                     self.shared.write_errors.fetch_add(1, Relaxed);
-                    self.shared.note(format!("补算花费失败：{e}"));
+                    self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
                     Step::Pairs
                 }
             },
             Step::Pairs => {
                 let last = meta(db, "pairs_ms")?.unwrap_or(0);
                 let many = db.int("SELECT count(*) FROM header_pair", &[])? > MIN_PAIRS;
-                if self.cleaner.forced || (many && (now - last).abs() >= DAY_MS) {
-                    self.forget_cache();
-                    drop_unused_pairs(db)?;
-                    set_meta(db, "pairs_ms", Some(now))?;
-                }
-                Step::Vacuum
+                let due = self.cleaner.forced || (many && (now - last).abs() >= DAY_MS);
+                if due { Step::Sweep(i64::MIN) } else { Step::Vacuum }
             }
+            // 块之间照常写记录，写线程把新行用到的项记进同一个集合，删的时候不会误删。
+            Step::Sweep(after) => match self.used_pairs(db, after == i64::MIN)? {
+                // 中途缓存丢过，记下的不全，从头扫。
+                None => Step::Sweep(i64::MIN),
+                Some(used) => match mark_pairs(db, after, used)? {
+                    Some(last) => Step::Sweep(last),
+                    None => {
+                        delete_pairs(db, used)?;
+                        self.forget_cache();
+                        set_meta(db, "pairs_ms", Some(now))?;
+                        Step::Vacuum
+                    }
+                },
+            },
             Step::Vacuum => {
                 let spare = if self.cleaner.forced || self.cleaner.trimmed { 0 } else { SPARE_PAGES };
                 let free = db.int("PRAGMA freelist_count", &[])?;
@@ -319,40 +334,5 @@ impl Writer {
         }
         lock(&self.shared.status).trimmed = total;
         Ok(gone != [0; 3])
-    }
-
-    /// v0.1 的日志不迁移。量一下大小，过期的删掉，删空了连目录一起删。
-    pub(super) fn old_logs(&self, delete: bool) {
-        let dir = self.shared.dir.join("log");
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == ErrorKind::NotFound => return,
-            Err(e) => return self.shared.note(format!("读不了旧日志目录 {}：{e}", dir.display())),
-        };
-        let (mut files, mut bytes) = (0, 0);
-        for entry in entries {
-            let looked = entry.and_then(|entry| {
-                let meta = entry.metadata()?;
-                let age = SystemTime::now().duration_since(meta.modified()?).unwrap_or_default();
-                let ours = entry.path().extension().is_some_and(|x| x == "elog" || x == "bad");
-                if delete && ours && age > Duration::from_secs(OLD_LOG_DAYS * 86_400) {
-                    return fs::remove_file(entry.path());
-                }
-                files += 1;
-                bytes += meta.len();
-                Ok(())
-            });
-            if let Err(e) = looked {
-                self.shared.write_errors.fetch_add(1, Relaxed);
-                self.shared.note(format!("清理旧日志失败：{e}"));
-            }
-        }
-        self.shared.legacy_bytes.store(bytes, Relaxed);
-        if delete
-            && files == 0
-            && let Err(e) = fs::remove_dir(&dir)
-        {
-            self.shared.note(format!("删不掉空目录 {}：{e}", dir.display()));
-        }
     }
 }

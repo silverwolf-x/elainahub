@@ -92,29 +92,14 @@ impl Out {
         self.text(op::MODEL, 0, name);
     }
 
-    /// request：会话原文。主程序只留 HMAC。
-    pub fn session(&self, raw: &str) {
-        self.text(op::SESSION, 0, raw);
-    }
-
-    /// request：编号见 [`crate::agent`] 和 [`crate::class`]。
-    pub fn identity(&self, agent: u8, class: u8) {
-        self.put(op::IDENTITY, u64::from(agent) | u64::from(class) << 8, Str::NONE, Str::NONE);
+    /// request：编号见 [`crate::agent`]。请求类别由主程序认。
+    pub fn identity(&self, agent: u8) {
+        self.put(op::IDENTITY, u64::from(agent), Str::NONE, Str::NONE);
     }
 
     /// request：不转发，直接回复。
     pub fn respond(&self, status: u16, content_type: &str, body: &[u8]) {
         self.put(op::RESPOND, u64::from(status), content_type.into(), Str::new(body));
-    }
-
-    /// request：和 [`Out::respond`] 一起用，让客户端过这么多秒再来。
-    pub fn retry_after(&self, seconds: u32) {
-        self.put(op::RETRY_AFTER, u64::from(seconds), Str::NONE, Str::NONE);
-    }
-
-    /// pick：首选这个账号。
-    pub fn prefer(&self, account: u32) {
-        self.put(op::PREFER, u64::from(account), Str::NONE, Str::NONE);
     }
 
     /// pick：回避这个账号。`why` 会出现在请求详情里。
@@ -162,8 +147,7 @@ impl Out {
     /// `request` 是 JSON：`{channel, account, model, path, body, headers}`。`account` 是 0 时用渠道的第一个可用账号。
     /// `path` 是 `/v1` 之后的部分，例如 `/responses`；不是推理路径时拼在渠道地址后面。`body` 是 null 时发 GET，
     /// 是字符串时原样发送它的字节，别的会重新排版，也会补上 `model`。`headers` 是对象，可省略；
-    /// 里面有凭据、代理或连接层的头时整个请求被拒绝。推理请求会记进请求日志，写明是哪个插件发的；
-    /// 重放别的请求时用 `replay_of` 写上它的编号，可省略。
+    /// 里面有凭据、代理或连接层的头时整个请求被拒绝。推理请求会记进请求日志，写明是哪个插件发的。
     pub fn send(&self, tag: &str, request: &str) {
         self.put(op::SEND, 0, tag.into(), request.into());
     }
@@ -207,7 +191,7 @@ impl Host {
                 op::ERROR => caught.error = Some(a.text().unwrap_or("查询失败").to_owned()),
                 op::QUERY_ROW => match values(b, n) {
                     Some(row) => caught.run(|call| call(row)),
-                    None => caught.error = Some("主程序送回的行读不懂".into()),
+                    None => caught.error = Some("无法解析主程序返回的数据行".into()),
                 },
                 _ => {}
             }
@@ -235,16 +219,15 @@ impl Host {
         extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, _b: Str<'_>) {
             // SAFETY: `ctx` 是下面传出去的 `told`，主程序只在这次调用期间回调。
             let told = unsafe { &mut *ctx.cast::<Result<String, String>>() };
-            let text = a.text().unwrap_or("主程序送回的不是文字").to_owned();
+            let text = a.text().unwrap_or("主程序返回的内容不是字符串").to_owned();
             match op {
                 op::RESULT => *told = Ok(text),
                 op::ERROR => *told = Err(text),
                 _ => {}
             }
         }
-        let ask = self.channels.ok_or("主程序太旧，不能告诉插件有哪些渠道，请更新主程序")?;
-        let mut told = Err("主程序没有给出渠道列表".to_owned());
-        ask(self.ctx, Out { ctx: (&raw mut told).cast(), put });
+        let mut told = Err("主程序未返回渠道列表".to_owned());
+        (self.channels)(self.ctx, Out { ctx: (&raw mut told).cast(), put });
         told
     }
 }
@@ -253,15 +236,6 @@ impl<'a> Value<'a> {
     pub fn int(&self) -> Option<i64> {
         match self {
             Value::Int(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// 整数也算。
-    pub fn real(&self) -> Option<f64> {
-        match self {
-            Value::Real(v) => Some(*v),
-            Value::Int(v) => Some(*v as f64),
             _ => None,
         }
     }

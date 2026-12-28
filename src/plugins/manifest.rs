@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use super::{coded, said};
+use crate::said::Said;
 use crate::types::Protocol;
 
 /// `[feature.<id>]` 里主程序自己用的键，插件的设置不能叫这些名字。
@@ -92,16 +94,7 @@ pub struct View {
     pub sql: String,
     pub columns: Vec<Value>,
     #[serde(default)]
-    pub needs: Vec<String>,
-    #[serde(default)]
     pub label: Value,
-}
-
-/// 按钮按下后要用户先选什么。
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Ask {
-    Channel,
 }
 
 #[derive(Deserialize)]
@@ -111,9 +104,6 @@ pub struct Action {
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     slot: Option<Slot>,
-    #[serde(default)]
-    #[expect(dead_code, reason = "同上")]
-    ask: Vec<Ask>,
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     label: Value,
@@ -158,6 +148,21 @@ pub struct Manifest {
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     about: Value,
+    /// 关掉会怎样。
+    #[serde(default)]
+    #[expect(dead_code, reason = "同上")]
+    off: Value,
+    /// 运行时说的话，键对应 `{ zh, en }`。页面从清单 JSON 里读，弹通知时网关在这里查。
+    #[serde(default)]
+    pub text: Value,
+    /// 会改请求。
+    #[serde(default)]
+    #[expect(dead_code, reason = "同上")]
+    edits: bool,
+    /// 会多花钱。
+    #[serde(default)]
+    #[expect(dead_code, reason = "同上")]
+    spends: bool,
     #[serde(default)]
     pub default: bool,
     #[serde(default)]
@@ -169,9 +174,6 @@ pub struct Manifest {
     /// `record` 也看插件和网关自己发的请求。
     #[serde(default)]
     pub plugin_requests: bool,
-    /// 花费补算成功后再叫一次 `record`。
-    #[serde(default)]
-    pub late_costs: bool,
     #[serde(default)]
     converts: Vec<String>,
     #[serde(default)]
@@ -218,7 +220,7 @@ fn once<'a>(what: &str, names: impl Iterator<Item = &'a str>) -> Result<(), Stri
     let mut seen = BTreeSet::new();
     for name in names {
         if !seen.insert(name) {
-            return Err(format!("{what} {name} 写了两次"));
+            return Err(coded(Said::new("error.plugin.twice").with("name", format!("{what} {name}"))));
         }
     }
     Ok(())
@@ -227,45 +229,47 @@ fn once<'a>(what: &str, names: impl Iterator<Item = &'a str>) -> Result<(), Stri
 impl Setting {
     fn check(&self) -> Result<(), String> {
         if !is_name(&self.key) || RESERVED.contains(&self.key.as_str()) {
-            return Err(format!("设置的键 {} 不能用", self.key));
+            return Err(coded(Said::new("error.plugin.setting_key").with("name", self.key.as_str())));
         }
         if (self.kind == Kind::Choice) == self.choices.is_empty() {
-            return Err(format!("设置 {}：choice 要写 choices，别的类型不能写", self.key));
+            return Err(coded(Said::new("error.plugin.choices").with("name", self.key.as_str())));
         }
-        self.accept(&self.default).map_err(|why| format!("设置 {} 的默认值不对：{why}", self.key))
+        self.accept(&self.default).map_err(|why| {
+            coded(Said::new("error.plugin.setting_default").with("name", self.key.as_str()).with("why", said("", &why)))
+        })
     }
 
     fn accept(&self, value: &Value) -> Result<(), String> {
         let scalar = |v: &Value| !v.is_object() && !v.is_array() && !v.is_null();
         let number = |v: f64| {
             if self.min.is_some_and(|min| v < min) || self.max.is_some_and(|max| v > max) {
-                let side = |v: Option<f64>| v.map_or("不限".to_owned(), |v| v.to_string());
-                return Err(format!("要在 {} 到 {} 之间", side(self.min), side(self.max)));
+                let side = |v: Option<f64>| v.map_or("∞".to_owned(), |v| v.to_string());
+                return Err(coded(Said::new("error.plugin.range").with("min", side(self.min)).with("max", side(self.max))));
             }
             Ok(())
         };
         match self.kind {
             Kind::Bool if value.is_boolean() => Ok(()),
-            Kind::Bool => Err("要是 true 或 false".into()),
-            Kind::Int => number(value.as_i64().ok_or("要是整数")? as f64),
-            Kind::Num => number(value.as_f64().ok_or("要是数字")?),
+            Kind::Bool => Err(coded(Said::new("error.plugin.want_bool"))),
+            Kind::Int => number(value.as_i64().ok_or_else(|| coded(Said::new("error.plugin.want_int")))? as f64),
+            Kind::Num => number(value.as_f64().ok_or_else(|| coded(Said::new("error.plugin.want_num")))?),
             Kind::Text if value.is_string() => Ok(()),
-            Kind::Text => Err("要是文字".into()),
+            Kind::Text => Err(coded(Said::new("error.plugin.want_text"))),
             Kind::Choice => {
                 let known = value.as_str().is_some_and(|v| self.choices.iter().any(|c| c == v));
-                known.then_some(()).ok_or_else(|| format!("只能是 {}", self.choices.join("、")))
+                known.then_some(()).ok_or_else(|| coded(Said::new("error.plugin.one_of").with("options", self.choices.clone())))
             }
             Kind::Map if value.as_object().is_some_and(|all| all.values().all(scalar)) => Ok(()),
-            Kind::Map => Err("要是一张表，值是文字、数字或开关".into()),
+            Kind::Map => Err(coded(Said::new("error.plugin.want_map"))),
             Kind::List if value.as_array().is_some_and(|all| all.iter().all(scalar)) => Ok(()),
-            Kind::List => Err("要是一个列表，每项是文字、数字或开关".into()),
+            Kind::List => Err(coded(Said::new("error.plugin.want_list"))),
         }
     }
 }
 
 impl Manifest {
     pub fn parse(text: &str) -> Result<Manifest, String> {
-        let bad = |e: &dyn std::fmt::Display| format!("清单读不懂：{e}");
+        let bad = |e: &dyn std::fmt::Display| coded(Said::new("error.plugin.manifest").with("why", said("", &e.to_string())));
         let mut manifest: Manifest = toml_edit::de::from_str(text).map_err(|e| bad(&e))?;
         manifest.json = toml_edit::de::from_str(text).map_err(|e| bad(&e))?;
         manifest.check().map_err(|why| bad(&why))?;
@@ -274,29 +278,29 @@ impl Manifest {
 
     fn check(&mut self) -> Result<(), String> {
         let id = &self.id;
-        if !is_name(&id.replace('-', "_")) || id.contains('_') || TAKEN.contains(&id.trim_start_matches("ft-")) {
-            return Err(format!("id {id} 不能用，只能是小写字母、数字和 -"));
+        if !is_name(&id.replace('-', "_")) || id.contains('_') || TAKEN.contains(&id.as_str()) {
+            return Err(coded(Said::new("error.plugin.bad_id").with("id", id.as_str())));
         }
         for setting in &self.settings {
             setting.check()?;
         }
-        once("设置", self.settings.iter().map(|s| s.key.as_str()))?;
+        once("setting", self.settings.iter().map(|s| s.key.as_str()))?;
         for feed in &self.feeds {
             let https = feed.url.parse::<hyper::Uri>().is_ok_and(|u| u.scheme_str() == Some("https"));
             if !is_name(&feed.name) || !https || !(1..=720).contains(&feed.hours) {
-                return Err(format!("feed {} 不对：地址要以 https:// 开头，hours 在 1 到 720 之间", feed.name));
+                return Err(coded(Said::new("error.plugin.bad_feed").with("name", feed.name.as_str())));
             }
         }
         once("feed", self.feeds.iter().map(|f| f.name.as_str()))?;
-        once("按钮", self.actions.iter().map(|a| a.id.as_str()))?;
+        once("action", self.actions.iter().map(|a| a.id.as_str()))?;
         for text in &self.converts {
             let protocol = |name: &str| {
-                serde_json::from_value(Value::from(name)).map_err(|_| format!("converts 里不认识的协议 {name}"))
+                serde_json::from_value(Value::from(name)).map_err(|_| coded(Said::new("error.plugin.protocol").with("name", name)))
             };
-            let (from, to) = text.split_once('>').ok_or_else(|| format!("converts 要写成 a>b：{text}"))?;
+            let (from, to) = text.split_once('>').ok_or_else(|| coded(Said::new("error.plugin.converts").with("text", text.as_str())))?;
             self.pairs.push((protocol(from)?, protocol(to)?));
         }
-        let base = format!("ft_{}", id.strip_prefix("ft-").unwrap_or(id).replace('-', "_"));
+        let base = format!("ft_{}", id.replace('-', "_"));
         for table in &mut self.tables {
             table.full = if table.name.is_empty() { base.clone() } else { format!("{base}_{}", table.name) };
             let names: Vec<&str> = table.columns().map(|(name, _)| name).collect();
@@ -304,20 +308,20 @@ impl Manifest {
                 || names.is_empty()
                 || names.len() != table.columns.len()
             {
-                return Err(format!("表 {} 的名字或列写得不对，列要写成 \"名字 int|real|text|blob\"", table.full));
+                return Err(coded(Said::new("error.plugin.bad_table").with("name", table.full.as_str())));
             }
-            once("列", names.iter().copied())?;
+            once("column", names.iter().copied())?;
             if let Some(key) = table.key.iter().find(|key| !names.contains(&key.as_str())) {
-                return Err(format!("表 {} 的主键 {key} 不是它的列", table.full));
+                return Err(coded(Said::new("error.plugin.bad_key").with("name", table.full.as_str()).with("key", key.as_str())));
             }
             if table.keep_days.is_some() && !names.contains(&"time_ms") {
-                return Err(format!("表 {} 写了 keep_days，就要有 time_ms 列", table.full));
+                return Err(coded(Said::new("error.plugin.keep_days").with("name", table.full.as_str())));
             }
             let is_key = |name: &str| table.key.iter().any(|k| k == name);
             let adds = |name: &str| table.add.iter().any(|a| a == name);
             let sums = table.columns().filter(|(name, kind)| adds(name) && !is_key(name) && *kind == "INTEGER");
             if sums.count() != table.add.len() || (table.key.is_empty() && !table.add.is_empty()) {
-                return Err(format!("表 {} 的 add 只能写主键以外的 int 列，每列一次，表还要有主键", table.full));
+                return Err(coded(Said::new("error.plugin.bad_add").with("name", table.full.as_str())));
             }
             let marks: Vec<String> = (1..=names.len()).map(|n| format!("?{n}")).collect();
             let rest = names.iter().filter(|name| !is_key(name)).map(|name| {
@@ -334,9 +338,9 @@ impl Manifest {
             let insert = format!("{verb} INTO {} (\"{into}\") VALUES ({marks}){tail}", table.full);
             table.insert = insert;
         }
-        once("表", self.tables.iter().map(|t| t.full.as_str()))?;
+        once("table", self.tables.iter().map(|t| t.full.as_str()))?;
         if let Some(view) = self.views.iter().find(|v| v.sql.trim().is_empty() || v.columns.is_empty()) {
-            return Err(format!("视图要有 sql 和 columns：{}", view.label));
+            return Err(coded(Said::new("error.plugin.bad_view").with("name", view.label.to_string())));
         }
         Ok(())
     }
@@ -351,7 +355,9 @@ impl Manifest {
         let mut all = BTreeMap::new();
         for setting in &self.settings {
             let value = given.get(&setting.key).unwrap_or(&setting.default);
-            setting.accept(value).map_err(|why| format!("设置 {} 不对：{why}", setting.key))?;
+            setting.accept(value).map_err(|why| {
+                coded(Said::new("error.plugin.setting").with("name", setting.key.as_str()).with("why", said("", &why)))
+            })?;
             all.insert(setting.key.clone(), value.clone());
         }
         let unknown = given.keys().filter(|k| !all.contains_key(*k) && !RESERVED.contains(&k.as_str())).cloned();

@@ -1,21 +1,22 @@
 #![windows_subsystem = "windows"]
 
 mod shell;
-mod view;
 
-use elainahub::Gateway;
+use elainahub::said::{self, Said};
+use elainahub::{Gateway, wide};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::io::IntoRawHandle;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, mpsc};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Console::{
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE,
-    STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
+    STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
 };
-use windows::core::BOOL;
+use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+use windows_sys::core::BOOL;
 
 struct Args {
     headless: bool,
@@ -43,8 +44,7 @@ fn main() {
     }));
     if let Err(error) = console.and_then(|()| parse(args)).and_then(run) {
         // Writing to a missing handle "succeeds", so check that there is somewhere to write.
-        let has_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_ok_and(|h| !h.is_invalid());
-        if !headless || !has_stderr || writeln!(std::io::stderr(), "错误：{error}").is_err() {
+        if !headless || std_handle(STD_ERROR_HANDLE).is_none() || writeln!(std::io::stderr(), "错误：{error}").is_err() {
             shell::message_box(&error);
         }
         std::process::exit(1);
@@ -72,23 +72,36 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
 }
 
 /// 先看 `--data`，再看 `ELAINA_DATA_DIR`。
-fn data_dir(chosen: Option<PathBuf>) -> Result<PathBuf, String> {
+fn data_dir(chosen: Option<PathBuf>) -> Result<PathBuf, Said> {
     let dir = match chosen.or_else(|| std::env::var_os("ELAINA_DATA_DIR").filter(|d| !d.is_empty()).map(PathBuf::from))
     {
         Some(dir) => dir,
         None => {
-            let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
-            let folder = exe.parent().ok_or("无法获取程序所在目录。")?;
+            let exe = std::env::current_exe().map_err(|e| Said::new("config.exe_path").with("detail", e.to_string()))?;
+            let folder = exe.parent().ok_or_else(|| Said::new("config.exe_folder"))?;
             if folder.join("portable.txt").exists() {
                 folder.join("data")
             } else {
-                let local = std::env::var_os("LOCALAPPDATA").ok_or("没有 LOCALAPPDATA 环境变量。")?;
+                let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| Said::new("config.no_localappdata"))?;
                 PathBuf::from(local).join("elainahub")
             }
         }
     };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录 {}：{e}", dir.display()))?;
-    std::path::absolute(&dir).map_err(|e| format!("数据目录无效 {}：{e}", dir.display()))
+    let failed = |key, e: std::io::Error| Said::new(key).with("path", dir.display().to_string()).with("detail", e.to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| failed("config.folder_failed", e))?;
+    std::path::absolute(&dir).map_err(|e| failed("config.folder_invalid", e))
+}
+
+/// 读到设置之前就停下的，用默认语言说。
+fn plain(say: Said) -> String {
+    say.text(said::DEFAULT)
+}
+
+/// 启动失败时用设置里的语言。配置读不出来就用默认语言，要报的是启动失败本身。
+fn language(dir: &std::path::Path) -> String {
+    let config = std::fs::read_to_string(dir.join("config.toml")).ok();
+    let config = config.and_then(|text| toml_edit::de::from_str::<serde_json::Value>(&text).ok());
+    config.and_then(|c| Some(c.get("language")?.as_str()?.to_owned())).unwrap_or_else(|| said::DEFAULT.to_owned())
 }
 
 fn listen_override() -> Option<String> {
@@ -110,9 +123,9 @@ fn run(args: Args) -> Result<(), String> {
     let autostart = autostart(args.data.as_ref())?;
     let (dir, problem) = match data_dir(args.data) {
         Ok(dir) => (dir, None),
-        Err(why) if args.headless => return Err(why),
+        Err(why) if args.headless => return Err(plain(why)),
         // 打不开窗口，用户就没有地方看原因。先用临时目录开起来。
-        Err(why) => (data_dir(Some(std::env::temp_dir().join("elainahub")))?, Some(why)),
+        Err(why) => (data_dir(Some(std::env::temp_dir().join("elainahub"))).map_err(plain)?, Some(why)),
     };
     let instance = shell::Instance::claim(&dir)?;
     if instance.already_running {
@@ -126,21 +139,20 @@ fn run(args: Args) -> Result<(), String> {
     }
     shell::set_dpi_awareness()?;
     let logging = start_log(&dir);
-    let gateway = Gateway::start(dir.clone(), listen_override())?;
+    let gateway = Gateway::start(dir.clone(), listen_override()).map_err(|why| why.text(&language(&dir)))?;
     if let Some(why) = problem {
         gateway.warn(
             "data_dir_fallback",
-            format!("{why}。这次用的是临时目录 {}，原来的设置没有载入。", dir.display()),
-            format!("The data folder is unavailable ({why}); using {} for now.", dir.display()),
+            Said::new("notice.data_dir_fallback").with("path", dir.display().to_string()).with("detail", why),
         );
     }
     if let Err(why) = logging {
-        gateway.warn("panel_log", why.clone(), format!("Panel errors will not be logged: {why}"));
+        gateway.warn("log_file", Said::new("notice.log_file").with("detail", why));
     }
-    shell::run(gateway, &instance, autostart, args.tray)
+    shell::run(gateway, &instance, autostart, args.tray).map_err(|why| why.text(&language(&dir)))
 }
 
-/// 每次启动重写。NSH 只用 `log` 报告自己的错误，不接就看不到。
+/// 追加写，上次崩溃的原因要留着。
 struct FileLog(Mutex<File>);
 
 impl log::Log for FileLog {
@@ -153,32 +165,47 @@ impl log::Log for FileLog {
             return;
         }
         let line = format!("{} {}: {}\n", record.level(), record.target(), record.args());
-        nsh_platform_windows::debug_output(&line);
+        debug_output(&line);
         let written = self
             .0
             .lock()
             .map_err(|e| e.to_string())
             .and_then(|mut file| file.write_all(line.as_bytes()).map_err(|e| e.to_string()));
         if let Err(e) = written {
-            nsh_platform_windows::debug_output(&format!("写 panel.log 失败：{e}\n"));
+            debug_output(&format!("写 elainahub.log 失败：{e}\n"));
         }
     }
 
     fn flush(&self) {}
 }
 
-fn start_log(dir: &std::path::Path) -> Result<(), String> {
-    let file = File::create(dir.join("panel.log")).map_err(|e| format!("无法打开 panel.log：{e}"))?;
-    log::set_boxed_logger(Box::new(FileLog(Mutex::new(file)))).map_err(|e| format!("无法启用日志：{e}"))?;
+fn debug_output(text: &str) {
+    unsafe { OutputDebugStringW(wide(text).as_ptr()) };
+}
+
+fn start_log(dir: &std::path::Path) -> Result<(), Said> {
+    let path = dir.join("elainahub.log");
+    // 超过 1 MiB 时换一份新的，只留上一份。
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+        std::fs::rename(&path, dir.join("elainahub.log.1"))
+            .map_err(|e| Said::new("config.log_rotate").with("detail", e.to_string()))?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+    let file = file.map_err(|e| Said::new("config.log_open").with("detail", e.to_string()))?;
+    log::set_boxed_logger(Box::new(FileLog(Mutex::new(file))))
+        .map_err(|e| Said::new("config.log_start").with("detail", e.to_string()))?;
     log::set_max_level(log::LevelFilter::Warn);
     Ok(())
 }
+
 fn run_headless(dir: PathBuf) -> Result<(), String> {
     let (stop, stopped) = mpsc::channel();
     STOP.set(stop).map_err(|_| "停止信号被重复初始化。")?;
-    unsafe { SetConsoleCtrlHandler(Some(on_console), true) }.map_err(|e| format!("无法注册 Ctrl+C 处理：{e}"))?;
+    if unsafe { SetConsoleCtrlHandler(Some(on_console), 1) } == 0 {
+        return Err(format!("无法注册 Ctrl+C 处理：{}", std::io::Error::last_os_error()));
+    }
     shell::watch_quit(STOP.get().ok_or("停止信号丢失。")?.clone())?;
-    let gateway = Gateway::start(dir, listen_override())?;
+    let gateway = Gateway::start(dir.clone(), listen_override()).map_err(|why| why.text(&language(&dir)))?;
     let mut out = std::io::stdout();
     let printed = writeln!(out, "elainahub 已启动：{}", gateway.url()).and_then(|()| out.flush());
     let waited = match &printed {
@@ -198,15 +225,20 @@ unsafe extern "system" fn on_console(kind: u32) -> BOOL {
         // Windows kills the process as soon as this returns for close, logoff and shutdown.
         std::thread::sleep(std::time::Duration::from_secs(5));
     }
-    true.into()
+    1
+}
+
+fn std_handle(kind: STD_HANDLE) -> Option<HANDLE> {
+    let handle = unsafe { GetStdHandle(kind) };
+    (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(handle)
 }
 
 /// A windows-subsystem exe starts without a console: keep redirected handles, else use the parent's.
 fn attach_console() -> Result<(), String> {
     let kinds = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
-    let inherited = kinds.map(|kind| unsafe { GetStdHandle(kind) }.ok().filter(|h| !h.is_invalid()));
+    let inherited = kinds.map(std_handle);
     // Failing means there is no parent console (scheduled task, service wrapper): run without output.
-    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok();
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
     for (kind, old) in kinds.into_iter().zip(inherited) {
         let handle = match old {
             Some(handle) => handle,
@@ -216,11 +248,13 @@ fn attach_console() -> Result<(), String> {
                     .write(true)
                     .open("CONOUT$")
                     .map_err(|e| format!("无法打开控制台：{e}"))?;
-                HANDLE(console.into_raw_handle() as _)
+                console.into_raw_handle()
             }
             None => continue,
         };
-        unsafe { SetStdHandle(kind, handle) }.map_err(|e| format!("无法设置标准输出：{e}"))?;
+        if unsafe { SetStdHandle(kind, handle) } == 0 {
+            return Err(format!("无法设置标准输出：{}", std::io::Error::last_os_error()));
+        }
     }
     Ok(())
 }

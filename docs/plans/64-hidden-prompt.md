@@ -28,7 +28,7 @@
 
 `GET /api/upstreams/{id}/hidden` 给出每条的结果、历史和折算：
 - `extra_usd_per_request`：多出的 token 乘输入单价，下界按缓存命中价，上界按未命中价，再乘渠道倍率。没有单价就是 `null`。
-- `extra_usd_today`：上面的上下界乘今天的请求数。今天按 UTC 的一天算，和小时汇总一致。
+- `extra_usd_today`：上面的上下界乘今天的请求数。今天从本地零点算起。
 - 单价取 `ft_cost_price` 里这个模型最新的一条，所以关掉花费插件就只有 token 数。
 
 每次测量都进请求记录，来源是 `hidden`，照样计费。
@@ -40,7 +40,7 @@
 探测失败：显示原因，保留旧值和旧日期。响应无用量：「无法判断」。
 
 ## 文件
-`src/discover.rs`、`src/admin.rs`、`src/ui.html`。
+`src/channels/discover.rs`、`src/admin/mod.rs`、`ui/src/`。
 
 ## 验收（mock）
 回 9,000 输入 token：显示并折算；回 12：「未见证据」；失败：旧值保留。

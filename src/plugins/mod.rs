@@ -22,16 +22,17 @@ use bytes::Bytes;
 use elaina_plugin::{Str, hook, status};
 use hyper::Uri;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use crate::channels::names::Model;
 use crate::config::FeatureConfig;
-use crate::names::Model;
-use crate::parse::Parsed;
+use crate::said::{self as locale, Said};
 use crate::secrets::Secrets;
-use crate::sqlite::{Db, DbError, Tx};
+use crate::store::parse::Parsed;
 use crate::store::put_finding;
+use crate::store::sqlite::{Db, DbError, Tx};
 use crate::types::{AttemptState, Availability, Protocol, RequestState};
 use crate::{App, now_ms};
 
@@ -50,12 +51,79 @@ pub use registry::BUILTIN;
 pub const PIN: &str = "sha256";
 
 /// 管价格的插件。
-pub(crate) const PRICES: &str = "ft-cost";
+pub(crate) const PRICES: &str = "cost";
 
 /// 事件列表的长度。
 const EVENTS: usize = 200;
 /// 同一条通知一小时内只记一次。
 const REPEAT_MS: i64 = 3_600_000;
+
+/// 插件给人看的话变成 [`Said`]：一串文字原样放进 `detail`，`said!` 的 JSON 见 [`scoped`]。
+pub(crate) fn said(plugin: &str, told: &str) -> Said {
+    let mut value = Value::from(told);
+    scoped(plugin, &mut value);
+    Said::deserialize(&value).unwrap_or_else(|_| Said::new("error.detail").with("detail", told))
+}
+
+/// 把插件交来的值里每一处 `said!`（对象或它写成的字符串，嵌在参数和列表里的也算）换成页面认的对象，
+/// 键补上 `plugin.<id>.`。带点的是网关自己的键。别的值不动。时间 O(值的大小 × 嵌套层数)。
+fn scoped(plugin: &str, value: &mut Value) {
+    match value {
+        Value::String(text) if text.starts_with('{') => {
+            if let Ok(mut inner) = serde_json::from_str::<Value>(text)
+                && inner["key"].is_string()
+                && inner["args"].is_object()
+            {
+                scoped(plugin, &mut inner);
+                *value = inner;
+            }
+        }
+        Value::Array(all) => all.iter_mut().for_each(|one| scoped(plugin, one)),
+        Value::Object(map) => {
+            if map.get("args").is_some_and(Value::is_object)
+                && let Some(Value::String(key)) = map.get_mut("key")
+                && !key.contains('.')
+            {
+                *key = format!("plugin.{plugin}.{key}");
+            }
+            map.values_mut().for_each(|one| scoped(plugin, one));
+        }
+        _ => {}
+    }
+}
+
+/// 没有页面时写成文字：插件的键在它清单的 `[text]` 里查，别的在网关的语言文件里查。
+pub(crate) fn plain(plugin: &str, told: &str, words: &Value, language: &str) -> String {
+    written(said(plugin, told).into(), words, language)
+}
+
+fn written(mut told: Value, words: &Value, language: &str) -> String {
+    if let Some(args) = told["args"].as_object_mut() {
+        args.values_mut().for_each(|one| render(one, words, language));
+    }
+    let own = told["key"].as_str().and_then(|key| key.strip_prefix("plugin.")?.rsplit('.').next());
+    let phrase = own.and_then(|key| words[key][language].as_str().or_else(|| words[key]["zh"].as_str()));
+    let Some(phrase) = phrase else {
+        return Said::deserialize(&told).map_or_else(|_| told.to_string(), |said| said.text(language));
+    };
+    told["args"].as_object().into_iter().flatten().fold(phrase.to_owned(), |all, (name, value)| {
+        all.replace(&format!("%{{{name}}}"), &locale::show(name, value, language))
+    })
+}
+
+/// 参数里的另一句话先写成文字。
+fn render(value: &mut Value, words: &Value, language: &str) {
+    if value.get("key").is_some() {
+        *value = written(value.take(), words, language).into();
+    } else if let Value::Array(all) = value {
+        all.iter_mut().for_each(|one| render(one, words, language));
+    }
+}
+
+/// 网关自己的话，写成能和插件的话存在一处的字符串。
+fn coded(said: Said) -> String {
+    Value::from(said).to_string()
+}
 
 /// 插件要求不转发，直接回复。
 #[derive(Clone, Debug)]
@@ -63,19 +131,15 @@ pub struct Reply {
     pub status: u16,
     pub content_type: String,
     pub body: Bytes,
-    /// 让客户端过多少秒再来。
-    pub retry_after: Option<u32>,
 }
 
 /// 对一批候选的意见。下标对应传进来的候选数组。
 #[derive(Clone, Default, Debug)]
 pub struct Advice {
-    /// 首选。被回避的不会出现在这里。
-    pub prefer: Option<usize>,
     /// 位图。第 64 个以后的候选不能被回避。全部都要回避时是 0。
     pub avoid: u64,
     /// 账号编号和给人看的回避原因。
-    pub reasons: Vec<(u32, Box<str>)>,
+    pub reasons: Vec<(u32, Said)>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,22 +163,8 @@ pub struct Event {
     /// info、warn、error，或 notify（要弹系统通知）。
     pub kind: &'static str,
     /// 只有 notify 有。
-    pub title: String,
-    pub text: String,
-}
-
-/// 一次尝试怎么结束的。
-#[derive(Clone, Copy, Debug)]
-pub struct Ended {
-    /// 见 `elaina_plugin::outcome`。
-    pub outcome: u8,
-    /// 判定表编号，61 对应 R61。
-    pub rule: u8,
-    /// 上游的状态码，0 表示没有收到。
-    pub status: u16,
-    /// 已经有字节发给客户端。
-    pub committed: bool,
-    pub duration_ms: u32,
+    pub title: Option<Said>,
+    pub text: Said,
 }
 
 /// 弹系统通知的办法：标题和正文。
@@ -154,7 +204,7 @@ struct State {
     folder: String,
     events: std::collections::VecDeque<Event>,
     /// 选路时出错、又不能跳过的插件：请求编号和原因。到 `outbound` 时让请求失败。
-    faults: std::collections::VecDeque<(u64, String)>,
+    faults: std::collections::VecDeque<(u64, Said)>,
 }
 
 impl Default for Core {
@@ -184,12 +234,15 @@ impl Core {
         self.secrets.get().map(|s| &**s)
     }
 
-    fn event(&self, plugin: &str, kind: &'static str, title: &str, text: &str) {
+    /// 记一条事件。一小时内重复的通知不记，返回 false。
+    fn event(&self, plugin: &str, kind: &'static str, title: &str, text: &str) -> bool {
+        let title = (!title.is_empty()).then(|| said(plugin, title));
+        let text = said(plugin, text);
         let now = now_ms();
         let mut state = self.state();
         let same = |e: &Event| e.kind == kind && e.plugin == plugin && e.title == title && e.text == text;
         if kind == "notify" && state.events.iter().any(|e| same(e) && (0..REPEAT_MS).contains(&(now - e.time_ms))) {
-            return;
+            return false;
         }
         if state.events.len() == EVENTS {
             state.events.pop_front();
@@ -198,21 +251,39 @@ impl Core {
             time_ms: now,
             plugin: plugin.to_owned(),
             kind,
-            title: title.to_owned(),
-            text: text.to_owned(),
+            title,
+            text,
         });
-        drop(state);
-        if kind == "notify"
-            && let Some(popup) = self.popup.get()
-        {
-            let shown = |text: &str| self.known().map_or_else(|| text.to_owned(), |known| known.mask(text.to_owned()));
-            popup(shown(title), shown(text));
+        true
+    }
+
+    /// 设置里的语言。程序还没有就绪时是默认的。
+    fn language(&self) -> String {
+        let app = self.app.get().and_then(Weak::upgrade);
+        app.map_or_else(|| locale::DEFAULT.to_owned(), |app| app.config().language.clone())
+    }
+
+    /// 插件的通知。没有页面，按设置的语言写成文字。
+    fn notify(&self, manifest: &manifest::Manifest, title: &str, text: &str) {
+        let id = &manifest.id;
+        if !self.event(id, "notify", title, text) {
+            return;
         }
+        let Some(popup) = self.popup.get() else { return };
+        let language = self.language();
+        let shown = |told: &str| {
+            let text = plain(id, told, &manifest.text, &language);
+            match self.known() {
+                Some(known) => known.mask(text),
+                None => text,
+            }
+        };
+        popup(shown(title), shown(text));
     }
 
     /// 给插件看的渠道列表，形状见 `Host::channels`。O(渠道数 + 模型数)。
     fn channels(&self) -> Result<String, String> {
-        let app = self.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+        let app = self.app.get().and_then(Weak::upgrade).ok_or_else(not_ready)?;
         let config = app.config();
         let all = config.channels.iter().map(|c| {
             let found = &c.discovery;
@@ -251,7 +322,9 @@ impl Core {
     fn mark(&self) -> Result<(), String> {
         let mut state = self.state();
         if !state.marked {
-            std::fs::write(self.marker(), "").map_err(|e| format!("写不了 {}：{e}", self.marker().display()))?;
+            std::fs::write(self.marker(), "").map_err(|e| {
+                coded(Said::new("error.plugin.write").with("path", self.marker().display().to_string()).with("detail", e.to_string()))
+            })?;
             state.marked = true;
         }
         Ok(())
@@ -269,14 +342,14 @@ impl Core {
         let wrote = ops.into_iter().try_for_each(|op| match op {
             Op::Row(name, row) => {
                 let table = manifest.tables.iter().find(|t| t.name == name);
-                table.ok_or_else(|| format!("清单里没有表 \"{name}\""))?.write(tx, &row)
+                table.ok_or_else(|| coded(Said::new("error.plugin.no_table").with("name", name.as_str())))?.write(tx, &row)
             }
             Op::Finding(finding) => {
-                let finding = self.known().map_or(Ok(finding.clone()), |known| known.mask_finding(&finding))?;
-                put_finding(tx, &finding).map_err(|e| format!("写结论失败：{e}"))
+                let finding = self.known().map_or(Ok(finding.clone()), |known| known.mask_finding(&finding).map_err(coded))?;
+                put_finding(tx, &finding).map_err(|e| coded(Said::new("error.plugin.finding").with("detail", e.to_string())))
             }
             Op::Notify(title, text) => {
-                self.event(&manifest.id, "notify", &title, &text);
+                self.notify(manifest, &title, &text);
                 Ok(())
             }
             _ => Ok(()),
@@ -322,7 +395,6 @@ pub struct Plugins {
     pick: Vec<Arc<Instance>>,
     outbound: Vec<Arc<Instance>>,
     head: Vec<Arc<Instance>>,
-    end: Vec<Arc<Instance>>,
     record: Vec<Arc<Instance>>,
     converters: Vec<(Protocol, Protocol, Arc<Instance>)>,
     needs_body: bool,
@@ -334,8 +406,17 @@ fn sampled(id: u64) -> bool {
     (id ^ (id >> 10)) & 63 == 0
 }
 
-fn failure(plugin: &Instance, why: &str) -> String {
-    format!("插件 {} 出错，请求不能继续（R01）：{why}", plugin.id())
+/// 客户端和日志读不到插件的语言表，所以先按设置的语言写成文字。
+fn worded(plugin: &Instance, why: &str) -> String {
+    plain(plugin.id(), why, &plugin.manifest.text, &plugin.core().language())
+}
+
+fn failure(plugin: &Instance, why: &str) -> Said {
+    Said::new("error.plugin.failed").with("id", plugin.id()).with("why", worded(plugin, why))
+}
+
+fn not_ready() -> String {
+    coded(Said::new("error.plugin.not_ready"))
 }
 
 impl Plugins {
@@ -343,13 +424,14 @@ impl Plugins {
     pub fn load(dir: &Path, features: &BTreeMap<String, FeatureConfig>) -> Arc<Plugins> {
         let core = Arc::new(Core::new(dir.join("plugins")));
         if let Err(e) = std::fs::create_dir_all(&core.dir) {
-            core.event("", "error", "", &format!("建不了插件目录 {}：{e}", core.dir.display()));
+            let dir = core.dir.display().to_string();
+            core.event("", "error", "", &coded(Said::new("error.plugin.mkdir").with("path", dir).with("detail", e.to_string())));
         }
         let crashed = core.marker().exists();
         if crashed {
-            core.state().paused = "上次没有正常退出，外部插件已暂停".into();
+            core.state().paused = coded(Said::new("error.plugins.crashed"));
         } else if SAFE.load(Relaxed) {
-            core.state().paused = "这次用 --safe 启动，外部插件已暂停".into();
+            core.state().paused = coded(Said::new("error.plugins.safe"));
         }
         if let Err(why) = dll::clean(&core.dir, &core.scan()) {
             core.event("", "warn", "", &why);
@@ -377,14 +459,16 @@ impl Plugins {
         let _ = self.core.popup.set(popup);
     }
 
-    /// 外部插件暂停的原因。空串表示没有暂停。
-    pub fn paused(&self) -> String {
-        self.core.state().paused.clone()
+    /// 外部插件暂停的原因。没有表示没有暂停。
+    pub fn paused(&self) -> Option<Said> {
+        let why = self.core.state().paused.clone();
+        (!why.is_empty()).then(|| said("", &why))
     }
 
-    /// 现在读不了插件目录的原因。空串表示正常。
-    pub fn folder_trouble(&self) -> String {
-        self.core.state().folder.clone()
+    /// 现在读不了插件目录的原因。没有表示正常。
+    pub fn folder_trouble(&self) -> Option<Said> {
+        let why = self.core.state().folder.clone();
+        (!why.is_empty()).then(|| said("", &why))
     }
 
     /// 插件目录又能读了，就撤掉那条原因。只列名字，不读文件。
@@ -399,11 +483,11 @@ impl Plugins {
     }
 
     /// 恢复外部插件。之后要重新生成快照才会加载。
-    pub fn resume(&self) -> Result<(), String> {
+    pub fn resume(&self) -> Result<(), Said> {
         let mut state = self.core.state();
         if !state.marked {
             match std::fs::remove_file(self.core.marker()) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("删不掉崩溃标记：{e}")),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Said::new("error.plugin.marker").with("detail", e.to_string())),
                 _ => {}
             }
         }
@@ -417,44 +501,58 @@ impl Plugins {
     }
 
     /// 用户按了清单里的按钮，返回插件给出的结果。
-    pub async fn action(&self, id: &str, name: &str, args: &str) -> Result<Value, String> {
+    pub async fn action(&self, id: &str, name: &str, args: &str) -> Result<Value, Said> {
+        let mut told = self.press(id, name, args).await.map_err(|why| said(id, &why))?;
+        scoped(id, &mut told);
+        Ok(told)
+    }
+
+    async fn press(&self, id: &str, name: &str, args: &str) -> Result<Value, String> {
         let plugin = self.running(id)?;
         if !plugin.manifest.actions.iter().any(|a| a.id == name) {
-            return Err(format!("插件 {id} 没有按钮 {name}"));
+            return Err(coded(Said::new("error.plugin.no_action").with("id", id).with("name", name)));
         }
-        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+        let app = self.core.app.get().and_then(Weak::upgrade).ok_or_else(not_ready)?;
         task::action(app, plugin, name, args).await
     }
 
     /// 正在用的价表，和上次下载的情况。
-    pub async fn prices(&self) -> Result<Value, String> {
+    pub async fn prices(&self) -> Result<Value, Said> {
+        self.price_list().await.map_err(|why| said(PRICES, &why))
+    }
+
+    async fn price_list(&self) -> Result<Value, String> {
         let plugin = self.running(PRICES)?;
-        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
-        let feed = plugin.manifest.feeds.first().ok_or("价格插件没有写从哪里取")?;
+        let app = self.core.app.get().and_then(Weak::upgrade).ok_or_else(not_ready)?;
+        let feed = plugin.manifest.feeds.first().ok_or_else(|| coded(Said::new("error.plugin.no_feed")))?;
         let fetched = feed::state(&app.data_dir, &plugin, feed);
         let mut all = task::action(app, plugin.clone(), "prices", "").await?;
         all["fetched_ms"] = fetched.fetched_ms.into();
-        all["error"] = fetched.error.into();
-        all["error_en"] = fetched.error_en.into();
+        all["error"] = fetched.error.map(Value::from).unwrap_or_default();
         Ok(all)
     }
 
     /// 马上取一次价表。取不到的原因在 [`Plugins::prices`] 里。
-    pub async fn refresh_prices(&self) -> Result<Value, String> {
-        let plugin = self.running(PRICES)?;
-        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+    pub async fn refresh_prices(&self) -> Result<Value, Said> {
+        let plugin = self.running(PRICES).map_err(|why| said(PRICES, &why))?;
+        let app = self.core.app.get().and_then(Weak::upgrade);
+        let app = app.ok_or_else(|| said(PRICES, &not_ready()))?;
         // 原因已经存下，下面读得到。
         let _ = feed::run(app, plugin, true).await;
         self.prices().await
     }
 
     /// 用户确认了几个型号的新价。`args` 是 `{"models": [名字]}`。
-    pub async fn accept_prices(&self, args: &str) -> Result<Value, String> {
-        let plugin = self.running(PRICES)?;
-        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
-        let feed = plugin.manifest.feeds.first().ok_or("价格插件没有写从哪里取")?;
-        feed::press(app, plugin.clone(), feed, "accept", args).await?;
+    pub async fn accept_prices(&self, args: &str) -> Result<Value, Said> {
+        self.accept(args).await.map_err(|why| said(PRICES, &why))?;
         self.prices().await
+    }
+
+    async fn accept(&self, args: &str) -> Result<(), String> {
+        let plugin = self.running(PRICES)?;
+        let app = self.core.app.get().and_then(Weak::upgrade).ok_or_else(not_ready)?;
+        let feed = plugin.manifest.feeds.first().ok_or_else(|| coded(Said::new("error.plugin.no_feed")))?;
+        feed::press(app, plugin.clone(), feed, "accept", args).await
     }
 
     /// 要定时下载文件的。
@@ -472,7 +570,7 @@ impl Plugins {
 
     fn running(&self, id: &str) -> Result<Arc<Instance>, String> {
         let found = self.all.iter().find(|p| p.id() == id && !p.stopped());
-        found.cloned().ok_or_else(|| format!("插件 {id} 没有在运行"))
+        found.cloned().ok_or_else(|| coded(Said::new("error.plugin.not_running").with("id", id)))
     }
 
     /// 算花费的插件在不在运行。
@@ -488,14 +586,19 @@ impl Plugins {
     }
 
     /// 查一个视图。`subject` 是请求、账号或渠道的编号，`since_ms` 是时间窗的起点。
-    /// 返回 `{label, columns, rows, more}`；要的插件没开时返回 `{needs: [编号]}`。
-    pub fn view(&self, id: &str, at: usize, subject: i64, since_ms: i64, db: &Db) -> Result<Value, String> {
-        let plugin = self.running(id)?;
-        let view = plugin.manifest.views.get(at).ok_or_else(|| format!("插件 {id} 没有第 {at} 个视图"))?;
-        let closed: Vec<&String> = view.needs.iter().filter(|n| self.running(n).is_err()).collect();
-        if !closed.is_empty() {
-            return Ok(json!({ "needs": closed }));
+    /// 返回 `{label, columns, rows, more}`。
+    pub fn view(&self, id: &str, at: usize, subject: i64, since_ms: i64, db: &Db) -> Result<Value, Said> {
+        let mut shown = self.query(id, at, subject, since_ms, db).map_err(|why| said(id, &why))?;
+        // 单元格里可能存着 `said!`。
+        if let Some(rows) = shown.get_mut("rows") {
+            scoped(id, rows);
         }
+        Ok(shown)
+    }
+
+    fn query(&self, id: &str, at: usize, subject: i64, since_ms: i64, db: &Db) -> Result<Value, String> {
+        let plugin = self.running(id)?;
+        let view = plugin.manifest.views.get(at).ok_or_else(|| coded(Said::new("error.plugin.no_view").with("id", id).with("n", at)))?;
         table::view(db, view, subject, since_ms)
     }
 
@@ -506,6 +609,7 @@ impl Plugins {
             for table in &plugin.manifest.tables {
                 if let Err(reason) = table.migrate(db) {
                     plugin.complain(&reason);
+                    let reason = worded(plugin, &reason);
                     errors.push(PluginError { plugin: plugin.id().to_owned(), reason });
                 }
             }
@@ -535,7 +639,7 @@ impl Plugins {
             return None;
         }
         let timed = sampled(req.id);
-        let mut owners: [Option<&Instance>; 3] = [None; 3];
+        let mut owners: [Option<&Instance>; 2] = [None; 2];
         for plugin in self.request.iter().filter(|p| !p.stopped()) {
             let Some(hook) = plugin.vtable.request else { continue };
             let mut sink = Sink::new(allow::REQUEST);
@@ -549,42 +653,33 @@ impl Plugins {
                 && plugin.must_not_skip()
             {
                 let error =
-                    json!({"type": "error", "error": {"type": "gateway_error", "message": failure(plugin, &why)}});
+                    json!({"type": "error", "error": {"type": "gateway_error", "message": failure(plugin, &why).text(&self.core.language())}});
                 return Some(Reply {
                     status: 500,
                     content_type: "application/json".into(),
                     body: error.to_string().into(),
-                    retry_after: None,
                 });
             }
-            let retry_after = sink.ops.iter().find_map(|op| match op {
-                Op::RetryAfter(seconds) => Some(*seconds),
-                _ => None,
-            });
             for op in sink.ops {
                 let (slot, what) = match op {
-                    Op::Respond(reply) => return Some(Reply { retry_after, ..reply }),
+                    Op::Respond(reply) => return Some(reply),
                     Op::Model(name) if !offers(&name) => {
-                        plugin.complain(&format!("没有渠道提供模型 {name}，这次仍用 {}", req.model));
+                        let kept = req.model.as_str();
+                        plugin.complain(&coded(Said::new("error.plugin.no_model").with("name", name.as_str()).with("model", kept)));
                         continue;
                     }
-                    Op::Model(_) => (0, "模型名"),
-                    Op::Session(_) => (1, "会话"),
-                    Op::Identity(..) => (2, "客户端身份"),
+                    Op::Model(_) => (0, "error.plugin.part_model"),
+                    Op::Identity(..) => (1, "error.plugin.part_identity"),
                     _ => continue,
                 };
                 let first = *owners[slot].get_or_insert(plugin);
                 if !ptr::eq(first, &**plugin) {
-                    plugin.refuse(format!("{what}已经由 {} 改过，这次没有采用", first.id()));
+                    plugin.refuse(coded(Said::new("error.plugin.claimed").with("what", Said::new(what)).with("owner", first.id())));
                     continue;
                 }
                 match op {
                     Op::Model(name) => req.model = name,
-                    Op::Identity(agent, class) => (req.agent, req.class) = (agent, class),
-                    Op::Session(raw) => match self.core.secrets.get() {
-                        Some(secrets) => req.facts.session = secrets.fingerprint(&raw),
-                        None => plugin.refuse("程序还没有就绪，会话没有记下".into()),
-                    },
+                    Op::Identity(agent) => req.agent = agent,
                     _ => {}
                 }
             }
@@ -602,7 +697,6 @@ impl Plugins {
         let shown = view::Shown::new(&req.headers, self.core.known());
         let request = view::request(req, shown.headers(), &[]);
         let view = elaina_plugin::PickView {
-            size: size_of::<elaina_plugin::PickView<'_>>() as u32,
             request: &request,
             candidates: elaina_plugin::List::new(all),
         };
@@ -617,13 +711,12 @@ impl Plugins {
             }
             for op in sink.ops {
                 match op {
-                    Op::Prefer(account) => advice.prefer = advice.prefer.or_else(|| at(account)),
                     Op::Avoid(account, why) => match at(account) {
                         Some(index) if index < 64 => {
                             advice.avoid |= 1 << index;
-                            advice.reasons.push((all[index].account, why));
+                            advice.reasons.push((all[index].account, said(plugin.id(), &why)));
                         }
-                        Some(_) => plugin.refuse("候选超过 64 个，后面的不能回避".into()),
+                        Some(_) => plugin.refuse(coded(Said::new("error.plugin.too_many"))),
                         // 不在这一层的候选，回避不回避都一样。
                         None => {}
                     },
@@ -635,12 +728,11 @@ impl Plugins {
             advice.avoid = 0;
             advice.reasons.clear();
         }
-        advice.prefer = advice.prefer.filter(|index| *index >= 64 || advice.avoid & (1 << index) == 0);
         advice
     }
 
     /// 只保留最近的一些：请求可能还没走到 `outbound` 就结束了。
-    fn fault(&self, request: u64, why: String) {
+    fn fault(&self, request: u64, why: Said) {
         let mut state = self.core.state();
         if state.faults.len() == 64 {
             state.faults.pop_front();
@@ -650,7 +742,7 @@ impl Plugins {
     }
 
     /// 改将要发出的头。这时还没有注入凭据。出错表示请求必须失败（R01）。
-    pub fn outbound(&self, attempt: &AttemptState<'_>, headers: &mut HeaderMap) -> Result<(), String> {
+    pub fn outbound(&self, attempt: &AttemptState<'_>, headers: &mut HeaderMap) -> Result<(), Said> {
         if self.core.faulted.load(Relaxed) {
             let mut state = self.core.state();
             let found = state.faults.iter().position(|(id, _)| *id == attempt.req.id);
@@ -684,7 +776,8 @@ impl Plugins {
                         Op::RemoveHeader(name) => removed.push(name),
                         Op::SetHeader(name, value) => match set.iter().find(|(old, _, _)| *old == name) {
                             Some((_, _, first)) => {
-                                plugin.refuse(format!("{name} 头已经由 {} 设过，这次没有采用", first.id()));
+                                let header = name.as_str();
+                                plugin.refuse(coded(Said::new("error.plugin.header_taken").with("name", header).with("owner", first.id())));
                             }
                             None => set.push((name, value, plugin)),
                         },
@@ -709,7 +802,7 @@ impl Plugins {
         status: u16,
         headers: &HeaderMap,
         in_stream: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Said> {
         if self.head.is_empty() {
             return Ok(());
         }
@@ -719,7 +812,6 @@ impl Plugins {
         let attempt = view::attempt(attempt, &request, view::NO_HEADERS);
         let shown = view::Shown::new(headers, self.core.known());
         let view = elaina_plugin::HeadView {
-            size: size_of::<elaina_plugin::HeadView<'_>>() as u32,
             in_stream: u8::from(in_stream),
             status,
             attempt: &attempt,
@@ -737,37 +829,6 @@ impl Plugins {
         Ok(())
     }
 
-    /// 一次尝试结束。返回 true 表示不算数，换下一个；已经提交时总是 false。出错表示请求必须失败（R01）。
-    pub fn end(&self, attempt: &AttemptState<'_>, ended: &Ended) -> Result<bool, String> {
-        if self.end.is_empty() {
-            return Ok(false);
-        }
-        let timed = sampled(attempt.req.id);
-        let shown = view::Shown::new(&attempt.req.headers, self.core.known());
-        let request = view::request(attempt.req, shown.headers(), &[]);
-        let attempt = view::attempt(attempt, &request, view::NO_HEADERS);
-        let view = elaina_plugin::EndView {
-            size: size_of::<elaina_plugin::EndView<'_>>() as u32,
-            outcome: ended.outcome,
-            committed: u8::from(ended.committed),
-            status: ended.status,
-            rule: ended.rule,
-            duration_ms: ended.duration_ms,
-            attempt: &attempt,
-        };
-        let mut again = false;
-        for plugin in self.end.iter().filter(|p| !p.stopped()) {
-            let Some(hook) = plugin.vtable.end else { continue };
-            let mut sink = Sink::new(allow::NONE);
-            match plugin.call(&mut sink, timed, true, |this, out| hook(this, &view, out)) {
-                Ok(code) => again |= code == status::RETRY,
-                Err(why) if plugin.must_not_skip() => return Err(failure(plugin, &why)),
-                Err(_) => {}
-            }
-        }
-        Ok(again && !ended.committed)
-    }
-
     /// 这对协议由谁转换。
     pub fn converter(&self, from: Protocol, to: Protocol) -> Option<Converter> {
         let (_, _, plugin) = self.converters.iter().find(|(f, t, p)| (*f, *t) == (from, to) && !p.stopped())?;
@@ -778,9 +839,13 @@ impl Plugins {
     pub fn idle_converter(&self, from: Protocol) -> Option<String> {
         let mut known = self.known().into_iter();
         let idle = |id: &str| self.running(id).is_err();
+        let language = self.core.language();
         known
             .find(|m| m.pairs.iter().any(|(f, t)| *f == from && t != f) && idle(&m.id))
-            .map(|m| m.name["zh"].as_str().map_or_else(|| m.id.clone(), str::to_owned))
+            .map(|m| {
+                let name = m.name[language.as_str()].as_str().or_else(|| m.name["zh"].as_str());
+                name.map_or_else(|| m.id.clone(), str::to_owned)
+            })
     }
 
     /// 在写线程上、一批请求共用的事务里调用。
@@ -802,27 +867,30 @@ impl Plugins {
         let protocols: Vec<u8> = record.tries.iter().map(|t| t.protocol as u8).collect();
         let officials: Vec<Str<'_>> =
             record.tries.iter().map(|t| t.official.as_deref().map_or(Str::NONE, Str::from)).collect();
+        let contexts: Vec<u64> = record.tries.iter().map(|t| t.context).collect();
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
         // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
         let everyone = record.origin.is_client();
-        let asked = |p: &&Arc<Instance>| !late || p.id() == PRICES || p.manifest.late_costs;
+        let asked = |p: &&Arc<Instance>| !late || p.id() == PRICES;
         let wants = |p: &&Arc<Instance>| !p.stopped() && (everyone || p.manifest.plugin_requests);
         for plugin in self.record.iter().filter(asked).filter(wants) {
             let Some(hook) = plugin.vtable.record else { continue };
-            let view =
-                view::record(record, &request, (tries, &protocols, &officials), plugin.manifest.needs_body(), late);
+            let each = (tries, &*protocols, &*officials, &*contexts);
+            let view = view::record(record, &request, each, plugin.manifest.needs_body(), late);
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
             });
             let saved = called
-                .map(|_| ())
                 .and_then(|()| self.core.save(&plugin.manifest, tx, sink.ops).inspect_err(|why| plugin.complain(why)));
             match saved {
                 Ok(()) => done.unbilled &= plugin.id() != PRICES,
-                Err(reason) => done.errors.push(PluginError { plugin: plugin.id().to_owned(), reason }),
+                Err(why) => {
+                    let reason = worded(plugin, &why);
+                    done.errors.push(PluginError { plugin: plugin.id().to_owned(), reason });
+                }
             }
         }
         done
@@ -842,16 +910,11 @@ impl Plugins {
                 let Op::Result(list) = op else { continue };
                 match serde_json::from_value::<Vec<Model>>(list) {
                     Ok(list) => all.extend(list),
-                    Err(e) => plugin.complain(&format!("型号列表读不懂：{e}")),
+                    Err(e) => plugin.complain(&coded(Said::new("error.plugin.bad_models").with("detail", e.to_string()))),
                 }
             }
         }
         all
-    }
-
-    /// 有启用的插件要参与选账号。
-    pub fn picks(&self) -> bool {
-        self.pick.iter().any(|p| !p.stopped())
     }
 
     /// 有启用的插件要在选路前读完整的请求正文，转发要先收完再选路。
@@ -883,7 +946,6 @@ impl Plugins {
         self.pick = using(hook::PICK);
         self.outbound = using(hook::OUTBOUND);
         self.head = using(hook::HEAD);
-        self.end = using(hook::END);
         let converters = using(hook::CONVERT);
         self.converters = converters
             .iter()
@@ -906,6 +968,8 @@ pub struct Opening<'a> {
     pub quirks: &'a str,
     pub model: &'a str,
     pub body: &'a [u8],
+    /// 价表对 `model` 的说法。
+    pub about: elaina_plugin::About,
 }
 
 impl Converter {
@@ -915,19 +979,18 @@ impl Converter {
     }
 
     /// 出了错但请求照走，记在插件上给用户看。
-    pub fn complain(&self, why: &str) {
-        self.0.complain(why);
+    pub fn complain(&self, why: &Said) {
+        self.0.complain(&coded(why.clone()));
     }
 
     /// 返回发给上游的正文和这次转换的状态。出错表示这个请求转不了（R14）。
-    pub fn open(&self, opening: &Opening<'_>) -> Result<(Bytes, Conversion), String> {
+    pub fn open(&self, opening: &Opening<'_>) -> Result<(Bytes, Conversion), Said> {
         let plugin = &self.0;
-        let open = plugin.vtable.convert_open.ok_or("插件没有转换功能")?;
+        let open = plugin.vtable.convert_open.ok_or_else(|| Said::new("error.plugin.no_convert"))?;
         let timed = sampled(opening.req.id);
         let shown = view::Shown::new(&opening.req.headers, plugin.core().known());
         let request = view::request(opening.req, shown.headers(), &[]);
         let view = elaina_plugin::ConvertView {
-            size: size_of::<elaina_plugin::ConvertView<'_>>() as u32,
             from: opening.from as u8,
             to: opening.to as u8,
             stream: u8::from(opening.stream),
@@ -935,13 +998,15 @@ impl Converter {
             quirks: opening.quirks.into(),
             model: opening.model.into(),
             body: Str::new(opening.body),
+            about: opening.about,
         };
         let mut sink = Sink::new(allow::CONVERT);
         let mut state = ptr::null_mut();
         plugin.call(&mut sink, timed, true, |this, out| {
             state = open(this, &view, out);
             if state.is_null() { status::FAILED } else { status::OK }
-        })?;
+        })
+        .map_err(|why| Said::new("error.detail").with("detail", worded(plugin, &why)))?;
         let mut conversion =
             Conversion { plugin: plugin.clone(), state, sink, losses: Vec::new(), timed, broken: false };
         let mut parts = Vec::new();
@@ -972,15 +1037,16 @@ unsafe impl Sync for Conversion {}
 
 impl Conversion {
     /// `kind` 见 `elaina_plugin::event`。要发给客户端的字节追加到 `out`。出错后不能再用。
-    pub fn event(&mut self, kind: u8, name: &str, data: &[u8], out: &mut Vec<Bytes>) -> Result<(), String> {
-        let hook = self.plugin.vtable.convert_event.filter(|_| !self.broken).ok_or("转换已经中断")?;
+    pub fn event(&mut self, kind: u8, name: &str, data: &[u8], out: &mut Vec<Bytes>) -> Result<(), Said> {
+        let hook = self.plugin.vtable.convert_event.filter(|_| !self.broken);
+        let hook = hook.ok_or_else(|| Said::new("attempt.convert_stopped"))?;
         let state = self.state;
         let called = self.plugin.call(&mut self.sink, self.timed, true, |this, sink| {
             hook(this, state, kind, name.into(), Str::new(data), sink)
         });
         if let Err(why) = called {
             self.broken = true;
-            return Err(why);
+            return Err(Said::new("error.detail").with("detail", worded(&self.plugin, &why)));
         }
         self.take(out);
         Ok(())
@@ -1007,7 +1073,7 @@ impl Drop for Conversion {
         if let Some(close) = self.plugin.vtable.convert_close
             && close(self.plugin.this, self.state) != status::OK
         {
-            self.plugin.complain("结束转换时内部出错");
+            self.plugin.complain(&coded(Said::new("error.plugin.close")));
         }
     }
 }

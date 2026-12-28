@@ -1,28 +1,29 @@
 //! 四种协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
-#![cfg(all(feature = "ft-cost", feature = "ft-key-budget"))]
+#![cfg(feature = "cost")]
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use elaina_plugin::outcome;
 use elainahub::Gateway;
 use elainahub::config::FeatureConfig;
-use elainahub::cost::{self, CostState};
-use elainahub::parse::{Parsed, parse};
+use elainahub::forward::upstream::http_client;
 use elainahub::plugins::Plugins;
-use elainahub::redact::HeaderRules;
+use elainahub::said::Said;
 use elainahub::secrets::Secrets;
-use elainahub::sqlite::{Db, DbError};
 use elainahub::store::Store;
+use elainahub::store::cost::{self, CostState};
+use elainahub::store::parse::{Parsed, parse};
+use elainahub::store::redact::HeaderRules;
+use elainahub::store::sqlite::{Db, DbError};
 use elainahub::types::{
-    Protocol, ReqFacts, RequestFilter, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
+    CompactKind, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
     UsageState,
 };
-use elainahub::upstream::http_client;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http_body_util::BodyExt;
@@ -76,6 +77,10 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         partial: false,
         turnstate_removed: false,
         losses: Vec::new(),
+        upstream_ws: false,
+        ws_conn: 0,
+        ws_fallback: 0,
+        ws_error: None,
     });
     record
 }
@@ -204,7 +209,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     const SURCHARGE: &str = "/models/claude-haiku-5-5/more/0/in";
     const OVER: &str = "/models/claude-haiku-5-5/more/0/over";
     type Change = fn(&str, &Value) -> Option<(String, Value)>;
-    let built: Value = serde_json::from_str(include_str!("../assets/prices.json")).expect("prices");
+    let built: Value = serde_json::from_str(include_str!("../plugins/cost/prices.json")).expect("prices");
     let price = |all: &Value, at: &str| all.pointer(at).and_then(Value::as_f64);
     let [old, surcharge, over] = [PRICE, SURCHARGE, OVER].map(|at| price(&built, at).expect("price"));
     let feeds = dir.join("feeds");
@@ -260,17 +265,18 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         let gateway = start();
         let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
         assert_eq!(price(&got, at), Some(used), "{n} {at}");
-        assert_eq!(got["error"] == "", fine, "{n} {}", got["error"]);
+        assert_eq!(got["error"].is_null(), fine, "{n} {}", got["error"]);
         gateway.shutdown();
     }
     // 最后那份还存着。用户确认了千倍价，就用它，重启也不变回去。
     let gateway = start();
     let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
-    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、低谷时段、分段价。
+    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、低谷时段、分段价、下线日期。
     let want = json!({
         "gpt-99": {
             "vendor": "openai", "in": 5.0, "write": 6.25, "out": 30.0,
-            "more": [{"tier": "priority", "over": 272_000, "in": 20.0, "out": 90.0}]
+            "more": [{"tier": "priority", "over": 272_000, "in": 20.0, "out": 90.0}],
+            "about": [0, 0, 0, 0, 0, 0, "2999-01-01"]
         },
         "claude-opus-99": {
             "vendor": "anthropic", "in": 4.0, "write": 5.0, "write_1h": 8.0, "out": 20.0,
@@ -305,9 +311,9 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     future["updated"] = "2099-01-01".into();
     future["models"]["gpt-5.2"]["in"] = (old * 2.0).into();
     *site.lock().expect("site") = gzip(&good.to_string());
-    std::fs::write(feeds.join("ft-cost.prices.data"), future.to_string()).expect("data");
+    std::fs::write(feeds.join("cost.prices.data"), future.to_string()).expect("data");
     let note = json!({"url": format!("{base}{PATH}"), "fetched_ms": 1}).to_string();
-    std::fs::write(feeds.join("ft-cost.prices.json"), note).expect("note");
+    std::fs::write(feeds.join("cost.prices.json"), note).expect("note");
     let gateway = start();
     let got = ask(&rt, &gateway, "GET", "/api/prices", String::new());
     assert_eq!(price(&got, PRICE), Some(old));
@@ -339,7 +345,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
         "discovery": {
             "base_url": "http://127.0.0.1:9", "vendor": "other", "models": folded.map(|(sent, _)| sent), "quota": [],
             "hidden_tokens": null, "latency_ms": null, "checked_at_ms": 0,
-            "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": ""}]
+            "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": {"key": "detect.manual"}}]
         }
     });
     ask("POST", "/api/upstreams", channel.to_string());
@@ -364,15 +370,14 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // SAFETY: CI 让每个测试各占一个进程，这时还没有别的线程读环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", &base) };
     let secrets = Secrets::new().map(Arc::new).expect("secrets");
-    let rules = HeaderRules::from_feature(None).expect("rules");
+    let rules = HeaderRules::default();
     let prices = json!({"by-hand": "3/15/0.3/3.75/6", "tiny": "0.0015/0.0025/0.0005"});
     let settings = json!({"prices": prices}).as_object().expect("object").clone();
     let feature = FeatureConfig { enabled: Some(true), settings, ..FeatureConfig::default() };
     let dir = super::tmp().join(format!("cost-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let load = |feature: &FeatureConfig| {
-        let budget = FeatureConfig { enabled: Some(true), ..FeatureConfig::default() };
-        let all = BTreeMap::from([("ft-cost".to_owned(), feature.clone()), ("ft-key-budget".to_owned(), budget)]);
+        let all = BTreeMap::from([("cost".to_owned(), feature.clone())]);
         let plugins = Plugins::load(&dir, &all);
         plugins.attach(secrets.clone());
         plugins
@@ -383,8 +388,8 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // 写错的手写价：写盘前就拒收；程序启动时配置里已经是错的，按默认设置照常运行，不能停掉计价。
     let mut bad = feature.clone();
     bad.settings = json!({"prices": {"by-hand": "abc"}}).as_object().expect("object").clone();
-    assert!(plugins.try_settings(&BTreeMap::from([("ft-cost".to_owned(), bad.clone())])).is_err());
-    assert!(load(&bad).views().iter().any(|one| one.id == "ft-cost" && one.stopped.is_empty()));
+    assert!(plugins.try_settings(&BTreeMap::from([("cost".to_owned(), bad.clone())])).is_err());
+    assert!(load(&bad).views().iter().any(|one| one.id == "cost" && one.stopped.is_none()));
     let save = |parsed: &Parsed| {
         let errors = db.transaction(|tx| Ok(plugins.record(parsed, tx).errors)).expect("transaction");
         assert!(errors.is_empty(), "{errors:?}");
@@ -405,15 +410,19 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
                 "output_tokens_details":{"reasoning_tokens":40}}}}"#],
             3_450_000,
         ),
-        // 10×3 + 2000×0.3 + 200×3.75 + 100×6 + 200×15 = 4980
+        // 10×3 + 2000×0.3 + 200×3.75 + 100×6 + 200×15 = 4980，
+        // 加上总数里没有的压缩那一轮 180000×3 + 3500×15 = 592500，一共 597480
         (
             &[
                 r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":2000,
                 "cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":200,
                 "ephemeral_1h_input_tokens":100},"output_tokens":1}}}"#,
-                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":200}}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":200,
+                "iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},
+                {"type":"message","input_tokens":10,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,
+                "output_tokens":200}]}}"#,
             ],
-            4_980_000,
+            597_480_000,
         ),
         // 1000×3 + 200×0.3 + (80+20)×15 = 4560
         (
@@ -440,7 +449,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let again = parse(record(10, "by-hand", samples[0].0, &plugins), &secrets, &rules);
     let failed = db.transaction(|tx| {
         assert!(plugins.record(&again, tx).errors.is_empty());
-        Err::<(), _>(DbError::new(13, "磁盘满"))
+        Err::<(), _>(DbError::new(13, Said::new("error.detail").with("detail", "磁盘满")))
     });
     assert!(failed.is_err());
     assert_eq!((hourly("n"), hourly("cost_nano")), (5, total));
@@ -470,7 +479,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     drop(db);
 
     // 从写进日志库到接口读出来：账单各行加起来就是那个请求的钱，按小时、模型、渠道汇总也都等于各请求之和。
-    let table: Value = serde_json::from_str(include_str!("../assets/prices.json")).expect("prices");
+    let table: Value = serde_json::from_str(include_str!("../plugins/cost/prices.json")).expect("prices");
     let long = |(name, entry): (&String, &Value)| Some((name.clone(), entry["more"][0]["over"].as_u64()?));
     let (long, over) = table["models"].as_object().expect("models").iter().find_map(long).expect("over");
     let event = format!(
@@ -506,14 +515,16 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     store.submit(held);
     run("DROP TRIGGER broken");
     let missing = || {
-        let total = store.read(|db| cost::since(db, &plugins, 0)).expect("since").expect("on");
+        let mut hours = Vec::new();
+        let all = (0, i64::MAX);
+        store.read(|db| cost::usage(db, &plugins, UsageBy::Hour, all, &|key| key, &mut hours)).expect("usage");
         let one = store.read(|db| cost::of(db, &plugins, &[id])).expect("of")[&id];
-        (total.unpriced, one.state)
+        (hours.iter().filter_map(|r| r.unpriced).sum::<u64>(), one.state)
     };
     assert_eq!(missing(), (2, CostState::Unpriced));
     // 花费插件自己的页面（按天那张表）也要说少了几个。
     let page = |store: &Store| {
-        let page = store.read(|db| Ok(plugins.view("ft-cost", 5, 0, 0, db))).expect("read").expect("page");
+        let page = store.read(|db| Ok(plugins.view("cost", 4, 0, 0, db))).expect("read").expect("page");
         page["rows"].as_array().expect("rows").iter().map(|row| row[3].as_i64().expect("unpriced")).sum::<i64>()
     };
     assert_eq!(page(&store), 2);
@@ -526,34 +537,13 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(page(&store), 1);
     store.close();
 
-    // 补算出来的钱也要加到密钥的累计里，不然能超过上限。预算按现在的日期记，所以这个请求是现在的。
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_millis() as i64;
-    let late = dir.join("budget");
-    std::fs::create_dir_all(&late).expect("dir");
-    let store2 = Store::open(&late, secrets.clone()).expect("store");
-    store2.configure(StorageConfig::default(), HeaderRules::from_feature(None).expect("rules"), plugins.clone());
-    let run = |sql: &'static str| store2.write(move |tx| tx.exec(sql)).expect("sql");
-    let used = || {
-        let sql = "SELECT n, cost_nano, unpriced FROM ft_key_budget";
-        store2.read(|db| db.rows(sql, &[], |r| (r.int(0), r.int(1), r.int(2)))).expect("budget")
-    };
-    run("CREATE TRIGGER broken BEFORE INSERT ON ft_cost BEGIN SELECT RAISE(ABORT, 'broken'); END");
-    store2.submit(record((now - 1_800_000_000_000) as u64, "by-hand", samples[0].0, &plugins));
-    run("DROP TRIGGER broken");
-    assert_eq!(used(), [(1, 0, 1)]);
-    store2.clean();
-    let started = Instant::now();
-    while used() != [(1, samples[0].1, 0)] {
-        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", used());
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    store2.close();
-
     let nano = |usd: f64| (usd * 1e9).round() as i64;
-    let page = RequestFilter { limit: 100, ..RequestFilter::default() };
-    let mut items = store.list(&page).expect("list");
+    let page = RequestQuery { limit: 100, ..RequestQuery::default() };
+    let mut items = store.search(&page).expect("list");
     store.read(|db| cost::fill(db, &plugins, &mut items)).expect("fill");
     assert_eq!(items.len(), count);
+    let compact: Vec<_> = items.iter().filter_map(|r| r.compact).map(|c| (c.kind, c.before, c.out)).collect();
+    assert_eq!(compact, [(CompactKind::Inline, 180_000, 3500)]);
     let mut spent = 0;
     let mut notes = String::new();
     for item in &items {
@@ -563,14 +553,14 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         assert_eq!(sum, nano(item.cost_usd.unwrap_or_default()), "{bill:?}");
         assert_eq!(item.cost_usd.is_none(), item.cost_state == CostState::Unpriced, "{item:?}");
         spent += sum;
-        bill.iter().for_each(|one| notes.push_str(one["note"].as_str().expect("note")));
+        bill.iter().for_each(|one| notes.push_str(&one["note"].to_string()));
     }
     assert_eq!(items.iter().filter(|r| r.cost_state == CostState::Unpriced).count(), 1);
     assert_eq!((nano(items[0].cost_usd.expect("moved")), nano(items[1].cost_usd.expect("tiny"))), (5_340_000, 5));
-    assert!(notes.contains("长上下文价、事后补算（"), "{notes}");
+    assert!(notes.contains("\"bill.long_context\"") && notes.contains("\"bill.late\""), "{notes}");
     // 两个写法归到同一个名字，并成一行。
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
-    for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Client] {
+    for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {
         let range = (items[0].time_ms - HOUR, items[0].time_ms);
         let mut rows = store.usage(by, range, &rename).expect("usage");
         store.read(|db| cost::usage(db, &plugins, by, range, &rename, &mut rows)).expect("cost");

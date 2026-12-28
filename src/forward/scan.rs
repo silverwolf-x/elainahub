@@ -1,0 +1,734 @@
+//! 请求正文和响应事件的扫描。只找需要的字段，不建 JSON 树。
+use std::ops::Range;
+
+use elaina_plugin::{class, operation};
+use hyper::HeaderMap;
+use memchr::{memchr2, memmem};
+use serde_json::Value;
+
+use crate::secrets::Secrets;
+use crate::types::{CompactKind, ReqFacts, RequestState};
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// `open` 指向开引号，返回闭引号下标。
+fn string_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    loop {
+        i += memchr2(b'"', b'\\', b.get(i..)?)?;
+        if b[i] == b'"' {
+            return Some(i);
+        }
+        i += 2;
+    }
+}
+
+/// 返回从 `i` 开始的值之后的下标。
+fn value_end(b: &[u8], mut i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    loop {
+        match *b.get(i)? {
+            b'"' => {
+                i = string_end(b, i)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                if depth <= 1 {
+                    return Some(if depth == 0 { i } else { i + 1 });
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// 数组里每一项的原文。不是数组就是空的。
+pub(crate) fn items(array: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    if array.first() != Some(&b'[') {
+        return found;
+    }
+    let mut i = skip_ws(array, 1);
+    while array.get(i).is_some_and(|b| *b != b']') {
+        let Some(end) = value_end(array, i) else { break };
+        found.push(array[i..end].trim_ascii_end());
+        i = skip_ws(array, end);
+        if array.get(i) != Some(&b',') {
+            break;
+        }
+        i = skip_ws(array, i + 1);
+    }
+    found
+}
+
+/// 文字类字段最多看这么多字节。算会话和前缀都只用开头。
+const CAP: usize = 4096;
+/// 比它长的键不是我们要找的。
+const LONGEST_KEY: usize = 64;
+const MAX_DEPTH: usize = 8;
+
+/// 压缩请求里，最后一条用户消息或系统提示词的一段用它开头。只比开头：用户贴的日志里也可能有这句话。
+/// 出处见 `docs/design/notes/compaction-others.md` 和 magpie `internal/gateway/compacting.go`。
+const COMPACTING: [&[u8]; 16] = [
+    // Claude Code 2.1
+    b"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.",
+    // 旧版 Claude Code、Roo Code、旧版 OpenCode
+    b"You are a helpful AI assistant tasked with summarizing conversations",
+    // Codex 本地压缩
+    b"You are performing a CONTEXT CHECKPOINT COMPACTION.",
+    // OpenCode
+    b"You are a context summarization agent.",
+    // Pi
+    b"You are a context summarization assistant.",
+    // Gemini CLI
+    b"You are a specialized system component responsible for distilling chat history",
+    // Qwen Code
+    b"You are the component that summarizes a conversation when",
+    // Kimi Code
+    b"You are a helpful assistant that compacts conversation context.",
+    // Minis
+    b"You are a context compaction engine. Your summary will REPLACE the original messages",
+    b"Compact this conversation into a context summary:",
+    // Alma
+    b"You are compacting a long conversation so it can continue WITHOUT losing context.",
+    b"You are UPDATING an existing conversation summary with new activity so the conversation can continue",
+    b"Merge the previous summary with the new conversation.",
+    // DeepSeek Harness
+    b"You are now acting as a compaction engine for this AI coding assistant.",
+    // Cline
+    b"Summarize the provided coding session into a concise continuation note",
+    // Crush
+    b"You are writing the checkpoint for a coding session",
+];
+
+fn compacting(text: &[u8]) -> bool {
+    let text = text.trim_ascii_start();
+    COMPACTING.iter().any(|opening| text.starts_with(opening))
+}
+
+/// 请求的类别，写法和 Claude Code 自报的相同。
+pub(crate) static CLASSES: [(&str, u8); 6] = [
+    ("main", class::MAIN),
+    ("subagent", class::SUBAGENT),
+    ("workflow", class::WORKFLOW),
+    ("compaction", class::COMPACTION),
+    ("auxiliary", class::AUXILIARY),
+    ("unknown", class::UNKNOWN),
+];
+
+pub(crate) fn class_name(code: u8) -> &'static str {
+    CLASSES.iter().find(|(_, one)| *one == code).map_or("unknown", |(name, _)| *name)
+}
+
+/// 定下请求的类别，和它是不是一次压缩。先信客户端自报的，没有再看正文。`body` 在正文收完之前是空的。O(头长度)。
+pub(crate) fn mark(req: &mut RequestState, body: Option<CompactKind>) {
+    let header = |name: &str| req.headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
+    let codex = || member(req.headers.get("x-codex-turn-metadata")?.as_bytes(), "request_kind");
+    let told = header("x-claude-code-request-class").and_then(|told| CLASSES.iter().find(|(name, _)| *name == told));
+    let stated = match (codex(), header("x-openai-subagent")) {
+        _ if told.is_some() => told.map(|(_, code)| *code),
+        _ if header("x-deepseek-harness-compact").is_some() => Some(class::COMPACTION),
+        (Some(b"\"compaction\""), _) | (_, Some("compact")) => Some(class::COMPACTION),
+        (Some(b"\"memory\""), _) | (_, Some("memory_consolidation")) => Some(class::AUXILIARY),
+        (_, Some(_)) => Some(class::SUBAGENT),
+        (Some(b"\"turn\"" | b"\"prewarm\""), None) => Some(class::MAIN),
+        _ => None,
+    }
+    .filter(|code| *code != class::UNKNOWN);
+    let compact = match (req.operation, body, stated) {
+        (operation::COMPACT, ..) | (operation::GENERATE, Some(CompactKind::Remote), _) => Some(CompactKind::Remote),
+        (operation::GENERATE, _, Some(class::COMPACTION)) => Some(CompactKind::Prompt),
+        (operation::GENERATE, body, None) => body,
+        _ => None,
+    };
+    let child = header("x-claude-code-agent-id").is_some();
+    req.class = match stated {
+        _ if compact.is_some() => class::COMPACTION,
+        Some(code) => code,
+        None if child => class::SUBAGENT,
+        None => class::UNKNOWN,
+    };
+    req.facts.compact = compact;
+}
+
+/// 一个值在请求里的位置。四种协议共用一张表，字段名没有冲突。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Slot {
+    #[default]
+    Skip,
+    Root,
+    Model,
+    Stream,
+    Effort,
+    Tier,
+    TopP,
+    CacheKey,
+    UserId,
+    Role,
+    Metadata,
+    /// 装着强度的对象。
+    Reasoning,
+    Generation,
+    System,
+    Messages,
+    Message,
+    /// Responses 的 `input` 里每一项的类型。
+    ItemType,
+    Text,
+}
+
+impl Slot {
+    fn child(self, key: &[u8]) -> Slot {
+        match (self, key) {
+            // 有的上游认字段名不分大小写。
+            (Slot::Root, key) if key.eq_ignore_ascii_case(b"model") => Slot::Model,
+            (Slot::Root, b"stream") => Slot::Stream,
+            (Slot::Root, b"reasoning_effort") => Slot::Effort,
+            (Slot::Root, b"service_tier") => Slot::Tier,
+            (Slot::Root, b"top_p") => Slot::TopP,
+            (Slot::Root, b"prompt_cache_key") => Slot::CacheKey,
+            (Slot::Root, b"metadata") => Slot::Metadata,
+            (Slot::Root, b"reasoning" | b"output_config") => Slot::Reasoning,
+            (Slot::Root, b"generationConfig" | b"generation_config") => Slot::Generation,
+            (Slot::Root, b"system" | b"instructions" | b"systemInstruction" | b"system_instruction") => Slot::System,
+            (Slot::Root, b"messages" | b"input" | b"contents") => Slot::Messages,
+            (Slot::Metadata, b"user_id") => Slot::UserId,
+            (Slot::Reasoning, b"effort" | b"thinkingLevel") => Slot::Effort,
+            (Slot::Generation, b"topP") => Slot::TopP,
+            (Slot::Generation, b"thinkingConfig") => Slot::Reasoning,
+            (Slot::System, b"text" | b"content" | b"parts") => Slot::System,
+            (Slot::Message, b"role") => Slot::Role,
+            (Slot::Message, b"type") => Slot::ItemType,
+            (Slot::Message, b"text" | b"content" | b"parts") | (Slot::Text, b"text") => Slot::Text,
+            _ => Slot::Skip,
+        }
+    }
+
+    fn element(self) -> Slot {
+        match self {
+            Slot::Messages => Slot::Message,
+            Slot::System | Slot::Text => self,
+            _ => Slot::Skip,
+        }
+    }
+
+    fn opens(self, object: bool) -> bool {
+        match self {
+            Slot::Root | Slot::Metadata | Slot::Reasoning | Slot::Generation | Slot::Message => object,
+            Slot::Messages => !object,
+            Slot::System | Slot::Text => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum At {
+    #[default]
+    Value,
+    /// 数组刚打开，可能马上关上。
+    First,
+    Key,
+    KeyText,
+    Colon,
+    Text,
+    Scalar,
+    After,
+    /// 在不关心的对象或数组里，只数括号。
+    Nested,
+    End,
+}
+
+/// 请求正文的一遍增量扫描。跨块保留状态，每个字节只看一次，不建 JSON 树。
+/// 时间 O(正文)，额外空间不超过几段 4 KiB 的文字。
+#[derive(Default)]
+pub struct Scan {
+    at: At,
+    slot: Slot,
+    stack: [(Slot, bool); MAX_DEPTH],
+    depth: usize,
+    nested: usize,
+    escaped: bool,
+    offset: usize,
+    /// 当前字符串或标量的起点。
+    start: usize,
+    text: Vec<u8>,
+    /// Gemini 的模型在网址里，正文里的 `model` 不管。
+    ignore_model: bool,
+    model: Option<(String, Range<usize>)>,
+    stream: bool,
+    effort: Option<Box<str>>,
+    tier: Option<Box<str>>,
+    top_p: Option<f64>,
+    cache_key: Vec<u8>,
+    user_id: Vec<u8>,
+    system: Vec<u8>,
+    /// 首条用户消息的文字。
+    first: Vec<u8>,
+    first_done: bool,
+    /// 正在看的这条消息。
+    turn: Vec<u8>,
+    role: Box<str>,
+    /// 这条消息里有一段是压缩的开头句子。
+    said: bool,
+    /// 最后一条用户消息、系统提示词里有压缩的开头句子。
+    asked: bool,
+    told: bool,
+    /// 最后一项是 `compaction_trigger`。
+    trigger: bool,
+    head: Vec<u8>,
+}
+
+fn push_capped(into: &mut Vec<u8>, bytes: &[u8]) {
+    let room = CAP.saturating_sub(into.len());
+    into.extend_from_slice(&bytes[..bytes.len().min(room)]);
+}
+
+/// 扫不在意的结构时要停下来的字节。
+const STOPS: [bool; 256] = {
+    let mut stops = [false; 256];
+    let mut i = 0;
+    while i < 5 {
+        stops[b"\"{}[]"[i] as usize] = true;
+        i += 1;
+    }
+    stops
+};
+
+impl Scan {
+    pub fn new(ignore_model: bool) -> Scan {
+        Scan { slot: Slot::Root, ignore_model, ..Scan::default() }
+    }
+
+    /// 模型名，以及它在正文里的字节范围（不含引号）。
+    pub fn model(&self) -> Option<&(String, Range<usize>)> {
+        self.model.as_ref()
+    }
+
+    pub fn stream(&self) -> bool {
+        self.stream
+    }
+
+    /// 出错表示这个请求不能转发，返回给人看的原因。JSON 有别的毛病时静静停下，交给上游去说。
+    pub fn feed(&mut self, b: &[u8]) -> Result<(), &'static str> {
+        push_capped(&mut self.head, b);
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            match self.at {
+                At::End => break,
+                At::Nested => match c {
+                    b'"' => self.at = At::Text,
+                    b'{' | b'[' => self.nested += 1,
+                    b'}' | b']' => {
+                        self.nested -= 1;
+                        if self.nested == 0 {
+                            self.at = At::After;
+                        }
+                    }
+                    _ => {
+                        i += b[i..].iter().position(|c| STOPS[usize::from(*c)]).unwrap_or(b.len() - i);
+                        continue;
+                    }
+                },
+                At::KeyText | At::Text => {
+                    let close = self.close_quote(b, i);
+                    let end = close.unwrap_or(b.len());
+                    if self.at == At::KeyText || self.slot != Slot::Skip {
+                        push_capped(&mut self.text, &b[i..end]);
+                    }
+                    if close.is_none() {
+                        break;
+                    }
+                    i = end;
+                    if self.at == At::KeyText {
+                        self.key()?;
+                    } else if self.nested > 0 {
+                        self.at = At::Nested;
+                    } else {
+                        self.string(self.offset + end)?;
+                        self.at = At::After;
+                    }
+                }
+                At::Scalar => {
+                    let ends = |c: &u8| matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n');
+                    let end = b[i..].iter().position(ends);
+                    push_capped(&mut self.text, &b[i..end.map_or(b.len(), |n| i + n)]);
+                    let Some(n) = end else { break };
+                    self.scalar()?;
+                    self.at = At::After;
+                    i += n;
+                    continue;
+                }
+                _ if matches!(c, b' ' | b'\t' | b'\r' | b'\n') => {}
+                At::First if c == b']' => self.close(),
+                At::Value if self.depth == 0 && c != b'{' => self.at = At::End,
+                At::Value | At::First => {
+                    self.text.clear();
+                    self.start = self.offset + i + 1;
+                    match c {
+                        b'"' => self.at = At::Text,
+                        b'{' | b'[' => self.open(c == b'{')?,
+                        _ => {
+                            self.at = At::Scalar;
+                            continue;
+                        }
+                    }
+                }
+                At::Key => match c {
+                    b'"' => {
+                        self.text.clear();
+                        self.at = At::KeyText;
+                    }
+                    b'}' => self.close(),
+                    _ => self.at = At::End,
+                },
+                At::Colon => self.at = if c == b':' { At::Value } else { At::End },
+                At::After => match c {
+                    b',' => {
+                        let (slot, object) = self.stack[self.depth - 1];
+                        self.at = if object { At::Key } else { At::Value };
+                        self.slot = slot.element();
+                    }
+                    b'}' | b']' => self.close(),
+                    _ => self.at = At::End,
+                },
+            }
+            i += 1;
+        }
+        self.offset += b.len();
+        Ok(())
+    }
+
+    fn close_quote(&mut self, b: &[u8], mut i: usize) -> Option<usize> {
+        while i < b.len() {
+            if std::mem::take(&mut self.escaped) {
+                i += 1;
+                continue;
+            }
+            i += memchr2(b'"', b'\\', &b[i..])?;
+            if b[i] == b'"' {
+                return Some(i);
+            }
+            self.escaped = true;
+            i += 1;
+        }
+        None
+    }
+
+    fn open(&mut self, object: bool) -> Result<(), &'static str> {
+        self.model_is_text()?;
+        if self.slot == Slot::Message {
+            self.trigger = false;
+        }
+        if self.slot.opens(object) && self.depth < MAX_DEPTH {
+            self.stack[self.depth] = (self.slot, object);
+            self.depth += 1;
+            self.at = if object { At::Key } else { At::First };
+            self.slot = self.slot.element();
+        } else {
+            self.slot = Slot::Skip;
+            self.nested = 1;
+            self.at = At::Nested;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.depth -= 1;
+        let (slot, _) = self.stack[self.depth];
+        if slot == Slot::Message {
+            self.end_turn();
+        }
+        self.at = if self.depth == 0 { At::End } else { At::After };
+    }
+
+    fn end_turn(&mut self) {
+        let turn = std::mem::take(&mut self.turn);
+        let said = std::mem::take(&mut self.said);
+        // Gemini 的单轮请求可以不写 role。
+        match &*std::mem::take(&mut self.role) {
+            "user" | "" => {
+                self.asked = said;
+                if !turn.is_empty() && !self.first_done {
+                    self.first = turn;
+                    self.first_done = true;
+                }
+            }
+            "system" | "developer" => {
+                self.told |= said;
+                push_capped(&mut self.system, &turn);
+            }
+            _ => self.asked = false,
+        }
+    }
+
+    fn model_is_text(&self) -> Result<(), &'static str> {
+        if self.slot == Slot::Model { Err("attempt.model_not_text") } else { Ok(()) }
+    }
+
+    fn key(&mut self) -> Result<(), &'static str> {
+        self.at = At::Colon;
+        let (parent, _) = self.stack[self.depth - 1];
+        self.slot = if self.text.len() > LONGEST_KEY {
+            Slot::Skip
+        } else if self.text.contains(&b'\\') {
+            self.decoded().map_or(Slot::Skip, |key| parent.child(key.as_bytes()))
+        } else {
+            parent.child(&self.text)
+        };
+        if self.slot == Slot::Model {
+            if self.ignore_model {
+                self.slot = Slot::Skip;
+            } else if self.model.is_some() {
+                // 网关按一个转发、上游按另一个执行，权限和账单就都错了。
+                return Err("attempt.model_twice");
+            }
+        }
+        Ok(())
+    }
+
+    fn decoded(&self) -> Option<String> {
+        if !self.text.contains(&b'\\') {
+            return std::str::from_utf8(&self.text).ok().map(str::to_owned);
+        }
+        serde_json::from_slice(&[b"\"", &self.text[..], b"\""].concat()).ok()
+    }
+
+    /// `end` 是闭引号的位置。
+    fn string(&mut self, end: usize) -> Result<(), &'static str> {
+        match self.slot {
+            Slot::Model => {
+                if end - self.start > CAP {
+                    return Err("attempt.model_long");
+                }
+                let name = self.decoded().ok_or("attempt.model_bad_text")?;
+                self.model = Some((name, self.start..end));
+            }
+            Slot::Effort => self.effort = self.decoded().map(String::into_boxed_str),
+            Slot::Tier => self.tier = self.decoded().map(String::into_boxed_str),
+            Slot::Role => self.role = self.decoded().unwrap_or_default().into_boxed_str(),
+            Slot::CacheKey => self.cache_key.clone_from(&self.text),
+            Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
+            Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
+            Slot::System => {
+                self.told |= compacting(&self.text);
+                push_capped(&mut self.system, &self.text);
+            }
+            Slot::Text => {
+                self.said |= compacting(&self.text);
+                // 会话只用第一条用户消息和它前面的来算。
+                if !self.first_done {
+                    push_capped(&mut self.turn, &self.text);
+                }
+            }
+            // Responses 的 input 可以直接是一句话。
+            Slot::Messages if !self.first_done => {
+                self.asked = compacting(&self.text);
+                self.first.clone_from(&self.text);
+                self.first_done = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn scalar(&mut self) -> Result<(), &'static str> {
+        self.model_is_text()?;
+        match self.slot {
+            Slot::Stream => self.stream = self.text == b"true",
+            Slot::TopP => self.top_p = std::str::from_utf8(&self.text).ok().and_then(|t| t.parse().ok()),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 正文是不是一次压缩。收完后才准。
+    pub fn compaction(&self) -> Option<CompactKind> {
+        if self.trigger {
+            Some(CompactKind::Remote)
+        } else {
+            (self.asked || self.told).then_some(CompactKind::Prompt)
+        }
+    }
+
+    /// 正文收完后调用。
+    pub fn facts(&self, secrets: &Secrets) -> ReqFacts {
+        let (session, session_known) = self.session(secrets);
+        ReqFacts {
+            effort: self.effort.clone(),
+            tier: self.tier.clone(),
+            top_p: self.top_p,
+            session,
+            session_known,
+            prefix: if self.head.len() < CAP { 0 } else { secrets.fingerprint(&self.head) },
+            compact: None,
+        }
+    }
+
+    /// 会话的 HMAC，和它是不是客户端写明的。
+    fn session(&self, secrets: &Secrets) -> (u64, bool) {
+        if let Some(id) = session_of(&self.user_id) {
+            return (secrets.fingerprint(id.as_bytes()), true);
+        }
+        if !self.cache_key.is_empty() {
+            return (secrets.fingerprint(&self.cache_key), true);
+        }
+        if self.system.is_empty() && self.first.is_empty() {
+            return (0, false);
+        }
+        (secrets.fingerprint(&[&self.system[..], b"\0", &self.first].concat()), false)
+    }
+}
+
+/// 转换后的正文里写的强度。O(正文)。
+pub fn effort(body: &[u8]) -> Option<Box<str>> {
+    let mut scan = Scan::new(true);
+    // 只有 `model` 写坏了才会出错，这里不看它。
+    scan.feed(body).ok()?;
+    scan.effort
+}
+
+/// 客户端在头里带来的会话编号，不管是什么客户端。只读，不改头。O(头的个数 + 元数据长度)，不分配。
+pub fn session_header(headers: &HeaderMap) -> Option<&[u8]> {
+    const FIRST: [&str; 4] = ["ah-trace-id", "x-claude-code-session-id", "session-id", "session_id"];
+    const OPENCODE: [&str; 2] = ["x-opencode-session", "x-session-affinity"];
+    let get = |name: &&str| headers.get(*name).map(|v| v.as_bytes().trim_ascii()).filter(|v| !v.is_empty());
+    let codex = || {
+        let id = member(headers.get("x-codex-turn-metadata")?.as_bytes(), "session_id")?;
+        id.strip_prefix(b"\"")?.strip_suffix(b"\"").filter(|id| !id.is_empty())
+    };
+    FIRST.iter().find_map(get).or_else(codex).or_else(|| OPENCODE.iter().find_map(get))
+}
+
+/// 正文还没收时就知道的事实。
+pub fn header_facts(headers: &HeaderMap, secrets: &Secrets) -> ReqFacts {
+    match session_header(headers) {
+        Some(id) => ReqFacts { session: secrets.fingerprint(id), session_known: true, ..ReqFacts::default() },
+        None => ReqFacts::default(),
+    }
+}
+
+/// Claude Code 把会话编号写在 `metadata.user_id` 里，旧版是 `user_…_session_编号`，新版是一段 JSON。
+fn session_of(user_id: &[u8]) -> Option<String> {
+    if user_id.starts_with(b"{") {
+        let value: Value = serde_json::from_slice(user_id).ok()?;
+        return value["session_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+    }
+    let text = std::str::from_utf8(user_id).ok()?;
+    text.rsplit_once("session_").map(|(_, id)| id.to_owned()).filter(|id| !id.is_empty())
+}
+
+/// 从对象里取一个键的值，返回它的原文。不是对象或没有这个键返回 `None`。
+pub fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    let mut i = skip_ws(object, 0);
+    if object.get(i) != Some(&b'{') {
+        return None;
+    }
+    loop {
+        i = skip_ws(object, i + 1);
+        if object.get(i) != Some(&b'"') {
+            return None;
+        }
+        let end = string_end(object, i)?;
+        let found = &object[i + 1..end] == key.as_bytes();
+        let start = skip_ws(object, skip_ws(object, end + 1) + 1);
+        let stop = value_end(object, start)?;
+        if found {
+            return Some(object[start..stop].trim_ascii_end());
+        }
+        i = skip_ws(object, stop);
+        if object.get(i) != Some(&b',') {
+            return None;
+        }
+    }
+}
+
+/// 去掉 Responses 请求里带加密内容的推理条目，其余字节不动。没有可去的返回 `None`。
+/// 压缩条目也是加密的，但它就是对话历史本身，去掉会丢上下文，所以留着。
+pub fn without_encrypted_reasoning(body: &[u8]) -> Option<Vec<u8>> {
+    let input = member(body, "input")?;
+    let all = items(input);
+    let mut kept = all.clone();
+    kept.retain(|item| {
+        !member(item, "encrypted_content").is_some_and(|v| v.starts_with(b"\""))
+            || !member(item, "type").is_some_and(|kind| kind == b"\"reasoning\"")
+    });
+    if kept.len() == all.len() {
+        return None;
+    }
+    let start = input.as_ptr() as usize - body.as_ptr() as usize;
+    Some([&body[..=start], &kept.join(&b","[..]), &body[start + input.len() - 1..]].concat())
+}
+
+/// 每个未转义的 `"key":` 之后值的起始下标。
+fn values_of<'a>(hay: &'a [u8], quoted_key: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    memmem::find_iter(hay, quoted_key).filter_map(move |at| {
+        if at > 0 && hay[at - 1] == b'\\' {
+            return None;
+        }
+        let colon = skip_ws(hay, at + quoted_key.len());
+        (hay.get(colon) == Some(&b':')).then(|| skip_ws(hay, colon + 1))
+    })
+}
+
+/// 某个键的值是不是空的。`null`、`false` 和数字也算空。没有这个键返回 `None`，出现多次时有一处不空就算不空。
+pub fn filled(hay: &[u8], quoted_key: &[u8]) -> Option<bool> {
+    let mut found = None;
+    for start in values_of(hay, quoted_key) {
+        let close = match hay.get(start) {
+            Some(b'"') => b'"',
+            Some(b'[') => b']',
+            Some(b'{') => b'}',
+            _ => {
+                found = Some(false);
+                continue;
+            }
+        };
+        let next = if close == b'"' { start + 1 } else { skip_ws(hay, start + 1) };
+        if hay.get(next) != Some(&close) {
+            return Some(true);
+        }
+        found = Some(false);
+    }
+    found
+}
+
+/// 冒号后面只说明怎么路由、不改变模型的词。别的标签可能是大小，例如 `llama3:8b`，要比较。
+const ROUTING_TAGS: [&str; 9] =
+    ["free", "thinking", "online", "nitro", "floor", "extended", "beta", "exacto", "latest"];
+
+/// 去掉路由前缀，分成名字和标签。
+fn name_and_tag(model: &str) -> (&str, &str) {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let (name, tag) = name.split_once(':').unwrap_or((name, ""));
+    let routing = ROUTING_TAGS.iter().any(|word| tag.eq_ignore_ascii_case(word));
+    (name, if routing { "" } else { tag })
+}
+
+pub fn same_model(requested: &str, reported: &str) -> bool {
+    let ((want, want_tag), (got, got_tag)) = (name_and_tag(requested), name_and_tag(reported));
+    let (want, got) = (want.as_bytes(), got.as_bytes());
+    if !want_tag.eq_ignore_ascii_case(got_tag)
+        || got.len() < want.len()
+        || !got[..want.len()].eq_ignore_ascii_case(want)
+    {
+        return false;
+    }
+    let suffix = &got[want.len()..];
+    suffix.is_empty()
+        || (matches!(suffix[0], b'-' | b'@')
+            && suffix[1..].iter().all(|c| c.is_ascii_digit() || *c == b'-')
+            && suffix.iter().filter(|c| c.is_ascii_digit()).count() >= 3)
+}

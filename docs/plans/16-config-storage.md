@@ -11,6 +11,9 @@ schema = 2
 [server]
 listen = "127.0.0.1:8417"
 replay_unknown = true          # 发出去却不知道结果时，换个地方再发一次
+sticky_minutes = 60            # 会话闲置多少分钟后不再固定账号，0 是关
+quota_percent = 95             # 账号额度用到百分之几就先用别的，0 是关
+retry_empty = false            # 空回复换一家重试，会再次收费
 [[client]]
 id = "default"
 key = "secret:client.default"
@@ -36,7 +39,7 @@ secret = "secret:account.7"
 name = "cheap"
 [[model.tier]]
 targets = [{ upstream = 1, model = "claude-haiku-x", weight = 1 }]
-[feature.ft-affinity]
+[feature.cost]
 enabled = true
 ```
 用数字编号寻址，改名不影响日志和绑定。发现结果（端点、模型列表、余额）是缓存不是配置，放 `discovery.json`，删掉会重新探测。
@@ -66,7 +69,7 @@ enabled = true
 磁盘满：保存失败并显示，旧配置继续。`secrets.dat` 损坏：改名留存，用最近的备份；都不行则启动但所有账号标「请重填」，不清空配置。`secrets.dat` 不见了或坏了，备份又暂时读不出来：不写入，免得盖掉备份，横幅说明原因。两个客户端的密钥相同、预设名不认识、插件的 `use` 不是 `builtin` 或 `dll`：和写错别的字段一样，整份不生效，指出哪一行。两个程序同时开同一目录：第二个拒绝启动（文件锁）。
 
 ## 文件
-`src/config.rs`、`src/secrets.rs`、`src/sqlite.rs`、`src/store.rs`。
+`src/config/mod.rs`、`src/secrets.rs`、`src/store/sqlite.rs`、`src/store/mod.rs`。
 
 ## 验收
 界面改一个字段后，其余字节和注释不变；写入各步骤强杀 100 次，重启都得到完整的旧版或新版；冲突 409；手改错误时旧配置继续服务；v0.1 数据升级后全部渠道可用，重复启动不重复转换；全盘搜不到明文密钥。

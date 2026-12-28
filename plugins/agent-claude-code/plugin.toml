@@ -2,8 +2,9 @@ id = "agent-claude-code"
 version = "0.1.0"
 order = 100
 group = "client"
-name = { zh = "认出 Claude Code", en = "Claude Code" }
-about = { zh = "认出 Claude Code 发来的请求，并给它模型列表。", en = "Recognizes Claude Code requests and gives it a model list." }
+name = { zh = "Claude Code 识别", en = "Claude Code" }
+about = { zh = "识别 Claude Code 请求并向其提供模型列表。", en = "Recognizes Claude Code requests and gives it a model list." }
+off = { zh = "无法识别 Claude Code，且不向其提供模型列表", en = "Claude Code is not recognised and gets no model list" }
 default = true
 
 [[source]]
@@ -11,4 +12,4 @@ repo = "https://github.com/router-for-me/CLIProxyAPI"
 commit = "41c5a700726273757b3b754fea054f6ebc31e68d"
 path = "internal/api/server_routes.go"
 license = "MIT"
-how = { zh = "思路：有 anthropic-version 头或 claude-cli 前缀就给 Anthropic 形状的模型列表", en = "Idea: give the Anthropic-shaped model list to requests with an anthropic-version header or a claude-cli prefix" }
+how = { zh = "参考思路：对带 anthropic-version 头或 claude-cli 前缀的请求返回 Anthropic 格式模型列表", en = "Idea: give the Anthropic-shaped model list to requests with an anthropic-version header or a claude-cli prefix" }

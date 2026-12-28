@@ -1,0 +1,41 @@
+{
+  "name": "elainahub",
+  "id": "io.github.silverwolf-x.elainahub",
+  "theme": "theme.json",
+  "web": {
+    "base": "/"
+  },
+  "capabilities": {
+    "application": true,
+    "windows": {
+      "kinds": [
+        "popup"
+      ],
+      "max": 1
+    },
+    "network": {
+      "http": [
+        {
+          "host": "127.0.0.1",
+          "schemes": [
+            "http"
+          ]
+        }
+      ]
+    },
+    "process": {
+      "env": [
+        "ELAINAHUB_AT",
+        "ELAINAHUB_TICKET",
+        "ELAINAHUB_URL"
+      ]
+    },
+    "clipboard": true,
+    "openUrl": {
+      "schemes": [
+        "https",
+        "http"
+      ]
+    }
+  }
+}

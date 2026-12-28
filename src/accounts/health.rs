@@ -1,8 +1,11 @@
 //! 上游明确给了恢复时间的冷却要跨重启遵守，猜测的不存。见 docs/plans/07-failover-commit.md。
+use std::sync::atomic::Ordering::Relaxed;
+
 use serde_json::json;
 
 use super::cooling::Key;
 use super::{Account, AuthError, Core, Gate, Pool, read};
+use crate::said::Said;
 use crate::now_ms;
 use crate::types::{Cause, HealthRow, Secret};
 
@@ -46,6 +49,17 @@ impl Core {
         if let Some(key) = a.state().stopped_row.take() {
             save(HealthRow { scope: STOPPED.into(), key, until_ms: 0, disabled: false, rule: 0 });
         }
+    }
+
+    /// 解除停用并删掉存下的记录。两件事必须一起做，否则重启后又停用。
+    pub(super) fn revive(&self, a: &Account) {
+        let broken = a.headers().is_err();
+        let mut state = a.state();
+        state.stopped = None;
+        state.refused = 0;
+        a.stopped.store(broken, Relaxed);
+        drop(state);
+        self.save_stopped(a);
     }
 
     /// 把停用状态写成和现在一致：停了就存，恢复了就删。
@@ -93,7 +107,7 @@ impl Pool {
         let now_ms = now_ms();
         for HealthRow { scope, key, until_ms, disabled, rule } in saved {
             if scope == STOPPED {
-                let found = serde_json::from_str::<(u32, u64, Cause, i64, String)>(&key).ok().and_then(
+                let found = serde_json::from_str::<(u32, u64, Cause, i64, Said)>(&key).ok().and_then(
                     |(id, mark, cause, at_ms, why)| {
                         let a = self.get(id).filter(|a| self.0.mark(a) == mark)?;
                         Some((a, cause, at_ms, why))

@@ -2,7 +2,7 @@
 //! 先读成中间表示（`ir`），再按目标协议写出。每个协议一个读取函数、一个写出函数。
 //!
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
-use elaina_plugin::{ConvertView, Host, Live, Out, Plugin, event, hook, plugin, protocol};
+use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
 
 mod cache_marks;
 mod carry;
@@ -20,7 +20,7 @@ mod responses;
 mod signature;
 
 use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
-use ir::{Choice, Field, Losses, Request};
+use ir::{Choice, Effort, Field, Losses, Reasoning, Request};
 use json::Node;
 
 struct Settings {
@@ -61,6 +61,12 @@ struct Context<'c> {
     /// 上游是哪家，写在签名标记里。
     vendor: String,
     losses: Losses,
+    /// 价表对上游模型的说法。
+    about: About,
+    /// 知道上游收哪几档，强度按原名写，不套 OpenAI 的写法。
+    exact: bool,
+    /// 要关掉推理时写哪一档：上游收 `none` 就是它，否则是最低一档。
+    floor: Effort,
 }
 
 impl Context<'_> {
@@ -77,7 +83,12 @@ impl Context<'_> {
         if self.settings.drop_hosted {
             return Ok(());
         }
-        Err(format!("工具 {kind} 转换后没有人执行。换用原生渠道，或在协议转换的设置里选“去掉它继续”"))
+        Err(elaina_plugin::said!("tool_unrunnable", kind = kind).to_string())
+    }
+
+    /// 写给上游的强度名。
+    fn word(&self, effort: Effort) -> &'static str {
+        if self.exact && effort == Effort::Max { "max" } else { effort.openai() }
     }
 
     fn max_tokens(&self) -> u64 {
@@ -157,20 +168,20 @@ impl Turn {
                 }
                 data => match json::parse(data) {
                     Ok(node) => self.reader.event(name, &node, flow)?,
-                    Err(_) => flow.losses.add("event:(不是 JSON)"),
+                    Err(_) => flow.losses.add("event:(not JSON)"),
                 },
             },
             event::BODY => {
                 flow.whole(collector(self.client, Ids::new(self.seed)));
                 self.reader.body(&json::parse(data)?, flow)?;
             }
-            event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("上游断开了")),
+            event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("The upstream disconnected")),
             // Chat 和 Gemini 的流没有单独的结束事件，断开前说过为什么停就算说完。
             event::END if flow.stopped() => {
                 self.reader.done(flow);
                 flow.finish();
             }
-            event::END => flow.fail("上游没有说完就断开了"),
+            event::END => flow.fail("The upstream disconnected before finishing"),
             _ => {}
         }
         Ok(())
@@ -200,6 +211,45 @@ fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
     }
 }
 
+/// 把客户端要的强度对到上游收的档位上。价表按型号写了档位就用它，没写才用渠道的 `efforts`；
+/// 都没写时不动。价表说不会推理的不写，记进丢掉的字段。O(档数)。
+fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) {
+    let Some(reasoning) = request.reasoning else { return };
+    if context.about.thinks == about::NO_THINKING {
+        request.reasoning = None;
+        if !reasoning.off() {
+            context.lose(Field::Reasoning);
+        }
+        return;
+    }
+    let levels = match context.about.efforts {
+        0 => {
+            let listed = context.quirks.list("efforts").iter().filter_map(|e| Effort::parse(e.text()?));
+            listed.fold(0u8, |all, e| all | 1 << e as u8)
+        }
+        levels => levels,
+    };
+    // 开着推理时不会改成 `none`。
+    let nearest = |want: Effort| {
+        let fits = Effort::ALL.into_iter().skip(1).filter(|e| levels & (1 << *e as u8) != 0);
+        fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), *e))
+    };
+    let Some(low) = nearest(Effort::Low) else { return };
+    context.exact = true;
+    context.floor = if levels & (1 << Effort::None as u8) != 0 { Effort::None } else { low };
+    // 只给了预算、上游也收预算的，预算原样带过去。
+    let budgeted = reasoning.effort.is_none() && matches!(upstream, protocol::MESSAGES | protocol::GEMINI);
+    if reasoning.off() || budgeted {
+        return;
+    }
+    let Some(want) = reasoning.effort() else { return };
+    if levels & (1 << want as u8) == 0
+        && let Some(effort) = nearest(want)
+    {
+        request.reasoning = Some(Reasoning { effort: Some(effort), budget: None });
+    }
+}
+
 fn report(losses: &mut Losses, on: bool, out: &Out) {
     for path in losses.list.iter().skip(losses.told).filter(|_| on) {
         out.loss(path);
@@ -208,7 +258,7 @@ fn report(losses: &mut Losses, on: bool, out: &Out) {
 }
 
 impl Plugin for Translate {
-    const HOOKS: u32 = hook::CONVERT;
+    const HOOKS: u32 = hook::CONVERT | hook::RECORD;
     type Convert = Convert;
 
     fn create(_host: Host, settings: &str) -> Result<Self, String> {
@@ -220,12 +270,24 @@ impl Plugin for Translate {
         Ok(())
     }
 
+    /// 把转换丢掉的字段存下来。每次尝试至多 32 行，没有转换的请求不分配内存。
+    fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
+        for t in view.tries.items() {
+            let Some(losses) = t.losses.text().filter(|l| !matches!(*l, "" | "[]")) else { continue };
+            let paths: Vec<String> = serde_json::from_str(losses).map_err(|e| elaina_plugin::said!("losses_bad", detail = e.to_string()).to_string())?;
+            for path in &paths {
+                out.row("", &[view.time_ms.into(), view.request.id.into(), t.seq.into(), path.as_str().into(), t.channel.into(), t.model_sent.into()]);
+            }
+        }
+        Ok(())
+    }
+
     /// 时间和空间 O(正文字节数)：解析一次，写一次。
     fn convert_open(&self, view: &ConvertView<'_>, out: &Out) -> Result<Convert, String> {
         let settings = self.settings.get();
         let body = json::parse(view.body.bytes().unwrap_or_default())?;
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
-            .map_err(|e| format!("渠道的怪癖{e}"))?;
+            .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;
         let (client, upstream) = (view.from, view.to);
         let mut context = Context {
             client,
@@ -235,6 +297,9 @@ impl Plugin for Translate {
             settings: &settings,
             vendor: quirks.str("vendor").unwrap_or(signature::vendor_of(upstream)).to_owned(),
             losses: Losses::default(),
+            about: view.about,
+            exact: false,
+            floor: Effort::Low,
         };
         if client == upstream {
             let Context { model, vendor, mut losses, .. } = context;
@@ -252,6 +317,7 @@ impl Plugin for Translate {
         pairs::apply(&mut request, client, &mut context.losses);
         let names = names::apply(&mut request, upstream);
         settle_choice(&mut request, &mut context);
+        fit_effort(&mut request, &mut context, upstream);
         if upstream == protocol::MESSAGES && settings.cache_marks {
             cache_marks::trim(&mut request, &mut context.losses);
         } else {
@@ -279,7 +345,11 @@ impl Plugin for Translate {
                 carry: settings.reasoning_carry,
                 losses,
             },
-            writer(client, Ids::new(seed), request.usage_chunk),
+            // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
+            match view.stream {
+                0 => collector(client, Ids::new(seed)),
+                _ => writer(client, Ids::new(seed), request.usage_chunk),
+            },
         );
         let turn = Turn { client, seed, reader: reader(upstream), flow, report: settings.loss_report };
         Ok(Convert::Turn(Box::new(turn)))
@@ -307,7 +377,7 @@ impl Plugin for Translate {
                 event::BODY => out.bytes(data),
                 event::CUT => {
                     let mut text = String::new();
-                    error(*client, std::str::from_utf8(data).unwrap_or("上游断开了"), &mut text);
+                    error(*client, std::str::from_utf8(data).unwrap_or("The upstream disconnected"), &mut text);
                     out.bytes(text.as_bytes());
                 }
                 _ => {}

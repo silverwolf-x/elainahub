@@ -3,14 +3,70 @@ version = "0.1.0"
 order = 600
 group = "convert"
 default = true
-name = { zh = "协议转换", en = "Protocol conversion" }
-about = { zh = "让一种接口的渠道也能给另一种客户端用。", en = "Lets a channel serve clients that speak another API." }
+name = { zh = "协议转换", en = "API format conversion" }
+about = { zh = "在不同 API 格式之间转换，使渠道可服务其他格式的客户端。", en = "Lets a channel serve clients that speak another API." }
+off = { zh = "渠道仅能服务相同 API 格式的客户端", en = "A channel serves only clients using its own API" }
+edits = true
 converts = [
     "chat>responses", "chat>messages", "chat>gemini",
     "responses>chat", "responses>messages", "responses>gemini",
     "messages>chat", "messages>responses", "messages>gemini",
+    "gemini>chat", "gemini>responses", "gemini>messages",
     # 同协议：只去掉我们写进历史的签名标记。
     "messages>messages", "responses>responses", "gemini>gemini",
+]
+
+[text]
+losses_bad = { zh = "丢失字段列表解析失败：%{detail}", en = "Cannot read the list of losses: %{detail}" }
+tool_unrunnable = { zh = "工具 %{kind} 在格式转换后无法执行。请使用原生渠道，或在协议转换设置中选择“移除后继续”", en = "Nothing can run tool %{kind} after conversion. Use a native channel, or choose to drop it in the conversion settings" }
+quirk_bad = { zh = "渠道兼容性规则：%{detail}", en = "Channel quirk: %{detail}" }
+not_object = { zh = "请求体不是 JSON 对象", en = "The body is not a JSON object" }
+stored_chat = { zh = "%{key} 引用了厂商侧保存的对话，无法转换", en = "%{key} points to a conversation stored by the vendor and cannot be converted" }
+no_input = { zh = "缺少 input", en = "input is missing" }
+encrypted_history = { zh = "该对话已被原厂压缩为密文，其他厂商无法读取。请新建对话或切换回原渠道", en = "The vendor compacted this conversation into ciphertext that others cannot read. Start a new one, or switch back to the original channel" }
+compact_responses = { zh = "对话压缩仅原厂支持。请切换回支持 Responses 格式的渠道", en = "Only the vendor can compact a conversation. Switch back to a channel that takes Responses requests" }
+item_reference = { zh = "item_reference 引用了厂商侧保存的内容，无法转换", en = "item_reference points to content stored by the vendor and cannot be converted" }
+no_output = { zh = "上游响应缺少 output", en = "The upstream reply has no output" }
+compact_messages = { zh = "该对话压缩仅 Anthropic 支持。请切换回支持 Messages 格式的渠道", en = "Only Anthropic can compact this conversation. Switch back to a channel that takes Messages requests" }
+no_messages = { zh = "缺少 messages", en = "messages is missing" }
+mcp_servers = { zh = "mcp_servers 仅 Anthropic 支持执行，无法转换", en = "Only Anthropic can run mcp_servers; it cannot be converted" }
+cached_content = { zh = "cachedContent 引用了 Google 侧缓存，无法转换", en = "cachedContent points to a cache stored by Google and cannot be converted" }
+candidate_count = { zh = "格式转换不支持 candidateCount 大于 1", en = "candidateCount above 1 cannot be converted" }
+no_contents = { zh = "缺少 contents", en = "contents is missing" }
+gemini_blocked = { zh = "Gemini 拒绝了该输入：%{reason}", en = "Gemini rejected this input: %{reason}" }
+gemini_bad_call = { zh = "Gemini 返回的工具调用格式错误：%{reason}", en = "Gemini produced a broken tool call: %{reason}" }
+no_candidates = { zh = "上游响应缺少 candidates", en = "The upstream reply has no candidates" }
+n_above_one = { zh = "格式转换不支持 n 大于 1", en = "n above 1 cannot be converted" }
+old_functions = { zh = "不支持转换旧版 functions 字段，请改用 tools", en = "The old functions field cannot be converted; use tools" }
+no_choices = { zh = "上游响应缺少 choices", en = "The upstream reply has no choices" }
+bad_json = { zh = "JSON 无效：%{detail}", en = "Not valid JSON: %{detail}" }
+too_deep = { zh = "JSON 嵌套超过 %{max} 层", en = "JSON is nested more than %{max} levels" }
+late_arguments = { zh = "上游在工具调用结束后仍发送参数", en = "The upstream sent arguments after the tool call ended" }
+
+[[table]]
+columns = ["time_ms int", "request int", "seq int", "path text", "channel int", "model text"]
+key = ["request", "seq", "path"]
+keep_days = 90
+
+[[view]]
+slot = "request"
+label = { zh = "转换丢失字段", en = "Fields lost in conversion" }
+sql = "SELECT seq, path, model FROM ft_translate WHERE request = ?1 ORDER BY seq, path"
+columns = [
+    { key = "seq", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
+    { key = "path", kind = "text", label = { zh = "字段", en = "Field" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "字段统计", en = "By field" }
+sql = "SELECT path, count(DISTINCT request) AS n, group_concat(DISTINCT model) AS models, max(time_ms) AS last FROM ft_translate WHERE time_ms >= ?2 GROUP BY path ORDER BY n DESC, path LIMIT 200"
+columns = [
+    { key = "path", kind = "text", label = { zh = "字段", en = "Field" } },
+    { key = "n", kind = "number", label = { zh = "请求数", en = "Requests" } },
+    { key = "models", kind = "text", label = { zh = "目标模型", en = "Models" } },
+    { key = "last", kind = "time", label = { zh = "最近一次", en = "Last" } },
 ]
 
 [[source]]
@@ -18,58 +74,58 @@ repo = "https://github.com/pansy-ai/pansy"
 commit = "2c32011859d269d193d3d02636bf33f5b47eb4be"
 path = "crates/pansy-gateway/src/ir.rs, crates/pansy-gateway/src/proto/"
 license = "MIT"
-how = { zh = "移植：中间表示和四种协议的读写。改成借用原文，边到边写", en = "Ported: the intermediate form and reading and writing the four protocols. Changed to borrow the source text and write as it arrives" }
+how = { zh = "移植：中间表示及四种协议的读写；改为借用原文并流式写出", en = "Ported: the intermediate form and reading and writing the four protocols. Changed to borrow the source text and write as it arrives" }
 
 [[source]]
 repo = "https://github.com/router-for-me/CLIProxyAPI"
 commit = "41c5a700726273757b3b754fea054f6ebc31e68d"
 path = "internal/runtime/executor/claude_executor_cloaking.go:5450-5530, internal/util/responses_tools.go"
 license = "MIT"
-how = { zh = "移植：缓存断点的裁剪次序，MCP 工具名的拼接", en = "Ported: the order in which cache breakpoints are trimmed, and how MCP tool names are joined" }
+how = { zh = "移植：缓存断点裁剪顺序、MCP 工具名拼接", en = "Ported: the order in which cache breakpoints are trimmed, and how MCP tool names are joined" }
 
 [[source]]
 repo = "https://github.com/NVIDIA-NeMo/Switchyard"
 commit = "718e0ef1efcce6eeec84948c45bd72705d3bf3a0"
 path = "crates/switchyard-translation/src/codecs/responses/mod.rs:85-103"
 license = "Apache-2.0"
-how = { zh = "重写：把 Claude 的签名和原文一起封装", en = "Rewritten: Claude signatures are wrapped together with the original text" }
+how = { zh = "重写：Claude 签名与原文一并封装", en = "Rewritten: Claude signatures are wrapped together with the original text" }
 
 [[setting]]
 key = "signature"
 type = "bool"
 default = true
-label = { zh = "推理签名带上出处，只还给出具它的厂商。关掉后转换时丢弃签名", en = "Tag reasoning signatures and return them only to their vendor. Off: signatures are dropped when converting" }
+label = { zh = "推理签名按来源厂商回传（禁用后转换时丢弃签名）", en = "Tag reasoning signatures and return them only to their vendor. Off: signatures are dropped when converting" }
 
 [[setting]]
 key = "reasoning_carry"
 type = "bool"
 default = true
-label = { zh = "把上一轮的推理带回给 DeepSeek、Kimi、GLM。关掉后它们的带工具对话会报错", en = "Send earlier reasoning back to DeepSeek, Kimi and GLM. Off: their tool conversations fail" }
+label = { zh = "向 DeepSeek、Kimi、GLM 回传历史推理内容（禁用后其工具调用对话将报错）", en = "Send earlier reasoning back to DeepSeek, Kimi and GLM. Off: their tool conversations fail" }
 
 [[setting]]
 key = "custom_tools"
 type = "bool"
 default = true
-label = { zh = "转换客户端自己执行的专用工具，例如 apply_patch、local_shell 和 Anthropic 的 bash、编辑器。关掉后按“转不了的工具”处理", en = "Convert special tools the client runs itself, such as apply_patch, local_shell and Anthropic's bash and editor. Off: treated as tools that cannot be converted" }
+label = { zh = "转换客户端执行类工具，如 apply_patch、local_shell、Anthropic bash 与编辑器（禁用后按不可转换工具处理）", en = "Convert special tools the client runs itself, such as apply_patch, local_shell and Anthropic's bash and editor. Off: treated as tools that cannot be converted" }
 
 [[setting]]
 key = "cache_marks"
 type = "bool"
 default = true
-label = { zh = "转给 Anthropic 时保留缓存断点，至多 4 个。关掉后全部去掉", en = "Keep cache breakpoints for Anthropic, at most 4. Off: all are removed" }
+label = { zh = "保留 Anthropic 缓存断点，最多 4 个（禁用后全部移除）", en = "Keep cache breakpoints for Anthropic, at most 4. Off: all are removed" }
 
 [[setting]]
 key = "loss_report"
 type = "bool"
 default = true
-label = { zh = "报告转换丢掉的字段", en = "Report fields lost in conversion" }
+label = { zh = "记录转换丢失字段", en = "Report fields lost in conversion" }
 
 [[setting]]
 key = "hosted_tools"
 type = "choice"
 choices = ["refuse", "drop"]
 default = "drop"
-label = { zh = "网页搜索这类只有原厂能执行的工具。去掉后继续：记进丢失报告；换一个渠道：都不行就报错", en = "Tools only the vendor can run, such as web search. Drop and go on lists it as lost; try another channel fails if none can" }
+label = { zh = "原厂专属工具处理方式（移除后继续：记入丢失字段；切换渠道：均不支持时报错）", en = "Handling of vendor-only tools (Remove tools: listed as lost fields; Switch channel: fails if no channel supports them)" }
 
 [[setting]]
 key = "max_tokens"
@@ -77,4 +133,4 @@ type = "int"
 default = 32000
 min = 1
 max = 1000000
-label = { zh = "客户端没说输出上限时，给 Anthropic 填多少", en = "Output limit sent to Anthropic when the client gives none" }
+label = { zh = "Anthropic 默认输出上限（Token，客户端未指定时使用）", en = "Output limit sent to Anthropic when the client gives none" }

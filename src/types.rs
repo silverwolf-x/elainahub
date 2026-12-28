@@ -4,11 +4,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use hyper::HeaderMap;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::cost::CostState;
 use crate::plugins::Plugins;
+use crate::said::Said;
+use crate::store::cost::CostState;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum Protocol {
@@ -38,18 +40,10 @@ pub struct Endpoint {
     /// 完整前缀。拼上客户端路径里 `/v1`（Gemini 是 `/v1beta`）之后的部分就是上游地址。
     pub prefix: String,
     /// 判定依据，给人看。
-    pub reason: String,
+    pub reason: Said,
     /// 用户在配置里写的，不是探测出来的。
     #[serde(default)]
     pub manual: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Quota {
-    /// 例如“账户余额 · CNY”“5小时窗口”。
-    pub label: String,
-    /// 已格式化的值，例如“480.38”“84%”。
-    pub value: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,7 +53,8 @@ pub struct Discovery {
     pub vendor: String,
     pub endpoints: Vec<Endpoint>,
     pub models: Vec<String>,
-    pub quota: Vec<Quota>,
+    /// 检测时查到的余额，或没查到的原因。
+    pub quota: Vec<Said>,
     /// 上游注入的隐藏提示词的估计 token 数。None 表示没有发现或没有测。
     pub hidden_tokens: Option<u32>,
     pub latency_ms: Option<u32>,
@@ -79,8 +74,45 @@ pub struct Usage {
     pub reasoning: u64,
 }
 
+impl Usage {
+    /// 全部输入，含缓存。
+    pub fn context(&self) -> u64 {
+        self.input.saturating_add(self.cache_read).saturating_add(self.cache_write)
+    }
+}
+
+/// 上下文压缩是谁做的。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactKind {
+    /// 客户端让模型写一段摘要。
+    Prompt = 0,
+    /// 原厂压成密文。
+    Remote = 1,
+    /// 原厂在回答途中压了一次。
+    Inline = 2,
+}
+
+impl CompactKind {
+    pub const ALL: [CompactKind; 3] = [Self::Prompt, Self::Remote, Self::Inline];
+}
+
+/// 压缩前后的 tokens。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub struct Compact {
+    pub kind: CompactKind,
+    /// 送去压缩的全部输入，含缓存。
+    pub before: u64,
+    /// 摘要的输出。
+    pub out: u64,
+    /// 同一会话下一次主对话的全部输入。还没有下一次时为空。
+    pub after: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestView {
+    /// 最后一次尝试走的是上游 WebSocket。
+    pub upstream_ws: bool,
     pub id: u64,
     pub time_ms: i64,
     pub protocol: Protocol,
@@ -92,22 +124,44 @@ pub struct RequestView {
     pub attempts: u8,
     pub stream: bool,
     pub aborted: bool,
-    /// `aborted` 里的这一种：上游回到一半断了，不是客户端取消的。
-    pub incomplete: bool,
     pub gw_us: u32,
     /// 首字用了多久。没等到内容时为空。
     pub ttft_ms: Option<u32>,
     pub duration_ms: u32,
     pub usage: Usage,
-    pub error: String,
+    /// 一句 `Said`，没有错误时是空串。
+    pub error: Value,
     /// 谁发的：`client`、`plugin`、`probe`、`hidden`、`test`。
     pub origin: String,
     /// 代发它的插件。别人发的是空的。
     pub plugin: String,
-    /// 重放的是哪个请求。
-    pub replay_of: Option<u64>,
     /// 用的哪个访问密钥。网关自己发的是空的。
+    pub key: String,
+    /// 客户端程序，取自 `user-agent`，去掉版本。没有写时为空。
     pub client: String,
+    /// 请求的类别，写法见 `scan::CLASSES`。
+    pub class: &'static str,
+    pub compact: Option<Compact>,
+    /// `ok`、`empty`、`error`、`canceled`、`incomplete`。
+    pub result: &'static str,
+    /// 最后一次尝试的渠道和账号。0 表示没有选出来，或渠道还没有保存。
+    pub channel_id: u32,
+    pub account_id: u32,
+    /// 当时的账号名。
+    pub account: String,
+    /// 最后一次尝试发出的模型名和接口。没有发给任何上游时为空。
+    pub upstream_model: String,
+    pub upstream_protocol: Option<Protocol>,
+    /// 上游怎么回的。没有收到响应头时为空。
+    pub transport: Option<Transport>,
+    /// 下面几项 `None` 是不知道，空串是客户端没有写。
+    pub effort: Option<String>,
+    pub effort_sent: Option<String>,
+    pub tier: Option<String>,
+    /// 上游回报的档位。没有回报时为空。
+    pub tier_used: Option<String>,
+    /// 客户端自己带来的会话编号的 HMAC，十六进制。用开头几句话算出来的不给。
+    pub session: Option<String>,
     /// 官方价折合多少美元，由 `cost` 填。没算出来时为空。
     pub cost_usd: Option<f64>,
     pub cost_state: CostState,
@@ -115,28 +169,21 @@ pub struct RequestView {
     pub cost_pending: bool,
 }
 
-#[derive(Clone, Default, Debug, Serialize)]
-pub struct Stats {
-    /// 今天（UTC）的累计。
-    pub requests: u64,
-    pub errors: u64,
-    pub usage: Usage,
-    /// 今天网关自身耗时的中位数与 P99，微秒。
-    pub gw_p50_us: u32,
-    pub gw_p99_us: u32,
-    /// 最近 24 小时，每小时请求数，旧的在前。
-    pub hourly: Vec<u32>,
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct ChannelView {
     pub id: u32,
     pub name: String,
     pub enabled: bool,
-    pub priority: u16,
-    pub weight: u16,
     pub strategy: Strategy,
     pub sticky: bool,
+    /// Responses 接口走上游 WebSocket。
+    pub websocket: bool,
+    /// 渠道自己写的值；空的是跟全局。
+    pub own_strategy: Option<Strategy>,
+    pub own_sticky: Option<bool>,
+    pub own_stream_timeout: Option<u32>,
+    pub own_first_timeout: Option<u32>,
+    pub convert: std::collections::BTreeMap<Protocol, Option<Protocol>>,
     /// 代理里的密码已遮住。
     pub proxy: String,
     pub accounts: Vec<AccountView>,
@@ -148,7 +195,7 @@ pub struct ChannelView {
     pub preset: String,
     pub allow_private: bool,
     /// 隐藏提示词的检测记录，带结论文字和今日影响。
-    pub hidden: Vec<serde_json::Value>,
+    pub hidden: Vec<Value>,
     /// 检测到哪一步了。空的是测完了，或不用检测。
     pub check: Option<Check>,
 }
@@ -161,7 +208,7 @@ pub struct Check {
     pub account: u32,
     /// 上次没成的原因，和它的说明。
     pub cause: Option<Fault>,
-    pub reason: String,
+    pub reason: Option<Said>,
     /// 什么时候自动再试（毫秒时间戳）。0 表示不会。
     pub retry_ms: i64,
 }
@@ -183,36 +230,35 @@ pub enum Fault {
 
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct Counters {
-    /// 日志现在写不进去的原因。空串表示正常。
-    pub error: String,
+    /// 日志现在写不进去的原因。
+    pub error: Option<Said>,
     pub dropped: u64,
     pub write_errors: u64,
     pub truncated_bytes: u64,
     pub disk_bytes: u64,
 }
 
-/// 平滑加权轮询之外的选择都只在同一渠道的账号之间起作用。
+/// 同一渠道里优先级相同的账号怎么挑。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Strategy {
-    /// 按 `priority` 从小到大，用不了才换下一个。
-    Priority,
-    /// 平滑加权轮询。权重相同就是普通轮询。
+    /// 轮流，最久没轮到的先用。
     #[default]
-    Weighted,
+    RoundRobin,
+    Random,
     /// 剩余额度最多的先用。没有额度数据的按 50% 算。
-    LeastUsed,
+    MostLeft,
     /// 正在进行的请求最少的先用。
-    LeastInflight,
+    LeastBusy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountKind {
     ApiKey,
-    /// ChatGPT 登录。只接受 Codex 客户端的 Responses 请求。
+    /// ChatGPT 登录。后端只有 Responses，别家协议的请求转换后用它。
     Codex,
-    /// claude.ai 登录。只接受 Claude Code 客户端的 Messages 请求。
+    /// claude.ai 登录。后端只有 Messages，别家协议的请求转换后用它。
     Claude,
     /// 客户端自带的登录，网关不保存。
     ClientLogin,
@@ -229,11 +275,9 @@ pub struct AccountConfig {
     pub secret: String,
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// 小的先用。
+    /// 小的先用，只在渠道内部比。
     #[serde(default)]
     pub priority: u16,
-    #[serde(default = "one")]
-    pub weight: u16,
     /// 同时进行的请求上限。0 表示不限。
     #[serde(default)]
     pub concurrency: u32,
@@ -253,10 +297,6 @@ pub struct AccountConfig {
 
 fn yes() -> bool {
     true
-}
-
-fn one() -> u16 {
-    1
 }
 
 /// 解开后的凭据。只在账号模块和注入凭据的那一步出现。
@@ -302,14 +342,14 @@ pub enum Cause {
 }
 
 impl Cause {
-    pub(crate) fn en(self) -> &'static str {
-        match self {
-            Cause::Reused => "Another program (for example codex CLI) already used this refresh token. Sign in again.",
-            Cause::Revoked => "The sign-in was revoked. Sign in again.",
-            Cause::Expired => "The sign-in expired. Sign in again.",
-            Cause::Refused => "The upstream kept rejecting this account (401). Sign in again.",
-            Cause::Banned => "The account is restricted or deactivated.",
-        }
+    pub(crate) fn say(self) -> Said {
+        Said::new(match self {
+            Cause::Reused => "reason.reused",
+            Cause::Revoked => "reason.revoked",
+            Cause::Expired => "reason.expired",
+            Cause::Refused => "reason.refused",
+            Cause::Banned => "reason.banned",
+        })
     }
 }
 
@@ -318,7 +358,6 @@ impl Cause {
 pub struct Stop {
     pub cause: Cause,
     pub at_ms: i64,
-    pub reason_en: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,17 +371,17 @@ pub enum AccountStatus {
     Cooling {
         until_ms: i64,
         rule: u8,
-        reason: String,
+        reason: Said,
     },
     /// 刷新令牌失效，要重新登录。
     NeedsLogin {
-        reason: String,
+        reason: Said,
         #[serde(flatten)]
         stop: Option<Stop>,
     },
     /// 上游明确说账号被限制或停用。
     Restricted {
-        reason: String,
+        reason: Said,
         #[serde(flatten)]
         stop: Option<Stop>,
     },
@@ -363,10 +402,10 @@ pub struct QuotaWindow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LimitView {
     /// 给人看的范围。
-    pub what: String,
+    pub what: Said,
     pub until_ms: i64,
     pub rule: u8,
-    pub reason: String,
+    pub reason: Said,
 }
 
 /// Codex 账号手里的额度重置券。
@@ -389,7 +428,6 @@ pub struct AccountView {
     pub plan: String,
     pub enabled: bool,
     pub priority: u16,
-    pub weight: u16,
     pub concurrency: u32,
     pub rpm: u32,
     /// 代理里的密码已遮住。
@@ -397,24 +435,21 @@ pub struct AccountView {
     pub status: AccountStatus,
     /// 只影响一部分请求的冷却，整个账号仍可用。
     pub limited: Vec<LimitView>,
-    /// 要让用户知道的问题，比如令牌没能保存。空串表示没有。
-    pub notice: String,
+    /// 要让用户知道的问题，比如令牌没能保存。
+    pub notice: Vec<Said>,
     pub windows: Vec<QuotaWindow>,
     /// 用密钥的账号查到的余额。还没查过是空。
-    pub balance: Option<crate::balance::Balance>,
+    pub balance: Option<crate::accounts::balance::Balance>,
     /// 登录账号最近一次查官方用量的时间（0 是还没查过）和失败原因。
     pub usage_checked_ms: i64,
-    pub usage_error: String,
+    pub usage_error: Option<Said>,
     /// 订阅到期时间和重置券。查不到是空，不当成 0。
     pub plan_expires_ms: Option<i64>,
     pub reset_credits: Option<ResetCredits>,
     pub inflight: u32,
     pub token_expires_at_ms: Option<i64>,
-    pub last_error: String,
+    pub last_error: Option<Said>,
     pub last_used_ms: i64,
-    /// 今天（UTC）。
-    pub requests: u64,
-    pub errors: u64,
     /// 另外要带的请求头。值已遮住，原样交回来就是不改。
     pub headers: std::collections::BTreeMap<String, String>,
     /// 最近几次成没成，新的在后。
@@ -447,6 +482,8 @@ pub enum Next {
     StripOnce,
     /// 刷新登录后同一账号重试，全程至多一次。
     RefreshOnce,
+    /// 同一账号改用新写法压缩，全程至多一次。
+    CompactOnce,
     /// 可能已送达。允许换候选重放一次。
     UnknownOnce,
 }
@@ -470,8 +507,12 @@ pub struct ReqFacts {
     pub top_p: Option<f64>,
     /// 0 表示不知道。
     pub session: u64,
+    /// 编号是客户端自己带来的。否则是用开头几句话算的，只用来选账号。
+    pub session_known: bool,
     /// 正文前 4 KiB 的 HMAC 前 64 位。不足 4 KiB 为 0。
     pub prefix: u64,
+    /// 这是一次压缩请求。边答边压的要看响应，不在这里。
+    pub compact: Option<CompactKind>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
@@ -500,8 +541,7 @@ pub struct Try {
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
     pub rule: u8,
-    /// 为什么选它。选路给出 weighted、priority、least_used、least_inflight、prefer、avoid、guess、login；
-    /// 同一候选重试时是 replay、strip、refresh。
+    /// 为什么选它，是语言文件里 `attempt.` 开头的键。
     pub why: &'static str,
     pub body_bytes: u64,
     /// 不含凭据。
@@ -512,12 +552,22 @@ pub struct Try {
     pub partial: bool,
     pub turnstate_removed: bool,
     pub losses: Vec<Box<str>>,
+    /// 这次走的是上游 WebSocket。
+    pub upstream_ws: bool,
+    /// 连接编号，进程内递增，0 是没有。
+    pub ws_conn: u64,
+    /// 退回 HTTP 的原因，取值见 `ws::FALLBACK_*`，0 是没退回。
+    pub ws_fallback: u8,
+    pub ws_error: Option<String>,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct AttemptFacts {
     pub transport: Transport,
-    pub kind: Option<String>,
+    pub upstream_ws: bool,
+    pub ws_conn: u64,
+    pub ws_fallback: u8,
+    pub ws_error: Option<String>,
     pub model_sent: String,
     pub model_hdr: Option<String>,
     pub model_first: Option<String>,
@@ -589,21 +639,21 @@ pub struct Ranked {
 
 impl Verdict {
     /// 形状对、但内容不能收的，说出原因。
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), Said> {
         const MOST: usize = 50;
         let Verdict::Ranking { top, built_at, .. } = self else { return Ok(()) };
         let fits = |text: &str, max: usize| (1..=max).contains(&text.chars().count());
         if !(1..=MOST).contains(&top.len()) {
-            return Err(format!("top 要有 1 到 {MOST} 个"));
+            return Err(Said::new("error.finding.top").with("max", MOST));
         }
         if !fits(built_at, 64) {
-            return Err("built_at 要有 1 到 64 个字".into());
+            return Err(Said::new("error.finding.built_at"));
         }
         if top.iter().any(|one| !fits(&one.model, 200)) {
-            return Err("top 里的 model 要有 1 到 200 个字".into());
+            return Err(Said::new("error.finding.model"));
         }
         if top.iter().any(|one| !one.score.is_finite()) {
-            return Err("top 里的 score 要是有限的数".into());
+            return Err(Said::new("error.finding.score"));
         }
         Ok(())
     }
@@ -675,8 +725,6 @@ pub enum Origin {
     Client,
     Plugin {
         plugin: Arc<str>,
-        /// 重放的是哪个请求。
-        replay_of: Option<u64>,
     },
     /// 看地址支持哪些接口。
     Probe,
@@ -702,19 +750,16 @@ impl Origin {
         matches!(self, Origin::Client)
     }
 
-    /// 代发它的插件和重放的请求。不是插件发的就是空的。
-    pub fn plugin(&self) -> (&str, Option<u64>) {
-        match self {
-            Origin::Plugin { plugin, replay_of } => (plugin, *replay_of),
-            _ => ("", None),
-        }
+    /// 网关自己发的：接口检测、隐藏提示词、用户点的测试。不算进失败数和成功率。
+    pub fn is_own(&self) -> bool {
+        matches!(self, Origin::Probe | Origin::Hidden | Origin::Test)
     }
 
-    /// 汇总时用：不分重放的是哪个请求。
-    pub fn group(&self) -> Origin {
+    /// 代发它的插件。不是插件发的就是空的。
+    pub fn plugin(&self) -> &str {
         match self {
-            Origin::Plugin { plugin, .. } => Origin::Plugin { plugin: plugin.clone(), replay_of: None },
-            other => other.clone(),
+            Origin::Plugin { plugin } => plugin,
+            _ => "",
         }
     }
 }
@@ -738,13 +783,15 @@ pub struct RequestRecord {
     pub res_headers: HeaderMap,
     pub tries: Vec<Try>,
     /// 选路时跳过了谁：账号、规则或功能给出的原因。
-    pub skipped: Vec<(u32, Box<str>)>,
-    /// 网关自己产生的错误文字，不含上游正文。
-    pub error: String,
+    pub skipped: Vec<(u32, Said)>,
+    /// 网关自己产生的错误，不含上游正文。
+    pub error: Option<Said>,
     /// 提交前失败时的请求正文，只在有插件需要时保留。
     pub body: Vec<Bytes>,
     /// 失败时的上游错误正文，至多 64 KiB。
     pub error_body: Bytes,
+    /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
+    pub efforts: Vec<(u8, Option<Box<str>>)>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -763,9 +810,10 @@ impl RequestRecord {
             res_headers: HeaderMap::new(),
             tries: Vec::new(),
             skipped: Vec::new(),
-            error: String::new(),
+            error: None,
             body: Vec::new(),
             error_body: Bytes::new(),
+            efforts: Vec::new(),
             plugins,
         }
     }
@@ -774,6 +822,11 @@ impl RequestRecord {
 /// 请求详情里的一次尝试。
 #[derive(Clone, Debug, Serialize)]
 pub struct TryView {
+    pub upstream_ws: bool,
+    pub ws_conn: u64,
+    /// 0 没退回；1 冷却中，2 握手状态码，3 连不上，4 超时，5 升级失败，6 请求体不是 JSON。
+    pub ws_fallback: u8,
+    pub ws_error: Option<String>,
     pub seq: u8,
     pub channel: String,
     pub account: String,
@@ -783,8 +836,9 @@ pub struct TryView {
     pub status: u16,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
-    pub rule: u8,
-    pub why: String,
+    /// 一句 `Said`，没有命中规则时是 0。
+    pub rule: Value,
+    pub why: Value,
     pub usage: Usage,
     pub usage_state: UsageState,
     pub channel_id: u32,
@@ -799,21 +853,66 @@ pub struct TryView {
     pub protocol: Option<Protocol>,
 }
 
-/// 请求列表的筛选条件。`None` 表示不限。
+/// 请求页的全部筛选条件，都要满足。`None` 和空的表示不限。
 #[derive(Clone, Default, Debug)]
-pub struct RequestFilter {
+pub struct RequestQuery {
     pub limit: usize,
     /// 只要编号比它小的，用来翻页。
     pub before: Option<u64>,
     pub channel: Option<u32>,
     pub account: Option<u32>,
+    /// 客户端程序。
     pub client: Option<String>,
-    /// 客户端要的模型名里含这一段就算，不分大小写（只折叠英文字母）。
+    /// 客户端要的模型名，要完全一样。
     pub model: Option<String>,
-    /// 编号见 `elaina_plugin::outcome`。
-    pub outcome: Option<u8>,
-    /// 谁发的，写法同 `Origin::name`。
+    /// 是其中一种就算。编号见 `elaina_plugin::outcome`。
+    pub outcomes: Vec<u8>,
+    /// 谁发的，写法同 `Origin::name`；`external` 是除网关自己发的（probe、hidden、test）外全部。
     pub origin: Option<String>,
+    /// 从这个 Unix 毫秒起，含。
+    pub since: Option<i64>,
+    /// 到这个 Unix 毫秒止，不含。
+    pub until: Option<i64>,
+    /// 客户端用的接口。
+    pub protocol: Option<Protocol>,
+    pub stream: Option<bool>,
+    /// 空串是客户端没有写强度的。
+    pub effort: Option<String>,
+    pub session: Option<u64>,
+    /// 编号见 `elaina_plugin::class`。
+    pub class: Option<u8>,
+    /// 访问密钥的编号。
+    pub key: Option<String>,
+    /// 模型名或错误里含这一段就算，不分大小写（只折叠英文字母）。
+    pub q: Option<String>,
+    /// 只要该计价却没有价钱的，口径同 `RequestTotals::cost_unknown`。
+    pub unpriced: bool,
+}
+
+/// 符合条件的全部请求的合计，不受翻页影响。
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct RequestTotals {
+    pub count: u64,
+    /// 口径和小时汇总的 `errors` 相同。
+    pub failed: u64,
+    pub usage: Usage,
+    /// 缓存读占全部输入的比例，0 到 1。没有输入时为空。
+    pub cache_rate: Option<f64>,
+    /// 算得出的那些加起来。一次都没算出来，或没有开计价时为空。
+    pub cost_usd: Option<f64>,
+    /// 该计价却没有价钱的请求数。没有开计价时为空。
+    pub cost_unknown: Option<u64>,
+    /// 压缩了几次，含边答边压的。
+    pub compactions: u64,
+    /// 压缩花的钱。边答边压的算整个请求的。什么时候为空同 `cost_usd`。
+    pub compaction_cost_usd: Option<f64>,
+    pub ttft_ms: Option<u32>,
+    pub duration_ms: Option<u32>,
+    /// 最早和最晚一条的开始时间。
+    pub first_ms: Option<i64>,
+    pub last_ms: Option<i64>,
+    /// 相邻两条换了账号的次数。只在按会话筛时有。
+    pub account_changes: Option<u64>,
 }
 
 /// 一条请求的全部记录。插件写的数据由各自的视图给出。
@@ -827,26 +926,28 @@ pub struct RequestDetail {
     pub sent_headers: Vec<(String, String)>,
     pub operation: u8,
     pub agent: u8,
-    pub class: u8,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: u8,
-    /// 会话的 HMAC，十六进制。空串表示不知道。
-    pub session: String,
     pub body_bytes: u64,
     /// 跳过的账号和原因。
-    pub skipped: Vec<(u32, String)>,
+    pub skipped: Vec<(u32, Said)>,
     pub tries: Vec<TryView>,
 }
 
 /// 用量按什么分组。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum UsageBy {
     Hour,
     Model,
+    /// `key` 是小时，`name` 是模型。
+    HourModel,
     Upstream,
     Account,
-    Client,
+    /// 接入密钥。
+    Key,
+    /// 客户端用的接口。花费表里没有这一列，这样分没有花费。
+    Protocol,
 }
 
 impl UsageBy {
@@ -855,9 +956,40 @@ impl UsageBy {
         match self {
             UsageBy::Hour => ("hour * 3600000", "NULL"),
             UsageBy::Model => ("model", "NULL"),
-            UsageBy::Client => ("client", "NULL"),
+            UsageBy::HourModel => ("hour * 3600000", "model"),
+            // 汇总表的 `client` 列存的是接入密钥。
+            UsageBy::Key => ("client", "NULL"),
+            // 数字是 `Protocol` 的编号。
+            UsageBy::Protocol => (
+                "CASE protocol WHEN 0 THEN 'chat' WHEN 1 THEN 'responses' WHEN 2 THEN 'messages' ELSE 'gemini' END",
+                "NULL",
+            ),
             UsageBy::Upstream => ("channel_id", "(SELECT name FROM label WHERE kind = 0 AND label.id = channel_id)"),
             UsageBy::Account => ("account_id", "(SELECT name FROM label WHERE kind = 1 AND label.id = account_id)"),
+        }
+    }
+
+    /// `GROUP BY` 和排序用的列。只有按小时和模型分要两列。
+    pub(crate) fn group(self) -> &'static str {
+        match self {
+            UsageBy::HourModel => "hour, model",
+            _ => self.columns().0,
+        }
+    }
+
+    /// 模型名归到官方名，并给出合并用的键。
+    pub(crate) fn merged(
+        self,
+        key: String,
+        name: String,
+        rename: &dyn Fn(String) -> String,
+    ) -> ((String, Option<String>), String, String) {
+        if self == UsageBy::HourModel {
+            let name = rename(name);
+            ((key.clone(), Some(name.clone())), key, name)
+        } else {
+            let key = rename(key);
+            ((key.clone(), None), key, name)
         }
     }
 }
@@ -865,12 +997,15 @@ impl UsageBy {
 /// 小时汇总表按 `UsageBy` 合并后的一行。明细丢了也算在内。
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct UsageRow {
-    /// 小时起点的 Unix 毫秒、模型名、渠道或账号编号、客户端编号。
+    /// 小时起点的 Unix 毫秒、模型名、渠道或账号编号、接入密钥编号、接口名。
     pub key: String,
     /// 渠道和账号的名字，其余为空。
     pub name: String,
     pub requests: u64,
+    /// 没成功的次数，不含网关自己发的检测和测试。
     pub errors: u64,
+    /// `requests` 里网关自己发的检测和测试次数。算成功率时从分母里扣掉。
+    pub probes: u64,
     /// 其中只剩用量、没有明细的请求。
     pub no_detail: u64,
     pub usage: Usage,
@@ -914,7 +1049,7 @@ pub struct HealthRow {
     pub rule: u8,
 }
 
-/// 日志保留多久、占多少磁盘。头的保留天数在 `ft-headers` 的设置里。
+/// 日志保留多久、占多少磁盘。头的保留天数在配置的 `[headers]` 里。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
@@ -934,17 +1069,15 @@ impl Default for StorageConfig {
 /// 设置页的存储一栏。
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct StorageView {
-    /// 现在写不进去的原因。空串表示正常。
-    pub error: String,
+    /// 现在写不进去的原因。
+    pub error: Option<Said>,
     /// 最近一次出过的问题，已经恢复也留着。
-    pub last_error: String,
+    pub last_error: Option<Said>,
     pub last_error_ms: i64,
-    /// 数据库和 v0.1 旧日志的大小。
     pub disk_bytes: u64,
-    pub legacy_bytes: u64,
     pub limit_bytes: u64,
-    /// 下面两个时间读不出来的原因。空串表示正常。
-    pub times_error: String,
+    /// 下面两个时间读不出来的原因。
+    pub times_error: Option<Said>,
     /// 这个数据库从什么时候开始记。v0.1 的日志不迁移。
     pub history_from_ms: i64,
     /// 现存最早一条明细的时间。0 表示没有。
@@ -961,8 +1094,8 @@ pub struct StorageView {
     pub restarts: u64,
     pub cleaning: bool,
     pub last_clean_ms: i64,
-    /// 自动清理暂停的原因。空串表示没有暂停。
-    pub clean_paused: String,
+    /// 自动清理暂停的原因。
+    pub clean_paused: Option<Said>,
     /// 因为超过总上限删掉的正文、头、明细行数，累计。
     pub trimmed: [u64; 3],
     pub keep: StorageConfig,
@@ -977,13 +1110,13 @@ pub struct PluginView {
     /// builtin、dll、missing。
     pub form: String,
     pub enabled: bool,
-    /// 停用、拒绝加载或安全启动的原因。空串表示正常。
-    pub stopped: String,
+    /// 停用、拒绝加载或安全启动的原因。没有表示正常。
+    pub stopped: Option<crate::said::Said>,
     /// 不影响运行、但用户该知道的事，例如依赖的插件没开、操作被拒绝。
-    pub warning: String,
+    pub warning: Option<crate::said::Said>,
     /// 清单原文转成 JSON，界面据此画设置、视图和按钮。
-    pub manifest: serde_json::Value,
-    pub settings: serde_json::Value,
+    pub manifest: Value,
+    pub settings: Value,
     /// 外部文件的 SHA-256。
     pub sha256: String,
     pub calls: u64,
@@ -992,7 +1125,7 @@ pub struct PluginView {
     pub ignored: u64,
     /// 抽样得到的平均每次调用纳秒数。
     pub mean_ns: u64,
-    pub last_error: String,
+    pub last_error: Option<crate::said::Said>,
     pub last_error_ms: i64,
 }
 
@@ -1003,11 +1136,11 @@ pub struct ImportReport {
     /// 同一个账号已存在，令牌已更新。
     pub updated: Vec<u32>,
     /// 第几条、为什么没导入。
-    pub rejected: Vec<(u32, String)>,
+    pub rejected: Vec<(u32, Said)>,
     /// 跳过的空行数。
     pub blank: u32,
     /// 已导入，但有话要说的账号：编号和原因。
-    pub notes: Vec<(u32, String)>,
+    pub notes: Vec<(u32, Said)>,
 }
 
 /// 发一句 hi，看上游计了多少输入 token。
@@ -1021,7 +1154,7 @@ pub struct HiddenCheck {
     /// 0 表示还没有测成过。
     pub checked_at_ms: i64,
     /// 最近一次没测成的原因。旧的数值和日期留着。
-    pub error: String,
+    pub error: Option<Said>,
     /// 每次测成的时间和结果，新的在后。
     #[serde(default)]
     pub past: Vec<(i64, Option<u32>)>,
@@ -1040,12 +1173,14 @@ pub enum LoginStatus {
         /// 在等浏览器跳回来。没在等时只能粘贴网址。
         listening: bool,
         /// 要让用户知道的情况，比如哪个端口被占用。
-        note: String,
+        note: Option<Said>,
+        /// 设备码登录时要人输入的码。
+        code: Option<String>,
     },
     Done {
         account: u32,
     },
     Failed {
-        reason: String,
+        reason: Said,
     },
 }

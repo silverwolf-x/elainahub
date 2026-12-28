@@ -3,6 +3,9 @@
 //! 选路时只查一份避开名单，O(候选数 × 名单长度)；其余都在写日志的线程和后台。
 mod answer;
 mod rules;
+// 和 model-check 用同一个判断，两边的结论才一致。
+#[path = "../../model-check/src/same.rs"]
+mod same;
 mod state;
 
 use std::collections::BTreeMap;
@@ -14,6 +17,7 @@ use elaina_plugin::{
 use serde_json::{Value as Json, json};
 
 use rules::{Found, MODEL};
+use same::same_model;
 use state::{Account, Event, Pace, State, hours};
 
 const VERSION: u32 = 1;
@@ -39,16 +43,16 @@ fn methods(name: &str) -> Option<Vec<&'static str>> {
 
 impl Settings {
     fn parse(text: &str) -> Result<Settings, String> {
-        let all: Json = serde_json::from_str(text).map_err(|e| format!("设置读不懂：{e}"))?;
-        let number = |key: &str| all[key].as_i64().ok_or_else(|| format!("设置 {key} 要是整数"));
+        let all: Json = serde_json::from_str(text).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
+        let number = |key: &str| all[key].as_i64().ok_or_else(|| elaina_plugin::said!("setting_int", key = key).to_string());
         let list =
-            |key: &str| all[key].as_str().and_then(methods).ok_or_else(|| format!("设置 {key} 不是认识的检测方法"));
+            |key: &str| all[key].as_str().and_then(methods).ok_or_else(|| elaina_plugin::said!("setting_method", key = key).to_string());
         Ok(Settings {
             auto: all["auto"].as_bool().unwrap_or(false),
             first: list("first")?,
             confirm: list("confirm")?,
             pace: Pace { cooldown: hours(number("cooldown_hours")?), recheck: hours(number("recheck_hours")?) },
-            daily: u32::try_from(number("daily")?).map_err(|e| format!("设置 daily 不对：{e}"))?,
+            daily: u32::try_from(number("daily")?).map_err(|e| elaina_plugin::said!("daily_bad", detail = e.to_string()).to_string())?,
         })
     }
 }
@@ -100,33 +104,22 @@ fn save(id: u32, a: &Account, now: i64, out: &Out) {
     );
 }
 
-/// 只忽略大小写、路由前缀和日期后缀。认错了也只是多测一轮。
-fn same_model(a: &str, b: &str) -> bool {
-    let bare = |name: &str| name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    let (a, b) = (bare(a), bare(b));
-    let dated = |long: &str, short: &str| {
-        let rest = long.strip_prefix(short).and_then(|rest| rest.strip_prefix('-'));
-        rest.is_some_and(|rest| rest.len() >= 4 && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
-    };
-    a == b || dated(&a, &b) || dated(&b, &a)
-}
-
 /// 这次尝试里的被动信号：种类和说明。
 fn signals(t: &TryView<'_>) -> Vec<(&'static str, String)> {
     let mut all = Vec::new();
     let sent = t.model_sent.text().unwrap_or_default();
     let mut told = [t.model_head, t.model_first, t.model_last].into_iter().filter_map(|m| m.text());
     if let Some(other) = told.find(|m| !m.is_empty() && !sent.is_empty() && !same_model(sent, m)) {
-        all.push(("model", format!("发的是 {sent}，上游回报 {other}")));
+        all.push(("model", elaina_plugin::said!("signal_model", sent = sent, other = other).to_string()));
     }
     // 下面两条的期望值只对这一个模型有依据。
     if same_model(sent, MODEL) {
         if t.top_p_sent.is_nan() && rules::is_low(t.top_p_reported) {
-            all.push(("top_p", format!("没有指定 top_p，上游回报 {}", t.top_p_reported)));
+            all.push(("top_p", elaina_plugin::said!("signal_top_p", value = t.top_p_reported).to_string()));
         }
         let buffer = t.response_headers.find("x-codex-safety-buffering-enabled").map(str::trim);
         if buffer.is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0") {
-            all.push(("safety", "安全缓冲头写着关闭".into()));
+            all.push(("safety", elaina_plugin::said!("signal_safety").to_string()));
         }
     }
     all
@@ -147,17 +140,17 @@ fn takes_responses(channel: &Json) -> bool {
 
 /// 不能检测的原因。不花钱。
 fn refuse(found: Option<(&Json, &Json)>) -> Option<String> {
-    let Some((channel, account)) = found else { return Some("没有这个账号".into()) };
+    let Some((channel, account)) = found else { return Some(elaina_plugin::said!("no_account").to_string()) };
     if account["kind"] == "client_login" {
-        return Some("这个账号用客户端自己的登录，不拿它检测".into());
+        return Some(elaina_plugin::said!("client_login").to_string());
     }
     if !takes_responses(channel) {
-        return Some("这个渠道不收 Responses 请求，检测用不了".into());
+        return Some(elaina_plugin::said!("no_responses").to_string());
     }
     let models = list(&channel["models"]);
     let mut names = models.iter().chain(channel["aliases"].as_object().into_iter().flat_map(|a| a.values()));
     if !models.is_empty() && !names.any(|m| m.as_str().is_some_and(|m| same_model(m, MODEL))) {
-        return Some(format!("检测要用 {MODEL}（判定规则只在这个模型上验证过），这个渠道的模型列表里没有它"));
+        return Some(elaina_plugin::said!("model_needed", model = MODEL).to_string());
     }
     None
 }
@@ -194,7 +187,7 @@ impl Guard {
                 accounts.insert(small(0), account);
             })?;
             if bad > 0 {
-                self.host.note(2, &format!("有 {bad} 个账号的状态读不懂，当作没有检测过"));
+                self.host.note(2, &elaina_plugin::said!("states_bad", bad = bad).to_string());
             }
             (book.accounts, book.loaded) = (accounts, true);
             self.publish(&book);
@@ -210,7 +203,7 @@ impl Guard {
     /// 开始一轮。返回没有开始的原因。
     fn start(&self, book: &mut Book, id: u32, methods: &[&'static str], now: i64, out: &Out) -> Option<String> {
         if book.runs.contains_key(&id) {
-            return Some("这个账号上一轮检测还没有结果".into());
+            return Some(elaina_plugin::said!("still_running").to_string());
         }
         let daily = self.settings.get().daily;
         let account = book.accounts.entry(id).or_default();
@@ -221,7 +214,7 @@ impl Guard {
             }
             save(id, account, now, out);
             let (sent, need) = (account.sent, methods.len());
-            return Some(format!("这个账号今天已经发了 {sent} 个检测请求，上限 {daily} 个，这次要 {need} 个"));
+            return Some(elaina_plugin::said!("daily_used", sent = sent, daily = daily, need = need).to_string());
         }
         if account.next_ms != 0 {
             // 程序中途退出时，过一会儿重来。
@@ -262,14 +255,15 @@ impl Guard {
         account.checked_ms = now;
         // 没测成的原因跟着这次结果走：状态不变时页面靠它说明。
         let failed = run.done.iter().find(|(_, f)| f.state == "failed").map(|(_, f)| f.detail.as_str());
-        let error = failed.or(run.done.is_empty().then_some("检测没有等到结果"));
+        let no_result = elaina_plugin::said!("no_result").to_string();
+        let error = failed.or(run.done.is_empty().then_some(no_result.as_str()));
         account.last = json!({"method": names.join("+"), "model_seen": seen, "score": score,
             "requests": run.done.len(), "error": error});
         let before = account.state;
         account.step(&event, now, &self.settings.get().pace);
         save(id, account, now, out);
         if account.state != before {
-            self.host.note(0, &format!("账号 {id}：{} → {}", before.name(), account.state.name()));
+            self.host.note(0, &elaina_plugin::said!("state_changed", id = id, before = before.name(), after = account.state.name()).to_string());
         }
         if matches!(event, Event::Hit) {
             let detail: Vec<String> = run.done.iter().map(|(name, f)| format!("{name}={}", f.state)).collect();
@@ -291,7 +285,7 @@ impl Guard {
         let Book { accounts, runs, .. } = &mut *book;
         let run = runs.get_mut(&id).filter(|r| r.id.to_string() == run_id && r.todo.first() == Some(&method));
         let Some(run) = run else {
-            self.host.note(1, "有一个检测的回信来得太晚，没有用");
+            self.host.note(1, &elaina_plugin::said!("late_reply").to_string());
             return Ok(());
         };
         let found = if method == "audio" { rules::audio(view.status, &data) } else { rules::top_p(view.status, &data) };
@@ -320,7 +314,7 @@ impl Guard {
     }
 
     fn channels(&self) -> Result<Json, String> {
-        serde_json::from_str(&self.host.channels()?).map_err(|e| format!("渠道列表读不懂：{e}"))
+        serde_json::from_str(&self.host.channels()?).map_err(|e| elaina_plugin::said!("channels_bad", detail = e.to_string()).to_string())
     }
 
     fn tick(&self, now: i64, out: &Out) -> Result<(), String> {
@@ -328,7 +322,7 @@ impl Guard {
         let mut book = self.book()?;
         let lost: Vec<u32> = book.runs.iter().filter(|(_, r)| now - r.id > GIVE_UP_MS).map(|(id, _)| *id).collect();
         for id in lost {
-            self.host.note(1, &format!("账号 {id} 的检测没有等到结果"));
+            self.host.note(1, &elaina_plugin::said!("check_timeout", id = id).to_string());
             self.finish(&mut book, id, now, out);
         }
         let due = |(id, a): (&u32, &Account)| (a.next_ms != 0 && a.next_ms <= now).then_some(*id);
@@ -340,10 +334,10 @@ impl Guard {
         for id in due {
             let found = locate(&all, id);
             // 自动检测只用 Codex 登录的账号：别的渠道是按量付费的，要用户自己按。
-            let other = found.is_some_and(|(_, a)| a["kind"] != "codex").then(|| "不是 Codex 登录，不自动检测".into());
+            let other = found.is_some_and(|(_, a)| a["kind"] != "codex").then(|| elaina_plugin::said!("not_codex").to_string());
             let account = book.accounts.entry(id).or_default();
             if let Some(why) = refuse(found).or(other) {
-                self.host.note(0, &format!("账号 {id}：{why}"));
+                self.host.note(0, &elaina_plugin::said!("account_why", id = id, why = serde_json::from_str::<Json>(&why).unwrap_or_else(|_| why.clone().into())).to_string());
                 if found.is_some() && (account.streak > 0 || account.state == State::Degraded) {
                     // 用户自己测出来的结论留着，只是不再自动测。
                     account.next_ms = 0;
@@ -351,7 +345,7 @@ impl Guard {
                     let before = account.state;
                     account.step(&Event::Release, now, &settings.pace);
                     if account.state != before {
-                        let text = format!("账号 {id}：{} → {}", before.name(), account.state.name());
+                        let text = elaina_plugin::said!("state_changed", id = id, before = before.name(), after = account.state.name()).to_string();
                         self.host.note(0, &text);
                     }
                 }
@@ -361,7 +355,7 @@ impl Guard {
             let again = account.state == State::Degraded || account.streak > 0;
             let methods = if again { &settings.confirm } else { &settings.first };
             if let Some(why) = self.start(&mut book, id, methods, now, out) {
-                self.host.note(0, &format!("账号 {id}：{why}"));
+                self.host.note(0, &elaina_plugin::said!("account_why", id = id, why = serde_json::from_str::<Json>(&why).unwrap_or_else(|_| why.clone().into())).to_string());
             }
         }
         self.publish(&book);
@@ -370,7 +364,7 @@ impl Guard {
 
     fn action(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
         let args: Json =
-            serde_json::from_str(view.data.text().unwrap_or("{}")).map_err(|e| format!("参数读不懂：{e}"))?;
+            serde_json::from_str(view.data.text().unwrap_or("{}")).map_err(|e| elaina_plugin::said!("args_bad", detail = e.to_string()).to_string())?;
         let now = view.now_ms;
         let all = self.channels()?;
         let mut book = self.book()?;
@@ -378,7 +372,7 @@ impl Guard {
             out.result(&self.list(&all, &book, now).to_string());
             return Ok(());
         }
-        let id = args["account"].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("没有说是哪个账号")?;
+        let id = args["account"].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or(elaina_plugin::said!("account_unnamed").to_string())?;
         let settings = self.settings.get();
         if view.name.text() == Some("release") {
             if let Some(account) = book.accounts.get_mut(&id) {
@@ -386,13 +380,13 @@ impl Guard {
                 account.step(&Event::Release, now, &settings.pace);
                 save(id, account, now, out);
                 if account.state != before {
-                    let text = format!("账号 {id}：手动放回，{} → {}", before.name(), account.state.name());
+                    let text = elaina_plugin::said!("released", id = id, before = before.name(), after = account.state.name()).to_string();
                     self.host.note(0, &text);
                 }
             }
             book.runs.remove(&id);
             self.publish(&book);
-            out.result(&json!({"已放回": id}).to_string());
+            out.result(&json!({"note": elaina_plugin::said!("released_now", id = id)}).to_string());
             return Ok(());
         }
         let methods = match args["methods"].as_array() {
@@ -401,14 +395,15 @@ impl Guard {
                 let mut all = Vec::new();
                 for name in names {
                     let known = name.as_str().filter(|n| *n != "both").and_then(methods);
-                    all.extend(known.ok_or_else(|| format!("没有检测方法 {name}，只有 audio 和 top_p"))?);
+                    all.extend(known.ok_or_else(|| elaina_plugin::said!("unknown_method", method = name).to_string())?);
                 }
-                all.dedup();
+                let mut seen = std::collections::BTreeSet::new();
+                all.retain(|method| seen.insert(*method));
                 all
             }
         };
         if methods.is_empty() {
-            return Err("至少选一种检测方法".into());
+            return Err(elaina_plugin::said!("pick_method").to_string());
         }
         let found = locate(&all, id);
         let mut why = refuse(found);
@@ -418,8 +413,8 @@ impl Guard {
             why = self.start(&mut book, id, &methods, now, out);
         }
         out.result(&match why {
-            Some(why) => json!({"没有发出请求": why}).to_string(),
-            None => json!({"已开始": format!("至多 {} 个请求，每个至多等 2 分钟", methods.len())}).to_string(),
+            Some(why) => json!({"note": serde_json::from_str::<Json>(&why).unwrap_or_else(|_| why.clone().into())}).to_string(),
+            None => json!({"note": elaina_plugin::said!("started", count = methods.len())}).to_string(),
         });
         Ok(())
     }
@@ -467,7 +462,7 @@ impl Plugin for Guard {
         let avoided = self.avoided.get();
         if !avoided.is_empty() {
             for one in view.candidates.items().iter().filter(|c| avoided.contains(&c.account)) {
-                out.avoid(one.account, "两轮检测都有降智特征，先用别的账号");
+                out.avoid(one.account, &elaina_plugin::said!("avoid_degraded").to_string());
             }
         }
         Ok(())

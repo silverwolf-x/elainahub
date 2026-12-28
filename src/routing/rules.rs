@@ -1,0 +1,503 @@
+//! 失败判定。一次尝试的结果按表自上而下，先命中的那一行决定冷却范围和下一步。
+//! 编号和参数见 docs/architecture.md 10.5，R35 见 docs/plans/07-failover-commit.md。
+//! 时间 O(行数 + 错误正文)，只在失败时跑。
+use elaina_plugin::operation;
+use hyper::HeaderMap;
+use serde_json::Value;
+
+use crate::said::Said;
+use crate::types::{AccountKind, Decision, Next, Scope};
+
+const DAY_MS: i64 = 86_400_000;
+/// 上游给的恢复时间最多信这么久。周窗口在一周内重置。
+const LONGEST_MS: i64 = 8 * DAY_MS;
+
+/// 没有拿到可用响应的原因。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lost {
+    /// 客户端走了。
+    Canceled,
+    /// 网关自己的问题。
+    Local,
+    /// 请求转不成这个候选的协议。
+    Convert,
+    /// 已经提交，之后断流或长时间没有内容。
+    Committed,
+    /// 没连上，请求没有发出。
+    Connect,
+    /// 复用的旧连接断开，一个响应字节都没收到。
+    Reused,
+    /// 流式请求迟迟没有首个事件。
+    FirstEvent,
+    /// 只收到前导就断了。
+    Preamble,
+    /// 其余“已发出但没有可用结果”。
+    Timeout,
+    /// 2xx，但正文读不懂。
+    Undecodable,
+    /// 插件把空回复改判成失败。
+    Empty,
+}
+
+pub struct Seen<'a> {
+    /// 0 表示没有响应头。流内的错误事件用 [`normalize`] 换成状态码。
+    pub status: u16,
+    pub headers: &'a HeaderMap,
+    /// 上游错误正文的开头，可能为空。
+    pub body: &'a [u8],
+    pub lost: Option<Lost>,
+    /// 编号见 `elaina_plugin::operation`。
+    pub op: u8,
+    pub kind: AccountKind,
+    pub now_ms: i64,
+    /// 这个请求已经刷新过一次登录。
+    pub renewed: bool,
+    /// 这个请求已经剥过一次加密推理。
+    pub stripped: bool,
+    /// 客户端让原厂压缩这段对话。
+    pub remote: bool,
+    /// 剥过加密推理以后，对话里还有压缩密文。
+    pub sealed: bool,
+}
+
+/// 上游没给恢复时间时的退避：基数、上限，以及连续失败几次才开始冷却。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Cool {
+    pub base_ms: i64,
+    pub max_ms: i64,
+    pub after: u8,
+}
+
+pub struct Rule {
+    pub id: u8,
+    pub scope: Scope,
+    pub next: Next,
+    pub cool: Option<Cool>,
+    when: fn(&Facts<'_>) -> bool,
+}
+
+const fn cool(base_s: i64, max_s: i64, after: u8) -> Option<Cool> {
+    Some(Cool { base_ms: base_s * 1000, max_ms: max_s * 1000, after })
+}
+
+macro_rules! rules {
+    ($($id:literal $scope:ident $next:ident $cool:expr, $when:expr;)*) => {
+        &[$(Rule { id: $id, scope: Scope::$scope, next: Next::$next, cool: $cool, when: $when }),*]
+    };
+}
+
+pub static RULES: &[Rule] = rules! {
+    0  None         Stop        None, |f| f.lost(Lost::Canceled);
+    1  None         Stop        None, |f| f.lost(Lost::Local);
+    2  None         Stop        None, |f| {
+        f.seen.kind == AccountKind::ClientLogin && matches!(f.seen.status, 401 | 403)
+    };
+    14 None         Candidate   None, |f| f.lost(Lost::Convert);
+    15 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
+    10 Endpoint     Endpoint    cool(10, 300, 3), |f| f.lost(Lost::Connect);
+    11 None         SameOnce    None, |f| f.lost(Lost::Reused);
+    12 Route        UnknownOnce cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
+    13 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Preamble);
+    16 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Timeout);
+    60 None         Stop        None, |f| f.lost(Lost::Undecodable);
+    61 None         Candidate   None, |f| f.lost(Lost::Empty);
+    20 Account      Candidate   None, |f| f.window().is_some();
+    21 Account      Candidate   cool(1800, 21600, 1), |f| f.broke();
+    22 AccountModel Candidate   cool(10, 1800, 1), |f| f.seen.status == 429;
+    23 AccountModel Candidate   cool(60, 300, 2), |f| f.seen.status == 402;
+    35 None         RefreshOnce None, |f| {
+        f.seen.status == 401 && !f.seen.renewed && matches!(f.seen.kind, AccountKind::Codex | AccountKind::Claude)
+    };
+    31 Account      Candidate   cool(300, 3600, 1), |f| f.bad_key();
+    32 Endpoint     Endpoint    cool(60, 600, 1), |f| f.blocked();
+    33 Route        Route       cool(1800, 21600, 1), |f| {
+        matches!(f.seen.status, 400 | 403 | 451) && f.says(REGION)
+    };
+    45 None         CompactOnce None, |f| f.seen.remote && f.no_compact();
+    40 AccountModel Candidate   cool(600, 21600, 1), |f| f.no_model();
+    43 None         Route       None, |f| f.seen.status == 404;
+    44 None         Route       None, |f| (300..400).contains(&f.seen.status);
+    34 Account      Candidate   cool(300, 3600, 1), |f| f.seen.status == 403;
+    41 None         StripOnce   None, |f| {
+        !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
+    };
+    46 None         Candidate   None, |f| {
+        f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
+    };
+    50 Route        Route       cool(10, 300, 3), |f| {
+        matches!(f.seen.status, 503 | 529) || f.seen.status >= 500 && f.says(&["overloaded", "at capacity"])
+    };
+    42 None         Stop        None, |f| (400..500).contains(&f.seen.status);
+    51 Route        Route       cool(10, 300, 3), |f| f.seen.status >= 500;
+    99 None         Route       None, |_| true;
+};
+
+const REGION: &[&str] = &[
+    "unsupported_country",
+    "country, region, or territory not supported",
+    "user location is not supported",
+    "not available in your region",
+    "not available in your country",
+    "unsupported region",
+];
+
+/// 错误正文里和判定有关的部分，都已转成小写。
+struct Facts<'a> {
+    seen: &'a Seen<'a>,
+    json: Option<Value>,
+    codes: Vec<String>,
+    text: String,
+}
+
+fn parse(body: &[u8]) -> Option<Value> {
+    match serde_json::from_slice(body).ok()? {
+        // Gemini 的非 SSE 流把错误放在数组里。
+        Value::Array(mut items) if !items.is_empty() => Some(items.swap_remove(0)),
+        other => Some(other),
+    }
+}
+
+const CODES: [&str; 8] = [
+    "/error/code",
+    "/error/type",
+    "/error/status",
+    "/response/error/code",
+    "/response/error/type",
+    "/error/error/type",
+    "/code",
+    "/type",
+];
+const MESSAGES: [&str; 6] = ["/error/message", "/response/error/message", "/message", "/error", "/detail", "/msg"];
+
+fn strings<'a>(json: &'a Value, at: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
+    at.iter().filter_map(|p| json.pointer(p)?.as_str())
+}
+
+/// 上游错误正文里给人看的那句话，不论哪种协议。
+pub fn message(body: &[u8]) -> Option<String> {
+    parse(body).and_then(|json| strings(&json, &MESSAGES).next().map(str::to_owned))
+}
+
+/// 在任意深度找一个键。
+fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|v| find(v, key))),
+        Value::Array(a) => a.iter().find_map(|v| find(v, key)),
+        _ => None,
+    }
+}
+
+impl<'a> Facts<'a> {
+    fn new(seen: &'a Seen<'a>) -> Facts<'a> {
+        let json = if seen.lost.is_some() { None } else { parse(seen.body) };
+        let (codes, text) = match &json {
+            Some(json) => (
+                strings(json, &CODES).map(str::to_lowercase).collect(),
+                strings(json, &MESSAGES).next().unwrap_or_default().to_lowercase(),
+            ),
+            None => (Vec::new(), String::from_utf8_lossy(seen.body).to_lowercase()),
+        };
+        Facts { seen, json, codes, text }
+    }
+
+    fn lost(&self, lost: Lost) -> bool {
+        self.seen.lost == Some(lost)
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.seen.headers.get(name)?.to_str().ok().map(str::trim)
+    }
+
+    fn code(&self, any: &[&str]) -> bool {
+        self.codes.iter().any(|c| any.contains(&c.as_str()))
+    }
+
+    fn says(&self, any: &[&str]) -> bool {
+        any.iter().any(|p| self.text.contains(p) || self.codes.iter().any(|c| c.contains(p)))
+    }
+
+    /// 只认将来的时间，过去的等于没给。
+    fn future(&self, at_ms: i64) -> Option<i64> {
+        (at_ms > self.seen.now_ms).then_some(at_ms.min(self.seen.now_ms + LONGEST_MS))
+    }
+
+    fn after(&self, secs: f64) -> Option<i64> {
+        self.future(self.seen.now_ms + (secs.clamp(0.0, 1e9) * 1000.0) as i64)
+    }
+
+    /// Unix 秒或 RFC 3339。
+    fn at(&self, name: &str) -> Option<i64> {
+        let text = self.header(name)?;
+        self.future(match text.parse::<u32>() {
+            Ok(secs) => i64::from(secs) * 1000,
+            Err(_) => date_ms(text)?,
+        })
+    }
+
+    /// 额度窗口用尽时的恢复时间（R20），以及是不是只限这个模型。
+    fn window(&self) -> Option<(i64, bool)> {
+        let status = self.seen.status;
+        if status == 429 {
+            let is = |name: &str| self.header(name) == Some("rejected");
+            let shared = is("anthropic-ratelimit-unified-5h-status") || is("anthropic-ratelimit-unified-7d-status");
+            if (shared || is("anthropic-ratelimit-unified-status"))
+                && let Some(until) = self.at("anthropic-ratelimit-unified-reset")
+            {
+                let claim = self.header("anthropic-ratelimit-unified-representative-claim").unwrap_or_default();
+                let one_model = ["opus", "sonnet", "overage", "_oi"].iter().any(|part| claim.contains(part));
+                return Some((until, one_model && !shared));
+            }
+            let codex = ["primary", "secondary"].into_iter().filter_map(|which| {
+                let of = |what: &str| self.header(&format!("x-codex-{which}-{what}"));
+                of("used-percent")?.parse::<f64>().ok().filter(|used| *used >= 100.0)?;
+                let secs = of("reset-after-seconds").and_then(|v| v.parse().ok());
+                secs.and_then(|s| self.after(s)).or_else(|| self.at(&format!("x-codex-{which}-reset-at")))
+            });
+            if let Some(until) = codex.max() {
+                return Some((until, false));
+            }
+        }
+        if !matches!(status, 400 | 402 | 429) {
+            return None;
+        }
+        let json = self.json.as_ref();
+        let number = |key: &str| json.and_then(|j| find(j, key)).and_then(Value::as_f64);
+        let told = number("resets_in_seconds")
+            .and_then(|secs| self.after(secs))
+            .or_else(|| self.future((number("resets_at")? * 1000.0) as i64))
+            .or_else(|| {
+                // 智谱：“已达到 5 小时的使用上限。您的限额将在 2026-01-02 03:04:05 重置。”写的是北京时间。
+                let limit = self.says(&["使用上限", "usage limit", "限额将在"]);
+                // 前面可能有别的“20”（比如“200 次”），逐个试，取第一个完整的将来时间。
+                let mut starts = self.text.match_indices("20").filter(|_| limit);
+                starts.find_map(|(at, _)| self.future(date_ms(self.text.get(at..at + 19)?)? - 8 * 3_600_000))
+            });
+        told.map(|until| (until, false))
+    }
+
+    /// 普通限流的恢复时间。
+    fn retry_after(&self) -> Option<i64> {
+        // 负数和写错的当作没有。
+        let plain = || match self.header("retry-after")?.parse::<u64>() {
+            Ok(secs) => self.after((secs as f64).max(1.0)),
+            Err(_) => self.future(date_ms(self.header("retry-after")?)?),
+        };
+        let millis = || self.after(f64::from(self.header("retry-after-ms")?.parse::<u32>().ok()?) / 1000.0);
+        let delay = || self.after(duration(find(self.json.as_ref()?, "retryDelay")?.as_str()?)?);
+        let emptied = || {
+            let openai = ["requests", "tokens"].into_iter().filter_map(|what| {
+                (self.header(&format!("x-ratelimit-remaining-{what}"))? == "0").then_some(())?;
+                self.after(duration(self.header(&format!("x-ratelimit-reset-{what}"))?)?)
+            });
+            let anthropic = ["requests", "tokens", "input-tokens", "output-tokens"].into_iter().filter_map(|what| {
+                (self.header(&format!("anthropic-ratelimit-{what}-remaining"))? == "0").then_some(())?;
+                self.at(&format!("anthropic-ratelimit-{what}-reset"))
+            });
+            openai.chain(anthropic).max()
+        };
+        plain().or_else(millis).or_else(delay).or_else(emptied)
+    }
+
+    fn broke(&self) -> bool {
+        matches!(self.seen.status, 400 | 402 | 403 | 429)
+            && (self.code(&[
+                "insufficient_quota",
+                "insufficient_user_quota",
+                "insufficient_balance",
+                "billing_hard_limit_reached",
+                "billing_not_active",
+                "arrearage",
+            ]) || self.says(&["credit balance is too low", "insufficient balance", "余额不足", "额度不足", "欠费"]))
+    }
+
+    fn bad_key(&self) -> bool {
+        self.seen.status == 401
+            || matches!(self.seen.status, 400 | 403)
+                && (self.code(&["invalid_api_key", "authentication_error"])
+                    || self.says(&["api key not valid", "invalid api key", "incorrect api key", "无效的令牌"]))
+    }
+
+    fn blocked(&self) -> bool {
+        matches!(self.seen.status, 403 | 503)
+            && (self.header("cf-mitigated").is_some()
+                || self.json.is_none()
+                    && ((self.text.contains("cloudflare")
+                        && self.says(&["attention required", "just a moment", "you have been blocked", "ray id"]))
+                        || self.text.trim_start().starts_with("error code: 10")))
+    }
+
+    fn no_model(&self) -> bool {
+        if self.code(&["model_not_found"]) {
+            return true;
+        }
+        let missing = ["not exist", "not found", "not_found", "不存在"];
+        let denied = ["access", "permission", "not allowed", "无权", "没有权限"];
+        let model = self.text.contains("model") || self.text.contains("模型");
+        model
+            && match self.seen.status {
+                404 => true,
+                403 => self.says(&missing) || self.says(&denied),
+                400 => self.says(&["does not exist", "model not exist", "模型不存在"]),
+                _ => false,
+            }
+    }
+
+    /// 上游不会压缩。文案认得窄：密钥被拒排在前面，别的 4xx 照旧判。
+    fn no_compact(&self) -> bool {
+        match self.seen.status {
+            404 | 405 | 501 if !self.no_model() => true,
+            400 | 403 | 404 | 422 => {
+                self.says(&["compact", "压缩"])
+                    && self.says(&["unsupported", "not support", "not available", "不支持"])
+            }
+            _ => false,
+        }
+    }
+
+    fn foreign_reasoning(&self) -> bool {
+        self.seen.status == 400
+            && (self.code(&["invalid_encrypted_content"])
+                || self.text.contains("encrypted")
+                    && self.says(&[
+                        "could not be verified",
+                        "could not decrypt",
+                        "could not be decrypted",
+                        "not issued to",
+                    ])
+                || self.text.contains("items are not persisted when"))
+    }
+}
+
+pub fn classify(seen: &Seen<'_>) -> Decision {
+    let facts = Facts::new(seen);
+    let rule = RULES.iter().find(|r| (r.when)(&facts)).unwrap_or(&RULES[RULES.len() - 1]);
+    let (scope, until_ms) = match rule.id {
+        20 => match facts.window() {
+            Some((until, true)) => (Scope::AccountModel, Some(until)),
+            Some((until, false)) => (Scope::Account, Some(until)),
+            None => (rule.scope, None),
+        },
+        22 | 50 => (rule.scope, facts.retry_after()),
+        _ => (rule.scope, None),
+    };
+    Decision { rule: rule.id, scope, next: rule.next, until_ms }
+}
+
+pub fn rule(id: u8) -> Option<&'static Rule> {
+    RULES.iter().find(|r| r.id == id)
+}
+
+/// 给人看的说明，句子在语言文件的 `[rule]` 下。
+pub fn describe(id: u8) -> Said {
+    Said::rule(rule(id).map_or(99, |r| r.id))
+}
+
+/// 流内错误事件相当于哪个状态码。0 表示认不出，按 R99 处理。
+pub fn normalize(data: &[u8]) -> u16 {
+    let Some(json) = parse(data) else { return 0 };
+    let numeric = ["/error/code", "/error/status", "/status", "/status_code", "/error/status_code", "/code"]
+        .iter()
+        .filter_map(|p| match json.pointer(p)? {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        })
+        .find(|n| (400..600).contains(n));
+    if let Some(status) = numeric {
+        return status as u16;
+    }
+    // 具体的 code 排在笼统的 type 前面，见 CODES 的顺序。
+    let named = strings(&json, &CODES).find_map(|code| {
+        Some(match code.to_lowercase().as_str() {
+            "invalid_request_error"
+            | "invalid_argument"
+            | "failed_precondition"
+            | "context_length_exceeded"
+            | "invalid_prompt"
+            | "invalid_encrypted_content"
+            | "content_policy_violation"
+            | "cyber_policy" => 400,
+            "authentication_error" | "invalid_api_key" | "unauthenticated" | "token_expired" => 401,
+            "billing_error" => 402,
+            "permission_error" | "permission_denied" => 403,
+            "not_found_error" | "model_not_found" | "not_found" => 404,
+            "request_too_large" => 413,
+            "rate_limit_error"
+            | "rate_limit_exceeded"
+            | "insufficient_quota"
+            | "usage_limit_reached"
+            | "usage_not_included"
+            | "resource_exhausted"
+            | "too_many_requests" => 429,
+            "api_error" | "server_error" | "internal_server_error" | "internal" => 500,
+            "timeout_error" | "deadline_exceeded" => 504,
+            "server_is_overloaded" | "slow_down" | "unavailable" => 503,
+            "overloaded_error" => 529,
+            _ => return None,
+        })
+    });
+    named.unwrap_or(0)
+}
+
+/// `1h2m3.5s`、`20ms`，返回秒。
+fn duration(text: &str) -> Option<f64> {
+    let mut total = 0.0;
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
+        let n: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let unit = rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len());
+        total += n * match &rest[..unit] {
+            "ms" => 0.001,
+            "s" | "" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            "d" => 86400.0,
+            _ => return None,
+        };
+        rest = &rest[unit..];
+    }
+    Some(total)
+}
+
+/// `2026-01-02T03:04:05Z`、`2026-01-02 03:04:05`、带时差的 RFC 3339，以及 HTTP 日期
+/// `Fri, 02 Jan 2026 03:04:05 GMT`。没写时差当作 UTC。
+pub(crate) fn date_ms(text: &str) -> Option<i64> {
+    const MONTHS: &str = "janfebmaraprmayjunjulaugsepoctnovdec";
+    let text = text.trim().to_lowercase();
+    let (year, month, day, clock, zone) = if let Some((_, date)) = text.split_once(", ") {
+        let mut parts = date.split(' ');
+        let (day, month, year, clock) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let month = MONTHS.find(month.get(..3)?)? as i64 / 3 + 1;
+        (year.parse().ok()?, month, day.parse().ok()?, clock.to_owned(), 0)
+    } else {
+        let mut date = text.get(..10)?.split('-');
+        let mut next = || date.next()?.parse::<i64>().ok();
+        let (year, month, day) = (next()?, next()?, next()?);
+        let zone = match text.get(19..).unwrap_or_default().trim_start_matches(|c: char| c == '.' || c.is_ascii_digit())
+        {
+            "" | "z" => 0,
+            offset => {
+                let sign = if offset.starts_with('-') { -1 } else { 1 };
+                let (h, m) = offset.get(1..)?.split_once(':')?;
+                sign * (h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?)
+            }
+        };
+        (year, month, day, text.get(11..19)?.to_owned(), zone)
+    };
+    let mut clock = clock.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
+    // 上游写什么年份都可能，不设界乘法会溢出。
+    let day_ok = (1970..10_000).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day);
+    if !day_ok || !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..=60).contains(&s) {
+        return None;
+    }
+    // Howard Hinnant 的 days_from_civil，公有领域。
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let of_era = y.rem_euclid(400) * 365 + y.rem_euclid(400) / 4 - y.rem_euclid(400) / 100 + of_year;
+    let days = era * 146_097 + of_era - 719_468;
+    Some((((days * 24 + h) * 60 + m - zone) * 60 + s) * 1000)
+}

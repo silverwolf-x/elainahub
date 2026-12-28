@@ -1,87 +1,80 @@
-//! 托盘图标、单实例和面板的窗口。面板里画什么在 view.rs。
-use elainahub::Gateway;
-use nsh_platform_windows::windows::Win32::System::Ole::OleInitialize;
-use nsh_platform_windows::{AppOptions, AppView};
+//! 托盘图标、菜单、通知和单实例。面板是单独的程序（ui/Tray.tsx），这里只管启动和收起它。
+use elainahub::said::{self, Said};
+use elainahub::{Gateway, PanelAction, wide};
 use std::cell::{Cell, RefCell};
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::process::Command;
+use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT,
+    WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::HiDpi::{
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
-use windows::Win32::UI::Shell::{
+use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
-
-use crate::view;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::{BOOL, PCWSTR, w};
 
 const CONTROL_MESSAGE: PCWSTR = w!("elainahub.control");
 const CONTROL_SHOW: usize = 0;
 const CONTROL_QUIT: usize = 1;
-/// 96 dpi 时的大小，屏幕放不下就缩。
-const SIZE: (i32, i32) = (380, 660);
-/// 点图标收起面板时，按下的那一刻窗口先失去焦点。这段时间内的按下算“收起”，不再打开。
+/// 点图标收起面板时，按下的那一刻面板先失去焦点、自己退出。这段时间内的按下算“收起”，不再打开。
 const TOGGLE: Duration = Duration::from_millis(250);
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_NAME: PCWSTR = w!("elainahub");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 /// `App::notes` has something to show.
 const NOTE_MESSAGE: u32 = WM_APP + 2;
-/// 面板里按了什么，见 `post`。
+/// 面板里按了什么：菜单的编号，和请求编号（0 是没有）。
 const ACTION_MESSAGE: u32 = WM_APP + 3;
+/// 面板退出了：进程号和退出码。
+const EXIT_MESSAGE: u32 = WM_APP + 4;
 const TRAY_ID: u32 = 1;
 const MENU_OPEN: i32 = 1;
 const MENU_AUTOSTART: i32 = 2;
 const MENU_QUIT: i32 = 3;
 
-/// 面板里的按钮。
-#[derive(Clone, Copy)]
-pub enum Action {
-    /// 打开管理页，可以直接到某个请求。
-    Open(Option<u64>),
-    Quit,
+/// 失败时返回 0 的系统调用。要紧跟在调用后面，别的调用会改掉错误码。
+fn check(ok: BOOL) -> io::Result<()> {
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-/// 交给窗口过程去做：按钮的处理函数里不能销毁它所在的界面。
-pub fn post(window: usize, action: Action) {
-    let (what, id) = match action {
-        Action::Open(id) => (MENU_OPEN, id.unwrap_or_default()),
-        Action::Quit => (MENU_QUIT, 0),
-    };
-    let (what, id) = (WPARAM(what as usize), LPARAM(id as isize));
-    if let Err(e) = unsafe { PostMessageW(Some(HWND(window as *mut _)), ACTION_MESSAGE, what, id) } {
-        log::error!("面板的操作没有送到窗口：{e}");
-    }
+/// 同上，返回句柄的。
+fn made<T>(handle: *mut T) -> io::Result<*mut T> {
+    if handle.is_null() { Err(io::Error::last_os_error()) } else { Ok(handle) }
 }
 
 pub fn message_box(text: &str) {
-    unsafe {
-        MessageBoxW(None, &HSTRING::from(text), w!("elainahub"), MB_ICONERROR | MB_SETFOREGROUND);
-    }
+    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), w!("elainahub"), MB_ICONERROR | MB_SETFOREGROUND) };
 }
 
 pub fn set_dpi_awareness() -> Result<(), String> {
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+    check(unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
         .map_err(|e| format!("无法设置 DPI 感知：{e}"))
 }
 
 /// One instance per data directory: the mutex and the window class share a name derived from it.
 pub struct Instance {
-    name: HSTRING,
+    name: Vec<u16>,
     pub already_running: bool,
 }
 
@@ -94,31 +87,31 @@ impl Instance {
             .to_lowercase()
             .bytes()
             .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-        let name = HSTRING::from(format!("elainahub-{hash:016x}"));
-        let mutex = HSTRING::from(format!("Local\\elainahub-{hash:016x}"));
-        unsafe { CreateMutexW(None, false, &mutex) }.map_err(|e| format!("无法创建单实例锁：{e}"))?;
+        let mutex = wide(format!("Local\\elainahub-{hash:016x}"));
+        made(unsafe { CreateMutexW(null(), 0, mutex.as_ptr()) }).map_err(|e| format!("无法创建单实例锁：{e}"))?;
         let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         // The uninstaller waits on this fixed name, whatever the data directory is.
-        unsafe { CreateMutexW(None, false, w!("Local\\elainahub-running")) }
+        made(unsafe { CreateMutexW(null(), 0, w!("Local\\elainahub-running")) })
             .map_err(|e| format!("无法创建运行标记：{e}"))?;
-        Ok(Self { name, already_running })
+        Ok(Self { name: wide(format!("elainahub-{hash:016x}")), already_running })
     }
 
     pub fn activate(&self) -> Result<(), String> {
         let message = unsafe { RegisterWindowMessageW(CONTROL_MESSAGE) };
         // The first instance may still be starting its gateway, so its window can lag the mutex.
         for _ in 0..50 {
-            if let Ok(hwnd) = unsafe { FindWindowW(&self.name, PCWSTR::null()) } {
+            let hwnd = unsafe { FindWindowW(self.name.as_ptr(), null()) };
+            if !hwnd.is_null() {
                 let mut process = 0;
                 unsafe {
-                    GetWindowThreadProcessId(hwnd, Some(&mut process));
-                    // Refused when we are not the foreground process; the window then only flashes.
-                    let _ = AllowSetForegroundWindow(process);
-                    return PostMessageW(Some(hwnd), message, WPARAM(CONTROL_SHOW), LPARAM(0))
+                    GetWindowThreadProcessId(hwnd, &mut process);
+                    // Refused when we are not the foreground process; the panel then opens without the focus.
+                    AllowSetForegroundWindow(process);
+                    return check(PostMessageW(hwnd, message, CONTROL_SHOW, 0))
                         .map_err(|e| format!("无法唤起已运行的窗口：{e}"));
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
         }
         Err("elainahub 已在运行，但没有可打开的窗口（可能处于无窗口模式）。".into())
     }
@@ -136,7 +129,7 @@ pub fn watch_quit(stop: mpsc::Sender<()>) -> Result<(), String> {
         let _ = ready.send(window);
         if ok {
             let mut message = MSG::default();
-            while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+            while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
                 unsafe { DispatchMessageW(&message) };
             }
         }
@@ -149,43 +142,28 @@ thread_local! {
 }
 
 fn quit_window() -> Result<(), String> {
-    let failed = |e: windows::core::Error| format!("无法创建退出监听窗口：{e}");
+    let failed = |e: io::Error| format!("无法创建退出监听窗口：{e}");
     unsafe {
-        let module = HINSTANCE(GetModuleHandleW(PCWSTR::null()).map_err(failed)?.0);
+        let module = made(GetModuleHandleW(null())).map_err(failed)?;
         let class = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(quit_proc),
             hInstance: module,
             lpszClassName: w!("elainahub.headless"),
             ..Default::default()
         };
-        if RegisterClassExW(&class) == 0 {
-            return Err(failed(windows::core::Error::from_thread()));
-        }
+        check(RegisterClassExW(&class).into()).map_err(failed)?;
         // Top level, not message-only: broadcasts skip message-only windows.
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            class.lpszClassName,
-            w!("elainahub"),
-            WINDOW_STYLE::default(),
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(module),
-            None,
-        )
-        .map_err(failed)?;
+        let (name, none) = (class.lpszClassName, null_mut());
+        made(CreateWindowExW(0, name, w!("elainahub"), 0, 0, 0, 0, 0, none, none, module, null())).map_err(failed)?;
     }
     Ok(())
 }
 
 unsafe extern "system" fn quit_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let control = unsafe { RegisterWindowMessageW(CONTROL_MESSAGE) };
-    let ending = message == WM_ENDSESSION && wparam.0 != 0;
-    if ending || message == WM_CLOSE || (message == control && wparam.0 == CONTROL_QUIT) {
+    let ending = message == WM_ENDSESSION && wparam != 0;
+    if ending || message == WM_CLOSE || (message == control && wparam == CONTROL_QUIT) {
         QUIT.with(|slot| {
             if let Some(stop) = slot.borrow().as_ref() {
                 // A send error means the main thread is already shutting down.
@@ -196,43 +174,59 @@ unsafe extern "system" fn quit_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
             // Windows may kill the process as soon as this returns.
             std::thread::sleep(Duration::from_secs(5));
         }
-        return LRESULT(0);
+        return 0;
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
 /// 用默认浏览器打开。
-fn browse(hwnd: HWND, url: &str) {
-    let none = PCWSTR::null();
-    let code = unsafe { ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(url), none, none, SW_SHOWNORMAL) };
+fn browse(hwnd: HWND, url: &str) -> Result<(), Said> {
+    let code = unsafe { ShellExecuteW(hwnd, w!("open"), wide(url).as_ptr(), null(), null(), SW_SHOWNORMAL) } as usize;
     // By contract a result above 32 is success.
-    if code.0 as usize <= 32 {
-        message_box(&format!(
-            "打不开浏览器（错误码 {}）。请在一分钟内复制这个网址，自己打开：\n{url}",
-            code.0 as usize
-        ));
-    }
+    if code > 32 { Ok(()) } else { Err(Said::new("tray.browser_failed").with("code", code).with("url", url)) }
 }
 
-fn autostarts() -> Result<bool, String> {
-    let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("elainahub"), RRF_RT_REG_SZ, None, None, None) };
+fn registry(status: WIN32_ERROR) -> io::Result<()> {
+    if status == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(status as i32)) }
+}
+
+fn autostarts() -> Result<bool, Said> {
+    let (kind, data, size) = (null_mut(), null_mut(), null_mut());
+    let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, kind, data, size) };
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(false);
     }
-    status.ok().map(|()| true).map_err(|e| format!("读不出开机启动的设置：{e}"))
+    registry(status).map(|()| true).map_err(|e| Said::new("tray.autostart_unread").with("detail", e.to_string()))
 }
 
-fn set_autostart(command: Option<&str>) -> Result<(), String> {
+fn set_autostart(command: Option<&str>) -> Result<(), Said> {
     let status = match command {
         Some(command) => {
-            let text: Vec<u16> = command.encode_utf16().chain([0]).collect();
+            let text = wide(command);
             let bytes = (text.len() * 2) as u32;
-            let data = Some(text.as_ptr().cast());
-            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("elainahub"), REG_SZ.0, data, bytes) }
+            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, REG_SZ, text.as_ptr().cast(), bytes) }
         }
-        None => unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("elainahub")) },
+        None => unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME) },
     };
-    status.ok().map_err(|e| format!("开机启动没有改成：{e}"))
+    registry(status).map_err(|e| Said::new("tray.autostart_failed").with("detail", e.to_string()))
+}
+
+/// 开着的面板。丢掉就关上：作业的句柄一关，系统就结束里面的进程。主程序不管怎么退出，句柄都会关。
+struct Panel {
+    process: u32,
+    _job: OwnedHandle,
+}
+
+fn job() -> io::Result<OwnedHandle> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let size = size_of_val(&limits) as u32;
+    unsafe {
+        let job = OwnedHandle::from_raw_handle(made(CreateJobObjectW(null(), null()))?);
+        let what = JobObjectExtendedLimitInformation;
+        check(SetInformationJobObject(job.as_raw_handle(), what, (&raw const limits).cast(), size))?;
+        Ok(job)
+    }
 }
 
 struct App {
@@ -243,7 +237,8 @@ struct App {
     /// 开机启动时运行的命令。
     autostart: String,
     gateway: RefCell<Option<Gateway>>,
-    view: RefCell<Option<Rc<AppView>>>,
+    panel: RefCell<Option<Panel>>,
+    /// 面板上次关上的时间。
     hidden: Cell<Option<Instant>>,
     /// 这次按下图标是为了收起。
     closing: Cell<bool>,
@@ -270,101 +265,105 @@ thread_local! {
 }
 
 impl App {
-    // No RefCell borrow is held across a Win32 or COM call: those can re-enter the window procedure.
-    fn report(&self, what: &str, result: windows::core::Result<()>) {
+    // No RefCell borrow is held across a Win32 call: those can re-enter the window procedure.
+    fn report(&self, key: &'static str, result: io::Result<()>) {
         if let Err(e) = result {
-            message_box(&format!("{what}失败：{e}"));
+            message_box(&self.text(&Said::new(key).with("detail", e.to_string())));
         }
     }
 
-    fn view(&self) -> Option<Rc<AppView>> {
-        self.view.borrow().clone()
+    /// 网关已经关了就用默认语言。
+    fn text(&self, say: &Said) -> String {
+        self.gateway.borrow().as_ref().map_or_else(|| say.text(said::DEFAULT), |gateway| gateway.text(say))
     }
 
+    /// 面板打不开就开管理页，原因写成横幅。
     fn show(&self) {
-        if self.view().is_none() {
-            let opened = self.place().and_then(|()| self.open_view());
-            if opened.is_err() {
-                self.hide();
-            }
-            self.report("打开面板", opened);
-        }
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            // Refused when the user is typing elsewhere; the panel is topmost, so it is still seen.
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-        self.focus();
-    }
-
-    fn focus(&self) {
-        if let Some(view) = self.view() {
-            // The result is the window that had the focus, so an error can also mean that none had it.
-            let _ = unsafe { SetFocus(Some(view.hwnd())) };
+        self.hide();
+        if let Err(why) = self.open_panel() {
+            self.warn(Said::new("notice.panel_unopened").with("detail", why));
+            self.open_page(None);
         }
     }
 
-    fn open_view(&self) -> windows::core::Result<()> {
-        let Some(feed) = self.gateway.borrow().as_ref().map(Gateway::panel) else { return Ok(()) };
-        let options = AppOptions { app_id: "elainahub".into(), title: "elainahub".into(), ..AppOptions::default() };
-        let view = AppView::new(Some(self.hwnd), options)?;
-        *self.view.borrow_mut() = Some(view.clone());
-        let mut area = RECT::default();
-        unsafe {
-            GetClientRect(self.hwnd, &mut area)?;
-            MoveWindow(view.hwnd(), 0, 0, area.right, area.bottom, true)?;
+    fn warn(&self, say: Said) {
+        if let Some(gateway) = self.gateway.borrow().as_ref() {
+            gateway.warn("tray_panel", say);
         }
-        view.load(view::root(feed, self.hwnd.0 as usize).into());
+    }
+
+    fn open_panel(&self) -> Result<(), Said> {
+        let (url, ticket) = match self.gateway.borrow().as_ref() {
+            Some(gateway) => (gateway.address(), gateway.ticket()?),
+            None => return Ok(()),
+        };
+        let exe = std::env::current_exe().map_err(|e| Said::new("config.exe_path").with("detail", e.to_string()))?;
+        let exe = exe.with_file_name("tray").join("elainahub-tray.exe");
+        let path = exe.display().to_string();
+        let failed = |e: io::Error| Said::new("tray.program_failed").with("path", path.as_str()).with("detail", e.to_string());
+        let (x, y) = self.icon_at().map_err(failed)?;
+        let job = job().map_err(failed)?;
+        // 口令只能用一次，一分钟作废。命令行别的程序看得到，所以放环境变量。
+        let mut child = Command::new(&exe)
+            .env("ELAINAHUB_URL", url)
+            .env("ELAINAHUB_TICKET", ticket)
+            .env("ELAINAHUB_AT", format!("{x},{y}"))
+            .spawn()
+            .map_err(failed)?;
+        if let Err(e) = check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) }) {
+            // 不在作业里，主程序退出时就没有人关它。
+            return Err(match child.kill() {
+                Ok(()) => failed(e),
+                Err(left) => {
+                    let say = Said::new("tray.program_stuck").with("path", path).with("detail", e.to_string());
+                    say.with("left", left.to_string())
+                }
+            });
+        }
+        let (process, window) = (child.id(), self.hwnd as usize);
+        // Refused when the user is typing elsewhere; the panel is topmost, so it is still seen.
+        unsafe { AllowSetForegroundWindow(process) };
+        *self.panel.borrow_mut() = Some(Panel { process, _job: job });
+        std::thread::spawn(move || {
+            // 读不出退出码也算异常退出。
+            let code = child.wait().ok().and_then(|status| status.code()).unwrap_or(-1);
+            // Fails only after the window is gone, and nobody asks about the panel then.
+            unsafe { PostMessageW(window as HWND, EXIT_MESSAGE, process as usize, code as isize) };
+        });
         Ok(())
     }
 
-    /// 界面整个销毁，数据也不再取。
     fn hide(&self) {
-        let view = self.view.borrow_mut().take();
-        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-        if let Some(view) = view {
+        if self.panel.take().is_some() {
             self.hidden.set(Some(Instant::now()));
-            self.report("收起面板", unsafe { DestroyWindow(view.hwnd()) });
         }
     }
 
-    /// 贴着托盘图标，留在那块屏幕的工作区里。图标在哪都行：任务栏可以在四边。
-    fn place(&self) -> windows::core::Result<()> {
+    /// 托盘图标的中心，按主屏的缩放换成 NSH 的点。摆在哪由面板自己算。
+    fn icon_at(&self) -> io::Result<(i32, i32)> {
         let icon = NOTIFYICONIDENTIFIER {
-            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
             hWnd: self.hwnd,
             uID: TRAY_ID,
             ..Default::default()
         };
+        let mut rect = RECT::default();
         let mut at = POINT::default();
-        match unsafe { Shell_NotifyIconGetRect(&icon) } {
-            Ok(rect) => at = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 },
+        if unsafe { Shell_NotifyIconGetRect(&icon, &mut rect) } >= 0 {
+            at = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+        } else {
             // No taskbar right now: the mouse is the next best place.
-            Err(_) => unsafe { GetCursorPos(&mut at)? },
+            check(unsafe { GetCursorPos(&mut at) })?;
         }
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let quiet = SWP_NOZORDER | SWP_NOACTIVATE;
-        unsafe {
-            GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut info).ok()?;
-            let work = info.rcWork;
-            // The window has the dpi of the monitor it is on, so move it there first.
-            SetWindowPos(self.hwnd, None, work.left, work.top, 0, 0, quiet | SWP_NOSIZE)?;
-            let dpi = GetDpiForWindow(self.hwnd) as i32;
-            let gap = 8 * dpi / 96;
-            let width = (SIZE.0 * dpi / 96).min(work.right - work.left - 2 * gap);
-            let height = (SIZE.1 * dpi / 96).min(work.bottom - work.top - 2 * gap);
-            let x = (at.x - width / 2).clamp(work.left + gap, work.right - gap - width);
-            let y = (at.y - height / 2).clamp(work.top + gap, work.bottom - gap - height);
-            SetWindowPos(self.hwnd, None, x, y, width, height, quiet)
-        }
+        // 这个窗口一直在主屏左上角。0 只在窗口没了时出现。
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
+        Ok((at.x * 96 / dpi, at.y * 96 / dpi))
     }
 
     fn open_page(&self, request: Option<u64>) {
         let url = self.gateway.borrow().as_ref().map(|gateway| gateway.open_url(request));
-        match url {
-            Some(Ok(url)) => browse(self.hwnd, &url),
-            Some(Err(e)) => message_box(&e),
-            None => {}
+        if let Some(Err(why)) = url.map(|url| browse(self.hwnd, &url?)) {
+            message_box(&self.text(&why));
         }
         self.hide();
     }
@@ -372,12 +371,12 @@ impl App {
     fn toggle_autostart(&self) {
         let changed = autostarts().and_then(|on| set_autostart((!on).then_some(self.autostart.as_str())));
         if let Err(e) = changed {
-            message_box(&e);
+            message_box(&self.text(&e));
         }
     }
 
     fn destroy(&self) {
-        self.report("关闭窗口", unsafe { DestroyWindow(self.hwnd) });
+        self.report("tray.close_failed", check(unsafe { DestroyWindow(self.hwnd) }));
     }
 
     fn shutdown_gateway(&self) {
@@ -389,7 +388,7 @@ impl App {
 
     fn tray_data(&self) -> NOTIFYICONDATAW {
         let mut data = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: TRAY_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
@@ -402,9 +401,7 @@ impl App {
     }
 
     fn add_tray(&self) {
-        if !unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray_data()) }.as_bool() {
-            self.report("添加托盘图标", Err(windows::core::Error::from_thread()));
-        }
+        self.report("tray.icon_failed", check(unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray_data()) }));
     }
 
     /// Never takes the focus. The system keeps no copy, and shows nothing while "do not disturb" is on: the event list
@@ -415,9 +412,7 @@ impl App {
         fill(&mut data.szInfoTitle, title);
         // An empty text would remove a balloon instead of showing one.
         fill(&mut data.szInfo, if text.is_empty() { title } else { text });
-        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-            self.report("弹出通知", Err(windows::core::Error::from_thread()));
-        }
+        self.report("tray.notify_failed", check(unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }));
     }
 
     fn tray_menu(&self) {
@@ -425,24 +420,27 @@ impl App {
             Ok(true) => MF_CHECKED,
             Ok(false) => MF_UNCHECKED,
             Err(e) => {
-                log::error!("{e}");
+                log::error!("{}", self.text(&e));
                 MF_GRAYED
             }
         };
-        let chosen = (|| -> windows::core::Result<i32> {
+        let [open, autostart, quit] =
+            ["tray.open", "tray.autostart", "tray.quit"].map(|key| wide(self.text(&Said::new(key))));
+        let chosen = (|| -> io::Result<i32> {
             unsafe {
-                let menu = CreatePopupMenu()?;
-                AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("打开管理页"))?;
-                AppendMenuW(menu, MF_STRING | ticked, MENU_AUTOSTART as usize, w!("开机启动"))?;
-                AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("退出"))?;
+                let menu = made(CreatePopupMenu())?;
+                check(AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, open.as_ptr()))?;
+                check(AppendMenuW(menu, MF_STRING | ticked, MENU_AUTOSTART as usize, autostart.as_ptr()))?;
+                check(AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, quit.as_ptr()))?;
                 let mut at = POINT::default();
-                GetCursorPos(&mut at)?;
+                check(GetCursorPos(&mut at))?;
                 // Without foreground status the menu does not close on an outside click.
-                let _ = SetForegroundWindow(self.hwnd);
-                let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, self.hwnd, None);
-                PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0))?;
-                DestroyMenu(menu)?;
-                Ok(chosen.0)
+                SetForegroundWindow(self.hwnd);
+                let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+                let chosen = TrackPopupMenu(menu, flags, at.x, at.y, 0, self.hwnd, null());
+                check(PostMessageW(self.hwnd, WM_NULL, 0, 0))?;
+                check(DestroyMenu(menu))?;
+                Ok(chosen)
             }
         })();
         match chosen {
@@ -450,87 +448,73 @@ impl App {
             Ok(MENU_AUTOSTART) => self.toggle_autostart(),
             Ok(MENU_QUIT) => self.destroy(),
             Ok(_) => {}
-            Err(e) => self.report("打开托盘菜单", Err(e)),
+            Err(e) => self.report("tray.menu_failed", Err(e)),
         }
     }
 
+    /// 空表示交给系统的默认处理。
     fn handle(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match message {
-            WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize => self.hide(),
-            WM_SETFOCUS => self.focus(),
-            // Windows sends this to top-level windows only, and NSH reads the system theme when it gets it.
-            WM_SETTINGCHANGE => {
-                if let Some(view) = self.view() {
-                    unsafe { SendMessageW(view.hwnd(), message, Some(wparam), Some(lparam)) };
+            // 窗口从来不显示，只有别的程序会发。
+            WM_CLOSE => {}
+            ACTION_MESSAGE => match wparam as i32 {
+                MENU_OPEN => self.open_page(u64::try_from(lparam).ok().filter(|id| *id != 0)),
+                MENU_QUIT => self.destroy(),
+                _ => {}
+            },
+            EXIT_MESSAGE => {
+                // 我们自己关上的已经不在这里了。
+                if self.panel.borrow().as_ref().is_some_and(|panel| panel.process as usize == wparam) {
+                    self.hide();
+                    if lparam != 0 {
+                        let code = lparam as i32;
+                        self.warn(Said::new("notice.panel_crashed").with("code", format!("{code:#x}")));
+                    }
                 }
-            }
-            WM_CLOSE => {
-                self.hide();
-                return Some(LRESULT(0));
-            }
-            ACTION_MESSAGE => {
-                match wparam.0 as i32 {
-                    MENU_OPEN => self.open_page(u64::try_from(lparam.0).ok().filter(|id| *id != 0)),
-                    MENU_QUIT => self.destroy(),
-                    _ => {}
-                }
-                return Some(LRESULT(0));
             }
             // Sign-out, shutdown and the installer's Restart Manager may kill us right after this.
-            WM_ENDSESSION if wparam.0 != 0 => {
+            WM_ENDSESSION if wparam != 0 => {
                 self.shutdown_gateway();
                 self.destroy();
-                return Some(LRESULT(0));
             }
             WM_DESTROY => {
                 self.hide();
                 unsafe {
                     // Fails only when the icon was never added.
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
+                    Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
                     PostQuitMessage(0);
                 }
-                return Some(LRESULT(0));
             }
-            TRAY_MESSAGE => {
-                match lparam.0 as u32 {
-                    WM_LBUTTONDOWN => {
-                        self.closing.set(self.hidden.get().is_some_and(|at| at.elapsed() < TOGGLE));
-                    }
-                    WM_LBUTTONUP => {
-                        if !self.closing.take() {
-                            self.show();
-                        }
-                    }
-                    NIN_BALLOONUSERCLICK => self.show(),
-                    WM_RBUTTONUP => self.tray_menu(),
-                    _ => {}
+            TRAY_MESSAGE => match lparam as u32 {
+                WM_LBUTTONDOWN => {
+                    let just_now = self.hidden.get().is_some_and(|at| at.elapsed() < TOGGLE);
+                    self.closing.set(just_now || self.panel.borrow().is_some());
                 }
-                return Some(LRESULT(0));
-            }
+                WM_LBUTTONUP if self.closing.take() => self.hide(),
+                WM_LBUTTONUP | NIN_BALLOONUSERCLICK => self.show(),
+                WM_RBUTTONUP => self.tray_menu(),
+                _ => {}
+            },
             NOTE_MESSAGE => {
                 while let Ok((title, text)) = self.notes.try_recv() {
                     self.balloon(&title, &text);
                 }
-                return Some(LRESULT(0));
             }
-            m if m == self.control_message => {
-                match wparam.0 {
-                    CONTROL_SHOW => self.show(),
-                    CONTROL_QUIT => self.destroy(),
-                    _ => {}
-                }
-                return Some(LRESULT(0));
-            }
+            m if m == self.control_message => match wparam {
+                CONTROL_SHOW => self.show(),
+                CONTROL_QUIT => self.destroy(),
+                _ => {}
+            },
             // Explorer restarted and dropped every tray icon. Windows also sends this on a dpi change,
             // with the icon still there, where adding it again fails.
             m if m == self.taskbar_message => {
                 // Fails when there is no icon, which is the restart case.
-                let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &self.tray_data()) };
+                unsafe { Shell_NotifyIconW(NIM_DELETE, &self.tray_data()) };
                 self.add_tray();
             }
-            _ => {}
+            _ => return None,
         }
-        None
+        Some(0)
     }
 }
 
@@ -543,7 +527,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 }
 
 /// Runs the tray until the user quits, then shuts the gateway down. `quiet` keeps the panel closed at first.
-pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool) -> Result<(), String> {
+pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool) -> Result<(), Said> {
     let (tell, notes) = mpsc::channel();
     let app = match create(instance, autostart, notes) {
         Ok(app) => app,
@@ -552,11 +536,19 @@ pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool
             return Err(e);
         }
     };
-    let window = app.hwnd.0 as usize;
+    let window = app.hwnd as usize;
     gateway.on_notify(move |title, text| {
         // Both fail only after the window is gone, and the tray icon with it. The event list still has the message.
         let _ = tell.send((title, text));
-        let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), NOTE_MESSAGE, WPARAM(0), LPARAM(0)) };
+        unsafe { PostMessageW(window as HWND, NOTE_MESSAGE, 0, 0) };
+    });
+    // 交给窗口去做：这里是处理请求的线程，退出要等它回完。
+    gateway.on_panel(move |action| {
+        let (what, id) = match action {
+            PanelAction::Open(id) => (MENU_OPEN, id.unwrap_or_default()),
+            PanelAction::Quit => (MENU_QUIT, 0),
+        };
+        check(unsafe { PostMessageW(window as HWND, ACTION_MESSAGE, what as usize, id as isize) })
     });
     *app.gateway.borrow_mut() = Some(gateway);
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
@@ -567,79 +559,50 @@ pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool
 
     let mut message = MSG::default();
     let result = loop {
-        match unsafe { GetMessageW(&mut message, None, 0, 0) }.0 {
+        match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
             0 => break Ok(()),
-            -1 => break Err(format!("消息循环出错：{}", windows::core::Error::from_thread())),
-            _ if message.message == WM_KEYDOWN && message.wParam.0 == usize::from(VK_ESCAPE.0) => app.hide(),
-            _ => unsafe {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            },
-        }
+            -1 => break Err(Said::new("tray.start.loop").with("detail", io::Error::last_os_error().to_string())),
+            _ => unsafe { DispatchMessageW(&message) },
+        };
     };
     app.shutdown_gateway();
     APP.with(|slot| slot.borrow_mut().take());
     result
 }
 
-fn create(instance: &Instance, autostart: String, notes: mpsc::Receiver<(String, String)>) -> Result<Rc<App>, String> {
-    let failed = |e: windows::core::Error| format!("无法创建窗口：{e}");
+fn create(instance: &Instance, autostart: String, notes: mpsc::Receiver<(String, String)>) -> Result<Rc<App>, Said> {
+    let failed = |e: io::Error| Said::new("tray.start.window").with("detail", e.to_string());
     unsafe {
-        OleInitialize(None).map_err(|e| format!("无法初始化 OLE：{e}"))?;
-        let module = HINSTANCE(GetModuleHandleW(PCWSTR::null()).map_err(failed)?.0);
+        // ShellExecuteW 可能要用 COM。
+        let com = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+        if com < 0 {
+            return Err(Said::new("tray.start.com").with("detail", io::Error::from_raw_os_error(com).to_string()));
+        }
+        let module = made(GetModuleHandleW(null())).map_err(failed)?;
+        let (width, height) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
         // Resource id 1 is what build.rs gives the icon.
-        let resource = PCWSTR(std::ptr::without_provenance(1));
-        let large = LoadIconW(Some(module), resource).map_err(failed)?;
-        let small = LoadImageW(
-            Some(module),
-            resource,
-            IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON),
-            GetSystemMetrics(SM_CYSMICON),
-            LR_DEFAULTCOLOR,
-        )
-        .map_err(failed)?;
-        let small = HICON(small.0);
+        let resource = std::ptr::without_provenance(1);
+        let icon = made(LoadImageW(module, resource, IMAGE_ICON, width, height, LR_DEFAULTCOLOR)).map_err(failed)?;
         let class = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: module,
-            hIcon: large,
-            hIconSm: small,
-            hCursor: LoadCursorW(None, IDC_ARROW).map_err(failed)?,
-            lpszClassName: PCWSTR(instance.name.as_ptr()),
+            lpszClassName: instance.name.as_ptr(),
             ..Default::default()
         };
-        if RegisterClassExW(&class) == 0 {
-            return Err(failed(windows::core::Error::from_thread()));
-        }
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            &instance.name,
-            w!("elainahub"),
-            WS_POPUP | WS_CLIPCHILDREN,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(module),
-            None,
-        )
-        .map_err(failed)?;
-        let round = DWMWCP_ROUND;
-        let size = std::mem::size_of_val(&round) as u32;
-        // Windows 10 has no round corners and refuses; the panel is then square.
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), size);
+        check(RegisterClassExW(&class).into()).map_err(failed)?;
+        let (name, none) = (class.lpszClassName, null_mut());
+        let hwnd =
+            made(CreateWindowExW(WS_EX_TOOLWINDOW, name, w!("elainahub"), WS_POPUP, 0, 0, 0, 0, none, none, module, null()))
+                .map_err(failed)?;
         Ok(Rc::new(App {
             hwnd,
             autostart,
-            icon: small,
+            icon,
             control_message: RegisterWindowMessageW(CONTROL_MESSAGE),
             taskbar_message: RegisterWindowMessageW(w!("TaskbarCreated")),
             gateway: RefCell::new(None),
-            view: RefCell::new(None),
+            panel: RefCell::new(None),
             hidden: Cell::new(None),
             closing: Cell::new(false),
             notes,
