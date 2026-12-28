@@ -17,6 +17,8 @@ use crate::{App, discover, now_ms, proxy_for};
 
 /// 一次最多导入多少个。
 const MAX_IMPORT: usize = 1000;
+/// 导入时同时刷新几个过期的令牌。
+const REFRESH_AT_ONCE: usize = 4;
 
 fn exists(config: &Config, channel: u32) -> Result<(), EditError> {
     config.channel(channel).map(|_| ()).ok_or_else(|| EditError::Missing("渠道不存在".into()))
@@ -319,12 +321,25 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
     })?;
     let config = app.config();
     let ids: Vec<u32> = report.added.iter().chain(&report.updated).copied().collect();
-    for id in ids {
-        let secret = config.account(id).and_then(|(_, a)| app.secrets.resolve(&a.secret));
-        if matches!(secret, Some(Secret::OAuth(t)) if t.expires_at_ms <= now_ms())
-            && let Err(why) = app.pool.refresh(id).await
-        {
-            report.notes.push((id, format!("令牌已过期，刷新没有成功：{why}")));
+    let expired = |id: &u32| {
+        let secret = config.account(*id).and_then(|(_, a)| app.secrets.resolve(&a.secret));
+        matches!(secret, Some(Secret::OAuth(t)) if t.expires_at_ms <= now_ms())
+    };
+    let ids: Vec<u32> = ids.into_iter().filter(expired).collect();
+    // 一个个刷新，账号多时页面要等很久。
+    for batch in ids.chunks(REFRESH_AT_ONCE) {
+        let running: Vec<_> = batch
+            .iter()
+            .map(|&id| {
+                let app = app.clone();
+                (id, tokio::spawn(async move { app.pool.refresh(id).await }))
+            })
+            .collect();
+        for (id, task) in running {
+            let done = task.await.unwrap_or_else(|e| Err(format!("刷新任务异常退出：{e}")));
+            if let Err(why) = done {
+                report.notes.push((id, format!("令牌已过期，刷新没有成功：{why}")));
+            }
         }
     }
     app.warm();

@@ -2,6 +2,7 @@
 //! 一次读取最多按表发几个 GET，和模型数、请求量无关。
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hyper::Method;
@@ -124,12 +125,15 @@ fn low(found: &Balance) -> bool {
     left < floor || found.total.is_some_and(|total| total > 0.0 && left < total * 0.05)
 }
 
-/// new-api 站点可以改“多少额度合 1 美元”，读到一次就记住。
-static PER_UNIT: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(Mutex::default);
+/// new-api 站点可以改“多少额度合 1 美元”，记一小时。
+static PER_UNIT: LazyLock<Mutex<HashMap<String, (f64, Instant)>>> = LazyLock::new(Mutex::default);
+const PER_UNIT_TTL: Duration = Duration::from_secs(3600);
 
 async fn per_unit(client: &HttpClient, base: &str) -> Result<f64, String> {
-    if let Some(known) = PER_UNIT.lock().unwrap_or_else(PoisonError::into_inner).get(base) {
-        return Ok(*known);
+    if let Some(known) = PER_UNIT.lock().unwrap_or_else(PoisonError::into_inner).get(base)
+        && known.1.elapsed() < PER_UNIT_TTL
+    {
+        return Ok(known.0);
     }
     let url = format!("{base}/api/status");
     let reply = exchange(client, Method::GET, &url, HeaderMap::new(), Bytes::new(), PROBE_TIMEOUT, None)
@@ -139,7 +143,7 @@ async fn per_unit(client: &HttpClient, base: &str) -> Result<f64, String> {
     let per = found
         .filter(|n| *n > 0.0)
         .ok_or_else(|| format!("读不到站点的额度换算（/api/status 回了 {}）", reply.status))?;
-    PER_UNIT.lock().unwrap_or_else(PoisonError::into_inner).insert(base.to_owned(), per);
+    PER_UNIT.lock().unwrap_or_else(PoisonError::into_inner).insert(base.to_owned(), (per, Instant::now()));
     Ok(per)
 }
 

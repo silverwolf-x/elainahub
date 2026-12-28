@@ -3,6 +3,7 @@
 //! 写请求时当场比一次。之后每分钟按 `ft_facts` 的游标补漏，停用期间和出错时漏掉的请求这样补上；
 //! 判定规则变了就加 [`VERSION`]，旧事实会重新算一遍。两条路走同一个 [`Check::judge`]。
 mod names;
+mod same;
 
 use std::collections::HashMap;
 use std::mem::{replace, take};
@@ -13,7 +14,8 @@ use elaina_plugin::{
 };
 use serde_json::{Value as Json, json};
 
-use names::{Aliases, same_model};
+use names::Aliases;
+use same::same_model;
 
 const VERSION: u32 = 2;
 /// 补算时一次看多少行事实。
@@ -259,7 +261,8 @@ impl Check {
             None => bad += 1,
         })?;
         if bad > 0 {
-            return Err(format!("ft_facts 里有 {bad} 行读不懂，游标停在 {from}"));
+            // 坏行重读还是坏的，报一次就跳过，不能让补判停住。
+            self.host.note(1, &format!("ft_facts 第 {from} 到 {to} 行里有 {bad} 行读不懂，已跳过"));
         }
         out.row("cursor", &[VERSION.into(), to.into()]);
         Ok(())

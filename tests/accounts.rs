@@ -1,33 +1,53 @@
 //! 坏了会无声地丢失用户账号的那一件事：刷新令牌只能用一次，新的必须先存好再用。
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use elainahub::accounts::Pool;
 use elainahub::config::Channel;
 use elainahub::secrets::Secrets;
-use elainahub::types::{AccountConfig, AccountKind, Discovery, OAuthTokens, Protocol, Secret, Strategy};
+use elainahub::types::{
+    AccountConfig, AccountKind, AccountStatus, Discovery, HealthRow, OAuthTokens, Protocol, Secret, Strategy,
+};
 use elainahub::upstream::Upstreams;
 use hyper::HeaderMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
-/// 每次都换一个新的刷新令牌，慢一点，让并发的请求撞在一起。
-async fn token_server(listener: TcpListener, hits: Arc<AtomicUsize>) {
+/// 每次都换一个新的刷新令牌，慢一点，让并发的请求撞在一起。拿新令牌再刷新就说它作废了。
+/// 查用量先通知 `asked`，等 `answer` 才回复。
+async fn token_server(listener: TcpListener, hits: Arc<AtomicUsize>, asked: Arc<Notify>, answer: Arc<Notify>) {
     loop {
         let (mut stream, _) = listener.accept().await.expect("accept");
-        let hits = hits.clone();
+        let (hits, asked, answer) = (hits.clone(), asked.clone(), answer.clone());
         tokio::spawn(async move {
             let mut request = Vec::new();
-            while !String::from_utf8_lossy(&request).contains("refresh_token=old-refresh") {
-                assert_ne!(stream.read_buf(&mut request).await.expect("read"), 0, "请求里没有旧的刷新令牌");
-            }
-            let hit = hits.fetch_add(1, SeqCst) + 1;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let body =
-                format!(r#"{{"access_token":"access-{hit}","refresh_token":"refresh-{hit}","expires_in":3600}}"#);
-            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            let (status, body) = loop {
+                assert_ne!(stream.read_buf(&mut request).await.expect("read"), 0, "请求不完整");
+                let text = String::from_utf8_lossy(&request);
+                if text.starts_with("GET ") && text.contains("\r\n\r\n") {
+                    if text.starts_with("GET /codex/usage ") {
+                        asked.notify_one();
+                        answer.notified().await;
+                    }
+                    let window = r#"{"used_percent":1,"limit_window_seconds":18000}"#;
+                    break ("200 OK", format!(r#"{{"rate_limit":{{"primary_window":{window}}}}}"#));
+                }
+                if text.contains("refresh_token=refresh-1") {
+                    break ("400 Bad Request", r#"{"error":"invalid_grant"}"#.to_owned());
+                }
+                if text.contains("refresh_token=old-refresh") {
+                    let hit = hits.fetch_add(1, SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let tokens = format!(
+                        r#"{{"access_token":"access-{hit}","refresh_token":"refresh-{hit}","expires_in":3600}}"#
+                    );
+                    break ("200 OK", tokens);
+                }
+            };
+            let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
             stream.write_all((head + &body).as_bytes()).await.expect("write");
             stream.shutdown().await.expect("shutdown");
             // 请求没读完就关，Windows 会发 RST，对方连回复都收不到。
@@ -44,7 +64,8 @@ fn many_requests_refresh_once_and_save_first() {
     // SAFETY: CI 让每个测试各占一个进程，运行时的线程都还没有读过环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", format!("http://{address}")) };
     let hits = Arc::new(AtomicUsize::new(0));
-    runtime.spawn(token_server(listener, hits.clone()));
+    let (asked, answer) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    runtime.spawn(token_server(listener, hits.clone(), asked.clone(), answer.clone()));
 
     let dir = super::tmp().join(format!("accounts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
@@ -101,7 +122,18 @@ fn many_requests_refresh_once_and_save_first() {
         hidden: Vec::new(),
     };
     let pool = Arc::new(Pool::new(secrets.clone(), Arc::new(Upstreams::new())));
-    pool.sync(&[channel]);
+    pool.sync(std::slice::from_ref(&channel));
+    // 照数据库的做法收停用记录：disabled 为真是存，否则是删。
+    let rows = Arc::new(Mutex::new(BTreeMap::new()));
+    let kept = rows.clone();
+    pool.keep_health(Vec::new(), move |row: HealthRow| {
+        let mut rows = kept.lock().expect("rows");
+        if row.disabled {
+            rows.insert(row.key.clone(), row);
+        } else {
+            rows.remove(&row.key);
+        }
+    });
 
     let requests: Vec<_> = (0..50)
         .map(|_| {
@@ -123,5 +155,21 @@ fn many_requests_refresh_once_and_save_first() {
     let reopened = Secrets::open(&dir, Arc::default()).expect("reopen");
     let Some(Secret::OAuth(kept)) = reopened.get("account.1") else { panic!("重新打开后令牌不见了") };
     assert_eq!(kept.refresh, "refresh-1", "新令牌没有存到磁盘");
+
+    // 查用量还没回来时账号被停用，回来后恢复了：重启后不能又变回停用。
+    let usage = {
+        let pool = pool.clone();
+        runtime.spawn(async move { pool.usage(1).await })
+    };
+    runtime.block_on(asked.notified());
+    runtime.block_on(pool.refresh(1)).expect_err("作废的令牌应该刷新失败");
+    assert_eq!(rows.lock().expect("rows").len(), 1, "停用没有存下来");
+    answer.notify_one();
+    runtime.block_on(usage).expect("join").expect("usage");
+    let restarted = Pool::new(secrets.clone(), Arc::new(Upstreams::new()));
+    restarted.sync(&[channel]);
+    let saved = rows.lock().expect("rows").values().cloned().collect();
+    restarted.keep_health(saved, |_| {});
+    assert!(matches!(restarted.views(1)[0].status, AccountStatus::Ready), "重启后又停用了");
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }

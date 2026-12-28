@@ -140,7 +140,7 @@ fn run(args: Args) -> Result<(), String> {
     shell::run(gateway, &instance, autostart, args.tray)
 }
 
-/// 每次启动重写。NSH 只用 `log` 报告自己的错误，不接就看不到。
+/// 追加写，上次崩溃的原因要留着。NSH 只用 `log` 报告自己的错误，不接就看不到。
 struct FileLog(Mutex<File>);
 
 impl log::Log for FileLog {
@@ -168,7 +168,13 @@ impl log::Log for FileLog {
 }
 
 fn start_log(dir: &std::path::Path) -> Result<(), String> {
-    let file = File::create(dir.join("panel.log")).map_err(|e| format!("无法打开 panel.log：{e}"))?;
+    let path = dir.join("panel.log");
+    // 超过 1 MiB 时换一份新的，只留上一份。
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+        std::fs::rename(&path, dir.join("panel.log.1")).map_err(|e| format!("无法轮换 panel.log：{e}"))?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+    let file = file.map_err(|e| format!("无法打开 panel.log：{e}"))?;
     log::set_boxed_logger(Box::new(FileLog(Mutex::new(file)))).map_err(|e| format!("无法启用日志：{e}"))?;
     log::set_max_level(log::LevelFilter::Warn);
     Ok(())

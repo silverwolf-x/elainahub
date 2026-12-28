@@ -53,6 +53,22 @@ impl Token {
     }
 }
 
+/// 界面上的“刷新中”。用 Drop 复位，刷新中途崩溃或任务被丢掉也不会卡住。
+struct Busy<'a>(&'a Account);
+
+impl<'a> Busy<'a> {
+    fn new(a: &'a Account) -> Busy<'a> {
+        a.state().token.busy = true;
+        Busy(a)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.state().token.busy = false;
+    }
+}
+
 impl Account {
     /// 该在什么时候刷新。`None` 表示不用管。
     fn due(&self) -> Option<i64> {
@@ -153,9 +169,9 @@ impl Core {
                 return Err(AuthError::Failed(a.state().token.error.clone()));
             }
         }
-        a.state().token.busy = true;
+        let _busy = Busy::new(a);
         let result = self.exchange(a, &old).await;
-        let result = match result {
+        match result {
             Err(error) => {
                 let why = a.refresh_failed(error);
                 self.save_stopped(a);
@@ -169,9 +185,7 @@ impl Core {
                     Err(AuthError::Failed(format!("保存令牌时异常退出：{e}")))
                 })
             }
-        };
-        a.state().token.busy = false;
-        result
+        }
     }
 
     async fn exchange(&self, a: &Account, old: &OAuthTokens) -> Result<OAuthTokens, RefreshError> {
@@ -211,8 +225,7 @@ impl Core {
             (token.obtained_ms, token.fails, token.lost, token.unsaved) = (now_ms(), 0, false, unsaved);
             token.error.clear();
         }
-        a.revive();
-        self.save_stopped(a);
+        self.revive(a);
         if retry {
             // 叫醒后台，由它每 30 秒重试。不叫的话，它要睡完这一觉才知道。要等上面记好了再叫，早了它看不到。
             self.wake.notify_one();
