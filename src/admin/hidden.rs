@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{Failure, Outcome, trial};
+use super::{Failure, Outcome, trial, upstreams};
 use crate::config::Channel;
 use crate::said::Said;
 use crate::sqlite::{DbError, Value as Cell};
@@ -114,13 +114,13 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
 pub(super) fn default_model(channel: &Channel, account: u32) -> Option<String> {
     let last = channel.hidden.iter().rev().find(|c| c.account == account && !c.model.is_empty());
     let first = || {
-        let models = channel.discovery.models.iter().chain(channel.aliases.values());
+        let models = upstreams::shown(channel).models.into_iter().chain(channel.aliases.values().cloned());
         models.into_iter().find(|m| {
             let name = m.to_ascii_lowercase();
             !NOT_CHAT.iter().any(|mark| name.contains(mark))
         })
     };
-    last.map(|c| &c.model).or_else(first).cloned()
+    last.map(|c| c.model.clone()).or_else(first)
 }
 
 /// 发一句 hi。返回上游计的输入 token（没报告用量是空的）和请求编号。

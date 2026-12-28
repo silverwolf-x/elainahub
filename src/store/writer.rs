@@ -43,8 +43,8 @@ const VOLATILE: [&str; 8] =
     ["date", "age", "etag", "expires", "last-modified", "content-length", "cf-ray", "traceparent"];
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
-/// 表的版本。改了 `SCHEMA` 就加一：版本不同的库直接删掉重建，不升级。
-const VERSION: i64 = 5;
+/// 表的版本。改了 `SCHEMA` 就加一：版本不同的库改名留存，另建新的，不升级。
+const VERSION: i64 = 6;
 /// 库的版本不同。只在程序里用，SQLite 没有这个编号。
 const OTHER_VERSION: i32 = -1;
 
@@ -102,6 +102,7 @@ CREATE TABLE usage_hourly (
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
   ttft_sum_ms INTEGER NOT NULL, ttft_n INTEGER NOT NULL, gen_sum_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL,
   gw_sum_us INTEGER NOT NULL, gw_n INTEGER NOT NULL, protocol INTEGER NOT NULL,
+  n_probe INTEGER NOT NULL, n_probe_err INTEGER NOT NULL,
   PRIMARY KEY (hour, channel_id, account_id, model, client, protocol)) WITHOUT ROWID;
 CREATE TABLE health_state (
   scope TEXT NOT NULL, key TEXT NOT NULL, until_ms INTEGER NOT NULL,
@@ -373,8 +374,8 @@ fn summary(p: &Parsed) -> RequestView {
 fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let last = p.tries.last();
     let ttft = last.and_then(|t| t.facts.ttft_ms);
-    // 不是流式的请求，首字和整段回答一起到，算不出速度。
-    let timed = ttft.filter(|_| p.stream);
+    // 不是流式的请求，首字和整段回答一起到，速度按总用时算。
+    let timed = ttft.map(|t| if p.stream { t } else { 0 });
     let key = HourKey {
         hour: p.time_ms.div_euclid(HOUR_MS),
         channel: p.channel_id,
@@ -384,9 +385,13 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         origin: p.origin.clone(),
         protocol: p.protocol,
     };
+    let bad = failed(p.status, p.outcome);
+    let probe = p.origin.is_probe();
     let hour = Hour {
         n: 1,
-        errors: u64::from(failed(p.status, p.outcome)),
+        errors: u64::from(bad),
+        probes: u64::from(probe),
+        probe_errors: u64::from(probe && bad),
         no_detail: 0,
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
@@ -589,12 +594,13 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
         return Ok(());
     }
     let mut upsert = tx.cached(
-        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
          ON CONFLICT DO UPDATE SET n = n + ?6, n_err = n_err + ?7, n_no_detail = n_no_detail + ?8,
          in_uncached = in_uncached + ?9, in_cache_read = in_cache_read + ?10, in_cache_write = in_cache_write + ?11,
          in_cache_write_1h = in_cache_write_1h + ?12, out_tokens = out_tokens + ?13,
          out_reasoning = out_reasoning + ?14, ttft_sum_ms = ttft_sum_ms + ?15, ttft_n = ttft_n + ?16,
-         gen_sum_ms = gen_sum_ms + ?17, gen_tokens = gen_tokens + ?18, gw_sum_us = gw_sum_us + ?19, gw_n = gw_n + ?20",
+         gen_sum_ms = gen_sum_ms + ?17, gen_tokens = gen_tokens + ?18, gw_sum_us = gw_sum_us + ?19, gw_n = gw_n + ?20,
+         n_probe = n_probe + ?22, n_probe_err = n_probe_err + ?23",
     )?;
     for (key, h) in hours {
         let [a, b, c, d, e, f] = tokens(&h.usage);
@@ -620,6 +626,8 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
             int(h.gw_sum),
             int(h.gw_n),
             Value::Int(key.protocol as i64),
+            int(h.probes),
+            int(h.probe_errors),
         ])?;
     }
     Ok(())
@@ -1185,26 +1193,27 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// 别的版本建的库直接删掉重建；损坏的库改名留存，不覆盖。
+/// 别的版本建的库和损坏的库都改名留存，不覆盖。
 fn set_aside(shared: &Shared, damaged: bool) -> Result<(), DbError> {
-    // 读连接占着文件就删不掉、改不了名。
+    // 读连接占着文件就改不了名。
     *lock(&shared.reader) = None;
     let failed = |e: std::io::Error| DbError::new(14, Said::new("error.db.rename").with("detail", e.to_string()));
     let kept = shared.dir.join(format!("telemetry.{}.bad", now_ms()));
     let size = fs::metadata(&shared.path).map_err(failed)?.len();
-    // 主文件放最后删：中途失败时下次打开还能认出是旧版本，接着删。
+    // 主文件放最后：中途失败时下次打开还能认出来，接着改名。
     for suffix in ["-wal", "-shm", ""] {
         let from = beside(&shared.path, suffix);
         if suffix.is_empty() || from.exists() {
-            let done = if damaged { fs::rename(from, beside(&kept, suffix)) } else { fs::remove_file(from) };
-            done.map_err(failed)?;
+            fs::rename(from, beside(&kept, suffix)).map_err(failed)?;
         }
     }
+    let (level, code) = if damaged { ("error", "store_damaged") } else { ("info", "store_replaced") };
+    let say = Said::new(if damaged { "notice.store_damaged" } else { "notice.store_replaced" });
+    let say = say.with("path", kept.display().to_string());
     if damaged {
         shared.set_aside.fetch_add(size, Relaxed);
-        let say = Said::new("notice.store_damaged").with("path", kept.display().to_string());
         shared.note(say.clone());
-        shared.secrets.notices().raise("error", "store_damaged", say);
     }
+    shared.secrets.notices().raise(level, code, say);
     Ok(())
 }

@@ -7,7 +7,7 @@ import { toast } from "../../ui";
 
 const SPANS = [{ value: "today", get text() { return t("common.today"); } }, { value: "week", get text() { return t("common.week"); } }, { value: "month", get text() { return t("common.month"); } }, { value: "all", get text() { return t("common.all"); } }];
 /** 能点来筛的类别，名字就是接口的参数名。 */
-export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "stream", "result", "class", "key", "unpriced"] as const;
+export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "stream", "result", "class", "key", "unpriced", "origin"] as const;
 export type Kind = (typeof KINDS)[number];
 const PAGE = 100;
 

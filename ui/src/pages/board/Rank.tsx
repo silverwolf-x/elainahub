@@ -3,7 +3,7 @@ import { signal, Text, View } from "nsh";
 import { Amount, Brand, Card, type Column, DataTable, Empty, SearchField, Segmented } from "../../ui";
 import { brandOf, protocolName } from "../requests/cells";
 import type { Protocol } from "../../api";
-import { dim, DIMS, type Group, groups, toRequests, totals } from "./data";
+import { dim, DIMS, FAILURES, type Group, groups, okRate, toRequests, totals } from "./data";
 
 const search = signal("");
 const tokens = (row: Group) => row.input + row.output;
@@ -13,7 +13,6 @@ const share = (row: Group) => (dim() !== "protocol" && totals().cost ? row.cost 
 const change = (row: Group) => (dim() !== "protocol" && row.before?.cost ? (row.cost - row.before.cost) / row.before.cost : null);
 const title = (row: Group) => (dim() === "protocol" ? protocolName(row.id as Protocol) : row.name);
 const cache = (row: Group) => (row.input ? row.cacheRead / row.input : null);
-const okRate = (row: Group) => (row.requests ? 1 - row.errors / row.requests : null);
 const arrow = (value: number | null) => (!value ? "" : value > 0 ? "▲" : "▼");
 const moved = (row: Group) => (row.move ? `${arrow(row.move)}${Math.abs(row.move)}` : "");
 const only = (row: Group) => toRequests({ [dim()]: row.id });
@@ -30,14 +29,14 @@ const number = (key: string, title: string, kind: "money" | "count" | "tokens" |
   ({ key, title, width, grow: 1, text: (row) => String(value(row) ?? ""), sort: value, amount: { kind, value } });
 const columns = (): Column<Group>[] => [
   { key: "rank", title: "#", width: 56, text: (row) => `${row.rank} ${moved(row)}`, sort: (row) => row.rank, hint: () => t("board.rank_hint") },
-  { key: "name", get title() { return t("common.name"); }, width: 196, text: title, sort: title, cell: (row) => <Name row={row()} /> },
+  { key: "name", get title() { return t("common.name"); }, width: 180, text: title, sort: title, cell: (row) => <Name row={row()} /> },
   number("cost", t("common.cost"), "money", cost, 110),
   number("share", t("board.share"), "percent", share, 84),
   { key: "change", get title() { return t("board.change"); }, width: 84, grow: 1, align: "end", text: (row) => { const v = change(row); return v === null ? "–" : `${arrow(v)} ${Math.round(Math.abs(v) * 100)}%`; }, sort: change },
-  number("requests", t("nav.requests"), "count", (row) => row.requests, 80),
+  number("requests", t("nav.requests"), "count", (row) => row.requests, 96),
   number("tokens", "Token", "tokens", tokens, 90),
   number("cache", t("common.cache_rate"), "percent", cache, 84),
-  { ...number("ok", t("board.success"), "percent", okRate, 84), press: (row) => toRequests({ [dim()]: row.id, ...(row.errors ? { result: "error" } : {}) }), hint: (row) => (row.errors ? t("board.see_failed") : t("board.see_these")) },
+  { ...number("ok", t("board.success"), "percent", okRate, 84), press: (row) => toRequests({ [dim()]: row.id, ...(row.errors ? FAILURES : {}) }), hint: (row) => (row.errors ? t("board.see_failed") : t("board.see_these")) },
   number("first", t("common.ttft"), "time", (row) => row.ttft, 84),
   number("speed", "t/s", "speed", (row) => row.speed, 84),
 ];

@@ -66,6 +66,9 @@ struct HourKey {
 struct Hour {
     n: u64,
     errors: u64,
+    /// 其中网关自己探测的次数，和这里面没成功的。看板的失败数和成功率不算它们。
+    probes: u64,
+    probe_errors: u64,
     no_detail: u64,
     usage: Usage,
     ttft_sum: u64,
@@ -81,6 +84,8 @@ impl Hour {
     fn add(&mut self, o: &Hour) {
         self.n += o.n;
         self.errors += o.errors;
+        self.probes += o.probes;
+        self.probe_errors += o.probe_errors;
         self.no_detail += o.no_detail;
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;
@@ -229,7 +234,16 @@ impl Queue {
             protocol: r.req.protocol,
         };
         let bad = failed(r.status, r.outcome);
-        let one = Hour { n: 1, errors: u64::from(bad), no_detail: 1, usage, ..Hour::default() };
+        let probe = r.origin.is_probe();
+        let one = Hour {
+            n: 1,
+            errors: u64::from(bad),
+            probes: u64::from(probe),
+            probe_errors: u64::from(probe && bad),
+            no_detail: 1,
+            usage,
+            ..Hour::default()
+        };
         self.lost.entry(key).or_default().add(&one);
         self.lost_plugins = Some(r.plugins.clone());
     }

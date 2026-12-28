@@ -152,15 +152,19 @@ export async function test(key: string, channel: Channel, account: Account | und
   if (!account) return void put(key, { ok: false, get text() { return t("channels.no_enabled"); }, facts: "", request: null });
   put(key, null);
   try {
-    if (account.kind !== "api_key") put(key, { ok: true, text: say((await accountAction(account.id, "test")).message) || t("channels.fine"), facts: "", request: null });
-    else {
+    if (account.kind !== "api_key") {
+      const { message } = await accountAction(account.id, "test");
+      put(key, { ok: true, get text() { return say(message) || t("channels.fine"); }, facts: "", request: null });
+    } else {
       const got = await tryChannel(channel.id, account.id, model);
       const ok = !got.error && got.status >= 200 && got.status < 300;
-      const facts = [got.model_reported, got.ttft_ms != null && t("channels.ttft_n", { time: T.duration(got.ttft_ms) }), t("channels.took", { time: T.duration(got.duration_ms) }), got.cost_usd != null && T.money(got.cost_usd)].filter(Boolean).join(" · ");
-      put(key, { ok, text: ok ? got.text || t("channels.no_text") : say(got.error) || t("channels.upstream_status", { status: got.status }), facts, request: got.request_id });
+      // 文字在显示时才翻译，切换语言后旧结果跟着变。
+      put(key, { ok, request: got.request_id,
+        get text() { return ok ? got.text || t("channels.no_text") : say(got.error) || t("channels.upstream_status", { status: got.status }); },
+        get facts() { return [got.model_reported, got.ttft_ms != null && t("channels.ttft_n", { time: T.duration(got.ttft_ms) }), t("channels.took", { time: T.duration(got.duration_ms) }), got.cost_usd != null && T.money(got.cost_usd)].filter(Boolean).join(" · "); } });
     }
   } catch (error) {
-    put(key, { ok: false, text: why(error), facts: "", request: null });
+    put(key, { ok: false, get text() { return why(error); }, facts: "", request: null });
   }
 }
 /** 一起测，成败写在各行的测试图标上，没成的点名。 */

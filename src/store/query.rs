@@ -270,7 +270,7 @@ fn conditions<'q>(db: &Db, q: &'q RequestQuery, outcomes: &[u8]) -> Result<(Stri
             "instr(lower(r.model || char(10) || coalesce(r.error, '')), lower(?)) > 0",
             q.q.as_deref().map(Value::Text),
         ),
-        ("r.origin = ?", q.origin.as_deref().map(Value::Text)),
+        ("r.origin = ?", q.origin.as_deref().filter(|o| *o != "no_probe").map(Value::Text)),
     ];
     let mut sql = String::from("1");
     let mut values = Vec::new();
@@ -288,6 +288,9 @@ fn conditions<'q>(db: &Db, q: &'q RequestQuery, outcomes: &[u8]) -> Result<(Stri
             sql.push_str(clause);
             values.push(value);
         }
+    }
+    if q.origin.as_deref() == Some("no_probe") {
+        sql.push_str(" AND r.origin <> 'probe'");
     }
     if q.unpriced {
         // 和 `totals` 的 `cost_unknown` 同一个口径。没有花费表就一条也不算。
@@ -447,10 +450,10 @@ fn usage_rows(
 ) -> Result<Vec<UsageRow>, DbError> {
     let ((key, name), group) = (by.columns(), by.group());
     let sql = format!(
-        "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_no_detail), sum(in_uncached),
+        "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err - n_probe_err), sum(n_no_detail), sum(in_uncached),
          sum(in_cache_read), sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning),
-         sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), sum(gw_sum_us), sum(gw_n)
-         FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {group} ORDER BY {group}"
+         sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), sum(gw_sum_us), sum(gw_n),
+         sum(n_probe) FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {group} ORDER BY {group}"
     );
     let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
     let found = db.rows(&sql, &hours, |r| {
@@ -465,6 +468,9 @@ fn usage_rows(
             gen_tokens: small(r, 14),
             gw_sum: small(r, 15),
             gw_n: small(r, 16),
+            probes: small(r, 17),
+            // `errors` 在 SQL 里已经扣掉了探测失败。
+            probe_errors: 0,
         };
         let (id, key, name) = by.merged(r.text(0), r.text(1), rename);
         (id, key, name, sums)
@@ -485,6 +491,7 @@ fn usage_rows(
         name,
         requests: sums.n,
         errors: sums.errors,
+        probes: sums.probes,
         no_detail: sums.no_detail,
         usage: sums.usage,
         ttft_ms: mean(sums.ttft_sum, sums.ttft_n),

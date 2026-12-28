@@ -27,7 +27,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         own_first_timeout: channel.own_first_timeout,
         convert: channel.convert.clone(),
         proxy: mask_proxy(&channel.proxy),
-        discovery: channel.discovery.clone(),
+        discovery: upstreams::shown(channel),
         aliases: channel.aliases.clone(),
         base_url: channel.base_url.clone(),
         preset: channel.preset.clone(),
@@ -82,6 +82,7 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
         json!({
             "official": &*rule.official,
             "vendor": rule.vendor,
+            "about": rule.card(),
             "pattern": rule.pattern,
             "builtin": rule.builtin,
             "changed": rule.changed,

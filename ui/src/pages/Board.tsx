@@ -4,7 +4,7 @@ import { listen } from "../api";
 import * as T from "../text";
 import { Button, Card, Empty, IconButton, Label, Pill, Segmented, StateMark, type StatItem, Stats, Tap } from "../ui";
 import { Heat, Legend, Trend } from "./board/Chart";
-import { type Bucket, buckets, days, dim, firstOf, load, metric, METRICS, phase, previous, problem, range, RANGES, refresh, speedOf, timing, toRequests, totals } from "./board/data";
+import { type Bucket, FAILURES, buckets, days, dim, firstOf, load, metric, METRICS, okRate, phase, previous, problem, range, RANGES, refresh, speedOf, timing, toRequests, totals } from "./board/data";
 import { openAccount, Quota, signedOut } from "./board/Quota";
 import { Rank } from "./board/Rank";
 import { PluginViews } from "./plugins/Views";
@@ -34,9 +34,9 @@ function numbers(): StatItem[] {
   const b = previous();
   const tokens = sum.input + sum.output;
   const cache = sum.input ? sum.cacheRead / sum.input : null;
-  const ok = sum.requests ? 1 - sum.errors / sum.requests : null;
+  const ok = okRate(sum);
   const stats = timing();
-  const failed = () => <Tap label={t("board.see_failed")} onPress={() => toRequests({ result: "error" })}><StateMark icon="bad" tone="red" text={t("board.failed_n", { n: T.count(sum.errors) })} /></Tap>;
+  const failed = () => <Tap label={t("board.see_failed")} onPress={() => toRequests(FAILURES)}><StateMark icon="bad" tone="red" text={t("board.failed_n", { n: T.count(sum.errors) })} /></Tap>;
   const line = (get: (one: Bucket) => number | null) => buckets().map((one) => get(one) ?? 0);
   const speed = speedOf(sum);
   return [
@@ -44,7 +44,7 @@ function numbers(): StatItem[] {
     { key: "count", get label() { return t("nav.requests"); }, icon: "requests", value: T.count(sum.requests), change: delta(sum.requests, b?.requests ?? null), spark: line((one) => one.requests), note: sum.errors ? failed() : note(t("common.no_failures")) },
     { key: "tokens", label: "Token", icon: "output", value: T.tokens(tokens), change: delta(tokens, b ? b.input + b.output : null), spark: line((one) => one.input + one.output), note: note(`↑ ${T.tokens(sum.input)}  ↓ ${T.tokens(sum.output)}`) },
     { key: "cache", get label() { return t("common.cache_rate"); }, icon: "cache", value: cache === null ? "–" : T.percent(cache, 1), tone: cache === null ? "faint" : T.level.cache(cache), change: delta(cache, b?.input ? b.cacheRead / b.input : null, true), spark: line((one) => (one.input ? one.cacheRead / one.input : null)), note: note(t("board.hit", { n: T.tokens(sum.cacheRead) })) },
-    { key: "ok", get label() { return t("board.success"); }, icon: "ok", value: ok === null ? "–" : T.percent(ok, 1), change: delta(ok, b?.requests ? 1 - b.errors / b.requests : null, true), spark: line((one) => (one.requests ? 1 - one.errors / one.requests : null)), note: sum.errors ? failed() : note(t("common.no_failures")) },
+    { key: "ok", get label() { return t("board.success"); }, icon: "ok", value: ok === null ? "–" : T.percent(ok, 1), change: delta(ok, b ? okRate(b) : null, true), spark: line(okRate), note: sum.errors ? failed() : note(t("common.no_failures")) },
     { key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", value: stats?.ttft_ms == null ? "–" : T.duration(stats.ttft_ms), tone: stats?.ttft_ms == null ? "faint" : T.level.first(stats.ttft_ms), spark: line(firstOf), note: note(!stats ? t("board.no_stats") : speed === null ? "–" : T.speed(speed)) },
   ];
 }

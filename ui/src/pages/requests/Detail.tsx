@@ -101,7 +101,7 @@ export function Detail() {
                   <Each of={bill().lines} key={(one) => one.kind}>{(one) => <View class="h-8 flex-row items-center border-b border-line"><Label grow text={LINES[one().kind]} /><View class="w-24 items-end"><Label text={T.count(one().tokens)} /></View><View class="w-28 items-end"><Label tone="muted" text={T.price(one().per_million)} /></View><View class="w-28 items-end"><Amount kind="money" digits={4} int={3} value={one().usd} /></View></View>}</Each>
                   <If when={!bill().lines.length && bill().usd != null}><View class="h-8 flex-row items-center border-b border-line"><Label grow text={t("common.cost")} /><Amount kind="money" digits={4} int={3} value={bill().usd} /></View></If>
                   <If when={STATE[bill().state]}><Label size="xs" tone="yellow" wrap text={STATE[bill().state]!} /></If>
-                  <If when={bill().source}><Label size="xs" tone="muted" wrap text={t("requests.price_source", { source: bill().source })} /></If>
+                  <If when={bill().source}><Label size="xs" tone="muted" wrap text={t("requests.price_source", { source: bill().source === "manual" ? t("requests.price_manual") : t("requests.price_table", { date: bill().source }) })} /></If>
                   <If when={bill().note.length}><Label size="xs" tone="muted" wrap text={bill().note.map(say).join(" · ")} /></If></View>
               )}</Each>
               <If when={full().usage.reasoning}><Label size="xs" tone="muted" text={t("requests.of_reasoning", { n: T.count(full().usage.reasoning) })} /></If>

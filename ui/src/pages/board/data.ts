@@ -19,12 +19,13 @@ export const metric = signal<Metric>("cost");
 export const dim = signal<Dim>("model");
 
 /** first*、speed* 由每行的平均值还原，只是近似：接口不给首字和速度各算了几个请求。 */
-export interface Sum { requests: number; errors: number; input: number; cacheRead: number; output: number; cost: number; unpriced: number; firstSum: number; firstN: number; speedTokens: number; speedSeconds: number }
-export const zero = (): Sum => ({ requests: 0, errors: 0, input: 0, cacheRead: 0, output: 0, cost: 0, unpriced: 0, firstSum: 0, firstN: 0, speedTokens: 0, speedSeconds: 0 });
+export interface Sum { requests: number; errors: number; probes: number; input: number; cacheRead: number; output: number; cost: number; unpriced: number; firstSum: number; firstN: number; speedTokens: number; speedSeconds: number }
+export const zero = (): Sum => ({ requests: 0, errors: 0, probes: 0, input: 0, cacheRead: 0, output: 0, cost: 0, unpriced: 0, firstSum: 0, firstN: 0, speedTokens: 0, speedSeconds: 0 });
 function add(into: Sum, row: UsageRow) {
   const u = row.usage;
   into.requests += row.requests;
   into.errors += row.errors;
+  into.probes += row.probes;
   into.input += u.input + u.cache_read + u.cache_write;
   into.cacheRead += u.cache_read;
   into.output += u.output;
@@ -33,6 +34,10 @@ function add(into: Sum, row: UsageRow) {
   if (row.ttft_ms != null) { const n = Math.max(1, row.requests - row.errors); into.firstSum += row.ttft_ms * n; into.firstN += n; }
   if (row.tokens_per_s) { into.speedTokens += u.output; into.speedSeconds += u.output / row.tokens_per_s; }
 }
+/** 成功率。网关自己的探测成败都不算。 */
+export const okRate = (s: Sum) => (s.requests > s.probes ? 1 - s.errors / (s.requests - s.probes) : null);
+/** 跳到请求页看没成功的，条数要和 `errors` 一致。 */
+export const FAILURES = { result: "error", origin: "no_probe" };
 export const firstOf = (s: Sum) => (s.firstN > 0 ? s.firstSum / s.firstN : null);
 export const speedOf = (s: Sum) => (s.speedSeconds > 0 ? s.speedTokens / s.speedSeconds : null);
 export const valueOf = (s: Sum, m: Metric) => (m === "cost" ? s.cost : m === "count" ? s.requests : s.input + s.output);

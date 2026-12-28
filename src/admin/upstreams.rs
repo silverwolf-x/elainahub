@@ -10,9 +10,37 @@ use crate::config::{Channel, EditError, Found, private_url};
 use crate::discover::{self, Broken, discover, normalize};
 use crate::ledger::Payer;
 use crate::said::Said;
-use crate::types::{AccountKind, Discovery, Fault, ImportReport, Origin, Secret};
+use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, ImportReport, Origin, Protocol, Secret};
 use crate::upstream::mask_proxy;
-use crate::{App, proxy_for};
+use crate::{App, oauth, proxy_for};
+
+/// 只有登录账号的渠道没有可读的模型列表，给页面和测试用预设的 `login_names` 和唯一的官方接口。
+/// 只用于显示和挑测试模型，选路仍看 `channel.discovery`，没列出的官方模型照样能请求。
+pub(super) fn shown(channel: &Channel) -> Discovery {
+    let mut discovery = channel.discovery.clone();
+    if !discovery.models.is_empty() || channel.accounts.iter().any(|a| a.kind == AccountKind::ApiKey) {
+        return discovery;
+    }
+    let protocol = match channel.accounts.first().map(|a| a.kind) {
+        Some(AccountKind::Codex) => Protocol::Responses,
+        Some(AccountKind::Claude) => Protocol::Messages,
+        Some(AccountKind::ClientLogin) if channel.preset == "anthropic" => Protocol::Messages,
+        Some(AccountKind::ClientLogin) => Protocol::Responses,
+        _ => return discovery,
+    };
+    let preset = discover::preset(if protocol == Protocol::Responses { "codex" } else { "anthropic" });
+    discovery.models = preset.map(|p| p.login_names.clone()).unwrap_or_default();
+    if let Some(prefix) = oauth::official(AccountKind::ClientLogin, protocol) {
+        discovery.endpoints = vec![Endpoint {
+            protocol,
+            status: Availability::Yes,
+            prefix: prefix.to_string(),
+            reason: Said::new("detect.login_fixed"),
+            manual: false,
+        }];
+    }
+    discovery
+}
 
 /// 探测用哪个账号的密钥：指定的，否则第一个启用的 API 密钥账号。
 pub(crate) fn usable_key(app: &App, channel: &Channel, account: Option<u32>) -> Option<(u32, String)> {
@@ -257,10 +285,24 @@ pub(super) struct Again {
 pub(super) async fn rediscover(app: &Arc<App>, id: u32, again: Again) -> Outcome {
     let config = app.config();
     let old = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
-    let no_key = || Failure::bad(Said::new("error.no_key_account"));
-    let (account, key) = usable_key(app, old, again.account).ok_or_else(no_key)?;
+    let found_key = usable_key(app, old, again.account);
+    // 登录账号没有可探测的地址和列表（见 `shown`），只在能发请求时测隐藏提示词。
+    let login = || {
+        let mut enabled = old.accounts.iter().filter(|a| again.account.map_or(a.enabled, |id| a.id == id));
+        enabled.find(|a| a.kind != AccountKind::ApiKey).map(|a| (a.id, a.kind))
+    };
+    let (account, key) = match found_key {
+        Some((account, key)) => (account, Some(key)),
+        None => {
+            let (account, kind) = login().ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
+            if kind == AccountKind::ClientLogin {
+                return Ok(json!(state::channel(app, old)));
+            }
+            (account, None)
+        }
+    };
     let mut channel = old.clone();
-    if !again.hidden_only && !channel.base_url.is_empty() {
+    if let Some(key) = key.filter(|_| !again.hidden_only && !channel.base_url.is_empty()) {
         let found = discover_channel(app, &channel, (account, &key), None).await.map_err(Failure::upstream)?;
         app.update(None, |draft| {
             draft.cache.insert(id, found);

@@ -8,7 +8,8 @@ import { type Kind, open, openSession, query, rows, session, toggle } from "./st
 export const inputTotal = (row: Row) => row.usage.input + row.usage.cache_read + row.usage.cache_write;
 export const cacheRate = (row: Row) => (inputTotal(row) ? row.usage.cache_read / inputTotal(row) : null);
 export function speedOf(row: Row) {
-  const ms = row.duration_ms - (row.ttft_ms ?? 0);
+  // 和 `hour_of` 一个算法：非流式的首字和整段一起到，按总用时算。
+  const ms = row.duration_ms - (row.stream ? (row.ttft_ms ?? 0) : 0);
   return row.usage.output > 0 && ms > 0 ? row.usage.output / (ms / 1000) : null;
 }
 export const used = (row: Row) => inputTotal(row) + row.usage.output > 0;
@@ -120,8 +121,8 @@ export const columns = (count: () => number): Column<Row>[] => [
   { key: "effort", get title() { return t("requests.effort"); }, width: WIDTH.effort, text: (row) => row.effort || t("requests.unset"), pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
     press: (row) => (row.effort === null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort === null ? t("requests.effort_unknown") : only("effort", row.effort || "unset", row.effort || t("requests.unset_ones"))),
     // 没有药丸时第一行画 cell，和别的列同一条基线。
-    cell: (row) => <Label tone="faint" text={row().usage.reasoning ? "" : "–"} />,
-    second: (row) => <If when={row().usage.reasoning}><View class={PILL_HANG}><Metric icon="reasoning" label={t("requests.reasoning_tokens")} text={digits(row().usage.reasoning)} /></View></If> },
+    cell: (row) => <If when={row().usage.reasoning} else={<Label tone="faint" text="–" />}><Metric icon="reasoning" label={t("requests.reasoning_tokens")} text={digits(row().usage.reasoning)} /></If>,
+    second: (row) => <If when={row().effort && row().usage.reasoning}><Metric icon="reasoning" label={t("requests.reasoning_tokens")} text={digits(row().usage.reasoning)} /></If> },
   { key: "protocol", get title() { return t("common.api"); }, width: WIDTH.protocol, grow: 1, text: (row) => row.protocol, pills: (row) => [protocolPill(row.protocol), ...(row.transport === "ws" ? [{ text: "WS", tip: "WebSocket" }] : [])],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => <If when={converted(row())}><View class="flex-row items-center gap-1.5"><Icon name="to" size="sm" tone="muted" label={t("requests.upstream_uses")} /><ProtocolPill protocol={row().upstream_protocol!} /></View></If> },

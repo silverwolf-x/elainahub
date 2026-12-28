@@ -10,14 +10,15 @@ import { active, all, auto, clear, type Kind, leaveSession, mark, merged, more, 
 
 const narrow = () => windowSize().width < 760;
 const table = columns(() => stats()?.count ?? 0);
-const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get stream() { return t("requests.stream"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); } };
-// 类别和无价格只从药丸点进来，不占下拉框。
-const PICKS = (Object.keys(NAMES) as Kind[]).filter((kind) => kind !== "class" && kind !== "unpriced");
+const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get stream() { return t("requests.stream"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); }, get origin() { return t("requests.origin"); } };
+// 类别、无价格和来源只从药丸点进来，不占下拉框。
+const PICKS = (Object.keys(NAMES) as Kind[]).filter((kind) => kind !== "class" && kind !== "unpriced" && kind !== "origin");
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", get text() { return t("requests.unset"); } }],
   protocol: (["chat", "responses", "messages", "gemini"] as const).map((value) => ({ value, text: protocolName(value) })),
   class: [{ value: "compaction", get text() { return t("requests.compaction"); } }],
   unpriced: [{ value: "1", get text() { return t("common.unpriced"); } }],
+  origin: [{ value: "no_probe", get text() { return t("requests.no_probe"); } }],
   stream: [{ value: "1", get text() { return t("requests.stream"); } }, { value: "0", get text() { return t("requests.non_stream"); } }],
   result: [{ value: "ok", get text() { return t("requests.ok"); } }, { value: "error", get text() { return t("requests.not_ok"); } }, ...(["empty", "canceled", "incomplete"] as const).map((value) => ({ value, get text() { return RESULT[value].text; } }))],
 };
@@ -71,6 +72,7 @@ function Filters() {
       <Each of={PICKS} key={(kind) => kind}>{(kind) => <Select class={narrow() ? REQUEST_SIZE.filterNarrow : REQUEST_SIZE.filter} filter clearable searchable={options(kind()).length > 10} label={NAMES[kind()]} value={query()[kind()] || null} options={options(kind())} onChange={(value) => setQuery({ ...query(), [kind()]: value ?? "" })} />}</Each>
       <If when={query().class}><FilterChip on text={t("requests.only_compaction")} onChange={() => toggle("class", "compaction")} /></If>
       <If when={query().unpriced}><FilterChip on text={t("requests.only_unpriced")} onChange={() => toggle("unpriced", "1")} /></If>
+      <If when={query().origin}><FilterChip on text={t("requests.no_probe")} onChange={() => toggle("origin", query().origin)} /></If>
       <View class={active().length || query().q ? "" : "opacity-0"}><Button size="sm" variant="ghost" text={t("requests.clear")} disabled={!active().length && !query().q} onPress={clear} /></View>
     </View>
   );

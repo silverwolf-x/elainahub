@@ -750,6 +750,10 @@ impl Origin {
         matches!(self, Origin::Client)
     }
 
+    pub fn is_probe(&self) -> bool {
+        matches!(self, Origin::Probe)
+    }
+
     /// 代发它的插件。不是插件发的就是空的。
     pub fn plugin(&self) -> &str {
         match self {
@@ -862,7 +866,7 @@ pub struct RequestQuery {
     pub model: Option<String>,
     /// 是其中一种就算。编号见 `elaina_plugin::outcome`。
     pub outcomes: Vec<u8>,
-    /// 谁发的，写法同 `Origin::name`。
+    /// 谁发的，写法同 `Origin::name`；`no_probe` 是除探测外全部。
     pub origin: Option<String>,
     /// 从这个 Unix 毫秒起，含。
     pub since: Option<i64>,
@@ -997,7 +1001,10 @@ pub struct UsageRow {
     /// 渠道和账号的名字，其余为空。
     pub name: String,
     pub requests: u64,
+    /// 没成功的次数，不含网关自己的探测。
     pub errors: u64,
+    /// `requests` 里网关自己探测的次数。算成功率时从分母里扣掉。
+    pub probes: u64,
     /// 其中只剩用量、没有明细的请求。
     pub no_detail: u64,
     pub usage: Usage,
