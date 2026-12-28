@@ -4,6 +4,7 @@ use hyper::StatusCode;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome};
+use crate::scan::CLASSES;
 use crate::sqlite::{Db, DbError, Value as Cell};
 use crate::store::put_finding;
 use crate::types::{Finding, Protocol, RequestFilter, RequestQuery, UsageBy};
@@ -92,6 +93,10 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         known.map_err(|_| Failure::bad("protocol 只能是 chat、responses、messages、gemini"))
     };
     let session = |given: &str| u64::from_str_radix(given, 16).map_err(|_| Failure::bad("session 无效"));
+    let class = |given: &str| {
+        let known = CLASSES.iter().find(|(name, _)| *name == given).map(|(_, code)| *code);
+        known.ok_or_else(|| Failure::bad("class 只能是 main、subagent、workflow、compaction、auxiliary、unknown"))
+    };
     let mut filter = RequestQuery {
         page,
         since: query.number("since")?,
@@ -100,6 +105,7 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         stream: query.flag("stream")?,
         effort: text("effort").map(|given| if given == "unset" { String::new() } else { given }),
         session: query.text("session").map(session).transpose()?,
+        class: query.text("class").map(class).transpose()?,
         key: text("key"),
         q: text("q"),
         failed: false,

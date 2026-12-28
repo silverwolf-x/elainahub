@@ -1,4 +1,4 @@
-//! 按请求类别换模型。类别由两个 agent 插件从客户端的头里读出来。规则见 docs/plans/13-models.md 的「场景」。
+//! 按请求类别换模型。类别由主程序认。规则见 docs/plans/13-models.md 的「场景」。
 //! O(1)，插件自己不分配。
 use elaina_plugin::{Host, Live, Out, Plugin, RequestView, class, hook, plugin};
 use serde_json::Value as Json;

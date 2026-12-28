@@ -21,6 +21,9 @@ const ANSWER: u64 = 4096;
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
     body.skip(&["model", "stream"]);
+    if body.take("compaction").is_some() {
+        return Err("这是让 Anthropic 压缩对话的请求，别家做不了。请换回支持 Messages 接口的渠道".into());
+    }
     let mut request = Request {
         max_tokens: body.take("max_tokens").and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
@@ -150,6 +153,14 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             }
             Part::Text(Block { text, cache })
         }
+        // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。
+        "compaction" => match fields.text("content").filter(|text| !text.is_empty()) {
+            Some(text) => Part::Text(Block { text, cache }),
+            None => {
+                context.losses.add(&format!("{prefix}.compaction"));
+                return None;
+            }
+        },
         "image" | "document" => {
             let name = fields.text("title");
             let mut source = fields.fields("source")?;

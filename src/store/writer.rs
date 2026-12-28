@@ -19,7 +19,7 @@ use crate::now_ms;
 use crate::parse::{Parsed, ParsedTry, parse};
 use crate::plugins::{PluginError, Plugins};
 use crate::redact::{HeaderList, HeaderRules};
-use crate::scan::same_model;
+use crate::scan::{class_name, same_model};
 use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
 use crate::types::{Finding, HealthRow, Protocol, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
 
@@ -43,13 +43,14 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 表的版本。改了 `SCHEMA` 就加一：版本不同的库改名留存，另建新的，不升级。
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 /// 库的版本不同。只在程序里用，SQLite 没有这个编号。
 const OTHER_VERSION: i32 = -1;
 
 /// `request` 里渠道和账号的名字是当时的。`key` 是访问密钥，`client` 是客户端程序。
 /// `session` 只存客户端自己带来的编号。强度和档位 NULL 是不知道，空串是没有写。
 /// `origin` 见 `Origin::name`，`plugin` 和 `replay_of` 只有插件代发的才有。
+/// `compact` 见 `CompactKind`，NULL 是没有压缩。`compact_before` 和 `compact_out` 是压缩那一轮的输入和输出。
 /// 索引末尾自带 id，同一个值里就是按时间排的。`unbilled` 见 `owed.rs`。
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -65,12 +66,14 @@ CREATE TABLE request (
   effort TEXT, effort_sent TEXT, tier TEXT, tier_used TEXT, transport INTEGER,
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
-  usage_state INTEGER NOT NULL, origin TEXT NOT NULL, plugin TEXT, replay_of INTEGER);
+  usage_state INTEGER NOT NULL, origin TEXT NOT NULL, plugin TEXT, replay_of INTEGER,
+  compact INTEGER, compact_before INTEGER, compact_out INTEGER);
 CREATE INDEX request_outcome ON request (outcome) WHERE outcome <> 0;
 CREATE INDEX request_channel ON request (channel_id);
 CREATE INDEX request_account ON request (account_id);
 CREATE INDEX request_key ON request (key);
 CREATE INDEX request_model ON request (model);
+CREATE INDEX request_compact ON request (compact) WHERE compact IS NOT NULL;
 CREATE INDEX request_session ON request (session) WHERE session IS NOT NULL;
 CREATE TABLE attempt (
   request_id INTEGER NOT NULL, seq INTEGER NOT NULL,
@@ -329,6 +332,8 @@ fn summary(p: &Parsed) -> RequestView {
         replay_of: p.origin.plugin().1,
         key: p.client.as_ref().to_owned(),
         client: p.app.clone(),
+        class: class_name(p.class),
+        compact: p.compact,
         result: result_name(p.outcome),
         channel_id: p.channel_id,
         account_id: p.account_id,
@@ -408,6 +413,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) ->
         account_id: key.account,
         usage: hour.usage,
         usage_state: UsageState::Partial,
+        compact: None,
         request_body: String::new(),
         error_body: String::new(),
         unread: 0,
@@ -426,7 +432,8 @@ impl<'a> Inserts<'a> {
         Ok(Inserts {
             request: tx.cached(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,
+                 ?43)",
             )?,
             attempt: tx.cached(
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
@@ -483,6 +490,9 @@ impl<'a> Inserts<'a> {
             Value::Text(p.origin.name()),
             nonempty(&view.plugin),
             view.replay_of.map_or(Value::Null, int),
+            p.compact.map_or(Value::Null, |c| Value::Int(c.kind as i64)),
+            p.compact.map_or(Value::Null, |c| int(c.before)),
+            p.compact.map_or(Value::Null, |c| int(c.out)),
         ])?;
         for t in &p.tries {
             cache.label(tx, 0, t.channel_id, &t.channel)?;

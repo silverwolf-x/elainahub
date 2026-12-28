@@ -16,7 +16,7 @@
 |---|---|---|
 | 认出 | `user-agent` 以 `claude-cli` 开头，或有 `x-claude-code-session-id` | `user-agent` 或 `originator` 以 `codex` 开头，或有 `x-codex-turn-metadata` |
 | 会话 | `x-claude-code-session-id` 加 `x-claude-code-agent-id` | `session_id`、`thread_id` 或元数据里的同名字段 |
-| 类别 | `x-claude-code-request-class`；没有时，有 agent-id 算子代理 | 元数据里的任务类型；`x-openai-subagent` 算子代理 |
+| 类别（主程序认，见 94） | `x-claude-code-request-class`；没有时，有 agent-id 算子代理 | 元数据里的任务类型；`x-openai-subagent` 算子代理 |
 | 模型列表 | Anthropic 形状。ID 不含 `claude` 或 `anthropic` 的显示为 `claude-via-名字` | `{"models": [...]}` |
 其他客户端用核心默认的 OpenAI 形状。
 

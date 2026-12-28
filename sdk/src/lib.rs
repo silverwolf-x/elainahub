@@ -436,9 +436,18 @@ pub struct RecordView<'a> {
     pub try_officials: List<'a, Str<'a>>,
     /// 不是新请求，是以前没算成的花费在补算。用 [`RecordView::late`] 读。
     pub late: u8,
+    /// 每次尝试里最大的一轮有多少输入，含缓存，次序同 `tries`。用 [`RecordView::try_context`] 读。
+    pub try_contexts: List<'a, u64>,
 }
 
 impl<'a> RecordView<'a> {
+    /// 第 `at` 次尝试（从 0 数）里最大的一轮有多少输入，含缓存。边答边压时一次尝试有几轮，长上下文价按单轮算。
+    /// 主程序太旧时是 `None`。
+    pub fn try_context(&self, at: usize) -> Option<u64> {
+        let told = self.size as usize >= offset_of!(RecordView<'_>, try_contexts) + size_of::<List<'_, u64>>();
+        told.then(|| self.try_contexts.items().get(at).copied())?
+    }
+
     /// 第 `at` 次尝试（从 0 数）的模型归到的官方名。没有归类，或主程序太旧时是 `None`。
     pub fn try_official(&self, at: usize) -> Option<&'a str> {
         let told = self.size as usize >= offset_of!(RecordView<'_>, try_officials) + size_of::<List<'_, Str<'_>>>();
@@ -517,7 +526,7 @@ pub mod op {
     pub const MODEL: u32 = 1;
     /// request：a 是会话原文，主程序只留 HMAC。
     pub const SESSION: u32 = 2;
-    /// request：n 是 `agent | class << 8`。
+    /// request：n 是 `agent`。请求类别由主程序认。
     pub const IDENTITY: u32 = 3;
     /// request：不再转发，直接回复。n 是状态码，a 是 content-type，b 是正文。
     pub const RESPOND: u32 = 4;

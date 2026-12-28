@@ -580,7 +580,7 @@ impl Plugins {
                 }
                 match op {
                     Op::Model(name) => req.model = name,
-                    Op::Identity(agent, class) => (req.agent, req.class) = (agent, class),
+                    Op::Identity(agent) => req.agent = agent,
                     Op::Session(raw) => match self.core.secrets.get() {
                         Some(secrets) => req.facts.session = secrets.fingerprint(&raw),
                         None => plugin.refuse("程序还没有就绪，会话没有记下".into()),
@@ -802,6 +802,7 @@ impl Plugins {
         let protocols: Vec<u8> = record.tries.iter().map(|t| t.protocol as u8).collect();
         let officials: Vec<Str<'_>> =
             record.tries.iter().map(|t| t.official.as_deref().map_or(Str::NONE, Str::from)).collect();
+        let contexts: Vec<u64> = record.tries.iter().map(|t| t.context).collect();
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
@@ -811,8 +812,8 @@ impl Plugins {
         let wants = |p: &&Arc<Instance>| !p.stopped() && (everyone || p.manifest.plugin_requests);
         for plugin in self.record.iter().filter(asked).filter(wants) {
             let Some(hook) = plugin.vtable.record else { continue };
-            let view =
-                view::record(record, &request, (tries, &protocols, &officials), plugin.manifest.needs_body(), late);
+            let each = (tries, &*protocols, &*officials, &*contexts);
+            let view = view::record(record, &request, each, plugin.manifest.needs_body(), late);
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))

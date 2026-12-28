@@ -32,14 +32,17 @@ use crate::rules::{self, Lost, Seen, classify};
 use crate::scan::{self, Scan};
 use crate::server::{Body, error_reply};
 use crate::tap::{self, Gate, Reply, Tap};
-use crate::types::{AccountKind, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try};
+use crate::types::{
+    AccountKind, AttemptState, CompactKind, Next, Protocol, RequestRecord, RequestState, Transport, Try,
+};
 use crate::upload::{SendBody, Unread, Upload};
 use crate::{App, Snapshot, admin, chain, now_ms};
 
 const FIRST_EVENT: Duration = Duration::from_secs(120);
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
 const STREAM_BUDGET: Duration = Duration::from_secs(240);
-const PLAIN_BUDGET: Duration = Duration::from_secs(600);
+/// 压缩请求也用它：上游要先读完整段对话，很久才出第一个字。
+pub(crate) const PLAIN_BUDGET: Duration = Duration::from_secs(600);
 /// 非流式正文收到这么多还没完，就不再等，直接提交。
 const MAX_WHOLE: usize = 32 * 1024 * 1024;
 /// 上游错误正文读这么多就够判定了，剩下的边收边交给客户端。
@@ -282,6 +285,8 @@ fn note(req: &mut RequestState, upload: &Upload, app: &App) {
             }
         }
     });
+    let body = if req.complete { upload.scan(Scan::compaction) } else { None };
+    scan::mark(req, body);
 }
 
 /// 请求体断了，或者不能用。
@@ -446,7 +451,8 @@ impl Flow<'_> {
     }
 
     fn deadline(&mut self) -> Instant {
-        self.log.start + if self.streaming() { STREAM_BUDGET } else { PLAIN_BUDGET }
+        let short = self.streaming() && self.log.compacts().is_none();
+        self.log.start + if short { STREAM_BUDGET } else { PLAIN_BUDGET }
     }
 
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
@@ -626,8 +632,8 @@ impl Flow<'_> {
         let sent = self.sent_at;
         let soon = (sent + FIRST_EVENT).min(self.log.start + STREAM_BUDGET);
         let mut result = timeout_at(soon, &mut sending).await;
-        // 是不是流式，可能要等请求体收完才知道。
-        if result.is_err() && !self.streaming() {
+        // 是不是流式、是不是压缩，可能要等请求体收完才知道。
+        if result.is_err() && (!self.streaming() || self.log.compacts().is_some()) {
             result = timeout_at(self.log.start + PLAIN_BUDGET, &mut sending).await;
         }
         match result {
@@ -775,9 +781,10 @@ impl Flow<'_> {
         let mut total = 0;
         loop {
             let sse = answer.sse;
-            let deadline = self.log.start + if sse { STREAM_BUDGET } else { PLAIN_BUDGET };
+            let patient = !sse || self.log.compacts().is_some();
+            let deadline = self.log.start + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
             let patience = match heard {
-                _ if !sse => deadline,
+                _ if patient => deadline,
                 None => self.sent_at + FIRST_EVENT,
                 Some(last) => last + IDLE,
             };
@@ -893,10 +900,13 @@ impl Flow<'_> {
         let (events, partial) = tap::keep_body(&mut answer.ready);
         let body = events.first().cloned().unwrap_or_default();
         self.log.keep((events, partial));
-        if !self.generates || partial {
+        let remote = self.log.compacts() == Some(CompactKind::Remote);
+        if partial || !self.generates && !remote || remote && tap::compacted_body(&body) {
             return Held::Good;
         }
         match tap::judge_body(self.log.this().protocol, &body) {
+            // 让原厂压缩，却没有压缩条目。
+            Reply::Good if remote => Held::Empty,
             Reply::Good => Held::Good,
             Reply::Empty => Held::Empty,
             Reply::Unreadable => Held::Unreadable,

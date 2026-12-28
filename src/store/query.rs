@@ -2,16 +2,17 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use elaina_plugin::outcome;
+use elaina_plugin::{class, outcome};
 
 use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
 use crate::cost::CostState;
 use crate::now_ms;
 use crate::redact::HeaderList;
+use crate::scan::class_name;
 use crate::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
-    CompareRow, HealthRow, Protocol, RequestDetail, RequestFilter, RequestQuery, RequestTotals, RequestView,
+    Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestFilter, RequestQuery, RequestTotals, RequestView,
     StorageView, Transport, TryView, Usage, UsageBy, UsageRow, UsageState,
 };
 
@@ -19,7 +20,12 @@ const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write
 const LIST: &str = "SELECT r.id, r.protocol, r.channel, r.model, r.reported, r.mismatch, r.status, r.attempts, r.stream,
     r.outcome, r.gw_us, r.ttft_ms, r.duration_ms, r.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
     r.in_cache_write_1h, r.out_tokens, r.out_reasoning, r.plugin, r.replay_of, r.origin, r.key, r.client, r.channel_id,
-    r.account_id, r.account, a.model_sent, a.protocol, r.transport, r.effort, r.effort_sent, r.tier, r.tier_used, r.session
+    r.account_id, r.account, a.model_sent, a.protocol, r.transport, r.effort, r.effort_sent, r.tier, r.tier_used, r.session,
+    r.class, r.compact, r.compact_before, r.compact_out, CASE WHEN r.compact IS NULL THEN NULL ELSE (
+        SELECT n.in_uncached + n.in_cache_read + n.in_cache_write
+            - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
+        FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
+            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END
     FROM request r LEFT JOIN attempt a ON a.request_id = r.id AND a.seq = r.attempts";
 /// `t` 是该计价的请求：生成或压缩，并且有一次尝试报了用量或成功了。和 `cost.rs` 的口径相同。
 const PRICED: &str = "t.operation IN (0, 2) AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = t.id
@@ -142,6 +148,13 @@ impl<'a> Pairs<'a> {
     }
 }
 
+/// 从第 `at` 列起：种类、压缩前、摘要、压缩后。
+fn compact(row: &Stmt<'_>, at: i32) -> Option<Compact> {
+    let kind = CompactKind::ALL.into_iter().find(|kind| *kind as i64 == row.int(at)).filter(|_| !row.is_null(at))?;
+    let after = (!row.is_null(at + 3)).then(|| small(row, at + 3));
+    Some(Compact { kind, before: small(row, at + 1), out: small(row, at + 2), after })
+}
+
 fn view(row: &Stmt<'_>) -> RequestView {
     RequestView {
         id: small(row, 0),
@@ -165,6 +178,8 @@ fn view(row: &Stmt<'_>) -> RequestView {
         replay_of: (!row.is_null(21)).then(|| small(row, 21)),
         key: row.text(23),
         client: row.text(24),
+        class: class_name(small(row, 36)),
+        compact: compact(row, 37),
         result: result_name(small(row, 9)),
         channel_id: small(row, 25),
         account_id: small(row, 26),
@@ -200,6 +215,8 @@ fn conditions(q: &RequestQuery) -> (String, Vec<Value<'_>>) {
     let f = &q.page;
     // 带上 <> 0 才用得到 request_outcome 索引。
     let outcome = if f.outcome == Some(outcome::OK) { "r.outcome = ?" } else { "r.outcome <> 0 AND r.outcome = ?" };
+    // 边答边压的是主对话，按压缩筛时也要有它。
+    let kind = if q.class == Some(class::COMPACTION) { "r.compact IS NOT NULL AND ? >= 0" } else { "r.class = ?" };
     let number = |v: Option<i64>| v.map(Value::Int);
     let time = |ms: i64| id_at(ms.min(i64::MAX >> 10));
     let given = [
@@ -214,6 +231,7 @@ fn conditions(q: &RequestQuery) -> (String, Vec<Value<'_>>) {
         ("r.protocol = ?", number(q.protocol.map(|p| p as i64))),
         ("r.stream = ?", number(q.stream.map(i64::from))),
         ("r.effort = ?", q.effort.as_deref().map(Value::Text)),
+        (kind, number(q.class.map(i64::from))),
         ("r.session = ?", number(q.session.map(|v| v as i64))),
         ("r.key = ?", q.key.as_deref().map(Value::Text)),
         (
@@ -252,21 +270,25 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
     let sql = format!(
         "SELECT count(*), sum(outcome <> 0 OR status = 0 OR status >= 400), sum(in_uncached), sum(in_cache_read),
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), avg(ttft_ms),
-         avg(duration_ms), min(id) >> 10, max(id) >> 10, count(cost), total(cost), sum(cost IS NULL AND {PRICED})
+         avg(duration_ms), min(id) >> 10, max(id) >> 10, count(cost), total(cost), sum(cost IS NULL AND {PRICED}),
+         sum(compact IS NOT NULL), total(CASE WHEN compact IS NOT NULL THEN cost END)
          FROM (SELECT r.*, {cost} AS cost FROM request r WHERE {filter}) t"
     );
     let row = |r: &Stmt<'_>| {
         let usage = usage(r, 2);
         let input = usage.input + usage.cache_read + usage.cache_write;
         let (known, unknown): (u64, u64) = (small(r, 12), small(r, 14));
-        let nano = if let Value::Real(v) = r.column(13) { v } else { 0.0 };
+        let sum = |at| if let Value::Real(v) = r.column(at) { v / 1e9 } else { 0.0 };
+        let costs = priced && (known > 0 || unknown == 0);
         RequestTotals {
             count: small(r, 0),
             failed: small(r, 1),
             usage,
             cache_rate: (input > 0).then(|| usage.cache_read as f64 / input as f64),
-            cost_usd: (priced && (known > 0 || unknown == 0)).then_some(nano / 1e9),
+            cost_usd: costs.then(|| sum(13)),
             cost_unknown: priced.then_some(unknown),
+            compactions: small(r, 15),
+            compaction_cost_usd: costs.then(|| sum(16)),
             ttft_ms: mean(r, 8),
             duration_ms: mean(r, 9),
             first_ms: (!r.is_null(10)).then(|| r.int(10)),
@@ -325,23 +347,22 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     })?;
     let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();
     let mut rest =
-        db.prepare("SELECT operation, agent, class, outcome, body_bytes, skipped FROM request WHERE id = ?1")?;
+        db.prepare("SELECT operation, agent, outcome, body_bytes, skipped FROM request WHERE id = ?1")?;
     rest.bind(1, Value::Int(key))?;
     if !rest.step()? {
         // 两次查询之间被清理掉了。
         return Ok(None);
     }
     let bad = |e| DbError::new(1, format!("跳过的账号读不出来：{e}"));
-    let skipped = if rest.is_null(5) { Vec::new() } else { serde_json::from_str(&rest.text(5)).map_err(bad)? };
+    let skipped = if rest.is_null(4) { Vec::new() } else { serde_json::from_str(&rest.text(4)).map_err(bad)? };
     Ok(Some(RequestDetail {
         view,
         req_headers,
         sent_headers,
         operation: small(&rest, 0),
         agent: small(&rest, 1),
-        class: small(&rest, 2),
-        outcome: small(&rest, 3),
-        body_bytes: small(&rest, 4),
+        outcome: small(&rest, 2),
+        body_bytes: small(&rest, 3),
         skipped,
         tries,
     }))

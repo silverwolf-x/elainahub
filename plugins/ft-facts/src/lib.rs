@@ -7,17 +7,17 @@ const REASONING: u8 = 1 << 1;
 
 struct Facts;
 
-/// 不是普通对话的先写操作，再看客户端自报的类别。
+/// 不是普通对话的先写操作，再看主程序认出的类别。
 fn kind<'a>(view: &RecordView<'a>) -> Option<&'a str> {
     match (view.request.operation, view.request.class) {
         (operation::COUNT_TOKENS, _) => Some("count_tokens"),
         (operation::MODELS, _) => Some("models"),
-        (operation::COMPACT, _) | (_, class::COMPACTION) => Some("compaction"),
+        (_, class::COMPACTION) => Some("compaction"),
         (_, class::MAIN) => Some("main"),
         (_, class::SUBAGENT) => Some("subagent"),
         (_, class::WORKFLOW) => Some("workflow"),
         (_, class::AUXILIARY) => Some("auxiliary"),
-        _ => view.request.headers.find("x-claude-code-request-class"),
+        _ => None,
     }
 }
 

@@ -27,6 +27,7 @@ struct Owed {
     tier_reported: Option<String>,
     usage: Usage,
     state: UsageState,
+    context: u64,
 }
 
 /// 每次要计费的尝试一行；丢了明细的合成一行，`request_id` 是空的。O(尝试数)。
@@ -60,6 +61,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed) -> Result<(), DbError> {
             tier_reported: None,
             usage: p.usage,
             state: p.usage_state,
+            context: 0,
         };
         return add((p.channel_id, p.account_id), &p.model, &owed);
     }
@@ -78,6 +80,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed) -> Result<(), DbError> {
             tier_reported: t.facts.tier_reported.clone(),
             usage: t.usage,
             state: t.usage_state,
+            context: t.context,
         };
         add((t.channel_id, t.account_id), t.official.as_deref().unwrap_or(&t.facts.model_sent), &owed)
     })
@@ -124,6 +127,8 @@ fn restore(row: &Stmt<'_>, plugins: &Arc<Plugins>) -> Result<Parsed, String> {
         },
         usage: owed.usage,
         usage_state: owed.state,
+        compacted: None,
+        context: owed.context,
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
         stream_headers: HeaderList::new(),

@@ -110,6 +110,9 @@ pub static RULES: &[Rule] = rules! {
     33 Route        Route       cool(1800, 21600, 1), "地区不支持", |f| {
         matches!(f.seen.status, 400 | 403 | 451) && f.says(REGION)
     };
+    45 None         Route       None,               "这个渠道没有压缩接口", |f| {
+        f.seen.op == operation::COMPACT && matches!(f.seen.status, 404 | 405 | 501)
+    };
     40 AccountModel Candidate   cool(600, 21600, 1), "模型不存在或没有权限", |f| f.no_model();
     43 None         Route       None,               "地址不存在（404），请检查渠道地址", |f| f.seen.status == 404;
     44 None         Route       None,               "上游要求跳转，请检查渠道地址", |f| (300..400).contains(&f.seen.status);

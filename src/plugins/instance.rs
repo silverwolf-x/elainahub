@@ -93,7 +93,7 @@ fn settable(name: &[u8]) -> Result<HeaderName, String> {
 pub enum Op {
     Model(String),
     Session(Vec<u8>),
-    Identity(u8, u8),
+    Identity(u8),
     Respond(Reply),
     RetryAfter(u32),
     Prefer(u64),
@@ -170,7 +170,7 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
             name => Op::Model(name.to_owned()),
         },
         op::SESSION => Op::Session(a.bytes().unwrap_or_default().to_vec()),
-        op::IDENTITY => Op::Identity(n as u8, (n >> 8) as u8),
+        op::IDENTITY => Op::Identity(n as u8),
         op::RESPOND => Op::Respond(Reply {
             status: u16::try_from(n).ok().filter(|s| (200..600).contains(s)).ok_or(format!("状态码 {n} 无效"))?,
             content_type: text(a, "content-type")?.to_owned(),

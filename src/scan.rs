@@ -1,12 +1,13 @@
 //! 请求正文和响应事件的扫描。只找需要的字段，不建 JSON 树。
 use std::ops::Range;
 
+use elaina_plugin::{class, operation};
 use hyper::HeaderMap;
 use memchr::{memchr2, memmem};
 use serde_json::Value;
 
 use crate::secrets::Secrets;
-use crate::types::ReqFacts;
+use crate::types::{CompactKind, ReqFacts, RequestState};
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
@@ -58,6 +59,90 @@ const CAP: usize = 4096;
 const LONGEST_KEY: usize = 64;
 const MAX_DEPTH: usize = 8;
 
+/// 压缩请求里，最后一条用户消息或系统提示词的一段用它开头。只比开头：用户贴的日志里也可能有这句话。
+/// 出处见 `docs/design/notes/compaction-others.md` 和 magpie `internal/gateway/compacting.go`。
+const COMPACTING: [&[u8]; 16] = [
+    // Claude Code 2.1
+    b"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.",
+    // 旧版 Claude Code、Roo Code、旧版 OpenCode
+    b"You are a helpful AI assistant tasked with summarizing conversations",
+    // Codex 本地压缩
+    b"You are performing a CONTEXT CHECKPOINT COMPACTION.",
+    // OpenCode
+    b"You are a context summarization agent.",
+    // Pi
+    b"You are a context summarization assistant.",
+    // Gemini CLI
+    b"You are a specialized system component responsible for distilling chat history",
+    // Qwen Code
+    b"You are the component that summarizes a conversation when",
+    // Kimi Code
+    b"You are a helpful assistant that compacts conversation context.",
+    // Minis
+    b"You are a context compaction engine. Your summary will REPLACE the original messages",
+    b"Compact this conversation into a context summary:",
+    // Alma
+    b"You are compacting a long conversation so it can continue WITHOUT losing context.",
+    b"You are UPDATING an existing conversation summary with new activity so the conversation can continue",
+    b"Merge the previous summary with the new conversation.",
+    // DeepSeek Harness
+    b"You are now acting as a compaction engine for this AI coding assistant.",
+    // Cline
+    b"Summarize the provided coding session into a concise continuation note",
+    // Crush
+    b"You are writing the checkpoint for a coding session",
+];
+
+fn compacting(text: &[u8]) -> bool {
+    let text = text.trim_ascii_start();
+    COMPACTING.iter().any(|opening| text.starts_with(opening))
+}
+
+/// 请求的类别，写法和 Claude Code 自报的相同。
+pub(crate) static CLASSES: [(&str, u8); 6] = [
+    ("main", class::MAIN),
+    ("subagent", class::SUBAGENT),
+    ("workflow", class::WORKFLOW),
+    ("compaction", class::COMPACTION),
+    ("auxiliary", class::AUXILIARY),
+    ("unknown", class::UNKNOWN),
+];
+
+pub(crate) fn class_name(code: u8) -> &'static str {
+    CLASSES.iter().find(|(_, one)| *one == code).map_or("unknown", |(name, _)| *name)
+}
+
+/// 定下请求的类别，和它是不是一次压缩。先信客户端自报的，没有再看正文。`body` 在正文收完之前是空的。O(头长度)。
+pub(crate) fn mark(req: &mut RequestState, body: Option<CompactKind>) {
+    let header = |name: &str| req.headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
+    let codex = || member(req.headers.get("x-codex-turn-metadata")?.as_bytes(), "request_kind");
+    let told = header("x-claude-code-request-class").and_then(|told| CLASSES.iter().find(|(name, _)| *name == told));
+    let stated = match (codex(), header("x-openai-subagent")) {
+        _ if told.is_some() => told.map(|(_, code)| *code),
+        _ if header("x-deepseek-harness-compact").is_some() => Some(class::COMPACTION),
+        (Some(b"\"compaction\""), _) | (_, Some("compact")) => Some(class::COMPACTION),
+        (Some(b"\"memory\""), _) | (_, Some("memory_consolidation")) => Some(class::AUXILIARY),
+        (_, Some(_)) => Some(class::SUBAGENT),
+        (Some(b"\"turn\"" | b"\"prewarm\""), None) => Some(class::MAIN),
+        _ => None,
+    }
+    .filter(|code| *code != class::UNKNOWN);
+    let compact = match (req.operation, body, stated) {
+        (operation::COMPACT, ..) | (operation::GENERATE, Some(CompactKind::Remote), _) => Some(CompactKind::Remote),
+        (operation::GENERATE, _, Some(class::COMPACTION)) => Some(CompactKind::Prompt),
+        (operation::GENERATE, body, None) => body,
+        _ => None,
+    };
+    let child = header("x-claude-code-agent-id").is_some();
+    req.class = match stated {
+        _ if compact.is_some() => class::COMPACTION,
+        Some(code) => code,
+        None if child => class::SUBAGENT,
+        None => class::UNKNOWN,
+    };
+    req.facts.compact = compact;
+}
+
 /// 一个值在请求里的位置。四种协议共用一张表，字段名没有冲突。
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Slot {
@@ -79,6 +164,8 @@ enum Slot {
     System,
     Messages,
     Message,
+    /// Responses 的 `input` 里每一项的类型。
+    ItemType,
     Text,
 }
 
@@ -103,7 +190,8 @@ impl Slot {
             (Slot::Generation, b"thinkingConfig") => Slot::Reasoning,
             (Slot::System, b"text" | b"content" | b"parts") => Slot::System,
             (Slot::Message, b"role") => Slot::Role,
-            (Slot::Message | Slot::Text, b"text" | b"content" | b"parts") => Slot::Text,
+            (Slot::Message, b"type") => Slot::ItemType,
+            (Slot::Message, b"text" | b"content" | b"parts") | (Slot::Text, b"text") => Slot::Text,
             _ => Slot::Skip,
         }
     }
@@ -173,6 +261,13 @@ pub struct Scan {
     /// 正在看的这条消息。
     turn: Vec<u8>,
     role: Box<str>,
+    /// 这条消息里有一段是压缩的开头句子。
+    said: bool,
+    /// 最后一条用户消息、系统提示词里有压缩的开头句子。
+    asked: bool,
+    told: bool,
+    /// 最后一项是 `compaction_trigger`。
+    trigger: bool,
     head: Vec<u8>,
 }
 
@@ -315,9 +410,10 @@ impl Scan {
 
     fn open(&mut self, object: bool) -> Result<(), &'static str> {
         self.model_is_text()?;
-        let past = self.first_done && matches!(self.slot, Slot::Messages | Slot::Message);
-        let wanted = self.slot.opens(object) && !past;
-        if wanted && self.depth < MAX_DEPTH {
+        if self.slot == Slot::Message {
+            self.trigger = false;
+        }
+        if self.slot.opens(object) && self.depth < MAX_DEPTH {
             self.stack[self.depth] = (self.slot, object);
             self.depth += 1;
             self.at = if object { At::Key } else { At::First };
@@ -341,14 +437,21 @@ impl Scan {
 
     fn end_turn(&mut self) {
         let turn = std::mem::take(&mut self.turn);
+        let said = std::mem::take(&mut self.said);
         // Gemini 的单轮请求可以不写 role。
         match &*std::mem::take(&mut self.role) {
-            "user" | "" if !turn.is_empty() && !self.first_done => {
-                self.first = turn;
-                self.first_done = true;
+            "user" | "" => {
+                self.asked = said;
+                if !turn.is_empty() && !self.first_done {
+                    self.first = turn;
+                    self.first_done = true;
+                }
             }
-            "system" | "developer" => push_capped(&mut self.system, &turn),
-            _ => {}
+            "system" | "developer" => {
+                self.told |= said;
+                push_capped(&mut self.system, &turn);
+            }
+            _ => self.asked = false,
         }
     }
 
@@ -399,10 +502,21 @@ impl Scan {
             Slot::Role => self.role = self.decoded().unwrap_or_default().into_boxed_str(),
             Slot::CacheKey => self.cache_key.clone_from(&self.text),
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
-            Slot::System => push_capped(&mut self.system, &self.text),
-            Slot::Text => push_capped(&mut self.turn, &self.text),
+            Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
+            Slot::System => {
+                self.told |= compacting(&self.text);
+                push_capped(&mut self.system, &self.text);
+            }
+            Slot::Text => {
+                self.said |= compacting(&self.text);
+                // 会话只用第一条用户消息和它前面的来算。
+                if !self.first_done {
+                    push_capped(&mut self.turn, &self.text);
+                }
+            }
             // Responses 的 input 可以直接是一句话。
             Slot::Messages if !self.first_done => {
+                self.asked = compacting(&self.text);
                 self.first.clone_from(&self.text);
                 self.first_done = true;
             }
@@ -421,6 +535,15 @@ impl Scan {
         Ok(())
     }
 
+    /// 正文是不是一次压缩。收完后才准。
+    pub fn compaction(&self) -> Option<CompactKind> {
+        if self.trigger {
+            Some(CompactKind::Remote)
+        } else {
+            (self.asked || self.told).then_some(CompactKind::Prompt)
+        }
+    }
+
     /// 正文收完后调用。
     pub fn facts(&self, secrets: &Secrets) -> ReqFacts {
         let (session, session_known) = self.session(secrets);
@@ -431,6 +554,7 @@ impl Scan {
             session,
             session_known,
             prefix: if self.head.len() < CAP { 0 } else { secrets.fingerprint(&self.head) },
+            compact: None,
         }
     }
 

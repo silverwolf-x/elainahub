@@ -353,6 +353,12 @@ fn failover_stream_usage_and_restart() {
     let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
     assert_eq!(status, 502);
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
+    // 只有别家能接时，让原厂压缩的请求要报错，不能得到一段普通回答：客户端会拿它替下整段对话。
+    let responses = messages.replace("/messages", "/responses");
+    let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
+    let (status, body) = api.send("POST", &responses, &headers, trigger.to_string().into());
+    assert_eq!(status, 400);
+    assert!(String::from_utf8_lossy(&body).contains("让原厂压缩对话"));
     // 网关自己发的也花钱，漏记了看不出来。
     let ask = json!({"channel_id": second["id"], "model": "my-alias"});
     let tried = api.admin(&gateway, "POST", "/api/try", ask);

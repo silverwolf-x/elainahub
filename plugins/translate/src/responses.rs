@@ -222,6 +222,9 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         "compaction" | "compaction_summary" | "context_compaction" => {
             return Err("这段对话被原厂压缩成了密文，别家读不了。请新开对话，或换回原来的渠道".into());
         }
+        "compaction_trigger" => {
+            return Err("这是让原厂压缩对话的请求，别家做不了。请换回支持 Responses 接口的渠道".into());
+        }
         "item_reference" => return Err("item_reference 指向原厂保存的内容，转不了".into()),
         kind => {
             context.losses.add(&format!("input[].{kind}"));
