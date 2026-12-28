@@ -1,5 +1,5 @@
 // 托盘面板：今天花了多少、额度还剩多少、谁在跑、哪里坏了。点一行就在浏览器里打开对应的那页。
-import { cleanup, computed, type JSX, Scroll, signal, Text, UrlScheme, View } from "nsh";
+import { cleanup, computed, type JSX, Scroll, signal, Text, View } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
 import { type Account, adminToken, type Banner, call, configure, firstOf, followHello, getUsage, listen, listRequests, locked, online, restore, type Row, say, why } from "../api";
@@ -17,8 +17,7 @@ import { Brand, Button, complain, CopyButton, Icon, type IconName, Label, Mini, 
 import { TEXT, WASH } from "../ui/tokens";
 
 const HOUR = 3600000;
-const WEB = (UrlScheme.url() ?? "").includes("panel=1");
-const url = WEB ? "http://127.0.0.1:8417" : process.env.ELAINAHUB_URL ?? "";
+const url = process.env.ELAINAHUB_URL ?? "";
 interface Shown { today: Sum; hours: { at: number; cost: number; requests: number }[]; failed: Row | undefined }
 const shown = signal<Shown | null>(null);
 const problem = signal("");
@@ -26,7 +25,6 @@ const banners = signal<Banner[]>([]);
 
 /** 口令只放内存。api.ts 的 redeem 会存盘，这里不能用。 */
 async function enter() {
-  if (WEB) return;
   configure(url);
   const { token } = await call<{ token: string }>("POST", "session", { ticket: process.env.ELAINAHUB_TICKET ?? "" }, "");
   adminToken.set(token);
