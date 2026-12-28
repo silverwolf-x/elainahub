@@ -7,7 +7,7 @@ export function Card(props: { title?: string; icon?: IconName; actions?: JSX.Ele
   return (
     <View class={`overflow-hidden rounded-lg border border-border bg-card ${props.class ?? ""}`}>
       <If when={props.title}>
-        <View class={`flex-row flex-wrap items-center border-b border-line ${SIZE.cardTitle}`}>
+        <View class={`flex-row flex-wrap content-center items-center border-b border-line ${SIZE.cardTitle}`}>
           <If when={props.icon}>{(name) => <Icon name={name()} tone="muted" />}</If>
           <Text role="header" accessibilityLevel={2} class="truncate min-w-0 flex-1 text-sm font-semibold text-card-foreground">{props.title}</Text>
           {props.actions}
