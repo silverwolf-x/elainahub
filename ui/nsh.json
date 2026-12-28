@@ -25,7 +25,8 @@
     },
     "process": {
       "env": [
-        "ELAINAHUB_TOKEN",
+        "ELAINAHUB_AT",
+        "ELAINAHUB_TICKET",
         "ELAINAHUB_URL"
       ]
     },

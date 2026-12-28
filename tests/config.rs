@@ -1,6 +1,7 @@
 //! 丢数据的两种可能：从 v0.1 升级，和保存到一半被强杀。
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::ptr::null;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -10,8 +11,7 @@ use http_body_util::BodyExt;
 use hyper::Request;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
-use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData};
-use windows::core::PCWSTR;
+use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData};
 
 const CHILD: &str = "ELAINA_TEST_SAVE_LOOP";
 /// 四组同时进行，各用各的目录，每组连续强杀五次。
@@ -24,7 +24,8 @@ fn seal(text: &str) -> String {
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: both blobs outlive the call. The small output buffer is left to the end of the test process.
     let sealed = unsafe {
-        CryptProtectData(&input, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).expect("seal");
+        let done = CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out);
+        assert_ne!(done, 0, "seal");
         std::slice::from_raw_parts(out.pbData, out.cbData as usize)
     };
     sealed.iter().map(|b| format!("{b:02x}")).collect()

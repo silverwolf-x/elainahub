@@ -338,8 +338,8 @@ SOFTWARE.
 
 ## NSH
 
-- 仓库：https://github.com/longbridge/nsh ，0.11，编译进主程序的有 `nsh-core`、`nsh-base`、`nsh-platform-windows` 和它们依赖的 `nsh-engine`。
-- 用在 `src/shell.rs`、`src/view.rs`：画托盘面板。没有改它的代码。
+- 仓库：https://github.com/longbridge/nsh 。网页和托盘面板带着它的运行库，版本见 `ui/nsh-version.txt`。
+- 用在 `ui/`。没有改它的代码。
 - 许可证是 Apache License 2.0，全文见上面 Switchyard 一节。它没有 NOTICE 文件，版权声明如下。
 
 ```text
@@ -349,5 +349,5 @@ Copyright 2026 Longbridge <https://longbridge.com>
 ## AxonHub
 
 - 仓库：https://github.com/looplj/axonhub
-- 用在 `src/view.rs`：托盘面板的布局参照它的桌面端，没有复制代码。
+- 用在 `ui/src/tray/Panel.tsx`：托盘面板的布局参照它的桌面端，没有复制代码。
 - 参照的部分按 Apache License 2.0 发布，全文见上面 Switchyard 一节。

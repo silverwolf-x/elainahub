@@ -55,7 +55,7 @@ pub struct Cost {
 
 /// 一段时间的合计。
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub struct Total {
+struct Total {
     /// 一次都没算出来时为空。
     pub usd: Option<f64>,
     /// 没算出价钱的次数。
@@ -142,16 +142,6 @@ pub(crate) fn price(db: &Db, model: &str) -> Result<Option<(Option<f64>, f64)>, 
     let known = |r: &Stmt<'_>, at| (!r.is_null(at)).then(|| real(r, at));
     let mut found = db.rows(sql, &[Value::Text(model)], |r| known(r, 1).map(|input| (known(r, 0), input)))?;
     Ok(found.pop().flatten())
-}
-
-/// 从 `from_ms` 所在的那个小时到现在。O(这段时间的汇总行数)。没开时为空。
-pub fn since(db: &Db, plugins: &Plugins, from_ms: i64) -> Result<Option<Total>, DbError> {
-    if !on(db, plugins)? {
-        return Ok(None);
-    }
-    let sql = format!("SELECT total(cost_nano), total(n), total(missing) FROM {HOURS} WHERE hour >= ?1");
-    let all = db.rows(&sql, &[Value::Int(from_ms.div_euclid(HOUR_MS))], |r| total(r, 0))?;
-    Ok(all.first().copied())
 }
 
 /// 从第 `at` 列起：纳美元、次数、没算出来的次数。

@@ -1,6 +1,6 @@
 # elainahub
 
-本地 AI 网关，Windows x64，单个 exe。填入上游地址和密钥，客户端统一连到 `http://127.0.0.1:8417`，支持 OpenAI Chat、Responses、Anthropic Messages 和 Gemini。托盘图标点开是小面板，管理页在默认浏览器里打开。
+本地 AI 网关，Windows x64。填入上游地址和密钥，客户端统一连到 `http://127.0.0.1:8417`，支持 OpenAI Chat、Responses、Anthropic Messages 和 Gemini。托盘图标点开是小面板，管理页在默认浏览器里打开。
 
 - **多账号。** 一个渠道放多把密钥或多个官方登录，按优先级、权重和四种策略轮流用，坏了自动换。
 - **看不见的故障转移。** 收到第一段真正的内容之前，都能换下一家重来。

@@ -449,6 +449,13 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
         let content = app.pool.export(&ask.ids).map_err(Failure::bad)?;
         return Ok(Answer::Key(json!({ "content": content })));
     }
+    if let ("POST", ["panel"]) = (parts.method.as_str(), path) {
+        // 手机口令不能动电脑上的窗口。
+        let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
+        let act = app.panel.get().filter(|_| local).ok_or_else(|| Failure::missing("托盘面板"))?;
+        act(parse(&body)?).map_err(|e| Failure::internal(format!("托盘没有回应：{e}")))?;
+        return Ok(Answer::Json(json!({})));
+    }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
 }
 

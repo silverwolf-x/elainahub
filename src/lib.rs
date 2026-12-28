@@ -13,7 +13,6 @@ mod names;
 pub mod notice;
 pub mod oauth;
 mod outgoing;
-pub mod panel;
 pub mod parse;
 pub mod plugins;
 pub mod proxy;
@@ -35,12 +34,14 @@ pub mod upstream;
 mod webui;
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest;
@@ -69,6 +70,22 @@ pub fn now_ms() -> i64 {
         Err(e) => -(e.duration().as_millis() as i64),
     }
 }
+
+/// 给系统接口的字符串：UTF-16，以 0 结尾。
+pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// 托盘面板的按钮，请求正文就是它：`{"open": 请求编号或 null}` 或 `"quit"`。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelAction {
+    /// 打开管理页，可以直接到某个请求。
+    Open(Option<u64>),
+    Quit,
+}
+
+type PanelDo = Box<dyn Fn(PanelAction) -> std::io::Result<()> + Send + Sync>;
 
 /// 错误和它的每一层原因。hyper 只在最里层写明为什么连不上。
 pub(crate) fn chain(error: &dyn std::error::Error) -> String {
@@ -152,7 +169,9 @@ pub(crate) struct App {
     /// 预热过几轮。
     warmed: AtomicU64,
     pub(crate) admin_token: String,
-    /// 打开管理页用的一次性口令，和发出的时间。
+    /// 托盘面板的按钮交给谁做。没有托盘就空着。
+    panel: OnceLock<PanelDo>,
+    /// 打开管理页和托盘面板用的一次性口令，和发出的时间。
     tickets: Mutex<Vec<(String, Instant)>>,
     pub(crate) started: Instant,
     /// 实际监听的地址。端口被占时和配置里的不同。
@@ -494,6 +513,7 @@ impl Gateway {
             checks: Mutex::default(),
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
+            panel: OnceLock::new(),
             tickets: Mutex::default(),
             started: Instant::now(),
             addr,
@@ -516,23 +536,30 @@ impl Gateway {
         Ok(Gateway { runtime, app, stop, serving, _claim: claim })
     }
 
+    pub fn address(&self) -> String {
+        format!("http://127.0.0.1:{}", self.app.addr.port())
+    }
+
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/#t={}", self.app.addr.port(), self.app.admin_token)
+        format!("{}/#t={}", self.address(), self.app.admin_token)
+    }
+
+    /// 能换一次管理口令，很快作废。
+    pub fn ticket(&self) -> Result<String, String> {
+        let ticket = config::random_hex(16)?;
+        self.app.tickets().push((ticket.clone(), Instant::now()));
+        Ok(ticket)
     }
 
     /// 在浏览器里打开管理页的地址，口令用一次就作废。给了请求编号就直接打开那一条。
     pub fn open_url(&self, request: Option<u64>) -> Result<String, String> {
-        let ticket = config::random_hex(16)?;
-        self.app.tickets().push((ticket.clone(), Instant::now()));
         let page = request.map(|id| format!("/requests/{id}")).unwrap_or_default();
-        Ok(format!("http://127.0.0.1:{}/#o={ticket}{page}", self.app.addr.port()))
+        Ok(format!("{}/#o={}{page}", self.address(), self.ticket()?))
     }
 
-    /// 托盘面板的数据，有变化就推。接收端丢掉后不再取。
-    pub fn panel(&self) -> watch::Receiver<Option<Arc<panel::Panel>>> {
-        let (send, receive) = watch::channel(None);
-        self.runtime.spawn(panel::feed(self.app.clone(), send));
-        receive
+    /// 托盘面板里按了按钮时调用 `act`。它在工作线程上跑，不能等。只有第一次登记有效。
+    pub fn on_panel(&self, act: impl Fn(PanelAction) -> std::io::Result<()> + Send + Sync + 'static) {
+        self.app.panel.get_or_init(|| Box::new(act));
     }
 
     /// 插件要弹系统通知时调用 `show`，给标题和正文，密钥已遮住。它在写线程上跑，不能等。只有第一次登记有效。

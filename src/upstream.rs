@@ -250,16 +250,19 @@ fn loopback(uri: &Uri) -> Option<(String, u16)> {
 #[cfg(windows)]
 fn no_syn_retry(socket: &TcpSocket) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
-    use windows::Win32::Networking::WinSock::{SIO_TCP_INITIAL_RTO, SOCKET, TCP_INITIAL_RTO_PARAMETERS, WSAIoctl};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INITIAL_RTO, TCP_INITIAL_RTO_PARAMETERS, WSAIoctl};
 
     // Rtt 全 1 是沿用系统值，0xfe 是 TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS。
     let wanted = TCP_INITIAL_RTO_PARAMETERS { Rtt: u16::MAX, MaxSynRetransmissions: 0xfe };
-    let raw = SOCKET(socket.as_raw_socket() as usize);
-    let input = Some((&raw const wanted).cast());
+    let raw = socket.as_raw_socket() as usize;
+    let input = (&raw const wanted).cast();
     let size = size_of_val(&wanted) as u32;
     let mut returned = 0;
     // SAFETY: 套接字在调用期间有效；输入指向上面的结构体，长度一致；同步调用，没有输出缓冲区。
-    let done = unsafe { WSAIoctl(raw, SIO_TCP_INITIAL_RTO, input, size, None, 0, &mut returned, None, None) };
+    let done = unsafe {
+        WSAIoctl(raw, SIO_TCP_INITIAL_RTO, input, size, null_mut(), 0, &mut returned, null_mut(), None)
+    };
     if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 

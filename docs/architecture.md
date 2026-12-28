@@ -154,7 +154,7 @@ flowchart TB
 | 重试与冷却规则 | `crates/elaina-route` 的判定表 | 所有功能模块 |
 | 写库速度 | `crates/elaina-store` | 所有表的定义 |
 | 价格算法 | `features/ft-cost` | 用量数据 |
-| 界面 | `ui/`（已定，还没做：TSX 一份出网页和托盘面板） | 网关本身 |
+| 界面 | `ui/`（NSH TSX，一份源码出网页和托盘面板，面板是单独的进程） | 网关本身 |
 | 编译参数、内存分配器 | 根 `Cargo.toml`、`apps/elainahub/src/alloc.rs` | 全部模块 |
 
 ### 5.4 边界怎么保证
@@ -1457,7 +1457,7 @@ CREATE INDEX body_day ON body (day);
 - 请求页显示路由过程：试了谁、为什么失败、为什么换。旁边是往返头和检测结论。
 - 功能页就是模块清单，每个模块一行，有开关和来源链接。
 - 设置页管网络、访问密钥、数据和备份、外观、关于。
-- 已定，还没做：用 NSH TSX 写一份，网页打包成静态文件放在程序旁的 `ui/`，托盘面板打成单独的 `elainahub-tray.exe`。网页首次打开约 1.5～2 MB [估计]。见 [plans/93-one-ui.md](plans/93-one-ui.md)。原定的 Svelte 5、不超过 150 KB 作废。
+- 用 NSH TSX 写一份，网页打包成静态文件放在程序旁的 `ui/`，托盘面板打成单独的 `tray/elainahub-tray.exe`：点图标时启动，收起就退出，凭环境变量里的一次性口令登录。图标、菜单、通知由主程序管。网页首次打开约 1.5～2 MB [估计]。见 [plans/93-one-ui.md](plans/93-one-ui.md)。原定的 Svelte 5、不超过 150 KB 作废。
 
 ## 20. 安全
 
@@ -1542,5 +1542,5 @@ musl 自带的分配器在多核下慢，候选是 mimalloc。但一份第三方
 | 写入或还原客户端配置 | 只做网关 |
 | 指纹伪装、MITM、turn-state 注入、为躲风控换 IP | 条款和封号风险 |
 | 内置订阅账号池 | 条款禁止。需要时把外部账号程序当普通上游 |
-| 桌面程序 | 管理页用浏览器。已定，还没做：托盘面板是单独的小程序，见 [plans/93-one-ui.md](plans/93-one-ui.md) |
+| 桌面程序 | 管理页用浏览器。托盘面板是单独的小程序，见 [plans/93-one-ui.md](plans/93-one-ui.md) |
 | 默认遥测上报 | 不收集任何数据 |
