@@ -84,7 +84,7 @@ impl Plugin for Sample {
         Ok(())
     }
 
-    fn outbound(&self, view: &AttemptView<'_>, out: &Out) -> Result<(), String> {
+    fn outbound(&self, _: &AttemptView<'_>, out: &Out) -> Result<(), String> {
         let settings = self.settings.get();
         settings.trip("outbound");
         if !settings.tag.is_empty() {
