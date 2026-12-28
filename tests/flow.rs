@@ -30,7 +30,6 @@ data: {\"type\":\"message_start\",\"message\":{\"model\":\"wrong-model\",\"usage
 event: error\n\
 data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
 
-static T: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 const CANARY: &str = "canary-5f1e7c0a9b";
 const SECRET_NAMES: [&str; 30] = [
     "authorization",
@@ -224,7 +223,6 @@ fn start(dir: &Path) -> Gateway {
 
 #[test]
 fn failover_stream_usage_and_restart() {
-    std::sync::LazyLock::force(&T);
     let api = Api { rt: Runtime::new().expect("runtime"), client: http_client() };
     let seen = Arc::new(Mutex::new(Vec::new()));
     let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
@@ -233,7 +231,6 @@ fn failover_stream_usage_and_restart() {
     api.rt.spawn(upstream(seen.clone(), listener, gate.clone()));
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
-    eprintln!("T flow 1 {:?}", T.elapsed());
     let gateway = start(&dir);
     // 管理页按预设登录时发的就是这种请求，以前一律被配置层拒掉。建完就删，不影响下面的选路。
     // 接下连接就断开。连没人听的端口，Windows 要重试约两秒才报错。
@@ -241,7 +238,6 @@ fn failover_stream_usage_and_restart() {
     let preset_url = format!("http://{}/v1", dead.local_addr().expect("addr"));
     std::thread::spawn(move || dead.incoming().for_each(|one| drop(one.expect("accept"))));
     let preset = json!({"preset": "openai", "login": "api_key", "key": "sk-preset-test", "base_url": preset_url});
-    eprintln!("T flow begin {:?}", T.elapsed());
     let made = api.admin(&gateway, "POST", "/api/upstreams", preset);
     api.admin(&gateway, "DELETE", &format!("/api/upstreams/{}", made["id"]), json!(null));
     // 改渠道地址：旧地址上的手写接口跟着搬，别处的不动。漏搬的话请求和密钥会继续发给旧地址。
@@ -253,7 +249,6 @@ fn failover_stream_usage_and_restart() {
     let state = api.admin(&gateway, "GET", "/api/state", json!(null)).to_string();
     assert!(state.contains("http://127.0.0.1:10/a/v1") && state.contains("http://localhost:9/v1"), "{state}");
     assert!(!state.contains("http://127.0.0.1:9/a/v1"), "{state}");
-    eprintln!("T flow 2 {:?}", T.elapsed());
     api.admin(&gateway, "DELETE", &format!("/api/upstreams/{hand}"), json!(null));
     let first = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/bad/v1")));
     let second = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/good/v1")));
@@ -275,7 +270,6 @@ fn failover_stream_usage_and_restart() {
     headers.extend(SECRET_NAMES[1..].iter().map(|name| (*name, CANARY)));
     // 不认识的头现在存原值：普通值要查得到，夹着密钥的照样不能落盘。
     headers.extend([("x-note", "plain-note"), ("x-leak", CANARY)]);
-    eprintln!("T flow 3 {:?}", T.elapsed());
     let (status, received) = api.send("POST", &format!("{base}/v1/messages"), &headers, sent.clone());
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
@@ -317,15 +311,11 @@ fn failover_stream_usage_and_restart() {
     }
     assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good"));
     check(items);
-    eprintln!("T flow 4 {:?}", T.elapsed());
     gateway.shutdown();
 
-    eprintln!("T flow 5 {:?}", T.elapsed());
     let gateway = start(&dir);
     check(api.records(&gateway));
-    eprintln!("T flow 6 {:?}", T.elapsed());
     gateway.shutdown();
-    eprintln!("T flow 7 {:?}", T.elapsed());
     let gateway = start(&dir);
     let slow = api.admin(&gateway, "POST", "/api/upstreams", slow_channel(&mock));
     let secret = format!("/upstream/{}/account/{}/secret", slow["id"], slow["accounts"]["added"][0]);
@@ -350,13 +340,11 @@ fn failover_stream_usage_and_restart() {
     api.admin(&gateway, "POST", "/api/upstreams", moved_channel(&mock));
     let messages = format!("{}/v1/messages", gateway.url().split_once("/#t=").expect("url").0);
     let headers = [("authorization", bearer.as_str())];
-    eprintln!("T flow 8 {:?}", T.elapsed());
     let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
     assert_eq!(status, 502);
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
     // 网关自己发的也花钱，漏记了看不出来。
     let ask = json!({"channel_id": second["id"], "model": "my-alias"});
-    eprintln!("T flow 9 {:?}", T.elapsed());
     let tried = api.admin(&gateway, "POST", "/api/try", ask);
     assert_eq!(tried["usage"]["output"], 7, "{tried}");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -365,7 +353,6 @@ fn failover_stream_usage_and_restart() {
         assert!(Instant::now() < deadline, "没有入账：{tried}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    eprintln!("T flow 10 {:?}", T.elapsed());
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");

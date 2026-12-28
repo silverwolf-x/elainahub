@@ -24,7 +24,7 @@ fn build_dll() -> PathBuf {
     let status = Command::new(env!("CARGO"))
         // 依赖的特性和测试构建配齐，编好的依赖直接用，不再另编一套。
         .args(["rustc", "-p", "sample", "--features", "dll,elaina-plugin/clock,serde_json/raw_value"])
-        .args(["--crate-type", "cdylib", "--verbose"])
+        .args(["--crate-type", "cdylib"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
         .expect("cargo");
