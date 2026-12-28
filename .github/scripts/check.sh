@@ -1,4 +1,4 @@
-# 检查、测试和发布构建，由 ci.yml 调用。先 check.sh restore，再 check.sh job_名字，main 上最后 check.sh save。
+# 编译和打包，由 ci.yml 调用。先 check.sh restore，再 check.sh job_名字，main 上最后 check.sh save。
 # target/ 连同增量数据跨运行复用。cargo 按修改时间判断要不要重编，而检出的文件时间都是现在，
 # 所以存缓存时记下每个文件的 git 哈希，恢复后把没变的文件和目录改回很早的时间。
 set -euo pipefail
@@ -18,7 +18,7 @@ inputs() {
   cat Cargo.lock
   git ls-tree -r HEAD | grep -E $'\t(.*Cargo\\.toml|\\.cargo/.*)$'
   env | grep -E '^(CARGO_(BUILD|INCREMENTAL|PROFILE|TARGET)|RUSTFLAGS)' | LC_ALL=C sort
-  grep -E '^[^#]*(cargo |CARGO_[A-Z]|run_tests |targets=|link-arg)' .github/scripts/check.sh
+  grep -E '^[^#]*(cargo |CARGO_[A-Z]|link-arg)' .github/scripts/check.sh
 }
 
 # 工具链在 C 盘，第一次读要十几秒，比编译还慢。所以单独存一份缓存，恢复到 D 盘。
@@ -87,6 +87,18 @@ restore() {
   rm -rf "$CARGO_HOME/registry/src"
 }
 
+# 缓存只留 PR 编译用得到的：发布版、插件 DLL 和以前 clippy 的产物都删掉。
+drop_unused() {
+  if [[ -d target/x86_64-pc-windows-msvc || -d target/dll || -d target/ltocache ]]; then
+    rm -rf target/x86_64-pc-windows-msvc target/dll target/ltocache target/size.txt
+  fi
+  # clippy 只留下 .rmeta，旁边没有同名的 .rlib。
+  find target/debug/deps -name 'lib*.rmeta' -printf '%f\n' | sed 's/\.rmeta$//' | LC_ALL=C sort > target/rmeta.txt
+  find target/debug/deps -name 'lib*.rlib' -printf '%f\n' | sed 's/\.rlib$//' | LC_ALL=C sort > target/rlib.txt
+  LC_ALL=C comm -23 target/rmeta.txt target/rlib.txt | sed 's|.*|target/debug/deps/&.rmeta|' | xargs -r -d '\n' rm -f
+  rm target/rmeta.txt target/rlib.txt
+}
+
 # 全部依赖的清单和目标。
 packages() {
   cargo metadata --format-version 1 --all-features --filter-platform x86_64-pc-windows-msvc "$@"
@@ -118,6 +130,7 @@ trim_sources() {
 }
 
 save() {
+  drop_unused
   git ls-tree -rt HEAD > "$seen"
   inputs > target/inputs.txt
   cp Cargo.lock target/Cargo.lock
@@ -133,82 +146,41 @@ save() {
   if [[ ! -f target/size.txt ]]; then du -sm target | cut -f1 > target/size.txt; fi
 }
 
-# 编译一次，每个测试各占一个进程，全部同时跑：有的会改环境变量，有的会把自己再启动一遍然后强杀。
-# 参数给 cargo。跑过的名字留在 ran 里。工作目录和 cargo test 一样，是各自的包目录。
-ran=()
-run_tests() {
-  local out list tests manifest exe name i failed=0
-  local -a pids=()
-  mkdir -p target/tmp
-  out=$(mktemp -d)
-  cargo test "$@" --no-run --message-format=json-render-diagnostics > "$out/build.json" || return 1
-  # 反斜杠在这里一次换完。每个程序单独调 cygpath 要多花两秒。
-  list=$(jq -r 'select(.profile.test and .executable) | [.manifest_path, .executable] | map(gsub("\\\\"; "/")) | join("|")' "$out/build.json" | tr -d '\r')
-  [[ -n $list ]] || { echo "::error::没有编出测试程序"; return 1; }
-  while IFS='|' read -r manifest exe; do
-    tests=$("$exe" --list | tr -d '\r' | sed -n 's/: test$//p' | grep .) || { echo "::error::${exe##*/} 没有列出测试"; return 1; }
-    while read -r name; do
-      (cd "${manifest%/*}" && exec "$exe" --exact "$name") > "$out/${#ran[@]}" 2>&1 &
-      pids+=($!) ran+=("$name")
-    done <<< "$tests"
-  done <<< "$list"
-  for i in "${!pids[@]}"; do
-    if wait "${pids[i]}" && grep '^test result: ok. 1 passed' "$out/$i" > "$out/passed"; then
-      echo "通过 ${ran[i]}，$(sed 's/.*finished in //' "$out/passed")"
-    else
-      failed=1; echo "::error::测试失败：${ran[i]}"; cat "$out/$i"
-    fi
-  done
-  echo "跑了 ${#ran[@]} 个测试"
-  return $failed
-}
-
-# 源码里全部测试的函数名。
-tests_in_source() {
-  git ls-files '*.rs' | xargs -d '\n' awk '
-    FNR == 1 { found = 0 }
-    /^[ \t]*#\[(tokio::)?test[](]/ { found = 1 }
-    found && match($0, /fn [A-Za-z0-9_]+/) { print substr($0, RSTART + 3, RLENGTH - 3); found = 0 }' | LC_ALL=C sort
-}
-
 # tests/ 里的测试并在库的测试程序里（见 src/lib.rs 末尾），本仓库的代码只编一遍，只链接一个程序。
-test_targets=(--workspace --tests --features sample)
-
-job_lint() {
-  # 本机没有工具链的人可以用 git apply 套用这个补丁修格式。
-  local failed=0
-  cargo fmt --all
-  git diff --exit-code --output=fmt.patch || { failed=1; echo "::error::格式不对，补丁在 fmt.patch"; }
-  # 这些目标在清单里写了 test = false，里面的单元测试不会跑，也不会报错。
+# 线上只编译。编好的东西放进 dist/build，由 .github/scripts/test-local.mjs 在本机下载来测。
+job_build() {
+  local root
+  # 这些目标在清单里写了 test = false，里面的单元测试不会编，也不会报错。
   if git grep -nE '#\[(cfg\(test|(tokio::)?test)' -- 'plugins/*/src/*' 'sdk/src/*' src/main.rs; then
-    failed=1
     echo "::error::上面的单元测试不会跑。先删掉它的 Cargo.toml 里的 test = false，再删掉这条检查里的路径"
+    return 1
   fi
-  cargo clippy --workspace --all-targets --features sample -- -D warnings || failed=1
-  # 一个插件都不带。库里的单元测试上面查过了，不再编一遍。
-  cargo clippy --no-default-features --lib --bins -- -D warnings || failed=1
-  return $failed
-}
-
-build_test() {
-  cargo test "${test_targets[@]}" --no-run
-  # tests/plugin.rs 要用这个 DLL。参数和它里面的一样，它再编时什么都不用做。
+  mkdir -p dist/build
+  cargo test --workspace --tests --features sample --no-run --message-format=json-render-diagnostics > dist/build.json
+  # tests/plugin.rs 要用这个 DLL。
   cargo rustc -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
+  cargo build --bin elainahub
+  root=$(cygpath -m "$PWD")
+  # 每个测试程序和它的包目录（测试时的工作目录）。
+  jq -s --arg root "$root" '[.[] | select(.profile.test and .executable)
+    | {file: (.executable | gsub("\\\\"; "/") | split("/") | last),
+       dir: (.manifest_path | gsub("\\\\"; "/") | sub("/Cargo\\.toml$"; "") | ltrimstr($root) | ltrimstr("/"))}]' \
+    dist/build.json > dist/build/tests.json
+  jq -e 'length > 0' dist/build/tests.json > /dev/null || { echo "::error::没有编出测试程序"; return 1; }
+  jq -r 'select(.profile.test and .executable) | .executable | gsub("\\\\"; "/")' dist/build.json | tr -d '\r' |
+    xargs -d '\n' cp -t dist/build
+  cp target/debug/sample.dll target/debug/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/build/
+  touch dist/build/portable.txt
 }
 
-job_test() {
-  local differ
-  run_tests "${test_targets[@]}" || return 1
-  differ=$(LC_ALL=C comm -3 <(tests_in_source) <(printf '%s\n' "${ran[@]##*::}" | LC_ALL=C sort))
-  if [[ -n $differ ]]; then echo "::error::源码里的测试和跑过的对不上：" $differ; return 1; fi
-}
-
-# 主程序只有这一种编法：测的和发布的是同一份。
+# 发布用的主程序只有这一种编法。
 # 跨 crate 的优化由 rust-lld 在链接时做，结果按模块存在 target/ltocache，没变的模块不重做。
 # 依赖各编成一个单元。本仓库的 crate 分成 256 个，开增量，改一处只重编那几个。
 # ltocache 超过 300 MB 就删最久没用的。
 # import-instr-limit 是跨模块内联的上限。默认 100，改一个常用的小函数要重做几百个模块。
 job_exe() {
+  # 缓存里依赖的源码只剩入口文件，发布版要从头编它们，先删掉，让 cargo 从 registry/cache 重新解开。
+  rm -rf "$CARGO_HOME/registry/src"
   export CARGO_INCREMENTAL=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Ctarget-feature=+crt-static -Clinker-plugin-lto"
@@ -221,17 +193,18 @@ job_exe() {
 # 单独一个目录：和主程序的编译参数不同，放在一起会互相顶掉。
 # 清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。
 job_dll() {
-  local dir id
+  local id
+  local -a ids=() pick=()
   export CARGO_INCREMENTAL=0
   unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
+  # 只编随安装包和便携版发的外部插件：有特性、又没写进 default 的。dist/external.txt 里是名单。
+  mapfile -t ids < dist/external.txt
+  for id in "${ids[@]}"; do pick+=(-p "$id"); done
   sed -i '/^\[lib\]$/a crate-type = ["cdylib"]' plugins/*/Cargo.toml
-  cargo build --release --target-dir target/dll --workspace --exclude elainahub --exclude elaina-plugin --features dll
+  cargo build --release --target-dir target/dll "${pick[@]}" --features dll
   git checkout -q plugins
-  mkdir -p dist/plugins
-  for dir in plugins/*/; do
-    id=${dir#plugins/} id=${id%/}
-    cp "target/dll/release/${id//-/_}.dll" "dist/plugins/$id.dll"
-  done
+  mkdir -p dist/app/data/plugins
+  for id in "${ids[@]}"; do cp "target/dll/release/${id//-/_}.dll" "dist/app/data/plugins/$id.dll"; done
 }
 
 "$@"

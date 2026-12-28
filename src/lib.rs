@@ -557,14 +557,18 @@ impl Gateway {
 }
 
 // tests/ 并进库的测试程序：本仓库的代码只编一遍，只链接一个程序。
-// CI 让每个测试各占一个进程，accounts 会改环境变量。
+// 运行时让每个测试各占一个进程，accounts 会改环境变量。
 #[cfg(test)]
 extern crate self as elainahub;
 #[cfg(test)]
 #[path = "../tests"]
 mod it {
-    /// 测试把数据写在这里。库的测试程序拿不到 CARGO_TARGET_TMPDIR。
-    const TMP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp");
+    /// 测试把数据写在这里：测试程序旁边的 tmp 目录。程序是在别的机器上编的，不能用编译时的路径。
+    fn tmp() -> std::path::PathBuf {
+        let dir = std::env::current_exe().expect("exe").with_file_name("tmp");
+        std::fs::create_dir_all(&dir).expect("tmp");
+        dir
+    }
 
     mod accounts;
     mod config;

@@ -368,7 +368,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let prices = json!({"by-hand": "3/15/0.3/3.75/6", "tiny": "0.0015/0.0025/0.0005"});
     let settings = json!({"prices": prices}).as_object().expect("object").clone();
     let feature = FeatureConfig { enabled: Some(true), settings, ..FeatureConfig::default() };
-    let dir = Path::new(super::TMP).join(format!("cost-{}", std::process::id()));
+    let dir = super::tmp().join(format!("cost-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let load = |feature: &FeatureConfig| {
         let budget = FeatureConfig { enabled: Some(true), ..FeatureConfig::default() };
