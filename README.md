@@ -43,7 +43,7 @@
 
 ## 构建
 
-由 GitHub Actions 构建（`.github/workflows/build.yml`）。在 Actions 页面下载产物，推送 `v*` 标签会发布到 Releases。依赖和工具链总是取最新版本，不提交 `Cargo.lock`。
+由 GitHub Actions 构建（`.github/workflows/ci.yml`）。每次合并进 main 都会出安装包，在 Actions 页面下载。推送 `v*` 标签会发布到 Releases。不提交 `Cargo.lock`，依赖和工具链在发新版之前换成最新的。
 
 ## 许可
 

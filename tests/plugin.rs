@@ -22,12 +22,14 @@ const SECRET: &str = "sk-plugin-must-not-see";
 
 fn build_dll() -> PathBuf {
     let status = Command::new(env!("CARGO"))
-        .args(["rustc", "-p", "sample", "--features", "dll", "--crate-type", "cdylib"])
+        // 依赖的特性和测试构建配齐，编好的依赖直接用，不再另编一套。
+        .args(["rustc", "-p", "sample", "--features", "dll,elaina-plugin/clock,serde_json/raw_value"])
+        .args(["--crate-type", "cdylib"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
         .expect("cargo");
     assert!(status.success());
-    Path::new(env!("CARGO_TARGET_TMPDIR")).parent().expect("target").join("debug/sample.dll")
+    Path::new(super::TMP).parent().expect("target").join("debug/sample.dll")
 }
 
 fn headers(all: &[(&'static str, &str)]) -> HeaderMap {
@@ -72,7 +74,7 @@ fn page(plugins: &Plugins) -> PluginView {
 }
 
 fn run(form: &str, dll: &Path, secrets: &Arc<Secrets>) -> String {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("plugin-{form}-{}", std::process::id()));
+    let dir = Path::new(super::TMP).join(format!("plugin-{form}-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("plugins")).expect("dir");
     if form == "dll" {
         std::fs::copy(dll, dir.join("plugins/sample.dll")).expect("copy");

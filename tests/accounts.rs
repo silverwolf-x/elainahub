@@ -42,12 +42,12 @@ fn many_requests_refresh_once_and_save_first() {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let address = listener.local_addr().expect("address");
-    // SAFETY: 这个文件只有一个测试，运行时的线程都还没有读过环境变量。
+    // SAFETY: CI 让每个测试各占一个进程，运行时的线程都还没有读过环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", format!("http://{address}")) };
     let hits = Arc::new(AtomicUsize::new(0));
     runtime.spawn(token_server(listener, hits.clone()));
 
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("accounts-{}", std::process::id()));
+    let dir = Path::new(super::TMP).join(format!("accounts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let secrets = Arc::new(Secrets::open(&dir, Arc::default()).expect("secrets"));
     let expired = OAuthTokens {

@@ -1,6 +1,7 @@
 //! 四种协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
 #![cfg(all(feature = "ft-cost", feature = "ft-key-budget"))]
 use std::collections::BTreeMap;
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -90,6 +91,14 @@ fn ask(rt: &Runtime, gateway: &Gateway, method: &str, path: &str, body: String) 
     })
 }
 
+/// 让价表下载马上失败的代理：接下连接就断开。连没人听的端口，Windows 要重试约两秒才报错。
+fn dead_proxy() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("proxy");
+    let config = format!("[server]\nproxy = \"http://{}\"\n", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || listener.incoming().for_each(|one| drop(one.expect("accept"))));
+    config
+}
+
 /// 收下一份错的价表，之后每个请求都会算错钱。放一份“上次下载的”，重启网关，看用的是哪个价。
 fn only_believable_prices_are_used(dir: &Path) {
     const URL: &str = "https://raw.githubusercontent.com/silverwolf-x/elainahub/prices/assets/prices.json";
@@ -101,7 +110,7 @@ fn only_believable_prices_are_used(dir: &Path) {
     let surcharge = format!("/models/{long}/more/0/in");
     std::fs::create_dir_all(dir.join("feeds")).expect("dir");
     // 代理连不上，不会真的去下载。
-    std::fs::write(dir.join("config.toml"), "[server]\nproxy = \"http://127.0.0.1:9\"\n").expect("config");
+    std::fs::write(dir.join("config.toml"), dead_proxy()).expect("config");
     let rt = Runtime::new().expect("runtime");
     let start = || Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start");
     let price = |all: &Value, at: &str| all.pointer(at).and_then(Value::as_f64);
@@ -169,7 +178,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
     ];
     std::fs::create_dir_all(dir).expect("dir");
     // 代理连不上，下载不到新价表，只用内嵌的那份。
-    std::fs::write(dir.join("config.toml"), "[server]\nproxy = \"http://127.0.0.1:9\"\n").expect("config");
+    std::fs::write(dir.join("config.toml"), dead_proxy()).expect("config");
     let gateway = Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start");
     let rt = Runtime::new().expect("runtime");
     let ask = |method: &str, path: &str, body: String| ask(&rt, &gateway, method, path, body);
@@ -203,7 +212,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let prices = json!({"by-hand": "3/15/0.3/3.75/6", "tiny": "0.0015/0.0025/0.0005"});
     let settings = json!({"prices": prices}).as_object().expect("object").clone();
     let feature = FeatureConfig { enabled: Some(true), settings, ..FeatureConfig::default() };
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cost-{}", std::process::id()));
+    let dir = Path::new(super::TMP).join(format!("cost-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let load = |feature: &FeatureConfig| {
         let budget = FeatureConfig { enabled: Some(true), ..FeatureConfig::default() };
