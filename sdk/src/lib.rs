@@ -38,7 +38,6 @@
 //! needs = ["body"]            # body：要请求正文。其余是别的插件的 id，没开时界面提示
 //! tick = true                 # 启用后马上调用一次 task(TICK)，之后每分钟一次
 //! plugin_requests = true      # record 也看插件代发的和网关自己发的（探测、检测、测试）推理请求，它们的 client 是空的。省略就只看客户端发来的
-//! late_costs = true           # 花费补算成功后再叫一次 record，`RecordView::late` 为真。省略就不叫
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
 //! [[setting]]
@@ -446,7 +445,7 @@ impl<'a> RecordView<'a> {
         told.then(|| self.try_officials.items().get(at)?.text())?
     }
 
-    /// 不是新请求，是以前没算成的花费在补算，`tries` 里只有要补的那一次。只叫花费插件和清单写了 `late_costs` 的。
+    /// 不是新请求，是以前没算成的花费在补算，`tries` 里只有要补的那一次。只叫花费插件。
     pub fn late(&self) -> bool {
         self.size as usize > offset_of!(RecordView<'_>, late) && self.late != 0
     }

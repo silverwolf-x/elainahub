@@ -87,16 +87,11 @@ restore() {
   rm -rf "$CARGO_HOME/registry/src"
 }
 
-# 缓存只留 PR 编译用得到的：发布版、插件 DLL 和以前 clippy 的产物都删掉。
+# 缓存只留 PR 编译用得到的：发布版和插件 DLL 的产物都删掉。
 drop_unused() {
   if [[ -d target/x86_64-pc-windows-msvc || -d target/dll || -d target/ltocache ]]; then
     rm -rf target/x86_64-pc-windows-msvc target/dll target/ltocache target/size.txt
   fi
-  # clippy 只留下 .rmeta，旁边没有同名的 .rlib。
-  find target/debug/deps -name 'lib*.rmeta' -printf '%f\n' | sed 's/\.rmeta$//' | LC_ALL=C sort > target/rmeta.txt
-  find target/debug/deps -name 'lib*.rlib' -printf '%f\n' | sed 's/\.rlib$//' | LC_ALL=C sort > target/rlib.txt
-  LC_ALL=C comm -23 target/rmeta.txt target/rlib.txt | sed 's|.*|target/debug/deps/&.rmeta|' | xargs -r -d '\n' rm -f
-  rm target/rmeta.txt target/rlib.txt
 }
 
 # 全部依赖的清单和目标。

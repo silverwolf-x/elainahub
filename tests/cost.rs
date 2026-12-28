@@ -1,11 +1,11 @@
 //! 四种协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
-#![cfg(all(feature = "ft-cost", feature = "ft-key-budget"))]
+#![cfg(feature = "ft-cost")]
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use elaina_plugin::outcome;
@@ -371,8 +371,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let dir = super::tmp().join(format!("cost-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let load = |feature: &FeatureConfig| {
-        let budget = FeatureConfig { enabled: Some(true), ..FeatureConfig::default() };
-        let all = BTreeMap::from([("ft-cost".to_owned(), feature.clone()), ("ft-key-budget".to_owned(), budget)]);
+        let all = BTreeMap::from([("ft-cost".to_owned(), feature.clone())]);
         let plugins = Plugins::load(&dir, &all);
         plugins.attach(secrets.clone());
         plugins
@@ -525,29 +524,6 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     }
     assert_eq!(page(&store), 1);
     store.close();
-
-    // 补算出来的钱也要加到密钥的累计里，不然能超过上限。预算按现在的日期记，所以这个请求是现在的。
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_millis() as i64;
-    let late = dir.join("budget");
-    std::fs::create_dir_all(&late).expect("dir");
-    let store2 = Store::open(&late, secrets.clone()).expect("store");
-    store2.configure(StorageConfig::default(), HeaderRules::from_feature(None).expect("rules"), plugins.clone());
-    let run = |sql: &'static str| store2.write(move |tx| tx.exec(sql)).expect("sql");
-    let used = || {
-        let sql = "SELECT n, cost_nano, unpriced FROM ft_key_budget";
-        store2.read(|db| db.rows(sql, &[], |r| (r.int(0), r.int(1), r.int(2)))).expect("budget")
-    };
-    run("CREATE TRIGGER broken BEFORE INSERT ON ft_cost BEGIN SELECT RAISE(ABORT, 'broken'); END");
-    store2.submit(record((now - 1_800_000_000_000) as u64, "by-hand", samples[0].0, &plugins));
-    run("DROP TRIGGER broken");
-    assert_eq!(used(), [(1, 0, 1)]);
-    store2.clean();
-    let started = Instant::now();
-    while used() != [(1, samples[0].1, 0)] {
-        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", used());
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    store2.close();
 
     let nano = |usd: f64| (usd * 1e9).round() as i64;
     let page = RequestFilter { limit: 100, ..RequestFilter::default() };
