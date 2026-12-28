@@ -324,7 +324,6 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         endpoints: Vec::new(),
         models: Vec::new(),
         quota: Vec::new(),
-        hidden_tokens: None,
         latency_ms: None,
         checked_at_ms: 0,
     });

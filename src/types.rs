@@ -55,8 +55,6 @@ pub struct Discovery {
     pub models: Vec<String>,
     /// 检测时查到的余额，或没查到的原因。
     pub quota: Vec<Said>,
-    /// 上游注入的隐藏提示词的估计 token 数。None 表示没有发现或没有测。
-    pub hidden_tokens: Option<u32>,
     pub latency_ms: Option<u32>,
     pub checked_at_ms: i64,
 }

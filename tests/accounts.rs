@@ -86,7 +86,6 @@ fn many_requests_refresh_once_and_save_first() {
         endpoints: Vec::new(),
         models: Vec::new(),
         quota: Vec::new(),
-        hidden_tokens: None,
         latency_ms: None,
         checked_at_ms: 0,
     };

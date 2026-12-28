@@ -80,7 +80,6 @@ impl Table {
 enum Slot {
     Request,
     Account,
-    Channel,
     Compare,
     Overview,
     Page,

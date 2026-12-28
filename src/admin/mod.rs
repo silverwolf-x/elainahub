@@ -285,11 +285,9 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
         ("POST", ["sites", n, "sync"]) => sites::sync(app, id(n)?).await,
         ("POST", ["try"]) => trial::run(app, parse(body)?).await,
-        ("POST", ["try", "fingerprint"]) => trial::fingerprint(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
         ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
-        ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
-        ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?, parse(body)?).await,
+        ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?).await,
         ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),
         ("POST", ["upstreams", n, "accounts"]) => accounts::add(app, id(n)?, parse(body)?),
         ("POST", ["upstreams", n, "import"]) => accounts::import(app, id(n)?, parse(body)?).await,
@@ -307,7 +305,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
 
         ("DELETE", ["accounts", n]) => accounts::delete(app, id(n)?),
-        ("POST", ["accounts", n, action @ ("reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit")]) => {
+        ("POST", ["accounts", n, action @ ("reset" | "refresh" | "usage" | "balance" | "reset-credit")]) => {
             accounts::act(app, id(n)?, action).await
         }
 

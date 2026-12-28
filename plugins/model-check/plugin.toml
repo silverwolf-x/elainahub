@@ -88,24 +88,6 @@ columns = [
 ]
 
 [[view]]
-slot = "channel"
-label = { zh = "上游报告的模型", en = "Models reported" }
-sql = """
-SELECT model, count(*) AS n, sum(seen) AS seen, avg(seen) AS coverage, sum(flags & 1) AS mismatch,
-  sum((flags >> 1) & 1) AS fallback, sum((flags & 12) <> 0) AS lower
-FROM ft_model_check
-WHERE channel_id = ?1 AND time_ms >= ?2 GROUP BY model ORDER BY n DESC, model"""
-columns = [
-    { key = "model", kind = "text", label = { zh = "发送模型", en = "Model sent" } },
-    { key = "n", kind = "number", label = { zh = "成功次数", en = "Successful attempts" } },
-    { key = "seen", kind = "number", label = { zh = "含模型信息", en = "With a model report" } },
-    { key = "coverage", kind = "percent", label = { zh = "覆盖率", en = "Coverage" } },
-    { key = "mismatch", kind = "number", rely = "coverage", label = { zh = "模型不一致", en = "Model mismatches" } },
-    { key = "fallback", kind = "number", label = { zh = "声明回退", en = "Declared fallbacks" } },
-    { key = "lower", kind = "number", label = { zh = "推理强度或层级降低", en = "Lower effort or tier" } },
-]
-
-[[view]]
 slot = "account"
 label = { zh = "上游报告的模型", en = "Models reported" }
 sql = """
