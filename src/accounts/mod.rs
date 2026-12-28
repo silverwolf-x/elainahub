@@ -1075,47 +1075,15 @@ impl Pool {
         serde_json::to_string_pretty(&files).map_err(crate::secrets::raw)
     }
 
-    /// 测试账号，返回给人看的结果。登录账号查用量接口，不耗额度；API 密钥判断不了时才发一个最小请求。
-    pub(crate) async fn test(&self, app: &Arc<App>, id: u32) -> Result<Said, Said> {
-        let a = self.find(id)?;
-        match a.kind {
-            AccountKind::ClientLogin => Err(Said::new("login.client_untestable")),
-            AccountKind::Codex | AccountKind::Claude => {
-                self.limits(app, id).await?;
-                let windows = a.state().windows.clone();
-                let used = windows.iter().map(|w| {
-                    Said::new("login.window_used").with("window", w.label.as_str()).with("n", w.used_permille / 10)
-                });
-                Ok(Said::new("login.fine").with("windows", used.collect::<Vec<_>>()))
-            }
-            AccountKind::ApiKey => {
-                let auth = self.auth(&a).await?;
-                let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
-                let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
-                let payer = Payer::of(app, Origin::Test, &channel, id);
-                let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
-                let (result, answered) = discover::check_key(&client, &channel, &payer, &apply).await;
-                if let Some((prefix, model, reply)) = answered {
-                    self.tested(&a, &prefix, &model, &reply);
-                }
-                if let Err(why) = &result {
-                    a.state().last_error = Some(self.0.secrets.mask_said(why.clone(), &[]));
-                }
-                result
-            }
-        }
-    }
-
     /// 手动测试的回答和真实请求记同一份账号状态。只记成功和账号本身的错（401、402、403、429）：
-    /// 别的错可能只是测试请求的写法上游不收，不能因此冷却好账号。
-    pub(crate) fn tested(&self, a: &Account, prefix: &str, model: &str, reply: &discover::Reply) {
+    /// 别的错可能只是测试请求的写法上游不收，不能因此冷却好账号。`started_ms` 见 [`Self::punish`]。
+    pub(crate) fn tested(&self, a: &Account, prefix: &str, model: &str, reply: &discover::Reply, started_ms: i64) {
         let gate = self.gate(a.channel, &prefix.into());
         let job = Job { model, op: elaina_plugin::operation::GENERATE, login: 0 };
         if reply.ok() {
             self.0.revive(a);
             self.succeed(a, &gate, &job, &reply.headers);
         } else if matches!(reply.status, 401 | 402 | 403 | 429) {
-            let now_ms = now_ms();
             let decision = rules::classify(&rules::Seen {
                 status: reply.status,
                 headers: &reply.headers,
@@ -1123,13 +1091,13 @@ impl Pool {
                 lost: None,
                 op: job.op,
                 kind: a.kind,
-                now_ms,
+                now_ms: now_ms(),
                 renewed: false,
                 stripped: false,
                 remote: false,
                 sealed: false,
             });
-            self.punish(a, &gate, &job, &decision, now_ms);
+            self.punish(a, &gate, &job, &decision, started_ms);
         }
     }
 

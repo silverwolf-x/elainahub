@@ -74,7 +74,7 @@
 - 只有一个来源，不再和 models.dev 核对。单次变化一半以上、缓存读价高于输入价也不再单独扣下，只看上面那几条。
 - 来源的价不对时，用户在插件设置里手写价格，它优先于价表。`prices.json` 只在断网时垫底，在里面改价不会盖过下载的。
 - 内嵌的比网上新（刚升级程序）不算出错。
-- 测试开关 `ELAINAHUB_TEST_ENDPOINT` 也管清单里的下载地址：换成 `http://127.0.0.1:端口` 上的同一个路径。换了地址，上次下载的就作废。
+- 测试开关 `ELAINAHUB_TEST_ENDPOINT` 也管清单里的下载地址：换成 `http://127.0.0.1:端口` 上的同一个路径。换了地址，上次下载的就作废。换了程序或插件的版本，不带 ETag 重新取一次，免得收价规则变了还用旧的换算结果。
 - 长上下文加价、低谷价、已公布的调价都由价表表达（`over`、`week`、`from`），逐项和官网核对。
 - `GET /api/prices` 返回 `{updated, fetched_ms, error, models, held}`，`POST /api/prices/refresh` 立即取。`held` 是 `[{name, known, changes: [{tier, over, week, field, old, new}]}]`。`POST /api/prices/accept`，正文 `{models: [名字]}`，用上这几个的新价，返回同上。
 

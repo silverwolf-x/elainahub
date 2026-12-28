@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
 import { openUrl, signal, View } from "nsh";
-import { cancelLogin, deleteChannel, deviceLogin, Failure, finishLogin, loginStatus, type LoginStatus, type Said, say, startLogin, why } from "../../api";
+import { cancelLogin, deviceLogin, Failure, finishLogin, loginStatus, type LoginStatus, type Said, say, startLogin, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, copyText, Dialog, Field, Label, StateMark, TextField, toast, complain } from "../../ui";
-import { busy, load, run } from "./state";
+import { busy, discard, load, run } from "./state";
 
 /** 正在进行的登录。fresh 是为它新建的渠道，没登成就一起收走。 */
 const now = signal<{ channel: number; kind: "codex" | "claude"; fresh: boolean; status: LoginStatus } | null>(null);
@@ -49,7 +49,7 @@ async function stop() {
   if (!mine) return;
   try {
     if (mine.status.state === "waiting") await cancelLogin(mine.status.ticket);
-    if (mine.fresh) await deleteChannel(mine.channel);
+    if (mine.fresh) await discard(mine.channel);
   } catch (error) {
     complain(error);
   }

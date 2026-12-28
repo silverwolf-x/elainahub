@@ -13,7 +13,7 @@ export function Pill(props: PillSpec) {
   const look = () => PILL[props.tone ?? "default"];
   return (
     <View testID="pill" tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center self-start ${SIZE.pill} ${look().box}`}>
-      <Text class={`truncate text-xs font-medium ${look().text}`}>{props.text}</Text>
+      <Text class={`truncate text-xs ${look().text}`}>{props.text}</Text>
     </View>
   );
 }
@@ -56,15 +56,21 @@ export function ProtocolPill(props: { protocol: Protocol; brief?: boolean }) {
   return <Pill text={brief() ?? spec().text} tip={brief() && spec().text} tone={spec().tone} />;
 }
 
-/** 四种接口各占一个固定位置，没有的空着，上下行才对得齐。 */
-export function Protocols(props: { list: Protocol[]; compact?: boolean }) {
-  const width = (id: Protocol) => (props.compact ? "w-11" : { chat: "w-11", responses: "w-20.5", messages: "w-19.5", gemini: "w-15" }[id]);
+const SLOT = { chat: 40, responses: 90, messages: 70, gemini: 54 };
+const SHORT = { chat: 40, responses: 56, messages: 38, gemini: 40 };
+/** 四种接口各占一个固定位置，没有的画一个淡点，上下行才对得齐。only 是只画有的，用在单独一行里。ws 是 Responses 走 WebSocket。 */
+export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean; only?: boolean }) {
   return (
     <View accessibilityLabel={t("ui.protocols")} class="flex-row items-center gap-1">
-      <Each of={FACES} key={(one) => one.id}>
+      <Each of={props.only ? FACES.filter((one) => props.list.includes(one.id)) : FACES} key={(one) => one.id}>
         {(one) => (
-          <View class={width(one().id)}>
-            <If when={props.list.includes(one().id)}><Pill text={props.compact ? one().short : one().text} tone={one().id} tip={one().full} /></If>
+          <View style={{ width: props.only ? undefined : (props.compact ? SHORT : SLOT)[one().id] }}>
+            <If when={props.list.includes(one().id)} else={<View class="ml-2 size-0.75 rounded-full bg-track" />}>
+              <View tooltip={tip(props.ws && one().id === "responses" ? t("ui.over_ws") : one().full)} class={`shrink-0 flex-row items-center gap-1 self-start ${SIZE.pill} ${PILL[one().id].box}`}>
+                <Text class={`text-xs ${PILL[one().id].text}`}>{props.compact ? one().short : one().text}</Text>
+                <If when={props.ws && one().id === "responses"}><Icon name="ws" size="xs" tone="responses" /></If>
+              </View>
+            </If>
           </View>
         )}
       </Each>

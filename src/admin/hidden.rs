@@ -12,7 +12,7 @@ use crate::types::{HiddenCheck, Origin, Protocol};
 use crate::{App, now_ms};
 
 /// 一句 hi 不该超过这么多 token。
-pub(super) const THRESHOLD: u32 = 100;
+const THRESHOLD: u32 = 100;
 /// 每个账号和模型留多少次测量。
 const PAST: usize = 20;
 /// 界面要的结论文字。
@@ -34,8 +34,13 @@ pub(super) fn view(check: &HiddenCheck) -> Value {
     })
 }
 
-/// 记下一次测量。失败时旧的数值和日期留着，只写原因。
-pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result: Result<(Option<u32>, u64), Said>) {
+/// 记下一次测量，返回给界面的样子。失败时旧的数值和日期留着，只写原因。
+fn note(
+    all: &mut Vec<HiddenCheck>,
+    account: u32,
+    model: &str,
+    result: Result<(Option<u32>, u64), Said>,
+) -> Option<Value> {
     let mine = |c: &HiddenCheck| c.account == account && (c.model == model || c.model.is_empty());
     match result {
         Ok((tokens, request)) => {
@@ -70,6 +75,18 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
             }
         },
     }
+    all.iter().find(|c| mine(c)).map(view)
+}
+
+/// 量一次，记进渠道。上游答错、没答的原因在返回的 `error` 里，出错表示没有记下。
+pub(super) async fn check(app: &Arc<App>, channel: &Channel, account: u32, model: &str) -> Outcome {
+    let measured = measure(app, channel, account, model).await.map_err(|why| app.secrets.mask_said(why, &[]));
+    let mut shown = None;
+    app.update(None, |draft| {
+        shown = note(&mut draft.cache.entry(channel.id).or_default().hidden, account, model, measured);
+        Ok(())
+    })?;
+    Ok(json!(shown))
 }
 
 /// 一个渠道的每项测量：历次结果，今天因此多计多少 token、折合多少美元。
@@ -117,7 +134,7 @@ pub(super) fn default_model(channel: &Channel, price: &dyn Fn(&str) -> Option<f6
 }
 
 /// 发一句 hi。返回上游计的输入 token（没报告用量是空的）和请求编号。
-pub(super) async fn measure(
+async fn measure(
     app: &Arc<App>,
     channel: &Channel,
     account: u32,

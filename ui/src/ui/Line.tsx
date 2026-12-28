@@ -1,6 +1,7 @@
 import { t } from "nsh/i18n";
 import { Canvas, type CanvasRenderingContext2D, type JSX, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
+import { CELL } from "./Amount";
 import { Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
 import { SOLID, TEXT, type Tone, WASH } from "./tokens";
@@ -25,12 +26,23 @@ export function Metric(props: { icon: IconName; label: string; text: string | nu
   return (
     <View accessibilityLabel={`${props.label} ${props.text ?? t("ui.none")}`} class={`shrink-0 flex-row items-center gap-0.75 ${props.text == null ? "opacity-0" : ""}`}>
       <Icon name={props.icon} size="sm" tone={props.iconTone ?? "muted"} />
-      <Text class={`truncate text-right text-sm tabular-nums ${TEXT[props.tone ?? "default"]}`} style={props.chars ? { width: Math.ceil(props.chars * 7.2) + 1 } : {}}>{props.text ?? ""}</Text>
+      <Text class={`truncate text-right text-sm tabular-nums ${TEXT[props.tone ?? "default"]}`} style={props.chars ? { width: Math.ceil(props.chars * CELL) + 1 } : {}}>{props.text ?? ""}</Text>
     </View>
   );
 }
 
-export interface StatItem { key: string; label: string; icon: IconName; value: string; tone?: Tone; note?: JSX.Element; change?: string; spark?: number[] }
+/** 小图标加一点字，放在次要的一行里。没有字就只有图标。 */
+export function Mini(props: { icon: IconName; tip: string; text?: string; tone?: Tone }) {
+  return (
+    <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-1">
+      <Icon name={props.icon} size="sm" tone={props.tone ?? "muted"} />
+      <If when={props.text}><Text class={`text-xs tabular-nums ${TEXT[props.tone ?? "muted"]}`}>{props.text}</Text></If>
+    </View>
+  );
+}
+
+/** sign 和 unit 是数字前后的小字。 */
+export interface StatItem { key: string; label: string; icon: IconName; value: string; sign?: string; unit?: string; tip?: string; tone?: Tone; note?: JSX.Element; change?: string; spark?: number[] }
 /** 小折线。画面 O(点数)。 */
 function Spark(props: { values: number[] }) {
   const draw = (cx: CanvasRenderingContext2D, size: { width: number; height: number }) => {
@@ -51,20 +63,23 @@ function Spark(props: { values: number[] }) {
 }
 /** 一排大数字放几列：窄屏两列，中等三列，宽屏六列。 */
 export const statColumns = () => (windowSize().width < 760 ? 2 : windowSize().width < 1100 ? 3 : 6);
-/** 一排大数字。每格一样宽、一样高，数字怎么变版面都不动。 */
-export function Stats(props: { items: StatItem[]; columns: number }) {
+/** 一排大数字。每格一样宽、一样高，数字怎么变版面都不动。里面的东西接在数字下面，占满整行。 */
+export function Stats(props: { items: StatItem[]; columns: number; children?: JSX.Element }) {
   return (
     <View class="shrink-0 flex-row flex-wrap overflow-hidden rounded-lg border border-border bg-card">
       <Each of={props.items} key={(one) => one.key}>
         {(one, at) => (
           <View class={`min-w-0 gap-0.5 py-2.5 ${props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`} style={{ width: `${100 / props.columns}%` }}>
-            <View class="h-4.5 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{one().label}</Text><Text class="text-xs tabular-nums text-muted-foreground">{one().change ?? ""}</Text></View>
-            <Text class={`min-h-7 font-semibold tabular-nums text-xl ${TEXT[one().tone ?? "default"]}`}>{one().value}</Text>
+            <View class="h-4 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{one().label}</Text><Text class="text-xs tabular-nums text-muted-foreground">{one().change ?? ""}</Text></View>
+            <Text tooltip={tip(one().tip)} class={`truncate min-h-8 self-start text-2xl font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}>
+              <If when={one().sign}><Text class="text-base font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="text-base font-normal text-muted-foreground">{one().unit}</Text></If>
+            </Text>
             <If when={one().spark}>{(values) => <Spark values={values()} />}</If>
             <View class="h-4.5 flex-row items-center gap-2 overflow-hidden">{one().note}</View>
           </View>
         )}
       </Each>
+      {props.children}
     </View>
   );
 }

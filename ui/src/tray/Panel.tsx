@@ -1,7 +1,7 @@
 import { cleanup, Scroll, signal, Text, View } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, call, configure, Failure, followLanguage, listen, listRequests, locked, online, restore, type AccountKind, type Banner, type Row, type Said, say, type Stats, why } from "../api";
+import { adminToken, call, configure, Failure, followHello, listen, listRequests, locked, online, restore, type AccountKind, type Banner, type Row, type Said, say, type Stats, why } from "../api";
 import { followPlugins } from "../pages/plugins/data";
 import { accountName, count, duration, list, money, percent, tokens, until } from "../text";
 import { Bar, Button, Card, CopyButton, Icon, IconButton, Label, type StatItem, Stats as Numbers, StateMark, complain, Toaster } from "../ui";
@@ -196,7 +196,7 @@ export function Panel() {
   let stop = () => {};
   let unfollow = () => {};
   // 先用上次存的语言，再跟着配置走。
-  restore().catch((error) => console.warn("language", error)).then(enter).then(() => { stop = follow(); const words = followPlugins(), language = followLanguage(); unfollow = () => { words(); language(); }; }).catch((error) => problem.set(why(error)));
+  restore().catch((error) => console.warn("language", error)).then(enter).then(() => { stop = follow(); const words = followPlugins(), language = followHello(); unfollow = () => { words(); language(); }; }).catch((error) => problem.set(why(error)));
   cleanup(() => { stop(); unfollow(); });
   const banner = () => { const found = shown()?.state.banners.find((one) => one.level === "error"); return found && say(found.say); };
   const trouble = () => problem() || (locked() ? t("panel.locked") : !online() ? t("panel.offline") : banner()) || "";

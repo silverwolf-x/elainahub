@@ -1,13 +1,13 @@
 import { t } from "nsh/i18n";
 import { signal, View } from "nsh";
-import { type Account, accountAction, accountSecret, type Channel, deleteAccount, say } from "../../api";
+import { type Account, accountAction, accountSecret, type Channel, say } from "../../api";
 import * as T from "../../text";
 import { KIND } from "../../text";
 import { Button, Confirm, CopyButton, Drawer, EditField, Field, Label, Section, StateMark, Switch, TextField, toast } from "../../ui";
-import { Left, nameOf, stateOf, Window } from "./cells";
+import { Gauge, Left, PrintLine, stateOf } from "./cells";
 import { loginTo } from "./Login";
-import { busy, load, run, save } from "./state";
-import { FullTest, TestResult } from "./Test";
+import { busy, load, prints, removeAccounts, run, save } from "./state";
+import { keyOf, test, testing } from "./test";
 
 /** 开着抽屉的账号。 */
 export const opened = signal<number | null>(null);
@@ -16,7 +16,7 @@ function Fact(props: { name: string; text: string; tone?: "red" }) {
   return <If when={props.text}><View class="min-h-6 flex-row items-start gap-3"><View class="w-20"><Label size="xs" tone="muted" text={props.name} /></View><Label wrap grow tone={props.tone} text={props.text} /></View></If>;
 }
 export function AccountDrawer(props: { channel: Channel }) {
-  const asking = signal<"" | "delete" | "credit">("");
+  const asking = signal(false);
   /** 点了“显示”才有值。 */
   const secret = signal<string | null>(null);
   let last: Account | undefined;
@@ -28,17 +28,14 @@ export function AccountDrawer(props: { channel: Channel }) {
   const close = () => { opened.set(null); secret.set(null); };
   const reveal = () => run("secret", async () => { secret.set(await accountSecret(now()!.id)); });
   const store = () => run("secret", async () => { await accountSecret(now()!.id, secret()!.trim()); await load(); toast(t("channels.secret_saved")); });
-  const remove = async () => {
-    const one = now()!;
-    if (await run("deleteAccount", () => deleteAccount(one.id))) { asking.set(""); close(); await load(); toast(t("channels.deleted", { name: nameOf(one) })); }
-  };
+  const remove = () => { const one = now()!; close(); removeAccounts(props.channel.id, [{ id: one.id, name: T.accountName(one) }]); };
   return (
     <>
-      <Drawer open={opened() !== null && props.channel.accounts.some((one) => one.id === opened())} onClose={close} title={now() ? nameOf(now()!) : t("common.account")} note={t("channels.autosave")}
-        footer={<><Button text={t("common.delete")} icon="trash" variant="danger" onPress={() => asking.set("delete")} /><View class="flex-1" /><If when={now()?.kind === "client_login" ? undefined : now()}>{(one) => <FullTest channel={props.channel} account={one()} />}</If></>}>
+      <Drawer open={opened() !== null && props.channel.accounts.some((one) => one.id === opened())} onClose={close} title={now() ? T.accountName(now()!) : t("common.account")} note={t("channels.autosave")}
+        footer={<><Button text={t("common.delete")} icon="trash" variant="danger" onPress={remove} /><View class="flex-1" /><If when={now()?.kind === "client_login" ? undefined : now()}>{(one) => <Button icon="test" text={t("common.test")} tip={t("channels.test_tip")} busy={testing(keyOf(props.channel.id, one().id))} onPress={() => void test(props.channel, one())} />}</If></>}>
         <If when={now()}>{(one) => (
           <>
-            <TestResult id={`a${one().id}`} />
+            <If when={one().kind !== "client_login"}><PrintLine print={prints().get(one().id)} run={keyOf(props.channel.id, one().id)} hidden={props.channel.hidden.filter((check) => check.account === one().id)} /></If>
             <Section title={t("common.status")} actions={<Switch label={t("common.enable")} text={t("common.enable")} on={one().enabled} onChange={(on) => void set("enabled", on, on ? t("common.enabled") : t("common.disabled"))} />}>
               <View class="flex-row items-center gap-2"><StateMark icon={stateOf(one()).icon} tone={stateOf(one()).tone} text={stateOf(one()).text} /><Label grow tone="muted" wrap text={stateOf(one()).note} />
                 <If when={["cooling", "restricted", "needs_login"].includes(one().status.state) || one().limited.length}><Button size="sm" text={t("channels.retry_now")} busy={busy().reset} onPress={() => act("reset", t("channels.usable_again"))} /></If></View>
@@ -48,10 +45,10 @@ export function AccountDrawer(props: { channel: Channel }) {
             </Section>
             <If when={one().kind !== "client_login"}>
               <Section title={signedIn(one()) ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy().usage || busy().balance} onPress={() => act(signedIn(one()) ? "usage" : "balance", t("channels.updated"))} />}>
-                <Each of={one().windows} key={(window) => window.label}>{(window) => <Window reset one={window()} />}</Each>
-                <If when={signedIn(one())} else={<View class="flex-row items-center gap-2"><Left balance={one().balance} int={1} /><Label size="xs" tone="muted" grow wrap text={say(one().balance?.error) || (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
+                <Each of={one().windows} key={(window) => window.label}>{(window) => <View class="flex-row items-center gap-3"><View class="w-20"><Label size="xs" tone="muted" text={window().label} /></View><View class="min-w-0 flex-1"><Gauge reset accounts={[{ ...one(), enabled: true }]} label={window().label} /></View></View>}</Each>
+                <If when={signedIn(one())} else={<View class="flex-row items-center gap-2"><Left accounts={[one()]} /><Label size="xs" tone="muted" grow wrap text={say(one().balance?.error) || (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
                   <If when={!one().windows.length}><Label tone="muted" text={say(one().usage_error) || t("channels.never_checked")} /></If>
-                  <If when={one().reset_credits?.available}>{(count) => <View class="flex-row items-center gap-2"><Label grow text={t("channels.reset_credits", { n: count() })} /><Button size="sm" text={t("channels.use_one")} busy={busy()["reset-credit"]} onPress={() => asking.set("credit")} /></View>}</If>
+                  <If when={one().reset_credits?.available}>{(count) => <View class="flex-row items-center gap-2"><Label grow text={t("channels.reset_credits", { n: count() })} /><Button size="sm" text={t("channels.use_one")} busy={busy()["reset-credit"]} onPress={() => asking.set(true)} /></View>}</If>
                 </If>
               </Section>
             </If>
@@ -69,7 +66,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               <If when={one().kind === "client_login"}><Label tone="muted" wrap text={t("channels.client_note")} /></If>
             </Section>
             <Section title={t("nav.settings")}>
-              <Field row label={t("common.name")}><EditField class="w-60" label={t("common.name")} value={one().label} placeholder={nameOf(one())} onSave={(value) => void set("label", value, t("channels.name_saved"))} /></Field>
+              <Field row label={t("common.name")}><EditField class="w-60" label={t("common.name")} value={one().label} placeholder={T.accountName(one())} onSave={(value) => void set("label", value, t("channels.name_saved"))} /></Field>
               <Field row label={t("channels.note")}><EditField class="w-60" label={t("channels.note")} value={one().note} onSave={(value) => void set("note", value, t("channels.note_saved"))} /></Field>
               <Field row label={t("common.priority")} help={t("channels.priority_help")}><EditField number class="w-28" label={t("common.priority")} value={String(one().priority)} onSave={(value) => void set("priority", Number(value), t("channels.priority_saved"))} /></Field>
               <Field row label={t("channels.concurrency")} help={t("channels.zero_unlimited")}><EditField number class="w-28" unit={t("channels.concurrency_unit")} label={t("channels.concurrency_label")} value={String(one().concurrency)} onSave={(value) => void set("concurrency", Number(value), t("channels.limit_saved"))} /></Field>
@@ -79,8 +76,7 @@ export function AccountDrawer(props: { channel: Channel }) {
           </>
         )}</If>
       </Drawer>
-      <Confirm open={asking() === "delete"} onClose={() => asking.set("")} danger busy={busy().deleteAccount} title={t("channels.delete_account")} action={t("common.delete")} text={t("channels.delete_account_text", { name: now() ? nameOf(now()!) : "" })} onConfirm={remove} />
-      <Confirm open={asking() === "credit"} onClose={() => asking.set("")} title={t("channels.use_credit")} action={t("channels.use_one")} text={t("channels.use_credit_text")} onConfirm={() => { asking.set(""); void act("reset-credit", t("channels.quota_reset")); }} />
+      <Confirm open={asking()} onClose={() => asking.set(false)} title={t("channels.use_credit")} action={t("channels.use_one")} text={t("channels.use_credit_text")} onConfirm={() => { asking.set(false); void act("reset-credit", t("channels.quota_reset")); }} />
     </>
   );
 }

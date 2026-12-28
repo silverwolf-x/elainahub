@@ -10,15 +10,16 @@
 |---|---|
 | `GET /api/state` | 一次拿全：渠道、账号状态、客户端、模型、插件、统计、提示横幅。带 `revision` |
 | `PATCH /api/config` | `{revision, set: {路径: 值}}`，改任意配置字段。冲突 409 |
+| `POST /api/config/undelete` | 撤销删除，`{channel?, ids}` |
 | `GET /api/config/backups`、`POST .../{n}/restore` | 备份与回滚 |
-| `POST /api/try` | `{channel_id, account_id?, model, text?}`，发一次真实的小请求（至多答 256 token，不用流式，只能用 API 密钥账号）。回 `{request_id, status, ttft_ms, duration_ms, model_reported, usage, text, error}`，上游出错也回 200，原因在 `error` |
+| `POST /api/try` | `{channel_id, account_id?, model?, hidden?}`，测模型指纹：发 3 个真实请求，`hidden` 是再发一句 hi 量隐藏提示词。没写模型就挑最便宜的。回 `{account, model, valid, verdict, top, error, hidden}`，上游出错也回 200，原因在 `error` |
 | `POST /api/discover`、`POST /api/upstreams` | 探测；新建渠道 |
-| `DELETE /api/upstreams/{id}`、`POST .../{id}/rediscover` | 删除；重测（含隐藏提示词） |
+| `POST /api/upstreams/{id}/rediscover` | 重新探测接口和模型。删渠道用 `PATCH /api/config` 把 `/upstream/{id}` 写 `null`，可以一次删一批 |
 | `GET /api/upstreams/{id}/hidden` | 隐藏提示词：每个账号和模型最近 20 次测量，今天多计的 token 和折合美元的上下限。没计过价的模型金额是 null |
 | `POST /api/upstreams/{id}/accounts` | `{keys: "多行文本"}`，批量粘贴 |
 | `POST /api/upstreams/{id}/import` | `{content}` 或 `{local: "codex" \| "claude"}`，回 `ImportReport` |
 | `POST /api/upstreams/{id}/login` → `GET`/`DELETE /api/login/{ticket}`、`POST .../callback` | 开始、查进度、取消、粘贴网址。回 `LoginStatus` |
-| `DELETE /api/accounts/{id}`、`POST .../reset`、`.../test`、`.../refresh`、`.../usage` | 删除、清冷却、测试、刷新令牌、查额度 |
+| `DELETE /api/accounts/{id}`、`POST .../reset`、`.../refresh`、`.../usage` | 删除、清冷却、刷新令牌、查额度 |
 | `POST /api/clients`、`DELETE`、`GET /api/clients/{id}/key` | 客户端密钥 |
 | `GET /api/requests?before=&upstream=&model=&outcome=`、`GET /api/requests/{id}` | 列表；详情含每次尝试和各插件视图 |
 | `GET /api/live` | SSE：新请求、账号状态变化、横幅。界面不轮询。订上事件后才读 `state`，中间的变化不会漏；标签页隐藏 5 秒就放开事件连接（浏览器对一个主机最多 6 条），切回来时补读 |

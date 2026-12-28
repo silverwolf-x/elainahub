@@ -9,7 +9,7 @@ off = { zh = "“测试”不再检测模型指纹", en = "Test no longer checks
 spends = true
 
 [[table]]
-columns = ["time_ms int", "channel int", "account int", "model text", "valid int", "first text", "ranking text"]
+columns = ["time_ms int", "channel int", "account int", "model text", "valid int", "first text", "ranking text", "verdict text"]
 keep_days = 180
 
 # 两个动作只给测试接口用。写成概览的按钮，页面上不会出现。
@@ -32,5 +32,20 @@ columns = [
     { key = "model", kind = "text", label = { zh = "请求模型", en = "Requested model" } },
     { key = "first", kind = "text", label = { zh = "最接近模型", en = "Closest" } },
     { key = "valid", kind = "number", label = { zh = "有效样本（共 3 个）", en = "Valid samples (of 3)" } },
+    { key = "ranking", kind = "text", label = { zh = "前三名及得分", en = "Top three with scores" } },
+]
+
+# 渠道页的指纹图标也读它。
+[[view]]
+slot = "page"
+label = { zh = "每个账号最近一次", en = "Latest per account" }
+sql = "SELECT max(time_ms) AS time, channel, account, model, verdict, first, ranking FROM ft_model_fingerprint GROUP BY account ORDER BY time DESC"
+columns = [
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "channel", kind = "number", label = { zh = "渠道编号", en = "Channel ID" } },
+    { key = "account", kind = "number", label = { zh = "账号编号", en = "Account ID" } },
+    { key = "model", kind = "text", label = { zh = "请求模型", en = "Requested model" } },
+    { key = "verdict", kind = "text", label = { zh = "结论", en = "Verdict" }, values = { match = { zh = "像", en = "Match" }, mismatch = { zh = "不像", en = "No match" }, unknown = { zh = "看不准", en = "Unclear" } } },
+    { key = "first", kind = "text", label = { zh = "最接近模型", en = "Closest" } },
     { key = "ranking", kind = "text", label = { zh = "前三名及得分", en = "Top three with scores" } },
 ]

@@ -97,26 +97,6 @@ columns = [
 ]
 
 [[view]]
-slot = "channel"
-label = { zh = "费用（官方定价，USD）", en = "Cost (at official USD prices)" }
-sql = """
-SELECT model, CASE WHEN sum(n) > sum(n_unpriced) + sum(n_unknown) THEN sum(cost_nano) / 1e9 END AS usd,
-  sum(n) AS n, sum(n_unpriced) AS unpriced, sum(n_unknown) AS unknown, sum(n_incomplete) AS incomplete,
-  sum(n_estimated) AS estimated
-FROM (SELECT hour, channel_id, account_id, model, day, cost_nano, n, n_unpriced, n_unknown, n_incomplete, n_estimated FROM ft_cost_hourly
-  UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, (time_ms + ?3) / 86400000, 0, n, n, 0, 0, 0 FROM unbilled)
-WHERE hour >= ?2 / 3600000 AND channel_id = ?1 GROUP BY model ORDER BY usd DESC, model"""
-columns = [
-    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
-    { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "n", kind = "number", label = { zh = "计费次数", en = "Billed attempts" } },
-    { key = "unpriced", kind = "number", label = { zh = "未定价", en = "Not priced" } },
-    { key = "unknown", kind = "number", label = { zh = "用量未知", en = "Usage unknown" } },
-    { key = "incomplete", kind = "number", label = { zh = "金额不完整", en = "Incomplete amounts" } },
-    { key = "estimated", kind = "number", label = { zh = "按汇总估算（明细缺失）", en = "Estimated after details were lost" } },
-]
-
-[[view]]
 slot = "account"
 label = { zh = "费用（官方定价，USD；订阅账号为折算值）", en = "Cost (at official USD prices; for subscriptions, what the API would have cost)" }
 sql = """

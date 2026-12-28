@@ -1,8 +1,9 @@
 import { t } from "nsh/i18n";
 import { cleanup, effect, signal, untracked, View } from "nsh";
-import { type Member, type Official, previewNames, tryModel, say, why } from "../../api";
+import { type Member, type Official, fingerprint, previewNames, say, why } from "../../api";
 import * as T from "../../text";
-import { Button, Drawer, Label, Pill, StateMark, TextField } from "../../ui";
+import { Button, Drawer, type IconName, Label, Pill, StateMark, TextField, type Tone } from "../../ui";
+import { VERDICT } from "../channels/test";
 import { AboutSection } from "./about";
 import { PriceHeads, Prices, rateName, vendorName } from "./cells";
 import { Targets } from "./Route";
@@ -14,15 +15,16 @@ const Title = (props: { text: string; note?: string }) => (
 
 function Channel(props: { member: Member }) {
   const busy = signal(false);
-  const result = signal<{ ok: boolean; text: string } | null>(null);
+  const result = signal<{ icon: IconName; tone: Tone; text: string } | null>(null);
   const channel = () => data()?.channels.find((one) => one.id === props.member.channel_id);
   const test = async () => {
     busy.set(true);
     try {
-      const got = await tryModel(props.member.channel_id, props.member.model);
-      result.set(got.error ? { ok: false, text: say(got.error) } : { ok: true, text: t("models.works", { time: T.duration(got.duration_ms) }) });
+      const got = await fingerprint(props.member.channel_id, undefined, props.member.model, false);
+      const verdict = VERDICT[got.verdict];
+      result.set(got.valid ? { icon: verdict.icon, tone: verdict.tone, text: verdict.text(got.model, got.top[0]?.[0] ?? "") } : { icon: "bad", tone: "red", text: say(got.error) });
     } catch (error) {
-      result.set({ ok: false, text: why(error) });
+      result.set({ icon: "bad", tone: "red", text: why(error) });
     }
     busy.set(false);
   };
@@ -33,10 +35,10 @@ function Channel(props: { member: Member }) {
         <If when={props.member.effort}>{(effort) => <><Pill text={t("models.effort", { name: effort() })} /><Button size="sm" variant="ghost" text={t("models.no_split")} tip={t("models.split_help")} onPress={() => void split(props.member.model, false, t("models.split_off"))} /></>}</If>
         <Label size="xs" tone="muted" text={channel()?.name ?? t("models.channel_n", { id: props.member.channel_id })} />
         <If when={channel() && !channel()!.enabled}><Pill text={t("models.channel_off")} /></If>
-        <Button size="sm" icon="play" text={t("common.test")} tip={t("models.test_tip")} busy={busy()} onPress={test} />
+        <Button size="sm" icon="test" text={t("common.test")} tip={t("models.test_tip")} busy={busy()} onPress={test} />
       </View>
       <View class="h-5 flex-row items-center">
-        <If when={result()}>{(now) => <StateMark icon={now().ok ? "ok" : "bad"} tone={now().ok ? "green" : "red"} text={now().text} />}</If>
+        <If when={result()}>{(now) => <StateMark {...now()} />}</If>
       </View>
     </View>
   );

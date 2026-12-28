@@ -1,24 +1,51 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { type Account, type Channel, configureServer, Failure, getState, listRequests, pointer, type Preset, tryChannel, accountAction, type UsageRow, usageSince, say, why } from "../../api";
-import { go, route } from "../../shell/routes";
-import * as T from "../../text";
+import { type Account, call, type Channel, configureServer, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type UsageRow, usageSince, type Verdict, why } from "../../api";
+import { route } from "../../shell/routes";
 import { complain, toast } from "../../ui";
-import { open as openRequest } from "../requests/state";
 
-export const channels = signal<Channel[]>([]);
+/** 服务器给的全部渠道，先后就是选路的先后。 */
+const all = signal<Channel[]>([]);
+/** 删了还能撤销的：渠道是 c3，账号是 a5。 */
+const leaving = signal<ReadonlySet<string>>(new Set());
+/** 页面看到的渠道，不含正要删的。 */
+export const channels = computed(() => {
+  const gone = leaving();
+  if (!gone.size) return all();
+  return all().filter((one) => !gone.has(`c${one.id}`)).map((one) => (one.accounts.some((account) => gone.has(`a${account.id}`)) ? { ...one, accounts: one.accounts.filter((account) => !gone.has(`a${account.id}`)) } : one));
+});
+/** 按编号取。每行只看自己那一个，别的渠道变了不用重画。 */
+export const byId = computed(() => new Map(channels().map((one) => [one.id, one])));
+export const accountById = computed(() => new Map(channels().flatMap((channel) => channel.accounts.map((account) => [account.id, { channel, account }]))));
 export const presets = signal<Preset[]>([]);
 export const phase = signal<"loading" | "ready" | "failed">("loading");
 export const problem = signal("");
 let revision = 0;
-
 
 /** 地址里的第几个渠道：#/channels/3、#/channels/new/openai、#/channels/3/add。 */
 export const place = computed(() => {
   const [first = "", second = ""] = route().page === "channels" ? route().args : [];
   return first === "new" ? { at: "new" as const, preset: second } : first ? { at: second === "add" ? "add" as const : "one" as const, id: Number(first) } : { at: "list" as const };
 });
-export const find = (id: number | undefined) => channels().find((one) => one.id === id);
+export const find = (id: number | undefined) => (id === undefined ? undefined : byId().get(id));
+
+const same = (a: unknown, b: unknown): boolean => {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => same(a[key as never], b[key as never]));
+};
+/** 整份读回来时，没变的渠道和账号留用原来的，对应的行就不重画。O(字段数)。 */
+function settle(next: Channel[]) {
+  const old = new Map(all().map((one) => [one.id, one]));
+  all.set(next.map((one) => {
+    const before = old.get(one.id);
+    if (!before) return one;
+    if (same(before, one)) return before;
+    const accounts = new Map(before.accounts.map((account) => [account.id, account]));
+    return { ...one, accounts: one.accounts.map((account) => { const was = accounts.get(account.id); return was && same(was, account) ? was : account; }) };
+  }));
+}
 
 /** 正在存的改动有几件。眼前的比服务器新，这时读到的列表不能盖上去，存完再读。 */
 let saving = 0;
@@ -28,7 +55,7 @@ async function read() {
     const got = await getState();
     revision = got.revision;
     if (saving) { stale = true; return; }
-    batch(() => { channels.set(got.channels); presets.set(got.presets); phase.set("ready"); });
+    batch(() => { settle(got.channels); presets.set(got.presets); phase.set("ready"); });
   } catch (error) {
     if (phase() === "ready") return console.warn("channels", error); // 手上的还能看，断线另有提示
     batch(() => { phase.set("failed"); problem.set(why(error)); });
@@ -77,8 +104,15 @@ export function hear(event: string, data: unknown) {
   else if (event === "config") reload();
   else if (event === "account") {
     const now = data as Account & { channel_id: number };
-    channels.update((all) => all.map((one) => (one.id === now.channel_id ? { ...one, accounts: one.accounts.map((account) => (account.id === now.id ? now : account)) } : one)));
+    all.update((list) => list.map((one) => (one.id === now.channel_id ? { ...one, accounts: one.accounts.map((account) => (account.id === now.id ? now : account)) } : one)));
   } else if (event === "request" || event === "totals" || event === "costs") soon();
+}
+
+/** 按 key 分组，组内先后不变。O(n)。 */
+export function groupBy<R, K>(rows: readonly R[], key: (row: R) => K): Map<K, R[]> {
+  const out = new Map<K, R[]>();
+  for (const row of rows) { const list = out.get(key(row)); if (list) list.push(row); else out.set(key(row), [row]); }
+  return out;
 }
 
 // ---- 改设置：先改眼前的，不成再改回来
@@ -86,15 +120,14 @@ export interface Edit { channel: number; account?: number; name: string; value: 
 const at = (one: Edit) => (one.account === undefined ? pointer("upstream", String(one.channel), ...one.name.split("/")) : pointer("upstream", String(one.channel), "account", String(one.account), one.name));
 /** 渠道可以跟全局的几项：own_ 开头的是自己写的值，没写是 null。 */
 const follows = (one: Edit) => one.account === undefined && ["strategy", "sticky", "first_timeout", "stream_timeout"].includes(one.name);
-/** 写 null 是从配置里删掉。眼前的值里，转换表删掉就是空表。 */
-const shownAs = (one: Edit) => (one.name === "convert" && one.value === null ? {} : one.value);
 function show(edits: Edit[]) {
   // 跟全局的项写回空值时，生效值等重读。
-  const fields = (one: Edit): [string, unknown][] => (!follows(one) ? [[one.name, shownAs(one)]] : one.value === null ? [[`own_${one.name}`, null]] : [[`own_${one.name}`, one.value], [one.name, one.value]]);
+  const fields = (one: Edit): [string, unknown][] => (!follows(one) ? [[one.name, one.value]] : one.value === null ? [[`own_${one.name}`, null]] : [[`own_${one.name}`, one.value], [one.name, one.value]]);
   const patch = <R extends object>(row: R, mine: Edit[]) => (mine.length ? Object.assign({ ...row }, Object.fromEntries(mine.flatMap(fields))) : row);
-  channels.update((all) => all.map((channel) => {
-    const mine = edits.filter((one) => one.channel === channel.id);
-    if (!mine.length) return channel;
+  const byChannel = groupBy(edits, (one) => one.channel);
+  all.update((list) => list.map((channel) => {
+    const mine = byChannel.get(channel.id);
+    if (!mine) return channel;
     return patch({ ...channel, accounts: channel.accounts.map((account) => patch(account, mine.filter((one) => one.account === account.id))) }, mine.filter((one) => one.account === undefined));
   }));
 }
@@ -115,7 +148,7 @@ function commit(set: Record<string, unknown>, text: string, revert: () => void, 
         return configureServer(revision, set);
       });
       revision = done.revision;
-      toast({ text, undo });
+      if (text) toast({ text, undo });
       return true;
     } catch (error) {
       revert();
@@ -139,68 +172,52 @@ export function save(edits: Edit[], text: string, undoable = true) {
   const undo = async () => { if (await save(old, t("common.undone"), false) && old.some((one) => follows(one) && one.value === null)) await load(); };
   return commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), text, () => { show(old); void load(); }, back ? () => void undo() : undefined);
 }
-/** 渠道的先后就是配置里的先后，上面的先用。 */
-function arrange(ids: number[], text: string, undoable = true) {
-  const old = channels().map((one) => one.id);
-  const sort = (order: number[]) => channels.update((all) => all.slice().sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id)));
+/** 渠道的先后就是配置里的先后，上面的先用。O(n log n)。 */
+export function arrange(ids: readonly number[], text: string, undoable = true) {
+  const old = all().map((one) => one.id);
+  if (ids.length === old.length && ids.every((id, i) => id === old[i])) return;
+  const sort = (order: readonly number[]) => { const at = new Map(order.map((id, i) => [id, i])); all.update((list) => list.slice().sort((a, b) => (at.get(a.id) ?? 1e9) - (at.get(b.id) ?? 1e9))); };
   sort(ids);
-  void commit({ upstream: ids }, text, () => sort(old), undoable ? () => arrange(old, t("common.undone"), false) : undefined);
-}
-/** 把渠道往前或往后挪一位。 */
-export function move(id: number, by: -1 | 1) {
-  const order = channels().map((one) => one.id);
-  const from = order.indexOf(id);
-  if (from < 0 || order[from + by] === undefined) return;
-  [order[from], order[from + by]] = [order[from + by], order[from]];
-  arrange(order, t("channels.reordered"));
+  void commit({ upstream: all().map((one) => one.id) }, text, () => sort(old), undoable ? () => arrange(old, t("common.undone"), false) : undefined);
 }
 
-// ---- 测试
-export interface Tested { ok: boolean; text: string; facts: string; request: number | null }
-/** 结果按渠道、账号或模型放：c3、a5、m3/gpt-5。null 是正在测。 */
-export const tests = signal<Record<string, Tested | null>>({});
-const put = (key: string, value: Tested | null) => tests.update((all) => ({ ...all, [key]: value }));
-export const testable = (channel: Channel) => channel.accounts.find((one) => one.enabled && one.kind === "api_key") ?? channel.accounts.find((one) => one.enabled && one.kind !== "client_login");
-/** 只有登录账号：接口固定，没有模型列表可读。 */
-export const loginOnly = (channel: Channel) => channel.accounts.length > 0 && channel.accounts.every((one) => one.kind !== "api_key");
-/** 点了型号就发一句真的话，走网关并记账；没点型号时，密钥账号同样发一句，登录账号只查一次额度看登录还在不在，不花钱。 */
-export async function test(key: string, channel: Channel, account: Account | undefined, model = "") {
-  if (tests()[key] === null) return;
-  if (!account) return void put(key, { ok: false, get text() { return t("channels.no_enabled"); }, facts: "", request: null });
-  put(key, null);
-  try {
-    if (account.kind !== "api_key" && !model) {
-      const { message } = await accountAction(account.id, "test");
-      put(key, { ok: true, get text() { return say(message) || t("channels.fine"); }, facts: "", request: null });
-    } else {
-      const got = await tryChannel(channel.id, account.id, model);
-      const ok = !got.error && got.status >= 200 && got.status < 300;
-      // 文字在显示时才翻译，切换语言后旧结果跟着变。
-      put(key, { ok, request: got.request_id,
-        get text() { return ok ? got.text || t("channels.no_text") : say(got.error) || t("channels.upstream_status", { status: got.status }); },
-        get facts() { return [got.model_reported, got.ttft_ms != null && t("channels.ttft_n", { time: T.duration(got.ttft_ms) }), t("channels.took", { time: T.duration(got.duration_ms) }), got.cost_usd != null && T.money(got.cost_usd)].filter(Boolean).join(" · "); } });
+// ---- 删除：马上真删，撤销时网关从备份里原样放回，先后、密钥和探测结果都还在
+function remove(channel: number | undefined, ids: number[], text: string) {
+  const set = Object.fromEntries(ids.map((id) => [channel === undefined ? pointer("upstream", String(id)) : pointer("upstream", String(channel), "account", String(id)), null]));
+  const keys = ids.map((id) => `${channel === undefined ? "c" : "a"}${id}`);
+  const back = () => leaving.update((old) => { const next = new Set(old); keys.forEach((key) => next.delete(key)); return next; });
+  leaving.update((old) => new Set([...old, ...keys]));
+  const undo = async () => {
+    try {
+      await call("POST", "config/undelete", { channel, ids });
+      await load();
+      toast(t("common.undone"));
+    } catch (error) {
+      complain(error);
     }
+  };
+  // 有一个删不掉就都不删，原因由 commit 说。
+  void commit(set, text, back, () => void undo()).then(async (ok) => { if (ok) { await load(); back(); } });
+}
+/** 刚建好又不要的渠道，马上删。 */
+export const discard = (id: number) => commit({ [pointer("upstream", String(id))]: null }, "", () => {});
+export const removeChannels = (list: Channel[]) => remove(undefined, list.map((one) => one.id), list.length === 1 ? t("channels.deleted", { name: list[0].name }) : t("channels.deleted_n", { n: list.length }));
+export const removeAccounts = (channel: number, list: { id: number; name: string }[]) => remove(channel, list.map((one) => one.id), list.length === 1 ? t("channels.deleted", { name: list[0].name }) : t("channels.deleted_accounts", { n: list.length }));
+
+// ---- 每个账号最近一次指纹测试的结论，存在 model-fingerprint 插件里
+export interface Print { time: number; channel: number; account: number; model: string; verdict: Verdict; first: string; ranking: string }
+export const prints = signal<ReadonlyMap<number, Print>>(new Map());
+export async function loadPrints() {
+  try {
+    const plugin = (await call<PluginList>("GET", "plugins")).items.find((one) => one.id === "model-fingerprint" && one.enabled && !one.stopped);
+    const at = plugin?.manifest.view?.findIndex((one) => one.slot === "page") ?? -1;
+    if (at < 0) return prints.set(new Map()); // 插件关着，没有结论可看
+    const table = await call<PluginTable>("GET", `plugins/model-fingerprint/view/${at}`);
+    const rows = table.rows.map((row) => Object.fromEntries(table.columns.map((column, i) => [column.key, row[i]])) as unknown as Print);
+    prints.set(new Map(rows.map((row) => [row.account, row])));
   } catch (error) {
-    put(key, { ok: false, get text() { return why(error); }, facts: "", request: null });
+    console.warn("prints", error); // 只少一个图标，下次测试完会再取
   }
-}
-/** 一起测，成败写在各行的测试图标上，没成的点名。 */
-export async function testAll(list: Channel[]) {
-  await Promise.all(list.map((one) => test(`c${one.id}`, one, testable(one))));
-  const bad = list.filter((one) => tests()[`c${one.id}`]?.ok === false).map((one) => one.name);
-  toast(bad.length ? { text: t("channels.tests_failed", { names: bad.join(", ") }), tone: "red" } : t("channels.tests_ok", { n: list.length }));
-}
-/** 一次删掉一批：先从眼前拿掉，有一个删不掉就都不删，放回原位并说原因。 */
-export function removeAll(list: Channel[]) {
-  const old = channels();
-  const gone = new Set(list.map((one) => one.id));
-  channels.set(old.filter((one) => !gone.has(one.id)));
-  const set = Object.fromEntries(list.map((one) => [pointer("upstream", String(one.id)), null]));
-  return commit(set, t("channels.deleted_n", { n: list.length }), () => { channels.set(old); void load(); });
-}
-export function seeRequest(id: number) {
-  go("requests");
-  openRequest(id);
 }
 /** 正在做的事，按钮照它转圈。 */
 export const busy = signal<Record<string, boolean>>({});

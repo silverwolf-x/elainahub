@@ -20,7 +20,7 @@ use crate::now_ms;
 use crate::said::Said;
 use crate::secrets::hex;
 use crate::store::redact::HeaderRules;
-use crate::types::{AccountConfig, AccountKind, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy};
+use crate::types::{AccountConfig, AccountKind, Discovery, HiddenCheck, StorageConfig, Strategy};
 
 /// 一个渠道的发现缓存。
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -109,8 +109,6 @@ pub struct Channel {
     /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
     pub own_strategy: Option<Strategy>,
     pub own_sticky: Option<bool>,
-    /// 按客户端接口设的转换：没写是自动，`None` 是不接，写了就只用那个上游接口（和客户端相同即原样）。
-    pub convert: BTreeMap<Protocol, Option<Protocol>>,
     pub proxy: String,
     pub allow_private: bool,
     pub aliases: BTreeMap<String, String>,

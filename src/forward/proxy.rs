@@ -323,7 +323,7 @@ fn unready(app: &App, config: &Config) -> Vec<Said> {
     let mut said = Vec::new();
     for channel in config.channels.iter().filter(|c| c.enabled && c.discovery.endpoints.is_empty()) {
         // 登录账号的渠道不用检测。
-        if admin::usable_key(app, channel, None).is_none() {
+        if admin::usable_key(app, channel).is_none() {
             continue;
         }
         let name = channel.name.as_str();

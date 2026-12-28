@@ -519,7 +519,6 @@ pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
             app.pool.reset(id);
             Ok(None)
         }
-        "test" => app.pool.test(app, id).await.map(Some),
         "reset-credit" => app.pool.use_reset_credit(id).await.map(Some),
         "refresh" => app.pool.refresh(id).await.map(|()| Some(Said::new("login.refreshed"))),
         _ => app.pool.limits(app, id).await.map(|()| Some(Said::new("login.usage_updated"))),

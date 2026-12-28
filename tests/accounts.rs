@@ -86,7 +86,6 @@ fn many_requests_refresh_once_and_save_first() {
         endpoints: Vec::new(),
         models: Vec::new(),
         quota: Vec::new(),
-        hidden_tokens: None,
         latency_ms: None,
         checked_at_ms: 0,
     };
@@ -117,7 +116,6 @@ fn many_requests_refresh_once_and_save_first() {
         own_first_timeout: None,
         own_strategy: None,
         own_sticky: None,
-        convert: BTreeMap::new(),
         proxy: String::new(),
         allow_private: false,
         aliases: BTreeMap::new(),
