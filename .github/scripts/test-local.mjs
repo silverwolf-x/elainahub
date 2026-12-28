@@ -33,7 +33,7 @@ const artifacts = out("gh", "api", `repos/{owner}/{repo}/actions/runs/${id}/arti
 const [hasBuild, hasUi] = ["build", "ui"].map((name) => artifacts.includes(name));
 if (!hasBuild && !hasUi) throw new Error(`运行 ${id} 没有 build 也没有 ui 产物（可能过期了）`);
 if (!hasBuild) console.log(`运行 ${id} 没有编 Rust：没有 elainahub.exe，测试一个都不跑，只下载界面`);
-if (!hasUi) console.log(`运行 ${id} 没有打包界面：exe 旁没有 ui/，/new/ 会提示界面文件缺失`);
+if (!hasUi) console.log(`运行 ${id} 没有打包界面：exe 旁没有 ui/，页面会提示界面文件缺失`);
 
 // 源码里全部测试的函数名。
 if (spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: root, windowsHide: true }).status !== 0) out("git", "fetch", "-q", "origin", sha);

@@ -23,10 +23,11 @@ use crate::now_ms;
 use crate::parse::usage_of;
 use crate::plugins::Plugins;
 use crate::redact::{HeaderRules, keep_credentials};
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
 use crate::types::{
-    Counters, Finding, HealthRow, Origin, Protocol, RequestRecord, RequestView, Stats, StorageConfig, Usage,
+    Counters, Finding, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
 };
 
 const FILE: &str = "telemetry.db";
@@ -41,7 +42,6 @@ const WRITE_WAIT: Duration = Duration::from_secs(10);
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
-const BUCKETS: usize = 240;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -66,6 +66,10 @@ struct HourKey {
 struct Hour {
     n: u64,
     errors: u64,
+    /// 网关自己发的（见 `Origin::is_own`）条数和其中没成功的，看板的失败数和成功率不算它们。
+    /// 库里的列名仍是 `n_probe`、`n_probe_err`。
+    probes: u64,
+    probe_errors: u64,
     no_detail: u64,
     usage: Usage,
     ttft_sum: u64,
@@ -81,6 +85,8 @@ impl Hour {
     fn add(&mut self, o: &Hour) {
         self.n += o.n;
         self.errors += o.errors;
+        self.probes += o.probes;
+        self.probe_errors += o.probe_errors;
         self.no_detail += o.no_detail;
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;
@@ -225,16 +231,22 @@ impl Queue {
             account: last.map_or(0, |t| t.account_id),
             model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
             client: r.req.client.clone(),
-            origin: r.origin.group(),
+            origin: r.origin.clone(),
             protocol: r.req.protocol,
         };
         let bad = failed(r.status, r.outcome);
-        let one = Hour { n: 1, errors: u64::from(bad), no_detail: 1, usage, ..Hour::default() };
+        let own = r.origin.is_own();
+        let one = Hour {
+            n: 1,
+            errors: u64::from(bad),
+            probes: u64::from(own),
+            probe_errors: u64::from(own && bad),
+            no_detail: 1,
+            usage,
+            ..Hour::default()
+        };
         self.lost.entry(key).or_default().add(&one);
         self.lost_plugins = Some(r.plugins.clone());
-        if r.origin.is_client() {
-            lock(&shared.totals).count(r.time_ms, bad, &usage, r.gw_us);
-        }
     }
 
     fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {
@@ -255,10 +267,10 @@ impl Queue {
 #[derive(Default)]
 struct Status {
     /// 现在写不进去的原因。
-    error: String,
-    last_error: String,
+    error: Option<Said>,
+    last_error: Option<Said>,
     last_error_ms: i64,
-    clean_paused: String,
+    clean_paused: Option<Said>,
     last_clean_ms: i64,
     trimmed: [u64; 3],
     keep: StorageConfig,
@@ -271,7 +283,6 @@ struct Shared {
     secrets: Arc<Secrets>,
     queue: Mutex<Queue>,
     wake: Condvar,
-    totals: Mutex<Totals>,
     status: Mutex<Status>,
     reader: Mutex<Option<Db>>,
     live: broadcast::Sender<Option<Arc<RequestView>>>,
@@ -290,9 +301,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn note(&self, message: String) {
+    fn note(&self, message: Said) {
         let mut status = lock(&self.status);
-        status.last_error = message;
+        status.last_error = Some(message);
         status.last_error_ms = now_ms();
     }
 }
@@ -311,7 +322,6 @@ impl Store {
             secrets,
             queue: Mutex::default(),
             wake: Condvar::new(),
-            totals: Mutex::new(Totals::new(now_ms().div_euclid(DAY_MS))),
             status: Mutex::default(),
             reader: Mutex::default(),
             live: broadcast::channel(256).0,
@@ -336,6 +346,7 @@ impl Store {
 
     /// 启动时和每次改配置后调用。新插件的表随即建好，不等第一个请求。
     pub fn configure(&self, storage: StorageConfig, headers: HeaderRules, plugins: Arc<Plugins>) {
+        self.shared.secrets.keep_for(storage.detail_days.max(headers.keep_days));
         lock(&self.shared.queue).settings = Some(Settings { storage, headers, plugins });
         self.shared.wake.notify_one();
     }
@@ -387,7 +398,7 @@ impl Store {
         });
         lock(&self.shared.queue).jobs.push_back(job);
         self.shared.wake.notify_one();
-        let late = || DbError::new(5, "写日志的线程没有及时回应");
+        let late = || DbError::new(5, Said::new("error.db.late"));
         block_in_place(|| match rx.recv_timeout(WRITE_WAIT) {
             Ok(done) => done,
             Err(mpsc::RecvTimeoutError::Timeout) if !claimed.swap(true, Relaxed) => Err(late()),
@@ -412,10 +423,6 @@ impl Store {
     /// 刚写完的请求，不带头。`None` 是补算了一批花费，旧请求的钱变了。没有人订阅时不花时间。
     pub fn live(&self) -> broadcast::Receiver<Option<Arc<RequestView>>> {
         self.shared.live.subscribe()
-    }
-
-    pub fn stats(&self) -> Stats {
-        lock(&self.shared.totals).stats(now_ms())
     }
 
     pub fn counters(&self) -> Counters {
@@ -455,96 +462,4 @@ pub fn next_id() -> u64 {
     let floor = (now_ms().max(0) as u64) << 10;
     let next = |last: u64| (last + 1).max(floor);
     next(LAST.update(Relaxed, Relaxed, next))
-}
-
-/// 概览页的数字，常驻内存，不含插件代发的。启动时从数据库补上今天和最近 24 小时的。
-struct Totals {
-    day: i64,
-    requests: u64,
-    errors: u64,
-    usage: Usage,
-    gw: [u32; BUCKETS],
-    hourly: [(i64, u32); 24],
-}
-
-impl Totals {
-    fn new(day: i64) -> Totals {
-        Totals { day, requests: 0, errors: 0, usage: Usage::default(), gw: [0; BUCKETS], hourly: [(0, 0); 24] }
-    }
-
-    fn count(&mut self, time_ms: i64, bad: bool, usage: &Usage, gw_us: u32) {
-        let day = time_ms.div_euclid(DAY_MS);
-        if day > self.day {
-            *self = Totals { hourly: self.hourly, ..Totals::new(day) };
-        }
-        if day == self.day {
-            self.requests += 1;
-            self.errors += u64::from(bad);
-            add_usage(&mut self.usage, usage);
-            self.gw[bucket(gw_us)] += 1;
-        }
-        let hour = time_ms.div_euclid(HOUR_MS);
-        let slot = &mut self.hourly[hour.rem_euclid(24) as usize];
-        if hour > slot.0 {
-            *slot = (hour, 0);
-        }
-        if hour == slot.0 {
-            slot.1 += 1;
-        }
-    }
-
-    fn stats(&self, now: i64) -> Stats {
-        let hour = now.div_euclid(HOUR_MS);
-        let hourly = (hour - 23..=hour)
-            .map(|h| {
-                let slot = self.hourly[h.rem_euclid(24) as usize];
-                if slot.0 == h { slot.1 } else { 0 }
-            })
-            .collect();
-        if now.div_euclid(DAY_MS) > self.day {
-            return Stats { hourly, ..Stats::default() };
-        }
-        Stats {
-            requests: self.requests,
-            errors: self.errors,
-            usage: self.usage,
-            gw_p50_us: percentile(&self.gw, 50),
-            gw_p99_us: percentile(&self.gw, 99),
-            hourly,
-        }
-    }
-}
-
-/// 16 以下精确，之后每个二的幂分 8 格，误差约 6%。
-fn bucket(v: u32) -> usize {
-    if v < 16 {
-        return v as usize;
-    }
-    let e = 31 - v.leading_zeros();
-    16 + (e as usize - 4) * 8 + ((v >> (e - 3)) & 7) as usize
-}
-
-fn bucket_value(b: usize) -> u32 {
-    if b < 16 {
-        return b as u32;
-    }
-    let shift = (b - 16) / 8 + 1;
-    let low = (8 + (b - 16) as u32 % 8) << shift;
-    low + (1 << shift) / 2
-}
-
-fn percentile(hist: &[u32; BUCKETS], p: u64) -> u32 {
-    let total: u64 = hist.iter().map(|&c| u64::from(c)).sum();
-    if total == 0 {
-        return 0;
-    }
-    let rank = (total * p).div_ceil(100);
-    let mut seen = 0u64;
-    for (b, &c) in hist.iter().enumerate() {
-        seen += u64::from(c);
-        if seen >= rank {
-            return bucket_value(b);
-        }
-    }
-    0
 }

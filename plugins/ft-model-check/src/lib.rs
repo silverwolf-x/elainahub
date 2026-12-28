@@ -1,6 +1,6 @@
 //! 逐次尝试比对发出的和上游报告的模型、强度、档位。只提示，不影响选路。
 //!
-//! 写请求时当场比一次。之后每分钟按 `ft_facts` 的游标补漏，停用期间和出错时漏掉的请求这样补上；
+//! 写请求时当场比一次。之后每分钟按 `attempt` 表的行号补漏，停用期间和出错时漏掉的请求这样补上；
 //! 判定规则变了就加 [`VERSION`]，旧事实会重新算一遍。两条路走同一个 [`Check::judge`]。
 mod names;
 mod same;
@@ -28,7 +28,7 @@ const FALLBACK: u8 = 2;
 const EFFORT: u8 = 4;
 const TIER: u8 = 8;
 
-/// 一次成功的尝试里要比对的东西，来自刚解析好的记录，或 `ft_facts` 的一行。
+/// 一次成功的尝试里要比对的东西，来自刚解析好的记录，或 `attempt` 表的一行。
 struct Fact<'a> {
     time_ms: i64,
     request: i64,
@@ -84,10 +84,11 @@ impl<'a> Fact<'a> {
     }
 }
 
-const REPLAY: &str = "SELECT time_ms, request_id, seq, channel_id, account_id, model_sent, model_hdr, model_first,
-  model_last, effort_sent, effort_reported, tier_sent, tier_reported, fallback FROM ft_facts f
-WHERE pos > ?1 AND pos <= ?2 AND status BETWEEN 200 AND 299 AND ifnull(kind, '') NOT IN ('count_tokens', 'models')
-  AND NOT EXISTS (SELECT 1 FROM ft_model_check c WHERE c.time_ms = f.time_ms AND c.request_id = f.request_id
+const REPLAY: &str = "SELECT r.id >> 10, f.request_id, f.seq, f.channel_id, f.account_id, f.model_sent, f.model_hdr,
+  f.model_first, f.model_last, f.effort_sent, f.effort_reported, f.tier_sent, f.tier_reported, f.fallback
+FROM attempt f JOIN request r ON r.id = f.request_id
+WHERE f.rowid > ?1 AND f.rowid <= ?2 AND f.status BETWEEN 200 AND 299 AND r.operation IN (0, 2)
+  AND NOT EXISTS (SELECT 1 FROM ft_model_check c WHERE c.time_ms = r.id >> 10 AND c.request_id = f.request_id
     AND c.seq = f.seq AND c.version = ?3)";
 
 type Rank = fn(&str) -> Option<usize>;
@@ -152,7 +153,7 @@ struct Check {
 }
 
 fn settings(text: &str) -> Result<Aliases, String> {
-    let all: Json = serde_json::from_str(text).map_err(|e| format!("设置读不懂：{e}"))?;
+    let all: Json = serde_json::from_str(text).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
     Aliases::parse(&all["aliases"])
 }
 
@@ -242,13 +243,13 @@ impl Check {
     /// 从游标往后补一页。时间 O(页内行数)。
     fn catch_up(&self, out: &Out) -> Result<(), String> {
         let ready = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN
-            ('ft_facts', 'ft_model_check', 'ft_model_check_cursor')";
-        if self.number(ready, &[])? < 3 {
+            ('ft_model_check', 'ft_model_check_cursor')";
+        if self.number(ready, &[])? < 2 {
             return Ok(());
         }
         let cursor = "SELECT pos FROM ft_model_check_cursor WHERE version = ?1";
         let saved = self.number(cursor, &[VERSION.into()])?;
-        let last = self.number("SELECT max(pos) FROM ft_facts", &[])?;
+        let last = self.number("SELECT max(rowid) FROM attempt", &[])?;
         // 表清空后行号从头再来，游标也回到头。重看过的行主键和去重键相同，不会多出来。
         let from = if last < saved { 0 } else { saved };
         let to = last.min(from + PAGE);
@@ -262,7 +263,7 @@ impl Check {
         })?;
         if bad > 0 {
             // 坏行重读还是坏的，报一次就跳过，不能让补判停住。
-            self.host.note(1, &format!("ft_facts 第 {from} 到 {to} 行里有 {bad} 行读不懂，已跳过"));
+            self.host.note(1, &elaina_plugin::said!("rows_skipped", from = from, to = to, bad = bad).to_string());
         }
         out.row("cursor", &[VERSION.into(), to.into()]);
         Ok(())

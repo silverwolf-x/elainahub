@@ -14,10 +14,7 @@
 | `ft-custom-tools` | 同上 | | 开 | 12 |
 | `ft-cache-marks` | 同上 | | 开 | 12 |
 | `ft-loss-report` | `translate` 上报，`ft-loss-report` 存表 | record | 开 | 12 |
-| `ft-affinity` | 内置插件 | pick、end | 开 | 08 |
 | `ft-scene` | 内置插件 | request | 开，规则为空 | 13 |
-| `ft-quota-window` | 内置插件；窗口数据由核心读 | pick | 开 | 56 |
-| `ft-empty-guard` | 内置插件；提交点在核心 | end | 关 | 57 |
 | `ft-facts` | 内置插件；解析在核心 | record | 开 | 52 |
 | `ft-headers` | 内置插件；脱敏在核心 | record | 开 | 53 |
 | `ft-model-check` | 内置插件 | record | 开 | 54 |
@@ -37,7 +34,6 @@
 | 66 音频、top_p | 外部插件 `probe` | task，经代发请求 |
 | 67 对比页 | 核心页面 | 各插件用 `slot = "compare"` 的视图贡献列，关掉哪个就少哪几列 |
 | 68 保留与磁盘 | 核心 | 存储的一部分 |
-| 71 账单核对 | 外部插件 `bill-check` | tick 加代发 |
 | 72 额度预测 | 外部插件 `quota-forecast` | record |
 | 73 通知 | 外部插件 `notify` | record；弹窗本身由核心提供 |
 | 74 重放 | 外部插件 `replay` | task；读 `ft_bodies` |

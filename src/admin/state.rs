@@ -8,39 +8,31 @@ use crate::accounts::key_tail;
 use crate::config::{Channel, Role};
 use crate::discover;
 use crate::route::bare;
-use crate::types::{ChannelView, Quota, Secret};
+use crate::types::{ChannelView, Secret};
 use crate::upstream::mask_proxy;
-use crate::{App, Snapshot, sqlite};
+use crate::{App, Snapshot};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
     let accounts = app.pool.views(channel.id);
-    let mut discovery = channel.discovery.clone();
-    for window in accounts.iter().flat_map(|a| &a.windows) {
-        let value = format!("{:.0}%", f64::from(window.used_permille) / 10.0);
-        match discovery.quota.iter_mut().find(|q| q.label == window.label) {
-            Some(q) => q.value = value,
-            None => discovery.quota.push(Quota { label: window.label.clone(), value }),
-        }
-    }
-    let hidden = channel.hidden.iter().map(|check| {
-        let today = accounts.iter().find(|a| a.id == check.account).map_or(0, |a| a.requests);
-        hidden::view(check, today)
-    });
     ChannelView {
         id: channel.id,
         name: channel.name.clone(),
         enabled: channel.enabled,
-        priority: channel.priority,
-        weight: channel.weight,
         strategy: channel.strategy,
         sticky: channel.sticky,
+        websocket: channel.websocket,
+        own_strategy: channel.own_strategy,
+        own_sticky: channel.own_sticky,
+        own_stream_timeout: channel.own_stream_timeout,
+        own_first_timeout: channel.own_first_timeout,
+        convert: channel.convert.clone(),
         proxy: mask_proxy(&channel.proxy),
-        discovery,
+        discovery: upstreams::shown(channel),
         aliases: channel.aliases.clone(),
         base_url: channel.base_url.clone(),
         preset: channel.preset.clone(),
         allow_private: channel.allow_private,
-        hidden: hidden.collect(),
+        hidden: channel.hidden.iter().map(hidden::view).collect(),
         check: app.checks().get(&channel.id).cloned(),
         accounts,
     }
@@ -72,9 +64,12 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
     let mut members: Vec<Vec<Value>> = vec![Vec::new(); index.rules.len()];
     let mut loose: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
     for channel in &snapshot.config.channels {
-        for model in channel.discovery.models.iter().map(|model| bare(model)) {
+        for model in discover::listed_models(channel).iter().map(|model| bare(model)) {
             match index.find(model) {
-                Some(at) => members[at].push(json!({ "channel_id": channel.id, "model": model })),
+                Some(at) => {
+                    let effort = index.effort(model);
+                    members[at].push(json!({ "channel_id": channel.id, "model": model, "effort": effort }));
+                }
                 None => {
                     loose.entry(model).or_default().insert(channel.id);
                 }
@@ -87,6 +82,7 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
         json!({
             "official": &*rule.official,
             "vendor": rule.vendor,
+            "about": rule.card(),
             "pattern": rule.pattern,
             "builtin": rule.builtin,
             "changed": rule.changed,
@@ -95,7 +91,10 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
         })
     });
     let unnamed = loose.into_iter().map(
-        |(model, channel_ids)| json!({ "model": model, "channel_ids": channel_ids, "enabled": !index.is_off(model) }),
+        |(model, channel_ids)| {
+            let (enabled, unsplit) = (!index.is_off(model), index.is_unsplit(model));
+            json!({ "model": model, "channel_ids": channel_ids, "enabled": enabled, "unsplit": unsplit })
+        },
     );
     (names.collect(), unnamed.collect())
 }
@@ -108,8 +107,12 @@ pub(super) fn totals(app: &App) -> Value {
         "write_errors": counters.write_errors,
         "truncated_bytes": counters.truncated_bytes,
         "disk_bytes": counters.disk_bytes,
-        "stats": app.store.stats(),
     })
+}
+
+/// 不认识的头存原值还是只存长度，和配置文件里的写法一样。
+fn shown(value: bool) -> &'static str {
+    if value { "value" } else { "length" }
 }
 
 pub(super) fn state(app: &App) -> Value {
@@ -119,7 +122,7 @@ pub(super) fn state(app: &App) -> Value {
     let preset = |p: &discover::Preset| {
         json!({
             "id": p.id,
-            "name": p.name,
+            "name": p.name_in(&config.language),
             "base_url": p.base_url,
             "allow_private": p.allow_private,
             "logins": upstreams::logins(&p.id),
@@ -129,16 +132,30 @@ pub(super) fn state(app: &App) -> Value {
     let mut state = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "revision": config.revision,
+        "language": config.language,
         "listen": config.listen,
         // 实际监听的地址。和 listen 不同说明端口被占，或改了还没重启。
         "address": app.addr.to_string(),
         "allowed_hosts": config.allowed_hosts,
         "proxy": mask_proxy(&config.proxy),
         "replay_unknown": config.replay_unknown,
+        "sticky_minutes": config.sticky_minutes,
+        "quota_percent": config.quota_percent,
+        "headers": {
+            "enabled": config.headers.enabled,
+            "keep_days": config.headers.keep_days,
+            "unknown_response": shown(config.headers.show_unknown_response),
+            "unknown_request": shown(config.headers.show_unknown_request),
+            "record": config.headers.record,
+        },
+        "retry_empty": config.retry_empty,
+        "max_tries": config.max_tries,
+        "stream_timeout": config.stream_timeout,
+        "first_timeout": config.first_timeout,
+        "strategy": config.strategy,
+        "sticky": config.sticky,
         "close_to_tray": config.close_to_tray,
         "storage": config.storage,
-        "uptime_s": app.started.elapsed().as_secs(),
-        "sqlite": sqlite::version(),
         "data_dir": app.data_dir.display().to_string(),
         "presets": discover::presets().iter().map(preset).collect::<Vec<_>>(),
         "channels": channels,
@@ -147,7 +164,6 @@ pub(super) fn state(app: &App) -> Value {
         "names": names,
         "unnamed": unnamed,
         "plugins": app.snapshot().plugins.listed(),
-        "plugins_paused": app.snapshot().plugins.paused(),
         "banners": app.notices.list(),
     });
     if let (Some(all), Value::Object(totals)) = (state.as_object_mut(), totals(app)) {

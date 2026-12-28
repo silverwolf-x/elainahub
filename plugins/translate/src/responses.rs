@@ -16,10 +16,10 @@ use crate::names::{Name, qualified};
 use crate::{Context, chat, custom_tools, messages, models, signature};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
-    let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
+    let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     for key in ["previous_response_id", "conversation", "prompt"] {
         if body.take(key).is_some() {
-            return Err(format!("{key} 指向原厂保存的对话，转不了"));
+            return Err(elaina_plugin::said!("stored_chat", key = key).to_string());
         }
     }
     body.skip(&["model", "stream", "stream_options", "include", "store"]);
@@ -62,7 +62,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 read_item(item, &mut request, context)?;
             }
         }
-        _ => return Err("没有 input".into()),
+        _ => return Err(elaina_plugin::said!("no_input").to_string()),
     }
     // 同一个工具会被搜出来好几次。
     let mut seen = HashSet::new();
@@ -220,12 +220,12 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
             (Role::Assistant, vec![Part::Thinking(thinking)])
         }
         "compaction" | "compaction_summary" | "context_compaction" => {
-            return Err("这段对话被原厂压缩成了密文，别家读不了。请新开对话，或换回原来的渠道".into());
+            return Err(elaina_plugin::said!("encrypted_history").to_string());
         }
         "compaction_trigger" => {
-            return Err("这是让原厂压缩对话的请求，别家做不了。请换回支持 Responses 接口的渠道".into());
+            return Err(elaina_plugin::said!("compact_responses").to_string());
         }
-        "item_reference" => return Err("item_reference 指向原厂保存的内容，转不了".into()),
+        "item_reference" => return Err(elaina_plugin::said!("item_reference").to_string()),
         kind => {
             context.losses.add(&format!("input[].{kind}"));
             return Ok(());
@@ -402,14 +402,16 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         match request.reasoning.and_then(|r| r.effort()) {
             Some(_) if plain => context.lose(Field::Reasoning),
-            // 关不掉，只能用各型号都收的最低一档。
+            // 型号收 `none` 就照写；不收的关不掉，用最低一档。
             Some(Effort::None) => {
-                o.object("reasoning", |o| o.str("effort", "low"));
-                context.lose(Field::Reasoning);
+                o.object("reasoning", |o| o.str("effort", context.word(context.floor)));
+                if context.floor != Effort::None {
+                    context.lose(Field::Reasoning);
+                }
             }
             Some(effort) => {
                 o.object("reasoning", |o| {
-                    o.str("effort", effort.openai());
+                    o.str("effort", context.word(effort));
                     o.str("summary", "auto");
                 });
                 if context.settings.signature {
@@ -569,11 +571,11 @@ impl Reader for Upstream {
             }
             "response.failed" => {
                 let why = data.at(&["response", "error", "message"]).and_then(Node::text);
-                flow.fail(why.unwrap_or("上游报错，没有说明原因"));
+                flow.fail(why.unwrap_or("The upstream reported an error without a reason"));
             }
             "error" => {
                 let why = data.str("message").or_else(|| chat::message_of(data));
-                flow.fail(why.unwrap_or("上游报错，没有说明原因"));
+                flow.fail(why.unwrap_or("The upstream reported an error without a reason"));
             }
             // 下面这些只是同一内容的另一种报告。
             "response.queued"
@@ -599,7 +601,7 @@ impl Reader for Upstream {
             return Err(message.to_owned());
         }
         if !matches!(data.get("output").map(|n| &n.kind), Some(Kind::List(_))) {
-            return Err("上游的回复里没有 output".into());
+            return Err(elaina_plugin::said!("no_output").to_string());
         }
         flow.start(data.str("id").unwrap_or_default(), data.str("model").unwrap_or_default());
         for (index, item) in (0..).zip(data.list("output")) {

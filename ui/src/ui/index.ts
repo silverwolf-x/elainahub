@@ -4,13 +4,13 @@ export { Brand, Client, effortPill, FilterChip, Pill, type PillSpec, type Protoc
 export { Button, type ButtonProps, CopyButton, copyText, IconButton } from "./Button";
 export { Bar, Card, Dots, Empty } from "./Card";
 export { type Option, Segmented, Select } from "./Choice";
-export { type Column, DataTable } from "./DataTable";
+export { type Column, DataTable, pickAll, SelectBar } from "./DataTable";
 export { Checkbox, Field, PressArea, SearchField, Switch, TextField } from "./Field";
 export { BrandMark, Icon, type IconName } from "./Icon";
-export { type Change, Changes, Label, Metric, Section, Segments, type StatItem, Stats, Tap } from "./Line";
+export { type Change, Changes, Label, Metric, Section, Segments, statColumns, type StatItem, Stats, Tap } from "./Line";
 export { Confirm, Dialog, Drawer } from "./Overlay";
 export { tip } from "./Tip";
-export { toast, Toaster } from "./Toast";
+export { complain, toast, Toaster } from "./Toast";
 export type { PillTone, Tone } from "./tokens";
 export { PILL_HANG, REQUEST_COLUMN, REQUEST_SIZE } from "./widths";
 

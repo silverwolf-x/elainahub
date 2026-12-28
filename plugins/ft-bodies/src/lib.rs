@@ -35,8 +35,8 @@ struct Saved {
 }
 
 fn settings(text: &str) -> Result<i64, String> {
-    let all: Json = serde_json::from_str(text).map_err(|e| format!("设置读不懂：{e}"))?;
-    Ok(all["max_mb"].as_i64().ok_or("设置里没有 max_mb")? << 20)
+    let all: Json = serde_json::from_str(text).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
+    Ok(all["max_mb"].as_i64().ok_or(elaina_plugin::said!("setting_missing").to_string())? << 20)
 }
 
 /// 界面给的请求编号，数字或文字都行。空的参数返回 0。
@@ -44,12 +44,12 @@ fn wanted(args: &str) -> Result<i64, String> {
     if args.trim().is_empty() {
         return Ok(0);
     }
-    let all: Json = serde_json::from_str(args).map_err(|e| format!("参数读不懂：{e}"))?;
+    let all: Json = serde_json::from_str(args).map_err(|e| elaina_plugin::said!("args_bad", detail = e.to_string()).to_string())?;
     let id = &all["request"];
     if all.is_null() || id.is_null() {
         return Ok(0);
     }
-    id.as_i64().or_else(|| id.as_str()?.parse().ok()).ok_or_else(|| "request 要写请求编号".into())
+    id.as_i64().or_else(|| id.as_str()?.parse().ok()).ok_or_else(|| elaina_plugin::said!("request_missing").to_string())
 }
 
 fn unpack(data: &Value<'_>, raw_len: i64) -> Result<String, String> {
@@ -57,10 +57,10 @@ fn unpack(data: &Value<'_>, raw_len: i64) -> Result<String, String> {
         Value::Text(text) => Ok(text.text().unwrap_or_default().to_owned()),
         Value::Blob(packed) => {
             let room = usize::try_from(raw_len).unwrap_or(0);
-            let raw = xpress::unpack(packed.bytes().unwrap_or_default(), room).map_err(|e| format!("解压失败：{e}"))?;
+            let raw = xpress::unpack(packed.bytes().unwrap_or_default(), room).map_err(|e| elaina_plugin::said!("unzip_failed", detail = e.to_string()).to_string())?;
             Ok(String::from_utf8_lossy(&raw).into_owned())
         }
-        _ => Err("已删除".into()),
+        _ => Err(elaina_plugin::said!("deleted").to_string()),
     }
 }
 
@@ -83,7 +83,7 @@ impl Bodies {
         let mut state = if text.ends_with('…') { TRUNCATED } else { 0 };
         let packed = if text.len() < SMALL { Ok(None) } else { xpress::pack(text.as_bytes()) };
         let packed = packed.unwrap_or_else(|e| {
-            self.host.note(2, &format!("压缩正文失败，存了原文：{e}"));
+            self.host.note(2, &elaina_plugin::said!("zip_failed", detail = e.to_string()).to_string());
             state |= UNPACKED;
             None
         });
@@ -112,7 +112,7 @@ impl Bodies {
         let gone = self.erase(sql, &[(*self.max_bytes.get()).into(), PAGE.into()], out)?;
         if gone > 0 {
             self.grown.store(true, Relaxed);
-            self.host.note(0, &format!("超过上限，删了最旧的 {gone} 份正文"));
+            self.host.note(0, &elaina_plugin::said!("trimmed", gone = gone).to_string());
         }
         Ok(())
     }
@@ -129,7 +129,7 @@ impl Bodies {
         let mut all = Vec::new();
         self.host.select(sql, &[request.into()], |row| {
             let int = |at: usize| row.get(at).and_then(Value::int).unwrap_or(0);
-            let text = row.get(3).map_or(Err("少一列".into()), |data| unpack(data, int(1)));
+            let text = row.get(3).map_or(Err(elaina_plugin::said!("column_missing").to_string()), |data| unpack(data, int(1)));
             all.push(Saved { kind: int(0), raw_len: int(1), state: int(2), text });
         })?;
         let item = |s: Saved| {

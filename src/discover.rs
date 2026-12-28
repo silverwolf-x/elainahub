@@ -1,5 +1,5 @@
 //! 渠道预设，和按地址加密钥认出上游的协议、模型。不在请求路径上。
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -7,14 +7,17 @@ use bytes::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use crate::config::Channel;
+use crate::compact;
+use crate::config::{Channel, private_url};
 use crate::ledger::{self, Payer};
 use crate::now_ms;
 use crate::parse::usage_of;
 use crate::relay::Log;
-use crate::types::{Availability, Discovery, Endpoint, Fault, Protocol, Quota, Usage, UsageState};
+use crate::said::{self, Said};
+use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState};
 use crate::upstream::HttpClient;
 
 mod embedded {
@@ -45,7 +48,8 @@ pub struct Prefixes {
 #[serde(default, deny_unknown_fields)]
 pub struct Preset {
     pub id: String,
-    pub name: String,
+    /// 一个写法，或者按语言给几份，写法同插件清单。
+    pub name: Value,
     pub base_url: String,
     /// 域名以它结尾就是这一家。
     pub hosts: Vec<String>,
@@ -65,9 +69,75 @@ pub struct Preset {
     pub endpoints: Prefixes,
     /// 转换插件要知道的怪癖。
     pub quirks: Map<String, Value>,
+    /// 这家后端对生成请求正文的硬要求。
+    pub forced: Forced,
+}
+
+/// 正文顶层必须是什么样。
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Forced {
+    pub set: Map<String, Value>,
+    pub drop: Vec<String>,
+    /// 客户端没给才补的值。
+    pub default: Map<String, Value>,
+    /// 这个字段没给时，填客户端请求头里带来的会话编号；没带就不写。
+    pub session: String,
+    /// 这个字段是字符串时，包成只有一条 user 消息的列表。
+    pub as_message: String,
+}
+
+impl Forced {
+    /// 改成合要求的正文；本来就合要求时是 `None`，原文一个字节都不动。读不懂的也原样发，由上游报错。
+    /// 时间和空间 O(正文字节数)。
+    pub(crate) fn apply(&self, body: &[u8], session: Option<&[u8]>) -> Option<Vec<u8>> {
+        let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
+        let mut changed = false;
+        for key in &self.drop {
+            changed |= all.remove(key).is_some();
+        }
+        for (key, value) in &self.set {
+            let wanted = value.to_string();
+            if all.get(key).is_none_or(|old| old.get() != wanted) {
+                all.insert(key.clone(), RawValue::from_string(wanted).ok()?);
+                changed = true;
+            }
+        }
+        for (key, value) in &self.default {
+            if !all.contains_key(key) {
+                all.insert(key.clone(), RawValue::from_string(value.to_string()).ok()?);
+                changed = true;
+            }
+        }
+        // 原字符串带着引号和转义整段嵌进去，不解码再编码。
+        if let Some(old) = all.get_mut(&self.as_message)
+            && old.get().starts_with('"')
+        {
+            let text = old.get();
+            let list = format!(r#"[{{"type":"message","role":"user","content":[{{"type":"input_text","text":{text}}}]}}]"#);
+            *old = RawValue::from_string(list).ok()?;
+            changed = true;
+        }
+        // 上游对缓存键限长 64，超长的宁可不写。
+        let id = session.and_then(|id| std::str::from_utf8(id).ok()).filter(|id| id.len() <= 64);
+        if let Some(id) = id
+            && !self.session.is_empty()
+            && !all.contains_key(&self.session)
+        {
+            all.insert(self.session.clone(), RawValue::from_string(Value::from(id).to_string()).ok()?);
+            changed = true;
+        }
+        if changed { serde_json::to_vec(&all).ok() } else { None }
+    }
 }
 
 impl Preset {
+    /// 这种语言下的名字，没有就退到英文、默认语言，和网关自己的话同一条规矩。
+    pub fn name_in(&self, language: &str) -> &str {
+        let pick = || [language, "en", said::DEFAULT].iter().find_map(|one| self.name.get(one)?.as_str());
+        self.name.as_str().or_else(pick).unwrap_or_default()
+    }
+
     pub fn prefix(&self, protocol: Protocol) -> &str {
         match protocol {
             Protocol::Chat => &self.endpoints.chat,
@@ -101,7 +171,10 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
 const HIDDEN_TOKEN_THRESHOLD: u32 = 100;
 
-const KNOWN_SUFFIXES: [&str; 6] = ["/chat/completions", "/responses", "/messages", "/models", "/v1", "/v1beta"];
+/// 完整端点的结尾，长的在前。
+const ENDPOINT_SUFFIXES: [&str; 6] =
+    ["/chat/completions", "/completions", "/responses", "/messages", "/embeddings", "/models"];
+const VERSION_SUFFIXES: [&str; 2] = ["/v1", "/v1beta"];
 const STATUS_RULES: [(u16, Verdict); 4] =
     [(401, Verdict::BadKey), (404, Verdict::No), (405, Verdict::No), (501, Verdict::No)];
 const REQUIRED_FIELDS: [&str; 5] = ["model", "messages", "input", "contents", "max_tokens"];
@@ -150,21 +223,21 @@ impl Reply {
     }
 
     /// 只说回了什么，不带上游的原话。
-    fn brief(&self) -> String {
-        let page = if is_html(&self.content_type, &self.body) { " 的网页" } else { "" };
-        format!("HTTP {}{page}", self.status)
+    fn brief(&self) -> Said {
+        let page = is_html(&self.content_type, &self.body);
+        Said::new(if page { "detect.page" } else { "detect.http" }).with("status", self.status)
     }
 
     pub(crate) fn json(&self) -> Option<Value> {
         serde_json::from_slice(&self.body).ok()
     }
 
-    pub(crate) fn describe(&self, key: &str) -> String {
+    pub(crate) fn describe(&self, key: &str) -> Said {
         if (300..400).contains(&self.status) {
-            return format!("HTTP {} 跳转到别处，请检查地址", self.status);
+            return Said::new("detect.redirect").with("status", self.status);
         }
         if is_html(&self.content_type, &self.body) {
-            return format!("HTTP {} 返回网页", self.status);
+            return self.brief();
         }
         let message = self.json().and_then(|v| {
             ["/error/message", "/error", "/message", "/detail"]
@@ -175,9 +248,9 @@ impl Reply {
             Some(m) => {
                 let shown = if key.is_empty() { m } else { m.replace(key, "***") };
                 let short: String = shown.chars().take(80).collect();
-                format!("HTTP {}：{short}", self.status)
+                Said::new("detect.http_said").with("status", self.status).with("detail", short)
             }
-            None => format!("HTTP {}", self.status),
+            None => self.brief(),
         }
     }
 }
@@ -186,13 +259,13 @@ pub(crate) struct Failure {
     connect: bool,
     /// 没连上是因为这个代理。
     proxy: Option<String>,
-    pub(crate) message: String,
+    pub(crate) message: Said,
 }
 
 type Sent = Result<Reply, Failure>;
 
 fn bad_url() -> Failure {
-    Failure { connect: false, proxy: None, message: "地址里有不能用的字符".to_owned() }
+    Failure { connect: false, proxy: None, message: Said::new("detect.address_chars") }
 }
 
 /// 花钱的要带 `log`。
@@ -233,18 +306,38 @@ pub(crate) fn auth_headers(protocol: Protocol, key: &str) -> HeaderMap {
     parsed.collect()
 }
 
-/// 整理好的地址和它的主机名。
-pub(crate) fn normalize(input: &str) -> Result<(String, String), String> {
+/// 整理好的地址和它的主机名。不带协议时本机和内网用 http，其余用 https；结尾的版本段和完整端点去掉。
+pub(crate) fn normalize(input: &str) -> Result<(String, String), Said> {
+    tidy(input, &VERSION_SUFFIXES)
+}
+
+/// 手写的接口地址：和 `normalize` 一样，但版本段保留。
+pub(crate) fn normalize_endpoint(input: &str) -> Result<(String, String), Said> {
+    tidy(input, &[])
+}
+
+fn tidy(input: &str, versions: &[&str]) -> Result<(String, String), Said> {
     let trimmed = input.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err("地址不能为空".to_owned());
+        return Err(Said::new("error.address_missing"));
     }
     if trimmed.contains(['?', '#']) {
-        return Err("地址不能带查询参数或 #".to_owned());
+        return Err(Said::new("detect.address_query"));
     }
-    let mut base = if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
+    let mut base = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        let plain = format!("http://{trimmed}");
+        if private_url(&plain) { plain } else { format!("https://{trimmed}") }
+    };
+    // Gemini 的完整端点带模型名：`/models/{模型}:generateContent`。
+    if let Some(at) = base.rfind("/models/")
+        && base[at + "/models/".len()..].split_once(':').is_some_and(|(_, verb)| verb.ends_with("Content"))
+    {
+        base.truncate(at);
+    }
     let authority_start = base.find("://").map_or(0, |i| i + 3);
-    while let Some(rest) = KNOWN_SUFFIXES.iter().find_map(|s| base.strip_suffix(s)) {
+    while let Some(rest) = ENDPOINT_SUFFIXES.iter().chain(versions).find_map(|s| base.strip_suffix(s)) {
         let rest = rest.trim_end_matches('/');
         if rest.len() <= authority_start {
             break;
@@ -252,17 +345,17 @@ pub(crate) fn normalize(input: &str) -> Result<(String, String), String> {
         let keep = rest.len();
         base.truncate(keep);
     }
-    let uri: Uri = base.parse().map_err(|_| "地址的写法不对，应该像 https://api.example.com".to_owned())?;
+    let uri: Uri = base.parse().map_err(|_| Said::new("detect.address_form"))?;
     // The address is stored and shown in clear text, so a password must not hide in it.
     if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
-        return Err("地址里不能带用户名或密码".to_owned());
+        return Err(Said::new("config.url_login"));
     }
     match (uri.scheme_str(), uri.host()) {
         (Some("http" | "https"), Some(host)) if !host.is_empty() => {
             let host = host.to_ascii_lowercase();
             Ok((base, host))
         }
-        _ => Err("地址无效：只支持 http 和 https".to_owned()),
+        _ => Err(Said::new("config.url_scheme")),
     }
 }
 
@@ -289,41 +382,48 @@ fn parse_models(value: &Value) -> Option<Vec<String>> {
 /// 没检测成的原因。
 pub(crate) struct Broken {
     pub(crate) cause: Fault,
-    pub(crate) why: String,
+    pub(crate) why: Said,
     /// 超时、连不上、上游出错这类，过一会儿可能就好。地址或密钥不对就不是。
     pub(crate) again: bool,
 }
 
 impl Broken {
     /// 过一会儿再试。
-    pub(crate) fn later(cause: Fault, why: String) -> Broken {
-        Broken { cause, why, again: true }
+    pub(crate) fn later(cause: Fault, why: impl Into<Said>) -> Broken {
+        Broken { cause, why: why.into(), again: true }
     }
 
     /// 再试也一样，要等人改。
-    pub(crate) fn fixed(cause: Fault, why: impl Into<String>) -> Broken {
-        Broken { cause, why: why.into(), again: false }
+    pub(crate) fn fixed(cause: Fault, why: Said) -> Broken {
+        Broken { cause, why, again: false }
     }
 
-    fn unreachable(proxy: Option<String>, why: &str) -> Broken {
-        Broken::later(proxy.map_or(Fault::Unreachable, Fault::Proxy), format!("无法连接上游：{why}"))
+    fn unreachable(proxy: Option<String>, why: Said) -> Broken {
+        Broken::later(proxy.map_or(Fault::Unreachable, Fault::Proxy), Said::new("detect.unreachable").with("why", why))
     }
 }
 
-impl From<Broken> for String {
-    fn from(broken: Broken) -> String {
+impl From<Broken> for Said {
+    fn from(broken: Broken) -> Said {
         broken.why
+    }
+}
+
+/// 同样的话只留一句。
+fn add(all: &mut Vec<Said>, one: Said) {
+    if !all.contains(&one) {
+        all.push(one);
     }
 }
 
 struct ModelList {
     models: Vec<String>,
     versioned: bool,
-    problem: Option<String>,
+    problem: Option<Said>,
     /// 列表没拿到，但只是暂时的：超时、限流或上游出错。
-    flaky: Option<String>,
+    flaky: Option<Said>,
     /// 几个地址各回了什么。
-    said: BTreeSet<String>,
+    said: Vec<Said>,
     rejected: bool,
     responded: bool,
 }
@@ -347,7 +447,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         versioned: ends_with_version(base),
         problem: None,
         flaky: None,
-        said: BTreeSet::new(),
+        said: Vec::new(),
         rejected: false,
         responded: false,
     };
@@ -370,11 +470,11 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
                     out.said.clear();
                     return Ok(out);
                 }
-                out.said.insert(reply.brief());
+                add(&mut out.said, reply.brief());
                 if reply.truncated {
-                    "响应超过 4 MiB".to_owned()
+                    Said::new("detect.too_big")
                 } else if reply.ok() {
-                    "不是模型列表".to_owned()
+                    Said::new("detect.not_models")
                 } else {
                     reply.describe(key)
                 }
@@ -399,9 +499,34 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         out.flaky = None;
     }
     match unreachable {
-        Some((proxy, message)) if !out.responded => Err(Broken::unreachable(proxy, &message)),
+        Some((proxy, message)) if !out.responded => Err(Broken::unreachable(proxy, message)),
         _ => Ok(out),
     }
+}
+
+/// 只有登录账号的渠道读不到模型列表和接口，按账号种类定它走哪个官方接口；别的渠道是空的。
+pub(crate) fn login_protocol(channel: &Channel) -> Option<Protocol> {
+    if !channel.discovery.models.is_empty() || channel.accounts.iter().any(|a| a.kind == AccountKind::ApiKey) {
+        return None;
+    }
+    match channel.accounts.first()?.kind {
+        AccountKind::Codex => Some(Protocol::Responses),
+        AccountKind::Claude => Some(Protocol::Messages),
+        AccountKind::ClientLogin if channel.preset == "anthropic" => Some(Protocol::Messages),
+        AccountKind::ClientLogin => Some(Protocol::Responses),
+        AccountKind::ApiKey => None,
+    }
+}
+
+/// 这个渠道列出哪些型号：读到的列表，只有登录账号的用预设的 `login_names`。
+/// 只管列出和挑测试模型，选路放行仍看 `channel.discovery`，没列出的官方模型照样能请求。
+pub(crate) fn listed_models(channel: &Channel) -> &[String] {
+    let id = match login_protocol(channel) {
+        None => return &channel.discovery.models,
+        Some(Protocol::Responses) => "codex",
+        Some(_) => "anthropic",
+    };
+    preset(id).map(|p| p.login_names.as_slice()).unwrap_or_default()
 }
 
 /// 做测试用的模型：价表认识的里面挑最便宜的，都没有价钱才按名字挑。O(型号数)。
@@ -468,9 +593,9 @@ fn prefixes(protocol: Protocol, base: &str, versioned: bool) -> Vec<String> {
 struct Candidate {
     prefix: String,
     verdict: Verdict,
-    note: String,
-    /// 回了什么。没有回应时是空串。
-    said: String,
+    note: Said,
+    /// 回了什么。
+    said: Option<Said>,
 }
 
 struct Probed {
@@ -496,15 +621,15 @@ async fn probe(
                 Ok(reply) => {
                     let verdict = classify(reply.status, &reply.content_type, &reply.body);
                     let note = match verdict {
-                        Verdict::Yes => "接口校验了请求字段".to_owned(),
-                        Verdict::BadKey => "该端点拒绝了密钥".to_owned(),
+                        Verdict::Yes => Said::new("detect.checked"),
+                        Verdict::BadKey => Said::new("detect.key_refused"),
                         Verdict::No | Verdict::Unsure => reply.describe(key),
                     };
-                    (Candidate { prefix, verdict, note, said: reply.brief() }, true)
+                    (Candidate { prefix, verdict, note, said: Some(reply.brief()) }, true)
                 }
                 Err(failure) => {
                     let note = failure.message;
-                    (Candidate { prefix, verdict: Verdict::Unsure, note, said: String::new() }, false)
+                    (Candidate { prefix, verdict: Verdict::Unsure, note, said: None }, false)
                 }
             }
         }
@@ -564,10 +689,14 @@ pub(crate) async fn ask(
     client: &HttpClient,
     (protocol, prefix, model): (Protocol, &str, &str),
     (text, most): (&str, u32),
+    // 关掉或调低推理的字段，上游不认就去掉。
+    off: Option<(&str, Value)>,
+    // 后端对正文的硬要求；要求流式时把事件流拼回一段回复。
+    forced: Option<&Forced>,
     apply: Apply<'_>,
 ) -> Asked {
     let messages = json!([{"role": "user", "content": text}]);
-    let body = match protocol {
+    let mut body = match protocol {
         Protocol::Chat | Protocol::Messages => json!({"model": model, "messages": messages, "max_tokens": most}),
         Protocol::Responses => json!({"model": model, "input": text, "max_output_tokens": most}),
         Protocol::Gemini => json!({
@@ -596,11 +725,21 @@ pub(crate) async fn ask(
     }
     let (url, headers) = (&url, &headers);
     let post = |body: Value| async move {
-        let bytes = Bytes::from(body.to_string());
+        let mut bytes = Bytes::from(body.to_string());
+        if let Some(fixed) = forced.and_then(|f| f.apply(&bytes, None)) {
+            bytes = fixed.into();
+        }
         let mut headers = headers.clone();
         crate::outgoing::wire_headers(url, Some(bytes.len() as u64), &mut headers);
         let mut log = payer.open(protocol, &url[prefix.len()..], model, &headers, &bytes);
-        let sent = exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
+        let mut sent = exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
+        if let Ok(reply) = &mut sent
+            && reply.ok()
+            && forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true))
+            && let Some(whole) = compact::whole(&reply.body)
+        {
+            reply.body = whole.into();
+        }
         let (id, outcome) = (log.record().req.id, log.record().outcome);
         let this = log.this();
         let (usage, state) = usage_of(this, outcome);
@@ -614,19 +753,46 @@ pub(crate) async fn ask(
             duration_ms: this.duration_ms,
         }
     };
-    let asked = post(body).await;
-    // Some models reject the usual output limit field; retry once in the form they accept.
-    let rejects = |field: &str| {
-        let refused = asked.sent.as_ref().ok().filter(|reply| reply.status == 400);
-        refused.is_some_and(|reply| String::from_utf8_lossy(&reply.body).contains(field))
-    };
-    match protocol {
-        Protocol::Chat if rejects("max_completion_tokens") => {
-            post(json!({"model": model, "messages": messages, "max_completion_tokens": most})).await
+    // Gemini 的推理开关在 generationConfig 里面。
+    let inner = |body: &mut Value, key: &str, value: Option<Value>| -> Option<Value> {
+        let at = if protocol == Protocol::Gemini { &mut body["generationConfig"] } else { body };
+        let fields = at.as_object_mut()?;
+        match value {
+            Some(value) => fields.insert(key.to_owned(), value),
+            None => fields.remove(key),
         }
-        Protocol::Responses if rejects("max_output_tokens") => post(json!({"model": model, "input": text})).await,
-        _ => asked,
+    };
+    let mut on = off.map(|(key, value)| {
+        inner(&mut body, key, Some(value));
+        key
+    });
+    let mut asked = post(body.clone()).await;
+    // Some models reject the usual output limit field or the reasoning switch; each is fixed once.
+    for _ in 0..2 {
+        let Some(reply) = asked.sent.as_ref().ok().filter(|reply| reply.status == 400) else { break };
+        let why = String::from_utf8_lossy(&reply.body).into_owned();
+        let fields = body.as_object_mut();
+        if protocol == Protocol::Chat
+            && why.contains("max_completion_tokens")
+            && let Some(fields) = fields
+            && fields.remove("max_tokens").is_some()
+        {
+            fields.insert("max_completion_tokens".to_owned(), most.into());
+        } else if protocol == Protocol::Responses
+            && why.contains("max_output_tokens")
+            && body.as_object_mut().and_then(|fields| fields.remove("max_output_tokens")).is_some()
+        {
+            // 去掉就行，让上游用它自己的上限。
+        } else if (why.contains("thinking") || why.contains("reasoning"))
+            && let Some(key) = on.take()
+        {
+            inner(&mut body, key, None);
+        } else {
+            break;
+        }
+        asked = post(body.clone()).await;
     }
+    asked
 }
 
 async fn generate(
@@ -638,12 +804,14 @@ async fn generate(
     key: &str,
 ) -> Asked {
     let apply = |protocol, headers: &mut HeaderMap| headers.extend(auth_headers(protocol, key));
-    ask(payer, client, (protocol, prefix, model), ("hi", 16), &apply).await
+    ask(payer, client, (protocol, prefix, model), ("hi", 16), None, None, &apply).await
 }
 
 struct Resolved {
     endpoint: Endpoint,
     asked: Option<Asked>,
+    /// 没确认下来只因为试发回了 401 或 403。
+    denied: bool,
 }
 
 async fn resolve(
@@ -654,33 +822,38 @@ async fn resolve(
     model: Option<&str>,
     key: &str,
 ) -> Resolved {
-    let done = |status, prefix: &str, reason: String, asked| Resolved {
+    let done = |status, prefix: &str, reason: Said, asked| Resolved {
         endpoint: Endpoint { protocol, status, prefix: prefix.to_owned(), reason, manual: false },
         asked,
+        denied: false,
     };
     if let Some(c) = probed.candidates.iter().find(|c| c.verdict == Verdict::Yes) {
         return done(Availability::Yes, &c.prefix, c.note.clone(), None);
     }
-    let mut unknown: Option<(&str, String)> = None;
-    let mut refused: Option<(&str, String)> = None;
+    let mut unknown: Option<(&str, Said)> = None;
+    let mut refused: Option<(&str, Said)> = None;
+    let mut denied: Option<(&str, Said)> = None;
     for candidate in &probed.candidates {
         let prefix = candidate.prefix.as_str();
         if candidate.verdict != Verdict::Unsure {
             continue;
         }
         let Some(model) = model else {
-            unknown.get_or_insert((prefix, format!("无可用模型名，未确认（{}）", candidate.note)));
+            unknown.get_or_insert((prefix, Said::new("detect.unconfirmed").with("why", candidate.note.clone())));
             continue;
         };
         let asked = generate(payer, client, protocol, prefix, model, key).await;
         match &asked.sent {
             Ok(reply) if reply.ok() => {
-                let reason = format!("试发请求成功（{model}）");
+                let reason = Said::new("detect.tried").with("model", model);
                 return done(Availability::Yes, prefix, reason, Some(asked));
             }
             // 密钥、余额和限流的问题说明不了支不支持这个协议。
             Ok(reply) if (200..500).contains(&reply.status) && !matches!(reply.status, 401..=403 | 408 | 429) => {
                 refused.get_or_insert((prefix, reply.describe(key)));
+            }
+            Ok(reply) if matches!(reply.status, 401 | 403) => {
+                denied.get_or_insert((prefix, reply.describe(key)));
             }
             Ok(reply) => {
                 unknown.get_or_insert((prefix, reply.describe(key)));
@@ -693,28 +866,28 @@ async fn resolve(
     if let Some((prefix, reason)) = unknown {
         return done(Availability::Unknown, prefix, reason, None);
     }
+    if let Some((prefix, reason)) = denied {
+        return Resolved { denied: true, ..done(Availability::Unknown, prefix, reason, None) };
+    }
     if let Some((prefix, reason)) = refused {
         return done(Availability::No, prefix, reason, None);
     }
     match probed.candidates.first() {
         Some(c) => done(Availability::No, &c.prefix, c.note.clone(), None),
-        None => done(Availability::No, "", "没有可探测的地址".to_owned(), None),
+        None => done(Availability::No, "", Said::new("detect.no_address"), None),
     }
 }
 
-/// 读一次余额，写成账号页能显示的一行。查不到时写原因。
-async fn balance_quota(client: &HttpClient, base: &str, key: &str) -> Vec<Quota> {
-    let found = crate::balance::read(client, base, key, "").await;
-    let label = match found.currency.as_str() {
-        "" => "账户余额".to_owned(),
-        currency => format!("账户余额 · {currency}"),
-    };
-    let value = match (found.error, found.left) {
-        (Some(error), _) => format!("查不到：{error}"),
-        (None, Some(left)) => format!("{left:.2}"),
-        (None, None) => "不限".to_owned(),
-    };
-    vec![Quota { label, value }]
+/// 读一次余额，写成一句话。查不到时写原因。
+async fn balance_quota(client: &HttpClient, base: &str, key: &str) -> Vec<Said> {
+    let found = crate::balance::left(client, base, key, "").await;
+    vec![match (found.error, found.left) {
+        (Some(error), _) => Said::new("balance.unread").with("why", error),
+        (None, Some(left)) => {
+            Said::new("balance.left").with("left", format!("{left:.2}")).with("currency", found.currency)
+        }
+        (None, None) => Said::new("balance.unlimited"),
+    }]
 }
 
 /// 先看域名，再看模型名。认不出是 `other`。
@@ -738,7 +911,7 @@ pub(crate) async fn check_key(
     channel: &Channel,
     payer: &Payer<'_>,
     apply: Apply<'_>,
-) -> (Result<String, String>, Option<(String, String, Reply)>) {
+) -> (Result<Said, Said>, Option<(String, String, Reply)>) {
     let mut answered = None;
     let result = probe_key(client, channel, payer, apply, &mut answered).await;
     (result, answered)
@@ -751,13 +924,13 @@ async fn probe_key(
     payer: &Payer<'_>,
     apply: Apply<'_>,
     answered: &mut Option<(String, String, Reply)>,
-) -> Result<String, String> {
+) -> Result<Said, Said> {
     let own = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No && !e.prefix.is_empty());
     let own = own.map(|e| (e.protocol, e.prefix.trim_end_matches('/')));
     let default =
         preset(&channel.preset).into_iter().flat_map(|p| Protocol::ALL.map(|protocol| (protocol, p.prefix(protocol))));
-    let (protocol, prefix) =
-        own.chain(default).find(|(_, prefix)| !prefix.is_empty()).ok_or("这个渠道还没有可用的地址，请先检测")?;
+    let usable = own.chain(default).find(|(_, prefix)| !prefix.is_empty());
+    let (protocol, prefix) = usable.ok_or_else(|| Said::new("detect.no_base"))?;
     let headers = |keyed: bool| {
         let mut headers = HeaderMap::new();
         if protocol == Protocol::Messages {
@@ -779,21 +952,21 @@ async fn probe_key(
     let picked = pick_model(protocol, models, &price).or_else(aliased);
     // 模型列表回 401 时还有模型可试，就试发一次：和真实请求同一个接口，有的上游只是不让读列表。
     if with.status == 401 && picked.is_none() {
-        let why = format!("密钥被拒绝：{}", with.describe(""));
+        let why = Said::new("detect.key_rejected").with("why", with.describe(""));
         *answered = Some((prefix.to_owned(), String::new(), with));
         return Err(why);
     }
     if with.ok() && without.is_ok_and(|reply| matches!(reply.status, 401 | 403)) {
         *answered = Some((prefix.to_owned(), String::new(), with));
-        return Ok("密钥可用。只读了模型列表，没有计费".into());
+        return Ok(Said::new("detect.key_ok"));
     }
-    let model = picked.ok_or("这个渠道没有模型可以试，请先检测")?;
-    let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), apply).await;
+    let model = picked.ok_or_else(|| Said::new("detect.no_model"))?;
+    let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), None, None, apply).await;
     let reply = asked.sent.map_err(|f| f.message)?;
     let result = if reply.ok() {
-        Ok(format!("密钥可用。试发一次 {model} 成功，用时 {} 毫秒", reply.latency_ms))
+        Ok(Said::new("detect.key_tried").with("model", model).with("ms", reply.latency_ms))
     } else {
-        Err(format!("试发 {model} 失败：{}", reply.describe("")))
+        Err(Said::new("detect.key_failed").with("model", model).with("why", reply.describe("")))
     };
     *answered = Some((prefix.to_owned(), model.to_owned(), reply));
     result
@@ -804,15 +977,16 @@ pub(crate) async fn discover(
     client: &HttpClient,
     base_url: &str,
     key: &str,
+    old: Option<&Discovery>,
     early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
     let (base, host) = normalize(base_url).map_err(|why| Broken::fixed(Fault::Address, why))?;
     let key = key.trim();
     if key.is_empty() {
-        return Err(Broken::fixed(Fault::Key, "密钥不能为空"));
+        return Err(Broken::fixed(Fault::Key, Said::new("error.key_missing")));
     }
     if HeaderValue::from_str(key).is_err() {
-        return Err(Broken::fixed(Fault::Key, "密钥含有非法字符"));
+        return Err(Broken::fixed(Fault::Key, Said::new("login.key_chars")));
     }
 
     let list = list_models(client, &base, key).await?;
@@ -828,7 +1002,8 @@ pub(crate) async fn discover(
     );
     let probes = [&p_chat, &p_responses, &p_messages, &p_gemini];
     if !list.responded && !probes.iter().any(|p| p.responded) {
-        return Err(Broken::unreachable(None, &list.problem.unwrap_or_default()));
+        let why = list.problem.unwrap_or_else(|| Said::new("upstream.network"));
+        return Err(Broken::unreachable(None, why));
     }
 
     let (r_chat, r_responses, r_messages, r_gemini) = tokio::join!(
@@ -843,22 +1018,55 @@ pub(crate) async fn discover(
     let key_refused = list.rejected || probes.iter().any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
     let confirmed = resolved.iter().any(|r| r.endpoint.status == Availability::Yes);
     if key_refused && !confirmed {
-        return Err(Broken::fixed(Fault::Key, "密钥无效：上游返回 401"));
+        return Err(Broken::fixed(Fault::Key, Said::new("detect.key_invalid")));
     }
     // 没有模型就没有试发过，再试不花钱。
-    let flaky = || list.flaky.as_ref().map(|why| Broken::later(Fault::List, format!("读不到模型列表：{why}")));
+    let flaky = || {
+        let why = list.flaky.clone()?;
+        Some(Broken::later(Fault::List, Said::new("detect.list_failed").with("why", why)))
+    };
     // 有端点没模型的渠道什么模型都接。接口一个都没确认时不能先交出去，否则会抢走别的渠道的请求。
     if !confirmed && let Some(broken) = flaky() {
         return Err(broken);
     }
+    // 同一把密钥别的接口能用，这个却回 401、403：这把密钥用不了这个接口。
+    if confirmed {
+        for r in resolved.iter_mut().filter(|r| r.denied) {
+            r.endpoint.status = Availability::No;
+        }
+    }
 
     if models.is_empty() && resolved.iter().all(|r| r.endpoint.status == Availability::No) {
-        let join = |said: BTreeSet<String>| said.into_iter().collect::<Vec<_>>().join("、");
-        let listed = if list.said.is_empty() { "是空的".to_owned() } else { format!("回了 {}", join(list.said)) };
-        let probed = join(probes.iter().flat_map(|p| p.candidates.iter().map(|c| c.said.clone())).collect());
-        let why =
-            format!("这个地址没有能用的接口，模型列表{listed}，各接口回了 {probed}。请检查路径，例如要不要带 /v1");
-        return Err(Broken::later(Fault::Address, why));
+        let mut probed = Vec::new();
+        for said in probes.iter().flat_map(|p| p.candidates.iter().filter_map(|c| c.said.clone())) {
+            add(&mut probed, said);
+        }
+        let why = if list.said.is_empty() {
+            Said::new("detect.nothing")
+        } else {
+            Said::new("detect.nothing_listed").with("listed", list.said)
+        };
+        return Err(Broken::later(Fault::Address, why.with("probed", probed)));
+    }
+
+    if let Some(old) = old {
+        // 原来有模型，这次一个都没拿到：整次算失败，旧数据不动。
+        if models.is_empty() && !old.models.is_empty() {
+            let why = list.problem.clone().unwrap_or_else(|| Said::new("detect.list_empty"));
+            return Err(Broken::later(Fault::List, Said::new("detect.list_failed").with("why", why)));
+        }
+        // 原来能用的接口这次没问出结果（超时、限流、上游出错），留着旧的并说明原因。
+        for r in &mut resolved {
+            let same = |e: &&Endpoint| e.protocol == r.endpoint.protocol && e.status == Availability::Yes;
+            let kept = old.endpoints.iter().find(same);
+            if let Some(kept) = kept
+                && r.endpoint.status == Availability::Unknown
+            {
+                let reason = Said::new("detect.kept").with("why", r.endpoint.reason.clone());
+                r.endpoint = Endpoint { reason, ..kept.clone() };
+                r.asked = None;
+            }
+        }
     }
 
     // 端点和模型已经够接请求了，先交出去；余额、延迟和隐藏提示词随后补上。
@@ -888,26 +1096,26 @@ pub(crate) async fn discover(
             (asked, _) => asked,
         };
         let input = asked.as_ref().and_then(Asked::input);
-        match asked.map(|asked| asked.sent) {
+        let failed = match asked.map(|asked| asked.sent) {
             Some(Ok(reply)) if reply.ok() => {
                 latency_ms = Some(reply.latency_ms);
                 hidden_tokens = input.filter(|&n| n > HIDDEN_TOKEN_THRESHOLD);
+                None
             }
-            Some(Ok(reply)) => {
-                let why = reply.describe(key);
-                first.endpoint.reason.push_str(&format!("；试发请求失败：{why}"));
-            }
-            Some(Err(failure)) => {
-                let why = failure.message;
-                first.endpoint.reason.push_str(&format!("；试发请求失败：{why}"));
-            }
-            None => {}
+            Some(Ok(reply)) => Some(reply.describe(key)),
+            Some(Err(failure)) => Some(failure.message),
+            None => None,
+        };
+        if let Some(why) = failed {
+            let say = Said::new("detect.try_failed").with("first", first.endpoint.reason.clone()).with("why", why);
+            first.endpoint.reason = say;
         }
     }
 
     if let Some(problem) = &list.problem {
         for r in &mut resolved {
-            r.endpoint.reason.push_str(&format!("；模型列表不可用：{problem}"));
+            let say = Said::new("detect.no_list").with("first", r.endpoint.reason.clone());
+            r.endpoint.reason = say.with("why", problem.clone());
         }
     }
 

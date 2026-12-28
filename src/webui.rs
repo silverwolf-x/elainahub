@@ -1,4 +1,4 @@
-//! `/new/` 下的新页面：程序旁边 `ui/` 目录里打包好的静态文件，启动时读进内存。
+//! 管理页：程序旁边 `ui/` 目录里打包好的静态文件，启动时读进内存。
 //! 只按表里的名字查，请求路径碰不到磁盘。查找 O(1)，空间是全部文件的字节数。
 use std::collections::HashMap;
 use std::io;
@@ -6,16 +6,16 @@ use std::path::Path;
 
 use bytes::Bytes;
 use hyper::header::{
-    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, HeaderMap, HeaderValue, LOCATION,
-    VARY, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, HeaderMap, HeaderValue, VARY,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Response, StatusCode};
 use percent_encoding::percent_decode_str;
 
 use crate::notice::Notices;
+use crate::said::Said;
 use crate::server::{Body, reply};
 
-const MISSING: &str = "界面文件缺失：请把完整的 ui 目录放在 elainahub.exe 旁边，再重新打开软件。";
 const TEXT: &str = "text/plain; charset=utf-8";
 /// NSH 文档给的严格策略，原样用。
 const POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
@@ -30,51 +30,42 @@ struct Asset {
 }
 
 pub(crate) struct Site {
-    /// 相对 `ui/` 的路径。空表示界面文件没读到。
+    /// 相对 `ui/` 的路径。
     files: HashMap<String, Asset>,
+    /// 界面文件没读到时的提示。
+    missing: Option<Said>,
 }
 
 impl Site {
     pub(crate) fn load(notices: &Notices) -> Site {
-        let files = open().unwrap_or_else(|e| {
-            // 只缺新页面，旧页和转发照常，所以只算提示。
-            notices.raise(
-                "info",
-                "webui",
-                format!("{MISSING}（{e}）"),
-                format!("The UI files are missing; put the whole ui folder next to elainahub.exe and reopen: {e}"),
-            );
-            HashMap::new()
-        });
-        Site { files }
+        match open() {
+            Ok(files) => Site { files, missing: None },
+            Err(e) => {
+                // 只缺页面，转发照常，所以只算提示。
+                let say = Said::new("notice.webui_missing").with("detail", e.to_string());
+                notices.raise("info", "webui", say.clone());
+                Site { files: HashMap::new(), missing: Some(say) }
+            }
+        }
     }
 
-    /// `rest` 是路径里 `/new` 后面的部分。
-    pub(crate) fn get(&self, rest: &str, headers: &HeaderMap) -> Response<Body> {
-        let mut response = self.find(rest, headers);
+    /// 页面的地址都在 `#` 后面，所以路径只对应文件。`None` 表示这个路径不是页面的。
+    pub(crate) fn get(&self, path: &str, headers: &HeaderMap, language: &str) -> Option<Response<Body>> {
+        let name = percent_decode_str(path.strip_prefix('/')?).decode_utf8_lossy();
+        let name = if name.is_empty() { "index.html" } else { &*name };
+        let mut response = match (&self.missing, self.files.get(name)) {
+            (Some(say), _) if name == "index.html" => {
+                reply(StatusCode::SERVICE_UNAVAILABLE, TEXT, say.text(language).into())
+            }
+            (_, asset) => Self::send(asset?, headers),
+        };
         let all = response.headers_mut();
         all.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
         all.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-        response
+        Some(response)
     }
 
-    fn find(&self, rest: &str, headers: &HeaderMap) -> Response<Body> {
-        // 页面里是相对地址，少了末尾的斜杠会取到根上。
-        let Some(name) = rest.strip_prefix('/') else {
-            let mut response = reply(StatusCode::PERMANENT_REDIRECT, TEXT, Bytes::new());
-            response.headers_mut().insert(LOCATION, HeaderValue::from_static("/new/"));
-            return response;
-        };
-        if self.files.is_empty() {
-            return reply(StatusCode::SERVICE_UNAVAILABLE, TEXT, Bytes::from_static(MISSING.as_bytes()));
-        }
-        let name = percent_decode_str(name).decode_utf8_lossy();
-        // 页面自己的深链接（最后一段没有扩展名）回 index.html。
-        let page = !name.rsplit('/').next().unwrap_or_default().contains('.');
-        let found = self.files.get(&*name).or_else(|| page.then(|| self.files.get("index.html")).flatten());
-        let Some(asset) = found else {
-            return reply(StatusCode::NOT_FOUND, TEXT, Bytes::from_static("没有这个文件".as_bytes()));
-        };
+    fn send(asset: &Asset, headers: &HeaderMap) -> Response<Body> {
         let packed = [("br", &asset.br), ("gzip", &asset.gz)]
             .into_iter()
             .find_map(|(coding, body)| body.as_ref().filter(|_| accepts(headers, coding)).map(|body| (coding, body)));
@@ -106,7 +97,7 @@ fn open() -> io::Result<HashMap<String, Asset>> {
     let mut all = HashMap::new();
     read(&root, &root, &mut all)?;
     if !all.contains_key("index.html") {
-        return Err(io::Error::other("ui 目录里没有 index.html"));
+        return Err(io::Error::other("ui/index.html not found"));
     }
     let names: Vec<String> = all.keys().filter(|n| !n.ends_with(".br") && !n.ends_with(".gz")).cloned().collect();
     let pair = |name: String| {

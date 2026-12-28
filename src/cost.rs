@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::{Value as Json, json};
 
 use crate::plugins::Plugins;
+use crate::said::Said;
 use crate::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{RequestView, UsageBy, UsageRow};
 
@@ -198,26 +199,26 @@ pub fn usage(
     Ok(())
 }
 
-/// 插件存的价格说明换成界面上的话，各段用顿号隔开。
-fn spell(note: &str) -> Vec<String> {
+/// 插件存的价格说明编号换成页面能翻译的话。
+fn spell(note: &str) -> Vec<Said> {
     let one = |part: &str| {
         if let Some(date) = part.strip_prefix("late own ") {
-            return format!("事后补算（{date} 的手写价）");
+            return Said::new("bill.late_own").with("date", date);
         }
         if let Some(date) = part.strip_prefix("late ") {
-            return format!("事后补算（{date} 的价表）");
+            return Said::new("bill.late").with("date", date);
         }
         match part {
-            "off-peak" => "低谷价".to_owned(),
-            _ if part.starts_with("> ") => "长上下文价".to_owned(),
-            _ if part.starts_with("no ") => "没有这一档的价，按标准价".to_owned(),
-            tier => format!("{tier} 档价"),
+            "off-peak" => Said::new("bill.off_peak"),
+            _ if part.starts_with("> ") => Said::new("bill.long_context"),
+            _ if part.starts_with("no ") => Said::new("bill.no_tier"),
+            tier => Said::new("bill.tier").with("tier", tier),
         }
     };
     note.split(", ").filter(|part| !part.is_empty()).map(one).collect()
 }
 
-/// 每一类用量一行。各行先按皮美元累加再取整，所以加起来正好等于入账的纳美元。
+/// 每一类用量一行；没用到的也列单价，1h 缓存写用到了才列。各行先按皮美元累加再取整，所以加起来正好等于入账的纳美元。
 fn lines(tokens: [i64; 5], rates: &Json, stored: i64) -> Option<Vec<Json>> {
     let [input, read, write, hour, output] = tokens;
     let hour = hour.min(write);
@@ -234,7 +235,7 @@ fn lines(tokens: [i64; 5], rates: &Json, stored: i64) -> Option<Vec<Json>> {
     let nano = |pico: u128| i64::try_from((pico + 500) / 1000).unwrap_or(i64::MAX);
     let mut sum = 0;
     let mut all = Vec::new();
-    for (kind, tokens, rate) in kinds.into_iter().filter(|(_, tokens, _)| *tokens > 0) {
+    for (kind, tokens, rate) in kinds.into_iter().filter(|(kind, tokens, _)| *tokens > 0 || *kind != "cache_write_1h") {
         let before = nano(sum);
         sum += u128::from(tokens.unsigned_abs()) * rate;
         let usd = (nano(sum) - before) as f64 / NANO;
@@ -257,24 +258,24 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
          LEFT JOIN ft_cost_price p ON p.id = c.price_id WHERE a.request_id = ?1 ORDER BY a.seq"
     );
     let id = Value::Int(i64::try_from(id).unwrap_or(i64::MAX));
-    let bad = |e| DbError::new(1, format!("存下的单价读不懂：{e}"));
+    let bad = |e: serde_json::Error| DbError::new(1, Said::new("error.db.price").with("detail", e.to_string()));
     let owed = if plugins.prices_running() {
-        "计价时出错，稍后会再算"
+        "bill.pending"
     } else {
-        "计价插件停了，还没算。到插件页把「模型和价格」关掉再打开，约一分钟后补算"
+        "bill.stopped"
     };
     let all = db.rows(&sql, &[id], |r| {
         let mut one = json!({ "seq": r.int(0), "state": CostState::Off, "usd": null, "source": r.text(5),
-            "note": "", "lines": [] });
+            "note": [], "lines": [] });
         if r.is_null(2) {
             if r.int(12) != 0 {
                 one["state"] = json!(CostState::Unpriced);
                 one["pending"] = true.into();
-                one["note"] = owed.into();
+                one["note"] = json!([Said::new(owed)]);
             } else if r.int(1) == 0 {
                 one["state"] = json!(CostState::Ok);
                 one["usd"] = 0.0.into();
-                one["note"] = "没有计费".into();
+                one["note"] = json!([Said::new("bill.free")]);
             }
             return Ok(one);
         }
@@ -285,21 +286,25 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         let stored = r.int(3);
         one["usd"] = (stored as f64 / NANO).into();
         if r.is_null(6) {
-            one["note"] = "当时的单价没有存下来".into();
+            one["note"] = json!([Said::new("bill.price_lost")]);
             return Ok(one);
         }
         let rates: Json = serde_json::from_str(&r.text(6)).map_err(bad)?;
         let mut note = spell(rates["note"].as_str().unwrap_or_default());
         match r.int(4) {
-            CACHE_GUESSED => note.push("缓存价未知，按相近的价算".into()),
-            CAPPED => note.push("数字太大，已封顶".into()),
+            CACHE_GUESSED => note.push(Said::new("bill.cache_guessed")),
+            CAPPED => note.push(Said::new("bill.capped")),
             _ => {}
         }
         match lines([7, 8, 9, 10, 11].map(|at| r.int(at)), &rates, stored) {
             Some(lines) => one["lines"] = lines.into(),
-            None => note.push("算式和入账的金额对不上".into()),
+            None => note.push(Said::new("bill.mismatch")),
         }
-        one["note"] = note.join("、").into();
+        if r.text(5) == "manual" {
+            one["source"] = "".into();
+            note.insert(0, Said::new("bill.manual"));
+        }
+        one["note"] = json!(note);
         Ok(one)
     })?;
     all.into_iter().collect()

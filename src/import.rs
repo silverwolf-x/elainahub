@@ -7,19 +7,25 @@ use serde_json::Value;
 use crate::accounts::header_value;
 use crate::oauth;
 use crate::rules::date_ms;
+use crate::said::Said;
 use crate::types::{AccountKind, OAuthTokens, Secret};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1000;
 
 /// 一次可以粘贴多个。每一条要么是账号，要么是没认出来的原因。原因里不含凭据。
-pub fn parse_import(text: &str) -> Vec<Result<(AccountKind, Secret), String>> {
+pub fn parse_import(text: &str) -> Vec<Result<(AccountKind, Secret), Said>> {
     if text.len() > MAX_BYTES {
-        return vec![Err("内容超过 4 MiB".into())];
+        return vec![Err(Said::new("error.importing.too_big"))];
     }
     let text = text.trim_start_matches('\u{feff}').trim();
     if text.is_empty() {
-        return vec![Err("内容是空的".into())];
+        return vec![Err(Said::new("error.importing.empty"))];
+    }
+    // 一行一个刷新令牌：导入后马上刷新换出访问令牌。
+    let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
+    if lines().all(|line| line.starts_with("rt_") || line.starts_with("sk-ant-")) {
+        return lines().take(MAX_ENTRIES).map(token_line).collect();
     }
     let mut out = Vec::new();
     // 几个文件接在一起粘贴也认。
@@ -27,18 +33,45 @@ pub fn parse_import(text: &str) -> Vec<Result<(AccountKind, Secret), String>> {
         match value {
             Ok(Value::Array(items)) => out.extend(items.iter().map(one)),
             Ok(item) => out.push(one(&item)),
-            Err(e) => out.push(Err(format!("第 {} 行起不是完整的 JSON，请粘贴整个文件", e.line()))),
+            Err(e) => out.push(Err(Said::new("error.importing.json").with("line", e.line()))),
         }
         if out.len() > MAX_ENTRIES {
             out.truncate(MAX_ENTRIES);
-            out.push(Err(format!("一次最多导入 {MAX_ENTRIES} 个，后面的没有导入")));
+            out.push(Err(Said::new("error.importing.limit").with("max", MAX_ENTRIES)));
             break;
         }
     }
-    if out.is_empty() { vec![Err("里面没有账号".into())] } else { out }
+    if out.is_empty() { vec![Err(Said::new("error.importing.none"))] } else { out }
 }
 
-fn one(value: &Value) -> Result<(AccountKind, Secret), String> {
+/// sk-ant-admin 开头的管理密钥不能调用模型，哪个入口都不收。
+pub(crate) fn refuse_admin_key(key: &str) -> Result<(), Said> {
+    if key.starts_with("sk-ant-admin") { Err(Said::new("error.importing.admin_key")) } else { Ok(()) }
+}
+
+fn token_line(line: &str) -> Result<(AccountKind, Secret), Said> {
+    let kind = if line.starts_with("rt_") {
+        AccountKind::Codex
+    } else if line.starts_with("sk-ant-ort") {
+        AccountKind::Claude
+    } else {
+        refuse_admin_key(line)?;
+        return Err(Said::new("error.importing.kind"));
+    };
+    header_value(line)?;
+    let tokens = OAuthTokens {
+        access: String::new(),
+        refresh: line.to_owned(),
+        expires_at_ms: 1,
+        subject: String::new(),
+        email: String::new(),
+        plan: String::new(),
+        origin: oauth::origin(line),
+    };
+    Ok((kind, Secret::OAuth(tokens)))
+}
+
+fn one(value: &Value) -> Result<(AccountKind, Secret), Said> {
     let text = |pointer: &str| value.pointer(pointer).and_then(Value::as_str).map(str::trim).unwrap_or_default();
     let first = |pointers: &[&str]| pointers.iter().map(|p| text(p)).find(|t| !t.is_empty()).unwrap_or_default();
     let time = |pointer: &str| date_ms(text(pointer)).unwrap_or(0);
@@ -55,12 +88,12 @@ fn one(value: &Value) -> Result<(AccountKind, Secret), String> {
         let kind = match text("/type") {
             "codex" => AccountKind::Codex,
             "claude" => AccountKind::Claude,
-            _ => return Err("不是 Codex、Claude Code 或 CLIProxyAPI 的账号文件".into()),
+            _ => return Err(Said::new("error.importing.kind")),
         };
         (kind, text("/access_token"), text("/refresh_token"), time("/expired"))
     };
     if refresh.is_empty() {
-        return Err("缺少刷新令牌，导入后用不了多久就会失效".into());
+        return Err(Said::new("error.importing.no_refresh"));
     }
     header_value(access)?;
     let mut tokens = OAuthTokens {
@@ -82,22 +115,26 @@ fn one(value: &Value) -> Result<(AccountKind, Secret), String> {
     Ok((kind, Secret::OAuth(tokens)))
 }
 
+fn unread(path: &std::path::Path, e: std::io::Error) -> Said {
+    Said::new("error.importing.unread").with("path", path.display().to_string()).with("detail", e.to_string())
+}
+
 /// 读本机的登录文件。只有用户点了按钮才能调用。
-pub fn read_local(kind: AccountKind) -> Result<String, String> {
+pub fn read_local(kind: AccountKind) -> Result<String, Said> {
     let (variable, folder, name) = match kind {
         AccountKind::Codex => ("CODEX_HOME", ".codex", "auth.json"),
         AccountKind::Claude => ("CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"),
-        _ => return Err("只能从本机导入 Codex 或 Claude Code 的登录".into()),
+        _ => return Err(Said::new("error.importing.local_kind")),
     };
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let folder = set(variable).or_else(|| Some(set("USERPROFILE")?.join(folder))).ok_or("找不到用户目录")?;
+    let folder = set(variable).or_else(|| Some(set("USERPROFILE")?.join(folder))).ok_or_else(|| Said::new("error.importing.no_home"))?;
     let path = folder.join(name);
     let size = std::fs::metadata(&path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!("没有找到 {}，这台电脑可能没有登录过", path.display()),
-        _ => format!("读不了 {}：{e}", path.display()),
+        std::io::ErrorKind::NotFound => Said::new("error.importing.not_found").with("path", path.display().to_string()),
+        _ => unread(&path, e),
     })?;
     if size.len() > MAX_BYTES as u64 {
-        return Err(format!("{} 超过 4 MiB，不像登录文件", path.display()));
+        return Err(Said::new("error.importing.file_big").with("path", path.display().to_string()));
     }
-    std::fs::read_to_string(&path).map_err(|e| format!("读不了 {}：{e}", path.display()))
+    std::fs::read_to_string(&path).map_err(|e| unread(&path, e))
 }

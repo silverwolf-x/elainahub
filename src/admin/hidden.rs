@@ -5,31 +5,24 @@ use serde_json::{Value, json};
 
 use super::{Failure, Outcome, trial};
 use crate::config::Channel;
+use crate::discover;
+use crate::said::Said;
 use crate::sqlite::{DbError, Value as Cell};
-use crate::types::{HiddenCheck, Origin};
+use crate::types::{HiddenCheck, Origin, Protocol};
 use crate::{App, now_ms};
 
 /// 一句 hi 不该超过这么多 token。
 pub(super) const THRESHOLD: u32 = 100;
 /// 每个账号和模型留多少次测量。
 const PAST: usize = 20;
-const NOT_CHAT: [&str; 9] = ["embed", "image", "tts", "whisper", "audio", "rerank", "moderation", "realtime", "dall-e"];
-
-/// 界面要的结论文字和今日影响。`requests` 是这个账号今天的请求数。
-pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
-    let (verdict, zh, en) = match check.tokens {
-        Some(n) if n > THRESHOLD => (
-            "signal",
-            format!("上游每次多计约 {n} 输入 token（可能注入了提示词，也可能是计费规则）"),
-            format!(
-                "The upstream counts about {n} extra input tokens per request (an injected prompt or a billing rule)"
-            ),
-        ),
-        Some(_) => ("no_evidence", "未见证据".into(), "No evidence".into()),
-        None if check.checked_at_ms == 0 => ("insufficient", "还没有测成过".into(), "Not measured yet".into()),
-        None => ("insufficient", "无法判断：上游没有报告用量".into(), "Unknown: no usage was reported".into()),
+/// 界面要的结论文字。
+pub(super) fn view(check: &HiddenCheck) -> Value {
+    let (verdict, say) = match check.tokens {
+        Some(n) if n > THRESHOLD => ("signal", Said::new("check.hidden_signal").with("n", n)),
+        Some(_) => ("no_evidence", Said::new("check.hidden_none")),
+        None if check.checked_at_ms == 0 => ("insufficient", Said::new("check.hidden_unmeasured")),
+        None => ("insufficient", Said::new("check.hidden_unknown")),
     };
-    let extra = check.tokens.filter(|n| *n > THRESHOLD).map_or(0, |n| u64::from(n) * requests);
     json!({
         "account": check.account,
         "model": check.model,
@@ -37,15 +30,12 @@ pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
         "checked_at_ms": check.checked_at_ms,
         "error": check.error,
         "verdict": verdict,
-        "message_zh": zh,
-        "message_en": en,
-        "requests_today": requests,
-        "extra_tokens_today": extra,
+        "say": say,
     })
 }
 
 /// 记下一次测量。失败时旧的数值和日期留着，只写原因。
-pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result: Result<(Option<u32>, u64), String>) {
+pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result: Result<(Option<u32>, u64), Said>) {
     let mine = |c: &HiddenCheck| c.account == account && (c.model == model || c.model.is_empty());
     match result {
         Ok((tokens, request)) => {
@@ -66,17 +56,17 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
                 model: model.into(),
                 tokens,
                 checked_at_ms,
-                error: String::new(),
+                error: None,
                 past,
                 request,
             });
         }
-        Err(error) => match all.iter_mut().find(|c| mine(c)) {
-            Some(old) => old.error = error,
+        Err(why) => match all.iter_mut().find(|c| mine(c)) {
+            Some(old) => old.error = Some(why),
             None => {
                 let model = model.into();
                 let past = Vec::new();
-                all.push(HiddenCheck { account, model, tokens: None, checked_at_ms: 0, error, past, request: 0 });
+                all.push(HiddenCheck { account, model, tokens: None, checked_at_ms: 0, error: Some(why), past, request: 0 });
             }
         },
     }
@@ -87,23 +77,26 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
 /// O(测量数 × 今天的汇总行数)。
 pub(super) fn history(app: &App, id: u32) -> Outcome {
     let config = app.config();
-    let channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?;
-    let today = now_ms().div_euclid(86_400_000) * 24;
+    let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
     let plugins = app.snapshot().plugins.clone();
     let items = app.store.read(|db| {
+        // 今天按本地零点算，和界面其余的“今天”一样。
+        let today = db.int("SELECT CAST(strftime('%s', 'now', 'localtime', 'start of day', 'utc') AS INTEGER) / 3600", &[])?;
         let one = |check: &HiddenCheck| {
             let sql = "SELECT sum(n - n_err) FROM usage_hourly
                 WHERE hour >= ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4";
             let which =
                 [Cell::Int(today), Cell::Int(id.into()), Cell::Int(check.account.into()), Cell::Text(&check.model)];
             let requests = u64::try_from(db.int(sql, &which)?).unwrap_or_default();
-            let extra = f64::from(check.tokens.filter(|n| *n > THRESHOLD).unwrap_or_default());
-            let rate = extra / 1e6;
+            let extra = check.tokens.filter(|n| *n > THRESHOLD).unwrap_or_default();
+            let rate = f64::from(extra) / 1e6;
             let usd = crate::cost::price(db, &check.model)?.map(|(read, input)| {
                 let (a, b) = (read.unwrap_or_default() * rate, input * rate);
                 [a.min(b), a.max(b)]
             });
-            let mut shown = view(check, requests);
+            let mut shown = view(check);
+            shown["requests_today"] = json!(requests);
+            shown["extra_tokens_today"] = json!(u64::from(extra) * requests);
             shown["extra_usd_per_request"] = json!(usd);
             shown["extra_usd_today"] = json!(usd.map(|both| both.map(|v| v * requests as f64)));
             shown["past"] = json!(check.past);
@@ -116,17 +109,11 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
     Ok(json!({ "items": items }))
 }
 
-/// 默认测哪个模型：上次测过的，其次第一个聊天模型。
-pub(super) fn default_model(channel: &Channel, account: u32) -> Option<String> {
-    let last = channel.hidden.iter().rev().find(|c| c.account == account && !c.model.is_empty());
-    let first = || {
-        let models = channel.discovery.models.iter().chain(channel.aliases.values());
-        models.into_iter().find(|m| {
-            let name = m.to_ascii_lowercase();
-            !NOT_CHAT.iter().any(|mark| name.contains(mark))
-        })
-    };
-    last.map(|c| &c.model).or_else(first).cloned()
+/// 默认测哪个模型：列出的里面按价表挑最便宜的，一个没列出就用别名指向的。
+pub(super) fn default_model(channel: &Channel, price: &dyn Fn(&str) -> Option<f64>) -> Option<String> {
+    let aliased = || channel.aliases.values().find(|to| !to.is_empty()).map(String::as_str);
+    let picked = discover::pick_model(Protocol::Chat, discover::listed_models(channel), price);
+    picked.or_else(aliased).map(str::to_owned)
 }
 
 /// 发一句 hi。返回上游计的输入 token（没报告用量是空的）和请求编号。
@@ -135,8 +122,8 @@ pub(super) async fn measure(
     channel: &Channel,
     account: u32,
     model: &str,
-) -> Result<(Option<u32>, u64), String> {
-    let (_, asked) = trial::ask(app, Origin::Hidden, channel, account, model, ("hi", 16)).await?;
+) -> Result<(Option<u32>, u64), Said> {
+    let (_, asked) = trial::ask(app, Origin::Hidden, channel, account, model, ("hi", 16), false).await?;
     let (input, id) = (asked.input(), asked.id);
     // 等记录落盘，页面马上就能读到这次花了多少。这里读不到不算没测成：页面取历史时会再读，那时报错。
     if id > 0 {
@@ -147,7 +134,7 @@ pub(super) async fn measure(
         return Err(reply.describe(""));
     }
     if reply.json().is_none() {
-        return Err("上游回的不是 JSON".into());
+        return Err(Said::new("detect.not_json"));
     }
     Ok((input, id))
 }

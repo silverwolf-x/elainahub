@@ -60,7 +60,7 @@ pub fn read(text: &str) -> Result<Answer, Fault> {
     let mut early = None;
     let mut said = String::new();
     for data in events {
-        let event: Value = serde_json::from_str(&data).map_err(|e| Fault::new(format!("回信读不懂：{e}")))?;
+        let event: Value = serde_json::from_str(&data).map_err(|e| Fault::new(elaina_plugin::said!("reply_bad", detail = e.to_string()).to_string()))?;
         let response = event.get("response").unwrap_or(&event);
         match event["type"].as_str().unwrap_or(if whole { "response.completed" } else { "" }) {
             "response.created" => early = response["top_p"].as_f64(),
@@ -76,11 +76,14 @@ pub fn read(text: &str) -> Result<Answer, Fault> {
             }
             "response.incomplete" => {
                 let why = response.pointer("/incomplete_details/reason").and_then(Value::as_str);
-                return Err(Fault::new(format!("回答没有写完：{}", why.unwrap_or("没有给出原因"))));
+                return Err(Fault::new(why.map_or_else(
+                    || elaina_plugin::said!("unfinished_unknown").to_string(),
+                    |why| elaina_plugin::said!("unfinished", why = why).to_string(),
+                )));
             }
             "response.failed" | "error" => return Err(Fault::of(&event)),
             _ => {}
         }
     }
-    Err(Fault::new("流中断，没有收到结束事件"))
+    Err(Fault::new(elaina_plugin::said!("stream_cut").to_string()))
 }

@@ -9,6 +9,16 @@ tick = true
 # 每对协议只能有一个插件管。这一对没有别人要，主程序也只在正文带签名标记时才叫它。
 converts = ["chat>chat"]
 
+[text]
+took = { zh = "请求 %{id} 用了 %{duration} 毫秒", en = "Request %{id} took %{duration} ms" }
+reply = { zh = "%{tag} 的回信：%{status} %{short}", en = "Reply to %{tag}: %{status} %{short}" }
+settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
+avoid_setting = { zh = "样例插件的设置", en = "Sample plugin setting" }
+args_not_text = { zh = "参数不是文字", en = "The argument is not text" }
+notify_title = { zh = "样例通知", en = "Sample notification" }
+notify_body = { zh = "按钮带来的参数是 %{args}", en = "The button passed %{args}" }
+body_bad = { zh = "正文读不懂：%{detail}", en = "Cannot read the body: %{detail}" }
+
 [[setting]]
 key = "tag"
 type = "text"
@@ -28,12 +38,6 @@ default = []
 label = { zh = "回避的账号编号", en = "Account ids to avoid" }
 
 [[setting]]
-key = "retry_empty"
-type = "bool"
-default = false
-label = { zh = "空回复换下一家", en = "Try the next account after an empty reply" }
-
-[[setting]]
 key = "note_ms"
 type = "int"
 default = 60000
@@ -44,7 +48,7 @@ label = { zh = "请求超过多少毫秒记一条事件", en = "Log requests slo
 [[setting]]
 key = "panic"
 type = "choice"
-choices = ["none", "request", "pick", "outbound", "head", "end", "convert", "record", "task"]
+choices = ["none", "request", "pick", "outbound", "head", "convert", "record", "task"]
 default = "none"
 label = { zh = "故意出错的钩子，用来看停用机制", en = "Hook that fails on purpose" }
 

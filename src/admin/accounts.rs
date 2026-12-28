@@ -7,10 +7,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Failure, Outcome};
-use crate::accounts::{Place, header_value};
+use crate::accounts::{Place, header_value, utc};
 use crate::config::{Config, Draft, EditError};
-use crate::import::{parse_import, read_local};
+use crate::import::{parse_import, read_local, refuse_admin_key};
 use crate::oauth::{self, OnLogin};
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::types::{AccountKind, ImportReport, OAuthTokens, Secret};
 use crate::{App, discover, now_ms, proxy_for};
@@ -21,7 +22,7 @@ const MAX_IMPORT: usize = 1000;
 const REFRESH_AT_ONCE: usize = 4;
 
 fn exists(config: &Config, channel: u32) -> Result<(), EditError> {
-    config.channel(channel).map(|_| ()).ok_or_else(|| EditError::Missing("渠道不存在".into()))
+    config.channel(channel).map(|_| ()).ok_or_else(|| EditError::Missing(Said::new("error.channel_missing")))
 }
 
 /// 这个渠道已有的 API 密钥，和它们的账号编号。
@@ -35,23 +36,25 @@ fn known_keys(config: &Config, secrets: &Secrets, channel: u32) -> HashMap<Strin
 }
 
 /// `env:变量` 是引用环境变量，换成它现在的值。别的就是密钥本身。
-pub(super) fn real_key(app: &App, key: &str) -> Result<String, String> {
+pub(super) fn real_key(app: &App, key: &str) -> Result<String, Said> {
     let Some(name) = key.strip_prefix("env:") else { return Ok(key.to_owned()) };
     match app.secrets.resolve(key) {
         Some(Secret::ApiKey(value)) => Ok(value),
-        _ => Err(format!("没有名叫 {name} 的环境变量，或者它是空的")),
+        _ => Err(Said::new("login.env_missing").with("name", name)),
     }
 }
 
 /// 一把新密钥有没有问题。
-fn problem(key: &str, value: &str) -> Option<String> {
+fn problem(key: &str, value: &str) -> Option<Said> {
     let odd = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '“' | '”' | '‘' | '’');
     if key.is_empty() {
-        Some("这一行没有密钥".into())
+        Some(Said::new("login.line_empty"))
     } else if key.starts_with("secret:") {
-        Some("密钥不能以 secret: 开头".into())
+        Some(Said::new("login.key_reference"))
+    } else if let Err(why) = refuse_admin_key(value) {
+        Some(why)
     } else if value.contains(odd) {
-        Some("密钥里有空格或引号，多半是多复制了别的文字".into())
+        Some(Said::new("login.key_spaces"))
     } else {
         header_value(value).err()
     }
@@ -71,17 +74,17 @@ fn family(config: &Config, channel: u32) -> &'static str {
 
 /// 按前缀认出粘贴的是什么。`true` 是 Claude 的长期令牌。认错家、少粘一截在这里说明。
 /// 前缀和长度没有官方文档，长度下限 80 是按常见长度（约 108）留的余量。
-fn recognize(family: &str, value: &str) -> Result<bool, String> {
+fn recognize(family: &str, value: &str) -> Result<bool, Said> {
     let anthropic = value.starts_with("sk-ant-");
     let openai = value.starts_with("sk-proj-") || value.starts_with("sk-svcacct-");
     match family {
-        "anthropic" if openai => Err("这是 OpenAI 的密钥，请加到 OpenAI 渠道".into()),
-        "openai" | "codex" if anthropic => Err("这是 Anthropic 的密钥，请加到 Anthropic 渠道".into()),
-        "codex" => Err("这个渠道只收 ChatGPT 账号登录，API key 请加到 OpenAI 渠道".into()),
+        "anthropic" if openai => Err(Said::new("login.key_openai")),
+        "openai" | "codex" if anthropic => Err(Said::new("login.key_anthropic")),
+        "codex" => Err(Said::new("login.codex_only")),
         "anthropic" if value.starts_with("sk-ant-ort") => {
-            Err("这是刷新令牌，单独用不了。请用账号登录，或粘贴 claude setup-token 生成的令牌".into())
+            Err(Said::new("login.refresh_token_given"))
         }
-        "anthropic" if anthropic && value.len() < 80 => Err("这串太短，多半少粘了一截".into()),
+        "anthropic" if anthropic && value.len() < 80 => Err(Said::new("login.key_short")),
         "anthropic" => Ok(value.starts_with("sk-ant-oat")),
         _ => Ok(false),
     }
@@ -106,8 +109,8 @@ pub(super) fn paste(
         let (key, label) = text.split_once([',', '，', '\t']).map_or((text, ""), |(k, l)| (k.trim(), l.trim()));
         let checked = real_key(app, key).and_then(|value| match (problem(key, &value), known.get(&value)) {
             (Some(problem), _) => Err(problem),
-            (None, Some(id)) => Err(format!("这把密钥已经有了，是账号 {id}")),
-            _ if report.added.len() >= MAX_IMPORT => Err(format!("一次最多添加 {MAX_IMPORT} 个")),
+            (None, Some(id)) => Err(Said::new("login.key_twice").with("id", *id)),
+            _ if report.added.len() >= MAX_IMPORT => Err(Said::new("login.too_many").with("max", MAX_IMPORT)),
             _ => Ok(value),
         });
         let checked = checked.and_then(|value| Ok((recognize(family, &value)?, value)));
@@ -133,7 +136,7 @@ pub(super) fn paste(
         };
         known.insert(value, id);
         if let Some(name) = key.strip_prefix("env:") {
-            report.notes.push((id, format!("第 {line} 行存的是对环境变量 {name} 的引用，用的是它的值")));
+            report.notes.push((id, Said::new("login.env_kept").with("line", line).with("name", name)));
         }
         report.added.push(id);
     }
@@ -154,7 +157,7 @@ fn put_setup_token(
     channel: u32,
     label: &str,
     token: &str,
-) -> Result<Result<u32, String>, EditError> {
+) -> Result<Result<u32, Said>, EditError> {
     let secret = Secret::OAuth(OAuthTokens {
         access: token.to_owned(),
         refresh: String::new(),
@@ -165,7 +168,7 @@ fn put_setup_token(
         origin: oauth::origin(token),
     });
     if let Place::Keep(id) | Place::Update(id) = app.pool.place(channel, &secret) {
-        return Ok(Err(format!("这个令牌已经有了，是账号 {id}")));
+        return Ok(Err(Said::new("login.key_twice").with("id", id)));
     }
     let id = draft.new_id();
     let label = label.to_owned();
@@ -174,6 +177,91 @@ fn put_setup_token(
     draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)?;
     draft.keep(name, secret);
     Ok(Ok(id))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Reveal {
+    /// 有值是改成它，没有是查看。
+    value: Option<String>,
+}
+
+/// 查看或改一个账号的凭据。回答带明文，只能走不打码的回复。`local` 是本机口令登录的会话，手机口令的不给。
+pub(super) fn secret(app: &App, id: u32, local: bool, ask: Reveal) -> Outcome {
+    if !local {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "local_only", Said::new("error.local_only")));
+    }
+    if let Some(value) = &ask.value {
+        app.update(None, |draft| replace(app, draft, id, value.trim()))?;
+        return Ok(json!({}));
+    }
+    let config = app.config();
+    let (_, account) = config.account(id).ok_or_else(|| Failure::missing("error.account_missing"))?;
+    let content = match (account.kind, app.secrets.resolve(&account.secret)) {
+        (AccountKind::ClientLogin, _) => return Err(Failure::bad(Said::new("login.client_login_secret"))),
+        // 引用环境变量的给引用本身，原样存回去不会变成明文。
+        (AccountKind::ApiKey, Some(Secret::ApiKey(_))) if account.secret.starts_with("env:") => account.secret.clone(),
+        (AccountKind::ApiKey, Some(Secret::ApiKey(key))) => key,
+        // 长期令牌没有刷新令牌，只有它本身。
+        (_, Some(Secret::OAuth(t))) if t.refresh.is_empty() => t.access,
+        (_, Some(Secret::OAuth(_))) => app.pool.export(&[id]).map_err(Failure::bad)?,
+        _ => return Err(Failure::bad(Said::new("login.token_unread"))),
+    };
+    // 只记什么时候看过，不记内容。日志只收 warn 以上。
+    log::warn!("{} 查看了账号 {id} 的凭据", utc(now_ms()));
+    Ok(json!({ "content": content }))
+}
+
+/// 换掉一个账号的凭据，名称、优先级和统计都留着。
+fn replace(app: &App, draft: &mut Draft, id: u32, value: &str) -> Result<(), EditError> {
+    let now = draft.now.clone();
+    let (channel, account) =
+        now.account(id).ok_or_else(|| EditError::Missing(Said::new("error.account_missing")))?;
+    let invalid = |key: &'static str| EditError::Invalid(Said::new(key));
+    match account.kind {
+        AccountKind::ApiKey => {
+            let real = real_key(app, value).map_err(EditError::Invalid)?;
+            if let Some(why) = problem(value, &real) {
+                return Err(EditError::Invalid(why));
+            }
+            if recognize(family(&now, channel.id), &real).map_err(EditError::Invalid)? {
+                return Err(invalid("login.token_not_key"));
+            }
+            if let Some(&other) = known_keys(&now, &app.secrets, channel.id).get(&real)
+                && other != id
+            {
+                return Err(EditError::Invalid(Said::new("login.key_twice").with("id", other)));
+            }
+            draft.set(&["upstream", &channel.id.to_string(), "account", &id.to_string(), "secret"], &json!(value))
+        }
+        AccountKind::Codex | AccountKind::Claude => {
+            let name = account.secret.strip_prefix("secret:").ok_or_else(|| invalid("login.token_unread"))?;
+            let Some(Secret::OAuth(old)) = app.secrets.resolve(&account.secret) else {
+                return Err(invalid("login.token_unread"));
+            };
+            let tokens = if old.refresh.is_empty() && value.starts_with("sk-ant-oat") {
+                if let Some(why) = problem(value, value) {
+                    return Err(EditError::Invalid(why));
+                }
+                OAuthTokens { access: value.to_owned(), origin: oauth::origin(value), ..old }
+            } else {
+                let mut parsed = parse_import(value);
+                match (parsed.pop(), parsed.is_empty()) {
+                    (Some(Ok((kind, Secret::OAuth(mut new)))), true) if kind == account.kind => {
+                        // 导出的内容里没有套餐。
+                        if new.plan.is_empty() {
+                            new.plan = old.plan;
+                        }
+                        new
+                    }
+                    (Some(Err(why)), true) => return Err(EditError::Invalid(why)),
+                    _ => return Err(invalid("login.one_same_kind")),
+                }
+            };
+            draft.keep(name.to_owned(), Secret::OAuth(tokens));
+            Ok(())
+        }
+        AccountKind::ClientLogin => Err(invalid("login.client_login_secret")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -194,15 +282,14 @@ pub(super) fn add(app: &Arc<App>, channel: u32, new: NewAccounts) -> Outcome {
             None | Some(AccountKind::ApiKey) => paste(app, draft, channel, &new.keys, &mut report),
             Some(AccountKind::ClientLogin) => {
                 let id = draft.new_id();
-                let label = if new.label.is_empty() { "客户端自带登录" } else { new.label.as_str() };
                 report.added.push(id);
                 draft.set(
                     &["upstream", &channel.to_string(), "account", &id.to_string()],
-                    &json!({ "label": label, "kind": "client_login" }),
+                    &json!({ "label": new.label, "kind": "client_login" }),
                 )
             }
             Some(AccountKind::Codex | AccountKind::Claude) => {
-                Err(EditError::Invalid("登录账号请用登录或导入添加".into()))
+                Err(EditError::Invalid(Said::new("login.use_login")))
             }
         }
     })?;
@@ -242,7 +329,7 @@ fn place(
     if let Some(id) = seen.get(&who) {
         let old = now.account(*id).and_then(|(_, a)| a.secret.strip_prefix("secret:"));
         draft.keep(old.map_or_else(|| format!("account.{id}"), str::to_owned), Secret::OAuth(tokens));
-        report.notes.push((*id, "同一个登录在这次导入里不止一份，只留一个账号".into()));
+        report.notes.push((*id, Said::new("login.same_twice")));
         return Ok(());
     }
     let found = app.pool.place(channel, &Secret::OAuth(tokens.clone()));
@@ -262,7 +349,7 @@ fn place(
         draft.keep(name.to_owned(), Secret::OAuth(tokens));
         report.updated.push(account.id);
         if owner.id != channel {
-            report.notes.push((account.id, format!("这个登录已在渠道「{}」里，更新了那边的令牌", owner.name)));
+            report.notes.push((account.id, Said::new("login.elsewhere").with("name", owner.name.as_str())));
         }
         return Ok(());
     }
@@ -297,11 +384,11 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
         (Some(Texts::Many(all)), None) => all,
         // 只有用户点了按钮才会走到这里。
         (None, Some(kind)) => vec![read_local(kind).map_err(Failure::bad)?],
-        _ => return Err(Failure::bad("content 和 local 要写且只写一个")),
+        _ => return Err(Failure::bad(Said::new("error.import_source"))),
     };
     let parsed: Vec<_> = texts.iter().flat_map(|text| parse_import(text)).collect();
     if parsed.len() > MAX_IMPORT {
-        return Err(Failure::bad(format!("一次最多导入 {MAX_IMPORT} 个，这里有 {} 个", parsed.len())));
+        return Err(Failure::bad(Said::new("error.import_count").with("max", MAX_IMPORT).with("n", parsed.len())));
     }
     let mut report = ImportReport::default();
     app.update(None, |draft| {
@@ -311,7 +398,7 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
             match item {
                 Ok((_, Secret::ApiKey(key))) if key.starts_with("env:") || problem(&key, &key).is_some() => {
                     let why = problem(&key, &key);
-                    report.rejected.push((at, why.unwrap_or_else(|| "导入的文件里不能引用环境变量".into())));
+                    report.rejected.push((at, why.unwrap_or_else(|| Said::new("login.env_in_file"))));
                 }
                 Ok(account) => place(app, draft, channel, account, &mut seen, &mut report)?,
                 Err(why) => report.rejected.push((at, why)),
@@ -336,9 +423,9 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
             })
             .collect();
         for (id, task) in running {
-            let done = task.await.unwrap_or_else(|e| Err(format!("刷新任务异常退出：{e}")));
+            let done = task.await.unwrap_or_else(|e| Err(Said::new("login.refresh_crashed").with("detail", e.to_string())));
             if let Err(why) = done {
-                report.notes.push((id, format!("令牌已过期，刷新没有成功：{why}")));
+                report.notes.push((id, Said::new("login.expired_unrefreshed").with("why", why)));
             }
         }
     }
@@ -353,22 +440,22 @@ pub(super) struct Login {
 
 pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome {
     let config = app.config();
-    let owner = config.channel(channel).ok_or_else(|| Failure::missing("渠道"))?;
+    let owner = config.channel(channel).ok_or_else(|| Failure::missing("error.channel_missing"))?;
     let kind = login.kind;
     if !matches!(kind, AccountKind::Codex | AccountKind::Claude) {
-        return Err(Failure::bad("只有 codex 和 claude 能登录"));
+        return Err(Failure::bad(Said::new("error.login_kind")));
     }
     // 登录流程由 App 持有，这里只能弱引用，否则互相引用谁也释放不了。
     let weak = Arc::downgrade(app);
     let done: OnLogin = Box::new(move |secret| {
-        let app = weak.upgrade().ok_or("程序正在退出")?;
+        let app = weak.upgrade().ok_or_else(|| Said::new("login.exiting"))?;
         let mut report = ImportReport::default();
         app.update(None, |draft| {
             exists(&draft.now, channel)?;
             place(&app, draft, channel, (kind, secret), &mut HashMap::new(), &mut report)
-        })
-        .map_err(|e| e.to_string())?;
-        let id = report.added.iter().chain(&report.updated).copied().next().ok_or("账号没有保存")?;
+        })?;
+        let id = report.added.iter().chain(&report.updated).copied().next();
+        let id = id.ok_or_else(|| Said::new("login.not_saved"))?;
         tokio::spawn(async move {
             // 查不到额度不影响使用，原因放在横幅里。
             let code = format!("usage.{id}");
@@ -377,27 +464,25 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
                 Err(why) => app.notices.raise(
                     "info",
                     &code,
-                    format!("登录成功，但没查到账号 {id} 的额度：{why}"),
-                    format!("Signed in, but the usage of account {id} is unavailable: {why}"),
+                    Said::new("notice.usage_unread").with("id", id).with("detail", why),
                 ),
             }
         });
         Ok(id)
     });
     let proxy = proxy_for(&config, owner, "");
-    let (ticket, status) = app.logins.start(kind, &app.upstreams, proxy, done).await.map_err(login_failed)?;
+    let (ticket, status) = app.logins.start(kind, &app.upstreams, proxy, &config.language, done).await.map_err(login_failed)?;
     let mut body = json!(status);
     body["ticket"] = ticket.into();
     Ok(body)
 }
 
-fn login_failed(why: String) -> Failure {
-    let en = format!("Sign-in failed: {why}");
-    Failure::new(StatusCode::BAD_GATEWAY, "login", why, en)
+fn login_failed(why: Said) -> Failure {
+    Failure::new(StatusCode::BAD_GATEWAY, "login", why)
 }
 
 pub(super) fn login_status(app: &App, ticket: &str) -> Outcome {
-    app.logins.status(ticket).map(|status| json!(status)).ok_or_else(|| Failure::missing("登录"))
+    app.logins.status(ticket).map(|status| json!(status)).ok_or_else(|| Failure::missing("error.login_missing"))
 }
 
 #[derive(Deserialize)]
@@ -413,7 +498,7 @@ pub(super) async fn login_callback(app: &App, ticket: &str, callback: Callback) 
 pub(super) fn delete(app: &App, id: u32) -> Outcome {
     app.update(None, |draft| {
         let now = draft.now.clone();
-        let (channel, _) = now.account(id).ok_or_else(|| EditError::Missing("账号不存在".into()))?;
+        let (channel, _) = now.account(id).ok_or_else(|| EditError::Missing(Said::new("error.account_missing")))?;
         draft.set(&["upstream", &channel.id.to_string(), "account", &id.to_string()], &Value::Null)
     })?;
     Ok(json!({}))
@@ -421,7 +506,7 @@ pub(super) fn delete(app: &App, id: u32) -> Outcome {
 
 pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
     if app.pool.get(id).is_none() {
-        return Err(Failure::missing("账号"));
+        return Err(Failure::missing("error.account_missing"));
     }
     if action == "balance" {
         let balance = app.pool.balance(id).await.map_err(Failure::upstream)?;
@@ -430,12 +515,12 @@ pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
     let message = match action {
         "reset" => {
             app.pool.reset(id);
-            Ok(String::new())
+            Ok(None)
         }
-        "test" => app.pool.test(app, id).await,
-        "reset-credit" => app.pool.use_reset_credit(id).await,
-        "refresh" => app.pool.refresh(id).await.map(|()| "令牌已刷新".into()),
-        _ => app.pool.usage(id).await.map(|()| "额度已更新".into()),
+        "test" => app.pool.test(app, id).await.map(Some),
+        "reset-credit" => app.pool.use_reset_credit(id).await.map(Some),
+        "refresh" => app.pool.refresh(id).await.map(|()| Some(Said::new("login.refreshed"))),
+        _ => app.pool.usage(id).await.map(|()| Some(Said::new("login.usage_updated"))),
     };
     message.map(|message| json!({ "message": message })).map_err(Failure::upstream)
 }

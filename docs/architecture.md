@@ -145,12 +145,12 @@ flowchart TB
 | 你想改 | 只动 | 不受影响 |
 |---|---|---|
 | 降智的判断方法 | `features/ft-model-check`，或新建一个检测模块，或写一个外部脚本 | 转发、日志、其他检测 |
-| 记录哪些头、存多久 | `features/ft-headers` 和它的配置段 | 用量、花费、转发 |
+| 记录哪些头、存多久 | 主程序的 `src/redact.rs` 和配置 `[headers]` | 用量、花费、转发 |
 | 新增一家渠道 | `channels/` 里加一个 TOML 文件 | 全部代码 |
 | 新增一种 agent | `features/agent-名字` | 其他 agent |
 | 换掉协议转换库 | `features/translate-respan` | 同协议直通、路由 |
 | 某一处转换细节 | 对应的 `ft-` 模块，例如签名、推理回传 | 其他转换 |
-| 会话粘性、场景规则 | `features/ft-affinity`、`ft-scene` | 故障转移 |
+| 会话粘性、场景规则 | `src/sticky.rs`、`ft-scene` | 故障转移 |
 | 重试与冷却规则 | `crates/elaina-route` 的判定表 | 所有功能模块 |
 | 写库速度 | `crates/elaina-store` | 所有表的定义 |
 | 价格算法 | `features/ft-cost` | 用量数据 |
@@ -210,8 +210,8 @@ pub struct Parts {
     pub credential: Option<Arc<dyn CredentialSource>>,      // cred-*
     pub translator: Option<Arc<dyn Translator>>,            // translate-*，同时只能启用一个
     pub detector: Option<Arc<dyn Detector>>,                // ft-model-check 等
-    pub facts: Option<Arc<dyn FactSource>>,                 // ft-facts
-    pub findings: Option<Arc<dyn FindingSink>>,             // ft-facts
+    pub facts: Option<Arc<dyn FactSource>>,                 // 核心的事实记录
+    pub findings: Option<Arc<dyn FindingSink>>,             // 核心的事实记录
     pub view: Option<Arc<dyn FeatureView>>,                 // 把自己的数据交给管理 API
 }
 
@@ -372,9 +372,9 @@ impl StoreHandle {
 ### 6.3 每个功能的清单文件
 
 ```toml
-# features/ft-headers/feature.toml
-id = "ft-headers"
-summary = "记录往返四个方向的头"
+# features/ft-model-check/feature.toml
+id = "ft-model-check"
+summary = "核对回复里的模型名"
 group = "降智"
 release = "v0.1"
 default = true
@@ -431,7 +431,7 @@ pub struct Inbound {
     pub stream: bool,
     pub uri: http::Uri,             // 已删掉凭据参数。其余查询参数直通时原样转发
     pub headers: http::HeaderMap,   // 已经不含任何凭据
-    pub removed: Vec<(HeaderName, u32)>, // 被拆走的凭据头，只有名字和长度，供 ft-headers 记录
+    pub removed: Vec<(HeaderName, u32)>, // 被拆走的凭据头，只有名字和长度，供往返头记录
     pub body: bytes::Bytes,         // 克隆只加引用计数
 }
 
@@ -442,7 +442,6 @@ pub struct Candidate {
     pub protocol: Protocol,
     pub model: UpstreamModel,
     pub credential: CredentialRef,
-    pub weight: u32,
 }
 /// 版本随密钥内容变化。换了新密钥，旧冷却自动失效。
 pub enum CredentialRef {
@@ -453,7 +452,7 @@ pub enum CredentialRef {
 /// 上游的结果先变成这个类型，再交给判定函数。
 pub enum AttemptOutcome {
     Success { usage: Usage, has_content: bool },
-    EmptyRejected { usage: Usage },  // ft-empty-guard 把空回复改判成失败
+    EmptyRejected { usage: Usage },  // 开了 `retry_empty`，空回复改判成失败
     Rejected { status: u16, kind: ErrorKind, limits: RateLimits, raw: Bytes }, // kind 由 wire 归一化得出。raw 是错误正文，至多 64 KiB
     NotSent(ConnectError),
     Unknown(LostReason),            // 可能已送达，但没有任何输出
@@ -613,7 +612,7 @@ pub trait CredentialSource: Send + Sync {
     fn eligible(&self, ctx: &RequestCtx, creds: &ClientCredentials, u: &UpstreamId) -> Option<CredentialHash>;
     async fn apply(&self, ctx: &RequestCtx, creds: &ClientCredentials, c: &Candidate, h: &mut http::HeaderMap) -> Result<(), CredentialError>;
 }
-/// 事实由 ft-facts 保存，检测器分页读取。
+/// 事实由核心保存，检测器分页读取。
 pub trait FactSource: Send + Sync {
     fn facts(&self, after: FactPos, limit: u32) -> Result<FactPage, QueryError>;   // 附带丢失计数
 }
@@ -635,7 +634,7 @@ pub trait FeatureRegistry: Send + Sync {
 /// 检测器。无 IO，不读时钟，看不到请求正文。
 pub trait Detector: Send + Sync {
     fn id(&self) -> (&'static str, u32);                         // 名字和版本
-    fn needs(&self) -> &'static [&'static str] { &[] }           // 还要哪些功能的数据，例如 ["ft-headers"]
+    fn needs(&self) -> &'static [&'static str] { &[] }           // 还要哪些功能的数据，例如 ["ft-model-check"]
     /// state 由核心保存。重启后接着算，不用从头重放。
     fn scan(&self, rows: &[FactRow], state: &mut Vec<u8>) -> Vec<Finding>;
 }
@@ -706,7 +705,7 @@ Gemini 的模型名、是否流式和操作都在网址里，正文没有 `model
 - 出现第一个内容事件，包括文本、thinking 和工具参数增量，或者不认识的事件。
 - 前导达到 64 个事件或 256 KiB。
 
-**没有内容就正常结束时，不自动提交。** 先调用 `attempt_end`。没有功能改判，就把这次空回复原样交给客户端。`ft-empty-guard` 改判成 `EmptyRejected`，状态机就换下一个候选。relay 留着最近一次空回复，它只有前导，很小。候选都用完时，有空回复就交付空回复，不把它变成错误。
+**没有内容就正常结束时，不自动提交。** 默认把这次空回复原样交给客户端。设置里开了 `retry_empty` 就换下一个候选。relay 留着最近一次空回复，它只有前导，很小。候选都用完时，有空回复就交付空回复，不把它变成错误。
 
 **非流式响应** 收完整个正文后走同一条路：先 `attempt_end`，再由状态机决定交付还是换候选。
 
@@ -769,8 +768,8 @@ Go 和 Rust 的网关都出过请求体堆积导致的内存事故（CLIProxyAPI
 ### 10.2 选择顺序
 
 1. 最高的可用层。
-2. 去掉功能模块要求**回避**的候选。只有同一层还剩别的可用候选时才去掉，否则照用，不下沉到下一层。`ft-quota-window` 用它。
-3. 功能模块给出的**首选**，如果它还在。`ft-affinity` 用它实现会话粘性。
+2. 去掉功能模块要求**回避**的和额度用到 `quota_percent` 的候选。只有同一层还剩别的可用候选时才去掉，否则照用，不下沉到下一层。
+3. 这个会话上次成功用的账号，如果它还在（会话粘性，`src/sticky.rs`）。
 4. 平滑加权轮询。
 
 回避优先于首选。主力只有一把密钥时，额度快用完也继续用它，直到真的用尽，不浪费剩余额度。
@@ -781,7 +780,7 @@ Go 和 Rust 的网关都出过请求体堆积导致的内存事故（CLIProxyAPI
 
 首选只影响第一次选谁，不影响是否重试。这条规则直接对应 new-api #4541 和 CLIProxyAPI #8943 的缺陷。
 
-### 10.3 会话标识与粘性（`ft-affinity`）
+### 10.3 会话标识与粘性（`src/sticky.rs`）
 
 会话标识由 agent 模块给出，依次取：
 
@@ -835,7 +834,7 @@ Claude Code 在设置 `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` 后，会用 `x-claud
 | R50 | 503、529、过载 | 路由 | 换路由 | 有 `Retry-After` 就用，否则 10 s / 5 min / 3 |
 | R51 | 其余 5xx | 路由 | 换路由 | 10 s / 5 min / 3 |
 | R60 | 2xx 但无法解码 | 无 | 停止 | 可能已计费，不重放 |
-| R61 | `EmptyRejected`：`ft-empty-guard` 把空回复改判成失败 | 无 | 换候选。用完时交付最近一次空回复 | 无 |
+| R61 | `EmptyRejected`：开了 `retry_empty`，空回复改判成失败 | 无 | 换候选。用完时交付最近一次空回复 | 无 |
 | R99 | 未识别 | 无 | 换路由 | 无 |
 
 Messages 的 thinking 签名被拒时，网关不动手。Claude Code 收到原始 400 会自己去掉旧的 thinking 块再重试，这是[官方文档](https://code.claude.com/docs/en/llm-gateway-protocol.md)写明的行为。网关改写历史反而可能引发同一个错误。
@@ -867,7 +866,7 @@ Messages 的 thinking 签名被拒时，网关不动手。Claude Code 收到原�
 
 非流式请求（包括 `count_tokens` 和 `compact`）在完整响应到达前没有任何信号，所以不用首事件超时，否则长思考会被误判成故障。
 
-不做：对冲请求、健康评分、P2C、排队系统、后台探测、LLM 选模型。理由见 [02-routing.md](research/02-routing.md) 第 7 节。
+不做：对冲请求、健康评分、P2C、排队系统、后台探测、LLM 选模型。理由见 研究 02（已删，见 git 历史） 第 7 节。
 
 ## 11. 渠道、账号、密钥与 agent
 
@@ -903,7 +902,7 @@ count_tokens = false
 
 | 来源 | 写法 | 谁实现 | 能否多个账号 |
 |---|---|---|---|
-| API 密钥 | `secret = "secret:名字"` | `elaina-upstream` | 能。同一上游放多把，有权重、单独冷却、单独代理 |
+| API 密钥 | `secret = "secret:名字"` | `elaina-upstream` | 能。同一上游放多把，有优先级、单独冷却、单独代理 |
 | 客户端自带登录 | `auth = "client"` | `features/cred-client-login` | 能。谁的客户端就用谁的登录，网关不保存 |
 | 外部账号程序 | 普通上游，地址指向 CLIProxyAPI 等 | 不需要代码 | 由那个程序管理 |
 | 以后的新来源 | `auth = "模块名"` | 新建 `features/cred-*` | 由模块决定 |
@@ -914,7 +913,7 @@ count_tokens = false
 [[upstream.key]]
 id = "work"
 secret = "secret:openai.work"
-weight = 2
+priority = 0                          # 数字小的先用，只在这个上游里比
 proxy = "socks5h://127.0.0.1:7890"    # 覆盖上游的代理。代理不通时报错，不改走直连
 headers = { "openai-organization" = "org-example" }   # 这把密钥专用的头。值也可以写 "secret:名字"
 enabled = true
@@ -987,7 +986,7 @@ enabled = true
 
 axonhub 的转换代码 `llm/` 是 LGPL-3.0。我们学它的行为，自己造用例，独立实现，不翻译代码。
 
-## 13. 往返头记录（`ft-headers`）
+## 13. 往返头记录（核心）
 
 一次请求有四组头，全部记录：
 
@@ -1004,7 +1003,7 @@ axonhub 的转换代码 `llm/` 是 LGPL-3.0。我们学它的行为，自己造�
 
 **脱敏在入队之前完成，而且只有一个出口。** 核心为每个请求建立一个 `Redactor`。它认得配置里的**全部**密钥、客户端这次带来的凭据，以及本机的 HMAC 密钥。它只有两个方法：
 
-- `headers(头, 策略)` 按下表分四档。策略来自 `ft-headers` 的配置，但改不了密钥档。
+- `headers(头, 策略)` 按下表分四档。策略来自 配置 `[headers]`，但改不了密钥档。
 - `text(文本)` 用于错误信息和正文。已知密钥一律换成 `[redacted]`，再截断到上限。
 
 `request.err_msg` 和 `bodies.db` 的正文都要先过 `text`。正文较大，这一步放在写线程上做。会话标识在构造时就已经是 HMAC，数据库里没有原文。
@@ -1020,7 +1019,7 @@ axonhub 的转换代码 `llm/` 是 LGPL-3.0。我们学它的行为，自己造�
 未知的头默认存原值，因为以后的检测方法很可能要用到今天还不认识的头。**不论哪一档，存原值之前都先查一遍**：值里只要含有任何已知密钥，就只存长度。`record` 里指定的头也不例外。两个默认值都能改：
 
 ```toml
-[feature.ft-headers]
+[headers]
 enabled = true
 keep_days = 14
 unknown_response = "value"            # value、length 二选一
@@ -1056,7 +1055,7 @@ record = ["x-my-header"]              # 指定的头存原值。密钥档不可�
 ```mermaid
 flowchart LR
     subgraph hot["请求路径"]
-        hk["ft-facts、ft-headers<br/>只读钩子"]
+        hk["核心：事实和往返头"]
     end
     hk -->|"入队"| db[("事实和头")]
     db --> d1["ft-model-check<br/>模型不一致"]
@@ -1077,8 +1076,8 @@ flowchart LR
 
 你还没想好检测方法，这没有关系。事实从第一天开始攒，方法以后随时加，两条路都留好了：
 
-- **写成模块。** 实现 `Detector`，只有 `id` 和 `scan` 两个必写的函数。`needs` 里写上 `ft-headers`，就能同时拿到四个方向的头。累计状态由核心保存，重启后接着算。升级版本号后，会从头重放旧事实。
-- **写成脚本。** 用检测密钥分页读 `/facts`，加上 `?with=ft-headers` 就附带头。算完写回 `/findings`。不用编译，不用重启网关。
+- **写成模块。** 实现 `Detector`，只有 `id` 和 `scan` 两个必写的函数。读核心记录的头，就能同时拿到四个方向的头。累计状态由核心保存，重启后接着算。升级版本号后，会从头重放旧事实。
+- **写成脚本。** 用检测密钥分页读 `/facts`，加上 `?with=headers` 就附带头。算完写回 `/findings`。不用编译，不用重启网关。
 
 头只保留 14 天，事实保留 90 天。所以重放更早的事实时没有头，检测器要能接受“没有”。想多留就改 `keep_days`。
 
@@ -1101,9 +1100,9 @@ flowchart LR
 |---|---|---|
 | 原样转发 | 保证网关自己不造成降级 | 核心 |
 | 换账号时清掉 `x-codex-turn-state` | 官方约定它不能跨轮次、跨账号使用 | 离开登录直通时由核心强制；多把密钥之间由 `ft-turnstate`。响应头和流内的值都认。不知道是谁签发的，一律删掉 |
-| 记录推理强度、档位、`top_p` | 能看出是客户端改了默认值，还是服务器变了 | `ft-facts` |
+| 记录推理强度、档位、`top_p` | 能看出是客户端改了默认值，还是服务器变了 | 核心 |
 | 手动换上游 | 受限是账号级或中转级时有效 | 路由配置 |
-| 会话粘性 | 只为缓存命中，没有证据能防降智 | `ft-affinity` |
+| 会话粘性 | 只为缓存命中，没有证据能防降智 | `src/sticky.rs` |
 
 ### 14.5 不做的
 
@@ -1122,7 +1121,7 @@ lm-detector 的指纹值得用，但它是闭集排名。作者自测 178 组里
 
 ### 15.1 axonhub 为什么慢，我们怎么防
 
-axonhub 不是每个请求都慢。换算协议只花毫秒，慢在别处。完整证据见 [09-axonhub-latency.md](research/09-axonhub-latency.md)。
+axonhub 不是每个请求都慢。换算协议只花毫秒，慢在别处。完整证据见 研究 09（已删，见 git 历史）。
 
 | 它的问题 | 量级 | 我们的规则 | 怎么验证 |
 |---|---|---|---|
@@ -1177,7 +1176,7 @@ codex-proxy-rs 发送前约有 3 次 PostgreSQL 和 6 到 7 次 Redis 访问，�
 | 打开的功能 | 字节/请求 | 请求/秒 |
 |---|---:|---:|
 | 只有基础日志 | 362 | 4.9 万到 7.8 万 |
-| 加 `ft-facts` | 505 | 3.5 万到 6.1 万 |
+| 加事实记录 | 505 | 3.5 万到 6.1 万 |
 | 加上游两个方向的头 | 793 | 2.5 万到 4.1 万 |
 | 加全部四个方向的头 | 1,225 | 1.7 万到 2.9 万 |
 | 头、事实、花费全开 | 1,391 | 1.5 万到 2.4 万 |
@@ -1228,21 +1227,16 @@ proxy = "socks5h://127.0.0.1:7890"    # 可选，每个上游单独设。带密�
 [[upstream.key]]
 id = "a"
 secret = "env:DEEPSEEK_API_KEY"
-weight = 2
 
 [[model]]
 name = "claude-opus-5-6"
-
-[[model.tier]]                        # 第一层
-targets = [{ upstream = "anthropic", model = "claude-opus-5-6" }]
-
-[[model.tier]]                        # 第一层不可用时
-targets = [{ upstream = "deepseek", model = "deepseek-v4-pro" }]
+targets = [                           # 前面的用不了才用后面的
+  { upstream = "anthropic", model = "claude-opus-5-6" },
+  { upstream = "deepseek", model = "deepseek-v4-pro" },
+]
 
 [[model]]
 name = "cheap"
-
-[[model.tier]]
 targets = [{ upstream = "deepseek", model = "deepseek-v4-flash" }]
 
 [[upstream]]
@@ -1258,7 +1252,7 @@ secret = "secret:my-relay.a"
 enabled = true
 rules = [{ class = "auxiliary", model = "cheap" }]   # 标题、摘要等小请求
 
-[feature.ft-headers]
+[headers]
 keep_days = 14
 ```
 
@@ -1351,7 +1345,7 @@ CREATE TABLE health_state (             -- 重启后仍要遵守的冷却
   disabled INTEGER NOT NULL CHECK (disabled IN (0,1)), rule_id TEXT NOT NULL,
   PRIMARY KEY (scope, key)) WITHOUT ROWID;
 
--- ── ft-headers：往返头 ──
+-- ── 核心：往返头 ──
 CREATE TABLE ft_headers_set (           -- 同一组头只存一次，会变的值留空
   id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE,
   data TEXT NOT NULL CHECK (json_valid(data)));
@@ -1362,7 +1356,7 @@ CREATE TABLE ft_headers (               -- 故意用 rowid 表，见下文实测
   res_set INTEGER REFERENCES ft_headers_set(id), res_var TEXT,
   PRIMARY KEY (request_id, seq));
 
--- ── ft-facts：降智检测要用的事实和结论 ──
+-- ── 核心：降智检测要用的事实和结论 ──
 CREATE TABLE ft_facts (
   pos INTEGER PRIMARY KEY AUTOINCREMENT, -- 按完成顺序递增，检测器用它当游标
   request_id INTEGER NOT NULL REFERENCES request(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
@@ -1484,20 +1478,21 @@ AI 网关是真实攻击目标。CISA 已知利用目录收录了 LiteLLM 的 4 
 
 ## 21. 订阅账号
 
-三家官方条款都禁止把订阅登录当通用 API 使用，原文和链接见 [06-perf-sec-ci.md](research/06-perf-sec-ci.md) 第 4 节。OpenAI 的条款写明 “Do not provide general-purpose API access for other tools or unrelated requests”。
+三家官方条款都禁止把订阅登录当通用 API 使用，原文和链接见 研究 06（已删，见 git 历史） 第 4 节。OpenAI 的条款写明 “Do not provide general-purpose API access for other tools or unrelated requests”。
 
 | 方式 | 处理 |
 |---|---|
 | 官方 API 密钥、按密钥出售的编程套餐、本地模型 | 内置支持 |
 | Claude Code 带自己的 claude.ai 登录，经网关访问 Anthropic | 内置支持，称为**登录直通** |
 | Codex 带自己的 ChatGPT 登录，经网关访问 `chatgpt.com/backend-api/codex` | 内置支持，同样是登录直通。OpenAI 有[专门文档](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#sign-in-with-chatgpt-through-a-gateway)，只允许发往 OpenAI 自家推理 |
-| 把订阅拿给其他客户端用 | 核心不做。你可以自己运行 CLIProxyAPI，在 elainahub 里它只是一个普通上游。这样隔离了代码，但不改变违反条款和封号的风险 |
+| 把订阅拿给其他客户端用（客户端自带登录） | 客户端自带的登录只走同协议。网关里存着的登录账号给任何客户端用（用户要求），违反条款和封号的风险由用户承担 |
 
 登录直通的规则：
 
 - 由 `features/cred-client-login` 实现，可以整个去掉。
 - 上游配置写 `auth = "client"`，表示用客户端自带的凭据。这类上游的地址写死为官方主机，不能改。
-- 这类候选只在三个条件同时成立时参与选择：协议相同、来自对应的官方客户端、请求里确实带着登录凭据。
+- 存着的 Codex、Claude 登录账号对任何客户端给 Responses、Messages 目标，按需转换（用户要求）。下面的限制只管客户端自带登录。
+- 这类候选只在两个条件同时成立时参与选择：协议相同、请求里确实带着登录凭据。看得出属于另一家的凭据按没带处理。
 - 客户端凭据只发给这类上游。它平时锁在 `ClientCredentials` 里，只有 `cred-client-login` 能取出，所以转移到别家时不需要“记得删除”。`ChatGPT-Account-ID`、`x-codex-turn-state` 和 `anthropic-beta` 里的 OAuth 值同样只在这类上游放行。
 - 上游返回 401 或 403 时原样交给客户端，让它刷新登录。网关不冷却，也不停用。
 - 网关不用它做后台探测。

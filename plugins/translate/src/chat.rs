@@ -11,13 +11,13 @@ use crate::names::Name;
 use crate::{Context, cache_marks, carry, custom_tools, messages, models};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
-    let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
+    let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     body.skip(&["model", "stream"]);
     if body.take("n").and_then(|n| n.as_u64()).is_some_and(|n| n > 1) {
-        return Err("转换时不支持 n 大于 1".into());
+        return Err(elaina_plugin::said!("n_above_one").to_string());
     }
     if body.0.iter().any(|(k, _)| k == "functions") {
-        return Err("旧版的 functions 字段转不了，请改用 tools".into());
+        return Err(elaina_plugin::said!("old_functions").to_string());
     }
     let limit = body.take("max_tokens");
     let mut request = Request {
@@ -54,7 +54,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             _ => None,
         };
     }
-    for message in body.take("messages").ok_or("没有 messages")?.into_list() {
+    for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
         if let Some(message) = message.into_fields() {
             read_message(message, &mut request, context);
         }
@@ -429,11 +429,17 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         if let Some(effort) = request.reasoning.and_then(|r| r.effort()) {
             // 别家不一定认这个字段，带上可能整个请求被拒。
-            let known = context.quirk("reasoning_effort").unwrap_or(reasoner);
-            if known {
-                o.str("reasoning_effort", if effort == Effort::None { "low" } else { effort.openai() });
+            // `effort_models` 写了时，只有这些开头的模型收它。
+            let prefixes = context.quirks.list("effort_models");
+            let takes = prefixes.is_empty()
+                || prefixes.iter().filter_map(|p| p.text()).any(|p| context.model.starts_with(p));
+            let known = context.quirk("reasoning_effort").unwrap_or(reasoner) && takes;
+            // 要关掉推理时，上游收 `none` 就写它；不收的只有 OpenAI 那一类写最低一档，别家不写，免得反而打开。
+            let off = effort == Effort::None && context.floor == Effort::None;
+            if known && (effort != Effort::None || reasoner || off) {
+                o.str("reasoning_effort", context.word(if effort == Effort::None { context.floor } else { effort }));
             }
-            if effort == Effort::None || !known {
+            if !known || effort == Effort::None && !off {
                 context.lose(Field::Reasoning);
             }
         }
@@ -542,7 +548,7 @@ fn stop_text(stop: Stop) -> &'static str {
 
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
     let error = data.get("error")?;
-    Some(error.text().or(error.str("message")).unwrap_or("上游报错，没有说明原因"))
+    Some(error.text().or(error.str("message")).unwrap_or("The upstream reported an error without a reason"))
 }
 
 /// 有的上游把推理写进正文开头的 `<think>` 里。
@@ -690,7 +696,7 @@ impl Reader for Upstream {
             return Err(message.to_owned());
         }
         if data.list("choices").is_empty() {
-            return Err("上游的回复里没有 choices".into());
+            return Err(elaina_plugin::said!("no_choices").to_string());
         }
         self.event("", data, flow)?;
         self.flush(flow);

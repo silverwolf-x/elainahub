@@ -6,12 +6,13 @@ use std::path::Path;
 use std::ptr;
 use std::time::{Duration, Instant};
 
+use crate::said::{self, Said};
+
 mod ffi {
     use super::{c_char, c_int, c_void};
 
     #[link(name = "winsqlite3", kind = "raw-dylib")]
     unsafe extern "system" {
-        pub fn sqlite3_libversion() -> *const c_char;
         pub fn sqlite3_open_v2(path: *const c_char, db: *mut *mut c_void, flags: c_int, vfs: *const c_char) -> c_int;
         pub fn sqlite3_close_v2(db: *mut c_void) -> c_int;
         pub fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
@@ -74,12 +75,17 @@ const MAX_KEPT: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbError {
     pub code: i32,
-    pub message: String,
+    pub message: Said,
 }
 
 impl DbError {
-    pub fn new(code: i32, message: impl Into<String>) -> DbError {
-        DbError { code, message: message.into() }
+    pub fn new(code: i32, message: Said) -> DbError {
+        DbError { code, message }
+    }
+
+    /// 带上 SQLite 错误码的整句。
+    pub fn say(&self) -> Said {
+        Said::new("error.db.sqlite").with("code", self.code).with("why", self.message.clone())
     }
 
     /// 别的连接占着，过一会儿就好。
@@ -99,7 +105,7 @@ impl DbError {
 
 impl std::fmt::Display for DbError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SQLite {}：{}", self.code, self.message)
+        f.write_str(&self.say().text(said::DEFAULT))
     }
 }
 
@@ -114,11 +120,6 @@ pub enum Value<'a> {
     Blob(&'a [u8]),
 }
 
-pub fn version() -> &'static str {
-    // SAFETY: the function returns a static NUL-terminated ASCII string.
-    unsafe { CStr::from_ptr(ffi::sqlite3_libversion()) }.to_str().unwrap_or("未知")
-}
-
 pub struct Db {
     raw: *mut c_void,
     /// 编译好、现在没人用的语句。
@@ -129,12 +130,12 @@ pub struct Db {
 unsafe impl Send for Db {}
 
 fn c_text(text: &str) -> Result<CString, DbError> {
-    CString::new(text).map_err(|_| DbError { code: MISUSE, message: "文字里有空字符".into() })
+    CString::new(text).map_err(|_| DbError { code: MISUSE, message: Said::new("error.db.nul") })
 }
 
 impl Db {
     pub fn open(path: &Path, read_only: bool) -> Result<Db, DbError> {
-        let name = path.to_str().ok_or_else(|| DbError { code: MISUSE, message: "路径不是有效文字".into() })?;
+        let name = path.to_str().ok_or_else(|| DbError { code: MISUSE, message: Said::new("error.db.path") })?;
         let name = c_text(name)?;
         let flags = OPEN_NOMUTEX | if read_only { OPEN_READONLY } else { OPEN_READWRITE_CREATE };
         let mut raw = ptr::null_mut();
@@ -155,7 +156,7 @@ impl Db {
     fn error(&self, code: c_int) -> DbError {
         // SAFETY: errmsg accepts a null handle and always returns a NUL-terminated string.
         let message = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(self.raw)) }.to_string_lossy().into_owned();
-        DbError { code, message }
+        DbError { code, message: Said::new("error.detail").with("detail", message) }
     }
 
     /// 执行一条或多条不带参数、不要结果的语句。
@@ -166,13 +167,13 @@ impl Db {
     }
 
     pub fn prepare(&self, sql: &str) -> Result<Stmt<'_>, DbError> {
-        let len = c_int::try_from(sql.len()).map_err(|_| DbError { code: TOO_BIG, message: "语句太长".into() })?;
+        let len = c_int::try_from(sql.len()).map_err(|_| DbError { code: TOO_BIG, message: Said::new("error.db.long") })?;
         let mut raw = ptr::null_mut();
         // SAFETY: `sql` outlives the call and its length is given.
         let code = unsafe { ffi::sqlite3_prepare_v2(self.raw, sql.as_ptr().cast(), len, &mut raw, ptr::null_mut()) };
         self.check(code)?;
         if raw.is_null() {
-            return Err(DbError { code: MISUSE, message: "语句是空的".into() });
+            return Err(DbError { code: MISUSE, message: Said::new("error.db.empty") });
         }
         Ok(Stmt { raw, db: self, keep: None })
     }
@@ -269,7 +270,7 @@ impl Db {
             if self.in_transaction()
                 && let Err(e) = self.exec("ROLLBACK")
             {
-                error.message = format!("{}；回滚也失败：{}", error.message, e.message);
+                error.message = Said::new("error.db.rollback").with("why", error.message).with("then", e.message);
             }
             error
         })
@@ -305,7 +306,7 @@ pub struct Stmt<'a> {
 impl Stmt<'_> {
     /// `at` 从 1 开始。值会被复制。
     pub fn bind(&mut self, at: i32, value: Value<'_>) -> Result<(), DbError> {
-        let len = |n: usize| c_int::try_from(n).map_err(|_| DbError { code: TOO_BIG, message: "值太大".into() });
+        let len = |n: usize| c_int::try_from(n).map_err(|_| DbError { code: TOO_BIG, message: Said::new("error.db.big") });
         // SAFETY: the statement is live; SQLite copies text and blobs before returning (TRANSIENT).
         let code = unsafe {
             match value {

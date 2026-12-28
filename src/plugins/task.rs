@@ -11,10 +11,12 @@ use serde_json::Value;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 
+use super::coded;
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
 use crate::accounts::Account;
 use crate::config::Channel;
 use crate::ledger::{self, Payer};
+use crate::said::Said;
 use crate::types::{AccountKind, Availability, Origin, Protocol};
 use crate::upload::SendBody;
 use crate::{App, now_ms};
@@ -76,9 +78,8 @@ pub fn boot(plugin: &Instance, name: &str, data: Bytes) -> Result<Value, String>
 }
 
 fn invoke(plugin: &Instance, job: &Job) -> Result<Sink, String> {
-    let Some(hook) = plugin.vtable.task else { return Err("这个插件没有后台任务".into()) };
+    let Some(hook) = plugin.vtable.task else { return Err(coded(Said::new("error.plugin.no_task"))) };
     let view = TaskView {
-        size: size_of::<TaskView<'_>>() as u32,
         kind: job.kind,
         status: job.status,
         channel: job.channel,
@@ -112,7 +113,7 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
         let (core, manifest) = (plugin.core().clone(), plugin.manifest.clone());
         let saved = match app.store.write(move |tx| Ok(core.save(&manifest, tx, writes))) {
             Ok(saved) => saved,
-            Err(e) => Err(format!("写不进日志库：{e}")),
+            Err(e) => Err(coded(Said::new("error.plugin.log_write").with("detail", e.to_string()))),
         };
         saved.inspect_err(|why| plugin.complain(why))?;
     }
@@ -130,7 +131,7 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
 pub async fn blocking(app: Arc<App>, plugin: Arc<Instance>, job: Job) -> Result<Value, String> {
     let worker = plugin.clone();
     tokio::task::spawn_blocking(move || run(&app, &worker, &job)).await.unwrap_or_else(|e| {
-        let why = format!("后台任务没有跑完：{e}");
+        let why = coded(Said::new("error.plugin.task_died").with("detail", e.to_string()));
         plugin.complain(&why);
         Err(why)
     })
@@ -164,7 +165,7 @@ pub async fn ticker(app: Weak<App>, migrated: Arc<Notify>) {
                 continue;
             }
             if plugin.ticking.swap(true, Relaxed) {
-                plugin.complain("上一次定时任务还没有结束，这次跳过");
+                plugin.complain(&coded(Said::new("error.plugin.tick_busy")));
                 continue;
             }
             let app = app.clone();
@@ -188,7 +189,7 @@ async fn deliver(app: Arc<App>, plugin: Arc<Instance>, tag: String, errand: Erra
     }
     let sent = async {
         if !plugin.sends.take() {
-            return Err(format!("一小时内已代发 {PER_HOUR} 个请求，不再发"));
+            return Err(coded(Said::new("error.plugin.quota").with("n", PER_HOUR)));
         }
         send(&app, &plugin, &errand).await
     };
@@ -220,23 +221,27 @@ fn protocol_of(path: &str) -> Option<Protocol> {
 }
 
 /// `id` 是 0 时用渠道里第一个启用的、网关有凭据的账号。
-fn account(app: &App, channel: &Channel, id: u32) -> Result<Arc<Account>, &'static str> {
+fn account(app: &App, channel: &Channel, id: u32) -> Result<Arc<Account>, String> {
     let mine = channel.accounts.iter().filter(|a| if id == 0 { a.enabled } else { a.id == id });
     let mut mine = mine.filter_map(|a| app.pool.get(a.id)).peekable();
-    mine.peek().ok_or(if id == 0 { "渠道里没有启用的账号" } else { "渠道里没有这个账号" })?;
-    mine.find(|a| a.kind != AccountKind::ClientLogin).ok_or("这个账号用客户端自己的登录，网关没有凭据")
+    mine.peek().ok_or_else(|| {
+        coded(Said::new(if id == 0 { "error.plugin.no_enabled_account" } else { "error.account_missing" }))
+    })?;
+    mine.find(|a| a.kind != AccountKind::ClientLogin).ok_or_else(|| coded(Said::new("error.plugin.client_login")))
 }
 
 /// 发往这个渠道自己的地址，走它自己的代理，凭据由账号模块给出。不影响冷却。
 async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16, Bytes), String> {
-    let channel = app.config().channels.iter().find(|c| c.id == errand.channel).cloned().ok_or("渠道不存在")?;
+    let channel = app.config().channels.iter().find(|c| c.id == errand.channel).cloned().ok_or_else(|| coded(Said::new("error.channel_missing")))?;
     let account = account(app, &channel, errand.account)?;
     let wanted = protocol_of(&errand.path);
     let mut usable = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No);
-    let endpoint = usable.find(|e| wanted.is_none_or(|p| p == e.protocol)).ok_or("渠道没有这种接口")?;
+    let endpoint = usable.find(|e| wanted.is_none_or(|p| p == e.protocol)).ok_or_else(|| coded(Said::new("error.plugin.no_protocol")))?;
     let prefix = if wanted.is_some() { &endpoint.prefix } else { &channel.discovery.base_url };
     let uri: Uri =
-        format!("{}{}", prefix.trim_end_matches('/'), errand.path).parse().map_err(|e| format!("上游地址无效：{e}"))?;
+        format!("{}{}", prefix.trim_end_matches('/'), errand.path).parse().map_err(|e: hyper::http::uri::InvalidUri| {
+            coded(Said::new("attempt.url_invalid").with("detail", e.to_string()))
+        })?;
 
     let mut body = errand.body.clone();
     if let Some(fields) = body.as_object_mut()
@@ -258,11 +263,11 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
         let version = headers.entry(HeaderName::from_static("anthropic-version"));
         version.or_insert(HeaderValue::from_static("2023-06-01"));
     }
-    let client = app.upstreams.for_account(&channel, &account)?;
+    let client = app.upstreams.for_account(&channel, &account, &app.config().proxy).map_err(coded)?;
     let auth =
-        timeout(SEND_TIMEOUT, app.pool.auth(&account)).await.map_err(|_| "等凭据超时")?.map_err(|e| e.to_string())?;
+        timeout(SEND_TIMEOUT, app.pool.auth(&account)).await.map_err(|_| coded(Said::new("error.plugin.auth_timeout")))?.map_err(|e| coded(e.into()))?;
     // 余额之类的查询不花钱，不记。
-    let origin = Origin::Plugin { plugin: plugin.id().into(), replay_of: errand.replay_of };
+    let origin = Origin::Plugin { plugin: plugin.id().into() };
     let payer = Payer::of(app, origin, &channel, account.id);
     auth.apply(endpoint.protocol, &mut headers);
     crate::outgoing::wire_headers(&uri.to_string(), Some(body.len() as u64), &mut headers);
@@ -273,5 +278,5 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
     *request.headers_mut() = headers;
 
     let got = ledger::send(&client, request, SEND_TIMEOUT, MAX_REPLY, log.as_mut()).await;
-    got.error.map_or(Ok((got.status, got.body)), Err)
+    got.error.map_or(Ok((got.status, got.body)), |why| Err(coded(why)))
 }

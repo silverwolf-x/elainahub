@@ -1,5 +1,7 @@
+import { t } from "nsh/i18n";
 import { cleanup, effect, Overlay, safeAreaInsets, signal, Text, windowSize } from "nsh";
 import { Button as Base, Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
+import { why } from "../api";
 import { Icon } from "./Icon";
 import { RING, WASH } from "./tokens";
 
@@ -26,12 +28,14 @@ const dismiss = (id: string) => {
 /** 在底部说一句话。时间到自己走，悬停时不走。 */
 export function toast(options: ToastOptions | string) {
   const given = typeof options === "string" ? { text: options } : options;
-  const action = given.action ?? (given.undo && { text: "撤销", onPress: given.undo });
+  const action = given.action ?? (given.undo && { text: t("ui.undo"), onPress: given.undo });
   const id = `toast-${++next}`;
   if (action) presses.set(id, action.onPress);
   manager.push(id, { text: given.text, tone: given.tone ?? "default", action: action?.text ?? "" }, { timeout: action ? 8000 : 4000 });
   sync();
 }
+
+export const complain = (error: unknown) => toast({ text: why(error), tone: "red" });
 
 type Shown = { text: string; tone: string; action: string };
 
@@ -67,11 +71,12 @@ export function Toaster() {
 
 function Stack(props: { layer: number }) {
   const insets = safeAreaInsets();
-  // 窄屏要让开底部导航（高 55）。
-  const lift = () => insets().bottom + (windowSize().width < 760 ? 67 : 20);
+  // 窄屏要让开底部导航（高 55）；抽屉和对话框里要让开底部按钮条。
+  const lift = () => insets().bottom + (props.layer || windowSize().width < 760 ? 67 : 20);
   return (
     <If when={layers().at(-1) === props.layer}>
-    <Overlay class="inset-x-0 bottom-0 items-center px-3" style={{ paddingBottom: lift() }}>
+    {/* 用 bottom 抬高，不用内边距：内边距那一块会挡住下面的导航和抽屉按钮。 */}
+    <Overlay class="inset-x-0 items-center px-3" style={{ bottom: lift() }}>
       <ToastStack placement="bottomCenter" closeOnEscape={props.layer === 0} class="w-96 max-w-full" onExpandedChange={(e) => expanded.set(e.expanded)} onCancel={() => {
         const newest = shown().filter((one) => one.status !== "ending").at(-1);
         if (newest) dismiss(newest.id);

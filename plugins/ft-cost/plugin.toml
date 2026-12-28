@@ -8,6 +8,20 @@ name = { zh = "模型和价格", en = "Models and prices" }
 about = { zh = "按官方美元价算出每个请求花了多少钱。", en = "Prices every request at official US dollar rates." }
 off = { zh = "看不到花费", en = "Costs are not shown" }
 
+[text]
+settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
+prices_not_json = { zh = "内容不是有效的 JSON，第 %{line} 行第 %{column} 列读不下去，可能没有下载完整", en = "Not valid JSON (stopped at line %{line}, column %{column}); the download may be incomplete" }
+prices_date = { zh = "更新日期“%{date}”不是真实的日期", en = "The update date \"%{date}\" is not a real date" }
+prices_empty = { zh = "里面没有模型", en = "It lists no models" }
+prices_entry = { zh = "模型 %{model} 的内容不对：%{detail}", en = "Model %{model} has a bad entry: %{detail}" }
+prices_conflict = { zh = "%{model} 和 %{other} 是同一个模型，价格却不同", en = "%{model} and %{other} are the same model but have different prices" }
+prices_unknown = { zh = "里面没有认识的模型，格式可能变了", en = "It lists no known models; its format may have changed" }
+not_text = { zh = "内容不是文字", en = "It is not text" }
+prices_ahead = { zh = "它写的更新日期 %{date} 比今天晚 %{days} 天。电脑的日期不对也会这样", en = "It is dated %{date}, %{days} days ahead of today; a wrong PC clock also causes this" }
+prices_older = { zh = "它是 %{date} 的，比正在用的 %{used} 旧", en = "It is dated %{date}, older than the one in use (%{used})" }
+nothing_pending = { zh = "没有等着确认的价格", en = "No prices are waiting for confirmation" }
+price_bad = { zh = "%{model} 的价格写得不对，要写成 输入/输出/缓存读/缓存写/1 小时缓存写，例如 3/15/0.3", en = "The price of %{model} must be input/output/cache read/cache write/1-hour cache write, for example 3/15/0.3" }
+
 [[source]]
 repo = "https://github.com/tbphp/gpt-load"
 commit = "d10066049c55db8bf4648ac39dac28ca4f0d2a9e"
@@ -80,29 +94,6 @@ columns = [
     { key = "n", kind = "number", label = { zh = "计费的尝试", en = "Billed attempts" } },
     { key = "unpriced", kind = "number", label = { zh = "未定价", en = "Not priced" } },
     { key = "unknown", kind = "number", label = { zh = "用量未知", en = "Usage unknown" } },
-]
-
-[[view]]
-slot = "request"
-label = { zh = "花费（按官方美元价）", en = "Cost (at official USD prices)" }
-sql = """
-SELECT c.seq, c.cost_nano / 1e9 AS usd,
-  CASE c.state WHEN 0 THEN 'ok' WHEN 1 THEN 'partial' WHEN 2 THEN 'unpriced' WHEN 3 THEN 'unknown' WHEN 4 THEN 'cache' ELSE 'capped' END AS state,
-  json_extract(p.rates, '$.in') AS price_in, json_extract(p.rates, '$.read') AS price_read,
-  json_extract(p.rates, '$.write') AS price_write, json_extract(p.rates, '$.out') AS price_out,
-  json_extract(p.rates, '$.note') AS note, p.source
-FROM ft_cost c LEFT JOIN ft_cost_price p ON p.id = c.price_id
-WHERE c.time_ms = (?1 >> 10) AND c.request_id = ?1 ORDER BY c.seq"""
-columns = [
-    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
-    { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "state", kind = "tag", label = { zh = "说明", en = "Note" }, values = { ok = { zh = "用量完整", en = "Usage complete" }, partial = { zh = "用量不全，金额不完整", en = "Usage incomplete, so is the amount" }, unpriced = { zh = "未定价", en = "Not priced" }, unknown = { zh = "上游没报用量，金额未知", en = "Upstream reported no usage, cost unknown" }, cache = { zh = "缓存价未知，按输入价算", en = "Cache price unknown, input price used" }, capped = { zh = "数字太大，已封顶", en = "Too large, capped" } } },
-    { key = "price_in", kind = "money", label = { zh = "输入，每百万", en = "Input per million" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "price_read", kind = "money", label = { zh = "缓存读，每百万", en = "Cache read per million" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "price_write", kind = "money", label = { zh = "缓存写，每百万", en = "Cache write per million" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "price_out", kind = "money", label = { zh = "输出，每百万", en = "Output per million" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "note", kind = "text", label = { zh = "用的哪一档价", en = "Price tier used" }, empty = { zh = "", en = "" } },
-    { key = "source", kind = "text", label = { zh = "价格来源", en = "Price source" }, empty = { zh = "", en = "" } },
 ]
 
 [[view]]

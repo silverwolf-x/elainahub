@@ -250,7 +250,7 @@ impl Flow {
             }
         }
         // 写出去的块已经关上，再补只会让客户端执行错的命令。
-        if text.trim().is_empty() { Ok(()) } else { Err("上游在工具调用结束之后又发来参数".into()) }
+        if text.trim().is_empty() { Ok(()) } else { Err(elaina_plugin::said!("late_arguments").to_string()) }
     }
 
     fn write_args(&mut self, text: &str) {

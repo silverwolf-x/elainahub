@@ -9,7 +9,7 @@ use bytes::Bytes;
 use elaina_plugin::{Candidate, event, outcome};
 use elainahub::config::FeatureConfig;
 use elainahub::parse::parse;
-use elainahub::plugins::{Ended, Opening, Plugins};
+use elainahub::plugins::{Opening, Plugins};
 use elainahub::redact::HeaderRules;
 use elainahub::secrets::Secrets;
 use elainahub::sqlite::Db;
@@ -35,7 +35,7 @@ fn headers(all: &[(&'static str, &str)]) -> HeaderMap {
 }
 
 fn request(id: u64, extra: &[(&'static str, &str)]) -> RequestState {
-    let mut all = vec![("authorization", SECRET), ("x-sample-session", "s1"), ("user-agent", "test")];
+    let mut all = vec![("authorization", SECRET), ("user-agent", "test")];
     all.extend(extra);
     RequestState {
         id,
@@ -58,7 +58,7 @@ fn request(id: u64, extra: &[(&'static str, &str)]) -> RequestState {
 
 fn settings(plugins: &Plugins, form: &str, panic: &str) -> BTreeMap<String, FeatureConfig> {
     let mut feature = FeatureConfig { source: form.into(), ..FeatureConfig::default() };
-    feature.settings = json!({"rename": {"asked": "used"}, "avoid": [7], "retry_empty": true, "panic": panic})
+    feature.settings = json!({"rename": {"asked": "used"}, "avoid": [7], "panic": panic})
         .as_object()
         .expect("object")
         .clone();
@@ -95,7 +95,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     assert!(!page(&plugins).enabled, "没有启用就在运行");
     let plugins = plugins.rebuild(&settings(&plugins, form, "none"));
     let info = page(&plugins);
-    assert_eq!((info.form.as_str(), info.stopped.as_str()), (if form == "dll" { "dll" } else { "builtin" }, ""));
+    assert_eq!((info.form.as_str(), info.stopped), (if form == "dll" { "dll" } else { "builtin" }, None));
 
     let mut req = request(1 << 20, &[]);
     assert!(plugins.request(&mut req, &|_| true).is_none());
@@ -106,7 +106,6 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     let candidate = |account, inflight| Candidate {
         channel: 1,
         account,
-        weight: 1,
         used_permille: u16::MAX,
         inflight,
         reset_at_ms: 0,
@@ -115,14 +114,10 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
 
     let attempt =
         AttemptState { req: &req, seq: 1, protocol: Protocol::Messages, channel: 1, account: 8, model: "used" };
-    let mut outgoing = headers(&[("x-sample-session", "s1"), ("user-agent", "test")]);
+    let mut outgoing = headers(&[("user-agent", "test")]);
     plugins.outbound(&attempt, &mut outgoing).expect("outbound");
     writeln!(seen, "{outgoing:?}").expect("write");
     plugins.head(&attempt, 200, &headers(&[("request-id", "r1")]), false).expect("head");
-    let ended = Ended { outcome: outcome::EMPTY, rule: 0, status: 200, committed: false, duration_ms: 5 };
-    let again = plugins.end(&attempt, &ended).expect("end");
-    let late = plugins.end(&attempt, &Ended { committed: true, ..ended }).expect("end");
-    writeln!(seen, "{again} {late}").expect("write");
 
     let converter = plugins.converter(Protocol::Chat, Protocol::Chat).expect("converter");
     let opening = Opening {
@@ -133,6 +128,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
         quirks: "{}",
         model: "used",
         body: br#"{"messages":[],"model":"asked"}"#,
+        about: Default::default(),
     };
     let (body, mut conversion) = converter.open(&opening).expect("open");
     let mut chunks = vec![body];
@@ -166,6 +162,10 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
             partial: false,
             turnstate_removed: false,
             losses: Vec::new(),
+            upstream_ws: false,
+            ws_conn: 0,
+            ws_fallback: 0,
+            ws_error: None,
         })
         .into();
     let db = Db::open(&dir.join("test.db"), false).expect("db");
@@ -174,7 +174,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
         .and_then(|()| db.exec("INSERT INTO ft_sample VALUES (1700000000000, 1048576, 0)"))
         .expect("old table");
     assert!(plugins.migrate(&db).is_empty());
-    let parsed = parse(record, secrets, &HeaderRules::from_feature(None).expect("rules"));
+    let parsed = parse(record, secrets, &HeaderRules::default());
     let errors = db.transaction(|tx| Ok(plugins.record(&parsed, tx).errors)).expect("transaction");
     assert!(errors.is_empty(), "{errors:?}");
     for at in 0..2 {
@@ -190,12 +190,12 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     // 出错的钩子被跳过，第三次之后停用，原因看得到，再启用就恢复。
     let plugins = plugins.rebuild(&settings(&plugins, form, "pick"));
     for _ in 0..3 {
-        assert!(plugins.pick(&req, &[candidate(7, 0)]).prefer.is_none());
+        assert_eq!(plugins.pick(&req, &[candidate(7, 0), candidate(8, 0)]).avoid, 0);
     }
-    writeln!(seen, "{}", page(&plugins).stopped).expect("write");
+    writeln!(seen, "{:?}", page(&plugins).stopped).expect("write");
     let plugins = plugins.rebuild(&settings(&plugins, form, "none"));
-    assert_eq!(page(&plugins).stopped, "");
-    assert_eq!(plugins.pick(&req, &[candidate(8, 0)]).prefer, Some(0));
+    assert_eq!(page(&plugins).stopped, None);
+    assert_eq!(plugins.pick(&req, &[candidate(7, 0), candidate(8, 0)]).avoid, 1);
 
     assert_eq!(dir.join("plugins/.running").exists(), form == "dll");
     seen
@@ -211,7 +211,6 @@ fn dll_and_builtin_behave_the_same() {
         "used ",
         "pong",
         "x-sample",
-        "true false",
         r#"\"model\":\"used\""#,
         "event: delta",
         "内部错误：设置要求 pick 出错",

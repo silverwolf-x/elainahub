@@ -94,12 +94,9 @@ fn text(value: Option<&str>) -> Str<'_> {
 
 pub fn request<'a>(req: &'a RequestState, headers: Headers<'a>, models: &'a [Str<'a>]) -> RequestView<'a> {
     RequestView {
-        size: size_of::<RequestView<'_>>() as u32,
         protocol: req.protocol as u8,
         operation: req.operation,
-        agent: req.agent,
         class: req.class,
-        complete: u8::from(req.complete),
         stream: u8::from(req.stream),
         id: req.id,
         client: (&*req.client).into(),
@@ -117,7 +114,6 @@ pub fn request<'a>(req: &'a RequestState, headers: Headers<'a>, models: &'a [Str
 
 pub fn attempt<'a>(attempt: &AttemptState<'a>, request: &'a RequestView<'a>, headers: Headers<'a>) -> AttemptView<'a> {
     AttemptView {
-        size: size_of::<AttemptView<'_>>() as u32,
         seq: attempt.seq,
         protocol: attempt.protocol as u8,
         request,
@@ -130,12 +126,9 @@ pub fn attempt<'a>(attempt: &AttemptState<'a>, request: &'a RequestView<'a>, hea
 
 pub fn recorded_request(record: &Parsed) -> RequestView<'_> {
     RequestView {
-        size: size_of::<RequestView<'_>>() as u32,
         protocol: record.protocol as u8,
         operation: record.operation,
-        agent: record.agent,
         class: record.class,
-        complete: 1,
         stream: u8::from(record.stream),
         id: record.id,
         client: (&*record.client).into(),
@@ -211,7 +204,6 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
     record.tries.iter().enumerate().map(move |(at, t)| {
         let f = &t.facts;
         TryView {
-            size: size_of::<TryView<'_>>() as u32,
             seq: t.seq,
             rule: t.rule,
             partial: f.partial,
@@ -244,9 +236,7 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             // 解析结果里只有整个请求的错误文字，它说的是最后一次。
             error: text(Some(record.error.as_str()).filter(|e| at == last && !e.is_empty())),
             turnstate_removed: u8::from(t.turnstate_removed),
-            request_headers: recorded(&t.req_headers),
             response_headers: recorded(&t.res_headers),
-            stream_headers: recorded(&t.stream_headers),
             losses: text(losses.get(at).map(String::as_str).filter(|l| !l.is_empty())),
         }
     })
@@ -262,14 +252,12 @@ pub fn record<'a>(
 ) -> RecordView<'a> {
     let some = |text: &'a str| if text.is_empty() { Str::NONE } else { text.into() };
     RecordView {
-        size: size_of::<RecordView<'_>>() as u32,
         outcome: record.outcome,
         detail_lost: record.detail_lost,
         status: record.status,
         request,
         time_ms: record.time_ms,
         duration_ms: record.duration_ms,
-        gateway_us: record.gw_us,
         prefix: record.facts.prefix,
         channel: record.channel_id,
         account: record.account_id,

@@ -12,6 +12,7 @@ use tokio::time::{Instant, timeout};
 use crate::config::Channel;
 use crate::proxy::operation;
 use crate::relay::{Log, millis};
+use crate::said::Said;
 use crate::scan::Scan;
 use crate::store::next_id;
 use crate::types::{Origin, Protocol, RequestRecord, RequestState, Transport, Try};
@@ -91,7 +92,7 @@ impl<'a> Payer<'a> {
             ttft_ms: None,
             rule: 0,
             official,
-            why: self.origin.name(),
+            why: "attempt.own",
             body_bytes: body.len() as u64,
             req_headers: headers.clone(),
             res_headers: HeaderMap::new(),
@@ -99,6 +100,10 @@ impl<'a> Payer<'a> {
             partial: false,
             turnstate_removed: false,
             losses: Vec::new(),
+            upstream_ws: false,
+            ws_conn: 0,
+            ws_fallback: 0,
+            ws_error: None,
         });
         Log::new(self.app.clone(), record, Instant::now())
     }
@@ -121,7 +126,7 @@ pub(crate) struct Got {
     pub(crate) unreachable: bool,
     /// 没连上是因为这个代理。
     pub(crate) proxy: Option<String>,
-    pub(crate) error: Option<String>,
+    pub(crate) error: Option<Said>,
 }
 
 /// 发一个请求，至多收 `cap` 字节。花钱的要带 `log`；读模型列表、查余额不花钱，不带。
@@ -145,7 +150,7 @@ pub(crate) async fn send(
         got.status = parts.status.as_u16();
         got.headers = parts.headers;
         while let Some(frame) = incoming.frame().await {
-            let frame = frame.map_err(|e| (false, format!("读响应失败：{}", explain(&e))))?;
+            let frame = frame.map_err(|e| (false, Said::new("attempt.read_failed").with("why", explain(&e))))?;
             if let Ok(chunk) = frame.into_data() {
                 got.first_ms.get_or_insert_with(|| millis(start));
                 let room = cap - all.len();
@@ -156,9 +161,9 @@ pub(crate) async fn send(
             }
         }
         got.whole = true;
-        Ok::<(), (bool, String)>(())
+        Ok::<(), (bool, Said)>(())
     };
-    let late = |_| Err((false, format!("{} 秒没有收完响应", limit.as_secs())));
+    let late = |_| Err((false, Said::new("attempt.read_timeout").with("seconds", limit.as_secs())));
     if let Err((unreachable, why)) = timeout(limit, exchange).await.unwrap_or_else(late) {
         got.unreachable = unreachable;
         got.error = Some(why);
@@ -180,8 +185,8 @@ fn note(log: &mut Log, got: &Got) {
         (true, false) => outcome::INCOMPLETE,
         (false, _) => outcome::ERROR,
     };
-    if let Some(why) = &got.error {
-        record.error.clone_from(why);
+    if got.error.is_some() {
+        record.error.clone_from(&got.error);
     } else if !ok {
         record.error_body = got.body.slice(..got.body.len().min(MAX_ERROR_BODY));
     }

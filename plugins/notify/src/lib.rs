@@ -20,8 +20,8 @@ struct Settings {
 }
 
 fn settings(text: &str) -> Result<Settings, String> {
-    let all: Json = serde_json::from_str(text).map_err(|e| format!("设置读不懂：{e}"))?;
-    let on = |key: &str| all[key].as_bool().ok_or_else(|| format!("设置里没有 {key}"));
+    let all: Json = serde_json::from_str(text).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
+    let on = |key: &str| all[key].as_bool().ok_or_else(|| elaina_plugin::said!("setting_missing", key = key).to_string());
     Ok(Settings { all_failed: on("all_failed")?, key_invalid: on("key_invalid")?, model_changed: on("model_changed")? })
 }
 
@@ -30,17 +30,6 @@ struct Notify {
     settings: Live<Settings>,
     /// 每件事上次弹的时间。
     told: Mutex<HashMap<String, i64>>,
-}
-
-/// 密钥不能用的原因。
-fn refused(rule: u8) -> Option<&'static str> {
-    Some(match rule {
-        21 => "余额不足",
-        23 => "上游要求付费（402）",
-        31 => "密钥失效（401）",
-        34 => "被上游拒绝（403）",
-        _ => return None,
-    })
 }
 
 impl Notify {
@@ -64,18 +53,22 @@ impl Notify {
         self.host.select("SELECT name FROM label WHERE kind = ?1 AND id = ?2", &[kind.into(), id.into()], |row| {
             name = row.first().and_then(Value::text).map(str::to_owned);
         })?;
-        Ok(name.unwrap_or_else(|| format!("{id} 号")))
+        Ok(name.unwrap_or_else(|| format!("#{id}")))
     }
 
-    fn place(&self, channel: u32, account: u32) -> Result<String, String> {
-        Ok(format!("渠道「{}」的账号「{}」", self.name(0, channel)?, self.name(1, account)?))
-    }
-
+    /// 账号不能用时弹一次，正文按原因分句。
     fn key(&self, t: &TryView<'_>, now: i64, out: &Out) -> Result<(), String> {
-        let Some(why) = refused(t.rule) else { return Ok(()) };
-        if self.fresh(format!("key {} {}", t.account, t.rule), now) {
-            out.notify("账号用不了", &format!("{}：{why}", self.place(t.channel, t.account)?));
+        if !matches!(t.rule, 21 | 23 | 31 | 34) || !self.fresh(format!("key {} {}", t.account, t.rule), now) {
+            return Ok(());
         }
+        let (channel, account) = (self.name(0, t.channel)?, self.name(1, t.account)?);
+        let body = match t.rule {
+            21 => elaina_plugin::said!("down_balance", channel = channel, account = account),
+            23 => elaina_plugin::said!("down_payment", channel = channel, account = account),
+            31 => elaina_plugin::said!("down_key", channel = channel, account = account),
+            _ => elaina_plugin::said!("down_forbidden", channel = channel, account = account),
+        };
+        out.notify(&elaina_plugin::said!("account_down").to_string(), &body.to_string());
         Ok(())
     }
 
@@ -95,10 +88,10 @@ impl Notify {
         channels.sort_unstable();
         channels.dedup();
         let text = match channels.len() {
-            0 => "没有渠道可用，请求没有发出去".to_owned(),
-            n => format!("这个请求试过的 {n} 个渠道都失败了，最后一次的状态码是 {}", view.status),
+            0 => elaina_plugin::said!("no_channel").to_string(),
+            n => elaina_plugin::said!("all_failed", n = n, status = view.status).to_string(),
         };
-        out.notify(&format!("模型 {model} 请求失败"), &text);
+        out.notify(&elaina_plugin::said!("model_failed", model = model).to_string(), &text);
     }
 
     /// 读 ft-model-check 刚写下的结论。O(这个请求的结论数)，走索引。
@@ -116,8 +109,8 @@ impl Notify {
         })?;
         for (channel, account, sent, reported) in found {
             if self.fresh(format!("model {account} {sent} {reported}"), now) {
-                let place = self.place(channel, account)?;
-                out.notify("回报的模型不同", &format!("{place}：请求 {sent}，上游回报 {reported}"));
+                let (channel, account) = (self.name(0, channel)?, self.name(1, account)?);
+                out.notify(&elaina_plugin::said!("mismatch").to_string(), &elaina_plugin::said!("mismatch_body", channel = channel, account = account, sent = sent, reported = reported).to_string());
             }
         }
         Ok(())
@@ -155,7 +148,7 @@ impl Plugin for Notify {
 
     fn task(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
         if view.kind == task::ACTION && view.name.text() == Some("test") {
-            out.notify("通知正常", "出问题时会像这样提醒你");
+            out.notify(&elaina_plugin::said!("test_title").to_string(), &elaina_plugin::said!("test_body").to_string());
             out.result(&json!({ "sent": true }).to_string());
         }
         Ok(())

@@ -1,6 +1,8 @@
-import { colorScheme, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { cleanup, colorScheme, effect, type JSX, Scroll, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
-import { adminToken, locked, redeem, restore, signIn } from "../api";
+import { t } from "nsh/i18n";
+import { adminToken, followLanguage, locked, redeem, restore, signIn, why } from "../api";
+import { followPlugins } from "../pages/plugins/data";
 import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
 import { RequestsHead } from "../pages/Requests";
 import { BoardHead } from "../pages/Board";
@@ -8,11 +10,11 @@ import { ModelsHead } from "../pages/Models";
 import { ChannelsHead } from "../pages/Channels";
 import { Button, Card, Field, Icon, IconButton, TextField, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
+import { Banners } from "./Banners";
 import { go, login, PAGES, route, takeLogin } from "./routes";
 
 const ready = signal(false);
-const say = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const fail = (error: unknown) => toast({ text: `浏览器没存下来，下次要重来：${say(error)}`, tone: "red" });
+const fail = (error: unknown) => toast({ text: t("shell.not_saved", { why: why(error) }), tone: "red" });
 
 async function boot() {
   try {
@@ -34,7 +36,7 @@ async function enter() {
   try {
     await (given.kind === "o" ? redeem(given.value) : signIn(given.value));
   } catch (error) {
-    toast({ text: say(error), tone: "red" });
+    toast({ text: why(error), tone: "red" });
   }
 }
 
@@ -48,16 +50,19 @@ const narrow = () => windowSize().width < 760;
 /** 顶栏右边各页的主操作（时间范围、刷新、添加）。页面导出一个 XxxHead，在这里登记一行。 */
 const HEADS: Partial<Record<string, () => JSX.Element>> = { board: BoardHead, requests: RequestsHead, channels: ChannelsHead, models: ModelsHead };
 
+/** 不是表格的页整页滚。每次切进来都是新的滚动容器，所以从顶部开始；表格页自己滚，不套这一层。 */
+const scrolled = (children: JSX.Element) => <Scroll class="min-h-0 flex-1" contentClass="gap-3">{children}</Scroll>;
+
 function Links() {
   return (
     <Each of={PAGES} key={(one) => one.id}>
       {(one) => {
         const on = () => route().page === one().id;
         return (
-          <Base role="link" selected={on()} accessibilityLabel={one().title} onPress={() => go(one().id)}
+          <Base role="link" selected={on()} accessibilityLabel={t(`nav.${one().id}`)} onPress={() => go(one().id)}
             class={`${narrow() ? "h-11.5 flex-1 items-center justify-center gap-0.5" : "h-8.5 flex-row items-center gap-2.5 px-2.5"} rounded-(--radius) ${on() ? "bg-brand-soft" : "hover:bg-accent"} ${WASH} ${RING}`}>
             <Icon name={one().icon} tone={on() ? "brand" : "muted"} />
-            <Text class={`${narrow() ? "text-xs" : "text-sm"} ${on() ? "font-semibold text-brand" : "text-foreground"}`}>{one().title}</Text>
+            <Text class={`${narrow() ? "text-xs" : "text-sm"} ${on() ? "font-semibold text-brand" : "text-foreground"}`}>{t(`nav.${one().id}`)}</Text>
           </Base>
         );
       }}
@@ -77,18 +82,18 @@ function SignIn() {
     try {
       await signIn(token);
     } catch (error) {
-      wrong.set(say(error));
+      wrong.set(why(error));
     }
     busy.set(false);
   };
   return (
     <View class="flex-1 items-center justify-center bg-background p-4">
       <Card title="elainahub" class="w-96 max-w-full">
-        <Text class="text-sm text-muted-foreground">输入口令，管理这台电脑上的网关。</Text>
-        <Field label="口令" error={wrong() || (locked() ? "口令不对，或者已经失效。" : null)}>
-          <TextField secret label="口令" placeholder="口令或整条链接" value={text()} onChange={(value) => text.set(value)} onSubmit={submit} />
+        <Text class="text-sm text-muted-foreground">{t("shell.intro")}</Text>
+        <Field label={t("shell.token")} error={wrong() || (locked() ? t("shell.wrong_token") : null)}>
+          <TextField secret label={t("shell.token")} placeholder={t("shell.token_hint")} value={text()} onChange={(value) => text.set(value)} onSubmit={submit} />
         </Field>
-        <Button text="登录" variant="primary" busy={busy()} disabled={!text().trim()} onPress={submit} />
+        <Button text={t("shell.sign_in")} variant="primary" busy={busy()} disabled={!text().trim()} onPress={submit} />
       </Card>
     </View>
   );
@@ -97,12 +102,14 @@ function SignIn() {
 export function Shell() {
   const at = (id: string) => route().page === id;
   effect(() => { if (ready() && login()) void enter(); });
+  cleanup(followLanguage());
+  cleanup(followPlugins());
   return (
     <View class="flex-1 bg-background font-sans">
       <If when={adminToken() && !locked()} else={<If when={ready()}><SignIn /></If>}>
         <View class={narrow() ? "flex-1" : "flex-1 flex-row"}>
           <If when={!narrow()}>
-            <View role="navigation" accessibilityLabel="主导航" class="w-50 gap-0.5 border-r border-border bg-card px-2.5 pb-3">
+            <View role="navigation" accessibilityLabel={t("shell.nav")} class="w-50 gap-0.5 border-r border-border bg-card px-2.5 pb-3">
               <View class="h-14 flex-row items-center gap-2.5 px-2">
                 <View class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
                 <Text class="text-sm font-semibold text-foreground">elainahub</Text>
@@ -112,20 +119,21 @@ export function Shell() {
           </If>
           <View class="min-h-0 min-w-0 flex-1">
             <View class="h-14 flex-row items-center gap-3 border-b border-border bg-card px-5">
-              <Text role="header" accessibilityLevel={1} class="flex-1 text-xl font-semibold text-foreground">{PAGES.find((one) => one.id === route().page)!.title}</Text>
+              <Text role="header" accessibilityLevel={1} class="flex-1 text-xl font-semibold text-foreground">{t(`nav.${route().page}`)}</Text>
               <Each of={[route().page]} key={(page) => page}>{(page) => HEADS[page()]?.()}</Each>
-              <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? "换成浅色" : "换成深色"} onPress={flip} />
+              <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? t("shell.light") : t("shell.dark")} onPress={flip} />
             </View>
             <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3" : "px-5 pb-6 pt-3.5"}`}>
+              <Banners />
               <If when={at("board")}><Board /></If>
               <If when={at("requests")}><Requests /></If>
               <If when={at("channels")}><Channels /></If>
-              <If when={at("models")}><Models /></If>
-              <If when={at("plugins")}><Plugins /></If>
-              <If when={at("settings")}><Settings /></If>
+              <If when={at("models")}>{scrolled(<Models />)}</If>
+              <If when={at("plugins")}>{scrolled(<Plugins />)}</If>
+              <If when={at("settings")}>{scrolled(<Settings />)}</If>
             </View>
           </View>
-          <If when={narrow()}><View role="navigation" accessibilityLabel="主导航" class="flex-row border-t border-border bg-card p-1"><Links /></View></If>
+          <If when={narrow()}><View role="navigation" accessibilityLabel={t("shell.nav")} class="flex-row border-t border-border bg-card p-1"><Links /></View></If>
         </View>
       </If>
       <Toaster />

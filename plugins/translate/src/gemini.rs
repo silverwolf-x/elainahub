@@ -25,15 +25,15 @@ fn either<'a>(fields: &mut Fields<'a>, camel: &str, snake: &str) -> Option<Node<
 }
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
-    let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
+    let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     body.skip(&["model"]);
     if either(&mut body, "cachedContent", "cached_content").is_some() {
-        return Err("cachedContent 指向 Google 保存的缓存，转不了".into());
+        return Err(elaina_plugin::said!("cached_content").to_string());
     }
     let config = either(&mut body, "generationConfig", "generation_config");
     let mut config = config.and_then(Node::into_fields).unwrap_or_default();
     if config.take("candidateCount").and_then(|n| n.as_u64()).is_some_and(|n| n > 1) {
-        return Err("转换时不支持 candidateCount 大于 1".into());
+        return Err(elaina_plugin::said!("candidate_count").to_string());
     }
     let mut request = Request {
         max_tokens: config.take("maxOutputTokens").and_then(|n| n.as_u64()),
@@ -64,7 +64,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         request.system.extend(texts.filter(|t| !t.is_empty()).map(Block::new));
     }
     let mut calls = Calls::default();
-    for content in body.take("contents").ok_or("没有 contents")?.into_list() {
+    for content in body.take("contents").ok_or(elaina_plugin::said!("no_contents").to_string())?.into_list() {
         let Some(mut content) = content.into_fields() else { continue };
         let role = if content.text("role").as_deref() == Some("model") { Role::Assistant } else { Role::User };
         let mut parts = Vec::new();
@@ -509,7 +509,7 @@ impl Upstream {
             return Ok(Some(message.to_owned()));
         }
         if let Some(reason) = data.at(&["promptFeedback", "blockReason"]).and_then(Node::text) {
-            return Ok(Some(format!("Gemini 拒绝了这段输入：{reason}")));
+            return Ok(Some(elaina_plugin::said!("gemini_blocked", reason = reason).to_string()));
         }
         flow.start(data.str("responseId").unwrap_or_default(), data.str("modelVersion").unwrap_or_default());
         if let Some(usage) = data.get("usageMetadata") {
@@ -527,7 +527,7 @@ impl Upstream {
             }
             // 模型写坏了工具调用，回复里什么也没有。
             Some(reason @ ("MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL")) => {
-                return Ok(Some(format!("Gemini 写坏了工具调用：{reason}")));
+                return Ok(Some(elaina_plugin::said!("gemini_bad_call", reason = reason).to_string()));
             }
             Some(_) => flow.stop(Stop::End),
         }
@@ -548,7 +548,7 @@ impl Reader for Upstream {
             return Err(why);
         }
         if !flow.stopped() {
-            return Err("上游的回复里没有 candidates".into());
+            return Err(elaina_plugin::said!("no_candidates").to_string());
         }
         flow.finish();
         Ok(())

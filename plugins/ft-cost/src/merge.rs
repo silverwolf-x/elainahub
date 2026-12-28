@@ -137,7 +137,7 @@ pub fn merge(next: &Table, now: &Table, trusted: &HashSet<&str>, now_ms: i64) ->
         }
     }
 
-    let models = all["models"].as_object_mut().ok_or_else(|| why("里面没有模型", "it lists no models"))?;
+    let models = all["models"].as_object_mut().ok_or_else(|| why("prices_empty", json!({})))?;
     models.retain(|name, entry| {
         if let Some(same) = entry.get_mut("same").and_then(Json::as_array_mut) {
             same.retain(|name| name.as_str().is_some_and(|name| !strip.contains(&key(name))));

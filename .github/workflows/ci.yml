@@ -46,7 +46,7 @@ jobs:
           predicate-quantifier: some-with-excludes
           filters: |
             code: ['**', '!docs/**', '!**/*.md']
-            rust: ['**', '!ui/**', '!docs/**', '!**/*.md']
+            rust: ['**', '!ui/*', '!ui/src/**', '!ui/locales/app.*', '!docs/**', '!**/*.md']
             ui: ['ui/**', '.github/workflows/ci.yml', '.github/scripts/ui.sh']
       # dev 和 main 只收功能，规则见 AGENTS.md。
       - if: steps.changes.outputs.code == 'false'

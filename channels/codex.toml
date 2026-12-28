@@ -3,7 +3,7 @@
 # - https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs
 id = "codex"
 vendor = "openai"
-name = "Codex（ChatGPT 登录）"
+name = { zh = "Codex（ChatGPT 登录）", en = "Codex (ChatGPT sign-in)" }
 base_url = "https://chatgpt.com/backend-api/codex"
 hosts = ["chatgpt.com"]
 marks = ["codex"]
@@ -24,6 +24,22 @@ login_names = [
     "gpt-5.5",
 ]
 auth_header = "bearer"
+
+# 后端的硬要求（2026-12-28 实测）：必须流式、不许存；temperature、metadata 不收。
+# 其余几项是 sub2api 和 CLIProxyAPI 都删的。
+[forced]
+session = "prompt_cache_key"
+# input 只收列表，一句话的字符串要包成一条 user 消息（2026-12-28 实测回 400 "Input must be a list"）。
+as_message = "input"
+set = { stream = true, store = false }
+drop = ["temperature", "top_p", "metadata", "user", "truncation", "prompt_cache_retention", "max_completion_tokens", "max_tokens"]
+
+# 官方客户端每次都带的值，客户端没给才补（openai/codex codex-rs/core/src/client.rs 的 build_responses_request，2026-12-28 查 main）。
+[forced.default]
+include = ["reasoning.encrypted_content"]
+tool_choice = "auto"
+parallel_tool_calls = true
+reasoning = { summary = "auto" }
 
 [endpoints]
 responses = "https://chatgpt.com/backend-api/codex"

@@ -5,12 +5,13 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Failure, Outcome};
+use super::{Failure, Outcome, hidden};
 use crate::config::Channel;
 use crate::discover::{self, Asked};
 use crate::ledger::Payer;
+use crate::said::Said;
 use crate::types::{AccountKind, Availability, Endpoint, Origin, Protocol};
-use crate::{App, cost};
+use crate::{App, cost, oauth};
 
 /// 会思考的模型要先想完才开口，太小就没有文字。
 const MOST: u32 = 256;
@@ -19,13 +20,63 @@ const MAX_TEXT: usize = 4000;
 #[derive(Deserialize)]
 pub(super) struct Trial {
     channel_id: u32,
-    /// 没写就用第一个启用的 API 密钥账号。
+    /// 没写就用第一个启用的 API 密钥账号，没有就用 Codex、Claude 账号。
     account_id: Option<u32>,
     /// 空着就挑渠道里最便宜的模型。
     #[serde(default)]
     model: String,
     #[serde(default)]
     text: String,
+}
+
+const PLUGIN: &str = "model-fingerprint";
+/// 一题要报三百来个数。关不掉推理的模型还要先想，这只是上限，按实际用量收费。
+const NUMBERS_MOST: u32 = 8192;
+
+/// 按各家官方写法关掉推理，关不掉的调到最低；不知道怎么写的模型什么都不带。
+fn reasoning_off(protocol: Protocol, model: &str) -> Option<(&'static str, Value)> {
+    let name = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let is = |starts: &[&str]| starts.iter().any(|start| name.starts_with(start));
+    let effort = || {
+        if is(&["gpt-5."]) || is(&["gpt-6"]) {
+            Some("none")
+        } else if is(&["gpt-5"]) {
+            Some("minimal")
+        } else {
+            is(&["o1", "o3", "o4"]).then_some("low")
+        }
+    };
+    let disabled = || ("thinking", json!({"type": "disabled"}));
+    match protocol {
+        Protocol::Messages => Some(disabled()),
+        Protocol::Chat if is(&["deepseek", "glm", "kimi"]) => Some(disabled()),
+        Protocol::Chat => effort().map(|effort| ("reasoning_effort", json!(effort))),
+        Protocol::Responses => effort().map(|effort| ("reasoning", json!({"effort": effort}))),
+        Protocol::Gemini if is(&["gemini-2.5-flash"]) => Some(("thinkingConfig", json!({"thinkingBudget": 0}))),
+        Protocol::Gemini if is(&["gemini-3"]) => Some(("thinkingConfig", json!({"thinkingLevel": "low"}))),
+        Protocol::Gemini => None,
+    }
+}
+
+/// 回了 200 却没有正文：把停下的原因和推理用量说出来。
+fn silent(protocol: Protocol, body: &Value, reasoning: u64) -> Said {
+    let at = match protocol {
+        Protocol::Chat => "/choices/0/finish_reason",
+        Protocol::Responses => "/incomplete_details/reason",
+        Protocol::Messages => "/stop_reason",
+        Protocol::Gemini => "/candidates/0/finishReason",
+    };
+    let reason = body.pointer(at).and_then(Value::as_str).unwrap_or("-");
+    Said::new("detect.no_text").with("reason", reason).with("reasoning", reasoning)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Fingerprint {
+    channel_id: u32,
+    account_id: Option<u32>,
+    /// 空着就用隐藏提示词默认测的那个模型。
+    #[serde(default)]
+    model: String,
 }
 
 /// 从模型名猜该走哪个协议，和它的端点。
@@ -54,18 +105,34 @@ pub(super) async fn ask(
     account: u32,
     model: &str,
     say: (&str, u32),
-) -> Result<(Protocol, Asked), String> {
-    let account = app.pool.get(account).filter(|a| a.channel == channel.id).ok_or("渠道里没有这个账号")?;
-    if account.kind != AccountKind::ApiKey {
-        return Err("登录账号只服务官方客户端，不能用来测试".into());
-    }
-    let endpoint = endpoint(channel, model).ok_or("渠道没有可用的端点")?;
-    let client = app.upstreams.for_account(channel, &account)?;
-    let auth = app.pool.auth(&account).await.map_err(|e| e.to_string())?;
+    quiet: bool,
+) -> Result<(Protocol, Asked), Said> {
+    let account = app.pool.get(account).filter(|a| a.channel == channel.id);
+    let account = account.ok_or_else(|| Said::new("error.account_missing"))?;
+    // Codex 登录账号只有官方的 Responses 一个地址，正文要过它的硬要求。
+    let (protocol, prefix, forced) = match account.kind {
+        AccountKind::ApiKey => {
+            let found = endpoint(channel, model).ok_or_else(|| Said::new("detect.no_base"))?;
+            (found.protocol, Arc::<str>::from(found.prefix.as_str()), None)
+        }
+        AccountKind::Codex => {
+            let official = oauth::official(account.kind, Protocol::Responses);
+            let prefix = official.ok_or_else(|| Said::new("detect.no_base"))?;
+            (Protocol::Responses, prefix, discover::preset("codex").map(|p| &p.forced))
+        }
+        AccountKind::Claude => {
+            let official = oauth::official(account.kind, Protocol::Messages);
+            (Protocol::Messages, official.ok_or_else(|| Said::new("detect.no_base"))?, None)
+        }
+        AccountKind::ClientLogin => return Err(Said::new("detect.login_untestable")),
+    };
+    let client = app.upstreams.for_account(channel, &account, &app.config().proxy)?;
+    let auth = app.pool.auth(&account).await?;
     let payer = Payer::of(app, origin, channel, account.id);
     let apply = |protocol, headers: &mut hyper::HeaderMap| auth.apply(protocol, headers);
-    let to = (endpoint.protocol, endpoint.prefix.trim_end_matches('/'), model);
-    Ok((endpoint.protocol, discover::ask(&payer, &client, to, say, &apply).await))
+    let to = (protocol, prefix.trim_end_matches('/'), model);
+    let off = quiet.then(|| reasoning_off(protocol, model)).flatten();
+    Ok((protocol, discover::ask(&payer, &client, to, say, off, forced, &apply).await))
 }
 
 /// 答的文字，不含思考。
@@ -98,31 +165,112 @@ pub(super) async fn cost(app: &App, id: u64) -> Result<Option<f64>, Failure> {
     Ok(None)
 }
 
+/// 模型指纹：题目和打分在 model-fingerprint 插件里，这里只管发。插件关着就在发之前报错。
+/// 每题一个请求，来源是 test，照样记账。
+pub(super) async fn fingerprint(app: &Arc<App>, ask_for: Fingerprint) -> Outcome {
+    let config = app.config();
+    let channel = config.channel(ask_for.channel_id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
+    let usable = |kind: AccountKind| channel.accounts.iter().find(|a| a.enabled && a.kind == kind).map(|a| a.id);
+    let first = || {
+        usable(AccountKind::ApiKey).or_else(|| usable(AccountKind::Codex)).or_else(|| usable(AccountKind::Claude))
+    };
+    let account = ask_for.account_id.or_else(first);
+    let account = account.ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
+    let given = Some(ask_for.model.trim().to_owned()).filter(|model| !model.is_empty());
+    let given = given.or_else(|| {
+        let snapshot = app.snapshot();
+        hidden::default_model(channel, &|model| snapshot.routes.index.price(model))
+    });
+    let given = given.ok_or_else(|| Failure::bad(Said::new("error.model_missing")))?;
+    let model = channel.aliases.get(&given).filter(|to| !to.is_empty()).unwrap_or(&given);
+    let plugins = app.snapshot().plugins.clone();
+    let set = plugins.action(PLUGIN, "prompts", "{}").await.map_err(Failure::bad)?;
+    let (mut texts, mut failed) = (Vec::new(), None);
+    let prompts: Vec<&str> = set["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    // 三题一起发，不用一题等一题。
+    for group in prompts.chunks(3) {
+        let one = |i: usize| {
+            let prompt = group.get(i).copied();
+            async move {
+                match prompt {
+                    Some(prompt) => {
+                        let say = (prompt, NUMBERS_MOST);
+                        ask(app, Origin::Test, channel, account, model, say, true).await.map(Some)
+                    }
+                    None => Ok(None),
+                }
+            }
+        };
+        let (first, second, third) = tokio::join!(one(0), one(1), one(2));
+        for sent in [first, second, third] {
+            let Some((protocol, asked)) = sent.map_err(Failure::bad)? else { continue };
+            let text = match &asked.sent {
+                Ok(reply) if reply.ok() => match reply.json() {
+                    Some(body) => {
+                        let text = answer(protocol, &body);
+                        if text.trim().is_empty() {
+                            failed = Some(silent(protocol, &body, asked.usage.reasoning));
+                        }
+                        text
+                    }
+                    None => {
+                        failed = Some(Said::new("detect.not_json"));
+                        String::new()
+                    }
+                },
+                Ok(reply) => {
+                    failed = Some(reply.describe(""));
+                    String::new()
+                }
+                Err(failure) => {
+                    failed = Some(failure.message.clone());
+                    String::new()
+                }
+            };
+            texts.push(text);
+        }
+    }
+    let args = json!({
+        "channel": channel.id, "account": account, "model": model, "seed": set["seed"], "texts": texts,
+    });
+    let mut found = plugins.action(PLUGIN, "score", &args.to_string()).await.map_err(Failure::bad)?;
+    if failed.is_none() && found["valid"] == 0 {
+        failed = Some(Said::new("detect.few_numbers"));
+    }
+    found["account"] = json!(account);
+    found["model"] = json!(model);
+    found["error"] = json!(failed.map(|why| app.secrets.mask_said(why, &[])));
+    Ok(found)
+}
+
 /// 上游答错了也回 200：状态码和原因都在正文里，请求已经记下。
 pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
     let config = app.config();
-    let channel = config.channel(trial.channel_id).ok_or_else(|| Failure::missing("渠道"))?;
+    let channel = config.channel(trial.channel_id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
     let snapshot = app.snapshot();
     let price = |model: &str| snapshot.routes.index.price(model);
-    let cheapest = || discover::pick_model(Protocol::Chat, &channel.discovery.models, &price);
+    let cheapest = || discover::pick_model(Protocol::Chat, discover::listed_models(channel), &price);
     let given = Some(trial.model.trim()).filter(|model| !model.is_empty()).or_else(cheapest).unwrap_or_default();
     if given.is_empty() {
-        return Err(Failure::bad("缺少模型名"));
+        return Err(Failure::bad(Said::new("error.model_missing")));
     }
     if trial.text.chars().count() > MAX_TEXT {
-        return Err(Failure::bad(format!("text 最多 {MAX_TEXT} 个字")));
+        return Err(Failure::bad(Said::new("error.length").with("name", "text").with("max", MAX_TEXT)));
     }
     let model = channel.aliases.get(given).filter(|to| !to.is_empty()).map_or(given, String::as_str);
-    let first = || channel.accounts.iter().find(|a| a.enabled && a.kind == AccountKind::ApiKey).map(|a| a.id);
+    let usable = |kind: AccountKind| channel.accounts.iter().find(|a| a.enabled && a.kind == kind).map(|a| a.id);
+    let first = || {
+        usable(AccountKind::ApiKey).or_else(|| usable(AccountKind::Codex)).or_else(|| usable(AccountKind::Claude))
+    };
     let account = trial.account_id.or_else(first);
-    let account = account.ok_or_else(|| Failure::bad("这个渠道没有启用的 API 密钥账号"))?;
+    let account = account.ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
     let text = if trial.text.trim().is_empty() { "hi" } else { trial.text.as_str() };
-    let asked = ask(app, Origin::Test, channel, account, model, (text, MOST)).await;
+    let asked = ask(app, Origin::Test, channel, account, model, (text, MOST), false).await;
     let (protocol, asked) = asked.map_err(Failure::bad)?;
     let (body, error) = match &asked.sent {
         Ok(reply) if reply.ok() => match reply.json() {
             Some(body) => (body, None),
-            None => (Value::Null, Some("上游回的不是 JSON".to_owned())),
+            None => (Value::Null, Some(Said::new("detect.not_json"))),
         },
         Ok(reply) => (Value::Null, Some(reply.describe(""))),
         Err(failure) => (Value::Null, Some(failure.message.clone())),

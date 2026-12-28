@@ -75,7 +75,7 @@ impl Manual {
     pub fn parse(map: &Json) -> Result<Manual, String> {
         let mut all = HashMap::new();
         for (name, text) in map.as_object().into_iter().flatten() {
-            let bad = || format!("{name} 的价格写得不对，要写成 输入/输出/缓存读/缓存写/1 小时缓存写，例如 3/15/0.3");
+            let bad = || elaina_plugin::said!("price_bad", model = name).to_string();
             let parts = text.as_str().ok_or_else(bad)?.split('/');
             let prices: Option<Vec<u64>> = parts
                 .map(|p| p.trim().parse::<f64>().ok().filter(|v| (0.0..=1e6).contains(v)))
@@ -134,7 +134,7 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
     let model = key(model);
     if let Some(rates) = manual.find(channel, &model) {
         let note = if terms.late { format!("late own {}", today()) } else { String::new() };
-        return Some(Price { rates, source: "手写".into(), note });
+        return Some(Price { rates, source: "manual".into(), note });
     }
     let row = pick(listed(table, &model)?, terms)?;
     let mut note = Vec::new();

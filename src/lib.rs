@@ -20,10 +20,13 @@ pub mod redact;
 mod relay;
 pub mod route;
 pub mod rules;
+pub mod said;
 pub mod scan;
 pub mod secrets;
 pub mod server;
+mod sites;
 pub mod sqlite;
+mod sticky;
 pub mod store;
 pub mod tap;
 mod tasks;
@@ -32,6 +35,7 @@ mod update;
 pub mod upload;
 pub mod upstream;
 mod webui;
+mod ws;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -58,10 +62,11 @@ use crate::notice::{Finder, Live, Notices, Trouble};
 use crate::oauth::Logins;
 use crate::plugins::Plugins;
 use crate::route::Routes;
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::types::{AccountKind, Fault, Secret};
-use crate::upstream::{HttpClient, Upstreams, dead_proxy, explain};
+use crate::upstream::{HttpClient, Upstreams, dead_proxy, explain, first_proxy};
 
 /// Unix 毫秒。
 pub fn now_ms() -> i64 {
@@ -95,8 +100,7 @@ pub(crate) fn chain(error: &dyn std::error::Error) -> String {
         text.push_str(&format!("：{inner}"));
         source = inner.source();
     }
-    // 底层的英文看不懂，换成人话。
-    text.replace("client error (Connect)", "连接建立失败，请检查网络和代理")
+    text
 }
 
 /// 一把可用的客户端密钥。
@@ -162,6 +166,7 @@ pub(crate) struct App {
     pub(crate) updates: update::Updates,
     pub(crate) notices: Arc<Notices>,
     pub(crate) live: Live,
+    pub(crate) flights: admin::live::Flights,
     /// 配置变了，看看有没有渠道还没探测过。
     changed: Notify,
     /// 还没检测完的渠道。
@@ -173,7 +178,6 @@ pub(crate) struct App {
     panel: OnceLock<PanelDo>,
     /// 打开管理页和托盘面板用的一次性口令，和发出的时间。
     tickets: Mutex<Vec<(String, Instant)>>,
-    pub(crate) started: Instant,
     /// 实际监听的地址。端口被占时和配置里的不同。
     pub(crate) addr: SocketAddr,
 }
@@ -251,33 +255,32 @@ impl App {
     /// 收下别处对 `config.toml` 的改动。
     fn catch_up(&self, file: &mut ConfigFile) -> Result<(), EditError> {
         let Some(next) = file.reread()? else { return Ok(()) };
-        self.apply(file, next).inspect_err(|e| file.reject(e.to_string()))
+        self.apply(file, next).inspect_err(|e| file.reject(e.clone().into()))
     }
 
     fn apply(&self, file: &mut ConfigFile, next: Prepared) -> Result<(), EditError> {
         if next.config.listen != file.now.listen {
-            self.check_listen(&next.config.listen).map_err(EditError::Invalid)?;
+            self.check_listen(&next.config.listen).map_err(EditError::invalid)?;
         }
         let plugins = self.snapshot().plugins.clone();
-        plugins.check(&next.config.features).map_err(EditError::Invalid)?;
+        plugins.check(&next.config.features).map_err(EditError::invalid)?;
         // 插件不收的设置不写盘：旧设置继续用，原因回给改的人（手改的写进横幅）。
-        plugins.try_settings(&next.config.features).map_err(EditError::Invalid)?;
+        plugins.try_settings(&next.config.features).map_err(EditError::invalid)?;
         file.keep_secrets(&next)?;
-        self.pool.sync(&next.config.channels);
+        self.pool.sync(&next.config.channels, &next.config.proxy);
         let models = plugins.models();
         let build = |config: &Config, models: &[names::Model]| {
             let index = names::Names::new(models, &config.names)?;
             Routes::build(config, &self.pool, index)
         };
-        let routes = build(&next.config, &models).map_err(EditError::Invalid);
+        let routes = build(&next.config, &models).map_err(EditError::invalid);
         let routes = routes.and_then(|routes| file.commit(&next).map(|()| routes)).inspect_err(|_| {
-            self.pool.sync(&file.now.channels);
+            self.pool.sync(&file.now.channels, &file.now.proxy);
         })?;
-        self.upstreams.set_fallback(&file.now.proxy);
         let plugins = plugins.rebuild(&file.now.features);
         // 开关了给出官方名的插件，归类就变了。
         let fresh = plugins.models();
-        let routes = if fresh == models { routes } else { build(&file.now, &fresh).map_err(EditError::Invalid)? };
+        let routes = if fresh == models { routes } else { build(&file.now, &fresh).map_err(EditError::invalid)? };
         let snapshot = Snapshot::new(file.now.clone(), routes, plugins, &self.secrets);
         let mut current = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
         // 写线程一收到就建表并叫醒定时任务，那时看到的必须已经是新的快照。
@@ -294,8 +297,8 @@ impl App {
             // 拿着它，就不会和改配置的人互相覆盖。
             let _file = self.file();
             let now = self.snapshot();
-            let index = names::Names::new(&now.plugins.models(), &now.config.names)?;
-            let routes = Routes::build(&now.config, &self.pool, index)?;
+            let index = names::Names::new(&now.plugins.models(), &now.config.names).map_err(|say| say.text(&now.config.language))?;
+            let routes = Routes::build(&now.config, &self.pool, index).map_err(|say| say.text(&now.config.language))?;
             let next = Snapshot::new(now.config.clone(), routes, now.plugins.clone(), &self.secrets);
             *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
             Ok(())
@@ -303,11 +306,12 @@ impl App {
     }
 
     /// 存下一个绑不上的地址，下次启动就要换端口，客户端全都连不上。
-    fn check_listen(&self, listen: &str) -> Result<(), String> {
+    fn check_listen(&self, listen: &str) -> Result<(), Said> {
         let address = config::check_listen(listen)?;
         // 正在用的端口是自己占着的，再绑一次必然失败。
         if address.port() != self.addr.port() {
-            std::net::TcpListener::bind(address).map_err(|e| format!("无法监听 {listen}：{e}"))?;
+            let failed = |e: std::io::Error| Said::new("config.listen_failed").with("listen", listen).with("detail", e.to_string());
+            std::net::TcpListener::bind(address).map_err(failed)?;
         }
         Ok(())
     }
@@ -324,7 +328,7 @@ impl App {
             let own = account.config();
             let proxy = proxy_for(&snapshot.config, channel, &own.proxy).to_owned();
             let key = (origin, proxy, channel.allow_private, account.kind == AccountKind::ApiKey);
-            let new = || (self.upstreams.for_account(channel, account), BTreeMap::new());
+            let new = || (self.upstreams.for_account(channel, account, &snapshot.config.proxy), BTreeMap::new());
             let (_, users) = targets.entry(key).or_insert_with(new);
             // 还没检测出接口的渠道由检测的横幅说，不重复。
             if !channel.discovery.endpoints.is_empty() {
@@ -350,7 +354,7 @@ impl App {
                 let Ok(Some((proxy, why, users))) = done else { continue };
                 for (id, name) in users {
                     let cause = proxy.clone().map_or(Fault::Unreachable, Fault::Proxy);
-                    let why = format!("无法连接上游：{why}");
+                    let why = Said::new("upstream.unreachable").with("why", why.clone());
                     troubles.insert(id, Trouble { name, level: "info", cause, why, usable: true, again: true });
                 }
             }
@@ -363,44 +367,48 @@ impl App {
 }
 
 /// 没连上时，说是哪个代理的问题（不是代理就空着）和原因。
-async fn connect(client: HttpClient, origin: &str) -> Result<(), (Option<String>, String)> {
+async fn connect(client: HttpClient, origin: &str) -> Result<(), (Option<String>, Said)> {
     let request = Request::builder().method(Method::HEAD).uri(origin).body(Bytes::new().into());
-    let request = request.map_err(|e| (None, e.to_string()))?;
+    let request = request.map_err(|e| (None, Said::new("upstream.network").with("detail", e.to_string())))?;
     let exchange = async {
         let response = client.request(request).await.map_err(|e| match dead_proxy(&e) {
             Some(proxy) => (Some(proxy), explain(&e)),
-            None => (None, format!("{}（{}）", explain(&e), chain(&e))),
+            None => (None, explained(&e)),
         })?;
         response
             .into_body()
             .collect()
             .await
             .map(|_| ())
-            .map_err(|e| (None, format!("{}（{}）", explain(&e), chain(&e))))
+            .map_err(|e| (None, explained(&e)))
     };
-    tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| (None, "10 秒超时".to_string()))?
+    let late = |_| (None, Said::new("upstream.connect_timeout").with("seconds", 10));
+    tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(late)?
 }
 
-/// 账号的代理优先，其次渠道，最后全局。
+fn explained(error: &(dyn std::error::Error + 'static)) -> Said {
+    Said::new("upstream.explained").with("why", explain(error)).with("detail", chain(error))
+}
+
+/// 这个配置下实际用哪个代理。
 pub(crate) fn proxy_for<'a>(config: &'a Config, channel: &'a Channel, account: &'a str) -> &'a str {
-    [account, &channel.proxy, &config.proxy].into_iter().find(|p| !p.is_empty()).unwrap_or_default()
+    first_proxy(account, &channel.proxy, &config.proxy)
 }
 
 /// 同一个数据目录只能有一个程序在写。返回的句柄开着就是占着。
-fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, String> {
+fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, Said> {
     const SHARING_VIOLATION: i32 = 32;
     let path = dir.join(".lock");
     match OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&path) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => {
-            Err(format!("数据目录 {} 正被另一个 elainahub 使用。", dir.display()))
+            Err(Said::new("error.start.data_busy").with("path", dir.display().to_string()))
         }
         Err(e) => {
             notices.raise(
                 "error",
                 "data_dir",
-                format!("数据目录 {} 不能写入，设置和日志可能存不下来：{e}", dir.display()),
-                format!("The data folder {} is not writable; settings and logs may not be saved: {e}", dir.display()),
+                Said::new("notice.data_dir").with("path", dir.display().to_string()).with("detail", e.to_string()),
             );
             Ok(None)
         }
@@ -408,7 +416,7 @@ fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, String> {
 }
 
 /// 端口被占也要打开：先试后面 20 个，再让系统挑。
-async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> {
+async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, Said> {
     let taken = match TcpListener::bind(wanted).await {
         Ok(listener) => return Ok(listener),
         Err(e) => e,
@@ -418,16 +426,18 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> 
     let near = (1..=20).filter_map(|n| port.checked_add(n)).filter(|_| port != 0).map(|port| (ip, port));
     for at in near.chain([(ip, 0), (local, 0)]) {
         let Ok(listener) = TcpListener::bind(at).await else { continue };
-        let used = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
+        let used = listener.local_addr().map_err(|e| Said::new("error.start.listen_addr").with("detail", e.to_string()))?;
         notices.raise(
             "error",
             "listen",
-            format!("{wanted} 用不了（{taken}），这次改用 {used}。客户端要跟着改地址；或关掉占用端口的程序，再重新打开软件。"),
-            format!("{wanted} is unavailable ({taken}); using {used} for now. Point clients there, or free the port and reopen the app."),
+            Said::new("notice.listen")
+                .with("wanted", wanted)
+                .with("used", used.to_string())
+                .with("detail", taken.to_string()),
         );
         return Ok(listener);
     }
-    Err(format!("无法监听 {wanted}，换端口也不行：{taken}"))
+    Err(Said::new("error.start.listen").with("wanted", wanted).with("detail", taken.to_string()))
 }
 
 /// 浏览器冷启动也够用，抄走的地址很快失效。
@@ -443,8 +453,10 @@ pub struct Gateway {
 
 impl Gateway {
     /// 能打开就打开。端口、日志、配置文件出问题时换备用的继续，原因写进横幅。
-    pub fn start(data_dir: PathBuf, listen_override: Option<String>) -> Result<Gateway, String> {
-        std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录 {}：{e}", data_dir.display()))?;
+    pub fn start(data_dir: PathBuf, listen_override: Option<String>) -> Result<Gateway, Said> {
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
+            Said::new("error.start.data_dir").with("path", data_dir.display().to_string()).with("detail", e.to_string())
+        })?;
         let notices = Arc::new(Notices::default());
         notice::take_panics(&notices);
         let claim = claim(&data_dir, &notices)?;
@@ -456,24 +468,27 @@ impl Gateway {
             .worker_threads(1)
             .enable_all()
             .build()
-            .map_err(|e| format!("无法启动运行时：{e}"))?;
+            .map_err(|e| Said::new("error.start.runtime").with("detail", e.to_string()))?;
         let wanted = listen_override.unwrap_or_else(|| config.listen.clone());
         let listener = runtime.block_on(listen(&wanted, &notices))?;
-        let addr = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
-        let store = Store::open(&data_dir, secrets.clone()).map_err(|e| format!("无法启动日志线程：{e}"))?;
+        let addr = listener.local_addr().map_err(|e| Said::new("error.start.listen_addr").with("detail", e.to_string()))?;
+        let store = Store::open(&data_dir, secrets.clone()).map_err(|e| Said::new("error.start.log_thread").with("detail", e.to_string()))?;
         let upstreams = Arc::new(Upstreams::new());
-        upstreams.set_fallback(&config.proxy);
         let pool = Pool::new(secrets.clone(), upstreams.clone());
-        pool.sync(&config.channels);
+        pool.sync(&config.channels, &config.proxy);
         let saved = store.health().unwrap_or_else(|e| {
             notices.raise(
                 "warn",
                 "health",
-                format!("读不出上次存下的冷却，限流中的账号可能会多试一次：{e}"),
-                format!("Saved cooldowns could not be read, so a rate-limited account may be tried once more: {e}"),
+                Said::new("notice.health").with("detail", e.to_string()),
             );
             Vec::new()
         });
+        let ids = config.channels.iter().flat_map(|c| c.accounts.iter().map(|a| a.id));
+        pool.keep_last_used(store.last_used(ids).unwrap_or_else(|e| {
+            notices.raise("warn", "last_used", Said::new("notice.last_used").with("detail", e.to_string()));
+            Vec::new()
+        }));
         pool.keep_health(saved, {
             let store = store.clone();
             move |row| store.put_health(row)
@@ -488,8 +503,7 @@ impl Gateway {
                 notices.raise(
                     "error",
                     "routes",
-                    format!("配置里的渠道用不了，现在一个都没有启用：{e}"),
-                    format!("The configured channels cannot be used, so none is active: {e}"),
+                    Said::new("notice.routes").with("detail", e),
                 );
                 config = Arc::new(Config { channels: Vec::new(), models: Vec::new(), ..(*config).clone() });
                 Routes::build(&config, &pool, names::Names::default())?
@@ -509,13 +523,13 @@ impl Gateway {
             updates: update::Updates::default(),
             notices,
             live: Live::default(),
+            flights: Default::default(),
             changed: Notify::new(),
             checks: Mutex::default(),
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),
             tickets: Mutex::default(),
-            started: Instant::now(),
             addr,
         });
         let (stop, stopped) = watch::channel(false);
@@ -545,14 +559,14 @@ impl Gateway {
     }
 
     /// 能换一次管理口令，很快作废。
-    pub fn ticket(&self) -> Result<String, String> {
+    pub fn ticket(&self) -> Result<String, Said> {
         let ticket = config::random_hex(16)?;
         self.app.tickets().push((ticket.clone(), Instant::now()));
         Ok(ticket)
     }
 
     /// 在浏览器里打开管理页的地址，口令用一次就作废。给了请求编号就直接打开那一条。
-    pub fn open_url(&self, request: Option<u64>) -> Result<String, String> {
+    pub fn open_url(&self, request: Option<u64>) -> Result<String, Said> {
         let page = request.map(|id| format!("/requests/{id}")).unwrap_or_default();
         Ok(format!("{}/#o={}{page}", self.address(), self.ticket()?))
     }
@@ -567,9 +581,14 @@ impl Gateway {
         self.app.snapshot().plugins.on_notify(Box::new(show));
     }
 
+    /// 窗口程序自己显示的话，用设置里的语言写出来。
+    pub fn text(&self, say: &Said) -> String {
+        say.text(&self.app.config().language)
+    }
+
     /// 给窗口程序报告不影响运行的问题，显示成横幅。
-    pub fn warn(&self, code: &str, zh: impl Into<String>, en: impl Into<String>) {
-        self.app.notices.raise("warn", code, zh, en);
+    pub fn warn(&self, code: &str, say: Said) {
+        self.app.notices.raise("warn", code, say);
     }
 
     pub fn shutdown(self) {
@@ -583,25 +602,4 @@ impl Gateway {
         runtime.shutdown_timeout(Duration::from_secs(1));
         app.store.close();
     }
-}
-
-// tests/ 并进库的测试程序：本仓库的代码只编一遍，只链接一个程序。
-// 运行时让每个测试各占一个进程，accounts 会改环境变量。
-#[cfg(test)]
-extern crate self as elainahub;
-#[cfg(test)]
-#[path = "../tests"]
-mod it {
-    /// 测试把数据写在这里：测试程序旁边的 tmp 目录。程序是在别的机器上编的，不能用编译时的路径。
-    fn tmp() -> std::path::PathBuf {
-        let dir = std::env::current_exe().expect("exe").with_file_name("tmp");
-        std::fs::create_dir_all(&dir).expect("tmp");
-        dir
-    }
-
-    mod accounts;
-    mod config;
-    mod cost;
-    mod flow;
-    mod plugin;
 }

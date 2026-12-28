@@ -1,7 +1,7 @@
 # 编译命令，由 ci.yml 调用：check.sh job_名字。工具链和依赖缓存由公用动作管。
 set -euo pipefail
 
-# tests/ 里的测试并在库的测试程序里（见 src/lib.rs 末尾），本仓库的代码只编一遍，只链接一个程序。
+# tests/ 编成一个测试程序（见 tests/main.rs），主库只编一遍。
 # 线上只编译。编好的东西放进 dist/build，由 .github/scripts/test-local.mjs 在本机下载来测。
 job_build() {
   local root
@@ -11,10 +11,10 @@ job_build() {
     return 1
   fi
   mkdir -p dist/build
-  cargo test --workspace --tests --features sample --no-run --message-format=json-render-diagnostics > dist/build.json
+  # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
+  cargo build --workspace --tests --keep-going --features sample,notify --message-format=json-render-diagnostics > dist/build.json
   # tests/plugin.rs 要用这个 DLL。
   cargo rustc -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
-  cargo build --bin elainahub
   root=$(cygpath -m "$PWD")
   # 每个测试程序和它的包目录（测试时的工作目录）。
   jq -s --arg root "$root" '[.[] | select(.profile.test and .executable)

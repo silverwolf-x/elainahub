@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use std::{fmt, io, vec};
+use std::{fmt, io, iter, vec};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -27,8 +27,10 @@ use tower_service::Service;
 use crate::accounts::Account;
 use crate::config::Channel;
 use crate::oauth;
+use crate::said::{self, Said};
 use crate::types::AccountKind;
 use crate::upload::SendBody;
+use crate::ws;
 
 /// 建连、代理握手和 TLS 加起来的上限。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,13 +68,13 @@ type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
 
 pub type HttpClient = Client<Connect, SendBody>;
 
-/// 连接失败的原因，中文，可以直接给用户看。
+/// 连接失败的原因。
 #[derive(Debug)]
-pub struct DialError(String);
+pub struct DialError(Said);
 
 impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.0.text(said::DEFAULT))
     }
 }
 
@@ -82,12 +84,18 @@ impl Error for DialError {}
 #[derive(Debug)]
 struct ProxyDown {
     proxy: Arc<str>,
-    why: String,
+    why: Said,
+}
+
+impl ProxyDown {
+    fn say(&self) -> Said {
+        Said::new("upstream.proxy_down").with("proxy", &*self.proxy).with("why", self.why.clone())
+    }
 }
 
 impl fmt::Display for ProxyDown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "代理 {} 用不了：{}", self.proxy, self.why)
+        f.write_str(&self.say().text(said::DEFAULT))
     }
 }
 
@@ -161,16 +169,38 @@ fn reach(ip: IpAddr) -> Reach {
     }
 }
 
+fn about(key: &'static str, host: &str) -> DialError {
+    DialError(Said::new(key).with("host", host))
+}
+
 fn metadata(host: &str) -> DialError {
-    DialError(format!("{host} 是云服务器的元数据地址，不允许访问"))
+    about("upstream.metadata", host)
 }
 
 fn private(host: &str) -> DialError {
-    DialError(format!("{host} 是内网或本机地址。确认要用的话，请给这个渠道打开「允许内网地址」"))
+    about("upstream.private", host)
+}
+
+fn private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.octets()[0] == 100 && ip.octets()[1] & 0xC0 == 64,
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+/// 地址里写明了是本机或内网。用户自己填的，等于已经允许。
+pub(crate) fn private_url(url: &str) -> bool {
+    let host = url.parse::<Uri>().ok().and_then(|uri| Some(uri.host()?.trim_matches(['[', ']']).to_ascii_lowercase()));
+    host.is_some_and(|host| match host.parse::<IpAddr>() {
+        Ok(ip) => private_ip(ip),
+        Err(_) => {
+            !host.contains('.') || [".local", ".lan", ".internal", ".home.arpa"].iter().any(|s| host.ends_with(s))
+        }
+    })
 }
 
 fn named(host: &str, ip: IpAddr) -> String {
-    if host.trim_matches(['[', ']']).parse() == Ok(ip) { host.to_owned() } else { format!("{host}（{ip}）") }
+    if host.trim_matches(['[', ']']).parse() == Ok(ip) { host.to_owned() } else { format!("{host} ({ip})") }
 }
 
 fn check_ip(host: &str, ip: IpAddr, allow_private: bool) -> Result<(), DialError> {
@@ -185,7 +215,7 @@ fn check_ip(host: &str, ip: IpAddr, allow_private: bool) -> Result<(), DialError
 fn check_host(uri: &Uri, allow: Allow) -> Result<(), DialError> {
     let host = uri.host().unwrap_or_default();
     if matches!(allow, Allow::Official) && !oauth::is_official(uri) {
-        return Err(DialError(format!("登录账号的令牌只发给官方地址，不发给 {host}")));
+        return Err(about("upstream.official_only", host));
     }
     let allow_private = allow.private();
     let bare = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
@@ -200,7 +230,7 @@ fn check_host(uri: &Uri, allow: Allow) -> Result<(), DialError> {
     }
     // 顶级域名不会以数字开头。`127.1`、`0x7f000001` 这类写法能绕过上面的检查。
     if bare.rsplit('.').next().is_none_or(|last| last.is_empty() || last.as_bytes()[0].is_ascii_digit()) {
-        return Err(DialError(format!("地址 {host} 的写法不对")));
+        return Err(about("upstream.host_invalid", host));
     }
     Ok(())
 }
@@ -225,7 +255,7 @@ impl Service<Name> for Checked {
         Box::pin(async move {
             let host = name.as_str();
             let found = tokio::net::lookup_host((host, 0)).await;
-            let found: Vec<SocketAddr> = found.map_err(|_| DialError(format!("域名 {host} 解析失败")))?.collect();
+            let found: Vec<SocketAddr> = found.map_err(|_| about("upstream.unresolved", host))?.collect();
             for address in &found {
                 check_ip(host, address.ip(), allow_private)?;
             }
@@ -307,7 +337,7 @@ where
                     Err(why) => failed = Some(why),
                 }
             }
-            Err(failed.map_or_else(|| DialError(format!("域名 {host} 解析失败")).into(), BoxError::from))
+            Err(failed.map_or_else(|| about("upstream.unresolved", &host).into(), BoxError::from))
         })
     }
 }
@@ -368,15 +398,15 @@ fn proxy_error(proxy: &Arc<str>, error: &(dyn Error + 'static)) -> BoxError {
     let has = |marks: &[&str]| marks.iter().any(|m| text.contains(m));
     let why = if has(&["underlying connection"]) {
         match reason(error) {
-            Some(why) => format!("连不上代理，{why}"),
-            None => "连不上代理".to_owned(),
+            Some(why) => Said::new("upstream.proxy_unreachable_why").with("why", why),
+            None => Said::new("upstream.proxy_unreachable"),
         }
     } else if has(&["authorization required", "credentials", "authentication"]) {
-        "代理的账号或密码不对".to_owned()
+        Said::new("upstream.proxy_login")
     } else if has(&["unsuccessful", "io error", "unexpected end"]) {
-        "代理拒绝转发，或中途断开".to_owned()
+        Said::new("upstream.proxy_refused")
     } else {
-        "代理没能连到上游".to_owned()
+        Said::new("upstream.proxy_failed")
     };
     Box::new(ProxyDown { proxy: proxy.clone(), why })
 }
@@ -399,7 +429,10 @@ impl Service<Uri> for Connect {
         Box::pin(async move {
             match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
                 Ok(connected) => connected,
-                Err(_) => Err(DialError(format!("建立连接超过 {} 秒", CONNECT_TIMEOUT.as_secs())).into()),
+                Err(_) => {
+                    let say = Said::new("upstream.connect_timeout").with("seconds", CONNECT_TIMEOUT.as_secs());
+                    Err(DialError(say).into())
+                }
             }
         })
     }
@@ -412,18 +445,18 @@ struct Proxy {
     label: String,
 }
 
-fn parse_proxy(text: &str) -> Result<Proxy, String> {
-    const FORMS: &str = "代理要写成 http://、https://、socks5:// 或 socks5h:// 开头的地址";
+fn parse_proxy(text: &str) -> Result<Proxy, Said> {
+    let forms = || Said::new("upstream.proxy_forms");
     if text.len() > 4096 || text.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("代理地址含有空格或控制字符，或者太长".into());
+        return Err(Said::new("upstream.proxy_chars"));
     }
-    let (scheme, rest) = text.split_once("://").ok_or(FORMS)?;
+    let (scheme, rest) = text.split_once("://").ok_or_else(forms)?;
     let scheme = scheme.to_ascii_lowercase();
     let (socks, secure, usual) = match scheme.as_str() {
         "http" => (false, false, 80),
         "https" => (false, true, 443),
         "socks5" | "socks5h" => (true, false, 1080),
-        _ => return Err(FORMS.into()),
+        _ => return Err(forms()),
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
     let (login, host) = match rest.rsplit_once('@') {
@@ -431,9 +464,9 @@ fn parse_proxy(text: &str) -> Result<Proxy, String> {
         None => (None, rest),
     };
     if host.contains(['/', '?', '#']) {
-        return Err("代理地址只能到端口为止，后面不能有路径".into());
+        return Err(Said::new("upstream.proxy_path"));
     }
-    let wrong = || format!("代理地址 {} 不对", mask_proxy(text));
+    let wrong = || Said::new("upstream.proxy_invalid").with("proxy", mask_proxy(text));
     let authority: hyper::http::uri::Authority = host.parse().map_err(|_| wrong())?;
     let port = if authority.port().is_some() { authority.port_u16().unwrap_or(0) } else { usual };
     if authority.host().is_empty() || port == 0 {
@@ -446,7 +479,7 @@ fn parse_proxy(text: &str) -> Result<Proxy, String> {
             let decode = |s: &str| percent_decode_str(s).decode_utf8().map(|s| s.into_owned()).map_err(|_| wrong());
             let pair = (decode(user)?, decode(password)?);
             if pair.0.len() > 255 || pair.1.len() > 255 {
-                return Err("代理的账号和密码都不能超过 255 字节".into());
+                return Err(Said::new("upstream.proxy_login_long"));
             }
             Some(pair)
         }
@@ -458,11 +491,6 @@ fn parse_proxy(text: &str) -> Result<Proxy, String> {
         login,
         label: format!("{scheme}://{}:{port}", authority.host()),
     })
-}
-
-/// 保存配置前校验。空串沿用上一级，`direct` 是明确直连。
-pub fn check_proxy(text: &str) -> Result<(), String> {
-    if text.is_empty() || text == DIRECT { Ok(()) } else { parse_proxy(text).map(|_| ()) }
 }
 
 /// 去掉代理地址里的账号和密码，给界面和错误信息用。
@@ -477,10 +505,10 @@ pub fn mask_proxy(text: &str) -> String {
 }
 
 /// 界面交回来的代理地址，账号和密码还遮着时换成 `real` 里的。端口和主机可以改。
-pub fn unmask_proxy(text: &str, real: Option<&str>) -> Result<String, String> {
+pub fn unmask_proxy(text: &str, real: Option<&str>) -> Result<String, Said> {
     let Some((scheme, host)) = text.split_once("://***@") else { return Ok(text.to_owned()) };
     let login = real.and_then(|real| real.split_once("://")?.1.rsplit_once('@')).map(|(login, _)| login);
-    let login = login.ok_or("代理的账号和密码是遮住的，请填完整的地址")?;
+    let login = login.ok_or_else(|| Said::new("upstream.proxy_masked"))?;
     Ok(format!("{scheme}://{login}@{host}"))
 }
 
@@ -513,7 +541,7 @@ fn direct(allow: Allow, tls: &Arc<ClientConfig>) -> HttpClient {
     pooled(Dial { via, allow, proxy: "".into() }, tls)
 }
 
-fn through(proxy: Proxy, allow: Allow, tls: &Arc<ClientConfig>) -> Result<HttpClient, String> {
+fn through(proxy: Proxy, allow: Allow, tls: &Arc<ClientConfig>) -> Result<HttpClient, Said> {
     let Proxy { socks, address, login, label } = proxy;
     // 代理自己的地址由用户指定，常在本机，不检查。
     let first = Nearby(tcp(HttpConnector::new()));
@@ -528,12 +556,17 @@ fn through(proxy: Proxy, allow: Allow, tls: &Arc<ClientConfig>) -> Result<HttpCl
         Via::Http(match login {
             Some((user, password)) => {
                 let basic = format!("Basic {}", STANDARD.encode(format!("{user}:{password}")));
-                tunnel.with_auth(HeaderValue::from_str(&basic).map_err(|_| "代理的账号或密码含有非法字符")?)
+                tunnel.with_auth(HeaderValue::from_str(&basic).map_err(|_| Said::new("upstream.proxy_login"))?)
             }
             None => tunnel,
         })
     };
     Ok(pooled(Dial { via, allow, proxy: label.into() }, tls))
+}
+
+/// 账号的代理优先，其次渠道，最后全局。
+pub(crate) fn first_proxy<'a>(account: &'a str, channel: &'a str, global: &'a str) -> &'a str {
+    [account, channel, global].into_iter().find(|p| !p.is_empty()).unwrap_or_default()
 }
 
 struct Held {
@@ -547,8 +580,8 @@ pub struct Upstreams {
     /// 下标是 `Allow`。
     direct: [HttpClient; 3],
     proxied: Mutex<HashMap<String, [Option<Held>; 3]>>,
-    /// 全局代理。
-    fallback: RwLock<Arc<str>>,
+    /// 上游 WebSocket 的空闲连接。
+    pub(crate) sockets: Arc<ws::Pool<ws::Socket>>,
 }
 
 impl Upstreams {
@@ -558,28 +591,16 @@ impl Upstreams {
             direct: [Allow::Public, Allow::Private, Allow::Official].map(|allow| direct(allow, &tls)),
             tls,
             proxied: Mutex::default(),
-            fallback: RwLock::new("".into()),
+            sockets: Arc::default(),
         }
     }
 
-    /// 设全局代理。启动时和每次改配置后调用。
-    pub fn set_fallback(&self, proxy: &str) {
-        *self.fallback.write().unwrap_or_else(PoisonError::into_inner) = proxy.into();
-    }
-
-    /// 空串用全局代理，`direct` 是直连。代理用不了时报错，绝不改走直连，否则真实 IP 会泄漏。
-    pub fn client(&self, proxy: &str, allow_private: bool) -> Result<HttpClient, String> {
+    /// `proxy` 是已经按账号、渠道、全局选好的：空串和 `direct` 是直连。代理用不了时报错，绝不改走直连，否则真实 IP 会泄漏。
+    pub fn client(&self, proxy: &str, allow_private: bool) -> Result<HttpClient, Said> {
         self.pick(proxy, if allow_private { Allow::Private } else { Allow::Public })
     }
 
-    fn pick(&self, proxy: &str, allow: Allow) -> Result<HttpClient, String> {
-        let fallback;
-        let proxy = if proxy.is_empty() {
-            fallback = self.fallback.read().unwrap_or_else(PoisonError::into_inner).clone();
-            &*fallback
-        } else {
-            proxy
-        };
+    fn pick(&self, proxy: &str, allow: Allow) -> Result<HttpClient, Said> {
         let slot = allow as usize;
         if proxy.is_empty() || proxy == DIRECT {
             return Ok(self.direct[slot].clone());
@@ -595,10 +616,10 @@ impl Upstreams {
         Ok(client)
     }
 
-    /// 账号的代理优先，其次渠道，最后全局。
-    pub fn for_account(&self, channel: &Channel, account: &Account) -> Result<HttpClient, String> {
+    /// `global` 是设置里的全局代理。
+    pub fn for_account(&self, channel: &Channel, account: &Account, global: &str) -> Result<HttpClient, Said> {
         let config = account.config();
-        let proxy = if config.proxy.is_empty() { &channel.proxy } else { &config.proxy };
+        let proxy = first_proxy(&config.proxy, &channel.proxy, global);
         match account.kind {
             AccountKind::ApiKey => self.client(proxy, channel.allow_private),
             _ => self.official(proxy),
@@ -606,15 +627,16 @@ impl Upstreams {
     }
 
     /// 只连得上官方服务，别的主机在拨号前就拒绝。
-    pub fn official(&self, proxy: &str) -> Result<HttpClient, String> {
+    pub fn official(&self, proxy: &str) -> Result<HttpClient, Said> {
         if oauth::endpoints().broken {
-            return Err("测试开关 ELAINAHUB_TEST_ENDPOINT 只能写成 http://127.0.0.1:端口".into());
+            return Err(Said::new("upstream.test_endpoint"));
         }
         self.pick(proxy, Allow::Official)
     }
 
     /// 关掉很久没用的代理连接池。正在进行的请求不受影响。
     pub(crate) fn sweep(&self) {
+        self.sockets.sweep();
         self.proxied.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, pair| {
             for held in pair.iter_mut() {
                 if held.as_ref().is_some_and(|h| h.used.elapsed() > PROXY_KEEP) {
@@ -637,56 +659,55 @@ pub fn http_client() -> HttpClient {
     direct(Allow::Private, &tls())
 }
 
-fn tls_reason(error: &rustls::Error) -> String {
+fn tls_reason(error: &rustls::Error) -> Said {
     use rustls::Error as E;
-    match error {
+    Said::new(match error {
         E::InvalidCertificate(why) => match why {
-            CertificateError::Expired | CertificateError::ExpiredContext { .. } => "上游的证书已过期".into(),
-            CertificateError::UnknownIssuer => "上游的证书不是受信任的机构签发的".into(),
-            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
-                "上游的证书和域名不符".into()
-            }
-            _ => "上游的证书无效".into(),
+            CertificateError::Expired | CertificateError::ExpiredContext { .. } => "upstream.cert_expired",
+            CertificateError::UnknownIssuer => "upstream.cert_issuer",
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => "upstream.cert_name",
+            _ => "upstream.cert_invalid",
         },
-        E::InvalidMessage(_) => "对方不是 HTTPS 服务，地址可能要写成 http://".into(),
-        E::AlertReceived(alert) => format!("对方拒绝了 TLS 握手（{alert:?}）"),
-        _ => "TLS 握手失败".into(),
-    }
+        E::InvalidMessage(_) => "upstream.not_https",
+        E::AlertReceived(alert) => {
+            return Said::new("upstream.tls_refused").with("detail", format!("{alert:?}"));
+        }
+        _ => "upstream.tls_failed",
+    })
 }
 
-fn io_reason(error: &io::Error) -> Option<String> {
+fn io_reason(error: &io::Error) -> Option<Said> {
     use io::ErrorKind as K;
-    let text = match error.kind() {
-        K::ConnectionRefused => "对方拒绝连接",
-        K::TimedOut => "连接超时",
-        K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => "连接被对方断开",
-        K::UnexpectedEof => "连接提前关闭",
-        K::NetworkUnreachable | K::HostUnreachable | K::NotConnected => "网络不通",
-        _ => return error.raw_os_error().map(|code| format!("系统网络错误 {code}")),
-    };
-    Some(text.into())
+    Some(Said::new(match error.kind() {
+        K::ConnectionRefused => "upstream.refused",
+        K::TimedOut => "upstream.timeout",
+        K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => "upstream.reset",
+        K::UnexpectedEof => "upstream.eof",
+        K::NetworkUnreachable | K::HostUnreachable | K::NotConnected => "upstream.no_network",
+        _ => return error.raw_os_error().map(|code| Said::new("upstream.os_error").with("code", code)),
+    }))
 }
 
-fn hyper_reason(error: &hyper::Error) -> Option<&'static str> {
-    if error.is_incomplete_message() {
-        Some("对方没有返回完整的响应就断开了")
+fn hyper_reason(error: &hyper::Error) -> Option<Said> {
+    Some(Said::new(if error.is_incomplete_message() {
+        "upstream.incomplete"
     } else if error.is_parse() {
-        Some("对方返回的不是有效的 HTTP 响应")
+        "upstream.not_http"
     } else if error.is_timeout() {
-        Some("等待响应超时")
+        "upstream.reply_timeout"
     } else if error.is_canceled() || error.is_closed() {
-        Some("连接已关闭")
+        "upstream.closed"
     } else {
-        None
-    }
+        return None;
+    }))
 }
 
-fn reason(error: &(dyn Error + 'static)) -> Option<String> {
-    if let Some(DialError(text)) = error.downcast_ref::<DialError>() {
-        return Some(text.clone());
+fn reason(error: &(dyn Error + 'static)) -> Option<Said> {
+    if let Some(DialError(say)) = error.downcast_ref::<DialError>() {
+        return Some(say.clone());
     }
     if let Some(down) = error.downcast_ref::<ProxyDown>() {
-        return Some(down.to_string());
+        return Some(down.say());
     }
     if let Some(tls) = error.downcast_ref::<rustls::Error>() {
         return Some(tls_reason(tls));
@@ -695,11 +716,12 @@ fn reason(error: &(dyn Error + 'static)) -> Option<String> {
         // `source` 会跳过包在里面的那一层。
         return io.get_ref().and_then(|inner| reason(inner)).or_else(|| io_reason(io));
     }
-    let hyper = || error.downcast_ref::<hyper::Error>().and_then(hyper_reason).map(str::to_owned);
+    let hyper = || error.downcast_ref::<hyper::Error>().and_then(hyper_reason);
     error.source().and_then(reason).or_else(hyper)
 }
 
-/// 把网络错误说成一句中文。
-pub fn explain(error: &(dyn Error + 'static)) -> String {
-    reason(error).unwrap_or_else(|| "网络错误".into())
+/// 网络错误是怎么回事。
+pub fn explain(error: &(dyn Error + 'static)) -> Said {
+    let deepest = || iter::successors(Some(error), |&e| e.source()).last().map(ToString::to_string);
+    reason(error).unwrap_or_else(|| Said::new("upstream.network").with("detail", deepest()))
 }

@@ -6,35 +6,42 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Tab
 
 use super::read::{Problem, is_reference, read, to_json};
 use super::{Cache, Config};
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::types::Secret;
 
 /// 改不成的原因。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum EditError {
     /// 别处先改了。
     Conflict,
     /// 磁盘上的文件有错，还没修好。
-    Broken(String),
-    Invalid(String),
+    Broken(Said),
+    Invalid(Said),
     /// 要改的东西不存在。
-    Missing(String),
-    Disk(String),
+    Missing(Said),
+    Disk(Said),
 }
 
-impl std::fmt::Display for EditError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EditError::Conflict => f.write_str("配置已被修改，刷新后再试"),
-            EditError::Broken(why) => write!(f, "config.toml 没有被采用，先修好它或回滚一份备份：{why}"),
-            EditError::Invalid(why) | EditError::Missing(why) | EditError::Disk(why) => f.write_str(why),
+impl EditError {
+    pub(crate) fn invalid(say: impl Into<Said>) -> EditError {
+        EditError::Invalid(say.into())
+    }
+}
+
+impl From<EditError> for Said {
+    fn from(e: EditError) -> Said {
+        match e {
+            EditError::Conflict => Said::new("error.config_conflict"),
+            EditError::Broken(why) => Said::new("error.config_broken").with("detail", why),
+            EditError::Invalid(say) | EditError::Missing(say) | EditError::Disk(say) => say,
         }
     }
 }
 
 impl From<Problem> for EditError {
     fn from(problem: Problem) -> EditError {
-        EditError::Invalid(problem.to_string())
+        EditError::Invalid(problem.say)
     }
 }
 
@@ -82,7 +89,7 @@ pub(crate) struct Draft {
 impl Draft {
     pub(super) fn new(text: &str, cache: &Cache, now: Arc<Config>) -> Result<Draft, EditError> {
         let doc = text.trim_start_matches('\u{feff}').parse::<DocumentMut>();
-        let doc = doc.map_err(|e| EditError::Invalid(format!("TOML 写法有误（{}）", e.message())))?;
+        let doc = doc.map_err(|e| EditError::Invalid(Said::new("config.toml").with("detail", e.message())))?;
         Ok(Draft { next_id: now.next_id, now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
     }
 
@@ -104,14 +111,30 @@ impl Draft {
         set(self.doc.as_table_mut(), Level::Root, path, value)
     }
 
-    /// `upstream.1.name`；名字里有点号时写成 `/model/gpt-4.1/tier`，其中 `~1` 是斜杠，`~0` 是波浪号。
+    /// `upstream.1.name`；`upstream` 本身写编号列表是给渠道排先后；名字里有点号时写成 `/model/gpt-4.1/targets`，其中 `~1` 是斜杠，`~0` 是波浪号。
     pub(crate) fn set_path(&mut self, path: &str, value: &Json) -> Result<(), EditError> {
         let parts = split(path);
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         if matches!(parts.as_slice(), ["schema" | "next_id", ..]) {
-            return Err(EditError::Invalid(format!("{path} 由程序维护，不能改")));
+            return Err(EditError::Invalid(Said::new("config.path_fixed").with("path", path)));
         }
-        self.set(&parts, value)
+        match (parts.as_slice(), value) {
+            (["upstream"], Json::Array(ids)) => self.order(ids),
+            _ => self.set(&parts, value),
+        }
+    }
+
+    /// 按这些编号重新排渠道，没写到的留在后面。渠道的先后就是选路的先后。时间 O(渠道数²)。
+    fn order(&mut self, ids: &[Json]) -> Result<(), EditError> {
+        let all = entries(self.doc.as_table_mut(), "upstream")?;
+        let mut tables: Vec<Table> = std::mem::take(all).into_iter().collect();
+        tables.sort_by_key(|table| {
+            let id = table.get("id").map(to_json);
+            ids.iter().position(|one| id.as_ref() == Some(one)).unwrap_or(ids.len())
+        });
+        tables.iter_mut().for_each(unplace);
+        *all = tables.into_iter().collect();
+        Ok(())
     }
 
     /// 渠道地址改了，原来在旧地址（同协议、主机、端口）上的手写接口跟着搬到新地址，路径不变：
@@ -124,7 +147,15 @@ impl Draft {
             let id = table.get("id").map(to_json);
             let old = self.now.channels.iter().find(|c| id == Some(c.id.into()));
             let new = table.get("base_url").and_then(Item::as_str).map(str::to_owned);
-            let (Some(old), Some(new)) = (old.map(|c| c.base_url.as_str()), new) else { continue };
+            let (Some(old), Some(mut new)) = (old.map(|c| c.base_url.as_str()), new) else { continue };
+            // 改过的地址整理好再存。写错的留着，后面的配置检查会说明。
+            if let Ok((tidied, _)) = crate::discover::normalize(&new)
+                && tidied != old
+                && tidied != new
+            {
+                put(table, "base_url", &tidied.as_str().into())?;
+                new = tidied;
+            }
             let (from, to) = (origin(old), origin(&new));
             if from.is_empty() || to.is_empty() || from.eq_ignore_ascii_case(to) {
                 continue;
@@ -181,7 +212,7 @@ enum Level {
 /// 由条目组成的键，和条目里当编号用的键。
 fn entry_key(level: Level, key: &str) -> Option<&'static str> {
     match (level, key) {
-        (Level::Root, "upstream" | "client") | (Level::Upstream, "account") => Some("id"),
+        (Level::Root, "upstream" | "client" | "site") | (Level::Upstream, "account") => Some("id"),
         (Level::Root, "model") => Some("name"),
         _ => None,
     }
@@ -189,11 +220,11 @@ fn entry_key(level: Level, key: &str) -> Option<&'static str> {
 
 fn set(table: &mut dyn TableLike, level: Level, path: &[&str], value: &Json) -> Result<(), EditError> {
     let Some((key, rest)) = path.split_first().filter(|(key, _)| !key.is_empty()) else {
-        return Err(EditError::Invalid("路径是空的".into()));
+        return Err(EditError::Invalid(Said::new("config.path_empty")));
     };
     if let Some(id_key) = entry_key(level, key) {
         let Some((id, rest)) = rest.split_first() else {
-            return Err(EditError::Invalid(format!("要写明改哪一个，例如 {key}.1")));
+            return Err(EditError::Invalid(Said::new("config.path_entry").with("key", *key)));
         };
         let below = if *key == "upstream" { Level::Upstream } else { Level::Other };
         return set_entry(entries(table, key)?, (*key, id_key, *id), below, rest, value);
@@ -217,7 +248,7 @@ fn set(table: &mut dyn TableLike, level: Level, path: &[&str], value: &Json) -> 
         table.insert(key, if whole { child.into() } else { Item::Value(InlineTable::new().into()) });
     }
     let child = table.get_mut(key).and_then(Item::as_table_like_mut);
-    let child = child.ok_or_else(|| EditError::Invalid(format!("{key} 不是一张表")))?;
+    let child = child.ok_or_else(|| EditError::Invalid(Said::new("config.need_table").with("key", *key)))?;
     set(child, below, rest, value)?;
     // 一个模型名的改动都删掉以后，不留空表。
     if (level, *key) == (Level::Root, "name")
@@ -242,9 +273,9 @@ fn set_entry(
         None => String::new(),
     };
     let at = all.iter().position(|table| label(table) == id);
-    let missing = || EditError::Missing(format!("没有 {key} {id}"));
+    let missing = || EditError::Missing(Said::new("error.entry_missing").with("kind", key).with("id", id));
     if rest.first().is_some_and(|field| *field == "id") {
-        return Err(EditError::Invalid("编号不能改".into()));
+        return Err(EditError::Invalid(Said::new("config.id_fixed")));
     }
     if !rest.is_empty() {
         let entry = at.and_then(|at| all.get_mut(at)).ok_or_else(missing)?;
@@ -259,7 +290,7 @@ fn set_entry(
             let at = match at {
                 Some(at) => at,
                 None => {
-                    let numbered = matches!(key, "upstream" | "account");
+                    let numbered = matches!(key, "upstream" | "account" | "site");
                     let name = match id.parse::<i64>() {
                         Ok(number) if numbered => Value::from(number),
                         _ => Value::from(id),
@@ -279,7 +310,7 @@ fn set_entry(
             }
             Ok(())
         }
-        _ => Err(EditError::Invalid(format!("{key}.{id} 要写成一个对象，或用 null 删除"))),
+        _ => Err(EditError::Invalid(Said::new("config.need_object").with("key", key).with("id", id))),
     }
 }
 
@@ -288,7 +319,7 @@ fn entries<'t>(table: &'t mut dyn TableLike, key: &str) -> Result<&'t mut ArrayO
     if table.get(key).is_none_or(|item| item.as_array().is_some_and(Array::is_empty)) {
         table.insert(key, ArrayOfTables::new().into());
     }
-    let wrong = || EditError::Invalid(format!("{key} 不是一组表"));
+    let wrong = || EditError::Invalid(Said::new("config.need_rows").with("key", key));
     let item = table.get_mut(key).ok_or_else(wrong)?;
     if !item.is_array_of_tables() {
         match std::mem::take(item).into_array_of_tables() {
@@ -302,6 +333,18 @@ fn entries<'t>(table: &'t mut dyn TableLike, key: &str) -> Result<&'t mut ArrayO
     item.as_array_of_tables_mut().ok_or_else(wrong)
 }
 
+/// 忘掉这张表和它里面的表在原文的位置，写出时才照现在的先后。
+fn unplace(table: &mut Table) {
+    table.set_position(None);
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(inner) => unplace(inner),
+            Item::ArrayOfTables(all) => all.iter_mut().for_each(unplace),
+            _ => {}
+        }
+    }
+}
+
 /// 写一个值。旧值前后的空白和注释留着；值没变就一个字节都不动。
 fn put(table: &mut dyn TableLike, key: &str, value: &Json) -> Result<(), EditError> {
     if value.is_null() {
@@ -311,21 +354,7 @@ fn put(table: &mut dyn TableLike, key: &str, value: &Json) -> Result<(), EditErr
     if table.get(key).is_some_and(|old| to_json(old) == *value) {
         return Ok(());
     }
-    if key == "tier"
-        && let Some(tiers) = value.as_array()
-    {
-        let mut all = ArrayOfTables::new();
-        for tier in tiers {
-            let mut entry = Table::new();
-            for (field, value) in tier.as_object().into_iter().flatten() {
-                put(&mut entry, field, value)?;
-            }
-            all.push(entry);
-        }
-        table.insert(key, all.into());
-        return Ok(());
-    }
-    let mut value = to_toml(value).map_err(|e| EditError::Invalid(format!("{key}：{e}")))?;
+    let mut value = to_toml(value).map_err(|e| EditError::Invalid(Said::new(e).with("key", key)))?;
     match table.get_mut(key).and_then(Item::as_value_mut) {
         Some(old) => {
             *value.decor_mut() = old.decor().clone();
@@ -338,17 +367,18 @@ fn put(table: &mut dyn TableLike, key: &str, value: &Json) -> Result<(), EditErr
     Ok(())
 }
 
-fn to_toml(value: &Json) -> Result<Value, String> {
+/// 出错时给出语言文件里的键。
+fn to_toml(value: &Json) -> Result<Value, &'static str> {
     Ok(match value {
-        Json::Null => return Err("列表和对象里不能有 null".into()),
+        Json::Null => return Err("config.value_null"),
         Json::Bool(v) => (*v).into(),
         Json::Number(n) => match (n.as_i64(), n.as_f64()) {
             (Some(v), _) => v.into(),
             (None, Some(v)) if !n.is_u64() => v.into(),
-            _ => return Err("数字太大".into()),
+            _ => return Err("config.value_big"),
         },
         Json::String(v) => v.into(),
-        Json::Array(all) => all.iter().map(to_toml).collect::<Result<Array, String>>()?.into(),
+        Json::Array(all) => all.iter().map(to_toml).collect::<Result<Array, _>>()?.into(),
         Json::Object(all) => {
             let mut table = InlineTable::new();
             for (key, value) in all {
@@ -422,6 +452,10 @@ fn scrub(text: &str, staged: &mut Vec<(String, Secret)>, secrets: &Secrets) -> S
     for client in rows(doc.as_table_mut(), "client") {
         let name = format!("client.{}", id(client));
         take(client, ("key", &name), |_| true, staged, secrets);
+    }
+    for site in rows(doc.as_table_mut(), "site") {
+        let name = format!("site.{}", id(site));
+        take(site, ("secret", &name), |_| true, staged, secrets);
     }
     for upstream in rows(doc.as_table_mut(), "upstream") {
         let name = format!("proxy.{}", id(upstream));

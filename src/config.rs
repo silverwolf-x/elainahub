@@ -5,7 +5,6 @@ pub(crate) mod disk;
 mod edit;
 mod file;
 mod read;
-mod upgrade;
 
 use std::collections::BTreeMap;
 
@@ -15,12 +14,13 @@ use serde_json::{Map, Value};
 pub(crate) use edit::{Draft, EditError, Prepared, split};
 pub(crate) use file::{Backup, ConfigFile};
 pub(crate) use read::{check_listen, is_reference};
-pub(crate) use upgrade::private_url;
+pub(crate) use crate::upstream::private_url;
 
 use crate::now_ms;
 use crate::redact::HeaderRules;
+use crate::said::Said;
 use crate::secrets::hex;
-use crate::types::{AccountConfig, Discovery, HiddenCheck, StorageConfig, Strategy};
+use crate::types::{AccountConfig, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy};
 
 /// 一个渠道的发现缓存。
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -65,6 +65,28 @@ pub struct ClientConfig {
     pub role: Role,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteKind {
+    NewApi,
+    Sub2api,
+}
+
+/// 一个导入过的 new-api 或 sub2api 站点。
+#[derive(Clone, Debug)]
+pub struct SiteConfig {
+    pub id: u32,
+    pub kind: SiteKind,
+    pub base_url: String,
+    /// 账号或邮箱。空着时 `secret` 是访问令牌。
+    pub user: String,
+    pub user_id: Option<u64>,
+    /// `secret:名字`，密码或访问令牌。
+    pub secret: String,
+    /// 分组名对渠道编号。
+    pub groups: BTreeMap<String, u32>,
+}
+
 /// 一个渠道，配置文件里叫 `upstream`。
 #[derive(Clone, Debug)]
 pub struct Channel {
@@ -73,12 +95,22 @@ pub struct Channel {
     pub enabled: bool,
     /// 预设名，见 `channels/`。空串表示没有用预设。
     pub preset: String,
-    /// 小的先用，相同的并为一层。
-    pub priority: u16,
-    pub weight: u16,
     pub strategy: Strategy,
     /// 同一会话尽量回到同一账号。
     pub sticky: bool,
+    /// Responses 接口走上游 WebSocket，默认关。
+    pub websocket: bool,
+    /// 流开始后这么多秒没有新字节就断开。
+    pub stream_timeout: u32,
+    pub own_stream_timeout: Option<u32>,
+    /// 流式请求发出后这么多秒等不到首字就换人。
+    pub first_timeout: u32,
+    pub own_first_timeout: Option<u32>,
+    /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
+    pub own_strategy: Option<Strategy>,
+    pub own_sticky: Option<bool>,
+    /// 按客户端接口设的转换：没写是自动，`None` 是不接，写了就只用那个上游接口（和客户端相同即原样）。
+    pub convert: BTreeMap<Protocol, Option<Protocol>>,
     pub proxy: String,
     pub allow_private: bool,
     pub aliases: BTreeMap<String, String>,
@@ -95,20 +127,14 @@ pub struct Channel {
 pub struct ModelTarget {
     pub upstream: u32,
     pub model: String,
-    pub weight: u16,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ModelTier {
-    pub targets: Vec<ModelTarget>,
 }
 
 /// 用户自己定义的模型：别名、分组和换路是同一件事。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub name: String,
-    #[serde(rename = "tier")]
-    pub tiers: Vec<ModelTier>,
+    /// 前面的用不了才用后面的。
+    pub targets: Vec<ModelTarget>,
 }
 
 /// 用户对一个模型名的改动，配置里是 `[name."官方名"]`。
@@ -117,6 +143,8 @@ pub struct NameConfig {
     /// 匹配整个干净的名字。`None` 沿用默认规则。
     pub pattern: Option<String>,
     pub enabled: bool,
+    /// 名字末尾的强度要不要拆出来，默认拆。
+    pub split: bool,
 }
 
 /// 更新查哪一类版本。
@@ -157,6 +185,8 @@ pub struct FeatureConfig {
 pub struct Config {
     /// 每次改动加一。从启动时刻开始数，所以重启前的版本号不会碰巧对上。
     pub revision: u64,
+    /// `ui/locales/` 里的语言名。网页、托盘和给客户端的报错都用它。
+    pub language: String,
     pub listen: String,
     /// 除本机名字以外，管理接口还接受哪些 Host。反向代理和局域网访问用。
     pub allowed_hosts: Vec<String>,
@@ -164,17 +194,34 @@ pub struct Config {
     pub proxy: String,
     /// 请求发出去却不知道结果时，要不要再发一次。可能多付一次输入的钱，换来对话不中断。
     pub replay_unknown: bool,
+    /// 会话多少分钟没有请求就不再固定账号，0 是不固定。
+    pub sticky_minutes: u32,
+    /// 账号额度用到百分之几就先用别的，0 是不管。
+    pub quota_percent: u16,
+    /// 回复是空的就换一家重试，会再收一次费。
+    pub retry_empty: bool,
+    /// 一个请求最多发给上游几次。
+    pub max_tries: usize,
+    /// 渠道没写时的流中断超时（秒）。
+    pub stream_timeout: u32,
+    /// 渠道没写时的首字超时（秒）。
+    pub first_timeout: u32,
+    /// 渠道没写时用的账号挑法和粘性。
+    pub strategy: Strategy,
+    pub sticky: bool,
     pub close_to_tray: bool,
     pub next_id: u32,
     pub clients: Vec<ClientConfig>,
-    /// 按 `priority` 排好，相同的按文件里的先后。
+    /// 整站导入过的站点。
+    pub sites: Vec<SiteConfig>,
+    /// 照文件里的先后，前面的先用。
     pub channels: Vec<Channel>,
     pub models: Vec<ModelConfig>,
     pub names: BTreeMap<String, NameConfig>,
     pub features: BTreeMap<String, FeatureConfig>,
     pub storage: StorageConfig,
     pub update: UpdateConfig,
-    /// 从 `[feature.ft-headers]` 读出来的规则。
+    /// 存哪些请求头和响应头、存多久。
     pub headers: HeaderRules,
 }
 
@@ -182,13 +229,23 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             revision: now_ms().unsigned_abs(),
+            language: crate::said::DEFAULT.into(),
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
             proxy: String::new(),
             replay_unknown: true,
+            sticky_minutes: 60,
+            quota_percent: 95,
+            retry_empty: false,
+            max_tries: crate::route::MAX_TRIES,
+            stream_timeout: 180,
+            first_timeout: 120,
+            strategy: Strategy::default(),
+            sticky: true,
             close_to_tray: false,
             next_id: 1,
             clients: Vec::new(),
+            sites: Vec::new(),
             channels: Vec::new(),
             models: Vec::new(),
             names: BTreeMap::new(),
@@ -211,12 +268,12 @@ impl Config {
     }
 }
 
-pub fn random_hex(bytes: usize) -> Result<String, String> {
+pub fn random_hex(bytes: usize) -> Result<String, Said> {
     let mut buf = vec![0u8; bytes];
-    aws_lc_rs::rand::fill(&mut buf).map_err(|_| "系统随机数不可用".to_string())?;
+    aws_lc_rs::rand::fill(&mut buf).map_err(|_| Said::new("config.random"))?;
     Ok(hex(&buf))
 }
 
-pub fn new_client_key() -> Result<String, String> {
+pub fn new_client_key() -> Result<String, Said> {
     Ok(format!("eh-{}", random_hex(24)?))
 }

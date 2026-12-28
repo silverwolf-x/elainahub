@@ -475,7 +475,7 @@ impl Scan {
     }
 
     fn model_is_text(&self) -> Result<(), &'static str> {
-        if self.slot == Slot::Model { Err("model 字段不是字符串") } else { Ok(()) }
+        if self.slot == Slot::Model { Err("attempt.model_not_text") } else { Ok(()) }
     }
 
     fn key(&mut self) -> Result<(), &'static str> {
@@ -493,7 +493,7 @@ impl Scan {
                 self.slot = Slot::Skip;
             } else if self.model.is_some() {
                 // 网关按一个转发、上游按另一个执行，权限和账单就都错了。
-                return Err("model 字段重复");
+                return Err("attempt.model_twice");
             }
         }
         Ok(())
@@ -511,9 +511,9 @@ impl Scan {
         match self.slot {
             Slot::Model => {
                 if end - self.start > CAP {
-                    return Err("model 字段太长");
+                    return Err("attempt.model_long");
                 }
-                let name = self.decoded().ok_or("model 字段不是有效的 JSON 字符串")?;
+                let name = self.decoded().ok_or("attempt.model_bad_text")?;
                 self.model = Some((name, self.start..end));
             }
             Slot::Effort => self.effort = self.decoded().map(String::into_boxed_str),

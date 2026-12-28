@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { signal } from "nsh";
 import { TextField } from "./Field";
 import { toast } from "./Toast";
@@ -9,8 +10,8 @@ export function EditField(props: { value: string; onSave: (value: string) => voi
     const now = draft()?.trim();
     draft.set(null);
     if (now === undefined || now === props.value) return;
-    if (props.number && !/^\d{1,5}$/.test(now)) toast({ text: `${props.label}要填整数，已改回 ${props.value}`, tone: "red" });
-    else if (props.required && !now) toast({ text: `${props.label}不能空着，已改回原样`, tone: "red" });
+    if (props.number && !/^\d{1,5}$/.test(now)) toast({ text: t("ui.need_int", { name: props.label, value: props.value }), tone: "red" });
+    else if (props.required && !now) toast({ text: t("ui.required", { name: props.label }), tone: "red" });
     else props.onSave(now);
   };
   return <TextField label={props.label} value={draft() ?? props.value} onChange={(value) => draft.set(value)} onSubmit={commit} onBlur={commit} placeholder={props.placeholder} unit={props.unit} number={props.number} mono={props.mono} class={props.class} />;

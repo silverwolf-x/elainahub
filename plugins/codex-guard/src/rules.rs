@@ -63,8 +63,12 @@ pub fn top_p_body() -> Json {
 }
 
 fn failed(status: u16, fault: &Fault) -> Found {
-    let code = if fault.code.is_empty() { String::new() } else { format!("（{}）", fault.code) };
-    let status = if matches!(status, 0 | 200) { String::new() } else { format!("HTTP {status}：") };
+    // `said!` 的句子要原样带出去，前后拼了字网关就认不出来。
+    if fault.message.starts_with('{') {
+        return Found::new("failed", fault.message.clone());
+    }
+    let code = if fault.code.is_empty() { String::new() } else { format!(" ({})", fault.code) };
+    let status = if matches!(status, 0 | 200) { String::new() } else { format!("HTTP {status}: ") };
     Found::new("failed", format!("{status}{}{code}", fault.message))
 }
 
@@ -82,8 +86,8 @@ pub fn audio(status: u16, data: &str) -> Found {
                 let found = match reply {
                     _ if reply.eq_ignore_ascii_case("AUDIO") => Found::new("accepted", ""),
                     _ if reply.eq_ignore_ascii_case("NONE") => Found::new("absent", ""),
-                    "" => Found::new("unclear", "回复是空的"),
-                    _ => Found::new("unclear", format!("回复是：{}", short(reply))),
+                    "" => Found::new("unclear", elaina_plugin::said!("reply_empty").to_string()),
+                    _ => Found::new("unclear", elaina_plugin::said!("reply_is", reply = short(reply)).to_string()),
                 };
                 return Found { model, ..found };
             }
@@ -122,9 +126,9 @@ pub fn top_p(status: u16, data: &str) -> Found {
     } else if near(TOP_P_NORMAL) {
         Found::new("normal", "")
     } else if value.is_some() {
-        Found::new("unclear", "不是已知的两个值")
+        Found::new("unclear", elaina_plugin::said!("two_values").to_string())
     } else {
-        Found::new("unclear", "上游没有报告 top_p")
+        Found::new("unclear", elaina_plugin::said!("no_top_p").to_string())
     };
     Found { top_p: value, model, ..half }
 }

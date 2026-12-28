@@ -19,6 +19,8 @@ use tokio::sync::Notify;
 
 const SSE: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"model\":\"real-model-20250101\",\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n\
 event: message_delta\n\
 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n\
 event: message_stop\n\
@@ -119,6 +121,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     } else if path.starts_with("/moved/") {
                         *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
+                    } else if path.starts_with("/limited/") {
+                        *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
+                        response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
                     } else if path.ends_with("/responses/compact") {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                     } else if path.ends_with("/responses") {
@@ -131,8 +136,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else {
-                        // 回显客户端的凭据。网关自己发的请求（不是流式）没带，就没有可回显的。
-                        let from_client = body.windows(13).any(|w| w == br#""stream":true"#);
+                        // 回显客户端的凭据。只有发给 good 的流式请求带了，别的没有可回显的。
+                        let from_client = path.starts_with("/good/") && body.windows(13).any(|w| w == br#""stream":true"#);
                         for name in SECRET_NAMES.into_iter().filter(|_| from_client) {
                             response.headers_mut().append(name, CANARY.parse().expect("header"));
                         }
@@ -214,7 +219,7 @@ fn channel(base: String) -> Value {
         "discovery": {
             "base_url": base, "vendor": "other", "models": ["real-model"], "quota": [],
             "hidden_tokens": null, "latency_ms": null, "checked_at_ms": 0,
-            "endpoints": [{"protocol": "messages", "status": "yes", "prefix": base, "reason": "test"}]
+            "endpoints": [{"protocol": "messages", "status": "yes", "prefix": base, "reason": {"key": "detect.manual", "args": {}}}]
         }
     })
 }
@@ -322,7 +327,7 @@ fn failover_stream_usage_and_restart() {
         r["session"].as_str().expect("session").to_owned()
     };
     let items = api.records(&gateway);
-    let path = format!("/api/requests/{}/headers", items[0]["id"]);
+    let path = format!("/api/requests/{}", items[0]["id"]);
     let shown = api.admin(&gateway, "GET", &path, json!(null)).to_string();
     for real in ["plain-note", "content-length", "\"host\"", "authorization"] {
         assert!(shown.contains(real), "{real}");
@@ -429,6 +434,63 @@ fn failover_stream_usage_and_restart() {
     while !api.records(&gateway).iter().any(billed) {
         assert!(Instant::now() < deadline, "没有入账：{tried}");
         std::thread::sleep(Duration::from_millis(20));
+    }
+    // 上游说了歇多久的账号，期间不再选它。
+    for name in ["limited", "spare"] {
+        let mut one = channel(format!("{mock}/{name}/v1"));
+        one["discovery"]["models"] = json!(["limit-model"]);
+        api.admin(&gateway, "POST", "/api/upstreams", one);
+    }
+    let before = seen.lock().expect("lock").len();
+    for _ in 0..2 {
+        let ask = r#"{"model":"limit-model","stream":true}"#;
+        assert_eq!(api.send("POST", &messages, &headers, ask.into()).0, 200);
+    }
+    let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths, ["/limited/v1/messages", "/spare/v1/messages", "/spare/v1/messages"]);
+    // 官方渠道没有模型列表时什么名字都接，别家的除外。
+    let mut official = channel(format!("{mock}/official/v1"));
+    official["channel"] = json!("anthropic");
+    official["discovery"]["base_url"] = json!("https://api.anthropic.com");
+    official["discovery"]["models"] = json!([]);
+    let official = api.admin(&gateway, "POST", "/api/upstreams", official);
+    let before = seen.lock().expect("lock").len();
+    for (model, sent) in [("gpt-5.1", false), ("house-model", true)] {
+        let ask = json!({"model": model, "stream": true});
+        let (status, _) = api.send("POST", &messages, &headers, ask.to_string());
+        assert_eq!(status == 200, sent, "{model}: {status}");
+    }
+    let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths, ["/official/v1/messages"], "别家的模型发给了官方渠道");
+    // 它什么名字都接，留着会抢走后面的请求。
+    api.set(&gateway, &format!("/upstream/{}/enabled", official["id"]), &json!(false));
+    // 渠道按列表先后，渠道内数字小的先用；会话粘在上次成功的账号上，上面的渠道恢复了也不换。
+    let [top, _] = ["top", "bottom"].map(|name| {
+        let mut one = channel(format!("{mock}/{name}/v1"));
+        one["key"] = json!(format!("sk-{name}-late\nsk-{name}-soon"));
+        one["discovery"]["models"] = json!(["order-model"]);
+        let made = api.admin(&gateway, "POST", "/api/upstreams", one);
+        for (at, priority) in [(0, 5), (1, 1)] {
+            let account = &made["accounts"]["added"][at];
+            api.set(&gateway, &format!("/upstream/{}/account/{account}/priority", made["id"]), &json!(priority));
+        }
+        made["id"].clone()
+    });
+    let talk = [headers[0], ("session_id", "talk-9")];
+    let before = seen.lock().expect("lock").len();
+    for (up, headers) in [(false, &talk[..]), (true, &talk[..]), (true, &headers[..])] {
+        api.set(&gateway, &format!("/upstream/{top}/enabled"), &json!(up));
+        let ask = r#"{"model":"order-model","stream":true}"#;
+        assert_eq!(api.send("POST", &messages, headers, ask.into()).0, 200);
+    }
+    {
+        let seen = seen.lock().expect("lock");
+        let sent = [("bottom", "sk-bottom-soon"), ("bottom", "sk-bottom-soon"), ("top", "sk-top-soon")];
+        assert_eq!(seen.len() - before, sent.len());
+        for (got, (name, key)) in seen[before..].iter().zip(sent) {
+            assert_eq!(got.path, format!("/{name}/v1/messages"));
+            assert!(got.headers.contains(key), "{key}");
+        }
     }
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {

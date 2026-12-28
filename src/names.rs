@@ -1,12 +1,15 @@
 //! 把中转起的模型名归到官方名。官方名来自插件的 `models()`（`ft-cost` 的价表），这里不另存名字。
 //! 建配置快照时归好类，请求路径上只查表。规则见 docs/plans/13-models.md。
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use elaina_plugin::{About, about};
 use regex_lite::Regex;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::config::NameConfig;
+use crate::said::Said;
 
 /// 插件报上来的一个官方型号。`same` 是它的别的官方写法。
 #[derive(Clone, PartialEq, Debug, Deserialize)]
@@ -19,12 +22,18 @@ pub(crate) struct Model {
     /// 标准档每百万 token 的输入价加输出价，只用来挑最便宜的模型做测试。
     #[serde(default)]
     pub price: Option<f64>,
+    /// `[context, output, can, efforts, thinks, effort, retires]`，含义见 `elaina_plugin::About`。
+    #[serde(default)]
+    pub about: Option<Card>,
 }
+
+type Card = (u32, u32, u16, u8, u8, u8, Option<String>);
 
 pub(crate) struct Rule {
     pub official: Arc<str>,
     pub vendor: String,
     price: Option<f64>,
+    about: Option<Card>,
     pub pattern: String,
     pub builtin: bool,
     /// 用户写了自己的正则。只开关过的不算。
@@ -45,14 +54,39 @@ pub(crate) struct Names {
     custom: Vec<usize>,
     /// 用户只开关、没有归类的名字。
     toggles: BTreeMap<String, bool>,
+    /// 用户关掉了强度拆分的名字。
+    unsplit: BTreeSet<String>,
     /// 渠道列出的名字，建快照时归好。
     known: HashMap<String, Option<usize>>,
     any_off: bool,
 }
 
+/// 中转写在模型名末尾的强度，AxonHub 和 new-api 认的那几个。
+const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+impl Rule {
+    /// `/api/state` 里的 `about`，价表没有就是 null。
+    pub fn card(&self) -> Value {
+        let Some((context, output, can, efforts, thinks, effort, retires)) = &self.about else { return Value::Null };
+        let named = |all: &[&'static str], bits: u16| -> Vec<&'static str> {
+            all.iter().enumerate().filter(|(at, _)| bits & 1 << at != 0).map(|(_, name)| *name).collect()
+        };
+        let at = |all: &[&'static str], n: u8| usize::from(n).checked_sub(1).and_then(|at| all.get(at).copied());
+        json!({
+            "context": (*context > 0).then_some(context),
+            "output": (*output > 0).then_some(output),
+            "can": named(&about::CAN, *can),
+            "efforts": named(&about::EFFORTS, u16::from(*efforts)),
+            "thinks": at(&about::THINKS, *thinks),
+            "effort": at(&about::EFFORTS, *effort),
+            "retires": retires,
+        })
+    }
+}
+
 /// 整个匹配干净的名字，不用自己写 `^` 和 `$`。
-pub(crate) fn compile(pattern: &str) -> Result<Regex, String> {
-    Regex::new(&format!("^(?:{pattern})$")).map_err(|e| format!("正则写错了：{e}"))
+pub(crate) fn compile(pattern: &str) -> Result<Regex, Said> {
+    Regex::new(&format!("^(?:{pattern})$")).map_err(|e| Said::new("error.start.regex").with("detail", e.to_string()))
 }
 
 /// 去掉末尾的一个日期：`-2025-08-07`、`-20250807`、`-250807`、`-0807`。
@@ -138,7 +172,7 @@ pub(crate) fn is_marked(model: &str) -> bool {
 
 impl Names {
     /// `models` 是空的（插件关着）时不归类，只留下用户的开关。时间 O(型号数 + 用户规则数)。
-    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>) -> Result<Names, String> {
+    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>) -> Result<Names, Said> {
         let mut names = Names::default();
         for model in models {
             let own = user.get(&model.name);
@@ -147,10 +181,10 @@ impl Names {
             let at = names.rules.len() - 1;
             names.rules[at].builtin = true;
             names.rules[at].price = model.price;
-            if pattern.is_none() {
-                for name in std::iter::once(&model.name).chain(&model.same) {
-                    names.keys.entry(key(&clean(name).0)).or_insert(at);
-                }
+            names.rules[at].about.clone_from(&model.about);
+            // 用户改了规则也登记：内置表认得的叫法只有被用户规则明确分走才离开（见 direct）。
+            for name in std::iter::once(&model.name).chain(&model.same) {
+                names.keys.entry(key(&clean(name).0)).or_insert(at);
             }
         }
         for name in models.iter().flat_map(|m| std::iter::once(&m.name).chain(&m.same)) {
@@ -160,6 +194,7 @@ impl Names {
                 names.rules[at].strict = true;
             }
         }
+        names.unsplit = user.iter().filter(|(_, own)| !own.split).map(|(name, _)| name.clone()).collect();
         for (name, own) in user.iter().filter(|(name, _)| !models.iter().any(|m| m.name == **name)) {
             match own.pattern.as_deref().filter(|_| !models.is_empty()) {
                 Some(pattern) => names.add(name, "", Some(pattern), Some(own))?,
@@ -172,7 +207,7 @@ impl Names {
         Ok(names)
     }
 
-    fn add(&mut self, name: &str, vendor: &str, pattern: Option<&str>, own: Option<&NameConfig>) -> Result<(), String> {
+    fn add(&mut self, name: &str, vendor: &str, pattern: Option<&str>, own: Option<&NameConfig>) -> Result<(), Said> {
         if pattern.is_some() {
             self.custom.push(self.rules.len());
         }
@@ -180,19 +215,50 @@ impl Names {
             official: name.into(),
             vendor: vendor.to_owned(),
             price: None,
+            about: None,
             pattern: pattern.map_or_else(|| hyphens(&clean(name).0, "-?"), str::to_owned),
             builtin: false,
             changed: pattern.is_some(),
             enabled: own.is_none_or(|own| own.enabled),
-            regex: pattern.map(compile).transpose().map_err(|why| format!("模型名 {name} 的{why}"))?,
+            regex: pattern.map(compile).transpose().map_err(|why| Said::new("error.start.model_regex").with("name", name).with("why", why))?,
             strict: false,
         });
         Ok(())
     }
 
-    /// 用户的规则在前，匹配到两条就不归类。然后查表：先看完整的名字，再看去掉日期的。
-    /// 时间 O(名字长度 × (1 + 用户规则数))。
+    /// 整个名字认得就用它；认不得时看末尾是不是强度。时间 O(名字长度 × (1 + 用户规则数))。
     fn search(&self, model: &str) -> Option<usize> {
+        self.direct(model).or_else(|| self.split(model).map(|(at, _)| at))
+    }
+
+    /// 名字末尾带强度、去掉后是已知模型时，返回那条规则和强度。`qwen4-max` 里的 `qwen4` 不认识，不拆。
+    fn split(&self, model: &str) -> Option<(usize, &'static str)> {
+        if self.unsplit.contains(model) {
+            return None;
+        }
+        let full = clean(model).0;
+        EFFORTS.into_iter().find_map(|effort| {
+            let base = full.strip_suffix(effort)?.strip_suffix('-')?;
+            Some((self.direct(base)?, effort))
+        })
+    }
+
+    /// 这个名字是拆出来的时，拆出的强度。
+    pub fn effort(&self, model: &str) -> Option<&'static str> {
+        if self.direct(model).is_some() {
+            return None;
+        }
+        self.split(model).map(|(_, effort)| effort)
+    }
+
+    /// 用户关掉了这个名字的强度拆分。
+    pub fn is_unsplit(&self, model: &str) -> bool {
+        self.unsplit.contains(model)
+    }
+
+    /// 优先级只写在这里：用户正则 > 内置表。内置的默认正则只给人看，不参与匹配。
+    /// 用户规则匹配到两条就不归类；然后查表：先看完整的名字，再看去掉日期的。
+    fn direct(&self, model: &str) -> Option<usize> {
         if self.rules.is_empty() {
             return None;
         }
@@ -236,6 +302,19 @@ impl Names {
         self.find(model).map_or("", |at| &self.rules[at].vendor)
     }
 
+    /// 价表对这个模型能力的说法，给转换插件。不认识就全是 0。O(1)（渠道列出过的名字）。
+    pub fn about(&self, model: &str) -> About {
+        let card = self.find(model).and_then(|at| self.rules[at].about.as_ref());
+        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, _)| About {
+            context,
+            output,
+            can,
+            efforts,
+            thinks,
+            effort,
+        })
+    }
+
     /// 价表里这个模型的价钱（输入加输出），不认识就没有。
     pub fn price(&self, model: &str) -> Option<f64> {
         self.find(model).and_then(|at| self.rules[at].price)
@@ -245,18 +324,25 @@ impl Names {
     pub fn is_off(&self, model: &str) -> bool {
         self.any_off
             && match self.find(model) {
-                Some(at) => !self.rules[at].enabled,
+                Some(at) => !self.rules[at].enabled || self.toggles.get(model) == Some(&false),
                 None => self.toggles.get(model) == Some(&false),
             }
     }
 
-    /// 渠道列出的名字里，这个正则会匹配哪些。
-    pub fn preview(&self, pattern: &str) -> Result<Vec<&str>, String> {
-        let regex = compile(pattern)?;
-        let fits = |model: &&str| {
-            let (full, base) = clean(model);
-            regex.is_match(&full) || base.is_some_and(|base| regex.is_match(&base))
+    /// `official` 的规则存成 `pattern` 后，渠道列出的名字里哪些归到它。和真正归类是同一套函数。
+    /// 规则改过时重建一份，时间 O(型号数 + 名字数 × 名字长度 × (1 + 用户规则数))。
+    pub fn preview(&self, models: &[Model], user: &BTreeMap<String, NameConfig>, official: &str, pattern: &str) -> Result<Vec<&str>, Said> {
+        let same = self.rules.iter().any(|r| *r.official == *official && r.pattern == pattern);
+        let changed = if same {
+            None
+        } else {
+            let mut user = user.clone();
+            let own = user.entry(official.to_owned()).or_insert(NameConfig { pattern: None, enabled: true, split: true });
+            own.pattern = Some(pattern.to_owned());
+            Some(Names::new(models, &user)?)
         };
+        let next = changed.as_ref().unwrap_or(self);
+        let fits = |model: &&str| next.official(model).is_some_and(|found| **found == *official);
         let mut all: Vec<&str> = self.known.keys().map(String::as_str).filter(fits).collect();
         all.sort_unstable();
         Ok(all)

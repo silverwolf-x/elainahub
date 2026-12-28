@@ -9,6 +9,45 @@ about = { zh = "发现 Codex 账号像被降级时，复测并先用别的账号
 off = { zh = "不再发现降级的账号，也不自动避开", en = "Downgraded accounts are no longer found or avoided" }
 spends = true
 
+[text]
+no_result = { zh = "检测没有等到结果", en = "The check got no result" }
+state_changed = { zh = "账号 %{id}：%{before} → %{after}", en = "Account %{id}: %{before} → %{after}" }
+released_now = { zh = "账号 %{id} 已放回", en = "Account %{id} released" }
+started = { zh = "已开始，至多 %{count} 个请求，每个至多等 2 分钟", en = "Started: up to %{count} requests, up to 2 minutes each" }
+settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
+setting_int = { zh = "设置 %{key} 要是整数", en = "Setting %{key} must be a whole number" }
+setting_method = { zh = "设置 %{key} 不是认识的检测方法", en = "Setting %{key} is not a known check method" }
+daily_bad = { zh = "设置 daily 不对：%{detail}", en = "Setting daily is invalid: %{detail}" }
+signal_model = { zh = "发的是 %{sent}，上游回报 %{other}", en = "Sent %{sent}, the upstream reported %{other}" }
+signal_top_p = { zh = "没有指定 top_p，上游回报 %{value}", en = "top_p was not set, the upstream reported %{value}" }
+signal_safety = { zh = "安全缓冲头写着关闭", en = "The safety buffering header says disabled" }
+no_account = { zh = "没有这个账号", en = "No such account" }
+client_login = { zh = "这个账号用客户端自己的登录，不拿它检测", en = "This account uses the client’s own login and is not checked" }
+no_responses = { zh = "这个渠道不收 Responses 请求，检测用不了", en = "This channel does not take Responses requests, so it cannot be checked" }
+model_needed = { zh = "检测要用 %{model}（判定规则只在这个模型上验证过），这个渠道的模型列表里没有它", en = "The check needs %{model} (the rules are only verified on it), which this channel does not list" }
+states_bad = { zh = "有 %{bad} 个账号的状态读不懂，当作没有检测过", en = "Cannot read the state of %{bad} accounts; treating them as unchecked" }
+still_running = { zh = "这个账号上一轮检测还没有结果", en = "The previous check of this account has no result yet" }
+daily_used = { zh = "这个账号今天已经发了 %{sent} 个检测请求，上限 %{daily} 个，这次要 %{need} 个", en = "This account sent %{sent} check requests today, the limit is %{daily}, this round needs %{need}" }
+late_reply = { zh = "有一个检测的回信来得太晚，没有用", en = "A check reply arrived too late and was ignored" }
+channels_bad = { zh = "渠道列表读不懂：%{detail}", en = "Cannot read the channel list: %{detail}" }
+check_timeout = { zh = "账号 %{id} 的检测没有等到结果", en = "The check of account %{id} got no result" }
+not_codex = { zh = "不是 Codex 登录，不自动检测", en = "Not a Codex login, so it is not checked automatically" }
+account_why = { zh = "账号 %{id}：%{why}", en = "Account %{id}: %{why}" }
+args_bad = { zh = "参数读不懂：%{detail}", en = "Cannot read the arguments: %{detail}" }
+account_unnamed = { zh = "没有说是哪个账号", en = "No account was given" }
+released = { zh = "账号 %{id}：手动放回，%{before} → %{after}", en = "Account %{id}: released by hand, %{before} → %{after}" }
+unknown_method = { zh = "没有检测方法 %{method}，只有 audio 和 top_p", en = "No check method %{method}, only audio and top_p" }
+pick_method = { zh = "至少选一种检测方法", en = "Choose at least one check method" }
+avoid_degraded = { zh = "两轮检测都有降智特征，先用别的账号", en = "Two checks showed signs of degradation; using other accounts first" }
+reply_empty = { zh = "回复是空的", en = "The reply is empty" }
+reply_is = { zh = "回复是：%{reply}", en = "The reply is: %{reply}" }
+two_values = { zh = "不是已知的两个值", en = "Neither of the two known values" }
+no_top_p = { zh = "上游没有报告 top_p", en = "The upstream did not report top_p" }
+reply_bad = { zh = "回信读不懂：%{detail}", en = "Cannot read the reply: %{detail}" }
+unfinished = { zh = "回答没有写完：%{why}", en = "The answer is incomplete: %{why}" }
+unfinished_unknown = { zh = "回答没有写完：没有给出原因", en = "The answer is incomplete: no reason given" }
+stream_cut = { zh = "流中断，没有收到结束事件", en = "The stream broke before the end event" }
+
 [[source]]
 repo = "https://github.com/Victor-Tau/cpr-jzjc"
 commit = "546e761cd95634f45738ecbde7007e637a4cce2b"

@@ -107,7 +107,7 @@ struct Cost {
 }
 
 fn settings(text: &str) -> Result<Manual, String> {
-    let all: Json = serde_json::from_str(text).map_err(|e| format!("设置读不懂：{e}"))?;
+    let all: Json = serde_json::from_str(text).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
     Manual::parse(&all["prices"])
 }
 
@@ -152,7 +152,7 @@ fn add(view: &RecordView<'_>, bill: &Bill, model: &str, new: Hour, out: &Out) {
 impl Cost {
     /// 换上下载的或上次存盘的价表。返回要存盘的内容，`None` 表示照原样存。
     fn renew(&self, view: &TaskView<'_>, out: &Out) -> Result<Option<String>, Why> {
-        let text = view.data.text().ok_or_else(|| why("内容不是文字", "it is not text"))?;
+        let text = view.data.text().ok_or_else(|| why("not_text", json!({})))?;
         // `status` 是 0 表示上次存盘的，已经换算过；刚下载的是 LiteLLM 的原样。
         let text = if view.status == 0 {
             text.to_owned()
@@ -164,13 +164,7 @@ impl Cost {
         let table = Table::parse(Cow::Owned(text))?;
         let ahead = table.day - view.now_ms.div_euclid(DAY_MS);
         if ahead > AHEAD_DAYS {
-            return Err(why(
-                format!("它写的更新日期 {} 比今天晚 {ahead} 天。电脑的日期不对也会这样", table.updated),
-                format!(
-                    "it is dated {}, {ahead} days ahead of today; a wrong PC clock also causes this",
-                    table.updated
-                ),
-            ));
+            return Err(why("prices_ahead", json!({ "date": &*table.updated, "days": ahead })));
         }
         let now = self.table.get();
         // 正在用的日期比今天晚（收下时允许晚两天）就不拿它比，免得之后的好表被挡住。
@@ -180,10 +174,7 @@ impl Cost {
             return match now.text {
                 // 刚升级程序时，内嵌的可以比网上的新，不算出错。
                 Cow::Borrowed(_) => Ok(None),
-                Cow::Owned(_) => Err(why(
-                    format!("它是 {} 的，比正在用的 {} 旧", table.updated, now.updated),
-                    format!("it is dated {}, older than the one in use ({})", table.updated, now.updated),
-                )),
+                Cow::Owned(_) => Err(why("prices_older", json!({ "date": &*table.updated, "used": &*now.updated }))),
             };
         }
         // 并过的不再和内嵌的比，否则用户点过的“用新价”重启后又被扣下。
@@ -207,11 +198,11 @@ impl Cost {
         let mut all: Json = serde_json::from_str(&now.text).map_err(|e| e.to_string())?;
         let offered = all["offered"].take();
         if offered.is_null() {
-            return Err("没有等着确认的价格".to_owned());
+            return Err(elaina_plugin::said!("nothing_pending").to_string());
         }
         all["models"] = offered;
         let table = Table::parse(all.to_string().into()).and_then(|next| merge(&next, &now, &names, view.now_ms));
-        let table = table.map_err(|why| why.zh)?;
+        let table = table.map_err(|why| why.0.to_string())?;
         let text = table.text.clone().into_owned();
         self.table.set(table);
         out.put(op::MODELS, 0, Str::NONE, Str::NONE);
@@ -307,7 +298,7 @@ impl Plugin for Cost {
     type Convert = ();
 
     fn create(host: Host, text: &str) -> Result<Self, String> {
-        let table = Table::parse(Cow::Borrowed(EMBEDDED)).map_err(|why| why.zh)?;
+        let table = Table::parse(Cow::Borrowed(EMBEDDED)).map_err(|why| why.0.to_string())?;
         let built = table.updated.clone();
         Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table), built })
     }
@@ -323,7 +314,7 @@ impl Plugin for Cost {
             (task::FEED, Some("prices")) => match self.renew(view, out) {
                 Ok(None) => return Ok(()),
                 Ok(Some(text)) => json!({ "save": text }),
-                Err(why) => json!({ "zh": why.zh, "en": why.en }),
+                Err(why) => why.0,
             },
             (task::ACTION, Some("accept")) => json!({ "save": self.accept(view, out)? }),
             (task::ACTION, Some("prices")) => {
@@ -344,7 +335,10 @@ impl Plugin for Cost {
             let row = m.rows.iter().find(|r| r.tier == table::Tier::Standard && r.over == 0);
             // 皮美元每 token 换成美元每百万 token。
             let price = row.map(|r| (r.rates.input + r.rates.output) as f64 / 1e6);
-            json!({ "name": m.name, "vendor": m.vendor, "same": m.same, "price": price })
+            let about = m.about.as_ref().map(|(a, retires)| {
+                json!([a.context, a.output, a.can, a.efforts, a.thinks, a.effort, retires])
+            });
+            json!({ "name": m.name, "vendor": m.vendor, "same": m.same, "price": price, "about": about })
         });
         Ok(all.collect::<Json>().to_string())
     }

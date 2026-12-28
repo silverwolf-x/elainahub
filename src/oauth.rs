@@ -21,7 +21,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::accounts::quota;
 use crate::config::random_hex;
 use crate::now_ms;
+use crate::said::Said;
 use crate::types::{AccountKind, Cause, LoginStatus, OAuthTokens, Protocol, QuotaWindow, ResetCredits, Secret};
+use crate::secrets::raw;
 use crate::upstream::{HttpClient, Upstreams, explain};
 
 /// 把官方地址全部指到本机的假服务器，只给测试用。只认 `http://127.0.0.1:端口`，
@@ -42,6 +44,8 @@ struct Vendor {
     usage: String,
     /// 推理接口的完整前缀。写死，配置改不了。
     api: Arc<str>,
+    /// 设备码接口的前缀，只有 Codex 有。
+    issuer: String,
 }
 
 /// 两家官方服务的地址。
@@ -64,6 +68,7 @@ pub(crate) fn endpoints() -> &'static Endpoints {
             token: token.into(),
             usage: usage.into(),
             api: api.into(),
+            issuer: token.trim_end_matches("/token").trim_end_matches("/oauth").into(),
         };
         let Some(base) = std::env::var_os(TEST_SWITCH) else {
             return Endpoints {
@@ -251,17 +256,21 @@ struct Reply {
 
 enum Unanswered {
     /// 确定没有发出去。
-    NotSent(String),
+    NotSent(Said),
     /// 可能已经送达。
-    Lost(String),
+    Lost(Said),
 }
 
 impl Unanswered {
-    fn text(self) -> String {
+    fn why(self) -> Said {
         match self {
             Unanswered::NotSent(why) | Unanswered::Lost(why) => why,
         }
     }
+}
+
+pub(crate) fn no_reply(waited: Duration) -> Said {
+    Said::new("login.no_reply").with("seconds", waited.as_secs())
 }
 
 async fn call(
@@ -273,7 +282,7 @@ async fn call(
 ) -> Result<Reply, Unanswered> {
     let mut request = Request::new(Bytes::from(body).into());
     *request.method_mut() = method;
-    *request.uri_mut() = url.parse().map_err(|_| Unanswered::NotSent("地址不对".into()))?;
+    *request.uri_mut() = url.parse().map_err(|_| Unanswered::NotSent(Said::new("login.address")))?;
     *request.headers_mut() = headers;
     request.headers_mut().insert(USER_AGENT, HeaderValue::from_static(AGENT));
     let exchange = async {
@@ -283,12 +292,12 @@ async fn call(
         })?;
         let (head, body) = response.into_parts();
         let body = Limited::new(body, MAX_REPLY).collect().await;
-        let body = body.map_err(|e| Unanswered::Lost(format!("读取响应失败，{}", explain(&*e))))?.to_bytes();
+        let body = body.map_err(|e| Unanswered::Lost(Said::new("login.reply_cut").with("why", explain(&*e))))?.to_bytes();
         Ok(Reply { status: head.status.as_u16(), headers: head.headers, body })
     };
     match tokio::time::timeout(CALL_TIMEOUT, exchange).await {
         Ok(done) => done,
-        Err(_) => Err(Unanswered::Lost(format!("{} 秒没有回复", CALL_TIMEOUT.as_secs()))),
+        Err(_) => Err(Unanswered::Lost(no_reply(CALL_TIMEOUT))),
     }
 }
 
@@ -322,19 +331,19 @@ fn error_code(body: &[u8]) -> String {
     plain_code(found.unwrap_or_default()).to_owned()
 }
 
-fn describe(status: u16, code: &str) -> String {
-    if code.is_empty() { format!("HTTP {status}") } else { format!("HTTP {status} {code}") }
+fn describe(status: u16, code: &str) -> Said {
+    raw(format!("HTTP {status} {code}").trim_end())
 }
 
 pub(crate) enum RefreshError {
     /// 刷新令牌作废了。
-    Login(Cause, String),
+    Login(Cause, Said),
     /// 账号被限制或停用。
-    Restricted(String),
+    Restricted(Said),
     /// 旧令牌还有效，过一会儿再试。第二项是上游要求等多久，毫秒。
-    Later(String, Option<i64>),
+    Later(Said, Option<i64>),
     /// 发出去了却没有收到回复，旧令牌可能已经作废。
-    Lost(String),
+    Lost(Said),
 }
 
 pub(crate) async fn refresh(
@@ -360,13 +369,10 @@ pub(crate) async fn refresh(
         "account has been deactivated",
     ];
     let Some((login, vendor)) = login(kind) else {
-        return Err(RefreshError::Later("这种账号没有可以刷新的令牌".into(), None));
+        return Err(RefreshError::Later(Said::new("login.not_refreshable"), None));
     };
     if old.refresh.is_empty() {
-        return Err(RefreshError::Login(
-            Cause::Expired,
-            "长期令牌失效了，没法刷新。请重新运行 claude setup-token，再粘贴新令牌".into(),
-        ));
+        return Err(RefreshError::Login(Cause::Expired, Said::new("login.setup_token_dead")));
     }
     let fields = [
         ("client_id", login.client),
@@ -381,7 +387,7 @@ pub(crate) async fn refresh(
     };
     if (200..300).contains(&reply.status) {
         let body = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-        return tokens(kind, &body, Some(old)).ok_or_else(|| RefreshError::Lost("令牌接口的回复读不懂".into()));
+        return tokens(kind, &body, Some(old)).ok_or_else(|| RefreshError::Lost(Said::new("login.token_unreadable")));
     }
     let code = error_code(&reply.body);
     let why = describe(reply.status, &code);
@@ -390,7 +396,7 @@ pub(crate) async fn refresh(
     }
     if (400..500).contains(&reply.status) && DEAD.contains(&code.as_str()) {
         let (cause, why) = match code.as_str() {
-            "refresh_token_reused" => (Cause::Reused, format!("另一个程序用过这个刷新令牌（比如 codex CLI）。{why}")),
+            "refresh_token_reused" => (Cause::Reused, Cause::Reused.say()),
             "refresh_token_expired" | "token_expired" => (Cause::Expired, why),
             _ => (Cause::Revoked, why),
         };
@@ -405,15 +411,16 @@ pub(crate) async fn usage(
     client: &HttpClient,
     kind: AccountKind,
     headers: HeaderMap,
-) -> Result<Vec<QuotaWindow>, (u16, String)> {
-    let Some((_, vendor)) = login(kind) else { return Err((0, "这种账号没有用量接口".into())) };
-    let reply = call(client, Method::GET, &vendor.usage, headers, String::new()).await.map_err(|e| (0, e.text()))?;
+) -> Result<Vec<QuotaWindow>, (u16, Said)> {
+    let Some((_, vendor)) = login(kind) else { return Err((0, Said::new("login.usage_none"))) };
+    let reply = call(client, Method::GET, &vendor.usage, headers, String::new()).await.map_err(|e| (0, e.why()))?;
     if reply.status != 200 {
-        return Err((reply.status, format!("用量接口返回 {}", describe(reply.status, &error_code(&reply.body)))));
+        let why = describe(reply.status, &error_code(&reply.body));
+        return Err((reply.status, Said::new("login.usage_refused").with("why", why)));
     }
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     let windows = if kind == AccountKind::Codex { codex_windows(&body) } else { claude_windows(&body) };
-    if windows.is_empty() { Err((200, "用量接口的回复里没有认识的额度".into())) } else { Ok(windows) }
+    if windows.is_empty() { Err((200, Said::new("login.usage_unknown"))) } else { Ok(windows) }
 }
 
 /// Codex 账号接口和用量接口在同一处：`…/wham/usage` 旁边。路径和字段照 codex-proxy-rs。
@@ -422,35 +429,35 @@ fn beside_usage(tail: &str) -> String {
     format!("{}/{tail}", usage.strip_suffix("/usage").unwrap_or(usage))
 }
 
-async fn get_json(client: &HttpClient, url: &str, headers: HeaderMap) -> Result<Value, String> {
-    let reply = call(client, Method::GET, url, headers, String::new()).await.map_err(|e| e.text())?;
+async fn get_json(client: &HttpClient, url: &str, headers: HeaderMap) -> Result<Value, Said> {
+    let reply = call(client, Method::GET, url, headers, String::new()).await.map_err(Unanswered::why)?;
     if reply.status != 200 {
         return Err(describe(reply.status, &error_code(&reply.body)));
     }
-    serde_json::from_slice(&reply.body).map_err(|e| format!("回复看不懂：{e}"))
+    serde_json::from_slice(&reply.body).map_err(|e| Said::new("login.reply_unreadable").with("detail", e.to_string()))
 }
 
 /// 订阅到期时间，只用来显示。`Ok(None)` 是上游说没有。
-pub(crate) async fn subscription(client: &HttpClient, headers: HeaderMap, account: &str) -> Result<Option<i64>, String> {
+pub(crate) async fn subscription(client: &HttpClient, headers: HeaderMap, account: &str) -> Result<Option<i64>, Said> {
     let usage = &endpoints().codex.usage;
     let base = usage.strip_suffix("/wham/usage").or_else(|| usage.strip_suffix("/usage"));
-    let base = base.ok_or("用量接口地址不对")?;
+    let base = base.ok_or_else(|| Said::new("login.address"))?;
     let url = format!("{base}/subscriptions?account_id={}", utf8_percent_encode(account, PLAIN));
     let body = get_json(client, &url, headers).await?;
     let until = body["active_until"].as_str();
-    until.map(|text| crate::rules::date_ms(text).ok_or_else(|| "到期时间看不懂".to_owned())).transpose()
+    until.map(|text| crate::rules::date_ms(text).ok_or_else(|| Said::new("login.date_unreadable"))).transpose()
 }
 
-pub(crate) async fn reset_credits(client: &HttpClient, headers: HeaderMap) -> Result<ResetCredits, String> {
+pub(crate) async fn reset_credits(client: &HttpClient, headers: HeaderMap) -> Result<ResetCredits, Said> {
     let body = get_json(client, &beside_usage("rate-limit-reset-credits"), headers).await?;
     let credits = body["credits"].as_array().into_iter().flatten();
     let expires = credits.filter_map(|c| crate::rules::date_ms(c["expires_at"].as_str()?));
-    let available = body["available_count"].as_u64().ok_or("回复里没有剩余张数")?;
+    let available = body["available_count"].as_u64().ok_or_else(|| Said::new("login.credits_missing"))?;
     Ok(ResetCredits { available, expires_ms: expires.min() })
 }
 
 /// 用掉一张重置券。不重试：没收到回复时不知道用没用掉。
-pub(crate) async fn consume_reset_credit(client: &HttpClient, mut headers: HeaderMap) -> Result<String, String> {
+pub(crate) async fn consume_reset_credit(client: &HttpClient, mut headers: HeaderMap) -> Result<String, Said> {
     let id = random_hex(16)?;
     let id = format!("{}-{}-4{}-a{}-{}", &id[..8], &id[8..12], &id[13..16], &id[17..20], &id[20..]);
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -458,12 +465,12 @@ pub(crate) async fn consume_reset_credit(client: &HttpClient, mut headers: Heade
     let url = beside_usage("rate-limit-reset-credits/consume");
     let reply = call(client, Method::POST, &url, headers, body)
         .await
-        .map_err(|e| format!("结果不明，先看剩余张数再决定要不要再用：{}", e.text()))?;
+        .map_err(|e| Said::new("login.reset_unsure").with("why", e.why()))?;
     if reply.status != 200 {
-        return Err(format!("上游返回 {}", describe(reply.status, &error_code(&reply.body))));
+        return Err(Said::new("login.reset_refused").with("why", describe(reply.status, &error_code(&reply.body))));
     }
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-    body["code"].as_str().map(str::to_owned).ok_or_else(|| "回复看不懂，先看剩余张数".into())
+    body["code"].as_str().map(str::to_owned).ok_or_else(|| Said::new("login.reset_unreadable"))
 }
 
 fn codex_windows(body: &Value) -> Vec<QuotaWindow> {
@@ -503,7 +510,7 @@ fn claude_windows(body: &Value) -> Vec<QuotaWindow> {
 }
 
 /// 登录成功后存下账号，返回账号编号。
-pub type OnLogin = Box<dyn FnOnce(Secret) -> Result<u32, String> + Send>;
+pub type OnLogin = Box<dyn FnOnce(Secret) -> Result<u32, Said> + Send>;
 
 struct Flow {
     ticket: String,
@@ -541,15 +548,15 @@ fn lock(flows: &Flows) -> MutexGuard<'_, Vec<Flow>> {
 struct Answer {
     state: String,
     /// 授权码，或者没有成功的原因。
-    code: Result<String, String>,
+    code: Result<String, Said>,
 }
 
 impl Answer {
     fn from_query(query: &str) -> Option<Answer> {
         let code = match (param(query, "code"), param(query, "error")) {
             (Some(code), _) if !code.is_empty() => Ok(code),
-            (_, Some(error)) if error == "access_denied" => Err("在网页上取消了登录".to_owned()),
-            (_, Some(error)) => Err(format!("登录页返回错误 {}", plain_code(&error))),
+            (_, Some(error)) if error == "access_denied" => Err(Said::new("login.cancelled")),
+            (_, Some(error)) => Err(Said::new("login.page_error").with("code", plain_code(&error))),
             _ => return None,
         };
         Some(Answer { state: param(query, "state").unwrap_or_default(), code })
@@ -571,35 +578,36 @@ impl Answer {
 #[derive(Default)]
 pub struct Logins(Flows);
 
-async fn bind(port: u16) -> (Vec<TcpListener>, String) {
+async fn bind(port: u16) -> (Vec<TcpListener>, Option<Said>) {
     let mut sockets = Vec::new();
-    let mut note = String::new();
+    let mut note = None;
     for host in ["127.0.0.1", "::1"] {
         match TcpListener::bind((host, port)).await {
             Ok(socket) => sockets.push(socket),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                note = format!(
-                    "端口 {port} 被别的程序占用（可能正开着官方客户端的登录）。登录后网页可能打不开，请把那个网址复制回来粘贴。"
-                );
+                note = Some(Said::new("login.port_taken").with("port", port));
             }
             // 关掉了 IPv6 的电脑上，浏览器只会连 127.0.0.1。
             Err(_) if host == "::1" => {}
-            Err(e) => note = format!("无法监听端口 {port}（{e}）。登录后请把跳转到的网址复制回来粘贴。"),
+            Err(e) => {
+                note = Some(Said::new("login.port_failed").with("port", port).with("detail", e.to_string()));
+            }
         }
     }
     (sockets, note)
 }
 
 impl Logins {
-    /// 开始登录，返回编号和要打开的网址。`proxy` 是换令牌时用的代理，写法和渠道的一样。
+    /// 开始登录，返回编号和要打开的网址。`proxy` 是换令牌时用的代理，写法和渠道的一样。`language` 是浏览器里那一页用的语言。
     pub async fn start(
         &self,
         kind: AccountKind,
         upstreams: &Upstreams,
         proxy: &str,
+        language: &str,
         done: OnLogin,
-    ) -> Result<(String, LoginStatus), String> {
-        let (login, vendor) = login(kind).ok_or("这种账号不用登录")?;
+    ) -> Result<(String, LoginStatus), Said> {
+        let (login, vendor) = login(kind).ok_or_else(|| Said::new("login.not_needed"))?;
         let client = upstreams.official(proxy)?;
         let (ticket, state, verifier) = (random_hex(16)?, random_hex(32)?, random_hex(32)?);
         let old = {
@@ -626,12 +634,12 @@ impl Logins {
         fields.extend(login.extra);
         let url = format!("{}?{}", vendor.authorize, query(&fields));
         let expires_at_ms = now_ms() + LOGIN_TIMEOUT.as_millis() as i64;
-        let status = LoginStatus::Waiting { url, expires_at_ms, listening: !sockets.is_empty(), note };
+        let status = LoginStatus::Waiting { url, expires_at_ms, listening: !sockets.is_empty(), note, code: None };
         let listener = (!sockets.is_empty()).then(|| {
-            let (flows, ticket) = (self.0.clone(), ticket.clone());
+            let (flows, ticket, language) = (self.0.clone(), ticket.clone(), language.to_owned());
             tokio::spawn(async move {
                 // 超时后端口关闭，状态由 `Flow::now` 按时间算。
-                let _ = tokio::time::timeout(LOGIN_TIMEOUT, listen(sockets, login.path, flows, ticket)).await;
+                let _ = tokio::time::timeout(LOGIN_TIMEOUT, listen(sockets, login.path, flows, ticket, language)).await;
             })
         });
         lock(&self.0).push(Flow {
@@ -651,12 +659,71 @@ impl Logins {
     }
 
     /// 用户把跳转后的网址粘贴回来。等换完令牌才返回。
-    pub async fn callback(&self, ticket: &str, url: &str) -> Result<LoginStatus, String> {
-        let answer = Answer::from_paste(url).ok_or("没有认出授权码。请粘贴登录后浏览器地址栏里的整个网址")?;
+    pub async fn callback(&self, ticket: &str, url: &str) -> Result<LoginStatus, Said> {
+        let answer = Answer::from_paste(url).ok_or_else(|| Said::new("login.code_missing"))?;
         if let Some(redeeming) = accept(&self.0, ticket, answer)? {
-            redeeming.await.map_err(|e| format!("换令牌时异常退出：{e}"))?;
+            redeeming.await.map_err(|e| Said::new("login.redeem_crashed").with("detail", e.to_string()))?;
         }
-        self.status(ticket).ok_or_else(|| "这个登录已经被新的登录取代".into())
+        self.status(ticket).ok_or_else(|| Said::new("login.replaced"))
+    }
+
+    /// 把进行中的 Codex 登录换成设备码：人在任何设备上打开网页输码，这里按间隔去问。
+    /// 接口和参数照 CLIProxyAPI 的 sdk/auth/codex_device.go。
+    pub async fn device(&self, ticket: &str) -> Result<LoginStatus, Said> {
+        let client = {
+            let flows = lock(&self.0);
+            let flow = flows.iter().find(|f| f.ticket == ticket).ok_or_else(|| Said::new("login.gone"))?;
+            if flow.kind != AccountKind::Codex {
+                return Err(Said::new("login.not_needed"));
+            }
+            flow.redeem.as_ref().ok_or_else(|| Said::new("login.ended"))?.client.clone()
+        };
+        let issuer = &endpoints().codex.issuer;
+        let failed = |why: Said| Said::new("login.redeem_failed").with("why", why);
+        let body = serde_json::json!({ "client_id": CODEX.client }).to_string();
+        let reply = post_json(&client, &format!("{issuer}/api/accounts/deviceauth/usercode"), body).await;
+        let reply = reply.map_err(|e| failed(e.why()))?;
+        if !(200..300).contains(&reply.status) {
+            return Err(failed(describe(reply.status, &error_code(&reply.body))));
+        }
+        let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+        let id = body["device_auth_id"].as_str().unwrap_or_default().to_owned();
+        let code = body["user_code"].as_str().or_else(|| body["usercode"].as_str()).unwrap_or_default().to_owned();
+        if id.is_empty() || code.is_empty() {
+            return Err(failed(Said::new("login.token_unreadable")));
+        }
+        // 上游把间隔写成字符串或数字，没写按 5 秒。
+        let interval = &body["interval"];
+        let interval = interval.as_u64().or_else(|| interval.as_str()?.trim().parse().ok()).filter(|s| *s > 0).unwrap_or(5);
+        let mut flows = lock(&self.0);
+        let flow = flows.iter_mut().find(|f| f.ticket == ticket).ok_or_else(|| Said::new("login.replaced"))?;
+        let redeem = flow.redeem.take().ok_or_else(|| Said::new("login.ended"))?;
+        if let Some(listener) = flow.listener.take() {
+            listener.abort();
+        }
+        flow.expires_at_ms = now_ms() + LOGIN_TIMEOUT.as_millis() as i64;
+        flow.status = LoginStatus::Waiting {
+            url: format!("{issuer}/codex/device"),
+            expires_at_ms: flow.expires_at_ms,
+            listening: false,
+            note: None,
+            code: Some(code.clone()),
+        };
+        let (flows_kept, ticket) = (self.0.clone(), ticket.to_owned());
+        flow.listener = Some(tokio::spawn(async move {
+            let polled = poll_device(redeem, id, code, Duration::from_secs(interval));
+            let status = match tokio::time::timeout(LOGIN_TIMEOUT, polled).await {
+                Ok(Ok(account)) => LoginStatus::Done { account },
+                Ok(Err(reason)) => LoginStatus::Failed { reason },
+                Err(_) => LoginStatus::Failed {
+                    reason: Said::new("login.timed_out").with("minutes", LOGIN_TIMEOUT.as_secs() / 60),
+                },
+            };
+            if let Some(flow) = lock(&flows_kept).iter_mut().find(|f| f.ticket == ticket) {
+                flow.status = status;
+            }
+        }));
+        Ok(flow.status.clone())
     }
 
     pub fn cancel(&self, ticket: &str) {
@@ -667,12 +734,12 @@ impl Logins {
 impl Flow {
     fn now(&mut self) -> LoginStatus {
         if self.redeem.is_some() && now_ms() >= self.expires_at_ms {
-            self.fail(format!("{} 分钟内没有完成登录，请重新开始", LOGIN_TIMEOUT.as_secs() / 60));
+            self.fail(Said::new("login.timed_out").with("minutes", LOGIN_TIMEOUT.as_secs() / 60));
         }
         self.status.clone()
     }
 
-    fn fail(&mut self, reason: String) {
+    fn fail(&mut self, reason: Said) {
         self.redeem = None;
         self.status = LoginStatus::Failed { reason };
         if let Some(listener) = self.listener.take() {
@@ -682,15 +749,15 @@ impl Flow {
 }
 
 /// 核对 `state`，对上了就开始换令牌。对不上的丢掉，继续等。
-fn accept(flows: &Flows, ticket: &str, answer: Answer) -> Result<Option<JoinHandle<()>>, String> {
+fn accept(flows: &Flows, ticket: &str, answer: Answer) -> Result<Option<JoinHandle<()>>, Said> {
     let mut all = lock(flows);
-    let flow = all.iter_mut().find(|f| f.ticket == ticket).ok_or("没有这个登录，请重新开始")?;
+    let flow = all.iter_mut().find(|f| f.ticket == ticket).ok_or_else(|| Said::new("login.gone"))?;
     flow.now();
     if flow.redeem.is_none() {
-        return Err("这个登录已经结束，请重新开始".into());
+        return Err(Said::new("login.ended"));
     }
     if answer.state != flow.state {
-        return Err("这个网址不属于当前的登录，可能来自更早打开的登录页".into());
+        return Err(Said::new("login.other_login"));
     }
     let code = match answer.code {
         Ok(code) => code,
@@ -701,12 +768,12 @@ fn accept(flows: &Flows, ticket: &str, answer: Answer) -> Result<Option<JoinHand
     };
     let Some(redeem) = flow.redeem.take() else { return Ok(None) };
     if let LoginStatus::Waiting { note, listening, .. } = &mut flow.status {
-        *note = "已经收到授权，正在换取令牌。".into();
+        *note = Some(Said::new("login.redeeming"));
         *listening = false;
     }
     let (flows, ticket, kind, state) = (flows.clone(), ticket.to_owned(), flow.kind, answer.state);
     Ok(Some(tokio::spawn(async move {
-        let status = match exchange(kind, redeem, &code, &state).await {
+        let status = match exchange(kind, redeem, &code, &state, None).await {
             Ok(account) => LoginStatus::Done { account },
             Err(reason) => LoginStatus::Failed { reason },
         };
@@ -719,31 +786,67 @@ fn accept(flows: &Flows, ticket: &str, answer: Answer) -> Result<Option<JoinHand
     })))
 }
 
-async fn exchange(kind: AccountKind, redeem: Redeem, code: &str, state: &str) -> Result<u32, String> {
-    let (login, vendor) = login(kind).ok_or("这种账号不用登录")?;
+async fn post_json(client: &HttpClient, url: &str, body: String) -> Result<Reply, Unanswered> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    call(client, Method::POST, url, headers, body).await
+}
+
+/// 没输码时上游回 403 或 404，接着等。输完码给授权码和校验串，照常换令牌。
+async fn poll_device(mut redeem: Redeem, id: String, code: String, interval: Duration) -> Result<u32, Said> {
+    let issuer = &endpoints().codex.issuer;
+    let url = format!("{issuer}/api/accounts/deviceauth/token");
+    let body = serde_json::json!({ "device_auth_id": id, "user_code": code }).to_string();
+    let failed = |why: Said| Said::new("login.redeem_failed").with("why", why);
+    loop {
+        tokio::time::sleep(interval).await;
+        let reply = post_json(&redeem.client, &url, body.clone()).await.map_err(|e| failed(e.why()))?;
+        if matches!(reply.status, 403 | 404) {
+            continue;
+        }
+        if !(200..300).contains(&reply.status) {
+            return Err(failed(describe(reply.status, &error_code(&reply.body))));
+        }
+        let got: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+        let (Some(grant), Some(verifier)) = (got["authorization_code"].as_str(), got["code_verifier"].as_str()) else {
+            return Err(failed(Said::new("login.token_unreadable")));
+        };
+        redeem.verifier = verifier.to_owned();
+        let redirect = format!("{issuer}/deviceauth/callback");
+        return exchange(AccountKind::Codex, redeem, grant, "", Some(&redirect)).await;
+    }
+}
+
+async fn exchange(
+    kind: AccountKind,
+    redeem: Redeem,
+    code: &str,
+    state: &str,
+    redirect: Option<&str>,
+) -> Result<u32, Said> {
+    let (login, vendor) = login(kind).ok_or_else(|| Said::new("login.not_needed"))?;
     let mut fields = vec![
         ("grant_type", "authorization_code"),
         ("client_id", login.client),
         ("code", code),
-        ("redirect_uri", login.redirect),
+        ("redirect_uri", redirect.unwrap_or(login.redirect)),
         ("code_verifier", redeem.verifier.as_str()),
     ];
     if kind == AccountKind::Claude {
         fields.push(("state", state));
     }
-    let again = "授权码只能用一次，请重新登录";
+    let failed = |why: Said| Said::new("login.redeem_failed").with("why", why);
     let reply = call_token(&redeem.client, kind, &vendor.token, &fields).await;
-    let reply = reply.map_err(|e| format!("换令牌失败：{}。{again}", e.text()))?;
+    let reply = reply.map_err(|e| failed(e.why()))?;
     if !(200..300).contains(&reply.status) {
-        let why = describe(reply.status, &error_code(&reply.body));
-        return Err(format!("换令牌失败：{why}。{again}"));
+        return Err(failed(describe(reply.status, &error_code(&reply.body))));
     }
     let body = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-    let tokens = tokens(kind, &body, None).ok_or_else(|| format!("令牌接口的回复读不懂。{again}"))?;
+    let tokens = tokens(kind, &body, None).ok_or_else(|| failed(Said::new("login.token_unreadable")))?;
     (redeem.done)(Secret::OAuth(tokens))
 }
 
-async fn listen(sockets: Vec<TcpListener>, path: &'static str, flows: Flows, ticket: String) {
+async fn listen(sockets: Vec<TcpListener>, path: &'static str, flows: Flows, ticket: String, language: String) {
     let mut pages = JoinSet::new();
     loop {
         let accepted = std::future::poll_fn(|cx| {
@@ -755,7 +858,7 @@ async fn listen(sockets: Vec<TcpListener>, path: &'static str, flows: Flows, tic
         });
         match accepted.await {
             Ok((stream, _)) => {
-                pages.spawn(answer_browser(stream, path, flows.clone(), ticket.clone()));
+                pages.spawn(answer_browser(stream, path, flows.clone(), ticket.clone(), language.clone()));
             }
             // 连接在接受之前就断了之类的，歇一下再等下一个。
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -765,7 +868,7 @@ async fn listen(sockets: Vec<TcpListener>, path: &'static str, flows: Flows, tic
 }
 
 /// 只认一个 GET，回一页静态文字。先回完页面再换令牌，因为换完会关掉端口。
-async fn answer_browser(mut stream: TcpStream, path: &'static str, flows: Flows, ticket: String) {
+async fn answer_browser(mut stream: TcpStream, path: &'static str, flows: Flows, ticket: String, language: String) {
     let mut head = Vec::new();
     let reading = async {
         while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < MAX_HEAD {
@@ -784,12 +887,13 @@ async fn answer_browser(mut stream: TcpStream, path: &'static str, flows: Flows,
     let query = target.strip_prefix(path).and_then(|rest| rest.strip_prefix('?'));
     let answer = query.and_then(Answer::from_query);
     let ours = |a: &Answer| lock(&flows).iter().any(|f| f.ticket == ticket && f.state == a.state);
-    let (status, text) = match &answer {
-        None => ("404 Not Found", "这里只接收登录结果。"),
-        Some(answer) if !ours(answer) => ("400 Bad Request", "这不是当前的登录。请回到 elainahub 重新开始。"),
-        Some(Answer { code: Ok(_), .. }) => ("200 OK", "已经收到登录结果，可以关掉这个页面，回到 elainahub 查看。"),
-        Some(_) => ("200 OK", "登录没有完成。请回到 elainahub 查看原因。"),
+    let (status, key) = match &answer {
+        None => ("404 Not Found", "login.page_only"),
+        Some(answer) if !ours(answer) => ("400 Bad Request", "login.page_other"),
+        Some(Answer { code: Ok(_), .. }) => ("200 OK", "login.page_done"),
+        Some(_) => ("200 OK", "login.page_failed"),
     };
+    let text = Said::new(key).text(&language);
     let page = format!("<!doctype html><meta charset=utf-8><title>elainahub</title><p>{text}</p>");
     let response = format!(
         "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n{page}",

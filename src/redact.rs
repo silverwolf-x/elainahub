@@ -4,9 +4,7 @@ use std::borrow::Cow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use hyper::HeaderMap;
-use serde_json::Value;
 
-use crate::config::FeatureConfig;
 use crate::mask;
 use crate::secrets::Secrets;
 
@@ -79,7 +77,7 @@ pub fn is_secret(name: &str) -> bool {
     SECRET_ENDS.iter().any(|end| name.ends_with(end)) || SECRET_PARTS.iter().any(|part| name.contains(part))
 }
 
-/// `[feature.ft-headers]` 里的设置。
+/// 配置里 `[headers]` 的设置。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HeaderRules {
     /// 关掉后不再存新的头，脱敏照做。
@@ -103,37 +101,6 @@ static DEFAULT_RULES: HeaderRules = HeaderRules {
 impl Default for HeaderRules {
     fn default() -> HeaderRules {
         DEFAULT_RULES.clone()
-    }
-}
-
-impl HeaderRules {
-    pub fn from_feature(feature: Option<&FeatureConfig>) -> Result<HeaderRules, String> {
-        let mut rules = HeaderRules::default();
-        let Some(feature) = feature else { return Ok(rules) };
-        rules.enabled = feature.enabled.unwrap_or(true);
-        for (name, value) in &feature.settings {
-            let show = || match value.as_str() {
-                Some("value") => Ok(true),
-                Some("length") => Ok(false),
-                _ => Err(format!("ft-headers 的 {name} 只能是 value 或 length")),
-            };
-            match name.as_str() {
-                "keep_days" => {
-                    let days = value.as_u64().and_then(|d| u32::try_from(d).ok()).filter(|d| *d > 0);
-                    rules.keep_days = days.ok_or("ft-headers 的 keep_days 要是大于 0 的整数")?;
-                }
-                "unknown_response" => rules.show_unknown_response = show()?,
-                "unknown_request" => rules.show_unknown_request = show()?,
-                "record" => {
-                    let names = value.as_array().ok_or("ft-headers 的 record 要是头名的列表")?;
-                    let lower = |v: &Value| v.as_str().map(str::to_ascii_lowercase);
-                    rules.record =
-                        names.iter().map(lower).collect::<Option<_>>().ok_or("ft-headers 的 record 里只能写头名")?;
-                }
-                _ => {}
-            }
-        }
-        Ok(rules)
     }
 }
 
@@ -190,7 +157,7 @@ impl<'a> Known<'a> {
     }
 
     fn header(&self, name: &str, raw: &[u8], side: Side) -> String {
-        let length = || format!("[{} 字节]", raw.len());
+        let length = || format!("({} B)", raw.len());
         let recorded = self.rules.record.iter().any(|r| r == name);
         let show = match classify(name) {
             Class::Secret => return hidden(raw),
@@ -206,7 +173,7 @@ impl<'a> Known<'a> {
         let text = if name == "location" { lossy.split(['?', '#']).next().unwrap_or_default() } else { lossy.as_ref() };
         let mut text = cut(text.to_owned(), MAX_VALUE);
         if matches!(lossy, Cow::Owned(_)) {
-            text.push_str(" [含非 UTF-8 字节]");
+            text.push_str(" (non-UTF-8)");
         }
         text
     }
@@ -216,12 +183,7 @@ impl<'a> Known<'a> {
 fn hidden(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let tail = text.char_indices().rev().nth(3).filter(|_| text.len() >= 12).map_or("", |(at, _)| &text[at..]);
-    format!("[已隐藏，{} 字节]{tail}", raw.len())
-}
-
-/// 这个存下来的值是不是遮过的。
-pub fn is_masked(value: &str) -> bool {
-    value.starts_with("[已隐藏") || value.starts_with('[') && value.ends_with(" 字节]")
+    format!("•••• ({} B){tail}", raw.len())
 }
 
 /// 时间 O(头数 × (头名长 + 值长 × 密钥数))。在写线程上跑。

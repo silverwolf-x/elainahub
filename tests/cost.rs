@@ -15,11 +15,12 @@ use elainahub::cost::{self, CostState};
 use elainahub::parse::{Parsed, parse};
 use elainahub::plugins::Plugins;
 use elainahub::redact::HeaderRules;
+use elainahub::said::Said;
 use elainahub::secrets::Secrets;
 use elainahub::sqlite::{Db, DbError};
 use elainahub::store::Store;
 use elainahub::types::{
-    CompactKind, Protocol, ReqFacts, RequestFilter, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
+    CompactKind, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
     UsageState,
 };
 use elainahub::upstream::http_client;
@@ -76,6 +77,10 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         partial: false,
         turnstate_removed: false,
         losses: Vec::new(),
+        upstream_ws: false,
+        ws_conn: 0,
+        ws_fallback: 0,
+        ws_error: None,
     });
     record
 }
@@ -260,17 +265,18 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         let gateway = start();
         let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
         assert_eq!(price(&got, at), Some(used), "{n} {at}");
-        assert_eq!(got["error"] == "", fine, "{n} {}", got["error"]);
+        assert_eq!(got["error"].is_null(), fine, "{n} {}", got["error"]);
         gateway.shutdown();
     }
     // 最后那份还存着。用户确认了千倍价，就用它，重启也不变回去。
     let gateway = start();
     let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
-    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、低谷时段、分段价。
+    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、低谷时段、分段价、下线日期。
     let want = json!({
         "gpt-99": {
             "vendor": "openai", "in": 5.0, "write": 6.25, "out": 30.0,
-            "more": [{"tier": "priority", "over": 272_000, "in": 20.0, "out": 90.0}]
+            "more": [{"tier": "priority", "over": 272_000, "in": 20.0, "out": 90.0}],
+            "about": [0, 0, 0, 0, 0, 0, "2999-01-01"]
         },
         "claude-opus-99": {
             "vendor": "anthropic", "in": 4.0, "write": 5.0, "write_1h": 8.0, "out": 20.0,
@@ -339,7 +345,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
         "discovery": {
             "base_url": "http://127.0.0.1:9", "vendor": "other", "models": folded.map(|(sent, _)| sent), "quota": [],
             "hidden_tokens": null, "latency_ms": null, "checked_at_ms": 0,
-            "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": ""}]
+            "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": {"key": "detect.manual"}}]
         }
     });
     ask("POST", "/api/upstreams", channel.to_string());
@@ -364,7 +370,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // SAFETY: CI 让每个测试各占一个进程，这时还没有别的线程读环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", &base) };
     let secrets = Secrets::new().map(Arc::new).expect("secrets");
-    let rules = HeaderRules::from_feature(None).expect("rules");
+    let rules = HeaderRules::default();
     let prices = json!({"by-hand": "3/15/0.3/3.75/6", "tiny": "0.0015/0.0025/0.0005"});
     let settings = json!({"prices": prices}).as_object().expect("object").clone();
     let feature = FeatureConfig { enabled: Some(true), settings, ..FeatureConfig::default() };
@@ -383,7 +389,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let mut bad = feature.clone();
     bad.settings = json!({"prices": {"by-hand": "abc"}}).as_object().expect("object").clone();
     assert!(plugins.try_settings(&BTreeMap::from([("ft-cost".to_owned(), bad.clone())])).is_err());
-    assert!(load(&bad).views().iter().any(|one| one.id == "ft-cost" && one.stopped.is_empty()));
+    assert!(load(&bad).views().iter().any(|one| one.id == "ft-cost" && one.stopped.is_none()));
     let save = |parsed: &Parsed| {
         let errors = db.transaction(|tx| Ok(plugins.record(parsed, tx).errors)).expect("transaction");
         assert!(errors.is_empty(), "{errors:?}");
@@ -443,7 +449,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let again = parse(record(10, "by-hand", samples[0].0, &plugins), &secrets, &rules);
     let failed = db.transaction(|tx| {
         assert!(plugins.record(&again, tx).errors.is_empty());
-        Err::<(), _>(DbError::new(13, "磁盘满"))
+        Err::<(), _>(DbError::new(13, Said::new("error.detail").with("detail", "磁盘满")))
     });
     assert!(failed.is_err());
     assert_eq!((hourly("n"), hourly("cost_nano")), (5, total));
@@ -518,7 +524,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(missing(), (2, CostState::Unpriced));
     // 花费插件自己的页面（按天那张表）也要说少了几个。
     let page = |store: &Store| {
-        let page = store.read(|db| Ok(plugins.view("ft-cost", 5, 0, 0, db))).expect("read").expect("page");
+        let page = store.read(|db| Ok(plugins.view("ft-cost", 4, 0, 0, db))).expect("read").expect("page");
         page["rows"].as_array().expect("rows").iter().map(|row| row[3].as_i64().expect("unpriced")).sum::<i64>()
     };
     assert_eq!(page(&store), 2);
@@ -532,8 +538,8 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     store.close();
 
     let nano = |usd: f64| (usd * 1e9).round() as i64;
-    let page = RequestFilter { limit: 100, ..RequestFilter::default() };
-    let mut items = store.list(&page).expect("list");
+    let page = RequestQuery { limit: 100, ..RequestQuery::default() };
+    let mut items = store.search(&page).expect("list");
     store.read(|db| cost::fill(db, &plugins, &mut items)).expect("fill");
     assert_eq!(items.len(), count);
     let compact: Vec<_> = items.iter().filter_map(|r| r.compact).map(|c| (c.kind, c.before, c.out)).collect();
@@ -547,11 +553,11 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         assert_eq!(sum, nano(item.cost_usd.unwrap_or_default()), "{bill:?}");
         assert_eq!(item.cost_usd.is_none(), item.cost_state == CostState::Unpriced, "{item:?}");
         spent += sum;
-        bill.iter().for_each(|one| notes.push_str(one["note"].as_str().expect("note")));
+        bill.iter().for_each(|one| notes.push_str(&one["note"].to_string()));
     }
     assert_eq!(items.iter().filter(|r| r.cost_state == CostState::Unpriced).count(), 1);
     assert_eq!((nano(items[0].cost_usd.expect("moved")), nano(items[1].cost_usd.expect("tiny"))), (5_340_000, 5));
-    assert!(notes.contains("长上下文价、事后补算（"), "{notes}");
+    assert!(notes.contains("\"bill.long_context\"") && notes.contains("\"bill.late\""), "{notes}");
     // 两个写法归到同一个名字，并成一行。
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {

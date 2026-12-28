@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::config::Channel;
 use crate::discover;
+use crate::said::Said;
 use crate::types::Protocol;
 
 pub(crate) const HOP_BY_HOP: [&str; 8] = [
@@ -58,16 +59,17 @@ pub(crate) fn wire_headers(url: &str, length: Option<u64>, headers: &mut HeaderM
 }
 
 /// `fresh` 表示不用连接池里的旧连接。端口前补一个 0，地址不变，但连接池当它是另一个地址。
-pub(crate) fn upstream_uri(url: &str, fresh: bool, headers: &mut HeaderMap) -> Result<Uri, String> {
-    let invalid = |e: hyper::http::uri::InvalidUri| format!("上游地址无效：{e}");
-    let uri: Uri = url.parse().map_err(invalid)?;
+pub(crate) fn upstream_uri(url: &str, fresh: bool, headers: &mut HeaderMap) -> Result<Uri, Said> {
+    let invalid = |detail: String| Said::new("attempt.url_invalid").with("detail", detail);
+    let parse = |url: &str| url.parse::<Uri>().map_err(|e| invalid(e.to_string()));
+    let uri = parse(url)?;
     let Some(authority) = uri.authority().filter(|_| fresh) else { return Ok(uri) };
-    let host = HeaderValue::from_str(authority.as_str()).map_err(|e| format!("上游地址无效：{e}"))?;
+    let host = HeaderValue::from_str(authority.as_str()).map_err(|e| invalid(e.to_string()))?;
     headers.insert(HOST, host);
     headers.insert(CONNECTION, HeaderValue::from_static("close"));
     let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("http") { 80 } else { 443 });
     let renamed = format!("{}:0{port}", authority.host());
-    url.replacen(authority.as_str(), &renamed, 1).parse().map_err(invalid)
+    parse(&url.replacen(authority.as_str(), &renamed, 1))
 }
 
 /// 从客户端的头得到发给上游的头，还没有凭据。`moved` 表示这个请求已经换过账号。

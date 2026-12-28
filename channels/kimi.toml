@@ -18,5 +18,9 @@ messages = "https://api.moonshot.cn/anthropic/v1"
 
 [quirks]
 carry_reasoning = true
+# 强度（2026-12-28 查 https://platform.kimi.com/docs/api/chat ）：K3 系列收 low、high、max（k3.2-flash 另收 medium、xhigh）；K2.x 用 thinking，不收。
+reasoning_effort = true
+efforts = ["low", "high", "max"]
+effort_models = ["kimi-k3"]
 max_completion_tokens = true
 stream_options = true

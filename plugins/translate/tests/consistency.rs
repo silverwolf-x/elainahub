@@ -1,4 +1,4 @@
-//! 协议转换的一致性用例，来自 docs/research/01-protocol.md 第 4 节的 15 类，外加历史推理、自定义工具、跨厂商签名，和两个出过错的地方。
+//! 协议转换的一致性用例，15 类，外加历史推理、自定义工具、跨厂商签名，和两个出过错的地方。
 //! 全部经过插件的函数表，和主程序调用时一样。再把五个开关逐个关掉：只有归它管的用例会变。
 use std::ffi::c_void;
 
@@ -68,6 +68,8 @@ struct Kit {
     plugin: This,
 }
 
+extern "C" fn channels(_: *const std::ffi::c_void, _: Out) {}
+
 struct Turn<'k> {
     kit: &'k Kit,
     state: *mut c_void,
@@ -80,7 +82,7 @@ struct Turn<'k> {
 impl Kit {
     fn new(settings: &Value) -> Kit {
         let table = translate::ENTRY.vtable;
-        let host = Host { size: 0, ctx: std::ptr::null(), log, query, channels: None };
+        let host = Host { ctx: std::ptr::null(), log, query, channels };
         let mut sink = Sink::default();
         let plugin = (table.create)(&host, settings.to_string().as_str().into(), &out(&mut sink));
         assert!(!plugin.is_null(), "{}", sink.error);
@@ -89,12 +91,9 @@ impl Kit {
 
     fn open(&self, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
         let request = RequestView {
-            size: 0,
             protocol: from,
             operation: 0,
-            agent: 0,
             class: 0,
-            complete: 1,
             stream: stream.into(),
             id: 1,
             client: Str::NONE,
@@ -109,7 +108,6 @@ impl Kit {
             models: List::new(&[]),
         };
         let view = ConvertView {
-            size: 0,
             from,
             to,
             stream: stream.into(),
@@ -117,6 +115,7 @@ impl Kit {
             quirks: "{}".into(),
             model: model.into(),
             body: body.into(),
+            about: Default::default(),
         };
         let mut sink = Sink::default();
         let state = self.table.convert_open.expect("convert_open")(self.plugin, &view, &out(&mut sink));
@@ -579,7 +578,7 @@ fn cut_is_an_error(kit: &Kit) -> Check {
                 _ => json!({"error": {"message": "炸了"}}),
             };
             for (kind, data, why) in [
-                (event::END, String::new(), "断开"),
+                (event::END, String::new(), "disconnected before finishing"),
                 (event::CUT, "网断了".to_owned(), "网断了"),
                 (event::SSE, failure.to_string(), "炸了"),
             ] {

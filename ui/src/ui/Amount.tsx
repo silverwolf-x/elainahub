@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { Text, View } from "nsh";
 import { type AmountKind, parts } from "../text";
 import { TEXT, type Tone } from "./tokens";
@@ -20,7 +21,7 @@ export function Amount(props: { kind: AmountKind; value: number | null | undefin
   const signed = () => props.kind === "money" || props.kind === "price" || props.kind === "ratio";
   const suffixed = () => props.kind === "tokens" || props.kind === "time" || props.kind === "percent";
   const ink = () => `text-sm tabular-nums ${props.strong ? "font-semibold" : ""} ${TEXT[props.tone ?? "default"]}`;
-  const label = () => { const n = now(); return n ? n.sign + n.int + n.frac + n.unit : "没有数据"; };
+  const label = () => { const n = now(); return n ? n.sign + n.int + n.frac + n.unit : t("ui.no_data"); };
   return (
     <View role="image" accessibilityLabel={label()} class="shrink-0 flex-row items-center justify-end">
       <If when={signed()}><Text class="truncate w-4 text-right text-sm text-muted-foreground">{now()?.sign ?? ""}</Text></If>

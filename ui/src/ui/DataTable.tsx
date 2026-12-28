@@ -1,7 +1,10 @@
+import { t } from "nsh/i18n";
 import { computed, effect, type JSX, List, type ListRef, signal, Text, View, windowSize } from "nsh";
 import { Button as Base, DataTable as BaseTable, type DataTableRef } from "nsh/base";
 import type { AmountKind } from "../text";
 import { Amount, widest } from "./Amount";
+import { Button } from "./Button";
+import { Checkbox } from "./Field";
 import { Pill, type PillSpec } from "./Badge";
 import { Tap } from "./Line";
 import { RING, SIZE } from "./tokens";
@@ -43,6 +46,22 @@ function Pills(props: { list: PillSpec[]; end?: boolean }) {
   );
 }
 
+/** 勾上或去掉一批。O(已选 × 这批)。 */
+export function pickAll<K>(picked: K[], ids: K[], on: boolean) {
+  return on ? [...new Set([...picked, ...ids])] : picked.filter((id) => !ids.includes(id));
+}
+
+/** 批量操作栏：已选几个、各页自己的按钮、取消选择。放进一个横排的行里。 */
+export function SelectBar(props: { n: number; onClear: () => void; children?: JSX.Element }) {
+  return (
+    <>
+      <Text class="shrink-0 text-sm font-semibold text-foreground">{t("common.selected", { n: props.n })}</Text>
+      {props.children}
+      <Button size="sm" variant="ghost" text={t("common.deselect")} onPress={() => props.onClear()} />
+    </>
+  );
+}
+
 /** 表格。只画看得见的行，外面要有高度（页面里用 min-h-0 flex-1）。排序 O(n log n)，画面 O(可见行)。 */
 export function DataTable<T extends { id: string | number }>(props: {
   rows: T[];
@@ -67,6 +86,8 @@ export function DataTable<T extends { id: string | number }>(props: {
   onOffset?: (offset: number) => void;
   /** 变了就回到最上面。 */
   topKey?: string | number;
+  /** 给了就在最前面加一列勾选，表头全选当前这些行。 */
+  select?: { picked: T["id"][]; onChange: (picked: T["id"][]) => void; name: (row: T) => string };
 }) {
   let table: DataTableRef | undefined;
   let list: ListRef | undefined;
@@ -86,7 +107,28 @@ export function DataTable<T extends { id: string | number }>(props: {
   });
   const slots = computed(() => Object.fromEntries(props.columns.filter((one) => one.amount).map((one) => [one.key, widest(one.amount!.kind, props.rows.map(one.amount!.value), one.amount!.digits)])));
   const data = computed(() => view().map((row) => Object.fromEntries([["id", String(row.id)], ...props.columns.map((one) => [one.key, one.text(row)])])));
-  const columns = () => props.columns.map((one) => ({
+  const picked = computed(() => new Set<T["id"]>(props.select?.picked));
+  const pick = (ids: T["id"][], on: boolean) => props.select!.onChange(pickAll(props.select!.picked, ids, on));
+  const box = (row: () => T) => <Checkbox focusable={false} label={t("common.select_name", { name: props.select!.name(row()) })} on={picked().has(row().id)} onChange={(on) => pick([row().id], on)} />;
+  const all = () => {
+    const count = () => view().filter((row) => picked().has(row.id)).length;
+    return <Checkbox focusable={false} label={t("common.select_every")} on={!!view().length && count() === view().length} some={count() > 0 && count() < view().length} onChange={(on) => pick(view().map((row) => row.id), on)} />;
+  };
+  // 表头要么全由表格画，要么全自己画：带勾选列时其余标题照原样补上。
+  const head = (cell: { key: string; title: string }) => {
+    if (cell.key === "pick") return <View class="size-full items-center justify-center">{all()}</View>;
+    const end = props.columns.find((one) => one.key === cell.key)?.align === "end";
+    return <View class={`size-full justify-center px-2 ${end ? "items-end" : "items-start"}`}><Text class="truncate text-xs text-muted-foreground">{cell.title}</Text></View>;
+  };
+  const ticks = () => (props.select ? [{
+    key: "pick", title: "", width: 40, minWidth: 40,
+    renderCell: (cell: { row: number }) => {
+      let last = view()[cell.row];
+      const row = () => (last = view()[cell.row] ?? last);
+      return <View class="size-full items-center justify-center">{box(row)}</View>;
+    },
+  }] : []);
+  const columns = () => [...ticks(), ...props.columns.map((one) => ({
     key: one.key, title: one.title, width: one.width, minWidth: one.width, grow: one.grow, fixed: one.fixed, hidden: one.hidden,
     align: one.align ?? (one.amount ? "end" as const : "start" as const),
     sortable: !!one.sort,
@@ -116,12 +158,14 @@ export function DataTable<T extends { id: string | number }>(props: {
       if (!props.ruled) return whole();
       return <View class="size-full">{whole()}<If when={props.ruled(row())}><View class="absolute inset-x-0 top-0 h-px bg-edge" /></If></View>;
     },
-  }));
+  }))];
   const open = (at: number) => { const row = view()[at]; if (row) props.onRow?.(row); };
   const fitted = () => (props.fit ? { height: 36 + Math.max(1, Math.min(props.fit, view().length)) * (props.rowHeight ?? (props.twoLines ? 52 : 44)) } : undefined);
   const card = (row: () => T) => (
     <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>
-      {props.card!(row)}
+      <If when={props.select} else={props.card!(row)}>
+        <View class="flex-row gap-3"><View class="h-6.5 justify-center">{box(row)}</View><View class="min-w-0 flex-1">{props.card!(row)}</View></View>
+      </If>
     </Base>
   );
   // 手机上的卡片高度说不准，行数不多时直接排开，下面不留空白。
@@ -134,7 +178,8 @@ export function DataTable<T extends { id: string | number }>(props: {
         data={data()} columns={columns()} accessibilityLabel={props.label} class="min-h-0 flex-1"
         rowHeight={props.rowHeight ?? (props.twoLines ? 52 : 44)} headerHeight={34} fontSize={13} rowHeader={false}
         sort={sort()} onSortChange={(event) => sort.set(event.sort)}
-        onRowPress={({ row }) => open(row)} onRowActivate={({ row }) => open(row)}
+        renderHeaderCell={props.select ? head : undefined}
+        onRowPress={({ row, column }) => { if (!props.select || column !== 0) open(row); }} onRowActivate={({ row }) => open(row)}
         hasMore={props.hasMore} loading={props.loading} onLoadMore={() => props.onLoadMore?.()}
         empty={props.empty}
         classes={{
@@ -145,6 +190,7 @@ export function DataTable<T extends { id: string | number }>(props: {
       </View>
     }>
       <If when={view().length} else={props.empty}>
+        <If when={props.select}><View class="min-h-9 flex-row items-center border-b border-border bg-head px-4">{all()}</View></If>
         <If when={flat()} else={
           <View class={props.fit ? "" : "min-h-0 flex-1"} style={props.fit ? { height: props.fit * 92 } : undefined}>
             <List ref={(ref: ListRef) => (list = ref)} onScroll={(event) => props.onOffset?.(event.offset.y)} each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1" onLoadMore={() => { if (props.hasMore && !props.loading) props.onLoadMore?.(); }}>

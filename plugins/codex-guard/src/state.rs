@@ -1,7 +1,7 @@
 //! 一个账号的状态机。只有这里改状态，别处只交事件。
 use serde_json::{Value as Json, json};
 
-/// 确认降智要连着几轮命中，放回要连着几轮正常。单次命中的可信度不够，见 `docs/research/08-degradation.md`。
+/// 确认降智要连着几轮命中，放回要连着几轮正常。单次命中的可信度不够。
 const ROUNDS: u32 = 2;
 /// 可疑时连着这么多轮说不准，就不再花钱。
 const GIVE_UP: u32 = 3;

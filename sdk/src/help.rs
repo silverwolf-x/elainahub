@@ -92,11 +92,6 @@ impl Out {
         self.text(op::MODEL, 0, name);
     }
 
-    /// request：会话原文。主程序只留 HMAC。
-    pub fn session(&self, raw: &str) {
-        self.text(op::SESSION, 0, raw);
-    }
-
     /// request：编号见 [`crate::agent`]。请求类别由主程序认。
     pub fn identity(&self, agent: u8) {
         self.put(op::IDENTITY, u64::from(agent), Str::NONE, Str::NONE);
@@ -105,16 +100,6 @@ impl Out {
     /// request：不转发，直接回复。
     pub fn respond(&self, status: u16, content_type: &str, body: &[u8]) {
         self.put(op::RESPOND, u64::from(status), content_type.into(), Str::new(body));
-    }
-
-    /// request：和 [`Out::respond`] 一起用，让客户端过这么多秒再来。
-    pub fn retry_after(&self, seconds: u32) {
-        self.put(op::RETRY_AFTER, u64::from(seconds), Str::NONE, Str::NONE);
-    }
-
-    /// pick：首选这个账号。
-    pub fn prefer(&self, account: u32) {
-        self.put(op::PREFER, u64::from(account), Str::NONE, Str::NONE);
     }
 
     /// pick：回避这个账号。`why` 会出现在请求详情里。
@@ -162,8 +147,7 @@ impl Out {
     /// `request` 是 JSON：`{channel, account, model, path, body, headers}`。`account` 是 0 时用渠道的第一个可用账号。
     /// `path` 是 `/v1` 之后的部分，例如 `/responses`；不是推理路径时拼在渠道地址后面。`body` 是 null 时发 GET，
     /// 是字符串时原样发送它的字节，别的会重新排版，也会补上 `model`。`headers` 是对象，可省略；
-    /// 里面有凭据、代理或连接层的头时整个请求被拒绝。推理请求会记进请求日志，写明是哪个插件发的；
-    /// 重放别的请求时用 `replay_of` 写上它的编号，可省略。
+    /// 里面有凭据、代理或连接层的头时整个请求被拒绝。推理请求会记进请求日志，写明是哪个插件发的。
     pub fn send(&self, tag: &str, request: &str) {
         self.put(op::SEND, 0, tag.into(), request.into());
     }
@@ -242,9 +226,8 @@ impl Host {
                 _ => {}
             }
         }
-        let ask = self.channels.ok_or("主程序太旧，不能告诉插件有哪些渠道，请更新主程序")?;
         let mut told = Err("主程序没有给出渠道列表".to_owned());
-        ask(self.ctx, Out { ctx: (&raw mut told).cast(), put });
+        (self.channels)(self.ctx, Out { ctx: (&raw mut told).cast(), put });
         told
     }
 }
@@ -253,15 +236,6 @@ impl<'a> Value<'a> {
     pub fn int(&self) -> Option<i64> {
         match self {
             Value::Int(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// 整数也算。
-    pub fn real(&self) -> Option<f64> {
-        match self {
-            Value::Real(v) => Some(*v),
-            Value::Int(v) => Some(*v as f64),
             _ => None,
         }
     }

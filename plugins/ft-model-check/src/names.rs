@@ -13,7 +13,7 @@ impl Aliases {
     pub fn parse(map: &Json) -> Result<Aliases, String> {
         let mut all = HashMap::new();
         for (sent, names) in map.as_object().into_iter().flatten() {
-            let names = names.as_str().ok_or_else(|| format!("别名 {sent} 的值要是文字"))?;
+            let names = names.as_str().ok_or_else(|| elaina_plugin::said!("alias_text", sent = sent).to_string())?;
             let names: Vec<String> = names.split([',', '，']).map(|n| n.trim().to_owned()).collect();
             all.insert(sent.trim().to_lowercase(), names);
         }

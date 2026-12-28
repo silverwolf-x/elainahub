@@ -12,7 +12,7 @@ use elaina_plugin::{agent, operation};
 use http_body_util::Full;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN, RETRY_AFTER,
+    AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
 };
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
@@ -29,6 +29,7 @@ use crate::client_login::Login;
 use crate::config::Role;
 use crate::proxy::{Call, Engine};
 use crate::relay::Relay;
+use crate::said::Said;
 use crate::store::next_id;
 use crate::types::{Protocol, ReqFacts, RequestState};
 use crate::webui::Site;
@@ -36,7 +37,7 @@ use crate::{App, Client, Snapshot};
 use crate::{admin, client_login, proxy, redact};
 
 const ANTHROPIC_BETA: &str = "anthropic-beta";
-const HOST_REFUSED: &str = "Host 不是本机地址，已拒绝。反向代理用的名字要加进 allowed_hosts";
+const HOST_REFUSED: &str = "error.host_refused";
 
 pub(crate) enum Body {
     Full(Full<Bytes>),
@@ -294,7 +295,7 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
         complete: true,
         body_bytes: 0,
         headers,
-        login: login.fingerprint(&app.secrets),
+        login: if login.fits(Protocol::Responses) { login.fingerprint(&app.secrets) } else { 0 },
         models: Vec::new(),
     };
     let official = client_login::catalogue(app, snapshot, &login, &req, &query).await;
@@ -304,7 +305,7 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
     match (official, snapshot.plugins.request(&mut req, &|_| true)) {
         (Some(official), plugin) if plugin.as_ref().is_none_or(|reply| reply.status == 200) => official
             .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name))
-            .unwrap_or_else(|why| error_reply(Protocol::Responses, StatusCode::INTERNAL_SERVER_ERROR, &why)),
+            .unwrap_or_else(|why| error_reply(Protocol::Responses, StatusCode::INTERNAL_SERVER_ERROR, &why.text(&snapshot.config.language))),
         (_, Some(plugin)) => plugin_reply(plugin),
         (_, None) => json_reply(StatusCode::OK, &model_list(&req.models)),
     }
@@ -317,9 +318,6 @@ pub(crate) fn plugin_reply(plugin: crate::plugins::Reply) -> Response<Body> {
     if let Ok(kind) = HeaderValue::from_str(&plugin.content_type) {
         response.headers_mut().insert(CONTENT_TYPE, kind);
     }
-    if let Some(seconds) = plugin.retry_after {
-        response.headers_mut().insert(RETRY_AFTER, seconds.into());
-    }
     response
 }
 
@@ -329,22 +327,22 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     let lists_models = method == Method::GET && matches!(uri.path(), "/v1/models" | "/models");
     let target = protocol_of(uri.path());
     let protocol = target.map_or(Protocol::Chat, |(protocol, _)| protocol);
-    let refuse = |status, message: &str| error_reply(protocol, status, message);
-    if !lists_models && target.is_none() {
-        return refuse(StatusCode::NOT_FOUND, "未知路径");
-    }
     let snapshot = engine.app.snapshot();
+    let refuse = |status, key| error_reply(protocol, status, &Said::new(key).text(&snapshot.config.language));
+    if !lists_models && target.is_none() {
+        return refuse(StatusCode::NOT_FOUND, "error.path_unknown");
+    }
     if !host_allowed(&headers, &snapshot.config.allowed_hosts) {
         return refuse(StatusCode::FORBIDDEN, HOST_REFUSED);
     }
     if headers.contains_key(ORIGIN) {
-        return refuse(StatusCode::FORBIDDEN, "推理接口不接受网页发来的请求");
+        return refuse(StatusCode::FORBIDDEN, "error.from_web");
     }
     let Some(client) = authorize(&headers, uri.query(), &snapshot) else {
-        return refuse(StatusCode::UNAUTHORIZED, "网关密钥无效");
+        return refuse(StatusCode::UNAUTHORIZED, "error.client_key_invalid");
     };
     if client.config.role != Role::Inference {
-        return refuse(StatusCode::FORBIDDEN, "检测密钥不能用来推理");
+        return refuse(StatusCode::FORBIDDEN, "error.detector_infer");
     }
     let (credentials, login) = take_credentials(&mut headers, &snapshot);
     let agent = agent_of(&headers);
@@ -372,23 +370,15 @@ async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>) ->
     if path.starts_with("/api/") {
         return admin::handle(engine.app.clone(), request).await;
     }
-    if request.method() == Method::GET && (path == "/" || path == "/index.html") {
-        let mut page = reply(
-            StatusCode::OK,
-            "text/html; charset=utf-8",
-            Bytes::from_static(include_str!(concat!(env!("OUT_DIR"), "/ui.html")).as_bytes()),
-        );
-        page.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return page;
-    }
-    if request.method() == Method::GET
-        && let Some(rest) = path.strip_prefix("/new")
-        && (rest.is_empty() || rest.starts_with('/'))
-    {
-        if !host_allowed(request.headers(), &engine.app.snapshot().config.allowed_hosts) {
-            return error_reply(Protocol::Chat, StatusCode::FORBIDDEN, HOST_REFUSED);
+    if request.method() == Method::GET {
+        let config = engine.app.config();
+        if let Some(page) = site.get(path, request.headers(), &config.language) {
+            if !host_allowed(request.headers(), &config.allowed_hosts) {
+                let message = Said::new(HOST_REFUSED).text(&config.language);
+                return error_reply(Protocol::Chat, StatusCode::FORBIDDEN, &message);
+            }
+            return page;
         }
-        return site.get(rest, request.headers());
     }
     infer(engine, next_id(), request).await
 }
@@ -408,12 +398,8 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
             // 客户端没等接上就走了，和网关无关，下一个照常接。
             Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => continue,
             Err(e) => {
-                engine.app.notices.raise(
-                    "error",
-                    "accept",
-                    format!("接不了新连接：{e}。客户端可能连不上网关。"),
-                    format!("Cannot accept new connections: {e}. Clients may fail to connect."),
-                );
+                let say = Said::new("notice.accept").with("detail", e.to_string());
+                engine.app.notices.raise("error", "accept", say);
                 failing = true;
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;

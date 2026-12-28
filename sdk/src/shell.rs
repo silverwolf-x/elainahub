@@ -3,12 +3,11 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
 use crate::{
-    ABI, AttemptView, ConvertView, EndView, HeadView, Host, MANIFEST_MAGIC, Out, PickView, Plugin, RecordView,
+    ABI, AttemptView, ConvertView, HeadView, Host, MANIFEST_MAGIC, Out, PickView, Plugin, RecordView,
     RequestView, Str, TaskView, This, VTable, hook, op, status,
 };
 
@@ -77,19 +76,9 @@ fn finish(out: &Out, result: Result<Result<u8, String>, String>) -> u8 {
 // SAFETY（以下全部）：`this` 是同一张表的 `create` 返回的、还没 `destroy` 的实例；
 // 视图和 `out` 由主程序保证在本次调用期间有效。
 
-/// 旧主程序的 `Host` 比较短。没有复制到的部分是零，也就是 `None`。
-unsafe fn read_host(host: *const Host) -> Host {
-    let mut own = MaybeUninit::<Host>::zeroed();
-    unsafe {
-        let size = ((*host).size as usize).min(size_of::<Host>());
-        std::ptr::copy_nonoverlapping(host.cast::<u8>(), own.as_mut_ptr().cast::<u8>(), size);
-        own.assume_init()
-    }
-}
-
 extern "C" fn create<P: Plugin>(host: *const Host, settings: Str<'_>, out: *const Out) -> This {
     quiet_panics();
-    let (host, out) = unsafe { (read_host(host), &*out) };
+    let (host, out) = unsafe { (*host, &*out) };
     match guard(|| P::create(host, settings.text().unwrap_or("{}"))) {
         Ok(Ok(plugin)) => Box::into_raw(Box::new(plugin)).cast_const().cast(),
         Ok(Err(why)) => {
@@ -130,7 +119,6 @@ hooks! {
         plugin.head(view);
         Ok(status::OK)
     };
-    end: EndView => |plugin, view, out| Ok(if plugin.end(view) { status::RETRY } else { status::OK });
     record: RecordView => |plugin, view, out| plugin.record(view, out).map(|()| status::OK);
     task: TaskView => |plugin, view, out| plugin.task(view, out).map(|()| status::OK);
 }
@@ -197,7 +185,6 @@ pub const fn vtable<P: Plugin>() -> VTable {
         pick: if on::<P>(hook::PICK) { Some(pick::<P>) } else { None },
         outbound: if on::<P>(hook::OUTBOUND) { Some(outbound::<P>) } else { None },
         head: if on::<P>(hook::HEAD) { Some(head::<P>) } else { None },
-        end: if on::<P>(hook::END) { Some(end::<P>) } else { None },
         record: if on::<P>(hook::RECORD) { Some(record::<P>) } else { None },
         task: if on::<P>(hook::TASK) { Some(task::<P>) } else { None },
         convert_open: if convert { Some(convert_open::<P>) } else { None },

@@ -1,13 +1,15 @@
 //! 解开后的凭据，和存放它们的 `secrets.dat`。凭据只在账号模块、鉴权和脱敏里出现。
 //!
 //! 文件是 `{名字: Secret}` 的 JSON，整体用 DPAPI 加密，换电脑或 Windows 账户就解不开。
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use aws_lc_rs::hmac;
+use serde::Deserialize;
 use serde_json::Value;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Cryptography::{
@@ -16,7 +18,8 @@ use windows_sys::Win32::Security::Cryptography::{
 
 use crate::config::{disk, random_hex};
 use crate::notice::Notices;
-use crate::types::{Finding, Secret};
+use crate::said::Said;
+use crate::types::{Finding, Secret, StorageConfig};
 use crate::{mask, now_ms, redact};
 
 /// 程序自己用的，不属于任何账号或客户端。
@@ -27,24 +30,32 @@ pub(crate) const PHONE: &str = "internal.phone";
 
 type Slots = BTreeMap<String, Secret>;
 
+/// 见过的密钥超过这么多，才丢掉换下来超过保留期的。保留期内的一个也不丢，哪怕超过这个数。
+const MAX_SEEN: usize = 256;
+/// 还在用的密钥记这个时间，永远不过期。
+const IN_USE: i64 = i64::MAX;
+const DAY_MS: i64 = 86_400_000;
+
 pub struct Secrets {
     /// `None` 表示只在内存里。
     path: Option<PathBuf>,
     notices: Arc<Notices>,
     slots: RwLock<Slots>,
-    /// 这次运行里见过的全部明文。换掉或删掉的也留着：用旧密钥发出的请求可能还没写日志。
-    seen: RwLock<BTreeSet<String>>,
+    /// 这次运行里见过的明文和它换下来的时间。换掉或删掉的留到日志过期：用旧密钥发出的请求可能还没写日志。
+    seen: RwLock<BTreeMap<String, i64>>,
+    /// 换下来的密钥留多久，毫秒。
+    keep_ms: AtomicI64,
     /// 写文件期间持有，读的人不用等。
     writing: Mutex<()>,
     /// 文件或它的备份读不出来、又没能改名留存时，写入会盖掉它，所以一律拒绝。
-    blocked: Option<String>,
+    blocked: Option<Said>,
     fingerprint: hmac::Key,
 }
 
 enum Loaded {
     Missing,
     Good(Slots),
-    Damaged(String),
+    Damaged(Said),
     Unreadable(io::Error),
 }
 
@@ -55,7 +66,7 @@ fn load(path: &Path) -> Loaded {
         Err(e) => return Loaded::Unreadable(e),
     };
     let slots = dpapi(&sealed, false)
-        .and_then(|plain| serde_json::from_slice(&plain).map_err(|_| "解开后的内容不完整".to_string()));
+        .and_then(|plain| serde_json::from_slice(&plain).map_err(|_| Said::new("config.secrets_cut")));
     match slots {
         Ok(slots) => Loaded::Good(slots),
         Err(why) => Loaded::Damaged(why),
@@ -73,7 +84,7 @@ fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 
 impl Secrets {
     /// 只在内存里的一份。
-    pub fn new() -> Result<Secrets, String> {
+    pub fn new() -> Result<Secrets, Said> {
         Secrets::with(None, Arc::default(), Slots::new(), None)
     }
 
@@ -81,8 +92,8 @@ impl Secrets {
         path: Option<PathBuf>,
         notices: Arc<Notices>,
         mut slots: Slots,
-        blocked: Option<String>,
-    ) -> Result<Secrets, String> {
+        blocked: Option<Said>,
+    ) -> Result<Secrets, Said> {
         let hex = match slots.get(HMAC_KEY) {
             Some(Secret::ApiKey(hex)) => hex.clone(),
             _ => random_hex(32)?,
@@ -94,6 +105,7 @@ impl Secrets {
             notices,
             slots: RwLock::default(),
             seen: RwLock::default(),
+            keep_ms: AtomicI64::new(i64::from(StorageConfig::default().detail_days) * DAY_MS),
             writing: Mutex::default(),
             blocked,
             fingerprint,
@@ -103,7 +115,7 @@ impl Secrets {
     }
 
     /// 打开数据目录里的 `secrets.dat`。坏了就用备份，都不行就从空的开始，原因写进横幅，不会失败。
-    pub fn open(dir: &Path, notices: Arc<Notices>) -> Result<Secrets, String> {
+    pub fn open(dir: &Path, notices: Arc<Notices>) -> Result<Secrets, Said> {
         let path = dir.join("secrets.dat");
         let mut blocked = None;
         let (slots, stale) = match load(&path) {
@@ -113,60 +125,54 @@ impl Secrets {
             }
             Loaded::Missing => match load(&spare(&path)) {
                 Loaded::Good(slots) => {
-                    notices.raise(
-                        "warn",
-                        "secrets",
-                        "secrets.dat 不见了，已从 secrets.bak 恢复。",
-                        "secrets.dat was missing and has been restored from secrets.bak.",
-                    );
+                    notices.raise("warn", "secrets", Said::new("notice.secrets_restored"));
                     (slots, true)
                 }
                 Loaded::Missing => {
                     if has_references(dir) {
-                        lost(&notices, "secrets.dat 和 secrets.bak 都不见了");
+                        lost(&notices, Said::new("config.secrets_gone"));
                     }
                     (Slots::new(), true)
                 }
                 Loaded::Damaged(why) => {
-                    lost(&notices, &why);
+                    lost(&notices, why);
                     (Slots::new(), true)
                 }
                 Loaded::Unreadable(e) => {
-                    blocked = Some(format!("secrets.dat 不见了，备份 secrets.bak 又读不出来：{e}"));
+                    blocked = Some(Said::new("config.secrets_spare_unread").with("detail", e.to_string()));
                     (Slots::new(), false)
                 }
             },
             Loaded::Damaged(why) => {
                 let kept = path.with_extension(format!("{}.bad", now_ms()));
                 if let Err(e) = disk::rename(&path, &kept) {
-                    blocked = Some(format!("secrets.dat 已损坏，又没能改名留存：{e}"));
+                    blocked = Some(Said::new("config.secrets_kept_failed").with("detail", e.to_string()));
                 }
                 match load(&spare(&path)) {
                     Loaded::Good(slots) => {
                         notices.raise(
                             "warn",
                             "secrets",
-                            format!("secrets.dat 打不开（{why}），已改用备份。原文件留作 {}。", kept.display()),
-                            format!(
-                                "secrets.dat could not be opened; the backup is in use. Original kept as {}.",
-                                kept.display()
-                            ),
+                            Said::new("notice.secrets_backup")
+                                .with("path", kept.display().to_string())
+                                .with("detail", why),
                         );
                         (slots, true)
                     }
                     // 可能只是暂时被别的程序占着。现在写入会盖掉唯一的一份。
                     Loaded::Unreadable(e) => {
-                        blocked = Some(format!("secrets.dat 打不开（{why}），备份 secrets.bak 又读不出来：{e}"));
+                        let say = Said::new("config.secrets_both_unread").with("why", why);
+                        blocked = Some(say.with("detail", e.to_string()));
                         (Slots::new(), false)
                     }
                     Loaded::Missing | Loaded::Damaged(_) => {
-                        lost(&notices, &why);
+                        lost(&notices, why);
                         (Slots::new(), true)
                     }
                 }
             }
             Loaded::Unreadable(e) => {
-                blocked = Some(format!("读不出 secrets.dat：{e}"));
+                blocked = Some(Said::new("config.secrets_unread").with("detail", e.to_string()));
                 match load(&spare(&path)) {
                     Loaded::Good(slots) => (slots, false),
                     _ => (Slots::new(), false),
@@ -174,21 +180,13 @@ impl Secrets {
             }
         };
         if let Some(why) = &blocked {
-            notices.raise(
-                "error",
-                "secrets_blocked",
-                format!("{why}。处理好之前不能保存密钥，重新打开软件后再试。"),
-                "secrets.dat cannot be read or set aside. Keys cannot be saved until this is fixed and the app restarted.",
-            );
+            let say = Said::new("notice.secrets_blocked").with("detail", why.clone());
+            notices.raise("error", "secrets_blocked", say);
         }
         let secrets = Secrets::with(Some(path), notices, slots, blocked)?;
         if stale && let Err(e) = secrets.put_many(Vec::new()) {
-            secrets.notices.raise(
-                "error",
-                "secrets_write",
-                format!("写不进 secrets.dat：{e}"),
-                format!("Cannot write secrets.dat: {e}"),
-            );
+            let say = Said::new("notice.secrets_unwritten").with("detail", e);
+            secrets.notices.raise("error", "secrets_write", say);
         }
         Ok(secrets)
     }
@@ -217,28 +215,27 @@ impl Secrets {
     }
 
     /// 落盘成功才返回，也才生效。时间 O(全部密钥的字节数)，两次 fsync。
-    pub fn put(&self, name: &str, secret: Secret) -> io::Result<()> {
+    pub fn put(&self, name: &str, secret: Secret) -> Result<(), Said> {
         self.put_many(vec![(name.to_owned(), Some(secret))])
     }
 
     /// 一次写入多个，`None` 是删除。要么全部生效，要么都不生效。
-    pub(crate) fn put_many(&self, changes: Vec<(String, Option<Secret>)>) -> io::Result<()> {
+    pub(crate) fn put_many(&self, changes: Vec<(String, Option<Secret>)>) -> Result<(), Said> {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = read(&self.slots).clone();
         apply(&mut next, changes);
         if let Some(path) = &self.path {
             if let Some(why) = &self.blocked {
-                return Err(io::Error::other(why.clone()));
+                return Err(why.clone());
             }
-            let sealed = dpapi(&serde_json::to_vec(&next)?, true).map_err(io::Error::other)?;
-            disk::replace(path, &sealed)?;
+            let sealed = dpapi(&serde_json::to_vec(&next).map_err(raw)?, true)?;
+            disk::replace(path, &sealed).map_err(raw)?;
             match disk::replace(&spare(path), &sealed) {
                 Ok(()) => self.notices.clear("secrets_spare"),
                 Err(e) => self.notices.raise(
                     "warn",
                     "secrets_spare",
-                    format!("密钥已保存，但备份 secrets.bak 写不进去：{e}"),
-                    format!("Keys were saved, but the backup secrets.bak could not be written: {e}"),
+                    Said::new("notice.secrets_spare").with("detail", e.to_string()),
                 ),
             }
             self.notices.clear("secrets_write");
@@ -256,15 +253,38 @@ impl Secrets {
     }
 
     fn adopt(&self, next: Slots) {
-        next.iter().filter(|(name, _)| hides(name)).for_each(|(_, secret)| self.remember(secret));
-        *self.slots.write().unwrap_or_else(PoisonError::into_inner) = next;
+        let mut slots = self.slots.write().unwrap_or_else(PoisonError::into_inner);
+        {
+            let now = now_ms();
+            let mut seen = self.seen.write().unwrap_or_else(PoisonError::into_inner);
+            for value in slots.values().flat_map(values) {
+                if let Some(retired) = seen.get_mut(value) {
+                    *retired = now;
+                }
+            }
+            for value in next.iter().filter(|(name, _)| hides(name)).flat_map(|(_, secret)| values(secret)) {
+                if !value.is_empty() {
+                    seen.insert(value.to_owned(), IN_USE);
+                }
+            }
+            if seen.len() > MAX_SEEN {
+                let oldest = now.saturating_sub(self.keep_ms.load(Relaxed));
+                seen.retain(|_, retired| *retired >= oldest);
+            }
+        }
+        *slots = next;
+    }
+
+    /// 换下来的密钥至少留这么多天，不能短于日志的保留期。
+    pub(crate) fn keep_for(&self, days: u32) {
+        self.keep_ms.store(i64::from(days).saturating_mul(DAY_MS), Relaxed);
     }
 
     /// 从这一刻起，这个值不会再出现在日志、横幅和接口里。
     pub(crate) fn remember(&self, secret: &Secret) {
         for value in values(secret) {
-            if !value.is_empty() && !read(&self.seen).contains(value) {
-                self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned());
+            if !value.is_empty() && read(&self.seen).get(value) != Some(&IN_USE) {
+                self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned(), IN_USE);
             }
         }
     }
@@ -275,13 +295,13 @@ impl Secrets {
     }
 
     /// 删掉没人引用的。
-    pub(crate) fn retain(&self, used: impl Fn(&str) -> bool) -> io::Result<()> {
+    pub(crate) fn retain(&self, used: impl Fn(&str) -> bool) -> Result<(), Said> {
         let gone: Vec<_> = self.names().into_iter().filter(|name| !used(name)).map(|name| (name, None)).collect();
         if gone.is_empty() { Ok(()) } else { self.put_many(gone) }
     }
 
     pub fn found_in(&self, text: &str) -> bool {
-        mask::appears(text, read(&self.seen).iter().map(String::as_str))
+        mask::appears(text, read(&self.seen).keys().map(String::as_str))
     }
 
     /// 把见过的每个密钥换成 `[redacted]`。
@@ -291,7 +311,25 @@ impl Secrets {
 
     /// 同上，另外再遮住 `more` 里的值。
     pub fn mask_with(&self, text: String, more: &[String]) -> String {
-        mask::mask(text, read(&self.seen).iter().chain(more).map(String::as_str))
+        mask::mask(text, read(&self.seen).keys().chain(more).map(String::as_str))
+    }
+
+    /// 遮住一句话的参数，存下来之前用。
+    pub(crate) fn mask_said(&self, said: Said, more: &[String]) -> Said {
+        let mut value = Value::from(said);
+        self.mask_all(&mut value, more);
+        Said::deserialize(value).unwrap_or_else(raw)
+    }
+
+    fn mask_all(&self, value: &mut Value, more: &[String]) {
+        match value {
+            Value::String(text) => *text = self.mask_with(std::mem::take(text), more),
+            Value::Array(all) => all.iter_mut().for_each(|v| self.mask_all(v, more)),
+            Value::Object(all) => {
+                all.iter_mut().filter(|(name, _)| *name != "verdict").for_each(|(_, v)| self.mask_all(v, more));
+            }
+            _ => {}
+        }
     }
 
     /// 遮住管理接口的回答。只动文字值，不动字段名和 `ready` 这类固定的说法，界面还要认它们。
@@ -300,25 +338,15 @@ impl Secrets {
     }
 
     /// 检测器写的结论，入库前遮住里面的密钥。只留 `verdict` 不动，它是固定的几种。
-    pub(crate) fn mask_finding(&self, finding: &Finding) -> Result<Finding, String> {
-        fn walk(secrets: &Secrets, value: &mut Value) {
-            match value {
-                Value::String(text) => *text = secrets.mask(std::mem::take(text)),
-                Value::Array(all) => all.iter_mut().for_each(|v| walk(secrets, v)),
-                Value::Object(all) => {
-                    all.iter_mut().filter(|(name, _)| *name != "verdict").for_each(|(_, v)| walk(secrets, v));
-                }
-                _ => {}
-            }
-        }
-        let mut value = serde_json::to_value(finding).map_err(|e| format!("结论写不成 JSON：{e}"))?;
-        walk(self, &mut value);
-        serde_json::from_value(value).map_err(|e| format!("结论读不懂：{e}"))
+    pub(crate) fn mask_finding(&self, finding: &Finding) -> Result<Finding, Said> {
+        let mut value = serde_json::to_value(finding).map_err(raw)?;
+        self.mask_all(&mut value, &[]);
+        serde_json::from_value(value).map_err(raw)
     }
 
     fn mask_field(&self, field: &str, value: &mut Value) {
         match value {
-            Value::String(text) => mask::mask_field(field, text, read(&self.seen).iter().map(String::as_str)),
+            Value::String(text) => mask::mask_field(field, text, read(&self.seen).keys().map(String::as_str)),
             Value::Array(all) => all.iter_mut().for_each(|v| self.mask_field(field, v)),
             Value::Object(all) => all.iter_mut().for_each(|(name, v)| self.mask_field(name, v)),
             _ => {}
@@ -360,13 +388,13 @@ fn has_references(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("config.toml")).is_ok_and(|text| text.contains("\"secret:"))
 }
 
-fn lost(notices: &Notices, why: &str) {
-    notices.raise(
-        "error",
-        "secrets",
-        format!("保存的密钥用不了（{why}）。换过 Windows 账户或电脑时会这样。渠道和设置都在，请重新填写各账号的密钥，客户端的密钥也要重新生成。以前日志里的密钥指纹和以后的对不上。"),
-        "Saved keys cannot be used, which happens after changing the Windows account or PC. Channels and settings are intact; please enter the account keys again and create new client keys. Key fingerprints in earlier logs cannot be compared with new ones.",
-    );
+/// 系统或库的原话，不翻译。
+pub(crate) fn raw(e: impl std::fmt::Display) -> Said {
+    Said::new("error.detail").with("detail", e.to_string())
+}
+
+fn lost(notices: &Notices, why: Said) {
+    notices.raise("error", "secrets", Said::new("notice.secrets_lost").with("detail", why));
 }
 
 pub(crate) fn hex(data: &[u8]) -> String {
@@ -374,15 +402,7 @@ pub(crate) fn hex(data: &[u8]) -> String {
     data.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)] as char, DIGITS[usize::from(b & 15)] as char]).collect()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    let digit = |c: u8| (c as char).to_digit(16);
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    s.as_bytes().chunks(2).map(|p| Some((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
-}
-
-fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
+fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, Said> {
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: `input` borrows `data` for the call only; DPAPI does not write through it.
@@ -394,7 +414,7 @@ fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
         }
     };
     if done == 0 {
-        return Err(format!("DPAPI 失败：{}", io::Error::last_os_error()));
+        return Err(Said::new("config.dpapi").with("detail", io::Error::last_os_error().to_string()));
     }
     // SAFETY: on success DPAPI returns a LocalAlloc'd buffer of cbData bytes that we own.
     unsafe {
@@ -402,10 +422,4 @@ fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
         LocalFree(out.pbData.cast());
         Ok(copy)
     }
-}
-
-/// v0.1 把每个密钥单独加密成十六进制。
-pub(crate) fn open_v1(sealed: &str) -> Result<String, String> {
-    let data = unhex(sealed).ok_or("密文格式错误")?;
-    String::from_utf8(dpapi(&data, false)?).map_err(|_| "密钥不是有效文本".to_string())
 }

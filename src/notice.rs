@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
 
 use crate::now_ms;
+use crate::said::Said;
 use crate::types::Fault;
 
 /// 每个界面连接最多积压多少条。满了就断开，界面会重连并重拉状态。
@@ -22,8 +23,7 @@ pub struct Banner {
     pub code: String,
     /// info、warn、error。
     pub level: &'static str,
-    pub message_zh: String,
-    pub message_en: String,
+    pub say: Said,
     pub time_ms: i64,
 }
 
@@ -32,7 +32,7 @@ pub(crate) struct Trouble {
     pub(crate) name: String,
     pub(crate) level: &'static str,
     pub(crate) cause: Fault,
-    pub(crate) why: String,
+    pub(crate) why: Said,
     /// 已经有接口和模型。
     pub(crate) usable: bool,
     /// 会自动再试。
@@ -58,9 +58,8 @@ impl Notices {
         self.banners.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn raise(&self, level: &'static str, code: &str, zh: impl Into<String>, en: impl Into<String>) {
-        let banner =
-            Banner { code: code.to_owned(), level, message_zh: zh.into(), message_en: en.into(), time_ms: now_ms() };
+    pub fn raise(&self, level: &'static str, code: &str, say: impl Into<Said>) {
+        let banner = Banner { code: code.to_owned(), level, say: say.into(), time_ms: now_ms() };
         self.lock().insert(banner.code.clone(), banner);
     }
 
@@ -94,9 +93,9 @@ impl Notices {
         }
         let mut banners = self.lock();
         banners.retain(|code, _| !code.starts_with("channels.") || now.contains_key(code));
-        for (code, (level, (message_zh, message_en))) in now {
-            if banners.get(&code).is_none_or(|old| old.message_zh != message_zh || old.level != level) {
-                banners.insert(code.clone(), Banner { code, level, message_zh, message_en, time_ms: now_ms() });
+        for (code, (level, say)) in now {
+            if banners.get(&code).is_none_or(|old| old.say != say || old.level != level) {
+                banners.insert(code.clone(), Banner { code, level, say, time_ms: now_ms() });
             }
         }
     }
@@ -122,65 +121,48 @@ impl Notices {
 const NAMED: usize = 8;
 const REASONS: usize = 4;
 
-/// 同一类原因的渠道合起来怎么说：中文，英文。
-fn tell(cause: &Fault, all: &[&Trouble]) -> (String, String) {
+/// 同一类原因的渠道合起来怎么说。
+fn tell(cause: &Fault, all: &[&Trouble]) -> Said {
     let names = |group: &[&Trouble]| {
-        let zh: String = group.iter().take(NAMED).map(|t| format!("「{}」", t.name)).collect();
-        let en: Vec<String> = group.iter().take(NAMED).map(|t| format!("\"{}\"", t.name)).collect();
-        let en = en.join(", ");
-        match group.len().saturating_sub(NAMED) {
-            0 => (zh, en),
-            more => (format!("{zh}等 {} 个", group.len()), format!("{en} and {more} more")),
+        let some: Vec<&str> = group.iter().take(NAMED).map(|t| t.name.as_str()).collect();
+        if group.len() <= NAMED {
+            return Value::from(some);
         }
+        Said::new("notice.names_more").with("names", some).with("n", group.len()).into()
     };
-    let mut reasons: BTreeMap<&str, Vec<&Trouble>> = BTreeMap::new();
+    let mut reasons: Vec<(&Said, Vec<&Trouble>)> = Vec::new();
     for trouble in all {
-        reasons.entry(&trouble.why).or_default().push(trouble);
+        match reasons.iter_mut().find(|(why, _)| **why == trouble.why) {
+            Some((_, group)) => group.push(trouble),
+            None => reasons.push((&trouble.why, vec![trouble])),
+        }
     }
-    let (state, state_en) = match cause {
-        Fault::Proxy(_) | Fault::Unreachable => {
-            ("检测没成功，暂时不能用", "could not be checked and cannot be used yet")
-        }
-        _ if all.iter().all(|t| t.usable) => ("没检测完，但已经能用", "only partly checked but already usable"),
-        _ if all.iter().any(|t| t.usable) => ("没检测完", "not fully checked"),
-        _ => ("检测没成功，暂时不能用", "could not be checked and cannot be used yet"),
+    let key = match cause {
+        Fault::Proxy(_) | Fault::Unreachable => "notice.channels_down",
+        _ if all.iter().all(|t| t.usable) => "notice.channels_usable",
+        _ if all.iter().any(|t| t.usable) => "notice.channels_partial",
+        _ => "notice.channels_down",
     };
-    // 几种原因后面跟着同一句解释时，解释只写一遍。
-    let tail = reasons.keys().next().and_then(|why| why.rsplit_once('。')).map(|(_, tail)| tail);
-    let ending = tail.map(|tail| format!("。{tail}"));
-    let shared = ending.as_deref().filter(|end| reasons.len() > 1 && reasons.keys().all(|why| why.ends_with(end)));
-    let (why, why_en) = if let [(why, _)] = reasons.iter().collect::<Vec<_>>()[..] {
-        ((*why).to_owned(), (*why).to_owned())
+    let why = if let [(why, _)] = &reasons[..] {
+        Value::from((*why).clone())
     } else {
-        let each = reasons.iter().take(REASONS).map(|(why, group)| {
-            let (zh, en) = names(group);
-            let why = shared.and_then(|end| why.strip_suffix(end)).unwrap_or(why);
-            (format!("{zh}{why}"), format!("{en} {why}"))
-        });
-        let (mut zh, mut en): (Vec<String>, Vec<String>) = each.unzip();
+        let each = reasons.iter().take(REASONS);
+        let mut each: Vec<Said> = each
+            .map(|(why, group)| Said::new("notice.channel_reason").with("names", names(group)).with("detail", (*why).clone()))
+            .collect();
         if reasons.len() > REASONS {
-            zh.push("其余的原因在各自的渠道页上".to_owned());
-            en.push("see each channel's page for the rest".to_owned());
+            each.push(Said::new("notice.more_reasons"));
         }
-        let (mut zh, mut en) = (zh.join("；"), en.join("; "));
-        if let (Some(end), Some(tail)) = (shared, tail) {
-            zh.push_str(end);
-            en = format!("{en}. {tail}");
-        }
-        (zh, en)
+        each.into()
     };
-    let (next, next_en) = if all.iter().all(|t| t.again) {
-        ("会自动再试", "This will be retried automatically.")
+    let next = if all.iter().all(|t| t.again) {
+        "notice.retry_all"
     } else if all.iter().any(|t| t.again) {
-        (
-            "有的会自动再试，其余的修好后请点「重新检测」",
-            "Some will be retried; for the rest, fix it and click \"Check again\".",
-        )
+        "notice.retry_some"
     } else {
-        ("不会自动再试，修好后请点「重新检测」", "This will not be retried. Fix it, then click \"Check again\".")
+        "notice.retry_none"
     };
-    let (zh, en) = names(all);
-    (format!("渠道{zh}{state}：{why}。{next}。"), format!("Channel {en} {state_en}: {why_en}. {next_en}"))
+    Said::new(key).with("names", names(all)).with("why", why).with("next", Said::new(next))
 }
 
 /// 恐慌钩子全进程只有一个，它要报到哪里去。
@@ -200,14 +182,7 @@ pub fn report_panic(info: &PanicHookInfo<'_>) {
     if let Some(why) = info.payload().downcast_ref::<&'static str>() {
         at = format!("{at}，{why}");
     }
-    notices.raise(
-        "error",
-        &code,
-        format!("程序内部出错（{at}），正在做的那件事没有完成，软件还在运行。反复出现时请重启软件。"),
-        format!(
-            "Internal error ({at}). One task was not finished; the app is still running. Restart it if this repeats."
-        ),
-    );
+    notices.raise("error", &code, Said::new("notice.panic").with("detail", at));
 }
 
 /// 打开着的 `GET /api/live` 连接。

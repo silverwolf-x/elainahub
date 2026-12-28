@@ -1,16 +1,21 @@
 //! 写线程把一条请求记录解析成插件和日志共用的事实。只解析一次，出来的文字和头都已脱敏。
 use std::collections::HashMap;
+use std::fmt;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use elaina_plugin::outcome;
 use hyper::HeaderMap;
 use memchr::memmem;
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::plugins::Plugins;
 pub use crate::redact::HeaderList;
 use crate::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
+use crate::said::Said;
 use crate::scan::session_header;
 use crate::secrets::Secrets;
 use crate::store::add_usage;
@@ -84,8 +89,8 @@ pub struct Parsed {
     /// 客户端程序，取自 `user-agent`，去掉版本。
     pub app: String,
     pub tries: Vec<ParsedTry>,
-    pub skipped: Vec<(u32, Box<str>)>,
-    /// 失败原因，至多 300 字节。
+    pub skipped: Vec<(u32, Said)>,
+    /// 失败原因，一句 `Said` 的 JSON。没有时是空串。
     pub error: String,
     pub plugins: Arc<Plugins>,
     /// 大于 0 表示这是若干条丢了明细的请求合并成的用量，`tries` 为空，`id` 没有意义。
@@ -104,26 +109,278 @@ pub struct Parsed {
     pub unread: u32,
 }
 
-type Obj<'a> = HashMap<String, &'a RawValue>;
+/// 事件里的一个值。类型对不上就当没写，不连累整个事件。
+struct Lax<T>(Option<T>);
 
-fn child<'a>(o: &Obj<'a>, key: &str) -> Option<Obj<'a>> {
-    serde_json::from_str(o.get(key)?.get()).ok()
+/// 能从哪几种 JSON 值读出来。没覆盖的方法吃掉这个值，什么也不给。
+trait Read<'de>: Sized {
+    fn str(_: &str) -> Option<Self> {
+        None
+    }
+    fn uint(_: u64) -> Option<Self> {
+        None
+    }
+    fn float(_: f64) -> Option<Self> {
+        None
+    }
+    fn map<A: MapAccess<'de>>(mut map: A) -> Result<Option<Self>, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn seq<A: SeqAccess<'de>>(mut seq: A) -> Result<Option<Self>, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
 }
 
-fn children<'a>(o: &Obj<'a>, key: &str) -> Vec<Obj<'a>> {
-    o.get(key).and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default()
+impl<'de, T: Read<'de>> Deserialize<'de> for Lax<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Any<T>(PhantomData<T>);
+        impl<'de, T: Read<'de>> Visitor<'de> for Any<T> {
+            type Value = Lax<T>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Lax<T>, E> {
+                Ok(Lax(None))
+            }
+            fn visit_unit<E>(self) -> Result<Lax<T>, E> {
+                Ok(Lax(None))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Lax<T>, E> {
+                Ok(Lax(T::str(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Lax<T>, E> {
+                Ok(Lax(T::uint(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Lax<T>, E> {
+                Ok(Lax(u64::try_from(v).map_or_else(|_| T::float(v as f64), T::uint)))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Lax<T>, E> {
+                Ok(Lax(T::float(v)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Lax<T>, A::Error> {
+                T::map(map).map(Lax)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Lax<T>, A::Error> {
+                T::seq(seq).map(Lax)
+            }
+        }
+        d.deserialize_any(Any(PhantomData))
+    }
 }
 
-fn text(o: &Obj<'_>, key: &str) -> Option<String> {
-    serde_json::from_str::<String>(o.get(key)?.get()).ok().filter(|s| !s.is_empty())
+/// 空串当没写。
+impl Read<'_> for String {
+    fn str(v: &str) -> Option<Self> {
+        (!v.is_empty()).then(|| v.to_owned())
+    }
 }
 
-fn count(o: &Obj<'_>, key: &str) -> Option<u64> {
-    serde_json::from_str(o.get(key)?.get()).ok()
+impl Read<'_> for u64 {
+    fn uint(v: u64) -> Option<Self> {
+        Some(v)
+    }
 }
 
-fn real(o: &Obj<'_>, key: &str) -> Option<f64> {
-    serde_json::from_str(o.get(key)?.get()).ok()
+impl Read<'_> for f64 {
+    fn uint(v: u64) -> Option<Self> {
+        Some(v as f64)
+    }
+    fn float(v: f64) -> Option<Self> {
+        Some(v)
+    }
+}
+
+impl<'de, T: Read<'de>> Read<'de> for Box<T> {
+    fn map<A: MapAccess<'de>>(map: A) -> Result<Option<Self>, A::Error> {
+        Ok(T::map(map)?.map(Box::new))
+    }
+}
+
+/// 有一项读不出来，整个数组就不要。
+impl<'de, T: Read<'de>> Read<'de> for Vec<T> {
+    fn seq<A: SeqAccess<'de>>(mut seq: A) -> Result<Option<Self>, A::Error> {
+        let (mut all, mut whole) = (Vec::new(), true);
+        while let Some(Lax(one)) = seq.next_element::<Lax<T>>()? {
+            match one {
+                Some(one) => all.push(one),
+                None => whole = false,
+            }
+        }
+        Ok(whole.then_some(all))
+    }
+}
+
+/// 固定字段的对象。重复的键后面的算数，不认识的键跳过。
+macro_rules! object {
+    ($name:ident { $($key:literal => $field:ident: $ty:ty,)* }) => {
+        #[derive(Default)]
+        struct $name {
+            $($field: Option<$ty>,)*
+        }
+
+        impl<'de> Read<'de> for $name {
+            fn map<A: MapAccess<'de>>(mut map: A) -> Result<Option<Self>, A::Error> {
+                let mut out = Self::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        $($key => out.$field = map.next_value::<Lax<$ty>>()?.0,)*
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Some(out))
+            }
+        }
+    };
+}
+
+object!(Node {
+    "type" => kind: String,
+    "object" => object: String,
+    "status" => status: String,
+    "code" => code: String,
+    "reason" => reason: String,
+    "model" => model: String,
+    "modelVersion" => model_version: String,
+    "service_tier" => service_tier: String,
+    "system_fingerprint" => fingerprint: String,
+    "stop_reason" => stop_reason: String,
+    "finish_reason" => finish_reason: String,
+    "finishReason" => finish_camel: String,
+    "effort" => effort: String,
+    "retry_model" => retry_model: String,
+    "trigger" => trigger: String,
+    "from" => from: Name,
+    "to" => to: Name,
+    "top_p" => top_p: f64,
+    "headers" => headers: Headers,
+    "usage" => usage: Tokens,
+    "usageMetadata" => usage_metadata: Tokens,
+    "choices" => choices: Vec<Node>,
+    "candidates" => candidates: Vec<Node>,
+    "content" => content: Vec<Node>,
+    "response" => response: Box<Node>,
+    "message" => message: Box<Node>,
+    "delta" => delta: Box<Node>,
+    "content_block" => content_block: Box<Node>,
+    "metadata" => metadata: Box<Node>,
+    "error" => error: Box<Node>,
+    "incomplete_details" => incomplete: Box<Node>,
+    "reasoning" => reasoning: Box<Node>,
+    "output_config" => output_config: Box<Node>,
+});
+
+object!(Tokens {
+    "type" => kind: String,
+    "speed" => speed: String,
+    "service_tier" => service_tier: String,
+    "prompt_tokens" => prompt: u64,
+    "input_tokens" => input: u64,
+    "completion_tokens" => completion: u64,
+    "output_tokens" => output: u64,
+    "prompt_cache_hit_tokens" => cache_hit: u64,
+    "cache_read_input_tokens" => cache_read: u64,
+    "cache_creation_input_tokens" => cache_creation_input: u64,
+    "prompt_tokens_details" => prompt_details: Details,
+    "input_tokens_details" => input_details: Details,
+    "completion_tokens_details" => completion_details: Details,
+    "output_tokens_details" => output_details: Details,
+    "cache_creation" => cache_creation: CacheCreation,
+    "iterations" => iterations: Vec<Tokens>,
+    "promptTokenCount" => prompt_count: u64,
+    "toolUsePromptTokenCount" => tool_count: u64,
+    "cachedContentTokenCount" => cached_count: u64,
+    "candidatesTokenCount" => candidates_count: u64,
+    "thoughtsTokenCount" => thoughts_count: u64,
+});
+
+object!(Details {
+    "cached_tokens" => cached: u64,
+    "cache_write_tokens" => cache_write: u64,
+    "reasoning_tokens" => reasoning: u64,
+    "thinking_tokens" => thinking: u64,
+});
+
+object!(CacheCreation {
+    "ephemeral_1h_input_tokens" => hour: u64,
+});
+
+/// 降级的一端：直接写模型名，或一个带 `model` 的对象。
+struct Name(Option<String>);
+
+impl<'de> Read<'de> for Name {
+    fn str(v: &str) -> Option<Self> {
+        Some(Name(String::str(v)))
+    }
+    fn map<A: MapAccess<'de>>(map: A) -> Result<Option<Self>, A::Error> {
+        Ok(Node::map(map)?.map(|node| Name(node.model)))
+    }
+}
+
+/// 流内事件带的头。数字和布尔原样留下。
+struct Headers(Vec<(String, String)>);
+
+impl<'de> Read<'de> for Headers {
+    fn map<A: MapAccess<'de>>(mut map: A) -> Result<Option<Self>, A::Error> {
+        let mut all = HashMap::new();
+        while let Some((name, raw)) = map.next_entry::<String, Box<RawValue>>()? {
+            all.insert(name, raw);
+        }
+        let value = |raw: Box<RawValue>| {
+            let text = serde_json::from_str::<String>(raw.get()).ok().filter(|s| !s.is_empty());
+            text.unwrap_or_else(|| raw.get().to_owned())
+        };
+        Ok(Some(Headers(all.into_iter().map(|(name, raw)| (name, value(raw))).collect())))
+    }
+}
+
+/// 读一段 JSON。只有读失败时才修一遍再读。时间 O(长度)。
+fn lax<'de, T: Read<'de>>(json: &'de [u8]) -> Result<Option<T>, serde_json::Error> {
+    serde_json::from_slice::<Lax<T>>(json).map(|read| read.0)
+}
+
+/// 整段是一个 JSON 对象时读出来。
+fn node(json: &[u8]) -> Option<Node> {
+    whole(json)
+}
+
+/// 读不出来的字符串（比如孤立的代理项）只丢它那个字段。
+fn whole<T: for<'de> Read<'de>>(json: &[u8]) -> Option<T> {
+    match lax(json) {
+        Ok(read) => read,
+        Err(_) => lax(&mend(json)?).ok()?,
+    }
+}
+
+/// 结构完好的 JSON 里，把解不开的字符串值换成空串（空串当没写）。键不动。没有可换的返回 `None`。
+fn mend(json: &[u8]) -> Option<Vec<u8>> {
+    serde_json::from_str::<IgnoredAny>(std::str::from_utf8(json).ok()?).ok()?;
+    let (mut out, mut copied, mut at) = (Vec::new(), 0, 0);
+    while let Some(open) = memchr::memchr(b'"', &json[at..]) {
+        let start = at + open;
+        let mut end = start + 1;
+        loop {
+            match json.get(end)? {
+                b'"' => break,
+                b'\\' => end += 2,
+                _ => end += 1,
+            }
+        }
+        at = end + 1;
+        if !json[at..].trim_ascii_start().starts_with(b":") && serde_json::from_slice::<String>(&json[start..at]).is_err()
+        {
+            out.extend_from_slice(&json[copied..start]);
+            out.extend_from_slice(b"\"\"");
+            copied = at;
+        }
+    }
+    (copied > 0).then(|| {
+        out.extend_from_slice(&json[copied..]);
+        out
+    })
 }
 
 /// 一次请求里压缩过的，`usage.iterations` 列出的各轮。
@@ -145,7 +402,7 @@ struct Found {
     top_p: Option<f64>,
     fingerprint: Option<String>,
     finish: Option<String>,
-    fallbacks: Vec<serde_json::Value>,
+    fallbacks: Vec<Value>,
     safety: Vec<String>,
     headers: Vec<(String, String)>,
     usage: Usage,
@@ -176,11 +433,12 @@ const SALVAGED: [&str; 14] = [
     "error",
 ];
 
-/// 从半截 JSON 里捞出认识的键。引号前有反斜杠的是正文里的文字，不算。
-fn salvage(hay: &[u8]) -> Obj<'_> {
-    let mut out = Obj::new();
+/// 从半截 JSON 里捞出认识的键，拼成一个对象。引号前有反斜杠的是正文里的文字，不算。
+fn salvage(hay: &[u8]) -> Option<Node> {
+    let mut out = vec![b'{'];
     for key in SALVAGED {
         let quoted = format!("\"{key}\"");
+        let mut last = None;
         for at in memmem::find_iter(hay, &quoted) {
             let rest = hay[at + quoted.len()..].trim_ascii_start();
             let (Some(rest), false) = (rest.strip_prefix(b":"), at > 0 && hay[at - 1] == b'\\') else { continue };
@@ -188,32 +446,43 @@ fn salvage(hay: &[u8]) -> Obj<'_> {
             if let Some(Ok(value)) = values.next()
                 && value.get() != "null"
             {
-                out.insert(key.to_owned(), value);
+                last = Some(value);
             }
         }
+        let Some(value) = last else { continue };
+        let pair = format!("{quoted}:{}", value.get());
+        // 单独读不出来的值只丢它自己。
+        if node(format!("{{{pair}}}").as_bytes()).is_none() {
+            continue;
+        }
+        if out.len() > 1 {
+            out.push(b',');
+        }
+        out.extend_from_slice(pair.as_bytes());
     }
-    out
+    if out.len() == 1 {
+        return None;
+    }
+    out.push(b'}');
+    node(&out)
 }
 
 /// 一份用量，和它有没有说缓存读、推理。OpenAI 的输入含缓存，Anthropic 的不含，归成互斥的四类。
-fn counted(u: &Obj<'_>) -> (Usage, Option<u64>, Option<u64>) {
-    let input = child(u, "prompt_tokens_details").or_else(|| child(u, "input_tokens_details"));
-    let output = child(u, "completion_tokens_details").or_else(|| child(u, "output_tokens_details"));
-    let detail = |o: &Option<Obj<'_>>, key| o.as_ref().and_then(|o| count(o, key));
-    let cached = detail(&input, "cached_tokens").or_else(|| count(u, "prompt_cache_hit_tokens"));
-    let written = detail(&input, "cache_write_tokens").unwrap_or(0);
-    let total = count(u, "prompt_tokens").or_else(|| count(u, "input_tokens"));
-    let read = cached.or_else(|| count(u, "cache_read_input_tokens"));
-    let reasoning = detail(&output, "reasoning_tokens").or_else(|| detail(&output, "thinking_tokens"));
+fn counted(u: &Tokens) -> (Usage, Option<u64>, Option<u64>) {
+    let input = u.prompt_details.as_ref().or(u.input_details.as_ref());
+    let output = u.completion_details.as_ref().or(u.output_details.as_ref());
+    let cached = input.and_then(|d| d.cached).or(u.cache_hit);
+    let written = input.and_then(|d| d.cache_write).unwrap_or(0);
+    let total = u.prompt.or(u.input);
+    let read = cached.or(u.cache_read);
+    let reasoning = output.and_then(|d| d.reasoning).or_else(|| output.and_then(|d| d.thinking));
     (
         Usage {
             input: total.unwrap_or(0).saturating_sub(cached.unwrap_or(0)).saturating_sub(written),
             cache_read: read.unwrap_or(0),
-            cache_write: count(u, "cache_creation_input_tokens").unwrap_or(written),
-            cache_write_1h: child(u, "cache_creation")
-                .and_then(|c| count(&c, "ephemeral_1h_input_tokens"))
-                .unwrap_or(0),
-            output: count(u, "completion_tokens").or_else(|| count(u, "output_tokens")).unwrap_or(0),
+            cache_write: u.cache_creation_input.unwrap_or(written),
+            cache_write_1h: u.cache_creation.as_ref().and_then(|c| c.hour).unwrap_or(0),
+            output: u.completion.or(u.output).unwrap_or(0),
             reasoning: reasoning.unwrap_or(0),
         },
         read,
@@ -228,13 +497,13 @@ impl Found {
         if slice.is_empty() || slice == b"[DONE]" {
             return;
         }
-        if let Ok(o) = serde_json::from_slice::<Obj<'_>>(slice) {
-            return self.object(&o);
+        if let Some(o) = node(slice) {
+            return self.object(o);
         }
         if slice[0] == b'['
-            && let Ok(all) = serde_json::from_slice::<Vec<Obj<'_>>>(slice)
+            && let Some(all) = whole::<Vec<Node>>(slice)
         {
-            return all.iter().for_each(|o| self.object(o));
+            return all.into_iter().for_each(|o| self.object(o));
         }
         let framed = |line: &[u8]| line.starts_with(b"data:") || line.starts_with(b"event:");
         if !slice.split(|b| *b == b'\n').any(framed) {
@@ -244,10 +513,10 @@ impl Found {
             let line = line.trim_ascii();
             if let Some(data) = line.strip_prefix(b"data:") {
                 let data = data.trim_ascii();
-                match serde_json::from_slice::<Obj<'_>>(data) {
-                    Ok(o) => self.object(&o),
-                    Err(_) if data.is_empty() || data == b"[DONE]" => {}
-                    Err(_) => self.broken(data),
+                match node(data) {
+                    Some(o) => self.object(o),
+                    None if data.is_empty() || data == b"[DONE]" => {}
+                    None => self.broken(data),
                 }
             } else if at == 0 && !framed(line) && !line.is_empty() {
                 // 从一行中间开始的切片。
@@ -257,120 +526,109 @@ impl Found {
     }
 
     fn broken(&mut self, hay: &[u8]) {
-        let o = salvage(hay);
-        if o.is_empty() {
-            self.unread += 1;
-        } else {
-            self.fields(&o, "");
+        match salvage(hay) {
+            Some(mut o) => self.fields(&mut o, ""),
+            None => self.unread += 1,
         }
     }
 
-    fn object(&mut self, o: &Obj<'_>) {
-        let kind = text(o, "type").unwrap_or_default();
-        self.fields(o, &kind);
-        for inner in ["response", "message"] {
-            if let Some(inner) = child(o, inner) {
-                self.fields(&inner, &kind);
-            }
+    fn object(&mut self, mut o: Node) {
+        let kind = o.kind.clone().unwrap_or_default();
+        self.fields(&mut o, &kind);
+        for inner in [&mut o.response, &mut o.message].into_iter().flatten() {
+            self.fields(inner, &kind);
         }
-        if let Some(delta) = child(o, "delta") {
-            self.ending(&delta);
+        if let Some(delta) = &o.delta {
+            self.ending(delta);
         }
-        if let Some(block) = child(o, "content_block") {
-            self.fallback(&block);
+        if let Some(block) = o.content_block {
+            self.fallback(*block);
         }
-        if let Some(meta) = child(o, "metadata")
-            && text(&meta, "type").is_some_and(|t| t == "safety_buffering")
+        if let Some(meta) = o.metadata
+            && meta.kind.as_deref() == Some("safety_buffering")
         {
-            let model = text(&meta, "retry_model").unwrap_or_default();
+            let model = meta.retry_model.unwrap_or_default();
             self.safety.push(format!("stream retry_model={model}"));
         }
     }
 
-    fn fallback(&mut self, block: &Obj<'_>) {
-        if text(block, "type").is_none_or(|t| t != "fallback") {
+    fn fallback(&mut self, block: Node) {
+        if block.kind.as_deref() != Some("fallback") {
             return;
         }
-        let model = |key| text(block, key).or_else(|| text(&child(block, key)?, "model"));
+        let model = |name: Option<Name>| name.and_then(|n| n.0);
         self.fallbacks.push(serde_json::json!({
-            "from": model("from"), "to": model("to"), "trigger": text(block, "trigger"),
+            "from": model(block.from), "to": model(block.to), "trigger": block.trigger,
         }));
     }
 
     /// 结束原因。后面的盖掉前面的。
-    fn ending(&mut self, o: &Obj<'_>) {
-        for key in ["stop_reason", "finish_reason", "finishReason"] {
-            if let Some(reason) = text(o, key) {
-                self.finish = Some(reason);
+    fn ending(&mut self, o: &Node) {
+        for reason in [&o.stop_reason, &o.finish_reason, &o.finish_camel].into_iter().flatten() {
+            self.finish = Some(reason.clone());
+        }
+        for choice in [&o.choices, &o.candidates].into_iter().flatten().flatten() {
+            if let Some(reason) = choice.finish_reason.as_ref().or(choice.finish_camel.as_ref()) {
+                self.finish = Some(reason.clone());
             }
         }
-        for list in ["choices", "candidates"] {
-            for choice in children(o, list) {
-                if let Some(reason) = text(&choice, "finish_reason").or_else(|| text(&choice, "finishReason")) {
-                    self.finish = Some(reason);
-                }
-            }
-        }
-        if let Some(error) = child(o, "error") {
-            let code = ["type", "code", "status"].iter().find_map(|key| text(&error, key));
-            self.finish = code.or_else(|| Some("error".into()));
-        } else if let Some(why) = child(o, "incomplete_details") {
-            self.finish = text(&why, "reason").or_else(|| Some("incomplete".into()));
-        } else if text(o, "object").is_some_and(|t| t == "response")
-            && let Some(status) = text(o, "status").filter(|s| s != "in_progress" && s != "queued")
+        if let Some(error) = &o.error {
+            let code = error.kind.as_ref().or(error.code.as_ref()).or(error.status.as_ref());
+            self.finish = Some(code.cloned().unwrap_or_else(|| "error".into()));
+        } else if let Some(why) = &o.incomplete {
+            self.finish = Some(why.reason.clone().unwrap_or_else(|| "incomplete".into()));
+        } else if o.object.as_deref() == Some("response")
+            && let Some(status) = o.status.as_deref().filter(|s| *s != "in_progress" && *s != "queued")
         {
-            self.finish = Some(status);
+            self.finish = Some(status.to_owned());
         }
     }
 
-    fn fields(&mut self, o: &Obj<'_>, kind: &str) {
+    /// 读走 `o` 里的值。
+    fn fields(&mut self, o: &mut Node, kind: &str) {
         self.ending(o);
-        if let Some(model) = text(o, "model").or_else(|| text(o, "modelVersion")) {
+        if let Some(model) = o.model.take().or_else(|| o.model_version.take()) {
             self.model_first.get_or_insert_with(|| model.clone());
             self.model_last = Some(model);
         }
         let last = |slot: &mut Option<String>, value: Option<String>| *slot = value.or(slot.take());
-        last(&mut self.tier, text(o, "service_tier"));
-        last(&mut self.fingerprint, text(o, "system_fingerprint"));
-        last(&mut self.effort, child(o, "reasoning").and_then(|r| text(&r, "effort")));
-        last(&mut self.effort, child(o, "output_config").and_then(|r| text(&r, "effort")));
-        self.top_p = real(o, "top_p").or(self.top_p);
-        for block in children(o, "content") {
-            self.fallback(&block);
+        last(&mut self.tier, o.service_tier.take());
+        last(&mut self.fingerprint, o.fingerprint.take());
+        last(&mut self.effort, o.reasoning.take().and_then(|r| r.effort));
+        last(&mut self.effort, o.output_config.take().and_then(|r| r.effort));
+        self.top_p = o.top_p.or(self.top_p);
+        for block in o.content.take().into_iter().flatten() {
+            self.fallback(block);
         }
-        if let Some(headers) = child(o, "headers") {
-            for (name, raw) in &headers {
-                // 数字和布尔原样留下。
-                let value = text(&headers, name).unwrap_or_else(|| raw.get().to_owned());
-                let name = name.to_ascii_lowercase();
-                if name == "openai-model" || name == "x-openai-model" {
-                    self.model_head = Some(value.clone());
-                }
-                self.headers.push((name, value));
+        for (name, value) in o.headers.take().into_iter().flat_map(|h| h.0) {
+            let name = name.to_ascii_lowercase();
+            if name == "openai-model" || name == "x-openai-model" {
+                self.model_head = Some(value.clone());
             }
+            self.headers.push((name, value));
         }
-        if let Some(u) = child(o, "usage") {
+        if let Some(u) = o.usage.take() {
             self.count(&u);
             self.final_usage |= kind != "message_start";
-            last(&mut self.tier, text(&u, "speed").or_else(|| text(&u, "service_tier")));
+            last(&mut self.tier, u.speed.or(u.service_tier));
         }
-        if let Some(u) = child(o, "usageMetadata") {
+        if let Some(u) = o.usage_metadata.take() {
             self.gemini(&u);
             self.final_usage |= self.finish.is_some();
         }
     }
 
     /// 逐字段取最大值，因为流里的用量是累计的。
-    fn count(&mut self, u: &Obj<'_>) {
+    fn count(&mut self, u: &Tokens) {
         let (usage, read, reasoning) = counted(u);
         self.merge(usage, read, reasoning);
-        let is_compaction = |round: &Obj<'_>| text(round, "type").is_some_and(|kind| kind == "compaction");
-        let rounds = children(u, "iterations");
+        let is_compaction = |round: &Tokens| round.kind.as_deref() == Some("compaction");
+        let rounds = u.iterations.as_deref().unwrap_or_default();
         if !rounds.iter().any(is_compaction) {
             return;
         }
         let mut sum = Rounds { all: Usage::default(), compacted: Usage::default(), context: 0 };
-        for round in &rounds {
+        for round in rounds {
             let (one, ..) = counted(round);
             add_usage(&mut sum.all, &one);
             if is_compaction(round) {
@@ -381,15 +639,14 @@ impl Found {
         self.rounds = Some(sum);
     }
 
-    fn gemini(&mut self, u: &Obj<'_>) {
-        let get = |key| count(u, key);
-        let (cached, thoughts) = (get("cachedContentTokenCount"), get("thoughtsTokenCount"));
-        let input = get("promptTokenCount").unwrap_or(0) + get("toolUsePromptTokenCount").unwrap_or(0);
+    fn gemini(&mut self, u: &Tokens) {
+        let (cached, thoughts) = (u.cached_count, u.thoughts_count);
+        let input = u.prompt_count.unwrap_or(0) + u.tool_count.unwrap_or(0);
         self.merge(
             Usage {
                 input: input.saturating_sub(cached.unwrap_or(0)),
                 cache_read: cached.unwrap_or(0),
-                output: get("candidatesTokenCount").unwrap_or(0) + thoughts.unwrap_or(0),
+                output: u.candidates_count.unwrap_or(0) + thoughts.unwrap_or(0),
                 reasoning: thoughts.unwrap_or(0),
                 ..Usage::default()
             },
@@ -447,6 +704,12 @@ fn header(headers: &HeaderMap, names: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
 }
 
+/// 客户端程序：`user-agent` 去掉版本。没有写时为空。
+pub(crate) fn program(headers: &HeaderMap) -> String {
+    let agent = header(headers, &["user-agent"]).unwrap_or_default();
+    agent.split(['/', '(']).next().unwrap_or_default().trim().to_owned()
+}
+
 struct Context<'a> {
     known: Known<'a>,
     sent: &'a ReqFacts,
@@ -468,7 +731,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         }
     }
     let joined = |parts: Vec<String>| (!parts.is_empty()).then(|| parts.join("; "));
-    let fallbacks = (!found.fallbacks.is_empty()).then(|| serde_json::Value::from(found.fallbacks).to_string());
+    let fallbacks = (!found.fallbacks.is_empty()).then(|| Value::from(found.fallbacks).to_string());
     let upstream_id = ["x-request-id", "request-id", "x-oai-request-id", "x-goog-request-id"];
     let stream_headers = found.headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes()));
     let parsed = ParsedTry {
@@ -485,6 +748,10 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         why: t.why,
         facts: AttemptFacts {
             transport: t.transport,
+            upstream_ws: t.upstream_ws,
+            ws_conn: t.ws_conn,
+            ws_fallback: t.ws_fallback,
+            ws_error: t.ws_error.map(|why| redact::text(why, &ctx.known, MAX_NAME)),
             model_sent: redact::text(t.model_sent, &ctx.known, MAX_NAME),
             model_hdr: name(found.model_head.or_else(|| header(&t.res_headers, &["openai-model", "x-openai-model"]))),
             model_first: name(found.model_first),
@@ -536,6 +803,18 @@ fn body(chunks: &[Bytes], known: &Known<'_>, max: usize) -> String {
     redact::cut(masked, keep)
 }
 
+/// 遮盖并截断一句 `Said` 的参数。编号不动，参数里还可以有别的 `Said`。
+fn hide(said: &mut Value, known: &Known<'_>) {
+    match said {
+        Value::String(text) => *text = redact::text(std::mem::take(text), known, MAX_ERROR),
+        Value::Array(all) => all.iter_mut().for_each(|one| hide(one, known)),
+        Value::Object(fields) => {
+            fields.iter_mut().filter(|(name, _)| *name != "key").for_each(|(_, one)| hide(one, known));
+        }
+        _ => {}
+    }
+}
+
 /// 压缩的种类和用量。响应里说边答边压过，就以它为准。
 fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compact> {
     let round = last.and_then(|t| t.compacted);
@@ -555,7 +834,11 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
     };
     let known = &ctx.known;
     let error_body = body(std::slice::from_ref(&r.error_body), known, MAX_ERROR_BODY);
-    let error = if r.error.is_empty() { error_body.clone() } else { r.error };
+    let told = (!error_body.is_empty()).then(|| Said::new("error.detail").with("detail", error_body.as_str()));
+    let mut error = r.error.or(told).map(Value::from);
+    if let Some(error) = &mut error {
+        hide(error, known);
+    }
     let mut unread = 0;
     let total = r.tries.len();
     let mut tries = Vec::with_capacity(total);
@@ -567,7 +850,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
     let last = tries.last();
     let from_client = r.origin.is_client();
     let short = |text: &str| redact::text(text.to_owned(), known, MAX_NAME);
-    let agent = header(&r.req.headers, &["user-agent"]).unwrap_or_default();
+    let app = program(&r.req.headers);
     Parsed {
         id: r.req.id,
         origin: r.origin,
@@ -587,7 +870,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
             ..r.req.facts.clone()
         },
         complete: r.req.complete,
-        app: short(agent.split(['/', '(']).next().unwrap_or_default().trim()),
+        app: short(&app),
         stream: r.req.stream,
         body_bytes: r.req.body_bytes,
         outcome: r.outcome,
@@ -606,7 +889,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         ),
         res_headers: redact(&r.res_headers, known, Side::Response),
         skipped: r.skipped,
-        error: redact::text(error, known, MAX_ERROR),
+        error: error.map_or_else(String::new, |error| error.to_string()),
         plugins: r.plugins,
         detail_lost: 0,
         channel_id: last.map_or(0, |t| t.channel_id),

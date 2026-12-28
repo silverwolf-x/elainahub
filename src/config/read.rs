@@ -1,9 +1,8 @@
 //! `config.toml` 到 `Config`。每个错误都说得出在第几行。
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
-use hyper::Uri;
 use hyper::header::{HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json};
@@ -11,33 +10,31 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 
 use super::UpdateChannel;
 use super::{
-    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier,
-    NameConfig, Role,
+    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, NameConfig, Role,
+    SiteConfig,
 };
 use crate::discover;
+use crate::import::refuse_admin_key;
 use crate::names;
 use crate::redact::HeaderRules;
+use crate::said::Said;
 use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig};
 
 /// 配置哪里不对。
 #[derive(Clone, Debug)]
 pub(crate) struct Problem {
     line: Option<usize>,
-    message: String,
+    /// 调接口的人看不到配置文件，只给他这一句。
+    pub(super) say: Said,
 }
 
 impl Problem {
-    pub(super) fn new(message: impl Into<String>) -> Problem {
-        Problem { line: None, message: message.into() }
-    }
-}
-
-impl std::fmt::Display for Problem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(line) = self.line {
-            write!(f, "第 {line} 行：")?;
+    /// 给手改文件的人看，带行号。
+    pub(super) fn located(self) -> Said {
+        match self.line {
+            Some(line) => Said::new("config.at_line").with("line", line).with("why", self.say),
+            None => self.say,
         }
-        f.write_str(&self.message)
     }
 }
 
@@ -56,83 +53,82 @@ struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
-    fn problem(&self, span: Option<Range<usize>>, message: impl Into<String>) -> Problem {
-        let line = span.or_else(|| self.span.clone()).map(|s| line_of(self.text, s.start));
-        Problem { line, message: message.into() }
-    }
-
     /// 指着某个键报错。
-    fn wrong(&self, key: &str, message: impl Into<String>) -> Problem {
-        self.problem(self.table.key(key).and_then(Key::span), message)
+    fn wrong(&self, key: &str, say: impl Into<Said>) -> Problem {
+        let span = self.table.key(key).and_then(Key::span).or_else(|| self.span.clone());
+        Problem { line: span.map(|s| line_of(self.text, s.start)), say: say.into() }
     }
 
     fn known(&self, names: &[&str]) -> Result<(), Problem> {
         for (key, _) in self.table.iter() {
             if !names.contains(&key) {
                 let near = names.iter().map(|n| (distance(key, n), n)).min().filter(|(d, _)| *d <= 2);
-                let hint = near.map(|(_, n)| format!("，是不是想写 {n}")).unwrap_or_default();
-                return Err(self.wrong(key, format!("不认识 {key}{hint}")));
+                let say = match near {
+                    Some((_, near)) => Said::new("config.unknown_near").with("near", *near),
+                    None => Said::new("config.unknown"),
+                };
+                return Err(self.wrong(key, say.with("key", key)));
             }
         }
         Ok(())
     }
 
-    fn get<T>(&self, key: &str, what: &str, take: impl Fn(&'a Item) -> Option<T>) -> Result<Option<T>, Problem> {
+    /// `wrong` 是写错时的话，参数 `key` 在这里补上。
+    fn get<T>(&self, key: &str, wrong: Said, take: impl Fn(&'a Item) -> Option<T>) -> Result<Option<T>, Problem> {
         match self.table.get(key).filter(|item| !item.is_none()) {
             None => Ok(None),
-            Some(item) => take(item).map(Some).ok_or_else(|| self.wrong(key, format!("{key} 应为{what}"))),
+            Some(item) => take(item).map(Some).ok_or_else(|| self.wrong(key, wrong.with("key", key))),
         }
     }
 
     fn text(&self, key: &str) -> Result<String, Problem> {
-        Ok(self.get(key, "文字", |item| item.as_str().map(str::to_owned))?.unwrap_or_default())
+        Ok(self.get(key, Said::new("config.need_text"), |item| item.as_str().map(str::to_owned))?.unwrap_or_default())
     }
 
     fn required(&self, key: &str) -> Result<String, Problem> {
         let text = self.text(key)?;
-        if text.trim().is_empty() { Err(self.wrong(key, format!("缺少 {key}"))) } else { Ok(text) }
+        if text.trim().is_empty() { Err(self.wrong(key, Said::new("config.missing").with("key", key))) } else { Ok(text) }
     }
 
     fn flag(&self, key: &str) -> Result<Option<bool>, Problem> {
-        self.get(key, " true 或 false", |item| item.as_bool())
+        self.get(key, Said::new("config.need_flag"), |item| item.as_bool())
     }
 
-    fn number<T: TryFrom<i64>>(&self, key: &str, default: T, range: &str) -> Result<T, Problem> {
-        let what = format!(" {range} 的整数");
-        Ok(self.get(key, &what, |item| T::try_from(item.as_integer()?).ok())?.unwrap_or(default))
-    }
-
-    fn positive(&self, key: &str, default: u32) -> Result<u32, Problem> {
-        let range = "1 到 4294967295";
-        let value = self.number(key, default, range)?;
-        if value == 0 { Err(self.wrong(key, format!("{key} 应为 {range} 的整数"))) } else { Ok(value) }
+    fn number<T: TryFrom<i64>>(&self, key: &str, default: T, range: RangeInclusive<u32>) -> Result<T, Problem> {
+        let take = |item: &Item| {
+            let n = item.as_integer().filter(|n| u32::try_from(*n).is_ok_and(|n| range.contains(&n)))?;
+            T::try_from(n).ok()
+        };
+        let wrong = Said::new("config.need_number").with("min", *range.start()).with("max", *range.end());
+        Ok(self.get(key, wrong, take)?.unwrap_or(default))
     }
 
     fn id(&self) -> Result<u32, Problem> {
-        match self.number("id", 0u32, "1 到 4294967295")? {
-            0 => Err(self.wrong("id", "缺少 id，它是从 1 开始的编号")),
+        match self.number("id", 0, 1..=u32::MAX)? {
+            0 => Err(self.wrong("id", Said::new("config.missing_id"))),
             id => Ok(id),
         }
     }
 
     /// 几个固定的词之一。
-    fn choice<T: DeserializeOwned>(&self, key: &str, options: &str) -> Result<Option<T>, Problem> {
-        self.get(key, &format!(" {options} 之一"), |item| serde_json::from_value(item.as_str()?.into()).ok())
+    fn choice<T: DeserializeOwned>(&self, key: &str, options: &[&str]) -> Result<Option<T>, Problem> {
+        let wrong = Said::new("config.need_choice").with("options", options);
+        self.get(key, wrong, |item| serde_json::from_value(item.as_str()?.into()).ok())
     }
 
     fn list(&self, key: &str) -> Result<Option<Vec<String>>, Problem> {
-        self.get(key, "文字列表", |item| item.as_array()?.iter().map(|v| Some(v.as_str()?.to_owned())).collect())
+        self.get(key, Said::new("config.need_list"), |item| item.as_array()?.iter().map(|v| Some(v.as_str()?.to_owned())).collect())
     }
 
     fn map(&self, key: &str) -> Result<BTreeMap<String, String>, Problem> {
-        let pairs = self.get(key, "名字到文字的表", |item| {
+        let pairs = self.get(key, Said::new("config.need_map"), |item| {
             item.as_table_like()?.iter().map(|(k, v)| Some((k.to_owned(), v.as_str()?.to_owned()))).collect()
         })?;
         Ok(pairs.unwrap_or_default())
     }
 
     fn child(&self, key: &str) -> Result<Option<Node<'a>>, Problem> {
-        let table = self.get(key, "一张表", |item| item.as_table_like())?;
+        let table = self.get(key, Said::new("config.need_table"), |item| item.as_table_like())?;
         let span = self.table.key(key).and_then(Key::span);
         Ok(table.map(|table| Node { text: self.text, table, span }))
     }
@@ -140,7 +136,7 @@ impl<'a> Node<'a> {
     /// `[[key]]`，或写成一行的表的列表。
     fn rows(&self, key: &str) -> Result<Vec<Node<'a>>, Problem> {
         let text = self.text;
-        let rows = self.get(key, &format!("一组表，写成 [[{key}]]"), |item| match item {
+        let rows = self.get(key, Said::new("config.need_rows"), |item| match item {
             Item::ArrayOfTables(all) => {
                 Some(all.iter().map(|table| Node { text, table, span: table.span() }).collect::<Vec<_>>())
             }
@@ -199,25 +195,14 @@ fn object(table: &dyn TableLike) -> Json {
 }
 
 /// 窗口总是连 127.0.0.1，所以只收得到本机连接的地址才能用。
-pub(crate) fn check_listen(listen: &str) -> Result<SocketAddr, String> {
-    let address: SocketAddr = listen.parse().map_err(|_| "监听地址格式应为 IP:端口".to_string())?;
+pub(crate) fn check_listen(listen: &str) -> Result<SocketAddr, Said> {
+    let address: SocketAddr = listen.parse().map_err(|_| Said::new("config.listen_form"))?;
     if !matches!(address.ip(), IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST || ip.is_unspecified())
         || address.port() == 0
     {
-        return Err("监听地址只能是 127.0.0.1:端口 或 0.0.0.0:端口".into());
+        return Err(Said::new("config.listen_ip"));
     }
     Ok(address)
-}
-
-fn check_url(url: &str) -> Result<(), String> {
-    let uri: Uri = url.parse().map_err(|_| "地址无效".to_string())?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none_or(str::is_empty) {
-        return Err("地址要以 http:// 或 https:// 开头".into());
-    }
-    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
-        return Err("地址里不能带用户名或密码".into());
-    }
-    Ok(())
 }
 
 /// 手写的端点前缀。没有版本段时补上；以 `/` 结尾表示原样使用。
@@ -244,7 +229,7 @@ fn proxy(node: &Node<'_>, secret: Lookup<'_>) -> Result<String, Problem> {
     if url.is_empty() || url == "direct" || is_reference(&url) || schemes.iter().any(|s| url.starts_with(s)) {
         return Ok(url);
     }
-    Err(node.wrong("proxy", "proxy 要以 http://、https://、socks5:// 或 socks5h:// 开头，或写 direct"))
+    Err(node.wrong("proxy", Said::new("config.proxy_form")))
 }
 
 fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem> {
@@ -255,7 +240,6 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         "secret",
         "enabled",
         "priority",
-        "weight",
         "concurrency",
         "rpm",
         "proxy",
@@ -270,37 +254,36 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
             *value = real;
         }
         if HeaderName::try_from(name).is_err() || HeaderValue::from_str(value).is_err() {
-            return Err(node.wrong("headers", format!("{name} 不能用作请求头")));
+            return Err(node.wrong("headers", Said::new("config.header_invalid").with("name", name.as_str())));
         }
+    }
+    let key = node.text("secret")?;
+    // 引用换成实际的值再看，`env:` 和 `secret:` 也拦得住。
+    let real = if is_reference(&key) { secret(&key) } else { Some(Secret::ApiKey(key.clone())) };
+    if let Some(Secret::ApiKey(real)) = real
+        && let Err(why) = refuse_admin_key(&real)
+    {
+        return Err(node.wrong("secret", why));
     }
     let label = node.text("label")?;
     Ok(AccountConfig {
         id,
         label,
-        kind: node.choice("kind", "api_key、codex、claude、client_login")?.unwrap_or(AccountKind::ApiKey),
-        secret: node.text("secret")?,
+        kind: node.choice("kind", &["api_key", "codex", "claude", "client_login"])?.unwrap_or(AccountKind::ApiKey),
+        secret: key,
         enabled: node.flag("enabled")?.unwrap_or(true),
-        priority: node.number("priority", 0, "0 到 65535")?,
-        weight: node.number("weight", 1, "0 到 65535")?,
-        concurrency: node.number("concurrency", 0, "0 到 4294967295")?,
-        rpm: node.number("rpm", 0, "0 到 4294967295")?,
+        priority: node.number("priority", 0, 0..=u16::MAX.into())?,
+        concurrency: node.number("concurrency", 0, 0..=u32::MAX)?,
+        rpm: node.number("rpm", 0, 0..=u32::MAX)?,
         proxy: proxy(node, secret)?,
         headers,
         note: node.text("note")?,
     })
 }
 
-/// 没起名的账号按它在渠道里的顺序编号，账号和渠道共用的内部编号不给人看。
-fn numbered(mut accounts: Vec<AccountConfig>) -> Vec<AccountConfig> {
-    for (n, account) in accounts.iter_mut().enumerate() {
-        if account.label.is_empty() {
-            account.label = format!("账号 {}", n + 1);
-        }
-    }
-    accounts
-}
+const STRATEGIES: &[&str] = &["round_robin", "random", "most_left", "least_busy"];
 
-fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channel, Problem> {
+fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) -> Result<Channel, Problem> {
     node.known(&[
         "id",
         "name",
@@ -309,14 +292,14 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         "base_url",
         "endpoints",
         "models",
-        "priority",
-        "weight",
         "strategy",
         "sticky",
+        "websocket",
+        "stream_timeout",
+        "first_timeout",
+        "convert",
         "proxy",
         "allow_private",
-        // 旧版的中转倍率。认得它才不会报错，不再起作用。
-        "price_permille",
         "aliases",
         "account",
     ])?;
@@ -324,12 +307,13 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
     let preset = node.text("channel")?;
     if !preset.is_empty() && discover::preset(&preset).is_none() {
         let all: Vec<&str> = discover::presets().iter().map(|p| p.id.as_str()).collect();
-        return Err(node.wrong("channel", format!("没有叫 {preset} 的预设，可以写 {}，或去掉这一行", all.join("、"))));
+        let say = Said::new("config.preset_unknown").with("preset", preset).with("options", all);
+        return Err(node.wrong("channel", say));
     }
     let found = cache.get(&id).cloned().unwrap_or_default();
     let mut base_url = node.text("base_url")?;
     if !base_url.is_empty() {
-        check_url(&base_url).map_err(|e| node.wrong("base_url", e))?;
+        base_url = discover::normalize(&base_url).map_err(|e| node.wrong("base_url", e))?.0;
     }
     let fresh = found.discovery.filter(|_| found.from == base_url);
     let mut discovery = fresh.unwrap_or_else(|| Discovery {
@@ -344,13 +328,19 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
     });
     for (name, url) in node.map("endpoints")? {
         let protocol: Protocol = serde_json::from_value(name.as_str().into())
-            .map_err(|_| node.wrong("endpoints", format!("{name} 不是 chat、responses、messages、gemini 之一")))?;
-        check_url(&url).map_err(|e| node.wrong("endpoints", format!("{name}：{e}")))?;
+            .map_err(|_| node.wrong("endpoints", Said::new("config.protocol_unknown").with("name", name.as_str())))?;
+        let bad = |why: Said| Said::new("config.endpoint_invalid").with("name", name.as_str()).with("why", why);
+        // 结尾的 `/` 表示原样使用，整理时会去掉，这里补回来。
+        let raw = url.ends_with('/');
+        let mut url = discover::normalize_endpoint(&url).map_err(|why| node.wrong("endpoints", bad(why)))?.0;
+        if raw {
+            url.push('/');
+        }
         let endpoint = Endpoint {
             protocol,
             status: Availability::Yes,
             prefix: prefix(protocol, &url),
-            reason: "写在 config.toml 里".into(),
+            reason: Said::new("detect.manual"),
             manual: true,
         };
         match discovery.endpoints.iter_mut().find(|e| e.protocol == protocol) {
@@ -358,7 +348,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
             None => discovery.endpoints.push(endpoint),
         }
         if base_url.is_empty() {
-            base_url = url;
+            base_url = discover::normalize(&url).map_err(|why| node.wrong("endpoints", bad(why)))?.0;
         }
     }
     if discovery.base_url.is_empty() {
@@ -367,19 +357,44 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
     if let Some(models) = node.list("models")? {
         discovery.models = models;
     }
+    let own_strategy = node.choice("strategy", STRATEGIES)?;
+    let own_sticky = node.flag("sticky")?;
+    let own_first_timeout = match node.number("first_timeout", 0u32, 0..=240)? {
+        0 => None,
+        seconds => Some(seconds),
+    };
+    let own_stream_timeout = match node.number("stream_timeout", 0u32, 0..=3600)? {
+        0 => None,
+        seconds => Some(seconds),
+    };
+    let mut convert = BTreeMap::new();
+    for (from, to) in node.map("convert")? {
+        let protocol = |name: &str| {
+            serde_json::from_value::<Protocol>(name.into())
+                .map_err(|_| node.wrong("convert", Said::new("config.protocol_unknown").with("name", name)))
+        };
+        let target = if to == "off" { None } else { Some(protocol(&to)?) };
+        convert.insert(protocol(&from)?, target);
+    }
     Ok(Channel {
         id,
         name: node.required("name")?,
         enabled: node.flag("enabled")?.unwrap_or(true),
         preset,
-        priority: node.number("priority", 0, "0 到 65535")?,
-        weight: node.number("weight", 1, "0 到 65535")?,
-        strategy: node.choice("strategy", "priority、weighted、least_used、least_inflight")?.unwrap_or_default(),
-        sticky: node.flag("sticky")?.unwrap_or(true),
+        strategy: own_strategy.unwrap_or(usual.strategy),
+        sticky: own_sticky.unwrap_or(usual.sticky),
+        websocket: node.flag("websocket")?.unwrap_or(false),
+        own_strategy,
+        own_sticky,
+        stream_timeout: own_stream_timeout.unwrap_or(usual.stream_timeout),
+        own_stream_timeout,
+        first_timeout: own_first_timeout.unwrap_or(usual.first_timeout),
+        own_first_timeout,
+        convert,
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
         aliases: node.map("aliases")?,
-        accounts: numbered(node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?),
+        accounts: node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?,
         base_url,
         discovery,
         hidden: found.hidden,
@@ -390,64 +405,95 @@ fn client(node: &Node<'_>) -> Result<ClientConfig, Problem> {
     node.known(&["id", "key", "models", "enabled", "role"])?;
     let id = node.required("id")?;
     if id.chars().count() > 64 || id.chars().any(char::is_control) {
-        return Err(node.wrong("id", "客户端的 id 最长 64 个字，不能有换行"));
+        return Err(node.wrong("id", Said::new("config.client_id")));
     }
     Ok(ClientConfig {
         id,
         key: node.text("key")?,
         models: node.list("models")?.unwrap_or_else(|| vec!["*".into()]),
         enabled: node.flag("enabled")?.unwrap_or(true),
-        role: node.choice("role", "inference、detector")?.unwrap_or(Role::Inference),
+        role: node.choice("role", &["inference", "detector"])?.unwrap_or(Role::Inference),
     })
 }
 
 fn model(node: &Node<'_>, channels: &[Channel]) -> Result<ModelConfig, Problem> {
-    node.known(&["name", "tier"])?;
-    let mut tiers = Vec::new();
-    for tier in node.rows("tier")? {
-        tier.known(&["targets"])?;
-        let mut targets = Vec::new();
-        for target in tier.rows("targets")? {
-            target.known(&["upstream", "model", "weight"])?;
-            let upstream = target.number("upstream", 0u32, "1 到 4294967295")?;
-            if !channels.iter().any(|c| c.id == upstream) {
-                return Err(target.wrong("upstream", format!("没有编号为 {upstream} 的渠道")));
-            }
-            let weight = target.number("weight", 1, "0 到 65535")?;
-            targets.push(ModelTarget { upstream, model: target.required("model")?, weight });
+    node.known(&["name", "targets"])?;
+    let mut targets = Vec::new();
+    for target in node.rows("targets")? {
+        target.known(&["upstream", "model"])?;
+        let upstream = target.number("upstream", 0u32, 1..=u32::MAX)?;
+        if !channels.iter().any(|c| c.id == upstream) {
+            return Err(target.wrong("upstream", Said::new("config.channel_unknown").with("id", upstream)));
         }
-        tiers.push(ModelTier { targets });
+        targets.push(ModelTarget { upstream, model: target.required("model")? });
     }
-    Ok(ModelConfig { name: node.required("name")?, tiers })
+    Ok(ModelConfig { name: node.required("name")?, targets })
+}
+
+fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
+    node.known(&["id", "kind", "base_url", "user", "user_id", "secret", "groups"])?;
+    let groups = match node.child("groups")? {
+        Some(child) => {
+            let ids = child.table.iter().map(|(name, _)| child.number(name, 0, 1..=u32::MAX).map(|id| (name.to_owned(), id)));
+            ids.collect::<Result<_, _>>()?
+        }
+        None => BTreeMap::new(),
+    };
+    Ok(SiteConfig {
+        id: node.id()?,
+        kind: node
+            .choice("kind", &["new_api", "sub2api"])?
+            .ok_or_else(|| node.wrong("kind", Said::new("config.missing").with("key", "kind")))?,
+        base_url: node.required("base_url")?,
+        user: node.text("user")?,
+        user_id: node.table.get("user_id").map(|_| node.number("user_id", 0u32, 0..=u32::MAX)).transpose()?.map(u64::from),
+        secret: node.text("secret")?,
+        groups,
+    })
 }
 
 /// 解析并检查整份配置。时间和空间都是 O(文件字节数)。
 pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Config, Problem> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.trim().is_empty() {
-        return Err(Problem::new("文件是空的"));
+        return Err(Problem { line: None, say: Said::new("config.empty") });
     }
     let doc = Document::parse(text).map_err(|e| Problem {
         line: e.span().map(|s| line_of(text, s.start)),
-        message: format!("TOML 写法有误（{}）", e.message()),
+        say: Said::new("config.toml").with("detail", e.message()),
     })?;
     let root = Node { text, table: doc.as_table(), span: None };
     root.known(&[
-        "schema", "next_id", "server", "window", "storage", "update", "client", "upstream", "model", "name", "feature",
+        "schema", "next_id", "language", "server", "window", "storage", "update", "client", "site", "upstream", "model", "name", "feature", "headers",
     ])?;
-    let schema = root.number("schema", 2u32, "0 到 4294967295")?;
+    let schema = root.number("schema", 2u32, 0..=u32::MAX)?;
     if schema != 2 {
-        return Err(root.wrong("schema", format!("这个版本只认识 schema = 2，文件里是 {schema}")));
+        return Err(root.wrong("schema", Said::new("config.schema").with("schema", schema)));
     }
-    let mut config = Config { next_id: root.number("next_id", 1u32, "1 到 4294967295")?, ..Config::default() };
+    let mut config = Config { next_id: root.number("next_id", 1u32, 1..=u32::MAX)?, ..Config::default() };
+    let language = root.text("language")?;
+    if !language.is_empty() {
+        config.language = language;
+    }
     if let Some(server) = root.child("server")? {
-        server.known(&["listen", "allowed_hosts", "proxy", "replay_unknown"])?;
+        server.known(&[
+            "listen", "allowed_hosts", "proxy", "replay_unknown", "sticky_minutes", "quota_percent", "retry_empty",
+            "strategy", "sticky", "max_tries", "stream_timeout", "first_timeout",
+        ])?;
         let listen = server.text("listen")?;
         config.listen = if listen.is_empty() { DEFAULT_LISTEN.into() } else { listen };
         check_listen(&config.listen).map_err(|e| server.wrong("listen", e))?;
         config.allowed_hosts = server.list("allowed_hosts")?.unwrap_or_default();
         config.proxy = proxy(&server, secret)?;
         config.replay_unknown = server.flag("replay_unknown")?.unwrap_or(true);
+        config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
+        config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
+        config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);
+        config.max_tries = server.number("max_tries", config.max_tries, 1..=10)?;
+        config.stream_timeout = server.number("stream_timeout", config.stream_timeout, 10..=3600)?;
+        config.first_timeout = server.number("first_timeout", config.first_timeout, 10..=240)?;
+        config.strategy = server.choice("strategy", STRATEGIES)?.unwrap_or_default();
+        config.sticky = server.flag("sticky")?.unwrap_or(true);
     }
     if let Some(window) = root.child("window")? {
         window.known(&["close_to_tray"])?;
@@ -458,17 +504,39 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         config.update.channel = match update.text("channel")?.as_str() {
             "" | "release" => UpdateChannel::Release,
             "prerelease" => UpdateChannel::Prerelease,
-            _ => return Err(update.wrong("channel", "channel 只能是 release 或 prerelease")),
+            _ => {
+                let say = Said::new("config.need_choice").with("options", &["release", "prerelease"][..]);
+                return Err(update.wrong("channel", say.with("key", "channel")));
+            }
         };
         config.update.auto = update.flag("auto")?.unwrap_or(true);
+    }
+    if let Some(node) = root.child("headers")? {
+        node.known(&["enabled", "keep_days", "unknown_response", "unknown_request", "record"])?;
+        let show = |key: &str| match node.text(key)?.as_str() {
+            "" | "value" => Ok(true),
+            "length" => Ok(false),
+            _ => {
+                let say = Said::new("config.need_choice").with("options", &["value", "length"][..]);
+                Err(node.wrong(key, say.with("key", key)))
+            }
+        };
+        let usual = HeaderRules::default();
+        config.headers = HeaderRules {
+            enabled: node.flag("enabled")?.unwrap_or(true),
+            keep_days: node.number("keep_days", usual.keep_days, 1..=3650)?,
+            show_unknown_response: show("unknown_response")?,
+            show_unknown_request: show("unknown_request")?,
+            record: node.list("record")?.unwrap_or_default().iter().map(|name| name.to_ascii_lowercase()).collect(),
+        };
     }
     if let Some(storage) = root.child("storage")? {
         storage.known(&["detail_days", "finding_days", "max_mb"])?;
         let usual = StorageConfig::default();
         config.storage = StorageConfig {
-            detail_days: storage.positive("detail_days", usual.detail_days)?,
-            finding_days: storage.positive("finding_days", usual.finding_days)?,
-            max_mb: storage.positive("max_mb", usual.max_mb)?,
+            detail_days: storage.number("detail_days", usual.detail_days, 1..=u32::MAX)?,
+            finding_days: storage.number("finding_days", usual.finding_days, 1..=u32::MAX)?,
+            max_mb: storage.number("max_mb", usual.max_mb, 1..=u32::MAX)?,
         };
     }
     let mut keys: BTreeMap<String, String> = BTreeMap::new();
@@ -478,44 +546,46 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         if let Some(Secret::ApiKey(key)) = client.enabled.then(|| secret(&client.key)).flatten()
             && let Some(other) = keys.insert(key, client.id.clone())
         {
-            let message = format!("客户端 {other} 和 {} 的密钥相同，分不清请求是谁发的", client.id);
-            return Err(node.wrong("key", message));
+            let say = Said::new("config.same_key").with("one", other).with("other", client.id);
+            return Err(node.wrong("key", say));
         }
         if config.clients.iter().any(|c| c.id == client.id) {
-            return Err(node.wrong("id", format!("客户端 {} 重复了", client.id)));
+            return Err(node.wrong("id", Said::new("config.client_twice").with("id", client.id)));
         }
         config.clients.push(client);
     }
+    for node in root.rows("site")? {
+        config.sites.push(site(&node)?);
+    }
     let mut accounts = BTreeSet::new();
     for node in root.rows("upstream")? {
-        let channel = upstream(&node, cache, secret)?;
+        let channel = upstream(&node, &config, cache, secret)?;
         if config.channel(channel.id).is_some() {
-            return Err(node.wrong("id", format!("渠道编号 {} 重复了", channel.id)));
+            return Err(node.wrong("id", Said::new("config.channel_twice").with("id", channel.id)));
         }
         if let Some(twice) = channel.accounts.iter().find(|a| !accounts.insert(a.id)) {
-            let message = format!("账号编号 {} 重复了，所有渠道的账号编号都不能相同", twice.id);
-            return Err(node.wrong("account", message));
+            return Err(node.wrong("account", Said::new("config.account_twice").with("id", twice.id)));
         }
         config.channels.push(channel);
     }
-    config.channels.sort_by_key(|c| c.priority);
     for node in root.rows("model")? {
         let model = model(&node, &config.channels)?;
         if config.models.iter().any(|m| m.name == model.name) {
-            return Err(node.wrong("name", format!("模型 {} 重复了", model.name)));
+            return Err(node.wrong("name", Said::new("config.model_twice").with("name", model.name)));
         }
         config.models.push(model);
     }
     if let Some(all) = root.child("name")? {
         for (name, _) in all.table.iter() {
             let Some(node) = all.child(name)? else { continue };
-            node.known(&["pattern", "enabled"])?;
+            node.known(&["pattern", "enabled", "split"])?;
             let pattern = Some(node.text("pattern")?).filter(|pattern| !pattern.is_empty());
             if let Some(pattern) = &pattern {
                 names::compile(pattern).map_err(|why| node.wrong("pattern", why))?;
             }
             let enabled = node.flag("enabled")?.unwrap_or(true);
-            config.names.insert(name.to_owned(), NameConfig { pattern, enabled });
+            let split = node.flag("split")?.unwrap_or(true);
+            config.names.insert(name.to_owned(), NameConfig { pattern, enabled, split });
         }
     }
     if let Some(features) = root.child("feature")? {
@@ -524,8 +594,8 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             let settings = node.table.iter().filter(|(k, _)| !matches!(*k, "enabled" | "use"));
             let source = node.text("use")?;
             if !matches!(source.as_str(), "" | "builtin" | "dll") {
-                let message = format!("插件 {id} 的 use 不能是 {source}，可以写 builtin、dll，或去掉这一行");
-                return Err(node.wrong("use", message));
+                let say = Said::new("config.feature_use").with("id", id).with("source", source);
+                return Err(node.wrong("use", say));
             }
             let feature = FeatureConfig {
                 enabled: node.flag("enabled")?,
@@ -534,10 +604,8 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             };
             config.features.insert(id.to_owned(), feature);
         }
-        let headers = HeaderRules::from_feature(config.features.get("ft-headers"));
-        config.headers = headers.map_err(|e| features.wrong("ft-headers", e))?;
     }
-    let used = config.channels.iter().map(|c| c.id).chain(accounts).max().unwrap_or(0);
+    let used = config.channels.iter().map(|c| c.id).chain(config.sites.iter().map(|s| s.id)).chain(accounts).max().unwrap_or(0);
     config.next_id = config.next_id.max(used.saturating_add(1));
     Ok(config)
 }

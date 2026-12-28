@@ -7,11 +7,11 @@ use super::{Failure, Outcome, parse};
 use crate::App;
 use crate::config::EditError;
 use crate::plugins::PIN;
+use crate::said::Said;
 use crate::types::PluginView;
 
-pub(super) fn plugin_failed(why: String) -> Failure {
-    let en = format!("The plugin reported an error: {why}");
-    Failure::new(StatusCode::BAD_GATEWAY, "plugin", why, en)
+pub(super) fn plugin_failed(why: Said) -> Failure {
+    Failure::new(StatusCode::BAD_GATEWAY, "plugin", why)
 }
 
 fn find(app: &App, id: &str) -> Option<PluginView> {
@@ -28,11 +28,11 @@ pub(super) fn list(app: &App) -> Value {
 
 /// 外部插件要带上界面显示的 `sha256`。回答里的 `stopped` 不为空，就是启用了却没能运行。
 pub(super) fn enable(app: &App, id: &str, body: &Map<String, Value>) -> Outcome {
-    find(app, id).ok_or_else(|| Failure::missing("插件"))?;
+    find(app, id).ok_or_else(|| Failure::missing("error.plugin_missing"))?;
     let sha256 = body.get("sha256").and_then(Value::as_str);
     app.update(None, |draft| {
         let mut feature = draft.now.features.get(id).cloned().unwrap_or_default();
-        app.snapshot().plugins.approve(id, sha256, &mut feature).map_err(EditError::Invalid)?;
+        app.snapshot().plugins.approve(id, sha256, &mut feature).map_err(EditError::invalid)?;
         if let Some(pin) = feature.settings.get(PIN) {
             draft.set(&["feature", id, PIN], pin)?;
         }
@@ -42,19 +42,17 @@ pub(super) fn enable(app: &App, id: &str, body: &Map<String, Value>) -> Outcome 
 }
 
 pub(super) fn disable(app: &App, id: &str) -> Outcome {
-    find(app, id).ok_or_else(|| Failure::missing("插件"))?;
+    find(app, id).ok_or_else(|| Failure::missing("error.plugin_missing"))?;
     app.update(None, |draft| draft.set(&["feature", id, "enabled"], &false.into()))?;
     Ok(json!(find(app, id)))
 }
 
 /// 删掉外部文件和它的设置，表留着。还有同名的内置插件时，设置留给内置的用。
 pub(super) fn uninstall(app: &App, id: &str) -> Outcome {
-    let plugin = find(app, id).ok_or_else(|| Failure::missing("插件"))?;
+    let plugin = find(app, id).ok_or_else(|| Failure::missing("error.plugin_missing"))?;
     if plugin.form != "missing" {
-        app.snapshot().plugins.uninstall(id).map_err(|why| {
-            let en = format!("Could not uninstall: {why}");
-            Failure::new(StatusCode::CONFLICT, "plugin_file", why, en)
-        })?;
+        let removed = app.snapshot().plugins.uninstall(id);
+        removed.map_err(|why| Failure::new(StatusCode::CONFLICT, "plugin_file", why))?;
     }
     let builtin = find(app, id).is_some_and(|p| p.form == "builtin");
     app.update(None, |draft| {
@@ -89,14 +87,11 @@ pub(super) async fn accept_prices(app: &App, args: Value) -> Outcome {
     plugins.accept_prices(&args.to_string()).await.map_err(plugin_failed)
 }
 
-/// 防降智插件的几个固定地址，都转成它的按钮。插件没开时报错说明。
-pub(super) async fn guard(app: &App, name: &str, account: u32, mut args: Value) -> Outcome {
-    let fields = args.as_object_mut().ok_or_else(|| Failure::bad("正文要是一个 JSON 对象"))?;
-    fields.insert("account".into(), account.into());
+/// 防降智插件的账号清单，托盘在用。插件没开时报错说明。
+pub(super) async fn guard(app: &App) -> Outcome {
     let plugins = app.snapshot().plugins.clone();
-    let mut answer = plugins.action("codex-guard", name, &args.to_string()).await.map_err(plugin_failed)?;
+    let mut answer = plugins.action("codex-guard", "list", "{}").await.map_err(plugin_failed)?;
     // 「避开」的账号在没有别人可用时照样收请求。这要问选路，插件自己不知道。
-    // 用 `get_mut`：放回和检测的回答没有 `items`，下标写法会给它们添一个空的。
     if let Some(items) = answer.get_mut("items").and_then(Value::as_array_mut) {
         let avoided: Vec<u32> = items
             .iter()

@@ -1,6 +1,6 @@
 # 66 codex-guard：Codex 防降智
 
-**形态**：默认编译进来的插件，`pick`、`record`、`task`。取代 `probe`。总设计见 80 的 G 节，证据见 `docs/research/08-degradation.md`。
+**形态**：默认编译进来的插件，`pick`、`record`、`task`。取代 `probe`。总设计见 80 的 G 节，证据见 研究 08（已删，见 git 历史）。
 
 ## 状态机
 | 现在 | 事件 | 变成 |
@@ -27,7 +27,7 @@
 ## 接口
 定时任务每分钟一次，被动信号命中后的复测最多晚 60 秒。按预设登录建渠道时，接口里的 `preset` 写进配置要叫 `channel`。
 
-`GET /api/guard` 返回 `{items: [...]}`，`POST /api/guard/{账号}/check`、`POST /api/guard/{账号}/release`。插件没开时报错。
+`GET /api/guard` 返回 `{items: [...]}`，插件没开时报错。检测和放回走 `POST /api/plugins/codex-guard/action/{check,release}`。
 
 ## 复杂度
 选路 O(候选数 × 避开的账号数)，没有避开的账号时只看一眼空名单。

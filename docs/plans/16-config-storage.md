@@ -11,6 +11,9 @@ schema = 2
 [server]
 listen = "127.0.0.1:8417"
 replay_unknown = true          # 发出去却不知道结果时，换个地方再发一次
+sticky_minutes = 60            # 会话闲置多少分钟后不再固定账号，0 是关
+quota_percent = 95             # 账号额度用到百分之几就先用别的，0 是关
+retry_empty = false            # 空回复换一家重试，会再次收费
 [[client]]
 id = "default"
 key = "secret:client.default"
@@ -36,7 +39,7 @@ secret = "secret:account.7"
 name = "cheap"
 [[model.tier]]
 targets = [{ upstream = 1, model = "claude-haiku-x", weight = 1 }]
-[feature.ft-affinity]
+[feature.ft-cost]
 enabled = true
 ```
 用数字编号寻址，改名不影响日志和绑定。发现结果（端点、模型列表、余额）是缓存不是配置，放 `discovery.json`，删掉会重新探测。

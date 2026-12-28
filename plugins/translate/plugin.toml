@@ -11,8 +11,62 @@ converts = [
     "chat>responses", "chat>messages", "chat>gemini",
     "responses>chat", "responses>messages", "responses>gemini",
     "messages>chat", "messages>responses", "messages>gemini",
+    "gemini>chat", "gemini>responses", "gemini>messages",
     # 同协议：只去掉我们写进历史的签名标记。
     "messages>messages", "responses>responses", "gemini>gemini",
+]
+
+[text]
+losses_bad = { zh = "丢失列表读不懂：%{detail}", en = "Cannot read the list of losses: %{detail}" }
+tool_unrunnable = { zh = "工具 %{kind} 转换后没有人执行。换用原生渠道，或在协议转换的设置里选“去掉它继续”", en = "Nothing can run tool %{kind} after conversion. Use a native channel, or choose to drop it in the conversion settings" }
+quirk_bad = { zh = "渠道的怪癖%{detail}", en = "Channel quirk: %{detail}" }
+not_object = { zh = "正文不是 JSON 对象", en = "The body is not a JSON object" }
+stored_chat = { zh = "%{key} 指向原厂保存的对话，转不了", en = "%{key} points to a conversation stored by the vendor and cannot be converted" }
+no_input = { zh = "没有 input", en = "input is missing" }
+encrypted_history = { zh = "这段对话被原厂压缩成了密文，别家读不了。请新开对话，或换回原来的渠道", en = "The vendor compacted this conversation into ciphertext that others cannot read. Start a new one, or switch back to the original channel" }
+compact_responses = { zh = "这是让原厂压缩对话的请求，别家做不了。请换回支持 Responses 接口的渠道", en = "Only the vendor can compact a conversation. Switch back to a channel that takes Responses requests" }
+item_reference = { zh = "item_reference 指向原厂保存的内容，转不了", en = "item_reference points to content stored by the vendor and cannot be converted" }
+no_output = { zh = "上游的回复里没有 output", en = "The upstream reply has no output" }
+compact_messages = { zh = "这是让 Anthropic 压缩对话的请求，别家做不了。请换回支持 Messages 接口的渠道", en = "Only Anthropic can compact this conversation. Switch back to a channel that takes Messages requests" }
+no_messages = { zh = "没有 messages", en = "messages is missing" }
+mcp_servers = { zh = "mcp_servers 只有 Anthropic 能执行，转不了", en = "Only Anthropic can run mcp_servers; it cannot be converted" }
+cached_content = { zh = "cachedContent 指向 Google 保存的缓存，转不了", en = "cachedContent points to a cache stored by Google and cannot be converted" }
+candidate_count = { zh = "转换时不支持 candidateCount 大于 1", en = "candidateCount above 1 cannot be converted" }
+no_contents = { zh = "没有 contents", en = "contents is missing" }
+gemini_blocked = { zh = "Gemini 拒绝了这段输入：%{reason}", en = "Gemini rejected this input: %{reason}" }
+gemini_bad_call = { zh = "Gemini 写坏了工具调用：%{reason}", en = "Gemini produced a broken tool call: %{reason}" }
+no_candidates = { zh = "上游的回复里没有 candidates", en = "The upstream reply has no candidates" }
+n_above_one = { zh = "转换时不支持 n 大于 1", en = "n above 1 cannot be converted" }
+old_functions = { zh = "旧版的 functions 字段转不了，请改用 tools", en = "The old functions field cannot be converted; use tools" }
+no_choices = { zh = "上游的回复里没有 choices", en = "The upstream reply has no choices" }
+bad_json = { zh = "不是合法的 JSON：%{detail}", en = "Not valid JSON: %{detail}" }
+too_deep = { zh = "JSON 嵌套超过 %{max} 层", en = "JSON is nested more than %{max} levels" }
+late_arguments = { zh = "上游在工具调用结束之后又发来参数", en = "The upstream sent arguments after the tool call ended" }
+
+[[table]]
+columns = ["time_ms int", "request int", "seq int", "path text", "channel int", "model text"]
+key = ["request", "seq", "path"]
+keep_days = 90
+
+[[view]]
+slot = "request"
+label = { zh = "转换丢掉的字段", en = "Fields lost in conversion" }
+sql = "SELECT seq, path, model FROM ft_translate WHERE request = ?1 ORDER BY seq, path"
+columns = [
+    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "path", kind = "text", label = { zh = "字段", en = "Field" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "按字段计数", en = "By field" }
+sql = "SELECT path, count(DISTINCT request) AS n, group_concat(DISTINCT model) AS models, max(time_ms) AS last FROM ft_translate WHERE time_ms >= ?2 GROUP BY path ORDER BY n DESC, path LIMIT 200"
+columns = [
+    { key = "path", kind = "text", label = { zh = "字段", en = "Field" } },
+    { key = "n", kind = "number", label = { zh = "多少个请求", en = "Requests" } },
+    { key = "models", kind = "text", label = { zh = "发给哪些模型", en = "Models" } },
+    { key = "last", kind = "time", label = { zh = "最近一次", en = "Last" } },
 ]
 
 [[source]]
