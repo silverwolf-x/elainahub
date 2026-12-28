@@ -379,11 +379,7 @@ async fn route(engine: &Arc<Engine>, request: Request<Incoming>) -> Response<Bod
         page.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return page;
     }
-    let id = next_id();
-    let mut response = infer(engine, id, request).await;
-    // 日志里的编号，方便用户拿着报错去找那一条。
-    response.headers_mut().insert(HeaderName::from_static("x-elaina-request-id"), HeaderValue::from(id));
-    response
+    infer(engine, next_id(), request).await
 }
 
 pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: watch::Receiver<bool>) {
