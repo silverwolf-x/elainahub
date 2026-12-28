@@ -24,9 +24,11 @@ defaults:
     shell: bash
 
 jobs:
-  # main 的分支规则按名字要求这个检查通过。改名要连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。
+  # PR 上编译并传产物。合并进 dev 或 main 后依赖或编译环境变了，编同样的东西，把缓存存给之后的 PR。
+  # PR 只读得到自己目标分支和 main 的缓存，所以两边各存一份。刚从 main 开出来的 dev 不用再编。
+  # main 的分支规则按名字要求这个检查通过。改名要连仓库设置里的规则一起改；PR 不能加路径过滤，没跑就合不了。
   build:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !github.event.created
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -40,8 +42,10 @@ jobs:
       CARGO_BUILD_WARNINGS: deny
     steps:
       # 一个文件要匹配某条正向规则、又不匹配任何 ! 规则才算数。改名的文件新旧路径都算。
+      # 只在 PR 上有输出。别的事件里 != 'false' 成立，== 'true' 不成立，下面的条件靠这个区分。
       - uses: dorny/paths-filter@v4
         id: changes
+        if: github.event_name == 'pull_request'
         with:
           predicate-quantifier: some-with-excludes
           filters: |
@@ -53,33 +57,30 @@ jobs:
         run: |
           echo "::error::这个 PR 只改了文档。把它并进相关的功能 PR，不单独合并。"
           exit 1
-      # 下面的步骤别的任务也用，那里没有 changes，条件自然成立。
-      - &checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - &toolchain
         if: steps.changes.outputs.rust != 'false'
         uses: dtolnay/rust-toolchain@stable
-      # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，cache 任务才会重存。
+      # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，合并后才会重存。
       - &lock
         name: Resolve dependencies
         if: steps.changes.outputs.rust != 'false'
         run: cargo generate-lockfile
       # 只缓存依赖。本仓库的 crate 每次重编（cache-workspace-crates 默认 false），改了的代码不会用到旧产物。
-      # shared-key 让三个任务用同一份缓存。
+      # shared-key 让两个任务用同一份缓存。
       - &cache
         if: steps.changes.outputs.rust != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: build
           save-if: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' }}
-      - &build
-        name: Compile
+      - name: Compile
         if: steps.changes.outputs.rust != 'false'
         run: bash .github/scripts/check.sh job_build
       - uses: actions/upload-artifact@v7
-        if: steps.changes.outputs.rust != 'false'
+        if: steps.changes.outputs.rust == 'true'
         with:
           name: build
           path: dist/build
@@ -90,14 +91,14 @@ jobs:
       # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
       - &nsh
         name: Install NSH
-        if: steps.changes.outputs.ui != 'false'
+        if: steps.changes.outputs.ui == 'true' || github.ref_type == 'tag'
         uses: native-shell/setup-nsh@v1
       - &ui
         name: Package the UI
-        if: steps.changes.outputs.ui != 'false'
+        if: steps.changes.outputs.ui == 'true' || github.ref_type == 'tag'
         run: bash .github/scripts/ui.sh
       - uses: actions/upload-artifact@v7
-        if: steps.changes.outputs.ui != 'false'
+        if: steps.changes.outputs.ui == 'true'
         with:
           name: ui
           path: |
@@ -107,23 +108,8 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
-  # 合并进 dev 或 main 后，依赖或编译环境变了才跑：编一遍 PR 编的东西，rust-cache 在任务末尾存给之后的 PR 用。
-  # PR 只读得到自己目标分支和 main 的缓存，所以两边各存一份。刚从 main 开出来的 dev 不用再编。
-  cache:
-    if: contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' && !github.event.created)
-    runs-on: windows-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    env: *env
-    steps:
-      - *checkout
-      - *toolchain
-      - *lock
-      - *cache
-      - *build
-
   # 打标签时从头编发布版，建成草稿。本机测过便携版再公开。
+  # 不能并进 build：任务的权限不能按事件变，并了 PR 也会拿到 contents: write。
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: windows-latest
