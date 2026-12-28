@@ -71,11 +71,12 @@ export function Toaster() {
 
 function Stack(props: { layer: number }) {
   const insets = safeAreaInsets();
-  // 窄屏要让开底部导航（高 55）。
-  const lift = () => insets().bottom + (windowSize().width < 760 ? 67 : 20);
+  // 窄屏要让开底部导航（高 55）；抽屉和对话框里要让开底部按钮条。
+  const lift = () => insets().bottom + (props.layer || windowSize().width < 760 ? 67 : 20);
   return (
     <If when={layers().at(-1) === props.layer}>
-    <Overlay class="inset-x-0 bottom-0 items-center px-3" style={{ paddingBottom: lift() }}>
+    {/* 用 bottom 抬高，不用内边距：内边距那一块会挡住下面的导航和抽屉按钮。 */}
+    <Overlay class="inset-x-0 items-center px-3" style={{ bottom: lift() }}>
       <ToastStack placement="bottomCenter" closeOnEscape={props.layer === 0} class="w-96 max-w-full" onExpandedChange={(e) => expanded.set(e.expanded)} onCancel={() => {
         const newest = shown().filter((one) => one.status !== "ending").at(-1);
         if (newest) dismiss(newest.id);

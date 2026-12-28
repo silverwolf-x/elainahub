@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
-import { effect, signal, View, type ViewRef, windowSize } from "nsh";
+import { effect, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Detail as Full, getRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, IconButton, Label, Pill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, StreamPill, toast } from "../../ui";
 import { PluginViews } from "../plugins/Views";
-import { brandOf, cacheRate, converted, errorText, inputTotal, short, speedOf, Status, tagsOf, used } from "./cells";
+import { brandOf, cacheRate, converted, errorText, inputTotal, RESULT, short, speedOf, Status, tagsOf, used } from "./cells";
 import { all, open, opened, openSession, type Part, rows, session } from "./state";
 
 const COMPACTED = { get prompt() { return t("requests.by_client"); }, get remote() { return t("requests.by_vendor"); }, get inline() { return t("requests.by_vendor_inline"); } };
@@ -43,7 +43,8 @@ export function Detail() {
       if (opened()?.id === id) failed.set(why(error));
     }
   };
-  effect(() => { const now = opened(); if (now) void load(now.id, now.part); });
+  // 只跟 opened 走：load 里同步读到的别的信号不该让它重跑。
+  effect(() => { const now = opened(); if (now) untracked(() => void load(now.id, now.part)); });
   const row = (): Row | null => full() ?? all().find((one) => one.id === opened()?.id) ?? null;
   const step = (by: number) => {
     const next = rows()[rows().findIndex((one) => one.id === opened()?.id) + by];
@@ -79,16 +80,21 @@ export function Detail() {
             <Each of={changes(full())} key={(one) => one.title}>{(one) => <Changes title={one().title} note={one().note} list={one().list.filter((item) => `${item.name} ${item.before} ${item.after}`.toLowerCase().includes(find().toLowerCase()))} empty={one().list.length ? t("common.no_match") : t("requests.no_record")} />}</Each>
           </Section>
           <Section title={t("requests.tries")} note={full().tries.length > 1 ? t("requests.tried_n", { n: full().tries.length }) : full().result === "ok" ? t("requests.first_try") : ""} ref={(view) => (places.tries = view)}>
-            <Each of={full().tries} key={(one) => one.seq}>{(one) => (
+            <Each of={full().tries} key={(one) => one.seq}>{(one) => {
+              // 尝试没有自己的结果：后面还有一次的就是失败了，最后一次跟着整个请求。
+              const look = () => RESULT[one().seq === full().tries.at(-1)?.seq ? full().result : "error"];
+              return (
               <View class="border-b border-line"><View class="h-8 flex-row items-center gap-2"><Label text={String(one().seq)} size="xs" tone="muted" />
-                <View class="w-14"><StateMark icon={one().status >= 200 && one().status < 400 ? "ok" : "bad"} tone={one().status >= 200 && one().status < 400 ? "green" : "red"} text={one().status ? String(one().status) : t("requests.no_reply")} /></View>
+                <View class="w-14"><StateMark icon={look().icon} tone={look().tone} text={one().status ? String(one().status) : t("requests.no_reply")} /></View>
                 <Label grow text={[one().channel, one().account].filter(Boolean).join(" · ")} /><Pill text={say(one().why)} tip={t("requests.why_picked")} /><Amount kind="time" digits={1} int={3} value={one().duration_ms} /></View>
                 <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If></View>
-            )}</Each>
+              );
+            }}</Each>
             <Segments label={t("requests.split")} parts={full().result === "error" ? [{ key: "bad", size: 1, tone: "red" }] : full().ttft_ms == null ? [{ key: "all", size: 1, tone: "default" }] : [{ key: "wait", size: full().ttft_ms!, tone: "default" }, { key: "out", size: Math.max(0, full().duration_ms - full().ttft_ms!), tone: "blue" }]} />
             <Label size="xs" tone="muted" text={full().result === "error" ? t("requests.failed_after", { time: T.duration(full().duration_ms) }) : full().ttft_ms == null ? t("requests.whole", { time: T.duration(full().duration_ms) }) : t("requests.wait_out", { wait: T.duration(full().ttft_ms!), out: T.duration(Math.max(0, full().duration_ms - full().ttft_ms!)) })} />
           </Section>
-          <PluginViews slot="request" subject={full().id} />
+          {/* 花费下面核心自己画，计费插件那段不重复。 */}
+          <PluginViews slot="request" subject={full().id} skip="ft-cost" />
           <Section title={t("common.cost")} note={t("requests.cost_note")} tall={windowSize().height - 150} ref={(view) => (places.cost = view)}>
             <If when={used(full())} else={<Label tone="muted" text={t("requests.no_usage")} />}>
               <Each of={full().bill} key={(bill) => bill.seq}>{(bill) => (

@@ -23,7 +23,8 @@ let before: Record<string, string> = {};
 export function openSession(id: string) {
   if (session() === id) return leaveSession();
   if (!session()) before = query();
-  setQuery({ session: id });
+  // 时间范围跟着走，不然顶上会跳回“今天”。
+  setQuery({ range: query().range ?? "", since: query().since ?? "", until: query().until ?? "", session: id });
 }
 export const leaveSession = () => setQuery(before);
 export const clear = () => setQuery({ range: query().range ?? "", since: query().since ?? "", until: query().until ?? "", session: session() ?? "" });

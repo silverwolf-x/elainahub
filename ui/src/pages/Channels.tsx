@@ -7,7 +7,7 @@ import { complain, Amount, Brand, Button, type Column, Confirm, DataTable, Dialo
 import { brandOf, host, Left, leftOf, protocolsOf, troubleOf, STRATEGY, usable } from "./channels/cells";
 import { Add, AddOverlays } from "./channels/Add";
 import { Detail } from "./channels/Detail";
-import { busy, channels, type Edit, find, hear, load, place, phase, problem, recentOf, removeAll, run, save, test, testable, testAll, tests, today } from "./channels/state";
+import { busy, channels, type Edit, find, hear, load, loadToday, place, phase, problem, recentOf, removeAll, run, save, test, testable, testAll, tests, today } from "./channels/state";
 import { setQuery } from "../shell/routes";
 
 const narrow = () => windowSize().width < 760;
@@ -39,7 +39,7 @@ const table: Column<Channel>[] = [
   { key: "name", get title() { return t("common.channel"); }, width: 200, grow: 4, text: (row) => row.name,
     cell: (row) => <View class={`max-w-full min-w-0 flex-row items-center gap-2 ${row().enabled ? "" : "opacity-50"}`}><Brand name={brandOf(row())} /><Label strong text={row().name} tip={row().name} /></View>,
     second: (row) => <View class={`w-full min-w-0 flex-row items-center pl-6.5 ${row().enabled ? "" : "opacity-50"}`}><Trouble channel={row()} /></View> },
-  { key: "face", get title() { return t("common.api"); }, width: 288, text: (row) => protocolsOf(row).join(", "), cell: (row) => <View class="-ml-1.75"><Protocols list={protocolsOf(row())} /></View>,
+  { key: "face", get title() { return t("common.api"); }, width: 260, text: (row) => protocolsOf(row).join(", "), cell: (row) => <View class="-ml-1.75"><Protocols list={protocolsOf(row())} /></View>,
     second: (row) => <Label size="xs" tone="muted" text={row().discovery.models.length ? t("channels.models_n", { n: row().discovery.models.length }) : t("channels.no_models")} /> },
   { key: "accounts", get title() { return t("channels.accounts"); }, width: 72, align: "end", text: (row) => `${usable(row).length} / ${row.accounts.length}`,
     cell: (row) => <Label tone={!usable(row()).length ? "red" : usable(row()).length < row().accounts.length ? "yellow" : "default"} text={`${usable(row()).length} / ${row().accounts.length}`} tip={t("channels.usable_all")} /> },
@@ -47,7 +47,7 @@ const table: Column<Channel>[] = [
     second: (row) => <Label size="xs" tone="muted" text={row().accounts.some((one) => one.windows.length) ? t("channels.see_quota") : ""} /> },
   { key: "cost", get title() { return t("channels.cost_today"); }, width: 92, align: "end", text: (row) => String(usageOf(row)?.cost_usd ?? ""), press: seeRequests, hint: () => t("channels.see_requests"),
     cell: (row) => <Amount kind="money" digits={4} int={3} value={usageOf(row())?.cost_usd} />, second: (row) => <Label size="xs" tone="muted" text={usageOf(row()) ? t("channels.times_n", { n: T.count(usageOf(row())!.requests) }) : t("channels.no_requests")} /> },
-  { key: "rate", get title() { return t("common.cache_rate"); }, width: 64, align: "end", text: (row) => String(rate(row) ?? ""), press: seeRequests, hint: () => t("channels.see_requests"),
+  { key: "rate", get title() { return t("common.cache_rate"); }, width: 96, align: "end", text: (row) => String(rate(row) ?? ""), press: seeRequests, hint: () => t("channels.see_requests"),
     cell: (row) => <Amount kind="percent" digits={0} int={3} value={rate(row())} tone={rate(row()) == null ? "faint" : T.level.cache(rate(row())!)} /> },
   { key: "recent", get title() { return t("channels.recent"); }, width: 88, text: () => "", press: seeRequests, hint: () => t("channels.recent_hint"), cell: (row) => <Dots recent={recentOf(row())} />,
     second: (row) => <Label size="xs" tone="muted" text={usageOf(row())?.errors ? t("channels.failed_today", { n: usageOf(row())!.errors }) : ""} /> },
@@ -93,8 +93,8 @@ function Batch() {
         <SelectBar n={n()} onClear={() => picked.set([])}>
           <Button size="sm" icon="check" text={t("common.enable")} onPress={() => setAll("enabled", true, changed())} />
           <Button size="sm" icon="pause" text={t("common.disable")} onPress={() => setAll("enabled", false, changed())} />
-          <Select class="w-36" label={t("channels.pick")} value={null} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) setAll("strategy", value as Strategy, changed()); }} />
-          <Select class="w-40" label={t("channels.sticky")} value={null} options={[{ value: "on", text: t("common.enable") }, { value: "off", text: t("common.disable") }]} onChange={(value) => { if (value) setAll("sticky", value === "on", changed()); }} />
+          <Select class="w-44" label={t("channels.pick")} value={null} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) setAll("strategy", value as Strategy, changed()); }} />
+          <Select class="w-44" label={t("channels.sticky")} value={null} options={[{ value: "on", text: t("common.enable") }, { value: "off", text: t("common.disable") }]} onChange={(value) => { if (value) setAll("sticky", value === "on", changed()); }} />
           <Button size="sm" icon="proxy" text={t("channels.proxy")} onPress={() => ask("proxy")} />
           <Button size="sm" icon="priority" text={t("common.priority")} onPress={() => ask("priority")} />
           <Button size="sm" icon="test" text={t("common.test")} busy={busy().test_many} onPress={() => void run("test_many", () => testAll(chosen()))} />
@@ -141,7 +141,9 @@ export function ChannelsHead() {
 }
 
 export function Channels() {
+  // 事件流早就开着时收不到 open，进页要自己取。
   void load();
+  void loadToday();
   cleanup(listen(hear));
   const one = () => { const now = place(); return "id" in now ? find(now.id) : undefined; };
   return (

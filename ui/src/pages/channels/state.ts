@@ -119,15 +119,15 @@ export function save(edits: Edit[], text: string, undoable = true) {
   show(edits);
   const back = undoable && !old.some((one) => String(one.value).includes("•"));
   // 改回跟全局以后，生效值只有服务器知道。
-  const undo = async () => { if (await save(old, t("common.undone")) && old.some((one) => follows(one) && one.value === null)) await load(); };
+  const undo = async () => { if (await save(old, t("common.undone"), false) && old.some((one) => follows(one) && one.value === null)) await load(); };
   return commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), text, () => { show(old); void load(); }, back ? () => void undo() : undefined);
 }
 /** 渠道的先后就是配置里的先后，上面的先用。 */
-function arrange(ids: number[], text: string) {
+function arrange(ids: number[], text: string, undoable = true) {
   const old = channels().map((one) => one.id);
   const sort = (order: number[]) => channels.update((all) => all.slice().sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id)));
   sort(ids);
-  void commit({ upstream: ids }, text, () => sort(old), () => arrange(old, t("common.undone")));
+  void commit({ upstream: ids }, text, () => sort(old), undoable ? () => arrange(old, t("common.undone"), false) : undefined);
 }
 /** 把渠道往前或往后挪一位。 */
 export function move(id: number, by: -1 | 1) {

@@ -103,7 +103,7 @@ export const columns = (count: () => number): Column<Row>[] => [
   { key: "channel", get title() { return t("common.channel"); }, width: WIDTH.channel, grow: 2, text: (row) => row.channel || t("requests.no_channel"), press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => (
       <View class="w-full min-w-0 flex-row items-center gap-1.5">
-        <If when={row().client}><View class="shrink-0"><Tap label={only("client", row().client, row().client)} onPress={() => toggle("client", row().client)}><View class={SIZE.clientIcon}><Client name={row().client} /></View></Tap></View></If>
+        <If when={row().client && row().channel_id}><View class="shrink-0"><Tap label={only("client", row().client, row().client)} onPress={() => toggle("client", row().client)}><View class={SIZE.clientIcon}><Client name={row().client} /></View></Tap></View></If>
         <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Label size="xs" tone="muted" text={row().account} /></Tap></If>
       </View>
     ) },
@@ -121,7 +121,7 @@ export const columns = (count: () => number): Column<Row>[] => [
     press: (row) => (row.effort === null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort === null ? t("requests.effort_unknown") : only("effort", row.effort || "unset", row.effort || t("requests.unset_ones"))),
     // 没有药丸时第一行画 cell，和别的列同一条基线。
     cell: (row) => <Label tone="faint" text={row().usage.reasoning ? "" : "–"} />,
-    second: (row) => <If when={row().usage.reasoning}><Metric icon="reasoning" label={t("requests.reasoning_tokens")} text={digits(row().usage.reasoning)} /></If> },
+    second: (row) => <If when={row().usage.reasoning}><View class={PILL_HANG}><Metric icon="reasoning" label={t("requests.reasoning_tokens")} text={digits(row().usage.reasoning)} /></View></If> },
   { key: "protocol", get title() { return t("common.api"); }, width: WIDTH.protocol, grow: 1, text: (row) => row.protocol, pills: (row) => [protocolPill(row.protocol), ...(row.transport === "ws" ? [{ text: "WS", tip: "WebSocket" }] : [])],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => <If when={converted(row())}><View class="flex-row items-center gap-1.5"><Icon name="to" size="sm" tone="muted" label={t("requests.upstream_uses")} /><ProtocolPill protocol={row().upstream_protocol!} /></View></If> },

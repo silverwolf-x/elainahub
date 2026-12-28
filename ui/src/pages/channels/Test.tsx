@@ -45,13 +45,16 @@ export function FullTest(props: { channel: Channel; account?: Account }) {
   return <Button text={t("common.test")} icon="test" variant="primary" busy={testing(id())} tip={t("channels.fp_tip")} onPress={() => void fullTest(props.channel, props.account)} />;
 }
 
+/** 没测也占一行：按下“测试”时进度行填进来，下面不跳。 */
 export function TestResult(props: { id: string }) {
   return (
-    <If when={runs()[props.id]}>{(run) => (
-      <View class="gap-1">
-        <If when={run().step > 0}><Label size="xs" tone="muted" text={run().step === 1 ? t("channels.fp_step1") : t("channels.fp_step2")} /></If>
-        <Each of={run().lines} key={(one) => one}>{(one) => <Label wrap text={one()} />}</Each>
-      </View>
-    )}</If>
+    <View class="min-h-4 gap-1">
+      <If when={runs()[props.id]}>{(run) => (
+        <>
+          <Each of={run().lines} key={(one) => one}>{(one) => <Label wrap text={one()} />}</Each>
+          <If when={run().step > 0}><Label size="xs" tone="muted" text={run().step === 1 ? t("channels.fp_step1") : t("channels.fp_step2")} /></If>
+        </>
+      )}</If>
+    </View>
   );
 }

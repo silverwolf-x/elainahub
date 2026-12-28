@@ -29,8 +29,8 @@ function Name(props: { row: Group }) {
 const number = (key: string, title: string, kind: "money" | "count" | "tokens" | "percent" | "time" | "speed", value: (row: Group) => number | null, width: number): Column<Group> =>
   ({ key, title, width, grow: 1, text: (row) => String(value(row) ?? ""), sort: value, amount: { kind, value } });
 const columns = (): Column<Group>[] => [
-  { key: "rank", title: "#", width: 72, text: (row) => `${row.rank} ${moved(row)}`, sort: (row) => row.rank, hint: () => t("board.rank_hint") },
-  { key: "name", get title() { return t("common.name"); }, width: 220, text: title, sort: title, cell: (row) => <Name row={row()} /> },
+  { key: "rank", title: "#", width: 56, text: (row) => `${row.rank} ${moved(row)}`, sort: (row) => row.rank, hint: () => t("board.rank_hint") },
+  { key: "name", get title() { return t("common.name"); }, width: 196, text: title, sort: title, cell: (row) => <Name row={row()} /> },
   number("cost", t("common.cost"), "money", cost, 110),
   number("share", t("board.share"), "percent", share, 84),
   { key: "change", get title() { return t("board.change"); }, width: 84, grow: 1, align: "end", text: (row) => { const v = change(row); return v === null ? "–" : `${arrow(v)} ${Math.round(Math.abs(v) * 100)}%`; }, sort: change },
