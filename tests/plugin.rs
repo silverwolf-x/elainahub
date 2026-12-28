@@ -29,7 +29,7 @@ fn build_dll() -> PathBuf {
         .status()
         .expect("cargo");
     assert!(status.success());
-    Path::new(env!("CARGO_TARGET_TMPDIR")).parent().expect("target").join("debug/sample.dll")
+    Path::new(super::TMP).parent().expect("target").join("debug/sample.dll")
 }
 
 fn headers(all: &[(&'static str, &str)]) -> HeaderMap {
@@ -74,7 +74,7 @@ fn page(plugins: &Plugins) -> PluginView {
 }
 
 fn run(form: &str, dll: &Path, secrets: &Arc<Secrets>) -> String {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("plugin-{form}-{}", std::process::id()));
+    let dir = Path::new(super::TMP).join(format!("plugin-{form}-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("plugins")).expect("dir");
     if form == "dll" {
         std::fs::copy(dll, dir.join("plugins/sample.dll")).expect("copy");

@@ -41,7 +41,7 @@ jobs:
           # 只有完整运行才出便携包。
           read -r run id < <(gh api "$api/artifacts?name=elainahub-portable-x64.zip&per_page=100" |
             jq -r '[.artifacts[] | select(if env.RUN == "" then .workflow_run.head_branch == env.GITHUB_REF_NAME else (.workflow_run.id | tostring) == env.RUN end)][0] | "\(.workflow_run.id // "") \(.id // "")"' | tr -d '\r')
-          [ -n "$id" ] || { echo "::error::没有便携包，先运行 gh workflow run build.yml --ref $GITHUB_REF_NAME -f full=true -f lto=fat"; exit 1; }
+          [ -n "$id" ] || { echo "::error::没有便携包，先运行 gh workflow run build.yml --ref $GITHUB_REF_NAME -f full=true"; exit 1; }
           echo "产物来自 build 运行 $run" | tee -a "$GITHUB_STEP_SUMMARY"
           mkdir -p "$RUNNER_TEMP/app" "$RUNNER_TEMP/out"
           gh api "$api/artifacts/$id/zip" > "$RUNNER_TEMP/portable.zip"

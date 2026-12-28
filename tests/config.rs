@@ -163,7 +163,7 @@ fn kill_while_saving(lane: u64, dir: &Path, old: &str) {
     start(dir).shutdown();
     for kill in (0..KILLS).map(|k| k * LANES + lane) {
         let mut child = Command::new(std::env::current_exe().expect("exe"))
-            .args(["--exact", "upgrade_from_v01_and_survive_kills_while_saving"])
+            .args(["--exact", "it::config::upgrade_from_v01_and_survive_kills_while_saving"])
             .env(CHILD, dir)
             .stdout(Stdio::null())
             .spawn()
