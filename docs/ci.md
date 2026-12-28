@@ -7,9 +7,9 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 | 触发 | 任务 | 做什么 |
 |---|---|---|
 | 发往 `dev` 或 main 的 PR | `guard` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
-| 合并进 `dev` 或 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml`、`check.sh` 或 `toolchain.sh` | `cache` | 编同样的东西，存缓存，删旧的 |
-| 手动，在 main 上，`-f refresh=true` | `cache` | 换成最新的工具链和依赖，从头编后存缓存 |
-| 标签 `v*` | `release` | 核对标签、版本和发布说明，打包界面，从头编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
+| 合并进 `dev` 或 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `cache` | 编同样的东西，存缓存 |
+| 手动，在 `dev` 或 main 上 | `cache` | 编同样的东西，缓存名变了才存 |
+| 标签 `v*` | `release` | 核对标签、版本和发布说明，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
 - main 的分支规则要求名叫 `guard` 的检查通过，所以它不能改名，也不能加路径过滤。PR 的最后一个提交不要写 `[skip ci]`。
 - `guard` 按 PR 改到的文件分流：只改 `ui/` 和文档时不恢复 Rust 缓存、不跑 cargo；改了 `ui/`、`ci.yml` 或 `ui.sh` 才打包界面（`ui.sh`：`nsh check`、`build`、`test`、`package --target web`，打包时 `CARGO=none`）。NSH 用官方的 `native-shell/setup-nsh` 装最新正式版。
@@ -31,9 +31,11 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 
 格式、clippy、一个插件都不带的编译、托盘和面板、安装包的安装和升级。外部插件 DLL（`sample` 除外）和发布版主程序要到打标签时才编。
 
-## 缓存
+## 公用动作和缓存
 
-`target-` 存 `target/` 和依赖下载，只留 PR 编译用得到的。`stable-` 存工具链和 `Cargo.lock`，只有 `refresh` 后才换。只有 `cache` 任务存。细节看 `.github/scripts/check.sh` 的注释。缓存丢了照常从头编，手动跑 `gh workflow run ci.yml --ref main -f refresh=true` 补上。
+检出、工具链、依赖缓存、分流分别是 `actions/checkout`、`dtolnay/rust-toolchain@stable`、`Swatinem/rust-cache`、`dorny/paths-filter`。工具链和依赖每次取最新版。只缓存依赖，本仓库的 crate 每次重编；cargo 按内容判断新旧（`-Zchecksum-freshness`）还只有 nightly 有。
+
+只有 `cache` 任务存缓存。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
 
 ## 发布版的编法
 
@@ -41,7 +43,7 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 
 ## 发新版
 
-1. 跑 `gh workflow run ci.yml --ref main -f refresh=true`，换成最新的工具链和依赖。没变绿先修。
+1. 跑 `gh workflow run ci.yml --ref main`，确认最新的工具链和依赖编得过。没变绿先修。
 2. 合并版本号和 `docs/releases/标签名.md`。
 3. 给这个提交打标签，等 `release` 建出草稿。
 4. 下载草稿里的便携包，解到项目的 `tmp/` 里在本机测，测完删掉。
