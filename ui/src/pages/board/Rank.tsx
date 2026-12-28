@@ -23,18 +23,20 @@ function Name(props: { row: Group }) {
     </If>
   );
 }
-const number = (key: string, title: string, kind: "money" | "count" | "tokens" | "percent", value: (row: Group) => number | null, width: number): Column<Group> =>
-  ({ key, title, width, text: (row) => String(value(row) ?? ""), sort: value, amount: { kind, value } });
+const number = (key: string, title: string, kind: "money" | "count" | "tokens" | "percent" | "time" | "speed", value: (row: Group) => number | null, width: number): Column<Group> =>
+  ({ key, title, width, grow: 1, text: (row) => String(value(row) ?? ""), sort: value, amount: { kind, value } });
 const COLUMNS: Column<Group>[] = [
   { key: "rank", title: "#", width: 72, text: (row) => `${row.rank} ${moved(row)}`, sort: (row) => row.rank, hint: () => "名次和上一个同样长的时段比" },
-  { key: "name", title: "名称", width: 200, grow: 2, text: (row) => row.name, sort: (row) => row.name, cell: (row) => <Name row={row()} /> },
+  { key: "name", title: "名称", width: 220, text: (row) => row.name, sort: (row) => row.name, cell: (row) => <Name row={row()} /> },
   number("cost", "花费", "money", (row) => row.cost, 110),
   number("share", "占比", "percent", share, 84),
-  { key: "change", title: "环比", width: 84, align: "end", text: (row) => { const v = change(row); return v === null ? "–" : `${arrow(v)} ${Math.round(Math.abs(v) * 100)}%`; }, sort: change },
+  { key: "change", title: "环比", width: 84, grow: 1, align: "end", text: (row) => { const v = change(row); return v === null ? "–" : `${arrow(v)} ${Math.round(Math.abs(v) * 100)}%`; }, sort: change },
   number("requests", "请求", "count", (row) => row.requests, 80),
   number("tokens", "Token", "tokens", tokens, 90),
   number("cache", "缓存率", "percent", cache, 84),
   { ...number("ok", "成功率", "percent", okRate, 84), press: (row) => toRequests({ [dim()]: row.id, ...(row.errors ? { result: "error" } : {}) }), hint: (row) => (row.errors ? "看失败的请求" : "看这些请求") },
+  number("first", "首字", "time", (row) => row.ttft, 84),
+  number("speed", "t/s", "speed", (row) => row.speed, 84),
 ];
 
 export function Rank() {

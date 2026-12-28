@@ -19,8 +19,9 @@ export const dim = signal<Dim>("model");
 /** 在图上点中的那一天（当天零点）。 */
 export const day = signal<number | null>(null);
 
-export interface Sum { requests: number; errors: number; input: number; cacheRead: number; output: number; cost: number; unpriced: number }
-export const zero = (): Sum => ({ requests: 0, errors: 0, input: 0, cacheRead: 0, output: 0, cost: 0, unpriced: 0 });
+/** first*、speed* 由每行的平均值还原，只是近似：接口不给首字和速度各算了几个请求。 */
+export interface Sum { requests: number; errors: number; input: number; cacheRead: number; output: number; cost: number; unpriced: number; firstSum: number; firstN: number; speedTokens: number; speedSeconds: number }
+export const zero = (): Sum => ({ requests: 0, errors: 0, input: 0, cacheRead: 0, output: 0, cost: 0, unpriced: 0, firstSum: 0, firstN: 0, speedTokens: 0, speedSeconds: 0 });
 function add(into: Sum, row: UsageRow, sign = 1) {
   const u = row.usage;
   into.requests += sign * row.requests;
@@ -30,12 +31,16 @@ function add(into: Sum, row: UsageRow, sign = 1) {
   into.output += sign * u.output;
   into.cost += sign * (row.cost_usd ?? 0);
   into.unpriced += sign * (row.unpriced ?? 0);
+  if (row.ttft_ms != null) { const n = Math.max(1, row.requests - row.errors); into.firstSum += sign * row.ttft_ms * n; into.firstN += sign * n; }
+  if (row.tokens_per_s) { into.speedTokens += sign * u.output; into.speedSeconds += (sign * u.output) / row.tokens_per_s; }
 }
+export const firstOf = (s: Sum) => (s.firstN > 0 ? s.firstSum / s.firstN : null);
+export const speedOf = (s: Sum) => (s.speedSeconds > 0 ? s.speedTokens / s.speedSeconds : null);
 export const valueOf = (s: Sum, m: Metric) => (m === "cost" ? s.cost : m === "count" ? s.requests : s.input + s.output);
 export const show = (value: number, m: Metric) => (m === "cost" ? T.money(value) : m === "count" ? T.count(value) : T.tokens(value));
 
 export interface Bucket extends Sum { at: number; label: string }
-export interface Group extends Sum { id: string; name: string; before: Sum | null; rank: number; move: number | null }
+export interface Group extends Sum { id: string; name: string; before: Sum | null; rank: number; move: number | null; ttft: number | null; speed: number | null }
 
 const midnight = (at = Date.now()) => new Date(at).setHours(0, 0, 0, 0);
 /** 用日历加减，夏令时那天也落在零点。 */
@@ -63,13 +68,25 @@ export const accounts = signal<{ channel: number; channelName: string; account: 
 /** 接口只有开始时间：某一段 = 从段首到现在 减 从段尾到现在。 */
 async function between(by: UsageBy, from: number, to: number) {
   const [all, later] = await Promise.all([getUsage(by, from), to < Date.now() ? getUsage(by, to) : { items: [] as UsageRow[] }]);
-  const out = new Map<string, Sum & { name: string }>();
-  for (const row of all.items) { const one = { ...zero(), name: row.name }; add(one, row); out.set(row.key, one); }
-  for (const row of later.items) { const one = out.get(row.key); if (one) add(one, row, -1); }
+  const out = new Map<string, Sum & { name: string; ttft: number | null; speed: number | null }>();
+  for (const row of all.items) { const one = { ...zero(), name: row.name, ttft: row.ttft_ms, speed: row.tokens_per_s }; add(one, row); out.set(row.key, one); }
+  // 平均值减不出来：段尾之后还有请求的组，首字和速度留空。接口有了结束时间就删掉 later。
+  for (const row of later.items) { const one = out.get(row.key); if (one) { add(one, row, -1); one.ttft = one.speed = null; } }
   for (const [key, one] of out) if (!one.requests) out.delete(key);
   return out;
 }
 const ranked = (map: Map<string, Sum>) => [...map].sort((a, b) => b[1].cost - a[1].cost || b[1].requests - a[1].requests);
+
+/** 名次定下后不随实时数字换行，切换范围、维度、日期或点刷新才重排。 */
+let held = { key: "", ids: [] as string[] };
+export function refresh() { held = { key: "", ids: [] }; void load(); }
+function steady<V extends Sum>(key: string, map: Map<string, V>) {
+  const sorted = ranked(map) as [string, V][];
+  const at = new Map((held.key === key ? held.ids : []).map((id, i) => [id, i]));
+  sorted.sort((a, b) => (at.get(a[0]) ?? at.size) - (at.get(b[0]) ?? at.size));
+  held = { key, ids: sorted.map(([id]) => id) };
+  return sorted;
+}
 
 let turn = 0;
 /** 时间 O(小时行数 + 组数 log 组数)，空间 O(天数 + 组数)。 */
@@ -77,6 +94,7 @@ export async function load() {
   const mine = ++turn;
   const { from, to, prev } = span();
   const by = BY[dim()];
+  const order = `${range()}|${day()}|${dim()}`;
   if (phase() === "failed") phase.set("loading");
   try {
     const year = shift(midnight(), -370);
@@ -115,10 +133,11 @@ export async function load() {
     batch(() => {
       hours.set(all.items); days.set(list); buckets.set(bars); totals.set(total); previous.set(last?.requests ? last : null);
       timing.set(stats.stats ?? null);
-      groups.set(ranked(now).map(([id, one], i) => {
-        const sum = one as Sum & { name: string };
+      // 账号默认都叫“账号 1”，带上渠道名才分得清。
+      const owner = new Map(by === "account" ? state.channels.flatMap((c) => c.accounts.map((a) => [String(a.id), c.name] as const)) : []);
+      groups.set(steady(order, now).map(([id, sum], i) => {
         const old = places.get(id);
-        return { ...sum, id, name: sum.name || id || "没有名字", before: before?.get(id) ?? null, rank: i + 1, move: old ? old - i - 1 : null };
+        return { ...sum, id, name: [sum.name || id || "没有名字", owner.get(id)].filter(Boolean).join(" · "), before: before?.get(id) ?? null, rank: i + 1, move: old ? old - i - 1 : null };
       }));
       accounts.set(state.channels.flatMap((c) => c.accounts.map((account) => ({ channel: c.id, channelName: c.name, account }))));
       phase.set("ready");

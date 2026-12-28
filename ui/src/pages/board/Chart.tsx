@@ -47,28 +47,40 @@ export function Trend() {
 }
 
 const SHADE = ["bg-track", "bg-info opacity-25", "bg-info opacity-50", "bg-info opacity-75", "bg-info"];
-/** 最近一年，一列一周，周一在上。 */
+/** 深浅代表多少。 */
+export function Legend() {
+  return (
+    <View class="flex-row items-center gap-1">
+      <Text class="text-xs text-muted-foreground">少</Text>
+      <Each of={SHADE} key={(one) => one}>{(one) => <View class={`size-3.25 rounded-sm ${one()}`} />}</Each>
+      <Text class="text-xs text-muted-foreground">多</Text>
+    </View>
+  );
+}
+
+/** 最近一年，一列一周，周一在上，铺满卡片。 */
 export function Heat(props: { weeks: number }) {
   const peak = () => Math.max(1e-9, ...days().map((one) => valueOf(one, metric())));
   const weeks = () => {
     const first = days()[0];
     if (!first) return [];
     const cells: (Bucket | null)[] = [...Array<null>((new Date(first.at).getDay() + 6) % 7).fill(null), ...days()];
-    const out = Array.from({ length: Math.ceil(cells.length / 7) }, (_, i) => ({ id: i, list: cells.slice(i * 7, i * 7 + 7) }));
+    // 不足一周的地方补空位，最后一列和别的列一样高。
+    const out = Array.from({ length: Math.ceil(cells.length / 7) }, (_, i) => ({ id: i, list: Array.from({ length: 7 }, (_, d) => ({ d, cell: cells[i * 7 + d] ?? null })) }));
     return out.slice(-props.weeks);
   };
   const shade = (one: Bucket) => SHADE[valueOf(one, metric()) > 0 ? Math.ceil((valueOf(one, metric()) / peak()) * 4) : 0];
   return (
-    <View class="flex-row justify-start gap-0.75 p-4">
+    <View class="flex-row gap-0.75 p-4">
       <Each of={weeks()} key={(week) => week.id}>
         {(week) => (
-          <View class="gap-0.75">
-            <Each of={week().list} key={(one) => one?.at ?? 0}>
+          <View class="min-w-0 flex-1 gap-0.75">
+            <Each of={week().list} key={(one) => one.cell?.at ?? -one.d - 1}>
               {(one) => (
-                <If when={one()} else={<View class="size-3.25" />}>
+                <If when={one().cell} else={<View class="w-full aspect-square rounded-sm border border-line" />}>
                   {(cell) => (
-                    <ChartPress class="rounded-sm" label={`${cell().label} ${show(valueOf(cell(), metric()), metric())}`} tip={() => <Tip row={cell()} />} onPress={() => openDay(cell().at)}>
-                      <View class={`size-3.25 rounded-sm ${shade(cell())}`} />
+                    <ChartPress class="w-full rounded-sm" label={`${cell().label} ${show(valueOf(cell(), metric()), metric())}`} tip={() => <Tip row={cell()} />} onPress={() => openDay(cell().at)}>
+                      <View class={`w-full aspect-square rounded-sm ${shade(cell())}`} />
                     </ChartPress>
                   )}
                 </If>
