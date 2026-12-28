@@ -143,19 +143,22 @@ impl Plugin for Fingerprint {
         let model = args["model"].as_str().unwrap_or_default();
         let verdict = verdict(model, &ranked);
         let int = |key: &str| args[key].as_i64().unwrap_or_default();
-        out.row(
-            "",
-            &[
-                Value::Int(view.now_ms),
-                Value::Int(int("channel")),
-                Value::Int(int("account")),
-                Value::Text(model.into()),
-                Value::Int(valid.into()),
-                Value::Text(first.into()),
-                Value::Text(ranking.as_str().into()),
-                Value::Text(verdict.into()),
-            ],
-        );
+        // 上游报错、一份回答都用不了时没有结论，不盖掉上一次的。
+        if valid > 0 {
+            out.row(
+                "",
+                &[
+                    Value::Int(view.now_ms),
+                    Value::Int(int("channel")),
+                    Value::Int(int("account")),
+                    Value::Text(model.into()),
+                    Value::Int(valid.into()),
+                    Value::Text(first.into()),
+                    Value::Text(ranking.as_str().into()),
+                    Value::Text(verdict.into()),
+                ],
+            );
+        }
         out.result(&json!({ "valid": valid, "top": ranked, "verdict": verdict }).to_string());
         Ok(())
     }

@@ -1,4 +1,5 @@
 //! 在 TOML 原文上改字段。没碰到的字节，包括注释、空行和换行符，原样保留。
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value as Json;
@@ -88,8 +89,7 @@ pub(crate) struct Draft {
 
 impl Draft {
     pub(super) fn new(text: &str, cache: &Cache, now: Arc<Config>) -> Result<Draft, EditError> {
-        let doc = text.trim_start_matches('\u{feff}').parse::<DocumentMut>();
-        let doc = doc.map_err(|e| EditError::Invalid(Said::new("config.toml").with("detail", e.message())))?;
+        let doc = parse(text)?;
         Ok(Draft { next_id: now.next_id, now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
     }
 
@@ -153,6 +153,47 @@ impl Draft {
         Ok(())
     }
 
+    /// 把删掉的渠道（有 `owner` 时是那个渠道的账号）按一份备份原样放回原来的位置，已经在的不动。
+    /// 备份里不全时什么都不改，回 `false`。`dropped` 是删渠道时丢掉的探测结果。时间 O(备份字节数)。
+    pub(crate) fn put_back(
+        &mut self,
+        (owner, ids): (Option<u32>, &BTreeSet<u32>),
+        backup: &str,
+        dropped: &Cache,
+    ) -> Result<bool, EditError> {
+        let mut old = parse(backup)?;
+        let Some(old) = siblings(&mut old, owner)? else { return Ok(false) };
+        let Some(all) = siblings(&mut self.doc, owner)? else { return Ok(false) };
+        let here: BTreeSet<u32> = all.iter().filter_map(number).collect();
+        let there: BTreeSet<u32> = old.iter().filter_map(number).collect();
+        if !ids.iter().all(|id| here.contains(id) || there.contains(id)) {
+            return Ok(false);
+        }
+        // 放在备份里它后面第一个还在的前面，没有就放最后。
+        let (mut before, mut waiting) = (BTreeMap::new(), Vec::new());
+        for table in old.iter() {
+            let Some(id) = number(table) else { continue };
+            if here.contains(&id) {
+                before.insert(id, std::mem::take(&mut waiting));
+            } else if ids.contains(&id) {
+                waiting.push(table.clone());
+            }
+        }
+        let mut tables: Vec<Table> = Vec::new();
+        for table in std::mem::take(all) {
+            tables.extend(number(&table).and_then(|id| before.remove(&id)).unwrap_or_default());
+            tables.push(table);
+        }
+        tables.append(&mut waiting);
+        tables.iter_mut().for_each(unplace);
+        *all = tables.into_iter().collect();
+        if owner.is_none() {
+            let found = ids.iter().filter(|id| !here.contains(id)).filter_map(|id| Some((*id, dropped.get(id)?.clone())));
+            self.cache.extend(found);
+        }
+        Ok(true)
+    }
+
     /// 渠道地址改了，原来在旧地址（同协议、主机、端口）上的手写接口跟着搬到新地址，路径不变：
     /// 不然请求和密钥还发往旧地址。在别处的手写接口不动。时间 O(渠道数²)，只在改配置时跑。
     pub(crate) fn follow_address(&mut self) -> Result<(), EditError> {
@@ -200,6 +241,23 @@ impl Draft {
         let text = weave(&self.text, &self.doc.to_string());
         Ok(prepare(&text, self.cache, self.secrets, secrets)?)
     }
+}
+
+fn parse(text: &str) -> Result<DocumentMut, EditError> {
+    let doc = text.trim_start_matches('\u{feff}').parse::<DocumentMut>();
+    doc.map_err(|e| EditError::Invalid(Said::new("config.toml").with("detail", e.message())))
+}
+
+/// 渠道和账号的编号。
+fn number(table: &Table) -> Option<u32> {
+    table.get("id")?.as_integer()?.try_into().ok()
+}
+
+/// 全部渠道，或者 `owner` 这个渠道的全部账号；没有这个渠道是 `None`。
+fn siblings(doc: &mut DocumentMut, owner: Option<u32>) -> Result<Option<&mut ArrayOfTables>, EditError> {
+    let all = entries(doc.as_table_mut(), "upstream")?;
+    let Some(owner) = owner else { return Ok(Some(all)) };
+    all.iter_mut().find(|table| number(table) == Some(owner)).map(|table| entries(table, "account")).transpose()
 }
 
 /// `协议://主机:端口` 这一段；不是网址就是空串。

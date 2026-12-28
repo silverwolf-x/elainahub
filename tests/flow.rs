@@ -276,6 +276,9 @@ fn failover_stream_usage_and_restart() {
     for id in [&first["id"], &second["id"]] {
         api.set(&gateway, &format!("/upstream/{id}/aliases"), &json!({"my-alias": "real-model"}));
     }
+    // 删掉再撤销：先后、别名、密钥和探测结果都要原样回来，下面的请求才会先走它再换路。
+    api.set(&gateway, &format!("/upstream/{}", first["id"]), &json!(null));
+    api.admin(&gateway, "POST", "/api/config/undelete", json!({"ids": [first["id"]]}));
     let key =
         api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"].as_str().expect("key").to_owned();
 

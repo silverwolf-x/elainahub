@@ -10,6 +10,7 @@
 |---|---|
 | `GET /api/state` | 一次拿全：渠道、账号状态、客户端、模型、插件、统计、提示横幅。带 `revision` |
 | `PATCH /api/config` | `{revision, set: {路径: 值}}`，改任意配置字段。冲突 409 |
+| `POST /api/config/undelete` | 撤销删除，`{channel?, ids}` |
 | `GET /api/config/backups`、`POST .../{n}/restore` | 备份与回滚 |
 | `POST /api/try` | `{channel_id, account_id?, model?, hidden?}`，测模型指纹：发 3 个真实请求，`hidden` 是再发一句 hi 量隐藏提示词。没写模型就挑最便宜的。回 `{account, model, valid, verdict, top, error, hidden}`，上游出错也回 200，原因在 `error` |
 | `POST /api/discover`、`POST /api/upstreams` | 探测；新建渠道 |

@@ -1,4 +1,4 @@
-import { cleanup, colorScheme, effect, type JSX, lifecycle, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { cleanup, colorScheme, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
 import { adminToken, followHello, locked, redeem, restore, signIn, version, why } from "../api";
@@ -8,7 +8,6 @@ import { RequestsHead } from "../pages/Requests";
 import { BoardHead } from "../pages/Board";
 import { ModelsHead } from "../pages/Models";
 import { ChannelsHead, ChannelsTitle } from "../pages/Channels";
-import { flush } from "../pages/channels/state";
 import { Button, Card, Field, Icon, IconButton, Page, TextField, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { Banners } from "./Banners";
@@ -108,8 +107,6 @@ export function Shell() {
   const at = (id: string) => route().page === id;
   effect(() => { if (ready() && login()) void enter(); });
   cleanup(followHello());
-  // 页面藏起来或关掉以后计时器不一定还走，等着删的现在就删。
-  effect(() => { if (lifecycle() === "background") flush(); });
   cleanup(followPlugins());
   return (
     <View class="flex-1 bg-background">
