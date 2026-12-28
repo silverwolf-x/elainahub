@@ -28,7 +28,7 @@ const seeRequests = (channel: Channel) => { go("requests"); setQuery({ channel: 
 const flip = (channel: Channel, on: boolean) => void save([{ channel: channel.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: channel.name }));
 
 function Trouble(props: { channel: Channel }) {
-  return <If when={troubleOf(props.channel)} else={<Label size="xs" tone="muted" text={host(props.channel.base_url) || t("channels.official_url")} />}>{(one) => <StateMark icon={one().icon} tone={one().tone} text={one().text} tip={one().note || undefined} />}</If>;
+  return <If when={troubleOf(props.channel)} else={<Label size="xs" tone="muted" text={host(props.channel.base_url) || t("channels.official_url")} tip={host(props.channel.base_url) || t("channels.official_url")} />}>{(one) => <StateMark icon={one().icon} tone={one().tone} text={one().text} tip={one().note || undefined} />}</If>;
 }
 /** 列表里的测试：图标就是结果，悬停看原话。 */
 function Try(props: { channel: Channel }) {

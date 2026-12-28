@@ -35,7 +35,7 @@ export function Banners() {
           {(one) => (
             <View role={one().level === "error" ? "alert" : "status"} class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-card px-3 py-1.5">
               <StateMark icon={one().level === "error" ? "bad" : "warn"} tone={one().level === "error" ? "red" : one().level === "warn" ? "yellow" : "blue"} text="" />
-              <Label text={say(one().say)} grow />
+              <Label text={say(one().say)} grow wrap />
               <If when={place(one()) && place(one()) !== route().page}><Button size="sm" text={t(`nav.${place(one())}`)} onPress={() => go(place(one()))} /></If>
               <IconButton icon="close" label={t("common.close")} onPress={() => closed.set([...closed(), id(one())])} />
             </View>

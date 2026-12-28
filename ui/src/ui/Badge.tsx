@@ -31,11 +31,11 @@ export function FilterChip(props: { text: string; on: boolean; icon?: IconName; 
 }
 
 /** 带图标的状态文字，不带底色。 */
-export function StateMark(props: { text: string; icon: IconName; tone: Tone; tip?: string }) {
+export function StateMark(props: { text: string; icon: IconName; tone: Tone; tip?: string; shrink?: boolean }) {
   return (
-    <View tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-1">
+    <View tooltip={tip(props.tip)} class={`${props.shrink ? "min-w-0 shrink" : "shrink-0"} flex-row items-center gap-1`}>
       <Icon name={props.icon} size="sm" tone={props.tone} />
-      <Text class={`truncate text-sm font-semibold ${TEXT[props.tone]}`}>{props.text}</Text>
+      <Text class={`min-w-0 truncate text-sm font-semibold ${TEXT[props.tone]}`}>{props.text}</Text>
     </View>
   );
 }

@@ -42,7 +42,7 @@ export function Status(props: { row: Row }) {
 function Done(props: { row: Row }) {
   const look = () => RESULT[props.row.result];
   const code = () => (props.row.result === "ok" || props.row.result === "error" ? props.row.status : 0);
-  return <StateMark icon={look().icon} tone={look().tone} text={code() ? String(code()) : look().text} />;
+  return <StateMark icon={look().icon} tone={look().tone} text={code() ? String(code()) : look().text} shrink={props.row.attempts > 1} />;
 }
 export function Money(props: { row: Row }) {
   return (
@@ -85,7 +85,7 @@ function round(row: Row, count: number) {
 export const columns = (count: () => number): Column<Row>[] => [
   { key: "time", get title() { return t("requests.time"); }, width: WIDTH.time, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
-      <View class="flex-row items-center gap-2">
+      <View class="min-w-0 flex-row items-center gap-2">
         <If when={!row().flying} else={<Status row={row()} />}><Tap label={only("result", row().result, RESULT[row().result].text)} onPress={() => toggle("result", row().result)}><Status row={row()} /></Tap></If>
         <If when={row().attempts > 1}><Tap label={t("requests.tried", { n: row().attempts })} onPress={() => open(row().id, "tries")}><Pill text={`×${row().attempts}`} /></Tap></If>
       </View>
@@ -112,7 +112,7 @@ export const columns = (count: () => number): Column<Row>[] => [
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-1.5"><Brand name={brandOf(row().model)} /><Label text={row().model} /></View>,
     second: (row) => (
       <View class="w-full min-w-0 flex-row items-center gap-2 pl-6">
-        <If when={row().error} else={<Label size="xs" tone="muted" grow text={row().upstream_model && row().upstream_model !== row().model ? row().upstream_model : ""} />}>
+        <If when={row().error} else={<Label size="xs" tone="muted" grow tip={row().upstream_model !== row().model ? row().upstream_model || undefined : undefined} text={row().upstream_model && row().upstream_model !== row().model ? row().upstream_model : ""} />}>
           <View class="min-w-0 flex-1 flex-row"><Tap label={errorText(row().error)} onPress={() => open(row().id, "tries")}><Label size="xs" tone="red" text={errorText(row().error)} /></Tap></View>
         </If>
         <Each of={tagsOf(row())} key={(one) => one.text}>{(one) => <Pill text={one().text} tip={one().tip} />}</Each>
@@ -121,8 +121,8 @@ export const columns = (count: () => number): Column<Row>[] => [
   { key: "effort", get title() { return t("requests.effort"); }, width: WIDTH.effort, text: (row) => row.effort || t("requests.unset"), pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
     press: (row) => (row.effort === null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort === null ? t("requests.effort_unknown") : only("effort", row.effort || "unset", row.effort || t("requests.unset_ones"))),
     // 没有药丸时第一行画 cell，和别的列同一条基线。
-    cell: (row) => <If when={row().usage.reasoning} else={<Label tone="faint" text="–" />}><Metric icon="reasoning" label={t("requests.reasoning_tokens")} text={digits(row().usage.reasoning)} /></If>,
-    second: (row) => <If when={row().effort && row().usage.reasoning}><Metric icon="reasoning" label={t("requests.reasoning_tokens")} text={digits(row().usage.reasoning)} /></If> },
+    cell: () => <Label tone="faint" text="–" />,
+    second: (row) => <If when={row().usage.reasoning}><Metric icon="reasoning" label={t("requests.reasoning_tokens")} text={digits(row().usage.reasoning)} /></If> },
   { key: "protocol", get title() { return t("common.api"); }, width: WIDTH.protocol, grow: 1, text: (row) => row.protocol, pills: (row) => [protocolPill(row.protocol), ...(row.transport === "ws" ? [{ text: "WS", tip: "WebSocket" }] : [])],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => <If when={converted(row())}><View class="flex-row items-center gap-1.5"><Icon name="to" size="sm" tone="muted" label={t("requests.upstream_uses")} /><ProtocolPill protocol={row().upstream_protocol!} /></View></If> },

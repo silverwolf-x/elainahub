@@ -93,6 +93,7 @@ export function Section(props: { title: string; note?: string; actions?: JSX.Ele
 export interface Change { name: string; before: string | null; after: string | null }
 const kind = (one: Change) => (one.before == null ? "add" : one.after == null ? "gone" : one.before === one.after ? "same" : "changed");
 const WORD = { changed: () => t("ui.changed"), add: () => t("ui.added"), gone: () => t("ui.removed"), same: () => "" };
+const MARK = { changed: "edit", add: "plus", gone: "close" } as const;
 const CHANGE = {
   changed: { box: "bg-warning-soft", tone: "yellow" }, add: { box: "bg-success-soft", tone: "green" },
   gone: { box: "bg-destructive-soft", tone: "red" }, same: { box: "", tone: "muted" },
@@ -111,12 +112,12 @@ export function Changes(props: { title: string; note: string; list: Change[]; em
           const look = () => CHANGE[kind(one())];
           return (
             <View class={`flex-row gap-2 px-2.5 py-1 ${look().box}`}>
-              <View class="w-4"><Label text={WORD[kind(one())]()} size="xs" strong tone={look().tone} /></View>
+              <View class="h-4.5 w-4 justify-center" tooltip={tip(WORD[kind(one())]() || undefined)}><If when={kind(one()) !== "same"}><Icon name={MARK[kind(one()) as keyof typeof MARK]} size="xs" tone={look().tone} label={WORD[kind(one())]()} /></If></View>
               <View class="w-36"><Label text={one().name} size="xs" mono tone={kind(one()) === "same" ? "muted" : "default"} tip={one().name} /></View>
               <View class="min-w-0 flex-1 flex-row items-start gap-1.5">
                 <If when={kind(one()) !== "same"} else={<Label text={one().after ?? ""} size="xs" mono wrap grow tone="muted" />}>
                   <If when={one().before != null}><Label text={one().before ?? ""} size="xs" mono wrap tone="muted" /></If>
-                  <View class="h-4.5 justify-center"><Icon name="to" size="xs" tone={look().tone} label={WORD[kind(one())]()} /></View>
+                  <View class="h-4.5 justify-center"><Icon name="to" size="xs" tone={look().tone} /></View>
                   <If when={one().after != null}><Label text={one().after ?? ""} size="xs" mono wrap strong /></If>
                 </If>
               </View>
