@@ -39,6 +39,7 @@
 | `effort` | 客户端要的强度；`unset` 是没有写的 |
 | `result` | `ok`、`error`、`empty`、`canceled`、`incomplete`。`error` 是一切没有成功的 |
 | `session` | 一行里的 `session` |
+| `class` | 请求类别：`main`、`subagent`、`workflow`、`compaction`、`auxiliary`、`unknown`。`compaction` 是一切 `compact` 不为空的，含边答边压的主对话 |
 | `origin` | `client`、`plugin`、`probe`、`hidden`、`test` |
 | `q` | 模型名或错误里含这一段，英文不分大小写 |
 | `stats` | `1` 时多返回 `stats` |
@@ -64,6 +65,10 @@ type Row = {
   tier: string | null;                 // 客户端要的档位，口径同上
   tier_used: string | null;            // 上游回报的档位，null 是没有回报
   session: string | null;              // 客户端没有带编号就是 null，页面写“没有会话”
+  class: 'main' | 'subagent' | 'workflow' | 'compaction' | 'auxiliary' | 'unknown';
+  // 上下文压缩。before 是送去压缩的全部输入（含缓存），out 是摘要的输出，
+  // after 是同一会话下一次主对话的全部输入。还没有下一次是 null，/api/live 推来的也是 null
+  compact: null | { kind: 'prompt' | 'remote' | 'inline'; before: number; out: number; after: number | null };
   result: 'ok' | 'error' | 'empty' | 'canceled' | 'incomplete';
   status: number; attempts: number; aborted: boolean; error: string;
   gw_us: number; ttft_ms: number | null; duration_ms: number;
@@ -76,6 +81,8 @@ type Stats = {                         // 全部符合条件的，不看 before 
   cache_rate: number | null;           // 0 到 1：缓存读 ÷（输入 + 缓存读 + 缓存写）
   cost_usd: number | null;             // 算得出的加起来。一次都没算出来或没有开计价是 null
   cost_unknown: number | null;         // 该计价却没有价钱的请求数。没有开计价是 null
+  compactions: number;                 // compact 不为空的请求数
+  compaction_cost_usd: number | null;  // 它们的花费，inline 算整个请求的。为空的条件同 cost_usd
   ttft_ms: number | null; duration_ms: number | null;  // 平均
   first_ms: number | null; last_ms: number | null;     // 最早、最晚一条的开始时间
   account_changes: number | null;      // 只在按 session 筛时有：相邻两条换账号的次数

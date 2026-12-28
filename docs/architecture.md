@@ -793,9 +793,9 @@ Go 和 Rust 的网关都出过请求体堆积导致的内存事故（CLIProxyAPI
 
 ### 10.4 场景路由（`ft-scene`）
 
-请求类别由 agent 模块认出，`ft-scene` 只负责“类别到模型”的映射。
+请求类别由主程序认出，`ft-scene` 只负责“类别到模型”的映射。
 
-Claude Code 在设置 `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` 后，会用 `x-claude-code-request-class` 标明请求类别：`main`、`subagent`、`workflow`、`compaction`、`auxiliary`。我们按它路由，不猜。没有这个头时，用 agent ID 判断是否子代理，再没有就走默认。
+Claude Code 在设置 `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` 后，会用 `x-claude-code-request-class` 标明请求类别：`main`、`subagent`、`workflow`、`compaction`、`auxiliary`。我们按它路由。没有这个头时，压缩看正文的开头句子，再用 agent ID 判断是否子代理，再没有就走默认。
 
 客户端密钥的模型权限按**改写之前**的名字判断。场景规则是你自己写的，不算越权。请求了没有配置的模型时，返回该协议的 404。
 
@@ -825,10 +825,12 @@ Claude Code 在设置 `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` 后，会用 `x-claud
 | R32 | Cloudflare 拦截页 | 端点 | 换端点 | 60 s / 10 min / 1 |
 | R33 | 地区不支持 | 路由 | 换路由 | 30 min / 6 h / 1 |
 | R40 | 模型不存在或无模型权限，不论 403 还是 404 | 密钥加模型 | 换候选 | 10 min / 6 h / 1 |
+| R45 | 压缩请求返回 404、405、501，或明说不支持压缩 | 无 | 同一账号改用新写法一次，再不行就停，报 400 | 无，不冷却。模型不存在归 R40 |
 | R43 | 其余 404 | 无 | 换路由 | 无，提示检查地址 |
 | R44 | 3xx 跳转 | 无 | 换路由 | 无，提示检查地址。跳转地址只进日志，从不交给客户端。没有别的候选时返回 502，写明渠道和要跳去的主机 |
 | R34 | 其余 403 | 密钥 | 换候选 | 5 min / 1 h / 1 |
 | R41 | Responses 的加密推理内容被拒 | 无 | 剥离后同候选重试一次 | 无 |
+| R46 | 剥离后仍被拒，对话里有压缩密文 | 无 | 换候选 | 无 |
 | R42 | 其余 4xx：上下文超长、参数错误、内容策略、thinking 签名被拒 | 无 | 停止，原样返回 | 无 |
 | R50 | 503、529、过载 | 路由 | 换路由 | 有 `Retry-After` 就用，否则 10 s / 5 min / 3 |
 | R51 | 其余 5xx | 路由 | 换路由 | 10 s / 5 min / 3 |

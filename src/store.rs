@@ -90,7 +90,7 @@ impl Hour {
 
 type Hours = HashMap<HourKey, Hour>;
 
-fn add_usage(all: &mut Usage, u: &Usage) {
+pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
     all.input = all.input.saturating_add(u.input);
     all.cache_read = all.cache_read.saturating_add(u.cache_read);
     all.cache_write = all.cache_write.saturating_add(u.cache_write);

@@ -19,7 +19,7 @@ use elainahub::secrets::Secrets;
 use elainahub::sqlite::{Db, DbError};
 use elainahub::store::Store;
 use elainahub::types::{
-    Protocol, ReqFacts, RequestFilter, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
+    CompactKind, Protocol, ReqFacts, RequestFilter, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
     UsageState,
 };
 use elainahub::upstream::http_client;
@@ -404,15 +404,19 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
                 "output_tokens_details":{"reasoning_tokens":40}}}}"#],
             3_450_000,
         ),
-        // 10×3 + 2000×0.3 + 200×3.75 + 100×6 + 200×15 = 4980
+        // 10×3 + 2000×0.3 + 200×3.75 + 100×6 + 200×15 = 4980，
+        // 加上总数里没有的压缩那一轮 180000×3 + 3500×15 = 592500，一共 597480
         (
             &[
                 r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":2000,
                 "cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":200,
                 "ephemeral_1h_input_tokens":100},"output_tokens":1}}}"#,
-                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":200}}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":200,
+                "iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},
+                {"type":"message","input_tokens":10,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,
+                "output_tokens":200}]}}"#,
             ],
-            4_980_000,
+            597_480_000,
         ),
         // 1000×3 + 200×0.3 + (80+20)×15 = 4560
         (
@@ -530,6 +534,8 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let mut items = store.list(&page).expect("list");
     store.read(|db| cost::fill(db, &plugins, &mut items)).expect("fill");
     assert_eq!(items.len(), count);
+    let compact: Vec<_> = items.iter().filter_map(|r| r.compact).map(|c| (c.kind, c.before, c.out)).collect();
+    assert_eq!(compact, [(CompactKind::Inline, 180_000, 3500)]);
     let mut spent = 0;
     let mut notes = String::new();
     for item in &items {

@@ -336,6 +336,17 @@ fn responses(kind: &[u8], data: &[u8], hold: bool, long: bool) -> Look {
     }
 }
 
+/// 有没有压缩条目。正文文字里的引号前有反斜杠，不会认错。
+pub(crate) fn compacted(items: &[u8]) -> bool {
+    ["\"compaction\"", "\"compaction_summary\"", "\"context_compaction\""].iter().any(|kind| has(items, kind))
+}
+
+/// 一段完整的 Responses 回复里有没有压缩条目。
+pub fn compacted_body(body: &[u8]) -> bool {
+    let response = member(body, "response").unwrap_or(body);
+    member(response, "output").is_some_and(compacted)
+}
+
 /// 有的中转只在最后一个事件里给出全部内容。
 fn output_filled(data: &[u8]) -> bool {
     let response = member(data, "response").unwrap_or(data);
@@ -391,6 +402,8 @@ struct Watch {
     finished: bool,
     ended: bool,
     failed: Option<Bytes>,
+    /// 见过压缩条目。
+    compacted: bool,
     kept: Vec<Bytes>,
     latest: Option<Bytes>,
     partial: bool,
@@ -413,6 +426,11 @@ impl Watch {
                 if kind.ends_with(b".metadata") || kind == b"response.headers" {
                     self.headers = stream_headers(event.data);
                 }
+                self.compacted |= match kind {
+                    b"response.output_item.added" | b"response.output_item.done" => compacted(front),
+                    b"response.completed" => compacted_body(event.data),
+                    _ => false,
+                };
                 responses(kind, event.data, hold, !event.cut.is_empty())
             }
             Protocol::Chat => chat(event.data, hold, first),
@@ -475,6 +493,7 @@ impl Tap {
                 finished: false,
                 ended: false,
                 failed: None,
+                compacted: false,
                 kept: Vec::new(),
                 latest: None,
                 partial: false,
@@ -513,6 +532,10 @@ impl Tap {
     /// 结束事件已到，后面不会再有东西。
     pub fn ended(&self) -> bool {
         self.watch.ended
+    }
+
+    pub fn compacted(&self) -> bool {
+        self.watch.compacted
     }
 
     /// 上游在流里报的错。
@@ -588,7 +611,11 @@ pub enum Reply {
 pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
     let good = match protocol {
         Protocol::Chat => any_filled(body, &CHAT_TEXT),
-        Protocol::Messages => any_filled(body, &MESSAGES_TEXT),
+        // 压缩块的摘要在 `content` 里，和整个回复的内容同名，所以只看里面的。
+        Protocol::Messages => {
+            any_filled(body, &MESSAGES_TEXT)
+                || member(body, "content").is_some_and(|blocks| filled(blocks, b"\"content\"") == Some(true))
+        }
         Protocol::Responses => output_filled(body),
         Protocol::Gemini => any_filled(body, &GEMINI_TEXT),
     };

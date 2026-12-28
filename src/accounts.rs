@@ -1066,6 +1066,8 @@ impl Pool {
                 now_ms,
                 renewed: false,
                 stripped: false,
+                remote: false,
+                sealed: false,
             });
             self.punish(a, &gate, &job, &decision, now_ms);
         }

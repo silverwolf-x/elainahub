@@ -13,7 +13,10 @@ pub use crate::redact::HeaderList;
 use crate::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
 use crate::scan::session_header;
 use crate::secrets::Secrets;
-use crate::types::{AttemptFacts, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState};
+use crate::store::add_usage;
+use crate::types::{
+    AttemptFacts, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
+};
 
 const MAX_ERROR: usize = 300;
 /// 模型名、档位这类短字段的上限。
@@ -41,6 +44,10 @@ pub struct ParsedTry {
     pub facts: AttemptFacts,
     pub usage: Usage,
     pub usage_state: UsageState,
+    /// 边答边压的那几轮，已经加在 `usage` 里。
+    pub compacted: Option<Usage>,
+    /// 最大的一轮有多少输入，含缓存。长上下文价看它。
+    pub context: u64,
     pub req_headers: HeaderList,
     pub res_headers: HeaderList,
     /// 流内事件带来的头。
@@ -88,6 +95,7 @@ pub struct Parsed {
     pub account_id: u32,
     pub usage: Usage,
     pub usage_state: UsageState,
+    pub compact: Option<Compact>,
     /// 提交前失败时的请求正文，至多 1 MiB。
     pub request_body: String,
     /// 上游错误正文全文，至多 64 KiB。
@@ -118,6 +126,14 @@ fn real(o: &Obj<'_>, key: &str) -> Option<f64> {
     serde_json::from_str(o.get(key)?.get()).ok()
 }
 
+/// 一次请求里压缩过的，`usage.iterations` 列出的各轮。
+struct Rounds {
+    all: Usage,
+    compacted: Usage,
+    /// 最大的一轮的全部输入。
+    context: u64,
+}
+
 /// 一次尝试的响应事件里能读到的东西。
 #[derive(Default)]
 struct Found {
@@ -133,6 +149,7 @@ struct Found {
     safety: Vec<String>,
     headers: Vec<(String, String)>,
     usage: Usage,
+    rounds: Option<Rounds>,
     reasoning: Option<u64>,
     cache_read: Option<u64>,
     any_usage: bool,
@@ -176,6 +193,32 @@ fn salvage(hay: &[u8]) -> Obj<'_> {
         }
     }
     out
+}
+
+/// 一份用量，和它有没有说缓存读、推理。OpenAI 的输入含缓存，Anthropic 的不含，归成互斥的四类。
+fn counted(u: &Obj<'_>) -> (Usage, Option<u64>, Option<u64>) {
+    let input = child(u, "prompt_tokens_details").or_else(|| child(u, "input_tokens_details"));
+    let output = child(u, "completion_tokens_details").or_else(|| child(u, "output_tokens_details"));
+    let detail = |o: &Option<Obj<'_>>, key| o.as_ref().and_then(|o| count(o, key));
+    let cached = detail(&input, "cached_tokens").or_else(|| count(u, "prompt_cache_hit_tokens"));
+    let written = detail(&input, "cache_write_tokens").unwrap_or(0);
+    let total = count(u, "prompt_tokens").or_else(|| count(u, "input_tokens"));
+    let read = cached.or_else(|| count(u, "cache_read_input_tokens"));
+    let reasoning = detail(&output, "reasoning_tokens").or_else(|| detail(&output, "thinking_tokens"));
+    (
+        Usage {
+            input: total.unwrap_or(0).saturating_sub(cached.unwrap_or(0)).saturating_sub(written),
+            cache_read: read.unwrap_or(0),
+            cache_write: count(u, "cache_creation_input_tokens").unwrap_or(written),
+            cache_write_1h: child(u, "cache_creation")
+                .and_then(|c| count(&c, "ephemeral_1h_input_tokens"))
+                .unwrap_or(0),
+            output: count(u, "completion_tokens").or_else(|| count(u, "output_tokens")).unwrap_or(0),
+            reasoning: reasoning.unwrap_or(0),
+        },
+        read,
+        reasoning,
+    )
 }
 
 impl Found {
@@ -317,30 +360,25 @@ impl Found {
         }
     }
 
-    /// OpenAI 的输入含缓存，Anthropic 的不含。四类互斥后逐字段取最大值，因为流里的用量是累计的。
+    /// 逐字段取最大值，因为流里的用量是累计的。
     fn count(&mut self, u: &Obj<'_>) {
-        let input = child(u, "prompt_tokens_details").or_else(|| child(u, "input_tokens_details"));
-        let output = child(u, "completion_tokens_details").or_else(|| child(u, "output_tokens_details"));
-        let detail = |o: &Option<Obj<'_>>, key| o.as_ref().and_then(|o| count(o, key));
-        let cached = detail(&input, "cached_tokens").or_else(|| count(u, "prompt_cache_hit_tokens"));
-        let written = detail(&input, "cache_write_tokens").unwrap_or(0);
-        let total = count(u, "prompt_tokens").or_else(|| count(u, "input_tokens"));
-        let read = cached.or_else(|| count(u, "cache_read_input_tokens"));
-        let reasoning = detail(&output, "reasoning_tokens");
-        self.merge(
-            Usage {
-                input: total.unwrap_or(0).saturating_sub(cached.unwrap_or(0)).saturating_sub(written),
-                cache_read: read.unwrap_or(0),
-                cache_write: count(u, "cache_creation_input_tokens").unwrap_or(written),
-                cache_write_1h: child(u, "cache_creation")
-                    .and_then(|c| count(&c, "ephemeral_1h_input_tokens"))
-                    .unwrap_or(0),
-                output: count(u, "completion_tokens").or_else(|| count(u, "output_tokens")).unwrap_or(0),
-                reasoning: reasoning.unwrap_or(0),
-            },
-            read,
-            reasoning,
-        );
+        let (usage, read, reasoning) = counted(u);
+        self.merge(usage, read, reasoning);
+        let is_compaction = |round: &Obj<'_>| text(round, "type").is_some_and(|kind| kind == "compaction");
+        let rounds = children(u, "iterations");
+        if !rounds.iter().any(is_compaction) {
+            return;
+        }
+        let mut sum = Rounds { all: Usage::default(), compacted: Usage::default(), context: 0 };
+        for round in &rounds {
+            let (one, ..) = counted(round);
+            add_usage(&mut sum.all, &one);
+            if is_compaction(round) {
+                add_usage(&mut sum.compacted, &one);
+            }
+            sum.context = sum.context.max(one.context());
+        }
+        self.rounds = Some(sum);
     }
 
     fn gemini(&mut self, u: &Obj<'_>) {
@@ -391,6 +429,12 @@ fn read(t: &Try) -> Found {
     if (200..300).contains(&t.status) && !compressed(&t.res_headers) {
         t.events.iter().for_each(|event| found.slice(event));
     }
+    // Anthropic 的总数不含压缩那几轮。哪天含了，就不再加。
+    if let Some(rounds) = &found.rounds
+        && found.usage.context() < rounds.all.context()
+    {
+        add_usage(&mut found.usage, &rounds.compacted);
+    }
     found
 }
 
@@ -403,19 +447,10 @@ fn header(headers: &HeaderMap, names: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
 }
 
-/// 客户端自报的请求类别，例如 `compaction`。
-fn request_kind(headers: &HeaderMap) -> Option<String> {
-    header(headers, &["x-claude-code-request-class"]).or_else(|| {
-        let meta = headers.get("x-codex-turn-metadata")?;
-        text(&serde_json::from_slice(meta.as_bytes()).ok()?, "request_kind")
-    })
-}
-
 struct Context<'a> {
     known: Known<'a>,
     sent: &'a ReqFacts,
     efforts: &'a [(u8, Option<Box<str>>)],
-    kind: Option<String>,
     /// 最后一次尝试的响应没有收完。
     cut: bool,
 }
@@ -450,7 +485,6 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         why: t.why,
         facts: AttemptFacts {
             transport: t.transport,
-            kind: name(ctx.kind.clone()),
             model_sent: redact::text(t.model_sent, &ctx.known, MAX_NAME),
             model_hdr: name(found.model_head.or_else(|| header(&t.res_headers, &["openai-model", "x-openai-model"]))),
             model_first: name(found.model_first),
@@ -474,6 +508,8 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         },
         usage: found.usage,
         usage_state,
+        compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),
+        context: found.rounds.map_or(found.usage.context(), |rounds| rounds.context),
         req_headers: redact(&t.req_headers, &ctx.known, Side::Request),
         res_headers: redact(&t.res_headers, &ctx.known, Side::Response),
         stream_headers: redact_pairs(stream_headers, &ctx.known, Side::Response),
@@ -500,13 +536,21 @@ fn body(chunks: &[Bytes], known: &Known<'_>, max: usize) -> String {
     redact::cut(masked, keep)
 }
 
+/// 压缩的种类和用量。响应里说边答边压过，就以它为准。
+fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compact> {
+    let round = last.and_then(|t| t.compacted);
+    let ended = last.is_some_and(|t| t.facts.finish.as_deref() == Some("compaction"));
+    let kind = if round.is_some() || ended { CompactKind::Inline } else { asked? };
+    let usage = round.or(last.map(|t| t.usage)).unwrap_or_default();
+    Some(Compact { kind, before: usage.context(), out: usage.output, after: None })
+}
+
 /// 时间 O(事件字节 + 正文字节 + 头字节 × 密钥数)。
 pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed {
     let ctx = Context {
         known: Known::new(secrets, [&r.req.headers, &r.credentials]).with_rules(rules),
         sent: &r.req.facts,
         efforts: &r.efforts,
-        kind: request_kind(&r.req.headers),
         cut: cut_short(r.outcome),
     };
     let known = &ctx.known;
@@ -569,6 +613,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         account_id: last.map_or(0, |t| t.account_id),
         usage: last.map(|t| t.usage).unwrap_or_default(),
         usage_state: last.map(|t| t.usage_state).unwrap_or_default(),
+        compact: compact(r.req.facts.compact, last),
         request_body: body(&r.body, known, MAX_BODY),
         error_body,
         unread,

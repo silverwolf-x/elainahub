@@ -30,6 +30,12 @@ data: {\"type\":\"message_start\",\"message\":{\"model\":\"wrong-model\",\"usage
 event: error\n\
 data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
 
+/// 只会新写法的上游压缩完的回复。
+const COMPACTED: &str = "event: response.output_item.done\n\
+data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"sealed\"}}\n\n\
+event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":5}}}\n\n";
+
 const CANARY: &str = "canary-5f1e7c0a9b";
 const SECRET_NAMES: [&str; 30] = [
     "authorization",
@@ -113,6 +119,14 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     } else if path.starts_with("/moved/") {
                         *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
+                    } else if path.ends_with("/responses/compact") {
+                        *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                    } else if path.ends_with("/responses") {
+                        // 不会压缩的上游当成普通对话回答。
+                        let plain = body.windows(7).any(|w| w == br#""plain""#);
+                        let kind = if plain { "function_call" } else { "compaction" };
+                        *response.body_mut() = Full::new(COMPACTED.replace("compaction", kind).into());
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.starts_with("/bad/") {
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -353,6 +367,59 @@ fn failover_stream_usage_and_restart() {
     let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
     assert_eq!(status, 502);
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
+    // 只有别家能接时，让原厂压缩的请求要报错，不能得到一段普通回答：客户端会拿它替下整段对话。
+    let responses = messages.replace("/messages", "/responses");
+    let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
+    let (status, body) = api.send("POST", &responses, &headers, trigger.to_string().into());
+    assert_eq!(status, 400);
+    assert!(String::from_utf8_lossy(&body).contains("让原厂压缩对话"));
+    // 上游没有旧压缩接口：同一个账号改用新写法。换了渠道缓存就全掉，回复变错了客户端会丢掉整段对话。
+    for name in ["left", "right"] {
+        let mut one = channel(format!("{mock}/{name}/v1"));
+        one["discovery"]["models"] = json!(["compact-model"]);
+        one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+        api.admin(&gateway, "POST", "/api/upstreams", one);
+    }
+    let before = seen.lock().expect("lock").len();
+    let said = r#"{"role":"user",  "content":"keep  all"}"#;
+    let compact = format!(r#"{{"model":"compact-model","input":[{said}]}}"#);
+    let talk = [headers[0], ("session_id", "talk-8")];
+    for _ in 0..2 {
+        let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, compact.clone());
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let body: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["object"], "response.compaction");
+        let sealed = json!({"type": "compaction", "encrypted_content": "sealed"});
+        assert_eq!(body["output"], json!([{"role": "user", "content": "keep  all"}, sealed]));
+    }
+    {
+        let seen = seen.lock().expect("lock");
+        let paths: Vec<&str> = seen[before..].iter().map(|s| s.path.as_str()).collect();
+        let new = paths[0].strip_suffix("/compact").expect("先试旧接口");
+        assert_eq!(paths[1..], [new, new]);
+        let trigger = r#",{"type":"compaction_trigger"}]"#;
+        let want = format!(r#"{{"stream":true,"model":"compact-model","input":[{said}{trigger}}}"#);
+        assert_eq!(seen[before + 1].body, want);
+    }
+    // 客户端自己用新写法：压成了原样给，没压成要报错。普通回答给出去，客户端会拿它替下整段对话。
+    for (said, want) in [("sealed", 200), ("plain", 400)] {
+        let input = json!([{"role": "user", "content": said}, {"type": "compaction_trigger"}]);
+        let ask = json!({"model": "compact-model", "stream": true, "input": input});
+        let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
+        assert_eq!(status, want, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body == COMPACTED.as_bytes(), want == 200);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let records = api.records(&gateway);
+        let spent: Vec<_> = records.iter().filter(|r| r["model"] == "compact-model").collect();
+        if spent.len() == 4 {
+            assert!(spent.iter().all(|r| r["usage"]["output"] == 5), "{spent:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "压缩没有入账：{spent:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // 网关自己发的也花钱，漏记了看不出来。
     let ask = json!({"channel_id": second["id"], "model": "my-alias"});
     let tried = api.admin(&gateway, "POST", "/api/try", ask);

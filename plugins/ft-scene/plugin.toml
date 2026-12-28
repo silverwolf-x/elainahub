@@ -5,7 +5,6 @@ group = "route"
 name = { zh = "按用途换模型", en = "Model by purpose" }
 about = { zh = "起标题之类的小请求改用便宜模型。", en = "Sends small requests such as titles to a cheaper model." }
 default = true
-needs = ["agent-claude-code", "agent-codex"]
 
 [[setting]]
 key = "main"

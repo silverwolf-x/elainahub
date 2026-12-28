@@ -97,9 +97,9 @@ impl Out {
         self.text(op::SESSION, 0, raw);
     }
 
-    /// request：编号见 [`crate::agent`] 和 [`crate::class`]。
-    pub fn identity(&self, agent: u8, class: u8) {
-        self.put(op::IDENTITY, u64::from(agent) | u64::from(class) << 8, Str::NONE, Str::NONE);
+    /// request：编号见 [`crate::agent`]。请求类别由主程序认。
+    pub fn identity(&self, agent: u8) {
+        self.put(op::IDENTITY, u64::from(agent), Str::NONE, Str::NONE);
     }
 
     /// request：不转发，直接回复。

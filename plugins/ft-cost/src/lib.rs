@@ -269,7 +269,7 @@ impl Cost {
         &self,
         prices: (&Manual, &Table),
         view: &RecordView<'_>,
-        t: &TryView<'_>,
+        (at, t): (usize, &TryView<'_>),
         model: &str,
         out: &Out,
     ) -> Result<Option<Bill>, String> {
@@ -282,7 +282,8 @@ impl Cost {
             .find_map(Str::text)
             .map_or(Tier::Standard, |name| Tier::known(name).unwrap_or(Tier::Standard));
         let n = &t.tokens;
-        let context = n.input.saturating_add(n.cache_read).saturating_add(n.cache_write);
+        let all = n.input.saturating_add(n.cache_read).saturating_add(n.cache_write);
+        let context = view.try_context(at).unwrap_or(all);
         let terms = Terms { tier, context, time_ms: view.time_ms, late: view.late() };
         let blank = Bill { channel: t.channel, account: t.account, cost: None, price: None, state: State::Unknown };
         let bill = self.bill(prices, model, n, terms, blank, out)?;
@@ -373,7 +374,7 @@ impl Plugin for Cost {
             let sent = t.model_sent.text().unwrap_or_default();
             let official = view.try_official(at).filter(|_| !manual.has(t.channel, sent));
             let model = official.filter(|name| priced(&manual, &table, t.channel, name)).unwrap_or(sent);
-            let Some(bill) = self.attempt(prices, view, t, model, out)? else { continue };
+            let Some(bill) = self.attempt(prices, view, (at, t), model, out)? else { continue };
             let same = |b: &Bill, m: &str| (b.channel, b.account, m) == (bill.channel, bill.account, model);
             if let Some(at) = hours.iter().position(|(b, m, _)| same(b, m)) {
                 hours[at].2.add(&bill, 1, false);

@@ -79,6 +79,41 @@ pub struct Usage {
     pub reasoning: u64,
 }
 
+impl Usage {
+    /// 全部输入，含缓存。
+    pub fn context(&self) -> u64 {
+        self.input.saturating_add(self.cache_read).saturating_add(self.cache_write)
+    }
+}
+
+/// 上下文压缩是谁做的。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactKind {
+    /// 客户端让模型写一段摘要。
+    Prompt = 0,
+    /// 原厂压成密文。
+    Remote = 1,
+    /// 原厂在回答途中压了一次。
+    Inline = 2,
+}
+
+impl CompactKind {
+    pub const ALL: [CompactKind; 3] = [Self::Prompt, Self::Remote, Self::Inline];
+}
+
+/// 压缩前后的 tokens。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub struct Compact {
+    pub kind: CompactKind,
+    /// 送去压缩的全部输入，含缓存。
+    pub before: u64,
+    /// 摘要的输出。
+    pub out: u64,
+    /// 同一会话下一次主对话的全部输入。还没有下一次时为空。
+    pub after: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestView {
     pub id: u64,
@@ -108,6 +143,9 @@ pub struct RequestView {
     pub key: String,
     /// 客户端程序，取自 `user-agent`，去掉版本。没有写时为空。
     pub client: String,
+    /// 请求的类别，写法见 `scan::CLASSES`。
+    pub class: &'static str,
+    pub compact: Option<Compact>,
     /// `ok`、`empty`、`error`、`canceled`、`incomplete`。
     pub result: &'static str,
     /// 最后一次尝试的渠道和账号。0 表示没有选出来，或渠道还没有保存。
@@ -467,6 +505,8 @@ pub enum Next {
     StripOnce,
     /// 刷新登录后同一账号重试，全程至多一次。
     RefreshOnce,
+    /// 同一账号改用新写法压缩，全程至多一次。
+    CompactOnce,
     /// 可能已送达。允许换候选重放一次。
     UnknownOnce,
 }
@@ -494,6 +534,8 @@ pub struct ReqFacts {
     pub session_known: bool,
     /// 正文前 4 KiB 的 HMAC 前 64 位。不足 4 KiB 为 0。
     pub prefix: u64,
+    /// 这是一次压缩请求。边答边压的要看响应，不在这里。
+    pub compact: Option<CompactKind>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
@@ -523,7 +565,7 @@ pub struct Try {
     pub ttft_ms: Option<u32>,
     pub rule: u8,
     /// 为什么选它。选路给出 weighted、priority、least_used、least_inflight、prefer、avoid、guess、login；
-    /// 同一候选重试时是 replay、strip、refresh。
+    /// 同一候选重试时是 replay、strip、refresh、compact。
     pub why: &'static str,
     pub body_bytes: u64,
     /// 不含凭据。
@@ -539,7 +581,6 @@ pub struct Try {
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct AttemptFacts {
     pub transport: Transport,
-    pub kind: Option<String>,
     pub model_sent: String,
     pub model_hdr: Option<String>,
     pub model_first: Option<String>,
@@ -856,6 +897,8 @@ pub struct RequestQuery {
     /// 空串是客户端没有写强度的。
     pub effort: Option<String>,
     pub session: Option<u64>,
+    /// 编号见 `elaina_plugin::class`。
+    pub class: Option<u8>,
     /// 访问密钥的编号。
     pub key: Option<String>,
     /// 模型名或错误里含这一段就算，不分大小写（只折叠英文字母）。
@@ -877,6 +920,10 @@ pub struct RequestTotals {
     pub cost_usd: Option<f64>,
     /// 该计价却没有价钱的请求数。没有开计价时为空。
     pub cost_unknown: Option<u64>,
+    /// 压缩了几次，含边答边压的。
+    pub compactions: u64,
+    /// 压缩花的钱。边答边压的算整个请求的。什么时候为空同 `cost_usd`。
+    pub compaction_cost_usd: Option<f64>,
     pub ttft_ms: Option<u32>,
     pub duration_ms: Option<u32>,
     /// 最早和最晚一条的开始时间。
@@ -897,7 +944,6 @@ pub struct RequestDetail {
     pub sent_headers: Vec<(String, String)>,
     pub operation: u8,
     pub agent: u8,
-    pub class: u8,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: u8,
     pub body_bytes: u64,

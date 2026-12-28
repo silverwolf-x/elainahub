@@ -20,13 +20,14 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job};
 use crate::plugins::{Conversion, Converter, Ended};
-use crate::proxy::generates;
+use crate::proxy::{PLAIN_BUDGET, generates};
 use crate::redact::{self, Known};
 use crate::route::Pick;
 use crate::rules::{self, Lost, Seen, classify};
+use crate::scan::{self, Scan};
 use crate::secrets::Secrets;
 use crate::tap::{Frames, Tap};
-use crate::types::{AccountKind, AttemptState, Decision, Next, Protocol, RequestRecord, Scope, Try};
+use crate::types::{AccountKind, AttemptState, CompactKind, Decision, Next, Protocol, RequestRecord, Scope, Try};
 use crate::upload::Upload;
 
 const MAX_ERROR: usize = 300;
@@ -102,6 +103,13 @@ impl Log {
         self.live.as_ref().map_or(AccountKind::ApiKey, |live| live.pick.account.kind)
     }
 
+    /// 是不是一次压缩。正文可能在选完候选之后才收完，所以现看。
+    pub(crate) fn compacts(&self) -> Option<CompactKind> {
+        let req = &self.record.as_deref()?.req;
+        let late = self.upload.as_ref().filter(|upload| !req.complete && upload.complete());
+        late.and_then(|upload| upload.scan(Scan::compaction)).or(req.facts.compact)
+    }
+
     /// 提交前就失败时，把请求正文留给要它的插件。
     pub(crate) fn keep_request(&mut self) {
         if let Some(upload) = &self.upload
@@ -161,7 +169,10 @@ impl Log {
     /// 请求自己的错和还能就地修好的，不算账号的错。
     pub(crate) fn punish(&mut self, decision: &Decision) {
         let harmless = decision.scope == Scope::None
-            && matches!(decision.next, Next::Stop | Next::SameOnce | Next::StripOnce | Next::RefreshOnce);
+            && matches!(
+                decision.next,
+                Next::Stop | Next::SameOnce | Next::StripOnce | Next::RefreshOnce | Next::CompactOnce
+            );
         let guessed = decision.scope != Scope::None && decision.until_ms.is_none();
         let enough = guessed && self.guesses >= MAX_GUESSES;
         if harmless || enough {
@@ -237,6 +248,7 @@ impl Drop for Submission {
             }
             record.req.complete = true;
             record.req.body_bytes = upload.size();
+            scan::mark(&mut record.req, upload.scan(Scan::compaction));
         }
         // 切片会拖住整个读缓冲，排队之前换成自己的内存。
         for kept in record.tries.iter_mut().flat_map(|t| &mut t.events) {
@@ -482,6 +494,8 @@ pub(crate) struct Relay {
     heard: Instant,
     spoke: Instant,
     linger: Option<Instant>,
+    /// 上游这么久没有新字节，就当流断了。
+    idle: Duration,
     timer: Option<Pin<Box<Sleep>>>,
     broken: Option<io::Error>,
 }
@@ -490,6 +504,7 @@ impl Relay {
     pub(crate) fn new(mut log: Log, answer: Answer) -> Relay {
         let now = Instant::now();
         log.committed = true;
+        let idle = if log.compacts().is_some() { PLAIN_BUDGET } else { IDLE };
         let mut relay = Relay {
             log,
             answer,
@@ -499,6 +514,7 @@ impl Relay {
             heard: now,
             spoke: now,
             linger: None,
+            idle,
             timer: None,
             broken: None,
         };
@@ -584,7 +600,7 @@ impl Relay {
     fn wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
             let converting = matches!(self.answer.pipe, Pipe::Convert(_));
-            let silent = self.linger.unwrap_or(self.heard + IDLE);
+            let silent = self.linger.unwrap_or(self.heard + self.idle);
             let next = if converting { silent.min(self.spoke + KEEPALIVE) } else { silent };
             let timer = self.timer.get_or_insert_with(|| Box::pin(sleep_until(next)));
             if timer.as_mut().poll(cx).is_pending() {
@@ -599,7 +615,7 @@ impl Relay {
             if self.linger.is_some() {
                 self.finish();
             } else if now >= silent {
-                self.cut(format!("上游 {} 秒没有新内容", IDLE.as_secs()));
+                self.cut(format!("上游 {} 秒没有新内容", self.idle.as_secs()));
             } else {
                 self.spoke = now;
                 let ping: &[u8] = match self.log.record().req.protocol {
@@ -663,6 +679,8 @@ impl Relay {
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            remote: false,
+            sealed: false,
         });
         self.log.punish(&decision);
         self.log.record().error_body = error.clone();
@@ -687,6 +705,8 @@ impl Relay {
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            remote: false,
+            sealed: false,
         });
         self.log.punish(&decision);
         if self.answer.sse {
@@ -713,8 +733,12 @@ impl Relay {
         self.settle(outcome::INCOMPLETE, decision.rule, reason);
     }
 
-    fn settle(&mut self, outcome: u8, rule: u8, error: String) {
+    fn settle(&mut self, mut outcome: u8, rule: u8, error: String) {
         if let Some(tap) = self.answer.tap.take() {
+            // 让原厂压缩，却没有压缩条目。
+            if outcome == outcome::OK && !tap.compacted() && self.log.compacts() == Some(CompactKind::Remote) {
+                outcome = outcome::EMPTY;
+            }
             self.log.keep(tap.into_events());
         }
         let losses = self.answer.take_losses();

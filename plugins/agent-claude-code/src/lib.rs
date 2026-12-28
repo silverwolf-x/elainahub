@@ -1,8 +1,8 @@
-//! 认出 Claude Code：请求类别和模型列表的形状。会话由主程序读。规则见 docs/plans/10-agents.md。
+//! 认出 Claude Code 和它要的模型列表的形状。会话和请求类别由主程序读。规则见 docs/plans/10-agents.md。
 //! 头的含义见 <https://code.claude.com/docs/en/llm-gateway-protocol>。
 //!
-//! 每个请求至多查 4 次头。O(1)，不分配。
-use elaina_plugin::{Host, Out, Plugin, RequestView, agent, class, hook, operation, plugin};
+//! 每个请求至多查 3 次头。O(1)，不分配。
+use elaina_plugin::{Host, Out, Plugin, RequestView, agent, hook, operation, plugin};
 use serde_json::{Value as Json, json};
 
 fn is_claude_cli(user_agent: &str) -> bool {
@@ -47,16 +47,7 @@ impl Plugin for ClaudeCode {
         if !ours {
             return Ok(());
         }
-        let class = match header("x-claude-code-request-class") {
-            Some("main") => class::MAIN,
-            Some("subagent") => class::SUBAGENT,
-            Some("workflow") => class::WORKFLOW,
-            Some("compaction") => class::COMPACTION,
-            Some("auxiliary") => class::AUXILIARY,
-            _ if header("x-claude-code-agent-id").is_some() => class::SUBAGENT,
-            _ => class::UNKNOWN,
-        };
-        out.identity(agent::CLAUDE_CODE, class);
+        out.identity(agent::CLAUDE_CODE);
         Ok(())
     }
 }

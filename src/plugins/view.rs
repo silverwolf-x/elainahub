@@ -256,7 +256,7 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
 pub fn record<'a>(
     record: &'a Parsed,
     request: &'a RequestView<'a>,
-    (tries, protocols, officials): (&'a [TryView<'a>], &'a [u8], &'a [Str<'a>]),
+    (tries, protocols, officials, contexts): (&'a [TryView<'a>], &'a [u8], &'a [Str<'a>], &'a [u64]),
     body: bool,
     late: bool,
 ) -> RecordView<'a> {
@@ -281,5 +281,6 @@ pub fn record<'a>(
         try_protocols: Str::new(protocols),
         try_officials: List::new(officials),
         late: late.into(),
+        try_contexts: List::new(contexts),
     }
 }
