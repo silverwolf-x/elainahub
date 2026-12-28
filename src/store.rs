@@ -3,6 +3,7 @@
 //! 数据库打不开或写不进去时转发照常，记录留在内存里等恢复，队列满了按正文、头、明细的顺序丢，用量不丢。
 
 mod clean;
+mod owed;
 mod query;
 mod writer;
 
@@ -24,7 +25,7 @@ use crate::plugins::Plugins;
 use crate::redact::{HeaderRules, keep_credentials};
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
-use crate::types::{Counters, Finding, HealthRow, RequestRecord, RequestView, Stats, StorageConfig, Usage};
+use crate::types::{Counters, Finding, HealthRow, Origin, RequestRecord, RequestView, Stats, StorageConfig, Usage};
 
 const FILE: &str = "telemetry.db";
 const QUEUE: usize = 4096;
@@ -53,8 +54,8 @@ struct HourKey {
     /// 发给上游的模型名。没有选出渠道时是客户端要的。
     model: String,
     client: Arc<str>,
-    /// 插件代发的，这时 `client` 是空的。表里不分是哪个插件。
-    plugin: Option<Arc<str>>,
+    /// 不是客户端发的，`client` 就是空的。表里不分是谁。
+    origin: Origin,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -220,13 +221,13 @@ impl Queue {
             account: last.map_or(0, |t| t.account_id),
             model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
             client: r.req.client.clone(),
-            plugin: r.origin.as_ref().map(|o| o.plugin.clone()),
+            origin: r.origin.group(),
         };
         let bad = failed(r.status, r.outcome);
         let one = Hour { n: 1, errors: u64::from(bad), no_detail: 1, usage, ..Hour::default() };
         self.lost.entry(key).or_default().add(&one);
         self.lost_plugins = Some(r.plugins.clone());
-        if r.origin.is_none() {
+        if r.origin.is_client() {
             lock(&shared.totals).count(r.time_ms, bad, &usage, r.gw_us);
         }
     }
@@ -268,7 +269,7 @@ struct Shared {
     totals: Mutex<Totals>,
     status: Mutex<Status>,
     reader: Mutex<Option<Db>>,
-    live: broadcast::Sender<Arc<RequestView>>,
+    live: broadcast::Sender<Option<Arc<RequestView>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     bodies_lost: AtomicU64,
     headers_lost: AtomicU64,
@@ -394,8 +395,8 @@ impl Store {
         self.shared.wake.notify_one();
     }
 
-    /// 刚写完的请求，不带头。没有人订阅时不花时间。
-    pub fn live(&self) -> broadcast::Receiver<Arc<RequestView>> {
+    /// 刚写完的请求，不带头。`None` 是补算了一批花费，旧请求的钱变了。没有人订阅时不花时间。
+    pub fn live(&self) -> broadcast::Receiver<Option<Arc<RequestView>>> {
         self.shared.live.subscribe()
     }
 

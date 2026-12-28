@@ -20,9 +20,10 @@ use memchr::memmem;
 use tokio::time::{Instant, timeout_at};
 
 use crate::client_login::Login;
-use crate::config::Channel;
+use crate::config::{Channel, Config};
 use crate::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
+    wire_headers,
 };
 use crate::plugins::Opening;
 use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
@@ -33,7 +34,7 @@ use crate::server::{Body, error_reply};
 use crate::tap::{self, Gate, Reply, Tap};
 use crate::types::{AccountKind, AttemptState, Next, Protocol, RequestRecord, RequestState, Transport, Try};
 use crate::upload::{SendBody, Unread, Upload};
-use crate::{App, Snapshot, chain, now_ms};
+use crate::{App, Snapshot, admin, chain, now_ms};
 
 const FIRST_EVENT: Duration = Duration::from_secs(120);
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
@@ -211,7 +212,11 @@ pub(crate) async fn forward(
         None => return reject(log, StatusCode::BAD_REQUEST, "请求里没有 model 字段".into()),
     };
     let Some(route) = route else {
-        let message = format!("没有渠道提供模型 {}", req.model);
+        let message = if snapshot.routes.is_off(&req.model) {
+            format!("模型 {} 已停用", req.model)
+        } else {
+            format!("没有渠道提供模型 {}{}", req.model, unready(app, &snapshot.config))
+        };
         return reject(log, StatusCode::NOT_FOUND, message);
     };
     let generates = generates(&req.path);
@@ -287,6 +292,33 @@ fn cut_short(mut log: Log, unread: Unread) -> Response<Body> {
         response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
     }
     response
+}
+
+/// 还不能用的渠道各说一句：正在检测，或检测没成功和原因，最多三个；排队的全部点名。
+/// 时间 O(渠道数)，只在找不到模型时用。
+fn unready(app: &App, config: &Config) -> String {
+    let checks = app.checks();
+    let mut queued = String::new();
+    let mut said = Vec::new();
+    for channel in config.channels.iter().filter(|c| c.enabled && c.discovery.endpoints.is_empty()) {
+        // 登录账号的渠道不用检测。
+        if admin::usable_key(app, channel, None).is_none() {
+            continue;
+        }
+        let name = &channel.name;
+        match checks.get(&channel.id) {
+            Some(check) if check.state == "running" => said.push(format!("；渠道「{name}」正在检测，请稍后再试")),
+            Some(check) if check.state == "failed" => {
+                said.push(format!("；渠道「{name}」检测没成功：{}", check.reason))
+            }
+            _ => queued.push_str(&format!("「{name}」")),
+        }
+    }
+    said.truncate(3);
+    if !queued.is_empty() {
+        said.push(format!("；渠道{queued}排队等检测，请稍后再试"));
+    }
+    said.concat()
 }
 
 /// 网关自己拒绝这个请求。
@@ -455,17 +487,18 @@ impl Flow<'_> {
             account_id: account.id,
             channel: channel.name.as_str().into(),
             account: account.config().label.as_str().into(),
-            price_permille: channel.price_permille,
             protocol: target,
             transport: Transport::Http,
             model_sent: model_sent.clone(),
+            official: self.snapshot.routes.index.official(&model_sent).cloned(),
             status: 0,
             duration_ms: 0,
             ttft_ms: None,
             rule: 0,
             why,
             body_bytes: req.body_bytes,
-            req_headers: headers.clone(),
+            // 凭据加上以后、发送之前才抄下来。
+            req_headers: HeaderMap::new(),
             res_headers: HeaderMap::new(),
             events: Vec::new(),
             partial: false,
@@ -506,13 +539,18 @@ impl Flow<'_> {
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
         }
-        let request = upstream_uri(&format!("{prefix}{path}"), why == REPLAY, &mut headers).map(|uri| {
+        let url = format!("{prefix}{path}");
+        wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
+        let request = upstream_uri(&url, why == REPLAY, &mut headers).map(|uri| {
             let mut request = Request::new(body);
             *request.method_mut() = self.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
             request
         });
+        if let Ok(request) = &request {
+            self.log.this().req_headers = request.headers().clone();
+        }
         self.sent += 1;
         self.sent_at = Instant::now();
         let ready = app.upstreams.for_account(&channel, &account).and_then(|client| Ok((client, request?)));

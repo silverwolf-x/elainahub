@@ -3,7 +3,7 @@ name: build
 # 每种触发跑什么，见 docs/ci.md。
 on:
   push:
-    branches: [main, s1]
+    branches: [main, next]
     paths: &code
       - "src/**"
       - "sdk/**"
@@ -29,23 +29,22 @@ on:
         type: boolean
         default: false
       lto:
-        description: 完整运行用哪种 LTO。fat 和发布一样，慢几分钟
+        description: 完整运行时主程序用哪种 LTO。fat 和发布一样，慢几分钟
         type: choice
         options: [thin, fat]
         default: thin
   workflow_call:
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  # 推送 next 的运行要跑完才存得下缓存，不取消。排队的只留最新一个。
+  cancel-in-progress: ${{ github.ref != 'refs/heads/next' }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  # 发布标签用 fat，和 Cargo.toml 一致。进 main 之前用 thin。推送 s1 和 PR 不做。
-  LTO: ${{ (github.ref_type == 'tag' || inputs.full && inputs.lto == 'fat') && 'fat' || (github.base_ref == 'main' || github.ref == 'refs/heads/main' || inputs.full) && 'thin' || 'off' }}
 
 jobs:
   # 每项占一台机器，互不等待。
@@ -54,25 +53,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll", "bench"]' || github.event_name == 'pull_request' && '["lint", "test", "bare"]' || '["lint", "test", "bare", "exe", "dll", "bench"]') }}
+        # exe thin 只在推送 main 时跑，给发往 main 的 PR 存缓存，不出产物。
+        job: ${{ fromJSON((github.ref == 'refs/heads/main' && github.event_name == 'push') && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "exe thin", "dll"]' || (github.base_ref == 'main' || github.ref_type == 'tag' || inputs.full) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll"]' || github.event_name == 'workflow_dispatch' && '["lint", "test", "bare", "exe", "dll"]' || '["lint", "test", "bare"]') }}
     runs-on: windows-latest
     env:
       CARGO_HOME: D:\cargo
       CARGO_INCREMENTAL: "1"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+      # 推送 main 和发布标签用 fat，和 Cargo.toml 一致：标签直接接上 main 编好的。插件 DLL 小，一直用 fat。其余用 thin。
+      LTO: ${{ matrix.job != 'exe thin' && (matrix.job == 'dll' || github.ref_type == 'tag' || github.ref == 'refs/heads/main' && github.event_name == 'push' || inputs.full && inputs.lto == 'fat') && 'fat' || 'thin' }}
+      # 完整运行另加文档测试。
+      FULL: ${{ github.base_ref == 'main' || github.ref_type == 'tag' || github.ref == 'refs/heads/main' && github.event_name == 'push' || inputs.full }}
     defaults:
       run:
         shell: bash
     steps:
       # target/ 用绝对路径，恢复缓存和检出可以同时进行。
-      # rest 用 lint 的缓存，bench 用 exe 的，自己不存。不同 LTO 的产物不能共用，分开存。
+      # rest 用 lint 的缓存，自己不存。不同 LTO 的产物不能共用，分开存。
       - name: Restore the last build
         id: cache
         background: true
         uses: actions/cache/restore@v6
         with:
-          key: &name check-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job == 'bench' && 'exe' || matrix.job }}${{ contains('exe dll bench', matrix.job) && format('-{0}', env.LTO) || '' }}-
+          key: &name check-${{ startsWith(matrix.job, 'rest') && 'lint' || startsWith(matrix.job, 'exe') && format('exe-{0}', env.LTO) || matrix.job == 'dll' && 'dll-fat' || matrix.job }}-
           restore-keys: *name
           path: &built |
             ${{ github.workspace }}\target
@@ -105,7 +109,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: elainahub-debug
-          path: target/debug/elainahub.exe
+          path: dist/debug
           if-no-files-found: error
           retention-days: 7
       - name: Check
@@ -117,7 +121,7 @@ jobs:
           archive: false
           if-no-files-found: ignore
       - wait: [upload]
-      # package 从这里取。推送 s1 时它没做 LTO，只给试用。
+      # package 从这里取。
       - if: matrix.job == 'exe'
         uses: actions/upload-artifact@v7
         with:
@@ -125,6 +129,10 @@ jobs:
           path: target/release/elainahub.exe
           if-no-files-found: error
           retention-days: 7
+      # 测刚编好的主程序。放在这台机器上，编译器已经热了，不用另开一台。
+      - if: matrix.job == 'exe'
+        name: Bench
+        run: bash .github/scripts/check.sh job_bench target/release/elainahub.exe
       # gui.yml 从这里取 sample.dll。
       - if: matrix.job == 'dll'
         uses: actions/upload-artifact@v7
@@ -133,19 +141,13 @@ jobs:
           path: dist/plugins
           if-no-files-found: error
           retention-days: 7
-      - if: matrix.job == 'bench' && env.LTO != 'off'
-        uses: actions/upload-artifact@v7
-        with:
-          path: target/release/examples/bench.exe
-          archive: false
-          if-no-files-found: error
-      # 只有 s1 和 main 保存，PR 都从它们的结果接着编译。
-      - if: &save github.event_name == 'push' && github.ref_type == 'branch' && matrix.job != 'bench' && !startsWith(matrix.job, 'rest')
+      # 只有推送 next 和 main 时保存。PR 读得到的是目标分支和 main 的缓存。
+      - if: &save github.event_name == 'push' && github.ref_type == 'branch' && !startsWith(matrix.job, 'rest')
         run: bash .github/scripts/check.sh save
       - if: *save
         uses: actions/cache/save@v6
         with:
-          key: check-${{ matrix.job }}${{ contains('exe dll', matrix.job) && format('-{0}', env.LTO) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}${{ github.run_id }}-${{ github.run_attempt }}
           path: *built
       # 名字里有工具链的指纹。没换过就已经有了，不再存。
       - if: github.event_name == 'push' && github.ref_type == 'branch' && matrix.job == 'lint' && steps.rust.outputs.cache-matched-key != format('rust-{0}', steps.restore.outputs.toolchain)
@@ -154,9 +156,10 @@ jobs:
           key: rust-${{ steps.restore.outputs.toolchain }}
           path: D:\rust
 
-  # 每份缓存只留最新的，加上这次要存的，每份最多两个。免得占满 10 GB。
+  # 新的存好以后删掉旧的，每份缓存只留最新的一个。免得占满 10 GB，把别的分支的挤掉。
   prune:
-    if: github.event_name == 'push' && github.ref_type == 'branch'
+    needs: check
+    if: always() && github.event_name == 'push' && github.ref_type == 'branch'
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -173,7 +176,7 @@ jobs:
   # 只装配，不编译。
   package:
     needs: check
-    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.ref_type == 'tag' || inputs.full
+    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' && github.event_name == 'push' || github.ref_type == 'tag' || inputs.full
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -198,7 +201,7 @@ jobs:
           test -s dist/external.txt
           mkdir -p dist/app/data/plugins
           sed 's|.*|dist/plugins/&.dll|' dist/external.txt | xargs cp -t dist/app/data/plugins
-          cp LICENSE README.md dist/app/
+          cp LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
           touch dist/app/portable.txt
           stat -c '%n: %s 字节' dist/app/elainahub.exe dist/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
       # 三个包互不依赖，同时压缩。

@@ -110,7 +110,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else {
-                        for name in SECRET_NAMES {
+                        // 回显客户端的凭据。网关自己发的请求（不是流式）没带，就没有可回显的。
+                        let from_client = body.windows(13).any(|w| w == br#""stream":true"#);
+                        for name in SECRET_NAMES.into_iter().filter(|_| from_client) {
                             response.headers_mut().append(name, CANARY.parse().expect("header"));
                         }
                         // 名字看不出是密钥，但值里有网关知道的密钥。
@@ -224,6 +226,21 @@ fn failover_stream_usage_and_restart() {
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);
+    // 管理页按预设登录时发的就是这种请求，以前一律被配置层拒掉。建完就删，不影响下面的选路。
+    let preset =
+        json!({"preset": "openai", "login": "api_key", "key": "sk-preset-test", "base_url": "http://127.0.0.1:9/v1"});
+    let made = api.admin(&gateway, "POST", "/api/upstreams", preset);
+    api.admin(&gateway, "DELETE", &format!("/api/upstreams/{}", made["id"]), json!(null));
+    // 改渠道地址：旧地址上的手写接口跟着搬，别处的不动。漏搬的话请求和密钥会继续发给旧地址。
+    let mut hand = channel("http://127.0.0.1:9".into());
+    hand["name"] = json!("hand");
+    hand["endpoints"] = json!({"chat": "http://127.0.0.1:9/a/v1", "messages": "http://localhost:9/v1"});
+    let hand = api.admin(&gateway, "POST", "/api/upstreams", hand)["id"].clone();
+    api.set(&gateway, &format!("/upstream/{hand}/base_url"), &json!("http://127.0.0.1:10"));
+    let state = api.admin(&gateway, "GET", "/api/state", json!(null)).to_string();
+    assert!(state.contains("http://127.0.0.1:10/a/v1") && state.contains("http://localhost:9/v1"), "{state}");
+    assert!(!state.contains("http://127.0.0.1:9/a/v1"), "{state}");
+    api.admin(&gateway, "DELETE", &format!("/api/upstreams/{hand}"), json!(null));
     let first = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/bad/v1")));
     let second = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/good/v1")));
     for id in [&first["id"], &second["id"]] {
@@ -242,6 +259,8 @@ fn failover_stream_usage_and_restart() {
     let mut headers = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
     headers.push(("anthropic-beta", "oauth-2025-04-20,context-1m"));
     headers.extend(SECRET_NAMES[1..].iter().map(|name| (*name, CANARY)));
+    // 不认识的头现在存原值：普通值要查得到，夹着密钥的照样不能落盘。
+    headers.extend([("x-note", "plain-note"), ("x-leak", CANARY)]);
     let (status, received) = api.send("POST", &format!("{base}/v1/messages"), &headers, sent.clone());
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
@@ -275,7 +294,14 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(r["usage"]["cache_read"], 3);
         assert_eq!(r["usage"]["output"], 7);
     };
-    check(api.records(&gateway));
+    let items = api.records(&gateway);
+    let path = format!("/api/requests/{}/headers", items[0]["id"]);
+    let shown = api.admin(&gateway, "GET", &path, json!(null)).to_string();
+    for real in ["plain-note", "content-length", "\"host\"", "authorization"] {
+        assert!(shown.contains(real), "{real}");
+    }
+    assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good"));
+    check(items);
     gateway.shutdown();
 
     let gateway = start(&dir);
@@ -306,6 +332,16 @@ fn failover_stream_usage_and_restart() {
     let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
     assert_eq!(status, 502);
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
+    // 网关自己发的也花钱，漏记了看不出来。
+    let ask = json!({"channel_id": second["id"], "model": "my-alias"});
+    let tried = api.admin(&gateway, "POST", "/api/try", ask);
+    assert_eq!(tried["usage"]["output"], 7, "{tried}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let billed = |r: &Value| r["id"] == tried["request_id"] && r["origin"] == "test" && r["usage"] == tried["usage"];
+    while !api.records(&gateway).iter().any(billed) {
+        assert!(Instant::now() < deadline, "没有入账：{tried}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");

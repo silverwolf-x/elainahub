@@ -6,7 +6,6 @@ function type(key, name, value) {
   draw();
 }
 const input = (key, name, props = {}) => h(props.area ? 'textarea' : 'input', { id: key + name, value: typed(key, name) ?? '', autocomplete: 'off', spellcheck: 'false', ...props, area: undefined, oninput: event => type(key, name, event.target.value) });
-const choose = (key, name, options, value) => h('select', { id: key + name, value: typed(key, name) ?? value, onchange: event => type(key, name, event.target.value) }, options.map(([id, label]) => h('option', { value: id }, label)));
 
 const shown = {
   int: value => value ?? '',

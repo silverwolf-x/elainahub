@@ -1,6 +1,8 @@
 // 手机的口令重启后不变，所以存久一点。本机窗口的每次都换，关掉就忘。
 const vault = ['127.0.0.1', 'localhost'].includes(location.hostname) ? sessionStorage : localStorage;
 let token = vault.getItem('token') || '';
+// 正在用一次性口令换会话。
+let entering = null;
 let state = null;
 let locked = false;
 let online = true;
@@ -20,6 +22,7 @@ function explain(error) {
 }
 
 async function api(method, path, body) {
+  await entering;
   const reply = await fetch('/api/' + path, {
     method,
     headers: { 'x-elaina-admin': token, ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) },
@@ -46,7 +49,12 @@ async function api(method, path, body) {
 const ops = new Map();
 const seen = new Set();
 async function run(key, work, ok) {
-  if (ops.get(key)?.busy) return undefined;
+  // 丢掉的点击一定要让人看见：正常情况下按钮忙时是灰的，走到这里多半是同一个 key 套了两层。
+  if (ops.get(key)?.busy) {
+    console.warn('run: busy, dropped', key);
+    toast(t('上一步还没做完，这次没有执行。'), 'warn');
+    return undefined;
+  }
   ops.set(key, { busy: true });
   draw();
   try {
@@ -83,6 +91,8 @@ async function load(path) {
   const entry = cache.get(path);
   if (!entry || entry.busy) return;
   entry.busy = true;
+  // 从开始读的时候算起：读的途中写进来的请求，这份数据里可能没有。
+  const started = Date.now();
   try {
     entry.data = await api('GET', path);
     entry.error = undefined;
@@ -90,8 +100,13 @@ async function load(path) {
     entry.error = explain(error);
   }
   entry.busy = false;
-  entry.at = Date.now();
+  entry.at = started;
   draw();
+  // 读的途中又要求重读（刚保存或刚同步过），手上这份可能是旧的，再读一次。
+  if (entry.again) {
+    entry.again = false;
+    await load(path);
+  }
 }
 function get(path, every) {
   let entry = cache.get(path);
@@ -106,8 +121,9 @@ function get(path, every) {
 function reload(prefix) {
   for (const [path, entry] of cache) {
     if (!path.startsWith(prefix)) continue;
-    if (entry.round === round) load(path);
-    else cache.delete(path);
+    if (entry.round !== round) cache.delete(path);
+    else if (entry.busy) entry.again = true;
+    else load(path);
   }
 }
 function forget() {
@@ -118,7 +134,7 @@ function show(path, render, { every, empty } = {}) {
   const entry = get(path, every);
   const again = entry.error && h('div.note.error', { role: 'alert' }, h('div', t('读取失败：{0}', entry.error)),
     h('button', { onclick: () => load(path), disabled: entry.busy }, t('重试')));
-  if (entry.data === undefined) return again || h('p.dim', { role: 'status' }, t('正在读取…'));
+  if (entry.data === undefined) return again || skeleton();
   return h('div.stack', again, empty && !(entry.data.items || entry.data).length ? empty() : render(entry.data));
 }
 
@@ -144,6 +160,16 @@ async function configure(set, from = state.revision) {
 
 const rest = ms => new Promise(done => setTimeout(done, ms));
 let stream = null;
+// HTTP/1.1 下浏览器对一个主机最多 6 条连接，每个标签页的事件流占一条。隐藏久一点就放开，切回来时补读。
+let parking;
+let parked = false;
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(parking);
+  if (document.hidden) parking = setTimeout(() => {
+    parked = true;
+    stream?.abort();
+  }, 5000);
+});
 async function live() {
   let first = true;
   for (;;) {
@@ -156,15 +182,16 @@ async function live() {
       continue;
     }
     const again = !first;
-    if (again) refresh();
     first = false;
     stream = new AbortController();
+    parked = false;
     let watchdog;
     const alive = () => {
       clearTimeout(watchdog);
       watchdog = setTimeout(() => stream.abort(), 40000);
     };
     try {
+      await entering;
       alive();
       const reply = await fetch('/api/live', { headers: { 'x-elaina-admin': token }, signal: stream.signal });
       if (reply.status === 403) {
@@ -174,8 +201,13 @@ async function live() {
       }
       if (!reply.ok) throw new Failure('HTTP ' + reply.status);
       const reader = reply.body.pipeThrough(new TextDecoderStream()).getReader();
-      if (!online) reload('');
-      if (again) missed();
+      // 订上事件以后才读状态：中间发生的变化不会漏。读的时候来的事件在流里排着。
+      await refresh();
+      // 断开期间的推送收不到了，读过的数据也要重读。
+      if (again) {
+        reload('');
+        missed();
+      }
       online = true;
       draw();
       let pending = '';
@@ -188,11 +220,16 @@ async function live() {
         frames.forEach(frame);
       }
     } catch (error) {
+      // 事件流一开始就连不上时，也要读一次状态，页面上才有原因和“重试”。
+      if (!state && !document.hidden) await refresh();
       if (error.name !== 'AbortError') console.warn('live', error);
     } finally {
       clearTimeout(watchdog);
     }
-    if (document.hidden) continue;
+    // 口令作废了，不算断线，不用等。
+    if (document.hidden || locked) continue;
+    // 自己放开的连接：刚放开就切回来了，直接重连，不算断线。
+    if (parked) continue;
     online = false;
     draw();
     await rest(5000);
@@ -214,9 +251,12 @@ function frame(text) {
 }
 
 const heard = {
+  revoked: () => {
+    locked = true;
+  },
   hello: body => body.revision !== state.revision && refresh(),
   config: body => {
-    if (body.revision !== state.revision) refresh();
+    if (body.checks || body.revision !== state.revision) refresh();
     reload('plugins');
     reload('config');
   },
@@ -232,6 +272,11 @@ const heard = {
   },
   plugin: () => reload('plugins'),
   request: body => arrived(body),
+  // 以前没算成的花费补上了。
+  costs: () => {
+    reload('usage');
+    reload('plugins');
+  },
   totals: body => {
     const { skipped, ...totals } = body;
     Object.assign(state, totals);

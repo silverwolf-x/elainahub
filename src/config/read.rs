@@ -9,10 +9,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json};
 use toml_edit::{Document, Item, Key, TableLike, Value};
 
+use super::UpdateChannel;
 use super::{
-    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier, Role,
+    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier,
+    NameConfig, Role,
 };
 use crate::discover;
+use crate::names;
 use crate::redact::HeaderRules;
 use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig};
 
@@ -257,6 +260,7 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         "rpm",
         "proxy",
         "headers",
+        "note",
     ])?;
     let id = node.id()?;
     let mut headers = node.map("headers")?;
@@ -272,7 +276,7 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
     let label = node.text("label")?;
     Ok(AccountConfig {
         id,
-        label: if label.is_empty() { format!("账号 {id}") } else { label },
+        label,
         kind: node.choice("kind", "api_key、codex、claude、client_login")?.unwrap_or(AccountKind::ApiKey),
         secret: node.text("secret")?,
         enabled: node.flag("enabled")?.unwrap_or(true),
@@ -282,7 +286,18 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         rpm: node.number("rpm", 0, "0 到 4294967295")?,
         proxy: proxy(node, secret)?,
         headers,
+        note: node.text("note")?,
     })
+}
+
+/// 没起名的账号按它在渠道里的顺序编号，账号和渠道共用的内部编号不给人看。
+fn numbered(mut accounts: Vec<AccountConfig>) -> Vec<AccountConfig> {
+    for (n, account) in accounts.iter_mut().enumerate() {
+        if account.label.is_empty() {
+            account.label = format!("账号 {}", n + 1);
+        }
+    }
+    accounts
 }
 
 fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channel, Problem> {
@@ -300,6 +315,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         "sticky",
         "proxy",
         "allow_private",
+        // 旧版的中转倍率。认得它才不会报错，不再起作用。
         "price_permille",
         "aliases",
         "account",
@@ -362,9 +378,8 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         sticky: node.flag("sticky")?.unwrap_or(true),
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
-        price_permille: node.number("price_permille", 1000, "0 到 4294967295")?,
         aliases: node.map("aliases")?,
-        accounts: node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?,
+        accounts: numbered(node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?),
         base_url,
         discovery,
         hidden: found.hidden,
@@ -417,7 +432,9 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         message: format!("TOML 写法有误（{}）", e.message()),
     })?;
     let root = Node { text, table: doc.as_table(), span: None };
-    root.known(&["schema", "next_id", "server", "window", "storage", "client", "upstream", "model", "feature"])?;
+    root.known(&[
+        "schema", "next_id", "server", "window", "storage", "update", "client", "upstream", "model", "name", "feature",
+    ])?;
     let schema = root.number("schema", 2u32, "0 到 4294967295")?;
     if schema != 2 {
         return Err(root.wrong("schema", format!("这个版本只认识 schema = 2，文件里是 {schema}")));
@@ -435,6 +452,15 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     if let Some(window) = root.child("window")? {
         window.known(&["close_to_tray"])?;
         config.close_to_tray = window.flag("close_to_tray")?.unwrap_or(false);
+    }
+    if let Some(update) = root.child("update")? {
+        update.known(&["channel", "auto"])?;
+        config.update.channel = match update.text("channel")?.as_str() {
+            "" | "release" => UpdateChannel::Release,
+            "prerelease" => UpdateChannel::Prerelease,
+            _ => return Err(update.wrong("channel", "channel 只能是 release 或 prerelease")),
+        };
+        config.update.auto = update.flag("auto")?.unwrap_or(true);
     }
     if let Some(storage) = root.child("storage")? {
         storage.known(&["detail_days", "finding_days", "max_mb"])?;
@@ -479,6 +505,18 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             return Err(node.wrong("name", format!("模型 {} 重复了", model.name)));
         }
         config.models.push(model);
+    }
+    if let Some(all) = root.child("name")? {
+        for (name, _) in all.table.iter() {
+            let Some(node) = all.child(name)? else { continue };
+            node.known(&["pattern", "enabled"])?;
+            let pattern = Some(node.text("pattern")?).filter(|pattern| !pattern.is_empty());
+            if let Some(pattern) = &pattern {
+                names::compile(pattern).map_err(|why| node.wrong("pattern", why))?;
+            }
+            let enabled = node.flag("enabled")?.unwrap_or(true);
+            config.names.insert(name.to_owned(), NameConfig { pattern, enabled });
+        }
     }
     if let Some(features) = root.child("feature")? {
         for (id, _) in features.table.iter() {

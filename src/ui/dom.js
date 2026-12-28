@@ -1,11 +1,11 @@
 const SVG = 'http://www.w3.org/2000/svg';
-const DRAWN = new Set(['svg', 'rect', 'line']);
+const DRAWN = new Set(['svg', 'rect', 'line', 'path']);
 
 function kids(list, out = []) {
   for (const kid of list) {
     if (Array.isArray(kid)) kids(kid, out);
     else if (kid instanceof Node) out.push(kid);
-    else out.push(document.createTextNode(kid === undefined || kid === null || kid === false ? '' : String(kid)));
+    else out.push(document.createTextNode(kid === undefined || kid === null || kid === false ? '' : relayed(String(kid))));
   }
   return out;
 }
@@ -27,7 +27,7 @@ function h(tag, props, ...rest) {
       (node._on ||= {})[key] = value;
       node[key] = value;
     } else if (key === 'href' && !/^(https?:\/\/|#)/i.test(value)) continue;
-    else node.setAttribute(key, value === true ? '' : String(value));
+    else node.setAttribute(key, value === true ? '' : key === 'title' || key === 'aria-label' ? relayed(String(value)) : String(value));
   }
   node.append(...kids(rest));
   if (node._value !== undefined) node.value = node._value;
@@ -87,13 +87,31 @@ function morph(parent, list) {
 }
 
 let drawing = false;
+// 看不见的标签页不画：每个请求都会推来几条变化，画了也没人看。切回来时画最新的。
+document.addEventListener('visibilitychange', () => document.hidden || draw());
 function draw() {
-  if (drawing) return;
+  if (drawing || document.hidden) return;
   drawing = true;
-  requestAnimationFrame(() => {
+  let timer = 0, tick = 0;
+  // 浏览器可能迟迟不给动画帧，读到的数据会一直画不上去，所以另有定时器兜底。
+  const now = () => {
+    if (!drawing) return;
+    clearTimeout(timer);
+    cancelAnimationFrame(tick);
     drawing = false;
-    paint();
-  });
+    // 重画时挪动带焦点的节点，浏览器会把焦点丢到页面上。在这里还回去，所有列表都管到。
+    const held = document.activeElement;
+    try {
+      paint();
+      if (held?.isConnected && document.activeElement === document.body) held.focus({ preventScroll: true });
+    } catch (error) {
+      // 画整页时出错要写在页面上，不然页面停在旧内容，看起来像一直在读取。
+      fault('paint', error);
+      document.getElementById('notices').replaceChildren(h('div.note.error', { role: 'alert' }, t('界面出错了：{0}', faults.get('paint'))));
+    }
+  };
+  tick = requestAnimationFrame(now);
+  timer = setTimeout(now, 200);
 }
 
 const faults = new Map();
@@ -130,22 +148,35 @@ function closeDialog(dialog) {
   draw();
 }
 
+// 右边的侧栏。不挡住页面，按 Esc 关。
+const openPanel = panel => openDialog({ ...panel, side: true });
+addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !event.defaultPrevented && dialogs.at(-1)?.side && !document.querySelector('.menu:popover-open')) {
+    // 不拦下默认动作，浏览器会接着把下面的模态框也关掉。
+    event.preventDefault();
+    closeDialog(dialogs.at(-1));
+  }
+});
+
 function paintDialogs(all) {
   for (const [dialog, body] of all) {
     const top = dialog === dialogs.at(-1);
     const parts = [
-      h('div.head', h('h1', dialog.title()), h('button', { onclick: () => closeDialog(dialog), 'aria-label': t('关闭') }, '✕')),
+      h('div.head', h('h1', dialog.title()), iconButton('close', t('关闭'), () => closeDialog(dialog))),
       h('div.stack', top && leftovers.length ? h('div.tight', leftovers) : null, body),
     ];
     if (!dialog.node) {
-      dialog.node = h('dialog', { class: dialog.big ? 'big' : '', onclose: () => closeDialog(dialog) }, parts);
+      dialog.node = h('dialog', { class: dialog.side ? 'side-panel' : dialog.big ? 'big' : '', onclose: () => closeDialog(dialog) }, parts);
       document.body.append(dialog.node);
-      dialog.node.showModal();
+      // 下面有模态框时侧栏也要进顶层，不然被它盖住。
+      if (dialog.side && !dialogs.some(other => other !== dialog && !other.side)) dialog.node.show();
+      else dialog.node.showModal();
       dialog.node.querySelector('[autofocus]')?.focus();
     } else morph(dialog.node, kids(parts));
   }
 }
 
+// 只在删数据和作废密钥前用。别的操作直接做，用 undoable 给「撤销」。
 function ask({ title, text, yes, danger = true }) {
   return new Promise(resolve => {
     let answer = false;
@@ -165,15 +196,26 @@ function ask({ title, text, yes, danger = true }) {
   });
 }
 
-function toast(text, kind = 'ok') {
+// undo 是撤销时做的事，给了就多一个「撤销」按钮，也停得久一点。
+function toast(text, kind = 'ok', undo) {
   const box = document.getElementById('toasts');
-  const item = h('div.toast', { class: kind }, text);
+  const close = () => {
+    item.remove();
+    if (!box.firstElementChild.childElementCount && box.matches(':popover-open')) box.hidePopover();
+  };
+  const item = h('div.toast', { class: kind }, h('span', text), undo && h('button', { onclick: () => {
+    close();
+    undo();
+  } }, icon('undo'), t('撤销')));
   if (!box.firstElementChild) box.append(h('div'));
   box.firstElementChild.append(item);
   if (box.matches(':popover-open')) box.hidePopover();
   box.showPopover();
-  setTimeout(() => {
-    item.remove();
-    if (!box.firstElementChild.childElementCount) box.hidePopover();
-  }, 4000);
+  setTimeout(close, undo ? 9000 : 4000);
+}
+// 直接做，做完给「撤销」。work 的返回值交给 undo。两边出错都写在 trouble(key) 的位置。
+async function undoable(key, text, work, undo) {
+  const result = await run(key, work);
+  if (result !== undefined) toast(text, 'ok', () => run(key, () => undo(result), t('已撤销')));
+  return result;
 }

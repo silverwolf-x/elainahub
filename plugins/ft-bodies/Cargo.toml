@@ -7,6 +7,8 @@ description = "保存失败请求的正文"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

@@ -1,65 +1,17 @@
 //! 价表、手写价格和选哪一档。
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use elaina_plugin::clock;
 use serde_json::Value as Json;
 
 use crate::names::key;
-
-include!(concat!(env!("OUT_DIR"), "/prices.rs"));
+use crate::table::{Rates, Row, Table, Tier};
 
 const WEEK: i64 = 7 * 1440;
 /// 1970-01-01 是星期四。周一零点算 0。
 const EPOCH_MINUTE: i64 = 3 * 1440;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tier {
-    Standard,
-    Flex,
-    Priority,
-    Ultrafast,
-    /// Anthropic 的快速模式。它自己的 `priority` 是预付容量，价格不变。
-    Fast,
-}
-
-impl Tier {
-    pub fn of(name: &str) -> Tier {
-        let known = [Tier::Flex, Tier::Priority, Tier::Ultrafast, Tier::Fast];
-        known.into_iter().find(|t| t.name().eq_ignore_ascii_case(name)).unwrap_or(Tier::Standard)
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Tier::Standard => "standard",
-            Tier::Flex => "flex",
-            Tier::Priority => "priority",
-            Tier::Ultrafast => "ultrafast",
-            Tier::Fast => "fast",
-        }
-    }
-}
-
-/// 每个 token 多少皮美元。`None` 是不知道。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Rates {
-    pub input: u64,
-    pub read: Option<u64>,
-    pub write: Option<u64>,
-    pub write_1h: Option<u64>,
-    pub output: u64,
-}
-
-/// 一档价格和它在什么条件下用。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Row {
-    pub tier: Tier,
-    /// 输入总量超过它才用。
-    pub over: u64,
-    /// 从什么时候起用。
-    pub from_ms: i64,
-    /// 只在一周的这些分钟里用（UTC，周一零点是 0）。空的表示一直用。
-    pub week: &'static [(u16, u16)],
-    pub rates: Rates,
-}
 
 impl Row {
     fn open(&self, minute: i64) -> bool {
@@ -67,17 +19,22 @@ impl Row {
     }
 }
 
-/// 决定用哪一档的三件事。
+/// 决定用哪一档的几件事。
 #[derive(Clone, Copy)]
 pub struct Terms {
     pub tier: Tier,
     /// 输入总量，含缓存。
     pub context: u64,
     pub time_ms: i64,
+    /// 是事后补算的，要在说明里写出用的是哪天的价。
+    pub late: bool,
 }
 
 /// 先看生效时间，再看长上下文，再看档位，最后看低谷时段。O(档数)，档数至多十几。
-fn pick(rows: &'static [Row], Terms { tier, context, time_ms }: Terms) -> Option<&'static Row> {
+fn pick(rows: &[Row], Terms { tier, context, time_ms, .. }: Terms) -> Option<&Row> {
+    // OpenAI 把 `priority` 改名叫 `fast`，新模型的响应里写 `fast`，价表还叫 `priority`。
+    let renamed = tier == Tier::Fast && !rows.iter().any(|r| r.tier == Tier::Fast);
+    let tier = if renamed { Tier::Priority } else { tier };
     let minute = (time_ms.div_euclid(60_000) + EPOCH_MINUTE).rem_euclid(WEEK);
     let since = rows.iter().map(|r| r.from_ms).filter(|from| *from <= time_ms).max()?;
     rows.iter()
@@ -100,11 +57,10 @@ fn undated(name: &str) -> Option<&str> {
     cut.or_else(|| name.strip_suffix("-latest")).filter(|rest| !rest.is_empty())
 }
 
-fn embedded(model: &str) -> Option<&'static [Row]> {
-    let find = |name: &str| PRICES.binary_search_by(|(known, _)| (*known).cmp(name)).ok().map(|at| PRICES[at].1);
+fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a [Row]> {
     let mut name = model;
     loop {
-        if let Some(rows) = find(name) {
+        if let Some(rows) = table.rows(name) {
             return Some(rows);
         }
         name = undated(name)?;
@@ -135,6 +91,11 @@ impl Manual {
         Ok(Manual(all))
     }
 
+    /// 用户给这个写法单独定过价。
+    pub fn has(&self, channel: u32, model: &str) -> bool {
+        self.find(channel, &key(model)).is_some()
+    }
+
     fn find(&self, channel: u32, model: &str) -> Option<Rates> {
         if self.0.is_empty() {
             return None;
@@ -143,20 +104,34 @@ impl Manual {
     }
 }
 
+/// 这个名字有没有价：用户定的，或价表里的。O(1)。
+pub fn priced(manual: &Manual, table: &Table, channel: u32, model: &str) -> bool {
+    let model = key(model);
+    manual.find(channel, &model).is_some() || listed(table, &model).is_some()
+}
+
 /// 查到的价，和给人看的来源说明。
 pub struct Price {
     pub rates: Rates,
-    pub source: &'static str,
+    pub source: Arc<str>,
     pub note: String,
 }
 
-/// 时间 O(log 模型数)，加上档数。
-pub fn find(manual: &Manual, channel: u32, model: &str, terms: Terms) -> Option<Price> {
+/// 本机日期，例如 2026-12-28。
+fn today() -> String {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let date = clock::date(clock::local_ms(ms));
+    format!("{}-{:02}-{:02}", date / 10_000, date / 100 % 100, date % 100)
+}
+
+/// 时间 O(档数)。
+pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Terms) -> Option<Price> {
     let model = key(model);
     if let Some(rates) = manual.find(channel, &model) {
-        return Some(Price { rates, source: "手写", note: String::new() });
+        let note = if terms.late { format!("late own {}", today()) } else { String::new() };
+        return Some(Price { rates, source: "手写".into(), note });
     }
-    let row = pick(embedded(&model)?, terms)?;
+    let row = pick(listed(table, &model)?, terms)?;
     let mut note = Vec::new();
     if row.tier != Tier::Standard {
         note.push(row.tier.name().to_owned());
@@ -169,5 +144,8 @@ pub fn find(manual: &Manual, channel: u32, model: &str, terms: Terms) -> Option<
     if !row.week.is_empty() {
         note.push("off-peak".to_owned());
     }
-    Some(Price { rates: row.rates, source: UPDATED, note: note.join(", ") })
+    if terms.late {
+        note.push(format!("late {}", table.updated));
+    }
+    Some(Price { rates: row.rates, source: table.updated.clone(), note: note.join(", ") })
 }

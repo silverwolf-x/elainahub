@@ -3,26 +3,20 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
-use elaina_plugin::{TaskView, agent, class, outcome, task};
-use http_body_util::BodyExt;
+use bytes::Bytes;
+use elaina_plugin::{TaskView, task};
 use hyper::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use hyper::{HeaderMap, Method, Request, Uri};
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore};
-use tokio::time::error::Elapsed;
-use tokio::time::{Instant, MissedTickBehavior, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, timeout};
 
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
 use crate::accounts::Account;
 use crate::config::Channel;
-use crate::proxy::operation;
-use crate::relay::{Log, millis};
-use crate::scan::Scan;
-use crate::store::next_id;
-use crate::types::{AccountKind, Availability, Origin, Protocol, RequestRecord, RequestState, Transport, Try};
+use crate::ledger::{self, Payer};
+use crate::types::{AccountKind, Availability, Origin, Protocol};
 use crate::upload::SendBody;
-use crate::upstream::explain;
 use crate::{App, now_ms};
 
 const TICK: Duration = Duration::from_secs(60);
@@ -32,8 +26,6 @@ const PER_HOUR: u32 = 200;
 const HOUR_MS: i64 = 3_600_000;
 const SEND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_REPLY: usize = 1024 * 1024;
-/// 失败时留给日志的错误正文。
-const MAX_ERROR_BODY: usize = 64 * 1024;
 
 pub struct Sends {
     slots: Semaphore,
@@ -71,13 +63,19 @@ pub struct Job {
 }
 
 impl Job {
-    fn tick() -> Job {
+    pub fn tick() -> Job {
         Job { kind: task::TICK, status: 0, channel: 0, account: 0, name: String::new(), data: Bytes::new() }
     }
 }
 
-/// 在能阻塞的线程上跑一次 `task`，返回按钮的结果。
-fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, String> {
+/// 插件刚建好、还没进快照时交给它一份存盘的下载文件，当场跑完。归类在快照生成时取，这里不用管。
+pub fn boot(plugin: &Instance, name: &str, data: Bytes) -> Result<Value, String> {
+    let job = Job { kind: task::FEED, name: name.to_owned(), data, ..Job::tick() };
+    let sink = invoke(plugin, &job)?;
+    Ok(sink.ops.into_iter().find_map(|op| if let Op::Result(v) = op { Some(v) } else { None }).unwrap_or_default())
+}
+
+fn invoke(plugin: &Instance, job: &Job) -> Result<Sink, String> {
     let Some(hook) = plugin.vtable.task else { return Err("这个插件没有后台任务".into()) };
     let view = TaskView {
         size: size_of::<TaskView<'_>>() as u32,
@@ -91,14 +89,22 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
     };
     let mut sink = Sink::new(allow::TASK);
     // 不计时：后台任务慢得多，混进来会让平均耗时看不出转发路径的开销。
-    reading(Reads::Store(&app.store), || plugin.call(&mut sink, false, false, |this, out| hook(this, &view, out)))?;
+    plugin.call(&mut sink, false, false, |this, out| hook(this, &view, out))?;
+    Ok(sink)
+}
+
+/// 在能阻塞的线程上跑一次 `task`，返回按钮的结果。
+fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, String> {
+    let sink = reading(Reads::Store(&app.store), || invoke(plugin, job))?;
     let mut result = Value::Null;
     let mut writes = Vec::new();
     let mut sends = Vec::new();
+    let mut renamed = false;
     for op in sink.ops {
         match op {
             Op::Send(tag, errand) => sends.push((tag, errand)),
             Op::Result(value) => result = value,
+            Op::Models => renamed = true,
             op => writes.push(op),
         }
     }
@@ -110,6 +116,9 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
         };
         saved.inspect_err(|why| plugin.complain(why))?;
     }
+    if renamed {
+        app.rename().inspect_err(|why| plugin.complain(why))?;
+    }
     // 先写后发：写不进去就不花钱，回信再快也晚于这次写的行。
     for (tag, errand) in sends {
         tokio::spawn(deliver(app.clone(), plugin.clone(), tag, errand));
@@ -118,7 +127,7 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
 }
 
 /// 失败都已经记在插件上，调用方只在要告诉用户时才看返回值。
-async fn blocking(app: Arc<App>, plugin: Arc<Instance>, job: Job) -> Result<Value, String> {
+pub async fn blocking(app: Arc<App>, plugin: Arc<Instance>, job: Job) -> Result<Value, String> {
     let worker = plugin.clone();
     tokio::task::spawn_blocking(move || run(&app, &worker, &job)).await.unwrap_or_else(|e| {
         let why = format!("后台任务没有跑完：{e}");
@@ -145,6 +154,10 @@ pub async fn ticker(app: Weak<App>, migrated: Arc<Notify>) {
             () = migrated.notified() => false,
         };
         let Some(app) = app.upgrade() else { return };
+        for plugin in app.snapshot().plugins.feeding() {
+            // 失败已经记在插件上。
+            tokio::spawn(super::feed::run(app.clone(), plugin, false));
+        }
         for plugin in app.snapshot().plugins.ticking() {
             let first = !plugin.ticked.swap(true, Relaxed);
             if !first && !everyone {
@@ -214,100 +227,8 @@ fn account(app: &App, channel: &Channel, id: u32) -> Result<Arc<Account>, &'stat
     mine.find(|a| a.kind != AccountKind::ClientLogin).ok_or("这个账号用客户端自己的登录，网关没有凭据")
 }
 
-/// 要发的推理请求的日志，和客户端的一样记：它花了钱，花费估算和账单核对要看得到。
-/// 在 Drop 里交，发到一半退出也在。`headers` 是还没有加凭据的。O(正文长度)。
-fn log(
-    app: &Arc<App>,
-    plugin: &Instance,
-    errand: &Errand,
-    (channel, account, protocol): (&Channel, &Account, Protocol),
-    (headers, body): (&HeaderMap, &Bytes),
-) -> Log {
-    let path = errand.path.split('?').next().unwrap_or_default();
-    let mut scan = Scan::new(protocol == Protocol::Gemini);
-    // 读不懂的正文也照发，只是记录里少几项。
-    let _ = scan.feed(body);
-    let named = match protocol {
-        Protocol::Gemini => path.trim_start_matches("/models/").rsplit_once(':').map(|(name, _)| name.to_owned()),
-        _ => scan.model().map(|(name, _)| name.clone()),
-    };
-    let model = named.unwrap_or_else(|| errand.model.clone());
-    let req = RequestState {
-        id: next_id(),
-        client: "".into(),
-        protocol,
-        operation: operation(path),
-        agent: agent::OTHER,
-        class: class::UNKNOWN,
-        path: path.to_owned(),
-        model: model.clone(),
-        facts: scan.facts(&app.secrets),
-        stream: scan.stream() || path.ends_with(":streamGenerateContent"),
-        complete: true,
-        body_bytes: body.len() as u64,
-        headers: HeaderMap::new(),
-        login: 0,
-        models: Vec::new(),
-    };
-    let mut record = RequestRecord::new(req, now_ms(), app.snapshot().plugins.clone());
-    record.origin = Some(Origin { plugin: plugin.id().into(), replay_of: errand.replay_of });
-    record.tries.push(Try {
-        seq: 1,
-        channel_id: channel.id,
-        account_id: account.id,
-        channel: channel.name.as_str().into(),
-        account: account.config().label.as_str().into(),
-        price_permille: channel.price_permille,
-        protocol,
-        transport: Transport::Http,
-        model_sent: model,
-        status: 0,
-        duration_ms: 0,
-        ttft_ms: None,
-        rule: 0,
-        why: "plugin",
-        body_bytes: body.len() as u64,
-        req_headers: headers.clone(),
-        res_headers: HeaderMap::new(),
-        events: Vec::new(),
-        partial: false,
-        turnstate_removed: false,
-        losses: Vec::new(),
-    });
-    Log::new(app.clone(), record, Instant::now())
-}
-
-/// 上游给了什么。`whole` 是收完了，`why` 是没能收完的原因。
-fn note(log: &mut Log, status: u16, headers: HeaderMap, body: &Bytes, whole: bool, why: Option<&String>) {
-    let took = millis(log.start);
-    let ok = (200..300).contains(&status);
-    let record = log.record();
-    record.status = status;
-    record.outcome = match (ok, whole) {
-        (true, true) => outcome::OK,
-        (true, false) => outcome::INCOMPLETE,
-        (false, _) => outcome::ERROR,
-    };
-    if let Some(why) = why {
-        record.error.clone_from(why);
-    } else if !ok {
-        record.error_body = body.slice(..body.len().min(MAX_ERROR_BODY));
-    }
-    let this = log.this();
-    this.status = status;
-    this.duration_ms = took;
-    if headers.get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream")) {
-        this.transport = Transport::Sse;
-    }
-    this.res_headers = headers;
-    this.events = vec![body.clone()];
-    this.partial = !whole;
-}
-
 /// 发往这个渠道自己的地址，走它自己的代理，凭据由账号模块给出。不影响冷却。
 async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16, Bytes), String> {
-    let until = Instant::now() + SEND_TIMEOUT;
-    let late = |_: Elapsed| format!("{} 秒没有收完响应", SEND_TIMEOUT.as_secs());
     let channel = app.config().channels.iter().find(|c| c.id == errand.channel).cloned().ok_or("渠道不存在")?;
     let account = account(app, &channel, errand.account)?;
     let wanted = protocol_of(&errand.path);
@@ -338,37 +259,19 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
         version.or_insert(HeaderValue::from_static("2023-06-01"));
     }
     let client = app.upstreams.for_account(&channel, &account)?;
-    let auth = timeout_at(until, app.pool.auth(&account)).await.map_err(late)?.map_err(|e| e.to_string())?;
+    let auth =
+        timeout(SEND_TIMEOUT, app.pool.auth(&account)).await.map_err(|_| "等凭据超时")?.map_err(|e| e.to_string())?;
     // 余额之类的查询不花钱，不记。
-    let mut log = wanted.map(|protocol| log(app, plugin, errand, (&channel, &account, protocol), (&headers, &body)));
+    let origin = Origin::Plugin { plugin: plugin.id().into(), replay_of: errand.replay_of };
+    let payer = Payer::of(app, origin, &channel, account.id);
     auth.apply(endpoint.protocol, &mut headers);
+    crate::outgoing::wire_headers(&uri.to_string(), Some(body.len() as u64), &mut headers);
+    let mut log = wanted.map(|p| payer.open(p, &errand.path, &errand.model, &headers, &body));
     let mut request = Request::new(SendBody::from(body));
     *request.method_mut() = method;
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
 
-    let (mut status, mut head, mut all, mut whole) = (0, HeaderMap::new(), BytesMut::new(), false);
-    let exchange = async {
-        let response = client.request(request).await.map_err(|e| format!("上游连接失败：{}", explain(&e)))?;
-        let (parts, mut incoming) = response.into_parts();
-        status = parts.status.as_u16();
-        head = parts.headers;
-        while let Some(frame) = incoming.frame().await {
-            if let Ok(chunk) = frame.map_err(|e| format!("读响应失败：{e}"))?.into_data() {
-                all.extend_from_slice(&chunk);
-            }
-            if all.len() >= MAX_REPLY {
-                all.truncate(MAX_REPLY);
-                return Ok(());
-            }
-        }
-        whole = true;
-        Ok::<(), String>(())
-    };
-    let done = timeout_at(until, exchange).await.unwrap_or_else(|e| Err(late(e)));
-    let all = all.freeze();
-    if let Some(log) = &mut log {
-        note(log, status, head, &all, whole, done.as_ref().err());
-    }
-    done.map(|()| (status, all))
+    let got = ledger::send(&client, request, SEND_TIMEOUT, MAX_REPLY, log.as_mut()).await;
+    got.error.map_or(Ok((got.status, got.body)), Err)
 }

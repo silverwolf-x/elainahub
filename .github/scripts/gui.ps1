@@ -1,12 +1,12 @@
 # Drives the real window, tray and installer. It clicks, installs and uninstalls, so it only runs on CI.
-# -Part runs one share of the sections, so that four machines can split the work.
+# -Part runs one share, so that two machines can split the work. The admin page itself is a web page and is not tested here.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Plugin,
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$Upgrade,
     [Parameter(Mandatory)][string]$Out,
-    [Parameter(Mandatory)][ValidateSet('desk', 'window', 'looks', 'use')][string]$Part
+    [Parameter(Mandatory)][ValidateSet('panel', 'installer')][string]$Part
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -14,16 +14,13 @@ if ($env:GITHUB_ACTIONS -ne 'true') { throw 'gui.ps1 takes over the desktop; run
 
 $Exe = (Resolve-Path $Exe).Path
 $Plugin = (Resolve-Path $Plugin).Path
-# Every part starts with the first two: the rest need the channels they add and close_to_tray.
 $parts = @{
-    'first run' = 'desk', 'window', 'looks', 'use'
-    'tray' = 'desk', 'window', 'looks', 'use'
-    'notification' = @('desk')
-    'start-up time and memory' = @('desk')
-    'window behaviour' = @('window')
-    'interface' = 'looks', 'use'
-    'start-up problems still open the window' = @('looks')
-    'installer' = @('looks')
+    'data' = 'panel', 'installer'
+    'panel' = @('panel')
+    'notification' = @('panel')
+    'start-up time and memory' = @('panel')
+    'start-up problems' = @('panel')
+    'installer' = @('installer')
 }
 if ($Part -in $parts['installer']) {
     $Setup = (Resolve-Path $Setup).Path
@@ -83,7 +80,7 @@ public static class Win {
 '@
 [void][Win]::SetProcessDPIAware()
 
-$WM_CLOSE = 0x10; $WM_KEYDOWN = 0x100; $WM_LBUTTONUP = 0x202; $WM_RBUTTONUP = 0x205; $TRAY = 0x8001; $NIN_BALLOONUSERCLICK = 0x405
+$WM_CLOSE = 0x10; $WM_KEYDOWN = 0x100; $WM_LBUTTONDOWN = 0x201; $WM_LBUTTONUP = 0x202; $WM_RBUTTONUP = 0x205; $TRAY = 0x8001; $NIN_BALLOONUSERCLICK = 0x405
 $VK_RETURN = 0x0D; $VK_DOWN = 0x28
 
 $results = [ordered]@{}
@@ -147,7 +144,6 @@ function Get-Tree([int]$root) {
     } while ($grew)
     $all | Where-Object { $ids.Contains([int]$_.ProcessId) }
 }
-function Get-WebViews { @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*elainahub*webview*' }) }
 function Measure-Memory([string]$label, $p) {
     Start-Sleep -Seconds 8
     $rows = foreach ($c in Get-Tree $p.Id) {
@@ -171,28 +167,13 @@ function Save-Screen([string]$name, $hwnd) {
     $bmp.Save((Join-Path $Out "$name.png"))
     $bmp.Dispose()
 }
-function Get-CaptionBrightness($hwnd) {
-    $r = [Win+RECT]::new()
-    [void][Win]::DwmGetWindowAttribute($hwnd, 9, [ref]$r, 16)
-    $bmp = [Drawing.Bitmap]::new(1, 1)
-    $g = [Drawing.Graphics]::FromImage($bmp)
-    try { $g.CopyFromScreen([int](($r.Left + $r.Right) / 2), $r.Top + 12, 0, 0, $bmp.Size) } finally { $g.Dispose() }
-    $c = $bmp.GetPixel(0, 0)
-    $bmp.Dispose()
-    [int](($c.R + $c.G + $c.B) / 3)
-}
-function Show-OnTop($hwnd) {
-    # HWND_TOPMOST, keep size, move to the corner so the whole window is on screen.
-    [void][Win]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0001)
-    [void][Win]::SetForegroundWindow($hwnd)
-}
-
 # ---- gateway HTTP ----
 $http = [Net.Http.HttpClient]::new()
 $http.Timeout = [TimeSpan]::FromSeconds(10)
-function Invoke-Gateway([string]$method, [string]$path, $body = $null, [string]$key = '') {
+function Invoke-Gateway([string]$method, [string]$path, $body = $null, [string]$key = '', [string]$admin = '') {
     $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($method), "$Gateway$path")
     if ($key) { $req.Headers.Add('Authorization', "Bearer $key") }
+    if ($admin) { $req.Headers.Add('x-elaina-admin', $admin) }
     if ($null -ne $body) { $req.Content = [Net.Http.StringContent]::new(($body | ConvertTo-Json -Depth 8 -Compress), [Text.Encoding]::UTF8, 'application/json') }
     $res = $http.Send($req)
     [pscustomobject]@{ status = [int]$res.StatusCode; text = $res.Content.ReadAsStringAsync().Result }
@@ -201,157 +182,44 @@ function Invoke-Chat([string]$key, [string]$model = 'gpt-6.2-sol') {
     Invoke-Gateway POST '/v1/chat/completions' @{ model = $model; messages = @(@{ role = 'user'; content = 'hello' }) } $key
 }
 
-# ---- page driving (WebView2 specific: DevTools protocol) ----
-# The runner is elevated, where WebView2 ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS; the machine policy still applies.
-$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
-function Set-DebugPort([bool]$on) {
-    if ($on) {
-        if (-not (Test-Path $policy)) { New-Item $policy -Force | Out-Null }
-        Set-ItemProperty $policy -Name 'elainahub.exe' -Value '--remote-debugging-port=9222'
-    } elseif (Test-Path $policy) { Remove-Item $policy -Recurse }
+# ---- panel ----
+function Send-Tray($hwnd, [uint32[]]$what) { foreach ($one in $what) { [void][Win]::PostMessage($hwnd, $TRAY, 0, $one) } }
+function Wait-Panel($hwnd) { [void](Wait-Until -what 'the panel' -test { [Win]::IsWindowVisible($hwnd) }) }
+function Hide-Panel($hwnd) {
+    [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
+    [void](Wait-Until -what 'the panel to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
+    # A tray click right after this counts as the click that closed it.
+    Start-Sleep -Milliseconds 400
 }
-Set-DebugPort $true
-$script:ws = $null
-$script:cdpId = 0
-$script:pageErrors = [Collections.Generic.List[string]]::new()
-function Write-Diagnostics {
-    Get-Process msedgewebview2, elainahub -ErrorAction Ignore | ForEach-Object { Write-Host "diag process $($_.Id) $($_.Name) title='$($_.MainWindowTitle)'" }
-    Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ForEach-Object { Write-Host "diag cmd $($_.CommandLine)" }
-    [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { Write-Host "diag listen $_" }
-    try { Write-Host "diag targets $(Invoke-WebRequest http://127.0.0.1:9222/json/list -TimeoutSec 5)" }
-    catch { Write-Host "diag targets unavailable: $($_.Exception.Message)" }
+function Open-Panel($hwnd) {
+    Send-Tray $hwnd $WM_LBUTTONDOWN, $WM_LBUTTONUP
+    Wait-Panel $hwnd
 }
-function Connect-Page {
-    try { $target = Wait-Until -what 'the DevTools page target' -ms 20000 -test {
-        if (-not ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -eq 9222)) { return }
-        Invoke-RestMethod http://127.0.0.1:9222/json/list | ForEach-Object { $_ } | Where-Object { $_.type -eq 'page' -and $_.url -like 'http://127.0.0.1:*' } | Select-Object -First 1
-    } }
-    catch { Write-Diagnostics; throw }
-    $script:ws = [Net.WebSockets.ClientWebSocket]::new()
-    # GetResult() of a plain Task still emits an object, which would leak into the callers' return values.
-    $null = $script:ws.ConnectAsync($target.webSocketDebuggerUrl, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
-    [void](Invoke-Cdp 'Runtime.enable')
-    [void](Invoke-Cdp 'Log.enable')
-    [void](Wait-Until -what 'the page to load its state' -test { Invoke-Js "typeof state !== 'undefined' && !!state" })
+function Get-Names($hwnd) {
+    $all = [Windows.Automation.AutomationElement]::FromHandle($hwnd).FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)
+    @($all | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
 }
-function Invoke-Cdp([string]$method, [hashtable]$params = @{}) {
-    $id = ++$script:cdpId
-    $bytes = [Text.Encoding]::UTF8.GetBytes((@{ id = $id; method = $method; params = $params } | ConvertTo-Json -Depth 8 -Compress))
-    $cancel = [Threading.CancellationTokenSource]::new(90000).Token
-    $null = $script:ws.SendAsync([ArraySegment[byte]]::new($bytes), 'Text', $true, $cancel).GetAwaiter().GetResult()
-    $buffer = [byte[]]::new(65536)
-    while ($true) {
-        $message = [IO.MemoryStream]::new()
-        do {
-            $r = $script:ws.ReceiveAsync([ArraySegment[byte]]::new($buffer), $cancel).GetAwaiter().GetResult()
-            $message.Write($buffer, 0, $r.Count)
-        } until ($r.EndOfMessage)
-        $reply = [Text.Encoding]::UTF8.GetString($message.ToArray()) | ConvertFrom-Json -AsHashtable
-        if ($reply.ContainsKey('method')) {
-            if ($reply.method -eq 'Runtime.exceptionThrown') { $script:pageErrors.Add($reply.params.exceptionDetails.text) }
-            if ($reply.method -eq 'Log.entryAdded' -and $reply.params.entry.level -eq 'error') { $script:pageErrors.Add($reply.params.entry.text) }
-            continue
-        }
-        if ($reply.id -ne $id) { continue }
-        if ($reply.ContainsKey('error')) { throw "$method failed: $($reply.error.message)" }
-        return $reply.result
+function Invoke-Button($hwnd, [string]$name) {
+    $by = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $name)
+    $found = Wait-Until -what "the button $name" -test { [Windows.Automation.AutomationElement]::FromHandle($hwnd).FindFirst('Descendants', $by) }
+    $at = $found.Current.BoundingRectangle
+    [Win]::Click($at.X + $at.Width / 2, $at.Y + $at.Height / 2)
+}
+# Stands in for every browser: writes down what it was started with, and does not use the one-time link up.
+$browsers = 'msedge.exe', 'chrome.exe', 'firefox.exe', 'iexplore.exe' | ForEach-Object { "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$_" }
+$opened = Join-Path $env:RUNNER_TEMP 'opened.txt'
+function Set-FakeBrowser([bool]$on) {
+    if (-not $on) { $browsers | Where-Object { Test-Path $_ } | Remove-Item -Recurse; return }
+    $script = Join-Path $env:RUNNER_TEMP 'browser.py'
+    "import sys`nopen(r'$opened', 'a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\n')" | Set-Content $script -Encoding utf8
+    $python = Join-Path (Split-Path (Get-Command python).Source) 'pythonw.exe'
+    foreach ($key in $browsers) {
+        New-Item $key -Force | Out-Null
+        Set-ItemProperty $key -Name Debugger -Value "`"$python`" -I `"$script`""
     }
 }
-function Invoke-Js([string]$code) {
-    $r = Invoke-Cdp 'Runtime.evaluate' @{ expression = $code; awaitPromise = $true; returnByValue = $true }
-    if ($r.ContainsKey('exceptionDetails')) { throw "page script failed: $($r.exceptionDetails.exception.description)" }
-    if ($r.result.ContainsKey('value')) { $r.result.value }
-}
-function Save-Page([string]$name) {
-    $shot = Invoke-Cdp 'Page.captureScreenshot' @{ format = 'png' }
-    [IO.File]::WriteAllBytes((Join-Path $Out "$name.png"), [Convert]::FromBase64String($shot.data))
-}
-# Shared by every check that drives the page. `idle` means nothing is loading, saving or waiting to be drawn.
-$pageTools = @'
-globalThis.gui = {
-  sleep: ms => new Promise(done => setTimeout(done, ms)),
-  async idle() {
-    for (let i = 0; i < 1200; i++) {
-      await gui.sleep(50);
-      if (state && !drawing && !log.busy && ![...ops.values(), ...cache.values()].some(one => one.busy)) return;
-    }
-    throw new Error('the page never became idle: ' + JSON.stringify([...ops]));
-  },
-  async open(where) { location.hash = '#/' + where; await gui.sleep(50); await gui.idle(); },
-  button(text) {
-    const found = [...document.querySelectorAll('button')].filter(one => one.textContent === text);
-    if (!found.length) throw new Error('no button ' + text);
-    return found.at(-1);
-  },
-  async click(target) { (typeof target === 'string' ? gui.button(target) : target).click(); await gui.idle(); },
-  fill(selector, value) {
-    const field = [...document.querySelectorAll(selector)].at(-1);
-    if (!field) throw new Error('no field ' + selector);
-    field.focus();
-    field.value = value;
-    field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
-  },
-  async addChannel(url, name) {
-    await gui.open('channels');
-    document.getElementById('add').click();
-    await gui.sleep(100);
-    gui.fill('dialog [name=url]', url);
-    gui.fill('dialog [name=key]', 'mock-upstream-key');
-    if (name) gui.fill('dialog [name=name]', name);
-    document.querySelector('dialog form').requestSubmit();
-    await gui.idle();
-  },
-  // Widest thing that does not fit. Tables inside .scroll count only when `strict`, but a switch must always be in sight.
-  overflow(strict) {
-    const inside = strict ? [...document.querySelectorAll('#main .scroll')].map(one => one.scrollWidth - one.clientWidth) : [];
-    return Math.max(0, main.scrollWidth - main.clientWidth, document.documentElement.scrollWidth - innerWidth, ...inside, ...[...document.querySelectorAll('#main .switch')].map(one => one.getBoundingClientRect().right - innerWidth), ...[...document.querySelectorAll('dialog')].map(one => one.scrollWidth - one.clientWidth));
-  },
-  errors() { return [...faults.values(), ...[...ops.values()].map(one => one.error), ...[...cache.values()].map(one => one.error)].filter(Boolean); },
-  // Text under 4.5:1 against what is painted behind it (3:1 when large), and controls without a name.
-  faultsInLooks() {
-    const parse = text => (text.match(/[\d.]+/g) || [0, 0, 0, 0]).map(Number);
-    const over = (top, under) => [0, 1, 2].map(i => top[i] * (top[3] ?? 1) + under[i] * (1 - (top[3] ?? 1)));
-    const light = color => color.slice(0, 3).map(v => v / 255).map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((all, v, i) => all + v * [0.2126, 0.7152, 0.0722][i], 0);
-    const behind = node => {
-      const layers = [];
-      for (let one = node; one; one = one.parentElement) {
-        const color = parse(getComputedStyle(one).backgroundColor);
-        if (color[3] === 0) continue;
-        layers.push(color);
-        if (color[3] === undefined || color[3] === 1) break;
-      }
-      return layers.reverse().reduce((under, top) => over(top, under), [255, 255, 255]);
-    };
-    const root = document.querySelector('dialog:last-of-type') || document.body;
-    const found = [];
-    for (const node of root.querySelectorAll('*')) {
-      if (!node.checkVisibility() || node.closest('svg, [disabled]')) continue;
-      if ([...node.childNodes].some(one => one.nodeType === 3 && one.data.trim())) {
-        const style = getComputedStyle(node), under = behind(node), size = parseFloat(style.fontSize);
-        const [a, b] = [light(over(parse(style.color), under)), light(under)].sort((x, y) => y - x);
-        const ratio = (a + 0.05) / (b + 0.05);
-        if (ratio < (size >= 24 || (size >= 18.6 && style.fontWeight >= 700) ? 3 : 4.5)) found.push(ratio.toFixed(2) + ' ' + node.tagName + '.' + node.className + ' ' + node.textContent.slice(0, 20));
-      }
-      if (node.matches('button, a[href], input, select, textarea') && !(node.getAttribute('aria-label') || node.textContent.trim() || node.labels?.length)) found.push('no name: ' + node.outerHTML.slice(0, 80));
-    }
-    return [...new Set(found)];
-  },
-};
-localStorage.setItem('lang', 'zh');
-setLanguage();
-draw();
-'@
-function Use-PageTools { Invoke-Js $pageTools | Out-Null; Invoke-Js 'gui.idle()' | Out-Null }
-$pages = [ordered]@{ channels = 'channels'; requests = 'requests'; overview = 'overview'; setup = 'connect' }
-function Measure-Load([string]$label, $p) {
-    # Taken from the page's own clock, so the script's polling is not in the number.
-    $end = Invoke-Js "performance.timeOrigin + performance.getEntriesByType('resource').find(e => e.name.endsWith('/api/state')).responseEnd"
-    $start = [DateTimeOffset]::new($p.StartTime).ToUnixTimeMilliseconds()
-    $numbers["$label start to page showing data ms"] = [math]::Round($end - $start)
-    $numbers["$label start to page navigation ms"] = [math]::Round((Invoke-Js 'performance.timeOrigin') - $start)
-}
-function Close-Page {
-    if ($script:ws) { $script:ws.Dispose(); $script:ws = $null }
+function Wait-Dialog($p) {
+    Wait-Until -what 'a message box' -ms 20000 -test { $d = [Win]::Windows($p.Id, '#32770'); if ($d.Count) { $d[0] } }
 }
 
 # ---- mock upstream ----
@@ -388,7 +256,7 @@ class Mock(BaseHTTPRequestHandler):
             self.send(200, {"object": "list", "data": [{"id": m} for m in MODELS]})
         elif self.path == "/user/balance" and PORT == 9401:
             self.send(200, {"is_available": True, "balance_infos": [
-                {"currency": "CNY", "total_balance": "480.38"}, {"currency": "USD", "total_balance": "0.00"}]})
+                {"currency": "CNY", "total_balance": "0.38"}, {"currency": "USD", "total_balance": "0.00"}]})
         else:
             self.send(404, {"error": {"message": "not found"}})
 
@@ -420,132 +288,106 @@ try {
     Wait-Until -what 'the mocks' -test { @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -in 9400, 9401, 9402).Count -ge 3 } | Out-Null
 
     $script:key = ''
-    Section 'first run' {
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        $app = Start-App
-        [void](Wait-Until -what 'the port' -test { Test-Listening })
-        $first = Invoke-Gateway GET '/'
-        $numbers['cold start to first answered request ms (first ever run)'] = $clock.ElapsedMilliseconds
-        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-        Check '1 window appears' ([Win]::IsWindowVisible($hwnd) -and $first.status -eq 200) "title '$([Win]::Title($hwnd))'"
-        Show-OnTop $hwnd
-        Connect-Page
-        Measure-Load 'first ever run:' $app
-        Check '1 WebView2 loads the page' ((Invoke-Js 'document.title') -eq 'elainahub' -and @(Get-WebViews).Count -gt 0) "$(@(Get-WebViews).Count) msedgewebview2 processes"
-        $icon = [Win+NotifyIconId]::new(); $icon.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($icon); $icon.hWnd = $hwnd; $icon.uID = 1
-        $rect = [Win+RECT]::new()
-        $hr = [Win]::Shell_NotifyIconGetRect([ref]$icon, [ref]$rect)
-        Check '2 tray icon registered' ($hr -eq 0) ('HRESULT 0x{0:X8}' -f $hr)
-        Use-PageTools
-        foreach ($page in 'overview', 'channels', 'models', 'requests', 'plugins', 'connect') {
-            Invoke-Js "gui.open('$page')" | Out-Null
-            Save-Page "empty-$page"
+    # Channels and requests to look at, added through the API of a windowless instance.
+    Section 'data' {
+        $printed = Join-Path $Out 'headless.txt'
+        $app = Start-Process $Exe -ArgumentList '--headless' -PassThru -RedirectStandardOutput $printed
+        $null = $app.Handle
+        $script:started.Add($app)
+        $admin = Wait-Until -what 'the address' -test { if ((Get-Content $printed -Raw) -match '#t=(\S+)') { $Matches[1] } }
+        foreach ($one in @{ name = '主力中转'; base_url = 'http://127.0.0.1:9400'; keys = 'sk-mock-1' }, @{ name = 'deepseek'; base_url = 'http://127.0.0.1:9401'; keys = "sk-mock-2`nsk-mock-2b`nsk-mock-2c" }, @{ name = '名字特别特别长的备用中转站 long-name-relay'; base_url = 'http://127.0.0.1:9402'; keys = 'sk-mock-3' }) {
+            $made = Invoke-Gateway POST '/api/upstreams' ($one + @{ allow_private = $true }) '' $admin
+            Check "1 channel $($one.name)" ($made.status -eq 200) $(if ($made.status -ne 200) { $made.text })
         }
-        $bad = Invoke-Js "gui.open('channels').then(() => gui.errors().join(' | '))"
-        Check '1 every page works with nothing in it' ($bad -eq '') $bad
-
-        Invoke-Js @'
-(async () => {
-  document.getElementById('add').click();
-  await gui.sleep(100);
-  gui.fill('dialog [name=url]', 'http://127.0.0.1:9400');
-  gui.fill('dialog [name=key]', 'mock-upstream-key');
-  await gui.click('只检测');
-})()
-'@ | Out-Null
-        [void](Wait-Until -what 'discovery to finish' -ms 60000 -test { Invoke-Js "document.querySelector('dialog').textContent.includes('检测结果')" })
-        Save-Page 'dialog-discovered'
-        Invoke-Js "gui.click('添加')" | Out-Null
-        [void](Wait-Until -what 'the saved channel row' -test { Invoke-Js "!document.querySelector('dialog') && state.channels.length === 1" })
-        Check '1 channel added from address and key only' $true "name '$(Invoke-Js 'state.channels[0].name')', $(Invoke-Js 'state.channels[0].discovery.models.length') models"
-
-        Invoke-Js "gui.addChannel('http://127.0.0.1:9401', 'deepseek')" | Out-Null
-        $script:key = Invoke-Js "keyOf('default')"
-        $codes = foreach ($i in 1..12) { (Invoke-Chat $script:key $(if ($i % 5 -eq 0) { 'gpt-6-sol' } else { 'gpt-6.2-sol' })).status }
+        $script:key = ((Invoke-Gateway GET '/api/clients/default/key' $null '' $admin).text | ConvertFrom-Json).key
+        $codes = foreach ($i in 1..8) { (Invoke-Chat $script:key $(if ($i % 4 -eq 0) { 'gpt-6-sol' } else { 'gpt-6.2-sol' })).status }
+        $codes += (Invoke-Chat $script:key 'evil-echo').status
         $codes += (Invoke-Chat $script:key 'deepseek-v4-flash').status
+        $codes += (Invoke-Chat $script:key 'gpt-6.2-sol').status
         Check '1 requests go through the gateway' ($codes -contains 200) "statuses $($codes -join ' ')"
-
-        foreach ($page in $pages.Keys) {
-            Invoke-Js "gui.open('$($pages[$page])')" | Out-Null
-            Start-Sleep -Milliseconds 800
-            $shown = Invoke-Js "document.querySelector('#page h1')?.checkVisibility() && document.querySelector('#nav [aria-current]').hash === '#/$($pages[$page])'"
-            $overflow = Invoke-Js 'gui.overflow(true)'
-            Check "1 page $page" ($shown -and $overflow -le 0) "horizontal overflow $overflow px at $(Invoke-Js 'innerWidth') x $(Invoke-Js 'innerHeight')"
-            Save-Page "page-$page"
-            Save-Screen "window-$page" $hwnd
-        }
-        foreach ($tab in 'models', 'watch', 'settings') {
-            Invoke-Js "gui.open('channels/' + state.channels[0].id + '/$tab')" | Out-Null
-            Save-Page "channel-$tab"
-        }
-        Invoke-Js "gui.open('requests').then(() => gui.click(document.querySelector('.vrow')))" | Out-Null
-        [void](Wait-Until -what 'the request detail' -test { Invoke-Js "!!document.querySelector('dialog .try')" })
-        Save-Page 'request-detail'
-        Invoke-Js "document.querySelector('dialog').close()" | Out-Null
-        [void](Wait-Until -what 'the list after the detail closes' -test { Invoke-Js "location.hash === '#/requests' && !document.querySelector('dialog')" })
-        Invoke-Js "gui.open('channels')" | Out-Null
-        $bad = Invoke-Js "gui.errors().join(' | ')"
-        Check '1 no script errors on the page' ($script:pageErrors.Count -eq 0 -and $bad -eq '') (@($script:pageErrors) + $bad -join ' | ')
-
-        Close-Page
-        $clock.Restart()
-        [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
-        $exited = $app.WaitForExit(3000)
-        $numbers['WM_CLOSE to process exit ms'] = $clock.ElapsedMilliseconds
-        Check '2 WM_CLOSE exits within 3 s' ($exited -and $app.ExitCode -eq 0) "$($clock.ElapsedMilliseconds) ms"
-        Check '2 port is free after exit' (Test-PortFree)
-        [void](Wait-Until -what 'WebView2 to exit' -test { @(Get-WebViews).Count -eq 0 })
-
-        $app = Start-App
-        [void](Wait-Until -what 'the port' -test { Test-Listening })
-        $models = (Invoke-Gateway GET '/v1/models' $null $script:key).text | ConvertFrom-Json
-        Check '2 restart keeps the channels' (@($models.data.id) -contains 'gpt-6.2-sol' -and @($models.data.id) -contains 'deepseek-v4-flash') "$(@($models.data).Count) models listed"
+        $quit = Wait-Until -what 'the hidden window' -test { $w = [Win]::Windows($app.Id, 'elainahub.headless'); if ($w.Count) { $w[0] } }
+        [void][Win]::PostMessage($quit, $WM_CLOSE, 0, 0)
+        Check '1 windowless instance stops when asked' ($app.WaitForExit(5000) -and (Test-PortFree))
     }
 
-    Section 'tray' {
+    Section 'panel' {
         $app = Start-App
         $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-        Show-OnTop $hwnd
-        Connect-Page
-        Measure-Load 'warm:' $app
-        Use-PageTools
-        Invoke-Js "gui.open('connect/settings')" | Out-Null
-        Invoke-Js "document.querySelector('#page [role=switch]').click(); gui.idle().then(() => gui.click('保存'))" | Out-Null
-        [void](Wait-Until -what 'close_to_tray to be saved' -test { Invoke-Js 'state.close_to_tray === true' })
-        Close-Page
-        [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
-        [void](Wait-Until -what 'the window to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        [void](Wait-Until -what 'the WebView2 processes to exit' -test { @(Get-WebViews).Count -eq 0 })
-        Check '2 tray: WebView2 processes gone' $true "$($clock.ElapsedMilliseconds) ms after hiding"
-        $answer = Invoke-Chat $script:key
-        Check '2 tray: gateway still answers' (-not $app.HasExited -and $answer.status -eq 200) "status $($answer.status)"
+        Wait-Panel $hwnd
+        Start-Sleep -Seconds 2
+        Save-Screen 'panel' $hwnd
+        $names = Get-Names $hwnd
+        Check '2 the panel shows today and the last requests' (($names -join ' ') -match '今日花费' -and ($names -join ' ') -match '主力中转') ($names -join ' / ')
+        $rect = [Win+RECT]::new()
+        [void][Win]::GetWindowRect($hwnd, [ref]$rect)
+        $work = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        Check '2 the panel is inside the work area' ($rect.Left -ge $work.Left -and $rect.Top -ge $work.Top -and $rect.Right -le $work.Right -and $rect.Bottom -le $work.Bottom) "$($rect.Left),$($rect.Top) to $($rect.Right),$($rect.Bottom) in $work"
+        $icon = [Win+NotifyIconId]::new(); $icon.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($icon); $icon.hWnd = $hwnd; $icon.uID = 1
+        [void][Win]::PostMessage($hwnd, [Win]::RegisterWindowMessage('TaskbarCreated'), 0, 0)
+        Start-Sleep -Milliseconds 800
+        $hr = [Win]::Shell_NotifyIconGetRect([ref]$icon, [ref]$rect)
+        Check '2 tray icon registered, also after TaskbarCreated' ($hr -eq 0) ('HRESULT 0x{0:X8}' -f $hr)
 
+        Hide-Panel $hwnd
+        Check '2 hidden: gateway still answers' ((Invoke-Chat $script:key).status -eq 200)
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Open-Panel $hwnd
+        Check '2 a left click on the tray icon opens the panel' $true "$($clock.ElapsedMilliseconds) ms"
+        [void][Win]::GetWindowRect($hwnd, [ref]$rect)
+        [Win]::Click(($rect.Left + $rect.Right) / 2, $rect.Top + 14)
+        Start-Sleep -Milliseconds 300
+        [Win]::Click(200, 200)
+        [void](Wait-Until -what 'the panel to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
+        Check '2 a click elsewhere closes it' $true
+        Start-Sleep -Milliseconds 400
         $second = Start-App
         $done = $second.WaitForExit(8000)
-        [void](Wait-Until -what 'the window to come back' -test { [Win]::IsWindowVisible($hwnd) })
-        Connect-Page
-        Check '2 second launch brings the same window back' ($done -and $second.ExitCode -eq 0 -and (Get-Window $app) -eq $hwnd) "second process exit $($second.ExitCode), hwnd unchanged, page reloaded"
-        Save-Screen 'window-reopened' $hwnd
-        Close-Page
+        Wait-Panel $hwnd
+        Check '2 a second launch opens the same panel' ($done -and $second.ExitCode -eq 0 -and (Get-Window $app) -eq $hwnd) "second process exit $($second.ExitCode)"
 
-        [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
-        [void](Wait-Until -what 'the window to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
-        [void][Win]::PostMessage($hwnd, $TRAY, 0, $WM_LBUTTONUP)
-        [void](Wait-Until -what 'the window after a tray click' -test { [Win]::IsWindowVisible($hwnd) })
-        Connect-Page
-        Check '2 tray left click opens the window' $true
-        Close-Page
+        Set-FakeBrowser $true
+        try {
+            Invoke-Button $hwnd '打开管理页'
+            $link = Wait-Until -what 'the browser' -test { if ((Test-Path $opened) -and (Get-Content $opened -Raw) -match '127\.0\.0\.1:8417/#o=([0-9a-f]+)') { $Matches[1] } }
+        }
+        finally { Set-FakeBrowser $false }
+        $codes = foreach ($i in 1..2) { (Invoke-Gateway POST '/api/session' @{ ticket = $link }).status }
+        Check '2 the admin page starts the default browser with a link that works once' (($codes -join ' ') -eq '200 403') "statuses $($codes -join ' ')"
+        [void](Wait-Until -what 'the panel to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
+        Start-Sleep -Milliseconds 400
+        Open-Panel $hwnd
+        Invoke-Button $hwnd '打开管理页'
+        Start-Sleep -Seconds 12
+        $bmp = [Drawing.Bitmap]::new(1920, 1080)
+        $canvas = [Drawing.Graphics]::FromImage($bmp)
+        try { $canvas.CopyFromScreen(0, 0, 0, 0, $bmp.Size) } finally { $canvas.Dispose() }
+        $bmp.Save((Join-Path $Out 'browser.png')); $bmp.Dispose()
 
-        [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
-        [void](Wait-Until -what 'the window to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
-        [void][Win]::PostMessage($hwnd, $TRAY, 0, $WM_RBUTTONUP)
+        $themes = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+        New-Item $themes -ErrorAction Ignore | Out-Null
+        Set-ItemProperty $themes AppsUseLightTheme 0 -Type DWord
+        Open-Panel $hwnd
+        Start-Sleep -Seconds 1
+        Save-Screen 'panel-dark' $hwnd
+        Set-ItemProperty $themes AppsUseLightTheme 1 -Type DWord
+        Hide-Panel $hwnd
+
+        Send-Tray $hwnd $WM_RBUTTONUP
         $menu = Wait-Until -what 'the tray menu' -test { $m = [Win]::Windows($app.Id, '#32768'); if ($m.Count) { $m[0] } }
         Start-Sleep -Milliseconds 300
         Save-Screen 'tray-menu' $menu
-        foreach ($vk in $VK_DOWN, $VK_DOWN, $VK_RETURN) { [void][Win]::PostMessage($hwnd, $WM_KEYDOWN, $vk, 0); Start-Sleep -Milliseconds 100 }
+        foreach ($vk in $VK_DOWN, $VK_DOWN, $VK_DOWN, $VK_RETURN) { [void][Win]::PostMessage($hwnd, $WM_KEYDOWN, $vk, 0); Start-Sleep -Milliseconds 100 }
         $exited = $app.WaitForExit(3000)
-        Check '2 tray menu exit' ($exited -and $app.ExitCode -eq 0 -and (Test-PortFree)) "exited $exited, port free $(Test-PortFree)"
+        Check '2 quit from the tray menu' ($exited -and $app.ExitCode -eq 0 -and (Test-PortFree)) "exited $exited"
+
+        $app = Start-App $Exe @('--tray', '--data', (Join-Path $env:RUNNER_TEMP 'empty-data'))
+        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
+        [void](Wait-Until -what 'the port' -test { Test-Listening })
+        Start-Sleep -Seconds 1
+        Check '2 --tray starts with the icon only' (-not [Win]::IsWindowVisible($hwnd))
+        Open-Panel $hwnd
+        Start-Sleep -Seconds 1
+        Save-Screen 'panel-empty' $hwnd
     }
 
     # The banners on screen now; the system forgets a tray notification once it is gone.
@@ -578,21 +420,24 @@ try {
     }
     Section 'notification' {
         Stop-DoNotDisturb
-        Set-DebugPort $true
-        New-Item -ItemType Directory -Force (Join-Path $Data 'plugins') | Out-Null
-        Copy-Item $Plugin (Join-Path $Data 'plugins\sample.dll')
-        $app = Start-App
+        $data = Join-Path $env:RUNNER_TEMP 'notify-data'
+        New-Item -ItemType Directory -Force (Join-Path $data 'plugins') | Out-Null
+        Copy-Item $Plugin (Join-Path $data 'plugins\sample.dll')
+        $app = Start-App $Exe @('--data', $data)
         $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-        Connect-Page
-        $enabled = Invoke-Js @'
-(async () => {
-  const all = await api('GET', 'plugins');
-  const one = all.items.find(p => p.id === 'sample');
-  return JSON.stringify(await api('POST', 'plugins/sample/enable', { sha256: one.sha256 }));
-})()
-'@
+        Wait-Panel $hwnd
+        Set-FakeBrowser $true
+        try {
+            Remove-Item $opened -ErrorAction Ignore
+            Invoke-Button $hwnd '打开管理页'
+            $link = Wait-Until -what 'the browser' -test { if ((Test-Path $opened) -and (Get-Content $opened -Raw) -match '#o=([0-9a-f]+)') { $Matches[1] } }
+        }
+        finally { Set-FakeBrowser $false }
+        $admin = ((Invoke-Gateway POST '/api/session' @{ ticket = $link }).text | ConvertFrom-Json).token
+        $one = ((Invoke-Gateway GET '/api/plugins' $null '' $admin).text | ConvertFrom-Json).items | Where-Object id -eq 'sample'
+        $enabled = (Invoke-Gateway POST '/api/plugins/sample/enable' @{ sha256 = $one.sha256 } '' $admin).text
         Check '6 the plugin file runs' (($enabled | ConvertFrom-Json).stopped -eq '') $enabled
-        # Sent while another program has the focus and our window is hidden, which is when a notification matters.
+        # Another program has the focus and the panel is hidden, which is when a notification matters.
         $other = Start-Process notepad -PassThru
         $script:started.Add($other)
         $front = Wait-Until -what 'the other program in front' -test {
@@ -601,50 +446,30 @@ try {
             $f = [Win]::GetForegroundWindow()
             if ($f -ne 0 -and $f -ne $hwnd) { $f }
         }
-        Invoke-Js "setTimeout(() => api('POST', 'plugins/sample/action/notify', { from: 'gui test' }), 1500); true" | Out-Null
-        $moved = $false
+        [void](Invoke-Gateway POST '/api/plugins/sample/action/notify' @{ from = 'gui test' } '' $admin)
         $toasts = ''
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        while ($clock.ElapsedMilliseconds -lt 10000 -and $toasts -notmatch 'gui test') {
-            if ([Win]::GetForegroundWindow() -eq $hwnd) { $moved = $true }
-            $toasts = Get-Toasts
-        }
+        while ($clock.ElapsedMilliseconds -lt 10000 -and $toasts -notmatch 'gui test') { $toasts = Get-Toasts }
         Start-Sleep 1
-        if ([Win]::GetForegroundWindow() -eq $hwnd) { $moved = $true }
-        $bmp = [Drawing.Bitmap]::new(1920, 1080)
-        $g = [Drawing.Graphics]::FromImage($bmp)
-        try { $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size) } finally { $g.Dispose() }
-        $bmp.Save((Join-Path $Out 'notification.png')); $bmp.Dispose()
         Check '6 the system got the notification' ($toasts -match '样例通知' -and $toasts -match 'gui test') "$toasts"
-        Check '6 it did not take the focus' (-not $moved) "front window before $front, after $([Win]::GetForegroundWindow()), ours $hwnd '$([Win]::Title($hwnd))'"
-        # The later sections measure the app without plugins.
-        Invoke-Js "api('POST', 'plugins/sample/disable', {})" | Out-Null
-        Close-Page
-        [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
-        [void](Wait-Until -what 'the window to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
-        [void][Win]::PostMessage($hwnd, $TRAY, 0, $NIN_BALLOONUSERCLICK)
-        [void](Wait-Until -what 'the window after a click on it' -test { [Win]::IsWindowVisible($hwnd) })
-        Check '6 clicking it opens the window' $true
-        Stop-App
-        Remove-Item (Join-Path $Data 'plugins') -Recurse -Force
+        Check '6 it did not take the focus' ([Win]::GetForegroundWindow() -ne $hwnd) "front window before $front"
+        Send-Tray $hwnd $NIN_BALLOONUSERCLICK
+        Wait-Panel $hwnd
+        Check '6 clicking it opens the panel' $true
     }
 
     Section 'start-up time and memory' {
-        Close-Page
-        # Measured without the DevTools port, as users run it. close_to_tray is still on from the tray section.
-        Set-DebugPort $false
         $app = Start-App
         $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-        Measure-Memory 'window open' $app
-        [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
-        [void](Wait-Until -what 'the WebView2 processes to exit' -test { @(Get-WebViews).Count -eq 0 })
+        Measure-Memory 'panel open' $app
+        Hide-Panel $hwnd
         Measure-Memory 'hidden in tray' $app
         Stop-App
-        foreach ($mode in 'window', 'headless') {
+        foreach ($mode in 'panel', 'headless') {
             $times = foreach ($i in 1..5) {
-                [void](Wait-Until -what 'the port to be free' -test { -not (Test-Listening) -and @(Get-WebViews).Count -eq 0 })
+                [void](Wait-Until -what 'the port to be free' -test { -not (Test-Listening) })
                 $clock = [Diagnostics.Stopwatch]::StartNew()
-                $app = if ($mode -eq 'window') { Start-App } else { Start-App $Exe @('--headless', '--data', (Join-Path $env:RUNNER_TEMP 'headless-data')) }
+                $app = if ($mode -eq 'panel') { Start-App } else { Start-App $Exe @('--headless') }
                 while (-not (Test-Listening)) {
                     if ($clock.ElapsedMilliseconds -gt 10000 -or $app.HasExited) { throw "$mode start never listened" }
                     Start-Sleep -Milliseconds 2
@@ -659,386 +484,35 @@ try {
             $numbers["$mode start to first answered request ms (median of 5)"] = [math]::Round($sorted[2], 1)
             $numbers["$mode start to first answered request ms (min..max)"] = '{0:n1}..{1:n1}' -f $sorted[0], $sorted[4]
         }
-        Check '3 memory and start-up time measured' $true
     }
 
-    function Get-Renderer { Get-WebViews | Where-Object CommandLine -like '*--type=renderer*' | Select-Object -First 1 }
-    function Get-Browser { Get-WebViews | Where-Object CommandLine -notlike '*--type=*' | Select-Object -First 1 }
-    function Stop-WebView($which, $p) {
-        Close-Page
-        $old = (& $which).ProcessId
-        Stop-Process -Id $old -Force
-        $old
-    }
-    function Wait-Dialog($p) {
-        Wait-Until -what 'a message box' -ms 20000 -test { $d = [Win]::Windows($p.Id, '#32770'); if ($d.Count) { $d[0] } }
-    }
-
-    Section 'window behaviour' {
-        Set-DebugPort $true
-        $app = Start-App
-        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-        Show-OnTop $hwnd
-        Connect-Page
-
-        [void][Win]::PostMessage($hwnd, [Win]::RegisterWindowMessage('TaskbarCreated'), 0, 0)
-        Start-Sleep -Milliseconds 800
-        $icon = [Win+NotifyIconId]::new(); $icon.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($icon); $icon.hWnd = $hwnd; $icon.uID = 1
-        $rect = [Win+RECT]::new()
-        Check '5 TaskbarCreated with the icon present is harmless' ([Win]::Title($hwnd) -eq 'elainahub' -and [Win]::Shell_NotifyIconGetRect([ref]$icon, [ref]$rect) -eq 0) "title '$([Win]::Title($hwnd))'"
-
-        [void][Win]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 200, 200, 0x0006)
-        Start-Sleep -Milliseconds 800
-        [void][Win]::GetWindowRect($hwnd, [ref]$rect)
-        $size = "$($rect.Right - $rect.Left) x $($rect.Bottom - $rect.Top)"
-        Check '5 window has a minimum size' (($rect.Right - $rect.Left) -ge 1000 -and ($rect.Bottom - $rect.Top) -ge 560) "asked for 200 x 200, got $size"
-        Use-PageTools
-        foreach ($page in $pages.Keys) {
-            Invoke-Js "gui.open('$($pages[$page])')" | Out-Null
-            $overflow = Invoke-Js 'gui.overflow(true)'
-            Check "5 minimum size: page $page" ($overflow -le 0) "horizontal overflow $overflow px at $(Invoke-Js 'innerWidth') px"
-            Save-Page "min-$page"
-        }
-
-        Invoke-Js "gui.addChannel('http://127.0.0.1:9')" | Out-Null
-        $note = Wait-Until -what 'the discovery error' -ms 60000 -test { Invoke-Js "document.querySelector('dialog .note.error div')?.textContent || ''" }
-        Check '5 unreachable upstream is explained in the dialog' (Invoke-Js "!gui.button('只检测').disabled && !!gui.button('不检测，直接添加') && document.querySelector('dialog [name=url]').value === 'http://127.0.0.1:9'") $note
-        Save-Page 'dialog-error'
-        Invoke-Js "document.querySelector('dialog').close()" | Out-Null
-
-        $old = Stop-WebView { Get-Renderer } $app
-        [void](Wait-Until -what 'a new renderer' -ms 20000 -test { $r = Get-Renderer; $r -and $r.ProcessId -ne $old })
-        Connect-Page
-        Check '5 page comes back after its renderer dies' $true
-        Start-Sleep -Seconds 31
-        $old = Stop-WebView { Get-Browser } $app
-        [void](Wait-Until -what 'a new browser process' -ms 20000 -test { $b = Get-Browser; $b -and $b.ProcessId -ne $old })
-        Connect-Page
-        Check '5 page comes back after the WebView2 browser dies' $true
-        [void](Stop-WebView { Get-Renderer } $app)
-        $box = Wait-Dialog $app
-        Check '5 a second death in a row is reported, not looped' ((Invoke-Gateway GET '/').status -eq 200) "$([Win]::ChildText($box))"
-        [void][Win]::PostMessage($box, $WM_CLOSE, 0, 0)
-        Start-Sleep -Milliseconds 500
-        [void][Win]::PostMessage($hwnd, $TRAY, 0, $WM_LBUTTONUP)
-        Connect-Page
-        Check '5 tray click reopens the page afterwards' ([Win]::IsWindowVisible($hwnd))
-        Close-Page
-        Stop-App
-
-        Set-DisplayResolution -Width 1024 -Height 768 -Force | Out-Null
-        $app = Start-App
-        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-        Start-Sleep -Seconds 3
-        [void][Win]::DwmGetWindowAttribute($hwnd, 9, [ref]$rect, 16)
-        Check '5 window fits a 1024x768 screen' ($rect.Left -ge 0 -and $rect.Top -ge 0 -and $rect.Right -le 1024 -and $rect.Bottom -le 768) "$($rect.Left),$($rect.Top) to $($rect.Right),$($rect.Bottom)"
-        Stop-App
-        Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Null
-
-        $themes = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
-        New-Item $themes -ErrorAction Ignore | Out-Null
-        Set-ItemProperty $themes AppsUseLightTheme 0 -Type DWord
-        $app = Start-App
-        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-        Show-OnTop $hwnd
-        Connect-Page
-        Start-Sleep -Seconds 1
-        Save-Screen 'window-dark' $hwnd
-        $dark = Get-CaptionBrightness $hwnd
-        Set-ItemProperty $themes AppsUseLightTheme 1 -Type DWord
-        # WM_SETTINGCHANGE cannot be posted, only sent.
-        $answer = [IntPtr]::Zero
-        if ([Win]::SendMessageTimeout($hwnd, 0x1A, 0, 0, 2, 5000, [ref]$answer) -eq [IntPtr]::Zero) { throw 'the window did not take WM_SETTINGCHANGE' }
-        Start-Sleep -Seconds 2
-        Save-Screen 'window-back-to-light' $hwnd
-        $light = Get-CaptionBrightness $hwnd
-        Check '5 title bar follows the system theme, live' ($dark -lt 90 -and $light -gt 180) "caption brightness $dark when dark, $light after switching back"
-        Close-Page
-        Stop-App
-
-        # Separates the cost of a new WebView2 profile from the runner's cold disk on the very first run.
-        [void](Wait-Until -what 'WebView2 to exit' -test { @(Get-WebViews).Count -eq 0 })
-        Remove-Item (Join-Path $Data 'webview') -Recurse -Force
-        $app = Start-App
-        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-        Connect-Page
-        Measure-Load 'new profile:' $app
-        Close-Page
-    }
-
-    Section 'interface' {
-        New-Item -ItemType Directory -Force (Join-Path $Data 'plugins') | Out-Null
-        Copy-Item $Plugin (Join-Path $Data 'plugins\sample.dll')
-        $app = Start-App
-        $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-        Show-OnTop $hwnd
-        Connect-Page
-        Use-PageTools
-        $script:pageErrors.Clear()
-
-        # Names, models, headers and error bodies from outside are markup here.
-        Invoke-Js @'
-(async () => {
-  globalThis.markup = '<img src=x onerror="globalThis.hacked=1"><script>globalThis.hacked=1</script>';
-  await gui.addChannel('http://127.0.0.1:9402', markup);
-  const channel = state.channels.find(one => one.name === markup);
-  await configure({ [at('upstream', channel.id, 'account', channel.accounts[0].id, 'label')]: markup });
-  await api('POST', 'clients', { id: markup.slice(0, 60) });
-  await refresh();
-  await configure({ [at('model', markup)]: { tier: [{ targets: [{ upstream: channel.id, model: markup }] }] } });
-  await gui.idle();
-})()
-'@ | Out-Null
-        $markup = Invoke-Js 'markup'
-        $codes = foreach ($model in $markup, 'evil-echo', 'evil-fail') { (Invoke-Chat $script:key $model).status }
-        Start-Sleep -Seconds 1
-
-        $plugin = Invoke-Js @'
-(async () => {
-  await gui.open('plugins/p/sample');
-  document.querySelector('#page [role=switch]').click();
-  await gui.sleep(200);
-  const asked = document.querySelector('dialog').textContent;
-  await gui.click('启用');
-  gui.fill('[id$="/tag"]', 'from-the-page');
-  gui.fill('[id$="/note_ms"]', '1234');
-  gui.fill('[id$="/panic"]', 'none');
-  await gui.click('加一行');
-  gui.fill('.pair input[aria-label$="左边"]', 'a.b/c');
-  gui.fill('.pair input[aria-label$="右边"]', 'gpt-6.2-sol');
-  await gui.click('保存');
-  const saved = state.plugins.find(one => one.id === 'sample');
-  await gui.click('数一数');
-  const answer = document.querySelector('dialog')?.textContent || document.getElementById('toasts').textContent;
-  return { asked: asked.includes(saved.sha256), on: saved.enabled && !saved.stopped, settings: JSON.stringify(saved.settings), answer, errors: gui.errors().join(' | ') };
-})()
-'@
-        Save-Page 'plugin-unknown'
-        Check '6 a plugin the page has never heard of works' ($plugin.asked -and $plugin.on -and $plugin.settings -match 'from-the-page' -and $plugin.settings -match '1234' -and $plugin.settings -match 'a.b/c' -and $plugin.answer -and $plugin.errors -eq '') "settings $($plugin.settings); button answered: $($plugin.answer); $($plugin.errors)"
-        Invoke-Js "[...document.querySelectorAll('dialog')].forEach(one => one.close())" | Out-Null
-        foreach ($i in 1..300) { [void](Invoke-Chat $script:key 'gpt-6.2-sol') }
-        foreach ($model in $markup, 'evil-echo', 'evil-fail') { [void](Invoke-Chat $script:key $model) }
-
-        $script:tour = @('overview', 'channels', "channels/$(Invoke-Js 'state.channels.at(-1).id')", "channels/$(Invoke-Js 'state.channels.at(-1).id')/models", "channels/$(Invoke-Js 'state.channels.at(-1).id')/watch", "channels/$(Invoke-Js 'state.channels.at(-1).id')/settings", 'models', 'requests', 'plugins', 'plugins/compare', 'plugins/events', 'connect', 'connect/settings', 'connect/data') + @(Invoke-Js "state.plugins.map(one => 'plugins/p/' + one.id)")
-        $layouts = [ordered]@{
-            light = @{ width = 1280; height = 800; scale = 1; phone = $false; theme = 'light'; lang = 'zh' }
-            dark  = @{ width = 1280; height = 800; scale = 1; phone = $false; theme = 'dark'; lang = 'zh' }
-            zoom  = @{ width = 667; height = 420; scale = 1.5; phone = $false; theme = 'light'; lang = 'zh' }
-            phone = @{ width = 390; height = 844; scale = 2; phone = $true; theme = 'light'; lang = 'zh' }
-            en    = @{ width = 1000; height = 700; scale = 1; phone = $false; theme = 'dark'; lang = 'en' }
-        }
-        $mine = if ($Part -eq 'looks') { 'light', 'dark', 'zoom' } else { 'phone', 'en' }
-        foreach ($name in $mine) {
-            $l = $layouts[$name]
-            [void](Invoke-Cdp 'Emulation.setDeviceMetricsOverride' @{ width = $l.width; height = $l.height; deviceScaleFactor = $l.scale; mobile = $l.phone })
-            [void](Invoke-Cdp 'Emulation.setEmulatedMedia' @{ features = @(@{ name = 'prefers-color-scheme'; value = $l.theme }) })
-            Invoke-Js "localStorage.setItem('lang', '$($l.lang)'); setLanguage(); draw()" | Out-Null
-            $wide = @(); $looks = @(); $errors = @()
-            foreach ($page in $script:tour) {
-                Invoke-Js "gui.open('$page')" | Out-Null
-                $overflow = Invoke-Js 'gui.overflow(false)'
-                if ($overflow -gt 0) { $wide += "$page $overflow px" }
-                $looks += @(Invoke-Js 'gui.faultsInLooks()') | Where-Object { $_ } | ForEach-Object { "$page $_" }
-                $errors += @(Invoke-Js 'gui.errors()') | Where-Object { $_ } | ForEach-Object { "$page $_" }
-                Save-Page "$name-$(($page -replace 'channels/\d+', 'channel') -replace '/', '-')"
-            }
-            foreach ($dialog in @{ request = "gui.open('requests/' + log.items.find(one => one.status >= 400).id)"; account = "gui.open('channels').then(() => { const c = state.channels.at(-1); accountDialog(c.id, c.accounts[0].id); return gui.idle(); })"; add = "gui.open('channels').then(() => { addChannel(); return gui.idle(); })"; import = "gui.open('channels').then(() => { importDialog(state.channels[0]); return gui.idle(); })"; model = "gui.open('models').then(() => { modelDialog(state.models[0]); return gui.idle(); })" }.GetEnumerator()) {
-                if ($dialog.Key -eq 'request') { Invoke-Js "gui.open('requests')" | Out-Null }
-                Invoke-Js $dialog.Value | Out-Null
-                $overflow = Invoke-Js 'gui.overflow(false)'
-                if ($overflow -gt 0) { $wide += "$($dialog.Key) dialog $overflow px" }
-                $looks += @(Invoke-Js 'gui.faultsInLooks()') | Where-Object { $_ } | ForEach-Object { "$($dialog.Key) dialog $_" }
-                Save-Page "$name-dialog-$($dialog.Key)"
-                Invoke-Js "document.querySelector('dialog')?.close(); gui.sleep(100)" | Out-Null
-            }
-            Check "6 $name : nothing sticks out" ($wide.Count -eq 0) ($wide -join '; ')
-            Check "6 $name : text is readable, controls have names" ($looks.Count -eq 0) (($looks | Select-Object -Unique -First 12) -join '; ')
-            Check "6 $name : no errors on any page" ($errors.Count -eq 0) (($errors | Select-Object -Unique -First 12) -join '; ')
-        }
-        if ('en' -in $mine) {
-            $missing = Invoke-Js "[...untranslated].join(' | ')"
-            Check '6 every text has an English version' ($missing -eq '') $missing
-        }
-        [void](Invoke-Cdp 'Emulation.clearDeviceMetricsOverride')
-        [void](Invoke-Cdp 'Emulation.setEmulatedMedia' @{ features = @() })
-        Invoke-Js "localStorage.setItem('lang', 'zh'); setLanguage(); draw()" | Out-Null
-        $hacked = Invoke-Js "globalThis.hacked === undefined && !document.querySelector('#page img, dialog img, #page script, dialog script')"
-        $seen = Invoke-Js "gui.open('requests').then(() => document.getElementById('log').textContent.includes(markup) || log.items.some(one => one.model === markup))"
-        Check '6 markup from outside stays text' ($hacked -and $seen) "sent as a channel, account, client and model name, a header value and an error body; statuses $($codes -join ' ')"
-        if ($Part -eq 'looks') { Close-Page; return }
-
-        # The list keeps its place and what was typed while requests arrive.
-        $before = Invoke-Js @'
-(async () => {
-  await gui.open('requests');
-  const list = document.getElementById('log');
-  while (!log.done && log.items.length < 250) { list.scrollTop = list.scrollHeight; await gui.sleep(100); await gui.idle(); }
-  list.scrollTop = 3000;
-  await gui.sleep(200);
-  const box = list.getBoundingClientRect();
-  globalThis.watched = [...list.querySelectorAll('.vrow')].find(one => one.getBoundingClientRect().top > box.top + 60);
-  const field = document.querySelector('#page input[type=search]');
-  field.focus(); field.value = 'half ty'; field.setSelectionRange(3, 3); field.dispatchEvent(new Event('input', { bubbles: true }));
-  await gui.sleep(100);
-  return { top: watched.getBoundingClientRect().top, first: log.items[0].id, count: log.items.length };
-})()
-'@
-        foreach ($i in 1..3) { [void](Invoke-Chat $script:key 'gpt-6.2-sol') }
-        [void](Wait-Until -what 'the new requests to arrive live' -test { Invoke-Js "log.items.length >= $($before.count) + 3" })
-        $after = Invoke-Js @'
-(async () => {
-  await gui.sleep(300);
-  const field = document.querySelector('#page input[type=search]');
-  const times = [];
-  for (let i = 0; i < 20; i++) { const from = performance.now(); paint(); times.push(performance.now() - from); }
-  return { top: watched.isConnected ? watched.getBoundingClientRect().top : -1, typed: field.value, focused: document.activeElement === field, caret: field.selectionStart, rows: document.querySelectorAll('.vrow').length, items: log.items.length, paint: times.sort((a, b) => a - b)[10] };
-})()
-'@
-        Check '6 live requests keep scroll, focus, caret and typed text' ([math]::Abs($after.top - $before.top) -le 1 -and $after.typed -eq 'half ty' -and $after.focused -and $after.caret -eq 3) "row moved $($after.top - $before.top) px, typed '$($after.typed)', focused $($after.focused), caret $($after.caret)"
-        Check '6 a long list draws only what is on screen' ($after.items -gt 250 -and $after.rows -lt 80) "$($after.rows) rows drawn for $($after.items) requests"
-        $numbers['redraw of the request list ms (median of 20)'] = [math]::Round($after.paint, 2)
-
-        # Keyboard only.
-        function Send-Key([string]$key, [int]$code) {
-            foreach ($type in 'keyDown', 'keyUp') { [void](Invoke-Cdp 'Input.dispatchKeyEvent' @{ type = $type; key = $key; code = $key; windowsVirtualKeyCode = $code; text = $(if ($type -eq 'keyDown' -and $key -eq 'Enter') { "`r" } else { '' }) }) }
-            Invoke-Js 'gui.sleep(80).then(gui.idle)' | Out-Null
-        }
-        Invoke-Js "gui.open('channels').then(() => { globalThis.order = state.channels.map(one => one.id).join(); document.querySelector('.grip').focus(); })" | Out-Null
-        Send-Key 'ArrowDown' 40
-        $moved = Invoke-Js "order !== state.channels.map(one => one.id).join() && document.activeElement.matches('.grip')"
-        Invoke-Js "document.activeElement.blur(); document.querySelector('#nav a[href*=requests]').focus()" | Out-Null
-        Send-Key 'Enter' 13
-        Invoke-Js "document.querySelector('.vrow').focus()" | Out-Null
-        Send-Key 'Enter' 13
-        $opened = Invoke-Js "!!document.querySelector('dialog[open]')"
-        Send-Key 'Escape' 27
-        $closed = Invoke-Js "!document.querySelector('dialog')"
-        $focused = 0
-        Invoke-Js "gui.open('connect/settings').then(() => { document.querySelector('#nav a').focus(); globalThis.reached = new Set(); })" | Out-Null
-        foreach ($i in 1..30) { Send-Key 'Tab' 9; Invoke-Js 'reached.add(document.activeElement)' | Out-Null }
-        $focused = Invoke-Js "[...document.querySelectorAll('#page button:not([disabled]), #page input, #page select, #page textarea, #page a')].filter(one => one.checkVisibility() && !reached.has(one)).length"
-        Check '6 usable with the keyboard alone' ($moved -and $opened -and $closed -and $focused -eq 0) "reordered $moved, detail opened $opened, Esc closed it $closed, controls Tab cannot reach: $focused"
-
-        # A failure is said where it happened, and a lost connection is said too.
-        $refused = Invoke-Js @'
-(async () => {
-  await gui.open('connect/settings');
-  gui.fill('[id$="/server/listen"]', 'nonsense');
-  await gui.idle();
-  await gui.click('保存');
-  const note = document.querySelector('form .note.error');
-  return { note: note?.textContent || '', kept: document.querySelector('[id$="/server/listen"]').value };
-})()
-'@
-        Check '6 a refused change is explained and keeps what was typed' ($refused.note -match 'IP' -and $refused.kept -eq 'nonsense') $refused.note
-        Save-Page 'form-refused'
-
-        # The phone key opens the page until it is revoked. Hidden header values survive an edit and cannot be saved as dots.
-        $phone = Invoke-Js @'
-(async () => {
-  const press = async text => { gui.button(text).click(); await gui.sleep(100); };
-  const status = key => fetch('/api/state', { headers: { 'x-elaina-admin': key } }).then(reply => reply.status);
-  await gui.open('connect/settings');
-  await press('生成手机口令');
-  await gui.click('生成');
-  const { key, addresses } = cache.get('phone').data;
-  const made = await status(key);
-  const row = () => [...document.querySelectorAll('#page li .row')].find(one => one.firstChild.textContent === addresses[0]).querySelector('button');
-  await gui.click(row());
-  return { key, made, allowed: state.allowed_hosts.includes(addresses[0]), link: row().textContent === '复制链接' && !row().disabled };
-})()
-'@
-        Save-Page 'phone-key'
-        $gone = Invoke-Js "(async () => { gui.button('作废').click(); await gui.sleep(100); await gui.click('作废'); return fetch('/api/state', { headers: { 'x-elaina-admin': '$($phone.key)' } }).then(reply => reply.status); })()"
-        Check '6 a phone key works until it is revoked' ($phone.made -eq 200 -and $phone.allowed -and $phone.link -and $gone -eq 403) "made $($phone.made), address allowed $($phone.allowed), link $($phone.link), revoked $gone"
-        $headers = Invoke-Js @'
-(async () => {
-  const channel = state.channels.at(-1), id = channel.accounts[0].id;
-  const path = at('upstream', channel.id, 'account', id, 'headers');
-  const now = () => state.channels.at(-1).accounts[0].headers;
-  const pairs = () => document.getElementById('headers' + id + path);
-  const set = async (index, value) => {
-    const field = pairs().querySelectorAll('input')[index];
-    field.value = value;
-    field.dispatchEvent(new Event('input', { bubbles: true }));
-    await gui.sleep(60);
-  };
-  const save = async () => { pairs().closest('form').querySelector('button.primary').click(); await gui.idle(); };
-  await configure({ [path]: { 'x-one': 'first-hidden-value-1234' } });
-  accountDialog(channel.id, id);
-  await gui.idle();
-  pairs().closest('details').open = true;
-  [...pairs().querySelectorAll('button')].at(-1).click();
-  await gui.sleep(100);
-  await set(2, 'x-two');
-  await set(3, 'second-hidden-value-5678');
-  await save();
-  const kept = now();
-  await set(0, 'x-renamed');
-  await save();
-  return { one: kept['x-one'], two: kept['x-two'], note: pairs().closest('form').querySelector('.note.error')?.textContent || '', after: Object.keys(now()).join() };
-})()
-'@
-        Save-Page 'headers-refused'
-        Check '6 extra headers keep their hidden values' ($headers.one -match '1234$' -and $headers.two -match '5678$' -and $headers.note -match 'x-renamed' -and $headers.after -eq 'x-one,x-two') "kept '$($headers.one)' and '$($headers.two)', then: $($headers.note)"
-        Invoke-Js "document.querySelector('dialog').close(); drafts.clear(); gui.sleep(100)" | Out-Null
-        [void](Invoke-Cdp 'Network.enable')
-        [void](Invoke-Cdp 'Network.emulateNetworkConditions' @{ offline = $true; latency = 0; downloadThroughput = -1; uploadThroughput = -1 })
-        Invoke-Js "stream.abort(); gui.sleep(300).then(() => { location.hash = '#/connect/data'; return gui.sleep(6500); })" | Out-Null
-        $said = Invoke-Js "document.getElementById('main').textContent"
-        Save-Page 'offline'
-        [void](Invoke-Cdp 'Network.emulateNetworkConditions' @{ offline = $false; latency = 0; downloadThroughput = -1; uploadThroughput = -1 })
-        $back = Wait-Until -what 'the page to reconnect' -ms 20000 -test { Invoke-Js "online && !document.querySelector('#notices .note.error')" }
-        Check '6 a lost connection is shown and mends itself' ($said -match '正在重连' -and $said -match '连不上 elainahub' -and $back)
-        Close-Page
-    }
-
-    Section 'start-up problems still open the window' {
-        Set-DebugPort $true
-        function Test-StartBanner([string]$name, [string]$expect) {
+    Section 'start-up problems' {
+        function Test-Problem([string]$name, [string]$expect) {
             $app = Start-App
             $hwnd = Wait-Until -what 'the window' -test { Get-Window $app }
-            Connect-Page
-            $text = Wait-Until -what 'a banner' -test { Invoke-Js "document.getElementById('notices').textContent" }
-            Check $name ([Win]::IsWindowVisible($hwnd) -and $text -match $expect) $text
-            Close-Page
+            Wait-Panel $hwnd
+            Start-Sleep -Seconds 4
+            $text = (Get-Names $hwnd) -join ' '
+            Check $name ($text -match $expect) $text
+            Save-Screen 'panel-problem' $hwnd
             Stop-App
-            [void](Wait-Until -what 'WebView2 to exit' -test { @(Get-WebViews).Count -eq 0 })
         }
         $blocker = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
         $blocker.Start()
-        try { Test-StartBanner '5 occupied port still opens the window, with a banner' '8417' }
+        try { Test-Problem '5 occupied port: the panel still opens and says why' '8417' }
         finally { $blocker.Stop() }
 
         $config = Join-Path $Data 'config.toml'
         $saved = [IO.File]::ReadAllBytes($config)
         [IO.File]::WriteAllText($config, '{')
         try {
-            Test-StartBanner '5 damaged config still opens the window, with a banner' 'config.toml'
+            Test-Problem '5 damaged config: the panel still opens and says why' 'config.toml'
             Check '5 damaged config is left for the user' ([IO.File]::ReadAllText($config) -eq '{')
         }
         finally { [IO.File]::WriteAllBytes($config, $saved) }
-
-        Set-DebugPort $false
-        function Test-StartError([string]$name, [string]$expect) {
-            $app = Start-App
-            $box = Wait-Dialog $app
-            $text = [Win]::ChildText($box)
-            [void][Win]::PostMessage($box, $WM_CLOSE, 0, 0)
-            $exited = $app.WaitForExit(5000)
-            Check $name ($text -match $expect) "exited $exited; $($text.Trim())"
-            Stop-App
-        }
-        $folder = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder'
-        New-Item $folder -Force | Out-Null
-        Set-ItemProperty $folder -Name 'elainahub.exe' -Value 'C:\no-webview2-here'
-        try { Test-StartError '5 missing WebView2 runtime is explained' 'WebView2|界面' }
-        finally { Remove-Item $folder -Recurse }
     }
 
     Section 'installer' {
-        Set-DebugPort $true
-        $app = $null
         $install = Join-Path $env:LOCALAPPDATA 'Programs\elainahub'
         $installed = Join-Path $install 'elainahub.exe'
         $menuLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'elainahub.lnk'
@@ -1059,12 +533,10 @@ try {
         $null = $app.Handle
         $script:started.Add($app)
         $hwnd = Wait-Until -what 'its window' -test { Get-Window $app }
-        Connect-Page
+        Wait-Panel $hwnd
         Check '4 installed app starts from the Start menu' ([Win]::IsWindowVisible($hwnd)) "$($app.Path)"
-        Close-Page
-        # close_to_tray is still on from the tray section: the hardest case for an upgrade.
-        [void][Win]::PostMessage($hwnd, $WM_CLOSE, 0, 0)
-        [void](Wait-Until -what 'the window to hide' -test { -not [Win]::IsWindowVisible($hwnd) })
+        # Only the tray icon is left, as it is most of the time.
+        Hide-Panel $hwnd
 
         $code = Invoke-Setup $Upgrade 'upgrade.log'
         $version = (Get-ItemProperty $uninstallKey).DisplayVersion
@@ -1102,7 +574,6 @@ try {
 }
 finally {
     Stop-App
-    Set-DebugPort $false
     foreach ($m in $mocks) { if (-not $m.HasExited) { $m.Kill() } }
     $lines = @('| check | result | evidence |', '|---|---|---|')
     foreach ($k in $results.Keys) { $lines += "| $k | $(if ($results[$k].ok) { 'pass' } else { 'FAIL' }) | $($results[$k].evidence -replace '\|', '/' -replace '\s+', ' ') |" }

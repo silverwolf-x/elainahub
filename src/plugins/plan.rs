@@ -253,12 +253,21 @@ impl Plugins {
             let id = row.id.clone();
             let made = match old {
                 Some(old) => {
-                    if let Err(why) = old.configure(row.settings) {
+                    // 本来就按默认设置运行的，仍然不收时保留原来的说法。
+                    if let Err(why) = old.configure(row.settings)
+                        && old.defaults().is_empty()
+                    {
                         old.complain(&why);
                     }
                     Ok(old.clone())
                 }
-                None => start(&core, row).map(Arc::new),
+                None => start_or_default(&core, &row).map(|plugin| {
+                    // 进快照之前就换上存盘的价表，第一笔账单不会用内嵌的。
+                    if let Some(data_dir) = core.dir.parent() {
+                        super::feed::restore(data_dir, &plugin);
+                    }
+                    Arc::new(plugin)
+                }),
             };
             match made {
                 Ok(plugin) => next.all.push(plugin),
@@ -271,6 +280,22 @@ impl Plugins {
         next.all.sort_by_key(|p| p.manifest.order);
         next.arrange();
         Arc::new(next)
+    }
+
+    /// 写盘之前，用改过的设置另建一个不进快照的实例试一遍，有一个不收就整份不写。
+    /// 关着的内置插件也查，不然打开时才发现。没在运行的外部插件不为此加载。
+    pub fn try_settings(&self, features: &Features) -> Result<(), String> {
+        for row in plan(&self.core, &self.core.scan(), features, &self.all) {
+            let given = |all: &Features| all.get(&row.id).map(|f| f.settings.clone()).unwrap_or_default();
+            let loadable = matches!(row.source, Source::Builtin(_)) || row.runs();
+            if !loadable || row.manifest.is_none() || given(&self.features) == given(features) {
+                continue;
+            }
+            start(&self.core, &row, row.settings.clone()).map_err(|why| {
+                format!("插件 {} 不收这份设置，没有保存：{}", row.id, why.trim_start_matches("启动失败："))
+            })?;
+        }
+        Ok(())
     }
 
     /// 保存配置之前调用：改动过的插件，设置要合清单，开着的不能和别的撞车。
@@ -361,6 +386,16 @@ impl Plugins {
         all
     }
 
+    /// 按默认设置运行着的插件：编号、页面上的中英文名、设置没收下的原因。O(启用的插件数)。
+    pub(crate) fn on_defaults(&self) -> Vec<(String, String, String, String)> {
+        let each = self.all.iter().filter_map(|plugin| {
+            let why = plugin.defaults();
+            let name = |lang: &str| plugin.manifest.name[lang].as_str().unwrap_or(plugin.id()).to_owned();
+            (!why.is_empty()).then(|| (plugin.id().to_owned(), name("zh"), name("en"), why))
+        });
+        each.collect()
+    }
+
     fn page(&self, row: Row) -> PluginView {
         let live = self.all.iter().find(|p| p.id() == row.id && row.manifest.is_some());
         let count = |of: fn(&Instance) -> u64| live.map_or(0, |p| of(p));
@@ -402,12 +437,28 @@ impl Plugins {
             ignored: count(|p| p.ignored.load(Relaxed)),
             mean_ns: count(Instance::mean_ns),
             last_error: live.map(|p| p.last_error()).unwrap_or_default(),
+            last_error_ms: live.map(|p| p.last_error_ms()).unwrap_or_default(),
             id: row.id,
         }
     }
 }
 
-fn start(core: &Arc<Core>, row: Row) -> Result<Instance, String> {
+/// 配置里的设置插件不收（手改写错，程序启动时没有上一份好的）：按默认设置运行并写明，不能停掉计价。
+fn start_or_default(core: &Arc<Core>, row: &Row) -> Result<Instance, String> {
+    start(core, row, row.settings.clone()).or_else(|why| {
+        let Some(manifest) = &row.manifest else { return Err(why) };
+        let (defaults, _) = manifest.settings(&Default::default())?;
+        let plugin = start(core, row, defaults)?;
+        let why = why.trim_start_matches("启动失败：");
+        plugin.run_on_defaults(why);
+        let said = format!("配置里的设置没有用上，先按默认设置运行：{why}");
+        plugin.complain(&said);
+        core.event(&row.id, "error", "", &said);
+        Ok(plugin)
+    })
+}
+
+fn start(core: &Arc<Core>, row: &Row, settings: Value) -> Result<Instance, String> {
     let sha256 = row.sha256().to_owned();
     let vtable = match &row.source {
         Source::Builtin(entry) => *entry.vtable,
@@ -417,9 +468,9 @@ fn start(core: &Arc<Core>, row: Row) -> Result<Instance, String> {
         }
         Source::Missing => return Err("找不到插件".into()),
     };
-    let manifest = row.manifest.ok_or("插件没有清单")?;
+    let manifest = row.manifest.clone().ok_or("插件没有清单")?;
     if vtable.hooks & elaina_plugin::hook::CONVERT != 0 && manifest.pairs.is_empty() {
         return Err("插件有转换功能，清单里却没有写 converts".into());
     }
-    Instance::create(core, manifest, vtable, sha256, row.settings)
+    Instance::create(core, manifest, vtable, sha256, settings)
 }

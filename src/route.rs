@@ -1,7 +1,7 @@
 //! 模型到候选的表，以及每次尝试选谁。规则见 docs/plans/06-scheduling.md 和 13-models.md。
 //! 查表 O(1)，通配 O(通配数)。选一次 O(候选数)，不加锁，没有人被跳过时不分配。
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit};
 use crate::config::{Channel, Config, ModelConfig};
+use crate::names::{Names, is_marked};
 use crate::plugins::{Advice, Plugins};
 use crate::types::{AccountKind, Availability, Next, Protocol, RequestState, Strategy};
 use crate::{discover, now_ms, oauth, rules};
@@ -353,6 +354,28 @@ impl Route {
         seat.account.full(seat.concurrency, seat.rpm, now_ms).map(Skip::Account)
     }
 
+    /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的层里只剩名单上的账号。
+    fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
+        let ask = Ask { req, tried: &[], now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        for tier in &self.tiers {
+            let seats = tier.iter().flat_map(|lane| lane.seats.iter().map(move |seat| (lane, seat)));
+            let mut open: Vec<&Seat> = seats
+                .filter(|(lane, seat)| self.skip(&ask, lane, seat, false).is_none())
+                .map(|(_, seat)| seat)
+                .collect();
+            if open.iter().any(|seat| seat.protocol == self.from) {
+                open.retain(|seat| seat.protocol == self.from);
+            }
+            if open.is_empty() {
+                continue;
+            }
+            if open.iter().all(|seat| avoid.contains(&seat.account.id)) {
+                used.extend(open.iter().map(|seat| seat.account.id));
+            }
+            return;
+        }
+    }
+
     /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
     /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
@@ -522,6 +545,8 @@ struct Table {
     patterns: Vec<(String, Route)>,
     /// 没有模型列表的渠道，接受任何模型。
     rest: Route,
+    /// 同 `rest`，按价表里模型的厂商分开，去掉了别家官方的渠道。
+    by_vendor: HashMap<String, Route>,
     /// 支持该协议的全部渠道，给不带模型的子路径用。
     any: Route,
     /// 有候选要转成别的协议。
@@ -532,9 +557,13 @@ pub struct Routes {
     tables: [Table; 4],
     /// 对外列出的模型名，已排序去重。
     pub names: Vec<String>,
+    /// 模型名怎么归类。
+    pub(crate) index: Names,
+    /// 用户自己定义的模型，停用名字管不到它们。
+    own: BTreeSet<String>,
 }
 
-fn bare(model: &str) -> &str {
+pub(crate) fn bare(model: &str) -> &str {
     model.strip_prefix("models/").unwrap_or(model)
 }
 
@@ -544,6 +573,8 @@ struct Source {
     /// 启用着的账号。凭据坏了的也在，选到时会写明原因。
     accounts: Vec<Arc<Account>>,
     models: BTreeSet<String>,
+    /// 官方名到这个渠道自己的写法，只收渠道没有直接列出官方名的。
+    officials: BTreeMap<Arc<str>, String>,
 }
 
 impl Source {
@@ -559,13 +590,31 @@ impl Source {
         (!prefix.is_empty()).then(|| prefix.into())
     }
 
+    /// `vendor` 的模型不该发给这个渠道：它是另一家官方的地址。中转和认不出厂商的模型不算。
+    fn foreign(&self, vendor: &str) -> bool {
+        let Some(preset) = discover::preset(&self.channel.preset) else { return false };
+        if vendor.is_empty() || preset.vendor.is_empty() || preset.vendor == vendor {
+            return false;
+        }
+        let base = self.channel.discovery.base_url.as_str();
+        let authority = base.split_once("://").map_or(base, |(_, rest)| rest).split('/').next().unwrap_or_default();
+        let host = authority.split(':').next().unwrap_or_default();
+        let official =
+            |h: &String| host.strip_suffix(h.as_str()).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
+        base.is_empty() || preset.hosts.iter().any(official)
+    }
+
     /// 这个渠道怎么提供 `name`：上游的名字（空串表示照客户端给的），和是不是自己列出来的。
-    fn serves<'a>(&'a self, name: &'a str) -> Option<(&'a str, bool)> {
+    fn serves<'a>(&'a self, name: &'a str, vendor: &str) -> Option<(&'a str, bool)> {
         if let Some(to) = self.channel.aliases.get(name) {
             return Some((if to.contains('*') { "" } else { to.as_str() }, true));
         }
+        if let Some(to) = self.officials.get(name) {
+            return Some((to.as_str(), true));
+        }
         let listed = self.models.contains(name);
-        (listed || self.models.is_empty()).then_some((if name.ends_with('*') { "" } else { name }, listed))
+        let open = self.models.is_empty() && !self.foreign(vendor);
+        (listed || open).then_some((if name.ends_with('*') { "" } else { name }, listed))
     }
 }
 
@@ -677,7 +726,49 @@ impl<'a> Draft<'a> {
 }
 
 impl Routes {
-    pub fn build(config: &Config, pool: &Pool) -> Result<Routes, String> {
+    /// 要回避的账号里，哪几个因为没有别人可用仍在收请求。按官方客户端来问，登录账号才算得进去。
+    /// O(路由数 × 候选数)，只在读降智状态时算。
+    pub(crate) fn still_used(&self, plugins: &Plugins, avoid: &[u32], now_ms: i64) -> BTreeSet<u32> {
+        let mut used = BTreeSet::new();
+        if avoid.is_empty() {
+            return used;
+        }
+        for (from, table) in Protocol::ALL.into_iter().zip(&self.tables) {
+            let mut req = RequestState {
+                id: 0,
+                client: "".into(),
+                protocol: from,
+                operation: operation::GENERATE,
+                agent: match from {
+                    Protocol::Responses => agent::CODEX,
+                    Protocol::Messages => agent::CLAUDE_CODE,
+                    _ => agent::OTHER,
+                },
+                class: 0,
+                path: String::new(),
+                model: String::new(),
+                facts: Default::default(),
+                stream: true,
+                complete: true,
+                body_bytes: 0,
+                headers: Default::default(),
+                login: 0,
+                models: Vec::new(),
+            };
+            // 没写模型列表的渠道，登录账号只接官方模型。
+            let official = official_preset(from).and_then(|p| p.login_models.first()).map_or("", |m| m.as_str());
+            let named = table.models.iter().map(|(name, route)| (name.as_str(), route));
+            let patterns = table.patterns.iter().map(|(start, route)| (start.as_str(), route));
+            for (model, route) in named.chain(patterns).chain([(official, &table.rest)]) {
+                req.model.clear();
+                req.model.push_str(model);
+                route.still_used(&req, plugins, avoid, now_ms, &mut used);
+            }
+        }
+        used
+    }
+
+    pub(crate) fn build(config: &Config, pool: &Pool, mut index: Names) -> Result<Routes, String> {
         let mut own: HashMap<&str, &ModelConfig> = HashMap::new();
         for model in &config.models {
             if own.insert(model.name.as_str(), model).is_some() {
@@ -689,13 +780,32 @@ impl Routes {
                 }
             }
         }
+        config.channels.iter().flat_map(|c| &c.discovery.models).for_each(|model| index.learn(bare(model)));
         let mut sources: Vec<Source> = Vec::new();
+        // 归到了官方名下的原名：还能请求，但不在模型列表里单独列出。
+        let mut folded: BTreeSet<String> = BTreeSet::new();
         for channel in config.channels.iter().filter(|c| c.enabled) {
             let enabled = channel.accounts.iter().filter(|a| a.enabled);
             let accounts: Vec<_> = enabled.filter_map(|a| pool.get(a.id)).collect();
             if !accounts.is_empty() {
-                let models = channel.discovery.models.iter().map(|m| bare(m).to_owned()).collect();
-                sources.push(Source { channel: Arc::new(channel.clone()), accounts, models });
+                let models: BTreeSet<String> = channel.discovery.models.iter().map(|m| bare(m).to_owned()).collect();
+                let mut officials: BTreeMap<Arc<str>, String> = BTreeMap::new();
+                for model in &models {
+                    let Some(official) = index.official(model) else { continue };
+                    if **official == **model {
+                        continue;
+                    }
+                    folded.insert(model.clone());
+                    if models.contains(&**official) {
+                        continue;
+                    }
+                    // 几个写法里先用没有后缀的：免费版常常限速，思考版会多花输出。
+                    let better = |old: &String| is_marked(old) && !is_marked(model);
+                    if officials.get(official).is_none_or(better) {
+                        officials.insert(official.clone(), model.clone());
+                    }
+                }
+                sources.push(Source { channel: Arc::new(channel.clone()), accounts, models, officials });
             }
         }
         sources.sort_by_key(|s| s.channel.priority);
@@ -704,11 +814,15 @@ impl Routes {
         for source in &sources {
             all.extend(source.models.iter().map(String::as_str));
             all.extend(source.channel.aliases.keys().map(String::as_str));
+            all.extend(source.officials.keys().map(|name| &**name));
         }
+        all.retain(|name| own.contains_key(name) || !index.is_off(name));
         let table = |from: Protocol| {
             let route = |name: &str, asked: &str| match own.get(name) {
                 Some(model) => Draft::new(pool, from, false).by_model(&sources, model, asked),
-                None => Draft::new(pool, from, false).by_priority(&sources, asked, |s| s.serves(name)),
+                None => {
+                    Draft::new(pool, from, false).by_priority(&sources, asked, |s| s.serves(name, index.vendor(name)))
+                }
             };
             let mut models = HashMap::new();
             let mut patterns = Vec::new();
@@ -725,27 +839,45 @@ impl Routes {
                 }
             }
             patterns.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
-            let rest =
-                Draft::new(pool, from, false).by_priority(&sources, "", |s| s.models.is_empty().then_some(("", false)));
+            let open = |vendor: &str| {
+                Draft::new(pool, from, false)
+                    .by_priority(&sources, "", |s| (s.models.is_empty() && !s.foreign(vendor)).then_some(("", false)))
+            };
+            let rest = open("");
+            let vendors: BTreeSet<&str> = index.rules.iter().map(|rule| rule.vendor.as_str()).collect();
+            let by_vendor = vendors.into_iter().filter(|v| !v.is_empty()).map(|v| (v.to_owned(), open(v))).collect();
             let mixed = models.values().chain(patterns.iter().map(|(_, route)| route)).chain([&rest]).any(Route::mixed);
             Table {
                 models,
                 patterns,
                 rest,
+                by_vendor,
                 mixed,
                 any: Draft::new(pool, from, true).by_priority(&sources, "", |_| Some(("", true))),
             }
         };
         let tables = Protocol::ALL.map(table);
-        let names = all.iter().filter(|name| !name.ends_with('*')).map(|name| (*name).to_owned()).collect();
-        Ok(Routes { tables, names })
+        let listed = |name: &&&str| !name.ends_with('*') && (own.contains_key(**name) || !folded.contains(**name));
+        let names = all.iter().filter(listed).map(|name| (*name).to_owned()).collect();
+        let own = own.keys().map(|name| (*name).to_owned()).collect();
+        Ok(Routes { tables, names, index, own })
     }
 
-    /// 先找一模一样的名字，再找最长的通配，最后是没写模型列表的渠道。
+    /// 用户停用了这个名字。
+    pub fn is_off(&self, model: &str) -> bool {
+        let model = model.strip_prefix(VIA).unwrap_or(model);
+        self.index.is_off(model) && !self.own.contains(model)
+    }
+
+    /// 先找一模一样的名字，再找最长的通配，最后是没写模型列表的渠道。停用的名字不给后两种。
     pub fn find(&self, protocol: Protocol, model: &str) -> Option<&Route> {
         let table = &self.tables[protocol as usize];
         let pattern = || table.patterns.iter().find(|(start, _)| model.starts_with(start.as_str())).map(|(_, r)| r);
-        let route = table.models.get(model).or_else(pattern).unwrap_or(&table.rest);
+        let route = match table.models.get(model) {
+            Some(route) => route,
+            None if self.is_off(model) => return None,
+            None => pattern().unwrap_or_else(|| table.by_vendor.get(self.index.vendor(model)).unwrap_or(&table.rest)),
+        };
         Some(route).filter(|route| !route.is_empty())
     }
 
@@ -763,10 +895,13 @@ impl Routes {
     /// 登录账号的渠道没有模型列表，名字来自预设的 `login_names`。
     pub fn listed(&self, req: &RequestState) -> Vec<String> {
         let mut all: BTreeSet<&str> = self.names.iter().map(String::as_str).collect();
-        for from in [Protocol::Responses, Protocol::Messages] {
-            if self.tables[from as usize].rest.logins(req).next().is_some() {
+        for (from, kind) in [(Protocol::Responses, AccountKind::Codex), (Protocol::Messages, AccountKind::Claude)] {
+            let table = &self.tables[from as usize];
+            // 网关里存着的登录账号，不带这种登录的客户端也要看得到它的模型。
+            let mut own = table.any.tiers.iter().flatten().flat_map(|lane| &lane.seats);
+            if own.any(|seat| seat.account.kind == kind) || table.rest.logins(req).next().is_some() {
                 let names = official_preset(from).into_iter().flat_map(|p| &p.login_names);
-                all.extend(names.map(String::as_str));
+                all.extend(names.map(String::as_str).filter(|name| !self.is_off(name)));
             }
         }
         all.into_iter().map(str::to_owned).collect()
@@ -837,6 +972,7 @@ mod tests {
                 secrets.put(&name, Secret::ApiKey(name.clone())).expect("put");
                 accounts.push(AccountConfig {
                     id: account,
+                    note: String::new(),
                     label: String::new(),
                     kind: AccountKind::ApiKey,
                     secret: format!("secret:{name}"),
@@ -860,7 +996,6 @@ mod tests {
                 sticky: true,
                 proxy: String::new(),
                 allow_private: false,
-                price_permille: 1000,
                 aliases: BTreeMap::new(),
                 accounts,
                 base_url: String::new(),
@@ -900,6 +1035,22 @@ mod tests {
         let upstreams = Arc::new(Upstreams::new());
         let req = request();
         let job = Job { model: "m", op: operation::GENERATE, login: 0 };
+
+        // 官方渠道还没有模型列表时，不接价表里别家的模型；不认识的名字照旧接。
+        let mut config = random_config(&mut dice, &secrets);
+        for channel in &mut config.channels {
+            channel.preset = "anthropic".into();
+            channel.discovery.models.clear();
+            channel.accounts.iter_mut().for_each(|account| account.enabled = true);
+        }
+        let pool = Pool::new(secrets.clone(), upstreams.clone());
+        pool.sync(&config.channels);
+        let other =
+            crate::names::Model { name: "gpt-x".into(), vendor: "openai".into(), same: Vec::new(), price: None };
+        let index = Names::new(&[other], &BTreeMap::new()).expect("names");
+        let routes = Routes::build(&config, &pool, index).expect("routes");
+        assert!(routes.find(Protocol::Messages, "gpt-x").is_none(), "别家的模型发给了官方渠道");
+        assert!(routes.find(Protocol::Messages, "unknown").is_some());
         let mut picks = 0;
         let mut configs = 0;
         while configs < 4000 || picks < 160_000 {
@@ -907,7 +1058,7 @@ mod tests {
             let config = random_config(&mut dice, &secrets);
             let pool = Pool::new(secrets.clone(), upstreams.clone());
             pool.sync(&config.channels);
-            let routes = Routes::build(&config, &pool).expect("routes");
+            let routes = Routes::build(&config, &pool, Names::default()).expect("routes");
             let route = routes.find(Protocol::Messages, "m").expect("route");
             let seats: Vec<&Seat> = route.tiers.iter().flatten().flat_map(|lane| &lane.seats).collect();
             let (mut stated, mut guessed) = (HashSet::new(), HashSet::new());

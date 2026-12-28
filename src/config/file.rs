@@ -1,4 +1,5 @@
 //! 数据目录里的 `config.toml`、`discovery.json` 和备份：载入、保存、回滚、发现手改。
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -87,6 +88,11 @@ impl ConfigFile {
             );
         }
         Ok(file)
+    }
+
+    /// 只测完一半的渠道。
+    pub(crate) fn partial(&self) -> BTreeSet<u32> {
+        self.cache.iter().filter(|(_, found)| found.partial).map(|(id, _)| *id).collect()
     }
 
     fn path(&self) -> PathBuf {

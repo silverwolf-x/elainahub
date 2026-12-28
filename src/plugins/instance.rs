@@ -107,6 +107,7 @@ pub enum Op {
     Notify(String, String),
     Send(String, Errand),
     Result(serde_json::Value),
+    Models,
 }
 
 /// 各钩子能用的操作，按编号的位。
@@ -120,7 +121,8 @@ pub mod allow {
     pub const OUTBOUND: u32 = 1 << op::REMOVE_HEADER | 1 << op::SET_HEADER;
     pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS;
     pub const RECORD: u32 = 1 << op::ROW | 1 << op::FINDING | 1 << op::NOTIFY;
-    pub const TASK: u32 = RECORD | 1 << op::SEND | 1 << op::RESULT;
+    pub const MODELS: u32 = 1 << op::RESULT;
+    pub const TASK: u32 = RECORD | 1 << op::SEND | 1 << op::RESULT | 1 << op::MODELS;
 }
 
 /// 接住一次调用里插件交出的东西。没有操作时不分配。
@@ -209,6 +211,7 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
         op::RESULT => {
             Op::Result(serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| format!("结果读不懂：{e}"))?)
         }
+        op::MODELS => Op::Models,
         _ => return Err(format!("操作 {code} 不认识")),
     })
 }
@@ -287,7 +290,10 @@ extern "C" fn channels(ctx: *const c_void, out: Out) {
 #[derive(Default)]
 struct Trouble {
     last_error: String,
+    last_error_ms: i64,
     warning: String,
+    /// 配置里的设置没收下、正按默认设置运行时的原因；换上好设置就清空。
+    defaults: String,
     /// 最近几次出错的时间。
     strikes: [i64; STRIKES],
 }
@@ -313,6 +319,8 @@ pub struct Instance {
     pub ticked: AtomicBool,
     /// 正在跑定时任务。
     pub ticking: AtomicBool,
+    /// 正在下载。
+    pub feeding: tokio::sync::Mutex<()>,
     pub sends: super::task::Sends,
     /// 放在最后：实例销毁之后才能释放。
     handle: Box<Handle>,
@@ -324,7 +332,7 @@ unsafe impl Send for Instance {}
 unsafe impl Sync for Instance {}
 
 impl Instance {
-    pub fn create(
+    pub(super) fn create(
         core: &Arc<Core>,
         manifest: Arc<Manifest>,
         vtable: VTable,
@@ -355,6 +363,7 @@ impl Instance {
             ready: AtomicBool::new(false),
             ticked: AtomicBool::new(false),
             ticking: AtomicBool::new(false),
+            feeding: tokio::sync::Mutex::default(),
             sends: super::task::Sends::default(),
             handle,
         })
@@ -364,7 +373,7 @@ impl Instance {
         &self.manifest.id
     }
 
-    pub fn core(&self) -> &Arc<Core> {
+    pub(super) fn core(&self) -> &Arc<Core> {
         &self.handle.core
     }
 
@@ -384,12 +393,25 @@ impl Instance {
         self.trouble().last_error.clone()
     }
 
+    pub fn last_error_ms(&self) -> i64 {
+        self.trouble().last_error_ms
+    }
+
     pub fn warning(&self) -> String {
         self.trouble().warning.clone()
     }
 
     pub fn mean_ns(&self) -> u64 {
         self.nanos.load(Relaxed).checked_div(self.samples.load(Relaxed)).unwrap_or(0)
+    }
+
+    /// 正按默认设置运行的原因；没有就是空串。
+    pub fn defaults(&self) -> String {
+        self.trouble().defaults.clone()
+    }
+
+    pub fn run_on_defaults(&self, why: &str) {
+        why.clone_into(&mut self.trouble().defaults);
     }
 
     /// 记一次不算出错的问题：操作被拒绝或撞车。
@@ -401,7 +423,9 @@ impl Instance {
     /// 只给用户看，不计入停用。
     pub fn complain(&self, why: &str) {
         self.errors.fetch_add(1, Relaxed);
-        why.clone_into(&mut self.trouble().last_error);
+        let mut trouble = self.trouble();
+        why.clone_into(&mut trouble.last_error);
+        trouble.last_error_ms = now_ms();
     }
 
     /// 停用之后要代发的请求。实例可能已经不在插件页上，所以也写进事件列表。
@@ -473,6 +497,7 @@ impl Instance {
     pub fn configure(&self, settings: serde_json::Value) -> Result<(), String> {
         let mut current = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
         if *current == settings {
+            self.trouble().defaults.clear();
             return Ok(());
         }
         let mut sink = Sink::new(allow::NONE);
@@ -482,6 +507,7 @@ impl Instance {
             return Err(format!("新设置没有生效：{why}"));
         }
         *current = settings;
+        self.trouble().defaults.clear();
         Ok(())
     }
 }

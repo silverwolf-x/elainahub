@@ -1,12 +1,14 @@
 [package]
-name = "ft-lattice"
+name = "codex-guard"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../LICENSE"
-description = "推理长度格点"
+description = "Codex 防降智"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

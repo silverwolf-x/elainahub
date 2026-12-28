@@ -1,6 +1,6 @@
 # elainahub
 
-本地 AI 网关，Windows x64，单个 exe。填入上游地址和密钥，客户端统一连到 `http://127.0.0.1:8417`，支持 OpenAI Chat、Responses、Anthropic Messages 和 Gemini。界面用系统自带的 WebView2。
+本地 AI 网关，Windows x64，单个 exe。填入上游地址和密钥，客户端统一连到 `http://127.0.0.1:8417`，支持 OpenAI Chat、Responses、Anthropic Messages 和 Gemini。托盘图标点开是小面板，管理页在默认浏览器里打开。
 
 - **多账号。** 一个渠道放多把密钥或多个官方登录，按优先级、权重和四种策略轮流用，坏了自动换。
 - **看不见的故障转移。** 收到第一段真正的内容之前，都能换下一家重来。
@@ -13,7 +13,7 @@
 
 1. 下载安装版 `elainahub-setup-x64.exe`，或便携版 `elainahub-portable-x64.zip` 解压后运行 `elainahub.exe`。
 2. 添加渠道：填上游地址和密钥，等自动发现完成后保存。官方账号可以在浏览器里登录，或导入现有的登录文件。
-3. 打开「接入」页，照着上面的片段设置 Claude Code、Codex 或别的客户端。
+3. 到「设置 → 访问密钥」复制网关地址和密钥，填进 Claude Code、Codex 或别的客户端。
 
 监听地址在设置里修改，重启后生效，只接受 `127.0.0.1:端口` 或 `0.0.0.0:端口`。
 

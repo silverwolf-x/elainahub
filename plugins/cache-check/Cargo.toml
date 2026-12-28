@@ -7,6 +7,8 @@ description = "检查缓存是否生效"
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

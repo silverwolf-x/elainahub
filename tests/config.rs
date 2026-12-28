@@ -117,6 +117,32 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
         let shape: Vec<Value> = shape.collect();
         assert_eq!(json!(shape), json!([[7, "甲", false, {"x": "m"}, "irst", 1], [3, "乙", true, {}, "cond", 1]]));
         assert_eq!(state["close_to_tray"], true);
+        if run == 2 {
+            // 团队里两个人的账号编号相同，一起导入不能只剩一个。
+            let files = ["a@x.test", "b@x.test"].map(|who| {
+                json!({"type": "codex", "access_token": format!("at-{who}"), "refresh_token": format!("rt-{who}"),
+                    "account_id": "team", "email": who, "expired": "2099-01-01T00:00:00Z"})
+                .to_string()
+            });
+            let done = admin(&rt, &gateway, "POST", "/api/upstreams/7/import", json!({ "content": files }));
+            assert_eq!(done["added"].as_array().map(Vec::len), Some(2), "{done}");
+            // 换掉手机口令，用旧口令开着的事件流要马上结束。
+            let phone = admin(&rt, &gateway, "POST", "/api/phone", json!({}));
+            let url = gateway.url();
+            let (base, _) = url.split_once("/#t=").expect("url");
+            let request = Request::builder()
+                .uri(format!("{base}/api/live"))
+                .header("x-elaina-admin", phone["key"].as_str().expect("key"))
+                .body(Bytes::new().into())
+                .expect("request");
+            let stream = rt.block_on(http_client().request(request)).expect("send");
+            assert_eq!(stream.status().as_u16(), 200);
+            admin(&rt, &gateway, "POST", "/api/phone", json!({}));
+            let rest =
+                rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), stream.into_body().collect()).await });
+            let rest = rest.expect("旧口令的事件流没有结束").expect("read").to_bytes();
+            assert!(String::from_utf8_lossy(&rest).contains("event: revoked"));
+        }
         gateway.shutdown();
         assert!(!dir.join("config.json").exists() && dir.join("config.v1.json").exists());
     }

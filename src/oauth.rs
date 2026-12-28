@@ -1,5 +1,6 @@
 //! 官方账号的登录、刷新和用量接口。规则见 docs/plans/04-login-import.md 和 05-token-refresh.md。
 //! 都不在请求路径上。令牌接口的正文从不写进错误信息，只留状态码和已知的错误代码。
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::accounts::quota;
 use crate::config::random_hex;
 use crate::now_ms;
-use crate::types::{AccountKind, LoginStatus, OAuthTokens, Protocol, QuotaWindow, Secret};
+use crate::types::{AccountKind, Cause, LoginStatus, OAuthTokens, Protocol, QuotaWindow, ResetCredits, Secret};
 use crate::upstream::{HttpClient, Upstreams, explain};
 
 /// 把官方地址全部指到本机的假服务器，只给测试用。只认 `http://127.0.0.1:端口`，
@@ -47,6 +48,8 @@ struct Vendor {
 pub(crate) struct Endpoints {
     codex: Vendor,
     claude: Vendor,
+    /// 测试开关打开时，假服务器的地址。写错时是一个谁也连不上的地址。
+    base: Option<String>,
     /// 测试开关打开了。
     pub local: bool,
     /// 测试开关写错了。
@@ -76,6 +79,7 @@ pub(crate) fn endpoints() -> &'static Endpoints {
                     "https://api.anthropic.com/api/oauth/usage",
                     "https://api.anthropic.com/v1",
                 ),
+                base: None,
                 local: false,
                 broken: false,
             };
@@ -91,8 +95,15 @@ pub(crate) fn endpoints() -> &'static Endpoints {
                 &format!("{base}/{name}/v1"),
             )
         };
-        Endpoints { codex: at("codex"), claude: at("claude"), local: port.is_some(), broken: port.is_none() }
+        let (codex, claude) = (at("codex"), at("claude"));
+        Endpoints { codex, claude, local: port.is_some(), broken: port.is_none(), base: Some(base) }
     })
+}
+
+/// 插件清单里的下载地址。测试开关打开时换成假服务器上的同一个路径。
+pub(crate) fn download_url(url: &str) -> Cow<'_, str> {
+    let path = || url.parse::<Uri>().ok().map(|uri| uri.path().to_owned()).unwrap_or_default();
+    endpoints().base.as_ref().map_or(Cow::Borrowed(url), |base| Cow::Owned(base.clone() + &path()))
 }
 
 /// 是不是官方服务的主机，协议和端口也要对得上。换新连接重放时端口写成 `0443`，所以按数字比。
@@ -177,7 +188,9 @@ pub(crate) fn origin(refresh: &str) -> String {
 pub(crate) fn same_account(a: &OAuthTokens, b: &OAuthTokens) -> bool {
     let known = !a.subject.is_empty() && a.subject == b.subject;
     let mail = a.email.is_empty() || b.email.is_empty() || a.email.eq_ignore_ascii_case(&b.email);
-    (known && mail) || a.refresh == b.refresh || (!a.origin.is_empty() && a.origin == b.origin)
+    (known && mail)
+        || (!a.refresh.is_empty() && a.refresh == b.refresh)
+        || (!a.origin.is_empty() && a.origin == b.origin)
 }
 
 /// 令牌的载荷。只解码不验签：它来自刚完成的 TLS 连接，或者用户自己给的文件。
@@ -315,7 +328,7 @@ fn describe(status: u16, code: &str) -> String {
 
 pub(crate) enum RefreshError {
     /// 刷新令牌作废了。
-    Login(String),
+    Login(Cause, String),
     /// 账号被限制或停用。
     Restricted(String),
     /// 旧令牌还有效，过一会儿再试。第二项是上游要求等多久，毫秒。
@@ -338,10 +351,23 @@ pub(crate) async fn refresh(
         "token_expired",
         "invalid_refresh_token",
     ];
-    const HELD: [&str; 4] = ["account_on_hold", "account_disabled", "account_suspended", "organization_disabled"];
+    const HELD: [&str; 6] = [
+        "account_on_hold",
+        "account_disabled",
+        "account_suspended",
+        "organization_disabled",
+        "account_deactivated",
+        "account has been deactivated",
+    ];
     let Some((login, vendor)) = login(kind) else {
         return Err(RefreshError::Later("这种账号没有可以刷新的令牌".into(), None));
     };
+    if old.refresh.is_empty() {
+        return Err(RefreshError::Login(
+            Cause::Expired,
+            "长期令牌失效了，没法刷新。请重新运行 claude setup-token，再粘贴新令牌".into(),
+        ));
+    }
     let fields = [
         ("client_id", login.client),
         ("grant_type", "refresh_token"),
@@ -363,7 +389,12 @@ pub(crate) async fn refresh(
         return Err(RefreshError::Restricted(why));
     }
     if (400..500).contains(&reply.status) && DEAD.contains(&code.as_str()) {
-        return Err(RefreshError::Login(why));
+        let (cause, why) = match code.as_str() {
+            "refresh_token_reused" => (Cause::Reused, format!("另一个程序用过这个刷新令牌（比如 codex CLI）。{why}")),
+            "refresh_token_expired" | "token_expired" => (Cause::Expired, why),
+            _ => (Cause::Revoked, why),
+        };
+        return Err(RefreshError::Login(cause, why));
     }
     let after = reply.headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<u32>().ok());
     Err(RefreshError::Later(why, after.map(|seconds| i64::from(seconds) * 1000)))
@@ -383,6 +414,52 @@ pub(crate) async fn usage(
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     let windows = if kind == AccountKind::Codex { codex_windows(&body) } else { claude_windows(&body) };
     if windows.is_empty() { Err((200, "用量接口的回复里没有认识的额度".into())) } else { Ok(windows) }
+}
+
+/// Codex 账号接口和用量接口在同一处：`…/wham/usage` 旁边。路径和字段照 codex-proxy-rs。
+fn beside_usage(tail: &str) -> String {
+    let usage = &endpoints().codex.usage;
+    format!("{}/{tail}", usage.strip_suffix("/usage").unwrap_or(usage))
+}
+
+async fn get_json(client: &HttpClient, url: &str, headers: HeaderMap) -> Option<Value> {
+    let reply = call(client, Method::GET, url, headers, String::new()).await.ok()?;
+    if reply.status != 200 {
+        return None;
+    }
+    serde_json::from_slice(&reply.body).ok()
+}
+
+/// 订阅到期时间。只用来显示，查不到就是空。
+pub(crate) async fn subscription(client: &HttpClient, headers: HeaderMap, account: &str) -> Option<i64> {
+    let usage = &endpoints().codex.usage;
+    let base = usage.strip_suffix("/wham/usage").or_else(|| usage.strip_suffix("/usage"))?;
+    let url = format!("{base}/subscriptions?account_id={}", utf8_percent_encode(account, PLAIN));
+    crate::rules::date_ms(get_json(client, &url, headers).await?["active_until"].as_str()?)
+}
+
+pub(crate) async fn reset_credits(client: &HttpClient, headers: HeaderMap) -> Option<ResetCredits> {
+    let body = get_json(client, &beside_usage("rate-limit-reset-credits"), headers).await?;
+    let credits = body["credits"].as_array().into_iter().flatten();
+    let expires = credits.filter_map(|c| crate::rules::date_ms(c["expires_at"].as_str()?));
+    Some(ResetCredits { available: body["available_count"].as_u64()?, expires_ms: expires.min() })
+}
+
+/// 用掉一张重置券。不重试：没收到回复时不知道用没用掉。
+pub(crate) async fn consume_reset_credit(client: &HttpClient, mut headers: HeaderMap) -> Result<String, String> {
+    let id = random_hex(16)?;
+    let id = format!("{}-{}-4{}-a{}-{}", &id[..8], &id[8..12], &id[13..16], &id[17..20], &id[20..]);
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let body = serde_json::json!({ "redeem_request_id": id }).to_string();
+    let url = beside_usage("rate-limit-reset-credits/consume");
+    let reply = call(client, Method::POST, &url, headers, body)
+        .await
+        .map_err(|e| format!("结果不明，先看剩余张数再决定要不要再用：{}", e.text()))?;
+    if reply.status != 200 {
+        return Err(format!("上游返回 {}", describe(reply.status, &error_code(&reply.body))));
+    }
+    let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+    body["code"].as_str().map(str::to_owned).ok_or_else(|| "回复看不懂，先看剩余张数".into())
 }
 
 fn codex_windows(body: &Value) -> Vec<QuotaWindow> {

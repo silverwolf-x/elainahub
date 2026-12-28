@@ -15,11 +15,11 @@ v0.2 的功能都写完了。总览和分工见 [design-v0.2.md](design-v0.2.md)
 | 界面 | `src/ui/`，构建时由 `build.rs` 拼成一页 |
 | 插件契约和加载 | `sdk/`（文档就是插件作者手册）、`src/plugins/` |
 | 内置插件 16 个 | `Cargo.toml` 的 `default` 特性 |
-| 外部插件 8 个 | `ft-lattice`、`ft-fingerprint`、`ft-anchor`、`probe`、`bill-check`、`quota-forecast`、`notify`、`replay`，随安装包带上，默认不启用 |
+| 外部插件 7 个 | `ft-fingerprint`、`ft-anchor`、`probe`、`bill-check`、`quota-forecast`、`notify`、`replay`，随安装包带上，默认不启用 |
 
 ## 定下来的取舍
 
-- **界面用 WebView2，不用 NSH。** 数据在 [plans/nsh-ui.md](plans/nsh-ui.md)。
+- **托盘面板用 NSH，管理页在浏览器里打开。** 见 [plans/nsh-ui.md](plans/nsh-ui.md)。
 - **遇到网页搜索这类原厂工具，协议转换默认去掉并记进丢失报告。** Codex 默认带 `web_search`，拒绝的话只有 Chat 的渠道给不了它用。设置里可以改回拒绝。
 - **流没有结束标记、也没说停下的原因，就当作断流**，给客户端发错误。从来不发这两样的中转会每次都报错。
 - **请求体上限是每个 64 MiB、全进程 128 MiB。** 压缩的请求体回 415。
@@ -39,6 +39,7 @@ v0.2 的功能都写完了。总览和分工见 [design-v0.2.md](design-v0.2.md)
 | 连发 200 块，全程中位数 | 1665 | 2411 | 1277 |
 | 1 MiB Responses 上传到一半，上游收到请求头 | 114 | 6366 | 408 |
 
+- 压测程序现在从进程外测编译好的 elainahub.exe。表里的旧数字是进程内测的。内存和 CPU 现在只算网关进程。内存分配次数（下面的每块 2 次）和最小中转对照量不到了。
 - 隔 1 毫秒发一块的流，首块比直连晚 54 微秒，卡 07 定的是 50。
 - 连本机地址偶尔晚 10 到 25 毫秒，原因在 tokio 的建连方式，换成阻塞建连能避开，没有改。只影响本机上游的新连接。
 - 首块的 p99 比 v0.1 高几十微秒，原因没有查实。

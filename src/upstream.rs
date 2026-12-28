@@ -78,6 +78,27 @@ impl fmt::Display for DialError {
 
 impl Error for DialError {}
 
+/// 代理用不了。单独一个类型，好让人知道是哪个代理。
+#[derive(Debug)]
+struct ProxyDown {
+    proxy: Arc<str>,
+    why: String,
+}
+
+impl fmt::Display for ProxyDown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "代理 {} 用不了：{}", self.proxy, self.why)
+    }
+}
+
+impl Error for ProxyDown {}
+
+/// 这个错误出在代理上时，是哪个代理。
+pub(crate) fn dead_proxy(error: &(dyn Error + 'static)) -> Option<String> {
+    let own = error.downcast_ref::<ProxyDown>().map(|down| down.proxy.to_string());
+    own.or_else(|| error.source().and_then(dead_proxy))
+}
+
 enum Reach {
     Public,
     Private,
@@ -264,7 +285,7 @@ impl Service<Uri> for Dial {
 }
 
 /// 库没有导出代理错误的类型，只能认文字。认不出时退回笼统的说法。
-fn proxy_error(proxy: &str, error: &(dyn Error + 'static)) -> BoxError {
+fn proxy_error(proxy: &Arc<str>, error: &(dyn Error + 'static)) -> BoxError {
     let text = error.to_string();
     let has = |marks: &[&str]| marks.iter().any(|m| text.contains(m));
     let why = if has(&["underlying connection"]) {
@@ -279,7 +300,7 @@ fn proxy_error(proxy: &str, error: &(dyn Error + 'static)) -> BoxError {
     } else {
         "代理没能连到上游".to_owned()
     };
-    Box::new(DialError(format!("代理 {proxy} 用不了：{why}")))
+    Box::new(ProxyDown { proxy: proxy.clone(), why })
 }
 
 /// 到上游的完整连接，含 TLS，总时间不超过 `CONNECT_TIMEOUT`。
@@ -585,6 +606,9 @@ fn hyper_reason(error: &hyper::Error) -> Option<&'static str> {
 fn reason(error: &(dyn Error + 'static)) -> Option<String> {
     if let Some(DialError(text)) = error.downcast_ref::<DialError>() {
         return Some(text.clone());
+    }
+    if let Some(down) = error.downcast_ref::<ProxyDown>() {
+        return Some(down.to_string());
     }
     if let Some(tls) = error.downcast_ref::<rustls::Error>() {
         return Some(tls_reason(tls));

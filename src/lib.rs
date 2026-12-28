@@ -1,13 +1,18 @@
 pub mod accounts;
 pub mod admin;
+pub mod balance;
 mod client_login;
 pub mod config;
+pub mod cost;
 pub mod discover;
 pub mod import;
+mod ledger;
 mod mask;
+mod names;
 pub mod notice;
 pub mod oauth;
 mod outgoing;
+pub mod panel;
 pub mod parse;
 pub mod plugins;
 pub mod proxy;
@@ -23,14 +28,16 @@ pub mod store;
 pub mod tap;
 mod tasks;
 pub mod types;
+mod update;
 pub mod upload;
 pub mod upstream;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,18 +47,18 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, Uri};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
-use tokio::task::block_in_place;
+use tokio::task::{JoinSet, block_in_place};
 
 use crate::accounts::Pool;
 use crate::config::{Channel, ClientConfig, Config, ConfigFile, Draft, EditError, Prepared};
-use crate::notice::{Live, Notices};
+use crate::notice::{Finder, Live, Notices, Trouble};
 use crate::oauth::Logins;
 use crate::plugins::Plugins;
 use crate::route::Routes;
 use crate::secrets::Secrets;
 use crate::store::Store;
-use crate::types::{AccountKind, Secret};
-use crate::upstream::{HttpClient, Upstreams};
+use crate::types::{AccountKind, Fault, Secret};
+use crate::upstream::{HttpClient, Upstreams, dead_proxy, explain};
 
 /// Unix 毫秒。
 pub fn now_ms() -> i64 {
@@ -69,7 +76,8 @@ pub(crate) fn chain(error: &dyn std::error::Error) -> String {
         text.push_str(&format!("：{inner}"));
         source = inner.source();
     }
-    text
+    // 底层的英文看不懂，换成人话。
+    text.replace("client error (Connect)", "连接建立失败，请检查网络和代理")
 }
 
 /// 一把可用的客户端密钥。
@@ -132,17 +140,42 @@ pub(crate) struct App {
     pub(crate) store: Store,
     pub(crate) upstreams: Arc<Upstreams>,
     pub(crate) logins: Logins,
+    pub(crate) updates: update::Updates,
     pub(crate) notices: Arc<Notices>,
     pub(crate) live: Live,
     /// 配置变了，看看有没有渠道还没探测过。
     changed: Notify,
+    /// 还没检测完的渠道。
+    checks: Mutex<BTreeMap<u32, types::Check>>,
+    /// 预热过几轮。
+    warmed: AtomicU64,
     pub(crate) admin_token: String,
+    /// 打开管理页用的一次性口令，和发出的时间。
+    tickets: Mutex<Vec<(String, Instant)>>,
     pub(crate) started: Instant,
     /// 实际监听的地址。端口被占时和配置里的不同。
     pub(crate) addr: SocketAddr,
 }
 
 impl App {
+    pub(crate) fn checks(&self) -> MutexGuard<'_, BTreeMap<u32, types::Check>> {
+        self.checks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn tickets(&self) -> MutexGuard<'_, Vec<(String, Instant)>> {
+        let mut all = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|(_, made)| made.elapsed() < TICKET_LIFE);
+        all
+    }
+
+    /// 口令对就换成管理口令，同一个只能换一次。比摘要，不泄漏比较到第几个字符。
+    pub(crate) fn redeem(&self, ticket: &str) -> Option<&str> {
+        let mut all = self.tickets();
+        let at = all.iter().position(|(one, _)| sha256(one) == sha256(ticket))?;
+        all.swap_remove(at);
+        Some(&self.admin_token)
+    }
+
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -206,14 +239,24 @@ impl App {
         }
         let plugins = self.snapshot().plugins.clone();
         plugins.check(&next.config.features).map_err(EditError::Invalid)?;
+        // 插件不收的设置不写盘：旧设置继续用，原因回给改的人（手改的写进横幅）。
+        plugins.try_settings(&next.config.features).map_err(EditError::Invalid)?;
         file.keep_secrets(&next)?;
         self.pool.sync(&next.config.channels);
-        let routes = Routes::build(&next.config, &self.pool).map_err(EditError::Invalid);
+        let models = plugins.models();
+        let build = |config: &Config, models: &[names::Model]| {
+            let index = names::Names::new(models, &config.names)?;
+            Routes::build(config, &self.pool, index)
+        };
+        let routes = build(&next.config, &models).map_err(EditError::Invalid);
         let routes = routes.and_then(|routes| file.commit(&next).map(|()| routes)).inspect_err(|_| {
             self.pool.sync(&file.now.channels);
         })?;
         self.upstreams.set_fallback(&file.now.proxy);
         let plugins = plugins.rebuild(&file.now.features);
+        // 开关了给出官方名的插件，归类就变了。
+        let fresh = plugins.models();
+        let routes = if fresh == models { routes } else { build(&file.now, &fresh).map_err(EditError::Invalid)? };
         let snapshot = Snapshot::new(file.now.clone(), routes, plugins, &self.secrets);
         let mut current = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
         // 写线程一收到就建表并叫醒定时任务，那时看到的必须已经是新的快照。
@@ -222,6 +265,20 @@ impl App {
         drop(current);
         self.changed.notify_one();
         Ok(())
+    }
+
+    /// 官方型号变了：配置不动，重新归类。时间同建一次选路表。
+    pub(crate) fn rename(&self) -> Result<(), String> {
+        block_in_place(|| {
+            // 拿着它，就不会和改配置的人互相覆盖。
+            let _file = self.file();
+            let now = self.snapshot();
+            let index = names::Names::new(&now.plugins.models(), &now.config.names)?;
+            let routes = Routes::build(&now.config, &self.pool, index)?;
+            let next = Snapshot::new(now.config.clone(), routes, now.plugins.clone(), &self.secrets);
+            *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+            Ok(())
+        })
     }
 
     /// 存下一个绑不上的地址，下次启动就要换端口，客户端全都连不上。
@@ -236,48 +293,71 @@ impl App {
 
     /// 给选路表里的每个上游预建一条连接。走账号自己的代理，绕过它就泄漏了真实 IP。
     pub(crate) fn warm(self: &Arc<Self>) {
-        self.notices.retain(|code| !code.starts_with("warm."));
+        let round = self.warmed.fetch_add(1, Relaxed) + 1;
         let snapshot = self.snapshot();
-        let mut seen = BTreeSet::new();
+        let mut targets = BTreeMap::new();
         for (channel, account, prefix) in snapshot.routes.origins() {
             let Ok(uri) = prefix.parse::<Uri>() else { continue };
             let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else { continue };
             let origin = format!("{scheme}://{authority}/");
             let own = account.config();
             let proxy = proxy_for(&snapshot.config, channel, &own.proxy).to_owned();
-            if !seen.insert((origin.clone(), proxy, channel.allow_private, account.kind == AccountKind::ApiKey)) {
-                continue;
+            let key = (origin, proxy, channel.allow_private, account.kind == AccountKind::ApiKey);
+            let new = || (self.upstreams.for_account(channel, account), BTreeMap::new());
+            let (_, users) = targets.entry(key).or_insert_with(new);
+            // 还没检测出接口的渠道由检测的横幅说，不重复。
+            if !channel.discovery.endpoints.is_empty() {
+                users.insert(channel.id, channel.name.clone());
             }
-            let client = self.upstreams.for_account(channel, account);
-            let app = self.clone();
-            tokio::spawn(async move {
-                let code = format!("warm.{origin}");
+        }
+        let mut dials = JoinSet::new();
+        for ((origin, ..), (client, users)) in targets {
+            dials.spawn(async move {
                 let warmed = match client {
                     Ok(client) => connect(client, &origin).await,
-                    Err(why) => Err(why),
+                    Err(why) => Err((None, why)),
                 };
-                match warmed {
-                    Ok(()) => app.notices.clear(&code),
-                    Err(why) => app.notices.raise(
-                        "info",
-                        &code,
-                        format!("暂时连不上 {origin}（{why}）。有请求时会再试。"),
-                        format!("{origin} is not reachable right now ({why}). Requests will still try it."),
-                    ),
-                }
+                // 还没检测出接口的渠道没有记在 `users` 里，不重复说。
+                warmed.err().map(|(proxy, why)| (proxy, why, users))
             });
         }
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut troubles = BTreeMap::new();
+            while let Some(done) = dials.join_next().await {
+                // 出错退出的由 `report_panic` 报出来。
+                let Ok(Some((proxy, why, users))) = done else { continue };
+                for (id, name) in users {
+                    let cause = proxy.clone().map_or(Fault::Unreachable, Fault::Proxy);
+                    let why = format!("无法连接上游：{why}");
+                    troubles.insert(id, Trouble { name, level: "info", cause, why, usable: true, again: true });
+                }
+            }
+            // 后来又预热过一轮，这一轮的结果就过时了。
+            if app.warmed.load(Relaxed) == round {
+                app.notices.channels(Finder::Warm, troubles);
+            }
+        });
     }
 }
 
-async fn connect(client: HttpClient, origin: &str) -> Result<(), String> {
+/// 没连上时，说是哪个代理的问题（不是代理就空着）和原因。
+async fn connect(client: HttpClient, origin: &str) -> Result<(), (Option<String>, String)> {
     let request = Request::builder().method(Method::HEAD).uri(origin).body(Bytes::new().into());
-    let request = request.map_err(|e| e.to_string())?;
+    let request = request.map_err(|e| (None, e.to_string()))?;
     let exchange = async {
-        let response = client.request(request).await.map_err(|e| chain(&e))?;
-        response.into_body().collect().await.map(|_| ()).map_err(|e| chain(&e))
+        let response = client.request(request).await.map_err(|e| match dead_proxy(&e) {
+            Some(proxy) => (Some(proxy), explain(&e)),
+            None => (None, format!("{}（{}）", explain(&e), chain(&e))),
+        })?;
+        response
+            .into_body()
+            .collect()
+            .await
+            .map(|_| ())
+            .map_err(|e| (None, format!("{}（{}）", explain(&e), chain(&e))))
     };
-    tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| "10 秒超时".to_string())?
+    tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| (None, "10 秒超时".to_string()))?
 }
 
 /// 账号的代理优先，其次渠道，最后全局。
@@ -329,6 +409,9 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> 
     Err(format!("无法监听 {wanted}，换端口也不行：{taken}"))
 }
 
+/// 浏览器冷启动也够用，抄走的地址很快失效。
+const TICKET_LIFE: Duration = Duration::from_secs(60);
+
 pub struct Gateway {
     runtime: tokio::runtime::Runtime,
     app: Arc<App>,
@@ -376,7 +459,9 @@ impl Gateway {
         });
         let plugins = Plugins::load(&data_dir, &config.features);
         plugins.attach(secrets.clone());
-        let routes = match Routes::build(&config, &pool) {
+        let models = plugins.models();
+        let index = names::Names::new(&models, &config.names);
+        let routes = match index.and_then(|index| Routes::build(&config, &pool, index)) {
             Ok(routes) => routes,
             Err(e) => {
                 notices.raise(
@@ -386,7 +471,7 @@ impl Gateway {
                     format!("The configured channels cannot be used, so none is active: {e}"),
                 );
                 config = Arc::new(Config { channels: Vec::new(), models: Vec::new(), ..(*config).clone() });
-                Routes::build(&config, &pool)?
+                Routes::build(&config, &pool, names::Names::default())?
             }
         };
         let snapshot = Snapshot::new(config, routes, plugins, &secrets);
@@ -400,10 +485,14 @@ impl Gateway {
             store,
             upstreams,
             logins: Logins::default(),
+            updates: update::Updates::default(),
             notices,
             live: Live::default(),
             changed: Notify::new(),
+            checks: Mutex::default(),
+            warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
+            tickets: Mutex::default(),
             started: Instant::now(),
             addr,
         });
@@ -412,6 +501,9 @@ impl Gateway {
         runtime.spawn(tasks::watch_config(app.clone()));
         runtime.spawn(tasks::watch_health(app.clone()));
         runtime.spawn(tasks::find_endpoints(app.clone()));
+        runtime.spawn(tasks::watch_balances(app.clone()));
+        runtime.spawn(tasks::watch_usage(app.clone()));
+        runtime.spawn(update::watch(app.clone()));
         runtime.spawn(admin::live::pump(app.clone()));
         {
             let _guard = runtime.enter();
@@ -426,8 +518,19 @@ impl Gateway {
         format!("http://127.0.0.1:{}/#t={}", self.app.addr.port(), self.app.admin_token)
     }
 
-    pub fn close_to_tray(&self) -> bool {
-        self.app.config().close_to_tray
+    /// 在浏览器里打开管理页的地址，口令用一次就作废。给了请求编号就直接打开那一条。
+    pub fn open_url(&self, request: Option<u64>) -> Result<String, String> {
+        let ticket = config::random_hex(16)?;
+        self.app.tickets().push((ticket.clone(), Instant::now()));
+        let page = request.map(|id| format!("/requests/{id}")).unwrap_or_default();
+        Ok(format!("http://127.0.0.1:{}/#o={ticket}{page}", self.app.addr.port()))
+    }
+
+    /// 托盘面板的数据，有变化就推。接收端丢掉后不再取。
+    pub fn panel(&self) -> watch::Receiver<Option<Arc<panel::Panel>>> {
+        let (send, receive) = watch::channel(None);
+        self.runtime.spawn(panel::feed(self.app.clone(), send));
+        receive
     }
 
     /// 插件要弹系统通知时调用 `show`，给标题和正文，密钥已遮住。它在写线程上跑，不能等。只有第一次登记有效。

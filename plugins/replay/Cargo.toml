@@ -7,6 +7,8 @@ description = "把失败的请求原样发给另一个渠道，看结果有没�
 
 [lib]
 doctest = false
+test = false
+bench = false
 
 [features]
 dll = []

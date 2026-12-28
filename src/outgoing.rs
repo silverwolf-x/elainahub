@@ -36,6 +36,27 @@ pub(crate) fn quirks(channel: &Channel) -> String {
     Value::Object(all).to_string()
 }
 
+/// hyper 发送时才补的 `host` 和 `content-length` 先写进来，存下的头才和线上一致。只走 HTTP/1。
+pub(crate) fn wire_headers(url: &str, length: Option<u64>, headers: &mut HeaderMap) {
+    // 地址读不懂时发送那一步会报错。
+    if let Ok(uri) = url.parse::<Uri>()
+        && let Some(authority) = uri.authority()
+        && !headers.contains_key(HOST)
+    {
+        let default = if uri.scheme_str() == Some("http") { 80 } else { 443 };
+        let shown = match authority.port_u16() {
+            Some(port) if port != default => authority.as_str(),
+            _ => authority.host(),
+        };
+        if let Ok(host) = HeaderValue::from_str(shown) {
+            headers.insert(HOST, host);
+        }
+    }
+    if let Some(length) = length.filter(|length| *length > 0) {
+        headers.insert(hyper::header::CONTENT_LENGTH, length.into());
+    }
+}
+
 /// `fresh` 表示不用连接池里的旧连接。端口前补一个 0，地址不变，但连接池当它是另一个地址。
 pub(crate) fn upstream_uri(url: &str, fresh: bool, headers: &mut HeaderMap) -> Result<Uri, String> {
     let invalid = |e: hyper::http::uri::InvalidUri| format!("上游地址无效：{e}");

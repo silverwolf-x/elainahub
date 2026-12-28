@@ -1,10 +1,12 @@
 id = "ft-key-budget"
 version = "0.1.0"
 order = 210
+group = "cost"
 name = { zh = "密钥预算", en = "Key budgets" }
-about = { zh = "给每个客户端设每天、每月的次数和金额上限，到了就回 429。金额按公开价估算，没有价格的请求只计次数。", en = "Caps requests and spend per client, per day and per month, then replies 429. Spend is estimated from public prices; unpriced requests only count as requests." }
+about = { zh = "给每个访问密钥设每天和每月上限。", en = "Caps daily and monthly use of each access key." }
 needs = ["ft-cost"]
 tick = true
+late_costs = true
 
 [[setting]]
 key = "day_requests"

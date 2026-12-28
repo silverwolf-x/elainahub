@@ -1,8 +1,9 @@
 id = "notify"
 version = "0.1.0"
 order = 1120
-name = { zh = "Windows 通知", en = "Windows notifications" }
-about = { zh = "请求全部失败、密钥失效时弹系统通知，点击打开窗口。同一件事一小时内只弹一次。没有托盘图标时只进事件列表。", en = "Shows a system notification when a request fails on every channel or a key stops working. Click it to open the window. Each problem is shown at most once an hour. Without a tray icon it only goes to the event list." }
+group = "notify"
+name = { zh = "系统通知", en = "Notifications" }
+about = { zh = "请求全部失败或密钥失效时弹 Windows 通知。", en = "Shows a Windows notification when requests fail or a key stops working." }
 
 [[setting]]
 key = "all_failed"
@@ -20,7 +21,7 @@ label = { zh = "密钥失效、被拒绝或余额不足（401、403、402）", e
 key = "model_changed"
 type = "bool"
 default = false
-label = { zh = "上游回报的模型和请求不同（要先启用 ft-model-check）", en = "Upstream reports another model than requested (needs ft-model-check)" }
+label = { zh = "上游回报的模型和请求不同（要先启用「模型被换提醒」）", en = "Upstream reports another model than requested (needs Swapped model warning)" }
 
 [[action]]
 id = "test"

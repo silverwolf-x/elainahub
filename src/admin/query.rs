@@ -7,7 +7,7 @@ use super::{Failure, Outcome};
 use crate::sqlite::{Db, DbError, Value as Cell};
 use crate::store::put_finding;
 use crate::types::{Finding, RequestFilter, UsageBy};
-use crate::{App, now_ms};
+use crate::{App, cost, now_ms};
 
 /// 一页最多多少行。
 const PAGE: usize = 1000;
@@ -81,7 +81,12 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         client: query.text("client").map(str::to_owned),
         model: query.text("model").map(str::to_owned),
         outcome: None,
+        origin: query.text("origin").map(str::to_owned),
     };
+    let known = ["client", "plugin", "probe", "hidden", "test"];
+    if filter.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
+        return Err(Failure::bad("origin 只能是 client、plugin、probe、hidden、test"));
+    }
     let mut items = Vec::new();
     for outcome in outcomes {
         filter.outcome = *outcome;
@@ -89,7 +94,28 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     }
     items.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
     items.truncate(filter.limit);
+    let plugins = app.snapshot().plugins.clone();
+    app.store.read(|db| cost::fill(db, &plugins, &mut items))?;
     Ok(json!({ "items": items }))
+}
+
+/// 一条请求每次尝试的头，和客户端收发的头。
+pub(super) fn headers(app: &App, id: &str) -> Outcome {
+    let missing = || Failure::missing("这条请求");
+    let detail = app.store.detail(id.parse().map_err(|_| missing())?)?.ok_or_else(missing)?;
+    let list = |all: &[(String, String)]| -> Value {
+        all.iter().map(|(n, v)| json!({ "name": n, "value": v, "masked": crate::redact::is_masked(v) })).collect()
+    };
+    let attempts: Vec<Value> = detail
+        .tries
+        .iter()
+        .map(|t| {
+            json!({ "seq": t.seq, "channel": t.channel, "account": t.account, "status": t.status,
+                "sent": list(&t.req_headers), "received": list(&t.res_headers), "stream": list(&t.stream_headers) })
+        })
+        .collect();
+    let client = json!({ "received": list(&detail.req_headers), "sent": list(&detail.sent_headers) });
+    Ok(json!({ "attempts": attempts, "client": client }))
 }
 
 /// 一条请求，连同各插件对它的说法。一个插件的视图出错只影响它自己那一块。
@@ -97,8 +123,14 @@ pub(super) fn request(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("这条请求");
     let id: u64 = id.parse().map_err(|_| missing())?;
     let subject = i64::try_from(id).map_err(|_| missing())?;
-    let mut detail = app.store.detail(id)?.map(|detail| json!(detail)).ok_or_else(missing)?;
+    let mut detail = app.store.detail(id)?.ok_or_else(missing)?;
     let plugins = app.snapshot().plugins.clone();
+    let bill = app.store.read(|db| {
+        cost::fill(db, &plugins, std::slice::from_mut(&mut detail.view))?;
+        cost::bill(db, &plugins, id)
+    })?;
+    let mut detail = json!(detail);
+    detail["bill"] = bill.into();
     let mut views = Vec::new();
     for plugin in plugins.listed().iter().filter(|p| p.enabled && p.stopped.is_empty()) {
         for (at, view) in plugin.manifest["view"].as_array().into_iter().flatten().enumerate() {
@@ -151,14 +183,26 @@ fn rows(db: &Db, sql: &str, args: &[Cell<'_>], names: &[String]) -> Result<Vec<V
     Ok(all)
 }
 
-/// 小时汇总，默认最近 7 天。
+/// 小时汇总，默认最近 7 天。`from_ms` 指定从什么时候起，按整点算。
 pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
     let by = query.text("by").unwrap_or("hour");
     let by: UsageBy = serde_json::from_value(by.into())
         .map_err(|_| Failure::bad("by 只能是 hour、model、upstream、account、client"))?;
-    let from = query.since("hours", 7 * 24)?;
-    Ok(json!({ "items": app.store.usage(by, from, now_ms())? }))
+    let from = match query.number("from_ms")? {
+        Some(from) => from,
+        None => query.since("hours", 7 * 24)?,
+    };
+    let to = now_ms();
+    let snapshot = app.snapshot();
+    // 用量按发出的名字存，花费按官方名存，读的时候都归到官方名。
+    let rename = |key: String| match snapshot.routes.index.official(&key).filter(|_| by == UsageBy::Model) {
+        Some(official) => official.to_string(),
+        None => key,
+    };
+    let mut items = app.store.usage(by, (from, to), &rename)?;
+    app.store.read(|db| cost::usage(db, &snapshot.plugins, by, (from, to), &rename, &mut items))?;
+    Ok(json!({ "items": items }))
 }
 
 /// 同一段时间里各渠道、账号、模型的表现，按尝试统计。`window` 是小时数，默认 24。

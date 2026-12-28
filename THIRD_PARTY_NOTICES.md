@@ -310,7 +310,7 @@ Copyright (c) 2023-2025 The Ratatui Developers
 ## cpr-jzjc
 
 - 仓库：https://github.com/Victor-Tau/cpr-jzjc ，提交 546e761cd95634f45738ecbde7007e637a4cce2b
-- 用在 `plugins/probe`：两种探测的请求、提示词、音频和判定规则。移植后改过。
+- 用在 `plugins/codex-guard`：音频和 top_p 两种检测的请求、提示词、音频和判定规则。移植后改过。
 
 ```text
 MIT License
@@ -364,3 +364,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## NSH
+
+- 仓库：https://github.com/longbridge/nsh ，0.11，编译进主程序的有 `nsh-core`、`nsh-base`、`nsh-platform-windows` 和它们依赖的 `nsh-engine`。
+- 用在 `src/shell.rs`、`src/view.rs`：画托盘面板。没有改它的代码。
+- 许可证是 Apache License 2.0，全文见上面 Switchyard 一节。它没有 NOTICE 文件，版权声明如下。
+
+```text
+Copyright 2026 Longbridge <https://longbridge.com>
+```
+
+## AxonHub
+
+- 仓库：https://github.com/looplj/axonhub
+- 用在 `src/view.rs`：托盘面板的布局参照它的桌面端，没有复制代码。
+- 参照的部分按 Apache License 2.0 发布，全文见上面 Switchyard 一节。

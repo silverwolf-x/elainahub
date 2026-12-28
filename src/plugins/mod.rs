@@ -3,6 +3,7 @@
 //! 每个钩子一个数组，只放启用了的插件，所以没人用的钩子只是一次空判断。
 //! 一次钩子 O(启用的插件数)，视图在栈上，插件没有交出操作时不分配。
 mod dll;
+mod feed;
 mod instance;
 mod manifest;
 mod plan;
@@ -26,6 +27,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::config::FeatureConfig;
+use crate::names::Model;
 use crate::parse::Parsed;
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
@@ -46,6 +48,9 @@ pub use registry::BUILTIN;
 
 /// `[feature.<id>]` 里记着用户确认过的外部文件哈希的键。
 pub const PIN: &str = "sha256";
+
+/// 管价格的插件。
+pub(crate) const PRICES: &str = "ft-cost";
 
 /// 事件列表的长度。
 const EVENTS: usize = 200;
@@ -77,6 +82,13 @@ pub struct Advice {
 pub struct PluginError {
     pub plugin: String,
     pub reason: String,
+}
+
+/// 各插件记完一个请求的结果。
+pub struct Recorded {
+    pub errors: Vec<PluginError>,
+    /// 用户开着花费插件，这个请求却没算成。
+    pub unbilled: bool,
 }
 
 /// 插件留给用户看的一条消息。
@@ -414,6 +426,45 @@ impl Plugins {
         task::action(app, plugin, name, args).await
     }
 
+    /// 正在用的价表，和上次下载的情况。
+    pub async fn prices(&self) -> Result<Value, String> {
+        let plugin = self.running(PRICES)?;
+        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+        let feed = plugin.manifest.feeds.first().ok_or("价格插件没有写从哪里取")?;
+        let fetched = feed::state(&app.data_dir, &plugin, feed);
+        let mut all = task::action(app, plugin.clone(), "prices", "").await?;
+        all["fetched_ms"] = fetched.fetched_ms.into();
+        all["error"] = fetched.error.into();
+        all["error_en"] = fetched.error_en.into();
+        Ok(all)
+    }
+
+    /// 马上取一次价表。取不到的原因在 [`Plugins::prices`] 里。
+    pub async fn refresh_prices(&self) -> Result<Value, String> {
+        let plugin = self.running(PRICES)?;
+        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+        // 原因已经存下，下面读得到。
+        let _ = feed::run(app, plugin, true).await;
+        self.prices().await
+    }
+
+    /// 用户确认了几个型号的新价。`args` 是 `{"models": [名字]}`。
+    pub async fn accept_prices(&self, args: &str) -> Result<Value, String> {
+        let plugin = self.running(PRICES)?;
+        let app = self.core.app.get().and_then(Weak::upgrade).ok_or("程序还没有就绪")?;
+        let feed = plugin.manifest.feeds.first().ok_or("价格插件没有写从哪里取")?;
+        feed::press(app, plugin.clone(), feed, "accept", args).await?;
+        self.prices().await
+    }
+
+    /// 要定时下载文件的。
+    fn feeding(&self) -> Vec<Arc<Instance>> {
+        let wants = |p: &&Arc<Instance>| {
+            !p.manifest.feeds.is_empty() && p.vtable.task.is_some() && p.ready.load(Relaxed) && !p.stopped()
+        };
+        self.all.iter().filter(wants).cloned().collect()
+    }
+
     /// 这个实例还在用。停用或换掉之后，旧的还会收到晚到的回信。
     fn is_live(&self, plugin: &Arc<Instance>) -> bool {
         !plugin.stopped() && self.all.iter().any(|p| Arc::ptr_eq(p, plugin))
@@ -422,6 +473,18 @@ impl Plugins {
     fn running(&self, id: &str) -> Result<Arc<Instance>, String> {
         let found = self.all.iter().find(|p| p.id() == id && !p.stopped());
         found.cloned().ok_or_else(|| format!("插件 {id} 没有在运行"))
+    }
+
+    /// 算花费的插件在不在运行。
+    pub(crate) fn prices_running(&self) -> bool {
+        self.running(PRICES).is_ok()
+    }
+
+    /// 用户开着算花费的插件。它可能因为出错没在运行，那时的请求要算作没有价格，不能当作没开。
+    pub(crate) fn prices_wanted(&self) -> bool {
+        self.all.iter().any(|p| p.id() == PRICES)
+            || self.refused.contains_key(PRICES)
+            || self.failed.contains_key(PRICES)
     }
 
     /// 查一个视图。`subject` 是请求、账号或渠道的编号，`since_ms` 是时间窗的起点。
@@ -711,41 +774,79 @@ impl Plugins {
         Some(Converter(plugin.clone()))
     }
 
-    /// 装了但没启用、能转换这个协议的插件。会看一遍插件目录，只在请求已经失败时用。
+    /// 装了但没启用、能转换这个协议的插件，返回插件页上显示的名字。会看一遍插件目录，只在请求已经失败时用。
     pub fn idle_converter(&self, from: Protocol) -> Option<String> {
         let mut known = self.known().into_iter();
         let idle = |id: &str| self.running(id).is_err();
-        known.find(|m| m.pairs.iter().any(|(f, t)| *f == from && t != f) && idle(&m.id)).map(|m| m.id.clone())
+        known
+            .find(|m| m.pairs.iter().any(|(f, t)| *f == from && t != f) && idle(&m.id))
+            .map(|m| m.name["zh"].as_str().map_or_else(|| m.id.clone(), str::to_owned))
     }
 
     /// 在写线程上、一批请求共用的事务里调用。
-    pub fn record(&self, record: &Parsed, tx: &Tx<'_>) -> Vec<PluginError> {
-        let mut errors = Vec::new();
+    pub fn record(&self, record: &Parsed, tx: &Tx<'_>) -> Recorded {
+        self.tell(record, tx, false)
+    }
+
+    /// 补算一次尝试的花费：让花费插件再算，再告诉跟着花费走的插件（预算）。
+    pub(crate) fn price(&self, record: &Parsed, tx: &Tx<'_>) -> Recorded {
+        self.tell(record, tx, true)
+    }
+
+    fn tell(&self, record: &Parsed, tx: &Tx<'_>, late: bool) -> Recorded {
+        let mut done = Recorded { errors: Vec::new(), unbilled: self.prices_wanted() };
         if self.record.is_empty() {
-            return errors;
+            return done;
         }
         let losses = view::losses(record);
         let protocols: Vec<u8> = record.tries.iter().map(|t| t.protocol as u8).collect();
+        let officials: Vec<Str<'_>> =
+            record.tries.iter().map(|t| t.official.as_deref().map_or(Str::NONE, Str::from)).collect();
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
         let request = view::recorded_request(record);
-        // 插件代发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
-        let everyone = record.origin.is_none();
-        for plugin in self.record.iter().filter(|p| !p.stopped() && (everyone || p.manifest.plugin_requests)) {
+        // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
+        let everyone = record.origin.is_client();
+        let asked = |p: &&Arc<Instance>| !late || p.id() == PRICES || p.manifest.late_costs;
+        let wants = |p: &&Arc<Instance>| !p.stopped() && (everyone || p.manifest.plugin_requests);
+        for plugin in self.record.iter().filter(asked).filter(wants) {
             let Some(hook) = plugin.vtable.record else { continue };
-            let view = view::record(record, &request, (tries, &protocols), plugin.manifest.needs_body());
+            let view =
+                view::record(record, &request, (tries, &protocols, &officials), plugin.manifest.needs_body(), late);
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
             });
-            let done = called
+            let saved = called
                 .map(|_| ())
                 .and_then(|()| self.core.save(&plugin.manifest, tx, sink.ops).inspect_err(|why| plugin.complain(why)));
-            if let Err(reason) = done {
-                errors.push(PluginError { plugin: plugin.id().to_owned(), reason });
+            match saved {
+                Ok(()) => done.unbilled &= plugin.id() != PRICES,
+                Err(reason) => done.errors.push(PluginError { plugin: plugin.id().to_owned(), reason }),
             }
         }
-        errors
+        done
+    }
+
+    /// 启用的插件给出的官方型号。没有就是空的，模型名不归类。时间 O(型号数)。
+    pub(crate) fn models(&self) -> Vec<Model> {
+        let mut all = Vec::new();
+        for plugin in self.all.iter().filter(|p| !p.stopped()) {
+            let Some(models) = plugin.vtable.models else { continue };
+            let mut sink = Sink::new(allow::MODELS);
+            // 出错的原因 `call` 已经记在插件上。
+            if plugin.call(&mut sink, false, false, |this, out| models(this, out)).is_err() {
+                continue;
+            }
+            for op in sink.ops {
+                let Op::Result(list) = op else { continue };
+                match serde_json::from_value::<Vec<Model>>(list) {
+                    Ok(list) => all.extend(list),
+                    Err(e) => plugin.complain(&format!("型号列表读不懂：{e}")),
+                }
+            }
+        }
+        all
     }
 
     /// 有启用的插件要参与选账号。

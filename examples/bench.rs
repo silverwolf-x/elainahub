@@ -1,32 +1,17 @@
-//! 直连与经网关的延迟对比。单个可执行文件，拷到别的机器上直接运行。
-//! `--all-on <外部插件目录>` 换成另一项：插件全关和全开轮流测，比延迟、CPU 时间和内存分配。
+//! 直连与经网关的延迟对比。启动编译好的 elainahub.exe 来测，只用标准库：
+//! `rustc --edition 2024 -O examples/bench.rs`，然后 `bench <elainahub.exe> [--quick]`。
+//! `--all-on <外部插件目录>` 换成另一项：插件全关和全开轮流测，比延迟和网关进程的 CPU 时间。
+//! 进程外量不到内存分配次数，也不再有进程内的最小中转。
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::error::Error;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use bytes::Bytes;
-use elainahub::Gateway;
-use http_body_util::BodyExt;
-use hyper::body::{Body, Frame, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Request, Response};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use memchr::memmem;
-use serde_json::{Value, json};
-use tokio::runtime::Runtime;
 
 /// 模拟上游写出每一块的时刻。
 static WROTE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
@@ -186,7 +171,6 @@ fn mock_reply(conn: &mut Conn, line: &str, pace: Option<(u64, usize)>) -> io::Re
 }
 
 fn mock_serve(stream: TcpStream) -> io::Result<()> {
-    OURS.set(true);
     let mut conn = Conn::new(stream)?;
     let mut body = Vec::new();
     loop {
@@ -244,73 +228,6 @@ fn request(arm: &Arm, case: &Case) -> Vec<u8> {
         body.len()
     )
     .into_bytes()
-}
-
-/// 只转发、不看内容的最小中转，用来分清哪些耗时是 hyper 和系统的。
-struct Passed {
-    first: Option<Bytes>,
-    rest: Incoming,
-}
-
-impl Body for Passed {
-    type Data = Bytes;
-    type Error = hyper::Error;
-
-    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        if let Some(first) = self.first.take() {
-            return Poll::Ready(Some(Ok(Frame::data(first))));
-        }
-        Pin::new(&mut self.rest).poll_frame(cx)
-    }
-}
-
-type Failed = Box<dyn Error + Send + Sync>;
-
-/// `hold` 表示像网关一样，等到第一块正文才把响应头交给客户端。
-async fn pass(
-    client: Client<HttpConnector, Incoming>,
-    mock: Arc<str>,
-    hold: bool,
-    request: Request<Incoming>,
-) -> Result<Response<Passed>, Failed> {
-    let (mut parts, body) = request.into_parts();
-    parts.uri = format!("http://{mock}{}", parts.uri.path()).parse()?;
-    let (head, mut rest) = client.request(Request::from_parts(parts, body)).await?.into_parts();
-    let first = match hold {
-        true => rest.frame().await.transpose()?.and_then(|frame| frame.into_data().ok()),
-        false => None,
-    };
-    Ok(Response::from_parts(head, Passed { first, rest }))
-}
-
-/// 运行时要一直留着，丢掉它中转就停了。
-fn start_relay(mock: &str, hold: bool) -> io::Result<(String, Runtime)> {
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
-    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
-    let addr = listener.local_addr()?.to_string();
-    let mock: Arc<str> = mock.into();
-    runtime.spawn(async move {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        let client: Client<HttpConnector, Incoming> = Client::builder(TokioExecutor::new()).build(connector);
-        loop {
-            let stream = match listener.accept().await {
-                Ok((stream, _)) => stream,
-                Err(e) => return eprintln!("中转接受连接失败：{e}"),
-            };
-            if let Err(e) = stream.set_nodelay(true) {
-                eprintln!("中转设置连接失败：{e}");
-            }
-            let (client, mock) = (client.clone(), mock.clone());
-            let service = service_fn(move |request| pass(client.clone(), mock.clone(), hold, request));
-            tokio::spawn(async move {
-                if let Err(e) = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await {
-                    eprintln!("中转连接出错：{e}");
-                }
-            });
-        }
-    });
-    Ok((addr, runtime))
 }
 
 /// 一个被测对象。
@@ -385,12 +302,12 @@ fn stream(arm: &mut Arm, req: &[u8], count: usize, buf: &mut Vec<u8>, out: &mut 
             done = body.feed(&chunk[..n])?;
         } else {
             buf.extend_from_slice(&chunk[..n]);
-            if let Some(end) = memmem::find(buf, b"\r\n\r\n") {
+            if let Some(end) = find(buf, b"\r\n\r\n") {
                 headed = true;
                 done = body.feed(&buf[end + 4..])?;
             }
         }
-        while let Some(i) = memmem::find(&body.text[scanned..], MARK) {
+        while let Some(i) = find(&body.text[scanned..], MARK) {
             scanned += i + MARK.len();
             if seen < count {
                 let took = micros(WROTE[seen].load(Relaxed), at);
@@ -418,6 +335,10 @@ fn percentile(v: &mut [f64], p: usize) -> f64 {
     v[(v.len() * p).div_ceil(100).max(1) - 1]
 }
 
+fn find(all: &[u8], what: &[u8]) -> Option<usize> {
+    all.windows(what.len()).position(|w| w == what)
+}
+
 /// 解开分块编码。不解开的话，块的边界可能正好落在要找的文字中间。
 #[derive(Default)]
 struct Chunked {
@@ -443,7 +364,7 @@ impl Chunked {
             // 上一块末尾的换行跳过去，下一行是长度。
             let rest = &self.raw[self.pos..];
             let skip = if rest.starts_with(b"\r\n") { 2 } else { 0 };
-            let Some(end) = memmem::find(&rest[skip..], b"\r\n") else { return Ok(false) };
+            let Some(end) = find(&rest[skip..], b"\r\n") else { return Ok(false) };
             let size = std::str::from_utf8(&rest[skip..skip + end]).unwrap_or("?");
             self.left = usize::from_str_radix(size, 16).map_err(|e| format!("分块长度 {size:?} 不对：{e}"))?;
             if self.left == 0 {
@@ -517,8 +438,7 @@ fn measure(case: &Case, arms: &mut [Arm]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn memory() -> Result<(f64, f64), String> {
+fn memory(child: &Child) -> Result<(f64, f64), String> {
     #[repr(C)]
     #[derive(Default)]
     struct ProcessMemoryCountersEx {
@@ -536,23 +456,116 @@ fn memory() -> Result<(f64, f64), String> {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(process: isize, out: *mut ProcessMemoryCountersEx, cb: u32) -> i32;
     }
     let mut c = ProcessMemoryCountersEx::default();
     let cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
     c.cb = cb;
-    // SAFETY: c 的布局与 PROCESS_MEMORY_COUNTERS_EX 一致，cb 是它的大小。
-    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, cb) } == 0 {
+    // SAFETY: 句柄由 Child 持有；c 的布局与 PROCESS_MEMORY_COUNTERS_EX 一致，cb 是它的大小。
+    if unsafe { K32GetProcessMemoryInfo(child.as_raw_handle() as isize, &mut c, cb) } == 0 {
         return Err(format!("读取进程内存失败：{}", io::Error::last_os_error()));
     }
     const MIB: f64 = 1024.0 * 1024.0;
     Ok((c.working_set as f64 / MIB, c.private_usage as f64 / MIB))
 }
 
-#[cfg(not(windows))]
-fn memory() -> Result<(f64, f64), String> {
-    Err("只支持在 Windows 上读取进程内存".into())
+/// 够用的 JSON 读取：管理接口的回应。
+#[derive(PartialEq, Default)]
+enum Value {
+    #[default]
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Value>),
+    Obj(Vec<(String, Value)>),
+}
+
+impl Value {
+    fn get(&self, key: &str) -> &Value {
+        match self {
+            Value::Obj(o) => o.iter().find(|e| e.0 == key).map_or(&Value::Null, |e| &e.1),
+            _ => &Value::Null,
+        }
+    }
+    fn str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn num(&self) -> Option<f64> {
+        match self {
+            Value::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn arr(&self) -> Option<&[Value]> {
+        match self {
+            Value::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+}
+
+fn parse(s: &[u8], at: &mut usize) -> Result<Value, String> {
+    let skip = |at: &mut usize| {
+        while s.get(*at).is_some_and(|c| c.is_ascii_whitespace() || *c == b',' || *c == b':') {
+            *at += 1;
+        }
+    };
+    skip(at);
+    let first = *s.get(*at).ok_or("JSON 提前结束")?;
+    *at += 1;
+    Ok(match first {
+        b'{' | b'[' => {
+            let (mut items, mut pairs) = (Vec::new(), Vec::new());
+            loop {
+                skip(at);
+                if matches!(s.get(*at), Some(b'}' | b']')) {
+                    *at += 1;
+                    break;
+                }
+                let value = parse(s, at)?;
+                if first == b'[' {
+                    items.push(value);
+                } else {
+                    let key = value.str().ok_or("JSON 的键不是字符串")?.to_owned();
+                    pairs.push((key, parse(s, at)?));
+                }
+            }
+            if first == b'[' { Value::Arr(items) } else { Value::Obj(pairs) }
+        }
+        b'"' => {
+            let mut out = Vec::new();
+            loop {
+                let c = *s.get(*at).ok_or("JSON 字符串没有结束")?;
+                *at += 1;
+                match c {
+                    b'"' => break,
+                    // 转义原样保留：用到的编号、密钥和指纹里没有转义。
+                    b'\\' => {
+                        out.extend([c, *s.get(*at).ok_or("JSON 转义不完整")?]);
+                        *at += 1;
+                    }
+                    _ => out.push(c),
+                }
+            }
+            Value::Str(String::from_utf8_lossy(&out).into_owned())
+        }
+        _ => {
+            let from = *at - 1;
+            while s.get(*at).is_some_and(|c| !b",]} \r\n".contains(c)) {
+                *at += 1;
+            }
+            match std::str::from_utf8(&s[from..*at]).map_err(|e| e.to_string())? {
+                "null" => Value::Null,
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                n => Value::Num(n.parse().map_err(|e| format!("JSON 里的 {n} 不对：{e}"))?),
+            }
+        }
+    })
 }
 
 fn admin(conn: &mut Conn, addr: &str, token: &str, method: &str, path: &str, body: &str) -> Result<Value, String> {
@@ -567,65 +580,79 @@ fn admin(conn: &mut Conn, addr: &str, token: &str, method: &str, path: &str, bod
     if !status.starts_with("HTTP/1.1 2") {
         return Err(format!("{method} {path} 失败：{status} {}", String::from_utf8_lossy(&out)));
     }
-    serde_json::from_slice(&out).map_err(|e| format!("{method} {path} 返回的不是 JSON：{e}"))
+    parse(&out, &mut 0).map_err(|e| format!("{method} {path} 返回的不是 JSON：{e}"))
 }
 
 const MODELS: [&str; 4] = ["bench", "bench-g0x200", "bench-g1000x10", "bench-g1000x210"];
 
-/// 在本进程里跑的一个网关。
+/// 启动起来的一个网关进程，丢掉时结束它。
 struct Local {
-    gateway: Gateway,
+    child: Child,
     addr: String,
     token: String,
     /// 客户端密钥。
     key: String,
 }
 
+impl Drop for Local {
+    fn drop(&mut self) {
+        if let Err(e) = self.child.kill().and_then(|()| self.child.wait().map(drop)) {
+            eprintln!("结束网关进程失败：{e}");
+        }
+    }
+}
+
 /// 起一个网关，配好指向模拟上游的渠道。
-fn start_gateway(dir: &Path, mock: &str, plugins: bool) -> Result<Local, String> {
+fn start_gateway(exe: &Path, dir: &Path, mock: &str, plugins: bool) -> Result<Local, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
     let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
-    let gateway = Gateway::start(dir.to_path_buf(), Some(format!("127.0.0.1:{port}")))?;
-    let url = gateway.url();
-    let (addr, token) =
-        url.strip_prefix("http://").and_then(|u| u.split_once("/#t=")).ok_or_else(|| "网关地址格式不符".to_string())?;
-    let mut control = Conn::connect(addr).map_err(|e| e.to_string())?;
+    let child = Command::new(exe)
+        .arg("--headless")
+        .arg("--data")
+        .arg(dir)
+        .env("ELAINA_LISTEN", format!("127.0.0.1:{port}"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 {} 失败：{e}", exe.display()))?;
+    let mut local = Local { child, addr: String::new(), token: String::new(), key: String::new() };
+    let out = local.child.stdout.as_mut().ok_or("没有网关的标准输出")?;
+    let mut line = String::new();
+    BufReader::new(out).read_line(&mut line).map_err(|e| format!("读网关输出失败：{e}"))?;
+    let (addr, token) = line
+        .trim()
+        .split_once("http://")
+        .and_then(|(_, u)| u.split_once("/#t="))
+        .ok_or_else(|| format!("网关地址格式不符：{line}"))?;
+    let (addr, token) = (addr.to_owned(), token.to_owned());
+    let mut control = Conn::connect(&addr).map_err(|e| e.to_string())?;
     let base = format!("http://{mock}");
     let endpoint =
-        |protocol: &str| json!({"protocol": protocol, "status": "yes", "prefix": format!("{base}/v1"), "reason": ""});
-    let channel = json!({
-        "name": "bench",
-        "base_url": base,
-        "key": "not-a-real-key",
-        "discovery": {
-            "base_url": base,
-            "vendor": "other",
-            "endpoints": [endpoint("chat"), endpoint("responses"), endpoint("messages")],
-            "models": MODELS,
-            "quota": [],
-            "hidden_tokens": null,
-            "latency_ms": null,
-            "checked_at_ms": 0
-        }
-    });
-    admin(&mut control, addr, token, "POST", "/api/upstreams", &channel.to_string())?;
-    let list = admin(&mut control, addr, token, "GET", "/api/plugins", "")?;
-    let on: Vec<&str> = list["items"]
-        .as_array()
+        |protocol: &str| format!(r#"{{"protocol":"{protocol}","status":"yes","prefix":"{base}/v1","reason":""}}"#);
+    let endpoints = ["chat", "responses", "messages"].map(endpoint).join(",");
+    let models = MODELS.map(|m| format!("\"{m}\"")).join(",");
+    let channel = format!(
+        r#"{{"name":"bench","base_url":"{base}","key":"not-a-real-key","discovery":{{"base_url":"{base}","vendor":"other","endpoints":[{endpoints}],"models":[{models}],"quota":[],"hidden_tokens":null,"latency_ms":null,"checked_at_ms":0}}}}"#
+    );
+    admin(&mut control, &addr, &token, "POST", "/api/upstreams", &channel)?;
+    let list = admin(&mut control, &addr, &token, "GET", "/api/plugins", "")?;
+    let on: Vec<&str> = list
+        .get("items")
+        .arr()
         .ok_or("插件列表格式不符")?
         .iter()
-        .filter(|p| p["enabled"] == true)
-        .filter_map(|p| p["id"].as_str())
+        .filter(|p| *p.get("enabled") == Value::Bool(true))
+        .filter_map(|p| p.get("id").str())
         .collect();
     if !plugins {
         for id in &on {
-            admin(&mut control, addr, token, "POST", &format!("/api/plugins/{id}/disable"), "{}")?;
+            admin(&mut control, &addr, &token, "POST", &format!("/api/plugins/{id}/disable"), "{}")?;
         }
     }
     println!("{}的插件：{}", if plugins { "默认开着" } else { "关掉" }, on.join(" "));
-    let client = admin(&mut control, addr, token, "GET", "/api/clients/default/key", "")?;
-    let key = client["key"].as_str().ok_or("取不到客户端密钥")?.to_owned();
-    Ok(Local { addr: addr.to_owned(), token: token.to_owned(), key, gateway })
+    let client = admin(&mut control, &addr, &token, "GET", "/api/clients/default/key", "")?;
+    local.key = client.get("key").str().ok_or("取不到客户端密钥")?.to_owned();
+    (local.addr, local.token) = (addr, token);
+    Ok(local)
 }
 
 /// 日志写了多少，有没有丢。
@@ -634,7 +661,7 @@ fn log_report(local: &Local, dir: &Path, sent: usize) -> Result<(), String> {
     thread::sleep(Duration::from_millis(200));
     let mut control = Conn::connect(&local.addr).map_err(|e| e.to_string())?;
     let state = admin(&mut control, &local.addr, &local.token, "GET", "/api/state", "")?;
-    let count = |key: &str| state[key].as_u64().ok_or_else(|| format!("状态里没有 {key}"));
+    let count = |key: &str| state.get(key).num().map(|n| n as u64).ok_or_else(|| format!("状态里没有 {key}"));
     let (dropped, failed) = (count("dropped")?, count("write_errors")?);
     let bytes = std::fs::metadata(dir.join("telemetry.db")).map_err(|e| format!("读取日志大小失败：{e}"))?.len();
     let each = bytes as f64 / (sent as u64).saturating_sub(dropped).max(1) as f64;
@@ -642,61 +669,18 @@ fn log_report(local: &Local, dir: &Path, sent: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// 数网关的线程分配了几次内存。平时只多一次读标志。
-struct Counting;
-
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCATED: AtomicU64 = AtomicU64::new(0);
-
-thread_local! {
-    /// 压测客户端和模拟上游自己的线程，不算。
-    static OURS: Cell<bool> = const { Cell::new(false) };
-}
-
-fn note_allocation() {
-    if COUNTING.load(Relaxed) && !OURS.try_with(Cell::get).unwrap_or(true) {
-        ALLOCATED.fetch_add(1, Relaxed);
-    }
-}
-
-// SAFETY: 参数原样交给系统分配器，只多数一次。
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(at, layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        note_allocation();
-        unsafe { System.realloc(at, layout, size) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetCurrentProcess() -> isize;
     fn GetCurrentThread() -> isize;
     fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
     fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
 }
 
-/// 本进程所有线程用掉的 CPU 周期。`GetProcessTimes` 按 15.6 毫秒的时钟抽样，量不了微秒。
-fn process_cycles() -> u64 {
+/// 网关进程所有线程用掉的 CPU 周期。`GetProcessTimes` 按 15.6 毫秒的时钟抽样，量不了微秒。
+fn process_cycles(child: &Child) -> u64 {
     let mut cycles = 0;
-    // SAFETY: 伪句柄总是有效，指针指向活着的变量。
-    let ok = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
+    // SAFETY: 句柄由 Child 持有，指针指向活着的变量。
+    let ok = unsafe { QueryProcessCycleTime(child.as_raw_handle() as isize, &mut cycles) };
     assert_ne!(ok, 0, "读取进程周期数失败：{}", io::Error::last_os_error());
     cycles
 }
@@ -721,7 +705,7 @@ fn cycles_per_us() -> f64 {
 }
 
 /// 前三个一按按钮就花钱，sample 是写插件的例子，都不开。
-const LEFT_OUT: [&str; 4] = ["ft-anchor", "probe", "replay", "sample"];
+const LEFT_OUT: [&str; 4] = ["ft-anchor", "codex-guard", "replay", "sample"];
 /// 架构第 22 节：全开比全关，每个直通请求多花的 CPU 不合格线。
 const CPU_LIMIT_US: f64 = 100.0;
 const PAIRS: usize = 8;
@@ -732,15 +716,20 @@ const SETTLE: Duration = Duration::from_millis(500);
 fn switch(control: &mut Conn, local: &Local, on: bool) -> Result<usize, String> {
     let list = admin(control, &local.addr, &local.token, "GET", "/api/plugins", "")?;
     let mut running = 0;
-    for plugin in list["items"].as_array().ok_or("插件列表格式不符")? {
-        let id = plugin["id"].as_str().ok_or("插件没有编号")?;
+    for plugin in list.get("items").arr().ok_or("插件列表格式不符")? {
+        let id = plugin.get("id").str().ok_or("插件没有编号")?;
         let on = on && !LEFT_OUT.contains(&id);
-        let (action, body) =
-            if on { ("enable", json!({"sha256": plugin["sha256"]}).to_string()) } else { ("disable", "{}".into()) };
+        let (action, body) = if on {
+            let sha = plugin.get("sha256").str().unwrap_or_default();
+            ("enable", format!(r#"{{"sha256":"{sha}"}}"#))
+        } else {
+            ("disable", "{}".into())
+        };
         let path = format!("/api/plugins/{id}/{action}");
         let now = admin(control, &local.addr, &local.token, "POST", &path, &body)?;
-        if on && now["stopped"] != "" {
-            return Err(format!("插件 {id} 没有运行：{}", now["stopped"]));
+        let stopped = now.get("stopped").str().unwrap_or("？");
+        if on && !stopped.is_empty() {
+            return Err(format!("插件 {id} 没有运行：{stopped}"));
         }
         running += usize::from(on);
     }
@@ -754,27 +743,11 @@ fn exchange(arm: &mut Arm, req: &[u8], case: &Case, body: &mut Vec<u8>, out: &mu
     }
 }
 
-/// 流每多一块，多几次内存分配：长短两种流相减，剩下的就是多出来的 200 块花的。
-fn per_chunk(arm: &mut Arm, paced: &[Case; 2], body: &mut Vec<u8>) -> Result<f64, String> {
-    let mut counts = [0.0; 2];
-    for (count, case) in counts.iter_mut().zip(paced) {
-        let req = request(arm, case);
-        exchange(arm, &req, case, body, &mut Samples::default())?;
-        thread::sleep(SETTLE);
-        ALLOCATED.store(0, Relaxed);
-        COUNTING.store(true, Relaxed);
-        exchange(arm, &req, case, body, &mut Samples::default())?;
-        COUNTING.store(false, Relaxed);
-        *count = ALLOCATED.load(Relaxed) as f64;
-    }
-    Ok((counts[1] - counts[0]) / 200.0)
-}
-
 /// 第 22 节的不合格线，微秒：附加延迟的中位数和 p99。没有定的是无穷大。
 type Limits = (f64, f64);
 
 /// 插件全关和全开轮流测。每轮两边各跑一遍，先后顺序逐轮对调，机器忽快忽慢时两边一起变。
-fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
+fn compare(exe: &Path, dir: &Path, dlls: &Path) -> Result<(), String> {
     let io_err = |e: io::Error| e.to_string();
     let folder = dir.join("plugins");
     std::fs::create_dir_all(&folder).map_err(io_err)?;
@@ -784,20 +757,24 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
             std::fs::copy(&from, folder.join(name)).map_err(io_err)?;
         }
     }
-    OURS.set(true);
     let rate = cycles_per_us();
     let mock = start_mock(0).map_err(io_err)?;
-    let local = start_gateway(dir, &mock, true)?;
+    let local = start_gateway(exe, dir, &mock, true)?;
     let mut control = Conn::connect(&local.addr).map_err(io_err)?;
-    let mut ask = |method: &str, path: &str, body: &Value| {
-        admin(&mut control, &local.addr, &local.token, method, path, &body.to_string())
-    };
+    let mut ask =
+        |method: &str, path: &str, body: &str| admin(&mut control, &local.addr, &local.token, method, path, body);
     // 两个账号，选账号的插件才有得选。预算只为让插件真的去数。
-    let upstream = ask("GET", "/api/state", &json!({}))?["channels"][0]["id"].clone();
-    ask("POST", &format!("/api/upstreams/{upstream}/accounts"), &json!({"keys": "not-a-real-key-2"}))?;
-    let revision = ask("GET", "/api/state", &json!({}))?["revision"].clone();
-    let budget = json!({"feature.ft-key-budget.day_requests": {"default": 1_000_000_000}});
-    ask("PATCH", "/api/config", &json!({"revision": revision, "set": budget}))?;
+    let state = ask("GET", "/api/state", "")?;
+    let upstream = state.get("channels").arr().and_then(|c| c.first()).and_then(|c| c.get("id").num());
+    let upstream = upstream.ok_or("状态里没有渠道")?;
+    ask("POST", &format!("/api/upstreams/{upstream}/accounts"), r#"{"keys":"not-a-real-key-2"}"#)?;
+    let revision = match ask("GET", "/api/state", "")?.get("revision") {
+        Value::Num(n) => n.to_string(),
+        Value::Str(s) => format!("\"{s}\""),
+        _ => return Err("状态里没有 revision".into()),
+    };
+    let budget = r#"{"feature.ft-key-budget.day_requests":{"default":1000000000}}"#;
+    ask("PATCH", "/api/config", &format!(r#"{{"revision":{revision},"set":{budget}}}"#))?;
 
     let case = |name, path, model, size, chunks, block| Case {
         name,
@@ -817,9 +794,6 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
         (case("Messages 1 MiB", MESSAGES, "bench", 1 << 20, 0, 60), (5000.0, none)),
         (case("Chat 流式 200 块，首块", CHAT, "bench-g0x200", 1 << 10, 200, 100), (none, 500.0)),
     ];
-    let paced =
-        [case("短流", CHAT, "bench-g1000x10", 1 << 10, 10, 1), case("长流", CHAT, "bench-g1000x210", 1 << 10, 210, 1)];
-
     let mut direct = Arm::new("直连", &mock, "x")?;
     let mut proxied = Arm::new("网关", &local.addr, &local.key)?;
     let mut body = Vec::new();
@@ -827,16 +801,15 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
     let mut through: Vec<[Vec<f64>; 2]> = vec![Default::default(); cases.len()];
     let mut cpu: Vec<[Vec<f64>; 2]> = vec![Default::default(); cases.len()];
     let mut idle: [Vec<f64>; 2] = Default::default();
-    let mut allocated: [Vec<f64>; 2] = Default::default();
     let mut running = 0;
-    let used = |from: u64| (process_cycles() - from) as f64 / rate;
+    let used = |from: u64| (process_cycles(&local.child) - from) as f64 / rate;
     // 第 0 轮是预热，不算。
     for round in 0..=PAIRS {
         for on in [round % 2 == 1, round % 2 == 0] {
             let side = usize::from(on);
             running = running.max(switch(&mut control, &local, on)?);
             thread::sleep(SETTLE);
-            let from = process_cycles();
+            let from = process_cycles(&local.child);
             thread::sleep(SETTLE);
             if round > 0 {
                 idle[side].push(used(from) / SETTLE.as_secs_f64());
@@ -848,7 +821,7 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
                 }
                 thread::sleep(SETTLE);
                 let (mut with, mut without) = (Samples::default(), Samples::default());
-                let from = process_cycles();
+                let from = process_cycles(&local.child);
                 for _ in 0..case.block {
                     exchange(&mut proxied, &req, case, &mut body, &mut with)?;
                 }
@@ -864,16 +837,8 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
                     alone[at].extend(took(without));
                 }
             }
-            let each = per_chunk(&mut proxied, &paced, &mut body)?;
-            if round > 0 {
-                allocated[side].push(each);
-            }
         }
     }
-    // 最小中转只转发，它的次数就是 hyper 和运行时自己的。
-    let relay = start_relay(&mock, false).map_err(io_err)?;
-    let bare = per_chunk(&mut Arm::new("最小中转", &relay.0, "x")?, &paced, &mut body)?;
-    drop(relay);
     // 重新打开，插件自己的计数从零开始，只看一种请求。
     let (split, _) = &cases[1];
     switch(&mut control, &local, false)?;
@@ -884,7 +849,7 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
     }
     thread::sleep(SETTLE);
     let state = admin(&mut control, &local.addr, &local.token, "GET", "/api/state", "")?;
-    local.gateway.shutdown();
+    drop(local);
 
     let limit = |v: f64| if v.is_finite() { format!("{v:.0}") } else { "没有定".into() };
     println!("\n插件全关对全开（开 {running} 个）。{PAIRS} 轮，每轮两边各测一遍，先后逐轮对调。单位微秒。");
@@ -906,7 +871,7 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
             limit(limits.1),
         );
     }
-    println!("\nCPU 时间是整个进程的，含写日志的线程，也含压测客户端和模拟上游。后两样两边一样多，相减就没了。\n");
+    println!("\nCPU 时间是网关进程的，含写日志的线程，不含压测客户端和模拟上游。\n");
     println!("| 场景 | 全关 | 全开 | 多花，{PAIRS} 轮的中位数 | 最小到最大 | 不合格线 | 理想值 | 结果 |");
     println!("|---|---|---|---|---|---|---|---|");
     let mut good = true;
@@ -926,15 +891,13 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
     }
     let [off, on] = idle.map(|mut v| percentile(&mut v, 50));
     println!("\n没有请求时每秒用的 CPU：全关 {off:.0} 微秒，全开 {on:.0} 微秒。\n");
-    let [off, on] = allocated.map(|mut v| percentile(&mut v, 50));
-    println!(
-        "直通流每多一块多几次内存分配（不合格线 0）：全关 {off:.3}，全开 {on:.3}，最小中转 {bare:.3}。外部 DLL 自己的分配数不到。\n"
-    );
-    let plugins = state["plugins"].as_array().ok_or("状态里没有插件")?;
-    let number = |plugin: &Value, key: &str| plugin[key].as_f64().unwrap_or(f64::NAN);
+    let plugins = state.get("plugins").arr().ok_or("状态里没有插件")?;
+    let number = |plugin: &Value, key: &str| plugin.get(key).num().unwrap_or(f64::NAN);
     let mut each: Vec<(f64, f64, &str)> = plugins
         .iter()
-        .map(|p| (number(p, "calls") / split.block as f64, number(p, "mean_ns") / 1e3, p["id"].as_str().unwrap_or("?")))
+        .map(|p| {
+            (number(p, "calls") / split.block as f64, number(p, "mean_ns") / 1e3, p.get("id").str().unwrap_or("?"))
+        })
         .map(|(calls, took, id)| (calls * took, calls, id))
         .filter(|(took, ..)| *took >= 0.1)
         .collect();
@@ -951,21 +914,22 @@ fn compare(dir: &Path, dlls: &Path) -> Result<(), String> {
         each.iter().map(|e| e.1).sum::<f64>()
     );
     for plugin in plugins {
-        if plugin["errors"] != 0 || plugin["enabled"] == true && plugin["stopped"] != "" {
+        let text = |key: &str| plugin.get(key).str().unwrap_or_default();
+        let errors = number(plugin, "errors");
+        if errors != 0.0 || *plugin.get("enabled") == Value::Bool(true) && !text("stopped").is_empty() {
             good = false;
-            println!(
-                "插件 {} 出错 {} 次：{} {}",
-                plugin["id"], plugin["errors"], plugin["stopped"], plugin["last_error"]
-            );
+            println!("插件 {} 出错 {errors} 次：{} {}", text("id"), text("stopped"), text("last_error"));
         }
     }
-    println!("日志丢弃 {}，写失败 {}。", state["dropped"], state["write_errors"]);
-    if good && state["dropped"] == 0 && state["write_errors"] == 0 { Ok(()) } else { Err("有一项不合格".into()) }
+    let (dropped, failed) = (state.get("dropped").num(), state.get("write_errors").num());
+    let (dropped, failed) = (dropped.ok_or("状态里没有 dropped")?, failed.ok_or("状态里没有 write_errors")?);
+    println!("日志丢弃 {dropped}，写失败 {failed}。");
+    if good && dropped == 0.0 && failed == 0.0 { Ok(()) } else { Err("有一项不合格".into()) }
 }
 
 fn run(dir: &Path) -> Result<(), String> {
     let io_err = |e: io::Error| e.to_string();
-    let (mut port, mut targets) = (0, Vec::new());
+    let (mut port, mut targets, mut exe, mut dlls, mut divide) = (0, Vec::new(), None, None, 1);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} 后面缺少内容"));
@@ -973,22 +937,24 @@ fn run(dir: &Path) -> Result<(), String> {
             "--mock-port" => port = value()?.parse().map_err(|e| format!("端口不对：{e}"))?,
             // 另外起好的网关：名字=地址=客户端密钥。
             "--target" => targets.push(value()?),
-            "--all-on" => return compare(dir, Path::new(&value()?)),
+            "--all-on" => dlls = Some(value()?),
+            // 次数减到十分之一，CI 上只看能不能跑。
+            "--quick" => divide = 10,
+            _ if exe.is_none() && !arg.starts_with('-') => exe = Some(PathBuf::from(arg)),
             _ => return Err(format!("不认识的参数 {arg}")),
         }
     }
+    let exe = exe.ok_or("要给出 elainahub.exe 的路径")?;
+    if let Some(dlls) = dlls {
+        return compare(&exe, dir, Path::new(&dlls));
+    }
     let mock = start_mock(port).map_err(io_err)?;
-    println!("内存 MiB（工作集, 私有）：{:.1?}", memory()?);
-    let relay = start_relay(&mock, false).map_err(io_err)?;
-    let holding = start_relay(&mock, true).map_err(io_err)?;
-    let on = start_gateway(&dir.join("on"), &mock, true)?;
-    let off = start_gateway(&dir.join("off"), &mock, false)?;
+    let on = start_gateway(&exe, &dir.join("on"), &mock, true)?;
+    let off = start_gateway(&exe, &dir.join("off"), &mock, false)?;
+    println!("网关进程内存 MiB（工作集, 私有）：{:.1?}", memory(&on.child)?);
 
-    let arms = |streaming: bool| -> Result<Vec<Arm>, String> {
-        let mut arms = vec![Arm::new("直连", &mock, "x")?, Arm::new("最小中转", &relay.0, "x")?];
-        if streaming {
-            arms.push(Arm::new("最小中转，等首块", &holding.0, "x")?);
-        }
+    let arms = || -> Result<Vec<Arm>, String> {
+        let mut arms = vec![Arm::new("直连", &mock, "x")?];
         for target in &targets {
             let mut parts = target.splitn(3, '=');
             let (Some(name), Some(addr), Some(key)) = (parts.next(), parts.next(), parts.next()) else {
@@ -1007,7 +973,7 @@ fn run(dir: &Path) -> Result<(), String> {
         size,
         chunks,
         pause,
-        rounds,
+        rounds: usize::div_ceil(rounds, divide),
         block,
     };
     let cases = [
@@ -1018,13 +984,11 @@ fn run(dir: &Path) -> Result<(), String> {
         case("隔 1 ms 发 10 块", CHAT, "bench-g1000x10", 1 << 10, (10, 0), (100, 4)),
     ];
     for case in &cases {
-        measure(case, &mut arms(case.chunks > 0)?)?;
+        measure(case, &mut arms()?)?;
     }
-    println!("\n内存 MiB（工作集, 私有）：{:.1?}", memory()?);
+    println!("\n网关进程内存 MiB（工作集, 私有）：{:.1?}", memory(&on.child)?);
     log_report(&on, &dir.join("on"), cases.iter().map(|case| (case.rounds + 2) * case.block).sum())?;
-    for local in [on, off] {
-        local.gateway.shutdown();
-    }
+    drop((on, off));
     Ok(())
 }
 

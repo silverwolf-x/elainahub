@@ -59,7 +59,7 @@ crate 数由脚本按 crates.io 索引解析得出，近似值。计划否决动
 `VTable` 开头是 `abi` 和 `size`。`abi` 不同：拒绝，写「插件需要接口 2，本程序是 1，请更新主程序」或反过来。`size` 较小：缺的钩子当没有。视图带 `size`，SDK 对新字段先查长度。
 
 ## 设置、表、界面都由清单描述
-`plugin.toml`：`id, version, order, default, on_error, needs, tick, plugin_requests`，加 `[[source]]`（仓库、提交、路径、许可证、方式，沿用计划 6.3），以及：
+`plugin.toml`：`id, version, order, default, on_error, needs, tick, plugin_requests, late_costs`，加 `[[source]]`（仓库、提交、路径、许可证、方式，沿用计划 6.3），以及：
 - `[[setting]]`：`key, type(bool|int|num|text|choice|map|list), default, min, max, label.zh, label.en`。存在 `config.toml` 的 `[feature.<id>]`，主程序按此校验。
 - `[[table]]`：`name, columns, key, add, keep_days`。主键相同的行整行替换；写进 `add` 的整数列是往上加，在库里加，和这一批一起提交或回滚。表名 `ft_<id>` 或 `ft_<id>_<name>`。主程序建表、加新列、按 `time_ms` 清理，从不删列。
 - `[[view]]`：`slot(request|account|channel|compare|overview|page), sql, columns(key, label, kind, empty, values, rely), needs`。一条只读 SELECT，主程序执行，界面按 `kind`（文字、数字、百分比、金额、时间、条、标签）画出来。`values` 给标签的每个取值写文字，可加 `tone = "warn" | "bad" | "calm"` 画成色块。`rely = "列名"` 指向写比例的那一列，比例低于 50% 时这个数标灰。
@@ -92,3 +92,7 @@ SDK 契约约 460 行（已写）加外壳 90；主程序加载、分发、计�
 
 ## 待你定
 外部插件默认不沙箱（上面的弱点）。要隔离就得走 WASM（多 14 到 64 个 crate，每块多次拷贝）。
+
+改设置时插件不收就回 400 和它给的原因，旧设置继续用，同一次保存里别的改动也不生效。
+
+写盘前用新设置另建一个不进快照的实例试一遍（页面、PATCH、恢复备份、手改都走 App::apply 这一处）。手改写错时整份手改不收，插件继续用上一份；启动时配置里已经是错的，插件按默认设置运行并记下哪里没用上（手写价、预算这类设置此时整项不生效）。花费插件重新运行后马上补算欠账。按默认设置运行的每个插件挂一条错误级横幅（代码 `plugin_defaults.<编号>`，托盘面板同样读得到）：换上好设置、关掉或删掉插件后自己消失。期间保存别的设置，插件那句提示不变。

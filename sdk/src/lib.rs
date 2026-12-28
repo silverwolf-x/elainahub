@@ -30,13 +30,15 @@
 //! id = "foo"                  # 等于目录名和 crate 名
 //! version = "0.1.0"
 //! order = 700                 # 越小越先，不能和别的启用的插件相同
+//! group = "record"            # 必填：client route convert cost detect record notify
 //! name = { zh = "名字", en = "Name" }
 //! about = { zh = "一句话说明", en = "One sentence" }
 //! default = true              # 内置时默认开不开。DLL 总要用户点启用
 //! on_error = "skip"           # 或 "fail"：出错时让请求失败（R01），只给跳过会串号的插件用
 //! needs = ["body"]            # body：要请求正文。其余是别的插件的 id，没开时界面提示
 //! tick = true                 # 启用后马上调用一次 task(TICK)，之后每分钟一次
-//! plugin_requests = true      # record 也看插件代发的推理请求，它们的 client 是空的。省略就只看客户端发来的
+//! plugin_requests = true      # record 也看插件代发的和网关自己发的（探测、检测、测试）推理请求，它们的 client 是空的。省略就只看客户端发来的
+//! late_costs = true           # 花费补算成功后再叫一次 record，`RecordView::late` 为真。省略就不叫
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
 //! [[setting]]
@@ -56,7 +58,7 @@
 //!
 //! [[view]]
 //! slot = "request"            # request account channel compare overview page。compare 的前几列要有 channel_id、account_id、model
-//! sql = "SELECT model FROM ft_foo WHERE request = ?1"     # ?1 是请求、渠道或账号编号，?2 是起始时间（毫秒）
+//! sql = "SELECT model FROM ft_foo WHERE request = ?1"     # ?1 是请求、渠道或账号编号，?2 是起始时间（毫秒），?3 是本机时间比 UTC 早多少毫秒
 //! columns = [{ key = "model", kind = "text", label = { zh = "模型", en = "Model" } }]
 //! needs = ["ft-facts"]        # 读了谁的表。没开时界面说明，不执行
 //!
@@ -138,11 +140,12 @@ pub use help::Live;
 ///
 /// [`TryView`] 和 [`Candidate`] 是数组里的元素，末尾也不能加字段：旧插件按旧的大小走下一个，会读错位。
 /// 要加就在外层加一列，像 [`RecordView::try_protocols`]。
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-1\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-2\0";
+const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
 #[repr(C)]
@@ -396,8 +399,6 @@ pub struct TryView<'a> {
     pub error: Str<'a>,
     /// 1 表示发送前删掉了别的账号的会话状态。
     pub turnstate_removed: u8,
-    /// 渠道的价格倍率，千分比。
-    pub price_permille: u32,
     pub request_headers: Headers<'a>,
     pub response_headers: Headers<'a>,
     /// 流内事件带来的头。
@@ -432,9 +433,24 @@ pub struct RecordView<'a> {
     pub error_body: Str<'a>,
     /// 每次尝试发往上游的协议，一次一个字节，次序同 `tries`。旧的主程序没有它，用 [`RecordView::try_protocol`] 读。
     pub try_protocols: Str<'a>,
+    /// 每次尝试的模型归到的官方名，次序同 `tries`，没有归类的是 [`Str::NONE`]。用 [`RecordView::try_official`] 读。
+    pub try_officials: List<'a, Str<'a>>,
+    /// 不是新请求，是以前没算成的花费在补算。用 [`RecordView::late`] 读。
+    pub late: u8,
 }
 
-impl RecordView<'_> {
+impl<'a> RecordView<'a> {
+    /// 第 `at` 次尝试（从 0 数）的模型归到的官方名。没有归类，或主程序太旧时是 `None`。
+    pub fn try_official(&self, at: usize) -> Option<&'a str> {
+        let told = self.size as usize >= offset_of!(RecordView<'_>, try_officials) + size_of::<List<'_, Str<'_>>>();
+        told.then(|| self.try_officials.items().get(at)?.text())?
+    }
+
+    /// 不是新请求，是以前没算成的花费在补算，`tries` 里只有要补的那一次。只叫花费插件和清单写了 `late_costs` 的。
+    pub fn late(&self) -> bool {
+        self.size as usize > offset_of!(RecordView<'_>, late) && self.late != 0
+    }
+
     /// 第 `at` 次尝试（从 0 数）发往上游的协议。和 `request.protocol` 不同就是经过了转换。
     /// 主程序太旧、没有告诉时是 `None`。
     pub fn try_protocol(&self, at: usize) -> Option<u8> {
@@ -450,6 +466,11 @@ pub mod task {
     pub const REPLY: u8 = 1;
     /// 清单写了 `tick = true` 才调用。表建好后马上一次，之后每分钟一次；头两次可能隔不到一分钟。
     pub const TICK: u8 = 2;
+    /// 清单里 `[[feed]]` 的内容，启动后和每次更新后各一次。`name` 是它的名字，`data` 是正文。
+    /// `status` 是 200 表示刚下载的，0 表示上次存盘的。用 [`super::op::RESULT`] 回话：
+    /// 不收就交 `{"zh": 原因, "en": 原因}` 或一个字符串，主程序继续用旧的；
+    /// 收下但要存别的内容就交 `{"save": 正文}`；照原样存就不用交。
+    pub const FEED: u8 = 3;
 }
 
 #[repr(C)]
@@ -529,6 +550,8 @@ pub mod op {
     pub const QUERY_ROW: u32 = 17;
     /// request：和 [`RESPOND`] 一起用，n 是让客户端过多少秒再来，写进 `retry-after` 头。旧的主程序不认识，会忽略。
     pub const RETRY_AFTER: u32 = 18;
+    /// task：[`Plugin::models`](super::Plugin::models) 的结果变了，请主程序重新取一次。
+    pub const MODELS: u32 = 19;
 }
 
 #[repr(C)]
@@ -621,6 +644,8 @@ pub struct VTable {
     pub convert_open: Option<extern "C" fn(This, *const ConvertView<'_>, *const Out) -> *mut c_void>,
     pub convert_event: Option<extern "C" fn(This, *mut c_void, u8, Str<'_>, Str<'_>, *const Out) -> u8>,
     pub convert_close: Option<extern "C" fn(This, *mut c_void) -> u8>,
+    /// 用 [`op::RESULT`] 送回官方型号的列表，见 [`Plugin::models`]。旧插件没有它。
+    pub models: Option<extern "C" fn(This, *const Out) -> u8>,
 }
 
 pub type EntryFn = extern "C" fn() -> *const VTable;
@@ -664,6 +689,11 @@ pub trait Plugin: Send + Sync + Sized + 'static {
     }
     fn task(&self, _view: &TaskView<'_>, _out: &Out) -> Result<(), String> {
         Ok(())
+    }
+    /// 官方型号，JSON 数组：`[{name, vendor, same: [..]}]`。`same` 是同一个模型的别的官方写法，价格也相同。
+    /// 主程序用它把中转起的名字归到官方名。建配置快照时取一次；之后变了就在 task 里送一次 [`op::MODELS`]。
+    fn models(&self) -> Result<String, String> {
+        Ok(String::new())
     }
     fn convert_open(&self, _view: &ConvertView<'_>, _out: &Out) -> Result<Self::Convert, String> {
         Err("不支持转换".into())

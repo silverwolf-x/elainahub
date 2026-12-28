@@ -7,12 +7,20 @@ version = "0.1.1"
 edition = "2024"
 license-file = "LICENSE"
 
+# 单元测试只在库里，程序不用再编一遍测试版。
+[[bin]]
+name = "elainahub"
+path = "src/main.rs"
+test = false
+bench = false
+
 # 插件：写进 default 就编译进主程序。加新插件时在这里和 [dependencies] 各加一行。
 [features]
 default = [
     "agent-claude-code",
     "agent-codex",
     "cache-check",
+    "codex-guard",
     "ft-affinity",
     "ft-bodies",
     "ft-cost",
@@ -31,23 +39,21 @@ agent-claude-code = ["dep:agent-claude-code"]
 agent-codex = ["dep:agent-codex"]
 bill-check = ["dep:bill-check"]
 cache-check = ["dep:cache-check"]
+codex-guard = ["dep:codex-guard"]
 ft-affinity = ["dep:ft-affinity"]
 ft-anchor = ["dep:ft-anchor"]
 ft-bodies = ["dep:ft-bodies"]
 ft-cost = ["dep:ft-cost"]
 ft-empty-guard = ["dep:ft-empty-guard"]
 ft-facts = ["dep:ft-facts"]
-ft-fingerprint = ["dep:ft-fingerprint"]
 ft-headers = ["dep:ft-headers"]
 ft-key-budget = ["dep:ft-key-budget"]
-ft-lattice = ["dep:ft-lattice"]
 ft-loss-report = ["dep:ft-loss-report"]
 ft-model-check = ["dep:ft-model-check"]
 ft-quota-window = ["dep:ft-quota-window"]
 ft-scene = ["dep:ft-scene"]
 ft-turnstate = ["dep:ft-turnstate"]
 notify = ["dep:notify"]
-probe = ["dep:probe"]
 quota-forecast = ["dep:quota-forecast"]
 replay = ["dep:replay"]
 sample = ["dep:sample"]
@@ -61,17 +67,16 @@ base64 = "0.23"
 bill-check = { path = "plugins/bill-check", optional = true }
 bytes = "1"
 cache-check = { path = "plugins/cache-check", optional = true }
-elaina-plugin = { path = "sdk" }
+codex-guard = { path = "plugins/codex-guard", optional = true }
+elaina-plugin = { path = "sdk", features = ["clock"] }
 ft-affinity = { path = "plugins/ft-affinity", optional = true }
 ft-anchor = { path = "plugins/ft-anchor", optional = true }
 ft-bodies = { path = "plugins/ft-bodies", optional = true }
 ft-cost = { path = "plugins/ft-cost", optional = true }
 ft-empty-guard = { path = "plugins/ft-empty-guard", optional = true }
 ft-facts = { path = "plugins/ft-facts", optional = true }
-ft-fingerprint = { path = "plugins/ft-fingerprint", optional = true }
 ft-headers = { path = "plugins/ft-headers", optional = true }
 ft-key-budget = { path = "plugins/ft-key-budget", optional = true }
-ft-lattice = { path = "plugins/ft-lattice", optional = true }
 ft-loss-report = { path = "plugins/ft-loss-report", optional = true }
 ft-model-check = { path = "plugins/ft-model-check", optional = true }
 ft-quota-window = { path = "plugins/ft-quota-window", optional = true }
@@ -81,11 +86,16 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
+log = { version = "0.4", features = ["std"] }
 memchr = "2"
 notify = { path = "plugins/notify", optional = true }
+nsh-base = { version = "0.11", default-features = false }
+# woff-gate：不链接网络字体的解码器和 brotli 字典。面板只用系统字体。
+nsh-core = { version = "0.11", features = ["woff-gate"] }
+nsh-platform-windows = { version = "0.11", default-features = false }
 percent-encoding = "2"
-probe = { path = "plugins/probe", optional = true }
 quota-forecast = { path = "plugins/quota-forecast", optional = true }
+regex-lite = "0.1"
 replay = { path = "plugins/replay", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }
@@ -95,7 +105,6 @@ tokio = { version = "1", default-features = false, features = ["io-util", "macro
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
-webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -124,6 +133,21 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+# 只有托盘面板用的 crate 按体积编译。转发路径上的 crate 一个都不能写进来，它们仍是 3。
+[profile.release.package]
+crossbeam-channel = { opt-level = "z" }
+fdeflate = { opt-level = "z" }
+icu_normalizer = { opt-level = "z" }
+idna = { opt-level = "z" }
+image = { opt-level = "z" }
+miniz_oxide = { opt-level = "z" }
+nsh-base = { opt-level = "z" }
+nsh-core = { opt-level = "z" }
+nsh-engine = { opt-level = "z" }
+nsh-platform-windows = { opt-level = "z" }
+taffy = { opt-level = "z" }
+url = { opt-level = "z" }
 
 [profile.dev]
 debug = "line-tables-only"

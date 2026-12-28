@@ -26,8 +26,7 @@
 | `ft-bodies` | 内置插件，`needs = ["body"]` | record | 开 | 59 |
 | `ft-limits` | 核心（账号字段 `concurrency`、`rpm`） | | 不限 | 06 |
 | `ft-key-budget` | 内置插件 | request、record | 关 | 14 |
-| `ft-lattice` | 外部插件起步，只有一个视图 | record | 关 | 60 |
-| `ft-fingerprint` | 外部插件起步 | task | 关 | 61 |
+| `ft-fingerprint` | 已删 | 无 | 无 | 66 |
 | `ft-anchor` | 外部插件起步 | task | 关 | 62 |
 
 ## 观测卡里计划之外的
@@ -49,7 +48,6 @@
 51 写的「一个 crate、`src/features/`、u32 位图」由卡 01 取代：每个插件一个小 crate，只依赖 `elaina-plugin`。这也补回了 51 承认的损失——边界重新由编译器保证，插件引用不到主程序的任何类型。`src/features/名字.rs` 一律改为 `plugins/id/src/lib.rs`。
 
 ## 依赖与先后
-插件互不引用。用到别人数据的写 `needs`：`ft-lattice`、`ft-model-check` 的重放、`cache-check` 的视图需要 `ft-facts`；71 需要 `ft-cost`；74 需要 `ft-bodies`。对方没开时，该视图显示「需要先打开 X」。
 
 `order` 对所有钩子生效：cost 90（预算要在它之后读金额）；agent 100、101；scene 200；key-budget 210；affinity 300；quota-window 310；turnstate 400；empty-guard 500；translate 600；其余 record 类 700 起；外部插件 1000 起。
 

@@ -1,9 +1,10 @@
 id = "ft-facts"
 version = "0.1.0"
 order = 700
+group = "record"
 default = true
-name = { zh = "请求事实", en = "Attempt facts" }
-about = { zh = "记下每次尝试实际发出的和上游报告的模型、强度、档位、用时。都是上游自报，可能被中转改写。", en = "Records what each attempt sent and what the upstream reported: model, effort, tier, timing. All self-reported and may be rewritten by a relay." }
+name = { zh = "请求明细", en = "Attempt facts" }
+about = { zh = "记下每次尝试用的模型和用时。", en = "Records the model and timing of each attempt." }
 
 [[source]]
 repo = "https://github.com/openai/codex"

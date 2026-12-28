@@ -29,6 +29,9 @@ pub struct Found {
     #[serde(default)]
     pub from: String,
     pub discovery: Option<Discovery>,
+    /// 只有端点和模型，余额、延迟和隐藏提示词还没测。重启后靠它接着测完。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     #[serde(default)]
     pub hidden: Vec<HiddenCheck>,
 }
@@ -78,8 +81,6 @@ pub struct Channel {
     pub sticky: bool,
     pub proxy: String,
     pub allow_private: bool,
-    /// 中转倍率，千分比。
-    pub price_permille: u32,
     pub aliases: BTreeMap<String, String>,
     pub accounts: Vec<AccountConfig>,
     /// 用户填的地址，重新发现时从它开始。空串表示只用手写的端点。
@@ -108,6 +109,36 @@ pub struct ModelConfig {
     pub name: String,
     #[serde(rename = "tier")]
     pub tiers: Vec<ModelTier>,
+}
+
+/// 用户对一个模型名的改动，配置里是 `[name."官方名"]`。
+#[derive(Clone, Debug)]
+pub struct NameConfig {
+    /// 匹配整个干净的名字。`None` 沿用默认规则。
+    pub pattern: Option<String>,
+    pub enabled: bool,
+}
+
+/// 更新查哪一类版本。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Release,
+    Prerelease,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UpdateConfig {
+    pub channel: UpdateChannel,
+    /// 启动后和每 24 小时查一次。
+    pub auto: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> UpdateConfig {
+        UpdateConfig { channel: UpdateChannel::Release, auto: true }
+    }
 }
 
 /// 一个插件的开关和设置。
@@ -139,8 +170,10 @@ pub struct Config {
     /// 按 `priority` 排好，相同的按文件里的先后。
     pub channels: Vec<Channel>,
     pub models: Vec<ModelConfig>,
+    pub names: BTreeMap<String, NameConfig>,
     pub features: BTreeMap<String, FeatureConfig>,
     pub storage: StorageConfig,
+    pub update: UpdateConfig,
     /// 从 `[feature.ft-headers]` 读出来的规则。
     pub headers: HeaderRules,
 }
@@ -158,8 +191,10 @@ impl Default for Config {
             clients: Vec::new(),
             channels: Vec::new(),
             models: Vec::new(),
+            names: BTreeMap::new(),
             features: BTreeMap::new(),
             storage: StorageConfig::default(),
+            update: UpdateConfig::default(),
             headers: HeaderRules::default(),
         }
     }

@@ -6,6 +6,7 @@ mod phone;
 mod plugins;
 mod query;
 mod state;
+mod trial;
 mod upstreams;
 
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use crate::accounts::{MASK, masked};
 use crate::config::{self, Config, EditError, Role};
 use crate::server::{Body, json_reply};
 use crate::types::Secret;
+use crate::update;
 use crate::upstream::unmask_proxy;
 
 pub(crate) use upstreams::{discover_channel, usable_key};
@@ -71,7 +73,13 @@ impl Failure {
 
 impl From<EditError> for Failure {
     fn from(e: EditError) -> Failure {
-        let zh = e.to_string();
+        let mut zh = e.to_string();
+        // 调接口的人看不到配置文件，行号对他没用，只留字段的说明。
+        if matches!(e, EditError::Invalid(_))
+            && let Some((_, rest)) = zh.strip_prefix("第 ").and_then(|s| s.split_once(" 行："))
+        {
+            zh = rest.to_owned();
+        }
         match e {
             EditError::Conflict => Failure::new(
                 StatusCode::CONFLICT,
@@ -267,7 +275,8 @@ fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
             let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
             unmask(&draft.now, &parts, &mut value)?;
             draft.set_path(&path, &value)
-        })
+        })?;
+        draft.follow_address()
     })?;
     app.warm();
     let now = app.config();
@@ -279,19 +288,38 @@ fn backups(app: &App) -> Outcome {
     Ok(json!({ "items": all }))
 }
 
+#[derive(Deserialize)]
+struct Export {
+    ids: Vec<u32>,
+}
+
+#[derive(Deserialize)]
+struct Preview {
+    pattern: String,
+}
+
+/// 渠道列出的名字里，这个正则会匹配哪些。
+fn preview(app: &App, ask: Preview) -> Outcome {
+    let snapshot = app.snapshot();
+    let models = snapshot.routes.index.preview(&ask.pattern).map_err(Failure::bad)?;
+    Ok(json!({ "models": models }))
+}
+
 async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&str>, body: &[u8]) -> Outcome {
     let id = |s: &str| s.parse::<u32>().map_err(|_| Failure::missing("编号"));
     match (method, path) {
         ("GET", ["state"]) => Ok(state::state(app)),
         ("PATCH", ["config"]) => patch_config(app, parse(body)?),
         ("GET", ["config", "backups"]) => backups(app),
+        ("POST", ["names", "preview"]) => preview(app, parse(body)?),
         ("POST", ["config", "backups", n, "restore"]) => {
             app.restore(n.parse().map_err(|_| Failure::missing("备份"))?)?;
             Ok(json!({ "revision": app.config().revision }))
         }
 
+        ("POST", ["try"]) => trial::run(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
-        ("POST", ["upstreams"]) => upstreams::add(app, parse(body)?),
+        ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
         ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?, parse(body)?).await,
         ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),
@@ -307,7 +335,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["login", ticket, "callback"]) => accounts::login_callback(app, ticket, parse(body)?).await,
 
         ("DELETE", ["accounts", n]) => accounts::delete(app, id(n)?),
-        ("POST", ["accounts", n, action @ ("reset" | "test" | "refresh" | "usage")]) => {
+        ("POST", ["accounts", n, action @ ("reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit")]) => {
             accounts::act(app, id(n)?, action).await
         }
 
@@ -319,14 +347,36 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
         ("POST", ["clients", id, "key"]) => new_key(app, &decode(id)?),
 
+        ("GET", ["update"]) => Ok(update::status(app)),
+        ("POST", ["update", "check"]) => {
+            update::check(app).await;
+            Ok(update::status(app))
+        }
+        ("POST", ["update", "install"]) => {
+            update::install(app).await.map_err(|why| {
+                let en = format!("Could not install the update: {why}");
+                Failure::new(StatusCode::CONFLICT, "update", why, en)
+            })?;
+            Ok(json!({}))
+        }
+
         ("GET", ["requests"]) => query::requests(app, query),
         ("GET", ["requests", id]) => query::request(app, id),
+        ("GET", ["requests", id, "headers"]) => query::headers(app, id),
         ("GET", ["usage"]) => query::usage(app, query),
         ("GET", ["compare"]) => query::compare(app, query),
         ("GET", ["facts"]) => query::facts(app, query),
         ("POST", ["findings"]) => query::findings(app, parse(body)?),
         ("GET", ["storage"]) => Ok(json!(app.store.storage())),
         ("POST", ["storage", "clean"]) => Ok(query::clean(app)),
+
+        ("GET", ["prices"]) => plugins::prices(app, false).await,
+        ("POST", ["prices", "refresh"]) => plugins::prices(app, true).await,
+        ("POST", ["prices", "accept"]) => plugins::accept_prices(app, parse(body)?).await,
+        ("GET", ["guard"]) => plugins::guard(app, "list", 0, json!({})).await,
+        ("POST", ["guard", n, action @ ("check" | "release")]) => {
+            plugins::guard(app, action, id(n)?, parse(body)?).await
+        }
 
         ("GET", ["plugins"]) => Ok(plugins::list(app)),
         ("POST", ["plugins", "resume"]) => plugins::resume(app),
@@ -346,7 +396,31 @@ enum Answer {
     Live(Response<Body>),
 }
 
+#[derive(Deserialize)]
+struct Ticket {
+    ticket: String,
+}
+
+/// 用托盘给的一次性口令换管理口令。
+async fn session(app: &App, headers: &HeaderMap, body: Incoming) -> Outcome {
+    let refused = || {
+        let en = "This link has already been used or has expired. Open the page from the tray again.";
+        Failure::new(StatusCode::FORBIDDEN, "ticket", "这个链接用过了或已过期，请从托盘重新打开", en)
+    };
+    if !same_site(headers, &app.config().allowed_hosts) {
+        return Err(refused());
+    }
+    let body = Limited::new(body, 1024).collect().await;
+    let body = body.map_err(|e| Failure::bad(format!("读取请求失败：{e}")))?.to_bytes();
+    let token = app.redeem(&parse::<Ticket>(&body)?.ticket).ok_or_else(refused)?;
+    Ok(json!({ "token": token }))
+}
+
 async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) -> Result<Answer, Failure> {
+    // 还没有口令，只查来源。
+    if (parts.method.as_str(), path) == ("POST", &["session"][..]) {
+        return session(app, &parts.headers, body).await.map(Answer::Key);
+    }
     let caller = caller(app, &parts.headers)?;
     if caller == Caller::Detector && !matches!(path, ["facts" | "findings"]) {
         return Err(Failure::new(
@@ -357,7 +431,10 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
         ));
     }
     match (parts.method.as_str(), path) {
-        ("GET", ["live"]) => return Ok(Answer::Live(live::open(app))),
+        ("GET", ["live"]) => {
+            let token = parts.headers.get("x-elaina-admin").and_then(|v| v.to_str().ok());
+            return Ok(Answer::Live(live::open(app, token.filter(|token| *token != app.admin_token))));
+        }
         ("GET", ["clients", id, "key"]) => return client_key(app, &decode(id)?).map(Answer::Key),
         _ => {}
     }
@@ -365,6 +442,12 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
     let body = body.map_err(|e| Failure::bad(format!("读取请求失败：{e}")))?.to_bytes();
     if let ["phone"] = path {
         return phone::handle(app, parts.method.as_str()).await.map(Answer::Key);
+    }
+    // 导出的内容就是令牌，走不打码的回复（带 no-store，不进日志）。
+    if let ("POST", ["accounts", "export"]) = (parts.method.as_str(), path) {
+        let ask: Export = parse(&body)?;
+        let content = app.pool.export(&ask.ids).map_err(Failure::bad)?;
+        return Ok(Answer::Key(json!({ "content": content })));
     }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
 }

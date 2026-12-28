@@ -77,6 +77,41 @@ pub(super) fn resume(app: &App) -> Outcome {
     Ok(list(app))
 }
 
+/// 价格插件关着时没有价表，也不联网。
+pub(super) async fn prices(app: &App, refresh: bool) -> Outcome {
+    let plugins = app.snapshot().plugins.clone();
+    let all = if refresh { plugins.refresh_prices().await } else { plugins.prices().await };
+    all.map_err(plugin_failed)
+}
+
+pub(super) async fn accept_prices(app: &App, args: Value) -> Outcome {
+    let plugins = app.snapshot().plugins.clone();
+    plugins.accept_prices(&args.to_string()).await.map_err(plugin_failed)
+}
+
+/// 防降智插件的几个固定地址，都转成它的按钮。插件没开时报错说明。
+pub(super) async fn guard(app: &App, name: &str, account: u32, mut args: Value) -> Outcome {
+    let fields = args.as_object_mut().ok_or_else(|| Failure::bad("正文要是一个 JSON 对象"))?;
+    fields.insert("account".into(), account.into());
+    let plugins = app.snapshot().plugins.clone();
+    let mut answer = plugins.action("codex-guard", name, &args.to_string()).await.map_err(plugin_failed)?;
+    // 「避开」的账号在没有别人可用时照样收请求。这要问选路，插件自己不知道。
+    // 用 `get_mut`：放回和检测的回答没有 `items`，下标写法会给它们添一个空的。
+    if let Some(items) = answer.get_mut("items").and_then(Value::as_array_mut) {
+        let avoided: Vec<u32> = items
+            .iter()
+            .filter(|one| one["avoided"] == true)
+            .filter_map(|one| one["account_id"].as_u64()?.try_into().ok())
+            .collect();
+        let used = app.snapshot().routes.still_used(&plugins, &avoided, crate::now_ms());
+        for one in items {
+            let still = one["account_id"].as_u64().is_some_and(|id| used.iter().any(|u| u64::from(*u) == id));
+            one["still_used"] = still.into();
+        }
+    }
+    Ok(answer)
+}
+
 pub(super) async fn action(app: &App, id: &str, name: &str, body: &[u8]) -> Outcome {
     let args: Value = parse(body)?;
     let plugins = app.snapshot().plugins.clone();

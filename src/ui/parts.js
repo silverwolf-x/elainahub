@@ -1,3 +1,39 @@
+const ICONS = {
+  overview: 'M2 13.5h12M4 11V7M8 11V3M12 11V5.5',
+  requests: 'M2.5 5h10M10 2.5 12.5 5 10 7.5M13.5 11h-10M6 8.5 3.5 11 6 13.5',
+  channels: 'M3 2.5h10v4H3zM3 9.5h10v4H3zM5.5 4.5h.01M5.5 11.5h.01',
+  models: 'M8 1.8 13.5 5v6L8 14.2 2.5 11V5zM2.5 5 8 8.2 13.5 5M8 8.2v6',
+  plugins: 'M6 2v3M10 2v3M4 5h8v3a4 4 0 0 1-8 0zM8 12v2.5',
+  settings: 'M2 4.5h7M12 4.5h2M10.5 3v3M2 11.5h2M7 11.5h7M5.5 10v3',
+  close: 'M4 4l8 8M12 4l-8 8', plus: 'M8 3v10M3 8h10', check: 'M3 8.5 6.5 12 13 4.5', back: 'M10 3 5 8l5 5', next: 'M6 3l5 5-5 5',
+  more: 'M3.5 8h.01M8 8h.01M12.5 8h.01', edit: 'M3 13l.6-2.8L10.8 3 13 5.2 5.8 12.4z', copy: 'M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3',
+  trash: 'M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9', undo: 'M5.5 3 2.5 6l3 3M2.5 6H10a3.5 3.5 0 0 1 0 7H7', play: 'M5 3l7.5 5L5 13z', refresh: 'M13 8a5 5 0 1 1-1.5-3.5M13 2.5v3h-3', search: 'M7 2.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9M10.5 10.5l3 3',
+};
+const icon = name => h('svg.icon', { viewBox: '0 0 16 16', 'aria-hidden': 'true' }, h('path', { d: ICONS[name] }));
+const iconButton = (name, label, onclick, props = {}) => h('button.icon-only.quiet', { type: 'button', 'aria-label': label, title: label, onclick, ...props }, icon(name));
+
+// options 是 [[值, 文字]]。左右键也能换。
+function segmented(label, options, value, change) {
+  const step = event => {
+    const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    const next = move && event.currentTarget.children[options.findIndex(([one]) => one === value) + move];
+    if (!next) return;
+    event.preventDefault();
+    next.focus();
+    next.click();
+  };
+  return h('div.segmented', { role: 'radiogroup', 'aria-label': label, onkeydown: step }, options.map(([one, text]) =>
+    h('button', { type: 'button', role: 'radio', 'aria-checked': String(one === value), onclick: () => change(one) }, text)));
+}
+// items 是 [{label, icon, danger, disabled, onclick}]，空的会跳过。id 在页面里不能重复。
+const menu = (id, label, items) => [
+  iconButton('more', label, undefined, { popovertarget: id, 'aria-haspopup': 'true' }),
+  h('div.menu', { id, popover: 'auto' }, items.filter(Boolean).map(one => h('button', { type: 'button', class: one.danger && 'danger', disabled: one.disabled, popovertarget: id, popovertargetaction: 'hide', onclick: one.onclick }, one.icon && icon(one.icon), one.label))),
+];
+// items 是 [[名字, 文字, 链接]]。
+const tabs = (label, items, current) => h('nav.tabs', { 'aria-label': label }, items.map(([name, text, href]) => h('a', { href, 'aria-current': name === current && 'page' }, text)));
+const skeleton = (rows = 3) => h('div.skeleton', { role: 'status' }, h('span.sr', t('正在读取…')), Array.from({ length: rows }, () => h('i')));
+
 function toggle(on, label, key, change) {
   return h('button.switch', { role: 'switch', 'aria-checked': String(Boolean(on)), 'aria-label': label, title: label, disabled: busy(key), onclick: () => run(key, () => change(!on)) });
 }
@@ -35,9 +71,12 @@ const VENDORS = {
   codex: ['Codex', '⌘'], openai: ['OpenAI', '✿'], deepseek: ['DeepSeek', '◆'], anthropic: ['Anthropic', 'A'], gemini: ['Gemini', '✦'],
   zhipu: ['Zhipu', '智'], ollama: ['Ollama', 'O'], openrouter: ['OpenRouter', '⇄'], kimi: ['Kimi', 'K'], vllm: ['vLLM', 'V'],
 };
+// 认不出厂商，或名字已经写着厂商，就不画。
 function vendor(channel) {
   const known = [channel.preset, channel.discovery?.vendor].find(id => Object.hasOwn(VENDORS, id));
-  const [name, mark] = VENDORS[known] || [t('兼容'), '·'];
+  if (!known) return null;
+  const [name, mark] = VENDORS[known];
+  if (channel.name === name) return null;
   const color = ['codex', 'openai', 'deepseek', 'anthropic', 'gemini'].includes(known) ? known : 'other';
   return h('span.pill', { class: 'v-' + color }, h('i', { 'aria-hidden': 'true' }, mark), name);
 }
@@ -52,19 +91,37 @@ function endpoints(channel) {
   }));
 }
 
-const health = recent => recent?.length > 0 && h('span.health', { role: 'img', 'aria-label': t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length), title: t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length) },
+const health = recent => (recent?.length > 1 || recent?.[0] === false) && h('span.health', { role: 'img', 'aria-label': t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length), title: t('最近 {0} 次，失败 {1} 次', recent.length, recent.filter(ok => !ok).length) },
   recent.map(ok => h('i', { class: ok ? 'ok' : 'bad' })));
+
+// 状态是「可用」时还要看最近的结果（旧的在前）：最后 3 次（至少 2 次）全失败标红，
+// 至少 3 次结果且失败占一半及以上标黄。结果更少时不下结论。用的就是网关记的那份，不另存一套。
+function recently(recent = []) {
+  const last = recent.slice(-3);
+  if (last.length > 1 && !last.includes(true)) return ['bad', t('最近都失败')];
+  if (recent.length > 2 && recent.filter(ok => !ok).length * 2 >= recent.length) return ['warn', t('经常失败')];
+}
 
 function condition(account) {
   const status = account.status || {};
+  // 渠道还没测出接口，或检测说这把密钥不对时，密钥账号不能写「可用」。
+  const channel = account.kind === 'api_key' && status.state === 'ready' && state.channels.find(channel => channel.accounts.some(one => one.id === account.id));
+  if (channel?.check?.cause === 'key' && channel.check.account === account.id) return ['bad', t('密钥无效')];
+  // 和托盘面板同一条规则（balance.low）。只提醒，不停用：余额读数可能是旧的。最近都失败更要紧，先说它。
+  if (status.state === 'ready' && account.balance?.low && recently(account.recent)?.[0] !== 'bad') return ['warn', account.balance.left <= 0 ? t('余额用完') : t('余额不足')];
+  // 和横幅、详情读同一个 check。
+  if (channel?.check && !channel.discovery.endpoints.length && !account.recent?.length) {
+    const { state: step } = channel.check;
+    return step === 'failed' ? ['bad', t('检测没成功')] : ['', step === 'running' ? t('正在检测…') : t('排队等检测…')];
+  }
   switch (status.state) {
-    case 'ready': return account.limited?.length ? ['warn', t('部分受限')] : ['ok', t('可用')];
+    case 'ready': return recently(account.recent) || (account.limited?.length ? ['warn', t('部分受限')] : ['ok', t('可用')]);
     case 'disabled': return ['', t('已停用')];
     case 'full': return ['warn', t('并发已满')];
     case 'refreshing': return ['warn', t('正在刷新登录')];
-    case 'cooling': return ['bad', t('冷却中，{0}恢复', until(status.until_ms)), status.reason || meaning(status.rule)];
-    case 'needs_login': return ['bad', t('需要重新登录'), status.reason];
-    case 'restricted': return ['bad', t('受限制'), status.reason];
+    case 'cooling': return ['bad', t('冷却中，{0}恢复', until(status.until_ms)), said({ zh: status.reason, en: meaning(status.rule) }) || meaning(status.rule)];
+    case 'needs_login': return ['bad', t('需要重新登录'), said({ zh: status.reason, en: status.reason_en })];
+    case 'restricted': return ['bad', t('受限制'), said({ zh: status.reason, en: status.reason_en })];
     default: return ['', status.state || t('未知')];
   }
 }
@@ -106,7 +163,7 @@ function cell(column, value) {
     case 'bar': return typeof value === 'number' ? h('div.row', meter(value), percent(value)) : String(value);
     case 'tag': {
       const found = Object.hasOwn(column.values || {}, value) ? column.values[value] : String(value);
-      return found.tone ? badge(said(found), { bad: 'bad', calm: 'calm' }[found.tone]) : said(found);
+      return found.tone ? badge(said(found), { bad: 'bad', calm: 'calm', ok: 'ok' }[found.tone]) : said(found);
     }
     default: return typeof value === 'object' ? JSON.stringify(value) : column.key === 'account' ? labelOf(value) : String(value);
   }
@@ -125,7 +182,7 @@ function grid(columns, rows, more) {
 
 const picked = {};
 function chart(id, title, points, format) {
-  const width = 480, height = 118, left = 4, foot = 4, top = 16;
+  const width = 480, height = 180, left = 4, foot = 4, top = 8;
   const most = Math.max(...points.map(point => point.value || 0), 0);
   const step = (width - left * 2) / points.length;
   const chosen = picked[id];
@@ -138,7 +195,7 @@ function chart(id, title, points, format) {
   };
   const known = points.filter(p => p.value !== null).length;
   return h('div.box.pad.tight', { key: id }, h('div.row', h('h2.grow', title), h('span.num.dim', { 'aria-live': 'polite' }, point ? point.label + '  ' + (point.value === null ? t('没有数据') : format(point.value)) : t('最高 {0}', known ? format(most) : '—'))),
-    h('svg.chart', { viewBox: '0 0 ' + width + ' ' + height, role: 'img', tabindex: '0', 'aria-label': t('{0}，最近 24 小时，最高 {1}。左右键看每小时。', title, format(most)),
+    h('svg.chart', { viewBox: '0 0 ' + width + ' ' + height, role: 'img', tabindex: '0', preserveAspectRatio: 'none', 'aria-label': t('{0}，{1} 到 {2}，最高 {3}。左右键逐个看。', title, points[0].label, points.at(-1).label, known ? format(most) : '—'),
       onpointerleave: pick(undefined),
       onkeydown: event => {
         const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
@@ -148,11 +205,10 @@ function chart(id, title, points, format) {
       } },
     h('line', { x1: left, x2: width - left, y1: height - foot, y2: height - foot }),
     points.map((p, i) => [
-      p.value > 0 && h('rect.bar-v', { x: (left + i * step + 1).toFixed(1), width: (step - 2).toFixed(1), y: y(p.value).toFixed(1), height: (height - foot - y(p.value)).toFixed(1), rx: 2 }),
+      p.value > 0 && h('rect.bar-v', { x: (left + i * step + 1).toFixed(1), width: (step - 2).toFixed(1), y: y(p.value).toFixed(1), height: (height - foot - y(p.value)).toFixed(1) }),
       h('rect.hit', { class: chosen === i ? 'on' : '', x: (left + i * step).toFixed(1), width: step.toFixed(1), y: 0, height: height - foot, onpointerenter: pick(i), onclick: pick(i) }),
     ])),
-    h('div.axis', { 'aria-hidden': 'true' }, points.filter((_, i) => i % 6 === 0).map(p => h('span', p.label))),
-    h('details', h('summary', t('看数字')), h('div.scroll', h('table', h('thead', h('tr', h('th', t('时间')), h('th.r', title))), h('tbody', points.map(p => h('tr', h('td', p.label), h('td.r', p.value === null ? '—' : format(p.value)))))))));
+    h('div.axis', { 'aria-hidden': 'true', style: 'padding:0 ' + (left / width * 100) + '%;grid-template-columns:repeat(' + points.length + ',minmax(0,1fr))' }, points.map((p, i) => (points.length < 10 || i % 6 === 0) && h('span', { style: 'grid-column:' + (i + 1) }, p.label)).filter(Boolean)));
 }
 
 const views = slot => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped)
@@ -165,7 +221,26 @@ function pluginView({ plugin, view, index }, subject, hours) {
 }
 const viewBody = data => data.error ? h('div.note.error', h('div', data.error.message_zh ? said({ zh: data.error.message_zh, en: data.error.message_en }) : String(data.error)))
   : data.needs ? h('p.dim', t('要先启用插件：{0}', data.needs.map(pluginName).join(t('、'))))
-    : grid(data.columns, data.rows, data.more);
+    : grid(...liveRows(data), data.more);
+// 带 account_id 列的插件表不列已经删掉的账号。同时带 channel_id 的（对比视图放在插件页上）
+// 把两个编号写成名字，不然同一渠道同一模型的两行分不开；只带 account_id 的这一列不画。
+function liveRows({ columns, rows }) {
+  const at = columns.findIndex(column => column.key === 'account_id');
+  if (at < 0) return [columns, rows];
+  const channel = columns.findIndex(column => column.key === 'channel_id');
+  if (channel >= 0) {
+    return [columns.map((column, i) => i === at || i === channel ? { ...column, kind: 'text' } : column),
+      rows.filter(row => accountOf(row[at])).map(row => row.map((value, i) => i === channel ? channelOf(value)?.name ?? value
+        : i === at ? labelOf(accountOf(value).label) : value))];
+  }
+  const without = list => list.filter((_, i) => i !== at);
+  return [without(columns), rows.filter(row => accountOf(row[at])).map(without)];
+}
+// 渠道和账号的插件表放在插件自己的页面上，这里只留一行链接。
+function pluginLinks(slot, subject, leave) {
+  const plugins = [...new Set(views(slot).map(one => one.plugin))];
+  return plugins.length > 0 && h('p.sub.wrap', t('插件数据：'), plugins.map(plugin => [h('a', { href: to('plugins', 'p', plugin.id, slot, subject), onclick: leave }, said(plugin.manifest.name) || plugin.id), ' ']));
+}
 const pluginName = id => said(state.plugins.find(plugin => plugin.id === id)?.manifest.name) || id;
 
 const limits = {};
@@ -232,7 +307,8 @@ function pluginAction(plugin, one, context = {}) {
     const dialog = openDialog({ title: () => label, big: true, body: () => h('div.stack', result(answer), h('div.foot', h('button', { onclick: () => closeDialog(dialog) }, t('关闭')))) });
   } }, busy(key) ? t('{0}…', label) : label);
 }
-const pluginActions = (slot, context) => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped)
+// codex-guard 的账号按钮不在这里画：账号卡片上已经有，只给 Codex 账号，避开时才有「放回」。
+const pluginActions = (slot, context) => state.plugins.filter(plugin => plugin.enabled && !plugin.stopped && !(slot === 'account' && plugin.id === 'codex-guard'))
   .flatMap(plugin => (plugin.manifest.action || []).filter(one => one.slot === slot).map(one => pluginAction(plugin, one, context)));
 
 function arranger(move) {

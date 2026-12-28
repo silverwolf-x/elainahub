@@ -16,6 +16,7 @@ use crate::App;
 use crate::notice::{Banner, frame};
 use crate::plugins::Event;
 use crate::server::Body;
+use crate::types::{AccountView, Check};
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
 const TICK: Duration = Duration::from_millis(250);
@@ -32,9 +33,11 @@ impl Feed {
     }
 }
 
-pub(super) fn open(app: &App) -> Response<Body> {
+/// `phone` 是请求用的手机口令，电脑上的页面是 None。
+pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
     let hello = frame("hello", &json!({ "revision": app.config().revision }));
-    let feed = Feed(app.live.subscribe(Bytes::from(format!("retry: 5000\n{hello}"))));
+    let first = Bytes::from(format!("retry: 5000\n{hello}"));
+    let feed = Feed(app.live.subscribe(first, phone, |token| super::phone::knows(app, token)));
     let mut response = Response::new(Body::Live(feed));
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
@@ -50,8 +53,10 @@ fn push(app: &App, event: &str, mut data: Value) {
 /// 上次推出去的样子。
 struct Seen {
     revision: u64,
-    accounts: BTreeMap<u32, Value>,
+    /// 渠道编号和账号。
+    accounts: BTreeMap<u32, (u32, AccountView)>,
     banners: Vec<Banner>,
+    checks: BTreeMap<u32, Check>,
     /// 最后推过的插件消息。
     event: Option<Event>,
 }
@@ -62,6 +67,7 @@ impl Seen {
             revision: app.config().revision,
             accounts: accounts(app),
             banners: app.notices.list(),
+            checks: app.checks().clone(),
             event: app.snapshot().plugins.events().pop(),
         }
     }
@@ -69,14 +75,22 @@ impl Seen {
     /// 时间 O(账号数 + 插件消息数)，消息至多 200 条。
     fn step(&mut self, app: &App) {
         let revision = app.config().revision;
-        if revision != self.revision {
+        let checks = app.checks().clone();
+        // 检测进度变了，页面也要重读一次。
+        let checked = checks != self.checks;
+        if revision != self.revision || checked {
             self.revision = revision;
-            push(app, "config", json!({ "revision": revision }));
+            self.checks = checks;
+            // 检测进度变了版本号不变，要另外说一声，页面才会重读。
+            push(app, "config", json!({ "revision": revision, "checks": checked }));
         }
         let accounts = accounts(app);
-        for (id, view) in &accounts {
-            if self.accounts.get(id) != Some(view) {
-                push(app, "account", view.clone());
+        for (id, now) in &accounts {
+            if self.accounts.get(id) != Some(now) {
+                let (channel, account) = now;
+                let mut view = json!(account);
+                view["channel_id"] = (*channel).into();
+                push(app, "account", view);
             }
         }
         self.accounts = accounts;
@@ -95,19 +109,11 @@ impl Seen {
     }
 }
 
-/// 每个账号一份，带上渠道编号。
-fn accounts(app: &App) -> BTreeMap<u32, Value> {
+/// 每个账号一份。每个 `TICK` 都要取，变了的才转成 JSON。
+fn accounts(app: &App) -> BTreeMap<u32, (u32, AccountView)> {
     let config = app.config();
-    let mut all = BTreeMap::new();
-    for channel in &config.channels {
-        for account in app.pool.views(channel.id) {
-            let id = account.id;
-            let mut view = json!(account);
-            view["channel_id"] = channel.id.into();
-            all.insert(id, view);
-        }
-    }
-    all
+    let views = |channel: u32| app.pool.views(channel).into_iter().map(move |a| (a.id, (channel, a)));
+    config.channels.iter().flat_map(|c| views(c.id)).collect()
 }
 
 pub(crate) async fn pump(app: Arc<App>) {
@@ -122,7 +128,8 @@ pub(crate) async fn pump(app: Arc<App>) {
         while app.live.watched() {
             tokio::select! {
                 request = written.recv() => match request {
-                    Ok(request) => {
+                    Ok(None) => push(&app, "costs", json!({})),
+                    Ok(Some(request)) => {
                         fresh += 1;
                         if fresh <= BURST {
                             push(&app, "request", json!(*request));

@@ -163,6 +163,7 @@ impl ConfigFile {
 
 fn found(c: &V1Channel) -> Found {
     let hidden = c.discovery.hidden_tokens.map(|tokens| HiddenCheck {
+        request: 0,
         account: c.id,
         model: String::new(),
         tokens: Some(tokens),
@@ -173,6 +174,7 @@ fn found(c: &V1Channel) -> Found {
     Found {
         from: c.discovery.base_url.clone(),
         discovery: Some(c.discovery.clone()),
+        partial: false,
         hidden: hidden.into_iter().collect(),
     }
 }
