@@ -47,8 +47,8 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 
 ## 发新版
 
-1. 跑 `gh workflow run ci.yml --ref main`，确认最新的工具链和依赖编得过。没变绿先修。
-2. 合并版本号和 `docs/releases/标签名.md`。
-3. 给这个提交打标签，等 `release` 建出草稿。
+1. 版本号和 `docs/releases/标签名.md` 用一个 PR 合进 `dev`。
+2. 开 `dev` 到 main 的 PR。它的 `build` 会用最新的工具链和依赖编一遍，没通过先修。
+3. 用普通 merge 合并，合并提交就是新版本的提交：`gh pr merge 号 --merge --subject "release: v版本号"`。标签打在这个提交上，等 `release` 建出草稿。
 4. 下载草稿里的便携包，解到项目的 `tmp/` 里在本机测，测完删掉。
 5. 通过后公开草稿：`gh release edit 标签名 --draft=false`。
