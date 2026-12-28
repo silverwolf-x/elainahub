@@ -7,10 +7,11 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 | 触发 | 任务 | 做什么 |
 |---|---|---|
 | 发往 `dev` 或 main 的 PR | `build` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
-| 合并进 `dev` 或 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `cache` | 编同样的东西，存缓存 |
-| 手动，在 `dev` 或 main 上 | `cache` | 编同样的东西，缓存名变了才存 |
+| 合并进 `dev` 或 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，缓存名变了才存，不传产物 |
+| 手动，在 `dev` 或 main 上 | `build` | 同上 |
 | 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
+- `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。PR 的最后一个提交不要写 `[skip ci]`。
 - `build` 按 PR 改到的文件分流：只改 `ui/` 和文档时不恢复 Rust 缓存、不跑 cargo；改了 `ui/`、`ci.yml` 或 `ui.sh` 才打包界面（`ui.sh`：`nsh check`、`build`、`test`、`package` 打网页和托盘面板，打包时 `CARGO=none`）。NSH 用官方的 `native-shell/setup-nsh` 装最新正式版。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
@@ -35,7 +36,7 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 
 检出、工具链、依赖缓存、分流分别是 `actions/checkout`、`dtolnay/rust-toolchain@stable`、`Swatinem/rust-cache`、`dorny/paths-filter`。工具链和依赖每次取最新版。只缓存依赖，本仓库的 crate 每次重编；cargo 按内容判断新旧（`-Zchecksum-freshness`）还只有 nightly 有。
 
-只有 `cache` 任务存缓存。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
+PR 和标签只读缓存，合并后和手动的运行才存。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
 
 ## 发布版的编法
 
