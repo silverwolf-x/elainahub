@@ -18,7 +18,7 @@ use hyper::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE};
 use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, timeout};
 
 use crate::upload::SendBody;
@@ -26,6 +26,8 @@ use crate::upstream::{HttpClient, explain};
 
 const MAX_MESSAGE: u64 = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(15);
+/// 发一条请求最久这么长。
+const SEND: Duration = Duration::from_secs(60);
 /// 上游限一条连接的寿命，提前关。
 const LIFETIME: Duration = Duration::from_secs(50 * 60);
 const IDLE_CLOSE: Duration = Duration::from_secs(5 * 60);
@@ -253,6 +255,31 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
         Ok(Turn { io, out, decoder: Decoder::default() })
     }
 
+    /// 复用前看一眼：对端关了，或空闲时来了数据消息，返回 true。ping 的回应排进待发。
+    fn poll_stale(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut space = [0; 256];
+        let mut events = BytesMut::new();
+        loop {
+            let mut read = ReadBuf::new(&mut space);
+            match Pin::new(&mut self.io).poll_read(cx, &mut read) {
+                Poll::Pending => return self.decoder.closed || !events.is_empty(),
+                Poll::Ready(Err(_)) => return true,
+                Poll::Ready(Ok(())) => {}
+            }
+            let bad = read.filled().is_empty() || self.decoder.feed(read.filled(), &mut events, &mut self.out).is_err();
+            if bad || self.decoder.closed || !events.is_empty() {
+                return true;
+            }
+        }
+    }
+
+    /// 把排着的帧发完。出错说明上游没收到完整的请求。
+    async fn send(&mut self) -> io::Result<()> {
+        self.io.write_all(&self.out).await?;
+        self.out.clear();
+        self.io.flush().await
+    }
+
     /// 只有完整结束的连接能接着用。
     pub(crate) fn reusable(self) -> Option<T> {
         let d = &self.decoder;
@@ -422,6 +449,15 @@ impl Live {
     pub(crate) fn new(pool: Arc<Pool<Socket>>, key: Option<Key>, conn: Conn<Socket>, message: &[u8]) -> io::Result<Live> {
         let Conn { io, id, born } = conn;
         Ok(Live { turn: Some(Turn::new(io, message)?), pool, key, id, born, over: None })
+    }
+
+    /// 发出请求。`reused` 的连接先探一下是不是已经被关了。返回错误时上游肯定没收到完整请求。
+    pub(crate) async fn send(&mut self, reused: bool) -> io::Result<()> {
+        let Some(turn) = &mut self.turn else { return Ok(()) };
+        if reused && std::future::poll_fn(|cx| Poll::Ready(turn.poll_stale(cx))).await {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        timeout(SEND, turn.send()).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
     }
 
     pub(crate) fn id(&self) -> u64 {

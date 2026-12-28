@@ -100,6 +100,12 @@ pub struct Channel {
     pub sticky: bool,
     /// Responses 接口走上游 WebSocket，默认关。
     pub websocket: bool,
+    /// 流开始后这么多秒没有新字节就断开。
+    pub stream_timeout: u32,
+    pub own_stream_timeout: Option<u32>,
+    /// 流式请求发出后这么多秒等不到首字就换人。
+    pub first_timeout: u32,
+    pub own_first_timeout: Option<u32>,
     /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
     pub own_strategy: Option<Strategy>,
     pub own_sticky: Option<bool>,
@@ -196,6 +202,10 @@ pub struct Config {
     pub retry_empty: bool,
     /// 一个请求最多发给上游几次。
     pub max_tries: usize,
+    /// 渠道没写时的流中断超时（秒）。
+    pub stream_timeout: u32,
+    /// 渠道没写时的首字超时（秒）。
+    pub first_timeout: u32,
     /// 渠道没写时用的账号挑法和粘性。
     pub strategy: Strategy,
     pub sticky: bool,
@@ -228,6 +238,8 @@ impl Default for Config {
             quota_percent: 95,
             retry_empty: false,
             max_tries: crate::route::MAX_TRIES,
+            stream_timeout: 180,
+            first_timeout: 120,
             strategy: Strategy::default(),
             sticky: true,
             close_to_tray: false,

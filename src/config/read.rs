@@ -295,6 +295,8 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "strategy",
         "sticky",
         "websocket",
+        "stream_timeout",
+        "first_timeout",
         "convert",
         "proxy",
         "allow_private",
@@ -357,6 +359,14 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
     }
     let own_strategy = node.choice("strategy", STRATEGIES)?;
     let own_sticky = node.flag("sticky")?;
+    let own_first_timeout = match node.number("first_timeout", 0u32, 0..=240)? {
+        0 => None,
+        seconds => Some(seconds),
+    };
+    let own_stream_timeout = match node.number("stream_timeout", 0u32, 0..=3600)? {
+        0 => None,
+        seconds => Some(seconds),
+    };
     let mut convert = BTreeMap::new();
     for (from, to) in node.map("convert")? {
         let protocol = |name: &str| {
@@ -376,6 +386,10 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         websocket: node.flag("websocket")?.unwrap_or(false),
         own_strategy,
         own_sticky,
+        stream_timeout: own_stream_timeout.unwrap_or(usual.stream_timeout),
+        own_stream_timeout,
+        first_timeout: own_first_timeout.unwrap_or(usual.first_timeout),
+        own_first_timeout,
         convert,
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
@@ -464,7 +478,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     if let Some(server) = root.child("server")? {
         server.known(&[
             "listen", "allowed_hosts", "proxy", "replay_unknown", "sticky_minutes", "quota_percent", "retry_empty",
-            "strategy", "sticky", "max_tries",
+            "strategy", "sticky", "max_tries", "stream_timeout", "first_timeout",
         ])?;
         let listen = server.text("listen")?;
         config.listen = if listen.is_empty() { DEFAULT_LISTEN.into() } else { listen };
@@ -476,6 +490,8 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
         config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);
         config.max_tries = server.number("max_tries", config.max_tries, 1..=10)?;
+        config.stream_timeout = server.number("stream_timeout", config.stream_timeout, 10..=3600)?;
+        config.first_timeout = server.number("first_timeout", config.first_timeout, 10..=240)?;
         config.strategy = server.choice("strategy", STRATEGIES)?.unwrap_or_default();
         config.sticky = server.flag("sticky")?.unwrap_or(true);
     }

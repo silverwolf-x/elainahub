@@ -68,7 +68,7 @@ pub struct Model {
     pub rows: Vec<Row>,
 }
 
-/// 不收的原因，形状同 `said!` 的结果。`build.rs` 也编译这个文件，所以这里不引用 SDK。
+/// 不收的原因，形状同 `said!` 的结果。
 #[derive(Debug)]
 pub struct Why(pub Json);
 

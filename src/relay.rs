@@ -35,7 +35,7 @@ use crate::ws;
 
 const MAX_ERROR: usize = 300;
 /// 上游这么久没有新字节，就当流断了。
-pub(crate) const IDLE: Duration = Duration::from_secs(180);
+const IDLE: Duration = Duration::from_secs(180);
 /// 结束事件之后，最多再等这么久让上游关流。
 const LINGER: Duration = Duration::from_secs(2);
 /// 转换流里客户端这么久没收到东西，就补一个保活。
@@ -106,6 +106,16 @@ impl Log {
 
     pub(crate) fn account(&self) -> Option<Arc<Account>> {
         self.live.as_ref().map(|live| live.pick.account.clone())
+    }
+
+    /// 当前渠道的流中断超时，取自请求开始时的配置快照。
+    pub(crate) fn stream_timeout(&self) -> Duration {
+        self.live.as_ref().map_or(IDLE, |live| Duration::from_secs(live.pick.channel.stream_timeout.into()))
+    }
+
+    /// 当前渠道的首字超时。
+    pub(crate) fn first_timeout(&self) -> Duration {
+        Duration::from_secs(self.live.as_ref().map_or(120, |live| live.pick.channel.first_timeout.into()))
     }
 
     pub(crate) fn kind(&self) -> AccountKind {
@@ -418,7 +428,8 @@ impl Answer {
         if let (Some(Source::Socket(live)), Some(tap)) = (&mut self.source, &self.tap)
             && (tap.ended() || tap.failed().is_some())
         {
-            live.over(tap.failed().is_none());
+            // 没说完就停的回答，连接不再用。
+            live.over(tap.failed().is_none() && !tap.incomplete());
         }
         match &mut self.pipe {
             Pipe::Direct => {
@@ -550,7 +561,7 @@ impl Relay {
     pub(crate) fn new(mut log: Log, answer: Answer) -> Relay {
         let now = Instant::now();
         log.committed = true;
-        let idle = if log.compacts().is_some() { PLAIN_BUDGET } else { IDLE };
+        let idle = if log.compacts().is_some() { PLAIN_BUDGET } else { log.stream_timeout() };
         let mut relay = Relay {
             log,
             answer,

@@ -3,7 +3,7 @@
 //! shared/fingerprint-core.js、shared/challenge-browser.js 和 data/unified_bank.json。
 //! 只移植了占权重 0.75 的分布部分（Hellinger），没有移植次序部分，数据因此只有约 130 KB。
 //! 打分 O(样本数 × 模型数 × 355)。
-use elaina_plugin::{Host, Out, Plugin, TaskView, Value, plugin, task};
+use elaina_plugin::{Host, Out, Plugin, TaskView, Value, hook, plugin, task};
 use serde_json::{Value as Json, json};
 
 const DIM: usize = 355;
@@ -79,7 +79,7 @@ fn score(found: &[usize], bank: &[f64]) -> Vec<f64> {
 struct Fingerprint;
 
 impl Plugin for Fingerprint {
-    const HOOKS: u32 = 0;
+    const HOOKS: u32 = hook::TASK;
     type Convert = ();
 
     fn create(_host: Host, _settings: &str) -> Result<Self, String> {

@@ -181,6 +181,8 @@ pub struct ChannelView {
     /// 渠道自己写的值；空的是跟全局。
     pub own_strategy: Option<Strategy>,
     pub own_sticky: Option<bool>,
+    pub own_stream_timeout: Option<u32>,
+    pub own_first_timeout: Option<u32>,
     pub convert: std::collections::BTreeMap<Protocol, Option<Protocol>>,
     /// 代理里的密码已遮住。
     pub proxy: String,

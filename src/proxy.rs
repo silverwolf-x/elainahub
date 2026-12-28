@@ -29,7 +29,7 @@ use crate::outgoing::{
     wire_headers,
 };
 use crate::plugins::Opening;
-use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay, Source};
+use crate::relay::{Answer, Convert, Log, Pipe, Relay, Source};
 use crate::route::{CLOSED, MAX_TRIES, Pick, Route};
 use crate::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
@@ -43,7 +43,6 @@ use crate::upload::{SendBody, Unread, Upload};
 use crate::upstream::{HttpClient, explain, first_proxy};
 use crate::{App, Snapshot, admin, compact, now_ms, ws};
 
-const FIRST_EVENT: Duration = Duration::from_secs(120);
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
 const STREAM_BUDGET: Duration = Duration::from_secs(240);
 /// 压缩请求也用它：上游要先读完整段对话，很久才出第一个字。
@@ -702,32 +701,42 @@ impl Flow<'_> {
             (account, hasher.finish())
         });
         // 101 的头属于整条连接，复用时是旧的，不带。
-        let (mut headers, conn) = match key.and_then(|key| pool.take(key)) {
-            Some(conn) => (HeaderMap::new(), conn),
-            None => {
-                let mut hand = Request::new(SendBody::from(Bytes::new()));
-                *hand.uri_mut() = parts.uri.clone();
-                *hand.headers_mut() = parts.headers.clone();
-                for name in [CONTENT_LENGTH, CONTENT_TYPE, CONTENT_ENCODING, ACCEPT] {
-                    hand.headers_mut().remove(name);
-                }
-                match ws::open(client, hand).await {
-                    Ok((headers, io)) => (headers, pool.opened(io)),
-                    Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status()) => {
-                        return Ok(Sent::Answered(*response));
+        let mut idle = key.and_then(|key| pool.take(key));
+        let (mut headers, live) = loop {
+            let reused = idle.is_some();
+            let (headers, conn) = match idle.take() {
+                Some(conn) => (HeaderMap::new(), conn),
+                None => {
+                    let mut hand = Request::new(SendBody::from(Bytes::new()));
+                    *hand.uri_mut() = parts.uri.clone();
+                    *hand.headers_mut() = parts.headers.clone();
+                    for name in [CONTENT_LENGTH, CONTENT_TYPE, CONTENT_ENCODING, ACCEPT] {
+                        hand.headers_mut().remove(name);
                     }
-                    Err(unopened) => {
-                        pool.cool(account, url);
-                        let this = self.log.this();
-                        this.ws_fallback = unopened.reason();
-                        this.ws_error = Some(unopened.detail());
-                        return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+                    match ws::open(client, hand).await {
+                        Ok((headers, io)) => (headers, pool.opened(io)),
+                        Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status()) => {
+                            return Ok(Sent::Answered(*response));
+                        }
+                        Err(unopened) => {
+                            pool.cool(account, url);
+                            let this = self.log.this();
+                            this.ws_fallback = unopened.reason();
+                            this.ws_error = Some(unopened.detail());
+                            return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+                        }
                     }
                 }
+            };
+            let failed = |e: std::io::Error| (Lost::Connect, Said::new("attempt.connect_failed").with("why", e.to_string()));
+            let mut live = ws::Live::new(pool.clone(), key, conn, &message).map_err(failed)?;
+            match live.send(reused).await {
+                Ok(()) => break (headers, live),
+                // 旧连接已经坏了，请求没发全，换新连接发一次。
+                Err(_) if reused => {}
+                Err(e) => return Err(failed(e)),
             }
         };
-        let live = ws::Live::new(pool, key, conn, &message)
-            .map_err(|e| (Lost::Connect, Said::new("attempt.connect_failed").with("why", e.to_string())))?;
         let this = self.log.this();
         this.upstream_ws = true;
         this.ws_conn = live.id();
@@ -782,7 +791,7 @@ impl Flow<'_> {
     ) -> Result<Response<Incoming>, (Lost, Said)> {
         let mut sending = pin!(sending);
         let sent = self.sent_at;
-        let soon = (sent + FIRST_EVENT).min(self.log.start + STREAM_BUDGET);
+        let soon = (sent + self.log.first_timeout()).min(self.log.start + STREAM_BUDGET);
         let mut result = timeout_at(soon, &mut sending).await;
         // 是不是流式、是不是压缩，可能要等请求体收完才知道。
         if result.is_err() && (!self.streaming() || self.log.compacts().is_some()) {
@@ -944,8 +953,8 @@ impl Flow<'_> {
             let deadline = self.log.start + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
             let patience = match heard {
                 _ if patient => deadline,
-                None => self.sent_at + FIRST_EVENT,
-                Some(last) => last + IDLE,
+                None => self.sent_at + self.log.first_timeout(),
+                Some(last) => last + self.log.stream_timeout(),
             };
             let Some(source) = &mut answer.source else { return self.judge(answer) };
             let frame = match timeout_at(patience.min(deadline), source.frame()).await {

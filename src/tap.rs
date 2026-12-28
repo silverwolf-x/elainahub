@@ -408,6 +408,8 @@ struct Watch {
     latest: Option<Bytes>,
     partial: bool,
     headers: Option<HeaderMap>,
+    /// 回答没说完就停了（`response.incomplete`）。
+    incomplete: bool,
 }
 
 impl Watch {
@@ -425,7 +427,10 @@ impl Watch {
                 let kind = type_of(event.name, front);
                 if kind.ends_with(b".metadata") || kind == b"response.headers" {
                     self.headers = stream_headers(event.data);
+                } else if kind == b"codex.rate_limits" {
+                    self.headers = limit_headers(event.data);
                 }
+                self.incomplete |= kind == b"response.incomplete";
                 self.compacted |= match kind {
                     b"response.output_item.added" | b"response.output_item.done" => compacted(front),
                     b"response.completed" => compacted_body(event.data),
@@ -498,6 +503,7 @@ impl Tap {
                 latest: None,
                 partial: false,
                 headers: None,
+                incomplete: false,
             },
         }
     }
@@ -532,6 +538,10 @@ impl Tap {
     /// 结束事件已到，后面不会再有东西。
     pub fn ended(&self) -> bool {
         self.watch.ended
+    }
+
+    pub fn incomplete(&self) -> bool {
+        self.watch.incomplete
     }
 
     pub fn compacted(&self) -> bool {
@@ -571,6 +581,24 @@ fn stream_headers(data: &[u8]) -> Option<HeaderMap> {
         Some((HeaderName::from_bytes(name.as_bytes()).ok()?, value.ok()?))
     });
     Some(pairs.collect())
+}
+
+/// `codex.rate_limits` 事件改写成同名的响应头，额度照响应头读。
+fn limit_headers(data: &[u8]) -> Option<HeaderMap> {
+    let limits: Value = serde_json::from_slice(member(data, "rate_limits")?).ok()?;
+    let mut headers = HeaderMap::new();
+    for window in ["primary", "secondary"] {
+        for (field, suffix) in [("used_percent", "used-percent"), ("window_minutes", "window-minutes"), ("reset_at", "reset-at")] {
+            let Some(number) = limits[window][field].as_number() else { continue };
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(format!("x-codex-{window}-{suffix}").as_bytes()),
+                HeaderValue::from_str(&number.to_string()),
+            ) {
+                headers.insert(name, value);
+            }
+        }
+    }
+    Some(headers)
 }
 
 /// 非流式正文留给写线程的部分，以及是不是不完整。不长的顺手拼成一段。
