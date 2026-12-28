@@ -1,9 +1,9 @@
 [package]
-name = "ft-bodies"
+name = "turnstate"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../LICENSE"
-description = "保存失败请求的正文"
+description = "换账号时清掉上一家的会话状态"
 
 [lib]
 doctest = false
@@ -14,5 +14,4 @@ bench = false
 dll = []
 
 [dependencies]
-elaina-plugin = { path = "../../sdk", features = ["xpress"] }
-serde_json = "1"
+elaina-plugin = { path = "../../sdk" }

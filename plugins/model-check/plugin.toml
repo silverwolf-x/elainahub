@@ -1,4 +1,4 @@
-id = "ft-model-check"
+id = "model-check"
 version = "0.1.0"
 order = 720
 group = "detect"
@@ -50,11 +50,11 @@ SELECT * FROM (SELECT c.seq, coalesce(f.verdict, CASE c.seen WHEN 1 THEN 'no_evi
   coalesce(json_extract(f.detail, '$.sent'), json_extract(f.detail, '$.from')) AS sent,
   coalesce(json_extract(f.detail, '$.reported'), json_extract(f.detail, '$.to')) AS reported
 FROM ft_model_check c LEFT JOIN ft_findings f ON f.sample_request = c.request_id AND f.sample_seq = c.seq
-  AND f.detector = 'ft-model-check' AND f.version = c.version AND f.verdict <> 'signal'
+  AND f.detector = 'model-check' AND f.version = c.version AND f.verdict <> 'signal'
 WHERE c.time_ms = (?1 >> 10) AND c.request_id = ?1
 UNION ALL
 SELECT sample_seq, verdict, json_extract(detail, '$.kind'), NULL, json_extract(detail, '$.detail')
-FROM ft_findings WHERE sample_request = ?1 AND detector = 'ft-model-check' AND verdict = 'signal'
+FROM ft_findings WHERE sample_request = ?1 AND detector = 'model-check' AND verdict = 'signal'
 ) ORDER BY seq, verdict = 'signal', field"""
 columns = [
     { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
@@ -75,7 +75,7 @@ SELECT created_ms AS time, verdict,
   (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel,
   (SELECT name FROM label WHERE kind = 1 AND label.id = account_id) AS account,
   CAST(sample_request AS TEXT) AS request
-FROM ft_findings WHERE detector = 'ft-model-check' AND created_ms >= ?2 ORDER BY created_ms DESC, id DESC LIMIT 200"""
+FROM ft_findings WHERE detector = 'model-check' AND created_ms >= ?2 ORDER BY created_ms DESC, id DESC LIMIT 200"""
 columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
     { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { mismatch = { zh = "上游回报的和请求不同", en = "Upstream reported something different" }, declared_fallback = { zh = "上游声明了回退", en = "Upstream declared a fallback" }, signal = { zh = "客户端换了模型", en = "Client changed the model" }, no_evidence = { zh = "未见证据（不代表没有降级）", en = "No evidence (does not rule out a downgrade)" }, insufficient = { zh = "数据不足", en = "Not enough data" } } },

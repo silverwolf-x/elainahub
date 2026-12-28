@@ -64,7 +64,7 @@ NSH 约占从零编译的四分之三。更早的记录里有“发布版 exe 10
 | 4 | CI 按改动分流，仍是一个任务；只动 `ui/` 时不恢复 Rust 缓存、不跑 cargo，打包步骤设 `CARGO=none` | 界面 PR 约 30 秒 [估计] | 产物保留从 7 天改 30 天，本机测试脚本要拼两半 | 93 的 PR 1 |
 | 5 | 面板换成 `elainahub-tray.exe`，删掉三个 nsh 包和 `"z"` 设置 | 网关不编 NSH；依赖包约 264 → 约 107（推算）；缓存估计减半，每个 PR 约省 13 秒 [估计] | 用户：便携包 5.4 MB → 约 23 MB [估计]；两个程序 | 93 的 PR 2 |
 | 6 | secrets、dll、disk、upstream 4 个文件改用 windows-sys（只有声明，编得快） | 这时才真能省下 windows 的 29.6 秒 | 改代码 | B |
-| 7 | 删 `plugins/ft-cost/build.rs` | 约 1 秒（推算） | 价表改由 cost 测试检查 | C |
+| 7 | 删 `plugins/cost/build.rs` | 约 1 秒（推算） | 价表改由 cost 测试检查 | C |
 | 8 | 翻译插件的写出函数从泛型改成 dyn | 约 1 秒，主要省发布版（推算） | 无 | G |
 | 9 | 依赖开关不随手改，改就攒成一批 | 避免多约 42 秒 | 无 | 规矩 |
 | 不做 | 把网关再拆成多个包 | 只省几秒 | accounts、discover、proxy 互相咬住，要先断开 | |
@@ -164,8 +164,8 @@ O(…) 表示量变大时时间怎么涨。O(1) 是不管多大都一样快，O(
 | 头去重编号 | O(H)，每个头分配一次 | 命中时不分配 | 先查再插 | 已做 |
 | 写一批，writer.rs | O(批内行数×log R) | 同 | 无 | 已最优 |
 | 推给页面前查花费 | 每条查一次 | 一批一次 | 合并编号 | 值，只在页面开着时 |
-| 计价，ft-cost | 每次尝试按主键查一次 | 同 | 无 | 已最优 |
-| 存失败正文，ft-bodies | O(正文长) | 同 | 无 | 已最优 |
+| 计价，cost | 每次尝试按主键查一次 | 同 | 无 | 已最优 |
+| 存失败正文，bodies | O(正文长) | 同 | 无 | 已最优 |
 | 其他记账插件 | 每次尝试 O(1) | 同 | 无 | 已最优 |
 
 #### 1.6.4 定时任务
@@ -180,7 +180,7 @@ O(…) 表示量变大时时间怎么涨。O(1) 是不管多大都一样快，O(
 | 健康、余额、用量巡检 | 2 秒 | O(A) | O(到期数) | 算好下次时间再睡 | 不值得，A 小 |
 | 刷新令牌 | 巡检 | O(A)，一个一个来，每个最长约 10 秒 | 并发 4 | 限制并发 | 导入时值，平时不急 |
 | 检查更新 | 600 秒 | 一个来源 | 几个来源取先到的 | 见更新的设计稿 | 已做 |
-| 正文总量裁剪，ft-bodies:109 | 60 秒，存过正文才做 | O(n log n)，n 是正文份数 | O(1)，超了才查 | 记住总字节数 | 值，n 可到几万 |
+| 正文总量裁剪，bodies:109 | 60 秒，存过正文才做 | O(n log n)，n 是正文份数 | O(1)，超了才查 | 记住总字节数 | 值，n 可到几万 |
 | 模型核对补判 | 60 秒 | O(每页 5000 行) | 同 | 无 | 已最优 |
 | 准确率插件看进行中 | 60 秒 | O(进行中) | 同 | 无 | 不改 |
 
@@ -238,7 +238,7 @@ O(…) 表示量变大时时间怎么涨。O(1) 是不管多大都一样快，O(
 
 - **测试太多：不对。** 只有 7 个：tests/ 下 5 个，translate 1 个，src/route.rs 1 个。低于你定的 10 个。行数偏长是真的，tests/cost.rs 有 591 行，consistency.rs 有 939 行。
 - **转发算法差：不对。** 请求体只扫一遍，流式数据原样转发不复制，鉴权是查一次表。这些已经到底了。
-- **插件太多拖慢编译：基本不对。** 23 个插件并行编，那次 PR 日志里只重编了 ft-cost 一个。插件多的坏处是手续，不是时间。
+- **插件太多拖慢编译：基本不对。** 23 个插件并行编，那次 PR 日志里只重编了 cost 一个。插件多的坏处是手续，不是时间。
 - **手写的 JSON 读取多余：大半不对。** 请求体扫描和翻译插件的手写解析有理由：边收边看、不建整棵树。只有 src/parse.rs 那套可以换成现成的。
 - **手写 HTTP 层多余：不对。** 代码用的是 hyper（Rust 最常用的 HTTP 库），自己写的是代理、内网拦截和错误翻译，hyper 不提供这些。
 - **文件夹太多：对一半。** src 只有 7 个目录。多的是 plugins/ 下 23 个和 docs/ 的 60 份文件。
@@ -279,7 +279,7 @@ examples/ 1 个文件                     删
 | elainahub（网关和 exe） | 测试和 exe 共用，一次只编一遍；不含任何界面库 |
 | elaina-plugin（sdk） | 插件和主程序的共同约定，很少变 |
 | translate | 7,054 行，最大的插件。单独编能并行，改它不重编别的插件 |
-| ft-cost | 算钱，有自己的表和价格源 |
+| cost | 算钱，有自己的表和价格源 |
 | 2 个默认不开的插件 | notify 随包发 DLL；sample 只给测试用 |
 | 其余 9 个内置插件 | 有真实逻辑和自己的开关，保持一个目录一个插件 |
 
@@ -297,7 +297,7 @@ examples/ 1 个文件                     删
 | ft-affinity | 185 | route.rs 的粘性会话 | 选路是基础部分；渠道已有 sticky 开关 | 留，加时长（已做，表在 src/sticky.rs） |
 | ft-quota-window | 102 | route.rs 的“余量优先” | 同上 | 留，四种策略都先避开（已做） |
 
-ft-turnstate 留着：它是 Codex 专用的头，和选路策略不是一回事。
+turnstate 留着：它是 Codex 专用的头，和选路策略不是一回事。
 
 ### 3.4 插件怎样少一点手续
 
@@ -358,7 +358,7 @@ flowchart LR
 | 进行中的请求 | 只有每账号计数 | live 在途表 | 不删，计数继续给选路用 |
 | 粘性会话 | 插件 ft-affinity | sticky.rs | 插件（已做） |
 | 每次尝试的事实 | attempt 和 ft_facts 两张表 | attempt | ft_facts |
-| 花费 | ft_cost 表 | ft-cost 插件 | 主程序里的表名 |
+| 花费 | ft_cost 表 | cost 插件 | 主程序里的表名 |
 
 ### 3.8 后面的功能接在哪，不加新层
 
@@ -386,7 +386,7 @@ flowchart LR
 | store.rs 的 Totals、stats、writer.rs 的 load_totals | 130 | 接口里的 p50/p99 网关耗时；页面没用 | 已做 |
 | 探测里的 quota（discover.rs、state.rs:18-24） | 35 | 无，添加渠道页 Add.tsx 显示探测到的余额，不能删 | 不删 |
 | config/upgrade.rs 升级部分、secrets 的 open_v1、测试里的升级段 | 230 | v0.1 用户不能自动升级 | 已做 |
-| plugins/ft-cost/build.rs | 22 | 编译时检查价表；改由 cost 测试检查 | 已做 |
+| plugins/cost/build.rs | 22 | 编译时检查价表；改由 cost 测试检查 | 已做 |
 | ft-headers、ft-empty-guard、ft-facts、ft-loss-report、ft-affinity、ft-quota-window 的外壳 | 717，搬走后净减约 350 | 无，功能并进主程序 | 并（ft-loss-report 已并进 translate；ft-affinity、ft-quota-window、ft-empty-guard 已并进核心） |
 | 渠道权重和渠道优先级（已做） | 60 | 加权轮询；你说过不要 | 删 |
 | 插件里的重复小工具：读设置、读流、取错误信息、取前 200 字 | 170 | 无 | 并进 sdk |
@@ -429,7 +429,7 @@ flowchart LR
 | 功能计划 01 到 17、51 到 74、nsh-ui | 1,987 | | 留。被合并的 6 个插件，对应计划一起合并。已做：删 62、64、65、67、68、72、74（没有对应插件） |
 | examples/detector.py | 25 | 一个外部脚本示例 | 删，已做 |
 | installer/ChineseSimplified.isl | 418 | | 留，第三方中文语言文件 |
-| assets/prices.json | 207 | | 留，断网时用 |
+| prices.json | 207 | | 留，断网时用 |
 | channels/ 12 个 | 214 | | 留，加厂商只要加一个文件 |
 
 按项目规则，只改文档的 PR 进不了 main，所以这些删除跟着功能 PR 走。
@@ -457,7 +457,7 @@ flowchart LR
 | 5 | plugins/codex-guard/src/lib.rs:406 | 选了 audio、top_p、audio，同一检测发两次、花两次钱 | 是；只在接口传重复值时 | 中 | 去重前先排序，或用集合 |
 | 6 | src/store.rs:370-383 | 写入等 10 秒报失败，其实还在排队，稍后照样写。再点一次就记两遍 | 是 | 中 | 超时后标记作废，执行前检查 |
 | 7 | src/oauth.rs:425、accounts.rs:965 | 查订阅失败一次，到期时间和重置券就被清空，没有提示 | 是 | 中 | 失败时保留旧值并显示原因 |
-| 8 | plugins/ft-model-check/src/lib.rs:261 | 有一行读不懂，补判永远停在原地，每分钟报错 | 是，要有坏行才触发 | 中 | 记下坏行，游标照样前进 |
+| 8 | plugins/model-check/src/lib.rs:261 | 有一行读不懂，补判永远停在原地，每分钟报错 | 是，要有坏行才触发 | 中 | 记下坏行，游标照样前进 |
 | 9 | src/store/writer.rs:968-975 | 数据库重连时批里有旧插件集，旧的顶掉新的 | 是，少见 | 中 | 循环里只建表，不改当前插件集 |
 | 10 | src/plugins/mod.rs:645 | 必须拦下的请求在途超过 64 个，最旧的故障被挤掉，请求照发 | 部分：上限属实，后果没走完 | 中 | 故障跟着请求走，不放公共队列 |
 | 11 | src/ui/requests.js:43 | 列表停在下面挂一天，内存一直涨 | 是 | 中 | 滚动时也裁到 5000 |
@@ -470,7 +470,7 @@ flowchart LR
 | 18 | src/admin/trial.rs:88 | 关掉计价后，每次试发白等 1 秒 | 是 | 低 | 没开就直接返回 |
 | 19 | src/main.rs:171 | 每次启动清空 panel.log，上次崩溃的原因没了 | 是 | 低 | 追加写，超过大小再换 |
 | 20 | src/balance.rs:128 | 站点改了额度换算，要重启才生效 | 是 | 低 | 加有效期。已做（代码里已有一小时有效期） |
-| 21 | codex-guard:104 和 ft-model-check/names.rs:53 | 同一个名字，一个说一致，一个说不一致 | 是 | 低 | 用同一个函数 |
+| 21 | codex-guard:104 和 model-check/names.rs:53 | 同一个名字，一个说一致，一个说不一致 | 是 | 低 | 用同一个函数 |
 | 22 | src/config/file.rs:185 | 读不了备份目录时当作没有备份，也不说原因 | 是；会提示配置有错，不会覆盖原文件 | 低 | 把读目录的错误写进提示 |
 | 23 | plugins/replay/src/lib.rs:143、217 | 头读不懂时悄悄当成空；两个标签页会互相取消待确认 | 是 | 低 | 报错；先比对再取走 |
 | 24 | src/accounts/refresh.rs:156 | 刷新中途异常，一直显示“刷新中” | 部分：没有保护属实，触发没证实 | 低 | 用离开时自动复位的守卫 |
@@ -478,7 +478,7 @@ flowchart LR
 | 26 | src/proxy.rs:838 | 非流式回复超过 32 MiB，用量可能记不到 | 部分 | 低 | 记为“用量不明”并提示 |
 | 27 | src/upstream.rs:513 | 走代理时不查域名解析结果，可能连到本机服务 | 部分 | 低 | 直连才能保证；在设置里写明 |
 | 28 | translate/src/lib.rs:160 | 流里某个事件坏了，只记一笔就继续，回答可能缺字 | 是，后果没构造 | 低 | 丢的是正文时把请求标成不完整 |
-| 29 | ft-bodies/src/lib.rs:70 | 去重编号的算法可能随 Rust 版本变，升级后多占空间 | 部分 | 低 | 换固定算法 |
+| 29 | bodies/src/lib.rs:70 | 去重编号的算法可能随 Rust 版本变，升级后多占空间 | 部分 | 低 | 换固定算法 |
 | 30 | tests/flow.rs:233、tests/config.rs:93 | 测试把文件写到系统临时目录，违反项目规则 | 是，config.rs 那处评审漏了 | 低 | 改用已有的 tmp() |
 
 静默吞掉的错误：第 7、22、23 条，修的时候要让它显示出来。
@@ -500,7 +500,7 @@ flowchart LR
 |---|---|---|---|---|---|---|
 | A | 修丢钱、丢状态、泄漏：缺陷 1～9、12、18、19 | rules proxy accounts oauth store 三个插件 | ＋120 | 低 | 无 | Sonnet ×3，按目录分 |
 | B | 网关换 windows-sys；测试搬出库（app 包可以不拆） | Cargo.toml lib tests check.sh secrets dll disk upstream | ±0 | 中 | A | Opus ×1，Sonnet ×1 |
-| C | 删没人用的：Totals、quota、ft-cost/build.rs、fallback、重复工具、过程文档、示例 | store discover state upstream docs | 代码 －300，文档 －4,150 | 低 | A | Sonnet ×1，Haiku ×1 |
+| C | 删没人用的：Totals、quota、cost/build.rs、fallback、重复工具、过程文档、示例 | store discover state upstream docs | 代码 －300，文档 －4,150 | 低 | A | Sonnet ×1，Haiku ×1 |
 | D | 选路重做：渠道内优先级、四种策略、去权重、路由表共用、粘性、并入三个插件（已做） | route config types | －100 | 高 | B | Opus ×1 |
 | E（已做：replay_of、ft-facts、ft-headers；其余见各项） | 事实进主表：强度、档位、协议、账号名；并入 ft-facts、ft-loss-report、ft-headers、ft-empty-guard | store writer query redact plugins | －250 | 高，动数据库 | B、C | Opus ×1 |
 | F | 在途表和四种推送（已做，未编译）；账号版本号 | admin/live relay server accounts | ＋200 | 中 | B | Opus ×1 |
@@ -521,7 +521,7 @@ flowchart LR
 - **B** 先搬测试，再改 check.sh，再换 windows-sys。src/route.rs 的随机测试删掉，两条规则写进 flow.rs。查：全部测试；便携版能开网页和托盘；下一个普通 PR 的日志里，主程序库只出现一次“Compiling elainahub”。
 - **C** 先用 rg 确认没人用再删。改文档里的链接。查：全部测试；首页、渠道页能打开。
 - **D** 先写新类型和选择函数，再切换，再删旧的。不迁移旧配置。查：flow 测试加两条；用假的上游看四种策略的次序。
-- **E** 直接改表、删 ft_facts，库版本加一，旧库重建，不迁移。ft-model-check 和 ft-anchor 改读新列。外部脚本用的 /api/facts 保持同样的字段。查：cost、plugin 测试。
+- **E** 直接改表、删 ft_facts，库版本加一，旧库重建，不迁移。model-check 和 ft-anchor 改读新列。外部脚本用的 /api/facts 保持同样的字段。查：cost、plugin 测试。
 - **F** 编号在开始时就定下，完成时用同一个编号。新打开的页面先拿到全部在途。查：本机假上游慢慢回复，页面依次出现开始、首字、完成；断开后在途表为空。
 - **G** 翻译一致性测试兜底。没改动的请求，输出必须和输入逐字节相同（模型名除外）。
 - **H** 脱敏改动先用旧实现当对照，拿几百段带转义的文字比较结果，脚本用完删。
@@ -555,7 +555,7 @@ flowchart LR
 ```
 
 - 第一批：A，带上存缓存的修复（check.sh）。93 的 PR 1 紧接着做。
-- 第二批：B、C、G 同时。B 动 Cargo.toml，C 和 G 不碰 Cargo.toml 的依赖段；ft-cost/build.rs 归 C。
+- 第二批：B、C、G 同时。B 动 Cargo.toml，C 和 G 不碰 Cargo.toml 的依赖段；cost/build.rs 归 C。
 - 第三批：D、E、F、H 同时。D 只动 route 和 config，E 只动 store，F 只动 live 和 relay，H 等 E 改完 redact 再合。
 - 新前端可以先做原型和假数据，不用等。接真数据等第三批。
 

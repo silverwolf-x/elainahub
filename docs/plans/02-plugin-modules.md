@@ -14,13 +14,13 @@
 | `ft-custom-tools` | 同上 | | 开 | 12 |
 | `ft-cache-marks` | 同上 | | 开 | 12 |
 | `ft-loss-report` | `translate` 上报，`ft-loss-report` 存表 | record | 开 | 12 |
-| `ft-scene` | 内置插件 | request | 开，规则为空 | 13 |
+| `scene` | 内置插件 | request | 开，规则为空 | 13 |
 | `ft-facts` | 内置插件；解析在核心 | record | 开 | 52 |
 | `ft-headers` | 内置插件；脱敏在核心 | record | 开 | 53 |
-| `ft-model-check` | 内置插件 | record | 开 | 54 |
-| `ft-turnstate` | 内置插件，`on_error = "fail"` | outbound、head | 开 | 55 |
-| `ft-cost` | 内置插件 | record | 开 | 58 |
-| `ft-bodies` | 内置插件，`needs = ["body"]` | record | 开 | 59 |
+| `model-check` | 内置插件 | record | 开 | 54 |
+| `turnstate` | 内置插件，`on_error = "fail"` | outbound、head | 开 | 55 |
+| `cost` | 内置插件 | record | 开 | 58 |
+| `bodies` | 内置插件，`needs = ["body"]` | record | 开 | 59 |
 | `ft-limits` | 核心（账号字段 `concurrency`、`rpm`） | | 不限 | 06 |
 | `ft-key-budget` | 内置插件 | request、record | 关 | 14 |
 | `ft-fingerprint` | 已删 | 无 | 无 | 66 |

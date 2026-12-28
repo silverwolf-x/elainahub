@@ -307,8 +307,8 @@ fn failover_stream_usage_and_restart() {
         for login in ["chatgpt-account-id", "oauth-"] {
             assert!(!seen.iter().any(|s| s.headers.contains(login)), "{login}");
         }
-        // 编译进了 ft-turnstate，来历不明的状态第一次就不带。
-        assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "ft-turnstate")));
+        // 编译进了 turnstate，来历不明的状态第一次就不带。
+        assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "turnstate")));
         assert!(!seen[1].headers.contains("x-codex-turn-state"));
         assert!(seen[1].headers.contains("context-1m"));
     }

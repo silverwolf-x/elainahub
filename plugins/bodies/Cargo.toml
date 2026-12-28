@@ -1,9 +1,9 @@
 [package]
-name = "ft-model-check"
+name = "bodies"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../LICENSE"
-description = "比对发出的和上游报告的模型、强度、档位"
+description = "保存失败请求的正文"
 
 [lib]
 doctest = false
@@ -14,5 +14,5 @@ bench = false
 dll = []
 
 [dependencies]
-elaina-plugin = { path = "../../sdk" }
+elaina-plugin = { path = "../../sdk", features = ["xpress"] }
 serde_json = "1"

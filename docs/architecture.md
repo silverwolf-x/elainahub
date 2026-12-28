@@ -58,7 +58,7 @@ flowchart LR
 | `config.toml` | 唯一的配置来源，可手改，可用 git 管理 |
 | `secrets.enc` | 加密的密钥 |
 | `telemetry.db` | 请求日志、用量、往返头、事实、花费。删掉仍能启动 |
-| `bodies.db` | 失败请求的正文，由 `ft-bodies` 使用。随时可删 |
+| `bodies.db` | 失败请求的正文，由 `bodies` 使用。随时可删 |
 
 不依赖 Postgres、Redis、Node 或 Python。
 
@@ -144,16 +144,16 @@ flowchart TB
 
 | 你想改 | 只动 | 不受影响 |
 |---|---|---|
-| 降智的判断方法 | `features/ft-model-check`，或新建一个检测模块，或写一个外部脚本 | 转发、日志、其他检测 |
+| 降智的判断方法 | `features/model-check`，或新建一个检测模块，或写一个外部脚本 | 转发、日志、其他检测 |
 | 记录哪些头、存多久 | 主程序的 `src/redact.rs` 和配置 `[headers]` | 用量、花费、转发 |
 | 新增一家渠道 | `channels/` 里加一个 TOML 文件 | 全部代码 |
 | 新增一种 agent | `features/agent-名字` | 其他 agent |
 | 换掉协议转换库 | `features/translate-respan` | 同协议直通、路由 |
 | 某一处转换细节 | 对应的 `ft-` 模块，例如签名、推理回传 | 其他转换 |
-| 会话粘性、场景规则 | `src/sticky.rs`、`ft-scene` | 故障转移 |
+| 会话粘性、场景规则 | `src/sticky.rs`、`scene` | 故障转移 |
 | 重试与冷却规则 | `crates/elaina-route` 的判定表 | 所有功能模块 |
 | 写库速度 | `crates/elaina-store` | 所有表的定义 |
-| 价格算法 | `features/ft-cost` | 用量数据 |
+| 价格算法 | `features/cost` | 用量数据 |
 | 界面 | `ui/`（NSH TSX，一份源码出网页和托盘面板，面板是单独的进程） | 网关本身 |
 | 编译参数、内存分配器 | 根 `Cargo.toml`、`apps/elainahub/src/alloc.rs` | 全部模块 |
 
@@ -209,7 +209,7 @@ pub struct Parts {
     pub agent: Option<Arc<dyn AgentProfile>>,               // agent-*
     pub credential: Option<Arc<dyn CredentialSource>>,      // cred-*
     pub translator: Option<Arc<dyn Translator>>,            // translate-*，同时只能启用一个
-    pub detector: Option<Arc<dyn Detector>>,                // ft-model-check 等
+    pub detector: Option<Arc<dyn Detector>>,                // model-check 等
     pub facts: Option<Arc<dyn FactSource>>,                 // 核心的事实记录
     pub findings: Option<Arc<dyn FindingSink>>,             // 核心的事实记录
     pub view: Option<Arc<dyn FeatureView>>,                 // 把自己的数据交给管理 API
@@ -344,7 +344,7 @@ pub struct UsageDelta {
 
 ```rust
 pub trait Table: Send {
-    fn database(&self) -> Database { Database::Telemetry }       // ft-bodies 返回 Bodies
+    fn database(&self) -> Database { Database::Telemetry }       // bodies 返回 Bodies
     fn migrate(&self, tx: &Tx, from: u32) -> Result<u32, StoreError>;
     fn write(&mut self, tx: &Tx, r: &RequestRecord) -> Result<(), StoreError>;
     /// 小时汇总。队列满、明细被丢弃时也会调用，所以花费不会漏。
@@ -372,8 +372,8 @@ impl StoreHandle {
 ### 6.3 每个功能的清单文件
 
 ```toml
-# features/ft-model-check/feature.toml
-id = "ft-model-check"
+# features/model-check/feature.toml
+id = "model-check"
 summary = "核对回复里的模型名"
 group = "降智"
 release = "v0.1"
@@ -585,11 +585,11 @@ pub enum Principal { Client(ClientId), Admin, Detector(ClientId) }
 几件容易没人负责的事，归属如下：
 
 - 各协议的错误正文、流内错误事件和保活由 `elaina-wire` 编码，直通和转换共用。
-- 请求体扫描由 `elaina-relay` 执行，场景规则在 `ft-scene`。server 只负责鉴权、拆凭据和 HTTP。
+- 请求体扫描由 `elaina-relay` 执行，场景规则在 `scene`。server 只负责鉴权、拆凭据和 HTTP。
 - Gemini 的网址由 server 解析成 `Inbound`，由 `elaina-wire` 改写。去掉任何 agent 模块，四种协议的入口都还在。
 - 结束事件到达后，客户端立即收到，relay 再读上游至多 1 秒（`tail_wait_ms`），接住晚到的用量，然后才调用 `done`。做法来自 axonhub。
 - R41 的“剥离加密推理内容”由 `elaina-wire` 实现。
-- `ModelCaps`（上下文长度、最大输出、是否支持工具等）来自模型目录 `assets/models.json`，`config.toml` 可以覆盖。目录归核心，去掉 `ft-cost` 不影响它。
+- `ModelCaps`（上下文长度、最大输出、是否支持工具等）来自模型目录 `assets/models.json`，`config.toml` 可以覆盖。目录归核心，去掉 `cost` 不影响它。
 
 `Route2` 是一对协议：客户端说的和上游说的。用量总是在转换**之前**按上游协议提取，这样转换库算错也不影响账目。
 
@@ -634,7 +634,7 @@ pub trait FeatureRegistry: Send + Sync {
 /// 检测器。无 IO，不读时钟，看不到请求正文。
 pub trait Detector: Send + Sync {
     fn id(&self) -> (&'static str, u32);                         // 名字和版本
-    fn needs(&self) -> &'static [&'static str] { &[] }           // 还要哪些功能的数据，例如 ["ft-model-check"]
+    fn needs(&self) -> &'static [&'static str] { &[] }           // 还要哪些功能的数据，例如 ["model-check"]
     /// state 由核心保存。重启后接着算，不用从头重放。
     fn scan(&self, rows: &[FactRow], state: &mut Vec<u8>) -> Vec<Finding>;
 }
@@ -790,9 +790,9 @@ Go 和 Rust 的网关都出过请求体堆积导致的内存事故（CLIProxyAPI
 
 绑定表的键包含公开模型名，保留 1 小时，最多 10,000 条，请求成功后才写入。
 
-### 10.4 场景路由（`ft-scene`）
+### 10.4 场景路由（`scene`）
 
-请求类别由主程序认出，`ft-scene` 只负责“类别到模型”的映射。
+请求类别由主程序认出，`scene` 只负责“类别到模型”的映射。
 
 Claude Code 在设置 `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` 后，会用 `x-claude-code-request-class` 标明请求类别：`main`、`subagent`、`workflow`、`compaction`、`auxiliary`。我们按它路由。没有这个头时，压缩看正文的开头句子，再用 agent ID 判断是否子代理，再没有就走默认。
 
@@ -1058,7 +1058,7 @@ flowchart LR
         hk["核心：事实和往返头"]
     end
     hk -->|"入队"| db[("事实和头")]
-    db --> d1["ft-model-check<br/>模型不一致"]
+    db --> d1["model-check<br/>模型不一致"]
     db --> d3["你以后写的检测模块"]
     db -->|"GET /facts，检测密钥"| ext["外部检测程序<br/>Python、JS 都行"]
     fp["lm-detector<br/>主动指纹，手动运行"] -.->|"像普通客户端一样连网关"| hot
@@ -1085,7 +1085,7 @@ flowchart LR
 
 ### 14.3 先做的检测：模型不一致
 
-`ft-model-check` 比较网关实际发出的模型和服务器报告的模型。报告从三处读：响应头、流内的头、正文的首个和末个模型名。中转改了一处，另一处仍可能露出来。
+`model-check` 比较网关实际发出的模型和服务器报告的模型。报告从三处读：响应头、流内的头、正文的首个和末个模型名。中转改了一处，另一处仍可能露出来。
 
 - 不发额外请求，不看界面上选的模型。Codex 的标题任务本来就用小模型，只能逐请求比。
 - 只忽略大小写、路由前缀、日期后缀，和 `:free`、`:thinking` 这类路由标签。`:8b` 这样的大小标签要比较。其他别名由用户填写，不做模糊匹配。
@@ -1099,7 +1099,7 @@ flowchart LR
 | 做法 | 作用 | 归属 |
 |---|---|---|
 | 原样转发 | 保证网关自己不造成降级 | 核心 |
-| 换账号时清掉 `x-codex-turn-state` | 官方约定它不能跨轮次、跨账号使用 | 离开登录直通时由核心强制；多把密钥之间由 `ft-turnstate`。响应头和流内的值都认。不知道是谁签发的，一律删掉 |
+| 换账号时清掉 `x-codex-turn-state` | 官方约定它不能跨轮次、跨账号使用 | 离开登录直通时由核心强制；多把密钥之间由 `turnstate`。响应头和流内的值都认。不知道是谁签发的，一律删掉 |
 | 记录推理强度、档位、`top_p` | 能看出是客户端改了默认值，还是服务器变了 | 核心 |
 | 手动换上游 | 受限是账号级或中转级时有效 | 路由配置 |
 | 会话粘性 | 只为缓存命中，没有证据能防降智 | `src/sticky.rs` |
@@ -1248,7 +1248,7 @@ auth_header = "bearer"
 id = "a"
 secret = "secret:my-relay.a"
 
-[feature.ft-scene]                    # 每个功能一段，写法统一
+[feature.scene]                    # 每个功能一段，写法统一
 enabled = true
 rules = [{ class = "auxiliary", model = "cheap" }]   # 标题、摘要等小请求
 
@@ -1279,7 +1279,7 @@ keep_days = 14
 | `telemetry.db` | 可以 | WAL，`synchronous=NORMAL`，专用写线程 |
 | `bodies.db` | 可以 | 同上，可直接删文件 |
 
-保留：明细和事实 90 天，头 14 天，结论 1 年，小时汇总永久，正文 7 天且不超过 256 MiB。`ft-bodies` 只存**提交之前**就失败的请求，因为提交时请求体已经释放。它在 `attempt_end` 里留一个引用，提交后的断流不会经过这里。单个正文超过 1 MiB 时截断并标记。每小时小批删除，再做增量回收。**永不自动执行 VACUUM。**
+保留：明细和事实 90 天，头 14 天，结论 1 年，小时汇总永久，正文 7 天且不超过 256 MiB。`bodies` 只存**提交之前**就失败的请求，因为提交时请求体已经释放。它在 `attempt_end` 里留一个引用，提交后的断流不会经过这里。单个正文超过 1 MiB 时截断并标记。每小时小批删除，再做增量回收。**永不自动执行 VACUUM。**
 
 重启后只恢复**明确冷却**和停用状态。猜测出来的冷却直接丢弃，让上游重新得到机会。
 
@@ -1388,7 +1388,7 @@ CREATE TABLE ft_loss_report (
   losses TEXT NOT NULL CHECK (json_valid(losses)),
   PRIMARY KEY (request_id, seq)) WITHOUT ROWID;
 
--- ── ft-cost：价格与花费 ──
+-- ── cost：价格与花费 ──
 CREATE TABLE ft_cost_price (
   id INTEGER PRIMARY KEY, upstream TEXT NOT NULL, model TEXT NOT NULL,
   effective_from_ms INTEGER NOT NULL, source TEXT NOT NULL,
@@ -1405,7 +1405,7 @@ CREATE TABLE ft_cost_hourly (
   n_estimated INTEGER NOT NULL,         -- 明细丢失时分层价只能按基础价估
   PRIMARY KEY (hour, upstream, credential, model, client)) WITHOUT ROWID;
 
--- ── ft-bodies：单独的 bodies.db，同样先设 auto_vacuum 和 journal_mode ──
+-- ── bodies：单独的 bodies.db，同样先设 auto_vacuum 和 journal_mode ──
 CREATE TABLE body (
   id INTEGER PRIMARY KEY, request_id INTEGER NOT NULL, kind INTEGER NOT NULL,
   day INTEGER NOT NULL, state INTEGER NOT NULL, raw_len INTEGER NOT NULL,
@@ -1418,14 +1418,14 @@ CREATE INDEX body_day ON body (day);
 
 请求 ID 用 `毫秒 << 10`，不用 `<< 20`。后者超出 JavaScript 的安全整数，浏览器会显示错误的 ID。
 
-## 18. 价格与花费（`ft-cost`）
+## 18. 价格与花费（`cost`）
 
 - 网关每 24 小时直接下载 LiteLLM 的公开价表（gzip，带 ETag），插件在本机换算成精简的形状再存盘。中间没有工作流，也没有单独的分支。
 - 用 LiteLLM，因为只有它同时有 1 小时缓存写、各档位、低谷价和分层价。只收各家官方的现役文本模型，过了退役日的和过时的名字不收。
 - 和正在用的比，差十倍以上、变成 0、少了原来有的价，就沿用旧价，等用户确认。
 - 二进制内嵌一份，离线可用。`config.toml` 里的手写价格优先。
 - 金额用整数。未知价格显示“未定价”，不显示 0。
-- 计价在写线程上做，不占请求时间。去掉 `ft-cost` 后，用量照记，只是没有金额。
+- 计价在写线程上做，不占请求时间。去掉 `cost` 后，用量照记，只是没有金额。
 
 ## 19. 管理 API 与界面
 

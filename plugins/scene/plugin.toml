@@ -1,4 +1,4 @@
-id = "ft-scene"
+id = "scene"
 version = "0.1.0"
 order = 200
 group = "route"

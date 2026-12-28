@@ -1,9 +1,9 @@
 [package]
-name = "ft-scene"
+name = "cost"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../LICENSE"
-description = "按请求类别换模型"
+description = "按官方美元价算花费"
 
 [lib]
 doctest = false
@@ -14,5 +14,6 @@ bench = false
 dll = []
 
 [dependencies]
-elaina-plugin = { path = "../../sdk" }
+elaina-plugin = { path = "../../sdk", features = ["clock"] }
+serde = "1"
 serde_json = "1"

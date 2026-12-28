@@ -4,7 +4,7 @@
 ## 一、共识表
 | 功能 | 谁有 | 他们的叫法 | 我们现在 | 取不取 |
 |---|---|---|---|---|
-| 推理强度单独显示 | CCH 单列 claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:749；sub2api 单列 sub2api/frontend/src/views/admin/UsageView.vue:677；axonhub 模型下药丸 axonhub/frontend/src/features/requests/components/requests-columns.tsx:269；octopus 紫药丸 octopus/web/src/components/modules/log/Item.tsx:225 | 推理强度 sub2api/frontend/src/i18n/locales/zh/dashboard.ts:391 | 只在插件事实里 plugins/ft-model-check/src/lib.rs:39,86；列表没有 | 取，独立列：用户点名 |
+| 推理强度单独显示 | CCH 单列 claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:749；sub2api 单列 sub2api/frontend/src/views/admin/UsageView.vue:677；axonhub 模型下药丸 axonhub/frontend/src/features/requests/components/requests-columns.tsx:269；octopus 紫药丸 octopus/web/src/components/modules/log/Item.tsx:225 | 推理强度 sub2api/frontend/src/i18n/locales/zh/dashboard.ts:391 | 只在插件事实里 plugins/model-check/src/lib.rs:39,86；列表没有 | 取，独立列：用户点名 |
 | 流式类型 | sub2api sub2api/frontend/src/components/admin/usage/UsageTable.vue:752-765；axonhub axonhub/frontend/src/features/requests/components/requests-columns.tsx:172-178；new-api new-api/web/src/features/usage-logs/components/columns/common-logs-columns.tsx:707 | 流式/同步/WS | 只有 stream 布尔 src/types.rs:83 起的 RequestView | 取，独立列 |
 | 服务档（Fast） | sub2api 花费悬浮 UsageTable.vue:524；CCH 药丸 claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:1216-1242；magpie magpie/internal/gui/assets/plugins/usage/page.js:3134-3149 | Fast/Ultrafast/Flex/Standard dashboard.ts:456-459 | 尝试事实有 tier_sent src/types.rs:518 起，列表不返回 | 取，独立列，标准档留空 |
 | 客户端请求值→实发值 | sub2api UsageTable.vue:106-112；magpie magpie/internal/gui/assets/plugins/usage/page.js:3181-3185 | A → B / ↳ | 有 sent/reported 两值 src/types.rs:518 起 | 取，只在不同时显示箭头 |
@@ -58,7 +58,7 @@
 ## 四、需要的后端
 已有：protocol、channel、model、reported_model、status、attempts、stream、aborted/incomplete、gw/ttft/duration、usage(含缓存写与推理)、client、origin、replay_of、花费（src/types.rs:83 起；src/store/query.rs:19-23）。session、operation、agent、class 已落库（src/store/writer.rs:51-52），详情有（src/types.rs:821 起）。
 缺：
-1. 列表行的强度、档位：request 表无列（src/store/writer.rs:48-59）。现只在 ft-model-check 的 ft_facts（plugins/ft-model-check/src/lib.rs:86），插件可关，核心列表不能依赖它。建议 request 表加 effort_sent/effort_asked/tier_sent/tier_served。
+1. 列表行的强度、档位：request 表无列（src/store/writer.rs:48-59）。现只在 model-check 的 ft_facts（plugins/model-check/src/lib.rs:86），插件可关，核心列表不能依赖它。建议 request 表加 effort_sent/effort_asked/tier_sent/tier_served。
 2. 账号名：LIST 只 join 渠道（src/store/query.rs:19-23），request 有 account_id，再 join label kind=1。
 3. WebSocket：Transport 只有 Http/Sse（src/types.rs:479-483），没有 WS 转发；原型里的 WS 值要标“尚未支持”。
 4. 进行中状态：列表行没有该字段；src/admin/live.rs 本次没读，未核实。

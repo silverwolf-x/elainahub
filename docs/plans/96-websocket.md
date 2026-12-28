@@ -34,7 +34,7 @@ WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止�
 **错误** 流里的 `{"type":"error","status":…}` 要按状态码进判定表，和 HTTP 非 2xx 同一条路（AX:1493 会拍平嵌套错误【读】函数名）。
 **响应头** 101 的头是整条连接的，复用时是旧的。给客户端的头合成 200 + `text/event-stream`，去掉 `upgrade`、`connection`、`sec-websocket-*`（CPA 的 `stripWebsocketUpgradeResponseHeaders`【读】）。
 复用连接上的额度和 turn-state 从事件里来：CPR/websocket/exchange/reducer.rs:77-96 读 rate_limits 事件和元数据事件【读】匹配行。
-我们要把这两样交给额度记录和 `ft-turnstate`，事件的确切字段动手时照它核对。
+我们要把这两样交给额度记录和 `turnstate`，事件的确切字段动手时照它核对。
 **自己的头** 这几个握手头是协议要求的，不算“我们自己的头”；下游没带的身份头不补造。`OpenAI-Beta` 下游带了就用下游的。要用户知道。
 
 ## 3 记录

@@ -48,7 +48,7 @@
 正文重放：沿用性能分支的 `Upload`，收到的块保留引用。代价是请求正文在提交前一直占内存；性能分支「最后一个候选不保留」的优化在 `SameOnce`、`RefreshOnce` 还没用掉时不能启用。
 
 ## 会话状态隔离（v0.1 已核实的缺陷）
-同一请求换了账号，核心无条件删掉 `x-codex-turn-state`、`chatgpt-account-id` 和 `anthropic-beta` 里的 `oauth-` 项，再由新账号写入自己的。跨请求的隔离由 `ft-turnstate` 做（卡 55）。
+同一请求换了账号，核心无条件删掉 `x-codex-turn-state`、`chatgpt-account-id` 和 `anthropic-beta` 里的 `oauth-` 项，再由新账号写入自己的。跨请求的隔离由 `turnstate` 做（卡 55）。
 
 ## 冷却的三条细则（计划 10.5）
 同一冷却期内再失败不加重；恢复前发出的旧请求晚到不重新冷却（比较请求开始时间与 `cool_until`）；每请求最多 3 次猜测性惩罚。重启只恢复明确冷却，存 `health_state` 表。还剩 8 天以上的不恢复并删掉，那是当时电脑的时钟不对。

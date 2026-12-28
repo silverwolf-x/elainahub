@@ -1,4 +1,4 @@
-id = "ft-turnstate"
+id = "turnstate"
 version = "0.1.0"
 order = 400
 group = "route"

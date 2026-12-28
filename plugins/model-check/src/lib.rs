@@ -164,7 +164,7 @@ impl Check {
         let mut flags = 0;
         let finding = |verdict: Json, key: &str| {
             let mut all = json!({
-                "detector": "ft-model-check", "version": VERSION, "created_ms": fact.time_ms,
+                "detector": "model-check", "version": VERSION, "created_ms": fact.time_ms,
                 "channel_id": fact.channel, "account_id": fact.account, "model": fact.model,
                 "sample": [fact.request, fact.seq], "dedup_key": format!("{}:{}:{key}", fact.request, fact.seq),
             });
@@ -225,7 +225,7 @@ impl Check {
         let before = self.sessions.lock().unwrap_or_else(PoisonError::into_inner).changed(session, model);
         if let Some(before) = before.filter(|b| !same_model(b, model)) {
             let finding = json!({
-                "detector": "ft-model-check", "version": VERSION, "created_ms": request.id >> 10,
+                "detector": "model-check", "version": VERSION, "created_ms": request.id >> 10,
                 "channel_id": last.channel, "account_id": last.account, "model": model,
                 "verdict": "signal", "kind": "client_model_changed", "detail": format!("{before} → {model}"),
                 "sample": [request.id, last.seq], "dedup_key": format!("{session:016x}:{before}>{model}"),

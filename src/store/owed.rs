@@ -69,7 +69,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed) -> Result<(), DbError> {
     if !matches!(p.operation, operation::GENERATE | operation::COMPACT) {
         return Ok(());
     }
-    // 失败又没报用量的不计费，和 `ft-cost` 一样。
+    // 失败又没报用量的不计费，和 `cost` 一样。
     let billed = |t: &&ParsedTry| t.usage_state != UsageState::Missing || (200..300).contains(&t.status);
     p.tries.iter().filter(billed).try_for_each(|t| {
         let owed = Owed {

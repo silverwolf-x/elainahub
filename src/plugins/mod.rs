@@ -51,7 +51,7 @@ pub use registry::BUILTIN;
 pub const PIN: &str = "sha256";
 
 /// 管价格的插件。
-pub(crate) const PRICES: &str = "ft-cost";
+pub(crate) const PRICES: &str = "cost";
 
 /// 事件列表的长度。
 const EVENTS: usize = 200;

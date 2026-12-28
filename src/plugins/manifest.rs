@@ -278,7 +278,7 @@ impl Manifest {
 
     fn check(&mut self) -> Result<(), String> {
         let id = &self.id;
-        if !is_name(&id.replace('-', "_")) || id.contains('_') || TAKEN.contains(&id.trim_start_matches("ft-")) {
+        if !is_name(&id.replace('-', "_")) || id.contains('_') || TAKEN.contains(&id.as_str()) {
             return Err(coded(Said::new("error.plugin.bad_id").with("id", id.as_str())));
         }
         for setting in &self.settings {
@@ -300,7 +300,7 @@ impl Manifest {
             let (from, to) = text.split_once('>').ok_or_else(|| coded(Said::new("error.plugin.converts").with("text", text.as_str())))?;
             self.pairs.push((protocol(from)?, protocol(to)?));
         }
-        let base = format!("ft_{}", id.strip_prefix("ft-").unwrap_or(id).replace('-', "_"));
+        let base = format!("ft_{}", id.replace('-', "_"));
         for table in &mut self.tables {
             table.full = if table.name.is_empty() { base.clone() } else { format!("{base}_{}", table.name) };
             let names: Vec<&str> = table.columns().map(|(name, _)| name).collect();

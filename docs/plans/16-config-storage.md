@@ -39,7 +39,7 @@ secret = "secret:account.7"
 name = "cheap"
 [[model.tier]]
 targets = [{ upstream = 1, model = "claude-haiku-x", weight = 1 }]
-[feature.ft-cost]
+[feature.cost]
 enabled = true
 ```
 用数字编号寻址，改名不影响日志和绑定。发现结果（端点、模型列表、余额）是缓存不是配置，放 `discovery.json`，删掉会重新探测。

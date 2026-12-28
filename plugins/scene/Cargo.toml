@@ -1,9 +1,9 @@
 [package]
-name = "ft-turnstate"
+name = "scene"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../LICENSE"
-description = "换账号时清掉上一家的会话状态"
+description = "按请求类别换模型"
 
 [lib]
 doctest = false
@@ -15,3 +15,4 @@ dll = []
 
 [dependencies]
 elaina-plugin = { path = "../../sdk" }
+serde_json = "1"

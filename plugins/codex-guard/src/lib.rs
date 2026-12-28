@@ -3,8 +3,8 @@
 //! 选路时只查一份避开名单，O(候选数 × 名单长度)；其余都在写日志的线程和后台。
 mod answer;
 mod rules;
-// 和 ft-model-check 用同一个判断，两边的结论才一致。
-#[path = "../../ft-model-check/src/same.rs"]
+// 和 model-check 用同一个判断，两边的结论才一致。
+#[path = "../../model-check/src/same.rs"]
 mod same;
 mod state;
 

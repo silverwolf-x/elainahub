@@ -48,7 +48,7 @@
 | 请求头对比 | 四份都已分开存（`src/admin/query.rs:114-117`） | 已做：网页自己比出改、加、删，详情里排第一段 |
 | 接口转换 | 转换已有，请求记录里看不到上游接口 | 记下上游实际用的接口，能按“已转换”筛选 |
 | 事实和头进核心 | ft-facts、ft-headers 两个插件 | 已做：事实是 `attempt` 表的列（库版本 5），头的设置是配置 `[headers]`，`replay_of` 删掉；未编译 |
-| 强度、档位 | 只在可关掉的 `ft-model-check` 里 | 写进请求表，要的和实发的都存 |
+| 强度、档位 | 只在可关掉的 `model-check` 里 | 写进请求表，要的和实发的都存 |
 | 列表 | 没有账号名，筛选项少 | 加账号名；按时间、类型、强度、档位、接口、账号筛选和排序；汇总跟着筛选走 |
 
 ## 请求接口
@@ -141,7 +141,7 @@ type Stats = {                         // 全部符合条件的，不看 before 
 |---|---|---|
 | `requests` | 库里在用的页减去下面两项，所以含请求和尝试记录、小时汇总、插件的表、索引和页内开销 | 删请求、尝试和头。汇总和插件的行不删 |
 | `headers` | 头和头字典的内容长度，不含页开销 | 删头 |
-| `bodies` | `ft_bodies.data` 的长度，不含页开销 | 用插件的按钮 `POST /api/plugins/ft-bodies/action/clear` |
+| `bodies` | `ft_bodies.data` 的长度，不含页开销 | 用插件的按钮 `POST /api/plugins/bodies/action/clear` |
 | `logs` | `elainahub.log`、`elainahub.log.1` | 只删 `elainahub.log.1` |
 | `backups` | 改名留存的 `*.bad` | 全删 |
 | `config_backups` | `config.*`，不含 `config.json` | 不清 |

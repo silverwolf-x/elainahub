@@ -1,4 +1,4 @@
-//! 把中转起的模型名归到官方名。官方名来自插件的 `models()`（`ft-cost` 的价表），这里不另存名字。
+//! 把中转起的模型名归到官方名。官方名来自插件的 `models()`（`cost` 的价表），这里不另存名字。
 //! 建配置快照时归好类，请求路径上只查表。规则见 docs/plans/13-models.md。
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;

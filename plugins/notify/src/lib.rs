@@ -94,11 +94,11 @@ impl Notify {
         out.notify(&elaina_plugin::said!("model_failed", model = model).to_string(), &text);
     }
 
-    /// 读 ft-model-check 刚写下的结论。O(这个请求的结论数)，走索引。
+    /// 读 model-check 刚写下的结论。O(这个请求的结论数)，走索引。
     fn changed(&self, view: &RecordView<'_>, now: i64, out: &Out) -> Result<(), String> {
         const SQL: &str =
             "SELECT channel_id, account_id, json_extract(detail, '$.sent'), json_extract(detail, '$.reported')
-            FROM ft_findings WHERE sample_request = ?1 AND detector = 'ft-model-check' AND verdict = 'mismatch'
+            FROM ft_findings WHERE sample_request = ?1 AND detector = 'model-check' AND verdict = 'mismatch'
             AND json_extract(detail, '$.field') LIKE 'model%'";
         let mut found = Vec::new();
         self.host.select(SQL, &[view.request.id.into()], |row| {

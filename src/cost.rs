@@ -1,4 +1,4 @@
-//! 花费。钱由 `ft-cost` 插件算好，存在它自己的表里；主程序只在这里读那几张表，管理接口和托盘面板都从这里拿。
+//! 花费。钱由 `cost` 插件算好，存在它自己的表里；主程序只在这里读那几张表，管理接口和托盘面板都从这里拿。
 //! 插件没开或表还没建时，金额是空的，状态是 `off`，不算出错。
 //! 开着却出错没算成的，记在主程序的 `unbilled` 里，算作没有价格。
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use crate::types::{RequestView, UsageBy, UsageRow};
 
 const HOUR_MS: i64 = 3_600_000;
 const NANO: f64 = 1e9;
-/// `ft_cost` 的 `state`，含义见 `ft-cost` 的清单。
+/// `ft_cost` 的 `state`，含义见 `cost` 的清单。
 const PARTIAL: i64 = 1;
 const UNPRICED: i64 = 2;
 const UNKNOWN: i64 = 3;

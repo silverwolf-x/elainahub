@@ -1,4 +1,4 @@
-id = "ft-cost"
+id = "cost"
 version = "0.1.0"
 order = 90
 group = "cost"
@@ -40,7 +40,7 @@ how = { zh = "思路", en = "Idea" }
 repo = "https://github.com/BerriAI/litellm"
 path = "model_prices_and_context_window.json"
 license = "MIT"
-how = { zh = "价格数据，每天直接下载；assets/prices.json 是断网时用的", en = "Price data, downloaded daily; assets/prices.json is the offline fallback" }
+how = { zh = "价格数据，每天直接下载；prices.json 是断网时用的", en = "Price data, downloaded daily; prices.json is the offline fallback" }
 
 # 直接取 LiteLLM 的公开价表，src/litellm.rs 换算。
 [[feed]]

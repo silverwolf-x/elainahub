@@ -63,11 +63,11 @@ magpie 按提示词认。系统提示在前 2048 字节内匹配，或最后一�
 
 1. 转换会丢 compaction_trigger。plugins/translate/src/responses.rs 只拦密文项（:222-224），trigger 落到 :226-228 记成 loss 就继续。转给别家时变成普通一轮，客户端拿不到 compaction 项。读码推断，没实跑。
 2. 只认头。agent-codex/src/lib.rs:71-76、agent-claude-code/src/lib.rs:49-55。src、plugins、sdk 里搜 compaction_trigger 没有命中。src/proxy.rs:104-112 只认 /compact 路径。Codex 元数据不完整就丢弃（agent-codex :72），v2 压缩会漏。
-3. 其他客户端全是 UNKNOWN。后果：ft-model-check/src/lib.rs:220 把 UNKNOWN 当主对话，压缩换小模型会报"会话换了模型"；ft-scene 的"压缩用哪个模型"（plugin.toml:29-33）不生效。
+3. 其他客户端全是 UNKNOWN。后果：model-check/src/lib.rs:220 把 UNKNOWN 当主对话，压缩换小模型会报"会话换了模型"；scene 的"压缩用哪个模型"（plugin.toml:29-33）不生效。
 4. 记录里的 kind 只来自头（src/parse.rs:407-412,509），不是识别出的类别。
 5. src/ui/requests.js:140-151 的行里没看到压缩标记和前后对比；src/ui 没有会话页。
 6. 成败只看通用结果，没查 v2 回复里有没有 compaction 项（magpie gathered.go:71、sub2api 探测会查）。
-7. ft-scene 换压缩模型会丢提示词缓存（bifrost 的理由，complexitysession.go:38-41）。默认空，没问题。
+7. scene 换压缩模型会丢提示词缓存（bifrost 的理由，complexitysession.go:38-41）。默认空，没问题。
 
 ## 结论三：建议（按价值）
 

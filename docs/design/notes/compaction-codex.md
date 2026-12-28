@@ -44,8 +44,8 @@
 
 已有：
 - `/compact` 路径记为 COMPACT（src/proxy.rs:104-108）。
-- 请求分类（plugins/agent-codex/src/lib.rs:74-81），场景标签（plugins/ft-facts/src/lib.rs:15、plugins/ft-scene/src/lib.rs:10）。
-- 计价覆盖 COMPACT（plugins/ft-cost/src/lib.rs:367）。用量从 `usage` 读（src/parse.rs:309,321-343）。
+- 请求分类（plugins/agent-codex/src/lib.rs:74-81），场景标签（plugins/ft-facts/src/lib.rs:15、plugins/scene/src/lib.rs:10）。
+- 计价覆盖 COMPACT（plugins/cost/src/lib.rs:367）。用量从 `usage` 读（src/parse.rs:309,321-343）。
 - 限额按压缩单列（src/accounts.rs:505）。同协议原样转发。
 
 缺口，按严重度：

@@ -23,7 +23,7 @@ use prices::{Manual, Price, Terms, date, find, priced};
 use table::{Rates, Table, Tier, Why, why};
 
 /// 联不上网时用的那份。
-const EMBEDDED: &str = include_str!("../../../assets/prices.json");
+const EMBEDDED: &str = include_str!("../prices.json");
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;

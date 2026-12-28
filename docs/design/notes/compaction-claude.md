@@ -30,7 +30,7 @@ new-api、axonhub、ccx、octopus、respan-gateway 的 Claude 压缩识别：没
 
 ## 2. 我们缺什么、哪里出错
 
-1. **漏算钱（最重）**。src/parse.rs:320-344 只读顶层 usage，src、plugins/ft-cost、plugins/translate、plugins/agent-claude-code 里 rg 不到 "iterations"。阈值压缩漏掉压缩那一轮（官方例子 180000 in / 3500 out）；按需压缩顶层为 0，整笔记成约 0。plugins/ft-cost/src/lib.rs:42-57 只按这些 Tokens 算。
+1. **漏算钱（最重）**。src/parse.rs:320-344 只读顶层 usage，src、plugins/cost、plugins/translate、plugins/agent-claude-code 里 rg 不到 "iterations"。阈值压缩漏掉压缩那一轮（官方例子 180000 in / 3500 out）；按需压缩顶层为 0，整笔记成约 0。plugins/cost/src/lib.rs:42-57 只按这些 Tokens 算。
 2. **认不出 Claude Code 压缩**。plugins/agent-claude-code/src/lib.rs:50-58 只看 x-claude-code-request-class；不开 CLAUDE_CODE_GATEWAY_HINT_HEADERS 时是 UNKNOWN 或 SUBAGENT。src/parse.rs:407-412 的 kind 也只看头。
 3. **页面看不到**。kind 写进尝试事实（src/parse.rs:453），src/ui/requests.js 和 src/store/query.rs 里没找到展示它的地方。没有压缩前后 tokens。
 4. **转 OpenAI 上游丢东西**。请求历史里的 compaction 块走 plugins/translate/src/messages.rs:206-209，被丢，只记 loss；摘要是被压缩历史的唯一内容，模型会失忆。context_management / compaction 参数不会被上游执行。
