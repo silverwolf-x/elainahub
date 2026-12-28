@@ -50,8 +50,8 @@ export function marksOf(channel: Channel): Mark[] {
   if (!channel.accounts.length) add("none", "account", "red", t("channels.no_account"), t("channels.add_one"), true);
   else if (!on.length) add("off", "pause", "yellow", t("channels.all_off"), t("channels.all_off"), true);
   const login = of("needs_login"), banned = of("restricted"), cooling = on.filter((one) => one.status.state === "cooling");
-  if (login.length) add("login", "login", "red", counted(login, t("channels.mark_expired")), names(login), true);
-  if (banned.length) add("banned", "bad", "red", counted(banned, t("channels.st_restricted")), names(banned), true);
+  if (login.length) add("login", "login", "red", counted(login, t("channels.mark_expired")), `${t("channels.mark_expired")}\n${names(login)}`, true);
+  if (banned.length) add("banned", "bad", "red", counted(banned, t("channels.st_restricted")), `${t("channels.st_restricted")}\n${names(banned)}`, true);
   if (cooling.length) add("cooling", "time", "yellow", T.brief(Math.min(...cooling.map((one) => (one.status as { until_ms: number }).until_ms)) - Date.now()), `${t("channels.st_cooling")}\n${names(cooling)}`);
   if (pursesOf(channel.accounts).some((one) => one.low)) add("low", "balance", "yellow", t("channels.mark_low"), t("channels.mark_low"), pursesOf(channel.accounts).every((one) => one.left <= 0));
   const print = printOf(channel);

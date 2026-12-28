@@ -42,13 +42,15 @@ export function Accounts(props: { channel: Channel }) {
   const rows = computed(() => (groups().length < 2 ? shown().map((one) => `a${one.id}`) : groups().flatMap(([priority, mine]) => [`g${priority}`, ...mine.map((one) => `a${one.id}`)])).concat(shown().length > 1 && !query() ? [NEW] : []), { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
   const labels = computed(() => windowsOf(list()).slice(0, 3), { equals: (a, b) => a.join() === b.join() });
   const money = computed(() => pursesOf(list()).length > 0 || list().some((one) => one.kind === "api_key"));
-  const height = () => Math.min(560, rows().reduce((sum, row) => sum + (row[0] === "a" ? (cards() ? 92 : 52) : 32), 0));
+  const tall = () => (cards() ? 93 : 53);
+  /** 十来个账号整个铺开，跟着页面滚；再多才在卡片里滚。 */
+  const height = () => Math.min(tall() * (MANY + 1), rows().reduce((sum, row) => sum + (row[0] === "a" ? tall() : 32), 0));
   effect(() => { const now = new Set(shown().map((one) => one.id)); if ([...picked()].some((id) => !now.has(id))) picked.set(new Set([...picked()].filter((id) => now.has(id)))); });
   const carried = (id: number) => (picked().has(id) ? [...picked()] : [id]);
   const drop = createDrop((from, to) => {
     const row = String(to);
-    const priority = row === NEW ? lastPlace(props.channel) : row[0] === "g" ? Number(row.slice(1)) : accountById().get(Number(row.slice(1)))?.account.priority;
-    if (priority !== undefined) setPriority(props.channel, carried(Number(from)), priority);
+    const priority = row === NEW ? lastPlace(props.channel) : Number(row.slice(1));
+    setPriority(props.channel, carried(Number(from)), priority);
   });
   const every = () => shown().length > 0 && shown().every((one) => picked().has(one.id));
   const refresh = () => run("quota", async () => {
@@ -65,7 +67,9 @@ export function Accounts(props: { channel: Channel }) {
     const name = () => T.accountName(one());
     const key = () => keyOf(props.channel.id, row.id);
     const many = () => list().length > 1;
-    const mark = drop.mark(() => `a${row.id}`);
+    // 落点是整个优先级，那一组一起亮。
+    const group = () => `g${one().priority}`;
+    const mark = drop.mark(group);
     const title = () => (
       <View class={`min-w-0 flex-1 gap-0.5 ${one().enabled ? "" : "opacity-50"}`}>
         <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><If when={one().plan}><Pill text={one().plan} /></If><PrintIcon print={prints().get(row.id)} run={key()} /></View>
@@ -87,8 +91,8 @@ export function Accounts(props: { channel: Channel }) {
     );
     const spent = () => <View class="items-end"><Money strong value={usage()?.cost_usd} /><If when={usage()?.requests}>{(n) => <Mini icon="requests" text={T.count(n())} tip={t("channels.times_n", { n: T.count(n()) })} />}</If></View>;
     return (
-      <View focusable accessibilityLabel={name()} onPress={() => opened.set(row.id)} onDragOver={(e) => drop.over(`a${row.id}`, e)} onDragLeave={() => drop.leave(`a${row.id}`)} onDrop={(e) => drop.drop(`a${row.id}`, e)}
-        class={`group border-b border-line hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring ${mark() || picked().has(row.id) ? "bg-brand-soft" : ""}`}>
+      <View focusable accessibilityLabel={name()} onPress={() => opened.set(row.id)} onDragOver={(e) => drop.over(group(), e)} onDragLeave={() => drop.leave(group())} onDrop={(e) => drop.drop(group(), e)}
+        class={`group border-b border-line focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring ${mark() || picked().has(row.id) ? "bg-brand-soft" : "hover:bg-accent active:bg-muted"}`}>
         <If when={cards()} else={
           <View class="h-13 flex-row items-center gap-4 px-4">
             {head()}{title()}
@@ -148,7 +152,7 @@ export function Accounts(props: { channel: Channel }) {
         </If>
         <If when={shown().length} else={<Empty title={t("common.no_match")} />}>
           <View style={{ height: height() }}>
-            <List each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 92 : 52} accessibilityLabel={t("channels.accounts")} class="flex-1">
+            <List each={rows()} keyExtractor={(row) => row} estimatedItemSize={tall()} accessibilityLabel={t("channels.accounts")} class="flex-1">
               {(row) => { const account = computed(() => row()[0] === "a"); return <If when={account()} else={<GroupRow id={row()} />}><AccountRow id={Number(row().slice(1))} /></If>; }}
             </List>
           </View>

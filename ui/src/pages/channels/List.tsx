@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { announce, computed, effect, keymap, List as Rows, type ListRef, signal, Text, View, windowSize } from "nsh";
+import { announce, computed, effect, keymap, List as Rows, type ListRef, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Channel, rediscover, type Strategy } from "../../api";
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
@@ -82,7 +82,7 @@ function Notes(props: { channel: Channel }) {
   const url = () => host(props.channel.base_url) || t("channels.official_url");
   return (
     <View class="h-4 min-w-0 flex-row items-center gap-2 overflow-hidden">
-      <Each of={marksOf(props.channel)} key={(one) => one.key}>{(one) => <Mini icon={one().icon} tone={one().tone} text={one().text} tip={one().tip} />}</Each>
+      <Each of={marksOf(props.channel)} key={(one) => one.key}>{(one, at) => <Mini icon={one().icon} tone={one().tone} text={at() && size() === "slim" ? "" : one().text} tip={one().tip} />}</Each>
       <Label size="xs" tone="muted" text={url()} tip={url()} />
     </View>
   );
@@ -113,7 +113,9 @@ function Accounts(props: { channel: Channel }) {
   );
 }
 
-const ROW = "group flex-row items-center border-b border-line bg-card px-4 hover:bg-accent";
+const ROW = "group flex-row items-center border-b border-line px-4";
+/** 选中的底色压过悬停。 */
+const paint = (id: number) => (picked().has(id) ? "bg-brand-soft" : "bg-card hover:bg-accent active:bg-muted");
 const FOCUS = "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
 /** 键盘在哪一行。 */
 const cursor = signal<number | null>(null);
@@ -124,15 +126,18 @@ function ChannelRow(props: { id: number }) {
   const one = computed(() => (last = byId().get(props.id) ?? last));
   const at = computed(() => channels().findIndex((channel) => channel.id === props.id) + 1);
   const mark = drop.mark(() => props.id);
+  let view: ViewRef | undefined;
+  // 挪了位置，这一行换到别的格子里画，键盘要跟着行走。
+  effect(() => { const id = props.id; if (untracked(cursor) === id) view?.focus(); });
   const usage = computed(() => usageOf(props.id));
   const box = () => <Checkbox focusable={false} label={t("common.select_name", { name: one().name })} on={picked().has(props.id)} onChange={() => picked.update((set) => toggle(set, props.id))} />;
   const grip = () => <Grip value={props.id} label={t("channels.drag")} preview={carried(props.id).length > 1 ? t("common.selected", { n: carried(props.id).length }) : one().name} />;
   const title = () => <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={one().name} tip={one().name} /><PrintIcon print={printOf(one())} bad={false} run={keyOf(props.id)} /></View>;
   return (
-    <View focusable accessibilityLabel={`${at()} ${one().name}`} onFocusIn={() => cursor.set(props.id)} onPress={() => go("channels", String(props.id))}
+    <View ref={(ref: ViewRef) => (view = ref)} focusable accessibilityLabel={`${at()} ${one().name}`} onFocusIn={() => cursor.set(props.id)} onFocusOut={() => cursor.set(null)} onPress={() => go("channels", String(props.id))}
       onDragOver={(e) => drop.over(props.id, e)} onDragLeave={() => drop.leave(props.id)} onDrop={(e) => drop.drop(props.id, e)}>
       <If when={cards()} else={
-        <View class={`h-13 ${ROW} ${FOCUS} ${picked().has(props.id) ? "bg-brand-soft" : ""}`} style={{ gap: span().space }}>
+        <View class={`h-13 ${ROW} ${FOCUS} ${paint(props.id)}`} style={{ gap: span().space }}>
           {box()}{grip()}
           <Text class="w-5 text-right text-xs tabular-nums text-muted-foreground">{at()}</Text>
           <View class={`min-w-0 flex-1 flex-row items-center gap-2 ${one().enabled ? "" : "opacity-50"}`}><Brand name={brandOf(one())} /><View class="min-w-0 flex-1 gap-0.5">{title()}<Notes channel={one()} /></View></View>
@@ -145,7 +150,7 @@ function ChannelRow(props: { id: number }) {
           <Tools channel={one()} />
         </View>
       }>
-        <View class={`gap-2 border-b border-line bg-card py-3 pl-3 pr-3 ${FOCUS} ${picked().has(props.id) ? "bg-brand-soft" : ""}`}>
+        <View class={`gap-2 border-b border-line py-3 pl-3 pr-3 ${FOCUS} ${paint(props.id)}`}>
           <View class="flex-row items-center gap-2">
             {box()}{grip()}<Brand name={brandOf(one())} />
             <View class={`min-w-0 flex-1 gap-0.5 ${one().enabled ? "" : "opacity-50"}`}>{title()}<Notes channel={one()} /></View>
@@ -181,7 +186,7 @@ function AccountRow(props: { id: number }) {
   const name = () => (
     <View class={`min-w-0 flex-1 flex-row items-center gap-1.5 ${one().enabled ? "" : "opacity-50"}`}>
       <Label text={T.accountName(one())} tip={T.accountName(one())} /><PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} />
-      <If when={one().plan}><Text class="shrink-0 text-xs text-muted-foreground">{one().plan}</Text></If>
+      <If when={!cards() && one().plan}><Text class="shrink-0 text-xs text-muted-foreground">{one().plan}</Text></If>
     </View>
   );
   return (
