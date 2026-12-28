@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -20,16 +19,15 @@ use serde_json::json;
 
 const SECRET: &str = "sk-plugin-must-not-see";
 
-fn build_dll() -> PathBuf {
-    let status = Command::new(env!("CARGO"))
-        // 依赖的特性和测试构建配齐，编好的依赖直接用，不再另编一套。
-        .args(["rustc", "-p", "sample", "--features", "dll,elaina-plugin/clock,serde_json/raw_value"])
-        .args(["--crate-type", "cdylib"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .expect("cargo");
-    assert!(status.success());
-    Path::new(super::TMP).parent().expect("target").join("debug/sample.dll")
+/// 样例插件的 DLL 事先编好，放在测试程序旁边或它的上一层目录。
+fn sample_dll() -> PathBuf {
+    let exe = std::env::current_exe().expect("exe");
+    exe.ancestors()
+        .skip(1)
+        .take(2)
+        .map(|dir| dir.join("sample.dll"))
+        .find(|dll| dll.is_file())
+        .unwrap_or_else(|| panic!("找不到 sample.dll：{} 旁边和上一层目录都没有", exe.display()))
 }
 
 fn headers(all: &[(&'static str, &str)]) -> HeaderMap {
@@ -74,7 +72,7 @@ fn page(plugins: &Plugins) -> PluginView {
 }
 
 fn run(form: &str, dll: &Path, secrets: &Arc<Secrets>) -> String {
-    let dir = Path::new(super::TMP).join(format!("plugin-{form}-{}", std::process::id()));
+    let dir = super::tmp().join(format!("plugin-{form}-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("plugins")).expect("dir");
     if form == "dll" {
         std::fs::copy(dll, dir.join("plugins/sample.dll")).expect("copy");
@@ -207,7 +205,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
 fn dll_and_builtin_behave_the_same() {
     let secrets = Arc::new(Secrets::new().expect("secrets"));
     let builtin = run("builtin", Path::new(""), &secrets);
-    let dll = run("dll", &build_dll(), &secrets);
+    let dll = run("dll", &sample_dll(), &secrets);
     assert_eq!(builtin, dll);
     for wanted in [
         "used ",

@@ -1,12 +1,14 @@
 name: ci
 
-# 一次改动只跑两个任务：PR 里的 guard，合并后的 ship。发布标签只跑 release，不编译。见 docs/ci.md。
+# 线上只编译，测试在本机（.github/scripts/test-local.mjs）。每种事件最多跑一个任务。见 docs/ci.md。
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
     tags: ["v*"]
+    # 只有依赖或编译环境变了才重存缓存。标签推送不受路径过滤影响。
+    paths: ["**/Cargo.toml", ".cargo/**", ".github/workflows/ci.yml", ".github/scripts/check.sh", ".github/scripts/toolchain.sh"]
   workflow_dispatch:
     inputs:
       refresh:
@@ -39,8 +41,10 @@ jobs:
       CARGO_INCREMENTAL: "1"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+      # 编译警告判为失败。不用 RUSTFLAGS，它会盖掉 .cargo/config.toml。
+      CARGO_BUILD_WARNINGS: deny
       REFRESH: ${{ inputs.refresh || false }}
-      SAVE: ${{ github.event_name != 'pull_request' }}
+      SAVE: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' }}
     steps:
       # main 只收功能，规则见 AGENTS.md。
       - name: Not only docs
@@ -55,17 +59,13 @@ jobs:
             exit 1
           fi
       # target/ 用绝对路径，恢复缓存和检出可以同时进行。
-      # check- 和 rust- 开头的是旧流程存的。main 存过第一份新的以后，删掉它们和下面的 Old lint cache、Merge 两步。
       - &cache
         name: Restore the last build
-        id: cache
         background: true
         uses: actions/cache/restore@v6
         with:
           key: target-
-          restore-keys: |
-            target-
-            check-test-52193803839-
+          restore-keys: target-
           path: &target |
             ${{ github.workspace }}\target
             D:\cargo\registry
@@ -76,9 +76,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           key: stable-
-          restore-keys: |
-            stable-
-            rust-b750ac42a1da37e4f7cb
+          restore-keys: stable-
           path: D:\rust
       # actions/checkout 在 Windows 上要 5 到 9 秒，收尾 2 秒。仓库是公开的，不需要登录。
       - &checkout
@@ -91,42 +89,23 @@ jobs:
           git checkout -q FETCH_HEAD
       - &wait
         wait: [cache, rust]
-      - &old-lint
-        name: Old lint cache
-        if: startsWith(steps.cache.outputs.cache-matched-key, 'check-')
-        uses: actions/cache/restore@v6
-        with:
-          key: check-lint-52193803839-
-          restore-keys: check-lint-52193803839-
-          path: *target
-      # 两份是同一个提交在两台机器上编的，时间有先有后，cargo 会以为依赖比用它的更新。全部改成一样。
-      - &merge
-        name: Merge the two old caches
-        if: startsWith(steps.cache.outputs.cache-matched-key, 'check-')
-        run: |
-          rm -f target/size.txt
-          find target -type f -exec touch -r target/seen.txt {} +
       - &restore
         name: Prepare
         run: bash .github/scripts/check.sh restore
-      - &lint
-        name: Format and clippy
-        run: bash .github/scripts/check.sh job_lint
-      - &build-test
-        name: Build the tests
-        run: bash .github/scripts/check.sh build_test
-      - &test
-        name: Test
-        run: bash .github/scripts/check.sh job_test
-      - if: failure()
-        uses: actions/upload-artifact@v7
+      - &build
+        name: Compile
+        run: bash .github/scripts/check.sh job_build
+      - uses: actions/upload-artifact@v7
         with:
-          path: fmt.patch
-          archive: false
-          if-no-files-found: ignore
+          name: build
+          path: dist/build
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
 
-  ship:
-    if: github.ref == 'refs/heads/main'
+  # 合并进 main 后，依赖或编译环境变了才跑：编一遍 PR 编的东西，存给之后的 PR 用。
+  cache:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.refresh)
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
@@ -137,75 +116,8 @@ jobs:
       - *rust
       - *checkout
       - *wait
-      - *old-lint
-      - *merge
       - *restore
-      - *lint
-      - *build-test
-      - *test
-      - name: Program
-        run: bash .github/scripts/check.sh job_exe
-      - name: Plugin DLLs
-        run: bash .github/scripts/check.sh job_dll
-      # 四个包互不依赖，同时压缩。dist/old 只给窗口测试用：先装它，再升级到要发布的安装包。
-      - name: Plugin zip, portable zip and installer
-        id: pack
-        run: |
-          set -euo pipefail
-          cargo metadata --no-deps --format-version 1 > dist/metadata.json
-          version=$(jq -er '.packages[] | select(.name == "elainahub") | .version' dist/metadata.json | tr -d '\r')
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
-          jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
-            tr -d '\r' > dist/external.txt
-          test -s dist/external.txt
-          mkdir -p dist/app/data/plugins
-          cp target/x86_64-pc-windows-msvc/release/elainahub.exe dist/app/
-          sed 's|.*|dist/plugins/&.dll|' dist/external.txt | xargs cp -t dist/app/data/plugins
-          cp LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
-          touch dist/app/portable.txt
-          stat -c '%n: %s 字节' dist/app/elainahub.exe dist/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
-          export MSYS_NO_PATHCONV=1
-          iscc='/c/Program Files (x86)/Inno Setup 6/ISCC.exe'
-          (cd dist/plugins && 7z a -tzip -mx=9 ../elainahub-plugins-x64.zip .) > dist/plugins.log 2>&1 & plugins=$!
-          (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .) > dist/portable.log 2>&1 & portable=$!
-          "$iscc" "/DAppVersion=$version" 'installer\elainahub.iss' > dist/installer.log 2>&1 & installer=$!
-          "$iscc" /DAppVersion=0.0.1 '/Odist\old' 'installer\elainahub.iss' > dist/old.log 2>&1 & old=$!
-          failed=
-          wait $plugins || failed+=" 插件包"
-          wait $portable || failed+=" 便携包"
-          wait $installer || failed+=" 安装包"
-          wait $old || failed+=" 测试用的旧安装包"
-          cat dist/plugins.log dist/portable.log dist/installer.log dist/old.log
-          if [ -n "$failed" ]; then echo "::error::打包失败：$failed"; exit 1; fi
-          if grep -E '^\s*Warning' dist/installer.log; then echo "::error::Inno Setup 有警告"; exit 1; fi
-      # 上传和窗口测试同时进行。标签只认整个通过的运行，测试没过，传了也不会发布。
-      - id: up-portable
-        background: true
-        uses: actions/upload-artifact@v7
-        with:
-          path: dist/elainahub-portable-x64.zip
-          archive: false
-          overwrite: true
-          if-no-files-found: error
-      - id: up-plugins
-        background: true
-        uses: actions/upload-artifact@v7
-        with:
-          path: dist/elainahub-plugins-x64.zip
-          archive: false
-          overwrite: true
-          if-no-files-found: error
-      - id: up-setup
-        background: true
-        uses: actions/upload-artifact@v7
-        with:
-          path: dist/elainahub-setup-x64.exe
-          archive: false
-          overwrite: true
-          if-no-files-found: error
-      # 编译、检查、测试、打包都过了才走到这里，这时就存缓存。窗口测试排在后面：它偶尔出错，不该连累缓存，失败了整个运行照样失败。
-      # 所有 PR 都读得到 main 的缓存。
+      - *build
       - id: save
         run: bash .github/scripts/check.sh save
       # 压得紧一点，大家每次少下载一些，解压一样快。
@@ -236,53 +148,59 @@ jobs:
           jq -r 'def kind($name): map(select(.key | startswith($name)));
             (kind("target-")[1:] + kind("stable-")[1:] + kind("check-") + kind("rust-"))[].id' dist/caches.json | tr -d '\r' > dist/old.txt
           xargs -r -n 1 gh cache delete < dist/old.txt
-      - name: Drive the tray, panel and installer
-        shell: pwsh
-        run: ./.github/scripts/gui.ps1 -Exe target/x86_64-pc-windows-msvc/release/elainahub.exe -Plugin dist/plugins/sample.dll -Setup dist/old/elainahub-setup-x64.exe -Upgrade dist/elainahub-setup-x64.exe -Version '${{ steps.pack.outputs.version }}' -Out gui-out
-      - if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: gui
-          path: gui-out
-          overwrite: true
-          if-no-files-found: error
-      - wait: [up-portable, up-plugins, up-setup]
 
-  # 发布 main 上同一个提交已经编好、测过的那一份。找不到就失败，不编译。
+  # 打标签时从头编发布版，建成草稿。本机测过便携版再公开。
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: windows-latest
+    timeout-minutes: 60
     permissions:
       contents: write # 建 Release
-      actions: read # 取 main 那次运行的产物
+    env: *env
     steps:
-      - uses: actions/checkout@v7
-      - name: The tag matches Cargo.toml, has hand-written notes and a passed run on main
-        id: find
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - *cache
+      - *rust
+      - *checkout
+      - name: The tag matches Cargo.toml and has hand-written notes
+        id: version
         run: |
           set -euo pipefail
-          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "elainahub") | .version')
+          mkdir -p dist
+          cargo metadata --no-deps --format-version 1 > dist/metadata.json
+          version=$(jq -er '.packages[] | select(.name == "elainahub") | .version' dist/metadata.json | tr -d '\r')
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::标签是 $GITHUB_REF_NAME，Cargo.toml 里是 $version"; exit 1; }
           [ -s "docs/releases/$GITHUB_REF_NAME.md" ] || { echo "::error::缺 docs/releases/$GITHUB_REF_NAME.md"; exit 1; }
-          run=$(gh run list --workflow ci.yml --branch main --commit "$GITHUB_SHA" --status success --json databaseId,event \
-            --jq 'map(select(.event != "pull_request"))[0].databaseId // empty')
-          [ -n "$run" ] || { echo "::error::提交 $GITHUB_SHA 在 main 上没有通过的 ci 运行。等它变绿，或者重跑它，再重跑这个发布"; exit 1; }
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "发布的是[运行 $run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)的产物" | tee -a "$GITHUB_STEP_SUMMARY"
-      # 便携包本身就是 zip，不加 skip-decompress 会被解开，下面就找不到它。
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: elainahub-*-x64.*
-          path: dist
-          merge-multiple: true
-          skip-decompress: true
-          run-id: ${{ steps.find.outputs.run }}
-          github-token: ${{ github.token }}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
+          jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
+            tr -d '\r' > dist/external.txt
+          test -s dist/external.txt
+      - *wait
+      - *restore
+      - name: Program
+        run: bash .github/scripts/check.sh job_exe
+      - name: Plugin DLLs
+        run: bash .github/scripts/check.sh job_dll
+      - name: Portable zip and installer
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cp target/x86_64-pc-windows-msvc/release/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
+          touch dist/app/portable.txt
+          stat -c '%n: %s 字节' dist/app/elainahub.exe dist/app/data/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
+          export MSYS_NO_PATHCONV=1
+          (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .) > dist/portable.log 2>&1 & portable=$!
+          '/c/Program Files (x86)/Inno Setup 6/ISCC.exe' "/DAppVersion=$VERSION" 'installer\elainahub.iss' > dist/installer.log 2>&1 & installer=$!
+          failed=
+          wait $portable || failed+=" 便携包"
+          wait $installer || failed+=" 安装包"
+          cat dist/portable.log dist/installer.log
+          if [ -n "$failed" ]; then echo "::error::打包失败：$failed"; exit 1; fi
+          if grep -E '^\s*Warning' dist/installer.log; then echo "::error::Inno Setup 有警告"; exit 1; fi
       - uses: softprops/action-gh-release@v3
         with:
+          draft: true
           body_path: docs/releases/${{ github.ref_name }}.md
           files: |
             dist/elainahub-portable-x64.zip

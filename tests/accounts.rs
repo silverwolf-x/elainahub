@@ -1,6 +1,5 @@
 //! 坏了会无声地丢失用户账号的那一件事：刷新令牌只能用一次，新的必须先存好再用。
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
@@ -47,7 +46,7 @@ fn many_requests_refresh_once_and_save_first() {
     let hits = Arc::new(AtomicUsize::new(0));
     runtime.spawn(token_server(listener, hits.clone()));
 
-    let dir = Path::new(super::TMP).join(format!("accounts-{}", std::process::id()));
+    let dir = super::tmp().join(format!("accounts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let secrets = Arc::new(Secrets::open(&dir, Arc::default()).expect("secrets"));
     let expired = OAuthTokens {
