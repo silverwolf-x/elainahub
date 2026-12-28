@@ -200,7 +200,7 @@ pub fn usage(
 }
 
 /// 插件存的价格说明编号换成页面能翻译的话。
-pub(crate) fn spell(note: &str) -> Vec<Said> {
+fn spell(note: &str) -> Vec<Said> {
     let one = |part: &str| {
         if let Some(date) = part.strip_prefix("late own ") {
             return Said::new("bill.late_own").with("date", date);
@@ -218,7 +218,7 @@ pub(crate) fn spell(note: &str) -> Vec<Said> {
     note.split(", ").filter(|part| !part.is_empty()).map(one).collect()
 }
 
-/// 每一类用量一行。各行先按皮美元累加再取整，所以加起来正好等于入账的纳美元。
+/// 每一类用量一行；没用到的也列单价，1h 缓存写用到了才列。各行先按皮美元累加再取整，所以加起来正好等于入账的纳美元。
 fn lines(tokens: [i64; 5], rates: &Json, stored: i64) -> Option<Vec<Json>> {
     let [input, read, write, hour, output] = tokens;
     let hour = hour.min(write);
@@ -235,7 +235,7 @@ fn lines(tokens: [i64; 5], rates: &Json, stored: i64) -> Option<Vec<Json>> {
     let nano = |pico: u128| i64::try_from((pico + 500) / 1000).unwrap_or(i64::MAX);
     let mut sum = 0;
     let mut all = Vec::new();
-    for (kind, tokens, rate) in kinds.into_iter().filter(|(_, tokens, _)| *tokens > 0) {
+    for (kind, tokens, rate) in kinds.into_iter().filter(|(kind, tokens, _)| *tokens > 0 || *kind != "cache_write_1h") {
         let before = nano(sum);
         sum += u128::from(tokens.unsigned_abs()) * rate;
         let usd = (nano(sum) - before) as f64 / NANO;

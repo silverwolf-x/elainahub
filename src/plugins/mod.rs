@@ -593,18 +593,6 @@ impl Plugins {
         if let Some(rows) = shown.get_mut("rows") {
             scoped(id, rows);
         }
-        // 价格档存的是编号，和计价算式用同一个办法写成话。
-        if id == PRICES
-            && let Some(note) = shown["columns"].as_array().and_then(|all| all.iter().position(|c| c["key"] == "note"))
-        {
-            let language = self.core.language();
-            for row in shown["rows"].as_array_mut().into_iter().flatten() {
-                if let Some(cell) = row[note].as_str() {
-                    let told = Value::from(crate::cost::spell(cell));
-                    row[note] = locale::show("note", &told, &language).into();
-                }
-            }
-        }
         Ok(shown)
     }
 

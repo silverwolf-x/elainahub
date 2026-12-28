@@ -523,7 +523,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(missing(), (2, CostState::Unpriced));
     // 花费插件自己的页面（按天那张表）也要说少了几个。
     let page = |store: &Store| {
-        let page = store.read(|db| Ok(plugins.view("ft-cost", 5, 0, 0, db))).expect("read").expect("page");
+        let page = store.read(|db| Ok(plugins.view("ft-cost", 4, 0, 0, db))).expect("read").expect("page");
         page["rows"].as_array().expect("rows").iter().map(|row| row[3].as_i64().expect("unpriced")).sum::<i64>()
     };
     assert_eq!(page(&store), 2);

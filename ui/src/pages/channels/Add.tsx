@@ -123,7 +123,8 @@ function Official(props: { preset: Preset; target?: Channel }) {
   const add = () => run("add", async () => {
     const text = keys().trim();
     const gateway = fromSettings(text);
-    const file = !gateway.keys && /^([[{]|rt_|sk-ant-ort)/.test(text);
+    // 只能登录的一家，这个框里粘的只会是登录数据。
+    const file = !gateway.keys && (!has("api_key") && !props.target || /^([[{]|rt_|sk-ant-ort)/.test(text));
     if (gateway.keys && props.target) throw new Error(t("channels.gateway_new"));
     if (file) await bring({ content: text }, t("channels.file_no_login"));
     else if (props.target) await settle(props.target.id, await addKeys(props.target.id, text));
@@ -146,9 +147,9 @@ function Official(props: { preset: Preset; target?: Channel }) {
           <Label wrap size="xs" tone="yellow" text={t("channels.tos")} />
         </Card>
       </If>
-      <If when={has("api_key") || props.target}>
+      <If when={has("api_key") || has("oauth") || props.target}>
         <Card title={has("api_key") ? t("channels.use_key") : t("channels.paste_login")} icon="key" class={half()}>
-          <Field label={has("api_key") ? t("common.key") : t("channels.login_data")} help={[props.preset.id === "anthropic" && t("channels.how_claude"), has("oauth") && props.preset.id !== "anthropic" && t("channels.how_codex"), has("setup_token") && t("channels.setup_token"), t(props.target ? "channels.paste_more" : "channels.keys_help")].filter(Boolean).join("\n")}><TextField mono multiline label={t("common.key")} placeholder={props.preset.id === "anthropic" ? "sk-ant-…" : "sk-…"} value={keys()} onChange={keys.set} /></Field>
+          <Field label={has("api_key") ? t("common.key") : t("channels.login_data")} help={[props.preset.id === "anthropic" && t("channels.how_claude"), has("oauth") && props.preset.id !== "anthropic" && t("channels.how_codex"), has("setup_token") && t("channels.setup_token"), props.target ? t("channels.paste_more") : has("api_key") && t("channels.keys_help")].filter(Boolean).join("\n")}><TextField mono multiline label={has("api_key") ? t("common.key") : t("channels.login_data")} placeholder={props.preset.id === "anthropic" ? "sk-ant-…" : has("api_key") ? "sk-…" : "rt_…"} value={keys()} onChange={keys.set} /></Field>
           <View class="flex-row justify-end"><Button text={t("common.add")} icon="plus" variant={has("oauth") ? "secondary" : "primary"} busy={busy().add} disabled={!keys().trim()} onPress={add} /></View>
         </Card>
       </If>

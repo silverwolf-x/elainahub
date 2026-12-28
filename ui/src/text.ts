@@ -7,9 +7,9 @@ const group = (n: number, digits: number) => n.toLocaleString(locale(), { minimu
 const two = (n: number) => String(n).padStart(2, "0");
 
 export const KIND: Record<AccountKind, string> = { get api_key() { return t("channels.kind_key"); }, get codex() { return t("channels.kind_codex"); }, get claude() { return t("channels.kind_claude"); }, get client_login() { return t("channels.kind_client"); } };
-/** 账号叫什么：名字、邮箱、密钥尾号、账号类型，都没有才是“账号 N”。 */
+/** 账号叫什么：名字、邮箱、密钥尾号；都没有时是账号类型加编号，同类的几个分得开。类型也不知道才是“账号 N”。 */
 export const accountName = (one: { id: number; label?: string; email?: string; key_tail?: string; kind?: AccountKind }) =>
-  one.label || one.email || (one.key_tail ? t("common.key_tail", { tail: one.key_tail }) : one.kind ? KIND[one.kind] : t("common.account_n", { id: one.id }));
+  one.label || one.email || (one.key_tail ? t("common.key_tail", { tail: one.key_tail }) : one.kind ? `${KIND[one.kind]} ${one.id}` : t("common.account_n", { id: one.id }));
 /** 几个名字连成一串。 */
 export const list = (names: string[]) => new Intl.ListFormat(locale(), { type: "unit" }).format(names);
 export const count = (n: number) => group(Math.round(n), 0);

@@ -97,29 +97,6 @@ columns = [
 ]
 
 [[view]]
-slot = "request"
-label = { zh = "花费（按官方美元价）", en = "Cost (at official USD prices)" }
-sql = """
-SELECT c.seq, c.cost_nano / 1e9 AS usd,
-  CASE c.state WHEN 0 THEN 'ok' WHEN 1 THEN 'partial' WHEN 2 THEN 'unpriced' WHEN 3 THEN 'unknown' WHEN 4 THEN 'cache' ELSE 'capped' END AS state,
-  json_extract(p.rates, '$.in') AS price_in, json_extract(p.rates, '$.read') AS price_read,
-  json_extract(p.rates, '$.write') AS price_write, json_extract(p.rates, '$.out') AS price_out,
-  json_extract(p.rates, '$.note') AS note, p.source
-FROM ft_cost c LEFT JOIN ft_cost_price p ON p.id = c.price_id
-WHERE c.time_ms = (?1 >> 10) AND c.request_id = ?1 ORDER BY c.seq"""
-columns = [
-    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
-    { key = "usd", kind = "money", label = { zh = "金额", en = "Amount" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "state", kind = "tag", label = { zh = "说明", en = "Note" }, values = { ok = { zh = "用量完整", en = "Usage complete" }, partial = { zh = "用量不全，金额不完整", en = "Usage incomplete, so is the amount" }, unpriced = { zh = "未定价", en = "Not priced" }, unknown = { zh = "上游没报用量，金额未知", en = "Upstream reported no usage, cost unknown" }, cache = { zh = "缓存价未知，按输入价算", en = "Cache price unknown, input price used" }, capped = { zh = "数字太大，已封顶", en = "Too large, capped" } } },
-    { key = "price_in", kind = "money", label = { zh = "输入，每百万", en = "Input per million" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "price_read", kind = "money", label = { zh = "缓存读，每百万", en = "Cache read per million" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "price_write", kind = "money", label = { zh = "缓存写，每百万", en = "Cache write per million" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "price_out", kind = "money", label = { zh = "输出，每百万", en = "Output per million" }, empty = { zh = "未定价", en = "Not priced" } },
-    { key = "note", kind = "text", label = { zh = "用的哪一档价", en = "Price tier used" }, empty = { zh = "", en = "" } },
-    { key = "source", kind = "text", label = { zh = "价格来源", en = "Price source" }, values = { manual = { zh = "手写价", en = "Manual" } }, empty = { zh = "", en = "" } },
-]
-
-[[view]]
 slot = "channel"
 label = { zh = "花费（按官方美元价）", en = "Cost (at official USD prices)" }
 sql = """

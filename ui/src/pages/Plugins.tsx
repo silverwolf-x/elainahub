@@ -181,7 +181,7 @@ function Item(props: { plugin: Plugin }) {
       <View class={narrow() ? "flex-row items-center gap-3" : COL.name}>
         <View class="min-w-0 flex-1">
           <Label strong text={word(one().id, "name", one().manifest.name) || one().id} />
-          <Label size="xs" tone="muted" text={(one().form === "builtin" ? t("plugins.builtin") : t("plugins.external")) + " " + one().id} />
+          <Label size="xs" tone="muted" text={one().form === "builtin" ? t("plugins.builtin") : t("plugins.external")} />
         </View>
         <If when={narrow()}><Actions plugin={one()} configurable={configurable()} /></If>
       </View>

@@ -1,4 +1,4 @@
-import { cleanup, colorScheme, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { cleanup, colorScheme, effect, type JSX, Scroll, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
 import { adminToken, followLanguage, locked, redeem, restore, signIn, why } from "../api";
@@ -49,6 +49,9 @@ const narrow = () => windowSize().width < 760;
 
 /** 顶栏右边各页的主操作（时间范围、刷新、添加）。页面导出一个 XxxHead，在这里登记一行。 */
 const HEADS: Partial<Record<string, () => JSX.Element>> = { board: BoardHead, requests: RequestsHead, channels: ChannelsHead, models: ModelsHead };
+
+/** 不是表格的页整页滚。每次切进来都是新的滚动容器，所以从顶部开始；表格页自己滚，不套这一层。 */
+const scrolled = (children: JSX.Element) => <Scroll class="min-h-0 flex-1" contentClass="gap-3">{children}</Scroll>;
 
 function Links() {
   return (
@@ -125,9 +128,9 @@ export function Shell() {
               <If when={at("board")}><Board /></If>
               <If when={at("requests")}><Requests /></If>
               <If when={at("channels")}><Channels /></If>
-              <If when={at("models")}><Models /></If>
-              <If when={at("plugins")}><Plugins /></If>
-              <If when={at("settings")}><Settings /></If>
+              <If when={at("models")}>{scrolled(<Models />)}</If>
+              <If when={at("plugins")}>{scrolled(<Plugins />)}</If>
+              <If when={at("settings")}>{scrolled(<Settings />)}</If>
             </View>
           </View>
           <If when={narrow()}><View role="navigation" accessibilityLabel={t("shell.nav")} class="flex-row border-t border-border bg-card p-1"><Links /></View></If>

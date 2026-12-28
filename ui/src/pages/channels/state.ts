@@ -72,11 +72,13 @@ export function hear(event: string, data: unknown) {
 // ---- 改设置：先改眼前的，不成再改回来
 export interface Edit { channel: number; account?: number; name: string; value: unknown }
 const at = (one: Edit) => (one.account === undefined ? pointer("upstream", String(one.channel), ...one.name.split("/")) : pointer("upstream", String(one.channel), "account", String(one.account), one.name));
-/** 渠道可以跟全局的两项：own_ 开头的是自己写的值，没写是 null。 */
-const follows = (one: Edit) => one.account === undefined && (one.name === "strategy" || one.name === "sticky");
+/** 渠道可以跟全局的几项：own_ 开头的是自己写的值，没写是 null。 */
+const follows = (one: Edit) => one.account === undefined && ["strategy", "sticky", "first_timeout", "stream_timeout"].includes(one.name);
+/** 写 null 是从配置里删掉。眼前的值里，转换表删掉就是空表。 */
+const shownAs = (one: Edit) => (one.name === "convert" && one.value === null ? {} : one.value);
 function show(edits: Edit[]) {
-  // 跟全局的两项写回空值时，生效值等重读。
-  const fields = (one: Edit): [string, unknown][] => (!follows(one) ? [[one.name, one.value]] : one.value === null ? [[`own_${one.name}`, null]] : [[`own_${one.name}`, one.value], [one.name, one.value]]);
+  // 跟全局的项写回空值时，生效值等重读。
+  const fields = (one: Edit): [string, unknown][] => (!follows(one) ? [[one.name, shownAs(one)]] : one.value === null ? [[`own_${one.name}`, null]] : [[`own_${one.name}`, one.value], [one.name, one.value]]);
   const patch = <R extends object>(row: R, mine: Edit[]) => (mine.length ? Object.assign({ ...row }, Object.fromEntries(mine.flatMap(fields))) : row);
   channels.update((all) => all.map((channel) => {
     const mine = edits.filter((one) => one.channel === channel.id);
@@ -144,7 +146,7 @@ export interface Tested { ok: boolean; text: string; facts: string; request: num
 export const tests = signal<Record<string, Tested | null>>({});
 const put = (key: string, value: Tested | null) => tests.update((all) => ({ ...all, [key]: value }));
 export const testable = (channel: Channel) => channel.accounts.find((one) => one.enabled && one.kind === "api_key") ?? channel.accounts.find((one) => one.enabled && one.kind !== "client_login");
-/** 密钥账号发一句真的话，走网关并记账；登录账号只服务官方客户端，查一次额度看登录还在不在。 */
+/** 密钥账号发一句真的话，走网关并记账；登录账号查一次额度看登录还在不在。 */
 export async function test(key: string, channel: Channel, account: Account | undefined, model = "") {
   if (tests()[key] === null) return;
   if (!account) return void put(key, { ok: false, get text() { return t("channels.no_enabled"); }, facts: "", request: null });

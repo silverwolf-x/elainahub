@@ -106,7 +106,7 @@ export function ViewList(props: { list: ViewGot[]; card?: boolean }) {
  * 启用着的插件在某个位置的视图。没有内容的不显示，整个不占地方。
  * subject 是请求或渠道的编号；stamp 变了就重查。
  */
-export function PluginViews(props: { slot: "request" | "overview" | "channel"; subject?: number; stamp?: unknown; card?: boolean; skip?: string }) {
+export function PluginViews(props: { slot: "request" | "overview" | "channel"; subject?: number; stamp?: unknown; card?: boolean }) {
   const list = signal<ViewGot[]>([]);
   let turn = 0;
   const load = async (slot: string, subject: number | undefined) => {
@@ -140,5 +140,5 @@ export function PluginViews(props: { slot: "request" | "overview" | "channel"; s
       void load(slot, subject);
     });
   });
-  return <ViewList list={list().filter((one) => one.id !== props.skip)} card={props.card} />;
+  return <ViewList list={list()} card={props.card} />;
 }
