@@ -220,8 +220,9 @@ export function SiteGroups() {
       </View>
       <DataTable twoLines label={t("channels.site_tile")} rows={shown()} columns={COLUMNS} sort={{ key: "", asc: true }} onRow={flip} card={card} empty={<Empty title={t("common.no_match")} />} />
       <View class="shrink-0 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-line px-4 py-3">
+        <If when={narrow() && plan()}><View class="w-full"><Label size="xs" tone="muted" wrap text={plan()} /></View></If>
         <Checkbox label={t("common.select_every")} text={t("common.select_every")} disabled={!selectable().length} on={every()} some={!every() && selectable().some((one) => picked().has(one.name))} onChange={all} />
-        <View class="min-w-0 flex-1"><Label size="xs" tone="muted" wrap text={plan()} /></View>
+        <View class="min-w-0 flex-1"><If when={!narrow()}><Label size="xs" tone="muted" wrap text={plan()} /></If></View>
         <Button text={t("common.cancel")} onPress={() => found.set(null)} />
         <Button text={t("channels.site_import")} icon="import" variant="primary" busy={busy().siteImport} disabled={!picked().size} onPress={bring} />
       </View>

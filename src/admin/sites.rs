@@ -271,7 +271,7 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
         for (group, key) in ready {
             let channel = draft.new_id();
             let number = channel.to_string();
-            let mut fields = json!({ "name": format!("{host} · {group}"), "base_url": login.base });
+            let mut fields = json!({ "name": format!("{group} · {host}"), "base_url": login.base });
             if private_url(&login.base) {
                 fields["allow_private"] = true.into();
             }
