@@ -15,7 +15,7 @@ use crate::config::{Channel, Config, ModelConfig};
 use crate::names::{Names, is_marked};
 use crate::plugins::{Advice, Plugins};
 use crate::types::{AccountKind, Availability, Next, Protocol, RequestState, Strategy};
-use crate::{discover, now_ms, oauth, rules};
+use crate::{discover, now_ms, oauth, rules, said};
 
 /// 一次请求最多尝试几次。
 pub const MAX_TRIES: usize = 4;
@@ -113,7 +113,7 @@ impl Skip {
     fn text(&self, now_ms: i64) -> Box<str> {
         let cooling = |what: &str, b: &Block| -> Box<str> {
             let left = (b.until_ms - now_ms + 999) / 1000;
-            format!("{what}冷却中：{}，还剩 {left} 秒", rules::describe(b.rule)).into()
+            format!("{what}冷却中：{}，还剩 {left} 秒", rules::describe(b.rule).text(said::DEFAULT)).into()
         };
         match self {
             Skip::Never(why) => (*why).into(),

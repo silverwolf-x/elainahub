@@ -9,6 +9,7 @@ use super::{Failure, Outcome};
 use crate::config::Channel;
 use crate::discover::{self, Asked};
 use crate::ledger::Payer;
+use crate::said::Said;
 use crate::types::{AccountKind, Availability, Endpoint, Origin, Protocol};
 use crate::{App, cost};
 
@@ -101,21 +102,21 @@ pub(super) async fn cost(app: &App, id: u64) -> Result<Option<f64>, Failure> {
 /// 上游答错了也回 200：状态码和原因都在正文里，请求已经记下。
 pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
     let config = app.config();
-    let channel = config.channel(trial.channel_id).ok_or_else(|| Failure::missing("渠道"))?;
+    let channel = config.channel(trial.channel_id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
     let snapshot = app.snapshot();
     let price = |model: &str| snapshot.routes.index.price(model);
     let cheapest = || discover::pick_model(Protocol::Chat, &channel.discovery.models, &price);
     let given = Some(trial.model.trim()).filter(|model| !model.is_empty()).or_else(cheapest).unwrap_or_default();
     if given.is_empty() {
-        return Err(Failure::bad("缺少模型名"));
+        return Err(Failure::bad(Said::new("error.model_missing")));
     }
     if trial.text.chars().count() > MAX_TEXT {
-        return Err(Failure::bad(format!("text 最多 {MAX_TEXT} 个字")));
+        return Err(Failure::bad(Said::new("error.length").with("name", "text").with("max", MAX_TEXT)));
     }
     let model = channel.aliases.get(given).filter(|to| !to.is_empty()).map_or(given, String::as_str);
     let first = || channel.accounts.iter().find(|a| a.enabled && a.kind == AccountKind::ApiKey).map(|a| a.id);
     let account = trial.account_id.or_else(first);
-    let account = account.ok_or_else(|| Failure::bad("这个渠道没有启用的 API 密钥账号"))?;
+    let account = account.ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
     let text = if trial.text.trim().is_empty() { "hi" } else { trial.text.as_str() };
     let asked = ask(app, Origin::Test, channel, account, model, (text, MOST)).await;
     let (protocol, asked) = asked.map_err(Failure::bad)?;

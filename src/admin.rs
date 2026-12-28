@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 use crate::App;
 use crate::accounts::{MASK, masked};
 use crate::config::{self, Config, EditError, Role};
+use crate::said::Said;
 use crate::server::{Body, json_reply};
 use crate::types::Secret;
 use crate::update;
@@ -32,76 +33,55 @@ pub(crate) use upstreams::{discover_channel, usable_key};
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 
-/// 给界面的错误。`code` 不变，文字可以改。
+/// 给界面的错误。`code` 给程序判断，`say` 给人看。
 #[derive(Debug)]
 pub(super) struct Failure {
     status: StatusCode,
     code: &'static str,
-    zh: String,
-    en: String,
+    say: Said,
 }
 
 type Outcome = Result<Value, Failure>;
 
 impl Failure {
-    fn new(status: StatusCode, code: &'static str, zh: impl Into<String>, en: impl Into<String>) -> Failure {
-        Failure { status, code, zh: zh.into(), en: en.into() }
+    fn new(status: StatusCode, code: &'static str, say: impl Into<Said>) -> Failure {
+        Failure { status, code, say: say.into() }
     }
 
-    fn bad(zh: impl Into<String>) -> Failure {
-        let zh = zh.into();
-        let en = format!("Invalid request: {zh}");
-        Failure::new(StatusCode::BAD_REQUEST, "invalid", zh, en)
+    fn bad(say: impl Into<Said>) -> Failure {
+        Failure::new(StatusCode::BAD_REQUEST, "invalid", say)
     }
 
-    fn missing(what: &str) -> Failure {
-        Failure::new(StatusCode::NOT_FOUND, "not_found", format!("{what}不存在"), "Not found")
+    fn missing(key: &'static str) -> Failure {
+        Failure::new(StatusCode::NOT_FOUND, "not_found", Said::new(key))
     }
 
-    fn upstream(why: impl Into<String>) -> Failure {
-        let zh = why.into();
-        let en = format!("The upstream request failed: {zh}");
-        Failure::new(StatusCode::BAD_GATEWAY, "upstream", zh, en)
+    fn upstream(say: impl Into<Said>) -> Failure {
+        Failure::new(StatusCode::BAD_GATEWAY, "upstream", say)
     }
 
-    fn internal(why: impl Into<String>) -> Failure {
-        let zh = why.into();
-        let en = format!("Internal error: {zh}");
-        Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", zh, en)
+    fn internal(say: impl Into<Said>) -> Failure {
+        Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", say)
     }
 }
 
 impl From<EditError> for Failure {
     fn from(e: EditError) -> Failure {
-        let mut zh = e.to_string();
-        // 调接口的人看不到配置文件，行号对他没用，只留字段的说明。
-        if matches!(e, EditError::Invalid(_))
-            && let Some((_, rest)) = zh.strip_prefix("第 ").and_then(|s| s.split_once(" 行："))
-        {
-            zh = rest.to_owned();
-        }
         match e {
-            EditError::Conflict => Failure::new(
-                StatusCode::CONFLICT,
-                "conflict",
-                zh,
-                "The configuration was changed elsewhere. Refresh and try again.",
-            ),
-            EditError::Broken(why) => Failure::new(
-                StatusCode::CONFLICT,
-                "config_broken",
-                zh,
-                format!("config.toml was not applied. Fix it or restore a backup first: {why}"),
-            ),
-            EditError::Invalid(_) => Failure::bad(zh),
-            EditError::Missing(_) => {
-                let en = format!("Not found: {zh}");
-                Failure::new(StatusCode::NOT_FOUND, "not_found", zh, en)
+            EditError::Conflict => {
+                Failure::new(StatusCode::CONFLICT, "conflict", Said::new("error.config_conflict"))
             }
-            EditError::Disk(_) => {
-                let en = format!("Could not save: {zh}");
-                Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "disk", zh, en)
+            EditError::Broken(why) => {
+                let say = Said::new("error.config_broken").with("detail", why);
+                Failure::new(StatusCode::CONFLICT, "config_broken", say)
             }
+            EditError::Invalid(why) => {
+                // 调接口的人看不到配置文件，行号对他没用，只留字段的说明。
+                let field = why.strip_prefix("第 ").and_then(|s| s.split_once(" 行：")).map(|(_, rest)| rest.to_owned());
+                Failure::bad(field.unwrap_or(why))
+            }
+            EditError::Missing(say) => Failure::new(StatusCode::NOT_FOUND, "not_found", say),
+            EditError::Disk(why) => Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "disk", why),
         }
     }
 }
@@ -109,12 +89,12 @@ impl From<EditError> for Failure {
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
     // 空正文当作空对象，省得没有参数的操作也要写 {}。
     let body = if body.is_empty() { b"{}" } else { body };
-    serde_json::from_slice(body).map_err(|e| Failure::bad(format!("请求格式错误：{e}")))
+    serde_json::from_slice(body).map_err(|e| Failure::bad(Said::new("error.body_invalid").with("detail", e.to_string())))
 }
 
 /// 网址里的 `%XX`。
 fn decode(text: &str) -> Result<String, Failure> {
-    let wrong = || Failure::bad("网址里的转义无效");
+    let wrong = || Failure::bad(Said::new("error.url_escape"));
     let mut out = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((&first, tail)) = rest.split_first() {
@@ -154,7 +134,7 @@ enum Caller {
 }
 
 fn caller(app: &App, headers: &HeaderMap) -> Result<Caller, Failure> {
-    let refused = || Failure::new(StatusCode::FORBIDDEN, "forbidden", "无权访问", "Access denied");
+    let refused = || Failure::new(StatusCode::FORBIDDEN, "forbidden", Said::new("error.forbidden"));
     let snapshot = app.snapshot();
     if !same_site(headers, &snapshot.config.allowed_hosts) {
         return Err(refused());
@@ -173,7 +153,7 @@ fn caller(app: &App, headers: &HeaderMap) -> Result<Caller, Failure> {
 }
 
 fn client_missing() -> Failure {
-    Failure::missing("客户端")
+    Failure::missing("error.client_missing")
 }
 
 #[derive(Deserialize)]
@@ -186,14 +166,13 @@ struct NewClient {
 fn add_client(app: &App, new: NewClient) -> Outcome {
     let id = new.id.trim().to_owned();
     if new.fields.contains_key("key") {
-        return Err(Failure::bad("密钥由网关生成，不能自己指定"));
+        return Err(Failure::bad(Said::new("error.client_key_given")));
     }
     if app.config().clients.iter().any(|c| c.id == id) {
         return Err(Failure::new(
             StatusCode::CONFLICT,
             "exists",
-            format!("客户端 {id} 已经有了"),
-            format!("Client {id} already exists"),
+            Said::new("error.client_exists").with("id", id),
         ));
     }
     let mut fields = new.fields;
@@ -207,12 +186,7 @@ fn client_key(app: &App, id: &str) -> Outcome {
     let client = config.clients.iter().find(|c| c.id == id).ok_or_else(client_missing)?;
     match app.secrets.resolve(&client.key) {
         Some(Secret::ApiKey(key)) => Ok(json!({ "key": key })),
-        _ => Err(Failure::new(
-            StatusCode::CONFLICT,
-            "key_lost",
-            "这把密钥解不开，请重新生成",
-            "This key cannot be decrypted. Generate a new one.",
-        )),
+        _ => Err(Failure::new(StatusCode::CONFLICT, "key_lost", Said::new("error.key_lost"))),
     }
 }
 
@@ -266,7 +240,7 @@ fn unmask(now: &Config, path: &[&str], value: &mut Value) -> Result<(), EditErro
 
 fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
     let Some(revision) = patch.revision else {
-        return Err(Failure::bad("缺少 revision，先读一次 /api/state"));
+        return Err(Failure::bad(Said::new("error.revision_missing")));
     };
     let listen = app.config().listen.clone();
     app.update(Some(revision), |draft| {
@@ -284,7 +258,7 @@ fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
 }
 
 fn backups(app: &App) -> Outcome {
-    let all = app.backups().map_err(|e| Failure::internal(format!("读不出备份：{e}")))?;
+    let all = app.backups().map_err(|e| Failure::internal(Said::new("error.backups_read").with("detail", e.to_string())))?;
     Ok(json!({ "items": all }))
 }
 
@@ -306,14 +280,14 @@ fn preview(app: &App, ask: Preview) -> Outcome {
 }
 
 async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&str>, body: &[u8]) -> Outcome {
-    let id = |s: &str| s.parse::<u32>().map_err(|_| Failure::missing("编号"));
+    let id = |s: &str| s.parse::<u32>().map_err(|_| Failure::missing("error.id_invalid"));
     match (method, path) {
         ("GET", ["state"]) => Ok(state::state(app)),
         ("PATCH", ["config"]) => patch_config(app, parse(body)?),
         ("GET", ["config", "backups"]) => backups(app),
         ("POST", ["names", "preview"]) => preview(app, parse(body)?),
         ("POST", ["config", "backups", n, "restore"]) => {
-            app.restore(n.parse().map_err(|_| Failure::missing("备份"))?)?;
+            app.restore(n.parse().map_err(|_| Failure::missing("error.backup_missing"))?)?;
             Ok(json!({ "revision": app.config().revision }))
         }
 
@@ -353,10 +327,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
             Ok(update::status(app))
         }
         ("POST", ["update", "install"]) => {
-            update::install(app).await.map_err(|why| {
-                let en = format!("Could not install the update: {why}");
-                Failure::new(StatusCode::CONFLICT, "update", why, en)
-            })?;
+            update::install(app).await.map_err(|why| Failure::new(StatusCode::CONFLICT, "update", why))?;
             Ok(json!({}))
         }
 
@@ -387,7 +358,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["plugins", id, "action", name]) => plugins::action(app, &decode(id)?, &decode(name)?, body).await,
         ("DELETE", ["plugins", id]) => plugins::uninstall(app, &decode(id)?),
         ("GET", ["plugins", id, "view", at]) => query::plugin_view(app, &decode(id)?, at, query),
-        _ => Err(Failure::missing("接口")),
+        _ => Err(Failure::missing("error.api_missing")),
     }
 }
 
@@ -405,15 +376,12 @@ struct Ticket {
 
 /// 用托盘给的一次性口令换管理口令。
 async fn session(app: &App, headers: &HeaderMap, body: Incoming) -> Outcome {
-    let refused = || {
-        let en = "This link has already been used or has expired. Open the page from the tray again.";
-        Failure::new(StatusCode::FORBIDDEN, "ticket", "这个链接用过了或已过期，请从托盘重新打开", en)
-    };
+    let refused = || Failure::new(StatusCode::FORBIDDEN, "ticket", Said::new("error.ticket_used"));
     if !same_site(headers, &app.config().allowed_hosts) {
         return Err(refused());
     }
     let body = Limited::new(body, 1024).collect().await;
-    let body = body.map_err(|e| Failure::bad(format!("读取请求失败：{e}")))?.to_bytes();
+    let body = body.map_err(|e| Failure::bad(Said::new("error.body_unread").with("detail", e.to_string())))?.to_bytes();
     let token = app.redeem(&parse::<Ticket>(&body)?.ticket).ok_or_else(refused)?;
     Ok(json!({ "token": token }))
 }
@@ -425,12 +393,7 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
     }
     let caller = caller(app, &parts.headers)?;
     if caller == Caller::Detector && !matches!(path, ["facts" | "findings"]) {
-        return Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            "detector_only",
-            "检测密钥只能读事实、写结论",
-            "Detector keys may only read facts and write findings",
-        ));
+        return Err(Failure::new(StatusCode::FORBIDDEN, "detector_only", Said::new("error.detector_only")));
     }
     match (parts.method.as_str(), path) {
         ("GET", ["live"]) => {
@@ -441,7 +404,7 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
         _ => {}
     }
     let body = Limited::new(body, MAX_BODY).collect().await;
-    let body = body.map_err(|e| Failure::bad(format!("读取请求失败：{e}")))?.to_bytes();
+    let body = body.map_err(|e| Failure::bad(Said::new("error.body_unread").with("detail", e.to_string())))?.to_bytes();
     if let ["phone"] = path {
         return phone::handle(app, parts.method.as_str()).await.map(Answer::Key);
     }
@@ -454,8 +417,8 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
     if let ("POST", ["panel"]) = (parts.method.as_str(), path) {
         // 手机口令不能动电脑上的窗口。
         let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
-        let act = app.panel.get().filter(|_| local).ok_or_else(|| Failure::missing("托盘面板"))?;
-        act(parse(&body)?).map_err(|e| Failure::internal(format!("托盘没有回应：{e}")))?;
+        let act = app.panel.get().filter(|_| local).ok_or_else(|| Failure::missing("error.panel_missing"))?;
+        act(parse(&body)?).map_err(|e| Failure::internal(Said::new("error.panel_silent").with("detail", e.to_string())))?;
         return Ok(Answer::Json(json!({})));
     }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
@@ -468,7 +431,7 @@ pub(crate) async fn handle(app: Arc<App>, request: Request<Incoming>) -> Respons
         Ok(Answer::Live(response)) => return response,
         Ok(Answer::Key(key)) => return no_store(json_reply(StatusCode::OK, &key)),
         Ok(Answer::Json(value)) => (StatusCode::OK, value),
-        Err(e) => (e.status, json!({ "error": { "code": e.code, "message_zh": e.zh, "message_en": e.en } })),
+        Err(e) => (e.status, json!({ "error": { "code": e.code, "say": e.say } })),
     };
     app.secrets.mask_json(&mut body);
     no_store(json_reply(status, &body))

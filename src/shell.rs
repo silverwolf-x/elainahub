@@ -1,4 +1,5 @@
 //! 托盘图标、菜单、通知和单实例。面板是单独的程序（ui/Tray.tsx），这里只管启动和收起它。
+use elainahub::said::{self, Said};
 use elainahub::{Gateway, PanelAction, wide};
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -267,24 +268,29 @@ thread_local! {
 
 impl App {
     // No RefCell borrow is held across a Win32 call: those can re-enter the window procedure.
-    fn report(&self, what: &str, result: io::Result<()>) {
+    fn report(&self, key: &'static str, result: io::Result<()>) {
         if let Err(e) = result {
-            message_box(&format!("{what}失败：{e}"));
+            message_box(&self.text(&Said::new(key).with("detail", e.to_string())));
         }
+    }
+
+    /// 网关已经关了就用默认语言。
+    fn text(&self, say: &Said) -> String {
+        self.gateway.borrow().as_ref().map_or_else(|| say.text(said::DEFAULT), |gateway| gateway.text(say))
     }
 
     /// 面板打不开就开管理页，原因写成横幅。
     fn show(&self) {
         self.hide();
         if let Err(why) = self.open_panel() {
-            self.warn(format!("托盘面板打不开，先用管理页：{why}"), format!("The tray panel cannot open: {why}"));
+            self.warn(Said::new("notice.panel_unopened").with("detail", why));
             self.open_page(None);
         }
     }
 
-    fn warn(&self, zh: String, en: String) {
+    fn warn(&self, say: Said) {
         if let Some(gateway) = self.gateway.borrow().as_ref() {
-            gateway.warn("tray_panel", zh, en);
+            gateway.warn("tray_panel", say);
         }
     }
 
@@ -370,7 +376,7 @@ impl App {
     }
 
     fn destroy(&self) {
-        self.report("关闭窗口", check(unsafe { DestroyWindow(self.hwnd) }));
+        self.report("tray.close_failed", check(unsafe { DestroyWindow(self.hwnd) }));
     }
 
     fn shutdown_gateway(&self) {
@@ -395,7 +401,7 @@ impl App {
     }
 
     fn add_tray(&self) {
-        self.report("添加托盘图标", check(unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray_data()) }));
+        self.report("tray.icon_failed", check(unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray_data()) }));
     }
 
     /// Never takes the focus. The system keeps no copy, and shows nothing while "do not disturb" is on: the event list
@@ -406,7 +412,7 @@ impl App {
         fill(&mut data.szInfoTitle, title);
         // An empty text would remove a balloon instead of showing one.
         fill(&mut data.szInfo, if text.is_empty() { title } else { text });
-        self.report("弹出通知", check(unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }));
+        self.report("tray.notify_failed", check(unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }));
     }
 
     fn tray_menu(&self) {
@@ -418,12 +424,14 @@ impl App {
                 MF_GRAYED
             }
         };
+        let [open, autostart, quit] =
+            ["tray.open", "tray.autostart", "tray.quit"].map(|key| wide(self.text(&Said::new(key))));
         let chosen = (|| -> io::Result<i32> {
             unsafe {
                 let menu = made(CreatePopupMenu())?;
-                check(AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("打开管理页")))?;
-                check(AppendMenuW(menu, MF_STRING | ticked, MENU_AUTOSTART as usize, w!("开机启动")))?;
-                check(AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("退出")))?;
+                check(AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, open.as_ptr()))?;
+                check(AppendMenuW(menu, MF_STRING | ticked, MENU_AUTOSTART as usize, autostart.as_ptr()))?;
+                check(AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, quit.as_ptr()))?;
                 let mut at = POINT::default();
                 check(GetCursorPos(&mut at))?;
                 // Without foreground status the menu does not close on an outside click.
@@ -440,7 +448,7 @@ impl App {
             Ok(MENU_AUTOSTART) => self.toggle_autostart(),
             Ok(MENU_QUIT) => self.destroy(),
             Ok(_) => {}
-            Err(e) => self.report("打开托盘菜单", Err(e)),
+            Err(e) => self.report("tray.menu_failed", Err(e)),
         }
     }
 
@@ -460,10 +468,7 @@ impl App {
                     self.hide();
                     if lparam != 0 {
                         let code = lparam as i32;
-                        self.warn(
-                            format!("托盘面板异常退出（{code:#x}），转发不受影响。再点图标会重新打开。"),
-                            format!("The tray panel exited unexpectedly ({code:#x})."),
-                        );
+                        self.warn(Said::new("notice.panel_crashed").with("code", format!("{code:#x}")));
                     }
                 }
             }

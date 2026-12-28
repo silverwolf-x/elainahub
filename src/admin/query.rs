@@ -4,6 +4,7 @@ use hyper::StatusCode;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome};
+use crate::said::Said;
 use crate::scan::CLASSES;
 use crate::sqlite::{Db, DbError, Value as Cell};
 use crate::store::put_finding;
@@ -18,9 +19,22 @@ const MAX_HOURS: u64 = 24 * 3660;
 
 impl From<DbError> for Failure {
     fn from(e: DbError) -> Failure {
-        let en = format!("The log database cannot answer: {}", e.message);
-        Failure::new(StatusCode::SERVICE_UNAVAILABLE, "storage", format!("查询日志失败：{}", e.message), en)
+        let say = Said::new("error.storage").with("detail", e.message.to_string());
+        Failure::new(StatusCode::SERVICE_UNAVAILABLE, "storage", say)
     }
+}
+
+fn invalid(name: &str, detail: impl Into<String>) -> Failure {
+    Failure::bad(Said::new("error.param_invalid").with("name", name).with("detail", detail.into()))
+}
+
+fn choice(name: &str, options: &[&str]) -> Failure {
+    Failure::bad(Said::new("error.param_choice").with("name", name).with("options", options.to_vec()))
+}
+
+/// `at` 从 0 数。
+fn bad_finding(at: usize, why: Said) -> Failure {
+    Failure::bad(Said::new("error.finding_invalid").with("n", at + 1).with("why", why))
 }
 
 /// 查询串里的参数。空值当作没写。
@@ -42,7 +56,7 @@ impl Query {
     }
 
     fn number<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, Failure> {
-        let parse = |v: &str| v.parse().map_err(|_| Failure::bad(format!("{name} 无效")));
+        let parse = |v: &str| v.parse().map_err(|_| invalid(name, ""));
         self.text(name).map(parse).transpose()
     }
 
@@ -51,7 +65,7 @@ impl Query {
             None => Ok(None),
             Some("1" | "true") => Ok(Some(true)),
             Some("0" | "false") => Ok(Some(false)),
-            Some(_) => Err(Failure::bad(format!("{name} 只能是 1 或 0"))),
+            Some(_) => Err(choice(name, &["1", "0"])),
         }
     }
 
@@ -75,7 +89,7 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         Some("empty") => &[Some(outcome::EMPTY)],
         Some("canceled") => &[Some(outcome::CANCELED)],
         Some("incomplete") => &[Some(outcome::INCOMPLETE)],
-        Some(_) => return Err(Failure::bad("result 只能是 ok、error、empty、canceled、incomplete")),
+        Some(_) => return Err(choice("result", &["ok", "error", "empty", "canceled", "incomplete"])),
     };
     let text = |name: &str| query.text(name).map(str::to_owned);
     let page = RequestFilter {
@@ -90,12 +104,12 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     };
     let protocol = |given: &str| {
         let known = serde_json::from_value::<Protocol>(given.into());
-        known.map_err(|_| Failure::bad("protocol 只能是 chat、responses、messages、gemini"))
+        known.map_err(|_| choice("protocol", &["chat", "responses", "messages", "gemini"]))
     };
-    let session = |given: &str| u64::from_str_radix(given, 16).map_err(|_| Failure::bad("session 无效"));
+    let session = |given: &str| u64::from_str_radix(given, 16).map_err(|_| invalid("session", ""));
     let class = |given: &str| {
         let known = CLASSES.iter().find(|(name, _)| *name == given).map(|(_, code)| *code);
-        known.ok_or_else(|| Failure::bad("class 只能是 main、subagent、workflow、compaction、auxiliary、unknown"))
+        known.ok_or_else(|| choice("class", &CLASSES.map(|(name, _)| name)))
     };
     let mut filter = RequestQuery {
         page,
@@ -113,7 +127,7 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     };
     let known = ["client", "plugin", "probe", "hidden", "test"];
     if filter.page.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
-        return Err(Failure::bad("origin 只能是 client、plugin、probe、hidden、test"));
+        return Err(choice("origin", &known));
     }
     // 没开计价时没有“该计价却没价钱”的请求。
     let plugins = app.snapshot().plugins.clone();
@@ -145,7 +159,7 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
 
 /// 一条请求每次尝试的头，和客户端收发的头。
 pub(super) fn headers(app: &App, id: &str) -> Outcome {
-    let missing = || Failure::missing("这条请求");
+    let missing = || Failure::missing("error.request_missing");
     let detail = app.store.detail(id.parse().map_err(|_| missing())?)?.ok_or_else(missing)?;
     let list = |all: &[(String, String)]| -> Value {
         all.iter().map(|(n, v)| json!({ "name": n, "value": v, "masked": crate::redact::is_masked(v) })).collect()
@@ -164,7 +178,7 @@ pub(super) fn headers(app: &App, id: &str) -> Outcome {
 
 /// 一条请求，连同各插件对它的说法。一个插件的视图出错只影响它自己那一块。
 pub(super) fn request(app: &App, id: &str) -> Outcome {
-    let missing = || Failure::missing("这条请求");
+    let missing = || Failure::missing("error.request_missing");
     let id: u64 = id.parse().map_err(|_| missing())?;
     let subject = i64::try_from(id).map_err(|_| missing())?;
     let mut detail = app.store.detail(id)?.ok_or_else(missing)?;
@@ -196,7 +210,7 @@ pub(super) fn request(app: &App, id: &str) -> Outcome {
 
 /// 插件的一个视图。`subject` 是请求、账号或渠道的编号，`hours` 是往前看多久，默认 7 天。
 pub(super) fn plugin_view(app: &App, id: &str, at: &str, query: Option<&str>) -> Outcome {
-    let at = at.parse().map_err(|_| Failure::missing("视图"))?;
+    let at = at.parse().map_err(|_| Failure::missing("error.view_missing"))?;
     let query = Query::parse(query)?;
     let subject = query.number("subject")?.unwrap_or(0);
     let since = query.since("hours", 7 * 24)?;
@@ -232,7 +246,7 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
     let by = query.text("by").unwrap_or("hour");
     let by: UsageBy = serde_json::from_value(by.into())
-        .map_err(|_| Failure::bad("by 只能是 hour、model、hour_model、upstream、account、key、protocol"))?;
+        .map_err(|_| choice("by", &["hour", "model", "hour_model", "upstream", "account", "key", "protocol"]))?;
     let from = match query.number("from_ms")? {
         Some(from) => from,
         None => query.since("hours", 7 * 24)?,
@@ -273,8 +287,7 @@ pub(super) fn facts(app: &App, query: Option<&str>) -> Outcome {
         rows(db, sql, &[Cell::Int(after), Cell::Int(limit)], &names).map(Some)
     })?;
     let Some(items) = items else {
-        let zh = "没有事实可读，先启用 ft-facts 插件";
-        return Err(Failure::new(StatusCode::NOT_FOUND, "no_facts", zh, "No facts yet. Enable the ft-facts plugin."));
+        return Err(Failure::new(StatusCode::NOT_FOUND, "no_facts", Said::new("error.no_facts")));
     };
     let next = items.last().map_or(json!(after), |last| last["cursor"].clone());
     Ok(json!({ "items": items, "next": next }))
@@ -287,37 +300,37 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
         one => vec![one],
     };
     if given.is_empty() || given.len() > 100 {
-        return Err(Failure::bad("一次写 1 到 100 条结论"));
+        return Err(Failure::bad(Said::new("error.findings_count")));
     }
     let mut all: Vec<Finding> = Vec::new();
     for (at, finding) in given.into_iter().enumerate() {
         let finding = serde_json::from_value(finding);
-        all.push(finding.map_err(|e| Failure::bad(format!("第 {} 条结论无效：{e}", at + 1)))?);
+        all.push(finding.map_err(|e| bad_finding(at, e.to_string().into()))?);
     }
     for (at, finding) in all.iter().enumerate() {
         let limits = [("detector", &finding.detector, 64), ("dedup_key", &finding.dedup_key, 200)];
         for (field, text, max) in limits {
             if text.is_empty() || text.chars().count() > max {
-                return Err(Failure::bad(format!("第 {} 条的 {field} 要有 1 到 {max} 个字", at + 1)));
+                return Err(bad_finding(at, Said::new("error.length").with("name", field).with("max", max)));
             }
         }
         let size = json!(finding).to_string().len();
         if size > 8 * 1024 {
-            return Err(Failure::bad(format!("第 {} 条有 {size} 字节，最多 8192", at + 1)));
+            return Err(bad_finding(at, Said::new("error.too_big").with("bytes", size).with("max", 8 * 1024)));
         }
-        finding.verdict.check().map_err(|why| Failure::bad(format!("第 {} 条的 {why}", at + 1)))?;
+        finding.verdict.check().map_err(|why| bad_finding(at, why.into()))?;
     }
     let plugins = app.snapshot().plugins.listed();
     let config = app.config();
     for finding in &all {
         if !config.channels.iter().any(|c| c.id == finding.channel_id) {
-            return Err(Failure::bad(format!("没有编号 {} 的渠道", finding.channel_id)));
+            return Err(Failure::bad(Said::new("error.channel_missing")));
         }
         // 插件自己的结论，插件关掉就不收。
         if let Some(plugin) = plugins.iter().find(|p| p.id == finding.detector && !(p.enabled && p.stopped.is_empty()))
         {
-            let (zh, en) = (format!("先启用插件 {}", plugin.id), format!("Enable the plugin {} first", plugin.id));
-            return Err(Failure::new(StatusCode::CONFLICT, "plugin_off", zh, en));
+            let say = Said::new("error.plugin_off").with("id", plugin.id.as_str());
+            return Err(Failure::new(StatusCode::CONFLICT, "plugin_off", say));
         }
     }
     for finding in &mut all {
@@ -331,7 +344,7 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
 /// 清掉一类。
 pub(super) fn clear(app: &App, kind: &str) -> Outcome {
     if !app.store.clear(kind)? {
-        return Err(Failure::bad("这一类不能清"));
+        return Err(Failure::bad(Said::new("error.clean_kind")));
     }
     Ok(json!({}))
 }

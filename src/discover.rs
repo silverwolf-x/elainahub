@@ -14,6 +14,7 @@ use crate::ledger::{self, Payer};
 use crate::now_ms;
 use crate::parse::usage_of;
 use crate::relay::Log;
+use crate::said::Said;
 use crate::types::{Availability, Discovery, Endpoint, Fault, Protocol, Quota, Usage, UsageState};
 use crate::upstream::HttpClient;
 
@@ -310,9 +311,9 @@ impl Broken {
     }
 }
 
-impl From<Broken> for String {
-    fn from(broken: Broken) -> String {
-        broken.why
+impl From<Broken> for Said {
+    fn from(broken: Broken) -> Said {
+        broken.why.into()
     }
 }
 

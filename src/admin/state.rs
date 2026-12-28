@@ -129,6 +129,7 @@ pub(super) fn state(app: &App) -> Value {
     let mut state = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "revision": config.revision,
+        "language": config.language,
         "listen": config.listen,
         // 实际监听的地址。和 listen 不同说明端口被占，或改了还没重启。
         "address": app.addr.to_string(),

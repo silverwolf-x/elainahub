@@ -157,6 +157,8 @@ pub struct FeatureConfig {
 pub struct Config {
     /// 每次改动加一。从启动时刻开始数，所以重启前的版本号不会碰巧对上。
     pub revision: u64,
+    /// `ui/locales/` 里的语言名。网页、托盘和给客户端的报错都用它。
+    pub language: String,
     pub listen: String,
     /// 除本机名字以外，管理接口还接受哪些 Host。反向代理和局域网访问用。
     pub allowed_hosts: Vec<String>,
@@ -182,6 +184,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             revision: now_ms().unsigned_abs(),
+            language: crate::said::DEFAULT.into(),
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
             proxy: String::new(),

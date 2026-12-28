@@ -6,6 +6,7 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Tab
 
 use super::read::{Problem, is_reference, read, to_json};
 use super::{Cache, Config};
+use crate::said::{self, Said};
 use crate::secrets::Secrets;
 use crate::types::Secret;
 
@@ -18,7 +19,7 @@ pub(crate) enum EditError {
     Broken(String),
     Invalid(String),
     /// 要改的东西不存在。
-    Missing(String),
+    Missing(Said),
     Disk(String),
 }
 
@@ -27,7 +28,8 @@ impl std::fmt::Display for EditError {
         match self {
             EditError::Conflict => f.write_str("配置已被修改，刷新后再试"),
             EditError::Broken(why) => write!(f, "config.toml 没有被采用，先修好它或回滚一份备份：{why}"),
-            EditError::Invalid(why) | EditError::Missing(why) | EditError::Disk(why) => f.write_str(why),
+            EditError::Invalid(why) | EditError::Disk(why) => f.write_str(why),
+            EditError::Missing(say) => f.write_str(&say.text(said::DEFAULT)),
         }
     }
 }
@@ -242,7 +244,7 @@ fn set_entry(
         None => String::new(),
     };
     let at = all.iter().position(|table| label(table) == id);
-    let missing = || EditError::Missing(format!("没有 {key} {id}"));
+    let missing = || EditError::Missing(Said::new("error.entry_missing").with("kind", key).with("id", id));
     if rest.first().is_some_and(|field| *field == "id") {
         return Err(EditError::Invalid("编号不能改".into()));
     }

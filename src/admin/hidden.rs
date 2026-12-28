@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use super::{Failure, Outcome, trial};
 use crate::config::Channel;
+use crate::said::Said;
 use crate::sqlite::{DbError, Value as Cell};
 use crate::types::{HiddenCheck, Origin};
 use crate::{App, now_ms};
@@ -17,17 +18,11 @@ const NOT_CHAT: [&str; 9] = ["embed", "image", "tts", "whisper", "audio", "reran
 
 /// 界面要的结论文字和今日影响。`requests` 是这个账号今天的请求数。
 pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
-    let (verdict, zh, en) = match check.tokens {
-        Some(n) if n > THRESHOLD => (
-            "signal",
-            format!("上游每次多计约 {n} 输入 token（可能注入了提示词，也可能是计费规则）"),
-            format!(
-                "The upstream counts about {n} extra input tokens per request (an injected prompt or a billing rule)"
-            ),
-        ),
-        Some(_) => ("no_evidence", "未见证据".into(), "No evidence".into()),
-        None if check.checked_at_ms == 0 => ("insufficient", "还没有测成过".into(), "Not measured yet".into()),
-        None => ("insufficient", "无法判断：上游没有报告用量".into(), "Unknown: no usage was reported".into()),
+    let (verdict, say) = match check.tokens {
+        Some(n) if n > THRESHOLD => ("signal", Said::new("check.hidden_signal").with("n", n)),
+        Some(_) => ("no_evidence", Said::new("check.hidden_none")),
+        None if check.checked_at_ms == 0 => ("insufficient", Said::new("check.hidden_unmeasured")),
+        None => ("insufficient", Said::new("check.hidden_unknown")),
     };
     let extra = check.tokens.filter(|n| *n > THRESHOLD).map_or(0, |n| u64::from(n) * requests);
     json!({
@@ -37,8 +32,7 @@ pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
         "checked_at_ms": check.checked_at_ms,
         "error": check.error,
         "verdict": verdict,
-        "message_zh": zh,
-        "message_en": en,
+        "say": say,
         "requests_today": requests,
         "extra_tokens_today": extra,
     })
@@ -87,7 +81,7 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
 /// O(测量数 × 今天的汇总行数)。
 pub(super) fn history(app: &App, id: u32) -> Outcome {
     let config = app.config();
-    let channel = config.channel(id).ok_or_else(|| Failure::missing("渠道"))?;
+    let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
     let today = now_ms().div_euclid(86_400_000) * 24;
     let plugins = app.snapshot().plugins.clone();
     let items = app.store.read(|db| {

@@ -20,6 +20,7 @@ pub mod redact;
 mod relay;
 pub mod route;
 pub mod rules;
+pub mod said;
 pub mod scan;
 pub mod secrets;
 pub mod server;
@@ -58,6 +59,7 @@ use crate::notice::{Finder, Live, Notices, Trouble};
 use crate::oauth::Logins;
 use crate::plugins::Plugins;
 use crate::route::Routes;
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::types::{AccountKind, Fault, Secret};
@@ -399,8 +401,7 @@ fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, String> {
             notices.raise(
                 "error",
                 "data_dir",
-                format!("数据目录 {} 不能写入，设置和日志可能存不下来：{e}", dir.display()),
-                format!("The data folder {} is not writable; settings and logs may not be saved: {e}", dir.display()),
+                Said::new("notice.data_dir").with("path", dir.display().to_string()).with("detail", e.to_string()),
             );
             Ok(None)
         }
@@ -422,8 +423,10 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> 
         notices.raise(
             "error",
             "listen",
-            format!("{wanted} 用不了（{taken}），这次改用 {used}。客户端要跟着改地址；或关掉占用端口的程序，再重新打开软件。"),
-            format!("{wanted} is unavailable ({taken}); using {used} for now. Point clients there, or free the port and reopen the app."),
+            Said::new("notice.listen")
+                .with("wanted", wanted)
+                .with("used", used.to_string())
+                .with("detail", taken.to_string()),
         );
         return Ok(listener);
     }
@@ -469,8 +472,7 @@ impl Gateway {
             notices.raise(
                 "warn",
                 "health",
-                format!("读不出上次存下的冷却，限流中的账号可能会多试一次：{e}"),
-                format!("Saved cooldowns could not be read, so a rate-limited account may be tried once more: {e}"),
+                Said::new("notice.health").with("detail", e.to_string()),
             );
             Vec::new()
         });
@@ -488,8 +490,7 @@ impl Gateway {
                 notices.raise(
                     "error",
                     "routes",
-                    format!("配置里的渠道用不了，现在一个都没有启用：{e}"),
-                    format!("The configured channels cannot be used, so none is active: {e}"),
+                    Said::new("notice.routes").with("detail", e),
                 );
                 config = Arc::new(Config { channels: Vec::new(), models: Vec::new(), ..(*config).clone() });
                 Routes::build(&config, &pool, names::Names::default())?
@@ -567,9 +568,14 @@ impl Gateway {
         self.app.snapshot().plugins.on_notify(Box::new(show));
     }
 
+    /// 窗口程序自己显示的话，用设置里的语言写出来。
+    pub fn text(&self, say: &Said) -> String {
+        say.text(&self.app.config().language)
+    }
+
     /// 给窗口程序报告不影响运行的问题，显示成横幅。
-    pub fn warn(&self, code: &str, zh: impl Into<String>, en: impl Into<String>) {
-        self.app.notices.raise("warn", code, zh, en);
+    pub fn warn(&self, code: &str, say: Said) {
+        self.app.notices.raise("warn", code, say);
     }
 
     pub fn shutdown(self) {

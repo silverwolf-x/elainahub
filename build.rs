@@ -6,8 +6,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=channels");
     println!("cargo:rerun-if-changed=src/ui");
+    println!("cargo:rerun-if-changed=ui/locales");
     generate("plugins.rs", &plugins());
-    generate("presets.rs", &presets());
+    generate("presets.rs", &embed("pub static PRESETS", "channels", ""));
+    generate("locales.rs", &embed("static LOCALES", "ui/locales", "gateway."));
     generate("ui.html", &page());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -80,13 +82,13 @@ fn check_names(read: &impl Fn(&str) -> String) {
     }
 }
 
-/// 渠道预设：名字和 TOML 原文。
-fn presets() -> String {
+/// 目录里以 `prefix` 开头的 TOML 文件：去掉开头和扩展名的名字，和原文。
+fn embed(item: &str, dir: &str, prefix: &str) -> String {
     let root = env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-    let entries: String = names("channels")
+    let entries: String = names(dir)
         .iter()
-        .filter_map(|file| Some((file.strip_suffix(".toml")?, Path::new(&root).join("channels").join(file))))
+        .filter_map(|file| Some((file.strip_prefix(prefix)?.strip_suffix(".toml")?, Path::new(&root).join(dir).join(file))))
         .map(|(name, path)| format!("    ({name:?}, include_str!({path:?})),\n"))
         .collect();
-    format!("pub static PRESETS: &[(&str, &str)] = &[\n{entries}];\n")
+    format!("{item}: &[(&str, &str)] = &[\n{entries}];\n")
 }

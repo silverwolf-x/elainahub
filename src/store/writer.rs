@@ -19,6 +19,7 @@ use crate::now_ms;
 use crate::parse::{Parsed, ParsedTry, parse};
 use crate::plugins::{PluginError, Plugins};
 use crate::redact::{HeaderList, HeaderRules};
+use crate::said::{self, Said};
 use crate::scan::{class_name, same_model};
 use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
 use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
@@ -753,25 +754,16 @@ impl Writer {
             Ok(text) => match text.trim().parse::<u64>() {
                 Ok(n) => {
                     self.shared.details_lost.fetch_add(n, Relaxed);
-                    Some((
-                        format!("上次退出时有 {n} 条请求没来得及写进日志"),
-                        format!("{n} requests were not written to the log at the last exit"),
-                    ))
+                    Some(Said::new("notice.log_lost").with("n", n))
                 }
-                Err(_) => Some((
-                    "上次没有正常退出，最后几秒的请求可能没有写进日志".into(),
-                    "The last run did not exit normally; its last few seconds may be missing from the log".into(),
-                )),
+                Err(_) => Some(Said::new("notice.log_cut")),
             },
             Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => Some((
-                format!("读不出上次退出时丢了多少条日志：{e}"),
-                format!("Cannot read how many log entries the last exit lost: {e}"),
-            )),
+            Err(e) => Some(Said::new("notice.log_unread").with("detail", e.to_string())),
         };
-        if let Some((zh, en)) = lost {
-            self.shared.note(zh.clone());
-            self.shared.secrets.notices().raise("info", "log_lost", format!("{zh}。"), format!("{en}."));
+        if let Some(say) = lost {
+            self.shared.note(say.text(said::DEFAULT));
+            self.shared.secrets.notices().raise("info", "log_lost", say);
         }
         if let Err(e) = fs::write(&file, RUNNING) {
             self.shared.note(format!("写不了 {}：{e}", file.display()));
@@ -1164,29 +1156,15 @@ fn set_aside(shared: &Shared, damaged: bool) -> Result<(), DbError> {
             fs::rename(from, beside(&kept, suffix)).map_err(failed)?;
         }
     }
-    let at = kept.display();
-    let (level, code, zh, en) = if damaged {
+    let (level, code, key) = if damaged {
         shared.set_aside.fetch_add(size, Relaxed);
-        (
-            "error",
-            "store_damaged",
-            format!("请求日志的数据库坏了，已经换成新的，以前的记录看不到了。旧文件留在 {at}。转发不受影响。"),
-            format!(
-                "The request log database was damaged and has been replaced, so earlier history is gone from view. The old file is kept at {at}. Requests are not affected."
-            ),
-        )
+        ("error", "store_damaged", "notice.store_damaged")
     } else {
-        (
-            "info",
-            "store_replaced",
-            format!("请求日志换了新格式，从现在起重新记，以前的记录看不到了。旧文件留在 {at}。"),
-            format!(
-                "The request log uses a new format and starts afresh, so earlier history is gone from view. The old file is kept at {at}."
-            ),
-        )
+        ("info", "store_replaced", "notice.store_replaced")
     };
-    shared.note(zh.clone());
-    shared.secrets.notices().raise(level, code, zh, en);
+    let say = Said::new(key).with("path", kept.display().to_string());
+    shared.note(say.text(said::DEFAULT));
+    shared.secrets.notices().raise(level, code, say);
     Ok(())
 }
 

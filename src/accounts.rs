@@ -12,6 +12,7 @@ use crate::balance::{self, Balance};
 use crate::config::{Channel, is_reference};
 use crate::discover::{self, AuthHeader};
 use crate::ledger::Payer;
+use crate::said::{self, Said};
 use crate::secrets::Secrets;
 use crate::types::{
     AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
@@ -489,7 +490,7 @@ impl Account {
         let whole = self.cooling.check(self.key(&job, Scope::Account), now_ms);
         let mut limited = Vec::new();
         let mut limit = |what: String, b: Block| {
-            let reason = rules::describe(b.rule).to_owned();
+            let reason = rules::describe(b.rule);
             limited.push(LimitView { what, until_ms: b.until_ms, rule: b.rule, reason });
         };
         for (model, op, block) in self.cooling.active(now_ms) {
@@ -518,25 +519,25 @@ impl Account {
         let mut s = self.state();
         s.roll(now_ms);
         let stop = s.stopped_as.filter(|_| s.stopped.is_some());
-        let stop = stop.map(|(cause, at_ms)| Stop { cause, at_ms, reason_en: cause.en().into() });
+        let stop = stop.map(|(cause, at_ms)| Stop { cause, at_ms });
         let status = match trouble {
             _ if !config.enabled => AccountStatus::Disabled,
-            Some(AuthError::Restricted(reason)) => AccountStatus::Restricted { reason, stop },
+            Some(AuthError::Restricted(reason)) => AccountStatus::Restricted { reason: reason.into(), stop },
             Some(AuthError::NeedsLogin(reason) | AuthError::Failed(reason)) => {
-                AccountStatus::NeedsLogin { reason, stop }
+                AccountStatus::NeedsLogin { reason: reason.into(), stop }
             }
-            Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.to_string(), stop: None },
+            Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.to_string().into(), stop: None },
             None if s.token.busy => AccountStatus::Refreshing,
             None => match whole {
                 Some(b) => AccountStatus::Cooling {
                     until_ms: b.until_ms,
                     rule: b.rule,
-                    reason: rules::describe(b.rule).into(),
+                    reason: rules::describe(b.rule),
                 },
                 None if expired && retry_ms > now_ms => AccountStatus::Cooling {
                     until_ms: retry_ms,
                     rule: 35,
-                    reason: "令牌已过期，上次刷新没有成功".into(),
+                    reason: Said::new("reason.refresh_failed"),
                 },
                 None if full => AccountStatus::Full,
                 None => AccountStatus::Ready,
@@ -1079,7 +1080,7 @@ impl Pool {
         let refused = d.rule == 31 && a.kind != AccountKind::ClientLogin;
         let mut s = a.state();
         s.push(false, now_ms);
-        s.last_error = rules::describe(d.rule).into();
+        s.last_error = rules::describe(d.rule).text(said::DEFAULT);
         // 同时在途的一批 401 只算一次。
         if refused && started_ms >= s.refused_ms {
             s.refused += 1;
@@ -1133,17 +1134,17 @@ impl Pool {
     }
 
     /// 停用了、要告诉用户的账号：编号、名称和原因。
-    pub(crate) fn dead(&self) -> Vec<(u32, String, String, &'static str)> {
+    pub(crate) fn dead(&self) -> Vec<(u32, String, Said)> {
         let accounts = read(&self.0.accounts);
         let dead = accounts.values().filter(|a| a.config().enabled);
         dead.filter_map(|a| {
             let state = a.state();
             let why = state.stopped.clone()?;
-            let en = state.stopped_as.map_or("", |(cause, _)| cause.en());
+            let why = state.stopped_as.map_or_else(|| why.to_string().into(), |(cause, _)| cause.say());
             drop(state);
             let config = a.config();
             let label = if config.label.is_empty() { format!("账号 {}", a.id) } else { config.label.clone() };
-            Some((a.id, label, why.to_string(), en))
+            Some((a.id, label, why))
         })
         .collect()
     }

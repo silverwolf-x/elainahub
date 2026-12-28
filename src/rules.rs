@@ -5,6 +5,7 @@ use elaina_plugin::operation;
 use hyper::HeaderMap;
 use serde_json::Value;
 
+use crate::said::Said;
 use crate::types::{AccountKind, Decision, Next, Scope};
 
 const DAY_MS: i64 = 86_400_000;
@@ -72,8 +73,6 @@ pub struct Rule {
     pub scope: Scope,
     pub next: Next,
     pub cool: Option<Cool>,
-    /// 给人看的说明。
-    pub text: &'static str,
     when: fn(&Facts<'_>) -> bool,
 }
 
@@ -82,55 +81,55 @@ const fn cool(base_s: i64, max_s: i64, after: u8) -> Option<Cool> {
 }
 
 macro_rules! rules {
-    ($($id:literal $scope:ident $next:ident $cool:expr, $text:literal, $when:expr;)*) => {
-        &[$(Rule { id: $id, scope: Scope::$scope, next: Next::$next, cool: $cool, text: $text, when: $when }),*]
+    ($($id:literal $scope:ident $next:ident $cool:expr, $when:expr;)*) => {
+        &[$(Rule { id: $id, scope: Scope::$scope, next: Next::$next, cool: $cool, when: $when }),*]
     };
 }
 
 pub static RULES: &[Rule] = rules! {
-    0  None         Stop        None,               "客户端取消", |f| f.lost(Lost::Canceled);
-    1  None         Stop        None,               "网关本地错误", |f| f.lost(Lost::Local);
-    2  None         Stop        None,               "客户端自己的登录被拒，原样返回", |f| {
+    0  None         Stop        None, |f| f.lost(Lost::Canceled);
+    1  None         Stop        None, |f| f.lost(Lost::Local);
+    2  None         Stop        None, |f| {
         f.seen.kind == AccountKind::ClientLogin && matches!(f.seen.status, 401 | 403)
     };
-    14 None         Candidate   None,               "请求转不成这个渠道的协议", |f| f.lost(Lost::Convert);
-    15 Route        Stop        cool(10, 300, 3),   "回复到一半断开", |f| f.lost(Lost::Committed);
-    10 Endpoint     Endpoint    cool(10, 300, 3),   "连接失败", |f| f.lost(Lost::Connect);
-    11 None         SameOnce    None,               "旧连接已断开", |f| f.lost(Lost::Reused);
-    12 Route        UnknownOnce cool(30, 300, 2),   "等首个事件超时", |f| f.lost(Lost::FirstEvent);
-    13 Route        UnknownOnce cool(10, 300, 3),   "刚开始回复就断开", |f| f.lost(Lost::Preamble);
-    16 Route        UnknownOnce cool(10, 300, 3),   "已发出但没有结果", |f| f.lost(Lost::Timeout);
-    60 None         Stop        None,               "上游回了成功，但正文读不懂", |f| f.lost(Lost::Undecodable);
-    61 None         Candidate   None,               "空回复，换下一个", |f| f.lost(Lost::Empty);
-    20 Account      Candidate   None,               "额度窗口用尽", |f| f.window().is_some();
-    21 Account      Candidate   cool(1800, 21600, 1), "余额不足", |f| f.broke();
-    22 AccountModel Candidate   cool(10, 1800, 1),  "被限流（429）", |f| f.seen.status == 429;
-    23 AccountModel Candidate   cool(60, 300, 2),   "要求付费（402）", |f| f.seen.status == 402;
-    35 None         RefreshOnce None,               "登录过期，先刷新", |f| {
+    14 None         Candidate   None, |f| f.lost(Lost::Convert);
+    15 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
+    10 Endpoint     Endpoint    cool(10, 300, 3), |f| f.lost(Lost::Connect);
+    11 None         SameOnce    None, |f| f.lost(Lost::Reused);
+    12 Route        UnknownOnce cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
+    13 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Preamble);
+    16 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Timeout);
+    60 None         Stop        None, |f| f.lost(Lost::Undecodable);
+    61 None         Candidate   None, |f| f.lost(Lost::Empty);
+    20 Account      Candidate   None, |f| f.window().is_some();
+    21 Account      Candidate   cool(1800, 21600, 1), |f| f.broke();
+    22 AccountModel Candidate   cool(10, 1800, 1), |f| f.seen.status == 429;
+    23 AccountModel Candidate   cool(60, 300, 2), |f| f.seen.status == 402;
+    35 None         RefreshOnce None, |f| {
         f.seen.status == 401 && !f.seen.renewed && matches!(f.seen.kind, AccountKind::Codex | AccountKind::Claude)
     };
-    31 Account      Candidate   cool(300, 3600, 1), "密钥无效（401）", |f| f.bad_key();
-    32 Endpoint     Endpoint    cool(60, 600, 1),   "被 Cloudflare 拦截", |f| f.blocked();
-    33 Route        Route       cool(1800, 21600, 1), "地区不支持", |f| {
+    31 Account      Candidate   cool(300, 3600, 1), |f| f.bad_key();
+    32 Endpoint     Endpoint    cool(60, 600, 1), |f| f.blocked();
+    33 Route        Route       cool(1800, 21600, 1), |f| {
         matches!(f.seen.status, 400 | 403 | 451) && f.says(REGION)
     };
-    45 None         CompactOnce None,               "这个渠道没有压缩接口", |f| f.seen.remote && f.no_compact();
-    40 AccountModel Candidate   cool(600, 21600, 1), "模型不存在或没有权限", |f| f.no_model();
-    43 None         Route       None,               "地址不存在（404），请检查渠道地址", |f| f.seen.status == 404;
-    44 None         Route       None,               "上游要求跳转，请检查渠道地址", |f| (300..400).contains(&f.seen.status);
-    34 Account      Candidate   cool(300, 3600, 1), "被拒绝（403）", |f| f.seen.status == 403;
-    41 None         StripOnce   None,               "加密的推理内容被拒，去掉后重试", |f| {
+    45 None         CompactOnce None, |f| f.seen.remote && f.no_compact();
+    40 AccountModel Candidate   cool(600, 21600, 1), |f| f.no_model();
+    43 None         Route       None, |f| f.seen.status == 404;
+    44 None         Route       None, |f| (300..400).contains(&f.seen.status);
+    34 Account      Candidate   cool(300, 3600, 1), |f| f.seen.status == 403;
+    41 None         StripOnce   None, |f| {
         !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
-    46 None         Candidate   None,               "压缩成的密文，这个账号读不了", |f| {
+    46 None         Candidate   None, |f| {
         f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
-    50 Route        Route       cool(10, 300, 3),   "上游过载", |f| {
+    50 Route        Route       cool(10, 300, 3), |f| {
         matches!(f.seen.status, 503 | 529) || f.seen.status >= 500 && f.says(&["overloaded", "at capacity"])
     };
-    42 None         Stop        None,               "请求本身有误", |f| (400..500).contains(&f.seen.status);
-    51 Route        Route       cool(10, 300, 3),   "上游内部错误", |f| f.seen.status >= 500;
-    99 None         Route       None,               "未识别的错误", |_| true;
+    42 None         Stop        None, |f| (400..500).contains(&f.seen.status);
+    51 Route        Route       cool(10, 300, 3), |f| f.seen.status >= 500;
+    99 None         Route       None, |_| true;
 };
 
 const REGION: &[&str] = &[
@@ -388,9 +387,9 @@ pub fn rule(id: u8) -> Option<&'static Rule> {
     RULES.iter().find(|r| r.id == id)
 }
 
-/// 给人看的说明。
-pub fn describe(id: u8) -> &'static str {
-    rule(id).map_or("未识别的错误", |r| r.text)
+/// 给人看的说明，句子在语言文件的 `[rule]` 下。
+pub fn describe(id: u8) -> Said {
+    Said::rule(rule(id).map_or(99, |r| r.id))
 }
 
 /// 流内错误事件相当于哪个状态码。0 表示认不出，按 R99 处理。

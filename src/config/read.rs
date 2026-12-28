@@ -433,13 +433,17 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     })?;
     let root = Node { text, table: doc.as_table(), span: None };
     root.known(&[
-        "schema", "next_id", "server", "window", "storage", "update", "client", "upstream", "model", "name", "feature",
+        "schema", "next_id", "language", "server", "window", "storage", "update", "client", "upstream", "model", "name", "feature",
     ])?;
     let schema = root.number("schema", 2u32, "0 到 4294967295")?;
     if schema != 2 {
         return Err(root.wrong("schema", format!("这个版本只认识 schema = 2，文件里是 {schema}")));
     }
     let mut config = Config { next_id: root.number("next_id", 1u32, "1 到 4294967295")?, ..Config::default() };
+    let language = root.text("language")?;
+    if !language.is_empty() {
+        config.language = language;
+    }
     if let Some(server) = root.child("server")? {
         server.known(&["listen", "allowed_hosts", "proxy", "replay_unknown"])?;
         let listen = server.text("listen")?;

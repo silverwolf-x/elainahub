@@ -13,6 +13,7 @@ use hyper::{Response, StatusCode};
 use percent_encoding::percent_decode_str;
 
 use crate::notice::Notices;
+use crate::said::Said;
 use crate::server::{Body, reply};
 
 const MISSING: &str = "界面文件缺失：请把完整的 ui 目录放在 elainahub.exe 旁边，再重新打开软件。";
@@ -38,12 +39,7 @@ impl Site {
     pub(crate) fn load(notices: &Notices) -> Site {
         let files = open().unwrap_or_else(|e| {
             // 只缺新页面，旧页和转发照常，所以只算提示。
-            notices.raise(
-                "info",
-                "webui",
-                format!("{MISSING}（{e}）"),
-                format!("The UI files are missing; put the whole ui folder next to elainahub.exe and reopen: {e}"),
-            );
+            notices.raise("info", "webui", Said::new("notice.webui_missing").with("detail", e.to_string()));
             HashMap::new()
         });
         Site { files }

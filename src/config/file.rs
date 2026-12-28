@@ -13,6 +13,7 @@ use super::edit::prepare;
 use super::{Cache, Config, DEFAULT_CLIENT, Draft, EditError, Prepared, disk, new_client_key};
 use crate::notice::Notices;
 use crate::now_ms;
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::types::Secret;
 
@@ -83,8 +84,7 @@ impl ConfigFile {
             file.notices.raise(
                 "error",
                 "client",
-                format!("没有客户端密钥，自动生成也失败了：{e}"),
-                format!("There is no client key and creating one failed: {e}"),
+                Said::new("notice.client_missing").with("detail", e),
             );
         }
         Ok(file)
@@ -127,8 +127,7 @@ impl ConfigFile {
         self.notices.raise(
             "error",
             "config_unsaved",
-            format!("配置没能保存，现在只在内存里，关掉软件就会丢：{why}"),
-            format!("The configuration could not be saved and exists only in memory: {why}"),
+            Said::new("notice.config_unsaved").with("detail", why),
         );
     }
 
@@ -140,12 +139,7 @@ impl ConfigFile {
     fn create(&mut self) -> Result<(), String> {
         self.default_key()?;
         if self.backups().is_ok_and(|all| !all.is_empty()) {
-            self.notices.raise(
-                "warn",
-                "config_new",
-                "没有找到 config.toml，已新建一份。以前的配置还在备份里，可以回滚。",
-                "config.toml was not found, so a new one was created. Earlier versions are in the backups.",
-            );
+            self.notices.raise("warn", "config_new", Said::new("notice.config_new"));
         }
         self.adopt(TEMPLATE)
     }
@@ -160,8 +154,7 @@ impl ConfigFile {
                 self.notices.raise(
                     "error",
                     "secrets_write",
-                    format!("网关密钥没能保存，重新打开软件后会变：{e}"),
-                    format!("The gateway key could not be saved and will change after a restart: {e}"),
+                    Said::new("notice.client_key_unsaved").with("detail", e.to_string()),
                 );
             }
         }
@@ -186,12 +179,12 @@ impl ConfigFile {
             let text = fs::read_to_string(self.backup_path(b.n)).ok()?;
             self.check(&text).ok()
         });
-        let from = if backup.is_some() { "最近的备份" } else { "默认配置" };
+        let from = if backup.is_some() { "notice.config_backup" } else { "notice.config_default" };
         let next = match backup {
             Some(next) => next,
             None => {
                 if let Err(e) = self.default_key() {
-                    self.notices.raise("error", "secrets_write", e.clone(), e);
+                    self.notices.raise("error", "secrets_write", e);
                 }
                 self.check(TEMPLATE).map_err(|e| e.to_string())?
             }
@@ -205,17 +198,12 @@ impl ConfigFile {
 
     /// 手改的文件解析得过，但用不了。
     pub(crate) fn reject(&mut self, why: String) {
-        self.mark_broken(why, "改动之前的配置");
+        self.mark_broken(why, "notice.config_previous");
     }
 
     /// 继续用手上的配置，并让用户看到文件哪里不对。
-    fn mark_broken(&mut self, why: String, using: &str) {
-        self.notices.raise(
-            "error",
-            "config",
-            format!("config.toml 有错，没有采用，现在用的是{using}。{why}"),
-            format!("config.toml has an error and was not applied; an earlier configuration is in use. {why}"),
-        );
+    fn mark_broken(&mut self, why: String, key: &'static str) {
+        self.notices.raise("error", "config", Said::new(key).with("detail", why.as_str()));
         self.broken = Some(why);
     }
 
@@ -281,12 +269,7 @@ impl ConfigFile {
         let text = match self.read_disk() {
             Ok(Some(text)) => text,
             Ok(None) => {
-                self.notices.raise(
-                    "warn",
-                    "config_missing",
-                    "config.toml 不见了。现在的配置继续使用，下次在界面里修改时会重新写出。",
-                    "config.toml is gone. The current settings stay in use and will be written again on the next change.",
-                );
+                self.notices.raise("warn", "config_missing", Said::new("notice.config_missing"));
                 return Ok(None);
             }
             Err(why) => {
@@ -350,7 +333,7 @@ impl ConfigFile {
 
     pub(crate) fn backup(&self, n: u64) -> Result<String, EditError> {
         fs::read_to_string(self.backup_path(n)).map_err(|e| match e.kind() {
-            ErrorKind::NotFound => EditError::Missing("没有这份备份".into()),
+            ErrorKind::NotFound => EditError::Missing(Said::new("error.backup_missing")),
             _ => EditError::Disk(format!("读不出这份备份：{e}")),
         })
     }
@@ -386,8 +369,7 @@ impl ConfigFile {
             Err(e) => self.notices.raise(
                 "warn",
                 "secrets_tidy",
-                format!("删除不再使用的密钥失败，下次保存时再试：{e}"),
-                format!("Removing unused keys failed and will be retried on the next save: {e}"),
+                Said::new("notice.secrets_tidy").with("detail", e.to_string()),
             ),
         }
     }
@@ -412,8 +394,7 @@ fn load_cache(dir: &Path, notices: &Notices) -> Cache {
         notices.raise(
             "warn",
             "discovery",
-            format!("discovery.json 读不出来，会重新探测各渠道：{e}"),
-            format!("discovery.json could not be read; channels will be probed again: {e}"),
+            Said::new("notice.discovery_unread").with("detail", e),
         );
         Cache::new()
     })

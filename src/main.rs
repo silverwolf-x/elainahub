@@ -2,6 +2,7 @@
 
 mod shell;
 
+use elainahub::said::Said;
 use elainahub::{Gateway, wide};
 use std::ffi::OsString;
 use std::fs::File;
@@ -129,12 +130,11 @@ fn run(args: Args) -> Result<(), String> {
     if let Some(why) = problem {
         gateway.warn(
             "data_dir_fallback",
-            format!("{why}。这次用的是临时目录 {}，原来的设置没有载入。", dir.display()),
-            format!("The data folder is unavailable ({why}); using {} for now.", dir.display()),
+            Said::new("notice.data_dir_fallback").with("path", dir.display().to_string()).with("detail", why),
         );
     }
     if let Err(why) = logging {
-        gateway.warn("log_file", why.clone(), format!("Errors will not be logged: {why}"));
+        gateway.warn("log_file", Said::new("notice.log_file").with("detail", why));
     }
     shell::run(gateway, &instance, autostart, args.tray)
 }

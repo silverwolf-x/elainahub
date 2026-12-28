@@ -11,6 +11,7 @@ use crate::accounts::{Place, header_value};
 use crate::config::{Config, Draft, EditError};
 use crate::import::{parse_import, read_local};
 use crate::oauth::{self, OnLogin};
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::types::{AccountKind, ImportReport, OAuthTokens, Secret};
 use crate::{App, discover, now_ms, proxy_for};
@@ -21,7 +22,7 @@ const MAX_IMPORT: usize = 1000;
 const REFRESH_AT_ONCE: usize = 4;
 
 fn exists(config: &Config, channel: u32) -> Result<(), EditError> {
-    config.channel(channel).map(|_| ()).ok_or_else(|| EditError::Missing("渠道不存在".into()))
+    config.channel(channel).map(|_| ()).ok_or_else(|| EditError::Missing(Said::new("error.channel_missing")))
 }
 
 /// 这个渠道已有的 API 密钥，和它们的账号编号。
@@ -297,11 +298,11 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
         (Some(Texts::Many(all)), None) => all,
         // 只有用户点了按钮才会走到这里。
         (None, Some(kind)) => vec![read_local(kind).map_err(Failure::bad)?],
-        _ => return Err(Failure::bad("content 和 local 要写且只写一个")),
+        _ => return Err(Failure::bad(Said::new("error.import_source"))),
     };
     let parsed: Vec<_> = texts.iter().flat_map(|text| parse_import(text)).collect();
     if parsed.len() > MAX_IMPORT {
-        return Err(Failure::bad(format!("一次最多导入 {MAX_IMPORT} 个，这里有 {} 个", parsed.len())));
+        return Err(Failure::bad(Said::new("error.import_count").with("max", MAX_IMPORT).with("n", parsed.len())));
     }
     let mut report = ImportReport::default();
     app.update(None, |draft| {
@@ -353,10 +354,10 @@ pub(super) struct Login {
 
 pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome {
     let config = app.config();
-    let owner = config.channel(channel).ok_or_else(|| Failure::missing("渠道"))?;
+    let owner = config.channel(channel).ok_or_else(|| Failure::missing("error.channel_missing"))?;
     let kind = login.kind;
     if !matches!(kind, AccountKind::Codex | AccountKind::Claude) {
-        return Err(Failure::bad("只有 codex 和 claude 能登录"));
+        return Err(Failure::bad(Said::new("error.login_kind")));
     }
     // 登录流程由 App 持有，这里只能弱引用，否则互相引用谁也释放不了。
     let weak = Arc::downgrade(app);
@@ -377,8 +378,7 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
                 Err(why) => app.notices.raise(
                     "info",
                     &code,
-                    format!("登录成功，但没查到账号 {id} 的额度：{why}"),
-                    format!("Signed in, but the usage of account {id} is unavailable: {why}"),
+                    Said::new("notice.usage_unread").with("id", id).with("detail", why),
                 ),
             }
         });
@@ -392,12 +392,11 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
 }
 
 fn login_failed(why: String) -> Failure {
-    let en = format!("Sign-in failed: {why}");
-    Failure::new(StatusCode::BAD_GATEWAY, "login", why, en)
+    Failure::new(StatusCode::BAD_GATEWAY, "login", why)
 }
 
 pub(super) fn login_status(app: &App, ticket: &str) -> Outcome {
-    app.logins.status(ticket).map(|status| json!(status)).ok_or_else(|| Failure::missing("登录"))
+    app.logins.status(ticket).map(|status| json!(status)).ok_or_else(|| Failure::missing("error.login_missing"))
 }
 
 #[derive(Deserialize)]
@@ -413,7 +412,7 @@ pub(super) async fn login_callback(app: &App, ticket: &str, callback: Callback) 
 pub(super) fn delete(app: &App, id: u32) -> Outcome {
     app.update(None, |draft| {
         let now = draft.now.clone();
-        let (channel, _) = now.account(id).ok_or_else(|| EditError::Missing("账号不存在".into()))?;
+        let (channel, _) = now.account(id).ok_or_else(|| EditError::Missing(Said::new("error.account_missing")))?;
         draft.set(&["upstream", &channel.id.to_string(), "account", &id.to_string()], &Value::Null)
     })?;
     Ok(json!({}))
@@ -421,7 +420,7 @@ pub(super) fn delete(app: &App, id: u32) -> Outcome {
 
 pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
     if app.pool.get(id).is_none() {
-        return Err(Failure::missing("账号"));
+        return Err(Failure::missing("error.account_missing"));
     }
     if action == "balance" {
         let balance = app.pool.balance(id).await.map_err(Failure::upstream)?;

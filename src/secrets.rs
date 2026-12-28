@@ -16,6 +16,7 @@ use windows_sys::Win32::Security::Cryptography::{
 
 use crate::config::{disk, random_hex};
 use crate::notice::Notices;
+use crate::said::Said;
 use crate::types::{Finding, Secret};
 use crate::{mask, now_ms, redact};
 
@@ -113,12 +114,7 @@ impl Secrets {
             }
             Loaded::Missing => match load(&spare(&path)) {
                 Loaded::Good(slots) => {
-                    notices.raise(
-                        "warn",
-                        "secrets",
-                        "secrets.dat 不见了，已从 secrets.bak 恢复。",
-                        "secrets.dat was missing and has been restored from secrets.bak.",
-                    );
+                    notices.raise("warn", "secrets", Said::new("notice.secrets_restored"));
                     (slots, true)
                 }
                 Loaded::Missing => {
@@ -146,11 +142,9 @@ impl Secrets {
                         notices.raise(
                             "warn",
                             "secrets",
-                            format!("secrets.dat 打不开（{why}），已改用备份。原文件留作 {}。", kept.display()),
-                            format!(
-                                "secrets.dat could not be opened; the backup is in use. Original kept as {}.",
-                                kept.display()
-                            ),
+                            Said::new("notice.secrets_backup")
+                                .with("path", kept.display().to_string())
+                                .with("detail", why),
                         );
                         (slots, true)
                     }
@@ -174,21 +168,13 @@ impl Secrets {
             }
         };
         if let Some(why) = &blocked {
-            notices.raise(
-                "error",
-                "secrets_blocked",
-                format!("{why}。处理好之前不能保存密钥，重新打开软件后再试。"),
-                "secrets.dat cannot be read or set aside. Keys cannot be saved until this is fixed and the app restarted.",
-            );
+            let say = Said::new("notice.secrets_blocked").with("detail", why.as_str());
+            notices.raise("error", "secrets_blocked", say);
         }
         let secrets = Secrets::with(Some(path), notices, slots, blocked)?;
         if stale && let Err(e) = secrets.put_many(Vec::new()) {
-            secrets.notices.raise(
-                "error",
-                "secrets_write",
-                format!("写不进 secrets.dat：{e}"),
-                format!("Cannot write secrets.dat: {e}"),
-            );
+            let say = Said::new("notice.secrets_unwritten").with("detail", e.to_string());
+            secrets.notices.raise("error", "secrets_write", say);
         }
         Ok(secrets)
     }
@@ -237,8 +223,7 @@ impl Secrets {
                 Err(e) => self.notices.raise(
                     "warn",
                     "secrets_spare",
-                    format!("密钥已保存，但备份 secrets.bak 写不进去：{e}"),
-                    format!("Keys were saved, but the backup secrets.bak could not be written: {e}"),
+                    Said::new("notice.secrets_spare").with("detail", e.to_string()),
                 ),
             }
             self.notices.clear("secrets_write");
@@ -361,12 +346,7 @@ fn has_references(dir: &Path) -> bool {
 }
 
 fn lost(notices: &Notices, why: &str) {
-    notices.raise(
-        "error",
-        "secrets",
-        format!("保存的密钥用不了（{why}）。换过 Windows 账户或电脑时会这样。渠道和设置都在，请重新填写各账号的密钥，客户端的密钥也要重新生成。以前日志里的密钥指纹和以后的对不上。"),
-        "Saved keys cannot be used, which happens after changing the Windows account or PC. Channels and settings are intact; please enter the account keys again and create new client keys. Key fingerprints in earlier logs cannot be compared with new ones.",
-    );
+    notices.raise("error", "secrets", Said::new("notice.secrets_lost").with("detail", why));
 }
 
 pub(crate) fn hex(data: &[u8]) -> String {

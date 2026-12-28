@@ -202,6 +202,11 @@ impl Log {
         Some((again.unwrap_or(Ok(false)), live.pick))
     }
 
+    /// 给客户端的报错用哪种语言。
+    pub(crate) fn language(&self) -> String {
+        self.app.config().language.clone()
+    }
+
     /// 给客户端看的文字里不能有任何凭据。
     pub(crate) fn masked(&mut self, text: String) -> String {
         let app = self.app.clone();

@@ -13,6 +13,7 @@ use serde_json::json;
 use super::file::TEMPLATE;
 use super::{Cache, ConfigFile, Draft, Found, check_listen, disk};
 use crate::now_ms;
+use crate::said::Said;
 use crate::secrets::open_v1;
 use crate::types::{Discovery, HiddenCheck, Secret};
 
@@ -59,8 +60,7 @@ impl ConfigFile {
             self.notices.raise(
                 "warn",
                 "upgrade_rename",
-                format!("升级已完成，但旧的 config.json 没能改名：{e}"),
-                format!("The upgrade is complete, but the old config.json could not be renamed: {e}"),
+                Said::new("notice.upgrade_rename").with("detail", e.to_string()),
             );
         }
     }
@@ -140,21 +140,13 @@ impl ConfigFile {
         self.notices.raise(
             "info",
             "upgraded",
-            format!(
-                "已从 v0.1 升级，{} 个渠道都已转换，旧配置留作 config.v1.json。v0.1 的请求日志不迁移，历史从现在开始。",
-                old.channels.len()
-            ),
-            format!(
-                "Upgraded from v0.1 with {} channels; the old file is kept as config.v1.json. Request history starts now.",
-                old.channels.len()
-            ),
+            Said::new("notice.upgraded").with("n", old.channels.len()),
         );
         if !lost.is_empty() {
             self.notices.raise(
                 "error",
                 "upgrade_keys",
-                format!("这些密钥解不开，请重新填写或生成：{}。", lost.join("、")),
-                format!("These keys could not be decrypted, please enter them again: {}.", lost.join(", ")),
+                Said::new("notice.upgrade_keys").with("names", lost),
             );
         }
         Ok(())

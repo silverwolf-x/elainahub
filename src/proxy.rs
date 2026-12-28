@@ -30,6 +30,7 @@ use crate::plugins::Opening;
 use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
 use crate::route::{CLOSED, MAX_TRIES, Pick, Route};
 use crate::rules::{self, Lost, Seen, classify};
+use crate::said::Said;
 use crate::scan::{self, Scan};
 use crate::server::{Body, error_reply};
 use crate::tap::{self, Gate, Reply, Tap};
@@ -161,11 +162,7 @@ pub(crate) async fn forward(
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
     log.record().credentials = credentials;
     if compressed {
-        return reject(
-            log,
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "请求体是压缩过的，网关读不了，请关掉客户端的请求压缩".into(),
-        );
+        return reject(log, StatusCode::UNSUPPORTED_MEDIA_TYPE, Said::new("error.body_compressed"));
     }
     let upload = match Upload::new(body, Scan::new(protocol == Protocol::Gemini)) {
         Ok(upload) => upload,
@@ -195,8 +192,8 @@ pub(crate) async fn forward(
     };
     if !allowed {
         let message = match found {
-            Some((name, _)) => format!("这把客户端密钥不能用模型 {name}"),
-            None => "这把客户端密钥只能用指定的模型，但请求里没有写模型名".to_owned(),
+            Some((name, _)) => Said::new("error.model_denied").with("model", name),
+            None => Said::new("error.model_unnamed"),
         };
         return reject(log, StatusCode::FORBIDDEN, message);
     }
@@ -216,13 +213,14 @@ pub(crate) async fn forward(
     let route = match &found {
         Some(_) => snapshot.routes.find(protocol, &req.model),
         None if subpath || method != Method::POST => snapshot.routes.any(protocol),
-        None => return reject(log, StatusCode::BAD_REQUEST, "请求里没有 model 字段".into()),
+        None => return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field")),
     };
     let Some(route) = route else {
         let message = if snapshot.routes.is_off(&req.model) {
-            format!("模型 {} 已停用", req.model)
+            Said::new("error.model_off").with("model", req.model.as_str())
         } else {
-            format!("没有渠道提供模型 {}{}", req.model, unready(app, &snapshot.config))
+            let detail = unready(app, &snapshot.config);
+            Said::new("error.model_unserved").with("model", req.model.as_str()).with("detail", detail)
         };
         return reject(log, StatusCode::NOT_FOUND, message);
     };
@@ -337,8 +335,9 @@ fn unready(app: &App, config: &Config) -> String {
 }
 
 /// 网关自己拒绝这个请求。
-fn reject(mut log: Log, status: StatusCode, message: String) -> Response<Body> {
+fn reject(mut log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
     log.keep_request();
+    let message = say.into().text(&log.language());
     let message = log.masked(message);
     let record = log.record();
     record.status = status.as_u16();
@@ -904,12 +903,7 @@ impl Flow<'_> {
             }
             if total > MAX_WHOLE {
                 if !answer.sse && matches!(answer.pipe, Pipe::Direct) {
-                    self.engine.app.notices.raise(
-                        "warn",
-                        "usage_unknown",
-                        "有回复超过 32 MiB，这次请求的用量记为不明",
-                        "A reply was larger than 32 MiB; its usage is recorded as unknown",
-                    );
+                    self.engine.app.notices.raise("warn", "usage_unknown", Said::new("notice.usage_unknown"));
                 }
                 return match answer.pipe {
                     Pipe::Direct if !self.rewritten => Held::Commit,
@@ -1233,15 +1227,15 @@ impl Flow<'_> {
         reasons.dedup();
         let idle = (status == StatusCode::BAD_REQUEST).then(|| self.snapshot.plugins.idle_converter(self.protocol));
         let message = match until - now {
-            _ if status == StatusCode::UNAUTHORIZED => "这个渠道需要客户端自己登录".to_owned(),
-            wait @ 1.. => {
-                format!("现在没有可用的账号，最早 {} 秒后恢复：{}", (wait + 999) / 1000, reasons.join("；"))
-            }
-            _ if reasons.is_empty() => "没有可用的账号".to_owned(),
-            _ => format!("没有可用的账号：{}", reasons.join("；")),
+            _ if status == StatusCode::UNAUTHORIZED => Said::new("error.client_login_needed"),
+            wait @ 1.. => Said::new("error.no_account_wait")
+                .with("seconds", (wait + 999) / 1000)
+                .with("reasons", reasons.clone()),
+            _ if reasons.is_empty() => Said::new("error.no_account"),
+            _ => Said::new("error.no_account_why").with("reasons", reasons.clone()),
         };
         let message = match idle.flatten() {
-            Some(plugin) if reasons.contains(&CLOSED) => format!("{message}。请在插件页启用 {plugin}"),
+            Some(plugin) if reasons.contains(&CLOSED) => Said::new("error.converter_off").with("why", message).with("id", plugin.to_string()),
             _ => message,
         };
         let mut response = reject(self.log, status, message);

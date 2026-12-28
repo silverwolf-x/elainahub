@@ -8,6 +8,7 @@ use tokio::task::{block_in_place, spawn_blocking};
 
 use super::{Failure, Outcome};
 use crate::config::{self, EditError};
+use crate::said::Said;
 use crate::secrets::PHONE;
 use crate::types::Secret;
 use crate::{App, sha256};
@@ -49,7 +50,7 @@ pub(super) async fn handle(app: &App, method: &str) -> Outcome {
         "GET" => None,
         "POST" => Some(Some(Secret::ApiKey(config::random_hex(32).map_err(Failure::internal)?))),
         "DELETE" => Some(None),
-        _ => return Err(Failure::missing("接口")),
+        _ => return Err(Failure::missing("error.api_missing")),
     };
     if let Some(secret) = change {
         let saved = block_in_place(|| app.secrets.put_many(vec![(PHONE.into(), secret)]));
@@ -59,8 +60,8 @@ pub(super) async fn handle(app: &App, method: &str) -> Outcome {
     // 问系统要地址可能要等，不能占着转发用的线程。
     let found = spawn_blocking(addresses).await.map_err(|e| Failure::internal(e.to_string()))?;
     let (addresses, error) = match found {
-        Ok(all) => (all, String::new()),
-        Err(e) => (Vec::new(), format!("读不出这台电脑的地址：{e}")),
+        Ok(all) => (all, None),
+        Err(e) => (Vec::new(), Some(Said::new("error.addresses_read").with("detail", e.to_string()))),
     };
     Ok(json!({ "key": current(app), "addresses": addresses, "error": error }))
 }

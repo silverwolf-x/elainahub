@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cost::CostState;
 use crate::plugins::Plugins;
+use crate::said::Said;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -360,14 +361,14 @@ pub enum Cause {
 }
 
 impl Cause {
-    pub(crate) fn en(self) -> &'static str {
-        match self {
-            Cause::Reused => "Another program (for example codex CLI) already used this refresh token. Sign in again.",
-            Cause::Revoked => "The sign-in was revoked. Sign in again.",
-            Cause::Expired => "The sign-in expired. Sign in again.",
-            Cause::Refused => "The upstream kept rejecting this account (401). Sign in again.",
-            Cause::Banned => "The account is restricted or deactivated.",
-        }
+    pub(crate) fn say(self) -> Said {
+        Said::new(match self {
+            Cause::Reused => "reason.reused",
+            Cause::Revoked => "reason.revoked",
+            Cause::Expired => "reason.expired",
+            Cause::Refused => "reason.refused",
+            Cause::Banned => "reason.banned",
+        })
     }
 }
 
@@ -376,7 +377,6 @@ impl Cause {
 pub struct Stop {
     pub cause: Cause,
     pub at_ms: i64,
-    pub reason_en: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,17 +390,17 @@ pub enum AccountStatus {
     Cooling {
         until_ms: i64,
         rule: u8,
-        reason: String,
+        reason: Said,
     },
     /// 刷新令牌失效，要重新登录。
     NeedsLogin {
-        reason: String,
+        reason: Said,
         #[serde(flatten)]
         stop: Option<Stop>,
     },
     /// 上游明确说账号被限制或停用。
     Restricted {
-        reason: String,
+        reason: Said,
         #[serde(flatten)]
         stop: Option<Stop>,
     },
@@ -424,7 +424,7 @@ pub struct LimitView {
     pub what: String,
     pub until_ms: i64,
     pub rule: u8,
-    pub reason: String,
+    pub reason: Said,
 }
 
 /// Codex 账号手里的额度重置券。

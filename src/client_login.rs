@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::accounts::Account;
 use crate::config::Channel;
 use crate::outgoing::outgoing_headers;
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::server::{Body, json_reply};
 use crate::types::{AccountKind, Protocol, RequestState};
@@ -77,8 +78,7 @@ pub(crate) async fn catalogue(
             app.notices.raise(
                 "warn",
                 CATALOGUE_NOTICE,
-                format!("取不到官方的 Codex 模型目录，这次只列出网关自己的模型：{why}"),
-                format!("The official Codex model list is unavailable; only the gateway's models are shown: {why}"),
+                Said::new("notice.catalogue").with("detail", why),
             );
             None
         }
