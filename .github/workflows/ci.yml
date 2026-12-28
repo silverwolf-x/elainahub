@@ -117,12 +117,11 @@ jobs:
           overwrite: true
           if-no-files-found: error
       # 官方的安装动作：取最新正式版，校验 sha256，自带缓存。
+      # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
       - &nsh
         name: Install NSH
         if: steps.changes.outputs.ui != 'false'
         uses: native-shell/setup-nsh@v1
-        with:
-          components: web
       - &ui
         name: Package the UI
         if: steps.changes.outputs.ui != 'false'
