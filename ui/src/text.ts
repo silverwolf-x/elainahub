@@ -83,13 +83,11 @@ export function date(at: number) {
   return `${two(day.getMonth() + 1)}-${two(day.getDate())}`;
 }
 
-// 分档照 AxonHub 的默认值：缓存率 50/80/90/95，首字 3/5/10/20 秒，速度 10/20/60/100。
-const LEVEL = ["red", "yellow", "default", "blue", "green"] as const;
-const tier = (value: number, cuts: number[]) => LEVEL[cuts.filter((cut) => value >= cut).length];
+// 只给差的上色，正常的不上，不然整列花花绿绿。界限取 AxonHub 默认分档里最低的两档。
 export const level = {
-  cache: (ratio: number) => tier(ratio * 100, [50, 80, 90, 95]),
-  speed: (value: number) => tier(value, [10, 20, 60, 100]),
-  first: (ms: number) => tier(-ms, [-20000, -10000, -5000, -3000]),
+  cache: (ratio: number) => (ratio < 0.5 ? "yellow" : "default"),
+  speed: (value: number) => (value < 10 ? "red" : value < 20 ? "yellow" : "default"),
+  first: (ms: number) => (ms >= 20000 ? "red" : ms >= 10000 ? "yellow" : "default"),
 };
 
 export type AmountKind = "money" | "price" | "tokens" | "count" | "time" | "percent" | "ratio" | "speed";

@@ -20,7 +20,7 @@ function title(row: Group) {
   return row.name || (dim() === "account" ? T.accountName({ id: Number(row.id) }) : row.id) || t("board.unnamed");
 }
 const mark = (row: Group) => {
-  if (dim() === "model") return brandOf(row.name);
+  if (dim() === "model") return brandOf(row.id);
   const channel = dim() === "channel" ? byId().get(Number(row.id)) : dim() === "account" ? accountById().get(Number(row.id))?.channel : undefined;
   return channel && channelBrand(channel);
 };
@@ -38,7 +38,7 @@ function Name(props: { row: Group }) {
 function Share(props: { row: Group }) {
   return (
     <View class="w-full flex-row items-center gap-3">
-      <View class="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${dim() === "model" ? colorOf(props.row.name) : "bg-edge"}`} style={{ width: `${(share(props.row) ?? 0) * 100}%` }} /></View>
+      <View class="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${dim() === "model" ? colorOf(props.row.id) : "bg-edge"}`} style={{ width: `${(share(props.row) ?? 0) * 100}%` }} /></View>
       <View class="w-13"><Amount kind="percent" value={share(props.row)} /></View>
     </View>
   );

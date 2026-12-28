@@ -43,8 +43,8 @@ function numbers(): StatItem[] {
   const first = firstOf(sum);
   const pace = paceOf(sum);
   const running = channels().reduce((n, one) => n + one.accounts.reduce((m, account) => m + account.inflight, 0), 0);
-  // 没请求的那几格没有值，跳过，不画成 0。
-  const line = (get: (one: Bucket) => number | null) => buckets().filter((one) => one.requests).map(get).filter((value) => value !== null);
+  // 没请求的那几格没有值，跳过，不画成 0。最后一格还没过完，画上去总像在跌，也不画。
+  const line = (get: (one: Bucket) => number | null) => buckets().slice(0, -1).filter((one) => one.requests).map(get).filter((value) => value !== null);
   return [
     { key: "cost", label: t("common.cost"), icon: "cost", tip: t("common.list_price"), sign: "$", value: T.cash(sum.cost), change: delta(sum.cost, b && b.cost), spark: line((one) => one.cost),
       note: sum.unpriced ? <Tap label={t("common.see_unpriced")} onPress={() => toRequests({ unpriced: "1" })}><Mini icon="warn" tone="yellow" text={T.count(sum.unpriced)} tip={t("common.unpriced_n", { n: sum.unpriced })} /></Tap> : undefined },

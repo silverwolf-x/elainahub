@@ -81,6 +81,8 @@ const usage = (key: string, title: () => string, icon: IconName, width: number, 
   key, get title() { return title(); }, icon, width, amount: { kind: "count", value: (row: Row) => (used(row) ? value(row) : null) },
   press: (row: Row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
 } satisfies Column<Row>, more);
+/** 模型名下面那行：压缩了多少，或者上游用的名字不一样时写上。 */
+const under = (row: Row) => (row.compact ? compactSize(row) : row.upstream_model !== row.model ? row.upstream_model : "");
 const channelOf = (row: Row) => row.channel || t("requests.no_channel");
 
 /** 一格一个数字，靠右；相关的小数字在第二行。 */
@@ -102,15 +104,14 @@ export const columns: Column<Row>[] = [
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
       <View class="w-full min-w-0 flex-row items-center gap-2 pl-6.5">
-        <If when={row().error} else={<Label size="xs" tone="muted" grow text={row().compact ? compactSize(row()) : row().upstream_model !== row().model ? row().upstream_model : ""} tip={row().upstream_model || undefined} />}>
-          <View class="min-w-0 flex-1 flex-row"><Tap label={errorText(row().error)} onPress={() => open(row().id, "tries")}><Label size="xs" tone="red" text={errorText(row().error)} /></Tap></View>
+        <If when={row().effort}>{(effort) => <Tap label={only("effort", effort(), effort())} onPress={() => toggle("effort", effort())}><Pill {...effortPill(effort())} /></Tap>}</If>
+        <If when={row().error} else={<If when={under(row())}>{(text) => <Label size="xs" tone="muted" text={text()} tip={row().upstream_model || undefined} />}</If>}>
+          <View class="min-w-0 shrink flex-row"><Tap label={errorText(row().error)} onPress={() => open(row().id, "tries")}><Label size="xs" tone="red" text={errorText(row().error)} /></Tap></View>
         </If>
         <If when={row().compact}><Tap label={query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></If>
         <Each of={tagsOf(row())} key={(one) => one.text}>{(one) => <Pill text={one().text} tip={one().tip} />}</Each>
       </View>
     ) },
-  { key: "effort", get title() { return t("requests.effort"); }, width: 88, hidden: true, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
-    press: (row) => (row.effort === null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort === null ? t("requests.effort_unknown") : only("effort", row.effort || "unset", row.effort || t("requests.unset_ones"))) },
   { key: "protocol", get title() { return t("common.api"); }, width: 100, pills: (row) => [{ ...protocolPill(row.protocol), text: protocolName(row.protocol) }],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => (
@@ -128,8 +129,8 @@ export const columns: Column<Row>[] = [
     // 还没回完的只知道收了多少字节。
     amount: undefined, align: "end", cell: (row) => <If when={row().flying ? row().bytes : undefined} else={<Amount kind="count" value={used(row()) ? row().usage.output : null} />}>{(bytes) => { const size = () => `${Math.ceil(bytes() / 1024)} KB`; return <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />; }}</If> }),
   usage("cache_write", () => t("common.cache_write"), "cacheWrite", 92, (row) => row.usage.cache_write, { hidden: true }),
-  { key: "cache_rate", get title() { return t("common.hit_rate"); }, icon: "cache", width: 74, sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_usage"),
-    amount: { kind: "percent", value: (row) => rateOf(row.usage), tone: (row) => T.level.cache(rateOf(row.usage) ?? 0) } },
+  { key: "cache_rate", get title() { return t("common.cache_rate"); }, icon: "cache", width: 74, sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_usage"),
+    amount: { kind: "percent", value: (row) => rateOf(row.usage) } },
   { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, icon: "cost", width: 88, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
   { key: "duration", get title() { return t("requests.duration"); }, icon: "duration", width: 80, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.duration_ms },
