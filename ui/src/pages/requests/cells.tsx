@@ -65,7 +65,6 @@ export const tagsOf = (row: Row): PillSpec[] => {
   const tier = row.tier_used ?? row.tier;
   return [
     ...(tier && tier !== "default" && tier !== "auto" ? [{ text: tier, get tip() { return t("requests.tier"); } }] : []),
-    ...(inputOf(row.usage) > 272000 ? [{ text: "272K", get tip() { return t("requests.over_272k"); } }] : []),
     ...(row.usage.cache_write_1h > 0 ? [{ text: "1h", get tip() { return t("requests.cache_1h"); } }] : []),
   ];
 };
