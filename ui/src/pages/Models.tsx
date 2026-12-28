@@ -1,4 +1,4 @@
-import { cleanup, signal, View, windowSize } from "nsh";
+import { cleanup, computed, signal, View, windowSize } from "nsh";
 import { listen, type Loose, type Official } from "../api";
 import * as T from "../text";
 import { Amount, Button, Card, Checkbox, Confirm, Dialog, Empty, Field, Label, Pill, PressArea, SearchField, Segmented, Select, StateMark, Switch, TextField } from "../ui";
@@ -23,18 +23,29 @@ const literal = (model: string) => cleaned(model).replace(/[.*+?^${}()|[\]\\]/g,
 
 const rows = () => data()?.names ?? [];
 const rule = (name: string) => literal(name).replace(/(?<!\d)-|-(?!\d)/g, "-?");
-const targets = () => [...new Set([...rows().map((one) => one.official), ...Object.keys(prices()?.models ?? {})])].sort();
+const targets = computed(() => [...new Set([...rows().map((one) => one.official), ...Object.keys(prices()?.models ?? {})])].sort().map((value) => ({ value, text: value })));
 const has = (text: string) => text.toLowerCase().includes(query().trim().toLowerCase());
-const shown = () => rows().filter((one) => (has(one.official) || one.members.some((member) => has(member.model))) && (tab() !== "on" || one.enabled) && (tab() !== "off" || !one.enabled));
-const vendors = () => [...new Set(shown().map((one) => one.vendor))].sort((a, b) => Number(!a) - Number(!b) || vendorName(a).localeCompare(vendorName(b)));
-const of = (vendor: string) => shown().filter((one) => one.vendor === vendor);
+const shown = computed(() => rows().filter((one) => (has(one.official) || one.members.some((member) => has(member.model))) && (tab() !== "on" || one.enabled) && (tab() !== "off" || !one.enabled)));
+/** 分组一次算完，O(模型数)。 */
+const groups = computed(() => {
+  const out = new Map<string, Official[]>();
+  for (const one of shown()) {
+    const list = out.get(one.vendor);
+    if (list) list.push(one);
+    else out.set(one.vendor, [one]);
+  }
+  return out;
+});
+const vendors = computed(() => [...groups().keys()].sort((a, b) => Number(!a) - Number(!b) || vendorName(a).localeCompare(vendorName(b))));
+const of = (vendor: string) => groups().get(vendor) ?? [];
+const marked = computed(() => new Set(picked()));
 const loose = () => (data()?.unnamed ?? []).filter((one) => has(one.model));
 const named = (list: Official[]) => list.map((one) => ({ name: one.official, enabled: one.enabled }));
-const chosen = () => rows().filter((one) => picked().includes(one.official));
+const chosen = computed(() => rows().filter((one) => marked().has(one.official)));
 const pick = (names: string[], on: boolean) => picked.set(on ? [...new Set([...picked(), ...names])] : picked().filter((name) => !names.includes(name)));
 const channelNames = (ids: number[]) => [...new Set(ids)].map((id) => data()?.channels.find((one) => one.id === id)?.name ?? `渠道 ${id}`).join("、");
 /** 整页价格的整数位一样宽，小数点才对得齐。 */
-const whole = () => Math.max(1, ...rows().flatMap((one) => KEYS.map(([key]) => String(Math.floor(prices()?.models[one.official]?.[key] ?? 0)).length)));
+const whole = computed(() => Math.max(1, ...rows().flatMap((one) => KEYS.map(([key]) => String(Math.floor(prices()?.models[one.official]?.[key] ?? 0)).length))));
 
 function Source() {
   const note = () => {
@@ -70,7 +81,7 @@ function Source() {
 function Row(props: { one: Official }) {
   const price = () => prices()?.models[props.one.official];
   const sub = () => `${props.one.members.length} 个叫法 · ${channelNames(props.one.members.map((member) => member.channel_id)) || "没有渠道"}`;
-  const tags = () => [...(props.one.changed ? [{ text: "自定规则" }] : []), ...marks(price())];
+  const tags = () => (props.one.changed ? [{ text: "自定规则" }] : []);
   const open = () => (
     <PressArea accessibilityLabel={`查看 ${props.one.official}`} onPress={() => opened.set(props.one.official)} class="min-w-0 flex-1 rounded-sm hover:bg-accent">
       <View class="h-5 flex-row items-center gap-3"><Label strong text={props.one.official} /><View class="flex-row items-center gap-1"><Marks list={tags()} /></View></View>
@@ -81,8 +92,9 @@ function Row(props: { one: Official }) {
   return (
     <View class="border-b border-line px-3 py-1.5">
       <View class="flex-row items-center gap-2">
-        <Checkbox label={`选择 ${props.one.official}`} on={picked().includes(props.one.official)} onChange={(on) => pick([props.one.official], on)} />
+        <Checkbox label={`选择 ${props.one.official}`} on={marked().has(props.one.official)} onChange={(on) => pick([props.one.official], on)} />
         {open()}
+        <View class="flex-row items-center justify-end gap-1 md:w-28"><Marks list={marks(price())} /></View>
         <If when={!narrow()}>
           <If when={price() || !prices()} else={<View class="w-96 items-end">{none()}</View>}><View class="flex-row"><Prices rate={price()} int={whole()} /></View></If>
         </If>
@@ -102,14 +114,14 @@ function Row(props: { one: Official }) {
 function Group(props: { vendor: string }) {
   const list = () => of(props.vendor);
   const names = () => list().map((one) => one.official);
-  const count = () => names().filter((name) => picked().includes(name)).length;
+  const count = () => names().filter((name) => marked().has(name)).length;
   return (
-    <View class="overflow-hidden rounded-lg border border-border bg-card">
-      <View class="min-h-11 flex-row items-center gap-2 border-b border-border bg-head px-3">
+    <View>
+      <View class="min-h-9 flex-row items-center gap-2 border-b border-line bg-head px-3">
         <Checkbox label={`全选 ${vendorName(props.vendor)}`} on={count() === names().length} some={count() > 0 && count() < names().length} onChange={(on) => pick(names(), on)} />
         <Label strong text={vendorName(props.vendor)} />
         <Label size="xs" tone="muted" text={String(names().length)} />
-        <If when={!narrow()} else={<View class="flex-1" />}><PriceHeads first="" /></If>
+        <View class="flex-1" />
         <View class="w-12 items-end"><Switch label={`${vendorName(props.vendor)} 全部开关`} on={list().every((one) => one.enabled)} onChange={(on) => void turn(named(list()), on)} /></View>
       </View>
       <Each of={list()} key={(one) => one.official}>{(one) => <Row one={one()} />}</Each>
@@ -131,7 +143,7 @@ function Stray(props: { one: Loose }) {
         <View class="h-5 flex-row items-center"><Label mono text={props.one.model} /></View>
         <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={channelNames(props.one.channel_ids)} /></View>
       </View>
-      <Select class="w-52" searchable label={`把 ${props.one.model} 归到`} placeholder="归到…" value={null} options={targets().map((value) => ({ value, text: value }))} onChange={assign} />
+      <Select class="w-52" searchable label={`把 ${props.one.model} 归到`} placeholder="归到…" value={null} options={targets()} onChange={assign} />
       <View class="w-12 items-end"><Switch label={`启用 ${props.one.model}`} on={props.one.enabled} onChange={flip} /></View>
     </View>
   );
@@ -186,7 +198,16 @@ export function Models() {
         </If>
       }>
         <If when={vendors().length} else={<Empty icon="models" title={rows().length ? "没有匹配的模型" : "还没有模型"} text={rows().length ? undefined : data()?.unnamed.length ? "渠道里的叫法都还没归类，到“未归类”里看。" : "加好渠道，它们的模型会出现在这里。"}><If when={rows().length}><Clear /></If></Empty>}>
-          <Each of={vendors()} key={(vendor) => vendor}>{(vendor) => <Group vendor={vendor()} />}</Each>
+          <View class="overflow-hidden rounded-lg border border-border bg-card">
+            <If when={!narrow()}>
+              <View class="min-h-9 flex-row items-center gap-2 border-b border-border bg-head px-3">
+                <View class="w-4" />
+                <PriceHeads first="模型" marks />
+                <View class="w-12" />
+              </View>
+            </If>
+            <Each of={vendors()} key={(vendor) => vendor}>{(vendor) => <Group vendor={vendor()} />}</Each>
+          </View>
         </If>
       </If>
       <Detail />
