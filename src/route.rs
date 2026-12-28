@@ -1030,6 +1030,12 @@ mod tests {
     /// 有没冷却的就不碰猜测冷却的，插件只影响先后、不影响还能不能重试。
     #[test]
     fn random_picks_keep_the_rules() {
+        // 总次数不变（4000 份配置、16 万次选择），分四个线程各用一个种子跑。
+        std::thread::scope(|scope| {
+            for part in 0..4 {
+                scope.spawn(move || random_picks(part));
+            }
+        });
         let mut dice = Dice(0x5eed_1e55_c0de_cafe);
         let secrets = Arc::new(Secrets::new().expect("secrets"));
         let upstreams = Arc::new(Upstreams::new());
@@ -1051,9 +1057,17 @@ mod tests {
         let routes = Routes::build(&config, &pool, index).expect("routes");
         assert!(routes.find(Protocol::Messages, "gpt-x").is_none(), "别家的模型发给了官方渠道");
         assert!(routes.find(Protocol::Messages, "unknown").is_some());
+    }
+
+    fn random_picks(part: u64) {
+        let mut dice = Dice(0x5eed_1e55_c0de_cafe + part);
+        let secrets = Arc::new(Secrets::new().expect("secrets"));
+        let upstreams = Arc::new(Upstreams::new());
+        let req = request();
+        let job = Job { model: "m", op: operation::GENERATE, login: 0 };
         let mut picks = 0;
         let mut configs = 0;
-        while configs < 4000 || picks < 160_000 {
+        while configs < 1000 || picks < 40_000 {
             configs += 1;
             let config = random_config(&mut dice, &secrets);
             let pool = Pool::new(secrets.clone(), upstreams.clone());
