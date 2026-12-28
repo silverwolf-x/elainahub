@@ -18,9 +18,9 @@ use super::table::{self, Cell};
 use super::view::is_credential;
 use super::{Core, Reply};
 use crate::now_ms;
-use crate::sqlite::Db;
 use crate::said::Said;
 use crate::store::Store;
+use crate::store::sqlite::Db;
 use crate::types::Finding;
 
 /// 时间窗内出错这么多次就停用。

@@ -4,10 +4,10 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::{Failure, Outcome, trial};
+use crate::channels::discover;
 use crate::config::Channel;
-use crate::discover;
 use crate::said::Said;
-use crate::sqlite::{DbError, Value as Cell};
+use crate::store::sqlite::{DbError, Value as Cell};
 use crate::types::{HiddenCheck, Origin, Protocol};
 use crate::{App, now_ms};
 
@@ -90,7 +90,7 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
             let requests = u64::try_from(db.int(sql, &which)?).unwrap_or_default();
             let extra = check.tokens.filter(|n| *n > THRESHOLD).unwrap_or_default();
             let rate = f64::from(extra) / 1e6;
-            let usd = crate::cost::price(db, &check.model)?.map(|(read, input)| {
+            let usd = crate::store::cost::price(db, &check.model)?.map(|(read, input)| {
                 let (a, b) = (read.unwrap_or_default() * rate, input * rate);
                 [a.min(b), a.max(b)]
             });
@@ -100,7 +100,7 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
             shown["extra_usd_per_request"] = json!(usd);
             shown["extra_usd_today"] = json!(usd.map(|both| both.map(|v| v * requests as f64)));
             shown["past"] = json!(check.past);
-            let spent = crate::cost::of(db, &plugins, &[check.request])?;
+            let spent = crate::store::cost::of(db, &plugins, &[check.request])?;
             shown["cost_usd"] = json!(spent.get(&check.request).and_then(|cost| cost.usd));
             Ok(shown)
         };

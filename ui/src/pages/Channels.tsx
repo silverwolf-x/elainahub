@@ -36,10 +36,10 @@ function Try(props: { channel: Channel }) {
   return <IconButton icon={got() ? (got()!.ok ? "ok" : "bad") : "test"} tone={got() ? (got()!.ok ? "green" : "red") : undefined} busy={got() === null} label={got() ? t(got()!.ok ? "channels.works_again" : "channels.broken_again", { text: got()!.text }) : t("channels.test_name", { name: props.channel.name })} onPress={() => test(`c${props.channel.id}`, props.channel, testable(props.channel))} />;
 }
 const table: Column<Channel>[] = [
-  { key: "name", get title() { return t("common.channel"); }, width: 200, grow: 4, text: (row) => row.name,
+  { key: "name", get title() { return t("common.channel"); }, width: 180, grow: 4, text: (row) => row.name,
     cell: (row) => <View class={`max-w-full min-w-0 flex-row items-center gap-2 ${row().enabled ? "" : "opacity-50"}`}><Brand name={brandOf(row())} /><Label strong text={row().name} tip={row().name} /></View>,
     second: (row) => <View class={`w-full min-w-0 flex-row items-center pl-6.5 ${row().enabled ? "" : "opacity-50"}`}><Trouble channel={row()} /></View> },
-  { key: "face", get title() { return t("common.api"); }, width: 260, text: (row) => protocolsOf(row).join(", "), cell: (row) => <View class="-ml-1.75"><Protocols list={protocolsOf(row())} /></View>,
+  { key: "face", get title() { return t("common.api"); }, width: 280, text: (row) => protocolsOf(row).join(", "), cell: (row) => <View class="-ml-1.75"><Protocols list={protocolsOf(row())} /></View>,
     second: (row) => <Label size="xs" tone="muted" text={row().discovery.models.length ? t("channels.models_n", { n: row().discovery.models.length }) : t("channels.no_models")} /> },
   { key: "accounts", get title() { return t("channels.accounts"); }, width: 72, align: "end", text: (row) => `${usable(row).length} / ${row.accounts.length}`,
     cell: (row) => <Label tone={!usable(row()).length ? "red" : usable(row()).length < row().accounts.length ? "yellow" : "default"} text={`${usable(row()).length} / ${row().accounts.length}`} tip={t("channels.usable_all")} /> },
@@ -47,7 +47,7 @@ const table: Column<Channel>[] = [
     second: (row) => <Label size="xs" tone="muted" text={row().accounts.some((one) => one.windows.length) ? t("channels.see_quota") : ""} /> },
   { key: "cost", get title() { return t("channels.cost_today"); }, width: 92, align: "end", text: (row) => String(usageOf(row)?.cost_usd ?? ""), press: seeRequests, hint: () => t("channels.see_requests"),
     cell: (row) => <Amount kind="money" digits={4} int={3} value={usageOf(row())?.cost_usd} />, second: (row) => <Label size="xs" tone="muted" text={usageOf(row()) ? t("channels.times_n", { n: T.count(usageOf(row())!.requests) }) : t("channels.no_requests")} /> },
-  { key: "rate", get title() { return t("common.cache_rate"); }, width: 96, align: "end", text: (row) => String(rate(row) ?? ""), press: seeRequests, hint: () => t("channels.see_requests"),
+  { key: "rate", get title() { return t("common.hit_rate"); }, width: 96, align: "end", text: (row) => String(rate(row) ?? ""), press: seeRequests, hint: () => t("channels.see_requests"),
     cell: (row) => <Amount kind="percent" digits={0} int={3} value={rate(row())} tone={rate(row()) == null ? "faint" : T.level.cache(rate(row())!)} /> },
   { key: "recent", get title() { return t("channels.recent"); }, width: 88, text: () => "", press: seeRequests, hint: () => t("channels.recent_hint"), cell: (row) => <Dots recent={recentOf(row())} />,
     second: (row) => <Label size="xs" tone="muted" text={usageOf(row())?.errors ? t("channels.failed_today", { n: usageOf(row())!.errors }) : ""} /> },
@@ -124,7 +124,7 @@ function List() {
         <SearchField class={narrow() ? "w-full" : "w-60"} value={query()} placeholder={t("channels.search")} onChange={query.set} />
         <Select class={narrow() ? "w-[31%]" : "w-40"} filter clearable label={t("common.api")} value={face()} options={FACES} onChange={face.set} />
         <Select class={narrow() ? "w-[31%]" : "w-32"} filter clearable label={t("common.status")} value={state()} options={STATES} onChange={state.set} />
-        <If when={!narrow()}><Label grow size="xs" tone="muted" text={filtered() ? t("channels.showing", { shown: shown().length, total: channels().length }) : t("channels.order_hint")} /></If>
+        <If when={!narrow()}><View class="min-w-72 flex-1"><Label wrap size="xs" tone="muted" text={filtered() ? t("channels.showing", { shown: shown().length, total: channels().length }) : t("channels.order_hint")} /></View></If>
       </View>
       <If when={picked().length}><Batch /></If>
       </View>

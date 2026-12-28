@@ -2,7 +2,7 @@
 缩写：NA=new-api，S2=sub2api，AX=axonhub，CCH=claude-code-hub，OC=octopus。路径相对 tmp/ref/项目。共识=至少两家。
 
 ## 优先级和权重
-- 现状：渠道 priority 小的先用、相同并为一层（src/config.rs:76-78，src/route.rs:700）；层内按渠道 weight 平滑加权轮询（route.rs:516-517,703）。账号另有一套 priority/weight（types.rs:234-236），priority 只在“用完一个再换”时生效。weight=0：同组有非 0 时不用它（route.rs:191-192）。
+- 现状：渠道 priority 小的先用、相同并为一层（src/config/mod.rs:76-78，src/routing/route.rs:700）；层内按渠道 weight 平滑加权轮询（route.rs:516-517,703）。账号另有一套 priority/weight（types.rs:234-236），priority 只在“用完一个再换”时生效。weight=0：同组有非 0 时不用它（route.rs:191-192）。
 - NA：数字大的先用（model/ability.go:149；web/src/features/channels/constants.ts:490）；同级按权重加权随机，权重都为 0 时均分（model/channel_cache.go:223-242）。
 - S2：数字小越优先（frontend/src/i18n/locales/zh/admin/accounts.ts:97-101,1352）；没有权重，另有“负载因子”（同文件:1349）。
 - CCH：数字小越优先，同级按权重加权随机（messages/zh-CN/settings/providers/form/sections.json:99-108）。
@@ -19,7 +19,7 @@
 | 超时 | AX system.go:322-327；CCH sections.json:412-440；OC group.go:14-16；S2 admin/settings:1116-1122 | 首字节/静默/总超时 | 没有可配项 | 取：全局默认，渠道可覆盖 |
 | 分组/标签 | NA drawer:2202；S2 accounts.ts:120；AX schema.ts:552；CCH batchEdit.json:52 | 标签/分组 | 没有 | 取“标签”，供筛选和批量选；不做分组计费 |
 | 并发上限 | S2 accounts.ts:1348；AX schema.ts:318；CCH sections.json:341 | 并发数 | types.rs:239 | 已有 |
-| 自动禁用/熔断 | NA drawer:2451、channel-health-section.tsx:549,579；AX system.go:335-415；CCH sections.json:363 | 自动禁用/熔断器 | src/rules.rs 内置冷却规则，界面不可配 | 取：只给开关和状态说明，不开放规则编辑 |
+| 自动禁用/熔断 | NA drawer:2451、channel-health-section.tsx:549,579；AX system.go:335-415；CCH sections.json:363 | 自动禁用/熔断器 | src/routing/rules.rs 内置冷却规则，界面不可配 | 取：只给开关和状态说明，不开放规则编辑 |
 | 重试 | NA retry-section.tsx:44,69；AX system.go:313-321；CCH sections.json:383 | 重试次数 | route.rs:21 写死 4 次 | 取：全局一项 |
 | 请求头覆盖 | NA drawer:3005；S2 accounts.ts:1063；OC channel.go:38 | 请求头覆盖 | 账号级 types.rs:248 | 取：渠道级也给 |
 | 透传 | NA drawer:2052；S2 accounts.ts:931；AX schema.ts:413 | 透传请求体 | 没有开关（默认行为未核实） | 不取开关 |
@@ -28,10 +28,10 @@
 | 倍率 | S2 accounts.ts:113；CCH sections.json costMultiplier | 账号倍率/成本倍率 | 没有 | 取：影响花费统计 |
 | RPM | AX schema.ts:414（仅一家，按本次读到的） | 速率限制 | types.rs:242 | 已有 |
 | 账号到期 | S2 accounts.ts:1201（仅一家） | 过期自动暂停 | 没有 | 不取 |
-| 余额预警 | 预警阈值本次未核实；余额展示见 NA lib/channel-balance.ts、CCH providers/_components/balance | 余额 | src/ui/channels.js:56 只显示 | 暂缓 |
+| 余额预警 | 预警阈值本次未核实；余额展示见 NA lib/channel-balance.ts、CCH providers/_components/balance | 余额 | ui/src/pages/Channels.tsx 只显示 | 暂缓 |
 
 ## 渠道的共用设置（全局设一次）
-- 有共识：代理（OC internal/model/setting.go:14；我们 src/ui/settings.js:121）；重试（AX system.go:313；NA retry-section.tsx:44）；自动禁用（NA channel-health-section.tsx:549；AX system.go:335）；超时（AX system.go:322；S2 settings:1116）；会话保持（NA affinity；S2 settings:1311）。
+- 有共识：代理（OC internal/model/setting.go:14；我们 ui/src/pages/Settings.tsx）；重试（AX system.go:313；NA retry-section.tsx:44）；自动禁用（NA channel-health-section.tsx:549；AX system.go:335）；超时（AX system.go:322；S2 settings:1116）；会话保持（NA affinity；S2 settings:1311）。
 - 单家想法：调度策略全局项（AX system.go:330）；模型过滤表达式、模型信息更新间隔（OC setting.go:17-19）；定时测试间隔（NA channel-health-section.tsx:416）。
 
 ## 建议的界面
@@ -49,7 +49,7 @@
 设置页“渠道默认值”：全局代理；最大尝试次数（默认 4，含首次）；首字超时、静默超时、总超时（秒，0=不限）；自动停用异常账号（开关｜开）；会话保持默认。每项在渠道页标“沿用全局 / 已覆盖”。
 
 ## 现有术语 → 通用叫法
-- 并列/分开（ui/channels.js:50,126）→ 同一优先级 / 单独一层
+- 并列/分开（ui/src/pages/Channels.tsx）→ 同一优先级 / 单独一层
 - 账号怎么用 → 账号调度策略；轮询，按权重分 → 加权轮询；用完一个再换 → 故障转移；剩余额度多的先用 → 余量优先；最空闲的先用 → 最少并发（channels.js:190,210）
 - 同一会话用同一个账号 → 会话保持（channels.js:211）
 - “和并列的渠道分流时用” → 上面权重说明（channels.js:212）

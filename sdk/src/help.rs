@@ -191,7 +191,7 @@ impl Host {
                 op::ERROR => caught.error = Some(a.text().unwrap_or("查询失败").to_owned()),
                 op::QUERY_ROW => match values(b, n) {
                     Some(row) => caught.run(|call| call(row)),
-                    None => caught.error = Some("主程序送回的行读不懂".into()),
+                    None => caught.error = Some("无法解析主程序返回的数据行".into()),
                 },
                 _ => {}
             }
@@ -219,14 +219,14 @@ impl Host {
         extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, _b: Str<'_>) {
             // SAFETY: `ctx` 是下面传出去的 `told`，主程序只在这次调用期间回调。
             let told = unsafe { &mut *ctx.cast::<Result<String, String>>() };
-            let text = a.text().unwrap_or("主程序送回的不是文字").to_owned();
+            let text = a.text().unwrap_or("主程序返回的内容不是字符串").to_owned();
             match op {
                 op::RESULT => *told = Ok(text),
                 op::ERROR => *told = Err(text),
                 _ => {}
             }
         }
-        let mut told = Err("主程序没有给出渠道列表".to_owned());
+        let mut told = Err("主程序未返回渠道列表".to_owned());
         (self.channels)(self.ctx, Out { ctx: (&raw mut told).cast(), put });
         told
     }

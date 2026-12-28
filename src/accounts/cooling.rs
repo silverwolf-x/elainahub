@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::rules::{self, Cool};
+use crate::routing::rules::{self, Cool};
 
 const MAX_MARKS: usize = 64;
 /// 不分操作。

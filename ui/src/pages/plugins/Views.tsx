@@ -58,7 +58,7 @@ function Rows(props: { one: ViewGot }) {
 /** 按钮的回答。带 items 的逐份显示全文，别的摊成一句话。 */
 interface Answer { items?: { kind: string; text: string | null; error: Said | null }[]; error?: Said }
 
-/** 请求上的按钮（比如 ft-bodies 的“展开”），回答显示在表下面。 */
+/** 请求上的按钮（比如 bodies 的“展开”），回答显示在表下面。 */
 function Press(props: { one: ViewGot; action: PluginAction }) {
   const got = signal("");
   const failed = signal(false);

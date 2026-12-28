@@ -1,6 +1,6 @@
 # 上游 WebSocket（Codex 的 Responses）
 
-只调研，没写代码。标记：【读】看过源码或只看过匹配行；【猜】推断，动手前要核实。
+已实现，代码在 `src/forward/ws.rs`。下文是动手前的调研和方案。标记：【读】看过源码或只看过匹配行；【猜】推断，动手前要核实。
 路径简写（都在 `tmp/ref/` 下）：AX = `axonhub/llm/transformer/openai/responses`，CPA = `CLIProxyAPI/internal/runtime/executor`，
 CPR = `codex-proxy-rs/backend/crates/providers/openai/src/transport`，S2 = `sub2api/backend/internal/service`。
 
@@ -23,18 +23,18 @@ CPR = `codex-proxy-rs/backend/crates/providers/openai/src/transport`，S2 = `sub
 
 ## 2 我们接在哪
 
-**连接** 走现有的 `client.request()`（`src/proxy.rs:606-611`）：带 `Connection: Upgrade`、`Upgrade: websocket`、`Sec-WebSocket-Key/Version` 发 GET，
-收到 101 后 `hyper::upgrade::on` 拿到裸流。代理、SOCKS、TLS、内网地址检查全部沿用 `src/upstream.rs:530-565`，升级后的连接自动离开 hyper 的池。
+**连接** 走现有的 `client.request()`（`src/forward/proxy.rs:606-611`）：带 `Connection: Upgrade`、`Upgrade: websocket`、`Sec-WebSocket-Key/Version` 发 GET，
+收到 101 后 `hyper::upgrade::on` 拿到裸流。代理、SOCKS、TLS、内网地址检查全部沿用 `src/forward/upstream.rs:530-565`，升级后的连接自动离开 hyper 的池。
 【猜】hyper 的 legacy client 经 CONNECT 代理时升级可用，要实测。
 
 **来源** `answer.source` 现在是 `Incoming`（`proxy.rs:702,838,1331` 用 `frame()`）。改成两种来源的枚举，都实现 `http_body::Body`：
 WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止事件就结束这一轮并把连接还回池。开销 O(消息长度)，空间 O(消息长度)。
-这样 `src/tap.rs`、转换、记账、给客户端的 SSE 都不用动。终止事件：completed / failed / incomplete / cancelled / error；除 completed 外连接丢掉不还（AX:1475-1492【读】）。
+这样 `src/forward/tap.rs`、转换、记账、给客户端的 SSE 都不用动。终止事件：completed / failed / incomplete / cancelled / error；除 completed 外连接丢掉不还（AX:1475-1492【读】）。
 
 **错误** 流里的 `{"type":"error","status":…}` 要按状态码进判定表，和 HTTP 非 2xx 同一条路（AX:1493 会拍平嵌套错误【读】函数名）。
 **响应头** 101 的头是整条连接的，复用时是旧的。给客户端的头合成 200 + `text/event-stream`，去掉 `upgrade`、`connection`、`sec-websocket-*`（CPA 的 `stripWebsocketUpgradeResponseHeaders`【读】）。
 复用连接上的额度和 turn-state 从事件里来：CPR/websocket/exchange/reducer.rs:77-96 读 rate_limits 事件和元数据事件【读】匹配行。
-我们要把这两样交给额度记录和 `ft-turnstate`，事件的确切字段动手时照它核对。
+我们要把这两样交给额度记录和 `turnstate`，事件的确切字段动手时照它核对。
 **自己的头** 这几个握手头是协议要求的，不算“我们自己的头”；下游没带的身份头不补造。`OpenAI-Beta` 下游带了就用下游的。要用户知道。
 
 ## 3 记录
@@ -75,9 +75,9 @@ WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止�
 
 | 文件 | 内容 | 行 |
 |---|---|---|
-| 新 `src/ws.rs` | 帧、握手、池、来源 | 330 |
-| `src/proxy.rs` | 来源枚举、发送分支、退回 | 80 |
-| `src/upstream.rs` | 池挂在 `Upstreams` 上、清理 | 15 |
+| 新 `src/forward/ws.rs` | 帧、握手、池、来源 | 330 |
+| `src/forward/proxy.rs` | 来源枚举、发送分支、退回 | 80 |
+| `src/forward/upstream.rs` | 池挂在 `Upstreams` 上、清理 | 15 |
 | `src/lib.rs`、`types.rs`、`store/**` | 模块、三个字段 | 30 |
 | `src/config/**`、`admin/upstreams.rs` | 渠道开关“WebSocket”，默认关 | 15 |
 | `ui/`、`ui/locales/*` | 开关、记录里的药丸和退回原因 | 25 |

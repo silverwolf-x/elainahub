@@ -13,11 +13,11 @@ use super::{
     Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, NameConfig, Role,
     SiteConfig,
 };
-use crate::discover;
-use crate::import::refuse_admin_key;
-use crate::names;
-use crate::redact::HeaderRules;
+use crate::accounts::import::refuse_admin_key;
+use crate::channels::discover;
+use crate::channels::names;
 use crate::said::Said;
+use crate::store::redact::HeaderRules;
 use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig};
 
 /// 配置哪里不对。

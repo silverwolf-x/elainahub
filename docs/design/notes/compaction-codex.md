@@ -43,19 +43,19 @@
 ## 二、我们缺什么、哪里会错
 
 已有：
-- `/compact` 路径记为 COMPACT（src/proxy.rs:104-108）。
-- 请求分类（plugins/agent-codex/src/lib.rs:74-81），场景标签（plugins/ft-facts/src/lib.rs:15、plugins/ft-scene/src/lib.rs:10）。
-- 计价覆盖 COMPACT（plugins/ft-cost/src/lib.rs:367）。用量从 `usage` 读（src/parse.rs:309,321-343）。
-- 限额按压缩单列（src/accounts.rs:505）。同协议原样转发。
+- `/compact` 路径记为 COMPACT（src/forward/proxy.rs:104-108）。
+- 请求分类（plugins/agent-codex/src/lib.rs:74-81），场景标签（src/forward/scan.rs、plugins/scene/src/lib.rs:10）。
+- 计价覆盖 COMPACT（plugins/cost/src/lib.rs:367）。用量从 `usage` 读（src/store/parse.rs:309,321-343）。
+- 限额按压缩单列（src/accounts/mod.rs:505）。同协议原样转发。
 
 缺口，按严重度：
-1. **trigger 转别的协议时被静默丢掉（读码确认）。** translate 只拦 compaction 条目（plugins/translate/src/responses.rs:222-224）。`compaction_trigger` 落到 226-228，记一笔 loss 后继续。v2 是 GENERATE，过得了 src/proxy.rs:1009。结果：别家模型当普通对话回答，Codex 拿不到 compaction 条目。
+1. **trigger 转别的协议时被静默丢掉（读码确认）。** translate 只拦 compaction 条目（plugins/translate/src/responses.rs:222-224）。`compaction_trigger` 落到 226-228，记一笔 loss 后继续。v2 是 GENERATE，过得了 src/forward/proxy.rs:1009。结果：别家模型当普通对话回答，Codex 拿不到 compaction 条目。
 2. **认不出不带元数据的 v2。** 只看路径、元数据和子代理头（agent-codex lib.rs:63,76）。不看 body。
-3. **/compact 不清我们自己的签名（推断）。** `generates` 不含 /responses/compact（src/proxy.rs:115-118）。清洗条件要求 `self.generates`（1014-1016）。混合渠道下历史里的 `elaina:` 签名会原样发给 OpenAI，可能被拒。
-4. **密文跨账号没保护。** 粘性只是偏好，账号不在候选就换（plugins/ft-affinity/src/lib.rs:113-122）。键含模型（65-67），压缩换模型就换键。没有“密文读不了”的识别和处理。
+3. **/compact 不清我们自己的签名（推断）。** `generates` 不含 /responses/compact（src/forward/proxy.rs:115-118）。清洗条件要求 `self.generates`（1014-1016）。混合渠道下历史里的 `elaina:` 签名会原样发给 OpenAI，可能被拒。
+4. **密文跨账号没保护。** 粘性只是偏好，账号不在候选就换（src/routing/sticky.rs）。键含模型（65-67），压缩换模型就换键。没有“密文读不了”的识别和处理。
 5. **不支持 compact 的上游没有识别。** 我方没找到 404/405/501 的压缩专门处理。可能误冷却账号（未查 cooling 细节）。
 6. **看不出前后大小和成败语义。** 没找到“有没有拿到 compaction 条目”的判定。200 但没有条目会记成功。
-7. **超时（需实测）。** 非流式 compact 总预算 600 秒（src/proxy.rs:42,630-631）。v2 是流式：首事件 120 秒（39,781）；首事件后静默超过 IDLE 判超时（782,791；180 秒，src/relay.rs:34）。压缩期间长时间静默会被砍。
+7. **超时（需实测）。** 非流式 compact 总预算 600 秒（src/forward/proxy.rs:42,630-631）。v2 是流式：首事件 120 秒（39,781）；首事件后静默超过 IDLE 判超时（782,791；180 秒，src/forward/relay.rs:34）。压缩期间长时间静默会被砍。
 
 ## 三、建议（按价值排序）
 
@@ -64,17 +64,17 @@
 | # | 做什么 | 改哪 | 行数 | 复杂度 |
 |---|---|---|---|---|
 | 1 | 转协议遇 compaction_trigger 返回 Err，换下一个渠道。和 222 行并列 | plugins/translate/src/responses.rs | 3 | O(1) |
-| 2 | 认 v2：Codex 请求且 input 末项是 compaction_trigger，归 COMPACTION。先 memmem 预筛，命中才解析末项。注意现在插件钩子是 REQUEST，正文是否已收完要先确认，不能为此阻塞边收边发；不行就在事后解析线程判 | src/parse.rs（优先） | 20 | O(n)，不在请求路径 |
-| 3 | 事后记结果：有没有 compaction 条目；没有就算失败。记 input_tokens（压缩前）、output_tokens（压缩产物，含推理）、费用、耗时。“压缩后真实上下文”取同会话下一次请求的输入 | src/parse.rs、src/types.rs、src/store.rs、src/ui/requests.js | 60 | 解析 O(n)；查下一次走会话索引 O(log N) |
-| 4 | /compact 在混合渠道下也走签名清洗 | src/proxy.rs:1014-1016 | 3 | O(n)，只有 compact |
-| 5 | 带 compaction 密文的请求只发给写它的账号；账号不可用就明确报错。记 密文哈希→账号，定长表 | plugins/ft-affinity | 50 | 请求侧 O(n) 扫描加 O(1) 查表。扫描超微秒级，需只在含 `"compaction` 时做 |
-| 6 | compact 上游 404/405/501：换渠道，不冷却账号 | src/proxy.rs、src/accounts/cooling.rs | 20 | O(1) |
-| 7 | 压缩请求放宽静默超时到总预算 | src/proxy.rs:779-783 | 5 | O(1) |
+| 2 | 认 v2：Codex 请求且 input 末项是 compaction_trigger，归 COMPACTION。先 memmem 预筛，命中才解析末项。注意现在插件钩子是 REQUEST，正文是否已收完要先确认，不能为此阻塞边收边发；不行就在事后解析线程判 | src/store/parse.rs（优先） | 20 | O(n)，不在请求路径 |
+| 3 | 事后记结果：有没有 compaction 条目；没有就算失败。记 input_tokens（压缩前）、output_tokens（压缩产物，含推理）、费用、耗时。“压缩后真实上下文”取同会话下一次请求的输入 | src/store/parse.rs、src/types.rs、src/store/mod.rs、ui/src/pages/Requests.tsx | 60 | 解析 O(n)；查下一次走会话索引 O(log N) |
+| 4 | /compact 在混合渠道下也走签名清洗 | src/forward/proxy.rs:1014-1016 | 3 | O(n)，只有 compact |
+| 5 | 带 compaction 密文的请求只发给写它的账号；账号不可用就明确报错。记 密文哈希→账号，定长表 | src/routing/sticky.rs | 50 | 请求侧 O(n) 扫描加 O(1) 查表。扫描超微秒级，需只在含 `"compaction` 时做 |
+| 6 | compact 上游 404/405/501：换渠道，不冷却账号 | src/forward/proxy.rs、src/accounts/cooling.rs | 20 | O(1) |
+| 7 | 压缩请求放宽静默超时到总预算 | src/forward/proxy.rs:779-783 | 5 | O(1) |
 
 先不做：网关代写摘要（ccLoad 式）、端点互转、单独模型、compact 专价、SSE 心跳。理由：要改正文或自造内容，和“原样透传”冲突，或没看到需求。要单独模型时用现有改名规则做，但换模型会换粘性键。
 
 ## 还差的
 
 - codex-proxy-rs 的账号粘性和超时、octopus 全量、context_management 在 sub2api 的处理没细查。
-- 我方 WebSocket 路径（src/relay.rs）的压缩没查。
+- 我方 WebSocket 路径（src/forward/relay.rs）的压缩没查。
 - Codex 客户端各版本实际带哪些头，没抓包。

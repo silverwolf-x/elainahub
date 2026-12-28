@@ -82,7 +82,7 @@ for (const name of readdirSync(join(root, "plugins"))) {
       const [key, ...rest] = argsOf(code, found.index + found[0].length);
       return [key.slice(1, -1), rest.map((one) => one.split("=")[0].trim())];
     });
-    // ft-cost 的 why 不经过宏，形状一样。
+    // cost 的 why 不经过宏，形状一样。
     for (const [, key, body] of code.matchAll(/\bwhy\(\s*"(\w+)",\s*json!\(\{([^}]*)\}/g)) calls.push([key, [...body.matchAll(/"(\w+)"\s*:/g)].map((found) => found[1])]);
     for (const [key, args] of calls) {
       for (const language of ["zh", "en"]) {

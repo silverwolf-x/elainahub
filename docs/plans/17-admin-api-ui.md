@@ -87,7 +87,7 @@ v0.1 的 `/api/channels`、`/api/settings` 已删除，列表也不再带请求�
 接口失败：操作处显示原因，不弹窗堆叠。SSE 断开：5 秒后重连并重拉一次 `state`。插件视图报错：只影响那一块。两个窗口同时改：后写者看到 409 和「已被修改，刷新后再试」。
 
 ## 文件
-`src/admin.rs`、`src/ui.html`。`admin.rs` 超过 800 行时按资源拆成 `src/admin/*.rs`。
+`src/admin/mod.rs`、`ui/src/`。`admin/mod.rs` 超过 800 行时按资源拆成 `src/admin/*.rs`。
 
 ## 验收
 推理密钥、检测密钥、跨源页面、`Origin: null` 调管理接口都被拒；`state` 与 `live` 里搜不到任何密钥；改一个账号字段后 1 秒内另一个窗口更新；10 万条日志取最近 50 条 ≤ 20 ms；关掉任一插件后页面不报错。界面截图只在 Actions 里做。

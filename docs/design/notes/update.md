@@ -4,9 +4,9 @@
 
 ## 现状
 - 只请求一个地址 `api.github.com/.../releases`（src/update.rs:17），整体 30 秒超时（src/update.rs:142-144），安装包 600 秒，中断后从头下。
-- 只走总代理；总代理为空就直连（src/update.rs download、src/upstream.rs:574-581），不读系统代理。
-- 点按钮是实时请求（src/admin.rs:352-353），没有时间缓存；自动检查每 24 小时一次（src/update.rs:245-250）。慢和失败来自线路，不是缓存。
-- 同类问题：价格表也只有一个地址 raw.githubusercontent.com（plugins/ft-cost/plugin.toml:33）。
+- 只走总代理；总代理为空就直连（src/update.rs download、src/forward/upstream.rs:574-581），不读系统代理。
+- 点按钮是实时请求（src/admin/mod.rs:352-353），没有时间缓存；自动检查每 24 小时一次（src/update.rs:245-250）。慢和失败来自线路，不是缓存。
+- 同类问题：价格表也只有一个地址 raw.githubusercontent.com（plugins/cost/plugin.toml:33）。
 
 ## 共识表
 | 功能 | 谁有（file:line） | 他们的说法 | 我们现在 | 拿不拿 |

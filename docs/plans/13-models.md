@@ -30,12 +30,12 @@
 - “立即同步”每次都有回话：按钮旁写上次同步时间或失败原因，另弹一条提示。
 
 ## 模型名归类
-中转把同一个型号写成 `DeepSeek-Flash`、`deepseek/deepseek-v4-flash`、`deepseek-flash-free`、`[xx]deepseek-flash-1017`。官方名和价格同一个来源：插件的 `models()` 给出 `[{name, vendor, same}]`，由 `ft-cost` 的价表提供，不另存名字表。插件关掉就不归类。
+中转把同一个型号写成 `DeepSeek-Flash`、`deepseek/deepseek-v4-flash`、`deepseek-flash-free`、`[xx]deepseek-flash-1017`。官方名和价格同一个来源：插件的 `models()` 给出 `[{name, vendor, same}]`，由 `cost` 的价表提供，不另存名字表。插件关掉就不归类。
 
 - 先洗干净：小写，去掉厂商路径、方括号标签和 `free`，Claude 还去掉 `-thinking`（同型号同价；别家的 `-thinking` 是单独的型号，留着），点、下划线、冒号、空格都写成横线。洗完先查表，再试去掉末尾日期的。横线有没有都算同一个，但数字之间的不能少（`gpt-5-6` 不是 `gpt-56`）。
 - 默认正则由官方名生成，例如 `gpt-5.6-sol` 是 `gpt-?5-6-?sol`，只给人看和改。用户写了 `[name."…"] pattern` 才真的跑正则，匹配整个干净的名字；优先级是用户正则高于内置表，同时匹配两条就不归类。改过规则的内置模型，内置表认得的叫法仍归它，除非别的用户规则明确分走。归类预览和实际归类是同一个函数。
 - 价表里有带日期的版本，又没有用 `same` 说明是同一个模型时，这个名字不认别的日期（如 `gpt-4o`）。版本不同不合并。
-- `deepseek-v4-flash` 和 `deepseek-v4-flash-vision-exp` 归到 `deepseek-flash`。DeepSeek 的价格页（2026-12-28 查）写着这两个旧型号已下线，请求由 DeepSeek-V4.1-Flash-1214 处理，按 Flash 的价格收费。这份对照写在 `plugins/ft-cost/src/litellm.rs` 的 `FLASH_NAMES`。
+- `deepseek-v4-flash` 和 `deepseek-v4-flash-vision-exp` 归到 `deepseek-flash`。DeepSeek 的价格页（2026-12-28 查）写着这两个旧型号已下线，请求由 DeepSeek-V4.1-Flash-1214 处理，按 Flash 的价格收费。这份对照写在 `plugins/cost/src/litellm.rs` 的 `FLASH_NAMES`。
 - `enabled = false` 停用一个官方名和它的所有写法，请求时回 404。没归类的名字也能这样停用。自己定义的 `[[model]]` 不受影响。
 - 同一渠道有多个写法时，先用官方名，再用不带 `free` 和 `-thinking` 的。
 - 每次尝试记下官方名，存在 `attempt.official`，计价用它；官方名没有价时看原来的写法。用户给中转的写法单独写过价格时照用户的。SDK 里它在 `RecordView::try_officials`：`TryView` 是数组元素，加字段会让旧插件读错位。
@@ -52,7 +52,7 @@
 
 登录账号的渠道通常没有模型列表。这时名字取自预设文件里的 `login_names`，是从官方公开的列表抄来的，出处和日期写在文件里。它会过时，也不保证你的套餐都能用；没列出的官方模型照样能请求。存着的登录账号给任何客户端用，这些名字所有客户端都看得到；客户端自带登录的只在请求带着登录时列出。
 
-## 场景（ft-scene）
+## 场景（scene）
 内置插件，钩子 `request`。设置是一张表：类别 → 模型名。类别由主程序认：先看客户端明说的头，压缩还看正文的开头句子（见 94）。例：`auxiliary → cheap`、`compaction → 某长上下文模型`。默认表是空的，等于不动。权限检查在改写之前做，按客户端要的名字判断。场景规则是你自己写的，不算越权。
 Codex 的后台任务同样按卡 10 的类别走。
 
@@ -60,7 +60,7 @@ Codex 的后台任务同样按卡 10 的类别走。
 `[[model]]` 引用不存在的渠道：保存时拒绝并写明；手改文件时整份不生效，旧配置继续用。某层所有目标都不支持客户端协议且转换插件关着：该层视为空。场景指向不存在的模型：保留原模型并在插件错误里显示，不让请求失败。
 
 ## 文件
-`src/route.rs`、`src/names.rs`、`src/config.rs`、`plugins/ft-scene/`、`src/ui.html`。
+`src/routing/route.rs`、`src/channels/names.rs`、`src/config/mod.rs`、`plugins/scene/`、`ui/src/`。
 
 ## 验收（mock）
 两层转移；同层 2:1 分流；`gpt-*` 命中且精确名优先；五种类别进五个模型；权限只允许 `a` 时请求 `b` 返回 403，场景把 `a` 改成 `b` 时放行；循环引用无法保存；改名后请求其余字节不变。
@@ -84,7 +84,7 @@ Codex 的后台任务同样按卡 10 的类别走。
 | `thinks` | `supports_reasoning` 写 false → no；否则 `thinking_always_on` → always，`thinking_on_by_default` → default，`supports_reasoning` 为 true 或有档位 → yes；都没有是不知道（null） |
 | `retires` | `deprecation_date` |
 
-`GET /api/state` 的每个官方模型带 `about`，价表里没有是 null。`can` 只列写 true 的，没列出的意思是“价表没写支持”。同一型号带日期的写法并到主名字时，用主名字的能力。价格被扣下的型号，能力也沿用旧的。内嵌的 `assets/prices.json` 和升级前存盘的价表没有 `about`，下次下载成功才有。
+`GET /api/state` 的每个官方模型带 `about`，价表里没有是 null。`can` 只列写 true 的，没列出的意思是“价表没写支持”。同一型号带日期的写法并到主名字时，用主名字的能力。价格被扣下的型号，能力也沿用旧的。内嵌的 `prices.json` 和升级前存盘的价表没有 `about`，下次下载成功才有。
 
 用法（只在协议转换时，同协议直通不改）：
 

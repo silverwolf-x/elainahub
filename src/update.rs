@@ -269,7 +269,7 @@ pub(crate) fn status(app: &App) -> Value {
         "prerelease": latest.is_some_and(|r| r.prerelease),
         "notes": latest.and_then(|r| r.body.as_deref()),
         "url": latest.map(|r| &r.html_url),
-        "published_ms": latest.and_then(|r| r.published_at.as_deref()).and_then(crate::rules::date_ms),
+        "published_ms": latest.and_then(|r| r.published_at.as_deref()).and_then(crate::routing::rules::date_ms),
         "checked_ms": (last.checked_ms > 0).then_some(last.checked_ms),
         "asset": asset.map(|a| json!({
             "name": a.name, "size": a.size, "digest": a.digest, "url": a.browser_download_url,

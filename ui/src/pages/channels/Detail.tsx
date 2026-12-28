@@ -21,13 +21,12 @@ const table = (channel: () => Channel): Column<Account>[] => [
   { key: "name", get title() { return t("common.name"); }, width: 180, grow: 3, text: nameOf, cell: (row) => <Label strong tone={row().enabled ? "default" : "muted"} text={nameOf(row())} />,
     second: (row) => <Label size="xs" tone="muted" text={[KIND[row().kind], row().plan, row().key_tail && `…${row().key_tail}`, row().note].filter(Boolean).join(" · ")} /> },
   { key: "state", get title() { return t("common.status"); }, width: 132, grow: 1, text: (row) => stateOf(row).text, cell: (row) => <StateMark icon={stateOf(row()).icon} tone={stateOf(row()).tone} text={stateOf(row()).text} tip={stateOf(row()).note || undefined} />,
-    second: (row) => <Label size="xs" tone="muted" text={stateOf(row()).note} /> },
+    second: (row) => <Label size="xs" tone="muted" text={stateOf(row()).note} tip={stateOf(row()).note || undefined} /> },
   { key: "priority", get title() { return t("common.priority"); }, width: 64, align: "end", text: (row) => String(row.priority), cell: (row) => <Label text={String(row().priority)} tip={t("channels.priority_help")} /> },
   { key: "quota", get title() { return t("channels.quota_balance"); }, width: 196, grow: 1, text: () => "",
     cell: (row) => <If when={row().windows[0]} else={<Left balance={row().balance} int={1} />}>{(one) => <Window one={one()} />}</If>,
     second: (row) => <If when={row().windows[1]} else={<Label size="xs" tone="muted" text={say(row().usage_error) || (row().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(row().balance!.checked_ms) }) : "")} />}>{(one) => <Window one={one()} />}</If> },
-  { key: "rate", get title() { return t("channels.multiplier"); }, width: 96, text: (row) => String(row.balance?.rate ?? ""), cell: (row) => <Multiplier balance={row().balance} />,
-    second: (row) => <Label size="xs" tone="muted" text={say(row().balance?.rate_why)} tip={say(row().balance?.rate_why) || undefined} /> },
+  { key: "rate", get title() { return t("channels.multiplier"); }, width: 96, text: (row) => String(row.balance?.rate ?? ""), cell: (row) => <Multiplier balance={row().balance} /> },
   { key: "recent", get title() { return t("channels.recent"); }, width: 88, text: () => "", cell: (row) => <Dots recent={row().recent} />, second: (row) => <Label size="xs" tone="muted" text={row().inflight ? t("channels.inflight", { n: row().inflight }) : ""} /> },
   { key: "cost", get title() { return t("channels.cost_today"); }, width: 92, align: "end", text: (row) => String(costOf(row)?.cost_usd ?? ""), press: (row) => { go("requests"); setQuery({ account: String(row.id) }); }, hint: () => t("channels.see_account_requests"),
     cell: (row) => <Amount kind="money" digits={4} int={3} value={costOf(row())?.cost_usd} />, second: (row) => <Label size="xs" tone="muted" text={costOf(row()) ? t("channels.times_n", { n: T.count(costOf(row())!.requests) }) : t("channels.no_requests")} /> },
@@ -120,7 +119,7 @@ function Faces(props: { channel: Channel; class: string }) {
       <Each of={FACES} key={(id) => id}>{(id) => (
         <View class={stacked() ? "gap-1" : "flex-row items-center gap-2"}>
           <View class="flex-row items-center gap-2"><View class="w-32"><ProtocolPill protocol={id()} /></View>
-          <View class="w-16"><StateMark icon={look(id()).icon} tone={look(id()).tone} text={look(id()).text} tip={say(at(id())?.reason) || undefined} /></View></View>
+          <View class="w-20"><StateMark icon={look(id()).icon} tone={look(id()).tone} text={look(id()).text} tip={say(at(id())?.reason) || undefined} /></View></View>
           <If when={!login()} else={<If when={at(id())?.status === "yes"}><Label mono wrap text={at(id())?.prefix ?? ""} /></If>}><View class={stacked() ? "flex-row items-center gap-2" : "min-w-0 flex-1 flex-row items-center gap-2"}>
             <EditField mono class="flex-1" label={t("channels.url_of", { protocol: id() })} value={at(id())?.manual || at(id())?.status === "yes" ? at(id())!.prefix : ""} placeholder={t("channels.write_url")} onSave={(value) => set(id(), value)} />
             <View class={at(id())?.manual ? "" : "opacity-0"}><IconButton icon="undo" label={t("channels.revert_auto")} disabled={!at(id())?.manual} onPress={() => set(id(), "")} /></View>
@@ -138,7 +137,7 @@ function Models(props: { channel: Channel; class: string }) {
   const key = (model: string) => `m${props.channel.id}/${model}`;
   const keyed = () => props.channel.accounts.find((one) => one.enabled && one.kind !== "client_login");
   return (
-    <Card title={t("channels.models_title", { n: props.channel.discovery.models.length })} icon="models" class={props.class} actions={<SearchField class="w-40" label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} />}>
+    <Card title={t("channels.models_title", { n: props.channel.discovery.models.length })} icon="models" class={props.class} actions={<SearchField class={windowSize().width < 1100 ? "w-32" : "w-40"} label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} />}>
       <If when={list().length} else={<Label tone="muted" text={props.channel.discovery.models.length ? t("common.no_match") : t("channels.not_read")} />}>
         <If when={keyed()}><Label size="xs" tone="muted" wrap text={keyed()!.kind === "api_key" ? t("channels.click_test") : t("channels.click_test_login")} /></If>
         <View class="flex-row flex-wrap gap-1.5"><Each of={all() ? list() : list().slice(0, LIMIT)} key={(one) => one}>{(one) => <Button size="sm" text={one()} disabled={!keyed()} busy={tests()[key(one())] === null} icon={tests()[key(one())] ? (tests()[key(one())]!.ok ? "ok" : "bad") : undefined} onPress={() => test(key(one()), props.channel, keyed(), one())} />}</Each>
@@ -210,7 +209,8 @@ export function Detail(props: { channel: Channel }) {
         <View class={row()}><Faces class={half()} channel={props.channel} /><Models class={half()} channel={props.channel} /></View>
         <Aliases channel={props.channel} />
         <PluginViews slot="channel" subject={props.channel.id} card />
-        <View class={row()}><Settings class={half()} channel={props.channel} /><Hidden class={half()} channel={props.channel} /></View>
+        {/* 设置项左右排，半张卡在 1100 以下会把说明挤成一窄条。 */}
+        <View class={windowSize().width < 1100 ? "gap-3" : "flex-row gap-3"}><Settings class={windowSize().width < 1100 ? "w-full" : "min-w-0 flex-1"} channel={props.channel} /><Hidden class={windowSize().width < 1100 ? "w-full" : "min-w-0 flex-1"} channel={props.channel} /></View>
       </Scroll>
       <AccountDrawer channel={props.channel} />
       <Confirm open={asking()} onClose={() => asking.set(false)} danger busy={busy().delete} title={t("channels.delete_name", { name: props.channel.name })} action={t("common.delete")} text={t("channels.delete_text", { n: props.channel.accounts.length })} onConfirm={remove} />

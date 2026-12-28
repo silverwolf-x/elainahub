@@ -1,41 +1,18 @@
 pub mod accounts;
 pub mod admin;
-pub mod balance;
-mod client_login;
-mod compact;
+pub mod channels;
 pub mod config;
-pub mod cost;
-pub mod discover;
-pub mod import;
-mod ledger;
-mod mask;
-mod names;
+pub mod forward;
 pub mod notice;
-pub mod oauth;
-mod outgoing;
-pub mod parse;
 pub mod plugins;
-pub mod proxy;
-pub mod redact;
-mod relay;
-pub mod route;
-pub mod rules;
+pub mod routing;
 pub mod said;
-pub mod scan;
 pub mod secrets;
 pub mod server;
-mod sites;
-pub mod sqlite;
-mod sticky;
 pub mod store;
-pub mod tap;
 mod tasks;
 pub mod types;
 mod update;
-pub mod upload;
-pub mod upstream;
-mod webui;
-mod ws;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -57,16 +34,17 @@ use tokio::sync::{Notify, watch};
 use tokio::task::{JoinSet, block_in_place};
 
 use crate::accounts::Pool;
+use crate::accounts::oauth::Logins;
+use crate::channels::names;
 use crate::config::{Channel, ClientConfig, Config, ConfigFile, Draft, EditError, Prepared};
+use crate::forward::upstream::{HttpClient, Upstreams, dead_proxy, explain, first_proxy};
 use crate::notice::{Finder, Live, Notices, Trouble};
-use crate::oauth::Logins;
 use crate::plugins::Plugins;
-use crate::route::Routes;
+use crate::routing::route::Routes;
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::types::{AccountKind, Fault, Secret};
-use crate::upstream::{HttpClient, Upstreams, dead_proxy, explain, first_proxy};
 
 /// Unix 毫秒。
 pub fn now_ms() -> i64 {

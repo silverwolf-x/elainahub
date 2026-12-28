@@ -149,7 +149,7 @@ impl Draft {
             let new = table.get("base_url").and_then(Item::as_str).map(str::to_owned);
             let (Some(old), Some(mut new)) = (old.map(|c| c.base_url.as_str()), new) else { continue };
             // 改过的地址整理好再存。写错的留着，后面的配置检查会说明。
-            if let Ok((tidied, _)) = crate::discover::normalize(&new)
+            if let Ok((tidied, _)) = crate::channels::discover::normalize(&new)
                 && tidied != old
                 && tidied != new
             {

@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use super::writer::lost_record;
 use super::{HOUR_MS, Hour, HourKey};
-use crate::parse::{Parsed, ParsedTry};
 use crate::plugins::{PRICES, PluginError, Plugins};
-use crate::redact::HeaderList;
 use crate::said::Said;
-use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
+use crate::store::parse::{Parsed, ParsedTry};
+use crate::store::redact::HeaderList;
+use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
 use crate::types::{AttemptFacts, Origin, Protocol, Usage, UsageState};
 
 /// 一个事务补算这么多条。
@@ -69,7 +69,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed) -> Result<(), DbError> {
     if !matches!(p.operation, operation::GENERATE | operation::COMPACT) {
         return Ok(());
     }
-    // 失败又没报用量的不计费，和 `ft-cost` 一样。
+    // 失败又没报用量的不计费，和 `cost` 一样。
     let billed = |t: &&ParsedTry| t.usage_state != UsageState::Missing || (200..300).contains(&t.status);
     p.tries.iter().filter(billed).try_for_each(|t| {
         let owed = Owed {

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use elainahub::Gateway;
-use elainahub::upstream::{HttpClient, http_client};
+use elainahub::forward::upstream::{HttpClient, http_client};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -307,8 +307,8 @@ fn failover_stream_usage_and_restart() {
         for login in ["chatgpt-account-id", "oauth-"] {
             assert!(!seen.iter().any(|s| s.headers.contains(login)), "{login}");
         }
-        // 编译进了 ft-turnstate，来历不明的状态第一次就不带。
-        assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "ft-turnstate")));
+        // 编译进了 turnstate，来历不明的状态第一次就不带。
+        assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "turnstate")));
         assert!(!seen[1].headers.contains("x-codex-turn-state"));
         assert!(seen[1].headers.contains("context-1m"));
     }
@@ -377,7 +377,7 @@ fn failover_stream_usage_and_restart() {
     let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
     let (status, body) = api.send("POST", &responses, &headers, trigger.to_string().into());
     assert_eq!(status, 400);
-    assert!(String::from_utf8_lossy(&body).contains("让原厂压缩对话"));
+    assert!(String::from_utf8_lossy(&body).contains("对话压缩仅原厂支持"));
     // 上游没有旧压缩接口：同一个账号改用新写法。换了渠道缓存就全掉，回复变错了客户端会丢掉整段对话。
     for name in ["left", "right"] {
         let mut one = channel(format!("{mock}/{name}/v1"));

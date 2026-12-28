@@ -1,5 +1,5 @@
 //! 四种协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
-#![cfg(feature = "ft-cost")]
+#![cfg(feature = "cost")]
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -11,19 +11,19 @@ use bytes::Bytes;
 use elaina_plugin::outcome;
 use elainahub::Gateway;
 use elainahub::config::FeatureConfig;
-use elainahub::cost::{self, CostState};
-use elainahub::parse::{Parsed, parse};
+use elainahub::forward::upstream::http_client;
 use elainahub::plugins::Plugins;
-use elainahub::redact::HeaderRules;
 use elainahub::said::Said;
 use elainahub::secrets::Secrets;
-use elainahub::sqlite::{Db, DbError};
 use elainahub::store::Store;
+use elainahub::store::cost::{self, CostState};
+use elainahub::store::parse::{Parsed, parse};
+use elainahub::store::redact::HeaderRules;
+use elainahub::store::sqlite::{Db, DbError};
 use elainahub::types::{
     CompactKind, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
     UsageState,
 };
-use elainahub::upstream::http_client;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http_body_util::BodyExt;
@@ -209,7 +209,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     const SURCHARGE: &str = "/models/claude-haiku-5-5/more/0/in";
     const OVER: &str = "/models/claude-haiku-5-5/more/0/over";
     type Change = fn(&str, &Value) -> Option<(String, Value)>;
-    let built: Value = serde_json::from_str(include_str!("../assets/prices.json")).expect("prices");
+    let built: Value = serde_json::from_str(include_str!("../plugins/cost/prices.json")).expect("prices");
     let price = |all: &Value, at: &str| all.pointer(at).and_then(Value::as_f64);
     let [old, surcharge, over] = [PRICE, SURCHARGE, OVER].map(|at| price(&built, at).expect("price"));
     let feeds = dir.join("feeds");
@@ -311,9 +311,9 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     future["updated"] = "2099-01-01".into();
     future["models"]["gpt-5.2"]["in"] = (old * 2.0).into();
     *site.lock().expect("site") = gzip(&good.to_string());
-    std::fs::write(feeds.join("ft-cost.prices.data"), future.to_string()).expect("data");
+    std::fs::write(feeds.join("cost.prices.data"), future.to_string()).expect("data");
     let note = json!({"url": format!("{base}{PATH}"), "fetched_ms": 1}).to_string();
-    std::fs::write(feeds.join("ft-cost.prices.json"), note).expect("note");
+    std::fs::write(feeds.join("cost.prices.json"), note).expect("note");
     let gateway = start();
     let got = ask(&rt, &gateway, "GET", "/api/prices", String::new());
     assert_eq!(price(&got, PRICE), Some(old));
@@ -377,7 +377,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let dir = super::tmp().join(format!("cost-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let load = |feature: &FeatureConfig| {
-        let all = BTreeMap::from([("ft-cost".to_owned(), feature.clone())]);
+        let all = BTreeMap::from([("cost".to_owned(), feature.clone())]);
         let plugins = Plugins::load(&dir, &all);
         plugins.attach(secrets.clone());
         plugins
@@ -388,8 +388,8 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // 写错的手写价：写盘前就拒收；程序启动时配置里已经是错的，按默认设置照常运行，不能停掉计价。
     let mut bad = feature.clone();
     bad.settings = json!({"prices": {"by-hand": "abc"}}).as_object().expect("object").clone();
-    assert!(plugins.try_settings(&BTreeMap::from([("ft-cost".to_owned(), bad.clone())])).is_err());
-    assert!(load(&bad).views().iter().any(|one| one.id == "ft-cost" && one.stopped.is_none()));
+    assert!(plugins.try_settings(&BTreeMap::from([("cost".to_owned(), bad.clone())])).is_err());
+    assert!(load(&bad).views().iter().any(|one| one.id == "cost" && one.stopped.is_none()));
     let save = |parsed: &Parsed| {
         let errors = db.transaction(|tx| Ok(plugins.record(parsed, tx).errors)).expect("transaction");
         assert!(errors.is_empty(), "{errors:?}");
@@ -479,7 +479,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     drop(db);
 
     // 从写进日志库到接口读出来：账单各行加起来就是那个请求的钱，按小时、模型、渠道汇总也都等于各请求之和。
-    let table: Value = serde_json::from_str(include_str!("../assets/prices.json")).expect("prices");
+    let table: Value = serde_json::from_str(include_str!("../plugins/cost/prices.json")).expect("prices");
     let long = |(name, entry): (&String, &Value)| Some((name.clone(), entry["more"][0]["over"].as_u64()?));
     let (long, over) = table["models"].as_object().expect("models").iter().find_map(long).expect("over");
     let event = format!(
@@ -524,7 +524,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(missing(), (2, CostState::Unpriced));
     // 花费插件自己的页面（按天那张表）也要说少了几个。
     let page = |store: &Store| {
-        let page = store.read(|db| Ok(plugins.view("ft-cost", 4, 0, 0, db))).expect("read").expect("page");
+        let page = store.read(|db| Ok(plugins.view("cost", 4, 0, 0, db))).expect("read").expect("page");
         page["rows"].as_array().expect("rows").iter().map(|row| row[3].as_i64().expect("unpriced")).sum::<i64>()
     };
     assert_eq!(page(&store), 2);

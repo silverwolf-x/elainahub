@@ -108,7 +108,7 @@ function today({ stats }: Shown): StatItem[] {
   return [
     { key: "cost", label: t("panel.cost_today"), icon: "cost", value: !stats.count ? "—" : stats.cost_usd == null ? t("panel.unpriced") : money(stats.cost_usd), note: note(stats.cost_unknown ? t("panel.unpriced_n", { n: count(stats.cost_unknown) }) : "") },
     { key: "count", label: t("nav.requests"), icon: "requests", value: count(stats.count), note: note(stats.failed ? t("panel.failed_n", { n: count(stats.failed) }) : t("common.no_failures"), stats.failed ? "red" : "muted") },
-    { key: "tokens", label: t("panel.tokens"), icon: "input", value: tokens(usage.input + usage.cache_read + usage.cache_write + usage.output), note: note(stats.cache_rate == null ? "" : t("panel.cache", { rate: percent(stats.cache_rate) })) },
+    { key: "tokens", label: t("common.tokens"), icon: "input", value: tokens(usage.input + usage.cache_read + usage.cache_write + usage.output), note: note(stats.cache_rate == null ? "" : t("panel.cache", { rate: percent(stats.cache_rate) })) },
     { key: "first", label: t("common.ttft"), icon: "output", value: stats.ttft_ms == null ? "—" : duration(stats.ttft_ms) },
   ];
 }

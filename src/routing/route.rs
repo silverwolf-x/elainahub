@@ -1,0 +1,925 @@
+//! 模型到候选的表，以及每次尝试选谁。规则见 docs/plans/06-scheduling.md 和 13-models.md。
+//! 查表 O(1)，通配 O(通配数)。选一次 O(候选数)，没有人被跳过时不分配。
+//! 会话上次用的账号（`Sticky`）还能用就先用它，不管在第几个渠道；额度快用完的靠后。
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use elaina_plugin::{Candidate, agent, operation};
+use hyper::StatusCode;
+use tokio::sync::Notify;
+
+use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit};
+use crate::channels::names::{Names, is_marked};
+use crate::config::{Channel, Config, ModelConfig};
+use crate::plugins::{Advice, Plugins};
+use crate::routing::sticky::Sticky;
+use crate::said::Said;
+use crate::types::{AccountKind, Availability, Next, Protocol, RequestState, Strategy};
+use crate::{accounts::oauth, channels::discover, now_ms, routing::rules};
+
+/// 一次请求最多尝试几次。
+pub const MAX_TRIES: usize = 4;
+/// 跳过的原因里唯一能靠启用插件解决的。
+pub(crate) const CLOSED: &str = "attempt.converter_off";
+/// 没有可用的账号时，每个请求最多等这么久。
+const WAIT: Duration = Duration::from_secs(5);
+/// Claude Code 只显示名字里有 claude 的模型，列表里给别的模型加上这个前缀。
+const VIA: &str = "claude-via-";
+/// 每选一次加一，记在选中的账号上。数字最小的就是最久没轮到的，0 是还没有用过。
+static TURN: AtomicU64 = AtomicU64::new(1);
+
+/// 一个账号在渠道里的位置。
+struct Seat {
+    account: Arc<Account>,
+    /// 发往上游的协议。
+    protocol: Protocol,
+    prefix: Arc<str>,
+    gate: Arc<Gate>,
+    priority: u16,
+    concurrency: u32,
+    rpm: u32,
+}
+
+/// 路由里的一个渠道，和它在上游的模型名。
+struct Lane {
+    channel: Arc<Channel>,
+    /// 上游模型名与客户端请求的不同时才有值。
+    rename: Option<Arc<str>>,
+    /// 渠道自己说有这个模型。
+    listed: bool,
+    /// 这个渠道用名字后缀分强度时，每个强度对应的上游模型名。
+    variants: Variants,
+    /// 第一个账号在这条路由里的编号，后面的依次加一。同一个账号换了上游模型就是另一个候选。
+    first: u32,
+    /// 不为空。这个渠道的所有路由共用一份。
+    seats: Arc<[Seat]>,
+}
+
+/// 强度和带这个后缀的上游模型名。
+type Variants = Arc<[(&'static str, Arc<str>)]>;
+
+/// 选中的候选。`guard` 在响应结束时归还在途计数。
+pub struct Pick {
+    pub account: Arc<Account>,
+    pub channel: Arc<Channel>,
+    /// 完整前缀，拼上请求路径就是上游地址。
+    pub prefix: Arc<str>,
+    /// 交给 `Pool::punish` 和 `Pool::succeed`。
+    pub gate: Arc<Gate>,
+    /// 放进 `tried` 的编号。
+    pub slot: u32,
+    pub rename: Option<Arc<str>>,
+    /// 发往上游的协议。
+    pub protocol: Protocol,
+    /// 为什么选它，见 `Try::why`。
+    pub why: &'static str,
+    pub guard: InFlight,
+}
+
+pub struct Route {
+    /// 客户端说的协议。
+    from: Protocol,
+    /// 按先后，前面的用不了才用后面的。
+    lanes: Vec<Lane>,
+    freed: Arc<Notify>,
+    sticky: Arc<Sticky>,
+    /// 会话多少秒没有请求就不再固定账号，0 是不固定。
+    keep: u32,
+    /// 额度用到千分之几就靠后，`u16::MAX` 是不管。
+    nearly: u16,
+}
+
+/// 选的过程里要用的缓冲，每个线程一份。
+#[derive(Default)]
+struct Scratch {
+    /// 一个渠道里可用的是第几个账号。
+    spots: Vec<usize>,
+    seen: Vec<Candidate>,
+}
+
+thread_local! {
+    static SCRATCH: Cell<Scratch> = const { Cell::new(Scratch { spots: Vec::new(), seen: Vec::new() }) };
+}
+
+/// 为什么跳过一个候选。
+enum Skip {
+    /// 这个请求永远用不了它，和原因的编号。
+    Never(&'static str),
+    Gate(Block),
+    Account(Unfit),
+}
+
+impl Skip {
+    /// 最早什么时候值得再试。
+    fn until_ms(&self) -> Option<i64> {
+        match self {
+            Skip::Never(_) | Skip::Account(Unfit::Stopped) => None,
+            Skip::Gate(b) | Skip::Account(Unfit::Cooling(b)) => Some(b.until_ms),
+            Skip::Account(Unfit::Token(until) | Unfit::Busy(until) | Unfit::Minute(until)) => Some(*until),
+        }
+    }
+
+    fn say(&self, now_ms: i64) -> Said {
+        let cooling = |key, b: &Block| {
+            let left = (b.until_ms - now_ms + 999) / 1000;
+            Said::new(key).with("why", rules::describe(b.rule)).with("seconds", left)
+        };
+        match self {
+            Skip::Never(why) => Said::new(*why),
+            Skip::Gate(b) => cooling("attempt.address_cooling", b),
+            Skip::Account(Unfit::Cooling(b)) => cooling("attempt.cooling", b),
+            Skip::Account(Unfit::Stopped) => Said::new("attempt.stopped"),
+            Skip::Account(Unfit::Token(_)) => Said::new("attempt.token_expired"),
+            Skip::Account(Unfit::Busy(_)) => Said::new("attempt.busy"),
+            Skip::Account(Unfit::Minute(_)) => Said::new("attempt.minute_full"),
+        }
+    }
+}
+
+fn official_preset(from: Protocol) -> Option<&'static discover::Preset> {
+    discover::preset(if from == Protocol::Responses { "codex" } else { "anthropic" })
+}
+
+/// 官方有这个模型。渠道没写模型列表时，靠它不把别家的模型发给登录账号。
+fn official_model(from: Protocol, model: &str) -> bool {
+    official_preset(from).is_some_and(|p| p.login_models.iter().any(|start| model.starts_with(start.as_str())))
+}
+
+impl Lane {
+    /// 发给上游的名字：客户端要的强度有带后缀的写法就用它，否则是 `rename`。
+    fn upstream(&self, req: &RequestState) -> Option<&Arc<str>> {
+        let wanted = req.facts.effort.as_deref();
+        let variant = wanted.and_then(|want| self.variants.iter().find(|(e, _)| e.eq_ignore_ascii_case(want)));
+        variant.map(|(_, name)| name).or(self.rename.as_ref())
+    }
+
+    fn slot(&self, at: usize) -> u32 {
+        self.first + at as u32
+    }
+
+    /// 给插件看的样子。
+    fn candidate(&self, at: usize, now_ms: i64) -> Candidate {
+        let account = &self.seats[at].account;
+        let (used_permille, reset_at_ms) = account.used(now_ms);
+        Candidate {
+            channel: self.channel.id,
+            account: account.id,
+            used_permille,
+            inflight: account.inflight.load(Relaxed),
+            reset_at_ms,
+        }
+    }
+
+    /// 占一个位子。刚好被占满时没有。
+    fn take(&self, at: usize, req: &RequestState, why: &'static str, now_ms: i64) -> Option<Pick> {
+        let seat = &self.seats[at];
+        let guard = InFlight::take(&seat.account, seat.concurrency, seat.rpm, now_ms)?;
+        Some(Pick {
+            account: seat.account.clone(),
+            channel: self.channel.clone(),
+            prefix: seat.prefix.clone(),
+            gate: seat.gate.clone(),
+            slot: self.slot(at),
+            rename: self.upstream(req).cloned(),
+            protocol: seat.protocol,
+            why,
+            guard,
+        })
+    }
+
+    /// 从 `spots` 里选一个。客户端自带登录的先用，再看账号的优先级，同级的按渠道的策略挑，还一样就用最久没轮到的。
+    fn choose(&self, spots: &[usize], now_ms: i64) -> Option<(usize, &'static str)> {
+        let dice = RandomState::new();
+        let score = |seat: &Seat| -> u64 {
+            match self.channel.strategy {
+                Strategy::RoundRobin => 0,
+                Strategy::Random => dice.hash_one(seat.account.id),
+                Strategy::MostLeft => match seat.account.used(now_ms).0 {
+                    u16::MAX => 500,
+                    used => u64::from(used),
+                },
+                Strategy::LeastBusy => u64::from(seat.account.inflight.load(Relaxed)),
+            }
+        };
+        let rank = |seat: &Seat| (seat.account.kind != AccountKind::ClientLogin, seat.priority);
+        let seats = || spots.iter().map(move |at| (*at, &self.seats[*at]));
+        let (at, best) = seats().min_by_key(|(_, seat)| (rank(seat), score(seat), seat.account.turn.load(Relaxed)))?;
+        best.account.turn.store(TURN.fetch_add(1, Relaxed), Relaxed);
+        let alone = spots.len() > 1 && seats().filter(|(_, seat)| rank(seat) == rank(best)).count() == 1;
+        let why = match self.channel.strategy {
+            _ if best.account.kind == AccountKind::ClientLogin => "attempt.login",
+            _ if alone => "attempt.priority",
+            Strategy::RoundRobin => "attempt.round_robin",
+            Strategy::Random => "attempt.random",
+            Strategy::MostLeft => "attempt.most_left",
+            Strategy::LeastBusy => "attempt.least_busy",
+        };
+        Some((at, why))
+    }
+}
+
+/// 一次选择的条件。
+struct Ask<'a, C> {
+    req: &'a RequestState,
+    tried: &'a [u32],
+    now_ms: i64,
+    /// 能不能把请求转成这个协议。
+    converts: C,
+}
+
+impl Route {
+    /// `wanted` 是按先后排的渠道、上游的模型名（空串表示照原样）和渠道是不是自己列出了它。`asked` 是客户端会用的名字。
+    fn new<'s>(
+        config: &Config,
+        pool: &Pool,
+        from: Protocol,
+        asked: &str,
+        wanted: impl Iterator<Item = (&'s Offer<'s>, &'s str, bool)>,
+    ) -> Route {
+        let mut lanes: Vec<Lane> = Vec::new();
+        for ((source, seats), to, listed) in wanted {
+            let rename: Option<Arc<str>> = (!to.is_empty() && to != asked).then(|| to.into());
+            let twice = |lane: &Lane| lane.channel.id == source.channel.id && lane.rename == rename;
+            if seats.is_empty() || lanes.iter().any(twice) {
+                continue;
+            }
+            let first = lanes.last().map_or(0, |lane| lane.slot(lane.seats.len()));
+            let variants = Variants::default();
+            lanes.push(Lane { channel: source.channel.clone(), rename, listed, variants, first, seats: seats.clone() });
+        }
+        let nearly = if config.quota_percent == 0 { u16::MAX } else { config.quota_percent * 10 };
+        let keep = config.sticky_minutes * 60;
+        Route { from, lanes, freed: pool.freed(), sticky: pool.sticky().clone(), keep, nearly }
+    }
+
+    /// 候选数。
+    pub fn len(&self) -> usize {
+        self.lanes.iter().map(|lane| lane.seats.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lanes.is_empty()
+    }
+
+    /// 上游名字要看请求的强度：选之前得先扫到它。
+    pub fn by_effort(&self) -> bool {
+        self.lanes.iter().any(|lane| !lane.variants.is_empty())
+    }
+
+    fn mixed(&self) -> bool {
+        self.lanes.iter().flat_map(|lane| lane.seats.iter()).any(|seat| seat.protocol != self.from)
+    }
+
+    /// 要不要知道是哪个会话：有渠道会固定账号，而且不止一个候选。
+    pub fn sticky(&self) -> bool {
+        self.keep != 0 && self.len() > 1 && self.lanes.iter().any(|lane| lane.channel.sticky)
+    }
+
+    /// 选下一个没试过的候选。`tried` 是试过的 `Pick::slot`。没有可用的就返回最早恢复时间，0 表示不知道。
+    /// 都不可用时才越过猜测的冷却。上游明确给了时间的永远不越过，不管它是什么时候开始的。
+    /// 第一次选时把用不了的都记进 `skipped`。
+    pub fn next(
+        &self,
+        req: &RequestState,
+        tried: &[u32],
+        plugins: &Plugins,
+        now_ms: i64,
+        skipped: &mut Vec<(u32, Said)>,
+    ) -> Result<Pick, i64> {
+        let mut scratch = SCRATCH.take();
+        let ask = Ask { req, tried, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let picked = self.choose(&ask, skipped, &mut scratch, |seen| plugins.pick(req, seen));
+        SCRATCH.set(scratch);
+        picked
+    }
+
+    /// 同 `next`，但很快就会有账号可用时等一等，每个请求至多 5 秒，只等一次。
+    pub async fn pick(
+        &self,
+        req: &RequestState,
+        tried: &[u32],
+        plugins: &Plugins,
+        skipped: &mut Vec<(u32, Said)>,
+        waited: &mut bool,
+    ) -> Result<Pick, i64> {
+        let first = self.next(req, tried, plugins, now_ms(), skipped);
+        if *waited || first.is_ok() {
+            return first;
+        }
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            // 先登记再看一眼，两者之间空出来的位子才不会错过。
+            freed.as_mut().enable();
+            let until_ms = match self.next(req, tried, plugins, now_ms(), skipped) {
+                Ok(pick) => return Ok(pick),
+                Err(until_ms) => until_ms,
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ahead = Duration::from_millis((until_ms - now_ms()).max(1) as u64);
+            // 并发位的恢复时间总是写一秒后，不能因为剩下不到一秒就不等。
+            if until_ms == 0 || left.is_zero() || ahead > left.max(Duration::from_secs(1)) {
+                return Err(until_ms);
+            }
+            *waited = true;
+            tokio::select! {
+                () = tokio::time::sleep(ahead.min(left)) => {}
+                () = freed => {}
+            }
+        }
+    }
+
+    /// 按判定表的下一步，把同一个地址（`Next::Route` 时还要同一个模型）的候选都算作试过。
+    pub fn exclude(&self, slot: u32, next: Next, tried: &mut Vec<u32>) {
+        let whole = match next {
+            Next::Endpoint => true,
+            Next::Route => false,
+            _ => return,
+        };
+        let find = |lane: &Lane| (0..lane.seats.len()).find(|at| lane.slot(*at) == slot);
+        let Some((lane, at)) = self.lanes.iter().find_map(|lane| Some((lane, find(lane)?))) else { return };
+        let gate = &lane.seats[at].gate;
+        for other in self.lanes.iter().filter(|other| whole || other.rename == lane.rename) {
+            for (at, seat) in other.seats.iter().enumerate() {
+                if Arc::ptr_eq(&seat.gate, gate) && !tried.contains(&other.slot(at)) {
+                    tried.push(other.slot(at));
+                }
+            }
+        }
+    }
+
+    /// 现在能不能用它。`guess` 时越过猜测的冷却。
+    fn skip<C: Fn(Protocol) -> bool>(&self, ask: &Ask<'_, C>, lane: &Lane, seat: &Seat, guess: bool) -> Option<Skip> {
+        let (req, now_ms) = (ask.req, ask.now_ms);
+        let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
+        let job = Job { model, op: req.operation, login: req.login };
+        if seat.account.kind != AccountKind::ApiKey {
+            // 存着的登录给任何客户端用；客户端自带的登录只能用请求里带来的。
+            if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
+                return Some(Skip::Never("attempt.login_missing"));
+            }
+            if !lane.listed && !official_model(seat.protocol, model) {
+                return Some(Skip::Never("attempt.login_model"));
+            }
+        }
+        if seat.protocol != self.from {
+            if req.operation != operation::GENERATE {
+                return Some(Skip::Never("attempt.not_convertible"));
+            }
+            if !(ask.converts)(seat.protocol) {
+                return Some(Skip::Never(CLOSED));
+            }
+        }
+        let holds = |b: &Block| b.sure || !guess;
+        if let Some(block) = seat.gate.blocked(&job, now_ms).filter(holds) {
+            return Some(Skip::Gate(block));
+        }
+        match seat.account.unfit(&job, now_ms) {
+            Some(Unfit::Cooling(block)) if !holds(&block) => {}
+            Some(unfit) => return Some(Skip::Account(unfit)),
+            None => {}
+        }
+        seat.account.full(seat.concurrency, seat.rpm, now_ms).map(Skip::Account)
+    }
+
+    /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的渠道里只剩名单上的账号。
+    fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
+        let ask = Ask { req, tried: &[], now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        for lane in &self.lanes {
+            let usable = |seat: &&Seat| self.skip(&ask, lane, seat, false).is_none();
+            let mut open: Vec<&Seat> = lane.seats.iter().filter(usable).collect();
+            if open.iter().any(|seat| seat.protocol == self.from) {
+                open.retain(|seat| seat.protocol == self.from);
+            }
+            if open.is_empty() {
+                continue;
+            }
+            if open.iter().all(|seat| avoid.contains(&seat.account.id)) {
+                used.extend(open.iter().map(|seat| seat.account.id));
+            }
+            return;
+        }
+    }
+
+    /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
+    /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
+    pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
+        let ask = Ask { req, tried: &[], now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let (mut limited, mut login, mut other) = (false, false, false);
+        for lane in &self.lanes {
+            for seat in lane.seats.iter() {
+                match self.skip(&ask, lane, seat, false) {
+                    Some(Skip::Never(_)) => {
+                        let own = seat.account.kind == AccountKind::ClientLogin;
+                        login |= own && req.login == 0;
+                    }
+                    Some(Skip::Account(Unfit::Busy(_) | Unfit::Minute(_))) => limited = true,
+                    Some(Skip::Gate(b) | Skip::Account(Unfit::Cooling(b))) if (20..=23).contains(&b.rule) => {
+                        limited = true;
+                    }
+                    _ => other = true,
+                }
+            }
+        }
+        match (limited, login, other) {
+            (true, _, false) => StatusCode::TOO_MANY_REQUESTS,
+            (false, true, false) => StatusCode::UNAUTHORIZED,
+            (false, false, false) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    /// 能给这个请求用的登录账号，和它的渠道。
+    fn logins<'a>(&'a self, req: &RequestState) -> impl Iterator<Item = (&'a Channel, &'a Account)> {
+        let usable = move |seat: &&Seat| {
+            match seat.account.kind {
+                AccountKind::ApiKey => false,
+                AccountKind::ClientLogin => req.login != 0,
+                AccountKind::Codex | AccountKind::Claude => true,
+            }
+        };
+        let seats = move |lane: &'a Lane| lane.seats.iter().filter(usable).map(move |seat| (&*lane.channel, &*seat.account));
+        self.lanes.iter().flat_map(seats)
+    }
+
+    fn choose<C: Fn(Protocol) -> bool>(
+        &self,
+        ask: &Ask<'_, C>,
+        skipped: &mut Vec<(u32, Said)>,
+        scratch: &mut Scratch,
+        advise: impl Fn(&[Candidate]) -> Advice,
+    ) -> Result<Pick, i64> {
+        let first = ask.tried.is_empty() && skipped.is_empty();
+        let bound = ask.tried.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
+        // 记下原因和找会话上次的账号共用这一遍。
+        let mut kept: Option<(&Lane, usize)> = None;
+        if first || bound.is_some() {
+            for lane in &self.lanes {
+                for (at, seat) in lane.seats.iter().enumerate() {
+                    let held = kept.is_none() && lane.channel.sticky && bound == Some(seat.account.id);
+                    if !first && !held {
+                        continue;
+                    }
+                    match self.skip(ask, lane, seat, false) {
+                        Some(skip) if first => skipped.push((seat.account.id, skip.say(ask.now_ms))),
+                        None if held => kept = Some((lane, at)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some((lane, at)) = kept {
+            scratch.seen.clear();
+            scratch.seen.push(lane.candidate(at, ask.now_ms));
+            if advise(&scratch.seen).avoid & 1 == 0
+                && !self.nearly(&scratch.seen[0], ask.now_ms)
+                && let Some(pick) = lane.take(at, ask.req, "attempt.sticky", ask.now_ms)
+            {
+                return Ok(pick);
+            }
+        }
+        let mut soonest: Option<i64> = None;
+        for guess in [false, true] {
+            for lane in &self.lanes {
+                scratch.spots.clear();
+                for (at, seat) in lane.seats.iter().enumerate() {
+                    if ask.tried.contains(&lane.slot(at)) {
+                        continue;
+                    }
+                    match self.skip(ask, lane, seat, guess) {
+                        None => scratch.spots.push(at),
+                        Some(skip) => soonest = [soonest, skip.until_ms()].into_iter().flatten().min(),
+                    }
+                }
+                while !scratch.spots.is_empty() {
+                    let reasons = if first { Some(&mut *skipped) } else { None };
+                    match self.settle(ask, lane, scratch, &advise, reasons) {
+                        Some(Ok(mut pick)) => {
+                            if guess {
+                                pick.why = "attempt.guess";
+                            }
+                            return Ok(pick);
+                        }
+                        // 刚好被别的请求占满，去掉它再选。
+                        Some(Err(spot)) => scratch.spots.retain(|other| *other != spot),
+                        None => break,
+                    }
+                }
+            }
+        }
+        Err(soonest.unwrap_or(0))
+    }
+
+    /// 从一个渠道可用的候选里定一个。`Err` 是没占到位子的那个。
+    fn settle<C>(
+        &self,
+        ask: &Ask<'_, C>,
+        lane: &Lane,
+        scratch: &mut Scratch,
+        advise: &impl Fn(&[Candidate]) -> Advice,
+        skipped: Option<&mut Vec<(u32, Said)>>,
+    ) -> Option<Result<Pick, usize>> {
+        let now_ms = ask.now_ms;
+        let Scratch { spots, seen } = scratch;
+        let native = |at: &usize| lane.seats[*at].protocol == self.from;
+        if spots.iter().any(native) {
+            spots.retain(native);
+        }
+        seen.clear();
+        seen.extend(spots.iter().map(|at| lane.candidate(*at, now_ms)));
+        let advice = advise(seen);
+        let nearly = |c: &Candidate| self.nearly(c, now_ms);
+        let avoided = |at: usize| at < 64 && (advice.avoid >> at) & 1 == 1 || nearly(&seen[at]);
+        // 回避只在还有别人可用时算数，不会因此换到下一个渠道。
+        let avoiding = (0..seen.len()).any(avoided) && (0..seen.len()).any(|at| !avoided(at));
+        if let Some(skipped) = skipped.filter(|_| avoiding) {
+            skipped.extend(advice.reasons.iter().cloned());
+            let say = |c: &Candidate| Said::new("attempt.quota").with("percent", c.used_permille / 10);
+            skipped.extend(seen.iter().filter(|c| nearly(c)).map(|c| (c.account, say(c))));
+        }
+        if avoiding {
+            let mut at = 0;
+            spots.retain(|_| {
+                at += 1;
+                !avoided(at - 1)
+            });
+        }
+        let (spot, why) = lane.choose(spots, now_ms)?;
+        let why = if avoiding { "attempt.avoid" } else { why };
+        Some(lane.take(spot, ask.req, why, now_ms).ok_or(spot))
+    }
+
+    /// 额度快用完的靠后。不知道什么时候重置的照常用：一直不用它，就再也收不到新的数字。
+    fn nearly(&self, c: &Candidate, now_ms: i64) -> bool {
+        (self.nearly..u16::MAX).contains(&c.used_permille) && c.reset_at_ms > now_ms
+    }
+}
+
+struct Table {
+    models: HashMap<String, Route>,
+    /// 末尾是 `*` 的名字，去掉星号，长的在前。
+    patterns: Vec<(String, Route)>,
+    /// 没有模型列表的渠道，接受任何模型。
+    rest: Route,
+    /// 同 `rest`，按价表里模型的厂商分开，去掉了别家官方的渠道。
+    by_vendor: HashMap<String, Route>,
+    /// 支持该协议的全部渠道，给不带模型的子路径用。
+    any: Route,
+    /// 有候选要转成别的协议。
+    mixed: bool,
+}
+
+pub struct Routes {
+    tables: [Table; 4],
+    /// 对外列出的模型名，已排序去重。
+    pub names: Vec<String>,
+    /// 模型名怎么归类。
+    pub(crate) index: Names,
+    /// 用户自己定义的模型，停用名字管不到它们。
+    own: BTreeSet<String>,
+}
+
+pub(crate) fn bare(model: &str) -> &str {
+    model.strip_prefix("models/").unwrap_or(model)
+}
+
+/// 一个渠道，和它给某个协议用的账号。
+type Offer<'a> = (&'a Source, Arc<[Seat]>);
+
+/// 建表时的一个渠道。
+struct Source {
+    channel: Arc<Channel>,
+    /// 启用着的账号。凭据坏了的也在，选到时会写明原因。
+    accounts: Vec<Arc<Account>>,
+    models: BTreeSet<String>,
+    /// 官方名到这个渠道自己的写法，只收渠道没有直接列出官方名的。
+    officials: BTreeMap<Arc<str>, String>,
+    /// 官方名到这个渠道按强度分开的写法。
+    variants: BTreeMap<Arc<str>, Variants>,
+}
+
+impl Source {
+    /// 渠道的这个协议在哪。发现结果优先，没有发现过的用预设。
+    fn prefix(&self, protocol: Protocol) -> Option<Arc<str>> {
+        let found = self.channel.discovery.endpoints.iter().find(|e| e.protocol == protocol);
+        let prefix = match found {
+            Some(e) if e.status == Availability::No => return None,
+            Some(e) if !e.prefix.is_empty() => e.prefix.as_str(),
+            _ => discover::preset(&self.channel.preset)?.prefix(protocol),
+        };
+        let prefix = prefix.trim_end_matches('/');
+        (!prefix.is_empty()).then(|| prefix.into())
+    }
+
+    /// `vendor` 的模型不该发给这个渠道：它是另一家官方的地址。中转和认不出厂商的模型不算。
+    fn foreign(&self, vendor: &str) -> bool {
+        let Some(preset) = discover::preset(&self.channel.preset) else { return false };
+        if vendor.is_empty() || preset.vendor.is_empty() || preset.vendor == vendor {
+            return false;
+        }
+        let base = self.channel.discovery.base_url.as_str();
+        let authority = base.split_once("://").map_or(base, |(_, rest)| rest).split('/').next().unwrap_or_default();
+        let host = authority.split(':').next().unwrap_or_default();
+        let official =
+            |h: &String| host.strip_suffix(h.as_str()).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
+        base.is_empty() || preset.hosts.iter().any(official)
+    }
+
+    /// 这个渠道怎么提供 `name`：上游的名字（空串表示照客户端给的），和是不是自己列出来的。
+    fn serves<'a>(&'a self, name: &'a str, vendor: &str) -> Option<(&'a str, bool)> {
+        if let Some(to) = self.channel.aliases.get(name) {
+            return Some((if to.contains('*') { "" } else { to.as_str() }, true));
+        }
+        if let Some(to) = self.officials.get(name) {
+            return Some((to.as_str(), true));
+        }
+        let listed = self.models.contains(name);
+        let open = self.models.is_empty() && !self.foreign(vendor);
+        (listed || open).then_some((if name.ends_with('*') { "" } else { name }, listed))
+    }
+
+    /// 能接这个协议的账号。API 密钥有原生的接口就用原生，没有就挑一个转换后损失最少的；`native` 时只要原生的。
+    fn seats(&self, pool: &Pool, from: Protocol, native: bool) -> Arc<[Seat]> {
+        use Protocol::{Chat, Gemini, Messages, Responses};
+        let others: &[Protocol] = match from {
+            _ if native => &[],
+            Messages => &[Responses, Chat, Gemini],
+            Responses => &[Messages, Chat, Gemini],
+            Chat => &[Responses, Messages, Gemini],
+            Gemini => &[Responses, Messages, Chat],
+        };
+        // 渠道按客户端接口设过的话只用那一个，设成不接就没有账号可用。
+        let set = self.channel.convert.get(&from).copied();
+        let mut all = std::iter::once(&from).chain(others);
+        let target = match set {
+            None => all.find_map(|protocol| Some((*protocol, self.prefix(*protocol)?))),
+            Some(to) => to.filter(|to| !native || *to == from).and_then(|to| Some((to, self.prefix(to)?))),
+        };
+        let seat = |account: &Arc<Account>| {
+            let (protocol, prefix) = match account.kind {
+                AccountKind::ApiKey => target.clone()?,
+                // 存着的登录账号，后端只有一个接口：Codex 是 Responses，Claude 是 Messages。
+                kind @ (AccountKind::Codex | AccountKind::Claude) => {
+                    let only = if kind == AccountKind::Codex { Responses } else { Messages };
+                    ((!native || from == only) && set.is_none_or(|to| to == Some(only))).then_some(())?;
+                    (only, oauth::official(kind, only)?)
+                }
+                kind if set.is_none_or(|to| to == Some(from)) => (from, oauth::official(kind, from)?),
+                _ => return None,
+            };
+            let config = account.config();
+            Some(Seat {
+                account: account.clone(),
+                protocol,
+                gate: pool.gate(self.channel.id, &prefix),
+                prefix,
+                priority: config.priority,
+                concurrency: config.concurrency,
+                rpm: config.rpm,
+            })
+        };
+        self.accounts.iter().filter_map(seat).collect()
+    }
+}
+
+impl Routes {
+    /// 要回避的账号里，哪几个因为没有别人可用仍在收请求。
+    /// O(路由数 × 候选数)，只在读降智状态时算。
+    pub(crate) fn still_used(&self, plugins: &Plugins, avoid: &[u32], now_ms: i64) -> BTreeSet<u32> {
+        let mut used = BTreeSet::new();
+        if avoid.is_empty() {
+            return used;
+        }
+        for (from, table) in Protocol::ALL.into_iter().zip(&self.tables) {
+            let mut req = RequestState {
+                id: 0,
+                client: "".into(),
+                protocol: from,
+                operation: operation::GENERATE,
+                agent: agent::OTHER,
+                class: 0,
+                path: String::new(),
+                model: String::new(),
+                facts: Default::default(),
+                stream: true,
+                complete: true,
+                body_bytes: 0,
+                headers: Default::default(),
+                login: 0,
+                models: Vec::new(),
+            };
+            // 没写模型列表的渠道，登录账号只接官方模型。转换后两家的账号都可能在同一张表里。
+            let official = [Protocol::Responses, Protocol::Messages].map(|to| {
+                let first = official_preset(to).and_then(|p| p.login_models.first());
+                (first.map_or("", |m| m.as_str()), &table.rest)
+            });
+            let named = table.models.iter().map(|(name, route)| (name.as_str(), route));
+            let patterns = table.patterns.iter().map(|(start, route)| (start.as_str(), route));
+            for (model, route) in named.chain(patterns).chain(official) {
+                req.model.clear();
+                req.model.push_str(model);
+                route.still_used(&req, plugins, avoid, now_ms, &mut used);
+            }
+        }
+        used
+    }
+
+    pub(crate) fn build(config: &Config, pool: &Pool, mut index: Names) -> Result<Routes, Said> {
+        let mut own: HashMap<&str, &ModelConfig> = HashMap::new();
+        for model in &config.models {
+            if own.insert(model.name.as_str(), model).is_some() {
+                return Err(Said::new("attempt.model_listed_twice").with("model", model.name.as_str()));
+            }
+            for target in &model.targets {
+                if !config.channels.iter().any(|c| c.id == target.upstream) {
+                    let say = Said::new("attempt.model_channel_gone").with("model", model.name.as_str());
+                    return Err(say.with("channel", target.upstream));
+                }
+            }
+        }
+        config.channels.iter().flat_map(|c| discover::listed_models(c)).for_each(|model| index.learn(bare(model)));
+        let mut sources: Vec<Source> = Vec::new();
+        // 归到了官方名下的原名：还能请求，但不在模型列表里单独列出。
+        let mut folded: BTreeSet<String> = BTreeSet::new();
+        for channel in config.channels.iter().filter(|c| c.enabled) {
+            let enabled = channel.accounts.iter().filter(|a| a.enabled);
+            let accounts: Vec<_> = enabled.filter_map(|a| pool.get(a.id)).collect();
+            if !accounts.is_empty() {
+                let models: BTreeSet<String> = channel.discovery.models.iter().map(|m| bare(m).to_owned()).collect();
+                let mut officials: BTreeMap<Arc<str>, String> = BTreeMap::new();
+                let mut variants: BTreeMap<Arc<str>, Vec<(&'static str, Arc<str>)>> = BTreeMap::new();
+                // 不带强度的写法优先，只有带后缀的时默认用 medium，再是 high。
+                let order = |model: &str| {
+                    let effort = match index.effort(model) {
+                        None => 0,
+                        Some("medium") => 1,
+                        Some("high") => 2,
+                        Some(_) => 3,
+                    };
+                    (effort, is_marked(model))
+                };
+                for model in &models {
+                    let Some(official) = index.official(model) else { continue };
+                    if **official == **model {
+                        continue;
+                    }
+                    folded.insert(model.clone());
+                    if let Some(effort) = index.effort(model) {
+                        variants.entry(official.clone()).or_default().push((effort, model.as_str().into()));
+                    }
+                    if models.contains(&**official) {
+                        continue;
+                    }
+                    // 几个写法里先用没有后缀的：免费版常常限速，思考版会多花输出。
+                    let better = |old: &String| order(model) < order(old);
+                    if officials.get(official).is_none_or(better) {
+                        officials.insert(official.clone(), model.clone());
+                    }
+                }
+                let variants: BTreeMap<_, Variants> = variants.into_iter().map(|(name, all)| (name, all.into())).collect();
+                sources.push(Source { channel: Arc::new(channel.clone()), accounts, models, officials, variants });
+            }
+        }
+
+        let mut all: BTreeSet<&str> = own.keys().copied().collect();
+        for source in &sources {
+            all.extend(source.models.iter().map(String::as_str));
+            all.extend(source.channel.aliases.keys().map(String::as_str));
+            all.extend(source.officials.keys().map(|name| &**name));
+        }
+        all.retain(|name| own.contains_key(name) || !index.is_off(name));
+        let table = |from: Protocol| {
+            let offers = |native| sources.iter().map(|s| (s, s.seats(pool, from, native))).collect::<Vec<Offer<'_>>>();
+            let (all_native, offers) = (offers(true), offers(false));
+            let route = |name: &str, asked: &str| match own.get(name) {
+                Some(model) => {
+                    let wanted = model.targets.iter().filter_map(|target| {
+                        // 停用的渠道不在里面，跳过就好。
+                        let offer = offers.iter().find(|(source, _)| source.channel.id == target.upstream)?;
+                        let to = match target.model.as_str() {
+                            to if !to.is_empty() && !to.contains('*') => to,
+                            _ if name.ends_with('*') => "",
+                            _ => name,
+                        };
+                        Some((offer, to, true))
+                    });
+                    Route::new(config, pool, from, asked, wanted)
+                }
+                None => {
+                    let vendor = index.vendor(name);
+                    let wanted = offers.iter().filter_map(|offer| {
+                        let (to, listed) = offer.0.serves(name, vendor)?;
+                        Some((offer, to, listed))
+                    });
+                    let mut route = Route::new(config, pool, from, asked, wanted);
+                    for lane in &mut route.lanes {
+                        let source = offers.iter().map(|(source, _)| source).find(|s| s.channel.id == lane.channel.id);
+                        // 渠道自己写了别名的，照别名走。
+                        let source = source.filter(|s| !s.channel.aliases.contains_key(name));
+                        if let Some(variants) = source.and_then(|s| s.variants.get(name)) {
+                            lane.variants = variants.clone();
+                        }
+                    }
+                    route
+                }
+            };
+            let mut models = HashMap::new();
+            let mut patterns = Vec::new();
+            for &name in &all {
+                if let Some(start) = name.strip_suffix('*') {
+                    patterns.push((start.to_owned(), route(name, name)));
+                    continue;
+                }
+                models.insert(name.to_owned(), route(name, name));
+                if from == Protocol::Messages && !name.contains("claude") && !name.contains("anthropic") {
+                    let via = format!("{VIA}{name}");
+                    let aliased = route(name, &via);
+                    models.entry(via).or_insert(aliased);
+                }
+            }
+            patterns.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
+            let open = |vendor: &str| {
+                let open = offers.iter().filter(|(s, _)| s.models.is_empty() && !s.foreign(vendor));
+                Route::new(config, pool, from, "", open.map(|offer| (offer, "", false)))
+            };
+            let rest = open("");
+            let vendors: BTreeSet<&str> = index.rules.iter().map(|rule| rule.vendor.as_str()).collect();
+            let by_vendor = vendors.into_iter().filter(|v| !v.is_empty()).map(|v| (v.to_owned(), open(v))).collect();
+            let mixed = models.values().chain(patterns.iter().map(|(_, route)| route)).chain([&rest]).any(Route::mixed);
+            Table {
+                models,
+                patterns,
+                rest,
+                by_vendor,
+                mixed,
+                any: Route::new(config, pool, from, "", all_native.iter().map(|offer| (offer, "", true))),
+            }
+        };
+        let tables = Protocol::ALL.map(table);
+        let listed = |name: &&&str| !name.ends_with('*') && (own.contains_key(**name) || !folded.contains(**name));
+        let names = all.iter().filter(listed).map(|name| (*name).to_owned()).collect();
+        let own = own.keys().map(|name| (*name).to_owned()).collect();
+        Ok(Routes { tables, names, index, own })
+    }
+
+    /// 用户停用了这个名字。
+    pub fn is_off(&self, model: &str) -> bool {
+        let model = model.strip_prefix(VIA).unwrap_or(model);
+        self.index.is_off(model) && !self.own.contains(model)
+    }
+
+    /// 先找一模一样的名字，再找最长的通配，最后是没写模型列表的渠道。停用的名字不给后两种。
+    pub fn find(&self, protocol: Protocol, model: &str) -> Option<&Route> {
+        let table = &self.tables[protocol as usize];
+        let pattern = || table.patterns.iter().find(|(start, _)| model.starts_with(start.as_str())).map(|(_, r)| r);
+        let route = match table.models.get(model) {
+            Some(route) => route,
+            None if self.is_off(model) => return None,
+            None => pattern().unwrap_or_else(|| table.by_vendor.get(self.index.vendor(model)).unwrap_or(&table.rest)),
+        };
+        Some(route).filter(|route| !route.is_empty())
+    }
+
+    /// 这个协议的请求有没有可能被转换。
+    pub fn mixed(&self, protocol: Protocol) -> bool {
+        self.tables[protocol as usize].mixed
+    }
+
+    /// 不带模型名的请求用。
+    pub fn any(&self, protocol: Protocol) -> Option<&Route> {
+        Some(&self.tables[protocol as usize].any).filter(|route| !route.is_empty())
+    }
+
+    /// 列给这个客户端看的模型：自己定义的、渠道列出的，再加上它能用的登录账号的。
+    /// 登录账号的渠道没有模型列表，名字来自预设的 `login_names`。
+    pub fn listed(&self, req: &RequestState) -> Vec<String> {
+        let mut all: BTreeSet<&str> = self.names.iter().map(String::as_str).collect();
+        for (from, kind) in [(Protocol::Responses, AccountKind::Codex), (Protocol::Messages, AccountKind::Claude)] {
+            let table = &self.tables[from as usize];
+            // 网关里存着的登录账号，不带这种登录的客户端也要看得到它的模型。
+            let mut own = table.any.lanes.iter().flat_map(|lane| lane.seats.iter());
+            if own.any(|seat| seat.account.kind == kind) || table.rest.logins(req).next().is_some() {
+                let names = official_preset(from).into_iter().flat_map(|p| &p.login_names);
+                all.extend(names.map(String::as_str).filter(|name| !self.is_off(name)));
+            }
+        }
+        all.into_iter().map(str::to_owned).collect()
+    }
+
+    /// 这个请求来自 Codex、带着自己的登录，又有渠道接受它时，是哪个渠道和账号。
+    pub fn codex_login(&self, req: &RequestState) -> Option<(&Channel, &Account)> {
+        let all = &self.tables[Protocol::Responses as usize].any;
+        all.logins(req).find(|(_, account)| account.kind == AccountKind::ClientLogin)
+    }
+
+    /// 每个上游前缀，和一个会用它的账号。预建连接时要走这个账号的代理。
+    pub fn origins(&self) -> impl Iterator<Item = (&Arc<Channel>, &Arc<Account>, &str)> {
+        let lanes = self.tables.iter().flat_map(|table| &table.any.lanes);
+        lanes.flat_map(|lane| lane.seats.iter().map(move |seat| (&lane.channel, &seat.account, &*seat.prefix)))
+    }
+}

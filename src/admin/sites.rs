@@ -7,10 +7,10 @@ use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, upstreams};
 use crate::App;
+use crate::channels::discover::normalize;
+use crate::channels::sites::{self, Site};
 use crate::config::{EditError, private_url};
-use crate::discover::normalize;
 use crate::said::Said;
-use crate::sites::{self, Site};
 use crate::types::{ImportReport, Secret};
 
 #[derive(Deserialize)]

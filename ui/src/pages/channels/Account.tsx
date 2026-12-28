@@ -43,6 +43,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               <View class="flex-row items-center gap-2"><StateMark icon={stateOf(one()).icon} tone={stateOf(one()).tone} text={stateOf(one()).text} /><Label grow tone="muted" wrap text={stateOf(one()).note} />
                 <If when={["cooling", "restricted", "needs_login"].includes(one().status.state) || one().limited.length}><Button size="sm" text={t("channels.retry_now")} busy={busy().reset} onPress={() => act("reset", t("channels.usable_again"))} /></If></View>
               <Fact name={t("channels.kind")} text={[KIND[one().kind], one().plan].filter(Boolean).join(" · ")} /><Fact name={t("channels.email")} text={one().email} />
+              <Fact name={t("channels.multiplier")} text={one().balance?.rate != null ? `×${one().balance!.rate}` : say(one().balance?.rate_why)} />
               <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} /><Fact name={t("channels.last_error")} tone="red" text={say(one().last_error)} />
             </Section>
             <If when={one().kind !== "client_login"}>

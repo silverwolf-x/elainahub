@@ -10,9 +10,9 @@
 ## 对照表
 | 功能 | 谁有（file:line） | 他们的叫法 | 我们现在 | 取不取 |
 |---|---|---|---|---|
-| 查站点余额 | M/services/platforms/newApi.ts:1124；claude-code-hub/src/lib/provider-balance/endpoints.ts:33-37（共识） | 余额 | 有 src/balance.rs:52-55（用密钥查） | 取：账户余额另用站点凭据查 |
+| 查站点余额 | M/services/platforms/newApi.ts:1124；claude-code-hub/src/lib/provider-balance/endpoints.ts:33-37（共识） | 余额 | 有 src/accounts/balance.rs:52-55（用密钥查） | 取：账户余额另用站点凭据查 |
 | 系统访问令牌+用户 ID | M/services/platforms/base.ts:69；cc-switch/src-tauri/src/deeplink/mod.rs:197-200（共识） | 系统访问令牌 | 没有 | 取：首选登录方式 |
-| 站点实体（一站多账号多密钥） | 仅 metapi M/db/schema.ts:12,70,102 | 站点/账号/令牌 | 没有（src/config.rs:70 只有渠道） | 取：用户点名 |
+| 站点实体（一站多账号多密钥） | 仅 metapi M/db/schema.ts:12,70,102 | 站点/账号/令牌 | 没有（src/config/mod.rs:70 只有渠道） | 取：用户点名 |
 | 自动识别平台 | 仅 metapi web/pages/Sites.tsx:252,1069 | 平台类型（可自动检测） | 没有 | 取：少填一项 |
 | 账号密码登录 | 仅 metapi M/services/platforms/newApi.ts:773、sub2api.ts:728 | 账号密码 | 没有 | 取：密码用完即丢 |
 | Cookie 登录 | 仅 metapi newApi.ts:1270-1275 | 会话 Cookie | 没有 | 不取：易过期、权限过大 |
@@ -68,13 +68,13 @@ sub2api 的 channels/available 能否被站长关掉没核实；拿不到时用�
 
 渠道列表：站点是一行组标题：名称、类型药丸、余额、公告图标（有未读点）、上次同步时间、"同步"、"打开站点"、"…"（重新登录 / 删除站点）。
 下面缩进的是普通渠道，和手工渠道一样可测试、改优先级、权重、别名、开关。删除站点时问"渠道一起删 / 保留为普通渠道"，不删站点上的密钥。
-官方价：费用仍只按官方美元价算。分组倍率只作信息药丸，不进费用、不进选路；悬停写"站点倍率，仅供参考"。余额按站点 quota_per_unit 换算（src/balance.rs:127-146）。
+官方价：费用仍只按官方美元价算。分组倍率只作信息药丸，不进费用、不进选路；悬停写"站点倍率，仅供参考"。余额按站点 quota_per_unit 换算（src/accounts/balance.rs:127-146）。
 
 ## 需要的后端
-- 配置：加 sites[{id,name,url,kind,user_id}]；Channel 加可选 site{id,group}（src/config.rs:70）。账号、选路不变。
+- 配置：加 sites[{id,name,url,kind,user_id}]；Channel 加可选 site{id,group}（src/config/mod.rs:70）。账号、选路不变。
 - 凭据：访问令牌、刷新令牌、密钥都进现有 DPAPI 保险箱（src/secrets.rs:13,106），配置只存引用。metapi 只加密密码（M/services/accountCredentialService.ts:12-37），访问令牌是普通文本列（schema.ts:75，推断未加密），我们不照做。
 - 接口：探测类型、登录（含 2FA 第二步）、列分组和模型、列/建密钥、导入、同步。
-- 同步：手动按钮 + 低频定时；复用余额的退避（src/accounts.rs:856-864）。串行请求，读明文密钥逐个、遇 429 停。
+- 同步：手动按钮 + 低频定时；复用余额的退避（src/accounts/mod.rs:856-864）。串行请求，读明文密钥逐个、遇 429 停。
 - 复杂度：分组×模型一次遍历 pricing，O(模型数×分组数) 时间和空间。
 - 按项目规则应做成插件，并先写 docs/plans/。
 

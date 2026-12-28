@@ -9,13 +9,13 @@ use serde::Serialize;
 
 use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
-use crate::cost::CostState;
+use crate::forward::scan::class_name;
 use crate::now_ms;
-use crate::redact::HeaderList;
-use crate::rules::describe;
+use crate::routing::rules::describe;
 use crate::said::Said;
-use crate::scan::class_name;
-use crate::sqlite::{Db, DbError, Stmt, Value};
+use crate::store::cost::CostState;
+use crate::store::redact::HeaderList;
+use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
     Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestQuery, RequestTotals, RequestView,
     StorageView, Transport, TryView, Usage, UsageBy, UsageRow, UsageState,

@@ -262,7 +262,7 @@ export function followLanguage() {
   });
 }
 
-// ---- 模型名和价格，形状照 src/admin/state.rs 的 names() 和 plugins/ft-cost
+// ---- 模型名和价格，形状照 src/admin/state.rs 的 names() 和 plugins/cost
 /** effort 是从名字里拆出来的强度。 */
 export interface Member { channel_id: number; model: string; effort: string | null }
 export type Ability = "vision" | "pdf" | "audio_in" | "audio_out" | "video_in" | "image_out" | "tools" | "parallel_tools" | "tool_choice" | "schema" | "web_search" | "cache" | "computer";

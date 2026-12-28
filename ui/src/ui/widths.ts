@@ -1,7 +1,7 @@
 // 请求页的列宽和窄控件的宽度。页面不自己写尺寸。
 import { SIZE } from "./tokens";
 
-export const REQUEST_COLUMN = { time: 92, session: 72, channel: 108, model: 128, effort: 60, protocol: 116, tokens: 150, rate: 60, cost: 82, dur: 142, head: 28 };
+export const REQUEST_COLUMN = { time: 92, session: 72, channel: 102, model: 122, effort: 68, protocol: 116, tokens: 150, rate: 64, cost: 82, dur: 142, head: 28 };
 /** 放在格子里、不走 pills 的药丸，也向外挂出左右空。 */
 export const PILL_HANG = SIZE.pillHangStart;
 export const REQUEST_SIZE = {

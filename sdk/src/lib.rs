@@ -52,7 +52,7 @@
 //! label = { zh = "上限", en = "Limit" }
 //! # type = "choice" 时另写 choices = ["a", "b"]
 //!
-//! [[table]]                   # 表名是 ft_<id>，有 name 时是 ft_<id>_<name>；id 开头的 ft- 去掉，- 换成 _
+//! [[table]]                   # 表名是 ft_<id>，有 name 时是 ft_<id>_<name>；id 里的 - 换成 _
 //! columns = ["time_ms int", "request int", "model text"]  # int real text blob，次序就是 Out::row 的次序
 //! key = ["request"]           # 主键，相同的行会被替换。可省略
 //! add = ["count"]             # 主键相同时往上加的 int 列，别的列换成新的。汇总用它，不用先查旧值。可省略

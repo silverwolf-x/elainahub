@@ -50,9 +50,10 @@ const FACES: { id: Protocol; text: string; short: string; full: string }[] = [
 
 /** 接口药丸。表格的 pills 直接用 protocolPill。 */
 export const protocolPill = (id: Protocol): PillSpec => ({ text: FACES.find((one) => one.id === id)?.full ?? id, tone: id });
-export function ProtocolPill(props: { protocol: Protocol }) {
+export function ProtocolPill(props: { protocol: Protocol; brief?: boolean }) {
   const spec = () => protocolPill(props.protocol);
-  return <Pill text={spec().text} tone={spec().tone} />;
+  const brief = () => (props.brief ? FACES.find((one) => one.id === props.protocol)?.text : undefined);
+  return <Pill text={brief() ?? spec().text} tip={brief() && spec().text} tone={spec().tone} />;
 }
 
 /** 四种接口各占一个固定位置，没有的空着，上下行才对得齐。 */

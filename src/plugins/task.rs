@@ -15,10 +15,10 @@ use super::coded;
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
 use crate::accounts::Account;
 use crate::config::Channel;
-use crate::ledger::{self, Payer};
+use crate::forward::upload::SendBody;
 use crate::said::Said;
+use crate::store::ledger::{self, Payer};
 use crate::types::{AccountKind, Availability, Origin, Protocol};
-use crate::upload::SendBody;
 use crate::{App, now_ms};
 
 const TICK: Duration = Duration::from_secs(60);
@@ -270,7 +270,7 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
     let origin = Origin::Plugin { plugin: plugin.id().into() };
     let payer = Payer::of(app, origin, &channel, account.id);
     auth.apply(endpoint.protocol, &mut headers);
-    crate::outgoing::wire_headers(&uri.to_string(), Some(body.len() as u64), &mut headers);
+    crate::forward::outgoing::wire_headers(&uri.to_string(), Some(body.len() as u64), &mut headers);
     let mut log = wanted.map(|p| payer.open(p, &errand.path, &errand.model, &headers, &body));
     let mut request = Request::new(SendBody::from(body));
     *request.method_mut() = method;

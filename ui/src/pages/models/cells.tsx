@@ -9,8 +9,9 @@ export const vendorName = (id: string) => VENDORS[id] ?? (id || t("plugins.group
 
 export const KEYS = [["in", "common.input"], ["read", "common.cache_read"], ["write", "common.cache_write"], ["out", "common.output"]] as const;
 
-export const rateName = (rate: Rate) =>
-  [rate.tier && rate.tier !== "standard" ? rate.tier : "", rate.over ? `>${Math.round(rate.over / 1000)}K` : "", rate.week ? t("models.time_of_day") : "", rate.from ? t("models.since", { date: rate.from.slice(0, 10) }) : ""].filter(Boolean).join(" ") || t("models.standard");
+/** 分时段的价比基本价低就是低谷价。 */
+export const rateName = (rate: Rate, base?: Rate) =>
+  [rate.tier && rate.tier !== "standard" ? rate.tier : "", rate.over ? `>${Math.round(rate.over / 1000)}K` : "", rate.week ? t(base && rate.in < base.in ? "models.off_peak" : "models.peak") : "", rate.from ? t("models.since", { date: rate.from.slice(0, 10) }) : ""].filter(Boolean).join(" ") || t("models.standard");
 
 const line = (rate: Rate) => KEYS.map(([key, name]) => `${t(name)} ${rate[key] === undefined ? "–" : `$${rate[key]}`}`).join(" · ");
 

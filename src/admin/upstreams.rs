@@ -6,13 +6,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, hidden, state};
+use crate::channels::discover::{self, Broken, discover, normalize};
 use crate::config::{Channel, EditError, Found, private_url};
-use crate::discover::{self, Broken, discover, normalize};
-use crate::ledger::Payer;
+use crate::forward::upstream::mask_proxy;
 use crate::said::Said;
+use crate::store::ledger::Payer;
 use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, ImportReport, Origin, Secret};
-use crate::upstream::mask_proxy;
-use crate::{App, oauth, proxy_for};
+use crate::{App, accounts::oauth, proxy_for};
 
 /// 只有登录账号的渠道没有可读的模型列表和接口，页面上给它 `listed_models` 和唯一的官方接口。
 pub(super) fn shown(channel: &Channel) -> Discovery {

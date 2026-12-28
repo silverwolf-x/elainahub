@@ -5,75 +5,75 @@ group = "detect"
 default = true
 tick = true
 name = { zh = "Codex 防降智", en = "Codex downgrade guard" }
-about = { zh = "发现 Codex 账号像被降级时，复测并先用别的账号。", en = "Rechecks a Codex account that looks downgraded and uses others first." }
-off = { zh = "不再发现降级的账号，也不自动避开", en = "Downgraded accounts are no longer found or avoided" }
+about = { zh = "检测到 Codex 账号疑似降智时复测，并优先使用其他账号。", en = "Rechecks a Codex account that looks downgraded and uses others first." }
+off = { zh = "不再检测和自动规避降智账号", en = "Downgraded accounts are no longer found or avoided" }
 spends = true
 
 [text]
-no_result = { zh = "检测没有等到结果", en = "The check got no result" }
+no_result = { zh = "检测超时，未返回结果", en = "The check got no result" }
 state_changed = { zh = "账号 %{id}：%{before} → %{after}", en = "Account %{id}: %{before} → %{after}" }
-released_now = { zh = "账号 %{id} 已放回", en = "Account %{id} released" }
-started = { zh = "已开始，至多 %{count} 个请求，每个至多等 2 分钟", en = "Started: up to %{count} requests, up to 2 minutes each" }
-settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
-setting_int = { zh = "设置 %{key} 要是整数", en = "Setting %{key} must be a whole number" }
-setting_method = { zh = "设置 %{key} 不是认识的检测方法", en = "Setting %{key} is not a known check method" }
-daily_bad = { zh = "设置 daily 不对：%{detail}", en = "Setting daily is invalid: %{detail}" }
-signal_model = { zh = "发的是 %{sent}，上游回报 %{other}", en = "Sent %{sent}, the upstream reported %{other}" }
-signal_top_p = { zh = "没有指定 top_p，上游回报 %{value}", en = "top_p was not set, the upstream reported %{value}" }
-signal_safety = { zh = "安全缓冲头写着关闭", en = "The safety buffering header says disabled" }
-no_account = { zh = "没有这个账号", en = "No such account" }
-client_login = { zh = "这个账号用客户端自己的登录，不拿它检测", en = "This account uses the client’s own login and is not checked" }
-no_responses = { zh = "这个渠道不收 Responses 请求，检测用不了", en = "This channel does not take Responses requests, so it cannot be checked" }
-model_needed = { zh = "检测要用 %{model}（判定规则只在这个模型上验证过），这个渠道的模型列表里没有它", en = "The check needs %{model} (the rules are only verified on it), which this channel does not list" }
-states_bad = { zh = "有 %{bad} 个账号的状态读不懂，当作没有检测过", en = "Cannot read the state of %{bad} accounts; treating them as unchecked" }
-still_running = { zh = "这个账号上一轮检测还没有结果", en = "The previous check of this account has no result yet" }
-daily_used = { zh = "这个账号今天已经发了 %{sent} 个检测请求，上限 %{daily} 个，这次要 %{need} 个", en = "This account sent %{sent} check requests today, the limit is %{daily}, this round needs %{need}" }
-late_reply = { zh = "有一个检测的回信来得太晚，没有用", en = "A check reply arrived too late and was ignored" }
-channels_bad = { zh = "渠道列表读不懂：%{detail}", en = "Cannot read the channel list: %{detail}" }
-check_timeout = { zh = "账号 %{id} 的检测没有等到结果", en = "The check of account %{id} got no result" }
-not_codex = { zh = "不是 Codex 登录，不自动检测", en = "Not a Codex login, so it is not checked automatically" }
+released_now = { zh = "账号 %{id} 已解除规避", en = "Account %{id} released" }
+started = { zh = "检测已开始：最多 %{count} 个请求，单个超时 2 分钟", en = "Started: up to %{count} requests, up to 2 minutes each" }
+settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }
+setting_int = { zh = "设置项 %{key} 必须为整数", en = "Setting %{key} must be a whole number" }
+setting_method = { zh = "设置项 %{key} 不是支持的检测方法", en = "Setting %{key} is not a known check method" }
+daily_bad = { zh = "设置项 daily 无效：%{detail}", en = "Setting daily is invalid: %{detail}" }
+signal_model = { zh = "请求模型 %{sent}，上游返回 %{other}", en = "Sent %{sent}, the upstream reported %{other}" }
+signal_top_p = { zh = "未指定 top_p，上游返回 %{value}", en = "top_p was not set, the upstream reported %{value}" }
+signal_safety = { zh = "安全缓冲响应头显示已关闭", en = "The safety buffering header says disabled" }
+no_account = { zh = "账号不存在", en = "No such account" }
+client_login = { zh = "该账号使用客户端自身登录，不参与检测", en = "This account uses the client’s own login and is not checked" }
+no_responses = { zh = "该渠道不支持 Responses 请求，无法检测", en = "This channel does not take Responses requests, so it cannot be checked" }
+model_needed = { zh = "检测需使用 %{model}（判定规则仅在该模型上验证），该渠道模型列表中不包含此模型", en = "The check needs %{model} (the rules are only verified on it), which this channel does not list" }
+states_bad = { zh = "%{bad} 个账号的状态解析失败，按未检测处理", en = "Cannot read the state of %{bad} accounts; treating them as unchecked" }
+still_running = { zh = "该账号上一轮检测尚未返回结果", en = "The previous check of this account has no result yet" }
+daily_used = { zh = "该账号今日已发送 %{sent} 个检测请求，上限 %{daily} 个，本次需要 %{need} 个", en = "This account sent %{sent} check requests today, the limit is %{daily}, this round needs %{need}" }
+late_reply = { zh = "一个检测响应超时返回，已忽略", en = "A check reply arrived too late and was ignored" }
+channels_bad = { zh = "渠道列表解析失败：%{detail}", en = "Cannot read the channel list: %{detail}" }
+check_timeout = { zh = "账号 %{id} 检测超时", en = "The check of account %{id} got no result" }
+not_codex = { zh = "非 Codex 登录账号，不自动检测", en = "Not a Codex login, so it is not checked automatically" }
 account_why = { zh = "账号 %{id}：%{why}", en = "Account %{id}: %{why}" }
-args_bad = { zh = "参数读不懂：%{detail}", en = "Cannot read the arguments: %{detail}" }
-account_unnamed = { zh = "没有说是哪个账号", en = "No account was given" }
-released = { zh = "账号 %{id}：手动放回，%{before} → %{after}", en = "Account %{id}: released by hand, %{before} → %{after}" }
-unknown_method = { zh = "没有检测方法 %{method}，只有 audio 和 top_p", en = "No check method %{method}, only audio and top_p" }
+args_bad = { zh = "参数解析失败：%{detail}", en = "Cannot read the arguments: %{detail}" }
+account_unnamed = { zh = "未指定账号", en = "No account was given" }
+released = { zh = "账号 %{id}：手动解除规避，%{before} → %{after}", en = "Account %{id}: manually released, %{before} → %{after}" }
+unknown_method = { zh = "不支持的检测方法 %{method}，可选 audio、top_p", en = "No check method %{method}, only audio and top_p" }
 pick_method = { zh = "至少选一种检测方法", en = "Choose at least one check method" }
-avoid_degraded = { zh = "两轮检测都有降智特征，先用别的账号", en = "Two checks showed signs of degradation; using other accounts first" }
-reply_empty = { zh = "回复是空的", en = "The reply is empty" }
-reply_is = { zh = "回复是：%{reply}", en = "The reply is: %{reply}" }
-two_values = { zh = "不是已知的两个值", en = "Neither of the two known values" }
-no_top_p = { zh = "上游没有报告 top_p", en = "The upstream did not report top_p" }
-reply_bad = { zh = "回信读不懂：%{detail}", en = "Cannot read the reply: %{detail}" }
-unfinished = { zh = "回答没有写完：%{why}", en = "The answer is incomplete: %{why}" }
-unfinished_unknown = { zh = "回答没有写完：没有给出原因", en = "The answer is incomplete: no reason given" }
-stream_cut = { zh = "流中断，没有收到结束事件", en = "The stream broke before the end event" }
+avoid_degraded = { zh = "两轮检测均出现降智特征，优先使用其他账号", en = "Two checks showed signs of degradation; using other accounts first" }
+reply_empty = { zh = "响应为空", en = "The reply is empty" }
+reply_is = { zh = "响应内容：%{reply}", en = "The reply is: %{reply}" }
+two_values = { zh = "不属于两个已知取值", en = "Neither of the two known values" }
+no_top_p = { zh = "上游未返回 top_p", en = "The upstream did not report top_p" }
+reply_bad = { zh = "响应解析失败：%{detail}", en = "Cannot read the reply: %{detail}" }
+unfinished = { zh = "响应不完整：%{why}", en = "The answer is incomplete: %{why}" }
+unfinished_unknown = { zh = "响应不完整：未返回原因", en = "The answer is incomplete: no reason given" }
+stream_cut = { zh = "流式响应中断，未收到结束事件", en = "The stream broke before the end event" }
 
 [[source]]
 repo = "https://github.com/Victor-Tau/cpr-jzjc"
 commit = "546e761cd95634f45738ecbde7007e637a4cce2b"
 path = "backend/src/host.rs, backend/src/manager.rs, backend/src/passive.rs, demo.wav"
 license = "MIT"
-how = { zh = "移植音频和 top_p 检测的请求、提示词、音频和判定规则，被动信号参照它的思路。状态机是自己写的，不停用账号，不移组", en = "Ported the requests, prompts, audio and rules of the audio and top_p checks; passive signals follow its idea. The state machine is our own; accounts are never disabled or moved" }
+how = { zh = "移植：音频与 top_p 检测的请求、提示词、音频及判定规则；被动信号参考其思路；状态机自行实现，不禁用账号、不调整分组", en = "Ported the requests, prompts, audio and rules of the audio and top_p checks; passive signals follow its idea. The state machine is our own; accounts are never disabled or moved" }
 
 [[setting]]
 key = "auto"
 type = "bool"
 default = true
-label = { zh = "有可疑信号时自动检测 Codex 登录的账号。关掉后只能手动检测和放回", en = "Check accounts signed in to Codex automatically on a suspicious signal. Off: check and put back by hand" }
+label = { zh = "出现可疑信号时自动检测 Codex 登录账号（禁用后仅支持手动检测和解除规避）", en = "Check Codex sign-in accounts automatically when a suspicious signal appears. When disabled, only manual checks and releases are available" }
 
 [[setting]]
 key = "first"
 type = "choice"
 choices = ["audio", "top_p", "both"]
 default = "audio"
-label = { zh = "第一轮用的方法。音频和 top_p 各 1 个请求，两种都测是 2 个", en = "Method for the first round. Audio and top_p send 1 request each, Both sends 2" }
+label = { zh = "首轮检测方法（音频、top_p 各发送 1 个请求，全部检测发送 2 个）", en = "First check method (Audio and top_p send 1 request each, Both sends 2)" }
 
 [[setting]]
 key = "confirm"
 type = "choice"
 choices = ["audio", "top_p", "both"]
 default = "both"
-label = { zh = "复检用的方法。两种都测要两种结果一致才算数", en = "Method for later rounds. With Both, the two results must agree" }
+label = { zh = "复检方法（选择全部检测时，两项结果须一致）", en = "Recheck method (with Both, the two results must agree)" }
 
 [[setting]]
 key = "cooldown_hours"
@@ -81,7 +81,7 @@ type = "int"
 default = 12
 min = 1
 max = 168
-label = { zh = "测完或放回后，多少小时内的信号只记录", en = "Hours after a check or release during which signals are only recorded" }
+label = { zh = "信号静默期（小时，检测或解除规避后仅记录信号）", en = "Hours after a check or release during which signals are only recorded" }
 
 [[setting]]
 key = "recheck_hours"
@@ -89,7 +89,7 @@ type = "int"
 default = 6
 min = 1
 max = 168
-label = { zh = "避开的账号每隔多少小时再测", en = "Hours between checks of an avoided account" }
+label = { zh = "规避账号复检间隔（小时）", en = "Hours between checks of an avoided account" }
 
 [[setting]]
 key = "daily"
@@ -97,7 +97,7 @@ type = "int"
 default = 8
 min = 1
 max = 100
-label = { zh = "每个账号每天至多发几个检测请求", en = "Most check requests per account per day" }
+label = { zh = "单账号每日检测请求上限", en = "Maximum check requests per account per day" }
 
 [[table]]
 columns = [
@@ -118,19 +118,19 @@ keep_days = 365
 [[action]]
 id = "check"
 slot = "account"
-label = { zh = "检测降智", en = "Check for a downgrade" }
-confirm = { zh = "会用复检方法向这个账号发至多 2 个 gpt-6.3-astra 请求并计费，输出一般很短。", en = "Sends at most 2 billed gpt-6.3-astra requests to this account. The output is usually short." }
+label = { zh = "降智检测", en = "Check for a downgrade" }
+confirm = { zh = "将按复检方法向该账号发送最多 2 个 gpt-6.3-astra 请求并计费，输出通常很短。", en = "Sends at most 2 billed gpt-6.3-astra requests to this account. The output is usually short." }
 
 [[action]]
 id = "release"
 slot = "account"
-label = { zh = "放回", en = "Put back" }
+label = { zh = "解除规避", en = "Release" }
 
 [[action]]
 id = "list"
 # 只给 GET /api/guard 和面板用。写成概览的按钮，页面上就不会出现；各账号的状态看下面的表。
 slot = "overview"
-label = { zh = "全部账号的状态", en = "Status of all accounts" }
+label = { zh = "全部账号状态", en = "Status of all accounts" }
 
 [[view]]
 slot = "account"
@@ -140,29 +140,29 @@ SELECT state, nullif(checked_ms, 0) AS checked, nullif(next_ms, 0) AS next, sent
   (SELECT key FROM json_each(signals) ORDER BY json_extract(value, '$.time_ms') DESC LIMIT 1) AS signals
 FROM ft_codex_guard WHERE account = ?1"""
 columns = [
-    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "还没测", en = "Not checked" }, clear = { zh = "没有降智", en = "Guard: clear", tone = "ok" }, suspect = { zh = "可疑", en = "Guard: suspect" }, degraded = { zh = "降智了", en = "Guard: degraded", tone = "bad" } } },
-    { key = "checked", kind = "time", label = { zh = "上次检测", en = "Last check" }, empty = { zh = "没有", en = "None" } },
-    { key = "next", kind = "time", label = { zh = "下次检测", en = "Next check" }, empty = { zh = "没有安排", en = "Not scheduled" } },
-    { key = "sent", kind = "number", label = { zh = "最近一天发的检测请求", en = "Check requests on the last day" } },
-    { key = "signals", kind = "tag", label = { zh = "最近的被动信号", en = "Latest passive signal" }, empty = { zh = "没有", en = "None" }, values = { model = { zh = "回报的模型不一致", en = "Reported model differs" }, top_p = { zh = "top_p 偏低", en = "Low top_p" }, safety = { zh = "安全缓冲关闭", en = "Safety buffering off" } } },
+    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "未检测", en = "Not checked" }, clear = { zh = "正常", en = "Guard: clear", tone = "ok" }, suspect = { zh = "可疑", en = "Guard: suspect" }, degraded = { zh = "已降智", en = "Guard: degraded", tone = "bad" } } },
+    { key = "checked", kind = "time", label = { zh = "上次检测", en = "Last check" }, empty = { zh = "无", en = "None" } },
+    { key = "next", kind = "time", label = { zh = "下次检测", en = "Next check" }, empty = { zh = "未安排", en = "Not scheduled" } },
+    { key = "sent", kind = "number", label = { zh = "近一日检测请求数", en = "Check requests on the last day" } },
+    { key = "signals", kind = "tag", label = { zh = "最近被动信号", en = "Latest passive signal" }, empty = { zh = "无", en = "None" }, values = { model = { zh = "返回模型不一致", en = "Reported model differs" }, top_p = { zh = "top_p 偏低", en = "Low top_p" }, safety = { zh = "安全缓冲已关闭", en = "Safety buffering off" } } },
 ]
 
 [[view]]
 slot = "account"
-label = { zh = "检测记录（经验规则，不能单独证明降智）", en = "Checks (rules of thumb, not proof on their own)" }
+label = { zh = "检测记录（经验规则，不能单独作为降智依据）", en = "Checks (rules of thumb, not proof on their own)" }
 sql = "SELECT time_ms AS time, method, result, detail, top_p, model_seen FROM ft_codex_guard_check WHERE account = ?1 ORDER BY time_ms DESC LIMIT 20"
 columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
     { key = "method", kind = "tag", label = { zh = "方法", en = "Method" }, values = { audio = { zh = "音频", en = "Audio" }, top_p = { zh = "top_p", en = "top_p" } } },
-    { key = "result", kind = "tag", label = { zh = "结果", en = "Result" }, values = { rejected = { zh = "拒收音频（中转丢音频也会这样）", en = "Audio refused (a relay dropping audio looks the same)" }, absent = { zh = "说没有音频（中转丢音频也会这样）", en = "Says there is no audio (a relay dropping audio looks the same)" }, accepted = { zh = "收到了音频", en = "Audio received" }, low = { zh = "采样值是 0.98，社区认为是降智特征", en = "top_p is 0.98, which the community reads as a downgrade sign" }, normal = { zh = "采样值正常", en = "top_p is normal" }, unclear = { zh = "说不准", en = "Inconclusive" }, failed = { zh = "请求失败", en = "Request failed" } } },
+    { key = "result", kind = "tag", label = { zh = "结果", en = "Result" }, values = { rejected = { zh = "拒收音频（中转丢弃音频也会如此）", en = "Audio refused (a relay dropping audio looks the same)" }, absent = { zh = "返回无音频（中转丢弃音频也会如此）", en = "Says there is no audio (a relay dropping audio looks the same)" }, accepted = { zh = "已接收音频", en = "Audio received" }, low = { zh = "top_p 为 0.98（社区视为降智特征）", en = "top_p is 0.98, which the community reads as a downgrade sign" }, normal = { zh = "top_p 正常", en = "top_p is normal" }, unclear = { zh = "无法判定", en = "Inconclusive" }, failed = { zh = "请求失败", en = "Request failed" } } },
     { key = "detail", kind = "text", label = { zh = "说明", en = "Detail" }, empty = { zh = "", en = "" } },
-    { key = "top_p", kind = "number", label = { zh = "采样值 top_p", en = "Reported top_p" }, empty = { zh = "没有", en = "None" } },
-    { key = "model_seen", kind = "text", label = { zh = "上游回报的模型", en = "Model the upstream reported" }, empty = { zh = "没有", en = "None" } },
+    { key = "top_p", kind = "number", label = { zh = "top_p", en = "Reported top_p" }, empty = { zh = "无", en = "None" } },
+    { key = "model_seen", kind = "text", label = { zh = "上游返回模型", en = "Model the upstream reported" }, empty = { zh = "无", en = "None" } },
 ]
 
 [[view]]
 slot = "page"
-label = { zh = "各账号的状态", en = "Status by account" }
+label = { zh = "账号状态", en = "Status by account" }
 sql = """
 SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = g.channel) AS channel,
   (SELECT name FROM label WHERE kind = 1 AND label.id = g.account) AS name, state, nullif(checked_ms, 0) AS checked,
@@ -174,11 +174,11 @@ FROM ft_codex_guard g ORDER BY state = 'degraded' DESC, time_ms DESC LIMIT 200""
 columns = [
     { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
     { key = "name", kind = "text", label = { zh = "账号", en = "Account" } },
-    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "还没测", en = "Not checked" }, clear = { zh = "没有降智", en = "Guard: clear", tone = "ok" }, suspect = { zh = "可疑", en = "Guard: suspect" }, degraded = { zh = "降智了", en = "Guard: degraded", tone = "bad" } } },
-    { key = "checked", kind = "time", label = { zh = "上次检测", en = "Last check" }, empty = { zh = "没有", en = "None" } },
-    { key = "result", kind = "tag", label = { zh = "上次结果", en = "Last result" }, empty = { zh = "没有", en = "None" }, values = { hit = { zh = "有降智特征", en = "Downgrade signs" }, pass = { zh = "正常", en = "Normal" }, unsure = { zh = "说不准", en = "Inconclusive" } } },
-    { key = "next", kind = "time", label = { zh = "下次检测", en = "Next check" }, empty = { zh = "没有安排", en = "Not scheduled" } },
+    { key = "state", kind = "tag", label = { zh = "状态", en = "Status" }, values = { unknown = { zh = "未检测", en = "Not checked" }, clear = { zh = "正常", en = "Guard: clear", tone = "ok" }, suspect = { zh = "可疑", en = "Guard: suspect" }, degraded = { zh = "已降智", en = "Guard: degraded", tone = "bad" } } },
+    { key = "checked", kind = "time", label = { zh = "上次检测", en = "Last check" }, empty = { zh = "无", en = "None" } },
+    { key = "result", kind = "tag", label = { zh = "上次结果", en = "Last result" }, empty = { zh = "无", en = "None" }, values = { hit = { zh = "有降智特征", en = "Downgrade signs" }, pass = { zh = "正常", en = "Normal" }, unsure = { zh = "无法判定", en = "Inconclusive" } } },
+    { key = "next", kind = "time", label = { zh = "下次检测", en = "Next check" }, empty = { zh = "未安排", en = "Not scheduled" } },
     { key = "sent", kind = "number", label = { zh = "今天发的检测请求（上限见设置）", en = "Check requests today (limit in settings)" } },
-    { key = "signals", kind = "tag", label = { zh = "最近的被动信号", en = "Latest passive signal" }, empty = { zh = "没有", en = "None" }, values = { model = { zh = "回报的模型不一致", en = "Reported model differs" }, top_p = { zh = "top_p 偏低", en = "Low top_p" }, safety = { zh = "安全缓冲关闭", en = "Safety buffering off" } } },
-    { key = "account_id", kind = "number", label = { zh = "账号编号", en = "Account id" } },
+    { key = "signals", kind = "tag", label = { zh = "最近被动信号", en = "Latest passive signal" }, empty = { zh = "无", en = "None" }, values = { model = { zh = "返回模型不一致", en = "Reported model differs" }, top_p = { zh = "top_p 偏低", en = "Low top_p" }, safety = { zh = "安全缓冲已关闭", en = "Safety buffering off" } } },
+    { key = "account_id", kind = "number", label = { zh = "账号 ID", en = "Account ID" } },
 ]

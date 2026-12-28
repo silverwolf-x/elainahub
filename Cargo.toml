@@ -28,60 +28,60 @@ bench = false
 default = [
     "agent-claude-code",
     "agent-codex",
+    "bodies",
     "codex-guard",
+    "cost",
+    "model-check",
     "model-fingerprint",
-    "ft-bodies",
-    "ft-cost",
-    "ft-model-check",
-    "ft-scene",
-    "ft-turnstate",
+    "scene",
     "translate",
+    "turnstate",
 ]
 agent-claude-code = ["dep:agent-claude-code"]
 agent-codex = ["dep:agent-codex"]
+bodies = ["dep:bodies"]
 codex-guard = ["dep:codex-guard"]
+cost = ["dep:cost"]
+model-check = ["dep:model-check"]
 model-fingerprint = ["dep:model-fingerprint"]
-ft-bodies = ["dep:ft-bodies"]
-ft-cost = ["dep:ft-cost"]
-ft-model-check = ["dep:ft-model-check"]
-ft-scene = ["dep:ft-scene"]
-ft-turnstate = ["dep:ft-turnstate"]
 notify = ["dep:notify"]
 sample = ["dep:sample"]
+scene = ["dep:scene"]
 translate = ["dep:translate"]
+turnstate = ["dep:turnstate"]
 
 [dependencies]
 agent-claude-code = { path = "plugins/agent-claude-code", optional = true }
 agent-codex = { path = "plugins/agent-codex", optional = true }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
+bodies = { path = "plugins/bodies", optional = true }
 bytes = "1"
 codex-guard = { path = "plugins/codex-guard", optional = true }
-model-fingerprint = { path = "plugins/model-fingerprint", optional = true }
+cost = { path = "plugins/cost", optional = true }
 elaina-plugin = { path = "sdk", features = ["clock"] }
 flate2 = "1"
-ft-bodies = { path = "plugins/ft-bodies", optional = true }
-ft-cost = { path = "plugins/ft-cost", optional = true }
-ft-model-check = { path = "plugins/ft-model-check", optional = true }
-ft-scene = { path = "plugins/ft-scene", optional = true }
-ft-turnstate = { path = "plugins/ft-turnstate", optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
 log = { version = "0.4", features = ["std"] }
 memchr = "2"
+model-check = { path = "plugins/model-check", optional = true }
+model-fingerprint = { path = "plugins/model-fingerprint", optional = true }
 notify = { path = "plugins/notify", optional = true }
 percent-encoding = "2"
 regex-lite = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }
+scene = { path = "plugins/scene", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
+turnstate = { path = "plugins/turnstate", optional = true }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

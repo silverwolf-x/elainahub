@@ -1,0 +1,17 @@
+[package]
+name = "turnstate"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "换账号时清掉上一家的会话状态"
+
+[lib]
+doctest = false
+test = false
+bench = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin = { path = "../../sdk" }

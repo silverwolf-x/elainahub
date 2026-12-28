@@ -1,0 +1,144 @@
+id = "model-check"
+version = "0.1.0"
+order = 720
+group = "detect"
+default = true
+tick = true
+name = { zh = "模型一致性检测", en = "Model consistency check" }
+about = { zh = "上游返回的模型与请求模型不一致时发出提醒。", en = "Warns when the upstream reports a different model than requested." }
+off = { zh = "不再检测和提醒模型不一致", en = "No warning when the model is swapped" }
+
+[text]
+rows_skipped = { zh = "attempt 第 %{from} 到 %{to} 行中有 %{bad} 行解析失败，已跳过", en = "Skipped %{bad} unreadable rows among attempt rows %{from} to %{to}" }
+settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }
+alias_text = { zh = "别名 %{sent} 的值必须为字符串", en = "The value of alias %{sent} must be text" }
+
+[[source]]
+repo = "https://github.com/openai/codex"
+commit = "0b24cbb599bfce78ebcde2736dac3182bdb2e810"
+path = "codex-rs/core/src/session/mod.rs"
+license = "Apache-2.0"
+how = { zh = "参考思路：逐请求比对上游返回的模型，未复用代码", en = "Idea: compare the model the upstream reports on every request. No code taken" }
+
+[[setting]]
+key = "aliases"
+type = "map"
+default = {}
+label = { zh = "模型别名（发送模型 → 上游可能返回的名称，逗号分隔；仅对后续请求生效）", en = "Aliases: model sent → names the upstream may report, comma separated. Applies to later requests" }
+
+# 每次成功的尝试一行。flags：1 模型，2 声明的回退，4 强度，8 档位。
+[[table]]
+columns = [
+    "time_ms int", "request_id int", "seq int", "channel_id int", "account_id int", "model text", "seen int",
+    "flags int", "version int",
+]
+key = ["time_ms", "request_id", "seq"]
+keep_days = 90
+
+# 补算到 attempt 的哪一行。每个判定版本一行，版本升级后从头再算一遍。
+[[table]]
+name = "cursor"
+columns = ["version int", "pos int"]
+key = ["version"]
+
+[[view]]
+slot = "request"
+label = { zh = "模型检测", en = "Model check" }
+sql = """
+SELECT * FROM (SELECT c.seq, coalesce(f.verdict, CASE c.seen WHEN 1 THEN 'no_evidence' ELSE 'insufficient' END) AS verdict,
+  CASE f.verdict WHEN 'declared_fallback' THEN 'fallback' ELSE json_extract(f.detail, '$.field') END AS field,
+  coalesce(json_extract(f.detail, '$.sent'), json_extract(f.detail, '$.from')) AS sent,
+  coalesce(json_extract(f.detail, '$.reported'), json_extract(f.detail, '$.to')) AS reported
+FROM ft_model_check c LEFT JOIN ft_findings f ON f.sample_request = c.request_id AND f.sample_seq = c.seq
+  AND f.detector = 'model-check' AND f.version = c.version AND f.verdict <> 'signal'
+WHERE c.time_ms = (?1 >> 10) AND c.request_id = ?1
+UNION ALL
+SELECT sample_seq, verdict, json_extract(detail, '$.kind'), NULL, json_extract(detail, '$.detail')
+FROM ft_findings WHERE sample_request = ?1 AND detector = 'model-check' AND verdict = 'signal'
+) ORDER BY seq, verdict = 'signal', field"""
+columns = [
+    { key = "seq", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { mismatch = { zh = "响应与请求不一致", en = "Upstream reported something different", tone = "warn" }, declared_fallback = { zh = "上游声明了回退", en = "Upstream declared a fallback", tone = "warn" }, signal = { zh = "客户端切换了模型", en = "Client changed the model" }, no_evidence = { zh = "未发现异常（不代表未降级）", en = "No evidence (does not rule out a downgrade)" }, insufficient = { zh = "数据不足", en = "Not enough data" } } },
+    { key = "field", kind = "tag", label = { zh = "检测项", en = "Where" }, empty = { zh = "", en = "" }, values = { model_hdr = { zh = "响应头模型", en = "Model in headers" }, model_first = { zh = "响应体首个模型", en = "First model in body" }, model_last = { zh = "响应体末尾模型", en = "Last model in body" }, effort = { zh = "推理强度", en = "Effort" }, tier = { zh = "服务层级", en = "Tier" }, fallback = { zh = "回退", en = "Fallback" }, client_model_changed = { zh = "客户端", en = "Client" } } },
+    { key = "sent", kind = "text", label = { zh = "发送值", en = "Sent" }, empty = { zh = "", en = "" } },
+    { key = "reported", kind = "text", label = { zh = "返回值", en = "Reported" }, empty = { zh = "", en = "" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "结论（最近 200 条）", en = "Findings (latest 200)" }
+sql = """
+SELECT created_ms AS time, verdict,
+  CASE verdict WHEN 'declared_fallback' THEN 'fallback' ELSE coalesce(json_extract(detail, '$.field'), json_extract(detail, '$.kind')) END AS field,
+  coalesce(json_extract(detail, '$.sent'), json_extract(detail, '$.from')) AS sent,
+  coalesce(json_extract(detail, '$.reported'), json_extract(detail, '$.to'), json_extract(detail, '$.detail')) AS reported,
+  (SELECT name FROM label WHERE kind = 0 AND label.id = channel_id) AS channel,
+  (SELECT name FROM label WHERE kind = 1 AND label.id = account_id) AS account,
+  CAST(sample_request AS TEXT) AS request
+FROM ft_findings WHERE detector = 'model-check' AND created_ms >= ?2 ORDER BY created_ms DESC, id DESC LIMIT 200"""
+columns = [
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "verdict", kind = "tag", label = { zh = "结论", en = "Verdict" }, values = { mismatch = { zh = "响应与请求不一致", en = "Upstream reported something different" }, declared_fallback = { zh = "上游声明了回退", en = "Upstream declared a fallback" }, signal = { zh = "客户端切换了模型", en = "Client changed the model" }, no_evidence = { zh = "未发现异常（不代表未降级）", en = "No evidence (does not rule out a downgrade)" }, insufficient = { zh = "数据不足", en = "Not enough data" } } },
+    { key = "field", kind = "tag", label = { zh = "检测项", en = "Where" }, values = { model_hdr = { zh = "响应头模型", en = "Model in headers" }, model_first = { zh = "响应体首个模型", en = "First model in body" }, model_last = { zh = "响应体末尾模型", en = "Last model in body" }, effort = { zh = "推理强度", en = "Effort" }, tier = { zh = "服务层级", en = "Tier" }, fallback = { zh = "回退", en = "Fallback" }, client_model_changed = { zh = "客户端", en = "Client" } } },
+    { key = "sent", kind = "text", label = { zh = "发送值", en = "Sent" }, empty = { zh = "", en = "" } },
+    { key = "reported", kind = "text", label = { zh = "返回值", en = "Reported" } },
+    { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
+    { key = "account", kind = "text", label = { zh = "账号", en = "Account" } },
+    { key = "request", kind = "text", label = { zh = "请求 ID", en = "Request id" } },
+]
+
+[[view]]
+slot = "channel"
+label = { zh = "上游报告的模型", en = "Models reported" }
+sql = """
+SELECT model, count(*) AS n, sum(seen) AS seen, avg(seen) AS coverage, sum(flags & 1) AS mismatch,
+  sum((flags >> 1) & 1) AS fallback, sum((flags & 12) <> 0) AS lower
+FROM ft_model_check
+WHERE channel_id = ?1 AND time_ms >= ?2 GROUP BY model ORDER BY n DESC, model"""
+columns = [
+    { key = "model", kind = "text", label = { zh = "发送模型", en = "Model sent" } },
+    { key = "n", kind = "number", label = { zh = "成功次数", en = "Successful attempts" } },
+    { key = "seen", kind = "number", label = { zh = "含模型信息", en = "With a model report" } },
+    { key = "coverage", kind = "percent", label = { zh = "覆盖率", en = "Coverage" } },
+    { key = "mismatch", kind = "number", rely = "coverage", label = { zh = "模型不一致", en = "Model mismatches" } },
+    { key = "fallback", kind = "number", label = { zh = "声明回退", en = "Declared fallbacks" } },
+    { key = "lower", kind = "number", label = { zh = "推理强度或层级降低", en = "Lower effort or tier" } },
+]
+
+[[view]]
+slot = "account"
+label = { zh = "上游报告的模型", en = "Models reported" }
+sql = """
+SELECT model, count(*) AS n, sum(seen) AS seen, avg(seen) AS coverage, sum(flags & 1) AS mismatch,
+  sum((flags >> 1) & 1) AS fallback, sum((flags & 12) <> 0) AS lower
+FROM ft_model_check
+WHERE account_id = ?1 AND time_ms >= ?2 GROUP BY model ORDER BY n DESC, model"""
+columns = [
+    { key = "model", kind = "text", label = { zh = "发送模型", en = "Model sent" } },
+    { key = "n", kind = "number", label = { zh = "成功次数", en = "Successful attempts" } },
+    { key = "seen", kind = "number", label = { zh = "含模型信息", en = "With a model report" } },
+    { key = "coverage", kind = "percent", label = { zh = "覆盖率", en = "Coverage" } },
+    { key = "mismatch", kind = "number", rely = "coverage", label = { zh = "模型不一致", en = "Model mismatches" } },
+    { key = "fallback", kind = "number", label = { zh = "声明回退", en = "Declared fallbacks" } },
+    { key = "lower", kind = "number", label = { zh = "推理强度或层级降低", en = "Lower effort or tier" } },
+]
+
+[[view]]
+slot = "compare"
+label = { zh = "上游报告的模型", en = "Models reported" }
+sql = """
+SELECT channel_id, account_id, model, count(*) AS n, sum(seen) AS seen, avg(seen) AS coverage, sum(flags & 1) AS mismatch,
+  sum((flags >> 1) & 1) AS fallback, sum((flags & 12) <> 0) AS lower
+FROM ft_model_check
+WHERE time_ms >= ?2 GROUP BY channel_id, account_id, model"""
+columns = [
+    { key = "channel_id", kind = "number", label = { zh = "渠道", en = "Channel" } },
+    { key = "account_id", kind = "number", label = { zh = "账号", en = "Account" } },
+    { key = "model", kind = "text", label = { zh = "发送模型", en = "Model sent" } },
+    { key = "n", kind = "number", label = { zh = "成功次数", en = "Successful attempts" } },
+    { key = "seen", kind = "number", label = { zh = "含模型信息", en = "With a model report" } },
+    { key = "coverage", kind = "percent", label = { zh = "覆盖率", en = "Coverage" } },
+    { key = "mismatch", kind = "number", rely = "coverage", label = { zh = "模型不一致", en = "Model mismatches" } },
+    { key = "fallback", kind = "number", label = { zh = "声明回退", en = "Declared fallbacks" } },
+    { key = "lower", kind = "number", label = { zh = "推理强度或层级降低", en = "Lower effort or tier" } },
+]
