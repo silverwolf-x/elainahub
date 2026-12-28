@@ -5,8 +5,8 @@ import { Tooltip } from "nsh/base";
 export function tip(text: string | undefined) {
   if (!text) return undefined;
   return (
-    <Tooltip delay={250} class="max-w-72 rounded-md bg-tip px-2.5 py-1.5 transition-opacity duration-100" startingClass="opacity-0" endingClass="opacity-0">
-      <Text class="text-xs text-tip-foreground">{text}</Text>
+    <Tooltip delay={250} class="max-w-72 flex-row rounded-md bg-tip px-2.5 py-1.5 transition-opacity duration-100" startingClass="opacity-0" endingClass="opacity-0">
+      <Text class="min-w-0 shrink text-xs text-tip-foreground">{text}</Text>
     </Tooltip>
   );
 }

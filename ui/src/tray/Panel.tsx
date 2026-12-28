@@ -188,7 +188,7 @@ function Running() {
   return (
     <Part icon={list().length ? "spin" : "ok"} title={list().length ? `${t("requests.running")} ${list().length}` : t("panel.idle")} rest={list().length - 2} page="requests">
       <Each of={list().slice(0, 2)} key={(one) => one.row.id}>
-        {(one) => <Line label={one().row.model} page="requests"><Brand name={modelBrand(one().row.model)} /><Label grow text={one().row.model} /><View class="max-w-44 min-w-0"><Label size="xs" tone="muted" text={one().row.channel} tip={one().row.channel} /></View><Text class="w-11 text-right text-xs tabular-nums text-foreground">{`${Math.max(0, Math.floor((now() - one().since) / 1000))} s`}</Text></Line>}
+        {(one) => <Line label={one().row.model} page="requests"><Brand name={modelBrand(one().row.model)} /><View class="min-w-0 shrink"><Label text={one().row.model} tip={one().row.model} /></View><Text tooltip={tip(one().row.channel)} class="ml-auto min-w-10 shrink-1000 truncate text-right text-xs text-muted-foreground">{one().row.channel}</Text><Text class="w-11 text-right text-xs tabular-nums text-foreground">{`${Math.max(0, Math.floor((now() - one().since) / 1000))} s`}</Text></Line>}
       </Each>
     </Part>
   );
@@ -196,7 +196,7 @@ function Running() {
 
 const Failed = (props: { row: Row }) => (
   <View class="shrink-0 border-t border-line py-1">
-    <Line label={t("panel.last_failed")} page={`requests/${props.row.id}`}><Icon name={RESULT[props.row.result].icon} size="sm" tone={RESULT[props.row.result].tone} label={t("panel.last_failed")} /><Label grow size="xs" tone={RESULT[props.row.result].tone} text={errorText(props.row.error) || RESULT[props.row.result].text} tip={errorText(props.row.error)} /><View class="max-w-44 min-w-0"><Label size="xs" tone="muted" text={props.row.channel} tip={props.row.channel} /></View><Label size="xs" tone="muted" text={T.ago(props.row.time_ms)} /></Line>
+    <Line label={t("panel.last_failed")} page={`requests/${props.row.id}`}><Icon name={RESULT[props.row.result].icon} size="sm" tone={RESULT[props.row.result].tone} label={t("panel.last_failed")} /><View class="min-w-10 shrink-1000"><Label size="xs" tone={RESULT[props.row.result].tone} text={errorText(props.row.error) || RESULT[props.row.result].text} tip={errorText(props.row.error)} /></View><View class="ml-auto min-w-0 shrink"><Label size="xs" tone="muted" text={props.row.channel} tip={props.row.channel} /></View><Text class="shrink-0 text-xs tabular-nums text-muted-foreground">{T.ago(props.row.time_ms)}</Text></Line>
   </View>
 );
 
