@@ -5,7 +5,8 @@ import * as T from "../text";
 import { Amount, Button, Card, Checkbox, Confirm, Dialog, Empty, Field, Label, pickAll, Pill, PressArea, SearchField, Segmented, Select, SelectBar, StateMark, Switch, TextField } from "../ui";
 import { KEYS, marks, Marks, PriceHeads, Prices, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
-import { accept, change, data, loadPrices, opened, picked, prices, priceProblem, problem, pulling, reload, setPattern, turn } from "./models/state";
+import { Custom } from "./models/Route";
+import { accept, change, data, loadPrices, opened, picked, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
 
 type Tab = "all" | "on" | "off" | "loose";
 const narrow = () => windowSize().width < 760;
@@ -147,6 +148,7 @@ function Stray(props: { one: Loose }) {
         <View class="h-5 flex-row items-center"><Label mono text={props.one.model} /></View>
         <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={channelNames(props.one.channel_ids)} /></View>
       </View>
+      <If when={props.one.unsplit}><Button size="sm" text={t("models.split_back")} tip={t("models.split_help")} onPress={() => void split(props.one.model, true, t("models.split_on"))} /></If>
       <Select class="w-52" searchable label={t("models.assign", { name: props.one.model })} placeholder={t("models.assign_to")} value={null} options={targets()} onChange={assign} />
       <View class="w-12 items-end"><Switch label={t("common.enable_name", { name: props.one.model })} on={props.one.enabled} onChange={flip} /></View>
     </View>
@@ -185,6 +187,7 @@ export function Models() {
         <SearchField class={narrow() ? "w-full" : "w-64"} value={query()} placeholder={t("models.find")} onChange={query.set} />
         <Segmented label={t("models.which")} value={tab()} options={[{ value: "all", get text() { return t("common.all"); } }, { value: "on", get text() { return t("models.on"); } }, { value: "off", get text() { return t("models.off"); } }, { value: "loose", text: `${t("models.loose")} ${data()?.unnamed.length || ""}`.trim() }]} onChange={tab.set} />      </View>
       <Source />
+      <Custom />
       <View class="min-h-8 flex-row items-center gap-2">
         <If when={chosen().length} else={<Label size="xs" tone="muted" text={t("models.only_listed")} />}>
           <SelectBar n={chosen().length} onClear={() => picked.set([])}>

@@ -4,9 +4,10 @@ import { type Account, accountAction, accountSecret, type Channel, deleteAccount
 import * as T from "../../text";
 import { KIND } from "../../text";
 import { Button, Confirm, CopyButton, Drawer, EditField, Field, Label, Section, StateMark, Switch, TextField, toast } from "../../ui";
-import { Left, nameOf, Outcome, stateOf, Window } from "./cells";
+import { Left, nameOf, stateOf, Window } from "./cells";
 import { loginTo } from "./Login";
-import { busy, load, run, save, test, tests } from "./state";
+import { busy, load, run, save } from "./state";
+import { FullTest, TestResult } from "./Test";
 
 /** 开着抽屉的账号。 */
 export const opened = signal<number | null>(null);
@@ -16,7 +17,6 @@ function Fact(props: { name: string; text: string; tone?: "red" }) {
 }
 export function AccountDrawer(props: { channel: Channel }) {
   const asking = signal<"" | "delete" | "credit">("");
-  const password = signal("");
   /** 点了“显示”才有值。 */
   const secret = signal<string | null>(null);
   let last: Account | undefined;
@@ -25,9 +25,9 @@ export function AccountDrawer(props: { channel: Channel }) {
   const set = (name: string, value: unknown, text: string) => save([{ channel: props.channel.id, account: now()!.id, name, value }], text, true);
   const act = (action: "reset" | "refresh" | "usage" | "balance" | "reset-credit", text: string) => run(action, async () => { const got = await accountAction(now()!.id, action); await load(); toast(say(got.message) || text); });
   const signedIn = (one: Account) => one.kind === "codex" || one.kind === "claude";
-  const close = () => { opened.set(null); password.set(""); secret.set(null); };
-  const reveal = () => run("secret", async () => { secret.set(await accountSecret(now()!.id, password())); });
-  const store = () => run("secret", async () => { await accountSecret(now()!.id, password(), secret()!.trim()); await load(); toast(t("channels.secret_saved")); });
+  const close = () => { opened.set(null); secret.set(null); };
+  const reveal = () => run("secret", async () => { secret.set(await accountSecret(now()!.id)); });
+  const store = () => run("secret", async () => { await accountSecret(now()!.id, secret()!.trim()); await load(); toast(t("channels.secret_saved")); });
   const remove = async () => {
     const one = now()!;
     if (await run("deleteAccount", () => deleteAccount(one.id))) { asking.set(""); close(); await load(); toast(t("channels.deleted", { name: nameOf(one) })); }
@@ -35,10 +35,10 @@ export function AccountDrawer(props: { channel: Channel }) {
   return (
     <>
       <Drawer open={opened() !== null && props.channel.accounts.some((one) => one.id === opened())} onClose={close} title={now() ? nameOf(now()!) : t("common.account")} note={t("channels.autosave")}
-        footer={<><Button text={t("common.delete")} icon="trash" variant="danger" onPress={() => asking.set("delete")} /><View class="flex-1" /><If when={now()?.kind !== "client_login"}><Button text={t("common.test")} icon="test" variant="primary" busy={!!now() && tests()[`a${now()!.id}`] === null} onPress={() => test(`a${now()!.id}`, props.channel, now())} /></If></>}>
+        footer={<><Button text={t("common.delete")} icon="trash" variant="danger" onPress={() => asking.set("delete")} /><View class="flex-1" /><If when={now()?.kind === "client_login" ? undefined : now()}>{(one) => <FullTest channel={props.channel} account={one()} />}</If></>}>
         <If when={now()}>{(one) => (
           <>
-            <Outcome result={tests()[`a${one().id}`]} />
+            <TestResult id={`a${one().id}`} />
             <Section title={t("common.status")} actions={<Switch label={t("common.enable")} text={t("common.enable")} on={one().enabled} onChange={(on) => void set("enabled", on, on ? t("common.enabled") : t("common.disabled"))} />}>
               <View class="flex-row items-center gap-2"><StateMark icon={stateOf(one()).icon} tone={stateOf(one()).tone} text={stateOf(one()).text} /><Label grow tone="muted" wrap text={stateOf(one()).note} />
                 <If when={["cooling", "restricted", "needs_login"].includes(one().status.state) || one().limited.length}><Button size="sm" text={t("channels.retry_now")} busy={busy().reset} onPress={() => act("reset", t("channels.usable_again"))} /></If></View>
@@ -56,10 +56,9 @@ export function AccountDrawer(props: { channel: Channel }) {
             </If>
             <Section title={t("channels.secrets")}>
               <If when={one().kind !== "client_login"}>
-                <Field label={t("channels.password")} help={t("channels.password_help")}><View class="flex-row gap-2"><TextField secret class="flex-1" label={t("channels.password")} value={password()} onChange={password.set} onSubmit={() => void reveal()} /><Button text={t("ui.show")} disabled={!password()} busy={busy().secret} onPress={reveal} /></View></Field>
-                <If when={secret() !== null} else={<Label mono tone="muted" text={`••••${one().key_tail}`} />}>
+                <If when={secret() !== null} else={<View class="flex-row items-center gap-2"><Label mono grow tone="muted" text={`••••${one().key_tail}`} /><Button size="sm" text={t("ui.show")} busy={busy().secret} onPress={reveal} /></View>}>
                   <TextField mono multiline={signedIn(one())} label={t("channels.secrets")} value={secret() ?? ""} onChange={secret.set} />
-                  <View class="flex-row items-center gap-2"><Button size="sm" text={t("common.save")} disabled={!secret()?.trim() || !password()} busy={busy().secret} onPress={store} /><CopyButton label={t("channels.copy_secret")} text={() => secret() ?? ""} /></View>
+                  <View class="flex-row items-center gap-2"><Button size="sm" text={t("common.save")} disabled={!secret()?.trim()} busy={busy().secret} onPress={store} /><CopyButton label={t("channels.copy_secret")} text={() => secret() ?? ""} /></View>
                 </If>
               </If>
               <If when={signedIn(one())}>

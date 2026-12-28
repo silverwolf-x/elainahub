@@ -5,7 +5,7 @@ import * as T from "../../text";
 import { Button, Drawer, Label, Pill, StateMark, TextField } from "../../ui";
 import { PriceHeads, Prices, rateName, vendorName } from "./cells";
 import { Targets } from "./Route";
-import { custom, data, opened, prices, reroute, setPattern } from "./state";
+import { custom, data, opened, prices, reroute, setPattern, split } from "./state";
 
 const Title = (props: { text: string; note?: string }) => (
   <View class="flex-row items-baseline gap-2"><Label strong text={props.text} /><Label size="xs" tone="muted" text={props.note ?? ""} /></View>
@@ -29,6 +29,7 @@ function Channel(props: { member: Member }) {
     <View class="gap-0.5 border-b border-line py-1.5">
       <View class="flex-row items-center gap-2">
         <Label grow mono text={props.member.model} />
+        <If when={props.member.effort}>{(effort) => <><Pill text={t("models.effort", { name: effort() })} /><Button size="sm" variant="ghost" text={t("models.no_split")} tip={t("models.split_help")} onPress={() => void split(props.member.model, false, t("models.split_off"))} /></>}</If>
         <Label size="xs" tone="muted" text={channel()?.name ?? t("models.channel_n", { id: props.member.channel_id })} />
         <If when={channel() && !channel()!.enabled}><Pill text={t("models.channel_off")} /></If>
         <Button size="sm" icon="play" text={t("common.test")} tip={t("models.test_tip")} busy={busy()} onPress={test} />

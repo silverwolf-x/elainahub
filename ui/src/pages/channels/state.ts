@@ -72,8 +72,12 @@ export function hear(event: string, data: unknown) {
 // ---- 改设置：先改眼前的，不成再改回来
 export interface Edit { channel: number; account?: number; name: string; value: unknown }
 const at = (one: Edit) => (one.account === undefined ? pointer("upstream", String(one.channel), ...one.name.split("/")) : pointer("upstream", String(one.channel), "account", String(one.account), one.name));
+/** 渠道可以跟全局的两项：own_ 开头的是自己写的值，没写是 null。 */
+const follows = (one: Edit) => one.account === undefined && (one.name === "strategy" || one.name === "sticky");
 function show(edits: Edit[]) {
-  const patch = <R extends object>(row: R, mine: Edit[]) => (mine.length ? Object.assign({ ...row }, Object.fromEntries(mine.map((one) => [one.name, one.value]))) : row);
+  // 跟全局的两项写回空值时，生效值等重读。
+  const fields = (one: Edit): [string, unknown][] => (!follows(one) ? [[one.name, one.value]] : one.value === null ? [[`own_${one.name}`, null]] : [[`own_${one.name}`, one.value], [one.name, one.value]]);
+  const patch = <R extends object>(row: R, mine: Edit[]) => (mine.length ? Object.assign({ ...row }, Object.fromEntries(mine.flatMap(fields))) : row);
   channels.update((all) => all.map((channel) => {
     const mine = edits.filter((one) => one.channel === channel.id);
     if (!mine.length) return channel;
@@ -83,7 +87,7 @@ function show(edits: Edit[]) {
 const before = (one: Edit): Edit => {
   const channel = find(one.channel)!;
   const row = one.account === undefined ? channel : channel.accounts.find((account) => account.id === one.account)!;
-  return { ...one, value: (row as unknown as Record<string, unknown>)[one.name] };
+  return { ...one, value: (row as unknown as Record<string, unknown>)[follows(one) ? `own_${one.name}` : one.name] };
 };
 let queue: Promise<unknown> = Promise.resolve();
 /** 存进配置，text 是成了以后说的话。不成就用 revert 把眼前的改回来。 */
@@ -114,7 +118,9 @@ export function save(edits: Edit[], text: string, undoable = true) {
   const old = edits.map(before);
   show(edits);
   const back = undoable && !old.some((one) => String(one.value).includes("•"));
-  return commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), text, () => show(old), back ? () => void save(old, t("common.undone")) : undefined);
+  // 改回跟全局以后，生效值只有服务器知道。
+  const undo = async () => { if (await save(old, t("common.undone")) && old.some((one) => follows(one) && one.value === null)) await load(); };
+  return commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), text, () => { show(old); void load(); }, back ? () => void undo() : undefined);
 }
 /** 渠道的先后就是配置里的先后，上面的先用。 */
 function arrange(ids: number[], text: string) {

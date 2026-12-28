@@ -4,7 +4,7 @@ name = "English"
 
 [error]
 site_missing = "No such site"
-password_wrong = "Wrong admin token"
+local_only = "Credentials can only be viewed from a session opened with this computer's token, not from a phone"
 detail = "%{detail}"
 config_conflict = "The settings were changed elsewhere. Refresh and try again"
 config_broken = "config.toml was not applied. Fix it or restore a backup first: %{detail}"

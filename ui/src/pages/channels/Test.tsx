@@ -1,47 +1,57 @@
 import { t } from "nsh/i18n";
 import { signal, View } from "nsh";
 import { type Account, type Channel, fingerprint, rediscover, say, why } from "../../api";
-import { Button, Confirm, Label } from "../../ui";
-import { load } from "./state";
+import { Button, Label } from "../../ui";
+import { load, testable } from "./state";
 
-/** 一次测完模型指纹和隐藏提示词。按下先说清发几次请求。 */
+/** 按渠道 c3 或账号 a5 放，离开页面再回来还看得到。step 是正在测第几步，0 是测完了。 */
+const runs = signal<Record<string, { step: number; lines: string[] }>>({});
+export const testing = (id: string) => (runs()[id]?.step ?? 0) > 0;
+export const tested = (id: string) => id in runs();
+
+/** 一次测完模型指纹和隐藏提示词。 */
+export async function fullTest(channel: Channel, only?: Account) {
+  const id = only ? `a${only.id}` : `c${channel.id}`;
+  if (testing(id)) return;
+  const lines: string[] = [];
+  const put = (step: number) => runs.update((all) => ({ ...all, [id]: { step, lines: [...lines] } }));
+  put(1);
+  let account = (only ?? testable(channel))?.id;
+  let model: string | undefined;
+  // 指纹插件关着或没测成时，隐藏提示词照测。
+  try {
+    const got = await fingerprint(channel.id, account);
+    ({ account, model } = got);
+    lines.push(got.top.length ? t("channels.fp_result", { model: got.model, valid: got.valid, top: got.top.map(([name, score]) => `${name} ${score.toFixed(2)}`).join(", ") }) : t("channels.fp_none", { model: got.model }));
+    if (got.error) lines.push(say(got.error));
+  } catch (error) {
+    lines.push(why(error));
+  }
+  put(2);
+  try {
+    const after = await rediscover(channel.id, true, account, model);
+    const check = after.hidden.filter((one) => one.account === (account ?? one.account) && one.model === (model ?? one.model)).at(-1);
+    if (check) lines.push([say(check.say), check.error && say(check.error)].filter(Boolean).join(" · "));
+    await load();
+  } catch (error) {
+    lines.push(why(error));
+  }
+  put(0);
+}
+
+/** 按下就测，提示里写明发几次请求。 */
 export function FullTest(props: { channel: Channel; account?: Account }) {
-  const asking = signal(false);
-  const step = signal(0);
-  const lines = signal<string[]>([]);
-  const add = (line: string) => lines.update((all) => [...all, line]);
-  const start = async () => {
-    asking.set(false);
-    lines.set([]);
-    step.set(1);
-    let account = props.account?.id;
-    let model: string | undefined;
-    // 指纹插件关着或没测成时，隐藏提示词照测。
-    try {
-      const got = await fingerprint(props.channel.id, account);
-      ({ account, model } = got);
-      add(got.top.length ? t("channels.fp_result", { model: got.model, valid: got.valid, top: got.top.map(([id, score]) => `${id} ${score.toFixed(2)}`).join(", ") }) : t("channels.fp_none", { model: got.model }));
-      if (got.error) add(say(got.error));
-    } catch (error) {
-      add(why(error));
-    }
-    step.set(2);
-    try {
-      const after = await rediscover(props.channel.id, true, account, model);
-      const check = after.hidden.filter((one) => one.account === (account ?? one.account) && one.model === (model ?? one.model)).at(-1);
-      if (check) add([say(check.say), check.error && say(check.error)].filter(Boolean).join(" · "));
-      await load();
-    } catch (error) {
-      add(why(error));
-    }
-    step.set(0);
-  };
+  const id = () => (props.account ? `a${props.account.id}` : `c${props.channel.id}`);
+  return <Button text={t("common.test")} icon="test" variant="primary" busy={testing(id())} tip={t("channels.fp_tip")} onPress={() => void fullTest(props.channel, props.account)} />;
+}
+
+export function TestResult(props: { id: string }) {
   return (
-    <View class="gap-2">
-      <Button text={t("common.test")} icon="test" busy={step() > 0} onPress={() => asking.set(true)} />
-      <Confirm open={asking()} onClose={() => asking.set(false)} title={t("common.test")} text={t("channels.fp_confirm")} action={t("common.test")} onConfirm={start} />
-      <If when={step() > 0}><Label size="xs" tone="muted" text={step() === 1 ? t("channels.fp_step1") : t("channels.fp_step2")} /></If>
-      <Each of={lines()} key={(one) => one}>{(one) => <Label wrap text={one()} />}</Each>
-    </View>
+    <If when={runs()[props.id]}>{(run) => (
+      <View class="gap-1">
+        <If when={run().step > 0}><Label size="xs" tone="muted" text={run().step === 1 ? t("channels.fp_step1") : t("channels.fp_step2")} /></If>
+        <Each of={run().lines} key={(one) => one}>{(one) => <Label wrap text={one()} />}</Each>
+      </View>
+    )}</If>
   );
 }

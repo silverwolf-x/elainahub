@@ -176,6 +176,23 @@ function Keep(props: { field: "detail_days" | "finding_days" | "max_mb"; title: 
   };
   return <Row title={props.title} note={props.note}><Select class="w-32" label={props.title} value={String(now())} options={options()} onChange={pick} /></Row>;
 }
+/** 请求头保存哪些、留多久。 */
+function Headers() {
+  const now = () => state()!.headers;
+  const set = (field: keyof ReturnType<typeof now>, value: unknown) => void save({ ["/headers/" + field]: value }, { ["/headers/" + field]: now()[field] });
+  const unknown = (field: "unknown_response" | "unknown_request") => (
+    <Row title={t(`settings.${field}`)} note={t(`settings.${field}_note`)}><Select class="w-32" label={t(`settings.${field}`)} value={now()[field]} options={[{ value: "value", text: t("settings.header_value") }, { value: "length", text: t("settings.header_length") }]} onChange={(value) => { if (value) set(field, value); }} /></Row>
+  );
+  return (
+    <>
+      <Row title={t("settings.headers_on")} note={t("settings.headers_on_note")}><Switch label={t("settings.headers_on")} on={now().enabled} onChange={(on) => set("enabled", on)} /></Row>
+      <Row title={t("settings.headers_days")} note={t("settings.headers_days_note")}><Select class="w-32" label={t("settings.headers_days")} value={String(now().keep_days)} options={[...new Set([...DAYS, now().keep_days])].sort((a, b) => a - b).map((n) => ({ value: String(n), text: days(n) }))} onChange={(value) => { if (value) set("keep_days", Number(value)); }} /></Row>
+      {unknown("unknown_response")}
+      {unknown("unknown_request")}
+      <Row title={t("settings.headers_record")} note={t("settings.headers_record_note")}><Edit label={t("settings.headers_record")} value={now().record.join(", ")} onSave={(value) => set("record", value.split(/[,，\s]+/).filter(Boolean))} /></Row>
+    </>
+  );
+}
 function Storage() {
   return (
     <Card title={t("settings.storage")} icon="cache" flush>
@@ -187,6 +204,7 @@ function Storage() {
       <Keep field="detail_days" title={t("settings.keep_detail")} note={t("settings.keep_detail_note")} options={DAYS} unit={days} />
       <Keep field="finding_days" title={t("settings.keep_finding")} note={t("settings.keep_finding_note")} options={DAYS} unit={days} />
       <Keep field="max_mb" title={t("settings.max_db")} note={t("settings.max_db_note")} options={LIMITS} unit={(n) => n + " MB"} />
+      <Headers />
     </Card>
   );
 }

@@ -6,6 +6,7 @@ import * as T from "../../text";
 import { Brand, Button, Card, Dialog, Field, IconButton, Label, PressArea, Protocols, StateMark, TextField, toast } from "../../ui";
 import { follow, fromSettings, LoginDialog, loginTo } from "./Login";
 import { busy, channels, load, place, presets, run } from "./state";
+import { SiteImport } from "./Site";
 
 const narrow = () => windowSize().width < 760;
 const URL_LIKE = /https?:\/\/[^\s"'`,;<>{}]+/;
@@ -158,6 +159,7 @@ function Official(props: { preset: Preset; target?: Channel }) {
 export function Add(props: { target?: Channel }) {
   keys.set("");
   const chosen = () => { const now = place(); return now.at === "new" ? presets().find((one) => one.id === now.preset) : undefined; };
+  const site = () => { const now = place(); return now.at === "new" && now.preset === "site"; };
   // 没有预设的渠道只收密钥。
   const owner = (): Preset => presets().find((one) => one.id === props.target?.preset) ?? { id: "", name: "", base_url: "", allow_private: false, logins: ["api_key"] };
   const pick = (id: string) => { keys.set(""); go("channels", ...(id ? ["new", id] : ["new"])); };
@@ -167,10 +169,11 @@ export function Add(props: { target?: Channel }) {
       <Scroll class="min-h-0 flex-1" contentClass={`gap-3 pb-6 ${narrow() || props.target ? "" : "flex-row items-start"}`}>
         <If when={!props.target} else={<Official preset={owner()} target={props.target} />}>
           <View class={narrow() ? "flex-row flex-wrap gap-2" : "w-56 gap-1.5"}>
-            <Tile name={t("channels.custom_url")} note={t("channels.custom_note")} brand="site" on={!chosen()} onPress={() => pick("")} />
+            <Tile name={t("channels.custom_url")} note={t("channels.custom_note")} brand="site" on={!chosen() && !site()} onPress={() => pick("")} />
+            <Tile name={t("channels.site_tile")} note={t("channels.site_note")} brand="site" on={site()} onPress={() => pick("site")} />
             <Each of={presets().filter((one) => one.base_url)} key={(one) => one.id}>{(one) => <Tile name={one().name} note={note(one())} brand={BRAND[one().id] ?? one().id} on={chosen()?.id === one().id} onPress={() => pick(one().id)} />}</Each>
           </View>
-          <View class={narrow() ? "" : "min-w-0 flex-1"}><If when={chosen()} else={<Custom />}>{(preset) => <Official preset={preset()} />}</If></View>
+          <View class={narrow() ? "" : "min-w-0 flex-1"}><If when={site()} else={<If when={chosen()} else={<Custom />}>{(preset) => <Official preset={preset()} />}</If>}><SiteImport /></If></View>
         </If>
       </Scroll>
     </>

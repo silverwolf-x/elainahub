@@ -120,7 +120,7 @@ function List() {
   return (
     <>
       <View>
-      <View class={`min-h-8 flex-row flex-wrap items-center gap-2 ${picked().length ? "pointer-events-none opacity-0" : ""}`}>
+      <View class={`min-h-8 flex-row flex-wrap items-center gap-2 ${picked().length ? "invisible" : ""}`}>
         <SearchField class={narrow() ? "w-full" : "w-60"} value={query()} placeholder={t("channels.search")} onChange={query.set} />
         <Select class={narrow() ? "w-[31%]" : "w-40"} filter clearable label={t("common.api")} value={face()} options={FACES} onChange={face.set} />
         <Select class={narrow() ? "w-[31%]" : "w-32"} filter clearable label={t("common.status")} value={state()} options={STATES} onChange={state.set} />

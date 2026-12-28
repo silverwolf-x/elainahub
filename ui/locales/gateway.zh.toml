@@ -4,7 +4,7 @@ name = "中文"
 
 [error]
 site_missing = "没有这个站点"
-password_wrong = "管理口令不对"
+local_only = "看凭据只能在这台电脑上用本机口令打开的页面里做，手机登录的不行"
 detail = "%{detail}"
 config_conflict = "配置已被修改，刷新后再试"
 config_broken = "config.toml 没有被采用，先修好它或回滚一份备份：%{detail}"

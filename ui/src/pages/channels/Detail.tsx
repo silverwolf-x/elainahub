@@ -1,14 +1,16 @@
 import { t } from "nsh/i18n";
 import { signal, Scroll, View, windowSize } from "nsh";
-import { type Account, accountAction, type Channel, deleteChannel, type Protocol, rediscover, type Strategy, say } from "../../api";
+import { type Account, accountAction, type Channel, deleteChannel, type Protocol, rediscover, say } from "../../api";
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
 import { KIND } from "../../text";
-import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, Segmented, StateMark, Stats, type StatItem, Switch, Tap, TextField, toast } from "../../ui";
+import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, StateMark, Stats, type StatItem, Switch, Tap, TextField, toast } from "../../ui";
 import { AccountDrawer, opened } from "./Account";
 import { PluginViews } from "../plugins/Views";
-import { brandOf, host, Left, leftOf, Multiplier, nameOf, Outcome, stateOf, STRATEGY, troubleOf, usable, Window } from "./cells";
-import { busy, channels, load, move, run, save, test, testable, tests, today } from "./state";
+import { brandOf, host, Left, leftOf, Multiplier, nameOf, Outcome, stateOf, troubleOf, usable, Window } from "./cells";
+import { busy, channels, load, move, run, save, test, tests, today } from "./state";
+import { Overrides } from "./Overrides";
+import { FullTest, fullTest, tested, testing, TestResult } from "./Test";
 
 const narrow = () => windowSize().width < 760;
 const FACES: Protocol[] = ["chat", "responses", "messages", "gemini"];
@@ -35,7 +37,7 @@ function Doing(props: { channel: Channel; account: Account }) {
   const key = () => `a${props.account.id}`;
   return (
     <View class="flex-row items-center gap-2">
-      <If when={props.account.kind !== "client_login"}><IconButton icon="test" busy={tests()[key()] === null} label={t("channels.test_name", { name: nameOf(props.account) })} onPress={() => test(key(), props.channel, props.account)} /></If>
+      <If when={props.account.kind !== "client_login"}><IconButton icon="test" busy={testing(key())} label={`${t("channels.test_name", { name: nameOf(props.account) })} · ${t("channels.fp_tip")}`} onPress={() => void fullTest(props.channel, props.account)} /></If>
       <Switch label={t("common.enable_name", { name: nameOf(props.account) })} on={props.account.enabled} onChange={(on) => void save([{ channel: props.channel.id, account: props.account.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: nameOf(props.account) }))} />
     </View>
   );
@@ -65,7 +67,6 @@ function numbers(channel: Channel): StatItem[] {
 
 function Head(props: { channel: Channel; onDelete: () => void }) {
   const place = () => channels().findIndex((one) => one.id === props.channel.id);
-  const key = () => `c${props.channel.id}`;
   return (
     <View class="flex-row flex-wrap items-center gap-2">
       <IconButton icon="back" size="md" label={t("channels.back_list")} onPress={() => go("channels")} />
@@ -74,7 +75,7 @@ function Head(props: { channel: Channel; onDelete: () => void }) {
         <If when={troubleOf(props.channel)} else={<Label size="xs" tone="muted" text={host(props.channel.base_url) || t("channels.official_url")} />}>{(one) => <View class="flex-row items-center gap-2"><StateMark icon={one().icon} tone={one().tone} text={one().text} /><Label size="xs" tone="muted" text={one().note} /></View>}</If></View>
       <Label size="xs" tone="muted" text={t("channels.position", { n: place() + 1, total: channels().length })} tip={t("channels.position_hint")} />
       <View class="flex-row"><IconButton icon="up" size="md" label={t("channels.move_up")} disabled={place() === 0} onPress={() => move(props.channel.id, -1)} /><IconButton icon="down" size="md" label={t("channels.move_down")} disabled={place() === channels().length - 1} onPress={() => move(props.channel.id, 1)} /></View>
-      <Button text={t("common.test")} icon="test" variant="primary" busy={tests()[key()] === null} tip={t("channels.test_tip")} onPress={() => test(key(), props.channel, testable(props.channel))} />
+      <FullTest channel={props.channel} />
       <Button text={t("common.delete")} icon="trash" variant="danger" onPress={props.onDelete} />
       <Switch label={t("common.enable_name", { name: props.channel.name })} on={props.channel.enabled} onChange={(on) => void save([{ channel: props.channel.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: props.channel.name }))} />
     </View>
@@ -93,7 +94,7 @@ function Accounts(props: { channel: Channel }) {
       <If when={props.channel.accounts.length} else={<Empty icon="key" title={t("common.no_accounts")} text={t("channels.add_one")} />}>
         <DataTable fit={8} label={t("common.account")} twoLines rows={props.channel.accounts} columns={columns} card={card(() => props.channel)} onRow={(row) => opened.set(row.id)} />
       </If>
-      <Each of={props.channel.accounts.filter((one) => tests()[`a${one.id}`] !== undefined)} key={(one) => one.id}>{(one) => <View class="gap-1 border-t border-line px-4 py-2.5"><Label size="xs" tone="muted" text={nameOf(one())} /><Outcome result={tests()[`a${one().id}`]} /></View>}</Each>
+      <Each of={props.channel.accounts.filter((one) => testing(`a${one.id}`) || tested(`a${one.id}`))} key={(one) => one.id}>{(one) => <View class="gap-1 border-t border-line px-4 py-2.5"><Label size="xs" tone="muted" text={nameOf(one())} /><TestResult id={`a${one().id}`} /></View>}</Each>
     </Card>
   );
 }
@@ -139,8 +140,7 @@ function Settings(props: { channel: Channel; class: string }) {
   const wide = () => (narrow() ? "w-44" : "w-72");
   return (
     <Card title={t("channels.how")} icon="settings" class={props.class}>
-      <Field label={t("channels.pick")} help={STRATEGY.find((one) => one.value === props.channel.strategy)?.help}><Segmented label={t("channels.pick")} value={props.channel.strategy} options={STRATEGY} onChange={(value: Strategy) => void set("strategy", value, t("channels.strategy_set", { name: STRATEGY.find((one) => one.value === value)!.text }))} /></Field>
-      <Field row label={t("channels.sticky")} help={t("channels.sticky_help")}><Switch label={t("channels.sticky")} on={props.channel.sticky} onChange={(on) => void set("sticky", on, on ? t("channels.sticky_on") : t("channels.sticky_off"))} /></Field>
+      <Overrides channel={props.channel} />
       <Field row label={t("common.name")}><EditField required class={wide()} label={t("common.name")} value={props.channel.name} onSave={(value) => void set("name", value, t("channels.name_saved"))} /></Field>
       <Field row label={t("channels.url")} help={t("channels.url_help_edit")}><EditField mono class={wide()} label={t("channels.url")} value={props.channel.base_url} onSave={(value) => void set("base_url", value, t("channels.url_redetect"))} /></Field>
       <Field row label={t("channels.proxy")} help={t("channels.proxy_help_global")}><EditField mono class={wide()} label={t("channels.proxy")} placeholder={t("channels.proxy_global")} value={props.channel.proxy} onSave={(value) => void set("proxy", value, t("channels.proxy_saved"))} /></Field>
@@ -188,7 +188,7 @@ export function Detail(props: { channel: Channel }) {
   return (
     <>
       <Head channel={props.channel} onDelete={() => asking.set(true)} />
-      <Outcome result={tests()[`c${props.channel.id}`]} />
+      <TestResult id={`c${props.channel.id}`} />
       <Scroll class="min-h-0 flex-1" contentClass="gap-3 pb-6">
         <Stats columns={narrow() ? 3 : 6} items={numbers(props.channel)} />
         <If when={leftOf(props.channel)?.error}>{(why) => <Label size="xs" tone="muted" wrap text={t("channels.balance_failed", { why: say(why()) })} />}</If>

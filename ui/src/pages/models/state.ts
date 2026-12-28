@@ -48,7 +48,7 @@ export async function accept(models: string[]) {
 }
 
 /** 一处名字改动。null 是删掉，回到默认。 */
-export interface Edit { name: string; field: "enabled" | "pattern"; value: boolean | string | null }
+export interface Edit { name: string; field: "enabled" | "pattern" | "split"; value: boolean | string | null }
 
 /** 界面先变，服务器不认再改回去。 */
 function show(edits: Edit[]) {
@@ -115,5 +115,8 @@ export function turn(list: { name: string; enabled: boolean }[], on: boolean) {
   const moved = list.filter((one) => one.enabled !== on);
   return change(moved.map((one) => flag(one.name, on)), moved.map((one) => flag(one.name, !on)), t(on ? "models.enabled_n" : "models.disabled_n", { n: moved.length }));
 }
+/** 默认就是拆，所以打开写 null。 */
+export const split = (name: string, on: boolean, text: string) =>
+  change([{ name, field: "split", value: on ? null : false }], [{ name, field: "split", value: on ? false : null }], text);
 export const setPattern = (one: Official, pattern: string | null, text: string) =>
   change([{ name: one.official, field: "pattern", value: pattern }], [{ name: one.official, field: "pattern", value: one.changed ? one.pattern : null }], text);

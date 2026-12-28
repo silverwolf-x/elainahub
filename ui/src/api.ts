@@ -255,9 +255,10 @@ export function followLanguage() {
 }
 
 // ---- 模型名和价格，形状照 src/admin/state.rs 的 names() 和 plugins/ft-cost
-export interface Member { channel_id: number; model: string }
+/** effort 是从名字里拆出来的强度。 */
+export interface Member { channel_id: number; model: string; effort: string | null }
 export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[] }
-export interface Loose { model: string; channel_ids: number[]; enabled: boolean }
+export interface Loose { model: string; channel_ids: number[]; enabled: boolean; unsplit: boolean }
 /** 配置里的 [[model]]：别名和分组，targets 前面的先用。 */
 export interface Target { upstream: number; model: string }
 export interface ModelsState { revision: number; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[]; replay_unknown: boolean }
@@ -306,6 +307,18 @@ export interface Preset { id: string; name: string; base_url: string; allow_priv
 export interface ServerState { revision: number; presets: Preset[]; channels: Channel[] }
 export const getState = () => call<ServerState>("GET", "state");
 
+// ---- 整站导入（new-api、sub2api）
+export interface Site { id: number; kind: "new_api" | "sub2api"; base_url: string; user: string; groups: Record<string, number> }
+export interface SiteGroup { name: string; description: string; ratio: number | null; models: string[]; keys: number }
+/** user 空着时 secret 是访问令牌。 */
+export interface SiteLogin { base_url: string; user: string; secret: string; user_id?: number }
+export interface Skipped { group: string; why: Said }
+export interface Synced { disabled: string[]; rekeyed: string[]; deleted_here: string[]; new: string[]; skipped: Skipped[] }
+export const listSites = () => call<{ items: Site[] }>("GET", "sites");
+export const lookSite = (login: SiteLogin) => call<{ kind: Site["kind"]; base_url: string; groups: SiteGroup[] }>("POST", "sites/look", login);
+export const importSite = (login: SiteLogin, groups: string[]) => call<{ id: number | null; channels: Record<string, number>; skipped: Skipped[] }>("POST", "sites/import", { ...login, groups });
+export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`);
+
 /** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */
 export interface ImportReport { added: number[]; updated: number[]; rejected: [number, Said][]; blank: number; notes: [number, Said][] }
 export type LoginStatus = { ticket: string } & (
@@ -332,8 +345,8 @@ export const cancelLogin = (ticket: string) => call<unknown>("DELETE", `login/${
 export const finishLogin = (ticket: string, url: string) => call<LoginStatus>("POST", `login/${ticket}/callback`, { url });
 export const deleteAccount = (id: number) => call<unknown>("DELETE", `accounts/${id}`);
 export const accountAction = (id: number, action: "reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
-/** 账号的凭据原文。不带 value 是查看，带上是改成它；两样都要再输一次管理口令。 */
-export const accountSecret = async (id: number, password: string, value?: string) => (await call<{ content?: string }>("POST", `accounts/${id}/secret`, { password, value })).content ?? "";
+/** 账号的凭据原文。不带 value 是查看，带上是改成它。 */
+export const accountSecret = async (id: number, value?: string) => (await call<{ content?: string }>("POST", `accounts/${id}/secret`, { value })).content ?? "";
 export interface Trial { cost_usd: number | null; request_id: number | null; status: number; ttft_ms: number | null; duration_ms: number; model_reported: string | null; text: string; error: Said | null }
 /** 用密钥账号发一句真的话。会计费，也会记进请求。 */
 export const tryChannel = (channel_id: number, account_id?: number, model = "") => call<Trial>("POST", "try", { channel_id, account_id, model });
@@ -381,6 +394,7 @@ export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
   sticky_minutes: number; quota_percent: number; retry_empty: boolean; strategy: Strategy; sticky: boolean; max_tries: number;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
+  headers: { enabled: boolean; keep_days: number; unknown_response: "value" | "length"; unknown_request: "value" | "length"; record: string[] };
 }
 export interface Phone { key: string | null; addresses: string[]; error: Said | null }
 export interface Update { channel: "release" | "prerelease"; auto: boolean; current: string; latest: string | null; newer: boolean; notes: string | null; url: string | null; checked_ms: number | null; installed: boolean; error: Said | null }
