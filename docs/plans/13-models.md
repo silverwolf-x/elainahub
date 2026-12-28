@@ -71,3 +71,24 @@ Codex 的后台任务同样按卡 10 的类别走。
 - 网关里存着 Codex 或 Claude 登录账号时，`/v1/models` 列出预设的 `login_names`。
 - 测试和探测挑价表里最便宜的模型（标准档输入价加输出价），都没有价钱才按名字挑。`POST /api/try` 的 `model` 可以空着。
 - 速度（`tokens_per_s`）只算流式请求。已经汇总的旧数据不重算。
+
+## 模型能力
+
+从 LiteLLM 价表里和价格一起取，一次解析、同一份缓存和更新。存成每个型号的 `about`：`[context, output, can, efforts, thinks, effort, retires]`。`can` 和 `efforts` 是位集，名字和顺序在 `sdk` 的 `about` 模块。每个型号在插件和主程序各多几十字节，价表原文每个型号多约 45 字节。
+
+| 字段 | 来源 |
+| --- | --- |
+| `context`、`output` | `max_input_tokens`；`max_output_tokens`，没有看 `max_tokens` |
+| `can` | `supports_vision`、`pdf_input`、`audio_input`、`audio_output`、`video_input`、`function_calling`、`parallel_function_calling`、`tool_choice`、`response_schema`（或 `native_structured_output`）、`web_search`、`prompt_caching`、`computer_use`；出图看 `supported_output_modalities` |
+| `efforts`、`effort` | 有 `reasoning_effort_levels` 用它。没有而有任一 `supports_{none,minimal,low,xhigh,max}_reasoning_effort` 时，以 low、medium、high 为底，true 的加上，false 的去掉。都没有是空。默认档看 `default_reasoning_effort`。参照 LiteLLM 的 [reasoning_effort_capability.py](https://github.com/BerriAI/litellm/blob/main/litellm/litellm_core_utils/reasoning_effort_capability.py)；它的 none、minimal 没写也算收，这里写 true 才算 |
+| `thinks` | `supports_reasoning` 写 false → no；否则 `thinking_always_on` → always，`thinking_on_by_default` → default，`supports_reasoning` 为 true 或有档位 → yes；都没有是不知道（null） |
+| `retires` | `deprecation_date` |
+
+`GET /api/state` 的每个官方模型带 `about`，价表里没有是 null。`can` 只列写 true 的，没列出的意思是“价表没写支持”。同一型号带日期的写法并到主名字时，用主名字的能力。价格被扣下的型号，能力也沿用旧的。内嵌的 `assets/prices.json` 和升级前存盘的价表没有 `about`，下次下载成功才有。
+
+用法（只在协议转换时，同协议直通不改）：
+
+- 推理强度：上游不收客户端要的档位时换最近的一档，距离相同取低的。收哪几档以价表为准（按型号、每天更新），价表没写档位才用渠道的 `efforts`。要关掉推理而型号收 `none` 时直接写 `none`。都没写就照原样。`thinks` 是 no 时不写，记进丢掉的字段。
+- 转成 Messages 而客户端没给输出上限：渠道的 `max_tokens`，其次价表的 `output`，最后插件设置。
+- 价表可能写错，不按能力拦请求。没写识图的模型，带图片照发。
+- `plugins/translate/src/models.rs` 的型号判断都留着：它们决定参数叫什么名字，价表没有这项信息；价表缺型号时也要靠它们。

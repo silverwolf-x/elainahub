@@ -429,11 +429,17 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         if let Some(effort) = request.reasoning.and_then(|r| r.effort()) {
             // 别家不一定认这个字段，带上可能整个请求被拒。
-            let known = context.quirk("reasoning_effort").unwrap_or(reasoner);
-            if known {
-                o.str("reasoning_effort", if effort == Effort::None { "low" } else { effort.openai() });
+            // `effort_models` 写了时，只有这些开头的模型收它。
+            let prefixes = context.quirks.list("effort_models");
+            let takes = prefixes.is_empty()
+                || prefixes.iter().filter_map(|p| p.text()).any(|p| context.model.starts_with(p));
+            let known = context.quirk("reasoning_effort").unwrap_or(reasoner) && takes;
+            // 要关掉推理时，上游收 `none` 就写它；不收的只有 OpenAI 那一类写最低一档，别家不写，免得反而打开。
+            let off = effort == Effort::None && context.floor == Effort::None;
+            if known && (effort != Effort::None || reasoner || off) {
+                o.str("reasoning_effort", context.word(if effort == Effort::None { context.floor } else { effort }));
             }
-            if effort == Effort::None || !known {
+            if !known || effort == Effort::None && !off {
                 context.lose(Field::Reasoning);
             }
         }

@@ -968,6 +968,8 @@ pub struct Opening<'a> {
     pub quirks: &'a str,
     pub model: &'a str,
     pub body: &'a [u8],
+    /// 价表对 `model` 的说法。
+    pub about: elaina_plugin::About,
 }
 
 impl Converter {
@@ -996,6 +998,7 @@ impl Converter {
             quirks: opening.quirks.into(),
             model: opening.model.into(),
             body: Str::new(opening.body),
+            about: opening.about,
         };
         let mut sink = Sink::new(allow::CONVERT);
         let mut state = ptr::null_mut();

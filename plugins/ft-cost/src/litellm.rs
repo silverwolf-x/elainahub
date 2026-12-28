@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use elaina_plugin::about::{CAN, EFFORTS};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value as Json, json};
 
@@ -97,6 +98,108 @@ const OTHERS: [&str; 7] = [
     "scheduled_pricing",
     "provider_specific_entry",
 ];
+
+/// 能力清单要看的字段，顺序同 `about::CAN`。空的那项（出图）看输出形式。
+const CAN_FIELDS: [&str; 13] = [
+    "supports_vision",
+    "supports_pdf_input",
+    "supports_audio_input",
+    "supports_audio_output",
+    "supports_video_input",
+    "",
+    "supports_function_calling",
+    "supports_parallel_function_calling",
+    "supports_tool_choice",
+    "supports_response_schema",
+    "supports_web_search",
+    "supports_prompt_caching",
+    "supports_computer_use",
+];
+const _: () = assert!(CAN_FIELDS.len() == CAN.len());
+/// 能力清单里的其他字段。
+const ABOUT: [&str; 15] = [
+    "max_input_tokens",
+    "max_output_tokens",
+    "max_tokens",
+    "supported_output_modalities",
+    "supports_native_structured_output",
+    "supports_reasoning",
+    "reasoning_effort_levels",
+    "default_reasoning_effort",
+    "thinking_always_on",
+    "thinking_on_by_default",
+    "supports_none_reasoning_effort",
+    "supports_minimal_reasoning_effort",
+    "supports_low_reasoning_effort",
+    "supports_xhigh_reasoning_effort",
+    "supports_max_reasoning_effort",
+];
+/// 逐档标注和它在 `about::EFFORTS` 里的下标。
+///
+/// 组法参照 LiteLLM 的 `resolve_supported_reasoning_efforts`
+/// （<https://github.com/BerriAI/litellm/blob/main/litellm/litellm_core_utils/reasoning_effort_capability.py>，
+/// 2026-12-28 查）：有 `reasoning_effort_levels` 就以它为准；一个标注都没有就不猜；`medium`、`high` 总有，
+/// `low` 写 false 才没有，`xhigh`、`max` 写 true 才有。
+/// 和它不同的一处：它的 `none`、`minimal` 没写也算收，这里写 true 才算，免得发出上游不认的档位。
+const FLAGS: [(&str, usize); 5] = [
+    ("supports_none_reasoning_effort", 0),
+    ("supports_minimal_reasoning_effort", 1),
+    ("supports_low_reasoning_effort", 2),
+    ("supports_xhigh_reasoning_effort", 5),
+    ("supports_max_reasoning_effort", 6),
+];
+/// 有任意一个标注时的底：`low`、`medium`、`high`。
+const BASE_EFFORTS: u8 = 0b001_1100;
+
+/// 价表里的 `about`：`[context, output, can, efforts, thinks, effort, retires]`，含义见 `elaina_plugin::About`。
+fn about(raw: &Map<String, Json>) -> Json {
+    let yes = |name: &str| raw.get(name).and_then(Json::as_bool) == Some(true);
+    let count = |name: &str| raw.get(name).and_then(Json::as_u64).and_then(|n| u32::try_from(n).ok());
+    let level = |v: &Json| v.as_str().and_then(|name| EFFORTS.iter().position(|e| *e == name));
+    let mut can = 0u16;
+    for (at, field) in CAN_FIELDS.into_iter().enumerate() {
+        if yes(field) {
+            can |= 1 << at;
+        }
+    }
+    if yes("supports_native_structured_output") {
+        can |= 1 << 9;
+    }
+    let outputs = raw.get("supported_output_modalities").and_then(Json::as_array);
+    if outputs.is_some_and(|all| all.iter().any(|m| m == "image")) {
+        can |= 1 << 5;
+    }
+    let flag = |name: &str| raw.get(name).and_then(Json::as_bool);
+    let efforts = match raw.get("reasoning_effort_levels").and_then(Json::as_array) {
+        Some(levels) => levels.iter().filter_map(level).fold(0u8, |all, at| all | 1 << at),
+        None if FLAGS.iter().all(|(name, _)| flag(name).is_none()) => 0,
+        None => FLAGS.iter().fold(BASE_EFFORTS, |all, &(name, at)| match flag(name) {
+            Some(true) => all | 1 << at,
+            Some(false) => all & !(1 << at),
+            None => all,
+        }),
+    };
+    let thinks: u8 = if flag("supports_reasoning") == Some(false) {
+        1
+    } else if yes("thinking_always_on") {
+        3
+    } else if yes("thinking_on_by_default") {
+        4
+    } else if yes("supports_reasoning") || efforts != 0 {
+        2
+    } else {
+        0
+    };
+    json!([
+        count("max_input_tokens").unwrap_or(0),
+        count("max_output_tokens").or_else(|| count("max_tokens")).unwrap_or(0),
+        can,
+        efforts,
+        thinks,
+        raw.get("default_reasoning_effort").and_then(level).map_or(0, |at| at + 1),
+        raw.get("deprecation_date").and_then(Json::as_str),
+    ])
+}
 
 /// 门槛和档位。空的档位是标准价，排在最前。
 type Kind = (u64, &'static str);
@@ -229,6 +332,8 @@ struct Found {
     /// LiteLLM 的键不带供应商前缀，同名时用它。
     plain: bool,
     entry: Json,
+    /// 和价格分开放：能力不同不妨碍带日期的写法并到主名字。
+    about: Json,
 }
 
 /// 要收的型号。`today` 是 `2026-12-28`。
@@ -248,7 +353,7 @@ fn pick(path: &str, raw: &Map<String, Json>, today: &str) -> Option<Found> {
     {
         return None;
     }
-    Some(Found { vendor, plain: !path.contains('/'), entry: entry(raw)?, name })
+    Some(Found { vendor, plain: !path.contains('/'), entry: entry(raw)?, about: about(raw), name })
 }
 
 /// 一个型号里要看的字段。
@@ -267,7 +372,9 @@ impl<'de> Deserialize<'de> for Raw {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Raw, A::Error> {
                 let mut all = Map::new();
                 while let Some(name) = map.next_key::<String>()? {
-                    if OTHERS.contains(&name.as_str()) || slot(&name).is_some() {
+                    let name_is = name.as_str();
+                    let wanted = OTHERS.contains(&name_is) || ABOUT.contains(&name_is) || CAN_FIELDS.contains(&name_is);
+                    if wanted || slot(&name).is_some() {
                         all.insert(name, map.next_value()?);
                     } else {
                         map.next_value::<IgnoredAny>()?;
@@ -343,6 +450,7 @@ pub fn convert(text: &str, today: &str, updated: &str) -> Result<String, Why> {
         }
         let mut entry = one.entry.clone();
         entry["vendor"] = one.vendor.into();
+        entry["about"] = one.about.clone();
         models.insert(one.name.clone(), entry);
     }
     if models.contains_key(FLASH) {

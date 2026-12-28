@@ -115,6 +115,7 @@ impl Kit {
             quirks: "{}".into(),
             model: model.into(),
             body: body.into(),
+            about: Default::default(),
         };
         let mut sink = Sink::default();
         let state = self.table.convert_open.expect("convert_open")(self.plugin, &view, &out(&mut sink));

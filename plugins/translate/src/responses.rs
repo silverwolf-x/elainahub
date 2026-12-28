@@ -402,14 +402,16 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         match request.reasoning.and_then(|r| r.effort()) {
             Some(_) if plain => context.lose(Field::Reasoning),
-            // 关不掉，只能用各型号都收的最低一档。
+            // 型号收 `none` 就照写；不收的关不掉，用最低一档。
             Some(Effort::None) => {
-                o.object("reasoning", |o| o.str("effort", "low"));
-                context.lose(Field::Reasoning);
+                o.object("reasoning", |o| o.str("effort", context.word(context.floor)));
+                if context.floor != Effort::None {
+                    context.lose(Field::Reasoning);
+                }
             }
             Some(effort) => {
                 o.object("reasoning", |o| {
-                    o.str("effort", effort.openai());
+                    o.str("effort", context.word(effort));
                     o.str("summary", "auto");
                 });
                 if context.settings.signature {

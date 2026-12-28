@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use elaina_plugin::{About, about};
 use regex_lite::Regex;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::config::NameConfig;
 use crate::said::Said;
@@ -20,12 +22,18 @@ pub(crate) struct Model {
     /// 标准档每百万 token 的输入价加输出价，只用来挑最便宜的模型做测试。
     #[serde(default)]
     pub price: Option<f64>,
+    /// `[context, output, can, efforts, thinks, effort, retires]`，含义见 `elaina_plugin::About`。
+    #[serde(default)]
+    pub about: Option<Card>,
 }
+
+type Card = (u32, u32, u16, u8, u8, u8, Option<String>);
 
 pub(crate) struct Rule {
     pub official: Arc<str>,
     pub vendor: String,
     price: Option<f64>,
+    about: Option<Card>,
     pub pattern: String,
     pub builtin: bool,
     /// 用户写了自己的正则。只开关过的不算。
@@ -55,6 +63,26 @@ pub(crate) struct Names {
 
 /// 中转写在模型名末尾的强度，AxonHub 和 new-api 认的那几个。
 const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+impl Rule {
+    /// `/api/state` 里的 `about`，价表没有就是 null。
+    pub fn card(&self) -> Value {
+        let Some((context, output, can, efforts, thinks, effort, retires)) = &self.about else { return Value::Null };
+        let named = |all: &[&'static str], bits: u16| -> Vec<&'static str> {
+            all.iter().enumerate().filter(|(at, _)| bits & 1 << at != 0).map(|(_, name)| *name).collect()
+        };
+        let at = |all: &[&'static str], n: u8| usize::from(n).checked_sub(1).and_then(|at| all.get(at).copied());
+        json!({
+            "context": (*context > 0).then_some(context),
+            "output": (*output > 0).then_some(output),
+            "can": named(&about::CAN, *can),
+            "efforts": named(&about::EFFORTS, u16::from(*efforts)),
+            "thinks": at(&about::THINKS, *thinks),
+            "effort": at(&about::EFFORTS, *effort),
+            "retires": retires,
+        })
+    }
+}
 
 /// 整个匹配干净的名字，不用自己写 `^` 和 `$`。
 pub(crate) fn compile(pattern: &str) -> Result<Regex, Said> {
@@ -153,6 +181,7 @@ impl Names {
             let at = names.rules.len() - 1;
             names.rules[at].builtin = true;
             names.rules[at].price = model.price;
+            names.rules[at].about.clone_from(&model.about);
             // 用户改了规则也登记：内置表认得的叫法只有被用户规则明确分走才离开（见 direct）。
             for name in std::iter::once(&model.name).chain(&model.same) {
                 names.keys.entry(key(&clean(name).0)).or_insert(at);
@@ -186,6 +215,7 @@ impl Names {
             official: name.into(),
             vendor: vendor.to_owned(),
             price: None,
+            about: None,
             pattern: pattern.map_or_else(|| hyphens(&clean(name).0, "-?"), str::to_owned),
             builtin: false,
             changed: pattern.is_some(),
@@ -270,6 +300,19 @@ impl Names {
     /// 价表里这个模型是哪家的，不认识就是空串。
     pub fn vendor(&self, model: &str) -> &str {
         self.find(model).map_or("", |at| &self.rules[at].vendor)
+    }
+
+    /// 价表对这个模型能力的说法，给转换插件。不认识就全是 0。O(1)（渠道列出过的名字）。
+    pub fn about(&self, model: &str) -> About {
+        let card = self.find(model).and_then(|at| self.rules[at].about.as_ref());
+        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, _)| About {
+            context,
+            output,
+            can,
+            efforts,
+            thinks,
+            effort,
+        })
     }
 
     /// 价表里这个模型的价钱（输入加输出），不认识就没有。

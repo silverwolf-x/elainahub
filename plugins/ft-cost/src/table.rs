@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use elaina_plugin::About;
 use serde_json::{Value as Json, json};
 
 use crate::names::key;
@@ -66,6 +67,8 @@ pub struct Model {
     /// 同一个模型的其他官方写法：带日期的、别名。价格完全一样。
     pub same: Vec<String>,
     pub rows: Vec<Row>,
+    /// 能力和停用日期。旧版存盘的和内嵌里没带的是 `None`。
+    pub about: Option<(About, Option<Box<str>>)>,
 }
 
 /// 不收的原因，形状同 `said!` 的结果。
@@ -145,6 +148,25 @@ fn span(pair: &Json) -> Option<(u16, u16)> {
     (from < to && to <= 7 * 1440).then_some((from, to))
 }
 
+fn about(value: &Json) -> Option<(About, Option<Box<str>>)> {
+    let [context, output, can, efforts, thinks, effort, retires] = value.as_array()?.as_slice() else { return None };
+    let wide = |v: &Json| u32::try_from(v.as_u64()?).ok();
+    let narrow = |v: &Json| u8::try_from(v.as_u64()?).ok();
+    let about = About {
+        context: wide(context)?,
+        output: wide(output)?,
+        can: u16::try_from(can.as_u64()?).ok()?,
+        efforts: narrow(efforts)?,
+        thinks: narrow(thinks)?,
+        effort: narrow(effort)?,
+    };
+    let retires = match retires {
+        Json::Null => None,
+        date => Some(date.as_str()?.into()),
+    };
+    Some((about, retires))
+}
+
 fn row(row: &Json) -> Result<Row, String> {
     let must = |field| pico(row, field)?.ok_or_else(|| field.to_owned());
     let bad = |what: &str| format!("{what} = {}", row[what]);
@@ -203,7 +225,11 @@ impl Table {
                     return Err(why("prices_conflict", json!({ "model": each, "other": old.name })));
                 }
             }
-            models.push(Model { name: name.clone(), vendor, same, rows });
+            let about = match entry.get("about") {
+                None => None,
+                Some(value) => Some(about(value).ok_or_else(|| bad("about".to_owned()))?),
+            };
+            models.push(Model { name: name.clone(), vendor, same, rows, about });
         }
         let (updated, checked) = (date.into(), all["checked"] == true);
         Ok(Table { text, updated, day, checked, models, index })

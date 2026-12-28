@@ -148,11 +148,11 @@ macro_rules! said {
 }
 
 /// 接口版本。边界上的结构或编号有任何改动就加一；主程序只加载版本和函数表大小都相同的插件。
-pub const ABI: u32 = 3;
+pub const ABI: u32 = 4;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-3\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-4\0";
 const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
@@ -469,6 +469,34 @@ pub struct TaskView<'a> {
     pub data: Str<'a>,
 }
 
+/// 价表对一个模型的说法。全是 0 表示价表里没有它。
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct About {
+    /// 最多输入、输出多少 token。0 是没写。
+    pub context: u32,
+    pub output: u32,
+    /// 第几位对应 [`about::CAN`] 的第几个，只有价表写 true 的才置位。
+    pub can: u16,
+    /// 第几位对应 [`about::EFFORTS`] 的第几个。0 是没写档位。
+    pub efforts: u8,
+    /// [`about::THINKS`] 的下标加一。0 是不知道：价表里没有这个模型，或没写它会不会推理。
+    pub thinks: u8,
+    /// 默认强度：[`about::EFFORTS`] 的下标加一。0 是没写。
+    pub effort: u8,
+}
+
+pub mod about {
+    pub const CAN: [&str; 13] = [
+        "vision", "pdf", "audio_in", "audio_out", "video_in", "image_out", "tools", "parallel_tools", "tool_choice",
+        "schema", "web_search", "cache", "computer",
+    ];
+    /// 从低到高。
+    pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    pub const THINKS: [&str; 4] = ["no", "yes", "always", "default"];
+    pub const NO_THINKING: u8 = 1;
+}
+
 #[repr(C)]
 pub struct ConvertView<'a> {
     /// 客户端说的协议。
@@ -481,6 +509,8 @@ pub struct ConvertView<'a> {
     pub quirks: Str<'a>,
     pub model: Str<'a>,
     pub body: Str<'a>,
+    /// 价表对 `model` 的说法。
+    pub about: About,
 }
 
 pub mod event {

@@ -161,6 +161,10 @@ pub enum Effort {
 }
 
 impl Effort {
+    /// 从低到高，下标就是 `about::EFFORTS` 的下标。
+    pub const ALL: [Effort; 7] =
+        [Effort::None, Effort::Minimal, Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max];
+
     pub fn parse(name: &str) -> Option<Effort> {
         Some(match name.to_ascii_lowercase().as_str() {
             "none" => Effort::None,

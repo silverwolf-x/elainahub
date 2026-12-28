@@ -322,7 +322,12 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     let version = models::claude(context.model);
     let adaptive = version.is_some_and(|v| v >= (4, 6));
     let modern = version.is_some_and(|v| v >= (4, 7));
-    let mut max_tokens = request.max_tokens.unwrap_or(context.max_tokens());
+    // 客户端没给上限：渠道写了的优先，再是价表里这个模型的，最后是插件设置。
+    let most = match context.about.output {
+        output if output > 0 && context.quirks.get("max_tokens").is_none() => output.into(),
+        _ => context.max_tokens(),
+    };
+    let mut max_tokens = request.max_tokens.unwrap_or(most);
     let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_))) && !request.tools.is_empty();
     let mut thinks = request.reasoning.filter(|r| !r.off());
     if thinks.is_some() && !adaptive && (forced || bare_tools(request, context)) {
@@ -396,7 +401,11 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 let mut budget = reasoning.budget().max(1024);
                 // 要给回答留出位置，加起来又不能超过这些型号的输出上限。
                 if request.max_tokens.is_none() || max_tokens <= budget {
-                    budget = budget.min(models::claude_output(context.model) - ANSWER);
+                    let cap = match context.about.output {
+                        0 => models::claude_output(context.model),
+                        output => output.into(),
+                    };
+                    budget = budget.min(cap.saturating_sub(ANSWER)).max(1024);
                 }
                 if max_tokens <= budget {
                     max_tokens = budget + ANSWER;

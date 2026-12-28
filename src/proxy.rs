@@ -1362,8 +1362,9 @@ impl Flow<'_> {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
                 let quirks = quirks(channel);
+                let about = self.snapshot.routes.index.about(model);
                 let opening =
-                    Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole };
+                    Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };
                 match converter.open(&opening) {
                     Ok((mut body, conversion)) => {
                         let session = scan::session_header(&self.log.record().req.headers);

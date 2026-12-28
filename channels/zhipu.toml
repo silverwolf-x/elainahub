@@ -19,4 +19,8 @@ messages = "https://open.bigmodel.cn/api/anthropic/v1"
 
 [quirks]
 carry_reasoning = true
+# 强度（2026-12-28 查 https://docs.bigmodel.cn/cn/guide/capabilities/thinking.md ）：GLM-5.2 及以上收 reasoning_effort，low、high、max 三档它们都收。
+reasoning_effort = true
+efforts = ["low", "high", "max"]
+effort_models = ["glm-5.2", "glm-5.3", "glm-5.4"]
 stream_options = false
