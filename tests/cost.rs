@@ -203,6 +203,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     const PRICE: &str = "/models/gpt-5.2/in";
     const SURCHARGE: &str = "/models/claude-haiku-5-5/more/0/in";
     const OVER: &str = "/models/claude-haiku-5-5/more/0/over";
+    type Change = fn(&str, &Value) -> Option<(String, Value)>;
     let built: Value = serde_json::from_str(include_str!("../assets/prices.json")).expect("prices");
     let price = |all: &Value, at: &str| all.pointer(at).and_then(Value::as_f64);
     let [old, surcharge, over] = [PRICE, SURCHARGE, OVER].map(|at| price(&built, at).expect("price"));
@@ -216,8 +217,8 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         table["gpt-5.2"]["input_cost_per_token"] = to.into();
         table
     };
-    // 把长上下文那一档的五个价换掉：`None` 是去掉，`Some(后缀)` 是改名。
-    let long = |change: &dyn Fn(&str, &Value) -> Option<(String, Value)>| {
+    // 把长上下文那一档的五个价换成 `change` 给的，`None` 是去掉。它收到标准价的名字和价。
+    let long = |change: Change| {
         let mut table = good.clone();
         let entry = table["claude-haiku-5-5"].as_object_mut().expect("entry");
         let all = std::mem::take(entry);
@@ -229,9 +230,9 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         }
         table
     };
-    let none = long(&|_, _| None);
-    let flat = long(&|short, base| Some((format!("{short}_above_100k_tokens"), base.clone())));
-    let moved = long(&|short, base| {
+    let none = long(|_, _| None);
+    let flat = long(|short, base| Some((format!("{short}_above_100k_tokens"), base.clone())));
+    let moved = long(|short, base| {
         let five = base.as_f64().expect("price") * 5.0;
         Some((format!("{short}_above_1000k_tokens"), five.into()))
     });
