@@ -1,4 +1,4 @@
-// 下载 CI 编好的测试程序，在本机一个个跑。用法：node .github/scripts/test-local.mjs <PR 号或运行号> [--keep]
+// 下载 CI 编好的测试程序，在本机一个个跑；打包好的界面放到 exe 旁的 ui/。用法：node .github/scripts/test-local.mjs <PR 号或运行号> [--keep]
 // 不启动 elainahub.exe，测试用到的用户目录和临时目录都指进下载目录里。
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
@@ -28,10 +28,17 @@ if (arg.length < 8) {
   sha = JSON.parse(out("gh", "run", "view", id, "--json", "headSha")).headSha;
 }
 
+// 只改界面的运行没有 build，只改网关的运行没有 ui。
+const artifacts = out("gh", "api", `repos/{owner}/{repo}/actions/runs/${id}/artifacts`, "--jq", ".artifacts[].name").split("\n");
+const [hasBuild, hasUi] = ["build", "ui"].map((name) => artifacts.includes(name));
+if (!hasBuild && !hasUi) throw new Error(`运行 ${id} 没有 build 也没有 ui 产物（可能过期了）`);
+if (!hasBuild) console.log(`运行 ${id} 没有编 Rust：没有 elainahub.exe，测试一个都不跑，只下载界面`);
+if (!hasUi) console.log(`运行 ${id} 没有打包界面：exe 旁没有 ui/，/new/ 会提示界面文件缺失`);
+
 // 源码里全部测试的函数名。
 if (spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: root, windowsHide: true }).status !== 0) out("git", "fetch", "-q", "origin", sha);
 const expected = [];
-for (const path of out("git", "ls-tree", "-r", "--name-only", sha).split("\n").filter((f) => f.endsWith(".rs"))) {
+for (const path of !hasBuild ? [] : out("git", "ls-tree", "-r", "--name-only", sha).split("\n").filter((f) => f.endsWith(".rs"))) {
   let found = false;
   for (const line of out("git", "show", `${sha}:${path}`).split("\n")) {
     if (/^\s*#\[(tokio::)?test[\](]/.test(line)) found = true;
@@ -42,7 +49,7 @@ for (const path of out("git", "ls-tree", "-r", "--name-only", sha).split("\n").f
     }
   }
 }
-if (expected.length === 0) throw new Error("源码里没有找到测试");
+if (hasBuild && expected.length === 0) throw new Error("源码里没有找到测试");
 
 const dir = join(root, "tmp", `local-${id}`);
 const ran = [];
@@ -50,11 +57,16 @@ let failed = 0;
 rmSync(dir, { recursive: true, force: true });
 try {
   mkdirSync(join(dir, "home"), { recursive: true });
-  out("gh", "run", "download", id, "-n", "build", "-D", dir);
+  if (hasBuild) out("gh", "run", "download", id, "-n", "build", "-D", dir);
+  if (hasUi) {
+    out("gh", "run", "download", id, "-n", "ui", "-D", join(dir, "ui"));
+    readFileSync(join(dir, "ui", "index.html"));
+  }
   const home = join(dir, "home");
   const env = { ...process.env, TEMP: home, TMP: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home };
   const run = (exe, args, cwd) => spawnSync(exe, args, { cwd, env, encoding: "utf8", timeout: 120_000, windowsHide: true, maxBuffer: 1 << 26 });
-  for (const { file, dir: pkg } of JSON.parse(readFileSync(join(dir, "tests.json"), "utf8"))) {
+  const programs = hasBuild ? JSON.parse(readFileSync(join(dir, "tests.json"), "utf8")) : [];
+  for (const { file, dir: pkg } of programs) {
     const exe = join(dir, file);
     const cwd = join(root, pkg);
     const list = run(exe, ["--list"], cwd);

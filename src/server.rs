@@ -31,10 +31,12 @@ use crate::proxy::{Call, Engine};
 use crate::relay::Relay;
 use crate::store::next_id;
 use crate::types::{Protocol, ReqFacts, RequestState};
+use crate::webui::Site;
 use crate::{App, Client, Snapshot};
 use crate::{admin, client_login, proxy, redact};
 
 const ANTHROPIC_BETA: &str = "anthropic-beta";
+const HOST_REFUSED: &str = "Host 不是本机地址，已拒绝。反向代理用的名字要加进 allowed_hosts";
 
 pub(crate) enum Body {
     Full(Full<Bytes>),
@@ -333,7 +335,7 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     }
     let snapshot = engine.app.snapshot();
     if !host_allowed(&headers, &snapshot.config.allowed_hosts) {
-        return refuse(StatusCode::FORBIDDEN, "Host 不是本机地址，已拒绝。反向代理用的名字要加进 allowed_hosts");
+        return refuse(StatusCode::FORBIDDEN, HOST_REFUSED);
     }
     if headers.contains_key(ORIGIN) {
         return refuse(StatusCode::FORBIDDEN, "推理接口不接受网页发来的请求");
@@ -365,7 +367,7 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     proxy::forward(engine, &snapshot, call, body).await
 }
 
-async fn route(engine: &Arc<Engine>, request: Request<Incoming>) -> Response<Body> {
+async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>) -> Response<Body> {
     let path = request.uri().path();
     if path.starts_with("/api/") {
         return admin::handle(engine.app.clone(), request).await;
@@ -379,10 +381,20 @@ async fn route(engine: &Arc<Engine>, request: Request<Incoming>) -> Response<Bod
         page.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return page;
     }
+    if request.method() == Method::GET
+        && let Some(rest) = path.strip_prefix("/new")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        if !host_allowed(request.headers(), &engine.app.snapshot().config.allowed_hosts) {
+            return error_reply(Protocol::Chat, StatusCode::FORBIDDEN, HOST_REFUSED);
+        }
+        return site.get(rest, request.headers());
+    }
     infer(engine, next_id(), request).await
 }
 
 pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: watch::Receiver<bool>) {
+    let site = Arc::new(Site::load(&app.notices));
     let engine = Arc::new(Engine::new(app));
     let (alive, mut drained) = mpsc::channel::<()>(1);
     let mut failing = false;
@@ -413,12 +425,14 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
         // 只有连接已经断了才会失败，后面读的时候自然会发现。
         let _ = stream.set_nodelay(true);
         let engine = engine.clone();
+        let site = site.clone();
         let alive = alive.clone();
         let mut stopped = stopped.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request| {
                 let engine = engine.clone();
-                async move { Ok::<_, Infallible>(route(&engine, request).await) }
+                let site = site.clone();
+                async move { Ok::<_, Infallible>(route(&engine, &site, request).await) }
             });
             // 不给 hyper 定时器：它会在空闲 30 秒后关掉客户端的长连接。
             let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);

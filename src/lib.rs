@@ -31,6 +31,7 @@ pub mod types;
 mod update;
 pub mod upload;
 pub mod upstream;
+mod webui;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
