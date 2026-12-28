@@ -836,7 +836,6 @@ face_write = "手动"
 face_off = "已关闭"
 add_alias = "添加别名"
 changed = "已更改：%{names}"
-too_late = "已删除，无法撤销"
 deleted_accounts = "已删除 %{n} 个账号"
 
 [models]

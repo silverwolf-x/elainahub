@@ -181,32 +181,28 @@ export function arrange(ids: readonly number[], text: string, undoable = true) {
   void commit({ upstream: all().map((one) => one.id) }, text, () => sort(old), undoable ? () => arrange(old, t("common.undone"), false) : undefined);
 }
 
-// ---- 删除：先从眼前拿掉，8 秒内能撤销，过后才真的删
-const WAIT = 8000;
-const pending = new Set<() => void>();
-/** 页面要藏起来或关掉时，等着删的马上删。 */
-export const flush = () => pending.forEach((now) => now());
-function remove(ids: string[], set: Record<string, unknown>, text: string) {
-  const back = () => leaving.update((old) => { const next = new Set(old); ids.forEach((id) => next.delete(id)); return next; });
-  leaving.update((old) => new Set([...old, ...ids]));
-  const now = () => {
-    clearTimeout(timer);
-    pending.delete(now);
-    // 有一个删不掉就都不删，原因由 commit 说。
-    void commit(set, "", back).then(async (ok) => { if (ok) { await load(); back(); } });
+// ---- 删除：马上真删，撤销时网关从备份里原样放回，先后、密钥和探测结果都还在
+function remove(channel: number | undefined, ids: number[], text: string) {
+  const set = Object.fromEntries(ids.map((id) => [channel === undefined ? pointer("upstream", String(id)) : pointer("upstream", String(channel), "account", String(id)), null]));
+  const keys = ids.map((id) => `${channel === undefined ? "c" : "a"}${id}`);
+  const back = () => leaving.update((old) => { const next = new Set(old); keys.forEach((key) => next.delete(key)); return next; });
+  leaving.update((old) => new Set([...old, ...keys]));
+  const undo = async () => {
+    try {
+      await call("POST", "config/undelete", { channel, ids });
+      await load();
+      toast(t("common.undone"));
+    } catch (error) {
+      complain(error);
+    }
   };
-  const timer = setTimeout(now, WAIT);
-  pending.add(now);
-  toast({ text, undo: () => {
-    if (!pending.delete(now)) return void toast(t("channels.too_late"));
-    clearTimeout(timer);
-    back();
-  } });
+  // 有一个删不掉就都不删，原因由 commit 说。
+  void commit(set, text, back, () => void undo()).then(async (ok) => { if (ok) { await load(); back(); } });
 }
 /** 刚建好又不要的渠道，马上删。 */
 export const discard = (id: number) => commit({ [pointer("upstream", String(id))]: null }, "", () => {});
-export const removeChannels = (list: Channel[]) => remove(list.map((one) => `c${one.id}`), Object.fromEntries(list.map((one) => [pointer("upstream", String(one.id)), null])), list.length === 1 ? t("channels.deleted", { name: list[0].name }) : t("channels.deleted_n", { n: list.length }));
-export const removeAccounts = (channel: number, list: { id: number; name: string }[]) => remove(list.map((one) => `a${one.id}`), Object.fromEntries(list.map((one) => [pointer("upstream", String(channel), "account", String(one.id)), null])), list.length === 1 ? t("channels.deleted", { name: list[0].name }) : t("channels.deleted_accounts", { n: list.length }));
+export const removeChannels = (list: Channel[]) => remove(undefined, list.map((one) => one.id), list.length === 1 ? t("channels.deleted", { name: list[0].name }) : t("channels.deleted_n", { n: list.length }));
+export const removeAccounts = (channel: number, list: { id: number; name: string }[]) => remove(channel, list.map((one) => one.id), list.length === 1 ? t("channels.deleted", { name: list[0].name }) : t("channels.deleted_accounts", { n: list.length }));
 
 // ---- 每个账号最近一次指纹测试的结论，存在 model-fingerprint 插件里
 export interface Print { time: number; channel: number; account: number; model: string; verdict: Verdict; first: string; ranking: string }

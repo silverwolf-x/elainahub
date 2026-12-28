@@ -836,7 +836,6 @@ face_write = "Manual"
 face_off = "Off"
 add_alias = "Add alias"
 changed = "Changed: %{names}"
-too_late = "Already deleted, cannot undo"
 deleted_accounts = "Deleted %{n} accounts"
 
 [models]
