@@ -66,7 +66,7 @@ key = "first"
 type = "choice"
 choices = ["audio", "top_p", "both"]
 default = "audio"
-label = { zh = "首轮检测方法（audio、top_p 各发送 1 个请求，全部检测发送 2 个）", en = "First check method (Audio and top_p send 1 request each, Both sends 2)" }
+label = { zh = "首轮检测方法（音频、top_p 各发送 1 个请求，全部检测发送 2 个）", en = "First check method (Audio and top_p send 1 request each, Both sends 2)" }
 
 [[setting]]
 key = "confirm"

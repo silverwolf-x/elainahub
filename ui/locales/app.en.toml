@@ -336,7 +336,7 @@ on = "Enabled"
 off = "Disabled"
 choice_audio = "Audio"
 choice_both = "Both"
-choice_drop = "Remove and continue"
+choice_drop = "Remove tools"
 choice_refuse = "Switch channel"
 choice_none = "No error"
 
