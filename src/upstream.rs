@@ -16,12 +16,12 @@ use hyper::header::HeaderValue;
 use hyper_rustls::{ConfigBuilderExt, HttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::connect::dns::Name;
+use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use percent_encoding::percent_decode_str;
 use rustls::{CertificateError, ClientConfig};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tower_service::Service;
 
 use crate::accounts::Account;
@@ -234,12 +234,87 @@ impl Service<Name> for Checked {
     }
 }
 
+/// 本机地址自己连，端口关着时马上失败；别的地址照旧交给 hyper-util。
+#[derive(Clone)]
+struct Nearby<R = GaiResolver>(HttpConnector<R>);
+
+/// 目标写的是本机时，给出主机名和端口。
+fn loopback(uri: &Uri) -> Option<(String, u16)> {
+    let host = uri.host()?.trim_matches(['[', ']']);
+    let local = host.parse::<IpAddr>().map_or_else(|_| host.eq_ignore_ascii_case("localhost"), |ip| ip.is_loopback());
+    let usual = if uri.scheme_str() == Some("https") { 443 } else { 80 };
+    local.then(|| (host.to_owned(), uri.port_u16().unwrap_or(usual)))
+}
+
+/// Windows 被拒绝后还会重发 SYN，127.0.0.1 要约 2 秒才报错。本机不会丢包，不用重发。
+#[cfg(windows)]
+fn no_syn_retry(socket: &TcpSocket) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{SIO_TCP_INITIAL_RTO, SOCKET, TCP_INITIAL_RTO_PARAMETERS, WSAIoctl};
+
+    // Rtt 全 1 是沿用系统值，0xfe 是 TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS。
+    let wanted = TCP_INITIAL_RTO_PARAMETERS { Rtt: u16::MAX, MaxSynRetransmissions: 0xfe };
+    let raw = SOCKET(socket.as_raw_socket() as usize);
+    let input = Some((&raw const wanted).cast());
+    let size = size_of_val(&wanted) as u32;
+    let mut returned = 0;
+    // SAFETY: 套接字在调用期间有效；输入指向上面的结构体，长度一致；同步调用，没有输出缓冲区。
+    let done = unsafe { WSAIoctl(raw, SIO_TCP_INITIAL_RTO, input, size, None, 0, &mut returned, None, None) };
+    if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+async fn connect_local(address: SocketAddr) -> io::Result<TcpStream> {
+    let socket = if address.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    #[cfg(windows)]
+    if let Err(why) = no_syn_retry(&socket) {
+        log::warn!("关不掉 {address} 的 SYN 重发，端口关着时会多等几秒：{why}");
+    }
+    let stream = socket.connect(address).await?;
+    if let Err(why) = stream.set_nodelay(true) {
+        log::warn!("{address} 设不了 TCP_NODELAY：{why}");
+    }
+    Ok(stream)
+}
+
+impl<R> Service<Uri> for Nearby<R>
+where
+    HttpConnector<R>: Service<Uri, Response = Tcp>,
+    <HttpConnector<R> as Service<Uri>>::Error: Error + Send + Sync + 'static,
+    <HttpConnector<R> as Service<Uri>>::Future: Send + 'static,
+{
+    type Response = Tcp;
+    type Error = BoxError;
+    type Future = Connecting<Tcp>;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.0.poll_ready(context).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let Some((host, port)) = loopback(&uri) else {
+            let connecting = self.0.call(uri);
+            return Box::pin(async move { Ok(connecting.await?) });
+        };
+        Box::pin(async move {
+            let mut failed = None;
+            let found = tokio::net::lookup_host((host.as_str(), port)).await?;
+            for address in found.filter(|a| a.ip().is_loopback()) {
+                match connect_local(address).await {
+                    Ok(stream) => return Ok(TokioIo::new(stream)),
+                    Err(why) => failed = Some(why),
+                }
+            }
+            Err(failed.map_or_else(|| DialError(format!("域名 {host} 解析失败")).into(), BoxError::from))
+        })
+    }
+}
+
 #[derive(Clone)]
 enum Via {
-    Direct(HttpConnector<Checked>),
+    Direct(Nearby<Checked>),
     /// `http://` 和 `https://` 代理，一律用 CONNECT。
-    Http(Tunnel<HttpsConnector<HttpConnector>>),
-    Socks(SocksV5<HttpConnector>),
+    Http(Tunnel<HttpsConnector<Nearby>>),
+    Socks(SocksV5<Nearby>),
 }
 
 /// 连到上游主机，还没有到上游的 TLS。
@@ -431,14 +506,14 @@ fn pooled(dial: Dial, tls: &Arc<ClientConfig>) -> HttpClient {
 }
 
 fn direct(allow: Allow, tls: &Arc<ClientConfig>) -> HttpClient {
-    let via = Via::Direct(tcp(HttpConnector::new_with_resolver(Checked { allow_private: allow.private() })));
+    let via = Via::Direct(Nearby(tcp(HttpConnector::new_with_resolver(Checked { allow_private: allow.private() }))));
     pooled(Dial { via, allow, proxy: "".into() }, tls)
 }
 
 fn through(proxy: Proxy, allow: Allow, tls: &Arc<ClientConfig>) -> Result<HttpClient, String> {
     let Proxy { socks, address, login, label } = proxy;
     // 代理自己的地址由用户指定，常在本机，不检查。
-    let first = tcp(HttpConnector::new());
+    let first = Nearby(tcp(HttpConnector::new()));
     let via = if socks {
         let socks = SocksV5::new(address, first);
         Via::Socks(match login {

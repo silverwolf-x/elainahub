@@ -149,7 +149,9 @@ function Measure-Memory([string]$label, $p) {
 }
 function Save-Screen([string]$name, $hwnd) {
     $r = [Win+RECT]::new()
-    if ([Win]::DwmGetWindowAttribute($hwnd, 9, [ref]$r, 16) -ne 0) { [void][Win]::GetWindowRect($hwnd, [ref]$r) }
+    # 句柄是 0 时截整个主屏幕。
+    if ($hwnd -eq [IntPtr]::Zero) { $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $r.Right = $b.Width; $r.Bottom = $b.Height }
+    elseif ([Win]::DwmGetWindowAttribute($hwnd, 9, [ref]$r, 16) -ne 0) { [void][Win]::GetWindowRect($hwnd, [ref]$r) }
     $bmp = [Drawing.Bitmap]::new($r.Right - $r.Left, $r.Bottom - $r.Top)
     $g = [Drawing.Graphics]::FromImage($bmp)
     try { $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size) } finally { $g.Dispose() }
@@ -435,11 +437,19 @@ try {
             $f = [Win]::GetForegroundWindow()
             if ($f -ne 0 -and $f -ne $hwnd) { $f }
         }
-        [void](Invoke-Gateway POST '/api/plugins/sample/action/notify' @{ from = 'gui test' } '' $admin)
+        $sent = Invoke-Gateway POST '/api/plugins/sample/action/notify' @{ from = 'gui test' } '' $admin
         $toasts = ''
         $clock = [Diagnostics.Stopwatch]::StartNew()
         while ($clock.ElapsedMilliseconds -lt 10000 -and $toasts -notmatch 'gui test') { $toasts = Get-Toasts }
         Start-Sleep 1
+        if (-not ($toasts -match '样例通知' -and $toasts -match 'gui test')) {
+            # 只为下次的日志能看出原因，不重试。
+            Save-Screen 'notification-missing' ([IntPtr]::Zero)
+            $kind = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+            $quiet = [Windows.Automation.AutomationElement]::RootElement.FindAll('Descendants', $kind) | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match 'Do not disturb' }
+            Write-Host "do not disturb buttons: $(if ($quiet) { $quiet -join '; ' } else { 'none found' })"
+            Write-Host "notify action returned: $($sent.status) $($sent.text)"
+        }
         Check '6 the system got the notification' ($toasts -match '样例通知' -and $toasts -match 'gui test') "$toasts"
         Check '6 it did not take the focus' ([Win]::GetForegroundWindow() -ne $hwnd) "front window before $front"
         Send-Tray $hwnd $NIN_BALLOONUSERCLICK

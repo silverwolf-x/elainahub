@@ -204,18 +204,8 @@ jobs:
           archive: false
           overwrite: true
           if-no-files-found: error
-      - name: Drive the tray, panel and installer
-        shell: pwsh
-        run: ./.github/scripts/gui.ps1 -Exe target/x86_64-pc-windows-msvc/release/elainahub.exe -Plugin dist/plugins/sample.dll -Setup dist/old/elainahub-setup-x64.exe -Upgrade dist/elainahub-setup-x64.exe -Version '${{ steps.pack.outputs.version }}' -Out gui-out
-      - if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: gui
-          path: gui-out
-          overwrite: true
-          if-no-files-found: error
-      - wait: [up-portable, up-plugins, up-setup]
-      # 走到这里说明全部通过，才存缓存。没通过就不存，大家接着用上一份。所有 PR 都读得到 main 的缓存。
+      # 编译、检查、测试、打包都过了才走到这里，这时就存缓存。窗口测试排在后面：它偶尔出错，不该连累缓存，失败了整个运行照样失败。
+      # 所有 PR 都读得到 main 的缓存。
       - id: save
         run: bash .github/scripts/check.sh save
       # 压得紧一点，大家每次少下载一些，解压一样快。
@@ -246,6 +236,17 @@ jobs:
           jq -r 'def kind($name): map(select(.key | startswith($name)));
             (kind("target-")[1:] + kind("stable-")[1:] + kind("check-") + kind("rust-"))[].id' dist/caches.json | tr -d '\r' > dist/old.txt
           xargs -r -n 1 gh cache delete < dist/old.txt
+      - name: Drive the tray, panel and installer
+        shell: pwsh
+        run: ./.github/scripts/gui.ps1 -Exe target/x86_64-pc-windows-msvc/release/elainahub.exe -Plugin dist/plugins/sample.dll -Setup dist/old/elainahub-setup-x64.exe -Upgrade dist/elainahub-setup-x64.exe -Version '${{ steps.pack.outputs.version }}' -Out gui-out
+      - if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: gui
+          path: gui-out
+          overwrite: true
+          if-no-files-found: error
+      - wait: [up-portable, up-plugins, up-setup]
 
   # 发布 main 上同一个提交已经编好、测过的那一份。找不到就失败，不编译。
   release:
