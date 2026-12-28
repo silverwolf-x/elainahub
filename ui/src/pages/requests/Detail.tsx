@@ -2,7 +2,7 @@ import { effect, signal, View, type ViewRef, windowSize } from "nsh";
 import { type Detail as Full, getRequest, type Row } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, IconButton, Label, Pill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, StreamPill, toast } from "../../ui";
-import { brandOf, cacheRate, converted, inputTotal, short, speedOf, Status, tagsOf, used } from "./cells";
+import { brandOf, cacheRate, converted, errorText, inputTotal, short, speedOf, Status, tagsOf, used } from "./cells";
 import { all, open, opened, openSession, type Part, rows, session } from "./state";
 
 const WHY: Record<string, string> = { weighted: "轮流", priority: "优先级", least_used: "余量最多", least_inflight: "最空闲", prefer: "优先选它", replay: "同账号重试", strip: "去掉不认的字段再试", refresh: "刷新登录后再试" };
@@ -58,7 +58,7 @@ export function Detail() {
             <If when={row().effort}>{(effort) => <Pill text={effort()} tone={effortPill(effort()).tone} />}</If><StreamPill kind={row().stream ? "stream" : "sync"} /><Each of={tagsOf(row())} key={(one) => one.text}>{(one) => <Pill text={one().text} tip={one().tip} />}</Each></View>
           <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1"><Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} /><Label size="xs" tone="muted" text={[row().channel, row().account].filter(Boolean).join(" · ") || "没选到渠道"} /><If when={row().client}><Client name={row().client} /></If>
             <If when={row().session} else={<Label size="xs" tone="muted" text="没有会话" />}>{(id) => <Button size="sm" icon="sessions" text={`会话 ${short(id())}`} onPress={() => { opened.set(null); if (session() !== id()) openSession(id()); }} />}</If></View>
-          <If when={row().error}><StateMark icon="bad" tone="red" text="失败原因" /><Label text={row().error} wrap /></If>
+          <If when={row().error}><StateMark icon="bad" tone="red" text="失败原因" /><Label text={errorText(row().error)} wrap /><If when={errorText(row().error) !== row().error}><Label size="xs" tone="muted" text={"原文 " + row().error} wrap /></If></If>
           <Stats columns={4} items={[{ key: "dur", label: "总时", icon: "duration", value: T.duration(row().duration_ms) }, { key: "first", label: "首字", icon: "firstToken", value: row().ttft_ms == null ? "–" : T.duration(row().ttft_ms!), tone: row().ttft_ms == null ? "faint" : T.level.first(row().ttft_ms!) },
             { key: "speed", label: "速度", icon: "speed", value: speedOf(row()) == null ? "–" : T.speed(speedOf(row())!), tone: speedOf(row()) == null ? "faint" : T.level.speed(speedOf(row())!) }, { key: "cost", label: "花费", icon: "cost", value: row().cost_usd == null ? "–" : T.money(row().cost_usd!) }]} />
         </Section>

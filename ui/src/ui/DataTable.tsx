@@ -96,7 +96,7 @@ export function DataTable<T extends { id: string | number }>(props: {
       const row = () => (last = view()[cell.row] ?? last);
       const end = (one.align ?? (one.amount ? "end" : "start")) === "end";
       const first = () => {
-        if (one.pills) return <Pills list={one.pills(row())} end={end} />;
+        if (one.pills) return <If when={one.pills(row()).length || !one.cell} else={one.cell!(row)}><Pills list={one.pills(row())} end={end} /></If>;
         if (one.cell) return one.cell(row);
         if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} value={one.amount.value(row())} int={slots()[one.key]} />;
         return <Text class="truncate min-w-0 shrink text-sm text-card-foreground">{one.text(row())}</Text>;

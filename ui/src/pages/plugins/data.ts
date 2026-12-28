@@ -10,29 +10,6 @@ export const GROUPS = [
   { id: "record", title: "记录" }, { id: "notify", title: "通知" }, { id: "client", title: "客户端" }, { id: "other", title: "其他" },
 ];
 
-/** 后端清单没有“关掉会怎样、改不改请求、花不花钱”，先在这里按插件写。 */
-const INFO: Record<string, { off: string; edits?: boolean; spends?: boolean }> = {
-  "agent-claude-code": { off: "认不出 Claude Code，它拿不到模型列表" },
-  "agent-codex": { off: "认不出 Codex，它拿不到模型列表" },
-  "bill-check": { off: "不再查余额核对扣费" },
-  "codex-guard": { off: "不再发现降级的账号，也不自动避开", edits: true, spends: true },
-  "ft-affinity": { off: "同一会话可能换账号，缓存命中变低", edits: true },
-  "ft-bodies": { off: "失败请求的全文不再保存" },
-  "ft-cost": { off: "看不到花费" },
-  "ft-empty-guard": { off: "空回复直接交给客户端", edits: true, spends: true },
-  "ft-facts": { off: "不再记每次尝试的事实" },
-  "ft-headers": { off: "看不到请求头和响应头" },
-  "ft-loss-report": { off: "转换丢掉的字段不再记录" },
-  "ft-model-check": { off: "模型被换不再提醒" },
-  "ft-quota-window": { off: "额度快用完的账号照常使用", edits: true },
-  "ft-scene": { off: "小请求也用原来的模型", edits: true },
-  "ft-turnstate": { off: "换账号时带着上一家的会话状态，可能报错", edits: true },
-  notify: { off: "出问题不弹系统通知" },
-  sample: { off: "没有影响" },
-  translate: { off: "渠道只能服务同一种接口的客户端", edits: true },
-};
-export const groupOf = (id: string) => INFO[id] ?? { off: "" };
-
 /** 按钮的回答是插件自己的 JSON，摊成一句话。 */
 export function facts(value: unknown): string {
   if (value == null) return "完成";

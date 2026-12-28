@@ -2,7 +2,7 @@ import { effect, signal, untracked, View, windowSize } from "nsh";
 import { call, type Plugin, type PluginAction, type PluginList, type PluginSetting, type PluginTable } from "../api";
 import * as T from "../text";
 import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, IconButton, Label, Pill, SearchField, Section, Segmented, Select, Switch, toast } from "../ui";
-import { type AccountOption, facts, GROUPS, groupOf, said, why } from "./plugins/data";
+import { type AccountOption, facts, GROUPS, said, why } from "./plugins/data";
 
 const hours = signal<"24" | "168" | "720">("168");
 const query = signal("");
@@ -205,7 +205,7 @@ const COL = { name: "w-52", about: "min-w-0 flex-[3]", off: "min-w-0 flex-[2]", 
 
 function Item(props: { plugin: Plugin }) {
   const one = () => props.plugin;
-  const info = () => groupOf(one().id);
+  const off = () => said(one().manifest.off);
   const halted = () => !!one().stopped && one().enabled;
   const configurable = () => !!(one().manifest.setting?.length || one().manifest.action?.length || one().manifest.view?.some((v) => v.slot !== "request") || one().last_error || notes(one().id).length);
   return (
@@ -218,11 +218,11 @@ function Item(props: { plugin: Plugin }) {
         <If when={narrow()}><Actions plugin={one()} configurable={configurable()} /></If>
       </View>
       <View class={narrow() ? "" : COL.about}><Label size="xs" wrap tone={halted() ? "red" : "muted"} text={halted() ? one().stopped : said(one().manifest.about)} /></View>
-      <View class={narrow() ? "" : COL.off}><Label size="xs" wrap tone="muted" text={(narrow() && info().off ? "关掉后：" : "") + (info().off || one().warning)} /></View>
+      <View class={narrow() ? "" : COL.off}><Label size="xs" wrap tone="muted" text={(narrow() && off() ? "关掉后：" : "") + (off() || one().warning)} /></View>
       <View class={`flex-row flex-wrap items-center gap-1 ${narrow() ? "" : COL.marks}`}>
         <If when={halted()}><Pill text="已停用" tone="red" /></If>
-        <If when={info().edits} else={<Pill text="只看" />}><Pill text="会改请求" /></If>
-        <If when={info().spends}><Pill text="会花钱" tone="yellow" /></If>
+        <If when={one().manifest.edits} else={<Pill text="只看" />}><Pill text="会改请求" /></If>
+        <If when={one().manifest.spends}><Pill text="会花钱" tone="yellow" /></If>
       </View>
       <If when={!narrow()}><Actions plugin={one()} configurable={configurable()} /></If>
     </View>
@@ -254,7 +254,7 @@ const ICON = { route: "rotation", detect: "test", convert: "client", cost: "cost
 
 export function Plugins() {
   effect(() => untracked(() => void load()));
-  const matches = (one: Plugin) => (shown() === "all" || (shown() === "on") === one.enabled) && (said(one.manifest.name) + one.id + said(one.manifest.about) + groupOf(one.id).off).toLowerCase().includes(query().trim().toLowerCase());
+  const matches = (one: Plugin) => (shown() === "all" || (shown() === "on") === one.enabled) && (said(one.manifest.name) + one.id + said(one.manifest.about) + said(one.manifest.off)).toLowerCase().includes(query().trim().toLowerCase());
   const items = (group: string) => (listing()?.items ?? []).filter((one) => (GROUPS.some((g) => g.id === one.manifest.group) ? one.manifest.group : "other") === group && matches(one));
   const groups = () => GROUPS.filter((g) => items(g.id).length);
   const resume = async () => { try { await call("POST", "plugins/resume"); toast("已恢复外部插件"); } catch (error) { fail(error); } await load(); };

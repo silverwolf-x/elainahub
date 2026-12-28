@@ -2,7 +2,7 @@ import { signal, Scroll, View, windowSize } from "nsh";
 import { type Account, accountAction, type Channel, deleteChannel, type Protocol, rediscover, type Strategy } from "../../api";
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, Segmented, StateMark, Stats, type StatItem, Switch, TextField, toast } from "../../ui";
+import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, Segmented, StateMark, Stats, type StatItem, Switch, Tap, TextField, toast } from "../../ui";
 import { AccountDrawer, opened } from "./Account";
 import { brandOf, host, KIND, Left, leftOf, nameOf, Outcome, stateOf, STRATEGY, troubleOf, usable, Window } from "./cells";
 import { busy, channels, load, move, run, save, test, testable, tests, today } from "./state";
@@ -50,7 +50,7 @@ function numbers(channel: Channel): StatItem[] {
   const left = leftOf(channel);
   return [
     { key: "count", label: "今天请求", icon: "requests", value: now ? T.count(now.requests) : "0", note: <Label size="xs" tone={now?.errors ? "red" : "muted"} text={now?.errors ? `${now.errors} 没成功` : "没有失败"} /> },
-    { key: "cost", label: "今天花费", icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.unpriced ? <Pill text={`${now.unpriced} 无价格`} tone="yellow" /> : <Label size="xs" tone="muted" text="官方价" /> },
+    { key: "cost", label: "今天花费", icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.unpriced ? <Tap label="看无价格的请求" onPress={() => { go("requests"); setQuery({ channel: String(channel.id), unpriced: "1" }); }}><Pill text={`${now.unpriced} 无价格`} tone="yellow" /></Tap> : <Label size="xs" tone="muted" text="官方价" /> },
     { key: "rate", label: "缓存率", icon: "cache", value: rate == null ? "–" : T.percent(rate, 1), tone: rate == null ? "faint" : T.level.cache(rate) },
     { key: "first", label: "平均首字", icon: "firstToken", value: now?.ttft_ms == null ? "–" : T.duration(now.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms) },
     { key: "left", label: "余额", icon: "balance", value: left?.unlimited ? "不限" : left?.left == null ? "–" : left.currency === "USD" ? T.money(left.left) : `${left.currency === "CNY" ? "¥" : left.currency + " "}${left.left.toFixed(2)}`, tone: left?.low ? "yellow" : undefined, note: <Label size="xs" tone="muted" text={left?.error ? "查不到" : left?.checked_ms ? `${T.ago(left.checked_ms)}查的` : "上游没有给"} /> },

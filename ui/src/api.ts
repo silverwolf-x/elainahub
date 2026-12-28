@@ -119,7 +119,7 @@ export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; t
 
 export interface RequestQuery {
   before?: number; limit?: number; since?: number; until?: number; channel?: string; account?: string; model?: string; client?: string; key?: string;
-  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; stats?: "1"; class?: string;
+  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; stats?: "1"; class?: string; unpriced?: string;
 }
 /** 一页请求，新的在前。往后翻把最后一条的编号给 before。 */
 export function listRequests(query: RequestQuery) {
@@ -271,17 +271,17 @@ export interface Trial { cost_usd: number | null; request_id: number | null; sta
 export const tryChannel = (channel_id: number, account_id?: number, model = "") => call<Trial>("POST", "try", { channel_id, account_id, model });
 
 // ---- 用量和额度（看板、渠道页）
-export type UsageBy = "hour" | "model" | "upstream" | "account" | "client";
+export type UsageBy = "hour" | "model" | "hour_model" | "upstream" | "account" | "key" | "protocol";
 export interface UsageRow {
-  /** 小时起点的毫秒、模型名、渠道或账号编号、客户端程序名。 */
+  /** 小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
   requests: number; errors: number; usage: Usage;
   ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null;
 }
-/** 从 from（按整点）到现在。接口没有结束时间。 */
-export const getUsage = (by: UsageBy, from: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}`);
+/** 从 from 到 to（不含，默认到现在），按整点算。 */
+export const getUsage = (by: UsageBy, from: number, to?: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}${to === undefined ? "" : `&to_ms=${to}`}`);
 /** 从某一刻起的用量，按渠道或账号合并，key 是编号。 */
-export const usageSince = async (by: "upstream" | "account", from: number) => (await call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}`)).items;
+export const usageSince = async (by: "upstream" | "account", from: number) => (await getUsage(by, from)).items;
 export interface BoardAccount {
   id: number; label: string; email: string; enabled: boolean;
   kind: "api_key" | "codex" | "claude" | "client_login";
@@ -297,7 +297,7 @@ export interface PluginAction { id: string; slot?: string; label: Said; confirm?
 export interface Plugin {
   id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: string; warning: string; sha256: string; last_error: string;
   settings: Record<string, unknown> | null;
-  manifest: { name?: Said; about?: Said; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Said }[] };
+  manifest: { name?: Said; about?: Said; off?: Said; edits?: boolean; spends?: boolean; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Said }[] };
 }
 export interface PluginTable { columns: { key: string; kind: string; label: Said; values?: Record<string, Said> }[]; rows: unknown[][]; more?: boolean; needs?: string[] }
 export interface PluginEvent { time_ms: number; plugin: string; kind: string; title: string; text: string }
@@ -313,3 +313,4 @@ export interface Phone { key: string | null; addresses: string[]; error: string 
 export interface Update { channel: "release" | "prerelease"; auto: boolean; current: string; latest: string | null; newer: boolean; notes: string | null; url: string | null; checked_ms: number | null; installed: boolean; error: string | null }
 export interface DiskUsage { disk_bytes: number; limit_bytes: number; oldest_ms: number; error: string }
 export interface Backup { n: number; bytes: number }
+export interface StoragePart { kind: string; bytes: number }

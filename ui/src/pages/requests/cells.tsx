@@ -41,10 +41,22 @@ export function Status(props: { row: Row }) {
 }
 export function Money(props: { row: Row }) {
   return (
-    <If when={props.row.cost_state !== "unpriced"} else={<Pill text="无价格" tone="yellow" />}>
+    <If when={props.row.cost_state !== "unpriced"} else={<Tap label="只看无价格" onPress={() => toggle("unpriced", "1")}><Pill text="无价格" tone="yellow" /></Tap>}>
       <Amount kind="money" digits={4} int={3} value={props.row.cost_usd} />
     </If>
   );
+}
+/** 上游回的是 JSON 时只拿里面的那句话；不是 JSON 或里面没有话，就是原文。 */
+export function errorText(raw: string) {
+  const at = raw.indexOf("{");
+  if (at < 0) return raw;
+  try {
+    const body = JSON.parse(raw.slice(at));
+    const said = body?.error?.message ?? body?.message;
+    return typeof said === "string" && said ? said : raw;
+  } catch {
+    return raw; // 截断的或不是 JSON：原文照显示
+  }
 }
 export const tagsOf = (row: Row): PillSpec[] => {
   const tier = row.tier_used ?? row.tier;
@@ -92,14 +104,16 @@ export const columns = (count: () => number): Column<Row>[] => [
     second: (row) => (
       <View class="w-full min-w-0 flex-row items-center gap-2 pl-6">
         <If when={row().error} else={<Label size="xs" tone="muted" grow text={row().upstream_model && row().upstream_model !== row().model ? row().upstream_model : ""} />}>
-          <View class="min-w-0 flex-1 flex-row"><Tap label={row().error} onPress={() => open(row().id, "tries")}><Label size="xs" tone="red" text={row().error} /></Tap></View>
+          <View class="min-w-0 flex-1 flex-row"><Tap label={errorText(row().error)} onPress={() => open(row().id, "tries")}><Label size="xs" tone="red" text={errorText(row().error)} /></Tap></View>
         </If>
         <Each of={tagsOf(row())} key={(one) => one.text}>{(one) => <Pill text={one().text} tip={one().tip} />}</Each>
       </View>
     ) },
   { key: "effort", title: "思考", width: WIDTH.effort, text: (row) => row.effort || "没有写", pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
     press: (row) => (row.effort === null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort === null ? "不知道强度，看详情" : only("effort", row.effort || "unset", row.effort || "没有写强度的")),
-    second: (row) => <If when={row().usage.reasoning} else={<Label tone="faint" text={row().effort ? "" : "–"} />}><Metric icon="reasoning" label="思考的 Tokens" text={digits(row().usage.reasoning)} /></If> },
+    // 没有药丸时第一行画 cell，和别的列同一条基线。
+    cell: (row) => <Label tone="faint" text={row().usage.reasoning ? "" : "–"} />,
+    second: (row) => <If when={row().usage.reasoning}><Metric icon="reasoning" label="思考的 Tokens" text={digits(row().usage.reasoning)} /></If> },
   { key: "protocol", title: "接口", width: WIDTH.protocol, grow: 1, text: (row) => row.protocol, pills: (row) => [protocolPill(row.protocol), ...(row.transport === "ws" ? [{ text: "WS", tip: "WebSocket" }] : [])],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => <If when={converted(row())}><View class="flex-row items-center gap-1.5"><Icon name="to" size="sm" tone="muted" label="上游用" /><ProtocolPill protocol={row().upstream_protocol!} /></View></If> },
@@ -133,7 +147,7 @@ export function card(row: () => Row) {
         <If when={row().session}><Tap label="只看这个会话" onPress={() => openSession(row().session!)}><Label text={short(row().session!)} size="xs" mono /></Tap></If>
         <If when={row().effort}>{(effort) => <Pill text={effort()} tone={effortPill(effort()).tone} />}</If><Label text={T.duration(row().duration_ms)} size="xs" /></View>
       <View class="h-5 flex-row items-center gap-2">
-        <If when={!row().error} else={<Label text={row().error} size="xs" tone="red" grow />}><View class="min-w-0 flex-1 flex-row gap-2"><Metric icon="input" label="输入" text={T.tokens(inputTotal(row()))} /><Metric icon="output" label="输出" text={T.tokens(row().usage.output)} /></View></If>
+        <If when={!row().error} else={<Label text={errorText(row().error)} size="xs" tone="red" grow />}><View class="min-w-0 flex-1 flex-row gap-2"><Metric icon="input" label="输入" text={T.tokens(inputTotal(row()))} /><Metric icon="output" label="输出" text={T.tokens(row().usage.output)} /></View></If>
         <If when={cacheRate(row()) != null}><Label text={T.percent(cacheRate(row()) ?? 0)} size="xs" tone={T.level.cache(cacheRate(row()) ?? 0)} /></If><ProtocolPill protocol={row().protocol} />
         <Tap label="看请求头" onPress={() => open(row().id, "head")}><Icon name="headers" size="sm" tone="muted" /></Tap></View>
     </View>

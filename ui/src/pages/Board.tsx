@@ -38,7 +38,7 @@ function numbers(): StatItem[] {
   const line = (get: (one: Bucket) => number | null) => buckets().map((one) => get(one) ?? 0);
   const speed = speedOf(t);
   return [
-    { key: "cost", label: "花费", icon: "cost", value: T.money(t.cost), change: delta(t.cost, b?.cost ?? null), spark: line((one) => one.cost), note: t.unpriced ? <Pill text={`${t.unpriced} 无价格`} tone="yellow" /> : note("官方价") },
+    { key: "cost", label: "花费", icon: "cost", value: T.money(t.cost), change: delta(t.cost, b?.cost ?? null), spark: line((one) => one.cost), note: t.unpriced ? <Tap label="看无价格的请求" onPress={() => toRequests({ unpriced: "1" })}><Pill text={`${t.unpriced} 无价格`} tone="yellow" /></Tap> : note("官方价") },
     { key: "count", label: "请求", icon: "requests", value: T.count(t.requests), change: delta(t.requests, b?.requests ?? null), spark: line((one) => one.requests), note: t.errors ? failed() : note("没有失败") },
     { key: "tokens", label: "Token", icon: "output", value: T.tokens(tokens), change: delta(tokens, b ? b.input + b.output : null), spark: line((one) => one.input + one.output), note: note(`↑ ${T.tokens(t.input)}  ↓ ${T.tokens(t.output)}`) },
     { key: "cache", label: "缓存率", icon: "cache", value: cache === null ? "–" : T.percent(cache, 1), tone: cache === null ? "faint" : T.level.cache(cache), change: delta(cache, b?.input ? b.cacheRead / b.input : null, true), spark: line((one) => (one.input ? one.cacheRead / one.input : null)), note: note(`${T.tokens(t.cacheRead)} 命中`) },

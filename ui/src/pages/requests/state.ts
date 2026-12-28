@@ -6,7 +6,7 @@ import { toast } from "../../ui";
 
 const SPANS = [{ value: "today", text: "今天" }, { value: "week", text: "7 天" }, { value: "month", text: "30 天" }, { value: "all", text: "全部" }];
 /** 能点来筛的类别，名字就是接口的参数名。 */
-export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "stream", "result", "class"] as const;
+export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "stream", "result", "class", "key", "unpriced"] as const;
 export type Kind = (typeof KINDS)[number];
 const PAGE = 100;
 

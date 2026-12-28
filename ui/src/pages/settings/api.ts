@@ -1,5 +1,5 @@
 import { signal } from "nsh";
-import { type Backup, call, configureServer, type DiskUsage, Failure, type Phone, type SettingsState, type Update } from "../../api";
+import { type Backup, call, configureServer, type DiskUsage, Failure, type Phone, type SettingsState, type StoragePart, type Update } from "../../api";
 import { toast } from "../../ui";
 
 export const state = signal<SettingsState | null>(null);
@@ -7,6 +7,7 @@ export const phone = signal<Phone | null>(null);
 export const update = signal<Update | null>(null);
 export const disk = signal<DiskUsage | null>(null);
 export const backups = signal<Backup[] | null>(null);
+export const parts = signal<StoragePart[]>([]);
 export const problem = signal("");
 
 export const why = (error: unknown) => (error instanceof Failure ? error.message : String(error));
@@ -16,8 +17,8 @@ export async function load() {
   try {
     state.set(await call<SettingsState>("GET", "state"));
     problem.set("");
-    const [p, u, d, b] = await Promise.all([call<Phone>("GET", "phone"), call<Update>("GET", "update"), call<DiskUsage>("GET", "storage"), call<{ items: Backup[] }>("GET", "config/backups")]);
-    phone.set(p); update.set(u); disk.set(d); backups.set(b.items);
+    const [p, u, d, b, s] = await Promise.all([call<Phone>("GET", "phone"), call<Update>("GET", "update"), call<DiskUsage>("GET", "storage"), call<{ items: Backup[] }>("GET", "config/backups"), call<{ items: StoragePart[] }>("GET", "storage/parts")]);
+    phone.set(p); update.set(u); disk.set(d); backups.set(b.items); parts.set(s.items);
   } catch (error) {
     problem.set(why(error));
     if (state()) complain(error);

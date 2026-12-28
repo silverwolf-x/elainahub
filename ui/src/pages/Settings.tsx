@@ -1,8 +1,8 @@
 import { effect, signal, untracked, View, windowSize } from "nsh";
-import { call, type ClientKey, getModels, pointer } from "../api";
+import { call, type ClientKey, getModels, pointer, type StoragePart } from "../api";
 import * as T from "../text";
 import { Button, Card, Checkbox, Confirm, CopyButton, copyText, Dialog, EditField, Empty, IconButton, Label, SearchField, Segmented, Select, Switch, TextField, toast } from "../ui";
-import { act, backups, disk, load, phone, problem, save, state, update } from "./settings/api";
+import { act, backups, disk, load, parts, phone, problem, save, state, update } from "./settings/api";
 import { Row } from "./settings/Row";
 
 const narrow = () => windowSize().width < 760;
@@ -151,10 +151,22 @@ function Storage() {
         <Button size="sm" text="现在清理" onPress={() => ask.set({ title: "现在清理", text: "按下面的期限和上限删掉旧记录，删了找不回来。", action: "清理", run: () => act(() => call("POST", "storage/clean"), "已开始清理") })} />
       </Row>
       <Row title="数据目录" note={state()!.data_dir}><CopyButton label="复制数据目录" text={() => state()!.data_dir} /></Row>
+      <Each of={parts()} key={(one) => one.kind}>{(one) => <Part part={one()} />}</Each>
       <Keep field="detail_days" title="请求明细保留" note="超过的自动删，小时汇总不删" options={DAYS} unit=" 天" />
       <Keep field="finding_days" title="检测结论保留" note="超过的自动删" options={DAYS} unit=" 天" />
       <Keep field="max_mb" title="数据库上限" note="超了先删最旧的正文、头和明细" options={LIMITS} unit=" MB" />
     </Card>
+  );
+}
+
+const PARTS: Record<string, string> = { requests: "请求记录和汇总", headers: "请求头和响应头", bodies: "失败请求的正文", logs: "日志", backups: "旧数据库备份", config_backups: "配置备份", prices: "价表缓存", free: "空闲空间" };
+const CLEARS: Record<string, string> = { requests: "删掉全部请求明细和请求头，小时汇总不删", headers: "删掉全部请求头和响应头", logs: "删掉旧日志，正在写的不删", backups: "删掉旧的数据库备份", prices: "删掉下载过的价表" };
+function Part(props: { part: StoragePart }) {
+  const kind = () => props.part.kind;
+  return (
+    <Row title={PARTS[kind()] ?? kind()} note={size(props.part.bytes)}>
+      <If when={CLEARS[kind()]}>{(text) => <Button size="sm" text="清理" onPress={() => { const k = kind(); ask.set({ title: "清理" + PARTS[k], text: text() + "。删了找不回来。", action: "清理", run: () => act(() => call("POST", "storage/clean/" + k), "已清理") }); }} />}</If>
+    </Row>
   );
 }
 

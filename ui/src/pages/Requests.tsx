@@ -9,18 +9,19 @@ import { active, all, auto, clear, type Kind, leaveSession, mark, more, older, o
 
 const narrow = () => windowSize().width < 760;
 const table = columns(() => stats()?.count ?? 0);
-const NAMES: Record<Kind, string> = { model: "模型", channel: "渠道", account: "账号", client: "客户端", effort: "思考", protocol: "接口", stream: "流式", result: "结果", class: "类别" };
-// 类别只从行里的“压缩”药丸点进来，不占一个下拉框。
-const PICKS = (Object.keys(NAMES) as Kind[]).filter((kind) => kind !== "class");
+const NAMES: Record<Kind, string> = { model: "模型", channel: "渠道", account: "账号", client: "客户端", effort: "思考", protocol: "接口", stream: "流式", result: "结果", class: "类别", key: "密钥", unpriced: "价格" };
+// 类别和无价格只从药丸点进来，不占下拉框。
+const PICKS = (Object.keys(NAMES) as Kind[]).filter((kind) => kind !== "class" && kind !== "unpriced");
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", text: "没有写" }],
   protocol: (["chat", "responses", "messages", "gemini"] as const).map((value) => ({ value, text: protocolName(value) })),
   class: [{ value: "compaction", text: "压缩" }],
+  unpriced: [{ value: "1", text: "无价格" }],
   stream: [{ value: "1", text: "流式" }, { value: "0", text: "非流式" }],
   result: [{ value: "ok", text: "成功" }, { value: "error", text: "没成功的" }, ...(["empty", "canceled", "incomplete"] as const).map((value) => ({ value, text: RESULT[value].text }))],
 };
-/** 见过的模型、渠道、账号和客户端，只增不减：筛掉以后选项还在。 */
-const seen = signal<Record<string, Map<string, string>>>({ model: new Map(), channel: new Map(), account: new Map(), client: new Map() });
+/** 见过的模型、渠道、账号、客户端和密钥，只增不减：筛掉以后选项还在。 */
+const seen = signal<Record<string, Map<string, string>>>({ model: new Map(), channel: new Map(), account: new Map(), client: new Map(), key: new Map() });
 const options = (kind: Kind): Option[] => FIXED[kind] ?? [...(seen()[kind] ?? [])].map(([value, text]) => ({ value, text })).concat(query()[kind] && !seen()[kind]?.has(query()[kind]) ? [{ value: query()[kind], text: query()[kind] }] : []);
 const nameOf = (kind: Kind) => options(kind).find((one) => one.value === query()[kind])?.text ?? query()[kind];
 
@@ -42,7 +43,7 @@ function numbers(): StatItem[] {
   const ms = (value: number | null | undefined) => (value == null ? "–" : T.duration(value));
   return [
     { key: "count", label: session() ? "轮数" : "请求", icon: "requests", value: now ? T.count(now.count) : "–", note: now?.failed ? <Tap label="只看没成功的" onPress={() => toggle("result", "error")}><StateMark icon="bad" tone="red" text={`${now.failed} 没成功`} /></Tap> : <Label size="xs" tone="muted" text="没有失败" /> },
-    { key: "cost", label: "花费", icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.cost_unknown ? <Pill text={`${now.cost_unknown} 无价格`} tone="yellow" /> : <Label size="xs" tone="muted" text={now?.compactions ? `压缩 ${now.compactions} 次${now.compaction_cost_usd == null ? "" : ` ${T.money(now.compaction_cost_usd)}`}` : "官方价"} /> },
+    { key: "cost", label: "花费", icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.cost_unknown ? <Tap label="只看无价格" onPress={() => toggle("unpriced", "1")}><Pill text={`${now.cost_unknown} 无价格`} tone="yellow" /></Tap> : <Label size="xs" tone="muted" text={now?.compactions ? `压缩 ${now.compactions} 次${now.compaction_cost_usd == null ? "" : ` ${T.money(now.compaction_cost_usd)}`}` : "官方价"} /> },
     { key: "input", label: "输入", icon: "input", value: n(usage && usage.input + usage.cache_read + usage.cache_write), note: <Label size="xs" tone="muted" text={narrow() ? `读 ${n(usage?.cache_read)} 写 ${n(usage?.cache_write)}` : `缓存读 ${n(usage?.cache_read)}，写 ${n(usage?.cache_write)}`} /> },
     { key: "output", label: "输出", icon: "output", value: n(usage?.output), note: <Label size="xs" tone="muted" text={`思考 ${n(usage?.reasoning)}`} /> },
     { key: "rate", label: "缓存率", icon: "cache", value: now?.cache_rate == null ? "–" : T.percent(now.cache_rate, 1), tone: now?.cache_rate == null ? "faint" : T.level.cache(now.cache_rate) },
@@ -68,6 +69,7 @@ function Filters() {
       <SearchField class={narrow() ? REQUEST_SIZE.searchNarrow : REQUEST_SIZE.search} value={query().q ?? ""} placeholder="搜模型或错误" onChange={(q) => setQuery({ ...query(), q }, "replace")} />
       <Each of={PICKS} key={(kind) => kind}>{(kind) => <Select class={narrow() ? REQUEST_SIZE.filterNarrow : REQUEST_SIZE.filter} filter clearable searchable={options(kind()).length > 10} label={NAMES[kind()]} value={query()[kind()] || null} options={options(kind())} onChange={(value) => setQuery({ ...query(), [kind()]: value ?? "" })} />}</Each>
       <If when={query().class}><FilterChip on text="只看压缩" onChange={() => toggle("class", "compaction")} /></If>
+      <If when={query().unpriced}><FilterChip on text="只看无价格" onChange={() => toggle("unpriced", "1")} /></If>
       <View class={active().length || query().q ? "" : "opacity-0"}><Button size="sm" variant="ghost" text="清除" disabled={!active().length && !query().q} onPress={clear} /></View>
     </View>
   );
@@ -91,7 +93,7 @@ export function Requests() {
     const next = { ...untracked(seen) };
     let grown = false;
     const add = (kind: string, value: string, text: string) => { if (value && text && next[kind].get(value) !== text) { next[kind] = new Map(next[kind]).set(value, text); grown = true; } };
-    for (const row of all()) { add("model", row.model, row.model); add("channel", String(row.channel_id), row.channel); add("account", String(row.account_id), row.account); add("client", row.client, row.client); }
+    for (const row of all()) { add("model", row.model, row.model); add("channel", String(row.channel_id), row.channel); add("account", String(row.account_id), row.account); add("client", row.client, row.client); add("key", row.key, row.key); }
     if (grown) seen.set(next);
   });
   cleanup(listen((event) => {
