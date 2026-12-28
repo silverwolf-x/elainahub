@@ -248,7 +248,14 @@ impl Reply {
         match message {
             Some(m) => {
                 let shown = if key.is_empty() { m } else { m.replace(key, "***") };
-                let short: String = shown.chars().take(80).collect();
+                let mut short: String = shown.chars().take(80).collect();
+                // 密钥可能正好跨在截断处，剩半截就遮不住了，所以截断处的半个词不要。
+                if short.len() < shown.len() {
+                    short.truncate(short.trim_end_matches(|c: char| c.is_ascii_graphic()).len());
+                }
+                if short.is_empty() {
+                    return self.brief();
+                }
                 Said::new("detect.http_said").with("status", self.status).with("detail", short)
             }
             None => self.brief(),
