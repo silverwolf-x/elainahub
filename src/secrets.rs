@@ -1,10 +1,11 @@
 //! 解开后的凭据，和存放它们的 `secrets.dat`。凭据只在账号模块、鉴权和脱敏里出现。
 //!
 //! 文件是 `{名字: Secret}` 的 JSON，整体用 DPAPI 加密，换电脑或 Windows 账户就解不开。
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use aws_lc_rs::hmac;
@@ -18,7 +19,7 @@ use windows_sys::Win32::Security::Cryptography::{
 use crate::config::{disk, random_hex};
 use crate::notice::Notices;
 use crate::said::Said;
-use crate::types::{Finding, Secret};
+use crate::types::{Finding, Secret, StorageConfig};
 use crate::{mask, now_ms, redact};
 
 /// 程序自己用的，不属于任何账号或客户端。
@@ -29,13 +30,21 @@ pub(crate) const PHONE: &str = "internal.phone";
 
 type Slots = BTreeMap<String, Secret>;
 
+/// 见过的密钥超过这么多，才丢掉换下来超过保留期的。保留期内的一个也不丢，哪怕超过这个数。
+const MAX_SEEN: usize = 256;
+/// 还在用的密钥记这个时间，永远不过期。
+const IN_USE: i64 = i64::MAX;
+const DAY_MS: i64 = 86_400_000;
+
 pub struct Secrets {
     /// `None` 表示只在内存里。
     path: Option<PathBuf>,
     notices: Arc<Notices>,
     slots: RwLock<Slots>,
-    /// 这次运行里见过的全部明文。换掉或删掉的也留着：用旧密钥发出的请求可能还没写日志。
-    seen: RwLock<BTreeSet<String>>,
+    /// 这次运行里见过的明文和它换下来的时间。换掉或删掉的留到日志过期：用旧密钥发出的请求可能还没写日志。
+    seen: RwLock<BTreeMap<String, i64>>,
+    /// 换下来的密钥留多久，毫秒。
+    keep_ms: AtomicI64,
     /// 写文件期间持有，读的人不用等。
     writing: Mutex<()>,
     /// 文件或它的备份读不出来、又没能改名留存时，写入会盖掉它，所以一律拒绝。
@@ -96,6 +105,7 @@ impl Secrets {
             notices,
             slots: RwLock::default(),
             seen: RwLock::default(),
+            keep_ms: AtomicI64::new(i64::from(StorageConfig::default().detail_days) * DAY_MS),
             writing: Mutex::default(),
             blocked,
             fingerprint,
@@ -243,15 +253,38 @@ impl Secrets {
     }
 
     fn adopt(&self, next: Slots) {
-        next.iter().filter(|(name, _)| hides(name)).for_each(|(_, secret)| self.remember(secret));
-        *self.slots.write().unwrap_or_else(PoisonError::into_inner) = next;
+        let mut slots = self.slots.write().unwrap_or_else(PoisonError::into_inner);
+        {
+            let now = now_ms();
+            let mut seen = self.seen.write().unwrap_or_else(PoisonError::into_inner);
+            for value in slots.values().flat_map(values) {
+                if let Some(retired) = seen.get_mut(value) {
+                    *retired = now;
+                }
+            }
+            for value in next.iter().filter(|(name, _)| hides(name)).flat_map(|(_, secret)| values(secret)) {
+                if !value.is_empty() {
+                    seen.insert(value.to_owned(), IN_USE);
+                }
+            }
+            if seen.len() > MAX_SEEN {
+                let oldest = now.saturating_sub(self.keep_ms.load(Relaxed));
+                seen.retain(|_, retired| *retired >= oldest);
+            }
+        }
+        *slots = next;
+    }
+
+    /// 换下来的密钥至少留这么多天，不能短于日志的保留期。
+    pub(crate) fn keep_for(&self, days: u32) {
+        self.keep_ms.store(i64::from(days).saturating_mul(DAY_MS), Relaxed);
     }
 
     /// 从这一刻起，这个值不会再出现在日志、横幅和接口里。
     pub(crate) fn remember(&self, secret: &Secret) {
         for value in values(secret) {
-            if !value.is_empty() && !read(&self.seen).contains(value) {
-                self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned());
+            if !value.is_empty() && read(&self.seen).get(value) != Some(&IN_USE) {
+                self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned(), IN_USE);
             }
         }
     }
@@ -268,7 +301,7 @@ impl Secrets {
     }
 
     pub fn found_in(&self, text: &str) -> bool {
-        mask::appears(text, read(&self.seen).iter().map(String::as_str))
+        mask::appears(text, read(&self.seen).keys().map(String::as_str))
     }
 
     /// 把见过的每个密钥换成 `[redacted]`。
@@ -278,7 +311,7 @@ impl Secrets {
 
     /// 同上，另外再遮住 `more` 里的值。
     pub fn mask_with(&self, text: String, more: &[String]) -> String {
-        mask::mask(text, read(&self.seen).iter().chain(more).map(String::as_str))
+        mask::mask(text, read(&self.seen).keys().chain(more).map(String::as_str))
     }
 
     /// 遮住一句话的参数，存下来之前用。
@@ -313,7 +346,7 @@ impl Secrets {
 
     fn mask_field(&self, field: &str, value: &mut Value) {
         match value {
-            Value::String(text) => mask::mask_field(field, text, read(&self.seen).iter().map(String::as_str)),
+            Value::String(text) => mask::mask_field(field, text, read(&self.seen).keys().map(String::as_str)),
             Value::Array(all) => all.iter_mut().for_each(|v| self.mask_field(field, v)),
             Value::Object(all) => all.iter_mut().for_each(|(name, v)| self.mask_field(name, v)),
             _ => {}

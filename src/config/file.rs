@@ -200,6 +200,11 @@ impl ConfigFile {
         self.broken = Some(why);
     }
 
+    /// 上次探测到的原样结果，没有混进手写的接口和模型。
+    pub(crate) fn found(&self, id: u32) -> Option<&super::Found> {
+        self.cache.get(&id)
+    }
+
     /// 从现在的配置开始改。
     pub(crate) fn draft(&self) -> Result<Draft, EditError> {
         match &self.broken {

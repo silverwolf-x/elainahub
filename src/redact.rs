@@ -4,11 +4,8 @@ use std::borrow::Cow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use hyper::HeaderMap;
-use serde_json::Value;
 
-use crate::config::FeatureConfig;
 use crate::mask;
-use crate::said::Said;
 use crate::secrets::Secrets;
 
 const MAX_VALUE: usize = 4096;
@@ -80,7 +77,7 @@ pub fn is_secret(name: &str) -> bool {
     SECRET_ENDS.iter().any(|end| name.ends_with(end)) || SECRET_PARTS.iter().any(|part| name.contains(part))
 }
 
-/// `[feature.ft-headers]` 里的设置。
+/// 配置里 `[headers]` 的设置。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HeaderRules {
     /// 关掉后不再存新的头，脱敏照做。
@@ -104,37 +101,6 @@ static DEFAULT_RULES: HeaderRules = HeaderRules {
 impl Default for HeaderRules {
     fn default() -> HeaderRules {
         DEFAULT_RULES.clone()
-    }
-}
-
-impl HeaderRules {
-    pub fn from_feature(feature: Option<&FeatureConfig>) -> Result<HeaderRules, Said> {
-        let mut rules = HeaderRules::default();
-        let Some(feature) = feature else { return Ok(rules) };
-        rules.enabled = feature.enabled.unwrap_or(true);
-        for (name, value) in &feature.settings {
-            let show = || match value.as_str() {
-                Some("value") => Ok(true),
-                Some("length") => Ok(false),
-                _ => Err(Said::new("config.headers.mode").with("name", name.as_str())),
-            };
-            match name.as_str() {
-                "keep_days" => {
-                    let days = value.as_u64().and_then(|d| u32::try_from(d).ok()).filter(|d| *d > 0);
-                    rules.keep_days = days.ok_or_else(|| Said::new("config.headers.days"))?;
-                }
-                "unknown_response" => rules.show_unknown_response = show()?,
-                "unknown_request" => rules.show_unknown_request = show()?,
-                "record" => {
-                    let names = value.as_array().ok_or_else(|| Said::new("config.headers.list"))?;
-                    let lower = |v: &Value| v.as_str().map(str::to_ascii_lowercase);
-                    rules.record =
-                        names.iter().map(lower).collect::<Option<_>>().ok_or_else(|| Said::new("config.headers.name"))?;
-                }
-                _ => {}
-            }
-        }
-        Ok(rules)
     }
 }
 

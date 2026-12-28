@@ -267,7 +267,7 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
     let auth =
         timeout(SEND_TIMEOUT, app.pool.auth(&account)).await.map_err(|_| coded(Said::new("error.plugin.auth_timeout")))?.map_err(|e| coded(e.into()))?;
     // 余额之类的查询不花钱，不记。
-    let origin = Origin::Plugin { plugin: plugin.id().into(), replay_of: errand.replay_of };
+    let origin = Origin::Plugin { plugin: plugin.id().into() };
     let payer = Payer::of(app, origin, &channel, account.id);
     auth.apply(endpoint.protocol, &mut headers);
     crate::outgoing::wire_headers(&uri.to_string(), Some(body.len() as u64), &mut headers);

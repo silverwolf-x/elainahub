@@ -10,10 +10,40 @@ use memchr::{memchr, memchr2, memmem};
 /// 短于它的密钥（本机服务常用 `none`、`ollama`）只在单独出现时才遮，否则普通的词会被挖空。
 const SHORT: usize = 8;
 
-/// 解开的文字。`at[i]` 是第 i 个字节在原文的起点，末尾多一项，是原文的长度。
+/// 解开的字节在原文的起点。只记变化处：`(i, r)` 表示从第 i 个字节起依次对应原文的 r、r+1……，直到下一项。
+/// 项数和转义数成正比，没有转义的长段只占一项。
+struct Map(Vec<(usize, usize)>);
+
+impl Map {
+    /// O(log 项数)。
+    fn get(&self, i: usize) -> usize {
+        let (from, raw) = self.0[self.0.partition_point(|run| run.0 <= i) - 1];
+        raw + (i - from)
+    }
+
+    fn push(&mut self, i: usize, raw: usize) {
+        if self.0.last().is_none_or(|&(from, start)| start + (i - from) != raw) {
+            self.0.push((i, raw));
+        }
+    }
+
+    /// 接上 `from` 的 `part` 这一段，放在位置 `i`。
+    fn extend(&mut self, i: usize, from: &Map, part: Range<usize>) {
+        if part.is_empty() {
+            return;
+        }
+        self.push(i, from.get(part.start));
+        let next = from.0.partition_point(|run| run.0 <= part.start);
+        for &(at, raw) in from.0[next..].iter().take_while(|run| run.0 < part.end) {
+            self.push(i + (at - part.start), raw);
+        }
+    }
+}
+
+/// 解开的文字。位置 `text.len()` 对应原文的长度。
 struct View {
     text: Vec<u8>,
-    at: Vec<usize>,
+    at: Map,
 }
 
 impl View {
@@ -22,22 +52,25 @@ impl View {
     fn decode(&self, mark: u8, step: impl Fn(&[u8], &mut Vec<u8>) -> usize) -> Option<View> {
         let (text, end) = (&self.text, self.text.len());
         let mut next = memchr(mark, text)?;
-        let mut out = View { text: Vec::with_capacity(end), at: Vec::with_capacity(end + 1) };
+        let mut out = View { text: Vec::with_capacity(end), at: Map(Vec::new()) };
         let (mut done, mut changed) = (0, false);
         while next < end {
+            out.at.extend(out.text.len(), &self.at, done..next);
             out.text.extend_from_slice(&text[done..next]);
-            out.at.extend_from_slice(&self.at[done..next]);
+            let before = out.text.len();
             let used = step(&text[next..], &mut out.text);
             if used == 0 {
                 out.text.push(mark);
             }
-            out.at.resize(out.text.len(), self.at[next]);
+            // 一个转义解出的几个字节都算在它的开头。
+            let start = self.at.get(next);
+            (before..out.text.len()).for_each(|i| out.at.push(i, start));
             changed |= used > 0;
             done = next + used.max(1);
             next = memchr(mark, &text[done..]).map_or(end, |n| done + n);
         }
+        out.at.extend(out.text.len(), &self.at, done..end + 1);
         out.text.extend_from_slice(&text[done..]);
-        out.at.extend_from_slice(&self.at[done..]);
         changed.then_some(out)
     }
 
@@ -93,7 +126,7 @@ fn each_view(text: &str, mut look: impl FnMut(&View)) {
     if memchr2(b'\\', b'%', text.as_bytes()).is_none() {
         return;
     }
-    let raw = View { text: text.into(), at: (0..=text.len()).collect() };
+    let raw = View { text: text.into(), at: Map(vec![(0, 0)]) };
     let mut json = raw.json();
     for _ in 0..2 {
         let Some(view) = json else { break };
@@ -171,7 +204,7 @@ fn find<'a>(text: &str, known: impl Iterator<Item = &'a str> + Clone) -> Vec<Ran
     };
     known.clone().for_each(|known| search(text.as_bytes(), known, &mut add));
     each_view(text, |view| {
-        known.clone().for_each(|known| search(&view.text, known, |hit| add(view.at[hit.start]..view.at[hit.end])));
+        known.clone().for_each(|known| search(&view.text, known, |hit| add(view.at.get(hit.start)..view.at.get(hit.end))));
     });
     hits
 }

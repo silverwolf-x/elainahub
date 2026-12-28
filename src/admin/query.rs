@@ -143,7 +143,7 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     Ok(answer)
 }
 
-/// 一条请求，连同各插件对它的说法。一个插件的视图出错只影响它自己那一块。
+/// 一条请求和它的账单。插件对它的说法由网页按插件分别查。
 pub(super) fn request(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("error.request_missing");
     let id: u64 = id.parse().map_err(|_| missing())?;
@@ -156,22 +156,6 @@ pub(super) fn request(app: &App, id: &str) -> Outcome {
     })?;
     let mut detail = json!(detail);
     detail["bill"] = bill.into();
-    let mut views = Vec::new();
-    for plugin in plugins.listed().iter().filter(|p| p.enabled && p.stopped.is_none()) {
-        for (at, view) in plugin.manifest["view"].as_array().into_iter().flatten().enumerate() {
-            if view["slot"] != "request" {
-                continue;
-            }
-            let mut shown = match app.store.read(|db| Ok(plugins.view(&plugin.id, at, subject, 0, db)))? {
-                Ok(shown) => shown,
-                Err(why) => json!({ "error": why }),
-            };
-            shown["plugin"] = plugin.id.as_str().into();
-            shown["index"] = at.into();
-            views.push(shown);
-        }
-    }
-    detail["views"] = views.into();
     Ok(detail)
 }
 
@@ -238,24 +222,28 @@ pub(super) fn compare(app: &App, query: Option<&str>) -> Outcome {
     Ok(json!({ "items": app.store.compare(from)? }))
 }
 
+/// `facts` 返回的字段，次序同查询。
+const FACT_NAMES: &str = "cursor, pos, time_ms, request_id, seq, channel_id, account_id, status, transport, kind, \
+    model_asked, model_sent, model_hdr, model_first, model_last, effort_sent, effort_reported, tier_sent, tier_reported, \
+    top_p_sent, top_p_reported, reasoning_tokens, cache_read, finish, fallback, safety, system_fingerprint, \
+    upstream_request_id, ttft_ms, duration_ms, body_bytes, partial, session, prefix";
+
 /// 检测程序按游标读事实。`next` 是下一页的 `after`。
 pub(super) fn facts(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
     let after: i64 = query.number("after")?.unwrap_or(0);
     let limit = query.number::<i64>("limit")?.unwrap_or(100).clamp(1, PAGE as i64);
-    let items = app.store.read(|db| {
-        let columns = rows(db, "SELECT name FROM pragma_table_info('ft_facts')", &[], &["name".to_owned()])?;
-        if columns.is_empty() {
-            return Ok(None);
-        }
-        let columns = columns.iter().filter_map(|c| c["name"].as_str().map(str::to_owned));
-        let names: Vec<String> = std::iter::once("cursor".to_owned()).chain(columns).collect();
-        let sql = "SELECT rowid, * FROM ft_facts WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
-        rows(db, sql, &[Cell::Int(after), Cell::Int(limit)], &names).map(Some)
-    })?;
-    let Some(items) = items else {
-        return Err(Failure::new(StatusCode::NOT_FOUND, "no_facts", Said::new("error.no_facts")));
-    };
+    let names: Vec<String> = FACT_NAMES.split(", ").map(str::to_owned).collect();
+    // operation 和 class 的编号见 sdk。
+    let sql = "SELECT a.rowid, a.rowid, r.id >> 10, a.request_id, a.seq, a.channel_id, a.account_id, a.status, a.transport,
+        CASE WHEN r.operation = 1 THEN 'count_tokens' WHEN r.operation = 3 THEN 'models' ELSE CASE r.class
+            WHEN 1 THEN 'main' WHEN 2 THEN 'subagent' WHEN 3 THEN 'workflow' WHEN 4 THEN 'compaction'
+            WHEN 5 THEN 'auxiliary' END END,
+        r.model, a.model_sent, a.model_hdr, a.model_first, a.model_last, a.effort_sent, a.effort_reported, a.tier_sent,
+        a.tier_reported, a.top_p_sent, a.top_p_reported, a.reasoning_tokens, a.cache_read, a.finish, a.fallback, a.safety,
+        a.system_fingerprint, a.upstream_request_id, a.ttft_ms, a.duration_ms, a.body_bytes, a.partial, r.session, a.prefix
+        FROM attempt a JOIN request r ON r.id = a.request_id WHERE a.rowid > ?1 ORDER BY a.rowid LIMIT ?2";
+    let items = app.store.read(|db| rows(db, sql, &[Cell::Int(after), Cell::Int(limit)], &names))?;
     let next = items.last().map_or(json!(after), |last| last["cursor"].clone());
     Ok(json!({ "items": items, "next": next }))
 }

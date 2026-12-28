@@ -5,6 +5,7 @@ pub(crate) mod live;
 mod phone;
 mod plugins;
 mod query;
+mod sites;
 mod state;
 mod trial;
 mod upstreams;
@@ -247,11 +248,6 @@ fn backups(app: &App) -> Outcome {
 }
 
 #[derive(Deserialize)]
-struct Export {
-    ids: Vec<u32>,
-}
-
-#[derive(Deserialize)]
 struct Preview {
     pattern: String,
 }
@@ -275,7 +271,12 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
             Ok(json!({ "revision": app.config().revision }))
         }
 
+        ("GET", ["sites"]) => Ok(sites::list(app)),
+        ("POST", ["sites", "look"]) => sites::look(app, parse(body)?).await,
+        ("POST", ["sites", "import"]) => sites::import(app, parse(body)?).await,
+        ("POST", ["sites", n, "sync"]) => sites::sync(app, id(n)?).await,
         ("POST", ["try"]) => trial::run(app, parse(body)?).await,
+        ("POST", ["try", "fingerprint"]) => trial::fingerprint(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
         ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
         ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
@@ -291,6 +292,10 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
             Ok(json!({}))
         }
         ("POST", ["login", ticket, "callback"]) => accounts::login_callback(app, ticket, parse(body)?).await,
+        ("POST", ["login", ticket, "device"]) => {
+            let status = app.logins.device(ticket).await;
+            status.map(|status| json!(status)).map_err(|why| Failure::new(StatusCode::BAD_GATEWAY, "login", why))
+        }
 
         ("DELETE", ["accounts", n]) => accounts::delete(app, id(n)?),
         ("POST", ["accounts", n, action @ ("reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit")]) => {
@@ -388,11 +393,11 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
     if let ["phone"] = path {
         return phone::handle(app, parts.method.as_str()).await.map(Answer::Key);
     }
-    // 导出的内容就是令牌，走不打码的回复（带 no-store，不进日志）。
-    if let ("POST", ["accounts", "export"]) = (parts.method.as_str(), path) {
-        let ask: Export = parse(&body)?;
-        let content = app.pool.export(&ask.ids).map_err(Failure::bad)?;
-        return Ok(Answer::Key(json!({ "content": content })));
+    // 回答里是凭据明文，走不打码的回复（带 no-store，不进日志）。
+    if let ("POST", ["accounts", n, "secret"]) = (parts.method.as_str(), path) {
+        let id = n.parse().map_err(|_| Failure::missing("error.id_invalid"))?;
+        let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
+        return accounts::secret(app, id, local, parse(&body)?).map(Answer::Key);
     }
     if let ("POST", ["panel"]) = (parts.method.as_str(), path) {
         // 手机口令不能动电脑上的窗口。

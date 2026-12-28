@@ -30,13 +30,14 @@ async fn probe(
     private: bool,
     base_url: &str,
     key: &str,
+    old: Option<&Discovery>,
     early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
     let client = payer.app.upstreams.client(proxy, private);
     let client = client.map_err(|why| Broken::fixed(Fault::Proxy(mask_proxy(proxy)), why))?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
     let hide = |broken: Broken| Broken { why: payer.app.secrets.mask_said(broken.why, &[key.to_owned()]), ..broken };
-    discover(payer, &client, base_url, key, early).await.map_err(hide)
+    discover(payer, &client, base_url, key, old, early).await.map_err(hide)
 }
 
 /// 按渠道自己的地址和代理探测，用这个账号的密钥。结果还没有保存。
@@ -49,7 +50,9 @@ pub(crate) async fn discover_channel(
     let config = app.config();
     let payer = Payer::of(app, Origin::Probe, channel, account);
     let proxy = proxy_for(&config, channel, "");
-    let discovery = probe(&payer, proxy, channel.allow_private, &channel.base_url, key, early).await?;
+    // 原来探测到过什么：这次半途失败时不能冲掉它。手写的模型不算。
+    let old = app.file().found(channel.id).filter(|f| f.from == channel.base_url).and_then(|f| f.discovery.clone());
+    let discovery = probe(&payer, proxy, channel.allow_private, &channel.base_url, key, old.as_ref(), early).await?;
     Ok(Found {
         from: channel.base_url.clone(),
         discovery: Some(discovery),
@@ -83,8 +86,8 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
         }
         None => {
             let base_url = ask.base_url.ok_or_else(|| Failure::bad(Said::new("error.address_missing")))?;
+            let (base_url, host) = normalize(&base_url).map_err(Failure::upstream)?;
             let private = private_url(&base_url);
-            let (_, host) = normalize(&base_url).map_err(Failure::upstream)?;
             let payer = Payer { app, origin: Origin::Probe, channel: (0, host.into()), account: (0, "".into()) };
             let proxy = if ask.proxy.is_empty() { config.proxy.as_str() } else { ask.proxy.as_str() };
             (base_url, given.map(|key| (0, key)), proxy, private, payer)
@@ -92,7 +95,7 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
     };
     let (_, key) = found.filter(|(_, key)| !key.is_empty()).ok_or_else(|| Failure::bad(Said::new("error.key_missing")))?;
     let found =
-        probe(&payer, proxy, private || ask.allow_private, &base_url, &key, None).await.map_err(Failure::upstream)?;
+        probe(&payer, proxy, private || ask.allow_private, &base_url, &key, None, None).await.map_err(Failure::upstream)?;
     Ok(json!(found))
 }
 
@@ -185,7 +188,7 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
         .map(serde_json::from_value)
         .transpose()
         .map_err(|e| Failure::bad(Said::new("error.param_invalid").with("name", "discovery").with("detail", e.to_string())))?;
-    let base_url = text(fields.get("base_url").cloned())?.trim().to_owned();
+    let mut base_url = text(fields.get("base_url").cloned())?.trim().to_owned();
     if base_url.is_empty() && !fields.contains_key("endpoints") && !fields.contains_key("channel") {
         return Err(Failure::bad(Said::new("error.address_missing")));
     }
@@ -194,7 +197,8 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     }
     if !base_url.is_empty() {
         // 没写名字就用主机名，和页面一样。地址写错由后面的配置检查说明。
-        if let Ok((_, host)) = normalize(&base_url) {
+        if let Ok((tidied, host)) = normalize(&base_url) {
+            base_url = tidied;
             let short = host.strip_prefix("api.").or_else(|| host.strip_prefix("www.")).unwrap_or(&host);
             fields.entry("name").or_insert_with(|| short.into());
         }

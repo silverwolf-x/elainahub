@@ -1,6 +1,6 @@
 //! 把中转起的模型名归到官方名。官方名来自插件的 `models()`（`ft-cost` 的价表），这里不另存名字。
 //! 建配置快照时归好类，请求路径上只查表。规则见 docs/plans/13-models.md。
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use regex_lite::Regex;
@@ -46,10 +46,15 @@ pub(crate) struct Names {
     custom: Vec<usize>,
     /// 用户只开关、没有归类的名字。
     toggles: BTreeMap<String, bool>,
+    /// 用户关掉了强度拆分的名字。
+    unsplit: BTreeSet<String>,
     /// 渠道列出的名字，建快照时归好。
     known: HashMap<String, Option<usize>>,
     any_off: bool,
 }
+
+/// 中转写在模型名末尾的强度，AxonHub 和 new-api 认的那几个。
+const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// 整个匹配干净的名字，不用自己写 `^` 和 `$`。
 pub(crate) fn compile(pattern: &str) -> Result<Regex, Said> {
@@ -161,6 +166,7 @@ impl Names {
                 names.rules[at].strict = true;
             }
         }
+        names.unsplit = user.iter().filter(|(_, own)| !own.split).map(|(name, _)| name.clone()).collect();
         for (name, own) in user.iter().filter(|(name, _)| !models.iter().any(|m| m.name == **name)) {
             match own.pattern.as_deref().filter(|_| !models.is_empty()) {
                 Some(pattern) => names.add(name, "", Some(pattern), Some(own))?,
@@ -191,9 +197,38 @@ impl Names {
         Ok(())
     }
 
-    /// 用户的规则在前，匹配到两条就不归类。然后查表：先看完整的名字，再看去掉日期的。
-    /// 时间 O(名字长度 × (1 + 用户规则数))。
+    /// 整个名字认得就用它；认不得时看末尾是不是强度。时间 O(名字长度 × (1 + 用户规则数))。
     fn search(&self, model: &str) -> Option<usize> {
+        self.direct(model).or_else(|| self.split(model).map(|(at, _)| at))
+    }
+
+    /// 名字末尾带强度、去掉后是已知模型时，返回那条规则和强度。`qwen4-max` 里的 `qwen4` 不认识，不拆。
+    fn split(&self, model: &str) -> Option<(usize, &'static str)> {
+        if self.unsplit.contains(model) {
+            return None;
+        }
+        let full = clean(model).0;
+        EFFORTS.into_iter().find_map(|effort| {
+            let base = full.strip_suffix(effort)?.strip_suffix('-')?;
+            Some((self.direct(base)?, effort))
+        })
+    }
+
+    /// 这个名字是拆出来的时，拆出的强度。
+    pub fn effort(&self, model: &str) -> Option<&'static str> {
+        if self.direct(model).is_some() {
+            return None;
+        }
+        self.split(model).map(|(_, effort)| effort)
+    }
+
+    /// 用户关掉了这个名字的强度拆分。
+    pub fn is_unsplit(&self, model: &str) -> bool {
+        self.unsplit.contains(model)
+    }
+
+    /// 用户的规则在前，匹配到两条就不归类。然后查表：先看完整的名字，再看去掉日期的。
+    fn direct(&self, model: &str) -> Option<usize> {
         if self.rules.is_empty() {
             return None;
         }
@@ -246,7 +281,7 @@ impl Names {
     pub fn is_off(&self, model: &str) -> bool {
         self.any_off
             && match self.find(model) {
-                Some(at) => !self.rules[at].enabled,
+                Some(at) => !self.rules[at].enabled || self.toggles.get(model) == Some(&false),
                 None => self.toggles.get(model) == Some(&false),
             }
     }

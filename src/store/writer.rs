@@ -1,5 +1,5 @@
 //! 写线程：建表、批量写入、出错后的恢复。
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -22,7 +22,7 @@ use crate::redact::{HeaderList, HeaderRules};
 use crate::said::Said;
 use crate::scan::{class_name, same_model};
 use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
+use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Transport, Usage, UsageState};
 
 /// 一个事务至多写这么多条。
 const BATCH: usize = 256;
@@ -44,13 +44,13 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 表的版本。改了 `SCHEMA` 就加一：版本不同的库直接删掉重建，不升级。
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 /// 库的版本不同。只在程序里用，SQLite 没有这个编号。
 const OTHER_VERSION: i32 = -1;
 
 /// `request` 里渠道和账号的名字是当时的。`key` 是访问密钥，`client` 是客户端程序。
 /// `session` 只存客户端自己带来的编号。强度和档位 NULL 是不知道，空串是没有写。
-/// `origin` 见 `Origin::name`，`plugin` 和 `replay_of` 只有插件代发的才有。
+/// `origin` 见 `Origin::name`，`plugin` 只有插件代发的才有。
 /// `compact` 见 `CompactKind`，NULL 是没有压缩。`compact_before` 和 `compact_out` 是压缩那一轮的输入和输出。
 /// 索引末尾自带 id，同一个值里就是按时间排的。`unbilled` 见 `owed.rs`。
 const SCHEMA: &str = "
@@ -67,7 +67,7 @@ CREATE TABLE request (
   effort TEXT, effort_sent TEXT, tier TEXT, tier_used TEXT, transport INTEGER,
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
-  usage_state INTEGER NOT NULL, origin TEXT NOT NULL, plugin TEXT, replay_of INTEGER,
+  usage_state INTEGER NOT NULL, origin TEXT NOT NULL, plugin TEXT,
   compact INTEGER, compact_before INTEGER, compact_out INTEGER);
 CREATE INDEX request_outcome ON request (outcome) WHERE outcome <> 0;
 CREATE INDEX request_channel ON request (channel_id);
@@ -84,7 +84,11 @@ CREATE TABLE attempt (
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
   usage_state INTEGER NOT NULL, protocol INTEGER NOT NULL, official TEXT,
-  PRIMARY KEY (request_id, seq)) WITHOUT ROWID;
+  transport TEXT NOT NULL, model_hdr TEXT, model_first TEXT, model_last TEXT, effort_sent TEXT, effort_reported TEXT,
+  tier_sent TEXT, tier_reported TEXT, top_p_sent REAL, top_p_reported REAL, reasoning_tokens INTEGER, cache_read INTEGER,
+  finish TEXT, fallback TEXT, safety TEXT, system_fingerprint TEXT, upstream_request_id TEXT, partial INTEGER NOT NULL,
+  prefix INTEGER,
+  PRIMARY KEY (request_id, seq));
 CREATE TABLE header_pair (id INTEGER PRIMARY KEY, name TEXT NOT NULL, value TEXT);
 CREATE TABLE headers (key INTEGER PRIMARY KEY, req BLOB, res BLOB, stream BLOB);
 CREATE TABLE label (kind INTEGER NOT NULL, id INTEGER NOT NULL, name TEXT NOT NULL,
@@ -132,6 +136,10 @@ fn int(v: u64) -> Value<'static> {
 
 fn maybe(v: Option<u32>) -> Value<'static> {
     v.map_or(Value::Null, |v| Value::Int(v.into()))
+}
+
+fn optional(text: &Option<String>) -> Value<'_> {
+    text.as_deref().map_or(Value::Null, Value::Text)
 }
 
 fn nonempty(text: &str) -> Value<'_> {
@@ -188,6 +196,8 @@ struct Cache {
     pairs: usize,
     next: i64,
     labels: HashMap<(i64, u32), String>,
+    /// 清理字典期间记下用到的项。缓存一丢它也没了，清理看到没了就从头扫。
+    used: Option<HashSet<i64>>,
 }
 
 #[derive(Default)]
@@ -216,7 +226,7 @@ fn put_text(out: &mut Vec<u8>, text: &str) {
 
 impl Cache {
     fn load(db: &Db) -> Result<Cache, DbError> {
-        let mut cache = Cache { names: HashMap::new(), pairs: 0, next: 1, labels: HashMap::new() };
+        let mut cache = Cache { names: HashMap::new(), pairs: 0, next: 1, labels: HashMap::new(), used: None };
         let mut stmt = db.prepare("SELECT id, name, value FROM header_pair")?;
         while stmt.step()? {
             let id = stmt.int(0);
@@ -243,7 +253,10 @@ impl Cache {
         if !room && !self.names.contains_key(name) {
             return Ok((0, true));
         }
-        let names = self.names.entry(name.to_owned()).or_default();
+        if !self.names.contains_key(name) {
+            self.names.insert(name.to_owned(), Names::default());
+        }
+        let Some(names) = self.names.get_mut(name) else { return Ok((0, true)) };
         let whole = value.len() <= MAX_PAIR_VALUE && !volatile(name);
         if whole && let Some(id) = names.values.get(value) {
             return Ok((*id, false));
@@ -272,6 +285,9 @@ impl Cache {
         let mut out = Vec::with_capacity(list.len() * 2);
         for (name, value) in list {
             let (id, inline) = self.pair(name, value, add)?;
+            if let Some(used) = &mut self.used {
+                used.insert(id);
+            }
             put_varint(&mut out, (id as u64) << 1 | u64::from(inline));
             if id == 0 {
                 put_text(&mut out, name);
@@ -329,8 +345,7 @@ fn summary(p: &Parsed) -> RequestView {
         usage: p.usage,
         error: said(p.error.clone()),
         origin: p.origin.name().into(),
-        plugin: p.origin.plugin().0.to_owned(),
-        replay_of: p.origin.plugin().1,
+        plugin: p.origin.plugin().to_owned(),
         key: p.client.as_ref().to_owned(),
         client: p.app.clone(),
         class: class_name(p.class),
@@ -364,7 +379,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         account: p.account_id,
         model: last.map_or(&p.model, |t| &t.facts.model_sent).clone(),
         client: p.client.clone(),
-        origin: p.origin.group(),
+        origin: p.origin.clone(),
         protocol: p.protocol,
     };
     let hour = Hour {
@@ -434,11 +449,11 @@ impl<'a> Inserts<'a> {
         Ok(Inserts {
             request: tx.cached(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,
-                 ?43)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42)",
             )?,
             attempt: tx.cached(
-                "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39)",
             )?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
@@ -491,7 +506,6 @@ impl<'a> Inserts<'a> {
             Value::Int(state_code(p.usage_state)),
             Value::Text(p.origin.name()),
             nonempty(&view.plugin),
-            view.replay_of.map_or(Value::Null, int),
             p.compact.map_or(Value::Null, |c| Value::Int(c.kind as i64)),
             p.compact.map_or(Value::Null, |c| int(c.before)),
             p.compact.map_or(Value::Null, |c| int(c.out)),
@@ -522,6 +536,26 @@ impl<'a> Inserts<'a> {
                 Value::Int(state_code(t.usage_state)),
                 Value::Int(t.protocol as i64),
                 t.official.as_deref().map_or(Value::Null, Value::Text),
+                Value::Text(if t.facts.transport == Transport::Sse { "sse" } else { "http" }),
+                optional(&t.facts.model_hdr),
+                optional(&t.facts.model_first),
+                optional(&t.facts.model_last),
+                optional(&t.facts.effort_sent),
+                optional(&t.facts.effort_reported),
+                optional(&t.facts.tier_sent),
+                optional(&t.facts.tier_reported),
+                t.facts.top_p_sent.map_or(Value::Null, Value::Real),
+                t.facts.top_p_reported.map_or(Value::Null, Value::Real),
+                maybe(t.facts.reasoning_tokens),
+                t.facts.cache_read.map_or(Value::Null, int),
+                optional(&t.facts.finish),
+                optional(&t.facts.fallback),
+                optional(&t.facts.safety),
+                optional(&t.facts.system_fingerprint),
+                optional(&t.facts.upstream_request_id),
+                Value::Int(t.facts.partial.into()),
+                // 位模式不变。0 是不知道。
+                if p.facts.prefix == 0 { Value::Null } else { Value::Int(p.facts.prefix as i64) },
             ])?;
         }
         if !keep_headers {
@@ -1111,6 +1145,18 @@ impl Writer {
                 self.keep(db, Some(&e));
             }
         }
+    }
+
+    /// 清理字典时记着用到哪些项的集合。`restart` 时换一个空的；缓存丢过就是 `None`。
+    pub(super) fn used_pairs(&mut self, db: &Db, restart: bool) -> Result<Option<&mut HashSet<i64>>, DbError> {
+        if restart {
+            let cache = match &mut self.cache {
+                Some(cache) => cache,
+                slot => slot.insert(Cache::load(db)?),
+            };
+            cache.used = Some(HashSet::new());
+        }
+        Ok(self.cache.as_mut().and_then(|cache| cache.used.as_mut()))
     }
 
     /// 字典表变了，下次写之前重读。

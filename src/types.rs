@@ -10,7 +10,7 @@ use crate::cost::CostState;
 use crate::plugins::Plugins;
 use crate::said::Said;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum Protocol {
@@ -133,8 +133,6 @@ pub struct RequestView {
     pub origin: String,
     /// 代发它的插件。别人发的是空的。
     pub plugin: String,
-    /// 重放的是哪个请求。
-    pub replay_of: Option<u64>,
     /// 用的哪个访问密钥。网关自己发的是空的。
     pub key: String,
     /// 客户端程序，取自 `user-agent`，去掉版本。没有写时为空。
@@ -176,6 +174,10 @@ pub struct ChannelView {
     pub enabled: bool,
     pub strategy: Strategy,
     pub sticky: bool,
+    /// 渠道自己写的值；空的是跟全局。
+    pub own_strategy: Option<Strategy>,
+    pub own_sticky: Option<bool>,
+    pub convert: std::collections::BTreeMap<Protocol, Option<Protocol>>,
     /// 代理里的密码已遮住。
     pub proxy: String,
     pub accounts: Vec<AccountView>,
@@ -706,8 +708,6 @@ pub enum Origin {
     Client,
     Plugin {
         plugin: Arc<str>,
-        /// 重放的是哪个请求。
-        replay_of: Option<u64>,
     },
     /// 看地址支持哪些接口。
     Probe,
@@ -733,19 +733,11 @@ impl Origin {
         matches!(self, Origin::Client)
     }
 
-    /// 代发它的插件和重放的请求。不是插件发的就是空的。
-    pub fn plugin(&self) -> (&str, Option<u64>) {
+    /// 代发它的插件。不是插件发的就是空的。
+    pub fn plugin(&self) -> &str {
         match self {
-            Origin::Plugin { plugin, replay_of } => (plugin, *replay_of),
-            _ => ("", None),
-        }
-    }
-
-    /// 汇总时用：不分重放的是哪个请求。
-    pub fn group(&self) -> Origin {
-        match self {
-            Origin::Plugin { plugin, .. } => Origin::Plugin { plugin: plugin.clone(), replay_of: None },
-            other => other.clone(),
+            Origin::Plugin { plugin } => plugin,
+            _ => "",
         }
     }
 }
@@ -1027,7 +1019,7 @@ pub struct HealthRow {
     pub rule: u8,
 }
 
-/// 日志保留多久、占多少磁盘。头的保留天数在 `ft-headers` 的设置里。
+/// 日志保留多久、占多少磁盘。头的保留天数在配置的 `[headers]` 里。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
@@ -1152,6 +1144,8 @@ pub enum LoginStatus {
         listening: bool,
         /// 要让用户知道的情况，比如哪个端口被占用。
         note: Option<Said>,
+        /// 设备码登录时要人输入的码。
+        code: Option<String>,
     },
     Done {
         account: u32,

@@ -227,8 +227,9 @@ pub(crate) async fn forward(
         return reject(log, StatusCode::NOT_FOUND, message);
     };
     let generates = generates(&req.path);
-    // 会话写在正文里，又要靠它在几个账号里选：只有这时等正文收完。
-    if !req.complete && req.facts.session == 0 && route.sticky() {
+    // 会话或强度写在正文里，又要靠它来选：只有这时等正文收完。
+    let needs_session = req.facts.session == 0 && route.sticky();
+    if !req.complete && (needs_session || (req.facts.effort.is_none() && route.by_effort())) {
         if let Err(unread) = read(&upload, &mut clock, |_| false).await {
             return cut_short(log, unread);
         }
@@ -452,7 +453,7 @@ impl Flow<'_> {
     async fn run(mut self) -> Response<Body> {
         let mut same: Option<(Pick, &'static str)> = None;
         let mut until = 0;
-        while self.sent < MAX_TRIES && Instant::now() < self.deadline() {
+        while self.sent < self.snapshot.config.max_tries && Instant::now() < self.deadline() {
             let (pick, why) = match same.take() {
                 Some(again) => again,
                 None => match self.choose().await {

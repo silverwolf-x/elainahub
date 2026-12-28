@@ -44,6 +44,8 @@ struct Vendor {
     usage: String,
     /// 推理接口的完整前缀。写死，配置改不了。
     api: Arc<str>,
+    /// 设备码接口的前缀，只有 Codex 有。
+    issuer: String,
 }
 
 /// 两家官方服务的地址。
@@ -66,6 +68,7 @@ pub(crate) fn endpoints() -> &'static Endpoints {
             token: token.into(),
             usage: usage.into(),
             api: api.into(),
+            issuer: token.trim_end_matches("/token").trim_end_matches("/oauth").into(),
         };
         let Some(base) = std::env::var_os(TEST_SWITCH) else {
             return Endpoints {
@@ -631,7 +634,7 @@ impl Logins {
         fields.extend(login.extra);
         let url = format!("{}?{}", vendor.authorize, query(&fields));
         let expires_at_ms = now_ms() + LOGIN_TIMEOUT.as_millis() as i64;
-        let status = LoginStatus::Waiting { url, expires_at_ms, listening: !sockets.is_empty(), note };
+        let status = LoginStatus::Waiting { url, expires_at_ms, listening: !sockets.is_empty(), note, code: None };
         let listener = (!sockets.is_empty()).then(|| {
             let (flows, ticket, language) = (self.0.clone(), ticket.clone(), language.to_owned());
             tokio::spawn(async move {
@@ -662,6 +665,65 @@ impl Logins {
             redeeming.await.map_err(|e| Said::new("login.redeem_crashed").with("detail", e.to_string()))?;
         }
         self.status(ticket).ok_or_else(|| Said::new("login.replaced"))
+    }
+
+    /// 把进行中的 Codex 登录换成设备码：人在任何设备上打开网页输码，这里按间隔去问。
+    /// 接口和参数照 CLIProxyAPI 的 sdk/auth/codex_device.go。
+    pub async fn device(&self, ticket: &str) -> Result<LoginStatus, Said> {
+        let client = {
+            let flows = lock(&self.0);
+            let flow = flows.iter().find(|f| f.ticket == ticket).ok_or_else(|| Said::new("login.gone"))?;
+            if flow.kind != AccountKind::Codex {
+                return Err(Said::new("login.not_needed"));
+            }
+            flow.redeem.as_ref().ok_or_else(|| Said::new("login.ended"))?.client.clone()
+        };
+        let issuer = &endpoints().codex.issuer;
+        let failed = |why: Said| Said::new("login.redeem_failed").with("why", why);
+        let body = serde_json::json!({ "client_id": CODEX.client }).to_string();
+        let reply = post_json(&client, &format!("{issuer}/api/accounts/deviceauth/usercode"), body).await;
+        let reply = reply.map_err(|e| failed(e.why()))?;
+        if !(200..300).contains(&reply.status) {
+            return Err(failed(describe(reply.status, &error_code(&reply.body))));
+        }
+        let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+        let id = body["device_auth_id"].as_str().unwrap_or_default().to_owned();
+        let code = body["user_code"].as_str().or_else(|| body["usercode"].as_str()).unwrap_or_default().to_owned();
+        if id.is_empty() || code.is_empty() {
+            return Err(failed(Said::new("login.token_unreadable")));
+        }
+        // 上游把间隔写成字符串或数字，没写按 5 秒。
+        let interval = &body["interval"];
+        let interval = interval.as_u64().or_else(|| interval.as_str()?.trim().parse().ok()).filter(|s| *s > 0).unwrap_or(5);
+        let mut flows = lock(&self.0);
+        let flow = flows.iter_mut().find(|f| f.ticket == ticket).ok_or_else(|| Said::new("login.replaced"))?;
+        let redeem = flow.redeem.take().ok_or_else(|| Said::new("login.ended"))?;
+        if let Some(listener) = flow.listener.take() {
+            listener.abort();
+        }
+        flow.expires_at_ms = now_ms() + LOGIN_TIMEOUT.as_millis() as i64;
+        flow.status = LoginStatus::Waiting {
+            url: format!("{issuer}/codex/device"),
+            expires_at_ms: flow.expires_at_ms,
+            listening: false,
+            note: None,
+            code: Some(code.clone()),
+        };
+        let (flows_kept, ticket) = (self.0.clone(), ticket.to_owned());
+        flow.listener = Some(tokio::spawn(async move {
+            let polled = poll_device(redeem, id, code, Duration::from_secs(interval));
+            let status = match tokio::time::timeout(LOGIN_TIMEOUT, polled).await {
+                Ok(Ok(account)) => LoginStatus::Done { account },
+                Ok(Err(reason)) => LoginStatus::Failed { reason },
+                Err(_) => LoginStatus::Failed {
+                    reason: Said::new("login.timed_out").with("minutes", LOGIN_TIMEOUT.as_secs() / 60),
+                },
+            };
+            if let Some(flow) = lock(&flows_kept).iter_mut().find(|f| f.ticket == ticket) {
+                flow.status = status;
+            }
+        }));
+        Ok(flow.status.clone())
     }
 
     pub fn cancel(&self, ticket: &str) {
@@ -711,7 +773,7 @@ fn accept(flows: &Flows, ticket: &str, answer: Answer) -> Result<Option<JoinHand
     }
     let (flows, ticket, kind, state) = (flows.clone(), ticket.to_owned(), flow.kind, answer.state);
     Ok(Some(tokio::spawn(async move {
-        let status = match exchange(kind, redeem, &code, &state).await {
+        let status = match exchange(kind, redeem, &code, &state, None).await {
             Ok(account) => LoginStatus::Done { account },
             Err(reason) => LoginStatus::Failed { reason },
         };
@@ -724,13 +786,50 @@ fn accept(flows: &Flows, ticket: &str, answer: Answer) -> Result<Option<JoinHand
     })))
 }
 
-async fn exchange(kind: AccountKind, redeem: Redeem, code: &str, state: &str) -> Result<u32, Said> {
+async fn post_json(client: &HttpClient, url: &str, body: String) -> Result<Reply, Unanswered> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    call(client, Method::POST, url, headers, body).await
+}
+
+/// 没输码时上游回 403 或 404，接着等。输完码给授权码和校验串，照常换令牌。
+async fn poll_device(mut redeem: Redeem, id: String, code: String, interval: Duration) -> Result<u32, Said> {
+    let issuer = &endpoints().codex.issuer;
+    let url = format!("{issuer}/api/accounts/deviceauth/token");
+    let body = serde_json::json!({ "device_auth_id": id, "user_code": code }).to_string();
+    let failed = |why: Said| Said::new("login.redeem_failed").with("why", why);
+    loop {
+        tokio::time::sleep(interval).await;
+        let reply = post_json(&redeem.client, &url, body.clone()).await.map_err(|e| failed(e.why()))?;
+        if matches!(reply.status, 403 | 404) {
+            continue;
+        }
+        if !(200..300).contains(&reply.status) {
+            return Err(failed(describe(reply.status, &error_code(&reply.body))));
+        }
+        let got: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+        let (Some(grant), Some(verifier)) = (got["authorization_code"].as_str(), got["code_verifier"].as_str()) else {
+            return Err(failed(Said::new("login.token_unreadable")));
+        };
+        redeem.verifier = verifier.to_owned();
+        let redirect = format!("{issuer}/deviceauth/callback");
+        return exchange(AccountKind::Codex, redeem, grant, "", Some(&redirect)).await;
+    }
+}
+
+async fn exchange(
+    kind: AccountKind,
+    redeem: Redeem,
+    code: &str,
+    state: &str,
+    redirect: Option<&str>,
+) -> Result<u32, Said> {
     let (login, vendor) = login(kind).ok_or_else(|| Said::new("login.not_needed"))?;
     let mut fields = vec![
         ("grant_type", "authorization_code"),
         ("client_id", login.client),
         ("code", code),
-        ("redirect_uri", login.redirect),
+        ("redirect_uri", redirect.unwrap_or(login.redirect)),
         ("code_verifier", redeem.verifier.as_str()),
     ];
     if kind == AccountKind::Claude {

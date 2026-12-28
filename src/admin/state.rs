@@ -10,7 +10,7 @@ use crate::discover;
 use crate::route::bare;
 use crate::types::{ChannelView, Secret};
 use crate::upstream::mask_proxy;
-use crate::{App, Snapshot, sqlite};
+use crate::{App, Snapshot};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
     let accounts = app.pool.views(channel.id);
@@ -20,6 +20,9 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         enabled: channel.enabled,
         strategy: channel.strategy,
         sticky: channel.sticky,
+        own_strategy: channel.own_strategy,
+        own_sticky: channel.own_sticky,
+        convert: channel.convert.clone(),
         proxy: mask_proxy(&channel.proxy),
         discovery: channel.discovery.clone(),
         aliases: channel.aliases.clone(),
@@ -60,7 +63,10 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
     for channel in &snapshot.config.channels {
         for model in channel.discovery.models.iter().map(|model| bare(model)) {
             match index.find(model) {
-                Some(at) => members[at].push(json!({ "channel_id": channel.id, "model": model })),
+                Some(at) => {
+                    let effort = index.effort(model);
+                    members[at].push(json!({ "channel_id": channel.id, "model": model, "effort": effort }));
+                }
                 None => {
                     loose.entry(model).or_default().insert(channel.id);
                 }
@@ -81,7 +87,10 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
         })
     });
     let unnamed = loose.into_iter().map(
-        |(model, channel_ids)| json!({ "model": model, "channel_ids": channel_ids, "enabled": !index.is_off(model) }),
+        |(model, channel_ids)| {
+            let (enabled, unsplit) = (!index.is_off(model), index.is_unsplit(model));
+            json!({ "model": model, "channel_ids": channel_ids, "enabled": enabled, "unsplit": unsplit })
+        },
     );
     (names.collect(), unnamed.collect())
 }
@@ -124,10 +133,11 @@ pub(super) fn state(app: &App) -> Value {
         "sticky_minutes": config.sticky_minutes,
         "quota_percent": config.quota_percent,
         "retry_empty": config.retry_empty,
+        "max_tries": config.max_tries,
+        "strategy": config.strategy,
+        "sticky": config.sticky,
         "close_to_tray": config.close_to_tray,
         "storage": config.storage,
-        "uptime_s": app.started.elapsed().as_secs(),
-        "sqlite": sqlite::version(),
         "data_dir": app.data_dir.display().to_string(),
         "presets": discover::presets().iter().map(preset).collect::<Vec<_>>(),
         "channels": channels,
@@ -136,7 +146,6 @@ pub(super) fn state(app: &App) -> Value {
         "names": names,
         "unnamed": unnamed,
         "plugins": app.snapshot().plugins.listed(),
-        "plugins_paused": app.snapshot().plugins.paused(),
         "banners": app.notices.list(),
     });
     if let (Some(all), Value::Object(totals)) = (state.as_object_mut(), totals(app)) {

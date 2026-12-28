@@ -39,6 +39,8 @@ enum Step {
     Trim,
     Unbilled,
     Pairs,
+    /// 扫到了这个键，一次读一块头。
+    Sweep(i64),
     Vacuum,
     Finish,
 }
@@ -151,12 +153,15 @@ fn delete_details(db: &Db, before: i64) -> Result<Option<(i64, i64)>, DbError> {
     })
 }
 
-/// 删掉不再有行引用的字典项。O(头的总字节 + 字典项数)。
-fn drop_unused_pairs(db: &Db) -> Result<(), DbError> {
-    let mut used = HashSet::new();
-    let mut rows = db.prepare("SELECT req, res, stream FROM headers")?;
+/// 记下键大于 `after` 的一块头用到的字典项。返回这块最后的键，扫完了是 `None`。O(这块头的字节)。
+fn mark_pairs(db: &Db, after: i64, used: &mut HashSet<i64>) -> Result<Option<i64>, DbError> {
+    let mut rows = db.prepare("SELECT key, req, res, stream FROM headers WHERE key > ?1 ORDER BY key LIMIT ?2")?;
+    rows.bind(&[Value::Int(after), Value::Int(CHUNK)])?;
+    let (mut last, mut seen) = (after, 0);
     while rows.step()? {
-        for at in 0..3 {
+        last = rows.int(0);
+        seen += 1;
+        for at in 1..4 {
             if let Value::Blob(blob) = rows.column(at) {
                 each_pair(blob, |id, _, _| {
                     used.insert(id);
@@ -164,7 +169,11 @@ fn drop_unused_pairs(db: &Db) -> Result<(), DbError> {
             }
         }
     }
-    drop(rows);
+    Ok((seen == CHUNK).then_some(last))
+}
+
+/// 删掉没用到的字典项。O(字典项数)。
+fn delete_pairs(db: &Db, used: &HashSet<i64>) -> Result<(), DbError> {
     let all = db.rows("SELECT id FROM header_pair", &[], |r| r.int(0))?;
     db.transaction(|tx| {
         let mut delete = tx.prepare("DELETE FROM header_pair WHERE id = ?1")?;
@@ -256,13 +265,23 @@ impl Writer {
             Step::Pairs => {
                 let last = meta(db, "pairs_ms")?.unwrap_or(0);
                 let many = db.int("SELECT count(*) FROM header_pair", &[])? > MIN_PAIRS;
-                if self.cleaner.forced || (many && (now - last).abs() >= DAY_MS) {
-                    self.forget_cache();
-                    drop_unused_pairs(db)?;
-                    set_meta(db, "pairs_ms", Some(now))?;
-                }
-                Step::Vacuum
+                let due = self.cleaner.forced || (many && (now - last).abs() >= DAY_MS);
+                if due { Step::Sweep(i64::MIN) } else { Step::Vacuum }
             }
+            // 块之间照常写记录，写线程把新行用到的项记进同一个集合，删的时候不会误删。
+            Step::Sweep(after) => match self.used_pairs(db, after == i64::MIN)? {
+                // 中途缓存丢过，记下的不全，从头扫。
+                None => Step::Sweep(i64::MIN),
+                Some(used) => match mark_pairs(db, after, used)? {
+                    Some(last) => Step::Sweep(last),
+                    None => {
+                        delete_pairs(db, used)?;
+                        self.forget_cache();
+                        set_meta(db, "pairs_ms", Some(now))?;
+                        Step::Vacuum
+                    }
+                },
+            },
             Step::Vacuum => {
                 let spare = if self.cleaner.forced || self.cleaner.trimmed { 0 } else { SPARE_PAGES };
                 let free = db.int("PRAGMA freelist_count", &[])?;

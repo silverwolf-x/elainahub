@@ -13,7 +13,6 @@ mod ffi {
 
     #[link(name = "winsqlite3", kind = "raw-dylib")]
     unsafe extern "system" {
-        pub fn sqlite3_libversion() -> *const c_char;
         pub fn sqlite3_open_v2(path: *const c_char, db: *mut *mut c_void, flags: c_int, vfs: *const c_char) -> c_int;
         pub fn sqlite3_close_v2(db: *mut c_void) -> c_int;
         pub fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
@@ -119,11 +118,6 @@ pub enum Value<'a> {
     Real(f64),
     Text(&'a str),
     Blob(&'a [u8]),
-}
-
-pub fn version() -> &'static str {
-    // SAFETY: the function returns a static NUL-terminated ASCII string.
-    unsafe { CStr::from_ptr(ffi::sqlite3_libversion()) }.to_str().unwrap_or("未知")
 }
 
 pub struct Db {

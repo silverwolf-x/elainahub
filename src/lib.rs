@@ -24,6 +24,7 @@ pub mod said;
 pub mod scan;
 pub mod secrets;
 pub mod server;
+mod sites;
 pub mod sqlite;
 mod sticky;
 pub mod store;
@@ -164,6 +165,7 @@ pub(crate) struct App {
     pub(crate) updates: update::Updates,
     pub(crate) notices: Arc<Notices>,
     pub(crate) live: Live,
+    pub(crate) flights: admin::live::Flights,
     /// 配置变了，看看有没有渠道还没探测过。
     changed: Notify,
     /// 还没检测完的渠道。
@@ -175,7 +177,6 @@ pub(crate) struct App {
     panel: OnceLock<PanelDo>,
     /// 打开管理页和托盘面板用的一次性口令，和发出的时间。
     tickets: Mutex<Vec<(String, Instant)>>,
-    pub(crate) started: Instant,
     /// 实际监听的地址。端口被占时和配置里的不同。
     pub(crate) addr: SocketAddr,
 }
@@ -516,13 +517,13 @@ impl Gateway {
             updates: update::Updates::default(),
             notices,
             live: Live::default(),
+            flights: Default::default(),
             changed: Notify::new(),
             checks: Mutex::default(),
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),
             tickets: Mutex::default(),
-            started: Instant::now(),
             addr,
         });
         let (stop, stopped) = watch::channel(false);
@@ -595,25 +596,4 @@ impl Gateway {
         runtime.shutdown_timeout(Duration::from_secs(1));
         app.store.close();
     }
-}
-
-// tests/ 并进库的测试程序：本仓库的代码只编一遍，只链接一个程序。
-// 运行时让每个测试各占一个进程，accounts 会改环境变量。
-#[cfg(test)]
-extern crate self as elainahub;
-#[cfg(test)]
-#[path = "../tests"]
-mod it {
-    /// 测试把数据写在这里：测试程序旁边的 tmp 目录。程序是在别的机器上编的，不能用编译时的路径。
-    fn tmp() -> std::path::PathBuf {
-        let dir = std::env::current_exe().expect("exe").with_file_name("tmp");
-        std::fs::create_dir_all(&dir).expect("tmp");
-        dir
-    }
-
-    mod accounts;
-    mod config;
-    mod cost;
-    mod flow;
-    mod plugin;
 }

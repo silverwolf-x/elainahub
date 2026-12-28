@@ -225,7 +225,7 @@ impl Queue {
             account: last.map_or(0, |t| t.account_id),
             model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
             client: r.req.client.clone(),
-            origin: r.origin.group(),
+            origin: r.origin.clone(),
             protocol: r.req.protocol,
         };
         let bad = failed(r.status, r.outcome);
@@ -331,6 +331,7 @@ impl Store {
 
     /// 启动时和每次改配置后调用。新插件的表随即建好，不等第一个请求。
     pub fn configure(&self, storage: StorageConfig, headers: HeaderRules, plugins: Arc<Plugins>) {
+        self.shared.secrets.keep_for(storage.detail_days.max(headers.keep_days));
         lock(&self.shared.queue).settings = Some(Settings { storage, headers, plugins });
         self.shared.wake.notify_one();
     }

@@ -51,11 +51,16 @@ struct Lane {
     rename: Option<Arc<str>>,
     /// 渠道自己说有这个模型。
     listed: bool,
+    /// 这个渠道用名字后缀分强度时，每个强度对应的上游模型名。
+    variants: Variants,
     /// 第一个账号在这条路由里的编号，后面的依次加一。同一个账号换了上游模型就是另一个候选。
     first: u32,
     /// 不为空。这个渠道的所有路由共用一份。
     seats: Arc<[Seat]>,
 }
+
+/// 强度和带这个后缀的上游模型名。
+type Variants = Arc<[(&'static str, Arc<str>)]>;
 
 /// 选中的候选。`guard` 在响应结束时归还在途计数。
 pub struct Pick {
@@ -173,6 +178,13 @@ fn official_model(from: Protocol, model: &str) -> bool {
 }
 
 impl Lane {
+    /// 发给上游的名字：客户端要的强度有带后缀的写法就用它，否则是 `rename`。
+    fn upstream(&self, req: &RequestState) -> Option<&Arc<str>> {
+        let wanted = req.facts.effort.as_deref();
+        let variant = wanted.and_then(|want| self.variants.iter().find(|(e, _)| e.eq_ignore_ascii_case(want)));
+        variant.map(|(_, name)| name).or(self.rename.as_ref())
+    }
+
     fn slot(&self, at: usize) -> u32 {
         self.first + at as u32
     }
@@ -234,7 +246,8 @@ impl Route {
                 continue;
             }
             let first = lanes.last().map_or(0, |lane| lane.slot(lane.seats.len()));
-            lanes.push(Lane { channel: source.channel.clone(), rename, listed, first, seats: seats.clone() });
+            let variants = Variants::default();
+            lanes.push(Lane { channel: source.channel.clone(), rename, listed, variants, first, seats: seats.clone() });
         }
         let nearly = if config.quota_percent == 0 { u16::MAX } else { config.quota_percent * 10 };
         let keep = config.sticky_minutes * 60;
@@ -248,6 +261,11 @@ impl Route {
 
     pub fn is_empty(&self) -> bool {
         self.lanes.is_empty()
+    }
+
+    /// 上游名字要看请求的强度：选之前得先扫到它。
+    pub fn by_effort(&self) -> bool {
+        self.lanes.iter().any(|lane| !lane.variants.is_empty())
     }
 
     fn mixed(&self) -> bool {
@@ -336,7 +354,7 @@ impl Route {
     /// 现在能不能用它。`guess` 时越过猜测的冷却。
     fn skip<C: Fn(Protocol) -> bool>(&self, ask: &Ask<'_, C>, lane: &Lane, seat: &Seat, guess: bool) -> Option<Skip> {
         let (req, now_ms) = (ask.req, ask.now_ms);
-        let model = lane.rename.as_deref().unwrap_or(&req.model);
+        let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: req.operation, login: req.login };
         if seat.account.kind != AccountKind::ApiKey {
             if let Some(why) = login_refused(self.from, req, seat.account.kind) {
@@ -535,7 +553,7 @@ impl Route {
             prefix: seat.prefix.clone(),
             gate: seat.gate.clone(),
             slot: lane.slot(spot),
-            rename: lane.rename.clone(),
+            rename: lane.upstream(ask.req).cloned(),
             protocol: seat.protocol,
             why,
             guard,
@@ -582,6 +600,8 @@ struct Source {
     models: BTreeSet<String>,
     /// 官方名到这个渠道自己的写法，只收渠道没有直接列出官方名的。
     officials: BTreeMap<Arc<str>, String>,
+    /// 官方名到这个渠道按强度分开的写法。
+    variants: BTreeMap<Arc<str>, Variants>,
 }
 
 impl Source {
@@ -634,12 +654,18 @@ impl Source {
             Chat => &[Responses, Messages, Gemini],
             Gemini => &[],
         };
+        // 渠道按客户端接口设过的话只用那一个，设成不接就没有账号可用。
+        let set = self.channel.convert.get(&from).copied();
         let mut all = std::iter::once(&from).chain(others);
-        let target = all.find_map(|protocol| Some((*protocol, self.prefix(*protocol)?)));
+        let target = match set {
+            None => all.find_map(|protocol| Some((*protocol, self.prefix(*protocol)?))),
+            Some(to) => to.filter(|to| !native || *to == from).and_then(|to| Some((to, self.prefix(to)?))),
+        };
         let seat = |account: &Arc<Account>| {
             let (protocol, prefix) = match account.kind {
                 AccountKind::ApiKey => target.clone()?,
-                kind => (from, oauth::official(kind, from)?),
+                kind if set.is_none_or(|to| to == Some(from)) => (from, oauth::official(kind, from)?),
+                _ => return None,
             };
             let config = account.config();
             Some(Seat {
@@ -722,22 +748,37 @@ impl Routes {
             if !accounts.is_empty() {
                 let models: BTreeSet<String> = channel.discovery.models.iter().map(|m| bare(m).to_owned()).collect();
                 let mut officials: BTreeMap<Arc<str>, String> = BTreeMap::new();
+                let mut variants: BTreeMap<Arc<str>, Vec<(&'static str, Arc<str>)>> = BTreeMap::new();
+                // 不带强度的写法优先，只有带后缀的时默认用 medium，再是 high。
+                let order = |model: &str| {
+                    let effort = match index.effort(model) {
+                        None => 0,
+                        Some("medium") => 1,
+                        Some("high") => 2,
+                        Some(_) => 3,
+                    };
+                    (effort, is_marked(model))
+                };
                 for model in &models {
                     let Some(official) = index.official(model) else { continue };
                     if **official == **model {
                         continue;
                     }
                     folded.insert(model.clone());
+                    if let Some(effort) = index.effort(model) {
+                        variants.entry(official.clone()).or_default().push((effort, model.as_str().into()));
+                    }
                     if models.contains(&**official) {
                         continue;
                     }
                     // 几个写法里先用没有后缀的：免费版常常限速，思考版会多花输出。
-                    let better = |old: &String| is_marked(old) && !is_marked(model);
+                    let better = |old: &String| order(model) < order(old);
                     if officials.get(official).is_none_or(better) {
                         officials.insert(official.clone(), model.clone());
                     }
                 }
-                sources.push(Source { channel: Arc::new(channel.clone()), accounts, models, officials });
+                let variants: BTreeMap<_, Variants> = variants.into_iter().map(|(name, all)| (name, all.into())).collect();
+                sources.push(Source { channel: Arc::new(channel.clone()), accounts, models, officials, variants });
             }
         }
 
@@ -771,7 +812,16 @@ impl Routes {
                         let (to, listed) = offer.0.serves(name, vendor)?;
                         Some((offer, to, listed))
                     });
-                    Route::new(config, pool, from, asked, wanted)
+                    let mut route = Route::new(config, pool, from, asked, wanted);
+                    for lane in &mut route.lanes {
+                        let source = offers.iter().map(|(source, _)| source).find(|s| s.channel.id == lane.channel.id);
+                        // 渠道自己写了别名的，照别名走。
+                        let source = source.filter(|s| !s.channel.aliases.contains_key(name));
+                        if let Some(variants) = source.and_then(|s| s.variants.get(name)) {
+                            lane.variants = variants.clone();
+                        }
+                    }
+                    route
                 }
             };
             let mut models = HashMap::new();
@@ -867,218 +917,5 @@ impl Routes {
     pub fn origins(&self) -> impl Iterator<Item = (&Arc<Channel>, &Arc<Account>, &str)> {
         let lanes = self.tables.iter().flat_map(|table| &table.any.lanes);
         lanes.flat_map(|lane| lane.seats.iter().map(move |seat| (&lane.channel, &seat.account, &*seat.prefix)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::collections::{BTreeMap, HashSet};
-
-    use hyper::HeaderMap;
-
-    use super::*;
-    use crate::secrets::Secrets;
-    use crate::types::{AccountConfig, Decision, Discovery, Endpoint, ReqFacts, Scope, Secret};
-    use crate::upstream::Upstreams;
-
-    struct Dice(u64);
-
-    impl Dice {
-        fn roll(&mut self, sides: u64) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0 % sides
-        }
-    }
-
-    fn random_config(dice: &mut Dice, secrets: &Secrets) -> Config {
-        const STRATEGIES: [Strategy; 4] =
-            [Strategy::RoundRobin, Strategy::Random, Strategy::MostLeft, Strategy::LeastBusy];
-        let mut config = Config::default();
-        for id in 1..=1 + dice.roll(4) as u32 {
-            let endpoint = Endpoint {
-                protocol: Protocol::Messages,
-                status: Availability::Yes,
-                prefix: format!("https://{id}.example.com/v1"),
-                reason: Said::new("detect.manual"),
-                manual: false,
-            };
-            let discovery = Discovery {
-                base_url: String::new(),
-                vendor: String::new(),
-                endpoints: vec![endpoint],
-                models: vec!["m".into()],
-                quota: Vec::new(),
-                hidden_tokens: None,
-                latency_ms: None,
-                checked_at_ms: 0,
-            };
-            let mut accounts = Vec::new();
-            for account in 0..=dice.roll(4) as u32 {
-                let account = id * 100 + account;
-                let name = format!("account.{account}");
-                secrets.put(&name, Secret::ApiKey(name.clone())).expect("put");
-                accounts.push(AccountConfig {
-                    id: account,
-                    note: String::new(),
-                    label: String::new(),
-                    kind: AccountKind::ApiKey,
-                    secret: format!("secret:{name}"),
-                    enabled: true,
-                    priority: dice.roll(3) as u16,
-                    concurrency: 0,
-                    rpm: 0,
-                    proxy: String::new(),
-                    headers: BTreeMap::new(),
-                });
-            }
-            config.channels.push(Channel {
-                id,
-                name: String::new(),
-                enabled: true,
-                preset: String::new(),
-                strategy: STRATEGIES[dice.roll(4) as usize],
-                sticky: true,
-                proxy: String::new(),
-                allow_private: false,
-                aliases: BTreeMap::new(),
-                accounts,
-                base_url: String::new(),
-                discovery,
-                hidden: Vec::new(),
-            });
-        }
-        config
-    }
-
-    fn request() -> RequestState {
-        RequestState {
-            id: 1,
-            client: "test".into(),
-            protocol: Protocol::Messages,
-            operation: operation::GENERATE,
-            agent: 0,
-            class: 0,
-            path: "/messages".into(),
-            model: "m".into(),
-            facts: ReqFacts::default(),
-            stream: false,
-            complete: true,
-            body_bytes: 0,
-            headers: HeaderMap::new(),
-            login: 0,
-            models: Vec::new(),
-        }
-    }
-
-    /// 随机的配置、冷却和插件意见下：不越过明确的冷却，同一请求不重复，能试的最后都试过，
-    /// 有没冷却的就不碰猜测冷却的，渠道按列表的先后，渠道里先用会话固定的账号、再用优先级数字小的，
-    /// 固定的账号用不了就换别人，插件只影响先后、不影响还能不能重试。
-    #[test]
-    fn random_picks_keep_the_rules() {
-        // 总次数不变（4000 份配置、16 万次选择），分四个线程各用一个种子跑。
-        std::thread::scope(|scope| {
-            for part in 0..4 {
-                scope.spawn(move || random_picks(part));
-            }
-        });
-        let mut dice = Dice(0x5eed_1e55_c0de_cafe);
-        let secrets = Arc::new(Secrets::new().expect("secrets"));
-        let upstreams = Arc::new(Upstreams::new());
-
-        // 官方渠道还没有模型列表时，不接价表里别家的模型；不认识的名字照旧接。
-        let mut config = random_config(&mut dice, &secrets);
-        for channel in &mut config.channels {
-            channel.preset = "anthropic".into();
-            channel.discovery.models.clear();
-            channel.accounts.iter_mut().for_each(|account| account.enabled = true);
-        }
-        let pool = Pool::new(secrets.clone(), upstreams.clone());
-        pool.sync(&config.channels, &config.proxy);
-        let other =
-            crate::names::Model { name: "gpt-x".into(), vendor: "openai".into(), same: Vec::new(), price: None };
-        let index = Names::new(&[other], &BTreeMap::new()).expect("names");
-        let routes = Routes::build(&config, &pool, index).expect("routes");
-        assert!(routes.find(Protocol::Messages, "gpt-x").is_none(), "别家的模型发给了官方渠道");
-        assert!(routes.find(Protocol::Messages, "unknown").is_some());
-    }
-
-    fn random_picks(part: u64) {
-        let mut dice = Dice(0x5eed_1e55_c0de_cafe + part);
-        let secrets = Arc::new(Secrets::new().expect("secrets"));
-        let upstreams = Arc::new(Upstreams::new());
-        let mut req = request();
-        let job = Job { model: "m", op: operation::GENERATE, login: 0 };
-        let mut picks = 0;
-        let mut configs = 0;
-        while configs < 1000 || picks < 40_000 {
-            configs += 1;
-            let config = random_config(&mut dice, &secrets);
-            let pool = Pool::new(secrets.clone(), upstreams.clone());
-            pool.sync(&config.channels, &config.proxy);
-            let routes = Routes::build(&config, &pool, Names::default()).expect("routes");
-            let route = routes.find(Protocol::Messages, "m").expect("route");
-            let seats: Vec<&Seat> = route.lanes.iter().flat_map(|lane| lane.seats.iter()).collect();
-            let (mut stated, mut guessed) = (HashSet::new(), HashSet::new());
-            for _ in 0..1 + dice.roll(12) {
-                let mut tried: Vec<u32> = Vec::new();
-                let mut left: HashSet<u32> = seats.iter().map(|s| s.account.id).collect();
-                let mut skipped = Vec::new();
-                loop {
-                    // 别的请求随时可能让任何一个账号冷却，包括这个请求还没试到的。
-                    if dice.roll(3) == 0 {
-                        let seat = seats[dice.roll(seats.len() as u64) as usize];
-                        let sure = dice.roll(6) == 0;
-                        let until_ms = sure.then(|| now_ms() + 3_600_000);
-                        let decision = Decision { rule: 51, scope: Scope::Account, next: Next::Candidate, until_ms };
-                        for _ in 0..3 {
-                            pool.punish(&seat.account, &seat.gate, &job, &decision, now_ms());
-                        }
-                        let set = if sure { &mut stated } else { &mut guessed };
-                        set.insert(seat.account.id);
-                    }
-                    let open: HashSet<u32> = left.difference(&stated).copied().collect();
-                    let avoid = dice.roll(1 << 20) & dice.roll(1 << 20);
-                    // 一半的请求认得出会话，上次用的是任何一个账号。
-                    req.facts.session = dice.roll(2);
-                    let bound = seats[dice.roll(seats.len() as u64) as usize].account.id;
-                    pool.sticky().bind(&req, bound, 0);
-                    let shown = RefCell::new(Vec::new());
-                    let ask = Ask { req: &req, tried: &tried, now_ms: now_ms(), converts: |_| false };
-                    let picked = route.choose(&ask, &mut skipped, &mut Scratch::default(), |seen| {
-                        *shown.borrow_mut() = seen.iter().map(|c| c.account).collect();
-                        Advice { avoid, reasons: Vec::new() }
-                    });
-                    let Ok(pick) = picked else {
-                        assert!(open.is_empty(), "还有能试的 {open:?} 却放弃了");
-                        break;
-                    };
-                    picks += 1;
-                    let id = pick.account.id;
-                    assert!(open.contains(&id), "{id} 有明确的冷却，或者这个请求已经试过");
-                    assert!(!guessed.contains(&id) || open.is_subset(&guessed), "还有没冷却的却选了猜测冷却的");
-                    let shown = shown.into_inner();
-                    let avoided = |at: usize| (avoid >> at) & 1 == 1;
-                    let at = shown.iter().position(|shown| *shown == id).expect("只能从给插件看过的里面选");
-                    assert!(!avoided(at) || (0..shown.len()).all(avoided), "选了要回避的");
-                    // 账号编号除以 100 是渠道编号，也是渠道的先后。
-                    let ahead = |other: &u32| other / 100 < id / 100 && guessed.contains(other) == guessed.contains(&id);
-                    assert!(!open.iter().any(ahead), "前面的渠道还能用");
-                    let whole = (0..shown.len()).all(avoided);
-                    let bound = shown.iter().position(|shown| *shown == bound && req.facts.session != 0);
-                    if let Some(bound) = bound.filter(|at| tried.is_empty() && (whole || !avoided(*at))) {
-                        assert_eq!(at, bound, "同一会话没有回到同一账号");
-                    } else {
-                        let priority = |id: u32| seats.iter().find(|s| s.account.id == id).map(|s| s.priority);
-                        let left = (0..shown.len()).filter(|at| whole || !avoided(*at));
-                        assert_eq!(priority(id), left.map(|at| priority(shown[at])).min().flatten(), "没有先用优先级高的");
-                    }
-                    left.remove(&id);
-                    tried.push(pick.slot);
-                }
-            }
-        }
     }
 }

@@ -20,7 +20,7 @@ use crate::now_ms;
 use crate::redact::HeaderRules;
 use crate::said::Said;
 use crate::secrets::hex;
-use crate::types::{AccountConfig, Discovery, HiddenCheck, StorageConfig, Strategy};
+use crate::types::{AccountConfig, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy};
 
 /// 一个渠道的发现缓存。
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -65,6 +65,28 @@ pub struct ClientConfig {
     pub role: Role,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteKind {
+    NewApi,
+    Sub2api,
+}
+
+/// 一个导入过的 new-api 或 sub2api 站点。
+#[derive(Clone, Debug)]
+pub struct SiteConfig {
+    pub id: u32,
+    pub kind: SiteKind,
+    pub base_url: String,
+    /// 账号或邮箱。空着时 `secret` 是访问令牌。
+    pub user: String,
+    pub user_id: Option<u64>,
+    /// `secret:名字`，密码或访问令牌。
+    pub secret: String,
+    /// 分组名对渠道编号。
+    pub groups: BTreeMap<String, u32>,
+}
+
 /// 一个渠道，配置文件里叫 `upstream`。
 #[derive(Clone, Debug)]
 pub struct Channel {
@@ -76,6 +98,11 @@ pub struct Channel {
     pub strategy: Strategy,
     /// 同一会话尽量回到同一账号。
     pub sticky: bool,
+    /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
+    pub own_strategy: Option<Strategy>,
+    pub own_sticky: Option<bool>,
+    /// 按客户端接口设的转换：没写是自动，`None` 是不接，写了就只用那个上游接口（和客户端相同即原样）。
+    pub convert: BTreeMap<Protocol, Option<Protocol>>,
     pub proxy: String,
     pub allow_private: bool,
     pub aliases: BTreeMap<String, String>,
@@ -108,6 +135,8 @@ pub struct NameConfig {
     /// 匹配整个干净的名字。`None` 沿用默认规则。
     pub pattern: Option<String>,
     pub enabled: bool,
+    /// 名字末尾的强度要不要拆出来，默认拆。
+    pub split: bool,
 }
 
 /// 更新查哪一类版本。
@@ -163,9 +192,16 @@ pub struct Config {
     pub quota_percent: u16,
     /// 回复是空的就换一家重试，会再收一次费。
     pub retry_empty: bool,
+    /// 一个请求最多发给上游几次。
+    pub max_tries: usize,
+    /// 渠道没写时用的账号挑法和粘性。
+    pub strategy: Strategy,
+    pub sticky: bool,
     pub close_to_tray: bool,
     pub next_id: u32,
     pub clients: Vec<ClientConfig>,
+    /// 整站导入过的站点。
+    pub sites: Vec<SiteConfig>,
     /// 照文件里的先后，前面的先用。
     pub channels: Vec<Channel>,
     pub models: Vec<ModelConfig>,
@@ -173,7 +209,7 @@ pub struct Config {
     pub features: BTreeMap<String, FeatureConfig>,
     pub storage: StorageConfig,
     pub update: UpdateConfig,
-    /// 从 `[feature.ft-headers]` 读出来的规则。
+    /// 存哪些请求头和响应头、存多久。
     pub headers: HeaderRules,
 }
 
@@ -189,9 +225,13 @@ impl Default for Config {
             sticky_minutes: 60,
             quota_percent: 95,
             retry_empty: false,
+            max_tries: crate::route::MAX_TRIES,
+            strategy: Strategy::default(),
+            sticky: true,
             close_to_tray: false,
             next_id: 1,
             clients: Vec::new(),
+            sites: Vec::new(),
             channels: Vec::new(),
             models: Vec::new(),
             names: BTreeMap::new(),

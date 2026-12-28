@@ -19,6 +19,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::App;
 use crate::accounts::{Account, Job};
+use crate::admin::live::Flight;
 use crate::plugins::{Conversion, Converter};
 use crate::proxy::{PLAIN_BUDGET, generates};
 use crate::redact::{self, Known};
@@ -64,6 +65,8 @@ pub(crate) struct Log {
     app: Arc<App>,
     /// 只在 Drop 里拿走。
     record: Option<Box<RequestRecord>>,
+    /// 在途表里的这一行，Drop 时移除。
+    flight: Arc<Flight>,
     pub(crate) upload: Option<Arc<Upload>>,
     pub(crate) start: Instant,
     live: Option<Live>,
@@ -78,7 +81,9 @@ const MAX_GUESSES: u8 = 3;
 
 impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
-        Log { app, record: Some(Box::new(record)), upload: None, start, live: None, committed: false, guesses: 0 }
+        let flight = app.flights.start(record.req.id, record.time_ms, record.req.protocol, start);
+        let record = Some(Box::new(record));
+        Log { app, record, flight, upload: None, start, live: None, committed: false, guesses: 0 }
     }
 
     pub(crate) fn record(&mut self) -> &mut RequestRecord {
@@ -92,6 +97,8 @@ impl Log {
 
     /// 先记下再发：客户端在等响应头时断开，日志里也要有这次尝试。
     pub(crate) fn begin(&mut self, pick: Pick, entry: Try, started_ms: i64) {
+        let req = &self.record.as_deref().expect("record is only taken in drop").req;
+        self.flight.routed(&req.model, req.stream, pick.protocol, pick.channel.id, pick.account.id);
         self.live = Some(Live { pick, started_ms, sent: Instant::now() });
         self.record().tries.push(entry);
     }
@@ -125,6 +132,7 @@ impl Log {
     pub(crate) fn first_content(&mut self) {
         let elapsed = millis(self.start);
         self.this().ttft_ms.get_or_insert(elapsed);
+        self.flight.first(elapsed);
     }
 
     pub(crate) fn keep(&mut self, (events, partial): (Vec<Bytes>, bool)) {
@@ -229,6 +237,7 @@ fn last_status(record: &RequestRecord) -> u16 {
 impl Drop for Log {
     fn drop(&mut self) {
         self.end(outcome::CANCELED, 0);
+        self.app.flights.end(self.flight.id);
         let Some(mut record) = self.record.take() else { return };
         record.duration_ms = millis(self.start);
         let last = Submission { app: self.app.clone(), record: Some(record), upload: self.upload.take() };
@@ -587,6 +596,7 @@ impl Relay {
     fn take(&mut self, chunk: Bytes) {
         self.heard = Instant::now();
         self.gathered += chunk.len();
+        self.log.flight.received(chunk.len());
         self.asked = 0;
         if let Err(reason) = self.answer.feed(chunk) {
             return self.cut(reason);

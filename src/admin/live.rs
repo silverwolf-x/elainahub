@@ -1,6 +1,8 @@
 //! `GET /api/live`：把变化推给界面。没有人连着时完全不花时间。
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ use crate::App;
 use crate::notice::{Banner, frame};
 use crate::plugins::Event;
 use crate::server::Body;
-use crate::types::{AccountView, Check};
+use crate::types::{AccountView, Check, Protocol};
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
 const TICK: Duration = Duration::from_millis(250);
@@ -24,6 +26,118 @@ const TICK: Duration = Duration::from_millis(250);
 const PING: Duration = Duration::from_secs(15);
 /// 每个 `TICK` 最多推多少条请求。多出来的只报条数，由界面翻页去取。
 const BURST: u64 = 64;
+
+/// 进行中的请求。开始时登记，记账器丢弃时移除。
+#[derive(Default)]
+pub(crate) struct Flights(Mutex<HashMap<u64, Arc<Flight>>>);
+
+pub(crate) struct Flight {
+    pub(crate) id: u64,
+    time_ms: i64,
+    protocol: Protocol,
+    start: tokio::time::Instant,
+    /// 选定渠道前全是空的。
+    route: Mutex<Routed>,
+    /// `u32::MAX` 表示首字还没到。
+    ttft_ms: AtomicU32,
+    bytes: AtomicU64,
+    /// 上次推送之后变过。
+    dirty: AtomicBool,
+}
+
+#[derive(Default)]
+struct Routed {
+    model: String,
+    stream: bool,
+    upstream: Option<Protocol>,
+    channel: u32,
+    account: u32,
+    attempts: u32,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Flights {
+    pub(crate) fn start(&self, id: u64, time_ms: i64, protocol: Protocol, start: tokio::time::Instant) -> Arc<Flight> {
+        let flight = Arc::new(Flight {
+            id,
+            time_ms,
+            protocol,
+            start,
+            route: Mutex::default(),
+            ttft_ms: AtomicU32::new(u32::MAX),
+            bytes: AtomicU64::new(0),
+            dirty: AtomicBool::new(true),
+        });
+        lock(&self.0).insert(id, flight.clone());
+        flight
+    }
+
+    pub(crate) fn end(&self, id: u64) {
+        lock(&self.0).remove(&id);
+    }
+
+    fn all(&self) -> Vec<Arc<Flight>> {
+        lock(&self.0).values().cloned().collect()
+    }
+}
+
+impl Flight {
+    /// 选定了渠道和账号，每次尝试一次。
+    pub(crate) fn routed(&self, model: &str, stream: bool, upstream: Protocol, channel: u32, account: u32) {
+        let mut route = lock(&self.route);
+        model.clone_into(&mut route.model);
+        route.stream = stream;
+        route.upstream = Some(upstream);
+        route.channel = channel;
+        route.account = account;
+        route.attempts += 1;
+        drop(route);
+        self.dirty.store(true, Relaxed);
+    }
+
+    pub(crate) fn first(&self, ms: u32) {
+        if self.ttft_ms.compare_exchange(u32::MAX, ms, Relaxed, Relaxed).is_ok() {
+            self.dirty.store(true, Relaxed);
+        }
+    }
+
+    pub(crate) fn received(&self, bytes: usize) {
+        self.bytes.fetch_add(bytes as u64, Relaxed);
+        self.dirty.store(true, Relaxed);
+    }
+
+    fn view(&self, app: &App, accounts: &BTreeMap<u32, (u32, AccountView)>) -> Value {
+        let route = lock(&self.route);
+        let config = app.config();
+        let channel = config.channels.iter().find(|c| c.id == route.channel);
+        let ttft = self.ttft_ms.load(Relaxed);
+        json!({
+            "id": self.id,
+            "time_ms": self.time_ms,
+            "protocol": self.protocol,
+            "upstream_protocol": route.upstream,
+            "model": route.model,
+            "stream": route.stream,
+            "channel_id": route.channel,
+            "channel": channel.map_or("", |c| c.name.as_str()),
+            "account_id": route.account,
+            "account": accounts.get(&route.account).map_or("", |(_, a)| a.label.as_str()),
+            "attempts": route.attempts,
+            "ttft_ms": (ttft != u32::MAX).then_some(ttft),
+            "duration_ms": crate::relay::millis(self.start),
+            "bytes": self.bytes.load(Relaxed),
+        })
+    }
+}
+
+/// `rows` 是要更新的行，`ids` 是此刻全部在途的编号：界面上不在里面的就是结束了。
+fn flights(app: &App, rows: &[Arc<Flight>], ids: &[u64], accounts: &BTreeMap<u32, (u32, AccountView)>) -> Value {
+    let rows: Vec<Value> = rows.iter().map(|f| f.view(app, accounts)).collect();
+    json!({ "rows": rows, "ids": ids })
+}
 
 pub(crate) struct Feed(mpsc::Receiver<Bytes>);
 
@@ -36,7 +150,13 @@ impl Feed {
 /// `phone` 是请求用的手机口令，电脑上的页面是 None。
 pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
     let hello = frame("hello", &json!({ "revision": app.config().revision }));
-    let first = Bytes::from(format!("retry: 5000\n{hello}"));
+    // 新打开的页面先拿到全部在途。
+    let flying = app.flights.all();
+    let ids: Vec<u64> = flying.iter().map(|f| f.id).collect();
+    let mut flying = flights(app, &flying, &ids, &accounts(app));
+    app.secrets.mask_json(&mut flying);
+    let flying = frame("flight", &flying);
+    let first = Bytes::from(format!("retry: 5000\n{hello}{flying}"));
     let feed = Feed(app.live.subscribe(first, phone, |token| super::phone::knows(app, token)));
     let mut response = Response::new(Body::Live(feed));
     let headers = response.headers_mut();
@@ -59,6 +179,8 @@ struct Seen {
     checks: BTreeMap<u32, Check>,
     /// 最后推过的插件消息。
     event: Option<Event>,
+    /// 上次推过的在途编号，从小到大。
+    flying: Vec<u64>,
 }
 
 impl Seen {
@@ -69,6 +191,7 @@ impl Seen {
             banners: app.notices.list(),
             checks: app.checks().clone(),
             event: app.snapshot().plugins.events().pop(),
+            flying: Vec::new(),
         }
     }
 
@@ -94,6 +217,14 @@ impl Seen {
             }
         }
         self.accounts = accounts;
+        let flying = app.flights.all();
+        let mut ids: Vec<u64> = flying.iter().map(|f| f.id).collect();
+        ids.sort_unstable();
+        let changed: Vec<_> = flying.into_iter().filter(|f| f.dirty.swap(false, Relaxed)).collect();
+        if !changed.is_empty() || ids != self.flying {
+            push(app, "flight", flights(app, &changed, &ids, &self.accounts));
+            self.flying = ids;
+        }
         let banners = app.notices.list();
         if banners != self.banners {
             push(app, "banners", json!(banners));

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Failure, Outcome};
-use crate::accounts::{Place, header_value};
+use crate::accounts::{Place, header_value, utc};
 use crate::config::{Config, Draft, EditError};
 use crate::import::{parse_import, read_local};
 use crate::oauth::{self, OnLogin};
@@ -175,6 +175,94 @@ fn put_setup_token(
     draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)?;
     draft.keep(name, secret);
     Ok(Ok(id))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Reveal {
+    /// 再输一次的管理口令。
+    password: String,
+    /// 有值是改成它，没有是查看。
+    value: Option<String>,
+}
+
+/// 查看或改一个账号的凭据。回答带明文，只能走不打码的回复。`local` 是本机口令，否则是手机口令。
+pub(super) fn secret(app: &App, id: u32, local: bool, ask: Reveal) -> Outcome {
+    if ask.password != app.admin_token && !super::phone::knows(app, &ask.password) {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "password", Said::new("error.password_wrong")));
+    }
+    if let Some(value) = &ask.value {
+        app.update(None, |draft| replace(app, draft, id, value.trim()))?;
+        return Ok(json!({}));
+    }
+    let config = app.config();
+    let (_, account) = config.account(id).ok_or_else(|| Failure::missing("error.account_missing"))?;
+    let content = match (account.kind, app.secrets.resolve(&account.secret)) {
+        (AccountKind::ClientLogin, _) => return Err(Failure::bad(Said::new("login.client_login_secret"))),
+        // 引用环境变量的给引用本身，原样存回去不会变成明文。
+        (AccountKind::ApiKey, Some(Secret::ApiKey(_))) if account.secret.starts_with("env:") => account.secret.clone(),
+        (AccountKind::ApiKey, Some(Secret::ApiKey(key))) => key,
+        // 长期令牌没有刷新令牌，只有它本身。
+        (_, Some(Secret::OAuth(t))) if t.refresh.is_empty() => t.access,
+        (_, Some(Secret::OAuth(_))) => app.pool.export(&[id]).map_err(Failure::bad)?,
+        _ => return Err(Failure::bad(Said::new("login.token_unread"))),
+    };
+    // 只记谁在什么时候看过，不记内容。日志只收 warn 以上。
+    let who = if local { "本机口令" } else { "手机口令" };
+    log::warn!("{} {who} 查看了账号 {id} 的凭据", utc(now_ms()));
+    Ok(json!({ "content": content }))
+}
+
+/// 换掉一个账号的凭据，名称、优先级和统计都留着。
+fn replace(app: &App, draft: &mut Draft, id: u32, value: &str) -> Result<(), EditError> {
+    let now = draft.now.clone();
+    let (channel, account) =
+        now.account(id).ok_or_else(|| EditError::Missing(Said::new("error.account_missing")))?;
+    let invalid = |key: &'static str| EditError::Invalid(Said::new(key));
+    match account.kind {
+        AccountKind::ApiKey => {
+            let real = real_key(app, value).map_err(EditError::Invalid)?;
+            if let Some(why) = problem(value, &real) {
+                return Err(EditError::Invalid(why));
+            }
+            if recognize(family(&now, channel.id), &real).map_err(EditError::Invalid)? {
+                return Err(invalid("login.token_not_key"));
+            }
+            if let Some(&other) = known_keys(&now, &app.secrets, channel.id).get(&real)
+                && other != id
+            {
+                return Err(EditError::Invalid(Said::new("login.key_twice").with("id", other)));
+            }
+            draft.set(&["upstream", &channel.id.to_string(), "account", &id.to_string(), "secret"], &json!(value))
+        }
+        AccountKind::Codex | AccountKind::Claude => {
+            let name = account.secret.strip_prefix("secret:").ok_or_else(|| invalid("login.token_unread"))?;
+            let Some(Secret::OAuth(old)) = app.secrets.resolve(&account.secret) else {
+                return Err(invalid("login.token_unread"));
+            };
+            let tokens = if old.refresh.is_empty() && value.starts_with("sk-ant-oat") {
+                if let Some(why) = problem(value, value) {
+                    return Err(EditError::Invalid(why));
+                }
+                OAuthTokens { access: value.to_owned(), origin: oauth::origin(value), ..old }
+            } else {
+                let mut parsed = parse_import(value);
+                match (parsed.pop(), parsed.is_empty()) {
+                    (Some(Ok((kind, Secret::OAuth(mut new)))), true) if kind == account.kind => {
+                        // 导出的内容里没有套餐。
+                        if new.plan.is_empty() {
+                            new.plan = old.plan;
+                        }
+                        new
+                    }
+                    (Some(Err(why)), true) => return Err(EditError::Invalid(why)),
+                    _ => return Err(invalid("login.one_same_kind")),
+                }
+            };
+            draft.keep(name.to_owned(), Secret::OAuth(tokens));
+            Ok(())
+        }
+        AccountKind::ClientLogin => Err(invalid("login.client_login_secret")),
+    }
 }
 
 #[derive(Deserialize)]

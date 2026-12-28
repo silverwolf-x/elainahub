@@ -662,7 +662,7 @@ pub enum Place {
 pub struct Pool(Arc<Core>);
 
 /// Unix 毫秒写成 RFC 3339。
-fn utc(ms: i64) -> String {
+pub(crate) fn utc(ms: i64) -> String {
     let ms = ms.max(0);
     let (date, secs) = (elaina_plugin::clock::date(ms), ms / 1000);
     let (year, month, day) = (date / 10_000, date / 100 % 100, date % 100);

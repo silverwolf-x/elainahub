@@ -147,7 +147,15 @@ impl Draft {
             let id = table.get("id").map(to_json);
             let old = self.now.channels.iter().find(|c| id == Some(c.id.into()));
             let new = table.get("base_url").and_then(Item::as_str).map(str::to_owned);
-            let (Some(old), Some(new)) = (old.map(|c| c.base_url.as_str()), new) else { continue };
+            let (Some(old), Some(mut new)) = (old.map(|c| c.base_url.as_str()), new) else { continue };
+            // 改过的地址整理好再存。写错的留着，后面的配置检查会说明。
+            if let Ok((tidied, _)) = crate::discover::normalize(&new)
+                && tidied != old
+                && tidied != new
+            {
+                put(table, "base_url", &tidied.as_str().into())?;
+                new = tidied;
+            }
             let (from, to) = (origin(old), origin(&new));
             if from.is_empty() || to.is_empty() || from.eq_ignore_ascii_case(to) {
                 continue;
@@ -204,7 +212,7 @@ enum Level {
 /// 由条目组成的键，和条目里当编号用的键。
 fn entry_key(level: Level, key: &str) -> Option<&'static str> {
     match (level, key) {
-        (Level::Root, "upstream" | "client") | (Level::Upstream, "account") => Some("id"),
+        (Level::Root, "upstream" | "client" | "site") | (Level::Upstream, "account") => Some("id"),
         (Level::Root, "model") => Some("name"),
         _ => None,
     }
@@ -282,7 +290,7 @@ fn set_entry(
             let at = match at {
                 Some(at) => at,
                 None => {
-                    let numbered = matches!(key, "upstream" | "account");
+                    let numbered = matches!(key, "upstream" | "account" | "site");
                     let name = match id.parse::<i64>() {
                         Ok(number) if numbered => Value::from(number),
                         _ => Value::from(id),
@@ -444,6 +452,10 @@ fn scrub(text: &str, staged: &mut Vec<(String, Secret)>, secrets: &Secrets) -> S
     for client in rows(doc.as_table_mut(), "client") {
         let name = format!("client.{}", id(client));
         take(client, ("key", &name), |_| true, staged, secrets);
+    }
+    for site in rows(doc.as_table_mut(), "site") {
+        let name = format!("site.{}", id(site));
+        take(site, ("secret", &name), |_| true, staged, secrets);
     }
     for upstream in rows(doc.as_table_mut(), "upstream") {
         let name = format!("proxy.{}", id(upstream));

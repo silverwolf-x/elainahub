@@ -8,7 +8,7 @@ use hyper::{Method, Request, Uri};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::config::Channel;
+use crate::config::{Channel, private_url};
 use crate::ledger::{self, Payer};
 use crate::now_ms;
 use crate::parse::usage_of;
@@ -101,7 +101,10 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
 const HIDDEN_TOKEN_THRESHOLD: u32 = 100;
 
-const KNOWN_SUFFIXES: [&str; 6] = ["/chat/completions", "/responses", "/messages", "/models", "/v1", "/v1beta"];
+/// 完整端点的结尾，长的在前。
+const ENDPOINT_SUFFIXES: [&str; 6] =
+    ["/chat/completions", "/completions", "/responses", "/messages", "/embeddings", "/models"];
+const VERSION_SUFFIXES: [&str; 2] = ["/v1", "/v1beta"];
 const STATUS_RULES: [(u16, Verdict); 4] =
     [(401, Verdict::BadKey), (404, Verdict::No), (405, Verdict::No), (501, Verdict::No)];
 const REQUIRED_FIELDS: [&str; 5] = ["model", "messages", "input", "contents", "max_tokens"];
@@ -233,8 +236,17 @@ pub(crate) fn auth_headers(protocol: Protocol, key: &str) -> HeaderMap {
     parsed.collect()
 }
 
-/// 整理好的地址和它的主机名。
+/// 整理好的地址和它的主机名。不带协议时本机和内网用 http，其余用 https；结尾的版本段和完整端点去掉。
 pub(crate) fn normalize(input: &str) -> Result<(String, String), Said> {
+    tidy(input, &VERSION_SUFFIXES)
+}
+
+/// 手写的接口地址：和 `normalize` 一样，但版本段保留。
+pub(crate) fn normalize_endpoint(input: &str) -> Result<(String, String), Said> {
+    tidy(input, &[])
+}
+
+fn tidy(input: &str, versions: &[&str]) -> Result<(String, String), Said> {
     let trimmed = input.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(Said::new("error.address_missing"));
@@ -242,9 +254,20 @@ pub(crate) fn normalize(input: &str) -> Result<(String, String), Said> {
     if trimmed.contains(['?', '#']) {
         return Err(Said::new("detect.address_query"));
     }
-    let mut base = if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
+    let mut base = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        let plain = format!("http://{trimmed}");
+        if private_url(&plain) { plain } else { format!("https://{trimmed}") }
+    };
+    // Gemini 的完整端点带模型名：`/models/{模型}:generateContent`。
+    if let Some(at) = base.rfind("/models/")
+        && base[at + "/models/".len()..].split_once(':').is_some_and(|(_, verb)| verb.ends_with("Content"))
+    {
+        base.truncate(at);
+    }
     let authority_start = base.find("://").map_or(0, |i| i + 3);
-    while let Some(rest) = KNOWN_SUFFIXES.iter().find_map(|s| base.strip_suffix(s)) {
+    while let Some(rest) = ENDPOINT_SUFFIXES.iter().chain(versions).find_map(|s| base.strip_suffix(s)) {
         let rest = rest.trim_end_matches('/');
         if rest.len() <= authority_start {
             break;
@@ -711,7 +734,7 @@ async fn resolve(
 
 /// 读一次余额，写成一句话。查不到时写原因。
 async fn balance_quota(client: &HttpClient, base: &str, key: &str) -> Vec<Said> {
-    let found = crate::balance::read(client, base, key, "").await;
+    let found = crate::balance::left(client, base, key, "").await;
     vec![match (found.error, found.left) {
         (Some(error), _) => Said::new("balance.unread").with("why", error),
         (None, Some(left)) => {
@@ -808,6 +831,7 @@ pub(crate) async fn discover(
     client: &HttpClient,
     base_url: &str,
     key: &str,
+    old: Option<&Discovery>,
     early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
     let (base, host) = normalize(base_url).map_err(|why| Broken::fixed(Fault::Address, why))?;
@@ -871,6 +895,26 @@ pub(crate) async fn discover(
             Said::new("detect.nothing_listed").with("listed", list.said)
         };
         return Err(Broken::later(Fault::Address, why.with("probed", probed)));
+    }
+
+    if let Some(old) = old {
+        // 原来有模型，这次一个都没拿到：整次算失败，旧数据不动。
+        if models.is_empty() && !old.models.is_empty() {
+            let why = list.problem.clone().unwrap_or_else(|| Said::new("detect.list_empty"));
+            return Err(Broken::later(Fault::List, Said::new("detect.list_failed").with("why", why)));
+        }
+        // 原来能用的接口这次没问出结果（超时、限流、上游出错），留着旧的并说明原因。
+        for r in &mut resolved {
+            let same = |e: &&Endpoint| e.protocol == r.endpoint.protocol && e.status == Availability::Yes;
+            let kept = old.endpoints.iter().find(same);
+            if let Some(kept) = kept
+                && r.endpoint.status == Availability::Unknown
+            {
+                let reason = Said::new("detect.kept").with("why", r.endpoint.reason.clone());
+                r.endpoint = Endpoint { reason, ..kept.clone() };
+                r.asked = None;
+            }
+        }
     }
 
     // 端点和模型已经够接请求了，先交出去；余额、延迟和隐藏提示词随后补上。

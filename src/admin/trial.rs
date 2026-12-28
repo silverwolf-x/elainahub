@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Failure, Outcome};
+use super::{Failure, Outcome, hidden};
 use crate::config::Channel;
 use crate::discover::{self, Asked};
 use crate::ledger::Payer;
@@ -27,6 +27,19 @@ pub(super) struct Trial {
     model: String,
     #[serde(default)]
     text: String,
+}
+
+const PLUGIN: &str = "model-fingerprint";
+/// 一题要报三百来个数，再留出思考。
+const NUMBERS_MOST: u32 = 4096;
+
+#[derive(Deserialize)]
+pub(super) struct Fingerprint {
+    channel_id: u32,
+    account_id: Option<u32>,
+    /// 空着就用隐藏提示词默认测的那个模型。
+    #[serde(default)]
+    model: String,
 }
 
 /// 从模型名猜该走哪个协议，和它的端点。
@@ -98,6 +111,50 @@ pub(super) async fn cost(app: &App, id: u64) -> Result<Option<f64>, Failure> {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(None)
+}
+
+/// 模型指纹：题目和打分在 model-fingerprint 插件里，这里只管发。插件关着就在发之前报错。
+/// 每题一个请求，来源是 test，照样记账。
+pub(super) async fn fingerprint(app: &Arc<App>, ask_for: Fingerprint) -> Outcome {
+    let config = app.config();
+    let channel = config.channel(ask_for.channel_id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
+    let first = || channel.accounts.iter().find(|a| a.enabled && a.kind == AccountKind::ApiKey).map(|a| a.id);
+    let account = ask_for.account_id.or_else(first);
+    let account = account.ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
+    let given = Some(ask_for.model.trim().to_owned()).filter(|model| !model.is_empty());
+    let given = given.or_else(|| hidden::default_model(channel, account));
+    let given = given.ok_or_else(|| Failure::bad(Said::new("error.model_missing")))?;
+    let model = channel.aliases.get(&given).filter(|to| !to.is_empty()).unwrap_or(&given);
+    let plugins = app.snapshot().plugins.clone();
+    let set = plugins.action(PLUGIN, "prompts", "{}").await.map_err(Failure::bad)?;
+    let (mut texts, mut failed) = (Vec::new(), None);
+    for prompt in set["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let (protocol, asked) =
+            ask(app, Origin::Test, channel, account, model, (prompt, NUMBERS_MOST)).await.map_err(Failure::bad)?;
+        let text = match &asked.sent {
+            Ok(reply) if reply.ok() => reply.json().map(|body| answer(protocol, &body)).unwrap_or_else(|| {
+                failed = Some(Said::new("detect.not_json"));
+                String::new()
+            }),
+            Ok(reply) => {
+                failed = Some(reply.describe(""));
+                String::new()
+            }
+            Err(failure) => {
+                failed = Some(failure.message.clone());
+                String::new()
+            }
+        };
+        texts.push(text);
+    }
+    let args = json!({
+        "channel": channel.id, "account": account, "model": model, "seed": set["seed"], "texts": texts,
+    });
+    let mut found = plugins.action(PLUGIN, "score", &args.to_string()).await.map_err(Failure::bad)?;
+    found["account"] = json!(account);
+    found["model"] = json!(model);
+    found["error"] = json!(failed.map(|why| app.secrets.mask_said(why, &[])));
+    Ok(found)
 }
 
 /// 上游答错了也回 200：状态码和原因都在正文里，请求已经记下。

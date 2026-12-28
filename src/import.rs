@@ -22,6 +22,11 @@ pub fn parse_import(text: &str) -> Vec<Result<(AccountKind, Secret), Said>> {
     if text.is_empty() {
         return vec![Err(Said::new("error.importing.empty"))];
     }
+    // 一行一个刷新令牌：导入后马上刷新换出访问令牌。
+    let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
+    if lines().all(|line| line.starts_with("rt_") || line.starts_with("sk-ant-")) {
+        return lines().take(MAX_ENTRIES).map(token_line).collect();
+    }
     let mut out = Vec::new();
     // 几个文件接在一起粘贴也认。
     for value in serde_json::Deserializer::from_str(text).into_iter::<Value>() {
@@ -37,6 +42,29 @@ pub fn parse_import(text: &str) -> Vec<Result<(AccountKind, Secret), Said>> {
         }
     }
     if out.is_empty() { vec![Err(Said::new("error.importing.none"))] } else { out }
+}
+
+fn token_line(line: &str) -> Result<(AccountKind, Secret), Said> {
+    let kind = if line.starts_with("rt_") {
+        AccountKind::Codex
+    } else if line.starts_with("sk-ant-ort") {
+        AccountKind::Claude
+    } else if line.starts_with("sk-ant-admin") {
+        return Err(Said::new("error.importing.admin_key"));
+    } else {
+        return Err(Said::new("error.importing.kind"));
+    };
+    header_value(line)?;
+    let tokens = OAuthTokens {
+        access: String::new(),
+        refresh: line.to_owned(),
+        expires_at_ms: 1,
+        subject: String::new(),
+        email: String::new(),
+        plan: String::new(),
+        origin: oauth::origin(line),
+    };
+    Ok((kind, Secret::OAuth(tokens)))
 }
 
 fn one(value: &Value) -> Result<(AccountKind, Secret), Said> {

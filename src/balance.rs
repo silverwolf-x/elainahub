@@ -30,6 +30,10 @@ pub struct Balance {
     pub source: &'static str,
     pub checked_ms: i64,
     pub error: Option<Said>,
+    /// 上游给这把密钥的倍率。只展示，不进花费，不影响选路。
+    pub rate: Option<f64>,
+    /// 倍率读不到的原因。
+    pub rate_why: Option<Said>,
 }
 
 struct Kind {
@@ -116,6 +120,64 @@ fn sub2api(body: &Value) -> Option<Balance> {
     Some(money(left, currency))
 }
 
+/// 倍率的登记表。`read` 读不出时给原因的键。
+struct Rate {
+    id: &'static str,
+    path: &'static str,
+    read: fn(&Value) -> Result<f64, &'static str>,
+}
+
+const RATES: &[Rate] = &[
+    // sub2api: backend/internal/server/routes/gateway.go:215，handler/gateway_key_billing.go。
+    Rate { id: "sub2api", path: "/v1/sub2api/billing", read: sub2api_rate },
+    // new-api: router/api-router.go:371，controller/log.go:182，model/log.go:58；分组倍率在 service/log_info_generate.go:108。
+    Rate { id: "new-api", path: "/api/log/token", read: new_api_rate },
+];
+
+fn sub2api_rate(body: &Value) -> Result<f64, &'static str> {
+    body.get("effective_rate_multiplier").and_then(amount).ok_or("rate.unreadable")
+}
+
+/// 日志新的在前，取最近一条消费记录的分组倍率；有专属倍率时它已经写进 `group_ratio`。
+fn new_api_rate(body: &Value) -> Result<f64, &'static str> {
+    let logs = body.get("data").and_then(Value::as_array).ok_or("rate.unreadable")?;
+    logs.iter()
+        .filter(|log| log.get("type").and_then(Value::as_u64) == Some(2))
+        .find_map(|log| {
+            let other: Value = serde_json::from_str(log.get("other")?.as_str()?).ok()?;
+            amount(other.get("group_ratio")?)
+        })
+        .ok_or("rate.no_log")
+}
+
+/// 先问读到余额的那种接口；认不出是哪种就两种都问。已知厂商和官方地址没有倍率接口。
+async fn rate(client: &HttpClient, base: &str, key: &str, host: &str, source: &str) -> Result<f64, Said> {
+    let mut why = Said::new("rate.unsupported");
+    if official(host) || KINDS.iter().any(|k| k.host == host) {
+        return Err(why);
+    }
+    let known = RATES.iter().any(|r| r.id == source);
+    let headers: HeaderMap = auth_headers(Protocol::Chat, key);
+    for one in RATES.iter().filter(|r| !known || r.id == source) {
+        let url = format!("{base}{}", one.path);
+        let failed = |cause: Said| Said::new("rate.failed").with("path", one.path).with("why", cause);
+        match exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT, None).await {
+            Err(failure) => why = failed(Said::new("balance.unreachable").with("why", failure.message)),
+            Ok(reply) if matches!(reply.status, 404 | 405) || (reply.status < 400 && !reply.ok()) => {}
+            Ok(reply) if !reply.ok() => why = failed(reply.describe(key)),
+            Ok(reply) => match reply.json() {
+                Some(body) => return (one.read)(&body).map_err(Said::new),
+                None => why = Said::new("rate.unreadable").with("path", one.path),
+            },
+        }
+    }
+    Err(why)
+}
+
+fn official(host: &str) -> bool {
+    matches!(host, "api.openai.com" | "api.anthropic.com")
+}
+
 fn low(found: &Balance) -> bool {
     let Some(left) = found.left else { return false };
     let floor = match found.currency.as_str() {
@@ -154,12 +216,27 @@ fn rescale(found: Balance, per: f64) -> Balance {
     Balance { left: fix(found.left), used: fix(found.used), total: fix(found.total), ..found }
 }
 
-/// `base` 是不带 `/v1` 的站点地址。`last` 是上次成功的接口。
+fn host_of(base: &str) -> &str {
+    base.rsplit("://").next().unwrap_or(base).split(['/', ':']).next().unwrap_or_default()
+}
+
+/// `base` 是不带 `/v1` 的站点地址。`last` 是上次成功的接口。倍率跟余额一起读，一个读不到不影响另一个。
 pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Balance {
+    let host = host_of(base);
+    let found = left(client, base, key, last).await;
+    let source = if found.source.is_empty() { last } else { found.source };
+    match rate(client, base, key, host, source).await {
+        Ok(rate) => Balance { rate: Some(rate), ..found },
+        Err(why) => Balance { rate_why: Some(why), ..found },
+    }
+}
+
+/// 只读余额，不查倍率。
+pub(crate) async fn left(client: &HttpClient, base: &str, key: &str, last: &str) -> Balance {
+    let host = host_of(base);
     let checked_ms = now_ms();
     let failed = |error: Said| Balance { checked_ms, error: Some(error), ..Balance::default() };
-    let host = base.rsplit("://").next().unwrap_or(base).split(['/', ':']).next().unwrap_or_default();
-    if matches!(host, "api.openai.com" | "api.anthropic.com") {
+    if official(host) {
         return failed(Said::new("balance.official"));
     }
     let mut kinds: Vec<&Kind> = KINDS.iter().filter(|k| k.host == host).collect();

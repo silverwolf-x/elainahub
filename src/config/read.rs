@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::{Range, RangeInclusive};
 
-use hyper::Uri;
 use hyper::header::{HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json};
@@ -12,6 +11,7 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 use super::UpdateChannel;
 use super::{
     Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, NameConfig, Role,
+    SiteConfig,
 };
 use crate::discover;
 use crate::names;
@@ -204,17 +204,6 @@ pub(crate) fn check_listen(listen: &str) -> Result<SocketAddr, Said> {
     Ok(address)
 }
 
-fn check_url(url: &str) -> Result<(), Said> {
-    let uri: Uri = url.parse().map_err(|_| Said::new("config.url_invalid"))?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none_or(str::is_empty) {
-        return Err(Said::new("config.url_scheme"));
-    }
-    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
-        return Err(Said::new("config.url_login"));
-    }
-    Ok(())
-}
-
 /// 手写的端点前缀。没有版本段时补上；以 `/` 结尾表示原样使用。
 fn prefix(protocol: Protocol, url: &str) -> String {
     let last = url.rsplit('/').next().unwrap_or_default();
@@ -283,7 +272,9 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
     })
 }
 
-fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channel, Problem> {
+const STRATEGIES: &[&str] = &["round_robin", "random", "most_left", "least_busy"];
+
+fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) -> Result<Channel, Problem> {
     node.known(&[
         "id",
         "name",
@@ -294,6 +285,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         "models",
         "strategy",
         "sticky",
+        "convert",
         "proxy",
         "allow_private",
         "aliases",
@@ -309,7 +301,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
     let found = cache.get(&id).cloned().unwrap_or_default();
     let mut base_url = node.text("base_url")?;
     if !base_url.is_empty() {
-        check_url(&base_url).map_err(|e| node.wrong("base_url", e))?;
+        base_url = discover::normalize(&base_url).map_err(|e| node.wrong("base_url", e))?.0;
     }
     let fresh = found.discovery.filter(|_| found.from == base_url);
     let mut discovery = fresh.unwrap_or_else(|| Discovery {
@@ -326,7 +318,12 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         let protocol: Protocol = serde_json::from_value(name.as_str().into())
             .map_err(|_| node.wrong("endpoints", Said::new("config.protocol_unknown").with("name", name.as_str())))?;
         let bad = |why: Said| Said::new("config.endpoint_invalid").with("name", name.as_str()).with("why", why);
-        check_url(&url).map_err(|why| node.wrong("endpoints", bad(why)))?;
+        // 结尾的 `/` 表示原样使用，整理时会去掉，这里补回来。
+        let raw = url.ends_with('/');
+        let mut url = discover::normalize_endpoint(&url).map_err(|why| node.wrong("endpoints", bad(why)))?.0;
+        if raw {
+            url.push('/');
+        }
         let endpoint = Endpoint {
             protocol,
             status: Availability::Yes,
@@ -339,7 +336,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
             None => discovery.endpoints.push(endpoint),
         }
         if base_url.is_empty() {
-            base_url = url;
+            base_url = discover::normalize(&url).map_err(|why| node.wrong("endpoints", bad(why)))?.0;
         }
     }
     if discovery.base_url.is_empty() {
@@ -348,13 +345,27 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
     if let Some(models) = node.list("models")? {
         discovery.models = models;
     }
+    let own_strategy = node.choice("strategy", STRATEGIES)?;
+    let own_sticky = node.flag("sticky")?;
+    let mut convert = BTreeMap::new();
+    for (from, to) in node.map("convert")? {
+        let protocol = |name: &str| {
+            serde_json::from_value::<Protocol>(name.into())
+                .map_err(|_| node.wrong("convert", Said::new("config.protocol_unknown").with("name", name)))
+        };
+        let target = if to == "off" { None } else { Some(protocol(&to)?) };
+        convert.insert(protocol(&from)?, target);
+    }
     Ok(Channel {
         id,
         name: node.required("name")?,
         enabled: node.flag("enabled")?.unwrap_or(true),
         preset,
-        strategy: node.choice("strategy", &["round_robin", "random", "most_left", "least_busy"])?.unwrap_or_default(),
-        sticky: node.flag("sticky")?.unwrap_or(true),
+        strategy: own_strategy.unwrap_or(usual.strategy),
+        sticky: own_sticky.unwrap_or(usual.sticky),
+        own_strategy,
+        own_sticky,
+        convert,
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
         aliases: node.map("aliases")?,
@@ -394,6 +405,28 @@ fn model(node: &Node<'_>, channels: &[Channel]) -> Result<ModelConfig, Problem> 
     Ok(ModelConfig { name: node.required("name")?, targets })
 }
 
+fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
+    node.known(&["id", "kind", "base_url", "user", "user_id", "secret", "groups"])?;
+    let groups = match node.child("groups")? {
+        Some(child) => {
+            let ids = child.table.iter().map(|(name, _)| child.number(name, 0, 1..=u32::MAX).map(|id| (name.to_owned(), id)));
+            ids.collect::<Result<_, _>>()?
+        }
+        None => BTreeMap::new(),
+    };
+    Ok(SiteConfig {
+        id: node.id()?,
+        kind: node
+            .choice("kind", &["new_api", "sub2api"])?
+            .ok_or_else(|| node.wrong("kind", Said::new("config.missing").with("key", "kind")))?,
+        base_url: node.required("base_url")?,
+        user: node.text("user")?,
+        user_id: node.table.get("user_id").map(|_| node.number("user_id", 0u32, 0..=u32::MAX)).transpose()?.map(u64::from),
+        secret: node.text("secret")?,
+        groups,
+    })
+}
+
 /// 解析并检查整份配置。时间和空间都是 O(文件字节数)。
 pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Config, Problem> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -406,7 +439,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     })?;
     let root = Node { text, table: doc.as_table(), span: None };
     root.known(&[
-        "schema", "next_id", "language", "server", "window", "storage", "update", "client", "upstream", "model", "name", "feature",
+        "schema", "next_id", "language", "server", "window", "storage", "update", "client", "site", "upstream", "model", "name", "feature", "headers",
     ])?;
     let schema = root.number("schema", 2u32, 0..=u32::MAX)?;
     if schema != 2 {
@@ -420,6 +453,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     if let Some(server) = root.child("server")? {
         server.known(&[
             "listen", "allowed_hosts", "proxy", "replay_unknown", "sticky_minutes", "quota_percent", "retry_empty",
+            "strategy", "sticky", "max_tries",
         ])?;
         let listen = server.text("listen")?;
         config.listen = if listen.is_empty() { DEFAULT_LISTEN.into() } else { listen };
@@ -430,6 +464,9 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
         config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);
+        config.max_tries = server.number("max_tries", config.max_tries, 1..=10)?;
+        config.strategy = server.choice("strategy", STRATEGIES)?.unwrap_or_default();
+        config.sticky = server.flag("sticky")?.unwrap_or(true);
     }
     if let Some(window) = root.child("window")? {
         window.known(&["close_to_tray"])?;
@@ -446,6 +483,25 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             }
         };
         config.update.auto = update.flag("auto")?.unwrap_or(true);
+    }
+    if let Some(node) = root.child("headers")? {
+        node.known(&["enabled", "keep_days", "unknown_response", "unknown_request", "record"])?;
+        let show = |key: &str| match node.text(key)?.as_str() {
+            "" | "value" => Ok(true),
+            "length" => Ok(false),
+            _ => {
+                let say = Said::new("config.need_choice").with("options", &["value", "length"][..]);
+                Err(node.wrong(key, say.with("key", key)))
+            }
+        };
+        let usual = HeaderRules::default();
+        config.headers = HeaderRules {
+            enabled: node.flag("enabled")?.unwrap_or(true),
+            keep_days: node.number("keep_days", usual.keep_days, 1..=3650)?,
+            show_unknown_response: show("unknown_response")?,
+            show_unknown_request: show("unknown_request")?,
+            record: node.list("record")?.unwrap_or_default().iter().map(|name| name.to_ascii_lowercase()).collect(),
+        };
     }
     if let Some(storage) = root.child("storage")? {
         storage.known(&["detail_days", "finding_days", "max_mb"])?;
@@ -471,9 +527,12 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         }
         config.clients.push(client);
     }
+    for node in root.rows("site")? {
+        config.sites.push(site(&node)?);
+    }
     let mut accounts = BTreeSet::new();
     for node in root.rows("upstream")? {
-        let channel = upstream(&node, cache, secret)?;
+        let channel = upstream(&node, &config, cache, secret)?;
         if config.channel(channel.id).is_some() {
             return Err(node.wrong("id", Said::new("config.channel_twice").with("id", channel.id)));
         }
@@ -492,13 +551,14 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     if let Some(all) = root.child("name")? {
         for (name, _) in all.table.iter() {
             let Some(node) = all.child(name)? else { continue };
-            node.known(&["pattern", "enabled"])?;
+            node.known(&["pattern", "enabled", "split"])?;
             let pattern = Some(node.text("pattern")?).filter(|pattern| !pattern.is_empty());
             if let Some(pattern) = &pattern {
                 names::compile(pattern).map_err(|why| node.wrong("pattern", why))?;
             }
             let enabled = node.flag("enabled")?.unwrap_or(true);
-            config.names.insert(name.to_owned(), NameConfig { pattern, enabled });
+            let split = node.flag("split")?.unwrap_or(true);
+            config.names.insert(name.to_owned(), NameConfig { pattern, enabled, split });
         }
     }
     if let Some(features) = root.child("feature")? {
@@ -517,10 +577,8 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             };
             config.features.insert(id.to_owned(), feature);
         }
-        let headers = HeaderRules::from_feature(config.features.get("ft-headers"));
-        config.headers = headers.map_err(|e| features.wrong("ft-headers", e))?;
     }
-    let used = config.channels.iter().map(|c| c.id).chain(accounts).max().unwrap_or(0);
+    let used = config.channels.iter().map(|c| c.id).chain(config.sites.iter().map(|s| s.id)).chain(accounts).max().unwrap_or(0);
     config.next_id = config.next_id.max(used.saturating_add(1));
     Ok(config)
 }
