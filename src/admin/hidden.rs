@@ -16,15 +16,14 @@ pub(super) const THRESHOLD: u32 = 100;
 const PAST: usize = 20;
 const NOT_CHAT: [&str; 9] = ["embed", "image", "tts", "whisper", "audio", "rerank", "moderation", "realtime", "dall-e"];
 
-/// 界面要的结论文字和今日影响。`requests` 是这个账号今天的请求数。
-pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
+/// 界面要的结论文字。
+pub(super) fn view(check: &HiddenCheck) -> Value {
     let (verdict, say) = match check.tokens {
         Some(n) if n > THRESHOLD => ("signal", Said::new("check.hidden_signal").with("n", n)),
         Some(_) => ("no_evidence", Said::new("check.hidden_none")),
         None if check.checked_at_ms == 0 => ("insufficient", Said::new("check.hidden_unmeasured")),
         None => ("insufficient", Said::new("check.hidden_unknown")),
     };
-    let extra = check.tokens.filter(|n| *n > THRESHOLD).map_or(0, |n| u64::from(n) * requests);
     json!({
         "account": check.account,
         "model": check.model,
@@ -33,8 +32,6 @@ pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
         "error": check.error,
         "verdict": verdict,
         "say": say,
-        "requests_today": requests,
-        "extra_tokens_today": extra,
     })
 }
 
@@ -82,22 +79,25 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
 pub(super) fn history(app: &App, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
-    let today = now_ms().div_euclid(86_400_000) * 24;
     let plugins = app.snapshot().plugins.clone();
     let items = app.store.read(|db| {
+        // 今天按本地零点算，和界面其余的“今天”一样。
+        let today = db.int("SELECT CAST(strftime('%s', 'now', 'localtime', 'start of day', 'utc') AS INTEGER) / 3600", &[])?;
         let one = |check: &HiddenCheck| {
             let sql = "SELECT sum(n - n_err) FROM usage_hourly
                 WHERE hour >= ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4";
             let which =
                 [Cell::Int(today), Cell::Int(id.into()), Cell::Int(check.account.into()), Cell::Text(&check.model)];
             let requests = u64::try_from(db.int(sql, &which)?).unwrap_or_default();
-            let extra = f64::from(check.tokens.filter(|n| *n > THRESHOLD).unwrap_or_default());
-            let rate = extra / 1e6;
+            let extra = check.tokens.filter(|n| *n > THRESHOLD).unwrap_or_default();
+            let rate = f64::from(extra) / 1e6;
             let usd = crate::cost::price(db, &check.model)?.map(|(read, input)| {
                 let (a, b) = (read.unwrap_or_default() * rate, input * rate);
                 [a.min(b), a.max(b)]
             });
-            let mut shown = view(check, requests);
+            let mut shown = view(check);
+            shown["requests_today"] = json!(requests);
+            shown["extra_tokens_today"] = json!(u64::from(extra) * requests);
             shown["extra_usd_per_request"] = json!(usd);
             shown["extra_usd_today"] = json!(usd.map(|both| both.map(|v| v * requests as f64)));
             shown["past"] = json!(check.past);

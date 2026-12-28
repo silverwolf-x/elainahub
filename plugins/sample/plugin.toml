@@ -38,12 +38,6 @@ default = []
 label = { zh = "回避的账号编号", en = "Account ids to avoid" }
 
 [[setting]]
-key = "retry_empty"
-type = "bool"
-default = false
-label = { zh = "空回复换下一家", en = "Try the next account after an empty reply" }
-
-[[setting]]
 key = "note_ms"
 type = "int"
 default = 60000
@@ -54,7 +48,7 @@ label = { zh = "请求超过多少毫秒记一条事件", en = "Log requests slo
 [[setting]]
 key = "panic"
 type = "choice"
-choices = ["none", "request", "pick", "outbound", "head", "end", "convert", "record", "task"]
+choices = ["none", "request", "pick", "outbound", "head", "convert", "record", "task"]
 default = "none"
 label = { zh = "故意出错的钩子，用来看停用机制", en = "Hook that fails on purpose" }
 

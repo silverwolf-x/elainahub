@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { cleanup, computed, signal, View, windowSize } from "nsh";
 import { say, listen, type Loose, type Official } from "../api";
 import * as T from "../text";
-import { Amount, Button, Card, Checkbox, Confirm, Dialog, Empty, Field, Label, Pill, PressArea, SearchField, Segmented, Select, StateMark, Switch, TextField } from "../ui";
+import { Amount, Button, Card, Checkbox, Confirm, Dialog, Empty, Field, Label, pickAll, Pill, PressArea, SearchField, Segmented, Select, SelectBar, StateMark, Switch, TextField } from "../ui";
 import { KEYS, marks, Marks, PriceHeads, Prices, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { accept, change, data, loadPrices, opened, picked, prices, priceProblem, problem, pulling, reload, setPattern, turn } from "./models/state";
@@ -43,7 +43,7 @@ const marked = computed(() => new Set(picked()));
 const loose = () => (data()?.unnamed ?? []).filter((one) => has(one.model));
 const named = (list: Official[]) => list.map((one) => ({ name: one.official, enabled: one.enabled }));
 const chosen = computed(() => rows().filter((one) => marked().has(one.official)));
-const pick = (names: string[], on: boolean) => picked.set(on ? [...new Set([...picked(), ...names])] : picked().filter((name) => !names.includes(name)));
+const pick = (names: string[], on: boolean) => picked.set(pickAll(picked(), names, on));
 const channelNames = (ids: number[]) => [...new Set(ids)].map((id) => data()?.channels.find((one) => one.id === id)?.name ?? t("models.channel_n", { id: id })).join(t("models.sep"));
 /** 整页价格的整数位一样宽，小数点才对得齐。 */
 const whole = computed(() => Math.max(1, ...rows().flatMap((one) => KEYS.map(([key]) => String(Math.floor(prices()?.models[one.official]?.[key] ?? 0)).length))));
@@ -187,10 +187,10 @@ export function Models() {
       <Source />
       <View class="min-h-8 flex-row items-center gap-2">
         <If when={chosen().length} else={<Label size="xs" tone="muted" text={t("models.only_listed")} />}>
-          <Label strong text={t("models.selected", { n: chosen().length })} />
+          <SelectBar n={chosen().length} onClear={() => picked.set([])}>
           <Button size="sm" icon="check" text={t("common.enable")} onPress={() => void turn(named(chosen()), true)} />
-          <Button size="sm" icon="pause" text={t("models.disable")} onPress={() => void turn(named(chosen()), false)} />
-          <Button size="sm" variant="ghost" text={t("models.deselect")} onPress={() => picked.set([])} />
+          <Button size="sm" icon="pause" text={t("common.disable")} onPress={() => void turn(named(chosen()), false)} />
+          </SelectBar>
         </If>
       </View>
       <If when={tab() !== "loose"} else={

@@ -20,7 +20,7 @@ use elainahub::secrets::Secrets;
 use elainahub::sqlite::{Db, DbError};
 use elainahub::store::Store;
 use elainahub::types::{
-    CompactKind, Protocol, ReqFacts, RequestFilter, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
+    CompactKind, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
     UsageState,
 };
 use elainahub::upstream::http_client;
@@ -533,8 +533,8 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     store.close();
 
     let nano = |usd: f64| (usd * 1e9).round() as i64;
-    let page = RequestFilter { limit: 100, ..RequestFilter::default() };
-    let mut items = store.list(&page).expect("list");
+    let page = RequestQuery { limit: 100, ..RequestQuery::default() };
+    let mut items = store.search(&page).expect("list");
     store.read(|db| cost::fill(db, &plugins, &mut items)).expect("fill");
     assert_eq!(items.len(), count);
     let compact: Vec<_> = items.iter().filter_map(|r| r.compact).map(|c| (c.kind, c.before, c.out)).collect();

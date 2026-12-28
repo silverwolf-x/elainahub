@@ -17,7 +17,7 @@ use crate::said::Said;
 use crate::scan::class_name;
 use crate::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
-    Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestFilter, RequestQuery, RequestTotals, RequestView,
+    Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestQuery, RequestTotals, RequestView,
     StorageView, Transport, TryView, Usage, UsageBy, UsageRow, UsageState,
 };
 
@@ -45,7 +45,7 @@ pub struct StoragePart {
 
 /// 数据目录里的一个文件算哪一类。当前的主数据库不在这里，它按内容分。
 fn file_kind(name: &str) -> Option<&'static str> {
-    if name.starts_with("telemetry.") && [".old", ".bad"].iter().any(|end| name.contains(end)) {
+    if name.starts_with("telemetry.") && name.contains(".bad") {
         Some("backups")
     } else if name == "elainahub.log" || name == "elainahub.log.1" {
         Some("logs")
@@ -247,21 +247,17 @@ fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<Vec<(u8, [HeaderLi
 }
 
 /// 拼出 WHERE 后面的条件和它们的参数。值只走绑定。
-fn conditions<'q>(db: &Db, q: &'q RequestQuery) -> Result<(String, Vec<Value<'q>>), DbError> {
-    let f = &q.page;
-    // 带上 <> 0 才用得到 request_outcome 索引。
-    let outcome = if f.outcome == Some(outcome::OK) { "r.outcome = ?" } else { "r.outcome <> 0 AND r.outcome = ?" };
+fn conditions<'q>(db: &Db, q: &'q RequestQuery, outcomes: &[u8]) -> Result<(String, Vec<Value<'q>>), DbError> {
     // 边答边压的是主对话，按压缩筛时也要有它。
     let kind = if q.class == Some(class::COMPACTION) { "r.compact IS NOT NULL AND ? >= 0" } else { "r.class = ?" };
     let number = |v: Option<i64>| v.map(Value::Int);
     let time = |ms: i64| id_at(ms.min(i64::MAX >> 10));
     let given = [
-        ("r.id < ?", number(f.before.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))),
-        ("r.channel_id = ?", number(f.channel.map(i64::from))),
-        ("r.account_id = ?", number(f.account.map(i64::from))),
-        (outcome, number(f.outcome.map(i64::from))),
-        ("r.client = ?", f.client.as_deref().map(Value::Text)),
-        ("r.model = ?", f.model.as_deref().map(Value::Text)),
+        ("r.id < ?", number(q.before.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))),
+        ("r.channel_id = ?", number(q.channel.map(i64::from))),
+        ("r.account_id = ?", number(q.account.map(i64::from))),
+        ("r.client = ?", q.client.as_deref().map(Value::Text)),
+        ("r.model = ?", q.model.as_deref().map(Value::Text)),
         ("r.id >= ?", number(q.since.map(time))),
         ("r.id < ?", number(q.until.map(time))),
         ("r.protocol = ?", number(q.protocol.map(|p| p as i64))),
@@ -274,10 +270,18 @@ fn conditions<'q>(db: &Db, q: &'q RequestQuery) -> Result<(String, Vec<Value<'q>
             "instr(lower(r.model || char(10) || coalesce(r.error, '')), lower(?)) > 0",
             q.q.as_deref().map(Value::Text),
         ),
-        ("r.origin = ?", f.origin.as_deref().map(Value::Text)),
+        ("r.origin = ?", q.origin.as_deref().map(Value::Text)),
     ];
-    let mut sql = String::from(if q.failed { "r.outcome <> 0" } else { "1" });
+    let mut sql = String::from("1");
     let mut values = Vec::new();
+    if !outcomes.is_empty() {
+        // 带上 <> 0 才用得到 request_outcome 索引。
+        if !outcomes.contains(&outcome::OK) {
+            sql.push_str(" AND r.outcome <> 0");
+        }
+        sql.push_str(&format!(" AND r.outcome IN ({})", vec!["?"; outcomes.len()].join(",")));
+        values.extend(outcomes.iter().map(|one| Value::Int((*one).into())));
+    }
     for (clause, value) in given {
         if let Some(value) = value {
             sql.push_str(" AND ");
@@ -304,14 +308,22 @@ fn has_costs(db: &Db) -> Result<bool, DbError> {
     Ok(db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
 }
 
+/// 每种结果各走一次索引再合并：一条 `IN` 会把命中的全排一遍序。
 fn search(db: &Db, q: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
-    let (filter, mut values) = conditions(db, q)?;
-    values.push(Value::Int(i64::try_from(q.page.limit).unwrap_or(i64::MAX)));
-    db.rows(&format!("{LIST} WHERE {filter} ORDER BY r.id DESC LIMIT ?"), &values, view)
+    let any: Option<&[u8]> = q.outcomes.is_empty().then_some(&[]);
+    let mut out = Vec::new();
+    for outcomes in q.outcomes.chunks(1).chain(any) {
+        let (filter, mut values) = conditions(db, q, outcomes)?;
+        values.push(Value::Int(i64::try_from(q.limit).unwrap_or(i64::MAX)));
+        out.extend(db.rows(&format!("{LIST} WHERE {filter} ORDER BY r.id DESC LIMIT ?"), &values, view)?);
+    }
+    out.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
+    out.truncate(q.limit);
+    Ok(out)
 }
 
 fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbError> {
-    let (filter, values) = conditions(db, q)?;
+    let (filter, values) = conditions(db, q, &q.outcomes)?;
     let priced = priced && has_costs(db)?;
     let cost = if priced {
         "(SELECT sum(c.cost_nano) FROM ft_cost c WHERE c.time_ms = (r.id >> 10) AND c.request_id = r.id)"
@@ -513,10 +525,6 @@ fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
 }
 
 impl Store {
-    pub fn list(&self, filter: &RequestFilter) -> Result<Vec<RequestView>, DbError> {
-        self.search(&RequestQuery { page: filter.clone(), ..RequestQuery::default() })
-    }
-
     /// 新的在前。只按时间、渠道、账号、密钥、模型、会话、失败的结果之一筛是 O(log n + limit)；
     /// 再加别的条件，要往回扫这一项和时间范围里的记录。
     pub fn search(&self, query: &RequestQuery) -> Result<Vec<RequestView>, DbError> {

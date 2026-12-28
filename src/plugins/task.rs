@@ -80,7 +80,6 @@ pub fn boot(plugin: &Instance, name: &str, data: Bytes) -> Result<Value, String>
 fn invoke(plugin: &Instance, job: &Job) -> Result<Sink, String> {
     let Some(hook) = plugin.vtable.task else { return Err(coded(Said::new("error.plugin.no_task"))) };
     let view = TaskView {
-        size: size_of::<TaskView<'_>>() as u32,
         kind: job.kind,
         status: job.status,
         channel: job.channel,
@@ -264,7 +263,7 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
         let version = headers.entry(HeaderName::from_static("anthropic-version"));
         version.or_insert(HeaderValue::from_static("2023-06-01"));
     }
-    let client = app.upstreams.for_account(&channel, &account).map_err(coded)?;
+    let client = app.upstreams.for_account(&channel, &account, &app.config().proxy).map_err(coded)?;
     let auth =
         timeout(SEND_TIMEOUT, app.pool.auth(&account)).await.map_err(|_| coded(Said::new("error.plugin.auth_timeout")))?.map_err(|e| coded(e.into()))?;
     // 余额之类的查询不花钱，不记。

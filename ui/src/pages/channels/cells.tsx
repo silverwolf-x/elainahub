@@ -6,10 +6,10 @@ import { Amount, Bar, type IconName, Label, StateMark, Tap, type Tone } from "..
 import { seeRequest, type Tested } from "./state";
 
 export const STRATEGY = [
-  { value: "weighted" as const, get text() { return t("common.round_robin"); }, get help() { return t("channels.rr_help"); } },
-  { value: "priority" as const, get text() { return t("channels.by_priority"); }, get help() { return t("channels.by_priority_help"); } },
-  { value: "least_used" as const, get text() { return t("common.most_left"); }, get help() { return t("channels.most_left_help"); } },
-  { value: "least_inflight" as const, get text() { return t("common.least_busy"); }, get help() { return t("channels.idle_help"); } },
+  { value: "round_robin" as const, get text() { return t("common.round_robin"); }, get help() { return t("channels.rr_help"); } },
+  { value: "random" as const, get text() { return t("common.random"); }, get help() { return t("channels.random_help"); } },
+  { value: "most_left" as const, get text() { return t("common.most_left"); }, get help() { return t("channels.most_left_help"); } },
+  { value: "least_busy" as const, get text() { return t("common.least_busy"); }, get help() { return t("channels.idle_help"); } },
 ];
 const BRAND: Record<string, string> = { codex: "openai", moonshot: "kimi", other: "" };
 export const brandOf = (channel: Channel) => {

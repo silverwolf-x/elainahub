@@ -111,14 +111,30 @@ impl Draft {
         set(self.doc.as_table_mut(), Level::Root, path, value)
     }
 
-    /// `upstream.1.name`；名字里有点号时写成 `/model/gpt-4.1/tier`，其中 `~1` 是斜杠，`~0` 是波浪号。
+    /// `upstream.1.name`；`upstream` 本身写编号列表是给渠道排先后；名字里有点号时写成 `/model/gpt-4.1/targets`，其中 `~1` 是斜杠，`~0` 是波浪号。
     pub(crate) fn set_path(&mut self, path: &str, value: &Json) -> Result<(), EditError> {
         let parts = split(path);
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         if matches!(parts.as_slice(), ["schema" | "next_id", ..]) {
             return Err(EditError::Invalid(Said::new("config.path_fixed").with("path", path)));
         }
-        self.set(&parts, value)
+        match (parts.as_slice(), value) {
+            (["upstream"], Json::Array(ids)) => self.order(ids),
+            _ => self.set(&parts, value),
+        }
+    }
+
+    /// 按这些编号重新排渠道，没写到的留在后面。渠道的先后就是选路的先后。时间 O(渠道数²)。
+    fn order(&mut self, ids: &[Json]) -> Result<(), EditError> {
+        let all = entries(self.doc.as_table_mut(), "upstream")?;
+        let mut tables: Vec<Table> = std::mem::take(all).into_iter().collect();
+        tables.sort_by_key(|table| {
+            let id = table.get("id").map(to_json);
+            ids.iter().position(|one| id.as_ref() == Some(one)).unwrap_or(ids.len())
+        });
+        tables.iter_mut().for_each(unplace);
+        *all = tables.into_iter().collect();
+        Ok(())
     }
 
     /// 渠道地址改了，原来在旧地址（同协议、主机、端口）上的手写接口跟着搬到新地址，路径不变：
@@ -309,6 +325,18 @@ fn entries<'t>(table: &'t mut dyn TableLike, key: &str) -> Result<&'t mut ArrayO
     item.as_array_of_tables_mut().ok_or_else(wrong)
 }
 
+/// 忘掉这张表和它里面的表在原文的位置，写出时才照现在的先后。
+fn unplace(table: &mut Table) {
+    table.set_position(None);
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(inner) => unplace(inner),
+            Item::ArrayOfTables(all) => all.iter_mut().for_each(unplace),
+            _ => {}
+        }
+    }
+}
+
 /// 写一个值。旧值前后的空白和注释留着；值没变就一个字节都不动。
 fn put(table: &mut dyn TableLike, key: &str, value: &Json) -> Result<(), EditError> {
     if value.is_null() {
@@ -316,20 +344,6 @@ fn put(table: &mut dyn TableLike, key: &str, value: &Json) -> Result<(), EditErr
         return Ok(());
     }
     if table.get(key).is_some_and(|old| to_json(old) == *value) {
-        return Ok(());
-    }
-    if key == "tier"
-        && let Some(tiers) = value.as_array()
-    {
-        let mut all = ArrayOfTables::new();
-        for tier in tiers {
-            let mut entry = Table::new();
-            for (field, value) in tier.as_object().into_iter().flatten() {
-                put(&mut entry, field, value)?;
-            }
-            all.push(entry);
-        }
-        table.insert(key, all.into());
         return Ok(());
     }
     let mut value = to_toml(value).map_err(|e| EditError::Invalid(Said::new(e).with("key", key)))?;

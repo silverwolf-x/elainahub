@@ -3,7 +3,6 @@
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::mem::{MaybeUninit, offset_of};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -192,7 +191,7 @@ fn map(path: &Path) -> Result<VTable, String> {
     }
 }
 
-/// 旧插件的表比较短，缺的钩子当作没有。
+/// 版本和表大小都要和本程序一致。
 ///
 /// # Safety
 /// `table` 是插件入口返回的指针，至少前 8 字节可读，`size` 如实填写。
@@ -205,19 +204,9 @@ unsafe fn read_table(table: *const VTable) -> Result<VTable, String> {
     if abi != ABI {
         return Err(wrong_abi(abi));
     }
-    let required = offset_of!(VTable, request);
-    if size < required {
+    if size != size_of::<VTable>() {
         return Err(coded(Said::new("error.plugin.vtable")));
     }
-    let mut own = MaybeUninit::<VTable>::zeroed();
-    // SAFETY: 两边都至少有这么长。没有复制到的部分是零，也就是 `None`。
-    unsafe {
-        std::ptr::copy_nonoverlapping(table.cast::<u8>(), own.as_mut_ptr().cast::<u8>(), size.min(size_of::<VTable>()));
-        let start = own.as_ptr().cast::<usize>();
-        let must = [offset_of!(VTable, create), offset_of!(VTable, configure), offset_of!(VTable, destroy)];
-        if must.into_iter().any(|at| *start.byte_add(at) == 0) {
-            return Err(coded(Said::new("error.plugin.vtable")));
-        }
-        Ok(own.assume_init())
-    }
+    // SAFETY: 大小一致，整张表可读。
+    Ok(unsafe { *table })
 }

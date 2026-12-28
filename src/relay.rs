@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use elaina_plugin::{event, outcome};
+use elaina_plugin::{event, operation, outcome};
 use hyper::HeaderMap;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::CONTENT_LENGTH;
@@ -19,7 +19,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::App;
 use crate::accounts::{Account, Job};
-use crate::plugins::{Conversion, Converter, Ended};
+use crate::plugins::{Conversion, Converter};
 use crate::proxy::{PLAIN_BUDGET, generates};
 use crate::redact::{self, Known};
 use crate::route::Pick;
@@ -188,9 +188,8 @@ impl Log {
         self.app.pool.punish(&pick.account, &pick.gate, &job, decision, live.started_ms);
     }
 
-    /// 当前这次尝试结束，每次尝试只有第一次调用有效。返回插件是否要求不算数，以及归还的候选。
-    /// 内层出错表示请求必须失败（R01），前提是还没有提交。
-    pub(crate) fn end(&mut self, outcome: u8, rule: u8) -> Option<(Result<bool, Said>, Pick)> {
+    /// 当前这次尝试结束，每次尝试只有第一次调用有效。返回归还的候选。
+    pub(crate) fn end(&mut self, outcome: u8, rule: u8) -> Option<Pick> {
         let live = self.live.take()?;
         let committed = self.committed;
         let this = self.this();
@@ -199,9 +198,15 @@ impl Log {
         if !committed && outcome != outcome::OK {
             this.ttft_ms = None;
         }
-        let ended = Ended { outcome, rule, status: this.status, committed, duration_ms: this.duration_ms };
-        let again = self.with_attempt(|record, attempt| record.plugins.end(attempt, &ended));
-        Some((again.unwrap_or(Ok(false)).map_err(Into::into), live.pick))
+        let took_ms = this.duration_ms;
+        // 用户中途按停的，上游已经建好了缓存。数 token 走单独的限流，不说明这个账号能用。
+        let served = outcome == outcome::OK || outcome == outcome::CANCELED && committed;
+        if let Some(record) = self.record.as_deref().filter(|_| served)
+            && matches!(record.req.operation, operation::GENERATE | operation::COMPACT)
+        {
+            self.app.pool.sticky().bind(&record.req, live.pick.account.id, took_ms);
+        }
+        Some(live.pick)
     }
 
     /// 给客户端的报错用哪种语言。

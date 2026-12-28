@@ -14,16 +14,10 @@ use crate::{App, Snapshot, sqlite};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
     let accounts = app.pool.views(channel.id);
-    let hidden = channel.hidden.iter().map(|check| {
-        let today = accounts.iter().find(|a| a.id == check.account).map_or(0, |a| a.requests);
-        hidden::view(check, today)
-    });
     ChannelView {
         id: channel.id,
         name: channel.name.clone(),
         enabled: channel.enabled,
-        priority: channel.priority,
-        weight: channel.weight,
         strategy: channel.strategy,
         sticky: channel.sticky,
         proxy: mask_proxy(&channel.proxy),
@@ -32,7 +26,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         base_url: channel.base_url.clone(),
         preset: channel.preset.clone(),
         allow_private: channel.allow_private,
-        hidden: hidden.collect(),
+        hidden: channel.hidden.iter().map(hidden::view).collect(),
         check: app.checks().get(&channel.id).cloned(),
         accounts,
     }
@@ -100,7 +94,6 @@ pub(super) fn totals(app: &App) -> Value {
         "write_errors": counters.write_errors,
         "truncated_bytes": counters.truncated_bytes,
         "disk_bytes": counters.disk_bytes,
-        "stats": app.store.stats(),
     })
 }
 
@@ -128,6 +121,9 @@ pub(super) fn state(app: &App) -> Value {
         "allowed_hosts": config.allowed_hosts,
         "proxy": mask_proxy(&config.proxy),
         "replay_unknown": config.replay_unknown,
+        "sticky_minutes": config.sticky_minutes,
+        "quota_percent": config.quota_percent,
+        "retry_empty": config.retry_empty,
         "close_to_tray": config.close_to_tray,
         "storage": config.storage,
         "uptime_s": app.started.elapsed().as_secs(),

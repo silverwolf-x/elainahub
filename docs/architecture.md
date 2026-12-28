@@ -150,7 +150,7 @@ flowchart TB
 | 新增一种 agent | `features/agent-名字` | 其他 agent |
 | 换掉协议转换库 | `features/translate-respan` | 同协议直通、路由 |
 | 某一处转换细节 | 对应的 `ft-` 模块，例如签名、推理回传 | 其他转换 |
-| 会话粘性、场景规则 | `features/ft-affinity`、`ft-scene` | 故障转移 |
+| 会话粘性、场景规则 | `src/sticky.rs`、`ft-scene` | 故障转移 |
 | 重试与冷却规则 | `crates/elaina-route` 的判定表 | 所有功能模块 |
 | 写库速度 | `crates/elaina-store` | 所有表的定义 |
 | 价格算法 | `features/ft-cost` | 用量数据 |
@@ -442,7 +442,6 @@ pub struct Candidate {
     pub protocol: Protocol,
     pub model: UpstreamModel,
     pub credential: CredentialRef,
-    pub weight: u32,
 }
 /// 版本随密钥内容变化。换了新密钥，旧冷却自动失效。
 pub enum CredentialRef {
@@ -453,7 +452,7 @@ pub enum CredentialRef {
 /// 上游的结果先变成这个类型，再交给判定函数。
 pub enum AttemptOutcome {
     Success { usage: Usage, has_content: bool },
-    EmptyRejected { usage: Usage },  // ft-empty-guard 把空回复改判成失败
+    EmptyRejected { usage: Usage },  // 开了 `retry_empty`，空回复改判成失败
     Rejected { status: u16, kind: ErrorKind, limits: RateLimits, raw: Bytes }, // kind 由 wire 归一化得出。raw 是错误正文，至多 64 KiB
     NotSent(ConnectError),
     Unknown(LostReason),            // 可能已送达，但没有任何输出
@@ -706,7 +705,7 @@ Gemini 的模型名、是否流式和操作都在网址里，正文没有 `model
 - 出现第一个内容事件，包括文本、thinking 和工具参数增量，或者不认识的事件。
 - 前导达到 64 个事件或 256 KiB。
 
-**没有内容就正常结束时，不自动提交。** 先调用 `attempt_end`。没有功能改判，就把这次空回复原样交给客户端。`ft-empty-guard` 改判成 `EmptyRejected`，状态机就换下一个候选。relay 留着最近一次空回复，它只有前导，很小。候选都用完时，有空回复就交付空回复，不把它变成错误。
+**没有内容就正常结束时，不自动提交。** 默认把这次空回复原样交给客户端。设置里开了 `retry_empty` 就换下一个候选。relay 留着最近一次空回复，它只有前导，很小。候选都用完时，有空回复就交付空回复，不把它变成错误。
 
 **非流式响应** 收完整个正文后走同一条路：先 `attempt_end`，再由状态机决定交付还是换候选。
 
@@ -769,8 +768,8 @@ Go 和 Rust 的网关都出过请求体堆积导致的内存事故（CLIProxyAPI
 ### 10.2 选择顺序
 
 1. 最高的可用层。
-2. 去掉功能模块要求**回避**的候选。只有同一层还剩别的可用候选时才去掉，否则照用，不下沉到下一层。`ft-quota-window` 用它。
-3. 功能模块给出的**首选**，如果它还在。`ft-affinity` 用它实现会话粘性。
+2. 去掉功能模块要求**回避**的和额度用到 `quota_percent` 的候选。只有同一层还剩别的可用候选时才去掉，否则照用，不下沉到下一层。
+3. 这个会话上次成功用的账号，如果它还在（会话粘性，`src/sticky.rs`）。
 4. 平滑加权轮询。
 
 回避优先于首选。主力只有一把密钥时，额度快用完也继续用它，直到真的用尽，不浪费剩余额度。
@@ -781,7 +780,7 @@ Go 和 Rust 的网关都出过请求体堆积导致的内存事故（CLIProxyAPI
 
 首选只影响第一次选谁，不影响是否重试。这条规则直接对应 new-api #4541 和 CLIProxyAPI #8943 的缺陷。
 
-### 10.3 会话标识与粘性（`ft-affinity`）
+### 10.3 会话标识与粘性（`src/sticky.rs`）
 
 会话标识由 agent 模块给出，依次取：
 
@@ -835,7 +834,7 @@ Claude Code 在设置 `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` 后，会用 `x-claud
 | R50 | 503、529、过载 | 路由 | 换路由 | 有 `Retry-After` 就用，否则 10 s / 5 min / 3 |
 | R51 | 其余 5xx | 路由 | 换路由 | 10 s / 5 min / 3 |
 | R60 | 2xx 但无法解码 | 无 | 停止 | 可能已计费，不重放 |
-| R61 | `EmptyRejected`：`ft-empty-guard` 把空回复改判成失败 | 无 | 换候选。用完时交付最近一次空回复 | 无 |
+| R61 | `EmptyRejected`：开了 `retry_empty`，空回复改判成失败 | 无 | 换候选。用完时交付最近一次空回复 | 无 |
 | R99 | 未识别 | 无 | 换路由 | 无 |
 
 Messages 的 thinking 签名被拒时，网关不动手。Claude Code 收到原始 400 会自己去掉旧的 thinking 块再重试，这是[官方文档](https://code.claude.com/docs/en/llm-gateway-protocol.md)写明的行为。网关改写历史反而可能引发同一个错误。
@@ -903,7 +902,7 @@ count_tokens = false
 
 | 来源 | 写法 | 谁实现 | 能否多个账号 |
 |---|---|---|---|
-| API 密钥 | `secret = "secret:名字"` | `elaina-upstream` | 能。同一上游放多把，有权重、单独冷却、单独代理 |
+| API 密钥 | `secret = "secret:名字"` | `elaina-upstream` | 能。同一上游放多把，有优先级、单独冷却、单独代理 |
 | 客户端自带登录 | `auth = "client"` | `features/cred-client-login` | 能。谁的客户端就用谁的登录，网关不保存 |
 | 外部账号程序 | 普通上游，地址指向 CLIProxyAPI 等 | 不需要代码 | 由那个程序管理 |
 | 以后的新来源 | `auth = "模块名"` | 新建 `features/cred-*` | 由模块决定 |
@@ -914,7 +913,7 @@ count_tokens = false
 [[upstream.key]]
 id = "work"
 secret = "secret:openai.work"
-weight = 2
+priority = 0                          # 数字小的先用，只在这个上游里比
 proxy = "socks5h://127.0.0.1:7890"    # 覆盖上游的代理。代理不通时报错，不改走直连
 headers = { "openai-organization" = "org-example" }   # 这把密钥专用的头。值也可以写 "secret:名字"
 enabled = true
@@ -1103,7 +1102,7 @@ flowchart LR
 | 换账号时清掉 `x-codex-turn-state` | 官方约定它不能跨轮次、跨账号使用 | 离开登录直通时由核心强制；多把密钥之间由 `ft-turnstate`。响应头和流内的值都认。不知道是谁签发的，一律删掉 |
 | 记录推理强度、档位、`top_p` | 能看出是客户端改了默认值，还是服务器变了 | `ft-facts` |
 | 手动换上游 | 受限是账号级或中转级时有效 | 路由配置 |
-| 会话粘性 | 只为缓存命中，没有证据能防降智 | `ft-affinity` |
+| 会话粘性 | 只为缓存命中，没有证据能防降智 | `src/sticky.rs` |
 
 ### 14.5 不做的
 
@@ -1228,21 +1227,16 @@ proxy = "socks5h://127.0.0.1:7890"    # 可选，每个上游单独设。带密�
 [[upstream.key]]
 id = "a"
 secret = "env:DEEPSEEK_API_KEY"
-weight = 2
 
 [[model]]
 name = "claude-opus-5-6"
-
-[[model.tier]]                        # 第一层
-targets = [{ upstream = "anthropic", model = "claude-opus-5-6" }]
-
-[[model.tier]]                        # 第一层不可用时
-targets = [{ upstream = "deepseek", model = "deepseek-v4-pro" }]
+targets = [                           # 前面的用不了才用后面的
+  { upstream = "anthropic", model = "claude-opus-5-6" },
+  { upstream = "deepseek", model = "deepseek-v4-pro" },
+]
 
 [[model]]
 name = "cheap"
-
-[[model.tier]]
 targets = [{ upstream = "deepseek", model = "deepseek-v4-flash" }]
 
 [[upstream]]

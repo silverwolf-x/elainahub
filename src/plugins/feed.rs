@@ -114,7 +114,7 @@ fn unzip(data: &[u8]) -> Result<Bytes, Said> {
 }
 
 async fn download(app: &App, url: &str, etag: &str) -> Result<Got, Said> {
-    let client = app.upstreams.client("", oauth::endpoints().local)?;
+    let client = app.upstreams.client(&app.config().proxy, oauth::endpoints().local)?;
     let mut request = Request::new(SendBody::from(Bytes::new()));
     *request.uri_mut() = url.parse().map_err(|e: hyper::http::uri::InvalidUri| {
         Said::new("error.feed.url").with("detail", e.to_string())

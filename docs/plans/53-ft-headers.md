@@ -45,5 +45,5 @@
 
 ## 这一轮- 「网关→上游」改在加完凭据、发送之前抄，并先把 `host`、`content-length` 写进头里（只走 HTTP/1）。客户端带来的凭据头补回「客户端→网关」。
 - 取消身份档，会话、账号一类存原值；不认识的请求头默认存原值；插件看到的也是原值。
-- `GET /api/requests/{id}/headers` 返回 `{attempts, client}`。
+- 头随 `GET /api/requests/{id}` 一起返回（`req_headers`、`sent_headers`、`tries`）。
 - 没记到：网关发给客户端时 HTTP 库补的 `date` 和长度。

@@ -3,6 +3,7 @@ import { effect, signal, View, type ViewRef, windowSize } from "nsh";
 import { type Detail as Full, getRequest, type Row, say, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, IconButton, Label, Pill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, StreamPill, toast } from "../../ui";
+import { PluginViews } from "../plugins/Views";
 import { brandOf, cacheRate, converted, errorText, inputTotal, short, speedOf, Status, tagsOf, used } from "./cells";
 import { all, open, opened, openSession, type Part, rows, session } from "./state";
 
@@ -95,6 +96,7 @@ export function Detail() {
               <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<Pill text={full().cost_pending ? t("requests.still_pricing") : t("common.unpriced")} tone="yellow" />}><Amount kind="money" digits={4} int={3} strong value={full().cost_usd} /></If></View>
             </If>
           </Section>
+          <PluginViews slot="request" subject={full().id} />
           <Section title={t("requests.headers")} tall={windowSize().height - 150} ref={(view) => (places.head = view)} actions={<><SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class="w-44" /><CopyButton label={t("requests.copy_masked")} text={() => asText(changes(full()))} /></>}>
             <Each of={changes(full())} key={(one) => one.title}>{(one) => <Changes title={one().title} note={one().note} list={one().list.filter((item) => `${item.name} ${item.before} ${item.after}`.toLowerCase().includes(find().toLowerCase()))} empty={one().list.length ? t("common.no_match") : t("requests.no_record")} />}</Each>
           </Section>

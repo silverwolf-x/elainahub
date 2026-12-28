@@ -103,7 +103,7 @@ async fn fetch(
     let mut request = Request::new(Bytes::new().into());
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
-    let response = app.upstreams.for_account(channel, account)?.request(request).await.map_err(|e| explain(&e))?;
+    let response = app.upstreams.for_account(channel, account, &app.config().proxy)?.request(request).await.map_err(|e| explain(&e))?;
     let (head, body) = response.into_parts();
     if head.status != StatusCode::OK {
         return Err(Said::new("login.official_status").with("status", head.status.as_u16()));

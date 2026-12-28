@@ -322,7 +322,7 @@ fn failover_stream_usage_and_restart() {
         r["session"].as_str().expect("session").to_owned()
     };
     let items = api.records(&gateway);
-    let path = format!("/api/requests/{}/headers", items[0]["id"]);
+    let path = format!("/api/requests/{}", items[0]["id"]);
     let shown = api.admin(&gateway, "GET", &path, json!(null)).to_string();
     for real in ["plain-note", "content-length", "\"host\"", "authorization"] {
         assert!(shown.contains(real), "{real}");

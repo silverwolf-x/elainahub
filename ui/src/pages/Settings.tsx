@@ -131,6 +131,25 @@ function Network() {
   );
 }
 
+/** 0 是关闭。 */
+function Limit(props: { field: "sticky_minutes" | "quota_percent"; title: string; note: string; options: number[]; unit: (n: number) => string }) {
+  const now = () => state()![props.field];
+  const options = () => [...new Set([0, ...props.options, now()])].sort((a, b) => a - b).map((n) => ({ value: String(n), text: n ? props.unit(n) : t("settings.turned_off") }));
+  const pick = (value: string | null) => { if (value) void save({ ["/server/" + props.field]: Number(value) }, { ["/server/" + props.field]: now() }); };
+  return <Row title={props.title} note={props.note}><Select class="w-32" label={props.title} value={String(now())} options={options()} onChange={pick} /></Row>;
+}
+function Routing() {
+  return (
+    <Card title={t("settings.routing")} icon="rotation" flush>
+      <Limit field="sticky_minutes" title={t("settings.sticky")} note={t("settings.sticky_note")} options={[15, 30, 60, 240, 1440]} unit={(n) => t("settings.minutes", { n })} />
+      <Limit field="quota_percent" title={t("settings.quota_limit")} note={t("settings.quota_limit_note")} options={[80, 90, 95, 100]} unit={(n) => n + "%"} />
+      <Row title={t("settings.retry_empty")} note={t("settings.retry_empty_note")}>
+        <Switch label={t("settings.retry_empty")} on={state()!.retry_empty} onChange={(on) => void save({ "/server/retry_empty": on }, { "/server/retry_empty": !on })} />
+      </Row>
+    </Card>
+  );
+}
+
 const days = (n: number) => t("settings.days", { n });
 const DAYS = [7, 30, 90, 180, 365];
 const LIMITS = [128, 512, 1024, 4096, 10240];
@@ -257,6 +276,7 @@ export function Settings() {
         <Keys />
         <Models />
         <Network />
+        <Routing />
         <Storage />
         <Backups />
         <About />

@@ -1,8 +1,9 @@
 import { effect, signal, untracked, View, windowSize } from "nsh";
 import { t, type TranslationKey } from "nsh/i18n";
-import { call, say, type Said, type Plugin, type PluginAction, type PluginList, type PluginSetting, type PluginTable, type Words, why, type BoardAccount } from "../api";
+import { call, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, type BoardAccount } from "../api";
 import * as T from "../text";
 import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, IconButton, Label, Pill, SearchField, Section, Segmented, Select, Switch, toast, complain } from "../ui";
+import { readViews, type ViewGot, ViewList } from "./plugins/Views";
 import { type AccountOption, facts, GROUPS, groupName, register, word } from "./plugins/data";
 
 const hours = signal<"24" | "168" | "720">("168");
@@ -15,7 +16,7 @@ const revision = signal(0);
 const problem = signal("");
 const openId = signal("");
 const account = signal<string | null>(null);
-const views = signal<{ at: number; id: string; words: Words; table: PluginTable | null; error: string }[]>([]);
+const views = signal<ViewGot[]>([]);
 const answer = signal("");
 const ask = signal<{ title: string; text: string; action: string; run: () => Promise<unknown> } | null>(null);
 
@@ -61,19 +62,9 @@ async function set(plugin: Plugin, key: string, value: unknown) {
   await load();
 }
 
-async function readViews(plugin: Plugin) {
-  const wanted = (plugin.manifest.view ?? []).map((view, at) => ({ view, at })).filter((one) => one.view.slot === "page" || one.view.slot === "compare" || (one.view.slot === "account" && account()));
+async function loadViews(plugin: Plugin) {
   const range = hours();
-  const got = await Promise.all(wanted.map(async ({ view, at }) => {
-    const subject = view.slot === "account" ? "&subject=" + account() : "";
-    try {
-      const table = await call<PluginTable>("GET", `${path(plugin.id)}/view/${at}?hours=${range}${subject}`);
-      register([], [[plugin.id, table]]);
-      return { at, id: plugin.id, words: view.label, table, error: "" };
-    } catch (error) {
-      return { at, id: plugin.id, words: view.label, table: null, error: why(error) };
-    }
-  }));
+  const got = await readViews(plugin, (slot) => slot === "page" || slot === "compare" || (slot === "account" && !!account()), (slot) => `?hours=${range}${slot === "account" ? "&subject=" + account() : ""}`);
   if (openId() === plugin.id && range === hours()) views.set(got);
 }
 
@@ -82,7 +73,7 @@ async function press(plugin: Plugin, action: PluginAction) {
     try {
       const got = await call<unknown>("POST", `${path(plugin.id)}/action/${action.id}`, action.slot === "account" ? { account: Number(account()) } : {});
       answer.set(t("common.pair", { name: word(plugin.id, `action_${action.id}`, action.label), value: facts(got) }));
-      await readViews(plugin);
+      await loadViews(plugin);
     } catch (error) {
       answer.set(t("plugins.action_failed", { name: word(plugin.id, `action_${action.id}`, action.label), why: why(error) }));
     }
@@ -121,38 +112,6 @@ function Setting(props: { plugin: Plugin; spec: PluginSetting }) {
 const CHOICES = ["audio", "both", "drop", "refuse", "none"];
 const choice = (value: string) => (CHOICES.includes(value) ? t(`plugins.choice_${value}` as TranslationKey) : value);
 
-function Results() {
-  return (
-    <Each of={views()} key={(one) => one.at}>
-      {(one) => (
-        <Section title={word(one().id, `view_${one().at}`, one().words)}>
-          <If when={one().table?.needs}><Label size="xs" wrap tone="muted" text={t("plugins.needs", { list: T.list(one().table?.needs ?? []) })} /></If>
-          <If when={!one().table?.needs}>
-          <If when={one().table} else={<Label size="xs" wrap tone="red" text={one().error} />}>
-            {(table) => (
-              <If when={table().rows.length} else={<Label size="xs" tone="muted" text={t("plugins.no_records")} />}>
-                <Each of={table().rows.slice(0, 20)} key={(_, at) => at}>
-                  {(row) => <View class="border-b border-line pb-1"><Label size="xs" wrap text={table().columns.map((c, i) => cell(one().id, c, row()[i])).filter(Boolean).join(t("common.comma"))} /></View>}
-                </Each>
-                <If when={table().more || table().rows.length > 20}><Label size="xs" tone="muted" text={t("plugins.first_20")} /></If>
-              </If>
-            )}
-          </If>
-          </If>
-        </Section>
-      )}
-    </Each>
-  );
-}
-function cell(id: string, column: PluginTable["columns"][number], value: unknown) {
-  if (value == null || value === "") return "";
-  // 单元格里插件用 said! 给的话，网关已经补好键。
-  if (typeof value === "object") return word(id, `column_${column.key}`, column.label) + " " + say(value as Said);
-  const n = Number(value);
-  const text = column.kind === "time" ? T.date(n) + " " + T.clock(n) : column.kind === "money" ? T.money(n) : column.kind === "percent" ? T.percent(n, 1) : word(id, `value_${column.key}_${value}`, column.values?.[String(value)]) || String(value);
-  return word(id, `column_${column.key}`, column.label) + " " + text;
-}
-
 const notes = (id: string) => (listing()?.events ?? []).filter((one) => one.plugin === id).slice(-20).reverse();
 
 function remove(id: string) {
@@ -176,15 +135,15 @@ function Panel() {
             </If>
             <If when={actions().length}>
               <Section title={t("plugins.actions")} note={one().enabled ? "" : t("plugins.off_note")}>
-                <If when={needsAccount()}><Select label={t("common.account")} placeholder={accounts().length ? t("plugins.pick_account") : t("common.no_accounts")} searchable value={account()} options={accounts()} onChange={(value) => { account.set(value); answer.set(""); void readViews(one()); }} /></If>
+                <If when={needsAccount()}><Select label={t("common.account")} placeholder={accounts().length ? t("plugins.pick_account") : t("common.no_accounts")} searchable value={account()} options={accounts()} onChange={(value) => { account.set(value); answer.set(""); void loadViews(one()); }} /></If>
                 <View class="flex-row flex-wrap gap-2"><Each of={actions()} key={(a) => a.id}>{(a) => <Button size="sm" text={word(one().id, `action_${a().id}`, a().label)} disabled={!one().enabled || (a().slot === "account" && !account())} onPress={() => void press(one(), a())} />}</Each></View>
                 <If when={answer()}><Label size="xs" wrap text={answer()} /></If>
               </Section>
             </If>
             <If when={views().length}>
-              <Segmented label={t("common.range")} value={hours()} options={[{ value: "24", text: t("plugins.h24") }, { value: "168", text: t("common.week") }, { value: "720", text: t("common.month") }]} onChange={(value) => { hours.set(value); void readViews(one()); }} />
+              <Segmented label={t("common.range")} value={hours()} options={[{ value: "24", text: t("plugins.h24") }, { value: "168", text: t("common.week") }, { value: "720", text: t("common.month") }]} onChange={(value) => { hours.set(value); void loadViews(one()); }} />
             </If>
-            <Results />
+            <ViewList list={views()} />
             <If when={notes(one().id).length}>
               <Section title={t("plugins.messages")}>
                 <Each of={notes(one().id)} key={(_, at) => at}>
@@ -207,7 +166,7 @@ function open(plugin: Plugin) {
   answer.set("");
   account.set(null);
   openId.set(plugin.id);
-  void readViews(plugin);
+  void loadViews(plugin);
 }
 /** 宽屏一行一张表的列：插件、用处、关掉后、特点、开关和按钮。表头和行共用。 */
 const COL = { name: "w-52", about: "min-w-0 flex-[3]", off: "min-w-0 flex-[2]", marks: "w-36", act: "w-28" };

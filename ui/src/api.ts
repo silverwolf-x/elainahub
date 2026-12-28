@@ -271,7 +271,7 @@ export const tryModel = (channel_id: number, model: string) => call<{ error?: Sa
 
 // ---- 渠道，字段照 src/types.rs 的 ChannelView、AccountView 和 LoginStatus
 export type AccountKind = "api_key" | "codex" | "claude" | "client_login";
-export type Strategy = "weighted" | "priority" | "least_used" | "least_inflight";
+export type Strategy = "round_robin" | "random" | "most_left" | "least_busy";
 export type AccountState =
   | { state: "ready" | "disabled" | "full" | "refreshing" }
   | { state: "cooling"; until_ms: number; rule: number; reason: Said }
@@ -286,13 +286,13 @@ export interface Account {
   windows: QuotaWindow[]; balance: Balance | null; usage_checked_ms: number; usage_error: Said | null;
   plan_expires_ms: number | null; reset_credits: { available: number; expires_ms: number | null } | null;
   inflight: number; token_expires_at_ms: number | null; last_error: Said | null; last_used_ms: number;
-  requests: number; errors: number; recent: boolean[];
+  recent: boolean[];
 }
 export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: Said; manual: boolean }
 export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; hidden_tokens: number | null; latency_ms: number | null; checked_at_ms: number }
 export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
 export interface Channel {
-  id: number; name: string; enabled: boolean; priority: number; strategy: Strategy; sticky: boolean; proxy: string;
+  id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
   accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;
 }
@@ -349,6 +349,9 @@ export interface BoardAccount {
 }
 export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");
 
+/** 网关挂出来的问题，level 是 error、warn、info。最严重的在前。 */
+export interface Banner { code: string; level: string; say: Said; time_ms: number }
+
 // ---- 插件页
 /** 插件清单里的文字：直接一串，或者按语言分开写。 */
 export type Words = Record<string, string> | string | undefined;
@@ -367,6 +370,7 @@ export interface PluginList { items: Plugin[]; paused: Said | null; events: Plug
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
 }
 export interface Phone { key: string | null; addresses: string[]; error: Said | null }

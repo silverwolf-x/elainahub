@@ -1,13 +1,13 @@
 import { t } from "nsh/i18n";
-import { cleanup, signal, View, windowSize } from "nsh";
-import { type Channel, listen } from "../api";
+import { cleanup, effect, Scroll, signal, View, windowSize } from "nsh";
+import { type Channel, listen, type Strategy } from "../api";
 import { go } from "../shell/routes";
 import * as T from "../text";
-import { complain, Amount, Brand, Button, type Column, DataTable, Dots, Empty, IconButton, Label, Pill, Protocols, SearchField, Select, StateMark, Switch, Tap } from "../ui";
-import { brandOf, host, Left, leftOf, protocolsOf, troubleOf, usable } from "./channels/cells";
+import { complain, Amount, Brand, Button, type Column, Confirm, DataTable, Dialog, Dots, Empty, Field, IconButton, Label, Pill, Protocols, SearchField, Select, SelectBar, StateMark, Switch, Tap, TextField } from "../ui";
+import { brandOf, host, Left, leftOf, protocolsOf, troubleOf, STRATEGY, usable } from "./channels/cells";
 import { Add, AddOverlays } from "./channels/Add";
 import { Detail } from "./channels/Detail";
-import { channels, find, hear, load, place, phase, problem, recentOf, save, test, testable, tests, today } from "./channels/state";
+import { busy, channels, type Edit, find, hear, load, place, phase, problem, recentOf, removeAll, run, save, test, testable, testAll, tests, today } from "./channels/state";
 import { setQuery } from "../shell/routes";
 
 const narrow = () => windowSize().width < 760;
@@ -63,19 +63,73 @@ function card(row: () => Channel) {
     </View>
   );
 }
+const picked = signal<number[]>([]);
+const chosen = () => { const ids = new Set(picked()); return channels().filter((one) => ids.has(one.id)); };
+/** 所有选中的渠道一次 PATCH，只写这一项。 */
+const setAll = (name: string, value: unknown, text: string) => void save(chosen().map((one) => ({ channel: one.id, name, value })), text);
+
+function Batch() {
+  const asking = signal(false);
+  const editing = signal<"proxy" | "priority" | null>(null);
+  const draft = signal("");
+  const n = () => picked().length;
+  const changed = () => t("channels.batch_saved", { n: n() });
+  const ask = (what: "proxy" | "priority") => { draft.set(""); editing.set(what); };
+  const valid = () => editing() === "proxy" || /^\d+$/.test(draft().trim());
+  const apply = () => {
+    if (!valid()) return;
+    if (editing() === "proxy") setAll("proxy", draft().trim(), changed());
+    else {
+      const edits: Edit[] = chosen().flatMap((one) => one.accounts.map((account) => ({ channel: one.id, account: account.id, name: "priority", value: Number(draft().trim()) })));
+      if (edits.length) void save(edits, changed());
+    }
+    editing.set(null);
+  };
+  const remove = async () => { if (await run("delete", () => removeAll(chosen()))) asking.set(false); };
+  const title = () => (editing() === "priority" ? t("common.priority") : t("channels.proxy"));
+  return (
+    <>
+      <Scroll horizontal class="absolute inset-0 bg-background" contentClass="min-h-full flex-row items-center gap-2">
+        <SelectBar n={n()} onClear={() => picked.set([])}>
+          <Button size="sm" icon="check" text={t("common.enable")} onPress={() => setAll("enabled", true, changed())} />
+          <Button size="sm" icon="pause" text={t("common.disable")} onPress={() => setAll("enabled", false, changed())} />
+          <Select class="w-36" label={t("channels.pick")} value={null} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) setAll("strategy", value as Strategy, changed()); }} />
+          <Select class="w-40" label={t("channels.sticky")} value={null} options={[{ value: "on", text: t("common.enable") }, { value: "off", text: t("common.disable") }]} onChange={(value) => { if (value) setAll("sticky", value === "on", changed()); }} />
+          <Button size="sm" icon="proxy" text={t("channels.proxy")} onPress={() => ask("proxy")} />
+          <Button size="sm" icon="priority" text={t("common.priority")} onPress={() => ask("priority")} />
+          <Button size="sm" icon="test" text={t("common.test")} busy={busy().test_many} onPress={() => void run("test_many", () => testAll(chosen()))} />
+          <Button size="sm" icon="trash" text={t("common.delete")} onPress={() => asking.set(true)} />
+        </SelectBar>
+      </Scroll>
+      <Dialog open={!!editing()} onClose={() => editing.set(null)} title={title()} footer={<><Button text={t("common.cancel")} onPress={() => editing.set(null)} /><Button text={t("channels.apply")} variant="primary" disabled={!valid()} onPress={apply} /></>}>
+        <Field label={title()} help={editing() === "priority" ? t("channels.priority_help") : t("channels.proxy_help_global")}><TextField mono label={title()} number={editing() === "priority"} value={draft()} onChange={draft.set} onSubmit={apply} /></Field>
+      </Dialog>
+      <Confirm open={asking()} onClose={() => asking.set(false)} danger busy={busy().delete} title={t("channels.delete_n", { n: n() })} action={t("common.delete")} text={t("channels.delete_n_text", { n: chosen().reduce((sum, one) => sum + one.accounts.length, 0) })} onConfirm={remove} />
+    </>
+  );
+}
+
 function List() {
+  // 筛掉了、删掉了的不再算选中。
+  effect(() => {
+    const seen = new Set(shown().map((one) => one.id));
+    if (picked().some((id) => !seen.has(id))) picked.set(picked().filter((id) => seen.has(id)));
+  });
   const filtered = () => !!(query() || face() || state());
   const clear = () => { query.set(""); face.set(null); state.set(null); };
   return (
     <>
-      <View class="flex-row flex-wrap items-center gap-2">
+      <View>
+      <View class={`min-h-8 flex-row flex-wrap items-center gap-2 ${picked().length ? "pointer-events-none opacity-0" : ""}`}>
         <SearchField class={narrow() ? "w-full" : "w-60"} value={query()} placeholder={t("channels.search")} onChange={query.set} />
         <Select class={narrow() ? "w-[31%]" : "w-40"} filter clearable label={t("common.api")} value={face()} options={FACES} onChange={face.set} />
         <Select class={narrow() ? "w-[31%]" : "w-32"} filter clearable label={t("common.status")} value={state()} options={STATES} onChange={state.set} />
         <If when={!narrow()}><Label grow size="xs" tone="muted" text={filtered() ? t("channels.showing", { shown: shown().length, total: channels().length }) : t("channels.order_hint")} /></If>
       </View>
+      <If when={picked().length}><Batch /></If>
+      </View>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
-        <DataTable label={t("common.channel")} twoLines rows={shown()} columns={table} card={card} onRow={(row) => go("channels", String(row.id))}
+        <DataTable label={t("common.channel")} select={{ picked: picked(), onChange: picked.set, name: (row) => row.name }} twoLines rows={shown()} columns={table} card={card} onRow={(row) => go("channels", String(row.id))}
           empty={<If when={filtered()} else={<Empty icon="channels" title={t("channels.empty")} text={t("channels.empty_hint")}><Button text={t("channels.add")} icon="plus" variant="primary" onPress={() => go("channels", "new")} /></Empty>}><Empty title={t("channels.no_match")}><Button text={t("common.clear_filters")} onPress={clear} /></Empty></If>} />
       </View>
     </>

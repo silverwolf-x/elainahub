@@ -169,26 +169,11 @@ pub struct RequestView {
     pub cost_pending: bool,
 }
 
-#[derive(Clone, Default, Debug, Serialize)]
-pub struct Stats {
-    /// 今天（UTC）的累计。
-    pub requests: u64,
-    pub errors: u64,
-    pub usage: Usage,
-    /// 今天网关自身耗时的中位数与 P99，微秒。
-    pub gw_p50_us: u32,
-    pub gw_p99_us: u32,
-    /// 最近 24 小时，每小时请求数，旧的在前。
-    pub hourly: Vec<u32>,
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct ChannelView {
     pub id: u32,
     pub name: String,
     pub enabled: bool,
-    pub priority: u16,
-    pub weight: u16,
     pub strategy: Strategy,
     pub sticky: bool,
     /// 代理里的密码已遮住。
@@ -245,19 +230,18 @@ pub struct Counters {
     pub disk_bytes: u64,
 }
 
-/// 平滑加权轮询之外的选择都只在同一渠道的账号之间起作用。
+/// 同一渠道里优先级相同的账号怎么挑。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Strategy {
-    /// 按 `priority` 从小到大，用不了才换下一个。
-    Priority,
-    /// 平滑加权轮询。权重相同就是普通轮询。
+    /// 轮流，最久没轮到的先用。
     #[default]
-    Weighted,
+    RoundRobin,
+    Random,
     /// 剩余额度最多的先用。没有额度数据的按 50% 算。
-    LeastUsed,
+    MostLeft,
     /// 正在进行的请求最少的先用。
-    LeastInflight,
+    LeastBusy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -283,11 +267,9 @@ pub struct AccountConfig {
     pub secret: String,
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// 小的先用。
+    /// 小的先用，只在渠道内部比。
     #[serde(default)]
     pub priority: u16,
-    #[serde(default = "one")]
-    pub weight: u16,
     /// 同时进行的请求上限。0 表示不限。
     #[serde(default)]
     pub concurrency: u32,
@@ -307,10 +289,6 @@ pub struct AccountConfig {
 
 fn yes() -> bool {
     true
-}
-
-fn one() -> u16 {
-    1
 }
 
 /// 解开后的凭据。只在账号模块和注入凭据的那一步出现。
@@ -442,7 +420,6 @@ pub struct AccountView {
     pub plan: String,
     pub enabled: bool,
     pub priority: u16,
-    pub weight: u16,
     pub concurrency: u32,
     pub rpm: u32,
     /// 代理里的密码已遮住。
@@ -465,9 +442,6 @@ pub struct AccountView {
     pub token_expires_at_ms: Option<i64>,
     pub last_error: Option<Said>,
     pub last_used_ms: i64,
-    /// 今天（UTC）。
-    pub requests: u64,
-    pub errors: u64,
     /// 另外要带的请求头。值已遮住，原样交回来就是不改。
     pub headers: std::collections::BTreeMap<String, String>,
     /// 最近几次成没成，新的在后。
@@ -860,9 +834,9 @@ pub struct TryView {
     pub protocol: Option<Protocol>,
 }
 
-/// 请求列表的筛选条件。`None` 表示不限。
+/// 请求页的全部筛选条件，都要满足。`None` 和空的表示不限。
 #[derive(Clone, Default, Debug)]
-pub struct RequestFilter {
+pub struct RequestQuery {
     pub limit: usize,
     /// 只要编号比它小的，用来翻页。
     pub before: Option<u64>,
@@ -872,16 +846,10 @@ pub struct RequestFilter {
     pub client: Option<String>,
     /// 客户端要的模型名，要完全一样。
     pub model: Option<String>,
-    /// 编号见 `elaina_plugin::outcome`。
-    pub outcome: Option<u8>,
+    /// 是其中一种就算。编号见 `elaina_plugin::outcome`。
+    pub outcomes: Vec<u8>,
     /// 谁发的，写法同 `Origin::name`。
     pub origin: Option<String>,
-}
-
-/// 请求页的全部筛选条件，都要满足。
-#[derive(Clone, Default, Debug)]
-pub struct RequestQuery {
-    pub page: RequestFilter,
     /// 从这个 Unix 毫秒起，含。
     pub since: Option<i64>,
     /// 到这个 Unix 毫秒止，不含。
@@ -898,8 +866,6 @@ pub struct RequestQuery {
     pub key: Option<String>,
     /// 模型名或错误里含这一段就算，不分大小写（只折叠英文字母）。
     pub q: Option<String>,
-    /// 只要没有成功的，不管是哪一种。
-    pub failed: bool,
     /// 只要该计价却没有价钱的，口径同 `RequestTotals::cost_unknown`。
     pub unpriced: bool,
 }

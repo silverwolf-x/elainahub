@@ -62,7 +62,7 @@ pub(super) async fn ask(
         return Err(Said::new("detect.login_untestable"));
     }
     let endpoint = endpoint(channel, model).ok_or_else(|| Said::new("detect.no_base"))?;
-    let client = app.upstreams.for_account(channel, &account)?;
+    let client = app.upstreams.for_account(channel, &account, &app.config().proxy)?;
     let auth = app.pool.auth(&account).await?;
     let payer = Payer::of(app, origin, channel, account.id);
     let apply = |protocol, headers: &mut hyper::HeaderMap| auth.apply(protocol, headers);

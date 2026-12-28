@@ -10,6 +10,7 @@ import { ModelsHead } from "../pages/Models";
 import { ChannelsHead } from "../pages/Channels";
 import { Button, Card, Field, Icon, IconButton, TextField, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
+import { Banners } from "./Banners";
 import { go, login, PAGES, route, takeLogin } from "./routes";
 
 const ready = signal(false);
@@ -120,6 +121,7 @@ export function Shell() {
               <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? t("shell.light") : t("shell.dark")} onPress={flip} />
             </View>
             <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3" : "px-5 pb-6 pt-3.5"}`}>
+              <Banners />
               <If when={at("board")}><Board /></If>
               <If when={at("requests")}><Requests /></If>
               <If when={at("channels")}><Channels /></If>

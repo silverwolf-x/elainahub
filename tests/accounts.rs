@@ -97,7 +97,6 @@ fn many_requests_refresh_once_and_save_first() {
         secret: "secret:account.1".into(),
         enabled: true,
         priority: 0,
-        weight: 1,
         concurrency: 0,
         rpm: 0,
         proxy: String::new(),
@@ -109,8 +108,6 @@ fn many_requests_refresh_once_and_save_first() {
         name: "codex".into(),
         enabled: true,
         preset: String::new(),
-        priority: 0,
-        weight: 1,
         strategy: Strategy::default(),
         sticky: true,
         proxy: String::new(),
@@ -122,7 +119,7 @@ fn many_requests_refresh_once_and_save_first() {
         hidden: Vec::new(),
     };
     let pool = Arc::new(Pool::new(secrets.clone(), Arc::new(Upstreams::new())));
-    pool.sync(std::slice::from_ref(&channel));
+    pool.sync(std::slice::from_ref(&channel), "");
     // 照数据库的做法收停用记录：disabled 为真是存，否则是删。
     let rows = Arc::new(Mutex::new(BTreeMap::new()));
     let kept = rows.clone();
@@ -167,7 +164,7 @@ fn many_requests_refresh_once_and_save_first() {
     answer.notify_one();
     runtime.block_on(usage).expect("join").expect("usage");
     let restarted = Pool::new(secrets.clone(), Arc::new(Upstreams::new()));
-    restarted.sync(&[channel]);
+    restarted.sync(&[channel], "");
     let saved = rows.lock().expect("rows").values().cloned().collect();
     restarted.keep_health(saved, |_| {});
     assert!(matches!(restarted.views(1)[0].status, AccountStatus::Ready), "重启后又停用了");

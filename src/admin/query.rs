@@ -8,7 +8,7 @@ use crate::said::Said;
 use crate::scan::CLASSES;
 use crate::sqlite::{Db, DbError, Value as Cell};
 use crate::store::put_finding;
-use crate::types::{Finding, Protocol, RequestFilter, RequestQuery, RequestTotals, UsageBy};
+use crate::types::{Finding, Protocol, RequestQuery, RequestTotals, UsageBy};
 use crate::{App, cost, now_ms};
 
 /// 一页最多多少行。
@@ -76,32 +76,20 @@ impl Query {
     }
 }
 
-/// 新的在前。`result` 的 error 包括一切没有成功的，每种结果各走一次索引再合并。
+/// 新的在前。`result` 的 error 包括一切没有成功的。
 /// 参数和返回的形状见 docs/plans/91-backend-backlog.md。
 pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
-    let outcomes: &[Option<u8>] = match query.text("result") {
-        None => &[None],
-        Some("ok") => &[Some(outcome::OK)],
-        Some("error") => {
-            &[Some(outcome::EMPTY), Some(outcome::ERROR), Some(outcome::CANCELED), Some(outcome::INCOMPLETE)]
-        }
-        Some("empty") => &[Some(outcome::EMPTY)],
-        Some("canceled") => &[Some(outcome::CANCELED)],
-        Some("incomplete") => &[Some(outcome::INCOMPLETE)],
+    let outcomes: &[u8] = match query.text("result") {
+        None => &[],
+        Some("ok") => &[outcome::OK],
+        Some("error") => &[outcome::EMPTY, outcome::ERROR, outcome::CANCELED, outcome::INCOMPLETE],
+        Some("empty") => &[outcome::EMPTY],
+        Some("canceled") => &[outcome::CANCELED],
+        Some("incomplete") => &[outcome::INCOMPLETE],
         Some(_) => return Err(choice("result", &["ok", "error", "empty", "canceled", "incomplete"])),
     };
     let text = |name: &str| query.text(name).map(str::to_owned);
-    let page = RequestFilter {
-        limit: query.number::<usize>("limit")?.unwrap_or(100).clamp(1, PAGE),
-        before: query.number("before")?,
-        channel: query.number("channel")?,
-        account: query.number("account")?,
-        client: text("client"),
-        model: text("model"),
-        outcome: None,
-        origin: text("origin"),
-    };
     let protocol = |given: &str| {
         let known = serde_json::from_value::<Protocol>(given.into());
         known.map_err(|_| choice("protocol", &["chat", "responses", "messages", "gemini"]))
@@ -112,7 +100,14 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         known.ok_or_else(|| choice("class", &CLASSES.map(|(name, _)| name)))
     };
     let mut filter = RequestQuery {
-        page,
+        limit: query.number::<usize>("limit")?.unwrap_or(100).clamp(1, PAGE),
+        before: query.number("before")?,
+        channel: query.number("channel")?,
+        account: query.number("account")?,
+        client: text("client"),
+        model: text("model"),
+        outcomes: outcomes.to_vec(),
+        origin: text("origin"),
         since: query.number("since")?,
         until: query.number("until")?,
         protocol: query.text("protocol").map(protocol).transpose()?,
@@ -122,11 +117,10 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         class: query.text("class").map(class).transpose()?,
         key: text("key"),
         q: text("q"),
-        failed: false,
         unpriced: query.flag("unpriced")? == Some(true),
     };
     let known = ["client", "plugin", "probe", "hidden", "test"];
-    if filter.page.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
+    if filter.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
         return Err(choice("origin", &known));
     }
     // 没开计价时没有“该计价却没价钱”的请求。
@@ -138,42 +132,15 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         }
         return Ok(answer);
     }
-    let mut items = Vec::new();
-    for outcome in outcomes {
-        filter.page.outcome = *outcome;
-        items.extend(app.store.search(&filter)?);
-    }
-    items.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
-    items.truncate(filter.page.limit);
+    let mut items = app.store.search(&filter)?;
     app.store.read(|db| cost::fill(db, &plugins, &mut items))?;
     let mut answer = json!({ "items": items });
     if query.flag("stats")? == Some(true) {
         // 合计不管翻到了哪一页。
-        filter.page.before = None;
-        filter.page.outcome = if let [one] = outcomes { *one } else { None };
-        filter.failed = outcomes.len() > 1;
+        filter.before = None;
         answer["stats"] = json!(app.store.totals(&filter, plugins.prices_wanted())?);
     }
     Ok(answer)
-}
-
-/// 一条请求每次尝试的头，和客户端收发的头。
-pub(super) fn headers(app: &App, id: &str) -> Outcome {
-    let missing = || Failure::missing("error.request_missing");
-    let detail = app.store.detail(id.parse().map_err(|_| missing())?)?.ok_or_else(missing)?;
-    let list = |all: &[(String, String)]| -> Value {
-        all.iter().map(|(n, v)| json!({ "name": n, "value": v, "masked": crate::redact::is_masked(v) })).collect()
-    };
-    let attempts: Vec<Value> = detail
-        .tries
-        .iter()
-        .map(|t| {
-            json!({ "seq": t.seq, "channel": t.channel, "account": t.account, "status": t.status,
-                "sent": list(&t.req_headers), "received": list(&t.res_headers), "stream": list(&t.stream_headers) })
-        })
-        .collect();
-    let client = json!({ "received": list(&detail.req_headers), "sent": list(&detail.sent_headers) });
-    Ok(json!({ "attempts": attempts, "client": client }))
 }
 
 /// 一条请求，连同各插件对它的说法。一个插件的视图出错只影响它自己那一块。
@@ -249,7 +216,7 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
         .map_err(|_| choice("by", &["hour", "model", "hour_model", "upstream", "account", "key", "protocol"]))?;
     let from = match query.number("from_ms")? {
         Some(from) => from,
-        None => query.since("hours", 7 * 24)?,
+        None => now_ms() - 7 * 24 * HOUR_MS,
     };
     // 不含 `to_ms`。汇总按小时存，所以取它前一毫秒所在的那一小时为止。
     let to = query.number::<i64>("to_ms")?.map_or_else(now_ms, |to| to.saturating_sub(1));

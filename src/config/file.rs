@@ -67,11 +67,7 @@ impl ConfigFile {
             now: Arc::default(),
         };
         let loaded = match file.read_disk() {
-            Ok(Some(text)) => {
-                file.shelve_v1();
-                file.adopt(&text)
-            }
-            Ok(None) if file.v1().exists() => file.upgrade(),
+            Ok(Some(text)) => file.adopt(&text),
             Ok(None) => file.create(),
             Err(why) => Err(why),
         };

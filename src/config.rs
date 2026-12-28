@@ -5,7 +5,6 @@ pub(crate) mod disk;
 mod edit;
 mod file;
 mod read;
-mod upgrade;
 
 use std::collections::BTreeMap;
 
@@ -15,7 +14,7 @@ use serde_json::{Map, Value};
 pub(crate) use edit::{Draft, EditError, Prepared, split};
 pub(crate) use file::{Backup, ConfigFile};
 pub(crate) use read::{check_listen, is_reference};
-pub(crate) use upgrade::private_url;
+pub(crate) use crate::upstream::private_url;
 
 use crate::now_ms;
 use crate::redact::HeaderRules;
@@ -74,9 +73,6 @@ pub struct Channel {
     pub enabled: bool,
     /// 预设名，见 `channels/`。空串表示没有用预设。
     pub preset: String,
-    /// 小的先用，相同的并为一层。
-    pub priority: u16,
-    pub weight: u16,
     pub strategy: Strategy,
     /// 同一会话尽量回到同一账号。
     pub sticky: bool,
@@ -96,20 +92,14 @@ pub struct Channel {
 pub struct ModelTarget {
     pub upstream: u32,
     pub model: String,
-    pub weight: u16,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ModelTier {
-    pub targets: Vec<ModelTarget>,
 }
 
 /// 用户自己定义的模型：别名、分组和换路是同一件事。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub name: String,
-    #[serde(rename = "tier")]
-    pub tiers: Vec<ModelTier>,
+    /// 前面的用不了才用后面的。
+    pub targets: Vec<ModelTarget>,
 }
 
 /// 用户对一个模型名的改动，配置里是 `[name."官方名"]`。
@@ -167,10 +157,16 @@ pub struct Config {
     pub proxy: String,
     /// 请求发出去却不知道结果时，要不要再发一次。可能多付一次输入的钱，换来对话不中断。
     pub replay_unknown: bool,
+    /// 会话多少分钟没有请求就不再固定账号，0 是不固定。
+    pub sticky_minutes: u32,
+    /// 账号额度用到百分之几就先用别的，0 是不管。
+    pub quota_percent: u16,
+    /// 回复是空的就换一家重试，会再收一次费。
+    pub retry_empty: bool,
     pub close_to_tray: bool,
     pub next_id: u32,
     pub clients: Vec<ClientConfig>,
-    /// 按 `priority` 排好，相同的按文件里的先后。
+    /// 照文件里的先后，前面的先用。
     pub channels: Vec<Channel>,
     pub models: Vec<ModelConfig>,
     pub names: BTreeMap<String, NameConfig>,
@@ -190,6 +186,9 @@ impl Default for Config {
             allowed_hosts: Vec::new(),
             proxy: String::new(),
             replay_unknown: true,
+            sticky_minutes: 60,
+            quota_percent: 95,
+            retry_empty: false,
             close_to_tray: false,
             next_id: 1,
             clients: Vec::new(),

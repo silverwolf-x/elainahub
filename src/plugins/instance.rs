@@ -100,11 +100,8 @@ fn settable(name: &[u8]) -> Result<HeaderName, String> {
 /// 复制过来、已检查过形状的操作。
 pub enum Op {
     Model(String),
-    Session(Vec<u8>),
     Identity(u8),
     Respond(Reply),
-    RetryAfter(u32),
-    Prefer(u64),
     Avoid(u64, Box<str>),
     RemoveHeader(HeaderName),
     SetHeader(HeaderName, HeaderValue),
@@ -124,8 +121,8 @@ pub mod allow {
 
     pub const NONE: u32 = 0;
     pub const REQUEST: u32 =
-        1 << op::MODEL | 1 << op::SESSION | 1 << op::IDENTITY | 1 << op::RESPOND | 1 << op::RETRY_AFTER;
-    pub const PICK: u32 = 1 << op::PREFER | 1 << op::AVOID;
+        1 << op::MODEL | 1 << op::IDENTITY | 1 << op::RESPOND;
+    pub const PICK: u32 = 1 << op::AVOID;
     pub const OUTBOUND: u32 = 1 << op::REMOVE_HEADER | 1 << op::SET_HEADER;
     pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS;
     pub const RECORD: u32 = 1 << op::ROW | 1 << op::FINDING | 1 << op::NOTIFY;
@@ -177,16 +174,12 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
             "" => return Err(super::coded(Said::new("error.plugin.empty_model"))),
             name => Op::Model(name.to_owned()),
         },
-        op::SESSION => Op::Session(a.bytes().unwrap_or_default().to_vec()),
         op::IDENTITY => Op::Identity(n as u8),
         op::RESPOND => Op::Respond(Reply {
             status: u16::try_from(n).ok().filter(|s| (200..600).contains(s)).ok_or_else(|| super::coded(Said::new("error.plugin.bad_status").with("n", n)))?,
             content_type: text(a, "content-type")?.to_owned(),
             body: Bytes::copy_from_slice(b.bytes().unwrap_or_default()),
-            retry_after: None,
         }),
-        op::RETRY_AFTER => Op::RetryAfter(u32::try_from(n).unwrap_or(u32::MAX)),
-        op::PREFER => Op::Prefer(n),
         op::AVOID => Op::Avoid(n, text(a, "reason")?.into()),
         op::REMOVE_HEADER => Op::RemoveHeader(header_name(a.bytes().unwrap_or_default())?),
         op::SET_HEADER => {
@@ -349,7 +342,7 @@ impl Instance {
     ) -> Result<Instance, String> {
         let handle = Box::new(Handle { core: core.clone(), id: manifest.id.clone() });
         let ctx = (&raw const *handle).cast();
-        let host = Host { size: size_of::<Host>() as u32, ctx, log, query, channels: Some(channels) };
+        let host = Host { ctx, log, query, channels };
         let mut sink = Sink::new(allow::NONE);
         let this = (vtable.create)(&host, settings.to_string().as_str().into(), &sink.out());
         if this.is_null() {
@@ -467,14 +460,14 @@ impl Instance {
     }
 
     /// 调用一次钩子。`timed` 是抽样到了要计时，`hot` 是在转发路径上。
-    /// 返回插件的状态码；失败和 panic 是 `Err`，这次交出的操作作废。
+    /// 失败和 panic 是 `Err`，这次交出的操作作废。
     pub fn call(
         &self,
         sink: &mut Sink,
         timed: bool,
         hot: bool,
         run: impl FnOnce(This, &Out) -> u8,
-    ) -> Result<u8, String> {
+    ) -> Result<(), String> {
         self.calls.fetch_add(1, Relaxed);
         let started = timed.then(Instant::now);
         let code = run(self.this, &sink.out());
@@ -488,11 +481,11 @@ impl Instance {
         }
         sink.refused.drain(..).for_each(|why| self.refuse(why));
         let error = sink.error.take();
-        if matches!(code, status::OK | status::RETRY) {
+        if code == status::OK {
             if let Some(why) = error {
                 self.complain(&why);
             }
-            return Ok(code);
+            return Ok(());
         }
         sink.ops.clear();
         let why = error.unwrap_or_else(|| super::coded(Said::new("error.plugins.no_reason")));

@@ -123,10 +123,10 @@ flowchart TB
 |  | `ft-custom-tools` | Codex 自定义工具与普通函数互转 | 不转的话 `apply_patch` 会消失，Codex 就改不了文件 | [pansy](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/responses.rs#L78-L101) | 一 |
 |  | `ft-cache-marks` | 缓存断点超过 4 个时裁剪 | 超出会被上游拒绝。先裁剪就不会报错 | [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/41c5a700726273757b3b754fea054f6ebc31e68d/internal/runtime/executor/claude_executor_cloaking.go#L5450-L5530)、[axonhub](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/llm/transformer/anthropic/ensure_cache_control.go#L225-L231) | 一 |
 |  | `ft-loss-report` | 记录转换时丢了哪些字段 | 有损转换不可怕，丢了不知道才可怕。首版只比对请求侧 | [Switchyard](https://github.com/NVIDIA-NeMo/Switchyard/blob/718e0ef1efcce6eeec84948c45bd72705d3bf3a0/crates/switchyard-translation/src/util.rs#L55-L68) | 一 |
-| 选路 | `ft-affinity` | 同一会话回到同一上游 | 提示词缓存只在同一处命中。只影响首选，不影响重试 | [gpt-load](https://github.com/tbphp/gpt-load/blob/d10066049c55db8bf4648ac39dac28ca4f0d2a9e/internal/gateway/affinity.go#L19-L91)、[axonhub](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/biz/request.go#L2130-L2153) | 一 |
+| 选路 | 核心 `sticky_minutes` | 同一会话回到同一上游 | 提示词缓存只在同一处命中。只影响首选，不影响重试 | [gpt-load](https://github.com/tbphp/gpt-load/blob/d10066049c55db8bf4648ac39dac28ca4f0d2a9e/internal/gateway/affinity.go#L19-L91)、[axonhub](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/biz/request.go#L2130-L2153) | 一 |
 |  | `ft-scene` | 标题、摘要这类小请求走便宜模型 | 按官方请求头分类，不猜 | [Claude Code 官方文档](https://code.claude.com/docs/en/llm-gateway-protocol.md) | 一 |
-|  | `ft-quota-window` | 显示 5 小时和 7 天额度，快用完时少选它 | 从每次响应头里还原，不额外发请求。“快用完时少选”是我们自己加的，只在同层还有别家时生效 | [cpamp](https://github.com/cpamp-hq/cpamp/blob/0b7a8c15a198f840da35a5f7fcde92069b270585/apps/manager-server/internal/usage/claude_quota_headers.go#L194-L211)、[ccLoad](https://github.com/caidaoli/ccLoad/blob/86c91c586a019be2e9c5486e4844c08ce328b5f3/internal/util/classifier.go#L778-L810) | 一 |
-|  | `ft-empty-guard` | 成功但没内容时换一家 | 空回复不算提交，所以还能换一家，客户端无感 | [axonhub](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/llm/pipeline/empty_response.go#L29-L75)、[9router](https://github.com/decolua/9router/blob/e6214d74f5830fb8f2301cdf449d471031f0e154/open-sse/services/emptyFailover.js#L152-L197) | 一 |
+|  | 核心 `quota_percent` | 显示 5 小时和 7 天额度，快用完时少选它 | 从每次响应头里还原，不额外发请求。“快用完时少选”是我们自己加的，只在同层还有别家时生效 | [cpamp](https://github.com/cpamp-hq/cpamp/blob/0b7a8c15a198f840da35a5f7fcde92069b270585/apps/manager-server/internal/usage/claude_quota_headers.go#L194-L211)、[ccLoad](https://github.com/caidaoli/ccLoad/blob/86c91c586a019be2e9c5486e4844c08ce328b5f3/internal/util/classifier.go#L778-L810) | 一 |
+|  | 核心 `retry_empty` | 成功但没内容时换一家 | 空回复不算提交，所以还能换一家，客户端无感 | [axonhub](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/llm/pipeline/empty_response.go#L29-L75)、[9router](https://github.com/decolua/9router/blob/e6214d74f5830fb8f2301cdf449d471031f0e154/open-sse/services/emptyFailover.js#L152-L197) | 一 |
 |  | `ft-limits` | 每个上游的并发和每分钟上限 | 不等上游报 429 就先排开 | [axonhub](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/orchestrator/channel_limiter.go#L69) | 二 |
 | 降智 | `ft-facts` | 记录每次尝试的模型、推理强度等事实 | 响应头、流内的头、正文三处都读，改一处藏不住 | [codex](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/codex-api/src/sse/responses.rs#L207-L226)、[codex-retry-gateway](https://github.com/nonononull/codex-retry-gateway/blob/ef7fc5a0f9da125b91431cd99bcf6fd9387a53b2/gateway.mjs#L445-L474) | 一 |
 |  | `ft-headers` | 记录往返四个方向的头 | 稳定部分只存一次，四个方向只多 863 字节 | [GoModel](https://github.com/ENTERPILOT/GoModel/blob/51e11f61467fef933a47bf82334d39f0db1697ae/internal/requestlog/entry_capture.go#L54-L72)、[axonhub](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/orchestrator/request_execution.go#L66-L86) | 一 |
@@ -431,12 +431,12 @@ flowchart LR
 
 ### PR 15：选路模块组
 
-依赖：11、14。模块：`ft-affinity`、`ft-scene`、`ft-quota-window`、`ft-empty-guard`。
+依赖：11、14。模块：核心选路、`ft-scene`。
 
 - [ ] 同一会话连续 20 次请求落在同一上游。该上游失败时照常换家。
 - [ ] 五种请求类别分别进入对应模型。
 - [ ] 额度窗口显示的数值与响应头一致。只有一把密钥时，额度快用完也照常使用。
-- [ ] 打开 `ft-empty-guard` 后，流式空回复会换下一家。全部为空时，客户端收到最后一次空回复，不是错误。
+- [ ] 打开 `retry_empty` 后，流式空回复会换下一家。全部为空时，客户端收到最后一次空回复，不是错误。
 - [ ] `count_tokens` 被限流后，同一模型的对话请求不受影响。
 
 ### PR 16：记账模块组

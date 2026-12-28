@@ -69,9 +69,8 @@
 //! label = { zh = "检查", en = "Check" }
 //! confirm = { zh = "会发一个请求并计费", en = "Sends one billed request" }  # 可省略
 //! slot = "request"            # 画在哪里，取值同 [[view]]。省略就在插件页
-//! ask = ["channel"]           # 按下后先让用户选一个渠道，可省略
 //! # 参数是 JSON 对象，编号都是整数：request 页给 {request}，channel 页给 {channel}，account 页给 {account, channel}，
-//! # 别处是空对象。写了 ask 就再加上选中的 channel，盖过页面给的。
+//! # 别处是空对象。
 //! ```
 //!
 //! `src/lib.rs` 实现 [`Plugin`]，再用 [`plugin!`] 导出：
@@ -126,7 +125,6 @@
 //! 任何一方都不释放对方分配的内存。凭据不出现在任何视图里。
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::mem::offset_of;
 
 #[cfg(feature = "clock")]
 pub mod clock;
@@ -150,15 +148,12 @@ macro_rules! said {
     };
 }
 
-/// 主版本。改动已有字段或含义时加一；在结构末尾加字段、加 [`op`] 编号不算。
-///
-/// [`TryView`] 和 [`Candidate`] 是数组里的元素，末尾也不能加字段：旧插件按旧的大小走下一个，会读错位。
-/// 要加就在外层加一列，像 [`RecordView::try_protocols`]。
-pub const ABI: u32 = 2;
+/// 接口版本。边界上的结构或编号有任何改动就加一；主程序只加载版本和函数表大小都相同的插件。
+pub const ABI: u32 = 3;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-2\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-3\0";
 const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
@@ -261,13 +256,9 @@ pub mod class {
 
 #[repr(C)]
 pub struct RequestView<'a> {
-    pub size: u32,
     pub protocol: u8,
     pub operation: u8,
-    pub agent: u8,
     pub class: u8,
-    /// 1 表示正文已收完，下面标注“收完才有”的字段可信。
-    pub complete: u8,
     pub stream: u8,
     pub id: u64,
     /// 客户端密钥的编号，不是密钥。
@@ -295,7 +286,6 @@ pub struct RequestView<'a> {
 pub struct Candidate {
     pub channel: u32,
     pub account: u32,
-    pub weight: u16,
     /// 用得最多的那个额度窗口，千分比。`u16::MAX` 表示不知道。
     pub used_permille: u16,
     pub inflight: u32,
@@ -303,17 +293,15 @@ pub struct Candidate {
     pub reset_at_ms: i64,
 }
 
-/// 同一层里当前可用的候选。
+/// 同一个渠道里当前可用的候选。
 #[repr(C)]
 pub struct PickView<'a> {
-    pub size: u32,
     pub request: &'a RequestView<'a>,
     pub candidates: List<'a, Candidate>,
 }
 
 #[repr(C)]
 pub struct AttemptView<'a> {
-    pub size: u32,
     /// 从 1 开始。
     pub seq: u8,
     /// 发往上游的协议。
@@ -322,13 +310,12 @@ pub struct AttemptView<'a> {
     pub channel: u32,
     pub account: u32,
     pub model: Str<'a>,
-    /// 将要发给上游的头，不含凭据。只在 `outbound` 里有，`head` 和 `end` 里是空的。
+    /// 将要发给上游的头，不含凭据。只在 `outbound` 里有，`head` 里是空的。
     pub headers: Headers<'a>,
 }
 
 #[repr(C)]
 pub struct HeadView<'a> {
-    pub size: u32,
     /// 1 表示这些头来自流内事件。
     pub in_stream: u8,
     pub status: u16,
@@ -344,19 +331,6 @@ pub mod outcome {
     pub const CANCELED: u8 = 3;
     /// 提交之后断流。
     pub const INCOMPLETE: u8 = 4;
-}
-
-#[repr(C)]
-pub struct EndView<'a> {
-    pub size: u32,
-    pub outcome: u8,
-    /// 1 表示已经有字节发给客户端，返回 [`status::RETRY`] 无效。
-    pub committed: u8,
-    pub status: u16,
-    /// 判定表编号，例如 61 对应 R61。
-    pub rule: u8,
-    pub duration_ms: u32,
-    pub attempt: &'a AttemptView<'a>,
 }
 
 #[repr(C)]
@@ -380,7 +354,6 @@ pub struct Tokens {
 /// 写线程解析好的一次尝试。没有的文本是 [`Str::NONE`]，没有的小数是 NaN。
 #[repr(C)]
 pub struct TryView<'a> {
-    pub size: u32,
     pub seq: u8,
     pub rule: u8,
     /// 1 表示事件超出上限，事实不完整。2 表示响应压缩过，读不了。
@@ -413,17 +386,13 @@ pub struct TryView<'a> {
     pub error: Str<'a>,
     /// 1 表示发送前删掉了别的账号的会话状态。
     pub turnstate_removed: u8,
-    pub request_headers: Headers<'a>,
     pub response_headers: Headers<'a>,
-    /// 流内事件带来的头。
-    pub stream_headers: Headers<'a>,
     /// 转换时丢掉的字段路径，JSON 数组。
     pub losses: Str<'a>,
 }
 
 #[repr(C)]
 pub struct RecordView<'a> {
-    pub size: u32,
     pub outcome: u8,
     /// 大于 0 表示队列满、明细已丢，这是这么多个请求合起来的用量。这时 `tries` 为空，`request.id` 没有意义。
     pub detail_lost: u32,
@@ -431,8 +400,6 @@ pub struct RecordView<'a> {
     pub request: &'a RequestView<'a>,
     pub time_ms: i64,
     pub duration_ms: u32,
-    /// 收完请求到首次发往上游，微秒。
-    pub gateway_us: u32,
     /// 正文前 4 KiB 的 HMAC 前 64 位。正文不足 4 KiB 时是 0。
     pub prefix: u64,
     /// 最终那次尝试的渠道和账号。0 表示没有选出来。
@@ -445,7 +412,7 @@ pub struct RecordView<'a> {
     pub request_body: Str<'a>,
     /// 上游的错误正文，至多 64 KiB。已脱敏。
     pub error_body: Str<'a>,
-    /// 每次尝试发往上游的协议，一次一个字节，次序同 `tries`。旧的主程序没有它，用 [`RecordView::try_protocol`] 读。
+    /// 每次尝试发往上游的协议，一次一个字节，次序同 `tries`。用 [`RecordView::try_protocol`] 读。
     pub try_protocols: Str<'a>,
     /// 每次尝试的模型归到的官方名，次序同 `tries`，没有归类的是 [`Str::NONE`]。用 [`RecordView::try_official`] 读。
     pub try_officials: List<'a, Str<'a>>,
@@ -457,28 +424,23 @@ pub struct RecordView<'a> {
 
 impl<'a> RecordView<'a> {
     /// 第 `at` 次尝试（从 0 数）里最大的一轮有多少输入，含缓存。边答边压时一次尝试有几轮，长上下文价按单轮算。
-    /// 主程序太旧时是 `None`。
     pub fn try_context(&self, at: usize) -> Option<u64> {
-        let told = self.size as usize >= offset_of!(RecordView<'_>, try_contexts) + size_of::<List<'_, u64>>();
-        told.then(|| self.try_contexts.items().get(at).copied())?
+        self.try_contexts.items().get(at).copied()
     }
 
-    /// 第 `at` 次尝试（从 0 数）的模型归到的官方名。没有归类，或主程序太旧时是 `None`。
+    /// 第 `at` 次尝试（从 0 数）的模型归到的官方名。没有归类时是 `None`。
     pub fn try_official(&self, at: usize) -> Option<&'a str> {
-        let told = self.size as usize >= offset_of!(RecordView<'_>, try_officials) + size_of::<List<'_, Str<'_>>>();
-        told.then(|| self.try_officials.items().get(at)?.text())?
+        self.try_officials.items().get(at)?.text()
     }
 
     /// 不是新请求，是以前没算成的花费在补算，`tries` 里只有要补的那一次。只叫花费插件。
     pub fn late(&self) -> bool {
-        self.size as usize > offset_of!(RecordView<'_>, late) && self.late != 0
+        self.late != 0
     }
 
     /// 第 `at` 次尝试（从 0 数）发往上游的协议。和 `request.protocol` 不同就是经过了转换。
-    /// 主程序太旧、没有告诉时是 `None`。
     pub fn try_protocol(&self, at: usize) -> Option<u8> {
-        let told = self.size as usize >= offset_of!(RecordView<'_>, try_protocols) + size_of::<Str<'_>>();
-        told.then(|| self.try_protocols.bytes()?.get(at).copied())?
+        self.try_protocols.bytes()?.get(at).copied()
     }
 }
 
@@ -498,7 +460,6 @@ pub mod task {
 
 #[repr(C)]
 pub struct TaskView<'a> {
-    pub size: u32,
     pub kind: u8,
     /// `REPLY` 的上游状态码。0 表示没有连上，原因在 `data`。
     pub status: u16,
@@ -511,7 +472,6 @@ pub struct TaskView<'a> {
 
 #[repr(C)]
 pub struct ConvertView<'a> {
-    pub size: u32,
     /// 客户端说的协议。
     pub from: u8,
     /// 上游说的协议。相同时表示只清洗，不转换。
@@ -539,14 +499,10 @@ pub mod event {
 pub mod op {
     /// request：a 是新的模型名。
     pub const MODEL: u32 = 1;
-    /// request：a 是会话原文，主程序只留 HMAC。
-    pub const SESSION: u32 = 2;
     /// request：n 是 `agent`。请求类别由主程序认。
     pub const IDENTITY: u32 = 3;
     /// request：不再转发，直接回复。n 是状态码，a 是 content-type，b 是正文。
     pub const RESPOND: u32 = 4;
-    /// pick：n 是首选账号。
-    pub const PREFER: u32 = 5;
     /// pick：n 是要回避的账号，a 是给人看的原因。
     pub const AVOID: u32 = 6;
     /// outbound：删掉名为 a 的头。
@@ -571,8 +527,6 @@ pub mod op {
     pub const ERROR: u32 = 16;
     /// record、task：查询的一行，由 [`Host::query`] 送回，b 是 [`Value`] 数组，n 是个数。
     pub const QUERY_ROW: u32 = 17;
-    /// request：和 [`RESPOND`] 一起用，n 是让客户端过多少秒再来，写进 `retry-after` 头。旧的主程序不认识，会忽略。
-    pub const RETRY_AFTER: u32 = 18;
     /// task：[`Plugin::models`](super::Plugin::models) 的结果变了，请主程序重新取一次。
     pub const MODELS: u32 = 19;
 }
@@ -605,14 +559,13 @@ impl Out {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Host {
-    pub size: u32,
     pub ctx: *const c_void,
     /// level：0 信息，1 警告，2 错误。
     pub log: extern "C" fn(ctx: *const c_void, level: u8, text: Str<'_>),
     /// 只读查询，一条 SELECT。只能在 record 和 task 里调用，否则经 [`op::ERROR`] 报错。至多 1 万行或 2 秒。
     pub query: extern "C" fn(ctx: *const c_void, sql: Str<'_>, args: List<'_, Value<'_>>, rows: Out) -> u8,
-    /// 渠道列表，用 [`op::RESULT`] 或 [`op::ERROR`] 送回一次。只能在 record 和 task 里调用。旧主程序没有它。
-    pub channels: Option<extern "C" fn(ctx: *const c_void, out: Out)>,
+    /// 渠道列表，用 [`op::RESULT`] 或 [`op::ERROR`] 送回一次。只能在 record 和 task 里调用。
+    pub channels: extern "C" fn(ctx: *const c_void, out: Out),
 }
 
 // SAFETY: 主程序保证 `ctx` 指向可在任意线程共享的数据。
@@ -625,8 +578,6 @@ pub mod status {
     pub const OK: u8 = 0;
     /// 插件自己报告的错误，原因已写进 [`super::op::ERROR`]。
     pub const FAILED: u8 = 1;
-    /// 只用于 `end`：这次尝试不算数，换下一个候选。
-    pub const RETRY: u8 = 2;
     /// 由外壳捕获到 panic。
     pub const PANICKED: u8 = 3;
 }
@@ -637,7 +588,6 @@ pub mod hook {
     pub const PICK: u32 = 1 << 1;
     pub const OUTBOUND: u32 = 1 << 2;
     pub const HEAD: u32 = 1 << 3;
-    pub const END: u32 = 1 << 4;
     pub const RECORD: u32 = 1 << 5;
     pub const TASK: u32 = 1 << 6;
     pub const CONVERT: u32 = 1 << 7;
@@ -660,14 +610,13 @@ pub struct VTable {
     pub pick: Option<extern "C" fn(This, *const PickView<'_>, *const Out) -> u8>,
     pub outbound: Option<extern "C" fn(This, *const AttemptView<'_>, *const Out) -> u8>,
     pub head: Option<extern "C" fn(This, *const HeadView<'_>, *const Out) -> u8>,
-    pub end: Option<extern "C" fn(This, *const EndView<'_>, *const Out) -> u8>,
     pub record: Option<extern "C" fn(This, *const RecordView<'_>, *const Out) -> u8>,
     pub task: Option<extern "C" fn(This, *const TaskView<'_>, *const Out) -> u8>,
     /// 写出上游请求正文并返回本次转换的状态。空指针表示这个请求转不了（R14）。
     pub convert_open: Option<extern "C" fn(This, *const ConvertView<'_>, *const Out) -> *mut c_void>,
     pub convert_event: Option<extern "C" fn(This, *mut c_void, u8, Str<'_>, Str<'_>, *const Out) -> u8>,
     pub convert_close: Option<extern "C" fn(This, *mut c_void) -> u8>,
-    /// 用 [`op::RESULT`] 送回官方型号的列表，见 [`Plugin::models`]。旧插件没有它。
+    /// 用 [`op::RESULT`] 送回官方型号的列表，见 [`Plugin::models`]。
     pub models: Option<extern "C" fn(This, *const Out) -> u8>,
 }
 
@@ -681,7 +630,7 @@ pub struct Entry {
 
 /// 插件作者实现的接口。所有方法都可能被多个线程同时调用。
 ///
-/// 热路径钩子（request、pick、outbound、head、end、convert）里不做 IO，不等锁，不睡眠。
+/// 热路径钩子（request、pick、outbound、head、convert）里不做 IO，不等锁，不睡眠。
 /// 没有配置项要更新的插件不必覆盖 `configure`。
 pub trait Plugin: Send + Sync + Sized + 'static {
     const HOOKS: u32;
@@ -703,10 +652,6 @@ pub trait Plugin: Send + Sync + Sized + 'static {
         Ok(())
     }
     fn head(&self, _view: &HeadView<'_>) {}
-    /// 返回 true 表示换下一个候选。
-    fn end(&self, _view: &EndView<'_>) -> bool {
-        false
-    }
     fn record(&self, _view: &RecordView<'_>, _out: &Out) -> Result<(), String> {
         Ok(())
     }

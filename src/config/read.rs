@@ -11,8 +11,7 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 
 use super::UpdateChannel;
 use super::{
-    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, ModelTier,
-    NameConfig, Role,
+    Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, NameConfig, Role,
 };
 use crate::discover;
 use crate::names;
@@ -251,7 +250,6 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         "secret",
         "enabled",
         "priority",
-        "weight",
         "concurrency",
         "rpm",
         "proxy",
@@ -277,7 +275,6 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         secret: node.text("secret")?,
         enabled: node.flag("enabled")?.unwrap_or(true),
         priority: node.number("priority", 0, 0..=u16::MAX.into())?,
-        weight: node.number("weight", 1, 0..=u16::MAX.into())?,
         concurrency: node.number("concurrency", 0, 0..=u32::MAX)?,
         rpm: node.number("rpm", 0, 0..=u32::MAX)?,
         proxy: proxy(node, secret)?,
@@ -295,14 +292,10 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         "base_url",
         "endpoints",
         "models",
-        "priority",
-        "weight",
         "strategy",
         "sticky",
         "proxy",
         "allow_private",
-        // 旧版的中转倍率。认得它才不会报错，不再起作用。
-        "price_permille",
         "aliases",
         "account",
     ])?;
@@ -360,9 +353,7 @@ fn upstream(node: &Node<'_>, cache: &Cache, secret: Lookup<'_>) -> Result<Channe
         name: node.required("name")?,
         enabled: node.flag("enabled")?.unwrap_or(true),
         preset,
-        priority: node.number("priority", 0, 0..=u16::MAX.into())?,
-        weight: node.number("weight", 1, 0..=u16::MAX.into())?,
-        strategy: node.choice("strategy", &["priority", "weighted", "least_used", "least_inflight"])?.unwrap_or_default(),
+        strategy: node.choice("strategy", &["round_robin", "random", "most_left", "least_busy"])?.unwrap_or_default(),
         sticky: node.flag("sticky")?.unwrap_or(true),
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
@@ -390,23 +381,17 @@ fn client(node: &Node<'_>) -> Result<ClientConfig, Problem> {
 }
 
 fn model(node: &Node<'_>, channels: &[Channel]) -> Result<ModelConfig, Problem> {
-    node.known(&["name", "tier"])?;
-    let mut tiers = Vec::new();
-    for tier in node.rows("tier")? {
-        tier.known(&["targets"])?;
-        let mut targets = Vec::new();
-        for target in tier.rows("targets")? {
-            target.known(&["upstream", "model", "weight"])?;
-            let upstream = target.number("upstream", 0u32, 1..=u32::MAX)?;
-            if !channels.iter().any(|c| c.id == upstream) {
-                return Err(target.wrong("upstream", Said::new("config.channel_unknown").with("id", upstream)));
-            }
-            let weight = target.number("weight", 1, 0..=u16::MAX.into())?;
-            targets.push(ModelTarget { upstream, model: target.required("model")?, weight });
+    node.known(&["name", "targets"])?;
+    let mut targets = Vec::new();
+    for target in node.rows("targets")? {
+        target.known(&["upstream", "model"])?;
+        let upstream = target.number("upstream", 0u32, 1..=u32::MAX)?;
+        if !channels.iter().any(|c| c.id == upstream) {
+            return Err(target.wrong("upstream", Said::new("config.channel_unknown").with("id", upstream)));
         }
-        tiers.push(ModelTier { targets });
+        targets.push(ModelTarget { upstream, model: target.required("model")? });
     }
-    Ok(ModelConfig { name: node.required("name")?, tiers })
+    Ok(ModelConfig { name: node.required("name")?, targets })
 }
 
 /// 解析并检查整份配置。时间和空间都是 O(文件字节数)。
@@ -433,13 +418,18 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         config.language = language;
     }
     if let Some(server) = root.child("server")? {
-        server.known(&["listen", "allowed_hosts", "proxy", "replay_unknown"])?;
+        server.known(&[
+            "listen", "allowed_hosts", "proxy", "replay_unknown", "sticky_minutes", "quota_percent", "retry_empty",
+        ])?;
         let listen = server.text("listen")?;
         config.listen = if listen.is_empty() { DEFAULT_LISTEN.into() } else { listen };
         check_listen(&config.listen).map_err(|e| server.wrong("listen", e))?;
         config.allowed_hosts = server.list("allowed_hosts")?.unwrap_or_default();
         config.proxy = proxy(&server, secret)?;
         config.replay_unknown = server.flag("replay_unknown")?.unwrap_or(true);
+        config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
+        config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
+        config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);
     }
     if let Some(window) = root.child("window")? {
         window.known(&["close_to_tray"])?;
@@ -492,7 +482,6 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         }
         config.channels.push(channel);
     }
-    config.channels.sort_by_key(|c| c.priority);
     for node in root.rows("model")? {
         let model = model(&node, &config.channels)?;
         if config.models.iter().any(|m| m.name == model.name) {

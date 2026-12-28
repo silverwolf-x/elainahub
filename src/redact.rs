@@ -220,11 +220,6 @@ fn hidden(raw: &[u8]) -> String {
     format!("[已隐藏，{} 字节]{tail}", raw.len())
 }
 
-/// 这个存下来的值是不是遮过的。
-pub fn is_masked(value: &str) -> bool {
-    value.starts_with("[已隐藏") || value.starts_with('[') && value.ends_with(" 字节]")
-}
-
 /// 时间 O(头数 × (头名长 + 值长 × 密钥数))。在写线程上跑。
 pub fn redact(headers: &HeaderMap, known: &Known<'_>, side: Side) -> HeaderList {
     let mut out = redact_pairs(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())), known, side);

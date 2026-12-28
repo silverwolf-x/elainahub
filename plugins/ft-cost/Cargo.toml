@@ -17,6 +17,3 @@ dll = []
 elaina-plugin = { path = "../../sdk", features = ["clock"] }
 serde = "1"
 serde_json = "1"
-
-[build-dependencies]
-serde_json = "1"

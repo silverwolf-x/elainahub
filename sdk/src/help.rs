@@ -92,11 +92,6 @@ impl Out {
         self.text(op::MODEL, 0, name);
     }
 
-    /// request：会话原文。主程序只留 HMAC。
-    pub fn session(&self, raw: &str) {
-        self.text(op::SESSION, 0, raw);
-    }
-
     /// request：编号见 [`crate::agent`]。请求类别由主程序认。
     pub fn identity(&self, agent: u8) {
         self.put(op::IDENTITY, u64::from(agent), Str::NONE, Str::NONE);
@@ -105,16 +100,6 @@ impl Out {
     /// request：不转发，直接回复。
     pub fn respond(&self, status: u16, content_type: &str, body: &[u8]) {
         self.put(op::RESPOND, u64::from(status), content_type.into(), Str::new(body));
-    }
-
-    /// request：和 [`Out::respond`] 一起用，让客户端过这么多秒再来。
-    pub fn retry_after(&self, seconds: u32) {
-        self.put(op::RETRY_AFTER, u64::from(seconds), Str::NONE, Str::NONE);
-    }
-
-    /// pick：首选这个账号。
-    pub fn prefer(&self, account: u32) {
-        self.put(op::PREFER, u64::from(account), Str::NONE, Str::NONE);
     }
 
     /// pick：回避这个账号。`why` 会出现在请求详情里。
@@ -242,9 +227,8 @@ impl Host {
                 _ => {}
             }
         }
-        let ask = self.channels.ok_or("主程序太旧，不能告诉插件有哪些渠道，请更新主程序")?;
         let mut told = Err("主程序没有给出渠道列表".to_owned());
-        ask(self.ctx, Out { ctx: (&raw mut told).cast(), put });
+        (self.channels)(self.ctx, Out { ctx: (&raw mut told).cast(), put });
         told
     }
 }

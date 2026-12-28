@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use std::{fmt, io, iter, vec};
@@ -178,6 +178,24 @@ fn metadata(host: &str) -> DialError {
 
 fn private(host: &str) -> DialError {
     about("upstream.private", host)
+}
+
+fn private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.octets()[0] == 100 && ip.octets()[1] & 0xC0 == 64,
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+/// 地址里写明了是本机或内网。用户自己填的，等于已经允许。
+pub(crate) fn private_url(url: &str) -> bool {
+    let host = url.parse::<Uri>().ok().and_then(|uri| Some(uri.host()?.trim_matches(['[', ']']).to_ascii_lowercase()));
+    host.is_some_and(|host| match host.parse::<IpAddr>() {
+        Ok(ip) => private_ip(ip),
+        Err(_) => {
+            !host.contains('.') || [".local", ".lan", ".internal", ".home.arpa"].iter().any(|s| host.ends_with(s))
+        }
+    })
 }
 
 fn named(host: &str, ip: IpAddr) -> String {
@@ -545,6 +563,11 @@ fn through(proxy: Proxy, allow: Allow, tls: &Arc<ClientConfig>) -> Result<HttpCl
     Ok(pooled(Dial { via, allow, proxy: label.into() }, tls))
 }
 
+/// 账号的代理优先，其次渠道，最后全局。
+pub(crate) fn first_proxy<'a>(account: &'a str, channel: &'a str, global: &'a str) -> &'a str {
+    [account, channel, global].into_iter().find(|p| !p.is_empty()).unwrap_or_default()
+}
+
 struct Held {
     client: HttpClient,
     used: Instant,
@@ -556,8 +579,6 @@ pub struct Upstreams {
     /// 下标是 `Allow`。
     direct: [HttpClient; 3],
     proxied: Mutex<HashMap<String, [Option<Held>; 3]>>,
-    /// 全局代理。
-    fallback: RwLock<Arc<str>>,
 }
 
 impl Upstreams {
@@ -567,28 +588,15 @@ impl Upstreams {
             direct: [Allow::Public, Allow::Private, Allow::Official].map(|allow| direct(allow, &tls)),
             tls,
             proxied: Mutex::default(),
-            fallback: RwLock::new("".into()),
         }
     }
 
-    /// 设全局代理。启动时和每次改配置后调用。
-    pub fn set_fallback(&self, proxy: &str) {
-        *self.fallback.write().unwrap_or_else(PoisonError::into_inner) = proxy.into();
-    }
-
-    /// 空串用全局代理，`direct` 是直连。代理用不了时报错，绝不改走直连，否则真实 IP 会泄漏。
+    /// `proxy` 是已经按账号、渠道、全局选好的：空串和 `direct` 是直连。代理用不了时报错，绝不改走直连，否则真实 IP 会泄漏。
     pub fn client(&self, proxy: &str, allow_private: bool) -> Result<HttpClient, Said> {
         self.pick(proxy, if allow_private { Allow::Private } else { Allow::Public })
     }
 
     fn pick(&self, proxy: &str, allow: Allow) -> Result<HttpClient, Said> {
-        let fallback;
-        let proxy = if proxy.is_empty() {
-            fallback = self.fallback.read().unwrap_or_else(PoisonError::into_inner).clone();
-            &*fallback
-        } else {
-            proxy
-        };
         let slot = allow as usize;
         if proxy.is_empty() || proxy == DIRECT {
             return Ok(self.direct[slot].clone());
@@ -604,10 +612,10 @@ impl Upstreams {
         Ok(client)
     }
 
-    /// 账号的代理优先，其次渠道，最后全局。
-    pub fn for_account(&self, channel: &Channel, account: &Account) -> Result<HttpClient, Said> {
+    /// `global` 是设置里的全局代理。
+    pub fn for_account(&self, channel: &Channel, account: &Account, global: &str) -> Result<HttpClient, Said> {
         let config = account.config();
-        let proxy = if config.proxy.is_empty() { &channel.proxy } else { &config.proxy };
+        let proxy = first_proxy(&config.proxy, &channel.proxy, global);
         match account.kind {
             AccountKind::ApiKey => self.client(proxy, channel.allow_private),
             _ => self.official(proxy),

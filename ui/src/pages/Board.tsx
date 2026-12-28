@@ -7,6 +7,7 @@ import { Heat, Legend, Trend } from "./board/Chart";
 import { type Bucket, buckets, days, dim, firstOf, load, metric, METRICS, phase, previous, problem, range, RANGES, refresh, speedOf, timing, toRequests, totals } from "./board/data";
 import { openAccount, Quota, signedOut } from "./board/Quota";
 import { Rank } from "./board/Rank";
+import { PluginViews } from "./plugins/Views";
 
 const narrow = () => windowSize().width < 760;
 
@@ -73,6 +74,7 @@ export function Board() {
                 <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-1"}><Quota /></View>
               </View>
               <Rank />
+              <PluginViews slot="overview" card stamp={totals().requests} />
               <Card title={t("board.daily", { name: METRICS.find((one) => one.value === metric())!.text })} actions={<Legend />} flush><Heat weeks={narrow() ? 20 : 53} /></Card>
               <Text class="text-xs text-muted-foreground">{t("board.hourly_note")}</Text>
             </View>

@@ -68,6 +68,8 @@ struct Kit {
     plugin: This,
 }
 
+extern "C" fn channels(_: *const std::ffi::c_void, _: Out) {}
+
 struct Turn<'k> {
     kit: &'k Kit,
     state: *mut c_void,
@@ -80,7 +82,7 @@ struct Turn<'k> {
 impl Kit {
     fn new(settings: &Value) -> Kit {
         let table = translate::ENTRY.vtable;
-        let host = Host { size: 0, ctx: std::ptr::null(), log, query, channels: None };
+        let host = Host { ctx: std::ptr::null(), log, query, channels };
         let mut sink = Sink::default();
         let plugin = (table.create)(&host, settings.to_string().as_str().into(), &out(&mut sink));
         assert!(!plugin.is_null(), "{}", sink.error);
@@ -89,12 +91,9 @@ impl Kit {
 
     fn open(&self, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
         let request = RequestView {
-            size: 0,
             protocol: from,
             operation: 0,
-            agent: 0,
             class: 0,
-            complete: 1,
             stream: stream.into(),
             id: 1,
             client: Str::NONE,
@@ -109,7 +108,6 @@ impl Kit {
             models: List::new(&[]),
         };
         let view = ConvertView {
-            size: 0,
             from,
             to,
             stream: stream.into(),

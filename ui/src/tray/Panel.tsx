@@ -1,7 +1,7 @@
 import { cleanup, Scroll, signal, Text, View } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, call, configure, Failure, followLanguage, listen, listRequests, locked, online, restore, type AccountKind, type Row, type Said, say, type Stats, why } from "../api";
+import { adminToken, call, configure, Failure, followLanguage, listen, listRequests, locked, online, restore, type AccountKind, type Banner, type Row, type Said, say, type Stats, why } from "../api";
 import { followPlugins } from "../pages/plugins/data";
 import { accountName, count, duration, list, money, percent, tokens, until } from "../text";
 import { Bar, Button, Card, CopyButton, Icon, IconButton, Label, type StatItem, Stats as Numbers, StateMark, complain, Toaster } from "../ui";
@@ -18,7 +18,7 @@ interface Channel { id: number; name: string; enabled: boolean; accounts: Accoun
 interface State {
   channels: Channel[];
   clients: { id: string; enabled: boolean; usable: boolean }[];
-  banners: { level: string; say: Said }[];
+  banners: Banner[];
   plugins: { id: string; enabled: boolean; stopped: Said | null }[];
 }
 interface Guard { account_id: number; state: string; still_used: boolean }

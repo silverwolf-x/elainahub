@@ -25,6 +25,7 @@ pub mod scan;
 pub mod secrets;
 pub mod server;
 pub mod sqlite;
+mod sticky;
 pub mod store;
 pub mod tap;
 mod tasks;
@@ -63,7 +64,7 @@ use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::types::{AccountKind, Fault, Secret};
-use crate::upstream::{HttpClient, Upstreams, dead_proxy, explain};
+use crate::upstream::{HttpClient, Upstreams, dead_proxy, explain, first_proxy};
 
 /// Unix 毫秒。
 pub fn now_ms() -> i64 {
@@ -264,7 +265,7 @@ impl App {
         // 插件不收的设置不写盘：旧设置继续用，原因回给改的人（手改的写进横幅）。
         plugins.try_settings(&next.config.features).map_err(EditError::invalid)?;
         file.keep_secrets(&next)?;
-        self.pool.sync(&next.config.channels);
+        self.pool.sync(&next.config.channels, &next.config.proxy);
         let models = plugins.models();
         let build = |config: &Config, models: &[names::Model]| {
             let index = names::Names::new(models, &config.names)?;
@@ -272,9 +273,8 @@ impl App {
         };
         let routes = build(&next.config, &models).map_err(EditError::invalid);
         let routes = routes.and_then(|routes| file.commit(&next).map(|()| routes)).inspect_err(|_| {
-            self.pool.sync(&file.now.channels);
+            self.pool.sync(&file.now.channels, &file.now.proxy);
         })?;
-        self.upstreams.set_fallback(&file.now.proxy);
         let plugins = plugins.rebuild(&file.now.features);
         // 开关了给出官方名的插件，归类就变了。
         let fresh = plugins.models();
@@ -326,7 +326,7 @@ impl App {
             let own = account.config();
             let proxy = proxy_for(&snapshot.config, channel, &own.proxy).to_owned();
             let key = (origin, proxy, channel.allow_private, account.kind == AccountKind::ApiKey);
-            let new = || (self.upstreams.for_account(channel, account), BTreeMap::new());
+            let new = || (self.upstreams.for_account(channel, account, &snapshot.config.proxy), BTreeMap::new());
             let (_, users) = targets.entry(key).or_insert_with(new);
             // 还没检测出接口的渠道由检测的横幅说，不重复。
             if !channel.discovery.endpoints.is_empty() {
@@ -388,9 +388,9 @@ fn explained(error: &(dyn std::error::Error + 'static)) -> Said {
     Said::new("upstream.explained").with("why", explain(error)).with("detail", chain(error))
 }
 
-/// 账号的代理优先，其次渠道，最后全局。
+/// 这个配置下实际用哪个代理。
 pub(crate) fn proxy_for<'a>(config: &'a Config, channel: &'a Channel, account: &'a str) -> &'a str {
-    [account, &channel.proxy, &config.proxy].into_iter().find(|p| !p.is_empty()).unwrap_or_default()
+    first_proxy(account, &channel.proxy, &config.proxy)
 }
 
 /// 同一个数据目录只能有一个程序在写。返回的句柄开着就是占着。
@@ -472,9 +472,8 @@ impl Gateway {
         let addr = listener.local_addr().map_err(|e| Said::new("error.start.listen_addr").with("detail", e.to_string()))?;
         let store = Store::open(&data_dir, secrets.clone()).map_err(|e| Said::new("error.start.log_thread").with("detail", e.to_string()))?;
         let upstreams = Arc::new(Upstreams::new());
-        upstreams.set_fallback(&config.proxy);
         let pool = Pool::new(secrets.clone(), upstreams.clone());
-        pool.sync(&config.channels);
+        pool.sync(&config.channels, &config.proxy);
         let saved = store.health().unwrap_or_else(|e| {
             notices.raise(
                 "warn",

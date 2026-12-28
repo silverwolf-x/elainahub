@@ -194,7 +194,7 @@ impl Core {
     async fn exchange(&self, a: &Account, old: &OAuthTokens) -> Result<OAuthTokens, RefreshError> {
         let channel = read(&self.channels).get(&a.channel).cloned();
         let channel = channel.ok_or_else(|| RefreshError::Later(Said::new("error.channel_missing"), None))?;
-        let client = self.upstreams.for_account(&channel, a).map_err(|why| RefreshError::Later(why, None))?;
+        let client = self.upstreams.for_account(&channel, a, &read(&self.proxy)).map_err(|why| RefreshError::Later(why, None))?;
         oauth::refresh(&client, a.kind, old).await
     }
 

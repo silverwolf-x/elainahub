@@ -27,7 +27,7 @@ use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
 use crate::types::{
-    Counters, Finding, HealthRow, Origin, Protocol, RequestRecord, RequestView, Stats, StorageConfig, Usage,
+    Counters, Finding, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
 };
 
 const FILE: &str = "telemetry.db";
@@ -42,7 +42,6 @@ const WRITE_WAIT: Duration = Duration::from_secs(10);
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
-const BUCKETS: usize = 240;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -233,9 +232,6 @@ impl Queue {
         let one = Hour { n: 1, errors: u64::from(bad), no_detail: 1, usage, ..Hour::default() };
         self.lost.entry(key).or_default().add(&one);
         self.lost_plugins = Some(r.plugins.clone());
-        if r.origin.is_client() {
-            lock(&shared.totals).count(r.time_ms, bad, &usage, r.gw_us);
-        }
     }
 
     fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {
@@ -272,7 +268,6 @@ struct Shared {
     secrets: Arc<Secrets>,
     queue: Mutex<Queue>,
     wake: Condvar,
-    totals: Mutex<Totals>,
     status: Mutex<Status>,
     reader: Mutex<Option<Db>>,
     live: broadcast::Sender<Option<Arc<RequestView>>>,
@@ -312,7 +307,6 @@ impl Store {
             secrets,
             queue: Mutex::default(),
             wake: Condvar::new(),
-            totals: Mutex::new(Totals::new(now_ms().div_euclid(DAY_MS))),
             status: Mutex::default(),
             reader: Mutex::default(),
             live: broadcast::channel(256).0,
@@ -415,10 +409,6 @@ impl Store {
         self.shared.live.subscribe()
     }
 
-    pub fn stats(&self) -> Stats {
-        lock(&self.shared.totals).stats(now_ms())
-    }
-
     pub fn counters(&self) -> Counters {
         let s = &self.shared;
         Counters {
@@ -456,96 +446,4 @@ pub fn next_id() -> u64 {
     let floor = (now_ms().max(0) as u64) << 10;
     let next = |last: u64| (last + 1).max(floor);
     next(LAST.update(Relaxed, Relaxed, next))
-}
-
-/// 概览页的数字，常驻内存，不含插件代发的。启动时从数据库补上今天和最近 24 小时的。
-struct Totals {
-    day: i64,
-    requests: u64,
-    errors: u64,
-    usage: Usage,
-    gw: [u32; BUCKETS],
-    hourly: [(i64, u32); 24],
-}
-
-impl Totals {
-    fn new(day: i64) -> Totals {
-        Totals { day, requests: 0, errors: 0, usage: Usage::default(), gw: [0; BUCKETS], hourly: [(0, 0); 24] }
-    }
-
-    fn count(&mut self, time_ms: i64, bad: bool, usage: &Usage, gw_us: u32) {
-        let day = time_ms.div_euclid(DAY_MS);
-        if day > self.day {
-            *self = Totals { hourly: self.hourly, ..Totals::new(day) };
-        }
-        if day == self.day {
-            self.requests += 1;
-            self.errors += u64::from(bad);
-            add_usage(&mut self.usage, usage);
-            self.gw[bucket(gw_us)] += 1;
-        }
-        let hour = time_ms.div_euclid(HOUR_MS);
-        let slot = &mut self.hourly[hour.rem_euclid(24) as usize];
-        if hour > slot.0 {
-            *slot = (hour, 0);
-        }
-        if hour == slot.0 {
-            slot.1 += 1;
-        }
-    }
-
-    fn stats(&self, now: i64) -> Stats {
-        let hour = now.div_euclid(HOUR_MS);
-        let hourly = (hour - 23..=hour)
-            .map(|h| {
-                let slot = self.hourly[h.rem_euclid(24) as usize];
-                if slot.0 == h { slot.1 } else { 0 }
-            })
-            .collect();
-        if now.div_euclid(DAY_MS) > self.day {
-            return Stats { hourly, ..Stats::default() };
-        }
-        Stats {
-            requests: self.requests,
-            errors: self.errors,
-            usage: self.usage,
-            gw_p50_us: percentile(&self.gw, 50),
-            gw_p99_us: percentile(&self.gw, 99),
-            hourly,
-        }
-    }
-}
-
-/// 16 以下精确，之后每个二的幂分 8 格，误差约 6%。
-fn bucket(v: u32) -> usize {
-    if v < 16 {
-        return v as usize;
-    }
-    let e = 31 - v.leading_zeros();
-    16 + (e as usize - 4) * 8 + ((v >> (e - 3)) & 7) as usize
-}
-
-fn bucket_value(b: usize) -> u32 {
-    if b < 16 {
-        return b as u32;
-    }
-    let shift = (b - 16) / 8 + 1;
-    let low = (8 + (b - 16) as u32 % 8) << shift;
-    low + (1 << shift) / 2
-}
-
-fn percentile(hist: &[u32; BUCKETS], p: u64) -> u32 {
-    let total: u64 = hist.iter().map(|&c| u64::from(c)).sum();
-    if total == 0 {
-        return 0;
-    }
-    let rank = (total * p).div_ceil(100);
-    let mut seen = 0u64;
-    for (b, &c) in hist.iter().enumerate() {
-        seen += u64::from(c);
-        if seen >= rank {
-            return bucket_value(b);
-        }
-    }
-    0
 }

@@ -88,22 +88,10 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
     serde_json::from_slice(body).map_err(|e| Failure::bad(Said::new("error.body_invalid").with("detail", e.to_string())))
 }
 
-/// 网址里的 `%XX`。
+/// 网址里的 `%XX`。坏的 `%` 原样留着。
 fn decode(text: &str) -> Result<String, Failure> {
-    let wrong = || Failure::bad(Said::new("error.url_escape"));
-    let mut out = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let Some((&first, tail)) = rest.split_first() {
-        rest = tail;
-        if first != b'%' {
-            out.push(first);
-            continue;
-        }
-        let hex = tail.get(..2).and_then(|h| std::str::from_utf8(h).ok()).ok_or_else(wrong)?;
-        out.push(u8::from_str_radix(hex, 16).map_err(|_| wrong())?);
-        rest = &tail[2..];
-    }
-    String::from_utf8(out).map_err(|_| wrong())
+    let decoded = percent_encoding::percent_decode_str(text).decode_utf8();
+    decoded.map(|text| text.into_owned()).map_err(|_| Failure::bad(Said::new("error.url_escape")))
 }
 
 /// 挡住别的网页和 DNS 重绑定：Host 必须是本机或用户允许的名字，Origin 要么没有，要么就是它自己。
@@ -329,7 +317,6 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
 
         ("GET", ["requests"]) => query::requests(app, query),
         ("GET", ["requests", id]) => query::request(app, id),
-        ("GET", ["requests", id, "headers"]) => query::headers(app, id),
         ("GET", ["usage"]) => query::usage(app, query),
         ("GET", ["compare"]) => query::compare(app, query),
         ("GET", ["facts"]) => query::facts(app, query),
@@ -342,10 +329,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("GET", ["prices"]) => plugins::prices(app, false).await,
         ("POST", ["prices", "refresh"]) => plugins::prices(app, true).await,
         ("POST", ["prices", "accept"]) => plugins::accept_prices(app, parse(body)?).await,
-        ("GET", ["guard"]) => plugins::guard(app, "list", 0, json!({})).await,
-        ("POST", ["guard", n, action @ ("check" | "release")]) => {
-            plugins::guard(app, action, id(n)?, parse(body)?).await
-        }
+        ("GET", ["guard"]) => plugins::guard(app).await,
 
         ("GET", ["plugins"]) => Ok(plugins::list(app)),
         ("POST", ["plugins", "resume"]) => plugins::resume(app),

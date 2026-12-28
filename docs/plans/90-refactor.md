@@ -1,6 +1,6 @@
 # 框架重构与性能优化专题
 
-只读代码和旧日志写成。没有改源码、没有编译、没有跑测试、没有另开运行。
+只读代码和旧日志写成，写于新界面和“不兼容旧版”定下之前。**和用户后来说的冲突时，以后来说的为准**：不迁移、不留旧库旧列；旧网页 `src/ui/` 和进程内的面板已经删掉，提到它们的行都作废；剩下的次序看 [91](91-backend-backlog.md) 开头。
 标“确定”的是读到代码或日志原文；标“推算”的是按日志和代码估的，没有量过。
 
 ## 0. 一页结论
@@ -179,7 +179,7 @@ O(…) 表示量变大时时间怎么涨。O(1) 是不管多大都一样快，O(
 | 看配置文件变没变 | 2 秒 | O(1) | 同 | 无 | 已最优 |
 | 健康、余额、用量巡检 | 2 秒 | O(A) | O(到期数) | 算好下次时间再睡 | 不值得，A 小 |
 | 刷新令牌 | 巡检 | O(A)，一个一个来，每个最长约 10 秒 | 并发 4 | 限制并发 | 导入时值，平时不急 |
-| 检查更新 | 600 秒 | 一个来源 | 几个来源取先到的 | 见更新的设计稿 | 新功能 |
+| 检查更新 | 600 秒 | 一个来源 | 几个来源取先到的 | 见更新的设计稿 | 已做 |
 | 对账插件读渠道 | 60 秒 | 每次 O(C×M) 转成文字 | 没事就 O(1) | 没有待查账号时直接返回 | 值，少见但白做 |
 | 正文总量裁剪，ft-bodies:109 | 60 秒，存过正文才做 | O(n log n)，n 是正文份数 | O(1)，超了才查 | 记住总字节数 | 值，n 可到几万 |
 | 模型核对补判 | 60 秒 | O(每页 5000 行) | 同 | 无 | 已最优 |
@@ -293,10 +293,10 @@ examples/ 1 个文件                     删
 |---|---|---|---|---|
 | ft-headers | 120 | 存储设置 | 钩子数是 0，规则本来就在 src/redact.rs | 留在设置页 |
 | ft-facts | 165 | request 和 attempt 表加列 | 主程序已经直接读它的表；新请求页要显示强度和档位，不能靠可关的插件 | 去掉开关，它一直要用 |
-| ft-loss-report | 92 | 存储层一张小表 | 和 attempt 一起写 | 随转换插件 |
-| ft-empty-guard | 53 | 转发设置“空回复换下一家” | 只有一个判断，判定本来就在主程序 | 留 |
-| ft-affinity | 185 | route.rs 的粘性会话 | 选路是基础部分；渠道已有 sticky 开关 | 留，加时长 |
-| ft-quota-window | 102 | route.rs 的“余量优先” | 同上 | 变成一种策略 |
+| ft-loss-report | 92 | 存储层一张小表 | 和 attempt 一起写 | 随转换插件（已做） |
+| ft-empty-guard | 53 | 转发设置“空回复换下一家” | 只有一个判断，判定本来就在主程序 | 留（已做） |
+| ft-affinity | 185 | route.rs 的粘性会话 | 选路是基础部分；渠道已有 sticky 开关 | 留，加时长（已做，表在 src/sticky.rs） |
+| ft-quota-window | 102 | route.rs 的“余量优先” | 同上 | 留，四种策略都先避开（已做） |
 
 ft-turnstate 留着：它是 Codex 专用的头，和选路策略不是一回事。
 
@@ -353,11 +353,11 @@ flowchart LR
 
 | 状态 | 现在 | 目标主人 | 删掉 |
 |---|---|---|---|
-| 今天的请求、错误、用量 | 四份 | usage_hourly 表，按本地零点切 | store.rs 的 Totals、账号里的 day/requests/errors |
+| 今天的请求、错误、用量 | 四份 | usage_hourly 表，按本地零点切 | store.rs 的 Totals、账号里的 day/requests/errors（已做） |
 | 额度百分比 | 账号、discovery.quota、state.rs 再拼一次 | Account | 后两份 |
-| 全局代理 | Config 和 Upstreams.fallback | Config | fallback |
+| 全局代理 | Config 和 Upstreams.fallback | Config | fallback（已做） |
 | 进行中的请求 | 只有每账号计数 | live 在途表 | 不删，计数继续给选路用 |
-| 粘性会话 | 插件 ft-affinity | route.rs | 插件 |
+| 粘性会话 | 插件 ft-affinity | sticky.rs | 插件（已做） |
 | 每次尝试的事实 | attempt 和 ft_facts 两张表 | attempt | ft_facts |
 | 花费 | ft_cost 表 | ft-cost 插件 | 主程序里的表名 |
 
@@ -367,14 +367,14 @@ flowchart LR
 |---|---|---|
 | 开始/首字/进度/完成 | relay.rs 的记账器在开始时登记、丢弃时移除 | 在途表约 120 行（推算）；页面开着才推送 |
 | WebSocket 上游 | proxy 的“来源”已经是逐帧读取，WebSocket 只多一种来源 | Transport 加一项；连接复用另写 plan |
-| 渠道内账号优先级，去掉权重和渠道层级 | route.rs：先按优先级分组，组内用策略；渠道按列表顺序 | 删 weight 和渠道 priority，写一次旧配置迁移 |
-| 轮询/随机/余量优先/最少并发＋粘性 | Strategy 四个值；粘性是先看一眼上次用的账号 | 并入两个插件 |
+| 渠道内账号优先级，去掉权重和渠道层级（已做） | route.rs：先按优先级分组，组内用策略；渠道按列表顺序 | 删 weight 和渠道 priority，不迁移旧配置 |
+| 轮询/随机/余量优先/最少并发＋粘性 | Strategy 四个值；粘性是先看一眼上次用的账号 | 并入两个插件（已做） |
 | 查看和编辑凭据 | admin/accounts.rs 加一个只收 POST、不打码、不缓存的回答 | 要再输一次管理密码；日志只记“看过”，不记内容 |
 | 设备码登录 | 复用现有登录票据的轮询 | 两个接口调用 |
 | 导入 new-api / sub2api 整站 | 做成插件，产出普通渠道 | 配置加 sites；渠道加 site 引用 |
 | 倍率展示 | balance.rs 的登记表加一种读取 | 只展示，不参与计价 |
 | 模型指纹和隐藏提示词做默认检测 | “测试”按钮调用用途为 check 的插件；隐藏提示词已有 admin/hidden.rs | 去掉写死的 codex-guard |
-| 多来源检查更新 | update.rs 同时问几个来源，验签后取先到的 | 你要生成一对签名密钥 |
+| 多来源检查更新（已做，验签除外） | update.rs 同时问 GitHub（代理、直连）和 jsdelivr，安装包核对 GitHub 给的 SHA-256 | 签名以后做，要你生成一对签名密钥 |
 | 地址补全 | discover 的 normalize 成为唯一入口，存之前先过它 | 修缺陷 13 时一起做 |
 | 看板统计 | usage_hourly 按小时汇总，页面查它 | 按天分组的查询；接入密钥维度要加列 |
 
@@ -384,17 +384,17 @@ flowchart LR
 
 | 项 | 行（约） | 丢什么 | 结论 |
 |---|---|---|---|
-| store.rs 的 Totals、stats、writer.rs 的 load_totals | 130 | 接口里的 p50/p99 网关耗时；页面没用 | 删 |
-| 探测里的 quota（discover.rs、state.rs:18-24） | 35 | 无，页面只读账号的额度 | 删 |
-| config/upgrade.rs 升级部分、secrets 的 open_v1、测试里的升级段 | 230 | v0.1 用户不能自动升级 | 问你，建议删 |
-| plugins/ft-cost/build.rs | 22 | 编译时检查价表；改由 cost 测试检查 | 删 |
-| ft-headers、ft-empty-guard、ft-facts、ft-loss-report、ft-affinity、ft-quota-window 的外壳 | 717，搬走后净减约 350 | 无，功能并进主程序 | 并 |
-| 渠道权重和渠道优先级 | 60 | 加权轮询；你说过不要 | 删 |
+| store.rs 的 Totals、stats、writer.rs 的 load_totals | 130 | 接口里的 p50/p99 网关耗时；页面没用 | 已做 |
+| 探测里的 quota（discover.rs、state.rs:18-24） | 35 | 无，添加渠道页 Add.tsx 显示探测到的余额，不能删 | 不删 |
+| config/upgrade.rs 升级部分、secrets 的 open_v1、测试里的升级段 | 230 | v0.1 用户不能自动升级 | 已做 |
+| plugins/ft-cost/build.rs | 22 | 编译时检查价表；改由 cost 测试检查 | 已做 |
+| ft-headers、ft-empty-guard、ft-facts、ft-loss-report、ft-affinity、ft-quota-window 的外壳 | 717，搬走后净减约 350 | 无，功能并进主程序 | 并（ft-loss-report 已并进 translate；ft-affinity、ft-quota-window、ft-empty-guard 已并进核心） |
+| 渠道权重和渠道优先级（已做） | 60 | 加权轮询；你说过不要 | 删 |
 | 插件里的重复小工具：读设置、读流、取错误信息、取前 200 字 | 170 | 无 | 并进 sdk |
 | 两套“是不是同一个模型” | 10 | 无 | 并 |
 | 两套鉴权头，discover.rs:223 和账号的 HeaderSet | 30 | 无 | 并 |
 | 两套认客户端、两套错误正文 | 30 | 无 | 并 |
-| 代理优先级第二份 Upstreams.fallback | 20 | 无 | 删 |
+| 代理优先级第二份 Upstreams.fallback | 20 | 无 | 删（已做） |
 | 日期换算、百分号解码、加锁样板、非对话词表的重复份 | 55 | 无 | 并 |
 | parse.rs 的手写取值器 | 80 | 无 | 换 |
 | mask.rs 手写查找 | 25 | 无 | 换 |
@@ -466,8 +466,8 @@ flowchart LR
 | 13 | src/admin/upstreams.rs:202 | 改地址或走接口时填 api.x.com 被拒。粘贴添加会自动补 https | 是 | 中 | 存之前先过 normalize |
 | 14 | src/secrets.rs:264 | 见过的密钥只增不减，跑几周后脱敏越来越慢 | 是，影响没量 | 中 | 限量并按时间淘汰，保留期不短于日志 |
 | 15 | src/store/clean.rs:158 | 清理时一次读完所有头，挡住写线程 | 是，耗时没量 | 中 | 分块 |
-| 16 | src/accounts.rs:281、admin/hidden.rs:91 | 北京时间早上 8 点“今天”清零 | 是 | 中 | 统一查表，按本地零点 |
-| 17 | src/admin/state.rs:26 | 隐藏提示词“今天多花”用账号全部请求数算，偏大 | 是 | 中 | 只算这个模型的请求 |
+| 16 | src/accounts.rs:281、admin/hidden.rs:91 | 北京时间早上 8 点“今天”清零 | 是 | 中 | 统一查表，按本地零点（已做） |
+| 17 | src/admin/state.rs:26 | 隐藏提示词“今天多花”用账号全部请求数算，偏大 | 是 | 中 | 只算这个模型的请求（已做） |
 | 18 | src/admin/trial.rs:88 | 关掉计价后，每次试发白等 1 秒 | 是 | 低 | 没开就直接返回 |
 | 19 | src/main.rs:171 | 每次启动清空 panel.log，上次崩溃的原因没了 | 是 | 低 | 追加写，超过大小再换 |
 | 20 | src/balance.rs:128 | 站点改了额度换算，要重启才生效 | 是 | 低 | 加有效期 |
@@ -502,7 +502,7 @@ flowchart LR
 | A | 修丢钱、丢状态、泄漏：缺陷 1～9、12、18、19 | rules proxy accounts oauth store 三个插件 | ＋120 | 低 | 无 | Sonnet ×3，按目录分 |
 | B | 网关换 windows-sys；测试搬出库（app 包可以不拆） | Cargo.toml lib tests check.sh secrets dll disk upstream | ±0 | 中 | A | Opus ×1，Sonnet ×1 |
 | C | 删没人用的：Totals、quota、ft-cost/build.rs、fallback、重复工具、过程文档、示例 | store discover state upstream docs | 代码 －300，文档 －4,150 | 低 | A | Sonnet ×1，Haiku ×1 |
-| D | 选路重做：渠道内优先级、四种策略、粘性；去权重；路由表共用；并入两个插件 | route config types | －100 | 高 | B | Opus ×1 |
+| D | 选路重做：渠道内优先级、四种策略、去权重、路由表共用、粘性、并入三个插件（已做） | route config types | －100 | 高 | B | Opus ×1 |
 | E | 事实进主表：强度、档位、协议、账号名；并入 ft-facts、ft-loss-report、ft-headers、ft-empty-guard | store writer query redact plugins | －250 | 高，动数据库 | B、C | Opus ×1 |
 | F | 在途表和四种推送；账号版本号 | admin/live relay server accounts | ＋200 | 中 | B | Opus ×1 |
 | — | **新前端在这里开始接真数据**（93 的 PR 3～5） | ui/ | | | D、E、F | |
@@ -521,8 +521,8 @@ flowchart LR
 - **A** 每条缺陷先写一个能重现的小脚本放 tmp/，修好再跑，然后删。查：flow、accounts、cost、plugin 四个测试；手动停用一个账号，恢复后重启看状态。
 - **B** 先搬测试，再改 check.sh，再换 windows-sys。src/route.rs 的随机测试删掉，两条规则写进 flow.rs。查：全部测试；便携版能开网页和托盘；下一个普通 PR 的日志里，主程序库只出现一次“Compiling elainahub”。
 - **C** 先用 rg 确认没人用再删。改文档里的链接。查：全部测试；首页、渠道页能打开。
-- **D** 先写新类型和选择函数，再切换，再删旧的。旧配置里的渠道优先级变成列表顺序，权重丢掉，迁移前自动备份。查：flow 测试加两条；用假的上游看四种策略的次序。
-- **E** 数据库只加列，不改旧列。旧的 ft_facts 表留一版再删。ft-model-check 和 ft-anchor 改读新列。外部脚本用的 /api/facts 保持同样的字段。查：cost、plugin 测试；用一份旧库升级，对比行数和花费总额。
+- **D** 先写新类型和选择函数，再切换，再删旧的。不迁移旧配置。查：flow 测试加两条；用假的上游看四种策略的次序。
+- **E** 直接改表、删 ft_facts，库版本加一，旧库重建，不迁移。ft-model-check 和 ft-anchor 改读新列。外部脚本用的 /api/facts 保持同样的字段。查：cost、plugin 测试。
 - **F** 编号在开始时就定下，完成时用同一个编号。新打开的页面先拿到全部在途。查：本机假上游慢慢回复，页面依次出现开始、首字、完成；断开后在途表为空。
 - **G** 翻译一致性测试兜底。没改动的请求，输出必须和输入逐字节相同（模型名除外）。
 - **H** 脱敏改动先用旧实现当对照，拿几百段带转义的文字比较结果，脚本用完删。

@@ -19,7 +19,7 @@ const table = (channel: () => Channel): Column<Account>[] => [
     second: (row) => <Label size="xs" tone="muted" text={[KIND[row().kind], row().plan, row().key_tail && `…${row().key_tail}`, row().note].filter(Boolean).join(" · ")} /> },
   { key: "state", get title() { return t("common.status"); }, width: 132, grow: 1, text: (row) => stateOf(row).text, cell: (row) => <StateMark icon={stateOf(row()).icon} tone={stateOf(row()).tone} text={stateOf(row()).text} tip={stateOf(row()).note || undefined} />,
     second: (row) => <Label size="xs" tone="muted" text={stateOf(row()).note} /> },
-  { key: "priority", get title() { return t("common.priority"); }, width: 64, align: "end", text: (row) => String(row.priority), cell: (row) => <Label tone={channel().strategy === "priority" ? "default" : "faint"} text={String(row().priority)} tip={channel().strategy === "priority" ? t("channels.priority_first") : t("channels.priority_unused_tip")} /> },
+  { key: "priority", get title() { return t("common.priority"); }, width: 64, align: "end", text: (row) => String(row.priority), cell: (row) => <Label text={String(row().priority)} tip={t("channels.priority_help")} /> },
   { key: "quota", get title() { return t("channels.quota_balance"); }, width: 196, grow: 1, text: () => "",
     cell: (row) => <If when={row().windows[0]} else={<Left balance={row().balance} int={1} />}>{(one) => <Window one={one()} />}</If>,
     second: (row) => <If when={row().windows[1]} else={<Label size="xs" tone="muted" text={say(row().usage_error) || (row().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(row().balance!.checked_ms) }) : "")} />}>{(one) => <Window one={one()} />}</If> },

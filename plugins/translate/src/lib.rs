@@ -2,7 +2,7 @@
 //! 先读成中间表示（`ir`），再按目标协议写出。每个协议一个读取函数、一个写出函数。
 //!
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
-use elaina_plugin::{ConvertView, Host, Live, Out, Plugin, event, hook, plugin, protocol};
+use elaina_plugin::{ConvertView, Host, Live, Out, Plugin, RecordView, event, hook, plugin, protocol};
 
 mod cache_marks;
 mod carry;
@@ -208,7 +208,7 @@ fn report(losses: &mut Losses, on: bool, out: &Out) {
 }
 
 impl Plugin for Translate {
-    const HOOKS: u32 = hook::CONVERT;
+    const HOOKS: u32 = hook::CONVERT | hook::RECORD;
     type Convert = Convert;
 
     fn create(_host: Host, settings: &str) -> Result<Self, String> {
@@ -217,6 +217,18 @@ impl Plugin for Translate {
 
     fn configure(&self, settings: &str) -> Result<(), String> {
         self.settings.set(Settings::parse(settings)?);
+        Ok(())
+    }
+
+    /// 把转换丢掉的字段存下来。每次尝试至多 32 行，没有转换的请求不分配内存。
+    fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
+        for t in view.tries.items() {
+            let Some(losses) = t.losses.text().filter(|l| !matches!(*l, "" | "[]")) else { continue };
+            let paths: Vec<String> = serde_json::from_str(losses).map_err(|e| elaina_plugin::said!("losses_bad", detail = e.to_string()).to_string())?;
+            for path in &paths {
+                out.row("", &[view.time_ms.into(), view.request.id.into(), t.seq.into(), path.as_str().into(), t.channel.into(), t.model_sent.into()]);
+            }
+        }
         Ok(())
     }
 

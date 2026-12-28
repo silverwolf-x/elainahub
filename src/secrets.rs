@@ -369,14 +369,6 @@ pub(crate) fn hex(data: &[u8]) -> String {
     data.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)] as char, DIGITS[usize::from(b & 15)] as char]).collect()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    let digit = |c: u8| (c as char).to_digit(16);
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    s.as_bytes().chunks(2).map(|p| Some((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
-}
-
 fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, Said> {
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
     let mut out = CRYPT_INTEGER_BLOB::default();
@@ -397,9 +389,4 @@ fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, Said> {
         LocalFree(out.pbData.cast());
         Ok(copy)
     }
-}
-
-/// v0.1 把每个密钥单独加密成十六进制。解不开是 `None`，要用户重新填。
-pub(crate) fn open_v1(sealed: &str) -> Option<String> {
-    String::from_utf8(dpapi(&unhex(sealed)?, false).ok()?).ok()
 }

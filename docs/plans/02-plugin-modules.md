@@ -14,10 +14,7 @@
 | `ft-custom-tools` | 同上 | | 开 | 12 |
 | `ft-cache-marks` | 同上 | | 开 | 12 |
 | `ft-loss-report` | `translate` 上报，`ft-loss-report` 存表 | record | 开 | 12 |
-| `ft-affinity` | 内置插件 | pick、end | 开 | 08 |
 | `ft-scene` | 内置插件 | request | 开，规则为空 | 13 |
-| `ft-quota-window` | 内置插件；窗口数据由核心读 | pick | 开 | 56 |
-| `ft-empty-guard` | 内置插件；提交点在核心 | end | 关 | 57 |
 | `ft-facts` | 内置插件；解析在核心 | record | 开 | 52 |
 | `ft-headers` | 内置插件；脱敏在核心 | record | 开 | 53 |
 | `ft-model-check` | 内置插件 | record | 开 | 54 |

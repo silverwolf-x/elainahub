@@ -2,8 +2,8 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use elaina_plugin::{
-    AttemptView, ConvertView, EndView, HeadView, Host, Live, Out, PickView, Plugin, RecordView, RequestView, TaskView,
-    Value, event, hook, outcome, plugin, task,
+    AttemptView, ConvertView, HeadView, Host, Live, Out, PickView, Plugin, RecordView, RequestView, TaskView,
+    Value, event, hook, plugin, task,
 };
 use serde_json::{Value as Json, json};
 
@@ -11,7 +11,6 @@ struct Settings {
     tag: String,
     rename: serde_json::Map<String, Json>,
     avoid: Vec<u64>,
-    retry_empty: bool,
     note_ms: u64,
     panic: String,
 }
@@ -25,7 +24,6 @@ impl Settings {
             tag: text("tag"),
             rename: all["rename"].as_object().cloned().unwrap_or_default(),
             avoid: all["avoid"].as_array().into_iter().flatten().filter_map(Json::as_u64).collect(),
-            retry_empty: all["retry_empty"].as_bool().unwrap_or_default(),
             note_ms: all["note_ms"].as_u64().unwrap_or(u64::MAX),
             panic: text("panic"),
         })
@@ -48,7 +46,6 @@ impl Plugin for Sample {
         | hook::PICK
         | hook::OUTBOUND
         | hook::HEAD
-        | hook::END
         | hook::RECORD
         | hook::TASK
         | hook::CONVERT;
@@ -64,13 +61,10 @@ impl Plugin for Sample {
         Ok(())
     }
 
-    /// 从头里认会话，按表换模型，自己回答 `x-sample-reply`。
+    /// 按表换模型，自己回答 `x-sample-reply`。
     fn request(&self, view: &RequestView<'_>, out: &Out) -> Result<(), String> {
         let settings = self.settings.get();
         settings.trip("request");
-        if let Some(session) = view.headers.find("x-sample-session") {
-            out.session(session);
-        }
         if let Some(to) = view.model.text().and_then(|from| settings.rename.get(from)).and_then(Json::as_str) {
             out.model(to);
         }
@@ -80,16 +74,12 @@ impl Plugin for Sample {
         Ok(())
     }
 
-    /// 回避列出的账号，首选在途最少的。
+    /// 回避列出的账号。
     fn pick(&self, view: &PickView<'_>, out: &Out) -> Result<(), String> {
         let settings = self.settings.get();
         settings.trip("pick");
-        let all = view.candidates.items();
-        for candidate in all.iter().filter(|c| settings.avoid.contains(&u64::from(c.account))) {
+        for candidate in view.candidates.items().iter().filter(|c| settings.avoid.contains(&u64::from(c.account))) {
             out.avoid(candidate.account, &elaina_plugin::said!("avoid_setting").to_string());
-        }
-        if let Some(idle) = all.iter().min_by_key(|c| c.inflight) {
-            out.prefer(idle.account);
         }
         Ok(())
     }
@@ -100,9 +90,6 @@ impl Plugin for Sample {
         if !settings.tag.is_empty() {
             out.set_header("x-sample", &settings.tag);
         }
-        if view.headers.find("x-sample-session").is_some() {
-            out.remove_header("x-sample-session");
-        }
         Ok(())
     }
 
@@ -111,12 +98,6 @@ impl Plugin for Sample {
         if view.in_stream == 0 {
             self.answered.fetch_add(1, Relaxed);
         }
-    }
-
-    fn end(&self, view: &EndView<'_>) -> bool {
-        let settings = self.settings.get();
-        settings.trip("end");
-        settings.retry_empty && view.outcome == outcome::EMPTY && view.committed == 0
     }
 
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {

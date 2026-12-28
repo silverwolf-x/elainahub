@@ -1,7 +1,7 @@
 //! 账号的运行状态：凭据、冷却、在途、额度。改配置不清空，换凭据才重来。
 //! 请求路径 O(1)：能不能用只读几个原子量，有冷却时才加锁。规则见 docs/plans/03-accounts.md。
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use hyper::HeaderMap;
@@ -15,6 +15,7 @@ use crate::discover::{self, AuthHeader};
 use crate::ledger::Payer;
 use crate::said::Said;
 use crate::secrets::Secrets;
+use crate::sticky::Sticky;
 use crate::types::{
     AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
     QuotaWindow, ResetCredits, Scope, Secret, Stop,
@@ -38,7 +39,6 @@ const WINDOWS: usize = 8;
 const MARGIN_MS: i64 = 60_000;
 /// 连续几次 401 就停用。
 const MAX_REFUSED: u32 = 3;
-const DAY_MS: i64 = 86_400_000;
 const BALANCE_USED_MS: i64 = 600_000;
 const BALANCE_IDLE_MS: i64 = 6 * 3_600_000;
 /// 登录账号查用量的间隔：用过的、空闲的、失败退避的上限。
@@ -254,10 +254,6 @@ struct State {
     reset_credits: Option<ResetCredits>,
     /// 上面两项没查到的原因。没查到时保留旧值。
     extras_error: Vec<Said>,
-    /// `requests` 和 `errors` 属于哪一天（UTC）。
-    day: i64,
-    requests: u64,
-    errors: u64,
     stopped: Option<AuthError>,
     /// 停用的分类和时间，只在 `stopped` 有值时有意义。
     stopped_as: Option<(Cause, i64)>,
@@ -271,21 +267,11 @@ struct State {
 
 impl State {
     fn push(&mut self, ok: bool, now_ms: i64) {
-        self.roll(now_ms);
         if self.recent.len() == RECENT {
             self.recent.pop_front();
         }
         self.recent.push_back(ok);
-        self.requests += 1;
-        self.errors += u64::from(!ok);
         self.last_used_ms = now_ms;
-    }
-
-    fn roll(&mut self, now_ms: i64) {
-        let day = now_ms.div_euclid(DAY_MS);
-        if day != self.day {
-            (self.day, self.requests, self.errors) = (day, 0, 0);
-        }
     }
 
     /// 最满的窗口：千分比和重置时间。按模型细分的窗口（标签里有空格）不算，它不代表整个账号。
@@ -308,8 +294,8 @@ pub struct Account {
     minute: AtomicU64,
     /// 最满窗口的千分比（低 16 位）和重置时间（Unix 秒，其余位）。
     used: AtomicU64,
-    /// 平滑加权轮询的当前值。
-    pub(crate) turn: AtomicI32,
+    /// 上次是第几个被选中的，越小越久没轮到。
+    pub(crate) turn: AtomicU64,
     /// 账号和渠道都启用着。
     active: AtomicBool,
     stopped: AtomicBool,
@@ -340,8 +326,7 @@ impl Account {
         if let Some(old) = old {
             let old = lock(&old.state);
             state.recent.clone_from(&old.recent);
-            (state.last_used_ms, state.day, state.requests, state.errors) =
-                (old.last_used_ms, old.day, old.requests, old.errors);
+            state.last_used_ms = old.last_used_ms;
             (state.usage_checked_ms, state.usage_failed) = (old.usage_checked_ms, old.usage_failed);
             state.usage_error.clone_from(&old.usage_error);
             (state.plan_expires_ms, state.reset_credits) = (old.plan_expires_ms, old.reset_credits);
@@ -360,7 +345,7 @@ impl Account {
             inflight: AtomicU32::new(0),
             minute: AtomicU64::new(0),
             used: AtomicU64::new(u64::from(u16::MAX)),
-            turn: AtomicI32::new(0),
+            turn: AtomicU64::new(0),
             active: AtomicBool::new(channel.enabled && config.enabled),
             stopped: AtomicBool::new(headers.is_err()),
             expires_ms: AtomicI64::new(expires_ms),
@@ -520,8 +505,7 @@ impl Account {
         let expires_ms = self.expires_ms.load(Relaxed);
         let expired = expires_ms != 0 && expires_ms <= now_ms;
         let live = read(&self.live);
-        let mut s = self.state();
-        s.roll(now_ms);
+        let s = self.state();
         let stop = s.stopped_as.filter(|_| s.stopped.is_some());
         let stop = stop.map(|(cause, at_ms)| Stop { cause, at_ms });
         let status = match trouble {
@@ -572,7 +556,6 @@ impl Account {
             plan,
             enabled: config.enabled,
             priority: config.priority,
-            weight: config.weight,
             concurrency: config.concurrency,
             rpm: config.rpm,
             proxy: crate::upstream::mask_proxy(&config.proxy),
@@ -589,8 +572,6 @@ impl Account {
             token_expires_at_ms,
             last_error: s.last_error.clone(),
             last_used_ms: s.last_used_ms,
-            requests: s.requests,
-            errors: s.errors,
             headers: config.headers.iter().map(|(name, value)| (name.clone(), masked(value))).collect(),
             recent: s.recent.iter().copied().collect(),
         }
@@ -653,6 +634,8 @@ type Gates = HashMap<u32, Vec<Arc<Gate>>>;
 struct Core {
     secrets: Arc<Secrets>,
     upstreams: Arc<Upstreams>,
+    /// 全局代理，`sync` 时记下。
+    proxy: RwLock<String>,
     accounts: RwLock<HashMap<u32, Arc<Account>>>,
     channels: RwLock<HashMap<u32, Arc<Channel>>>,
     gates: Mutex<Gates>,
@@ -661,6 +644,7 @@ struct Core {
     /// 有账号变了，叫醒后台重新算到期时间。
     wake: Notify,
     freed: Arc<Notify>,
+    sticky: Arc<Sticky>,
     /// 存一条要跨重启的冷却。
     save: OnceLock<Box<dyn Fn(HealthRow) + Send + Sync>>,
 }
@@ -677,16 +661,11 @@ pub enum Place {
 
 pub struct Pool(Arc<Core>);
 
-/// Unix 毫秒写成 RFC 3339（公历换算照 Howard Hinnant 的算法）。
+/// Unix 毫秒写成 RFC 3339。
 fn utc(ms: i64) -> String {
-    let secs = ms.max(0) / 1000;
-    let z = secs / 86_400 + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    let year = yoe + era * 400 + i64::from(month <= 2);
+    let ms = ms.max(0);
+    let (date, secs) = (elaina_plugin::clock::date(ms), ms / 1000);
+    let (year, month, day) = (date / 10_000, date / 100 % 100, date % 100);
     let (h, m, s) = (secs / 3600 % 24, secs / 60 % 60, secs % 60);
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }
@@ -696,20 +675,23 @@ impl Pool {
         Pool(Arc::new(Core {
             secrets,
             upstreams,
+            proxy: RwLock::default(),
             accounts: RwLock::default(),
             channels: RwLock::default(),
             gates: Mutex::default(),
             swap: Mutex::default(),
             wake: Notify::new(),
             freed: Arc::default(),
+            sticky: Arc::default(),
             save: OnceLock::new(),
         }))
     }
 
     /// 让账号集合和配置一致。凭据没变的账号保留运行状态。
-    pub fn sync(&self, channels: &[Channel]) {
+    pub fn sync(&self, channels: &[Channel], proxy: &str) {
         let core = &self.0;
         let _swap = lock(&core.swap);
+        proxy.clone_into(&mut write(&core.proxy));
         let mut next = HashMap::new();
         {
             let accounts = read(&core.accounts);
@@ -758,6 +740,11 @@ impl Pool {
 
     pub(crate) fn freed(&self) -> Arc<Notify> {
         self.0.freed.clone()
+    }
+
+    /// 会话上次用的账号。
+    pub(crate) fn sticky(&self) -> &Arc<Sticky> {
+        &self.0.sticky
     }
 
     /// 取凭据头。令牌快过期时在这里等刷新，至多 10 秒。平时 O(1)。
@@ -823,7 +810,7 @@ impl Pool {
             _ => return Err(Said::new("balance.keys_only")),
         };
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
-        let client = self.0.upstreams.for_account(&channel, &a)?;
+        let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
         let (base, _) = discover::normalize(&channel.base_url)?;
         let last = a.state().balance.as_ref().map_or("", |b| b.source);
         let mut found = balance::read(&client, &base, &key, last).await;
@@ -927,7 +914,7 @@ impl Pool {
             return Err(Said::new("login.usage_setup_token"));
         }
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
-        let client = self.0.upstreams.for_account(&channel, &a)?;
+        let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
         let mut renewed = false;
         loop {
             let auth = self.auth(&a).await?;
@@ -989,7 +976,7 @@ impl Pool {
             return Err(Said::new("login.credits_codex_only"));
         }
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
-        let client = self.0.upstreams.for_account(&channel, &a)?;
+        let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
         let auth = self.auth(&a).await?;
         let mut headers = HeaderMap::new();
         auth.apply(Protocol::Messages, &mut headers);
@@ -1041,7 +1028,7 @@ impl Pool {
             AccountKind::ApiKey => {
                 let auth = self.auth(&a).await?;
                 let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
-                let client = self.0.upstreams.for_account(&channel, &a)?;
+                let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
                 let payer = Payer::of(app, Origin::Test, &channel, id);
                 let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
                 let (result, answered) = discover::check_key(&client, &channel, &payer, &apply).await;

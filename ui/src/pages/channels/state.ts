@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { type Account, type Channel, configureServer, Failure, getState, listRequests, pointer, type Preset, tryChannel, accountAction, type UsageRow, usageSince, say, why } from "../../api";
+import { type Account, type Channel, configureServer, Failure, getState, listRequests, pointer, type Preset, tryChannel, accountAction, deleteChannel, type UsageRow, usageSince, say, why } from "../../api";
 import { go, route } from "../../shell/routes";
 import * as T from "../../text";
 import { complain, toast } from "../../ui";
@@ -78,7 +78,7 @@ function show(edits: Edit[]) {
     const mine = edits.filter((one) => one.channel === channel.id);
     if (!mine.length) return channel;
     return patch({ ...channel, accounts: channel.accounts.map((account) => patch(account, mine.filter((one) => one.account === account.id))) }, mine.filter((one) => one.account === undefined));
-  }).sort((a, b) => a.priority - b.priority || a.id - b.id));
+  }));
 }
 const before = (one: Edit): Edit => {
   const channel = find(one.channel)!;
@@ -86,12 +86,9 @@ const before = (one: Edit): Edit => {
   return { ...one, value: (row as unknown as Record<string, unknown>)[one.name] };
 };
 let queue: Promise<unknown> = Promise.resolve();
-/** 存几项设置，text 是成了以后说的话。遮住密码的旧值写不回去，这时不给撤销。 */
-export function save(edits: Edit[], text: string, undoable = true) {
-  const old = edits.map(before);
-  show(edits);
+/** 存进配置，text 是成了以后说的话。不成就用 revert 把眼前的改回来。 */
+function commit(set: Record<string, unknown>, text: string, revert: () => void, undo?: () => void) {
   const work = async () => {
-    const set = Object.fromEntries(edits.map((one) => [at(one), one.value]));
     try {
       const done = await configureServer(revision, set).catch(async (error) => {
         if (!(error instanceof Failure) || error.code !== "conflict") throw error;
@@ -99,11 +96,10 @@ export function save(edits: Edit[], text: string, undoable = true) {
         return configureServer(revision, set);
       });
       revision = done.revision;
-      const back = undoable && !old.some((one) => String(one.value).includes("•"));
-      toast({ text, undo: back ? () => void save(old, t("common.undone")) : undefined });
+      toast({ text, undo });
       return true;
     } catch (error) {
-      show(old);
+      revert();
       toast({ text: t("channels.save_failed", { why: why(error) }), tone: "red" });
       return false;
     }
@@ -113,13 +109,27 @@ export function save(edits: Edit[], text: string, undoable = true) {
   queue = mine;
   return mine;
 }
-/** 把渠道往前或往后挪一位。顺序写成 0、1、2，不留并列。 */
+/** 存几项设置。遮住密码的旧值写不回去，这时不给撤销。 */
+export function save(edits: Edit[], text: string, undoable = true) {
+  const old = edits.map(before);
+  show(edits);
+  const back = undoable && !old.some((one) => String(one.value).includes("•"));
+  return commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), text, () => show(old), back ? () => void save(old, t("common.undone")) : undefined);
+}
+/** 渠道的先后就是配置里的先后，上面的先用。 */
+function arrange(ids: number[], text: string) {
+  const old = channels().map((one) => one.id);
+  const sort = (order: number[]) => channels.update((all) => all.slice().sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id)));
+  sort(ids);
+  void commit({ upstream: ids }, text, () => sort(old), () => arrange(old, t("common.undone")));
+}
+/** 把渠道往前或往后挪一位。 */
 export function move(id: number, by: -1 | 1) {
-  const order = channels().slice();
-  const from = order.findIndex((one) => one.id === id);
-  if (from < 0 || !order[from + by]) return;
+  const order = channels().map((one) => one.id);
+  const from = order.indexOf(id);
+  if (from < 0 || order[from + by] === undefined) return;
   [order[from], order[from + by]] = [order[from + by], order[from]];
-  void save(order.map((one, priority) => ({ channel: one.id, name: "priority", value: priority })).filter((one) => find(one.channel)!.priority !== one.value), t("channels.reordered"));
+  arrange(order, t("channels.reordered"));
 }
 
 // ---- 测试
@@ -144,6 +154,22 @@ export async function test(key: string, channel: Channel, account: Account | und
   } catch (error) {
     put(key, { ok: false, text: why(error), facts: "", request: null });
   }
+}
+/** 一起测，成败写在各行的测试图标上，没成的点名。 */
+export async function testAll(list: Channel[]) {
+  await Promise.all(list.map((one) => test(`c${one.id}`, one, testable(one))));
+  const bad = list.filter((one) => tests()[`c${one.id}`]?.ok === false).map((one) => one.name);
+  toast(bad.length ? { text: t("channels.tests_failed", { names: bad.join(", ") }), tone: "red" } : t("channels.tests_ok", { n: list.length }));
+}
+/** 一个个删，删不掉的点名并说原因。 */
+export async function removeAll(list: Channel[]) {
+  const bad: string[] = [];
+  for (const one of list) {
+    try { await deleteChannel(one.id); }
+    catch (error) { bad.push(`${one.name}: ${why(error)}`); }
+  }
+  await load();
+  toast(bad.length ? { text: t("channels.deletes_failed", { names: bad.join("; ") }), tone: "red" } : t("channels.deleted_n", { n: list.length }));
 }
 export function seeRequest(id: number) {
   go("requests");

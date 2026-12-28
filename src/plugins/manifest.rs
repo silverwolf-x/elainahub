@@ -99,13 +99,6 @@ pub struct View {
     pub label: Value,
 }
 
-/// 按钮按下后要用户先选什么。
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Ask {
-    Channel,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -113,9 +106,6 @@ pub struct Action {
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     slot: Option<Slot>,
-    #[serde(default)]
-    #[expect(dead_code, reason = "同上")]
-    ask: Vec<Ask>,
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     label: Value,

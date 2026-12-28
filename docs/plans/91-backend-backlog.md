@@ -1,6 +1,36 @@
-# 91 新界面要的后端功能
+# 91 剩下要做的功能
 
-讨论界面时定下的，按原型 `elainahub.html` 整理。先做界面定稿，再按 90 的次序实现。每项动手前单独写 plan。
+讨论中定下的，90 是重构，这里是功能。**和用户后来说的冲突时，以后来说的为准，并改掉这里。**
+
+## 现在的次序（2026-12-28 对过全部要求）
+
+所有剩下的都在 `feat/i18n` 上做，最后统一编译一次、测一次、验收一次。
+
+| 要求 | 代码现状 | 下一步 |
+|---|---|---|
+| 渠道能多选，多选时一起改设置 | 没有，之前也漏记 | 列表加勾选；选中后出一条操作栏：启停、策略、粘性、代理、账号优先级、测试、删除 |
+| 模型指纹做默认测试，隐藏提示词一起测 | 只有隐藏提示词，指纹没做 | “测试”按钮一次测完，存历史 |
+| 强度从模型名里自动拆出 | 没有 | 见“模型” |
+| 进行中的请求，首字实时刷新 | 结束后才推送 | 见“请求” |
+| 看和改凭据，能输 JSON | 能导入，不能看和改 | 见“渠道和账号” |
+| Claude 的几种登录、粘整段 settings.json | 有浏览器登录和长期令牌 | 补企业网关和粘贴识别 |
+| Codex 设备码、多行令牌、WebSocket 开关 | 没有 | 见“渠道和账号” |
+| 共用设置：全局默认值，渠道可单独改 | 只有全局代理 | 放进设置那一页，不加二级菜单 |
+| 接口转换按渠道设 | 只有自动 | 自动、原样、转成某个、不接 |
+| 上游倍率，自动探测，只展示 | 没有 | 读不到就写“倍率未知”，不让用户手填 |
+| new-api、sub2api 整站导入 | 没有 | 见“站点导入” |
+| 点“检查更新”就现查，直连不通也能查到 | 只问 GitHub 一家 | 见“检查更新” |
+| 上游 WebSocket | 没有 | 最后做，单独写 plan |
+| 自定义模型（别名、换路）、提醒横幅、插件视图 | 后端有，新页面没有入口 | 补入口 |
+
+每一项都要守后来定的规矩：
+
+- 不加二级菜单、页签和折叠。点分类就筛选，点数字看明细。
+- 药丸、列宽、对齐只用 `ui/src/ui` 里的一套；数据变了，位置不动。
+- 文字都进语言文件，不在代码里写中文或英文。
+- 不迁移、不兼容旧配置和旧库；顺手删掉过时的代码。
+- 不加自己的请求头，会话只认下游带来的。
+- 能不加依赖就不加；加之前写明多编几个包。
 
 ## 定下的规矩
 
@@ -93,17 +123,16 @@ type Stats = {                         // 全部符合条件的，不看 before 
 - 强度只认明写的词。用思考预算（`budget_tokens`、`thinkingBudget`）的，`effort` 是 `''`。
 - 会话按这个顺序认，先有先用：`AH-Trace-Id`、`X-Claude-Code-Session-Id`、`Session-Id`、`Session_id`、`x-codex-turn-metadata` 的 `session_id`、OpenCode 的 `x-opencode-session` 和 `x-session-affinity`、正文 `metadata.user_id`、`prompt_cache_key`。都没有才用开头几句算一个，只用来选账号，不存也不显示。OpenCode 的两个头名凭记忆写，没有核对它的源码。
 - 复杂度：渠道、账号、密钥、模型、会话、失败的结果各有索引，单独用是 O(log n + limit)。其余条件在时间范围里往回扫。合计是一条汇总查询，O(k log n)，k 是扫到的行数。
-- 库只有一份建表语句，版本记在 `PRAGMA user_version`。版本不同的库改名成 `telemetry.时间.old` 留着，另建新的，并在界面提示一句。
+- 库只有一份建表语句，版本记在 `PRAGMA user_version`。版本不同的库直接删掉重建，不迁移。坏掉的库改名成 `.bad` 留着。
 
 ## 用量、存储和插件接口
 
-`GET /api/usage?by=&from_ms=&to_ms=&hours=`，返回 `{ items: UsageRow[] }`。
+`GET /api/usage?by=&from_ms=&to_ms=`，返回 `{ items: UsageRow[] }`。
 
 - `by`：`hour`（默认）、`model`、`hour_model`、`upstream`、`account`、`key`（接入密钥）、`protocol`。
-- `from_ms` 不写就按 `hours`（默认 168）往前数。`to_ms` 不含，默认现在。汇总按小时存，两头都按整点算。
+- `from_ms` 不写是最近 168 小时。`to_ms` 不含，默认现在。汇总按小时存，两头都按整点算。
 - `hour_model`：`key` 是小时起点毫秒，`name` 是模型官方名。
 - `protocol`：`key` 是 `chat`、`responses`、`messages`、`gemini`，是客户端用的接口。花费表没有这一列，`cost_usd` 和 `unpriced` 恒为 null。
-- 小时汇总表加了 `protocol` 列，库版本 2 → 3，旧库改名留存。
 
 `GET /api/storage/parts`，返回 `{ items: { kind, bytes }[] }`。打开存储页时调，不要几秒一轮。
 
@@ -113,7 +142,7 @@ type Stats = {                         // 全部符合条件的，不看 before 
 | `headers` | 头和头字典的内容长度，不含页开销 | 删头 |
 | `bodies` | `ft_bodies.data` 的长度，不含页开销 | 用插件的按钮 `POST /api/plugins/ft-bodies/action/clear` |
 | `logs` | `elainahub.log`、`elainahub.log.1` | 只删 `elainahub.log.1` |
-| `backups` | 改名留存的 `telemetry.*.old`、`*.bad` | 全删 |
+| `backups` | 改名留存的 `*.bad` | 全删 |
 | `config_backups` | `config.*`，不含 `config.json` | 不清 |
 | `prices` | `feeds/` 目录 | 全删，下次按时重新下载 |
 | `free` | 库里的空闲页和 WAL 文件 | `POST /api/storage/clean` |
@@ -142,7 +171,7 @@ SQLite 不按表给页数（系统的 `winsqlite3.dll` 有没有 `dbstat` 没有
 
 | 功能 | 要做 |
 |---|---|
-| 调度 | 去掉权重，迁移旧配置；先按优先级分组，再套策略；加随机；粘性会话时长可设 |
+| 调度 | ~~去掉权重，先按优先级分组再套策略，加随机~~（已做）；粘性会话时长可设 |
 | 看和改凭据 | 单个账号取明文、写回表单或 JSON、导出。要管理密码，不缓存，记谁在何时看过，不记内容 |
 | 地址补全 | 带不带 `https://`、`/v1`、完整端点都认。本机和内网先试 http。规则在 `src/discover.rs` 和 `src/config/read.rs:214` 两处一起改 |
 | Claude | 浏览器登录、长期 OAuth 令牌、API Key、企业网关四种；按前缀识别，能粘整段 settings.json；管理密钥拒收并说明原因 |

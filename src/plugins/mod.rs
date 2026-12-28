@@ -131,15 +131,11 @@ pub struct Reply {
     pub status: u16,
     pub content_type: String,
     pub body: Bytes,
-    /// 让客户端过多少秒再来。
-    pub retry_after: Option<u32>,
 }
 
 /// 对一批候选的意见。下标对应传进来的候选数组。
 #[derive(Clone, Default, Debug)]
 pub struct Advice {
-    /// 首选。被回避的不会出现在这里。
-    pub prefer: Option<usize>,
     /// 位图。第 64 个以后的候选不能被回避。全部都要回避时是 0。
     pub avoid: u64,
     /// 账号编号和给人看的回避原因。
@@ -169,20 +165,6 @@ pub struct Event {
     /// 只有 notify 有。
     pub title: Option<Said>,
     pub text: Said,
-}
-
-/// 一次尝试怎么结束的。
-#[derive(Clone, Copy, Debug)]
-pub struct Ended {
-    /// 见 `elaina_plugin::outcome`。
-    pub outcome: u8,
-    /// 判定表编号，61 对应 R61。
-    pub rule: u8,
-    /// 上游的状态码，0 表示没有收到。
-    pub status: u16,
-    /// 已经有字节发给客户端。
-    pub committed: bool,
-    pub duration_ms: u32,
 }
 
 /// 弹系统通知的办法：标题和正文。
@@ -413,7 +395,6 @@ pub struct Plugins {
     pick: Vec<Arc<Instance>>,
     outbound: Vec<Arc<Instance>>,
     head: Vec<Arc<Instance>>,
-    end: Vec<Arc<Instance>>,
     record: Vec<Arc<Instance>>,
     converters: Vec<(Protocol, Protocol, Arc<Instance>)>,
     needs_body: bool,
@@ -674,7 +655,7 @@ impl Plugins {
             return None;
         }
         let timed = sampled(req.id);
-        let mut owners: [Option<&Instance>; 3] = [None; 3];
+        let mut owners: [Option<&Instance>; 2] = [None; 2];
         for plugin in self.request.iter().filter(|p| !p.stopped()) {
             let Some(hook) = plugin.vtable.request else { continue };
             let mut sink = Sink::new(allow::REQUEST);
@@ -693,24 +674,18 @@ impl Plugins {
                     status: 500,
                     content_type: "application/json".into(),
                     body: error.to_string().into(),
-                    retry_after: None,
                 });
             }
-            let retry_after = sink.ops.iter().find_map(|op| match op {
-                Op::RetryAfter(seconds) => Some(*seconds),
-                _ => None,
-            });
             for op in sink.ops {
                 let (slot, what) = match op {
-                    Op::Respond(reply) => return Some(Reply { retry_after, ..reply }),
+                    Op::Respond(reply) => return Some(reply),
                     Op::Model(name) if !offers(&name) => {
                         let kept = req.model.as_str();
                         plugin.complain(&coded(Said::new("error.plugin.no_model").with("name", name.as_str()).with("model", kept)));
                         continue;
                     }
                     Op::Model(_) => (0, "error.plugin.part_model"),
-                    Op::Session(_) => (1, "error.plugin.part_session"),
-                    Op::Identity(..) => (2, "error.plugin.part_identity"),
+                    Op::Identity(..) => (1, "error.plugin.part_identity"),
                     _ => continue,
                 };
                 let first = *owners[slot].get_or_insert(plugin);
@@ -721,10 +696,6 @@ impl Plugins {
                 match op {
                     Op::Model(name) => req.model = name,
                     Op::Identity(agent) => req.agent = agent,
-                    Op::Session(raw) => match self.core.secrets.get() {
-                        Some(secrets) => req.facts.session = secrets.fingerprint(&raw),
-                        None => plugin.refuse(coded(Said::new("error.plugin.no_session"))),
-                    },
                     _ => {}
                 }
             }
@@ -742,7 +713,6 @@ impl Plugins {
         let shown = view::Shown::new(&req.headers, self.core.known());
         let request = view::request(req, shown.headers(), &[]);
         let view = elaina_plugin::PickView {
-            size: size_of::<elaina_plugin::PickView<'_>>() as u32,
             request: &request,
             candidates: elaina_plugin::List::new(all),
         };
@@ -757,7 +727,6 @@ impl Plugins {
             }
             for op in sink.ops {
                 match op {
-                    Op::Prefer(account) => advice.prefer = advice.prefer.or_else(|| at(account)),
                     Op::Avoid(account, why) => match at(account) {
                         Some(index) if index < 64 => {
                             advice.avoid |= 1 << index;
@@ -775,7 +744,6 @@ impl Plugins {
             advice.avoid = 0;
             advice.reasons.clear();
         }
-        advice.prefer = advice.prefer.filter(|index| *index >= 64 || advice.avoid & (1 << index) == 0);
         advice
     }
 
@@ -860,7 +828,6 @@ impl Plugins {
         let attempt = view::attempt(attempt, &request, view::NO_HEADERS);
         let shown = view::Shown::new(headers, self.core.known());
         let view = elaina_plugin::HeadView {
-            size: size_of::<elaina_plugin::HeadView<'_>>() as u32,
             in_stream: u8::from(in_stream),
             status,
             attempt: &attempt,
@@ -876,37 +843,6 @@ impl Plugins {
             }
         }
         Ok(())
-    }
-
-    /// 一次尝试结束。返回 true 表示不算数，换下一个；已经提交时总是 false。出错表示请求必须失败（R01）。
-    pub fn end(&self, attempt: &AttemptState<'_>, ended: &Ended) -> Result<bool, Said> {
-        if self.end.is_empty() {
-            return Ok(false);
-        }
-        let timed = sampled(attempt.req.id);
-        let shown = view::Shown::new(&attempt.req.headers, self.core.known());
-        let request = view::request(attempt.req, shown.headers(), &[]);
-        let attempt = view::attempt(attempt, &request, view::NO_HEADERS);
-        let view = elaina_plugin::EndView {
-            size: size_of::<elaina_plugin::EndView<'_>>() as u32,
-            outcome: ended.outcome,
-            committed: u8::from(ended.committed),
-            status: ended.status,
-            rule: ended.rule,
-            duration_ms: ended.duration_ms,
-            attempt: &attempt,
-        };
-        let mut again = false;
-        for plugin in self.end.iter().filter(|p| !p.stopped()) {
-            let Some(hook) = plugin.vtable.end else { continue };
-            let mut sink = Sink::new(allow::NONE);
-            match plugin.call(&mut sink, timed, true, |this, out| hook(this, &view, out)) {
-                Ok(code) => again |= code == status::RETRY,
-                Err(why) if plugin.must_not_skip() => return Err(failure(plugin, &why)),
-                Err(_) => {}
-            }
-        }
-        Ok(again && !ended.committed)
     }
 
     /// 这对协议由谁转换。
@@ -964,7 +900,6 @@ impl Plugins {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
             });
             let saved = called
-                .map(|_| ())
                 .and_then(|()| self.core.save(&plugin.manifest, tx, sink.ops).inspect_err(|why| plugin.complain(why)));
             match saved {
                 Ok(()) => done.unbilled &= plugin.id() != PRICES,
@@ -998,11 +933,6 @@ impl Plugins {
         all
     }
 
-    /// 有启用的插件要参与选账号。
-    pub fn picks(&self) -> bool {
-        self.pick.iter().any(|p| !p.stopped())
-    }
-
     /// 有启用的插件要在选路前读完整的请求正文，转发要先收完再选路。
     pub fn needs_body(&self) -> bool {
         self.needs_body
@@ -1032,7 +962,6 @@ impl Plugins {
         self.pick = using(hook::PICK);
         self.outbound = using(hook::OUTBOUND);
         self.head = using(hook::HEAD);
-        self.end = using(hook::END);
         let converters = using(hook::CONVERT);
         self.converters = converters
             .iter()
@@ -1076,7 +1005,6 @@ impl Converter {
         let shown = view::Shown::new(&opening.req.headers, plugin.core().known());
         let request = view::request(opening.req, shown.headers(), &[]);
         let view = elaina_plugin::ConvertView {
-            size: size_of::<elaina_plugin::ConvertView<'_>>() as u32,
             from: opening.from as u8,
             to: opening.to as u8,
             stream: u8::from(opening.stream),

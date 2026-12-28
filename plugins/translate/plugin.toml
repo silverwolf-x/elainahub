@@ -16,6 +16,7 @@ converts = [
 ]
 
 [text]
+losses_bad = { zh = "丢失列表读不懂：%{detail}", en = "Cannot read the list of losses: %{detail}" }
 tool_unrunnable = { zh = "工具 %{kind} 转换后没有人执行。换用原生渠道，或在协议转换的设置里选“去掉它继续”", en = "Nothing can run tool %{kind} after conversion. Use a native channel, or choose to drop it in the conversion settings" }
 quirk_bad = { zh = "渠道的怪癖%{detail}", en = "Channel quirk: %{detail}" }
 not_object = { zh = "正文不是 JSON 对象", en = "The body is not a JSON object" }
@@ -40,6 +41,32 @@ no_choices = { zh = "上游的回复里没有 choices", en = "The upstream reply
 bad_json = { zh = "不是合法的 JSON：%{detail}", en = "Not valid JSON: %{detail}" }
 too_deep = { zh = "JSON 嵌套超过 %{max} 层", en = "JSON is nested more than %{max} levels" }
 late_arguments = { zh = "上游在工具调用结束之后又发来参数", en = "The upstream sent arguments after the tool call ended" }
+
+[[table]]
+columns = ["time_ms int", "request int", "seq int", "path text", "channel int", "model text"]
+key = ["request", "seq", "path"]
+keep_days = 90
+
+[[view]]
+slot = "request"
+label = { zh = "转换丢掉的字段", en = "Fields lost in conversion" }
+sql = "SELECT seq, path, model FROM ft_translate WHERE request = ?1 ORDER BY seq, path"
+columns = [
+    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "path", kind = "text", label = { zh = "字段", en = "Field" } },
+    { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
+]
+
+[[view]]
+slot = "page"
+label = { zh = "按字段计数", en = "By field" }
+sql = "SELECT path, count(DISTINCT request) AS n, group_concat(DISTINCT model) AS models, max(time_ms) AS last FROM ft_translate WHERE time_ms >= ?2 GROUP BY path ORDER BY n DESC, path LIMIT 200"
+columns = [
+    { key = "path", kind = "text", label = { zh = "字段", en = "Field" } },
+    { key = "n", kind = "number", label = { zh = "多少个请求", en = "Requests" } },
+    { key = "models", kind = "text", label = { zh = "发给哪些模型", en = "Models" } },
+    { key = "last", kind = "time", label = { zh = "最近一次", en = "Last" } },
+]
 
 [[source]]
 repo = "https://github.com/pansy-ai/pansy"

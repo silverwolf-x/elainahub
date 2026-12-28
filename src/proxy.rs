@@ -228,7 +228,7 @@ pub(crate) async fn forward(
     };
     let generates = generates(&req.path);
     // 会话写在正文里，又要靠它在几个账号里选：只有这时等正文收完。
-    if !req.complete && req.facts.session == 0 && plugins.picks() && route.sticky() {
+    if !req.complete && req.facts.session == 0 && route.sticky() {
         if let Err(unread) = read(&upload, &mut clock, |_| false).await {
             return cut_short(log, unread);
         }
@@ -603,7 +603,7 @@ impl Flow<'_> {
         }
         self.sent += 1;
         self.sent_at = Instant::now();
-        let ready = app.upstreams.for_account(&channel, &account).and_then(|client| Ok((client, request?)));
+        let ready = app.upstreams.for_account(&channel, &account, &self.snapshot.config.proxy).and_then(|client| Ok((client, request?)));
         let sent = match ready {
             Err(message) => Err((Lost::Connect, message)),
             Ok((client, request)) => {
@@ -627,13 +627,9 @@ impl Flow<'_> {
         self.receive(response, pipe).await
     }
 
-    /// 这次尝试到此为止。插件出错又不能跳过时，整个请求失败。
-    fn end(&mut self, outcome: u8, rule: u8) -> Result<(bool, Pick), Step> {
-        match self.log.end(outcome, rule) {
-            Some((Ok(again), pick)) => Ok((again, pick)),
-            Some((Err(message), _)) => Err(self.refuse(message)),
-            None => Err(Step::Gone),
-        }
+    /// 这次尝试到此为止。
+    fn end(&mut self, outcome: u8, rule: u8) -> Result<Pick, Step> {
+        self.log.end(outcome, rule).ok_or(Step::Gone)
     }
 
     /// 插件出错又不能跳过（R01）。
@@ -771,15 +767,14 @@ impl Flow<'_> {
                     self.log.keep(tap.into_events());
                 }
                 answer.source = None;
-                let refused = match self.end(outcome::EMPTY, 0) {
-                    Ok((refused, _)) => refused,
-                    Err(step) => return step,
-                };
+                if let Err(step) = self.end(outcome::EMPTY, 0) {
+                    return step;
+                }
                 if let Err(message) = ended {
                     self.lost = Some((StatusCode::BAD_GATEWAY, message));
                     return Step::Stop;
                 }
-                if refused {
+                if self.snapshot.config.retry_empty {
                     self.log.this().rule = classify(&Seen { lost: Some(Lost::Empty), ..self.seen() }).rule;
                     self.empty = Some(answer);
                     return Step::Next;
@@ -991,7 +986,7 @@ impl Flow<'_> {
         self.log.succeed(&answer.head.headers);
         plain(&mut answer, body.into());
         let pick = match self.end(outcome::OK, 0) {
-            Ok((_, pick)) => pick,
+            Ok(pick) => pick,
             Err(step) => return step,
         };
         if pick.account.kind == AccountKind::ApiKey {
@@ -1000,7 +995,7 @@ impl Flow<'_> {
         Step::Deliver(answer, outcome::OK)
     }
 
-    /// 让原厂压缩，回来的却没有压缩条目。换一家也读不了旧密文，还要再花一次钱，所以停下，插件说换也不换。
+    /// 让原厂压缩，回来的却没有压缩条目。换一家也读不了旧密文，还要再花一次钱，所以停下，开着空回复重试也不换。
     fn uncompacted(&mut self, mut answer: Box<Answer>) -> Step {
         self.log.succeed(&answer.head.headers);
         if let Some(tap) = answer.tap.take() {
@@ -1035,7 +1030,7 @@ impl Flow<'_> {
         }
         self.log.punish(&decision);
         let pick = match self.end(outcome::ERROR, decision.rule) {
-            Ok((_, pick)) => pick,
+            Ok(pick) => pick,
             Err(step) => return step,
         };
         if decision.next == Next::CompactOnce {

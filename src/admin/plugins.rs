@@ -87,14 +87,11 @@ pub(super) async fn accept_prices(app: &App, args: Value) -> Outcome {
     plugins.accept_prices(&args.to_string()).await.map_err(plugin_failed)
 }
 
-/// 防降智插件的几个固定地址，都转成它的按钮。插件没开时报错说明。
-pub(super) async fn guard(app: &App, name: &str, account: u32, mut args: Value) -> Outcome {
-    let fields = args.as_object_mut().ok_or_else(|| Failure::bad(Said::new("error.not_object")))?;
-    fields.insert("account".into(), account.into());
+/// 防降智插件的账号清单，托盘在用。插件没开时报错说明。
+pub(super) async fn guard(app: &App) -> Outcome {
     let plugins = app.snapshot().plugins.clone();
-    let mut answer = plugins.action("codex-guard", name, &args.to_string()).await.map_err(plugin_failed)?;
+    let mut answer = plugins.action("codex-guard", "list", "{}").await.map_err(plugin_failed)?;
     // 「避开」的账号在没有别人可用时照样收请求。这要问选路，插件自己不知道。
-    // 用 `get_mut`：放回和检测的回答没有 `items`，下标写法会给它们添一个空的。
     if let Some(items) = answer.get_mut("items").and_then(Value::as_array_mut) {
         let avoided: Vec<u32> = items
             .iter()

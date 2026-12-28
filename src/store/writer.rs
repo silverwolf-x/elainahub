@@ -13,7 +13,7 @@ use elaina_plugin::outcome;
 
 use super::clean::Cleaner;
 use super::query::{result_name, said};
-use super::{DAY_MS, HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock, owed};
+use super::{HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock, owed};
 use crate::cost::{self, CostState};
 use crate::now_ms;
 use crate::parse::{Parsed, ParsedTry, parse};
@@ -43,7 +43,7 @@ const VOLATILE: [&str; 8] =
     ["date", "age", "etag", "expires", "last-modified", "content-length", "cf-ray", "traceparent"];
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
-/// 表的版本。改了 `SCHEMA` 就加一：版本不同的库改名留存，另建新的，不升级。
+/// 表的版本。改了 `SCHEMA` 就加一：版本不同的库直接删掉重建，不升级。
 const VERSION: i64 = 4;
 /// 库的版本不同。只在程序里用，SQLite 没有这个编号。
 const OTHER_VERSION: i32 = -1;
@@ -706,7 +706,6 @@ pub(super) struct Writer {
     retry_at: Option<Instant>,
     /// 写入时报过损坏，重新打开前要检查。
     suspect: bool,
-    loaded: bool,
     closing: Option<Instant>,
     pub(super) cleaner: Cleaner,
 }
@@ -729,7 +728,6 @@ impl Writer {
             retry: Duration::ZERO,
             retry_at: None,
             suspect: false,
-            loaded: false,
             closing: None,
             cleaner: Cleaner::new(),
         }
@@ -895,9 +893,6 @@ impl Writer {
             };
             self.shared.parse_errors.fetch_add(p.unread.into(), Relaxed);
             let bad = failed(p.status, p.outcome);
-            if p.origin.is_client() {
-                lock(&self.shared.totals).count(p.time_ms, bad, &p.usage, p.gw_us);
-            }
             self.batch.push_back(Box::new(p));
         }
     }
@@ -932,7 +927,6 @@ impl Writer {
         let db = match checked {
             Err(e) if e.is_corrupt() || e.code == OTHER_VERSION => {
                 set_aside(&shared, e.is_corrupt())?;
-                self.loaded = true;
                 open(&shared.path)?
             }
             checked => checked?,
@@ -940,10 +934,6 @@ impl Writer {
         self.suspect = false;
         self.cache = None;
         self.migrated.clear();
-        if !self.loaded {
-            load_totals(&db, &shared)?;
-            self.loaded = true;
-        }
         let mut status = lock(&shared.status);
         status.last_clean_ms = db.int("SELECT value FROM meta WHERE key = 'last_clean_ms'", &[])?;
         for (at, key) in super::clean::TRIMMED.iter().enumerate() {
@@ -1144,48 +1134,26 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// 损坏的库、别的版本建的库改名留存，不删也不覆盖。
+/// 别的版本建的库直接删掉重建；损坏的库改名留存，不覆盖。
 fn set_aside(shared: &Shared, damaged: bool) -> Result<(), DbError> {
-    // 读连接占着文件就改不了名。
+    // 读连接占着文件就删不掉、改不了名。
     *lock(&shared.reader) = None;
-    let kept = shared.dir.join(format!("telemetry.{}.{}", now_ms(), if damaged { "bad" } else { "old" }));
     let failed = |e: std::io::Error| DbError::new(14, Said::new("error.db.rename").with("detail", e.to_string()));
+    let kept = shared.dir.join(format!("telemetry.{}.bad", now_ms()));
     let size = fs::metadata(&shared.path).map_err(failed)?.len();
-    fs::rename(&shared.path, &kept).map_err(failed)?;
-    for suffix in ["-wal", "-shm"] {
+    // 主文件放最后删：中途失败时下次打开还能认出是旧版本，接着删。
+    for suffix in ["-wal", "-shm", ""] {
         let from = beside(&shared.path, suffix);
-        if from.exists() {
-            fs::rename(from, beside(&kept, suffix)).map_err(failed)?;
+        if suffix.is_empty() || from.exists() {
+            let done = if damaged { fs::rename(from, beside(&kept, suffix)) } else { fs::remove_file(from) };
+            done.map_err(failed)?;
         }
     }
-    let (level, code, key) = if damaged {
+    if damaged {
         shared.set_aside.fetch_add(size, Relaxed);
-        ("error", "store_damaged", "notice.store_damaged")
-    } else {
-        ("info", "store_replaced", "notice.store_replaced")
-    };
-    let say = Said::new(key).with("path", kept.display().to_string());
-    shared.note(say.clone());
-    shared.secrets.notices().raise(level, code, say);
-    Ok(())
-}
-
-/// O(最近 24 小时的请求数)。
-fn load_totals(db: &Db, shared: &Shared) -> Result<(), DbError> {
-    let now = now_ms();
-    let from = (now - DAY_MS).min(now.div_euclid(DAY_MS) * DAY_MS);
-    let mut stmt = db.prepare(
-        "SELECT id, status, outcome, gw_us, in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens,
-         out_reasoning FROM request WHERE id >= ?1 AND id < ?2 AND plugin IS NULL",
-    )?;
-    stmt.bind(1, Value::Int(id_at(from)))?;
-    // 时钟曾经走快时记下的请求在将来，算进来会把“今天”也推到将来。
-    stmt.bind(2, Value::Int(id_at(now + 1)))?;
-    let mut totals = lock(&shared.totals);
-    while stmt.step()? {
-        let bad = failed(u16::try_from(stmt.int(1)).unwrap_or(0), stmt.int(2) as u8);
-        let gw_us = u32::try_from(stmt.int(3)).unwrap_or(0);
-        totals.count(stmt.int(0) >> 10, bad, &super::query::usage(&stmt, 4), gw_us);
+        let say = Said::new("notice.store_damaged").with("path", kept.display().to_string());
+        shared.note(say.clone());
+        shared.secrets.notices().raise("error", "store_damaged", say);
     }
     Ok(())
 }

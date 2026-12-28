@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, hidden, state};
-use crate::config::{Channel, Config, EditError, Found, private_url};
+use crate::config::{Channel, EditError, Found, private_url};
 use crate::discover::{self, Broken, discover, normalize};
 use crate::ledger::Payer;
 use crate::said::Said;
@@ -94,11 +94,6 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
     let found =
         probe(&payer, proxy, private || ask.allow_private, &base_url, &key, None).await.map_err(Failure::upstream)?;
     Ok(json!(found))
-}
-
-/// 新渠道排在最后一层。
-fn last_priority(config: &Config) -> u16 {
-    config.channels.iter().map(|c| c.priority).max().map_or(0, |p| p.saturating_add(1))
 }
 
 /// 官方预设有哪几种登录方式。
@@ -212,7 +207,6 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     let mut report = ImportReport::default();
     let id = app.update(None, |draft| {
         let id = draft.new_id();
-        fields.entry("priority").or_insert_with(|| last_priority(&draft.now).into());
         draft.set(&["upstream", &id.to_string()], &Value::Object(fields))?;
         accounts::paste(app, draft, id, &keys, &mut report)?;
         if discovery.is_some() {
@@ -226,7 +220,7 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
 
 pub(super) fn delete(app: &Arc<App>, id: u32) -> Outcome {
     let config = app.config();
-    let users = config.models.iter().filter(|m| m.tiers.iter().any(|t| t.targets.iter().any(|t| t.upstream == id)));
+    let users = config.models.iter().filter(|m| m.targets.iter().any(|t| t.upstream == id));
     let users: Vec<&str> = users.map(|m| m.name.as_str()).collect();
     if !users.is_empty() {
         return Err(Failure::new(
