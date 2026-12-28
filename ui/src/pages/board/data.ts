@@ -16,8 +16,6 @@ const HOUR = 3600000;
 export const range = signal<Range>("month");
 export const metric = signal<Metric>("cost");
 export const dim = signal<Dim>("model");
-/** 在图上点中的那一天（当天零点）。 */
-export const day = signal<number | null>(null);
 
 /** first*、speed* 由每行的平均值还原，只是近似：接口不给首字和速度各算了几个请求。 */
 export interface Sum { requests: number; errors: number; input: number; cacheRead: number; output: number; cost: number; unpriced: number; firstSum: number; firstN: number; speedTokens: number; speedSeconds: number }
@@ -46,8 +44,6 @@ const midnight = (at = Date.now()) => new Date(at).setHours(0, 0, 0, 0);
 /** 用日历加减，夏令时那天也落在零点。 */
 const shift = (at: number, days: number) => { const d = new Date(at); d.setDate(d.getDate() + days); return d.getTime(); };
 function span() {
-  const picked = day();
-  if (picked !== null) return { from: picked, to: shift(picked, 1), prev: shift(picked, -1) };
   const days = { today: 1, week: 7, month: 30, all: 0 }[range()];
   const to = shift(midnight(), 1);
   if (!days) return { from: 0, to, prev: null };
@@ -94,7 +90,7 @@ export async function load() {
   const mine = ++turn;
   const { from, to, prev } = span();
   const by = BY[dim()];
-  const order = `${range()}|${day()}|${dim()}`;
+  const order = `${range()}|${dim()}`;
   if (phase() === "failed") phase.set("loading");
   try {
     const year = shift(midnight(), -370);
@@ -149,14 +145,10 @@ export async function load() {
   }
 }
 
-/** 去请求页并筛好。请求页没有“全部”和指定某天，最远给 30 天。 */
+/** 去请求页并筛好，时间范围跟着带过去。 */
 export function toRequests(query: Record<string, string> = {}) {
-  const picked = day() !== null ? "month" : range() === "all" ? "month" : range();
   go("requests");
-  setQuery({ range: picked === "today" ? "" : picked, ...query }, "replace");
+  setQuery({ range: range() === "today" ? "" : range(), ...query }, "replace");
 }
-/** 今天进请求页；更早的一天就在看板里只看那天。 */
-export function openDay(at: number) {
-  if (at === midnight()) { go("requests"); return; }
-  day.set(at);
-}
+/** 去请求页看那一天（给当天零点）。 */
+export const openDay = (at: number) => toRequests({ range: "", since: String(at), until: String(shift(at, 1) - 1) });

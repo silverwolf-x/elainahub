@@ -1,10 +1,9 @@
 import { cleanup, effect, Scroll, Text, untracked, View, windowSize } from "nsh";
 import { listen } from "../api";
 import * as T from "../text";
-import { Button, Card, Empty, IconButton, Label, Pill, Segmented, StateMark, Tap } from "../ui";
-import { type Card as Stat, Cards } from "./board/Cards";
+import { Button, Card, Empty, IconButton, Label, Pill, Segmented, StateMark, type StatItem, Stats, Tap } from "../ui";
 import { Heat, Legend, Trend } from "./board/Chart";
-import { type Bucket, buckets, day, days, dim, firstOf, load, metric, METRICS, phase, previous, problem, range, RANGES, refresh, speedOf, timing, toRequests, totals } from "./board/data";
+import { type Bucket, buckets, days, dim, firstOf, load, metric, METRICS, phase, previous, problem, range, RANGES, refresh, speedOf, timing, toRequests, totals } from "./board/data";
 import { openAccount, Quota, signedOut } from "./board/Quota";
 import { Rank } from "./board/Rank";
 
@@ -14,7 +13,7 @@ const narrow = () => windowSize().width < 760;
 export function BoardHead() {
   return (
     <>
-      <If when={!narrow()}><View><Segmented label="时间范围" value={range()} options={RANGES} onChange={(value) => { day.set(null); range.set(value); }} /></View></If>
+      <If when={!narrow()}><View><Segmented label="时间范围" value={range()} options={RANGES} onChange={range.set} /></View></If>
       <IconButton size="md" icon="refresh" label="刷新" onPress={refresh} />
     </>
   );
@@ -28,7 +27,7 @@ function delta(now: number | null, before: number | null, points = false) {
 }
 const note = (text: string) => <Label size="xs" tone="muted" text={text} />;
 
-function numbers(): Stat[] {
+function numbers(): StatItem[] {
   const t = totals();
   const b = previous();
   const tokens = t.input + t.output;
@@ -49,7 +48,7 @@ function numbers(): Stat[] {
 }
 
 export function Board() {
-  effect(() => { range(); day(); dim(); untracked(() => void load()); });
+  effect(() => { range(); dim(); untracked(() => void load()); });
   let due: ReturnType<typeof setTimeout> | undefined;
   const stop = listen((event) => {
     if (due !== undefined || !["open", "request", "costs", "totals"].includes(event)) return;
@@ -62,15 +61,12 @@ export function Board() {
         <If when={days().some((one) => one.requests)} else={<Empty icon="board" title="还没有请求" text="客户端发来的请求会算在这里。" />}>
           <Scroll class="min-h-0 flex-1" contentClass="gap-3">
             <View class="gap-3">
-              <If when={narrow()}><Segmented label="时间范围" value={range()} options={RANGES} onChange={(value) => { day.set(null); range.set(value); }} /></If>
-              <If when={signedOut().length || day()}>
+              <If when={narrow()}><Segmented label="时间范围" value={range()} options={RANGES} onChange={range.set} /></If>
+              <If when={signedOut().length}>
                 <View class="min-h-8 flex-row flex-wrap items-center gap-2">
-                  <Each of={signedOut()} key={(one) => one.account.id}>{(one) => <Button size="sm" icon="warn" text={`${one().account.label || one().channelName} 登录过期`} onPress={() => openAccount(one().channel, one().account.id)} />}</Each>
-                  <View class="flex-1" />
-                  <If when={day()}>{(at) => <Button size="sm" icon="close" text={`只看 ${T.date(at())}`} onPress={() => day.set(null)} />}</If>
-                </View>
+                  <Each of={signedOut()} key={(one) => one.account.id}>{(one) => <Button size="sm" icon="warn" text={`${one().account.label || one().channelName} 登录过期`} onPress={() => openAccount(one().channel, one().account.id)} />}</Each>                </View>
               </If>
-              <Cards columns={windowSize().width < 1100 ? (narrow() ? 2 : 3) : 6} items={numbers()} />
+              <Stats columns={windowSize().width < 1100 ? (narrow() ? 2 : 3) : 6} items={numbers()} />
               <View class={windowSize().width < 1100 ? "gap-3" : "flex-row items-stretch gap-3"}>
                 <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-2"}><Card title="趋势" flush actions={<Segmented label="趋势指标" value={metric()} options={METRICS} onChange={metric.set} />}><View class="h-80"><Trend /></View></Card></View>
                 <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-1"}><Quota /></View>

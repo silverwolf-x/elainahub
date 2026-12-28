@@ -22,7 +22,7 @@
 
 ## 控件
 
-Button、IconButton、CopyButton、Pill、FilterChip、StateMark、StatusMark、StreamPill、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Tabs、Switch、Checkbox、TextField、SearchField、Field、Menu、Popover、Dialog、Confirm、Drawer、Card、Stat、Bar、Dots、Empty、DataTable、Amount、toast、tip、Icon。
+Button、IconButton、CopyButton、Pill、FilterChip、StateMark、StreamPill、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Empty、DataTable、Amount、toast、tip、Icon。
 
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表给 fit={最多行数}，不要自己算高度（手机上会多出空白）。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
@@ -49,6 +49,6 @@ Button、IconButton、CopyButton、Pill、FilterChip、StateMark、StatusMark、
 ## 请求页
 
 - “压缩”灰药丸在会话格第二行（窄屏在卡片第一行），点它只看压缩，再点取消。Tokens 格第二行这时写“前 → 后”。
-- 看一场对话时，压缩那一行上方一条细线（DataTable 的 ruled），模型格第二行写“这里压缩过”。
+- 看一场对话时，压缩那一行上方一条细线（DataTable 的 ruled）；窄屏卡片在这条线下写“这里压缩过，前→后”。
 - 列宽和窄控件宽度在 src/ui/widths.ts。用时格左半定宽，流式药丸的位置不随数字变。
 - 经过的时间用 text.lasted：取最大的两级。

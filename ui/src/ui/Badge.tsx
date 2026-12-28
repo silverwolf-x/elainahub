@@ -80,17 +80,6 @@ const EFFORT: Record<string, PillTone> = { medium: "effortMid", high: "effortHig
 /** 思考强度的药丸：由浅到深，字重都一样。表格的 pills 直接用它。 */
 export const effortPill = (effort: string): PillSpec => ({ text: effort, tone: EFFORT[effort], tip: "思考强度" });
 
-/** 请求的结果：进行中、取消、状态码。 */
-export function StatusMark(props: { state: "run" | "done" | "error" | "cancel"; code: number; error?: string }) {
-  const look = () => {
-    if (props.state === "run") return { text: "进行中", icon: "spin", tone: "blue" } as const;
-    if (props.state === "cancel") return { text: "取消", icon: "cancel", tone: "yellow", tip: "客户端断开" } as const;
-    if (props.state === "error" || props.code >= 400) return { text: props.code ? String(props.code) : "失败", icon: "bad", tone: "red", tip: props.error || "失败" } as const;
-    return { text: String(props.code), icon: "ok", tone: "green", tip: "成功" } as const;
-  };
-  return <StateMark text={look().text} icon={look().icon} tone={look().tone} tip={(look() as { tip?: string }).tip} />;
-}
-
 const CLIENTS: Record<string, BrandName> = {
   "codex-tui": "codex", codex_exec: "codex", "codex-cli": "codex", "claude-cli": "claudecode", "claude-code": "claudecode",
   "cherry-studio": "cherrystudio", "open-webui": "openwebui",

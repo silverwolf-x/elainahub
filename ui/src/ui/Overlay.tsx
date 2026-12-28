@@ -1,38 +1,7 @@
 import { type JSX, Scroll, Text, View } from "nsh";
-import { Dialog as BaseDialog, Menu as BaseMenu, MenuItem as BaseItem, MenuSeparator as BaseSeparator, Popover as BasePopover, Sheet } from "nsh/base";
+import { Dialog as BaseDialog, Sheet } from "nsh/base";
 import { Button, IconButton, type ButtonProps } from "./Button";
-import { Icon, type IconName } from "./Icon";
 import { useLayer } from "./Toast";
-import { OPTION, POPUP, POPUP_END, POPUP_START } from "./tokens";
-
-/** 菜单。trigger 给一个 Button 或 IconButton。 */
-export function Menu(props: { trigger: JSX.Element; children?: JSX.Element }) {
-  return (
-    <BaseMenu trigger={props.trigger} offset={5} align="end" popupClass={`min-w-44 p-1 ${POPUP}`} popupStartingClass={POPUP_START} popupEndingClass={POPUP_END} backdropClass="bg-scrim">
-      {props.children}
-    </BaseMenu>
-  );
-}
-export function MenuItem(props: { text: string; icon?: IconName; danger?: boolean; checked?: boolean; keepOpen?: boolean; disabled?: boolean; onSelect: () => void }) {
-  return (
-    <BaseItem onSelect={() => props.onSelect()} disabled={props.disabled} destructive={props.danger} checked={props.checked} closeOnSelect={!props.keepOpen} class={OPTION}>
-      <If when={props.icon}>{(name) => <Icon name={name()} tone={props.danger ? "red" : "muted"} />}</If>
-      <Text class={`flex-1 text-sm ${props.danger ? "text-destructive" : "text-popover-foreground"}`}>{props.text}</Text>
-      <If when={props.checked}><Icon name="check" tone="brand" /></If>
-    </BaseItem>
-  );
-}
-export const MenuSeparator = () => <BaseSeparator class="my-1 h-px bg-line" />;
-
-/** 点开的小块内容。 */
-export function Popover(props: { trigger: JSX.Element; open?: boolean; onOpenChange?: (open: boolean) => void; label: string; children?: JSX.Element }) {
-  return (
-    <BasePopover trigger={props.trigger} open={props.open} onOpenChange={({ open }) => props.onOpenChange?.(open)} accessibilityLabel={props.label} offset={5} margin={8} align="end"
-      popupClass={`max-w-96 gap-3 p-4 ${POPUP}`} popupStartingClass={POPUP_START} popupEndingClass={POPUP_END}>
-      {props.children}
-    </BasePopover>
-  );
-}
 
 function Head(props: { title: string; note?: string; onClose: () => void }) {
   return (

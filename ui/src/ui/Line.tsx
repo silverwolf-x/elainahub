@@ -1,4 +1,4 @@
-import { type JSX, Text, View, type ViewRef } from "nsh";
+import { Canvas, type CanvasRenderingContext2D, type JSX, Text, token, View, type ViewRef } from "nsh";
 import { Button as Base } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
@@ -29,7 +29,25 @@ export function Metric(props: { icon: IconName; label: string; text: string | nu
   );
 }
 
-export interface StatItem { key: string; label: string; icon: IconName; value: string; tone?: Tone; note?: JSX.Element }
+export interface StatItem { key: string; label: string; icon: IconName; value: string; tone?: Tone; note?: JSX.Element; change?: string; spark?: number[] }
+/** 小折线。画面 O(点数)。 */
+function Spark(props: { values: number[] }) {
+  const draw = (cx: CanvasRenderingContext2D, size: { width: number; height: number }) => {
+    const values = props.values;
+    if (values.length < 2) return;
+    const top = Math.max(1e-9, ...values);
+    cx.strokeStyle = token("muted-foreground");
+    cx.lineWidth = 1.25;
+    cx.beginPath();
+    values.forEach((value, i) => {
+      const x = (i / (values.length - 1)) * size.width;
+      const y = size.height - 2 - (value / top) * (size.height - 4);
+      if (i) cx.lineTo(x, y); else cx.moveTo(x, y);
+    });
+    cx.stroke();
+  };
+  return <Canvas class="h-6 w-full" draw={draw} />;
+}
 /** 一排大数字。每格一样宽、一样高，数字怎么变版面都不动。 */
 export function Stats(props: { items: StatItem[]; columns: number }) {
   return (
@@ -37,8 +55,9 @@ export function Stats(props: { items: StatItem[]; columns: number }) {
       <Each of={props.items} key={(one) => one.key}>
         {(one, at) => (
           <View class={`min-w-0 gap-0.5 py-2.5 ${props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`} style={{ width: `${100 / props.columns}%` }}>
-            <View class="h-4.5 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate text-xs text-muted-foreground">{one().label}</Text></View>
+            <View class="h-4.5 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{one().label}</Text><Text class="text-xs tabular-nums text-muted-foreground">{one().change ?? ""}</Text></View>
             <Text class={`h-7 truncate font-semibold tabular-nums text-xl ${TEXT[one().tone ?? "default"]}`}>{one().value}</Text>
+            <If when={one().spark}>{(values) => <Spark values={values()} />}</If>
             <View class="h-4.5 flex-row items-center gap-2 overflow-hidden">{one().note}</View>
           </View>
         )}

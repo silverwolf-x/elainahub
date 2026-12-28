@@ -47,6 +47,9 @@ const channelNames = (ids: number[]) => [...new Set(ids)].map((id) => data()?.ch
 /** 整页价格的整数位一样宽，小数点才对得齐。 */
 const whole = computed(() => Math.max(1, ...rows().flatMap((one) => KEYS.map(([key]) => String(Math.floor(prices()?.models[one.official]?.[key] ?? 0)).length))));
 
+/** 顶栏右边：添加模型。 */
+export const ModelsHead = () => <Button text="添加模型" icon="plus" variant="primary" onPress={() => adding.set(true)} />;
+
 function Source() {
   const note = () => {
     const now = prices();
@@ -179,10 +182,7 @@ export function Models() {
     <If when={data()} else={<If when={problem()} else={<Empty icon="spin" title="正在读取模型" />}><Empty icon="warn" title="读不到模型" text={problem()}><Button text="重试" icon="retry" variant="primary" onPress={() => { void reload(); void loadPrices(); }} /></Empty></If>}>
       <View class="flex-row flex-wrap items-center gap-2">
         <SearchField class={narrow() ? "w-full" : "w-64"} value={query()} placeholder="找模型或叫法" onChange={query.set} />
-        <Segmented label="看哪些" value={tab()} options={[{ value: "all", text: "全部" }, { value: "on", text: "启用" }, { value: "off", text: "停用" }, { value: "loose", text: `未归类 ${data()?.unnamed.length || ""}`.trim() }]} onChange={tab.set} />
-        <View class="flex-1" />
-        <Button text="添加模型" icon="plus" variant="primary" onPress={() => adding.set(true)} />
-      </View>
+        <Segmented label="看哪些" value={tab()} options={[{ value: "all", text: "全部" }, { value: "on", text: "启用" }, { value: "off", text: "停用" }, { value: "loose", text: `未归类 ${data()?.unnamed.length || ""}`.trim() }]} onChange={tab.set} />      </View>
       <Source />
       <View class="min-h-8 flex-row items-center gap-2">
         <If when={chosen().length} else={<Label size="xs" tone="muted" text="只列出渠道里有的、改过规则的和停用的模型" />}>

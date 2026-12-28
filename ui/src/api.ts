@@ -141,7 +141,7 @@ const rest = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 export function listen(listener: Listener) {
   listeners.add(listener);
   if (!running) void run();
-  return () => { listeners.delete(listener); if (!listeners.size) stream?.abort(); };
+  return () => { listeners.delete(listener); if (!listeners.size) { stream?.abort(); stream = undefined; } };
 }
 function hear(frame: string) {
   let event = "message";
@@ -186,7 +186,7 @@ async function run() {
     } finally {
       clearInterval(watch);
     }
-    if (!listeners.size || parked) continue;
+    if (stream !== mine || parked) continue; // 没人听了自己停的，不算断线
     online.set(false);
     await rest(3000);
   }
@@ -289,3 +289,27 @@ export interface BoardAccount {
   windows: { label: string; used_permille: number; reset_at_ms: number }[];
 }
 export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");
+
+// ---- 插件页
+export type Said = { zh?: string } | string | undefined;
+export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Said }
+export interface PluginAction { id: string; slot?: string; label: Said; confirm?: Said }
+export interface Plugin {
+  id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: string; warning: string; sha256: string; last_error: string;
+  settings: Record<string, unknown> | null;
+  manifest: { name?: Said; about?: Said; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Said }[] };
+}
+export interface PluginTable { columns: { key: string; kind: string; label: Said; values?: Record<string, Said> }[]; rows: unknown[][]; more?: boolean; needs?: string[] }
+export interface PluginEvent { time_ms: number; plugin: string; kind: string; title: string; text: string }
+export interface PluginList { items: Plugin[]; paused: string; events: PluginEvent[] }
+
+// ---- 设置页
+export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
+export interface SettingsState {
+  version: string; revision: number; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
+  storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
+}
+export interface Phone { key: string | null; addresses: string[]; error: string }
+export interface Update { channel: "release" | "prerelease"; auto: boolean; current: string; latest: string | null; newer: boolean; notes: string | null; url: string | null; checked_ms: number | null; installed: boolean; error: string | null }
+export interface DiskUsage { disk_bytes: number; limit_bytes: number; oldest_ms: number; error: string }
+export interface Backup { n: number; bytes: number }

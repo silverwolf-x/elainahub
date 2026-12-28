@@ -1,19 +1,9 @@
-import { Failure } from "../../api";
+import { Failure, type Said } from "../../api";
 
-type Text = { zh?: string } | string | undefined;
-export const said = (text: Text) => (typeof text === "string" ? text : text?.zh ?? "");
+export const said = (text: Said) => (typeof text === "string" ? text : text?.zh ?? "");
 export const why = (error: unknown) => (error instanceof Failure ? error.message : String(error));
-
-export interface Spec { key: string; type: string; default: unknown; choices?: string[]; label?: Text }
-export interface Action { id: string; slot?: string; label: Text; confirm?: Text }
-export interface Plugin {
-  id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: string; warning: string; sha256: string; last_error: string;
-  settings: Record<string, unknown> | null;
-  manifest: { name?: Text; about?: Text; group?: string; setting?: Spec[]; action?: Action[]; view?: { slot: string; label: Text }[] };
-}
-export interface Table { columns: { key: string; kind: string; label: Text; values?: Record<string, Text> }[]; rows: unknown[][]; more?: boolean; needs?: string[] }
-export interface Note { time_ms: number; plugin: string; kind: string; title: string; text: string }
-export interface Account { value: string; text: string }
+/** 账号下拉的一项。 */
+export interface AccountOption { value: string; text: string }
 
 export const GROUPS = [
   { id: "route", title: "选路" }, { id: "detect", title: "检测" }, { id: "convert", title: "转换" }, { id: "cost", title: "计费" },

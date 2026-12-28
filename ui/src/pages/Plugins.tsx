@@ -1,21 +1,20 @@
 import { effect, signal, untracked, View, windowSize } from "nsh";
-import { call } from "../api";
+import { call, type Plugin, type PluginAction, type PluginList, type PluginSetting, type PluginTable } from "../api";
 import * as T from "../text";
 import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, IconButton, Label, Pill, SearchField, Section, Segmented, Select, Switch, toast } from "../ui";
-import { type Action, type Account, type Note, type Plugin, facts, GROUPS, groupOf, said, type Spec, type Table, why } from "./plugins/data";
+import { type AccountOption, facts, GROUPS, groupOf, said, why } from "./plugins/data";
 
-interface Listing { items: Plugin[]; paused: string; events: Note[] }
 const hours = signal<"24" | "168" | "720">("168");
 const query = signal("");
 const shown = signal<"all" | "on" | "off">("all");
 const narrow = () => windowSize().width < 1000;
-const listing = signal<Listing | null>(null);
-const accounts = signal<Account[]>([]);
+const listing = signal<PluginList | null>(null);
+const accounts = signal<AccountOption[]>([]);
 const revision = signal(0);
 const problem = signal("");
 const openId = signal("");
 const account = signal<string | null>(null);
-const views = signal<{ label: string; table: Table | null; error: string }[]>([]);
+const views = signal<{ label: string; table: PluginTable | null; error: string }[]>([]);
 const answer = signal("");
 const ask = signal<{ title: string; text: string; action: string; run: () => Promise<unknown> } | null>(null);
 
@@ -23,7 +22,7 @@ const fail = (error: unknown) => toast({ text: why(error), tone: "red" });
 const path = (id: string) => "plugins/" + encodeURIComponent(id);
 async function load() {
   try {
-    const [list, state] = await Promise.all([call<Listing>("GET", "plugins"), call<{ revision: number; channels: { name: string; accounts: { id: number; label: string }[] }[] }>("GET", "state")]);
+    const [list, state] = await Promise.all([call<PluginList>("GET", "plugins"), call<{ revision: number; channels: { name: string; accounts: { id: number; label: string }[] }[] }>("GET", "state")]);
     listing.set(list);
     revision.set(state.revision);
     accounts.set(state.channels.flatMap((c) => c.accounts.map((a) => ({ value: String(a.id), text: c.name + " / " + (a.label || a.id) }))));
@@ -67,7 +66,7 @@ async function readViews(plugin: Plugin) {
   const got = await Promise.all(wanted.map(async ({ view, at }) => {
     const subject = view.slot === "account" ? "&subject=" + account() : "";
     try {
-      return { label: said(view.label), table: await call<Table>("GET", `${path(plugin.id)}/view/${at}?hours=${range}${subject}`), error: "" };
+      return { label: said(view.label), table: await call<PluginTable>("GET", `${path(plugin.id)}/view/${at}?hours=${range}${subject}`), error: "" };
     } catch (error) {
       return { label: said(view.label), table: null, error: why(error) };
     }
@@ -75,7 +74,7 @@ async function readViews(plugin: Plugin) {
   if (openId() === plugin.id && range === hours()) views.set(got);
 }
 
-async function press(plugin: Plugin, action: Action) {
+async function press(plugin: Plugin, action: PluginAction) {
   const run = async () => {
     try {
       const got = await call<unknown>("POST", `${path(plugin.id)}/action/${action.id}`, action.slot === "account" ? { account: Number(account()) } : {});
@@ -89,7 +88,7 @@ async function press(plugin: Plugin, action: Action) {
   else await run();
 }
 
-function Setting(props: { plugin: Plugin; spec: Spec }) {
+function Setting(props: { plugin: Plugin; spec: PluginSetting }) {
   const spec = () => props.spec;
   const value = () => props.plugin.settings?.[spec().key] ?? spec().default;
   const shown = () => (spec().type === "map" ? Object.entries(value() as object).map(([k, v]) => k + "=" + v).join(", ") : Array.isArray(value()) ? (value() as unknown[]).join(", ") : String(value() ?? ""));
@@ -138,7 +137,7 @@ function Results() {
     </Each>
   );
 }
-function cell(column: Table["columns"][number], value: unknown) {
+function cell(column: PluginTable["columns"][number], value: unknown) {
   if (value == null || value === "") return "";
   const n = Number(value);
   const text = column.kind === "time" ? T.date(n) + " " + T.clock(n) : column.kind === "money" ? T.money(n) : column.kind === "percent" ? T.percent(n, 1) : said(column.values?.[String(value)]) || String(value);

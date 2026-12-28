@@ -1,5 +1,5 @@
 import { type JSX, Text, View } from "nsh";
-import { Select as BaseSelect, Tab, Tabs as BaseTabs, Toggle, ToggleGroup } from "nsh/base";
+import { Select as BaseSelect, Toggle, ToggleGroup } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import { OPTION, POPUP, POPUP_END, POPUP_START, RING, SIZE, WASH } from "./tokens";
 
@@ -88,26 +88,5 @@ export function Segmented<T extends string>(props: { value: T; options: { value:
         )}
       </Each>
     </ToggleGroup>
-  );
-}
-
-/** 页内的分栏。只建当前那一栏。 */
-export function Tabs(props: { value: string; tabs: { value: string; text: string; icon?: IconName; count?: number }[]; onChange: (value: string) => void; label: string; children?: JSX.Element }) {
-  return (
-    <View class="gap-3">
-      <BaseTabs accessibilityLabel={props.label} class="flex-row gap-1 border-b border-border">
-        <Each of={props.tabs} key={(one) => one.value}>
-          {(one) => (
-            <Tab selected={one().value === props.value} onPress={() => props.onChange(one().value)}
-              class={`group h-9.5 flex-row items-center gap-1.5 border-b-2 border-transparent px-3 selected:border-brand ${WASH} ${RING}`}>
-              <If when={one().icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
-              <Text class="text-sm text-muted-foreground group-hover:text-foreground group-selected:font-semibold group-selected:text-foreground">{one().text}</Text>
-              <If when={one().count !== undefined}><Text class="text-xs tabular-nums text-muted-foreground">{String(one().count)}</Text></If>
-            </Tab>
-          )}
-        </Each>
-      </BaseTabs>
-      {props.children}
-    </View>
   );
 }

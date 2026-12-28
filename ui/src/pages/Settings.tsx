@@ -1,8 +1,8 @@
 import { effect, signal, untracked, View, windowSize } from "nsh";
-import { call, getModels, pointer } from "../api";
+import { call, type ClientKey, getModels, pointer } from "../api";
 import * as T from "../text";
 import { Button, Card, Checkbox, Confirm, CopyButton, copyText, Dialog, EditField, Empty, IconButton, Label, SearchField, Segmented, Select, Switch, TextField, toast } from "../ui";
-import { act, backups, type Client, disk, load, phone, problem, save, state, update } from "./settings/api";
+import { act, backups, disk, load, phone, problem, save, state, update } from "./settings/api";
 import { Row } from "./settings/Row";
 
 const narrow = () => windowSize().width < 760;
@@ -24,7 +24,7 @@ const catalog = signal<string[]>([]);
 const sought = signal("");
 const copy = async (text: string) => { if (await copyText(text)) toast("已复制 " + text); };
 const limit = (models: string[]) => (models.includes("*") ? "全部模型" : models.length ? models.length + " 个模型" : "不能用任何模型");
-async function pickModels(client: Client) {
+async function pickModels(client: ClientKey) {
   sought.set("");
   try {
     const all = await getModels();
@@ -66,7 +66,7 @@ async function addClient() {
   await act(async () => { await call("POST", "clients", { id, models: ["*"], role: "inference" }); clientName.set(""); }, "已新建 " + id);
 }
 const keyOf = async (id: string) => (await call<{ key: string }>("GET", `clients/${encodeURIComponent(id)}/key`)).key;
-function Key(props: { client: Client }) {
+function Key(props: { client: ClientKey }) {
   const one = () => props.client;
   return (
     <Row title={one().id} tone={one().usable ? "muted" : "red"} note={one().usable ? `…${one().key_tail}${one().role === "detector" ? "，检测用" : ""}` : "这把密钥解不开，请重新生成"}>

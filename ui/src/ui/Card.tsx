@@ -18,20 +18,6 @@ export function Card(props: { title?: string; icon?: IconName; actions?: JSX.Ele
   );
 }
 
-/** 一个大数字和它的名字。 */
-export function Stat(props: { label: string; value: string; icon?: IconName; note?: string }) {
-  return (
-    <View class="min-w-36 flex-1 gap-0.5 rounded-lg border border-border bg-card px-4 py-3">
-      <View class="flex-row items-center gap-1.5">
-        <If when={props.icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
-        <Text class="text-xs text-muted-foreground">{props.label}</Text>
-      </View>
-      <Text class="truncate text-xl font-semibold tabular-nums text-foreground">{props.value}</Text>
-      <If when={props.note}><Text class="text-xs text-muted-foreground">{props.note}</Text></If>
-    </View>
-  );
-}
-
 /** 没有内容时：图标、一句话、能做什么。 */
 export function Empty(props: { icon?: IconName; title: string; text?: string; children?: JSX.Element }) {
   return (
