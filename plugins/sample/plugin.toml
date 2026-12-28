@@ -3,7 +3,7 @@ version = "0.1.0"
 order = 9000
 group = "record"
 name = { zh = "示例插件", en = "Sample" }
-about = { zh = "供插件开发者参考的示例，日常无需启用。", en = "An example for plugin authors; leave it off." }
+about = { zh = "供插件开发者参考的示例，日常无需启用。", en = "An example for plugin developers. Not needed for daily use." }
 off = { zh = "无影响", en = "No effect" }
 tick = true
 # 每对协议只能有一个插件管。这一对没有别人要，主程序也只在正文带签名标记时才叫它。
@@ -62,7 +62,7 @@ slot = "request"
 sql = "SELECT seq, model, status FROM ft_sample WHERE request = ?1 ORDER BY seq"
 label = { zh = "示例", en = "Sample" }
 columns = [
-    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "seq", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
     { key = "status", kind = "number", label = { zh = "状态", en = "Status" } },
 ]

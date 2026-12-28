@@ -6,7 +6,7 @@ default = true
 needs = ["body"]
 tick = true
 name = { zh = "失败请求留存", en = "Failed request retention" }
-about = { zh = "在本机保留失败请求的完整内容 7 天，内容包含提示词。", en = "Keeps failed requests, including your prompts, for 7 days." }
+about = { zh = "在本机保留失败请求的完整内容 7 天，内容包含提示词。", en = "Stores the full content of failed requests, including prompts, on this device for 7 days." }
 off = { zh = "不再保留失败请求内容", en = "Bodies of failed requests are no longer kept" }
 
 [text]

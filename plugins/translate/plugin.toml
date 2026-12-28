@@ -53,7 +53,7 @@ slot = "request"
 label = { zh = "转换丢失字段", en = "Fields lost in conversion" }
 sql = "SELECT seq, path, model FROM ft_translate WHERE request = ?1 ORDER BY seq, path"
 columns = [
-    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "seq", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
     { key = "path", kind = "text", label = { zh = "字段", en = "Field" } },
     { key = "model", kind = "text", label = { zh = "模型", en = "Model" } },
 ]

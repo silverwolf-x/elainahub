@@ -9,7 +9,7 @@ function Tip(props: { row: Bucket }) {
       <Text class="text-xs font-semibold text-popover-foreground">{props.row.label}</Text>
       <Line name={t("common.cost")}><Amount kind="money" int={4} value={props.row.cost} /></Line>
       <Line name={t("nav.requests")}><Amount kind="count" int={4} value={props.row.requests} /></Line>
-      <Line name="Token"><Amount kind="tokens" int={4} value={props.row.input + props.row.output} /></Line>
+      <Line name={t("common.tokens")}><Amount kind="tokens" int={4} value={props.row.input + props.row.output} /></Line>
       <Each of={[...(props.row.parts ?? [])].sort((a, b) => valueOf(b[1], metric()) - valueOf(a[1], metric())).slice(0, 6)} key={(one) => one[0]}>{(one) => <Line name={one()[0]}><Text class="text-xs tabular-nums text-popover-foreground">{show(valueOf(one()[1], metric()), metric())}</Text></Line>}</Each>
     </>
   );

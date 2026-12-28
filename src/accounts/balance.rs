@@ -166,7 +166,7 @@ async fn rate(client: &HttpClient, base: &str, key: &str, host: &str, source: &s
             Ok(reply) if matches!(reply.status, 404 | 405) || (reply.status < 400 && !reply.ok()) => {}
             Ok(reply) if !reply.ok() => why = failed(reply.describe(key)),
             Ok(reply) => match reply.json() {
-                Some(body) => return (one.read)(&body).map_err(Said::new),
+                Some(body) => return (one.read)(&body).map_err(|key| Said::new(key).with("path", one.path)),
                 None => why = Said::new("rate.unreadable").with("path", one.path),
             },
         }

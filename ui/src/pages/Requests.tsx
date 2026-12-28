@@ -96,7 +96,7 @@ export function Requests() {
     const next = { ...untracked(seen) };
     let grown = false;
     const add = (kind: string, value: string, text: string) => { if (value && text && next[kind].get(value) !== text) { next[kind] = new Map(next[kind]).set(value, text); grown = true; } };
-    for (const row of all()) { add("model", row.model, row.model); add("channel", String(row.channel_id), row.channel); add("account", String(row.account_id), row.account); add("client", row.client, row.client); add("key", row.key, row.key); }
+    for (const row of all()) { add("model", row.model, row.model); add("channel", String(row.channel_id), row.channel || t("requests.no_channel")); add("account", String(row.account_id), row.account); add("client", row.client, row.client); add("key", row.key, row.key); }
     if (grown) seen.set(next);
   });
   cleanup(listen((event) => {

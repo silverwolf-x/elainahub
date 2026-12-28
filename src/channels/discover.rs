@@ -1002,7 +1002,7 @@ pub(crate) async fn discover(
     );
     let probes = [&p_chat, &p_responses, &p_messages, &p_gemini];
     if !list.responded && !probes.iter().any(|p| p.responded) {
-        let why = list.problem.unwrap_or_else(|| Said::new("upstream.network"));
+        let why = list.problem.unwrap_or_else(|| Said::new("detect.list_empty"));
         return Err(Broken::unreachable(None, why));
     }
 

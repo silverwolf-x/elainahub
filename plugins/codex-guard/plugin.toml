@@ -35,7 +35,7 @@ not_codex = { zh = "非 Codex 登录账号，不自动检测", en = "Not a Codex
 account_why = { zh = "账号 %{id}：%{why}", en = "Account %{id}: %{why}" }
 args_bad = { zh = "参数解析失败：%{detail}", en = "Cannot read the arguments: %{detail}" }
 account_unnamed = { zh = "未指定账号", en = "No account was given" }
-released = { zh = "账号 %{id}：手动解除规避，%{before} → %{after}", en = "Account %{id}: released by hand, %{before} → %{after}" }
+released = { zh = "账号 %{id}：手动解除规避，%{before} → %{after}", en = "Account %{id}: manually released, %{before} → %{after}" }
 unknown_method = { zh = "不支持的检测方法 %{method}，可选 audio、top_p", en = "No check method %{method}, only audio and top_p" }
 pick_method = { zh = "至少选一种检测方法", en = "Choose at least one check method" }
 avoid_degraded = { zh = "两轮检测均出现降智特征，优先使用其他账号", en = "Two checks showed signs of degradation; using other accounts first" }
@@ -59,21 +59,21 @@ how = { zh = "移植：音频与 top_p 检测的请求、提示词、音频及�
 key = "auto"
 type = "bool"
 default = true
-label = { zh = "出现可疑信号时自动检测 Codex 登录账号（禁用后仅支持手动检测和解除规避）", en = "Check accounts signed in to Codex automatically on a suspicious signal. Off: check and put back by hand" }
+label = { zh = "出现可疑信号时自动检测 Codex 登录账号（禁用后仅支持手动检测和解除规避）", en = "Check Codex sign-in accounts automatically when a suspicious signal appears. When disabled, only manual checks and releases are available" }
 
 [[setting]]
 key = "first"
 type = "choice"
 choices = ["audio", "top_p", "both"]
 default = "audio"
-label = { zh = "首轮检测方法（audio、top_p 各 1 个请求，两者共 2 个）", en = "Method for the first round. Audio and top_p send 1 request each, Both sends 2" }
+label = { zh = "首轮检测方法（audio、top_p 各发送 1 个请求，全部检测发送 2 个）", en = "First check method (Audio and top_p send 1 request each, Both sends 2)" }
 
 [[setting]]
 key = "confirm"
 type = "choice"
 choices = ["audio", "top_p", "both"]
 default = "both"
-label = { zh = "复检方法（选择两者时须结果一致）", en = "Method for later rounds. With Both, the two results must agree" }
+label = { zh = "复检方法（选择全部检测时，两项结果须一致）", en = "Recheck method (with Both, the two results must agree)" }
 
 [[setting]]
 key = "cooldown_hours"
@@ -97,7 +97,7 @@ type = "int"
 default = 8
 min = 1
 max = 100
-label = { zh = "单账号每日检测请求上限", en = "Most check requests per account per day" }
+label = { zh = "单账号每日检测请求上限", en = "Maximum check requests per account per day" }
 
 [[table]]
 columns = [
@@ -124,7 +124,7 @@ confirm = { zh = "将按复检方法向该账号发送最多 2 个 gpt-6.3-astra
 [[action]]
 id = "release"
 slot = "account"
-label = { zh = "解除规避", en = "Put back" }
+label = { zh = "解除规避", en = "Release" }
 
 [[action]]
 id = "list"

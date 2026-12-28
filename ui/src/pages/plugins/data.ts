@@ -13,8 +13,9 @@ export function register(plugins: Plugin[], tables: [id: string, table: PluginTa
   const found: Record<string, Record<string, string>> = {};
   const add = (id: string, key: string, words: Words) => {
     if (typeof words !== "object") return;
-    // 清单没写英文时用中文顶上，免得退回时只剩键名。
-    for (const [lang, text] of Object.entries({ en: words.zh, ...words })) if (text) (found[lang] ??= {})[`plugin.${id}.${key}`] = text;
+    // tone 是取值的颜色，不是语言。清单没写英文时用中文顶上，免得退回时只剩键名。
+    const { tone: _, ...said } = words;
+    for (const [lang, text] of Object.entries({ en: said.zh, ...said })) if (text) (found[lang] ??= {})[`plugin.${id}.${key}`] = text;
   };
   for (const { id, manifest } of plugins) {
     for (const key of ["name", "about", "off"] as const) add(id, key, manifest[key]);

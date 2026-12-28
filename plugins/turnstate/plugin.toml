@@ -19,7 +19,7 @@ slot = "request"
 label = { zh = "会话状态", en = "Turn state" }
 sql = "SELECT seq, 'removed' AS what FROM ft_turnstate WHERE request = ?1 ORDER BY seq"
 columns = [
-    { key = "seq", kind = "number", label = { zh = "第几次", en = "Attempt" } },
+    { key = "seq", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
     { key = "what", kind = "tag", label = { zh = "处理", en = "Action" }, values = { removed = { zh = "非当前账号签发或来源未知，已删除", en = "Removed: issued by another account or by an unknown one" } } },
 ]
 
