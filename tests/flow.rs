@@ -451,7 +451,7 @@ fn failover_stream_usage_and_restart() {
     official["channel"] = json!("anthropic");
     official["discovery"]["base_url"] = json!("https://api.anthropic.com");
     official["discovery"]["models"] = json!([]);
-    api.admin(&gateway, "POST", "/api/upstreams", official);
+    let official = api.admin(&gateway, "POST", "/api/upstreams", official);
     let before = seen.lock().expect("lock").len();
     for (model, sent) in [("gpt-5.1", false), ("house-model", true)] {
         let ask = json!({"model": model, "stream": true});
@@ -460,6 +460,8 @@ fn failover_stream_usage_and_restart() {
     }
     let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
     assert_eq!(paths, ["/official/v1/messages"], "别家的模型发给了官方渠道");
+    // 它什么名字都接，留着会抢走后面的请求。
+    api.set(&gateway, &format!("/upstream/{}/enabled", official["id"]), &json!(false));
     // 渠道按列表先后，渠道内数字小的先用；会话粘在上次成功的账号上，上面的渠道恢复了也不换。
     let [top, _] = ["top", "bottom"].map(|name| {
         let mut one = channel(format!("{mock}/{name}/v1"));

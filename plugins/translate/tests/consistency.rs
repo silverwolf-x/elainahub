@@ -577,7 +577,7 @@ fn cut_is_an_error(kit: &Kit) -> Check {
                 _ => json!({"error": {"message": "炸了"}}),
             };
             for (kind, data, why) in [
-                (event::END, String::new(), "断开"),
+                (event::END, String::new(), "disconnected before finishing"),
                 (event::CUT, "网断了".to_owned(), "网断了"),
                 (event::SSE, failure.to_string(), "炸了"),
             ] {

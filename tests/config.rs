@@ -42,7 +42,7 @@ fn discovery() -> Value {
     json!({
         "base_url": "http://127.0.0.1:9", "vendor": "other", "models": ["m"], "quota": [], "hidden_tokens": null,
         "latency_ms": null, "checked_at_ms": 5,
-        "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": ""}]
+        "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": {"key": "detect.manual"}}]
     })
 }
 
