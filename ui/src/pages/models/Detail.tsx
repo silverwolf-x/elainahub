@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { cleanup, effect, signal, untracked, View } from "nsh";
 import { type Member, type Official, previewNames, tryModel } from "../../api";
 import * as T from "../../text";
@@ -17,7 +18,7 @@ function Channel(props: { member: Member }) {
     busy.set(true);
     try {
       const got = await tryModel(props.member.channel_id, props.member.model);
-      result.set(got.error ? { ok: false, text: got.error } : { ok: true, text: `可用 · ${T.duration(got.duration_ms)}` });
+      result.set(got.error ? { ok: false, text: got.error } : { ok: true, text: t("models.works", { time: T.duration(got.duration_ms) }) });
     } catch (error) {
       result.set({ ok: false, text: why(error) });
     }
@@ -27,9 +28,9 @@ function Channel(props: { member: Member }) {
     <View class="gap-0.5 border-b border-line py-1.5">
       <View class="flex-row items-center gap-2">
         <Label grow mono text={props.member.model} />
-        <Label size="xs" tone="muted" text={channel()?.name ?? `渠道 ${props.member.channel_id}`} />
-        <If when={channel() && !channel()!.enabled}><Pill text="渠道已停用" /></If>
-        <Button size="sm" icon="play" text="测试" tip="发一次真实请求，会计费" busy={busy()} onPress={test} />
+        <Label size="xs" tone="muted" text={channel()?.name ?? t("models.channel_n", { id: props.member.channel_id })} />
+        <If when={channel() && !channel()!.enabled}><Pill text={t("models.channel_off")} /></If>
+        <Button size="sm" icon="play" text={t("models.test")} tip={t("models.test_tip")} busy={busy()} onPress={test} />
       </View>
       <View class="h-5 flex-row items-center">
         <If when={result()}>{(now) => <StateMark icon={now().ok ? "ok" : "bad"} tone={now().ok ? "green" : "red"} text={now().text} />}</If>
@@ -69,32 +70,32 @@ function Body(props: { one: Official }) {
   };
   return (
     <View class="gap-3.5">
-      <Title text="价格" note="美元每百万 token" />
-      <If when={price()} else={<StateMark icon="warn" tone="yellow" text="价表里没有这个模型，花费记为无价格" />}>
+      <Title text={t("models.price")} note={t("models.per_million")} />
+      <If when={price()} else={<StateMark icon="warn" tone="yellow" text={t("models.not_listed")} />}>
         <View>
-          <View class="flex-row items-center border-b border-border pb-1"><PriceHeads first="档位" /></View>
+          <View class="flex-row items-center border-b border-border pb-1"><PriceHeads first={t("models.tier")} /></View>
           <Each of={rates()} key={(row) => String(row.at)}>
             {(row) => <View class="border-b border-line py-1 md:flex-row md:items-center"><View class="min-w-0 flex-row md:flex-1"><Label size="xs" text={rateName(row().rate)} /></View><View class="flex-row justify-end"><Prices rate={row().rate} int={3} /></View></View>}
           </Each>
-          <If when={rates().some((row) => row.rate.write_1h !== undefined)}><Label size="xs" tone="muted" text={`缓存写 1 小时：$${price()!.write_1h ?? "–"}/M`} /></If>
+          <If when={rates().some((row) => row.rate.write_1h !== undefined)}><Label size="xs" tone="muted" text={t("models.write_1h", { price: price()!.write_1h ?? "–" })} /></If>
         </View>
       </If>
-      <Title text="名字规则" note="正则；匹配到的叫法按这个模型计价" />
+      <Title text={t("models.rule")} note={t("models.rule_note")} />
       <View class="flex-row items-center gap-2">
-        <TextField class="flex-1" mono label={`${props.one.official} 的匹配规则`} value={draft()} invalid={!!wrong()} onChange={draft.set} />
-        <Button text="保存" variant="primary" disabled={!draft().trim() || draft() === props.one.pattern || !!wrong()} onPress={() => void setPattern(props.one, draft(), "已保存规则")} />
-        <Button text="恢复默认" icon="undo" disabled={!props.one.changed} onPress={() => void setPattern(props.one, null, "已恢复默认规则")} />
+        <TextField class="flex-1" mono label={t("models.rule_of", { name: props.one.official })} value={draft()} invalid={!!wrong()} onChange={draft.set} />
+        <Button text={t("common.save")} variant="primary" disabled={!draft().trim() || draft() === props.one.pattern || !!wrong()} onPress={() => void setPattern(props.one, draft(), t("models.rule_saved"))} />
+        <Button text={t("models.reset")} icon="undo" disabled={!props.one.changed} onPress={() => void setPattern(props.one, null, t("models.reset_done"))} />
       </View>
       <View class="min-h-5 flex-row flex-wrap items-center gap-1">
         <If when={wrong()} else={
-          <If when={hits()} else={<Label size="xs" tone="muted" text="正在预览" />}>
-            <Label size="xs" tone="muted" text={`匹配 ${hits()?.length ?? 0} 个叫法${changes().length ? "，保存后变化：" : ""}`} />
+          <If when={hits()} else={<Label size="xs" tone="muted" text={t("models.previewing")} />}>
+            <Label size="xs" tone="muted" text={t(changes().length ? "models.matches_changes" : "models.matches", { n: hits()?.length ?? 0 })} />
             <Each of={changes().slice(0, 20)} key={(name) => name}>{(name) => <Pill text={name()} tone={name().startsWith("+") ? undefined : "red"} />}</Each>
           </If>
         }><Label size="xs" tone="red" wrap text={wrong()} /></If>
       </View>
-      <Title text="渠道" />
-      <If when={props.one.members.length} else={<Label tone="muted" text="还没有渠道提供" />}>
+      <Title text={t("models.channels")} />
+      <If when={props.one.members.length} else={<Label tone="muted" text={t("models.no_provider")} />}>
         <View><Each of={props.one.members} key={(member) => `${member.channel_id} ${member.model}`}>{(member) => <Channel member={member()} />}</Each></View>
       </If>
     </View>

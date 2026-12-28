@@ -1,4 +1,5 @@
 import { signal } from "nsh";
+import { t } from "nsh/i18n";
 import { type Backup, call, configureServer, type DiskUsage, Failure, type Phone, type SettingsState, type StoragePart, type Update } from "../../api";
 import { toast } from "../../ui";
 
@@ -26,13 +27,13 @@ export async function load() {
 }
 
 /** 改设置立即生效。失败时重读，界面自然回到原样。 */
-export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = "已保存") {
+export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = t("settings.saved")) {
   const now = state();
   if (!now) return false;
   try {
     const answer = await configureServer(now.revision, set);
     await load();
-    toast({ text: answer.restart_required ? done + "，重启 elainahub 后生效" : done, undo: undo && (() => void save(undo, undefined, "已撤销")) });
+    toast({ text: answer.restart_required ? t("settings.after_restart", { done }) : done, undo: undo && (() => void save(undo, undefined, t("settings.undone"))) });
     return true;
   } catch (error) {
     complain(error);

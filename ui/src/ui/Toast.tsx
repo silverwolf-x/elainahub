@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { cleanup, effect, Overlay, safeAreaInsets, signal, Text, windowSize } from "nsh";
 import { Button as Base, Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
 import { Icon } from "./Icon";
@@ -26,7 +27,7 @@ const dismiss = (id: string) => {
 /** 在底部说一句话。时间到自己走，悬停时不走。 */
 export function toast(options: ToastOptions | string) {
   const given = typeof options === "string" ? { text: options } : options;
-  const action = given.action ?? (given.undo && { text: "撤销", onPress: given.undo });
+  const action = given.action ?? (given.undo && { text: t("ui.undo"), onPress: given.undo });
   const id = `toast-${++next}`;
   if (action) presses.set(id, action.onPress);
   manager.push(id, { text: given.text, tone: given.tone ?? "default", action: action?.text ?? "" }, { timeout: action ? 8000 : 4000 });

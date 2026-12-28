@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { type InputRef, type JSX, signal, Text, View } from "nsh";
 import { Button as Base, Checkbox as BaseCheckbox, Input, Switch as BaseSwitch } from "nsh/base";
 import { CopyButton, IconButton } from "./Button";
@@ -69,9 +70,9 @@ export function TextField(props: TextFieldProps) {
         class={`min-w-0 flex-1 text-sm text-foreground placeholder:text-muted-foreground ${props.mono || props.secret ? "font-mono" : ""} ${props.multiline ? "self-stretch" : "h-full"}`}
       />
       <If when={props.unit}><Text class="text-xs text-muted-foreground">{props.unit}</Text></If>
-      <If when={props.clearable && props.value}><IconButton icon="close" label="清空" onPress={() => props.onChange("")} /></If>
+      <If when={props.clearable && props.value}><IconButton icon="close" label={t("ui.clear")} onPress={() => props.onChange("")} /></If>
       <If when={props.secret}>
-        <IconButton icon={shown() ? "eyeoff" : "eye"} label={shown() ? "遮住" : "显示"} onPress={() => shown.update((on) => !on)} />
+        <IconButton icon={shown() ? "eyeoff" : "eye"} label={shown() ? t("ui.hide") : t("ui.show")} onPress={() => shown.update((on) => !on)} />
         <CopyButton text={() => props.value} />
       </If>
     </View>
@@ -80,7 +81,7 @@ export function TextField(props: TextFieldProps) {
 
 /** 搜索框：放大镜、清空。 */
 export function SearchField(props: { value: string; onChange: (value: string) => void; placeholder?: string; label?: string; class?: string }) {
-  return <TextField value={props.value} onChange={props.onChange} label={props.label ?? "搜索"} placeholder={props.placeholder ?? "搜索"} icon="search" clearable class={props.class} />;
+  return <TextField value={props.value} onChange={props.onChange} label={props.label ?? t("common.search")} placeholder={props.placeholder ?? t("common.search")} icon="search" clearable class={props.class} />;
 }
 
 /** 立刻生效的开关。text 是右边的字；没有就要给 label。 */

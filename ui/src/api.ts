@@ -1,4 +1,32 @@
-import { lifecycle, signal, Storage, UrlScheme } from "nsh";
+import { lifecycle, locale, signal, Storage, UrlScheme } from "nsh";
+import { availableLocales, setLocale, t, type TranslationKey } from "nsh/i18n";
+import { ago, lasted, money, until } from "./text";
+
+/** 网关给页面的话：键加参数，页面按当前语言写出来。 */
+export interface Said { key: string; args?: Record<string, SaidArg> }
+export type SaidArg = string | number | Said | SaidArg[];
+
+function arg(name: string, value: SaidArg): string {
+  if (Array.isArray(value)) return new Intl.ListFormat(locale()).format(value.map((one) => arg(name, one)));
+  if (typeof value === "object") return say(value);
+  // _ms 大到是时刻就写“几分钟前/后”，否则是一段时长。
+  if (typeof value === "number" && name.endsWith("_ms")) return value < 1e11 ? lasted(value) : value > Date.now() ? until(value) : ago(value);
+  if (typeof value === "number" && name.endsWith("_usd")) return money(value);
+  return String(value);
+}
+export function say(said: Said): string {
+  const args = Object.fromEntries(Object.entries(said.args ?? {}).map(([name, value]) => [name, arg(name, value)]));
+  return t(said.key as TranslationKey, args as never);
+}
+
+// 默认中文，不跟浏览器语言；浏览器另存一份，首屏和登录前不闪。
+setLocale("zh");
+/** 换界面语言。没有这种语言的文件时用中文。 */
+export function useLanguage(code: string) {
+  const next = availableLocales().includes(code) ? code : "zh";
+  if (next !== locale()) setLocale(next);
+  Storage.setItem("language", next).catch((error) => console.warn("language", error));
+}
 
 /** 服务器说不行，或者连不上。message 可以直接给人看。 */
 export class Failure extends Error {
@@ -27,6 +55,8 @@ export async function redeem(ticket: string) {
 }
 /** 开机时读回上次的口令。 */
 export async function restore() {
+  const language = await Storage.getItem("language");
+  if (language) useLanguage(language);
   const token = await Storage.getItem(KEY);
   if (token && !adminToken()) adminToken.set(token);
 }
@@ -35,8 +65,8 @@ export function configure(address: string) { base = address; }
 const address = (path: string) => new URL("/api/" + path, base || (UrlScheme.url() ?? "")).href;
 
 function explain(error: unknown) {
-  if (error instanceof Error && error.name === "TimeoutError") return new Failure("等太久了，没有回应。请重试。", "timeout", 0);
-  return new Failure("连不上 elainahub。请确认程序还在运行，然后重试。", "network", 0);
+  if (error instanceof Error && error.name === "TimeoutError") return new Failure(t("api.timeout"), "timeout", 0);
+  return new Failure(t("api.network"), "network", 0);
 }
 
 /** 调用 /api 下的一个接口。失败抛 Failure。 */
@@ -57,11 +87,11 @@ export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path:
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
-    throw new Failure(`看不懂服务器的回应（${status}）。`, "bad_json", status);
+    throw new Failure(t("api.bad_json", { status }), "bad_json", status);
   }
   if (status >= 200 && status < 300) return data as T;
   if (status === 403 && data?.error?.code === "forbidden" && token === adminToken()) locked.set(true);
-  throw new Failure(data?.error?.message_zh ?? `请求失败（${status}）`, data?.error?.code ?? "http", status);
+  throw new Failure(data?.error?.say ? say(data.error.say) : t("api.failed", { status }), data?.error?.code ?? "http", status);
 }
 
 const escape = (part: string) => part.replaceAll("~", "~0").replaceAll("/", "~1");
@@ -193,6 +223,17 @@ async function run() {
   running = false;
 }
 
+/** 配置版本变了就重读界面语言，别处改的也跟上。返回停止函数。 */
+export function followLanguage() {
+  let seen: number | undefined;
+  return listen((event, data) => {
+    const revision = (data as { revision?: number } | null)?.revision;
+    if ((event !== "hello" && event !== "config") || revision === seen) return;
+    seen = revision;
+    call<{ language?: string }>("GET", "state").then((state) => useLanguage(state.language ?? "zh")).catch((error) => console.warn("language", error));
+  });
+}
+
 // ---- 模型名和价格，形状照 src/admin/state.rs 的 names() 和 plugins/ft-cost
 export interface Member { channel_id: number; model: string }
 export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[] }
@@ -291,22 +332,23 @@ export interface BoardAccount {
 export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");
 
 // ---- 插件页
-export type Said = { zh?: string } | string | undefined;
-export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Said }
-export interface PluginAction { id: string; slot?: string; label: Said; confirm?: Said }
+/** 插件清单里的文字：直接一串，或者按语言分开写。 */
+export type Words = Record<string, string> | string | undefined;
+export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Words }
+export interface PluginAction { id: string; slot?: string; label: Words; confirm?: Words }
 export interface Plugin {
   id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: string; warning: string; sha256: string; last_error: string;
   settings: Record<string, unknown> | null;
-  manifest: { name?: Said; about?: Said; off?: Said; edits?: boolean; spends?: boolean; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Said }[] };
+  manifest: { name?: Words; about?: Words; off?: Words; edits?: boolean; spends?: boolean; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Words }[] };
 }
-export interface PluginTable { columns: { key: string; kind: string; label: Said; values?: Record<string, Said> }[]; rows: unknown[][]; more?: boolean; needs?: string[] }
+export interface PluginTable { columns: { key: string; kind: string; label: Words; values?: Record<string, Words> }[]; rows: unknown[][]; more?: boolean; needs?: string[] }
 export interface PluginEvent { time_ms: number; plugin: string; kind: string; title: string; text: string }
 export interface PluginList { items: Plugin[]; paused: string; events: PluginEvent[] }
 
 // ---- 设置页
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
-  version: string; revision: number; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
+  version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
 }
 export interface Phone { key: string | null; addresses: string[]; error: string }

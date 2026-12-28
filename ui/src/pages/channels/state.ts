@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
 import { type Account, type Channel, configureServer, Failure, getState, listRequests, pointer, type Preset, tryChannel, accountAction, type UsageRow, usageSince } from "../../api";
 import { go, route } from "../../shell/routes";
@@ -101,11 +102,11 @@ export function save(edits: Edit[], text: string, undoable = true) {
       });
       revision = done.revision;
       const back = undoable && !old.some((one) => String(one.value).includes("•"));
-      toast({ text, undo: back ? () => void save(old, "已撤销") : undefined });
+      toast({ text, undo: back ? () => void save(old, t("channels.undone")) : undefined });
       return true;
     } catch (error) {
       show(old);
-      toast({ text: `没有改成，已改回原样：${say(error)}`, tone: "red" });
+      toast({ text: t("channels.save_failed", { why: say(error) }), tone: "red" });
       return false;
     }
   };
@@ -120,7 +121,7 @@ export function move(id: number, by: -1 | 1) {
   const from = order.findIndex((one) => one.id === id);
   if (from < 0 || !order[from + by]) return;
   [order[from], order[from + by]] = [order[from + by], order[from]];
-  void save(order.map((one, priority) => ({ channel: one.id, name: "priority", value: priority })).filter((one) => find(one.channel)!.priority !== one.value), "已改顺序");
+  void save(order.map((one, priority) => ({ channel: one.id, name: "priority", value: priority })).filter((one) => find(one.channel)!.priority !== one.value), t("channels.reordered"));
 }
 
 // ---- 测试
@@ -132,15 +133,15 @@ export const testable = (channel: Channel) => channel.accounts.find((one) => one
 /** 密钥账号发一句真的话，走网关并记账；登录账号只服务官方客户端，查一次额度看登录还在不在。 */
 export async function test(key: string, channel: Channel, account: Account | undefined, model = "") {
   if (tests()[key] === null) return;
-  if (!account) return void put(key, { ok: false, text: "没有启用的账号，先加一个或打开一个", facts: "", request: null });
+  if (!account) return void put(key, { ok: false, get text() { return t("channels.no_enabled"); }, facts: "", request: null });
   put(key, null);
   try {
-    if (account.kind !== "api_key") put(key, { ok: true, text: (await accountAction(account.id, "test")).message || "正常", facts: "", request: null });
+    if (account.kind !== "api_key") put(key, { ok: true, text: (await accountAction(account.id, "test")).message || t("channels.fine"), facts: "", request: null });
     else {
       const got = await tryChannel(channel.id, account.id, model);
       const ok = !got.error && got.status >= 200 && got.status < 300;
-      const facts = [got.model_reported, got.ttft_ms != null && `首字 ${T.duration(got.ttft_ms)}`, `用时 ${T.duration(got.duration_ms)}`, got.cost_usd != null && T.money(got.cost_usd)].filter(Boolean).join(" · ");
-      put(key, { ok, text: ok ? got.text || "通了，没有文字" : got.error || `上游返回 ${got.status}`, facts, request: got.request_id });
+      const facts = [got.model_reported, got.ttft_ms != null && t("channels.ttft_n", { time: T.duration(got.ttft_ms) }), t("channels.took", { time: T.duration(got.duration_ms) }), got.cost_usd != null && T.money(got.cost_usd)].filter(Boolean).join(" · ");
+      put(key, { ok, text: ok ? got.text || t("channels.no_text") : got.error || t("channels.upstream_status", { status: got.status }), facts, request: got.request_id });
     }
   } catch (error) {
     put(key, { ok: false, text: say(error), facts: "", request: null });

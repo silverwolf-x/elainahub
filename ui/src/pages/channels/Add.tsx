@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { Picker, Scroll, signal, View, windowSize } from "nsh";
 import { addClientLogin, addKeys, type Channel, createChannel, deleteChannel, discover, type Discovery, importAccounts, type ImportReport, type Preset } from "../../api";
 import { go } from "../../shell/routes";
@@ -29,7 +30,7 @@ const report = signal<ImportReport | null>(null);
 async function settle(channel: number, got: ImportReport) {
   await load();
   if (got.rejected.length || got.notes.length) report.set(got);
-  else toast({ text: got.updated.length ? `加了 ${got.added.length} 个，更新了 ${got.updated.length} 个` : `加了 ${got.added.length} 个账号`, tone: "green" });
+  else toast({ text: got.updated.length ? t("channels.added_updated", { added: got.added.length, updated: got.updated.length }) : t("channels.added_n", { n: got.added.length }), tone: "green" });
   if (got.added.length || got.updated.length) go("channels", String(channel));
 }
 /** 换渠道种类就清空，免得把这家的密钥交给那家。 */
@@ -44,7 +45,7 @@ function Tile(props: { name: string; note: string; brand: string; on: boolean; o
     </PressArea>
   );
 }
-const note = (preset: Preset) => (preset.logins.includes("oauth") ? (preset.logins.includes("api_key") ? "账号登录、API key" : "账号登录") : "API key");
+const note = (preset: Preset) => (preset.logins.includes("oauth") ? (preset.logins.includes("api_key") ? t("channels.login_or_key") : t("channels.login_only")) : "API key");
 const BRAND: Record<string, string> = { codex: "openai", moonshot: "kimi" };
 
 function Custom() {
@@ -70,19 +71,19 @@ function Custom() {
   });
   const ready = () => !!url().trim() && !!keys().trim();
   return (
-    <Card title="填地址和密钥" icon="address">
-      <Field label="地址" help={url().trim() ? `会用 ${withScheme(url())}` : "随便怎么写都行：少 https、多 /v1、带路径都认得。地址和密钥一起粘进来会自动分开。"}><TextField mono clearable label="地址" placeholder="api.example.com" value={url()} onChange={(text) => take(text, url.set)} /></Field>
-      <Field label="密钥" help="一行一把，可以写成 密钥,名称。"><TextField mono multiline label="密钥" placeholder="sk-…" value={keys()} onChange={(text) => take(text, keys.set)} /></Field>
+    <Card title={t("channels.fill_url")} icon="address">
+      <Field label={t("channels.url")} help={url().trim() ? t("channels.will_use", { url: withScheme(url()) }) : t("channels.url_help")}><TextField mono clearable label={t("channels.url")} placeholder="api.example.com" value={url()} onChange={(text) => take(text, url.set)} /></Field>
+      <Field label={t("channels.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("channels.key")} placeholder="sk-…" value={keys()} onChange={(text) => take(text, keys.set)} /></Field>
       <If when={look()}>{(got) => (
         <View class="gap-2 rounded-(--radius) bg-muted px-3 py-2.5">
-          <If when={got().found} else={<><StateMark icon="bad" tone="red" text="连不通" /><Label wrap text={got().wrong ?? ""} /></>}>{(found) => (
-            <><View class="flex-row items-center gap-2"><StateMark icon="ok" tone="green" text="能用" /><Label size="xs" tone="muted" grow text={[`${found().models.length} 个模型`, found().latency_ms != null && `连过去 ${T.duration(found().latency_ms!)}`, ...found().quota.map((one) => `${one.label} ${one.value}`)].filter(Boolean).join(" · ")} /></View>
+          <If when={got().found} else={<><StateMark icon="bad" tone="red" text={t("channels.unreachable")} /><Label wrap text={got().wrong ?? ""} /></>}>{(found) => (
+            <><View class="flex-row items-center gap-2"><StateMark icon="ok" tone="green" text={t("channels.usable")} /><Label size="xs" tone="muted" grow text={[t("channels.models_n", { n: found().models.length }), found().latency_ms != null && t("channels.latency", { time: T.duration(found().latency_ms!) }), ...found().quota.map((one) => `${one.label} ${one.value}`)].filter(Boolean).join(" · ")} /></View>
               <View class="-ml-1.75"><Protocols compact={narrow()} list={found().endpoints.filter((one) => one.status === "yes").map((one) => one.protocol)} /></View>
-              <Label size="xs" tone="muted" wrap text={found().models.slice(0, 12).join("、") + (found().models.length > 12 ? " 等" : "")} /></>
+              <Label size="xs" tone="muted" wrap text={found().models.slice(0, 12).join(", ") + (found().models.length > 12 ? " …" : "")} /></>
           )}</If>
         </View>
       )}</If>
-      <View class="flex-row flex-wrap justify-end gap-2"><Button text="先看看能不能用" icon="test" busy={busy().discover} disabled={!ready()} onPress={check} /><Button text="添加" icon="plus" variant="primary" busy={busy().add} disabled={!ready()} onPress={add} /></View>
+      <View class="flex-row flex-wrap justify-end gap-2"><Button text={t("channels.try_first")} icon="test" busy={busy().discover} disabled={!ready()} onPress={check} /><Button text={t("channels.add_it")} icon="plus" variant="primary" busy={busy().add} disabled={!ready()} onPress={add} /></View>
     </Card>
   );
 }
@@ -98,10 +99,10 @@ function Official(props: { preset: Preset; target?: Channel }) {
   const pickFile = () => run("file", async () => {
     const [picked] = await Picker.pickFiles({ filters: [{ name: "JSON", extensions: ["json"] }], maxSize: 1 << 20 });
     if (!picked) return;
-    if (!picked.file) throw new Error("文件太大，不像登录文件");
-    await bring({ content: await picked.file.text() }, "文件里没有找到登录");
+    if (!picked.file) throw new Error(t("channels.file_big"));
+    await bring({ content: await picked.file.text() }, t("channels.file_no_login"));
   });
-  const local = () => run("local", () => bring({ local: kind() }, "这台电脑上没有找到登录"));
+  const local = () => run("local", () => bring({ local: kind() }, t("channels.local_no_login")));
   const bring = async (from: Parameters<typeof importAccounts>[1], none: string) => {
     const id = props.target?.id ?? (await createChannel({ channel: props.preset.id, name: props.preset.name, base_url: props.preset.base_url })).id;
     try {
@@ -131,20 +132,20 @@ function Official(props: { preset: Preset; target?: Channel }) {
   return (
     <View class={narrow() ? "gap-3" : "flex-row gap-3"}>
       <If when={has("oauth")}>
-        <Card title="用账号登录" icon="login" class={half()}>
-          <Label wrap tone="muted" text={`有 ${who()} 订阅就选这个。可以登录多个账号，能看到剩余额度。`} />
-          <View class="flex-row"><Button text={`登录 ${who()}`} icon="login" variant="primary" busy={busy().login} onPress={login} /></View>
-          <View class="flex-row"><Button text="读这台电脑上的登录" icon="import" busy={busy().local} onPress={local} /></View>
-          <View class="flex-row"><Button text="选登录文件" icon="import" busy={busy().file} onPress={pickFile} /></View>
-          <Label wrap size="xs" tone="muted" text="读进来以后由网关刷新，原来的客户端可能要重新登录。两边都要用就选上面的登录。" />
-          <If when={has("client") && !props.target?.accounts.some((one) => one.kind === "client_login")}><View class="flex-row"><Button text="用客户端自己的登录" icon="client" busy={busy().client} onPress={client} /></View><Label wrap size="xs" tone="muted" text="客户端带什么登录就用什么，网关不保存。" /></If>
-          <Label wrap size="xs" tone="yellow" text="把订阅账号放进网关可能违反服务商条款，账号可能被封。" />
+        <Card title={t("channels.use_login")} icon="login" class={half()}>
+          <Label wrap tone="muted" text={t("channels.subscription", { name: who() })} />
+          <View class="flex-row"><Button text={t("channels.sign_in", { name: who() })} icon="login" variant="primary" busy={busy().login} onPress={login} /></View>
+          <View class="flex-row"><Button text={t("channels.read_local")} icon="import" busy={busy().local} onPress={local} /></View>
+          <View class="flex-row"><Button text={t("channels.pick_file")} icon="import" busy={busy().file} onPress={pickFile} /></View>
+          <Label wrap size="xs" tone="muted" text={t("channels.import_note")} />
+          <If when={has("client") && !props.target?.accounts.some((one) => one.kind === "client_login")}><View class="flex-row"><Button text={t("channels.use_client")} icon="client" busy={busy().client} onPress={client} /></View><Label wrap size="xs" tone="muted" text={t("channels.use_client_note")} /></If>
+          <Label wrap size="xs" tone="yellow" text={t("channels.tos")} />
         </Card>
       </If>
       <If when={has("api_key") || props.target}>
-        <Card title={has("api_key") ? "用 API key" : "粘贴登录内容"} icon="key" class={half()}>
-          <Field label={has("api_key") ? "密钥" : "登录内容"} help={(has("setup_token") ? "也收 claude setup-token 生成的长期令牌。" : "") + (props.target ? "一行一把，或者粘登录文件的整段内容。" : "一行一把，可以写成 密钥,名称。")}><TextField mono multiline label="密钥" placeholder={props.preset.id === "anthropic" ? "sk-ant-…" : "sk-…"} value={keys()} onChange={keys.set} /></Field>
-          <View class="flex-row justify-end"><Button text="添加" icon="plus" variant={has("oauth") ? "secondary" : "primary"} busy={busy().add} disabled={!keys().trim()} onPress={add} /></View>
+        <Card title={has("api_key") ? t("channels.use_key") : t("channels.paste_login")} icon="key" class={half()}>
+          <Field label={has("api_key") ? t("channels.key") : t("channels.login_data")} help={(has("setup_token") ? t("channels.setup_token") : "") + (props.target ? t("channels.paste_more") : t("channels.keys_help"))}><TextField mono multiline label={t("channels.key")} placeholder={props.preset.id === "anthropic" ? "sk-ant-…" : "sk-…"} value={keys()} onChange={keys.set} /></Field>
+          <View class="flex-row justify-end"><Button text={t("channels.add_it")} icon="plus" variant={has("oauth") ? "secondary" : "primary"} busy={busy().add} disabled={!keys().trim()} onPress={add} /></View>
         </Card>
       </If>
     </View>
@@ -159,11 +160,11 @@ export function Add(props: { target?: Channel }) {
   const pick = (id: string) => { keys.set(""); go("channels", ...(id ? ["new", id] : ["new"])); };
   return (
     <>
-      <View class="flex-row items-center gap-2"><IconButton icon="back" size="md" label="回去" onPress={() => (props.target ? go("channels", String(props.target.id)) : go("channels"))} /><Label size="base" strong grow text={props.target ? `给 ${props.target.name} 添加账号` : "添加渠道"} /></View>
+      <View class="flex-row items-center gap-2"><IconButton icon="back" size="md" label={t("channels.go_back")} onPress={() => (props.target ? go("channels", String(props.target.id)) : go("channels"))} /><Label size="base" strong grow text={props.target ? t("channels.add_to", { name: props.target.name }) : t("channels.add")} /></View>
       <Scroll class="min-h-0 flex-1" contentClass={`gap-3 pb-6 ${narrow() || props.target ? "" : "flex-row items-start"}`}>
         <If when={!props.target} else={<Official preset={owner()} target={props.target} />}>
           <View class={narrow() ? "flex-row flex-wrap gap-2" : "w-56 gap-1.5"}>
-            <Tile name="自己填地址" note="中转站、本机、别的服务" brand="site" on={!chosen()} onPress={() => pick("")} />
+            <Tile name={t("channels.custom_url")} note={t("channels.custom_note")} brand="site" on={!chosen()} onPress={() => pick("")} />
             <Each of={presets().filter((one) => one.base_url)} key={(one) => one.id}>{(one) => <Tile name={one().name} note={note(one())} brand={BRAND[one().id] ?? one().id} on={chosen()?.id === one().id} onPress={() => pick(one().id)} />}</Each>
           </View>
           <View class={narrow() ? "" : "min-w-0 flex-1"}><If when={chosen()} else={<Custom />}>{(preset) => <Official preset={preset()} />}</If></View>
@@ -178,9 +179,9 @@ export function AddOverlays() {
   return (
     <>
       <LoginDialog />
-      <Dialog open={!!report()} onClose={() => report.set(null)} title="添加结果" footer={<Button text="知道了" variant="primary" onPress={() => report.set(null)} />}>
-        <Label text={`加了 ${report()?.added.length ?? 0} 个，更新了 ${report()?.updated.length ?? 0} 个，没加进去 ${report()?.rejected.length ?? 0} 个。`} />
-        <Each of={report()?.rejected ?? []} key={(_, at) => at}>{(one) => <View class="flex-row gap-2"><StateMark icon="bad" tone="red" text={`第 ${one()[0]} 个`} /><Label wrap grow text={one()[1]} /></View>}</Each>
+      <Dialog open={!!report()} onClose={() => report.set(null)} title={t("channels.add_result")} footer={<Button text={t("channels.got_it")} variant="primary" onPress={() => report.set(null)} />}>
+        <Label text={t("channels.report", { added: report()?.added.length ?? 0, updated: report()?.updated.length ?? 0, rejected: report()?.rejected.length ?? 0 })} />
+        <Each of={report()?.rejected ?? []} key={(_, at) => at}>{(one) => <View class="flex-row gap-2"><StateMark icon="bad" tone="red" text={t("channels.item_n", { n: one()[0] })} /><Label wrap grow text={one()[1]} /></View>}</Each>
         <Each of={report()?.notes ?? []} key={(_, at) => at}>{(one) => <Label wrap tone="muted" text={one()[1]} />}</Each>
       </Dialog>
     </>

@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { type JSX, Text, View } from "nsh";
 import { Select as BaseSelect, Toggle, ToggleGroup } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
@@ -36,11 +37,11 @@ export function Select(props: {
       onChange={({ value }) => props.onChange(value ?? null)}
       disabled={props.disabled}
       searchable={props.searchable}
-      searchPlaceholder="搜索"
-      searchAccessibilityLabel={`搜索${props.label}`}
+      searchPlaceholder={t("common.search")}
+      searchAccessibilityLabel={t("ui.search_in", { name: props.label })}
       searchClass="mb-1 h-8 border-b border-line px-2.5 text-sm text-popover-foreground placeholder:text-muted-foreground"
       cleanable={props.clearable}
-      clearButtonAccessibilityLabel={`清除${props.label}`}
+      clearButtonAccessibilityLabel={t("ui.clear_of", { name: props.label })}
       clearButtonClass={`absolute right-1 top-1 size-6 items-center justify-center rounded-md bg-card hover:bg-accent ${RING}`}
       clearButton={<Icon name="close" size="xs" tone="muted" />}
       accessibilityLabel={props.label}
@@ -53,7 +54,7 @@ export function Select(props: {
       backdropClass="bg-scrim"
       groupClass="px-2.5 pb-0.5 pt-1.5 text-xs text-muted-foreground"
       itemClass={OPTION}
-      empty={<Text class="px-2.5 py-4 text-center text-sm text-muted-foreground">没有匹配的</Text>}
+      empty={<Text class="px-2.5 py-4 text-center text-sm text-muted-foreground">{t("ui.no_match")}</Text>}
       renderItem={(item) => (
         <View class="flex-1 flex-row items-center gap-2">
           <If when={find(item.value)?.icon}>{(name) => <Icon name={name()} tone="muted" />}</If>
@@ -80,7 +81,7 @@ export function Segmented<T extends string>(props: { value: T; options: { value:
     <ToggleGroup axis="horizontal" class="h-8 shrink-0 flex-row self-start rounded-(--radius) border border-border bg-muted p-0.5">
       <Each of={props.options} key={(one) => one.value}>
         {(one) => (
-          <Toggle pressed={one().value === props.value} accessibilityLabel={`${props.label}：${one().text}`} onChange={({ pressed }) => { if (pressed) props.onChange(one().value); }}
+          <Toggle pressed={one().value === props.value} accessibilityLabel={t("common.pair", { name: props.label, value: one().text })} onChange={({ pressed }) => { if (pressed) props.onChange(one().value); }}
             class={`group h-full flex-row items-center justify-center gap-1.5 rounded-sm px-3 aria-pressed:bg-segment aria-pressed:shadow-xs ${WASH} ${RING}`}>
             <If when={one().icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
             <Text class="text-sm text-muted-foreground group-hover:text-foreground group-aria-pressed:font-semibold group-aria-pressed:text-foreground">{one().text}</Text>

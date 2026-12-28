@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { type JSX, Scroll, Text, View } from "nsh";
 import { Dialog as BaseDialog, Sheet } from "nsh/base";
 import { Button, IconButton, type ButtonProps } from "./Button";
@@ -8,7 +9,7 @@ function Head(props: { title: string; note?: string; onClose: () => void }) {
     <View class="min-h-13 flex-row items-center gap-2 border-b border-line py-2 pl-5 pr-3">
       <Text role="header" accessibilityLevel={2} class="truncate min-w-0 shrink text-base font-semibold text-popover-foreground">{props.title}</Text>
       <Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{props.note ?? ""}</Text>
-      <IconButton icon="close" label="关闭" size="md" onPress={props.onClose} />
+      <IconButton icon="close" label={t("common.close")} size="md" onPress={props.onClose} />
     </View>
   );
 }
@@ -34,7 +35,7 @@ export function Confirm(props: { open: boolean; onClose: () => void; title: stri
   const variant = (): ButtonProps["variant"] => (props.danger ? "danger" : "primary");
   return (
     <Dialog open={props.open} onClose={props.onClose} title={props.title}
-      footer={<><Button text="取消" onPress={props.onClose} /><Button text={props.action} variant={variant()} busy={props.busy} onPress={props.onConfirm} /></>}>
+      footer={<><Button text={t("common.cancel")} onPress={props.onClose} /><Button text={props.action} variant={variant()} busy={props.busy} onPress={props.onConfirm} /></>}>
       <Text class="text-sm text-popover-foreground">{props.text}</Text>
     </Dialog>
   );

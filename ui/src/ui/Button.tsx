@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { Clipboard, signal, Text } from "nsh";
 import { Button as Base } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
@@ -83,10 +84,10 @@ export function IconButton(props: IconButtonProps) {
 /** 把文字放进剪贴板，成不成都说一声。 */
 export async function copyText(text: string) {
   try {
-    if ((await Clipboard.writeText(text)) === "failed") throw new Error("系统没有接受");
+    if ((await Clipboard.writeText(text)) === "failed") throw new Error(t("ui.refused"));
     return true;
   } catch (error) {
-    toast({ text: `复制失败：${error instanceof Error ? error.message : String(error)}`, tone: "red" });
+    toast({ text: t("ui.copy_failed", { why: error instanceof Error ? error.message : String(error) }), tone: "red" });
     return false;
   }
 }
@@ -100,12 +101,12 @@ export function CopyButton(props: { text: string | (() => string | Promise<strin
     try {
       text = typeof given === "string" ? given : await given();
     } catch (error) {
-      toast({ text: `复制失败：${error instanceof Error ? error.message : String(error)}`, tone: "red" });
+      toast({ text: t("ui.copy_failed", { why: error instanceof Error ? error.message : String(error) }), tone: "red" });
       return;
     }
     if (!(await copyText(text))) return;
     done.set(true);
     setTimeout(() => done.set(false), 1500);
   };
-  return <IconButton icon={done() ? "check" : "copy"} tone={done() ? "green" : undefined} label={done() ? "已复制" : props.label ?? "复制"} size={props.size} onPress={press} />;
+  return <IconButton icon={done() ? "check" : "copy"} tone={done() ? "green" : undefined} label={done() ? t("ui.copied") : props.label ?? t("common.copy")} size={props.size} onPress={press} />;
 }

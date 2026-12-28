@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { batch, signal } from "nsh";
 import { type BoardAccount, getAccounts, getUsage, listRequests, type Stats, type UsageBy, type UsageRow } from "../../api";
 import { go, setQuery } from "../../shell/routes";
@@ -7,9 +8,9 @@ import { toast } from "../../ui";
 export type Range = "today" | "week" | "month" | "all";
 export type Metric = "cost" | "count" | "tokens";
 export type Dim = "model" | "channel" | "account" | "key" | "protocol";
-export const RANGES = [{ value: "today" as const, text: "今天" }, { value: "week" as const, text: "7 天" }, { value: "month" as const, text: "30 天" }, { value: "all" as const, text: "全部" }];
-export const METRICS = [{ value: "cost" as const, text: "花费" }, { value: "count" as const, text: "请求" }, { value: "tokens" as const, text: "Token" }];
-export const DIMS = [{ value: "model" as const, text: "模型" }, { value: "channel" as const, text: "渠道" }, { value: "account" as const, text: "账号" }, { value: "key" as const, text: "密钥" }, { value: "protocol" as const, text: "接口" }];
+export const RANGES = [{ value: "today" as const, get text() { return t("board.today"); } }, { value: "week" as const, get text() { return t("board.week"); } }, { value: "month" as const, get text() { return t("board.month"); } }, { value: "all" as const, get text() { return t("board.all"); } }];
+export const METRICS = [{ value: "cost" as const, get text() { return t("board.cost"); } }, { value: "count" as const, get text() { return t("board.requests"); } }, { value: "tokens" as const, text: "Token" }];
+export const DIMS = [{ value: "model" as const, get text() { return t("board.model"); } }, { value: "channel" as const, get text() { return t("board.channel"); } }, { value: "account" as const, get text() { return t("board.account"); } }, { value: "key" as const, get text() { return t("board.key"); } }, { value: "protocol" as const, get text() { return t("board.protocol"); } }];
 const BY: Record<Dim, UsageBy> = { model: "model", channel: "upstream", account: "account", key: "key", protocol: "protocol" };
 const HOUR = 3600000;
 
@@ -141,14 +142,14 @@ export async function load() {
       const owner = new Map(by === "account" ? state.channels.flatMap((c) => c.accounts.map((a) => [String(a.id), c.name] as const)) : []);
       groups.set(steady(order, now).map(([id, sum], i) => {
         const old = places.get(id);
-        return { ...sum, id, name: [sum.name || id || "没有名字", owner.get(id)].filter(Boolean).join(" · "), before: before?.get(id) ?? null, rank: i + 1, move: old ? old - i - 1 : null };
+        return { ...sum, id, name: [sum.name || id || t("board.unnamed"), owner.get(id)].filter(Boolean).join(" · "), before: before?.get(id) ?? null, rank: i + 1, move: old ? old - i - 1 : null };
       }));
       accounts.set(state.channels.flatMap((c) => c.accounts.map((account) => ({ channel: c.id, channelName: c.name, account }))));
       phase.set("ready");
     });
   } catch (error) {
     if (mine !== turn) return;
-    if (phase() === "ready") { toast({ text: `统计没刷新：${error instanceof Error ? error.message : String(error)}`, tone: "red" }); return; }
+    if (phase() === "ready") { toast({ text: t("board.stale", { why: error instanceof Error ? error.message : String(error) }), tone: "red" }); return; }
     batch(() => { phase.set("failed"); problem.set(error instanceof Error ? error.message : String(error)); });
   }
 }

@@ -1,13 +1,13 @@
 import { computed, signal, UrlScheme } from "nsh";
 import type { IconName } from "../ui";
 
-export const PAGES: { id: PageId; title: string; icon: IconName }[] = [
-  { id: "board", title: "看板", icon: "board" },
-  { id: "requests", title: "请求", icon: "requests" },
-  { id: "channels", title: "渠道", icon: "channels" },
-  { id: "models", title: "模型", icon: "models" },
-  { id: "plugins", title: "插件", icon: "plugins" },
-  { id: "settings", title: "设置", icon: "settings" },
+export const PAGES: { id: PageId; icon: IconName }[] = [
+  { id: "board", icon: "board" },
+  { id: "requests", icon: "requests" },
+  { id: "channels", icon: "channels" },
+  { id: "models", icon: "models" },
+  { id: "plugins", icon: "plugins" },
+  { id: "settings", icon: "settings" },
 ];
 export type PageId = "board" | "requests" | "channels" | "models" | "plugins" | "settings";
 

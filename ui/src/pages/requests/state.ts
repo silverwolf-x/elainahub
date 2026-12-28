@@ -1,10 +1,11 @@
+import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
 import { listRequests, type RequestQuery, type Row, type Stats } from "../../api";
 import { route, setQuery } from "../../shell/routes";
 import * as T from "../../text";
 import { toast } from "../../ui";
 
-const SPANS = [{ value: "today", text: "今天" }, { value: "week", text: "7 天" }, { value: "month", text: "30 天" }, { value: "all", text: "全部" }];
+const SPANS = [{ value: "today", get text() { return t("requests.today"); } }, { value: "week", get text() { return t("requests.week"); } }, { value: "month", get text() { return t("requests.month"); } }, { value: "all", get text() { return t("requests.all"); } }];
 /** 能点来筛的类别，名字就是接口的参数名。 */
 export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "stream", "result", "class", "key", "unpriced"] as const;
 export type Kind = (typeof KINDS)[number];
@@ -104,7 +105,7 @@ export async function older() {
     const page = await listRequests({ ...params(), limit: PAGE, before: end });
     if (mine === turn) batch(() => { all.update((list) => list.concat(page.items)); more.set(page.items.length === PAGE); });
   } catch (error) {
-    toast({ text: `再往前的没取到：${error instanceof Error ? error.message : String(error)}`, tone: "red", action: { text: "重试", onPress: older } });
+    toast({ text: t("requests.older_failed", { why: error instanceof Error ? error.message : String(error) }), tone: "red", action: { get text() { return t("common.retry"); }, onPress: older } });
   }
   paging.set(false);
 }

@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { Text, View } from "nsh";
 import { Toggle } from "nsh/base";
 import { BRANDS } from "./brands";
@@ -58,7 +59,7 @@ export function ProtocolPill(props: { protocol: Protocol }) {
 export function Protocols(props: { list: Protocol[]; compact?: boolean }) {
   const width = (id: Protocol) => (props.compact ? "w-11" : { chat: "w-11", responses: "w-20.5", messages: "w-19.5", gemini: "w-15" }[id]);
   return (
-    <View accessibilityLabel="接口" class="flex-row items-center gap-1">
+    <View accessibilityLabel={t("ui.protocols")} class="flex-row items-center gap-1">
       <Each of={FACES} key={(one) => one.id}>
         {(one) => (
           <View class={width(one().id)}>
@@ -70,15 +71,14 @@ export function Protocols(props: { list: Protocol[]; compact?: boolean }) {
   );
 }
 
-const STREAM = { stream: "流式", sync: "非流式", ws: "WS" };
 /** 流式、非流式，或接口列里的 WS。 */
-export function StreamPill(props: { kind: keyof typeof STREAM }) {
-  return <Pill text={STREAM[props.kind]} tip={props.kind === "ws" ? "WebSocket" : undefined} />;
+export function StreamPill(props: { kind: "stream" | "sync" | "ws" }) {
+  return <Pill text={props.kind === "ws" ? "WS" : props.kind === "sync" ? t("ui.sync") : t("ui.stream")} tip={props.kind === "ws" ? "WebSocket" : undefined} />;
 }
 
 const EFFORT: Record<string, PillTone> = { medium: "effortMid", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
 /** 思考强度的药丸：由浅到深，字重都一样。表格的 pills 直接用它。 */
-export const effortPill = (effort: string): PillSpec => ({ text: effort, tone: EFFORT[effort], tip: "思考强度" });
+export const effortPill = (effort: string): PillSpec => ({ text: effort, tone: EFFORT[effort], tip: t("ui.effort") });
 
 const CLIENTS: Record<string, BrandName> = {
   "codex-tui": "codex", codex_exec: "codex", "codex-cli": "codex", "claude-cli": "claudecode", "claude-code": "claudecode",
@@ -94,7 +94,7 @@ const TILE = {
 export function Brand(props: { name: string; title?: string; size?: keyof typeof TILE }) {
   const size = () => TILE[props.size ?? "md"];
   const known = () => (Object.hasOwn(BRANDS, props.name) ? (props.name as BrandName) : undefined);
-  const label = () => props.title ?? (known() ? BRANDS[known()!].title : props.name === "site" ? "站点" : props.name);
+  const label = () => props.title ?? (known() ? BRANDS[known()!].title : props.name === "site" ? t("ui.site") : props.name);
   return (
     <View role="image" accessibilityLabel={label()} tooltip={tip(label())} class={`shrink-0 items-center justify-center border border-border bg-card ${size().box}`}>
       <If when={known()} else={

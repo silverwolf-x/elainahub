@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { signal } from "nsh";
 import { acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type Prices, refreshPrices } from "../../api";
 import { toast } from "../../ui";
@@ -30,7 +31,7 @@ export async function loadPrices(pull = false) {
     if (pull) {
       await reload();
       const failed = prices()?.error;
-      toast(failed ? { text: "更新失败，沿用旧价", tone: "red" } : "价格已是最新");
+      toast(failed ? { get text() { return t("models.update_failed"); }, tone: "red" } : t("models.up_to_date"));
     }
   } catch (error) {
     priceProblem.set(why(error));
@@ -41,7 +42,7 @@ export async function loadPrices(pull = false) {
 export async function accept(models: string[]) {
   try {
     prices.set(await acceptPrices(models));
-    toast("已换成新价");
+    toast(t("models.switched"));
   } catch (error) {
     toast({ text: why(error), tone: "red" });
   }
@@ -82,7 +83,7 @@ function write(edits: Edit[]) {
       await patch(edits);
     } catch (error) {
       data.set(before);
-      toast({ text: `没有改成：${why(error)}`, tone: "red" });
+      toast({ text: t("models.change_failed", { why: why(error) }), tone: "red" });
       return false;
     }
     await reload();
@@ -100,7 +101,7 @@ export async function change(edits: Edit[], back: Edit[], text: string) {
 const flag = (name: string, on: boolean): Edit => ({ name, field: "enabled", value: on ? null : false });
 export function turn(list: { name: string; enabled: boolean }[], on: boolean) {
   const moved = list.filter((one) => one.enabled !== on);
-  return change(moved.map((one) => flag(one.name, on)), moved.map((one) => flag(one.name, !on)), `${on ? "已启用" : "已停用"} ${moved.length} 个模型`);
+  return change(moved.map((one) => flag(one.name, on)), moved.map((one) => flag(one.name, !on)), t(on ? "models.enabled_n" : "models.disabled_n", { n: moved.length }));
 }
 export const setPattern = (one: Official, pattern: string | null, text: string) =>
   change([{ name: one.official, field: "pattern", value: pattern }], [{ name: one.official, field: "pattern", value: one.changed ? one.pattern : null }], text);

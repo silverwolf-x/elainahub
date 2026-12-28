@@ -7,6 +7,7 @@ mkdir -p dist
 cd ui
 nsh --version
 nsh check
+node ../.github/scripts/i18n.mjs
 nsh build
 # 没有测试文件时 nsh test 会报错退出。
 if [[ -n $(git ls-files -co --exclude-standard -- '*.test.ts' '*.test.tsx') ]]; then

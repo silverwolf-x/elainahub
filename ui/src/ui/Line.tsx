@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { Canvas, type CanvasRenderingContext2D, type JSX, Text, token, View, type ViewRef } from "nsh";
 import { Button as Base } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
@@ -22,7 +23,7 @@ export function Tap(props: { label: string; onPress: () => void; fill?: boolean;
 /** 小图标加数字。chars 是数字占几个字，上下两行给一样的就对得齐。 */
 export function Metric(props: { icon: IconName; label: string; text: string | null; chars?: number; tone?: Tone; iconTone?: Tone }) {
   return (
-    <View accessibilityLabel={`${props.label} ${props.text ?? "没有"}`} class={`shrink-0 flex-row items-center gap-0.75 ${props.text == null ? "opacity-0" : ""}`}>
+    <View accessibilityLabel={`${props.label} ${props.text ?? t("ui.none")}`} class={`shrink-0 flex-row items-center gap-0.75 ${props.text == null ? "opacity-0" : ""}`}>
       <Icon name={props.icon} size="sm" tone={props.iconTone ?? "muted"} />
       <Text class={`truncate text-right text-sm tabular-nums ${TEXT[props.tone ?? "default"]}`} style={props.chars ? { width: Math.ceil(props.chars * 7.2) + 1 } : {}}>{props.text ?? ""}</Text>
     </View>
@@ -91,30 +92,31 @@ export function Section(props: { title: string; note?: string; actions?: JSX.Ele
 
 export interface Change { name: string; before: string | null; after: string | null }
 const kind = (one: Change) => (one.before == null ? "add" : one.after == null ? "gone" : one.before === one.after ? "same" : "changed");
+const WORD = { changed: () => t("ui.changed"), add: () => t("ui.added"), gone: () => t("ui.removed"), same: () => "" };
 const CHANGE = {
-  changed: { word: "改", box: "bg-warning-soft", tone: "yellow" }, add: { word: "加", box: "bg-success-soft", tone: "green" },
-  gone: { word: "删", box: "bg-destructive-soft", tone: "red" }, same: { word: "", box: "", tone: "muted" },
+  changed: { box: "bg-warning-soft", tone: "yellow" }, add: { box: "bg-success-soft", tone: "green" },
+  gone: { box: "bg-destructive-soft", tone: "red" }, same: { box: "", tone: "muted" },
 } as const;
 /** 两边对比：箭头左边是原来的，右边是后来的。左边空是加的，右边空是删的。 */
 export function Changes(props: { title: string; note: string; list: Change[]; empty: string }) {
-  const tally = () => (["changed", "add", "gone"] as const).map((one) => ({ word: CHANGE[one].word, tone: CHANGE[one].tone, count: props.list.filter((item) => kind(item) === one).length })).filter((one) => one.count);
+  const tally = () => (["changed", "add", "gone"] as const).map((one) => ({ one, word: WORD[one](), tone: CHANGE[one].tone, count: props.list.filter((item) => kind(item) === one).length })).filter((one) => one.count);
   return (
     <View class="overflow-hidden rounded-lg border border-border">
       <View class="h-8 flex-row items-center gap-2 border-b border-line bg-head px-2.5">
         <Label text={props.title} size="xs" strong /><Label text={props.note} size="xs" tone="muted" grow />
-        <Each of={tally()} key={(one) => one.word}>{(one) => <Label text={`${one().count} ${one().word}`} size="xs" tone={one().tone} />}</Each>
+        <Each of={tally()} key={(one) => one.one}>{(one) => <Label text={`${one().count} ${one().word}`} size="xs" tone={one().tone} />}</Each>
       </View>
       <Each of={props.list} key={(one) => one.name}>
         {(one) => {
           const look = () => CHANGE[kind(one())];
           return (
             <View class={`flex-row gap-2 px-2.5 py-1 ${look().box}`}>
-              <View class="w-4"><Label text={look().word} size="xs" strong tone={look().tone} /></View>
+              <View class="w-4"><Label text={WORD[kind(one())]()} size="xs" strong tone={look().tone} /></View>
               <View class="w-36"><Label text={one().name} size="xs" mono tone={kind(one()) === "same" ? "muted" : "default"} tip={one().name} /></View>
               <View class="min-w-0 flex-1 flex-row items-start gap-1.5">
                 <If when={kind(one()) !== "same"} else={<Label text={one().after ?? ""} size="xs" mono wrap grow tone="muted" />}>
                   <If when={one().before != null}><Label text={one().before ?? ""} size="xs" mono wrap tone="muted" /></If>
-                  <View class="h-4.5 justify-center"><Icon name="to" size="xs" tone={look().tone} label={look().word} /></View>
+                  <View class="h-4.5 justify-center"><Icon name="to" size="xs" tone={look().tone} label={WORD[kind(one())]()} /></View>
                   <If when={one().after != null}><Label text={one().after ?? ""} size="xs" mono wrap strong /></If>
                 </If>
               </View>

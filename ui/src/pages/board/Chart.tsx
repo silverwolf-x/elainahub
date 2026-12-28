@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { computed, type JSX, Text, View, windowSize } from "nsh";
 import { Amount, ChartPress, Empty } from "../../ui";
 import { type Bucket, buckets, days, metric, openDay, show, valueOf } from "./data";
@@ -6,8 +7,8 @@ function Tip(props: { row: Bucket }) {
   return (
     <>
       <Text class="text-xs font-semibold text-popover-foreground">{props.row.label}</Text>
-      <Line name="花费"><Amount kind="money" int={4} value={props.row.cost} /></Line>
-      <Line name="请求"><Amount kind="count" int={4} value={props.row.requests} /></Line>
+      <Line name={t("board.cost")}><Amount kind="money" int={4} value={props.row.cost} /></Line>
+      <Line name={t("board.requests")}><Amount kind="count" int={4} value={props.row.requests} /></Line>
       <Line name="Token"><Amount kind="tokens" int={4} value={props.row.input + props.row.output} /></Line>
       <Each of={[...(props.row.parts ?? [])].sort((a, b) => valueOf(b[1], metric()) - valueOf(a[1], metric())).slice(0, 6)} key={(one) => one[0]}>{(one) => <Line name={one()[0]}><Text class="text-xs tabular-nums text-popover-foreground">{show(valueOf(one()[1], metric()), metric())}</Text></Line>}</Each>
     </>
@@ -37,7 +38,7 @@ export function Trend() {
   // 手机上只放得下 4 个日期。
   const every = () => Math.max(1, Math.ceil(buckets().length / (windowSize().width < 760 ? 4 : 7)));
   return (
-    <If when={buckets().some((one) => valueOf(one, metric()) > 0)} else={<Empty icon="board" title={metric() === "cost" ? "这段时间没有花费" : "这段时间没有请求"} />}>
+    <If when={buckets().some((one) => valueOf(one, metric()) > 0)} else={<Empty icon="board" title={metric() === "cost" ? t("board.no_cost") : t("board.no_requests")} />}>
     <View class="min-h-60 flex-1 gap-1 p-4">
       <View class="flex-1 flex-row gap-2">
         <View class="w-16 items-end justify-between">
@@ -57,7 +58,7 @@ export function Trend() {
         <Each of={buckets()} key={(one) => one.label}>{(one, at) => <View class="min-w-0 flex-1 items-end overflow-visible"><Text class="text-xs text-muted-foreground">{(buckets().length - 1 - at()) % every() === 0 ? one().label : ""}</Text></View>}</Each>
       </View>
       <View class="ml-18 flex-row flex-wrap gap-x-3">
-        <Each of={[...leaders().map((name, at) => ({ name, at })), { name: "其他", at: LAYERS.length - 1 }]} key={(one) => one.name}>{(one) => <View class="flex-row items-center gap-1"><View class={`size-2 rounded-sm ${LAYERS[one().at]}`} /><Text class="text-xs text-muted-foreground">{one().name}</Text></View>}</Each>
+        <Each of={[...leaders().map((name, at) => ({ name, at })), { name: t("board.other"), at: LAYERS.length - 1 }]} key={(one) => one.name}>{(one) => <View class="flex-row items-center gap-1"><View class={`size-2 rounded-sm ${LAYERS[one().at]}`} /><Text class="text-xs text-muted-foreground">{one().name}</Text></View>}</Each>
       </View>
     </View>
     </If>
@@ -69,9 +70,9 @@ const SHADE = ["bg-track", "bg-info opacity-25", "bg-info opacity-50", "bg-info 
 export function Legend() {
   return (
     <View class="flex-row items-center gap-1">
-      <Text class="text-xs text-muted-foreground">少</Text>
+      <Text class="text-xs text-muted-foreground">{t("board.less")}</Text>
       <Each of={SHADE} key={(one) => one}>{(one) => <View class={`size-3.25 rounded-sm ${one()}`} />}</Each>
-      <Text class="text-xs text-muted-foreground">多</Text>
+      <Text class="text-xs text-muted-foreground">{t("board.more")}</Text>
     </View>
   );
 }

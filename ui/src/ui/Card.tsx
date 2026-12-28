@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { type JSX, Text, View } from "nsh";
 import { Icon, type IconName } from "./Icon";
 import { SIZE, SOLID } from "./tokens";
@@ -44,7 +45,7 @@ export function Bar(props: { value: number; label: string; tone?: keyof typeof S
 export function Dots(props: { recent: boolean[] }) {
   const cells = () => Array.from({ length: 12 }, (_, at) => props.recent.slice(-12)[at - 12 + Math.min(12, props.recent.length)]);
   return (
-    <View role="image" accessibilityLabel={`最近 ${Math.min(12, props.recent.length)} 次，失败 ${props.recent.slice(-12).filter((ok) => !ok).length} 次`} class="flex-row gap-0.5">
+    <View role="image" accessibilityLabel={t("ui.recent", { n: Math.min(12, props.recent.length), failed: props.recent.slice(-12).filter((ok) => !ok).length })} class="flex-row gap-0.5">
       <Each of={cells()} key={(_, at) => at}>
         {(ok) => <View class={`h-3.5 w-1 rounded-full ${ok() === undefined ? "bg-track" : ok() ? "bg-dot-ok" : "bg-dot-bad"}`} />}
       </Each>
