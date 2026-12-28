@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
 import { effect, signal, untracked, View, type ViewRef, windowSize } from "nsh";
-import { type Detail as Full, getRequest, type Row, say, type Try, why } from "../../api";
+import { type Detail as Full, getRequest, inputOf, rateOf, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, IconButton, Label, Pill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, StreamPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
-import { brandOf, cacheRate, converted, errorText, inputTotal, RESULT, short, speedOf, Status, tagsOf, used } from "./cells";
+import { brandOf, converted, errorText, RESULT, short, speedOf, Status, tagsOf, used } from "./cells";
 import { all, open, opened, openSession, type Part, rows, session } from "./state";
 
 const COMPACTED = { get prompt() { return t("requests.by_client"); }, get remote() { return t("requests.by_vendor"); }, get inline() { return t("requests.by_vendor_inline"); } };
@@ -89,7 +89,7 @@ export function Detail() {
               return (
               <View class="border-b border-line"><View class="h-8 flex-row items-center gap-2"><Label text={String(one().seq)} size="xs" tone="muted" />
                 <View class="w-14"><StateMark icon={look().icon} tone={look().tone} text={one().status ? String(one().status) : t("requests.no_reply")} /></View>
-                <Label grow text={[one().channel, one().account].filter(Boolean).join(" · ")} /><Pill text={say(one().why)} tip={t("requests.why_picked")} /><Amount kind="time" digits={1} int={3} value={one().duration_ms} /></View>
+                <Label grow text={[one().channel, one().account].filter(Boolean).join(" · ")} /><Pill text={say(one().why)} tip={t("requests.why_picked")} /><Amount kind="time" digits={1} value={one().duration_ms} /></View>
                 <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If></View>
               );
             }}</Each>
@@ -101,15 +101,15 @@ export function Detail() {
             <If when={used(full())} else={<Label tone="muted" text={t("requests.no_usage")} />}>
               <Each of={full().bill} key={(bill) => bill.seq}>{(bill) => (
                 <View><If when={full().bill.length > 1}><Label size="xs" strong text={t("requests.attempt_n", { n: bill().seq })} /></If>
-                  <Each of={bill().lines} key={(one) => one.kind}>{(one) => <View class={windowSize().width < 760 ? "border-b border-line py-1" : "h-8 flex-row items-center border-b border-line"}><View class={windowSize().width < 760 ? "" : "min-w-0 flex-1 flex-row"}><Label grow={windowSize().width >= 760} text={LINES[one().kind]} /></View><View class="flex-row items-center"><View class={windowSize().width < 760 ? "min-w-0 flex-1" : "w-24 items-end"}><Label text={T.count(one().tokens)} /></View><View class="w-28 items-end"><Label tone="muted" text={T.price(one().per_million)} /></View><View class="w-28 items-end"><Amount kind="money" digits={4} int={3} value={one().usd} /></View></View></View>}</Each>
-                  <If when={!bill().lines.length && bill().usd != null}><View class="h-8 flex-row items-center border-b border-line"><Label grow text={t("common.cost")} /><Amount kind="money" digits={4} int={3} value={bill().usd} /></View></If>
+                  <Each of={bill().lines} key={(one) => one.kind}>{(one) => <View class={windowSize().width < 760 ? "border-b border-line py-1" : "h-8 flex-row items-center border-b border-line"}><View class={windowSize().width < 760 ? "" : "min-w-0 flex-1 flex-row"}><Label grow={windowSize().width >= 760} text={LINES[one().kind]} /></View><View class="flex-row items-center"><View class={windowSize().width < 760 ? "min-w-0 flex-1" : "w-24 items-end"}><Label text={T.count(one().tokens)} /></View><View class="w-28 items-end"><Label tone="muted" text={T.price(one().per_million)} /></View><View class="w-28 items-end"><Amount kind="money" digits={4} value={one().usd} /></View></View></View>}</Each>
+                  <If when={!bill().lines.length && bill().usd != null}><View class="h-8 flex-row items-center border-b border-line"><Label grow text={t("common.cost")} /><Amount kind="money" digits={4} value={bill().usd} /></View></If>
                   <If when={STATE[bill().state]}><Label size="xs" tone="yellow" wrap text={STATE[bill().state]!} /></If>
                   <If when={bill().source}><Label size="xs" tone="muted" wrap text={t("requests.price_source", { source: bill().source === "manual" ? t("requests.price_manual") : t("requests.price_table", { date: bill().source }) })} /></If>
                   <If when={bill().note.length}><Label size="xs" tone="muted" wrap text={bill().note.map(say).join(" · ")} /></If></View>
               )}</Each>
               <If when={full().usage.reasoning}><Label size="xs" tone="muted" text={t("requests.of_reasoning", { n: T.count(full().usage.reasoning) })} /></If>
-              <If when={cacheRate(full()) != null}><View class="h-6 flex-row items-center"><Label grow text={t("requests.rate_of", { n: T.count(inputTotal(full())) })} /><Label strong tone={T.level.cache(cacheRate(full()) ?? 0)} text={T.percent(cacheRate(full()) ?? 0, 1)} /></View></If>
-              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<Pill text={full().cost_pending ? t("requests.still_pricing") : t("common.unpriced")} tone="yellow" />}><Amount kind="money" digits={4} int={3} strong value={full().cost_usd} /></If></View>
+              <If when={rateOf(full().usage) != null}><View class="h-6 flex-row items-center"><Label grow text={t("requests.rate_of", { n: T.count(inputOf(full().usage)) })} /><Label strong tone={T.level.cache(rateOf(full().usage) ?? 0)} text={T.percent(rateOf(full().usage) ?? 0, 1)} /></View></If>
+              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<Pill text={t("common.unpriced")} tone="yellow" />}><Amount kind="money" digits={4} strong value={full().cost_usd} /></If></View>
             </If>
           </Section>
         </>

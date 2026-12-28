@@ -29,20 +29,14 @@ export function cash(n: number) {
   return size >= 1e6 ? tokens(n) : size >= 1e4 ? `${(n / 1e3).toFixed(1)}K` : group(n, size >= 1000 ? 0 : 2);
 }
 
-/** token 数：K、M、B。0.9995 让 999.95K 直接写成 1.00M。 */
-export function tokens(n: number) {
-  for (const [size, unit] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) {
-    if (n >= size * 0.9995) {
-      const value = n / size;
-      return value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2) + unit;
-    }
-  }
-  return String(Math.round(n));
-}
+const joined = (one: AmountParts) => one.sign + one.int + one.frac + one.unit;
+/** token 数：K、M、B，和表格里的数字同一种写法。 */
+export const tokens = (n: number, digits?: number) => joined(parts("tokens", n, digits));
 
 export const price = (perMillion: number) => `$${perMillion.toFixed(2)}/M`;
 export const percent = (ratio: number, digits = 0) => `${(ratio * 100).toFixed(digits)}%`;
-export const speed = (n: number) => `${n.toFixed(n >= 100 ? 0 : 1)} t/s`;
+/** 过千写成 3.6K，窄列里才放得下。 */
+export const speed = (n: number) => `${n >= 1e5 ? `${Math.round(n / 1e3)}K` : n >= 999.5 ? `${(n / 1e3).toFixed(1)}K` : n.toFixed(n >= 100 ? 0 : 1)} t/s`;
 
 export function duration(ms: number) {
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -83,13 +77,11 @@ export function date(at: number) {
   return `${two(day.getMonth() + 1)}-${two(day.getDate())}`;
 }
 
-// 分档照 AxonHub 的默认值：缓存率 50/80/90/95，首字 3/5/10/20 秒，速度 10/20/60/100。
-const LEVEL = ["red", "yellow", "default", "blue", "green"] as const;
-const tier = (value: number, cuts: number[]) => LEVEL[cuts.filter((cut) => value >= cut).length];
+// 只给差的上色，正常的不上，不然整列花花绿绿。界限取 AxonHub 默认分档里最低的两档。
 export const level = {
-  cache: (ratio: number) => tier(ratio * 100, [50, 80, 90, 95]),
-  speed: (value: number) => tier(value, [10, 20, 60, 100]),
-  first: (ms: number) => tier(-ms, [-20000, -10000, -5000, -3000]),
+  cache: (ratio: number) => (ratio < 0.5 ? "yellow" : "default"),
+  speed: (value: number) => (value < 10 ? "red" : value < 20 ? "yellow" : "default"),
+  first: (ms: number) => (ms >= 20000 ? "red" : ms >= 10000 ? "yellow" : "default"),
 };
 
 export type AmountKind = "money" | "price" | "tokens" | "count" | "time" | "percent" | "ratio" | "speed";

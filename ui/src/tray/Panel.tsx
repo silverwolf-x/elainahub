@@ -1,8 +1,10 @@
 import { cleanup, Scroll, signal, Text, View } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, call, configure, Failure, followHello, listen, listRequests, locked, online, restore, type AccountKind, type Banner, type Row, type Said, say, type Stats, why } from "../api";
+import { adminToken, call, configure, firstOf, followHello, getTotals, inputOf, listen, listRequests, locked, online, rateOf, restore, type AccountKind, type Banner, type Row, type Said, say, type Totals, why } from "../api";
+import { paced } from "../pace";
 import { followPlugins } from "../pages/plugins/data";
+import { midnight } from "../span";
 import { accountName, count, duration, list, money, percent, tokens, until } from "../text";
 import { Bar, Button, Card, CopyButton, Icon, IconButton, Label, type StatItem, Stats as Numbers, StateMark, complain, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
@@ -22,7 +24,7 @@ interface State {
   plugins: { id: string; enabled: boolean; stopped: Said | null }[];
 }
 interface Guard { account_id: number; state: string; still_used: boolean }
-interface Shown { state: State; guard: Guard[]; recent: Row[]; stats: Stats }
+interface Shown { state: State; guard: Guard[]; recent: Row[]; totals: Totals }
 
 const SLOTS = 3;
 /** 额度用掉这么多就提醒，千分之几。 */
@@ -39,40 +41,23 @@ async function enter() {
 }
 
 async function load() {
-  const midnight = new Date().setHours(0, 0, 0, 0);
-  const [state, recent, today] = await Promise.all([
-    call<State>("GET", "state"),
-    listRequests({ limit: 5 }),
-    listRequests({ limit: 1, since: midnight, stats: "1" }),
-  ]);
-  const watched = state.plugins.some((one) => one.id === "codex-guard" && one.enabled && !one.stopped);
-  const guard = watched ? (await call<{ items: Guard[] }>("GET", "guard")).items : [];
-  if (!today.stats) throw new Failure(t("panel.no_totals"), "bad_json", 200);
-  shown.set({ state, guard, recent: recent.items, stats: today.stats });
+  try {
+    const [state, recent, totals] = await Promise.all([call<State>("GET", "state"), listRequests({ limit: 5 }), getTotals({ since: midnight(), origin: "external" })]);
+    const watched = state.plugins.some((one) => one.id === "codex-guard" && one.enabled && !one.stopped);
+    const guard = watched ? (await call<{ items: Guard[] }>("GET", "guard")).items : [];
+    shown.set({ state, guard, recent, totals });
+    problem.set("");
+  } catch (error) {
+    problem.set(why(error));
+  }
 }
 
-/** 有变化才取，一秒最多一次。取的时候又变了，取完再取一次。 */
+/** 有变化才取，一秒最多一次。 */
 function follow() {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let busy = false;
-  let again = false;
-  const run = async () => {
-    timer = undefined;
-    if (busy) { again = true; return; }
-    busy = true;
-    try {
-      await load();
-      problem.set("");
-    } catch (error) {
-      problem.set(why(error));
-    }
-    busy = false;
-    if (again) { again = false; later(); }
-  };
-  const later = () => { timer ??= setTimeout(() => void run(), shown() ? 1000 : 0); };
-  later(); // 推送没连上也要有数据
-  const stop = listen(later);
-  return () => { clearTimeout(timer); stop(); };
+  const fresh = paced(load, 1000);
+  fresh.later(); // 推送没连上也要有数据
+  const stop = listen(fresh.later);
+  return () => { stop(); fresh.stop(); };
 }
 
 /** 交给主程序做：打开浏览器，或者整个退出。 */
@@ -102,14 +87,15 @@ function attention({ state, guard }: Shown) {
   return found.sort((a, b) => a.rank - b.rank).slice(0, SLOTS);
 }
 
-function today({ stats }: Shown): StatItem[] {
+function today({ totals: now }: Shown): StatItem[] {
   const note = (text: string, tone: "muted" | "red" = "muted") => <Label text={text} size="xs" tone={tone} />;
-  const { usage } = stats;
+  const rate = rateOf(now.usage);
+  const first = firstOf(now);
   return [
-    { key: "cost", label: t("panel.cost_today"), icon: "cost", value: !stats.count ? "—" : stats.cost_usd == null ? t("panel.unpriced") : money(stats.cost_usd), note: note(stats.cost_unknown ? t("panel.unpriced_n", { n: count(stats.cost_unknown) }) : "") },
-    { key: "count", label: t("nav.requests"), icon: "requests", value: count(stats.count), note: note(stats.failed ? t("panel.failed_n", { n: count(stats.failed) }) : t("common.no_failures"), stats.failed ? "red" : "muted") },
-    { key: "tokens", label: t("common.tokens"), icon: "input", value: tokens(usage.input + usage.cache_read + usage.cache_write + usage.output), note: note(stats.cache_rate == null ? "" : t("panel.cache", { rate: percent(stats.cache_rate) })) },
-    { key: "first", label: t("common.ttft"), icon: "output", value: stats.ttft_ms == null ? "—" : duration(stats.ttft_ms) },
+    { key: "cost", label: t("panel.cost_today"), icon: "cost", value: !now.count ? "–" : now.cost_usd == null ? t("panel.unpriced") : money(now.cost_usd), note: note(now.cost_unknown ? t("panel.unpriced_n", { n: count(now.cost_unknown) }) : "") },
+    { key: "count", label: t("nav.requests"), icon: "requests", value: count(now.count), note: note(now.failed ? t("panel.failed_n", { n: count(now.failed) }) : t("common.no_failures"), now.failed ? "red" : "muted") },
+    { key: "tokens", label: t("common.tokens"), icon: "tokens", value: tokens(inputOf(now.usage) + now.usage.output), note: note(rate == null ? "" : t("panel.cache", { rate: percent(rate) })) },
+    { key: "first", label: t("common.ttft"), icon: "firstToken", value: first == null ? "–" : duration(first) },
   ];
 }
 

@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { signal, View, windowSize } from "nsh";
-import type { Channel } from "../../api";
+import { type Channel, firstOf, paceOf, rateOf } from "../../api";
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, Card, Icon, IconButton, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, Tap, TextField } from "../../ui";
@@ -19,8 +19,9 @@ const split = (text: string) => { const [, value = text, unit = ""] = /^([\d.]+)
 
 function numbers(channel: Channel): StatItem[] {
   const now = today().channel.get(String(channel.id));
-  const input = now ? now.usage.input + now.usage.cache_read + now.usage.cache_write : 0;
-  const rate = now && input ? now.usage.cache_read / input : null;
+  const rate = now ? rateOf(now.usage) : null;
+  const first = now ? firstOf(now) : null;
+  const pace = now ? paceOf(now) : null;
   const none = { value: "–", tone: "faint" as const };
   const good = usable(channel.accounts).length;
   return [
@@ -28,7 +29,7 @@ function numbers(channel: Channel): StatItem[] {
     { key: "cost", label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
       note: now?.unpriced ? <Tap label={t("common.see_unpriced")} onPress={() => { go("requests"); setQuery({ channel: String(channel.id), unpriced: "1" }); }}><Mini icon="warn" tone="yellow" text={T.count(now.unpriced)} tip={t("common.unpriced_n", { n: now.unpriced })} /></Tap> : undefined },
     { key: "rate", label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },
-    { key: "first", label: t("common.ttft"), icon: "firstToken", ...(now?.ttft_ms == null ? none : { ...split(T.duration(now.ttft_ms)), tone: T.level.first(now.ttft_ms) }), note: now?.tokens_per_s != null ? <Mini icon="speed" text={T.speed(now.tokens_per_s)} tip={t("channels.speed")} /> : undefined },
+    { key: "first", label: t("common.ttft"), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: pace != null ? <Mini icon="speed" text={T.speed(pace)} tip={t("channels.speed")} /> : undefined },
     { key: "ok", label: t("channels.usable_accounts"), icon: "account", value: String(good), unit: `/${channel.accounts.length}`, tone: good ? undefined : "red", note: channel.accounts.length ? <View class="flex-1"><Fleet accounts={channel.accounts} /></View> : undefined },
     ...windowsOf(channel.accounts).slice(0, 3).flatMap((label): StatItem[] => {
       const one = gaugeOf(channel.accounts, label);

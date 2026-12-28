@@ -153,7 +153,7 @@ impl<'a> Known<'a> {
     }
 
     fn found_in(&self, text: &str) -> bool {
-        mask::appears(text, self.given.iter().map(String::as_str)) || self.secrets.found_in(text)
+        mask::appears(text, &self.given) || self.secrets.found_in(text)
     }
 
     fn header(&self, name: &str, raw: &[u8], side: Side) -> String {

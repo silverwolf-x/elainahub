@@ -123,7 +123,7 @@ pub struct RequestView {
     pub stream: bool,
     pub aborted: bool,
     pub gw_us: u32,
-    /// 首字用了多久。没等到内容时为空。
+    /// 首字用了多久。没等到内容、或不是流式的为空。
     pub ttft_ms: Option<u32>,
     pub duration_ms: u32,
     pub usage: Usage,
@@ -163,8 +163,6 @@ pub struct RequestView {
     /// 官方价折合多少美元，由 `cost` 填。没算出来时为空。
     pub cost_usd: Option<f64>,
     pub cost_state: CostState,
-    /// 有尝试出错没算成、等着补算。
-    pub cost_pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -850,18 +848,36 @@ pub struct TryView {
     pub protocol: Option<Protocol>,
 }
 
+/// 请求列表按哪一列排。没有数的总是在最后。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestSort {
+    #[default]
+    Time,
+    /// 全部输入，含缓存。
+    Input,
+    Output,
+    CacheRate,
+    Cost,
+    Duration,
+    Ttft,
+}
+
 /// 请求页的全部筛选条件，都要满足。`None` 和空的表示不限。
 #[derive(Clone, Default, Debug)]
 pub struct RequestQuery {
     pub limit: usize,
-    /// 只要编号比它小的，用来翻页。
-    pub before: Option<u64>,
+    pub sort: RequestSort,
+    /// 从小到大、从旧到新。
+    pub asc: bool,
+    /// 上一页最后那条的编号，从它后面接着取。
+    pub after: Option<u64>,
     pub channel: Option<u32>,
     pub account: Option<u32>,
     /// 客户端程序。
     pub client: Option<String>,
-    /// 客户端要的模型名，要完全一样。
-    pub model: Option<String>,
+    /// 客户端要的或发给上游的是其中一个就算，要完全一样。
+    pub models: Vec<String>,
     /// 是其中一种就算。编号见 `elaina_plugin::outcome`。
     pub outcomes: Vec<u8>,
     /// 谁发的，写法同 `Origin::name`；`external` 是除网关自己发的（probe、hidden、test）外全部。
@@ -880,9 +896,9 @@ pub struct RequestQuery {
     pub class: Option<u8>,
     /// 访问密钥的编号。
     pub key: Option<String>,
-    /// 模型名或错误里含这一段就算，不分大小写（只折叠英文字母）。
+    /// 模型、渠道、账号的名字或报错里有这一段，会话编号以它开头，或就是这个请求编号。不分英文字母的大小写。
     pub q: Option<String>,
-    /// 只要该计价却没有价钱的，口径同 `RequestTotals::cost_unknown`。
+    /// 只要没算出价钱的，口径同 `RequestTotals::cost_unknown`。
     pub unpriced: bool,
 }
 
@@ -893,18 +909,18 @@ pub struct RequestTotals {
     /// 口径和小时汇总的 `errors` 相同。
     pub failed: u64,
     pub usage: Usage,
-    /// 缓存读占全部输入的比例，0 到 1。没有输入时为空。
-    pub cache_rate: Option<f64>,
     /// 算得出的那些加起来。一次都没算出来，或没有开计价时为空。
     pub cost_usd: Option<f64>,
-    /// 该计价却没有价钱的请求数。没有开计价时为空。
+    /// 没算出价钱的请求数。没有开计价时为空。
     pub cost_unknown: Option<u64>,
     /// 压缩了几次，含边答边压的。
     pub compactions: u64,
     /// 压缩花的钱。边答边压的算整个请求的。什么时候为空同 `cost_usd`。
     pub compaction_cost_usd: Option<f64>,
-    pub ttft_ms: Option<u32>,
-    pub duration_ms: Option<u32>,
+    /// 给和、次数，不给平均：界面还要把正在来的请求合进去。
+    pub ttft_sum_ms: u64,
+    pub ttft_n: u64,
+    pub duration_sum_ms: u64,
     /// 最早和最晚一条的开始时间。
     pub first_ms: Option<i64>,
     pub last_ms: Option<i64>,
@@ -943,19 +959,18 @@ pub enum UsageBy {
     Account,
     /// 接入密钥。
     Key,
-    /// 客户端用的接口。花费表里没有这一列，这样分没有花费。
+    /// 客户端用的接口。
     Protocol,
 }
 
 impl UsageBy {
-    /// 分组的列和名字，`usage_hourly` 和 `ft_cost_hourly` 都用它，两边才对得上。
+    /// 分组的列和名字。
     pub(crate) fn columns(self) -> (&'static str, &'static str) {
         match self {
             UsageBy::Hour => ("hour * 3600000", "NULL"),
             UsageBy::Model => ("model", "NULL"),
             UsageBy::HourModel => ("hour * 3600000", "model"),
-            // 汇总表的 `client` 列存的是接入密钥。
-            UsageBy::Key => ("client", "NULL"),
+            UsageBy::Key => ("key", "NULL"),
             // 数字是 `Protocol` 的编号。
             UsageBy::Protocol => (
                 "CASE protocol WHEN 0 THEN 'chat' WHEN 1 THEN 'responses' WHEN 2 THEN 'messages' ELSE 'gemini' END",
@@ -999,22 +1014,18 @@ pub struct UsageRow {
     /// 渠道和账号的名字，其余为空。
     pub name: String,
     pub requests: u64,
-    /// 没成功的次数，不含网关自己发的检测和测试。
+    /// 没成功的次数。
     pub errors: u64,
-    /// `requests` 里网关自己发的检测和测试次数。算成功率时从分母里扣掉。
-    pub probes: u64,
-    /// 其中只剩用量、没有明细的请求。
-    pub no_detail: u64,
     pub usage: Usage,
-    /// 首字平均毫秒。没有数据时为空。
-    pub ttft_ms: Option<u32>,
-    /// 首字之后每秒输出多少 token。没有数据时为空。
-    pub tokens_per_s: Option<f64>,
-    /// 网关自身耗时平均微秒。
-    pub gw_us: Option<u32>,
-    /// 官方价折合多少美元，由 `cost` 填。一次都没算出来时为空。
+    /// 首字毫秒数的和、有首字的次数。只算流式的。给和、次数，几行才能合成一个平均。
+    pub ttft_sum_ms: u64,
+    pub ttft_n: u64,
+    /// 首字之后的毫秒数，和这段时间里输出的 token。
+    pub gen_ms: u64,
+    pub gen_tokens: u64,
+    /// 官方价折合多少美元。一次都没算出来，或没有开计价时为空。
     pub cost_usd: Option<f64>,
-    /// 没算出价钱的次数。没有花费数据时为空。
+    /// 没算出价钱的次数。没有开计价时为空。
     pub unpriced: Option<u64>,
 }
 

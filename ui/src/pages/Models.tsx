@@ -52,7 +52,6 @@ const chosen = computed(() => rows().filter((one) => marked().has(one.official))
 const pick = (names: string[], on: boolean) => picked.set(pickAll(picked(), names, on));
 const channelNames = (ids: number[]) => [...new Set(ids)].map((id) => data()?.channels.find((one) => one.id === id)?.name ?? t("models.channel_n", { id: id })).join(t("models.sep"));
 /** 整页价格的整数位一样宽，小数点才对得齐。 */
-const whole = computed(() => Math.max(1, ...rows().flatMap((one) => KEYS.map(([key]) => String(Math.floor(prices()?.models[one.official]?.[key] ?? 0)).length))));
 
 /** 顶栏右边：添加模型。 */
 export const ModelsHead = () => <Button text={t("models.add")} icon="plus" variant="primary" onPress={() => adding.set(true)} />;
@@ -112,7 +111,7 @@ function Row(props: { one: Official }) {
         <If when={wide()}><Caps about={props.one.about} /><Context about={props.one.about} /></If>
         <View class="flex-row items-center justify-end gap-1 md:w-28"><Marks list={marks(price())} /></View>
         <If when={!compact()}>
-          <If when={price() || !prices()} else={<View class="w-96 items-end">{none()}</View>}><View class="flex-row"><Prices rate={price()} int={whole()} /></View></If>
+          <If when={price() || !prices()} else={<View class="w-96 items-end">{none()}</View>}><View class="flex-row"><Prices rate={price()} /></View></If>
         </If>
         <View class="w-12 items-end"><Switch label={t("common.enable_name", { name: props.one.official })} on={props.one.enabled} onChange={(on) => void turn(named([props.one]), on)} /></View>
       </View>
@@ -122,7 +121,7 @@ function Row(props: { one: Official }) {
       <If when={compact()}>
         <View class="min-h-5 flex-row flex-wrap items-center pl-6">
           <If when={price()} else={none()}>
-            <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class={`${narrow() ? "w-1/2" : "w-1/4"} flex-row items-center justify-between pr-4`}><Label size="xs" tone="muted" text={t(key()[1])} /><Amount kind="price" digits={3} int={whole()} value={price()?.[key()[0]]} /></View>}</Each>
+            <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class={`${narrow() ? "w-1/2" : "w-1/4"} flex-row items-center justify-between pr-4`}><Label size="xs" tone="muted" text={t(key()[1])} /><Amount kind="price" digits={3} value={price()?.[key()[0]]} /></View>}</Each>
           </If>
         </View>
       </If>

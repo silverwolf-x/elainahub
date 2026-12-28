@@ -17,7 +17,7 @@ export const able = (about: About | null | undefined, key: Ability | "think") =>
 export const toggleCan = (key: Ability | "think") => canFilter.set(canFilter() === key ? null : key);
 
 /** 1.00M 写成 1M，272K 原样。 */
-const size = (n: number | null | undefined) => (n == null ? "–" : T.tokens(n).replace(/\.0+(?=[BMK])|(\.\d*?[1-9])0+(?=[BMK])/, "$1"));
+const size = (n: number | null | undefined) => (n == null ? "–" : T.tokens(n, 2).replace(/\.0+(?=[BMK])|(\.\d*?[1-9])0+(?=[BMK])/, "$1"));
 
 /** 四个图标各占一格，上下行对齐；价表没写的画淡，点不了。 */
 export function Caps(props: { about: About | null | undefined }) {
