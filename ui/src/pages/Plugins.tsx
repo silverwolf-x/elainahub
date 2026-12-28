@@ -1,6 +1,6 @@
 import { effect, signal, untracked, View, windowSize } from "nsh";
 import { t, type TranslationKey } from "nsh/i18n";
-import { call, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, type BoardAccount } from "../api";
+import { call, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, getState } from "../api";
 import * as T from "../text";
 import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, IconButton, Label, Pill, SearchField, Section, Segmented, Select, Switch, toast, complain } from "../ui";
 import { readViews, type ViewGot, ViewList } from "./plugins/Views";
@@ -23,7 +23,7 @@ const ask = signal<{ title: string; text: string; action: string; run: () => Pro
 const path = (id: string) => "plugins/" + encodeURIComponent(id);
 async function load() {
   try {
-    const [list, state] = await Promise.all([call<PluginList>("GET", "plugins"), call<{ revision: number; channels: { name: string; accounts: BoardAccount[] }[] }>("GET", "state")]);
+    const [list, state] = await Promise.all([call<PluginList>("GET", "plugins"), getState()]);
     register(list.items);
     listing.set(list);
     revision.set(state.revision);

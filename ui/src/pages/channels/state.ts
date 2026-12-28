@@ -1,7 +1,9 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
 import { type Account, call, type Channel, configureServer, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type UsageRow, usageSince, type Verdict, why } from "../../api";
+import { paced } from "../../pace";
 import { route } from "../../shell/routes";
+import { midnight } from "../../span";
 import { complain, toast } from "../../ui";
 
 /** 服务器给的全部渠道，先后就是选路的先后。 */
@@ -76,11 +78,11 @@ const index = (rows: UsageRow[]) => new Map(rows.map((row) => [row.key, row]));
 /** 一个账号时网关记得最近几次；多个账号的先后只有请求记录里有。 */
 export const recentOf = (channel: Channel) => (channel.accounts.length === 1 ? channel.accounts[0].recent : recents().get(channel.id) ?? []);
 export async function loadToday() {
-  const from = new Date().setHours(0, 0, 0, 0);
+  const from = midnight();
   try {
-    const [channel, account, page] = await Promise.all([usageSince("upstream", from), usageSince("account", from), listRequests({ limit: 300 })]);
+    const [channel, account, rows] = await Promise.all([usageSince("upstream", from), usageSince("account", from), listRequests({ limit: 300 })]);
     const seen = new Map<number, boolean[]>();
-    for (const row of page.items) {
+    for (const row of rows) {
       const list = seen.get(row.channel_id) ?? [];
       if (list.length < 12 && row.result !== "canceled") seen.set(row.channel_id, [row.result === "ok", ...list]);
     }
@@ -94,18 +96,20 @@ let later: ReturnType<typeof setTimeout> | undefined;
 function reload() {
   later ??= setTimeout(() => { later = undefined; void load(); }, 500);
 }
-let due: ReturnType<typeof setTimeout> | undefined;
-/** 一秒内只取一次。 */
-function soon() {
-  due ??= setTimeout(() => { due = undefined; void loadToday(); }, 1000);
-}
-export function hear(event: string, data: unknown) {
-  if (event === "open") { void load(); void loadToday(); }
+const numbers = paced(loadToday, 1000);
+/** 渠道和账号自己的变化，看板也听。 */
+export function follow(event: string, data: unknown) {
+  if (event === "open") void load();
   else if (event === "config") reload();
   else if (event === "account") {
     const now = data as Account & { channel_id: number };
     all.update((list) => list.map((one) => (one.id === now.channel_id ? { ...one, accounts: one.accounts.map((account) => (account.id === now.id ? now : account)) } : one)));
-  } else if (event === "request" || event === "totals" || event === "costs") soon();
+  }
+}
+/** 渠道页听的，多了今天的用量。 */
+export function hear(event: string, data: unknown) {
+  follow(event, data);
+  if (["open", "request", "totals", "costs"].includes(event)) numbers.later();
 }
 
 /** 按 key 分组，组内先后不变。O(n)。 */

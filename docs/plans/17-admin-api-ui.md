@@ -21,7 +21,7 @@
 | `POST /api/upstreams/{id}/login` → `GET`/`DELETE /api/login/{ticket}`、`POST .../callback` | 开始、查进度、取消、粘贴网址。回 `LoginStatus` |
 | `DELETE /api/accounts/{id}`、`POST .../reset`、`.../refresh`、`.../usage` | 删除、清冷却、刷新令牌、查额度 |
 | `POST /api/clients`、`DELETE`、`GET /api/clients/{id}/key` | 客户端密钥 |
-| `GET /api/requests?before=&upstream=&model=&outcome=`、`GET /api/requests/{id}` | 列表；详情含每次尝试和各插件视图 |
+| `GET /api/requests?sort=&after=&…`、`/totals`、`/values`、`/{id}` | 列表、合计、筛选菜单的值；详情含每次尝试和各插件视图。参数见 [plans/101](101-requests-board.md) |
 | `GET /api/live` | SSE：新请求、账号状态变化、横幅。界面不轮询。订上事件后才读 `state`，中间的变化不会漏；标签页隐藏 5 秒就放开事件连接（浏览器对一个主机最多 6 条），切回来时补读 |
 | `GET /api/usage?by=hour\|model\|upstream\|account\|client`、`GET /api/compare?window=` | 汇总 |
 | `GET /api/plugins`、`POST /api/plugins/{id}/enable`（外部的带 `sha256`）、`/disable`、`/action/{name}`、`DELETE` | 插件（卡 01） |

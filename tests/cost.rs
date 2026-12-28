@@ -1,5 +1,6 @@
 //! 四种协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
 #![cfg(feature = "cost")]
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -21,8 +22,8 @@ use elainahub::store::parse::{Parsed, parse};
 use elainahub::store::redact::HeaderRules;
 use elainahub::store::sqlite::{Db, DbError};
 use elainahub::types::{
-    CompactKind, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestState, StorageConfig, Transport, Try, Usage, UsageBy,
-    UsageState,
+    CompactKind, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestSort, RequestState, RequestView, StorageConfig,
+    Transport, Try, Usage, UsageBy, UsageState,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -436,26 +437,29 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     }
     let costs = db.rows("SELECT cost_nano FROM ft_cost ORDER BY time_ms", &[], |r| r.int(0)).expect("costs");
     assert_eq!(costs, samples.map(|(_, nano)| nano));
-    let hourly = |column: &str| db.int(&format!("SELECT sum({column}) FROM ft_cost_hourly"), &[]).expect("hourly");
+    let kept = || {
+        let sum = |sql: &str| db.int(&format!("SELECT {sql} FROM ft_cost"), &[]).expect("sum");
+        (sum("count(*)"), sum("sum(cost_nano)"))
+    };
     let total: i64 = costs.iter().sum();
-    assert_eq!((hourly("n"), hourly("cost_nano")), (4, total));
+    assert_eq!(kept(), (4, total));
 
     // 查不到价是未知，不是 0。
     save(&parse(record(9, "nobody-knows-this", samples[0].0, &plugins), &secrets, &rules));
-    assert_eq!(db.int("SELECT count(*) FROM ft_cost WHERE cost_nano IS NULL", &[]).expect("null"), 1);
-    assert_eq!((hourly("n_unpriced"), hourly("cost_nano")), (1, total));
+    assert_eq!(db.int("SELECT count(*) FROM ft_cost WHERE cost_nano IS NULL AND state = 2", &[]).expect("null"), 1);
+    assert_eq!(kept(), (5, total));
 
-    // 一批没提交成会整批回滚，再写一次。明细和汇总都只能算一次：又是 2670。
+    // 一批没提交成会整批回滚，再写一次。只能算一次：又是 2670。
     let again = parse(record(10, "by-hand", samples[0].0, &plugins), &secrets, &rules);
     let failed = db.transaction(|tx| {
         assert!(plugins.record(&again, tx).errors.is_empty());
         Err::<(), _>(DbError::new(13, Said::new("error.detail").with("detail", "磁盘满")))
     });
     assert!(failed.is_err());
-    assert_eq!((hourly("n"), hourly("cost_nano")), (5, total));
+    assert_eq!(kept(), (5, total));
     save(&again);
     let total = total + 2_670_000;
-    assert_eq!((hourly("n"), hourly("cost_nano")), (6, total));
+    assert_eq!(kept(), (6, total));
 
     // 队列满时只剩合起来的用量，钱照样要加上：1000×3 + 100×15 = 4500。
     let mut lost = parse(record(HOUR as u64, "by-hand", &[], &plugins), &secrets, &rules);
@@ -464,16 +468,13 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     lost.usage = Usage { input: 1000, output: 100, ..Usage::default() };
     lost.usage_state = UsageState::Partial;
     save(&lost);
-    assert_eq!((hourly("n_estimated"), hourly("n"), hourly("cost_nano")), (7, 13, total + 4_500_000));
-    // 同一小时同一格只有一行，换了小时另起一行。
-    let cells = "SELECT n FROM ft_cost_hourly WHERE model = 'by-hand' ORDER BY hour";
-    assert_eq!(db.rows(cells, &[], |r| r.int(0)).expect("cells"), [5, 7]);
+    assert_eq!(kept(), (7, total + 4_500_000));
 
     // 中转的写法按官方名计价：claude-sonnet-4-6 也是 3/15/0.3。
     let mut relay = record(11, "[官转]claude-sonnet-4-6", samples[0].0, &plugins);
     relay.tries[0].official = Some("claude-sonnet-4-6".into());
     save(&parse(relay, &secrets, &rules));
-    let last = "SELECT cost_nano FROM ft_cost ORDER BY time_ms DESC LIMIT 1";
+    let last = "SELECT cost_nano FROM ft_cost WHERE seq > 0 ORDER BY time_ms DESC LIMIT 1";
     assert_eq!(db.int(last, &[]).expect("relay"), 2_670_000);
 
     drop(db);
@@ -515,32 +516,23 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     store.submit(held);
     run("DROP TRIGGER broken");
     let missing = || {
-        let mut hours = Vec::new();
-        let all = (0, i64::MAX);
-        store.read(|db| cost::usage(db, &plugins, UsageBy::Hour, all, &|key| key, &mut hours)).expect("usage");
-        let one = store.read(|db| cost::of(db, &plugins, &[id])).expect("of")[&id];
+        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, &|key| key, true).expect("usage");
+        let one = store.read(|db| cost::of(db, id)).expect("of").expect("held");
         (hours.iter().filter_map(|r| r.unpriced).sum::<u64>(), one.state)
     };
     assert_eq!(missing(), (2, CostState::Unpriced));
-    // 花费插件自己的页面（按天那张表）也要说少了几个。
-    let page = |store: &Store| {
-        let page = store.read(|db| Ok(plugins.view("cost", 4, 0, 0, db))).expect("read").expect("page");
-        page["rows"].as_array().expect("rows").iter().map(|row| row[3].as_i64().expect("unpriced")).sum::<i64>()
-    };
-    assert_eq!(page(&store), 2);
     store.clean();
     let started = Instant::now();
     while missing() != (1, CostState::Ok) {
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", missing());
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(page(&store), 1);
     store.close();
 
     let nano = |usd: f64| (usd * 1e9).round() as i64;
     let page = RequestQuery { limit: 100, ..RequestQuery::default() };
-    let mut items = store.search(&page).expect("list");
-    store.read(|db| cost::fill(db, &plugins, &mut items)).expect("fill");
+    let list = |query: &RequestQuery, priced| store.search(query, priced).expect("list").expect("cursor");
+    let items = list(&page, true);
     assert_eq!(items.len(), count);
     let compact: Vec<_> = items.iter().filter_map(|r| r.compact).map(|c| (c.kind, c.before, c.out)).collect();
     assert_eq!(compact, [(CompactKind::Inline, 180_000, 3500)]);
@@ -562,16 +554,29 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {
         let range = (items[0].time_ms - HOUR, items[0].time_ms);
-        let mut rows = store.usage(by, range, &rename).expect("usage");
-        store.read(|db| cost::usage(db, &plugins, by, range, &rename, &mut rows)).expect("cost");
+        let rows = store.usage(by, range, false, &rename, true).expect("usage");
         assert_eq!(rows.iter().map(|r| r.requests).sum::<u64>(), count as u64, "{by:?}");
         let sum: i64 = rows.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum();
         assert_eq!((sum, rows.iter().filter_map(|r| r.unpriced).sum::<u64>()), (spent, 1), "{by:?}");
     }
-    // 关掉插件就没有花费，不是 0，也不出错。
-    let off = load(&FeatureConfig { enabled: Some(false), ..feature });
-    store.read(|db| cost::fill(db, &off, &mut items)).expect("off");
-    assert!(items.iter().all(|r| r.cost_usd.is_none() && r.cost_state == CostState::Off));
+    let totals = store.totals(&page, true).expect("totals");
+    assert_eq!((totals.count, totals.cost_usd.map(nano), totals.cost_unknown), (count as u64, Some(spent), Some(1)));
+    // 按花费排，一页两条接着翻，不丢不重。没有价格的排最后，一样多的新的在前。
+    let mut paged: Vec<RequestView> = Vec::new();
+    loop {
+        let after = paged.last().map(|r| r.id);
+        let next = list(&RequestQuery { limit: 2, sort: RequestSort::Cost, after, ..RequestQuery::default() }, true);
+        if next.is_empty() {
+            break;
+        }
+        paged.extend(next);
+    }
+    let rank = |r: &RequestView| (Reverse(r.cost_usd.map(nano)), Reverse(r.id));
+    let mut sorted: Vec<_> = items.iter().map(rank).collect();
+    sorted.sort_unstable();
+    assert_eq!(paged.iter().map(rank).collect::<Vec<_>>(), sorted);
+    // 关掉插件就没有花费，不是 0。
+    assert!(list(&page, false).iter().all(|r| r.cost_usd.is_none() && r.cost_state == CostState::Off));
 
     drop(store);
     names_fold_to_the_priced_model(&dir.join("gateway"));

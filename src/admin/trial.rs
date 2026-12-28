@@ -144,14 +144,12 @@ fn answer(protocol: Protocol, body: &Value) -> String {
 
 /// 这一次请求花了多少。记录由写线程落盘，最多等 1 秒；花费插件没开、没有单价或还没写完时是空。
 pub(super) async fn cost(app: &App, id: u64) -> Result<Option<f64>, Failure> {
-    let plugins = app.snapshot().plugins.clone();
-    if !plugins.prices_running() {
+    if !app.snapshot().plugins.prices_running() {
         return Ok(None);
     }
     for _ in 0..40 {
-        let costs = app.store.read(|db| cost::of(db, &plugins, &[id]))?;
-        if let Some(found) = costs.get(&id) {
-            return Ok(found.usd);
+        if let Some(found) = app.store.read(|db| cost::of(db, id))? {
+            return Ok(found.usd());
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
