@@ -15,6 +15,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
+use tokio::sync::Notify;
 
 const SSE: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"model\":\"real-model-20250101\",\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n\
@@ -81,13 +82,16 @@ struct Seen {
     body: String,
 }
 
-async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
+/// 慢上游收到请求和测试放行，两个信号。
+type Gate = Arc<[Notify; 2]>;
+
+async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
-        let seen = seen.clone();
+        let (seen, gate) = (seen.clone(), gate.clone());
         tokio::spawn(async move {
             let service = service_fn(move |request: Request<Incoming>| {
-                let seen = seen.clone();
+                let (seen, gate) = (seen.clone(), gate.clone());
                 async move {
                     let (parts, body) = request.into_parts();
                     let body = body.collect().await.expect("body").to_bytes();
@@ -98,7 +102,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                     }
                     if path.starts_with("/slow/") {
                         // 等测试把密钥换掉，再回显旧密钥（原样和转义过的）和客户端凭据。
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        gate[0].notify_one();
+                        gate[1].notified().await;
                         *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
                         *response.body_mut() =
                             Full::new(Bytes::from(format!("old zq7marble, \\u007aq7marble, {CANARY}")));
@@ -222,13 +227,17 @@ fn failover_stream_usage_and_restart() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let mock = format!("http://{}", listener.local_addr().expect("addr"));
-    api.rt.spawn(upstream(seen.clone(), listener));
+    let gate = Gate::default();
+    api.rt.spawn(upstream(seen.clone(), listener, gate.clone()));
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);
     // 管理页按预设登录时发的就是这种请求，以前一律被配置层拒掉。建完就删，不影响下面的选路。
-    let preset =
-        json!({"preset": "openai", "login": "api_key", "key": "sk-preset-test", "base_url": "http://127.0.0.1:9/v1"});
+    // 接下连接就断开。连没人听的端口，Windows 要重试约两秒才报错。
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("dead");
+    let preset_url = format!("http://{}/v1", dead.local_addr().expect("addr"));
+    std::thread::spawn(move || dead.incoming().for_each(|one| drop(one.expect("accept"))));
+    let preset = json!({"preset": "openai", "login": "api_key", "key": "sk-preset-test", "base_url": preset_url});
     let made = api.admin(&gateway, "POST", "/api/upstreams", preset);
     api.admin(&gateway, "DELETE", &format!("/api/upstreams/{}", made["id"]), json!(null));
     // 改渠道地址：旧地址上的手写接口跟着搬，别处的不动。漏搬的话请求和密钥会继续发给旧地址。
@@ -318,8 +327,10 @@ fn failover_stream_usage_and_restart() {
             let headers = [("authorization", bearer.as_str()), ("cookie", concat!("id=", "canary-5f1e7c0a9b"))];
             api.send("POST", &format!("{base}/v1/messages"), &headers, r#"{"model":"slow-model"}"#.into())
         });
-        std::thread::sleep(Duration::from_millis(200));
+        let arrived = async { tokio::time::timeout(Duration::from_secs(10), gate[0].notified()).await };
+        api.rt.block_on(arrived).expect("请求没有到上游");
         admin.set(&gateway, &secret, &json!("replaced"));
+        gate[1].notify_one();
         let (status, body) = sent.join().expect("request");
         assert_eq!(status, 400);
         // 上游回显的密钥，转义过的也不能到客户端手里。
