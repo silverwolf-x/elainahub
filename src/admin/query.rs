@@ -28,7 +28,7 @@ impl From<DbError> for Failure {
     }
 }
 
-fn invalid(name: &str, detail: impl Into<String>) -> Failure {
+pub(super) fn invalid(name: &str, detail: impl Into<String>) -> Failure {
     Failure::bad(Said::new("error.param_invalid").with("name", name).with("detail", detail.into()))
 }
 

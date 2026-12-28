@@ -62,6 +62,8 @@ export function marksOf(channel: Channel): Mark[] {
   if (extra) add("hidden", "hidden", "yellow", `+${T.count(extra)}`, t("channels.hidden_found", { n: T.count(extra) }));
   return out;
 }
+/** 要人处理的渠道和最要紧的那条原因。 */
+export const troubled = (list: Channel[]) => list.flatMap((channel) => { const mark = channel.enabled && marksOf(channel).find((one) => one.bad); return mark ? [{ id: channel.id, channel, mark }] : []; });
 /** 隐藏提示词最多的那次测量多计了多少 token，没有就是 0。 */
 export const extraOf = (channel: Channel) => Math.max(0, ...channel.hidden.filter((one) => one.verdict === "signal").map((one) => one.tokens ?? 0));
 

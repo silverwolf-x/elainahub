@@ -61,8 +61,8 @@ export const mark = signal<number | null>(null);
 
 /** 进行中的请求。结束了的留几秒，等数据库里同一编号的行换掉它。 */
 type Flight = { row: Row; since: number; ended: number };
-const flying = signal(new Map<number, Flight>());
-const now = signal(Date.now());
+export const flying = signal(new Map<number, Flight>());
+export const now = signal(Date.now());
 let ticking: ReturnType<typeof setInterval> | undefined;
 function tick() {
   const at = Date.now();

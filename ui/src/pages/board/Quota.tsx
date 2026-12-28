@@ -7,7 +7,7 @@ import { brandOf, gaugeOf, Level, usable, windowName, windowsOf, windowTone } fr
 import { channels } from "../channels/state";
 
 /** 一行一个渠道，用得最多的在前。算法和渠道页一样：各账号已用的平均。 */
-const list = computed(() => channels().filter((one) => one.enabled).flatMap((channel) => {
+export const quotas = computed(() => channels().filter((one) => one.enabled).flatMap((channel) => {
   const windows = windowsOf(channel.accounts).flatMap((label) => { const now = gaugeOf(channel.accounts, label); return now ? [{ label, now }] : []; });
   return windows.length ? [{ id: channel.id, channel, windows, peak: Math.max(...windows.map((one) => one.now.used)) }] : [];
 }).sort((a, b) => b.peak - a.peak));
@@ -16,8 +16,8 @@ export function Quota() {
   return (
     <Card title={t("common.quota")} icon="quota" flush actions={<Label size="xs" tone="muted" text={t("board.used")} />}>
       <Scroll class="h-81">
-        <If when={list().length} else={<Empty icon="account" title={t("board.no_accounts")}><Button text={t("board.go_add")} onPress={() => go("channels", "new")} /></Empty>}>
-          <Each of={list()} key={(one) => one.id}>
+        <If when={quotas().length} else={<Empty icon="account" title={t("board.no_accounts")}><Button text={t("channels.add")} onPress={() => go("channels", "new")} /></Empty>}>
+          <Each of={quotas()} key={(one) => one.id}>
             {(one) => (
               <PressArea accessibilityLabel={one().channel.name} onPress={() => go("channels", String(one().id))} class="w-full flex-row items-center gap-3 border-b border-line px-4 py-2 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
                 <View class="min-w-0 flex-1 gap-0.5">
