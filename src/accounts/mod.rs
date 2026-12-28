@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockRea
 use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde_json::Value;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::accounts::balance::Balance;
 use crate::channels::discover::{self, AuthHeader};
@@ -908,8 +908,10 @@ impl Pool {
         due.map(|a| a.id).collect()
     }
 
-    /// 查登录账号的额度，不管它有没有用量接口。点击、刚登录和定时任务调用。
+    /// 查登录账号的额度，不管它有没有用量接口。点击、刚登录和定时任务调用，合起来同时最多查 4 个，其余排队。
     pub(crate) async fn limits(&self, app: &Arc<App>, id: u32) -> Result<(), Said> {
+        static SLOTS: Semaphore = Semaphore::const_new(4);
+        let _slot = SLOTS.acquire().await.expect("从不关闭");
         if self.find(id)?.limits_in_headers() {
             let done = self.ask_hi(app, id).await;
             return self.checked(id, done);
