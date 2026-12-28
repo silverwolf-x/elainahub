@@ -768,7 +768,7 @@ async fn generate(
     key: &str,
 ) -> Asked {
     let apply = |protocol, headers: &mut HeaderMap| headers.extend(auth_headers(protocol, key));
-    ask(payer, client, (protocol, prefix, model), ("hi", 16), None, &apply).await
+    ask(payer, client, (protocol, prefix, model), ("hi", 16), None, None, &apply).await
 }
 
 struct Resolved {
