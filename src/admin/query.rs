@@ -7,7 +7,7 @@ use super::{Failure, Outcome};
 use crate::scan::CLASSES;
 use crate::sqlite::{Db, DbError, Value as Cell};
 use crate::store::put_finding;
-use crate::types::{Finding, Protocol, RequestFilter, RequestQuery, UsageBy};
+use crate::types::{Finding, Protocol, RequestFilter, RequestQuery, RequestTotals, UsageBy};
 use crate::{App, cost, now_ms};
 
 /// 一页最多多少行。
@@ -109,10 +109,20 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         key: text("key"),
         q: text("q"),
         failed: false,
+        unpriced: query.flag("unpriced")? == Some(true),
     };
     let known = ["client", "plugin", "probe", "hidden", "test"];
     if filter.page.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
         return Err(Failure::bad("origin 只能是 client、plugin、probe、hidden、test"));
+    }
+    // 没开计价时没有“该计价却没价钱”的请求。
+    let plugins = app.snapshot().plugins.clone();
+    if filter.unpriced && !plugins.prices_wanted() {
+        let mut answer = json!({ "items": [] });
+        if query.flag("stats")? == Some(true) {
+            answer["stats"] = json!(RequestTotals::default());
+        }
+        return Ok(answer);
     }
     let mut items = Vec::new();
     for outcome in outcomes {
@@ -121,7 +131,6 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     }
     items.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
     items.truncate(filter.page.limit);
-    let plugins = app.snapshot().plugins.clone();
     app.store.read(|db| cost::fill(db, &plugins, &mut items))?;
     let mut answer = json!({ "items": items });
     if query.flag("stats")? == Some(true) {
@@ -223,15 +232,17 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
     let by = query.text("by").unwrap_or("hour");
     let by: UsageBy = serde_json::from_value(by.into())
-        .map_err(|_| Failure::bad("by 只能是 hour、model、upstream、account、client"))?;
+        .map_err(|_| Failure::bad("by 只能是 hour、model、hour_model、upstream、account、key、protocol"))?;
     let from = match query.number("from_ms")? {
         Some(from) => from,
         None => query.since("hours", 7 * 24)?,
     };
-    let to = now_ms();
+    // 不含 `to_ms`。汇总按小时存，所以取它前一毫秒所在的那一小时为止。
+    let to = query.number::<i64>("to_ms")?.map_or_else(now_ms, |to| to.saturating_sub(1));
     let snapshot = app.snapshot();
     // 用量按发出的名字存，花费按官方名存，读的时候都归到官方名。
-    let rename = |key: String| match snapshot.routes.index.official(&key).filter(|_| by == UsageBy::Model) {
+    let by_model = matches!(by, UsageBy::Model | UsageBy::HourModel);
+    let rename = |key: String| match snapshot.routes.index.official(&key).filter(|_| by_model) {
         Some(official) => official.to_string(),
         None => key,
     };
@@ -315,6 +326,14 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
     let saved = all.len();
     app.store.write(move |tx| all.iter().try_for_each(|finding| put_finding(tx, finding)))?;
     Ok(json!({ "saved": saved }))
+}
+
+/// 清掉一类。
+pub(super) fn clear(app: &App, kind: &str) -> Outcome {
+    if !app.store.clear(kind)? {
+        return Err(Failure::bad("这一类不能清"));
+    }
+    Ok(json!({}))
 }
 
 /// 清理在后台做，进度看 `GET storage` 的 `cleaning`。

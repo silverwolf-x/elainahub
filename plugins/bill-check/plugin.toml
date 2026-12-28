@@ -6,6 +6,7 @@ tick = true
 plugin_requests = true
 name = { zh = "核对中转扣费", en = "Relay bill check" }
 about = { zh = "查渠道余额，看扣掉的钱和算出的花费差多少。", en = "Compares what a relay took from your balance with the computed cost." }
+off = { zh = "不再查余额核对扣费", en = "Balances are no longer checked against charges" }
 
 [[setting]]
 key = "every_min"

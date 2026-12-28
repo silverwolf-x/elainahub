@@ -5,6 +5,7 @@ group = "record"
 default = true
 name = { zh = "转换丢了什么", en = "Conversion losses" }
 about = { zh = "记下协议转换时丢掉的字段。", en = "Records fields lost in protocol conversion." }
+off = { zh = "转换丢掉的字段不再记录", en = "Fields dropped by translation are no longer recorded" }
 needs = ["translate"]
 
 [[table]]

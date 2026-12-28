@@ -4,6 +4,8 @@ order = 200
 group = "route"
 name = { zh = "按用途换模型", en = "Model by purpose" }
 about = { zh = "起标题之类的小请求改用便宜模型。", en = "Sends small requests such as titles to a cheaper model." }
+off = { zh = "小请求也用原来的模型", en = "Small requests use the model they asked for" }
+edits = true
 default = true
 
 [[setting]]

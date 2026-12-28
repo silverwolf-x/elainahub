@@ -905,6 +905,8 @@ pub struct RequestQuery {
     pub q: Option<String>,
     /// 只要没有成功的，不管是哪一种。
     pub failed: bool,
+    /// 只要该计价却没有价钱的，口径同 `RequestTotals::cost_unknown`。
+    pub unpriced: bool,
 }
 
 /// 符合条件的全部请求的合计，不受翻页影响。
@@ -954,13 +956,18 @@ pub struct RequestDetail {
 
 /// 用量按什么分组。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum UsageBy {
     Hour,
     Model,
+    /// `key` 是小时，`name` 是模型。
+    HourModel,
     Upstream,
     Account,
-    Client,
+    /// 接入密钥。
+    Key,
+    /// 客户端用的接口。花费表里没有这一列，这样分没有花费。
+    Protocol,
 }
 
 impl UsageBy {
@@ -969,9 +976,40 @@ impl UsageBy {
         match self {
             UsageBy::Hour => ("hour * 3600000", "NULL"),
             UsageBy::Model => ("model", "NULL"),
-            UsageBy::Client => ("client", "NULL"),
+            UsageBy::HourModel => ("hour * 3600000", "model"),
+            // 汇总表的 `client` 列存的是接入密钥。
+            UsageBy::Key => ("client", "NULL"),
+            // 数字是 `Protocol` 的编号。
+            UsageBy::Protocol => (
+                "CASE protocol WHEN 0 THEN 'chat' WHEN 1 THEN 'responses' WHEN 2 THEN 'messages' ELSE 'gemini' END",
+                "NULL",
+            ),
             UsageBy::Upstream => ("channel_id", "(SELECT name FROM label WHERE kind = 0 AND label.id = channel_id)"),
             UsageBy::Account => ("account_id", "(SELECT name FROM label WHERE kind = 1 AND label.id = account_id)"),
+        }
+    }
+
+    /// `GROUP BY` 和排序用的列。只有按小时和模型分要两列。
+    pub(crate) fn group(self) -> &'static str {
+        match self {
+            UsageBy::HourModel => "hour, model",
+            _ => self.columns().0,
+        }
+    }
+
+    /// 模型名归到官方名，并给出合并用的键。
+    pub(crate) fn merged(
+        self,
+        key: String,
+        name: String,
+        rename: &dyn Fn(String) -> String,
+    ) -> ((String, Option<String>), String, String) {
+        if self == UsageBy::HourModel {
+            let name = rename(name);
+            ((key.clone(), Some(name.clone())), key, name)
+        } else {
+            let key = rename(key);
+            ((key.clone(), None), key, name)
         }
     }
 }
@@ -979,7 +1017,7 @@ impl UsageBy {
 /// 小时汇总表按 `UsageBy` 合并后的一行。明细丢了也算在内。
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct UsageRow {
-    /// 小时起点的 Unix 毫秒、模型名、渠道或账号编号、客户端编号。
+    /// 小时起点的 Unix 毫秒、模型名、渠道或账号编号、接入密钥编号、接口名。
     pub key: String,
     /// 渠道和账号的名字，其余为空。
     pub name: String,

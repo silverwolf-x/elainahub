@@ -554,7 +554,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert!(notes.contains("长上下文价、事后补算（"), "{notes}");
     // 两个写法归到同一个名字，并成一行。
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
-    for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Client] {
+    for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {
         let range = (items[0].time_ms - HOUR, items[0].time_ms);
         let mut rows = store.usage(by, range, &rename).expect("usage");
         store.read(|db| cost::usage(db, &plugins, by, range, &rename, &mut rows)).expect("cost");

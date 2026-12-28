@@ -1343,7 +1343,8 @@ CREATE TABLE usage_hourly (             -- 没有选出上游时，upstream 等�
   out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
   ttft_sum_ms INTEGER NOT NULL, ttft_n INTEGER NOT NULL, gen_sum_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL,
   gw_sum_us INTEGER NOT NULL, gw_n INTEGER NOT NULL,   -- 网关自身耗时，概览图用
-  PRIMARY KEY (hour, upstream, credential, model, client)) WITHOUT ROWID;
+  protocol INTEGER NOT NULL,            -- 客户端用的接口
+  PRIMARY KEY (hour, upstream, credential, model, client, protocol)) WITHOUT ROWID;
 
 CREATE TABLE health_state (             -- 重启后仍要遵守的冷却
   scope TEXT NOT NULL, key TEXT NOT NULL, until_ms INTEGER NOT NULL,

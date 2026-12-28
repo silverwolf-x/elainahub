@@ -5,6 +5,7 @@ group = "record"
 default = true
 name = { zh = "请求明细", en = "Attempt facts" }
 about = { zh = "记下每次尝试用的模型和用时。", en = "Records the model and timing of each attempt." }
+off = { zh = "不再记每次尝试的事实", en = "Facts about each attempt are no longer recorded" }
 
 [[source]]
 repo = "https://github.com/openai/codex"

@@ -25,7 +25,9 @@ use crate::plugins::Plugins;
 use crate::redact::{HeaderRules, keep_credentials};
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
-use crate::types::{Counters, Finding, HealthRow, Origin, RequestRecord, RequestView, Stats, StorageConfig, Usage};
+use crate::types::{
+    Counters, Finding, HealthRow, Origin, Protocol, RequestRecord, RequestView, Stats, StorageConfig, Usage,
+};
 
 const FILE: &str = "telemetry.db";
 const QUEUE: usize = 4096;
@@ -56,6 +58,8 @@ struct HourKey {
     client: Arc<str>,
     /// 不是客户端发的，`client` 就是空的。表里不分是谁。
     origin: Origin,
+    /// 客户端用的接口。
+    protocol: Protocol,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -222,6 +226,7 @@ impl Queue {
             model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
             client: r.req.client.clone(),
             origin: r.origin.group(),
+            protocol: r.req.protocol,
         };
         let bad = failed(r.status, r.outcome);
         let one = Hour { n: 1, errors: u64::from(bad), no_detail: 1, usage, ..Hour::default() };

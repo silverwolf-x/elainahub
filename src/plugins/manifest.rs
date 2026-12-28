@@ -158,6 +158,18 @@ pub struct Manifest {
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     about: Value,
+    /// 关掉会怎样。
+    #[serde(default)]
+    #[expect(dead_code, reason = "同上")]
+    off: Value,
+    /// 会改请求。
+    #[serde(default)]
+    #[expect(dead_code, reason = "同上")]
+    edits: bool,
+    /// 会多花钱。
+    #[serde(default)]
+    #[expect(dead_code, reason = "同上")]
+    spends: bool,
     #[serde(default)]
     pub default: bool,
     #[serde(default)]

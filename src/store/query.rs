@@ -1,8 +1,11 @@
 //! 管理接口用的查询，全部走只读连接。
 use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use elaina_plugin::{class, outcome};
+use serde::Serialize;
 
 use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
@@ -27,9 +30,35 @@ const LIST: &str = "SELECT r.id, r.protocol, r.channel, r.model, r.reported, r.m
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
             AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END
     FROM request r LEFT JOIN attempt a ON a.request_id = r.id AND a.seq = r.attempts";
-/// `t` 是该计价的请求：生成或压缩，并且有一次尝试报了用量或成功了。和 `cost.rs` 的口径相同。
-const PRICED: &str = "t.operation IN (0, 2) AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = t.id
+/// `r` 是该计价的请求：生成或压缩，并且有一次尝试报了用量或成功了。和 `cost.rs` 的口径相同。
+const PRICED: &str = "r.operation IN (0, 2) AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id
     AND (a.usage_state <> 2 OR a.status BETWEEN 200 AND 299))";
+
+/// 占用的一类。`bytes` 的算法见 docs/plans/91-backend-backlog.md。
+#[derive(Serialize)]
+pub struct StoragePart {
+    pub kind: &'static str,
+    pub bytes: u64,
+}
+
+/// 数据目录里的一个文件算哪一类。当前的主数据库不在这里，它按内容分。
+fn file_kind(name: &str) -> Option<&'static str> {
+    if name.starts_with("telemetry.") && [".old", ".bad"].iter().any(|end| name.contains(end)) {
+        Some("backups")
+    } else if name == "elainahub.log" || name == "elainahub.log.1" {
+        Some("logs")
+    } else if name.starts_with("config.") && name != "config.json" {
+        Some("config_backups")
+    } else if name == "telemetry.db-wal" {
+        Some("free")
+    } else {
+        None
+    }
+}
+
+fn io_failed(e: std::io::Error) -> DbError {
+    DbError::new(10, format!("读写数据目录失败：{e}"))
+}
 
 /// 装不下的数字当作 0，只会来自被别的程序改过的库。
 fn small<T: TryFrom<i64> + Default>(row: &Stmt<'_>, at: i32) -> T {
@@ -211,7 +240,7 @@ fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<Vec<(u8, [HeaderLi
 }
 
 /// 拼出 WHERE 后面的条件和它们的参数。值只走绑定。
-fn conditions(q: &RequestQuery) -> (String, Vec<Value<'_>>) {
+fn conditions<'q>(db: &Db, q: &'q RequestQuery) -> Result<(String, Vec<Value<'q>>), DbError> {
     let f = &q.page;
     // 带上 <> 0 才用得到 request_outcome 索引。
     let outcome = if f.outcome == Some(outcome::OK) { "r.outcome = ?" } else { "r.outcome <> 0 AND r.outcome = ?" };
@@ -249,19 +278,34 @@ fn conditions(q: &RequestQuery) -> (String, Vec<Value<'_>>) {
             values.push(value);
         }
     }
-    (sql, values)
+    if q.unpriced {
+        // 和 `totals` 的 `cost_unknown` 同一个口径。没有花费表就一条也不算。
+        if has_costs(db)? {
+            sql.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM ft_cost c WHERE c.time_ms = (r.id >> 10) AND c.request_id = r.id
+                 AND c.cost_nano IS NOT NULL) AND {PRICED}"
+            ));
+        } else {
+            sql.push_str(" AND 0");
+        }
+    }
+    Ok((sql, values))
+}
+
+/// 插件开过才有这张表，`ft_cost_hourly` 最后建。
+fn has_costs(db: &Db) -> Result<bool, DbError> {
+    Ok(db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
 }
 
 fn search(db: &Db, q: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
-    let (filter, mut values) = conditions(q);
+    let (filter, mut values) = conditions(db, q)?;
     values.push(Value::Int(i64::try_from(q.page.limit).unwrap_or(i64::MAX)));
     db.rows(&format!("{LIST} WHERE {filter} ORDER BY r.id DESC LIMIT ?"), &values, view)
 }
 
 fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbError> {
-    let (filter, values) = conditions(q);
-    // 插件开过才有这张表，`ft_cost_hourly` 最后建。
-    let priced = priced && db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0;
+    let (filter, values) = conditions(db, q)?;
+    let priced = priced && has_costs(db)?;
     let cost = if priced {
         "(SELECT sum(c.cost_nano) FROM ft_cost c WHERE c.time_ms = (r.id >> 10) AND c.request_id = r.id)"
     } else {
@@ -272,7 +316,7 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), avg(ttft_ms),
          avg(duration_ms), min(id) >> 10, max(id) >> 10, count(cost), total(cost), sum(cost IS NULL AND {PRICED}),
          sum(compact IS NOT NULL), total(CASE WHEN compact IS NOT NULL THEN cost END)
-         FROM (SELECT r.*, {cost} AS cost FROM request r WHERE {filter}) t"
+         FROM (SELECT r.*, {cost} AS cost FROM request r WHERE {filter}) r"
     );
     let row = |r: &Stmt<'_>| {
         let usage = usage(r, 2);
@@ -374,12 +418,12 @@ fn usage_rows(
     (from_ms, to_ms): (i64, i64),
     rename: &dyn Fn(String) -> String,
 ) -> Result<Vec<UsageRow>, DbError> {
-    let (key, name) = by.columns();
+    let ((key, name), group) = (by.columns(), by.group());
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_no_detail), sum(in_uncached),
          sum(in_cache_read), sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning),
          sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), sum(gw_sum_us), sum(gw_n)
-         FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {key} ORDER BY {key}"
+         FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {group} ORDER BY {group}"
     );
     let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
     let found = db.rows(&sql, &hours, |r| {
@@ -395,15 +439,16 @@ fn usage_rows(
             gw_sum: small(r, 15),
             gw_n: small(r, 16),
         };
-        (rename(r.text(0)), r.text(1), sums)
+        let (id, key, name) = by.merged(r.text(0), r.text(1), rename);
+        (id, key, name, sums)
     })?;
-    let mut at: HashMap<String, usize> = HashMap::with_capacity(found.len());
+    let mut at: HashMap<(String, Option<String>), usize> = HashMap::with_capacity(found.len());
     let mut all: Vec<(String, String, Hour)> = Vec::with_capacity(found.len());
-    for (key, name, sums) in found {
-        if let Some(at) = at.get(&key) {
+    for (id, key, name, sums) in found {
+        if let Some(at) = at.get(&id) {
             all[*at].2.add(&sums);
         } else {
-            at.insert(key.clone(), all.len());
+            at.insert(id, all.len());
             all.push((key, name, sums));
         }
     }
@@ -485,6 +530,101 @@ impl Store {
         rename: &dyn Fn(String) -> String,
     ) -> Result<Vec<UsageRow>, DbError> {
         self.read(|db| usage_rows(db, by, range, rename))
+    }
+
+    /// 各类各占多少字节。要扫一遍头和正文、列一遍数据目录，只在打开存储页时调。O(头和正文的行数 + 文件数)。
+    pub fn parts(&self) -> Result<Vec<StoragePart>, DbError> {
+        let (headers, bodies, used, mut free) = self.read(|db| {
+            let headers = db.int(
+                "SELECT (SELECT ifnull(sum(ifnull(length(req), 0) + ifnull(length(res), 0) + ifnull(length(stream), 0)), 0)
+                 FROM headers) + (SELECT ifnull(sum(length(CAST(name AS BLOB)) + ifnull(length(CAST(value AS BLOB)), 0)), 0)
+                 FROM header_pair)",
+                &[],
+            )?;
+            let made = db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_bodies'", &[])? > 0;
+            let bodies = if made {
+                db.int("SELECT ifnull(sum(length(CAST(data AS BLOB))), 0) FROM ft_bodies", &[])?
+            } else {
+                0
+            };
+            let size = db.int("PRAGMA page_size", &[])?;
+            let free = db.int("PRAGMA freelist_count", &[])?;
+            let used = (db.int("PRAGMA page_count", &[])? - free) * size;
+            let bytes = |n: i64| u64::try_from(n).unwrap_or(0);
+            Ok((bytes(headers), bytes(bodies), bytes(used), bytes(free * size)))
+        })?;
+        // 剩下的是请求记录、汇总、插件的表和索引。
+        let rest = used.saturating_sub(headers + bodies);
+        let dir = &self.shared.dir;
+        let (mut backups, mut logs, mut configs, mut prices) = (0, 0, 0, 0);
+        for entry in fs::read_dir(dir).map_err(io_failed)? {
+            let entry = entry.map_err(io_failed)?;
+            let total = match file_kind(&entry.file_name().to_string_lossy()) {
+                Some("backups") => &mut backups,
+                Some("logs") => &mut logs,
+                Some("config_backups") => &mut configs,
+                Some("free") => &mut free,
+                _ => continue,
+            };
+            *total += entry.metadata().map_err(io_failed)?.len();
+        }
+        match fs::read_dir(dir.join("feeds")) {
+            Ok(all) => {
+                for entry in all {
+                    prices += entry.and_then(|e| e.metadata()).map_err(io_failed)?.len();
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(io_failed(e)),
+        }
+        let all = [
+            ("requests", rest),
+            ("headers", headers),
+            ("bodies", bodies),
+            ("logs", logs),
+            ("backups", backups),
+            ("config_backups", configs),
+            ("prices", prices),
+            ("free", free),
+        ];
+        Ok(all.into_iter().map(|(kind, bytes)| StoragePart { kind, bytes }).collect())
+    }
+
+    /// 清掉一类。`false` 是没有这一类或这一类不能清。小时汇总不动。
+    pub fn clear(&self, kind: &str) -> Result<bool, DbError> {
+        let dir = &self.shared.dir;
+        let gone = |done: std::io::Result<()>| match done {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(io_failed(e)),
+            _ => Ok(()),
+        };
+        match kind {
+            "requests" | "headers" => {
+                let all = kind == "requests";
+                self.write(move |tx| {
+                    tx.run("DELETE FROM headers", &[])?;
+                    if all {
+                        tx.run("DELETE FROM attempt", &[])?;
+                        tx.run("DELETE FROM request", &[])?;
+                    }
+                    Ok(())
+                })?;
+                // 头字典和空出来的页由清理收走。
+                self.clean();
+            }
+            // 正在写的 elainahub.log 不删。
+            "logs" => gone(fs::remove_file(dir.join("elainahub.log.1")))?,
+            "prices" => gone(fs::remove_dir_all(dir.join("feeds")))?,
+            "backups" => {
+                for entry in fs::read_dir(dir).map_err(io_failed)? {
+                    let entry = entry.map_err(io_failed)?;
+                    if file_kind(&entry.file_name().to_string_lossy()) == Some("backups") {
+                        gone(fs::remove_file(entry.path()))?;
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// 从 `from_ms` 到现在，各渠道、账号、模型的对比。

@@ -41,6 +41,7 @@
 | `session` | 一行里的 `session` |
 | `class` | 请求类别：`main`、`subagent`、`workflow`、`compaction`、`auxiliary`、`unknown`。`compaction` 是一切 `compact` 不为空的，含边答边压的主对话 |
 | `origin` | `client`、`plugin`、`probe`、`hidden`、`test` |
+| `unpriced` | `1` 只要该计价却没有价钱的请求，口径同 `stats.cost_unknown`。计价插件没开时一条也没有 |
 | `q` | 模型名或错误里含这一段，英文不分大小写 |
 | `stats` | `1` 时多返回 `stats` |
 
@@ -94,6 +95,35 @@ type Stats = {                         // 全部符合条件的，不看 before 
 - 复杂度：渠道、账号、密钥、模型、会话、失败的结果各有索引，单独用是 O(log n + limit)。其余条件在时间范围里往回扫。合计是一条汇总查询，O(k log n)，k 是扫到的行数。
 - 库只有一份建表语句，版本记在 `PRAGMA user_version`。版本不同的库改名成 `telemetry.时间.old` 留着，另建新的，并在界面提示一句。
 
+## 用量、存储和插件接口
+
+`GET /api/usage?by=&from_ms=&to_ms=&hours=`，返回 `{ items: UsageRow[] }`。
+
+- `by`：`hour`（默认）、`model`、`hour_model`、`upstream`、`account`、`key`（接入密钥）、`protocol`。
+- `from_ms` 不写就按 `hours`（默认 168）往前数。`to_ms` 不含，默认现在。汇总按小时存，两头都按整点算。
+- `hour_model`：`key` 是小时起点毫秒，`name` 是模型官方名。
+- `protocol`：`key` 是 `chat`、`responses`、`messages`、`gemini`，是客户端用的接口。花费表没有这一列，`cost_usd` 和 `unpriced` 恒为 null。
+- 小时汇总表加了 `protocol` 列，库版本 2 → 3，旧库改名留存。
+
+`GET /api/storage/parts`，返回 `{ items: { kind, bytes }[] }`。打开存储页时调，不要几秒一轮。
+
+| `kind` | `bytes` 怎么算 | 清理 |
+|---|---|---|
+| `requests` | 库里在用的页减去下面两项，所以含请求和尝试记录、小时汇总、插件的表、索引和页内开销 | 删请求、尝试和头。汇总和插件的行不删 |
+| `headers` | 头和头字典的内容长度，不含页开销 | 删头 |
+| `bodies` | `ft_bodies.data` 的长度，不含页开销 | 用插件的按钮 `POST /api/plugins/ft-bodies/action/clear` |
+| `logs` | `elainahub.log`、`elainahub.log.1` | 只删 `elainahub.log.1` |
+| `backups` | 改名留存的 `telemetry.*.old`、`*.bad` | 全删 |
+| `config_backups` | `config.*`，不含 `config.json` | 不清 |
+| `prices` | `feeds/` 目录 | 全删，下次按时重新下载 |
+| `free` | 库里的空闲页和 WAL 文件 | `POST /api/storage/clean` |
+
+SQLite 不按表给页数（系统的 `winsqlite3.dll` 有没有 `dbstat` 没有核实），所以单独的请求记录大小拿不到。
+
+`POST /api/storage/clean/{kind}`，`kind` 是 `requests`、`headers`、`logs`、`backups`、`prices`。删请求或头之后顺带跑一次立即清理收回空间。
+
+插件清单（`GET /api/plugins` 的 `manifest`）加三项，都可以不写：`off: { zh, en }` 关掉会怎样，`edits: bool` 会改请求，`spends: bool` 会花钱。
+
 ## 会话
 
 请求页加一列“会话”。点一下，表里只剩这个会话的全部请求，上面的统计只算它，并实时更新。不另做会话页。
@@ -128,7 +158,7 @@ type Stats = {                         // 全部符合条件的，不看 before 
 
 ## 数据占用
 
-总大小已有（`src/store.rs:414`）。要补各部分的大小：请求记录、请求头、正文、日志、缓存、备份，以及分别清理。
+~~各部分的大小和分别清理~~ 已做，见“用量、存储和插件接口”。
 
 ## 站点导入
 
@@ -136,7 +166,7 @@ type Stats = {                         // 全部符合条件的，不看 before 
 
 ## 看板
 
-按天和按小时的分模型用量、上一时段对比、接入密钥维度、53 周每日花费。用量现在保留多久还没核对。
+~~按小时的分模型用量、接入密钥维度~~（已做）。按天的分模型用量（网页按小时合）、上一时段对比（用 `to_ms` 查两次）、53 周每日花费。用量现在保留多久还没核对。
 
 ## 检查更新
 

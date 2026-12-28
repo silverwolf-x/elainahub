@@ -5,6 +5,7 @@ group = "record"
 default = true
 name = { zh = "请求头记录", en = "Headers" }
 about = { zh = "记下收发的请求头和响应头，密钥打码。", en = "Records request and response headers with secrets masked." }
+off = { zh = "看不到请求头和响应头", en = "Request and response headers are not shown" }
 
 [[source]]
 repo = "https://github.com/ENTERPILOT/GoModel"

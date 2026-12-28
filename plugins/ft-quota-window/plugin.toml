@@ -4,6 +4,7 @@ order = 310
 group = "route"
 name = { zh = "避开快用完的账号", en = "Skip near-empty accounts" }
 about = { zh = "账号额度快用完时先用别的账号。", en = "Uses other accounts when one is almost out of quota." }
+off = { zh = "额度快用完的账号照常使用", en = "Accounts close to their quota are still used" }
 default = true
 
 [[setting]]

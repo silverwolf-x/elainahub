@@ -7,6 +7,7 @@ needs = ["ft-facts"]
 tick = true
 name = { zh = "模型被换提醒", en = "Swapped model warning" }
 about = { zh = "上游报告的模型和你要的不一样时提醒。", en = "Warns when the upstream reports a different model than requested." }
+off = { zh = "模型被换不再提醒", en = "No warning when the model is swapped" }
 
 [[source]]
 repo = "https://github.com/openai/codex"

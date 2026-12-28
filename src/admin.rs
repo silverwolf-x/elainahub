@@ -369,6 +369,8 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["findings"]) => query::findings(app, parse(body)?),
         ("GET", ["storage"]) => Ok(json!(app.store.storage())),
         ("POST", ["storage", "clean"]) => Ok(query::clean(app)),
+        ("GET", ["storage", "parts"]) => Ok(json!({ "items": app.store.parts()? })),
+        ("POST", ["storage", "clean", kind]) => query::clear(app, kind),
 
         ("GET", ["prices"]) => plugins::prices(app, false).await,
         ("POST", ["prices", "refresh"]) => plugins::prices(app, true).await,

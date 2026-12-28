@@ -5,6 +5,8 @@ group = "convert"
 default = true
 name = { zh = "协议转换", en = "Protocol conversion" }
 about = { zh = "让一种接口的渠道也能给另一种客户端用。", en = "Lets a channel serve clients that speak another API." }
+off = { zh = "渠道只能服务同一种接口的客户端", en = "A channel serves only clients using its own API" }
+edits = true
 converts = [
     "chat>responses", "chat>messages", "chat>gemini",
     "responses>chat", "responses>messages", "responses>gemini",
