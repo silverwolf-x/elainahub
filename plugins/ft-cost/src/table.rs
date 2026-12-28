@@ -136,7 +136,7 @@ fn day(text: &str) -> Option<i64> {
 }
 
 /// `2027-01-01T08:00:00Z` → Unix 毫秒。
-fn moment(text: &str) -> Option<i64> {
+pub fn moment(text: &str) -> Option<i64> {
     if text.len() != 20 || !text.ends_with('Z') {
         return None;
     }

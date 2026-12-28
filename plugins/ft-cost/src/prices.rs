@@ -117,11 +117,16 @@ pub struct Price {
     pub note: String,
 }
 
-/// 本机日期，例如 2026-12-28。
+/// Unix 毫秒 → `2026-12-28`。
+pub fn date(ms: i64) -> String {
+    let date = clock::date(ms);
+    format!("{}-{:02}-{:02}", date / 10_000, date / 100 % 100, date % 100)
+}
+
+/// 本机日期。
 fn today() -> String {
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    let date = clock::date(clock::local_ms(ms));
-    format!("{}-{:02}-{:02}", date / 10_000, date / 100 % 100, date % 100)
+    date(clock::local_ms(ms))
 }
 
 /// 时间 O(档数)。

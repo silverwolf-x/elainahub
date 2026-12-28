@@ -35,7 +35,7 @@
 - 先洗干净：小写，去掉厂商路径、方括号标签和 `free`，Claude 还去掉 `-thinking`（同型号同价；别家的 `-thinking` 是单独的型号，留着），点、下划线、冒号、空格都写成横线。洗完先查表，再试去掉末尾日期的。横线有没有都算同一个，但数字之间的不能少（`gpt-5-6` 不是 `gpt-56`）。
 - 默认正则由官方名生成，例如 `gpt-5.6-sol` 是 `gpt-?5-6-?sol`，只给人看和改。用户写了 `[name."…"] pattern` 才真的跑正则，匹配整个干净的名字；用户的规则在前，同时匹配两条就不归类。
 - 价表里有带日期的版本，又没有用 `same` 说明是同一个模型时，这个名字不认别的日期（如 `gpt-4o`）。版本不同不合并。
-- `deepseek-v4-flash` 和 `deepseek-v4-flash-vision-exp` 归到 `deepseek-flash`。DeepSeek 的价格页（2026-12-28 查）写着这两个旧型号已下线，请求由 DeepSeek-V4.1-Flash-1214 处理，按 Flash 的价格收费。这份对照写在 `.github/scripts/prices.mjs` 的 `ALIASES`。
+- `deepseek-v4-flash` 和 `deepseek-v4-flash-vision-exp` 归到 `deepseek-flash`。DeepSeek 的价格页（2026-12-28 查）写着这两个旧型号已下线，请求由 DeepSeek-V4.1-Flash-1214 处理，按 Flash 的价格收费。这份对照写在 `plugins/ft-cost/src/litellm.rs` 的 `FLASH_NAMES`。
 - `enabled = false` 停用一个官方名和它的所有写法，请求时回 404。没归类的名字也能这样停用。自己定义的 `[[model]]` 不受影响。
 - 同一渠道有多个写法时，先用官方名，再用不带 `free` 和 `-thinking` 的。
 - 每次尝试记下官方名，存在 `attempt.official`，计价用它；官方名没有价时看原来的写法。用户给中转的写法单独写过价格时照用户的。SDK 里它在 `RecordView::try_officials`：`TryView` 是数组元素，加字段会让旧插件读错位。
