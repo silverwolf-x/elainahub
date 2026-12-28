@@ -1039,8 +1039,6 @@ mod tests {
         let mut dice = Dice(0x5eed_1e55_c0de_cafe);
         let secrets = Arc::new(Secrets::new().expect("secrets"));
         let upstreams = Arc::new(Upstreams::new());
-        let req = request();
-        let job = Job { model: "m", op: operation::GENERATE, login: 0 };
 
         // 官方渠道还没有模型列表时，不接价表里别家的模型；不认识的名字照旧接。
         let mut config = random_config(&mut dice, &secrets);
