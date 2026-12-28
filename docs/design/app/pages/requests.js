@@ -23,7 +23,7 @@ const usd = v => amt('money', v, { digits: 4, col: 'rq-cost' });
 const pct = v => amt('percent', v, { int: 0 });
 const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const wsTag = r => (r.clientTransport === 'ws' || r.upTransport === 'ws'
-  ? h('span.rq-ws-mark', { title: '客户端 ' + LINK[r.clientTransport] + '，上游 ' + LINK[r.upTransport] }, r.clientTransport === r.upTransport ? 'WS' : r.clientTransport === 'ws' ? 'WS→HTTP' : 'HTTP→WS') : null);
+  ? E.pill({ text: r.clientTransport === r.upTransport ? 'WS' : r.clientTransport === 'ws' ? 'WS→HTTP' : 'HTTP→WS', tip: '客户端 ' + LINK[r.clientTransport] + '，上游 ' + LINK[r.upTransport] }) : null);
 
 // 筛选。同一项选几个是“或”，不同项之间是“且”。
 const DIMS = {
@@ -49,8 +49,7 @@ const since = () => {
   return id === 'today' ? new Date().setHours(0, 0, 0, 0) : Date.now() - span;
 };
 function matches(r) {
-  if (state.session) return r.session === state.session; // 看一个会话时，时间和筛选都不挡它的早先几轮
-  if (r.state !== 'run' && r.at < since()) return false;
+  if (state.session ? r.session !== state.session : r.state !== 'run' && r.at < since()) return false; // 看一个会话时，时间不挡它的早先几轮
   for (const dim in state.filter) if (state.filter[dim].length && ![].concat(DIMS[dim].of(r)).some(v => state.filter[dim].includes(v))) return false;
   const q = state.q.trim().toLowerCase();
   if (!q) return true;
@@ -97,14 +96,16 @@ function countRounds(all) {
 }
 const short = id => String(id).slice(-4);
 const lasting = ms => (ms < 6e4 ? Math.round(ms / 1000) + ' 秒' : ms < 36e5 ? Math.round(ms / 6e4) + ' 分钟' : (ms / 36e5).toFixed(1) + ' 小时');
-// 点哪里就看哪里：[抽屉里的哪一段, 标亮哪一行, 悬停提示]。格子里没有数时，去看为什么没有。
+// 点类别就筛选，再点一次取消；点数字就看明细：[抽屉里的哪一段, 标亮哪一行, 悬停提示]。格子里没有数时，去看为什么没有。
+const only = (dim, value, name) => { const on = state.filter[dim]?.includes(String(value)); return ['filter', dim + ':' + value, (on ? '取消只看 ' : '只看 ') + name]; };
 const why = r => ['tries', r.error ? 'error' : 'bar', r.error ? '看失败原因' : '看经过'];
 const spent = mark => r => (r.tokens ? ['cost', mark, '看花费'] : why(r));
 const GO = {
   time: r => (r.state === 'done' ? ['top', 'time', '看概要'] : why(r)), retry: () => ['tries', 'route', '看每次尝试'], error: why,
   session: r => (r.session ? ['session', '', state.session ? '回到全部请求' : '只看这个会话'] : ['top', 'time', '看概要']),
-  channel: () => ['tries', 'route', '看经过'], model: () => ['top', 'model', '看概要'], effort: () => ['top', 'effort', '看概要'],
-  protocol: () => ['head', 'iface', '看请求头'], head: () => ['head', 'head', '看请求头'],
+  channel: r => only('channel', r.channel, data.channel(r.channel)?.name || '已删除的渠道'), account: r => only('account', r.channel + '/' + r.account, data.account(r.channel, r.account)?.name || r.account), client: r => only('client', r.client, r.client),
+  model: r => only('model', r.model, r.model), effort: r => only('effort', r.effort || 'none', r.effort || '未指定思考'), status: r => (r.state === 'error' && r.code ? only('code', r.code, String(r.code)) : only('state', r.state, STATES[r.state][0])),
+  protocol: r => only('protocol', r.protocol, PNAME[r.protocol]), converted: () => only('protocol', 'converted', '转换过接口的'), link: () => only('link', 'ws', 'WebSocket'), stream: r => only('stream', r.stream, r.stream === 'sync' ? '非流式' : '流式'), head: () => ['head', 'head', '看请求头'],
   tokens: spent('tokens'), rate: spent('rate'), cost: spent('cost'), dur: () => ['tries', 'bar', '看经过'],
 };
 const goes = (id, r, node, full) => { const [go, lit, tip] = GO[id](r); Object.assign(node.dataset, { go, lit, at: id }); if (!PEEK[id]?.(r)) node.dataset.tip = full ? full + ' · ' + tip : tip; return node; };
@@ -121,13 +122,13 @@ const clock = r => h('span', r.state === 'run' ? { class: 'rq-live', dataset: { 
 const money = r => (r.tokens && !r.cost && r.state !== 'run' ? E.pill({ text: '无价格', tone: 'yel' }) : h('span.rq-money', usd(r.state === 'run' ? null : r.cost?.total)));
 const dash = () => h('span.rq-dash', { role: 'img', 'aria-label': '—' });
 const plain = (node, tip) => { if (node) { delete node.dataset.tip; node.removeAttribute('aria-description'); if (tip) E.tip(node, tip); } return node; };
-const effort = r => (r.effort ? h('span.rq-eff', plain(E.effort(r.effort))) : null);
+const effort = r => (r.effort ? plain(E.effort(r.effort)) : null);
 const vendor = r => E.provider(provider(r)).getAttribute('aria-label');
 const realName = r => (r.upstream && r.upstream !== r.model ? '↳ ' + r.upstream : null);
 const failed = r => r.error && (r.error.title || r.error.text);
 
 function timeCell(r) {
-  return two(h('span.num', fmt.time(r.at)), [plain(E.status(r)), retry(r)]);
+  return two(h('span.num', fmt.time(r.at)), [goes('status', r, h('span.rq-in', plain(E.status(r)))), retry(r)]);
 }
 function sessionCell(r) {
   if (!r.session) return two(dash(), null);
@@ -136,18 +137,19 @@ function sessionCell(r) {
 }
 function channelCell(r) {
   const c = data.channel(r.channel), a = data.account(r.channel, r.account);
-  return two(h('span.cut', c?.name || '已删除的渠道'), [h('span.rq-client', plain(E.client(r.client, true), '来自 ' + r.client)), a ? h('span.cut', a.name) : null]);
+  return two(h('span.cut', c?.name || '已删除的渠道'), [goes('client', r, h('span.rq-client', plain(E.client(r.client, true))), '来自 ' + r.client), a ? goes('account', r, h('span.cut.rq-in', a.name), a.name) : null]);
 }
 function modelCell(r) {
   return h('div.rq-model', E.provider(provider(r)), two(h('span.rq-name.cut', r.model),
-    [failed(r) ? goes('error', r, h('span.rq-err.rq-in.cut', failed(r)), r.error.text) : h('span.cut', realName(r)?.replace(/^↳ .*\//, '↳ ') || vendor(r)), tags(r)]));
+    [failed(r) ? goes('error', r, h('span.rq-err.rq-in.cut', failed(r)), r.error.text) : h('span.cut', realName(r)?.replace(/^↳ .*\//, '↳ ') || vendor(r)), h('span.rq-tags', tags(r))]));
 }
 function effortCell(r) {
   const n = r.tokens?.reasoning;
   return two(effort(r) || dash(), n ? [E.icon('reasoning', '思考的 Tokens'), h('span.num', fmt.num(n))] : null);
 }
 function ifaceCell(r) {
-  return two([E.protocol(r.protocol), wsTag(r)], [h('span.rq-how', plain(E.stream(r.stream))), converted(r) ? h('span.rq-conv', '→ ' + PNAME[upOf(r)].split(' ')[0]) : null]);
+  const ws = wsTag(r);
+  return two([E.protocol(r.protocol), ws ? goes('link', r, ws, ws.dataset.tip) : null], converted(r) ? goes('converted', r, h('span.rq-conv', '→', E.protocol(upOf(r))), '上游用 ' + PNAME[upOf(r)]) : null);
 }
 // 两小列：↑ 输入（下面缓存读），↓ 输出（下面缓存写）。
 const part = (icon, label, value, width, tone = '') => [h('span.rq-i' + tone + (value == null ? '.rq-void' : ''), E.icon(icon, label)), value == null ? h('span.rq-n' + width) : int(value, width)];
@@ -166,7 +168,7 @@ function durCell(r) {
   const speed = r.state === 'run' ? null : data.speed(r);
   const one = (icon, label, value, tone) => h('span.rq-t', { class: value ? tone : 'rq-void' }, E.icon(icon, label), value || sec(null));
   return two([one('duration', '总用时', clock(r), ''), one('firstToken', '首字', r.firstMs == null ? null : sec(r.firstMs), E.level.firstToken(r.firstMs))],
-    [one('speed', '速度', speed == null ? null : rapid(speed), speed == null ? '' : E.level.speed(speed))]);
+    [one('speed', '速度', speed == null ? null : rapid(speed), speed == null ? '' : E.level.speed(speed)), h('span.rq-flow', goes('stream', r, plain(E.stream(r.stream))))]);
 }
 // w 是最小宽度（含左右各 8 的空），grow 是宽屏多出来的地方怎么分。和表里有什么数据无关。
 const COLUMNS = [
@@ -188,8 +190,8 @@ function card(r) {
   const c = data.channel(r.channel), t = r.tokens, rate = t ? data.cacheRate(r) : null;
   const at = (id, cls, ...kids) => goes(id, r, h('span.rq-a' + cls, ...kids));
   return h('div.rq-card',
-    h('div.rq-1', at('model', '.grow', E.provider(provider(r)), h('b.cut', r.model)), retry(r), at('time', '', plain(E.status(r))), at('cost', '.rq-card-cost', money(r))),
-    h('div.rq-2', at('channel', '.grow', h('span.num', fmt.time(r.at)), h('span.cut', c?.name || '已删除的渠道')), r.session ? at('session', '.mono', short(r.session)) : null, r.effort ? at('effort', '', effort(r)) : null, at('dur', '.rq-card-dur', E.icon('duration', '总用时'), clock(r))),
+    h('div.rq-1', at('time', '.grow', E.provider(provider(r)), h('b.cut', r.model)), retry(r), at('time', '', plain(E.status(r))), at('cost', '.rq-card-cost', money(r))),
+    h('div.rq-2', at('time', '.grow', h('span.num', fmt.time(r.at)), h('span.cut', c?.name || '已删除的渠道')), r.session ? at('session', '.mono', short(r.session)) : null, r.effort ? at('effort', '', effort(r)) : null, at('dur', '.rq-card-dur', E.icon('duration', '总用时'), clock(r))),
     h('div.rq-2', failed(r) ? at('error', '.rq-err.grow', h('span.cut', failed(r))) : at('tokens', '.grow', t ? [E.icon('input', '输入'), fmt.tokens(data.inputTotal(r)), E.icon('output', '输出'), fmt.tokens(t.output)] : dash()),
       rate == null ? null : at('rate', '.' + (E.level.cache(rate) || 'dim'), E.icon('cache', '缓存率'), fmt.percent(rate)), at('protocol', '', E.protocol(r.protocol)), at('head', '', E.icon('headers', '请求头'))));
 }
@@ -263,7 +265,7 @@ function summary(r) {
   const dot = () => h('span.rq-dot', '·');
   return h('section.rq-sum', { dataset: { sec: 'top' } },
     h('div.rq-top', { dataset: { mark: 'model' } }, E.provider(provider(r), 'lg'), h('b.rq-wrap', r.model), h('span.dim.cut.grow', realName(r)), E.status(r)),
-    h('div.rq-q', h('span.rq-q', { dataset: { mark: 'effort' } }, r.effort ? E.effort(r.effort) : h('span.dim', '未指定思考')), tags(r), dot(), E.protocol(r.protocol), converted(r) ? [h('span.rq-conv', '→'), E.protocol(upOf(r))] : null, h('span.rq-how', plain(E.stream(r.stream))), wsTag(r)),
+    h('div.rq-q', h('span.rq-q', { dataset: { mark: 'effort' } }, r.effort ? E.effort(r.effort) : h('span.dim', '未指定思考')), tags(r), dot(), E.protocol(r.protocol), converted(r) ? [h('span.rq-conv', '→'), E.protocol(upOf(r))] : null, E.stream(r.stream), wsTag(r)),
     h('div.rq-q.dim', { dataset: { mark: 'time' } }, h('span.num', fmt.date(r.at) + ' ' + fmt.time(r.at)), dot(), h('span.cut', c?.name || '已删除的渠道'), a ? [dot(), h('span.cut', a.name)] : null, dot(), E.client(r.client), r.session ? [dot(), h('button.rq-sess', { type: 'button', onclick: () => { drawer?.close(); if (state.session !== r.session) page?.session(r.session); } }, E.icon('sessions'), '会话 ' + short(r.session) + ' 第 ' + (rounds.get(r.id)?.n || 1) + ' 轮')] : null),
     r.error && h('div.rq-bad', { dataset: { mark: 'error' } }, h('b', E.icon('bad'), r.error.title), h('p', r.error.text)),
     h('div.rq-facts',
@@ -382,8 +384,8 @@ E.page({
       const id = inHash();
       if (id === state.session) return;
       drawer?.close(); page?.unpeek(0);
-      if (id) { state.full = { top: mover().scrollTop, known, order, limit: state.limit }; Object.assign(state, { session: id, limit: PAGE }); known = null; draw(); mover().scrollTo({ top: 0 }); return; }
-      const was = state.full; Object.assign(state, { session: null, pushed: false, full: null, limit: was?.limit || PAGE }); known = was?.known || null; draw(); if (was) { order = was.order; draw(); mover().scrollTo({ top: was.top }); }
+      if (id) { state.full = { top: mover().scrollTop, filter: state.filter, known, order, limit: state.limit }; Object.assign(state, { session: id, limit: PAGE, filter: {} }); known = null; selects.forEach(sync => sync()); draw(); mover().scrollTo({ top: 0 }); return; }
+      const was = state.full; Object.assign(state, { session: null, pushed: false, full: null, filter: was?.filter || {}, limit: was?.limit || PAGE }); known = was?.known || null; selects.forEach(sync => sync()); draw(); if (was) { order = was.order; draw(); mover().scrollTo({ top: was.top }); }
     }
     const leave = event => { if (event.key === 'Escape' && state.session && !drawer && !document.querySelector('dialog[open],[popover="auto"]:popover-open')) page?.all(); };
     addEventListener('keydown', leave);
@@ -392,7 +394,7 @@ E.page({
     let known = null, snapshot = null, peeking = null, timer = 0, cols = [], now = [], loading = !page?.seen, broken = dim === 'error', focusId = null;
     const nodes = new Map();
 
-    const runs = h('span'), stats = h('div.rq-stats'), chips = h('div.rq-chips'), body = h('tbody'), head = h('thead'), group = h('colgroup'), more = h('div.rq-more'), blank = h('div'), talk = h('div.rq-talk');
+    const runs = h('span'), stats = h('div.rq-stats'), body = h('tbody'), head = h('thead'), group = h('colgroup'), more = h('div.rq-more'), blank = h('div'), talk = h('div.rq-talk');
     const table = h('table.rq-table', { 'aria-label': '请求记录' }, group, head, body);
     const fresh = h('button.rq-fresh.off', { type: 'button', onclick: () => { known = null; if (!state.auto) snapshot = structuredClone(rows()); mover().scrollTo({ top: 0 }); draw(); } });
     let hovering = false, order = [];
@@ -420,15 +422,17 @@ E.page({
       return node;
     };
     const all = rows();
-    const search = E.input({ label: '搜索请求', placeholder: '模型名', icon: 'search', clear: true, value: state.q, oninput: text => { state.q = String(text ?? ''); known = null; state.limit = PAGE; draw(); } });
+    const search = E.input({ label: '搜索请求', placeholder: '搜索', icon: 'search', clear: true, value: state.q, oninput: text => { state.q = String(text ?? ''); known = null; state.limit = PAGE; draw(); } });
     const channels = list(E.store.get('channels'));
+    const codes = uniq(all.filter(r => r.state === 'error').map(r => String(r.code || ''))).sort();
     const pickers = h('div.rq-picks',
+      picker('所有模型', ['model'], opts('model', uniq(all.map(r => r.model)).sort())),
       picker('所有渠道', ['channel'], channels.map(c => ({ value: 'channel:' + c.id, text: c.name }))),
       picker('所有账号', ['account'], channels.flatMap(c => list(c.accounts).map(a => ({ value: 'account:' + c.id + '/' + a.id, text: a.name, group: c.name })))),
       picker('所有客户端', ['client'], opts('client', uniq(all.map(r => r.client)))),
       picker('所有思考', ['effort'], opts('effort', [...EFFORTS, 'none'])),
       picker('所有接口', ['protocol', 'stream', 'link'], [...opts('protocol', [...PROTOCOLS, 'converted'], '接口'), ...opts('stream', ['stream', 'sync'], '返回'), ...opts('link', ['http', 'ws'], '连接')]),
-      picker('所有结果', ['state'], opts('state', ['run', 'done', 'error', 'cancel'])),
+      picker('所有结果', ['state', 'code', 'price'], [...opts('state', ['run', 'done', 'error', 'cancel'], '结果'), ...opts('code', codes, '错误码'), { value: 'price:none', text: '无价格', group: '价格' }]),
       picker('所有来源', ['key'], list(E.store.get('keys')).map(k => ({ value: 'key:' + k.id, text: k.name }))));
     const toggler = h('button.rq-toggle', { type: 'button', 'aria-expanded': 'false', onclick: () => { const on = pickers.classList.toggle('open'); toggler.setAttribute('aria-expanded', String(on)); } }, E.icon('search'), '筛选');
     function filtered() {
@@ -436,13 +440,10 @@ E.page({
       selects.forEach(sync => sync());
       mover().scrollTo({ top: 0 }); draw();
     }
-    function drawChips() {
-      const items = active();
-      chips.hidden = Boolean(state.session) || (!items.length && !state.q);
-      chips.replaceChildren(...items.map(([id, one]) => h('button.rq-chip', { type: 'button', 'aria-label': '去掉筛选 ' + DIMS[id].text, onclick: () => toggle(id, one) }, h('span.dim', DIMS[id].text), h('span.rq-chipv', DIMS[id].show(one)), E.icon('close'))),
-        items.length || state.q ? h('button.rq-clear', { type: 'button', onclick: clear }, '清除全部') : '');
-    }
+    // 条件就显示在上面的筛选框里，不另占一行，表格不动。看一个会话时没有筛选框，放在那一行里。
+    const chips = () => active().map(([id, one]) => h('button.rq-chip', { type: 'button', 'aria-label': '去掉筛选 ' + DIMS[id].text, onclick: () => toggle(id, one) }, h('span.dim', DIMS[id].text), h('span.rq-chipv', DIMS[id].show(one)), E.icon('close')));
     const clear = () => { state.filter = {}; state.q = ''; search.set(''); filtered(); };
+    const wipe = h('button.rq-clear', { type: 'button', hidden: true, onclick: clear }, '清除');
     function drawStats(items) {
       const s = data.stats(items), whole = !state.session && !active().length && !state.q && { week: 7, month: 30 }[state.range];
       if (whole) { // 前些天只有每天的合计
@@ -475,7 +476,7 @@ E.page({
       const fact = (label, ...value) => h('span.rq-fact', h('span.dim', label), ...value);
       talk.replaceChildren(h('b.rq-fact', E.icon('sessions'), '会话 ', h('span.mono', short(state.session))), h('span.rq-fact', E.client(last.client)), fact('开始', h('span.num', fmt.time(first.at))), fact('历时', h('span.num.rq-lasted', lasting(end - first.at))),
         h('span.rq-fact', E.provider(provider(last)), h('span.cut', { title: names.join('、') }, last.model + (names.length > 1 ? ' 等 ' + names.length + ' 个' : ''))),
-        moved ? h('span.rq-fact.yel', E.icon('warn'), '换过 ' + moved + ' 次账号') : h('span.rq-fact.dim', h('span.cut', data.account(last.channel, last.account)?.name || '')), h('span.grow'), back);
+        moved ? h('span.rq-fact.yel', E.icon('warn'), '换过 ' + moved + ' 次账号') : h('span.rq-fact.dim', h('span.cut', data.account(last.channel, last.account)?.name || '')), ...chips(), h('span.grow'), back);
     }
     function drawHead() {
       order = [];
@@ -522,7 +523,7 @@ E.page({
       fresh.classList.toggle('off', !waiting || (state.auto && !busy()));
       fresh.replaceChildren(E.icon('up'), waiting + ' 条新请求');
       runs.replaceChildren(h('button.rq-runs', { type: 'button', class: running ? '' : 'idle', title: state.session ? null : '只看进行中', onclick: () => { if (!state.session) toggle('state', 'run'); } }, running ? E.spinner() : null, running + ' 进行中'));
-      drawStats(state.session ? fits : shown); drawChips(); drawTalk(fits);
+      drawStats(state.session ? fits : shown); wipe.hidden = !active().length && !state.q; drawTalk(fits);
       const want = shown.slice(0, state.limit), ids = new Set(want.map(r => r.id));
       for (const [id, one] of nodes) if (!ids.has(id)) { one.tr.remove(); nodes.delete(id); }
       let before = body.firstChild;
@@ -545,6 +546,7 @@ E.page({
       const tr = event.target.closest('tr'), hit = event.target.closest('[data-go]'); if (!tr) return;
       page?.unpeek(0); focusId = tr.dataset.id;
       if (hit?.dataset.go === 'session') { drawer?.close(); if (state.session) page?.all(); else page?.session(E.store.get('requests.' + tr.dataset.id).session); return; }
+      if (hit?.dataset.go === 'filter') { drawer?.close(); const [dim, ...value] = hit.dataset.lit.split(':'); return toggle(dim, value.join(':')); }
       open(tr.dataset.id, hit?.dataset.go, hit?.dataset.lit);
     });
     let over = '';
@@ -558,7 +560,7 @@ E.page({
     body.addEventListener('keydown', event => {
       const tr = event.target.closest('tr'); if (!tr || event.target !== tr) return;
       const next = { ArrowDown: tr.nextSibling, ArrowUp: tr.previousSibling, Home: body.firstChild, End: body.lastChild }[event.key];
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(tr.dataset.id, 'head', 'head'); }
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(tr.dataset.id, 'top', 'time'); }
       else if (next) { event.preventDefault(); tr.tabIndex = -1; next.tabIndex = 0; focusId = next.dataset.id; next.focus(); }
     });
 
@@ -577,7 +579,7 @@ E.page({
       unpeek(wait = 160) { clearTimeout(timer); const end = () => { if (!peeking) return; peeking.close(); peeking = null; draw(); }; if (wait) timer = setTimeout(end, wait); else end(); },
     };
     root.append(E.header({ title: '请求', left: runs, actions: [narrow.matches ? null : fresh, narrow.matches ? null : range, auto] }),
-      h('div.page.rq-page', narrow.matches ? range : null, stats, h('div.rq-bar', h('div.rq-search', search), narrow.matches ? fresh : null, toggler, pickers), talk, chips, h('div.card.rq-box', scroll)));
+      h('div.page.rq-page', narrow.matches ? range : null, stats, h('div.rq-bar', h('div.rq-search', search), narrow.matches ? fresh : null, toggler, pickers, wipe), talk, h('div.card.rq-box', scroll)));
     drawHead(); draw();
     const wait = loading && setTimeout(() => { loading = false; draw(); }, 260);
     let wide = scroll.clientWidth;

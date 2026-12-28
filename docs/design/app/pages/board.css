@@ -57,7 +57,7 @@
 .bd-scale{display:flex;gap:4px;align-items:center;font-size:12px;color:var(--dim)}
 @media (max-width:1100px){.bd-cards{grid-template-columns:repeat(3,minmax(0,1fr))}.bd-mid{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:760px){.bd-legend{flex-wrap:wrap;gap:4px 10px;height:48px;align-content:flex-start}.bd-cards{grid-template-columns:repeat(2,minmax(0,1fr))}.bd-plot{min-height:170px}.bd-bars{gap:1px}.bd-name{max-width:150px}.bd-rankbody table{table-layout:auto;min-width:0}.bd-rankbody th:nth-child(n){width:auto}}
-.bd-go{border:0;background:none;padding:0;margin:0;font:inherit;color:inherit;cursor:pointer;border-radius:4px}
+.bd-go{cursor:pointer}.bd-go:not(.pill){border:0;background:none;padding:0;margin:0;font:inherit;color:inherit;border-radius:4px}
 .bd-go:hover{background:var(--soft);box-shadow:0 0 0 3px var(--soft);color:var(--accent)}
 .bd-fill{display:block;width:100%;text-align:right}
 .bd-day{align-self:flex-start;display:flex}

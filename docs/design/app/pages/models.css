@@ -39,9 +39,7 @@
 .md-effort,.md-split{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
 .md-effort .ad-code{overflow-wrap:anywhere}
 .md-split{gap:4px}
-.md-eff{display:inline-flex;align-items:center;gap:1px;padding:0 2px 0 9px;border:1px solid var(--line);border-radius:11px;font-size:12px;background:var(--card)}
-.md-eff{height:22px;position:relative}
-.md-item .md-eff,.ch-chip .md-eff{padding:0 8px}.md-item .md-eff{height:18px;border-radius:9px;color:var(--dim)}
-.md-eff .btn{position:absolute;right:0;top:0;height:100%;min-height:0;width:18px;border:0;border-radius:9px;background:var(--card);opacity:0}
+.md-eff{display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:9px;font-size:12px;font-weight:500;line-height:18px;background:var(--well);position:relative}
+.md-eff .btn{position:absolute;right:0;top:0;height:100%;min-height:0;width:18px;border:0;border-radius:9px;background:var(--well);opacity:0}
 .md-eff:hover .btn,.md-eff:focus-within .btn{opacity:1}
 @media (hover:none){.md-eff .btn{opacity:1}}

@@ -756,7 +756,7 @@ E.protocol = fixed({ chat: { text: 'Chat Completions', tone: 'p-chat' }, respons
 const FACES = [['chat', 'Chat', 'Chat', 'Chat Completions'], ['responses', 'Responses', 'Resp', 'Responses'], ['messages', 'Messages', 'Msg', 'Messages'], ['gemini', 'Gemini', 'Gem', 'Gemini']];
 E.protocols = (list, compact) => h('span.faces', { class: compact && 'compact', role: 'group', 'aria-label': '接口' },
   FACES.map(([id, text, short, full]) => list.includes(id) ? E.pill({ text: compact ? short : text, tone: 'p-' + id, tip: full }) : h('i.no')));
-E.stream = fixed({ stream: { text: '流式', tone: 's-stream', icon: 'stream' }, sync: { text: '非流式', tone: '', icon: 'sync' }, ws: { text: 'WebSocket', tone: 'purple', icon: 'ws' } });
+E.stream = fixed({ stream: { text: '流式' }, sync: { text: '非流式' }, ws: { text: 'WebSocket' } });
 E.effort = fixed(Object.fromEntries(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(one => [one, { text: one, tone: 'effort e-' + one, tip: '推理强度' }])));
 E.tier = value => value === 'standard' ? null : fixed({ fast: { text: 'fast', tone: 'blue', tip: '快速档，价格更高' }, flex: { text: 'flex', tone: '', tip: '慢速档，价格更低' } })(value);
 E.auth = fixed({ oauth: { text: 'OAuth', icon: 'login' }, 'setup-token': { text: 'Setup Token', icon: 'login' }, apikey: { text: 'API Key', icon: 'key' } });
