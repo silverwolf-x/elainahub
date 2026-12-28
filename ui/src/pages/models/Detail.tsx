@@ -2,12 +2,12 @@ import { t } from "nsh/i18n";
 import { cleanup, effect, signal, untracked, View } from "nsh";
 import { type Member, type Official, fingerprint, previewNames, say, why } from "../../api";
 import * as T from "../../text";
-import { Button, Drawer, type IconName, Label, Pill, StateMark, TextField, type Tone } from "../../ui";
+import { Button, Drawer, EditField, type IconName, Label, Pill, StateMark, TextField, type Tone } from "../../ui";
 import { VERDICT } from "../channels/test";
 import { AboutSection } from "./about";
 import { PriceHeads, Prices, rateName, vendorName } from "./cells";
 import { Targets } from "./Route";
-import { custom, data, opened, prices, reroute, setPattern, split } from "./state";
+import { custom, data, opened, ownPrice, priceOf, prices, reroute, setPattern, setPrice, split } from "./state";
 
 const Title = (props: { text: string; note?: string }) => (
   <View class="flex-row items-baseline gap-2"><View class="shrink-0"><Label strong text={props.text} /></View><Label size="xs" tone="muted" wrap grow text={props.note ?? ""} /></View>
@@ -65,7 +65,8 @@ function Body(props: { one: Official }) {
     }, 300);
     cleanup(() => clearTimeout(timer));
   });
-  const price = () => prices()?.models[props.one.official];
+  const price = () => priceOf(props.one.official);
+  const pricing = signal(false);
   const rates = () => (price() ? [price()!, ...(price()!.more ?? [])].map((rate, at) => ({ rate, at })) : []);
   const before = () => new Set(props.one.members.map((member) => member.model));
   const changes = () => {
@@ -85,6 +86,11 @@ function Body(props: { one: Official }) {
           </Each>
           <If when={rates().some((row) => row.rate.write_1h !== undefined)}><View class="pt-1.5"><Label size="xs" tone="muted" text={t("models.write_1h", { price: price()!.write_1h ?? "–" })} /></View></If>
         </View>
+      </If>
+      <If when={prices()}>
+        <If when={pricing()} else={<View class="items-start"><Button size="sm" icon="edit" text={t("models.own_price")} onPress={() => pricing.set(true)} /></View>}>
+          <View class="gap-1"><EditField mono class="w-full" label={t("models.own_price")} placeholder="3/15/0.3/3.75" value={ownPrice(props.one.official)} onSave={(value) => void setPrice(props.one.official, value)} /><Label size="xs" tone="muted" wrap text={t("models.own_price_note")} /></View>
+        </If>
       </If>
       <Title text={t("nav.channels")} />
       <If when={props.one.members.length} else={<Label tone="muted" text={t("models.no_provider")} />}>

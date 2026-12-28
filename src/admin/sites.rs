@@ -197,7 +197,8 @@ impl Drop for Busy {
 pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
     let busy = Busy::start(&app)?;
     let login = login(&app, &ask)?;
-    let (_, host) = normalize(&login.base).map_err(Failure::bad)?;
+    // 带端口，同一台机器上的两个站点才分得开。
+    let host = login.base.split('/').nth(2).unwrap_or(&login.base).to_owned();
     let site = open(&app, &login).await?;
     let fail = |why| Failure::upstream(hidden(&app, why, &login.secret));
     let groups = site.groups().await.map_err(fail)?;

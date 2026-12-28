@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { computed, Scroll, Text, View } from "nsh";
 import * as T from "../../text";
 import { go } from "../../shell/routes";
-import { Brand, Button, Card, Empty, Label, Mini, PressArea } from "../../ui";
+import { Brand, Button, Card, Empty, Label, Mini, PressArea, tip } from "../../ui";
 import { brandOf, gaugeOf, Level, usable, windowName, windowsOf, windowTone } from "../channels/cells";
 import { channels } from "../channels/state";
 
@@ -30,7 +30,7 @@ export function Quota() {
                 <View class="w-53 shrink-0">
                   <Each of={one().windows.slice(0, 3)} key={(window) => window.label}>
                     {(window) => (
-                      <View tooltip={window().now.tip} class="h-4.5 flex-row items-center gap-2">
+                      <View tooltip={tip(window().now.tip)} class="h-4.5 flex-row items-center gap-2">
                         <Text class="truncate w-10 text-xs text-muted-foreground">{windowName(window().label)}</Text>
                         <View class="flex-1"><Level value={window().now.used / 1000} tone={windowTone(window().now.used)} /></View>
                         <Text class={`w-9 text-right text-xs tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(window().now.used)]}`}>{T.percent(window().now.used / 1000)}</Text>

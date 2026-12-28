@@ -1,13 +1,13 @@
 import { t } from "nsh/i18n";
-import { cleanup, computed, effect, List, signal, Text, View, windowSize } from "nsh";
+import { cleanup, computed, effect, List, signal, Storage, Text, View, windowSize } from "nsh";
 import { listen, type Held, type Official, say } from "../api";
 import * as T from "../text";
-import { Amount, Brand, Button, Checkbox, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, Pill, PressArea, SearchField, Segmented, Select, StateMark, Switch, TextField, tip } from "../ui";
+import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, Pill, PressArea, SearchField, Segmented, Select, StateMark, Switch, TextField, tip } from "../ui";
 import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { channelName, New, naming } from "./models/Route";
-import { accept, canFilter, change, custom, data, loadPrices, opened, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
+import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
 import { brandOf } from "./requests/cells";
 
 type Tab = "all" | "off" | "unpriced" | "held" | "loose" | "custom";
@@ -32,7 +32,7 @@ const byName = computed(() => new Map(names().map((one) => [one.official, one]))
 const looseByName = computed(() => new Map((data()?.unnamed ?? []).map((one) => [one.model, one])));
 const heldByName = computed(() => new Map((prices()?.held ?? []).map((one) => [one.name, one])));
 /** 关掉花费插件就没有价表，这时不说谁没有价格。 */
-const unpriced = (one: Official) => !!prices() && !prices()!.models[one.official];
+const unpriced = (one: Official) => !!prices() && !priceOf(one.official);
 const has = (text: string) => text.toLowerCase().includes(query().trim().toLowerCase());
 const shown = computed(() => names().filter((one) => (tab() !== "off" || !one.enabled) && (tab() !== "unpriced" || unpriced(one)) && (!canFilter() || able(one.about, canFilter()!)) && (has(one.official) || one.members.some((member) => has(member.model)))));
 /** 厂商到它的模型。O(模型数)。 */
@@ -42,6 +42,8 @@ const groups = computed(() => {
   return out;
 });
 const folded = signal<ReadonlySet<string>>(new Set());
+Storage.getItem("models.folded").then((text) => { if (text) folded.set(new Set(JSON.parse(text) as string[])); }).catch(complain);
+const fold = (vendor: string) => { folded.set(flipped(folded(), vendor)); Storage.setItem("models.folded", JSON.stringify([...folded()])).catch(complain); };
 const flipped = (set: ReadonlySet<string>, one: string) => { const next = new Set(set); if (!next.delete(one)) next.add(one); return next; };
 /** 拍平成一张列表，第一个字母是哪种行：g 厂商，m 模型，h 价格待确认，l 没关联，c 自定义。 */
 const rows = computed(() => {
@@ -98,7 +100,7 @@ function VendorRow(props: { name: string }) {
   return (
     <View class={`h-9 bg-head ${ROW}`}>
       <Checkbox label={t("models.select_all", { name: vendorName(props.name) })} on={n() > 0 && n() === list().length} some={n() > 0 && n() < list().length} onChange={all} />
-      <PressArea accessibilityLabel={vendorName(props.name)} expanded={!folded().has(props.name)} onPress={() => folded.update((set) => flipped(set, props.name))} class={`h-full min-w-0 flex-1 flex-row items-center gap-2 ${FOCUS}`}>
+      <PressArea accessibilityLabel={vendorName(props.name)} expanded={!folded().has(props.name)} onPress={() => fold(props.name)} class={`h-full min-w-0 flex-1 flex-row items-center gap-2 ${FOCUS}`}>
         <If when={list()[0]}>{(one) => <Brand name={brandOf(one().official)} size="sm" />}</If>
         <Label strong text={vendorName(props.name)} /><Text class="text-xs tabular-nums text-muted-foreground">{String(list().length)}</Text>
         <Icon name={folded().has(props.name) ? "next" : "down"} size="xs" tone="muted" />
@@ -111,9 +113,9 @@ function VendorRow(props: { name: string }) {
 function ModelRow(props: { name: string }) {
   let last = byName().get(props.name)!;
   const one = computed(() => (last = byName().get(props.name) ?? last));
-  const price = () => prices()?.models[one().official];
+  const price = () => priceOf(one().official);
   const ids = () => [...new Set(one().members.map((member) => member.channel_id))];
-  const tags = () => [...marks(price()), ...(one().changed ? [{ text: t("models.custom_rule") }] : [])];
+  const tags = () => [...marks(price()), ...(ownPrice(one().official) ? [{ text: t("models.own_price") }] : []), ...(one().changed ? [{ text: t("models.custom_rule") }] : [])];
   const limit = (n: number | null | undefined) => <Text class={`text-right text-sm tabular-nums ${n == null ? "text-faint" : "text-foreground"}`} style={{ width: COLS.size }}>{sizeOf(n)}</Text>;
   const none = () => <Pill text={t("common.unpriced")} tone="yellow" tip={t("models.not_listed")} />;
   const title = () => <View class="min-w-0 flex-1 flex-row items-center gap-2"><Label strong text={one().official} /><Marks list={tags()} /></View>;
