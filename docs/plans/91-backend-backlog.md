@@ -8,20 +8,20 @@
 
 | 要求 | 代码现状 | 下一步 |
 |---|---|---|
-| 渠道能多选，多选时一起改设置 | 没有，之前也漏记 | 列表加勾选；选中后出一条操作栏：启停、策略、粘性、代理、账号优先级、测试、删除 |
-| 模型指纹做默认测试，隐藏提示词一起测 | 只有隐藏提示词，指纹没做 | “测试”按钮一次测完，存历史 |
-| 强度从模型名里自动拆出 | 没有 | 见“模型” |
-| 进行中的请求，首字实时刷新 | 结束后才推送 | 见“请求” |
-| 看和改凭据，能输 JSON | 能导入，不能看和改 | 见“渠道和账号” |
-| Claude 的几种登录、粘整段 settings.json | 有浏览器登录和长期令牌 | 补企业网关和粘贴识别 |
+| 渠道能多选，多选时一起改设置 | 已做 | 列表加勾选；选中后出一条操作栏：启停、策略、粘性、代理、账号优先级、测试、删除 |
+| 模型指纹做默认测试，隐藏提示词一起测 | 已做插件 model-fingerprint、POST /api/try/fingerprint、Test.tsx（未编译；Detail 还没接） | 接进 Detail；只移植了分布部分 |
+| 强度从模型名里自动拆出 | 后端已做，没编译过 | 模型页标出拆出来的、给开关，见“模型” |
+| 进行中的请求，首字实时刷新 | 已做（未编译）：在途表在 `src/admin/live.rs`，事件 `flight`，网页按编号原地替换 | 编译后实测 |
+| 看和改凭据，能输 JSON | 已做，未编译：`POST accounts/{id}/secret`，抽屉里直接看和改 | 管理密码用的是管理口令或手机口令，没有另设密码 |
+| Claude 的几种登录、粘整段 settings.json | 已做（未编译） | 企业网关：粘 settings.json 新建渠道，网页识别；管理密钥在网页和导入接口拒收，直接加密钥接口还没拦 |
 | Codex 设备码、多行令牌、WebSocket 开关 | 没有 | 见“渠道和账号” |
-| 共用设置：全局默认值，渠道可单独改 | 只有全局代理 | 放进设置那一页，不加二级菜单 |
-| 接口转换按渠道设 | 只有自动 | 自动、原样、转成某个、不接 |
-| 上游倍率，自动探测，只展示 | 没有 | 读不到就写“倍率未知”，不让用户手填 |
-| new-api、sub2api 整站导入 | 没有 | 见“站点导入” |
+| 共用设置：全局默认值，渠道可单独改 | 部分已做（未编译）：策略、粘性可全局设、渠道可改；尝试次数只有全局；代理原有。超时、自动停用没做 | `server.strategy`、`server.sticky`、`server.max_tries`；渠道控件在 `Overrides.tsx`，待接入详情 |
+| 接口转换按渠道设 | 已做（未编译） | 渠道里 `convert = { chat = "responses" }`：不写是自动，写自己是原样，`"off"` 不接；控件待接入详情 |
+| 上游倍率，自动探测，只展示 | 已做（未编译）：balance.rs 登记表随余额刷新，渠道详情显示 | 读不到就写“倍率未知”，不让用户手填 |
+| new-api、sub2api 整站导入 | 后端已做，未编译；界面没做 | 见“站点导入” |
 | 点“检查更新”就现查，直连不通也能查到 | 只问 GitHub 一家 | 见“检查更新” |
-| 上游 WebSocket | 没有 | 最后做，单独写 plan |
-| 自定义模型（别名、换路）、提醒横幅、插件视图 | 后端有，新页面没有入口 | 补入口 |
+| 上游 WebSocket | 没有，plan 已写（`96-websocket.md`） | 最后做。渠道开关，默认关；自己写帧，不加依赖；握手失败退回 HTTP |
+| 自定义模型（别名、换路）、提醒横幅、插件视图 | 后端有；请求详情里的插件视图和“展开”按钮已做。别名、换路已做：模型详情里改目标和先后（`ui/src/pages/models/Route.tsx`），含“结果不明时重发”；模型页还要放 `<Custom />` | 补其余入口 |
 
 每一项都要守后来定的规矩：
 
@@ -45,8 +45,9 @@
 |---|---|---|
 | 进行中 | 请求结束、写进数据库后才通知网页（`src/store/writer.rs:1046-1054`） | 内存里记在途请求，推送开始、首字、进度、结束；结束时用同一个编号，网页原地替换 |
 | 流式 / WebSocket | 只有 HTTP 和流式（`src/types.rs:477` 的 `Transport` 只有 `Http`、`Sse`，记的是上游回包） | WebSocket 是连接，不是接口类型，也不是流式的第三个值。每条记录存 `client_transport`、`upstream_transport`（各为 http 或 ws）、连接编号、退回原因；一轮一条记录，各有用量、用时、花费，走 WebSocket 的一轮记为流式。工作量大，单独写 plan |
-| 请求头对比 | 四份都已分开存（`src/admin/query.rs:114-117`） | 不用改后端，网页自己比出改、加、删 |
+| 请求头对比 | 四份都已分开存（`src/admin/query.rs:114-117`） | 已做：网页自己比出改、加、删，详情里排第一段 |
 | 接口转换 | 转换已有，请求记录里看不到上游接口 | 记下上游实际用的接口，能按“已转换”筛选 |
+| 事实和头进核心 | ft-facts、ft-headers 两个插件 | 已做：事实是 `attempt` 表的列（库版本 5），头的设置是配置 `[headers]`，`replay_of` 删掉；未编译 |
 | 强度、档位 | 只在可关掉的 `ft-model-check` 里 | 写进请求表，要的和实发的都存 |
 | 列表 | 没有账号名，筛选项少 | 加账号名；按时间、类型、强度、档位、接口、账号筛选和排序；汇总跟着筛选走 |
 
@@ -172,10 +173,10 @@ SQLite 不按表给页数（系统的 `winsqlite3.dll` 有没有 `dbstat` 没有
 | 功能 | 要做 |
 |---|---|
 | 调度 | ~~去掉权重，先按优先级分组再套策略，加随机~~（已做）；粘性会话时长可设 |
-| 看和改凭据 | 单个账号取明文、写回表单或 JSON、导出。要管理密码，不缓存，记谁在何时看过，不记内容 |
-| 地址补全 | 带不带 `https://`、`/v1`、完整端点都认。本机和内网先试 http。规则在 `src/discover.rs` 和 `src/config/read.rs:214` 两处一起改 |
+| 看和改凭据（已做） | 单个账号取明文、写回表单或 JSON、导出。要管理密码，不缓存，记谁在何时看过，不记内容 |
+| 地址补全 | 带不带 `https://`、`/v1`、完整端点都认。本机和内网先试 http。已做（未编译）：只用 `src/discover.rs` 的 `normalize`；本机和内网默认 http，不自动退回 https |
 | Claude | 浏览器登录、长期 OAuth 令牌、API Key、企业网关四种；按前缀识别，能粘整段 settings.json；管理密钥拒收并说明原因 |
-| Codex | 补设备码登录、多行 refresh_token、逐条导入结果；WebSocket、服务档位、图片工具三个开关 |
+| Codex | 补设备码登录、多行 refresh_token、逐条导入结果（设备码和多行令牌已做，未编译；设备码接口照 CLIProxyAPI `sdk/auth/codex_device.go`）；WebSocket、服务档位、图片工具三个开关 |
 | 默认测试 | 模型指纹（lm-detector，MIT）和隐藏提示词，一次测完，推送进度，存历史 |
 | 倍率 | sub2api 用密钥读 `/v1/sub2api/billing`；new-api 用密钥读 `/api/log/token`；读不到用账单核对实测；都没有就写“倍率未知”和原因 |
 | 接口转换 | 每个渠道按客户端接口设：自动、原样、转成某个接口、不接。默认自动 |
@@ -185,6 +186,14 @@ SQLite 不按表给页数（系统的 `winsqlite3.dll` 有没有 `dbstat` 没有
 
 自动拆分强度，默认开，参考 AxonHub 的“自动推理强度”。`gemini-3.6-flash-high` 认成 `gemini-3.6-flash` 加 `high`；反过来，要 `high` 时换成上游带后缀的名字。只有去掉后缀剩下的是已知模型才拆，`qwen4-max` 这类真名不拆。拆错了能手动改回。
 
+后端已做（`src/names.rs`、`src/route.rs`），没编译过：
+
+- 认的强度：none、minimal、low、medium、high、xhigh、max（new-api 的后缀表，含 AxonHub 的五个）。整个名字已在价表或用户正则里就不拆。计价按去掉后缀的官方名。
+- 选路查表：建快照时每个渠道记下“强度到带后缀的名字”。客户端没写强度、或写的没有对应写法时，先用不带后缀的名字，只有带后缀的就用 medium，再是 high。用户自定义模型和渠道别名不走这条。
+- 关掉单个名字：配置 `[name."gemini-3.6-flash-high"] split = false`。
+- 接口字段（状态接口）：`names[].members[].effort` 是拆出的强度或 null；`unnamed[].unsplit` 为 true 表示被用户关掉了拆分。界面（`ui/src/api.ts` 的 `Member`、`Loose` 和模型页）还没做。
+- 没做：客户端直接请求带后缀的名字、而上游只有不带后缀的名字时，不会改写成“基础名加强度参数”。
+
 ## 数据占用
 
 ~~各部分的大小和分别清理~~ 已做，见“用量、存储和插件接口”。
@@ -192,6 +201,22 @@ SQLite 不按表给页数（系统的 `winsqlite3.dll` 有没有 `dbstat` 没有
 ## 站点导入
 
 识别 new-api 和 sub2api，登录，列分组、倍率和模型，列出或创建密钥，每个分组存成普通渠道。同步时上游删掉的只停用，不删。遇到验证码或两步验证就提示改用令牌，不绕过。
+
+后端已做（`src/sites.rs`、`src/admin/sites.rs`，配置 `[[site]]`），未编译，没连过真实站点。密码或令牌存进 `secrets.dat`。
+
+| 接口 | 请求 | 回答 |
+|---|---|---|
+| `GET /api/sites` | 无 | `{items: [{id, kind: "new_api"\|"sub2api", base_url, user, groups: {分组名: 渠道编号}}]}` |
+| `POST /api/sites/look` | `{base_url, user?, secret, user_id?}`。`user` 空着时 `secret` 是访问令牌 | `{kind, base_url, groups: [{name, description, ratio: number\|null, models: string[], keys: number}]}`。sub2api 的 `models` 是空的，导入后由渠道探测补上 |
+| `POST /api/sites/import` | 同上，另加 `groups?: string[]`（不写是全部）；缺密钥的分组会在站点上新建一把 | `{id: number\|null, channels: {分组名: 渠道编号}, skipped: [{group, why: Said}]}` |
+| `POST /api/sites/{id}/sync` | 无 | `{disabled: string[], rekeyed: string[], deleted_here: string[], new: string[], skipped: [{group, why: Said}]}`。`new` 只列出，不自动导入 |
+
+出处（`tmp/ref`）：
+
+- new-api：`router/api-router.go:28,81,99-101,292-300`；登录 `controller/user.go:63,159`、`service/auth_session.go:44`、两步验证 `service/login_verification.go:15`；分组和倍率 `controller/group.go:26`；模型 `controller/user.go:638`；密钥 `controller/token.go:132,190,299`、`model/token.go:17`；验证码 `controller/misc.go:73`。
+- sub2api（`backend/`）：`internal/server/routes/auth.go:243`、`routes/user.go:83-96`；登录 `internal/handler/auth_handler.go:76,234,286`；分组和倍率 `internal/handler/api_key_handler.go:322,344`、`dto/types.go:56,93`；建密钥 `api_key_handler.go:34`；验证码开关 `dto/settings.go:62,65`。
+
+没做：读旧版 new-api 的会话 Cookie 登录（账号密码拿不到 `access_token` 时提示改用令牌）；登录时要求加密密码的 new-api 站点同样只能用令牌；增加分组要删掉站点条目重新导入，界面上还没有删除站点的接口。
 
 ## 看板
 

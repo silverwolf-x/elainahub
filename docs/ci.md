@@ -23,7 +23,7 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 
 它下载那次运行的 `build` 产物到 `tmp/local-运行号`，`ui` 产物放进其中的 `ui/`；缺哪一半会说明（没有 `build` 就不跑测试）。然后每个测试单独一个进程、一个接一个跑，和该提交源码里的 `#[test]` 对名字，有失败或漏跑就退出 1。不启动主程序，`LOCALAPPDATA`、`TEMP` 等都指进这个目录。全部通过才合并。
 
-- `tests/` 里的测试并在库的测试程序里（`src/lib.rs` 末尾），加文件要在那里登记。
+- `tests/` 里的测试编成一个程序 `it`（`tests/main.rs`），加文件要在那里登记。
 - 没有单元测试的目标在清单里写 `test = false`、`bench = false`，往里加 `#[test]` 时编译会失败。
 - 产物里的 `elainahub.exe` 是开发版，旁边有 `portable.txt`，可用 `--keep` 留下来手动验收。
 
