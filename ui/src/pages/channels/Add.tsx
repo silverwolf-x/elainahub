@@ -46,7 +46,7 @@ function Tile(props: { name: string; note: string; brand: string; on: boolean; o
     </PressArea>
   );
 }
-const note = (preset: Preset) => (preset.logins.includes("oauth") ? (preset.logins.includes("api_key") ? t("channels.login_or_key") : t("channels.login_only")) : "API key");
+const note = (preset: Preset) => (preset.logins.includes("oauth") ? (preset.logins.includes("api_key") ? t("channels.login_or_key") : t("channels.login_only")) : t("common.key"));
 const BRAND: Record<string, string> = { codex: "openai", moonshot: "kimi" };
 
 function Custom() {

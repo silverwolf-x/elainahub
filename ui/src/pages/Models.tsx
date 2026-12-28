@@ -18,7 +18,7 @@ const tab = signal<Tab>("all");
 const adding = signal(false);
 const confirming = signal<string[] | null>(null);
 
-// 和网关归类时一样清理名字（src/names.rs 的 clean）：规则比的是清理后的写法。
+// 和网关归类时一样清理名字（src/channels/names.rs 的 clean）：规则比的是清理后的写法。
 function cleaned(model: string) {
   const untag = (text: string) => text.replace(/^(\s*(\[[^\]]*\]|【[^】]*】))+/, "");
   return untag(untag(model).split("/").pop()!).trim().toLowerCase().replace(/(\d)p(?=\d)/g, "$1-")
