@@ -24,9 +24,15 @@
 
 Button、IconButton、CopyButton、Pill、FilterChip、StateMark、StatusMark、StreamPill、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Tabs、Switch、Checkbox、TextField、SearchField、Field、Menu、Popover、Dialog、Confirm、Drawer、Card、Stat、Bar、Dots、Empty、DataTable、Amount、toast、tip、Icon。
 
-- 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。
+- 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表给 fit={最多行数}，不要自己算高度（手机上会多出空白）。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
 - 能撤销的直接做并给撤销；不能撤销的才用 Confirm。没有折叠菜单。
+
+## 顶栏和弹层
+
+- 每页的主操作（时间范围、刷新、添加按钮）放顶栏右边，在深浅色按钮左边，页面内容里不另起一行。页面导出 `XxxHead`（片段，不带外框），在 src/shell/Shell.tsx 的 `HEADS` 登记一行。添加按钮用 `<Button variant="primary" icon="plus" text="添加渠道" />`，窄屏顶栏放不下的时间范围挪进页面内容。
+- Dialog 居中靠弹层上的 `m-auto`。
+- 提示条画在最上面那层弹层里（useLayer），新加的弹层控件要放 `<Toasts />`。窄屏抬高到底部导航之上。
 
 ## 动效
 

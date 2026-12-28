@@ -61,6 +61,8 @@ export function DataTable<T extends { id: string | number }>(props: {
   twoLines?: boolean;
   /** 这一行上方画一条细线。线浮在行里，不改行高。 */
   ruled?: (row: T) => boolean;
+  /** 放在卡片里时给：按内容定高，最多这么多行，再多就里面滚。外面不要再写高度。 */
+  fit?: number;
   /** 离顶上多远。 */
   onOffset?: (offset: number) => void;
   /** 变了就回到最上面。 */
@@ -116,8 +118,17 @@ export function DataTable<T extends { id: string | number }>(props: {
     },
   }));
   const open = (at: number) => { const row = view()[at]; if (row) props.onRow?.(row); };
+  const fitted = () => (props.fit ? { height: 36 + Math.max(1, Math.min(props.fit, view().length)) * (props.rowHeight ?? (props.twoLines ? 52 : 44)) } : undefined);
+  const card = (row: () => T) => (
+    <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>
+      {props.card!(row)}
+    </Base>
+  );
+  // 手机上的卡片高度说不准，行数不多时直接排开，下面不留空白。
+  const flat = () => !!props.fit && view().length <= props.fit;
   return (
     <If when={props.card && windowSize().width < 760} else={
+      <View class={props.fit ? "" : "min-h-0 flex-1"} style={fitted()}>
       <BaseTable
         ref={(ref: DataTableRef) => (table = ref)} onScroll={({ offset }) => props.onOffset?.(offset.y)} columnSelectable={false} movableColumns={false} resizableColumns={false}
         data={data()} columns={columns()} accessibilityLabel={props.label} class="min-h-0 flex-1"
@@ -131,15 +142,18 @@ export function DataTable<T extends { id: string | number }>(props: {
           row: "border-b border-line bg-card", rowHover: "bg-accent", cell: "px-0 text-sm text-card-foreground", fixedEdge: "border-border",
         }}
       />
+      </View>
     }>
       <If when={view().length} else={props.empty}>
-        <List ref={(ref: ListRef) => (list = ref)} onScroll={(event) => props.onOffset?.(event.offset.y)} each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1" onLoadMore={() => { if (props.hasMore && !props.loading) props.onLoadMore?.(); }}>
-          {(row) => (
-            <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>
-              {props.card!(row)}
-            </Base>
-          )}
-        </List>
+        <If when={flat()} else={
+          <View class={props.fit ? "" : "min-h-0 flex-1"} style={props.fit ? { height: props.fit * 92 } : undefined}>
+            <List ref={(ref: ListRef) => (list = ref)} onScroll={(event) => props.onOffset?.(event.offset.y)} each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1" onLoadMore={() => { if (props.hasMore && !props.loading) props.onLoadMore?.(); }}>
+              {card}
+            </List>
+          </View>
+        }>
+          <View accessibilityLabel={props.label}><Each of={view()} key={(row) => String(row.id)}>{card}</Each></View>
+        </If>
       </If>
     </If>
   );

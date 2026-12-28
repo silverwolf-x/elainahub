@@ -2,6 +2,7 @@ import { type JSX, Scroll, Text, View } from "nsh";
 import { Dialog as BaseDialog, Menu as BaseMenu, MenuItem as BaseItem, MenuSeparator as BaseSeparator, Popover as BasePopover, Sheet } from "nsh/base";
 import { Button, IconButton, type ButtonProps } from "./Button";
 import { Icon, type IconName } from "./Icon";
+import { useLayer } from "./Toast";
 import { OPTION, POPUP, POPUP_END, POPUP_START } from "./tokens";
 
 /** 菜单。trigger 给一个 Button 或 IconButton。 */
@@ -47,12 +48,14 @@ interface PanelProps { open: boolean; onClose: () => void; title: string; note?:
 
 /** 对话框。footer 放按钮，靠右，主按钮在最后。 */
 export function Dialog(props: PanelProps) {
+  const Toasts = useLayer(() => props.open);
   return (
     <BaseDialog open={props.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }} accessibilityLabel={props.title} backdropClass="bg-scrim"
-      class="max-h-[90%] w-130 max-w-[94%] overflow-hidden rounded-xl border border-border bg-popover shadow-2xl">
+      class="m-auto max-h-[90%] w-130 max-w-[94%] overflow-hidden rounded-xl border border-border bg-popover shadow-2xl">
       <Head title={props.title} note={props.note} onClose={props.onClose} />
       <Scroll class="min-h-0 shrink" contentClass="gap-3.5 px-5 py-4">{props.children}</Scroll>
       <If when={props.footer}><View class="flex-row justify-end gap-2 border-t border-line px-5 py-3">{props.footer}</View></If>
+      <Toasts />
     </BaseDialog>
   );
 }
@@ -70,12 +73,14 @@ export function Confirm(props: { open: boolean; onClose: () => void; title: stri
 
 /** 右边滑出的抽屉，看一条的详情。窄屏占满。 */
 export function Drawer(props: PanelProps) {
+  const Toasts = useLayer(() => props.open);
   return (
     <Sheet open={props.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }} side="right" accessibilityLabel={props.title} backdropClass="bg-scrim"
       popupClass="h-full w-144 max-w-full border-l border-border bg-popover shadow-2xl">
       <Head title={props.title} note={props.note} onClose={props.onClose} />
       <Scroll class="min-h-0 flex-1" contentClass="gap-3.5 px-5 py-4">{props.children}</Scroll>
       <If when={props.footer}><View class="flex-row justify-end gap-2 border-t border-line px-5 py-3">{props.footer}</View></If>
+      <Toasts />
     </Sheet>
   );
 }

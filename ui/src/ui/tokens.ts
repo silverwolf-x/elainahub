@@ -50,7 +50,7 @@ export const SIZE = {
   /** 输入框、下拉和筛选框。 */
   field: "h-8 rounded-(--radius) px-2.5 gap-1.75",
   fieldTall: "min-h-24 rounded-(--radius) px-2.5 py-2 gap-1.75",
-  cardTitle: "min-h-11 px-4 py-1.5 gap-2",
+  cardTitle: "min-h-11 px-4 py-1 gap-2",
 };
 
 /** 实心颜色，画进度条和小格。 */

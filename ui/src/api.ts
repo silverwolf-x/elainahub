@@ -75,6 +75,9 @@ export const configureServer = (revision: number, set: Record<string, unknown>) 
 export type Protocol = "chat" | "responses" | "messages" | "gemini";
 export interface Usage { input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number }
 export type Result = "ok" | "error" | "empty" | "canceled" | "incomplete";
+export type RequestClass = "main" | "subagent" | "workflow" | "compaction" | "auxiliary" | "unknown";
+/** 上下文压缩，见 docs/plans/94-compaction.md。后端没合进来时 class、compact 和 compactions 这些字段都没有。 */
+export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; after: number | null }
 export interface Row {
   id: number; time_ms: number;
   key: string; client: string;
@@ -93,12 +96,14 @@ export interface Row {
   usage: Usage;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string; replay_of: number | null;
   cost_usd: number | null; cost_state: "ok" | "partial" | "unpriced" | "unknown" | "off"; cost_pending: boolean;
+  class?: RequestClass; compact?: Compact | null;
 }
 export interface Stats {
   count: number; failed: number; usage: Usage;
   cache_rate: number | null; cost_usd: number | null; cost_unknown: number | null;
   ttft_ms: number | null; duration_ms: number | null; first_ms: number | null; last_ms: number | null;
   account_changes: number | null;
+  compactions?: number; compaction_cost_usd?: number | null;
 }
 type Pairs = [name: string, value: string][];
 export interface Try {
@@ -114,7 +119,7 @@ export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; t
 
 export interface RequestQuery {
   before?: number; limit?: number; since?: number; until?: number; channel?: string; account?: string; model?: string; client?: string; key?: string;
-  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; stats?: "1";
+  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; stats?: "1"; class?: string;
 }
 /** 一页请求，新的在前。往后翻把最后一条的编号给 before。 */
 export function listRequests(query: RequestQuery) {
@@ -188,13 +193,6 @@ async function run() {
   running = false;
 }
 
-// ---- 上下文压缩，见 docs/plans/94-compaction.md。后端没合进来时这些字段都没有。
-export type RequestClass = "main" | "subagent" | "workflow" | "compaction" | "auxiliary" | "unknown";
-export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; after: number | null }
-export interface Row { class?: RequestClass; compact?: Compact | null }
-export interface Stats { compactions?: number; compaction_cost_usd?: number | null }
-export interface RequestQuery { class?: string }
-
 // ---- 模型名和价格，形状照 src/admin/state.rs 的 names() 和 plugins/ft-cost
 export interface Member { channel_id: number; model: string }
 export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[] }
@@ -211,24 +209,6 @@ export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
 export const acceptPrices = (models: string[]) => call<Prices>("POST", "prices/accept", { models });
 export const previewNames = async (pattern: string) => (await call<{ models: string[] }>("POST", "names/preview", { pattern })).models;
 export const tryModel = (channel_id: number, model: string) => call<{ error?: string | null; duration_ms: number }>("POST", "try", { channel_id, model });
-
-// ---- 看板：小时汇总和账号额度
-export type UsageBy = "hour" | "model" | "upstream" | "account" | "client";
-export interface UsageRow {
-  /** 小时起点的毫秒、模型名、渠道或账号编号、客户端程序名。 */
-  key: string; name: string;
-  requests: number; errors: number; usage: Usage;
-  ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null;
-}
-/** 从 from（按整点）到现在。接口没有结束时间。 */
-export const getUsage = (by: UsageBy, from: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}`);
-export interface BoardAccount {
-  id: number; label: string; email: string; enabled: boolean;
-  kind: "api_key" | "codex" | "claude" | "client_login";
-  status: { state: string };
-  windows: { label: string; used_permille: number; reset_at_ms: number }[];
-}
-export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");
 
 // ---- 渠道，字段照 src/types.rs 的 ChannelView、AccountView 和 LoginStatus
 export type AccountKind = "api_key" | "codex" | "claude" | "client_login";
@@ -289,6 +269,23 @@ export const exportAccount = async (id: number) => (await call<{ content: string
 export interface Trial { cost_usd: number | null; request_id: number | null; status: number; ttft_ms: number | null; duration_ms: number; model_reported: string | null; text: string; error: string | null }
 /** 用密钥账号发一句真的话。会计费，也会记进请求。 */
 export const tryChannel = (channel_id: number, account_id?: number, model = "") => call<Trial>("POST", "try", { channel_id, account_id, model });
-export interface UsageRow { key: string; name: string; requests: number; errors: number; usage: Usage; ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null }
+
+// ---- 用量和额度（看板、渠道页）
+export type UsageBy = "hour" | "model" | "upstream" | "account" | "client";
+export interface UsageRow {
+  /** 小时起点的毫秒、模型名、渠道或账号编号、客户端程序名。 */
+  key: string; name: string;
+  requests: number; errors: number; usage: Usage;
+  ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null;
+}
+/** 从 from（按整点）到现在。接口没有结束时间。 */
+export const getUsage = (by: UsageBy, from: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}`);
 /** 从某一刻起的用量，按渠道或账号合并，key 是编号。 */
 export const usageSince = async (by: "upstream" | "account", from: number) => (await call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}`)).items;
+export interface BoardAccount {
+  id: number; label: string; email: string; enabled: boolean;
+  kind: "api_key" | "codex" | "claude" | "client_login";
+  status: { state: string };
+  windows: { label: string; used_permille: number; reset_at_ms: number }[];
+}
+export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");
