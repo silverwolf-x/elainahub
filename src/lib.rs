@@ -14,7 +14,7 @@ mod tasks;
 pub mod types;
 mod update;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -223,6 +223,26 @@ impl App {
             let _ = self.catch_up(&mut file);
             let next = file.restore(&text)?;
             self.apply(&mut file, next)
+        })
+    }
+
+    /// 撤销删除：从最近一份还有它们的备份里放回渠道，有 `owner` 时是那个渠道的账号。
+    pub(crate) fn put_back(&self, owner: Option<u32>, ids: &BTreeSet<u32>) -> Result<(), EditError> {
+        let (backups, dropped) = block_in_place(|| {
+            let file = self.file();
+            let all = file.backups().map_err(|e| {
+                EditError::Disk(Said::new("error.backups_read").with("detail", e.to_string()))
+            })?;
+            let texts = all.iter().map(|b| file.backup(b.n)).collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, EditError>((texts, file.dropped.clone()))
+        })?;
+        self.update(None, |draft| {
+            for text in &backups {
+                if draft.put_back((owner, ids), text, &dropped)? {
+                    return Ok(());
+                }
+            }
+            Err(EditError::Missing(Said::new("error.backup_missing")))
         })
     }
 

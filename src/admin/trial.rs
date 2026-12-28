@@ -1,4 +1,4 @@
-//! 手动测试：往一个渠道发一句真的话，看它答什么、用了多少。会计费，和别的请求一样记下来。
+//! 手动测试：测这个模型像谁，可以顺带量隐藏提示词。会计费，和别的请求一样记下来。
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,11 +11,7 @@ use crate::config::Channel;
 use crate::said::Said;
 use crate::store::ledger::Payer;
 use crate::types::{AccountKind, Availability, Endpoint, Origin, Protocol};
-use crate::{App, accounts::oauth, store::cost};
-
-/// 会思考的模型要先想完才开口，太小就没有文字。
-const MOST: u32 = 256;
-const MAX_TEXT: usize = 4000;
+use crate::{App, accounts::oauth, now_ms, store::cost};
 
 #[derive(Deserialize)]
 pub(super) struct Trial {
@@ -25,8 +21,9 @@ pub(super) struct Trial {
     /// 空着就挑渠道里最便宜的模型。
     #[serde(default)]
     model: String,
+    /// 同时发一句 hi 量隐藏提示词。
     #[serde(default)]
-    text: String,
+    hidden: bool,
 }
 
 const PLUGIN: &str = "model-fingerprint";
@@ -70,15 +67,6 @@ fn silent(protocol: Protocol, body: &Value, reasoning: u64) -> Said {
     Said::new("detect.no_text").with("reason", reason).with("reasoning", reasoning)
 }
 
-#[derive(Deserialize)]
-pub(super) struct Fingerprint {
-    channel_id: u32,
-    account_id: Option<u32>,
-    /// 空着就用隐藏提示词默认测的那个模型。
-    #[serde(default)]
-    model: String,
-}
-
 /// 从模型名猜该走哪个协议，和它的端点。
 fn endpoint<'a>(channel: &'a Channel, model: &str) -> Option<&'a Endpoint> {
     let family = if model.contains("claude") {
@@ -97,7 +85,7 @@ fn endpoint<'a>(channel: &'a Channel, model: &str) -> Option<&'a Endpoint> {
         .or_else(|| all.iter().find(usable))
 }
 
-/// 用一个账号问一句话。出错表示没有发出去。
+/// 用一个账号问一句话，回答记进账号状态。出错表示没有发出去。
 pub(super) async fn ask(
     app: &Arc<App>,
     origin: Origin,
@@ -132,7 +120,12 @@ pub(super) async fn ask(
     let apply = |protocol, headers: &mut hyper::HeaderMap| auth.apply(protocol, headers);
     let to = (protocol, prefix.trim_end_matches('/'), model);
     let off = quiet.then(|| reasoning_off(protocol, model)).flatten();
-    Ok((protocol, discover::ask(&payer, &client, to, say, off, forced, &apply).await))
+    let started_ms = now_ms();
+    let asked = discover::ask(&payer, &client, to, say, off, forced, &apply).await;
+    if let Ok(reply) = &asked.sent {
+        app.pool.tested(&account, to.1, model, reply, started_ms);
+    }
+    Ok((protocol, asked))
 }
 
 /// 答的文字，不含思考。
@@ -165,29 +158,16 @@ pub(super) async fn cost(app: &App, id: u64) -> Result<Option<f64>, Failure> {
     Ok(None)
 }
 
-/// 模型指纹：题目和打分在 model-fingerprint 插件里，这里只管发。插件关着就在发之前报错。
-/// 每题一个请求，来源是 test，照样记账。
-pub(super) async fn fingerprint(app: &Arc<App>, ask_for: Fingerprint) -> Outcome {
-    let config = app.config();
-    let channel = config.channel(ask_for.channel_id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
-    let usable = |kind: AccountKind| channel.accounts.iter().find(|a| a.enabled && a.kind == kind).map(|a| a.id);
-    let first = || {
-        usable(AccountKind::ApiKey).or_else(|| usable(AccountKind::Codex)).or_else(|| usable(AccountKind::Claude))
-    };
-    let account = ask_for.account_id.or_else(first);
-    let account = account.ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
-    let given = Some(ask_for.model.trim().to_owned()).filter(|model| !model.is_empty());
-    let given = given.or_else(|| {
-        let snapshot = app.snapshot();
-        hidden::default_model(channel, &|model| snapshot.routes.index.price(model))
-    });
-    let given = given.ok_or_else(|| Failure::bad(Said::new("error.model_missing")))?;
-    let model = channel.aliases.get(&given).filter(|to| !to.is_empty()).unwrap_or(&given);
-    let plugins = app.snapshot().plugins.clone();
-    let set = plugins.action(PLUGIN, "prompts", "{}").await.map_err(Failure::bad)?;
+/// 三题一起发，不用一题等一题。每题一个请求，来源是 test。
+/// 返回每题答的文字，没答成的是空的，和最后一个没答成的原因。
+async fn answers(
+    app: &Arc<App>,
+    channel: &Channel,
+    account: u32,
+    model: &str,
+    prompts: &[&str],
+) -> Result<(Vec<String>, Option<Said>), Said> {
     let (mut texts, mut failed) = (Vec::new(), None);
-    let prompts: Vec<&str> = set["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    // 三题一起发，不用一题等一题。
     for group in prompts.chunks(3) {
         let one = |i: usize| {
             let prompt = group.get(i).copied();
@@ -203,96 +183,63 @@ pub(super) async fn fingerprint(app: &Arc<App>, ask_for: Fingerprint) -> Outcome
         };
         let (first, second, third) = tokio::join!(one(0), one(1), one(2));
         for sent in [first, second, third] {
-            let Some((protocol, asked)) = sent.map_err(Failure::bad)? else { continue };
-            let text = match &asked.sent {
+            let Some((protocol, asked)) = sent? else { continue };
+            let said = match asked.sent {
                 Ok(reply) if reply.ok() => match reply.json() {
                     Some(body) => {
                         let text = answer(protocol, &body);
-                        if text.trim().is_empty() {
-                            failed = Some(silent(protocol, &body, asked.usage.reasoning));
-                        }
-                        text
+                        if text.trim().is_empty() { Err(silent(protocol, &body, asked.usage.reasoning)) } else { Ok(text) }
                     }
-                    None => {
-                        failed = Some(Said::new("detect.not_json"));
-                        String::new()
-                    }
+                    None => Err(Said::new("detect.not_json")),
                 },
-                Ok(reply) => {
-                    failed = Some(reply.describe(""));
-                    String::new()
-                }
-                Err(failure) => {
-                    failed = Some(failure.message.clone());
-                    String::new()
-                }
+                Ok(reply) => Err(reply.describe("")),
+                Err(failure) => Err(failure.message),
             };
-            texts.push(text);
+            texts.push(said.unwrap_or_else(|why| {
+                failed = Some(why);
+                String::new()
+            }));
         }
     }
-    let args = json!({
-        "channel": channel.id, "account": account, "model": model, "seed": set["seed"], "texts": texts,
-    });
-    let mut found = plugins.action(PLUGIN, "score", &args.to_string()).await.map_err(Failure::bad)?;
-    if failed.is_none() && found["valid"] == 0 {
-        failed = Some(Said::new("detect.few_numbers"));
-    }
-    found["account"] = json!(account);
-    found["model"] = json!(model);
-    found["error"] = json!(failed.map(|why| app.secrets.mask_said(why, &[])));
-    Ok(found)
+    Ok((texts, failed))
 }
 
-/// 上游答错了也回 200：状态码和原因都在正文里，请求已经记下。
+/// 题目和打分在 model-fingerprint 插件里，这里只管发。插件关着就在发之前报错。
+/// 隐藏提示词和它同时测，各报各的错。时间等于最慢的那个请求。
 pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
     let config = app.config();
     let channel = config.channel(trial.channel_id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
-    let snapshot = app.snapshot();
-    let price = |model: &str| snapshot.routes.index.price(model);
-    let cheapest = || discover::pick_model(Protocol::Chat, discover::listed_models(channel), &price);
-    let given = Some(trial.model.trim()).filter(|model| !model.is_empty()).or_else(cheapest).unwrap_or_default();
-    if given.is_empty() {
-        return Err(Failure::bad(Said::new("error.model_missing")));
-    }
-    if trial.text.chars().count() > MAX_TEXT {
-        return Err(Failure::bad(Said::new("error.length").with("name", "text").with("max", MAX_TEXT)));
-    }
-    let model = channel.aliases.get(given).filter(|to| !to.is_empty()).map_or(given, String::as_str);
     let usable = |kind: AccountKind| channel.accounts.iter().find(|a| a.enabled && a.kind == kind).map(|a| a.id);
     let first = || {
         usable(AccountKind::ApiKey).or_else(|| usable(AccountKind::Codex)).or_else(|| usable(AccountKind::Claude))
     };
     let account = trial.account_id.or_else(first);
     let account = account.ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
-    let text = if trial.text.trim().is_empty() { "hi" } else { trial.text.as_str() };
-    let asked = ask(app, Origin::Test, channel, account, model, (text, MOST), false).await;
-    let (protocol, asked) = asked.map_err(Failure::bad)?;
-    let (body, error) = match &asked.sent {
-        Ok(reply) if reply.ok() => match reply.json() {
-            Some(body) => (body, None),
-            None => (Value::Null, Some(Said::new("detect.not_json"))),
-        },
-        Ok(reply) => (Value::Null, Some(reply.describe(""))),
-        Err(failure) => (Value::Null, Some(failure.message.clone())),
+    let snapshot = app.snapshot();
+    let given = Some(trial.model.trim().to_owned()).filter(|model| !model.is_empty());
+    let given = given.or_else(|| hidden::default_model(channel, &|model| snapshot.routes.index.price(model)));
+    let given = given.ok_or_else(|| Failure::bad(Said::new("error.model_missing")))?;
+    let model = channel.aliases.get(&given).filter(|to| !to.is_empty()).unwrap_or(&given);
+    let set = snapshot.plugins.action(PLUGIN, "prompts", "{}").await.map_err(Failure::bad)?;
+    let prompts: Vec<&str> = set["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let hidden = async {
+        match trial.hidden {
+            true => hidden::check(app, channel, account, model).await,
+            false => Ok(Value::Null),
+        }
     };
-    if let (Ok(reply), Some(used), Some(account)) = (&asked.sent, endpoint(channel, model), app.pool.get(account)) {
-        app.pool.tested(&account, used.prefix.trim_end_matches('/'), model, reply);
+    let (asked, hidden) = tokio::join!(answers(app, channel, account, model, &prompts), hidden);
+    let (texts, mut failed) = asked.map_err(Failure::bad)?;
+    let args = json!({
+        "channel": channel.id, "account": account, "model": model, "seed": set["seed"], "texts": texts,
+    });
+    let mut found = snapshot.plugins.action(PLUGIN, "score", &args.to_string()).await.map_err(Failure::bad)?;
+    if failed.is_none() && found["valid"] == 0 {
+        failed = Some(Said::new("detect.few_numbers"));
     }
-    // 什么都没发时没有记录，界面就不给链接，也没有花费可查。
-    let sent = Some(asked.id).filter(|id| *id > 0);
-    let cost_usd = match sent {
-        Some(id) => cost(app, id).await?,
-        None => None,
-    };
-    Ok(json!({
-        "cost_usd": cost_usd,
-        "request_id": sent,
-        "status": asked.status,
-        "ttft_ms": asked.ttft_ms,
-        "duration_ms": asked.duration_ms,
-        "model_reported": body["model"].as_str().or_else(|| body["modelVersion"].as_str()),
-        "usage": asked.usage,
-        "text": answer(protocol, &body),
-        "error": error,
-    }))
+    found["account"] = json!(account);
+    found["model"] = json!(model);
+    found["error"] = json!(failed.map(|why| app.secrets.mask_said(why, &[])));
+    found["hidden"] = hidden?;
+    Ok(found)
 }

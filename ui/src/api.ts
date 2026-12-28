@@ -252,12 +252,15 @@ async function run() {
   running = false;
 }
 
+/** 网关的版本，连上以后才有。 */
+export const version = signal("");
 /** 跟着网关的界面语言走，别处改的也跟上。返回停止函数。 */
-export function followLanguage() {
+export function followHello() {
   let seen = "";
   return listen((event, data) => {
     if (event !== "hello" && event !== "config") return;
-    const { language } = data as { language: string };
+    const { language, version: now } = data as { language: string; version?: string };
+    if (now) version.set(now);
     if (language !== seen) useLanguage(seen = language);
   });
 }
@@ -283,7 +286,6 @@ export const getPrices = () => call<Prices>("GET", "prices");
 export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
 export const acceptPrices = (models: string[]) => call<Prices>("POST", "prices/accept", { models });
 export const previewNames = async (name: string, pattern: string) => (await call<{ models: string[] }>("POST", "names/preview", { name, pattern })).models;
-export const tryModel = (channel_id: number, model: string) => call<{ error?: Said | null; duration_ms: number }>("POST", "try", { channel_id, model });
 
 // ---- 渠道，字段照 src/types.rs 的 ChannelView、AccountView 和 LoginStatus
 export type AccountKind = "api_key" | "codex" | "claude" | "client_login";
@@ -305,12 +307,11 @@ export interface Account {
   recent: boolean[];
 }
 export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: Said; manual: boolean }
-export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; hidden_tokens: number | null; latency_ms: number | null; checked_at_ms: number }
+export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; latency_ms: number | null; checked_at_ms: number }
 export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
 export interface Channel {
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
-  own_strategy: Strategy | null; own_sticky: boolean | null; convert: Partial<Record<Protocol, Protocol | "off" | null>>;
-  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
+  own_strategy: Strategy | null; own_sticky: boolean | null;  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   websocket: boolean;
   own_stream_timeout: number | null;
   own_first_timeout: number | null;
@@ -342,12 +343,13 @@ export type LoginStatus = { ticket: string } & (
 export interface NewChannel { name?: string; base_url?: string; keys?: string; discovery?: Discovery; preset?: string; login?: LoginWay; channel?: string }
 export const discover = (base_url: string, key: string) => call<Discovery>("POST", "discover", { base_url, key });
 export const createChannel = (fields: NewChannel) => call<{ id: number; accounts: ImportReport; login?: LoginStatus }>("POST", "upstreams", fields);
-export const deleteChannel = (id: number) => call<unknown>("DELETE", `upstreams/${id}`);
-/** 重新检测接口和模型，再量一次隐藏提示词。hidden_only 只量后面这个。 */
-export const rediscover = (id: number, hidden_only = false, account?: number, model?: string) => call<Channel>("POST", `upstreams/${id}/rediscover`, { hidden_only, account, model });
-export interface Fingerprint { account: number; model: string; valid: number; top: [string, number][]; error: Said | null }
-/** 发 3 个请求让上游报随机数，拿分布和参考库比。记账。 */
-export const fingerprint = (channel_id: number, account_id?: number, model = "") => call<Fingerprint>("POST", "try/fingerprint", { channel_id, account_id, model });
+/** 重新检测接口和模型。 */
+export const rediscover = (id: number) => call<Channel>("POST", `upstreams/${id}/rediscover`);
+/** match 是像它自称的那个模型，mismatch 是不像，unknown 是看不准或参考库里没有，"" 是没有有效样本。 */
+export type Verdict = "match" | "mismatch" | "unknown" | "";
+export interface Fingerprint { account: number; model: string; valid: number; verdict: Verdict; top: [string, number][]; error: Said | null; hidden: HiddenCheck | null }
+/** 测试只有这一种：发 3 个请求让上游报随机数，拿分布和参考库比；hidden 是同时再发一句 hi 量隐藏提示词。都记账。 */
+export const fingerprint = (channel_id: number, account_id?: number, model = "", hidden = true) => call<Fingerprint>("POST", "try", { channel_id, account_id, model, hidden });
 export const addKeys = (id: number, keys: string) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { keys });
 export const addClientLogin = (id: number) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { kind: "client_login" });
 /** content 是登录文件的内容；local 读这台电脑上的登录，只在用户点了以后用。 */
@@ -357,13 +359,9 @@ export const loginStatus = (ticket: string) => call<LoginStatus>("GET", `login/$
 export const deviceLogin = (ticket: string) => call<LoginStatus>("POST", `login/${ticket}/device`);
 export const cancelLogin = (ticket: string) => call<unknown>("DELETE", `login/${ticket}`);
 export const finishLogin = (ticket: string, url: string) => call<LoginStatus>("POST", `login/${ticket}/callback`, { url });
-export const deleteAccount = (id: number) => call<unknown>("DELETE", `accounts/${id}`);
-export const accountAction = (id: number, action: "reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
+export const accountAction = (id: number, action: "reset" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
 /** 账号的凭据原文。不带 value 是查看，带上是改成它。 */
 export const accountSecret = async (id: number, value?: string) => (await call<{ content?: string }>("POST", `accounts/${id}/secret`, { value })).content ?? "";
-export interface Trial { cost_usd: number | null; request_id: number | null; status: number; ttft_ms: number | null; duration_ms: number; model_reported: string | null; text: string; error: Said | null }
-/** 用密钥账号发一句真的话。会计费，也会记进请求。 */
-export const tryChannel = (channel_id: number, account_id?: number, model = "") => call<Trial>("POST", "try", { channel_id, account_id, model });
 
 // ---- 用量和额度（看板、渠道页）
 export type UsageBy = "hour" | "model" | "hour_model" | "upstream" | "account" | "key" | "protocol";

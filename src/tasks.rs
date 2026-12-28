@@ -268,7 +268,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             if !channel.discovery.endpoints.is_empty() && !partial.contains(&id) {
                 continue;
             }
-            let Some((account, key)) = admin::usable_key(&app, channel, None) else { continue };
+            let Some((account, key)) = admin::usable_key(&app, channel) else { continue };
             open.insert(id);
             let proxy = proxy_for(&config, channel, "");
             let mark = format!("{}\n{key}\n{proxy}\n{}", channel.base_url, channel.allow_private);

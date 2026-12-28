@@ -47,6 +47,8 @@ pub(crate) struct ConfigFile {
     /// 正在用的原文。里面没有明文密钥。
     pub(super) text: String,
     cache: Cache,
+    /// 这次启动以来删掉的渠道的探测结果，撤销删除时放回去。
+    pub(crate) dropped: Cache,
     stamp: Option<(SystemTime, u64)>,
     /// 磁盘上的 `config.toml` 没有被采用的原因。这时不接受修改，免得盖掉用户正在改的文件。
     pub(super) broken: Option<Said>,
@@ -62,6 +64,7 @@ impl ConfigFile {
             secrets,
             notices,
             text: String::new(),
+            dropped: Cache::new(),
             stamp: None,
             broken: None,
             now: Arc::default(),
@@ -243,7 +246,8 @@ impl ConfigFile {
             disk::replace(&self.path(), next.text.as_bytes()).map_err(|e| failed("config.toml", e))?;
         }
         self.text = next.text.clone();
-        self.cache = next.cache.clone();
+        let old = std::mem::replace(&mut self.cache, next.cache.clone());
+        self.dropped.extend(old.into_iter().filter(|(id, _)| !next.cache.contains_key(id)));
         self.now = Arc::new(Config { revision: self.now.revision + 1, ..next.config.clone() });
         self.stamp = self.stamp_now();
         self.broken = None;

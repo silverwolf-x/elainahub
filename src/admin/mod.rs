@@ -11,6 +11,7 @@ mod trial;
 mod upstreams;
 pub(crate) mod webui;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use http_body_util::{BodyExt, Limited};
@@ -248,6 +249,19 @@ fn backups(app: &App) -> Outcome {
     Ok(json!({ "items": all }))
 }
 
+/// 撤销删除。`channel` 空着时 `ids` 是渠道，否则是这个渠道的账号。
+#[derive(Deserialize)]
+struct Undelete {
+    channel: Option<u32>,
+    ids: BTreeSet<u32>,
+}
+
+fn undelete(app: &Arc<App>, back: Undelete) -> Outcome {
+    app.put_back(back.channel, &back.ids)?;
+    app.warm();
+    Ok(json!({ "revision": app.config().revision }))
+}
+
 #[derive(Deserialize)]
 struct Preview {
     name: String,
@@ -270,6 +284,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
     match (method, path) {
         ("GET", ["state"]) => Ok(state::state(app)),
         ("PATCH", ["config"]) => patch_config(app, parse(body)?),
+        ("POST", ["config", "undelete"]) => undelete(app, parse(body)?),
         ("GET", ["config", "backups"]) => backups(app),
         ("POST", ["names", "preview"]) => preview(app, parse(body)?),
         ("POST", ["config", "backups", n, "restore"]) => {
@@ -285,11 +300,9 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
         ("POST", ["sites", n, "sync"]) => sites::sync(app, id(n)?).await,
         ("POST", ["try"]) => trial::run(app, parse(body)?).await,
-        ("POST", ["try", "fingerprint"]) => trial::fingerprint(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
         ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
-        ("DELETE", ["upstreams", n]) => upstreams::delete(app, id(n)?),
-        ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?, parse(body)?).await,
+        ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?).await,
         ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),
         ("POST", ["upstreams", n, "accounts"]) => accounts::add(app, id(n)?, parse(body)?),
         ("POST", ["upstreams", n, "import"]) => accounts::import(app, id(n)?, parse(body)?).await,
@@ -307,7 +320,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
 
         ("DELETE", ["accounts", n]) => accounts::delete(app, id(n)?),
-        ("POST", ["accounts", n, action @ ("reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit")]) => {
+        ("POST", ["accounts", n, action @ ("reset" | "refresh" | "usage" | "balance" | "reset-credit")]) => {
             accounts::act(app, id(n)?, action).await
         }
 

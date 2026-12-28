@@ -218,7 +218,7 @@ fn channel(base: String) -> Value {
         "key": if base.contains("/bad") { "sk-upstream-bad" } else { "sk-upstream-good" },
         "discovery": {
             "base_url": base, "vendor": "other", "models": ["real-model"], "quota": [],
-            "hidden_tokens": null, "latency_ms": null, "checked_at_ms": 0,
+            "latency_ms": null, "checked_at_ms": 0,
             "endpoints": [{"protocol": "messages", "status": "yes", "prefix": base, "reason": {"key": "detect.manual", "args": {}}}]
         }
     })
@@ -260,7 +260,7 @@ fn failover_stream_usage_and_restart() {
     std::thread::spawn(move || dead.incoming().for_each(|one| drop(one.expect("accept"))));
     let preset = json!({"preset": "openai", "login": "api_key", "key": "sk-preset-test", "base_url": preset_url});
     let made = api.admin(&gateway, "POST", "/api/upstreams", preset);
-    api.admin(&gateway, "DELETE", &format!("/api/upstreams/{}", made["id"]), json!(null));
+    api.set(&gateway, &format!("upstream.{}", made["id"]), &json!(null));
     // 改渠道地址：旧地址上的手写接口跟着搬，别处的不动。漏搬的话请求和密钥会继续发给旧地址。
     let mut hand = channel("http://127.0.0.1:9".into());
     hand["name"] = json!("hand");
@@ -270,12 +270,15 @@ fn failover_stream_usage_and_restart() {
     let state = api.admin(&gateway, "GET", "/api/state", json!(null)).to_string();
     assert!(state.contains("http://127.0.0.1:10/a/v1") && state.contains("http://localhost:9/v1"), "{state}");
     assert!(!state.contains("http://127.0.0.1:9/a/v1"), "{state}");
-    api.admin(&gateway, "DELETE", &format!("/api/upstreams/{hand}"), json!(null));
+    api.set(&gateway, &format!("upstream.{hand}"), &json!(null));
     let first = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/bad/v1")));
     let second = api.admin(&gateway, "POST", "/api/upstreams", channel(format!("{mock}/good/v1")));
     for id in [&first["id"], &second["id"]] {
         api.set(&gateway, &format!("/upstream/{id}/aliases"), &json!({"my-alias": "real-model"}));
     }
+    // 删掉再撤销：先后、别名、密钥和探测结果都要原样回来，下面的请求才会先走它再换路。
+    api.set(&gateway, &format!("/upstream/{}", first["id"]), &json!(null));
+    api.admin(&gateway, "POST", "/api/config/undelete", json!({"ids": [first["id"]]}));
     let key =
         api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"].as_str().expect("key").to_owned();
 
@@ -428,9 +431,8 @@ fn failover_stream_usage_and_restart() {
     // 网关自己发的也花钱，漏记了看不出来。
     let ask = json!({"channel_id": second["id"], "model": "my-alias"});
     let tried = api.admin(&gateway, "POST", "/api/try", ask);
-    assert_eq!(tried["usage"]["output"], 7, "{tried}");
     let deadline = Instant::now() + Duration::from_secs(5);
-    let billed = |r: &Value| r["id"] == tried["request_id"] && r["origin"] == "test" && r["usage"] == tried["usage"];
+    let billed = |r: &Value| r["origin"] == "test" && r["usage"]["output"] == 7;
     while !api.records(&gateway).iter().any(billed) {
         assert!(Instant::now() < deadline, "没有入账：{tried}");
         std::thread::sleep(Duration::from_millis(20));

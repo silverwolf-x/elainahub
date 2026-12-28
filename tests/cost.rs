@@ -344,7 +344,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
         "name": "relay", "base_url": "http://127.0.0.1:9", "key": "sk-relay-test",
         "discovery": {
             "base_url": "http://127.0.0.1:9", "vendor": "other", "models": folded.map(|(sent, _)| sent), "quota": [],
-            "hidden_tokens": null, "latency_ms": null, "checked_at_ms": 0,
+            "latency_ms": null, "checked_at_ms": 0,
             "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": {"key": "detect.manual"}}]
         }
     });

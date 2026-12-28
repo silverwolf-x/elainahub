@@ -178,7 +178,7 @@ export function DataTable<T extends { id: string | number }>(props: {
       <BaseTable
         ref={(ref: DataTableRef) => (table = ref)} onScroll={({ offset }) => props.onOffset?.(offset.y)} columnSelectable={false} movableColumns={false} resizableColumns={false}
         data={data()} columns={columns()} accessibilityLabel={props.label} class="min-h-0 flex-1"
-        rowHeight={props.rowHeight ?? (props.twoLines ? 52 : 44)} headerHeight={34} fontSize={13} rowHeader={false}
+        rowHeight={props.rowHeight ?? (props.twoLines ? 52 : 44)} headerHeight={34} fontSize={14} rowHeader={false}
         sort={sort()} onSortChange={(event) => sort.set(event.sort)}
         renderHeaderCell={selectable() ? head : undefined}
         onRowPress={({ row, column }) => { if (!props.select || column !== 0) open(row); }} onRowActivate={({ row }) => open(row)}

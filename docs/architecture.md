@@ -260,7 +260,7 @@ API 密钥；Codex 和 Claude 账号登录（`src/accounts/oauth.rs`，自动刷
 
 ## 12. 协议转换
 
-插件 `translate`。清单的 `converts` 列出支持的方向，每对只能有一个插件管；渠道的 `convert` 可按客户端协议指定上游协议或不接。转不了按 R14 换账号。签名、推理回传、自定义工具、缓存断点和丢失报告见 [plans/12](plans/12-translate-parts.md)。
+插件 `translate`。清单的 `converts` 列出支持的方向，每对只能有一个插件管。渠道有客户端用的接口就原样转发，没有才挑一个转换；渠道的 `endpoints` 写 `off` 可以关掉一个接口。转不了按 R14 换账号。签名、推理回传、自定义工具、缓存断点和丢失报告见 [plans/12](plans/12-translate-parts.md)。
 
 ## 13. 往返头记录
 

@@ -7,13 +7,14 @@
 - 目标：网页（宽屏，窄于 760 换成底部导航）和 Windows 托盘。
 - 颜色只在 theme.json，浅色深色各一套。页面写 tone，不写颜色。
 - 每种控件只有一份尺寸，在 src/ui/tokens.ts 的 SIZE：按钮、小按钮、输入框（下拉、筛选框同一份）、卡片标题、药丸。
-- 字号：正文 13，小字 12，对话框标题 16，页标题 20。字重 400、600，药丸 500。
+- 字号：正文 14，小字 12，对话框标题 16，页标题 20，大数字 24。字重只有 400 和 600。数字前后的符号和单位用小一号的灰字。
+- 能用图标加数字说清的不写字，意思放进悬停提示。没有问题就不画。
 - 页面只从 src/ui 拿控件，文字用 src/text.ts，接口用 src/api.ts，跳转用 src/shell/routes.ts。
 
 ## 药丸
 
 1. 类别（接口、思考、流式、档位、客户端类型、标签）用药丸；状态用 StateMark、StatusMark（图标加彩色字）；数量用图标加数字。
-2. 只有一个尺寸：高 18，左右各 7，字 12、字重 500，圆角 9，浅底。没有描边，没有深底白字。页面不许另写。
+2. 只有一个尺寸：高 18，左右各 7，字 12、字重 400，圆角 9，浅底。没有描边，没有深底白字。页面不许另写。
 3. 按内容定宽。表格里药丸向外挂出 7，字和表头、同列各行、第二行图标对齐。由 DataTable 做：列上写 pills，不要在 cell 里自己摆。
 4. 接口四种各一色；思考用 effortPill，none、minimal、low 灰，medium 深灰，high、xhigh、max 橙色三档；其余灰。黄只给无价格，红只给失败。
 5. 跟在文字后的标签（272K、fast、1h）写在列的 tags，靠列的右边对齐。
@@ -22,14 +23,17 @@
 
 ## 控件
 
-Button、IconButton、CopyButton、Pill、FilterChip、StateMark、StreamPill、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Empty、DataTable、Amount、toast、tip、Icon。
+Button、IconButton、CopyButton、Pill、FilterChip、StateMark、StreamPill、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Grip、createDrop、toast、tip、Icon。
 
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表给 fit={最多行数}，不要自己算高度（手机上会多出空白）。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
-- 能撤销的直接做并给撤销；不能撤销的才用 Confirm。没有折叠菜单。
+- 能撤销的直接做并给撤销；不能撤销的才用 Confirm。
+- 行里最多三个操作：测试、更多、开关。其余放进 MoreMenu。勾了几行以后的操作放 FloatBar。
+- 要拖动排序或就地展开的用 NSH 的 List，不用 DataTable，例子是渠道页。
 
 ## 顶栏和弹层
 
+- 侧栏和顶栏没有底色和边框，和页面同色。页名之外还要显示别的（面包屑）时，页面导出 `XxxTitle`，在 Shell.tsx 的 `TITLES` 登记一行。深浅色按钮在侧栏底部，窄屏在顶栏右边。
 - 每页的主操作（时间范围、刷新、添加按钮）放顶栏右边，在深浅色按钮左边，页面内容里不另起一行。页面导出 `XxxHead`（片段，不带外框），在 src/shell/Shell.tsx 的 `HEADS` 登记一行。添加按钮用 `<Button variant="primary" icon="plus" text="添加渠道" />`，窄屏顶栏放不下的时间范围挪进页面内容。
 - Dialog 居中靠弹层上的 `m-auto`。
 - 提示条画在最上面那层弹层里（useLayer），新加的弹层控件要放 `<Toasts />`。窄屏抬高到底部导航之上。

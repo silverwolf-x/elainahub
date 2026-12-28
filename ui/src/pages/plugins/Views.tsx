@@ -104,9 +104,9 @@ export function ViewList(props: { list: ViewGot[]; card?: boolean }) {
 
 /**
  * 启用着的插件在某个位置的视图。没有内容的不显示，整个不占地方。
- * subject 是请求或渠道的编号；stamp 变了就重查。
+ * subject 是请求的编号；stamp 变了就重查。
  */
-export function PluginViews(props: { slot: "request" | "overview" | "channel"; subject?: number; stamp?: unknown; card?: boolean }) {
+export function PluginViews(props: { slot: "request" | "overview"; subject?: number; stamp?: unknown; card?: boolean }) {
   const list = signal<ViewGot[]>([]);
   let turn = 0;
   const load = async (slot: string, subject: number | undefined) => {

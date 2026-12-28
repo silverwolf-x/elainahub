@@ -25,7 +25,6 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         own_sticky: channel.own_sticky,
         own_stream_timeout: channel.own_stream_timeout,
         own_first_timeout: channel.own_first_timeout,
-        convert: channel.convert.clone(),
         proxy: mask_proxy(&channel.proxy),
         discovery: upstreams::shown(channel),
         aliases: channel.aliases.clone(),
