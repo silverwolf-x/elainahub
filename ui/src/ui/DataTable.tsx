@@ -59,6 +59,10 @@ export function DataTable<T extends { id: string | number }>(props: {
   card?: (row: () => T) => JSX.Element;
   /** 每行两行字，两条基线全表对齐。 */
   twoLines?: boolean;
+  /** 这一行上方画一条细线。线浮在行里，不改行高。 */
+  ruled?: (row: T) => boolean;
+  /** 放在卡片里时给：按内容定高，最多这么多行，再多就里面滚。外面不要再写高度。 */
+  fit?: number;
   /** 离顶上多远。 */
   onOffset?: (offset: number) => void;
   /** 变了就回到最上面。 */
@@ -92,7 +96,7 @@ export function DataTable<T extends { id: string | number }>(props: {
       const row = () => (last = view()[cell.row] ?? last);
       const end = (one.align ?? (one.amount ? "end" : "start")) === "end";
       const first = () => {
-        if (one.pills) return <Pills list={one.pills(row())} end={end} />;
+        if (one.pills) return <If when={one.pills(row()).length || !one.cell} else={one.cell!(row)}><Pills list={one.pills(row())} end={end} /></If>;
         if (one.cell) return one.cell(row);
         if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} value={one.amount.value(row())} int={slots()[one.key]} />;
         return <Text class="truncate min-w-0 shrink text-sm text-card-foreground">{one.text(row())}</Text>;
@@ -106,13 +110,25 @@ export function DataTable<T extends { id: string | number }>(props: {
           <If when={props.twoLines} else={one.second?.(row)}><View class="h-5 max-w-full flex-row items-center">{one.second?.(row)}</View></If>
         </View>
       ));
-      if (!one.press) return <View class={`size-full justify-center px-2 ${end ? "items-end" : "items-start"}`}>{inside()}</View>;
-      return <Tap fill end={end} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{inside()}</Tap>;
+      const whole = () => (!one.press
+        ? <View class={`size-full justify-center px-2 ${end ? "items-end" : "items-start"}`}>{inside()}</View>
+        : <Tap fill end={end} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{inside()}</Tap>);
+      if (!props.ruled) return whole();
+      return <View class="size-full">{whole()}<If when={props.ruled(row())}><View class="absolute inset-x-0 top-0 h-px bg-edge" /></If></View>;
     },
   }));
   const open = (at: number) => { const row = view()[at]; if (row) props.onRow?.(row); };
+  const fitted = () => (props.fit ? { height: 36 + Math.max(1, Math.min(props.fit, view().length)) * (props.rowHeight ?? (props.twoLines ? 52 : 44)) } : undefined);
+  const card = (row: () => T) => (
+    <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>
+      {props.card!(row)}
+    </Base>
+  );
+  // 手机上的卡片高度说不准，行数不多时直接排开，下面不留空白。
+  const flat = () => !!props.fit && view().length <= props.fit;
   return (
     <If when={props.card && windowSize().width < 760} else={
+      <View class={props.fit ? "" : "min-h-0 flex-1"} style={fitted()}>
       <BaseTable
         ref={(ref: DataTableRef) => (table = ref)} onScroll={({ offset }) => props.onOffset?.(offset.y)} columnSelectable={false} movableColumns={false} resizableColumns={false}
         data={data()} columns={columns()} accessibilityLabel={props.label} class="min-h-0 flex-1"
@@ -126,15 +142,18 @@ export function DataTable<T extends { id: string | number }>(props: {
           row: "border-b border-line bg-card", rowHover: "bg-accent", cell: "px-0 text-sm text-card-foreground", fixedEdge: "border-border",
         }}
       />
+      </View>
     }>
       <If when={view().length} else={props.empty}>
-        <List ref={(ref: ListRef) => (list = ref)} onScroll={(event) => props.onOffset?.(event.offset.y)} each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1" onLoadMore={() => { if (props.hasMore && !props.loading) props.onLoadMore?.(); }}>
-          {(row) => (
-            <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>
-              {props.card!(row)}
-            </Base>
-          )}
-        </List>
+        <If when={flat()} else={
+          <View class={props.fit ? "" : "min-h-0 flex-1"} style={props.fit ? { height: props.fit * 92 } : undefined}>
+            <List ref={(ref: ListRef) => (list = ref)} onScroll={(event) => props.onOffset?.(event.offset.y)} each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1" onLoadMore={() => { if (props.hasMore && !props.loading) props.onLoadMore?.(); }}>
+              {card}
+            </List>
+          </View>
+        }>
+          <View accessibilityLabel={props.label}><Each of={view()} key={(row) => String(row.id)}>{card}</Each></View>
+        </If>
       </If>
     </If>
   );

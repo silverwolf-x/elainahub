@@ -75,6 +75,9 @@ export const configureServer = (revision: number, set: Record<string, unknown>) 
 export type Protocol = "chat" | "responses" | "messages" | "gemini";
 export interface Usage { input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number }
 export type Result = "ok" | "error" | "empty" | "canceled" | "incomplete";
+export type RequestClass = "main" | "subagent" | "workflow" | "compaction" | "auxiliary" | "unknown";
+/** 上下文压缩，见 docs/plans/94-compaction.md。后端没合进来时 class、compact 和 compactions 这些字段都没有。 */
+export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; after: number | null }
 export interface Row {
   id: number; time_ms: number;
   key: string; client: string;
@@ -93,12 +96,14 @@ export interface Row {
   usage: Usage;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string; replay_of: number | null;
   cost_usd: number | null; cost_state: "ok" | "partial" | "unpriced" | "unknown" | "off"; cost_pending: boolean;
+  class?: RequestClass; compact?: Compact | null;
 }
 export interface Stats {
   count: number; failed: number; usage: Usage;
   cache_rate: number | null; cost_usd: number | null; cost_unknown: number | null;
   ttft_ms: number | null; duration_ms: number | null; first_ms: number | null; last_ms: number | null;
   account_changes: number | null;
+  compactions?: number; compaction_cost_usd?: number | null;
 }
 type Pairs = [name: string, value: string][];
 export interface Try {
@@ -114,7 +119,7 @@ export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; t
 
 export interface RequestQuery {
   before?: number; limit?: number; since?: number; until?: number; channel?: string; account?: string; model?: string; client?: string; key?: string;
-  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; stats?: "1";
+  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; stats?: "1"; class?: string; unpriced?: string;
 }
 /** 一页请求，新的在前。往后翻把最后一条的编号给 before。 */
 export function listRequests(query: RequestQuery) {
@@ -136,7 +141,7 @@ const rest = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 export function listen(listener: Listener) {
   listeners.add(listener);
   if (!running) void run();
-  return () => { listeners.delete(listener); if (!listeners.size) stream?.abort(); };
+  return () => { listeners.delete(listener); if (!listeners.size) { stream?.abort(); stream = undefined; } };
 }
 function hear(frame: string) {
   let event = "message";
@@ -181,9 +186,131 @@ async function run() {
     } finally {
       clearInterval(watch);
     }
-    if (!listeners.size || parked) continue;
+    if (stream !== mine || parked) continue; // 没人听了自己停的，不算断线
     online.set(false);
     await rest(3000);
   }
   running = false;
 }
+
+// ---- 模型名和价格，形状照 src/admin/state.rs 的 names() 和 plugins/ft-cost
+export interface Member { channel_id: number; model: string }
+export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[] }
+export interface Loose { model: string; channel_ids: number[]; enabled: boolean }
+export interface ModelsState { revision: number; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[] }
+/** 一档价格，美元每百万 token。 */
+export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
+export interface PriceEntry extends Rate { more?: Rate[]; kept?: string }
+export interface Held { name: string; known: boolean; changes: { tier?: string; over?: number; week?: boolean; field: string; old: number | null; new: number | null }[] }
+export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; fetched_ms: number | null; error: string | null }
+export const getModels = () => call<ModelsState>("GET", "state");
+export const getPrices = () => call<Prices>("GET", "prices");
+export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
+export const acceptPrices = (models: string[]) => call<Prices>("POST", "prices/accept", { models });
+export const previewNames = async (pattern: string) => (await call<{ models: string[] }>("POST", "names/preview", { pattern })).models;
+export const tryModel = (channel_id: number, model: string) => call<{ error?: string | null; duration_ms: number }>("POST", "try", { channel_id, model });
+
+// ---- 渠道，字段照 src/types.rs 的 ChannelView、AccountView 和 LoginStatus
+export type AccountKind = "api_key" | "codex" | "claude" | "client_login";
+export type Strategy = "weighted" | "priority" | "least_used" | "least_inflight";
+export type AccountState =
+  | { state: "ready" | "disabled" | "full" | "refreshing" }
+  | { state: "cooling"; until_ms: number; rule: number; reason: string }
+  | { state: "needs_login" | "restricted"; reason: string; cause?: string };
+/** 读不到时只有 error，数字是空的，不是 0。 */
+export interface Balance { left: number | null; used: number | null; total: number | null; currency: string; low: boolean; unlimited: boolean; checked_ms: number; error: string | null }
+export interface QuotaWindow { label: string; used_permille: number; reset_at_ms: number; seen_at_ms: number }
+export interface Account {
+  id: number; label: string; note: string; kind: AccountKind; key_tail: string; email: string; plan: string;
+  enabled: boolean; priority: number; concurrency: number; rpm: number; proxy: string;
+  status: AccountState; limited: { what: string; until_ms: number; reason: string }[]; notice: string;
+  windows: QuotaWindow[]; balance: Balance | null; usage_checked_ms: number; usage_error: string;
+  plan_expires_ms: number | null; reset_credits: { available: number; expires_ms: number | null } | null;
+  inflight: number; token_expires_at_ms: number | null; last_error: string; last_used_ms: number;
+  requests: number; errors: number; recent: boolean[];
+}
+export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: string; manual: boolean }
+export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: { label: string; value: string }[]; hidden_tokens: number | null; latency_ms: number | null; checked_at_ms: number }
+export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: string; verdict: "signal" | "no_evidence" | "insufficient"; message_zh: string }
+export interface Channel {
+  id: number; name: string; enabled: boolean; priority: number; strategy: Strategy; sticky: boolean; proxy: string;
+  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
+  hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: string; retry_ms: number } | null;
+}
+export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
+export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
+export interface ServerState { revision: number; presets: Preset[]; channels: Channel[] }
+export const getState = () => call<ServerState>("GET", "state");
+
+/** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */
+export interface ImportReport { added: number[]; updated: number[]; rejected: [number, string][]; blank: number; notes: [number, string][] }
+export type LoginStatus = { ticket: string } & (
+  | { state: "waiting"; url: string; expires_at_ms: number; listening: boolean; note: string }
+  | { state: "done"; account: number }
+  | { state: "failed"; reason: string });
+export interface NewChannel { name?: string; base_url?: string; keys?: string; discovery?: Discovery; preset?: string; login?: LoginWay; channel?: string }
+export const discover = (base_url: string, key: string) => call<Discovery>("POST", "discover", { base_url, key });
+export const createChannel = (fields: NewChannel) => call<{ id: number; accounts: ImportReport; login?: LoginStatus }>("POST", "upstreams", fields);
+export const deleteChannel = (id: number) => call<unknown>("DELETE", `upstreams/${id}`);
+/** 重新检测接口和模型，再量一次隐藏提示词。hidden_only 只量后面这个。 */
+export const rediscover = (id: number, hidden_only = false) => call<Channel>("POST", `upstreams/${id}/rediscover`, { hidden_only });
+export const addKeys = (id: number, keys: string) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { keys });
+export const addClientLogin = (id: number) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { kind: "client_login" });
+/** content 是登录文件的内容；local 读这台电脑上的登录，只在用户点了以后用。 */
+export const importAccounts = (id: number, from: { content: string } | { local: "codex" | "claude" }) => call<ImportReport>("POST", `upstreams/${id}/import`, from);
+export const startLogin = (id: number, kind: "codex" | "claude") => call<LoginStatus>("POST", `upstreams/${id}/login`, { kind });
+export const loginStatus = (ticket: string) => call<LoginStatus>("GET", `login/${ticket}`);
+export const cancelLogin = (ticket: string) => call<unknown>("DELETE", `login/${ticket}`);
+export const finishLogin = (ticket: string, url: string) => call<LoginStatus>("POST", `login/${ticket}/callback`, { url });
+export const deleteAccount = (id: number) => call<unknown>("DELETE", `accounts/${id}`);
+export const accountAction = (id: number, action: "reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: string; balance?: Balance }>("POST", `accounts/${id}/${action}`);
+/** 登录账号的令牌原文，后端只在这里给。 */
+export const exportAccount = async (id: number) => (await call<{ content: string }>("POST", "accounts/export", { ids: [id] })).content;
+export interface Trial { cost_usd: number | null; request_id: number | null; status: number; ttft_ms: number | null; duration_ms: number; model_reported: string | null; text: string; error: string | null }
+/** 用密钥账号发一句真的话。会计费，也会记进请求。 */
+export const tryChannel = (channel_id: number, account_id?: number, model = "") => call<Trial>("POST", "try", { channel_id, account_id, model });
+
+// ---- 用量和额度（看板、渠道页）
+export type UsageBy = "hour" | "model" | "hour_model" | "upstream" | "account" | "key" | "protocol";
+export interface UsageRow {
+  /** 小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
+  key: string; name: string;
+  requests: number; errors: number; usage: Usage;
+  ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null;
+}
+/** 从 from 到 to（不含，默认到现在），按整点算。 */
+export const getUsage = (by: UsageBy, from: number, to?: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}${to === undefined ? "" : `&to_ms=${to}`}`);
+/** 从某一刻起的用量，按渠道或账号合并，key 是编号。 */
+export const usageSince = async (by: "upstream" | "account", from: number) => (await getUsage(by, from)).items;
+export interface BoardAccount {
+  id: number; label: string; email: string; enabled: boolean;
+  kind: "api_key" | "codex" | "claude" | "client_login";
+  status: { state: string };
+  windows: { label: string; used_permille: number; reset_at_ms: number }[];
+}
+export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");
+
+// ---- 插件页
+export type Said = { zh?: string } | string | undefined;
+export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Said }
+export interface PluginAction { id: string; slot?: string; label: Said; confirm?: Said }
+export interface Plugin {
+  id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: string; warning: string; sha256: string; last_error: string;
+  settings: Record<string, unknown> | null;
+  manifest: { name?: Said; about?: Said; off?: Said; edits?: boolean; spends?: boolean; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Said }[] };
+}
+export interface PluginTable { columns: { key: string; kind: string; label: Said; values?: Record<string, Said> }[]; rows: unknown[][]; more?: boolean; needs?: string[] }
+export interface PluginEvent { time_ms: number; plugin: string; kind: string; title: string; text: string }
+export interface PluginList { items: Plugin[]; paused: string; events: PluginEvent[] }
+
+// ---- 设置页
+export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
+export interface SettingsState {
+  version: string; revision: number; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
+  storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
+}
+export interface Phone { key: string | null; addresses: string[]; error: string }
+export interface Update { channel: "release" | "prerelease"; auto: boolean; current: string; latest: string | null; newer: boolean; notes: string | null; url: string | null; checked_ms: number | null; installed: boolean; error: string | null }
+export interface DiskUsage { disk_bytes: number; limit_bytes: number; oldest_ms: number; error: string }
+export interface Backup { n: number; bytes: number }
+export interface StoragePart { kind: string; bytes: number }

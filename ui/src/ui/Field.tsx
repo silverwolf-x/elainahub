@@ -43,6 +43,7 @@ export interface TextFieldProps {
   disabled?: boolean;
   clearable?: boolean;
   onSubmit?: () => void;
+  onBlur?: () => void;
   ref?: (input: InputRef) => void;
   class?: string;
 }
@@ -57,6 +58,7 @@ export function TextField(props: TextFieldProps) {
         value={props.value}
         onChange={({ value }) => props.onChange(value)}
         onSubmit={() => props.onSubmit?.()}
+        onBlur={() => props.onBlur?.()}
         accessibilityLabel={props.label}
         accessibilityState={{ invalid: !!props.invalid }}
         placeholder={props.placeholder}

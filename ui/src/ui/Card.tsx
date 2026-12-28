@@ -7,27 +7,13 @@ export function Card(props: { title?: string; icon?: IconName; actions?: JSX.Ele
   return (
     <View class={`overflow-hidden rounded-lg border border-border bg-card ${props.class ?? ""}`}>
       <If when={props.title}>
-        <View class={`flex-row flex-wrap items-center border-b border-line ${SIZE.cardTitle}`}>
+        <View class={`flex-row flex-wrap content-center items-center border-b border-line ${SIZE.cardTitle}`}>
           <If when={props.icon}>{(name) => <Icon name={name()} tone="muted" />}</If>
           <Text role="header" accessibilityLevel={2} class="truncate min-w-0 flex-1 text-sm font-semibold text-card-foreground">{props.title}</Text>
           {props.actions}
         </View>
       </If>
       <View class={props.flush ? "min-h-0 flex-1" : "gap-3 p-4"}>{props.children}</View>
-    </View>
-  );
-}
-
-/** 一个大数字和它的名字。 */
-export function Stat(props: { label: string; value: string; icon?: IconName; note?: string }) {
-  return (
-    <View class="min-w-36 flex-1 gap-0.5 rounded-lg border border-border bg-card px-4 py-3">
-      <View class="flex-row items-center gap-1.5">
-        <If when={props.icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
-        <Text class="text-xs text-muted-foreground">{props.label}</Text>
-      </View>
-      <Text class="truncate text-xl font-semibold tabular-nums text-foreground">{props.value}</Text>
-      <If when={props.note}><Text class="text-xs text-muted-foreground">{props.note}</Text></If>
     </View>
   );
 }

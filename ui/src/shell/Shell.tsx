@@ -1,8 +1,11 @@
-import { colorScheme, effect, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { colorScheme, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { adminToken, locked, redeem, restore, signIn } from "../api";
 import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
 import { RequestsHead } from "../pages/Requests";
+import { BoardHead } from "../pages/Board";
+import { ModelsHead } from "../pages/Models";
+import { ChannelsHead } from "../pages/Channels";
 import { Button, Card, Field, Icon, IconButton, TextField, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { go, login, PAGES, route, takeLogin } from "./routes";
@@ -41,6 +44,9 @@ function flip() {
   setColorScheme(next);
 }
 const narrow = () => windowSize().width < 760;
+
+/** 顶栏右边各页的主操作（时间范围、刷新、添加）。页面导出一个 XxxHead，在这里登记一行。 */
+const HEADS: Partial<Record<string, () => JSX.Element>> = { board: BoardHead, requests: RequestsHead, channels: ChannelsHead, models: ModelsHead };
 
 function Links() {
   return (
@@ -107,7 +113,7 @@ export function Shell() {
           <View class="min-h-0 min-w-0 flex-1">
             <View class="h-14 flex-row items-center gap-3 border-b border-border bg-card px-5">
               <Text role="header" accessibilityLevel={1} class="flex-1 text-xl font-semibold text-foreground">{PAGES.find((one) => one.id === route().page)!.title}</Text>
-              <If when={at("requests")}><RequestsHead /></If>
+              <Each of={[route().page]} key={(page) => page}>{(page) => HEADS[page()]?.()}</Each>
               <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? "换成浅色" : "换成深色"} onPress={flip} />
             </View>
             <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3" : "px-5 pb-6 pt-3.5"}`}>

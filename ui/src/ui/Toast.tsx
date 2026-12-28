@@ -1,4 +1,4 @@
-import { cleanup, effect, Overlay, safeAreaInsets, signal, Text, View } from "nsh";
+import { cleanup, effect, Overlay, safeAreaInsets, signal, Text, windowSize } from "nsh";
 import { Button as Base, Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
 import { Icon } from "./Icon";
 import { RING, WASH } from "./tokens";
@@ -35,9 +35,23 @@ export function toast(options: ToastOptions | string) {
 
 type Shown = { text: string; tone: string; action: string };
 
+// 对话框和抽屉盖在根视图上面，提示条要画在最后打开的那一层里，才看得见、点得到。0 是根视图。
+const layers = signal<number[]>([0]);
+let layer = 0;
+
+/** 对话框、抽屉用：返回的组件放在弹层里面，开着并且在最上面时提示条画在这里。 */
+export function useLayer(open: () => boolean) {
+  const id = ++layer;
+  effect(() => {
+    if (!open()) return;
+    layers.update((all) => [...all, id]);
+    cleanup(() => layers.update((all) => all.filter((one) => one !== id)));
+  });
+  return () => <Stack layer={id} />;
+}
+
 /** 提示条的位置，整个界面只放一个。 */
 export function Toaster() {
-  const insets = safeAreaInsets();
   effect(() => {
     if (!shown().length) return;
     const timer = setInterval(() => {
@@ -48,9 +62,17 @@ export function Toaster() {
     }, 50);
     cleanup(() => clearInterval(timer));
   });
+  return <Stack layer={0} />;
+}
+
+function Stack(props: { layer: number }) {
+  const insets = safeAreaInsets();
+  // 窄屏要让开底部导航（高 55）。
+  const lift = () => insets().bottom + (windowSize().width < 760 ? 67 : 20);
   return (
-    <Overlay class="inset-x-0 bottom-0 items-center px-3" style={{ paddingBottom: insets().bottom + 20 }}>
-      <ToastStack placement="bottomCenter" class="w-96 max-w-full" onExpandedChange={(e) => expanded.set(e.expanded)} onCancel={() => {
+    <If when={layers().at(-1) === props.layer}>
+    <Overlay class="inset-x-0 bottom-0 items-center px-3" style={{ paddingBottom: lift() }}>
+      <ToastStack placement="bottomCenter" closeOnEscape={props.layer === 0} class="w-96 max-w-full" onExpandedChange={(e) => expanded.set(e.expanded)} onCancel={() => {
         const newest = shown().filter((one) => one.status !== "ending").at(-1);
         if (newest) dismiss(newest.id);
       }}>
@@ -73,5 +95,6 @@ export function Toaster() {
         </Each>
       </ToastStack>
     </Overlay>
+    </If>
   );
 }
