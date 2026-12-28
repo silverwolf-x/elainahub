@@ -269,7 +269,8 @@ fn failover_stream_usage_and_restart() {
     headers.push(("anthropic-beta", "oauth-2025-04-20,context-1m"));
     headers.extend(SECRET_NAMES[1..].iter().map(|name| (*name, CANARY)));
     // 不认识的头现在存原值：普通值要查得到，夹着密钥的照样不能落盘。
-    headers.extend([("x-note", "plain-note"), ("x-leak", CANARY)]);
+    // 以前只有 Codex 的会话头才认，别的客户端的两场对话会混成一场。
+    headers.extend([("x-note", "plain-note"), ("x-leak", CANARY), ("session_id", "talk-7")]);
     let (status, received) = api.send("POST", &format!("{base}/v1/messages"), &headers, sent.clone());
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
@@ -302,6 +303,7 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(r["usage"]["input"], 11);
         assert_eq!(r["usage"]["cache_read"], 3);
         assert_eq!(r["usage"]["output"], 7);
+        r["session"].as_str().expect("session").to_owned()
     };
     let items = api.records(&gateway);
     let path = format!("/api/requests/{}/headers", items[0]["id"]);
@@ -310,7 +312,13 @@ fn failover_stream_usage_and_restart() {
         assert!(shown.contains(real), "{real}");
     }
     assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good"));
-    check(items);
+    let session = check(items);
+    for (path, count) in [(format!("session={session}&model=my-alias"), 1), ("session=1".to_owned(), 0)] {
+        let found = api.admin(&gateway, "GET", &format!("/api/requests?stats=1&{path}"), json!(null));
+        assert_eq!(found["items"].as_array().map(Vec::len), Some(count), "{found}");
+        assert_eq!(found["stats"]["count"], count, "{found}");
+        assert_eq!(found["stats"]["usage"]["output"], 7 * count, "{found}");
+    }
     gateway.shutdown();
 
     let gateway = start(&dir);

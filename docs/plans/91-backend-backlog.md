@@ -20,6 +20,73 @@
 | 强度、档位 | 只在可关掉的 `ft-model-check` 里 | 写进请求表，要的和实发的都存 |
 | 列表 | 没有账号名，筛选项少 | 加账号名；按时间、类型、强度、档位、接口、账号筛选和排序；汇总跟着筛选走 |
 
+## 请求接口
+
+`GET /api/requests`。前端照这一节写类型。旧参数 `upstream`、`outcome` 和 `client` 表示密钥的旧意思都已去掉。
+
+参数都可以不写，写了的要同时满足：
+
+| 参数 | 意思 |
+|---|---|
+| `before`、`limit` | 只要编号比它小的；一页 1 到 1000 条，默认 100 |
+| `since`、`until` | 开始时间，Unix 毫秒。含 `since`，不含 `until`。按天筛就传当天的两个零点 |
+| `channel`、`account` | 编号，按最后一次尝试算 |
+| `model` | 客户端要的模型名，要完全一样 |
+| `client` | 客户端程序，同一行里的 `client` |
+| `key` | 访问密钥的编号，同一行里的 `key` |
+| `protocol` | 客户端用的接口：`chat`、`responses`、`messages`、`gemini` |
+| `stream` | `1` 或 `0` |
+| `effort` | 客户端要的强度；`unset` 是没有写的 |
+| `result` | `ok`、`error`、`empty`、`canceled`、`incomplete`。`error` 是一切没有成功的 |
+| `session` | 一行里的 `session` |
+| `origin` | `client`、`plugin`、`probe`、`hidden`、`test` |
+| `q` | 模型名或错误里含这一段，英文不分大小写 |
+| `stats` | `1` 时多返回 `stats` |
+
+返回 `{ items: Row[], stats?: Stats }`，新的在前。`/api/live` 推的 `request` 也是 `Row`。`GET /api/requests/{id}` 是 `Row` 加尝试、头和账单。
+
+```ts
+type Protocol = 'chat' | 'responses' | 'messages' | 'gemini';
+type Usage = { input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number };
+type Row = {
+  id: number; time_ms: number;
+  key: string;                         // 访问密钥编号，网关自己发的是 ''
+  client: string;                      // user-agent 里的程序名，如 claude-cli，没有写是 ''
+  protocol: Protocol; upstream_protocol: Protocol | null;  // 两个不同就是转换过
+  model: string; upstream_model: string;
+  reported_model: string; model_mismatch: boolean;
+  channel_id: number; channel: string; // 当时的名字。编号 0 是没有选出渠道，或渠道还没有保存
+  account_id: number; account: string;
+  stream: boolean;
+  transport: 'http' | 'sse' | null;    // 上游怎么回的。null 是没有收到响应头。WebSocket 还没有做
+  effort: string | null;               // 客户端要的。null 是不知道，'' 是没有写
+  effort_sent: string | null;          // 实际发出的，口径同上
+  tier: string | null;                 // 客户端要的档位，口径同上
+  tier_used: string | null;            // 上游回报的档位，null 是没有回报
+  session: string | null;              // 客户端没有带编号就是 null，页面写“没有会话”
+  result: 'ok' | 'error' | 'empty' | 'canceled' | 'incomplete';
+  status: number; attempts: number; aborted: boolean; error: string;
+  gw_us: number; ttft_ms: number | null; duration_ms: number;
+  usage: Usage;
+  origin: 'client' | 'plugin' | 'probe' | 'hidden' | 'test'; plugin: string; replay_of: number | null;
+  cost_usd: number | null; cost_state: 'ok' | 'partial' | 'unpriced' | 'unknown' | 'off'; cost_pending: boolean;
+};
+type Stats = {                         // 全部符合条件的，不看 before 和 limit
+  count: number; failed: number; usage: Usage;
+  cache_rate: number | null;           // 0 到 1：缓存读 ÷（输入 + 缓存读 + 缓存写）
+  cost_usd: number | null;             // 算得出的加起来。一次都没算出来或没有开计价是 null
+  cost_unknown: number | null;         // 该计价却没有价钱的请求数。没有开计价是 null
+  ttft_ms: number | null; duration_ms: number | null;  // 平均
+  first_ms: number | null; last_ms: number | null;     // 最早、最晚一条的开始时间
+  account_changes: number | null;      // 只在按 session 筛时有：相邻两条换账号的次数
+};
+```
+
+- 强度只认明写的词。用思考预算（`budget_tokens`、`thinkingBudget`）的，`effort` 是 `''`。
+- 会话按这个顺序认，先有先用：`AH-Trace-Id`、`X-Claude-Code-Session-Id`、`Session-Id`、`Session_id`、`x-codex-turn-metadata` 的 `session_id`、OpenCode 的 `x-opencode-session` 和 `x-session-affinity`、正文 `metadata.user_id`、`prompt_cache_key`。都没有才用开头几句算一个，只用来选账号，不存也不显示。OpenCode 的两个头名凭记忆写，没有核对它的源码。
+- 复杂度：渠道、账号、密钥、模型、会话、失败的结果各有索引，单独用是 O(log n + limit)。其余条件在时间范围里往回扫。合计是一条汇总查询，O(k log n)，k 是扫到的行数。
+- 库只有一份建表语句，版本记在 `PRAGMA user_version`。版本不同的库改名成 `telemetry.时间.old` 留着，另建新的，并在界面提示一句。
+
 ## 会话
 
 请求页加一列“会话”。点一下，表里只剩这个会话的全部请求，上面的统计只算它，并实时更新。不另做会话页。

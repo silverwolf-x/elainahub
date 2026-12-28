@@ -1,6 +1,7 @@
 //! 请求正文和响应事件的扫描。只找需要的字段，不建 JSON 树。
 use std::ops::Range;
 
+use hyper::HeaderMap;
 use memchr::{memchr2, memmem};
 use serde_json::Value;
 
@@ -422,26 +423,57 @@ impl Scan {
 
     /// 正文收完后调用。
     pub fn facts(&self, secrets: &Secrets) -> ReqFacts {
+        let (session, session_known) = self.session(secrets);
         ReqFacts {
             effort: self.effort.clone(),
             tier: self.tier.clone(),
             top_p: self.top_p,
-            session: self.session(secrets),
+            session,
+            session_known,
             prefix: if self.head.len() < CAP { 0 } else { secrets.fingerprint(&self.head) },
         }
     }
 
-    fn session(&self, secrets: &Secrets) -> u64 {
-        if !self.cache_key.is_empty() {
-            return secrets.fingerprint(&self.cache_key);
-        }
+    /// 会话的 HMAC，和它是不是客户端写明的。
+    fn session(&self, secrets: &Secrets) -> (u64, bool) {
         if let Some(id) = session_of(&self.user_id) {
-            return secrets.fingerprint(id.as_bytes());
+            return (secrets.fingerprint(id.as_bytes()), true);
+        }
+        if !self.cache_key.is_empty() {
+            return (secrets.fingerprint(&self.cache_key), true);
         }
         if self.system.is_empty() && self.first.is_empty() {
-            return 0;
+            return (0, false);
         }
-        secrets.fingerprint(&[&self.system[..], b"\0", &self.first].concat())
+        (secrets.fingerprint(&[&self.system[..], b"\0", &self.first].concat()), false)
+    }
+}
+
+/// 转换后的正文里写的强度。O(正文)。
+pub fn effort(body: &[u8]) -> Option<Box<str>> {
+    let mut scan = Scan::new(true);
+    // 只有 `model` 写坏了才会出错，这里不看它。
+    scan.feed(body).ok()?;
+    scan.effort
+}
+
+/// 客户端在头里带来的会话编号，不管是什么客户端。只读，不改头。O(头的个数 + 元数据长度)，不分配。
+pub fn session_header(headers: &HeaderMap) -> Option<&[u8]> {
+    const FIRST: [&str; 4] = ["ah-trace-id", "x-claude-code-session-id", "session-id", "session_id"];
+    const OPENCODE: [&str; 2] = ["x-opencode-session", "x-session-affinity"];
+    let get = |name: &&str| headers.get(*name).map(|v| v.as_bytes().trim_ascii()).filter(|v| !v.is_empty());
+    let codex = || {
+        let id = member(headers.get("x-codex-turn-metadata")?.as_bytes(), "session_id")?;
+        id.strip_prefix(b"\"")?.strip_suffix(b"\"").filter(|id| !id.is_empty())
+    };
+    FIRST.iter().find_map(get).or_else(codex).or_else(|| OPENCODE.iter().find_map(get))
+}
+
+/// 正文还没收时就知道的事实。
+pub fn header_facts(headers: &HeaderMap, secrets: &Secrets) -> ReqFacts {
+    match session_header(headers) {
+        Some(id) => ReqFacts { session: secrets.fingerprint(id), session_known: true, ..ReqFacts::default() },
+        None => ReqFacts::default(),
     }
 }
 

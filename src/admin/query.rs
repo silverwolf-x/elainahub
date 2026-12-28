@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use super::{Failure, Outcome};
 use crate::sqlite::{Db, DbError, Value as Cell};
 use crate::store::put_finding;
-use crate::types::{Finding, RequestFilter, UsageBy};
+use crate::types::{Finding, Protocol, RequestFilter, RequestQuery, UsageBy};
 use crate::{App, cost, now_ms};
 
 /// 一页最多多少行。
@@ -45,6 +45,15 @@ impl Query {
         self.text(name).map(parse).transpose()
     }
 
+    fn flag(&self, name: &str) -> Result<Option<bool>, Failure> {
+        match self.text(name) {
+            None => Ok(None),
+            Some("1" | "true") => Ok(Some(true)),
+            Some("0" | "false") => Ok(Some(false)),
+            Some(_) => Err(Failure::bad(format!("{name} 只能是 1 或 0"))),
+        }
+    }
+
     /// 往前数这么多小时，从什么时候开始。
     fn since(&self, name: &str, default: u64) -> Result<i64, Failure> {
         let hours = self.number(name)?.unwrap_or(default).min(MAX_HOURS);
@@ -52,17 +61,11 @@ impl Query {
     }
 }
 
-/// 渠道名或编号。删掉的渠道只能用编号查。
-fn upstream(app: &App, given: &str) -> Result<u32, Failure> {
-    let config = app.config();
-    let named = config.channels.iter().find(|c| c.name == given).map(|c| c.id);
-    named.or_else(|| given.parse().ok()).ok_or_else(|| Failure::bad(format!("没有叫 {given} 的渠道")))
-}
-
-/// 新的在前。`outcome` 的 error 包括一切没有成功的，每种结果各走一次索引再合并。
+/// 新的在前。`result` 的 error 包括一切没有成功的，每种结果各走一次索引再合并。
+/// 参数和返回的形状见 docs/plans/91-backend-backlog.md。
 pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
-    let outcomes: &[Option<u8>] = match query.text("outcome") {
+    let outcomes: &[Option<u8>] = match query.text("result") {
         None => &[None],
         Some("ok") => &[Some(outcome::OK)],
         Some("error") => {
@@ -71,32 +74,58 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         Some("empty") => &[Some(outcome::EMPTY)],
         Some("canceled") => &[Some(outcome::CANCELED)],
         Some("incomplete") => &[Some(outcome::INCOMPLETE)],
-        Some(_) => return Err(Failure::bad("outcome 只能是 ok、error、empty、canceled、incomplete")),
+        Some(_) => return Err(Failure::bad("result 只能是 ok、error、empty、canceled、incomplete")),
     };
-    let mut filter = RequestFilter {
+    let text = |name: &str| query.text(name).map(str::to_owned);
+    let page = RequestFilter {
         limit: query.number::<usize>("limit")?.unwrap_or(100).clamp(1, PAGE),
         before: query.number("before")?,
-        channel: query.text("upstream").map(|given| upstream(app, given)).transpose()?,
+        channel: query.number("channel")?,
         account: query.number("account")?,
-        client: query.text("client").map(str::to_owned),
-        model: query.text("model").map(str::to_owned),
+        client: text("client"),
+        model: text("model"),
         outcome: None,
-        origin: query.text("origin").map(str::to_owned),
+        origin: text("origin"),
+    };
+    let protocol = |given: &str| {
+        let known = serde_json::from_value::<Protocol>(given.into());
+        known.map_err(|_| Failure::bad("protocol 只能是 chat、responses、messages、gemini"))
+    };
+    let session = |given: &str| u64::from_str_radix(given, 16).map_err(|_| Failure::bad("session 无效"));
+    let mut filter = RequestQuery {
+        page,
+        since: query.number("since")?,
+        until: query.number("until")?,
+        protocol: query.text("protocol").map(protocol).transpose()?,
+        stream: query.flag("stream")?,
+        effort: text("effort").map(|given| if given == "unset" { String::new() } else { given }),
+        session: query.text("session").map(session).transpose()?,
+        key: text("key"),
+        q: text("q"),
+        failed: false,
     };
     let known = ["client", "plugin", "probe", "hidden", "test"];
-    if filter.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
+    if filter.page.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
         return Err(Failure::bad("origin 只能是 client、plugin、probe、hidden、test"));
     }
     let mut items = Vec::new();
     for outcome in outcomes {
-        filter.outcome = *outcome;
-        items.extend(app.store.list(&filter)?);
+        filter.page.outcome = *outcome;
+        items.extend(app.store.search(&filter)?);
     }
     items.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
-    items.truncate(filter.limit);
+    items.truncate(filter.page.limit);
     let plugins = app.snapshot().plugins.clone();
     app.store.read(|db| cost::fill(db, &plugins, &mut items))?;
-    Ok(json!({ "items": items }))
+    let mut answer = json!({ "items": items });
+    if query.flag("stats")? == Some(true) {
+        // 合计不管翻到了哪一页。
+        filter.page.before = None;
+        filter.page.outcome = if let [one] = outcomes { *one } else { None };
+        filter.failed = outcomes.len() > 1;
+        answer["stats"] = json!(app.store.totals(&filter, plugins.prices_wanted())?);
+    }
+    Ok(answer)
 }
 
 /// 一条请求每次尝试的头，和客户端收发的头。

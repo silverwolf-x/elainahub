@@ -1,9 +1,7 @@
 //! 过期清理和磁盘预算。写线程空闲时一次做一小步，有新记录就先写记录。从不执行 VACUUM。
 use std::collections::HashSet;
-use std::fs;
-use std::io::ErrorKind;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use super::query::each_pair;
 use super::writer::{Writer, header_key, id_at};
@@ -25,8 +23,6 @@ const SPARE_PAGES: i64 = 1024;
 const VACUUM_PAGES: i64 = 256;
 /// 时间往前跳超过它就先停下，过一天仍是这个时间才信。
 const JUMP_MS: i64 = 7 * DAY_MS;
-/// v0.1 的 `.elog` 日志留这么久。
-const OLD_LOG_DAYS: u64 = 30;
 /// 头字典不超过它就不值得回收。
 const MIN_PAIRS: i64 = 1024;
 /// 正文插件的表。它的行最先删。
@@ -197,7 +193,6 @@ impl Writer {
                 let paused = check_clock(db, now, self.cleaner.forced)?;
                 let go = paused.is_none();
                 lock(&self.shared.status).clean_paused = paused.unwrap_or_default();
-                self.old_logs(go);
                 if go {
                     // 过期的冷却只在同一个账号再出事时才会被盖掉，删掉的账号就永远留着。
                     db.run("DELETE FROM health_state WHERE disabled = 0 AND until_ms <= ?1", &[Value::Int(now)])?;
@@ -319,40 +314,5 @@ impl Writer {
         }
         lock(&self.shared.status).trimmed = total;
         Ok(gone != [0; 3])
-    }
-
-    /// v0.1 的日志不迁移。量一下大小，过期的删掉，删空了连目录一起删。
-    pub(super) fn old_logs(&self, delete: bool) {
-        let dir = self.shared.dir.join("log");
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == ErrorKind::NotFound => return,
-            Err(e) => return self.shared.note(format!("读不了旧日志目录 {}：{e}", dir.display())),
-        };
-        let (mut files, mut bytes) = (0, 0);
-        for entry in entries {
-            let looked = entry.and_then(|entry| {
-                let meta = entry.metadata()?;
-                let age = SystemTime::now().duration_since(meta.modified()?).unwrap_or_default();
-                let ours = entry.path().extension().is_some_and(|x| x == "elog" || x == "bad");
-                if delete && ours && age > Duration::from_secs(OLD_LOG_DAYS * 86_400) {
-                    return fs::remove_file(entry.path());
-                }
-                files += 1;
-                bytes += meta.len();
-                Ok(())
-            });
-            if let Err(e) = looked {
-                self.shared.write_errors.fetch_add(1, Relaxed);
-                self.shared.note(format!("清理旧日志失败：{e}"));
-            }
-        }
-        self.shared.legacy_bytes.store(bytes, Relaxed);
-        if delete
-            && files == 0
-            && let Err(e) = fs::remove_dir(&dir)
-        {
-            self.shared.note(format!("删不掉空目录 {}：{e}", dir.display()));
-        }
     }
 }

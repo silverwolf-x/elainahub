@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 use crate::plugins::Plugins;
 pub use crate::redact::HeaderList;
 use crate::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
+use crate::scan::session_header;
 use crate::secrets::Secrets;
 use crate::types::{AttemptFacts, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState};
 
@@ -71,6 +72,10 @@ pub struct Parsed {
     pub req_headers: HeaderList,
     /// 发给客户端的头。
     pub res_headers: HeaderList,
+    /// 正文收完了。这时 `facts` 里没有的，就是客户端没有写。
+    pub complete: bool,
+    /// 客户端程序，取自 `user-agent`，去掉版本。
+    pub app: String,
     pub tries: Vec<ParsedTry>,
     pub skipped: Vec<(u32, Box<str>)>,
     /// 失败原因，至多 300 字节。
@@ -409,6 +414,7 @@ fn request_kind(headers: &HeaderMap) -> Option<String> {
 struct Context<'a> {
     known: Known<'a>,
     sent: &'a ReqFacts,
+    efforts: &'a [(u8, Option<Box<str>>)],
     kind: Option<String>,
     /// 最后一次尝试的响应没有收完。
     cut: bool,
@@ -418,6 +424,8 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
     let found = read(&t);
     let usage_state = found.usage_state(last && ctx.cut);
     let name = |value: Option<String>| value.map(|v| redact::text(v, &ctx.known, MAX_NAME));
+    let changed = ctx.efforts.iter().find(|(seq, _)| *seq == t.seq);
+    let effort = changed.map_or(&ctx.sent.effort, |(_, effort)| effort);
     let mut safety = found.safety;
     for part in ["enabled", "faster-model"] {
         if let Some(value) = header(&t.res_headers, &[format!("x-codex-safety-buffering-{part}").as_str()]) {
@@ -447,7 +455,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             model_hdr: name(found.model_head.or_else(|| header(&t.res_headers, &["openai-model", "x-openai-model"]))),
             model_first: name(found.model_first),
             model_last: name(found.model_last),
-            effort_sent: name(ctx.sent.effort.as_deref().map(str::to_owned)),
+            effort_sent: name(effort.as_deref().map(str::to_owned)),
             effort_reported: name(found.effort),
             tier_sent: name(ctx.sent.tier.as_deref().map(str::to_owned)),
             tier_reported: name(found.tier),
@@ -497,6 +505,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
     let ctx = Context {
         known: Known::new(secrets, [&r.req.headers, &r.credentials]).with_rules(rules),
         sent: &r.req.facts,
+        efforts: &r.efforts,
         kind: request_kind(&r.req.headers),
         cut: cut_short(r.outcome),
     };
@@ -513,6 +522,8 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
     }
     let last = tries.last();
     let from_client = r.origin.is_client();
+    let short = |text: &str| redact::text(text.to_owned(), known, MAX_NAME);
+    let agent = header(&r.req.headers, &["user-agent"]).unwrap_or_default();
     Parsed {
         id: r.req.id,
         origin: r.origin,
@@ -524,7 +535,15 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         class: r.req.class,
         path: redact::text(r.req.path, known, MAX_ERROR),
         model: redact::text(r.req.model, known, MAX_NAME),
-        facts: r.req.facts.clone(),
+        facts: ReqFacts {
+            effort: r.req.facts.effort.as_deref().map(|v| short(v).into()),
+            tier: r.req.facts.tier.as_deref().map(|v| short(v).into()),
+            // 正文晚收完时，`facts` 是照正文重算的，这里补看一次头。
+            session_known: r.req.facts.session_known || session_header(&r.req.headers).is_some(),
+            ..r.req.facts.clone()
+        },
+        complete: r.req.complete,
+        app: short(agent.split(['/', '(']).next().unwrap_or_default().trim()),
         stream: r.req.stream,
         body_bytes: r.req.body_bytes,
         outcome: r.outcome,
