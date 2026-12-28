@@ -11,7 +11,7 @@ use crate::discover::{self, Asked};
 use crate::ledger::Payer;
 use crate::said::Said;
 use crate::types::{AccountKind, Availability, Endpoint, Origin, Protocol};
-use crate::{App, cost};
+use crate::{App, cost, oauth};
 
 /// 会思考的模型要先想完才开口，太小就没有文字。
 const MOST: u32 = 256;
@@ -20,7 +20,7 @@ const MAX_TEXT: usize = 4000;
 #[derive(Deserialize)]
 pub(super) struct Trial {
     channel_id: u32,
-    /// 没写就用第一个启用的 API 密钥账号。
+    /// 没写就用第一个启用的 API 密钥账号，没有就用 Codex 账号。
     account_id: Option<u32>,
     /// 空着就挑渠道里最便宜的模型。
     #[serde(default)]
@@ -109,17 +109,26 @@ pub(super) async fn ask(
 ) -> Result<(Protocol, Asked), Said> {
     let account = app.pool.get(account).filter(|a| a.channel == channel.id);
     let account = account.ok_or_else(|| Said::new("error.account_missing"))?;
-    if account.kind != AccountKind::ApiKey {
-        return Err(Said::new("detect.login_untestable"));
-    }
-    let endpoint = endpoint(channel, model).ok_or_else(|| Said::new("detect.no_base"))?;
+    // Codex 登录账号只有官方的 Responses 一个地址，正文要过它的硬要求。
+    let (protocol, prefix, forced) = match account.kind {
+        AccountKind::ApiKey => {
+            let found = endpoint(channel, model).ok_or_else(|| Said::new("detect.no_base"))?;
+            (found.protocol, Arc::<str>::from(found.prefix.as_str()), None)
+        }
+        AccountKind::Codex => {
+            let official = oauth::official(account.kind, Protocol::Responses);
+            let prefix = official.ok_or_else(|| Said::new("detect.no_base"))?;
+            (Protocol::Responses, prefix, discover::preset("codex").map(|p| &p.forced))
+        }
+        AccountKind::Claude | AccountKind::ClientLogin => return Err(Said::new("detect.login_untestable")),
+    };
     let client = app.upstreams.for_account(channel, &account, &app.config().proxy)?;
     let auth = app.pool.auth(&account).await?;
     let payer = Payer::of(app, origin, channel, account.id);
     let apply = |protocol, headers: &mut hyper::HeaderMap| auth.apply(protocol, headers);
-    let to = (endpoint.protocol, endpoint.prefix.trim_end_matches('/'), model);
-    let off = quiet.then(|| reasoning_off(endpoint.protocol, model)).flatten();
-    Ok((endpoint.protocol, discover::ask(&payer, &client, to, say, off, &apply).await))
+    let to = (protocol, prefix.trim_end_matches('/'), model);
+    let off = quiet.then(|| reasoning_off(protocol, model)).flatten();
+    Ok((protocol, discover::ask(&payer, &client, to, say, off, forced, &apply).await))
 }
 
 /// 答的文字，不含思考。
@@ -239,7 +248,8 @@ pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
         return Err(Failure::bad(Said::new("error.length").with("name", "text").with("max", MAX_TEXT)));
     }
     let model = channel.aliases.get(given).filter(|to| !to.is_empty()).map_or(given, String::as_str);
-    let first = || channel.accounts.iter().find(|a| a.enabled && a.kind == AccountKind::ApiKey).map(|a| a.id);
+    let usable = |kind: AccountKind| channel.accounts.iter().find(|a| a.enabled && a.kind == kind).map(|a| a.id);
+    let first = || usable(AccountKind::ApiKey).or_else(|| usable(AccountKind::Codex));
     let account = trial.account_id.or_else(first);
     let account = account.ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
     let text = if trial.text.trim().is_empty() { "hi" } else { trial.text.as_str() };

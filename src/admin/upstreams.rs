@@ -138,7 +138,7 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
     let id = fields.remove("preset").as_ref().and_then(Value::as_str).unwrap_or_default().to_owned();
     let preset = discover::preset(&id).ok_or_else(|| Failure::bad(Said::new("error.preset_missing")))?;
     let language = app.config().language.clone();
-    let name = preset.name.in_language(&language);
+    let name = preset.name_in(&language);
     if !logins(&id).contains(&login.as_str()) {
         return Err(Failure::bad(Said::new("error.login_unsupported").with("name", name)));
     }

@@ -1491,6 +1491,7 @@ AI 网关是真实攻击目标。CISA 已知利用目录收录了 LiteLLM 的 4 
 
 - 由 `features/cred-client-login` 实现，可以整个去掉。
 - 上游配置写 `auth = "client"`，表示用客户端自带的凭据。这类上游的地址写死为官方主机，不能改。
+- 存着的 Codex 账号对任何客户端给 Responses 目标，按需转换（和 AxonHub、sub2api 一致，用户要求）。下面的限制只管客户端自带登录。
 - 这类候选只在三个条件同时成立时参与选择：协议相同、来自对应的官方客户端、请求里确实带着登录凭据。
 - 客户端凭据只发给这类上游。它平时锁在 `ClientCredentials` 里，只有 `cred-client-login` 能取出，所以转移到别家时不需要“记得删除”。`ChatGPT-Account-ID`、`x-codex-turn-state` 和 `anthropic-beta` 里的 OAuth 值同样只在这类上游放行。
 - 上游返回 401 或 403 时原样交给客户端，让它刷新登录。网关不冷却，也不停用。

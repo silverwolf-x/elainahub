@@ -256,7 +256,7 @@ pub enum Strategy {
 #[serde(rename_all = "snake_case")]
 pub enum AccountKind {
     ApiKey,
-    /// ChatGPT 登录。只接受 Codex 客户端的 Responses 请求。
+    /// ChatGPT 登录。后端只有 Responses，别家协议的请求转换后用它。
     Codex,
     /// claude.ai 登录。只接受 Claude Code 客户端的 Messages 请求。
     Claude,

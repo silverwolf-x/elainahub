@@ -25,5 +25,11 @@ login_names = [
 ]
 auth_header = "bearer"
 
+# 后端的硬要求（2026-12-28 实测）：必须流式、不许存；temperature、metadata 不收。
+# 其余几项是 sub2api 和 CLIProxyAPI 都删的。
+[forced]
+set = { stream = true, store = false }
+drop = ["temperature", "top_p", "metadata", "user", "truncation", "prompt_cache_retention", "max_completion_tokens", "max_tokens"]
+
 [endpoints]
 responses = "https://chatgpt.com/backend-api/codex"

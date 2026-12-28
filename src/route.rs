@@ -159,7 +159,10 @@ fn own_client(from: Protocol, req: &RequestState) -> bool {
 
 /// 登录账号为什么不能给这个请求用。
 fn login_refused(from: Protocol, req: &RequestState, kind: AccountKind) -> Option<&'static str> {
-    if !own_client(from, req) {
+    // 存着的 Codex 账号给任何客户端用，别家协议走转换（和 AxonHub、sub2api 一致）。
+    if kind == AccountKind::Codex {
+        None
+    } else if !own_client(from, req) {
         Some("attempt.login_client_only")
     } else if kind == AccountKind::ClientLogin && req.login == 0 {
         Some("attempt.login_missing")
@@ -390,10 +393,11 @@ impl Route {
             if let Some(why) = login_refused(self.from, req, seat.account.kind) {
                 return Some(Skip::Never(why));
             }
-            if !lane.listed && !official_model(self.from, model) {
+            if !lane.listed && !official_model(seat.protocol, model) {
                 return Some(Skip::Never("attempt.login_model"));
             }
-        } else if seat.protocol != self.from {
+        }
+        if seat.protocol != self.from {
             if req.operation != operation::GENERATE {
                 return Some(Skip::Never("attempt.not_convertible"));
             }
@@ -685,6 +689,12 @@ impl Source {
         let seat = |account: &Arc<Account>| {
             let (protocol, prefix) = match account.kind {
                 AccountKind::ApiKey => target.clone()?,
+                // 它的后端只有 Responses 一个接口。
+                AccountKind::Codex if !native || from == Responses => {
+                    set.is_none_or(|to| to == Some(Responses)).then_some(())?;
+                    (Responses, oauth::official(account.kind, Responses)?)
+                }
+                AccountKind::Codex => return None,
                 kind if set.is_none_or(|to| to == Some(from)) => (from, oauth::official(kind, from)?),
                 _ => return None,
             };
@@ -733,11 +743,14 @@ impl Routes {
                 login: 0,
                 models: Vec::new(),
             };
-            // 没写模型列表的渠道，登录账号只接官方模型。
-            let official = official_preset(from).and_then(|p| p.login_models.first()).map_or("", |m| m.as_str());
+            // 没写模型列表的渠道，登录账号只接官方模型。转换后两家的账号都可能在同一张表里。
+            let official = [Protocol::Responses, Protocol::Messages].map(|to| {
+                let first = official_preset(to).and_then(|p| p.login_models.first());
+                (first.map_or("", |m| m.as_str()), &table.rest)
+            });
             let named = table.models.iter().map(|(name, route)| (name.as_str(), route));
             let patterns = table.patterns.iter().map(|(start, route)| (start.as_str(), route));
-            for (model, route) in named.chain(patterns).chain([(official, &table.rest)]) {
+            for (model, route) in named.chain(patterns).chain(official) {
                 req.model.clear();
                 req.model.push_str(model);
                 route.still_used(&req, plugins, avoid, now_ms, &mut used);

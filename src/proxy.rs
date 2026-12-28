@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use elaina_plugin::{operation, outcome};
+use elaina_plugin::{agent, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{
@@ -24,6 +24,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::client_login::Login;
 use crate::config::{Channel, Config};
+use crate::discover::{self, Forced};
 use crate::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
     wire_headers,
@@ -261,6 +262,7 @@ pub(crate) async fn forward(
         stripped: None,
         sealed: false,
         rewritten: false,
+        collect: false,
         missing: None,
         empty: None,
         error: None,
@@ -451,6 +453,8 @@ struct Flow<'a> {
     sealed: bool,
     /// 这一次把旧写法的压缩请求改成了新写法。
     rewritten: bool,
+    /// 客户端要整段回复，这一次却只能向上游要流，收完再合成。
+    collect: bool,
     /// 这个请求里回过“没有旧压缩接口”的地址。
     missing: Option<Arc<str>>,
     /// 最近一次空回复，和最近一个真实的错误响应。
@@ -577,7 +581,16 @@ impl Flow<'_> {
         if self.rewritten {
             headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         }
-        let (mut path, body, pipe) = match self.outgoing_body(&channel, target, &model_sent).await {
+        // 同协议的 Codex 客户端本来就合要求，不为它读整个正文。
+        let req = &self.log.record().req;
+        let forced = (account.kind == AccountKind::Codex
+            && req.operation == operation::GENERATE
+            && (target != self.protocol || req.agent != agent::CODEX))
+            .then(|| discover::preset("codex").map(|p| &p.forced))
+            .flatten();
+        let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
+        self.collect = streams && !self.streaming();
+        let (mut path, body, pipe) = match self.outgoing_body(&channel, target, &model_sent, forced).await {
             Ok(prepared) => prepared,
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
@@ -624,7 +637,7 @@ impl Flow<'_> {
             && !self.rewritten
             && self.log.record().req.operation == operation::GENERATE
             && self.log.compacts().is_none()
-            && self.streaming();
+            && (self.streaming() || self.collect);
         let sent = match ready {
             Err(message) => Err((Lost::Connect, message)),
             Ok((client, request)) => {
@@ -887,6 +900,7 @@ impl Flow<'_> {
                 Step::Deliver(answer, outcome::OK)
             }
             Held::Good if self.rewritten => self.restore(answer).await,
+            Held::Good if self.collect && answer.sse => self.collected(answer).await,
             Held::Good => {
                 self.log.succeed(&answer.head.headers);
                 if let Err(message) = answer.convert_body() {
@@ -933,7 +947,7 @@ impl Flow<'_> {
                 let op = self.log.record().req.operation;
                 let status = rules::normalize(&error);
                 let message = told(&error, Said::new("attempt.stream_error"));
-                if self.rewritten {
+                if self.rewritten || self.collect {
                     // 客户端等的是一段 JSON，不能给它事件流。
                     let body = serde_json::json!({"error": {"message": message.text(&self.log.language())}}).to_string();
                     answer.head.status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -957,7 +971,7 @@ impl Flow<'_> {
         if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
-                Pipe::Direct if !self.rewritten => Held::Commit,
+                Pipe::Direct if !self.rewritten && !self.collect => Held::Commit,
                 _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed")),
             };
         }
@@ -965,11 +979,15 @@ impl Flow<'_> {
         if header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream")) {
             self.open_stream(answer, target);
         }
+        // 要了整段回复、上游却给流：转换插件是攒到最后才写的，同样要收完。
+        if answer.sse && matches!(answer.pipe, Pipe::Convert(_)) && !self.streaming() {
+            self.collect = true;
+        }
         let mut heard = None;
         let mut total = 0;
         loop {
             let sse = answer.sse;
-            let patient = !sse || self.log.compacts().is_some();
+            let patient = !sse || self.collect || self.log.compacts().is_some();
             let deadline = self.log.start + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
             let patience = match heard {
                 _ if patient => deadline,
@@ -979,7 +997,7 @@ impl Flow<'_> {
             let Some(source) = &mut answer.source else { return self.judge(answer) };
             let frame = match timeout_at(patience.min(deadline), source.frame()).await {
                 Ok(frame) => frame,
-                Err(_) if sse && !self.rewritten && heard.is_some() && Instant::now() >= deadline => {
+                Err(_) if sse && !self.rewritten && !self.collect && heard.is_some() && Instant::now() >= deadline => {
                     return Held::Commit;
                 }
                 Err(_) if sse && heard.is_none() => {
@@ -1024,7 +1042,7 @@ impl Flow<'_> {
                 }
             };
             total += chunk.len();
-            if heard.is_none() && !sse && (self.rewritten || self.streaming()) {
+            if heard.is_none() && !sse && (self.rewritten || self.collect || self.streaming()) {
                 // 有的中转不写 content-type。
                 let text = tap::without_bom(&chunk);
                 if [&b"data:"[..], b"event:", b":"].iter().any(|p| text.starts_with(p)) {
@@ -1053,7 +1071,7 @@ impl Flow<'_> {
                     self.engine.app.notices.raise("warn", "usage_unknown", Said::new("notice.usage_unknown"));
                 }
                 return match answer.pipe {
-                    Pipe::Direct if !self.rewritten => Held::Commit,
+                    Pipe::Direct if !self.rewritten && !self.collect => Held::Commit,
                     _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_too_large")),
                 };
             }
@@ -1079,6 +1097,16 @@ impl Flow<'_> {
                 None if !tap.compacted() => Some(Held::Empty),
                 None if self.rewritten => Some(Held::Good),
                 None => Some(Held::Commit),
+            };
+        }
+        if self.collect {
+            // 整段回复要收完才能合成，中途不提交。
+            if tap.gate() == Gate::Commit {
+                self.log.first_content();
+            }
+            return match tap.failed() {
+                Some(error) => Some(Held::Failed(error.clone())),
+                None => tap.ended().then_some(Held::Good),
             };
         }
         match tap.gate() {
@@ -1139,6 +1167,32 @@ impl Flow<'_> {
             self.engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).insert(pick.prefix);
         }
         Step::Deliver(answer, outcome::OK)
+    }
+
+    /// 收完的事件流合成客户端要的那一段 JSON。转换过的由插件攒好，同协议的这里拼。O(回复)。
+    async fn collected(&mut self, mut answer: Box<Answer>) -> Step {
+        let ended = if matches!(answer.pipe, Pipe::Convert(_)) {
+            answer.end().map(|()| Some(answer.ready.make_contiguous().concat()))
+        } else {
+            answer.flush();
+            Ok(compact::whole(&answer.ready.make_contiguous().concat()))
+        };
+        let body = match ended {
+            Ok(body) => body.filter(|body| !body.is_empty()),
+            Err(message) => {
+                return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
+            }
+        };
+        let Some(body) = body else {
+            return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::rule(60)).await;
+        };
+        if let Some(tap) = answer.tap.take() {
+            self.log.keep(tap.into_events());
+        }
+        self.log.succeed(&answer.head.headers);
+        self.log.this().losses = answer.take_losses();
+        plain(&mut answer, body.into());
+        self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
     }
 
     /// 让原厂压缩，回来的却没有压缩条目。换一家也读不了旧密文，还要再花一次钱，所以停下，开着空回复重试也不换。
@@ -1282,6 +1336,7 @@ impl Flow<'_> {
         channel: &Channel,
         target: Protocol,
         model: &str,
+        forced: Option<&Forced>,
     ) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
@@ -1310,7 +1365,10 @@ impl Flow<'_> {
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole };
                 match converter.open(&opening) {
-                    Ok((body, conversion)) => {
+                    Ok((mut body, conversion)) => {
+                        if let Some(fixed) = forced.and_then(|f| f.apply(&body)) {
+                            body = fixed.into();
+                        }
                         let seq = self.log.this().seq;
                         self.log.record().efforts.push((seq, scan::effort(&body)));
                         let path = if same { path } else { native_path(target, model, stream) };
@@ -1334,6 +1392,11 @@ impl Flow<'_> {
             let body = compact::request(&self.latest().await?, self.log.kind() != AccountKind::ApiKey);
             let unfit = || Unsendable::Convert(Said::new("attempt.compact_input"));
             Some(body.and_then(ranged).ok_or_else(unfit)?)
+        } else if let Some(forced) = forced {
+            match forced.apply(&self.latest().await?).and_then(ranged) {
+                Some(fixed) => Some(fixed),
+                None => self.stripped.clone(),
+            }
         } else {
             self.stripped.clone()
         };

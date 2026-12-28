@@ -1,4 +1,5 @@
 //! 渠道预设，和按地址加密钥认出上游的协议、模型。不在请求路径上。
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -6,14 +7,16 @@ use bytes::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
+use crate::compact;
 use crate::config::{Channel, private_url};
 use crate::ledger::{self, Payer};
 use crate::now_ms;
 use crate::parse::usage_of;
 use crate::relay::Log;
-use crate::said::Said;
+use crate::said::{self, Said};
 use crate::types::{Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState};
 use crate::upstream::HttpClient;
 
@@ -40,35 +43,13 @@ pub struct Prefixes {
     pub gemini: String,
 }
 
-/// 只有一个写法，或者中英两份，写法同插件清单。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Name {
-    One(String),
-    Two { zh: String, en: String },
-}
-
-impl Default for Name {
-    fn default() -> Name {
-        Name::One(String::new())
-    }
-}
-
-impl Name {
-    pub fn in_language(&self, language: &str) -> &str {
-        match self {
-            Name::One(name) => name,
-            Name::Two { zh, en } => if language == "en" { en } else { zh },
-        }
-    }
-}
-
 /// `channels/` 里的一个文件。都是默认值，发现结果和手写配置优先。
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preset {
     pub id: String,
-    pub name: Name,
+    /// 一个写法，或者按语言给几份，写法同插件清单。
+    pub name: Value,
     pub base_url: String,
     /// 域名以它结尾就是这一家。
     pub hosts: Vec<String>,
@@ -88,9 +69,45 @@ pub struct Preset {
     pub endpoints: Prefixes,
     /// 转换插件要知道的怪癖。
     pub quirks: Map<String, Value>,
+    /// 这家后端对生成请求正文的硬要求。
+    pub forced: Forced,
+}
+
+/// 正文顶层必须是什么样。
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Forced {
+    pub set: Map<String, Value>,
+    pub drop: Vec<String>,
+}
+
+impl Forced {
+    /// 改成合要求的正文；本来就合要求时是 `None`，原文一个字节都不动。读不懂的也原样发，由上游报错。
+    /// 时间和空间 O(正文字节数)。
+    pub(crate) fn apply(&self, body: &[u8]) -> Option<Vec<u8>> {
+        let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
+        let mut changed = false;
+        for key in &self.drop {
+            changed |= all.remove(key).is_some();
+        }
+        for (key, value) in &self.set {
+            let wanted = value.to_string();
+            if all.get(key).is_none_or(|old| old.get() != wanted) {
+                all.insert(key.clone(), RawValue::from_string(wanted).ok()?);
+                changed = true;
+            }
+        }
+        if changed { serde_json::to_vec(&all).ok() } else { None }
+    }
 }
 
 impl Preset {
+    /// 这种语言下的名字，没有就退到英文、默认语言，和网关自己的话同一条规矩。
+    pub fn name_in(&self, language: &str) -> &str {
+        let pick = || [language, "en", said::DEFAULT].iter().find_map(|one| self.name.get(one)?.as_str());
+        self.name.as_str().or_else(pick).unwrap_or_default()
+    }
+
     pub fn prefix(&self, protocol: Protocol) -> &str {
         match protocol {
             Protocol::Chat => &self.endpoints.chat,
@@ -619,6 +636,8 @@ pub(crate) async fn ask(
     (text, most): (&str, u32),
     // 关掉或调低推理的字段，上游不认就去掉。
     off: Option<(&str, Value)>,
+    // 后端对正文的硬要求；要求流式时把事件流拼回一段回复。
+    forced: Option<&Forced>,
     apply: Apply<'_>,
 ) -> Asked {
     let messages = json!([{"role": "user", "content": text}]);
@@ -651,11 +670,21 @@ pub(crate) async fn ask(
     }
     let (url, headers) = (&url, &headers);
     let post = |body: Value| async move {
-        let bytes = Bytes::from(body.to_string());
+        let mut bytes = Bytes::from(body.to_string());
+        if let Some(fixed) = forced.and_then(|f| f.apply(&bytes)) {
+            bytes = fixed.into();
+        }
         let mut headers = headers.clone();
         crate::outgoing::wire_headers(url, Some(bytes.len() as u64), &mut headers);
         let mut log = payer.open(protocol, &url[prefix.len()..], model, &headers, &bytes);
-        let sent = exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
+        let mut sent = exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
+        if let Ok(reply) = &mut sent
+            && reply.ok()
+            && forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true))
+            && let Some(whole) = compact::whole(&reply.body)
+        {
+            reply.body = whole.into();
+        }
         let (id, outcome) = (log.record().req.id, log.record().outcome);
         let this = log.this();
         let (usage, state) = usage_of(this, outcome);
@@ -877,7 +906,7 @@ async fn probe_key(
         return Ok(Said::new("detect.key_ok"));
     }
     let model = picked.ok_or_else(|| Said::new("detect.no_model"))?;
-    let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), None, apply).await;
+    let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), None, None, apply).await;
     let reply = asked.sent.map_err(|f| f.message)?;
     let result = if reply.ok() {
         Ok(Said::new("detect.key_tried").with("model", model).with("ms", reply.latency_ms))

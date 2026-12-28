@@ -291,7 +291,11 @@ impl Plugin for Translate {
                 carry: settings.reasoning_carry,
                 losses,
             },
-            writer(client, Ids::new(seed), request.usage_chunk),
+            // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
+            match view.stream {
+                0 => collector(client, Ids::new(seed)),
+                _ => writer(client, Ids::new(seed), request.usage_chunk),
+            },
         );
         let turn = Turn { client, seed, reader: reader(upstream), flow, report: settings.loss_report };
         Ok(Convert::Turn(Box::new(turn)))

@@ -123,11 +123,11 @@ function Models(props: { channel: Channel; class: string }) {
   const all = signal(false);
   const list = () => props.channel.discovery.models.filter((one) => one.toLowerCase().includes(word().toLowerCase()));
   const key = (model: string) => `m${props.channel.id}/${model}`;
-  const keyed = () => props.channel.accounts.find((one) => one.enabled && one.kind === "api_key");
+  const keyed = () => props.channel.accounts.find((one) => one.enabled && (one.kind === "api_key" || one.kind === "codex"));
   return (
     <Card title={t("channels.models_title", { n: props.channel.discovery.models.length })} icon="models" class={props.class} actions={<SearchField class="w-40" label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} />}>
       <If when={list().length} else={<Label tone="muted" text={props.channel.discovery.models.length ? t("common.no_match") : t("channels.not_read")} />}>
-        <Label size="xs" tone="muted" text={keyed() ? t("channels.click_test") : t("channels.login_no_test")} />
+        <If when={keyed()}><Label size="xs" tone="muted" text={t("channels.click_test")} /></If>
         <View class="flex-row flex-wrap gap-1.5"><Each of={all() ? list() : list().slice(0, LIMIT)} key={(one) => one}>{(one) => <Button size="sm" text={one()} disabled={!keyed()} busy={tests()[key(one())] === null} icon={tests()[key(one())] ? (tests()[key(one())]!.ok ? "ok" : "bad") : undefined} onPress={() => test(key(one()), props.channel, keyed(), one())} />}</Each>
           <If when={!all() && list().length > LIMIT}><Button size="sm" variant="ghost" text={t("channels.more_n", { n: list().length - LIMIT })} onPress={() => all.set(true)} /></If></View>
         <Each of={list().filter((one) => tests()[key(one)])} key={(one) => one}>{(one) => <View class="gap-1"><Label size="xs" tone="muted" text={one()} /><Outcome result={tests()[key(one())]} /></View>}</Each>
