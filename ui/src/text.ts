@@ -42,6 +42,16 @@ function span(ms: number) {
   if (minutes < 2880) return `${Math.floor(minutes / 60)} 小时`;
   return `${Math.floor(minutes / 1440)} 天`;
 }
+/** 一段经过的时间，取最大的两级：6 天、3 小时 20 分。 */
+export function lasted(ms: number) {
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return seconds % 60 ? `${minutes} 分 ${seconds % 60} 秒` : `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 ? `${hours} 小时 ${minutes % 60} 分` : `${hours} 小时`;
+  return hours % 24 ? `${Math.floor(hours / 24)} 天 ${hours % 24} 小时` : `${Math.floor(hours / 24)} 天`;
+}
 export const ago = (at: number, now = Date.now()) => (now - at < 5000 ? "刚刚" : `${span(now - at)}前`);
 export const until = (at: number, now = Date.now()) => (at <= now ? "已到" : `${span(at - now)}后`);
 export function clock(at: number) {
@@ -78,6 +88,8 @@ export function parts(kind: AmountKind, value: number, digits = DIGITS[kind]): A
     for (const [size, name] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) if (n >= size * 0.9995) { n /= size; unit = name; break; }
     if (!unit) digits = 0;
   }
+  // 速度过千写成 78K，字数不超过三位，这一列才不撑开。
+  if (kind === "speed" && n >= 999.5) return { sign: "", int: `${Math.round(n / 1000)}K`, frac: "", unit };
   const least = 10 ** -digits;
   const tiny = n > 0 && n < least && digits > 0;
   const [int, frac] = group(tiny ? least : n, digits).split(".");

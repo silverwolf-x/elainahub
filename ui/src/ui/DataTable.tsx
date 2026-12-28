@@ -59,6 +59,8 @@ export function DataTable<T extends { id: string | number }>(props: {
   card?: (row: () => T) => JSX.Element;
   /** 每行两行字，两条基线全表对齐。 */
   twoLines?: boolean;
+  /** 这一行上方画一条细线。线浮在行里，不改行高。 */
+  ruled?: (row: T) => boolean;
   /** 离顶上多远。 */
   onOffset?: (offset: number) => void;
   /** 变了就回到最上面。 */
@@ -106,8 +108,11 @@ export function DataTable<T extends { id: string | number }>(props: {
           <If when={props.twoLines} else={one.second?.(row)}><View class="h-5 max-w-full flex-row items-center">{one.second?.(row)}</View></If>
         </View>
       ));
-      if (!one.press) return <View class={`size-full justify-center px-2 ${end ? "items-end" : "items-start"}`}>{inside()}</View>;
-      return <Tap fill end={end} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{inside()}</Tap>;
+      const whole = () => (!one.press
+        ? <View class={`size-full justify-center px-2 ${end ? "items-end" : "items-start"}`}>{inside()}</View>
+        : <Tap fill end={end} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{inside()}</Tap>);
+      if (!props.ruled) return whole();
+      return <View class="size-full">{whole()}<If when={props.ruled(row())}><View class="absolute inset-x-0 top-0 h-px bg-edge" /></If></View>;
     },
   }));
   const open = (at: number) => { const row = view()[at]; if (row) props.onRow?.(row); };

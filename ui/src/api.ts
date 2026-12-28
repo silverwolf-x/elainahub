@@ -187,3 +187,10 @@ async function run() {
   }
   running = false;
 }
+
+// ---- 上下文压缩，见 docs/plans/94-compaction.md。后端没合进来时这些字段都没有。
+export type RequestClass = "main" | "subagent" | "workflow" | "compaction" | "auxiliary" | "unknown";
+export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; after: number | null }
+export interface Row { class?: RequestClass; compact?: Compact | null }
+export interface Stats { compactions?: number; compaction_cost_usd?: number | null }
+export interface RequestQuery { class?: string }

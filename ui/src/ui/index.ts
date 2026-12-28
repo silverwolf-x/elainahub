@@ -12,3 +12,4 @@ export { Confirm, Dialog, Drawer, Menu, MenuItem, MenuSeparator, Popover } from 
 export { tip } from "./Tip";
 export { toast, Toaster } from "./Toast";
 export type { PillTone, Tone } from "./tokens";
+export { PILL_HANG, REQUEST_COLUMN, REQUEST_SIZE } from "./widths";

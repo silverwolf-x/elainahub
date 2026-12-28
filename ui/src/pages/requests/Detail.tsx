@@ -6,6 +6,7 @@ import { brandOf, cacheRate, converted, inputTotal, short, speedOf, Status, tags
 import { all, open, opened, openSession, type Part, rows, session } from "./state";
 
 const WHY: Record<string, string> = { weighted: "轮流", priority: "优先级", least_used: "余量最多", least_inflight: "最空闲", prefer: "优先选它", replay: "同账号重试", strip: "去掉不认的字段再试", refresh: "刷新登录后再试" };
+const COMPACTED = { prompt: "客户端自己压的", remote: "原厂压的", inline: "原厂边答边压的" };
 const LINES = { input: "输入", cache_read: "缓存读", cache_write: "缓存写 5m", cache_write_1h: "缓存写 1h", output: "输出" };
 
 /** 两边合成一份，名字不分大小写；改过的在前，一样的在后。 */
@@ -62,6 +63,13 @@ export function Detail() {
             { key: "speed", label: "速度", icon: "speed", value: speedOf(row()) == null ? "–" : T.speed(speedOf(row())!), tone: speedOf(row()) == null ? "faint" : T.level.speed(speedOf(row())!) }, { key: "cost", label: "花费", icon: "cost", value: row().cost_usd == null ? "–" : T.money(row().cost_usd!) }]} />
         </Section>
       )}</If>
+      <If when={row()?.compact}>
+        <Section title="上下文压缩" note={COMPACTED[row()!.compact!.kind]}>
+          <Label wrap text={row()!.result === "ok" ? "压成了。" : "没压成。"} />
+          <Label wrap text={`压缩前 ${T.count(row()!.compact!.before)}，摘要 ${T.count(row()!.compact!.out)}，${row()!.compact!.after == null ? "压缩后还没有下一次请求" : `压缩后 ${T.count(row()!.compact!.after!)}`}`} />
+          <Label size="xs" tone="muted" text={`这次请求花费 ${row()!.cost_usd == null ? "–" : T.money(row()!.cost_usd!)}，用时 ${T.duration(row()!.duration_ms)}`} />
+        </Section>
+      </If>
       <If when={failed()}><Empty icon="warn" title="读不到这条请求" text={failed()}><Button text="重试" icon="retry" onPress={() => { const now = opened(); if (now) void load(now.id, now.part); }} /></Empty></If>
       <If when={!full() && !failed()}><Label tone="muted" text="正在读取经过、花费和请求头…" /></If>
       <If when={full()}>{(full) => (
