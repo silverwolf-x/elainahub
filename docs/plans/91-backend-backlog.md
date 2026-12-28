@@ -140,9 +140,10 @@ SQLite 不按表给页数（系统的 `winsqlite3.dll` 有没有 `dbstat` 没有
 
 | 接口 | 请求 | 回答 |
 |---|---|---|
-| `GET /api/sites` | 无 | `{items: [{id, kind: "new_api"\|"sub2api", base_url, user, groups: {分组名: 渠道编号}}]}` |
-| `POST /api/sites/look` | `{base_url, user?, secret, user_id?}`。`user` 空着时 `secret` 是访问令牌 | `{kind, base_url, groups: [{name, description, ratio: number\|null, models: string[], keys: number}]}`。sub2api 的 `models` 是空的，导入后由渠道探测补上 |
-| `POST /api/sites/import` | 同上，另加 `groups?: string[]`（不写是全部）；缺密钥的分组会在站点上新建一把 | `{id: number\|null, channels: {分组名: 渠道编号}, skipped: [{group, why: Said}]}` |
+| `GET /api/sites` | 无 | `{items: [{id, kind: "new_api"\|"sub2api", base_url, user, groups: {分组名: 渠道编号}}], importing: {done, total, failed}\|null}`。`importing` 是正在导入的进度 |
+| `POST /api/sites/look` | `{base_url, user?, secret, user_id?}`，`user` 空着时 `secret` 是访问令牌；导过的站点给 `{id}` 就行 | `{kind, base_url, groups: [{name, description, ratio: number\|null, models: string[], keys: number, channel: number\|null}]}`。`channel` 是已经导成的渠道。sub2api 的 `models` 是空的，导入后由渠道探测补上 |
+| `POST /api/sites/import` | 同上，另加 `groups?: string[]`（不写是全部）；缺密钥的分组会在站点上新建一把，同时最多 4 个。导过的站点接着导进原来那条，已有渠道的分组跳过。同时只许一个导入 | `{id: number\|null, channels: {分组名: 渠道编号}, skipped: [{group, why: Said}]}` |
+| `POST /api/sites/stop` | 无 | `{}`。不再要新密钥，已经拿到的照样存成渠道 |
 | `POST /api/sites/{id}/sync` | 无 | `{disabled: string[], rekeyed: string[], deleted_here: string[], new: string[], skipped: [{group, why: Said}]}`。`new` 只列出，不自动导入 |
 
 出处（`tmp/ref`）：

@@ -333,12 +333,14 @@ export const getState = () => call<ServerState>("GET", "state");
 
 // ---- 整站导入（new-api、sub2api）
 export interface Site { id: number; kind: "new_api" | "sub2api"; base_url: string; user: string; groups: Record<string, number> }
-export interface SiteGroup { name: string; description: string; ratio: number | null; models: string[]; keys: number }
-/** user 空着时 secret 是访问令牌。 */
-export interface SiteLogin { base_url: string; user: string; secret: string; user_id?: number }
+export interface SiteGroup { name: string; description: string; ratio: number | null; models: string[]; keys: number; /** 已经导成的渠道。 */ channel: number | null }
+/** user 空着时 secret 是访问令牌。导过的给编号就行。 */
+export type SiteLogin = { id: number } | { base_url: string; user: string; secret: string; user_id?: number };
+export interface Importing { done: number; total: number; failed: number }
 export interface Skipped { group: string; why: Said }
 export interface Synced { disabled: string[]; rekeyed: string[]; deleted_here: string[]; new: string[]; skipped: Skipped[] }
-export const listSites = () => call<{ items: Site[] }>("GET", "sites");
+export const listSites = () => call<{ items: Site[]; importing: Importing | null }>("GET", "sites");
+export const stopImport = () => call("POST", "sites/stop");
 export const lookSite = (login: SiteLogin) => call<{ kind: Site["kind"]; base_url: string; groups: SiteGroup[] }>("POST", "sites/look", login);
 export const importSite = (login: SiteLogin, groups: string[]) => call<{ id: number | null; channels: Record<string, number>; skipped: Skipped[] }>("POST", "sites/import", { ...login, groups });
 export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`);

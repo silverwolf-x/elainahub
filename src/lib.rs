@@ -149,6 +149,8 @@ pub(crate) struct App {
     changed: Notify,
     /// 还没检测完的渠道。
     checks: Mutex<BTreeMap<u32, types::Check>>,
+    /// 正在整站导入，同时只许一个。
+    importing: Mutex<Option<types::Importing>>,
     /// 预热过几轮。
     warmed: AtomicU64,
     pub(crate) admin_token: String,
@@ -163,6 +165,10 @@ pub(crate) struct App {
 impl App {
     pub(crate) fn checks(&self) -> MutexGuard<'_, BTreeMap<u32, types::Check>> {
         self.checks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn importing(&self) -> MutexGuard<'_, Option<types::Importing>> {
+        self.importing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn tickets(&self) -> MutexGuard<'_, Vec<(String, Instant)>> {
@@ -524,6 +530,7 @@ impl Gateway {
             flights: Default::default(),
             changed: Notify::new(),
             checks: Mutex::default(),
+            importing: Mutex::default(),
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),

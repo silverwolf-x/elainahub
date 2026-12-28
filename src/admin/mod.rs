@@ -298,6 +298,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["sites", "import"]) => {
             tokio::spawn(sites::import(app.clone(), parse(body)?)).await.map_err(sites::crashed)?
         }
+        ("POST", ["sites", "stop"]) => Ok(sites::stop(app)),
         ("POST", ["sites", n, "sync"]) => sites::sync(app, id(n)?).await,
         ("POST", ["try"]) => trial::run(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
