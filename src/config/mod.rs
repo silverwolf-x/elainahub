@@ -11,15 +11,15 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub(crate) use crate::forward::upstream::private_url;
 pub(crate) use edit::{Draft, EditError, Prepared, split};
 pub(crate) use file::{Backup, ConfigFile};
 pub(crate) use read::{check_listen, is_reference};
-pub(crate) use crate::upstream::private_url;
 
 use crate::now_ms;
-use crate::redact::HeaderRules;
 use crate::said::Said;
 use crate::secrets::hex;
+use crate::store::redact::HeaderRules;
 use crate::types::{AccountConfig, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy};
 
 /// 一个渠道的发现缓存。
@@ -237,7 +237,7 @@ impl Default for Config {
             sticky_minutes: 60,
             quota_percent: 95,
             retry_empty: false,
-            max_tries: crate::route::MAX_TRIES,
+            max_tries: crate::routing::route::MAX_TRIES,
             stream_timeout: 180,
             first_timeout: 120,
             strategy: Strategy::default(),

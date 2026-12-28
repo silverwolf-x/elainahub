@@ -12,13 +12,13 @@ use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Vis
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::forward::scan::session_header;
 use crate::plugins::Plugins;
-pub use crate::redact::HeaderList;
-use crate::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
 use crate::said::Said;
-use crate::scan::session_header;
 use crate::secrets::Secrets;
 use crate::store::add_usage;
+pub use crate::store::redact::HeaderList;
+use crate::store::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
 use crate::types::{
     AttemptFacts, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
 };

@@ -22,27 +22,28 @@ use hyper_util::client::legacy::connect::HttpInfo;
 use memchr::memmem;
 use tokio::time::{Instant, timeout_at};
 
-use crate::client_login::Login;
+use crate::accounts::client_login::Login;
+use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
-use crate::discover::{self, Forced};
-use crate::outgoing::{
+use crate::forward::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
     wire_headers,
 };
+use crate::forward::relay::{Answer, Convert, Log, Pipe, Relay, Source};
+use crate::forward::scan::{self, Scan};
+use crate::forward::tap::{self, Gate, Reply, Tap};
+use crate::forward::upload::{SendBody, Unread, Upload};
+use crate::forward::upstream::{HttpClient, explain, first_proxy};
+use crate::forward::{compact, ws};
 use crate::plugins::Opening;
-use crate::relay::{Answer, Convert, Log, Pipe, Relay, Source};
-use crate::route::{CLOSED, MAX_TRIES, Pick, Route};
-use crate::rules::{self, Lost, Seen, classify};
+use crate::routing::route::{CLOSED, MAX_TRIES, Pick, Route};
+use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
-use crate::scan::{self, Scan};
 use crate::server::{Body, error_reply};
-use crate::tap::{self, Gate, Reply, Tap};
 use crate::types::{
     AccountKind, AttemptState, CompactKind, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
-use crate::upload::{SendBody, Unread, Upload};
-use crate::upstream::{HttpClient, explain, first_proxy};
-use crate::{App, Snapshot, admin, compact, now_ms, ws};
+use crate::{App, Snapshot, admin, now_ms};
 
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
 const STREAM_BUDGET: Duration = Duration::from_secs(240);

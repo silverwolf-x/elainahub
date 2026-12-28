@@ -4,8 +4,8 @@ use hyper::Uri;
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 
+use crate::channels::discover;
 use crate::config::Channel;
-use crate::discover;
 use crate::said::Said;
 use crate::types::Protocol;
 

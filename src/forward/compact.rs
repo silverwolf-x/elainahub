@@ -6,8 +6,8 @@ use std::ops::Range;
 use memchr::memchr;
 use serde_json::value::RawValue;
 
-use crate::scan::{items, member};
-use crate::tap::{Frames, compacted};
+use crate::forward::scan::{items, member};
+use crate::forward::tap::{Frames, compacted};
 
 const TRIGGER: &str = r#"{"type":"compaction_trigger"}"#;
 

@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 
 use crate::plugins::Plugins;
 use crate::said::Said;
-use crate::sqlite::{Db, DbError, Stmt, Value};
+use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{RequestView, UsageBy, UsageRow};
 
 const HOUR_MS: i64 = 3_600_000;

@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet, block_in_place};
 use tokio::time::{Instant, sleep_until};
 
+use crate::channels::discover::Broken;
 use crate::config::{Config, EditError, Found};
-use crate::discover::Broken;
 use crate::notice::{Finder, Trouble};
 use crate::said::Said;
 use crate::types::{Check, Fault};

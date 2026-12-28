@@ -8,7 +8,7 @@ use super::writer::{Writer, header_key, id_at};
 use super::{DAY_MS, lock, owed};
 use crate::now_ms;
 use crate::said::Said;
-use crate::sqlite::{Db, DbError, Value};
+use crate::store::sqlite::{Db, DbError, Value};
 
 /// `meta` 表里的键，累计删掉的正文、头、明细行数。
 pub(super) const TRIMMED: [&str; 3] = ["trimmed_bodies", "trimmed_headers", "trimmed_details"];

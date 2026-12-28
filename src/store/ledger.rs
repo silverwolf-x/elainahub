@@ -10,14 +10,14 @@ use hyper::{HeaderMap, Request};
 use tokio::time::{Instant, timeout};
 
 use crate::config::Channel;
-use crate::proxy::operation;
-use crate::relay::{Log, millis};
+use crate::forward::proxy::operation;
+use crate::forward::relay::{Log, millis};
+use crate::forward::scan::Scan;
+use crate::forward::upload::SendBody;
+use crate::forward::upstream::{HttpClient, dead_proxy, explain};
 use crate::said::Said;
-use crate::scan::Scan;
 use crate::store::next_id;
 use crate::types::{Origin, Protocol, RequestRecord, RequestState, Transport, Try};
-use crate::upload::SendBody;
-use crate::upstream::{HttpClient, dead_proxy, explain};
 use crate::{App, now_ms};
 
 /// 失败时留给日志的错误正文。

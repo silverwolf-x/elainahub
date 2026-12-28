@@ -3,8 +3,14 @@
 //! 数据库打不开或写不进去时转发照常，记录留在内存里等恢复，队列满了按正文、头、明细的顺序丢，用量不丢。
 
 mod clean;
+pub mod cost;
+pub(crate) mod ledger;
+pub(crate) mod mask;
 mod owed;
+pub mod parse;
 mod query;
+pub mod redact;
+pub mod sqlite;
 mod writer;
 
 use std::collections::{HashMap, VecDeque};
@@ -20,12 +26,12 @@ use tokio::sync::broadcast;
 use tokio::task::block_in_place;
 
 use crate::now_ms;
-use crate::parse::usage_of;
 use crate::plugins::Plugins;
-use crate::redact::{HeaderRules, keep_credentials};
 use crate::said::Said;
 use crate::secrets::Secrets;
-use crate::sqlite::{Db, DbError, Tx};
+use crate::store::parse::usage_of;
+use crate::store::redact::{HeaderRules, keep_credentials};
+use crate::store::sqlite::{Db, DbError, Tx};
 use crate::types::{
     Counters, Finding, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
 };

@@ -7,14 +7,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Failure, Outcome};
+use crate::accounts::import::{parse_import, read_local, refuse_admin_key};
+use crate::accounts::oauth::{self, OnLogin};
 use crate::accounts::{Place, header_value, utc};
 use crate::config::{Config, Draft, EditError};
-use crate::import::{parse_import, read_local, refuse_admin_key};
-use crate::oauth::{self, OnLogin};
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::types::{AccountKind, ImportReport, OAuthTokens, Secret};
-use crate::{App, discover, now_ms, proxy_for};
+use crate::{App, channels::discover, now_ms, proxy_for};
 
 /// 一次最多导入多少个。
 const MAX_IMPORT: usize = 1000;

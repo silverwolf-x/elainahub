@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use elainahub::Gateway;
-use elainahub::upstream::{HttpClient, http_client};
+use elainahub::forward::upstream::{HttpClient, http_client};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;

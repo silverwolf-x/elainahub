@@ -9,7 +9,7 @@ use super::coded;
 use super::manifest::{Table, View};
 use crate::now_ms;
 use crate::said::Said;
-use crate::sqlite::{Db, DbError, Value};
+use crate::store::sqlite::{Db, DbError, Value};
 
 /// 插件一次查询的上限。
 const QUERY_ROWS: usize = 10_000;

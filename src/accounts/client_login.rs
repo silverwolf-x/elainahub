@@ -10,13 +10,13 @@ use serde_json::{Map, Value, json};
 
 use crate::accounts::Account;
 use crate::config::Channel;
-use crate::outgoing::outgoing_headers;
+use crate::forward::outgoing::outgoing_headers;
+use crate::forward::upstream::explain;
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::server::{Body, json_reply};
 use crate::types::{AccountKind, Protocol, RequestState};
-use crate::upstream::explain;
-use crate::{App, Snapshot, oauth};
+use crate::{App, Snapshot, accounts::oauth};
 
 /// Codex 自己等模型列表最多 5 秒，要在那之前放弃，它才收得到网关自己的名单。
 const CATALOGUE_WAIT: Duration = Duration::from_secs(4);

@@ -22,8 +22,8 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, timeout};
 
-use crate::upload::SendBody;
-use crate::upstream::HttpClient;
+use crate::forward::upload::SendBody;
+use crate::forward::upstream::HttpClient;
 
 const MAX_MESSAGE: u64 = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(15);

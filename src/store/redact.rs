@@ -5,8 +5,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use hyper::HeaderMap;
 
-use crate::mask;
 use crate::secrets::Secrets;
+use crate::store::mask;
 
 const MAX_VALUE: usize = 4096;
 /// 一组头存下来的上限，超出的截断并标记。

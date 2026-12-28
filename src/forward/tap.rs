@@ -11,7 +11,7 @@ use memchr::{memchr, memmem};
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
-use crate::scan::{filled, member};
+use crate::forward::scan::{filled, member};
 use crate::types::Protocol;
 
 /// 日志里一个事件或正文最多留这么多。更长的留头尾两段。

@@ -10,11 +10,11 @@ use hyper::header::HeaderMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::discover::{PROBE_TIMEOUT, auth_headers, exchange};
+use crate::channels::discover::{PROBE_TIMEOUT, auth_headers, exchange};
+use crate::forward::upstream::HttpClient;
 use crate::now_ms;
 use crate::said::Said;
 use crate::types::Protocol;
-use crate::upstream::HttpClient;
 
 /// 一次读到的余额。读不到时只有 `error`，数字都空着，绝不写 0。
 #[derive(Clone, PartialEq, Debug, Default, Serialize)]

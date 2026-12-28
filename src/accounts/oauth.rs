@@ -20,11 +20,11 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::accounts::quota;
 use crate::config::random_hex;
+use crate::forward::upstream::{HttpClient, Upstreams, explain};
 use crate::now_ms;
 use crate::said::Said;
-use crate::types::{AccountKind, Cause, LoginStatus, OAuthTokens, Protocol, QuotaWindow, ResetCredits, Secret};
 use crate::secrets::raw;
-use crate::upstream::{HttpClient, Upstreams, explain};
+use crate::types::{AccountKind, Cause, LoginStatus, OAuthTokens, Protocol, QuotaWindow, ResetCredits, Secret};
 
 /// 把官方地址全部指到本机的假服务器，只给测试用。只认 `http://127.0.0.1:端口`，
 /// 写成别的就谁也连不上，所以令牌不可能因为它发到别的机器。
@@ -445,13 +445,13 @@ pub(crate) async fn subscription(client: &HttpClient, headers: HeaderMap, accoun
     let url = format!("{base}/subscriptions?account_id={}", utf8_percent_encode(account, PLAIN));
     let body = get_json(client, &url, headers).await?;
     let until = body["active_until"].as_str();
-    until.map(|text| crate::rules::date_ms(text).ok_or_else(|| Said::new("login.date_unreadable"))).transpose()
+    until.map(|text| crate::routing::rules::date_ms(text).ok_or_else(|| Said::new("login.date_unreadable"))).transpose()
 }
 
 pub(crate) async fn reset_credits(client: &HttpClient, headers: HeaderMap) -> Result<ResetCredits, Said> {
     let body = get_json(client, &beside_usage("rate-limit-reset-credits"), headers).await?;
     let credits = body["credits"].as_array().into_iter().flatten();
-    let expires = credits.filter_map(|c| crate::rules::date_ms(c["expires_at"].as_str()?));
+    let expires = credits.filter_map(|c| crate::routing::rules::date_ms(c["expires_at"].as_str()?));
     let available = body["available_count"].as_u64().ok_or_else(|| Said::new("login.credits_missing"))?;
     Ok(ResetCredits { available, expires_ms: expires.min() })
 }
@@ -500,7 +500,7 @@ fn claude_windows(body: &Value) -> Vec<QuotaWindow> {
         Some(QuotaWindow {
             label,
             used_permille: quota::permille(w.get("utilization")?.as_f64()? / 100.0)?,
-            reset_at_ms: w["resets_at"].as_str().and_then(crate::rules::date_ms).unwrap_or(0),
+            reset_at_ms: w["resets_at"].as_str().and_then(crate::routing::rules::date_ms).unwrap_or(0),
             seen_at_ms: now_ms(),
         })
     };

@@ -5,11 +5,11 @@ use serde_json::{Value, json};
 
 use super::{hidden, upstreams};
 use crate::accounts::key_tail;
+use crate::channels::discover;
 use crate::config::{Channel, Role};
-use crate::discover;
-use crate::route::bare;
+use crate::forward::upstream::mask_proxy;
+use crate::routing::route::bare;
 use crate::types::{ChannelView, Secret};
-use crate::upstream::mask_proxy;
 use crate::{App, Snapshot};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {

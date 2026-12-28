@@ -18,9 +18,10 @@ use windows_sys::Win32::Security::Cryptography::{
 
 use crate::config::{disk, random_hex};
 use crate::notice::Notices;
+use crate::now_ms;
 use crate::said::Said;
+use crate::store::{mask, redact};
 use crate::types::{Finding, Secret, StorageConfig};
-use crate::{mask, now_ms, redact};
 
 /// 程序自己用的，不属于任何账号或客户端。
 const INTERNAL: &str = "internal.";

@@ -82,7 +82,7 @@ impl Flights {
             protocol: req.protocol,
             origin: record.origin.clone(),
             key: req.client.clone(),
-            client: crate::parse::program(&req.headers),
+            client: crate::store::parse::program(&req.headers),
             start,
             route: Mutex::new(route),
             ttft_ms: AtomicU32::new(u32::MAX),
@@ -158,7 +158,7 @@ impl Flight {
             "account": accounts.get(&route.account).map_or("", |(_, a)| a.label.as_str()),
             "attempts": route.attempts,
             "ttft_ms": (ttft != u32::MAX).then_some(ttft),
-            "duration_ms": crate::relay::millis(self.start),
+            "duration_ms": crate::forward::relay::millis(self.start),
             "bytes": self.bytes.load(Relaxed),
         })
     }

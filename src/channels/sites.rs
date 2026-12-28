@@ -7,10 +7,10 @@ use hyper::Method;
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
+use crate::channels::discover::exchange;
 use crate::config::SiteKind;
-use crate::discover::exchange;
+use crate::forward::upstream::HttpClient;
 use crate::said::Said;
-use crate::upstream::HttpClient;
 
 const LIMIT: Duration = Duration::from_secs(20);
 const PAGE: usize = 100;

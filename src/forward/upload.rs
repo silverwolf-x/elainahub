@@ -13,8 +13,8 @@ use hyper::StatusCode;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use tokio::runtime::Handle;
 
+use crate::forward::scan::Scan;
 use crate::said::Said;
-use crate::scan::Scan;
 
 pub const MAX_BODY: u64 = 64 * 1024 * 1024;
 /// 全进程留着等重放的请求体，合起来最多这么多。

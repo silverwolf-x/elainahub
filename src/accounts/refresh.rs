@@ -5,10 +5,10 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use super::{Account, AuthError, Core, HeaderSet, lock, read, write};
+use crate::accounts::oauth::{self, RefreshError};
 use crate::now_ms;
 use crate::said::Said;
 use crate::secrets::raw;
-use crate::oauth::{self, RefreshError};
 use crate::types::{AccountKind, Cause, OAuthTokens, Secret};
 
 /// 请求最多等这么久，等不到就换账号。刷新本身不会因此中断。

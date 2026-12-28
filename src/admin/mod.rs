@@ -9,6 +9,7 @@ mod sites;
 mod state;
 mod trial;
 mod upstreams;
+pub(crate) mod webui;
 
 use std::sync::Arc;
 
@@ -24,11 +25,11 @@ use serde_json::{Map, Value, json};
 use crate::App;
 use crate::accounts::{MASK, masked};
 use crate::config::{self, Config, EditError, Role};
+use crate::forward::upstream::unmask_proxy;
 use crate::said::Said;
 use crate::server::{Body, json_reply};
 use crate::types::Secret;
 use crate::update;
-use crate::upstream::unmask_proxy;
 
 pub(crate) use upstreams::{discover_channel, usable_key};
 
