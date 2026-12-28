@@ -204,7 +204,7 @@ fn counted(u: &Obj<'_>) -> (Usage, Option<u64>, Option<u64>) {
     let written = detail(&input, "cache_write_tokens").unwrap_or(0);
     let total = count(u, "prompt_tokens").or_else(|| count(u, "input_tokens"));
     let read = cached.or_else(|| count(u, "cache_read_input_tokens"));
-    let reasoning = detail(&output, "reasoning_tokens");
+    let reasoning = detail(&output, "reasoning_tokens").or_else(|| detail(&output, "thinking_tokens"));
     (
         Usage {
             input: total.unwrap_or(0).saturating_sub(cached.unwrap_or(0)).saturating_sub(written),

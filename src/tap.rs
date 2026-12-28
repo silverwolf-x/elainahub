@@ -337,7 +337,7 @@ fn responses(kind: &[u8], data: &[u8], hold: bool, long: bool) -> Look {
 }
 
 /// 有没有压缩条目。正文文字里的引号前有反斜杠，不会认错。
-fn compacted(items: &[u8]) -> bool {
+pub(crate) fn compacted(items: &[u8]) -> bool {
     ["\"compaction\"", "\"compaction_summary\"", "\"context_compaction\""].iter().any(|kind| has(items, kind))
 }
 

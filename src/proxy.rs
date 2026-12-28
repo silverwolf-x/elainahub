@@ -1,9 +1,10 @@
 //! 转发：选候选、发送、判定、换人，直到提交。规则见 docs/architecture.md 9.2、10.5、10.6。
 //! 请求体边收边发：找到 `model` 就选候选并开始发送。时间 O(请求体 + 尝试次数 × 候选数)，不查数据库。
+use std::collections::HashSet;
 use std::ops::Range;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,7 +12,7 @@ use elaina_plugin::{operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
+    ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
 };
 use hyper::http::Extensions;
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -36,7 +37,7 @@ use crate::types::{
     AccountKind, AttemptState, CompactKind, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
 use crate::upload::{SendBody, Unread, Upload};
-use crate::{App, Snapshot, admin, chain, now_ms};
+use crate::{App, Snapshot, admin, chain, compact, now_ms};
 
 const FIRST_EVENT: Duration = Duration::from_secs(120);
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
@@ -55,11 +56,14 @@ pub(crate) struct Engine {
     /// 用过的本地端口，一个端口一位。响应来自见过的端口，说明是复用的连接。
     /// 系统重新分配同一个端口时会误判成复用，后果只是多允许一次重放。
     ports: Box<[AtomicU64]>,
+    /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
+    no_compact: Mutex<HashSet<Arc<str>>>,
 }
 
 impl Engine {
     pub(crate) fn new(app: Arc<App>) -> Engine {
-        Engine { app, ports: (0..1024).map(|_| AtomicU64::new(0)).collect() }
+        let ports = (0..1024).map(|_| AtomicU64::new(0)).collect();
+        Engine { app, ports, no_compact: Mutex::default() }
     }
 
     /// 记下连接的本地端口，返回之前是否见过。
@@ -252,6 +256,9 @@ pub(crate) async fn forward(
         version: 0,
         waited: false,
         stripped: None,
+        sealed: false,
+        rewritten: false,
+        missing: None,
         empty: None,
         error: None,
         lost: None,
@@ -342,6 +349,22 @@ fn reject(mut log: Log, status: StatusCode, message: String) -> Response<Body> {
     response
 }
 
+/// 改过的正文，和模型名在里面的位置。原来的已经扫过一遍，不会带来新的错误；万一有，就当作没改成。
+fn ranged(body: Vec<u8>) -> Option<(Bytes, Option<Range<usize>>)> {
+    let mut scan = Scan::new(false);
+    scan.feed(&body).ok()?;
+    let range = scan.model().map(|(_, range)| range.clone());
+    Some((body.into(), range))
+}
+
+/// 把回复换成一段 JSON。
+fn plain(answer: &mut Answer, body: Bytes) {
+    answer.source = None;
+    answer.sse = false;
+    answer.ready = [body].into();
+    answer.head.headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+}
+
 static NO_HEADERS: LazyLock<HeaderMap> = LazyLock::new(HeaderMap::new);
 
 /// 换一条新连接重放。
@@ -409,6 +432,12 @@ struct Flow<'a> {
     waited: bool,
     /// 剥掉加密推理后的正文，和模型名在里面的位置。
     stripped: Option<(Bytes, Option<Range<usize>>)>,
+    /// 剥过以后，正文里还有压缩密文。
+    sealed: bool,
+    /// 这一次把旧写法的压缩请求改成了新写法。
+    rewritten: bool,
+    /// 这个请求里回过“没有旧压缩接口”的地址。
+    missing: Option<Arc<str>>,
     /// 最近一次空回复，和最近一个真实的错误响应。
     empty: Option<Box<Answer>>,
     error: Option<Box<Answer>>,
@@ -521,6 +550,14 @@ impl Flow<'_> {
             return self.refuse(message);
         }
 
+        self.rewritten = target == Protocol::Responses
+            && self.log.record().req.operation == operation::COMPACT
+            && (account.kind != AccountKind::ApiKey
+                || self.missing.as_ref() == Some(&prefix)
+                || engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).contains(&prefix));
+        if self.rewritten {
+            headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        }
         let (mut path, body, pipe) = match self.outgoing_body(&channel, target, &model_sent).await {
             Ok(prepared) => prepared,
             Err(Unsendable::Convert(message)) => {
@@ -620,6 +657,8 @@ impl Flow<'_> {
             now_ms: now_ms(),
             renewed: self.renewed,
             stripped: self.stripped.is_some(),
+            remote: self.log.compacts() == Some(CompactKind::Remote),
+            sealed: self.sealed,
         }
     }
 
@@ -705,6 +744,7 @@ impl Flow<'_> {
                 self.log.this().partial = answer.tap.is_none();
                 Step::Deliver(answer, outcome::OK)
             }
+            Held::Good if self.rewritten => self.restore(answer).await,
             Held::Good => {
                 self.log.succeed(&answer.head.headers);
                 if let Err(message) = answer.convert_body() {
@@ -718,6 +758,7 @@ impl Flow<'_> {
                 answer.error = answer.ready.front().map(|b| b.slice(..b.len().min(MAX_ERROR_BODY))).unwrap_or_default();
                 self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, Some(answer), message).await
             }
+            Held::Empty if self.log.compacts() == Some(CompactKind::Remote) => self.uncompacted(answer),
             Held::Empty => {
                 self.log.succeed(&answer.head.headers);
                 let ended = if answer.sse { answer.end() } else { answer.convert_body() };
@@ -751,6 +792,12 @@ impl Flow<'_> {
                 let op = self.log.record().req.operation;
                 let status = rules::normalize(&error);
                 let message = rules::message(&error).unwrap_or_else(|| "上游在流里报错".to_owned());
+                if self.rewritten {
+                    // 客户端等的是一段 JSON，不能给它事件流。
+                    let body = serde_json::json!({"error": {"message": message}}).to_string();
+                    answer.head.status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                    plain(&mut answer, body.into());
+                }
                 self.fail(Seen { status, headers: &headers, body: &error, op, ..self.seen() }, Some(answer), message)
                     .await
             }
@@ -769,8 +816,8 @@ impl Flow<'_> {
         if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
-                Pipe::Direct => Held::Commit,
-                Pipe::Convert(_) => Held::Lost(Lost::Undecodable, "上游返回了压缩过的内容，转换不了".into()),
+                Pipe::Direct if !self.rewritten => Held::Commit,
+                _ => Held::Lost(Lost::Undecodable, "上游返回了压缩过的内容，转换不了".into()),
             };
         }
         let target = self.log.this().protocol;
@@ -791,7 +838,9 @@ impl Flow<'_> {
             let Some(source) = &mut answer.source else { return self.judge(answer) };
             let frame = match timeout_at(patience.min(deadline), source.frame()).await {
                 Ok(frame) => frame,
-                Err(_) if sse && heard.is_some() && Instant::now() >= deadline => return Held::Commit,
+                Err(_) if sse && !self.rewritten && heard.is_some() && Instant::now() >= deadline => {
+                    return Held::Commit;
+                }
                 Err(_) if sse && heard.is_none() => {
                     return Held::Lost(Lost::FirstEvent, "上游一直没有发出首个事件".into());
                 }
@@ -829,7 +878,7 @@ impl Flow<'_> {
                 }
             };
             total += chunk.len();
-            if heard.is_none() && !sse && self.streaming() {
+            if heard.is_none() && !sse && (self.rewritten || self.streaming()) {
                 // 有的中转不写 content-type。
                 let text = tap::without_bom(&chunk);
                 if [&b"data:"[..], b"event:", b":"].iter().any(|p| text.starts_with(p)) {
@@ -855,14 +904,17 @@ impl Flow<'_> {
                         );
                     }
                     return match answer.pipe {
-                        Pipe::Direct => Held::Commit,
-                        Pipe::Convert(_) => Held::Lost(Lost::Undecodable, "上游的回复太大，转换不了".into()),
+                        Pipe::Direct if !self.rewritten => Held::Commit,
+                        _ => Held::Lost(Lost::Undecodable, "上游的回复太大，转换不了".into()),
                     };
                 }
                 continue;
             }
             if let Err(message) = answer.feed(chunk) {
                 return Held::Lost(Lost::Undecodable, message);
+            }
+            if self.rewritten && total > MAX_WHOLE {
+                return Held::Lost(Lost::Undecodable, "上游的回复太大，转换不了".into());
             }
             if let Some(held) = self.look(answer) {
                 return held;
@@ -877,6 +929,16 @@ impl Flow<'_> {
             && let Err(message) = self.log.upstream_headers(&headers, true)
         {
             return Some(Held::Refused(message));
+        }
+        if self.rewritten {
+            // 要整段收完才能变回旧写法，中途不提交。
+            if tap.gate() == Gate::Commit {
+                self.log.first_content();
+            }
+            return match tap.failed() {
+                Some(error) => Some(Held::Failed(error.clone())),
+                None => tap.ended().then_some(Held::Good),
+            };
         }
         match tap.gate() {
             Gate::Hold => None,
@@ -914,9 +976,52 @@ impl Flow<'_> {
         }
     }
 
+    /// 新写法压好了，变回旧写法交给客户端，并记住这个地址没有旧接口。
+    async fn restore(&mut self, mut answer: Box<Answer>) -> Step {
+        let original = match self.whole().await {
+            Ok(body) => body,
+            Err(unread) => return self.unread(unread),
+        };
+        answer.flush();
+        let text = answer.ready.make_contiguous().concat();
+        let Some(body) = compact::reply(&text, &original) else { return self.uncompacted(answer) };
+        if let Some(tap) = answer.tap.take() {
+            self.log.keep(tap.into_events());
+        }
+        self.log.succeed(&answer.head.headers);
+        plain(&mut answer, body.into());
+        let pick = match self.end(outcome::OK, 0) {
+            Ok((_, pick)) => pick,
+            Err(step) => return step,
+        };
+        if pick.account.kind == AccountKind::ApiKey {
+            self.engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).insert(pick.prefix);
+        }
+        Step::Deliver(answer, outcome::OK)
+    }
+
+    /// 让原厂压缩，回来的却没有压缩条目。换一家也读不了旧密文，还要再花一次钱，所以停下，插件说换也不换。
+    fn uncompacted(&mut self, mut answer: Box<Answer>) -> Step {
+        self.log.succeed(&answer.head.headers);
+        if let Some(tap) = answer.tap.take() {
+            self.log.keep(tap.into_events());
+        }
+        if let Err(step) = self.end(outcome::EMPTY, 0) {
+            return step;
+        }
+        let channel = &self.log.this().channel;
+        let message = format!("渠道「{channel}」没有按要求压缩，只回了普通内容。请换一个渠道再压。对话没有变");
+        Step::Reject(StatusCode::BAD_REQUEST, message)
+    }
+
     /// 这次尝试没有成。定下编号、冷却和下一步。
-    async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, message: String) -> Step {
+    async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, mut message: String) -> Step {
         let mut decision = classify(&seen);
+        if seen.remote && decision.next == Next::UnknownOnce {
+            // 换账号就丢了缓存，所以在原来的账号上重发。
+            decision.next = Next::SameOnce;
+            message = "上游断开了，没压成。对话没有变，请稍后再压".into();
+        }
         if decision.next == Next::RefreshOnce
             && let Some(account) = self.log.account()
         {
@@ -934,12 +1039,29 @@ impl Flow<'_> {
             Ok((_, pick)) => pick,
             Err(step) => return step,
         };
+        if decision.next == Next::CompactOnce {
+            // 报 400：Codex 见到 404 和 5xx 会自己重试。
+            let status = StatusCode::BAD_REQUEST;
+            let name = &pick.channel.name;
+            let message = format!("渠道「{name}」不能压缩对话。请检查渠道地址，或换一个渠道再压。对话没有变");
+            if self.rewritten || self.log.record().req.operation != operation::COMPACT {
+                return Step::Reject(status, message);
+            }
+            self.missing = Some(pick.prefix.clone());
+            self.lost = Some((status, message));
+            return Step::Same(pick, "compact");
+        }
         if decision.next == Next::StripOnce {
             match self.strip().await {
                 Ok(true) => {}
-                Ok(false) => decision.next = Next::Stop,
+                Ok(false) => decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen }),
                 Err(unread) => return self.unread(unread),
             }
+        }
+        if decision.rule == 46 {
+            let message = "这段对话压成了密文，只有当时压它的账号读得了。请等那个账号恢复，或新开对话";
+            self.lost = Some((StatusCode::BAD_REQUEST, message.into()));
+            return Step::Next;
         }
         match answer {
             // 手上有空回复时交它：对客户端来说那是一次成功的回答。
@@ -957,7 +1079,8 @@ impl Flow<'_> {
             }
         }
         match decision.next {
-            Next::Stop => Step::Stop,
+            // 换新写法的已经在上面走了。
+            Next::Stop | Next::CompactOnce => Step::Stop,
             Next::SameOnce | Next::UnknownOnce if self.unknown => Step::Stop,
             Next::Candidate => Step::Next,
             Next::Route | Next::Endpoint => {
@@ -997,14 +1120,17 @@ impl Flow<'_> {
     /// 剥掉加密推理。返回 false 表示没有可剥的。
     async fn strip(&mut self) -> Result<bool, Unread> {
         let body = self.whole().await?;
-        let Some(body) = scan::without_encrypted_reasoning(&body) else { return Ok(false) };
-        let mut scan = Scan::new(false);
-        // 原来的正文已经扫过一遍，去掉几个条目不会带来新的错误；万一有，就当作没剥成。
-        if scan.feed(&body).is_err() {
-            return Ok(false);
+        self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
+        self.stripped = scan::without_encrypted_reasoning(&body).and_then(ranged);
+        Ok(self.stripped.is_some())
+    }
+
+    /// 完整的正文，剥过就是剥过的。
+    async fn latest(&mut self) -> Result<Bytes, Unsendable> {
+        match &self.stripped {
+            Some((body, _)) => Ok(body.clone()),
+            None => self.whole().await.map_err(Unsendable::Unread),
         }
-        self.stripped = Some((body.into(), scan.model().map(|(_, range)| range.clone())));
-        Ok(true)
     }
 
     /// 发给上游的路径、正文，以及响应怎么变回来。
@@ -1033,10 +1159,7 @@ impl Flow<'_> {
             && self.generates
             && (!same || self.snapshot.routes.mixed(self.protocol))
         {
-            let whole = match &self.stripped {
-                Some((body, _)) => body.clone(),
-                None => self.whole().await.map_err(Unsendable::Unread)?,
-            };
+            let whole = self.latest().await?;
             if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
@@ -1063,8 +1186,16 @@ impl Flow<'_> {
         if self.protocol == Protocol::Gemini {
             return Ok((path, self.upload.attempt(None), Pipe::Direct));
         }
+        let edited = if self.rewritten {
+            path.truncate(path.trim_end_matches("/compact").len());
+            let body = compact::request(&self.latest().await?, self.log.kind() != AccountKind::ApiKey);
+            let unfit = || Unsendable::Convert("压缩请求的 input 不对，改不成新写法".into());
+            Some(body.and_then(ranged).ok_or_else(unfit)?)
+        } else {
+            self.stripped.clone()
+        };
         let name = renamed.as_ref().map(|_| escaped(model));
-        let body = match &self.stripped {
+        let body = match &edited {
             Some((body, range)) => SendBody::new(vec![body.clone()], body.len() as u64, range.as_ref().zip(name)),
             None => self.upload.attempt(renamed.as_ref().map(|(_, range)| range).zip(name)),
         };

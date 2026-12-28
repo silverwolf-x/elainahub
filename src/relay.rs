@@ -169,7 +169,10 @@ impl Log {
     /// 请求自己的错和还能就地修好的，不算账号的错。
     pub(crate) fn punish(&mut self, decision: &Decision) {
         let harmless = decision.scope == Scope::None
-            && matches!(decision.next, Next::Stop | Next::SameOnce | Next::StripOnce | Next::RefreshOnce);
+            && matches!(
+                decision.next,
+                Next::Stop | Next::SameOnce | Next::StripOnce | Next::RefreshOnce | Next::CompactOnce
+            );
         let guessed = decision.scope != Scope::None && decision.until_ms.is_none();
         let enough = guessed && self.guesses >= MAX_GUESSES;
         if harmless || enough {
@@ -676,6 +679,8 @@ impl Relay {
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            remote: false,
+            sealed: false,
         });
         self.log.punish(&decision);
         self.log.record().error_body = error.clone();
@@ -700,6 +705,8 @@ impl Relay {
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            remote: false,
+            sealed: false,
         });
         self.log.punish(&decision);
         if self.answer.sse {

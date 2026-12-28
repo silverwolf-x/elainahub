@@ -53,6 +53,10 @@ pub struct Seen<'a> {
     pub renewed: bool,
     /// 这个请求已经剥过一次加密推理。
     pub stripped: bool,
+    /// 客户端让原厂压缩这段对话。
+    pub remote: bool,
+    /// 剥过加密推理以后，对话里还有压缩密文。
+    pub sealed: bool,
 }
 
 /// 上游没给恢复时间时的退避：基数、上限，以及连续失败几次才开始冷却。
@@ -110,15 +114,16 @@ pub static RULES: &[Rule] = rules! {
     33 Route        Route       cool(1800, 21600, 1), "地区不支持", |f| {
         matches!(f.seen.status, 400 | 403 | 451) && f.says(REGION)
     };
-    45 None         Route       None,               "这个渠道没有压缩接口", |f| {
-        f.seen.op == operation::COMPACT && matches!(f.seen.status, 404 | 405 | 501)
-    };
+    45 None         CompactOnce None,               "这个渠道没有压缩接口", |f| f.seen.remote && f.no_compact();
     40 AccountModel Candidate   cool(600, 21600, 1), "模型不存在或没有权限", |f| f.no_model();
     43 None         Route       None,               "地址不存在（404），请检查渠道地址", |f| f.seen.status == 404;
     44 None         Route       None,               "上游要求跳转，请检查渠道地址", |f| (300..400).contains(&f.seen.status);
     34 Account      Candidate   cool(300, 3600, 1), "被拒绝（403）", |f| f.seen.status == 403;
     41 None         StripOnce   None,               "加密的推理内容被拒，去掉后重试", |f| {
         !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
+    };
+    46 None         Candidate   None,               "压缩成的密文，这个账号读不了", |f| {
+        f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
     50 Route        Route       cool(10, 300, 3),   "上游过载", |f| {
         matches!(f.seen.status, 503 | 529) || f.seen.status >= 500 && f.says(&["overloaded", "at capacity"])
@@ -336,6 +341,18 @@ impl<'a> Facts<'a> {
                 400 => self.says(&["does not exist", "model not exist", "模型不存在"]),
                 _ => false,
             }
+    }
+
+    /// 上游不会压缩。文案认得窄：密钥被拒排在前面，别的 4xx 照旧判。
+    fn no_compact(&self) -> bool {
+        match self.seen.status {
+            404 | 405 | 501 if !self.no_model() => true,
+            400 | 403 | 404 | 422 => {
+                self.says(&["compact", "压缩"])
+                    && self.says(&["unsupported", "not support", "not available", "不支持"])
+            }
+            _ => false,
+        }
     }
 
     fn foreign_reasoning(&self) -> bool {

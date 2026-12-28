@@ -505,6 +505,8 @@ pub enum Next {
     StripOnce,
     /// 刷新登录后同一账号重试，全程至多一次。
     RefreshOnce,
+    /// 同一账号改用新写法压缩，全程至多一次。
+    CompactOnce,
     /// 可能已送达。允许换候选重放一次。
     UnknownOnce,
 }
@@ -563,7 +565,7 @@ pub struct Try {
     pub ttft_ms: Option<u32>,
     pub rule: u8,
     /// 为什么选它。选路给出 weighted、priority、least_used、least_inflight、prefer、avoid、guess、login；
-    /// 同一候选重试时是 replay、strip、refresh。
+    /// 同一候选重试时是 replay、strip、refresh、compact。
     pub why: &'static str,
     pub body_bytes: u64,
     /// 不含凭据。

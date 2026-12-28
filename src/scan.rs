@@ -53,6 +53,25 @@ fn value_end(b: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
+/// 数组里每一项的原文。不是数组就是空的。
+pub(crate) fn items(array: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    if array.first() != Some(&b'[') {
+        return found;
+    }
+    let mut i = skip_ws(array, 1);
+    while array.get(i).is_some_and(|b| *b != b']') {
+        let Some(end) = value_end(array, i) else { break };
+        found.push(array[i..end].trim_ascii_end());
+        i = skip_ws(array, end);
+        if array.get(i) != Some(&b',') {
+            break;
+        }
+        i = skip_ws(array, i + 1);
+    }
+    found
+}
+
 /// 文字类字段最多看这么多字节。算会话和前缀都只用开头。
 const CAP: usize = 4096;
 /// 比它长的键不是我们要找的。
@@ -640,34 +659,17 @@ pub fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
 /// 压缩条目也是加密的，但它就是对话历史本身，去掉会丢上下文，所以留着。
 pub fn without_encrypted_reasoning(body: &[u8]) -> Option<Vec<u8>> {
     let input = member(body, "input")?;
-    let base = input.as_ptr() as usize - body.as_ptr() as usize;
-    if input.first() != Some(&b'[') {
+    let all = items(input);
+    let mut kept = all.clone();
+    kept.retain(|item| {
+        !member(item, "encrypted_content").is_some_and(|v| v.starts_with(b"\""))
+            || !member(item, "type").is_some_and(|kind| kind == b"\"reasoning\"")
+    });
+    if kept.len() == all.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(body.len());
-    out.extend_from_slice(&body[..=base]);
-    let mut i = skip_ws(input, 1);
-    let (mut kept, mut dropped) = (0, 0);
-    while input.get(i)? != &b']' {
-        let end = value_end(input, i)?;
-        let item = &input[i..end];
-        let encrypted = member(item, "encrypted_content").is_some_and(|v| v.starts_with(b"\""));
-        if encrypted && member(item, "type").is_some_and(|kind| kind == b"\"reasoning\"") {
-            dropped += 1;
-        } else {
-            if kept > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(item.trim_ascii_end());
-            kept += 1;
-        }
-        i = skip_ws(input, end);
-        if input.get(i) == Some(&b',') {
-            i = skip_ws(input, i + 1);
-        }
-    }
-    out.extend_from_slice(&body[base + i..]);
-    (dropped > 0).then_some(out)
+    let start = input.as_ptr() as usize - body.as_ptr() as usize;
+    Some([&body[..=start], &kept.join(&b","[..]), &body[start + input.len() - 1..]].concat())
 }
 
 /// 每个未转义的 `"key":` 之后值的起始下标。

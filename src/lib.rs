@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod admin;
 pub mod balance;
 mod client_login;
+mod compact;
 pub mod config;
 pub mod cost;
 pub mod discover;
