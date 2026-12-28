@@ -37,6 +37,8 @@ const HOUR_MS: i64 = 3_600_000;
 pub struct Fetched {
     url: String,
     etag: String,
+    /// 上次是哪个版本的程序和插件换算的。换了版本，同一个文件也可能换算出别的。
+    reader: String,
     /// 上次成功的时间，内容没变也算。0 表示从来没有。
     pub fetched_ms: i64,
     checked_ms: i64,
@@ -203,9 +205,14 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, force: bool)
     if now.url != url {
         now = Fetched { url: url.to_string(), ..Fetched::default() };
     }
+    let reader = format!("{}/{}", env!("CARGO_PKG_VERSION"), plugin.manifest.version);
+    let upgraded = now.reader != reader;
+    if upgraded {
+        now.etag.clear();
+    }
     // 失败后一小时再试。
     let wait = if now.error.is_none() { i64::from(feed.hours) * HOUR_MS } else { HOUR_MS };
-    let due = !(0..wait).contains(&(now_ms() - now.checked_ms));
+    let due = (upgraded && now.error.is_none()) || !(0..wait).contains(&(now_ms() - now.checked_ms));
     if !(due || force) || !app.snapshot().plugins.is_live(plugin) {
         return Ok(());
     }
@@ -232,6 +239,7 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, force: bool)
                 now.fetched_ms = now.checked_ms;
             }
             now.error = None;
+            now.reader = reader;
         }
         Err(why) => {
             plugin.complain(&coded(Said::new("error.feed.fetch").with("url", url.to_string()).with("why", why.clone())));

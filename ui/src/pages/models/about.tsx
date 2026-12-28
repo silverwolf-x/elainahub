@@ -39,7 +39,7 @@ export function Caps(props: { about: About | null | undefined }) {
 }
 
 export const Context = (props: { about: About | null | undefined }) => (
-  <View class="w-14 flex-row justify-end"><Label text={size(props.about?.context)} tone={props.about?.context == null ? "muted" : "default"} tip={t("models.context_tip")} /></View>
+  <View class="w-14 flex-row justify-end"><Label text={size(props.about?.context)} tone={props.about?.context == null ? "muted" : "default"} /></View>
 );
 
 /** 下线日期离现在不到这么多天就提醒。 */

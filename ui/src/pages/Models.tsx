@@ -227,7 +227,7 @@ export function Models() {
                 <PriceHeads first={t("common.model")} marks>
                   <If when={wide()}>
                     <View class="w-24 items-center"><Label size="xs" tone="muted" text={t("models.abilities")} /></View>
-                    <View class="w-14 items-end"><Label size="xs" tone="muted" text={t("models.context")} tip={t("models.context_tip")} /></View>
+                    <View class="w-14 items-end"><Label size="xs" tone="muted" text={t("models.context")} /></View>
                   </If>
                 </PriceHeads>
                 <View class="w-12" />
