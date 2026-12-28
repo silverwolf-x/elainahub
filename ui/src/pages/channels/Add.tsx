@@ -1,4 +1,4 @@
-import { Scroll, signal, View, windowSize } from "nsh";
+import { Picker, Scroll, signal, View, windowSize } from "nsh";
 import { addClientLogin, addKeys, type Channel, createChannel, deleteChannel, discover, type Discovery, importAccounts, type ImportReport, type Preset } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
@@ -18,9 +18,9 @@ export function parsePaste(text: string) {
   const bare = full || (/\b(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?(?:\/[^\s"',;]*)?/i.exec(rest)?.[0] ?? "");
   return { url: found.includes(bare) ? "" : bare, keys: [...new Set(found)].join("\n") };
 }
-/** 补上 http 或 https，后端只收完整的地址。本机和内网用 http。 */
+/** 补上 http 或 https，去掉粘进来的接口路径，后端只收完整的地址。本机和内网用 http。 */
 export function withScheme(text: string) {
-  const url = text.trim().replace(/^(https?):?\/*/i, (_, scheme: string) => scheme.toLowerCase() + "://");
+  const url = text.trim().replace(/^(https?):?\/*/i, (_, scheme: string) => scheme.toLowerCase() + "://").replace(/\/(chat\/completions|completions|responses|messages(\/count_tokens)?|embeddings|models)\/*$/i, "");
   if (!url || /^https?:\/\//.test(url)) return url;
   return (/^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|[^/]*\.local\b|[^./]+:\d)/i.test(url) ? "http://" : "https://") + url;
 }
@@ -49,8 +49,9 @@ const BRAND: Record<string, string> = { codex: "openai", moonshot: "kimi" };
 
 function Custom() {
   const take = (text: string, into: (value: string) => void) => {
-    // 一次粘了两样就分到两个框里。
-    const got = /\s|=|"/.test(text.trim()) || into === url.set ? parsePaste(text) : null;
+    // 一次粘了两样就分到两个框里。一个字一个字敲的不拆，不然密钥没敲完就被切开。
+    const pasted = text.length - (into === url.set ? url() : keys()).length > 1;
+    const got = pasted && (/\s|=|"/.test(text.trim()) || into === url.set) ? parsePaste(text) : null;
     if (got?.url && got.keys) { url.set(got.url); keys.set(got.keys); } else into(text);
     look.set(null);
   };
@@ -93,17 +94,25 @@ function Official(props: { preset: Preset; target?: Channel }) {
   const who = () => (kind() === "claude" ? "Claude" : "ChatGPT");
   const half = () => (narrow() ? "w-full" : "min-w-0 flex-1");
   const login = () => props.target ? loginTo(props.target.id, kind()) : run("login", async () => { const made = await createChannel({ preset: props.preset.id, login: "oauth" }); await load(); if (made.login) follow(made.id, kind(), made.login, true); });
-  const local = () => run("local", async () => {
+  /** 网页的文件选择框；取消就什么都不做。 */
+  const pickFile = () => run("file", async () => {
+    const [picked] = await Picker.pickFiles({ filters: [{ name: "JSON", extensions: ["json"] }], maxSize: 1 << 20 });
+    if (!picked) return;
+    if (!picked.file) throw new Error("文件太大，不像登录文件");
+    await bring({ content: await picked.file.text() }, "文件里没有找到登录");
+  });
+  const local = () => run("local", () => bring({ local: kind() }, "这台电脑上没有找到登录"));
+  const bring = async (from: Parameters<typeof importAccounts>[1], none: string) => {
     const id = props.target?.id ?? (await createChannel({ channel: props.preset.id, name: props.preset.name, base_url: props.preset.base_url })).id;
     try {
-      const got = await importAccounts(id, { local: kind() });
-      if (!got.added.length && !got.updated.length) throw new Error(got.rejected[0]?.[1] ?? "这台电脑上没有找到登录");
+      const got = await importAccounts(id, from);
+      if (!got.added.length && !got.updated.length) throw new Error(got.rejected[0]?.[1] ?? none);
       await settle(id, got);
     } catch (error) {
       if (!props.target) { await deleteChannel(id); await load(); }
       throw error;
     }
-  });
+  };
   const client = () => run("client", async () => {
     if (props.target) return settle(props.target.id, await addClientLogin(props.target.id));
     const made = await createChannel({ preset: props.preset.id, login: "client" });
@@ -126,6 +135,7 @@ function Official(props: { preset: Preset; target?: Channel }) {
           <Label wrap tone="muted" text={`有 ${who()} 订阅就选这个。可以登录多个账号，能看到剩余额度。`} />
           <View class="flex-row"><Button text={`登录 ${who()}`} icon="login" variant="primary" busy={busy().login} onPress={login} /></View>
           <View class="flex-row"><Button text="读这台电脑上的登录" icon="import" busy={busy().local} onPress={local} /></View>
+          <View class="flex-row"><Button text="选登录文件" icon="import" busy={busy().file} onPress={pickFile} /></View>
           <Label wrap size="xs" tone="muted" text="读进来以后由网关刷新，原来的客户端可能要重新登录。两边都要用就选上面的登录。" />
           <If when={has("client") && !props.target?.accounts.some((one) => one.kind === "client_login")}><View class="flex-row"><Button text="用客户端自己的登录" icon="client" busy={busy().client} onPress={client} /></View><Label wrap size="xs" tone="muted" text="客户端带什么登录就用什么，网关不保存。" /></If>
           <Label wrap size="xs" tone="yellow" text="把订阅账号放进网关可能违反服务商条款，账号可能被封。" />

@@ -2,7 +2,7 @@ import { signal, Scroll, View, windowSize } from "nsh";
 import { type Account, accountAction, type Channel, deleteChannel, type Protocol, rediscover, type Strategy } from "../../api";
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, Segmented, StateMark, Stats, type StatItem, Switch, toast } from "../../ui";
+import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, Segmented, StateMark, Stats, type StatItem, Switch, TextField, toast } from "../../ui";
 import { AccountDrawer, opened } from "./Account";
 import { brandOf, host, KIND, Left, leftOf, nameOf, Outcome, stateOf, STRATEGY, troubleOf, usable, Window } from "./cells";
 import { busy, channels, load, move, run, save, test, testable, tests, today } from "./state";
@@ -53,7 +53,7 @@ function numbers(channel: Channel): StatItem[] {
     { key: "cost", label: "今天花费", icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.unpriced ? <Pill text={`${now.unpriced} 无价格`} tone="yellow" /> : <Label size="xs" tone="muted" text="官方价" /> },
     { key: "rate", label: "缓存率", icon: "cache", value: rate == null ? "–" : T.percent(rate, 1), tone: rate == null ? "faint" : T.level.cache(rate) },
     { key: "first", label: "平均首字", icon: "firstToken", value: now?.ttft_ms == null ? "–" : T.duration(now.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms) },
-    { key: "left", label: "余额", icon: "balance", value: left?.unlimited ? "不限" : left?.left == null ? "–" : left.currency === "USD" ? T.money(left.left) : `${left.currency === "CNY" ? "¥" : left.currency + " "}${left.left.toFixed(2)}`, tone: left?.low ? "yellow" : undefined, note: <Label size="xs" tone="muted" text={left?.error ?? (left?.checked_ms ? `${T.ago(left.checked_ms)}查的` : "上游没有给")} /> },
+    { key: "left", label: "余额", icon: "balance", value: left?.unlimited ? "不限" : left?.left == null ? "–" : left.currency === "USD" ? T.money(left.left) : `${left.currency === "CNY" ? "¥" : left.currency + " "}${left.left.toFixed(2)}`, tone: left?.low ? "yellow" : undefined, note: <Label size="xs" tone="muted" text={left?.error ?? (left?.checked_ms ? `${T.ago(left.checked_ms)}查的` : "上游没有给")} tip={left?.error ?? undefined} /> },
     { key: "ok", label: "能用的账号", icon: "account", value: `${usable(channel).length} / ${channel.accounts.length}`, tone: usable(channel).length ? undefined : "red" },
   ];
 }
@@ -100,11 +100,13 @@ function Faces(props: { channel: Channel; class: string }) {
   return (
     <Card title="接口" icon="login" class={props.class} actions={<Button size="sm" variant="ghost" icon="refresh" text="重新检测" busy={busy().rediscover} tip="重新读接口和模型，会发几个小请求" onPress={() => run("rediscover", async () => { await rediscover(props.channel.id); await load(); toast("检测完了"); })} />}>
       <Each of={FACES} key={(id) => id}>{(id) => (
-        <View class="flex-row items-center gap-2">
-          <View class="w-32"><ProtocolPill protocol={id()} /></View>
-          <View class="w-16"><StateMark icon={look(id()).icon} tone={look(id()).tone} text={look(id()).text} tip={at(id())?.reason || undefined} /></View>
-          <EditField mono class="flex-1" label={`${id()} 的地址`} value={at(id())?.manual || at(id())?.status === "yes" ? at(id())!.prefix : ""} placeholder="自己写一个地址" onSave={(value) => set(id(), value)} />
-          <View class={at(id())?.manual ? "" : "opacity-0"}><IconButton icon="undo" label="改回自动检测的" disabled={!at(id())?.manual} onPress={() => set(id(), "")} /></View>
+        <View class={narrow() ? "gap-1" : "flex-row items-center gap-2"}>
+          <View class="flex-row items-center gap-2"><View class="w-32"><ProtocolPill protocol={id()} /></View>
+          <View class="w-16"><StateMark icon={look(id()).icon} tone={look(id()).tone} text={look(id()).text} tip={at(id())?.reason || undefined} /></View></View>
+          <View class={narrow() ? "flex-row items-center gap-2" : "min-w-0 flex-1 flex-row items-center gap-2"}>
+            <EditField mono class="flex-1" label={`${id()} 的地址`} value={at(id())?.manual || at(id())?.status === "yes" ? at(id())!.prefix : ""} placeholder="自己写一个地址" onSave={(value) => set(id(), value)} />
+            <View class={at(id())?.manual ? "" : "opacity-0"}><IconButton icon="undo" label="改回自动检测的" disabled={!at(id())?.manual} onPress={() => set(id(), "")} /></View>
+          </View>
         </View>
       )}</Each>
       <Label size="xs" tone="muted" wrap text={[props.channel.discovery.latency_ms != null && `连过去要 ${T.duration(props.channel.discovery.latency_ms)}`, props.channel.discovery.checked_at_ms > 0 && `${T.ago(props.channel.discovery.checked_at_ms)}检测的`].filter(Boolean).join("，") || "还没检测过"} />
@@ -142,10 +144,26 @@ function Settings(props: { channel: Channel; class: string }) {
     </Card>
   );
 }
+/** 别名：客户端用左边的名字请求，发给上游的是右边的。整张表一起存，名字里可以有斜杠。 */
+function Aliases(props: { channel: Channel }) {
+  const from = signal("");
+  const to = signal("");
+  const put = (next: Record<string, string>, text: string) => save([{ channel: props.channel.id, name: "aliases", value: next }], text);
+  const add = async () => { if (await put({ ...props.channel.aliases, [from().trim()]: to().trim() }, "别名已加")) { from.set(""); to.set(""); } };
+  return (
+    <Card title={`模型别名 ${Object.keys(props.channel.aliases).length}`} icon="models">
+      <Each of={Object.entries(props.channel.aliases)} key={(one) => one[0]}>{(one) => (
+        <View class="flex-row items-center gap-2"><Label grow text={one()[0]} tip={one()[0]} /><Label tone="muted" text="→" /><Label grow text={one()[1]} tip={one()[1]} />
+          <IconButton icon="trash" label={`去掉别名 ${one()[0]}`} onPress={() => void put(Object.fromEntries(Object.entries(props.channel.aliases).filter(([name]) => name !== one()[0])), "别名已去掉")} /></View>
+      )}</Each>
+      <View class="flex-row items-center gap-2"><TextField mono class="min-w-0 flex-1" label="请求的模型" placeholder="请求的模型" value={from()} onChange={from.set} /><TextField mono class="min-w-0 flex-1" label="上游的模型" placeholder="上游的模型" value={to()} onChange={to.set} /><Button text="加" icon="plus" disabled={!from().trim() || !to().trim()} onPress={add} /></View>
+    </Card>
+  );
+}
 function Hidden(props: { channel: Channel; class: string }) {
   return (
-    <Card title="隐藏提示词" icon="hidden" class={props.class} actions={<Button size="sm" variant="ghost" icon="test" text="测一次" busy={busy().hidden} tip="发一句 hi，会计费" onPress={() => run("hidden", async () => { await rediscover(props.channel.id, true); await load(); })} />}>
-      <If when={props.channel.hidden.length} else={<Label tone="muted" wrap text="还没测过。有的上游会偷偷塞一段提示词，让你多付输入的钱。发一句 hi，看它计了多少就知道。" />}>
+    <Card title="默认测试" icon="hidden" class={props.class} actions={<Button size="sm" variant="ghost" icon="test" text="测一次" busy={busy().hidden} tip="发一句 hi，会计费" onPress={() => run("hidden", async () => { await rediscover(props.channel.id, true); await load(); })} />}>
+      <If when={props.channel.hidden.length} else={<Label tone="muted" wrap text="隐藏提示词还没测过。有的上游会偷偷塞一段提示词，让你多付输入的钱。发一句 hi，看它计了多少就知道。" />}>
         <Each of={props.channel.hidden} key={(one) => `${one.account}/${one.model}`}>{(one) => (
           <View class="gap-0.5"><View class="flex-row items-center gap-2"><StateMark icon={one().verdict === "signal" ? "warn" : one().verdict === "no_evidence" ? "ok" : "info"} tone={one().verdict === "signal" ? "yellow" : one().verdict === "no_evidence" ? "green" : "muted"} text={one().tokens == null ? "看不出" : `一句 hi 计了 ${T.count(one().tokens!)}`} /><Label size="xs" tone="muted" grow text={one().model} /></View>
             <Label size="xs" tone="muted" wrap text={[one().message_zh, one().checked_at_ms > 0 && `${T.ago(one().checked_at_ms)}测的`, one().error && `上次没测成：${one().error}`].filter(Boolean).join("。")} /></View>
@@ -171,6 +189,7 @@ export function Detail(props: { channel: Channel }) {
         <Stats columns={narrow() ? 3 : 6} items={numbers(props.channel)} />
         <Accounts channel={props.channel} />
         <View class={row()}><Faces class={half()} channel={props.channel} /><Models class={half()} channel={props.channel} /></View>
+        <Aliases channel={props.channel} />
         <View class={row()}><Settings class={half()} channel={props.channel} /><Hidden class={half()} channel={props.channel} /></View>
       </Scroll>
       <AccountDrawer channel={props.channel} />
