@@ -65,6 +65,7 @@ agent-codex = { path = "plugins/agent-codex", optional = true }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 bill-check = { path = "plugins/bill-check", optional = true }
+bytecount = "0.6"
 bytes = "1"
 cache-check = { path = "plugins/cache-check", optional = true }
 codex-guard = { path = "plugins/codex-guard", optional = true }

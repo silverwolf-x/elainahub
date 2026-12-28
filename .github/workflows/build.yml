@@ -50,7 +50,7 @@ env:
   # 只有这种运行换工具链和依赖、存缓存。
   REFRESH: ${{ github.event_name == 'schedule' || inputs.refresh || false }}
   # 完整运行：编主程序和插件，出安装包。发布标签、合并进 main 后的后台运行、手动加 full。
-  FULL: ${{ github.ref_type == 'tag' || github.workflow == 'tmp-reuse' || inputs.full || false }}
+  FULL: ${{ github.ref_type == 'tag' || inputs.full || false }}
 
 jobs:
   # 主程序要编好几分钟，不让合并等它：另起一个完整运行在后台编。发布标签取那一份。
@@ -178,7 +178,7 @@ jobs:
       fail-fast: false
       matrix:
         # rest 和 bare 只在每天的运行里跑。
-        job: ${{ fromJSON((github.event_name == 'schedule' || inputs.refresh) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll"]' || (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.workflow == 'tmp-reuse') && '["lint", "test", "exe", "dll"]' || '["lint", "test"]') }}
+        job: ${{ fromJSON((github.event_name == 'schedule' || inputs.refresh) && '["lint", "test", "bare", "rest 1/3", "rest 2/3", "rest 3/3", "exe", "dll"]' || (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && '["lint", "test", "exe", "dll"]' || '["lint", "test"]') }}
     runs-on: windows-latest
     env:
       CARGO_HOME: D:\cargo
@@ -328,7 +328,7 @@ jobs:
   package:
     needs: check
     # env 在这里用不了，条件和上面的 FULL 一样。reuse 没跑也算“跳过”，不写 !cancelled() 这里会跟着跳过。
-    if: ${{ !cancelled() && needs.check.result == 'success' && !inputs.refresh && (github.ref_type == 'tag' || github.workflow == 'tmp-reuse' || inputs.full) }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && !inputs.refresh && (github.ref_type == 'tag' || inputs.full) }}
     runs-on: windows-latest
     steps:
       - name: Checkout

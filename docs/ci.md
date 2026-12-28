@@ -66,7 +66,7 @@ gh api repos/silverwolf-x/elainahub/actions/artifacts/ID/zip > 文件名
 
 新版 clippy 或依赖带来的问题，只会让每天那次变红。这时 `prune` 删掉它存的缓存，大家接着用旧的，不受影响。全部通过才删掉旧缓存。要马上换，手动跑 `gh workflow run build.yml --ref main -f refresh=true`。
 
-next 不能自己存缓存：PR 先读目标分支的，next 上的旧缓存会一直盖住 main 的新缓存。
+其他分支不能存同名的缓存：PR 先读目标分支的，next 上的旧缓存会一直盖住 main 的新缓存。
 
 - cargo 按修改时间判断要不要重编，而检出的文件时间都是现在。存缓存时用 `git ls-tree` 记下每个文件的哈希，恢复后把没变的文件和目录改回 2000 年。cargo 的 `checksum-freshness` 能做同样的事，但只有 nightly 能用。
 - 工具链单独存一份缓存，所有 job 共用，恢复到 D 盘。它在 C 盘上第一次读要十几秒。
