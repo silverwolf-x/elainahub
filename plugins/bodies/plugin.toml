@@ -2,6 +2,7 @@ id = "bodies"
 version = "0.1.0"
 order = 730
 group = "record"
+icon = "file"
 default = true
 needs = ["body"]
 tick = true

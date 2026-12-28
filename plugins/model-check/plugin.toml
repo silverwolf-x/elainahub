@@ -2,6 +2,7 @@ id = "model-check"
 version = "0.1.0"
 order = 720
 group = "detect"
+icon = "models"
 default = true
 tick = true
 name = { zh = "模型一致性检测", en = "Model consistency check" }

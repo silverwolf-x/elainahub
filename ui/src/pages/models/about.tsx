@@ -17,7 +17,7 @@ export const able = (about: About | null | undefined, key: Ability | "think") =>
 export const toggleCan = (key: Ability | "think") => canFilter.set(canFilter() === key ? null : key);
 
 /** 1.00M 写成 1M，272K 原样。 */
-const size = (n: number | null | undefined) => (n == null ? "–" : T.tokens(n).replace(/\.0+(?=[BMK])|(\.\d*?[1-9])0+(?=[BMK])/, "$1"));
+export const sizeOf = (n: number | null | undefined) => (n == null ? "–" : T.tokens(n).replace(/\.0+(?=[BMK])|(\.\d*?[1-9])0+(?=[BMK])/, "$1"));
 
 /** 四个图标各占一格，上下行对齐；价表没写的画淡，点不了。 */
 export function Caps(props: { about: About | null | undefined }) {
@@ -37,10 +37,6 @@ export function Caps(props: { about: About | null | undefined }) {
     </View>
   );
 }
-
-export const Context = (props: { about: About | null | undefined }) => (
-  <View class="w-14 flex-row justify-end"><Label text={size(props.about?.context)} tone={props.about?.context == null ? "muted" : "default"} /></View>
-);
 
 /** 下线日期离现在不到这么多天就提醒。 */
 const SOON_DAYS = 90;
@@ -65,8 +61,8 @@ export function AboutSection(props: { about: About }) {
   return (
     <View>
       <If when={retiring()}>{(now) => <View class="flex-row pb-1"><StateMark icon="warn" tone={now().tone} text={now().text} /></View>}</If>
-      <Fact label={t("models.context")}><Label text={size(props.about.context)} /></Fact>
-      <Fact label={t("models.max_output")}><Label text={size(props.about.output)} /></Fact>
+      <Fact label={t("models.context")}><Label text={sizeOf(props.about.context)} /></Fact>
+      <Fact label={t("models.max_output")}><Label text={sizeOf(props.about.output)} /></Fact>
       <Fact label={t("models.can_think")}><Label wrap text={t(`models.thinks_${props.about.thinks ?? "no"}`)} /></Fact>
       <If when={able(props.about, "think")}>
         <Fact label={t("models.efforts")}>

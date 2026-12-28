@@ -9,7 +9,7 @@ export { Page } from "./Page";
 export { type MenuOption, MoreMenu } from "./Menu";
 export { type Option, Segmented, Select } from "./Choice";
 export { ColumnPicker, createLayout } from "./Columns";
-export { type Column, DataTable, pickAll, SelectBar, type Sort } from "./DataTable";
+export { type Column, DataTable, type Sort } from "./DataTable";
 export { Checkbox, Field, PressArea, SearchField, Switch, TextField } from "./Field";
 export { BrandMark, Icon, type IconName } from "./Icon";
 export { type Change, Changes, Label, Mini, Section, Segments, statColumns, type StatItem, Stats, Tap } from "./Line";

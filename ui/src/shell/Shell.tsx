@@ -130,16 +130,16 @@ export function Shell() {
                 <Each of={[route().page]} key={(page) => page}>{(page) => TITLES[page()]?.() ?? <Text role="header" accessibilityLevel={1} class="truncate text-xl font-semibold text-foreground">{t(`nav.${page()}`)}</Text>}</Each>
               </View>
               <Each of={[route().page]} key={(page) => page}>{(page) => HEADS[page()]?.()}</Each>
-              <If when={narrow() && !route().args[0]}><Theme /></If>
+              <If when={narrow() && !(at("channels") && route().args[0])}><Theme /></If>
             </View>
             <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3 pt-1" : "px-6 pb-5 pt-1"}`}>
               <Banners />
               <If when={at("board")}><Board /></If>
               <If when={at("requests")}><Requests /></If>
               <If when={at("channels")}><Channels /></If>
-              <If when={at("models")}>{scrolled(<Models />)}</If>
+              <If when={at("models")}><Models /></If>
               <If when={at("plugins")}>{scrolled(<Plugins />)}</If>
-              <If when={at("settings")}>{scrolled(<Settings />)}</If>
+              <If when={at("settings")}><Settings /></If>
             </View>
           </View>
           <If when={narrow()}><View role="navigation" accessibilityLabel={t("shell.nav")} class="flex-row border-t border-border bg-card p-1"><Links /></View></If>

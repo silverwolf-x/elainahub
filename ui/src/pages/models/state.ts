@@ -11,7 +11,6 @@ export const priceProblem = signal("");
 export const pulling = signal(false);
 /** 只看有这个能力的模型。 */
 export const canFilter = signal<Ability | "think" | null>(null);
-export const picked = signal<string[]>([]);
 export const opened = signal<string | null>(null);
 
 
@@ -106,9 +105,6 @@ export async function reroute(name: string, targets: Target[], text: string) {
   const entry = (list: Target[] | undefined) => ({ [pointer("model", name)]: list?.length ? { targets: list } : null });
   if (!old && !targets.length) return;
   if (await write(entry(targets))) toast({ text, undo: () => void write(entry(old)) });
-}
-export async function setReplay(on: boolean) {
-  if (await write({ [pointer("server", "replay_unknown")]: on })) toast(t("models.route_saved"));
 }
 
 /** 默认就是启用，所以打开写 null。 */

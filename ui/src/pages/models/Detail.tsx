@@ -48,6 +48,8 @@ function Body(props: { one: Official }) {
   const draft = signal(props.one.pattern);
   const hits = signal<string[] | null>(null);
   const wrong = signal("");
+  /** 点了“修改”才出输入框：一打开就有输入框，焦点会落进去，手机上直接弹键盘。 */
+  const editing = signal(false);
   // 保存、撤销以后，框里换成现在生效的那条。
   effect(() => { const now = props.one.pattern; untracked(() => draft.set(now)); });
   effect(() => {
@@ -85,9 +87,14 @@ function Body(props: { one: Official }) {
           <If when={rates().some((row) => row.rate.write_1h !== undefined)}><Label size="xs" tone="muted" text={t("models.write_1h", { price: price()!.write_1h ?? "–" })} /></If>
         </View>
       </If>
+      <Title text={t("nav.channels")} />
+      <If when={props.one.members.length} else={<Label tone="muted" text={t("models.no_provider")} />}>
+        <View><Each of={props.one.members} key={(member) => `${member.channel_id} ${member.model}`}>{(member) => <Channel member={member()} />}</Each></View>
+      </If>
       <Title text={t("models.abilities")} note={t("models.about_source")} />
       <If when={props.one.about} else={<Label tone="muted" text={t("models.about_none")} />}>{(about) => <AboutSection about={about()} />}</If>
       <Title text={t("models.rule")} note={t("models.rule_note")} />
+      <If when={editing()} else={<View class="flex-row items-center gap-2"><Label grow mono size="xs" tone="muted" text={props.one.pattern} tip={props.one.pattern} /><Button size="sm" icon="edit" text={t("models.edit_rule")} onPress={() => editing.set(true)} /></View>}>
       <View class="flex-row items-center gap-2">
         <TextField class="flex-1" mono label={t("models.rule_of", { name: props.one.official })} value={draft()} invalid={!!wrong()} onChange={draft.set} />
         <Button text={t("common.save")} variant="primary" disabled={!draft().trim() || draft() === props.one.pattern || !!wrong()} onPress={() => void setPattern(props.one, draft(), t("models.rule_saved"))} />
@@ -101,12 +108,9 @@ function Body(props: { one: Official }) {
           </If>
         }><Label size="xs" tone="red" wrap text={wrong()} /></If>
       </View>
+      </If>
       <Title text={t("models.route")} note={t("models.route_note")} />
       <Targets name={props.one.official} />
-      <Title text={t("nav.channels")} />
-      <If when={props.one.members.length} else={<Label tone="muted" text={t("models.no_provider")} />}>
-        <View><Each of={props.one.members} key={(member) => `${member.channel_id} ${member.model}`}>{(member) => <Channel member={member()} />}</Each></View>
-      </If>
     </View>
   );
 }

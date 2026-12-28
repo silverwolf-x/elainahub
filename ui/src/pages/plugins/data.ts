@@ -5,9 +5,6 @@ import * as T from "../../text";
 /** 账号下拉的一项。 */
 export interface AccountOption { value: string; text: string }
 
-export const GROUPS = ["route", "detect", "convert", "cost", "record", "notify", "client", "other"] as const;
-export const groupName = (id: (typeof GROUPS)[number]) => t(`plugins.group_${id}`);
-
 /** 清单里的文字登记到 plugin.<id>.…，之后和别的文字一样用 t() 取。内置插件的新语言写在 app.*.toml 里。 */
 export function register(plugins: Plugin[], tables: [id: string, table: PluginTable][] = []) {
   const found: Record<string, Record<string, string>> = {};

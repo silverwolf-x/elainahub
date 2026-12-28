@@ -1,20 +1,19 @@
 import { t } from "nsh/i18n";
-import { cleanup, computed, signal, View, windowSize } from "nsh";
-import { say, listen, type Loose, type Official } from "../api";
+import { cleanup, computed, effect, List, signal, Text, View, windowSize } from "nsh";
+import { listen, type Held, type Official, say } from "../api";
 import * as T from "../text";
-import { Amount, Button, Card, Checkbox, Confirm, Dialog, Empty, Field, FilterChip, Label, pickAll, Pill, PressArea, SearchField, Segmented, Select, SelectBar, StateMark, Switch, TextField } from "../ui";
-import { able, Caps, COMMON, Context, toggleCan } from "./models/about";
-import { KEYS, marks, Marks, PriceHeads, Prices, vendorName } from "./models/cells";
+import { Amount, Brand, Button, Checkbox, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, Pill, PressArea, SearchField, Segmented, Select, StateMark, Switch, TextField, tip } from "../ui";
+import { able, Caps, COMMON, sizeOf } from "./models/about";
+import { KEYS, marks, Marks, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
-import { Custom } from "./models/Route";
-import { accept, canFilter, change, data, loadPrices, opened, picked, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
+import { channelName, New, naming } from "./models/Route";
+import { accept, canFilter, change, custom, data, loadPrices, opened, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
+import { brandOf } from "./requests/cells";
 
-type Tab = "all" | "on" | "off" | "loose";
+type Tab = "all" | "off" | "unpriced" | "held" | "loose" | "custom";
 const narrow = () => windowSize().width < 760;
-/** 价格四列排不下时挪到名字下面，先保证模型名看得见。 */
-const compact = () => windowSize().width < 1100;
-/** 能力和上下文单独成列要这么宽，窄了挪到名字下面。 */
-const wide = () => windowSize().width >= 1200;
+/** 列排不下时一个模型画两行。 */
+const cards = () => windowSize().width < 1180;
 const query = signal("");
 const tab = signal<Tab>("all");
 const adding = signal(false);
@@ -28,143 +27,169 @@ function cleaned(model: string) {
 }
 const literal = (model: string) => cleaned(model).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const rows = () => data()?.names ?? [];
+
 const rule = (name: string) => literal(name).replace(/(?<!\d)-|-(?!\d)/g, "-?");
-const targets = computed(() => [...new Set([...rows().map((one) => one.official), ...Object.keys(prices()?.models ?? {})])].sort().map((value) => ({ value, text: value })));
+const names = () => data()?.names ?? [];
+const byName = computed(() => new Map(names().map((one) => [one.official, one])));
+const looseByName = computed(() => new Map((data()?.unnamed ?? []).map((one) => [one.model, one])));
+const heldByName = computed(() => new Map((prices()?.held ?? []).map((one) => [one.name, one])));
+/** 关掉花费插件就没有价表，这时不说谁没有价格。 */
+const unpriced = (one: Official) => !!prices() && !prices()!.models[one.official];
 const has = (text: string) => text.toLowerCase().includes(query().trim().toLowerCase());
-const shown = computed(() => rows().filter((one) => (has(one.official) || one.members.some((member) => has(member.model))) && (tab() !== "on" || one.enabled) && (tab() !== "off" || !one.enabled) && (!canFilter() || able(one.about, canFilter()!))));
-/** 分组一次算完，O(模型数)。 */
+const shown = computed(() => names().filter((one) => (tab() !== "off" || !one.enabled) && (tab() !== "unpriced" || unpriced(one)) && (!canFilter() || able(one.about, canFilter()!)) && (has(one.official) || one.members.some((member) => has(member.model)))));
+/** 厂商到它的模型。O(模型数)。 */
 const groups = computed(() => {
   const out = new Map<string, Official[]>();
-  for (const one of shown()) {
-    const list = out.get(one.vendor);
-    if (list) list.push(one);
-    else out.set(one.vendor, [one]);
-  }
+  for (const one of shown()) { const list = out.get(one.vendor); if (list) list.push(one); else out.set(one.vendor, [one]); }
   return out;
 });
-const vendors = computed(() => [...groups().keys()].sort((a, b) => Number(!a) - Number(!b) || vendorName(a).localeCompare(vendorName(b))));
-const of = (vendor: string) => groups().get(vendor) ?? [];
-const marked = computed(() => new Set(picked()));
-const loose = () => (data()?.unnamed ?? []).filter((one) => has(one.model));
+const folded = signal<ReadonlySet<string>>(new Set());
+const flipped = (set: ReadonlySet<string>, one: string) => { const next = new Set(set); if (!next.delete(one)) next.add(one); return next; };
+/** 拍平成一张列表，第一个字母是哪种行：g 厂商，m 模型，h 价格待确认，l 没关联，c 自定义。 */
+const rows = computed(() => {
+  if (tab() === "held") return [...heldByName().keys()].filter(has).map((name) => `h${name}`);
+  if (tab() === "loose") return [...looseByName().keys()].filter(has).map((name) => `l${name}`);
+  if (tab() === "custom") return (data()?.models ?? []).filter((one) => has(one.name)).map((one) => `c${one.name}`);
+  const vendors = [...groups().keys()].sort((a, b) => Number(!a) - Number(!b) || vendorName(a).localeCompare(vendorName(b)));
+  return vendors.flatMap((vendor) => [`g${vendor}`, ...(folded().has(vendor) ? [] : groups().get(vendor)!.map((one) => `m${one.official}`))]);
+}, { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
+const listing = () => tab() === "all" || tab() === "off" || tab() === "unpriced";
+const filtered = () => !!query().trim() || !!canFilter() || (listing() && tab() !== "all");
+const clear = () => { query.set(""); canFilter.set(null); if (listing()) tab.set("all"); };
+
+const picked = signal<ReadonlySet<string>>(new Set());
+const chosen = () => shown().filter((one) => picked().has(one.official));
 const named = (list: Official[]) => list.map((one) => ({ name: one.official, enabled: one.enabled }));
-const chosen = computed(() => rows().filter((one) => marked().has(one.official)));
-const pick = (names: string[], on: boolean) => picked.set(pickAll(picked(), names, on));
-const channelNames = (ids: number[]) => [...new Set(ids)].map((id) => data()?.channels.find((one) => one.id === id)?.name ?? t("models.channel_n", { id: id })).join(t("models.sep"));
-/** 整页价格的整数位一样宽，小数点才对得齐。 */
+const channelNames = (ids: number[]) => [...new Set(ids)].map(channelName).join(t("models.sep"));
 
-/** 顶栏右边：添加模型。 */
-export const ModelsHead = () => <Button text={t("models.add")} icon="plus" variant="primary" onPress={() => adding.set(true)} />;
+/** 顶栏右边：添加。看自定义时加的是自定义名字。 */
+export const ModelsHead = () => <Button text={tab() === "custom" ? t("models.new_custom") : t("models.add")} icon="plus" variant="primary" onPress={() => (tab() === "custom" ? naming : adding).set(true)} />;
 
-const priceName = (field: string) => {
-  const key = KEYS.find((one) => one[0] === field);
-  return key ? t(key[1]) : field;
-};
+// ---- 列宽，表头和行共用
+const COLS = { caps: 96, size: 72, price: 80, channels: 48, end: 32 };
+const HEADS: { key: string; icon: IconName; readonly text: string; width: number }[] = [
+  { key: "context", icon: "input", get text() { return t("models.context"); }, width: COLS.size }, { key: "output", icon: "output", get text() { return t("models.max_output"); }, width: COLS.size },
+  ...KEYS.map(([key, name]) => ({ key, icon: ({ in: "input", read: "cache", write: "cacheWrite", out: "output" } as const)[key], get text() { return t(name); }, width: COLS.price })),
+];
+const ROW = "group flex-row items-center gap-4 border-b border-line px-4";
+const FOCUS = "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
 
-function Source() {
-  const note = () => {
-    const now = prices();
-    if (!now) return priceProblem() || t("models.loading_price");
-    return now.fetched_ms ? t("models.synced", { ago: T.ago(now.fetched_ms) }) : t("models.builtin", { date: now.updated });
-  };
-  const failed = () => (prices() ? priceProblem() || say(prices()!.error) : "");
-  const held = () => prices()?.held ?? [];
+function Head() {
+  const every = () => shown().length > 0 && shown().every((one) => picked().has(one.official));
   return (
-    <View class="gap-2">
-      <View class="min-h-8 flex-row flex-wrap items-center gap-2">
-        <Label tone="muted" text={note()} />
-        <Button size="sm" icon="refresh" text={t("models.update_now")} busy={pulling()} onPress={() => void loadPrices(true)} />
-        <If when={failed()}><StateMark icon="bad" tone="red" text={t("models.update_failed")} tip={failed()} /></If>
-      </View>
-      <If when={held().length}>
-        <Card title={t("models.held", { n: held().length })} icon="warn" actions={<Button size="sm" text={t("models.use_all")} onPress={() => confirming.set(held().map((one) => one.name))} />}>
-          <Each of={held()} key={(one) => one.name}>
-            {(one) => (
-              <View class="flex-row items-center gap-2">
-                <Label grow text={`${one().name}: ${one().changes.map((c) => `${c.over ? t("models.long") + " " : ""}${c.week ? t("models.peak") + " " : ""}${priceName(c.field)} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model")}`} wrap />
-                <Button size="sm" text={t("models.use_new")} onPress={() => confirming.set([one().name])} />
-              </View>
-            )}
-          </Each>
-        </Card>
+    <View class="h-9 shrink-0 flex-row items-center gap-4 border-b border-border bg-head px-4">
+      <Checkbox label={t("common.select_every")} on={every()} some={!every() && chosen().length > 0} onChange={() => picked.set(every() ? new Set() : new Set(shown().map((one) => one.official)))} />
+      <Text class="min-w-0 flex-1 text-xs text-muted-foreground">{t("common.model")}</Text>
+      <If when={!cards()}>
+        <View class="items-center" style={{ width: COLS.caps }}><Text class="text-xs text-muted-foreground">{t("models.abilities")}</Text></View>
+        <Each of={HEADS} key={(one) => one.key}>
+          {(one) => <View tooltip={tip(one().width === COLS.price ? t("models.price_note") : undefined)} class="flex-row items-center justify-end gap-1" style={{ width: one().width }}><Icon name={one().icon} size="sm" tone="muted" /><Text class="text-xs text-muted-foreground">{one().text}</Text></View>}
+        </Each>
+        <View class="items-end" style={{ width: COLS.channels }}><Text class="text-xs text-muted-foreground">{t("common.channel")}</Text></View>
       </If>
+      <View style={{ width: COLS.end }} />
     </View>
   );
 }
 
-function Row(props: { one: Official }) {
-  const price = () => prices()?.models[props.one.official];
-  const sub = () => `${t("models.names", { n: props.one.members.length })} · ${channelNames(props.one.members.map((member) => member.channel_id)) || t("models.no_channel")}`;
-  const tags = () => (props.one.changed ? [{ get text() { return t("models.custom_rule"); } }] : []);
-  const open = () => (
-    <PressArea accessibilityLabel={t("models.view", { name: props.one.official })} onPress={() => opened.set(props.one.official)} class="min-w-0 flex-1 rounded-sm hover:bg-accent">
-      <View class="h-5 flex-row items-center gap-3"><Label strong text={props.one.official} /><View class="flex-row items-center gap-1"><Marks list={tags()} /></View></View>
-      <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={sub()} /></View>
-    </PressArea>
-  );
-  const none = () => <If when={prices() && !price()}><Pill text={t("common.unpriced")} tone="yellow" /></If>;
+function VendorRow(props: { name: string }) {
+  const list = () => groups().get(props.name) ?? [];
+  const n = () => list().filter((one) => picked().has(one.official)).length;
+  const all = (on: boolean) => picked.update((set) => { const next = new Set(set); for (const one of list()) if (on) next.add(one.official); else next.delete(one.official); return next; });
   return (
-    <View class="border-b border-line px-3 py-1.5">
-      <View class="flex-row items-center gap-2">
-        <Checkbox label={t("models.select", { name: props.one.official })} on={marked().has(props.one.official)} onChange={(on) => pick([props.one.official], on)} />
-        {open()}
-        <If when={wide()}><Caps about={props.one.about} /><Context about={props.one.about} /></If>
-        <View class="flex-row items-center justify-end gap-1 md:w-28"><Marks list={marks(price())} /></View>
-        <If when={!compact()}>
-          <If when={price() || !prices()} else={<View class="w-96 items-end">{none()}</View>}><View class="flex-row"><Prices rate={price()} /></View></If>
-        </If>
-        <View class="w-12 items-end"><Switch label={t("common.enable_name", { name: props.one.official })} on={props.one.enabled} onChange={(on) => void turn(named([props.one]), on)} /></View>
-      </View>
-      <If when={!wide()}>
-        <View class="flex-row items-center gap-2 pl-6"><Caps about={props.one.about} /><Context about={props.one.about} /></View>
-      </If>
-      <If when={compact()}>
-        <View class="min-h-5 flex-row flex-wrap items-center pl-6">
-          <If when={price()} else={none()}>
-            <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class={`${narrow() ? "w-1/2" : "w-1/4"} flex-row items-center justify-between pr-4`}><Label size="xs" tone="muted" text={t(key()[1])} /><Amount kind="price" digits={3} value={price()?.[key()[0]]} /></View>}</Each>
+    <View class={`h-9 bg-head ${ROW}`}>
+      <Checkbox label={t("models.select_all", { name: vendorName(props.name) })} on={n() > 0 && n() === list().length} some={n() > 0 && n() < list().length} onChange={all} />
+      <PressArea accessibilityLabel={vendorName(props.name)} expanded={!folded().has(props.name)} onPress={() => folded.update((set) => flipped(set, props.name))} class={`h-full min-w-0 flex-1 flex-row items-center gap-2 ${FOCUS}`}>
+        <If when={list()[0]}>{(one) => <Brand name={brandOf(one().official)} size="sm" />}</If>
+        <Label strong text={vendorName(props.name)} /><Text class="text-xs tabular-nums text-muted-foreground">{String(list().length)}</Text>
+        <Icon name={folded().has(props.name) ? "next" : "down"} size="xs" tone="muted" />
+      </PressArea>
+      <Switch label={t("models.toggle_all", { name: vendorName(props.name) })} on={list().some((one) => one.enabled)} onChange={(on) => void turn(named(list()), on)} />
+    </View>
+  );
+}
+
+function ModelRow(props: { name: string }) {
+  let last = byName().get(props.name)!;
+  const one = computed(() => (last = byName().get(props.name) ?? last));
+  const price = () => prices()?.models[one().official];
+  const ids = () => [...new Set(one().members.map((member) => member.channel_id))];
+  const tags = () => [...marks(price()), ...(one().changed ? [{ text: t("models.custom_rule") }] : [])];
+  const limit = (n: number | null | undefined) => <Text class={`text-right text-sm tabular-nums ${n == null ? "text-faint" : "text-foreground"}`} style={{ width: COLS.size }}>{sizeOf(n)}</Text>;
+  const none = () => <Pill text={t("common.unpriced")} tone="yellow" tip={t("models.not_listed")} />;
+  const title = () => <View class="min-w-0 flex-1 flex-row items-center gap-2"><Label strong text={one().official} /><Marks list={tags()} /></View>;
+  const box = () => <Checkbox focusable={false} label={t("models.select", { name: one().official })} on={picked().has(one().official)} onChange={() => picked.update((set) => flipped(set, one().official))} />;
+  const enable = () => <Switch label={t("common.enable_name", { name: one().official })} on={one().enabled} onChange={(on) => void turn(named([one()]), on)} />;
+  const paint = () => (picked().has(one().official) ? "bg-brand-soft" : "bg-card hover:bg-accent active:bg-muted");
+  return (
+    <View focusable accessibilityLabel={t("models.view", { name: one().official })} onPress={() => opened.set(one().official)} class={one().enabled ? "" : "opacity-60"}>
+      <If when={cards()} else={
+        <View class={`h-10 ${ROW} ${FOCUS} ${paint()}`}>
+          {box()}{title()}
+          <Caps about={one().about} />
+          {limit(one().about?.context)}{limit(one().about?.output)}
+          <If when={!unpriced(one())} else={<View class="items-end" style={{ width: COLS.price * 4 + 48 }}>{none()}</View>}>
+            <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class="items-end" style={{ width: COLS.price }}><Amount kind="price" digits={3} value={price()?.[key()[0]]} /></View>}</Each>
           </If>
+          <View class="items-end" style={{ width: COLS.channels }}><Text tooltip={tip(channelNames(ids()) || t("models.no_channel"))} class={`text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`}>{ids().length ? String(ids().length) : "–"}</Text></View>
+          {enable()}
+        </View>
+      }>
+        <View class={`gap-1 border-b border-line px-4 py-2 ${FOCUS} ${paint()}`}>
+          <View class="flex-row items-center gap-3">{box()}{title()}{enable()}</View>
+          <View class="h-5 flex-row items-center gap-3 pl-7">
+            <If when={!unpriced(one())} else={none()}><Mini icon="input" text={price() ? `$${price()!.in}` : "–"} tip={t("common.input")} /><Mini icon="output" text={price() ? `$${price()!.out}` : "–"} tip={t("common.output")} /></If>
+            <Mini icon="quota" text={sizeOf(one().about?.context)} tip={t("models.context")} /><Mini icon="channels" text={String(ids().length)} tip={channelNames(ids()) || t("models.no_channel")} />
+          </View>
         </View>
       </If>
     </View>
   );
 }
 
-function Group(props: { vendor: string }) {
-  const list = () => of(props.vendor);
-  const names = () => list().map((one) => one.official);
-  const count = () => names().filter((name) => marked().has(name)).length;
+const priceName = (field: string) => { const key = KEYS.find((one) => one[0] === field); return key ? t(key[1]) : field; };
+const moves = (one: Held) => one.changes.map((c) => `${c.over ? `${t("models.long")} ` : ""}${c.week ? `${t("models.peak")} ` : ""}${priceName(c.field)} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model");
+/** 新价差得太多，先不用，等人确认。 */
+function HeldRow(props: { name: string }) {
+  const one = () => heldByName().get(props.name);
   return (
-    <View>
-      <View class="min-h-9 flex-row items-center gap-2 border-b border-line bg-head px-3">
-        <Checkbox label={t("models.select_all", { name: vendorName(props.vendor) })} on={count() === names().length} some={count() > 0 && count() < names().length} onChange={(on) => pick(names(), on)} />
-        <Label strong text={vendorName(props.vendor)} />
-        <Label size="xs" tone="muted" text={String(names().length)} />
-        <View class="flex-1" />
-        <View class="w-12 items-end"><Switch label={t("models.toggle_all", { name: vendorName(props.vendor) })} on={list().every((one) => one.enabled)} onChange={(on) => void turn(named(list()), on)} /></View>
-      </View>
-      <Each of={list()} key={(one) => one.official}>{(one) => <Row one={one()} />}</Each>
+    <View class={`min-h-13 bg-card py-1.5 ${ROW}`}>
+      <View class="min-w-0 flex-1 gap-0.5"><Label strong text={props.name} /><Label size="xs" tone="muted" wrap text={one() ? moves(one()!) : ""} /></View>
+      <Button size="sm" text={t("models.use_new")} onPress={() => confirming.set([props.name])} />
     </View>
   );
 }
 
-function Stray(props: { one: Loose }) {
+const targets = computed(() => [...new Set([...names().map((one) => one.official), ...Object.keys(prices()?.models ?? {})])].sort().map((value) => ({ value, text: value })));
+/** 渠道报上来、认不出是哪个官方型号的名字。 */
+function LooseRow(props: { name: string }) {
+  let last = looseByName().get(props.name)!;
+  const one = computed(() => (last = looseByName().get(props.name) ?? last));
   const assign = (official: string | null) => {
     if (!official) return;
     // 价表里有、渠道还没有的官方名不在列表里，规则从默认写法接上。
-    const target = rows().find((one) => one.official === official) ?? { official, vendor: "", pattern: rule(official), builtin: true, changed: false, enabled: true, members: [], about: null };
-    void setPattern(target, `${target.pattern}|${literal(props.one.model)}`, t("models.moved_to", { name: official }));
+    const target = byName().get(official) ?? { official, vendor: "", pattern: rule(official), builtin: true, changed: false, enabled: true, members: [], about: null };
+    void setPattern(target, `${target.pattern}|${literal(one().model)}`, t("models.moved_to", { name: official }));
   };
-  const flip = (on: boolean) => void change([{ name: props.one.model, field: "enabled", value: on ? null : false }], [{ name: props.one.model, field: "enabled", value: on ? false : null }], on ? t("common.enabled") : t("common.disabled"));
+  const flip = (on: boolean) => void change([{ name: one().model, field: "enabled", value: on ? null : false }], [{ name: one().model, field: "enabled", value: on ? false : null }], on ? t("common.enabled") : t("common.disabled"));
   return (
-    <View class="flex-row flex-wrap items-center gap-2 border-b border-line px-3 py-1.5">
-      <View class="min-w-40 flex-1">
-        <View class="h-5 flex-row items-center"><Label mono text={props.one.model} /></View>
-        <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={channelNames(props.one.channel_ids)} /></View>
-      </View>
-      <If when={props.one.unsplit}><Button size="sm" text={t("models.split_back")} tip={t("models.split_help")} onPress={() => void split(props.one.model, true, t("models.split_on"))} /></If>
-      <Select class="w-52" searchable label={t("models.assign", { name: props.one.model })} placeholder={t("models.assign_to")} value={null} options={targets()} onChange={assign} />
-      <View class="w-12 items-end"><Switch label={t("common.enable_name", { name: props.one.model })} on={props.one.enabled} onChange={flip} /></View>
+    <View class={`min-h-13 flex-wrap bg-card py-1.5 ${ROW}`}>
+      <View class="min-w-40 flex-1 gap-0.5"><Label mono text={one().model} /><Label size="xs" tone="muted" text={channelNames(one().channel_ids)} /></View>
+      <If when={one().unsplit}><Button size="sm" text={t("models.split_back")} tip={t("models.split_help")} onPress={() => void split(one().model, true, t("models.split_on"))} /></If>
+      <Select class="w-52" searchable label={t("models.assign", { name: one().model })} placeholder={t("models.assign_to")} value={null} options={targets()} onChange={assign} />
+      <Switch label={t("common.enable_name", { name: one().model })} on={one().enabled} onChange={flip} />
     </View>
+  );
+}
+
+/** 自己起的名字，换到哪几个渠道的哪个模型。 */
+function CustomRow(props: { name: string }) {
+  const list = () => custom(props.name)?.targets ?? [];
+  return (
+    <PressArea accessibilityLabel={t("models.view", { name: props.name })} onPress={() => opened.set(props.name)} class={`h-13 bg-card hover:bg-accent active:bg-muted ${ROW} ${FOCUS}`}>
+      <View class="min-w-0 flex-1 gap-0.5"><Label strong text={props.name} /><Label size="xs" tone="muted" text={list().map((one) => `${channelName(one.upstream)} · ${one.model}`).join(" → ")} /></View>
+      <Icon name="next" size="sm" tone="muted" />
+    </PressArea>
   );
 }
 
@@ -172,7 +197,7 @@ function Add() {
   const name = signal("");
   const rule = signal<string | null>(null);
   const pattern = () => rule() ?? (name() ? literal(name()).replace(/(?<!\d)-|-(?!\d)/g, "-?") : "");
-  const taken = () => rows().some((one) => one.official === name().trim());
+  const taken = () => byName().has(name().trim());
   const close = () => { adding.set(false); name.set(""); rule.set(null); };
   const submit = () => {
     const official = name().trim();
@@ -188,56 +213,77 @@ function Add() {
   );
 }
 
-const Clear = () => <Button text={t("common.clear_filters")} onPress={() => { query.set(""); tab.set("all"); canFilter.set(null); }} />;
+
+/** 价格从哪来、多久了，点一下就更新。 */
+function Source() {
+  const failed = () => (prices() ? priceProblem() || say(prices()!.error) : priceProblem());
+  const note = () => { const now = prices(); return !now ? t("models.loading_price") : now.fetched_ms ? t("models.synced", { ago: T.ago(now.fetched_ms) }) : t("models.builtin", { date: now.updated }); };
+  return (
+    <View class="flex-row items-center gap-1">
+      <If when={failed()} else={<Mini icon="cost" text={note()} tip={t("models.about_source")} />}><StateMark icon="bad" tone="red" text={t("models.update_failed")} tip={failed()} /></If>
+      <IconButton icon="refresh" label={t("models.update_now")} busy={pulling()} onPress={() => void loadPrices(true)} />
+    </View>
+  );
+}
+
+/** 有才显示的几档，数字写在名字后面。 */
+const tabs = (): { value: Tab; text: string }[] => {
+  const some = (value: Tab, text: string, n: number) => (n || tab() === value ? [{ value, text: n ? `${text} ${n}` : text }] : []);
+  return [{ value: "all", text: t("common.all") }, ...some("off", t("models.off"), names().filter((one) => !one.enabled).length), ...some("unpriced", t("common.unpriced"), names().filter(unpriced).length),
+    ...some("held", t("models.held"), heldByName().size), ...some("loose", t("models.loose"), looseByName().size), { value: "custom", text: `${t("models.custom")} ${data()?.models.length || ""}`.trim() }];
+};
+
+function Toolbar() {
+  const able = () => COMMON.find((one) => one.key === canFilter());
+  return (
+    <View class="shrink-0 flex-row flex-wrap items-center gap-2">
+      <SearchField class={narrow() ? "w-full" : "w-60"} value={query()} placeholder={t("models.find")} onChange={query.set} />
+      <If when={narrow()} else={<Segmented label={t("models.which")} value={tab()} options={tabs()} onChange={tab.set} />}>
+        <Select class="flex-1" label={t("models.which")} value={tab()} options={tabs()} onChange={(value) => tab.set((value ?? "all") as Tab)} />
+      </If>
+      <If when={able()}>{(one) => <FilterChip text={one().text} icon={one().icon} on onChange={() => canFilter.set(null)} />}</If>
+      <If when={tab() === "held" && heldByName().size}><Button text={t("models.use_all")} onPress={() => confirming.set([...heldByName().keys()])} /></If>
+      <If when={!narrow()}><View class="flex-1" /></If>
+      <Source />
+    </View>
+  );
+}
+
+function Nothing() {
+  return (
+    <If when={!filtered()} else={<Empty title={t("models.no_match")}><Button text={t("common.clear_filters")} onPress={clear} /></Empty>}>
+      <If when={tab() === "all"} else={tab() === "custom" ? <Empty icon="models" title={t("models.no_custom")} text={t("models.custom_note")} /> : <Empty icon="ok" title={t(tab() === "loose" ? "models.all_sorted" : "models.none_held")} />}>
+        <Empty icon="models" title={t("models.empty")} text={looseByName().size ? t("models.loose_hint") : t("models.empty_hint")} />
+      </If>
+    </If>
+  );
+}
 
 export function Models() {
   void reload();
   void loadPrices();
   cleanup(listen((event) => { if (event === "open") void reload(); }));
+  // 筛掉了的不再算选中。
+  effect(() => { const now = new Set(shown().map((one) => one.official)); if ([...picked()].some((name) => !now.has(name))) picked.set(new Set([...picked()].filter((name) => now.has(name)))); });
+  const ROWS = { g: VendorRow, m: ModelRow, h: HeldRow, l: LooseRow, c: CustomRow };
   return (
     <If when={data()} else={<If when={problem()} else={<Empty icon="spin" title={t("models.loading")} />}><Empty icon="warn" title={t("models.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { void reload(); void loadPrices(); }} /></Empty></If>}>
-      <View class="flex-row flex-wrap items-center gap-2">
-        <SearchField class={narrow() ? "w-full" : "w-64"} value={query()} placeholder={t("models.find")} onChange={query.set} />
-        <Segmented label={t("models.which")} value={tab()} options={[{ value: "all", get text() { return t("common.all"); } }, { value: "on", get text() { return t("models.on"); } }, { value: "off", get text() { return t("models.off"); } }, { value: "loose", text: `${t("models.loose")} ${data()?.unnamed.length || ""}`.trim() }]} onChange={tab.set} />
-        <If when={tab() !== "loose"}>
-          <Each of={COMMON} key={(one) => one.key}>{(one) => <FilterChip text={one().text} icon={one().icon} on={canFilter() === one().key} onChange={() => toggleCan(one().key)} />}</Each>
+      <Toolbar />
+      <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
+        <If when={rows().length} else={<Nothing />}>
+          <If when={listing()}><Head /></If>
+          <List each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 62 : 40} accessibilityLabel={t("nav.models")} class="min-h-0 flex-1" contentClass={chosen().length ? "pb-18" : ""}>
+            {(row) => { const kind = computed(() => row()[0] as keyof typeof ROWS); return <Each of={[kind()]} key={(one) => one}>{(one) => { const Line = ROWS[one()]; return <Line name={row().slice(1)} />; }}</Each>; }}
+          </List>
         </If>
+        <FloatBar n={chosen().length} onClear={() => picked.set(new Set())}>
+          <Button variant="ghost" icon="power" text={t("common.enable")} onPress={() => void turn(named(chosen()), true)} />
+          <Button variant="ghost" icon="pause" text={t("common.disable")} onPress={() => void turn(named(chosen()), false)} />
+        </FloatBar>
       </View>
-      <Source />
-      <Custom />
-      <View class="min-h-8 flex-row items-center gap-2">
-        <If when={chosen().length} else={<Label size="xs" tone="muted" text={t("models.only_listed")} />}>
-          <SelectBar n={chosen().length} onClear={() => picked.set([])}>
-          <Button size="sm" icon="check" text={t("common.enable")} onPress={() => void turn(named(chosen()), true)} />
-          <Button size="sm" icon="pause" text={t("common.disable")} onPress={() => void turn(named(chosen()), false)} />
-          </SelectBar>
-        </If>
-      </View>
-      <If when={tab() !== "loose"} else={
-        <If when={loose().length} else={<Empty icon="ok" title={query() ? t("models.no_alias_match") : t("models.all_sorted")} />}>
-          <View class="overflow-hidden rounded-lg border border-border bg-card"><Each of={loose()} key={(one) => one.model}>{(one) => <Stray one={one()} />}</Each></View>
-        </If>
-      }>
-        <If when={vendors().length} else={<Empty icon="models" title={rows().length ? t("models.no_match") : t("models.empty")} text={rows().length ? undefined : data()?.unnamed.length ? t("models.loose_hint") : t("models.empty_hint")}><If when={rows().length}><Clear /></If></Empty>}>
-          <View class="overflow-hidden rounded-lg border border-border bg-card">
-            <If when={!compact()}>
-              <View class="min-h-9 flex-row items-center gap-2 border-b border-border bg-head px-3">
-                <View class="w-4" />
-                <PriceHeads first={t("common.model")} marks>
-                  <If when={wide()}>
-                    <View class="w-24 items-center"><Label size="xs" tone="muted" text={t("models.abilities")} /></View>
-                    <View class="w-14 items-end"><Label size="xs" tone="muted" text={t("models.context")} /></View>
-                  </If>
-                </PriceHeads>
-                <View class="w-12" />
-              </View>
-            </If>
-            <Each of={vendors()} key={(vendor) => vendor}>{(vendor) => <Group vendor={vendor()} />}</Each>
-          </View>
-        </If>
-      </If>
       <Detail />
       <Add />
+      <New />
       <Confirm open={!!confirming()} onClose={() => confirming.set(null)} title={t("models.new_prices")} text={t("models.new_prices_text", { n: confirming()?.length ?? 0 })} action={t("models.use_new")} onConfirm={() => { void accept(confirming()!); confirming.set(null); }} />
     </If>
   );
