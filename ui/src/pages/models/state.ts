@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { signal } from "nsh";
-import { acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type Prices, refreshPrices, type Target, why } from "../../api";
+import { type Ability, acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type Prices, refreshPrices, type Target, why } from "../../api";
 import { toast } from "../../ui";
 
 export const data = signal<ModelsState | null>(null);
@@ -9,6 +9,8 @@ export const problem = signal("");
 /** 价格单独失败不挡住列表：价格插件可能关着。 */
 export const priceProblem = signal("");
 export const pulling = signal(false);
+/** 只看有这个能力的模型。 */
+export const canFilter = signal<Ability | "think" | null>(null);
 export const picked = signal<string[]>([]);
 export const opened = signal<string | null>(null);
 

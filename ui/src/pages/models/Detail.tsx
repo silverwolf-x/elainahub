@@ -3,6 +3,7 @@ import { cleanup, effect, signal, untracked, View } from "nsh";
 import { type Member, type Official, previewNames, tryModel, say, why } from "../../api";
 import * as T from "../../text";
 import { Button, Drawer, Label, Pill, StateMark, TextField } from "../../ui";
+import { AboutSection } from "./about";
 import { PriceHeads, Prices, rateName, vendorName } from "./cells";
 import { Targets } from "./Route";
 import { custom, data, opened, prices, reroute, setPattern, split } from "./state";
@@ -82,6 +83,8 @@ function Body(props: { one: Official }) {
           <If when={rates().some((row) => row.rate.write_1h !== undefined)}><Label size="xs" tone="muted" text={t("models.write_1h", { price: price()!.write_1h ?? "–" })} /></If>
         </View>
       </If>
+      <Title text={t("models.abilities")} note={t("models.about_source")} />
+      <If when={props.one.about} else={<Label tone="muted" text={t("models.about_none")} />}>{(about) => <AboutSection about={about()} />}</If>
       <Title text={t("models.rule")} note={t("models.rule_note")} />
       <View class="flex-row items-center gap-2">
         <TextField class="flex-1" mono label={t("models.rule_of", { name: props.one.official })} value={draft()} invalid={!!wrong()} onChange={draft.set} />

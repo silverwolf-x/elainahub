@@ -32,11 +32,11 @@ export function useLanguage(code: string) {
   Storage.setItem("language", next).catch((error) => console.warn("language", error));
 }
 
-export const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
+export const why = (error: unknown) => (error instanceof Failure && error.said ? say(error.said) : error instanceof Error ? error.message : String(error));
 
 /** 服务器说不行，或者连不上。message 可以直接给人看。 */
 export class Failure extends Error {
-  constructor(message: string, readonly code: string, readonly status: number) { super(message); }
+  constructor(message: string, readonly code: string, readonly status: number, readonly said?: Said) { super(message); }
 }
 
 const KEY = "admin-token";
@@ -97,7 +97,7 @@ export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path:
   }
   if (status >= 200 && status < 300) return data as T;
   if (status === 403 && data?.error?.code === "forbidden" && token === adminToken()) locked.set(true);
-  throw new Failure(data?.error?.say ? say(data.error.say) : t("api.failed", { status }), data?.error?.code ?? "http", status);
+  throw new Failure(data?.error?.say ? say(data.error.say) : t("api.failed", { status }), data?.error?.code ?? "http", status, data?.error?.say);
 }
 
 const escape = (part: string) => part.replaceAll("~", "~0").replaceAll("/", "~1");
@@ -265,7 +265,10 @@ export function followLanguage() {
 // ---- 模型名和价格，形状照 src/admin/state.rs 的 names() 和 plugins/ft-cost
 /** effort 是从名字里拆出来的强度。 */
 export interface Member { channel_id: number; model: string; effort: string | null }
-export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[] }
+export type Ability = "vision" | "pdf" | "audio_in" | "audio_out" | "video_in" | "image_out" | "tools" | "parallel_tools" | "tool_choice" | "schema" | "web_search" | "cache" | "computer";
+/** 价表对这个模型的说明。can 只列价表写 true 的；efforts 从低到高，空的是会思考但没写档位。 */
+export interface About { context: number | null; output: number | null; can: Ability[]; efforts: string[]; thinks: "no" | "yes" | "always" | "default" | null; effort: string | null; retires: string | null }
+export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[]; about: About | null }
 export interface Loose { model: string; channel_ids: number[]; enabled: boolean; unsplit: boolean }
 /** 配置里的 [[model]]：别名和分组，targets 前面的先用。 */
 export interface Target { upstream: number; model: string }
@@ -367,7 +370,7 @@ export type UsageBy = "hour" | "model" | "hour_model" | "upstream" | "account" |
 export interface UsageRow {
   /** 小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
-  requests: number; errors: number; usage: Usage;
+  requests: number; errors: number; probes: number; usage: Usage;
   ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null;
 }
 /** 从 from 到 to（不含，默认到现在），按整点算。 */

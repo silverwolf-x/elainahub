@@ -2,14 +2,17 @@ import { t } from "nsh/i18n";
 import { cleanup, computed, signal, View, windowSize } from "nsh";
 import { say, listen, type Loose, type Official } from "../api";
 import * as T from "../text";
-import { Amount, Button, Card, Checkbox, Confirm, Dialog, Empty, Field, Label, pickAll, Pill, PressArea, SearchField, Segmented, Select, SelectBar, StateMark, Switch, TextField } from "../ui";
+import { Amount, Button, Card, Checkbox, Confirm, Dialog, Empty, Field, FilterChip, Label, pickAll, Pill, PressArea, SearchField, Segmented, Select, SelectBar, StateMark, Switch, TextField } from "../ui";
+import { able, Caps, COMMON, Context, toggleCan } from "./models/about";
 import { KEYS, marks, Marks, PriceHeads, Prices, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { Custom } from "./models/Route";
-import { accept, change, data, loadPrices, opened, picked, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
+import { accept, canFilter, change, data, loadPrices, opened, picked, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
 
 type Tab = "all" | "on" | "off" | "loose";
 const narrow = () => windowSize().width < 760;
+/** 能力和上下文单独成列要这么宽，窄了挪到名字下面。 */
+const wide = () => windowSize().width >= 1200;
 const query = signal("");
 const tab = signal<Tab>("all");
 const adding = signal(false);
@@ -27,7 +30,7 @@ const rows = () => data()?.names ?? [];
 const rule = (name: string) => literal(name).replace(/(?<!\d)-|-(?!\d)/g, "-?");
 const targets = computed(() => [...new Set([...rows().map((one) => one.official), ...Object.keys(prices()?.models ?? {})])].sort().map((value) => ({ value, text: value })));
 const has = (text: string) => text.toLowerCase().includes(query().trim().toLowerCase());
-const shown = computed(() => rows().filter((one) => (has(one.official) || one.members.some((member) => has(member.model))) && (tab() !== "on" || one.enabled) && (tab() !== "off" || !one.enabled)));
+const shown = computed(() => rows().filter((one) => (has(one.official) || one.members.some((member) => has(member.model))) && (tab() !== "on" || one.enabled) && (tab() !== "off" || !one.enabled) && (!canFilter() || able(one.about, canFilter()!))));
 /** 分组一次算完，O(模型数)。 */
 const groups = computed(() => {
   const out = new Map<string, Official[]>();
@@ -52,6 +55,11 @@ const whole = computed(() => Math.max(1, ...rows().flatMap((one) => KEYS.map(([k
 /** 顶栏右边：添加模型。 */
 export const ModelsHead = () => <Button text={t("models.add")} icon="plus" variant="primary" onPress={() => adding.set(true)} />;
 
+const priceName = (field: string) => {
+  const key = KEYS.find((one) => one[0] === field);
+  return key ? t(key[1]) : field;
+};
+
 function Source() {
   const note = () => {
     const now = prices();
@@ -72,7 +80,7 @@ function Source() {
           <Each of={held()} key={(one) => one.name}>
             {(one) => (
               <View class="flex-row items-center gap-2">
-                <Label grow text={`${one().name}: ${one().changes.map((c) => `${c.over ? t("models.long") + " " : ""}${c.week ? t("models.timed") + " " : ""}${KEYS.find((key) => key[0] === c.field)?.[1] ?? c.field} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model")}`} wrap />
+                <Label grow text={`${one().name}: ${one().changes.map((c) => `${c.over ? t("models.long") + " " : ""}${c.week ? t("models.timed") + " " : ""}${priceName(c.field)} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model")}`} wrap />
                 <Button size="sm" text={t("models.use_new")} onPress={() => confirming.set([one().name])} />
               </View>
             )}
@@ -99,16 +107,20 @@ function Row(props: { one: Official }) {
       <View class="flex-row items-center gap-2">
         <Checkbox label={t("models.select", { name: props.one.official })} on={marked().has(props.one.official)} onChange={(on) => pick([props.one.official], on)} />
         {open()}
+        <If when={wide()}><Caps about={props.one.about} /><Context about={props.one.about} /></If>
         <View class="flex-row items-center justify-end gap-1 md:w-28"><Marks list={marks(price())} /></View>
         <If when={!narrow()}>
           <If when={price() || !prices()} else={<View class="w-96 items-end">{none()}</View>}><View class="flex-row"><Prices rate={price()} int={whole()} /></View></If>
         </If>
         <View class="w-12 items-end"><Switch label={t("common.enable_name", { name: props.one.official })} on={props.one.enabled} onChange={(on) => void turn(named([props.one]), on)} /></View>
       </View>
+      <If when={!wide()}>
+        <View class="flex-row items-center gap-2 pl-6"><Caps about={props.one.about} /><Context about={props.one.about} /></View>
+      </If>
       <If when={narrow()}>
         <View class="min-h-5 flex-row flex-wrap items-center pl-6">
           <If when={price()} else={none()}>
-            <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class="w-1/2 flex-row items-center justify-between pr-4"><Label size="xs" tone="muted" text={key()[1]} /><Amount kind="price" digits={3} int={whole()} value={price()?.[key()[0]]} /></View>}</Each>
+            <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class="w-1/2 flex-row items-center justify-between pr-4"><Label size="xs" tone="muted" text={t(key()[1])} /><Amount kind="price" digits={3} int={whole()} value={price()?.[key()[0]]} /></View>}</Each>
           </If>
         </View>
       </If>
@@ -138,7 +150,7 @@ function Stray(props: { one: Loose }) {
   const assign = (official: string | null) => {
     if (!official) return;
     // 价表里有、渠道还没有的官方名不在列表里，规则从默认写法接上。
-    const target = rows().find((one) => one.official === official) ?? { official, vendor: "", pattern: rule(official), builtin: true, changed: false, enabled: true, members: [] };
+    const target = rows().find((one) => one.official === official) ?? { official, vendor: "", pattern: rule(official), builtin: true, changed: false, enabled: true, members: [], about: null };
     void setPattern(target, `${target.pattern}|${literal(props.one.model)}`, t("models.moved_to", { name: official }));
   };
   const flip = (on: boolean) => void change([{ name: props.one.model, field: "enabled", value: on ? null : false }], [{ name: props.one.model, field: "enabled", value: on ? false : null }], on ? t("common.enabled") : t("common.disabled"));
@@ -175,7 +187,7 @@ function Add() {
   );
 }
 
-const Clear = () => <Button text={t("common.clear_filters")} onPress={() => { query.set(""); tab.set("all"); }} />;
+const Clear = () => <Button text={t("common.clear_filters")} onPress={() => { query.set(""); tab.set("all"); canFilter.set(null); }} />;
 
 export function Models() {
   void reload();
@@ -185,7 +197,11 @@ export function Models() {
     <If when={data()} else={<If when={problem()} else={<Empty icon="spin" title={t("models.loading")} />}><Empty icon="warn" title={t("models.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { void reload(); void loadPrices(); }} /></Empty></If>}>
       <View class="flex-row flex-wrap items-center gap-2">
         <SearchField class={narrow() ? "w-full" : "w-64"} value={query()} placeholder={t("models.find")} onChange={query.set} />
-        <Segmented label={t("models.which")} value={tab()} options={[{ value: "all", get text() { return t("common.all"); } }, { value: "on", get text() { return t("models.on"); } }, { value: "off", get text() { return t("models.off"); } }, { value: "loose", text: `${t("models.loose")} ${data()?.unnamed.length || ""}`.trim() }]} onChange={tab.set} />      </View>
+        <Segmented label={t("models.which")} value={tab()} options={[{ value: "all", get text() { return t("common.all"); } }, { value: "on", get text() { return t("models.on"); } }, { value: "off", get text() { return t("models.off"); } }, { value: "loose", text: `${t("models.loose")} ${data()?.unnamed.length || ""}`.trim() }]} onChange={tab.set} />
+        <If when={tab() !== "loose"}>
+          <Each of={COMMON} key={(one) => one.key}>{(one) => <FilterChip text={one().text} icon={one().icon} on={canFilter() === one().key} onChange={() => toggleCan(one().key)} />}</Each>
+        </If>
+      </View>
       <Source />
       <Custom />
       <View class="min-h-8 flex-row items-center gap-2">
@@ -206,7 +222,12 @@ export function Models() {
             <If when={!narrow()}>
               <View class="min-h-9 flex-row items-center gap-2 border-b border-border bg-head px-3">
                 <View class="w-4" />
-                <PriceHeads first={t("common.model")} marks />
+                <PriceHeads first={t("common.model")} marks>
+                  <If when={wide()}>
+                    <View class="w-24 items-center"><Label size="xs" tone="muted" text={t("models.abilities")} /></View>
+                    <View class="w-14 items-end"><Label size="xs" tone="muted" text={t("models.context")} tip={t("models.context_tip")} /></View>
+                  </If>
+                </PriceHeads>
                 <View class="w-12" />
               </View>
             </If>

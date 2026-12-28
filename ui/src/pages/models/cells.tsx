@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { Text, View } from "nsh";
+import { type JSX, Text, View } from "nsh";
 import type { PriceEntry, Rate } from "../../api";
 import * as T from "../../text";
 import { Amount, Label, Pill, type PillSpec } from "../../ui";
@@ -33,10 +33,11 @@ export function Prices(props: { rate: Rate | undefined; int: number }) {
     </Each>
   );
 }
-export function PriceHeads(props: { first: string; marks?: boolean }) {
+export function PriceHeads(props: { first: string; marks?: boolean; children?: JSX.Element }) {
   return (
     <>
       <Text class="min-w-0 flex-1 text-xs text-muted-foreground">{props.first}</Text>
+      {props.children}
       <If when={props.marks}><View class="w-28" /></If>
       <View class="flex-row">
         <Each of={KEYS} key={(one) => one[0]}>{(one) => <View class="w-20 items-end md:w-24"><Label size="xs" tone="muted" text={t(one()[1])} tip={t("models.price_note")} /></View>}</Each>
