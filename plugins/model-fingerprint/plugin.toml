@@ -1,0 +1,36 @@
+id = "model-fingerprint"
+version = "0.1.0"
+order = 1035
+group = "detect"
+default = true
+name = { zh = "模型指纹", en = "Model fingerprint" }
+about = { zh = "让上游随机报数，看数字分布最像哪个模型。", en = "Asks for random numbers and finds the model whose choices look closest." }
+off = { zh = "“测试”不再测模型指纹", en = "Test no longer checks the model fingerprint" }
+spends = true
+
+[[table]]
+columns = ["time_ms int", "channel int", "account int", "model text", "valid int", "first text", "ranking text"]
+keep_days = 180
+
+# 两个动作只给测试接口用。写成概览的按钮，页面上不会出现。
+[[action]]
+id = "prompts"
+slot = "overview"
+label = { zh = "出题", en = "Prompts" }
+
+[[action]]
+id = "score"
+slot = "overview"
+label = { zh = "打分", en = "Score" }
+
+[[view]]
+slot = "account"
+label = { zh = "模型指纹（只在参考库的模型里比，不能单独证明掺假）", en = "Model fingerprint (compared only with the reference models, not proof on its own)" }
+sql = "SELECT time_ms AS time, model, first, valid, ranking FROM ft_model_fingerprint WHERE account = ?1 ORDER BY time_ms DESC LIMIT 20"
+columns = [
+    { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
+    { key = "model", kind = "text", label = { zh = "要的模型", en = "Requested model" } },
+    { key = "first", kind = "text", label = { zh = "最像", en = "Closest" } },
+    { key = "valid", kind = "number", label = { zh = "有效样本（共 3 个）", en = "Valid samples (of 3)" } },
+    { key = "ranking", kind = "text", label = { zh = "前三名和分数", en = "Top three with scores" } },
+]

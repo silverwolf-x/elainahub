@@ -6,10 +6,17 @@ name = "elainahub"
 version = "0.1.1"
 edition = "2024"
 license-file = "LICENSE"
-# tests/ 由 src/lib.rs 并进库的测试程序，不各编一个。
+# tests/ 只编成 tests/main.rs 这一个测试程序。
 autotests = false
 
-# 单元测试只在库里，程序不用再编一遍测试版。
+# 测试只走公开接口，库和程序都不另编测试版。
+[lib]
+test = false
+
+[[test]]
+name = "it"
+path = "tests/main.rs"
+
 [[bin]]
 name = "elainahub"
 path = "src/main.rs"
@@ -22,10 +29,9 @@ default = [
     "agent-claude-code",
     "agent-codex",
     "codex-guard",
+    "model-fingerprint",
     "ft-bodies",
     "ft-cost",
-    "ft-facts",
-    "ft-headers",
     "ft-model-check",
     "ft-scene",
     "ft-turnstate",
@@ -35,10 +41,9 @@ agent-claude-code = ["dep:agent-claude-code"]
 agent-codex = ["dep:agent-codex"]
 bill-check = ["dep:bill-check"]
 codex-guard = ["dep:codex-guard"]
+model-fingerprint = ["dep:model-fingerprint"]
 ft-bodies = ["dep:ft-bodies"]
 ft-cost = ["dep:ft-cost"]
-ft-facts = ["dep:ft-facts"]
-ft-headers = ["dep:ft-headers"]
 ft-model-check = ["dep:ft-model-check"]
 ft-scene = ["dep:ft-scene"]
 ft-turnstate = ["dep:ft-turnstate"]
@@ -54,12 +59,11 @@ base64 = "0.23"
 bill-check = { path = "plugins/bill-check", optional = true }
 bytes = "1"
 codex-guard = { path = "plugins/codex-guard", optional = true }
+model-fingerprint = { path = "plugins/model-fingerprint", optional = true }
 elaina-plugin = { path = "sdk", features = ["clock"] }
 flate2 = "1"
 ft-bodies = { path = "plugins/ft-bodies", optional = true }
 ft-cost = { path = "plugins/ft-cost", optional = true }
-ft-facts = { path = "plugins/ft-facts", optional = true }
-ft-headers = { path = "plugins/ft-headers", optional = true }
 ft-model-check = { path = "plugins/ft-model-check", optional = true }
 ft-scene = { path = "plugins/ft-scene", optional = true }
 ft-turnstate = { path = "plugins/ft-turnstate", optional = true }

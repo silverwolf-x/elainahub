@@ -62,7 +62,7 @@
 //! slot = "request"            # request account channel compare overview page。compare 的前几列要有 channel_id、account_id、model
 //! sql = "SELECT model FROM ft_foo WHERE request = ?1"     # ?1 是请求、渠道或账号编号，?2 是起始时间（毫秒），?3 是本机时间比 UTC 早多少毫秒
 //! columns = [{ key = "model", kind = "text", label = { zh = "模型", en = "Model" } }]
-//! needs = ["ft-facts"]        # 读了谁的表。没开时界面说明，不执行
+//! needs = ["ft-cost"]         # 读了谁的表。没开时界面说明，不执行
 //!
 //! [[action]]
 //! id = "check"

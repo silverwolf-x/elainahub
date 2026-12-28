@@ -147,8 +147,7 @@ impl Out {
     /// `request` 是 JSON：`{channel, account, model, path, body, headers}`。`account` 是 0 时用渠道的第一个可用账号。
     /// `path` 是 `/v1` 之后的部分，例如 `/responses`；不是推理路径时拼在渠道地址后面。`body` 是 null 时发 GET，
     /// 是字符串时原样发送它的字节，别的会重新排版，也会补上 `model`。`headers` 是对象，可省略；
-    /// 里面有凭据、代理或连接层的头时整个请求被拒绝。推理请求会记进请求日志，写明是哪个插件发的；
-    /// 重放别的请求时用 `replay_of` 写上它的编号，可省略。
+    /// 里面有凭据、代理或连接层的头时整个请求被拒绝。推理请求会记进请求日志，写明是哪个插件发的。
     pub fn send(&self, tag: &str, request: &str) {
         self.put(op::SEND, 0, tag.into(), request.into());
     }
