@@ -464,7 +464,7 @@ impl Instance {
         sink: &mut Sink,
         timed: bool,
         hot: bool,
-        run: impl FnOnce(This, *const Out) -> u8,
+        run: impl FnOnce(This, &Out) -> u8,
     ) -> Result<u8, String> {
         self.calls.fetch_add(1, Relaxed);
         let started = timed.then(Instant::now);

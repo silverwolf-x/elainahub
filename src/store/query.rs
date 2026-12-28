@@ -297,7 +297,7 @@ fn usage_rows(
         no_detail: sums.no_detail,
         usage: sums.usage,
         ttft_ms: mean(sums.ttft_sum, sums.ttft_n),
-        tokens_per_s: (sums.gen_ms > 0).then(|| sums.gen_tokens as f64 * 1000.0 / sums.gen_ms as f64),
+        tokens_per_s: (sums.gen_ms > 0).then_some(sums.gen_tokens as f64 * 1000.0 / sums.gen_ms as f64),
         gw_us: mean(sums.gw_sum, sums.gw_n),
         ..UsageRow::default()
     };
