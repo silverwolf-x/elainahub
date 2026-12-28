@@ -132,25 +132,19 @@ pub(crate) async fn watch_balances(app: Arc<App>) {
     }
 }
 
-/// 按 `Pool::usage_due` 查登录账号的官方用量，同时最多 4 个。
+/// 按 `Pool::usage_due` 查登录账号的官方用量。
 pub(crate) async fn watch_usage(app: Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
-        for batch in app.pool.usage_due(crate::now_ms()).chunks(BALANCES) {
-            let mut reads = JoinSet::new();
-            for &id in batch {
-                let app = app.clone();
-                // 失败原因记在账号上。
-                reads.spawn(async move { app.pool.usage(id).await });
-            }
-            while let Some(done) = reads.join_next().await {
-                if let Err(e) = done {
-                    app.notices.raise(
-                        "error",
-                        "usage",
-                        Said::new("notice.usage_task").with("detail", e.to_string()),
-                    );
-                }
+        let mut reads = JoinSet::new();
+        for id in app.pool.usage_due(crate::now_ms()) {
+            let app = app.clone();
+            // 失败原因记在账号上。
+            reads.spawn(async move { app.pool.limits(&app, id).await });
+        }
+        while let Some(done) = reads.join_next().await {
+            if let Err(e) = done {
+                app.notices.raise("error", "usage", Said::new("notice.usage_task").with("detail", e.to_string()));
             }
         }
     }

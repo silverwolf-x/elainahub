@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockRea
 use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde_json::Value;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::accounts::balance::Balance;
 use crate::channels::discover::{self, AuthHeader};
@@ -390,6 +390,11 @@ impl Account {
     /// `claude setup-token` 生成的令牌：按 OAuth 发送，没有刷新令牌。
     fn long_lived(&self) -> bool {
         matches!(&read(&self.live).secret, Some(Secret::OAuth(t)) if t.refresh.is_empty())
+    }
+
+    /// Claude 的长期令牌没有用量接口，额度只写在回答的头里。
+    fn limits_in_headers(&self) -> bool {
+        self.kind == AccountKind::Claude && self.long_lived()
     }
 
     /// 停用的原因。
@@ -873,24 +878,26 @@ impl Pool {
     }
 
     /// 到时间该查官方用量的登录账号：没查过的、窗口刚重置的马上查；用过的 10 分钟一次，空闲的 30 分钟一次；
-    /// 停用的不查；连续失败逐次加倍，最长 6 小时。O(账号数)，不在请求路径上。
+    /// 停用的不查；连续失败逐次加倍，最长 6 小时。长期令牌查一次要发一句话，还会开始一个新的 5 小时窗口，
+    /// 所以只在什么都不知道时查一次，之后靠真实请求的响应头和手动刷新。O(账号数)，不在请求路径上。
     pub(crate) fn usage_due(&self, now_ms: i64) -> Vec<u32> {
         let accounts = read(&self.0.accounts);
         let due = accounts.values().filter(|a| {
             if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude)
                 || !a.active.load(Relaxed)
                 || a.stopped.load(Relaxed)
-                || a.long_lived()
             {
                 return false;
             }
+            let once = a.limits_in_headers();
             let s = a.state();
             let checked = s.usage_checked_ms;
             if checked == 0 {
-                return true;
+                return !once || s.windows.is_empty();
             }
             let reset = || s.windows.iter().any(|w| w.reset_at_ms > checked && w.reset_at_ms <= now_ms);
             let wait = match s.usage_failed {
+                0 if once => return false,
                 0 if reset() => 0,
                 0 if s.last_used_ms > checked => USAGE_USED_MS,
                 0 => USAGE_IDLE_MS,
@@ -901,9 +908,24 @@ impl Pool {
         due.map(|a| a.id).collect()
     }
 
-    /// 查官方用量接口，更新额度窗口，并记下时间和失败原因。点击、刚登录和定时任务调用。
+    /// 查登录账号的额度，不管它有没有用量接口。点击、刚登录和定时任务调用，合起来同时最多查 4 个，其余排队。
+    pub(crate) async fn limits(&self, app: &Arc<App>, id: u32) -> Result<(), Said> {
+        static SLOTS: Semaphore = Semaphore::const_new(4);
+        let _slot = SLOTS.acquire().await.expect("从不关闭");
+        if self.find(id)?.limits_in_headers() {
+            let done = self.ask_hi(app, id).await;
+            return self.checked(id, done);
+        }
+        self.usage(id).await
+    }
+
+    /// 查官方用量接口，更新额度窗口，并记下时间和失败原因。
     pub async fn usage(&self, id: u32) -> Result<(), Said> {
         let done = self.ask_usage(id).await;
+        self.checked(id, done)
+    }
+
+    fn checked(&self, id: u32, done: Result<(), Said>) -> Result<(), Said> {
         if let Some(a) = self.get(id) {
             let mut state = a.state();
             state.usage_checked_ms = now_ms();
@@ -922,9 +944,6 @@ impl Pool {
         let a = self.find(id)?;
         if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
             return Err(Said::new("login.usage_only"));
-        }
-        if a.long_lived() {
-            return Err(Said::new("login.usage_setup_token"));
         }
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
         let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
@@ -949,6 +968,37 @@ impl Pool {
                 Err((_, why)) => return Err(why),
             }
         }
+    }
+
+    /// 用最便宜的官方型号发一句 hi，最多回 1 个 token，从回答的头里读额度。照样记账。
+    /// 被限流的回答也带着额度，读得到就算查到了。
+    async fn ask_hi(&self, app: &Arc<App>, id: u32) -> Result<(), Said> {
+        let a = self.find(id)?;
+        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
+        let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
+        let names = discover::preset("anthropic").map(|p| p.login_names.as_slice()).unwrap_or_default();
+        let model = names.iter().find(|name| name.contains("haiku")).ok_or_else(|| Said::new("login.usage_none"))?;
+        let prefix = oauth::official(a.kind, Protocol::Messages).ok_or_else(|| Said::new("login.usage_none"))?;
+        let auth = self.auth(&a).await?;
+        let payer = Payer::of(app, Origin::Probe, &channel, id);
+        let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
+        let to = (Protocol::Messages, &*prefix, model.as_str());
+        let reply = discover::ask(&payer, &client, to, ("hi", 1), None, None, &apply).await.sent.map_err(|f| f.message)?;
+        let (windows, bad) = quota::read(&reply.headers, now_ms());
+        if !windows.is_empty() {
+            self.0.revive(&a);
+            a.windows(windows, bad, now_ms());
+            return Ok(());
+        }
+        if reply.status == 401 {
+            // 不能刷新的令牌失效了：停用账号，说清要重新生成。
+            self.renew(&a, auth.version).await?;
+        }
+        Err(if reply.ok() {
+            Said::new("login.usage_unknown")
+        } else {
+            Said::new("login.usage_refused").with("why", reply.describe(""))
+        })
     }
 
     /// 订阅到期和重置券。查不到的保留旧值，原因显示在账号的提醒里。
@@ -1031,7 +1081,7 @@ impl Pool {
         match a.kind {
             AccountKind::ClientLogin => Err(Said::new("login.client_untestable")),
             AccountKind::Codex | AccountKind::Claude => {
-                self.usage(id).await?;
+                self.limits(app, id).await?;
                 let windows = a.state().windows.clone();
                 let used = windows.iter().map(|w| {
                     Said::new("login.window_used").with("window", w.label.as_str()).with("n", w.used_permille / 10)
@@ -1061,15 +1111,14 @@ impl Pool {
     pub(crate) fn tested(&self, a: &Account, prefix: &str, model: &str, reply: &discover::Reply) {
         let gate = self.gate(a.channel, &prefix.into());
         let job = Job { model, op: elaina_plugin::operation::GENERATE, login: 0 };
-        let headers = HeaderMap::new();
         if reply.ok() {
             self.0.revive(a);
-            self.succeed(a, &gate, &job, &headers);
+            self.succeed(a, &gate, &job, &reply.headers);
         } else if matches!(reply.status, 401 | 402 | 403 | 429) {
             let now_ms = now_ms();
             let decision = rules::classify(&rules::Seen {
                 status: reply.status,
-                headers: &headers,
+                headers: &reply.headers,
                 body: &reply.body,
                 lost: None,
                 op: job.op,

@@ -1,6 +1,6 @@
 //! 上游 WebSocket（Codex 的 Responses）的客户端一侧，见 docs/plans/96-websocket.md。
 //! 收到的消息边收边改写成 SSE 的 `data:` 事件，转换和记账照旧。时间 O(收发字节)，空间 O(一次读取)。
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -19,6 +19,7 @@ use hyper::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE};
 use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, timeout};
 
@@ -100,13 +101,13 @@ pub(crate) async fn open(client: &HttpClient, mut request: Request<SendBody>) ->
 }
 
 /// HTTP 的请求体改成一条 `response.create` 消息。不是 JSON 对象返回 `None`。
+/// 只动最外层的键，里面的原文照抄：大整数不变，工具参数的键也不换次序。
 pub(crate) fn create(body: &[u8]) -> Option<Vec<u8>> {
-    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let object = value.as_object_mut()?;
-    object.remove("stream");
-    object.remove("background");
-    object.insert("type".to_owned(), "response.create".into());
-    serde_json::to_vec(&value).ok()
+    let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
+    all.remove("stream");
+    all.remove("background");
+    all.insert("type".to_owned(), RawValue::from_string(r#""response.create""#.to_owned()).ok()?);
+    serde_json::to_vec(&all).ok()
 }
 
 /// 组一个客户端帧：不分片，必须掩码。

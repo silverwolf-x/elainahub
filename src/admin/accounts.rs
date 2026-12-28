@@ -461,7 +461,7 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
         tokio::spawn(async move {
             // 查不到额度不影响使用，原因放在横幅里。
             let code = format!("usage.{id}");
-            match app.pool.usage(id).await {
+            match app.pool.limits(&app, id).await {
                 Ok(()) => app.notices.clear(&code),
                 Err(why) => app.notices.raise(
                     "info",
@@ -522,7 +522,7 @@ pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
         "test" => app.pool.test(app, id).await.map(Some),
         "reset-credit" => app.pool.use_reset_credit(id).await.map(Some),
         "refresh" => app.pool.refresh(id).await.map(|()| Some(Said::new("login.refreshed"))),
-        _ => app.pool.usage(id).await.map(|()| Some(Said::new("login.usage_updated"))),
+        _ => app.pool.limits(app, id).await.map(|()| Some(Said::new("login.usage_updated"))),
     };
     message.map(|message| json!({ "message": message })).map_err(Failure::upstream)
 }

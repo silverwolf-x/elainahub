@@ -212,6 +212,7 @@ pub fn classify(status: u16, content_type: &str, body: &[u8]) -> Verdict {
 pub(crate) struct Reply {
     pub(crate) status: u16,
     content_type: String,
+    pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
     truncated: bool,
     latency_ms: u32,
@@ -247,7 +248,14 @@ impl Reply {
         match message {
             Some(m) => {
                 let shown = if key.is_empty() { m } else { m.replace(key, "***") };
-                let short: String = shown.chars().take(80).collect();
+                let mut short: String = shown.chars().take(80).collect();
+                // 密钥可能正好跨在截断处，剩半截就遮不住了，所以截断处的半个词不要。
+                if short.len() < shown.len() {
+                    short.truncate(short.trim_end_matches(|c: char| c.is_ascii_graphic()).len());
+                }
+                if short.is_empty() {
+                    return self.brief();
+                }
                 Said::new("detect.http_said").with("status", self.status).with("detail", short)
             }
             None => self.brief(),
@@ -289,7 +297,8 @@ pub(crate) async fn exchange(
         return Err(Failure { connect: got.unreachable, proxy: got.proxy, message });
     }
     let content_type = got.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-    Ok(Reply { status: got.status, content_type, body: got.body, truncated: !got.whole, latency_ms: got.head_ms })
+    let (truncated, latency_ms) = (!got.whole, got.head_ms);
+    Ok(Reply { status: got.status, content_type, headers: got.headers, body: got.body, truncated, latency_ms })
 }
 
 /// 密钥已经在 `discover` 开头查过，都能放进请求头。

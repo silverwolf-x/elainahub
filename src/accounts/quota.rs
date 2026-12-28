@@ -1,6 +1,6 @@
-//! 上游在响应头里自报的额度窗口。时间 O(1)，头的个数固定。
+//! 上游在响应头里自报的额度窗口。时间 O(头数)。
 use hyper::HeaderMap;
-use hyper::header::HeaderName;
+use hyper::header::{HeaderName, HeaderValue};
 
 use crate::types::QuotaWindow;
 
@@ -8,11 +8,8 @@ const fn name(text: &'static str) -> HeaderName {
     HeaderName::from_static(text)
 }
 
-/// 标签、已用（0 到 1 的小数）、重置时间（Unix 秒）。
-static CLAUDE: [(&str, HeaderName, HeaderName); 2] = [
-    ("5h", name("anthropic-ratelimit-unified-5h-utilization"), name("anthropic-ratelimit-unified-5h-reset")),
-    ("7d", name("anthropic-ratelimit-unified-7d-utilization"), name("anthropic-ratelimit-unified-7d-reset")),
-];
+/// Claude 每个窗口一组头：`…-5h-utilization`（0 到 1 的小数）和 `…-5h-reset`（Unix 秒）。
+const CLAUDE: &str = "anthropic-ratelimit-unified-";
 /// 名字、已用（百分数）、窗口长度（分钟）、重置时间（Unix 秒）。
 static CODEX: [(&str, HeaderName, HeaderName, HeaderName); 2] = [
     (
@@ -69,10 +66,14 @@ pub(super) fn read(headers: &HeaderMap, now_ms: i64) -> (Vec<QuotaWindow>, u32) 
         };
         windows.push(QuotaWindow { label, used_permille, reset_at_ms, seen_at_ms: now_ms });
     };
-    for (label, used, reset) in &CLAUDE {
-        if let Some(value) = text(used) {
-            push((*label).to_owned(), value, 1.0, text(reset));
-        }
+    for (name, used) in headers {
+        let window = name.as_str().strip_prefix(CLAUDE).and_then(|rest| rest.strip_suffix("-utilization"));
+        // 只认时间窗口。`overage` 这类不是窗口，不能参与选路。
+        let Some(window) = window.filter(|w| w.starts_with(|c: char| c.is_ascii_digit())) else { continue };
+        let reset = headers.get(format!("{CLAUDE}{window}-reset"));
+        let plain = |v: &HeaderValue| v.to_str().unwrap_or_default().trim().to_owned();
+        // 只算某个模型的窗口叫 `7d_oi`，标签里换成空格，和用量接口的写法一样。
+        push(window.replace('_', " "), &plain(used), 1.0, reset.map(plain).as_deref());
     }
     for (name, used, minutes, reset) in &CODEX {
         if let Some(value) = text(used) {
