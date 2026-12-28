@@ -182,17 +182,14 @@ function Balance() {
   );
 }
 
-/** 总留两行的高度，请求来来去去下面的不跳。 */
+/** 固定在底部按钮上面，内容再多也看得见。闲着只占一行，来了请求往上长，上面的不跳。 */
 function Running() {
   const list = computed(() => [...flying().values()].filter((one) => !one.ended).sort((a, b) => b.since - a.since));
   return (
-    <Part icon={list().length ? "spin" : "ok"} title={list().length ? `${t("requests.running")} ${list().length}` : t("requests.running")} rest={list().length - 2} page="requests">
-      <View class="h-16">
-        <Each of={list().slice(0, 2)} key={(one) => one.row.id}>
-          {(one) => <Line label={one().row.model} page="requests"><Brand name={modelBrand(one().row.model)} /><Label grow text={one().row.model} /><View class="max-w-28 min-w-0"><Label size="xs" tone="muted" text={one().row.channel} /></View><Text class="w-11 text-right text-xs tabular-nums text-foreground">{`${Math.max(0, Math.floor((now() - one().since) / 1000))} s`}</Text></Line>}
-        </Each>
-        <If when={!list().length}><View class="h-8 justify-center px-4"><Label size="xs" tone="faint" text={t("panel.idle")} /></View></If>
-      </View>
+    <Part icon={list().length ? "spin" : "ok"} title={list().length ? `${t("requests.running")} ${list().length}` : t("panel.idle")} rest={list().length - 2} page="requests">
+      <Each of={list().slice(0, 2)} key={(one) => one.row.id}>
+        {(one) => <Line label={one().row.model} page="requests"><Brand name={modelBrand(one().row.model)} /><Label grow text={one().row.model} /><View class="max-w-28 min-w-0"><Label size="xs" tone="muted" text={one().row.channel} /></View><Text class="w-11 text-right text-xs tabular-nums text-foreground">{`${Math.max(0, Math.floor((now() - one().since) / 1000))} s`}</Text></Line>}
+      </Each>
     </Part>
   );
 }
@@ -233,11 +230,12 @@ export function Panel() {
             <Numbers sum={data().today} />
             <Hours list={data().hours} />
             <Scroll class="mt-3 min-h-0 flex-1">
-              <If when={phase() === "ready" && !channels().length}><Part icon="channels" title={t("nav.channels")} rest={0} page="channels"><Line label={t("board.go_add")} page="channels/new"><Icon name="plus" size="sm" tone="brand" /><Label tone="brand" text={t("board.go_add")} /></Line></Part></If>
+              <If when={phase() === "ready" && !channels().length}><Part icon="channels" title={t("nav.channels")} rest={0} page="channels"><Line label={t("channels.add")} page="channels/new"><Icon name="plus" size="sm" tone="brand" /><Label tone="brand" text={t("channels.add")} /></Line></Part></If>
               <Trouble />
               <If when={data().failed}>{(row) => <Failed row={row()} />}</If>
-              <Quota /><Balance /><Running />
+              <Quota /><Balance />
             </Scroll>
+            <Running />
           </>
         )}
       </If>

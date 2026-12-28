@@ -16,7 +16,7 @@ export function Quota() {
   return (
     <Card title={t("common.quota")} icon="quota" flush actions={<Label size="xs" tone="muted" text={t("board.used")} />}>
       <Scroll class="h-81">
-        <If when={quotas().length} else={<Empty icon="account" title={t("board.no_accounts")}><Button text={t("board.go_add")} onPress={() => go("channels", "new")} /></Empty>}>
+        <If when={quotas().length} else={<Empty icon="account" title={t("board.no_accounts")}><Button text={t("channels.add")} onPress={() => go("channels", "new")} /></Empty>}>
           <Each of={quotas()} key={(one) => one.id}>
             {(one) => (
               <PressArea accessibilityLabel={one().channel.name} onPress={() => go("channels", String(one().id))} class="w-full flex-row items-center gap-3 border-b border-line px-4 py-2 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
