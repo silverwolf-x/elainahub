@@ -151,8 +151,8 @@ const FLAGS: [(&str, usize); 5] = [
 /// 有任意一个标注时的底：`low`、`medium`、`high`。
 const BASE_EFFORTS: u8 = 0b001_1100;
 
-/// 价表里的 `about`：`[context, output, can, efforts, thinks, effort, retires]`，含义见 `elaina_plugin::About`。
-fn about(raw: &Map<String, Json>) -> Json {
+/// 什么都没写就是 `None`。价表里的 `about`：`[context, output, can, efforts, thinks, effort, retires]`，含义见 `elaina_plugin::About`。
+fn about(raw: &Map<String, Json>) -> Option<Json> {
     let yes = |name: &str| raw.get(name).and_then(Json::as_bool) == Some(true);
     let count = |name: &str| raw.get(name).and_then(Json::as_u64).and_then(|n| u32::try_from(n).ok());
     let level = |v: &Json| v.as_str().and_then(|name| EFFORTS.iter().position(|e| *e == name));
@@ -190,15 +190,12 @@ fn about(raw: &Map<String, Json>) -> Json {
     } else {
         0
     };
-    json!([
-        count("max_input_tokens").unwrap_or(0),
-        count("max_output_tokens").or_else(|| count("max_tokens")).unwrap_or(0),
-        can,
-        efforts,
-        thinks,
-        raw.get("default_reasoning_effort").and_then(level).map_or(0, |at| at + 1),
-        raw.get("deprecation_date").and_then(Json::as_str),
-    ])
+    let context = count("max_input_tokens").unwrap_or(0);
+    let output = count("max_output_tokens").or_else(|| count("max_tokens")).unwrap_or(0);
+    let effort = raw.get("default_reasoning_effort").and_then(level).map_or(0, |at| at + 1);
+    let retires = raw.get("deprecation_date").and_then(Json::as_str);
+    let said = context > 0 || output > 0 || can > 0 || thinks > 0 || effort > 0 || retires.is_some();
+    said.then(|| json!([context, output, can, efforts, thinks, effort, retires]))
 }
 
 /// 门槛和档位。空的档位是标准价，排在最前。
@@ -333,7 +330,7 @@ struct Found {
     plain: bool,
     entry: Json,
     /// 和价格分开放：能力不同不妨碍带日期的写法并到主名字。
-    about: Json,
+    about: Option<Json>,
 }
 
 /// 要收的型号。`today` 是 `2026-12-28`。
@@ -450,7 +447,9 @@ pub fn convert(text: &str, today: &str, updated: &str) -> Result<String, Why> {
         }
         let mut entry = one.entry.clone();
         entry["vendor"] = one.vendor.into();
-        entry["about"] = one.about.clone();
+        if let Some(about) = &one.about {
+            entry["about"] = about.clone();
+        }
         models.insert(one.name.clone(), entry);
     }
     if models.contains_key(FLASH) {

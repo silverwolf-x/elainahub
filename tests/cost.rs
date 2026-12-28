@@ -271,11 +271,12 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     // 最后那份还存着。用户确认了千倍价，就用它，重启也不变回去。
     let gateway = start();
     let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
-    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、低谷时段、分段价。
+    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、低谷时段、分段价、下线日期。
     let want = json!({
         "gpt-99": {
             "vendor": "openai", "in": 5.0, "write": 6.25, "out": 30.0,
-            "more": [{"tier": "priority", "over": 272_000, "in": 20.0, "out": 90.0}]
+            "more": [{"tier": "priority", "over": 272_000, "in": 20.0, "out": 90.0}],
+            "about": [0, 0, 0, 0, 0, 0, "2999-01-01"]
         },
         "claude-opus-99": {
             "vendor": "anthropic", "in": 4.0, "write": 5.0, "write_1h": 8.0, "out": 20.0,
