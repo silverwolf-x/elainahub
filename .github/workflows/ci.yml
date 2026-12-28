@@ -8,13 +8,9 @@ on:
     branches: [dev, main]
     tags: ["v*"]
     # 只有依赖或编译环境变了才重存缓存。标签推送不受路径过滤影响。
-    paths: ["**/Cargo.toml", ".cargo/**", ".github/workflows/ci.yml", ".github/scripts/check.sh", ".github/scripts/toolchain.sh"]
+    paths: ["**/Cargo.toml", ".cargo/**", ".github/workflows/ci.yml", ".github/scripts/check.sh"]
+  # 手动补存缓存，在 dev 或 main 上跑。新的 Rust 稳定版出来后各跑一次。
   workflow_dispatch:
-    inputs:
-      refresh:
-        description: 换成最新的工具链和依赖，从头编。只在发新版之前或修安全漏洞时用，在 main 上跑
-        type: boolean
-        default: false
 
 # dev、main 上的运行各自排队，后一个接着前一个存的缓存编。同一个 PR 的旧运行取消。
 concurrency:
@@ -34,76 +30,50 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
+      contents: read
       pull-requests: read
     env: &env
       CARGO_TERM_COLOR: always
-      CARGO_HOME: D:\cargo
-      CARGO_INCREMENTAL: "1"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
       # 编译警告判为失败。不用 RUSTFLAGS，它会盖掉 .cargo/config.toml。
       CARGO_BUILD_WARNINGS: deny
-      REFRESH: ${{ inputs.refresh || false }}
-      SAVE: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' }}
     steps:
-      # dev 和 main 只收功能，规则见 AGENTS.md。
-      - name: What changed
+      # 一个文件要匹配某条正向规则、又不匹配任何 ! 规则才算数。改名的文件新旧路径都算。
+      - uses: dorny/paths-filter@v4
         id: changes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FILES: repos/${{ github.repository }}/pulls/${{ github.event.number }}/files
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            code: ['**', '!docs/**', '!**/*.md']
+            rust: ['**', '!ui/**', '!docs/**', '!**/*.md']
+            ui: ['ui/**', '.github/workflows/ci.yml', '.github/scripts/ui.sh']
+      # dev 和 main 只收功能，规则见 AGENTS.md。
+      - if: steps.changes.outputs.code == 'false'
         run: |
-          set -euo pipefail
-          gh api --paginate "$FILES" --jq '.[] | .filename, .previous_filename // empty' > "$RUNNER_TEMP/files.txt"
-          if ! grep -qvE '^docs/|\.md$' "$RUNNER_TEMP/files.txt"; then
-            echo "::error::这个 PR 只改了文档。把它并进相关的功能 PR，不单独合并。"
-            exit 1
-          fi
-          # 只改 ui/ 和文档就不碰 Rust；改了 ui/ 或打包方法才打包界面。
-          rust=false
-          ui=false
-          if grep -qvE '^(ui|docs)/|\.md$' "$RUNNER_TEMP/files.txt"; then rust=true; fi
-          if grep -qE '^ui/|^\.github/(workflows/ci\.yml|scripts/ui\.sh)$' "$RUNNER_TEMP/files.txt"; then ui=true; fi
-          printf 'rust=%s\nui=%s\n' "$rust" "$ui" | tee -a "$GITHUB_OUTPUT"
+          echo "::error::这个 PR 只改了文档。把它并进相关的功能 PR，不单独合并。"
+          exit 1
       # 下面的步骤别的任务也用，那里没有 changes，条件自然成立。
-      # target/ 用绝对路径，恢复缓存和检出可以同时进行。
-      - &cache
-        name: Restore the last build
-        if: steps.changes.outputs.rust != 'false'
-        id: cache
-        background: true
-        uses: actions/cache/restore@v6
-        with:
-          key: target-
-          restore-keys: target-
-          path: &target |
-            ${{ github.workspace }}\target
-            D:\cargo\registry
-      - &rust
-        name: Restore the toolchain
-        if: steps.changes.outputs.rust != 'false'
-        id: rust
-        background: true
-        uses: actions/cache/restore@v6
-        with:
-          key: stable-
-          restore-keys: stable-
-          path: D:\rust
-      # actions/checkout 在 Windows 上要 5 到 9 秒，收尾 2 秒。仓库是公开的，不需要登录。
       - &checkout
-        name: Checkout
-        run: |
-          git init -q .
-          git config core.quotepath off
-          git config core.autocrlf false
-          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
-          git checkout -q FETCH_HEAD
-      - &wait
-        wait: [cache, rust]
-      - &restore
-        name: Prepare
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - &toolchain
         if: steps.changes.outputs.rust != 'false'
-        run: bash .github/scripts/check.sh restore
+        uses: dtolnay/rust-toolchain@stable
+      # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，cache 任务才会重存。
+      - &lock
+        name: Resolve dependencies
+        if: steps.changes.outputs.rust != 'false'
+        run: cargo generate-lockfile
+      # 只缓存依赖。本仓库的 crate 每次重编（cache-workspace-crates 默认 false），改了的代码不会用到旧产物。
+      # shared-key 让三个任务用同一份缓存。
+      - &cache
+        if: steps.changes.outputs.rust != 'false'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build
+          save-if: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' }}
       - &build
         name: Compile
         if: steps.changes.outputs.rust != 'false'
@@ -135,52 +105,21 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
-  # 合并进 dev 或 main 后，依赖或编译环境变了才跑：编一遍 PR 编的东西，存给之后的 PR 用。
+  # 合并进 dev 或 main 后，依赖或编译环境变了才跑：编一遍 PR 编的东西，rust-cache 在任务末尾存给之后的 PR 用。
   # PR 只读得到自己目标分支和 main 的缓存，所以两边各存一份。刚从 main 开出来的 dev 不用再编。
   cache:
-    if: contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && (inputs.refresh || github.event_name == 'push' && !github.event.created)
+    if: contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' && !github.event.created)
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
-      actions: write # 删旧缓存
+      contents: read
     env: *env
     steps:
-      - *cache
-      - *rust
       - *checkout
-      - *wait
-      - *restore
+      - *toolchain
+      - *lock
+      - *cache
       - *build
-      - id: save
-        run: bash .github/scripts/check.sh save
-      # 压得紧一点，大家每次少下载一些，解压一样快。
-      - uses: actions/cache/save@v6
-        env:
-          ZSTD_CLEVEL: "9"
-        with:
-          key: target-${{ github.run_id }}-${{ github.run_attempt }}
-          path: *target
-      # 名字里是这套工具链和依赖的编号。没换过就已经有了，不再存。
-      - if: ${{ !startsWith(steps.rust.outputs.cache-matched-key, format('stable-{0}-', steps.save.outputs.deps)) }}
-        uses: actions/cache/save@v6
-        with:
-          key: stable-${{ steps.save.outputs.deps }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: D:\rust
-      # 每种只留最新的一份。actions/cache/save 存失败只警告，所以先看新的在不在，不在就一份也不删。
-      - name: Delete superseded caches
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh cache list --ref "$GITHUB_REF" --sort created_at --order desc --limit 100 --json id,key > dist/caches.json
-          if ! jq -e --arg new "target-$GITHUB_RUN_ID-" 'any(.[]; .key | startswith($new)) and any(.[]; .key | startswith("stable-"))' dist/caches.json; then
-            echo "::warning::没有看到这次存的缓存，旧的一份也不删"
-            exit 0
-          fi
-          jq -r 'def kind($name): map(select(.key | startswith($name)));
-            (kind("target-")[1:] + kind("stable-")[1:] + kind("check-") + kind("rust-"))[].id' dist/caches.json | tr -d '\r' > dist/old.txt
-          xargs -r -n 1 gh cache delete < dist/old.txt
 
   # 打标签时从头编发布版，建成草稿。本机测过便携版再公开。
   release:
@@ -191,9 +130,10 @@ jobs:
       contents: write # 建 Release
     env: *env
     steps:
-      - *cache
-      - *rust
       - *checkout
+      - *toolchain
+      - *lock
+      - *cache
       - name: The tag matches Cargo.toml and has hand-written notes
         id: version
         run: |
@@ -210,8 +150,6 @@ jobs:
           test -s dist/external.txt
       - *nsh
       - *ui
-      - *wait
-      - *restore
       - name: Program
         run: bash .github/scripts/check.sh job_exe
       - name: Plugin DLLs
