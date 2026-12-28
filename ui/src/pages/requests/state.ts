@@ -1,9 +1,10 @@
 import { batch, computed, signal } from "nsh";
 import { listRequests, type RequestQuery, type Row, type Stats } from "../../api";
 import { route, setQuery } from "../../shell/routes";
+import * as T from "../../text";
 import { toast } from "../../ui";
 
-export const RANGES = [{ value: "today", text: "今天" }, { value: "week", text: "7 天" }, { value: "month", text: "30 天" }];
+const SPANS = [{ value: "today", text: "今天" }, { value: "week", text: "7 天" }, { value: "month", text: "30 天" }, { value: "all", text: "全部" }];
 /** 能点来筛的类别，名字就是接口的参数名。 */
 export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "stream", "result", "class"] as const;
 export type Kind = (typeof KINDS)[number];
@@ -24,7 +25,14 @@ export function openSession(id: string) {
   setQuery({ session: id });
 }
 export const leaveSession = () => setQuery(before);
-export const clear = () => setQuery({ range: query().range ?? "", session: session() ?? "" });
+export const clear = () => setQuery({ range: query().range ?? "", since: query().since ?? "", until: query().until ?? "", session: session() ?? "" });
+
+/** 地址里带 since（看板点某一天）时多出一档，写那天的日期。 */
+export const ranges = () => (query().since ? [...SPANS, { value: "day", text: T.date(Number(query().since)) }] : SPANS);
+export const range = () => (query().since ? "day" : query().range || "today");
+export function pickRange(value: string) {
+  if (value !== "day") setQuery({ ...query(), range: value, since: "", until: "" });
+}
 
 export const all = signal<Row[]>([]);
 export const stats = signal<Stats | null>(null);
@@ -40,8 +48,10 @@ export const waiting = () => all().length - rows().length;
 export const top = signal(0);
 
 function params(): RequestQuery {
-  const { range, ...rest } = query();
+  const { range, since, until, ...rest } = query();
   if (rest.session) return rest; // 看一场对话时，时间不挡它的早先几轮
+  if (since) return { ...rest, since: Number(since), until: until ? Number(until) : undefined };
+  if (range === "all") return rest;
   const days = { week: 7, month: 30 }[range as string];
   return { ...rest, since: days ? Date.now() - days * 864e5 : new Date().setHours(0, 0, 0, 0) };
 }

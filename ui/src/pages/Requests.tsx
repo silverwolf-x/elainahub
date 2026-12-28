@@ -5,7 +5,7 @@ import { setQuery } from "../shell/routes";
 import { Button, Client, DataTable, Empty, FilterChip, Icon, Label, Pill, REQUEST_SIZE, SearchField, Segmented, Select, StateMark, type StatItem, Stats, Switch, Tap, type Option } from "../ui";
 import { card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
-import { active, all, auto, clear, type Kind, leaveSession, mark, more, older, opened, paging, phase, problem, query, RANGES, refresh, reload, rows, session, stats, toggle, top, waiting } from "./requests/state";
+import { active, all, auto, clear, type Kind, leaveSession, mark, more, older, opened, paging, phase, pickRange, problem, query, range, ranges, refresh, reload, rows, session, stats, toggle, top, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
 const table = columns(() => stats()?.count ?? 0);
@@ -30,7 +30,7 @@ export function RequestsHead() {
     <>
       <If when={!online()}><StateMark icon="warn" tone="red" text={narrow() ? "断开了" : "断开了，正在重连"} /></If>
       <If when={waiting() > 0}><Button size="sm" variant="primary" icon="up" text={`${waiting()} 条新请求`} onPress={() => { mark.set(null); top.update((n) => n + 1); }} /></If>
-      <If when={!narrow()}><View><Segmented label="时间范围" value={query().range || "today"} options={RANGES} onChange={(range) => setQuery({ ...query(), range })} /></View><Switch label="自动刷新" text="自动刷新" on={auto()} onChange={auto.set} /></If>
+      <If when={!narrow()}><View><Segmented label="时间范围" value={range()} options={ranges()} onChange={pickRange} /></View><Switch label="自动刷新" text="自动刷新" on={auto()} onChange={auto.set} /></If>
     </>
   );
 }
@@ -43,7 +43,7 @@ function numbers(): StatItem[] {
   return [
     { key: "count", label: session() ? "轮数" : "请求", icon: "requests", value: now ? T.count(now.count) : "–", note: now?.failed ? <Tap label="只看没成功的" onPress={() => toggle("result", "error")}><StateMark icon="bad" tone="red" text={`${now.failed} 没成功`} /></Tap> : <Label size="xs" tone="muted" text="没有失败" /> },
     { key: "cost", label: "花费", icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.cost_unknown ? <Pill text={`${now.cost_unknown} 无价格`} tone="yellow" /> : <Label size="xs" tone="muted" text={now?.compactions ? `压缩 ${now.compactions} 次${now.compaction_cost_usd == null ? "" : ` ${T.money(now.compaction_cost_usd)}`}` : "官方价"} /> },
-    { key: "input", label: "输入", icon: "input", value: n(usage && usage.input + usage.cache_read + usage.cache_write), note: <Label size="xs" tone="muted" text={`缓存读 ${n(usage?.cache_read)}，写 ${n(usage?.cache_write)}`} /> },
+    { key: "input", label: "输入", icon: "input", value: n(usage && usage.input + usage.cache_read + usage.cache_write), note: <Label size="xs" tone="muted" text={narrow() ? `读 ${n(usage?.cache_read)} 写 ${n(usage?.cache_write)}` : `缓存读 ${n(usage?.cache_read)}，写 ${n(usage?.cache_write)}`} /> },
     { key: "output", label: "输出", icon: "output", value: n(usage?.output), note: <Label size="xs" tone="muted" text={`思考 ${n(usage?.reasoning)}`} /> },
     { key: "rate", label: "缓存率", icon: "cache", value: now?.cache_rate == null ? "–" : T.percent(now.cache_rate, 1), tone: now?.cache_rate == null ? "faint" : T.level.cache(now.cache_rate) },
     { key: "first", label: "平均首字", icon: "firstToken", value: ms(now?.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms), note: <Label size="xs" tone="muted" text={`平均用时 ${ms(now?.duration_ms)}`} /> },
@@ -100,11 +100,11 @@ export function Requests() {
   }));
   return (
     <If when={phase() !== "failed"} else={<Empty icon="warn" title="读不到请求记录" text={problem()}><Button text="重试" icon="retry" variant="primary" onPress={reload} /></Empty>}>
-      <If when={narrow()}><Segmented label="时间范围" value={query().range || "today"} options={RANGES} onChange={(range) => setQuery({ ...query(), range })} /></If>
+      <If when={narrow()}><Segmented label="时间范围" value={range()} options={ranges()} onChange={pickRange} /></If>
       <Stats columns={narrow() ? 3 : 6} items={numbers()} />
       <If when={session()} else={<Filters />}><Talk /></If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
-        <DataTable label="请求" twoLines rows={rows()} columns={table} card={card} onRow={(row) => opened.set({ id: row.id, part: "top" })} hasMore={more()} loading={paging()} onLoadMore={older} onOffset={offset.set} topKey={top()} ruled={session() ? (row) => !!row.compact : undefined} empty={<Blank />} />
+        <DataTable label="请求" twoLines rows={rows()} columns={table} card={card} onRow={(row) => opened.set({ id: row.id, part: "top" })} hasMore={more()} loading={paging()} onLoadMore={older} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
       </View>
       <Detail />
     </If>

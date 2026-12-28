@@ -90,8 +90,8 @@ export const columns = (count: () => number): Column<Row>[] => [
   { key: "model", title: "模型", width: WIDTH.model, grow: 3, text: (row) => row.model, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-1.5"><Brand name={brandOf(row().model)} /><Label text={row().model} /></View>,
     second: (row) => (
-      <View class={`w-full min-w-0 flex-row items-center gap-2 ${session() && row().compact && !row().error ? "" : "pl-6"}`}>
-        <If when={row().error} else={<Label size="xs" tone="muted" grow text={session() && row().compact ? compactLine(row()) : row().upstream_model && row().upstream_model !== row().model ? row().upstream_model : ""} />}>
+      <View class="w-full min-w-0 flex-row items-center gap-2 pl-6">
+        <If when={row().error} else={<Label size="xs" tone="muted" grow text={row().upstream_model && row().upstream_model !== row().model ? row().upstream_model : ""} />}>
           <View class="min-w-0 flex-1 flex-row"><Tap label={row().error} onPress={() => open(row().id, "tries")}><Label size="xs" tone="red" text={row().error} /></Tap></View>
         </If>
         <Each of={tagsOf(row())} key={(one) => one.text}>{(one) => <Pill text={one().text} tip={one().tip} />}</Each>
