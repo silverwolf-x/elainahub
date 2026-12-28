@@ -365,7 +365,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // SAFETY: CI 让每个测试各占一个进程，这时还没有别的线程读环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", &base) };
     let secrets = Secrets::new().map(Arc::new).expect("secrets");
-    let rules = HeaderRules::from_feature(None).expect("rules");
+    let rules = HeaderRules::default();
     let prices = json!({"by-hand": "3/15/0.3/3.75/6", "tiny": "0.0015/0.0025/0.0005"});
     let settings = json!({"prices": prices}).as_object().expect("object").clone();
     let feature = FeatureConfig { enabled: Some(true), settings, ..FeatureConfig::default() };

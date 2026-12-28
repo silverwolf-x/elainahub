@@ -133,7 +133,7 @@ fn kill_while_saving(lane: u64, dir: &Path) {
     gateway.shutdown();
     for kill in (0..KILLS).map(|k| k * LANES + lane) {
         let mut child = Command::new(std::env::current_exe().expect("exe"))
-            .args(["--exact", "it::config::survive_kills_while_saving"])
+            .args(["--exact", "config::survive_kills_while_saving"])
             .env(CHILD, dir)
             .stdout(Stdio::null())
             .spawn()

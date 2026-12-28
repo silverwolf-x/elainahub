@@ -169,7 +169,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
         .and_then(|()| db.exec("INSERT INTO ft_sample VALUES (1700000000000, 1048576, 0)"))
         .expect("old table");
     assert!(plugins.migrate(&db).is_empty());
-    let parsed = parse(record, secrets, &HeaderRules::from_feature(None).expect("rules"));
+    let parsed = parse(record, secrets, &HeaderRules::default());
     let errors = db.transaction(|tx| Ok(plugins.record(&parsed, tx).errors)).expect("transaction");
     assert!(errors.is_empty(), "{errors:?}");
     for at in 0..2 {

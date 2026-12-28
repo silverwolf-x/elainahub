@@ -119,6 +119,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     } else if path.starts_with("/moved/") {
                         *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
+                    } else if path.starts_with("/limited/") {
+                        *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
+                        response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
                     } else if path.ends_with("/responses/compact") {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                     } else if path.ends_with("/responses") {
@@ -430,6 +433,33 @@ fn failover_stream_usage_and_restart() {
         assert!(Instant::now() < deadline, "没有入账：{tried}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // 上游说了歇多久的账号，期间不再选它。
+    for name in ["limited", "spare"] {
+        let mut one = channel(format!("{mock}/{name}/v1"));
+        one["discovery"]["models"] = json!(["limit-model"]);
+        api.admin(&gateway, "POST", "/api/upstreams", one);
+    }
+    let before = seen.lock().expect("lock").len();
+    for _ in 0..2 {
+        let ask = r#"{"model":"limit-model","stream":true}"#;
+        assert_eq!(api.send("POST", &messages, &headers, ask.into()).0, 200);
+    }
+    let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths, ["/limited/v1/messages", "/spare/v1/messages", "/spare/v1/messages"]);
+    // 官方渠道没有模型列表时什么名字都接，别家的除外。
+    let mut official = channel(format!("{mock}/official/v1"));
+    official["channel"] = json!("anthropic");
+    official["discovery"]["base_url"] = json!("https://api.anthropic.com");
+    official["discovery"]["models"] = json!([]);
+    api.admin(&gateway, "POST", "/api/upstreams", official);
+    let before = seen.lock().expect("lock").len();
+    for (model, sent) in [("gpt-5.1", false), ("house-model", true)] {
+        let ask = json!({"model": model, "stream": true});
+        let (status, _) = api.send("POST", &messages, &headers, ask.to_string());
+        assert_eq!(status == 200, sent, "{model}: {status}");
+    }
+    let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths, ["/official/v1/messages"], "别家的模型发给了官方渠道");
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");
