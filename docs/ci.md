@@ -1,6 +1,6 @@
 # 构建与发布
 
-GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。测试在本机跑，本机不编译。版本都不锁定。
+GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。测试在本机跑，本机什么都不编译，界面和安装包也不例外。版本都不锁定，工具、动作和依赖跟最新的大版本。
 
 ## 每种事件最多一个任务
 
@@ -40,6 +40,10 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 ## 发布版的编法
 
 写在 `check.sh` 的 `job_exe` 里：跨 crate 优化由 rust-lld 在链接时做。插件 DLL 按 `Cargo.toml` 的 `[profile.release]` 编（fat LTO）。
+
+## 安装包
+
+`release` 每次从官方仓库取 Inno Setup 的最新正式版，按 `installer/elainahub.iss` 打出 64 位安装程序（`SetupArchitecture=x64`），中文用它自带的翻译。取不到、打包失败或有警告都会让发版失败。只在打标签时跑，PR 验不到这一步。
 
 ## 发新版
 

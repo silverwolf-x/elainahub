@@ -159,15 +159,19 @@ jobs:
       - name: Portable zip and installer
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # 编译机自带的 Inno Setup 落后一个大版本，做不出 64 位安装程序。取官方最新正式版，免安装模式解到 dist/inno。
+          gh release download -R jrsoftware/issrc -p 'innosetup-*-x64.exe' -D dist/inno
+          MSYS_NO_PATHCONV=1 dist/inno/innosetup-*-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PORTABLE=1 /CURRENTUSER "/DIR=$(cygpath -w "$PWD/dist/inno/app")"
           cp target/x86_64-pc-windows-msvc/release/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
           cp -r dist/ui dist/tray dist/app/
           touch dist/app/portable.txt
           stat -c '%n: %s 字节' dist/app/elainahub.exe dist/app/data/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
           export MSYS_NO_PATHCONV=1
           (cd dist/app && 7z a -tzip -mx=9 ../elainahub-portable-x64.zip .) > dist/portable.log 2>&1 & portable=$!
-          '/c/Program Files (x86)/Inno Setup 6/ISCC.exe' "/DAppVersion=$VERSION" 'installer\elainahub.iss' > dist/installer.log 2>&1 & installer=$!
+          dist/inno/app/ISCC.exe "/DAppVersion=$VERSION" 'installer\elainahub.iss' > dist/installer.log 2>&1 & installer=$!
           failed=
           wait $portable || failed+=" 便携包"
           wait $installer || failed+=" 安装包"
