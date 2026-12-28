@@ -976,7 +976,6 @@ impl Writer {
                 self.migrated.push(Arc::downgrade(&plugins));
                 let errors = plugins.migrate(db);
                 self.report(errors);
-                self.plugins = Some(plugins);
             }
         }
         if !self.careful {

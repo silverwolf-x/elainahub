@@ -105,8 +105,10 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         gate[0].notify_one();
                         gate[1].notified().await;
                         *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        // 密钥也放在 64 KiB 之后再回显一次。
+                        let long = "x".repeat(200_000);
                         *response.body_mut() =
-                            Full::new(Bytes::from(format!("old zq7marble, \\u007aq7marble, {CANARY}")));
+                            Full::new(Bytes::from(format!("old zq7marble, \\u007aq7marble, {CANARY}{long}zq7marble")));
                         response.headers_mut().insert("x-echo", CANARY.parse().expect("header"));
                     } else if path.starts_with("/moved/") {
                         *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;

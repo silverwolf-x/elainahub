@@ -370,14 +370,25 @@ impl Store {
         work: impl FnOnce(&Tx<'_>) -> Result<T, DbError> + Send + 'static,
     ) -> Result<T, DbError> {
         let (tx, rx) = mpsc::sync_channel(1);
+        // 写线程和超时的调用方谁先占到谁算：报了超时的写入不能再执行。
+        let claimed = Arc::new(AtomicBool::new(false));
+        let taken = claimed.clone();
         let job: Job = Box::new(move |db: Result<&Db, DbError>| {
-            // 发不出去说明等的人已经拿到超时错误走了。
+            if taken.swap(true, Relaxed) {
+                return;
+            }
+            // 调用方占输了会一直等到这里。
             let _ = tx.send(db.and_then(|db| db.transaction(work)));
         });
         lock(&self.shared.queue).jobs.push_back(job);
         self.shared.wake.notify_one();
-        let late = |_| DbError::new(5, "写日志的线程没有及时回应");
-        block_in_place(|| rx.recv_timeout(WRITE_WAIT)).map_err(late)?
+        let late = || DbError::new(5, "写日志的线程没有及时回应");
+        block_in_place(|| match rx.recv_timeout(WRITE_WAIT) {
+            Ok(done) => done,
+            Err(mpsc::RecvTimeoutError::Timeout) if !claimed.swap(true, Relaxed) => Err(late()),
+            // 已经在写了，等真实结果。
+            Err(_) => rx.recv().map_err(|_| late()).and_then(|done| done),
+        })
     }
 
     /// 存下要跨重启遵守的冷却。`until_ms` 已过且没有停用时删掉那一行。

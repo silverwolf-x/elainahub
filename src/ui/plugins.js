@@ -44,7 +44,7 @@ function checkBox() {
   const methods = [['audio', t('音频')], ['top_p', 'top_p'], ['both', t('两种都测')]];
   const method = now('method', methods);
   const chosen = codex ? guard.data?.items.find(one => String(one.account_id) === account) : null;
-  const sends = codex ? (method === 'both' ? 2 : 1) : kind === 'ft-anchor' ? 40 : 1;
+  const sends = method === 'both' && codex ? 2 : 1;
   const blocked = chosen?.blocked;
   const full = overLimit(chosen, sends);
   const key = 'check-' + kind;

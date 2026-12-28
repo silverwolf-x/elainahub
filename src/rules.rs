@@ -261,8 +261,9 @@ impl<'a> Facts<'a> {
             .or_else(|| {
                 // 智谱：“已达到 5 小时的使用上限。您的限额将在 2026-01-02 03:04:05 重置。”写的是北京时间。
                 let limit = self.says(&["使用上限", "usage limit", "限额将在"]);
-                let start = self.text.find("20").filter(|_| limit)?;
-                self.future(date_ms(self.text.get(start..start + 19)?)? - 8 * 3_600_000)
+                // 前面可能有别的“20”（比如“200 次”），逐个试，取第一个完整的将来时间。
+                let mut starts = self.text.match_indices("20").filter(|_| limit);
+                starts.find_map(|(at, _)| self.future(date_ms(self.text.get(at..at + 19)?)? - 8 * 3_600_000))
             });
         told.map(|until| (until, false))
     }

@@ -839,6 +839,14 @@ impl Flow<'_> {
                 self.log.first_content();
                 answer.ready.push_back(chunk);
                 if total > MAX_WHOLE {
+                    if matches!(answer.pipe, Pipe::Direct) {
+                        self.engine.app.notices.raise(
+                            "warn",
+                            "usage_unknown",
+                            "有回复超过 32 MiB，这次请求的用量记为不明",
+                            "A reply was larger than 32 MiB; its usage is recorded as unknown",
+                        );
+                    }
                     return match answer.pipe {
                         Pipe::Direct => Held::Commit,
                         Pipe::Convert(_) => Held::Lost(Lost::Undecodable, "上游的回复太大，转换不了".into()),
@@ -1116,7 +1124,17 @@ impl Flow<'_> {
         }
         if failed {
             self.log.keep_request();
+            // 没读完的部分没法遮，不再转发。流里只交出过完整的事件，末尾不会有半个密钥。
+            let cut = answer.source.take().is_some() && !answer.sse;
             answer.mask(&self.engine.app.secrets);
+            if cut {
+                // 截断处可能剩半个密钥，认不出来，把末尾连着的一串密钥字符丢掉。
+                let mut shown = answer.ready.make_contiguous().concat();
+                let part = |b: &u8| b.is_ascii_alphanumeric() || b"-_.+/=~%\\".contains(b);
+                shown.truncate(shown.iter().rposition(|b| !part(b)).map_or(0, |at| at + 1));
+                answer.ready.clear();
+                answer.ready.push_back(shown.into());
+            }
         }
         self.upload.release();
         let headers = &mut answer.head.headers;
