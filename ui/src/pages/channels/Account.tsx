@@ -1,9 +1,10 @@
 import { t } from "nsh/i18n";
 import { signal, View } from "nsh";
-import { type Account, accountAction, type Channel, deleteAccount, exportAccount } from "../../api";
+import { type Account, accountAction, type Channel, deleteAccount, exportAccount, say } from "../../api";
 import * as T from "../../text";
+import { KIND } from "../../text";
 import { Button, Confirm, CopyButton, Drawer, EditField, Field, Label, Section, StateMark, Switch, TextField, toast } from "../../ui";
-import { KIND, Left, nameOf, Outcome, stateOf, Window } from "./cells";
+import { Left, nameOf, Outcome, stateOf, Window } from "./cells";
 import { loginTo } from "./Login";
 import { busy, load, run, save, test, tests } from "./state";
 
@@ -20,7 +21,7 @@ export function AccountDrawer(props: { channel: Channel }) {
   // 关上的动画里还要画，留住最后那个。
   const now = () => (last = props.channel.accounts.find((one) => one.id === opened()) ?? last);
   const set = (name: string, value: unknown, text: string, undoable = true) => save([{ channel: props.channel.id, account: now()!.id, name, value }], text, undoable);
-  const act = (action: "reset" | "refresh" | "usage" | "balance" | "reset-credit", text: string) => run(action, async () => { const got = await accountAction(now()!.id, action); await load(); toast(got.message || text); });
+  const act = (action: "reset" | "refresh" | "usage" | "balance" | "reset-credit", text: string) => run(action, async () => { const got = await accountAction(now()!.id, action); await load(); toast(say(got.message) || text); });
   const signedIn = (one: Account) => one.kind === "codex" || one.kind === "claude";
   const close = () => { opened.set(null); secret.set(""); };
   const remove = async () => {
@@ -38,13 +39,13 @@ export function AccountDrawer(props: { channel: Channel }) {
               <View class="flex-row items-center gap-2"><StateMark icon={stateOf(one()).icon} tone={stateOf(one()).tone} text={stateOf(one()).text} /><Label grow tone="muted" wrap text={stateOf(one()).note} />
                 <If when={["cooling", "restricted", "needs_login"].includes(one().status.state) || one().limited.length}><Button size="sm" text={t("channels.retry_now")} busy={busy().reset} onPress={() => act("reset", t("channels.usable_again"))} /></If></View>
               <Fact name={t("channels.kind")} text={[KIND[one().kind], one().plan].filter(Boolean).join(" · ")} /><Fact name={t("channels.email")} text={one().email} />
-              <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} /><Fact name={t("channels.last_error")} tone="red" text={one().last_error} />
+              <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} /><Fact name={t("channels.last_error")} tone="red" text={say(one().last_error)} />
             </Section>
             <If when={one().kind !== "client_login"}>
               <Section title={signedIn(one()) ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy().usage || busy().balance} onPress={() => act(signedIn(one()) ? "usage" : "balance", t("channels.updated"))} />}>
                 <Each of={one().windows} key={(window) => window.label}>{(window) => <Window reset one={window()} />}</Each>
-                <If when={signedIn(one())} else={<View class="flex-row items-center gap-2"><Left balance={one().balance} int={1} /><Label size="xs" tone="muted" grow wrap text={one().balance?.error ?? (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
-                  <If when={!one().windows.length}><Label tone="muted" text={one().usage_error || t("channels.never_checked")} /></If>
+                <If when={signedIn(one())} else={<View class="flex-row items-center gap-2"><Left balance={one().balance} int={1} /><Label size="xs" tone="muted" grow wrap text={say(one().balance?.error) || (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
+                  <If when={!one().windows.length}><Label tone="muted" text={say(one().usage_error) || t("channels.never_checked")} /></If>
                   <If when={one().reset_credits?.available}>{(count) => <View class="flex-row items-center gap-2"><Label grow text={t("channels.reset_credits", { n: count() })} /><Button size="sm" text={t("channels.use_one")} busy={busy()["reset-credit"]} onPress={() => asking.set("credit")} /></View>}</If>
                 </If>
               </Section>

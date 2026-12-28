@@ -75,11 +75,7 @@ impl From<EditError> for Failure {
                 let say = Said::new("error.config_broken").with("detail", why);
                 Failure::new(StatusCode::CONFLICT, "config_broken", say)
             }
-            EditError::Invalid(why) => {
-                // 调接口的人看不到配置文件，行号对他没用，只留字段的说明。
-                let field = why.strip_prefix("第 ").and_then(|s| s.split_once(" 行：")).map(|(_, rest)| rest.to_owned());
-                Failure::bad(field.unwrap_or(why))
-            }
+            EditError::Invalid(say) => Failure::bad(say),
             EditError::Missing(say) => Failure::new(StatusCode::NOT_FOUND, "not_found", say),
             EditError::Disk(why) => Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "disk", why),
         }
@@ -226,7 +222,7 @@ fn unmask(now: &Config, path: &[&str], value: &mut Value) -> Result<(), EditErro
             match real.filter(|real| *text == masked(real)) {
                 Some(real) => text.clone_from(real),
                 None if text.starts_with(MASK) => {
-                    return Err(EditError::Invalid(format!("请求头 {name} 的值是遮住的，请填完整的值")));
+                    return Err(EditError::Invalid(Said::new("config.header_masked").with("name", *name)));
                 }
                 None => {}
             }
@@ -234,7 +230,7 @@ fn unmask(now: &Config, path: &[&str], value: &mut Value) -> Result<(), EditErro
         }
         _ => return Ok(()),
     };
-    *text = unmask_proxy(text, real.map(String::as_str)).map_err(EditError::Invalid)?;
+    *text = unmask_proxy(text, real.map(String::as_str)).map_err(EditError::invalid)?;
     Ok(())
 }
 

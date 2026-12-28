@@ -32,7 +32,7 @@ pub(crate) struct Trouble {
     pub(crate) name: String,
     pub(crate) level: &'static str,
     pub(crate) cause: Fault,
-    pub(crate) why: String,
+    pub(crate) why: Said,
     /// 已经有接口和模型。
     pub(crate) usable: bool,
     /// 会自动再试。
@@ -130,9 +130,12 @@ fn tell(cause: &Fault, all: &[&Trouble]) -> Said {
         }
         Said::new("notice.names_more").with("names", some).with("n", group.len()).into()
     };
-    let mut reasons: BTreeMap<&str, Vec<&Trouble>> = BTreeMap::new();
+    let mut reasons: Vec<(&Said, Vec<&Trouble>)> = Vec::new();
     for trouble in all {
-        reasons.entry(&trouble.why).or_default().push(trouble);
+        match reasons.iter_mut().find(|(why, _)| **why == trouble.why) {
+            Some((_, group)) => group.push(trouble),
+            None => reasons.push((&trouble.why, vec![trouble])),
+        }
     }
     let key = match cause {
         Fault::Proxy(_) | Fault::Unreachable => "notice.channels_down",
@@ -140,12 +143,12 @@ fn tell(cause: &Fault, all: &[&Trouble]) -> Said {
         _ if all.iter().any(|t| t.usable) => "notice.channels_partial",
         _ => "notice.channels_down",
     };
-    let why = if let [(why, _)] = reasons.iter().collect::<Vec<_>>()[..] {
-        Value::from(*why)
+    let why = if let [(why, _)] = &reasons[..] {
+        Value::from((*why).clone())
     } else {
         let each = reasons.iter().take(REASONS);
         let mut each: Vec<Said> = each
-            .map(|(why, group)| Said::new("notice.channel_reason").with("names", names(group)).with("detail", *why))
+            .map(|(why, group)| Said::new("notice.channel_reason").with("names", names(group)).with("detail", (*why).clone()))
             .collect();
         if reasons.len() > REASONS {
             each.push(Said::new("notice.more_reasons"));

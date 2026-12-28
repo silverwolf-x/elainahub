@@ -7,6 +7,10 @@ about = { zh = "同一个会话一直用同一个账号，缓存不浪费。", e
 off = { zh = "同一会话可能换账号，缓存命中变低", en = "A session may change accounts, so fewer cache hits" }
 default = true
 
+[text]
+settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
+minutes_int = { zh = "minutes 要是整数", en = "minutes must be a whole number" }
+
 [[setting]]
 key = "minutes"
 type = "int"

@@ -1,8 +1,7 @@
 import { addTranslations, t, type TranslationKey } from "nsh/i18n";
-import { Failure, type Plugin, type PluginTable, type Words } from "../../api";
+import { call, Failure, listen, say, type PluginList, type Plugin, type PluginTable, type Said, type Words, why } from "../../api";
 import * as T from "../../text";
 
-export const why = (error: unknown) => (error instanceof Failure ? error.message : String(error));
 /** 账号下拉的一项。 */
 export interface AccountOption { value: string; text: string }
 
@@ -22,6 +21,7 @@ export function register(plugins: Plugin[], tables: [id: string, table: PluginTa
     for (const one of manifest.setting ?? []) add(id, `setting_${one.key}`, one.label);
     for (const one of manifest.action ?? []) { add(id, `action_${one.id}`, one.label); add(id, `confirm_${one.id}`, one.confirm); }
     manifest.view?.forEach((one, at) => add(id, `view_${at}`, one.label));
+    for (const [key, words] of Object.entries(manifest.text ?? {})) add(id, key, words);
   }
   for (const [id, table] of tables) for (const column of table.columns) {
     add(id, `column_${column.key}`, column.label);
@@ -35,12 +35,24 @@ export function word(id: string, key: string, words: Words) {
   return t(`plugin.${id}.${key}` as TranslationKey);
 }
 
+/** 打开程序时登记一次插件文字，停用原因、事件和通知在哪一页都读得出。连上网关后才取得到清单。 */
+export function followPlugins() {
+  let done = false;
+  return listen(() => {
+    if (done) return;
+    done = true;
+    call<PluginList>("GET", "plugins").then((list) => register(list.items)).catch((error) => { done = false; console.warn("plugin words", error); });
+  });
+}
+
 /** 按钮的回答是插件自己的 JSON，摊成一句话。 */
 export function facts(value: unknown): string {
   if (value == null) return t("plugins.done");
   if (typeof value !== "object") return String(value);
   if (Array.isArray(value)) return value.length ? T.list(value.map(facts)) : t("plugins.nothing");
+  // 插件用 said! 给的话，网关已经补好键。
+  if ("key" in value && "args" in value) return say(value as Said);
   const note = (value as { note?: unknown }).note;
-  if (typeof note === "string") return note;
+  if (note) return facts(note);
   return T.list(Object.entries(value).map(([k, v]) => k + " " + facts(v))) || t("plugins.done");
 }

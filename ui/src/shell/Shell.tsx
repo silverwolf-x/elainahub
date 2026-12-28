@@ -1,7 +1,8 @@
 import { cleanup, colorScheme, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, followLanguage, locked, redeem, restore, signIn } from "../api";
+import { adminToken, followLanguage, locked, redeem, restore, signIn, why } from "../api";
+import { followPlugins } from "../pages/plugins/data";
 import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
 import { RequestsHead } from "../pages/Requests";
 import { BoardHead } from "../pages/Board";
@@ -12,7 +13,6 @@ import { RING, WASH } from "../ui/tokens";
 import { go, login, PAGES, route, takeLogin } from "./routes";
 
 const ready = signal(false);
-const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const fail = (error: unknown) => toast({ text: t("shell.not_saved", { why: why(error) }), tone: "red" });
 
 async function boot() {
@@ -99,6 +99,7 @@ export function Shell() {
   const at = (id: string) => route().page === id;
   effect(() => { if (ready() && login()) void enter(); });
   cleanup(followLanguage());
+  cleanup(followPlugins());
   return (
     <View class="flex-1 bg-background font-sans">
       <If when={adminToken() && !locked()} else={<If when={ready()}><SignIn /></If>}>

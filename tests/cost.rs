@@ -260,7 +260,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         let gateway = start();
         let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
         assert_eq!(price(&got, at), Some(used), "{n} {at}");
-        assert_eq!(got["error"] == "", fine, "{n} {}", got["error"]);
+        assert_eq!(got["error"].is_null(), fine, "{n} {}", got["error"]);
         gateway.shutdown();
     }
     // 最后那份还存着。用户确认了千倍价，就用它，重启也不变回去。
@@ -339,7 +339,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
         "discovery": {
             "base_url": "http://127.0.0.1:9", "vendor": "other", "models": folded.map(|(sent, _)| sent), "quota": [],
             "hidden_tokens": null, "latency_ms": null, "checked_at_ms": 0,
-            "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": ""}]
+            "endpoints": [{"protocol": "chat", "status": "yes", "prefix": "http://127.0.0.1:9/v1", "reason": {"key": "detect.manual"}}]
         }
     });
     ask("POST", "/api/upstreams", channel.to_string());
@@ -383,7 +383,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let mut bad = feature.clone();
     bad.settings = json!({"prices": {"by-hand": "abc"}}).as_object().expect("object").clone();
     assert!(plugins.try_settings(&BTreeMap::from([("ft-cost".to_owned(), bad.clone())])).is_err());
-    assert!(load(&bad).views().iter().any(|one| one.id == "ft-cost" && one.stopped.is_empty()));
+    assert!(load(&bad).views().iter().any(|one| one.id == "ft-cost" && one.stopped.is_none()));
     let save = |parsed: &Parsed| {
         let errors = db.transaction(|tx| Ok(plugins.record(parsed, tx).errors)).expect("transaction");
         assert!(errors.is_empty(), "{errors:?}");
@@ -547,11 +547,11 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         assert_eq!(sum, nano(item.cost_usd.unwrap_or_default()), "{bill:?}");
         assert_eq!(item.cost_usd.is_none(), item.cost_state == CostState::Unpriced, "{item:?}");
         spent += sum;
-        bill.iter().for_each(|one| notes.push_str(one["note"].as_str().expect("note")));
+        bill.iter().for_each(|one| notes.push_str(&one["note"].to_string()));
     }
     assert_eq!(items.iter().filter(|r| r.cost_state == CostState::Unpriced).count(), 1);
     assert_eq!((nano(items[0].cost_usd.expect("moved")), nano(items[1].cost_usd.expect("tiny"))), (5_340_000, 5));
-    assert!(notes.contains("长上下文价、事后补算（"), "{notes}");
+    assert!(notes.contains("\"bill.long_context\"") && notes.contains("\"bill.late\""), "{notes}");
     // 两个写法归到同一个名字，并成一行。
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {

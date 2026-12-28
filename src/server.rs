@@ -12,7 +12,7 @@ use elaina_plugin::{agent, operation};
 use http_body_util::Full;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN, RETRY_AFTER,
+    AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN, RETRY_AFTER,
 };
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
@@ -305,7 +305,7 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
     match (official, snapshot.plugins.request(&mut req, &|_| true)) {
         (Some(official), plugin) if plugin.as_ref().is_none_or(|reply| reply.status == 200) => official
             .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name))
-            .unwrap_or_else(|why| error_reply(Protocol::Responses, StatusCode::INTERNAL_SERVER_ERROR, &why)),
+            .unwrap_or_else(|why| error_reply(Protocol::Responses, StatusCode::INTERNAL_SERVER_ERROR, &why.text(&snapshot.config.language))),
         (_, Some(plugin)) => plugin_reply(plugin),
         (_, None) => json_reply(StatusCode::OK, &model_list(&req.models)),
     }
@@ -373,25 +373,15 @@ async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>) ->
     if path.starts_with("/api/") {
         return admin::handle(engine.app.clone(), request).await;
     }
-    if request.method() == Method::GET && (path == "/" || path == "/index.html") {
-        let mut page = reply(
-            StatusCode::OK,
-            "text/html; charset=utf-8",
-            Bytes::from_static(include_str!(concat!(env!("OUT_DIR"), "/ui.html")).as_bytes()),
-        );
-        page.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return page;
-    }
-    if request.method() == Method::GET
-        && let Some(rest) = path.strip_prefix("/new")
-        && (rest.is_empty() || rest.starts_with('/'))
-    {
+    if request.method() == Method::GET {
         let config = engine.app.config();
-        if !host_allowed(request.headers(), &config.allowed_hosts) {
-            let message = Said::new(HOST_REFUSED).text(&config.language);
-            return error_reply(Protocol::Chat, StatusCode::FORBIDDEN, &message);
+        if let Some(page) = site.get(path, request.headers(), &config.language) {
+            if !host_allowed(request.headers(), &config.allowed_hosts) {
+                let message = Said::new(HOST_REFUSED).text(&config.language);
+                return error_reply(Protocol::Chat, StatusCode::FORBIDDEN, &message);
+            }
+            return page;
         }
-        return site.get(rest, request.headers());
     }
     infer(engine, next_id(), request).await
 }

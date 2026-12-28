@@ -10,7 +10,7 @@ export { BrandMark, Icon, type IconName } from "./Icon";
 export { type Change, Changes, Label, Metric, Section, Segments, type StatItem, Stats, Tap } from "./Line";
 export { Confirm, Dialog, Drawer } from "./Overlay";
 export { tip } from "./Tip";
-export { toast, Toaster } from "./Toast";
+export { complain, toast, Toaster } from "./Toast";
 export type { PillTone, Tone } from "./tokens";
 export { PILL_HANG, REQUEST_COLUMN, REQUEST_SIZE } from "./widths";
 

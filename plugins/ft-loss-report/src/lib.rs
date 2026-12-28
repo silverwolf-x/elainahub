@@ -15,7 +15,7 @@ impl Plugin for LossReport {
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
         for t in view.tries.items() {
             let Some(losses) = t.losses.text().filter(|l| !matches!(*l, "" | "[]")) else { continue };
-            let paths: Vec<String> = serde_json::from_str(losses).map_err(|e| format!("丢失列表读不懂：{e}"))?;
+            let paths: Vec<String> = serde_json::from_str(losses).map_err(|e| elaina_plugin::said!("losses_bad", detail = e.to_string()).to_string())?;
             for path in &paths {
                 out.row(
                     "",

@@ -51,8 +51,8 @@ struct Affinity {
 }
 
 fn seconds(settings: &str) -> Result<u32, String> {
-    let all: Json = serde_json::from_str(settings).map_err(|e| format!("设置读不懂：{e}"))?;
-    let minutes = all["minutes"].as_u64().and_then(|m| u32::try_from(m).ok()).ok_or("minutes 要是整数")?;
+    let all: Json = serde_json::from_str(settings).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
+    let minutes = all["minutes"].as_u64().and_then(|m| u32::try_from(m).ok()).ok_or(elaina_plugin::said!("minutes_int").to_string())?;
     Ok(minutes.saturating_mul(60))
 }
 

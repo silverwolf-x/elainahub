@@ -65,7 +65,7 @@ export function Board() {
               <If when={narrow()}><Segmented label={t("common.range")} value={range()} options={RANGES} onChange={range.set} /></If>
               <If when={signedOut().length}>
                 <View class="min-h-8 flex-row flex-wrap items-center gap-2">
-                  <Each of={signedOut()} key={(one) => one.account.id}>{(one) => <Button size="sm" icon="warn" text={t("board.signed_out", { name: one().account.label || one().channelName })} onPress={() => openAccount(one().channel, one().account.id)} />}</Each>                </View>
+                  <Each of={signedOut()} key={(one) => one.account.id}>{(one) => <Button size="sm" icon="warn" text={t("board.signed_out", { name: T.accountName(one().account) })} onPress={() => openAccount(one().channel, one().account.id)} />}</Each>                </View>
               </If>
               <Stats columns={windowSize().width < 1100 ? (narrow() ? 2 : 3) : 6} items={numbers()} />
               <View class={windowSize().width < 1100 ? "gap-3" : "flex-row items-stretch gap-3"}>

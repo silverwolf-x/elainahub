@@ -8,6 +8,9 @@ off = { zh = "小请求也用原来的模型", en = "Small requests use the mode
 edits = true
 default = true
 
+[text]
+settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
+
 [[setting]]
 key = "main"
 type = "text"

@@ -1,11 +1,11 @@
 import { t } from "nsh/i18n";
 import { Picker, Scroll, signal, View, windowSize } from "nsh";
-import { addClientLogin, addKeys, type Channel, createChannel, deleteChannel, discover, type Discovery, importAccounts, type ImportReport, type Preset } from "../../api";
+import { addClientLogin, addKeys, type Channel, createChannel, deleteChannel, discover, type Discovery, importAccounts, type ImportReport, type Preset, say, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, Button, Card, Dialog, Field, IconButton, Label, PressArea, Protocols, StateMark, TextField, toast } from "../../ui";
 import { follow, LoginDialog, loginTo } from "./Login";
-import { busy, channels, load, place, presets, run, why } from "./state";
+import { busy, channels, load, place, presets, run } from "./state";
 
 const narrow = () => windowSize().width < 760;
 const URL_LIKE = /https?:\/\/[^\s"'`,;<>{}]+/;
@@ -77,7 +77,7 @@ function Custom() {
       <If when={look()}>{(got) => (
         <View class="gap-2 rounded-(--radius) bg-muted px-3 py-2.5">
           <If when={got().found} else={<><StateMark icon="bad" tone="red" text={t("channels.unreachable")} /><Label wrap text={got().wrong ?? ""} /></>}>{(found) => (
-            <><View class="flex-row items-center gap-2"><StateMark icon="ok" tone="green" text={t("channels.usable")} /><Label size="xs" tone="muted" grow text={[t("channels.models_n", { n: found().models.length }), found().latency_ms != null && t("channels.latency", { time: T.duration(found().latency_ms!) }), ...found().quota.map((one) => `${one.label} ${one.value}`)].filter(Boolean).join(" · ")} /></View>
+            <><View class="flex-row items-center gap-2"><StateMark icon="ok" tone="green" text={t("channels.usable")} /><Label size="xs" tone="muted" grow text={[t("channels.models_n", { n: found().models.length }), found().latency_ms != null && t("channels.latency", { time: T.duration(found().latency_ms!) }), ...found().quota.map(say)].filter(Boolean).join(" · ")} /></View>
               <View class="-ml-1.75"><Protocols compact={narrow()} list={found().endpoints.filter((one) => one.status === "yes").map((one) => one.protocol)} /></View>
               <Label size="xs" tone="muted" wrap text={found().models.slice(0, 12).join(", ") + (found().models.length > 12 ? " …" : "")} /></>
           )}</If>
@@ -107,7 +107,7 @@ function Official(props: { preset: Preset; target?: Channel }) {
     const id = props.target?.id ?? (await createChannel({ channel: props.preset.id, name: props.preset.name, base_url: props.preset.base_url })).id;
     try {
       const got = await importAccounts(id, from);
-      if (!got.added.length && !got.updated.length) throw new Error(got.rejected[0]?.[1] ?? none);
+      if (!got.added.length && !got.updated.length) throw new Error(say(got.rejected[0]?.[1]) || none);
       await settle(id, got);
     } catch (error) {
       if (!props.target) { await deleteChannel(id); await load(); }
@@ -181,8 +181,8 @@ export function AddOverlays() {
       <LoginDialog />
       <Dialog open={!!report()} onClose={() => report.set(null)} title={t("channels.add_result")} footer={<Button text={t("channels.got_it")} variant="primary" onPress={() => report.set(null)} />}>
         <Label text={t("channels.report", { added: report()?.added.length ?? 0, updated: report()?.updated.length ?? 0, rejected: report()?.rejected.length ?? 0 })} />
-        <Each of={report()?.rejected ?? []} key={(_, at) => at}>{(one) => <View class="flex-row gap-2"><StateMark icon="bad" tone="red" text={t("channels.item_n", { n: one()[0] })} /><Label wrap grow text={one()[1]} /></View>}</Each>
-        <Each of={report()?.notes ?? []} key={(_, at) => at}>{(one) => <Label wrap tone="muted" text={one()[1]} />}</Each>
+        <Each of={report()?.rejected ?? []} key={(_, at) => at}>{(one) => <View class="flex-row gap-2"><StateMark icon="bad" tone="red" text={t("channels.item_n", { n: one()[0] })} /><Label wrap grow text={say(one()[1])} /></View>}</Each>
+        <Each of={report()?.notes ?? []} key={(_, at) => at}>{(one) => <Label wrap tone="muted" text={say(one()[1])} />}</Each>
       </Dialog>
     </>
   );

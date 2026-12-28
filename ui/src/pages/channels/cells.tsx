@@ -1,11 +1,10 @@
 import { t } from "nsh/i18n";
 import { View } from "nsh";
-import type { Account, AccountKind, Balance, Channel, QuotaWindow } from "../../api";
+import { type Account, type AccountKind, type Balance, type Channel, type QuotaWindow, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Bar, type IconName, Label, StateMark, Tap, type Tone } from "../../ui";
 import { seeRequest, type Tested } from "./state";
 
-export const KIND: Record<AccountKind, string> = { get api_key() { return t("channels.kind_key"); }, get codex() { return t("channels.kind_codex"); }, get claude() { return t("channels.kind_claude"); }, get client_login() { return t("channels.kind_client"); } };
 export const STRATEGY = [
   { value: "weighted" as const, get text() { return t("common.round_robin"); }, get help() { return t("channels.rr_help"); } },
   { value: "priority" as const, get text() { return t("channels.by_priority"); }, get help() { return t("channels.by_priority_help"); } },
@@ -19,27 +18,27 @@ export const brandOf = (channel: Channel) => {
 };
 export const host = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 export const protocolsOf = (channel: Channel) => channel.discovery.endpoints.filter((one) => one.status === "yes" || one.manual).map((one) => one.protocol);
-export const nameOf = (account: Account) => account.label || account.email || (account.key_tail ? t("channels.key_tail", { tail: account.key_tail }) : KIND[account.kind]);
+export const nameOf = T.accountName;
 
 export interface Look { text: string; tone: Tone; icon: IconName; note: string }
 /** 账号现在怎么样，第一个对得上的算。 */
 export function stateOf(account: Account): Look {
   const now = account.status;
   if (!account.enabled || now.state === "disabled") return { get text() { return t("models.off"); }, tone: "faint", icon: "pause", note: "" };
-  if (now.state === "needs_login") return { get text() { return t("common.sign_in_again"); }, tone: "red", icon: "bad", note: now.reason };
-  if (now.state === "restricted") return { get text() { return t("channels.st_restricted"); }, tone: "red", icon: "bad", note: now.reason };
-  if (now.state === "cooling") return { get text() { return t("channels.st_cooling"); }, tone: "yellow", icon: "time", note: [t("channels.back", { when: T.until(now.until_ms) }), now.reason].filter(Boolean).join(" · ") };
+  if (now.state === "needs_login") return { get text() { return t("common.sign_in_again"); }, tone: "red", icon: "bad", note: say(now.reason) };
+  if (now.state === "restricted") return { get text() { return t("channels.st_restricted"); }, tone: "red", icon: "bad", note: say(now.reason) };
+  if (now.state === "cooling") return { get text() { return t("channels.st_cooling"); }, tone: "yellow", icon: "time", note: [t("channels.back", { when: T.until(now.until_ms) }), say(now.reason)].filter(Boolean).join(" · ") };
   if (now.state === "refreshing") return { get text() { return t("channels.st_refreshing"); }, tone: "blue", icon: "spin", note: "" };
   if (now.state === "full") return { get text() { return t("channels.st_full"); }, tone: "yellow", icon: "warn", get note() { return t("channels.st_full_note"); } };
   const left = account.balance;
   if (left && !left.error && !left.unlimited && left.left != null && left.left <= 0) return { get text() { return t("channels.st_empty"); }, tone: "yellow", icon: "warn", note: "" };
-  if (account.limited[0]) return { get text() { return t("channels.st_partial"); }, tone: "yellow", icon: "warn", note: t("channels.part_back", { what: account.limited[0].what, when: T.until(account.limited[0].until_ms) }) };
-  return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice };
+  if (account.limited[0]) return { get text() { return t("channels.st_partial"); }, tone: "yellow", icon: "warn", note: t("channels.part_back", { what: say(account.limited[0].what), when: T.until(account.limited[0].until_ms) }) };
+  return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice.map(say).join(" · ") };
 }
 export const usable = (channel: Channel) => channel.accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state));
 /** 渠道最要紧的一个问题，没有就是空。 */
 export function troubleOf(channel: Channel): Look | null {
-  if (channel.check?.state === "failed") return { get text() { return t("channels.check_failed"); }, tone: "red", icon: "bad", note: channel.check.reason };
+  if (channel.check?.state === "failed") return { get text() { return t("channels.check_failed"); }, tone: "red", icon: "bad", note: say(channel.check.reason) };
   if (!channel.accounts.length) return { get text() { return t("channels.no_account"); }, tone: "red", icon: "warn", note: "" };
   if (channel.accounts.every((one) => !one.enabled)) return { get text() { return t("channels.all_off"); }, tone: "yellow", icon: "pause", note: "" };
   const bad = channel.accounts.filter((one) => one.enabled).map(stateOf).filter((one) => one.tone === "red" || one.tone === "yellow").sort((a, b) => Number(b.tone === "red") - Number(a.tone === "red"));
@@ -53,7 +52,7 @@ const SIGN: Record<string, string> = { USD: "$", CNY: "¥" };
 export function Left(props: { balance: Balance | null; int?: number }) {
   const now = () => props.balance;
   return (
-    <If when={now() && !now()!.error && !now()!.unlimited && now()!.left != null} else={<Label tone={now()?.error ? "muted" : "faint"} text={now()?.unlimited ? t("channels.unlimited") : now()?.error ? t("channels.unknown") : "–"} tip={now()?.error ?? undefined} />}>
+    <If when={now() && !now()!.error && !now()!.unlimited && now()!.left != null} else={<Label tone={now()?.error ? "muted" : "faint"} text={now()?.unlimited ? t("channels.unlimited") : now()?.error ? t("channels.unknown") : "–"} tip={say(now()?.error) || undefined} />}>
       <View class="flex-row items-center"><View class="w-4 items-end"><Label tone="muted" text={SIGN[now()!.currency] ?? ""} tip={now()!.currency} /></View><Amount kind="count" digits={2} int={props.int ?? 5} value={now()!.left} tone={now()!.low ? "yellow" : "default"} /></View>
     </If>
   );

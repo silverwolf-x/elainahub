@@ -95,7 +95,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     assert!(!page(&plugins).enabled, "没有启用就在运行");
     let plugins = plugins.rebuild(&settings(&plugins, form, "none"));
     let info = page(&plugins);
-    assert_eq!((info.form.as_str(), info.stopped.as_str()), (if form == "dll" { "dll" } else { "builtin" }, ""));
+    assert_eq!((info.form.as_str(), info.stopped), (if form == "dll" { "dll" } else { "builtin" }, None));
 
     let mut req = request(1 << 20, &[]);
     assert!(plugins.request(&mut req, &|_| true).is_none());
@@ -192,9 +192,9 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     for _ in 0..3 {
         assert!(plugins.pick(&req, &[candidate(7, 0)]).prefer.is_none());
     }
-    writeln!(seen, "{}", page(&plugins).stopped).expect("write");
+    writeln!(seen, "{:?}", page(&plugins).stopped).expect("write");
     let plugins = plugins.rebuild(&settings(&plugins, form, "none"));
-    assert_eq!(page(&plugins).stopped, "");
+    assert_eq!(page(&plugins).stopped, None);
     assert_eq!(plugins.pick(&req, &[candidate(8, 0)]).prefer, Some(0));
 
     assert_eq!(dir.join("plugins/.running").exists(), form == "dll");

@@ -9,6 +9,11 @@ name = { zh = "模型被换提醒", en = "Swapped model warning" }
 about = { zh = "上游报告的模型和你要的不一样时提醒。", en = "Warns when the upstream reports a different model than requested." }
 off = { zh = "模型被换不再提醒", en = "No warning when the model is swapped" }
 
+[text]
+rows_skipped = { zh = "ft_facts 第 %{from} 到 %{to} 行里有 %{bad} 行读不懂，已跳过", en = "Skipped %{bad} unreadable rows among ft_facts rows %{from} to %{to}" }
+settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
+alias_text = { zh = "别名 %{sent} 的值要是文字", en = "The value of alias %{sent} must be text" }
+
 [[source]]
 repo = "https://github.com/openai/codex"
 commit = "0b24cbb599bfce78ebcde2736dac3182bdb2e810"

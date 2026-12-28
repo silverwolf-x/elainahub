@@ -180,28 +180,26 @@ unsafe extern "system" fn quit_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
 }
 
 /// 用默认浏览器打开。
-fn browse(hwnd: HWND, url: &str) {
+fn browse(hwnd: HWND, url: &str) -> Result<(), Said> {
     let code = unsafe { ShellExecuteW(hwnd, w!("open"), wide(url).as_ptr(), null(), null(), SW_SHOWNORMAL) } as usize;
     // By contract a result above 32 is success.
-    if code <= 32 {
-        message_box(&format!("打不开浏览器（错误码 {code}）。请在一分钟内复制这个网址，自己打开：\n{url}"));
-    }
+    if code > 32 { Ok(()) } else { Err(Said::new("tray.browser_failed").with("code", code).with("url", url)) }
 }
 
 fn registry(status: WIN32_ERROR) -> io::Result<()> {
     if status == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(status as i32)) }
 }
 
-fn autostarts() -> Result<bool, String> {
+fn autostarts() -> Result<bool, Said> {
     let (kind, data, size) = (null_mut(), null_mut(), null_mut());
     let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, kind, data, size) };
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(false);
     }
-    registry(status).map(|()| true).map_err(|e| format!("读不出开机启动的设置：{e}"))
+    registry(status).map(|()| true).map_err(|e| Said::new("tray.autostart_unread").with("detail", e.to_string()))
 }
 
-fn set_autostart(command: Option<&str>) -> Result<(), String> {
+fn set_autostart(command: Option<&str>) -> Result<(), Said> {
     let status = match command {
         Some(command) => {
             let text = wide(command);
@@ -210,7 +208,7 @@ fn set_autostart(command: Option<&str>) -> Result<(), String> {
         }
         None => unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME) },
     };
-    registry(status).map_err(|e| format!("开机启动没有改成：{e}"))
+    registry(status).map_err(|e| Said::new("tray.autostart_failed").with("detail", e.to_string()))
 }
 
 /// 开着的面板。丢掉就关上：作业的句柄一关，系统就结束里面的进程。主程序不管怎么退出，句柄都会关。
@@ -294,14 +292,15 @@ impl App {
         }
     }
 
-    fn open_panel(&self) -> Result<(), String> {
+    fn open_panel(&self) -> Result<(), Said> {
         let (url, ticket) = match self.gateway.borrow().as_ref() {
             Some(gateway) => (gateway.address(), gateway.ticket()?),
             None => return Ok(()),
         };
-        let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
+        let exe = std::env::current_exe().map_err(|e| Said::new("config.exe_path").with("detail", e.to_string()))?;
         let exe = exe.with_file_name("tray").join("elainahub-tray.exe");
-        let failed = |e: io::Error| format!("{}：{e}", exe.display());
+        let path = exe.display().to_string();
+        let failed = |e: io::Error| Said::new("tray.program_failed").with("path", path.as_str()).with("detail", e.to_string());
         let (x, y) = self.icon_at().map_err(failed)?;
         let job = job().map_err(failed)?;
         // 口令只能用一次，一分钟作废。命令行别的程序看得到，所以放环境变量。
@@ -315,7 +314,10 @@ impl App {
             // 不在作业里，主程序退出时就没有人关它。
             return Err(match child.kill() {
                 Ok(()) => failed(e),
-                Err(left) => format!("{}；也停不掉它：{left}", failed(e)),
+                Err(left) => {
+                    let say = Said::new("tray.program_stuck").with("path", path).with("detail", e.to_string());
+                    say.with("left", left.to_string())
+                }
             });
         }
         let (process, window) = (child.id(), self.hwnd as usize);
@@ -360,10 +362,8 @@ impl App {
 
     fn open_page(&self, request: Option<u64>) {
         let url = self.gateway.borrow().as_ref().map(|gateway| gateway.open_url(request));
-        match url {
-            Some(Ok(url)) => browse(self.hwnd, &url),
-            Some(Err(e)) => message_box(&e),
-            None => {}
+        if let Some(Err(why)) = url.map(|url| browse(self.hwnd, &url?)) {
+            message_box(&self.text(&why));
         }
         self.hide();
     }
@@ -371,7 +371,7 @@ impl App {
     fn toggle_autostart(&self) {
         let changed = autostarts().and_then(|on| set_autostart((!on).then_some(self.autostart.as_str())));
         if let Err(e) = changed {
-            message_box(&e);
+            message_box(&self.text(&e));
         }
     }
 
@@ -420,7 +420,7 @@ impl App {
             Ok(true) => MF_CHECKED,
             Ok(false) => MF_UNCHECKED,
             Err(e) => {
-                log::error!("{e}");
+                log::error!("{}", self.text(&e));
                 MF_GRAYED
             }
         };
@@ -527,7 +527,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 }
 
 /// Runs the tray until the user quits, then shuts the gateway down. `quiet` keeps the panel closed at first.
-pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool) -> Result<(), String> {
+pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool) -> Result<(), Said> {
     let (tell, notes) = mpsc::channel();
     let app = match create(instance, autostart, notes) {
         Ok(app) => app,
@@ -561,7 +561,7 @@ pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool
     let result = loop {
         match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
             0 => break Ok(()),
-            -1 => break Err(format!("消息循环出错：{}", io::Error::last_os_error())),
+            -1 => break Err(Said::new("tray.start.loop").with("detail", io::Error::last_os_error().to_string())),
             _ => unsafe { DispatchMessageW(&message) },
         };
     };
@@ -570,13 +570,13 @@ pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool
     result
 }
 
-fn create(instance: &Instance, autostart: String, notes: mpsc::Receiver<(String, String)>) -> Result<Rc<App>, String> {
-    let failed = |e: io::Error| format!("无法创建窗口：{e}");
+fn create(instance: &Instance, autostart: String, notes: mpsc::Receiver<(String, String)>) -> Result<Rc<App>, Said> {
+    let failed = |e: io::Error| Said::new("tray.start.window").with("detail", e.to_string());
     unsafe {
         // ShellExecuteW 可能要用 COM。
         let com = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
         if com < 0 {
-            return Err(format!("无法初始化 COM：{}", io::Error::from_raw_os_error(com)));
+            return Err(Said::new("tray.start.com").with("detail", io::Error::from_raw_os_error(com).to_string()));
         }
         let module = made(GetModuleHandleW(null())).map_err(failed)?;
         let (width, height) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));

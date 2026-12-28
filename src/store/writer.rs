@@ -12,14 +12,14 @@ use std::time::{Duration, Instant};
 use elaina_plugin::outcome;
 
 use super::clean::Cleaner;
-use super::query::result_name;
+use super::query::{result_name, said};
 use super::{DAY_MS, HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock, owed};
 use crate::cost::{self, CostState};
 use crate::now_ms;
 use crate::parse::{Parsed, ParsedTry, parse};
 use crate::plugins::{PluginError, Plugins};
 use crate::redact::{HeaderList, HeaderRules};
-use crate::said::{self, Said};
+use crate::said::Said;
 use crate::scan::{class_name, same_model};
 use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
 use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
@@ -44,7 +44,7 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 表的版本。改了 `SCHEMA` 就加一：版本不同的库改名留存，另建新的，不升级。
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 /// 库的版本不同。只在程序里用，SQLite 没有这个编号。
 const OTHER_VERSION: i32 = -1;
 
@@ -165,7 +165,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
     let version = db.int("PRAGMA user_version", &[])?;
     let empty = version == 0 && db.int("SELECT count(*) FROM sqlite_master", &[])? == 0;
     if version != VERSION && !empty {
-        return Err(DbError::new(OTHER_VERSION, format!("{} 是别的版本建的", super::FILE)));
+        return Err(DbError::new(OTHER_VERSION, Said::new("error.db.other_version").with("file", super::FILE)));
     }
     // auto_vacuum 只在建第一张表之前有效。
     db.exec(
@@ -327,7 +327,7 @@ fn summary(p: &Parsed) -> RequestView {
         ttft_ms: last.and_then(|t| t.facts.ttft_ms),
         duration_ms: p.duration_ms,
         usage: p.usage,
-        error: p.error.clone(),
+        error: said(p.error.clone()),
         origin: p.origin.name().into(),
         plugin: p.origin.plugin().0.to_owned(),
         replay_of: p.origin.plugin().1,
@@ -500,13 +500,14 @@ impl<'a> Inserts<'a> {
             cache.label(tx, 0, t.channel_id, &t.channel)?;
             cache.label(tx, 1, t.account_id, &t.account)?;
             let [a, b, c, d, e, f] = tokens(&t.usage);
+            let why = serde_json::json!(Said::new(t.why)).to_string();
             self.attempt.run(&[
                 Value::Int(id),
                 Value::Int(t.seq.into()),
                 Value::Int(t.channel_id.into()),
                 Value::Int(t.account_id.into()),
                 Value::Text(&t.facts.model_sent),
-                Value::Text(t.why),
+                Value::Text(&why),
                 Value::Int(t.status.into()),
                 Value::Int(t.rule.into()),
                 Value::Int(t.duration_ms.into()),
@@ -594,7 +595,7 @@ fn put_health(tx: &Tx<'_>, row: &HealthRow) -> Result<(), DbError> {
 }
 
 pub(super) fn put_finding(tx: &Tx<'_>, f: &Finding) -> Result<(), DbError> {
-    let bad = |e: serde_json::Error| DbError::new(1, format!("结论写不成 JSON：{e}"));
+    let bad = |e: serde_json::Error| DbError::new(1, Said::new("error.db.finding").with("detail", e.to_string()));
     let mut detail = serde_json::to_value(&f.verdict).map_err(bad)?;
     let verdict = detail.as_object_mut().and_then(|o| o.remove("verdict"));
     let verdict = verdict.as_ref().and_then(|v| v.as_str()).unwrap_or_default();
@@ -653,7 +654,7 @@ fn save(
         if tx.in_transaction() {
             Ok(())
         } else {
-            Err(DbError::new(13, "磁盘满或读写出错，这一批已回滚"))
+            Err(DbError::new(13, Said::new("error.db.rolled_back")))
         }
     };
     if !records.is_empty() {
@@ -762,11 +763,11 @@ impl Writer {
             Err(e) => Some(Said::new("notice.log_unread").with("detail", e.to_string())),
         };
         if let Some(say) = lost {
-            self.shared.note(say.text(said::DEFAULT));
+            self.shared.note(say.clone());
             self.shared.secrets.notices().raise("info", "log_lost", say);
         }
         if let Err(e) = fs::write(&file, RUNNING) {
-            self.shared.note(format!("写不了 {}：{e}", file.display()));
+            self.shared.note(Said::new("error.db.write").with("path", file.display().to_string()).with("detail", e.to_string()));
         }
     }
 
@@ -779,7 +780,7 @@ impl Writer {
     pub(super) fn supervise(mut self) {
         while catch_unwind(AssertUnwindSafe(|| self.run())).is_err() {
             self.shared.restarts.fetch_add(1, Relaxed);
-            self.shared.note("写日志的线程崩溃，已重启".into());
+            self.shared.note(Said::new("error.db.crashed"));
             if self.current.take().is_some() {
                 self.shared.details_lost.fetch_add(1, Relaxed);
             }
@@ -889,7 +890,7 @@ impl Writer {
             let Ok(p) = catch_unwind(AssertUnwindSafe(|| parse(item.record, secrets, rules))) else {
                 self.shared.details_lost.fetch_add(1, Relaxed);
                 self.shared.parse_errors.fetch_add(1, Relaxed);
-                self.shared.note("解析一条请求时出错，已跳过".into());
+                self.shared.note(Said::new("error.db.parse"));
                 continue;
             };
             self.shared.parse_errors.fetch_add(p.unread.into(), Relaxed);
@@ -908,7 +909,7 @@ impl Writer {
             if self.due() {
                 self.attempt();
             }
-            let why = || lock(&self.shared.status).error.clone();
+            let why = || lock(&self.shared.status).error.clone().unwrap_or_else(|| Said::new("error.db.closed"));
             job(self.db.as_ref().ok_or_else(|| DbError::new(14, why())));
         }
     }
@@ -924,7 +925,7 @@ impl Writer {
         };
         let checked = opened.and_then(|db| {
             if self.suspect && db.rows("PRAGMA quick_check(1)", &[], |r| r.text(0))? != ["ok"] {
-                return Err(DbError::new(11, "数据库文件损坏"));
+                return Err(DbError::new(11, Said::new("error.db.damaged")));
             }
             Ok(db)
         });
@@ -987,7 +988,7 @@ impl Writer {
             match self.commit(db, n) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_environment() => return Err(e),
-                Err(e) => self.shared.note(format!("一批日志写入失败，改为逐条写：{e}")),
+                Err(e) => self.shared.note(Said::new("error.db.batch").with("detail", e.to_string())),
             }
             self.careful = true;
         }
@@ -998,7 +999,7 @@ impl Writer {
                 return Err(e);
             }
             self.shared.write_errors.fetch_add(1, Relaxed);
-            self.shared.note(format!("用量汇总或冷却写不进去，已放弃：{e}"));
+            self.shared.note(Said::new("error.db.extra").with("detail", e.to_string()));
             self.extra = Extra::default();
         }
         while let Some(p) = self.batch.pop_front() {
@@ -1019,7 +1020,7 @@ impl Writer {
                 Err(e) => {
                     self.shared.write_errors.fetch_add(1, Relaxed);
                     self.shared.details_lost.fetch_add(1, Relaxed);
-                    self.shared.note(format!("一条日志写不进去，只留下用量：{e}"));
+                    self.shared.note(Said::new("error.db.one").with("detail", e.to_string()));
                     let (key, hour) = hour_of(&p);
                     self.extra.lost.entry(key).or_default().add(&Hour { no_detail: 1, ..hour });
                     self.extra.plugins = Some(p.plugins.clone());
@@ -1056,7 +1057,7 @@ impl Writer {
         if self.shared.live.receiver_count() > 0 {
             let mut view = summary(p);
             if let Err(e) = cost::fill(db, &p.plugins, std::slice::from_mut(&mut view)) {
-                self.shared.note(format!("读不出请求的花费：{e}"));
+                self.shared.note(Said::new("error.db.cost").with("detail", e.to_string()));
             }
             // 发送失败只会是最后一个订阅者刚走。
             let _ = self.shared.live.send(Some(Arc::new(view)));
@@ -1066,14 +1067,15 @@ impl Writer {
     pub(super) fn report(&self, errors: Vec<PluginError>) {
         for e in errors {
             self.shared.plugin_errors.fetch_add(1, Relaxed);
-            self.shared.note(format!("插件 {}：{}", e.plugin, e.reason));
+            let why = crate::plugins::said(&e.plugin, &e.reason);
+            self.shared.note(Said::new("error.db.plugin").with("plugin", e.plugin).with("why", why));
         }
     }
 
     fn recovered(&mut self) {
         self.retry = Duration::ZERO;
         self.retry_at = None;
-        lock(&self.shared.status).error.clear();
+        lock(&self.shared.status).error = None;
     }
 
     /// 环境问题：什么都不丢，过一会儿再试。
@@ -1087,8 +1089,8 @@ impl Writer {
         if !e.is_busy() {
             self.shared.write_errors.fetch_add(1, Relaxed);
         }
-        lock(&self.shared.status).error = e.to_string();
-        self.shared.note(e.to_string());
+        lock(&self.shared.status).error = Some(e.say());
+        self.shared.note(e.say());
     }
 
     /// 刷新磁盘占用。两次文件属性查询。
@@ -1115,7 +1117,7 @@ impl Writer {
             Ok(()) => self.db = Some(db),
             Err(e) => {
                 self.shared.write_errors.fetch_add(1, Relaxed);
-                self.shared.note(format!("清理失败，下一小时再试：{e}"));
+                self.shared.note(Said::new("error.db.clean").with("detail", e.to_string()));
                 self.keep(db, Some(&e));
             }
         }
@@ -1147,7 +1149,7 @@ fn set_aside(shared: &Shared, damaged: bool) -> Result<(), DbError> {
     // 读连接占着文件就改不了名。
     *lock(&shared.reader) = None;
     let kept = shared.dir.join(format!("telemetry.{}.{}", now_ms(), if damaged { "bad" } else { "old" }));
-    let failed = |e: std::io::Error| DbError::new(14, format!("旧数据库无法改名：{e}"));
+    let failed = |e: std::io::Error| DbError::new(14, Said::new("error.db.rename").with("detail", e.to_string()));
     let size = fs::metadata(&shared.path).map_err(failed)?.len();
     fs::rename(&shared.path, &kept).map_err(failed)?;
     for suffix in ["-wal", "-shm"] {
@@ -1163,7 +1165,7 @@ fn set_aside(shared: &Shared, damaged: bool) -> Result<(), DbError> {
         ("info", "store_replaced", "notice.store_replaced")
     };
     let say = Said::new(key).with("path", kept.display().to_string());
-    shared.note(say.text(said::DEFAULT));
+    shared.note(say.clone());
     shared.secrets.notices().raise(level, code, say);
     Ok(())
 }

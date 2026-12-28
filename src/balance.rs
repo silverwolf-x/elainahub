@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::discover::{PROBE_TIMEOUT, auth_headers, exchange};
 use crate::now_ms;
+use crate::said::Said;
 use crate::types::Protocol;
 use crate::upstream::HttpClient;
 
@@ -28,7 +29,7 @@ pub struct Balance {
     /// 读成功的接口，下次先试它。
     pub source: &'static str,
     pub checked_ms: i64,
-    pub error: Option<String>,
+    pub error: Option<Said>,
 }
 
 struct Kind {
@@ -129,7 +130,7 @@ fn low(found: &Balance) -> bool {
 static PER_UNIT: LazyLock<Mutex<HashMap<String, (f64, Instant)>>> = LazyLock::new(Mutex::default);
 const PER_UNIT_TTL: Duration = Duration::from_secs(3600);
 
-async fn per_unit(client: &HttpClient, base: &str) -> Result<f64, String> {
+async fn per_unit(client: &HttpClient, base: &str) -> Result<f64, Said> {
     if let Some(known) = PER_UNIT.lock().unwrap_or_else(PoisonError::into_inner).get(base)
         && known.1.elapsed() < PER_UNIT_TTL
     {
@@ -138,11 +139,11 @@ async fn per_unit(client: &HttpClient, base: &str) -> Result<f64, String> {
     let url = format!("{base}/api/status");
     let reply = exchange(client, Method::GET, &url, HeaderMap::new(), Bytes::new(), PROBE_TIMEOUT, None)
         .await
-        .map_err(|failure| format!("读不到站点的额度换算：{}", failure.message))?;
+        .map_err(|failure| Said::new("balance.unit_unread").with("why", failure.message))?;
     let found = reply.json().filter(|_| reply.ok()).and_then(|body| amount(body.pointer("/data/quota_per_unit")?));
     let per = found
         .filter(|n| *n > 0.0)
-        .ok_or_else(|| format!("读不到站点的额度换算（/api/status 回了 {}）", reply.status))?;
+        .ok_or_else(|| Said::new("balance.unit_missing").with("status", reply.status))?;
     PER_UNIT.lock().unwrap_or_else(PoisonError::into_inner).insert(base.to_owned(), (per, Instant::now()));
     Ok(per)
 }
@@ -156,10 +157,10 @@ fn rescale(found: Balance, per: f64) -> Balance {
 /// `base` 是不带 `/v1` 的站点地址。`last` 是上次成功的接口。
 pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Balance {
     let checked_ms = now_ms();
-    let failed = |error: String| Balance { checked_ms, error: Some(error), ..Balance::default() };
+    let failed = |error: Said| Balance { checked_ms, error: Some(error), ..Balance::default() };
     let host = base.rsplit("://").next().unwrap_or(base).split(['/', ':']).next().unwrap_or_default();
     if matches!(host, "api.openai.com" | "api.anthropic.com") {
-        return failed("官方 API 密钥查不到余额".into());
+        return failed(Said::new("balance.official"));
     }
     let mut kinds: Vec<&Kind> = KINDS.iter().filter(|k| k.host == host).collect();
     if kinds.is_empty() {
@@ -168,20 +169,19 @@ pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Bal
     }
     let headers: HeaderMap = auth_headers(Protocol::Chat, key);
     // 报最有用的那个原因：密钥没权限、格式变了、网络不通，最后才是不支持。
-    let mut worst = (0, "这个渠道没有认识的余额接口".to_owned());
+    let mut worst = (0, Said::new("balance.unsupported"));
     for kind in kinds {
         let url = format!("{base}{}", kind.path);
         let (rank, why) = match exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT, None)
             .await
         {
-            Err(failure) if failure.message.ends_with("秒没有收完响应") => {
-                (1, format!("余额接口 {} 秒没有回答", PROBE_TIMEOUT.as_secs()))
-            }
-            Err(failure) => (1, format!("网络不通：{}", failure.message)),
-            Ok(reply) if matches!(reply.status, 401 | 403) => (3, format!("密钥没有查余额的权限（{}）", reply.status)),
+            Err(failure) => (1, Said::new("balance.unreachable").with("why", failure.message)),
+            Ok(reply) if matches!(reply.status, 401 | 403) => (3, Said::new("balance.denied").with("status", reply.status)),
             // 404 和网页是没有这个接口；别的错照实说。
             Ok(reply) if matches!(reply.status, 404 | 405) || (reply.status < 400 && !reply.ok()) => continue,
-            Ok(reply) if !reply.ok() => (2, format!("余额接口 {} 回了 {}", kind.path, reply.describe(key))),
+            Ok(reply) if !reply.ok() => {
+                (2, Said::new("balance.refused").with("path", kind.path).with("why", reply.describe(key)))
+            }
             Ok(reply) => match reply.json().as_ref().and_then(kind.read) {
                 Some(mut found) => {
                     if kind.id == "new-api" {
@@ -193,7 +193,7 @@ pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Bal
                     let low = low(&found);
                     return Balance { source: kind.id, checked_ms, low, ..found };
                 }
-                None => (2, format!("余额接口的回答格式认不出（{}）", kind.path)),
+                None => (2, Said::new("balance.unreadable").with("path", kind.path)),
             },
         };
         if rank > worst.0 {

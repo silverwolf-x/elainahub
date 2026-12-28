@@ -1,6 +1,7 @@
 import { t } from "nsh/i18n";
 import { cleanup, effect, Overlay, safeAreaInsets, signal, Text, windowSize } from "nsh";
 import { Button as Base, Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
+import { why } from "../api";
 import { Icon } from "./Icon";
 import { RING, WASH } from "./tokens";
 
@@ -33,6 +34,8 @@ export function toast(options: ToastOptions | string) {
   manager.push(id, { text: given.text, tone: given.tone ?? "default", action: action?.text ?? "" }, { timeout: action ? 8000 : 4000 });
   sync();
 }
+
+export const complain = (error: unknown) => toast({ text: why(error), tone: "red" });
 
 type Shown = { text: string; tone: string; action: string };
 

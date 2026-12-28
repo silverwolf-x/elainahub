@@ -12,7 +12,7 @@ use crate::ledger::Payer;
 use crate::said::Said;
 use crate::types::{AccountKind, Discovery, Fault, ImportReport, Origin, Secret};
 use crate::upstream::mask_proxy;
-use crate::{App, mask, proxy_for};
+use crate::{App, proxy_for};
 
 /// 探测用哪个账号的密钥：指定的，否则第一个启用的 API 密钥账号。
 pub(crate) fn usable_key(app: &App, channel: &Channel, account: Option<u32>) -> Option<(u32, String)> {
@@ -35,7 +35,7 @@ async fn probe(
     let client = payer.app.upstreams.client(proxy, private);
     let client = client.map_err(|why| Broken::fixed(Fault::Proxy(mask_proxy(proxy)), why))?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
-    let hide = |broken: Broken| Broken { why: mask::mask(broken.why, std::iter::once(key)), ..broken };
+    let hide = |broken: Broken| Broken { why: payer.app.secrets.mask_said(broken.why, &[key.to_owned()]), ..broken };
     discover(payer, &client, base_url, key, early).await.map_err(hide)
 }
 
@@ -165,9 +165,8 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
         }
         _ if made["accounts"]["added"].as_array().is_some_and(|added| !added.is_empty()) => Ok(()),
         _ => Err(Failure::bad(
-            made["accounts"]["rejected"][0][1]
-                .as_str()
-                .map_or_else(|| Said::new("error.no_usable_key"), |why| why.to_owned().into()),
+            Said::deserialize(&made["accounts"]["rejected"][0][1])
+                .unwrap_or_else(|_| Said::new("error.no_usable_key")),
         )),
     };
     if let Err(why) = finished {
@@ -275,7 +274,7 @@ pub(super) async fn rediscover(app: &Arc<App>, id: u32, again: Again) -> Outcome
     }
     if let Some(model) = again.model.or_else(|| hidden::default_model(&channel, account)) {
         let measured = hidden::measure(app, &channel, account, &model).await;
-        let measured = measured.map_err(|why| app.secrets.mask(why));
+        let measured = measured.map_err(|why| app.secrets.mask_said(why, &[]));
         app.update(None, |draft| {
             let entry = draft.cache.entry(id).or_default();
             if let (Ok((tokens, _)), Some(discovery)) = (&measured, &mut entry.discovery) {

@@ -73,7 +73,7 @@ impl Said {
     }
 }
 
-fn show(name: &str, value: &Value, language: &str) -> String {
+pub(crate) fn show(name: &str, value: &Value, language: &str) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Array(all) => {
@@ -96,13 +96,6 @@ fn time(at_ms: i64) -> String {
     let local = clock::local_ms(at_ms);
     let (date, minute) = (clock::date(local), local.rem_euclid(86_400_000) / 60_000);
     format!("{}-{:02}-{:02} {:02}:{:02}", date / 10_000, date / 100 % 100, date % 100, minute / 60, minute % 60)
-}
-
-/// 还没有编号的话原样带过去，不翻译。
-impl From<String> for Said {
-    fn from(detail: String) -> Said {
-        Said::new("error.detail").with("detail", detail)
-    }
 }
 
 impl From<Said> for Value {

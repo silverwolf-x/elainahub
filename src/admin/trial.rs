@@ -55,14 +55,15 @@ pub(super) async fn ask(
     account: u32,
     model: &str,
     say: (&str, u32),
-) -> Result<(Protocol, Asked), String> {
-    let account = app.pool.get(account).filter(|a| a.channel == channel.id).ok_or("渠道里没有这个账号")?;
+) -> Result<(Protocol, Asked), Said> {
+    let account = app.pool.get(account).filter(|a| a.channel == channel.id);
+    let account = account.ok_or_else(|| Said::new("error.account_missing"))?;
     if account.kind != AccountKind::ApiKey {
-        return Err("登录账号只服务官方客户端，不能用来测试".into());
+        return Err(Said::new("detect.login_untestable"));
     }
-    let endpoint = endpoint(channel, model).ok_or("渠道没有可用的端点")?;
+    let endpoint = endpoint(channel, model).ok_or_else(|| Said::new("detect.no_base"))?;
     let client = app.upstreams.for_account(channel, &account)?;
-    let auth = app.pool.auth(&account).await.map_err(|e| e.to_string())?;
+    let auth = app.pool.auth(&account).await?;
     let payer = Payer::of(app, origin, channel, account.id);
     let apply = |protocol, headers: &mut hyper::HeaderMap| auth.apply(protocol, headers);
     let to = (endpoint.protocol, endpoint.prefix.trim_end_matches('/'), model);
@@ -123,7 +124,7 @@ pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
     let (body, error) = match &asked.sent {
         Ok(reply) if reply.ok() => match reply.json() {
             Some(body) => (body, None),
-            None => (Value::Null, Some("上游回的不是 JSON".to_owned())),
+            None => (Value::Null, Some(Said::new("detect.not_json"))),
         },
         Ok(reply) => (Value::Null, Some(reply.describe(""))),
         Err(failure) => (Value::Null, Some(failure.message.clone())),

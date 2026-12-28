@@ -7,6 +7,7 @@ use regex_lite::Regex;
 use serde::Deserialize;
 
 use crate::config::NameConfig;
+use crate::said::Said;
 
 /// 插件报上来的一个官方型号。`same` 是它的别的官方写法。
 #[derive(Clone, PartialEq, Debug, Deserialize)]
@@ -51,8 +52,8 @@ pub(crate) struct Names {
 }
 
 /// 整个匹配干净的名字，不用自己写 `^` 和 `$`。
-pub(crate) fn compile(pattern: &str) -> Result<Regex, String> {
-    Regex::new(&format!("^(?:{pattern})$")).map_err(|e| format!("正则写错了：{e}"))
+pub(crate) fn compile(pattern: &str) -> Result<Regex, Said> {
+    Regex::new(&format!("^(?:{pattern})$")).map_err(|e| Said::new("error.start.regex").with("detail", e.to_string()))
 }
 
 /// 去掉末尾的一个日期：`-2025-08-07`、`-20250807`、`-250807`、`-0807`。
@@ -138,7 +139,7 @@ pub(crate) fn is_marked(model: &str) -> bool {
 
 impl Names {
     /// `models` 是空的（插件关着）时不归类，只留下用户的开关。时间 O(型号数 + 用户规则数)。
-    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>) -> Result<Names, String> {
+    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>) -> Result<Names, Said> {
         let mut names = Names::default();
         for model in models {
             let own = user.get(&model.name);
@@ -172,7 +173,7 @@ impl Names {
         Ok(names)
     }
 
-    fn add(&mut self, name: &str, vendor: &str, pattern: Option<&str>, own: Option<&NameConfig>) -> Result<(), String> {
+    fn add(&mut self, name: &str, vendor: &str, pattern: Option<&str>, own: Option<&NameConfig>) -> Result<(), Said> {
         if pattern.is_some() {
             self.custom.push(self.rules.len());
         }
@@ -184,7 +185,7 @@ impl Names {
             builtin: false,
             changed: pattern.is_some(),
             enabled: own.is_none_or(|own| own.enabled),
-            regex: pattern.map(compile).transpose().map_err(|why| format!("模型名 {name} 的{why}"))?,
+            regex: pattern.map(compile).transpose().map_err(|why| Said::new("error.start.model_regex").with("name", name).with("why", why))?,
             strict: false,
         });
         Ok(())
@@ -251,7 +252,7 @@ impl Names {
     }
 
     /// 渠道列出的名字里，这个正则会匹配哪些。
-    pub fn preview(&self, pattern: &str) -> Result<Vec<&str>, String> {
+    pub fn preview(&self, pattern: &str) -> Result<Vec<&str>, Said> {
         let regex = compile(pattern)?;
         let fits = |model: &&str| {
             let (full, base) = clean(model);

@@ -17,8 +17,8 @@ struct Quota {
 }
 
 fn permille(settings: &str) -> Result<u16, String> {
-    let all: Json = serde_json::from_str(settings).map_err(|e| format!("设置读不懂：{e}"))?;
-    let percent = all["percent"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or("percent 要是整数")?;
+    let all: Json = serde_json::from_str(settings).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
+    let percent = all["percent"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or(elaina_plugin::said!("percent_int").to_string())?;
     Ok(percent.saturating_mul(10))
 }
 
@@ -49,7 +49,7 @@ impl Plugin for Quota {
         }
         for candidate in all.iter().filter(|c| c.used_permille != UNKNOWN && c.used_permille >= limit) {
             if candidate.reset_at_ms > now_ms() {
-                out.avoid(candidate.account, &format!("回避：额度 {}%", candidate.used_permille / 10));
+                out.avoid(candidate.account, &elaina_plugin::said!("avoid_quota", percent = candidate.used_permille / 10).to_string());
             }
         }
         Ok(())

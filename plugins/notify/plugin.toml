@@ -6,6 +6,22 @@ name = { zh = "系统通知", en = "Notifications" }
 about = { zh = "请求全部失败或密钥失效时弹 Windows 通知。", en = "Shows a Windows notification when requests fail or a key stops working." }
 off = { zh = "出问题不弹系统通知", en = "No system notification on problems" }
 
+[text]
+down_balance = { zh = "渠道「%{channel}」的账号「%{account}」：余额不足", en = "Account “%{account}” of channel “%{channel}”: insufficient balance" }
+down_payment = { zh = "渠道「%{channel}」的账号「%{account}」：上游要求付费（402）", en = "Account “%{account}” of channel “%{channel}”: the upstream requires payment (402)" }
+down_key = { zh = "渠道「%{channel}」的账号「%{account}」：密钥失效（401）", en = "Account “%{account}” of channel “%{channel}”: the key is no longer valid (401)" }
+down_forbidden = { zh = "渠道「%{channel}」的账号「%{account}」：被上游拒绝（403）", en = "Account “%{account}” of channel “%{channel}”: rejected by the upstream (403)" }
+mismatch_body = { zh = "渠道「%{channel}」的账号「%{account}」：请求 %{sent}，上游回报 %{reported}", en = "Account “%{account}” of channel “%{channel}”: asked for %{sent}, the upstream reported %{reported}" }
+settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
+setting_missing = { zh = "设置里没有 %{key}", en = "Setting %{key} is missing" }
+account_down = { zh = "账号用不了", en = "Account unavailable" }
+no_channel = { zh = "没有渠道可用，请求没有发出去", en = "No channel was available, so the request was not sent" }
+all_failed = { zh = "这个请求试过的 %{n} 个渠道都失败了，最后一次的状态码是 %{status}", en = "All %{n} channels tried for this request failed; the last status was %{status}" }
+model_failed = { zh = "模型 %{model} 请求失败", en = "Request for model %{model} failed" }
+mismatch = { zh = "回报的模型不同", en = "A different model was reported" }
+test_title = { zh = "通知正常", en = "Notifications work" }
+test_body = { zh = "出问题时会像这样提醒你", en = "You will be told like this when something goes wrong" }
+
 [[setting]]
 key = "all_failed"
 type = "bool"

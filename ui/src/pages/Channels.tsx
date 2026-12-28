@@ -3,11 +3,11 @@ import { cleanup, signal, View, windowSize } from "nsh";
 import { type Channel, listen } from "../api";
 import { go } from "../shell/routes";
 import * as T from "../text";
-import { Amount, Brand, Button, type Column, DataTable, Dots, Empty, IconButton, Label, Pill, Protocols, SearchField, Select, StateMark, Switch, Tap } from "../ui";
+import { complain, Amount, Brand, Button, type Column, DataTable, Dots, Empty, IconButton, Label, Pill, Protocols, SearchField, Select, StateMark, Switch, Tap } from "../ui";
 import { brandOf, host, Left, leftOf, protocolsOf, troubleOf, usable } from "./channels/cells";
 import { Add, AddOverlays } from "./channels/Add";
 import { Detail } from "./channels/Detail";
-import { channels, complain, find, hear, load, place, phase, problem, recentOf, save, test, testable, tests, today } from "./channels/state";
+import { channels, find, hear, load, place, phase, problem, recentOf, save, test, testable, tests, today } from "./channels/state";
 import { setQuery } from "../shell/routes";
 
 const narrow = () => windowSize().width < 760;

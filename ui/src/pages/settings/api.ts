@@ -1,7 +1,7 @@
 import { signal } from "nsh";
 import { t } from "nsh/i18n";
-import { type Backup, call, configureServer, type DiskUsage, Failure, type Phone, type SettingsState, type StoragePart, type Update } from "../../api";
-import { toast } from "../../ui";
+import { type Backup, call, configureServer, type DiskUsage, Failure, type Phone, type SettingsState, type StoragePart, type Update, why } from "../../api";
+import { complain, toast } from "../../ui";
 
 export const state = signal<SettingsState | null>(null);
 export const phone = signal<Phone | null>(null);
@@ -11,8 +11,6 @@ export const backups = signal<Backup[] | null>(null);
 export const parts = signal<StoragePart[]>([]);
 export const problem = signal("");
 
-export const why = (error: unknown) => (error instanceof Failure ? error.message : String(error));
-export const complain = (error: unknown) => toast({ text: why(error), tone: "red" });
 
 export async function load() {
   try {

@@ -8,6 +8,9 @@ about = { zh = "记下协议转换时丢掉的字段。", en = "Records fields l
 off = { zh = "转换丢掉的字段不再记录", en = "Fields dropped by translation are no longer recorded" }
 needs = ["translate"]
 
+[text]
+losses_bad = { zh = "丢失列表读不懂：%{detail}", en = "Cannot read the list of losses: %{detail}" }
+
 [[table]]
 columns = ["time_ms int", "request int", "seq int", "path text", "channel int", "model text"]
 key = ["request", "seq", "path"]

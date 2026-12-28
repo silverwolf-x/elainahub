@@ -7,8 +7,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use hyper::Uri;
-use serde::Deserialize;
-use serde_json::json;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
 
 use super::file::TEMPLATE;
 use super::{Cache, ConfigFile, Draft, Found, check_listen, disk};
@@ -36,9 +37,24 @@ struct V1Channel {
     name: String,
     enabled: bool,
     key: String,
+    #[serde(deserialize_with = "discovery")]
     discovery: Discovery,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
+}
+
+/// v0.1 的判定依据和余额是写好的句子：依据原样带过来，余额会重新查。
+fn discovery<'de, D: Deserializer<'de>>(from: D) -> Result<Discovery, D::Error> {
+    let mut found = Value::deserialize(from)?;
+    if let Some(quota) = found.get_mut("quota") {
+        *quota = json!([]);
+    }
+    for one in found.get_mut("endpoints").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(reason) = one.get_mut("reason") {
+            *reason = Said::new("error.detail").with("detail", reason.take()).into();
+        }
+    }
+    Discovery::deserialize(found).map_err(D::Error::custom)
 }
 
 impl ConfigFile {
@@ -65,16 +81,15 @@ impl ConfigFile {
         }
     }
 
-    pub(super) fn upgrade(&mut self) -> Result<(), String> {
-        let raw = fs::read(self.v1()).map_err(|e| format!("读不出 config.json：{e}"))?;
-        let old: V1 = serde_json::from_slice(&raw).map_err(|e| {
-            format!("旧配置 config.json 读不懂（{e}）。它没有被改动；改名或删掉它再重新打开，会从空配置开始")
-        })?;
+    pub(super) fn upgrade(&mut self) -> Result<(), Said> {
+        let raw = fs::read(self.v1()).map_err(|e| Said::new("config.v1_unread").with("detail", e.to_string()))?;
+        let old: V1 =
+            serde_json::from_slice(&raw).map_err(|e| Said::new("config.v1_broken").with("detail", e.to_string()))?;
         let mut cache = Cache::new();
         let mut lost = Vec::new();
         let hosts: Vec<&str> = old.channels.iter().map(|c| c.discovery.base_url.as_str()).collect();
         let private = resolve_private(&hosts);
-        let mut draft = Draft::new(TEMPLATE, &cache, self.now.clone()).map_err(|e| e.to_string())?;
+        let mut draft = Draft::new(TEMPLATE, &cache, self.now.clone())?;
         let write = || {
             draft.set(&["next_id"], &old.next_id.into())?;
             if check_listen(&old.listen).is_ok() {
@@ -84,8 +99,8 @@ impl ConfigFile {
                 draft.set(&["window", "close_to_tray"], &true.into())?;
             }
             match open_v1(&old.client_key) {
-                Ok(key) => draft.keep("client.default".into(), Secret::ApiKey(key)),
-                Err(_) => lost.push("客户端 default".to_owned()),
+                Some(key) => draft.keep("client.default".into(), Secret::ApiKey(key)),
+                None => lost.push(Said::new("config.v1_client").with("name", "default")),
             }
             for ((priority, c), private) in (0u16..).zip(&old.channels).zip(private) {
                 let id = c.id.to_string();
@@ -105,16 +120,16 @@ impl ConfigFile {
                 let account = json!({"label": c.name, "kind": "api_key", "secret": format!("secret:{name}")});
                 draft.set(&["upstream", &id, "account", &id], &account)?;
                 match open_v1(&c.key) {
-                    Ok(key) => draft.keep(name, Secret::ApiKey(key)),
-                    Err(_) => lost.push(format!("渠道 {}", c.name)),
+                    Some(key) => draft.keep(name, Secret::ApiKey(key)),
+                    None => lost.push(Said::new("config.v1_channel").with("name", c.name.as_str())),
                 }
                 cache.insert(c.id, found(c));
             }
             Ok::<(), super::EditError>(())
         };
-        write().map_err(|e| e.to_string())?;
+        write()?;
         draft.cache = cache;
-        let next = self.finish(draft).map_err(|e| format!("旧配置转换后没有通过检查：{e}"))?;
+        let next = self.finish(draft).map_err(|e| Said::new("config.v1_invalid").with("why", Said::from(e)))?;
         let same = next.config.channels.len() == old.channels.len()
             && next.config.channels.iter().zip(&old.channels).all(|(new, old)| {
                 new.id == old.id
@@ -124,16 +139,16 @@ impl ConfigFile {
                     && new.accounts.len() == 1
             });
         if !same {
-            return Err("旧配置转换后和原来对不上，没有保存。请把 config.json 发给开发者（里面的密钥是加密的）".into());
+            return Err(Said::new("config.v1_differs"));
         }
-        let written = self.keep_secrets(&next).and_then(|()| self.commit(&next)).map_err(|e| e.to_string());
+        let written = self.keep_secrets(&next).and_then(|()| self.commit(&next)).map_err(Said::from);
         let written = written.and_then(|()| match self.read_disk()? {
             Some(text) if text == next.text => Ok(()),
-            _ => Err("写出的 config.toml 读回来不一样".to_owned()),
+            _ => Err(Said::new("config.v1_reread")),
         });
         if let Err(why) = written {
             // 旧文件没动，下次启动会重新转换。
-            self.run_unsaved(next, &why);
+            self.run_unsaved(next, why);
             return Ok(());
         }
         self.shelve_v1();
@@ -160,7 +175,7 @@ fn found(c: &V1Channel) -> Found {
         model: String::new(),
         tokens: Some(tokens),
         checked_at_ms: c.discovery.checked_at_ms,
-        error: String::new(),
+        error: None,
         past: Vec::new(),
     });
     Found {

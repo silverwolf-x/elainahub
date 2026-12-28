@@ -7,6 +7,11 @@ about = { zh = "账号额度快用完时先用别的账号。", en = "Uses other
 off = { zh = "额度快用完的账号照常使用", en = "Accounts close to their quota are still used" }
 default = true
 
+[text]
+settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
+percent_int = { zh = "percent 要是整数", en = "percent must be a whole number" }
+avoid_quota = { zh = "回避：额度 %{percent}%", en = "Avoided: %{percent}% of quota used" }
+
 [[setting]]
 key = "percent"
 type = "int"

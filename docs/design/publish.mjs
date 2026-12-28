@@ -22,7 +22,6 @@ const MAIN = [
   d(NOTES + 'plugins.md', '插件清单', '插件清单，哪些可删', '每个插件干什么，删不删'),
   d(NOTES + 'websocket.md', 'WebSocket归类调研', 'WebSocket 归类调研', 'WebSocket 请求算哪一类'),
   d(WT + 'docs/plans/91-backend-backlog.md', '后端待办', '后端待办', '界面背后还缺哪些功能'),
-  d(WT + 'docs/plans/92-nsh.md', 'NSH官方做法对照', 'NSH 官方做法对照', '我们用得和官方差在哪'),
 ];
 // 调研笔记: 表里有的用表里的名字，新增的笔记用它的一级标题
 const NOTE_NAMES = {

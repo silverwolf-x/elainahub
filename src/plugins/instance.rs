@@ -19,6 +19,7 @@ use super::view::is_credential;
 use super::{Core, Reply};
 use crate::now_ms;
 use crate::sqlite::Db;
+use crate::said::Said;
 use crate::store::Store;
 use crate::types::Finding;
 
@@ -69,24 +70,31 @@ pub struct Errand {
 fn extra_headers<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<(HeaderName, HeaderValue)>, D::Error> {
     let given = BTreeMap::<String, String>::deserialize(from)?;
     let one = |(name, value): (String, String)| {
-        let name = settable(name.as_bytes())?;
+        let name = settable(name.as_bytes()).map_err(|_| format!("header not allowed: {name}"))?;
         if is_credential(name.as_str()) || name.as_str().starts_with("proxy-") {
-            return Err(format!("不允许设 {name} 头"));
+            return Err(format!("header not allowed: {name}"));
         }
-        let value = HeaderValue::from_str(&value).map_err(|_| format!("头 {name} 的值无效"))?;
+        let value = HeaderValue::from_str(&value).map_err(|_| format!("bad header value: {name}"))?;
         Ok((name, value))
     };
     given.into_iter().map(one).collect::<Result<_, String>>().map_err(D::Error::custom)
 }
 
 fn header_name(name: &[u8]) -> Result<HeaderName, String> {
-    HeaderName::from_bytes(name).map_err(|_| format!("头名无效：{}", String::from_utf8_lossy(name)))
+    HeaderName::from_bytes(name).map_err(|_| {
+        let name = String::from_utf8_lossy(name).into_owned();
+        super::coded(Said::new("error.plugin.header_name").with("name", name))
+    })
 }
 
 /// 插件能设的头名。
 fn settable(name: &[u8]) -> Result<HeaderName, String> {
     let name = header_name(name)?;
-    if NOT_SETTABLE.contains(&name.as_str()) { Err(format!("不允许设 {name} 头")) } else { Ok(name) }
+    if NOT_SETTABLE.contains(&name.as_str()) {
+        Err(super::coded(Said::new("error.plugin.header_forbidden").with("name", name.as_str())))
+    } else {
+        Ok(name)
+    }
 }
 
 /// 复制过来、已检查过形状的操作。
@@ -148,10 +156,10 @@ extern "C" fn put(ctx: *mut c_void, code: u32, n: u64, a: Str<'_>, b: Str<'_>) {
     // SAFETY: `ctx` 来自 `Sink::out`，只在那次调用期间交给插件。
     let sink = unsafe { &mut *ctx.cast::<Sink>() };
     if code == op::ERROR {
-        sink.error = Some(a.text().unwrap_or("没有给出原因").to_owned());
+        sink.error = Some(a.text().map_or_else(|| super::coded(Said::new("error.plugins.no_reason")), str::to_owned));
         sink.panicked |= n == 1;
     } else if code >= u32::BITS || sink.allowed & (1 << code) == 0 {
-        sink.refused.push(format!("操作 {code} 不认识，或不能在这个钩子里用"));
+        sink.refused.push(super::coded(Said::new("error.plugin.bad_op").with("n", code)));
     } else {
         match read(code, n, a, b) {
             Ok(op) => sink.ops.push(op),
@@ -162,57 +170,57 @@ extern "C" fn put(ctx: *mut c_void, code: u32, n: u64, a: Str<'_>, b: Str<'_>) {
 
 fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
     fn text<'a>(value: Str<'a>, what: &str) -> Result<&'a str, String> {
-        value.text().ok_or_else(|| format!("{what}不是文字"))
+        value.text().ok_or_else(|| super::coded(Said::new("error.plugin.not_text").with("name", what)))
     }
     Ok(match code {
-        op::MODEL => match text(a, "模型名")? {
-            "" => return Err("模型名是空的".into()),
+        op::MODEL => match text(a, "model")? {
+            "" => return Err(super::coded(Said::new("error.plugin.empty_model"))),
             name => Op::Model(name.to_owned()),
         },
         op::SESSION => Op::Session(a.bytes().unwrap_or_default().to_vec()),
         op::IDENTITY => Op::Identity(n as u8),
         op::RESPOND => Op::Respond(Reply {
-            status: u16::try_from(n).ok().filter(|s| (200..600).contains(s)).ok_or(format!("状态码 {n} 无效"))?,
+            status: u16::try_from(n).ok().filter(|s| (200..600).contains(s)).ok_or_else(|| super::coded(Said::new("error.plugin.bad_status").with("n", n)))?,
             content_type: text(a, "content-type")?.to_owned(),
             body: Bytes::copy_from_slice(b.bytes().unwrap_or_default()),
             retry_after: None,
         }),
         op::RETRY_AFTER => Op::RetryAfter(u32::try_from(n).unwrap_or(u32::MAX)),
         op::PREFER => Op::Prefer(n),
-        op::AVOID => Op::Avoid(n, text(a, "回避原因")?.into()),
+        op::AVOID => Op::Avoid(n, text(a, "reason")?.into()),
         op::REMOVE_HEADER => Op::RemoveHeader(header_name(a.bytes().unwrap_or_default())?),
         op::SET_HEADER => {
             let name = settable(a.bytes().unwrap_or_default())?;
             let value = HeaderValue::from_bytes(b.bytes().unwrap_or_default());
-            let value = value.map_err(|_| format!("头 {name} 的值无效"))?;
+            let value = value.map_err(|_| super::coded(Said::new("error.plugin.header_value").with("name", name.as_str())))?;
             Op::SetHeader(name, value)
         }
         op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default())),
-        op::LOSS => Op::Loss(text(a, "字段路径")?.into()),
+        op::LOSS => Op::Loss(text(a, "path")?.into()),
         op::ROW => {
-            let row = elaina_plugin::shell::values(b, n).ok_or("一行数据的长度不对")?;
-            Op::Row(text(a, "表名")?.to_owned(), row.iter().map(Cell::copy).collect::<Result<_, _>>()?)
+            let row = elaina_plugin::shell::values(b, n).ok_or_else(|| super::coded(Said::new("error.plugin.row_length")))?;
+            Op::Row(text(a, "table")?.to_owned(), row.iter().map(Cell::copy).collect::<Result<_, _>>()?)
         }
         op::FINDING => {
             let finding: Finding =
-                serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| format!("结论读不懂：{e}"))?;
-            finding.verdict.check()?;
+                serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| super::coded(Said::new("error.plugin.unreadable").with("detail", e.to_string())))?;
+            finding.verdict.check().map_err(super::coded)?;
             Op::Finding(finding)
         }
-        op::NOTIFY => Op::Notify(text(a, "通知标题")?.to_owned(), text(b, "通知正文")?.to_owned()),
+        op::NOTIFY => Op::Notify(text(a, "title")?.to_owned(), text(b, "body")?.to_owned()),
         op::SEND => {
             let send: Errand =
-                serde_json::from_slice(b.bytes().unwrap_or_default()).map_err(|e| format!("代发请求读不懂：{e}"))?;
+                serde_json::from_slice(b.bytes().unwrap_or_default()).map_err(|e| super::coded(Said::new("error.plugin.unreadable").with("detail", e.to_string())))?;
             if !send.path.starts_with('/') {
-                return Err("代发请求的 path 要以 / 开头".into());
+                return Err(super::coded(Said::new("error.plugin.send_path")));
             }
-            Op::Send(text(a, "标记")?.to_owned(), send)
+            Op::Send(text(a, "tag")?.to_owned(), send)
         }
         op::RESULT => {
-            Op::Result(serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| format!("结果读不懂：{e}"))?)
+            Op::Result(serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| super::coded(Said::new("error.plugin.unreadable").with("detail", e.to_string())))?)
         }
         op::MODELS => Op::Models,
-        _ => return Err(format!("操作 {code} 不认识")),
+        _ => return Err(super::coded(Said::new("error.plugin.bad_op").with("n", code))),
     })
 }
 
@@ -257,13 +265,13 @@ extern "C" fn log(ctx: *const c_void, level: u8, text: Str<'_>) {
         1 => "warn",
         _ => "error",
     };
-    handle.core.event(&handle.id, level, "", text.text().unwrap_or("（不是文字）"));
+    handle.core.event(&handle.id, level, "", text.text().unwrap_or("?"));
 }
 
 extern "C" fn query(_ctx: *const c_void, sql: Str<'_>, args: List<'_, Value<'_>>, rows: Out) -> u8 {
     let run = |db: &Db| table::query(db, sql.text().unwrap_or_default(), args.items(), &rows);
     let result = match READS.get() {
-        None => Err("只能在 record 和 task 里查询".into()),
+        None => Err(super::coded(Said::new("error.plugin.not_in_hook"))),
         Some(Reads::Writer(db)) => run(db),
         Some(Reads::Store(store)) => store.read(|db| Ok(run(db))).unwrap_or_else(|e| Err(e.to_string())),
     };
@@ -280,7 +288,7 @@ extern "C" fn channels(ctx: *const c_void, out: Out) {
     // SAFETY: `ctx` 是实例自己的 `Handle`，比实例活得久。
     let handle = unsafe { &*ctx.cast::<Handle>() };
     let told = match READS.get() {
-        None => Err("只能在 record 和 task 里读渠道".into()),
+        None => Err(super::coded(Said::new("error.plugin.not_in_hook"))),
         Some(_) => handle.core.channels(),
     };
     let (code, text) = told.map_or_else(|why| (op::ERROR, why), |json| (op::RESULT, json));
@@ -345,7 +353,7 @@ impl Instance {
         let mut sink = Sink::new(allow::NONE);
         let this = (vtable.create)(&host, settings.to_string().as_str().into(), &sink.out());
         if this.is_null() {
-            return Err(format!("启动失败：{}", sink.error.as_deref().unwrap_or("没有给出原因")));
+            return Err(sink.error.take().unwrap_or_else(|| super::coded(Said::new("error.plugins.no_reason"))));
         }
         Ok(Instance {
             manifest,
@@ -430,9 +438,9 @@ impl Instance {
 
     /// 停用之后要代发的请求。实例可能已经不在插件页上，所以也写进事件列表。
     pub fn unsent(&self) {
-        let why = "插件已停用，不再代发请求";
-        self.complain(why);
-        self.handle.core.event(self.id(), "warn", "", why);
+        let why = super::coded(Said::new("error.plugins.unsent"));
+        self.complain(&why);
+        self.handle.core.event(self.id(), "warn", "", &why);
     }
 
     /// 计一次出错。时间窗内满了就停用。
@@ -452,7 +460,8 @@ impl Instance {
         drop(trouble);
         if !self.stopped.swap(true, Relaxed) {
             let minutes = STRIKE_WINDOW_MS / 60_000;
-            let reason = format!("{minutes} 分钟内出错 {STRIKES} 次，已自动停用。最后一次：{why}");
+            let why = super::said(self.id(), why);
+            let reason = super::coded(Said::new("error.plugins.auto_stopped").with("minutes", minutes).with("n", STRIKES).with("why", why));
             self.handle.core.stop(self.id(), &reason);
         }
     }
@@ -473,7 +482,8 @@ impl Instance {
             self.samples.fetch_add(1, Relaxed);
             self.nanos.fetch_add(took.as_nanos() as u64, Relaxed);
             if hot && took > SLOW {
-                self.strike(&format!("一次调用用了 {} 毫秒，会卡住转发", took.as_millis()));
+                let ms = took.as_millis() as u64;
+                self.strike(&super::coded(Said::new("error.plugins.slow").with("n", ms)));
             }
         }
         sink.refused.drain(..).for_each(|why| self.refuse(why));
@@ -485,7 +495,7 @@ impl Instance {
             return Ok(code);
         }
         sink.ops.clear();
-        let why = error.unwrap_or_else(|| "没有给出原因".into());
+        let why = error.unwrap_or_else(|| super::coded(Said::new("error.plugins.no_reason")));
         // 转换报错多半是这个请求本来就转不了，由调用方处理，不算插件的错。
         if sink.allowed != allow::CONVERT || sink.panicked {
             self.strike(&why);
@@ -503,8 +513,9 @@ impl Instance {
         let mut sink = Sink::new(allow::NONE);
         let code = (self.vtable.configure)(self.this, settings.to_string().as_str().into(), &sink.out());
         if code != status::OK {
-            let why = sink.error.take().unwrap_or_else(|| "没有给出原因".into());
-            return Err(format!("新设置没有生效：{why}"));
+            let why = sink.error.take().unwrap_or_else(|| super::coded(Said::new("error.plugins.no_reason")));
+            let why = super::said(self.id(), &why);
+            return Err(super::coded(Said::new("error.plugins.settings_failed").with("why", why)));
         }
         *current = settings;
         self.trouble().defaults.clear();
@@ -515,7 +526,7 @@ impl Instance {
 impl Drop for Instance {
     fn drop(&mut self) {
         if (self.vtable.destroy)(self.this) != status::OK {
-            self.handle.core.event(&self.handle.id, "error", "", "停用时内部出错");
+            self.handle.core.event(&self.handle.id, "error", "", &super::coded(Said::new("error.plugin.close")));
         }
     }
 }

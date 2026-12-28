@@ -23,6 +23,7 @@ use crate::now_ms;
 use crate::parse::usage_of;
 use crate::plugins::Plugins;
 use crate::redact::{HeaderRules, keep_credentials};
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::sqlite::{Db, DbError, Tx};
 use crate::types::{
@@ -255,10 +256,10 @@ impl Queue {
 #[derive(Default)]
 struct Status {
     /// 现在写不进去的原因。
-    error: String,
-    last_error: String,
+    error: Option<Said>,
+    last_error: Option<Said>,
     last_error_ms: i64,
-    clean_paused: String,
+    clean_paused: Option<Said>,
     last_clean_ms: i64,
     trimmed: [u64; 3],
     keep: StorageConfig,
@@ -290,9 +291,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn note(&self, message: String) {
+    fn note(&self, message: Said) {
         let mut status = lock(&self.status);
-        status.last_error = message;
+        status.last_error = Some(message);
         status.last_error_ms = now_ms();
     }
 }
@@ -387,7 +388,7 @@ impl Store {
         });
         lock(&self.shared.queue).jobs.push_back(job);
         self.shared.wake.notify_one();
-        let late = || DbError::new(5, "写日志的线程没有及时回应");
+        let late = || DbError::new(5, Said::new("error.db.late"));
         block_in_place(|| match rx.recv_timeout(WRITE_WAIT) {
             Ok(done) => done,
             Err(mpsc::RecvTimeoutError::Timeout) if !claimed.swap(true, Relaxed) => Err(late()),

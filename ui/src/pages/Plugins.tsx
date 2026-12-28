@@ -1,9 +1,9 @@
 import { effect, signal, untracked, View, windowSize } from "nsh";
 import { t, type TranslationKey } from "nsh/i18n";
-import { call, type Plugin, type PluginAction, type PluginList, type PluginSetting, type PluginTable, type Words } from "../api";
+import { call, say, type Said, type Plugin, type PluginAction, type PluginList, type PluginSetting, type PluginTable, type Words, why, type BoardAccount } from "../api";
 import * as T from "../text";
-import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, IconButton, Label, Pill, SearchField, Section, Segmented, Select, Switch, toast } from "../ui";
-import { type AccountOption, facts, GROUPS, groupName, register, why, word } from "./plugins/data";
+import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, IconButton, Label, Pill, SearchField, Section, Segmented, Select, Switch, toast, complain } from "../ui";
+import { type AccountOption, facts, GROUPS, groupName, register, word } from "./plugins/data";
 
 const hours = signal<"24" | "168" | "720">("168");
 const query = signal("");
@@ -19,19 +19,18 @@ const views = signal<{ at: number; id: string; words: Words; table: PluginTable 
 const answer = signal("");
 const ask = signal<{ title: string; text: string; action: string; run: () => Promise<unknown> } | null>(null);
 
-const fail = (error: unknown) => toast({ text: why(error), tone: "red" });
 const path = (id: string) => "plugins/" + encodeURIComponent(id);
 async function load() {
   try {
-    const [list, state] = await Promise.all([call<PluginList>("GET", "plugins"), call<{ revision: number; channels: { name: string; accounts: { id: number; label: string }[] }[] }>("GET", "state")]);
+    const [list, state] = await Promise.all([call<PluginList>("GET", "plugins"), call<{ revision: number; channels: { name: string; accounts: BoardAccount[] }[] }>("GET", "state")]);
     register(list.items);
     listing.set(list);
     revision.set(state.revision);
-    accounts.set(state.channels.flatMap((c) => c.accounts.map((a) => ({ value: String(a.id), text: c.name + " / " + (a.label || a.id) }))));
+    accounts.set(state.channels.flatMap((c) => c.accounts.map((a) => ({ value: String(a.id), text: c.name + " / " + T.accountName(a) }))));
     problem.set("");
   } catch (error) {
     problem.set(why(error));
-    if (listing()) fail(error);
+    if (listing()) complain(error);
   }
 }
 
@@ -39,10 +38,10 @@ async function flip(plugin: Plugin, on: boolean, undoable = true) {
   try {
     const after = await call<Plugin>("POST", path(plugin.id) + (on ? "/enable" : "/disable"), on && plugin.sha256 ? { sha256: plugin.sha256 } : {});
     await load();
-    if (on && after?.stopped) toast({ text: t("plugins.not_started", { why: after.stopped }), tone: "red" });
+    if (on && after?.stopped) toast({ text: t("plugins.not_started", { why: say(after.stopped) }), tone: "red" });
     else toast({ text: on ? t("plugins.turned_on", { name: word(plugin.id, "name", plugin.manifest.name) }) : t("plugins.turned_off", { name: word(plugin.id, "name", plugin.manifest.name) }), undo: undoable ? () => void flip(plugin, !on, false) : undefined });
   } catch (error) {
-    fail(error);
+    complain(error);
     await load();
   }
 }
@@ -57,7 +56,7 @@ async function set(plugin: Plugin, key: string, value: unknown) {
     await call("PATCH", "config", { revision: revision(), set: { [`/feature/${plugin.id}/${key}`]: value } });
     toast(t("common.saved"));
   } catch (error) {
-    fail(error);
+    complain(error);
   }
   await load();
 }
@@ -147,6 +146,8 @@ function Results() {
 }
 function cell(id: string, column: PluginTable["columns"][number], value: unknown) {
   if (value == null || value === "") return "";
+  // 单元格里插件用 said! 给的话，网关已经补好键。
+  if (typeof value === "object") return word(id, `column_${column.key}`, column.label) + " " + say(value as Said);
   const n = Number(value);
   const text = column.kind === "time" ? T.date(n) + " " + T.clock(n) : column.kind === "money" ? T.money(n) : column.kind === "percent" ? T.percent(n, 1) : word(id, `value_${column.key}_${value}`, column.values?.[String(value)]) || String(value);
   return word(id, `column_${column.key}`, column.label) + " " + text;
@@ -155,7 +156,7 @@ function cell(id: string, column: PluginTable["columns"][number], value: unknown
 const notes = (id: string) => (listing()?.events ?? []).filter((one) => one.plugin === id).slice(-20).reverse();
 
 function remove(id: string) {
-  ask.set({ title: t("plugins.remove_title"), text: t("plugins.remove_warn"), action: t("plugins.remove"), run: async () => { try { await call("DELETE", path(id)); openId.set(""); toast(t("plugins.removed", { id })); } catch (error) { fail(error); } await load(); } });
+  ask.set({ title: t("plugins.remove_title"), text: t("plugins.remove_warn"), action: t("plugins.remove"), run: async () => { try { await call("DELETE", path(id)); openId.set(""); toast(t("plugins.removed", { id })); } catch (error) { complain(error); } await load(); } });
 }
 
 function Panel() {
@@ -168,8 +169,8 @@ function Panel() {
         {(one) => (
           <>
             <Label wrap text={word(one().id, "about", one().manifest.about)} />
-            <If when={one().stopped || one().last_error}><Label size="xs" wrap tone="red" text={one().stopped || t("plugins.last_error", { why: one().last_error })} /></If>
-            <If when={one().warning}><Label size="xs" wrap tone="yellow" text={one().warning} /></If>
+            <If when={one().stopped || one().last_error}><Label size="xs" wrap tone="red" text={say(one().stopped) || t("plugins.last_error", { why: say(one().last_error) })} /></If>
+            <If when={one().warning}><Label size="xs" wrap tone="yellow" text={say(one().warning)} /></If>
             <If when={one().manifest.setting?.length}>
               <Section title={t("nav.settings")}><Each of={one().manifest.setting ?? []} key={(s) => s.key}>{(s) => <Setting plugin={one()} spec={s()} />}</Each></Section>
             </If>
@@ -187,7 +188,7 @@ function Panel() {
             <If when={notes(one().id).length}>
               <Section title={t("plugins.messages")}>
                 <Each of={notes(one().id)} key={(_, at) => at}>
-                  {(note) => <View class="border-b border-line pb-1"><Label size="xs" wrap tone={note().kind === "error" ? "red" : note().kind === "warn" ? "yellow" : "muted"} text={T.date(note().time_ms) + " " + T.clock(note().time_ms) + "  " + (note().title ? t("common.pair", { name: note().title, value: note().text }) : note().text)} /></View>}
+                  {(note) => <View class="border-b border-line pb-1"><Label size="xs" wrap tone={note().kind === "error" ? "red" : note().kind === "warn" ? "yellow" : "muted"} text={T.date(note().time_ms) + " " + T.clock(note().time_ms) + "  " + (note().title ? t("common.pair", { name: say(note().title), value: say(note().text) }) : say(note().text))} /></View>}
                 </Each>
               </Section>
             </If>
@@ -225,8 +226,8 @@ function Item(props: { plugin: Plugin }) {
         </View>
         <If when={narrow()}><Actions plugin={one()} configurable={configurable()} /></If>
       </View>
-      <View class={narrow() ? "" : COL.about}><Label size="xs" wrap tone={halted() ? "red" : "muted"} text={halted() ? one().stopped : word(one().id, "about", one().manifest.about)} /></View>
-      <View class={narrow() ? "" : COL.off}><Label size="xs" wrap tone="muted" text={narrow() && off() ? t("common.pair", { name: t("plugins.when_off"), value: off() }) : off() || one().warning} /></View>
+      <View class={narrow() ? "" : COL.about}><Label size="xs" wrap tone={halted() ? "red" : "muted"} text={halted() ? say(one().stopped) : word(one().id, "about", one().manifest.about)} /></View>
+      <View class={narrow() ? "" : COL.off}><Label size="xs" wrap tone="muted" text={narrow() && off() ? t("common.pair", { name: t("plugins.when_off"), value: off() }) : off() || say(one().warning)} /></View>
       <View class={`flex-row flex-wrap items-center gap-1 ${narrow() ? "" : COL.marks}`}>
         <If when={halted()}><Pill text={t("plugins.halted")} tone="red" /></If>
         <If when={one().manifest.edits}><Pill text={t("plugins.edits")} /></If>
@@ -265,11 +266,11 @@ export function Plugins() {
   const matches = (one: Plugin) => (shown() === "all" || (shown() === "on") === one.enabled) && (word(one.id, "name", one.manifest.name) + one.id + word(one.id, "about", one.manifest.about) + word(one.id, "off", one.manifest.off)).toLowerCase().includes(query().trim().toLowerCase());
   const items = (group: string) => (listing()?.items ?? []).filter((one) => ((GROUPS as readonly string[]).includes(one.manifest.group ?? "") ? one.manifest.group : "other") === group && matches(one));
   const groups = () => GROUPS.filter((g) => items(g).length);
-  const resume = async () => { try { await call("POST", "plugins/resume"); toast(t("plugins.resumed")); } catch (error) { fail(error); } await load(); };
+  const resume = async () => { try { await call("POST", "plugins/resume"); toast(t("plugins.resumed")); } catch (error) { complain(error); } await load(); };
   return (
     <If when={listing()} else={<If when={problem()} else={<Empty icon="spin" title={t("plugins.loading")} />}><Empty icon="warn" title={t("plugins.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={load} /></Empty></If>}>
       <View class="w-full max-w-300 gap-3 self-center">
-        <If when={listing()!.paused}><Card><Label wrap tone="yellow" text={listing()!.paused} /><Button text={t("plugins.resume")} onPress={resume} /></Card></If>
+        <If when={listing()!.paused}><Card><Label wrap tone="yellow" text={say(listing()!.paused)} /><Button text={t("plugins.resume")} onPress={resume} /></Card></If>
         <View class="flex-row flex-wrap items-center gap-2">
           <SearchField label={t("plugins.search")} placeholder={t("plugins.search")} value={query()} onChange={query.set} />
           <Segmented label={t("common.status")} value={shown()} options={[{ value: "all", text: t("common.all") }, { value: "on", text: t("plugins.on") }, { value: "off", text: t("plugins.off") }]} onChange={shown.set} />

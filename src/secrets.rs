@@ -8,6 +8,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use aws_lc_rs::hmac;
+use serde::Deserialize;
 use serde_json::Value;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Cryptography::{
@@ -38,14 +39,14 @@ pub struct Secrets {
     /// 写文件期间持有，读的人不用等。
     writing: Mutex<()>,
     /// 文件或它的备份读不出来、又没能改名留存时，写入会盖掉它，所以一律拒绝。
-    blocked: Option<String>,
+    blocked: Option<Said>,
     fingerprint: hmac::Key,
 }
 
 enum Loaded {
     Missing,
     Good(Slots),
-    Damaged(String),
+    Damaged(Said),
     Unreadable(io::Error),
 }
 
@@ -56,7 +57,7 @@ fn load(path: &Path) -> Loaded {
         Err(e) => return Loaded::Unreadable(e),
     };
     let slots = dpapi(&sealed, false)
-        .and_then(|plain| serde_json::from_slice(&plain).map_err(|_| "解开后的内容不完整".to_string()));
+        .and_then(|plain| serde_json::from_slice(&plain).map_err(|_| Said::new("config.secrets_cut")));
     match slots {
         Ok(slots) => Loaded::Good(slots),
         Err(why) => Loaded::Damaged(why),
@@ -74,7 +75,7 @@ fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 
 impl Secrets {
     /// 只在内存里的一份。
-    pub fn new() -> Result<Secrets, String> {
+    pub fn new() -> Result<Secrets, Said> {
         Secrets::with(None, Arc::default(), Slots::new(), None)
     }
 
@@ -82,8 +83,8 @@ impl Secrets {
         path: Option<PathBuf>,
         notices: Arc<Notices>,
         mut slots: Slots,
-        blocked: Option<String>,
-    ) -> Result<Secrets, String> {
+        blocked: Option<Said>,
+    ) -> Result<Secrets, Said> {
         let hex = match slots.get(HMAC_KEY) {
             Some(Secret::ApiKey(hex)) => hex.clone(),
             _ => random_hex(32)?,
@@ -104,7 +105,7 @@ impl Secrets {
     }
 
     /// 打开数据目录里的 `secrets.dat`。坏了就用备份，都不行就从空的开始，原因写进横幅，不会失败。
-    pub fn open(dir: &Path, notices: Arc<Notices>) -> Result<Secrets, String> {
+    pub fn open(dir: &Path, notices: Arc<Notices>) -> Result<Secrets, Said> {
         let path = dir.join("secrets.dat");
         let mut blocked = None;
         let (slots, stale) = match load(&path) {
@@ -119,23 +120,23 @@ impl Secrets {
                 }
                 Loaded::Missing => {
                     if has_references(dir) {
-                        lost(&notices, "secrets.dat 和 secrets.bak 都不见了");
+                        lost(&notices, Said::new("config.secrets_gone"));
                     }
                     (Slots::new(), true)
                 }
                 Loaded::Damaged(why) => {
-                    lost(&notices, &why);
+                    lost(&notices, why);
                     (Slots::new(), true)
                 }
                 Loaded::Unreadable(e) => {
-                    blocked = Some(format!("secrets.dat 不见了，备份 secrets.bak 又读不出来：{e}"));
+                    blocked = Some(Said::new("config.secrets_spare_unread").with("detail", e.to_string()));
                     (Slots::new(), false)
                 }
             },
             Loaded::Damaged(why) => {
                 let kept = path.with_extension(format!("{}.bad", now_ms()));
                 if let Err(e) = disk::rename(&path, &kept) {
-                    blocked = Some(format!("secrets.dat 已损坏，又没能改名留存：{e}"));
+                    blocked = Some(Said::new("config.secrets_kept_failed").with("detail", e.to_string()));
                 }
                 match load(&spare(&path)) {
                     Loaded::Good(slots) => {
@@ -150,17 +151,18 @@ impl Secrets {
                     }
                     // 可能只是暂时被别的程序占着。现在写入会盖掉唯一的一份。
                     Loaded::Unreadable(e) => {
-                        blocked = Some(format!("secrets.dat 打不开（{why}），备份 secrets.bak 又读不出来：{e}"));
+                        let say = Said::new("config.secrets_both_unread").with("why", why);
+                        blocked = Some(say.with("detail", e.to_string()));
                         (Slots::new(), false)
                     }
                     Loaded::Missing | Loaded::Damaged(_) => {
-                        lost(&notices, &why);
+                        lost(&notices, why);
                         (Slots::new(), true)
                     }
                 }
             }
             Loaded::Unreadable(e) => {
-                blocked = Some(format!("读不出 secrets.dat：{e}"));
+                blocked = Some(Said::new("config.secrets_unread").with("detail", e.to_string()));
                 match load(&spare(&path)) {
                     Loaded::Good(slots) => (slots, false),
                     _ => (Slots::new(), false),
@@ -168,12 +170,12 @@ impl Secrets {
             }
         };
         if let Some(why) = &blocked {
-            let say = Said::new("notice.secrets_blocked").with("detail", why.as_str());
+            let say = Said::new("notice.secrets_blocked").with("detail", why.clone());
             notices.raise("error", "secrets_blocked", say);
         }
         let secrets = Secrets::with(Some(path), notices, slots, blocked)?;
         if stale && let Err(e) = secrets.put_many(Vec::new()) {
-            let say = Said::new("notice.secrets_unwritten").with("detail", e.to_string());
+            let say = Said::new("notice.secrets_unwritten").with("detail", e);
             secrets.notices.raise("error", "secrets_write", say);
         }
         Ok(secrets)
@@ -203,21 +205,21 @@ impl Secrets {
     }
 
     /// 落盘成功才返回，也才生效。时间 O(全部密钥的字节数)，两次 fsync。
-    pub fn put(&self, name: &str, secret: Secret) -> io::Result<()> {
+    pub fn put(&self, name: &str, secret: Secret) -> Result<(), Said> {
         self.put_many(vec![(name.to_owned(), Some(secret))])
     }
 
     /// 一次写入多个，`None` 是删除。要么全部生效，要么都不生效。
-    pub(crate) fn put_many(&self, changes: Vec<(String, Option<Secret>)>) -> io::Result<()> {
+    pub(crate) fn put_many(&self, changes: Vec<(String, Option<Secret>)>) -> Result<(), Said> {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = read(&self.slots).clone();
         apply(&mut next, changes);
         if let Some(path) = &self.path {
             if let Some(why) = &self.blocked {
-                return Err(io::Error::other(why.clone()));
+                return Err(why.clone());
             }
-            let sealed = dpapi(&serde_json::to_vec(&next)?, true).map_err(io::Error::other)?;
-            disk::replace(path, &sealed)?;
+            let sealed = dpapi(&serde_json::to_vec(&next).map_err(raw)?, true)?;
+            disk::replace(path, &sealed).map_err(raw)?;
             match disk::replace(&spare(path), &sealed) {
                 Ok(()) => self.notices.clear("secrets_spare"),
                 Err(e) => self.notices.raise(
@@ -260,7 +262,7 @@ impl Secrets {
     }
 
     /// 删掉没人引用的。
-    pub(crate) fn retain(&self, used: impl Fn(&str) -> bool) -> io::Result<()> {
+    pub(crate) fn retain(&self, used: impl Fn(&str) -> bool) -> Result<(), Said> {
         let gone: Vec<_> = self.names().into_iter().filter(|name| !used(name)).map(|name| (name, None)).collect();
         if gone.is_empty() { Ok(()) } else { self.put_many(gone) }
     }
@@ -279,26 +281,34 @@ impl Secrets {
         mask::mask(text, read(&self.seen).iter().chain(more).map(String::as_str))
     }
 
+    /// 遮住一句话的参数，存下来之前用。
+    pub(crate) fn mask_said(&self, said: Said, more: &[String]) -> Said {
+        let mut value = Value::from(said);
+        self.mask_all(&mut value, more);
+        Said::deserialize(value).unwrap_or_else(raw)
+    }
+
+    fn mask_all(&self, value: &mut Value, more: &[String]) {
+        match value {
+            Value::String(text) => *text = self.mask_with(std::mem::take(text), more),
+            Value::Array(all) => all.iter_mut().for_each(|v| self.mask_all(v, more)),
+            Value::Object(all) => {
+                all.iter_mut().filter(|(name, _)| *name != "verdict").for_each(|(_, v)| self.mask_all(v, more));
+            }
+            _ => {}
+        }
+    }
+
     /// 遮住管理接口的回答。只动文字值，不动字段名和 `ready` 这类固定的说法，界面还要认它们。
     pub(crate) fn mask_json(&self, value: &mut Value) {
         self.mask_field("", value);
     }
 
     /// 检测器写的结论，入库前遮住里面的密钥。只留 `verdict` 不动，它是固定的几种。
-    pub(crate) fn mask_finding(&self, finding: &Finding) -> Result<Finding, String> {
-        fn walk(secrets: &Secrets, value: &mut Value) {
-            match value {
-                Value::String(text) => *text = secrets.mask(std::mem::take(text)),
-                Value::Array(all) => all.iter_mut().for_each(|v| walk(secrets, v)),
-                Value::Object(all) => {
-                    all.iter_mut().filter(|(name, _)| *name != "verdict").for_each(|(_, v)| walk(secrets, v));
-                }
-                _ => {}
-            }
-        }
-        let mut value = serde_json::to_value(finding).map_err(|e| format!("结论写不成 JSON：{e}"))?;
-        walk(self, &mut value);
-        serde_json::from_value(value).map_err(|e| format!("结论读不懂：{e}"))
+    pub(crate) fn mask_finding(&self, finding: &Finding) -> Result<Finding, Said> {
+        let mut value = serde_json::to_value(finding).map_err(raw)?;
+        self.mask_all(&mut value, &[]);
+        serde_json::from_value(value).map_err(raw)
     }
 
     fn mask_field(&self, field: &str, value: &mut Value) {
@@ -345,7 +355,12 @@ fn has_references(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("config.toml")).is_ok_and(|text| text.contains("\"secret:"))
 }
 
-fn lost(notices: &Notices, why: &str) {
+/// 系统或库的原话，不翻译。
+pub(crate) fn raw(e: impl std::fmt::Display) -> Said {
+    Said::new("error.detail").with("detail", e.to_string())
+}
+
+fn lost(notices: &Notices, why: Said) {
     notices.raise("error", "secrets", Said::new("notice.secrets_lost").with("detail", why));
 }
 
@@ -362,7 +377,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     s.as_bytes().chunks(2).map(|p| Some((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
 }
 
-fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
+fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, Said> {
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: `input` borrows `data` for the call only; DPAPI does not write through it.
@@ -374,7 +389,7 @@ fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
         }
     };
     if done == 0 {
-        return Err(format!("DPAPI 失败：{}", io::Error::last_os_error()));
+        return Err(Said::new("config.dpapi").with("detail", io::Error::last_os_error().to_string()));
     }
     // SAFETY: on success DPAPI returns a LocalAlloc'd buffer of cbData bytes that we own.
     unsafe {
@@ -384,8 +399,7 @@ fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
     }
 }
 
-/// v0.1 把每个密钥单独加密成十六进制。
-pub(crate) fn open_v1(sealed: &str) -> Result<String, String> {
-    let data = unhex(sealed).ok_or("密文格式错误")?;
-    String::from_utf8(dpapi(&data, false)?).map_err(|_| "密钥不是有效文本".to_string())
+/// v0.1 把每个密钥单独加密成十六进制。解不开是 `None`，要用户重新填。
+pub(crate) fn open_v1(sealed: &str) -> Option<String> {
+    String::from_utf8(dpapi(&unhex(sealed)?, false).ok()?).ok()
 }

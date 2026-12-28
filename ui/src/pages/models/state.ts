@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { signal } from "nsh";
-import { acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type Prices, refreshPrices } from "../../api";
+import { acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type Prices, refreshPrices, why } from "../../api";
 import { toast } from "../../ui";
 
 export const data = signal<ModelsState | null>(null);
@@ -12,7 +12,6 @@ export const pulling = signal(false);
 export const picked = signal<string[]>([]);
 export const opened = signal<string | null>(null);
 
-export const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export async function reload() {
   try {

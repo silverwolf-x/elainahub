@@ -119,7 +119,7 @@ impl<'a> Node<'a> {
 
 pub fn parse(text: &[u8]) -> Result<Node<'_>, String> {
     // 先由 serde_json 校验语法，下面的解析就可以相信输入。
-    let raw: &RawValue = serde_json::from_slice(text).map_err(|e| format!("不是合法的 JSON：{e}"))?;
+    let raw: &RawValue = serde_json::from_slice(text).map_err(|e| elaina_plugin::said!("bad_json", detail = e.to_string()).to_string())?;
     Parser { text: raw.get(), at: 0 }.value(0)
 }
 
@@ -142,7 +142,7 @@ impl<'a> Parser<'a> {
 
     fn value(&mut self, depth: usize) -> Result<Node<'a>, String> {
         if depth > MAX_DEPTH {
-            return Err(format!("JSON 嵌套超过 {MAX_DEPTH} 层"));
+            return Err(elaina_plugin::said!("too_deep", max = MAX_DEPTH).to_string());
         }
         let first = self.space();
         let start = self.at;

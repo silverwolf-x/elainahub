@@ -19,10 +19,10 @@ const BILLING: &str = "x-anthropic-billing-header:";
 const ANSWER: u64 = 4096;
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
-    let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
+    let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     body.skip(&["model", "stream"]);
     if body.take("compaction").is_some() {
-        return Err("这是让 Anthropic 压缩对话的请求，别家做不了。请换回支持 Messages 接口的渠道".into());
+        return Err(elaina_plugin::said!("compact_messages").to_string());
     }
     let mut request = Request {
         max_tokens: body.take("max_tokens").and_then(|n| n.as_u64()),
@@ -55,7 +55,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         }
         _ => {}
     }
-    for message in body.take("messages").ok_or("没有 messages")?.into_list() {
+    for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
         let Some(mut message) = message.into_fields() else { continue };
         let role = if message.text("role").as_deref() == Some("assistant") { Role::Assistant } else { Role::User };
         let parts = match message.take("content").map(|n| n.kind) {
@@ -103,7 +103,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         None => effort.map(|e| Reasoning { effort: Some(e), budget: None }),
     };
     if !body.list("mcp_servers").is_empty() {
-        return Err("mcp_servers 只有 Anthropic 能执行，转不了".into());
+        return Err(elaina_plugin::said!("mcp_servers").to_string());
     }
     context.losses.rest("", body);
     Ok(request)
@@ -554,7 +554,7 @@ fn stop_text(stop: Stop) -> &'static str {
 }
 
 fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
-    node.at(&["error", "message"]).and_then(Node::text).unwrap_or("上游报错，没有说明原因")
+    node.at(&["error", "message"]).and_then(Node::text).unwrap_or("The upstream reported an error without a reason")
 }
 
 /// 读 Anthropic 的响应。

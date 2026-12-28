@@ -7,6 +7,7 @@ use super::query::each_pair;
 use super::writer::{Writer, header_key, id_at};
 use super::{DAY_MS, lock, owed};
 use crate::now_ms;
+use crate::said::Said;
 use crate::sqlite::{Db, DbError, Value};
 
 /// `meta` 表里的键，累计删掉的正文、头、明细行数。
@@ -103,7 +104,7 @@ fn set_meta(db: &Db, key: &str, value: Option<i64>) -> Result<(), DbError> {
 }
 
 /// 时间可信时返回 `None`，否则返回暂停清理的原因。
-fn check_clock(db: &Db, now: i64, forced: bool) -> Result<Option<String>, DbError> {
+fn check_clock(db: &Db, now: i64, forced: bool) -> Result<Option<Said>, DbError> {
     let last = meta(db, "last_seen_ms")?.unwrap_or(now);
     let jump = meta(db, "jump_ms")?.filter(|at| *at <= now);
     if forced || now - last <= JUMP_MS || jump.is_some_and(|at| now - at >= DAY_MS) {
@@ -115,7 +116,7 @@ fn check_clock(db: &Db, now: i64, forced: bool) -> Result<Option<String>, DbErro
         set_meta(db, "jump_ms", Some(now))?;
     }
     let days = (now - last) / DAY_MS;
-    Ok(Some(format!("系统时间比上次记录往前跳了 {days} 天，自动清理先暂停一天。时间没错的话可以点「立即清理」")))
+    Ok(Some(Said::new("attempt.clock_jump").with("days", days)))
 }
 
 /// 插件表里带 `time_ms` 列的那些，名字已加引号。
@@ -192,7 +193,7 @@ impl Writer {
             Step::Start => {
                 let paused = check_clock(db, now, self.cleaner.forced)?;
                 let go = paused.is_none();
-                lock(&self.shared.status).clean_paused = paused.unwrap_or_default();
+                lock(&self.shared.status).clean_paused = paused;
                 if go {
                     // 过期的冷却只在同一个账号再出事时才会被盖掉，删掉的账号就永远留着。
                     db.run("DELETE FROM health_state WHERE disabled = 0 AND until_ms <= ?1", &[Value::Int(now)])?;
@@ -221,7 +222,7 @@ impl Writer {
                 Ok(_) => Step::Plugins,
                 Err(e) => {
                     self.shared.plugin_errors.fetch_add(1, Relaxed);
-                    self.shared.note(format!("插件表清理失败：{e}"));
+                    self.shared.note(Said::new("error.db.plugin_clean").with("detail", e.to_string()));
                     Step::Trim
                 }
             },
@@ -248,7 +249,7 @@ impl Writer {
                 }
                 Some(Err(e)) => {
                     self.shared.write_errors.fetch_add(1, Relaxed);
-                    self.shared.note(format!("补算花费失败：{e}"));
+                    self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
                     Step::Pairs
                 }
             },

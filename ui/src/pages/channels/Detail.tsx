@@ -1,11 +1,12 @@
 import { t } from "nsh/i18n";
 import { signal, Scroll, View, windowSize } from "nsh";
-import { type Account, accountAction, type Channel, deleteChannel, type Protocol, rediscover, type Strategy } from "../../api";
+import { type Account, accountAction, type Channel, deleteChannel, type Protocol, rediscover, type Strategy, say } from "../../api";
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
+import { KIND } from "../../text";
 import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, Segmented, StateMark, Stats, type StatItem, Switch, Tap, TextField, toast } from "../../ui";
 import { AccountDrawer, opened } from "./Account";
-import { brandOf, host, KIND, Left, leftOf, nameOf, Outcome, stateOf, STRATEGY, troubleOf, usable, Window } from "./cells";
+import { brandOf, host, Left, leftOf, nameOf, Outcome, stateOf, STRATEGY, troubleOf, usable, Window } from "./cells";
 import { busy, channels, load, move, run, save, test, testable, tests, today } from "./state";
 
 const narrow = () => windowSize().width < 760;
@@ -21,7 +22,7 @@ const table = (channel: () => Channel): Column<Account>[] => [
   { key: "priority", get title() { return t("common.priority"); }, width: 64, align: "end", text: (row) => String(row.priority), cell: (row) => <Label tone={channel().strategy === "priority" ? "default" : "faint"} text={String(row().priority)} tip={channel().strategy === "priority" ? t("channels.priority_first") : t("channels.priority_unused_tip")} /> },
   { key: "quota", get title() { return t("channels.quota_balance"); }, width: 196, grow: 1, text: () => "",
     cell: (row) => <If when={row().windows[0]} else={<Left balance={row().balance} int={1} />}>{(one) => <Window one={one()} />}</If>,
-    second: (row) => <If when={row().windows[1]} else={<Label size="xs" tone="muted" text={row().usage_error || (row().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(row().balance!.checked_ms) }) : "")} />}>{(one) => <Window one={one()} />}</If> },
+    second: (row) => <If when={row().windows[1]} else={<Label size="xs" tone="muted" text={say(row().usage_error) || (row().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(row().balance!.checked_ms) }) : "")} />}>{(one) => <Window one={one()} />}</If> },
   { key: "recent", get title() { return t("channels.recent"); }, width: 88, text: () => "", cell: (row) => <Dots recent={row().recent} />, second: (row) => <Label size="xs" tone="muted" text={row().inflight ? t("channels.inflight", { n: row().inflight }) : ""} /> },
   { key: "cost", get title() { return t("channels.cost_today"); }, width: 92, align: "end", text: (row) => String(costOf(row)?.cost_usd ?? ""), press: (row) => { go("requests"); setQuery({ account: String(row.id) }); }, hint: () => t("channels.see_account_requests"),
     cell: (row) => <Amount kind="money" digits={4} int={3} value={costOf(row())?.cost_usd} />, second: (row) => <Label size="xs" tone="muted" text={costOf(row()) ? t("channels.times_n", { n: T.count(costOf(row())!.requests) }) : t("channels.no_requests")} /> },
@@ -102,7 +103,7 @@ function Faces(props: { channel: Channel; class: string }) {
       <Each of={FACES} key={(id) => id}>{(id) => (
         <View class={narrow() ? "gap-1" : "flex-row items-center gap-2"}>
           <View class="flex-row items-center gap-2"><View class="w-32"><ProtocolPill protocol={id()} /></View>
-          <View class="w-16"><StateMark icon={look(id()).icon} tone={look(id()).tone} text={look(id()).text} tip={at(id())?.reason || undefined} /></View></View>
+          <View class="w-16"><StateMark icon={look(id()).icon} tone={look(id()).tone} text={look(id()).text} tip={say(at(id())?.reason) || undefined} /></View></View>
           <View class={narrow() ? "flex-row items-center gap-2" : "min-w-0 flex-1 flex-row items-center gap-2"}>
             <EditField mono class="flex-1" label={t("channels.url_of", { protocol: id() })} value={at(id())?.manual || at(id())?.status === "yes" ? at(id())!.prefix : ""} placeholder={t("channels.write_url")} onSave={(value) => set(id(), value)} />
             <View class={at(id())?.manual ? "" : "opacity-0"}><IconButton icon="undo" label={t("channels.revert_auto")} disabled={!at(id())?.manual} onPress={() => set(id(), "")} /></View>
@@ -166,7 +167,7 @@ function Hidden(props: { channel: Channel; class: string }) {
       <If when={props.channel.hidden.length} else={<Label tone="muted" wrap text={t("channels.hidden_empty")} />}>
         <Each of={props.channel.hidden} key={(one) => `${one.account}/${one.model}`}>{(one) => (
           <View class="gap-0.5"><View class="flex-row items-center gap-2"><StateMark icon={one().verdict === "signal" ? "warn" : one().verdict === "no_evidence" ? "ok" : "info"} tone={one().verdict === "signal" ? "yellow" : one().verdict === "no_evidence" ? "green" : "muted"} text={one().tokens == null ? t("channels.cant_tell") : t("channels.hi_counted", { n: T.count(one().tokens!) })} /><Label size="xs" tone="muted" grow text={one().model} /></View>
-            <Label size="xs" tone="muted" wrap text={[one().message_zh, one().checked_at_ms > 0 && t("channels.tested_at", { ago: T.ago(one().checked_at_ms) }), one().error && t("channels.test_failed", { why: one().error })].filter(Boolean).join(" · ")} /></View>
+            <Label size="xs" tone="muted" wrap text={[say(one().say), one().checked_at_ms > 0 && t("channels.tested_at", { ago: T.ago(one().checked_at_ms) }), one().error && t("channels.test_failed", { why: say(one().error) })].filter(Boolean).join(" · ")} /></View>
         )}</Each>
       </If>
     </Card>
@@ -187,7 +188,7 @@ export function Detail(props: { channel: Channel }) {
       <Outcome result={tests()[`c${props.channel.id}`]} />
       <Scroll class="min-h-0 flex-1" contentClass="gap-3 pb-6">
         <Stats columns={narrow() ? 3 : 6} items={numbers(props.channel)} />
-        <If when={leftOf(props.channel)?.error}>{(why) => <Label size="xs" tone="muted" wrap text={t("channels.balance_failed", { why: why() })} />}</If>
+        <If when={leftOf(props.channel)?.error}>{(why) => <Label size="xs" tone="muted" wrap text={t("channels.balance_failed", { why: say(why()) })} />}</If>
         <Accounts channel={props.channel} />
         <View class={row()}><Faces class={half()} channel={props.channel} /><Models class={half()} channel={props.channel} /></View>
         <Aliases channel={props.channel} />

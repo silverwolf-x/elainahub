@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { View } from "nsh";
-import type { Row } from "../../api";
+import { type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, PILL_HANG, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Metric, Pill, type PillSpec, REQUEST_COLUMN as WIDTH, REQUEST_SIZE as SIZE, protocolPill, ProtocolPill, StateMark, StreamPill, Tap, type Tone } from "../../ui";
 import { type Kind, open, openSession, query, rows, session, toggle } from "./state";
@@ -48,7 +48,11 @@ export function Money(props: { row: Row }) {
   );
 }
 /** 上游回的是 JSON 时只拿里面的那句话；不是 JSON 或里面没有话，就是原文。 */
-export function errorText(raw: string) {
+export function errorText(error: Said | "") {
+  const detail = error && error.args?.detail;
+  return say(error && typeof detail === "string" ? { ...error, args: { ...error.args, detail: upstream(detail) } } : error);
+}
+function upstream(raw: string) {
   const at = raw.indexOf("{");
   if (at < 0) return raw;
   try {

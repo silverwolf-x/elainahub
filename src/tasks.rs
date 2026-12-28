@@ -53,24 +53,24 @@ fn troubles(app: &App) -> Banners {
         add("language".into(), Said::new("notice.language_unknown").with("language", language));
     }
     let error = app.store.counters().error;
-    if !error.is_empty() {
+    if let Some(error) = error {
         add("store".into(), Said::new("notice.store").with("detail", error));
     }
     let plugins = app.snapshot().plugins.clone();
     let paused = plugins.paused();
-    if !paused.is_empty() {
+    if let Some(paused) = paused {
         add("plugins_paused".into(), Said::new("notice.plugins_paused").with("detail", paused));
     }
     let folder = plugins.folder_trouble();
-    if !folder.is_empty() {
-        add("plugins".into(), folder.into());
+    if let Some(folder) = folder {
+        add("plugins".into(), folder);
     }
     for (id, off, why) in plugins.troubles() {
         let key = if off { "notice.plugin_off" } else { "notice.plugin_failed" };
-        add(format!("plugin.{id}"), Said::new(key).with("id", id.to_string()).with("detail", why.to_string()));
+        add(format!("plugin.{id}"), Said::new(key).with("id", id.to_string()).with("detail", why));
     }
-    for (id, name, _, why) in plugins.on_defaults() {
-        let say = Said::new("notice.plugin_defaults").with("name", name.to_string()).with("detail", why.to_string());
+    for (id, name, why) in plugins.on_defaults(&config.language) {
+        let say = Said::new("notice.plugin_defaults").with("name", name.to_string()).with("detail", why);
         add(format!("plugin_defaults.{id}"), say);
     }
     for (id, label, why) in app.pool.dead() {
@@ -87,7 +87,7 @@ pub(crate) async fn watch_health(app: Arc<App>) {
         tick += 1;
         if tick.is_multiple_of(FOLDER) {
             let plugins = app.snapshot().plugins.clone();
-            if !plugins.folder_trouble().is_empty() {
+            if plugins.folder_trouble().is_some() {
                 block_in_place(|| plugins.recheck_folder());
             }
         }
@@ -206,14 +206,14 @@ fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>
         // 检测通了，之前查余额留下的错就过时了。
         Ok(Ok(found)) => keep(app, id, found)
             .inspect(|()| app.pool.forget_balance(id, true))
-            .map_err(|e| Broken::later(Fault::Internal, e.to_string())),
+            .map_err(|e| Broken::later(Fault::Internal, e)),
         Ok(Err(broken)) => Err(broken),
         // 出错的位置由 `report_panic` 另外报出来。
-        Err(_) => Err(Broken::fixed(Fault::Internal, "检测时程序内部出错")),
+        Err(_) => Err(Broken::fixed(Fault::Internal, Said::new("detect.crashed"))),
     };
     job.since = None;
     job.broken = done.err().map(|broken| Broken {
-        why: app.secrets.mask(broken.why),
+        why: app.secrets.mask_said(broken.why, &[]),
         again: broken.again && job.failed < RETRIES,
         ..broken
     });
@@ -240,7 +240,7 @@ fn publish(app: &App, config: &Config, jobs: &BTreeMap<u32, Job>, now: Instant) 
         };
         let (cause, reason) = job.broken.as_ref().map(|b| (b.cause.clone(), b.why.clone())).unzip();
         let retry_ms = if state == "failed" { job.retry_ms } else { 0 };
-        checks.insert(id, Check { state, account: job.account, cause, reason: reason.unwrap_or_default(), retry_ms });
+        checks.insert(id, Check { state, account: job.account, cause, reason, retry_ms });
         if let (Some(broken), Some(channel)) = (&job.broken, config.channel(id)) {
             let trouble = Trouble {
                 name: channel.name.clone(),
@@ -337,7 +337,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
                     // 端点和模型先存下，渠道立刻能接请求。
                     match keep(&app, id, found) {
                         Ok(()) => app.warm(),
-                        Err(e) => job.broken = Some(Broken::later(Fault::Internal, e.to_string())),
+                        Err(e) => job.broken = Some(Broken::later(Fault::Internal, e)),
                     }
                 }
             }

@@ -69,7 +69,7 @@ pub(crate) async fn catalogue(
     let (channel, account) = snapshot.routes.codex_login(req)?;
     let fetching = fetch(app, channel, account, login, &req.headers, query);
     let found = tokio::time::timeout(CATALOGUE_WAIT, fetching).await;
-    match found.unwrap_or_else(|_| Err(format!("{} 秒没有回复", CATALOGUE_WAIT.as_secs()))) {
+    match found.unwrap_or_else(|_| Err(oauth::no_reply(CATALOGUE_WAIT))) {
         Ok(found) => {
             app.notices.clear(CATALOGUE_NOTICE);
             Some(found)
@@ -93,9 +93,9 @@ async fn fetch(
     login: &Login,
     headers: &HeaderMap,
     query: &str,
-) -> Result<Catalogue, String> {
-    let prefix = oauth::official(AccountKind::ClientLogin, Protocol::Responses).ok_or("没有官方地址")?;
-    let uri = format!("{prefix}/models?{query}").parse::<Uri>().map_err(|e| format!("地址无效：{e}"))?;
+) -> Result<Catalogue, Said> {
+    let prefix = oauth::official(AccountKind::ClientLogin, Protocol::Responses).ok_or_else(|| Said::new("login.address"))?;
+    let uri = format!("{prefix}/models?{query}").parse::<Uri>().map_err(|_| Said::new("login.address"))?;
     let (mut headers, _) = outgoing_headers(headers, false);
     // 目录要接上网关的模型再给客户端，不能只拿到一个 304。
     headers.remove(IF_NONE_MATCH);
@@ -106,26 +106,26 @@ async fn fetch(
     let response = app.upstreams.for_account(channel, account)?.request(request).await.map_err(|e| explain(&e))?;
     let (head, body) = response.into_parts();
     if head.status != StatusCode::OK {
-        return Err(format!("官方返回 {}", head.status.as_u16()));
+        return Err(Said::new("login.official_status").with("status", head.status.as_u16()));
     }
     let body = Limited::new(body, MAX_CATALOGUE).collect().await.map_err(|e| explain(&*e))?.to_bytes();
-    let mut value: Value = serde_json::from_slice(&body).map_err(|_| "官方返回的不是 JSON")?;
+    let mut value: Value = serde_json::from_slice(&body).map_err(|_| Said::new("detect.not_json"))?;
     let models = value.get_mut("models").and_then(Value::as_array_mut).map(std::mem::take);
-    let models = models.ok_or("官方返回的不是模型目录")?;
+    let models = models.ok_or_else(|| Said::new("detect.not_models"))?;
     Ok(Catalogue { models, etag: head.headers.get(ETAG).cloned() })
 }
 
 impl Catalogue {
     /// 接上网关自己的模型：同名的以官方为准，排在官方的后面，免得 Codex 换了默认模型。
     /// `own` 是认客户端的插件做的同一形状的目录，插件关着就没有。`allows` 是客户端密钥的模型权限。
-    pub(crate) fn join(mut self, own: Option<&[u8]>, allows: impl Fn(&str) -> bool) -> Result<Response<Body>, String> {
+    pub(crate) fn join(mut self, own: Option<&[u8]>, allows: impl Fn(&str) -> bool) -> Result<Response<Body>, Said> {
         #[derive(Default, Deserialize)]
         struct Own {
             models: Vec<Map<String, Value>>,
         }
         let own: Own = own
             .map_or_else(|| Ok(Own::default()), serde_json::from_slice)
-            .map_err(|e| format!("插件给的模型目录读不懂：{e}"))?;
+            .map_err(|e| Said::new("login.catalogue_unreadable").with("detail", e.to_string()))?;
         self.models.retain(|model| model["slug"].as_str().is_some_and(&allows));
         let last = self.models.iter().filter_map(|model| model["priority"].as_i64()).max().unwrap_or(0);
         let official = self.models.len();

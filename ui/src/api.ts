@@ -1,6 +1,6 @@
 import { lifecycle, locale, signal, Storage, UrlScheme } from "nsh";
 import { availableLocales, setLocale, t, type TranslationKey } from "nsh/i18n";
-import { ago, lasted, money, until } from "./text";
+import { accountName, ago, lasted, money, until } from "./text";
 
 /** 网关给页面的话：键加参数，页面按当前语言写出来。 */
 export interface Said { key: string; args?: Record<string, SaidArg> }
@@ -14,7 +14,9 @@ function arg(name: string, value: SaidArg): string {
   if (typeof value === "number" && name.endsWith("_usd")) return money(value);
   return String(value);
 }
-export function say(said: Said): string {
+/** 网关没话时给 null、"" 或 0。 */
+export function say(said: Said | "" | 0 | null | undefined): string {
+  if (!said) return "";
   const args = Object.fromEntries(Object.entries(said.args ?? {}).map(([name, value]) => [name, arg(name, value)]));
   return t(said.key as TranslationKey, args as never);
 }
@@ -27,6 +29,8 @@ export function useLanguage(code: string) {
   if (next !== locale()) setLocale(next);
   Storage.setItem("language", next).catch((error) => console.warn("language", error));
 }
+
+export const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** 服务器说不行，或者连不上。message 可以直接给人看。 */
 export class Failure extends Error {
@@ -121,7 +125,7 @@ export interface Row {
   effort: string | null; effort_sent: string | null;
   tier: string | null; tier_used: string | null;
   session: string | null;
-  result: Result; status: number; attempts: number; aborted: boolean; error: string;
+  result: Result; status: number; attempts: number; aborted: boolean; error: Said | "";
   gw_us: number; ttft_ms: number | null; duration_ms: number;
   usage: Usage;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string; replay_of: number | null;
@@ -138,11 +142,11 @@ export interface Stats {
 type Pairs = [name: string, value: string][];
 export interface Try {
   seq: number; channel: string; account: string; channel_id: number; account_id: number; model_sent: string;
-  status: number; duration_ms: number; ttft_ms: number | null; why: string; protocol: Protocol | null;
+  status: number; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
 }
 export interface Bill {
-  seq: number; state: Row["cost_state"]; usd: number | null; source: string; note: string;
+  seq: number; state: Row["cost_state"]; usd: number | null; source: string; note: Said[];
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
 export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; tries: Try[]; bill: Bill[] }
@@ -154,9 +158,23 @@ export interface RequestQuery {
 /** 一页请求，新的在前。往后翻把最后一条的编号给 before。 */
 export function listRequests(query: RequestQuery) {
   const search = Object.entries(query).filter(([, value]) => value !== undefined && value !== "").map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join("&");
-  return call<{ items: Row[]; stats?: Stats }>("GET", "requests?" + search);
+  return call<{ items: Row[]; stats?: Stats }>("GET", "requests?" + search).then(async (page) => ({ ...page, items: await named(page.items) }));
 }
-export const getRequest = (id: number) => call<Detail>("GET", `requests/${id}`);
+const known = new Map<number, Parameters<typeof accountName>[0]>();
+/** 请求记录里只有账号的编号和名字。没名字的从渠道状态里查，页面直接用；账号删了才剩编号。 */
+async function named<T extends { account: string; account_id: number }>(rows: T[]): Promise<T[]> {
+  const unnamed = rows.filter((row) => !row.account && row.account_id);
+  if (unnamed.some((row) => !known.has(row.account_id))) {
+    for (const channel of (await getAccounts()).channels) for (const account of channel.accounts) known.set(account.id, account);
+    for (const { account_id: id } of unnamed) if (!known.has(id)) known.set(id, { id }); // 删掉的账号不再反复查
+  }
+  return rows.map((row) => (row.account || !row.account_id ? row : { ...row, account: accountName(known.get(row.account_id)!) }));
+}
+export const getRequest = async (id: number) => {
+  const got = await call<Detail>("GET", `requests/${id}`);
+  const [row] = await named([got]);
+  return { ...row, tries: await named(got.tries) };
+};
 
 // ---- 实时推送
 /** 实时连接还通着。断了会自己重连。 */
@@ -243,40 +261,40 @@ export interface ModelsState { revision: number; names: Official[]; unnamed: Loo
 export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
 export interface PriceEntry extends Rate { more?: Rate[]; kept?: string }
 export interface Held { name: string; known: boolean; changes: { tier?: string; over?: number; week?: boolean; field: string; old: number | null; new: number | null }[] }
-export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; fetched_ms: number | null; error: string | null }
+export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; fetched_ms: number | null; error: Said | null }
 export const getModels = () => call<ModelsState>("GET", "state");
 export const getPrices = () => call<Prices>("GET", "prices");
 export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
 export const acceptPrices = (models: string[]) => call<Prices>("POST", "prices/accept", { models });
 export const previewNames = async (pattern: string) => (await call<{ models: string[] }>("POST", "names/preview", { pattern })).models;
-export const tryModel = (channel_id: number, model: string) => call<{ error?: string | null; duration_ms: number }>("POST", "try", { channel_id, model });
+export const tryModel = (channel_id: number, model: string) => call<{ error?: Said | null; duration_ms: number }>("POST", "try", { channel_id, model });
 
 // ---- 渠道，字段照 src/types.rs 的 ChannelView、AccountView 和 LoginStatus
 export type AccountKind = "api_key" | "codex" | "claude" | "client_login";
 export type Strategy = "weighted" | "priority" | "least_used" | "least_inflight";
 export type AccountState =
   | { state: "ready" | "disabled" | "full" | "refreshing" }
-  | { state: "cooling"; until_ms: number; rule: number; reason: string }
-  | { state: "needs_login" | "restricted"; reason: string; cause?: string };
+  | { state: "cooling"; until_ms: number; rule: number; reason: Said }
+  | { state: "needs_login" | "restricted"; reason: Said; cause?: string };
 /** 读不到时只有 error，数字是空的，不是 0。 */
-export interface Balance { left: number | null; used: number | null; total: number | null; currency: string; low: boolean; unlimited: boolean; checked_ms: number; error: string | null }
+export interface Balance { left: number | null; used: number | null; total: number | null; currency: string; low: boolean; unlimited: boolean; checked_ms: number; error: Said | null }
 export interface QuotaWindow { label: string; used_permille: number; reset_at_ms: number; seen_at_ms: number }
 export interface Account {
   id: number; label: string; note: string; kind: AccountKind; key_tail: string; email: string; plan: string;
   enabled: boolean; priority: number; concurrency: number; rpm: number; proxy: string;
-  status: AccountState; limited: { what: string; until_ms: number; reason: string }[]; notice: string;
-  windows: QuotaWindow[]; balance: Balance | null; usage_checked_ms: number; usage_error: string;
+  status: AccountState; limited: { what: Said; until_ms: number; reason: Said }[]; notice: Said[];
+  windows: QuotaWindow[]; balance: Balance | null; usage_checked_ms: number; usage_error: Said | null;
   plan_expires_ms: number | null; reset_credits: { available: number; expires_ms: number | null } | null;
-  inflight: number; token_expires_at_ms: number | null; last_error: string; last_used_ms: number;
+  inflight: number; token_expires_at_ms: number | null; last_error: Said | null; last_used_ms: number;
   requests: number; errors: number; recent: boolean[];
 }
-export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: string; manual: boolean }
-export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: { label: string; value: string }[]; hidden_tokens: number | null; latency_ms: number | null; checked_at_ms: number }
-export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: string; verdict: "signal" | "no_evidence" | "insufficient"; message_zh: string }
+export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: Said; manual: boolean }
+export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; hidden_tokens: number | null; latency_ms: number | null; checked_at_ms: number }
+export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
 export interface Channel {
   id: number; name: string; enabled: boolean; priority: number; strategy: Strategy; sticky: boolean; proxy: string;
   accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
-  hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: string; retry_ms: number } | null;
+  hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;
 }
 export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
 export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
@@ -284,11 +302,11 @@ export interface ServerState { revision: number; presets: Preset[]; channels: Ch
 export const getState = () => call<ServerState>("GET", "state");
 
 /** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */
-export interface ImportReport { added: number[]; updated: number[]; rejected: [number, string][]; blank: number; notes: [number, string][] }
+export interface ImportReport { added: number[]; updated: number[]; rejected: [number, Said][]; blank: number; notes: [number, Said][] }
 export type LoginStatus = { ticket: string } & (
-  | { state: "waiting"; url: string; expires_at_ms: number; listening: boolean; note: string }
+  | { state: "waiting"; url: string; expires_at_ms: number; listening: boolean; note: Said | null }
   | { state: "done"; account: number }
-  | { state: "failed"; reason: string });
+  | { state: "failed"; reason: Said });
 export interface NewChannel { name?: string; base_url?: string; keys?: string; discovery?: Discovery; preset?: string; login?: LoginWay; channel?: string }
 export const discover = (base_url: string, key: string) => call<Discovery>("POST", "discover", { base_url, key });
 export const createChannel = (fields: NewChannel) => call<{ id: number; accounts: ImportReport; login?: LoginStatus }>("POST", "upstreams", fields);
@@ -304,10 +322,10 @@ export const loginStatus = (ticket: string) => call<LoginStatus>("GET", `login/$
 export const cancelLogin = (ticket: string) => call<unknown>("DELETE", `login/${ticket}`);
 export const finishLogin = (ticket: string, url: string) => call<LoginStatus>("POST", `login/${ticket}/callback`, { url });
 export const deleteAccount = (id: number) => call<unknown>("DELETE", `accounts/${id}`);
-export const accountAction = (id: number, action: "reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: string; balance?: Balance }>("POST", `accounts/${id}/${action}`);
+export const accountAction = (id: number, action: "reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
 /** 登录账号的令牌原文，后端只在这里给。 */
 export const exportAccount = async (id: number) => (await call<{ content: string }>("POST", "accounts/export", { ids: [id] })).content;
-export interface Trial { cost_usd: number | null; request_id: number | null; status: number; ttft_ms: number | null; duration_ms: number; model_reported: string | null; text: string; error: string | null }
+export interface Trial { cost_usd: number | null; request_id: number | null; status: number; ttft_ms: number | null; duration_ms: number; model_reported: string | null; text: string; error: Said | null }
 /** 用密钥账号发一句真的话。会计费，也会记进请求。 */
 export const tryChannel = (channel_id: number, account_id?: number, model = "") => call<Trial>("POST", "try", { channel_id, account_id, model });
 
@@ -324,7 +342,7 @@ export const getUsage = (by: UsageBy, from: number, to?: number) => call<{ items
 /** 从某一刻起的用量，按渠道或账号合并，key 是编号。 */
 export const usageSince = async (by: "upstream" | "account", from: number) => (await getUsage(by, from)).items;
 export interface BoardAccount {
-  id: number; label: string; email: string; enabled: boolean;
+  id: number; label: string; email: string; key_tail: string; enabled: boolean;
   kind: "api_key" | "codex" | "claude" | "client_login";
   status: { state: string };
   windows: { label: string; used_permille: number; reset_at_ms: number }[];
@@ -337,13 +355,13 @@ export type Words = Record<string, string> | string | undefined;
 export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Words }
 export interface PluginAction { id: string; slot?: string; label: Words; confirm?: Words }
 export interface Plugin {
-  id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: string; warning: string; sha256: string; last_error: string;
+  id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: Said | null; warning: Said | null; sha256: string; last_error: Said | null;
   settings: Record<string, unknown> | null;
-  manifest: { name?: Words; about?: Words; off?: Words; edits?: boolean; spends?: boolean; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Words }[] };
+  manifest: { name?: Words; about?: Words; off?: Words; edits?: boolean; spends?: boolean; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Words }[]; text?: Record<string, Words> };
 }
 export interface PluginTable { columns: { key: string; kind: string; label: Words; values?: Record<string, Words> }[]; rows: unknown[][]; more?: boolean; needs?: string[] }
-export interface PluginEvent { time_ms: number; plugin: string; kind: string; title: string; text: string }
-export interface PluginList { items: Plugin[]; paused: string; events: PluginEvent[] }
+export interface PluginEvent { time_ms: number; plugin: string; kind: string; title: Said | null; text: Said }
+export interface PluginList { items: Plugin[]; paused: Said | null; events: PluginEvent[] }
 
 // ---- 设置页
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
@@ -351,8 +369,8 @@ export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
 }
-export interface Phone { key: string | null; addresses: string[]; error: string }
-export interface Update { channel: "release" | "prerelease"; auto: boolean; current: string; latest: string | null; newer: boolean; notes: string | null; url: string | null; checked_ms: number | null; installed: boolean; error: string | null }
-export interface DiskUsage { disk_bytes: number; limit_bytes: number; oldest_ms: number; error: string }
+export interface Phone { key: string | null; addresses: string[]; error: Said | null }
+export interface Update { channel: "release" | "prerelease"; auto: boolean; current: string; latest: string | null; newer: boolean; notes: string | null; url: string | null; checked_ms: number | null; installed: boolean; error: Said | null }
+export interface DiskUsage { disk_bytes: number; limit_bytes: number; oldest_ms: number; error: Said | null }
 export interface Backup { n: number; bytes: number }
 export interface StoragePart { kind: string; bytes: number }

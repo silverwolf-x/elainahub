@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { cleanup, computed, signal, View, windowSize } from "nsh";
-import { listen, type Loose, type Official } from "../api";
+import { say, listen, type Loose, type Official } from "../api";
 import * as T from "../text";
 import { Amount, Button, Card, Checkbox, Confirm, Dialog, Empty, Field, Label, Pill, PressArea, SearchField, Segmented, Select, StateMark, Switch, TextField } from "../ui";
 import { KEYS, marks, Marks, PriceHeads, Prices, vendorName } from "./models/cells";
@@ -57,7 +57,7 @@ function Source() {
     if (!now) return priceProblem() || t("models.loading_price");
     return now.fetched_ms ? t("models.synced", { ago: T.ago(now.fetched_ms) }) : t("models.builtin", { date: now.updated });
   };
-  const failed = () => (prices() ? priceProblem() || prices()!.error || "" : "");
+  const failed = () => (prices() ? priceProblem() || say(prices()!.error) : "");
   const held = () => prices()?.held ?? [];
   return (
     <View class="gap-2">

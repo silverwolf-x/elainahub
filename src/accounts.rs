@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockRea
 
 use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use serde_json::Value;
 use tokio::sync::Notify;
 
 use crate::balance::{self, Balance};
 use crate::config::{Channel, is_reference};
 use crate::discover::{self, AuthHeader};
 use crate::ledger::Payer;
-use crate::said::{self, Said};
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::types::{
     AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
@@ -88,8 +89,8 @@ pub struct HeaderSet {
     extra: Vec<(HeaderName, HeaderValue)>,
 }
 
-pub fn header_value(text: &str) -> Result<HeaderValue, String> {
-    let mut v = HeaderValue::from_str(text).map_err(|_| "密钥含有不能放进请求头的字符".to_string())?;
+pub fn header_value(text: &str) -> Result<HeaderValue, Said> {
+    let mut v = HeaderValue::from_str(text).map_err(|_| Said::new("login.key_chars"))?;
     v.set_sensitive(true);
     Ok(v)
 }
@@ -115,12 +116,12 @@ impl HeaderSet {
                 account: header_value(&t.subject).map_err(AuthError::Failed)?,
             },
             (AccountKind::Claude, Some(Secret::OAuth(t))) => Auth::Claude { bearer: bearer(&t.access)? },
-            _ => return Err(AuthError::Failed("保存的凭据和账号类型对不上".into())),
+            _ => return Err(AuthError::Failed(Said::new("login.kind_mismatch"))),
         };
         let extra = config.headers.iter().map(|(name, value)| {
-            let wrong = || AuthError::Failed(format!("自定义头 {name} 的写法不对"));
+            let wrong = || AuthError::Failed(Said::new("login.header_invalid").with("name", name.as_str()));
             if is_reference(value) {
-                return Err(AuthError::Failed(format!("自定义头 {name} 的值取不出来，请重新填写")));
+                return Err(AuthError::Failed(Said::new("login.header_lost").with("name", name.as_str())));
             }
             let mut value = HeaderValue::from_str(value).map_err(|_| wrong())?;
             // 落盘时按密钥遮住。
@@ -174,19 +175,19 @@ impl HeaderSet {
 pub enum AuthError {
     /// 密钥解不开或没填。
     Missing,
-    NeedsLogin(String),
+    NeedsLogin(Said),
     /// 上游说账号被限制。
-    Restricted(String),
-    Failed(String),
+    Restricted(Said),
+    Failed(Said),
 }
 
-impl std::fmt::Display for AuthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AuthError::Missing => f.write_str("密钥不可用，请重新填写"),
-            AuthError::NeedsLogin(why) => write!(f, "需要重新登录：{why}"),
-            AuthError::Restricted(why) => write!(f, "账号被限制：{why}"),
-            AuthError::Failed(why) => write!(f, "取不到凭据：{why}"),
+impl From<AuthError> for Said {
+    fn from(e: AuthError) -> Said {
+        match e {
+            AuthError::Missing => Said::new("login.key_unusable"),
+            AuthError::NeedsLogin(why) => Said::new("login.needed").with("why", why),
+            AuthError::Restricted(why) => Said::new("login.restricted").with("why", why),
+            AuthError::Failed(why) => Said::new("login.no_credential").with("why", why),
         }
     }
 }
@@ -240,7 +241,7 @@ struct State {
     recent: VecDeque<bool>,
     windows: Vec<QuotaWindow>,
     bad_quota: u32,
-    last_error: String,
+    last_error: Option<Said>,
     last_used_ms: i64,
     /// 最近一次查到的余额，和连续查不到的次数。换了凭据就清掉。
     balance: Option<Balance>,
@@ -248,11 +249,11 @@ struct State {
     /// 最近一次查官方用量的时间、连续失败次数和原因。
     usage_checked_ms: i64,
     usage_failed: u32,
-    usage_error: String,
+    usage_error: Option<Said>,
     plan_expires_ms: Option<i64>,
     reset_credits: Option<ResetCredits>,
     /// 上面两项没查到的原因。没查到时保留旧值。
-    extras_error: String,
+    extras_error: Vec<Said>,
     /// `requests` 和 `errors` 属于哪一天（UTC）。
     day: i64,
     requests: u64,
@@ -489,26 +490,29 @@ impl Account {
         let job = Job { model: "", op: ANY_OP, login: 0 };
         let whole = self.cooling.check(self.key(&job, Scope::Account), now_ms);
         let mut limited = Vec::new();
-        let mut limit = |what: String, b: Block| {
+        let mut limit = |what: Said, b: Block| {
             let reason = rules::describe(b.rule);
             limited.push(LimitView { what, until_ms: b.until_ms, rule: b.rule, reason });
         };
         for (model, op, block) in self.cooling.active(now_ms) {
             match (model.is_empty(), op) {
-                (true, _) if self.kind == AccountKind::ClientLogin => limit("某个客户端的登录".into(), block),
+                (true, _) if self.kind == AccountKind::ClientLogin => limit(Said::new("login.limit_client"), block),
                 (true, _) => {}
-                (false, elaina_plugin::operation::COUNT_TOKENS) => limit(format!("模型 {model} 的数 token"), block),
-                (false, elaina_plugin::operation::COMPACT) => limit(format!("模型 {model} 的压缩"), block),
-                (false, _) => limit(format!("模型 {model}"), block),
+                (false, op) => {
+                    let what = Said::new(match op {
+                        elaina_plugin::operation::COUNT_TOKENS => "login.limit_count",
+                        elaina_plugin::operation::COMPACT => "login.limit_compact",
+                        _ => "login.limit_model",
+                    });
+                    limit(what.with("model", &*model), block);
+                }
             }
         }
         for gate in gates {
             let prefix = &gate.prefix;
             for (model, _, block) in gate.cooling.active(now_ms) {
-                limit(
-                    if model.is_empty() { format!("地址 {prefix}") } else { format!("地址 {prefix} 的 {model}") },
-                    block,
-                );
+                let what = Said::new(if model.is_empty() { "login.limit_address" } else { "login.limit_route" });
+                limit(what.with("address", &**prefix).with("model", &*model), block);
             }
         }
         let retry_ms = self.retry_ms.load(Relaxed);
@@ -522,11 +526,11 @@ impl Account {
         let stop = stop.map(|(cause, at_ms)| Stop { cause, at_ms });
         let status = match trouble {
             _ if !config.enabled => AccountStatus::Disabled,
-            Some(AuthError::Restricted(reason)) => AccountStatus::Restricted { reason: reason.into(), stop },
+            Some(AuthError::Restricted(reason)) => AccountStatus::Restricted { reason, stop },
             Some(AuthError::NeedsLogin(reason) | AuthError::Failed(reason)) => {
-                AccountStatus::NeedsLogin { reason: reason.into(), stop }
+                AccountStatus::NeedsLogin { reason, stop }
             }
-            Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.to_string().into(), stop: None },
+            Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.into(), stop: None },
             None if s.token.busy => AccountStatus::Refreshing,
             None => match whole {
                 Some(b) => AccountStatus::Cooling {
@@ -545,12 +549,12 @@ impl Account {
         };
         let mut notice = s.token.notice(retry_ms, now_ms);
         if self.kind != AccountKind::ApiKey && oauth::endpoints().local {
-            notice.push_str("测试开关打开了，官方地址指向本机。");
+            notice.push(Said::new("login.test_switch"));
         }
         if s.bad_quota > 0 {
-            notice.push_str(&format!("上游的额度头有 {} 处读不懂。", s.bad_quota));
+            notice.push(Said::new("login.bad_quota").with("n", s.bad_quota));
         }
-        notice.push_str(&s.extras_error);
+        notice.extend_from_slice(&s.extras_error);
         let (key_tail, email, plan, token_expires_at_ms) = match &live.secret {
             Some(Secret::ApiKey(key)) => (key_tail(key), String::new(), String::new(), None),
             Some(Secret::OAuth(t)) => {
@@ -779,23 +783,23 @@ impl Pool {
     pub async fn renew(&self, a: &Arc<Account>, seen_version: u32) -> Result<(), AuthError> {
         match a.kind {
             AccountKind::Codex | AccountKind::Claude => self.0.refreshed(a, seen_version, false).await,
-            _ => Err(AuthError::Failed("这种账号没有可以刷新的令牌".into())),
+            _ => Err(AuthError::Failed(Said::new("login.not_refreshable"))),
         }
     }
 
-    fn find(&self, id: u32) -> Result<Arc<Account>, String> {
-        self.get(id).ok_or_else(|| "账号不存在".to_owned())
+    fn find(&self, id: u32) -> Result<Arc<Account>, Said> {
+        self.get(id).ok_or_else(|| Said::new("error.account_missing"))
     }
 
     /// 用户点了「刷新令牌」。已经停用的也再试一次。
-    pub async fn refresh(&self, id: u32) -> Result<(), String> {
+    pub async fn refresh(&self, id: u32) -> Result<(), Said> {
         let a = self.find(id)?;
         if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
-            return Err("这种账号没有可以刷新的令牌".into());
+            return Err(Said::new("login.not_refreshable"));
         }
         // 走到刷新里会把还能用的账号停掉。
         if a.long_lived() {
-            return Err("长期令牌不用刷新".into());
+            return Err(Said::new("login.setup_token_fixed"));
         }
         let version = read(&a.live).version;
         self.0.refreshed(&a, version, true).await.map_err(|e| e.to_string())
@@ -812,13 +816,13 @@ impl Pool {
     }
 
     /// 现在就查一次余额。只有用密钥的账号有余额；结果（包括查不到的原因）记在账号上。
-    pub async fn balance(&self, id: u32) -> Result<Balance, String> {
+    pub async fn balance(&self, id: u32) -> Result<Balance, Said> {
         let a = self.find(id)?;
         let key = match &read(&a.live).secret {
             Some(Secret::ApiKey(key)) => key.clone(),
-            _ => return Err("只有用密钥的账号能查余额".into()),
+            _ => return Err(Said::new("balance.keys_only")),
         };
-        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
+        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
         let client = self.0.upstreams.for_account(&channel, &a)?;
         let (base, _) = discover::normalize(&channel.base_url)?;
         let last = a.state().balance.as_ref().map_or("", |b| b.source);
@@ -840,7 +844,7 @@ impl Pool {
     }
 
     /// 连请求都发不出去（代理或地址写错）：同样记在账号上，免得每两秒重试。
-    pub(crate) fn balance_broken(&self, id: u32, why: String) {
+    pub(crate) fn balance_broken(&self, id: u32, why: Said) {
         let Some(a) = self.get(id) else { return };
         let mut state = a.state();
         state.balance_failed = state.balance_failed.saturating_add(1);
@@ -898,35 +902,35 @@ impl Pool {
     }
 
     /// 查官方用量接口，更新额度窗口，并记下时间和失败原因。点击、刚登录和定时任务调用。
-    pub async fn usage(&self, id: u32) -> Result<(), String> {
+    pub async fn usage(&self, id: u32) -> Result<(), Said> {
         let done = self.ask_usage(id).await;
         if let Some(a) = self.get(id) {
             let mut state = a.state();
             state.usage_checked_ms = now_ms();
             match &done {
-                Ok(()) => (state.usage_failed, state.usage_error) = (0, String::new()),
+                Ok(()) => (state.usage_failed, state.usage_error) = (0, None),
                 Err(why) => {
                     state.usage_failed = state.usage_failed.saturating_add(1);
-                    state.usage_error = self.0.secrets.mask(why.clone());
+                    state.usage_error = Some(self.0.secrets.mask_said(why.clone(), &[]));
                 }
             }
         }
         done
     }
 
-    async fn ask_usage(&self, id: u32) -> Result<(), String> {
+    async fn ask_usage(&self, id: u32) -> Result<(), Said> {
         let a = self.find(id)?;
         if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
-            return Err("只有登录账号能查官方用量".into());
+            return Err(Said::new("login.usage_only"));
         }
         if a.long_lived() {
-            return Err("长期令牌查不了官方用量，发一次请求才知道能不能用".into());
+            return Err(Said::new("login.usage_setup_token"));
         }
-        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
+        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
         let client = self.0.upstreams.for_account(&channel, &a)?;
         let mut renewed = false;
         loop {
-            let auth = self.auth(&a).await.map_err(|e| e.to_string())?;
+            let auth = self.auth(&a).await?;
             let mut headers = HeaderMap::new();
             auth.apply(Protocol::Messages, &mut headers);
             match oauth::usage(&client, a.kind, headers).await {
@@ -939,7 +943,7 @@ impl Pool {
                     return Ok(());
                 }
                 Err((401, _)) if !renewed => {
-                    self.renew(&a, auth.version).await.map_err(|e| e.to_string())?;
+                    self.renew(&a, auth.version).await?;
                     renewed = true;
                 }
                 Err((_, why)) => return Err(why),
@@ -956,7 +960,8 @@ impl Pool {
         let auth = match self.auth(a).await {
             Ok(auth) => auth,
             Err(why) => {
-                a.state().extras_error = self.0.secrets.mask(format!("订阅和重置券没查到：{why}。"));
+                let say = Said::new("login.extras_failed").with("why", why);
+                a.state().extras_error = vec![self.0.secrets.mask_said(say, &[])];
                 return;
             }
         };
@@ -964,73 +969,78 @@ impl Pool {
         auth.apply(Protocol::Messages, &mut headers);
         let (expires, credits) =
             tokio::join!(oauth::subscription(client, headers.clone(), &subject), oauth::reset_credits(client, headers));
-        let mut failed = String::new();
+        let mut failed = Vec::new();
         let mut state = a.state();
         match expires {
             Ok(expires) => state.plan_expires_ms = expires,
-            Err(why) => failed = format!("订阅到期时间没查到：{why}。"),
+            Err(why) => failed.push(Said::new("login.subscription_failed").with("why", why)),
         }
         match credits {
             Ok(credits) => state.reset_credits = Some(credits),
-            Err(why) => failed.push_str(&format!("重置券没查到：{why}。")),
+            Err(why) => failed.push(Said::new("login.credits_failed").with("why", why)),
         }
-        state.extras_error = self.0.secrets.mask(failed);
+        state.extras_error = failed.into_iter().map(|say| self.0.secrets.mask_said(say, &[])).collect();
     }
 
     /// 用户确认后用掉一张重置券，然后马上查用量。
-    pub async fn use_reset_credit(&self, id: u32) -> Result<String, String> {
+    pub async fn use_reset_credit(&self, id: u32) -> Result<Said, Said> {
         let a = self.find(id)?;
         if a.kind != AccountKind::Codex {
-            return Err("只有 Codex 登录账号有重置券".into());
+            return Err(Said::new("login.credits_codex_only"));
         }
-        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
+        let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
         let client = self.0.upstreams.for_account(&channel, &a)?;
-        let auth = self.auth(&a).await.map_err(|e| e.to_string())?;
+        let auth = self.auth(&a).await?;
         let mut headers = HeaderMap::new();
         auth.apply(Protocol::Messages, &mut headers);
         let code = oauth::consume_reset_credit(&client, headers).await?;
-        let after = self.usage(id).await.err().map(|why| format!("；刷新额度失败：{why}")).unwrap_or_default();
-        Ok(format!("上游回复：{code}{after}"))
+        let say = match self.usage(id).await {
+            Ok(()) => Said::new("login.reset_done"),
+            Err(why) => Said::new("login.reset_unread").with("why", why),
+        };
+        Ok(say.with("code", code))
     }
 
     /// 登录账号的 CLIProxyAPI 格式，现有导入直接认。结果带令牌，只能交给点了导出的用户。
-    pub(crate) fn export(&self, ids: &[u32]) -> Result<String, String> {
+    pub(crate) fn export(&self, ids: &[u32]) -> Result<String, Said> {
         let mut files = Vec::with_capacity(ids.len());
         for &id in ids {
             let a = self.find(id)?;
             let kind = match a.kind {
                 AccountKind::Codex => "codex",
                 AccountKind::Claude => "claude",
-                _ => return Err("只能导出登录账号".into()),
+                _ => return Err(Said::new("login.export_only")),
             };
             let Some(Secret::OAuth(t)) = read(&a.live).secret.clone() else {
-                return Err("读不出这个账号的令牌".into());
+                return Err(Said::new("login.token_unread"));
             };
             if t.refresh.is_empty() {
-                return Err("长期令牌没有刷新令牌，导出后导不回来".into());
+                return Err(Said::new("login.export_setup_token"));
             }
             files.push(serde_json::json!({
                 "type": kind, "access_token": t.access, "refresh_token": t.refresh,
                 "account_id": t.subject, "email": t.email, "expired": utc(t.expires_at_ms),
             }));
         }
-        serde_json::to_string_pretty(&files).map_err(|e| format!("生成导出内容失败：{e}"))
+        serde_json::to_string_pretty(&files).map_err(crate::secrets::raw)
     }
 
     /// 测试账号，返回给人看的结果。登录账号查用量接口，不耗额度；API 密钥判断不了时才发一个最小请求。
-    pub(crate) async fn test(&self, app: &Arc<App>, id: u32) -> Result<String, String> {
+    pub(crate) async fn test(&self, app: &Arc<App>, id: u32) -> Result<Said, Said> {
         let a = self.find(id)?;
         match a.kind {
-            AccountKind::ClientLogin => Err("这个账号用客户端自己的登录，网关没有凭据可以测".into()),
+            AccountKind::ClientLogin => Err(Said::new("login.client_untestable")),
             AccountKind::Codex | AccountKind::Claude => {
                 self.usage(id).await?;
                 let windows = a.state().windows.clone();
-                let used = windows.iter().map(|w| format!("{} 已用 {}%", w.label, w.used_permille / 10));
-                Ok(format!("登录有效。{}", used.collect::<Vec<_>>().join("，")))
+                let used = windows.iter().map(|w| {
+                    Said::new("login.window_used").with("window", w.label.as_str()).with("n", w.used_permille / 10)
+                });
+                Ok(Said::new("login.fine").with("windows", used.collect::<Vec<_>>()))
             }
             AccountKind::ApiKey => {
-                let auth = self.auth(&a).await.map_err(|e| e.to_string())?;
-                let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or("账号不存在")?;
+                let auth = self.auth(&a).await?;
+                let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
                 let client = self.0.upstreams.for_account(&channel, &a)?;
                 let payer = Payer::of(app, Origin::Test, &channel, id);
                 let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
@@ -1039,9 +1049,9 @@ impl Pool {
                     self.tested(&a, &prefix, &model, &reply);
                 }
                 if let Err(why) = &result {
-                    a.state().last_error = self.0.secrets.mask(why.clone());
+                    a.state().last_error = Some(self.0.secrets.mask_said(why.clone(), &[]));
                 }
-                result.map_err(|why| self.0.secrets.mask(why))
+                result
             }
         }
     }
@@ -1080,7 +1090,7 @@ impl Pool {
         let refused = d.rule == 31 && a.kind != AccountKind::ClientLogin;
         let mut s = a.state();
         s.push(false, now_ms);
-        s.last_error = rules::describe(d.rule).text(said::DEFAULT);
+        s.last_error = Some(rules::describe(d.rule));
         // 同时在途的一批 401 只算一次。
         if refused && started_ms >= s.refused_ms {
             s.refused += 1;
@@ -1089,7 +1099,7 @@ impl Pool {
         let stop = refused && s.refused >= MAX_REFUSED && s.stopped.is_none();
         drop(s);
         if stop {
-            let why = format!("连续 {MAX_REFUSED} 次被上游拒绝（401），已停用");
+            let why = Said::new("login.refused_often").with("n", MAX_REFUSED);
             a.stop(AuthError::NeedsLogin(why), Cause::Refused, now_ms);
             self.0.save_stopped(a);
         }
@@ -1134,17 +1144,20 @@ impl Pool {
     }
 
     /// 停用了、要告诉用户的账号：编号、名称和原因。
-    pub(crate) fn dead(&self) -> Vec<(u32, String, Said)> {
+    pub(crate) fn dead(&self) -> Vec<(u32, Value, Said)> {
         let accounts = read(&self.0.accounts);
         let dead = accounts.values().filter(|a| a.config().enabled);
         dead.filter_map(|a| {
             let state = a.state();
             let why = state.stopped.clone()?;
-            let why = state.stopped_as.map_or_else(|| why.to_string().into(), |(cause, _)| cause.say());
+            let why = state.stopped_as.map_or_else(|| why.into(), |(cause, _)| cause.say());
             drop(state);
             let config = a.config();
-            let label = if config.label.is_empty() { format!("账号 {}", a.id) } else { config.label.clone() };
-            Some((a.id, label, why))
+            let name = match config.label.as_str() {
+                "" => Said::new("login.account_n").with("id", a.id).into(),
+                label => label.into(),
+            };
+            Some((a.id, name, why))
         })
         .collect()
     }

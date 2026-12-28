@@ -1,10 +1,15 @@
 // 数字、金额、时间怎么写成文字。页面不自己拼数字。
 import { locale } from "nsh";
 import { t } from "nsh/i18n";
+import type { AccountKind } from "./api";
 
 const group = (n: number, digits: number) => n.toLocaleString(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const two = (n: number) => String(n).padStart(2, "0");
 
+export const KIND: Record<AccountKind, string> = { get api_key() { return t("channels.kind_key"); }, get codex() { return t("channels.kind_codex"); }, get claude() { return t("channels.kind_claude"); }, get client_login() { return t("channels.kind_client"); } };
+/** 账号叫什么：名字、邮箱、密钥尾号、账号类型，都没有才是“账号 N”。 */
+export const accountName = (one: { id: number; label?: string; email?: string; key_tail?: string; kind?: AccountKind }) =>
+  one.label || one.email || (one.key_tail ? t("common.key_tail", { tail: one.key_tail }) : one.kind ? KIND[one.kind] : t("common.account_n", { id: one.id }));
 /** 几个名字连成一串。 */
 export const list = (names: string[]) => new Intl.ListFormat(locale(), { type: "unit" }).format(names);
 export const count = (n: number) => group(Math.round(n), 0);

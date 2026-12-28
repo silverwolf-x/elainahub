@@ -77,7 +77,7 @@ impl Context<'_> {
         if self.settings.drop_hosted {
             return Ok(());
         }
-        Err(format!("工具 {kind} 转换后没有人执行。换用原生渠道，或在协议转换的设置里选“去掉它继续”"))
+        Err(elaina_plugin::said!("tool_unrunnable", kind = kind).to_string())
     }
 
     fn max_tokens(&self) -> u64 {
@@ -157,20 +157,20 @@ impl Turn {
                 }
                 data => match json::parse(data) {
                     Ok(node) => self.reader.event(name, &node, flow)?,
-                    Err(_) => flow.losses.add("event:(不是 JSON)"),
+                    Err(_) => flow.losses.add("event:(not JSON)"),
                 },
             },
             event::BODY => {
                 flow.whole(collector(self.client, Ids::new(self.seed)));
                 self.reader.body(&json::parse(data)?, flow)?;
             }
-            event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("上游断开了")),
+            event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("The upstream disconnected")),
             // Chat 和 Gemini 的流没有单独的结束事件，断开前说过为什么停就算说完。
             event::END if flow.stopped() => {
                 self.reader.done(flow);
                 flow.finish();
             }
-            event::END => flow.fail("上游没有说完就断开了"),
+            event::END => flow.fail("The upstream disconnected before finishing"),
             _ => {}
         }
         Ok(())
@@ -225,7 +225,7 @@ impl Plugin for Translate {
         let settings = self.settings.get();
         let body = json::parse(view.body.bytes().unwrap_or_default())?;
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
-            .map_err(|e| format!("渠道的怪癖{e}"))?;
+            .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;
         let (client, upstream) = (view.from, view.to);
         let mut context = Context {
             client,
@@ -307,7 +307,7 @@ impl Plugin for Translate {
                 event::BODY => out.bytes(data),
                 event::CUT => {
                     let mut text = String::new();
-                    error(*client, std::str::from_utf8(data).unwrap_or("上游断开了"), &mut text);
+                    error(*client, std::str::from_utf8(data).unwrap_or("The upstream disconnected"), &mut text);
                     out.bytes(text.as_bytes());
                 }
                 _ => {}

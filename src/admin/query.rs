@@ -19,7 +19,7 @@ const MAX_HOURS: u64 = 24 * 3660;
 
 impl From<DbError> for Failure {
     fn from(e: DbError) -> Failure {
-        let say = Said::new("error.storage").with("detail", e.message.to_string());
+        let say = Said::new("error.storage").with("detail", e.message);
         Failure::new(StatusCode::SERVICE_UNAVAILABLE, "storage", say)
     }
 }
@@ -190,7 +190,7 @@ pub(super) fn request(app: &App, id: &str) -> Outcome {
     let mut detail = json!(detail);
     detail["bill"] = bill.into();
     let mut views = Vec::new();
-    for plugin in plugins.listed().iter().filter(|p| p.enabled && p.stopped.is_empty()) {
+    for plugin in plugins.listed().iter().filter(|p| p.enabled && p.stopped.is_none()) {
         for (at, view) in plugin.manifest["view"].as_array().into_iter().flatten().enumerate() {
             if view["slot"] != "request" {
                 continue;
@@ -318,7 +318,7 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
         if size > 8 * 1024 {
             return Err(bad_finding(at, Said::new("error.too_big").with("bytes", size).with("max", 8 * 1024)));
         }
-        finding.verdict.check().map_err(|why| bad_finding(at, why.into()))?;
+        finding.verdict.check().map_err(|why| bad_finding(at, why))?;
     }
     let plugins = app.snapshot().plugins.listed();
     let config = app.config();
@@ -327,7 +327,7 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
             return Err(Failure::bad(Said::new("error.channel_missing")));
         }
         // 插件自己的结论，插件关掉就不收。
-        if let Some(plugin) = plugins.iter().find(|p| p.id == finding.detector && !(p.enabled && p.stopped.is_empty()))
+        if let Some(plugin) = plugins.iter().find(|p| p.id == finding.detector && !(p.enabled && p.stopped.is_none()))
         {
             let say = Said::new("error.plugin_off").with("id", plugin.id.as_str());
             return Err(Failure::new(StatusCode::CONFLICT, "plugin_off", say));

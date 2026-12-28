@@ -19,6 +19,7 @@ pub(crate) use upgrade::private_url;
 
 use crate::now_ms;
 use crate::redact::HeaderRules;
+use crate::said::Said;
 use crate::secrets::hex;
 use crate::types::{AccountConfig, Discovery, HiddenCheck, StorageConfig, Strategy};
 
@@ -214,12 +215,12 @@ impl Config {
     }
 }
 
-pub fn random_hex(bytes: usize) -> Result<String, String> {
+pub fn random_hex(bytes: usize) -> Result<String, Said> {
     let mut buf = vec![0u8; bytes];
-    aws_lc_rs::rand::fill(&mut buf).map_err(|_| "系统随机数不可用".to_string())?;
+    aws_lc_rs::rand::fill(&mut buf).map_err(|_| Said::new("config.random"))?;
     Ok(hex(&buf))
 }
 
-pub fn new_client_key() -> Result<String, String> {
+pub fn new_client_key() -> Result<String, Said> {
     Ok(format!("eh-{}", random_hex(24)?))
 }

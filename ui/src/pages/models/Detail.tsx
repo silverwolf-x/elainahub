@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
 import { cleanup, effect, signal, untracked, View } from "nsh";
-import { type Member, type Official, previewNames, tryModel } from "../../api";
+import { type Member, type Official, previewNames, tryModel, say, why } from "../../api";
 import * as T from "../../text";
 import { Button, Drawer, Label, Pill, StateMark, TextField } from "../../ui";
 import { PriceHeads, Prices, rateName, vendorName } from "./cells";
-import { data, opened, prices, setPattern, why } from "./state";
+import { data, opened, prices, setPattern } from "./state";
 
 const Title = (props: { text: string; note?: string }) => (
   <View class="flex-row items-baseline gap-2"><Label strong text={props.text} /><Label size="xs" tone="muted" text={props.note ?? ""} /></View>
@@ -18,7 +18,7 @@ function Channel(props: { member: Member }) {
     busy.set(true);
     try {
       const got = await tryModel(props.member.channel_id, props.member.model);
-      result.set(got.error ? { ok: false, text: got.error } : { ok: true, text: t("models.works", { time: T.duration(got.duration_ms) }) });
+      result.set(got.error ? { ok: false, text: say(got.error) } : { ok: true, text: t("models.works", { time: T.duration(got.duration_ms) }) });
     } catch (error) {
       result.set({ ok: false, text: why(error) });
     }

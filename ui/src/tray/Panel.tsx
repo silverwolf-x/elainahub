@@ -1,16 +1,17 @@
 import { cleanup, Scroll, signal, Text, View } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, call, configure, Failure, followLanguage, listen, listRequests, locked, online, restore, type Row, type Said, say, type Stats } from "../api";
-import { count, duration, list, money, percent, tokens, until } from "../text";
-import { Bar, Button, Card, CopyButton, Icon, IconButton, Label, type StatItem, Stats as Numbers, StateMark, toast, Toaster } from "../ui";
+import { adminToken, call, configure, Failure, followLanguage, listen, listRequests, locked, online, restore, type AccountKind, type Row, type Said, say, type Stats, why } from "../api";
+import { followPlugins } from "../pages/plugins/data";
+import { accountName, count, duration, list, money, percent, tokens, until } from "../text";
+import { Bar, Button, Card, CopyButton, Icon, IconButton, Label, type StatItem, Stats as Numbers, StateMark, complain, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 
 // 字段照 GET /api/state，只写面板用到的。
 interface Quota { label: string; used_permille: number; reset_at_ms: number }
 interface Account {
-  id: number; label: string; enabled: boolean; inflight: number;
-  status: { state: string; reason?: string }; windows: Quota[];
+  id: number; label: string; email: string; key_tail: string; kind: AccountKind; enabled: boolean; inflight: number;
+  status: { state: string; reason?: Said }; windows: Quota[];
   balance: { left: number | null; currency: string; low: boolean; unlimited: boolean } | null;
 }
 interface Channel { id: number; name: string; enabled: boolean; accounts: Account[] }
@@ -18,7 +19,7 @@ interface State {
   channels: Channel[];
   clients: { id: string; enabled: boolean; usable: boolean }[];
   banners: { level: string; say: Said }[];
-  plugins: { id: string; enabled: boolean; stopped: string }[];
+  plugins: { id: string; enabled: boolean; stopped: Said | null }[];
 }
 interface Guard { account_id: number; state: string; still_used: boolean }
 interface Shown { state: State; guard: Guard[]; recent: Row[]; stats: Stats }
@@ -27,7 +28,6 @@ const SLOTS = 3;
 /** 额度用掉这么多就提醒，千分之几。 */
 const NEARLY_USED = 900;
 const url = process.env.ELAINAHUB_URL ?? "";
-const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const shown = signal<Shown | null>(null);
 const problem = signal("");
 
@@ -76,7 +76,7 @@ function follow() {
 }
 
 /** 交给主程序做：打开浏览器，或者整个退出。 */
-const act = (action: { open: number | null } | "quit") => call("POST", "panel", action).catch((error) => toast({ text: why(error), tone: "red" }));
+const act = (action: { open: number | null } | "quit") => call("POST", "panel", action).catch(complain);
 
 const live = (state: State) => state.channels.filter((one) => one.enabled);
 const accounts = (state: State) => live(state).flatMap((channel) => channel.accounts.map((account) => ({ channel, account })));
@@ -92,12 +92,12 @@ function attention({ state, guard }: Shown) {
     const fullest = account.windows.filter(current).sort((a, b) => b.used_permille - a.used_permille)[0];
     const hit: [number, string] | undefined =
       status.state === "needs_login" ? [0, t("common.sign_in_again")]
-      : status.state === "restricted" ? [1, t("panel.restricted", { why: status.reason ?? "" })]
+      : status.state === "restricted" ? [1, t("panel.restricted", { why: say(status.reason) })]
       : dull ? [2, dull.still_used ? t("panel.dull_used") : t("panel.dull_skipped")]
       : fullest && fullest.used_permille >= NEARLY_USED ? [3, t("panel.quota_full", { label: fullest.label, used: percent(fullest.used_permille / 1000) })]
       : balance?.low ? [4, t("panel.low_balance")]
       : undefined;
-    if (hit) found.push({ key: account.id, rank: hit[0], name: `${channel.name} · ${account.label}`, why: hit[1] });
+    if (hit) found.push({ key: account.id, rank: hit[0], name: `${channel.name} · ${accountName(account)}`, why: hit[1] });
   }
   return found.sort((a, b) => a.rank - b.rank).slice(0, SLOTS);
 }
@@ -155,7 +155,7 @@ function Body(props: { data: Shown }) {
           <Each of={quotas(props.data)} key={(one) => one.account.id}>
             {(one) => (
               <View class="gap-1">
-                <Label text={`${one().account.label} · ${one().channel.name}`} />
+                <Label text={`${accountName(one().account)} · ${one().channel.name}`} />
                 <Each of={one().account.windows.filter(current).slice(0, 2)} key={(quota) => quota.label}>
                   {(quota) => (
                     <View class="flex-row items-center gap-2">
@@ -174,7 +174,7 @@ function Body(props: { data: Shown }) {
       <If when={balances(props.data).length}>
         <Card title={t("common.balance")} icon="balance">
           <Each of={balances(props.data)} key={(one) => one.account.id}>
-            {(one) => <View class="flex-row gap-2"><Label text={`${one().channel.name} · ${one().account.label}`} grow /><Label strong text={sign(one().account.balance!.currency) + one().account.balance!.left!.toFixed(2)} /></View>}
+            {(one) => <View class="flex-row gap-2"><Label text={`${one().channel.name} · ${accountName(one().account)}`} grow /><Label strong text={sign(one().account.balance!.currency) + one().account.balance!.left!.toFixed(2)} /></View>}
           </Each>
         </Card>
       </If>
@@ -196,7 +196,7 @@ export function Panel() {
   let stop = () => {};
   let unfollow = () => {};
   // 先用上次存的语言，再跟着配置走。
-  restore().catch((error) => console.warn("language", error)).then(enter).then(() => { stop = follow(); unfollow = followLanguage(); }).catch((error) => problem.set(why(error)));
+  restore().catch((error) => console.warn("language", error)).then(enter).then(() => { stop = follow(); const words = followPlugins(), language = followLanguage(); unfollow = () => { words(); language(); }; }).catch((error) => problem.set(why(error)));
   cleanup(() => { stop(); unfollow(); });
   const banner = () => { const found = shown()?.state.banners.find((one) => one.level === "error"); return found && say(found.say); };
   const trouble = () => problem() || (locked() ? t("panel.locked") : !online() ? t("panel.offline") : banner()) || "";

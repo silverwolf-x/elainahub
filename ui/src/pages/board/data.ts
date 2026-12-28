@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, signal } from "nsh";
-import { type BoardAccount, getAccounts, getUsage, listRequests, type Stats, type UsageBy, type UsageRow } from "../../api";
+import { type BoardAccount, getAccounts, getUsage, listRequests, type Stats, type UsageBy, type UsageRow, why } from "../../api";
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
 import { toast } from "../../ui";
@@ -140,17 +140,18 @@ export async function load() {
       timing.set(stats.stats ?? null);
       // 账号默认都叫“账号 1”，带上渠道名才分得清。
       const owner = new Map(by === "account" ? state.channels.flatMap((c) => c.accounts.map((a) => [String(a.id), c.name] as const)) : []);
+      const found = new Map(state.channels.flatMap((c) => c.accounts.map((a) => [String(a.id), a] as const)));
       groups.set(steady(order, now).map(([id, sum], i) => {
         const old = places.get(id);
-        return { ...sum, id, name: [sum.name || id || t("board.unnamed"), owner.get(id)].filter(Boolean).join(" · "), before: before?.get(id) ?? null, rank: i + 1, move: old ? old - i - 1 : null };
+        return { ...sum, id, name: [by === "account" ? T.accountName(found.get(id) ?? { id: Number(id), label: sum.name }) : sum.name || id || t("board.unnamed"), owner.get(id)].filter(Boolean).join(" · "), before: before?.get(id) ?? null, rank: i + 1, move: old ? old - i - 1 : null };
       }));
       accounts.set(state.channels.flatMap((c) => c.accounts.map((account) => ({ channel: c.id, channelName: c.name, account }))));
       phase.set("ready");
     });
   } catch (error) {
     if (mine !== turn) return;
-    if (phase() === "ready") { toast({ text: t("board.stale", { why: error instanceof Error ? error.message : String(error) }), tone: "red" }); return; }
-    batch(() => { phase.set("failed"); problem.set(error instanceof Error ? error.message : String(error)); });
+    if (phase() === "ready") { toast({ text: t("board.stale", { why: why(error) }), tone: "red" }); return; }
+    batch(() => { phase.set("failed"); problem.set(why(error)); });
   }
 }
 

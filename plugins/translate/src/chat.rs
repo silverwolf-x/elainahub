@@ -11,13 +11,13 @@ use crate::names::Name;
 use crate::{Context, cache_marks, carry, custom_tools, messages, models};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
-    let mut body = body.into_fields().ok_or("正文不是 JSON 对象")?;
+    let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     body.skip(&["model", "stream"]);
     if body.take("n").and_then(|n| n.as_u64()).is_some_and(|n| n > 1) {
-        return Err("转换时不支持 n 大于 1".into());
+        return Err(elaina_plugin::said!("n_above_one").to_string());
     }
     if body.0.iter().any(|(k, _)| k == "functions") {
-        return Err("旧版的 functions 字段转不了，请改用 tools".into());
+        return Err(elaina_plugin::said!("old_functions").to_string());
     }
     let limit = body.take("max_tokens");
     let mut request = Request {
@@ -54,7 +54,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             _ => None,
         };
     }
-    for message in body.take("messages").ok_or("没有 messages")?.into_list() {
+    for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
         if let Some(message) = message.into_fields() {
             read_message(message, &mut request, context);
         }
@@ -542,7 +542,7 @@ fn stop_text(stop: Stop) -> &'static str {
 
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
     let error = data.get("error")?;
-    Some(error.text().or(error.str("message")).unwrap_or("上游报错，没有说明原因"))
+    Some(error.text().or(error.str("message")).unwrap_or("The upstream reported an error without a reason"))
 }
 
 /// 有的上游把推理写进正文开头的 `<think>` 里。
@@ -690,7 +690,7 @@ impl Reader for Upstream {
             return Err(message.to_owned());
         }
         if data.list("choices").is_empty() {
-            return Err("上游的回复里没有 choices".into());
+            return Err(elaina_plugin::said!("no_choices").to_string());
         }
         self.event("", data, flow)?;
         self.flush(flow);

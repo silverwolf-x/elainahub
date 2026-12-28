@@ -2,7 +2,7 @@
 
 mod shell;
 
-use elainahub::said::Said;
+use elainahub::said::{self, Said};
 use elainahub::{Gateway, wide};
 use std::ffi::OsString;
 use std::fs::File;
@@ -72,23 +72,36 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
 }
 
 /// 先看 `--data`，再看 `ELAINA_DATA_DIR`。
-fn data_dir(chosen: Option<PathBuf>) -> Result<PathBuf, String> {
+fn data_dir(chosen: Option<PathBuf>) -> Result<PathBuf, Said> {
     let dir = match chosen.or_else(|| std::env::var_os("ELAINA_DATA_DIR").filter(|d| !d.is_empty()).map(PathBuf::from))
     {
         Some(dir) => dir,
         None => {
-            let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
-            let folder = exe.parent().ok_or("无法获取程序所在目录。")?;
+            let exe = std::env::current_exe().map_err(|e| Said::new("config.exe_path").with("detail", e.to_string()))?;
+            let folder = exe.parent().ok_or_else(|| Said::new("config.exe_folder"))?;
             if folder.join("portable.txt").exists() {
                 folder.join("data")
             } else {
-                let local = std::env::var_os("LOCALAPPDATA").ok_or("没有 LOCALAPPDATA 环境变量。")?;
+                let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| Said::new("config.no_localappdata"))?;
                 PathBuf::from(local).join("elainahub")
             }
         }
     };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录 {}：{e}", dir.display()))?;
-    std::path::absolute(&dir).map_err(|e| format!("数据目录无效 {}：{e}", dir.display()))
+    let failed = |key, e: std::io::Error| Said::new(key).with("path", dir.display().to_string()).with("detail", e.to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| failed("config.folder_failed", e))?;
+    std::path::absolute(&dir).map_err(|e| failed("config.folder_invalid", e))
+}
+
+/// 读到设置之前就停下的，用默认语言说。
+fn plain(say: Said) -> String {
+    say.text(said::DEFAULT)
+}
+
+/// 启动失败时用设置里的语言。配置读不出来就用默认语言，要报的是启动失败本身。
+fn language(dir: &std::path::Path) -> String {
+    let config = std::fs::read_to_string(dir.join("config.toml")).ok();
+    let config = config.and_then(|text| toml_edit::de::from_str::<serde_json::Value>(&text).ok());
+    config.and_then(|c| Some(c.get("language")?.as_str()?.to_owned())).unwrap_or_else(|| said::DEFAULT.to_owned())
 }
 
 fn listen_override() -> Option<String> {
@@ -110,9 +123,9 @@ fn run(args: Args) -> Result<(), String> {
     let autostart = autostart(args.data.as_ref())?;
     let (dir, problem) = match data_dir(args.data) {
         Ok(dir) => (dir, None),
-        Err(why) if args.headless => return Err(why),
+        Err(why) if args.headless => return Err(plain(why)),
         // 打不开窗口，用户就没有地方看原因。先用临时目录开起来。
-        Err(why) => (data_dir(Some(std::env::temp_dir().join("elainahub")))?, Some(why)),
+        Err(why) => (data_dir(Some(std::env::temp_dir().join("elainahub"))).map_err(plain)?, Some(why)),
     };
     let instance = shell::Instance::claim(&dir)?;
     if instance.already_running {
@@ -126,7 +139,7 @@ fn run(args: Args) -> Result<(), String> {
     }
     shell::set_dpi_awareness()?;
     let logging = start_log(&dir);
-    let gateway = Gateway::start(dir.clone(), listen_override())?;
+    let gateway = Gateway::start(dir.clone(), listen_override()).map_err(|why| why.text(&language(&dir)))?;
     if let Some(why) = problem {
         gateway.warn(
             "data_dir_fallback",
@@ -136,7 +149,7 @@ fn run(args: Args) -> Result<(), String> {
     if let Err(why) = logging {
         gateway.warn("log_file", Said::new("notice.log_file").with("detail", why));
     }
-    shell::run(gateway, &instance, autostart, args.tray)
+    shell::run(gateway, &instance, autostart, args.tray).map_err(|why| why.text(&language(&dir)))
 }
 
 /// 追加写，上次崩溃的原因要留着。
@@ -170,18 +183,21 @@ fn debug_output(text: &str) {
     unsafe { OutputDebugStringW(wide(text).as_ptr()) };
 }
 
-fn start_log(dir: &std::path::Path) -> Result<(), String> {
+fn start_log(dir: &std::path::Path) -> Result<(), Said> {
     let path = dir.join("elainahub.log");
     // 超过 1 MiB 时换一份新的，只留上一份。
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
-        std::fs::rename(&path, dir.join("elainahub.log.1")).map_err(|e| format!("无法轮换 elainahub.log：{e}"))?;
+        std::fs::rename(&path, dir.join("elainahub.log.1"))
+            .map_err(|e| Said::new("config.log_rotate").with("detail", e.to_string()))?;
     }
     let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
-    let file = file.map_err(|e| format!("无法打开 elainahub.log：{e}"))?;
-    log::set_boxed_logger(Box::new(FileLog(Mutex::new(file)))).map_err(|e| format!("无法启用日志：{e}"))?;
+    let file = file.map_err(|e| Said::new("config.log_open").with("detail", e.to_string()))?;
+    log::set_boxed_logger(Box::new(FileLog(Mutex::new(file))))
+        .map_err(|e| Said::new("config.log_start").with("detail", e.to_string()))?;
     log::set_max_level(log::LevelFilter::Warn);
     Ok(())
 }
+
 fn run_headless(dir: PathBuf) -> Result<(), String> {
     let (stop, stopped) = mpsc::channel();
     STOP.set(stop).map_err(|_| "停止信号被重复初始化。")?;
@@ -189,7 +205,7 @@ fn run_headless(dir: PathBuf) -> Result<(), String> {
         return Err(format!("无法注册 Ctrl+C 处理：{}", std::io::Error::last_os_error()));
     }
     shell::watch_quit(STOP.get().ok_or("停止信号丢失。")?.clone())?;
-    let gateway = Gateway::start(dir, listen_override())?;
+    let gateway = Gateway::start(dir.clone(), listen_override()).map_err(|why| why.text(&language(&dir)))?;
     let mut out = std::io::stdout();
     let printed = writeln!(out, "elainahub 已启动：{}", gateway.url()).and_then(|()| out.flush());
     let waited = match &printed {

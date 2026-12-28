@@ -10,7 +10,7 @@ use crate::plugins::PIN;
 use crate::said::Said;
 use crate::types::PluginView;
 
-pub(super) fn plugin_failed(why: String) -> Failure {
+pub(super) fn plugin_failed(why: Said) -> Failure {
     Failure::new(StatusCode::BAD_GATEWAY, "plugin", why)
 }
 
@@ -32,7 +32,7 @@ pub(super) fn enable(app: &App, id: &str, body: &Map<String, Value>) -> Outcome 
     let sha256 = body.get("sha256").and_then(Value::as_str);
     app.update(None, |draft| {
         let mut feature = draft.now.features.get(id).cloned().unwrap_or_default();
-        app.snapshot().plugins.approve(id, sha256, &mut feature).map_err(EditError::Invalid)?;
+        app.snapshot().plugins.approve(id, sha256, &mut feature).map_err(EditError::invalid)?;
         if let Some(pin) = feature.settings.get(PIN) {
             draft.set(&["feature", id, PIN], pin)?;
         }

@@ -3,7 +3,7 @@
   "id": "io.github.silverwolf-x.elainahub",
   "theme": "theme.json",
   "web": {
-    "base": "/new/"
+    "base": "/"
   },
   "capabilities": {
     "application": true,

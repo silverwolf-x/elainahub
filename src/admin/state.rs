@@ -8,20 +8,12 @@ use crate::accounts::key_tail;
 use crate::config::{Channel, Role};
 use crate::discover;
 use crate::route::bare;
-use crate::types::{ChannelView, Quota, Secret};
+use crate::types::{ChannelView, Secret};
 use crate::upstream::mask_proxy;
 use crate::{App, Snapshot, sqlite};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
     let accounts = app.pool.views(channel.id);
-    let mut discovery = channel.discovery.clone();
-    for window in accounts.iter().flat_map(|a| &a.windows) {
-        let value = format!("{:.0}%", f64::from(window.used_permille) / 10.0);
-        match discovery.quota.iter_mut().find(|q| q.label == window.label) {
-            Some(q) => q.value = value,
-            None => discovery.quota.push(Quota { label: window.label.clone(), value }),
-        }
-    }
     let hidden = channel.hidden.iter().map(|check| {
         let today = accounts.iter().find(|a| a.id == check.account).map_or(0, |a| a.requests);
         hidden::view(check, today)
@@ -35,7 +27,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         strategy: channel.strategy,
         sticky: channel.sticky,
         proxy: mask_proxy(&channel.proxy),
-        discovery,
+        discovery: channel.discovery.clone(),
         aliases: channel.aliases.clone(),
         base_url: channel.base_url.clone(),
         preset: channel.preset.clone(),

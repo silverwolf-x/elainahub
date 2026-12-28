@@ -4,6 +4,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use hyper::HeaderMap;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::cost::CostState;
 use crate::plugins::Plugins;
@@ -39,18 +40,10 @@ pub struct Endpoint {
     /// 完整前缀。拼上客户端路径里 `/v1`（Gemini 是 `/v1beta`）之后的部分就是上游地址。
     pub prefix: String,
     /// 判定依据，给人看。
-    pub reason: String,
+    pub reason: Said,
     /// 用户在配置里写的，不是探测出来的。
     #[serde(default)]
     pub manual: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Quota {
-    /// 例如“账户余额 · CNY”“5小时窗口”。
-    pub label: String,
-    /// 已格式化的值，例如“480.38”“84%”。
-    pub value: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,7 +53,8 @@ pub struct Discovery {
     pub vendor: String,
     pub endpoints: Vec<Endpoint>,
     pub models: Vec<String>,
-    pub quota: Vec<Quota>,
+    /// 检测时查到的余额，或没查到的原因。
+    pub quota: Vec<Said>,
     /// 上游注入的隐藏提示词的估计 token 数。None 表示没有发现或没有测。
     pub hidden_tokens: Option<u32>,
     pub latency_ms: Option<u32>,
@@ -133,7 +127,8 @@ pub struct RequestView {
     pub ttft_ms: Option<u32>,
     pub duration_ms: u32,
     pub usage: Usage,
-    pub error: String,
+    /// 一句 `Said`，没有错误时是空串。
+    pub error: Value,
     /// 谁发的：`client`、`plugin`、`probe`、`hidden`、`test`。
     pub origin: String,
     /// 代发它的插件。别人发的是空的。
@@ -207,7 +202,7 @@ pub struct ChannelView {
     pub preset: String,
     pub allow_private: bool,
     /// 隐藏提示词的检测记录，带结论文字和今日影响。
-    pub hidden: Vec<serde_json::Value>,
+    pub hidden: Vec<Value>,
     /// 检测到哪一步了。空的是测完了，或不用检测。
     pub check: Option<Check>,
 }
@@ -220,7 +215,7 @@ pub struct Check {
     pub account: u32,
     /// 上次没成的原因，和它的说明。
     pub cause: Option<Fault>,
-    pub reason: String,
+    pub reason: Option<Said>,
     /// 什么时候自动再试（毫秒时间戳）。0 表示不会。
     pub retry_ms: i64,
 }
@@ -242,8 +237,8 @@ pub enum Fault {
 
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct Counters {
-    /// 日志现在写不进去的原因。空串表示正常。
-    pub error: String,
+    /// 日志现在写不进去的原因。
+    pub error: Option<Said>,
     pub dropped: u64,
     pub write_errors: u64,
     pub truncated_bytes: u64,
@@ -421,7 +416,7 @@ pub struct QuotaWindow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LimitView {
     /// 给人看的范围。
-    pub what: String,
+    pub what: Said,
     pub until_ms: i64,
     pub rule: u8,
     pub reason: Said,
@@ -455,20 +450,20 @@ pub struct AccountView {
     pub status: AccountStatus,
     /// 只影响一部分请求的冷却，整个账号仍可用。
     pub limited: Vec<LimitView>,
-    /// 要让用户知道的问题，比如令牌没能保存。空串表示没有。
-    pub notice: String,
+    /// 要让用户知道的问题，比如令牌没能保存。
+    pub notice: Vec<Said>,
     pub windows: Vec<QuotaWindow>,
     /// 用密钥的账号查到的余额。还没查过是空。
     pub balance: Option<crate::balance::Balance>,
     /// 登录账号最近一次查官方用量的时间（0 是还没查过）和失败原因。
     pub usage_checked_ms: i64,
-    pub usage_error: String,
+    pub usage_error: Option<Said>,
     /// 订阅到期时间和重置券。查不到是空，不当成 0。
     pub plan_expires_ms: Option<i64>,
     pub reset_credits: Option<ResetCredits>,
     pub inflight: u32,
     pub token_expires_at_ms: Option<i64>,
-    pub last_error: String,
+    pub last_error: Option<Said>,
     pub last_used_ms: i64,
     /// 今天（UTC）。
     pub requests: u64,
@@ -564,8 +559,7 @@ pub struct Try {
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
     pub rule: u8,
-    /// 为什么选它。选路给出 weighted、priority、least_used、least_inflight、prefer、avoid、guess、login；
-    /// 同一候选重试时是 replay、strip、refresh、compact。
+    /// 为什么选它，是语言文件里 `attempt.` 开头的键。
     pub why: &'static str,
     pub body_bytes: u64,
     /// 不含凭据。
@@ -652,21 +646,21 @@ pub struct Ranked {
 
 impl Verdict {
     /// 形状对、但内容不能收的，说出原因。
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), Said> {
         const MOST: usize = 50;
         let Verdict::Ranking { top, built_at, .. } = self else { return Ok(()) };
         let fits = |text: &str, max: usize| (1..=max).contains(&text.chars().count());
         if !(1..=MOST).contains(&top.len()) {
-            return Err(format!("top 要有 1 到 {MOST} 个"));
+            return Err(Said::new("error.finding.top").with("max", MOST));
         }
         if !fits(built_at, 64) {
-            return Err("built_at 要有 1 到 64 个字".into());
+            return Err(Said::new("error.finding.built_at"));
         }
         if top.iter().any(|one| !fits(&one.model, 200)) {
-            return Err("top 里的 model 要有 1 到 200 个字".into());
+            return Err(Said::new("error.finding.model"));
         }
         if top.iter().any(|one| !one.score.is_finite()) {
-            return Err("top 里的 score 要是有限的数".into());
+            return Err(Said::new("error.finding.score"));
         }
         Ok(())
     }
@@ -801,9 +795,9 @@ pub struct RequestRecord {
     pub res_headers: HeaderMap,
     pub tries: Vec<Try>,
     /// 选路时跳过了谁：账号、规则或功能给出的原因。
-    pub skipped: Vec<(u32, Box<str>)>,
-    /// 网关自己产生的错误文字，不含上游正文。
-    pub error: String,
+    pub skipped: Vec<(u32, Said)>,
+    /// 网关自己产生的错误，不含上游正文。
+    pub error: Option<Said>,
     /// 提交前失败时的请求正文，只在有插件需要时保留。
     pub body: Vec<Bytes>,
     /// 失败时的上游错误正文，至多 64 KiB。
@@ -828,7 +822,7 @@ impl RequestRecord {
             res_headers: HeaderMap::new(),
             tries: Vec::new(),
             skipped: Vec::new(),
-            error: String::new(),
+            error: None,
             body: Vec::new(),
             error_body: Bytes::new(),
             efforts: Vec::new(),
@@ -849,8 +843,9 @@ pub struct TryView {
     pub status: u16,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
-    pub rule: u8,
-    pub why: String,
+    /// 一句 `Said`，没有命中规则时是 0。
+    pub rule: Value,
+    pub why: Value,
     pub usage: Usage,
     pub usage_state: UsageState,
     pub channel_id: u32,
@@ -950,7 +945,7 @@ pub struct RequestDetail {
     pub outcome: u8,
     pub body_bytes: u64,
     /// 跳过的账号和原因。
-    pub skipped: Vec<(u32, String)>,
+    pub skipped: Vec<(u32, Said)>,
     pub tries: Vec<TryView>,
 }
 
@@ -1086,15 +1081,15 @@ impl Default for StorageConfig {
 /// 设置页的存储一栏。
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct StorageView {
-    /// 现在写不进去的原因。空串表示正常。
-    pub error: String,
+    /// 现在写不进去的原因。
+    pub error: Option<Said>,
     /// 最近一次出过的问题，已经恢复也留着。
-    pub last_error: String,
+    pub last_error: Option<Said>,
     pub last_error_ms: i64,
     pub disk_bytes: u64,
     pub limit_bytes: u64,
-    /// 下面两个时间读不出来的原因。空串表示正常。
-    pub times_error: String,
+    /// 下面两个时间读不出来的原因。
+    pub times_error: Option<Said>,
     /// 这个数据库从什么时候开始记。v0.1 的日志不迁移。
     pub history_from_ms: i64,
     /// 现存最早一条明细的时间。0 表示没有。
@@ -1111,8 +1106,8 @@ pub struct StorageView {
     pub restarts: u64,
     pub cleaning: bool,
     pub last_clean_ms: i64,
-    /// 自动清理暂停的原因。空串表示没有暂停。
-    pub clean_paused: String,
+    /// 自动清理暂停的原因。
+    pub clean_paused: Option<Said>,
     /// 因为超过总上限删掉的正文、头、明细行数，累计。
     pub trimmed: [u64; 3],
     pub keep: StorageConfig,
@@ -1127,13 +1122,13 @@ pub struct PluginView {
     /// builtin、dll、missing。
     pub form: String,
     pub enabled: bool,
-    /// 停用、拒绝加载或安全启动的原因。空串表示正常。
-    pub stopped: String,
+    /// 停用、拒绝加载或安全启动的原因。没有表示正常。
+    pub stopped: Option<crate::said::Said>,
     /// 不影响运行、但用户该知道的事，例如依赖的插件没开、操作被拒绝。
-    pub warning: String,
+    pub warning: Option<crate::said::Said>,
     /// 清单原文转成 JSON，界面据此画设置、视图和按钮。
-    pub manifest: serde_json::Value,
-    pub settings: serde_json::Value,
+    pub manifest: Value,
+    pub settings: Value,
     /// 外部文件的 SHA-256。
     pub sha256: String,
     pub calls: u64,
@@ -1142,7 +1137,7 @@ pub struct PluginView {
     pub ignored: u64,
     /// 抽样得到的平均每次调用纳秒数。
     pub mean_ns: u64,
-    pub last_error: String,
+    pub last_error: Option<crate::said::Said>,
     pub last_error_ms: i64,
 }
 
@@ -1153,11 +1148,11 @@ pub struct ImportReport {
     /// 同一个账号已存在，令牌已更新。
     pub updated: Vec<u32>,
     /// 第几条、为什么没导入。
-    pub rejected: Vec<(u32, String)>,
+    pub rejected: Vec<(u32, Said)>,
     /// 跳过的空行数。
     pub blank: u32,
     /// 已导入，但有话要说的账号：编号和原因。
-    pub notes: Vec<(u32, String)>,
+    pub notes: Vec<(u32, Said)>,
 }
 
 /// 发一句 hi，看上游计了多少输入 token。
@@ -1171,7 +1166,7 @@ pub struct HiddenCheck {
     /// 0 表示还没有测成过。
     pub checked_at_ms: i64,
     /// 最近一次没测成的原因。旧的数值和日期留着。
-    pub error: String,
+    pub error: Option<Said>,
     /// 每次测成的时间和结果，新的在后。
     #[serde(default)]
     pub past: Vec<(i64, Option<u32>)>,
@@ -1190,12 +1185,12 @@ pub enum LoginStatus {
         /// 在等浏览器跳回来。没在等时只能粘贴网址。
         listening: bool,
         /// 要让用户知道的情况，比如哪个端口被占用。
-        note: String,
+        note: Option<Said>,
     },
     Done {
         account: u32,
     },
     Failed {
-        reason: String,
+        reason: Said,
     },
 }

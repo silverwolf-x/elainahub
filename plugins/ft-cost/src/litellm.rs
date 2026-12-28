@@ -326,7 +326,7 @@ pub fn convert(text: &str, today: &str, updated: &str) -> Result<String, Why> {
     let all = from.deserialize_map(File { today })?;
     from.end()?;
     if all.is_empty() {
-        return Err(why("里面没有认识的模型，格式可能变了", "it lists no known models; its format may have changed"));
+        return Err(why("prices_unknown", json!({})));
     }
     let mut models = Map::new();
     let mut same: BTreeMap<&str, Vec<&str>> = BTreeMap::new();

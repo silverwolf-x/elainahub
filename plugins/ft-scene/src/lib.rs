@@ -15,7 +15,7 @@ const SCENES: [(u8, &str); 5] = [
 type Models = [String; SCENES.len()];
 
 fn parse(settings: &str) -> Result<Models, String> {
-    let all: Json = serde_json::from_str(settings).map_err(|e| format!("设置读不懂：{e}"))?;
+    let all: Json = serde_json::from_str(settings).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
     Ok(SCENES.map(|(_, key)| all[key].as_str().unwrap_or_default().trim().to_owned()))
 }
 

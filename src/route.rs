@@ -14,13 +14,14 @@ use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit};
 use crate::config::{Channel, Config, ModelConfig};
 use crate::names::{Names, is_marked};
 use crate::plugins::{Advice, Plugins};
+use crate::said::Said;
 use crate::types::{AccountKind, Availability, Next, Protocol, RequestState, Strategy};
-use crate::{discover, now_ms, oauth, rules, said};
+use crate::{discover, now_ms, oauth, rules};
 
 /// 一次请求最多尝试几次。
 pub const MAX_TRIES: usize = 4;
 /// 跳过的原因里唯一能靠启用插件解决的。
-pub(crate) const CLOSED: &str = "要转换协议，但转换插件没有启用";
+pub(crate) const CLOSED: &str = "attempt.converter_off";
 /// 没有可用的账号时，每个请求最多等这么久。
 const WAIT: Duration = Duration::from_secs(5);
 /// Claude Code 只显示名字里有 claude 的模型，列表里给别的模型加上这个前缀。
@@ -94,7 +95,7 @@ thread_local! {
 
 /// 为什么跳过一个候选。
 enum Skip {
-    /// 这个请求永远用不了它。
+    /// 这个请求永远用不了它，和原因的编号。
     Never(&'static str),
     Gate(Block),
     Account(Unfit),
@@ -110,19 +111,19 @@ impl Skip {
         }
     }
 
-    fn text(&self, now_ms: i64) -> Box<str> {
-        let cooling = |what: &str, b: &Block| -> Box<str> {
+    fn say(&self, now_ms: i64) -> Said {
+        let cooling = |key, b: &Block| {
             let left = (b.until_ms - now_ms + 999) / 1000;
-            format!("{what}冷却中：{}，还剩 {left} 秒", rules::describe(b.rule).text(said::DEFAULT)).into()
+            Said::new(key).with("why", rules::describe(b.rule)).with("seconds", left)
         };
         match self {
-            Skip::Never(why) => (*why).into(),
-            Skip::Gate(b) => cooling("上游地址", b),
-            Skip::Account(Unfit::Cooling(b)) => cooling("", b),
-            Skip::Account(Unfit::Stopped) => "账号已停用，需要处理".into(),
-            Skip::Account(Unfit::Token(_)) => "令牌过期，刷新还没成功".into(),
-            Skip::Account(Unfit::Busy(_)) => "并发已满".into(),
-            Skip::Account(Unfit::Minute(_)) => "这一分钟的请求数已满".into(),
+            Skip::Never(why) => Said::new(*why),
+            Skip::Gate(b) => cooling("attempt.address_cooling", b),
+            Skip::Account(Unfit::Cooling(b)) => cooling("attempt.cooling", b),
+            Skip::Account(Unfit::Stopped) => Said::new("attempt.stopped"),
+            Skip::Account(Unfit::Token(_)) => Said::new("attempt.token_expired"),
+            Skip::Account(Unfit::Busy(_)) => Said::new("attempt.busy"),
+            Skip::Account(Unfit::Minute(_)) => Said::new("attempt.minute_full"),
         }
     }
 }
@@ -147,9 +148,9 @@ fn own_client(from: Protocol, req: &RequestState) -> bool {
 /// 登录账号为什么不能给这个请求用。
 fn login_refused(from: Protocol, req: &RequestState, kind: AccountKind) -> Option<&'static str> {
     if !own_client(from, req) {
-        Some("登录账号只给对应的官方客户端用")
+        Some("attempt.login_client_only")
     } else if kind == AccountKind::ClientLogin && req.login == 0 {
-        Some("客户端没有带自己的登录")
+        Some("attempt.login_missing")
     } else {
         None
     }
@@ -207,11 +208,11 @@ impl Lane {
         let best = usable().filter(|(_, seat)| !any || score(seat) == least);
         let (at, _) = turn(best, |(_, seat)| (&seat.account.turn, seat.weight))?;
         let why = match self.channel.strategy {
-            _ if login => "login",
-            Strategy::Weighted => "weighted",
-            Strategy::Priority => "priority",
-            Strategy::LeastUsed => "least_used",
-            Strategy::LeastInflight => "least_inflight",
+            _ if login => "attempt.login",
+            Strategy::Weighted => "attempt.weighted",
+            Strategy::Priority => "attempt.priority",
+            Strategy::LeastUsed => "attempt.least_used",
+            Strategy::LeastInflight => "attempt.least_inflight",
         };
         Some((at, why))
     }
@@ -256,7 +257,7 @@ impl Route {
         tried: &[u32],
         plugins: &Plugins,
         now_ms: i64,
-        skipped: &mut Vec<(u32, Box<str>)>,
+        skipped: &mut Vec<(u32, Said)>,
     ) -> Result<Pick, i64> {
         let mut scratch = SCRATCH.take();
         let ask = Ask { req, tried, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
@@ -271,7 +272,7 @@ impl Route {
         req: &RequestState,
         tried: &[u32],
         plugins: &Plugins,
-        skipped: &mut Vec<(u32, Box<str>)>,
+        skipped: &mut Vec<(u32, Said)>,
         waited: &mut bool,
     ) -> Result<Pick, i64> {
         let first = self.next(req, tried, plugins, now_ms(), skipped);
@@ -332,11 +333,11 @@ impl Route {
                 return Some(Skip::Never(why));
             }
             if !lane.listed && !official_model(self.from, model) {
-                return Some(Skip::Never("登录账号没有这个模型"));
+                return Some(Skip::Never("attempt.login_model"));
             }
         } else if seat.protocol != self.from {
             if req.operation != operation::GENERATE {
-                return Some(Skip::Never("这个操作不能转换协议"));
+                return Some(Skip::Never("attempt.not_convertible"));
             }
             if !(ask.converts)(seat.protocol) {
                 return Some(Skip::Never(CLOSED));
@@ -416,7 +417,7 @@ impl Route {
     fn choose<C: Fn(Protocol) -> bool>(
         &self,
         ask: &Ask<'_, C>,
-        skipped: &mut Vec<(u32, Box<str>)>,
+        skipped: &mut Vec<(u32, Said)>,
         scratch: &mut Scratch,
         advise: impl Fn(&[Candidate]) -> Advice,
     ) -> Result<Pick, i64> {
@@ -425,7 +426,7 @@ impl Route {
             for lane in self.tiers.iter().flatten() {
                 for seat in &lane.seats {
                     if let Some(skip) = self.skip(ask, lane, seat, false) {
-                        skipped.push((seat.account.id, skip.text(ask.now_ms)));
+                        skipped.push((seat.account.id, skip.say(ask.now_ms)));
                     }
                 }
             }
@@ -450,7 +451,7 @@ impl Route {
                     match self.settle(ask, tier, scratch, &advise, reasons) {
                         Some(Ok(mut pick)) => {
                             if guess {
-                                pick.why = "guess";
+                                pick.why = "attempt.guess";
                             }
                             return Ok(pick);
                         }
@@ -471,7 +472,7 @@ impl Route {
         tier: &[Lane],
         scratch: &mut Scratch,
         advise: &impl Fn(&[Candidate]) -> Advice,
-        skipped: Option<&mut Vec<(u32, Box<str>)>>,
+        skipped: Option<&mut Vec<(u32, Said)>>,
     ) -> Option<Result<Pick, (usize, usize)>> {
         let now_ms = ask.now_ms;
         let Scratch { spots, seen } = scratch;
@@ -502,7 +503,7 @@ impl Route {
             skipped.extend(advice.reasons.iter().cloned());
         }
         let (spot, why) = match prefer.and_then(|at| spots.get(at).copied()) {
-            Some(spot) => (spot, "prefer"),
+            Some(spot) => (spot, "attempt.prefer"),
             None => {
                 if avoiding {
                     let mut at = 0;
@@ -517,7 +518,7 @@ impl Route {
                 let mine = turn(lanes, |mine| (&tier[mine[0].0].turn, weight(mine)))?;
                 let lane = mine[0].0;
                 let (seat, why) = tier[lane].choose(mine, now_ms)?;
-                ((lane, seat), if avoiding { "avoid" } else { why })
+                ((lane, seat), if avoiding { "attempt.avoid" } else { why })
             }
         };
         let lane = &tier[spot.0];
@@ -768,15 +769,16 @@ impl Routes {
         used
     }
 
-    pub(crate) fn build(config: &Config, pool: &Pool, mut index: Names) -> Result<Routes, String> {
+    pub(crate) fn build(config: &Config, pool: &Pool, mut index: Names) -> Result<Routes, Said> {
         let mut own: HashMap<&str, &ModelConfig> = HashMap::new();
         for model in &config.models {
             if own.insert(model.name.as_str(), model).is_some() {
-                return Err(format!("模型 {} 写了两次", model.name));
+                return Err(Said::new("attempt.model_listed_twice").with("model", model.name.as_str()));
             }
             for target in model.tiers.iter().flat_map(|tier| &tier.targets) {
                 if !config.channels.iter().any(|c| c.id == target.upstream) {
-                    return Err(format!("模型 {} 用到的渠道 {} 不存在", model.name, target.upstream));
+                    let say = Said::new("attempt.model_channel_gone").with("model", model.name.as_str());
+                    return Err(say.with("channel", target.upstream));
                 }
             }
         }
@@ -952,7 +954,7 @@ mod tests {
                 protocol: Protocol::Messages,
                 status: Availability::Yes,
                 prefix: format!("https://{id}.example.com/v1"),
-                reason: String::new(),
+                reason: Said::new("detect.manual"),
                 manual: false,
             };
             let discovery = Discovery {

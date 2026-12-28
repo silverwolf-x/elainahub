@@ -6,37 +6,42 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Tab
 
 use super::read::{Problem, is_reference, read, to_json};
 use super::{Cache, Config};
-use crate::said::{self, Said};
+use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::types::Secret;
 
 /// 改不成的原因。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum EditError {
     /// 别处先改了。
     Conflict,
     /// 磁盘上的文件有错，还没修好。
-    Broken(String),
-    Invalid(String),
+    Broken(Said),
+    Invalid(Said),
     /// 要改的东西不存在。
     Missing(Said),
-    Disk(String),
+    Disk(Said),
 }
 
-impl std::fmt::Display for EditError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EditError::Conflict => f.write_str("配置已被修改，刷新后再试"),
-            EditError::Broken(why) => write!(f, "config.toml 没有被采用，先修好它或回滚一份备份：{why}"),
-            EditError::Invalid(why) | EditError::Disk(why) => f.write_str(why),
-            EditError::Missing(say) => f.write_str(&say.text(said::DEFAULT)),
+impl EditError {
+    pub(crate) fn invalid(say: impl Into<Said>) -> EditError {
+        EditError::Invalid(say.into())
+    }
+}
+
+impl From<EditError> for Said {
+    fn from(e: EditError) -> Said {
+        match e {
+            EditError::Conflict => Said::new("error.config_conflict"),
+            EditError::Broken(why) => Said::new("error.config_broken").with("detail", why),
+            EditError::Invalid(say) | EditError::Missing(say) | EditError::Disk(say) => say,
         }
     }
 }
 
 impl From<Problem> for EditError {
     fn from(problem: Problem) -> EditError {
-        EditError::Invalid(problem.to_string())
+        EditError::Invalid(problem.say)
     }
 }
 
@@ -84,7 +89,7 @@ pub(crate) struct Draft {
 impl Draft {
     pub(super) fn new(text: &str, cache: &Cache, now: Arc<Config>) -> Result<Draft, EditError> {
         let doc = text.trim_start_matches('\u{feff}').parse::<DocumentMut>();
-        let doc = doc.map_err(|e| EditError::Invalid(format!("TOML 写法有误（{}）", e.message())))?;
+        let doc = doc.map_err(|e| EditError::Invalid(Said::new("config.toml").with("detail", e.message())))?;
         Ok(Draft { next_id: now.next_id, now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
     }
 
@@ -111,7 +116,7 @@ impl Draft {
         let parts = split(path);
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         if matches!(parts.as_slice(), ["schema" | "next_id", ..]) {
-            return Err(EditError::Invalid(format!("{path} 由程序维护，不能改")));
+            return Err(EditError::Invalid(Said::new("config.path_fixed").with("path", path)));
         }
         self.set(&parts, value)
     }
@@ -191,11 +196,11 @@ fn entry_key(level: Level, key: &str) -> Option<&'static str> {
 
 fn set(table: &mut dyn TableLike, level: Level, path: &[&str], value: &Json) -> Result<(), EditError> {
     let Some((key, rest)) = path.split_first().filter(|(key, _)| !key.is_empty()) else {
-        return Err(EditError::Invalid("路径是空的".into()));
+        return Err(EditError::Invalid(Said::new("config.path_empty")));
     };
     if let Some(id_key) = entry_key(level, key) {
         let Some((id, rest)) = rest.split_first() else {
-            return Err(EditError::Invalid(format!("要写明改哪一个，例如 {key}.1")));
+            return Err(EditError::Invalid(Said::new("config.path_entry").with("key", *key)));
         };
         let below = if *key == "upstream" { Level::Upstream } else { Level::Other };
         return set_entry(entries(table, key)?, (*key, id_key, *id), below, rest, value);
@@ -219,7 +224,7 @@ fn set(table: &mut dyn TableLike, level: Level, path: &[&str], value: &Json) -> 
         table.insert(key, if whole { child.into() } else { Item::Value(InlineTable::new().into()) });
     }
     let child = table.get_mut(key).and_then(Item::as_table_like_mut);
-    let child = child.ok_or_else(|| EditError::Invalid(format!("{key} 不是一张表")))?;
+    let child = child.ok_or_else(|| EditError::Invalid(Said::new("config.need_table").with("key", *key)))?;
     set(child, below, rest, value)?;
     // 一个模型名的改动都删掉以后，不留空表。
     if (level, *key) == (Level::Root, "name")
@@ -246,7 +251,7 @@ fn set_entry(
     let at = all.iter().position(|table| label(table) == id);
     let missing = || EditError::Missing(Said::new("error.entry_missing").with("kind", key).with("id", id));
     if rest.first().is_some_and(|field| *field == "id") {
-        return Err(EditError::Invalid("编号不能改".into()));
+        return Err(EditError::Invalid(Said::new("config.id_fixed")));
     }
     if !rest.is_empty() {
         let entry = at.and_then(|at| all.get_mut(at)).ok_or_else(missing)?;
@@ -281,7 +286,7 @@ fn set_entry(
             }
             Ok(())
         }
-        _ => Err(EditError::Invalid(format!("{key}.{id} 要写成一个对象，或用 null 删除"))),
+        _ => Err(EditError::Invalid(Said::new("config.need_object").with("key", key).with("id", id))),
     }
 }
 
@@ -290,7 +295,7 @@ fn entries<'t>(table: &'t mut dyn TableLike, key: &str) -> Result<&'t mut ArrayO
     if table.get(key).is_none_or(|item| item.as_array().is_some_and(Array::is_empty)) {
         table.insert(key, ArrayOfTables::new().into());
     }
-    let wrong = || EditError::Invalid(format!("{key} 不是一组表"));
+    let wrong = || EditError::Invalid(Said::new("config.need_rows").with("key", key));
     let item = table.get_mut(key).ok_or_else(wrong)?;
     if !item.is_array_of_tables() {
         match std::mem::take(item).into_array_of_tables() {
@@ -327,7 +332,7 @@ fn put(table: &mut dyn TableLike, key: &str, value: &Json) -> Result<(), EditErr
         table.insert(key, all.into());
         return Ok(());
     }
-    let mut value = to_toml(value).map_err(|e| EditError::Invalid(format!("{key}：{e}")))?;
+    let mut value = to_toml(value).map_err(|e| EditError::Invalid(Said::new(e).with("key", key)))?;
     match table.get_mut(key).and_then(Item::as_value_mut) {
         Some(old) => {
             *value.decor_mut() = old.decor().clone();
@@ -340,17 +345,18 @@ fn put(table: &mut dyn TableLike, key: &str, value: &Json) -> Result<(), EditErr
     Ok(())
 }
 
-fn to_toml(value: &Json) -> Result<Value, String> {
+/// 出错时给出语言文件里的键。
+fn to_toml(value: &Json) -> Result<Value, &'static str> {
     Ok(match value {
-        Json::Null => return Err("列表和对象里不能有 null".into()),
+        Json::Null => return Err("config.value_null"),
         Json::Bool(v) => (*v).into(),
         Json::Number(n) => match (n.as_i64(), n.as_f64()) {
             (Some(v), _) => v.into(),
             (None, Some(v)) if !n.is_u64() => v.into(),
-            _ => return Err("数字太大".into()),
+            _ => return Err("config.value_big"),
         },
         Json::String(v) => v.into(),
-        Json::Array(all) => all.iter().map(to_toml).collect::<Result<Array, String>>()?.into(),
+        Json::Array(all) => all.iter().map(to_toml).collect::<Result<Array, _>>()?.into(),
         Json::Object(all) => {
             let mut table = InlineTable::new();
             for (key, value) in all {

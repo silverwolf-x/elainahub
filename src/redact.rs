@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::config::FeatureConfig;
 use crate::mask;
+use crate::said::Said;
 use crate::secrets::Secrets;
 
 const MAX_VALUE: usize = 4096;
@@ -107,7 +108,7 @@ impl Default for HeaderRules {
 }
 
 impl HeaderRules {
-    pub fn from_feature(feature: Option<&FeatureConfig>) -> Result<HeaderRules, String> {
+    pub fn from_feature(feature: Option<&FeatureConfig>) -> Result<HeaderRules, Said> {
         let mut rules = HeaderRules::default();
         let Some(feature) = feature else { return Ok(rules) };
         rules.enabled = feature.enabled.unwrap_or(true);
@@ -115,20 +116,20 @@ impl HeaderRules {
             let show = || match value.as_str() {
                 Some("value") => Ok(true),
                 Some("length") => Ok(false),
-                _ => Err(format!("ft-headers 的 {name} 只能是 value 或 length")),
+                _ => Err(Said::new("config.headers.mode").with("name", name.as_str())),
             };
             match name.as_str() {
                 "keep_days" => {
                     let days = value.as_u64().and_then(|d| u32::try_from(d).ok()).filter(|d| *d > 0);
-                    rules.keep_days = days.ok_or("ft-headers 的 keep_days 要是大于 0 的整数")?;
+                    rules.keep_days = days.ok_or_else(|| Said::new("config.headers.days"))?;
                 }
                 "unknown_response" => rules.show_unknown_response = show()?,
                 "unknown_request" => rules.show_unknown_request = show()?,
                 "record" => {
-                    let names = value.as_array().ok_or("ft-headers 的 record 要是头名的列表")?;
+                    let names = value.as_array().ok_or_else(|| Said::new("config.headers.list"))?;
                     let lower = |v: &Value| v.as_str().map(str::to_ascii_lowercase);
                     rules.record =
-                        names.iter().map(lower).collect::<Option<_>>().ok_or("ft-headers 的 record 里只能写头名")?;
+                        names.iter().map(lower).collect::<Option<_>>().ok_or_else(|| Said::new("config.headers.name"))?;
                 }
                 _ => {}
             }

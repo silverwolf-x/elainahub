@@ -39,7 +39,7 @@ pub(super) fn view(check: &HiddenCheck, requests: u64) -> Value {
 }
 
 /// 记下一次测量。失败时旧的数值和日期留着，只写原因。
-pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result: Result<(Option<u32>, u64), String>) {
+pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result: Result<(Option<u32>, u64), Said>) {
     let mine = |c: &HiddenCheck| c.account == account && (c.model == model || c.model.is_empty());
     match result {
         Ok((tokens, request)) => {
@@ -60,17 +60,17 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
                 model: model.into(),
                 tokens,
                 checked_at_ms,
-                error: String::new(),
+                error: None,
                 past,
                 request,
             });
         }
-        Err(error) => match all.iter_mut().find(|c| mine(c)) {
-            Some(old) => old.error = error,
+        Err(why) => match all.iter_mut().find(|c| mine(c)) {
+            Some(old) => old.error = Some(why),
             None => {
                 let model = model.into();
                 let past = Vec::new();
-                all.push(HiddenCheck { account, model, tokens: None, checked_at_ms: 0, error, past, request: 0 });
+                all.push(HiddenCheck { account, model, tokens: None, checked_at_ms: 0, error: Some(why), past, request: 0 });
             }
         },
     }
@@ -129,7 +129,7 @@ pub(super) async fn measure(
     channel: &Channel,
     account: u32,
     model: &str,
-) -> Result<(Option<u32>, u64), String> {
+) -> Result<(Option<u32>, u64), Said> {
     let (_, asked) = trial::ask(app, Origin::Hidden, channel, account, model, ("hi", 16)).await?;
     let (input, id) = (asked.input(), asked.id);
     // 等记录落盘，页面马上就能读到这次花了多少。这里读不到不算没测成：页面取历史时会再读，那时报错。
@@ -141,7 +141,7 @@ pub(super) async fn measure(
         return Err(reply.describe(""));
     }
     if reply.json().is_none() {
-        return Err("上游回的不是 JSON".into());
+        return Err(Said::new("detect.not_json"));
     }
     Ok((input, id))
 }

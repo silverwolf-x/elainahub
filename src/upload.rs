@@ -13,6 +13,7 @@ use hyper::StatusCode;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use tokio::runtime::Handle;
 
+use crate::said::Said;
 use crate::scan::Scan;
 
 pub const MAX_BODY: u64 = 64 * 1024 * 1024;
@@ -47,29 +48,33 @@ impl Drop for Share {
 #[derive(Clone, Debug)]
 pub(crate) struct Unread {
     pub(crate) status: StatusCode,
-    pub(crate) reason: String,
+    pub(crate) reason: Said,
     /// 客户端断开了，回什么都收不到。
     pub(crate) gone: bool,
 }
 
 impl Unread {
     fn too_large() -> Unread {
-        let reason = format!("请求体超过 {} MiB", MAX_BODY >> 20);
+        let reason = Said::new("attempt.body_too_large").with("mib", MAX_BODY >> 20);
         Unread { status: StatusCode::PAYLOAD_TOO_LARGE, reason, gone: false }
     }
 
     fn busy() -> Unread {
-        let reason = format!("正在处理的请求体合计超过 {} MiB，请稍后再试", MAX_KEPT >> 20);
+        let reason = Said::new("attempt.bodies_too_large").with("mib", MAX_KEPT >> 20);
         Unread { status: StatusCode::TOO_MANY_REQUESTS, reason, gone: false }
     }
 
-    fn bad(reason: String) -> Unread {
+    fn bad(reason: Said) -> Unread {
         Unread { status: StatusCode::BAD_REQUEST, reason, gone: false }
     }
 
-    fn gone(reason: String) -> Unread {
+    fn gone(reason: Said) -> Unread {
         Unread { status: StatusCode::BAD_REQUEST, reason, gone: true }
     }
+}
+
+fn unreadable(error: &dyn std::error::Error) -> Said {
+    Said::new("error.body_unread").with("detail", error.to_string())
 }
 
 struct State {
@@ -109,7 +114,7 @@ impl State {
                     } else if self.keep && self.total.is_none() && !self.share.grow(chunk.len() as u64) {
                         Unread::busy()
                     } else if let Err(reason) = self.scan.feed(&chunk) {
-                        Unread::bad(reason.into())
+                        Unread::bad(Said::new(reason))
                     } else {
                         if self.total == Some(self.received) {
                             self.source = None;
@@ -120,22 +125,22 @@ impl State {
                         return Poll::Ready(Some(Ok(chunk)));
                     }
                 }
-                Some(Err(e)) => Unread::gone(format!("读取请求体失败：{e}")),
+                Some(Err(e)) => Unread::gone(unreadable(&e)),
                 None if self.total.is_none_or(|total| total == self.received) => {
                     self.total = Some(self.received);
                     self.source = None;
                     return Poll::Ready(None);
                 }
-                None => Unread::gone("请求体没有发完".into()),
+                None => Unread::gone(Said::new("attempt.body_cut")),
             };
             if let Some(source) = self.source.take()
                 && !unread.gone
             {
                 drain(source);
             }
-            let error = io::Error::other(unread.reason.clone());
             self.failed = Some(unread);
-            return Poll::Ready(Some(Err(error)));
+            // 原因在 `failed` 里。
+            return Poll::Ready(Some(Err(io::ErrorKind::InvalidData.into())));
         }
     }
 }
@@ -198,7 +203,7 @@ impl Upload {
         match std::future::poll_fn(|cx| self.lock().poll_next(cx)).await {
             None => self.failed().map_or(Ok(false), Err),
             Some(Ok(_)) => Ok(true),
-            Some(Err(e)) => Err(self.failed().unwrap_or_else(|| Unread::gone(e.to_string()))),
+            Some(Err(e)) => Err(self.failed().unwrap_or_else(|| Unread::gone(unreadable(&e)))),
         }
     }
 
@@ -328,7 +333,7 @@ impl HttpBody for SendBody {
             (None, Some((upload, attempt))) if this.remaining > 0 => {
                 let mut state = upload.lock();
                 if state.attempt != *attempt {
-                    return Poll::Ready(Some(Err(io::Error::other("已换到下一次尝试"))));
+                    return Poll::Ready(Some(Err(io::ErrorKind::Interrupted.into())));
                 }
                 match state.poll_next(cx) {
                     Poll::Ready(Some(Ok(chunk))) => chunk,

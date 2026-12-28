@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::UpdateChannel;
+use crate::said::Said;
 use crate::secrets::hex;
 use crate::{App, chain, now_ms};
 
@@ -48,7 +49,7 @@ struct Asset {
 struct Last {
     checked_ms: i64,
     latest: Option<Release>,
-    error: String,
+    error: Option<Said>,
 }
 
 #[derive(Default)]
@@ -82,20 +83,20 @@ fn version(text: &str) -> Option<([u64; 3], bool, Vec<Part>)> {
 }
 
 /// 旁边有 `portable.txt` 的是便携版。
-fn installed() -> Result<bool, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
-    let folder = exe.parent().ok_or("无法获取程序所在目录")?;
+fn installed() -> Result<bool, Said> {
+    let exe = std::env::current_exe().map_err(|e| Said::new("config.exe_path").with("detail", e.to_string()))?;
+    let folder = exe.parent().ok_or_else(|| Said::new("config.exe_folder"))?;
     Ok(!folder.join("portable.txt").exists())
 }
 
 /// 走总代理下载，只许 https，跟随跳转，超过 `limit` 字节就失败。
-async fn download(app: &App, url: &str, limit: usize) -> Result<Bytes, String> {
+async fn download(app: &App, url: &str, limit: usize) -> Result<Bytes, Said> {
     let client = app.upstreams.client("", false)?;
     let mut url = url.to_owned();
     for _ in 0..5 {
-        let uri: Uri = url.parse().map_err(|e| format!("下载地址无效：{e}"))?;
+        let uri: Uri = url.parse().map_err(|e| Said::new("update.address").with("detail", e.to_string()))?;
         if uri.scheme_str() != Some("https") {
-            return Err("下载地址不是 https".into());
+            return Err(Said::new("update.not_https"));
         }
         let mut request = Request::new(Bytes::new().into());
         *request.uri_mut() = uri;
@@ -107,7 +108,7 @@ async fn download(app: &App, url: &str, limit: usize) -> Result<Bytes, String> {
         if let Some((tag, _)) = &cached {
             headers.insert(IF_NONE_MATCH, tag.clone());
         }
-        let response = client.request(request).await.map_err(|e| format!("连不上 GitHub：{}", chain(&e)))?;
+        let response = client.request(request).await.map_err(|e| Said::new("update.unreachable").with("detail", chain(&e)))?;
         let status = response.status();
         if status.as_u16() == 304
             && let Some((_, body)) = cached
@@ -116,7 +117,7 @@ async fn download(app: &App, url: &str, limit: usize) -> Result<Bytes, String> {
         }
         if status.is_redirection() {
             let next = response.headers().get(LOCATION).and_then(|v| v.to_str().ok());
-            url = next.ok_or("GitHub 的跳转没有给地址")?.to_owned();
+            url = next.ok_or_else(|| Said::new("update.redirect"))?.to_owned();
             continue;
         }
         if !status.is_success() {
@@ -124,25 +125,25 @@ async fn download(app: &App, url: &str, limit: usize) -> Result<Bytes, String> {
             if matches!(status.as_u16(), 403 | 429) && header("x-ratelimit-remaining") == Some("0") {
                 let reset = header("x-ratelimit-reset").and_then(|v| v.parse::<i64>().ok());
                 let wait = reset.map_or(60, |at| ((at - now_ms() / 1000).max(0) + 59) / 60);
-                return Err(format!("这个网络地址查 GitHub 太频繁，被限流了，约 {wait} 分钟后再试"));
+                return Err(Said::new("update.limited").with("minutes", wait));
             }
-            return Err(format!("GitHub 回了 {}", status.as_u16()));
+            return Err(Said::new("update.status").with("status", status.as_u16()));
         }
         let tag = (url == RELEASES).then(|| response.headers().get(ETAG).cloned()).flatten();
         let body = Limited::new(response.into_body(), limit).collect().await;
-        let body = body.map_err(|e| format!("下载中断：{e}"))?.to_bytes();
+        let body = body.map_err(|e| Said::new("update.cut").with("detail", e.to_string()))?.to_bytes();
         if let Some(tag) = tag {
             *app.updates.list.lock().unwrap_or_else(PoisonError::into_inner) = Some((tag, body.clone()));
         }
         return Ok(body);
     }
-    Err("跳转次数太多".into())
+    Err(Said::new("update.redirects"))
 }
 
-async fn newest(app: &App) -> Result<Release, String> {
+async fn newest(app: &App) -> Result<Release, Said> {
     let within = tokio::time::timeout(Duration::from_secs(30), download(app, RELEASES, MAX_LIST));
-    let body = within.await.map_err(|_| "检查更新超时".to_owned())??;
-    let all: Vec<Release> = serde_json::from_slice(&body).map_err(|e| format!("发布列表读不懂：{e}"))?;
+    let body = within.await.map_err(|_| Said::new("update.check_timeout"))??;
+    let all: Vec<Release> = serde_json::from_slice(&body).map_err(|e| Said::new("update.list_unreadable").with("detail", e.to_string()))?;
     let stable = app.config().update.channel == UpdateChannel::Release;
     all.into_iter()
         .filter(|r| !r.draft)
@@ -150,7 +151,7 @@ async fn newest(app: &App) -> Result<Release, String> {
         .filter(|((_, full, _), r)| !stable || (*full && !r.prerelease))
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, r)| r)
-        .ok_or_else(|| "没有找到任何发布版本".into())
+        .ok_or_else(|| Said::new("update.none"))
 }
 
 /// 立即查一次。失败时保留上次查到的版本，原因记在 `error` 里。
@@ -161,9 +162,9 @@ pub(crate) async fn check(app: &App) {
     match found {
         Ok(release) => {
             last.latest = Some(release);
-            last.error.clear();
+            last.error = None;
         }
-        Err(why) => last.error = why,
+        Err(why) => last.error = Some(why),
     }
 }
 
@@ -175,10 +176,7 @@ pub(crate) fn status(app: &App) -> Value {
     let wanted = if matches!(installed, Ok(false)) { PORTABLE } else { SETUP };
     let asset = latest.and_then(|r| r.assets.iter().find(|a| a.name == wanted));
     let newer = latest.is_some_and(|r| version(&r.tag_name) > version(CURRENT));
-    let error = match &installed {
-        Err(why) => why,
-        Ok(_) => &last.error,
-    };
+    let error = installed.as_ref().err().or(last.error.as_ref());
     json!({
         "channel": config.update.channel,
         "auto": config.update.auto,
@@ -194,7 +192,7 @@ pub(crate) fn status(app: &App) -> Value {
             "name": a.name, "size": a.size, "digest": a.digest, "url": a.browser_download_url,
         })),
         "installed": matches!(installed, Ok(true)),
-        "error": (!error.is_empty()).then_some(error),
+        "error": error,
     })
 }
 
@@ -212,32 +210,32 @@ fn unix_ms(text: &str) -> Option<i64> {
 }
 
 /// 下载安装包，核对 SHA-256，对上了才运行。时间和空间都是 O(安装包字节数)。
-pub(crate) async fn install(app: &App) -> Result<(), String> {
+pub(crate) async fn install(app: &App) -> Result<(), Said> {
     if !installed()? {
-        return Err("便携版不能自动安装，请下载压缩包后覆盖".into());
+        return Err(Said::new("update.portable"));
     }
-    let _one = app.updates.installing.try_lock().map_err(|_| "正在下载安装包".to_owned())?;
+    let _one = app.updates.installing.try_lock().map_err(|_| Said::new("update.busy"))?;
     let asset = {
         let last = app.updates.last.lock().unwrap_or_else(PoisonError::into_inner);
-        let release = last.latest.as_ref().ok_or("还没有查到版本，先检查更新")?;
+        let release = last.latest.as_ref().ok_or_else(|| Said::new("update.unchecked"))?;
         if version(&release.tag_name) <= version(CURRENT) {
-            return Err("已经是最新版本".into());
+            return Err(Said::new("update.latest"));
         }
-        release.assets.iter().find(|a| a.name == SETUP).cloned().ok_or("这个版本没有安装包")?
+        release.assets.iter().find(|a| a.name == SETUP).cloned().ok_or_else(|| Said::new("update.no_setup"))?
     };
     let expected = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"));
-    let expected = expected.ok_or("GitHub 没有给出安装包的 SHA-256，不运行")?;
+    let expected = expected.ok_or_else(|| Said::new("update.no_digest"))?;
     let within = tokio::time::timeout(Duration::from_secs(600), download(app, &asset.browser_download_url, MAX_SETUP));
-    let bytes = within.await.map_err(|_| "下载安装包超时".to_owned())??;
+    let bytes = within.await.map_err(|_| Said::new("update.download_timeout"))??;
     tokio::task::block_in_place(|| {
         if !hex(digest::digest(&digest::SHA256, &bytes).as_ref()).eq_ignore_ascii_case(expected) {
-            return Err("安装包的 SHA-256 对不上，没有运行".to_owned());
+            return Err(Said::new("update.digest"));
         }
         let folder = app.data_dir.join("update");
-        std::fs::create_dir_all(&folder).map_err(|e| format!("无法创建下载目录：{e}"))?;
+        std::fs::create_dir_all(&folder).map_err(|e| Said::new("update.folder").with("detail", e.to_string()))?;
         let path = folder.join(SETUP);
-        std::fs::write(&path, &bytes).map_err(|e| format!("无法保存安装包：{e}"))?;
-        std::process::Command::new(&path).spawn().map_err(|e| format!("无法运行安装包：{e}"))?;
+        std::fs::write(&path, &bytes).map_err(|e| Said::new("update.save").with("detail", e.to_string()))?;
+        std::process::Command::new(&path).spawn().map_err(|e| Said::new("update.run").with("detail", e.to_string()))?;
         Ok(())
     })
 }

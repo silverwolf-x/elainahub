@@ -7,7 +7,6 @@ import { accounts } from "./data";
 
 export const signedOut = () => accounts().filter((one) => one.account.enabled && one.account.status.state === "needs_login");
 export const openAccount = (channel: number, account: number) => go("channels", String(channel), "accounts", String(account));
-const nameOf = (one: { label: string; email: string; id: number }) => one.label || one.email || t("board.account_n", { id: one.id });
 
 export function Quota() {
   const list = () => accounts().filter((one) => one.account.kind === "codex" || one.account.kind === "claude");
@@ -19,7 +18,7 @@ export function Quota() {
             {(one) => (
               <Tap label={t("board.see_account")} onPress={() => openAccount(one().channel, one().account.id)}>
                 <View class="w-full gap-1 border-b border-line px-4 py-2">
-                  <View class="flex-row items-center gap-1.5"><Brand name={one().account.kind === "claude" ? "anthropic" : "openai"} size="sm" /><Text class="truncate text-sm text-card-foreground">{nameOf(one().account)}</Text></View>
+                  <View class="flex-row items-center gap-1.5"><Brand name={one().account.kind === "claude" ? "anthropic" : "openai"} size="sm" /><Text class="truncate text-sm text-card-foreground">{T.accountName(one().account)}</Text></View>
                   <If when={one().account.windows.length} else={<Text class="text-xs text-muted-foreground">{t("board.no_quota")}</Text>}>
                     <Each of={one().account.windows} key={(w) => w.label}>
                       {(w) => (

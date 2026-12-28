@@ -97,8 +97,7 @@ pub(crate) fn chain(error: &dyn std::error::Error) -> String {
         text.push_str(&format!("：{inner}"));
         source = inner.source();
     }
-    // 底层的英文看不懂，换成人话。
-    text.replace("client error (Connect)", "连接建立失败，请检查网络和代理")
+    text
 }
 
 /// 一把可用的客户端密钥。
@@ -253,17 +252,17 @@ impl App {
     /// 收下别处对 `config.toml` 的改动。
     fn catch_up(&self, file: &mut ConfigFile) -> Result<(), EditError> {
         let Some(next) = file.reread()? else { return Ok(()) };
-        self.apply(file, next).inspect_err(|e| file.reject(e.to_string()))
+        self.apply(file, next).inspect_err(|e| file.reject(e.clone().into()))
     }
 
     fn apply(&self, file: &mut ConfigFile, next: Prepared) -> Result<(), EditError> {
         if next.config.listen != file.now.listen {
-            self.check_listen(&next.config.listen).map_err(EditError::Invalid)?;
+            self.check_listen(&next.config.listen).map_err(EditError::invalid)?;
         }
         let plugins = self.snapshot().plugins.clone();
-        plugins.check(&next.config.features).map_err(EditError::Invalid)?;
+        plugins.check(&next.config.features).map_err(EditError::invalid)?;
         // 插件不收的设置不写盘：旧设置继续用，原因回给改的人（手改的写进横幅）。
-        plugins.try_settings(&next.config.features).map_err(EditError::Invalid)?;
+        plugins.try_settings(&next.config.features).map_err(EditError::invalid)?;
         file.keep_secrets(&next)?;
         self.pool.sync(&next.config.channels);
         let models = plugins.models();
@@ -271,7 +270,7 @@ impl App {
             let index = names::Names::new(models, &config.names)?;
             Routes::build(config, &self.pool, index)
         };
-        let routes = build(&next.config, &models).map_err(EditError::Invalid);
+        let routes = build(&next.config, &models).map_err(EditError::invalid);
         let routes = routes.and_then(|routes| file.commit(&next).map(|()| routes)).inspect_err(|_| {
             self.pool.sync(&file.now.channels);
         })?;
@@ -279,7 +278,7 @@ impl App {
         let plugins = plugins.rebuild(&file.now.features);
         // 开关了给出官方名的插件，归类就变了。
         let fresh = plugins.models();
-        let routes = if fresh == models { routes } else { build(&file.now, &fresh).map_err(EditError::Invalid)? };
+        let routes = if fresh == models { routes } else { build(&file.now, &fresh).map_err(EditError::invalid)? };
         let snapshot = Snapshot::new(file.now.clone(), routes, plugins, &self.secrets);
         let mut current = self.snapshot.write().unwrap_or_else(PoisonError::into_inner);
         // 写线程一收到就建表并叫醒定时任务，那时看到的必须已经是新的快照。
@@ -296,8 +295,8 @@ impl App {
             // 拿着它，就不会和改配置的人互相覆盖。
             let _file = self.file();
             let now = self.snapshot();
-            let index = names::Names::new(&now.plugins.models(), &now.config.names)?;
-            let routes = Routes::build(&now.config, &self.pool, index)?;
+            let index = names::Names::new(&now.plugins.models(), &now.config.names).map_err(|say| say.text(&now.config.language))?;
+            let routes = Routes::build(&now.config, &self.pool, index).map_err(|say| say.text(&now.config.language))?;
             let next = Snapshot::new(now.config.clone(), routes, now.plugins.clone(), &self.secrets);
             *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
             Ok(())
@@ -305,11 +304,12 @@ impl App {
     }
 
     /// 存下一个绑不上的地址，下次启动就要换端口，客户端全都连不上。
-    fn check_listen(&self, listen: &str) -> Result<(), String> {
+    fn check_listen(&self, listen: &str) -> Result<(), Said> {
         let address = config::check_listen(listen)?;
         // 正在用的端口是自己占着的，再绑一次必然失败。
         if address.port() != self.addr.port() {
-            std::net::TcpListener::bind(address).map_err(|e| format!("无法监听 {listen}：{e}"))?;
+            let failed = |e: std::io::Error| Said::new("config.listen_failed").with("listen", listen).with("detail", e.to_string());
+            std::net::TcpListener::bind(address).map_err(failed)?;
         }
         Ok(())
     }
@@ -352,7 +352,7 @@ impl App {
                 let Ok(Some((proxy, why, users))) = done else { continue };
                 for (id, name) in users {
                     let cause = proxy.clone().map_or(Fault::Unreachable, Fault::Proxy);
-                    let why = format!("无法连接上游：{why}");
+                    let why = Said::new("upstream.unreachable").with("why", why.clone());
                     troubles.insert(id, Trouble { name, level: "info", cause, why, usable: true, again: true });
                 }
             }
@@ -365,22 +365,27 @@ impl App {
 }
 
 /// 没连上时，说是哪个代理的问题（不是代理就空着）和原因。
-async fn connect(client: HttpClient, origin: &str) -> Result<(), (Option<String>, String)> {
+async fn connect(client: HttpClient, origin: &str) -> Result<(), (Option<String>, Said)> {
     let request = Request::builder().method(Method::HEAD).uri(origin).body(Bytes::new().into());
-    let request = request.map_err(|e| (None, e.to_string()))?;
+    let request = request.map_err(|e| (None, Said::new("upstream.network").with("detail", e.to_string())))?;
     let exchange = async {
         let response = client.request(request).await.map_err(|e| match dead_proxy(&e) {
             Some(proxy) => (Some(proxy), explain(&e)),
-            None => (None, format!("{}（{}）", explain(&e), chain(&e))),
+            None => (None, explained(&e)),
         })?;
         response
             .into_body()
             .collect()
             .await
             .map(|_| ())
-            .map_err(|e| (None, format!("{}（{}）", explain(&e), chain(&e))))
+            .map_err(|e| (None, explained(&e)))
     };
-    tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(|_| (None, "10 秒超时".to_string()))?
+    let late = |_| (None, Said::new("upstream.connect_timeout").with("seconds", 10));
+    tokio::time::timeout(Duration::from_secs(10), exchange).await.map_err(late)?
+}
+
+fn explained(error: &(dyn std::error::Error + 'static)) -> Said {
+    Said::new("upstream.explained").with("why", explain(error)).with("detail", chain(error))
 }
 
 /// 账号的代理优先，其次渠道，最后全局。
@@ -389,13 +394,13 @@ pub(crate) fn proxy_for<'a>(config: &'a Config, channel: &'a Channel, account: &
 }
 
 /// 同一个数据目录只能有一个程序在写。返回的句柄开着就是占着。
-fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, String> {
+fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, Said> {
     const SHARING_VIOLATION: i32 = 32;
     let path = dir.join(".lock");
     match OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&path) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => {
-            Err(format!("数据目录 {} 正被另一个 elainahub 使用。", dir.display()))
+            Err(Said::new("error.start.data_busy").with("path", dir.display().to_string()))
         }
         Err(e) => {
             notices.raise(
@@ -409,7 +414,7 @@ fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, String> {
 }
 
 /// 端口被占也要打开：先试后面 20 个，再让系统挑。
-async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> {
+async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, Said> {
     let taken = match TcpListener::bind(wanted).await {
         Ok(listener) => return Ok(listener),
         Err(e) => e,
@@ -419,7 +424,7 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> 
     let near = (1..=20).filter_map(|n| port.checked_add(n)).filter(|_| port != 0).map(|port| (ip, port));
     for at in near.chain([(ip, 0), (local, 0)]) {
         let Ok(listener) = TcpListener::bind(at).await else { continue };
-        let used = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
+        let used = listener.local_addr().map_err(|e| Said::new("error.start.listen_addr").with("detail", e.to_string()))?;
         notices.raise(
             "error",
             "listen",
@@ -430,7 +435,7 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, String> 
         );
         return Ok(listener);
     }
-    Err(format!("无法监听 {wanted}，换端口也不行：{taken}"))
+    Err(Said::new("error.start.listen").with("wanted", wanted).with("detail", taken.to_string()))
 }
 
 /// 浏览器冷启动也够用，抄走的地址很快失效。
@@ -446,8 +451,10 @@ pub struct Gateway {
 
 impl Gateway {
     /// 能打开就打开。端口、日志、配置文件出问题时换备用的继续，原因写进横幅。
-    pub fn start(data_dir: PathBuf, listen_override: Option<String>) -> Result<Gateway, String> {
-        std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录 {}：{e}", data_dir.display()))?;
+    pub fn start(data_dir: PathBuf, listen_override: Option<String>) -> Result<Gateway, Said> {
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
+            Said::new("error.start.data_dir").with("path", data_dir.display().to_string()).with("detail", e.to_string())
+        })?;
         let notices = Arc::new(Notices::default());
         notice::take_panics(&notices);
         let claim = claim(&data_dir, &notices)?;
@@ -459,11 +466,11 @@ impl Gateway {
             .worker_threads(1)
             .enable_all()
             .build()
-            .map_err(|e| format!("无法启动运行时：{e}"))?;
+            .map_err(|e| Said::new("error.start.runtime").with("detail", e.to_string()))?;
         let wanted = listen_override.unwrap_or_else(|| config.listen.clone());
         let listener = runtime.block_on(listen(&wanted, &notices))?;
-        let addr = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
-        let store = Store::open(&data_dir, secrets.clone()).map_err(|e| format!("无法启动日志线程：{e}"))?;
+        let addr = listener.local_addr().map_err(|e| Said::new("error.start.listen_addr").with("detail", e.to_string()))?;
+        let store = Store::open(&data_dir, secrets.clone()).map_err(|e| Said::new("error.start.log_thread").with("detail", e.to_string()))?;
         let upstreams = Arc::new(Upstreams::new());
         upstreams.set_fallback(&config.proxy);
         let pool = Pool::new(secrets.clone(), upstreams.clone());
@@ -546,14 +553,14 @@ impl Gateway {
     }
 
     /// 能换一次管理口令，很快作废。
-    pub fn ticket(&self) -> Result<String, String> {
+    pub fn ticket(&self) -> Result<String, Said> {
         let ticket = config::random_hex(16)?;
         self.app.tickets().push((ticket.clone(), Instant::now()));
         Ok(ticket)
     }
 
     /// 在浏览器里打开管理页的地址，口令用一次就作废。给了请求编号就直接打开那一条。
-    pub fn open_url(&self, request: Option<u64>) -> Result<String, String> {
+    pub fn open_url(&self, request: Option<u64>) -> Result<String, Said> {
         let page = request.map(|id| format!("/requests/{id}")).unwrap_or_default();
         Ok(format!("{}/#o={}{page}", self.address(), self.ticket()?))
     }

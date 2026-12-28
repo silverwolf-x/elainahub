@@ -40,6 +40,9 @@
 //! plugin_requests = true      # record 也看插件代发的和网关自己发的（探测、检测、测试）推理请求，它们的 client 是空的。省略就只看客户端发来的
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
+//! [text]                      # 运行时给人看的话，用 [`said!`] 按键给出。参数写 %{n}，名字别和 name、about、off 重复
+//! sent = { zh = "发了 %{n} 个", en = "Sent: %{n}" }
+//!
 //! [[setting]]
 //! key = "limit"
 //! type = "int"                # bool int num text choice map list
@@ -134,6 +137,18 @@ pub mod shell;
 pub mod xpress;
 
 pub use help::Live;
+
+/// 给人看的一句话：清单 `[text]` 里的键和参数，页面按语言取字。`said!("sent", n = 3)`。
+/// 名字以 `_ms` 结尾的参数按时间写，以 `_usd` 结尾的按金额写。用它的插件要依赖 `serde_json`。
+///
+/// 插件给人看的任何文字都可以是一串文字或它。要 `&str` 的地方传 `&said!("x").to_string()`，
+/// JSON 里（按钮回答的 `note`、下载文件的回话）直接放这个值。
+#[macro_export]
+macro_rules! said {
+    ($key:literal $(, $name:ident = $value:expr)* $(,)?) => {
+        serde_json::json!({ "key": $key, "args": { $(stringify!($name): $value),* } })
+    };
+}
 
 /// 主版本。改动已有字段或含义时加一；在结构末尾加字段、加 [`op`] 编号不算。
 ///

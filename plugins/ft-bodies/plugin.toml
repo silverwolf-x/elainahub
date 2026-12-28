@@ -9,6 +9,17 @@ name = { zh = "失败请求全文", en = "Bodies of failed requests" }
 about = { zh = "在本机保存失败请求的全文 7 天，里面有你的提示词。", en = "Keeps failed requests, including your prompts, for 7 days." }
 off = { zh = "失败请求的全文不再保存", en = "Bodies of failed requests are no longer kept" }
 
+[text]
+settings_bad = { zh = "设置读不懂：%{detail}", en = "Cannot read the settings: %{detail}" }
+setting_missing = { zh = "设置里没有 max_mb", en = "Setting max_mb is missing" }
+args_bad = { zh = "参数读不懂：%{detail}", en = "Cannot read the arguments: %{detail}" }
+request_missing = { zh = "request 要写请求编号", en = "request must be a request id" }
+unzip_failed = { zh = "解压失败：%{detail}", en = "Decompression failed: %{detail}" }
+deleted = { zh = "已删除", en = "Deleted" }
+zip_failed = { zh = "压缩正文失败，存了原文：%{detail}", en = "Compression failed, stored the original: %{detail}" }
+trimmed = { zh = "超过上限，删了最旧的 %{gone} 份正文", en = "Over the limit, deleted the %{gone} oldest bodies" }
+column_missing = { zh = "少一列", en = "A column is missing" }
+
 [[source]]
 repo = "https://github.com/router-for-me/CLIProxyAPI"
 commit = "41c5a700726273757b3b754fea054f6ebc31e68d"

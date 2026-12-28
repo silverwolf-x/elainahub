@@ -1,9 +1,9 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { type Account, type Channel, configureServer, Failure, getState, listRequests, pointer, type Preset, tryChannel, accountAction, type UsageRow, usageSince } from "../../api";
+import { type Account, type Channel, configureServer, Failure, getState, listRequests, pointer, type Preset, tryChannel, accountAction, type UsageRow, usageSince, say, why } from "../../api";
 import { go, route } from "../../shell/routes";
 import * as T from "../../text";
-import { toast } from "../../ui";
+import { complain, toast } from "../../ui";
 import { open as openRequest } from "../requests/state";
 
 export const channels = signal<Channel[]>([]);
@@ -12,8 +12,6 @@ export const phase = signal<"loading" | "ready" | "failed">("loading");
 export const problem = signal("");
 let revision = 0;
 
-export const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
-export const complain = (error: unknown) => toast({ text: why(error), tone: "red" });
 
 /** 地址里的第几个渠道：#/channels/3、#/channels/new/openai、#/channels/3/add。 */
 export const place = computed(() => {
@@ -136,12 +134,12 @@ export async function test(key: string, channel: Channel, account: Account | und
   if (!account) return void put(key, { ok: false, get text() { return t("channels.no_enabled"); }, facts: "", request: null });
   put(key, null);
   try {
-    if (account.kind !== "api_key") put(key, { ok: true, text: (await accountAction(account.id, "test")).message || t("channels.fine"), facts: "", request: null });
+    if (account.kind !== "api_key") put(key, { ok: true, text: say((await accountAction(account.id, "test")).message) || t("channels.fine"), facts: "", request: null });
     else {
       const got = await tryChannel(channel.id, account.id, model);
       const ok = !got.error && got.status >= 200 && got.status < 300;
       const facts = [got.model_reported, got.ttft_ms != null && t("channels.ttft_n", { time: T.duration(got.ttft_ms) }), t("channels.took", { time: T.duration(got.duration_ms) }), got.cost_usd != null && T.money(got.cost_usd)].filter(Boolean).join(" · ");
-      put(key, { ok, text: ok ? got.text || t("channels.no_text") : got.error || t("channels.upstream_status", { status: got.status }), facts, request: got.request_id });
+      put(key, { ok, text: ok ? got.text || t("channels.no_text") : say(got.error) || t("channels.upstream_status", { status: got.status }), facts, request: got.request_id });
     }
   } catch (error) {
     put(key, { ok: false, text: why(error), facts: "", request: null });

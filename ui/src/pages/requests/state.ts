@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { listRequests, type RequestQuery, type Row, type Stats } from "../../api";
+import { listRequests, type RequestQuery, type Row, type Stats, why } from "../../api";
 import { route, setQuery } from "../../shell/routes";
 import * as T from "../../text";
 import { toast } from "../../ui";
@@ -67,7 +67,7 @@ export async function reload() {
     batch(() => { all.set(page.items); stats.set(page.stats ?? null); more.set(page.items.length === PAGE); mark.set(null); phase.set("ready"); top.update((n) => n + 1); });
   } catch (error) {
     if (mine !== turn) return;
-    batch(() => { phase.set("failed"); problem.set(error instanceof Error ? error.message : String(error)); });
+    batch(() => { phase.set("failed"); problem.set(why(error)); });
   }
 }
 let due: ReturnType<typeof setTimeout> | undefined;
@@ -105,7 +105,7 @@ export async function older() {
     const page = await listRequests({ ...params(), limit: PAGE, before: end });
     if (mine === turn) batch(() => { all.update((list) => list.concat(page.items)); more.set(page.items.length === PAGE); });
   } catch (error) {
-    toast({ text: t("requests.older_failed", { why: error instanceof Error ? error.message : String(error) }), tone: "red", action: { get text() { return t("common.retry"); }, onPress: older } });
+    toast({ text: t("requests.older_failed", { why: why(error) }), tone: "red", action: { get text() { return t("common.retry"); }, onPress: older } });
   }
   paging.set(false);
 }

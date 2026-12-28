@@ -214,7 +214,7 @@ fn channel(base: String) -> Value {
         "discovery": {
             "base_url": base, "vendor": "other", "models": ["real-model"], "quota": [],
             "hidden_tokens": null, "latency_ms": null, "checked_at_ms": 0,
-            "endpoints": [{"protocol": "messages", "status": "yes", "prefix": base, "reason": "test"}]
+            "endpoints": [{"protocol": "messages", "status": "yes", "prefix": base, "reason": {"key": "detect.manual", "args": {}}}]
         }
     })
 }

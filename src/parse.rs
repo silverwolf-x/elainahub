@@ -6,11 +6,13 @@ use bytes::Bytes;
 use elaina_plugin::outcome;
 use hyper::HeaderMap;
 use memchr::memmem;
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::plugins::Plugins;
 pub use crate::redact::HeaderList;
 use crate::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
+use crate::said::Said;
 use crate::scan::session_header;
 use crate::secrets::Secrets;
 use crate::store::add_usage;
@@ -84,8 +86,8 @@ pub struct Parsed {
     /// 客户端程序，取自 `user-agent`，去掉版本。
     pub app: String,
     pub tries: Vec<ParsedTry>,
-    pub skipped: Vec<(u32, Box<str>)>,
-    /// 失败原因，至多 300 字节。
+    pub skipped: Vec<(u32, Said)>,
+    /// 失败原因，一句 `Said` 的 JSON。没有时是空串。
     pub error: String,
     pub plugins: Arc<Plugins>,
     /// 大于 0 表示这是若干条丢了明细的请求合并成的用量，`tries` 为空，`id` 没有意义。
@@ -145,7 +147,7 @@ struct Found {
     top_p: Option<f64>,
     fingerprint: Option<String>,
     finish: Option<String>,
-    fallbacks: Vec<serde_json::Value>,
+    fallbacks: Vec<Value>,
     safety: Vec<String>,
     headers: Vec<(String, String)>,
     usage: Usage,
@@ -468,7 +470,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         }
     }
     let joined = |parts: Vec<String>| (!parts.is_empty()).then(|| parts.join("; "));
-    let fallbacks = (!found.fallbacks.is_empty()).then(|| serde_json::Value::from(found.fallbacks).to_string());
+    let fallbacks = (!found.fallbacks.is_empty()).then(|| Value::from(found.fallbacks).to_string());
     let upstream_id = ["x-request-id", "request-id", "x-oai-request-id", "x-goog-request-id"];
     let stream_headers = found.headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes()));
     let parsed = ParsedTry {
@@ -536,6 +538,18 @@ fn body(chunks: &[Bytes], known: &Known<'_>, max: usize) -> String {
     redact::cut(masked, keep)
 }
 
+/// 遮盖并截断一句 `Said` 的参数。编号不动，参数里还可以有别的 `Said`。
+fn hide(said: &mut Value, known: &Known<'_>) {
+    match said {
+        Value::String(text) => *text = redact::text(std::mem::take(text), known, MAX_ERROR),
+        Value::Array(all) => all.iter_mut().for_each(|one| hide(one, known)),
+        Value::Object(fields) => {
+            fields.iter_mut().filter(|(name, _)| *name != "key").for_each(|(_, one)| hide(one, known));
+        }
+        _ => {}
+    }
+}
+
 /// 压缩的种类和用量。响应里说边答边压过，就以它为准。
 fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compact> {
     let round = last.and_then(|t| t.compacted);
@@ -555,7 +569,11 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
     };
     let known = &ctx.known;
     let error_body = body(std::slice::from_ref(&r.error_body), known, MAX_ERROR_BODY);
-    let error = if r.error.is_empty() { error_body.clone() } else { r.error };
+    let told = (!error_body.is_empty()).then(|| Said::new("error.detail").with("detail", error_body.as_str()));
+    let mut error = r.error.or(told).map(Value::from);
+    if let Some(error) = &mut error {
+        hide(error, known);
+    }
     let mut unread = 0;
     let total = r.tries.len();
     let mut tries = Vec::with_capacity(total);
@@ -606,7 +624,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         ),
         res_headers: redact(&r.res_headers, known, Side::Response),
         skipped: r.skipped,
-        error: redact::text(error, known, MAX_ERROR),
+        error: error.map_or_else(String::new, |error| error.to_string()),
         plugins: r.plugins,
         detail_lost: 0,
         channel_id: last.map_or(0, |t| t.channel_id),

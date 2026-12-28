@@ -5,6 +5,7 @@ use serde_json::json;
 
 use super::cooling::Key;
 use super::{Account, AuthError, Core, Gate, Pool, read};
+use crate::said::Said;
 use crate::now_ms;
 use crate::types::{Cause, HealthRow, Secret};
 
@@ -106,7 +107,7 @@ impl Pool {
         let now_ms = now_ms();
         for HealthRow { scope, key, until_ms, disabled, rule } in saved {
             if scope == STOPPED {
-                let found = serde_json::from_str::<(u32, u64, Cause, i64, String)>(&key).ok().and_then(
+                let found = serde_json::from_str::<(u32, u64, Cause, i64, Said)>(&key).ok().and_then(
                     |(id, mark, cause, at_ms, why)| {
                         let a = self.get(id).filter(|a| self.0.mark(a) == mark)?;
                         Some((a, cause, at_ms, why))

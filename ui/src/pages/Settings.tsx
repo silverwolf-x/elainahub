@@ -1,7 +1,7 @@
 import type { TranslationKey } from "nsh/i18n";
 import { effect, signal, untracked, View, windowSize } from "nsh";
 import { availableLocales, t } from "nsh/i18n";
-import { call, type ClientKey, getModels, pointer, type StoragePart, useLanguage } from "../api";
+import { call, type ClientKey, getModels, pointer, say, type StoragePart, useLanguage } from "../api";
 import * as T from "../text";
 import { Button, Card, Checkbox, Confirm, CopyButton, copyText, Dialog, EditField, Empty, IconButton, Label, SearchField, Segmented, Select, Switch, TextField, toast } from "../ui";
 import { act, backups, disk, load, parts, phone, problem, save, state, update } from "./settings/api";
@@ -112,7 +112,7 @@ function Network() {
       <Row title={t("settings.listen")} note={state()!.address === state()!.listen ? t("settings.in_use", { address: state()!.address }) : t("settings.mismatch", { address: state()!.address })} tone={state()!.address === state()!.listen ? "muted" : "yellow"}>
         <Edit label={t("settings.listen")} value={state()!.listen} onSave={(value) => save({ "/server/listen": value }, { "/server/listen": state()!.listen })} />
       </Row>
-      <Row title={t("settings.lan")} note={wide() ? (addresses().length ? t("settings.lan_use", { list: T.list(addresses().map((ip) => ip + ":" + port())) }) : phone()?.error || t("settings.no_lan")) : t("settings.local_only")}>
+      <Row title={t("settings.lan")} note={wide() ? (addresses().length ? t("settings.lan_use", { list: T.list(addresses().map((ip) => ip + ":" + port())) }) : say(phone()?.error) || t("settings.no_lan")) : t("settings.local_only")}>
         <Switch label={t("settings.lan")} on={wide()} onChange={setWide} />
       </Row>
       <Row title={t("settings.hosts")} note={t("settings.hosts_note")}>
@@ -150,7 +150,7 @@ function Keep(props: { field: "detail_days" | "finding_days" | "max_mb"; title: 
 function Storage() {
   return (
     <Card title={t("settings.storage")} icon="cache" flush>
-      <Row title={disk() ? t("settings.used", { used: size(disk()!.disk_bytes), limit: size(disk()!.limit_bytes) }) : t("settings.reading_usage")} note={disk()?.error || (disk()?.oldest_ms ? t("settings.oldest", { date: T.date(disk()!.oldest_ms) }) : t("settings.no_detail"))} tone={disk()?.error ? "red" : "muted"}>
+      <Row title={disk() ? t("settings.used", { used: size(disk()!.disk_bytes), limit: size(disk()!.limit_bytes) }) : t("settings.reading_usage")} note={say(disk()?.error) || (disk()?.oldest_ms ? t("settings.oldest", { date: T.date(disk()!.oldest_ms) }) : t("settings.no_detail"))} tone={disk()?.error ? "red" : "muted"}>
         <Button size="sm" text={t("settings.clean_now")} onPress={() => ask.set({ title: t("settings.clean_now"), text: t("settings.clean_warn"), action: t("settings.clean"), run: () => act(() => call("POST", "storage/clean"), t("settings.clean_started")) })} />
       </Row>
       <Row title={t("settings.data_dir")} note={state()!.data_dir}><CopyButton label={t("settings.copy_data_dir")} text={() => state()!.data_dir} /></Row>
@@ -203,7 +203,7 @@ function About() {
   const found = () => {
     const u = update();
     if (!u) return t("settings.reading");
-    if (u.error) return u.error;
+    if (u.error) return say(u.error);
     if (u.newer) return u.installed ? t("settings.newer", { version: u.latest ?? "" }) : t("settings.newer_portable", { version: u.latest ?? "" });
     return u.checked_ms ? t("settings.latest", { when: T.ago(u.checked_ms) }) : t("settings.never_checked");
   };

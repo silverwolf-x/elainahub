@@ -152,7 +152,7 @@ struct Check {
 }
 
 fn settings(text: &str) -> Result<Aliases, String> {
-    let all: Json = serde_json::from_str(text).map_err(|e| format!("设置读不懂：{e}"))?;
+    let all: Json = serde_json::from_str(text).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
     Aliases::parse(&all["aliases"])
 }
 
@@ -262,7 +262,7 @@ impl Check {
         })?;
         if bad > 0 {
             // 坏行重读还是坏的，报一次就跳过，不能让补判停住。
-            self.host.note(1, &format!("ft_facts 第 {from} 到 {to} 行里有 {bad} 行读不懂，已跳过"));
+            self.host.note(1, &elaina_plugin::said!("rows_skipped", from = from, to = to, bad = bad).to_string());
         }
         out.row("cursor", &[VERSION.into(), to.into()]);
         Ok(())

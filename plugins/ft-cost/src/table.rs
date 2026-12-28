@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 
 use crate::names::key;
 
@@ -68,24 +68,17 @@ pub struct Model {
     pub rows: Vec<Row>,
 }
 
-/// 不收的原因，页面按语言显示其中一句。
+/// 不收的原因，形状同 `said!` 的结果。`build.rs` 也编译这个文件，所以这里不引用 SDK。
 #[derive(Debug)]
-pub struct Why {
-    pub zh: String,
-    pub en: String,
-}
+pub struct Why(pub Json);
 
-pub fn why(zh: impl Into<String>, en: impl Into<String>) -> Why {
-    Why { zh: zh.into(), en: en.into() }
+pub fn why(key: &str, args: Json) -> Why {
+    Why(json!({ "key": key, "args": args }))
 }
 
 impl From<serde_json::Error> for Why {
     fn from(e: serde_json::Error) -> Why {
-        let (line, column) = (e.line(), e.column());
-        why(
-            format!("内容不是有效的 JSON，第 {line} 行第 {column} 列读不下去，可能没有下载完整"),
-            format!("not valid JSON (stopped at line {line}, column {column}); the download may be incomplete"),
-        )
+        why("prices_not_json", json!({ "line": e.line(), "column": e.column() }))
     }
 }
 
@@ -185,17 +178,15 @@ impl Table {
         let all: Json = serde_json::from_str(&text)?;
         let date = all["updated"].as_str().unwrap_or_default();
         let day = day(date).ok_or_else(|| {
-            why(format!("更新日期“{date}”不是真实的日期"), format!("the update date \"{date}\" is not a real date"))
+            why("prices_date", json!({ "date": date }))
         })?;
         let given = all["models"].as_object().filter(|m| !m.is_empty());
-        let given = given.ok_or_else(|| why("里面没有模型", "it lists no models"))?;
+        let given = given.ok_or_else(|| why("prices_empty", json!({})))?;
         let mut models: Vec<Model> = Vec::with_capacity(given.len());
         let mut index = HashMap::new();
         for (name, entry) in given {
-            // 具体哪里不对给两种语言同一段：字段名和数字。
-            let bad = |what: String| {
-                why(format!("模型 {name} 的内容不对：{what}"), format!("model {name} has a bad entry: {what}"))
-            };
+            // 具体哪里不对不翻译：字段名和数字。
+            let bad = |what: String| why("prices_entry", json!({ "model": name, "detail": what }));
             let more = entry["more"].as_array().into_iter().flatten();
             let rows = std::iter::once(entry).chain(more).map(row).collect::<Result<Vec<_>, _>>().map_err(bad)?;
             let vendor = entry["vendor"].as_str().ok_or_else(|| bad("vendor".to_owned()))?.to_owned();
@@ -209,10 +200,7 @@ impl Table {
                 if let Some(old) = index.insert(key(each), models.len()).and_then(|at: usize| models.get(at))
                     && old.rows != rows
                 {
-                    return Err(why(
-                        format!("{each} 和 {} 是同一个模型，价格却不同", old.name),
-                        format!("{each} and {} are the same model but have different prices", old.name),
-                    ));
+                    return Err(why("prices_conflict", json!({ "model": each, "other": old.name })));
                 }
             }
             models.push(Model { name: name.clone(), vendor, same, rows });

@@ -29,12 +29,12 @@ struct Settings {
 }
 
 fn settings(text: &str) -> Result<Settings, String> {
-    let all: Json = serde_json::from_str(text).map_err(|e| format!("设置读不懂：{e}"))?;
-    let int = |key: &str| all[key].as_i64().ok_or_else(|| format!("设置里没有 {key}"));
+    let all: Json = serde_json::from_str(text).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
+    let int = |key: &str| all[key].as_i64().ok_or_else(|| elaina_plugin::said!("setting_missing", key = key).to_string());
     let mut rates = HashMap::from([("USD".to_owned(), 1.0)]);
     for (name, value) in all["rates"].as_object().into_iter().flatten() {
         let rate = amount(value).filter(|rate| *rate > 0.0);
-        rates.insert(name.trim().to_uppercase(), rate.ok_or_else(|| format!("{name} 的汇率要是大于 0 的数"))?);
+        rates.insert(name.trim().to_uppercase(), rate.ok_or_else(|| elaina_plugin::said!("rate_bad", currency = name).to_string())?);
     }
     let minutes = int("every_min")? * MINUTE_MS;
     Ok(Settings { every_ms: minutes, idle_ms: int("idle_hours")? * 60 * MINUTE_MS, per_day: int("per_day")?, rates })
@@ -169,7 +169,7 @@ impl Bill {
         let most = self.settings.get().per_day;
         let full = sent >= most;
         if !self.capped.swap(full, Relaxed) && full {
-            out.error(&format!("24 小时内已经发了 {sent} 个查余额的请求，到了上限 {most}，先不查了"));
+            out.error(&elaina_plugin::said!("limit_reached", sent = sent, most = most).to_string());
         }
         Ok(most - sent)
     }
@@ -201,7 +201,7 @@ impl Bill {
     /// 能读余额的账号：启用的、用密钥的。
     fn places(&self) -> Result<Vec<Place>, String> {
         let text = self.host.channels()?;
-        let all: Json = serde_json::from_str(&text).map_err(|e| format!("渠道列表读不懂：{e}"))?;
+        let all: Json = serde_json::from_str(&text).map_err(|e| elaina_plugin::said!("channels_bad", detail = e.to_string()).to_string())?;
         let id = |one: &Json| one["id"].as_u64().and_then(|id| u32::try_from(id).ok());
         let mut places = Vec::new();
         for channel in all.as_array().into_iter().flatten().filter(|c| c["enabled"] == true) {
@@ -253,10 +253,10 @@ impl Bill {
 
     /// 收到余额，或者知道为什么没有。
     fn reply(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
-        let time: i64 = view.name.text().and_then(|t| t.parse().ok()).ok_or("回信的标记读不懂")?;
+        let time: i64 = view.name.text().and_then(|t| t.parse().ok()).ok_or(elaina_plugin::said!("tag_bad").to_string())?;
         let rest = "WHERE time_ms = ?1 AND account_id = ?2 AND state = 'sent'";
         let Some(mut reading) = self.readings(rest, &[time.into(), view.account.into()])?.pop() else {
-            return Err("收到一封不认识的回信".into());
+            return Err(elaina_plugin::said!("reply_unknown").to_string());
         };
         let body = view.data.text().unwrap_or_default();
         let found = if view.status == 200 { balance(body, &reading.currency) } else { None };
@@ -274,9 +274,9 @@ impl Bill {
         let knew = self.last(view.account, time)?.is_some_and(|l| l.path == reading.path && l.balance.is_some());
         let short: String = body.trim().chars().take(200).collect();
         reading.note = match view.status {
-            0 => short,
-            200 => format!("{} 的回答里没有认识的余额：{short}", PATHS[usize::from(reading.path == 1)]),
-            status => format!("{} 回了 {status}：{short}", PATHS[usize::from(reading.path == 1)]),
+            0 => short.clone(),
+            200 => elaina_plugin::said!("no_balance", path = PATHS[usize::from(reading.path == 1)], short = short).to_string(),
+            status => elaina_plugin::said!("status_reply", path = PATHS[usize::from(reading.path == 1)], status = status, short = short).to_string(),
         };
         let untried = !knew && view.status != 0 && reading.sent == 1;
         if untried && self.room(view.now_ms, out)? > 0 {
@@ -286,7 +286,7 @@ impl Bill {
             return Ok(());
         }
         if untried {
-            reading.note.push_str("。到了 24 小时的上限，另一个地址还没有试");
+            reading.note = elaina_plugin::said!("untried", detail = short).to_string();
         }
         // 两个地址都试过，才能说没有余额接口。
         reading.state = if broken || knew || untried { "failed".into() } else { "none".into() };
@@ -355,8 +355,8 @@ impl Bill {
             })?;
             let currency = &now.currency;
             out.notify(
-                "没有请求，余额却少了",
-                &format!("{place}：少了 {lost:.2} {currency}。可能这把密钥也在别处用，也可能是迟到的扣费"),
+                &elaina_plugin::said!("idle_title").to_string(),
+                &elaina_plugin::said!("idle_body", place = place, lost = format!("{lost:.2}"), currency = currency).to_string(),
             );
         }
         Ok(())
@@ -373,7 +373,7 @@ impl Bill {
         for mut reading in self.readings("WHERE time_ms > ?1 AND state = 'sent'", &[day.into()])? {
             if reading.time <= now - LOST_MS {
                 reading.state = "failed".into();
-                reading.note = "没有等到回信，可能是程序中途退出了".into();
+                reading.note = elaina_plugin::said!("reply_lost").to_string();
                 reading.save(out);
             }
         }
@@ -382,19 +382,19 @@ impl Bill {
 
     /// 用户要求现在就查。
     fn read(&self, args: &str, now: i64, out: &Out) -> Result<Json, String> {
-        let args: Json = serde_json::from_str(args).map_err(|e| format!("参数读不懂：{e}"))?;
-        let account = args["account"].as_u64().ok_or("没有说是哪个账号")?;
+        let args: Json = serde_json::from_str(args).map_err(|e| elaina_plugin::said!("args_bad", detail = e.to_string()).to_string())?;
+        let account = args["account"].as_u64().ok_or(elaina_plugin::said!("account_unnamed").to_string())?;
         let place = self.places()?.into_iter().find(|p| u64::from(p.account) == account);
-        let place = place.ok_or("这个账号没有启用，或者不是用密钥的，网关查不了它的余额")?;
+        let place = place.ok_or(elaina_plugin::said!("account_unsupported").to_string())?;
         let last = self.last(place.account, now)?;
         if last.as_ref().is_some_and(|l| now - l.time < MINUTE_MS) {
-            return Err("一分钟内刚查过".into());
+            return Err(elaina_plugin::said!("just_read").to_string());
         }
         if self.room(now, out)? <= 0 {
-            return Err("24 小时内查余额的次数到了上限".into());
+            return Err(elaina_plugin::said!("daily_limit").to_string());
         }
         Bill::start(place, last.as_ref(), now, out);
-        Ok(json!({ "sent": true, "note": "已发出，约 3 分钟后算出结果" }))
+        Ok(json!({ "sent": true, "note": elaina_plugin::said!("sent") }))
     }
 }
 

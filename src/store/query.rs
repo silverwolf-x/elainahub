@@ -12,6 +12,7 @@ use super::{HOUR_MS, Hour, Store, add_usage, lock};
 use crate::cost::CostState;
 use crate::now_ms;
 use crate::redact::HeaderList;
+use crate::rules::describe;
 use crate::scan::class_name;
 use crate::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
@@ -57,7 +58,7 @@ fn file_kind(name: &str) -> Option<&'static str> {
 }
 
 fn io_failed(e: std::io::Error) -> DbError {
-    DbError::new(10, format!("读写数据目录失败：{e}"))
+    DbError::new(10, Said::new("error.db.data_io").with("detail", e.to_string()))
 }
 
 /// 装不下的数字当作 0，只会来自被别的程序改过的库。
@@ -71,6 +72,11 @@ fn maybe(row: &Stmt<'_>, at: i32) -> Option<u32> {
 
 fn maybe_text(row: &Stmt<'_>, at: i32) -> Option<String> {
     (!row.is_null(at)).then(|| row.text(at))
+}
+
+/// 库里存的一句 `Said`。空的还是空串。
+pub(super) fn said(text: String) -> serde_json::Value {
+    serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
 }
 
 /// 数据库算的平均值。一行都没有时为空。
@@ -200,7 +206,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         gw_us: small(row, 10),
         ttft_ms: maybe(row, 11),
         duration_ms: small(row, 12),
-        error: row.text(13),
+        error: said(row.text(13)),
         usage: usage(row, 14),
         origin: row.text(22),
         plugin: row.text(20),
@@ -376,8 +382,11 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
             status: small(r, 4),
             duration_ms: small(r, 5),
             ttft_ms: maybe(r, 6),
-            rule: small(r, 7),
-            why: r.text(8),
+            rule: match small::<u8>(r, 7) {
+                0 => 0.into(),
+                id => describe(id).into(),
+            },
+            why: said(r.text(8)),
             usage: usage(r, 13),
             usage_state: usage_state(r.int(9)),
             channel_id: small(r, 10),
@@ -397,7 +406,7 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
         // 两次查询之间被清理掉了。
         return Ok(None);
     }
-    let bad = |e| DbError::new(1, format!("跳过的账号读不出来：{e}"));
+    let bad = |e: serde_json::Error| DbError::new(1, Said::new("error.db.skipped").with("detail", e.to_string()));
     let skipped = if rest.is_null(4) { Vec::new() } else { serde_json::from_str(&rest.text(4)).map_err(bad)? };
     Ok(Some(RequestDetail {
         view,
@@ -654,7 +663,7 @@ impl Store {
             let created = db.int("SELECT value FROM meta WHERE key = 'created_ms'", &[])?;
             Ok((created, db.int("SELECT min(id) FROM request", &[])? >> 10))
         });
-        let times_error = times.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        let times_error = times.as_ref().err().map(DbError::say);
         let (history_from_ms, oldest_ms) = times.unwrap_or_default();
         let status = lock(&s.status);
         StorageView {
