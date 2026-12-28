@@ -1,6 +1,6 @@
 # 57 空回复换家
 
-**形态**：已并进核心，不是插件。判断和提交点在 `src/proxy.rs`（`receive`、`hold`、`give_up`），流内内容判断在 `src/tap.rs`。设置是 `[server]` 的 `retry_empty`（默认 false）。
+**形态**：已并进核心，不是插件。判断和提交点在 `src/forward/proxy.rs`（`receive`、`hold`、`give_up`），流内内容判断在 `src/forward/tap.rs`。设置是 `[server]` 的 `retry_empty`（默认 false）。
 
 ## 用户看到什么
 设置页“空回复换一家”开关，旁边写着“回复是空的就换一家重试，重试会再次收费”（`ui/locales/app.zh.toml`）。开启后，成功但没内容时换下一家。全部为空时交回最后一次空回复，状态 200，不变成错误（`give_up`）。

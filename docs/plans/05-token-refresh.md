@@ -45,7 +45,7 @@
 刷新走该账号自己的代理。代理不通不改直连。
 
 ## 文件
-`src/accounts.rs`（锁与调度）、`src/oauth.rs`（请求与分类）、`src/config.rs`（`save_secrets`）。
+`src/accounts/mod.rs`（锁与调度）、`src/accounts/oauth.rs`（请求与分类）、`src/config/mod.rs`（`save_secrets`）。
 
 ## 验收（mock）
 - 50 个并发请求遇到过期令牌：令牌接口收到恰好 1 次，全部成功。

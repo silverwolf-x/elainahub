@@ -1,6 +1,6 @@
 # 56 额度窗口
 
-**形态**：已并进核心，不是插件。读头在 `src/accounts.rs` 和 `src/accounts/quota.rs`，回避在 `src/route.rs`。设置是 `[server]` 的 `quota_percent`（默认 95，0 关，范围 0 到 100）。账号页和“剩余额度多的先用”都用它的数据。
+**形态**：已并进核心，不是插件。读头在 `src/accounts/mod.rs` 和 `src/accounts/quota.rs`，回避在 `src/routing/route.rs`。设置是 `[server]` 的 `quota_percent`（默认 95，0 关，范围 0 到 100）。账号页和“剩余额度多的先用”都用它的数据。
 
 ## 用户看到什么
 账号的额度窗口：Claude 是 5 小时、7 天，Codex 是 primary、secondary。存了已用千分比、重置时间和数据时间（`seen_at_ms`）。快用完时请求详情记下选路原因 `attempt.quota`，即“额度已用 N%，先用别的账号”。界面上额度条的具体显示未逐项核对。
@@ -13,7 +13,7 @@
 ## 选择
 每次响应都从头里读，零额外请求。读的头（`src/accounts/quota.rs`）：Claude 的 `anthropic-ratelimit-unified-{5h,7d}-{utilization,reset}`（已用是 0 到 1 的小数，重置是 Unix 秒）；Codex 的 `x-codex-{primary,secondary}-{used-percent,window-minutes,reset-at}`（已用是百分数）。每账号最多 8 个窗口（`WINDOWS = 8`），满了换掉重置时间最早的（`accounts.rs`）。
 
-选路（`src/route.rs`）：取账号所有整体窗口里最满的那个（带空格的按模型细分窗口不算）。已用 ≥ `quota_percent` 且重置时间还没到，就算“快用完”，靠后。
+选路（`src/routing/route.rs`）：取账号所有整体窗口里最满的那个（带空格的按模型细分窗口不算）。已用 ≥ `quota_percent` 且重置时间还没到，就算“快用完”，靠后。
 
 - 只在**同一个渠道**里还有别的可用账号时才回避，不会因此换到下一个渠道（代码注释写明的规则）。
 - 过了重置时间视为没有用量，照常用。一直不用它，就再也收不到新的数字。

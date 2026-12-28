@@ -58,7 +58,6 @@
 
 - tmp/wt-admin-redesign/src/types.rs:477-483：Transport 只有 Http、Sse，记在每次尝试（Try.transport），含义其实是“上游回包是否流式”。
 - tmp/wt-admin-redesign/docs/plans/91-backend-backlog.md:17 已写“WebSocket 是接口的连接方式，归到接口列；记握手、每轮用量、有没有退回 HTTP”。
-- docs/plans/90-refactor.md:222 打算给 Transport 加一项；只加一项记不了客户端那一端。
 
 ## 6. 三个方案
 

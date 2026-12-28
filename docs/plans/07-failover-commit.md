@@ -57,7 +57,7 @@
 判定函数遇到没见过的组合：R99 换路由。换人时正文太大没留全：停止并返回上一个错误，写明原因。客户端断开：立刻取消上游，记 R00，归还并发位。上游返回压缩体：收到头就提交，用量记缺失。所有候选失败：返回最后一个有真实响应的错误；全是冷却则 429 或 503，带全池最早恢复时间。
 
 ## 文件
-`src/rules.rs`、`src/tap.rs`、`src/proxy.rs`、`src/upload.rs`。
+`src/routing/rules.rs`、`src/forward/tap.rs`、`src/forward/proxy.rs`、`src/forward/upload.rs`。
 
 ## 验收（mock）
 - 判定表每行一个用例，编号出现在日志里。

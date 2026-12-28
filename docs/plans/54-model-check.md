@@ -43,7 +43,7 @@ Claude 回退记 `declared_fallback`。同一会话里客户端请求的模型�
 `/findings` 收到超限或缺字段：400 带原因。检测密钥访问其他接口：403。消费者 panic：停用、界面显示，游标不前移，修好后补算。
 
 ## 文件
-`plugins/model-check/`、`src/admin.rs`、`src/ui.html`、examples/detector.py（已删）。
+`plugins/model-check/`、`src/admin/mod.rs`、`ui/src/`、examples/detector.py（已删）。
 
 ## 验收（mock）
 六样本：一致、头不一致、正文末不一致、Claude 流中途回退、标题请求用小模型、完全无报告→「数据不足」。

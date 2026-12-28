@@ -35,7 +35,7 @@
 流内事件超限或解析失败：当作没见过，下次该值按「未知」删除。表满：淘汰最旧，结果同样是删除。功能 panic：让本次请求失败（按计划的 `fail_request`，放行会串号）。
 
 ## 文件
-`plugins/turnstate/`、`src/proxy.rs`、`src/tap.rs`。
+`plugins/turnstate/`、`src/forward/proxy.rs`、`src/forward/tap.rs`。
 
 ## 验收（mock）
 两个 mock。A 签发值；A 失败转 B，B 收不到；回到 A，A 收到原值；客户端带未知值，上游收不到。进现有流程测试（串号无声）。

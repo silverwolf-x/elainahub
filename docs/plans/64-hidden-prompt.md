@@ -40,7 +40,7 @@
 探测失败：显示原因，保留旧值和旧日期。响应无用量：「无法判断」。
 
 ## 文件
-`src/discover.rs`、`src/admin.rs`、`src/ui.html`。
+`src/channels/discover.rs`、`src/admin/mod.rs`、`ui/src/`。
 
 ## 验收（mock）
 回 9,000 输入 token：显示并折算；回 12：「未见证据」；失败：旧值保留。

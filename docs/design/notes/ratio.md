@@ -7,7 +7,7 @@
 | 功能 | 谁有（file:line） | 他们的叫法 | 本仓现状 | 拿不拿 |
 |---|---|---|---|---|
 | 密钥读 sub2api 倍率 GET /v1/sub2api/billing | sub2api/backend/internal/server/routes/gateway.go:215；handler/gateway_key_billing.go:38-134；magpie/internal/provider/key_rate_read.go:42；ccLoad/internal/app/admin_billing.go:312-325 | 倍率 / group rate | 没有 | 拿：3 家，精确，免费 |
-| sub2api /v1/usage 的 actual_cost / cost | sub2api/backend/internal/handler/gateway_handler.go:1995-2006；claude-code-hub/src/lib/provider-balance/parsers.ts:149-156 | 实际扣费 | 只读余额 src/balance.rs:54 | 拿：旧版 sub2api 的退路，一次请求 |
+| sub2api /v1/usage 的 actual_cost / cost | sub2api/backend/internal/handler/gateway_handler.go:1995-2006；claude-code-hub/src/lib/provider-balance/parsers.ts:149-156 | 实际扣费 | 只读余额 src/accounts/balance.rs:54 | 拿：旧版 sub2api 的退路，一次请求 |
 | new-api GET /api/log/token 的 other.group_ratio（只要密钥） | new-api/controller/log.go:182-197；new-api/service/log_info_generate.go:345-347；magpie/internal/provider/relay_price_read.go:15-18,340-375 | 分组倍率 | 没有 | 拿：唯一一家读法（magpie），但端点是官方的，精确 |
 | 站点公示价 GET /api/pricing 的 group_ratio | new-api/controller/pricing.go:63-64；magpie relay_price_read.go:58；metapi/src/server/services/modelPricingService.ts:276,333-341 | 模型广场 | 没有 | 拿：2 家以上；只给各分组，不知道密钥属哪组 |
 | 登录读分组 /api/user/self/groups | new-api/router/api-router.go:99；controller/group.go:26-54；metapi/src/server/services/platforms/newApi.ts:1259；ccLoad admin_billing.go:160-190（用 access token 查密钥分组） | 可用分组 | 没有 | 先不拿：要站点账号令牌 |
@@ -44,7 +44,7 @@
 说明里写清：这是站点内美元的倍率，不含充值汇率（magpie 让用户另填充值价，本网关不做）。
 
 ## 需要的后端
-- src/balance.rs 复用：按 KINDS 登记表加一张同样的倍率读取表；复用 exchange、PROBE_TIMEOUT、去掉 /v1 的 base、last source 优先、失败不写数字（balance.rs:17,41-62）。
+- src/accounts/balance.rs 复用：按 KINDS 登记表加一张同样的倍率读取表；复用 exchange、PROBE_TIMEOUT、去掉 /v1 的 base、last source 优先、失败不写数字（balance.rs:17,41-62）。
 - 结果字段：ratio、group、source、peak、checked_ms、error。后台读，不走请求路径；时间 O(端点数)、空间 O(密钥数)，请求路径不变。
 - 间隔：读成功 30 分钟一次（sub2api 默认 30，范围 5-1440：service/upstream_billing_probe.go:40-42）；magpie 是 6 小时、失败 30 分钟后重试（key_rate_read.go）。建议和查余额同一节拍。
 - 注意：原计划 80-next 第 12、41 行定过“不要倍率”（文件已删，决定已并入 features.md）。这次只展示，不恢复 price_permille，实现前在 plan 里写明。

@@ -6,23 +6,23 @@ CCH 榜单页全路径：CCH/app/[locale]/dashboard/leaderboard/_components/lead
 ## 共识表
 | 功能 | 谁有 | 他们的说法 | 我们现在 | 要不要 |
 |---|---|---|---|---|
-| 顶部数字卡 | AX/features/dashboard/index.tsx:181-184；S2/views/admin/DashboardView.vue:65,108,144,180 | 总请求、成功率、Token、今日请求 | ui/overview.js:64-67（花费/请求/词元/失败） | 要：已有，补成功率、首字、速度 |
-| 时间范围 | AX fastest-performers-card.tsx:166（日周月）；NA/rankings/index.tsx:35（today/week/month/year）；CCH/repository/leaderboard.ts:255（日周月/全部/自定义） | 今天、本周、本月 | ui/overview.js:5,24（今天/7/30 天） | 要：加“全部”；自定义日期先不做 |
-| 用量趋势 | S2 DashboardView.vue:316,292（按小时/天）；AX index.tsx:192 | Token 使用趋势 | ui/overview.js:69（只画花费） | 要：花费/请求/Token 可切 |
-| 模型分布与排行 | AX index.tsx:275,287；S2 DashboardView.vue:302；NA/dashboard/section-registry.tsx:33 | 模型分布、排行 | ui/overview.js:71,78 | 要 |
-| 按渠道 | AX index.tsx:245,257；OC/rank.tsx:37-38 | 渠道排行 | ui/overview.js:71,102 | 要 |
-| 按密钥/用户 | AX index.tsx:305,317,336；S2/components/admin/usage/UserTokenRanking.vue:103-110；CCH view:301-317 | 请求、Token、费用 | 只有“客户端”ui/overview.js:71 | 要：个人版叫“客户端”“账号” |
-| 榜单换排序指标 | OC/rank.tsx:37-38；S2 UserTokenRanking.vue:103-112；CCH view:301-317 | 费用/次数/Token，Top 20/50/100 | 固定按花费再按请求 ui/overview.js:78 起 | 要：点列头排序 |
-| 缓存命中率 | CCH view:430；CCH leaderboard.ts:116 | 缓存命中率 | 只有总数 ui/overview.js:66 | 要：每行一列 |
+| 顶部数字卡 | AX/features/dashboard/index.tsx:181-184；S2/views/admin/DashboardView.vue:65,108,144,180 | 总请求、成功率、Token、今日请求 | ui/src/pages/Board.tsx（花费/请求/词元/失败） | 要：已有，补成功率、首字、速度 |
+| 时间范围 | AX fastest-performers-card.tsx:166（日周月）；NA/rankings/index.tsx:35（today/week/month/year）；CCH/repository/leaderboard.ts:255（日周月/全部/自定义） | 今天、本周、本月 | ui/src/pages/Board.tsx（今天/7/30 天） | 要：加“全部”；自定义日期先不做 |
+| 用量趋势 | S2 DashboardView.vue:316,292（按小时/天）；AX index.tsx:192 | Token 使用趋势 | ui/src/pages/Board.tsx（只画花费） | 要：花费/请求/Token 可切 |
+| 模型分布与排行 | AX index.tsx:275,287；S2 DashboardView.vue:302；NA/dashboard/section-registry.tsx:33 | 模型分布、排行 | ui/src/pages/Board.tsx | 要 |
+| 按渠道 | AX index.tsx:245,257；OC/rank.tsx:37-38 | 渠道排行 | ui/src/pages/Board.tsx | 要 |
+| 按密钥/用户 | AX index.tsx:305,317,336；S2/components/admin/usage/UserTokenRanking.vue:103-110；CCH view:301-317 | 请求、Token、费用 | 只有“客户端”ui/src/pages/Board.tsx | 要：个人版叫“客户端”“账号” |
+| 榜单换排序指标 | OC/rank.tsx:37-38；S2 UserTokenRanking.vue:103-112；CCH view:301-317 | 费用/次数/Token，Top 20/50/100 | 固定按花费再按请求 ui/src/pages/Board.tsx 起 | 要：点列头排序 |
+| 缓存命中率 | CCH view:430；CCH leaderboard.ts:116 | 缓存命中率 | 只有总数 ui/src/pages/Board.tsx | 要：每行一列 |
 | 成功率/首字/tok/s | CCH leaderboard.ts:71-73；NA/dashboard/components/models/performance-overview.tsx:100-115；AX dashboard/data/dashboard.ts:116-131 | Success rate、Latency、Throughput | types.rs:867-887 有 errors/ttft_ms/tokens_per_s；速度没显示 | 要 |
 | 最快榜 | AX index.tsx:360,374 | 最快模型、最快渠道 | 没有 | 否：排行表按“速度”排序即可 |
-| 点行下钻 | S2 UserTokenRanking.vue:54（点行看明细） | 点击查看 | ui/overview.js:83（跳请求页） | 要：保留，扩到账号、渠道 |
+| 点行下钻 | S2 UserTokenRanking.vue:54（点行看明细） | 点击查看 | ui/src/pages/Board.tsx（跳请求页） | 要：保留，扩到账号、渠道 |
 | 热力图（只看到一家） | OC/activity.tsx:24-31（53 周） | 活跃度 | 没有 | 要：个人看用量习惯，数据现成 |
-| 额度（本次没核对别家 file:line） | 不算共识 | 额度 | ui/parts.js:129（账号页额度条） | 要：看板放同一组件 |
+| 额度（本次没核对别家 file:line） | 不算共识 | 额度 | ui/src/ui/（账号页额度条） | 要：看板放同一组件 |
 | 请求页定时刷新（只核对了一家） | AX/hooks/use-auto-refresh-interval.ts:3；AX/features/requests/index.tsx:236-242（只刷第一页） | 自动刷新 5/10/30/60 秒 | SSE 实时推 admin/live.rs:130-135 | 否：推送比轮询好 |
 | 进行中状态（只核对了一家） | AX/features/requests/data/schema.ts:8；requests-columns.tsx:209-212（图标脉动）,732（耗时显示 -） | pending/processing/completed/failed/canceled | 没有 | 要 |
 
-指标定义（我们的）：缓存命中率 = cache_read /（input+cache_read+cache_write）（ui/overview.js 的 taken）；成功率 = 1 - errors/requests（中途取消算不算 errors：未核对）；首字 = 平均毫秒；速度 = 首字之后每秒输出 token（types.rs:877-880）；花费 = 官方价美元，算不出显示“—”不显示 0。
+指标定义（我们的）：缓存命中率 = cache_read /（input+cache_read+cache_write）（ui/src/pages/Board.tsx 的 taken）；成功率 = 1 - errors/requests（中途取消算不算 errors：未核对）；首字 = 平均毫秒；速度 = 首字之后每秒输出 token（types.rs:877-880）；花费 = 官方价美元，算不出显示“—”不显示 0。
 
 ## 建议的界面：看板（1440x900 首屏到排行表前几行，往下滚）
 顺序如下。
@@ -34,7 +34,7 @@ CCH 榜单页全路径：CCH/app/[locale]/dashboard/leaderboard/_components/lead
    列：名次｜名称（图标/接口药丸）｜花费（带占比细条，默认降序）｜请求｜Token｜缓存命中｜成功率｜首字｜tok/s。
    点列头换排序；默认前 10，“展开全部”；点行跳请求页并带上过滤条件。
 6. 热力图（整宽）：最近 53 周，一天一格；指标跟趋势图的切换；悬停显示日期、花费、请求、Token；点格子跳当天请求。
-7. 有坏账号时，“需要处理的账号”仍放在顶栏下面（已有 ui/overview.js:37）。
+7. 有坏账号时，“需要处理的账号”仍放在顶栏下面（已有 ui/src/pages/Board.tsx）。
 不做：饼图（排行表的占比条够用）、用户排行、充值、公告。
 
 ## 请求页：进行中的行

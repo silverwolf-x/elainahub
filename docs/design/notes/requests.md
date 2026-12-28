@@ -12,12 +12,12 @@
 | 客户端（密钥） | sub2api UsageView.vue:674；new-api new-api/web/src/features/usage-logs/components/columns/common-logs-columns.tsx:619；CCH claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:711 | 令牌/密钥 | 有 RequestView.client | 取 |
 | 账号 | sub2api UsageView.vue:675；CCH 供应商 claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:735 | 账号 | 列表没有，尝试里有 src/types.rs TryView.account | 取，与渠道合一列两行 |
 | 状态 | axonhub axonhub/frontend/src/features/requests/components/requests-columns.tsx:186；CCH claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:788 | 状态 | 有 status + aborted/incomplete | 取，色点药丸 |
-| token 与缓存 | new-api new-api/web/src/features/usage-logs/components/columns/common-logs-columns.tsx:733-770；axonhub axonhub/frontend/src/features/requests/components/requests-columns.tsx:543-580 | Cache↓↑ | 有 src/ui/requests.js:148 | 取；缓存率只用彩色数字（axonhub axonhub/frontend/src/features/requests/components/requests-columns.tsx:564-577 同做法） |
+| token 与缓存 | new-api new-api/web/src/features/usage-logs/components/columns/common-logs-columns.tsx:733-770；axonhub axonhub/frontend/src/features/requests/components/requests-columns.tsx:543-580 | Cache↓↑ | 有 ui/src/pages/Requests.tsx | 取；缓存率只用彩色数字（axonhub axonhub/frontend/src/features/requests/components/requests-columns.tsx:564-577 同做法） |
 | 首字/耗时 | new-api new-api/web/src/features/usage-logs/components/columns/common-logs-columns.tsx:799；sub2api UsageView.vue:684 | 时延 | 有 ttft_ms/duration_ms | 取 |
 | 重试折叠 | CCH 链弹层 claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:1028-1042；new-api new-api/web/src/features/usage-logs/components/columns/common-logs-columns.tsx:412-482；octopus octopus/web/src/components/modules/log/Item.tsx:411 | 重试链 | attempts 计数 + 详情 tries | 取：行内“×3”药丸，不展开成多行 |
 | 列选择并记住 | sub2api UsageView.vue:664-666；CCH claude-code-hub/src/lib/column-visibility.ts:28-44；axonhub axonhub/frontend/src/features/requests/components/requests-columns.tsx:345 | 列设置 | 没有 | 取 |
-| 表头吸顶 | sub2api sub2api/frontend/src/components/common/DataTable.vue:108,126；CCH claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:695 | - | src/ui/requests.js:116 是虚拟列表，无表头列 | 取 |
-| 密度切换 | 本次没在任何一家读到 | - | 行高固定 38/58 src/ui/requests.js:4 | 单家也不是：不做，固定 38px |
+| 表头吸顶 | sub2api sub2api/frontend/src/components/common/DataTable.vue:108,126；CCH claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:695 | - | ui/src/pages/Requests.tsx 是虚拟列表，无表头列 | 取 |
+| 密度切换 | 本次没在任何一家读到 | - | 行高固定 38/58 ui/src/pages/Requests.tsx | 单家也不是：不做，固定 38px |
 | 点药丸即筛选 | 本次只读到 sub2api 点用户 UsageTable.vue:34（不是药丸筛选） | - | 只有下拉/输入 requests.js:108 | 非共识；仍做（成本低，回应“分类变量”） |
 
 ## 二、sub2api 原词原色
@@ -51,7 +51,7 @@
 点任意药丸 = 加该筛选，筛选条显示可删除的小标签。帮助字：“点表格里的标签可以直接筛选”。
 ### 详情抽屉（点行打开，右侧 520px）
 - 概要：请求模型→实发→上游回报、强度(要的→实发)、档位(要的→实发→回报)、类型、协议、客户端、会话、错误文字。
-- 花费：每类 token × 单价“/M”= 金额（现状写“百万”的界面文案还有 src/ui/requests.js:255、src/ui/text.js:33,603、src/ui/models.js:66，原型一律改“/M”）。
+- 花费：每类 token × 单价“/M”= 金额（现状写“百万”的界面文案还有 ui/src/pages/Requests.tsx、ui/src/text.ts、ui/src/pages/Models.tsx，原型一律改“/M”）。
 - 尝试：每次一张卡：渠道/账号/状态/首字/耗时/换人原因；下面列跳过的账号及原因。
 - 请求头：客户端发来 / 发给上游 / 上游返回 / 流内事件；沿用现有打码与搜索。
 

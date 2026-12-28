@@ -6,7 +6,7 @@
 
 | 功能 | 谁有 | 原话/做法 | 本仓现状 | 拿不拿 |
 |---|---|---|---|---|
-| 缺协议自动补，本机补 http | claude-code-router packages/core/src/providers/url.ts:77-84（一家） | localhost、127.、0.0.0.0、[::1] 补 http | src/discover.rs:245 一律补 https（localhost 会连错） | 拿：这是缺陷 |
+| 缺协议自动补，本机补 http | claude-code-router packages/core/src/providers/url.ts:77-84（一家） | localhost、127.、0.0.0.0、[::1] 补 http | src/channels/discover.rs:245 一律补 https（localhost 会连错） | 拿：这是缺陷 |
 | 剥掉端点路径 | claude-code-router url.ts:25、:94 | stripProviderEndpointPath | discover.rs:104、:246 有 | 已有 |
 | 版本段缺了才补 | axonhub llm/transformer/url.go:16-50；claude-code-router url.ts:29-37 | 末尾 # 表示原样 | discover.rs:453-465；config/read.rs:222-233（末尾 / 表示原样） | 已有 |
 | 优先级小的先用，同级再分配 | claude-code-hub messages/zh-CN/settings/providers/form/strings.json:11-12；sub2api frontend/src/i18n/locales/zh/admin/accounts.ts:1352；CLIProxyAPI config.example.yaml:208 | "数值越小优先级越高" | route.rs:193-202 只有 priority 策略看优先级 | 拿：任何策略都先分级 |

@@ -60,7 +60,7 @@ Codex 的后台任务同样按卡 10 的类别走。
 `[[model]]` 引用不存在的渠道：保存时拒绝并写明；手改文件时整份不生效，旧配置继续用。某层所有目标都不支持客户端协议且转换插件关着：该层视为空。场景指向不存在的模型：保留原模型并在插件错误里显示，不让请求失败。
 
 ## 文件
-`src/route.rs`、`src/names.rs`、`src/config.rs`、`plugins/scene/`、`src/ui.html`。
+`src/routing/route.rs`、`src/channels/names.rs`、`src/config/mod.rs`、`plugins/scene/`、`ui/src/`。
 
 ## 验收（mock）
 两层转移；同层 2:1 分流；`gpt-*` 命中且精确名优先；五种类别进五个模型；权限只允许 `a` 时请求 `b` 返回 403，场景把 `a` 改成 `b` 时放行；循环引用无法保存；改名后请求其余字节不变。
