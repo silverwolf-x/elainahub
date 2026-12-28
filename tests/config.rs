@@ -104,7 +104,9 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
     let old = old.to_string();
     std::fs::write(dir.join("config.json"), &old).expect("write");
 
+    let t = Instant::now();
     for run in 1..=2 {
+        eprintln!("T config run{run} {:?}", t.elapsed());
         let gateway = start(&dir);
         let state = admin(&rt, &gateway, "GET", "/api/state", json!({}));
         let key = admin(&rt, &gateway, "GET", "/api/clients/default/key", json!({}));
@@ -147,6 +149,7 @@ fn upgrade_from_v01_and_survive_kills_while_saving() {
         assert!(!dir.join("config.json").exists() && dir.join("config.v1.json").exists());
     }
 
+    eprintln!("T config upgraded {:?}", t.elapsed());
     std::thread::scope(|scope| {
         for lane in 0..LANES {
             let (dir, old) = (dir.join(format!("lane{lane}")), &old);
@@ -173,6 +176,7 @@ fn kill_while_saving(lane: u64, dir: &Path, old: &str) {
             assert!(began.elapsed() < Duration::from_secs(30), "第 {kill} 次：子进程 30 秒都没存上");
             std::thread::sleep(Duration::from_millis(5));
         }
+        eprintln!("T config child saving {:?}", began.elapsed());
         std::thread::sleep(Duration::from_millis(kill * 37 % 150));
         child.kill().expect("kill");
         child.wait().expect("wait");

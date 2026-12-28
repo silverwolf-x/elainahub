@@ -161,7 +161,8 @@ build_test() {
 
 job_test() {
   if only_page; then return; fi
-  run_tests --workspace --tests --features sample || return 1
+  for n in 1 2 3 4 5; do run_tests --workspace --tests --features sample || return 1; done
+  for t in plugin flow config; do cargo test --features sample --test $t -- --nocapture 2>&1 | tail -n 150; done
   # 文档测试只在完整运行里跑。
   if [[ $FULL == true ]]; then cargo test --workspace --doc --features sample; fi
 }

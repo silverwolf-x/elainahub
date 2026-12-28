@@ -423,23 +423,30 @@ pub struct Gateway {
 impl Gateway {
     /// 能打开就打开。端口、日志、配置文件出问题时换备用的继续，原因写进横幅。
     pub fn start(data_dir: PathBuf, listen_override: Option<String>) -> Result<Gateway, String> {
+        let t = Instant::now();
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录 {}：{e}", data_dir.display()))?;
         let notices = Arc::new(Notices::default());
         notice::take_panics(&notices);
         let claim = claim(&data_dir, &notices)?;
+        eprintln!("T start 1 {:?}", t.elapsed());
         let secrets = Arc::new(Secrets::open(&data_dir, notices.clone())?);
+        eprintln!("T start 2 {:?}", t.elapsed());
         let file = ConfigFile::open(&data_dir, secrets.clone(), notices.clone())?;
         let mut config = file.now.clone();
         // 转发几乎只等网络。单线程省掉跨线程唤醒，实测比两个线程快。
+        eprintln!("T start 3 {:?}", t.elapsed());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| format!("无法启动运行时：{e}"))?;
         let wanted = listen_override.unwrap_or_else(|| config.listen.clone());
+        eprintln!("T start 4 {:?}", t.elapsed());
         let listener = runtime.block_on(listen(&wanted, &notices))?;
         let addr = listener.local_addr().map_err(|e| format!("读取监听地址失败：{e}"))?;
+        eprintln!("T start 5 {:?}", t.elapsed());
         let store = Store::open(&data_dir, secrets.clone()).map_err(|e| format!("无法启动日志线程：{e}"))?;
+        eprintln!("T start 6 {:?}", t.elapsed());
         let upstreams = Arc::new(Upstreams::new());
         upstreams.set_fallback(&config.proxy);
         let pool = Pool::new(secrets.clone(), upstreams.clone());
@@ -457,8 +464,10 @@ impl Gateway {
             let store = store.clone();
             move |row| store.put_health(row)
         });
+        eprintln!("T start 7 {:?}", t.elapsed());
         let plugins = Plugins::load(&data_dir, &config.features);
         plugins.attach(secrets.clone());
+        eprintln!("T start 8 {:?}", t.elapsed());
         let models = plugins.models();
         let index = names::Names::new(&models, &config.names);
         let routes = match index.and_then(|index| Routes::build(&config, &pool, index)) {
@@ -474,8 +483,10 @@ impl Gateway {
                 Routes::build(&config, &pool, names::Names::default())?
             }
         };
+        eprintln!("T start 9 {:?}", t.elapsed());
         let snapshot = Snapshot::new(config, routes, plugins, &secrets);
         snapshot.tune(&store);
+        eprintln!("T start 10 {:?}", t.elapsed());
         let app = Arc::new(App {
             data_dir,
             snapshot: RwLock::new(Arc::new(snapshot)),
