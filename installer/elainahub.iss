@@ -41,14 +41,13 @@ Source: "..\dist\app\elainahub.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\app\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\app\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\app\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\app\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 外部插件放进数据目录，装好后都没启用。文件换过之后，用过它的人要在插件页再确认一次。
 Source: "..\dist\app\data\plugins\*.dll"; DestDir: "{localappdata}\elainahub\plugins"; Flags: ignoreversion
 
-; 已经删掉的外部插件。留着的话，以前启用过的会继续运行。
+; 界面文件名带哈希，升级时先删旧的，不然越积越多。
 [InstallDelete]
-Type: files; Name: "{localappdata}\elainahub\plugins\ft-anchor.dll"
-Type: files; Name: "{localappdata}\elainahub\plugins\quota-forecast.dll"
-Type: files; Name: "{localappdata}\elainahub\plugins\replay.dll"
+Type: filesandordirs; Name: "{app}\ui"
 
 ; 托盘菜单里打开过“开机启动”就有这一项。
 [Registry]

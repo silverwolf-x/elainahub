@@ -281,7 +281,6 @@ struct Shared {
     /// 损坏后改名留存的旧库大小。
     set_aside: AtomicU64,
     db_bytes: AtomicU64,
-    legacy_bytes: AtomicU64,
     cleaning: AtomicBool,
 }
 
@@ -321,7 +320,6 @@ impl Store {
             restarts: AtomicU64::new(0),
             set_aside: AtomicU64::new(0),
             db_bytes: AtomicU64::new(0),
-            legacy_bytes: AtomicU64::new(0),
             cleaning: AtomicBool::new(false),
         });
         let mut writer = writer::Writer::new(shared.clone());
@@ -422,7 +420,7 @@ impl Store {
             dropped: s.details_lost.load(Relaxed),
             write_errors: s.write_errors.load(Relaxed),
             truncated_bytes: s.set_aside.load(Relaxed),
-            disk_bytes: s.db_bytes.load(Relaxed) + s.legacy_bytes.load(Relaxed),
+            disk_bytes: s.db_bytes.load(Relaxed),
         }
     }
 

@@ -3,9 +3,9 @@ name: ci
 # 线上只编译，测试在本机（.github/scripts/test-local.mjs）。每种事件最多跑一个任务。见 docs/ci.md。
 on:
   pull_request:
-    branches: [main]
+    branches: [dev, main]
   push:
-    branches: [main]
+    branches: [dev, main]
     tags: ["v*"]
     # 只有依赖或编译环境变了才重存缓存。标签推送不受路径过滤影响。
     paths: ["**/Cargo.toml", ".cargo/**", ".github/workflows/ci.yml", ".github/scripts/check.sh", ".github/scripts/toolchain.sh"]
@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
 
-# main 上的运行排队，后一个接着前一个存的缓存编。同一个 PR 的旧运行取消。
+# dev、main 上的运行各自排队，后一个接着前一个存的缓存编。同一个 PR 的旧运行取消。
 concurrency:
   group: ci-${{ github.event.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -46,21 +46,30 @@ jobs:
       REFRESH: ${{ inputs.refresh || false }}
       SAVE: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' }}
     steps:
-      # main 只收功能，规则见 AGENTS.md。
-      - name: Not only docs
+      # dev 和 main 只收功能，规则见 AGENTS.md。
+      - name: What changed
+        id: changes
         env:
           GH_TOKEN: ${{ github.token }}
           FILES: repos/${{ github.repository }}/pulls/${{ github.event.number }}/files
         run: |
           set -euo pipefail
-          gh api --paginate "$FILES" --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
+          gh api --paginate "$FILES" --jq '.[] | .filename, .previous_filename // empty' > "$RUNNER_TEMP/files.txt"
           if ! grep -qvE '^docs/|\.md$' "$RUNNER_TEMP/files.txt"; then
-            echo "::error::这个 PR 只改了文档。把它并进相关的功能 PR，不单独进 main。"
+            echo "::error::这个 PR 只改了文档。把它并进相关的功能 PR，不单独合并。"
             exit 1
           fi
+          # 只改 ui/ 和文档就不碰 Rust；改了 ui/ 或打包方法才打包界面。
+          rust=false
+          ui=false
+          if grep -qvE '^(ui|docs)/|\.md$' "$RUNNER_TEMP/files.txt"; then rust=true; fi
+          if grep -qE '^ui/|^\.github/(workflows/ci\.yml|scripts/ui\.sh)$' "$RUNNER_TEMP/files.txt"; then ui=true; fi
+          printf 'rust=%s\nui=%s\n' "$rust" "$ui" | tee -a "$GITHUB_OUTPUT"
+      # 下面的步骤别的任务也用，那里没有 changes，条件自然成立。
       # target/ 用绝对路径，恢复缓存和检出可以同时进行。
       - &cache
         name: Restore the last build
+        if: steps.changes.outputs.rust != 'false'
         id: cache
         background: true
         uses: actions/cache/restore@v6
@@ -72,6 +81,7 @@ jobs:
             D:\cargo\registry
       - &rust
         name: Restore the toolchain
+        if: steps.changes.outputs.rust != 'false'
         id: rust
         background: true
         uses: actions/cache/restore@v6
@@ -92,21 +102,43 @@ jobs:
         wait: [cache, rust]
       - &restore
         name: Prepare
+        if: steps.changes.outputs.rust != 'false'
         run: bash .github/scripts/check.sh restore
       - &build
         name: Compile
+        if: steps.changes.outputs.rust != 'false'
         run: bash .github/scripts/check.sh job_build
       - uses: actions/upload-artifact@v7
+        if: steps.changes.outputs.rust != 'false'
         with:
           name: build
           path: dist/build
           retention-days: 7
           overwrite: true
           if-no-files-found: error
+      # 官方的安装动作：取最新正式版，校验 sha256，自带缓存。
+      # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
+      - &nsh
+        name: Install NSH
+        if: steps.changes.outputs.ui != 'false'
+        uses: native-shell/setup-nsh@v1
+      - &ui
+        name: Package the UI
+        if: steps.changes.outputs.ui != 'false'
+        run: bash .github/scripts/ui.sh
+      - uses: actions/upload-artifact@v7
+        if: steps.changes.outputs.ui != 'false'
+        with:
+          name: ui
+          path: dist/ui
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
 
-  # 合并进 main 后，依赖或编译环境变了才跑：编一遍 PR 编的东西，存给之后的 PR 用。
+  # 合并进 dev 或 main 后，依赖或编译环境变了才跑：编一遍 PR 编的东西，存给之后的 PR 用。
+  # PR 只读得到自己目标分支和 main 的缓存，所以两边各存一份。刚从 main 开出来的 dev 不用再编。
   cache:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.refresh)
+    if: contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && (inputs.refresh || github.event_name == 'push' && !github.event.created)
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
@@ -176,6 +208,8 @@ jobs:
           jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
             tr -d '\r' > dist/external.txt
           test -s dist/external.txt
+      - *nsh
+      - *ui
       - *wait
       - *restore
       - name: Program
@@ -188,6 +222,7 @@ jobs:
         run: |
           set -euo pipefail
           cp target/x86_64-pc-windows-msvc/release/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
+          cp -r dist/ui dist/app/ui
           touch dist/app/portable.txt
           stat -c '%n: %s 字节' dist/app/elainahub.exe dist/app/data/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"
           export MSYS_NO_PATHCONV=1

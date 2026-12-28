@@ -1,0 +1,86 @@
+// 数字、金额、时间怎么写成文字。页面不自己拼数字。
+
+const group = (n: number, digits: number) => n.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const two = (n: number) => String(n).padStart(2, "0");
+
+export const count = (n: number) => group(Math.round(n), 0);
+
+/** 金额：越小留的位数越多，最多四位。 */
+export function money(n: number) {
+  if (n === 0) return "$0";
+  const size = Math.abs(n);
+  if (size < 0.0001) return "<$0.0001";
+  return (n < 0 ? "-$" : "$") + group(size, size >= 1 ? 2 : size >= 0.1 ? 3 : 4);
+}
+
+/** token 数：K、M、B。0.9995 让 999.95K 直接写成 1.00M。 */
+export function tokens(n: number) {
+  for (const [size, unit] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) {
+    if (n >= size * 0.9995) {
+      const value = n / size;
+      return value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2) + unit;
+    }
+  }
+  return String(Math.round(n));
+}
+
+export const price = (perMillion: number) => `$${perMillion.toFixed(2)}/M`;
+export const percent = (ratio: number, digits = 0) => `${(ratio * 100).toFixed(digits)}%`;
+export const speed = (n: number) => `${n.toFixed(n >= 100 ? 0 : 1)} t/s`;
+
+export function duration(ms: number) {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}m${two(seconds % 60)}s`;
+}
+
+function span(ms: number) {
+  const minutes = Math.floor(ms / 60000);
+  if (minutes < 1) return `${Math.max(1, Math.floor(ms / 1000))} 秒`;
+  if (minutes < 60) return `${minutes} 分钟`;
+  if (minutes < 2880) return `${Math.floor(minutes / 60)} 小时`;
+  return `${Math.floor(minutes / 1440)} 天`;
+}
+export const ago = (at: number, now = Date.now()) => (now - at < 5000 ? "刚刚" : `${span(now - at)}前`);
+export const until = (at: number, now = Date.now()) => (at <= now ? "已到" : `${span(at - now)}后`);
+export function clock(at: number) {
+  const day = new Date(at);
+  return `${two(day.getHours())}:${two(day.getMinutes())}:${two(day.getSeconds())}`;
+}
+export function date(at: number) {
+  const day = new Date(at);
+  return `${two(day.getMonth() + 1)}-${two(day.getDate())}`;
+}
+
+// 分档照 AxonHub 的默认值：缓存率 50/80/90/95，首字 3/5/10/20 秒，速度 10/20/60/100。
+const LEVEL = ["red", "yellow", "default", "blue", "green"] as const;
+const tier = (value: number, cuts: number[]) => LEVEL[cuts.filter((cut) => value >= cut).length];
+export const level = {
+  cache: (ratio: number) => tier(ratio * 100, [50, 80, 90, 95]),
+  speed: (value: number) => tier(value, [10, 20, 60, 100]),
+  first: (ms: number) => tier(-ms, [-20000, -10000, -5000, -3000]),
+};
+
+export type AmountKind = "money" | "price" | "tokens" | "count" | "time" | "percent" | "ratio" | "speed";
+const DIGITS: Record<AmountKind, number> = { money: 2, price: 4, tokens: 1, count: 0, time: 2, percent: 1, ratio: 2, speed: 0 };
+/** 数字拆成四段，竖着排时每段各占固定宽度。 */
+export interface AmountParts { sign: string; int: string; frac: string; unit: string }
+
+/** 同一列的小数位数固定，小数点和单位才在一条竖线上。time 收毫秒、写秒；percent 收 0 到 1。 */
+export function parts(kind: AmountKind, value: number, digits = DIGITS[kind]): AmountParts {
+  let n = Math.abs(value);
+  let unit = "";
+  if (kind === "time") { n /= 1000; unit = "s"; }
+  if (kind === "speed") unit = "t/s";
+  if (kind === "percent") { n *= 100; unit = "%"; }
+  if (kind === "tokens") {
+    for (const [size, name] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) if (n >= size * 0.9995) { n /= size; unit = name; break; }
+    if (!unit) digits = 0;
+  }
+  const least = 10 ** -digits;
+  const tiny = n > 0 && n < least && digits > 0;
+  const [int, frac] = group(tiny ? least : n, digits).split(".");
+  const mark = kind === "money" || kind === "price" ? "$" : kind === "ratio" ? "×" : "";
+  return { sign: (tiny ? "<" : value < 0 ? "-" : "") + mark, int, frac: frac ? `.${frac}` : "", unit };
+}

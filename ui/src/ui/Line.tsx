@@ -1,0 +1,109 @@
+import { type JSX, Text, View, type ViewRef } from "nsh";
+import { Button as Base } from "nsh/base";
+import { Icon, type IconName } from "./Icon";
+import { tip } from "./Tip";
+import { SOLID, TEXT, type Tone, WASH } from "./tokens";
+
+/** 一段文字，一行放不下就截断。 */
+export function Label(props: { text: string; tone?: Tone; size?: "xs" | "sm" | "base"; strong?: boolean; mono?: boolean; wrap?: boolean; grow?: boolean; tip?: string }) {
+  return <Text tooltip={tip(props.tip)} class={`min-w-0 tabular-nums ${props.wrap ? "" : "truncate"} ${props.grow ? "flex-1" : "shrink"} ${{ xs: "text-xs", sm: "text-sm", base: "text-base" }[props.size ?? "sm"]} ${props.strong ? "font-semibold" : ""} ${props.mono ? "font-mono" : ""} ${TEXT[props.tone ?? "default"]}`}>{props.text}</Text>;
+}
+
+/** 格子里能单独点的一小块。不占 Tab：同样的事在筛选框和抽屉里用键盘都能做。 */
+export function Tap(props: { label: string; onPress: () => void; fill?: boolean; end?: boolean; children?: JSX.Element }) {
+  return (
+    <Base focusable={false} accessibilityLabel={props.label} tooltip={tip(props.label)} onPress={() => props.onPress()}
+      class={`${props.fill ? `size-full justify-center px-2 hover:bg-muted ${props.end ? "items-end" : "items-start"}` : "min-w-0 shrink flex-row items-center gap-1 rounded-sm hover:opacity-70"} ${WASH}`}>
+      {props.children}
+    </Base>
+  );
+}
+
+/** 小图标加数字。chars 是数字占几个字，上下两行给一样的就对得齐。 */
+export function Metric(props: { icon: IconName; label: string; text: string | null; chars?: number; tone?: Tone; iconTone?: Tone }) {
+  return (
+    <View accessibilityLabel={`${props.label} ${props.text ?? "没有"}`} class={`shrink-0 flex-row items-center gap-0.75 ${props.text == null ? "opacity-0" : ""}`}>
+      <Icon name={props.icon} size="sm" tone={props.iconTone ?? "muted"} />
+      <Text class={`truncate text-right text-sm tabular-nums ${TEXT[props.tone ?? "default"]}`} style={props.chars ? { width: Math.ceil(props.chars * 7.2) + 1 } : {}}>{props.text ?? ""}</Text>
+    </View>
+  );
+}
+
+export interface StatItem { key: string; label: string; icon: IconName; value: string; tone?: Tone; note?: JSX.Element }
+/** 一排大数字。每格一样宽、一样高，数字怎么变版面都不动。 */
+export function Stats(props: { items: StatItem[]; columns: number }) {
+  return (
+    <View class="shrink-0 flex-row flex-wrap overflow-hidden rounded-lg border border-border bg-card">
+      <Each of={props.items} key={(one) => one.key}>
+        {(one, at) => (
+          <View class={`min-w-0 gap-0.5 py-2.5 ${props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`} style={{ width: `${100 / props.columns}%` }}>
+            <View class="h-4.5 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate text-xs text-muted-foreground">{one().label}</Text></View>
+            <Text class={`h-7 truncate font-semibold tabular-nums text-xl ${TEXT[one().tone ?? "default"]}`}>{one().value}</Text>
+            <View class="h-4.5 flex-row items-center gap-2 overflow-hidden">{one().note}</View>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+/** 一条分段的横条，各段按份量占宽。 */
+export function Segments(props: { label: string; parts: { key: string; size: number; tone: keyof typeof SOLID }[] }) {
+  return (
+    <View role="image" accessibilityLabel={props.label} class="h-2 flex-row gap-0.5 overflow-hidden rounded-full bg-track">
+      <Each of={props.parts} key={(one) => one.key}>{(one) => <View class={`h-full ${SOLID[one().tone]}`} style={{ flexGrow: one().size, flexBasis: 0 }} />}</Each>
+    </View>
+  );
+}
+
+/** 抽屉里的一段：小标题，下面是内容。tall 让最后一段也能滚到最上面。 */
+export function Section(props: { title: string; note?: string; actions?: JSX.Element; tall?: number; ref?: (view: ViewRef) => void; children?: JSX.Element }) {
+  return (
+    <View ref={(view: ViewRef) => props.ref?.(view)} class="gap-2.5" style={props.tall ? { minHeight: props.tall } : {}}>
+      <View class="min-h-8 flex-row items-center gap-2 border-b border-line">
+        <Text role="header" accessibilityLevel={3} class="text-xs font-semibold text-muted-foreground">{props.title}</Text>
+        <Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{props.note ?? ""}</Text>
+        {props.actions}
+      </View>
+      {props.children}
+    </View>
+  );
+}
+
+export interface Change { name: string; before: string | null; after: string | null }
+const kind = (one: Change) => (one.before == null ? "add" : one.after == null ? "gone" : one.before === one.after ? "same" : "changed");
+const CHANGE = {
+  changed: { word: "改", box: "bg-warning-soft", tone: "yellow" }, add: { word: "加", box: "bg-success-soft", tone: "green" },
+  gone: { word: "删", box: "bg-destructive-soft", tone: "red" }, same: { word: "", box: "", tone: "muted" },
+} as const;
+/** 两边对比：箭头左边是原来的，右边是后来的。左边空是加的，右边空是删的。 */
+export function Changes(props: { title: string; note: string; list: Change[]; empty: string }) {
+  const tally = () => (["changed", "add", "gone"] as const).map((one) => ({ word: CHANGE[one].word, tone: CHANGE[one].tone, count: props.list.filter((item) => kind(item) === one).length })).filter((one) => one.count);
+  return (
+    <View class="overflow-hidden rounded-lg border border-border">
+      <View class="h-8 flex-row items-center gap-2 border-b border-line bg-head px-2.5">
+        <Label text={props.title} size="xs" strong /><Label text={props.note} size="xs" tone="muted" grow />
+        <Each of={tally()} key={(one) => one.word}>{(one) => <Label text={`${one().count} ${one().word}`} size="xs" tone={one().tone} />}</Each>
+      </View>
+      <Each of={props.list} key={(one) => one.name}>
+        {(one) => {
+          const look = () => CHANGE[kind(one())];
+          return (
+            <View class={`flex-row gap-2 px-2.5 py-1 ${look().box}`}>
+              <View class="w-4"><Label text={look().word} size="xs" strong tone={look().tone} /></View>
+              <View class="w-36"><Label text={one().name} size="xs" mono tone={kind(one()) === "same" ? "muted" : "default"} tip={one().name} /></View>
+              <View class="min-w-0 flex-1 flex-row items-start gap-1.5">
+                <If when={kind(one()) !== "same"} else={<Label text={one().after ?? ""} size="xs" mono wrap grow tone="muted" />}>
+                  <If when={one().before != null}><Label text={one().before ?? ""} size="xs" mono wrap tone="muted" /></If>
+                  <View class="h-4.5 justify-center"><Icon name="to" size="xs" tone={look().tone} label={look().word} /></View>
+                  <If when={one().after != null}><Label text={one().after ?? ""} size="xs" mono wrap strong /></If>
+                </If>
+              </View>
+            </View>
+          );
+        }}
+      </Each>
+      <If when={!props.list.length}><View class="p-2.5"><Label text={props.empty} size="xs" tone="muted" /></View></If>
+    </View>
+  );
+}

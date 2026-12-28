@@ -1,0 +1,142 @@
+# 91 新界面要的后端功能
+
+讨论界面时定下的，按原型 `elainahub.html` 整理。先做界面定稿，再按 90 的次序实现。每项动手前单独写 plan。
+
+## 定下的规矩
+
+- 花费只按官方美元价算。上游倍率只展示，不进花费，不影响选路，也不用手填。
+- 没有权重，渠道也不分级。优先级只在渠道内部，给账号和 API Key 排先后，数字小的先用。
+- 几个渠道都有同一个模型时，按渠道列表的顺序，上面的先用。这是我们自己的决定，别家的拖动只改显示顺序。
+- 同一优先级里有几个账号时，按策略挑：轮询（默认）、随机、余量优先、最少并发。粘性会话单独开关，默认开。
+
+## 请求
+
+| 功能 | 现在 | 要做 |
+|---|---|---|
+| 进行中 | 请求结束、写进数据库后才通知网页（`src/store/writer.rs:1046-1054`） | 内存里记在途请求，推送开始、首字、进度、结束；结束时用同一个编号，网页原地替换 |
+| 流式 / WebSocket | 只有 HTTP 和流式（`src/types.rs:477` 的 `Transport` 只有 `Http`、`Sse`，记的是上游回包） | WebSocket 是连接，不是接口类型，也不是流式的第三个值。每条记录存 `client_transport`、`upstream_transport`（各为 http 或 ws）、连接编号、退回原因；一轮一条记录，各有用量、用时、花费，走 WebSocket 的一轮记为流式。工作量大，单独写 plan |
+| 请求头对比 | 四份都已分开存（`src/admin/query.rs:114-117`） | 不用改后端，网页自己比出改、加、删 |
+| 接口转换 | 转换已有，请求记录里看不到上游接口 | 记下上游实际用的接口，能按“已转换”筛选 |
+| 强度、档位 | 只在可关掉的 `ft-model-check` 里 | 写进请求表，要的和实发的都存 |
+| 列表 | 没有账号名，筛选项少 | 加账号名；按时间、类型、强度、档位、接口、账号筛选和排序；汇总跟着筛选走 |
+
+## 请求接口
+
+`GET /api/requests`。前端照这一节写类型。旧参数 `upstream`、`outcome` 和 `client` 表示密钥的旧意思都已去掉。
+
+参数都可以不写，写了的要同时满足：
+
+| 参数 | 意思 |
+|---|---|
+| `before`、`limit` | 只要编号比它小的；一页 1 到 1000 条，默认 100 |
+| `since`、`until` | 开始时间，Unix 毫秒。含 `since`，不含 `until`。按天筛就传当天的两个零点 |
+| `channel`、`account` | 编号，按最后一次尝试算 |
+| `model` | 客户端要的模型名，要完全一样 |
+| `client` | 客户端程序，同一行里的 `client` |
+| `key` | 访问密钥的编号，同一行里的 `key` |
+| `protocol` | 客户端用的接口：`chat`、`responses`、`messages`、`gemini` |
+| `stream` | `1` 或 `0` |
+| `effort` | 客户端要的强度；`unset` 是没有写的 |
+| `result` | `ok`、`error`、`empty`、`canceled`、`incomplete`。`error` 是一切没有成功的 |
+| `session` | 一行里的 `session` |
+| `origin` | `client`、`plugin`、`probe`、`hidden`、`test` |
+| `q` | 模型名或错误里含这一段，英文不分大小写 |
+| `stats` | `1` 时多返回 `stats` |
+
+返回 `{ items: Row[], stats?: Stats }`，新的在前。`/api/live` 推的 `request` 也是 `Row`。`GET /api/requests/{id}` 是 `Row` 加尝试、头和账单。
+
+```ts
+type Protocol = 'chat' | 'responses' | 'messages' | 'gemini';
+type Usage = { input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number };
+type Row = {
+  id: number; time_ms: number;
+  key: string;                         // 访问密钥编号，网关自己发的是 ''
+  client: string;                      // user-agent 里的程序名，如 claude-cli，没有写是 ''
+  protocol: Protocol; upstream_protocol: Protocol | null;  // 两个不同就是转换过
+  model: string; upstream_model: string;
+  reported_model: string; model_mismatch: boolean;
+  channel_id: number; channel: string; // 当时的名字。编号 0 是没有选出渠道，或渠道还没有保存
+  account_id: number; account: string;
+  stream: boolean;
+  transport: 'http' | 'sse' | null;    // 上游怎么回的。null 是没有收到响应头。WebSocket 还没有做
+  effort: string | null;               // 客户端要的。null 是不知道，'' 是没有写
+  effort_sent: string | null;          // 实际发出的，口径同上
+  tier: string | null;                 // 客户端要的档位，口径同上
+  tier_used: string | null;            // 上游回报的档位，null 是没有回报
+  session: string | null;              // 客户端没有带编号就是 null，页面写“没有会话”
+  result: 'ok' | 'error' | 'empty' | 'canceled' | 'incomplete';
+  status: number; attempts: number; aborted: boolean; error: string;
+  gw_us: number; ttft_ms: number | null; duration_ms: number;
+  usage: Usage;
+  origin: 'client' | 'plugin' | 'probe' | 'hidden' | 'test'; plugin: string; replay_of: number | null;
+  cost_usd: number | null; cost_state: 'ok' | 'partial' | 'unpriced' | 'unknown' | 'off'; cost_pending: boolean;
+};
+type Stats = {                         // 全部符合条件的，不看 before 和 limit
+  count: number; failed: number; usage: Usage;
+  cache_rate: number | null;           // 0 到 1：缓存读 ÷（输入 + 缓存读 + 缓存写）
+  cost_usd: number | null;             // 算得出的加起来。一次都没算出来或没有开计价是 null
+  cost_unknown: number | null;         // 该计价却没有价钱的请求数。没有开计价是 null
+  ttft_ms: number | null; duration_ms: number | null;  // 平均
+  first_ms: number | null; last_ms: number | null;     // 最早、最晚一条的开始时间
+  account_changes: number | null;      // 只在按 session 筛时有：相邻两条换账号的次数
+};
+```
+
+- 强度只认明写的词。用思考预算（`budget_tokens`、`thinkingBudget`）的，`effort` 是 `''`。
+- 会话按这个顺序认，先有先用：`AH-Trace-Id`、`X-Claude-Code-Session-Id`、`Session-Id`、`Session_id`、`x-codex-turn-metadata` 的 `session_id`、OpenCode 的 `x-opencode-session` 和 `x-session-affinity`、正文 `metadata.user_id`、`prompt_cache_key`。都没有才用开头几句算一个，只用来选账号，不存也不显示。OpenCode 的两个头名凭记忆写，没有核对它的源码。
+- 复杂度：渠道、账号、密钥、模型、会话、失败的结果各有索引，单独用是 O(log n + limit)。其余条件在时间范围里往回扫。合计是一条汇总查询，O(k log n)，k 是扫到的行数。
+- 库只有一份建表语句，版本记在 `PRAGMA user_version`。版本不同的库改名成 `telemetry.时间.old` 留着，另建新的，并在界面提示一句。
+
+## 会话
+
+请求页加一列“会话”。点一下，表里只剩这个会话的全部请求，上面的统计只算它，并实时更新。不另做会话页。
+
+| 功能 | 现在 | 要做 |
+|---|---|---|
+| **认出会话（先修）** | `plugins/agent-codex/src/lib.rs` 先看是不是 Codex 客户端，不是就直接退出，头里有会话编号也不读。pi、T3、zed 都漏掉，只能退到正文里的缓存键，或用开头几句话算出来（`src/scan.rs` 的 `session`），同一句开头的两场对话会被当成一场 | 不管什么客户端，只认下游请求自己带的会话头，按顺序认：`AH-Trace-Id`、`X-Claude-Code-Session-Id`、`Session-Id` / `Session_id`、`x-codex-turn-metadata` 里的 `session_id`、OpenCode 的会话头、正文 `metadata.user_id`、缓存键；都没有才算开头几句。放进主程序，不靠可关掉的插件。粘性会话用同一个编号，所以它也跟着修好 |
+| 汇总 | 每条请求只存了会话编号（`src/types.rs:472` 的 `request.session`），没有索引 | 加索引；第几轮、起止时间、用量、花费、缓存率、换过几次账号由数据库算；会话有新请求时推送增量 |
+| 筛选 | 不能按会话筛 | 能按会话筛，并且不受上面的时间范围限制 |
+
+**不加自己的头。** 发给上游的请求和回给客户端的响应里都没有我们自己的头。会话只读下游带来的头，同协议时原样透传，不改名、不补造；没带就不往上游加。`x-elaina-key` 只用来收网关密钥，入口处取走，不发给上游。
+
+依据是本机 AxonHub 的真实记录，只读，只看编号和数量：21,341 条请求里 20,939 条带会话编号，共 410 场对话。中位数 8 轮，九成在 97 轮以内，最长 2,258 轮；34 场换过渠道。最常用的客户端是 pi（9,524 条），其中 9,499 条有编号。AxonHub 的设置只从头里取，加上 Claude Code 的 `metadata.user_id`，所以 pi 的编号来自请求头。它没有保存头的内容，具体是哪个头名没有直接看到，最可能是 `Session_id`。
+
+## 渠道和账号
+
+| 功能 | 要做 |
+|---|---|
+| 调度 | 去掉权重，迁移旧配置；先按优先级分组，再套策略；加随机；粘性会话时长可设 |
+| 看和改凭据 | 单个账号取明文、写回表单或 JSON、导出。要管理密码，不缓存，记谁在何时看过，不记内容 |
+| 地址补全 | 带不带 `https://`、`/v1`、完整端点都认。本机和内网先试 http。规则在 `src/discover.rs` 和 `src/config/read.rs:214` 两处一起改 |
+| Claude | 浏览器登录、长期 OAuth 令牌、API Key、企业网关四种；按前缀识别，能粘整段 settings.json；管理密钥拒收并说明原因 |
+| Codex | 补设备码登录、多行 refresh_token、逐条导入结果；WebSocket、服务档位、图片工具三个开关 |
+| 默认测试 | 模型指纹（lm-detector，MIT）和隐藏提示词，一次测完，推送进度，存历史 |
+| 倍率 | sub2api 用密钥读 `/v1/sub2api/billing`；new-api 用密钥读 `/api/log/token`；读不到用账单核对实测；都没有就写“倍率未知”和原因 |
+| 接口转换 | 每个渠道按客户端接口设：自动、原样、转成某个接口、不接。默认自动 |
+| 全局默认值 | 代理、超时、尝试次数、自动停用、策略、粘性会话；渠道能单独改，也能恢复 |
+
+## 模型
+
+自动拆分强度，默认开，参考 AxonHub 的“自动推理强度”。`gemini-3.6-flash-high` 认成 `gemini-3.6-flash` 加 `high`；反过来，要 `high` 时换成上游带后缀的名字。只有去掉后缀剩下的是已知模型才拆，`qwen4-max` 这类真名不拆。拆错了能手动改回。
+
+## 数据占用
+
+总大小已有（`src/store.rs:414`）。要补各部分的大小：请求记录、请求头、正文、日志、缓存、备份，以及分别清理。
+
+## 站点导入
+
+识别 new-api 和 sub2api，登录，列分组、倍率和模型，列出或创建密钥，每个分组存成普通渠道。同步时上游删掉的只停用，不删。遇到验证码或两步验证就提示改用令牌，不绕过。
+
+## 看板
+
+按天和按小时的分模型用量、上一时段对比、接入密钥维度、53 周每日花费。用量现在保留多久还没核对。
+
+## 检查更新
+
+点一下就现查，几个来源同时问，走代理和直连两路，总共不超过 8 秒，最新的版本为准。下载能续传，校验签名。需要用户生成一对签名密钥，私钥放进仓库的 Actions secret。大陆直连哪个来源能通，没有验证。
+
+## 没核实
+
+- 倍率和站点接口只读过各家源码，没有连过真实站点。
+- WebSocket 的上游行为只看过 AxonHub 等项目的代码。
+- 任务栏面板的新样子用现有画法能不能做到，没有试过。

@@ -144,7 +144,7 @@ pub(crate) async fn forward(
         stream: path.ends_with(":streamGenerateContent"),
         path,
         model: String::new(),
-        facts: Default::default(),
+        facts: scan::header_facts(&headers, &app.secrets),
         complete: false,
         body_bytes: 0,
         headers,
@@ -276,7 +276,10 @@ fn note(req: &mut RequestState, upload: &Upload, app: &App) {
     upload.scan(|scan| {
         req.stream |= scan.stream();
         if req.complete {
-            req.facts = scan.facts(&app.secrets);
+            let given = std::mem::replace(&mut req.facts, scan.facts(&app.secrets));
+            if given.session_known {
+                (req.facts.session, req.facts.session_known) = (given.session, true);
+            }
         }
     });
 }
@@ -1032,6 +1035,8 @@ impl Flow<'_> {
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole };
                 match converter.open(&opening) {
                     Ok((body, conversion)) => {
+                        let seq = self.log.this().seq;
+                        self.log.record().efforts.push((seq, scan::effort(&body)));
                         let path = if same { path } else { native_path(target, model, stream) };
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
                         return Ok((path, body.into(), Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));

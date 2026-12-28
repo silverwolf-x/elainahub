@@ -6,12 +6,13 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 
 | 触发 | 任务 | 做什么 |
 |---|---|---|
-| 发往 main 的 PR | `guard` | 只改了文档就失败。编测试程序、`sample.dll` 和开发版主程序，传产物 `build`（留 7 天） |
-| 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml`、`check.sh` 或 `toolchain.sh` | `cache` | 编同样的东西，存缓存，删旧的 |
+| 发往 `dev` 或 main 的 PR | `guard` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
+| 合并进 `dev` 或 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml`、`check.sh` 或 `toolchain.sh` | `cache` | 编同样的东西，存缓存，删旧的 |
 | 手动，在 main 上，`-f refresh=true` | `cache` | 换成最新的工具链和依赖，从头编后存缓存 |
-| 标签 `v*` | `release` | 核对标签、版本和发布说明，从头编发布版主程序和外部插件 DLL，打便携包和安装包，建成草稿 Release |
+| 标签 `v*` | `release` | 核对标签、版本和发布说明，打包界面，从头编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
 - main 的分支规则要求名叫 `guard` 的检查通过，所以它不能改名，也不能加路径过滤。PR 的最后一个提交不要写 `[skip ci]`。
+- `guard` 按 PR 改到的文件分流：只改 `ui/` 和文档时不恢复 Rust 缓存、不跑 cargo；改了 `ui/`、`ci.yml` 或 `ui.sh` 才打包界面（`ui.sh`：`nsh check`、`build`、`test`、`package --target web`，打包时 `CARGO=none`）。NSH 用官方的 `native-shell/setup-nsh` 装最新正式版。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
 
 ## 本机测试
@@ -20,7 +21,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 ```
 
-它下载那次运行的 `build` 产物到 `tmp/local-运行号`，每个测试单独一个进程、一个接一个跑，和该提交源码里的 `#[test]` 对名字，有失败或漏跑就退出 1。不启动主程序，`LOCALAPPDATA`、`TEMP` 等都指进这个目录。全部通过才合并。
+它下载那次运行的 `build` 产物到 `tmp/local-运行号`，`ui` 产物放进其中的 `ui/`；缺哪一半会说明（没有 `build` 就不跑测试）。然后每个测试单独一个进程、一个接一个跑，和该提交源码里的 `#[test]` 对名字，有失败或漏跑就退出 1。不启动主程序，`LOCALAPPDATA`、`TEMP` 等都指进这个目录。全部通过才合并。
 
 - `tests/` 里的测试并在库的测试程序里（`src/lib.rs` 末尾），加文件要在那里登记。
 - 没有单元测试的目标在清单里写 `test = false`、`bench = false`，往里加 `#[test]` 时编译会失败。

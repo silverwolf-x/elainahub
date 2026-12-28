@@ -92,8 +92,6 @@ pub struct RequestView {
     pub attempts: u8,
     pub stream: bool,
     pub aborted: bool,
-    /// `aborted` 里的这一种：上游回到一半断了，不是客户端取消的。
-    pub incomplete: bool,
     pub gw_us: u32,
     /// 首字用了多久。没等到内容时为空。
     pub ttft_ms: Option<u32>,
@@ -107,7 +105,29 @@ pub struct RequestView {
     /// 重放的是哪个请求。
     pub replay_of: Option<u64>,
     /// 用的哪个访问密钥。网关自己发的是空的。
+    pub key: String,
+    /// 客户端程序，取自 `user-agent`，去掉版本。没有写时为空。
     pub client: String,
+    /// `ok`、`empty`、`error`、`canceled`、`incomplete`。
+    pub result: &'static str,
+    /// 最后一次尝试的渠道和账号。0 表示没有选出来，或渠道还没有保存。
+    pub channel_id: u32,
+    pub account_id: u32,
+    /// 当时的账号名。
+    pub account: String,
+    /// 最后一次尝试发出的模型名和接口。没有发给任何上游时为空。
+    pub upstream_model: String,
+    pub upstream_protocol: Option<Protocol>,
+    /// 上游怎么回的。没有收到响应头时为空。
+    pub transport: Option<Transport>,
+    /// 下面几项 `None` 是不知道，空串是客户端没有写。
+    pub effort: Option<String>,
+    pub effort_sent: Option<String>,
+    pub tier: Option<String>,
+    /// 上游回报的档位。没有回报时为空。
+    pub tier_used: Option<String>,
+    /// 客户端自己带来的会话编号的 HMAC，十六进制。用开头几句话算出来的不给。
+    pub session: Option<String>,
     /// 官方价折合多少美元，由 `cost` 填。没算出来时为空。
     pub cost_usd: Option<f64>,
     pub cost_state: CostState,
@@ -470,6 +490,8 @@ pub struct ReqFacts {
     pub top_p: Option<f64>,
     /// 0 表示不知道。
     pub session: u64,
+    /// 编号是客户端自己带来的。否则是用开头几句话算的，只用来选账号。
+    pub session_known: bool,
     /// 正文前 4 KiB 的 HMAC 前 64 位。不足 4 KiB 为 0。
     pub prefix: u64,
 }
@@ -745,6 +767,8 @@ pub struct RequestRecord {
     pub body: Vec<Bytes>,
     /// 失败时的上游错误正文，至多 64 KiB。
     pub error_body: Bytes,
+    /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
+    pub efforts: Vec<(u8, Option<Box<str>>)>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -766,6 +790,7 @@ impl RequestRecord {
             error: String::new(),
             body: Vec::new(),
             error_body: Bytes::new(),
+            efforts: Vec::new(),
             plugins,
         }
     }
@@ -807,13 +832,58 @@ pub struct RequestFilter {
     pub before: Option<u64>,
     pub channel: Option<u32>,
     pub account: Option<u32>,
+    /// 客户端程序。
     pub client: Option<String>,
-    /// 客户端要的模型名里含这一段就算，不分大小写（只折叠英文字母）。
+    /// 客户端要的模型名，要完全一样。
     pub model: Option<String>,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: Option<u8>,
     /// 谁发的，写法同 `Origin::name`。
     pub origin: Option<String>,
+}
+
+/// 请求页的全部筛选条件，都要满足。
+#[derive(Clone, Default, Debug)]
+pub struct RequestQuery {
+    pub page: RequestFilter,
+    /// 从这个 Unix 毫秒起，含。
+    pub since: Option<i64>,
+    /// 到这个 Unix 毫秒止，不含。
+    pub until: Option<i64>,
+    /// 客户端用的接口。
+    pub protocol: Option<Protocol>,
+    pub stream: Option<bool>,
+    /// 空串是客户端没有写强度的。
+    pub effort: Option<String>,
+    pub session: Option<u64>,
+    /// 访问密钥的编号。
+    pub key: Option<String>,
+    /// 模型名或错误里含这一段就算，不分大小写（只折叠英文字母）。
+    pub q: Option<String>,
+    /// 只要没有成功的，不管是哪一种。
+    pub failed: bool,
+}
+
+/// 符合条件的全部请求的合计，不受翻页影响。
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct RequestTotals {
+    pub count: u64,
+    /// 口径和小时汇总的 `errors` 相同。
+    pub failed: u64,
+    pub usage: Usage,
+    /// 缓存读占全部输入的比例，0 到 1。没有输入时为空。
+    pub cache_rate: Option<f64>,
+    /// 算得出的那些加起来。一次都没算出来，或没有开计价时为空。
+    pub cost_usd: Option<f64>,
+    /// 该计价却没有价钱的请求数。没有开计价时为空。
+    pub cost_unknown: Option<u64>,
+    pub ttft_ms: Option<u32>,
+    pub duration_ms: Option<u32>,
+    /// 最早和最晚一条的开始时间。
+    pub first_ms: Option<i64>,
+    pub last_ms: Option<i64>,
+    /// 相邻两条换了账号的次数。只在按会话筛时有。
+    pub account_changes: Option<u64>,
 }
 
 /// 一条请求的全部记录。插件写的数据由各自的视图给出。
@@ -830,8 +900,6 @@ pub struct RequestDetail {
     pub class: u8,
     /// 编号见 `elaina_plugin::outcome`。
     pub outcome: u8,
-    /// 会话的 HMAC，十六进制。空串表示不知道。
-    pub session: String,
     pub body_bytes: u64,
     /// 跳过的账号和原因。
     pub skipped: Vec<(u32, String)>,
@@ -939,9 +1007,7 @@ pub struct StorageView {
     /// 最近一次出过的问题，已经恢复也留着。
     pub last_error: String,
     pub last_error_ms: i64,
-    /// 数据库和 v0.1 旧日志的大小。
     pub disk_bytes: u64,
-    pub legacy_bytes: u64,
     pub limit_bytes: u64,
     /// 下面两个时间读不出来的原因。空串表示正常。
     pub times_error: String,

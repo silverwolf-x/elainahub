@@ -1,0 +1,28 @@
+.pl-page{display:flex;flex-direction:column;gap:12px}
+.pl-bar{flex-wrap:wrap;gap:8px}
+.pl-table{padding:0;overflow:hidden;container-type:inline-size}
+.pl-h{display:flex;gap:8px;align-items:center;font-size:var(--fs-s);font-weight:600;margin:0;padding:0 var(--pad);height:32px;background:var(--head);border-top:1px solid var(--line2)}
+.pl-row{display:grid;grid-template-columns:216px minmax(0,2fr) minmax(0,1.3fr) 176px minmax(0,1.1fr) 120px;column-gap:clamp(12px,1.15vw,28px);align-items:center;min-height:60px;padding:6px var(--pad);border-top:1px solid var(--line2);font-size:var(--fs);line-height:18px}
+.pl-row>*{min-width:0;overflow-wrap:anywhere}
+.pl-name{display:flex;gap:10px;align-items:center}
+.pl-name>div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.pl-sub{display:flex;gap:6px;align-items:center;min-width:0}
+.pl-adv{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
+.pl-sub .mono,.pl-adv .dim,.pl-where{font-size:var(--fs-s)}
+.pl-ic{display:grid;place-items:center;width:28px;height:28px;flex:none;border-radius:7px;background:var(--soft)}
+.pl-where{display:flex;gap:4px;align-items:center;margin-top:2px}
+.pl-label{display:none}
+.pl-row.pl-head{min-height:36px;padding-block:0;border-top:0;background:var(--head);font-size:var(--fs-s);color:var(--dim)}
+.pl-marks{display:flex;gap:4px;align-items:center;flex-wrap:wrap}.pl-marks>.pill:first-child,.pl-adv>.pill:first-child{margin-left:-7px}
+.pl-act{display:grid;grid-template-columns:44px 32px 32px;gap:6px;justify-content:end;align-items:center}
+.pl-slot{display:flex;justify-content:center;align-items:center;min-height:28px}
+.pl-head>div:last-child{justify-self:end;width:120px;padding-left:6px}
+.pl-src{flex:none;font-size:11px;line-height:15px;padding:0 6px;border-radius:8px;background:var(--soft);color:var(--dim);white-space:nowrap}
+.pl-row.off .pl-name,.pl-row.off .pl-use{opacity:.6}
+.pl-form{gap:14px}
+@container (max-width:900px){
+.pl-row.pl-head{display:none}
+.pl-row{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:'name act' 'use use' 'off off' 'marks marks' 'adv adv';gap:6px 10px}
+.pl-name{grid-area:name}.pl-act{grid-area:act}.pl-use{grid-area:use}.pl-off{grid-area:off}.pl-marks{grid-area:marks;flex-direction:row;flex-wrap:wrap}.pl-adv{grid-area:adv;flex-direction:row;align-items:center;gap:8px}
+.pl-label{display:inline;color:var(--dim);margin-right:6px}
+}

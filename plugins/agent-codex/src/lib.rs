@@ -1,6 +1,6 @@
-//! 认出 Codex：会话、请求类别和模型目录的形状。规则见 docs/plans/10-agents.md。
+//! 认出 Codex：请求类别和模型目录的形状。会话由主程序读，不管是什么客户端。规则见 docs/plans/10-agents.md。
 //!
-//! 每个请求通常查 3 到 4 次头，至多 7 次。时间 O(元数据长度)，元数据不超过 8 KB；不分配。
+//! 每个请求至多查 4 次头。时间 O(元数据长度)，元数据不超过 8 KB；不分配。
 use elaina_plugin::{Host, Out, Plugin, RequestView, agent, class, hook, operation, plugin};
 use serde_json::{Value as Json, json};
 
@@ -80,16 +80,6 @@ impl Plugin for Codex {
             _ => class::UNKNOWN,
         };
         out.identity(agent::CODEX, class);
-        // 上游的缓存按会话分，子线程和主线程共用一份，所以先看会话再看线程。新版的头名用连字符。
-        let session = ["session-id", "session_id"]
-            .into_iter()
-            .find_map(header)
-            .or_else(|| field(metadata, "\"session_id\":\""))
-            .or_else(|| ["thread-id", "thread_id"].into_iter().find_map(header))
-            .or_else(|| field(metadata, "\"thread_id\":\""));
-        if let Some(session) = session {
-            out.session(session);
-        }
         Ok(())
     }
 }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use elaina_plugin::outcome;
 
 use super::clean::Cleaner;
+use super::query::result_name;
 use super::{DAY_MS, HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock, owed};
 use crate::cost::{self, CostState};
 use crate::now_ms;
@@ -41,23 +42,36 @@ const VOLATILE: [&str; 8] =
     ["date", "age", "etag", "expires", "last-modified", "content-length", "cf-ray", "traceparent"];
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
-/// 第 n 项把核心表从版本 n 升到 n + 1。只增不改。
-const SCHEMA: [&str; 6] = [
-    "
+/// 表的版本。改了 `SCHEMA` 就加一：版本不同的库改名留存，另建新的，不升级。
+const VERSION: i64 = 1;
+/// 库的版本不同。只在程序里用，SQLite 没有这个编号。
+const OTHER_VERSION: i32 = -1;
+
+/// `request` 里渠道和账号的名字是当时的。`key` 是访问密钥，`client` 是客户端程序。
+/// `session` 只存客户端自己带来的编号。强度和档位 NULL 是不知道，空串是没有写。
+/// `origin` 见 `Origin::name`，`plugin` 和 `replay_of` 只有插件代发的才有。
+/// 索引末尾自带 id，同一个值里就是按时间排的。`unbilled` 见 `owed.rs`。
+const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE request (
   id INTEGER PRIMARY KEY,
   duration_ms INTEGER NOT NULL, ttft_ms INTEGER, gw_us INTEGER NOT NULL,
-  client TEXT NOT NULL, protocol INTEGER NOT NULL, operation INTEGER NOT NULL,
+  key TEXT NOT NULL, client TEXT NOT NULL, protocol INTEGER NOT NULL, operation INTEGER NOT NULL,
   agent INTEGER NOT NULL, class INTEGER NOT NULL, session INTEGER,
   stream INTEGER NOT NULL, status INTEGER NOT NULL, outcome INTEGER NOT NULL,
   model TEXT NOT NULL, reported TEXT, mismatch INTEGER NOT NULL,
-  channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, attempts INTEGER NOT NULL,
-  body_bytes INTEGER NOT NULL, error TEXT, skipped TEXT,
+  channel_id INTEGER NOT NULL, channel TEXT NOT NULL, account_id INTEGER NOT NULL, account TEXT NOT NULL,
+  attempts INTEGER NOT NULL, body_bytes INTEGER NOT NULL, error TEXT, skipped TEXT,
+  effort TEXT, effort_sent TEXT, tier TEXT, tier_used TEXT, transport INTEGER,
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
-  usage_state INTEGER NOT NULL);
-CREATE INDEX request_err ON request (id) WHERE outcome <> 0;
+  usage_state INTEGER NOT NULL, origin TEXT NOT NULL, plugin TEXT, replay_of INTEGER);
+CREATE INDEX request_outcome ON request (outcome) WHERE outcome <> 0;
+CREATE INDEX request_channel ON request (channel_id);
+CREATE INDEX request_account ON request (account_id);
+CREATE INDEX request_key ON request (key);
+CREATE INDEX request_model ON request (model);
+CREATE INDEX request_session ON request (session) WHERE session IS NOT NULL;
 CREATE TABLE attempt (
   request_id INTEGER NOT NULL, seq INTEGER NOT NULL,
   channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, model_sent TEXT NOT NULL,
@@ -65,7 +79,7 @@ CREATE TABLE attempt (
   duration_ms INTEGER NOT NULL, ttft_ms INTEGER, body_bytes INTEGER NOT NULL,
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
-  usage_state INTEGER NOT NULL,
+  usage_state INTEGER NOT NULL, protocol INTEGER NOT NULL, official TEXT,
   PRIMARY KEY (request_id, seq)) WITHOUT ROWID;
 CREATE TABLE header_pair (id INTEGER PRIMARY KEY, name TEXT NOT NULL, value TEXT);
 CREATE TABLE headers (key INTEGER PRIMARY KEY, req BLOB, res BLOB, stream BLOB);
@@ -91,36 +105,12 @@ CREATE TABLE ft_findings (
   sample_request INTEGER, sample_seq INTEGER, dedup_key TEXT NOT NULL,
   UNIQUE (detector, version, dedup_key));
 CREATE INDEX ft_findings_sample ON ft_findings (sample_request) WHERE sample_request IS NOT NULL;
-",
-    // 按结果翻页：每种失败各自倒着走，翻一页只读一页。
-    "
-ALTER TABLE attempt ADD COLUMN protocol INTEGER;
-DROP INDEX request_err;
-CREATE INDEX request_outcome ON request (outcome, id) WHERE outcome <> 0;
-",
-    // 插件代发的请求：哪个插件，重放的是哪个请求。客户端发来的两列都是空的。
-    "
-ALTER TABLE request ADD COLUMN plugin TEXT;
-ALTER TABLE request ADD COLUMN replay_of INTEGER;
-",
-    // 谁发的，客户端发来的和旧记录是空的。渠道还没保存时没有编号，记下主机名。
-    "
-ALTER TABLE request ADD COLUMN origin TEXT;
-ALTER TABLE request ADD COLUMN host TEXT;
-",
-    // 发出的模型名归到的官方名。没有归类和旧记录是空的。
-    "
-ALTER TABLE attempt ADD COLUMN official TEXT;
-",
-    // 花费没算成的尝试，见 `owed.rs`。
-    "
 CREATE TABLE unbilled (
   id INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL, request_id INTEGER, seq INTEGER NOT NULL,
   channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, model TEXT NOT NULL, client TEXT NOT NULL,
   n INTEGER NOT NULL, detail TEXT NOT NULL);
 CREATE INDEX unbilled_request ON unbilled (request_id);
-",
-];
+";
 
 /// 请求编号的高位就是开始时间。
 pub(super) fn id_at(ms: i64) -> i64 {
@@ -144,6 +134,11 @@ fn nonempty(text: &str) -> Value<'_> {
     if text.is_empty() { Value::Null } else { Value::Text(text) }
 }
 
+/// 空串要照样存，它和不知道不是一回事。
+fn known(text: &Option<String>) -> Value<'_> {
+    text.as_deref().map_or(Value::Null, Value::Text)
+}
+
 fn blob(bytes: &[u8]) -> Value<'_> {
     if bytes.is_empty() { Value::Null } else { Value::Blob(bytes) }
 }
@@ -160,37 +155,26 @@ pub(super) fn state_code(state: UsageState) -> i64 {
     }
 }
 
-fn migrate(db: &Db) -> Result<(), DbError> {
-    db.exec(
-        "CREATE TABLE IF NOT EXISTS module_schema (module TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID",
-    )?;
-    let have = db.int("SELECT version FROM module_schema WHERE module = 'core'", &[])?;
-    let steps = usize::try_from(have).ok().and_then(|n| SCHEMA.get(n..));
-    let Some(steps) = steps else {
-        return Err(DbError::new(1, format!("{} 来自更新的版本，请升级 elainahub", super::FILE)));
-    };
-    if steps.is_empty() {
-        return Ok(());
-    }
-    db.transaction(|tx| {
-        steps.iter().try_for_each(|step| tx.exec(step))?;
-        if have == 0 {
-            tx.run("INSERT INTO meta VALUES ('created_ms', ?1)", &[Value::Int(now_ms())])?;
-        }
-        let version = Value::Int(SCHEMA.len() as i64);
-        tx.run("INSERT OR REPLACE INTO module_schema VALUES ('core', ?1)", &[version])
-    })
-}
-
 fn open(path: &Path) -> Result<Db, DbError> {
     let db = Db::open(path, false)?;
     db.busy_timeout(BUSY_WAIT)?;
+    let version = db.int("PRAGMA user_version", &[])?;
+    let empty = version == 0 && db.int("SELECT count(*) FROM sqlite_master", &[])? == 0;
+    if version != VERSION && !empty {
+        return Err(DbError::new(OTHER_VERSION, format!("{} 是别的版本建的", super::FILE)));
+    }
     // auto_vacuum 只在建第一张表之前有效。
     db.exec(
         "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
          PRAGMA journal_size_limit = 4194304; PRAGMA cache_size = -1024",
     )?;
-    migrate(&db)?;
+    if empty {
+        db.transaction(|tx| {
+            tx.exec(SCHEMA)?;
+            tx.exec(&format!("PRAGMA user_version = {VERSION}"))?;
+            tx.run("INSERT INTO meta VALUES ('created_ms', ?1)", &[Value::Int(now_ms())])
+        })?;
+    }
     Ok(db)
 }
 
@@ -322,6 +306,7 @@ fn reported(t: &ParsedTry) -> (&str, bool) {
 fn summary(p: &Parsed) -> RequestView {
     let last = p.tries.last();
     let (reported_model, model_mismatch) = last.map(reported).unwrap_or_default();
+    let told = |v: Option<&str>| v.map(str::to_owned).or_else(|| p.complete.then(String::new));
     RequestView {
         id: p.id,
         time_ms: p.time_ms,
@@ -334,7 +319,6 @@ fn summary(p: &Parsed) -> RequestView {
         attempts: u8::try_from(p.tries.len()).unwrap_or(u8::MAX),
         stream: p.stream,
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
-        incomplete: p.outcome == outcome::INCOMPLETE,
         gw_us: p.gw_us,
         ttft_ms: last.and_then(|t| t.facts.ttft_ms),
         duration_ms: p.duration_ms,
@@ -343,7 +327,20 @@ fn summary(p: &Parsed) -> RequestView {
         origin: p.origin.name().into(),
         plugin: p.origin.plugin().0.to_owned(),
         replay_of: p.origin.plugin().1,
-        client: p.client.as_ref().to_owned(),
+        key: p.client.as_ref().to_owned(),
+        client: p.app.clone(),
+        result: result_name(p.outcome),
+        channel_id: p.channel_id,
+        account_id: p.account_id,
+        account: last.map(|t| t.account.as_ref().to_owned()).unwrap_or_default(),
+        upstream_model: last.map(|t| t.facts.model_sent.clone()).unwrap_or_default(),
+        upstream_protocol: last.map(|t| t.protocol),
+        transport: last.filter(|t| t.status != 0).map(|t| t.facts.transport),
+        effort: told(p.facts.effort.as_deref()),
+        effort_sent: last.and_then(|t| told(t.facts.effort_sent.as_deref())),
+        tier: told(p.facts.tier.as_deref()),
+        tier_used: last.and_then(|t| t.facts.tier_reported.clone()),
+        session: p.facts.session_known.then(|| format!("{:016x}", p.facts.session)),
         cost_usd: None,
         cost_state: CostState::Off,
         cost_pending: false,
@@ -400,6 +397,8 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) ->
         duration_ms: 0,
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
+        complete: false,
+        app: String::new(),
         tries: Vec::new(),
         skipped: Vec::new(),
         error: String::new(),
@@ -427,7 +426,7 @@ impl<'a> Inserts<'a> {
         Ok(Inserts {
             request: tx.cached(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40)",
             )?,
             attempt: tx.cached(
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
@@ -448,12 +447,13 @@ impl<'a> Inserts<'a> {
             maybe(p.tries.last().and_then(|t| t.facts.ttft_ms)),
             Value::Int(p.gw_us.into()),
             Value::Text(&p.client),
+            Value::Text(&p.app),
             Value::Int(p.protocol as i64),
             Value::Int(p.operation.into()),
             Value::Int(p.agent.into()),
             Value::Int(p.class.into()),
             // 位模式不变，读的时候再转回无符号。
-            if p.facts.session == 0 { Value::Null } else { Value::Int(p.facts.session as i64) },
+            if p.facts.session_known { Value::Int(p.facts.session as i64) } else { Value::Null },
             Value::Int(p.stream.into()),
             Value::Int(p.status.into()),
             Value::Int(p.outcome.into()),
@@ -461,11 +461,18 @@ impl<'a> Inserts<'a> {
             nonempty(&view.reported_model),
             Value::Int(view.model_mismatch.into()),
             Value::Int(p.channel_id.into()),
+            Value::Text(&view.channel),
             Value::Int(p.account_id.into()),
+            Value::Text(&view.account),
             Value::Int(view.attempts.into()),
             int(p.body_bytes),
             nonempty(&p.error),
             nonempty(&skipped),
+            known(&view.effort),
+            known(&view.effort_sent),
+            known(&view.tier),
+            known(&view.tier_used),
+            view.transport.map_or(Value::Null, |t| Value::Int(t as i64)),
             a,
             b,
             c,
@@ -473,10 +480,9 @@ impl<'a> Inserts<'a> {
             e,
             f,
             Value::Int(state_code(p.usage_state)),
+            Value::Text(p.origin.name()),
             nonempty(&view.plugin),
             view.replay_of.map_or(Value::Null, int),
-            if p.origin.is_client() { Value::Null } else { Value::Text(p.origin.name()) },
-            if p.channel_id == 0 { nonempty(&view.channel) } else { Value::Null },
         ])?;
         for t in &p.tries {
             cache.label(tx, 0, t.channel_id, &t.channel)?;
@@ -718,7 +724,6 @@ impl Writer {
     /// 在启动线程上打开一次，界面第一次取数时就有历史。
     pub(super) fn start(&mut self) {
         self.show_settings();
-        self.old_logs(false);
         self.last_exit();
         match self.connect() {
             Ok(db) => {
@@ -920,8 +925,8 @@ impl Writer {
             Ok(db)
         });
         let db = match checked {
-            Err(e) if e.is_corrupt() => {
-                set_aside(&shared)?;
+            Err(e) if e.is_corrupt() || e.code == OTHER_VERSION => {
+                set_aside(&shared, e.is_corrupt())?;
                 self.loaded = true;
                 open(&shared.path)?
             }
@@ -1133,31 +1138,43 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// 损坏的库改名留存，不覆盖。
-fn set_aside(shared: &Shared) -> Result<(), DbError> {
+/// 损坏的库、别的版本建的库改名留存，不删也不覆盖。
+fn set_aside(shared: &Shared, damaged: bool) -> Result<(), DbError> {
     // 读连接占着文件就改不了名。
     *lock(&shared.reader) = None;
-    let bad = shared.dir.join(format!("telemetry.{}.bad", now_ms()));
-    let failed = |e: std::io::Error| DbError::new(14, format!("数据库损坏，且无法改名：{e}"));
+    let kept = shared.dir.join(format!("telemetry.{}.{}", now_ms(), if damaged { "bad" } else { "old" }));
+    let failed = |e: std::io::Error| DbError::new(14, format!("旧数据库无法改名：{e}"));
     let size = fs::metadata(&shared.path).map_err(failed)?.len();
-    fs::rename(&shared.path, &bad).map_err(failed)?;
+    fs::rename(&shared.path, &kept).map_err(failed)?;
     for suffix in ["-wal", "-shm"] {
         let from = beside(&shared.path, suffix);
         if from.exists() {
-            fs::rename(from, beside(&bad, suffix)).map_err(failed)?;
+            fs::rename(from, beside(&kept, suffix)).map_err(failed)?;
         }
     }
-    shared.set_aside.fetch_add(size, Relaxed);
-    shared.note(format!("数据库损坏，已改名为 {} 并新建", bad.display()));
-    shared.secrets.notices().raise(
-        "error",
-        "store_damaged",
-        format!("请求日志的数据库坏了，已经换成新的，以前的记录看不到了。旧文件留在 {}。转发不受影响。", bad.display()),
-        format!(
-            "The request log database was damaged and has been replaced, so earlier history is gone from view. The old file is kept at {}. Requests are not affected.",
-            bad.display()
-        ),
-    );
+    let at = kept.display();
+    let (level, code, zh, en) = if damaged {
+        shared.set_aside.fetch_add(size, Relaxed);
+        (
+            "error",
+            "store_damaged",
+            format!("请求日志的数据库坏了，已经换成新的，以前的记录看不到了。旧文件留在 {at}。转发不受影响。"),
+            format!(
+                "The request log database was damaged and has been replaced, so earlier history is gone from view. The old file is kept at {at}. Requests are not affected."
+            ),
+        )
+    } else {
+        (
+            "info",
+            "store_replaced",
+            format!("请求日志换了新格式，从现在起重新记，以前的记录看不到了。旧文件留在 {at}。"),
+            format!(
+                "The request log uses a new format and starts afresh, so earlier history is gone from view. The old file is kept at {at}."
+            ),
+        )
+    };
+    shared.note(zh.clone());
+    shared.secrets.notices().raise(level, code, zh, en);
     Ok(())
 }
 
