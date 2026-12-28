@@ -1,18 +1,14 @@
-//! 花费。钱由 `cost` 插件算好，存在它自己的表里；主程序只在这里读那几张表，管理接口和托盘面板都从这里拿。
-//! 插件没开或表还没建时，金额是空的，状态是 `off`，不算出错。
-//! 开着却出错没算成的，记在主程序的 `unbilled` 里，算作没有价格。
-use std::collections::HashMap;
-
+//! 花费。钱由 `cost` 插件算好，每次尝试一行，存在它自己的表里。写线程在同一个事务里把它加进请求那一行和小时汇总，
+//! 列表、合计、排序和看板只读那两处。只有账单的算式还读插件的表。
+//! 用户开着花费插件却出错没算成的，记在主程序的 `unbilled` 里，算作没有价格，补算后再加（见 `owed.rs`）。
 use serde::Serialize;
 use serde_json::{Value as Json, json};
 
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
-use crate::types::{RequestView, UsageBy, UsageRow};
 
-const HOUR_MS: i64 = 3_600_000;
-const NANO: f64 = 1e9;
+pub(super) const NANO: f64 = 1e9;
 /// `ft_cost` 的 `state`，含义见 `cost` 的清单。
 const PARTIAL: i64 = 1;
 const UNPRICED: i64 = 2;
@@ -23,58 +19,91 @@ const CAPPED: i64 = 5;
 const PRICED: &str = "r.operation IN (0, 2)";
 /// 插件会计价的尝试：报了用量，或者成功了。失败又没报用量的不计费。
 const BILLED: &str = "(a.usage_state <> 2 OR a.status BETWEEN 200 AND 299)";
-/// 请求 `r` 有几次尝试没算成。
-const OWED: &str = "(SELECT count(*) FROM unbilled u WHERE u.request_id = r.id)";
-/// 小时汇总，加上没算成的。
-const HOURS: &str =
-    "(SELECT hour, channel_id, account_id, model, client, cost_nano, n, n_unpriced + n_unknown AS missing
-    FROM ft_cost_hourly
-    UNION ALL SELECT time_ms / 3600000, channel_id, account_id, model, client, 0, n, n FROM unbilled)";
 
+/// 数字是 `request.cost_state` 存的。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CostState {
-    Ok,
+    Ok = 0,
     /// 用量不全，或有一部分没算出来。金额是下限。
-    Partial,
+    Partial = 1,
     /// 没有价格。
-    Unpriced,
+    Unpriced = 2,
     /// 上游没报用量。
-    Unknown,
+    Unknown = 3,
     /// 没有花费数据。
     #[default]
-    Off,
+    Off = 4,
 }
 
+/// 一个请求的钱，含每一次尝试。
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Cost {
-    pub usd: Option<f64>,
+    /// 十亿分之一美元。只有 `Ok` 和 `Partial` 有。
+    pub nano: Option<i64>,
     pub state: CostState,
-    /// 有尝试记在 `unbilled` 里，之后会补算。
-    pub pending: bool,
 }
 
-/// 一段时间的合计。
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct Total {
-    /// 一次都没算出来时为空。
-    pub usd: Option<f64>,
-    /// 没算出价钱的次数。
-    pub unpriced: u64,
-}
-
-/// 有没有花费可读。三张表里 `ft_cost_hourly` 最后建。
-fn on(db: &Db, plugins: &Plugins) -> Result<bool, DbError> {
-    Ok(plugins.prices_wanted() && db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
+impl Cost {
+    pub fn usd(self) -> Option<f64> {
+        self.nano.map(|nano| nano as f64 / NANO)
+    }
 }
 
 /// 数字太大时 SQLite 会给浮点数。
-fn real(row: &Stmt<'_>, at: i32) -> f64 {
+pub(super) fn real(row: &Stmt<'_>, at: i32) -> f64 {
     match row.column(at) {
         Value::Int(v) => v as f64,
         Value::Real(v) => v,
         _ => 0.0,
     }
+}
+
+/// 从第 `at` 列起：`cost_nano`、`cost_state`。
+pub(super) fn cost(row: &Stmt<'_>, at: i32) -> Cost {
+    use CostState::{Ok, Partial, Unknown, Unpriced};
+    let known = [Ok, Partial, Unpriced, Unknown].into_iter().find(|state| *state as i64 == row.int(at + 1));
+    Cost { nano: (!row.is_null(at)).then(|| row.int(at)), state: known.unwrap_or_default() }
+}
+
+/// 一个请求花了多少。还没落盘是 `None`。
+pub fn of(db: &Db, id: u64) -> Result<Option<Cost>, DbError> {
+    let id = Value::Int(i64::try_from(id).unwrap_or(i64::MAX));
+    Ok(db.rows("SELECT cost_nano, cost_state FROM request WHERE id = ?1", &[id], |r| cost(r, 0))?.pop())
+}
+
+/// 插件的表建好了没有。`ft_cost_price` 最后建。
+pub(super) fn made(db: &Db) -> Result<bool, DbError> {
+    Ok(db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_price'", &[])? > 0)
+}
+
+/// 把一个请求已经算好的各次尝试加起来。`billed` 是它有没有该计价的尝试，`made` 见上。按主键读，O(尝试数)。
+pub(super) fn settled(db: &Db, id: i64, billed: bool, made: bool) -> Result<Cost, DbError> {
+    let one = |sql: &str, values: &[Value<'_>]| {
+        let mut stmt = db.cached(sql)?;
+        stmt.bind_all(values)?;
+        stmt.step()?;
+        Ok::<_, DbError>((stmt.int(0), stmt.int(1), stmt.int(2), stmt.int(3), real(&stmt, 4)))
+    };
+    let (owed, ..) = one("SELECT count(*) FROM unbilled WHERE request_id = ?1", &[Value::Int(id)])?;
+    let (tries, priced, partial, unpriced, sum) = if made {
+        let sql = "SELECT count(*), count(cost_nano), sum(state IN (1, 5)), sum(state = 2), total(cost_nano)
+            FROM ft_cost WHERE time_ms = ?1 AND request_id = ?2";
+        one(sql, &[Value::Int(id >> 10), Value::Int(id)])?
+    } else {
+        Default::default()
+    };
+    let state = match (tries + owed, priced) {
+        // 该计价却没有记录，是插件那时没开。
+        (0, _) if billed => CostState::Off,
+        (0, _) => CostState::Ok,
+        (_, 0) if unpriced + owed > 0 => CostState::Unpriced,
+        (_, 0) => CostState::Unknown,
+        (tries, priced) if priced < tries || partial > 0 => CostState::Partial,
+        _ => CostState::Ok,
+    };
+    let known = matches!(state, CostState::Ok | CostState::Partial);
+    Ok(Cost { nano: known.then_some(sum as i64), state })
 }
 
 fn state_of(code: i64) -> CostState {
@@ -86,56 +115,9 @@ fn state_of(code: i64) -> CostState {
     }
 }
 
-/// 每个请求花了多少，含每一次尝试。一页只查一次，O(请求数 × 尝试数 × log n)。
-/// 没有的编号不在结果里；插件没开时结果是空的。
-pub fn of(db: &Db, plugins: &Plugins, ids: &[u64]) -> Result<HashMap<u64, Cost>, DbError> {
-    if ids.is_empty() || !on(db, plugins)? {
-        return Ok(HashMap::new());
-    }
-    // 用 CROSS JOIN 定死顺序：先走这一页的编号，再各按主键去取。
-    let sql = format!(
-        "SELECT r.id, count(c.seq) + {OWED}, count(c.cost_nano), total(c.cost_nano),
-           total(c.state IN ({PARTIAL}, {CAPPED})), total(c.state = {UNPRICED}) + {OWED},
-           {PRICED} AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id AND {BILLED}),
-           {OWED}
-         FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value
-         LEFT JOIN ft_cost c ON c.time_ms = (r.id >> 10) AND c.request_id = r.id GROUP BY r.id"
-    );
-    let mut stmt = db.cached(&sql)?;
-    stmt.bind(1, Value::Text(&json!(ids).to_string()))?;
-    let mut all = HashMap::with_capacity(ids.len());
-    while stmt.step()? {
-        let (tries, priced) = (stmt.int(1), stmt.int(2));
-        let state = match (tries, priced) {
-            // 该计价却没有记录，是插件那时没开，或者过了保留期。
-            (0, _) if stmt.int(6) != 0 => CostState::Off,
-            (0, _) => CostState::Ok,
-            (_, 0) if real(&stmt, 5) > 0.0 => CostState::Unpriced,
-            (_, 0) => CostState::Unknown,
-            _ if priced < tries || real(&stmt, 4) > 0.0 => CostState::Partial,
-            _ => CostState::Ok,
-        };
-        let known = matches!(state, CostState::Ok | CostState::Partial);
-        let cost = Cost { usd: known.then(|| real(&stmt, 3) / NANO), state, pending: stmt.int(7) > 0 };
-        all.insert(u64::try_from(stmt.int(0)).unwrap_or_default(), cost);
-    }
-    Ok(all)
-}
-
-/// 给列表里的每一行填上花费。
-pub fn fill(db: &Db, plugins: &Plugins, rows: &mut [RequestView]) -> Result<(), DbError> {
-    let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
-    let costs = of(db, plugins, &ids)?;
-    for row in rows {
-        let cost = costs.get(&row.id).copied().unwrap_or_default();
-        (row.cost_usd, row.cost_state, row.cost_pending) = (cost.usd, cost.state, cost.pending);
-    }
-    Ok(())
-}
-
 /// 每百万 token 的美元价：缓存读和输入。只有计过价的模型才有，插件关掉后仍按最后一次的价。
 pub(crate) fn price(db: &Db, model: &str) -> Result<Option<(Option<f64>, f64)>, DbError> {
-    if db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_price'", &[])? == 0 {
+    if !made(db)? {
         return Ok(None);
     }
     let sql = "SELECT json_extract(rates, '$.read'), json_extract(rates, '$.in') FROM ft_cost_price
@@ -143,60 +125,6 @@ pub(crate) fn price(db: &Db, model: &str) -> Result<Option<(Option<f64>, f64)>, 
     let known = |r: &Stmt<'_>, at| (!r.is_null(at)).then(|| real(r, at));
     let mut found = db.rows(sql, &[Value::Text(model)], |r| known(r, 1).map(|input| (known(r, 0), input)))?;
     Ok(found.pop().flatten())
-}
-
-/// 从第 `at` 列起：纳美元、次数、没算出来的次数。
-fn total(row: &Stmt<'_>, at: i32) -> Total {
-    let unpriced = real(row, at + 2);
-    Total { usd: (real(row, at + 1) > unpriced).then(|| real(row, at) / NANO), unpriced: unpriced as u64 }
-}
-
-/// 给用量汇总的每一行填上花费，`rename` 要和取用量时的一样。花费按每次尝试记，用量记在最后一次上，
-/// 所以换过渠道或模型的请求会让花费多出几格；那几格单独成行，合计才不会少。
-pub fn usage(
-    db: &Db,
-    plugins: &Plugins,
-    by: UsageBy,
-    (from_ms, to_ms): (i64, i64),
-    rename: &dyn Fn(String) -> String,
-    rows: &mut Vec<UsageRow>,
-) -> Result<(), DbError> {
-    // 花费表里没有接口这一列。
-    if by == UsageBy::Protocol || !on(db, plugins)? {
-        return Ok(());
-    }
-    let ((key, name), group) = (by.columns(), by.group());
-    let sql = format!(
-        "SELECT CAST({key} AS TEXT), {name}, total(cost_nano), total(n), total(missing)
-         FROM {HOURS} WHERE hour BETWEEN ?1 AND ?2 GROUP BY {group} ORDER BY {group}"
-    );
-    let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
-    let costs = db.rows(&sql, &hours, |r| {
-        let (id, key, name) = by.merged(r.text(0), r.text(1), rename);
-        (id, key, name, total(r, 2))
-    })?;
-    let mut at: HashMap<(String, Option<String>), usize> = HashMap::with_capacity(rows.len());
-    for (n, row) in rows.iter_mut().enumerate() {
-        row.unpriced = Some(0);
-        // 这里的名字已经归过了。
-        at.insert(by.merged(row.key.clone(), row.name.clone(), &|name| name).0, n);
-    }
-    for (id, key, name, cost) in costs {
-        let n = *at.entry(id).or_insert_with(|| {
-            rows.push(UsageRow { key, name, ..UsageRow::default() });
-            rows.len() - 1
-        });
-        let row = &mut rows[n];
-        row.cost_usd = [row.cost_usd, cost.usd].into_iter().flatten().reduce(|a, b| a + b);
-        row.unpriced = Some(row.unpriced.unwrap_or_default() + cost.unpriced);
-    }
-    // 没发给任何上游就失败的请求没有花费记录。整行都是失败、也没有算不出价钱的尝试时，花费是 0。
-    for row in rows.iter_mut() {
-        if row.cost_usd.is_none() && row.unpriced == Some(0) && row.requests > 0 && row.errors == row.requests {
-            row.cost_usd = Some(0.0);
-        }
-    }
-    Ok(())
 }
 
 /// 插件存的价格说明编号换成页面能翻译的话。
@@ -246,7 +174,7 @@ fn lines(tokens: [i64; 5], rates: &Json, stored: i64) -> Option<Vec<Json>> {
 
 /// 一个请求的计价算式，每次尝试一项。没开时是空的。
 pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
-    if !on(db, plugins)? {
+    if !plugins.prices_wanted() || !made(db)? {
         return Ok(Vec::new());
     }
     let sql = format!(

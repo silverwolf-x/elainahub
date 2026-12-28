@@ -95,13 +95,13 @@ pub(super) async fn check(app: &Arc<App>, channel: &Channel, account: u32, model
 pub(super) fn history(app: &App, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
-    let plugins = app.snapshot().plugins.clone();
+    let priced = app.snapshot().plugins.prices_wanted();
     let items = app.store.read(|db| {
         // 今天按本地零点算，和界面其余的“今天”一样。
         let today = db.int("SELECT CAST(strftime('%s', 'now', 'localtime', 'start of day', 'utc') AS INTEGER) / 3600", &[])?;
         let one = |check: &HiddenCheck| {
             let sql = "SELECT sum(n - n_err) FROM usage_hourly
-                WHERE hour >= ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4";
+                WHERE hour >= ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4 AND own = 0";
             let which =
                 [Cell::Int(today), Cell::Int(id.into()), Cell::Int(check.account.into()), Cell::Text(&check.model)];
             let requests = u64::try_from(db.int(sql, &which)?).unwrap_or_default();
@@ -117,8 +117,8 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
             shown["extra_usd_per_request"] = json!(usd);
             shown["extra_usd_today"] = json!(usd.map(|both| both.map(|v| v * requests as f64)));
             shown["past"] = json!(check.past);
-            let spent = crate::store::cost::of(db, &plugins, &[check.request])?;
-            shown["cost_usd"] = json!(spent.get(&check.request).and_then(|cost| cost.usd));
+            let spent = crate::store::cost::of(db, check.request)?.filter(|_| priced);
+            shown["cost_usd"] = json!(spent.and_then(|cost| cost.usd()));
             Ok(shown)
         };
         channel.hidden.iter().map(one).collect::<Result<Vec<_>, DbError>>()

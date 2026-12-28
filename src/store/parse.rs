@@ -93,7 +93,7 @@ pub struct Parsed {
     /// 失败原因，一句 `Said` 的 JSON。没有时是空串。
     pub error: String,
     pub plugins: Arc<Plugins>,
-    /// 大于 0 表示这是若干条丢了明细的请求合并成的用量，`tries` 为空，`id` 没有意义。
+    /// 大于 0 表示这是若干条丢了明细的请求合并成的用量，`tries` 为空，`id` 是写的时候给的，请求表里没有。
     pub detail_lost: u32,
     /// 最终那次尝试的渠道、账号和用量。0 表示没有选出来。
     pub channel_id: u32,
