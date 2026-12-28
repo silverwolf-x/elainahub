@@ -50,21 +50,6 @@ function nextSort<T>(now: Sort | null, column: Column<T>): Sort | null {
   return now?.key !== column.key ? { key: column.key, asc } : now.asc === asc ? { key: column.key, asc: !asc } : null;
 }
 
-/** 勾上或去掉一批。O(已选 × 这批)。 */
-export function pickAll<K>(picked: K[], ids: K[], on: boolean) {
-  return on ? [...new Set([...picked, ...ids])] : picked.filter((id) => !ids.includes(id));
-}
-/** 批量操作栏：已选几个、各页自己的按钮、取消选择。放进一个横排的行里。 */
-export function SelectBar(props: { n: number; onClear: () => void; children?: JSX.Element }) {
-  return (
-    <>
-      <Text class="shrink-0 text-sm font-semibold text-foreground">{t("common.selected", { n: props.n })}</Text>
-      {props.children}
-      <Button size="sm" variant="ghost" text={t("common.deselect")} onPress={() => props.onClear()} />
-    </>
-  );
-}
-
 /** 每行都给表格同一个空对象：格子全是自己画的，它看不出行变了就不会整格重画，变了的字由信号去改。 */
 const ROW = {};
 

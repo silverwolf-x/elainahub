@@ -2,6 +2,7 @@ id = "model-fingerprint"
 version = "0.1.0"
 order = 1035
 group = "detect"
+icon = "fingerprint"
 default = true
 name = { zh = "模型指纹", en = "Model fingerprint" }
 about = { zh = "让上游生成随机数，按数字分布匹配最接近的模型。", en = "Asks for random numbers and finds the model whose choices look closest." }

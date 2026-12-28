@@ -2,6 +2,7 @@ id = "codex-guard"
 version = "0.1.0"
 order = 1030
 group = "detect"
+icon = "reasoning"
 default = true
 tick = true
 name = { zh = "Codex 防降智", en = "Codex downgrade guard" }

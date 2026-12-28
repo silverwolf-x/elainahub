@@ -2,6 +2,7 @@ id = "turnstate"
 version = "0.1.0"
 order = 400
 group = "route"
+icon = "session"
 name = { zh = "会话状态隔离", en = "Turn state isolation" }
 about = { zh = "切换账号时清除上一账号遗留的 Codex 会话状态。", en = "Drops Codex session state left by another account." }
 off = { zh = "切换账号后沿用原会话状态，请求可能失败", en = "The previous account's session state is sent along, which may fail" }

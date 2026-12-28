@@ -284,12 +284,12 @@ export interface Official { official: string; vendor: string; pattern: string; b
 export interface Loose { model: string; channel_ids: number[]; enabled: boolean; unsplit: boolean }
 /** 配置里的 [[model]]：别名和分组，targets 前面的先用。 */
 export interface Target { upstream: number; model: string }
-export interface ModelsState { revision: number; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[]; replay_unknown: boolean }
+export interface ModelsState { revision: number; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[] }
 /** 一档价格，美元每百万 token。 */
 export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
 export interface PriceEntry extends Rate { more?: Rate[]; kept?: string }
 export interface Held { name: string; known: boolean; changes: { tier?: string; over?: number; week?: boolean; field: string; old: number | null; new: number | null }[] }
-export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; fetched_ms: number | null; error: Said | null }
+export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; own: Record<string, string> | null; fetched_ms: number | null; error: Said | null }
 export const getModels = () => call<ModelsState>("GET", "state");
 export const getPrices = () => call<Prices>("GET", "prices");
 export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
@@ -396,7 +396,7 @@ export interface PluginAction { id: string; slot?: string; label: Words; confirm
 export interface Plugin {
   id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: Said | null; warning: Said | null; sha256: string; last_error: Said | null;
   settings: Record<string, unknown> | null;
-  manifest: { name?: Words; about?: Words; off?: Words; edits?: boolean; spends?: boolean; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Words }[]; text?: Record<string, Words> };
+  manifest: { name?: Words; about?: Words; off?: Words; edits?: boolean; spends?: boolean; group?: string; icon?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Words }[]; text?: Record<string, Words> };
 }
 export interface PluginTable { columns: { key: string; kind: string; label: Words; values?: Record<string, Words> }[]; rows: unknown[][]; more?: boolean }
 export interface PluginEvent { time_ms: number; plugin: string; kind: string; title: Said | null; text: Said }
@@ -406,7 +406,7 @@ export interface PluginList { items: Plugin[]; paused: Said | null; events: Plug
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
-  sticky_minutes: number; quota_percent: number; retry_empty: boolean; strategy: Strategy; sticky: boolean; max_tries: number; stream_timeout: number; first_timeout: number;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean; replay_unknown: boolean; strategy: Strategy; sticky: boolean; max_tries: number; stream_timeout: number; first_timeout: number;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
   headers: { enabled: boolean; keep_days: number; unknown_response: "value" | "length"; unknown_request: "value" | "length"; record: string[] };
 }

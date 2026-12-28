@@ -2,6 +2,7 @@ id = "sample"
 version = "0.1.0"
 order = 9000
 group = "record"
+icon = "plugins"
 name = { zh = "示例插件", en = "Sample" }
 about = { zh = "供插件开发者参考的示例，日常无需启用。", en = "An example for plugin developers. Not needed for daily use." }
 off = { zh = "无影响", en = "No effect" }

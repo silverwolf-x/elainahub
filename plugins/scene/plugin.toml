@@ -2,6 +2,7 @@ id = "scene"
 version = "0.1.0"
 order = 200
 group = "route"
+icon = "rotation"
 name = { zh = "按用途路由模型", en = "Model routing by purpose" }
 about = { zh = "将标题生成等轻量请求路由到低成本模型。", en = "Sends small requests such as titles to a cheaper model." }
 off = { zh = "轻量请求仍使用原请求模型", en = "Small requests use the model they asked for" }
