@@ -11,6 +11,8 @@ import { accept, canFilter, change, data, loadPrices, opened, picked, prices, pr
 
 type Tab = "all" | "on" | "off" | "loose";
 const narrow = () => windowSize().width < 760;
+/** 价格四列排不下时挪到名字下面，先保证模型名看得见。 */
+const compact = () => windowSize().width < 1100;
 /** 能力和上下文单独成列要这么宽，窄了挪到名字下面。 */
 const wide = () => windowSize().width >= 1200;
 const query = signal("");
@@ -80,7 +82,7 @@ function Source() {
           <Each of={held()} key={(one) => one.name}>
             {(one) => (
               <View class="flex-row items-center gap-2">
-                <Label grow text={`${one().name}: ${one().changes.map((c) => `${c.over ? t("models.long") + " " : ""}${c.week ? t("models.timed") + " " : ""}${priceName(c.field)} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model")}`} wrap />
+                <Label grow text={`${one().name}: ${one().changes.map((c) => `${c.over ? t("models.long") + " " : ""}${c.week ? t("models.peak") + " " : ""}${priceName(c.field)} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model")}`} wrap />
                 <Button size="sm" text={t("models.use_new")} onPress={() => confirming.set([one().name])} />
               </View>
             )}
@@ -109,7 +111,7 @@ function Row(props: { one: Official }) {
         {open()}
         <If when={wide()}><Caps about={props.one.about} /><Context about={props.one.about} /></If>
         <View class="flex-row items-center justify-end gap-1 md:w-28"><Marks list={marks(price())} /></View>
-        <If when={!narrow()}>
+        <If when={!compact()}>
           <If when={price() || !prices()} else={<View class="w-96 items-end">{none()}</View>}><View class="flex-row"><Prices rate={price()} int={whole()} /></View></If>
         </If>
         <View class="w-12 items-end"><Switch label={t("common.enable_name", { name: props.one.official })} on={props.one.enabled} onChange={(on) => void turn(named([props.one]), on)} /></View>
@@ -117,10 +119,10 @@ function Row(props: { one: Official }) {
       <If when={!wide()}>
         <View class="flex-row items-center gap-2 pl-6"><Caps about={props.one.about} /><Context about={props.one.about} /></View>
       </If>
-      <If when={narrow()}>
+      <If when={compact()}>
         <View class="min-h-5 flex-row flex-wrap items-center pl-6">
           <If when={price()} else={none()}>
-            <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class="w-1/2 flex-row items-center justify-between pr-4"><Label size="xs" tone="muted" text={t(key()[1])} /><Amount kind="price" digits={3} int={whole()} value={price()?.[key()[0]]} /></View>}</Each>
+            <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class={`${narrow() ? "w-1/2" : "w-1/4"} flex-row items-center justify-between pr-4`}><Label size="xs" tone="muted" text={t(key()[1])} /><Amount kind="price" digits={3} int={whole()} value={price()?.[key()[0]]} /></View>}</Each>
           </If>
         </View>
       </If>
@@ -219,7 +221,7 @@ export function Models() {
       }>
         <If when={vendors().length} else={<Empty icon="models" title={rows().length ? t("models.no_match") : t("models.empty")} text={rows().length ? undefined : data()?.unnamed.length ? t("models.loose_hint") : t("models.empty_hint")}><If when={rows().length}><Clear /></If></Empty>}>
           <View class="overflow-hidden rounded-lg border border-border bg-card">
-            <If when={!narrow()}>
+            <If when={!compact()}>
               <View class="min-h-9 flex-row items-center gap-2 border-b border-border bg-head px-3">
                 <View class="w-4" />
                 <PriceHeads first={t("common.model")} marks>

@@ -120,7 +120,7 @@ function Faces(props: { channel: Channel; class: string }) {
       <Each of={FACES} key={(id) => id}>{(id) => (
         <View class={stacked() ? "gap-1" : "flex-row items-center gap-2"}>
           <View class="flex-row items-center gap-2"><View class="w-32"><ProtocolPill protocol={id()} /></View>
-          <View class="w-16"><StateMark icon={look(id()).icon} tone={look(id()).tone} text={look(id()).text} tip={say(at(id())?.reason) || undefined} /></View></View>
+          <View class="w-20"><StateMark icon={look(id()).icon} tone={look(id()).tone} text={look(id()).text} tip={say(at(id())?.reason) || undefined} /></View></View>
           <If when={!login()} else={<If when={at(id())?.status === "yes"}><Label mono wrap text={at(id())?.prefix ?? ""} /></If>}><View class={stacked() ? "flex-row items-center gap-2" : "min-w-0 flex-1 flex-row items-center gap-2"}>
             <EditField mono class="flex-1" label={t("channels.url_of", { protocol: id() })} value={at(id())?.manual || at(id())?.status === "yes" ? at(id())!.prefix : ""} placeholder={t("channels.write_url")} onSave={(value) => set(id(), value)} />
             <View class={at(id())?.manual ? "" : "opacity-0"}><IconButton icon="undo" label={t("channels.revert_auto")} disabled={!at(id())?.manual} onPress={() => set(id(), "")} /></View>
@@ -138,7 +138,7 @@ function Models(props: { channel: Channel; class: string }) {
   const key = (model: string) => `m${props.channel.id}/${model}`;
   const keyed = () => props.channel.accounts.find((one) => one.enabled && one.kind !== "client_login");
   return (
-    <Card title={t("channels.models_title", { n: props.channel.discovery.models.length })} icon="models" class={props.class} actions={<SearchField class="w-40" label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} />}>
+    <Card title={t("channels.models_title", { n: props.channel.discovery.models.length })} icon="models" class={props.class} actions={<SearchField class={windowSize().width < 1100 ? "w-32" : "w-40"} label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} />}>
       <If when={list().length} else={<Label tone="muted" text={props.channel.discovery.models.length ? t("common.no_match") : t("channels.not_read")} />}>
         <If when={keyed()}><Label size="xs" tone="muted" wrap text={keyed()!.kind === "api_key" ? t("channels.click_test") : t("channels.click_test_login")} /></If>
         <View class="flex-row flex-wrap gap-1.5"><Each of={all() ? list() : list().slice(0, LIMIT)} key={(one) => one}>{(one) => <Button size="sm" text={one()} disabled={!keyed()} busy={tests()[key(one())] === null} icon={tests()[key(one())] ? (tests()[key(one())]!.ok ? "ok" : "bad") : undefined} onPress={() => test(key(one()), props.channel, keyed(), one())} />}</Each>
@@ -210,7 +210,8 @@ export function Detail(props: { channel: Channel }) {
         <View class={row()}><Faces class={half()} channel={props.channel} /><Models class={half()} channel={props.channel} /></View>
         <Aliases channel={props.channel} />
         <PluginViews slot="channel" subject={props.channel.id} card />
-        <View class={row()}><Settings class={half()} channel={props.channel} /><Hidden class={half()} channel={props.channel} /></View>
+        {/* 设置项左右排，半张卡在 1100 以下会把说明挤成一窄条。 */}
+        <View class={windowSize().width < 1100 ? "gap-3" : "flex-row gap-3"}><Settings class={windowSize().width < 1100 ? "w-full" : "min-w-0 flex-1"} channel={props.channel} /><Hidden class={windowSize().width < 1100 ? "w-full" : "min-w-0 flex-1"} channel={props.channel} /></View>
       </Scroll>
       <AccountDrawer channel={props.channel} />
       <Confirm open={asking()} onClose={() => asking.set(false)} danger busy={busy().delete} title={t("channels.delete_name", { name: props.channel.name })} action={t("common.delete")} text={t("channels.delete_text", { n: props.channel.accounts.length })} onConfirm={remove} />

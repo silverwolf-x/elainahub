@@ -91,7 +91,7 @@ function Keys() {
       <Row title={t("settings.gateway_url")} note={t("settings.v1_note")}>
         <View class="items-end gap-1.5">
           <View class="flex-row items-center gap-2"><Label mono text={url()} /><View class="w-24 items-start"><Button size="sm" icon="copy" text={t("common.copy")} onPress={() => void copy(url())} /></View></View>
-          <View class="flex-row items-center gap-2"><Label mono text={url() + "/v1"} /><View class="w-24 items-start"><Button size="sm" icon="copy" text={t("settings.copy_v1")} onPress={() => void copy(url() + "/v1")} /></View></View>
+          <View class="flex-row items-center gap-2"><Label mono text={url() + "/v1"} /><View class="w-24 items-start"><Button size="sm" icon="copy" text={t("common.copy")} onPress={() => void copy(url() + "/v1")} /></View></View>
         </View>
       </Row>
       <Each of={state()!.clients} key={(one) => one.id}>{(one) => <Key client={one()} />}</Each>

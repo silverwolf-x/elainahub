@@ -78,7 +78,7 @@ function Body(props: { one: Official }) {
         <View>
           <View class="flex-row items-center border-b border-border pb-1"><PriceHeads first={t("models.tier")} /></View>
           <Each of={rates()} key={(row) => String(row.at)}>
-            {(row) => <View class="border-b border-line py-1 md:flex-row md:items-center"><View class="min-w-0 flex-row md:flex-1"><Label size="xs" text={rateName(row().rate)} /></View><View class="flex-row justify-end"><Prices rate={row().rate} int={3} /></View></View>}
+            {(row) => <View class="border-b border-line py-1 md:flex-row md:items-center"><View class="min-w-0 flex-row md:flex-1"><Label size="xs" text={rateName(row().rate, price())} /></View><View class="flex-row justify-end"><Prices rate={row().rate} int={3} /></View></View>}
           </Each>
           <If when={rates().some((row) => row.rate.write_1h !== undefined)}><Label size="xs" tone="muted" text={t("models.write_1h", { price: price()!.write_1h ?? "–" })} /></If>
         </View>

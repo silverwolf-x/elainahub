@@ -35,7 +35,7 @@ const columns = (): Column<Group>[] => [
   { key: "change", get title() { return t("board.change"); }, width: 84, grow: 1, align: "end", text: (row) => { const v = change(row); return v === null ? "–" : `${arrow(v)} ${Math.round(Math.abs(v) * 100)}%`; }, sort: change },
   number("requests", t("nav.requests"), "count", (row) => row.requests, 96),
   number("tokens", "Token", "tokens", tokens, 90),
-  number("cache", t("common.cache_rate"), "percent", cache, 84),
+  number("cache", t("requests.hit_rate"), "percent", cache, 84),
   { ...number("ok", t("board.success"), "percent", okRate, 84), press: (row) => toRequests({ [dim()]: row.id, ...(row.errors ? FAILURES : {}) }), hint: (row) => (row.errors ? t("board.see_failed") : t("board.see_these")) },
   number("first", t("common.ttft"), "time", (row) => row.ttft, 84),
   number("speed", "t/s", "speed", (row) => row.speed, 84),

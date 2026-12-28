@@ -14,9 +14,11 @@ const LINES = { get input() { return t("common.input"); }, get cache_read() { re
 const STATE: Partial<Record<Full["bill"][number]["state"], string>> = { get partial() { return t("requests.bill_partial"); }, get unknown() { return t("requests.bill_unknown"); }, get unpriced() { return t("common.unpriced"); } };
 /** 两边合成一份，名字不分大小写；改过的在前，一样的在后。 */
 function compare(before: [string, string][], after: [string, string][]): Change[] {
-  const join = (list: [string, string][]) => { const map = new Map<string, string>(); for (const [name, value] of list) { const key = name.toLowerCase(); map.set(key, map.has(key) ? map.get(key) + ", " + value : value); } return map; };
+  // 按小写对齐，显示用第一次出现的写法。
+  const names = new Map<string, string>();
+  const join = (list: [string, string][]) => { const map = new Map<string, string>(); for (const [name, value] of list) { const key = name.toLowerCase(); if (!names.has(key)) names.set(key, name); map.set(key, map.has(key) ? map.get(key) + ", " + value : value); } return map; };
   const a = join(before), b = join(after);
-  const list = [...new Set([...a.keys(), ...b.keys()])].map((name) => ({ name, before: a.get(name) ?? null, after: b.get(name) ?? null }));
+  const list = [...new Set([...a.keys(), ...b.keys()])].map((key) => ({ name: names.get(key)!, before: a.get(key) ?? null, after: b.get(key) ?? null }));
   return [...list.filter((one) => one.before !== one.after), ...list.filter((one) => one.before === one.after)];
 }
 const facts = (model: string | null, effort: string | null, protocol: string | null) => [[t("common.model"), model], [t("requests.effort"), effort], [t("common.api"), protocol]].filter((one): one is [string, string] => !!one[1]);
@@ -40,7 +42,8 @@ export function Detail() {
       const got = await getRequest(id);
       if (opened()?.id !== id) return;
       full.set(got);
-      show(part);
+      // 一次尝试都没有时，原因只写在最上面的概要里，不能滚过去。
+      show(part === "tries" && !got.tries.length ? "top" : part);
     } catch (error) {
       if (opened()?.id === id) failed.set(why(error));
     }

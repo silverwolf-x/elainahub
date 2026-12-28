@@ -94,9 +94,9 @@ export const columns = (count: () => number): Column<Row>[] => [
         <Tries row={row()} />
       </View>
     ) },
-  { key: "session", get title() { return t("requests.session"); }, width: WIDTH.session, text: (row) => (row.session ? short(row.session) : t("requests.no_session")), hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
+  { key: "session", get title() { return t("requests.session"); }, width: WIDTH.session, text: (row) => (row.session ? short(row.session) : t("requests.session_none")), hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
     press: (row) => (row.session ? openSession(row.session) : open(row.id)),
-    cell: (row) => <Label text={row().session ? short(row().session!) : t("requests.no_session")} mono={!!row().session} tone={row().session ? "default" : "muted"} />,
+    cell: (row) => <Label text={row().session ? short(row().session!) : t("requests.session_none")} mono={!!row().session} tone={row().session ? "default" : "muted"} />,
     second: (row) => (
       <View class="flex-row items-center gap-2">
         <If when={row().compact}><CompactPill hang /></If>
@@ -133,7 +133,7 @@ export const columns = (count: () => number): Column<Row>[] => [
   { key: "tokens", get title() { return t("panel.tokens"); }, width: WIDTH.tokens, text: (row) => String(inputTotal(row)), press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
     cell: (row) => <If when={used(row())} else={<Label tone="faint" text={row().bytes ? t("requests.received", { size: `${(row().bytes! / 1024).toFixed(1)} KB` }) : "–"} />}><View class="flex-row gap-2"><Metric icon="input" label={t("common.input")} chars={7} text={digits(inputTotal(row()))} /><Metric icon="output" label={t("common.output")} chars={6} text={digits(row().usage.output)} /></View></If>,
     second: (row) => <If when={row().compact} else={<View class="flex-row gap-2"><Metric icon="cache" iconTone="blue" label={t("common.cache_read")} chars={7} text={row().usage.cache_read ? digits(row().usage.cache_read) : null} /><Metric icon="cacheWrite" iconTone="yellow" label={t("common.cache_write")} chars={6} text={row().usage.cache_write ? digits(row().usage.cache_write) : null} /></View>}><Label size="xs" tone="muted" text={compactSize(row())} /></If> },
-  { key: "rate", get title() { return t("common.cache_rate"); }, width: WIDTH.rate, align: "end", text: (row) => String(cacheRate(row) ?? ""), press: (row) => open(row.id, "cost"), hint: () => t("requests.see_usage"),
+  { key: "rate", get title() { return t("requests.hit_rate"); }, width: WIDTH.rate, align: "end", text: (row) => String(cacheRate(row) ?? ""), press: (row) => open(row.id, "cost"), hint: () => t("requests.see_usage"),
     cell: (row) => <Amount kind="percent" digits={0} int={3} value={cacheRate(row())} tone={cacheRate(row()) == null ? "faint" : T.level.cache(cacheRate(row())!)} /> },
   { key: "cost", get title() { return t("common.cost"); }, width: WIDTH.cost, align: "end", text: (row) => String(row.cost_usd ?? ""), press: (row) => open(row.id, "cost"), hint: (row) => (row.cost_pending ? t("requests.pricing") : t("requests.see_cost_usd")), cell: (row) => <Money row={row()} /> },
   { key: "dur", get title() { return t("requests.duration"); }, width: WIDTH.dur, text: (row) => T.duration(row.duration_ms), press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
