@@ -188,7 +188,7 @@ function Running() {
   return (
     <Part icon={list().length ? "spin" : "ok"} title={list().length ? `${t("requests.running")} ${list().length}` : t("panel.idle")} rest={list().length - 2} page="requests">
       <Each of={list().slice(0, 2)} key={(one) => one.row.id}>
-        {(one) => <Line label={one().row.model} page="requests"><Brand name={modelBrand(one().row.model)} /><View class="min-w-0 shrink"><Label text={one().row.model} tip={one().row.model} /></View><Text tooltip={tip(one().row.channel)} class="ml-auto min-w-10 shrink-1000 truncate text-right text-xs text-muted-foreground">{one().row.channel}</Text><Text class="w-11 text-right text-xs tabular-nums text-foreground">{`${Math.max(0, Math.floor((now() - one().since) / 1000))} s`}</Text></Line>}
+        {(one) => <Line label={one().row.model} page="requests"><Brand name={modelBrand(one().row.model)} /><View class="min-w-0 shrink"><Label text={one().row.model} tip={one().row.model} /></View><View class="ml-auto min-w-10 shrink-1000 flex-row justify-end"><Label size="xs" tone="muted" text={one().row.channel} tip={one().row.channel} /></View><Text class="w-11 text-right text-xs tabular-nums text-foreground">{`${Math.max(0, Math.floor((now() - one().since) / 1000))} s`}</Text></Line>}
       </Each>
     </Part>
   );
