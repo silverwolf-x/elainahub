@@ -1,6 +1,6 @@
 //! 模型到候选的表，以及每次尝试选谁。规则见 docs/plans/06-scheduling.md 和 13-models.md。
 //! 查表 O(1)，通配 O(通配数)。选一次 O(候选数)，没有人被跳过时不分配。
-//! 渠道里先用会话上次用的账号（`Sticky`），额度快用完的靠后。
+//! 会话上次用的账号（`Sticky`）还能用就先用它，不管在第几个渠道；额度快用完的靠后。
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, RandomState};
@@ -189,6 +189,36 @@ impl Lane {
         self.first + at as u32
     }
 
+    /// 给插件看的样子。
+    fn candidate(&self, at: usize, now_ms: i64) -> Candidate {
+        let account = &self.seats[at].account;
+        let (used_permille, reset_at_ms) = account.used(now_ms);
+        Candidate {
+            channel: self.channel.id,
+            account: account.id,
+            used_permille,
+            inflight: account.inflight.load(Relaxed),
+            reset_at_ms,
+        }
+    }
+
+    /// 占一个位子。刚好被占满时没有。
+    fn take(&self, at: usize, req: &RequestState, why: &'static str, now_ms: i64) -> Option<Pick> {
+        let seat = &self.seats[at];
+        let guard = InFlight::take(&seat.account, seat.concurrency, seat.rpm, now_ms)?;
+        Some(Pick {
+            account: seat.account.clone(),
+            channel: self.channel.clone(),
+            prefix: seat.prefix.clone(),
+            gate: seat.gate.clone(),
+            slot: self.slot(at),
+            rename: self.upstream(req).cloned(),
+            protocol: seat.protocol,
+            why,
+            guard,
+        })
+    }
+
     /// 从 `spots` 里选一个。客户端自带登录的先用，再看账号的优先级，同级的按渠道的策略挑，还一样就用最久没轮到的。
     fn choose(&self, spots: &[usize], now_ms: i64) -> Option<(usize, &'static str)> {
         let dice = RandomState::new();
@@ -272,9 +302,9 @@ impl Route {
         self.lanes.iter().flat_map(|lane| lane.seats.iter()).any(|seat| seat.protocol != self.from)
     }
 
-    /// 要不要知道是哪个会话：第一个渠道会固定账号，而且不止一个账号。
+    /// 要不要知道是哪个会话：有渠道会固定账号，而且不止一个候选。
     pub fn sticky(&self) -> bool {
-        self.keep != 0 && self.lanes.first().is_some_and(|lane| lane.channel.sticky && lane.seats.len() > 1)
+        self.keep != 0 && self.len() > 1 && self.lanes.iter().any(|lane| lane.channel.sticky)
     }
 
     /// 选下一个没试过的候选。`tried` 是试过的 `Pick::slot`。没有可用的就返回最早恢复时间，0 表示不知道。
@@ -447,13 +477,32 @@ impl Route {
         advise: impl Fn(&[Candidate]) -> Advice,
     ) -> Result<Pick, i64> {
         let first = ask.tried.is_empty() && skipped.is_empty();
-        if first {
+        let bound = ask.tried.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
+        // 记下原因和找会话上次的账号共用这一遍。
+        let mut kept: Option<(&Lane, usize)> = None;
+        if first || bound.is_some() {
             for lane in &self.lanes {
-                for seat in lane.seats.iter() {
-                    if let Some(skip) = self.skip(ask, lane, seat, false) {
-                        skipped.push((seat.account.id, skip.say(ask.now_ms)));
+                for (at, seat) in lane.seats.iter().enumerate() {
+                    let held = kept.is_none() && lane.channel.sticky && bound == Some(seat.account.id);
+                    if !first && !held {
+                        continue;
+                    }
+                    match self.skip(ask, lane, seat, false) {
+                        Some(skip) if first => skipped.push((seat.account.id, skip.say(ask.now_ms))),
+                        None if held => kept = Some((lane, at)),
+                        _ => {}
                     }
                 }
+            }
+        }
+        if let Some((lane, at)) = kept {
+            scratch.seen.clear();
+            scratch.seen.push(lane.candidate(at, ask.now_ms));
+            if advise(&scratch.seen).avoid & 1 == 0
+                && !self.nearly(&scratch.seen[0], ask.now_ms)
+                && let Some(pick) = lane.take(at, ask.req, "attempt.sticky", ask.now_ms)
+            {
+                return Ok(pick);
             }
         }
         let mut soonest: Option<i64> = None;
@@ -504,20 +553,9 @@ impl Route {
             spots.retain(native);
         }
         seen.clear();
-        seen.extend(spots.iter().map(|at| {
-            let seat = &lane.seats[*at];
-            let (used_permille, reset_at_ms) = seat.account.used(now_ms);
-            Candidate {
-                channel: lane.channel.id,
-                account: seat.account.id,
-                used_permille,
-                inflight: seat.account.inflight.load(Relaxed),
-                reset_at_ms,
-            }
-        }));
+        seen.extend(spots.iter().map(|at| lane.candidate(*at, now_ms)));
         let advice = advise(seen);
-        // 额度快用完的靠后。不知道什么时候重置的照常用：一直不用它，就再也收不到新的数字。
-        let nearly = |c: &Candidate| (self.nearly..u16::MAX).contains(&c.used_permille) && c.reset_at_ms > now_ms;
+        let nearly = |c: &Candidate| self.nearly(c, now_ms);
         let avoided = |at: usize| at < 64 && (advice.avoid >> at) & 1 == 1 || nearly(&seen[at]);
         // 回避只在还有别人可用时算数，不会因此换到下一个渠道。
         let avoiding = (0..seen.len()).any(avoided) && (0..seen.len()).any(|at| !avoided(at));
@@ -526,38 +564,21 @@ impl Route {
             let say = |c: &Candidate| Said::new("attempt.quota").with("percent", c.used_permille / 10);
             skipped.extend(seen.iter().filter(|c| nearly(c)).map(|c| (c.account, say(c))));
         }
-        let sticky = lane.channel.sticky && ask.tried.is_empty();
-        let bound = sticky.then(|| self.sticky.find(ask.req, self.keep)).flatten();
-        let bound = bound.and_then(|account| seen.iter().position(|c| c.account == account));
-        let (spot, why) = match bound.filter(|at| !(avoiding && avoided(*at))) {
-            Some(at) => (spots[at], "attempt.sticky"),
-            None => {
-                if avoiding {
-                    let mut at = 0;
-                    spots.retain(|_| {
-                        at += 1;
-                        !avoided(at - 1)
-                    });
-                }
-                let (at, why) = lane.choose(spots, now_ms)?;
-                (at, if avoiding { "attempt.avoid" } else { why })
-            }
-        };
-        let seat = &lane.seats[spot];
-        let Some(guard) = InFlight::take(&seat.account, seat.concurrency, seat.rpm, now_ms) else {
-            return Some(Err(spot));
-        };
-        Some(Ok(Pick {
-            account: seat.account.clone(),
-            channel: lane.channel.clone(),
-            prefix: seat.prefix.clone(),
-            gate: seat.gate.clone(),
-            slot: lane.slot(spot),
-            rename: lane.upstream(ask.req).cloned(),
-            protocol: seat.protocol,
-            why,
-            guard,
-        }))
+        if avoiding {
+            let mut at = 0;
+            spots.retain(|_| {
+                at += 1;
+                !avoided(at - 1)
+            });
+        }
+        let (spot, why) = lane.choose(spots, now_ms)?;
+        let why = if avoiding { "attempt.avoid" } else { why };
+        Some(lane.take(spot, ask.req, why, now_ms).ok_or(spot))
+    }
+
+    /// 额度快用完的靠后。不知道什么时候重置的照常用：一直不用它，就再也收不到新的数字。
+    fn nearly(&self, c: &Candidate, now_ms: i64) -> bool {
+        (self.nearly..u16::MAX).contains(&c.used_permille) && c.reset_at_ms > now_ms
     }
 }
 

@@ -460,6 +460,34 @@ fn failover_stream_usage_and_restart() {
     }
     let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
     assert_eq!(paths, ["/official/v1/messages"], "别家的模型发给了官方渠道");
+    // 渠道按列表先后，渠道内数字小的先用；会话粘在上次成功的账号上，上面的渠道恢复了也不换。
+    let [top, _] = ["top", "bottom"].map(|name| {
+        let mut one = channel(format!("{mock}/{name}/v1"));
+        one["key"] = json!(format!("sk-{name}-late\nsk-{name}-soon"));
+        one["discovery"]["models"] = json!(["order-model"]);
+        let made = api.admin(&gateway, "POST", "/api/upstreams", one);
+        for (at, priority) in [(0, 5), (1, 1)] {
+            let account = &made["accounts"]["added"][at];
+            api.set(&gateway, &format!("/upstream/{}/account/{account}/priority", made["id"]), &json!(priority));
+        }
+        made["id"].clone()
+    });
+    let talk = [headers[0], ("session_id", "talk-9")];
+    let before = seen.lock().expect("lock").len();
+    for (up, headers) in [(false, &talk[..]), (true, &talk[..]), (true, &headers[..])] {
+        api.set(&gateway, &format!("/upstream/{top}/enabled"), &json!(up));
+        let ask = r#"{"model":"order-model","stream":true}"#;
+        assert_eq!(api.send("POST", &messages, headers, ask.into()).0, 200);
+    }
+    {
+        let seen = seen.lock().expect("lock");
+        let sent = [("bottom", "sk-bottom-soon"), ("bottom", "sk-bottom-soon"), ("top", "sk-top-soon")];
+        assert_eq!(seen.len() - before, sent.len());
+        for (got, (name, key)) in seen[before..].iter().zip(sent) {
+            assert_eq!(got.path, format!("/{name}/v1/messages"));
+            assert!(got.headers.contains(key), "{key}");
+        }
+    }
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");

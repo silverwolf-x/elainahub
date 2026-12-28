@@ -44,14 +44,18 @@ pub fn parse_import(text: &str) -> Vec<Result<(AccountKind, Secret), Said>> {
     if out.is_empty() { vec![Err(Said::new("error.importing.none"))] } else { out }
 }
 
+/// sk-ant-admin 开头的管理密钥不能调用模型，哪个入口都不收。
+pub(crate) fn refuse_admin_key(key: &str) -> Result<(), Said> {
+    if key.starts_with("sk-ant-admin") { Err(Said::new("error.importing.admin_key")) } else { Ok(()) }
+}
+
 fn token_line(line: &str) -> Result<(AccountKind, Secret), Said> {
     let kind = if line.starts_with("rt_") {
         AccountKind::Codex
     } else if line.starts_with("sk-ant-ort") {
         AccountKind::Claude
-    } else if line.starts_with("sk-ant-admin") {
-        return Err(Said::new("error.importing.admin_key"));
     } else {
+        refuse_admin_key(line)?;
         return Err(Said::new("error.importing.kind"));
     };
     header_value(line)?;

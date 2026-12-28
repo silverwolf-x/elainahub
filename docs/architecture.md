@@ -145,7 +145,7 @@ flowchart TB
 | 你想改 | 只动 | 不受影响 |
 |---|---|---|
 | 降智的判断方法 | `features/ft-model-check`，或新建一个检测模块，或写一个外部脚本 | 转发、日志、其他检测 |
-| 记录哪些头、存多久 | `features/ft-headers` 和它的配置段 | 用量、花费、转发 |
+| 记录哪些头、存多久 | 主程序的 `src/redact.rs` 和配置 `[headers]` | 用量、花费、转发 |
 | 新增一家渠道 | `channels/` 里加一个 TOML 文件 | 全部代码 |
 | 新增一种 agent | `features/agent-名字` | 其他 agent |
 | 换掉协议转换库 | `features/translate-respan` | 同协议直通、路由 |
@@ -210,8 +210,8 @@ pub struct Parts {
     pub credential: Option<Arc<dyn CredentialSource>>,      // cred-*
     pub translator: Option<Arc<dyn Translator>>,            // translate-*，同时只能启用一个
     pub detector: Option<Arc<dyn Detector>>,                // ft-model-check 等
-    pub facts: Option<Arc<dyn FactSource>>,                 // ft-facts
-    pub findings: Option<Arc<dyn FindingSink>>,             // ft-facts
+    pub facts: Option<Arc<dyn FactSource>>,                 // 核心的事实记录
+    pub findings: Option<Arc<dyn FindingSink>>,             // 核心的事实记录
     pub view: Option<Arc<dyn FeatureView>>,                 // 把自己的数据交给管理 API
 }
 
@@ -372,9 +372,9 @@ impl StoreHandle {
 ### 6.3 每个功能的清单文件
 
 ```toml
-# features/ft-headers/feature.toml
-id = "ft-headers"
-summary = "记录往返四个方向的头"
+# features/ft-model-check/feature.toml
+id = "ft-model-check"
+summary = "核对回复里的模型名"
 group = "降智"
 release = "v0.1"
 default = true
@@ -431,7 +431,7 @@ pub struct Inbound {
     pub stream: bool,
     pub uri: http::Uri,             // 已删掉凭据参数。其余查询参数直通时原样转发
     pub headers: http::HeaderMap,   // 已经不含任何凭据
-    pub removed: Vec<(HeaderName, u32)>, // 被拆走的凭据头，只有名字和长度，供 ft-headers 记录
+    pub removed: Vec<(HeaderName, u32)>, // 被拆走的凭据头，只有名字和长度，供往返头记录
     pub body: bytes::Bytes,         // 克隆只加引用计数
 }
 
@@ -612,7 +612,7 @@ pub trait CredentialSource: Send + Sync {
     fn eligible(&self, ctx: &RequestCtx, creds: &ClientCredentials, u: &UpstreamId) -> Option<CredentialHash>;
     async fn apply(&self, ctx: &RequestCtx, creds: &ClientCredentials, c: &Candidate, h: &mut http::HeaderMap) -> Result<(), CredentialError>;
 }
-/// 事实由 ft-facts 保存，检测器分页读取。
+/// 事实由核心保存，检测器分页读取。
 pub trait FactSource: Send + Sync {
     fn facts(&self, after: FactPos, limit: u32) -> Result<FactPage, QueryError>;   // 附带丢失计数
 }
@@ -634,7 +634,7 @@ pub trait FeatureRegistry: Send + Sync {
 /// 检测器。无 IO，不读时钟，看不到请求正文。
 pub trait Detector: Send + Sync {
     fn id(&self) -> (&'static str, u32);                         // 名字和版本
-    fn needs(&self) -> &'static [&'static str] { &[] }           // 还要哪些功能的数据，例如 ["ft-headers"]
+    fn needs(&self) -> &'static [&'static str] { &[] }           // 还要哪些功能的数据，例如 ["ft-model-check"]
     /// state 由核心保存。重启后接着算，不用从头重放。
     fn scan(&self, rows: &[FactRow], state: &mut Vec<u8>) -> Vec<Finding>;
 }
@@ -986,7 +986,7 @@ enabled = true
 
 axonhub 的转换代码 `llm/` 是 LGPL-3.0。我们学它的行为，自己造用例，独立实现，不翻译代码。
 
-## 13. 往返头记录（`ft-headers`）
+## 13. 往返头记录（核心）
 
 一次请求有四组头，全部记录：
 
@@ -1003,7 +1003,7 @@ axonhub 的转换代码 `llm/` 是 LGPL-3.0。我们学它的行为，自己造�
 
 **脱敏在入队之前完成，而且只有一个出口。** 核心为每个请求建立一个 `Redactor`。它认得配置里的**全部**密钥、客户端这次带来的凭据，以及本机的 HMAC 密钥。它只有两个方法：
 
-- `headers(头, 策略)` 按下表分四档。策略来自 `ft-headers` 的配置，但改不了密钥档。
+- `headers(头, 策略)` 按下表分四档。策略来自 配置 `[headers]`，但改不了密钥档。
 - `text(文本)` 用于错误信息和正文。已知密钥一律换成 `[redacted]`，再截断到上限。
 
 `request.err_msg` 和 `bodies.db` 的正文都要先过 `text`。正文较大，这一步放在写线程上做。会话标识在构造时就已经是 HMAC，数据库里没有原文。
@@ -1019,7 +1019,7 @@ axonhub 的转换代码 `llm/` 是 LGPL-3.0。我们学它的行为，自己造�
 未知的头默认存原值，因为以后的检测方法很可能要用到今天还不认识的头。**不论哪一档，存原值之前都先查一遍**：值里只要含有任何已知密钥，就只存长度。`record` 里指定的头也不例外。两个默认值都能改：
 
 ```toml
-[feature.ft-headers]
+[headers]
 enabled = true
 keep_days = 14
 unknown_response = "value"            # value、length 二选一
@@ -1055,7 +1055,7 @@ record = ["x-my-header"]              # 指定的头存原值。密钥档不可�
 ```mermaid
 flowchart LR
     subgraph hot["请求路径"]
-        hk["ft-facts、ft-headers<br/>只读钩子"]
+        hk["核心：事实和往返头"]
     end
     hk -->|"入队"| db[("事实和头")]
     db --> d1["ft-model-check<br/>模型不一致"]
@@ -1076,8 +1076,8 @@ flowchart LR
 
 你还没想好检测方法，这没有关系。事实从第一天开始攒，方法以后随时加，两条路都留好了：
 
-- **写成模块。** 实现 `Detector`，只有 `id` 和 `scan` 两个必写的函数。`needs` 里写上 `ft-headers`，就能同时拿到四个方向的头。累计状态由核心保存，重启后接着算。升级版本号后，会从头重放旧事实。
-- **写成脚本。** 用检测密钥分页读 `/facts`，加上 `?with=ft-headers` 就附带头。算完写回 `/findings`。不用编译，不用重启网关。
+- **写成模块。** 实现 `Detector`，只有 `id` 和 `scan` 两个必写的函数。读核心记录的头，就能同时拿到四个方向的头。累计状态由核心保存，重启后接着算。升级版本号后，会从头重放旧事实。
+- **写成脚本。** 用检测密钥分页读 `/facts`，加上 `?with=headers` 就附带头。算完写回 `/findings`。不用编译，不用重启网关。
 
 头只保留 14 天，事实保留 90 天。所以重放更早的事实时没有头，检测器要能接受“没有”。想多留就改 `keep_days`。
 
@@ -1100,7 +1100,7 @@ flowchart LR
 |---|---|---|
 | 原样转发 | 保证网关自己不造成降级 | 核心 |
 | 换账号时清掉 `x-codex-turn-state` | 官方约定它不能跨轮次、跨账号使用 | 离开登录直通时由核心强制；多把密钥之间由 `ft-turnstate`。响应头和流内的值都认。不知道是谁签发的，一律删掉 |
-| 记录推理强度、档位、`top_p` | 能看出是客户端改了默认值，还是服务器变了 | `ft-facts` |
+| 记录推理强度、档位、`top_p` | 能看出是客户端改了默认值，还是服务器变了 | 核心 |
 | 手动换上游 | 受限是账号级或中转级时有效 | 路由配置 |
 | 会话粘性 | 只为缓存命中，没有证据能防降智 | `src/sticky.rs` |
 
@@ -1176,7 +1176,7 @@ codex-proxy-rs 发送前约有 3 次 PostgreSQL 和 6 到 7 次 Redis 访问，�
 | 打开的功能 | 字节/请求 | 请求/秒 |
 |---|---:|---:|
 | 只有基础日志 | 362 | 4.9 万到 7.8 万 |
-| 加 `ft-facts` | 505 | 3.5 万到 6.1 万 |
+| 加事实记录 | 505 | 3.5 万到 6.1 万 |
 | 加上游两个方向的头 | 793 | 2.5 万到 4.1 万 |
 | 加全部四个方向的头 | 1,225 | 1.7 万到 2.9 万 |
 | 头、事实、花费全开 | 1,391 | 1.5 万到 2.4 万 |
@@ -1252,7 +1252,7 @@ secret = "secret:my-relay.a"
 enabled = true
 rules = [{ class = "auxiliary", model = "cheap" }]   # 标题、摘要等小请求
 
-[feature.ft-headers]
+[headers]
 keep_days = 14
 ```
 
@@ -1345,7 +1345,7 @@ CREATE TABLE health_state (             -- 重启后仍要遵守的冷却
   disabled INTEGER NOT NULL CHECK (disabled IN (0,1)), rule_id TEXT NOT NULL,
   PRIMARY KEY (scope, key)) WITHOUT ROWID;
 
--- ── ft-headers：往返头 ──
+-- ── 核心：往返头 ──
 CREATE TABLE ft_headers_set (           -- 同一组头只存一次，会变的值留空
   id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE,
   data TEXT NOT NULL CHECK (json_valid(data)));
@@ -1356,7 +1356,7 @@ CREATE TABLE ft_headers (               -- 故意用 rowid 表，见下文实测
   res_set INTEGER REFERENCES ft_headers_set(id), res_var TEXT,
   PRIMARY KEY (request_id, seq));
 
--- ── ft-facts：降智检测要用的事实和结论 ──
+-- ── 核心：降智检测要用的事实和结论 ──
 CREATE TABLE ft_facts (
   pos INTEGER PRIMARY KEY AUTOINCREMENT, -- 按完成顺序递增，检测器用它当游标
   request_id INTEGER NOT NULL REFERENCES request(id) ON DELETE CASCADE, seq INTEGER NOT NULL,

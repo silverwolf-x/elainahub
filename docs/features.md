@@ -48,8 +48,8 @@
 
 | 模块 | 做什么 | 好在哪里 | 来源 | 钩子 | 热路径代价 | 关掉后 | 默认 | 版本 |
 |---|---|---|---|---|---|---|---|---|
-| `ft-facts` | 记录每次尝试的模型、推理强度等事实 | 响应头、流内的头、正文三处都读，改一处藏不住 | [codex `sse/responses.rs:207-226`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/codex-api/src/sse/responses.rs#L207-L226)，移植<br/>[codex-retry-gateway `gateway.mjs:445-474`](https://github.com/nonononull/codex-retry-gateway/blob/ef7fc5a0f9da125b91431cd99bcf6fd9387a53b2/gateway.mjs#L445-L474)，重写 | head、event、done | 读几个字段 | 转发和用量 | 开 | 第一版 |
-| `ft-headers` | 记录往返四个方向的头 | 稳定部分只存一次，四个方向只多 863 字节 | [GoModel `requestlog/entry_capture.go:54-72`](https://github.com/ENTERPILOT/GoModel/blob/51e11f61467fef933a47bf82334d39f0db1697ae/internal/requestlog/entry_capture.go#L54-L72)，移植<br/>[axonhub `orchestrator/request_execution.go:66-86`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/orchestrator/request_execution.go#L66-L86)，移植 | inbound、head、event、attempt_end、done | 每个头分档一次，敏感头算一次 HMAC | 用量和事实 | 开 | 第一版 |
+| 核心：事实 | 记录每次尝试的模型、推理强度等事实 | 响应头、流内的头、正文三处都读，改一处藏不住 | [codex `sse/responses.rs:207-226`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/codex-api/src/sse/responses.rs#L207-L226)，移植<br/>[codex-retry-gateway `gateway.mjs:445-474`](https://github.com/nonononull/codex-retry-gateway/blob/ef7fc5a0f9da125b91431cd99bcf6fd9387a53b2/gateway.mjs#L445-L474)，重写 | head、event、done | 读几个字段 | 转发和用量 | 开 | 第一版 |
+| 核心：往返头 | 记录往返四个方向的头 | 稳定部分只存一次，四个方向只多 863 字节 | [GoModel `requestlog/entry_capture.go:54-72`](https://github.com/ENTERPILOT/GoModel/blob/51e11f61467fef933a47bf82334d39f0db1697ae/internal/requestlog/entry_capture.go#L54-L72)，移植<br/>[axonhub `orchestrator/request_execution.go:66-86`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/orchestrator/request_execution.go#L66-L86)，移植 | inbound、head、event、attempt_end、done | 每个头分档一次，敏感头算一次 HMAC | 用量和事实 | 开 | 第一版 |
 | `ft-model-check` | 发现服务器换了模型 | 官方客户端用的就是这个办法，不花额外请求 | [codex `session/mod.rs:5619-5657`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/core/src/session/mod.rs#L5619-L5657)，移植<br/>[chatgpt-route-inspector `core/assessment.ts:24-28`](https://github.com/Liu-Bot24/chatgpt-route-inspector/blob/e674207f35838d564b8c6a7742f5c3367cbbc643/src/core/assessment.ts#L24-L28)，重写 | 检测器 | 无，后台运行 | 全部转发 | 开 | 第一版 |
 | `ft-turnstate` | 换密钥时清掉上一家的会话状态 | 这个值属于签发它的账号，带错会串号 | [codex `src/client.rs:926-930`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/core/src/client.rs#L926-L930)，移植<br/>[codex `src/client.rs:2236-2240`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/core/src/client.rs#L2236-L2240)，移植 | head、event、outbound | 一次 HMAC 加一次查表 | 选路。关掉会违反官方约定，所以默认开 | 开 | 第一版 |
 | `ft-fingerprint` | 导入指纹检测报告（已删，理由见 docs/plans/66） | 靠模型选数的习惯认模型，不信它自报的名字 | [lm-detector `src/lib.rs:164-182`](https://github.com/Ikaleio/lm-detector/blob/8256f190c9cccb72e16ad0d2827e057644f657df/sdk/rust/src/lib.rs#L164-L182)，思路<br/>[lm-detector `src/lib.rs:236-243`](https://github.com/Ikaleio/lm-detector/blob/8256f190c9cccb72e16ad0d2827e057644f657df/sdk/rust/src/lib.rs#L236-L243)，思路 | 结论接口 | 无 | 全部。探测由外部程序发起 | 关 | 第二版 |
@@ -64,7 +64,7 @@
 说明：
 
 - “钩子”一列里的“身份识别、凭据端口、转换端口、检测器、写线程”不是钩子，是 `Parts` 里的其他零件，见架构文档 6.2。
-- `ft-headers` 的体积是实测，见架构文档 15.4。
+- 往返头记录的体积是实测，见架构文档 15.4。
 - `cred-client-login` 默认编译进来，但要你在上游里写 `auth = "client"` 才会用到。
 - axonhub 的 `llm/` 目录是 LGPL-3.0，其余部分是 Apache-2.0，所以同一个仓库会同时出现“移植”和“重写”。
 - 界面 `ui/` 也能整个去掉，思路来自 GoModel 的轻量控制台。

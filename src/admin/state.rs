@@ -106,6 +106,11 @@ pub(super) fn totals(app: &App) -> Value {
     })
 }
 
+/// 不认识的头存原值还是只存长度，和配置文件里的写法一样。
+fn shown(value: bool) -> &'static str {
+    if value { "value" } else { "length" }
+}
+
 pub(super) fn state(app: &App) -> Value {
     let snapshot = app.snapshot();
     let config = &snapshot.config;
@@ -132,6 +137,13 @@ pub(super) fn state(app: &App) -> Value {
         "replay_unknown": config.replay_unknown,
         "sticky_minutes": config.sticky_minutes,
         "quota_percent": config.quota_percent,
+        "headers": {
+            "enabled": config.headers.enabled,
+            "keep_days": config.headers.keep_days,
+            "unknown_response": shown(config.headers.show_unknown_response),
+            "unknown_request": shown(config.headers.show_unknown_request),
+            "record": config.headers.record,
+        },
         "retry_empty": config.retry_empty,
         "max_tries": config.max_tries,
         "strategy": config.strategy,

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::{Failure, Outcome};
 use crate::accounts::{Place, header_value, utc};
 use crate::config::{Config, Draft, EditError};
-use crate::import::{parse_import, read_local};
+use crate::import::{parse_import, read_local, refuse_admin_key};
 use crate::oauth::{self, OnLogin};
 use crate::said::Said;
 use crate::secrets::Secrets;
@@ -51,6 +51,8 @@ fn problem(key: &str, value: &str) -> Option<Said> {
         Some(Said::new("login.line_empty"))
     } else if key.starts_with("secret:") {
         Some(Said::new("login.key_reference"))
+    } else if let Err(why) = refuse_admin_key(value) {
+        Some(why)
     } else if value.contains(odd) {
         Some(Said::new("login.key_spaces"))
     } else {
@@ -179,16 +181,14 @@ fn put_setup_token(
 
 #[derive(Deserialize)]
 pub(super) struct Reveal {
-    /// 再输一次的管理口令。
-    password: String,
     /// 有值是改成它，没有是查看。
     value: Option<String>,
 }
 
-/// 查看或改一个账号的凭据。回答带明文，只能走不打码的回复。`local` 是本机口令，否则是手机口令。
+/// 查看或改一个账号的凭据。回答带明文，只能走不打码的回复。`local` 是本机口令登录的会话，手机口令的不给。
 pub(super) fn secret(app: &App, id: u32, local: bool, ask: Reveal) -> Outcome {
-    if ask.password != app.admin_token && !super::phone::knows(app, &ask.password) {
-        return Err(Failure::new(StatusCode::FORBIDDEN, "password", Said::new("error.password_wrong")));
+    if !local {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "local_only", Said::new("error.local_only")));
     }
     if let Some(value) = &ask.value {
         app.update(None, |draft| replace(app, draft, id, value.trim()))?;
@@ -206,9 +206,8 @@ pub(super) fn secret(app: &App, id: u32, local: bool, ask: Reveal) -> Outcome {
         (_, Some(Secret::OAuth(_))) => app.pool.export(&[id]).map_err(Failure::bad)?,
         _ => return Err(Failure::bad(Said::new("login.token_unread"))),
     };
-    // 只记谁在什么时候看过，不记内容。日志只收 warn 以上。
-    let who = if local { "本机口令" } else { "手机口令" };
-    log::warn!("{} {who} 查看了账号 {id} 的凭据", utc(now_ms()));
+    // 只记什么时候看过，不记内容。日志只收 warn 以上。
+    log::warn!("{} 查看了账号 {id} 的凭据", utc(now_ms()));
     Ok(json!({ "content": content }))
 }
 
