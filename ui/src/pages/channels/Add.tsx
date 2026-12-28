@@ -5,7 +5,7 @@ import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, Button, Card, Dialog, Field, IconButton, Label, PressArea, Protocols, StateMark, TextField, toast } from "../../ui";
 import { follow, LoginDialog, loginTo } from "./Login";
-import { busy, channels, load, place, presets, run, say } from "./state";
+import { busy, channels, load, place, presets, run, why } from "./state";
 
 const narrow = () => windowSize().width < 760;
 const URL_LIKE = /https?:\/\/[^\s"'`,;<>{}]+/;
@@ -58,7 +58,7 @@ function Custom() {
   };
   const check = () => run("discover", async () => {
     const at = withScheme(url());
-    try { look.set({ url: at, found: await discover(at, keys().trim().split("\n")[0].split(/[,，\t]/)[0].trim()) }); } catch (error) { look.set({ url: at, wrong: say(error) }); }
+    try { look.set({ url: at, found: await discover(at, keys().trim().split("\n")[0].split(/[,，\t]/)[0].trim()) }); } catch (error) { look.set({ url: at, wrong: why(error) }); }
   });
   const free = (name: string) => { const taken = new Set(channels().map((one) => one.name)); let next = name; for (let n = 2; taken.has(next); n++) next = `${name} ${n}`; return next; };
   const add = () => run("add", async () => {
@@ -73,7 +73,7 @@ function Custom() {
   return (
     <Card title={t("channels.fill_url")} icon="address">
       <Field label={t("channels.url")} help={url().trim() ? t("channels.will_use", { url: withScheme(url()) }) : t("channels.url_help")}><TextField mono clearable label={t("channels.url")} placeholder="api.example.com" value={url()} onChange={(text) => take(text, url.set)} /></Field>
-      <Field label={t("channels.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("channels.key")} placeholder="sk-…" value={keys()} onChange={(text) => take(text, keys.set)} /></Field>
+      <Field label={t("common.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("common.key")} placeholder="sk-…" value={keys()} onChange={(text) => take(text, keys.set)} /></Field>
       <If when={look()}>{(got) => (
         <View class="gap-2 rounded-(--radius) bg-muted px-3 py-2.5">
           <If when={got().found} else={<><StateMark icon="bad" tone="red" text={t("channels.unreachable")} /><Label wrap text={got().wrong ?? ""} /></>}>{(found) => (
@@ -83,7 +83,7 @@ function Custom() {
           )}</If>
         </View>
       )}</If>
-      <View class="flex-row flex-wrap justify-end gap-2"><Button text={t("channels.try_first")} icon="test" busy={busy().discover} disabled={!ready()} onPress={check} /><Button text={t("channels.add_it")} icon="plus" variant="primary" busy={busy().add} disabled={!ready()} onPress={add} /></View>
+      <View class="flex-row flex-wrap justify-end gap-2"><Button text={t("channels.try_first")} icon="test" busy={busy().discover} disabled={!ready()} onPress={check} /><Button text={t("common.add")} icon="plus" variant="primary" busy={busy().add} disabled={!ready()} onPress={add} /></View>
     </Card>
   );
 }
@@ -144,8 +144,8 @@ function Official(props: { preset: Preset; target?: Channel }) {
       </If>
       <If when={has("api_key") || props.target}>
         <Card title={has("api_key") ? t("channels.use_key") : t("channels.paste_login")} icon="key" class={half()}>
-          <Field label={has("api_key") ? t("channels.key") : t("channels.login_data")} help={(has("setup_token") ? t("channels.setup_token") : "") + (props.target ? t("channels.paste_more") : t("channels.keys_help"))}><TextField mono multiline label={t("channels.key")} placeholder={props.preset.id === "anthropic" ? "sk-ant-…" : "sk-…"} value={keys()} onChange={keys.set} /></Field>
-          <View class="flex-row justify-end"><Button text={t("channels.add_it")} icon="plus" variant={has("oauth") ? "secondary" : "primary"} busy={busy().add} disabled={!keys().trim()} onPress={add} /></View>
+          <Field label={has("api_key") ? t("common.key") : t("channels.login_data")} help={[has("setup_token") && t("channels.setup_token"), t(props.target ? "channels.paste_more" : "channels.keys_help")].filter(Boolean).join("\n")}><TextField mono multiline label={t("common.key")} placeholder={props.preset.id === "anthropic" ? "sk-ant-…" : "sk-…"} value={keys()} onChange={keys.set} /></Field>
+          <View class="flex-row justify-end"><Button text={t("common.add")} icon="plus" variant={has("oauth") ? "secondary" : "primary"} busy={busy().add} disabled={!keys().trim()} onPress={add} /></View>
         </Card>
       </If>
     </View>

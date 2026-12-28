@@ -6,9 +6,9 @@ import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer
 import { brandOf, cacheRate, converted, errorText, inputTotal, short, speedOf, Status, tagsOf, used } from "./cells";
 import { all, open, opened, openSession, type Part, rows, session } from "./state";
 
-const WHY: Record<string, string> = { get weighted() { return t("requests.why_weighted"); }, get priority() { return t("requests.why_priority"); }, get least_used() { return t("requests.why_least_used"); }, get least_inflight() { return t("requests.why_least_inflight"); }, get prefer() { return t("requests.why_prefer"); }, get replay() { return t("requests.why_replay"); }, get strip() { return t("requests.why_strip"); }, get refresh() { return t("requests.why_refresh"); } };
+const WHY: Record<string, string> = { get weighted() { return t("common.round_robin"); }, get priority() { return t("common.priority"); }, get least_used() { return t("common.most_left"); }, get least_inflight() { return t("common.least_busy"); }, get prefer() { return t("requests.why_prefer"); }, get replay() { return t("requests.why_replay"); }, get strip() { return t("requests.why_strip"); }, get refresh() { return t("requests.why_refresh"); } };
 const COMPACTED = { get prompt() { return t("requests.by_client"); }, get remote() { return t("requests.by_vendor"); }, get inline() { return t("requests.by_vendor_inline"); } };
-const LINES = { get input() { return t("requests.input"); }, get cache_read() { return t("requests.cache_read"); }, get cache_write() { return t("requests.cache_write_5m"); }, get cache_write_1h() { return t("requests.cache_write_1h"); }, get output() { return t("requests.output"); } };
+const LINES = { get input() { return t("common.input"); }, get cache_read() { return t("common.cache_read"); }, get cache_write() { return t("requests.cache_write_5m"); }, get cache_write_1h() { return t("requests.cache_write_1h"); }, get output() { return t("common.output"); } };
 
 /** 两边合成一份，名字不分大小写；改过的在前，一样的在后。 */
 function compare(before: [string, string][], after: [string, string][]): Change[] {
@@ -17,7 +17,7 @@ function compare(before: [string, string][], after: [string, string][]): Change[
   const list = [...new Set([...a.keys(), ...b.keys()])].map((name) => ({ name, before: a.get(name) ?? null, after: b.get(name) ?? null }));
   return [...list.filter((one) => one.before !== one.after), ...list.filter((one) => one.before === one.after)];
 }
-const facts = (model: string | null, effort: string | null, protocol: string | null) => [[t("requests.model"), model], [t("requests.effort"), effort], [t("requests.protocol"), protocol]].filter((one): one is [string, string] => !!one[1]);
+const facts = (model: string | null, effort: string | null, protocol: string | null) => [[t("common.model"), model], [t("requests.effort"), effort], [t("common.api"), protocol]].filter((one): one is [string, string] => !!one[1]);
 function changes(full: Full) {
   const last = full.tries.at(-1);
   const request = last && (full.req_headers.length || last.req_headers.length) ? compare([...facts(full.model, full.effort, full.protocol), ...full.req_headers], [...facts(last.model_sent || full.upstream_model, full.effort_sent, last.protocol ?? full.upstream_protocol), ...last.req_headers]) : [];
@@ -60,8 +60,8 @@ export function Detail() {
           <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1"><Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} /><Label size="xs" tone="muted" text={[row().channel, row().account].filter(Boolean).join(" · ") || t("requests.no_channel")} /><If when={row().client}><Client name={row().client} /></If>
             <If when={row().session} else={<Label size="xs" tone="muted" text={t("requests.no_session")} />}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); if (session() !== id()) openSession(id()); }} />}</If></View>
           <If when={row().error}><StateMark icon="bad" tone="red" text={t("requests.why_failed")} /><Label text={errorText(row().error)} wrap /><If when={errorText(row().error) !== row().error}><Label size="xs" tone="muted" text={t("requests.original", { text: row().error })} wrap /></If></If>
-          <Stats columns={4} items={[{ key: "dur", get label() { return t("requests.total"); }, icon: "duration", value: T.duration(row().duration_ms) }, { key: "first", get label() { return t("requests.ttft"); }, icon: "firstToken", value: row().ttft_ms == null ? "–" : T.duration(row().ttft_ms!), tone: row().ttft_ms == null ? "faint" : T.level.first(row().ttft_ms!) },
-            { key: "speed", get label() { return t("requests.speed"); }, icon: "speed", value: speedOf(row()) == null ? "–" : T.speed(speedOf(row())!), tone: speedOf(row()) == null ? "faint" : T.level.speed(speedOf(row())!) }, { key: "cost", get label() { return t("requests.cost"); }, icon: "cost", value: row().cost_usd == null ? "–" : T.money(row().cost_usd!) }]} />
+          <Stats columns={4} items={[{ key: "dur", get label() { return t("requests.total"); }, icon: "duration", value: T.duration(row().duration_ms) }, { key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", value: row().ttft_ms == null ? "–" : T.duration(row().ttft_ms!), tone: row().ttft_ms == null ? "faint" : T.level.first(row().ttft_ms!) },
+            { key: "speed", get label() { return t("requests.speed"); }, icon: "speed", value: speedOf(row()) == null ? "–" : T.speed(speedOf(row())!), tone: speedOf(row()) == null ? "faint" : T.level.speed(speedOf(row())!) }, { key: "cost", get label() { return t("common.cost"); }, icon: "cost", value: row().cost_usd == null ? "–" : T.money(row().cost_usd!) }]} />
         </Section>
       )}</If>
       <If when={row()?.compact}>
@@ -84,7 +84,7 @@ export function Detail() {
             <Segments label={t("requests.split")} parts={full().result === "error" ? [{ key: "bad", size: 1, tone: "red" }] : full().ttft_ms == null ? [{ key: "all", size: 1, tone: "default" }] : [{ key: "wait", size: full().ttft_ms!, tone: "default" }, { key: "out", size: Math.max(0, full().duration_ms - full().ttft_ms!), tone: "blue" }]} />
             <Label size="xs" tone="muted" text={full().result === "error" ? t("requests.failed_after", { time: T.duration(full().duration_ms) }) : full().ttft_ms == null ? t("requests.whole", { time: T.duration(full().duration_ms) }) : t("requests.wait_out", { wait: T.duration(full().ttft_ms!), out: T.duration(Math.max(0, full().duration_ms - full().ttft_ms!)) })} />
           </Section>
-          <Section title={t("requests.cost")} note={t("requests.cost_note")} ref={(view) => (places.cost = view)}>
+          <Section title={t("common.cost")} note={t("requests.cost_note")} ref={(view) => (places.cost = view)}>
             <If when={used(full())} else={<Label tone="muted" text={t("requests.no_usage")} />}>
               <Each of={full().bill} key={(bill) => bill.seq}>{(bill) => (
                 <View><If when={full().bill.length > 1}><Label size="xs" strong text={t("requests.attempt_n", { n: bill().seq })} /></If>
@@ -93,11 +93,11 @@ export function Detail() {
               )}</Each>
               <If when={full().usage.reasoning}><Label size="xs" tone="muted" text={t("requests.of_reasoning", { n: T.count(full().usage.reasoning) })} /></If>
               <If when={cacheRate(full()) != null}><View class="h-6 flex-row items-center"><Label grow text={t("requests.rate_of", { n: T.count(inputTotal(full())) })} /><Label strong tone={T.level.cache(cacheRate(full()) ?? 0)} text={T.percent(cacheRate(full()) ?? 0, 1)} /></View></If>
-              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<Pill text={full().cost_pending ? t("requests.still_pricing") : t("requests.unpriced")} tone="yellow" />}><Amount kind="money" digits={4} int={3} strong value={full().cost_usd} /></If></View>
+              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<Pill text={full().cost_pending ? t("requests.still_pricing") : t("common.unpriced")} tone="yellow" />}><Amount kind="money" digits={4} int={3} strong value={full().cost_usd} /></If></View>
             </If>
           </Section>
           <Section title={t("requests.headers")} tall={windowSize().height - 150} ref={(view) => (places.head = view)} actions={<><SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class="w-44" /><CopyButton label={t("requests.copy_masked")} text={() => asText(changes(full()))} /></>}>
-            <Each of={changes(full())} key={(one) => one.title}>{(one) => <Changes title={one().title} note={one().note} list={one().list.filter((item) => `${item.name} ${item.before} ${item.after}`.toLowerCase().includes(find().toLowerCase()))} empty={one().list.length ? t("requests.none_match") : t("requests.no_record")} />}</Each>
+            <Each of={changes(full())} key={(one) => one.title}>{(one) => <Changes title={one().title} note={one().note} list={one().list.filter((item) => `${item.name} ${item.before} ${item.after}`.toLowerCase().includes(find().toLowerCase()))} empty={one().list.length ? t("common.no_match") : t("requests.no_record")} />}</Each>
           </Section>
         </>
       )}</If>

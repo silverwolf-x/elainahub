@@ -30,22 +30,22 @@ const number = (key: string, title: string, kind: "money" | "count" | "tokens" |
   ({ key, title, width, grow: 1, text: (row) => String(value(row) ?? ""), sort: value, amount: { kind, value } });
 const columns = (): Column<Group>[] => [
   { key: "rank", title: "#", width: 72, text: (row) => `${row.rank} ${moved(row)}`, sort: (row) => row.rank, hint: () => t("board.rank_hint") },
-  { key: "name", get title() { return t("board.name"); }, width: 220, text: title, sort: title, cell: (row) => <Name row={row()} /> },
-  number("cost", t("board.cost"), "money", cost, 110),
+  { key: "name", get title() { return t("common.name"); }, width: 220, text: title, sort: title, cell: (row) => <Name row={row()} /> },
+  number("cost", t("common.cost"), "money", cost, 110),
   number("share", t("board.share"), "percent", share, 84),
   { key: "change", get title() { return t("board.change"); }, width: 84, grow: 1, align: "end", text: (row) => { const v = change(row); return v === null ? "–" : `${arrow(v)} ${Math.round(Math.abs(v) * 100)}%`; }, sort: change },
-  number("requests", t("board.requests"), "count", (row) => row.requests, 80),
+  number("requests", t("nav.requests"), "count", (row) => row.requests, 80),
   number("tokens", "Token", "tokens", tokens, 90),
-  number("cache", t("board.cache_rate"), "percent", cache, 84),
+  number("cache", t("common.cache_rate"), "percent", cache, 84),
   { ...number("ok", t("board.success"), "percent", okRate, 84), press: (row) => toRequests({ [dim()]: row.id, ...(row.errors ? { result: "error" } : {}) }), hint: (row) => (row.errors ? t("board.see_failed") : t("board.see_these")) },
-  number("first", t("board.ttft"), "time", (row) => row.ttft, 84),
+  number("first", t("common.ttft"), "time", (row) => row.ttft, 84),
   number("speed", "t/s", "speed", (row) => row.speed, 84),
 ];
 
 export function Rank() {
   const found = () => groups().filter((row) => title(row).toLowerCase().includes(search().trim().toLowerCase()));
   return (
-    <Card title={t("board.ranking")} flush actions={<><Segmented label={t("board.rank_by")} value={dim()} options={DIMS} onChange={dim.set} /><SearchField class="w-44" value={search()} placeholder={t("board.name")} onChange={search.set} /></>}>
+    <Card title={t("board.ranking")} flush actions={<><Segmented label={t("board.rank_by")} value={dim()} options={DIMS} onChange={dim.set} /><SearchField class="w-44" value={search()} placeholder={t("common.name")} onChange={search.set} /></>}>
       <View class="h-96">
         <DataTable label={t("board.ranking")} rows={found()} columns={columns()} onRow={only}
           card={(row) => (
@@ -54,7 +54,7 @@ export function Rank() {
               <Text class="text-xs tabular-nums text-muted-foreground">{t("board.row_counts", { n: row().requests, failed: row().errors })}</Text>
             </View>
           )}
-          empty={<Empty icon="requests" title={search() ? t("board.no_match") : t("board.no_requests")} />} />
+          empty={<Empty icon="requests" title={search() ? t("board.no_match") : t("common.no_requests_in_range")} />} />
       </View>
     </Card>
   );

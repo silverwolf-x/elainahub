@@ -4,7 +4,7 @@ import { cancelLogin, deleteChannel, Failure, finishLogin, loginStatus, type Log
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, copyText, Dialog, Field, Label, StateMark, TextField, toast } from "../../ui";
-import { busy, complain, load, run, say } from "./state";
+import { busy, complain, load, run, why } from "./state";
 
 /** 正在进行的登录。fresh 是为它新建的渠道，没登成就一起收走。 */
 const now = signal<{ channel: number; kind: "codex" | "claude"; fresh: boolean; status: LoginStatus } | null>(null);
@@ -38,7 +38,7 @@ async function watch(ticket: string) {
       trouble.set("");
       await settle({ ...got, ticket });
     } catch (error) {
-      trouble.set(t("channels.progress_failed", { why: say(error) }));
+      trouble.set(t("channels.progress_failed", { why: why(error) }));
       if (error instanceof Failure && error.status === 404) return;
     }
   }
@@ -59,7 +59,7 @@ const open = async (url: string) => {
   try {
     if (!(await openUrl(url)).opened) throw new Error(t("channels.no_browser"));
   } catch (error) {
-    toast({ text: t("channels.open_yourself", { why: say(error) }), tone: "red" });
+    toast({ text: t("channels.open_yourself", { why: why(error) }), tone: "red" });
   }
 };
 

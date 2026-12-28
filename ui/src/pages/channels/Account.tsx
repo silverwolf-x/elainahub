@@ -29,19 +29,19 @@ export function AccountDrawer(props: { channel: Channel }) {
   };
   return (
     <>
-      <Drawer open={opened() !== null && props.channel.accounts.some((one) => one.id === opened())} onClose={close} title={now() ? nameOf(now()!) : t("channels.account")} note={t("channels.autosave")}
-        footer={<><Button text={t("common.delete")} icon="trash" variant="danger" onPress={() => asking.set("delete")} /><View class="flex-1" /><If when={now()?.kind !== "client_login"}><Button text={t("channels.test")} icon="test" variant="primary" busy={!!now() && tests()[`a${now()!.id}`] === null} onPress={() => test(`a${now()!.id}`, props.channel, now())} /></If></>}>
+      <Drawer open={opened() !== null && props.channel.accounts.some((one) => one.id === opened())} onClose={close} title={now() ? nameOf(now()!) : t("common.account")} note={t("channels.autosave")}
+        footer={<><Button text={t("common.delete")} icon="trash" variant="danger" onPress={() => asking.set("delete")} /><View class="flex-1" /><If when={now()?.kind !== "client_login"}><Button text={t("common.test")} icon="test" variant="primary" busy={!!now() && tests()[`a${now()!.id}`] === null} onPress={() => test(`a${now()!.id}`, props.channel, now())} /></If></>}>
         <If when={now()}>{(one) => (
           <>
             <Outcome result={tests()[`a${one().id}`]} />
-            <Section title={t("channels.status")} actions={<Switch label={t("channels.enable")} text={t("channels.enable")} on={one().enabled} onChange={(on) => void set("enabled", on, on ? t("channels.on") : t("channels.off"))} />}>
+            <Section title={t("common.status")} actions={<Switch label={t("common.enable")} text={t("common.enable")} on={one().enabled} onChange={(on) => void set("enabled", on, on ? t("common.enabled") : t("common.disabled"))} />}>
               <View class="flex-row items-center gap-2"><StateMark icon={stateOf(one()).icon} tone={stateOf(one()).tone} text={stateOf(one()).text} /><Label grow tone="muted" wrap text={stateOf(one()).note} />
                 <If when={["cooling", "restricted", "needs_login"].includes(one().status.state) || one().limited.length}><Button size="sm" text={t("channels.retry_now")} busy={busy().reset} onPress={() => act("reset", t("channels.usable_again"))} /></If></View>
               <Fact name={t("channels.kind")} text={[KIND[one().kind], one().plan].filter(Boolean).join(" · ")} /><Fact name={t("channels.email")} text={one().email} />
               <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} /><Fact name={t("channels.last_error")} tone="red" text={one().last_error} />
             </Section>
             <If when={one().kind !== "client_login"}>
-              <Section title={signedIn(one()) ? t("channels.quota") : t("channels.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy().usage || busy().balance} onPress={() => act(signedIn(one()) ? "usage" : "balance", t("channels.updated"))} />}>
+              <Section title={signedIn(one()) ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy().usage || busy().balance} onPress={() => act(signedIn(one()) ? "usage" : "balance", t("channels.updated"))} />}>
                 <Each of={one().windows} key={(window) => window.label}>{(window) => <Window reset one={window()} />}</Each>
                 <If when={signedIn(one())} else={<View class="flex-row items-center gap-2"><Left balance={one().balance} int={1} /><Label size="xs" tone="muted" grow wrap text={one().balance?.error ?? (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
                   <If when={!one().windows.length}><Label tone="muted" text={one().usage_error || t("channels.never_checked")} /></If>
@@ -58,10 +58,10 @@ export function AccountDrawer(props: { channel: Channel }) {
               </If>
               <If when={one().kind === "client_login"}><Label tone="muted" wrap text={t("channels.client_note")} /></If>
             </Section>
-            <Section title={t("channels.settings")}>
-              <Field row label={t("channels.name")}><EditField class="w-60" label={t("channels.name")} value={one().label} placeholder={nameOf(one())} onSave={(value) => void set("label", value, t("channels.name_saved"))} /></Field>
+            <Section title={t("nav.settings")}>
+              <Field row label={t("common.name")}><EditField class="w-60" label={t("common.name")} value={one().label} placeholder={nameOf(one())} onSave={(value) => void set("label", value, t("channels.name_saved"))} /></Field>
               <Field row label={t("channels.note")}><EditField class="w-60" label={t("channels.note")} value={one().note} onSave={(value) => void set("note", value, t("channels.note_saved"))} /></Field>
-              <Field row label={t("channels.priority")} help={props.channel.strategy === "priority" ? t("channels.priority_help") : t("channels.priority_unused")}><EditField number class="w-28" label={t("channels.priority")} value={String(one().priority)} onSave={(value) => void set("priority", Number(value), t("channels.priority_saved"))} /></Field>
+              <Field row label={t("common.priority")} help={props.channel.strategy === "priority" ? t("channels.priority_help") : t("channels.priority_unused")}><EditField number class="w-28" label={t("common.priority")} value={String(one().priority)} onSave={(value) => void set("priority", Number(value), t("channels.priority_saved"))} /></Field>
               <Field row label={t("channels.concurrency")} help={t("channels.zero_unlimited")}><EditField number class="w-28" unit={t("channels.concurrency_unit")} label={t("channels.concurrency_label")} value={String(one().concurrency)} onSave={(value) => void set("concurrency", Number(value), t("channels.limit_saved"))} /></Field>
               <Field row label={t("channels.rpm")} help={t("channels.zero_unlimited")}><EditField number class="w-28" unit={t("channels.rpm_unit")} label={t("channels.rpm_label")} value={String(one().rpm)} onSave={(value) => void set("rpm", Number(value), t("channels.limit_saved"))} /></Field>
               <Field row label={t("channels.proxy")} help={t("channels.proxy_help")}><EditField mono class="w-60" label={t("channels.proxy")} placeholder={t("channels.proxy_channel")} value={one().proxy} onSave={(value) => void set("proxy", value, t("channels.proxy_saved"))} /></Field>

@@ -48,14 +48,14 @@ async function flip(plugin: Plugin, on: boolean, undoable = true) {
 }
 function toggle(plugin: Plugin, on: boolean) {
   // 外部插件是原生程序，启用前要认一次。
-  if (on && plugin.form === "dll") ask.set({ title: t("plugins.enable_external"), text: t("plugins.external_warn", { hash: plugin.sha256 }), action: t("plugins.enable"), run: () => flip(plugin, true) });
+  if (on && plugin.form === "dll") ask.set({ title: t("plugins.enable_external"), text: t("plugins.external_warn", { hash: plugin.sha256 }), action: t("common.enable"), run: () => flip(plugin, true) });
   else void flip(plugin, on);
 }
 
 async function set(plugin: Plugin, key: string, value: unknown) {
   try {
     await call("PATCH", "config", { revision: revision(), set: { [`/feature/${plugin.id}/${key}`]: value } });
-    toast(t("plugins.saved"));
+    toast(t("common.saved"));
   } catch (error) {
     fail(error);
   }
@@ -175,13 +175,13 @@ function Panel() {
             </If>
             <If when={actions().length}>
               <Section title={t("plugins.actions")} note={one().enabled ? "" : t("plugins.off_note")}>
-                <If when={needsAccount()}><Select label={t("plugins.account")} placeholder={accounts().length ? t("plugins.pick_account") : t("plugins.no_accounts")} searchable value={account()} options={accounts()} onChange={(value) => { account.set(value); answer.set(""); void readViews(one()); }} /></If>
+                <If when={needsAccount()}><Select label={t("common.account")} placeholder={accounts().length ? t("plugins.pick_account") : t("common.no_accounts")} searchable value={account()} options={accounts()} onChange={(value) => { account.set(value); answer.set(""); void readViews(one()); }} /></If>
                 <View class="flex-row flex-wrap gap-2"><Each of={actions()} key={(a) => a.id}>{(a) => <Button size="sm" text={word(one().id, `action_${a().id}`, a().label)} disabled={!one().enabled || (a().slot === "account" && !account())} onPress={() => void press(one(), a())} />}</Each></View>
                 <If when={answer()}><Label size="xs" wrap text={answer()} /></If>
               </Section>
             </If>
             <If when={views().length}>
-              <Segmented label={t("plugins.range")} value={hours()} options={[{ value: "24", text: t("plugins.h24") }, { value: "168", text: t("plugins.d7") }, { value: "720", text: t("plugins.d30") }]} onChange={(value) => { hours.set(value); void readViews(one()); }} />
+              <Segmented label={t("common.range")} value={hours()} options={[{ value: "24", text: t("plugins.h24") }, { value: "168", text: t("common.week") }, { value: "720", text: t("common.month") }]} onChange={(value) => { hours.set(value); void readViews(one()); }} />
             </If>
             <Results />
             <If when={notes(one().id).length}>
@@ -241,7 +241,7 @@ function Actions(props: { plugin: Plugin; configurable: boolean }) {
   const one = () => props.plugin;
   return (
     <View class="w-28 flex-row items-center justify-end gap-2">
-      <Switch label={t("common.enable", { name: word(one().id, "name", one().manifest.name) })} on={one().enabled} onChange={(on) => toggle(one(), on)} />
+      <Switch label={t("common.enable_name", { name: word(one().id, "name", one().manifest.name) })} on={one().enabled} onChange={(on) => toggle(one(), on)} />
       <View class="w-7 items-center"><If when={props.configurable}><IconButton icon="settings" label={t("plugins.configure", { name: word(one().id, "name", one().manifest.name) })} onPress={() => open(one())} /></If></View>
       <View class="w-7 items-center"><If when={one().form !== "builtin"}><IconButton icon="trash" tone="red" label={t("plugins.remove_of", { name: word(one().id, "name", one().manifest.name) })} onPress={() => remove(one().id)} /></If></View>
     </View>
@@ -272,7 +272,7 @@ export function Plugins() {
         <If when={listing()!.paused}><Card><Label wrap tone="yellow" text={listing()!.paused} /><Button text={t("plugins.resume")} onPress={resume} /></Card></If>
         <View class="flex-row flex-wrap items-center gap-2">
           <SearchField label={t("plugins.search")} placeholder={t("plugins.search")} value={query()} onChange={query.set} />
-          <Segmented label={t("plugins.status")} value={shown()} options={[{ value: "all", text: t("plugins.all") }, { value: "on", text: t("plugins.on") }, { value: "off", text: t("plugins.off") }]} onChange={shown.set} />
+          <Segmented label={t("common.status")} value={shown()} options={[{ value: "all", text: t("common.all") }, { value: "on", text: t("plugins.on") }, { value: "off", text: t("plugins.off") }]} onChange={shown.set} />
         </View>
         <If when={groups().length} else={<Empty icon="search" title={t("plugins.no_match")} />}>
           <Card flush>

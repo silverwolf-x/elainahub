@@ -4,10 +4,10 @@ import type { PriceEntry, Rate } from "../../api";
 import * as T from "../../text";
 import { Amount, Label, Pill, type PillSpec } from "../../ui";
 
-const VENDORS: Record<string, string> = { openai: "OpenAI", anthropic: "Anthropic", gemini: "Google", google: "Google", deepseek: "DeepSeek", moonshot: "Moonshot", kimi: "Moonshot", get zhipu() { return t("models.zhipu"); }, get zai() { return t("models.zhipu"); }, qwen: "Qwen", xai: "xAI", mistral: "Mistral" };
-export const vendorName = (id: string) => VENDORS[id] ?? (id || t("models.other"));
+const VENDORS: Record<string, string> = { openai: "OpenAI", anthropic: "Anthropic", gemini: "Google", google: "Google", deepseek: "DeepSeek", moonshot: "Moonshot", kimi: "Moonshot", get zhipu() { return t("brand.zhipu"); }, get zai() { return t("brand.zhipu"); }, qwen: "Qwen", xai: "xAI", mistral: "Mistral" };
+export const vendorName = (id: string) => VENDORS[id] ?? (id || t("plugins.group_other"));
 
-export const KEYS = [["in", "models.in"], ["read", "models.read"], ["write", "models.write"], ["out", "models.out"]] as const;
+export const KEYS = [["in", "common.input"], ["read", "common.cache_read"], ["write", "common.cache_write"], ["out", "common.output"]] as const;
 
 export const rateName = (rate: Rate) =>
   [rate.tier && rate.tier !== "standard" ? rate.tier : "", rate.over ? `>${Math.round(rate.over / 1000)}K` : "", rate.week ? t("models.time_of_day") : "", rate.from ? t("models.since", { date: rate.from.slice(0, 10) }) : ""].filter(Boolean).join(" ") || t("models.standard");

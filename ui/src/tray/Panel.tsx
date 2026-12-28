@@ -91,7 +91,7 @@ function attention({ state, guard }: Shown) {
     const dull = guard.find((one) => one.account_id === account.id && one.state === "degraded");
     const fullest = account.windows.filter(current).sort((a, b) => b.used_permille - a.used_permille)[0];
     const hit: [number, string] | undefined =
-      status.state === "needs_login" ? [0, t("panel.login")]
+      status.state === "needs_login" ? [0, t("common.sign_in_again")]
       : status.state === "restricted" ? [1, t("panel.restricted", { why: status.reason ?? "" })]
       : dull ? [2, dull.still_used ? t("panel.dull_used") : t("panel.dull_skipped")]
       : fullest && fullest.used_permille >= NEARLY_USED ? [3, t("panel.quota_full", { label: fullest.label, used: percent(fullest.used_permille / 1000) })]
@@ -107,9 +107,9 @@ function today({ stats }: Shown): StatItem[] {
   const { usage } = stats;
   return [
     { key: "cost", label: t("panel.cost_today"), icon: "cost", value: !stats.count ? "—" : stats.cost_usd == null ? t("panel.unpriced") : money(stats.cost_usd), note: note(stats.cost_unknown ? t("panel.unpriced_n", { n: count(stats.cost_unknown) }) : "") },
-    { key: "count", label: t("nav.requests"), icon: "requests", value: count(stats.count), note: note(stats.failed ? t("panel.failed_n", { n: count(stats.failed) }) : t("panel.no_failures"), stats.failed ? "red" : "muted") },
+    { key: "count", label: t("nav.requests"), icon: "requests", value: count(stats.count), note: note(stats.failed ? t("panel.failed_n", { n: count(stats.failed) }) : t("common.no_failures"), stats.failed ? "red" : "muted") },
     { key: "tokens", label: t("panel.tokens"), icon: "input", value: tokens(usage.input + usage.cache_read + usage.cache_write + usage.output), note: note(stats.cache_rate == null ? "" : t("panel.cache", { rate: percent(stats.cache_rate) })) },
-    { key: "first", label: t("panel.first"), icon: "output", value: stats.ttft_ms == null ? "—" : duration(stats.ttft_ms) },
+    { key: "first", label: t("common.ttft"), icon: "output", value: stats.ttft_ms == null ? "—" : duration(stats.ttft_ms) },
   ];
 }
 
@@ -172,7 +172,7 @@ function Body(props: { data: Shown }) {
         </Card>
       </If>
       <If when={balances(props.data).length}>
-        <Card title={t("panel.balance")} icon="balance">
+        <Card title={t("common.balance")} icon="balance">
           <Each of={balances(props.data)} key={(one) => one.account.id}>
             {(one) => <View class="flex-row gap-2"><Label text={`${one().channel.name} · ${one().account.label}`} grow /><Label strong text={sign(one().account.balance!.currency) + one().account.balance!.left!.toFixed(2)} /></View>}
           </Each>
@@ -219,7 +219,7 @@ export function Panel() {
         <View class="flex-1" />
         <Label text={t("panel.address")} size="xs" tone="muted" />
         <CopyButton text={url} label={t("panel.copy_address")} />
-        <Label text={t("panel.key")} size="xs" tone="muted" />
+        <Label text={t("common.key")} size="xs" tone="muted" />
         <CopyButton text={key} label={t("panel.copy_key")} />
         <IconButton icon="power" label={t("panel.quit")} onPress={() => void act("quit")} />
       </View>

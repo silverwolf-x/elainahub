@@ -54,7 +54,7 @@ export function Select(props: {
       backdropClass="bg-scrim"
       groupClass="px-2.5 pb-0.5 pt-1.5 text-xs text-muted-foreground"
       itemClass={OPTION}
-      empty={<Text class="px-2.5 py-4 text-center text-sm text-muted-foreground">{t("ui.no_match")}</Text>}
+      empty={<Text class="px-2.5 py-4 text-center text-sm text-muted-foreground">{t("common.no_match")}</Text>}
       renderItem={(item) => (
         <View class="flex-1 flex-row items-center gap-2">
           <If when={find(item.value)?.icon}>{(name) => <Icon name={name()} tone="muted" />}</If>

@@ -30,7 +30,7 @@ function Channel(props: { member: Member }) {
         <Label grow mono text={props.member.model} />
         <Label size="xs" tone="muted" text={channel()?.name ?? t("models.channel_n", { id: props.member.channel_id })} />
         <If when={channel() && !channel()!.enabled}><Pill text={t("models.channel_off")} /></If>
-        <Button size="sm" icon="play" text={t("models.test")} tip={t("models.test_tip")} busy={busy()} onPress={test} />
+        <Button size="sm" icon="play" text={t("common.test")} tip={t("models.test_tip")} busy={busy()} onPress={test} />
       </View>
       <View class="h-5 flex-row items-center">
         <If when={result()}>{(now) => <StateMark icon={now().ok ? "ok" : "bad"} tone={now().ok ? "green" : "red"} text={now().text} />}</If>
@@ -70,7 +70,7 @@ function Body(props: { one: Official }) {
   };
   return (
     <View class="gap-3.5">
-      <Title text={t("models.price")} note={t("models.per_million")} />
+      <Title text={t("common.price")} note={t("models.per_million")} />
       <If when={price()} else={<StateMark icon="warn" tone="yellow" text={t("models.not_listed")} />}>
         <View>
           <View class="flex-row items-center border-b border-border pb-1"><PriceHeads first={t("models.tier")} /></View>
@@ -94,7 +94,7 @@ function Body(props: { one: Official }) {
           </If>
         }><Label size="xs" tone="red" wrap text={wrong()} /></If>
       </View>
-      <Title text={t("models.channels")} />
+      <Title text={t("nav.channels")} />
       <If when={props.one.members.length} else={<Label tone="muted" text={t("models.no_provider")} />}>
         <View><Each of={props.one.members} key={(member) => `${member.channel_id} ${member.model}`}>{(member) => <Channel member={member()} />}</Each></View>
       </If>

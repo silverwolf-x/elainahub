@@ -12,7 +12,7 @@ const nameOf = (one: { label: string; email: string; id: number }) => one.label 
 export function Quota() {
   const list = () => accounts().filter((one) => one.account.kind === "codex" || one.account.kind === "claude");
   return (
-    <Card title={t("board.quota")} flush>
+    <Card title={t("common.quota")} flush>
       <Scroll class="h-80">
         <If when={list().length} else={<Empty icon="account" title={t("board.no_accounts")}><Button text={t("board.go_add")} onPress={() => go("channels")} /></Empty>}>
           <Each of={list()} key={(one) => one.account.id}>

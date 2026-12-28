@@ -27,13 +27,13 @@ export async function load() {
 }
 
 /** 改设置立即生效。失败时重读，界面自然回到原样。 */
-export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = t("settings.saved")) {
+export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = t("common.saved")) {
   const now = state();
   if (!now) return false;
   try {
     const answer = await configureServer(now.revision, set);
     await load();
-    toast({ text: answer.restart_required ? t("settings.after_restart", { done }) : done, undo: undo && (() => void save(undo, undefined, t("settings.undone"))) });
+    toast({ text: answer.restart_required ? t("settings.after_restart", { done }) : done, undo: undo && (() => void save(undo, undefined, t("common.undone"))) });
     return true;
   } catch (error) {
     complain(error);

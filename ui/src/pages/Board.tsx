@@ -14,7 +14,7 @@ const narrow = () => windowSize().width < 760;
 export function BoardHead() {
   return (
     <>
-      <If when={!narrow()}><View><Segmented label={t("board.range")} value={range()} options={RANGES} onChange={range.set} /></View></If>
+      <If when={!narrow()}><View><Segmented label={t("common.range")} value={range()} options={RANGES} onChange={range.set} /></View></If>
       <IconButton size="md" icon="refresh" label={t("board.refresh")} onPress={refresh} />
     </>
   );
@@ -39,12 +39,12 @@ function numbers(): StatItem[] {
   const line = (get: (one: Bucket) => number | null) => buckets().map((one) => get(one) ?? 0);
   const speed = speedOf(sum);
   return [
-    { key: "cost", get label() { return t("board.cost"); }, icon: "cost", value: T.money(sum.cost), change: delta(sum.cost, b?.cost ?? null), spark: line((one) => one.cost), note: sum.unpriced ? <Tap label={t("board.see_unpriced")} onPress={() => toRequests({ unpriced: "1" })}><Pill text={t("board.unpriced_n", { n: sum.unpriced })} tone="yellow" /></Tap> : note(t("board.official")) },
-    { key: "count", get label() { return t("board.requests"); }, icon: "requests", value: T.count(sum.requests), change: delta(sum.requests, b?.requests ?? null), spark: line((one) => one.requests), note: sum.errors ? failed() : note(t("board.no_failures")) },
+    { key: "cost", get label() { return t("common.cost"); }, icon: "cost", value: T.money(sum.cost), change: delta(sum.cost, b?.cost ?? null), spark: line((one) => one.cost), note: sum.unpriced ? <Tap label={t("common.see_unpriced")} onPress={() => toRequests({ unpriced: "1" })}><Pill text={t("common.unpriced_n", { n: sum.unpriced })} tone="yellow" /></Tap> : note(t("common.list_price")) },
+    { key: "count", get label() { return t("nav.requests"); }, icon: "requests", value: T.count(sum.requests), change: delta(sum.requests, b?.requests ?? null), spark: line((one) => one.requests), note: sum.errors ? failed() : note(t("common.no_failures")) },
     { key: "tokens", label: "Token", icon: "output", value: T.tokens(tokens), change: delta(tokens, b ? b.input + b.output : null), spark: line((one) => one.input + one.output), note: note(`↑ ${T.tokens(sum.input)}  ↓ ${T.tokens(sum.output)}`) },
-    { key: "cache", get label() { return t("board.cache_rate"); }, icon: "cache", value: cache === null ? "–" : T.percent(cache, 1), tone: cache === null ? "faint" : T.level.cache(cache), change: delta(cache, b?.input ? b.cacheRead / b.input : null, true), spark: line((one) => (one.input ? one.cacheRead / one.input : null)), note: note(t("board.hit", { n: T.tokens(sum.cacheRead) })) },
-    { key: "ok", get label() { return t("board.success"); }, icon: "ok", value: ok === null ? "–" : T.percent(ok, 1), change: delta(ok, b?.requests ? 1 - b.errors / b.requests : null, true), spark: line((one) => (one.requests ? 1 - one.errors / one.requests : null)), note: sum.errors ? failed() : note(t("board.no_failures")) },
-    { key: "first", get label() { return t("board.ttft"); }, icon: "firstToken", value: stats?.ttft_ms == null ? "–" : T.duration(stats.ttft_ms), tone: stats?.ttft_ms == null ? "faint" : T.level.first(stats.ttft_ms), spark: line(firstOf), note: note(!stats ? t("board.no_stats") : speed === null ? "–" : T.speed(speed)) },
+    { key: "cache", get label() { return t("common.cache_rate"); }, icon: "cache", value: cache === null ? "–" : T.percent(cache, 1), tone: cache === null ? "faint" : T.level.cache(cache), change: delta(cache, b?.input ? b.cacheRead / b.input : null, true), spark: line((one) => (one.input ? one.cacheRead / one.input : null)), note: note(t("board.hit", { n: T.tokens(sum.cacheRead) })) },
+    { key: "ok", get label() { return t("board.success"); }, icon: "ok", value: ok === null ? "–" : T.percent(ok, 1), change: delta(ok, b?.requests ? 1 - b.errors / b.requests : null, true), spark: line((one) => (one.requests ? 1 - one.errors / one.requests : null)), note: sum.errors ? failed() : note(t("common.no_failures")) },
+    { key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", value: stats?.ttft_ms == null ? "–" : T.duration(stats.ttft_ms), tone: stats?.ttft_ms == null ? "faint" : T.level.first(stats.ttft_ms), spark: line(firstOf), note: note(!stats ? t("board.no_stats") : speed === null ? "–" : T.speed(speed)) },
   ];
 }
 
@@ -62,7 +62,7 @@ export function Board() {
         <If when={days().some((one) => one.requests)} else={<Empty icon="board" title={t("board.empty")} text={t("board.empty_hint")} />}>
           <Scroll class="min-h-0 flex-1" contentClass="gap-3">
             <View class="gap-3">
-              <If when={narrow()}><Segmented label={t("board.range")} value={range()} options={RANGES} onChange={range.set} /></If>
+              <If when={narrow()}><Segmented label={t("common.range")} value={range()} options={RANGES} onChange={range.set} /></If>
               <If when={signedOut().length}>
                 <View class="min-h-8 flex-row flex-wrap items-center gap-2">
                   <Each of={signedOut()} key={(one) => one.account.id}>{(one) => <Button size="sm" icon="warn" text={t("board.signed_out", { name: one().account.label || one().channelName })} onPress={() => openAccount(one().channel, one().account.id)} />}</Each>                </View>

@@ -7,8 +7,8 @@ function Tip(props: { row: Bucket }) {
   return (
     <>
       <Text class="text-xs font-semibold text-popover-foreground">{props.row.label}</Text>
-      <Line name={t("board.cost")}><Amount kind="money" int={4} value={props.row.cost} /></Line>
-      <Line name={t("board.requests")}><Amount kind="count" int={4} value={props.row.requests} /></Line>
+      <Line name={t("common.cost")}><Amount kind="money" int={4} value={props.row.cost} /></Line>
+      <Line name={t("nav.requests")}><Amount kind="count" int={4} value={props.row.requests} /></Line>
       <Line name="Token"><Amount kind="tokens" int={4} value={props.row.input + props.row.output} /></Line>
       <Each of={[...(props.row.parts ?? [])].sort((a, b) => valueOf(b[1], metric()) - valueOf(a[1], metric())).slice(0, 6)} key={(one) => one[0]}>{(one) => <Line name={one()[0]}><Text class="text-xs tabular-nums text-popover-foreground">{show(valueOf(one()[1], metric()), metric())}</Text></Line>}</Each>
     </>
@@ -38,7 +38,7 @@ export function Trend() {
   // 手机上只放得下 4 个日期。
   const every = () => Math.max(1, Math.ceil(buckets().length / (windowSize().width < 760 ? 4 : 7)));
   return (
-    <If when={buckets().some((one) => valueOf(one, metric()) > 0)} else={<Empty icon="board" title={metric() === "cost" ? t("board.no_cost") : t("board.no_requests")} />}>
+    <If when={buckets().some((one) => valueOf(one, metric()) > 0)} else={<Empty icon="board" title={metric() === "cost" ? t("board.no_cost") : t("common.no_requests_in_range")} />}>
     <View class="min-h-60 flex-1 gap-1 p-4">
       <View class="flex-1 flex-row gap-2">
         <View class="w-16 items-end justify-between">
@@ -58,7 +58,7 @@ export function Trend() {
         <Each of={buckets()} key={(one) => one.label}>{(one, at) => <View class="min-w-0 flex-1 items-end overflow-visible"><Text class="text-xs text-muted-foreground">{(buckets().length - 1 - at()) % every() === 0 ? one().label : ""}</Text></View>}</Each>
       </View>
       <View class="ml-18 flex-row flex-wrap gap-x-3">
-        <Each of={[...leaders().map((name, at) => ({ name, at })), { name: t("board.other"), at: LAYERS.length - 1 }]} key={(one) => one.name}>{(one) => <View class="flex-row items-center gap-1"><View class={`size-2 rounded-sm ${LAYERS[one().at]}`} /><Text class="text-xs text-muted-foreground">{one().name}</Text></View>}</Each>
+        <Each of={[...leaders().map((name, at) => ({ name, at })), { name: t("plugins.group_other"), at: LAYERS.length - 1 }]} key={(one) => one.name}>{(one) => <View class="flex-row items-center gap-1"><View class={`size-2 rounded-sm ${LAYERS[one().at]}`} /><Text class="text-xs text-muted-foreground">{one().name}</Text></View>}</Each>
       </View>
     </View>
     </If>

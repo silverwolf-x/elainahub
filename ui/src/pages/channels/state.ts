@@ -12,8 +12,8 @@ export const phase = signal<"loading" | "ready" | "failed">("loading");
 export const problem = signal("");
 let revision = 0;
 
-export const say = (error: unknown) => (error instanceof Error ? error.message : String(error));
-export const complain = (error: unknown) => toast({ text: say(error), tone: "red" });
+export const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
+export const complain = (error: unknown) => toast({ text: why(error), tone: "red" });
 
 /** 地址里的第几个渠道：#/channels/3、#/channels/new/openai、#/channels/3/add。 */
 export const place = computed(() => {
@@ -33,7 +33,7 @@ export async function load() {
   } catch (error) {
     if (mine !== turn) return;
     if (phase() === "ready") return console.warn("channels", error); // 手上的还能看，断线另有提示
-    batch(() => { phase.set("failed"); problem.set(say(error)); });
+    batch(() => { phase.set("failed"); problem.set(why(error)); });
   }
 }
 
@@ -102,11 +102,11 @@ export function save(edits: Edit[], text: string, undoable = true) {
       });
       revision = done.revision;
       const back = undoable && !old.some((one) => String(one.value).includes("•"));
-      toast({ text, undo: back ? () => void save(old, t("channels.undone")) : undefined });
+      toast({ text, undo: back ? () => void save(old, t("common.undone")) : undefined });
       return true;
     } catch (error) {
       show(old);
-      toast({ text: t("channels.save_failed", { why: say(error) }), tone: "red" });
+      toast({ text: t("channels.save_failed", { why: why(error) }), tone: "red" });
       return false;
     }
   };
@@ -144,7 +144,7 @@ export async function test(key: string, channel: Channel, account: Account | und
       put(key, { ok, text: ok ? got.text || t("channels.no_text") : got.error || t("channels.upstream_status", { status: got.status }), facts, request: got.request_id });
     }
   } catch (error) {
-    put(key, { ok: false, text: say(error), facts: "", request: null });
+    put(key, { ok: false, text: why(error), facts: "", request: null });
   }
 }
 export function seeRequest(id: number) {

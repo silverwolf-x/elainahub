@@ -7,10 +7,10 @@ import { seeRequest, type Tested } from "./state";
 
 export const KIND: Record<AccountKind, string> = { get api_key() { return t("channels.kind_key"); }, get codex() { return t("channels.kind_codex"); }, get claude() { return t("channels.kind_claude"); }, get client_login() { return t("channels.kind_client"); } };
 export const STRATEGY = [
-  { value: "weighted" as const, get text() { return t("channels.rr"); }, get help() { return t("channels.rr_help"); } },
+  { value: "weighted" as const, get text() { return t("common.round_robin"); }, get help() { return t("channels.rr_help"); } },
   { value: "priority" as const, get text() { return t("channels.by_priority"); }, get help() { return t("channels.by_priority_help"); } },
-  { value: "least_used" as const, get text() { return t("channels.most_left"); }, get help() { return t("channels.most_left_help"); } },
-  { value: "least_inflight" as const, get text() { return t("channels.idle"); }, get help() { return t("channels.idle_help"); } },
+  { value: "least_used" as const, get text() { return t("common.most_left"); }, get help() { return t("channels.most_left_help"); } },
+  { value: "least_inflight" as const, get text() { return t("common.least_busy"); }, get help() { return t("channels.idle_help"); } },
 ];
 const BRAND: Record<string, string> = { codex: "openai", moonshot: "kimi", other: "" };
 export const brandOf = (channel: Channel) => {
@@ -25,8 +25,8 @@ export interface Look { text: string; tone: Tone; icon: IconName; note: string }
 /** 账号现在怎么样，第一个对得上的算。 */
 export function stateOf(account: Account): Look {
   const now = account.status;
-  if (!account.enabled || now.state === "disabled") return { get text() { return t("channels.st_off"); }, tone: "faint", icon: "pause", note: "" };
-  if (now.state === "needs_login") return { get text() { return t("channels.st_login"); }, tone: "red", icon: "bad", note: now.reason };
+  if (!account.enabled || now.state === "disabled") return { get text() { return t("models.off"); }, tone: "faint", icon: "pause", note: "" };
+  if (now.state === "needs_login") return { get text() { return t("common.sign_in_again"); }, tone: "red", icon: "bad", note: now.reason };
   if (now.state === "restricted") return { get text() { return t("channels.st_restricted"); }, tone: "red", icon: "bad", note: now.reason };
   if (now.state === "cooling") return { get text() { return t("channels.st_cooling"); }, tone: "yellow", icon: "time", note: [t("channels.back", { when: T.until(now.until_ms) }), now.reason].filter(Boolean).join(" · ") };
   if (now.state === "refreshing") return { get text() { return t("channels.st_refreshing"); }, tone: "blue", icon: "spin", note: "" };

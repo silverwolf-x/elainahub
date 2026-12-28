@@ -74,7 +74,7 @@ function Key(props: { client: ClientKey }) {
     <Row title={one().id} tone={one().usable ? "muted" : "red"} note={one().usable ? `…${one().key_tail}${one().role === "detector" ? t("settings.for_detect") : ""}` : t("settings.unreadable")}>
       <View class="flex-row flex-wrap items-center gap-2">
         <Button size="sm" text={limit(one().models)} onPress={() => void pickModels(one())} />
-        <Switch label={t("common.enable", { name: one().id })} on={one().enabled} onChange={(on) => void save({ [pointer("client", one().id, "enabled")]: on }, { [pointer("client", one().id, "enabled")]: !on }, on ? t("settings.on") : t("settings.off"))} />
+        <Switch label={t("common.enable_name", { name: one().id })} on={one().enabled} onChange={(on) => void save({ [pointer("client", one().id, "enabled")]: on }, { [pointer("client", one().id, "enabled")]: !on }, on ? t("common.enabled") : t("common.disabled"))} />
         <CopyButton label={t("settings.copy_key_of", { id: one().id })} text={() => keyOf(one().id)} />
         <Button size="sm" text={t("settings.rotate")} onPress={() => { const id = one().id; ask.set({ title: t("settings.rotate_key"), text: t("settings.rotate_warn", { id }), action: t("settings.regenerate"), run: () => act(() => call("POST", `clients/${encodeURIComponent(id)}/key`), t("settings.rotated")) }); }} />
         <IconButton icon="close" tone="red" label={t("settings.delete_of", { id: one().id })} onPress={() => { const id = one().id; ask.set({ title: t("settings.delete_key"), text: t("settings.delete_warn", { id }), action: t("common.delete"), run: () => act(() => call("DELETE", `clients/${encodeURIComponent(id)}`), t("settings.deleted", { id })) }); }} />

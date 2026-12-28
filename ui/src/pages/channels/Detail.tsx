@@ -14,11 +14,11 @@ const LIMIT = 60;
 const costOf = (account: Account) => today().account.get(String(account.id));
 
 const table = (channel: () => Channel): Column<Account>[] => [
-  { key: "name", get title() { return t("channels.name"); }, width: 180, grow: 3, text: nameOf, cell: (row) => <Label strong tone={row().enabled ? "default" : "muted"} text={nameOf(row())} />,
+  { key: "name", get title() { return t("common.name"); }, width: 180, grow: 3, text: nameOf, cell: (row) => <Label strong tone={row().enabled ? "default" : "muted"} text={nameOf(row())} />,
     second: (row) => <Label size="xs" tone="muted" text={[KIND[row().kind], row().plan, row().key_tail && `…${row().key_tail}`, row().note].filter(Boolean).join(" · ")} /> },
-  { key: "state", get title() { return t("channels.status"); }, width: 132, grow: 1, text: (row) => stateOf(row).text, cell: (row) => <StateMark icon={stateOf(row()).icon} tone={stateOf(row()).tone} text={stateOf(row()).text} tip={stateOf(row()).note || undefined} />,
+  { key: "state", get title() { return t("common.status"); }, width: 132, grow: 1, text: (row) => stateOf(row).text, cell: (row) => <StateMark icon={stateOf(row()).icon} tone={stateOf(row()).tone} text={stateOf(row()).text} tip={stateOf(row()).note || undefined} />,
     second: (row) => <Label size="xs" tone="muted" text={stateOf(row()).note} /> },
-  { key: "priority", get title() { return t("channels.priority"); }, width: 64, align: "end", text: (row) => String(row.priority), cell: (row) => <Label tone={channel().strategy === "priority" ? "default" : "faint"} text={String(row().priority)} tip={channel().strategy === "priority" ? t("channels.priority_first") : t("channels.priority_unused_tip")} /> },
+  { key: "priority", get title() { return t("common.priority"); }, width: 64, align: "end", text: (row) => String(row.priority), cell: (row) => <Label tone={channel().strategy === "priority" ? "default" : "faint"} text={String(row().priority)} tip={channel().strategy === "priority" ? t("channels.priority_first") : t("channels.priority_unused_tip")} /> },
   { key: "quota", get title() { return t("channels.quota_balance"); }, width: 196, grow: 1, text: () => "",
     cell: (row) => <If when={row().windows[0]} else={<Left balance={row().balance} int={1} />}>{(one) => <Window one={one()} />}</If>,
     second: (row) => <If when={row().windows[1]} else={<Label size="xs" tone="muted" text={row().usage_error || (row().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(row().balance!.checked_ms) }) : "")} />}>{(one) => <Window one={one()} />}</If> },
@@ -32,7 +32,7 @@ function Doing(props: { channel: Channel; account: Account }) {
   return (
     <View class="flex-row items-center gap-2">
       <If when={props.account.kind !== "client_login"}><IconButton icon="test" busy={tests()[key()] === null} label={t("channels.test_name", { name: nameOf(props.account) })} onPress={() => test(key(), props.channel, props.account)} /></If>
-      <Switch label={t("channels.enable_name", { name: nameOf(props.account) })} on={props.account.enabled} onChange={(on) => void save([{ channel: props.channel.id, account: props.account.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: nameOf(props.account) }))} />
+      <Switch label={t("common.enable_name", { name: nameOf(props.account) })} on={props.account.enabled} onChange={(on) => void save([{ channel: props.channel.id, account: props.account.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: nameOf(props.account) }))} />
     </View>
   );
 }
@@ -40,7 +40,7 @@ const card = (channel: () => Channel) => (row: () => Account) => (
   <View class="gap-1.5">
     <View class="h-6.5 flex-row items-center gap-2"><Label strong grow text={nameOf(row())} /><Doing channel={channel()} account={row()} /></View>
     <View class="h-5 flex-row items-center gap-2"><StateMark icon={stateOf(row()).icon} tone={stateOf(row()).tone} text={stateOf(row()).text} /><Label size="xs" tone="muted" grow text={[KIND[row().kind], row().plan].filter(Boolean).join(" · ")} /><Dots recent={row().recent} /></View>
-    <If when={row().windows.length} else={<View class="h-5 flex-row items-center gap-1.5"><Label size="xs" tone="muted" text={t("channels.balance")} /><Left balance={row().balance} int={1} /></View>}><Each of={row().windows.slice(0, 2)} key={(one) => one.label}>{(one) => <Window one={one()} />}</Each></If>
+    <If when={row().windows.length} else={<View class="h-5 flex-row items-center gap-1.5"><Label size="xs" tone="muted" text={t("common.balance")} /><Left balance={row().balance} int={1} /></View>}><Each of={row().windows.slice(0, 2)} key={(one) => one.label}>{(one) => <Window one={one()} />}</Each></If>
   </View>
 );
 
@@ -50,11 +50,11 @@ function numbers(channel: Channel): StatItem[] {
   const rate = now && input ? now.usage.cache_read / input : null;
   const left = leftOf(channel);
   return [
-    { key: "count", get label() { return t("channels.requests_today"); }, icon: "requests", value: now ? T.count(now.requests) : "0", note: <Label size="xs" tone={now?.errors ? "red" : "muted"} text={now?.errors ? t("channels.failed_n", { n: now.errors }) : t("channels.no_failures")} /> },
-    { key: "cost", get label() { return t("channels.cost_today"); }, icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.unpriced ? <Tap label={t("channels.see_unpriced")} onPress={() => { go("requests"); setQuery({ channel: String(channel.id), unpriced: "1" }); }}><Pill text={t("channels.unpriced_n", { n: now.unpriced })} tone="yellow" /></Tap> : <Label size="xs" tone="muted" text={t("channels.official_price")} /> },
-    { key: "rate", get label() { return t("channels.cache_rate"); }, icon: "cache", value: rate == null ? "–" : T.percent(rate, 1), tone: rate == null ? "faint" : T.level.cache(rate) },
-    { key: "first", get label() { return t("channels.avg_ttft"); }, icon: "firstToken", value: now?.ttft_ms == null ? "–" : T.duration(now.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms) },
-    { key: "left", get label() { return t("channels.balance"); }, icon: "balance", value: left?.unlimited ? t("channels.unlimited") : left?.left == null ? "–" : left.currency === "USD" ? T.money(left.left) : `${left.currency === "CNY" ? "¥" : left.currency + " "}${left.left.toFixed(2)}`, tone: left?.low ? "yellow" : undefined, note: <Label size="xs" tone="muted" text={left?.error ? t("channels.unknown") : left?.checked_ms ? t("channels.checked_at_left", { ago: T.ago(left.checked_ms) }) : t("channels.not_given")} /> },
+    { key: "count", get label() { return t("channels.requests_today"); }, icon: "requests", value: now ? T.count(now.requests) : "0", note: <Label size="xs" tone={now?.errors ? "red" : "muted"} text={now?.errors ? t("common.failed_n", { n: now.errors }) : t("common.no_failures")} /> },
+    { key: "cost", get label() { return t("channels.cost_today"); }, icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.unpriced ? <Tap label={t("common.see_unpriced")} onPress={() => { go("requests"); setQuery({ channel: String(channel.id), unpriced: "1" }); }}><Pill text={t("common.unpriced_n", { n: now.unpriced })} tone="yellow" /></Tap> : <Label size="xs" tone="muted" text={t("common.list_price")} /> },
+    { key: "rate", get label() { return t("common.cache_rate"); }, icon: "cache", value: rate == null ? "–" : T.percent(rate, 1), tone: rate == null ? "faint" : T.level.cache(rate) },
+    { key: "first", get label() { return t("common.avg_ttft"); }, icon: "firstToken", value: now?.ttft_ms == null ? "–" : T.duration(now.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms) },
+    { key: "left", get label() { return t("common.balance"); }, icon: "balance", value: left?.unlimited ? t("channels.unlimited") : left?.left == null ? "–" : left.currency === "USD" ? T.money(left.left) : `${left.currency === "CNY" ? "¥" : left.currency + " "}${left.left.toFixed(2)}`, tone: left?.low ? "yellow" : undefined, note: <Label size="xs" tone="muted" text={left?.error ? t("channels.unknown") : left?.checked_ms ? t("channels.checked_at", { ago: T.ago(left.checked_ms) }) : t("channels.not_given")} /> },
     { key: "ok", get label() { return t("channels.usable_accounts"); }, icon: "account", value: `${usable(channel).length} / ${channel.accounts.length}`, tone: usable(channel).length ? undefined : "red" },
   ];
 }
@@ -70,9 +70,9 @@ function Head(props: { channel: Channel; onDelete: () => void }) {
         <If when={troubleOf(props.channel)} else={<Label size="xs" tone="muted" text={host(props.channel.base_url) || t("channels.official_url")} />}>{(one) => <View class="flex-row items-center gap-2"><StateMark icon={one().icon} tone={one().tone} text={one().text} /><Label size="xs" tone="muted" text={one().note} /></View>}</If></View>
       <Label size="xs" tone="muted" text={t("channels.position", { n: place() + 1, total: channels().length })} tip={t("channels.position_hint")} />
       <View class="flex-row"><IconButton icon="up" size="md" label={t("channels.move_up")} disabled={place() === 0} onPress={() => move(props.channel.id, -1)} /><IconButton icon="down" size="md" label={t("channels.move_down")} disabled={place() === channels().length - 1} onPress={() => move(props.channel.id, 1)} /></View>
-      <Button text={t("channels.test")} icon="test" variant="primary" busy={tests()[key()] === null} tip={t("channels.test_tip")} onPress={() => test(key(), props.channel, testable(props.channel))} />
+      <Button text={t("common.test")} icon="test" variant="primary" busy={tests()[key()] === null} tip={t("channels.test_tip")} onPress={() => test(key(), props.channel, testable(props.channel))} />
       <Button text={t("common.delete")} icon="trash" variant="danger" onPress={props.onDelete} />
-      <Switch label={t("channels.enable_name", { name: props.channel.name })} on={props.channel.enabled} onChange={(on) => void save([{ channel: props.channel.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: props.channel.name }))} />
+      <Switch label={t("common.enable_name", { name: props.channel.name })} on={props.channel.enabled} onChange={(on) => void save([{ channel: props.channel.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: props.channel.name }))} />
     </View>
   );
 }
@@ -86,8 +86,8 @@ function Accounts(props: { channel: Channel }) {
   const columns = table(() => props.channel);
   return (
     <Card flush title={t("channels.accounts_title", { n: props.channel.accounts.length })} icon="account" actions={<><Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_quota")} busy={busy().quota} disabled={!props.channel.accounts.length} onPress={refresh} /><Button size="sm" icon="plus" text={t("channels.add_account")} onPress={() => go("channels", String(props.channel.id), "add")} /></>}>
-      <If when={props.channel.accounts.length} else={<Empty icon="key" title={t("channels.no_account_yet")} text={t("channels.add_one")} />}>
-        <DataTable fit={8} label={t("channels.account")} twoLines rows={props.channel.accounts} columns={columns} card={card(() => props.channel)} onRow={(row) => opened.set(row.id)} />
+      <If when={props.channel.accounts.length} else={<Empty icon="key" title={t("common.no_accounts")} text={t("channels.add_one")} />}>
+        <DataTable fit={8} label={t("common.account")} twoLines rows={props.channel.accounts} columns={columns} card={card(() => props.channel)} onRow={(row) => opened.set(row.id)} />
       </If>
       <Each of={props.channel.accounts.filter((one) => tests()[`a${one.id}`] !== undefined)} key={(one) => one.id}>{(one) => <View class="gap-1 border-t border-line px-4 py-2.5"><Label size="xs" tone="muted" text={nameOf(one())} /><Outcome result={tests()[`a${one().id}`]} /></View>}</Each>
     </Card>
@@ -98,7 +98,7 @@ function Faces(props: { channel: Channel; class: string }) {
   const set = async (id: Protocol, prefix: string) => { if (await save([{ channel: props.channel.id, name: `endpoints/${id}`, value: prefix || null }], prefix ? t("channels.url_saved") : t("channels.url_auto"), false)) await load(); };
   const look = (id: Protocol) => { const one = at(id); return one?.manual ? { get text() { return t("channels.manual"); }, icon: "edit" as const, tone: "blue" as const } : one?.status === "yes" ? { get text() { return t("channels.usable"); }, icon: "ok" as const, tone: "green" as const } : one?.status === "no" ? { get text() { return t("channels.none"); }, icon: "cancel" as const, tone: "faint" as const } : { get text() { return t("channels.undetected"); }, icon: "info" as const, tone: "muted" as const }; };
   return (
-    <Card title={t("channels.api")} icon="login" class={props.class} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.rediscover")} busy={busy().rediscover} tip={t("channels.rediscover_tip")} onPress={() => run("rediscover", async () => { await rediscover(props.channel.id); await load(); toast(t("channels.detected")); })} />}>
+    <Card title={t("common.api")} icon="login" class={props.class} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.rediscover")} busy={busy().rediscover} tip={t("channels.rediscover_tip")} onPress={() => run("rediscover", async () => { await rediscover(props.channel.id); await load(); toast(t("channels.detected")); })} />}>
       <Each of={FACES} key={(id) => id}>{(id) => (
         <View class={narrow() ? "gap-1" : "flex-row items-center gap-2"}>
           <View class="flex-row items-center gap-2"><View class="w-32"><ProtocolPill protocol={id()} /></View>
@@ -121,7 +121,7 @@ function Models(props: { channel: Channel; class: string }) {
   const keyed = () => props.channel.accounts.find((one) => one.enabled && one.kind === "api_key");
   return (
     <Card title={t("channels.models_title", { n: props.channel.discovery.models.length })} icon="models" class={props.class} actions={<SearchField class="w-40" label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} />}>
-      <If when={list().length} else={<Label tone="muted" text={props.channel.discovery.models.length ? t("channels.none_match") : t("channels.not_read")} />}>
+      <If when={list().length} else={<Label tone="muted" text={props.channel.discovery.models.length ? t("common.no_match") : t("channels.not_read")} />}>
         <Label size="xs" tone="muted" text={keyed() ? t("channels.click_test") : t("channels.login_no_test")} />
         <View class="flex-row flex-wrap gap-1.5"><Each of={all() ? list() : list().slice(0, LIMIT)} key={(one) => one}>{(one) => <Button size="sm" text={one()} disabled={!keyed()} busy={tests()[key(one())] === null} icon={tests()[key(one())] ? (tests()[key(one())]!.ok ? "ok" : "bad") : undefined} onPress={() => test(key(one()), props.channel, keyed(), one())} />}</Each>
           <If when={!all() && list().length > LIMIT}><Button size="sm" variant="ghost" text={t("channels.more_n", { n: list().length - LIMIT })} onPress={() => all.set(true)} /></If></View>
@@ -137,7 +137,7 @@ function Settings(props: { channel: Channel; class: string }) {
     <Card title={t("channels.how")} icon="settings" class={props.class}>
       <Field label={t("channels.pick")} help={STRATEGY.find((one) => one.value === props.channel.strategy)?.help}><Segmented label={t("channels.pick")} value={props.channel.strategy} options={STRATEGY} onChange={(value: Strategy) => void set("strategy", value, t("channels.strategy_set", { name: STRATEGY.find((one) => one.value === value)!.text }))} /></Field>
       <Field row label={t("channels.sticky")} help={t("channels.sticky_help")}><Switch label={t("channels.sticky")} on={props.channel.sticky} onChange={(on) => void set("sticky", on, on ? t("channels.sticky_on") : t("channels.sticky_off"))} /></Field>
-      <Field row label={t("channels.name")}><EditField required class={wide()} label={t("channels.name")} value={props.channel.name} onSave={(value) => void set("name", value, t("channels.name_saved"))} /></Field>
+      <Field row label={t("common.name")}><EditField required class={wide()} label={t("common.name")} value={props.channel.name} onSave={(value) => void set("name", value, t("channels.name_saved"))} /></Field>
       <Field row label={t("channels.url")} help={t("channels.url_help_edit")}><EditField mono class={wide()} label={t("channels.url")} value={props.channel.base_url} onSave={(value) => void set("base_url", value, t("channels.url_redetect"))} /></Field>
       <Field row label={t("channels.proxy")} help={t("channels.proxy_help_global")}><EditField mono class={wide()} label={t("channels.proxy")} placeholder={t("channels.proxy_global")} value={props.channel.proxy} onSave={(value) => void set("proxy", value, t("channels.proxy_saved"))} /></Field>
       <Field row label={t("channels.private")} help={t("channels.private_help")}><Switch label={t("channels.private")} on={props.channel.allow_private} onChange={(on) => void set("allow_private", on, on ? t("channels.private_on") : t("channels.private_off"))} /></Field>

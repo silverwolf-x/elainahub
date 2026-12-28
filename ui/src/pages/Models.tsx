@@ -92,7 +92,7 @@ function Row(props: { one: Official }) {
       <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={sub()} /></View>
     </PressArea>
   );
-  const none = () => <If when={prices() && !price()}><Pill text={t("models.unpriced")} tone="yellow" /></If>;
+  const none = () => <If when={prices() && !price()}><Pill text={t("common.unpriced")} tone="yellow" /></If>;
   return (
     <View class="border-b border-line px-3 py-1.5">
       <View class="flex-row items-center gap-2">
@@ -102,7 +102,7 @@ function Row(props: { one: Official }) {
         <If when={!narrow()}>
           <If when={price() || !prices()} else={<View class="w-96 items-end">{none()}</View>}><View class="flex-row"><Prices rate={price()} int={whole()} /></View></If>
         </If>
-        <View class="w-12 items-end"><Switch label={t("models.enable_name", { name: props.one.official })} on={props.one.enabled} onChange={(on) => void turn(named([props.one]), on)} /></View>
+        <View class="w-12 items-end"><Switch label={t("common.enable_name", { name: props.one.official })} on={props.one.enabled} onChange={(on) => void turn(named([props.one]), on)} /></View>
       </View>
       <If when={narrow()}>
         <View class="min-h-5 flex-row flex-wrap items-center pl-6">
@@ -140,7 +140,7 @@ function Stray(props: { one: Loose }) {
     const target = rows().find((one) => one.official === official) ?? { official, vendor: "", pattern: rule(official), builtin: true, changed: false, enabled: true, members: [] };
     void setPattern(target, `${target.pattern}|${literal(props.one.model)}`, t("models.moved_to", { name: official }));
   };
-  const flip = (on: boolean) => void change([{ name: props.one.model, field: "enabled", value: on ? null : false }], [{ name: props.one.model, field: "enabled", value: on ? false : null }], on ? t("models.enabled") : t("models.disabled"));
+  const flip = (on: boolean) => void change([{ name: props.one.model, field: "enabled", value: on ? null : false }], [{ name: props.one.model, field: "enabled", value: on ? false : null }], on ? t("common.enabled") : t("common.disabled"));
   return (
     <View class="flex-row flex-wrap items-center gap-2 border-b border-line px-3 py-1.5">
       <View class="min-w-40 flex-1">
@@ -148,7 +148,7 @@ function Stray(props: { one: Loose }) {
         <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={channelNames(props.one.channel_ids)} /></View>
       </View>
       <Select class="w-52" searchable label={t("models.assign", { name: props.one.model })} placeholder={t("models.assign_to")} value={null} options={targets()} onChange={assign} />
-      <View class="w-12 items-end"><Switch label={t("models.enable_name", { name: props.one.model })} on={props.one.enabled} onChange={flip} /></View>
+      <View class="w-12 items-end"><Switch label={t("common.enable_name", { name: props.one.model })} on={props.one.enabled} onChange={flip} /></View>
     </View>
   );
 }
@@ -166,14 +166,14 @@ function Add() {
     close();
   };
   return (
-    <Dialog open={adding()} onClose={close} title={t("models.add")} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("models.add_it")} variant="primary" disabled={!name().trim() || taken()} onPress={submit} /></>}>
+    <Dialog open={adding()} onClose={close} title={t("models.add")} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("common.add")} variant="primary" disabled={!name().trim() || taken()} onPress={submit} /></>}>
       <Field label={t("models.official_name")} help={t("models.official_help")} error={taken() ? t("models.exists") : null}><TextField label={t("models.official_name")} value={name()} onChange={name.set} onSubmit={submit} /></Field>
       <Field label={t("models.rule")} help={t("models.rule_help")}><TextField mono label={t("models.rule")} value={pattern()} onChange={rule.set} onSubmit={submit} /></Field>
     </Dialog>
   );
 }
 
-const Clear = () => <Button text={t("models.clear")} onPress={() => { query.set(""); tab.set("all"); }} />;
+const Clear = () => <Button text={t("common.clear_filters")} onPress={() => { query.set(""); tab.set("all"); }} />;
 
 export function Models() {
   void reload();
@@ -183,12 +183,12 @@ export function Models() {
     <If when={data()} else={<If when={problem()} else={<Empty icon="spin" title={t("models.loading")} />}><Empty icon="warn" title={t("models.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { void reload(); void loadPrices(); }} /></Empty></If>}>
       <View class="flex-row flex-wrap items-center gap-2">
         <SearchField class={narrow() ? "w-full" : "w-64"} value={query()} placeholder={t("models.find")} onChange={query.set} />
-        <Segmented label={t("models.which")} value={tab()} options={[{ value: "all", get text() { return t("models.all"); } }, { value: "on", get text() { return t("models.on"); } }, { value: "off", get text() { return t("models.off"); } }, { value: "loose", text: `${t("models.loose")} ${data()?.unnamed.length || ""}`.trim() }]} onChange={tab.set} />      </View>
+        <Segmented label={t("models.which")} value={tab()} options={[{ value: "all", get text() { return t("common.all"); } }, { value: "on", get text() { return t("models.on"); } }, { value: "off", get text() { return t("models.off"); } }, { value: "loose", text: `${t("models.loose")} ${data()?.unnamed.length || ""}`.trim() }]} onChange={tab.set} />      </View>
       <Source />
       <View class="min-h-8 flex-row items-center gap-2">
         <If when={chosen().length} else={<Label size="xs" tone="muted" text={t("models.only_listed")} />}>
           <Label strong text={t("models.selected", { n: chosen().length })} />
-          <Button size="sm" icon="check" text={t("models.enable")} onPress={() => void turn(named(chosen()), true)} />
+          <Button size="sm" icon="check" text={t("common.enable")} onPress={() => void turn(named(chosen()), true)} />
           <Button size="sm" icon="pause" text={t("models.disable")} onPress={() => void turn(named(chosen()), false)} />
           <Button size="sm" variant="ghost" text={t("models.deselect")} onPress={() => picked.set([])} />
         </If>
@@ -203,7 +203,7 @@ export function Models() {
             <If when={!narrow()}>
               <View class="min-h-9 flex-row items-center gap-2 border-b border-border bg-head px-3">
                 <View class="w-4" />
-                <PriceHeads first={t("models.model")} marks />
+                <PriceHeads first={t("common.model")} marks />
                 <View class="w-12" />
               </View>
             </If>
