@@ -190,7 +190,7 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
         )),
     };
     if let Err(why) = finished {
-        delete(app, channel)?;
+        app.update(None, |draft| draft.set_path(&format!("upstream.{channel}"), &Value::Null))?;
         return Err(why);
     }
     Ok(made)

@@ -182,7 +182,8 @@ impl Feed {
 /// `phone` 是请求用的手机口令，电脑上的页面是 None。
 pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
     let config = app.config();
-    let hello = frame("hello", &json!({ "revision": config.revision, "language": config.language, "version": env!("CARGO_PKG_VERSION") }));
+    let version = env!("CARGO_PKG_VERSION");
+    let hello = frame("hello", &json!({ "revision": config.revision, "language": config.language, "version": version }));
     // 新打开的页面先拿到全部在途。
     let flying = app.flights.all();
     let ids: Vec<u64> = flying.iter().map(|f| f.id).collect();
