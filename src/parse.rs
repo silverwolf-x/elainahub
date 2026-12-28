@@ -742,6 +742,10 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         why: t.why,
         facts: AttemptFacts {
             transport: t.transport,
+            upstream_ws: t.upstream_ws,
+            ws_conn: t.ws_conn,
+            ws_fallback: t.ws_fallback,
+            ws_error: t.ws_error.map(|why| redact::text(why, &ctx.known, MAX_NAME)),
             model_sent: redact::text(t.model_sent, &ctx.known, MAX_NAME),
             model_hdr: name(found.model_head.or_else(|| header(&t.res_headers, &["openai-model", "x-openai-model"]))),
             model_first: name(found.model_first),

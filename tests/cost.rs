@@ -77,6 +77,10 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         partial: false,
         turnstate_removed: false,
         losses: Vec::new(),
+        upstream_ws: false,
+        ws_conn: 0,
+        ws_fallback: 0,
+        ws_error: None,
     });
     record
 }

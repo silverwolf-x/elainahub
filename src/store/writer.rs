@@ -87,6 +87,7 @@ CREATE TABLE attempt (
   transport TEXT NOT NULL, model_hdr TEXT, model_first TEXT, model_last TEXT, effort_sent TEXT, effort_reported TEXT,
   tier_sent TEXT, tier_reported TEXT, top_p_sent REAL, top_p_reported REAL, reasoning_tokens INTEGER, cache_read INTEGER,
   finish TEXT, fallback TEXT, safety TEXT, system_fingerprint TEXT, upstream_request_id TEXT, partial INTEGER NOT NULL,
+  upstream_ws INTEGER NOT NULL, ws_conn INTEGER NOT NULL, ws_fallback INTEGER NOT NULL, ws_error TEXT,
   prefix INTEGER,
   PRIMARY KEY (request_id, seq));
 CREATE TABLE header_pair (id INTEGER PRIMARY KEY, name TEXT NOT NULL, value TEXT);
@@ -328,6 +329,7 @@ fn summary(p: &Parsed) -> RequestView {
     let (reported_model, model_mismatch) = last.map(reported).unwrap_or_default();
     let told = |v: Option<&str>| v.map(str::to_owned).or_else(|| p.complete.then(String::new));
     RequestView {
+        upstream_ws: last.is_some_and(|t| t.facts.upstream_ws),
         id: p.id,
         time_ms: p.time_ms,
         protocol: p.protocol,
@@ -453,7 +455,7 @@ impl<'a> Inserts<'a> {
             )?,
             attempt: tx.cached(
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43)",
             )?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
@@ -554,6 +556,10 @@ impl<'a> Inserts<'a> {
                 optional(&t.facts.system_fingerprint),
                 optional(&t.facts.upstream_request_id),
                 Value::Int(t.facts.partial.into()),
+                Value::Int(t.facts.upstream_ws.into()),
+                int(t.facts.ws_conn),
+                Value::Int(t.facts.ws_fallback.into()),
+                optional(&t.facts.ws_error),
                 // 位模式不变。0 是不知道。
                 if p.facts.prefix == 0 { Value::Null } else { Value::Int(p.facts.prefix as i64) },
             ])?;

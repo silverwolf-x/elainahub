@@ -31,6 +31,7 @@ use crate::secrets::Secrets;
 use crate::tap::{Frames, Tap};
 use crate::types::{AccountKind, AttemptState, CompactKind, Decision, Next, Protocol, RequestRecord, Scope, Try};
 use crate::upload::Upload;
+use crate::ws;
 
 const MAX_ERROR: usize = 300;
 /// 上游这么久没有新字节，就当流断了。
@@ -357,13 +358,31 @@ fn translate(
     Ok(())
 }
 
+/// 回答从哪里读。
+pub(crate) enum Source {
+    Http(Incoming),
+    Socket(Box<ws::Live>),
+}
+
+impl HttpBody for Source {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        match self.get_mut() {
+            Source::Http(body) => Pin::new(body).poll_frame(cx).map_err(io::Error::other),
+            Source::Socket(live) => Pin::new(&mut **live).poll_frame(cx),
+        }
+    }
+}
+
 /// 上游的一个响应，可能还没收完。
 pub(crate) struct Answer {
     pub(crate) head: Parts,
     /// 已经收到、还没给客户端的。
     pub(crate) ready: VecDeque<Bytes>,
     /// `None` 表示收完了，或者不再读了。
-    pub(crate) source: Option<Incoming>,
+    pub(crate) source: Option<Source>,
     pub(crate) pipe: Pipe,
     /// 只有读得懂的 SSE 流才有。
     pub(crate) tap: Option<Tap>,
@@ -378,7 +397,7 @@ pub(crate) struct Answer {
 }
 
 impl Answer {
-    pub(crate) fn new(head: Parts, source: Incoming, pipe: Pipe) -> Answer {
+    pub(crate) fn new(head: Parts, source: Source, pipe: Pipe) -> Answer {
         Answer {
             head,
             ready: VecDeque::new(),
@@ -395,6 +414,12 @@ impl Answer {
 
     pub(crate) fn feed(&mut self, chunk: Bytes) -> Result<(), Said> {
         let whole = self.tap.as_mut().map_or(chunk.len(), |tap| tap.feed(&chunk));
+        // WebSocket 不会自己收尾，终止事件由旁路认。
+        if let (Some(Source::Socket(live)), Some(tap)) = (&mut self.source, &self.tap)
+            && (tap.ended() || tap.failed().is_some())
+        {
+            live.over(tap.failed().is_none());
+        }
         match &mut self.pipe {
             Pipe::Direct => {
                 self.pass(chunk, whole);

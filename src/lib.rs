@@ -35,6 +35,7 @@ mod update;
 pub mod upload;
 pub mod upstream;
 mod webui;
+mod ws;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;

@@ -14,6 +14,7 @@ use super::{
     SiteConfig,
 };
 use crate::discover;
+use crate::import::refuse_admin_key;
 use crate::names;
 use crate::redact::HeaderRules;
 use crate::said::Said;
@@ -256,12 +257,20 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
             return Err(node.wrong("headers", Said::new("config.header_invalid").with("name", name.as_str())));
         }
     }
+    let key = node.text("secret")?;
+    // 引用换成实际的值再看，`env:` 和 `secret:` 也拦得住。
+    let real = if is_reference(&key) { secret(&key) } else { Some(Secret::ApiKey(key.clone())) };
+    if let Some(Secret::ApiKey(real)) = real
+        && let Err(why) = refuse_admin_key(&real)
+    {
+        return Err(node.wrong("secret", why));
+    }
     let label = node.text("label")?;
     Ok(AccountConfig {
         id,
         label,
         kind: node.choice("kind", &["api_key", "codex", "claude", "client_login"])?.unwrap_or(AccountKind::ApiKey),
-        secret: node.text("secret")?,
+        secret: key,
         enabled: node.flag("enabled")?.unwrap_or(true),
         priority: node.number("priority", 0, 0..=u16::MAX.into())?,
         concurrency: node.number("concurrency", 0, 0..=u32::MAX)?,
@@ -285,6 +294,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "models",
         "strategy",
         "sticky",
+        "websocket",
         "convert",
         "proxy",
         "allow_private",
@@ -363,6 +373,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         preset,
         strategy: own_strategy.unwrap_or(usual.strategy),
         sticky: own_sticky.unwrap_or(usual.sticky),
+        websocket: node.flag("websocket")?.unwrap_or(false),
         own_strategy,
         own_sticky,
         convert,

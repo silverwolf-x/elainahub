@@ -110,6 +110,7 @@ fn many_requests_refresh_once_and_save_first() {
         preset: String::new(),
         strategy: Strategy::default(),
         sticky: true,
+        websocket: false,
         own_strategy: None,
         own_sticky: None,
         convert: BTreeMap::new(),

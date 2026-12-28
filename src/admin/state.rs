@@ -20,6 +20,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         enabled: channel.enabled,
         strategy: channel.strategy,
         sticky: channel.sticky,
+        websocket: channel.websocket,
         own_strategy: channel.own_strategy,
         own_sticky: channel.own_sticky,
         convert: channel.convert.clone(),

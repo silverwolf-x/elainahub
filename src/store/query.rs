@@ -30,7 +30,7 @@ const LIST: &str = "SELECT r.id, r.protocol, r.channel, r.model, r.reported, r.m
         SELECT n.in_uncached + n.in_cache_read + n.in_cache_write
             - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
-            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END
+            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, a.upstream_ws
     FROM request r LEFT JOIN attempt a ON a.request_id = r.id AND a.seq = r.attempts";
 /// `r` 是该计价的请求：生成或压缩，并且有一次尝试报了用量或成功了。和 `cost.rs` 的口径相同。
 const PRICED: &str = "r.operation IN (0, 2) AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id
@@ -230,6 +230,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         cost_usd: None,
         cost_state: CostState::Off,
         cost_pending: false,
+        upstream_ws: row.int(40) != 0,
     }
 }
 
@@ -377,7 +378,8 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let mut all: HashMap<u8, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
         "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
-         a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official FROM attempt a
+         a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
+         a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error FROM attempt a
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
          WHERE a.request_id = ?1 ORDER BY a.seq"
@@ -408,6 +410,10 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
             res_headers,
             stream_headers,
             protocol: protocol(r, 19),
+            upstream_ws: r.int(21) != 0,
+            ws_conn: r.int(22).unsigned_abs(),
+            ws_fallback: small(r, 23),
+            ws_error: maybe_text(r, 24),
         }
     })?;
     let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();

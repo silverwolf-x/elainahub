@@ -30,6 +30,7 @@ use crate::oauth;
 use crate::said::{self, Said};
 use crate::types::AccountKind;
 use crate::upload::SendBody;
+use crate::ws;
 
 /// 建连、代理握手和 TLS 加起来的上限。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -579,6 +580,8 @@ pub struct Upstreams {
     /// 下标是 `Allow`。
     direct: [HttpClient; 3],
     proxied: Mutex<HashMap<String, [Option<Held>; 3]>>,
+    /// 上游 WebSocket 的空闲连接。
+    pub(crate) sockets: Arc<ws::Pool<ws::Socket>>,
 }
 
 impl Upstreams {
@@ -588,6 +591,7 @@ impl Upstreams {
             direct: [Allow::Public, Allow::Private, Allow::Official].map(|allow| direct(allow, &tls)),
             tls,
             proxied: Mutex::default(),
+            sockets: Arc::default(),
         }
     }
 
@@ -632,6 +636,7 @@ impl Upstreams {
 
     /// 关掉很久没用的代理连接池。正在进行的请求不受影响。
     pub(crate) fn sweep(&self) {
+        self.sockets.sweep();
         self.proxied.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, pair| {
             for held in pair.iter_mut() {
                 if held.as_ref().is_some_and(|h| h.used.elapsed() > PROXY_KEEP) {

@@ -100,6 +100,10 @@ impl<'a> Payer<'a> {
             partial: false,
             turnstate_removed: false,
             losses: Vec::new(),
+            upstream_ws: false,
+            ws_conn: 0,
+            ws_fallback: 0,
+            ws_error: None,
         });
         Log::new(self.app.clone(), record, Instant::now())
     }

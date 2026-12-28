@@ -111,6 +111,8 @@ pub struct Compact {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestView {
+    /// 最后一次尝试走的是上游 WebSocket。
+    pub upstream_ws: bool,
     pub id: u64,
     pub time_ms: i64,
     pub protocol: Protocol,
@@ -174,6 +176,8 @@ pub struct ChannelView {
     pub enabled: bool,
     pub strategy: Strategy,
     pub sticky: bool,
+    /// Responses 接口走上游 WebSocket。
+    pub websocket: bool,
     /// 渠道自己写的值；空的是跟全局。
     pub own_strategy: Option<Strategy>,
     pub own_sticky: Option<bool>,
@@ -546,11 +550,22 @@ pub struct Try {
     pub partial: bool,
     pub turnstate_removed: bool,
     pub losses: Vec<Box<str>>,
+    /// 这次走的是上游 WebSocket。
+    pub upstream_ws: bool,
+    /// 连接编号，进程内递增，0 是没有。
+    pub ws_conn: u64,
+    /// 退回 HTTP 的原因，取值见 `ws::FALLBACK_*`，0 是没退回。
+    pub ws_fallback: u8,
+    pub ws_error: Option<String>,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct AttemptFacts {
     pub transport: Transport,
+    pub upstream_ws: bool,
+    pub ws_conn: u64,
+    pub ws_fallback: u8,
+    pub ws_error: Option<String>,
     pub model_sent: String,
     pub model_hdr: Option<String>,
     pub model_first: Option<String>,
@@ -800,6 +815,11 @@ impl RequestRecord {
 /// 请求详情里的一次尝试。
 #[derive(Clone, Debug, Serialize)]
 pub struct TryView {
+    pub upstream_ws: bool,
+    pub ws_conn: u64,
+    /// 0 没退回；1 冷却中，2 握手状态码，3 连不上，4 超时，5 升级失败，6 请求体不是 JSON。
+    pub ws_fallback: u8,
+    pub ws_error: Option<String>,
     pub seq: u8,
     pub channel: String,
     pub account: String,

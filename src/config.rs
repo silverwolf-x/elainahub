@@ -98,6 +98,8 @@ pub struct Channel {
     pub strategy: Strategy,
     /// 同一会话尽量回到同一账号。
     pub sticky: bool,
+    /// Responses 接口走上游 WebSocket，默认关。
+    pub websocket: bool,
     /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
     pub own_strategy: Option<Strategy>,
     pub own_sticky: Option<bool>,

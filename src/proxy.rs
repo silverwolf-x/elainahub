@@ -1,6 +1,7 @@
 //! 转发：选候选、发送、判定、换人，直到提交。规则见 docs/architecture.md 9.2、10.5、10.6。
 //! 请求体边收边发：找到 `model` 就选候选并开始发送。时间 O(请求体 + 尝试次数 × 候选数)，不查数据库。
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -15,6 +16,7 @@ use hyper::header::{
     ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
 };
 use hyper::http::Extensions;
+use hyper::http::response::Parts;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::connect::HttpInfo;
 use memchr::memmem;
@@ -27,7 +29,7 @@ use crate::outgoing::{
     wire_headers,
 };
 use crate::plugins::Opening;
-use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay};
+use crate::relay::{Answer, Convert, IDLE, Log, Pipe, Relay, Source};
 use crate::route::{CLOSED, MAX_TRIES, Pick, Route};
 use crate::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
@@ -38,8 +40,8 @@ use crate::types::{
     AccountKind, AttemptState, CompactKind, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
 use crate::upload::{SendBody, Unread, Upload};
-use crate::upstream::explain;
-use crate::{App, Snapshot, admin, compact, now_ms};
+use crate::upstream::{HttpClient, explain, first_proxy};
+use crate::{App, Snapshot, admin, compact, now_ms, ws};
 
 const FIRST_EVENT: Duration = Duration::from_secs(120);
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
@@ -397,6 +399,14 @@ enum Unsendable {
     Unread(Unread),
 }
 
+/// 一次发送的结果。
+enum Sent {
+    /// 还没发，走 HTTP。
+    Http(Request<SendBody>),
+    Answered(Response<Incoming>),
+    Socket(Box<Parts>, Box<ws::Live>),
+}
+
 enum Held {
     /// 插件出错又不能跳过，请求必须失败（R01）。
     Refused(Said),
@@ -547,6 +557,10 @@ impl Flow<'_> {
             partial: false,
             turnstate_removed,
             losses: Vec::new(),
+            upstream_ws: false,
+            ws_conn: 0,
+            ws_fallback: 0,
+            ws_error: None,
         };
         let prefix = pick.prefix.clone();
         self.log.begin(pick, entry, started_ms);
@@ -605,17 +619,38 @@ impl Flow<'_> {
         self.sent += 1;
         self.sent_at = Instant::now();
         let ready = app.upstreams.for_account(&channel, &account, &self.snapshot.config.proxy).and_then(|client| Ok((client, request?)));
+        let socket = channel.websocket
+            && target == Protocol::Responses
+            && !self.rewritten
+            && self.log.record().req.operation == operation::GENERATE
+            && self.log.compacts().is_none()
+            && self.streaming();
         let sent = match ready {
             Err(message) => Err((Lost::Connect, message)),
             Ok((client, request)) => {
                 self.clock.pause();
-                let sent = self.response(client.request(request)).await;
+                let sent = match if socket {
+                    let (snapshot, own) = (self.snapshot, account.config());
+                    let proxy = first_proxy(&own.proxy, &channel.proxy, &snapshot.config.proxy);
+                    self.socket(&client, account.id, proxy, &url, request).await
+                } else {
+                    Ok(Sent::Http(request))
+                } {
+                    Ok(Sent::Http(request)) => self.response(client.request(request)).await.map(Sent::Answered),
+                    other => other,
+                };
                 self.clock.resume();
                 sent
             }
         };
-        let response = match sent {
-            Ok(response) => response,
+        let (head, source) = match sent {
+            Ok(Sent::Socket(head, live)) => (*head, Source::Socket(live)),
+            Ok(Sent::Answered(response)) => {
+                engine.reused(response.extensions());
+                let (head, body) = response.into_parts();
+                (head, Source::Http(body))
+            }
+            Ok(Sent::Http(_)) => unreachable!("sent above"),
             Err((lost, message)) => {
                 // 请求体没有收全：不是上游的错，也没有完整内容可以重试。
                 if let Some(unread) = self.upload.failed() {
@@ -624,8 +659,85 @@ impl Flow<'_> {
                 return self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await;
             }
         };
-        engine.reused(response.extensions());
-        self.receive(response, pipe).await
+        self.receive(head, source, pipe).await
+    }
+
+    /// 改走上游 WebSocket：复用空闲连接或握手。握手失败且能退回时还回 HTTP 请求，请求发出后不在这里重发。
+    /// 时间 O(请求体)。
+    async fn socket(
+        &mut self,
+        client: &HttpClient,
+        account: u32,
+        proxy: &str,
+        url: &str,
+        request: Request<SendBody>,
+    ) -> Result<Sent, (Lost, Said)> {
+        let (parts, body) = request.into_parts();
+        let bytes = match body.collect().await {
+            Ok(all) => all.to_bytes(),
+            Err(e) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
+        };
+        let pool = self.engine.app.upstreams.sockets.clone();
+        let skip = if pool.cooling(account, url) {
+            Err(ws::FALLBACK_COOLING)
+        } else {
+            ws::create(&bytes).ok_or(ws::FALLBACK_BODY)
+        };
+        let message = match skip {
+            Ok(message) => message,
+            Err(reason) => {
+                self.log.this().ws_fallback = reason;
+                return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+            }
+        };
+        let req = &self.log.record().req;
+        let session = req.facts.session;
+        // 每轮都变的头不进键，否则永远复用不上。换凭据、改代理会换键，旧连接空闲到期关掉。
+        let key = (session != 0).then(|| {
+            let mut hasher = DefaultHasher::new();
+            (url, proxy, &*req.client, session).hash(&mut hasher);
+            for name in ["authorization", "chatgpt-account-id", "openai-beta", "user-agent", "session_id"] {
+                parts.headers.get(name).hash(&mut hasher);
+            }
+            (account, hasher.finish())
+        });
+        // 101 的头属于整条连接，复用时是旧的，不带。
+        let (mut headers, conn) = match key.and_then(|key| pool.take(key)) {
+            Some(conn) => (HeaderMap::new(), conn),
+            None => {
+                let mut hand = Request::new(SendBody::from(Bytes::new()));
+                *hand.uri_mut() = parts.uri.clone();
+                *hand.headers_mut() = parts.headers.clone();
+                for name in [CONTENT_LENGTH, CONTENT_TYPE, CONTENT_ENCODING, ACCEPT] {
+                    hand.headers_mut().remove(name);
+                }
+                match ws::open(client, hand).await {
+                    Ok((headers, io)) => (headers, pool.opened(io)),
+                    Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status()) => {
+                        return Ok(Sent::Answered(*response));
+                    }
+                    Err(unopened) => {
+                        pool.cool(account, url);
+                        let this = self.log.this();
+                        this.ws_fallback = unopened.reason();
+                        this.ws_error = Some(unopened.detail());
+                        return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+                    }
+                }
+            }
+        };
+        let live = ws::Live::new(pool, key, conn, &message)
+            .map_err(|e| (Lost::Connect, Said::new("attempt.connect_failed").with("why", e.to_string())))?;
+        let this = self.log.this();
+        this.upstream_ws = true;
+        this.ws_conn = live.id();
+        for name in ["connection", "upgrade", "sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"] {
+            headers.remove(name);
+        }
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        let mut head = Response::new(()).into_parts().0;
+        head.headers = headers;
+        Ok(Sent::Socket(Box::new(head), Box::new(live)))
     }
 
     /// 这次尝试到此为止。
@@ -699,8 +811,7 @@ impl Flow<'_> {
         }
     }
 
-    async fn receive(&mut self, response: Response<Incoming>, pipe: Pipe) -> Step {
-        let (mut head, source) = response.into_parts();
+    async fn receive(&mut self, mut head: Parts, source: Source, pipe: Pipe) -> Step {
         let status = head.status.as_u16();
         let this = self.log.this();
         this.status = status;
