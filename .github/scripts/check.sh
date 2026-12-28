@@ -162,8 +162,8 @@ build_test() {
 job_test() {
   if only_page; then return; fi
   run_tests --workspace --tests --features sample || return 1
-  # 文档测试只在完整运行里跑。
-  if [[ $FULL == true ]]; then cargo test --workspace --doc --features sample; fi
+  # 文档测试只在每天的运行里跑。
+  if [[ -n $refresh ]]; then cargo test --workspace --doc --features sample; fi
 }
 
 # 一个插件都不带，照样能转发。

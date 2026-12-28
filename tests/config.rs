@@ -14,9 +14,9 @@ use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI
 use windows::core::PCWSTR;
 
 const CHILD: &str = "ELAINA_TEST_SAVE_LOOP";
-/// 四组同时进行，各用各的目录，每组连续强杀五次。
-const LANES: u64 = 4;
-const KILLS: u64 = 5;
+/// 十组同时进行，各用各的目录，每组连续强杀两次，一共还是二十次。
+const LANES: u64 = 10;
+const KILLS: u64 = 2;
 
 /// v0.1 的写法：每个密钥单独用 DPAPI 加密，存成十六进制。
 fn seal(text: &str) -> String {
