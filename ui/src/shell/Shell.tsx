@@ -3,6 +3,7 @@ import { Button as Base } from "nsh/base";
 import { adminToken, locked, redeem, restore, signIn } from "../api";
 import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
 import { RequestsHead } from "../pages/Requests";
+import { BoardHead } from "../pages/Board";
 import { Button, Card, Field, Icon, IconButton, TextField, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { go, login, PAGES, route, takeLogin } from "./routes";
@@ -108,6 +109,7 @@ export function Shell() {
             <View class="h-14 flex-row items-center gap-3 border-b border-border bg-card px-5">
               <Text role="header" accessibilityLevel={1} class="flex-1 text-xl font-semibold text-foreground">{PAGES.find((one) => one.id === route().page)!.title}</Text>
               <If when={at("requests")}><RequestsHead /></If>
+              <If when={at("board")}><BoardHead /></If>
               <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? "换成浅色" : "换成深色"} onPress={flip} />
             </View>
             <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3" : "px-5 pb-6 pt-3.5"}`}>

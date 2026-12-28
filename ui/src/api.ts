@@ -211,3 +211,21 @@ export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
 export const acceptPrices = (models: string[]) => call<Prices>("POST", "prices/accept", { models });
 export const previewNames = async (pattern: string) => (await call<{ models: string[] }>("POST", "names/preview", { pattern })).models;
 export const tryModel = (channel_id: number, model: string) => call<{ error?: string | null; duration_ms: number }>("POST", "try", { channel_id, model });
+
+// ---- 看板：小时汇总和账号额度
+export type UsageBy = "hour" | "model" | "upstream" | "account" | "client";
+export interface UsageRow {
+  /** 小时起点的毫秒、模型名、渠道或账号编号、客户端程序名。 */
+  key: string; name: string;
+  requests: number; errors: number; usage: Usage;
+  ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null;
+}
+/** 从 from（按整点）到现在。接口没有结束时间。 */
+export const getUsage = (by: UsageBy, from: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}`);
+export interface BoardAccount {
+  id: number; label: string; email: string; enabled: boolean;
+  kind: "api_key" | "codex" | "claude" | "client_login";
+  status: { state: string };
+  windows: { label: string; used_permille: number; reset_at_ms: number }[];
+}
+export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");

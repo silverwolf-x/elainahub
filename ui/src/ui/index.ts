@@ -13,3 +13,5 @@ export { tip } from "./Tip";
 export { toast, Toaster } from "./Toast";
 export type { PillTone, Tone } from "./tokens";
 export { PILL_HANG, REQUEST_COLUMN, REQUEST_SIZE } from "./widths";
+
+export { ChartPress } from "./ChartTip";
