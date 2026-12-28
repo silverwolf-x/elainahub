@@ -152,7 +152,7 @@ tests_in_source() {
 }
 
 # tests/ 里的测试并在库的测试程序里（见 src/lib.rs 末尾），本仓库的代码只编一遍，只链接一个程序。
-test_targets=(--workspace --lib --test consistency --features sample)
+test_targets=(--workspace --tests --features sample)
 # clippy 查的目标。库里的测试由 --all-targets 那一遍查。
 targets=(--lib --bins --examples)
 

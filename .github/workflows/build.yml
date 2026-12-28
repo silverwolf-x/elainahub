@@ -199,7 +199,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           key: built-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job }}-
-          # check- 开头的是改流程之前 main 存的。main 上跑过一次每天的运行后，删掉这两行。
+          # check- 开头的是改流程之前 main 存的。main 上跑过一次每天的运行后，删掉这两行和下面 rust- 那行。
           restore-keys: |
             built-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job }}-
             check-${{ matrix.job == 'trial' && 'test' || startsWith(matrix.job, 'rest') && 'lint' || matrix.job }}-52193803839-
@@ -212,8 +212,11 @@ jobs:
         background: true
         uses: actions/cache/restore@v6
         with:
-          key: rust-
-          restore-keys: rust-
+          key: stable-
+          # rust- 那行也是旧的，next 存过另一个版本的，所以写全名字。
+          restore-keys: |
+            stable-
+            rust-b750ac42a1da37e4f7cb
           path: D:\rust
       # actions/checkout 在 Windows 上要 5 到 9 秒，收尾 2 秒。仓库是公开的，不需要登录。
       - name: Checkout
@@ -346,10 +349,10 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}${{ github.run_id }}-${{ github.run_attempt }}
           path: *built
       # 名字里有工具链的指纹。没换过就已经有了，不再存。
-      - if: env.REFRESH == 'true' && matrix.job == 'lint' && !startsWith(steps.rust.outputs.cache-matched-key, format('rust-{0}', steps.restore.outputs.toolchain))
+      - if: env.REFRESH == 'true' && matrix.job == 'lint' && !startsWith(steps.rust.outputs.cache-matched-key, format('stable-{0}', steps.restore.outputs.toolchain))
         uses: actions/cache/save@v6
         with:
-          key: rust-${{ steps.restore.outputs.toolchain }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: stable-${{ steps.restore.outputs.toolchain }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: D:\rust
 
   # 全部通过才换上新缓存，每份只留最新的一个。有一项没通过就删掉这次存的，大家接着用旧的。
@@ -369,8 +372,8 @@ jobs:
           set -euo pipefail
           gh cache list --ref "$GITHUB_REF" --sort created_at --order desc --limit 100 --json id,key > caches.json
           if [ "$PASSED" = true ]; then
-            jq -r '[.[] | select(.key | test("^(built|rust)-"))]
-              | group_by(.key | if startswith("rust-") then "rust" else sub("-[0-9]+-[0-9]+$"; "") end)[] | .[1:][].id' caches.json > old.txt
+            jq -r '[.[] | select(.key | test("^(built|stable)-"))]
+              | group_by(.key | if startswith("stable-") then "stable" else sub("-[0-9]+-[0-9]+$"; "") end)[] | .[1:][].id' caches.json > old.txt
           else
             echo "::warning::有检查没通过，这次的缓存不用，继续用上一次的"
             jq -r --arg run "-$GITHUB_RUN_ID-" '.[] | select(.key | contains($run)) | .id' caches.json > old.txt
