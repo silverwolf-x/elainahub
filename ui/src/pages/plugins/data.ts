@@ -11,7 +11,8 @@ export interface Plugin {
   settings: Record<string, unknown> | null;
   manifest: { name?: Text; about?: Text; group?: string; setting?: Spec[]; action?: Action[]; view?: { slot: string; label: Text }[] };
 }
-export interface Table { columns: { key: string; kind: string; label: Text; values?: Record<string, Text> }[]; rows: unknown[][]; more?: boolean }
+export interface Table { columns: { key: string; kind: string; label: Text; values?: Record<string, Text> }[]; rows: unknown[][]; more?: boolean; needs?: string[] }
+export interface Note { time_ms: number; plugin: string; kind: string; title: string; text: string }
 export interface Account { value: string; text: string }
 
 export const GROUPS = [
@@ -24,16 +25,16 @@ const INFO: Record<string, { off: string; edits?: boolean; spends?: boolean }> =
   "agent-claude-code": { off: "认不出 Claude Code，它拿不到模型列表" },
   "agent-codex": { off: "认不出 Codex，它拿不到模型列表" },
   "bill-check": { off: "不再查余额核对扣费" },
-  "codex-guard": { off: "不再发现降级的账号，也不自动避开", spends: true },
-  "ft-affinity": { off: "同一会话可能换账号，缓存命中变低" },
+  "codex-guard": { off: "不再发现降级的账号，也不自动避开", edits: true, spends: true },
+  "ft-affinity": { off: "同一会话可能换账号，缓存命中变低", edits: true },
   "ft-bodies": { off: "失败请求的全文不再保存" },
   "ft-cost": { off: "看不到花费" },
-  "ft-empty-guard": { off: "空回复直接交给客户端", spends: true },
+  "ft-empty-guard": { off: "空回复直接交给客户端", edits: true, spends: true },
   "ft-facts": { off: "不再记每次尝试的事实" },
   "ft-headers": { off: "看不到请求头和响应头" },
   "ft-loss-report": { off: "转换丢掉的字段不再记录" },
   "ft-model-check": { off: "模型被换不再提醒" },
-  "ft-quota-window": { off: "额度快用完的账号照常使用" },
+  "ft-quota-window": { off: "额度快用完的账号照常使用", edits: true },
   "ft-scene": { off: "小请求也用原来的模型", edits: true },
   "ft-turnstate": { off: "换账号时带着上一家的会话状态，可能报错", edits: true },
   notify: { off: "出问题不弹系统通知" },

@@ -1,7 +1,7 @@
 import { effect, signal, untracked, View, windowSize } from "nsh";
-import { call, pointer } from "../api";
+import { call, getModels, pointer } from "../api";
 import * as T from "../text";
-import { Button, Card, Confirm, CopyButton, Empty, IconButton, Label, Segmented, Select, Switch, TextField } from "../ui";
+import { Button, Card, Checkbox, Confirm, CopyButton, copyText, Dialog, EditField, Empty, IconButton, Label, SearchField, Segmented, Select, Switch, TextField, toast } from "../ui";
 import { act, backups, type Client, disk, load, phone, problem, save, state, update } from "./settings/api";
 import { Row } from "./settings/Row";
 
@@ -14,16 +14,48 @@ const when = (at: number) => T.date(at) + " " + T.clock(at);
 interface Ask { title: string; text: string; action: string; run: () => Promise<unknown> }
 const ask = signal<Ask | null>(null);
 
-/** 回车或点保存才生效：边打边存会把半截地址写进配置。 */
 function Edit(props: { label: string; value: string; placeholder?: string; onSave: (value: string) => unknown }) {
-  const draft = signal<string | null>(null);
-  const changed = () => draft() !== null && draft() !== props.value;
-  const commit = async () => { if (changed()) await props.onSave(draft()!.trim()); draft.set(null); };
+  return <EditField mono class={narrow() ? "w-48" : "w-72"} label={props.label} placeholder={props.placeholder} value={props.value} onSave={(value) => void props.onSave(value)} />;
+}
+
+/** 一把密钥能用哪些模型。"*" 是全部；后端也认以 * 结尾的前缀。 */
+const picking = signal<{ id: string; chosen: string[] } | null>(null);
+const catalog = signal<string[]>([]);
+const sought = signal("");
+const copy = async (text: string) => { if (await copyText(text)) toast("已复制 " + text); };
+const limit = (models: string[]) => (models.includes("*") ? "全部模型" : models.length ? models.length + " 个模型" : "不能用任何模型");
+async function pickModels(client: Client) {
+  sought.set("");
+  try {
+    const all = await getModels();
+    catalog.set([...new Set([...all.names.map((n) => n.official), ...all.unnamed.map((u) => u.model), ...client.models.filter((m) => m !== "*")])].sort());
+    picking.set({ id: client.id, chosen: client.models });
+  } catch (error) {
+    toast({ text: String(error instanceof Error ? error.message : error), tone: "red" });
+  }
+}
+function Models() {
+  const chosen = () => picking()?.chosen ?? [];
+  const all = () => chosen().includes("*");
+  const choose = (next: string[]) => picking.set({ id: picking()!.id, chosen: next });
+  const commit = async () => {
+    const { id, chosen: next } = picking()!;
+    const before = state()!.clients.find((c) => c.id === id)!.models;
+    const at = pointer("client", id, "models");
+    picking.set(null);
+    await save({ [at]: next }, { [at]: before });
+  };
   return (
-    <View class="flex-row items-center gap-2">
-      <TextField mono class={narrow() ? "w-48" : "w-72"} label={props.label} placeholder={props.placeholder} value={draft() ?? props.value} onChange={draft.set} onSubmit={commit} />
-      <View class={changed() ? "" : "opacity-0"}><Button size="sm" variant="primary" text="保存" disabled={!changed()} onPress={commit} /></View>
-    </View>
+    <Dialog open={!!picking()} onClose={() => picking.set(null)} title={(picking()?.id ?? "") + " 能用的模型"}
+      footer={<><Button text="取消" onPress={() => picking.set(null)} /><Button text="保存" variant="primary" onPress={commit} /></>}>
+      <Checkbox label="全部模型" text="全部模型" on={all()} onChange={(on) => choose(on ? ["*"] : [])} />
+      <If when={!all()}>
+        <SearchField label="搜索模型" placeholder="搜索模型" value={sought()} onChange={sought.set} />
+        <Each of={catalog().filter((m) => m.toLowerCase().includes(sought().trim().toLowerCase()))} key={(m) => m}>
+          {(model) => <Checkbox label={model()} text={model()} on={chosen().includes(model())} onChange={(on) => choose(on ? [...chosen(), model()] : chosen().filter((m) => m !== model()))} />}
+        </Each>
+      </If>
+    </Dialog>
   );
 }
 
@@ -38,7 +70,8 @@ function Key(props: { client: Client }) {
   const one = () => props.client;
   return (
     <Row title={one().id} tone={one().usable ? "muted" : "red"} note={one().usable ? `…${one().key_tail}${one().role === "detector" ? "，检测用" : ""}` : "这把密钥解不开，请重新生成"}>
-      <View class="flex-row items-center gap-2">
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Button size="sm" text={limit(one().models)} onPress={() => void pickModels(one())} />
         <Switch label={"启用 " + one().id} on={one().enabled} onChange={(on) => void save({ [pointer("client", one().id, "enabled")]: on }, { [pointer("client", one().id, "enabled")]: !on }, on ? "已启用" : "已停用")} />
         <CopyButton label={"复制 " + one().id + " 的密钥"} text={() => keyOf(one().id)} />
         <Button size="sm" text="换一把" onPress={() => { const id = one().id; ask.set({ title: "重新生成密钥", text: `${id} 现在的密钥马上失效，用它的客户端要换成新的。`, action: "重新生成", run: () => act(() => call("POST", `clients/${encodeURIComponent(id)}/key`), "已生成新密钥") }); }} />
@@ -51,12 +84,12 @@ function Key(props: { client: Client }) {
 function Keys() {
   const url = () => "http://" + state()!.address.replace("0.0.0.0", "127.0.0.1");
   return (
-    <Card title="访问密钥" icon="settings" flush>
-      <Row title="网关地址" note="Claude、Gemini 类客户端填这个">
-        <View class="flex-row items-center gap-2"><Label mono text={url()} /><CopyButton label="复制网关地址" text={url} /></View>
-      </Row>
-      <Row title="OpenAI 地址" note="OpenAI 类客户端填带 /v1 的">
-        <View class="flex-row items-center gap-2"><Label mono text={url() + "/v1"} /><CopyButton label="复制 OpenAI 地址" text={() => url() + "/v1"} /></View>
+    <Card title="访问密钥" icon="key" flush>
+      <Row title="网关地址" note="OpenAI 类客户端用带 /v1 的">
+        <View class="items-end gap-1.5">
+          <View class="flex-row items-center gap-2"><Label mono text={url()} /><View class="w-24 items-start"><Button size="sm" icon="copy" text="复制" onPress={() => void copy(url())} /></View></View>
+          <View class="flex-row items-center gap-2"><Label mono text={url() + "/v1"} /><View class="w-24 items-start"><Button size="sm" icon="copy" text="复制 /v1" onPress={() => void copy(url() + "/v1")} /></View></View>
+        </View>
       </Row>
       <Each of={state()!.clients} key={(one) => one.id}>{(one) => <Key client={one()} />}</Each>
       <Row title="新建密钥" note={state()!.clients.length ? "起个名字，比如用它的客户端" : "还没有密钥，客户端要带密钥才能调用网关"}>
@@ -73,7 +106,7 @@ function setWide(on: boolean) {
 function Network() {
   const addresses = () => phone()?.addresses ?? [];
   return (
-    <Card title="网络" icon="site" flush>
+    <Card title="网络" icon="address" flush>
       <Row title="监听地址" note={state()!.address === state()!.listen ? "正在使用 " + state()!.address : `实际在 ${state()!.address}：改了还没重启，或端口被占`} tone={state()!.address === state()!.listen ? "muted" : "yellow"}>
         <Edit label="监听地址" value={state()!.listen} onSave={(value) => save({ "/server/listen": value }, { "/server/listen": state()!.listen })} />
       </Row>
@@ -129,7 +162,7 @@ const allBackups = signal(false);
 function Backups() {
   const list = () => [...(backups() ?? [])].sort((a, b) => b.n - a.n);
   return (
-    <Card title="备份和恢复" icon="retry" flush>
+    <Card title="备份和恢复" icon="undo" flush>
       <If when={list().length} else={<Row title={backups() ? "还没有备份" : "正在读取备份"} note="改设置时会自动留一份配置" />}>
         <Each of={allBackups() ? list() : list().slice(0, 5)} key={(one) => one.n}>
           {(one) => (
@@ -159,12 +192,12 @@ function About() {
     return u.checked_ms ? "已是最新，" + T.ago(u.checked_ms) + "检查过" : "还没检查过";
   };
   return (
-    <Card title="关于和更新" icon="settings" flush>
+    <Card title="关于和更新" icon="info" flush>
       <Row title={"elainahub " + state()!.version} note={found()} tone={update()?.error ? "red" : update()?.newer ? "yellow" : "muted"}>
         <View class="flex-row items-center gap-2">
           <If when={update()?.newer && update()?.url}><CopyButton label="复制发布页地址" text={() => update()!.url!} /></If>
           <If when={update()?.newer && update()?.installed}><Button size="sm" variant="primary" text="安装并重启" onPress={() => ask.set({ title: "安装更新", text: "网关会退出并重启，正在进行的请求会断开。", action: "安装", run: () => act(() => call("POST", "update/install"), "开始安装") })} /></If>
-          <Button size="sm" icon="retry" text="检查更新" busy={busy() === "check"} onPress={check} />
+          <Button size="sm" icon="refresh" text="检查更新" busy={busy() === "check"} onPress={check} />
         </View>
       </Row>
       <Row title="关窗口后留在托盘" note="网关继续转发请求">
@@ -190,6 +223,7 @@ export function Settings() {
     <If when={state()} else={<If when={problem()} else={<Empty icon="spin" title="正在读取设置" />}><Empty icon="warn" title="读不到设置" text={problem()}><Button text="重试" icon="retry" variant="primary" onPress={load} /></Empty></If>}>
       <View class="w-full max-w-200 gap-3 self-center">
         <Keys />
+        <Models />
         <Network />
         <Storage />
         <Backups />
