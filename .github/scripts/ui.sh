@@ -19,8 +19,8 @@ export CARGO=none
 nsh package --target web -o "$out"
 # 不装它也能打包，但程序会大 20 MB。
 nsh component add windows-linker
-# 找不到 Inno Setup 就不会顺手做一个用不上的安装包。
-env -u 'ProgramFiles(x86)' nsh package Tray.tsx --target windows --name elainahub-tray -o "$out/tray"
+# 不给 PATH，找不到 Inno Setup，就不会顺手做一个用不上的安装包。
+env -u 'ProgramFiles(x86)' PATH= "$(command -v nsh)" package Tray.tsx --target windows --name elainahub-tray -o "$out/tray"
 cd ..
 # 打包结果在以应用名命名的子目录里。
 mv "$out/elainahub" dist/ui
