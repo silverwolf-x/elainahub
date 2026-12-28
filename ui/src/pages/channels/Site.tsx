@@ -3,7 +3,7 @@ import { computed, signal, View, windowSize } from "nsh";
 import { importSite, type Importing, listSites, lookSite, say, type Site, type SiteGroup, type SiteLogin, type Skipped, stopImport, type Synced, syncSite } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Bar, Brand, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, Label, Mini, Pill, SearchField, Section, Segmented, Tap, TextField, toast } from "../../ui";
+import { Amount, Bar, Brand, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, Label, Mini, Pill, SearchField, Segmented, Tap, TextField, toast } from "../../ui";
 import { host } from "./cells";
 import { withScheme } from "./paste";
 import { busy, load, run } from "./state";
@@ -83,8 +83,9 @@ const bring = () => run("siteImport", async () => {
     const n = Object.keys(got.channels).length;
     toast({ text: t("channels.site_imported", { n }), tone: n ? "green" : "red" });
   } finally {
-    // 等得太久断开了，网关还在导：以它说的为准。
+    // 中途断开了，网关还在导：以它说的为准，选过的分组不再适用。
     await reload();
+    if (importing()) found.set(null);
   }
 });
 const sync = (id: number) => run(`site${id}`, async () => {
@@ -146,7 +147,7 @@ export function SiteHome() {
     <View class="gap-3">
       <If when={importing()} else={<SignIn />}>{(now) => <Progress now={now()} />}</If>
       <If when={skipped().length}>
-        <Card><Section title={t("channels.site_part")}><Each of={reasons(skipped())} key={(one) => one[0]}>{(one) => <View class="gap-0.5 border-b border-line pb-2"><Label wrap tone="red" text={one()[0]} /><Label wrap size="xs" tone="muted" text={one()[1].join(", ")} /></View>}</Each></Section></Card>
+        <Card title={t("channels.site_part")} flush><Each of={reasons(skipped())} key={(one) => one[0]}>{(one) => <View class="gap-0.5 border-t border-line px-4 py-2.5"><Label wrap tone="red" text={one()[0]} /><Label wrap size="xs" tone="muted" text={one()[1].join(", ")} /></View>}</Each></Card>
       </If>
       <If when={sites().length}>
         <Card title={t("channels.site_done")} flush>

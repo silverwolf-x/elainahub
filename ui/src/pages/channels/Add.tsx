@@ -24,7 +24,6 @@ const keys = signal("");
 const url = signal("");
 const look = signal<{ url: string; found?: Discovery; wrong?: string } | null>(null);
 
-
 /** 能用订阅账号登录的两家，放在最前面。 */
 const LOGIN = ["codex", "anthropic"];
 const BRAND: Record<string, string> = { codex: "openai", moonshot: "kimi" };
@@ -46,7 +45,7 @@ function Shelves() {
   const some = (login: boolean) => presets().filter((one) => one.base_url && LOGIN.includes(one.id) === login).sort((a, b) => LOGIN.indexOf(a.id) - LOGIN.indexOf(b.id));
   return (
     <View class={narrow() ? "gap-4" : "w-60 gap-4"}>
-      <Shelf title={t("channels.use_login")}><Each of={some(true)} key={(one) => one.id}>{(one) => <Tile id={one().id} name={one().name} />}</Each></Shelf>
+      <Shelf title={t("channels.use_login")}><Each of={some(true)} key={(one) => one.id}>{(one) => <Tile id={one().id} name={one().name.split(/[（(]/)[0]} />}</Each></Shelf>
       <Shelf title={t("common.key")}>
         <Each of={some(false)} key={(one) => one.id}>{(one) => <Tile id={one().id} name={one().name} />}</Each>
         <Tile wide id="custom" name={t("channels.custom_url")} note={t("channels.custom_note")} />
@@ -95,7 +94,6 @@ function Custom() {
     </Card>
   );
 }
-
 
 type Way = "login" | "paste" | "local" | "client";
 const way = signal<Way>("login");
