@@ -40,7 +40,7 @@ Messages、Responses、Chat 两两互转，三者都能转给 Gemini 上游。Ge
 | 字段 | 官方 Codex | AxonHub | 我们转出来的 |
 |---|---|---|---|
 | instructions | 基础指令作为 input 里的一条消息 | system 拼成 instructions | system 拼成 instructions，没有就不写 |
-| input | message、function_call、function_call_output、reasoning | 同 | 同；对话中间的 system 记作 user |
+| input | message、function_call、function_call_output、reasoning | 同 | 同；对话中间的 system 记作 user；客户端发来一句话的字符串，包成一条 user 消息 |
 | tools | function，strict 默认 false | 同 | function，strict 照客户端 |
 | tool_choice | auto | 照客户端 | 照客户端，补 auto |
 | parallel_tool_calls | 按模型 | 固定 true | 照客户端，补 true |

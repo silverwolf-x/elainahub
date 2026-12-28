@@ -83,6 +83,8 @@ pub struct Forced {
     pub default: Map<String, Value>,
     /// 这个字段没给时，填客户端请求头里带来的会话编号；没带就不写。
     pub session: String,
+    /// 这个字段是字符串时，包成只有一条 user 消息的列表。
+    pub as_message: String,
 }
 
 impl Forced {
@@ -106,6 +108,15 @@ impl Forced {
                 all.insert(key.clone(), RawValue::from_string(value.to_string()).ok()?);
                 changed = true;
             }
+        }
+        // 原字符串带着引号和转义整段嵌进去，不解码再编码。
+        if let Some(old) = all.get_mut(&self.as_message)
+            && old.get().starts_with('"')
+        {
+            let text = old.get();
+            let list = format!(r#"[{{"type":"message","role":"user","content":[{{"type":"input_text","text":{text}}}]}}]"#);
+            *old = RawValue::from_string(list).ok()?;
+            changed = true;
         }
         // 上游对缓存键限长 64，超长的宁可不写。
         let id = session.and_then(|id| std::str::from_utf8(id).ok()).filter(|id| id.len() <= 64);

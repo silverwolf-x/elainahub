@@ -29,6 +29,8 @@ auth_header = "bearer"
 # 其余几项是 sub2api 和 CLIProxyAPI 都删的。
 [forced]
 session = "prompt_cache_key"
+# input 只收列表，一句话的字符串要包成一条 user 消息（2026-12-28 实测回 400 "Input must be a list"）。
+as_message = "input"
 set = { stream = true, store = false }
 drop = ["temperature", "top_p", "metadata", "user", "truncation", "prompt_cache_retention", "max_completion_tokens", "max_tokens"]
 
