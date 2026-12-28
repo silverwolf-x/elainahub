@@ -1,9 +1,9 @@
 import type { TranslationKey } from "nsh/i18n";
-import { effect, signal, untracked, View, windowSize } from "nsh";
+import { effect, openUrl, signal, untracked, View, windowSize } from "nsh";
 import { availableLocales, t } from "nsh/i18n";
 import { call, type ClientKey, getModels, pointer, say, type StoragePart, useLanguage } from "../api";
 import * as T from "../text";
-import { Button, Card, Checkbox, Confirm, CopyButton, copyText, Dialog, EditField, Empty, IconButton, Label, SearchField, Segmented, Select, Switch, TextField, toast } from "../ui";
+import { Button, Card, Checkbox, complain, Confirm, CopyButton, copyText, Dialog, EditField, Empty, IconButton, Label, SearchField, Segmented, Select, Switch, TextField, toast } from "../ui";
 import { STRATEGY } from "./channels/cells";
 import { act, backups, disk, load, parts, phone, problem, save, state, update } from "./settings/api";
 import { Row } from "./settings/Row";
@@ -252,7 +252,9 @@ async function check() {
   await act(() => call("POST", "update/check"));
   busy.set("");
 }
+const REPO = "https://github.com/silverwolf-x/elainahub";
 function About() {
+  const visit = () => openUrl(REPO).then(({ opened }) => { if (!opened) throw new Error(t("channels.no_browser")); }).catch(complain);
   const found = () => {
     const u = update();
     if (!u) return t("settings.reading");
@@ -270,6 +272,7 @@ function About() {
           <If when={update()?.newer && update()?.url}><CopyButton label={t("settings.copy_release")} text={() => update()!.url!} /></If>
           <If when={update()?.newer && update()?.installed}><Button size="sm" variant="primary" text={t("settings.install_restart")} onPress={() => ask.set({ title: t("settings.install_update"), text: t("settings.install_warn"), action: t("settings.install"), run: () => act(() => call("POST", "update/install"), t("settings.installing")) })} /></If>
           <Button size="sm" icon="refresh" text={t("settings.check_update")} busy={busy() === "check"} onPress={check} />
+          <Button size="sm" icon="external" text="GitHub" tip={REPO} onPress={() => void visit()} />
         </View>
       </Row>
       <Row title={t("settings.tray")} note={t("settings.tray_note")}>
