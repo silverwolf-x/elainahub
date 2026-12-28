@@ -3,6 +3,8 @@
 name = "English"
 
 [error]
+site_missing = "No such site"
+password_wrong = "Wrong admin token"
 detail = "%{detail}"
 config_conflict = "The settings were changed elsewhere. Refresh and try again"
 config_broken = "config.toml was not applied. Fix it or restore a backup first: %{detail}"
@@ -53,7 +55,6 @@ finding_invalid = "Finding %{n} is invalid: %{why}"
 findings_count = "Send 1 to 100 findings at a time"
 request_missing = "No such request"
 view_missing = "No such view"
-no_facts = "No facts yet. Turn on the ft-facts plugin"
 plugin_missing = "No such plugin"
 plugin_off = "Turn on the plugin first: %{id}"
 clean_kind = "This kind cannot be cleared"
@@ -375,7 +376,6 @@ value_big = "The number in %{key} is too large"
 listen_form = "The listen address must look like IP:port"
 listen_ip = "The listen address must be 127.0.0.1:port or 0.0.0.0:port"
 listen_failed = "Could not listen on %{listen}: %{detail}"
-url_invalid = "Invalid address"
 url_scheme = "The address must start with http:// or https://"
 url_login = "The address cannot contain a username or password"
 proxy_form = "proxy must start with http://, https://, socks5:// or socks5h://, or be direct"
@@ -422,6 +422,9 @@ log_open = "Could not open elainahub.log: %{detail}"
 log_start = "Could not start logging: %{detail}"
 
 [login]
+client_login_secret = "This account uses the client’s own sign-in; no credential is stored"
+token_not_key = "A long-lived token is not an API key; add it as an account instead"
+one_same_kind = "Paste exactly one sign-in of the same kind as this account"
 account_n = "Account %{id}"
 address = "Wrong API address"
 no_reply = "No reply within %{seconds} seconds"
@@ -520,6 +523,12 @@ elsewhere = "This sign-in is already in the channel %{name}, so its token was up
 official_status = "The official API returned %{status}"
 catalogue_unreadable = "Could not understand the model list from the plugin: %{detail}"
 
+[rate]
+unsupported = "This channel has no known rate multiplier API"
+no_log = "This key has no usage records yet"
+failed = "Could not read the multiplier API %{path}: %{why}"
+unreadable = "Could not understand the multiplier API reply (%{path})"
+
 [balance]
 left = "Balance: %{left} %{currency}"
 unlimited = "Balance: unlimited"
@@ -595,6 +604,8 @@ key_failed = "A test request to %{model} failed: %{why}"
 key_rejected = "The key was refused: %{why}"
 key_invalid = "The key is not valid: the upstream returned 401"
 list_failed = "Could not read the model list: %{why}"
+list_empty = "The upstream returned an empty model list"
+kept = "Could not check this time, so the previous result is kept: %{why}"
 nothing = "No working endpoint at this address. The model list is empty, and the endpoints returned: %{probed}. Check the path, for example whether it needs /v1"
 nothing_listed = "No working endpoint at this address. The model list returned: %{listed}. The endpoints returned: %{probed}. Check the path, for example whether it needs /v1"
 crashed = "The check failed because of an internal error"
@@ -700,6 +711,7 @@ send_path = "A send path must start with /"
 not_in_hook = "Only available in record and task"
 
 [error.importing]
+admin_key = "Admin keys (sk-ant-admin) cannot call models and are rejected"
 too_big = "That is over 4 MiB"
 empty = "Nothing to import"
 json = "Broken JSON from line %{line}. Paste the whole file"
@@ -762,14 +774,20 @@ loop = "The message loop failed: %{detail}"
 window = "Cannot create the window: %{detail}"
 com = "Cannot initialize COM: %{detail}"
 
-[config.headers]
-mode = "ft-headers %{name} must be value or length"
-days = "ft-headers keep_days must be a whole number above 0"
-list = "ft-headers record must be a list of header names"
-name = "ft-headers record can only hold header names"
-
 [error.finding]
 top = "top needs 1 to %{max} entries"
 built_at = "built_at needs 1 to 64 characters"
 model = "Each model in top needs 1 to 200 characters"
 score = "Each score in top must be a finite number"
+
+[site]
+exists = "This site and account are already imported; use sync"
+unknown_kind = "Cannot tell whether this is new-api or sub2api: %{why}"
+request_failed = "Request to %{path} failed: %{detail}"
+bad_answer = "Cannot read the answer from %{path} (HTTP %{status})"
+refused = "The site refused %{path} (HTTP %{status}): %{detail}"
+captcha = "This site asks for a CAPTCHA at sign-in; use an access token instead"
+two_factor = "This account has two-factor authentication; use an access token instead"
+no_token = "Signed in but got no token; use an access token instead"
+token_invalid = "The access token has characters that cannot be used"
+key_unmade = "Created a key but could not read it back"

@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { signal } from "nsh";
-import { acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type Prices, refreshPrices, why } from "../../api";
+import { acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type Prices, refreshPrices, type Target, why } from "../../api";
 import { toast } from "../../ui";
 
 export const data = signal<ModelsState | null>(null);
@@ -61,8 +61,7 @@ function show(edits: Edit[]) {
     unnamed: now.unnamed.map((one) => (on.has(one.model) ? { ...one, enabled: on.get(one.model)! } : one)),
   });
 }
-async function patch(edits: Edit[]) {
-  const set = Object.fromEntries(edits.map((one) => [pointer("name", one.name, one.field), one.value]));
+async function patch(set: Record<string, unknown>) {
   try {
     await configureServer(data()!.revision, set);
   } catch (error) {
@@ -74,12 +73,12 @@ async function patch(edits: Edit[]) {
 }
 // 一次只写一个，版本号才接得上。
 let queue: Promise<unknown> = Promise.resolve();
-function write(edits: Edit[]) {
+function write(set: Record<string, unknown>, first?: () => void) {
   const done = queue.then(async () => {
     const before = data();
-    show(edits);
+    first?.();
     try {
-      await patch(edits);
+      await patch(set);
     } catch (error) {
       data.set(before);
       toast({ text: t("models.change_failed", { why: why(error) }), tone: "red" });
@@ -93,7 +92,21 @@ function write(edits: Edit[]) {
 }
 /** 改完给撤销。back 是改之前的样子。 */
 export async function change(edits: Edit[], back: Edit[], text: string) {
-  if (edits.length && (await write(edits))) toast({ text, undo: () => void write(back) });
+  const named = (list: Edit[]) => Object.fromEntries(list.map((one) => [pointer("name", one.name, one.field), one.value]));
+  const send = (list: Edit[]) => write(named(list), () => show(list));
+  if (edits.length && (await send(edits))) toast({ text, undo: () => void send(back) });
+}
+
+export const custom = (name: string | null) => data()?.models.find((one) => one.name === name);
+/** 改一个自定义名字换到哪里。一个目标都不剩就是删掉它。 */
+export async function reroute(name: string, targets: Target[], text: string) {
+  const old = custom(name)?.targets;
+  const entry = (list: Target[] | undefined) => ({ [pointer("model", name)]: list?.length ? { targets: list } : null });
+  if (!old && !targets.length) return;
+  if (await write(entry(targets))) toast({ text, undo: () => void write(entry(old)) });
+}
+export async function setReplay(on: boolean) {
+  if (await write({ [pointer("server", "replay_unknown")]: on })) toast(t("models.route_saved"));
 }
 
 /** 默认就是启用，所以打开写 null。 */

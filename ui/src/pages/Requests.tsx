@@ -6,7 +6,7 @@ import { setQuery } from "../shell/routes";
 import { Button, Client, DataTable, Empty, FilterChip, Icon, Label, Pill, REQUEST_SIZE, SearchField, Segmented, Select, StateMark, type StatItem, Stats, Switch, Tap, type Option } from "../ui";
 import { card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
-import { active, all, auto, clear, type Kind, leaveSession, mark, more, older, opened, paging, phase, pickRange, problem, query, range, ranges, refresh, reload, rows, session, stats, toggle, top, waiting } from "./requests/state";
+import { active, all, auto, clear, type Kind, leaveSession, mark, merged, more, older, open, opened, paging, phase, pickRange, problem, query, range, ranges, refresh, reload, rows, session, stats, toggle, top, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
 const table = columns(() => stats()?.count ?? 0);
@@ -88,7 +88,7 @@ export function Requests() {
   effect(() => { JSON.stringify(query()); untracked(() => void reload()); });
   effect(() => {
     const hold = !auto() || offset() > 8 || !!opened();
-    untracked(() => mark.set(hold ? mark() ?? all()[0]?.id ?? null : null));
+    untracked(() => mark.set(hold ? mark() ?? merged()[0]?.id ?? null : null));
   });
   effect(() => {
     const next = { ...untracked(seen) };
@@ -107,7 +107,7 @@ export function Requests() {
       <Stats columns={narrow() ? 3 : 6} items={numbers()} />
       <If when={session()} else={<Filters />}><Talk /></If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
-        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={table} card={card} onRow={(row) => opened.set({ id: row.id, part: "top" })} hasMore={more()} loading={paging()} onLoadMore={older} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
+        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={table} card={card} onRow={(row) => open(row.id)} hasMore={more()} loading={paging()} onLoadMore={older} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
       </View>
       <Detail />
     </If>

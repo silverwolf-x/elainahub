@@ -36,6 +36,9 @@ function CompactPill(props: { hang?: boolean }) {
 }
 
 export function Status(props: { row: Row }) {
+  return <If when={!props.row.flying} else={<Pill text={t("requests.running")} />}><Done row={props.row} /></If>;
+}
+function Done(props: { row: Row }) {
   const look = () => RESULT[props.row.result];
   const code = () => (props.row.result === "ok" || props.row.result === "error" ? props.row.status : 0);
   return <StateMark icon={look().icon} tone={look().tone} text={code() ? String(code()) : look().text} />;
@@ -82,7 +85,7 @@ export const columns = (count: () => number): Column<Row>[] => [
   { key: "time", get title() { return t("requests.time"); }, width: WIDTH.time, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
       <View class="flex-row items-center gap-2">
-        <Tap label={only("result", row().result, RESULT[row().result].text)} onPress={() => toggle("result", row().result)}><Status row={row()} /></Tap>
+        <If when={!row().flying} else={<Status row={row()} />}><Tap label={only("result", row().result, RESULT[row().result].text)} onPress={() => toggle("result", row().result)}><Status row={row()} /></Tap></If>
         <If when={row().attempts > 1}><Tap label={t("requests.tried", { n: row().attempts })} onPress={() => open(row().id, "tries")}><Pill text={`×${row().attempts}`} /></Tap></If>
       </View>
     ) },
@@ -123,7 +126,7 @@ export const columns = (count: () => number): Column<Row>[] => [
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => <If when={converted(row())}><View class="flex-row items-center gap-1.5"><Icon name="to" size="sm" tone="muted" label={t("requests.upstream_uses")} /><ProtocolPill protocol={row().upstream_protocol!} /></View></If> },
   { key: "tokens", title: "Tokens", width: WIDTH.tokens, text: (row) => String(inputTotal(row)), press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
-    cell: (row) => <If when={used(row())} else={<Label tone="faint" text="–" />}><View class="flex-row gap-2"><Metric icon="input" label={t("common.input")} chars={7} text={digits(inputTotal(row()))} /><Metric icon="output" label={t("common.output")} chars={6} text={digits(row().usage.output)} /></View></If>,
+    cell: (row) => <If when={used(row())} else={<Label tone="faint" text={row().bytes ? t("requests.received", { size: `${(row().bytes! / 1024).toFixed(1)} KB` }) : "–"} />}><View class="flex-row gap-2"><Metric icon="input" label={t("common.input")} chars={7} text={digits(inputTotal(row()))} /><Metric icon="output" label={t("common.output")} chars={6} text={digits(row().usage.output)} /></View></If>,
     second: (row) => <If when={row().compact} else={<View class="flex-row gap-2"><Metric icon="cache" iconTone="blue" label={t("common.cache_read")} chars={7} text={row().usage.cache_read ? digits(row().usage.cache_read) : null} /><Metric icon="cacheWrite" iconTone="yellow" label={t("common.cache_write")} chars={6} text={row().usage.cache_write ? digits(row().usage.cache_write) : null} /></View>}><Label size="xs" tone="muted" text={compactSize(row())} /></If> },
   { key: "rate", get title() { return t("common.cache_rate"); }, width: WIDTH.rate, align: "end", text: (row) => String(cacheRate(row) ?? ""), press: (row) => open(row.id, "cost"), hint: () => t("requests.see_usage"),
     cell: (row) => <Amount kind="percent" digits={0} int={3} value={cacheRate(row())} tone={cacheRate(row()) == null ? "faint" : T.level.cache(cacheRate(row())!)} /> },

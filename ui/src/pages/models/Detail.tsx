@@ -4,7 +4,8 @@ import { type Member, type Official, previewNames, tryModel, say, why } from "..
 import * as T from "../../text";
 import { Button, Drawer, Label, Pill, StateMark, TextField } from "../../ui";
 import { PriceHeads, Prices, rateName, vendorName } from "./cells";
-import { data, opened, prices, setPattern } from "./state";
+import { Targets } from "./Route";
+import { custom, data, opened, prices, reroute, setPattern } from "./state";
 
 const Title = (props: { text: string; note?: string }) => (
   <View class="flex-row items-baseline gap-2"><Label strong text={props.text} /><Label size="xs" tone="muted" text={props.note ?? ""} /></View>
@@ -94,6 +95,8 @@ function Body(props: { one: Official }) {
           </If>
         }><Label size="xs" tone="red" wrap text={wrong()} /></If>
       </View>
+      <Title text={t("models.route")} note={t("models.route_note")} />
+      <Targets name={props.one.official} />
       <Title text={t("nav.channels")} />
       <If when={props.one.members.length} else={<Label tone="muted" text={t("models.no_provider")} />}>
         <View><Each of={props.one.members} key={(member) => `${member.channel_id} ${member.model}`}>{(member) => <Channel member={member()} />}</Each></View>
@@ -104,9 +107,25 @@ function Body(props: { one: Official }) {
 
 export function Detail() {
   const one = () => data()?.names.find((name) => name.official === opened());
+  // 不在官方名里的自定义名字，详情里只有“换到哪里”。
+  const own = () => (one() ? undefined : custom(opened()));
+  const remove = () => {
+    const name = own()!.name;
+    opened.set(null);
+    void reroute(name, [], t("models.removed", { name }));
+  };
   return (
-    <Drawer open={!!one()} onClose={() => opened.set(null)} title={one()?.official ?? ""} note={one() ? vendorName(one()!.vendor) : ""}>
+    <Drawer open={!!one() || !!own()} onClose={() => opened.set(null)} title={opened() ?? ""} note={one() ? vendorName(one()!.vendor) : t("models.custom")}>
       <Each of={one() ? [one()!] : []} key={(now) => now.official}>{(now) => <Body one={now()} />}</Each>
+      <Each of={own() ? [own()!.name] : []} key={(name) => name}>
+        {(name) => (
+          <View class="gap-3.5">
+            <Title text={t("models.route")} note={t("models.route_note")} />
+            <Targets name={name()} />
+            <View class="items-start"><Button icon="trash" text={t("common.delete")} onPress={remove} /></View>
+          </View>
+        )}
+      </Each>
     </Drawer>
   );
 }

@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { listRequests, type RequestQuery, type Row, type Stats, why } from "../../api";
+import { listen, listRequests, type RequestQuery, type Row, type Stats, why } from "../../api";
 import { route, setQuery } from "../../shell/routes";
 import * as T from "../../text";
 import { toast } from "../../ui";
@@ -44,8 +44,50 @@ export const paging = signal(false);
 export const auto = signal(true);
 /** 有人在看下面的行或开着抽屉时，新来的先不插，免得行跳走。mark 是停住时最上面那条。 */
 export const mark = signal<number | null>(null);
-export const rows = computed(() => { const top = mark(); return top === null ? all() : all().filter((row) => row.id <= top); });
-export const waiting = () => all().length - rows().length;
+
+/** 进行中的请求。结束了的留几秒，等数据库里同一编号的行换掉它。 */
+type Flight = { row: Row; since: number; ended: number };
+const flying = signal(new Map<number, Flight>());
+const now = signal(Date.now());
+let ticking: ReturnType<typeof setInterval> | undefined;
+function tick() {
+  const at = Date.now();
+  const left = [...flying()].filter(([, one]) => !one.ended || at - one.ended < 5000);
+  batch(() => { now.set(at); if (left.length < flying().size) flying.set(new Map(left)); });
+  if (!left.length) { clearInterval(ticking); ticking = undefined; }
+}
+const NO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0, reasoning: 0 } as Row["usage"];
+const BLANK = { key: "", client: "", upstream_model: "", reported_model: "", model_mismatch: false, transport: null, effort: null, effort_sent: null, tier: null, tier_used: null, session: null, result: "ok", status: 0, aborted: false, error: "", gw_us: 0, usage: NO_USAGE, origin: "client", plugin: "", cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
+// 连接本来就一直开着（横幅要用），在途表在这里记，切到请求页时马上就有。
+listen((event, data) => {
+  if (event !== "flight") return;
+  const { rows, ids } = data as { rows: Row[]; ids: number[] };
+  const at = Date.now();
+  const next = new Map(flying());
+  for (const row of rows) next.set(row.id, { row: { ...BLANK, ...row }, since: at - row.duration_ms, ended: 0 });
+  const alive = new Set(ids);
+  for (const [id, one] of next) if (!one.ended && !alive.has(id)) next.set(id, { ...one, ended: at });
+  batch(() => { now.set(at); flying.set(next); });
+  if (next.size) ticking ??= setInterval(tick, 250);
+});
+/** 进行中的行只认这几种筛选；带着别的条件时不知道它算不算，就不显示。 */
+function matches(row: Row) {
+  const { range, channel, account, model, protocol, stream, since, ...rest } = query();
+  if (since || Object.values(rest).some(Boolean)) return false;
+  return (!channel || channel === String(row.channel_id)) && (!account || account === String(row.account_id)) && (!model || model === row.model) && (!protocol || protocol === row.protocol) && (!stream || stream === (row.stream ? "1" : "0"));
+}
+/** 同一编号只有一行：数据库里有了就用数据库的。 */
+export const merged = computed(() => {
+  const list = all();
+  if (!flying().size) return list;
+  const saved = new Set(list.map((row) => row.id));
+  const live = [...flying().values()]
+    .filter((one) => !saved.has(one.row.id) && matches(one.row))
+    .map((one) => ({ ...one.row, duration_ms: (one.ended || now()) - one.since }));
+  return live.length ? live.concat(list).sort((a, b) => b.id - a.id) : list;
+});
+export const rows = computed(() => { const top = mark(); return top === null ? merged() : merged().filter((row) => row.id <= top); });
+export const waiting = () => merged().length - rows().length;
 export const top = signal(0);
 
 function params(): RequestQuery {
@@ -112,4 +154,5 @@ export async function older() {
 
 export type Part = "top" | "tries" | "cost" | "head";
 export const opened = signal<{ id: number; part: Part } | null>(null);
-export const open = (id: number, part: Part = "top") => opened.set({ id, part });
+/** 进行中的还没有详情可看。 */
+export const open = (id: number, part: Part = "top") => { if (!merged().some((row) => row.id === id && row.flying)) opened.set({ id, part }); };

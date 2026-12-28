@@ -4,6 +4,7 @@ import { availableLocales, t } from "nsh/i18n";
 import { call, type ClientKey, getModels, pointer, say, type StoragePart, useLanguage } from "../api";
 import * as T from "../text";
 import { Button, Card, Checkbox, Confirm, CopyButton, copyText, Dialog, EditField, Empty, IconButton, Label, SearchField, Segmented, Select, Switch, TextField, toast } from "../ui";
+import { STRATEGY } from "./channels/cells";
 import { act, backups, disk, load, parts, phone, problem, save, state, update } from "./settings/api";
 import { Row } from "./settings/Row";
 
@@ -141,6 +142,15 @@ function Limit(props: { field: "sticky_minutes" | "quota_percent"; title: string
 function Routing() {
   return (
     <Card title={t("settings.routing")} icon="rotation" flush>
+      <Row title={t("settings.default_strategy")} note={t("settings.default_strategy_note")}>
+        <Select class="w-32" label={t("settings.default_strategy")} value={state()!.strategy} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) void save({ "/server/strategy": value }, { "/server/strategy": state()!.strategy }); }} />
+      </Row>
+      <Row title={t("settings.default_sticky")} note={t("settings.default_sticky_note")}>
+        <Switch label={t("settings.default_sticky")} on={state()!.sticky} onChange={(on) => void save({ "/server/sticky": on }, { "/server/sticky": !on })} />
+      </Row>
+      <Row title={t("settings.max_tries")} note={t("settings.max_tries_note")}>
+        <Select class="w-32" label={t("settings.max_tries")} value={String(state()!.max_tries)} options={[...new Set([1, 2, 3, 4, 6, 10, state()!.max_tries])].sort((a, b) => a - b).map((n) => ({ value: String(n), text: String(n) }))} onChange={(value) => { if (value) void save({ "/server/max_tries": Number(value) }, { "/server/max_tries": state()!.max_tries }); }} />
+      </Row>
       <Limit field="sticky_minutes" title={t("settings.sticky")} note={t("settings.sticky_note")} options={[15, 30, 60, 240, 1440]} unit={(n) => t("settings.minutes", { n })} />
       <Limit field="quota_percent" title={t("settings.quota_limit")} note={t("settings.quota_limit_note")} options={[80, 90, 95, 100]} unit={(n) => n + "%"} />
       <Row title={t("settings.retry_empty")} note={t("settings.retry_empty_note")}>
@@ -222,13 +232,16 @@ function About() {
   const found = () => {
     const u = update();
     if (!u) return t("settings.reading");
-    if (u.error) return say(u.error);
-    if (u.newer) return u.installed ? t("settings.newer", { version: u.latest ?? "" }) : t("settings.newer_portable", { version: u.latest ?? "" });
-    return u.checked_ms ? t("settings.latest", { when: T.ago(u.checked_ms) }) : t("settings.never_checked");
+    // 查到了版本时，error 只是某个来源没通，接在结果后面说。
+    if (u.error && !u.latest) return say(u.error);
+    const result = u.newer ? (u.installed ? t("settings.newer", { version: u.latest ?? "" }) : t("settings.newer_portable", { version: u.latest ?? "" }))
+      : u.checked_ms ? t("settings.latest", { when: T.ago(u.checked_ms) }) : t("settings.never_checked");
+    return u.error ? result + " · " + say(u.error) : result;
   };
+  const failed = () => !!update()?.error && !update()?.latest;
   return (
     <Card title={t("settings.about")} icon="info" flush>
-      <Row title={"elainahub " + state()!.version} note={found()} tone={update()?.error ? "red" : update()?.newer ? "yellow" : "muted"}>
+      <Row title={"elainahub " + state()!.version} note={found()} tone={failed() ? "red" : update()?.newer ? "yellow" : "muted"}>
         <View class="flex-row items-center gap-2">
           <If when={update()?.newer && update()?.url}><CopyButton label={t("settings.copy_release")} text={() => update()!.url!} /></If>
           <If when={update()?.newer && update()?.installed}><Button size="sm" variant="primary" text={t("settings.install_restart")} onPress={() => ask.set({ title: t("settings.install_update"), text: t("settings.install_warn"), action: t("settings.install"), run: () => act(() => call("POST", "update/install"), t("settings.installing")) })} /></If>

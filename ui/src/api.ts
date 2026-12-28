@@ -128,7 +128,9 @@ export interface Row {
   result: Result; status: number; attempts: number; aborted: boolean; error: Said | "";
   gw_us: number; ttft_ms: number | null; duration_ms: number;
   usage: Usage;
-  origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string; replay_of: number | null;
+  /** 进行中的行才有：已收字节。 */
+  flying?: boolean; bytes?: number;
+  origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string;
   cost_usd: number | null; cost_state: "ok" | "partial" | "unpriced" | "unknown" | "off"; cost_pending: boolean;
   class?: RequestClass; compact?: Compact | null;
 }
@@ -256,7 +258,9 @@ export function followLanguage() {
 export interface Member { channel_id: number; model: string }
 export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[] }
 export interface Loose { model: string; channel_ids: number[]; enabled: boolean }
-export interface ModelsState { revision: number; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[] }
+/** 配置里的 [[model]]：别名和分组，targets 前面的先用。 */
+export interface Target { upstream: number; model: string }
+export interface ModelsState { revision: number; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[]; replay_unknown: boolean }
 /** 一档价格，美元每百万 token。 */
 export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
 export interface PriceEntry extends Rate { more?: Rate[]; kept?: string }
@@ -277,7 +281,7 @@ export type AccountState =
   | { state: "cooling"; until_ms: number; rule: number; reason: Said }
   | { state: "needs_login" | "restricted"; reason: Said; cause?: string };
 /** 读不到时只有 error，数字是空的，不是 0。 */
-export interface Balance { left: number | null; used: number | null; total: number | null; currency: string; low: boolean; unlimited: boolean; checked_ms: number; error: Said | null }
+export interface Balance { left: number | null; used: number | null; total: number | null; currency: string; low: boolean; unlimited: boolean; checked_ms: number; error: Said | null; rate: number | null; rate_why: Said | null }
 export interface QuotaWindow { label: string; used_permille: number; reset_at_ms: number; seen_at_ms: number }
 export interface Account {
   id: number; label: string; note: string; kind: AccountKind; key_tail: string; email: string; plan: string;
@@ -293,6 +297,7 @@ export interface Discovery { base_url: string; vendor: string; endpoints: Endpoi
 export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
 export interface Channel {
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
+  own_strategy: Strategy | null; own_sticky: boolean | null; convert: Partial<Record<Protocol, Protocol | "off" | null>>;
   accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;
 }
@@ -304,7 +309,7 @@ export const getState = () => call<ServerState>("GET", "state");
 /** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */
 export interface ImportReport { added: number[]; updated: number[]; rejected: [number, Said][]; blank: number; notes: [number, Said][] }
 export type LoginStatus = { ticket: string } & (
-  | { state: "waiting"; url: string; expires_at_ms: number; listening: boolean; note: Said | null }
+  | { state: "waiting"; url: string; expires_at_ms: number; listening: boolean; note: Said | null; code: string | null }
   | { state: "done"; account: number }
   | { state: "failed"; reason: Said });
 export interface NewChannel { name?: string; base_url?: string; keys?: string; discovery?: Discovery; preset?: string; login?: LoginWay; channel?: string }
@@ -312,19 +317,23 @@ export const discover = (base_url: string, key: string) => call<Discovery>("POST
 export const createChannel = (fields: NewChannel) => call<{ id: number; accounts: ImportReport; login?: LoginStatus }>("POST", "upstreams", fields);
 export const deleteChannel = (id: number) => call<unknown>("DELETE", `upstreams/${id}`);
 /** 重新检测接口和模型，再量一次隐藏提示词。hidden_only 只量后面这个。 */
-export const rediscover = (id: number, hidden_only = false) => call<Channel>("POST", `upstreams/${id}/rediscover`, { hidden_only });
+export const rediscover = (id: number, hidden_only = false, account?: number, model?: string) => call<Channel>("POST", `upstreams/${id}/rediscover`, { hidden_only, account, model });
+export interface Fingerprint { account: number; model: string; valid: number; top: [string, number][]; error: Said | null }
+/** 发 3 个请求让上游报随机数，拿分布和参考库比。记账。 */
+export const fingerprint = (channel_id: number, account_id?: number, model = "") => call<Fingerprint>("POST", "try/fingerprint", { channel_id, account_id, model });
 export const addKeys = (id: number, keys: string) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { keys });
 export const addClientLogin = (id: number) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { kind: "client_login" });
 /** content 是登录文件的内容；local 读这台电脑上的登录，只在用户点了以后用。 */
 export const importAccounts = (id: number, from: { content: string } | { local: "codex" | "claude" }) => call<ImportReport>("POST", `upstreams/${id}/import`, from);
 export const startLogin = (id: number, kind: "codex" | "claude") => call<LoginStatus>("POST", `upstreams/${id}/login`, { kind });
 export const loginStatus = (ticket: string) => call<LoginStatus>("GET", `login/${ticket}`);
+export const deviceLogin = (ticket: string) => call<LoginStatus>("POST", `login/${ticket}/device`);
 export const cancelLogin = (ticket: string) => call<unknown>("DELETE", `login/${ticket}`);
 export const finishLogin = (ticket: string, url: string) => call<LoginStatus>("POST", `login/${ticket}/callback`, { url });
 export const deleteAccount = (id: number) => call<unknown>("DELETE", `accounts/${id}`);
 export const accountAction = (id: number, action: "reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
-/** 登录账号的令牌原文，后端只在这里给。 */
-export const exportAccount = async (id: number) => (await call<{ content: string }>("POST", "accounts/export", { ids: [id] })).content;
+/** 账号的凭据原文。不带 value 是查看，带上是改成它；两样都要再输一次管理口令。 */
+export const accountSecret = async (id: number, password: string, value?: string) => (await call<{ content?: string }>("POST", `accounts/${id}/secret`, { password, value })).content ?? "";
 export interface Trial { cost_usd: number | null; request_id: number | null; status: number; ttft_ms: number | null; duration_ms: number; model_reported: string | null; text: string; error: Said | null }
 /** 用密钥账号发一句真的话。会计费，也会记进请求。 */
 export const tryChannel = (channel_id: number, account_id?: number, model = "") => call<Trial>("POST", "try", { channel_id, account_id, model });
@@ -370,7 +379,7 @@ export interface PluginList { items: Plugin[]; paused: Said | null; events: Plug
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
-  sticky_minutes: number; quota_percent: number; retry_empty: boolean;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean; strategy: Strategy; sticky: boolean; max_tries: number;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
 }
 export interface Phone { key: string | null; addresses: string[]; error: Said | null }

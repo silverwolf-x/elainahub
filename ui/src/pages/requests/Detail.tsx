@@ -75,6 +75,9 @@ export function Detail() {
       <If when={!full() && !failed()}><Label tone="muted" text={t("requests.detail_loading")} /></If>
       <If when={full()}>{(full) => (
         <>
+          <Section title={t("requests.headers")} ref={(view) => (places.head = view)} actions={<><SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class="w-44" /><CopyButton label={t("requests.copy_masked")} text={() => asText(changes(full()))} /></>}>
+            <Each of={changes(full())} key={(one) => one.title}>{(one) => <Changes title={one().title} note={one().note} list={one().list.filter((item) => `${item.name} ${item.before} ${item.after}`.toLowerCase().includes(find().toLowerCase()))} empty={one().list.length ? t("common.no_match") : t("requests.no_record")} />}</Each>
+          </Section>
           <Section title={t("requests.tries")} note={full().tries.length > 1 ? t("requests.tried_n", { n: full().tries.length }) : full().result === "ok" ? t("requests.first_try") : ""} ref={(view) => (places.tries = view)}>
             <Each of={full().tries} key={(one) => one.seq}>{(one) => (
               <View class="h-8 flex-row items-center gap-2 border-b border-line"><Label text={String(one().seq)} size="xs" tone="muted" />
@@ -84,7 +87,8 @@ export function Detail() {
             <Segments label={t("requests.split")} parts={full().result === "error" ? [{ key: "bad", size: 1, tone: "red" }] : full().ttft_ms == null ? [{ key: "all", size: 1, tone: "default" }] : [{ key: "wait", size: full().ttft_ms!, tone: "default" }, { key: "out", size: Math.max(0, full().duration_ms - full().ttft_ms!), tone: "blue" }]} />
             <Label size="xs" tone="muted" text={full().result === "error" ? t("requests.failed_after", { time: T.duration(full().duration_ms) }) : full().ttft_ms == null ? t("requests.whole", { time: T.duration(full().duration_ms) }) : t("requests.wait_out", { wait: T.duration(full().ttft_ms!), out: T.duration(Math.max(0, full().duration_ms - full().ttft_ms!)) })} />
           </Section>
-          <Section title={t("common.cost")} note={t("requests.cost_note")} ref={(view) => (places.cost = view)}>
+          <PluginViews slot="request" subject={full().id} />
+          <Section title={t("common.cost")} note={t("requests.cost_note")} tall={windowSize().height - 150} ref={(view) => (places.cost = view)}>
             <If when={used(full())} else={<Label tone="muted" text={t("requests.no_usage")} />}>
               <Each of={full().bill} key={(bill) => bill.seq}>{(bill) => (
                 <View><If when={full().bill.length > 1}><Label size="xs" strong text={t("requests.attempt_n", { n: bill().seq })} /></If>
@@ -95,10 +99,6 @@ export function Detail() {
               <If when={cacheRate(full()) != null}><View class="h-6 flex-row items-center"><Label grow text={t("requests.rate_of", { n: T.count(inputTotal(full())) })} /><Label strong tone={T.level.cache(cacheRate(full()) ?? 0)} text={T.percent(cacheRate(full()) ?? 0, 1)} /></View></If>
               <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<Pill text={full().cost_pending ? t("requests.still_pricing") : t("common.unpriced")} tone="yellow" />}><Amount kind="money" digits={4} int={3} strong value={full().cost_usd} /></If></View>
             </If>
-          </Section>
-          <PluginViews slot="request" subject={full().id} />
-          <Section title={t("requests.headers")} tall={windowSize().height - 150} ref={(view) => (places.head = view)} actions={<><SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class="w-44" /><CopyButton label={t("requests.copy_masked")} text={() => asText(changes(full()))} /></>}>
-            <Each of={changes(full())} key={(one) => one.title}>{(one) => <Changes title={one().title} note={one().note} list={one().list.filter((item) => `${item.name} ${item.before} ${item.after}`.toLowerCase().includes(find().toLowerCase()))} empty={one().list.length ? t("common.no_match") : t("requests.no_record")} />}</Each>
           </Section>
         </>
       )}</If>

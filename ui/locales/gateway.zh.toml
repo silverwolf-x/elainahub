@@ -3,6 +3,8 @@
 name = "中文"
 
 [error]
+site_missing = "没有这个站点"
+password_wrong = "管理口令不对"
 detail = "%{detail}"
 config_conflict = "配置已被修改，刷新后再试"
 config_broken = "config.toml 没有被采用，先修好它或回滚一份备份：%{detail}"
@@ -53,7 +55,6 @@ finding_invalid = "第 %{n} 条结论无效：%{why}"
 findings_count = "一次写 1 到 100 条结论"
 request_missing = "这条请求不存在"
 view_missing = "视图不存在"
-no_facts = "没有事实可读，先启用 ft-facts 插件"
 plugin_missing = "插件不存在"
 plugin_off = "先启用插件 %{id}"
 clean_kind = "这一类不能清"
@@ -375,7 +376,6 @@ value_big = "%{key} 的数字太大"
 listen_form = "监听地址格式应为 IP:端口"
 listen_ip = "监听地址只能是 127.0.0.1:端口 或 0.0.0.0:端口"
 listen_failed = "无法监听 %{listen}：%{detail}"
-url_invalid = "地址无效"
 url_scheme = "地址要以 http:// 或 https:// 开头"
 url_login = "地址里不能带用户名或密码"
 proxy_form = "proxy 要以 http://、https://、socks5:// 或 socks5h:// 开头，或写 direct"
@@ -422,6 +422,9 @@ log_open = "无法打开 elainahub.log：%{detail}"
 log_start = "无法启用日志：%{detail}"
 
 [login]
+client_login_secret = "这个账号用客户端自己的登录，网关没有保存凭据"
+token_not_key = "长期令牌要在账号登录里添加，不能当密钥用"
+one_same_kind = "要粘贴一份和这个账号同类型的登录内容"
 account_n = "账号 %{id}"
 address = "接口地址不对"
 no_reply = "%{seconds} 秒没有回复"
@@ -520,6 +523,12 @@ elsewhere = "这个登录已在渠道「%{name}」里，更新了那边的令牌
 official_status = "官方返回 %{status}"
 catalogue_unreadable = "插件给的模型目录读不懂：%{detail}"
 
+[rate]
+unsupported = "这个渠道没有认识的倍率接口"
+no_log = "这把密钥还没有调用记录"
+failed = "倍率接口 %{path} 读不到：%{why}"
+unreadable = "倍率接口的回答格式认不出（%{path}）"
+
 [balance]
 left = "余额: %{left} %{currency}"
 unlimited = "余额: 不限"
@@ -595,6 +604,8 @@ key_failed = "试发 %{model} 失败：%{why}"
 key_rejected = "密钥被拒绝：%{why}"
 key_invalid = "密钥无效：上游返回 401"
 list_failed = "读不到模型列表：%{why}"
+list_empty = "上游回了空的模型列表"
+kept = "这次没问出结果，保留原来的：%{why}"
 nothing = "这个地址没有能用的接口，模型列表是空的，各接口回了：%{probed}。请检查路径，例如要不要带 /v1"
 nothing_listed = "这个地址没有能用的接口。模型列表回了：%{listed}。各接口回了：%{probed}。请检查路径，例如要不要带 /v1"
 crashed = "检测时程序内部出错"
@@ -700,6 +711,7 @@ send_path = "代发请求的 path 要以 / 开头"
 not_in_hook = "只能在 record 和 task 里用"
 
 [error.importing]
+admin_key = "管理密钥（sk-ant-admin）不能调用模型，不收"
 too_big = "内容超过 4 MiB"
 empty = "内容是空的"
 json = "第 %{line} 行起不是完整的 JSON，请粘贴整个文件"
@@ -762,14 +774,20 @@ loop = "消息循环出错：%{detail}"
 window = "无法创建窗口：%{detail}"
 com = "无法初始化 COM：%{detail}"
 
-[config.headers]
-mode = "ft-headers 的 %{name} 只能是 value 或 length"
-days = "ft-headers 的 keep_days 要是大于 0 的整数"
-list = "ft-headers 的 record 要是头名的列表"
-name = "ft-headers 的 record 里只能写头名"
-
 [error.finding]
 top = "top 要有 1 到 %{max} 个"
 built_at = "built_at 要有 1 到 64 个字"
 model = "top 里的 model 要有 1 到 200 个字"
 score = "top 里的 score 要是有限的数"
+
+[site]
+exists = "这个站点和账号已经导入过，用同步"
+unknown_kind = "认不出这是 new-api 还是 sub2api：%{why}"
+request_failed = "请求 %{path} 失败：%{detail}"
+bad_answer = "%{path} 的回答看不懂（HTTP %{status}）"
+refused = "站点拒绝了 %{path}（HTTP %{status}）：%{detail}"
+captcha = "站点登录要过验证码，请改用访问令牌"
+two_factor = "这个账号开了两步验证，请改用访问令牌"
+no_token = "登录成功但没拿到令牌，请改用访问令牌"
+token_invalid = "访问令牌里有不能用的字符"
+key_unmade = "新建密钥后没拿到它"

@@ -4,7 +4,7 @@ import { addClientLogin, addKeys, type Channel, createChannel, deleteChannel, di
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, Button, Card, Dialog, Field, IconButton, Label, PressArea, Protocols, StateMark, TextField, toast } from "../../ui";
-import { follow, LoginDialog, loginTo } from "./Login";
+import { follow, fromSettings, LoginDialog, loginTo } from "./Login";
 import { busy, channels, load, place, presets, run } from "./state";
 
 const narrow = () => windowSize().width < 760;
@@ -121,10 +121,13 @@ function Official(props: { preset: Preset; target?: Channel }) {
   });
   const add = () => run("add", async () => {
     const text = keys().trim();
-    const file = /^[[{]/.test(text);
-    if (props.target) await settle(props.target.id, file ? await importAccounts(props.target.id, { content: text }) : await addKeys(props.target.id, text));
+    const gateway = fromSettings(text);
+    const file = !gateway.keys && /^([[{]|rt_|sk-ant-ort)/.test(text);
+    if (gateway.keys && props.target) throw new Error(t("channels.gateway_new"));
+    if (file) await bring({ content: text }, t("channels.file_no_login"));
+    else if (props.target) await settle(props.target.id, await addKeys(props.target.id, text));
     else {
-      const made = await createChannel({ preset: props.preset.id, login: text.startsWith("sk-ant-oat") ? "setup_token" : "api_key", keys: text });
+      const made = await createChannel({ preset: props.preset.id, login: text.startsWith("sk-ant-oat") ? "setup_token" : "api_key", keys: text, ...gateway });
       await settle(made.id, made.accounts);
     }
     keys.set("");
@@ -144,7 +147,7 @@ function Official(props: { preset: Preset; target?: Channel }) {
       </If>
       <If when={has("api_key") || props.target}>
         <Card title={has("api_key") ? t("channels.use_key") : t("channels.paste_login")} icon="key" class={half()}>
-          <Field label={has("api_key") ? t("common.key") : t("channels.login_data")} help={[has("setup_token") && t("channels.setup_token"), t(props.target ? "channels.paste_more" : "channels.keys_help")].filter(Boolean).join("\n")}><TextField mono multiline label={t("common.key")} placeholder={props.preset.id === "anthropic" ? "sk-ant-…" : "sk-…"} value={keys()} onChange={keys.set} /></Field>
+          <Field label={has("api_key") ? t("common.key") : t("channels.login_data")} help={[props.preset.id === "anthropic" && t("channels.how_claude"), has("oauth") && props.preset.id !== "anthropic" && t("channels.how_codex"), has("setup_token") && t("channels.setup_token"), t(props.target ? "channels.paste_more" : "channels.keys_help")].filter(Boolean).join("\n")}><TextField mono multiline label={t("common.key")} placeholder={props.preset.id === "anthropic" ? "sk-ant-…" : "sk-…"} value={keys()} onChange={keys.set} /></Field>
           <View class="flex-row justify-end"><Button text={t("common.add")} icon="plus" variant={has("oauth") ? "secondary" : "primary"} busy={busy().add} disabled={!keys().trim()} onPress={add} /></View>
         </Card>
       </If>

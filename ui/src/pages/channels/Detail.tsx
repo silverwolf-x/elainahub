@@ -6,7 +6,8 @@ import * as T from "../../text";
 import { KIND } from "../../text";
 import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, Segmented, StateMark, Stats, type StatItem, Switch, Tap, TextField, toast } from "../../ui";
 import { AccountDrawer, opened } from "./Account";
-import { brandOf, host, Left, leftOf, nameOf, Outcome, stateOf, STRATEGY, troubleOf, usable, Window } from "./cells";
+import { PluginViews } from "../plugins/Views";
+import { brandOf, host, Left, leftOf, Multiplier, nameOf, Outcome, stateOf, STRATEGY, troubleOf, usable, Window } from "./cells";
 import { busy, channels, load, move, run, save, test, testable, tests, today } from "./state";
 
 const narrow = () => windowSize().width < 760;
@@ -23,6 +24,8 @@ const table = (channel: () => Channel): Column<Account>[] => [
   { key: "quota", get title() { return t("channels.quota_balance"); }, width: 196, grow: 1, text: () => "",
     cell: (row) => <If when={row().windows[0]} else={<Left balance={row().balance} int={1} />}>{(one) => <Window one={one()} />}</If>,
     second: (row) => <If when={row().windows[1]} else={<Label size="xs" tone="muted" text={say(row().usage_error) || (row().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(row().balance!.checked_ms) }) : "")} />}>{(one) => <Window one={one()} />}</If> },
+  { key: "rate", get title() { return t("channels.multiplier"); }, width: 96, text: (row) => String(row.balance?.rate ?? ""), cell: (row) => <Multiplier balance={row().balance} />,
+    second: (row) => <Label size="xs" tone="muted" text={say(row().balance?.rate_why)} tip={say(row().balance?.rate_why) || undefined} /> },
   { key: "recent", get title() { return t("channels.recent"); }, width: 88, text: () => "", cell: (row) => <Dots recent={row().recent} />, second: (row) => <Label size="xs" tone="muted" text={row().inflight ? t("channels.inflight", { n: row().inflight }) : ""} /> },
   { key: "cost", get title() { return t("channels.cost_today"); }, width: 92, align: "end", text: (row) => String(costOf(row)?.cost_usd ?? ""), press: (row) => { go("requests"); setQuery({ account: String(row.id) }); }, hint: () => t("channels.see_account_requests"),
     cell: (row) => <Amount kind="money" digits={4} int={3} value={costOf(row())?.cost_usd} />, second: (row) => <Label size="xs" tone="muted" text={costOf(row()) ? t("channels.times_n", { n: T.count(costOf(row())!.requests) }) : t("channels.no_requests")} /> },
@@ -41,7 +44,7 @@ const card = (channel: () => Channel) => (row: () => Account) => (
   <View class="gap-1.5">
     <View class="h-6.5 flex-row items-center gap-2"><Label strong grow text={nameOf(row())} /><Doing channel={channel()} account={row()} /></View>
     <View class="h-5 flex-row items-center gap-2"><StateMark icon={stateOf(row()).icon} tone={stateOf(row()).tone} text={stateOf(row()).text} /><Label size="xs" tone="muted" grow text={[KIND[row().kind], row().plan].filter(Boolean).join(" · ")} /><Dots recent={row().recent} /></View>
-    <If when={row().windows.length} else={<View class="h-5 flex-row items-center gap-1.5"><Label size="xs" tone="muted" text={t("common.balance")} /><Left balance={row().balance} int={1} /></View>}><Each of={row().windows.slice(0, 2)} key={(one) => one.label}>{(one) => <Window one={one()} />}</Each></If>
+    <If when={row().windows.length} else={<View class="h-5 flex-row items-center gap-1.5"><Label size="xs" tone="muted" text={t("common.balance")} /><Left balance={row().balance} int={1} /><Label size="xs" tone="muted" text={t("channels.multiplier")} /><Multiplier balance={row().balance} /></View>}><Each of={row().windows.slice(0, 2)} key={(one) => one.label}>{(one) => <Window one={one()} />}</Each></If>
   </View>
 );
 
@@ -192,6 +195,7 @@ export function Detail(props: { channel: Channel }) {
         <Accounts channel={props.channel} />
         <View class={row()}><Faces class={half()} channel={props.channel} /><Models class={half()} channel={props.channel} /></View>
         <Aliases channel={props.channel} />
+        <PluginViews slot="channel" subject={props.channel.id} card />
         <View class={row()}><Settings class={half()} channel={props.channel} /><Hidden class={half()} channel={props.channel} /></View>
       </Scroll>
       <AccountDrawer channel={props.channel} />

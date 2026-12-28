@@ -13,26 +13,31 @@ const id = (one: Banner) => one.code + one.time_ms;
 const PLACES: Record<string, PageId> = { channels: "channels", account: "channels", plugin: "plugins", plugins: "plugins", plugins_paused: "plugins", plugin_defaults: "plugins", config: "settings", config_missing: "settings", language: "settings", store: "settings" };
 const place = (one: Banner) => PLACES[one.code.split(".")[0]];
 
-/** 浮在页面内容上面，出现和消失都不挪动页面。网关按严重程度排好了，一次最多三条，关掉再露出后面的。 */
+/** 排在页面标题下、内容上面，占自己的高度；没有提醒时不占地方。网关按严重程度排好了，一次最多显示三条，多的合成一句。关掉的不再显示。 */
 export function Banners() {
   cleanup(listen((event, data) => {
     if (event === "banners") banners.set(data as Banner[]);
     else if (event === "open") call<{ banners: Banner[] }>("GET", "state").then((state) => banners.set(state.banners)).catch((error) => console.warn("banners", error));
   }));
-  const shown = () => banners().filter((one) => !closed().includes(id(one))).slice(0, 3);
+  const open = () => banners().filter((one) => !closed().includes(id(one)));
+  const shown = () => open().slice(0, 3);
+  const more = () => open().length - shown().length;
   return (
-    <If when={shown().length}>
-      <View class="absolute left-0 right-0 top-0 z-10 gap-1 px-3 pt-1">
+    <If when={open().length}>
+      <View class="gap-1">
         <Each of={shown()} key={id}>
           {(one) => (
             <View role={one().level === "error" ? "alert" : "status"} class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-card px-3 py-1.5">
               <StateMark icon={one().level === "error" ? "bad" : "warn"} tone={one().level === "error" ? "red" : one().level === "warn" ? "yellow" : "blue"} text="" />
-              <Label text={say(one().say)} wrap grow />
+              <Label text={say(one().say)} grow />
               <If when={place(one()) && place(one()) !== route().page}><Button size="sm" text={t(`nav.${place(one())}`)} onPress={() => go(place(one()))} /></If>
               <IconButton icon="close" label={t("common.close")} onPress={() => closed.set([...closed(), id(one())])} />
             </View>
           )}
         </Each>
+        <If when={more() > 0}>
+          <Label text={t("shell.banners_more", { n: more() })} size="xs" tone="muted" />
+        </If>
       </View>
     </If>
   );

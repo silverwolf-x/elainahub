@@ -57,6 +57,11 @@ export function Left(props: { balance: Balance | null; int?: number }) {
     </If>
   );
 }
+/** 上游倍率，只展示。读不到写原因；还没查过的是一个横线。 */
+export function Multiplier(props: { balance: Balance | null }) {
+  const text = () => props.balance?.rate != null ? `×${props.balance.rate}` : props.balance?.checked_ms ? t("channels.multiplier_unknown") : "–";
+  return <Label tone={props.balance?.rate != null ? "default" : "muted"} text={text()} tip={say(props.balance?.rate_why) || undefined} />;
+}
 /** 渠道的余额：几个账号同一种钱才加起来。 */
 export function leftOf(channel: Channel): Balance | null {
   const all = channel.accounts.map((one) => one.balance).filter((one): one is Balance => !!one);

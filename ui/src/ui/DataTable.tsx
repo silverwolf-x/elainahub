@@ -190,6 +190,7 @@ export function DataTable<T extends { id: string | number }>(props: {
       </View>
     }>
       <If when={view().length} else={props.empty}>
+        <If when={props.select}><View class="min-h-9 flex-row items-center border-b border-border bg-head px-4">{all()}</View></If>
         <If when={flat()} else={
           <View class={props.fit ? "" : "min-h-0 flex-1"} style={props.fit ? { height: props.fit * 92 } : undefined}>
             <List ref={(ref: ListRef) => (list = ref)} onScroll={(event) => props.onOffset?.(event.offset.y)} each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1" onLoadMore={() => { if (props.hasMore && !props.loading) props.onLoadMore?.(); }}>
