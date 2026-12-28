@@ -64,7 +64,7 @@ const channelNames = (ids: number[]) => [...new Set(ids)].map(channelName).join(
 export const ModelsHead = () => <Button text={tab() === "custom" ? t("models.new_custom") : t("models.add")} icon="plus" variant="primary" onPress={() => (tab() === "custom" ? naming : adding).set(true)} />;
 
 // ---- 列宽，表头和行共用
-const COLS = { caps: 96, size: 72, price: 76, channels: 40, end: 32 };
+const COLS = { caps: 96, size: 72, price: 76, channels: 40, end: 30 };
 const GAP = 12;
 const HEADS: { key: string; icon: IconName; readonly text: string; width: number }[] = [
   { key: "context", icon: "input", get text() { return t("models.context"); }, width: COLS.size }, { key: "output", icon: "output", get text() { return t("models.max_output"); }, width: COLS.size },
@@ -130,7 +130,7 @@ function ModelRow(props: { name: string }) {
           <If when={!unpriced(one())} else={<View class="items-end" style={{ width: COLS.price * 4 + GAP * 3 }}>{none()}</View>}>
             <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class="items-end" style={{ width: COLS.price }}><Amount kind="price" digits={3} value={price()?.[key()[0]]} /></View>}</Each>
           </If>
-          <View class="items-end" style={{ width: COLS.channels }}><Text tooltip={tip(channelNames(ids()) || t("models.no_channel"))} class={`text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`}>{ids().length ? String(ids().length) : "–"}</Text></View>
+          <Text tooltip={tip(channelNames(ids()) || t("models.no_channel"))} class={`text-right text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`} style={{ width: COLS.channels }}>{ids().length ? String(ids().length) : "–"}</Text>
           {enable()}
         </View>
       }>
