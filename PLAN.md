@@ -412,7 +412,7 @@ flowchart LR
 
 依赖：04。模块：`translate-respan`、`ft-signature`、`ft-reasoning-carry`、`ft-custom-tools`、`ft-cache-marks`、`ft-loss-report`。
 
-- [ ] 18 类一致性测试全部通过：[01-protocol.md](docs/research/01-protocol.md) 第 4 节的 15 类，加上历史推理回传、自定义工具往返、跨厂商签名。
+- [ ] 18 类一致性测试全部通过：研究 01（已删，见 git 历史） 第 4 节的 15 类，加上历史推理回传、自定义工具往返、跨厂商签名。
 - [ ] 收到推理增量后 50 ms 内有输出。
 - [ ] 每个补丁模块单独去掉，只有它负责的用例失败。
 - [ ] 公开签名里没有第三方类型。

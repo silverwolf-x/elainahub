@@ -420,15 +420,15 @@ flowchart LR
 
 | 项 | 行 | 丢什么 | 结论 |
 |---|---|---|---|
-| research/01 到 10 | 3,182 | 调研细节；README 里已有总结 | 删 |
+| research/01 到 10 | 3,182 | 调研细节；README 里已有总结 | 删，已做 |
 | research/README.md | 160 | | 留 |
-| design-v0.1.md、design-v0.2.md、HANDOFF.md | 438 | 旧分工和交接 | 删 |
-| plans/50-index、70-ideas、80-next、81-ui-audit（80-next 删之前按 93 先改过期句子） | 403 | 上一轮的计划和审计 | 删，没做完的几条先并进新计划 |
+| design-v0.1.md、design-v0.2.md、HANDOFF.md | 438 | 旧分工和交接 | 删，已做（HANDOFF.md 仓库里本来就没有） |
+| plans/50-index、70-ideas、80-next、81-ui-audit（80-next 删之前按 93 先改过期句子） | 403 | 上一轮的计划和审计 | 删，已做；没做完的想法并进 91 末尾，用户决定并进 features.md |
 | security.md | 122 | 旧提交上的实测记录 | 并，规则一段放进 architecture |
 | architecture.md | 1,544 | 重复和过期段落 | 缩到约 600 行 |
 | features.md、ci.md、PLAN.md、releases/ | | | 留 |
-| 功能计划 01 到 17、51 到 74、nsh-ui | 1,987 | | 留。被合并的 6 个插件，对应计划一起合并 |
-| examples/detector.py | 25 | 一个外部脚本示例 | 删，用法写一段在文档里 |
+| 功能计划 01 到 17、51 到 74、nsh-ui | 1,987 | | 留。被合并的 6 个插件，对应计划一起合并。已做：删 62、64、65、67、68、72、74（没有对应插件） |
+| examples/detector.py | 25 | 一个外部脚本示例 | 删，已做 |
 | installer/ChineseSimplified.isl | 418 | | 留，第三方中文语言文件 |
 | assets/prices.json | 207 | | 留，断网时用 |
 | channels/ 12 个 | 214 | | 留，加厂商只要加一个文件 |

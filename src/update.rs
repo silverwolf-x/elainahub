@@ -1,5 +1,4 @@
-//! 更新：从 GitHub 的公开发布里查新版本；安装版下载安装包，SHA-256 对上了才运行。见 docs/plans/80-next.md 的 D。
-use std::sync::{Arc, Mutex, PoisonError};
+//! 更新：从 GitHub 的公开发布里查新版本；安装版下载安装包，SHA-256 对上了才运行。use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use aws_lc_rs::digest;

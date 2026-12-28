@@ -1,6 +1,6 @@
 # 66 codex-guard：Codex 防降智
 
-**形态**：默认编译进来的插件，`pick`、`record`、`task`。取代 `probe`。总设计见 80 的 G 节，证据见 `docs/research/08-degradation.md`。
+**形态**：默认编译进来的插件，`pick`、`record`、`task`。取代 `probe`。总设计见 80 的 G 节，证据见 研究 08（已删，见 git 历史）。
 
 ## 状态机
 | 现在 | 事件 | 变成 |

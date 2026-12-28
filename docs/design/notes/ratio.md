@@ -13,7 +13,7 @@
 | 登录读分组 /api/user/self/groups | new-api/router/api-router.go:99；controller/group.go:26-54；metapi/src/server/services/platforms/newApi.ts:1259；ccLoad admin_billing.go:160-190（用 access token 查密钥分组） | 可用分组 | 没有 | 先不拿：要站点账号令牌 |
 | /api/ratio_config、上游倍率同步 | new-api/controller/ratio_config.go:13-24；ratio_sync.go:414 | 上游倍率同步 | 没有 | 不拿：给的是模型倍率，不是密钥的分组倍率，且默认可能关（403） |
 | 扣费/估算 实测 | TransitMonitor internal/probe/prober.go:105-210（仓库外，单独项目） | real-cost probe | plugins/bill-check/plugin.toml:70-79 已算“扣费约为估算的几倍” | 复用本仓的：不发额外请求 |
-| 本地手填倍率 | claude-code-hub/src/drizzle/schema.ts:178,549 | cost_multiplier | 已删 docs/plans/80-next.md:41 | 不拿：用户不想手填，也不计费 |
+| 本地手填倍率 | claude-code-hub/src/drizzle/schema.ts:178,549 | cost_multiplier | 已删（原计划 80-next 第 41 行，文件已删） | 不拿：用户不想手填，也不计费 |
 
 ## 二、所有取法
 (a) 不用登录
@@ -54,7 +54,7 @@
 - 结果字段：ratio、group、source、peak、checked_ms、error。后台读，不走请求路径；时间 O(端点数)、空间 O(密钥数)，请求路径不变。
 - 间隔：读成功 30 分钟一次（sub2api 默认 30，范围 5-1440：service/upstream_billing_probe.go:40-42）；magpie 是 6 小时、失败 30 分钟后重试（key_rate_read.go）。建议和查余额同一节拍。
 - 实测：直接读 bill-check 的 ratio 列，不新写。
-- 注意：docs/plans/80-next.md:12,41 定过“不要倍率”。这次只展示，不恢复 price_permille，实现前在 plan 里写明。
+- 注意：原计划 80-next 第 12、41 行定过“不要倍率”（文件已删，决定已并入 features.md）。这次只展示，不恢复 price_permille，实现前在 plan 里写明。
 
 ## 没核实
 one-hub、veloera、all-api-hub 源码、cc-switch 用量脚本里的倍率、OpenRouter 费用字段；所有端点都没实际请求过。

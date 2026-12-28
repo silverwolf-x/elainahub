@@ -867,7 +867,7 @@ Messages 的 thinking 签名被拒时，网关不动手。Claude Code 收到原�
 
 非流式请求（包括 `count_tokens` 和 `compact`）在完整响应到达前没有任何信号，所以不用首事件超时，否则长思考会被误判成故障。
 
-不做：对冲请求、健康评分、P2C、排队系统、后台探测、LLM 选模型。理由见 [02-routing.md](research/02-routing.md) 第 7 节。
+不做：对冲请求、健康评分、P2C、排队系统、后台探测、LLM 选模型。理由见 研究 02（已删，见 git 历史） 第 7 节。
 
 ## 11. 渠道、账号、密钥与 agent
 
@@ -1122,7 +1122,7 @@ lm-detector 的指纹值得用，但它是闭集排名。作者自测 178 组里
 
 ### 15.1 axonhub 为什么慢，我们怎么防
 
-axonhub 不是每个请求都慢。换算协议只花毫秒，慢在别处。完整证据见 [09-axonhub-latency.md](research/09-axonhub-latency.md)。
+axonhub 不是每个请求都慢。换算协议只花毫秒，慢在别处。完整证据见 研究 09（已删，见 git 历史）。
 
 | 它的问题 | 量级 | 我们的规则 | 怎么验证 |
 |---|---|---|---|
@@ -1484,7 +1484,7 @@ AI 网关是真实攻击目标。CISA 已知利用目录收录了 LiteLLM 的 4 
 
 ## 21. 订阅账号
 
-三家官方条款都禁止把订阅登录当通用 API 使用，原文和链接见 [06-perf-sec-ci.md](research/06-perf-sec-ci.md) 第 4 节。OpenAI 的条款写明 “Do not provide general-purpose API access for other tools or unrelated requests”。
+三家官方条款都禁止把订阅登录当通用 API 使用，原文和链接见 研究 06（已删，见 git 历史） 第 4 节。OpenAI 的条款写明 “Do not provide general-purpose API access for other tools or unrelated requests”。
 
 | 方式 | 处理 |
 |---|---|
