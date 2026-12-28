@@ -295,7 +295,7 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
         complete: true,
         body_bytes: 0,
         headers,
-        login: login.fingerprint(&app.secrets),
+        login: if login.fits(Protocol::Responses) { login.fingerprint(&app.secrets) } else { 0 },
         models: Vec::new(),
     };
     let official = client_login::catalogue(app, snapshot, &login, &req, &query).await;

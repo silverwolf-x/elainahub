@@ -120,7 +120,11 @@ pub(super) async fn ask(
             let prefix = official.ok_or_else(|| Said::new("detect.no_base"))?;
             (Protocol::Responses, prefix, discover::preset("codex").map(|p| &p.forced))
         }
-        AccountKind::Claude | AccountKind::ClientLogin => return Err(Said::new("detect.login_untestable")),
+        AccountKind::Claude => {
+            let official = oauth::official(account.kind, Protocol::Messages);
+            (Protocol::Messages, official.ok_or_else(|| Said::new("detect.no_base"))?, None)
+        }
+        AccountKind::ClientLogin => return Err(Said::new("detect.login_untestable")),
     };
     let client = app.upstreams.for_account(channel, &account, &app.config().proxy)?;
     let auth = app.pool.auth(&account).await?;

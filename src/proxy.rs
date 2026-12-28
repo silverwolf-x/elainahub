@@ -159,7 +159,7 @@ pub(crate) async fn forward(
         complete: false,
         body_bytes: 0,
         headers,
-        login: login.fingerprint(&app.secrets),
+        login: if login.fits(protocol) { login.fingerprint(&app.secrets) } else { 0 },
         models: Vec::new(),
     };
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
@@ -1366,7 +1366,8 @@ impl Flow<'_> {
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole };
                 match converter.open(&opening) {
                     Ok((mut body, conversion)) => {
-                        if let Some(fixed) = forced.and_then(|f| f.apply(&body)) {
+                        let session = scan::session_header(&self.log.record().req.headers);
+                        if let Some(fixed) = forced.and_then(|f| f.apply(&body, session)) {
                             body = fixed.into();
                         }
                         let seq = self.log.this().seq;
@@ -1393,7 +1394,9 @@ impl Flow<'_> {
             let unfit = || Unsendable::Convert(Said::new("attempt.compact_input"));
             Some(body.and_then(ranged).ok_or_else(unfit)?)
         } else if let Some(forced) = forced {
-            match forced.apply(&self.latest().await?).and_then(ranged) {
+            let whole = self.latest().await?;
+            let session = scan::session_header(&self.log.record().req.headers);
+            match forced.apply(&whole, session).and_then(ranged) {
                 Some(fixed) => Some(fixed),
                 None => self.stripped.clone(),
             }

@@ -28,8 +28,16 @@ auth_header = "bearer"
 # 后端的硬要求（2026-12-28 实测）：必须流式、不许存；temperature、metadata 不收。
 # 其余几项是 sub2api 和 CLIProxyAPI 都删的。
 [forced]
+session = "prompt_cache_key"
 set = { stream = true, store = false }
 drop = ["temperature", "top_p", "metadata", "user", "truncation", "prompt_cache_retention", "max_completion_tokens", "max_tokens"]
+
+# 官方客户端每次都带的值，客户端没给才补（openai/codex codex-rs/core/src/client.rs 的 build_responses_request，2026-12-28 查 main）。
+[forced.default]
+include = ["reasoning.encrypted_content"]
+tool_choice = "auto"
+parallel_tool_calls = true
+reasoning = { summary = "auto" }
 
 [endpoints]
 responses = "https://chatgpt.com/backend-api/codex"

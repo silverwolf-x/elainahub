@@ -140,37 +140,6 @@ impl Skip {
     }
 }
 
-/// 请求来自这个协议对应的官方客户端。认客户端的插件没开时自己看一眼。
-fn own_client(from: Protocol, req: &RequestState) -> bool {
-    let (known, mark) = match from {
-        Protocol::Responses => (agent::CODEX, "codex"),
-        Protocol::Messages => (agent::CLAUDE_CODE, "claude-cli"),
-        _ => return false,
-    };
-    if req.agent != agent::OTHER {
-        return req.agent == known;
-    }
-    let starts = |name: &str| {
-        let value = req.headers.get(name).and_then(|v| v.as_bytes().get(..mark.len()));
-        value.is_some_and(|head| head.eq_ignore_ascii_case(mark.as_bytes()))
-    };
-    starts("user-agent") || (from == Protocol::Responses && starts("originator"))
-}
-
-/// 登录账号为什么不能给这个请求用。
-fn login_refused(from: Protocol, req: &RequestState, kind: AccountKind) -> Option<&'static str> {
-    // 存着的 Codex 账号给任何客户端用，别家协议走转换（和 AxonHub、sub2api 一致）。
-    if kind == AccountKind::Codex {
-        None
-    } else if !own_client(from, req) {
-        Some("attempt.login_client_only")
-    } else if kind == AccountKind::ClientLogin && req.login == 0 {
-        Some("attempt.login_missing")
-    } else {
-        None
-    }
-}
-
 fn official_preset(from: Protocol) -> Option<&'static discover::Preset> {
     discover::preset(if from == Protocol::Responses { "codex" } else { "anthropic" })
 }
@@ -390,8 +359,9 @@ impl Route {
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: req.operation, login: req.login };
         if seat.account.kind != AccountKind::ApiKey {
-            if let Some(why) = login_refused(self.from, req, seat.account.kind) {
-                return Some(Skip::Never(why));
+            // 存着的登录给任何客户端用；客户端自带的登录只能用请求里带来的。
+            if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
+                return Some(Skip::Never("attempt.login_missing"));
             }
             if !lane.listed && !official_model(seat.protocol, model) {
                 return Some(Skip::Never("attempt.login_model"));
@@ -446,7 +416,7 @@ impl Route {
                 match self.skip(&ask, lane, seat, false) {
                     Some(Skip::Never(_)) => {
                         let own = seat.account.kind == AccountKind::ClientLogin;
-                        login |= own && (req.login == 0 || !own_client(self.from, req));
+                        login |= own && req.login == 0;
                     }
                     Some(Skip::Account(Unfit::Busy(_) | Unfit::Minute(_))) => limited = true,
                     Some(Skip::Gate(b) | Skip::Account(Unfit::Cooling(b))) if (20..=23).contains(&b.rule) => {
@@ -467,7 +437,11 @@ impl Route {
     /// 能给这个请求用的登录账号，和它的渠道。
     fn logins<'a>(&'a self, req: &RequestState) -> impl Iterator<Item = (&'a Channel, &'a Account)> {
         let usable = move |seat: &&Seat| {
-            seat.account.kind != AccountKind::ApiKey && login_refused(self.from, req, seat.account.kind).is_none()
+            match seat.account.kind {
+                AccountKind::ApiKey => false,
+                AccountKind::ClientLogin => req.login != 0,
+                AccountKind::Codex | AccountKind::Claude => true,
+            }
         };
         let seats = move |lane: &'a Lane| lane.seats.iter().filter(usable).map(move |seat| (&*lane.channel, &*seat.account));
         self.lanes.iter().flat_map(seats)
@@ -689,12 +663,12 @@ impl Source {
         let seat = |account: &Arc<Account>| {
             let (protocol, prefix) = match account.kind {
                 AccountKind::ApiKey => target.clone()?,
-                // 它的后端只有 Responses 一个接口。
-                AccountKind::Codex if !native || from == Responses => {
-                    set.is_none_or(|to| to == Some(Responses)).then_some(())?;
-                    (Responses, oauth::official(account.kind, Responses)?)
+                // 存着的登录账号，后端只有一个接口：Codex 是 Responses，Claude 是 Messages。
+                kind @ (AccountKind::Codex | AccountKind::Claude) => {
+                    let only = if kind == AccountKind::Codex { Responses } else { Messages };
+                    ((!native || from == only) && set.is_none_or(|to| to == Some(only))).then_some(())?;
+                    (only, oauth::official(kind, only)?)
                 }
-                AccountKind::Codex => return None,
                 kind if set.is_none_or(|to| to == Some(from)) => (from, oauth::official(kind, from)?),
                 _ => return None,
             };
@@ -714,7 +688,7 @@ impl Source {
 }
 
 impl Routes {
-    /// 要回避的账号里，哪几个因为没有别人可用仍在收请求。按官方客户端来问，登录账号才算得进去。
+    /// 要回避的账号里，哪几个因为没有别人可用仍在收请求。
     /// O(路由数 × 候选数)，只在读降智状态时算。
     pub(crate) fn still_used(&self, plugins: &Plugins, avoid: &[u32], now_ms: i64) -> BTreeSet<u32> {
         let mut used = BTreeSet::new();
@@ -727,11 +701,7 @@ impl Routes {
                 client: "".into(),
                 protocol: from,
                 operation: operation::GENERATE,
-                agent: match from {
-                    Protocol::Responses => agent::CODEX,
-                    Protocol::Messages => agent::CLAUDE_CODE,
-                    _ => agent::OTHER,
-                },
+                agent: agent::OTHER,
                 class: 0,
                 path: String::new(),
                 model: String::new(),

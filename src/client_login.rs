@@ -37,6 +37,16 @@ impl Login {
         self.authorization.as_ref().map_or(0, |value| secrets.fingerprint(value.as_bytes()))
     }
 
+    /// 这份登录能不能发给说 `protocol` 的官方主机。看得出是另一家的就不能。
+    pub(crate) fn fits(&self, protocol: Protocol) -> bool {
+        let token = self.authorization.as_ref().map(HeaderValue::as_bytes);
+        match protocol {
+            Protocol::Responses => !token.is_some_and(|t| memchr::memmem::find(t, b"sk-ant-").is_some()),
+            Protocol::Messages => self.account.is_none(),
+            Protocol::Chat | Protocol::Gemini => false,
+        }
+    }
+
     pub(crate) fn apply(&self, headers: &mut HeaderMap) {
         if let Some(value) = &self.authorization {
             headers.insert(AUTHORIZATION, value.clone());

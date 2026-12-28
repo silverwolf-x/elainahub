@@ -1485,14 +1485,14 @@ AI 网关是真实攻击目标。CISA 已知利用目录收录了 LiteLLM 的 4 
 | 官方 API 密钥、按密钥出售的编程套餐、本地模型 | 内置支持 |
 | Claude Code 带自己的 claude.ai 登录，经网关访问 Anthropic | 内置支持，称为**登录直通** |
 | Codex 带自己的 ChatGPT 登录，经网关访问 `chatgpt.com/backend-api/codex` | 内置支持，同样是登录直通。OpenAI 有[专门文档](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#sign-in-with-chatgpt-through-a-gateway)，只允许发往 OpenAI 自家推理 |
-| 把订阅拿给其他客户端用 | 核心不做。你可以自己运行 CLIProxyAPI，在 elainahub 里它只是一个普通上游。这样隔离了代码，但不改变违反条款和封号的风险 |
+| 把订阅拿给其他客户端用（客户端自带登录） | 客户端自带的登录只走同协议。网关里存着的登录账号给任何客户端用（用户要求），违反条款和封号的风险由用户承担 |
 
 登录直通的规则：
 
 - 由 `features/cred-client-login` 实现，可以整个去掉。
 - 上游配置写 `auth = "client"`，表示用客户端自带的凭据。这类上游的地址写死为官方主机，不能改。
-- 存着的 Codex 账号对任何客户端给 Responses 目标，按需转换（和 AxonHub、sub2api 一致，用户要求）。下面的限制只管客户端自带登录。
-- 这类候选只在三个条件同时成立时参与选择：协议相同、来自对应的官方客户端、请求里确实带着登录凭据。
+- 存着的 Codex、Claude 登录账号对任何客户端给 Responses、Messages 目标，按需转换（用户要求）。下面的限制只管客户端自带登录。
+- 这类候选只在两个条件同时成立时参与选择：协议相同、请求里确实带着登录凭据。看得出属于另一家的凭据按没带处理。
 - 客户端凭据只发给这类上游。它平时锁在 `ClientCredentials` 里，只有 `cred-client-login` 能取出，所以转移到别家时不需要“记得删除”。`ChatGPT-Account-ID`、`x-codex-turn-state` 和 `anthropic-beta` 里的 OAuth 值同样只在这类上游放行。
 - 上游返回 401 或 403 时原样交给客户端，让它刷新登录。网关不冷却，也不停用。
 - 网关不用它做后台探测。

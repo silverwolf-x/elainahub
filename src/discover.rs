@@ -79,12 +79,16 @@ pub struct Preset {
 pub struct Forced {
     pub set: Map<String, Value>,
     pub drop: Vec<String>,
+    /// 客户端没给才补的值。
+    pub default: Map<String, Value>,
+    /// 这个字段没给时，填客户端请求头里带来的会话编号；没带就不写。
+    pub session: String,
 }
 
 impl Forced {
     /// 改成合要求的正文；本来就合要求时是 `None`，原文一个字节都不动。读不懂的也原样发，由上游报错。
     /// 时间和空间 O(正文字节数)。
-    pub(crate) fn apply(&self, body: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn apply(&self, body: &[u8], session: Option<&[u8]>) -> Option<Vec<u8>> {
         let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
         let mut changed = false;
         for key in &self.drop {
@@ -96,6 +100,21 @@ impl Forced {
                 all.insert(key.clone(), RawValue::from_string(wanted).ok()?);
                 changed = true;
             }
+        }
+        for (key, value) in &self.default {
+            if !all.contains_key(key) {
+                all.insert(key.clone(), RawValue::from_string(value.to_string()).ok()?);
+                changed = true;
+            }
+        }
+        // 上游对缓存键限长 64，超长的宁可不写。
+        let id = session.and_then(|id| std::str::from_utf8(id).ok()).filter(|id| id.len() <= 64);
+        if let Some(id) = id
+            && !self.session.is_empty()
+            && !all.contains_key(&self.session)
+        {
+            all.insert(self.session.clone(), RawValue::from_string(Value::from(id).to_string()).ok()?);
+            changed = true;
         }
         if changed { serde_json::to_vec(&all).ok() } else { None }
     }
@@ -671,7 +690,7 @@ pub(crate) async fn ask(
     let (url, headers) = (&url, &headers);
     let post = |body: Value| async move {
         let mut bytes = Bytes::from(body.to_string());
-        if let Some(fixed) = forced.and_then(|f| f.apply(&bytes)) {
+        if let Some(fixed) = forced.and_then(|f| f.apply(&bytes, None)) {
             bytes = fixed.into();
         }
         let mut headers = headers.clone();

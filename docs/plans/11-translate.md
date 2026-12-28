@@ -34,6 +34,26 @@
 ## 覆盖
 Messages、Responses、Chat 两两互转，三者都能转给 Gemini 上游。Gemini 客户端也能用另外三种接口的渠道（优先 Responses，其次 Messages、Chat）。转换后的流一律是 SSE：不带 `alt=sse` 的 `streamGenerateContent` 期望 JSON 数组，这种还不支持。`count_tokens`、`compact` 不转换，没有同协议候选时返回 404 或明确报错。
 
+## 发给登录后端的正文
+基准：openai/codex main（2026-12-28 查）`codex-rs/codex-api/src/common.rs` 的 `ResponsesApiRequest`、`codex-rs/core/src/client.rs` 的 `build_responses_request`；AxonHub `llm/transformer/openai/{codex,responses}`、`anthropic/claudecode`（只看行为，LGPL 不抄；只作对照，它多出来的行为要等单独调研后再定）。“补”指客户端没给才补。
+
+| 字段 | 官方 Codex | AxonHub | 我们转出来的 |
+|---|---|---|---|
+| instructions | 基础指令作为 input 里的一条消息 | system 拼成 instructions | system 拼成 instructions，没有就不写 |
+| input | message、function_call、function_call_output、reasoning | 同 | 同；对话中间的 system 记作 user |
+| tools | function，strict 默认 false | 同 | function，strict 照客户端 |
+| tool_choice | auto | 照客户端 | 照客户端，补 auto |
+| parallel_tool_calls | 按模型 | 固定 true | 照客户端，补 true |
+| reasoning | effort 默认随模型，summary 默认 auto | summary 补 auto | effort 照客户端，summary 为 auto |
+| include | reasoning.encrypted_content | 补 | 补；密文下一轮经签名带回 |
+| store / stream | false / true | 强制 | 强制 |
+| service_tier | 配置了才发 | 照客户端 | Chat、Responses 照客户端；Messages、Gemini 丢 |
+| prompt_cache_key | 会话编号 | 没有就由会话编号加对话锚点生成，头里没有会话时生成 UUID | 客户端的 prompt_cache_key（Chat、Messages 的短 user 也会进来），否则请求头的会话编号（至多 64 字节），都没有不写 |
+| text | verbosity、format | json_object 时保证 input 里有 json | 照客户端 |
+| client_metadata 和身份头 | 发 | 伪造 | 不造 |
+
+Claude 登录账号（正文没有另外复写）：`max_tokens` 必写；`anthropic-version` 和 `anthropic-beta: oauth-2025-04-20` 由网关加；`cache_control` 照客户端、至多 4 个，网关从不自己加。AxonHub 另外会在没有断点时补顶层 `ephemeral`、开着推理且强制工具时关推理（我们只对非 adaptive 的旧款关），这两条没做；它还加 Claude Code 的系统提示词、user_id、工具名前缀和计费指纹，我们不加。**没对 Claude 官方后端实测**；上游拒绝时原话返回给客户端。
+
 ## 硬性要求（计划 12 节，全部保留）
 - 每个推理增量立即输出，不等签名。
 - 并行工具不交错，后来的块排队。

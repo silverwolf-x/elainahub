@@ -11,7 +11,7 @@
 ## 官方渠道的两种登录
 账号登录（OAuth）和官方 API key 并排，不分主次。`/api/state` 的每个预设带 `logins`，`POST /api/upstreams` 收 `{preset, login}` 一次建好渠道和账号；`api_key` 和 `setup_token` 另带 `keys`，一个账号也没建成就不留渠道。`oauth` 的回答多一个 `login`（含 `ticket`），账号在网页登录完才出现，中途放弃会留下空渠道。
 
-同一个官方渠道里两类账号可以混用，按账号优先级接力。Claude 订阅账号仍然只给官方客户端用。网关里存着的 Codex 账号给任何客户端用：后端只有 Responses，别家协议走转换，非流式由网关收完再合成；正文要求写在 `channels/codex.toml` 的 `[forced]`，身份头不补不改（和 AxonHub、sub2api 一致，用户要求）。
+同一个官方渠道里两类账号可以混用，按账号优先级接力。网关里存着的 Codex 和 Claude 登录账号给任何客户端用（用户要求）：后端分别只有 Responses 和 Messages，别家协议走转换，非流式由网关收完再合成。正文要求写在预设的 `[forced]`（对照表见卡 11），身份头和身份提示词不补不改。
 
 `claude setup-token` 的长期令牌按 OAuth 令牌发送（`Authorization: Bearer` 加 `anthropic-beta: oauth-2025-04-20`），不刷新、不查用量；上游回 401 时账号停下，提示重新生成。官方文档见 <https://code.claude.com/docs/en/authentication>（本机打不开该域名，发送方式按现有 OAuth 账号的做法，未对官方实测）。
 

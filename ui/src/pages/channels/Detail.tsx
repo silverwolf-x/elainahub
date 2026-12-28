@@ -123,7 +123,7 @@ function Models(props: { channel: Channel; class: string }) {
   const all = signal(false);
   const list = () => props.channel.discovery.models.filter((one) => one.toLowerCase().includes(word().toLowerCase()));
   const key = (model: string) => `m${props.channel.id}/${model}`;
-  const keyed = () => props.channel.accounts.find((one) => one.enabled && (one.kind === "api_key" || one.kind === "codex"));
+  const keyed = () => props.channel.accounts.find((one) => one.enabled && one.kind !== "client_login");
   return (
     <Card title={t("channels.models_title", { n: props.channel.discovery.models.length })} icon="models" class={props.class} actions={<SearchField class="w-40" label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} />}>
       <If when={list().length} else={<Label tone="muted" text={props.channel.discovery.models.length ? t("common.no_match") : t("channels.not_read")} />}>

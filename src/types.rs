@@ -258,7 +258,7 @@ pub enum AccountKind {
     ApiKey,
     /// ChatGPT 登录。后端只有 Responses，别家协议的请求转换后用它。
     Codex,
-    /// claude.ai 登录。只接受 Claude Code 客户端的 Messages 请求。
+    /// claude.ai 登录。后端只有 Messages，别家协议的请求转换后用它。
     Claude,
     /// 客户端自带的登录，网关不保存。
     ClientLogin,
