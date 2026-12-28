@@ -61,6 +61,7 @@ jobs:
       # target/ 用绝对路径，恢复缓存和检出可以同时进行。
       - &cache
         name: Restore the last build
+        id: cache
         background: true
         uses: actions/cache/restore@v6
         with:
