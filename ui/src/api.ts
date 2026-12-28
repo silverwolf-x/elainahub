@@ -289,7 +289,7 @@ export interface ModelsState { revision: number; names: Official[]; unnamed: Loo
 export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
 export interface PriceEntry extends Rate { more?: Rate[]; kept?: string }
 export interface Held { name: string; known: boolean; changes: { tier?: string; over?: number; week?: boolean; field: string; old: number | null; new: number | null }[] }
-export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; fetched_ms: number | null; error: Said | null }
+export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; own: Record<string, string> | null; fetched_ms: number | null; error: Said | null }
 export const getModels = () => call<ModelsState>("GET", "state");
 export const getPrices = () => call<Prices>("GET", "prices");
 export const refreshPrices = () => call<Prices>("POST", "prices/refresh");

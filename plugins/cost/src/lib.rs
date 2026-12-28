@@ -257,7 +257,7 @@ impl Plugin for Cost {
             (task::ACTION, Some("prices")) => {
                 let table = self.table.get();
                 let mut all: Json = serde_json::from_str(&table.text).map_err(|e| e.to_string())?;
-                json!({ "updated": &*table.updated, "models": all["models"].take(), "held": all["held"].take() })
+                json!({ "updated": &*table.updated, "models": all["models"].take(), "held": all["held"].take(), "own": &self.manual.get().own })
             }
             _ => return Ok(()),
         };
