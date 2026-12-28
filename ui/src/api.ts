@@ -194,3 +194,20 @@ export interface Compact { kind: "prompt" | "remote" | "inline"; before: number;
 export interface Row { class?: RequestClass; compact?: Compact | null }
 export interface Stats { compactions?: number; compaction_cost_usd?: number | null }
 export interface RequestQuery { class?: string }
+
+// ---- 模型名和价格，形状照 src/admin/state.rs 的 names() 和 plugins/ft-cost
+export interface Member { channel_id: number; model: string }
+export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[] }
+export interface Loose { model: string; channel_ids: number[]; enabled: boolean }
+export interface ModelsState { revision: number; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[] }
+/** 一档价格，美元每百万 token。 */
+export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
+export interface PriceEntry extends Rate { more?: Rate[]; kept?: string }
+export interface Held { name: string; known: boolean; changes: { tier?: string; over?: number; week?: boolean; field: string; old: number | null; new: number | null }[] }
+export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; fetched_ms: number | null; error: string | null }
+export const getModels = () => call<ModelsState>("GET", "state");
+export const getPrices = () => call<Prices>("GET", "prices");
+export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
+export const acceptPrices = (models: string[]) => call<Prices>("POST", "prices/accept", { models });
+export const previewNames = async (pattern: string) => (await call<{ models: string[] }>("POST", "names/preview", { pattern })).models;
+export const tryModel = (channel_id: number, model: string) => call<{ error?: string | null; duration_ms: number }>("POST", "try", { channel_id, model });
