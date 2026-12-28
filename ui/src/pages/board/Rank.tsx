@@ -1,56 +1,76 @@
 import { t } from "nsh/i18n";
-import { signal, Text, View } from "nsh";
+import { computed, signal, Text, View, windowSize } from "nsh";
+import { paceOf, type Protocol } from "../../api";
+import * as T from "../../text";
 import { Amount, Brand, Card, type Column, DataTable, Empty, SearchField, Segmented } from "../../ui";
+import { brandOf as channelBrand } from "../channels/cells";
+import { accountById, byId } from "../channels/state";
 import { brandOf, protocolName } from "../requests/cells";
-import type { Protocol } from "../../api";
-import { dim, DIMS, FAILURES, type Group, groups, okRate, toRequests, totals } from "./data";
+import { colorOf } from "./Chart";
+import { cacheOf, dim, DIMS, FAILURES, firstOf, type Group, groups, okRate, tokensOf, toRequests, totals } from "./data";
 
 const search = signal("");
-const tokens = (row: Group) => row.input + row.output;
-/** 花费表里没有接口这一列，按接口分时没有花费，不能写 0。 */
-const cost = (row: Group) => (dim() === "protocol" ? null : row.cost);
-const share = (row: Group) => (dim() !== "protocol" && totals().cost ? row.cost / totals().cost : null);
-const change = (row: Group) => (dim() !== "protocol" && row.before?.cost ? (row.cost - row.before.cost) / row.before.cost : null);
-const title = (row: Group) => (dim() === "protocol" ? protocolName(row.id as Protocol) : row.name);
-const cache = (row: Group) => (row.input ? row.cacheRead / row.input : null);
-const arrow = (value: number | null) => (!value ? "" : value > 0 ? "▲" : "▼");
-const moved = (row: Group) => (row.move ? `${arrow(row.move)}${Math.abs(row.move)}` : "");
+const share = (row: Group) => (totals().cost ? row.cost / totals().cost : null);
+const change = (row: Group) => (row.before ? (row.cost - row.before) / row.before : null);
+/** 账号大多没起名，带上渠道才分得清。 */
+function title(row: Group) {
+  if (dim() === "protocol") return protocolName(row.id as Protocol);
+  const found = dim() === "account" ? accountById().get(Number(row.id)) : undefined;
+  if (found) return `${T.accountName(found.account)} · ${found.channel.name}`;
+  return row.name || (dim() === "account" ? T.accountName({ id: Number(row.id) }) : row.id) || t("board.unnamed");
+}
+const mark = (row: Group) => {
+  if (dim() === "model") return brandOf(row.name);
+  const channel = dim() === "channel" ? byId().get(Number(row.id)) : dim() === "account" ? accountById().get(Number(row.id))?.channel : undefined;
+  return channel && channelBrand(channel);
+};
 const only = (row: Group) => toRequests({ [dim()]: row.id });
 
 function Name(props: { row: Group }) {
   return (
-    <View class="min-w-0 flex-row items-center gap-1.5">
-      <If when={dim() === "model"}><Brand name={brandOf(props.row.name)} size="sm" /></If>
-      <Text class="truncate min-w-0 shrink text-sm text-card-foreground">{title(props.row)}</Text>
+    <View class="min-w-0 max-w-full flex-row items-center gap-2">
+      <If when={mark(props.row)}>{(name) => <Brand name={name()} size="sm" />}</If>
+      <Text class="truncate min-w-0 shrink text-sm font-semibold text-card-foreground">{title(props.row)}</Text>
     </View>
   );
 }
-const number = (key: string, title: string, kind: "money" | "count" | "tokens" | "percent" | "time" | "speed", value: (row: Group) => number | null, width: number): Column<Group> =>
-  ({ key, title, width, grow: 1, text: (row) => String(value(row) ?? ""), sort: value, amount: { kind, value } });
-const columns = (): Column<Group>[] => [
-  { key: "rank", title: "#", width: 56, text: (row) => `${row.rank} ${moved(row)}`, sort: (row) => row.rank, hint: () => t("board.rank_hint") },
-  { key: "name", get title() { return t("common.name"); }, width: 180, text: title, sort: title, cell: (row) => <Name row={row()} /> },
-  number("cost", t("common.cost"), "money", cost, 110),
-  number("share", t("board.share"), "percent", share, 84),
-  { key: "change", get title() { return t("board.change"); }, width: 84, grow: 1, align: "end", text: (row) => { const v = change(row); return v === null ? "–" : `${arrow(v)} ${Math.round(Math.abs(v) * 100)}%`; }, sort: change },
-  number("requests", t("nav.requests"), "count", (row) => row.requests, 96),
-  number("tokens", t("common.tokens"), "tokens", tokens, 90),
-  number("cache", t("common.hit_rate"), "percent", cache, 84),
-  { ...number("ok", t("board.success"), "percent", okRate, 84), press: (row) => toRequests({ [dim()]: row.id, ...(row.errors ? FAILURES : {}) }), hint: (row) => (row.errors ? t("board.see_failed") : t("board.see_these")) },
-  number("first", t("common.ttft"), "time", (row) => row.ttft, 84),
-  number("speed", "t/s", "speed", (row) => row.speed, 84),
+/** 占花费多少。按模型看时，颜色和趋势图同一套。 */
+function Share(props: { row: Group }) {
+  return (
+    <View class="w-full flex-row items-center gap-3">
+      <View class="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${dim() === "model" ? colorOf(props.row.name) : "bg-edge"}`} style={{ width: `${(share(props.row) ?? 0) * 100}%` }} /></View>
+      <View class="w-13"><Amount kind="percent" value={share(props.row)} /></View>
+    </View>
+  );
+}
+const Change = (props: { value: number | null }) => <Text class={`text-right text-sm tabular-nums ${props.value === null ? "text-faint" : "text-muted-foreground"}`}>{props.value === null ? "–" : `${props.value >= 0 ? "▲" : "▼"}${(Math.abs(props.value) * 100).toFixed(1)}%`}</Text>;
+
+const columns: Column<Group>[] = [
+  { key: "name", get title() { return t("common.name"); }, width: 200, grow: 2, sort: title, cell: (row) => <Name row={row()} /> },
+  { key: "share", get title() { return t("board.share"); }, width: 180, grow: 1, sort: share, cell: (row) => <Share row={row()} /> },
+  { key: "cost", get title() { return t("common.cost"); }, icon: "cost", width: 112, sort: (row) => row.cost, amount: { kind: "money", value: (row) => row.cost, strong: true } },
+  { key: "change", get title() { return t("board.change"); }, get note() { return t("board.change_note"); }, width: 88, align: "end", sort: change, cell: (row) => <Change value={change(row())} /> },
+  { key: "requests", get title() { return t("nav.requests"); }, icon: "requests", width: 92, sort: (row) => row.requests, amount: { kind: "count", value: (row) => row.requests } },
+  { key: "tokens", get title() { return t("common.tokens"); }, icon: "tokens", width: 96, sort: tokensOf, amount: { kind: "tokens", value: tokensOf } },
+  { key: "cache", get title() { return t("common.cache_rate"); }, icon: "cache", width: 96, sort: cacheOf, amount: { kind: "percent", value: cacheOf } },
+  { key: "ok", get title() { return t("board.success"); }, icon: "ok", width: 96, sort: okRate, amount: { kind: "percent", value: okRate, tone: (row) => { const rate = okRate(row) ?? 1; return rate < 0.8 ? "red" : rate < 0.9 ? "yellow" : "default"; } },
+    press: (row) => toRequests({ [dim()]: row.id, ...(row.errors ? FAILURES : {}) }), hint: (row) => (row.errors ? t("board.see_failed") : t("board.see_these")) },
+  { key: "first", get title() { return t("common.ttft"); }, icon: "firstToken", width: 84, sort: firstOf, amount: { kind: "time", digits: 1, value: firstOf } },
+  { key: "speed", get title() { return t("board.speed"); }, icon: "speed", width: 92, sort: paceOf, amount: { kind: "speed", value: paceOf } },
 ];
 
 export function Rank() {
-  const found = () => groups().filter((row) => title(row).toLowerCase().includes(search().trim().toLowerCase()));
+  const found = computed(() => { const text = search().trim().toLowerCase(); return text ? groups().filter((row) => title(row).toLowerCase().includes(text)) : groups(); });
+  const wide = () => windowSize().width >= 760;
   return (
-    <Card title={t("board.ranking")} flush actions={<><Segmented label={t("board.rank_by")} value={dim()} options={DIMS} onChange={dim.set} /><SearchField class="w-44" value={search()} placeholder={t("common.name")} onChange={search.set} /></>}>
-      <View class="h-96">
-        <DataTable label={t("board.ranking")} rows={found()} columns={columns()} onRow={only}
+    <Card title={t("board.ranking")} icon="priority" flush actions={<><Segmented label={t("board.rank_by")} value={dim()} options={DIMS} onChange={dim.set} /><SearchField class={wide() ? "w-44" : "w-full"} value={search()} placeholder={t("common.name")} onChange={search.set} /></>}>
+      <View style={{ height: wide() ? 38 + 44 * Math.min(12, Math.max(4, found().length)) : 400 }}>
+        <DataTable label={t("board.ranking")} rows={found()} columns={columns} sort={{ key: "cost", asc: false }} onRow={only}
           card={(row) => (
-            <View class="gap-1">
-              <View class="flex-row items-center justify-between gap-2"><Name row={row()} /><Amount kind="money" value={cost(row())} /></View>
-              <Text class="text-xs tabular-nums text-muted-foreground">{t("board.row_counts", { n: row().requests, failed: row().errors })}</Text>
+            <View class="gap-1.5">
+              <View class="flex-row items-center justify-between gap-3"><Name row={row()} /><Amount strong kind="money" value={row().cost} /></View>
+              <Share row={row()} />
+              <Text class="text-xs tabular-nums text-muted-foreground">{t("board.row_counts", { n: T.count(row().requests), failed: T.count(row().errors) })}</Text>
             </View>
           )}
           empty={<Empty icon="requests" title={search() ? t("board.no_match") : t("common.no_requests_in_range")} />} />

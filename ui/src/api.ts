@@ -112,7 +112,7 @@ export type Protocol = "chat" | "responses" | "messages" | "gemini";
 export interface Usage { input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number }
 export type Result = "ok" | "error" | "empty" | "canceled" | "incomplete";
 export type RequestClass = "main" | "subagent" | "workflow" | "compaction" | "auxiliary" | "unknown";
-/** 上下文压缩，见 docs/plans/94-compaction.md。后端没合进来时 class、compact 和 compactions 这些字段都没有。 */
+/** 上下文压缩，见 docs/plans/94-compaction.md。 */
 export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; after: number | null }
 export interface Row {
   id: number; time_ms: number;
@@ -135,15 +135,21 @@ export interface Row {
   /** 进行中的行才有：已收字节。 */
   flying?: boolean; bytes?: number;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string;
-  cost_usd: number | null; cost_state: "ok" | "partial" | "unpriced" | "unknown" | "off"; cost_pending: boolean;
+  cost_usd: number | null; cost_state: "ok" | "partial" | "unpriced" | "unknown" | "off";
   class?: RequestClass; compact?: Compact | null;
 }
-export interface Stats {
-  count: number; failed: number; usage: Usage;
-  cache_rate: number | null; cost_usd: number | null; cost_unknown: number | null;
-  ttft_ms: number | null; duration_ms: number | null; first_ms: number | null; last_ms: number | null;
-  account_changes: number | null;
-  compactions?: number; compaction_cost_usd?: number | null;
+/** 输入的总数：没命中的、读缓存的、写缓存的。 */
+export const inputOf = (usage: Usage) => usage.input + usage.cache_read + usage.cache_write;
+/** 缓存率。没有输入就没有比例。 */
+export const rateOf = (usage: Usage) => (inputOf(usage) ? usage.cache_read / inputOf(usage) : null);
+/** 平均首字。首字和速度都给总和，几段合起来还是准的。 */
+export const firstOf = (sum: { ttft_sum_ms: number; ttft_n: number }) => (sum.ttft_n ? sum.ttft_sum_ms / sum.ttft_n : null);
+export const paceOf = (sum: { gen_ms: number; gen_tokens: number }) => (sum.gen_ms ? sum.gen_tokens / (sum.gen_ms / 1000) : null);
+/** 筛选条件下全部请求的合计。 */
+export interface Totals {
+  count: number; failed: number; usage: Usage; cost_usd: number | null; cost_unknown: number;
+  ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; first_ms: number | null; last_ms: number | null;
+  account_changes: number; compactions: number; compaction_cost_usd: number | null;
 }
 type Pairs = [name: string, value: string][];
 export interface Try {
@@ -159,20 +165,23 @@ export interface Bill {
 }
 export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; tries: Try[]; bill: Bill[] }
 
+/** 能排序的列。 */
+export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
 export interface RequestQuery {
-  before?: number; limit?: number; since?: number; until?: number; channel?: string; account?: string; model?: string; client?: string; key?: string;
-  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; stats?: "1"; class?: string; unpriced?: string;
+  since?: number; until?: number; channel?: string; account?: string; model?: string; client?: string; key?: string;
+  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; class?: string; unpriced?: string;
 }
-/** 一页请求，新的在前。往后翻把最后一条的编号给 before。 */
-export function listRequests(query: RequestQuery) {
-  const search = Object.entries(query).filter(([, value]) => value !== undefined && value !== "").map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join("&");
-  return call<{ items: Row[]; stats?: Stats }>("GET", "requests?" + search).then(async (page) => ({ ...page, items: await named(page.items) }));
-}
+const search = (query: object) => Object.entries(query).filter(([, value]) => value !== undefined && value !== "").map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join("&");
+/** 一页请求，默认新的在前。往后翻把最后一条的编号给 after，它要是被清理了抛 code 为 cursor_gone 的 Failure。 */
+export const listRequests = async (query: RequestQuery & { limit?: number; after?: number; sort?: RequestSort; asc?: "1" }) => named((await call<{ items: Row[] }>("GET", "requests?" + search(query))).items);
+export const getTotals = (query: RequestQuery) => call<Totals>("GET", "requests/totals?" + search(query));
+/** 筛选里能选的模型或客户端，只有来过的。 */
+export const getValues = async (field: "model" | "client") => (await call<{ items: string[] }>("GET", "requests/values?field=" + field)).items;
 const known = new Map<number, Parameters<typeof accountName>[0]>();
 /** 从渠道状态里记下这些账号，say 和请求记录照它起名。 */
 export async function learn(ids: number[]) {
   if (ids.every((id) => known.has(id))) return;
-  for (const channel of (await getAccounts()).channels) for (const account of channel.accounts) known.set(account.id, account);
+  for (const channel of (await getState()).channels) for (const account of channel.accounts) known.set(account.id, account);
   for (const id of ids) if (!known.has(id)) known.set(id, { id }); // 删掉的账号不再反复查
 }
 /** 请求记录里只有账号的编号和名字。没名字的从渠道状态里查，页面直接用；账号删了才剩编号。 */
@@ -319,7 +328,7 @@ export interface Channel {
 }
 export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
 export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
-export interface ServerState { revision: number; presets: Preset[]; channels: Channel[] }
+export interface ServerState { revision: number; presets: Preset[]; channels: Channel[]; clients: ClientKey[] }
 export const getState = () => call<ServerState>("GET", "state");
 
 // ---- 整站导入（new-api、sub2api）
@@ -368,20 +377,13 @@ export type UsageBy = "hour" | "model" | "hour_model" | "upstream" | "account" |
 export interface UsageRow {
   /** 小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
-  requests: number; errors: number; probes: number; usage: Usage;
-  ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null;
+  requests: number; errors: number; usage: Usage;
+  ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number; cost_usd: number | null; unpriced: number;
 }
-/** 从 from 到 to（不含，默认到现在），按整点算。 */
+/** 从 from 到 to（不含，默认到现在），按整点算。不含网关自己发的检测和测试。 */
 export const getUsage = (by: UsageBy, from: number, to?: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}${to === undefined ? "" : `&to_ms=${to}`}`);
 /** 从某一刻起的用量，按渠道或账号合并，key 是编号。 */
 export const usageSince = async (by: "upstream" | "account", from: number) => (await getUsage(by, from)).items;
-export interface BoardAccount {
-  id: number; label: string; email: string; key_tail: string; enabled: boolean;
-  kind: "api_key" | "codex" | "claude" | "client_login";
-  status: { state: string };
-  windows: { label: string; used_permille: number; reset_at_ms: number }[];
-}
-export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");
 
 /** 网关挂出来的问题，level 是 error、warn、info。最严重的在前。 */
 export interface Banner { code: string; level: string; say: Said; time_ms: number }

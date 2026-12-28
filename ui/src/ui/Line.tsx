@@ -1,7 +1,6 @@
 import { t } from "nsh/i18n";
 import { Canvas, type CanvasRenderingContext2D, type JSX, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
-import { CELL } from "./Amount";
 import { Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
 import { SOLID, TEXT, type Tone, WASH } from "./tokens";
@@ -11,23 +10,13 @@ export function Label(props: { text: string; tone?: Tone; size?: "xs" | "sm" | "
   return <Text tooltip={tip(props.tip)} class={`min-w-0 tabular-nums ${props.wrap ? "" : "truncate"} ${props.grow ? "flex-1" : "shrink"} ${{ xs: "text-xs", sm: "text-sm", base: "text-base" }[props.size ?? "sm"]} ${props.strong ? "font-semibold" : ""} ${props.mono ? "font-mono" : ""} ${TEXT[props.tone ?? "default"]}`}>{props.text}</Text>;
 }
 
-/** 格子里能单独点的一小块。不占 Tab：同样的事在筛选框和抽屉里用键盘都能做。 */
-export function Tap(props: { label: string; onPress: () => void; fill?: boolean; end?: boolean; children?: JSX.Element }) {
+/** 格子里能单独点的一小块。不占 Tab：同样的事在筛选框和抽屉里用键盘都能做。fill 是占满整格时的排法。 */
+export function Tap(props: { label: string; onPress: () => void; fill?: string; children?: JSX.Element }) {
   return (
     <Base focusable={false} accessibilityLabel={props.label} tooltip={tip(props.label)} onPress={() => props.onPress()}
-      class={`${props.fill ? `size-full justify-center px-2 hover:bg-muted ${props.end ? "items-end" : "items-start"}` : "min-w-0 shrink flex-row items-center gap-1 rounded-sm hover:opacity-70"} ${WASH}`}>
+      class={`${props.fill ? `${props.fill} hover:bg-muted` : "min-w-0 shrink flex-row items-center gap-1 rounded-sm hover:opacity-70"} ${WASH}`}>
       {props.children}
     </Base>
-  );
-}
-
-/** 小图标加数字。chars 是数字占几个字，上下两行给一样的就对得齐。 */
-export function Metric(props: { icon: IconName; label: string; text: string | null; chars?: number; tone?: Tone; iconTone?: Tone }) {
-  return (
-    <View accessibilityLabel={`${props.label} ${props.text ?? t("ui.none")}`} class={`shrink-0 flex-row items-center gap-0.75 ${props.text == null ? "opacity-0" : ""}`}>
-      <Icon name={props.icon} size="sm" tone={props.iconTone ?? "muted"} />
-      <Text class={`truncate text-right text-sm tabular-nums ${TEXT[props.tone ?? "default"]}`} style={props.chars ? { width: Math.ceil(props.chars * CELL) + 1 } : {}}>{props.text ?? ""}</Text>
-    </View>
   );
 }
 

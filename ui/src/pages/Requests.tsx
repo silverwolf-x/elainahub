@@ -1,79 +1,135 @@
 import { t } from "nsh/i18n";
-import { cleanup, effect, signal, untracked, View, windowSize } from "nsh";
-import { listen, online } from "../api";
+import { cleanup, computed, effect, signal, Text, untracked, View, windowSize } from "nsh";
+import { firstOf, getState, getValues, listen, online, rateOf } from "../api";
 import * as T from "../text";
 import { setQuery } from "../shell/routes";
-import { Button, Client, DataTable, Empty, FilterChip, Icon, Label, Pill, REQUEST_SIZE, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, type Option } from "../ui";
+import { Bar, Button, Client, ColumnPicker, complain, createLayout, DataTable, Empty, FilterChip, Icon, IconButton, Label, Mini, type Option, Popup, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap } from "../ui";
 import { card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
-import { active, all, auto, clear, type Kind, leaveSession, mark, merged, more, older, open, opened, paging, phase, pickRange, problem, query, range, ranges, refresh, reload, rows, session, stats, toggle, top, waiting } from "./requests/state";
+import { active, all, auto, clear, filtered, type Kind, leaveSession, mark, merged, more, newest, older, open, opened, own, paging, phase, pickRange, problem, query, range, ranges, refresh, reload, rows, session, showOwn, sort, sortBy, sum, toggle, top, totals, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
-const table = columns(() => stats()?.count ?? 0);
-const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get stream() { return t("requests.stream"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); }, get origin() { return t("requests.origin"); } };
-// 类别、无价格和来源只从药丸点进来，不占下拉框。
-const PICKS = (Object.keys(NAMES) as Kind[]).filter((kind) => kind !== "class" && kind !== "unpriced" && kind !== "origin");
+const layout = createLayout("requests");
+/** 看一场对话时才有第几轮，那一列默认打开。 */
+const table = computed(() => (session() ? columns.map((one) => (one.key === "session" ? Object.create(one, { hidden: { value: false } }) : one)) : columns));
+const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get stream() { return t("requests.stream"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); } };
+/** 选项多的用下拉框，选项少的收进“更多”里。 */
+const PICKS = ["model", "channel", "account"] as const;
+const MORE = ["result", "protocol", "effort", "stream", "class", "unpriced", "client", "key"] as const;
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", get text() { return t("requests.unset"); } }],
   protocol: (["chat", "responses", "messages", "gemini"] as const).map((value) => ({ value, text: protocolName(value) })),
   class: [{ value: "compaction", get text() { return t("requests.compaction"); } }],
   unpriced: [{ value: "1", get text() { return t("common.unpriced"); } }],
-  origin: [{ value: "external", get text() { return t("requests.no_own"); } }],
   stream: [{ value: "1", get text() { return t("requests.stream"); } }, { value: "0", get text() { return t("requests.non_stream"); } }],
   result: [{ value: "ok", get text() { return t("requests.ok"); } }, { value: "error", get text() { return t("requests.not_ok"); } }, ...(["empty", "canceled", "incomplete"] as const).map((value) => ({ value, get text() { return RESULT[value].text; } }))],
 };
-/** 见过的模型、渠道、账号、客户端和密钥，只增不减：筛掉以后选项还在。 */
-const seen = signal<Record<string, Map<string, string>>>({ model: new Map(), channel: new Map(), account: new Map(), client: new Map(), key: new Map() });
-const options = (kind: Kind): Option[] => FIXED[kind] ?? [...(seen()[kind] ?? [])].map(([value, text]) => ({ value, text })).concat(query()[kind] && !seen()[kind]?.has(query()[kind]) ? [{ value: query()[kind], text: query()[kind] }] : []);
+/** 能选的模型、渠道、账号、客户端和密钥。进页面时取一次。 */
+const known = signal<Partial<Record<Kind, Option[]>>>({});
+async function learnOptions() {
+  try {
+    const [models, clients, state] = await Promise.all([getValues("model"), getValues("client"), getState()]);
+    const plain = (list: string[]) => list.map((value) => ({ value, text: value }));
+    known.set({
+      model: plain(models), client: plain(clients), key: plain(state.clients.map((one) => one.id)),
+      channel: state.channels.map((one) => ({ value: String(one.id), text: one.name })),
+      account: state.channels.flatMap((channel) => channel.accounts.map((one) => ({ value: String(one.id), text: T.accountName(one), group: channel.name }))),
+    });
+  } catch (error) {
+    complain(error);
+  }
+}
+/** 正在筛的那个可能已经删了，名字从手上的请求里找。 */
+function gone(kind: Kind, value: string) {
+  const row = all()[0];
+  return (kind === "channel" ? row?.channel : kind === "account" ? row?.account : "") || value;
+}
+const options = (kind: Kind): Option[] => {
+  const list = FIXED[kind] ?? known()[kind] ?? [];
+  const now = query()[kind];
+  return now && !list.some((one) => one.value === now) ? [...list, { value: now, text: gone(kind, now) }] : list;
+};
 const nameOf = (kind: Kind) => options(kind).find((one) => one.value === query()[kind])?.text ?? query()[kind];
+const pick = (kind: Kind, value: string | null) => setQuery({ ...query(), [kind]: value ?? "" });
 
-/** 顶栏右边：连接状态、新请求、时间范围、自动刷新。 */
+/** 顶栏右边：断线提示、新请求、时间范围。 */
 export function RequestsHead() {
   return (
     <>
       <If when={!online()}><StateMark icon="warn" tone="red" text={narrow() ? t("requests.offline_short") : t("requests.offline")} /></If>
       <If when={waiting() > 0}><Button size="sm" variant="primary" icon="up" text={t("requests.new_n", { n: waiting() })} onPress={() => { mark.set(null); top.update((n) => n + 1); }} /></If>
-      <If when={!narrow()}><View><Segmented label={t("common.range")} value={range()} options={ranges()} onChange={pickRange} /></View><Switch label={t("requests.auto")} text={t("requests.auto")} on={auto()} onChange={auto.set} /></If>
+      <If when={!narrow()}><View><Range /></View></If>
     </>
   );
 }
+const Range = () => <Segmented label={t("common.range")} value={range()} options={ranges()} onChange={pickRange} />;
 
 function numbers(): StatItem[] {
-  const now = stats();
+  const now = totals();
+  const none = { value: "–", tone: "faint" as const };
+  const tokens = (n: number) => { const got = T.parts("tokens", n); return { value: got.int + got.frac, unit: got.unit }; };
+  const seconds = (ms: number | null) => (ms === null ? none : { value: (ms / 1000).toFixed(1), unit: " s" });
   const usage = now?.usage;
-  const n = (value: number | undefined) => (value === undefined ? "–" : T.tokens(value));
-  const ms = (value: number | null | undefined) => (value == null ? "–" : T.duration(value));
+  const rate = usage ? rateOf(usage) : null;
+  const first = now && firstOf(now);
   return [
-    { key: "count", label: session() ? t("requests.turns") : t("nav.requests"), icon: "requests", value: now ? T.count(now.count) : "–", note: now?.failed ? <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><StateMark icon="bad" tone="red" text={t("common.failed_n", { n: now.failed })} /></Tap> : <Label size="xs" tone="muted" text={t("common.no_failures")} /> },
-    { key: "cost", get label() { return t("common.cost"); }, icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.cost_unknown ? <Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Pill text={t("common.unpriced_n", { n: now.cost_unknown })} tone="yellow" /></Tap> : <Label size="xs" tone="muted" text={now?.compactions ? [t("requests.compactions", { n: now.compactions }), now.compaction_cost_usd == null ? "" : T.money(now.compaction_cost_usd)].join(" ").trim() : t("common.list_price")} /> },
-    { key: "input", get label() { return t("common.input"); }, icon: "input", value: n(usage && usage.input + usage.cache_read + usage.cache_write), note: <Label size="xs" tone="muted" text={t("requests.cache_short", { read: n(usage?.cache_read), write: n(usage?.cache_write) })} /> },
-    { key: "output", get label() { return t("common.output"); }, icon: "output", value: n(usage?.output), note: <Label size="xs" tone="muted" text={t("requests.reasoning_n", { n: n(usage?.reasoning) })} /> },
-    { key: "rate", get label() { return t("common.cache_rate"); }, icon: "cache", value: now?.cache_rate == null ? "–" : T.percent(now.cache_rate, 1), tone: now?.cache_rate == null ? "faint" : T.level.cache(now.cache_rate) },
-    { key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", value: ms(now?.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms), note: <Label size="xs" tone="muted" text={t("requests.avg_time", { time: ms(now?.duration_ms) })} /> },
+    { key: "count", label: session() ? t("requests.turns") : t("nav.requests"), icon: "requests", ...(now ? { value: T.count(now.count) } : none), note: now?.failed ? <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(now.failed)} tip={t("common.failed_n", { n: now.failed })} /></Tap> : undefined },
+    { key: "cost", label: t("common.cost"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
+      note: (
+        <>
+          <If when={now?.cost_unknown}>{(n) => <Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Mini icon="warn" tone="yellow" text={T.count(n())} tip={t("common.unpriced_n", { n: n() })} /></Tap>}</If>
+          <If when={now?.compactions}>{(n) => <Tap label={t("requests.only_compaction")} onPress={() => toggle("class", "compaction")}><Label size="xs" tone="muted" text={[t("requests.compactions", { n: n() }), now?.compaction_cost_usd == null ? "" : T.money(now.compaction_cost_usd)].join(" ").trim()} /></Tap>}</If>
+        </>
+      ) },
+    { key: "input", label: t("common.input"), icon: "input", ...(usage ? tokens(usage.input + usage.cache_read + usage.cache_write) : none), note: <><If when={usage?.cache_read}>{(n) => <Mini icon="cache" text={T.tokens(n())} tip={t("common.cache_read")} />}</If><If when={usage?.cache_write}>{(n) => <Mini icon="cacheWrite" text={T.tokens(n())} tip={t("common.cache_write")} />}</If></> },
+    { key: "output", label: t("common.output"), icon: "output", ...(usage ? tokens(usage.output) : none), note: <If when={usage?.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
+    { key: "rate", label: t("common.cache_rate"), icon: "cache", ...(rate === null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: rate === null ? undefined : <Bar label={t("common.cache_rate")} value={rate} tone={T.level.cache(rate)} /> },
+    { key: "first", label: t("common.ttft"), icon: "firstToken", ...seconds(first ?? null), ...(first ? { tone: T.level.first(first) } : {}), note: now?.count ? <Mini icon="duration" text={T.duration(now.duration_sum_ms / now.count)} tip={t("requests.avg_time")} /> : undefined },
   ];
 }
 function Talk() {
-  const lasting = () => { const now = stats(); return now?.first_ms && now.last_ms ? T.lasted(now.last_ms - now.first_ms) : "–"; };
+  const lasting = () => { const now = totals(); return now?.first_ms && now.last_ms ? T.lasted(now.last_ms - now.first_ms) : "–"; };
   return (
     <View class="min-h-8 flex-row flex-wrap items-center gap-x-4 gap-y-1">
       <View class="flex-row items-center gap-1.5"><Icon name="sessions" tone="muted" /><Label strong text={t("requests.session_n", { id: short(session() ?? "") })} /></View>
       <If when={all()[0]?.client}>{(name) => <Client name={name()} />}</If>
-      <Label tone="muted" text={t("requests.started", { time: stats()?.first_ms ? T.clock(stats()!.first_ms!) : "–" })} /><Label tone="muted" text={t("requests.lasted", { time: lasting() })} />
-      <If when={stats()?.account_changes} else={<Label tone="muted" text={t("requests.same_account")} />}>{(times) => <StateMark icon="warn" tone="yellow" text={t("requests.switched", { n: times() })} />}</If>
+      <Label tone="muted" text={t("requests.started", { time: totals()?.first_ms ? T.clock(totals()!.first_ms!) : "–" })} /><Label tone="muted" text={t("requests.lasted", { time: lasting() })} />
+      <If when={totals()?.account_changes} else={<Label tone="muted" text={t("requests.same_account")} />}>{(times) => <StateMark icon="warn" tone="yellow" text={t("requests.switched", { n: times() })} />}</If>
       <Each of={active()} key={(kind) => kind}>{(kind) => <FilterChip on text={t("common.pair", { name: NAMES[kind()], value: nameOf(kind()) })} onChange={() => toggle(kind(), query()[kind()])} />}</Each>
-      <View class="flex-1" /><Button size="sm" icon="close" text={t("requests.see_all")} onPress={leaveSession} />
+      <View class="flex-1" /><Button size="sm" icon="close" text={t("requests.see_all")} onPress={leaveSession} /><If when={!narrow()}><ColumnPicker layout={layout} columns={table()} /></If>
     </View>
+  );
+}
+function More() {
+  return (
+    <Popup label={t("common.more")} text={t("common.more")} n={MORE.filter((kind) => query()[kind]).length}>
+      <View class="w-92 max-w-full gap-2.5">
+        <Each of={MORE.filter((kind) => options(kind).length)} key={(kind) => kind}>
+          {(kind) => (
+            <View class="flex-row items-start gap-3">
+              <View class="h-8 w-16 shrink-0 justify-center"><Label size="xs" tone="muted" text={NAMES[kind()]} /></View>
+              <If when={options(kind()).length > 8} else={
+                <View class="min-w-0 flex-1 flex-row flex-wrap gap-1.5"><Each of={options(kind())} key={(one) => one.value}>{(one) => <FilterChip text={one().text} on={query()[kind()] === one().value} onChange={() => toggle(kind(), one().value)} />}</Each></View>
+              }>
+                <View class="min-w-0 flex-1"><Select filter clearable searchable label={NAMES[kind()]} value={query()[kind()] || null} options={options(kind())} onChange={(value) => pick(kind(), value)} /></View>
+              </If>
+            </View>
+          )}
+        </Each>
+      </View>
+    </Popup>
   );
 }
 function Filters() {
   return (
     <View class="flex-row flex-wrap items-center gap-2">
-      <SearchField class={narrow() ? REQUEST_SIZE.searchNarrow : REQUEST_SIZE.search} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => setQuery({ ...query(), q }, "replace")} />
-      <Each of={PICKS} key={(kind) => kind}>{(kind) => <Select class={narrow() ? REQUEST_SIZE.filterNarrow : REQUEST_SIZE.filter} filter clearable searchable={options(kind()).length > 10} label={NAMES[kind()]} value={query()[kind()] || null} options={options(kind())} onChange={(value) => setQuery({ ...query(), [kind()]: value ?? "" })} />}</Each>
-      <If when={query().class}><FilterChip on text={t("requests.only_compaction")} onChange={() => toggle("class", "compaction")} /></If>
-      <If when={query().unpriced}><FilterChip on text={t("requests.only_unpriced")} onChange={() => toggle("unpriced", "1")} /></If>
-      <If when={query().origin}><FilterChip on text={t("requests.no_own")} onChange={() => toggle("origin", query().origin)} /></If>
-      <View class={active().length || query().q ? "" : "opacity-0"}><Button size="sm" variant="ghost" text={t("requests.clear")} disabled={!active().length && !query().q} onPress={clear} /></View>
+      <SearchField class={narrow() ? "min-w-0 flex-1" : "w-70"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => setQuery({ ...query(), q }, "replace")} />
+      <If when={!narrow()}><Each of={[...PICKS]} key={(kind) => kind}>{(kind) => <Select class="w-34" filter clearable searchable={options(kind()).length > 8} label={NAMES[kind()]} value={query()[kind()] || null} options={options(kind())} onChange={(value) => pick(kind(), value)} />}</Each></If>
+      <More />
+      <If when={active().length || query().q}><Button size="sm" variant="ghost" text={t("requests.clear")} onPress={clear} /></If>
+      <If when={!narrow()}><View class="flex-1" /></If>
+      <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />
+      <If when={!narrow()}><ColumnPicker layout={layout} columns={table()} /></If>
     </View>
   );
 }
@@ -84,32 +140,38 @@ function Blank() {
     </If>
   );
 }
+/** 表格底下一行：一共多少条、要不要自动刷新。 */
+function Foot() {
+  return (
+    <View class="h-9 shrink-0 flex-row items-center gap-3 border-t border-border bg-head px-4">
+      <Text class="flex-1 text-xs tabular-nums text-muted-foreground">{totals() ? t("requests.count_n", { n: T.count(totals()!.count) }) : ""}</Text>
+      <If when={paging()}><Icon name="spin" size="sm" tone="muted" label={t("requests.loading")} /></If>
+      <If when={newest()}><IconButton icon={auto() ? "pause" : "play"} label={auto() ? t("requests.auto_off") : t("requests.auto_on")} onPress={() => auto.update((on) => !on)} /></If>
+    </View>
+  );
+}
 
 export function Requests() {
   const offset = signal(0);
-  effect(() => { JSON.stringify(query()); untracked(() => void reload()); });
+  void learnOptions();
+  effect(() => { void query(); untracked(() => void reload()); });
+  effect(() => { filtered(); untracked(() => void sum()); });
   effect(() => {
-    const hold = !auto() || offset() > 8 || !!opened();
+    const hold = newest() && (!auto() || offset() > 8 || !!opened());
     untracked(() => mark.set(hold ? mark() ?? merged()[0]?.id ?? null : null));
   });
-  effect(() => {
-    const next = { ...untracked(seen) };
-    let grown = false;
-    const add = (kind: string, value: string, text: string) => { if (value && text && next[kind].get(value) !== text) { next[kind] = new Map(next[kind]).set(value, text); grown = true; } };
-    for (const row of all()) { add("model", row.model, row.model); add("channel", String(row.channel_id), row.channel || t("requests.no_channel")); add("account", String(row.account_id), row.account); add("client", row.client, row.client); add("key", row.key, row.key); }
-    if (grown) seen.set(next);
-  });
   cleanup(listen((event) => {
-    if (event === "open" && phase() === "failed") void reload();
+    if (event === "open" && phase() === "failed") { void reload(); void sum(); }
     else if (event === "open" || event === "request" || event === "costs" || event === "totals") refresh();
   }));
   return (
-    <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("requests.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={reload} /></Empty>}>
-      <If when={narrow()}><Segmented label={t("common.range")} value={range()} options={ranges()} onChange={pickRange} /></If>
+    <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("requests.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { void reload(); void sum(); }} /></Empty>}>
+      <If when={narrow()}><Range /></If>
       <Stats columns={statColumns()} items={numbers()} />
       <If when={session()} else={<Filters />}><Talk /></If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
-        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={table} card={card} onRow={(row) => open(row.id)} hasMore={more()} loading={paging()} onLoadMore={older} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
+        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={table()} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} hasMore={more()} loading={paging()} onLoadMore={older} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
+        <Foot />
       </View>
       <Detail />
     </If>

@@ -1,12 +1,17 @@
 import { t } from "nsh/i18n";
 import { cleanup, effect, Text, untracked, View, windowSize } from "nsh";
-import { listen } from "../api";
+import { listen, paceOf } from "../api";
+import { paced } from "../pace";
+import { go } from "../shell/routes";
+import { RANGES } from "../span";
 import * as T from "../text";
-import { Button, Card, Empty, IconButton, Label, Page, Pill, Segmented, StateMark, statColumns, type StatItem, Stats, Tap } from "../ui";
+import { Brand, Button, Card, Empty, Icon, IconButton, Label, Mini, Page, PressArea, Segmented, statColumns, type StatItem, Stats, Tap } from "../ui";
 import { Heat, Legend, Trend } from "./board/Chart";
-import { type Bucket, FAILURES, buckets, days, dim, firstOf, load, metric, METRICS, okRate, phase, previous, problem, range, RANGES, refresh, speedOf, timing, toRequests, totals } from "./board/data";
-import { openAccount, Quota, signedOut } from "./board/Quota";
+import { type Bucket, buckets, cacheOf, days, dim, FAILURES, firstOf, forget, load, metric, METRICS, okRate, phase, previous, problem, range, tokensOf, toRequests, totals } from "./board/data";
+import { Quota } from "./board/Quota";
 import { Rank } from "./board/Rank";
+import { brandOf, marksOf } from "./channels/cells";
+import { channels, follow, load as loadChannels, loadPrints } from "./channels/state";
 import { PluginViews } from "./plugins/Views";
 
 const narrow = () => windowSize().width < 760;
@@ -16,47 +21,76 @@ export function BoardHead() {
   return (
     <>
       <If when={!narrow()}><View><Segmented label={t("common.range")} value={range()} options={RANGES} onChange={range.set} /></View></If>
-      <IconButton size="md" icon="refresh" label={t("board.refresh")} onPress={refresh} />
+      <IconButton size="md" icon="refresh" label={t("board.refresh")} onPress={() => { forget(); void load(); void loadChannels(); }} />
     </>
   );
 }
 
-/** 和上一个同样长的时段比。 */
+/** 和上一个同样长的时段比，差得太少不写。 */
 function delta(now: number | null, before: number | null, points = false) {
   if (now === null || before === null || (!points && !before)) return "";
   const value = points ? (now - before) * 100 : ((now - before) / before) * 100;
-  return `${value >= 0 ? "▲" : "▼"} ${Math.abs(value).toFixed(1)}${points ? "pt" : "%"}`;
+  return Math.abs(value) < 0.05 ? "" : `${value > 0 ? "▲" : "▼"}${Math.abs(value).toFixed(1)}${points ? "pt" : "%"}`;
 }
-const note = (text: string) => <Label size="xs" tone="muted" text={text} />;
+const NONE = { value: "–", tone: "faint" as const };
+const rateText = (rate: number | null) => (rate === null ? NONE : { value: (rate * 100).toFixed(1), unit: "%" });
 
 function numbers(): StatItem[] {
   const sum = totals();
   const b = previous();
-  const tokens = sum.input + sum.output;
-  const cache = sum.input ? sum.cacheRead / sum.input : null;
-  const ok = okRate(sum);
-  const stats = timing();
-  const failed = () => <Tap label={t("board.see_failed")} onPress={() => toRequests(FAILURES)}><StateMark icon="bad" tone="red" text={t("board.failed_n", { n: T.count(sum.errors) })} /></Tap>;
-  const line = (get: (one: Bucket) => number | null) => buckets().map((one) => get(one) ?? 0);
-  const speed = speedOf(sum);
+  const all = T.parts("tokens", tokensOf(sum));
+  const cache = cacheOf(sum);
+  const first = firstOf(sum);
+  const pace = paceOf(sum);
+  const running = channels().reduce((n, one) => n + one.accounts.reduce((m, account) => m + account.inflight, 0), 0);
+  // 没请求的那几格没有值，跳过，不画成 0。
+  const line = (get: (one: Bucket) => number | null) => buckets().filter((one) => one.requests).map(get).filter((value) => value !== null);
   return [
-    { key: "cost", get label() { return t("common.cost"); }, icon: "cost", value: T.money(sum.cost), change: delta(sum.cost, b?.cost ?? null), spark: line((one) => one.cost), note: sum.unpriced ? <Tap label={t("common.see_unpriced")} onPress={() => toRequests({ unpriced: "1" })}><Pill text={t("common.unpriced_n", { n: sum.unpriced })} tone="yellow" /></Tap> : note(t("common.list_price")) },
-    { key: "count", get label() { return t("nav.requests"); }, icon: "requests", value: T.count(sum.requests), change: delta(sum.requests, b?.requests ?? null), spark: line((one) => one.requests), note: sum.errors ? failed() : note(t("common.no_failures")) },
-    { key: "tokens", get label() { return t("common.tokens"); }, icon: "output", value: T.tokens(tokens), change: delta(tokens, b ? b.input + b.output : null), spark: line((one) => one.input + one.output), note: note(`↑ ${T.tokens(sum.input)}  ↓ ${T.tokens(sum.output)}`) },
-    { key: "cache", get label() { return t("common.cache_rate"); }, icon: "cache", value: cache === null ? "–" : T.percent(cache, 1), tone: cache === null ? "faint" : T.level.cache(cache), change: delta(cache, b?.input ? b.cacheRead / b.input : null, true), spark: line((one) => (one.input ? one.cacheRead / one.input : null)), note: note(t("board.hit", { n: T.tokens(sum.cacheRead) })) },
-    { key: "ok", get label() { return t("board.success"); }, icon: "ok", value: ok === null ? "–" : T.percent(ok, 1), change: delta(ok, b ? okRate(b) : null, true), spark: line(okRate), note: sum.errors ? failed() : note(t("common.no_failures")) },
-    { key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", value: stats?.ttft_ms == null ? "–" : T.duration(stats.ttft_ms), tone: stats?.ttft_ms == null ? "faint" : T.level.first(stats.ttft_ms), spark: line(firstOf), note: note(!stats ? t("board.no_stats") : speed === null ? "–" : T.speed(speed)) },
+    { key: "cost", label: t("common.cost"), icon: "cost", tip: t("common.list_price"), sign: "$", value: T.cash(sum.cost), change: delta(sum.cost, b && b.cost), spark: line((one) => one.cost),
+      note: sum.unpriced ? <Tap label={t("common.see_unpriced")} onPress={() => toRequests({ unpriced: "1" })}><Mini icon="warn" tone="yellow" text={T.count(sum.unpriced)} tip={t("common.unpriced_n", { n: sum.unpriced })} /></Tap> : undefined },
+    { key: "count", label: t("nav.requests"), icon: "requests", value: T.count(sum.requests), change: delta(sum.requests, b && b.requests), spark: line((one) => one.requests),
+      note: running ? <Mini icon="spin" tone="blue" text={T.count(running)} tip={t("board.running", { n: running })} /> : <Mini icon="ok" text={t("board.idle")} tip={t("board.idle_note")} /> },
+    { key: "tokens", label: t("common.tokens"), icon: "tokens", value: all.int + all.frac, unit: all.unit, change: delta(tokensOf(sum), b && tokensOf(b)), spark: line(tokensOf),
+      note: <><Mini icon="input" text={T.tokens(sum.input)} tip={t("common.input")} /><Mini icon="output" text={T.tokens(sum.output)} tip={t("common.output")} /></> },
+    { key: "cache", label: t("common.cache_rate"), icon: "cache", ...rateText(cache), change: delta(cache, b && cacheOf(b), true), spark: line(cacheOf), note: <Mini icon="cache" text={T.tokens(sum.cacheRead)} tip={t("common.cache_read")} /> },
+    { key: "ok", label: t("board.success"), icon: "ok", ...rateText(okRate(sum)), change: delta(okRate(sum), b && okRate(b), true), spark: line(okRate),
+      note: sum.errors ? <Tap label={t("board.see_failed")} onPress={() => toRequests(FAILURES)}><Mini icon="bad" tone="red" text={T.count(sum.errors)} tip={t("common.failed_n", { n: sum.errors })} /></Tap> : <Mini icon="ok" text="0" tip={t("common.no_failures")} /> },
+    { key: "first", label: t("common.ttft"), icon: "firstToken", ...(first === null ? NONE : { value: (first / 1000).toFixed(1), unit: " s" }), change: delta(first, b && firstOf(b)), spark: line(firstOf), note: pace === null ? undefined : <Mini icon="speed" text={T.speed(pace)} tip={t("channels.speed")} /> },
   ];
 }
 
+/** 要处理的渠道，一行画得下几个就几个，其余的去渠道页看。 */
+function Todo() {
+  const list = () => channels().flatMap((channel) => { const mark = channel.enabled && marksOf(channel).find((one) => one.bad); return mark ? [{ id: channel.id, channel, mark }] : []; });
+  const room = () => (narrow() ? 2 : windowSize().width < 1100 ? 3 : 5);
+  return (
+    <If when={list().length}>
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Mini icon="warn" tone="red" text={T.count(list().length)} tip={t("board.todo", { n: list().length })} />
+        <Each of={list().slice(0, room())} key={(one) => one.id}>
+          {(one) => (
+            <PressArea accessibilityLabel={`${one().channel.name} ${one().mark.text}`} onPress={() => go("channels", String(one().id))} class="h-7 flex-row items-center gap-1.5 rounded-full border border-border bg-card pl-1.5 pr-2.5 hover:border-edge hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+              <Brand name={brandOf(one().channel)} size="sm" /><View class="max-w-36"><Label size="xs" text={one().channel.name} /></View><Mini icon={one().mark.icon} tone={one().mark.tone} text={one().mark.text} tip={one().mark.tip} />
+            </PressArea>
+          )}
+        </Each>
+        <If when={list().length > room()}><Button size="sm" variant="ghost" text={`+${list().length - room()}`} tip={t("nav.channels")} onPress={() => go("channels")} /></If>
+      </View>
+    </If>
+  );
+}
+
 export function Board() {
+  void loadChannels();
+  void loadPrints();
   effect(() => { range(); dim(); untracked(() => void load()); });
-  let due: ReturnType<typeof setTimeout> | undefined;
-  const stop = listen((event) => {
-    if (due !== undefined || !["open", "request", "costs", "totals"].includes(event)) return;
-    due = setTimeout(() => { due = undefined; void load(); }, 1000);
+  const fresh = paced(load, 2000);
+  const stop = listen((event, data) => {
+    follow(event, data);
+    if (event === "costs") forget(); // 以前没价格的刚算出来
+    if (["open", "request", "costs", "totals"].includes(event)) fresh.later();
   });
-  cleanup(() => { stop(); clearTimeout(due); });
+  cleanup(() => { stop(); fresh.stop(); });
   return (
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("board.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={load} /></Empty>}>
       <If when={phase() === "ready"} else={<Empty icon="spin" title={t("board.loading")} />}>
@@ -64,14 +98,11 @@ export function Board() {
           <Page>
             <View class="gap-3">
               <If when={narrow()}><Segmented label={t("common.range")} value={range()} options={RANGES} onChange={range.set} /></If>
-              <If when={signedOut().length}>
-                <View class="min-h-8 flex-row flex-wrap items-center gap-2">
-                  <Each of={signedOut()} key={(one) => one.account.id}>{(one) => <Button size="sm" icon="warn" text={t("board.signed_out", { name: T.accountName(one().account) })} onPress={() => openAccount(one().channel, one().account.id)} />}</Each>                </View>
-              </If>
+              <Todo />
               <Stats columns={statColumns()} items={numbers()} />
               <View class={windowSize().width < 1100 ? "gap-3" : "flex-row items-stretch gap-3"}>
-                <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-2"}><Card title={t("board.trend")} flush actions={<Segmented label={t("board.trend_metric")} value={metric()} options={METRICS} onChange={metric.set} />}><View class="h-80"><Trend /></View></Card></View>
-                <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-1"}><Quota /></View>
+                <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-3"}><Card title={t("board.trend")} icon="board" flush actions={<Segmented label={t("board.trend_metric")} value={metric()} options={METRICS} onChange={metric.set} />}><View class="h-81"><Trend /></View></Card></View>
+                <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-2"}><Quota /></View>
               </View>
               <Rank />
               <PluginViews slot="overview" card stamp={totals().requests} />

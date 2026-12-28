@@ -27,10 +27,10 @@ export function marks(price: PriceEntry | undefined): PillSpec[] {
 }
 
 /** 四个价格，宽度固定，上下行对齐。 */
-export function Prices(props: { rate: Rate | undefined; int: number }) {
+export function Prices(props: { rate: Rate | undefined }) {
   return (
     <Each of={KEYS} key={(one) => one[0]}>
-      {(one) => <View class="w-20 items-end md:w-24"><Amount kind="price" digits={3} int={props.int} value={props.rate?.[one()[0]]} /></View>}
+      {(one) => <View class="w-20 items-end md:w-24"><Amount kind="price" digits={3} value={props.rate?.[one()[0]]} /></View>}
     </Each>
   );
 }

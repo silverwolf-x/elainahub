@@ -333,7 +333,7 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 
 ## 17. 存储
 
-`telemetry.db` 用系统的 SQLite。主要的表：`request`、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `src/store/writer.rs`。版本记在 `PRAGMA user_version`，版本不同或损坏的库改名后另建，不迁移。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
+`telemetry.db` 用系统的 SQLite。主要的表：`request`（筛选、排序和合计要用的列）、`request_info`（显示时才读的）、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `src/store/writer.rs`。版本记在 `PRAGMA user_version`，版本不同或损坏的库改名后另建，不迁移。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
 
 ## 18. 价格与费用
 
