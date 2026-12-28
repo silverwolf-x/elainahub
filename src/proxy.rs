@@ -891,33 +891,30 @@ impl Flow<'_> {
                 }
             }
             heard = Some(Instant::now());
-            if !answer.sse {
+            if answer.sse {
+                if let Err(message) = answer.feed(chunk) {
+                    return Held::Lost(Lost::Undecodable, message);
+                }
+                if let Some(held) = self.look(answer) {
+                    return held;
+                }
+            } else {
                 self.log.first_content();
                 answer.ready.push_back(chunk);
-                if total > MAX_WHOLE {
-                    if matches!(answer.pipe, Pipe::Direct) {
-                        self.engine.app.notices.raise(
-                            "warn",
-                            "usage_unknown",
-                            "有回复超过 32 MiB，这次请求的用量记为不明",
-                            "A reply was larger than 32 MiB; its usage is recorded as unknown",
-                        );
-                    }
-                    return match answer.pipe {
-                        Pipe::Direct if !self.rewritten => Held::Commit,
-                        _ => Held::Lost(Lost::Undecodable, "上游的回复太大，转换不了".into()),
-                    };
+            }
+            if total > MAX_WHOLE {
+                if !answer.sse && matches!(answer.pipe, Pipe::Direct) {
+                    self.engine.app.notices.raise(
+                        "warn",
+                        "usage_unknown",
+                        "有回复超过 32 MiB，这次请求的用量记为不明",
+                        "A reply was larger than 32 MiB; its usage is recorded as unknown",
+                    );
                 }
-                continue;
-            }
-            if let Err(message) = answer.feed(chunk) {
-                return Held::Lost(Lost::Undecodable, message);
-            }
-            if self.rewritten && total > MAX_WHOLE {
-                return Held::Lost(Lost::Undecodable, "上游的回复太大，转换不了".into());
-            }
-            if let Some(held) = self.look(answer) {
-                return held;
+                return match answer.pipe {
+                    Pipe::Direct if !self.rewritten => Held::Commit,
+                    _ => Held::Lost(Lost::Undecodable, "上游的回复太大，转换不了".into()),
+                };
             }
         }
     }
@@ -930,14 +927,17 @@ impl Flow<'_> {
         {
             return Some(Held::Refused(message));
         }
-        if self.rewritten {
-            // 要整段收完才能变回旧写法，中途不提交。
+        if self.log.compacts() == Some(CompactKind::Remote) {
+            // 收完才知道压没压成，中途不提交。
             if tap.gate() == Gate::Commit {
                 self.log.first_content();
             }
             return match tap.failed() {
                 Some(error) => Some(Held::Failed(error.clone())),
-                None => tap.ended().then_some(Held::Good),
+                None if !tap.ended() => None,
+                None if !tap.compacted() => Some(Held::Empty),
+                None if self.rewritten => Some(Held::Good),
+                None => Some(Held::Commit),
             };
         }
         match tap.gate() {
@@ -1054,13 +1054,18 @@ impl Flow<'_> {
         if decision.next == Next::StripOnce {
             match self.strip().await {
                 Ok(true) => {}
-                Ok(false) => decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen }),
+                Ok(false) => {
+                    decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
+                    self.log.this().rule = decision.rule;
+                }
                 Err(unread) => return self.unread(unread),
             }
         }
         if decision.rule == 46 {
             let message = "这段对话压成了密文，只有当时压它的账号读得了。请等那个账号恢复，或新开对话";
             self.lost = Some((StatusCode::BAD_REQUEST, message.into()));
+            // 剥之前存下的上游原话，不能盖过这一句。
+            self.error = None;
             return Step::Next;
         }
         match answer {
