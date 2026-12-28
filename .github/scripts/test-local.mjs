@@ -14,7 +14,7 @@ if (!/^\d+$/.test(arg ?? "") || (flag && flag !== "--keep")) {
 
 // 只读 stdout。命令失败时抛出的错误里带着它的 stderr。
 const out = (cmd, ...args) =>
-  execFileSync(cmd, args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26, windowsHide: true });
+  execFileSync(cmd, args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26, timeout: 180_000, windowsHide: true });
 
 let id = arg;
 let sha;
@@ -59,7 +59,7 @@ try {
   mkdirSync(join(dir, "home"), { recursive: true });
   if (hasBuild) out("gh", "run", "download", id, "-n", "build", "-D", dir);
   if (hasUi) {
-    out("gh", "run", "download", id, "-n", "ui", "-D", join(dir, "ui"));
+    out("gh", "run", "download", id, "-n", "ui", "-D", dir);
     readFileSync(join(dir, "ui", "index.html"));
   }
   const home = join(dir, "home");

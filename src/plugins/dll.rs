@@ -6,21 +6,22 @@ use std::io::{ErrorKind, Read};
 use std::mem::{MaybeUninit, offset_of};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use aws_lc_rs::digest;
 use elaina_plugin::{ABI, ENTRY, EntryFn, MANIFEST_MAGIC, VTable};
-use windows::Win32::System::Diagnostics::Debug::{
-    SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode, THREAD_ERROR_MODE,
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
 };
-use windows::Win32::System::LibraryLoader::{
+use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::core::{HSTRING, PCSTR};
 
 use super::manifest::Manifest;
 use crate::secrets::hex;
+use crate::wide;
 
 /// 比它大的不看，免得把别的大文件整个读进内存。
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -157,18 +158,21 @@ fn map(path: &Path) -> Result<VTable, String> {
     let entry = CString::new(ENTRY).map_err(|e| e.to_string())?;
     // SAFETY: 用户确认过这个文件。句柄从不释放，所以取到的函数指针一直有效。
     unsafe {
-        let mut old = THREAD_ERROR_MODE::default();
+        let mut old = 0;
         // 坏文件会让系统弹窗并卡住这个线程。设不上时最多是弹窗，照常加载。
-        let quiet = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, Some(&mut old)).is_ok();
+        let quiet = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &mut old) != 0;
         let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-        let module = LoadLibraryExW(&HSTRING::from(path.as_path()), None, flags);
+        let module = LoadLibraryExW(wide(&path).as_ptr(), null_mut(), flags);
+        let why = std::io::Error::last_os_error();
         if quiet {
             // 恢复的是刚读出来的值，不会失败。
-            let _ = SetThreadErrorMode(old, None);
+            SetThreadErrorMode(old, null_mut());
         }
-        // 系统的文字里 %1 代表文件名。
-        let module = module.map_err(|e| format!("加载失败：{}", e.to_string().replace("%1", "文件")))?;
-        let found = GetProcAddress(module, PCSTR(entry.as_ptr().cast()));
+        if module.is_null() {
+            // 系统的文字里 %1 代表文件名。
+            return Err(format!("加载失败：{}", why.to_string().replace("%1", "文件")));
+        }
+        let found = GetProcAddress(module, entry.as_ptr().cast());
         let found = found.ok_or_else(|| format!("加载失败：文件没有导出 {ENTRY}"))?;
         let table = std::mem::transmute::<unsafe extern "system" fn() -> isize, EntryFn>(found)();
         read_table(table)

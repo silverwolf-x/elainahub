@@ -4,15 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use aws_lc_rs::hmac;
 use serde_json::Value;
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
-use windows::Win32::Security::Cryptography::{
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
-use windows::core::PCWSTR;
 
 use crate::config::{disk, random_hex};
 use crate::notice::Notices;
@@ -386,18 +386,20 @@ fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: `input` borrows `data` for the call only; DPAPI does not write through it.
-    let result = unsafe {
+    let done = unsafe {
         if seal {
-            CryptProtectData(&input, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
         } else {
-            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
         }
     };
-    result.map_err(|e| format!("DPAPI 失败：{e}"))?;
+    if done == 0 {
+        return Err(format!("DPAPI 失败：{}", io::Error::last_os_error()));
+    }
     // SAFETY: on success DPAPI returns a LocalAlloc'd buffer of cbData bytes that we own.
     unsafe {
         let copy = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        LocalFree(Some(HLOCAL(out.pbData.cast())));
+        LocalFree(out.pbData.cast());
         Ok(copy)
     }
 }

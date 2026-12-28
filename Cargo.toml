@@ -82,10 +82,6 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 log = { version = "0.4", features = ["std"] }
 memchr = "2"
 notify = { path = "plugins/notify", optional = true }
-nsh-base = { version = "0.11", default-features = false }
-# woff-gate：不链接网络字体的解码器和 brotli 字典。面板只用系统字体。
-nsh-core = { version = "0.11", features = ["woff-gate"] }
-nsh-platform-windows = { version = "0.11", default-features = false }
 percent-encoding = "2"
 regex-lite = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
@@ -96,9 +92,8 @@ tokio = { version = "1", default-features = false, features = ["io-util", "macro
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
-windows = { version = "0.62", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinSock",
     "Win32_Security",
@@ -108,11 +103,11 @@ windows = { version = "0.62", features = [
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -127,21 +122,6 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
-
-# 只有托盘面板用的 crate 按体积编译。转发路径上的 crate 一个都不能写进来，它们仍是 3。
-[profile.release.package]
-crossbeam-channel = { opt-level = "z" }
-fdeflate = { opt-level = "z" }
-icu_normalizer = { opt-level = "z" }
-idna = { opt-level = "z" }
-image = { opt-level = "z" }
-miniz_oxide = { opt-level = "z" }
-nsh-base = { opt-level = "z" }
-nsh-core = { opt-level = "z" }
-nsh-engine = { opt-level = "z" }
-nsh-platform-windows = { opt-level = "z" }
-taffy = { opt-level = "z" }
-url = { opt-level = "z" }
 
 [profile.dev]
 debug = "line-tables-only"

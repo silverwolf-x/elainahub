@@ -505,9 +505,11 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     store.submit(held);
     run("DROP TRIGGER broken");
     let missing = || {
-        let total = store.read(|db| cost::since(db, &plugins, 0)).expect("since").expect("on");
+        let mut hours = Vec::new();
+        let all = (0, i64::MAX);
+        store.read(|db| cost::usage(db, &plugins, UsageBy::Hour, all, &|key| key, &mut hours)).expect("usage");
         let one = store.read(|db| cost::of(db, &plugins, &[id])).expect("of")[&id];
-        (total.unpriced, one.state)
+        (hours.iter().filter_map(|r| r.unpriced).sum::<u64>(), one.state)
     };
     assert_eq!(missing(), (2, CostState::Unpriced));
     // 花费插件自己的页面（按天那张表）也要说少了几个。
