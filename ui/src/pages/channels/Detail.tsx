@@ -7,7 +7,7 @@ import { KIND } from "../../text";
 import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, StateMark, Stats, type StatItem, Switch, Tap, TextField, toast } from "../../ui";
 import { AccountDrawer, opened } from "./Account";
 import { PluginViews } from "../plugins/Views";
-import { brandOf, host, Left, leftOf, Multiplier, nameOf, Outcome, stateOf, troubleOf, usable, Window } from "./cells";
+import { brandOf, host, Left, leftOf, Multiplier, nameOf, Outcome, protocolsOf, stateOf, troubleOf, usable, Window } from "./cells";
 import { busy, channels, load, move, run, save, test, tests, today } from "./state";
 import { Overrides } from "./Overrides";
 import { FullTest, fullTest, tested, testing, TestResult } from "./Test";
@@ -141,6 +141,7 @@ function Settings(props: { channel: Channel; class: string }) {
   return (
     <Card title={t("channels.how")} icon="settings" class={props.class}>
       <Overrides channel={props.channel} />
+      <If when={protocolsOf(props.channel).includes("responses")}><Field row label={t("channels.websocket")} help={t("channels.websocket_help")}><Switch label={t("channels.websocket")} on={props.channel.websocket} onChange={(on) => void set("websocket", on, t("common.saved"))} /></Field></If>
       <Field row label={t("common.name")}><EditField required class={wide()} label={t("common.name")} value={props.channel.name} onSave={(value) => void set("name", value, t("channels.name_saved"))} /></Field>
       <Field row label={t("channels.url")} help={t("channels.url_help_edit")}><EditField mono class={wide()} label={t("channels.url")} value={props.channel.base_url} onSave={(value) => void set("base_url", value, t("channels.url_redetect"))} /></Field>
       <Field row label={t("channels.proxy")} help={t("channels.proxy_help_global")}><EditField mono class={wide()} label={t("channels.proxy")} placeholder={t("channels.proxy_global")} value={props.channel.proxy} onSave={(value) => void set("proxy", value, t("channels.proxy_saved"))} /></Field>

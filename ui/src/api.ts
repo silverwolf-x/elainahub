@@ -119,6 +119,8 @@ export interface Row {
   model: string; upstream_model: string; reported_model: string; model_mismatch: boolean;
   channel_id: number; channel: string; account_id: number; account: string;
   stream: boolean;
+  /** 上游走的是 WebSocket。 */
+  upstream_ws: boolean;
   /** ws 后端还没有发，界面先认得。 */
   transport: "http" | "sse" | "ws" | null;
   /** null 是不知道，"" 是没有写。effort_sent、tier 同。 */
@@ -146,6 +148,8 @@ export interface Try {
   seq: number; channel: string; account: string; channel_id: number; account_id: number; model_sent: string;
   status: number; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
+  /** ws_fallback：0 没退回，1 冷却中，2 握手状态码，3 连不上，4 超时，5 升级失败，6 请求体不是 JSON。ws_error 是原文。 */
+  upstream_ws: boolean; ws_fallback: number; ws_error: string | null;
 }
 export interface Bill {
   seq: number; state: Row["cost_state"]; usd: number | null; source: string; note: Said[];
@@ -300,6 +304,9 @@ export interface Channel {
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
   own_strategy: Strategy | null; own_sticky: boolean | null; convert: Partial<Record<Protocol, Protocol | "off" | null>>;
   accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
+  websocket: boolean;
+  own_stream_timeout: number | null;
+  own_first_timeout: number | null;
   hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;
 }
 export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
@@ -392,7 +399,7 @@ export interface PluginList { items: Plugin[]; paused: Said | null; events: Plug
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
-  sticky_minutes: number; quota_percent: number; retry_empty: boolean; strategy: Strategy; sticky: boolean; max_tries: number;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean; strategy: Strategy; sticky: boolean; max_tries: number; stream_timeout: number; first_timeout: number;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
   headers: { enabled: boolean; keep_days: number; unknown_response: "value" | "length"; unknown_request: "value" | "length"; record: string[] };
 }

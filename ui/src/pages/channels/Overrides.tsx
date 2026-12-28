@@ -43,6 +43,12 @@ export function Overrides(props: { channel: Channel }) {
       <Field row label={t("channels.sticky")} help={t("channels.sticky_help")}>
         <Select class="w-40" label={t("channels.sticky")} value={props.channel.own_sticky === null ? AUTO : props.channel.own_sticky ? "on" : OFF} options={[follow(), { value: "on", text: t("common.enable") }, { value: OFF, text: t("common.disable") }]} onChange={(value) => { if (value) void set("sticky", value === AUTO ? null : value === "on"); }} />
       </Field>
+      <Field row label={t("channels.first_timeout")} help={t("channels.first_timeout_help")}>
+        <Select class="w-40" label={t("channels.first_timeout")} value={String(props.channel.own_first_timeout ?? AUTO)} options={[follow(), ...[...new Set([30, 60, 120, 240, props.channel.own_first_timeout ?? 120])].sort((a, b) => a - b).map((n) => ({ value: String(n), text: t("channels.seconds", { n }) }))]} onChange={(value) => { if (value) void set("first_timeout", value === AUTO ? null : Number(value)); }} />
+      </Field>
+      <Field row label={t("channels.stream_timeout")} help={t("channels.stream_timeout_help")}>
+        <Select class="w-40" label={t("channels.stream_timeout")} value={String(props.channel.own_stream_timeout ?? AUTO)} options={[follow(), ...[...new Set([60, 180, 300, 600, 900, props.channel.own_stream_timeout ?? 180])].sort((a, b) => a - b).map((n) => ({ value: String(n), text: t("channels.seconds", { n }) }))]} onChange={(value) => { if (value) void set("stream_timeout", value === AUTO ? null : Number(value)); }} />
+      </Field>
       <Each of={FACES} key={(id) => id}>
         {(id) => (
           <Field row label={t("channels.convert_of", { name: protocolPill(id()).text })} help={t("channels.convert_help")}>

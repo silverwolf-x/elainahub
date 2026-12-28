@@ -153,6 +153,12 @@ function Routing() {
       </Row>
       <Limit field="sticky_minutes" title={t("settings.sticky")} note={t("settings.sticky_note")} options={[15, 30, 60, 240, 1440]} unit={(n) => t("settings.minutes", { n })} />
       <Limit field="quota_percent" title={t("settings.quota_limit")} note={t("settings.quota_limit_note")} options={[80, 90, 95, 100]} unit={(n) => n + "%"} />
+      <Row title={t("settings.first_timeout")} note={t("settings.first_timeout_note")}>
+        <Select class="w-32" label={t("settings.first_timeout")} value={String(state()!.first_timeout)} options={[...new Set([30, 60, 120, 240, state()!.first_timeout])].sort((a, b) => a - b).map((n) => ({ value: String(n), text: t("settings.seconds", { n }) }))} onChange={(value) => { if (value) void save({ "/server/first_timeout": Number(value) }, { "/server/first_timeout": state()!.first_timeout }); }} />
+      </Row>
+      <Row title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")}>
+        <Select class="w-32" label={t("settings.stream_timeout")} value={String(state()!.stream_timeout)} options={[...new Set([60, 180, 300, 600, 900, state()!.stream_timeout])].sort((a, b) => a - b).map((n) => ({ value: String(n), text: t("settings.seconds", { n }) }))} onChange={(value) => { if (value) void save({ "/server/stream_timeout": Number(value) }, { "/server/stream_timeout": state()!.stream_timeout }); }} />
+      </Row>
       <Row title={t("settings.retry_empty")} note={t("settings.retry_empty_note")}>
         <Switch label={t("settings.retry_empty")} on={state()!.retry_empty} onChange={(on) => void save({ "/server/retry_empty": on }, { "/server/retry_empty": !on })} />
       </Row>

@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { effect, signal, View, type ViewRef, windowSize } from "nsh";
-import { type Detail as Full, getRequest, type Row, say, why } from "../../api";
+import { type Detail as Full, getRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, IconButton, Label, Pill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, StreamPill, toast } from "../../ui";
 import { PluginViews } from "../plugins/Views";
@@ -80,9 +80,10 @@ export function Detail() {
           </Section>
           <Section title={t("requests.tries")} note={full().tries.length > 1 ? t("requests.tried_n", { n: full().tries.length }) : full().result === "ok" ? t("requests.first_try") : ""} ref={(view) => (places.tries = view)}>
             <Each of={full().tries} key={(one) => one.seq}>{(one) => (
-              <View class="h-8 flex-row items-center gap-2 border-b border-line"><Label text={String(one().seq)} size="xs" tone="muted" />
+              <View class="border-b border-line"><View class="h-8 flex-row items-center gap-2"><Label text={String(one().seq)} size="xs" tone="muted" />
                 <View class="w-14"><StateMark icon={one().status >= 200 && one().status < 400 ? "ok" : "bad"} tone={one().status >= 200 && one().status < 400 ? "green" : "red"} text={one().status ? String(one().status) : t("requests.no_reply")} /></View>
                 <Label grow text={[one().channel, one().account].filter(Boolean).join(" · ")} /><Pill text={say(one().why)} tip={t("requests.why_picked")} /><Amount kind="time" digits={1} int={3} value={one().duration_ms} /></View>
+                <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If></View>
             )}</Each>
             <Segments label={t("requests.split")} parts={full().result === "error" ? [{ key: "bad", size: 1, tone: "red" }] : full().ttft_ms == null ? [{ key: "all", size: 1, tone: "default" }] : [{ key: "wait", size: full().ttft_ms!, tone: "default" }, { key: "out", size: Math.max(0, full().duration_ms - full().ttft_ms!), tone: "blue" }]} />
             <Label size="xs" tone="muted" text={full().result === "error" ? t("requests.failed_after", { time: T.duration(full().duration_ms) }) : full().ttft_ms == null ? t("requests.whole", { time: T.duration(full().duration_ms) }) : t("requests.wait_out", { wait: T.duration(full().ttft_ms!), out: T.duration(Math.max(0, full().duration_ms - full().ttft_ms!)) })} />
@@ -104,4 +105,11 @@ export function Detail() {
       )}</If>
     </Drawer>
   );
+}
+
+/** 这次尝试走了 WebSocket，还是退回了 HTTP 和原因。 */
+function wsLine(one: Try) {
+  if (one.upstream_ws) return t("requests.ws_used");
+  const why = [t("requests.ws_cooling"), t("requests.ws_status"), t("requests.ws_connect"), t("requests.ws_timeout"), t("requests.ws_upgrade"), t("requests.ws_body")][one.ws_fallback - 1];
+  return [t("requests.ws_fallback", { why: why ?? String(one.ws_fallback) }), one.ws_error].filter(Boolean).join(" · ");
 }

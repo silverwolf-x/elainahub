@@ -136,7 +136,7 @@ export const columns = (count: () => number): Column<Row>[] => [
     second: (row) => (
       <View class="flex-row gap-0.75">
         <View class={SIZE.timed}><Timed icon="speed" label={t("requests.speed")} speed value={speedOf(row())} tone={T.level.speed(speedOf(row()) ?? 0)} /></View>
-        <Tap label={only("stream", row().stream ? "1" : "0", row().stream ? t("requests.stream") : t("requests.non_stream"))} onPress={() => toggle("stream", row().stream ? "1" : "0")}><View class="-ml-1.75"><StreamPill kind={row().stream ? "stream" : "sync"} /></View></Tap>
+        <Tap label={only("stream", row().stream ? "1" : "0", row().stream ? t("requests.stream") : t("requests.non_stream"))} onPress={() => toggle("stream", row().stream ? "1" : "0")}><View class="-ml-1.75"><StreamPill kind={row().upstream_ws ? "ws" : row().stream ? "stream" : "sync"} /></View></Tap>
       </View>
     ) },
   { key: "head", title: "", width: WIDTH.head, text: () => "", press: (row) => open(row.id, "head"), hint: () => t("requests.see_headers"), cell: () => <Icon name="headers" tone="muted" label={t("requests.headers")} /> },
