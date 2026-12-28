@@ -425,10 +425,19 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
         return accounts::secret(app, id, local, parse(&body)?).map(Answer::Key);
     }
     if let ("POST", ["panel"]) = (parts.method.as_str(), path) {
+        #[derive(Deserialize)]
+        struct Page {
+            open: String,
+        }
         // 手机口令不能动电脑上的窗口。
         let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
-        let act = app.panel.get().filter(|_| local).ok_or_else(|| Failure::missing("error.panel_missing"))?;
-        act(parse(&body)?).map_err(|e| Failure::internal(Said::new("error.panel_silent").with("detail", e.to_string())))?;
+        let open = app.panel.get().filter(|_| local).ok_or_else(|| Failure::missing("error.panel_missing"))?;
+        let Page { open: page } = parse(&body)?;
+        // 拼进网址交给系统打开，只收页名用得到的字符。
+        if !page.bytes().all(|b| b.is_ascii_alphanumeric() || b"/?=&_-".contains(&b)) {
+            return Err(query::invalid("open", page));
+        }
+        open(page).map_err(|e| Failure::internal(Said::new("error.panel_silent").with("detail", e.to_string())))?;
         return Ok(Answer::Json(json!({})));
     }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)

@@ -75,7 +75,7 @@ async function pull(by: UsageBy, from: number, to: number) {
 export function forget() { kept.clear(); }
 
 const bucket = (at: number, label: string): Bucket => ({ ...zero(), at, label, parts: new Map() });
-function sumOf(rows: UsageRow[], from: number, to: number) {
+export function sumOf(rows: UsageRow[], from: number, to: number) {
   const out = zero();
   for (const row of rows) { const at = Number(row.key); if (at >= from && at < to) add(out, row); }
   return out;

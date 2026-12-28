@@ -10,7 +10,7 @@ import { Heat, Legend, Trend } from "./board/Chart";
 import { type Bucket, buckets, cacheOf, days, dim, FAILURES, firstOf, forget, load, metric, METRICS, okRate, phase, previous, problem, range, tokensOf, toRequests, totals } from "./board/data";
 import { Quota } from "./board/Quota";
 import { Rank } from "./board/Rank";
-import { brandOf, marksOf } from "./channels/cells";
+import { brandOf, troubled } from "./channels/cells";
 import { channels, follow, load as loadChannels, loadPrints } from "./channels/state";
 import { PluginViews } from "./plugins/Views";
 
@@ -61,7 +61,7 @@ function numbers(): StatItem[] {
 
 /** 要处理的渠道，一行画得下几个就几个，其余的去渠道页看。 */
 function Todo() {
-  const list = () => channels().flatMap((channel) => { const mark = channel.enabled && marksOf(channel).find((one) => one.bad); return mark ? [{ id: channel.id, channel, mark }] : []; });
+  const list = () => troubled(channels());
   const room = () => (narrow() ? 2 : windowSize().width < 1100 ? 3 : 5);
   return (
     <If when={list().length}>

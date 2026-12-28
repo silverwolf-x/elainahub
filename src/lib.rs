@@ -59,16 +59,7 @@ pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
-/// 托盘面板的按钮，请求正文就是它：`{"open": 请求编号或 null}` 或 `"quit"`。
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelAction {
-    /// 打开管理页，可以直接到某个请求。
-    Open(Option<u64>),
-    Quit,
-}
-
-type PanelDo = Box<dyn Fn(PanelAction) -> std::io::Result<()> + Send + Sync>;
+type PanelDo = Box<dyn Fn(String) -> std::io::Result<()> + Send + Sync>;
 
 /// 错误和它的每一层原因。hyper 只在最里层写明为什么连不上。
 pub(crate) fn chain(error: &dyn std::error::Error) -> String {
@@ -570,15 +561,14 @@ impl Gateway {
         Ok(ticket)
     }
 
-    /// 在浏览器里打开管理页的地址，口令用一次就作废。给了请求编号就直接打开那一条。
-    pub fn open_url(&self, request: Option<u64>) -> Result<String, Said> {
-        let page = request.map(|id| format!("/requests/{id}")).unwrap_or_default();
-        Ok(format!("{}/#o={}{page}", self.address(), self.ticket()?))
+    /// 在浏览器里打开管理页的地址，口令用一次就作废。`page` 是地址里 `#/` 后面那段，空的是首页。
+    pub fn open_url(&self, page: &str) -> Result<String, Said> {
+        Ok(format!("{}/#o={}/{page}", self.address(), self.ticket()?))
     }
 
-    /// 托盘面板里按了按钮时调用 `act`。它在工作线程上跑，不能等。只有第一次登记有效。
-    pub fn on_panel(&self, act: impl Fn(PanelAction) -> std::io::Result<()> + Send + Sync + 'static) {
-        self.app.panel.get_or_init(|| Box::new(act));
+    /// 托盘面板要在浏览器里打开一页时调用 `open`，给的是页名。它在工作线程上跑，不能等。只有第一次登记有效。
+    pub fn on_panel(&self, open: impl Fn(String) -> std::io::Result<()> + Send + Sync + 'static) {
+        self.app.panel.get_or_init(|| Box::new(open));
     }
 
     /// 插件要弹系统通知时调用 `show`，给标题和正文，密钥已遮住。它在写线程上跑，不能等。只有第一次登记有效。

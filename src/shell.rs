@@ -1,6 +1,6 @@
 //! 托盘图标、菜单、通知和单实例。面板是单独的程序（ui/Tray.tsx），这里只管启动和收起它。
 use elainahub::said::{self, Said};
-use elainahub::{Gateway, PanelAction, wide};
+use elainahub::{Gateway, wide};
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -44,8 +44,8 @@ const RUN_NAME: PCWSTR = w!("elainahub");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 /// `App::notes` has something to show.
 const NOTE_MESSAGE: u32 = WM_APP + 2;
-/// 面板里按了什么：菜单的编号，和请求编号（0 是没有）。
-const ACTION_MESSAGE: u32 = WM_APP + 3;
+/// `App::pages` has something to open.
+const PAGE_MESSAGE: u32 = WM_APP + 3;
 /// 面板退出了：进程号和退出码。
 const EXIT_MESSAGE: u32 = WM_APP + 4;
 const TRAY_ID: u32 = 1;
@@ -244,6 +244,8 @@ struct App {
     closing: Cell<bool>,
     /// Title and text of the notifications plugins asked for.
     notes: mpsc::Receiver<(String, String)>,
+    /// 面板要打开的页。
+    pages: mpsc::Receiver<String>,
 }
 
 /// Cuts what does not fit, between characters, and keeps the closing zero.
@@ -282,7 +284,7 @@ impl App {
         self.hide();
         if let Err(why) = self.open_panel() {
             self.warn(Said::new("notice.panel_unopened").with("detail", why));
-            self.open_page(None);
+            self.open_page("");
         }
     }
 
@@ -360,8 +362,8 @@ impl App {
         Ok((at.x * 96 / dpi, at.y * 96 / dpi))
     }
 
-    fn open_page(&self, request: Option<u64>) {
-        let url = self.gateway.borrow().as_ref().map(|gateway| gateway.open_url(request));
+    fn open_page(&self, page: &str) {
+        let url = self.gateway.borrow().as_ref().map(|gateway| gateway.open_url(page));
         if let Some(Err(why)) = url.map(|url| browse(self.hwnd, &url?)) {
             message_box(&self.text(&why));
         }
@@ -444,7 +446,7 @@ impl App {
             }
         })();
         match chosen {
-            Ok(MENU_OPEN) => self.open_page(None),
+            Ok(MENU_OPEN) => self.open_page(""),
             Ok(MENU_AUTOSTART) => self.toggle_autostart(),
             Ok(MENU_QUIT) => self.destroy(),
             Ok(_) => {}
@@ -457,11 +459,11 @@ impl App {
         match message {
             // 窗口从来不显示，只有别的程序会发。
             WM_CLOSE => {}
-            ACTION_MESSAGE => match wparam as i32 {
-                MENU_OPEN => self.open_page(u64::try_from(lparam).ok().filter(|id| *id != 0)),
-                MENU_QUIT => self.destroy(),
-                _ => {}
-            },
+            PAGE_MESSAGE => {
+                while let Ok(page) = self.pages.try_recv() {
+                    self.open_page(&page);
+                }
+            }
             EXIT_MESSAGE => {
                 // 我们自己关上的已经不在这里了。
                 if self.panel.borrow().as_ref().is_some_and(|panel| panel.process as usize == wparam) {
@@ -529,7 +531,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 /// Runs the tray until the user quits, then shuts the gateway down. `quiet` keeps the panel closed at first.
 pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool) -> Result<(), Said> {
     let (tell, notes) = mpsc::channel();
-    let app = match create(instance, autostart, notes) {
+    let (open, pages) = mpsc::channel();
+    let app = match create(instance, autostart, notes, pages) {
         Ok(app) => app,
         Err(e) => {
             gateway.shutdown();
@@ -542,13 +545,10 @@ pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool
         let _ = tell.send((title, text));
         unsafe { PostMessageW(window as HWND, NOTE_MESSAGE, 0, 0) };
     });
-    // 交给窗口去做：这里是处理请求的线程，退出要等它回完。
-    gateway.on_panel(move |action| {
-        let (what, id) = match action {
-            PanelAction::Open(id) => (MENU_OPEN, id.unwrap_or_default()),
-            PanelAction::Quit => (MENU_QUIT, 0),
-        };
-        check(unsafe { PostMessageW(window as HWND, ACTION_MESSAGE, what as usize, id as isize) })
+    // 交给窗口去做：这里是处理请求的线程。窗口没了，下面的通知也会报错。
+    gateway.on_panel(move |page| {
+        let _ = open.send(page);
+        check(unsafe { PostMessageW(window as HWND, PAGE_MESSAGE, 0, 0) })
     });
     *app.gateway.borrow_mut() = Some(gateway);
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
@@ -570,7 +570,12 @@ pub fn run(gateway: Gateway, instance: &Instance, autostart: String, quiet: bool
     result
 }
 
-fn create(instance: &Instance, autostart: String, notes: mpsc::Receiver<(String, String)>) -> Result<Rc<App>, Said> {
+fn create(
+    instance: &Instance,
+    autostart: String,
+    notes: mpsc::Receiver<(String, String)>,
+    pages: mpsc::Receiver<String>,
+) -> Result<Rc<App>, Said> {
     let failed = |e: io::Error| Said::new("tray.start.window").with("detail", e.to_string());
     unsafe {
         // ShellExecuteW 可能要用 COM。
@@ -606,6 +611,7 @@ fn create(instance: &Instance, autostart: String, notes: mpsc::Receiver<(String,
             hidden: Cell::new(None),
             closing: Cell::new(false),
             notes,
+            pages,
         }))
     }
 }
