@@ -3,6 +3,9 @@
 //! 选路时只查一份避开名单，O(候选数 × 名单长度)；其余都在写日志的线程和后台。
 mod answer;
 mod rules;
+// 和 ft-model-check 用同一个判断，两边的结论才一致。
+#[path = "../../ft-model-check/src/same.rs"]
+mod same;
 mod state;
 
 use std::collections::BTreeMap;
@@ -14,6 +17,7 @@ use elaina_plugin::{
 use serde_json::{Value as Json, json};
 
 use rules::{Found, MODEL};
+use same::same_model;
 use state::{Account, Event, Pace, State, hours};
 
 const VERSION: u32 = 1;
@@ -98,17 +102,6 @@ fn save(id: u32, a: &Account, now: i64, out: &Out) {
             now.into(),
         ],
     );
-}
-
-/// 只忽略大小写、路由前缀和日期后缀。认错了也只是多测一轮。
-fn same_model(a: &str, b: &str) -> bool {
-    let bare = |name: &str| name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    let (a, b) = (bare(a), bare(b));
-    let dated = |long: &str, short: &str| {
-        let rest = long.strip_prefix(short).and_then(|rest| rest.strip_prefix('-'));
-        rest.is_some_and(|rest| rest.len() >= 4 && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
-    };
-    a == b || dated(&a, &b) || dated(&b, &a)
 }
 
 /// 这次尝试里的被动信号：种类和说明。
@@ -403,7 +396,8 @@ impl Guard {
                     let known = name.as_str().filter(|n| *n != "both").and_then(methods);
                     all.extend(known.ok_or_else(|| format!("没有检测方法 {name}，只有 audio 和 top_p"))?);
                 }
-                all.dedup();
+                let mut seen = std::collections::BTreeSet::new();
+                all.retain(|method| seen.insert(*method));
                 all
             }
         };

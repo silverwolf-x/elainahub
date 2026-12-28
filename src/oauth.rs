@@ -422,27 +422,31 @@ fn beside_usage(tail: &str) -> String {
     format!("{}/{tail}", usage.strip_suffix("/usage").unwrap_or(usage))
 }
 
-async fn get_json(client: &HttpClient, url: &str, headers: HeaderMap) -> Option<Value> {
-    let reply = call(client, Method::GET, url, headers, String::new()).await.ok()?;
+async fn get_json(client: &HttpClient, url: &str, headers: HeaderMap) -> Result<Value, String> {
+    let reply = call(client, Method::GET, url, headers, String::new()).await.map_err(|e| e.text())?;
     if reply.status != 200 {
-        return None;
+        return Err(describe(reply.status, &error_code(&reply.body)));
     }
-    serde_json::from_slice(&reply.body).ok()
+    serde_json::from_slice(&reply.body).map_err(|e| format!("回复看不懂：{e}"))
 }
 
-/// 订阅到期时间。只用来显示，查不到就是空。
-pub(crate) async fn subscription(client: &HttpClient, headers: HeaderMap, account: &str) -> Option<i64> {
+/// 订阅到期时间，只用来显示。`Ok(None)` 是上游说没有。
+pub(crate) async fn subscription(client: &HttpClient, headers: HeaderMap, account: &str) -> Result<Option<i64>, String> {
     let usage = &endpoints().codex.usage;
-    let base = usage.strip_suffix("/wham/usage").or_else(|| usage.strip_suffix("/usage"))?;
+    let base = usage.strip_suffix("/wham/usage").or_else(|| usage.strip_suffix("/usage"));
+    let base = base.ok_or("用量接口地址不对")?;
     let url = format!("{base}/subscriptions?account_id={}", utf8_percent_encode(account, PLAIN));
-    crate::rules::date_ms(get_json(client, &url, headers).await?["active_until"].as_str()?)
+    let body = get_json(client, &url, headers).await?;
+    let until = body["active_until"].as_str();
+    until.map(|text| crate::rules::date_ms(text).ok_or_else(|| "到期时间看不懂".to_owned())).transpose()
 }
 
-pub(crate) async fn reset_credits(client: &HttpClient, headers: HeaderMap) -> Option<ResetCredits> {
+pub(crate) async fn reset_credits(client: &HttpClient, headers: HeaderMap) -> Result<ResetCredits, String> {
     let body = get_json(client, &beside_usage("rate-limit-reset-credits"), headers).await?;
     let credits = body["credits"].as_array().into_iter().flatten();
     let expires = credits.filter_map(|c| crate::rules::date_ms(c["expires_at"].as_str()?));
-    Some(ResetCredits { available: body["available_count"].as_u64()?, expires_ms: expires.min() })
+    let available = body["available_count"].as_u64().ok_or("回复里没有剩余张数")?;
+    Ok(ResetCredits { available, expires_ms: expires.min() })
 }
 
 /// 用掉一张重置券。不重试：没收到回复时不知道用没用掉。

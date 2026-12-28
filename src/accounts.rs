@@ -250,6 +250,8 @@ struct State {
     usage_error: String,
     plan_expires_ms: Option<i64>,
     reset_credits: Option<ResetCredits>,
+    /// 上面两项没查到的原因。没查到时保留旧值。
+    extras_error: String,
     /// `requests` 和 `errors` 属于哪一天（UTC）。
     day: i64,
     requests: u64,
@@ -341,6 +343,7 @@ impl Account {
             (state.usage_checked_ms, state.usage_failed) = (old.usage_checked_ms, old.usage_failed);
             state.usage_error.clone_from(&old.usage_error);
             (state.plan_expires_ms, state.reset_credits) = (old.plan_expires_ms, old.reset_credits);
+            state.extras_error.clone_from(&old.extras_error);
         }
         state.token.obtained_ms = now_ms();
         let expires_ms = match &secret {
@@ -409,14 +412,6 @@ impl Account {
         state.stopped_as = Some((cause, at_ms));
         drop(state);
         self.stopped.store(true, Relaxed);
-    }
-
-    fn revive(&self) {
-        let broken = self.headers().is_err();
-        let mut state = self.state();
-        state.stopped = None;
-        state.refused = 0;
-        self.stopped.store(broken, Relaxed);
     }
 
     fn key<'a>(&self, job: &Job<'a>, scope: Scope) -> Key<'a> {
@@ -554,6 +549,7 @@ impl Account {
         if s.bad_quota > 0 {
             notice.push_str(&format!("上游的额度头有 {} 处读不懂。", s.bad_quota));
         }
+        notice.push_str(&s.extras_error);
         let (key_tail, email, plan, token_expires_at_ms) = match &live.secret {
             Some(Secret::ApiKey(key)) => (key_tail(key), String::new(), String::new(), None),
             Some(Secret::OAuth(t)) => {
@@ -934,7 +930,7 @@ impl Pool {
             auth.apply(Protocol::Messages, &mut headers);
             match oauth::usage(&client, a.kind, headers).await {
                 Ok(windows) => {
-                    a.revive();
+                    self.0.revive(&a);
                     a.windows(windows, 0, now_ms());
                     if a.kind == AccountKind::Codex {
                         self.codex_extras(&a, &client).await;
@@ -950,19 +946,34 @@ impl Pool {
         }
     }
 
-    /// 订阅到期和重置券。查不到记为空。
+    /// 订阅到期和重置券。查不到的保留旧值，原因显示在账号的提醒里。
     async fn codex_extras(&self, a: &Arc<Account>, client: &HttpClient) {
         let subject = match &read(&a.live).secret {
             Some(Secret::OAuth(t)) => t.subject.clone(),
             _ => return,
         };
-        let Ok(auth) = self.auth(a).await else { return };
+        let auth = match self.auth(a).await {
+            Ok(auth) => auth,
+            Err(why) => {
+                a.state().extras_error = self.0.secrets.mask(format!("订阅和重置券没查到：{why}。"));
+                return;
+            }
+        };
         let mut headers = HeaderMap::new();
         auth.apply(Protocol::Messages, &mut headers);
         let (expires, credits) =
             tokio::join!(oauth::subscription(client, headers.clone(), &subject), oauth::reset_credits(client, headers));
+        let mut failed = String::new();
         let mut state = a.state();
-        (state.plan_expires_ms, state.reset_credits) = (expires, credits);
+        match expires {
+            Ok(expires) => state.plan_expires_ms = expires,
+            Err(why) => failed = format!("订阅到期时间没查到：{why}。"),
+        }
+        match credits {
+            Ok(credits) => state.reset_credits = Some(credits),
+            Err(why) => failed.push_str(&format!("重置券没查到：{why}。")),
+        }
+        state.extras_error = self.0.secrets.mask(failed);
     }
 
     /// 用户确认后用掉一张重置券，然后马上查用量。
@@ -1041,7 +1052,7 @@ impl Pool {
         let job = Job { model, op: elaina_plugin::operation::GENERATE, login: 0 };
         let headers = HeaderMap::new();
         if reply.ok() {
-            a.revive();
+            self.0.revive(a);
             self.succeed(a, &gate, &job, &headers);
         } else if matches!(reply.status, 401 | 402 | 403 | 429) {
             let now_ms = now_ms();
@@ -1140,8 +1151,7 @@ impl Pool {
         let Some(account) = self.get(id) else { return };
         account.cooling.reset(|key| self.0.save_cooldown(Owner::Account(&account), key, 0, 0));
         account.retry_ms.store(0, Relaxed);
-        account.revive();
-        self.0.save_stopped(&account);
+        self.0.revive(&account);
         for gate in lock(&self.0.gates).get(&account.channel).into_iter().flatten() {
             gate.cooling.reset(|key| self.0.save_cooldown(Owner::Gate(gate), key, 0, 0));
         }
