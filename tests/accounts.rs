@@ -117,7 +117,6 @@ fn many_requests_refresh_once_and_save_first() {
         own_first_timeout: None,
         own_strategy: None,
         own_sticky: None,
-        convert: BTreeMap::new(),
         proxy: String::new(),
         allow_private: false,
         aliases: BTreeMap::new(),

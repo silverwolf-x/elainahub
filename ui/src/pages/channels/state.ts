@@ -86,11 +86,9 @@ export interface Edit { channel: number; account?: number; name: string; value: 
 const at = (one: Edit) => (one.account === undefined ? pointer("upstream", String(one.channel), ...one.name.split("/")) : pointer("upstream", String(one.channel), "account", String(one.account), one.name));
 /** 渠道可以跟全局的几项：own_ 开头的是自己写的值，没写是 null。 */
 const follows = (one: Edit) => one.account === undefined && ["strategy", "sticky", "first_timeout", "stream_timeout"].includes(one.name);
-/** 写 null 是从配置里删掉。眼前的值里，转换表删掉就是空表。 */
-const shownAs = (one: Edit) => (one.name === "convert" && one.value === null ? {} : one.value);
 function show(edits: Edit[]) {
   // 跟全局的项写回空值时，生效值等重读。
-  const fields = (one: Edit): [string, unknown][] => (!follows(one) ? [[one.name, shownAs(one)]] : one.value === null ? [[`own_${one.name}`, null]] : [[`own_${one.name}`, one.value], [one.name, one.value]]);
+  const fields = (one: Edit): [string, unknown][] => (!follows(one) ? [[one.name, one.value]] : one.value === null ? [[`own_${one.name}`, null]] : [[`own_${one.name}`, one.value], [one.name, one.value]]);
   const patch = <R extends object>(row: R, mine: Edit[]) => (mine.length ? Object.assign({ ...row }, Object.fromEntries(mine.flatMap(fields))) : row);
   channels.update((all) => all.map((channel) => {
     const mine = edits.filter((one) => one.channel === channel.id);

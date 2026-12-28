@@ -309,8 +309,7 @@ export interface Discovery { base_url: string; vendor: string; endpoints: Endpoi
 export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
 export interface Channel {
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
-  own_strategy: Strategy | null; own_sticky: boolean | null; convert: Partial<Record<Protocol, Protocol | "off" | null>>;
-  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
+  own_strategy: Strategy | null; own_sticky: boolean | null;  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   websocket: boolean;
   own_stream_timeout: number | null;
   own_first_timeout: number | null;

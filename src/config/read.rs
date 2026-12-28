@@ -297,7 +297,6 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "websocket",
         "stream_timeout",
         "first_timeout",
-        "convert",
         "proxy",
         "allow_private",
         "aliases",
@@ -332,6 +331,15 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
     for (name, url) in node.map("endpoints")? {
         let protocol: Protocol = serde_json::from_value(name.as_str().into())
             .map_err(|_| node.wrong("endpoints", Said::new("config.protocol_unknown").with("name", name.as_str())))?;
+        let mut manual = |endpoint: Endpoint| match discovery.endpoints.iter_mut().find(|e| e.protocol == protocol) {
+            Some(old) => *old = endpoint,
+            None => discovery.endpoints.push(endpoint),
+        };
+        let reason = Said::new("detect.manual");
+        if url == "off" {
+            manual(Endpoint { protocol, status: Availability::No, prefix: String::new(), reason, manual: true });
+            continue;
+        }
         let bad = |why: Said| Said::new("config.endpoint_invalid").with("name", name.as_str()).with("why", why);
         // 结尾的 `/` 表示原样使用，整理时会去掉，这里补回来。
         let raw = url.ends_with('/');
@@ -339,17 +347,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         if raw {
             url.push('/');
         }
-        let endpoint = Endpoint {
-            protocol,
-            status: Availability::Yes,
-            prefix: prefix(protocol, &url),
-            reason: Said::new("detect.manual"),
-            manual: true,
-        };
-        match discovery.endpoints.iter_mut().find(|e| e.protocol == protocol) {
-            Some(old) => *old = endpoint,
-            None => discovery.endpoints.push(endpoint),
-        }
+        manual(Endpoint { protocol, status: Availability::Yes, prefix: prefix(protocol, &url), reason, manual: true });
         if base_url.is_empty() {
             base_url = discover::normalize(&url).map_err(|why| node.wrong("endpoints", bad(why)))?.0;
         }
@@ -370,15 +368,6 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         0 => None,
         seconds => Some(seconds),
     };
-    let mut convert = BTreeMap::new();
-    for (from, to) in node.map("convert")? {
-        let protocol = |name: &str| {
-            serde_json::from_value::<Protocol>(name.into())
-                .map_err(|_| node.wrong("convert", Said::new("config.protocol_unknown").with("name", name)))
-        };
-        let target = if to == "off" { None } else { Some(protocol(&to)?) };
-        convert.insert(protocol(&from)?, target);
-    }
     Ok(Channel {
         id,
         name: node.required("name")?,
@@ -393,7 +382,6 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         own_stream_timeout,
         first_timeout: own_first_timeout.unwrap_or(usual.first_timeout),
         own_first_timeout,
-        convert,
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
         aliases: node.map("aliases")?,
