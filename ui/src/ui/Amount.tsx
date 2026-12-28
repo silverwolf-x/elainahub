@@ -12,7 +12,7 @@ export function Amount(props: { kind: AmountKind; value: number | null | undefin
       <Text class={`text-right text-sm tabular-nums ${props.strong ? "font-semibold" : ""} ${TEXT[now() ? props.tone ?? "default" : "faint"]}`}>
         <If when={now()?.sign}><Text class="font-normal text-muted-foreground">{now()!.sign}</Text></If>{now() ? now()!.int + now()!.frac : "–"}
       </Text>
-      <If when={now()?.unit}><Text class={`text-sm text-muted-foreground ${props.kind === "tokens" ? "w-3.5" : "pl-0.5"}`}>{now()?.unit ?? ""}</Text></If>
+      <If when={now()?.unit}><Text class={`text-sm text-muted-foreground ${props.kind === "tokens" ? "w-3.5" : "pl-0.5 text-right"}`}>{now()?.unit ?? ""}</Text></If>
     </View>
   );
 }

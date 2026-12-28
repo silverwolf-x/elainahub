@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { cleanup, computed, effect, signal, Text, untracked, View, windowSize } from "nsh";
 import { firstOf, getState, getValues, listen, online, rateOf } from "../api";
 import * as T from "../text";
-import { setQuery } from "../shell/routes";
+import { route, setQuery } from "../shell/routes";
 import { Bar, Button, Client, ColumnPicker, complain, createLayout, DataTable, Empty, FilterChip, Icon, IconButton, Label, Mini, type Option, Popup, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap } from "../ui";
 import { card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
@@ -123,7 +123,7 @@ function More() {
 function Filters() {
   return (
     <View class="flex-row flex-wrap items-center gap-2">
-      <SearchField class={narrow() ? "min-w-0 flex-1" : "w-70"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => setQuery({ ...query(), q }, "replace")} />
+      <SearchField class={narrow() ? "min-w-0 flex-1" : "min-w-44 max-w-70 flex-1"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => setQuery({ ...query(), q }, "replace")} />
       <If when={!narrow()}><Each of={[...PICKS]} key={(kind) => kind}>{(kind) => <Select class="w-34" filter clearable searchable={options(kind()).length > 8} label={NAMES[kind()]} value={query()[kind()] || null} options={options(kind())} onChange={(value) => pick(kind(), value)} />}</Each></If>
       <More />
       <If when={active().length || query().q}><Button size="sm" variant="ghost" text={t("requests.clear")} onPress={clear} /></If>
@@ -154,6 +154,10 @@ function Foot() {
 export function Requests() {
   const offset = signal(0);
   void learnOptions();
+  // 地址里带编号（托盘面板点过来的）就打开那一条；关掉或换了一条，编号也从地址里去掉。
+  const linked = computed(() => Number(route().args[0]) || 0);
+  effect(() => { const id = linked(); if (id) untracked(() => open(id)); });
+  effect(() => { const id = opened()?.id; untracked(() => { if (linked() && linked() !== id) setQuery(query(), "replace", []); }); });
   effect(() => { void query(); untracked(() => void reload()); });
   effect(() => { filtered(); untracked(() => void sum()); });
   effect(() => {

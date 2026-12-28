@@ -111,7 +111,7 @@ export const columns: Column<Row>[] = [
         <Each of={tagsOf(row())} key={(one) => one.text}>{(one) => <Pill text={one().text} tip={one().tip} />}</Each>
       </View>
     ) },
-  { key: "protocol", get title() { return t("common.api"); }, width: 100, pills: (row) => [{ ...protocolPill(row.protocol), text: protocolName(row.protocol) }],
+  { key: "protocol", get title() { return t("common.api"); }, width: 96, pills: (row) => [{ ...protocolPill(row.protocol), text: protocolName(row.protocol) }],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => (
       <View class="flex-row items-center gap-1.5">
@@ -128,10 +128,10 @@ export const columns: Column<Row>[] = [
     // 还没回完的只知道收了多少字节。
     amount: undefined, align: "end", cell: (row) => <If when={row().flying ? row().bytes : undefined} else={<Amount kind="count" value={used(row()) ? row().usage.output : null} />}>{(bytes) => { const size = () => `${Math.ceil(bytes() / 1024)} KB`; return <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />; }}</If> }),
   usage("cache_write", () => t("common.cache_write"), "cacheWrite", 92, (row) => row.usage.cache_write, { hidden: true }),
-  { key: "cache_rate", get title() { return t("common.cache_rate"); }, icon: "cache", width: 74, sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_usage"),
+  { key: "cache_rate", get title() { return t("common.cache_rate"); }, icon: "cache", width: 78, sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_usage"),
     amount: { kind: "percent", value: (row) => rateOf(row.usage) } },
   { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, icon: "cost", width: 88, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
-  { key: "duration", get title() { return t("requests.duration"); }, icon: "duration", width: 80, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
+  { key: "duration", get title() { return t("requests.duration"); }, icon: "duration", width: 84, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
   { key: "ttft", get title() { return t("common.ttft"); }, icon: "firstToken", width: 74, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
