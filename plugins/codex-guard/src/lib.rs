@@ -258,7 +258,7 @@ impl Guard {
         };
         let names: Vec<&str> = run.done.iter().map(|(name, _)| *name).collect();
         let seen = run.done.iter().map(|(_, found)| found.model.as_str()).find(|m| !m.is_empty());
-        let score = (!sure.is_empty()).then(|| hits as f64 / sure.len() as f64);
+        let score = (!sure.is_empty()).then_some(hits as f64 / sure.len() as f64);
         account.checked_ms = now;
         // 没测成的原因跟着这次结果走：状态不变时页面靠它说明。
         let failed = run.done.iter().find(|(_, f)| f.state == "failed").map(|(_, f)| f.detail.as_str());
