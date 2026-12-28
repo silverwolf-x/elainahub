@@ -1,9 +1,14 @@
-import { createMotion, type JSX, Text, View } from "nsh";
+import { cleanup, createMotion, type JSX, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { IconButton } from "./Button";
 
+/** 操作条露着几个。提示条靠它抬高，免得盖住按钮。 */
+export const floating = signal(0);
+
 function Panel(props: { n: number; onClear: () => void; children?: JSX.Element }) {
   const come = createMotion({ enter: { duration: 140, keyframes: { opacity: [0, 1], translateY: [8, 0] } } });
+  floating.update((n) => n + 1);
+  cleanup(() => floating.update((n) => n - 1));
   return (
     <View role="toolbar" accessibilityLabel={t("common.selected", { n: props.n })} style={come.style} class="absolute bottom-4 max-w-full flex-row flex-wrap items-center gap-1 self-center rounded-xl border border-border bg-popover px-2 py-1.5 shadow-xl">
       <Text class="px-2 text-sm font-semibold tabular-nums text-foreground">{t("common.selected", { n: props.n })}</Text>

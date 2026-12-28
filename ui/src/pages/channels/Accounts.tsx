@@ -65,12 +65,12 @@ export function Accounts(props: { channel: Channel }) {
     const name = () => T.accountName(one());
     const key = () => keyOf(props.channel.id, row.id);
     const many = () => list().length > 1;
-    const mark = drop.mark(`a${row.id}`);
+    const mark = drop.mark(() => `a${row.id}`);
     const title = () => (
       <View class={`min-w-0 flex-1 gap-0.5 ${one().enabled ? "" : "opacity-50"}`}>
         <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><If when={one().plan}><Pill text={one().plan} /></If><PrintIcon print={prints().get(row.id)} run={key()} /></View>
         <View class="h-4 min-w-0 flex-row items-center gap-2 overflow-hidden">
-          <Mini icon={one().kind === "api_key" ? "key" : one().kind === "client_login" ? "client" : "login"} text={one().key_tail && one().label ? `…${one().key_tail}` : undefined} tip={T.KIND[one().kind]} />
+          <Mini icon={one().kind === "api_key" ? "key" : one().kind === "client_login" ? "client" : "login"} text={one().key_tail && one().label ? `…${one().key_tail}` : T.KIND[one().kind]} tip={T.KIND[one().kind]} />
           <If when={one().balance?.rate != null && one().balance!.rate !== 1}><Mini icon="ratio" text={`×${one().balance!.rate}`} tip={t("channels.multiplier")} /></If>
           <If when={one().inflight}><Mini icon="stream" tone="blue" text={String(one().inflight)} tip={t("channels.inflight", { n: one().inflight })} /></If>
           <Label size="xs" tone="muted" text={one().note || (one().label ? one().email : "")} />
@@ -115,7 +115,7 @@ export function Accounts(props: { channel: Channel }) {
   }
   /** 组头和最下面那行，都能放。 */
   function GroupRow(row: { id: string }) {
-    const mark = drop.mark(row.id);
+    const mark = drop.mark(() => row.id);
     const mine = () => groups().find(([priority]) => `g${priority}` === row.id)?.[1].length ?? 0;
     return (
       <View onDragOver={(e) => drop.over(row.id, e)} onDragLeave={() => drop.leave(row.id)} onDrop={(e) => drop.drop(row.id, e)} class={`h-8 flex-row items-center gap-2 px-4 ${row.id === NEW ? "" : "border-b border-line bg-head"} ${mark() ? "bg-brand-soft" : ""}`}>
@@ -149,7 +149,7 @@ export function Accounts(props: { channel: Channel }) {
         <If when={shown().length} else={<Empty title={t("common.no_match")} />}>
           <View style={{ height: height() }}>
             <List each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 92 : 52} accessibilityLabel={t("channels.accounts")} class="flex-1">
-              {(row) => (row()[0] === "a" ? <AccountRow id={Number(row().slice(1))} /> : <GroupRow id={row()} />)}
+              {(row) => { const account = computed(() => row()[0] === "a"); return <If when={account()} else={<GroupRow id={row()} />}><AccountRow id={Number(row().slice(1))} /></If>; }}
             </List>
           </View>
         </If>

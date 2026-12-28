@@ -4,7 +4,7 @@ import { type Channel, rediscover, type Strategy } from "../../api";
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, Button, Checkbox, createDrop, Dialog, Dots, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, move, moveTo, PressArea, Protocols, SearchField, Select, Switch, TextField, toast } from "../../ui";
-import { brandOf, Fleet, Gauge, host, Left, lowOf, marksOf, Money, PrintIcon, printOf, protocolsOf, StateMini, STRATEGY, usable, windowName, windowsOf } from "./cells";
+import { brandOf, Fleet, Gauge, host, Left, lowOf, marksOf, Money, PrintIcon, printOf, protocolsOf, pursesOf, StateMini, STRATEGY, usable, windowName, windowsOf } from "./cells";
 import { accountById, arrange, busy, byId, channels, type Edit, load, prints, recentOf, removeAccounts, removeChannels, run, save, today } from "./state";
 import { keyOf, test, testable, testAll, testing } from "./test";
 
@@ -123,11 +123,11 @@ function ChannelRow(props: { id: number }) {
   // 别的渠道变了，这里取到的还是同一个对象，下面就都不重算。
   const one = computed(() => (last = byId().get(props.id) ?? last));
   const at = computed(() => channels().findIndex((channel) => channel.id === props.id) + 1);
-  const mark = drop.mark(props.id);
+  const mark = drop.mark(() => props.id);
   const usage = computed(() => usageOf(props.id));
   const box = () => <Checkbox focusable={false} label={t("common.select_name", { name: one().name })} on={picked().has(props.id)} onChange={() => picked.update((set) => toggle(set, props.id))} />;
   const grip = () => <Grip value={props.id} label={t("channels.drag")} preview={carried(props.id).length > 1 ? t("common.selected", { n: carried(props.id).length }) : one().name} />;
-  const title = () => <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={one().name} tip={one().name} /><PrintIcon print={printOf(one())} run={keyOf(props.id)} /></View>;
+  const title = () => <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={one().name} tip={one().name} /><PrintIcon print={printOf(one())} bad={false} run={keyOf(props.id)} /></View>;
   return (
     <View focusable accessibilityLabel={`${at()} ${one().name}`} onFocusIn={() => cursor.set(props.id)} onPress={() => go("channels", String(props.id))}
       onDragOver={(e) => drop.over(props.id, e)} onDragLeave={() => drop.leave(props.id)} onDrop={(e) => drop.drop(props.id, e)}>
@@ -151,13 +151,14 @@ function ChannelRow(props: { id: number }) {
             <View class={`min-w-0 flex-1 gap-0.5 ${one().enabled ? "" : "opacity-50"}`}>{title()}<Notes channel={one()} /></View>
             <Tools channel={one()} />
           </View>
-          <View class="flex-row flex-wrap items-center gap-x-4 gap-y-2 pl-13">
-            <Protocols compact ws={one().websocket} list={protocolsOf(one())} />
-            <If when={one().accounts.length}><View class="w-24"><Accounts channel={one()} /></View></If>
-            <Each of={windowsOf(one().accounts).slice(0, 3)} key={(label) => label}>{(label) => <View class="w-16"><Label size="xs" tone="muted" text={windowName(label())} /><Gauge accounts={one().accounts} label={label()} /></View>}</Each>
-            <Left accounts={one().accounts} />
-            <View class="flex-1" /><Today usd={usage()?.cost_usd} n={usage()?.requests} />
-          </View>
+          <View class="flex-row items-center justify-between gap-4 pl-13"><Protocols compact ws={one().websocket} list={protocolsOf(one())} /><Today usd={usage()?.cost_usd} n={usage()?.requests} /></View>
+          <If when={one().accounts.length}>
+            <View class="flex-row items-end gap-4 pl-13">
+              <View class="w-16"><Accounts channel={one()} /></View>
+              <Each of={windowsOf(one().accounts).slice(0, 3)} key={(label) => label}>{(label) => <View class="min-w-0 max-w-28 flex-1"><Label size="xs" tone="muted" text={windowName(label())} /><Gauge accounts={one().accounts} label={label()} /></View>}</Each>
+              <If when={pursesOf(one().accounts).length}><View class="flex-1 items-end"><Left accounts={one().accounts} /></View></If>
+            </View>
+          </If>
         </View>
       </If>
       <DropLine at={mark()} />
@@ -180,14 +181,14 @@ function AccountRow(props: { id: number }) {
   const name = () => (
     <View class={`min-w-0 flex-1 flex-row items-center gap-1.5 ${one().enabled ? "" : "opacity-50"}`}>
       <Label text={T.accountName(one())} tip={T.accountName(one())} /><PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} />
-      <If when={one().plan}><Label size="xs" tone="purple" text={one().plan} /></If>
+      <If when={one().plan}><Text class="shrink-0 text-xs text-muted-foreground">{one().plan}</Text></If>
     </View>
   );
   return (
     <If when={cards()} else={
       <View class="h-11 flex-row items-center border-b border-line bg-background px-4" style={{ gap: span().space }}>
-        <View class="w-4" /><View class="w-4" /><View class="w-5" /><View class="w-4.5" />
-        {name()}
+        <View class="w-4" /><View class="w-4" /><View class="w-5" />
+        <View class="min-w-0 flex-1 flex-row pl-6.5">{name()}</View>
         <View style={{ width: span().api }}><StateMini account={one()} /></View>
         <View class="items-start" style={{ width: span().accounts }}><Mini icon="priority" text={String(one().priority)} tip={t("channels.priority_help")} /></View>
         <If when={labels().length}><View class="flex-row" style={{ width: gauges(), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <View style={{ width: span().gauge }}><Gauge accounts={[one()]} label={label()} /></View>}</Each></View></If>
@@ -249,7 +250,7 @@ function Tabs() {
 }
 const Filters = () => (
   <View class="shrink-0 flex-row flex-wrap items-center gap-2">
-    <SearchField class={narrow() ? "w-full" : "w-60"} value={query()} placeholder={t("channels.search")} onChange={query.set} />
+    <SearchField class={narrow() ? "w-full" : "w-72"} value={query()} placeholder={t("channels.search")} onChange={query.set} />
     <Select class={narrow() ? "w-full" : "w-44"} filter clearable label={t("common.api")} value={face()} options={FACES} onChange={face.set} />
     <If when={filtered()}><Label size="xs" tone="muted" text={t("channels.showing", { shown: shown().length, total: channels().length })} /></If>
   </View>
@@ -348,9 +349,9 @@ export function ChannelList() {
           </If>
         }>
           <Head />
-          <Rows ref={(ref: ListRef) => (list = ref)} each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 96 : 52} accessibilityLabel={t("common.channel")} class="min-h-0 flex-1"
+          <Rows ref={(ref: ListRef) => (list = ref)} each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 96 : 52} accessibilityLabel={t("common.channel")} class="min-h-0 flex-1" contentClass={picked().size ? "pb-18" : ""}
             onViewableItemsChange={({ viewableItems }) => { if (viewableItems.length) seen.set({ first: viewableItems[0].index, last: viewableItems.at(-1)!.index }); }}>
-            {(row) => (row()[0] === "c" ? <ChannelRow id={Number(row().slice(1))} /> : <AccountRow id={Number(row().slice(1))} />)}
+            {(row) => { const channel = computed(() => row()[0] === "c"); return <If when={channel()} else={<AccountRow id={Number(row().slice(1))} />}><ChannelRow id={Number(row().slice(1))} /></If>; }}
           </Rows>
         </If>
         <Batch />

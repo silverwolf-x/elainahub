@@ -2,6 +2,7 @@ import { t } from "nsh/i18n";
 import { cleanup, effect, Overlay, safeAreaInsets, signal, Text, windowSize } from "nsh";
 import { Button as Base, Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
 import { why } from "../api";
+import { floating } from "./Float";
 import { Icon } from "./Icon";
 import { RING, WASH } from "./tokens";
 
@@ -71,8 +72,8 @@ export function Toaster() {
 
 function Stack(props: { layer: number }) {
   const insets = safeAreaInsets();
-  // 窄屏要让开底部导航（高 55）；抽屉和对话框里要让开底部按钮条。
-  const lift = () => insets().bottom + (props.layer || windowSize().width < 760 ? 67 : 20);
+  // 窄屏要让开底部导航（高 55）；抽屉和对话框里要让开底部按钮条；勾了行时要让开操作条。
+  const lift = () => insets().bottom + (props.layer || windowSize().width < 760 ? 67 : 20) + (!props.layer && floating() ? 72 : 0);
   return (
     <If when={layers().at(-1) === props.layer}>
     {/* 用 bottom 抬高，不用内边距：内边距那一块会挡住下面的导航和抽屉按钮。 */}

@@ -72,11 +72,11 @@ export function printOf(channel: Channel): Print | undefined {
 }
 /** 结论的全部说明：像谁、前三名、多久前。 */
 const printTip = (one: Print) => [VERDICT[one.verdict].text(one.model, one.first), one.ranking, t("channels.tested_at", { ago: T.ago(one.time) })].filter(Boolean).join("\n");
-/** 指纹图标：颜色是结论，悬停说清。正在测时转圈，刚才没测成是红的，没测过不画。 */
-export function PrintIcon(props: { print: Print | undefined; run: string }) {
+/** 指纹图标：颜色是结论，悬停说清。正在测时转圈，刚才没测成是红的，没测过不画。bad 是 false 时不一致的不画，旁边已经写了字。 */
+export function PrintIcon(props: { print: Print | undefined; run: string; bad?: boolean }) {
   return (
     <If when={testing(props.run)} else={
-      <If when={runOf(props.run)?.error} else={<If when={props.print}>{(one) => <Mini icon="fingerprint" tone={VERDICT[one().verdict].tone} tip={printTip(one())} />}</If>}>
+      <If when={runOf(props.run)?.error} else={<If when={props.bad === false && props.print?.verdict === "mismatch" ? undefined : props.print}>{(one) => <Mini icon="fingerprint" tone={VERDICT[one().verdict].tone} tip={printTip(one())} />}</If>}>
         {(why) => <Mini icon="test" tone="red" tip={t("channels.test_error", { why: why() })} />}
       </If>
     }>

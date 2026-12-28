@@ -7,8 +7,8 @@ interface At { y: number; height: number }
 export function createDrop(land: (from: Key, to: Key, after: boolean) => void) {
   const line = signal<{ to: Key; after: boolean } | null>(null, { equals: (a, b) => a?.to === b?.to && a?.after === b?.after });
   return {
-    /** 插入线在这一行的哪边。 */
-    mark: (id: Key) => computed(() => { const now = line(); return now?.to !== id ? null : now.after ? "after" as const : "before" as const; }),
+    /** 插入线在这一行的哪边。格子会换给别的行用，所以编号要现取。 */
+    mark: (id: () => Key) => computed(() => { const now = line(); return now?.to !== id() ? null : now.after ? "after" as const : "before" as const; }),
     over: (id: Key, { y, height }: At) => line.set({ to: id, after: y > height / 2 }),
     leave: (id: Key) => { if (line()?.to === id) line.set(null); },
     drop: (id: Key, { value, y, height }: At & { value: unknown }) => { line.set(null); land(value as Key, id, y > height / 2); },

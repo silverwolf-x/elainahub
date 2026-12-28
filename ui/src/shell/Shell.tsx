@@ -1,4 +1,4 @@
-import { cleanup, colorScheme, effect, type JSX, lifecycle, Scroll, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { cleanup, colorScheme, effect, type JSX, lifecycle, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
 import { adminToken, followHello, locked, redeem, restore, signIn, version, why } from "../api";
@@ -9,7 +9,7 @@ import { BoardHead } from "../pages/Board";
 import { ModelsHead } from "../pages/Models";
 import { ChannelsHead, ChannelsTitle } from "../pages/Channels";
 import { flush } from "../pages/channels/state";
-import { Button, Card, Field, Icon, IconButton, TextField, toast, Toaster } from "../ui";
+import { Button, Card, Field, Icon, IconButton, Page, TextField, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { Banners } from "./Banners";
 import { go, login, PAGES, route, takeLogin } from "./routes";
@@ -56,7 +56,7 @@ const TITLES: Partial<Record<string, () => JSX.Element>> = { channels: ChannelsT
 const Theme = () => <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? t("shell.light") : t("shell.dark")} onPress={flip} />;
 
 /** 不是表格的页整页滚。每次切进来都是新的滚动容器，所以从顶部开始；表格页自己滚，不套这一层。 */
-const scrolled = (children: JSX.Element) => <Scroll class="min-h-0 flex-1" contentClass="gap-3">{children}</Scroll>;
+const scrolled = (children: JSX.Element) => <Page>{children}</Page>;
 
 function Links() {
   return (
@@ -132,7 +132,7 @@ export function Shell() {
                 <Each of={[route().page]} key={(page) => page}>{(page) => TITLES[page()]?.() ?? <Text role="header" accessibilityLevel={1} class="truncate text-xl font-semibold text-foreground">{t(`nav.${page()}`)}</Text>}</Each>
               </View>
               <Each of={[route().page]} key={(page) => page}>{(page) => HEADS[page()]?.()}</Each>
-              <If when={narrow()}><Theme /></If>
+              <If when={narrow() && !route().args[0]}><Theme /></If>
             </View>
             <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3 pt-1" : "px-6 pb-5 pt-1"}`}>
               <Banners />

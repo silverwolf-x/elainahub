@@ -1,9 +1,9 @@
 import { t } from "nsh/i18n";
-import { Picker, Scroll, signal, View, windowSize } from "nsh";
+import { Picker, signal, View, windowSize } from "nsh";
 import { addClientLogin, addKeys, type Channel, createChannel, discover, type Discovery, importAccounts, type ImportReport, type Preset, say, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Brand, Button, Card, Dialog, Field, IconButton, Label, PressArea, Protocols, StateMark, TextField, toast } from "../../ui";
+import { Brand, Button, Card, Dialog, Field, IconButton, Label, Page, PressArea, Protocols, StateMark, TextField, toast } from "../../ui";
 import { follow, fromSettings, LoginDialog, loginTo } from "./Login";
 import { busy, channels, discard, load, place, presets, run } from "./state";
 import { SiteImport } from "./Site";
@@ -166,7 +166,7 @@ export function Add(props: { target?: Channel }) {
   const pick = (id: string) => { keys.set(""); go("channels", ...(id ? ["new", id] : ["new"])); };
   return (
     <>
-      <Scroll class="min-h-0 flex-1" contentClass={`gap-3 pb-6 ${narrow() || props.target ? "" : "flex-row items-start"}`}>
+      <Page class={`pb-6 ${narrow() || props.target ? "" : "flex-row items-start"}`}>
         <If when={!props.target} else={<Official preset={owner()} target={props.target} />}>
           <View class={narrow() ? "flex-row flex-wrap gap-2" : "w-56 gap-1.5"}>
             <Tile name={t("channels.custom_url")} note={t("channels.custom_note")} brand="site" on={!chosen() && !site()} onPress={() => pick("")} />
@@ -175,7 +175,7 @@ export function Add(props: { target?: Channel }) {
           </View>
           <View class={narrow() ? "" : "min-w-0 flex-1"}><If when={site()} else={<If when={chosen()} else={<Custom />}>{(preset) => <Official preset={preset()} />}</If>}><SiteImport /></If></View>
         </If>
-      </Scroll>
+      </Page>
     </>
   );
 }

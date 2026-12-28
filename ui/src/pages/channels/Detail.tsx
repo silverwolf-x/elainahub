@@ -1,9 +1,9 @@
 import { t } from "nsh/i18n";
-import { Scroll, signal, View, windowSize } from "nsh";
+import { signal, View, windowSize } from "nsh";
 import type { Channel } from "../../api";
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Icon, IconButton, Label, Mini, Protocols, SearchField, type StatItem, Stats, Tap, TextField } from "../../ui";
+import { Button, Card, Icon, IconButton, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, Tap, TextField } from "../../ui";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
 import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
@@ -50,8 +50,8 @@ function Facts(props: { channel: Channel }) {
   return (
     <View class={`w-full border-t border-line ${narrow() ? "" : "flex-row"}`}>
       <View class={`min-h-12 flex-row items-center px-4 ${narrow() ? "" : "min-w-0 flex-1"}`}><PrintLine print={printOf(props.channel)} run={keyOf(props.channel.id)} hidden={props.channel.hidden} /></View>
-      <View class={`min-h-12 flex-row flex-wrap items-center gap-2 px-4 ${narrow() ? "border-t border-line" : "border-l border-line"}`}>
-        <Protocols compact ws={props.channel.websocket} list={protocolsOf(props.channel)} />
+      <View class={`min-h-12 flex-row flex-wrap content-center items-center gap-2 px-4 ${narrow() ? "border-t border-line" : "border-l border-line"}`}>
+        <Protocols only compact ws={props.channel.websocket} list={protocolsOf(props.channel)} />
         <If when={protocolsOf(props.channel).includes("responses")}>
           <IconButton icon="ws" tone={props.channel.websocket ? "responses" : "faint"} label={t(props.channel.websocket ? "channels.ws_on" : "channels.ws_off")} onPress={() => void save([{ channel: props.channel.id, name: "websocket", value: !props.channel.websocket }], t(props.channel.websocket ? "channels.ws_disabled" : "channels.ws_enabled"))} />
         </If>
@@ -133,12 +133,12 @@ export function Detail(props: { channel: Channel }) {
   const items = () => numbers(props.channel);
   return (
     <>
-      <Scroll class="min-h-0 flex-1" contentClass="gap-3 pb-20">
+      <Page class="pb-20">
         <Stats columns={narrow() ? 2 : windowSize().width < 1180 ? 4 : items().length} items={items()}><Facts channel={props.channel} /></Stats>
         <Accounts channel={props.channel} />
         <Models channel={props.channel} />
         <Setup channel={props.channel} />
-      </Scroll>
+      </Page>
       <AccountBatch channel={props.channel} />
       <AccountDrawer channel={props.channel} />
     </>

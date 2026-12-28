@@ -1,8 +1,8 @@
 import { t } from "nsh/i18n";
-import { cleanup, effect, Scroll, Text, untracked, View, windowSize } from "nsh";
+import { cleanup, effect, Text, untracked, View, windowSize } from "nsh";
 import { listen } from "../api";
 import * as T from "../text";
-import { Button, Card, Empty, IconButton, Label, Pill, Segmented, StateMark, statColumns, type StatItem, Stats, Tap } from "../ui";
+import { Button, Card, Empty, IconButton, Label, Page, Pill, Segmented, StateMark, statColumns, type StatItem, Stats, Tap } from "../ui";
 import { Heat, Legend, Trend } from "./board/Chart";
 import { type Bucket, FAILURES, buckets, days, dim, firstOf, load, metric, METRICS, okRate, phase, previous, problem, range, RANGES, refresh, speedOf, timing, toRequests, totals } from "./board/data";
 import { openAccount, Quota, signedOut } from "./board/Quota";
@@ -61,7 +61,7 @@ export function Board() {
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("board.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={load} /></Empty>}>
       <If when={phase() === "ready"} else={<Empty icon="spin" title={t("board.loading")} />}>
         <If when={days().some((one) => one.requests)} else={<Empty icon="board" title={t("board.empty")} text={t("board.empty_hint")} />}>
-          <Scroll class="min-h-0 flex-1" contentClass="gap-3">
+          <Page>
             <View class="gap-3">
               <If when={narrow()}><Segmented label={t("common.range")} value={range()} options={RANGES} onChange={range.set} /></If>
               <If when={signedOut().length}>
@@ -78,7 +78,7 @@ export function Board() {
               <Card title={t("board.daily", { name: METRICS.find((one) => one.value === metric())!.text })} actions={<Legend />} flush><Heat weeks={narrow() ? 20 : 53} /></Card>
               <Text class="text-xs text-muted-foreground">{t("board.hourly_note")}</Text>
             </View>
-          </Scroll>
+          </Page>
         </If>
       </If>
     </If>

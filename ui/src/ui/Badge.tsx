@@ -58,13 +58,13 @@ export function ProtocolPill(props: { protocol: Protocol; brief?: boolean }) {
 
 const SLOT = { chat: 40, responses: 90, messages: 70, gemini: 54 };
 const SHORT = { chat: 40, responses: 56, messages: 38, gemini: 40 };
-/** 四种接口各占一个固定位置，没有的画一个淡点，上下行才对得齐。ws 是 Responses 走 WebSocket。 */
-export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean }) {
+/** 四种接口各占一个固定位置，没有的画一个淡点，上下行才对得齐。only 是只画有的，用在单独一行里。ws 是 Responses 走 WebSocket。 */
+export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean; only?: boolean }) {
   return (
     <View accessibilityLabel={t("ui.protocols")} class="flex-row items-center gap-1">
-      <Each of={FACES} key={(one) => one.id}>
+      <Each of={props.only ? FACES.filter((one) => props.list.includes(one.id)) : FACES} key={(one) => one.id}>
         {(one) => (
-          <View style={{ width: (props.compact ? SHORT : SLOT)[one().id] }}>
+          <View style={{ width: props.only ? undefined : (props.compact ? SHORT : SLOT)[one().id] }}>
             <If when={props.list.includes(one().id)} else={<View class="ml-2 size-0.75 rounded-full bg-track" />}>
               <View tooltip={tip(props.ws && one().id === "responses" ? t("ui.over_ws") : one().full)} class={`shrink-0 flex-row items-center gap-1 self-start ${SIZE.pill} ${PILL[one().id].box}`}>
                 <Text class={`text-xs ${PILL[one().id].text}`}>{props.compact ? one().short : one().text}</Text>
