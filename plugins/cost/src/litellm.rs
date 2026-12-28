@@ -41,38 +41,6 @@ const NOT_TEXT: [&str; 12] = [
     "deep-research",
     "ft:",
 ];
-/// 过时的型号，按名字开头排除。只列旧的，所以新型号会自己进来。
-const OLD: [&str; 29] = [
-    "gpt-3",
-    "gpt-4",
-    "o1",
-    "o3",
-    "o4",
-    "claude-3",
-    "deepseek-chat",
-    "deepseek-reasoner",
-    "deepseek-coder",
-    "deepseek-r1",
-    "deepseek-v3",
-    "gemini-1",
-    "gemini-2",
-    "gemini-exp",
-    "gemini-gemma",
-    "gemma-2",
-    "gemma-3",
-    "learnlm",
-    "moonshot-v1",
-    "glm-4",
-    "grok-2",
-    "grok-3",
-    "grok-code",
-    "qwen-turbo",
-    "qwen-coder",
-    "qwen2",
-    "qwq",
-    "mistral-tiny",
-    "codestral-mamba",
-];
 /// 官网写明由 `deepseek-flash` 代答、按它收费的写法，中转还常用。
 /// <https://api-docs.deepseek.com/quick_start/pricing>
 const FLASH: &str = "deepseek-flash";
@@ -344,7 +312,6 @@ fn pick(path: &str, raw: &Map<String, Json>, today: &str) -> Option<Found> {
     if hosted
         || !matches!(text("mode"), "chat" | "responses")
         || NOT_TEXT.iter().any(|mark| name.contains(mark))
-        || starts(&OLD)
         || FLASH_NAMES.contains(&name.as_str())
         || (!retires.is_empty() && retires < today)
     {
