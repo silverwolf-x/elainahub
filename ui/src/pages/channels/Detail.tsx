@@ -4,7 +4,7 @@ import { type Account, accountAction, type Channel, deleteChannel, type Protocol
 import { go, setQuery } from "../../shell/routes";
 import * as T from "../../text";
 import { KIND } from "../../text";
-import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, StateMark, Stats, type StatItem, Switch, Tap, TextField, toast } from "../../ui";
+import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, EditField, Empty, Field, IconButton, Label, Pill, ProtocolPill, SearchField, StateMark, statColumns, Stats, type StatItem, Switch, Tap, TextField, toast } from "../../ui";
 import { AccountDrawer, opened } from "./Account";
 import { PluginViews } from "../plugins/Views";
 import { brandOf, host, Left, leftOf, Multiplier, nameOf, Outcome, protocolsOf, stateOf, troubleOf, usable, Window } from "./cells";
@@ -59,7 +59,7 @@ function numbers(channel: Channel): StatItem[] {
     { key: "count", get label() { return t("channels.requests_today"); }, icon: "requests", value: now ? T.count(now.requests) : "0", note: <Label size="xs" tone={now?.errors ? "red" : "muted"} text={now?.errors ? t("common.failed_n", { n: now.errors }) : t("common.no_failures")} /> },
     { key: "cost", get label() { return t("channels.cost_today"); }, icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.unpriced ? <Tap label={t("common.see_unpriced")} onPress={() => { go("requests"); setQuery({ channel: String(channel.id), unpriced: "1" }); }}><Pill text={t("common.unpriced_n", { n: now.unpriced })} tone="yellow" /></Tap> : <Label size="xs" tone="muted" text={t("common.list_price")} /> },
     { key: "rate", get label() { return t("common.cache_rate"); }, icon: "cache", value: rate == null ? "–" : T.percent(rate, 1), tone: rate == null ? "faint" : T.level.cache(rate) },
-    { key: "first", get label() { return t("common.avg_ttft"); }, icon: "firstToken", value: now?.ttft_ms == null ? "–" : T.duration(now.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms) },
+    { key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", value: now?.ttft_ms == null ? "–" : T.duration(now.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms) },
     { key: "left", get label() { return t("common.balance"); }, icon: "balance", value: left?.unlimited ? t("channels.unlimited") : left?.left == null ? "–" : left.currency === "USD" ? T.money(left.left) : `${left.currency === "CNY" ? "¥" : left.currency + " "}${left.left.toFixed(2)}`, tone: left?.low ? "yellow" : undefined, note: <Label size="xs" tone="muted" text={left?.error ? t("channels.unknown") : left?.checked_ms ? t("channels.checked_at", { ago: T.ago(left.checked_ms) }) : t("channels.not_given")} /> },
     { key: "ok", get label() { return t("channels.usable_accounts"); }, icon: "account", value: `${usable(channel).length} / ${channel.accounts.length}`, tone: usable(channel).length ? undefined : "red" },
   ];
@@ -103,6 +103,8 @@ function Faces(props: { channel: Channel; class: string }) {
   const set = async (id: Protocol, prefix: string) => { if (await save([{ channel: props.channel.id, name: `endpoints/${id}`, value: prefix || null }], prefix ? t("channels.url_saved") : t("channels.url_auto"), false)) await load(); };
   const look = (id: Protocol) => { const one = at(id); return one?.manual ? { get text() { return t("channels.manual"); }, icon: "edit" as const, tone: "blue" as const } : one?.status === "yes" ? { get text() { return t("channels.usable"); }, icon: "ok" as const, tone: "green" as const } : one?.status === "no" ? { get text() { return t("channels.none"); }, icon: "cancel" as const, tone: "faint" as const } : login() ? { get text() { return t("channels.none"); }, icon: "cancel" as const, tone: "faint" as const } : { get text() { return t("channels.undetected"); }, icon: "info" as const, tone: "muted" as const }; };
   const login = () => loginOnly(props.channel);
+  // 卡片并排后不到一半宽，地址要单独占一行；只读的长地址什么宽度都单独占一行。
+  const stacked = () => login() || windowSize().width < 1100;
   // 客户端登录只在客户端请求时能用，网关自己发不了检测请求。
   const can = () => props.channel.accounts.some((one) => one.enabled && one.kind !== "client_login");
   const detect = () => run("rediscover", async () => {
@@ -116,13 +118,13 @@ function Faces(props: { channel: Channel; class: string }) {
   return (
     <Card title={t("common.api")} icon="login" class={props.class} actions={<If when={can()}><Button size="sm" variant="ghost" icon="refresh" text={login() ? t("channels.hidden_only_run") : t("channels.rediscover")} busy={busy().rediscover} tip={login() ? t("channels.hidden_only_tip") : t("channels.rediscover_tip")} onPress={detect} /></If>}>
       <Each of={FACES} key={(id) => id}>{(id) => (
-        <View class={narrow() ? "gap-1" : "flex-row items-center gap-2"}>
+        <View class={stacked() ? "gap-1" : "flex-row items-center gap-2"}>
           <View class="flex-row items-center gap-2"><View class="w-32"><ProtocolPill protocol={id()} /></View>
           <View class="w-16"><StateMark icon={look(id()).icon} tone={look(id()).tone} text={look(id()).text} tip={say(at(id())?.reason) || undefined} /></View></View>
-          <View class={narrow() ? "flex-row items-center gap-2" : "min-w-0 flex-1 flex-row items-center gap-2"}>
+          <If when={!login()} else={<If when={at(id())?.status === "yes"}><Label mono wrap text={at(id())?.prefix ?? ""} /></If>}><View class={stacked() ? "flex-row items-center gap-2" : "min-w-0 flex-1 flex-row items-center gap-2"}>
             <EditField mono class="flex-1" label={t("channels.url_of", { protocol: id() })} value={at(id())?.manual || at(id())?.status === "yes" ? at(id())!.prefix : ""} placeholder={t("channels.write_url")} onSave={(value) => set(id(), value)} />
             <View class={at(id())?.manual ? "" : "opacity-0"}><IconButton icon="undo" label={t("channels.revert_auto")} disabled={!at(id())?.manual} onPress={() => set(id(), "")} /></View>
-          </View>
+          </View></If>
         </View>
       )}</Each>
       <Label size="xs" tone="muted" wrap text={[props.channel.discovery.latency_ms != null && t("channels.latency_full", { time: T.duration(props.channel.discovery.latency_ms) }), props.channel.discovery.checked_at_ms > 0 && t("channels.detected_at", { ago: T.ago(props.channel.discovery.checked_at_ms) })].filter(Boolean).join(" · ") || (login() ? t("channels.login_face") : t("channels.never_detected"))} />
@@ -202,7 +204,7 @@ export function Detail(props: { channel: Channel }) {
       <Head channel={props.channel} onDelete={() => asking.set(true)} />
       <TestResult id={`c${props.channel.id}`} />
       <Scroll class="min-h-0 flex-1" contentClass="gap-3 pb-6">
-        <Stats columns={narrow() ? 3 : 6} items={numbers(props.channel)} />
+        <Stats columns={statColumns()} items={numbers(props.channel)} />
         <If when={leftOf(props.channel)?.error}>{(why) => <Label size="xs" tone="muted" wrap text={t("channels.balance_failed", { why: say(why()) })} />}</If>
         <Accounts channel={props.channel} />
         <View class={row()}><Faces class={half()} channel={props.channel} /><Models class={half()} channel={props.channel} /></View>

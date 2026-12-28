@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { Canvas, type CanvasRenderingContext2D, type JSX, Text, token, View, type ViewRef } from "nsh";
+import { Canvas, type CanvasRenderingContext2D, type JSX, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
@@ -49,6 +49,8 @@ function Spark(props: { values: number[] }) {
   };
   return <Canvas class="h-6 w-full" draw={draw} />;
 }
+/** 一排大数字放几列：窄屏两列，中等三列，宽屏六列。 */
+export const statColumns = () => (windowSize().width < 760 ? 2 : windowSize().width < 1100 ? 3 : 6);
 /** 一排大数字。每格一样宽、一样高，数字怎么变版面都不动。 */
 export function Stats(props: { items: StatItem[]; columns: number }) {
   return (
@@ -57,7 +59,7 @@ export function Stats(props: { items: StatItem[]; columns: number }) {
         {(one, at) => (
           <View class={`min-w-0 gap-0.5 py-2.5 ${props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`} style={{ width: `${100 / props.columns}%` }}>
             <View class="h-4.5 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{one().label}</Text><Text class="text-xs tabular-nums text-muted-foreground">{one().change ?? ""}</Text></View>
-            <Text class={`h-7 truncate font-semibold tabular-nums text-xl ${TEXT[one().tone ?? "default"]}`}>{one().value}</Text>
+            <Text class={`min-h-7 font-semibold tabular-nums text-xl ${TEXT[one().tone ?? "default"]}`}>{one().value}</Text>
             <If when={one().spark}>{(values) => <Spark values={values()} />}</If>
             <View class="h-4.5 flex-row items-center gap-2 overflow-hidden">{one().note}</View>
           </View>
@@ -81,8 +83,8 @@ export function Section(props: { title: string; note?: string; actions?: JSX.Ele
   return (
     <View ref={(view: ViewRef) => props.ref?.(view)} class="gap-2.5" style={props.tall ? { minHeight: props.tall } : {}}>
       <View class="min-h-8 flex-row items-center gap-2 border-b border-line">
-        <Text role="header" accessibilityLevel={3} class="text-xs font-semibold text-muted-foreground">{props.title}</Text>
-        <Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{props.note ?? ""}</Text>
+        <Text role="header" accessibilityLevel={3} class="shrink-0 text-xs font-semibold text-muted-foreground">{props.title}</Text>
+        <Text class="min-w-0 flex-1 text-xs text-muted-foreground">{props.note ?? ""}</Text>
         {props.actions}
       </View>
       {props.children}

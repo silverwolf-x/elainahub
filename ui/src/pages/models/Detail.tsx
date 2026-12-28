@@ -9,7 +9,7 @@ import { Targets } from "./Route";
 import { custom, data, opened, prices, reroute, setPattern, split } from "./state";
 
 const Title = (props: { text: string; note?: string }) => (
-  <View class="flex-row items-baseline gap-2"><Label strong text={props.text} /><Label size="xs" tone="muted" text={props.note ?? ""} /></View>
+  <View class="flex-row items-baseline gap-2"><View class="shrink-0"><Label strong text={props.text} /></View><Label size="xs" tone="muted" wrap grow text={props.note ?? ""} /></View>
 );
 
 function Channel(props: { member: Member }) {

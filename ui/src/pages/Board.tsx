@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { cleanup, effect, Scroll, Text, untracked, View, windowSize } from "nsh";
 import { listen } from "../api";
 import * as T from "../text";
-import { Button, Card, Empty, IconButton, Label, Pill, Segmented, StateMark, type StatItem, Stats, Tap } from "../ui";
+import { Button, Card, Empty, IconButton, Label, Pill, Segmented, StateMark, statColumns, type StatItem, Stats, Tap } from "../ui";
 import { Heat, Legend, Trend } from "./board/Chart";
 import { type Bucket, FAILURES, buckets, days, dim, firstOf, load, metric, METRICS, okRate, phase, previous, problem, range, RANGES, refresh, speedOf, timing, toRequests, totals } from "./board/data";
 import { openAccount, Quota, signedOut } from "./board/Quota";
@@ -68,7 +68,7 @@ export function Board() {
                 <View class="min-h-8 flex-row flex-wrap items-center gap-2">
                   <Each of={signedOut()} key={(one) => one.account.id}>{(one) => <Button size="sm" icon="warn" text={t("board.signed_out", { name: T.accountName(one().account) })} onPress={() => openAccount(one().channel, one().account.id)} />}</Each>                </View>
               </If>
-              <Stats columns={windowSize().width < 1100 ? (narrow() ? 2 : 3) : 6} items={numbers()} />
+              <Stats columns={statColumns()} items={numbers()} />
               <View class={windowSize().width < 1100 ? "gap-3" : "flex-row items-stretch gap-3"}>
                 <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-2"}><Card title={t("board.trend")} flush actions={<Segmented label={t("board.trend_metric")} value={metric()} options={METRICS} onChange={metric.set} />}><View class="h-80"><Trend /></View></Card></View>
                 <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-1"}><Quota /></View>

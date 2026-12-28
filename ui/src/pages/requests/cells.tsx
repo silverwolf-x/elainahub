@@ -44,6 +44,10 @@ function Done(props: { row: Row }) {
   const code = () => (props.row.result === "ok" || props.row.result === "error" ? props.row.status : 0);
   return <StateMark icon={look().icon} tone={look().tone} text={code() ? String(code()) : look().text} shrink={props.row.attempts > 1} />;
 }
+/** 试过不止一次时的 “×N”，点了看每次尝试。 */
+function Tries(props: { row: Row }) {
+  return <If when={props.row.attempts > 1}><Tap label={t("requests.tried", { n: props.row.attempts })} onPress={() => open(props.row.id, "tries")}><Pill text={`×${props.row.attempts}`} /></Tap></If>;
+}
 export function Money(props: { row: Row }) {
   return (
     <If when={props.row.cost_state !== "unpriced"} else={<Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Pill text={t("common.unpriced")} tone="yellow" /></Tap>}>
@@ -87,7 +91,7 @@ export const columns = (count: () => number): Column<Row>[] => [
     second: (row) => (
       <View class="min-w-0 flex-row items-center gap-2">
         <If when={!row().flying} else={<Status row={row()} />}><Tap label={only("result", row().result, RESULT[row().result].text)} onPress={() => toggle("result", row().result)}><Status row={row()} /></Tap></If>
-        <If when={row().attempts > 1}><Tap label={t("requests.tried", { n: row().attempts })} onPress={() => open(row().id, "tries")}><Pill text={`×${row().attempts}`} /></Tap></If>
+        <Tries row={row()} />
       </View>
     ) },
   { key: "session", get title() { return t("requests.session"); }, width: WIDTH.session, text: (row) => (row.session ? short(row.session) : t("requests.no_session")), hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
@@ -151,7 +155,7 @@ export function card(row: () => Row) {
   return (
     <View class="gap-1.5">
       <If when={session() && row().compact}><View class="border-t border-edge pt-1"><Label size="xs" tone="muted" text={compactLine(row())} /></View></If>
-      <View class="h-5 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label text={row().model} strong grow /><If when={row().compact}><CompactPill /></If><Status row={row()} /><Tap label={t("requests.see_cost")} onPress={() => open(row().id, "cost")}><Money row={row()} /></Tap></View>
+      <View class="h-5 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label text={row().model} strong grow /><If when={row().compact}><CompactPill /></If><Status row={row()} /><Tries row={row()} /><Tap label={t("requests.see_cost")} onPress={() => open(row().id, "cost")}><Money row={row()} /></Tap></View>
       <View class="h-5 flex-row items-center gap-2"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={row().channel || t("requests.no_channel")} size="xs" tone="muted" grow />
         <If when={row().session}><Tap label={t("requests.this_session")} onPress={() => openSession(row().session!)}><Label text={short(row().session!)} size="xs" mono /></Tap></If>
         <If when={row().effort}>{(effort) => <Pill text={effort()} tone={effortPill(effort()).tone} />}</If><Label text={T.duration(row().duration_ms)} size="xs" /></View>

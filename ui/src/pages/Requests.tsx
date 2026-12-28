@@ -3,7 +3,7 @@ import { cleanup, effect, signal, untracked, View, windowSize } from "nsh";
 import { listen, online } from "../api";
 import * as T from "../text";
 import { setQuery } from "../shell/routes";
-import { Button, Client, DataTable, Empty, FilterChip, Icon, Label, Pill, REQUEST_SIZE, SearchField, Segmented, Select, StateMark, type StatItem, Stats, Switch, Tap, type Option } from "../ui";
+import { Button, Client, DataTable, Empty, FilterChip, Icon, Label, Pill, REQUEST_SIZE, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, type Option } from "../ui";
 import { card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
 import { active, all, auto, clear, type Kind, leaveSession, mark, merged, more, older, open, opened, paging, phase, pickRange, problem, query, range, ranges, refresh, reload, rows, session, stats, toggle, top, waiting } from "./requests/state";
@@ -49,7 +49,7 @@ function numbers(): StatItem[] {
     { key: "input", get label() { return t("common.input"); }, icon: "input", value: n(usage && usage.input + usage.cache_read + usage.cache_write), note: <Label size="xs" tone="muted" text={narrow() ? t("requests.cache_short", { read: n(usage?.cache_read), write: n(usage?.cache_write) }) : t("requests.cache_long", { read: n(usage?.cache_read), write: n(usage?.cache_write) })} /> },
     { key: "output", get label() { return t("common.output"); }, icon: "output", value: n(usage?.output), note: <Label size="xs" tone="muted" text={t("requests.reasoning_n", { n: n(usage?.reasoning) })} /> },
     { key: "rate", get label() { return t("common.cache_rate"); }, icon: "cache", value: now?.cache_rate == null ? "–" : T.percent(now.cache_rate, 1), tone: now?.cache_rate == null ? "faint" : T.level.cache(now.cache_rate) },
-    { key: "first", get label() { return t("common.avg_ttft"); }, icon: "firstToken", value: ms(now?.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms), note: <Label size="xs" tone="muted" text={t("requests.avg_time", { time: ms(now?.duration_ms) })} /> },
+    { key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", value: ms(now?.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms), note: <Label size="xs" tone="muted" text={t("requests.avg_time", { time: ms(now?.duration_ms) })} /> },
   ];
 }
 function Talk() {
@@ -106,7 +106,7 @@ export function Requests() {
   return (
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("requests.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={reload} /></Empty>}>
       <If when={narrow()}><Segmented label={t("common.range")} value={range()} options={ranges()} onChange={pickRange} /></If>
-      <Stats columns={narrow() ? 3 : 6} items={numbers()} />
+      <Stats columns={statColumns()} items={numbers()} />
       <If when={session()} else={<Filters />}><Talk /></If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={table} card={card} onRow={(row) => open(row.id)} hasMore={more()} loading={paging()} onLoadMore={older} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
