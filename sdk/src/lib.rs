@@ -60,7 +60,7 @@
 //!
 //! [[view]]
 //! slot = "request"            # request account channel compare overview page。compare 的前几列要有 channel_id、account_id、model
-//! sql = "SELECT model FROM ft_foo WHERE request = ?1"     # ?1 是请求、渠道或账号编号，?2 是起始时间（毫秒），?3 是本机时间比 UTC 早多少毫秒
+//! sql = "SELECT model FROM ft_foo WHERE request = ?1"     # ?1 是请求、渠道或账号编号，?2 是起始时间（毫秒）
 //! columns = [{ key = "model", kind = "text", label = { zh = "模型", en = "Model" } }]
 //!
 //! [[action]]
