@@ -244,10 +244,55 @@ fn is_code(text: &str) -> bool {
     text.len() <= 24 && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
-/// 遮住管理接口的一个字段。
-pub(crate) fn mask_field<'a>(field: &str, text: &mut String, known: impl Iterator<Item = &'a str> + Clone) {
-    if !is_code(text) {
-        let prose = PROSE.contains(&field);
-        *text = mask(std::mem::take(text), known.filter(|known| prose || !is_short(known)));
+/// 遮一份管理接口的回答要找的密钥。回答里有上万段文字，密钥有几百个，不能逐段逐个比：
+/// 先看文字里有没有哪个密钥的头 8 个字节，没有就放过。
+pub(crate) struct Known<'a> {
+    long: Vec<&'a str>,
+    short: Vec<&'a str>,
+    /// 长密钥的头 8 个字节，从小到大。
+    heads: Vec<[u8; 8]>,
+    /// 出现过的头 2 个字节，每种一位。绝大多数位置看这一位就放过。
+    pairs: Vec<u64>,
+}
+
+impl<'a> Known<'a> {
+    /// O(密钥数 × log 密钥数)。
+    pub(crate) fn new(all: impl Iterator<Item = &'a str>) -> Known<'a> {
+        let (short, long): (Vec<&str>, Vec<&str>) = all.partition(|known| is_short(known));
+        let mut heads: Vec<[u8; 8]> = long.iter().filter_map(|known| known.as_bytes().first_chunk().copied()).collect();
+        heads.sort_unstable();
+        let mut pairs = vec![0; 1 << 10];
+        for head in &heads {
+            let (at, bit) = pair(head);
+            pairs[at] |= bit;
+        }
+        Known { long, short, heads, pairs }
     }
+
+    /// 可能有长密钥。转义过的认不出开头，一律算可能。O(文字长)。
+    fn may_hold(&self, text: &[u8]) -> bool {
+        let starts = |head: &[u8; 8]| {
+            let (at, bit) = pair(head);
+            self.pairs[at] & bit != 0 && self.heads.binary_search(head).is_ok()
+        };
+        memchr2(b'\\', b'%', text).is_some() || text.windows(8).filter_map(|w| w.first_chunk()).any(starts)
+    }
+
+    /// 遮住一个字段。
+    pub(crate) fn mask_field(&self, field: &str, text: &mut String) {
+        if is_code(text) {
+            return;
+        }
+        let long = if self.may_hold(text.as_bytes()) { &self.long[..] } else { &[] };
+        let short = if PROSE.contains(&field) { &self.short[..] } else { &[] };
+        if !long.is_empty() || !short.is_empty() {
+            *text = mask(std::mem::take(text), long.iter().chain(short).copied());
+        }
+    }
+}
+
+/// 头 2 个字节在 `pairs` 的第几项、哪一位。
+fn pair(head: &[u8; 8]) -> (usize, u64) {
+    let pair = u16::from_le_bytes([head[0], head[1]]);
+    (usize::from(pair >> 6), 1 << (pair & 63))
 }

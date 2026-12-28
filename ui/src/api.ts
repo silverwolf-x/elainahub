@@ -1,4 +1,4 @@
-import { lifecycle, locale, signal, Storage, UrlScheme } from "nsh";
+import { batch, lifecycle, locale, signal, Storage, UrlScheme } from "nsh";
 import { availableLocales, setLocale, t, type TranslationKey } from "nsh/i18n";
 import { accountName, ago, lasted, money, until } from "./text";
 
@@ -237,7 +237,8 @@ async function run() {
         heard = Date.now();
         const frames = (pending + decoder.decode(value, { stream: true })).split("\n\n");
         pending = frames.pop()!;
-        frames.forEach(hear);
+        // 一次读到的一起处理，页面只重画一遍：整站导入后一次能来上百条。
+        batch(() => frames.forEach(hear));
       }
     } catch (error) {
       if (!mine.signal.aborted) console.warn("live", error);
@@ -251,14 +252,13 @@ async function run() {
   running = false;
 }
 
-/** 配置版本变了就重读界面语言，别处改的也跟上。返回停止函数。 */
+/** 跟着网关的界面语言走，别处改的也跟上。返回停止函数。 */
 export function followLanguage() {
-  let seen: number | undefined;
+  let seen = "";
   return listen((event, data) => {
-    const revision = (data as { revision?: number } | null)?.revision;
-    if ((event !== "hello" && event !== "config") || revision === seen) return;
-    seen = revision;
-    call<{ language?: string }>("GET", "state").then((state) => useLanguage(state.language ?? "zh")).catch((error) => console.warn("language", error));
+    if (event !== "hello" && event !== "config") return;
+    const { language } = data as { language: string };
+    if (language !== seen) useLanguage(seen = language);
   });
 }
 

@@ -111,7 +111,7 @@ impl Draft {
         set(self.doc.as_table_mut(), Level::Root, path, value)
     }
 
-    /// `upstream.1.name`；`upstream` 本身写编号列表是给渠道排先后；名字里有点号时写成 `/model/gpt-4.1/targets`，其中 `~1` 是斜杠，`~0` 是波浪号。
+    /// `upstream.1.name`；`upstream` 本身写编号列表是给渠道排先后，`upstream.1` 写 `null` 是删掉这个渠道；名字里有点号时写成 `/model/gpt-4.1/targets`，其中 `~1` 是斜杠，`~0` 是波浪号。
     pub(crate) fn set_path(&mut self, path: &str, value: &Json) -> Result<(), EditError> {
         let parts = split(path);
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -120,8 +120,24 @@ impl Draft {
         }
         match (parts.as_slice(), value) {
             (["upstream"], Json::Array(ids)) => self.order(ids),
+            (["upstream", id], Json::Null) => {
+                self.unused(id)?;
+                self.set(&parts, value)
+            }
             _ => self.set(&parts, value),
         }
+    }
+
+    /// 改之前还有模型指着的渠道不能删，说出是哪些。时间 O(模型数 × 目标数)。
+    fn unused(&self, id: &str) -> Result<(), EditError> {
+        let Some(channel) = id.parse().ok().and_then(|id| self.now.channel(id)) else { return Ok(()) };
+        let users = self.now.models.iter().filter(|m| m.targets.iter().any(|t| t.upstream == channel.id));
+        let users: Vec<&str> = users.map(|m| m.name.as_str()).collect();
+        if users.is_empty() {
+            return Ok(());
+        }
+        let say = Said::new("error.channel_in_use").with("channel", channel.name.as_str()).with("models", users);
+        Err(EditError::Invalid(say))
     }
 
     /// 按这些编号重新排渠道，没写到的留在后面。渠道的先后就是选路的先后。时间 O(渠道数²)。

@@ -335,7 +335,8 @@ impl Secrets {
 
     /// 遮住管理接口的回答。只动文字值，不动字段名和 `ready` 这类固定的说法，界面还要认它们。
     pub(crate) fn mask_json(&self, value: &mut Value) {
-        self.mask_field("", value);
+        let seen = read(&self.seen);
+        mask_fields(&mask::Known::new(seen.keys().map(String::as_str)), "", value);
     }
 
     /// 检测器写的结论，入库前遮住里面的密钥。只留 `verdict` 不动，它是固定的几种。
@@ -345,19 +346,19 @@ impl Secrets {
         serde_json::from_value(value).map_err(raw)
     }
 
-    fn mask_field(&self, field: &str, value: &mut Value) {
-        match value {
-            Value::String(text) => mask::mask_field(field, text, read(&self.seen).keys().map(String::as_str)),
-            Value::Array(all) => all.iter_mut().for_each(|v| self.mask_field(field, v)),
-            Value::Object(all) => all.iter_mut().for_each(|(name, v)| self.mask_field(name, v)),
-            _ => {}
-        }
-    }
-
     /// 能看出“是不是同一个”，看不出是谁。重启后不变。
     pub fn fingerprint(&self, value: &[u8]) -> u64 {
         let tag = hmac::sign(&self.fingerprint, value);
         tag.as_ref().iter().take(8).fold(0, |all, b| all << 8 | u64::from(*b))
+    }
+}
+
+fn mask_fields(known: &mask::Known<'_>, field: &str, value: &mut Value) {
+    match value {
+        Value::String(text) => known.mask_field(field, text),
+        Value::Array(all) => all.iter_mut().for_each(|v| mask_fields(known, field, v)),
+        Value::Object(all) => all.iter_mut().for_each(|(name, v)| mask_fields(known, name, v)),
+        _ => {}
     }
 }
 

@@ -279,7 +279,10 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
 
         ("GET", ["sites"]) => Ok(sites::list(app)),
         ("POST", ["sites", "look"]) => sites::look(app, parse(body)?).await,
-        ("POST", ["sites", "import"]) => sites::import(app, parse(body)?).await,
+        // 另起任务：页面关了、等到超时了，也要做完。
+        ("POST", ["sites", "import"]) => {
+            tokio::spawn(sites::import(app.clone(), parse(body)?)).await.map_err(sites::crashed)?
+        }
         ("POST", ["sites", n, "sync"]) => sites::sync(app, id(n)?).await,
         ("POST", ["try"]) => trial::run(app, parse(body)?).await,
         ("POST", ["try", "fingerprint"]) => trial::fingerprint(app, parse(body)?).await,
