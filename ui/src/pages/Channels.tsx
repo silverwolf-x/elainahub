@@ -72,8 +72,6 @@ function List() {
         <Select class={narrow() ? "w-[31%]" : "w-40"} filter clearable label="接口" value={face()} options={FACES} onChange={face.set} />
         <Select class={narrow() ? "w-[31%]" : "w-32"} filter clearable label="状态" value={state()} options={STATES} onChange={state.set} />
         <If when={!narrow()}><Label grow size="xs" tone="muted" text={filtered() ? `显示 ${shown().length} / ${channels().length}` : "几个渠道有同一个模型时，先用排在上面的。"} /></If>
-        <If when={narrow()}><View class="flex-1" /></If>
-        <Button text="添加渠道" icon="plus" variant="primary" onPress={() => go("channels", "new")} />
       </View>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         <DataTable label="渠道" twoLines rows={shown()} columns={table} card={card} onRow={(row) => go("channels", String(row.id))}
@@ -83,12 +81,16 @@ function List() {
   );
 }
 
+export function ChannelsHead() {
+  return <If when={place().at === "list"}><Button text="添加渠道" icon="plus" variant="primary" onPress={() => go("channels", "new")} /></If>;
+}
+
 export function Channels() {
   void load();
   cleanup(listen(hear));
   const one = () => { const now = place(); return "id" in now ? find(now.id) : undefined; };
   return (
-    <If when={phase() === "ready"} else={<If when={phase() === "failed"} else={<Empty icon="spin" title="正在读取渠道" />}><Empty icon="warn" title="读不到渠道" text={problem()}><Button text="重试" icon="retry" variant="primary" onPress={() => { phase.set("loading"); load().catch(complain); }} /></Empty></If>}>
+    <If when={phase() === "ready"} else={<If when={phase() === "failed"} else={<Empty icon="spin" title="正在读取渠道" />}><Empty icon="warn" title="读不到渠道" text={problem()}><Button text="重试" icon="refresh" variant="primary" onPress={() => { phase.set("loading"); load().catch(complain); }} /></Empty></If>}>
       <If when={place().at === "list"}><List /></If>
       <If when={place().at === "new"}><Add /></If>
       <If when={place().at === "one" || place().at === "add"}>

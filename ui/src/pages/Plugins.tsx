@@ -259,7 +259,7 @@ export function Plugins() {
   const groups = () => GROUPS.filter((g) => items(g.id).length);
   const resume = async () => { try { await call("POST", "plugins/resume"); toast("已恢复外部插件"); } catch (error) { fail(error); } await load(); };
   return (
-    <If when={listing()} else={<If when={problem()} else={<Empty icon="spin" title="正在读取插件" />}><Empty icon="warn" title="读不到插件" text={problem()}><Button text="重试" icon="retry" variant="primary" onPress={load} /></Empty></If>}>
+    <If when={listing()} else={<If when={problem()} else={<Empty icon="spin" title="正在读取插件" />}><Empty icon="warn" title="读不到插件" text={problem()}><Button text="重试" icon="refresh" variant="primary" onPress={load} /></Empty></If>}>
       <View class="w-full max-w-300 gap-3 self-center">
         <If when={listing()!.paused}><Card><Label wrap tone="yellow" text={listing()!.paused} /><Button text="恢复外部插件" onPress={resume} /></Card></If>
         <View class="flex-row flex-wrap items-center gap-2">

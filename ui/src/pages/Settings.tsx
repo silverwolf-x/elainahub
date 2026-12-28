@@ -220,7 +220,7 @@ export function Settings() {
   effect(() => untracked(() => void load()));
   const confirm = async () => { busyAsk.set(true); await ask()?.run(); busyAsk.set(false); ask.set(null); };
   return (
-    <If when={state()} else={<If when={problem()} else={<Empty icon="spin" title="正在读取设置" />}><Empty icon="warn" title="读不到设置" text={problem()}><Button text="重试" icon="retry" variant="primary" onPress={load} /></Empty></If>}>
+    <If when={state()} else={<If when={problem()} else={<Empty icon="spin" title="正在读取设置" />}><Empty icon="warn" title="读不到设置" text={problem()}><Button text="重试" icon="refresh" variant="primary" onPress={load} /></Empty></If>}>
       <View class="w-full max-w-200 gap-3 self-center">
         <Keys />
         <Models />

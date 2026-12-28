@@ -56,7 +56,7 @@ export function Board() {
   });
   cleanup(() => { stop(); clearTimeout(due); });
   return (
-    <If when={phase() !== "failed"} else={<Empty icon="warn" title="读不到统计" text={problem()}><Button text="重试" icon="retry" variant="primary" onPress={load} /></Empty>}>
+    <If when={phase() !== "failed"} else={<Empty icon="warn" title="读不到统计" text={problem()}><Button text="重试" icon="refresh" variant="primary" onPress={load} /></Empty>}>
       <If when={phase() === "ready"} else={<Empty icon="spin" title="正在读取统计" />}>
         <If when={days().some((one) => one.requests)} else={<Empty icon="board" title="还没有请求" text="客户端发来的请求会算在这里。" />}>
           <Scroll class="min-h-0 flex-1" contentClass="gap-3">

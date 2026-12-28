@@ -5,6 +5,7 @@ import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
 import { RequestsHead } from "../pages/Requests";
 import { BoardHead } from "../pages/Board";
 import { ModelsHead } from "../pages/Models";
+import { ChannelsHead } from "../pages/Channels";
 import { Button, Card, Field, Icon, IconButton, TextField, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { go, login, PAGES, route, takeLogin } from "./routes";
@@ -45,7 +46,7 @@ function flip() {
 const narrow = () => windowSize().width < 760;
 
 /** 顶栏右边各页的主操作（时间范围、刷新、添加）。页面导出一个 XxxHead，在这里登记一行。 */
-const HEADS: Partial<Record<string, () => JSX.Element>> = { board: BoardHead, requests: RequestsHead, models: ModelsHead };
+const HEADS: Partial<Record<string, () => JSX.Element>> = { board: BoardHead, requests: RequestsHead, channels: ChannelsHead, models: ModelsHead };
 
 function Links() {
   return (

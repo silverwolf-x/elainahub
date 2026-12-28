@@ -70,7 +70,7 @@ export function Detail() {
           <Label size="xs" tone="muted" text={`这次请求花费 ${row()!.cost_usd == null ? "–" : T.money(row()!.cost_usd!)}，用时 ${T.duration(row()!.duration_ms)}`} />
         </Section>
       </If>
-      <If when={failed()}><Empty icon="warn" title="读不到这条请求" text={failed()}><Button text="重试" icon="retry" onPress={() => { const now = opened(); if (now) void load(now.id, now.part); }} /></Empty></If>
+      <If when={failed()}><Empty icon="warn" title="读不到这条请求" text={failed()}><Button text="重试" icon="refresh" onPress={() => { const now = opened(); if (now) void load(now.id, now.part); }} /></Empty></If>
       <If when={!full() && !failed()}><Label tone="muted" text="正在读取经过、花费和请求头…" /></If>
       <If when={full()}>{(full) => (
         <>

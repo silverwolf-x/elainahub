@@ -99,7 +99,7 @@ export function Requests() {
     else if (event === "open" || event === "request" || event === "costs" || event === "totals") refresh();
   }));
   return (
-    <If when={phase() !== "failed"} else={<Empty icon="warn" title="读不到请求记录" text={problem()}><Button text="重试" icon="retry" variant="primary" onPress={reload} /></Empty>}>
+    <If when={phase() !== "failed"} else={<Empty icon="warn" title="读不到请求记录" text={problem()}><Button text="重试" icon="refresh" variant="primary" onPress={reload} /></Empty>}>
       <If when={narrow()}><Segmented label="时间范围" value={range()} options={ranges()} onChange={pickRange} /></If>
       <Stats columns={narrow() ? 3 : 6} items={numbers()} />
       <If when={session()} else={<Filters />}><Talk /></If>

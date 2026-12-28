@@ -179,7 +179,7 @@ export function Models() {
   void loadPrices();
   cleanup(listen((event) => { if (event === "open") void reload(); }));
   return (
-    <If when={data()} else={<If when={problem()} else={<Empty icon="spin" title="正在读取模型" />}><Empty icon="warn" title="读不到模型" text={problem()}><Button text="重试" icon="retry" variant="primary" onPress={() => { void reload(); void loadPrices(); }} /></Empty></If>}>
+    <If when={data()} else={<If when={problem()} else={<Empty icon="spin" title="正在读取模型" />}><Empty icon="warn" title="读不到模型" text={problem()}><Button text="重试" icon="refresh" variant="primary" onPress={() => { void reload(); void loadPrices(); }} /></Empty></If>}>
       <View class="flex-row flex-wrap items-center gap-2">
         <SearchField class={narrow() ? "w-full" : "w-64"} value={query()} placeholder="找模型或叫法" onChange={query.set} />
         <Segmented label="看哪些" value={tab()} options={[{ value: "all", text: "全部" }, { value: "on", text: "启用" }, { value: "off", text: "停用" }, { value: "loose", text: `未归类 ${data()?.unnamed.length || ""}`.trim() }]} onChange={tab.set} />      </View>

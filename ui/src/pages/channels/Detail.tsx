@@ -53,7 +53,7 @@ function numbers(channel: Channel): StatItem[] {
     { key: "cost", label: "今天花费", icon: "cost", value: now?.cost_usd == null ? "–" : T.money(now.cost_usd), note: now?.unpriced ? <Pill text={`${now.unpriced} 无价格`} tone="yellow" /> : <Label size="xs" tone="muted" text="官方价" /> },
     { key: "rate", label: "缓存率", icon: "cache", value: rate == null ? "–" : T.percent(rate, 1), tone: rate == null ? "faint" : T.level.cache(rate) },
     { key: "first", label: "平均首字", icon: "firstToken", value: now?.ttft_ms == null ? "–" : T.duration(now.ttft_ms), tone: now?.ttft_ms == null ? "faint" : T.level.first(now.ttft_ms) },
-    { key: "left", label: "余额", icon: "balance", value: left?.unlimited ? "不限" : left?.left == null ? "–" : left.currency === "USD" ? T.money(left.left) : `${left.currency === "CNY" ? "¥" : left.currency + " "}${left.left.toFixed(2)}`, tone: left?.low ? "yellow" : undefined, note: <Label size="xs" tone="muted" text={left?.error ?? (left?.checked_ms ? `${T.ago(left.checked_ms)}查的` : "上游没有给")} tip={left?.error ?? undefined} /> },
+    { key: "left", label: "余额", icon: "balance", value: left?.unlimited ? "不限" : left?.left == null ? "–" : left.currency === "USD" ? T.money(left.left) : `${left.currency === "CNY" ? "¥" : left.currency + " "}${left.left.toFixed(2)}`, tone: left?.low ? "yellow" : undefined, note: <Label size="xs" tone="muted" text={left?.error ? "查不到" : left?.checked_ms ? `${T.ago(left.checked_ms)}查的` : "上游没有给"} /> },
     { key: "ok", label: "能用的账号", icon: "account", value: `${usable(channel).length} / ${channel.accounts.length}`, tone: usable(channel).length ? undefined : "red" },
   ];
 }
@@ -76,7 +76,6 @@ function Head(props: { channel: Channel; onDelete: () => void }) {
   );
 }
 function Accounts(props: { channel: Channel }) {
-  const height = () => 36 + Math.min(8, Math.max(1, props.channel.accounts.length)) * (narrow() ? 108 : 52);
   const refresh = () => run("quota", async () => {
     const got = await Promise.allSettled(props.channel.accounts.filter((one) => one.enabled && one.kind !== "client_login").map((one) => accountAction(one.id, one.kind === "api_key" ? "balance" : "usage")));
     await load();
@@ -87,7 +86,7 @@ function Accounts(props: { channel: Channel }) {
   return (
     <Card flush title={`账号 ${props.channel.accounts.length}`} icon="account" actions={<><Button size="sm" variant="ghost" icon="refresh" text="查额度" busy={busy().quota} disabled={!props.channel.accounts.length} onPress={refresh} /><Button size="sm" icon="plus" text="添加账号" onPress={() => go("channels", String(props.channel.id), "add")} /></>}>
       <If when={props.channel.accounts.length} else={<Empty icon="key" title="还没有账号" text="加一个才能用这个渠道。" />}>
-        <View style={{ height: height() }}><DataTable label="账号" twoLines rows={props.channel.accounts} columns={columns} card={card(() => props.channel)} onRow={(row) => opened.set(row.id)} /></View>
+        <DataTable fit={8} label="账号" twoLines rows={props.channel.accounts} columns={columns} card={card(() => props.channel)} onRow={(row) => opened.set(row.id)} />
       </If>
       <Each of={props.channel.accounts.filter((one) => tests()[`a${one.id}`] !== undefined)} key={(one) => one.id}>{(one) => <View class="gap-1 border-t border-line px-4 py-2.5"><Label size="xs" tone="muted" text={nameOf(one())} /><Outcome result={tests()[`a${one().id}`]} /></View>}</Each>
     </Card>
@@ -187,6 +186,7 @@ export function Detail(props: { channel: Channel }) {
       <Outcome result={tests()[`c${props.channel.id}`]} />
       <Scroll class="min-h-0 flex-1" contentClass="gap-3 pb-6">
         <Stats columns={narrow() ? 3 : 6} items={numbers(props.channel)} />
+        <If when={leftOf(props.channel)?.error}>{(why) => <Label size="xs" tone="muted" wrap text={`余额查不到：${why()}`} />}</If>
         <Accounts channel={props.channel} />
         <View class={row()}><Faces class={half()} channel={props.channel} /><Models class={half()} channel={props.channel} /></View>
         <Aliases channel={props.channel} />
