@@ -85,7 +85,7 @@ function Batch() {
     }
     editing.set(null);
   };
-  const remove = async () => { if (await run("delete", () => removeAll(chosen()))) asking.set(false); };
+  const remove = () => { asking.set(false); void removeAll(chosen()); };
   const title = () => (editing() === "priority" ? t("common.priority") : t("channels.proxy"));
   return (
     <>
@@ -104,7 +104,7 @@ function Batch() {
       <Dialog open={!!editing()} onClose={() => editing.set(null)} title={title()} footer={<><Button text={t("common.cancel")} onPress={() => editing.set(null)} /><Button text={t("channels.apply")} variant="primary" disabled={!valid()} onPress={apply} /></>}>
         <Field label={title()} help={editing() === "priority" ? t("channels.priority_help") : t("channels.proxy_help_global")}><TextField mono label={title()} number={editing() === "priority"} value={draft()} onChange={draft.set} onSubmit={apply} /></Field>
       </Dialog>
-      <Confirm open={asking()} onClose={() => asking.set(false)} danger busy={busy().delete} title={t("channels.delete_n", { n: n() })} action={t("common.delete")} text={t("channels.delete_n_text", { n: chosen().reduce((sum, one) => sum + one.accounts.length, 0) })} onConfirm={remove} />
+      <Confirm open={asking()} onClose={() => asking.set(false)} danger title={t("channels.delete_n", { n: n() })} action={t("common.delete")} text={t("channels.delete_n_text", { n: chosen().reduce((sum, one) => sum + one.accounts.length, 0) })} onConfirm={remove} />
     </>
   );
 }

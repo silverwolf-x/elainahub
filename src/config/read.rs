@@ -315,7 +315,10 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
     if !base_url.is_empty() {
         base_url = discover::normalize(&base_url).map_err(|e| node.wrong("base_url", e))?.0;
     }
-    let fresh = found.discovery.filter(|_| found.from == base_url);
+    let accounts: Vec<AccountConfig> = node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?;
+    // 换成只用登录以后，以前拿密钥测到的就不算数了。
+    let keyed = accounts.is_empty() || accounts.iter().any(|a| a.kind == AccountKind::ApiKey);
+    let fresh = found.discovery.filter(|_| keyed && found.from == base_url);
     let mut discovery = fresh.unwrap_or_else(|| Discovery {
         base_url: String::new(),
         vendor: "other".into(),
@@ -394,7 +397,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
         aliases: node.map("aliases")?,
-        accounts: node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?,
+        accounts,
         base_url,
         discovery,
         hidden: found.hidden,

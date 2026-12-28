@@ -20,7 +20,7 @@ use crate::now_ms;
 use crate::said::Said;
 use crate::secrets::hex;
 use crate::store::redact::HeaderRules;
-use crate::types::{AccountConfig, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy};
+use crate::types::{AccountConfig, AccountKind, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy};
 
 /// 一个渠道的发现缓存。
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -121,6 +121,12 @@ pub struct Channel {
     pub discovery: Discovery,
     /// 隐藏提示词的检测记录。
     pub hidden: Vec<HiddenCheck>,
+}
+
+impl Channel {
+    pub(crate) fn has_api_key(&self) -> bool {
+        self.accounts.iter().any(|a| a.kind == AccountKind::ApiKey)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

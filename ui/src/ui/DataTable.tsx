@@ -107,6 +107,8 @@ export function DataTable<T extends { id: string | number }>(props: {
   });
   const slots = computed(() => Object.fromEntries(props.columns.filter((one) => one.amount).map((one) => [one.key, widest(one.amount!.kind, props.rows.map(one.amount!.value), one.amount!.digits)])));
   const data = computed(() => view().map((row) => Object.fromEntries([["id", String(row.id)], ...props.columns.map((one) => [one.key, one.text(row)])])));
+  /** 有没有勾选列。直接看 props.select 会连勾了哪些一起跟着，勾一行就重建所有格子。 */
+  const selectable = computed(() => !!props.select);
   const picked = computed(() => new Set<T["id"]>(props.select?.picked));
   const pick = (ids: T["id"][], on: boolean) => props.select!.onChange(pickAll(props.select!.picked, ids, on));
   const box = (row: () => T) => <Checkbox focusable={false} label={t("common.select_name", { name: props.select!.name(row()) })} on={picked().has(row().id)} onChange={(on) => pick([row().id], on)} />;
@@ -120,7 +122,7 @@ export function DataTable<T extends { id: string | number }>(props: {
     const end = props.columns.find((one) => one.key === cell.key)?.align === "end";
     return <View class={`size-full justify-center px-2 ${end ? "items-end" : "items-start"}`}><Text class="truncate text-xs text-muted-foreground">{cell.title}</Text></View>;
   };
-  const ticks = () => (props.select ? [{
+  const ticks = () => (selectable() ? [{
     key: "pick", title: "", width: 40, minWidth: 40,
     renderCell: (cell: { row: number }) => {
       let last = view()[cell.row];
@@ -178,7 +180,7 @@ export function DataTable<T extends { id: string | number }>(props: {
         data={data()} columns={columns()} accessibilityLabel={props.label} class="min-h-0 flex-1"
         rowHeight={props.rowHeight ?? (props.twoLines ? 52 : 44)} headerHeight={34} fontSize={13} rowHeader={false}
         sort={sort()} onSortChange={(event) => sort.set(event.sort)}
-        renderHeaderCell={props.select ? head : undefined}
+        renderHeaderCell={selectable() ? head : undefined}
         onRowPress={({ row, column }) => { if (!props.select || column !== 0) open(row); }} onRowActivate={({ row }) => open(row)}
         hasMore={props.hasMore} loading={props.loading} onLoadMore={() => props.onLoadMore?.()}
         empty={props.empty}

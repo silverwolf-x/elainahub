@@ -1,8 +1,8 @@
-//! 管理页：程序旁边 `ui/` 目录里打包好的静态文件，启动时读进内存。
-//! 只按表里的名字查，请求路径碰不到磁盘。查找 O(1)，空间是全部文件的字节数。
+//! 管理页：程序旁边 `ui/` 目录里打包好的静态文件。启动时只记下有哪些，浏览器来要时才读盘。
+//! 只认表里的名字，拼不出目录外的路径。查找 O(1)，常驻内存只有文件名。转发不经过这里。
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use hyper::header::{
@@ -11,6 +11,7 @@ use hyper::header::{
 };
 use hyper::{Response, StatusCode};
 use percent_encoding::percent_decode_str;
+use tokio::task::spawn_blocking;
 
 use crate::notice::Notices;
 use crate::said::Said;
@@ -24,9 +25,9 @@ const POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; 
 struct Asset {
     kind: &'static str,
     cache: &'static str,
-    plain: Bytes,
-    br: Option<Bytes>,
-    gz: Option<Bytes>,
+    path: PathBuf,
+    br: bool,
+    gz: bool,
 }
 
 pub(crate) struct Site {
@@ -50,14 +51,14 @@ impl Site {
     }
 
     /// 页面的地址都在 `#` 后面，所以路径只对应文件。`None` 表示这个路径不是页面的。
-    pub(crate) fn get(&self, path: &str, headers: &HeaderMap, language: &str) -> Option<Response<Body>> {
+    pub(crate) async fn get(&self, path: &str, headers: &HeaderMap, language: &str) -> Option<Response<Body>> {
         let name = percent_decode_str(path.strip_prefix('/')?).decode_utf8_lossy();
         let name = if name.is_empty() { "index.html" } else { &*name };
         let mut response = match (&self.missing, self.files.get(name)) {
             (Some(say), _) if name == "index.html" => {
                 reply(StatusCode::SERVICE_UNAVAILABLE, TEXT, say.text(language).into())
             }
-            (_, asset) => Self::send(asset?, headers),
+            (_, asset) => Self::send(asset?, headers, language).await,
         };
         let all = response.headers_mut();
         all.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
@@ -65,18 +66,28 @@ impl Site {
         Some(response)
     }
 
-    fn send(asset: &Asset, headers: &HeaderMap) -> Response<Body> {
-        let packed = [("br", &asset.br), ("gzip", &asset.gz)]
+    async fn send(asset: &Asset, headers: &HeaderMap, language: &str) -> Response<Body> {
+        let packed = [("br", ".br", asset.br), ("gzip", ".gz", asset.gz)]
             .into_iter()
-            .find_map(|(coding, body)| body.as_ref().filter(|_| accepts(headers, coding)).map(|body| (coding, body)));
-        let body = packed.map_or(&asset.plain, |(_, body)| body).clone();
+            .find(|(coding, _, there)| *there && accepts(headers, coding));
+        let mut path = asset.path.clone().into_os_string();
+        path.push(packed.map_or("", |(_, suffix, _)| suffix));
+        let read = spawn_blocking(move || std::fs::read(path)).await;
+        let body = match read.map_err(io::Error::from).and_then(|read| read) {
+            Ok(body) => Bytes::from(body),
+            // 程序开着时文件被删或被换掉了。
+            Err(e) => {
+                let say = Said::new("notice.webui_missing").with("detail", e.to_string());
+                return reply(StatusCode::SERVICE_UNAVAILABLE, TEXT, say.text(language).into());
+            }
+        };
         let mut response = reply(StatusCode::OK, asset.kind, body);
         let all = response.headers_mut();
         all.insert(CACHE_CONTROL, HeaderValue::from_static(asset.cache));
-        if asset.br.is_some() || asset.gz.is_some() {
+        if asset.br || asset.gz {
             all.insert(VARY, HeaderValue::from_static("accept-encoding"));
         }
-        if let Some((coding, _)) = packed {
+        if let Some((coding, ..)) = packed {
             all.insert(CONTENT_ENCODING, HeaderValue::from_static(coding));
         }
         response
@@ -95,30 +106,30 @@ fn accepts(headers: &HeaderMap, coding: &str) -> bool {
 fn open() -> io::Result<HashMap<String, Asset>> {
     let root = std::env::current_exe()?.with_file_name("ui");
     let mut all = HashMap::new();
-    read(&root, &root, &mut all)?;
+    list(&root, &root, &mut all)?;
     if !all.contains_key("index.html") {
         return Err(io::Error::other("ui/index.html not found"));
     }
     let names: Vec<String> = all.keys().filter(|n| !n.ends_with(".br") && !n.ends_with(".gz")).cloned().collect();
     let pair = |name: String| {
-        let plain = all.remove(&name)?;
-        let br = all.remove(&format!("{name}.br"));
-        let gz = all.remove(&format!("{name}.gz"));
-        let asset = Asset { kind: kind(&name), cache: cache(&name), plain, br, gz };
+        let path = all.remove(&name)?;
+        let br = all.contains_key(&format!("{name}.br"));
+        let gz = all.contains_key(&format!("{name}.gz"));
+        let asset = Asset { kind: kind(&name), cache: cache(&name), path, br, gz };
         Some((name, asset))
     };
     Ok(names.into_iter().filter_map(pair).collect())
 }
 
-fn read(root: &Path, dir: &Path, out: &mut HashMap<String, Bytes>) -> io::Result<()> {
+fn list(root: &Path, dir: &Path, out: &mut HashMap<String, PathBuf>) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
-            read(root, &path, out)?;
+            list(root, &path, out)?;
         } else {
-            let name = path.strip_prefix(root).map_err(io::Error::other)?;
-            out.insert(name.to_string_lossy().replace('\\', "/"), std::fs::read(&path)?.into());
+            let name = path.strip_prefix(root).map_err(io::Error::other)?.to_string_lossy().replace('\\', "/");
+            out.insert(name, path);
         }
     }
     Ok(())

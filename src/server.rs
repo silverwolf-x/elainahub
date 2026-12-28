@@ -372,7 +372,7 @@ async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>) ->
     }
     if request.method() == Method::GET {
         let config = engine.app.config();
-        if let Some(page) = site.get(path, request.headers(), &config.language) {
+        if let Some(page) = site.get(path, request.headers(), &config.language).await {
             if !host_allowed(request.headers(), &config.allowed_hosts) {
                 let message = Said::new(HOST_REFUSED).text(&config.language);
                 return error_reply(Protocol::Chat, StatusCode::FORBIDDEN, &message);
