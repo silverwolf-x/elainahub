@@ -147,7 +147,6 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
 pub(super) fn request(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("error.request_missing");
     let id: u64 = id.parse().map_err(|_| missing())?;
-    let subject = i64::try_from(id).map_err(|_| missing())?;
     let mut detail = app.store.detail(id)?.ok_or_else(missing)?;
     let plugins = app.snapshot().plugins.clone();
     let bill = app.store.read(|db| {

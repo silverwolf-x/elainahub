@@ -156,7 +156,7 @@ fn delete_details(db: &Db, before: i64) -> Result<Option<(i64, i64)>, DbError> {
 /// 记下键大于 `after` 的一块头用到的字典项。返回这块最后的键，扫完了是 `None`。O(这块头的字节)。
 fn mark_pairs(db: &Db, after: i64, used: &mut HashSet<i64>) -> Result<Option<i64>, DbError> {
     let mut rows = db.prepare("SELECT key, req, res, stream FROM headers WHERE key > ?1 ORDER BY key LIMIT ?2")?;
-    rows.bind(&[Value::Int(after), Value::Int(CHUNK)])?;
+    rows.bind_all(&[Value::Int(after), Value::Int(CHUNK)])?;
     let (mut last, mut seen) = (after, 0);
     while rows.step()? {
         last = rows.int(0);

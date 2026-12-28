@@ -932,7 +932,6 @@ impl Writer {
                 continue;
             };
             self.shared.parse_errors.fetch_add(p.unread.into(), Relaxed);
-            let bad = failed(p.status, p.outcome);
             self.batch.push_back(Box::new(p));
         }
     }

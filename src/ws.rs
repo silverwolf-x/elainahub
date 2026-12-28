@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, timeout};
 
 use crate::upload::SendBody;
-use crate::upstream::{HttpClient, explain};
+use crate::upstream::HttpClient;
 
 const MAX_MESSAGE: u64 = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(15);
@@ -417,7 +417,7 @@ impl Unopened {
     /// 记进请求记录的原文。
     pub(crate) fn detail(&self) -> String {
         match self {
-            Unopened::Transport(e) => explain(e),
+            Unopened::Transport(e) => crate::chain(e),
             Unopened::Timeout => "handshake timeout".to_owned(),
             Unopened::Refused(response) => format!("HTTP {}", response.status().as_u16()),
             Unopened::Upgrade(e) => e.to_string(),
