@@ -3,19 +3,18 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{Failure, Outcome, trial, upstreams};
+use super::{Failure, Outcome, trial};
 use crate::config::Channel;
+use crate::discover;
 use crate::said::Said;
 use crate::sqlite::{DbError, Value as Cell};
-use crate::types::{HiddenCheck, Origin};
+use crate::types::{HiddenCheck, Origin, Protocol};
 use crate::{App, now_ms};
 
 /// 一句 hi 不该超过这么多 token。
 pub(super) const THRESHOLD: u32 = 100;
 /// 每个账号和模型留多少次测量。
 const PAST: usize = 20;
-const NOT_CHAT: [&str; 9] = ["embed", "image", "tts", "whisper", "audio", "rerank", "moderation", "realtime", "dall-e"];
-
 /// 界面要的结论文字。
 pub(super) fn view(check: &HiddenCheck) -> Value {
     let (verdict, say) = match check.tokens {
@@ -110,17 +109,11 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
     Ok(json!({ "items": items }))
 }
 
-/// 默认测哪个模型：上次测过的，其次第一个聊天模型。
-pub(super) fn default_model(channel: &Channel, account: u32) -> Option<String> {
-    let last = channel.hidden.iter().rev().find(|c| c.account == account && !c.model.is_empty());
-    let first = || {
-        let models = upstreams::shown(channel).models.into_iter().chain(channel.aliases.values().cloned());
-        models.into_iter().find(|m| {
-            let name = m.to_ascii_lowercase();
-            !NOT_CHAT.iter().any(|mark| name.contains(mark))
-        })
-    };
-    last.map(|c| c.model.clone()).or_else(first)
+/// 默认测哪个模型：列出的里面按价表挑最便宜的，一个没列出就用别名指向的。
+pub(super) fn default_model(channel: &Channel, price: &dyn Fn(&str) -> Option<f64>) -> Option<String> {
+    let aliased = || channel.aliases.values().find(|to| !to.is_empty()).map(String::as_str);
+    let picked = discover::pick_model(Protocol::Chat, discover::listed_models(channel), price);
+    picked.or_else(aliased).map(str::to_owned)
 }
 
 /// 发一句 hi。返回上游计的输入 token（没报告用量是空的）和请求编号。

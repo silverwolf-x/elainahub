@@ -64,7 +64,7 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
     let mut members: Vec<Vec<Value>> = vec![Vec::new(); index.rules.len()];
     let mut loose: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
     for channel in &snapshot.config.channels {
-        for model in channel.discovery.models.iter().map(|model| bare(model)) {
+        for model in discover::listed_models(channel).iter().map(|model| bare(model)) {
             match index.find(model) {
                 Some(at) => {
                     let effort = index.effort(model);

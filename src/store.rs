@@ -66,7 +66,8 @@ struct HourKey {
 struct Hour {
     n: u64,
     errors: u64,
-    /// 其中网关自己探测的次数，和这里面没成功的。看板的失败数和成功率不算它们。
+    /// 网关自己发的（见 `Origin::is_own`）条数和其中没成功的，看板的失败数和成功率不算它们。
+    /// 库里的列名仍是 `n_probe`、`n_probe_err`。
     probes: u64,
     probe_errors: u64,
     no_detail: u64,
@@ -234,12 +235,12 @@ impl Queue {
             protocol: r.req.protocol,
         };
         let bad = failed(r.status, r.outcome);
-        let probe = r.origin.is_probe();
+        let own = r.origin.is_own();
         let one = Hour {
             n: 1,
             errors: u64::from(bad),
-            probes: u64::from(probe),
-            probe_errors: u64::from(probe && bad),
+            probes: u64::from(own),
+            probe_errors: u64::from(own && bad),
             no_detail: 1,
             usage,
             ..Hour::default()

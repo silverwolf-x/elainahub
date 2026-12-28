@@ -37,7 +37,7 @@ function add(into: Sum, row: UsageRow) {
 /** 成功率。网关自己的探测成败都不算。 */
 export const okRate = (s: Sum) => (s.requests > s.probes ? 1 - s.errors / (s.requests - s.probes) : null);
 /** 跳到请求页看没成功的，条数要和 `errors` 一致。 */
-export const FAILURES = { result: "error", origin: "no_probe" };
+export const FAILURES = { result: "error", origin: "external" };
 export const firstOf = (s: Sum) => (s.firstN > 0 ? s.firstSum / s.firstN : null);
 export const speedOf = (s: Sum) => (s.speedSeconds > 0 ? s.speedTokens / s.speedSeconds : null);
 export const valueOf = (s: Sum, m: Metric) => (m === "cost" ? s.cost : m === "count" ? s.requests : s.input + s.output);

@@ -386,12 +386,12 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         protocol: p.protocol,
     };
     let bad = failed(p.status, p.outcome);
-    let probe = p.origin.is_probe();
+    let own = p.origin.is_own();
     let hour = Hour {
         n: 1,
         errors: u64::from(bad),
-        probes: u64::from(probe),
-        probe_errors: u64::from(probe && bad),
+        probes: u64::from(own),
+        probe_errors: u64::from(own && bad),
         no_detail: 0,
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),

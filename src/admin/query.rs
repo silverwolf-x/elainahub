@@ -119,7 +119,7 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         q: text("q"),
         unpriced: query.flag("unpriced")? == Some(true),
     };
-    let known = ["client", "plugin", "probe", "hidden", "test", "no_probe"];
+    let known = ["client", "plugin", "probe", "hidden", "test", "external"];
     if filter.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
         return Err(choice("origin", &known));
     }

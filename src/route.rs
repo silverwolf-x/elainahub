@@ -742,7 +742,7 @@ impl Routes {
                 }
             }
         }
-        config.channels.iter().flat_map(|c| &c.discovery.models).for_each(|model| index.learn(bare(model)));
+        config.channels.iter().flat_map(|c| discover::listed_models(c)).for_each(|model| index.learn(bare(model)));
         let mut sources: Vec<Source> = Vec::new();
         // 归到了官方名下的原名：还能请求，但不在模型列表里单独列出。
         let mut folded: BTreeSet<String> = BTreeSet::new();

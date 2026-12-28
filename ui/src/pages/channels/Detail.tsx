@@ -8,7 +8,7 @@ import { Amount, Brand, Button, Card, type Column, Confirm, DataTable, Dots, Edi
 import { AccountDrawer, opened } from "./Account";
 import { PluginViews } from "../plugins/Views";
 import { brandOf, host, Left, leftOf, Multiplier, nameOf, Outcome, protocolsOf, stateOf, troubleOf, usable, Window } from "./cells";
-import { busy, channels, load, move, run, save, test, tests, today } from "./state";
+import { busy, channels, load, move, run, save, test, tests, today, loginOnly } from "./state";
 import { Overrides } from "./Overrides";
 import { FullTest, fullTest, tested, testing, TestResult } from "./Test";
 
@@ -101,9 +101,20 @@ function Accounts(props: { channel: Channel }) {
 function Faces(props: { channel: Channel; class: string }) {
   const at = (id: Protocol) => props.channel.discovery.endpoints.find((one) => one.protocol === id);
   const set = async (id: Protocol, prefix: string) => { if (await save([{ channel: props.channel.id, name: `endpoints/${id}`, value: prefix || null }], prefix ? t("channels.url_saved") : t("channels.url_auto"), false)) await load(); };
-  const look = (id: Protocol) => { const one = at(id); return one?.manual ? { get text() { return t("channels.manual"); }, icon: "edit" as const, tone: "blue" as const } : one?.status === "yes" ? { get text() { return t("channels.usable"); }, icon: "ok" as const, tone: "green" as const } : one?.status === "no" ? { get text() { return t("channels.none"); }, icon: "cancel" as const, tone: "faint" as const } : { get text() { return t("channels.undetected"); }, icon: "info" as const, tone: "muted" as const }; };
+  const look = (id: Protocol) => { const one = at(id); return one?.manual ? { get text() { return t("channels.manual"); }, icon: "edit" as const, tone: "blue" as const } : one?.status === "yes" ? { get text() { return t("channels.usable"); }, icon: "ok" as const, tone: "green" as const } : one?.status === "no" ? { get text() { return t("channels.none"); }, icon: "cancel" as const, tone: "faint" as const } : login() ? { get text() { return t("channels.none"); }, icon: "cancel" as const, tone: "faint" as const } : { get text() { return t("channels.undetected"); }, icon: "info" as const, tone: "muted" as const }; };
+  const login = () => loginOnly(props.channel);
+  // 客户端登录只在客户端请求时能用，网关自己发不了检测请求。
+  const can = () => props.channel.accounts.some((one) => one.enabled && one.kind !== "client_login");
+  const detect = () => run("rediscover", async () => {
+    const hidden = login();
+    const after = await rediscover(props.channel.id);
+    await load();
+    if (!hidden) return void toast(t("channels.detected"));
+    const check = [...after.hidden].sort((a, b) => b.checked_at_ms - a.checked_at_ms)[0];
+    toast(!check || check.error ? { text: t("channels.hidden_failed", { why: say(check?.error) }), tone: "red" } : t("channels.hidden_done"));
+  });
   return (
-    <Card title={t("common.api")} icon="login" class={props.class} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.rediscover")} busy={busy().rediscover} tip={t("channels.rediscover_tip")} onPress={() => run("rediscover", async () => { await rediscover(props.channel.id); await load(); toast(t("channels.detected")); })} />}>
+    <Card title={t("common.api")} icon="login" class={props.class} actions={<If when={can()}><Button size="sm" variant="ghost" icon="refresh" text={login() ? t("channels.hidden_only_run") : t("channels.rediscover")} busy={busy().rediscover} tip={login() ? t("channels.hidden_only_tip") : t("channels.rediscover_tip")} onPress={detect} /></If>}>
       <Each of={FACES} key={(id) => id}>{(id) => (
         <View class={narrow() ? "gap-1" : "flex-row items-center gap-2"}>
           <View class="flex-row items-center gap-2"><View class="w-32"><ProtocolPill protocol={id()} /></View>
@@ -114,7 +125,7 @@ function Faces(props: { channel: Channel; class: string }) {
           </View>
         </View>
       )}</Each>
-      <Label size="xs" tone="muted" wrap text={[props.channel.discovery.latency_ms != null && t("channels.latency_full", { time: T.duration(props.channel.discovery.latency_ms) }), props.channel.discovery.checked_at_ms > 0 && t("channels.detected_at", { ago: T.ago(props.channel.discovery.checked_at_ms) })].filter(Boolean).join(" · ") || t("channels.never_detected")} />
+      <Label size="xs" tone="muted" wrap text={[props.channel.discovery.latency_ms != null && t("channels.latency_full", { time: T.duration(props.channel.discovery.latency_ms) }), props.channel.discovery.checked_at_ms > 0 && t("channels.detected_at", { ago: T.ago(props.channel.discovery.checked_at_ms) })].filter(Boolean).join(" · ") || (login() ? t("channels.login_face") : t("channels.never_detected"))} />
     </Card>
   );
 }
@@ -127,7 +138,7 @@ function Models(props: { channel: Channel; class: string }) {
   return (
     <Card title={t("channels.models_title", { n: props.channel.discovery.models.length })} icon="models" class={props.class} actions={<SearchField class="w-40" label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} />}>
       <If when={list().length} else={<Label tone="muted" text={props.channel.discovery.models.length ? t("common.no_match") : t("channels.not_read")} />}>
-        <If when={keyed()}><Label size="xs" tone="muted" text={t("channels.click_test")} /></If>
+        <If when={keyed()}><Label size="xs" tone="muted" wrap text={keyed()!.kind === "api_key" ? t("channels.click_test") : t("channels.click_test_login")} /></If>
         <View class="flex-row flex-wrap gap-1.5"><Each of={all() ? list() : list().slice(0, LIMIT)} key={(one) => one}>{(one) => <Button size="sm" text={one()} disabled={!keyed()} busy={tests()[key(one())] === null} icon={tests()[key(one())] ? (tests()[key(one())]!.ok ? "ok" : "bad") : undefined} onPress={() => test(key(one()), props.channel, keyed(), one())} />}</Each>
           <If when={!all() && list().length > LIMIT}><Button size="sm" variant="ghost" text={t("channels.more_n", { n: list().length - LIMIT })} onPress={() => all.set(true)} /></If></View>
         <Each of={list().filter((one) => tests()[key(one)])} key={(one) => one}>{(one) => <View class="gap-1"><Label size="xs" tone="muted" text={one()} /><Outcome result={tests()[key(one())]} /></View>}</Each>
@@ -167,7 +178,7 @@ function Aliases(props: { channel: Channel }) {
 }
 function Hidden(props: { channel: Channel; class: string }) {
   return (
-    <Card title={t("channels.hidden_title")} icon="hidden" class={props.class} actions={<Button size="sm" variant="ghost" icon="test" text={t("channels.hidden_run")} busy={busy().hidden} tip={t("channels.hidden_tip")} onPress={() => run("hidden", async () => { await rediscover(props.channel.id, true); await load(); })} />}>
+    <Card title={t("channels.hidden_title")} icon="hidden" class={props.class} actions={<If when={props.channel.accounts.some((one) => one.enabled && one.kind !== "client_login")}><Button size="sm" variant="ghost" icon="test" text={t("channels.hidden_run")} busy={busy().hidden} tip={t("channels.hidden_tip")} onPress={() => run("hidden", async () => { await rediscover(props.channel.id, true); await load(); })} /></If>}>
       <If when={props.channel.hidden.length} else={<Label tone="muted" wrap text={t("channels.hidden_empty")} />}>
         <Each of={props.channel.hidden} key={(one) => `${one.account}/${one.model}`}>{(one) => (
           <View class="gap-0.5"><View class="flex-row items-center gap-2"><StateMark icon={one().verdict === "signal" ? "warn" : one().verdict === "no_evidence" ? "ok" : "info"} tone={one().verdict === "signal" ? "yellow" : one().verdict === "no_evidence" ? "green" : "muted"} text={one().tokens == null ? t("channels.cant_tell") : t("channels.hi_counted", { n: T.count(one().tokens!) })} /><Label size="xs" tone="muted" grow text={one().model} /></View>

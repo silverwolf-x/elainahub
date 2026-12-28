@@ -750,8 +750,9 @@ impl Origin {
         matches!(self, Origin::Client)
     }
 
-    pub fn is_probe(&self) -> bool {
-        matches!(self, Origin::Probe)
+    /// 网关自己发的：接口检测、隐藏提示词、用户点的测试。不算进失败数和成功率。
+    pub fn is_own(&self) -> bool {
+        matches!(self, Origin::Probe | Origin::Hidden | Origin::Test)
     }
 
     /// 代发它的插件。不是插件发的就是空的。
@@ -866,7 +867,7 @@ pub struct RequestQuery {
     pub model: Option<String>,
     /// 是其中一种就算。编号见 `elaina_plugin::outcome`。
     pub outcomes: Vec<u8>,
-    /// 谁发的，写法同 `Origin::name`；`no_probe` 是除探测外全部。
+    /// 谁发的，写法同 `Origin::name`；`external` 是除网关自己发的（probe、hidden、test）外全部。
     pub origin: Option<String>,
     /// 从这个 Unix 毫秒起，含。
     pub since: Option<i64>,
@@ -1001,9 +1002,9 @@ pub struct UsageRow {
     /// 渠道和账号的名字，其余为空。
     pub name: String,
     pub requests: u64,
-    /// 没成功的次数，不含网关自己的探测。
+    /// 没成功的次数，不含网关自己发的检测和测试。
     pub errors: u64,
-    /// `requests` 里网关自己探测的次数。算成功率时从分母里扣掉。
+    /// `requests` 里网关自己发的检测和测试次数。算成功率时从分母里扣掉。
     pub probes: u64,
     /// 其中只剩用量、没有明细的请求。
     pub no_detail: u64,

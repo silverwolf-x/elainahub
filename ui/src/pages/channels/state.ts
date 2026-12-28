@@ -146,13 +146,15 @@ export interface Tested { ok: boolean; text: string; facts: string; request: num
 export const tests = signal<Record<string, Tested | null>>({});
 const put = (key: string, value: Tested | null) => tests.update((all) => ({ ...all, [key]: value }));
 export const testable = (channel: Channel) => channel.accounts.find((one) => one.enabled && one.kind === "api_key") ?? channel.accounts.find((one) => one.enabled && one.kind !== "client_login");
-/** 密钥账号发一句真的话，走网关并记账；登录账号查一次额度看登录还在不在。 */
+/** 只有登录账号：接口固定，没有模型列表可读。 */
+export const loginOnly = (channel: Channel) => channel.accounts.length > 0 && channel.accounts.every((one) => one.kind !== "api_key");
+/** 点了型号就发一句真的话，走网关并记账；没点型号时，密钥账号同样发一句，登录账号只查一次额度看登录还在不在，不花钱。 */
 export async function test(key: string, channel: Channel, account: Account | undefined, model = "") {
   if (tests()[key] === null) return;
   if (!account) return void put(key, { ok: false, get text() { return t("channels.no_enabled"); }, facts: "", request: null });
   put(key, null);
   try {
-    if (account.kind !== "api_key") {
+    if (account.kind !== "api_key" && !model) {
       const { message } = await accountAction(account.id, "test");
       put(key, { ok: true, get text() { return say(message) || t("channels.fine"); }, facts: "", request: null });
     } else {

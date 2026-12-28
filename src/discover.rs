@@ -17,7 +17,7 @@ use crate::now_ms;
 use crate::parse::usage_of;
 use crate::relay::Log;
 use crate::said::{self, Said};
-use crate::types::{Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState};
+use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState};
 use crate::upstream::HttpClient;
 
 mod embedded {
@@ -502,6 +502,31 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         Some((proxy, message)) if !out.responded => Err(Broken::unreachable(proxy, message)),
         _ => Ok(out),
     }
+}
+
+/// 只有登录账号的渠道读不到模型列表和接口，按账号种类定它走哪个官方接口；别的渠道是空的。
+pub(crate) fn login_protocol(channel: &Channel) -> Option<Protocol> {
+    if !channel.discovery.models.is_empty() || channel.accounts.iter().any(|a| a.kind == AccountKind::ApiKey) {
+        return None;
+    }
+    match channel.accounts.first()?.kind {
+        AccountKind::Codex => Some(Protocol::Responses),
+        AccountKind::Claude => Some(Protocol::Messages),
+        AccountKind::ClientLogin if channel.preset == "anthropic" => Some(Protocol::Messages),
+        AccountKind::ClientLogin => Some(Protocol::Responses),
+        AccountKind::ApiKey => None,
+    }
+}
+
+/// 这个渠道列出哪些型号：读到的列表，只有登录账号的用预设的 `login_names`。
+/// 只管列出和挑测试模型，选路放行仍看 `channel.discovery`，没列出的官方模型照样能请求。
+pub(crate) fn listed_models(channel: &Channel) -> &[String] {
+    let id = match login_protocol(channel) {
+        None => return &channel.discovery.models,
+        Some(Protocol::Responses) => "codex",
+        Some(_) => "anthropic",
+    };
+    preset(id).map(|p| p.login_names.as_slice()).unwrap_or_default()
 }
 
 /// 做测试用的模型：价表认识的里面挑最便宜的，都没有价钱才按名字挑。O(型号数)。

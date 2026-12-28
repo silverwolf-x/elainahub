@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Failure, Outcome, hidden, upstreams};
+use super::{Failure, Outcome, hidden};
 use crate::config::Channel;
 use crate::discover::{self, Asked};
 use crate::ledger::Payer;
@@ -177,7 +177,10 @@ pub(super) async fn fingerprint(app: &Arc<App>, ask_for: Fingerprint) -> Outcome
     let account = ask_for.account_id.or_else(first);
     let account = account.ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
     let given = Some(ask_for.model.trim().to_owned()).filter(|model| !model.is_empty());
-    let given = given.or_else(|| hidden::default_model(channel, account));
+    let given = given.or_else(|| {
+        let snapshot = app.snapshot();
+        hidden::default_model(channel, &|model| snapshot.routes.index.price(model))
+    });
     let given = given.ok_or_else(|| Failure::bad(Said::new("error.model_missing")))?;
     let model = channel.aliases.get(&given).filter(|to| !to.is_empty()).unwrap_or(&given);
     let plugins = app.snapshot().plugins.clone();
@@ -246,8 +249,7 @@ pub(super) async fn run(app: &Arc<App>, trial: Trial) -> Outcome {
     let channel = config.channel(trial.channel_id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
     let snapshot = app.snapshot();
     let price = |model: &str| snapshot.routes.index.price(model);
-    let models = upstreams::shown(channel).models;
-    let cheapest = || discover::pick_model(Protocol::Chat, &models, &price);
+    let cheapest = || discover::pick_model(Protocol::Chat, discover::listed_models(channel), &price);
     let given = Some(trial.model.trim()).filter(|model| !model.is_empty()).or_else(cheapest).unwrap_or_default();
     if given.is_empty() {
         return Err(Failure::bad(Said::new("error.model_missing")));

@@ -157,7 +157,7 @@ impl<'a> Known<'a> {
     }
 
     fn header(&self, name: &str, raw: &[u8], side: Side) -> String {
-        let length = || format!("[{} 字节]", raw.len());
+        let length = || format!("({} B)", raw.len());
         let recorded = self.rules.record.iter().any(|r| r == name);
         let show = match classify(name) {
             Class::Secret => return hidden(raw),
@@ -173,7 +173,7 @@ impl<'a> Known<'a> {
         let text = if name == "location" { lossy.split(['?', '#']).next().unwrap_or_default() } else { lossy.as_ref() };
         let mut text = cut(text.to_owned(), MAX_VALUE);
         if matches!(lossy, Cow::Owned(_)) {
-            text.push_str(" [含非 UTF-8 字节]");
+            text.push_str(" (non-UTF-8)");
         }
         text
     }
@@ -183,7 +183,7 @@ impl<'a> Known<'a> {
 fn hidden(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let tail = text.char_indices().rev().nth(3).filter(|_| text.len() >= 12).map_or("", |(at, _)| &text[at..]);
-    format!("[已隐藏，{} 字节]{tail}", raw.len())
+    format!("•••• ({} B){tail}", raw.len())
 }
 
 /// 时间 O(头数 × (头名长 + 值长 × 密钥数))。在写线程上跑。

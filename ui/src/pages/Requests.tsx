@@ -18,7 +18,7 @@ const FIXED: Partial<Record<Kind, Option[]>> = {
   protocol: (["chat", "responses", "messages", "gemini"] as const).map((value) => ({ value, text: protocolName(value) })),
   class: [{ value: "compaction", get text() { return t("requests.compaction"); } }],
   unpriced: [{ value: "1", get text() { return t("common.unpriced"); } }],
-  origin: [{ value: "no_probe", get text() { return t("requests.no_probe"); } }],
+  origin: [{ value: "external", get text() { return t("requests.no_own"); } }],
   stream: [{ value: "1", get text() { return t("requests.stream"); } }, { value: "0", get text() { return t("requests.non_stream"); } }],
   result: [{ value: "ok", get text() { return t("requests.ok"); } }, { value: "error", get text() { return t("requests.not_ok"); } }, ...(["empty", "canceled", "incomplete"] as const).map((value) => ({ value, get text() { return RESULT[value].text; } }))],
 };
@@ -72,7 +72,7 @@ function Filters() {
       <Each of={PICKS} key={(kind) => kind}>{(kind) => <Select class={narrow() ? REQUEST_SIZE.filterNarrow : REQUEST_SIZE.filter} filter clearable searchable={options(kind()).length > 10} label={NAMES[kind()]} value={query()[kind()] || null} options={options(kind())} onChange={(value) => setQuery({ ...query(), [kind()]: value ?? "" })} />}</Each>
       <If when={query().class}><FilterChip on text={t("requests.only_compaction")} onChange={() => toggle("class", "compaction")} /></If>
       <If when={query().unpriced}><FilterChip on text={t("requests.only_unpriced")} onChange={() => toggle("unpriced", "1")} /></If>
-      <If when={query().origin}><FilterChip on text={t("requests.no_probe")} onChange={() => toggle("origin", query().origin)} /></If>
+      <If when={query().origin}><FilterChip on text={t("requests.no_own")} onChange={() => toggle("origin", query().origin)} /></If>
       <View class={active().length || query().q ? "" : "opacity-0"}><Button size="sm" variant="ghost" text={t("requests.clear")} disabled={!active().length && !query().q} onPress={clear} /></View>
     </View>
   );

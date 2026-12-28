@@ -270,7 +270,7 @@ fn conditions<'q>(db: &Db, q: &'q RequestQuery, outcomes: &[u8]) -> Result<(Stri
             "instr(lower(r.model || char(10) || coalesce(r.error, '')), lower(?)) > 0",
             q.q.as_deref().map(Value::Text),
         ),
-        ("r.origin = ?", q.origin.as_deref().filter(|o| *o != "no_probe").map(Value::Text)),
+        ("r.origin = ?", q.origin.as_deref().filter(|o| *o != "external").map(Value::Text)),
     ];
     let mut sql = String::from("1");
     let mut values = Vec::new();
@@ -289,8 +289,8 @@ fn conditions<'q>(db: &Db, q: &'q RequestQuery, outcomes: &[u8]) -> Result<(Stri
             values.push(value);
         }
     }
-    if q.origin.as_deref() == Some("no_probe") {
-        sql.push_str(" AND r.origin <> 'probe'");
+    if q.origin.as_deref() == Some("external") {
+        sql.push_str(" AND r.origin NOT IN ('probe','hidden','test')");
     }
     if q.unpriced {
         // 和 `totals` 的 `cost_unknown` 同一个口径。没有花费表就一条也不算。
