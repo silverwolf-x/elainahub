@@ -132,11 +132,22 @@ jobs:
       contents: write # 建 Release
     env: *env
     steps:
-      - *checkout
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: latest
+          config: .github/cliff.toml
+          args: --current
+        env:
+          OUTPUT: dist/notes.md
       - *toolchain
       - *lock
       - *cache
-      - name: The tag matches Cargo.toml and has hand-written notes
+      - name: The tag matches Cargo.toml
         id: version
         run: |
           set -euo pipefail
@@ -144,7 +155,6 @@ jobs:
           cargo metadata --no-deps --format-version 1 > dist/metadata.json
           version=$(jq -er '.packages[] | select(.name == "elainahub") | .version' dist/metadata.json | tr -d '\r')
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::标签是 $GITHUB_REF_NAME，Cargo.toml 里是 $version"; exit 1; }
-          [ -s "docs/releases/$GITHUB_REF_NAME.md" ] || { echo "::error::缺 docs/releases/$GITHUB_REF_NAME.md"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
           jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
@@ -181,7 +191,7 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           draft: true
-          body_path: docs/releases/${{ github.ref_name }}.md
+          body_path: dist/notes.md
           files: |
             dist/elainahub-portable-x64.zip
             dist/elainahub-setup-x64.exe
