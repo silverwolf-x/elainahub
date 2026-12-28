@@ -76,6 +76,25 @@ fn score(found: &[usize], bank: &[f64]) -> Vec<f64> {
     all
 }
 
+/// 比名字用的样子：不看厂商前缀和大小写，点和横线算一样，日期和 latest 起的尾巴去掉。
+fn plain(name: &str) -> String {
+    let name = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase().replace('.', "-");
+    let dated = |part: &&str| *part != "latest" && !(part.len() >= 4 && part.bytes().all(|b| b.is_ascii_digit()));
+    name.split('-').take_while(dated).collect::<Vec<_>>().join("-")
+}
+
+/// 排第一就是它；参考库里有它、却没进前三，才算不像；其余看不准，没有有效样本就没有结论。
+fn verdict(asked: &str, ranked: &[(&str, f64)]) -> &'static str {
+    let asked = plain(asked);
+    let at = ranked.iter().position(|one| plain(one.0) == asked);
+    match at {
+        _ if ranked.is_empty() => "",
+        Some(0) => "match",
+        None if MODELS.lines().any(|known| plain(known) == asked) => "mismatch",
+        _ => "unknown",
+    }
+}
+
 struct Fingerprint;
 
 impl Plugin for Fingerprint {
@@ -121,6 +140,8 @@ impl Plugin for Fingerprint {
         ranked.iter_mut().for_each(|one| one.1 /= f64::from(valid));
         let first = ranked.first().map(|one| one.0).unwrap_or_default();
         let ranking = ranked.iter().map(|(id, s)| format!("{id} {s:.2}")).collect::<Vec<_>>().join(", ");
+        let model = args["model"].as_str().unwrap_or_default();
+        let verdict = verdict(model, &ranked);
         let int = |key: &str| args[key].as_i64().unwrap_or_default();
         out.row(
             "",
@@ -128,13 +149,14 @@ impl Plugin for Fingerprint {
                 Value::Int(view.now_ms),
                 Value::Int(int("channel")),
                 Value::Int(int("account")),
-                Value::Text(args["model"].as_str().unwrap_or_default().into()),
+                Value::Text(model.into()),
                 Value::Int(valid.into()),
                 Value::Text(first.into()),
                 Value::Text(ranking.as_str().into()),
+                Value::Text(verdict.into()),
             ],
         );
-        out.result(&json!({ "valid": valid, "top": ranked }).to_string());
+        out.result(&json!({ "valid": valid, "top": ranked, "verdict": verdict }).to_string());
         Ok(())
     }
 }
