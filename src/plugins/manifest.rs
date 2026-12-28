@@ -94,8 +94,6 @@ pub struct View {
     pub sql: String,
     pub columns: Vec<Value>,
     #[serde(default)]
-    pub needs: Vec<String>,
-    #[serde(default)]
     pub label: Value,
 }
 

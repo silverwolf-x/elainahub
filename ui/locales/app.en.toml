@@ -304,7 +304,6 @@ external_warn = "It runs with your permissions and can read and write your files
 action_failed = "%{name} failed: %{why}"
 need_number = "Enter a number"
 map_hint = "name=value, comma-separated"
-needs = "Enable first: %{list}"
 no_records = "No records yet"
 first_20 = "Showing the first 20"
 remove_title = "Uninstall plugin"

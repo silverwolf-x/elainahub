@@ -240,15 +240,6 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// 整数也算。
-    pub fn real(&self) -> Option<f64> {
-        match self {
-            Value::Real(v) => Some(*v),
-            Value::Int(v) => Some(*v as f64),
-            _ => None,
-        }
-    }
-
     pub fn text(&self) -> Option<&'a str> {
         match self {
             Value::Text(v) => v.text(),

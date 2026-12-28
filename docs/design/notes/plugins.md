@@ -19,7 +19,6 @@
 | replay | 换渠道重发 | 关 | 外部 | 请求详情 | 是 | 否 | 是 | 336 | 可删 | 很少用 | src/lib.rs:286 (RECORD|TASK), :241 发请求 |
 | ft-cost | 模型和价格 | 开 | 内置 | 看板、请求、渠道 | 是 | 否 | 否 | 1321 | 留 | 看板和请求页都靠它 | src/lib.rs:305 (RECORD|TASK) |
 | ft-key-budget | 密钥预算 | 关 | 内置 | 访问密钥、拒绝的请求 | 是 | 是 | 否 | 398 | 可删 | 一个人用基本用不上 | src/lib.rs:291 (REQUEST|RECORD|TASK) |
-| bill-check | 核对中转扣费 | 关 | 外部 | 渠道页、插件视图 | 是 | 否 | 否 | 437 | 留 | 用中转站时才开 | src/lib.rs:402 (RECORD|TASK), :22 余额路径 |
 | quota-forecast | 额度还能用多久 | 关 | 外部 | 账号页 | 是 | 否 | 否 | 169 | 可删 | 额度条已经够看 | src/lib.rs:121 (RECORD) |
 | ft-facts | 请求明细 | 开 | 内置 | 请求详情 | 是 | 否 | 否 | 85 | 并进主程序 | 主程序一直要读它 | src/lib.rs:71 (RECORD) |
 | ft-headers | 请求头记录 | 开 | 内置 | 请求详情 | 是 | 否 | 否 | 16 | 并进主程序 | 没有自己的代码逻辑 | src/lib.rs:8 (HOOKS=0) |
@@ -33,7 +32,7 @@
 内置插件运行时只能关掉，不能删；只有外部插件能删。plugin.toml 的 needs 缺了，依赖方照样运行，只显示“需要先打开 X”（src/plugins/plan.rs:222-235），所以要按源码看实际少了什么。
 
 - agent-claude-code、agent-codex：关掉后认不出那个客户端的请求类别，按用途换模型只对它失效，另一个客户端照常。
-- ft-cost：没有花费数据，密钥的金额上限和扣费核对失效（次数上限还在）。
+- ft-cost：没有花费数据，密钥的金额上限失效（次数上限还在）。
 - ft-facts：模型被换提醒仍然当场比对（ft-model-check/src/lib.rs 的 record），只是漏掉的补不回来；原说法“没数据”是错的。模型有没有变差依赖它的表。
 - translate：只能同接口直连。
 - ft-bodies：没有存下的请求全文，换渠道重发没东西可发（按 needs 推断，没读 replay 代码）。

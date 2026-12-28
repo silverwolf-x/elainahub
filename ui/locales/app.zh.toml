@@ -304,7 +304,6 @@ external_warn = "它会以你的权限运行，能读写你的文件。只启用
 action_failed = "%{name}没成功：%{why}"
 need_number = "要填数字"
 map_hint = "名字=值，逗号隔开"
-needs = "要先启用：%{list}"
 no_records = "还没有记录"
 first_20 = "只列出前 20 条"
 remove_title = "卸载插件"

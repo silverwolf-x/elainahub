@@ -35,18 +35,15 @@ function cell(id: string, column: PluginTable["columns"][number], value: unknown
 function Rows(props: { one: ViewGot }) {
   return (
     <>
-      <If when={props.one.table?.needs}><Label size="xs" wrap tone="muted" text={t("plugins.needs", { list: T.list(props.one.table?.needs ?? []) })} /></If>
-      <If when={!props.one.table?.needs}>
-        <If when={props.one.table} else={<Label size="xs" wrap tone="red" text={props.one.error} />}>
-          {(table) => (
-            <If when={table().rows.length} else={<Label size="xs" tone="muted" text={t("plugins.no_records")} />}>
-              <Each of={table().rows.slice(0, 20)} key={(_, at) => at}>
-                {(row) => <View class="border-b border-line pb-1"><Label size="xs" wrap text={table().columns.map((c, i) => cell(props.one.id, c, row()[i])).filter(Boolean).join(t("common.comma"))} /></View>}
-              </Each>
-              <If when={table().more || table().rows.length > 20}><Label size="xs" tone="muted" text={t("plugins.first_20")} /></If>
-            </If>
-          )}
-        </If>
+      <If when={props.one.table} else={<Label size="xs" wrap tone="red" text={props.one.error} />}>
+        {(table) => (
+          <If when={table().rows.length} else={<Label size="xs" tone="muted" text={t("plugins.no_records")} />}>
+            <Each of={table().rows.slice(0, 20)} key={(_, at) => at}>
+              {(row) => <View class="border-b border-line pb-1"><Label size="xs" wrap text={table().columns.map((c, i) => cell(props.one.id, c, row()[i])).filter(Boolean).join(t("common.comma"))} /></View>}
+            </Each>
+            <If when={table().more || table().rows.length > 20}><Label size="xs" tone="muted" text={t("plugins.first_20")} /></If>
+          </If>
+        )}
       </If>
     </>
   );
@@ -113,7 +110,7 @@ export function PluginViews(props: { slot: "request" | "overview" | "channel"; s
       register(plugins);
       const query = subject === undefined ? "" : "?subject=" + subject;
       const got = (await Promise.all(plugins.map((one) => readViews(one, (s) => s === slot, () => query)))).flat();
-      const shownViews = got.filter((one) => one.error || (!one.table?.needs && one.table?.rows.length));
+      const shownViews = got.filter((one) => one.error || one.table?.rows.length);
       // 请求上的按钮跟着这个插件的第一块内容走；没内容就不给按钮。
       if (subject !== undefined && slot === "request") {
         for (const plugin of plugins) {

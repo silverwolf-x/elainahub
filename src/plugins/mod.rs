@@ -586,7 +586,7 @@ impl Plugins {
     }
 
     /// 查一个视图。`subject` 是请求、账号或渠道的编号，`since_ms` 是时间窗的起点。
-    /// 返回 `{label, columns, rows, more}`；要的插件没开时返回 `{needs: [编号]}`。
+    /// 返回 `{label, columns, rows, more}`。
     pub fn view(&self, id: &str, at: usize, subject: i64, since_ms: i64, db: &Db) -> Result<Value, Said> {
         let mut shown = self.query(id, at, subject, since_ms, db).map_err(|why| said(id, &why))?;
         // 单元格里可能存着 `said!`。
@@ -611,10 +611,6 @@ impl Plugins {
     fn query(&self, id: &str, at: usize, subject: i64, since_ms: i64, db: &Db) -> Result<Value, String> {
         let plugin = self.running(id)?;
         let view = plugin.manifest.views.get(at).ok_or_else(|| coded(Said::new("error.plugin.no_view").with("id", id).with("n", at)))?;
-        let closed: Vec<&String> = view.needs.iter().filter(|n| self.running(n).is_err()).collect();
-        if !closed.is_empty() {
-            return Ok(json!({ "needs": closed }));
-        }
         table::view(db, view, subject, since_ms)
     }
 

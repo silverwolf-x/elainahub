@@ -34,7 +34,6 @@
 | 66 音频、top_p | 外部插件 `probe` | task，经代发请求 |
 | 67 对比页 | 核心页面 | 各插件用 `slot = "compare"` 的视图贡献列，关掉哪个就少哪几列 |
 | 68 保留与磁盘 | 核心 | 存储的一部分 |
-| 71 账单核对 | 外部插件 `bill-check` | tick 加代发 |
 | 72 额度预测 | 外部插件 `quota-forecast` | record |
 | 73 通知 | 外部插件 `notify` | record；弹窗本身由核心提供 |
 | 74 重放 | 外部插件 `replay` | task；读 `ft_bodies` |

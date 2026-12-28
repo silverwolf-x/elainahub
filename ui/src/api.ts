@@ -391,7 +391,7 @@ export interface Plugin {
   settings: Record<string, unknown> | null;
   manifest: { name?: Words; about?: Words; off?: Words; edits?: boolean; spends?: boolean; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Words }[]; text?: Record<string, Words> };
 }
-export interface PluginTable { columns: { key: string; kind: string; label: Words; values?: Record<string, Words> }[]; rows: unknown[][]; more?: boolean; needs?: string[] }
+export interface PluginTable { columns: { key: string; kind: string; label: Words; values?: Record<string, Words> }[]; rows: unknown[][]; more?: boolean }
 export interface PluginEvent { time_ms: number; plugin: string; kind: string; title: Said | null; text: Said }
 export interface PluginList { items: Plugin[]; paused: Said | null; events: PluginEvent[] }
 
