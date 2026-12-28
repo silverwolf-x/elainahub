@@ -6,6 +6,8 @@ name = "elainahub"
 version = "0.1.1"
 edition = "2024"
 license-file = "LICENSE"
+# tests/ 由 src/lib.rs 并进库的测试程序，不各编一个。
+autotests = false
 
 # 单元测试只在库里，程序不用再编一遍测试版。
 [[bin]]
@@ -127,6 +129,7 @@ windows = { version = "0.62", features = [
 [build-dependencies]
 winresource = "0.1"
 
+# lto 和 codegen-units 只管插件 DLL。主程序换一种编法，见 .github/scripts/check.sh 的 job_exe。
 [profile.release]
 opt-level = 3
 lto = "fat"

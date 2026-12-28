@@ -15,7 +15,7 @@ inputs() {
   cat Cargo.lock
   git ls-tree -r HEAD | grep -E $'\t(.*Cargo\\.toml|\\.cargo/.*)$'
   env | grep -E '^(CARGO_(BUILD|INCREMENTAL|PROFILE|TARGET)|RUSTFLAGS)' | LC_ALL=C sort
-  grep -E '^[^#]*(cargo |CARGO_[A-Z]|run_tests |release |targets=)' .github/scripts/check.sh
+  grep -E '^[^#]*(cargo |CARGO_[A-Z]|run_tests |targets=|link-arg)' .github/scripts/check.sh
 }
 
 # 工具链在 C 盘，第一次读要十几秒，比编译还慢。所以单独存一份缓存，恢复到 D 盘。
@@ -45,18 +45,23 @@ toolchain() {
 restore() {
   toolchain
   echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+  # 要存缓存的从头编译，里面才没有旧版本的产物，增量数据和 ltocache 也不会越积越多。
+  if [[ -n $refresh ]]; then
+    rm -rf target "$CARGO_HOME/registry/src"
+    cargo generate-lockfile
+    return
+  fi
   if [[ -f $seen ]]; then
     cp target/Cargo.lock Cargo.lock
     git ls-tree -rt HEAD | grep -Fxf "$seen" | cut -f2 | xargs -d '\n' touch -c -d 2000-01-01
+    # 依赖沿用缓存里的版本，Cargo.toml 里新加的由 cargo 补进 Cargo.lock。
+    if inputs | cmp - target/inputs.txt; then return; fi
+  else
+    cargo generate-lockfile
   fi
-  # 依赖版本不锁，每天取一次最新。平时 Cargo.toml 里新加的依赖由 cargo 补进缓存里的 Cargo.lock。
-  if [[ -n $refresh || ! -f $seen ]]; then cargo generate-lockfile; fi
-  if [[ -f $seen ]] && inputs | cmp - target/inputs.txt; then return; fi
   echo "没有缓存，或者工具链、依赖、构建参数变了，依赖可能要重编"
   # 缓存里的源码不全，删掉后 cargo 会从 registry/cache 重新解开。
   rm -rf "$CARGO_HOME/registry/src"
-  # 要存缓存的从头编译，里面才没有旧版本的产物。其他触发能接多少接多少。
-  if [[ -n $refresh ]]; then rm -rf target; fi
 }
 
 # 全部依赖的清单和目标。
@@ -107,28 +112,49 @@ only_page() {
   echo "和上次通过的比，只改了页面或文档，跳过：" $changed
 }
 
-# 编译一次，所有测试程序同时跑。工作目录和 cargo test 一样，是各自的包目录。
+# 编译一次，每个测试各占一个进程，全部同时跑：有的会改环境变量，有的会把自己再启动一遍然后强杀。
+# 第一个参数是名字的正则，其余给 cargo。跑过的名字留在 ran 里。工作目录和 cargo test 一样，是各自的包目录。
+ran=()
 run_tests() {
-  local list out failed=0 i=0 manifest exe
-  local -a pids=() names=()
+  local only=$1 out list tests manifest exe name i failed=0
+  local -a pids=()
+  shift
+  mkdir -p target/tmp
   out=$(mktemp -d)
   cargo test "$@" --no-run --message-format=json-render-diagnostics > "$out/build.json" || return 1
   # 反斜杠在这里一次换完。每个程序单独调 cygpath 要多花两秒。
   list=$(jq -r 'select(.profile.test and .executable) | [.manifest_path, .executable] | map(gsub("\\\\"; "/")) | join("|")' "$out/build.json" | tr -d '\r')
-  [[ -n $list ]] || { echo "没有编出测试程序"; return 1; }
+  [[ -n $list ]] || { echo "::error::没有编出测试程序"; return 1; }
   while IFS='|' read -r manifest exe; do
-    (cd "${manifest%/*}" && "$exe") > "$out/$i" 2>&1 &
-    pids+=($!) names+=("${exe##*/}") i=$((i + 1))
+    tests=$("$exe" --list | tr -d '\r' | sed -n 's/: test$//p' | grep -E "$only") || { echo "::error::${exe##*/} 没有列出测试"; return 1; }
+    while read -r name; do
+      (cd "${manifest%/*}" && exec "$exe" --exact "$name") > "$out/${#ran[@]}" 2>&1 &
+      pids+=($!) ran+=("$name")
+    done <<< "$tests"
   done <<< "$list"
   for i in "${!pids[@]}"; do
-    if ! wait "${pids[i]}"; then failed=1; echo "::error::测试失败：${names[i]}"; cat "$out/$i"; fi
+    if wait "${pids[i]}" && grep '^test result: ok. 1 passed' "$out/$i" > "$out/passed"; then
+      echo "通过 ${ran[i]}，$(sed 's/.*finished in //' "$out/passed")"
+    else
+      failed=1; echo "::error::测试失败：${ran[i]}"; cat "$out/$i"
+    fi
   done
-  cat "$out"/[0-9]* | sed -n '/^test result: ok. 0 passed/d; /^test /p'
+  echo "跑了 ${#ran[@]} 个测试"
   return $failed
 }
 
-# 除了库的单元测试以外的全部目标。
-targets=(--lib --bins --examples --test '*')
+# 源码里全部测试的函数名。
+tests_in_source() {
+  git ls-files '*.rs' | xargs -d '\n' awk '
+    FNR == 1 { found = 0 }
+    /^[ \t]*#\[(tokio::)?test[](]/ { found = 1 }
+    found && match($0, /fn [A-Za-z0-9_]+/) { print substr($0, RSTART + 3, RLENGTH - 3); found = 0 }' | LC_ALL=C sort
+}
+
+# tests/ 里的测试并在库的测试程序里（见 src/lib.rs 末尾），本仓库的代码只编一遍，只链接一个程序。
+test_targets=(--workspace --lib --test consistency --features sample)
+# clippy 查的目标。库里的测试由 --all-targets 那一遍查。
+targets=(--lib --bins --examples)
 
 job_lint() {
   if only_page; then return; fi
@@ -147,29 +173,33 @@ job_lint() {
   return $failed
 }
 
-# 先编译好，程序就能在跑测试的同时上传。传上去的是便携版，解开就能试用。
 build_test() {
-  if only_page; then
-    cargo build --workspace --bins --features sample
-  else
-    cargo test --workspace --tests --features sample --no-run
-  fi
+  if only_page; then return; fi
+  cargo test "${test_targets[@]}" --no-run
+  # tests/plugin.rs 要用这个 DLL。参数和它里面的一样，它再编时什么都不用做。
+  cargo rustc -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
+}
+
+job_test() {
+  local differ
+  if only_page; then return; fi
+  run_tests . "${test_targets[@]}" || return 1
+  differ=$(LC_ALL=C comm -3 <(tests_in_source) <(printf '%s\n' "${ran[@]##*::}" | LC_ALL=C sort))
+  if [[ -n $differ ]]; then echo "::error::源码里的测试和跑过的对不上：" $differ; return 1; fi
+}
+
+# 给人试用的便携版，不优化，插件和发布的一样。
+job_trial() {
+  cargo build --bin elainahub
   mkdir -p dist/debug
   cp target/debug/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/debug/
   touch dist/debug/portable.txt
 }
 
-job_test() {
-  if only_page; then return; fi
-  run_tests --workspace --tests --features sample || return 1
-  # 文档测试只在每天的运行里跑。
-  if [[ -n $refresh ]]; then cargo test --workspace --doc --features sample; fi
-}
-
 # 一个插件都不带，照样能转发。
 job_bare() {
   if only_page; then return; fi
-  run_tests --no-default-features --test flow
+  run_tests '^it::flow::' --no-default-features --lib
 }
 
 # 默认插件逐个去掉。组合分给几台机器，参数是“第几台/共几台”。每种组合只编译一次，不用增量。
@@ -187,16 +217,17 @@ job_rest() {
   return $failed
 }
 
-# 主程序和插件 DLL 只有这一种编法：测的、压测的、发布的是同一份。参数写在 Cargo.toml 和这个函数里。
-release() {
-  # 增量编译和 LTO 不能同时用。用户拿到的程序用系统自带的链接器。
-  export CARGO_INCREMENTAL=0
-  unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
-  cargo build --release "$@"
-}
-
+# 主程序只有这一种编法：测的、压测的、发布的是同一份。
+# 跨 crate 的优化由 rust-lld 在链接时做，结果按模块存在 target/ltocache，没变的模块不重做。
+# 依赖各编成一个单元。本仓库的 crate 分成 256 个，开增量，改一处只重编那几个。
+# import-instr-limit 是跨模块内联的上限。默认 100，改一个常用的小函数要重做几百个模块。
 job_exe() {
-  release --bin elainahub
+  export CARGO_INCREMENTAL=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
+  export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
+  export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Ctarget-feature=+crt-static -Clinker-plugin-lto"
+  cargo rustc --release --bin elainahub --target x86_64-pc-windows-msvc --config 'profile.release.package."*".codegen-units=1' -- \
+    "-Clink-arg=-lldltocache:$(cygpath -m "$PWD")/target/ltocache" -Clink-arg=-opt:lldlto=3 -Clink-arg=-opt:lldltojobs=all \
+    -Clink-arg=-mllvm:-import-instr-limit=30
 }
 
 # 压测程序只用标准库，直接用 rustc 编，测的是现成的主程序。参数是 elainahub.exe 的路径。
@@ -205,16 +236,20 @@ job_bench() {
   "$RUNNER_TEMP/bench.exe" "$1" --quick | tee -a "$GITHUB_STEP_SUMMARY"
 }
 
+# 插件 DLL 按 Cargo.toml 的 [profile.release] 编，用系统自带的链接器。增量编译和 fat LTO 不能同时用。
+# 单独一个目录：和主程序的编译参数不同，放在一起会互相顶掉。
 # 清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。
 job_dll() {
   local dir id
+  export CARGO_INCREMENTAL=0
+  unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
   sed -i '/^\[lib\]$/a crate-type = ["cdylib"]' plugins/*/Cargo.toml
-  release --workspace --exclude elainahub --exclude elaina-plugin --features dll
+  cargo build --release --target-dir target/dll --workspace --exclude elainahub --exclude elaina-plugin --features dll
   git checkout -q plugins
   mkdir -p dist/plugins
   for dir in plugins/*/; do
     id=${dir#plugins/} id=${id%/}
-    cp "target/release/${id//-/_}.dll" "dist/plugins/$id.dll"
+    cp "target/dll/release/${id//-/_}.dll" "dist/plugins/$id.dll"
   done
 }
 

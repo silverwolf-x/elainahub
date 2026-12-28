@@ -555,3 +555,20 @@ impl Gateway {
         app.store.close();
     }
 }
+
+// tests/ 并进库的测试程序：本仓库的代码只编一遍，只链接一个程序。
+// CI 让每个测试各占一个进程，accounts 会改环境变量。
+#[cfg(test)]
+extern crate self as elainahub;
+#[cfg(test)]
+#[path = "../tests"]
+mod it {
+    /// 测试把数据写在这里。库的测试程序拿不到 CARGO_TARGET_TMPDIR。
+    const TMP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp");
+
+    mod accounts;
+    mod config;
+    mod cost;
+    mod flow;
+    mod plugin;
+}
