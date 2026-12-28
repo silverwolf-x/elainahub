@@ -1,37 +1,27 @@
-import { cleanup, Scroll, signal, Text, View } from "nsh";
+// 托盘面板：今天花了多少、额度还剩多少、谁在跑、哪里坏了。点一行就在浏览器里打开对应的那页。
+import { cleanup, computed, type JSX, Scroll, signal, Text, View } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, call, configure, firstOf, followHello, getTotals, inputOf, listen, listRequests, locked, online, rateOf, restore, type AccountKind, type Banner, type Row, type Said, say, type Totals, why } from "../api";
+import { type Account, adminToken, type Banner, call, configure, firstOf, followHello, getUsage, listen, listRequests, locked, online, restore, type Row, say, why } from "../api";
 import { paced } from "../pace";
+import { cacheOf, FAILURES, sumOf, type Sum } from "../pages/board/data";
+import { quotas } from "../pages/board/Quota";
+import { brandOf, Level, Money, pursesOf, SIGN, troubled, windowName, windowTone } from "../pages/channels/cells";
+import { channels, follow, phase } from "../pages/channels/state";
 import { followPlugins } from "../pages/plugins/data";
+import { brandOf as modelBrand, errorText, RESULT } from "../pages/requests/cells";
+import { flying, now } from "../pages/requests/state";
 import { midnight } from "../span";
-import { accountName, count, duration, list, money, percent, tokens, until } from "../text";
-import { Bar, Button, Card, CopyButton, Icon, IconButton, Label, type StatItem, Stats as Numbers, StateMark, complain, Toaster } from "../ui";
-import { RING, WASH } from "../ui/tokens";
+import * as T from "../text";
+import { Brand, Button, complain, CopyButton, Icon, type IconName, Label, Mini, Tap, tip, Toaster, type Tone } from "../ui";
+import { TEXT, WASH } from "../ui/tokens";
 
-// 字段照 GET /api/state，只写面板用到的。
-interface Quota { label: string; used_permille: number; reset_at_ms: number }
-interface Account {
-  id: number; label: string; email: string; key_tail: string; kind: AccountKind; enabled: boolean; inflight: number;
-  status: { state: string; reason?: Said }; windows: Quota[];
-  balance: { left: number | null; currency: string; low: boolean; unlimited: boolean } | null;
-}
-interface Channel { id: number; name: string; enabled: boolean; accounts: Account[] }
-interface State {
-  channels: Channel[];
-  clients: { id: string; enabled: boolean; usable: boolean }[];
-  banners: Banner[];
-  plugins: { id: string; enabled: boolean; stopped: Said | null }[];
-}
-interface Guard { account_id: number; state: string; still_used: boolean }
-interface Shown { state: State; guard: Guard[]; recent: Row[]; totals: Totals }
-
-const SLOTS = 3;
-/** 额度用掉这么多就提醒，千分之几。 */
-const NEARLY_USED = 900;
+const HOUR = 3600000;
 const url = process.env.ELAINAHUB_URL ?? "";
+interface Shown { today: Sum; hours: { at: number; cost: number; requests: number }[]; failed: Row | undefined }
 const shown = signal<Shown | null>(null);
 const problem = signal("");
+const banners = signal<Banner[]>([]);
 
 /** 口令只放内存。api.ts 的 redeem 会存盘，这里不能用。 */
 async function enter() {
@@ -40,140 +30,178 @@ async function enter() {
   adminToken.set(token);
 }
 
+/** 今天的数从小时汇总里加，不另查请求表。O(24 小时)。 */
 async function load() {
+  const day = midnight();
+  const last = Math.floor(Date.now() / HOUR) * HOUR;
   try {
-    const [state, recent, totals] = await Promise.all([call<State>("GET", "state"), listRequests({ limit: 5 }), getTotals({ since: midnight(), origin: "external" })]);
-    const watched = state.plugins.some((one) => one.id === "codex-guard" && one.enabled && !one.stopped);
-    const guard = watched ? (await call<{ items: Guard[] }>("GET", "guard")).items : [];
-    shown.set({ state, guard, recent, totals });
+    const [{ items }, [failed]] = await Promise.all([getUsage("hour", Math.min(day, last - 23 * HOUR)), listRequests({ ...FAILURES, since: day, origin: "external", limit: 1 })]);
+    const by = new Map(items.map((one) => [Number(one.key), one]));
+    const hours = Array.from({ length: 24 }, (_, i) => { const at = last - (23 - i) * HOUR; const one = by.get(at); return { at, cost: one?.cost_usd ?? 0, requests: one?.requests ?? 0 }; });
+    shown.set({ today: sumOf(items, day, Infinity), hours, failed });
     problem.set("");
   } catch (error) {
     problem.set(why(error));
   }
 }
 
-/** 有变化才取，一秒最多一次。 */
-function follow() {
+/** 渠道和进行中的请求跟着推送走，合计有新请求才重取，一秒最多一次。 */
+function watch() {
   const fresh = paced(load, 1000);
   fresh.later(); // 推送没连上也要有数据
-  const stop = listen(fresh.later);
+  const stop = listen((event, data) => {
+    follow(event, data);
+    if (event === "banners") banners.set(data as Banner[]);
+    else if (["open", "request", "costs", "totals"].includes(event)) fresh.later();
+  });
   return () => { stop(); fresh.stop(); };
 }
 
-/** 交给主程序做：打开浏览器，或者整个退出。 */
-const act = (action: { open: number | null } | "quit") => call("POST", "panel", action).catch(complain);
+/** 主程序在浏览器里打开这一页，面板随后收起。 */
+const open = (page: string) => void call("POST", "panel", { open: page }).catch(complain);
 
-const live = (state: State) => state.channels.filter((one) => one.enabled);
-const accounts = (state: State) => live(state).flatMap((channel) => channel.accounts.map((account) => ({ channel, account })));
-const current = (quota: Quota) => !quota.reset_at_ms || quota.reset_at_ms > Date.now();
+/** 一行，整行能点。 */
+const Line = (props: { label: string; page: string; tall?: boolean; children?: JSX.Element }) => (
+  <Base accessibilityLabel={props.label} onPress={() => open(props.page)} class={`w-full shrink-0 px-4 hover:bg-accent ${props.tall ? "gap-0.5 py-1.5" : "h-8 flex-row items-center gap-2"} ${WASH} focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring`}>{props.children}</Base>
+);
+/** 一段：小标题，右边是没画出来的还有几个。 */
+const Part = (props: { icon: IconName; title: string; tone?: Tone; rest: number; page: string; children?: JSX.Element }) => (
+  <View class="shrink-0 border-t border-line py-1.5">
+    <View class="h-6 flex-row items-center gap-1.5 px-4">
+      <Icon name={props.icon} size="sm" tone={props.tone ?? "muted"} /><Label size="xs" tone={props.tone ?? "muted"} grow text={props.title} />
+      <If when={props.rest > 0}><Tap label={props.title} onPress={() => open(props.page)}><Label size="xs" tone="muted" text={`+${props.rest}`} /></Tap></If>
+    </View>
+    {props.children}
+  </View>
+);
 
-/** 要留意的账号，最急的在前。 */
-function attention({ state, guard }: Shown) {
-  const found: { key: number; rank: number; name: string; why: string }[] = [];
-  for (const { channel, account } of accounts(state)) {
-    const { status, balance } = account;
-    if (status.state === "disabled") continue;
-    const dull = guard.find((one) => one.account_id === account.id && one.state === "degraded");
-    const fullest = account.windows.filter(current).sort((a, b) => b.used_permille - a.used_permille)[0];
-    const hit: [number, string] | undefined =
-      status.state === "needs_login" ? [0, t("common.sign_in_again")]
-      : status.state === "restricted" ? [1, t("panel.restricted", { why: say(status.reason) })]
-      : dull ? [2, dull.still_used ? t("panel.dull_used") : t("panel.dull_skipped")]
-      : fullest && fullest.used_permille >= NEARLY_USED ? [3, t("panel.quota_full", { label: fullest.label, used: percent(fullest.used_permille / 1000) })]
-      : balance?.low ? [4, t("panel.low_balance")]
-      : undefined;
-    if (hit) found.push({ key: account.id, rank: hit[0], name: `${channel.name} · ${accountName(account)}`, why: hit[1] });
-  }
-  return found.sort((a, b) => a.rank - b.rank).slice(0, SLOTS);
-}
-
-function today({ totals: now }: Shown): StatItem[] {
-  const note = (text: string, tone: "muted" | "red" = "muted") => <Label text={text} size="xs" tone={tone} />;
-  const rate = rateOf(now.usage);
-  const first = firstOf(now);
-  return [
-    { key: "cost", label: t("panel.cost_today"), icon: "cost", value: !now.count ? "–" : now.cost_usd == null ? t("panel.unpriced") : money(now.cost_usd), note: note(now.cost_unknown ? t("panel.unpriced_n", { n: count(now.cost_unknown) }) : "") },
-    { key: "count", label: t("nav.requests"), icon: "requests", value: count(now.count), note: note(now.failed ? t("panel.failed_n", { n: count(now.failed) }) : t("common.no_failures"), now.failed ? "red" : "muted") },
-    { key: "tokens", label: t("common.tokens"), icon: "tokens", value: tokens(inputOf(now.usage) + now.usage.output), note: note(rate == null ? "" : t("panel.cache", { rate: percent(rate) })) },
-    { key: "first", label: t("common.ttft"), icon: "firstToken", value: first == null ? "–" : duration(first) },
-  ];
-}
-
-const running = ({ state }: Shown) => list(live(state).filter((one) => one.accounts.some((account) => account.inflight > 0)).map((one) => one.name));
-const quotas = ({ state }: Shown) => accounts(state).filter(({ account }) => account.windows.length).slice(0, SLOTS);
-const balances = ({ state }: Shown) => accounts(state).filter(({ account }) => account.balance?.left != null && !account.balance.unlimited).slice(0, SLOTS);
-const level = (permille: number) => (permille >= NEARLY_USED ? "red" : permille >= 700 ? "yellow" : "default");
-const sign = (currency: string) => (currency === "CNY" ? "¥" : currency === "USD" ? "$" : `${currency} `);
-
-function Recent(props: { row: Row }) {
-  const ok = () => props.row.result === "ok";
-  const title = () => `${props.row.client || props.row.plugin || t("panel.gateway")} → ${props.row.channel || t("panel.no_channel")}`;
+/** 今天的四个数。 */
+function Numbers(props: { sum: Sum }) {
+  const list = (): { key: string; icon: IconName; label: string; value: string; sign?: string; unit?: string; tone?: Tone }[] => {
+    const { sum } = props;
+    const cache = cacheOf(sum);
+    const first = firstOf(sum);
+    return [
+      { key: "cost", icon: "cost", label: t("common.today"), sign: "$", value: T.cash(sum.cost) },
+      { key: "count", icon: "requests", label: t("nav.requests"), value: T.count(sum.requests) },
+      { key: "cache", icon: "cache", label: t("common.cache_rate"), ...(cache === null ? { value: "–" } : { value: (cache * 100).toFixed(1), unit: "%", tone: T.level.cache(cache) as Tone }) },
+      { key: "first", icon: "firstToken", label: t("common.ttft"), ...(first === null ? { value: "–" } : { value: (first / 1000).toFixed(1), unit: " s", tone: T.level.first(first) as Tone }) },
+    ];
+  };
   return (
-    <Base accessibilityLabel={t("panel.open_request", { title: title() })} onPress={() => void act({ open: props.row.id })} class={`gap-0.5 rounded-md px-2 py-1 hover:bg-accent ${WASH} ${RING}`}>
-      <Label text={title()} tone={ok() ? "default" : "red"} />
-      <View class="flex-row gap-2">
-        <Label text={props.row.model} size="xs" tone="muted" grow />
-        <Label text={`${props.row.cost_usd == null ? t("panel.unpriced") : money(props.row.cost_usd)} · ${duration(props.row.duration_ms)}`} size="xs" tone="muted" />
-      </View>
-    </Base>
+    <View class="shrink-0 flex-row justify-between px-4 pb-2">
+      <Each of={list()} key={(one) => one.key}>
+        {(one) => (
+          <View class="gap-0.5">
+            <View class="h-4 flex-row items-center gap-1"><Icon name={one().icon} size="sm" tone="muted" /><Label size="xs" tone="muted" text={one().label} /></View>
+            <Text class={`text-base font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}><If when={one().sign}><Text class="font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="font-normal text-muted-foreground">{one().unit}</Text></If></Text>
+          </View>
+        )}
+      </Each>
+    </View>
   );
 }
 
-function Body(props: { data: Shown }) {
+/** 最近 24 小时，一根一小时，最右边是现在。 */
+function Hours(props: { list: Shown["hours"] }) {
+  const top = () => Math.max(1e-9, ...props.list.map((one) => one.cost));
   return (
-    <>
-      <Numbers items={today(props.data)} columns={2} />
-      <Card>
-        <View class="flex-row items-center gap-2">
-          <Icon name={running(props.data) ? "spin" : "ok"} size="sm" tone={running(props.data) ? "blue" : "muted"} />
-          <Label text={running(props.data) ? t("panel.running", { list: running(props.data) }) : t("panel.idle")} tone={running(props.data) ? "default" : "muted"} grow />
-        </View>
-      </Card>
-      <If when={attention(props.data).length}>
-        <Card title={t("panel.attention")} icon="warn">
-          <Each of={attention(props.data)} key={(one) => one.key}>
-            {(one) => <View class="flex-row gap-2"><Label text={one().name} grow tip={one().name} /><Label text={one().why} tone="yellow" tip={one().why} /></View>}
-          </Each>
-        </Card>
-      </If>
-      <If when={quotas(props.data).length}>
-        <Card title={t("panel.quota")}>
-          <Each of={quotas(props.data)} key={(one) => one.account.id}>
-            {(one) => (
-              <View class="gap-1">
-                <Label text={`${accountName(one().account)} · ${one().channel.name}`} />
-                <Each of={one().account.windows.filter(current).slice(0, 2)} key={(quota) => quota.label}>
-                  {(quota) => (
-                    <View class="flex-row items-center gap-2">
-                      <Label text={quota().label} size="xs" tone="muted" />
-                      <Bar value={quota().used_permille / 1000} label={quota().label} tone={level(quota().used_permille)} />
-                      <Label text={percent(quota().used_permille / 1000)} size="xs" />
-                      <Label text={quota().reset_at_ms ? until(quota().reset_at_ms) : ""} size="xs" tone="muted" />
-                    </View>
-                  )}
+    <View role="image" accessibilityLabel={t("panel.hours")} class="h-11 shrink-0 flex-row items-end gap-0.75 px-4">
+      <Each of={props.list} key={(one) => one.at}>
+        {(one, i) => (
+          <View tooltip={tip(`${T.clock(one().at).slice(0, 5)}  ${T.money(one().cost)}\n${t("panel.requests_n", { n: T.count(one().requests) })}`)} class="h-full min-w-0 flex-1 justify-end">
+            <View class={`w-full rounded-t-sm ${one().cost ? "bg-series-1" : "bg-track"} ${i() === 23 ? "" : "opacity-45"}`} style={{ height: one().cost ? `${Math.max(5, (one().cost / top()) * 100)}%` : 2 }} />
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+function Trouble() {
+  const list = computed(() => troubled(channels()));
+  return (
+    <If when={list().length}>
+      <Part icon="warn" tone="red" title={t("panel.attention")} rest={list().length - 2} page="channels">
+        <Each of={list().slice(0, 2)} key={(one) => one.id}>
+          {(one) => <Line label={`${one().channel.name} ${one().mark.text}`} page={`channels/${one().id}`}><Brand name={brandOf(one().channel)} /><Label grow text={one().channel.name} /><Mini icon={one().mark.icon} tone={one().mark.tone} text={one().mark.text} tip={one().mark.tip} /></Line>}
+        </Each>
+      </Part>
+    </If>
+  );
+}
+
+function Quota() {
+  const cooling = computed(() => channels().filter((one) => one.enabled).flatMap((one) => one.accounts).filter((one): one is Account & { status: { until_ms: number } } => one.enabled && one.status.state === "cooling"));
+  return (
+    <If when={quotas().length || cooling().length}>
+      <Part icon="quota" title={t("common.quota")} rest={quotas().length - 3} page="board">
+        <Each of={quotas().slice(0, 3)} key={(one) => one.id}>
+          {(one) => (
+            <Line tall label={one().channel.name} page={`channels/${one().id}`}>
+              <View class="flex-row items-center gap-2"><Brand name={brandOf(one().channel)} /><Label grow text={one().channel.name} /><If when={one().channel.accounts.length > 1}><Mini icon="account" text={String(one().channel.accounts.length)} tip={t("channels.accounts_n", { n: one().channel.accounts.length })} /></If></View>
+              <View class="h-4 flex-row items-center gap-3 pl-6.5">
+                <Each of={one().windows.slice(0, 3)} key={(window) => window.label}>
+                  {(window) => {
+                    const tone = () => windowTone(window().now.used);
+                    return (
+                      <View tooltip={tip(window().now.tip)} class="flex-row items-center gap-1">
+                        <Label size="xs" tone={tone() === "default" ? "muted" : tone()} text={windowName(window().label)} />
+                        <View class="w-5"><Level value={window().now.used / 1000} tone={tone()} /></View>
+                        <Label size="xs" tone={tone() === "default" ? "muted" : tone()} text={T.percent(window().now.used / 1000)} />
+                        <If when={window().now.reset > Date.now() && (one().windows.length < 3 || tone() !== "default")}><Mini icon="refresh" text={T.brief(window().now.reset - Date.now())} tip={t("channels.resets", { when: T.until(window().now.reset) })} /></If>
+                      </View>
+                    );
+                  }}
                 </Each>
               </View>
-            )}
-          </Each>
-        </Card>
-      </If>
-      <If when={balances(props.data).length}>
-        <Card title={t("common.balance")} icon="balance">
-          <Each of={balances(props.data)} key={(one) => one.account.id}>
-            {(one) => <View class="flex-row gap-2"><Label text={`${one().channel.name} · ${accountName(one().account)}`} grow /><Label strong text={sign(one().account.balance!.currency) + one().account.balance!.left!.toFixed(2)} /></View>}
-          </Each>
-        </Card>
-      </If>
-      <If when={props.data.recent.length} else={<Card><Label text={t("panel.empty")} tone="muted" wrap /></Card>}>
-        <View class="shrink-0"><Each of={props.data.recent} key={(row) => row.id}>{(row) => <Recent row={row()} />}</Each></View>
-      </If>
-    </>
+            </Line>
+          )}
+        </Each>
+        <If when={cooling().length}>
+          <Line label={t("panel.cooling", { n: cooling().length })} page="channels"><Icon name="time" size="sm" tone="yellow" /><Label size="xs" tone="yellow" grow text={t("panel.cooling", { n: cooling().length })} /><Label size="xs" tone="muted" text={t("panel.soonest", { time: T.brief(Math.min(...cooling().map((one) => one.status.until_ms)) - Date.now()) })} /></Line>
+        </If>
+      </Part>
+    </If>
   );
 }
+
+function Balance() {
+  /** 快没钱的在前，然后剩得少的在前。 */
+  const list = computed(() => channels().filter((one) => one.enabled).flatMap((channel) => pursesOf(channel.accounts).map((purse) => ({ key: `${channel.id} ${purse.currency}`, channel, purse }))).sort((a, b) => Number(b.purse.low) - Number(a.purse.low) || a.purse.left - b.purse.left));
+  return (
+    <If when={list().length}>
+      <Part icon="balance" title={t("common.balance")} rest={list().length - 2} page="channels">
+        <Each of={list().slice(0, 2)} key={(one) => one.key}>
+          {(one) => <Line label={one().channel.name} page={`channels/${one().channel.id}`}><Brand name={brandOf(one().channel)} /><Label grow text={one().channel.name} /><Money strong sign={SIGN[one().purse.currency] ?? `${one().purse.currency} `} value={one().purse.left} tone={one().purse.low ? "yellow" : undefined} /></Line>}
+        </Each>
+      </Part>
+    </If>
+  );
+}
+
+/** 固定在底部按钮上面，内容再多也看得见。闲着只占一行，来了请求往上长，上面的不跳。 */
+function Running() {
+  const list = computed(() => [...flying().values()].filter((one) => !one.ended).sort((a, b) => b.since - a.since));
+  return (
+    <Part icon={list().length ? "spin" : "ok"} title={list().length ? `${t("requests.running")} ${list().length}` : t("panel.idle")} rest={list().length - 2} page="requests">
+      <Each of={list().slice(0, 2)} key={(one) => one.row.id}>
+        {(one) => <Line label={one().row.model} page="requests"><Brand name={modelBrand(one().row.model)} /><View class="min-w-0 shrink"><Label text={one().row.model} tip={one().row.model} /></View><View class="ml-auto min-w-10 shrink-1000 flex-row justify-end"><Label size="xs" tone="muted" text={one().row.channel} tip={one().row.channel} /></View><Text class="w-11 text-right text-xs tabular-nums text-foreground">{`${Math.max(0, Math.floor((now() - one().since) / 1000))} s`}</Text></Line>}
+      </Each>
+    </Part>
+  );
+}
+
+const Failed = (props: { row: Row }) => (
+  <View class="shrink-0 border-t border-line py-1">
+    <Line label={t("panel.last_failed")} page={`requests/${props.row.id}`}><Icon name={RESULT[props.row.result].icon} size="sm" tone={RESULT[props.row.result].tone} label={t("panel.last_failed")} /><View class="min-w-10 shrink-1000"><Label size="xs" tone={RESULT[props.row.result].tone} text={errorText(props.row.error) || RESULT[props.row.result].text} tip={errorText(props.row.error)} /></View><View class="ml-auto min-w-0 shrink"><Label size="xs" tone="muted" text={props.row.channel} tip={props.row.channel} /></View><Text class="shrink-0 text-xs tabular-nums text-muted-foreground">{T.ago(props.row.time_ms)}</Text></Line>
+  </View>
+);
 
 /** 第一把能用的客户端密钥，按下时才取。 */
 async function key() {
-  const client = shown()?.state.clients.find((one) => one.enabled && one.usable);
+  const { clients } = await call<{ clients: { id: string; enabled: boolean; usable: boolean }[] }>("GET", "state");
+  const client = clients.find((one) => one.enabled && one.usable);
   if (!client) throw new Error(t("panel.no_key"));
   return (await call<{ key: string }>("GET", `clients/${encodeURIComponent(client.id)}/key`)).key;
 }
@@ -182,32 +210,39 @@ export function Panel() {
   let stop = () => {};
   let unfollow = () => {};
   // 先用上次存的语言，再跟着配置走。
-  restore().catch((error) => console.warn("language", error)).then(enter).then(() => { stop = follow(); const words = followPlugins(), language = followHello(); unfollow = () => { words(); language(); }; }).catch((error) => problem.set(why(error)));
+  restore().catch((error) => console.warn("language", error)).then(enter).then(() => { stop = watch(); const words = followPlugins(), language = followHello(); unfollow = () => { words(); language(); }; }).catch((error) => problem.set(why(error)));
   cleanup(() => { stop(); unfollow(); });
-  const banner = () => { const found = shown()?.state.banners.find((one) => one.level === "error"); return found && say(found.say); };
+  const banner = () => { const found = banners().find((one) => one.level === "error"); return found && say(found.say); };
   const trouble = () => problem() || (locked() ? t("panel.locked") : !online() ? t("panel.offline") : banner()) || "";
   return (
-    <View class="flex-1 gap-2 bg-background p-3">
-      <View class="gap-1">
-        <View class="flex-row items-center gap-2">
-          <Text class="text-base font-bold text-foreground">elainahub</Text>
-          <If when={shown() || trouble()}><StateMark text={trouble() ? t("panel.trouble") : t("panel.ok")} icon={trouble() ? "bad" : "ok"} tone={trouble() ? "red" : "green"} /></If>
-        </View>
-        <If when={trouble()}><Label text={trouble()} tone="red" wrap /></If>
+    <View class="flex-1 bg-card">
+      <View class="h-12 shrink-0 flex-row items-center gap-2 px-4">
+        <View class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
+        <Text class="text-base font-semibold text-foreground">elainahub</Text>
+        <If when={shown() || trouble()}><View class="ml-1 flex-row items-center gap-1.5"><View class={`size-1.5 rounded-full ${trouble() ? "bg-destructive" : "bg-success"}`} /><Label size="xs" tone={trouble() ? "red" : "muted"} text={trouble() ? t("panel.trouble") : t("panel.ok")} /></View></If>
       </View>
-      <Scroll class="min-h-0 flex-1">
-        <View class="gap-2">
-          <If when={shown()} else={<Label text={problem() ? "" : t("panel.loading")} tone="muted" />}>{(data) => <Body data={data()} />}</If>
-        </View>
-      </Scroll>
-      <View class="flex-row items-center gap-1">
-        <Button text={t("panel.open_admin")} icon="external" variant="primary" size="sm" onPress={() => void act({ open: null })} />
+      <If when={trouble()}><View class="px-4 pb-2"><Label size="xs" tone="red" wrap text={trouble()} /></View></If>
+      <If when={shown()} else={<View class="flex-1 px-4"><Label tone="muted" text={problem() ? "" : t("panel.loading")} /></View>}>
+        {(data) => (
+          <>
+            <Numbers sum={data().today} />
+            <Hours list={data().hours} />
+            <Scroll class="mt-3 min-h-0 flex-1">
+              <If when={phase() === "ready" && !channels().length}><Part icon="channels" title={t("nav.channels")} rest={0} page="channels"><Line label={t("channels.add")} page="channels/new"><Icon name="plus" size="sm" tone="brand" /><Label tone="brand" text={t("channels.add")} /></Line></Part></If>
+              <Trouble />
+              <If when={data().failed}>{(row) => <Failed row={row()} />}</If>
+              <Quota /><Balance />
+            </Scroll>
+            <Running />
+          </>
+        )}
+      </If>
+      <View class="shrink-0 flex-row items-center gap-1 border-t border-border py-2.5 pl-4 pr-3">
+        <Button text={t("panel.open_admin")} icon="external" variant="primary" onPress={() => open("")} />
         <View class="flex-1" />
-        <Label text={t("panel.address")} size="xs" tone="muted" />
+        <Label size="xs" tone="muted" mono text={url.replace("http://", "")} />
         <CopyButton text={url} label={t("panel.copy_address")} />
-        <Label text={t("common.key")} size="xs" tone="muted" />
-        <CopyButton text={key} label={t("panel.copy_key")} />
-        <IconButton icon="power" label={t("panel.quit")} onPress={() => void act("quit")} />
+        <CopyButton icon="key" text={key} label={t("panel.copy_key")} />
       </View>
       <Toaster />
     </View>

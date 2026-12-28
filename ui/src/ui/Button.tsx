@@ -94,7 +94,7 @@ export async function copyText(text: string) {
 }
 
 /** 复制按钮，成功后图标变成对勾一会儿。text 可以是函数，按下时才取。 */
-export function CopyButton(props: { text: string | (() => string | Promise<string>); label?: string; size?: ButtonSize }) {
+export function CopyButton(props: { text: string | (() => string | Promise<string>); label?: string; icon?: IconName; size?: ButtonSize }) {
   const done = signal(false);
   const press = async () => {
     const given = props.text;
@@ -109,5 +109,5 @@ export function CopyButton(props: { text: string | (() => string | Promise<strin
     done.set(true);
     setTimeout(() => done.set(false), 1500);
   };
-  return <IconButton icon={done() ? "check" : "copy"} tone={done() ? "green" : undefined} label={done() ? t("ui.copied") : props.label ?? t("common.copy")} size={props.size} onPress={press} />;
+  return <IconButton icon={done() ? "check" : props.icon ?? "copy"} tone={done() ? "green" : undefined} label={done() ? t("ui.copied") : props.label ?? t("common.copy")} size={props.size} onPress={press} />;
 }

@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { Canvas, type CanvasRenderingContext2D, type JSX, Text, token, View, type ViewRef, windowSize } from "nsh";
+import { Canvas, type CanvasRenderingContext2D, computed, type JSX, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
@@ -7,7 +7,9 @@ import { SOLID, TEXT, type Tone, WASH } from "./tokens";
 
 /** 一段文字，一行放不下就截断。 */
 export function Label(props: { text: string; tone?: Tone; size?: "xs" | "sm" | "base"; strong?: boolean; mono?: boolean; wrap?: boolean; grow?: boolean; tip?: string }) {
-  return <Text tooltip={tip(props.tip)} class={`min-w-0 tabular-nums ${props.wrap ? "" : "truncate"} ${props.grow ? "flex-1" : "shrink"} ${{ xs: "text-xs", sm: "text-sm", base: "text-base" }[props.size ?? "sm"]} ${props.strong ? "font-semibold" : ""} ${props.mono ? "font-mono" : ""} ${TEXT[props.tone ?? "default"]}`}>{props.text}</Text>;
+  // 进行中的行每来一段进度就换一次对象；提示的字没变就不重建，不然气泡会闪。
+  const hint = computed(() => props.tip);
+  return <Text tooltip={tip(hint())} class={`min-w-0 tabular-nums ${props.wrap ? "" : "truncate"} ${props.grow ? "flex-1" : "shrink"} ${{ xs: "text-xs", sm: "text-sm", base: "text-base" }[props.size ?? "sm"]} ${props.strong ? "font-semibold" : ""} ${props.mono ? "font-mono" : ""} ${TEXT[props.tone ?? "default"]}`}>{props.text}</Text>;
 }
 
 /** 格子里能单独点的一小块。不占 Tab：同样的事在筛选框和抽屉里用键盘都能做。fill 是占满整格时的排法。 */
