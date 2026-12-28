@@ -377,7 +377,7 @@ fn failover_stream_usage_and_restart() {
     let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
     let (status, body) = api.send("POST", &responses, &headers, trigger.to_string().into());
     assert_eq!(status, 400);
-    assert!(String::from_utf8_lossy(&body).contains("让原厂压缩对话"));
+    assert!(String::from_utf8_lossy(&body).contains("对话压缩仅原厂支持"));
     // 上游没有旧压缩接口：同一个账号改用新写法。换了渠道缓存就全掉，回复变错了客户端会丢掉整段对话。
     for name in ["left", "right"] {
         let mut one = channel(format!("{mock}/{name}/v1"));

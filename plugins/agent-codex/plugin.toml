@@ -2,9 +2,9 @@ id = "agent-codex"
 version = "0.1.0"
 order = 101
 group = "client"
-name = { zh = "认出 Codex", en = "Codex" }
-about = { zh = "认出 Codex 发来的请求，并给它模型列表。", en = "Recognizes Codex requests and gives it a model list." }
-off = { zh = "认不出 Codex，它拿不到模型列表", en = "Codex is not recognised and gets no model list" }
+name = { zh = "Codex 识别", en = "Codex" }
+about = { zh = "识别 Codex 请求并向其提供模型列表。", en = "Recognizes Codex requests and gives it a model list." }
+off = { zh = "无法识别 Codex，且不向其提供模型列表", en = "Codex is not recognised and gets no model list" }
 default = true
 
 [[source]]
@@ -12,4 +12,4 @@ repo = "https://github.com/openai/codex"
 commit = "b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e"
 path = "codex-rs/models-manager/prompt.md"
 license = "Apache-2.0"
-how = { zh = "原样复制为 src/instructions.md。目录的字段和取值对照 codex-rs/models-manager/src/model_info.rs 重写", en = "Copied unchanged as src/instructions.md. The catalogue fields and values were rewritten after codex-rs/models-manager/src/model_info.rs" }
+how = { zh = "原样复制为 src/instructions.md；目录字段和取值参照 codex-rs/models-manager/src/model_info.rs 重写", en = "Copied unchanged as src/instructions.md. The catalogue fields and values were rewritten after codex-rs/models-manager/src/model_info.rs" }
