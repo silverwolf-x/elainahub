@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { signal } from "nsh";
-import { type Ability, acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type Prices, refreshPrices, type Target, why } from "../../api";
+import { type Ability, acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type PriceEntry, type Prices, refreshPrices, type Target, why } from "../../api";
 import { toast } from "../../ui";
 
 export const data = signal<ModelsState | null>(null);
@@ -46,6 +46,20 @@ export async function accept(models: string[]) {
   } catch (error) {
     toast({ text: why(error), tone: "red" });
   }
+}
+
+export const ownPrice = (name: string) => prices()?.own?.[name] ?? "";
+/** 这个模型的价，自己定的优先。写法是“输入/输出/缓存读/缓存写/1 小时缓存写”，后三个可以没有。 */
+export function priceOf(name: string): PriceEntry | undefined {
+  if (!ownPrice(name)) return prices()?.models[name];
+  const [input, output, read, write, write_1h] = ownPrice(name).split("/").map(Number);
+  return { in: input, out: output, read, write, write_1h };
+}
+/** 空的是删掉，用回价表的。 */
+export async function setPrice(name: string, value: string) {
+  const old = ownPrice(name);
+  const send = async (text: string) => { const done = await write({ [pointer("feature", "cost", "prices", name)]: text || null }); if (done) await loadPrices(); return done; };
+  if (await send(value)) toast({ text: t(value ? "models.price_saved" : "models.price_reset"), undo: () => void send(old) });
 }
 
 /** 一处名字改动。null 是删掉，回到默认。 */

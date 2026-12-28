@@ -1,6 +1,7 @@
-import { computed, effect, signal, untracked, View, windowSize } from "nsh";
+import { cleanup, computed, signal, View, windowSize } from "nsh";
 import { t, type TranslationKey } from "nsh/i18n";
-import { call, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, getState } from "../api";
+import { call, listen, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, getState } from "../api";
+import { paced } from "../pace";
 import * as T from "../text";
 import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, type IconName, Label, Mini, Pill, SearchField, Section, Segmented, Select, Switch, toast, complain } from "../ui";
 import { ICONS } from "../ui/icons";
@@ -220,7 +221,11 @@ const COLUMNS: { id: "route" | "detect" | "record" | "client"; icon: IconName }[
 ];
 
 export function Plugins() {
-  effect(() => untracked(() => void load()));
+  const fresh = paced(load, 1000);
+  fresh.later();
+  // 出错停下来时页面要马上换到“出错”那组，不等人刷新。
+  const stop = listen((event) => { if (["open", "banners", "plugin"].includes(event)) fresh.later(); });
+  cleanup(() => { stop(); fresh.stop(); });
   const matches = (one: Plugin) => (shown() === "all" || (shown() === "on") === one.enabled) && (nameOf(one) + one.id + word(one.id, "about", one.manifest.about)).toLowerCase().includes(query().trim().toLowerCase());
   const items = computed(() => (listing()?.items ?? []).filter(matches));
   // 清单读不出来的没有分组，跟着“记录”那组。
