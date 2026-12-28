@@ -860,10 +860,9 @@ cant_tell = "Inconclusive"
 
 [models]
 abilities = "Capabilities"
-context = "Context"
-context_tip = "Maximum input tokens"
+context = "Max input"
 max_output = "Max output"
-about_source = "From the LiteLLM model list, updated daily"
+about_source = "From the LiteLLM model list, updated every 6 hours"
 about_none = "This model is not in the price list"
 only_can = "Show only models that support %{name}"
 not_written = "The price list does not list support for %{name}"
