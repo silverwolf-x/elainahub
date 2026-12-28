@@ -238,8 +238,8 @@ function Tabs() {
       <Each of={TABS} key={(one) => one.id}>
         {(one) => (
           <PressArea role="tab" selected={tab() === one().id} accessibilityLabel={`${t(`channels.tab_${one().id}`)} ${count(one().id)}`} onPress={() => tab.set(one().id)}
-            class={`gap-1 rounded-lg border py-2 focus-visible:outline-2 focus-visible:outline-ring ${narrow() ? "min-w-0 flex-1 px-2.5" : "w-23 px-3"} ${tab() === one().id ? "border-border bg-card" : "border-transparent hover:bg-accent"}`}>
-            <View class="flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone={one().id === "fix" && count("fix") ? "yellow" : "muted"} /><Text class="truncate text-xs text-muted-foreground">{t(`channels.tab_${one().id}`)}</Text></View>
+            class={`gap-1 rounded-lg border py-2 focus-visible:outline-2 focus-visible:outline-ring ${narrow() ? "min-w-0 flex-1 px-2.5" : "min-w-23 px-3"} ${tab() === one().id ? "border-border bg-card" : "border-transparent hover:bg-accent"}`}>
+            <View class="flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone={one().id === "fix" && count("fix") ? "yellow" : "muted"} /><Text class="min-w-0 shrink truncate text-xs text-muted-foreground">{t(`channels.tab_${one().id}`)}</Text></View>
             <Text class="text-2xl font-semibold tabular-nums text-foreground">{String(count(one().id))}</Text>
           </PressArea>
         )}
