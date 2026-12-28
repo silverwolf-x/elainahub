@@ -9,7 +9,7 @@ import { quotas } from "../pages/board/Quota";
 import { brandOf, Level, Money, pursesOf, SIGN, troubled, windowName, windowTone } from "../pages/channels/cells";
 import { channels, follow, phase } from "../pages/channels/state";
 import { followPlugins } from "../pages/plugins/data";
-import { brandOf as modelBrand, errorText } from "../pages/requests/cells";
+import { brandOf as modelBrand, errorText, RESULT } from "../pages/requests/cells";
 import { flying, now } from "../pages/requests/state";
 import { midnight } from "../span";
 import * as T from "../text";
@@ -199,7 +199,7 @@ function Running() {
 
 const Failed = (props: { row: Row }) => (
   <View class="shrink-0 border-t border-line py-1">
-    <Line label={t("panel.last_failed")} page={`requests/${props.row.id}`}><Icon name="bad" size="sm" tone="red" label={t("panel.last_failed")} /><Label grow size="xs" tone="red" text={errorText(props.row.error) || t("requests.failed")} tip={errorText(props.row.error)} /><View class="max-w-28 min-w-0"><Label size="xs" tone="muted" text={props.row.channel} /></View><Label size="xs" tone="muted" text={T.ago(props.row.time_ms)} /></Line>
+    <Line label={t("panel.last_failed")} page={`requests/${props.row.id}`}><Icon name={RESULT[props.row.result].icon} size="sm" tone={RESULT[props.row.result].tone} label={t("panel.last_failed")} /><Label grow size="xs" tone={RESULT[props.row.result].tone} text={errorText(props.row.error) || RESULT[props.row.result].text} tip={errorText(props.row.error)} /><View class="max-w-28 min-w-0"><Label size="xs" tone="muted" text={props.row.channel} /></View><Label size="xs" tone="muted" text={T.ago(props.row.time_ms)} /></Line>
   </View>
 );
 
@@ -234,8 +234,9 @@ export function Panel() {
             <Hours list={data().hours} />
             <Scroll class="mt-3 min-h-0 flex-1">
               <If when={phase() === "ready" && !channels().length}><Part icon="channels" title={t("nav.channels")} rest={0} page="channels"><Line label={t("board.go_add")} page="channels/new"><Icon name="plus" size="sm" tone="brand" /><Label tone="brand" text={t("board.go_add")} /></Line></Part></If>
-              <Trouble /><Quota /><Balance /><Running />
+              <Trouble />
               <If when={data().failed}>{(row) => <Failed row={row()} />}</If>
+              <Quota /><Balance /><Running />
             </Scroll>
           </>
         )}
