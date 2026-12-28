@@ -136,8 +136,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else {
-                        // 回显客户端的凭据。网关自己发的请求（不是流式）没带，就没有可回显的。
-                        let from_client = body.windows(13).any(|w| w == br#""stream":true"#);
+                        // 回显客户端的凭据。只有发给 good 的流式请求带了，别的没有可回显的。
+                        let from_client = path.starts_with("/good/") && body.windows(13).any(|w| w == br#""stream":true"#);
                         for name in SECRET_NAMES.into_iter().filter(|_| from_client) {
                             response.headers_mut().append(name, CANARY.parse().expect("header"));
                         }
