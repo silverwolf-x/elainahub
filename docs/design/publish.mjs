@@ -15,7 +15,7 @@ const ENTRY = '打开我.html';
 
 const d = (src, name, title, say) => ({ src, name, title, say });
 const MAIN = [
-  d(NOTES + 'decide.md', '等你拍板', '等你拍板', '哪些事要你定'),
+  d(NOTES + 'decide.md', '定下的事', '定下的事', '你同意了哪些做法，代价是什么'),
   d(WT + 'docs/plans/90-refactor.md', '代码审查性能和编译', '代码审查、性能和编译', '哪里写得差，为什么编得慢，怎么改'),
   d(WT + 'docs/plans/93-one-ui.md', '一套NSH界面的方案', '一套 NSH 界面的方案', '能不能只用一套界面'),
   d(NOTES + 'nsh-proto.md', 'NSH实物验证结果', 'NSH 实物验证结果', '动手做出来行不行'),
