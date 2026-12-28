@@ -1,13 +1,15 @@
 //! 清单里的 `[[feed]]`：定时下载一个文件交给插件。不在转发路径上。
 //! 只有启用着的插件才下载。插件不收就继续用旧的，原因留给界面看。
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use elaina_plugin::task;
+use flate2::bufread::GzDecoder;
 use http_body_util::{BodyExt, Limited};
-use hyper::header::{ACCEPT_ENCODING, ETAG, HeaderValue, IF_NONE_MATCH, USER_AGENT};
+use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, ETAG, HeaderValue, IF_NONE_MATCH, USER_AGENT};
 use hyper::{Request, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task::block_in_place;
@@ -21,7 +23,8 @@ use crate::upload::SendBody;
 use crate::upstream::explain;
 use crate::{App, now_ms};
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+/// 收到的和解开压缩后的都不能超过它。
+const MAX_BYTES: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const HOUR_MS: i64 = 3_600_000;
 
@@ -107,13 +110,27 @@ enum Got {
     Missing,
 }
 
+/// 没收完、坏了、解开后太大的都不收。时间和空间 O(解开后的字节数)。
+fn unzip(data: &[u8]) -> Result<Bytes, Why> {
+    let mut all = Vec::new();
+    let read = GzDecoder::new(data).take(MAX_BYTES as u64 + 1).read_to_end(&mut all);
+    read.map_err(|e| {
+        let en = format!("the compressed data is incomplete or damaged: {e}");
+        why(format!("压缩的内容不完整或坏了：{e}"), en)
+    })?;
+    if all.len() > MAX_BYTES {
+        return Err(why("解开压缩后超过了 32 MiB", "the file is larger than 32 MiB once decompressed"));
+    }
+    Ok(all.into())
+}
+
 async fn download(app: &App, url: &str, etag: &str) -> Result<Got, Why> {
     let client = app.upstreams.client("", oauth::endpoints().local)?;
     let mut request = Request::new(SendBody::from(Bytes::new()));
     *request.uri_mut() = url.parse().map_err(|e| format!("地址无效：{e}"))?;
     let headers = request.headers_mut();
     headers.insert(USER_AGENT, HeaderValue::from_static("elainahub"));
-    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
     if let Ok(etag) = HeaderValue::from_str(etag)
         && !etag.is_empty()
     {
@@ -133,10 +150,13 @@ async fn download(app: &App, url: &str, etag: &str) -> Result<Got, Why> {
         }
         let body = Limited::new(body, MAX_BYTES).collect().await;
         let body = body.map_err(|e| {
-            let en = "the download stopped halfway, or the file is larger than 4 MiB";
-            why(format!("没有收完，或超过了 4 MiB：{}", explain(&*e)), en)
+            let en = "the download stopped halfway, or the file is larger than 32 MiB";
+            why(format!("没有收完，或超过了 32 MiB：{}", explain(&*e)), en)
         })?;
-        let body = body.to_bytes();
+        let mut body = body.to_bytes();
+        if head.headers.get(CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip")) {
+            body = block_in_place(|| unzip(&body))?;
+        }
         let etag = head.headers.get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default();
         Ok(Got::New(body, etag.to_owned()))
     };

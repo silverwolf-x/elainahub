@@ -3,6 +3,7 @@
 //! 用量由主程序归成互斥的几类：未命中的输入、缓存读、缓存写（分两种时长）、输出，各乘各的价再相加。
 //! 长上下文价优先于档位价，做法移植自 gpt-load `internal/pricing/quote.go`（MIT）。
 //! 金额是整数，单位是十亿分之一美元。
+mod litellm;
 mod merge;
 mod names;
 mod prices;
@@ -18,7 +19,7 @@ use elaina_plugin::{
 use serde_json::{Value as Json, json};
 
 use merge::merge;
-use prices::{Manual, Price, Terms, find, priced};
+use prices::{Manual, Price, Terms, date, find, priced};
 use table::{Rates, Table, Tier, Why, why};
 
 /// 联不上网时用的那份。
@@ -152,7 +153,15 @@ impl Cost {
     /// 换上下载的或上次存盘的价表。返回要存盘的内容，`None` 表示照原样存。
     fn renew(&self, view: &TaskView<'_>, out: &Out) -> Result<Option<String>, Why> {
         let text = view.data.text().ok_or_else(|| why("内容不是文字", "it is not text"))?;
-        let table = Table::parse(Cow::Owned(text.to_owned()))?;
+        // `status` 是 0 表示上次存盘的，已经换算过；刚下载的是 LiteLLM 的原样。
+        let text = if view.status == 0 {
+            text.to_owned()
+        } else {
+            // LiteLLM 没写日期，用今天的。电脑的钟慢了，也不比内嵌的早。
+            let today = date(view.now_ms);
+            litellm::convert(text, &today, today.as_str().max(&self.built))?
+        };
+        let table = Table::parse(Cow::Owned(text))?;
         let ahead = table.day - view.now_ms.div_euclid(DAY_MS);
         if ahead > AHEAD_DAYS {
             return Err(why(
@@ -177,7 +186,7 @@ impl Cost {
                 )),
             };
         }
-        // `status` 是 0 表示上次存盘的。并过的不再和内嵌的比，否则用户点过的“用新价”重启后又被扣下。
+        // 并过的不再和内嵌的比，否则用户点过的“用新价”重启后又被扣下。
         if view.status == 0 && table.checked {
             self.table.set(table);
             out.put(op::MODELS, 0, Str::NONE, Str::NONE);

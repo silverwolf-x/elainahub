@@ -25,18 +25,12 @@ how = { zh = "思路", en = "Idea" }
 repo = "https://github.com/BerriAI/litellm"
 path = "model_prices_and_context_window.json"
 license = "MIT"
-how = { zh = "价格数据，经 assets/prices.json 内嵌", en = "Price data, embedded through assets/prices.json" }
+how = { zh = "价格数据，每天直接下载；assets/prices.json 是断网时用的", en = "Price data, downloaded daily; assets/prices.json is the offline fallback" }
 
-[[source]]
-repo = "https://github.com/anomalyco/models.dev"
-path = "api.json"
-license = "MIT"
-how = { zh = "价格数据，只用来核对", en = "Price data, used only for cross-checking" }
-
-# 每天由 .github/workflows/prices.yml 更新。
+# 直接取 LiteLLM 的公开价表，src/litellm.rs 换算。
 [[feed]]
 name = "prices"
-url = "https://raw.githubusercontent.com/silverwolf-x/elainahub/prices/assets/prices.json"
+url = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 hours = 24
 
 [[setting]]

@@ -217,7 +217,7 @@ impl Secrets { pub fn get(&self, name: &str) -> Option<Secret>; pub fn put(&self
 |---|---|---|
 | B1 转换 | `plugins/translate/ plugins/ft-loss-report/ THIRD_PARTY_NOTICES.md` | 11、12 |
 | B2 选路类 | `plugins/{agent-claude-code,agent-codex,ft-affinity,ft-scene,ft-turnstate,ft-quota-window,ft-empty-guard,ft-key-budget}/` | 08、10、13、14、55 到 57 |
-| B3 记录类 | `plugins/{ft-facts,ft-headers,ft-model-check,ft-cost,ft-bodies,cache-check}/ assets/prices.json .github/workflows/prices.yml examples/detector.py` | 52 到 54、58、59、65 |
+| B3 记录类 | `plugins/{ft-facts,ft-headers,ft-model-check,ft-cost,ft-bodies,cache-check}/ assets/prices.json examples/detector.py` | 52 到 54、58、59、65 |
 | B4 界面 | `src/ui.html`（或原生界面分支的对应目录） | 17 及各卡的「用户看到什么」 |
 | B5 集成 | `proxy.rs admin.rs tests/` | 对比页接口、隐藏提示词重测、真实客户端在 Actions 里跑通（64、67，计划 PR 14） |
 
