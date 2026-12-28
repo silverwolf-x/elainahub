@@ -198,8 +198,12 @@ jobs:
         background: true
         uses: actions/cache/restore@v6
         with:
-          key: &name check-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job }}-
-          restore-keys: *name
+          key: built-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job }}-
+          # check- 开头的是改流程之前 main 存的。main 上跑过一次每天的运行后，删掉那两行。
+          restore-keys: |
+            built-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job }}-
+            check-${{ startsWith(matrix.job, 'rest') && 'lint' || matrix.job }}-52193803839-
+            check-${{ matrix.job }}-fat-52193803839-
           path: &built |
             ${{ github.workspace }}\target
             D:\cargo\registry
@@ -310,15 +314,10 @@ jobs:
     steps:
       - run: |
           set -euo pipefail
-          list() { gh cache list --ref "$1" --sort created_at --order desc --limit 100 --json id,key; }
-          list "$GITHUB_REF" > caches.json
+          gh cache list --ref "$GITHUB_REF" --sort created_at --order desc --limit 100 --json id,key > caches.json
           if [ "$PASSED" = true ]; then
-            jq -r '[.[] | select(.key | test("^(check|rust)-"))]
+            jq -r '[.[] | select(.key | test("^(built|rust)-"))]
               | group_by(.key | if startswith("rust-") then "rust" else sub("-[0-9]+-[0-9]+$"; "") end)[] | .[1:][].id' caches.json > old.txt
-            # PR 先读目标分支的缓存。next 以前自己存的会一直盖住 main 的新缓存。
-            if [ "$GITHUB_REF" = refs/heads/main ]; then
-              list refs/heads/next | jq -r '.[] | select(.key | startswith("check-")) | .id' >> old.txt
-            fi
           else
             echo "::warning::有检查没通过，这次的缓存不用，继续用上一次的"
             jq -r --arg run "-$GITHUB_RUN_ID-" '.[] | select(.key | contains($run)) | .id' caches.json > old.txt
