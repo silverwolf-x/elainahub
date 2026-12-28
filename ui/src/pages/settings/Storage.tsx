@@ -1,4 +1,4 @@
-import { type JSX, signal, Text, View } from "nsh";
+import { type JSX, signal, Text, View, windowSize } from "nsh";
 import { t, type TranslationKey } from "nsh/i18n";
 import { call, say } from "../../api";
 import * as T from "../../text";
@@ -38,12 +38,14 @@ function Kind(props: { id: string }) {
   const clean = () => ask.set({ title: t("settings.clean_of", { name: nameOf(one.id) }), text: t(`settings.clear_${one.id}` as TranslationKey), action: t("settings.clean"), run: () => act(() => call("POST", "storage/clean/" + one.id), t("settings.cleaned")) });
   // 不分大小的一类（检测结果）算在请求记录里。
   const bytes = () => bytesOf(one.id);
+  const amount = () => <Text class="text-sm tabular-nums text-muted-foreground">{bytes() == null ? "" : size(bytes()!)}</Text>;
+  const narrow = () => windowSize().width < 760;
   const cell = (width: string, child: JSX.Element) => <View class={`${width} items-end`}>{child}</View>;
   return (
     <View class="min-h-11 flex-row items-center gap-3 border-t border-line px-4 py-1.5">
       <View class={`size-2 rounded-full ${bytes() == null ? "" : SOLID[one.tone]}`} />
-      <Label grow wrap text={nameOf(one.id)} />
-      {cell("w-20", <Text class="text-sm tabular-nums text-muted-foreground">{bytes() == null ? "" : size(bytes()!)}</Text>)}
+      <View class="min-w-0 flex-1"><Label wrap text={nameOf(one.id)} /><If when={narrow() && bytes() != null}>{amount()}</If></View>
+      <If when={!narrow()}>{cell("w-20", amount())}</If>
       {cell("w-32", one.keep && <Pick label={t("settings.keep_of", { name: nameOf(one.id) })} value={one.keep.now()} options={DAYS} unit={days} onPick={(n) => keep(one.keep!.path, nameOf(one.id), days, one.keep!.now(), n)} />)}
       {cell("w-7", one.clean && <IconButton icon="trash" label={t("settings.clean_of", { name: nameOf(one.id) })} onPress={clean} />)}
     </View>
@@ -74,7 +76,7 @@ export function Storage() {
       <Card flush>
         <View class="gap-2.5 p-4">
           <View class="flex-row flex-wrap items-center gap-2">
-            <Text class="flex-1 text-2xl font-semibold tabular-nums text-foreground">{disk() ? size(disk()!.disk_bytes) : "–"}</Text>
+            <Text class="min-w-28 flex-1 text-2xl font-semibold tabular-nums text-foreground">{disk() ? size(disk()!.disk_bytes) : "–"}</Text>
             <Label size="xs" tone="muted" text={t("settings.max_db")} />
             <Pick label={t("settings.max_db")} value={limit()} options={LIMITS} unit={mb} onPick={(n) => keep("/storage/max_mb", t("settings.max_db"), mb, limit(), n)} />
             <Button text={t("settings.clean_now")} onPress={() => ask.set({ title: t("settings.clean_now"), text: t("settings.clean_warn"), action: t("settings.clean"), run: () => act(() => call("POST", "storage/clean"), t("settings.clean_started")) })} />

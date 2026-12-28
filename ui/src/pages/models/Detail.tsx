@@ -29,17 +29,16 @@ function Channel(props: { member: Member }) {
     busy.set(false);
   };
   return (
-    <View class="gap-0.5 border-b border-line py-1.5">
-      <View class="flex-row items-center gap-2">
-        <Label grow mono text={props.member.model} />
-        <If when={props.member.effort}>{(effort) => <><Pill text={t("models.effort", { name: effort() })} /><Button size="sm" variant="ghost" text={t("models.no_split")} tip={t("models.split_help")} onPress={() => void split(props.member.model, false, t("models.split_off"))} /></>}</If>
-        <Label size="xs" tone="muted" text={channel()?.name ?? t("models.channel_n", { id: props.member.channel_id })} />
-        <If when={channel() && !channel()!.enabled}><Pill text={t("models.channel_off")} /></If>
-        <Button size="sm" icon="test" text={t("common.test")} tip={t("models.test_tip")} busy={busy()} onPress={test} />
+    <View class="flex-row items-center gap-2 border-b border-line py-2">
+      <View class="min-w-0 flex-1 gap-0.5">
+        <Label strong text={channel()?.name ?? t("models.channel_n", { id: props.member.channel_id })} />
+        <View class="h-5 flex-row items-center">
+          <If when={result()} else={<Label mono size="xs" tone="muted" text={props.member.model} />}>{(now) => <StateMark {...now()} />}</If>
+        </View>
       </View>
-      <View class="h-5 flex-row items-center">
-        <If when={result()}>{(now) => <StateMark {...now()} />}</If>
-      </View>
+      <If when={props.member.effort}>{(effort) => <><Pill text={t("models.effort", { name: effort() })} /><Button size="sm" variant="ghost" text={t("models.no_split")} tip={t("models.split_help")} onPress={() => void split(props.member.model, false, t("models.split_off"))} /></>}</If>
+      <If when={channel() && !channel()!.enabled}><Pill text={t("models.channel_off")} /></If>
+      <Button size="sm" icon="test" text={t("common.test")} tip={t("models.test_tip")} busy={busy()} onPress={test} />
     </View>
   );
 }
@@ -84,7 +83,7 @@ function Body(props: { one: Official }) {
           <Each of={rates()} key={(row) => String(row.at)}>
             {(row) => <View class="border-b border-line py-1 md:flex-row md:items-center"><View class="min-w-0 flex-row md:flex-1"><Label size="xs" text={rateName(row().rate, price())} /></View><View class="flex-row justify-end"><Prices rate={row().rate} /></View></View>}
           </Each>
-          <If when={rates().some((row) => row.rate.write_1h !== undefined)}><Label size="xs" tone="muted" text={t("models.write_1h", { price: price()!.write_1h ?? "–" })} /></If>
+          <If when={rates().some((row) => row.rate.write_1h !== undefined)}><View class="pt-1.5"><Label size="xs" tone="muted" text={t("models.write_1h", { price: price()!.write_1h ?? "–" })} /></View></If>
         </View>
       </If>
       <Title text={t("nav.channels")} />

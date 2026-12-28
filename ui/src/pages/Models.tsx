@@ -26,8 +26,6 @@ function cleaned(model: string) {
     .replace(/[-._:@\s]+/g, "-").replace(/^-|-$/g, "").replace(/(-free)+$/, "").replace(/^(claude.*?)(-(free|thinking))+$/, "$1");
 }
 const literal = (model: string) => cleaned(model).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-
 const rule = (name: string) => literal(name).replace(/(?<!\d)-|-(?!\d)/g, "-?");
 const names = () => data()?.names ?? [];
 const byName = computed(() => new Map(names().map((one) => [one.official, one])));
@@ -66,18 +64,19 @@ const channelNames = (ids: number[]) => [...new Set(ids)].map(channelName).join(
 export const ModelsHead = () => <Button text={tab() === "custom" ? t("models.new_custom") : t("models.add")} icon="plus" variant="primary" onPress={() => (tab() === "custom" ? naming : adding).set(true)} />;
 
 // ---- 列宽，表头和行共用
-const COLS = { caps: 96, size: 72, price: 80, channels: 48, end: 32 };
+const COLS = { caps: 96, size: 72, price: 76, channels: 40, end: 32 };
+const GAP = 12;
 const HEADS: { key: string; icon: IconName; readonly text: string; width: number }[] = [
   { key: "context", icon: "input", get text() { return t("models.context"); }, width: COLS.size }, { key: "output", icon: "output", get text() { return t("models.max_output"); }, width: COLS.size },
   ...KEYS.map(([key, name]) => ({ key, icon: ({ in: "input", read: "cache", write: "cacheWrite", out: "output" } as const)[key], get text() { return t(name); }, width: COLS.price })),
 ];
-const ROW = "group flex-row items-center gap-4 border-b border-line px-4";
+const ROW = "group flex-row items-center gap-3 border-b border-line px-4";
 const FOCUS = "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
 
 function Head() {
   const every = () => shown().length > 0 && shown().every((one) => picked().has(one.official));
   return (
-    <View class="h-9 shrink-0 flex-row items-center gap-4 border-b border-border bg-head px-4">
+    <View class="h-9 shrink-0 flex-row items-center gap-3 border-b border-border bg-head px-4">
       <Checkbox label={t("common.select_every")} on={every()} some={!every() && chosen().length > 0} onChange={() => picked.set(every() ? new Set() : new Set(shown().map((one) => one.official)))} />
       <Text class="min-w-0 flex-1 text-xs text-muted-foreground">{t("common.model")}</Text>
       <If when={!cards()}>
@@ -128,7 +127,7 @@ function ModelRow(props: { name: string }) {
           {box()}{title()}
           <Caps about={one().about} />
           {limit(one().about?.context)}{limit(one().about?.output)}
-          <If when={!unpriced(one())} else={<View class="items-end" style={{ width: COLS.price * 4 + 48 }}>{none()}</View>}>
+          <If when={!unpriced(one())} else={<View class="items-end" style={{ width: COLS.price * 4 + GAP * 3 }}>{none()}</View>}>
             <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class="items-end" style={{ width: COLS.price }}><Amount kind="price" digits={3} value={price()?.[key()[0]]} /></View>}</Each>
           </If>
           <View class="items-end" style={{ width: COLS.channels }}><Text tooltip={tip(channelNames(ids()) || t("models.no_channel"))} class={`text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`}>{ids().length ? String(ids().length) : "–"}</Text></View>
@@ -195,10 +194,10 @@ function CustomRow(props: { name: string }) {
 
 function Add() {
   const name = signal("");
-  const rule = signal<string | null>(null);
-  const pattern = () => rule() ?? (name() ? literal(name()).replace(/(?<!\d)-|-(?!\d)/g, "-?") : "");
+  const typed = signal<string | null>(null);
+  const pattern = () => typed() ?? (name() ? rule(name()) : "");
   const taken = () => byName().has(name().trim());
-  const close = () => { adding.set(false); name.set(""); rule.set(null); };
+  const close = () => { adding.set(false); name.set(""); typed.set(null); };
   const submit = () => {
     const official = name().trim();
     if (!official || taken() || !pattern()) return;
@@ -208,7 +207,7 @@ function Add() {
   return (
     <Dialog open={adding()} onClose={close} title={t("models.add")} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("common.add")} variant="primary" disabled={!name().trim() || taken()} onPress={submit} /></>}>
       <Field label={t("models.official_name")} help={t("models.official_help")} error={taken() ? t("models.exists") : null}><TextField label={t("models.official_name")} value={name()} onChange={name.set} onSubmit={submit} /></Field>
-      <Field label={t("models.rule")} help={t("models.rule_help")}><TextField mono label={t("models.rule")} value={pattern()} onChange={rule.set} onSubmit={submit} /></Field>
+      <Field label={t("models.rule")} help={t("models.rule_help")}><TextField mono label={t("models.rule")} value={pattern()} onChange={typed.set} onSubmit={submit} /></Field>
     </Dialog>
   );
 }

@@ -147,7 +147,7 @@ function Advanced() {
 /** 左边的目录，一次只看一节。地址是 #/settings/名字。 */
 const PARTS = [
   { id: "access", icon: "key", view: Access }, { id: "network", icon: "address", view: Network }, { id: "forward", icon: "rotation", view: Forward }, { id: "storage", icon: "disk", view: Storage },
-  { id: "program", icon: "settings", view: Program }, { id: "updates", icon: "update", view: Updates }, { id: "advanced", icon: "more", view: Advanced },
+  { id: "program", icon: "client", view: Program }, { id: "updates", icon: "update", view: Updates }, { id: "advanced", icon: "more", view: Advanced },
 ] as const satisfies readonly { id: string; icon: IconName; view: () => unknown }[];
 function Directory(props: { at: string; narrow: boolean }) {
   return (

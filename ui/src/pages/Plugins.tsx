@@ -12,6 +12,7 @@ const hours = signal<"24" | "168" | "720">("168");
 const query = signal("");
 const shown = signal<"all" | "on" | "off">("all");
 const narrow = () => windowSize().width < 760;
+const wide = () => windowSize().width >= 1180;
 const listing = signal<PluginList | null>(null);
 const accounts = signal<AccountOption[]>([]);
 const revision = signal(0);
@@ -92,20 +93,24 @@ function Setting(props: { plugin: Plugin; spec: PluginSetting }) {
   const value = () => props.plugin.settings?.[spec().key] ?? spec().default;
   const shown = () => (spec().type === "map" ? Object.entries(value() as object).map(([k, v]) => k + "=" + v).join(", ") : Array.isArray(value()) ? (value() as unknown[]).join(", ") : String(value() ?? ""));
   const name = () => word(props.plugin.id, `setting_${spec().key}`, spec().label) || spec().key;
-  const typed = () => spec().type !== "bool" && spec().type !== "choice";
+  /** 名字末尾括号里的是说明，写成第二行。 */
+  const parts = () => /^(.+?)\s*[（(](.+)[）)]$/.exec(name()) ?? ["", name(), ""];
+  const number = () => spec().type === "int" || spec().type === "num";
+  const typed = () => !number() && spec().type !== "bool" && spec().type !== "choice";
   const commit = async (text: string) => {
     const type = spec().type;
-    const parts = text.split(/[,，]+/).map((s) => s.trim()).filter(Boolean);
-    const next = type === "int" || type === "num" ? Number(text) : type === "list" ? parts.map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : type === "map" ? Object.fromEntries(parts.map((p) => { const [k, v = ""] = p.split("="); return [k.trim(), v.trim() !== "" && !isNaN(Number(v)) ? Number(v) : v.trim()]; })) : text;
+    const items = text.split(/[,，]+/).map((s) => s.trim()).filter(Boolean);
+    const next = number() ? Number(text) : type === "list" ? items.map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : type === "map" ? Object.fromEntries(items.map((p) => { const [k, v = ""] = p.split("="); return [k.trim(), v.trim() !== "" && !isNaN(Number(v)) ? Number(v) : v.trim()]; })) : text;
     if (typeof next === "number" && (!text || !Number.isFinite(next))) toast({ text: t("plugins.need_number"), tone: "red" });
     else await set(props.plugin, spec().key, next);
   };
   return (
     <View class="gap-1.5 border-b border-line pb-2.5">
-      <View class="flex-row items-center gap-3">
-        <Label wrap grow text={name()} />
+      <View class="min-h-8 flex-row items-center gap-3">
+        <View class="min-w-0 flex-1 gap-0.5"><Label wrap text={parts()[1]} /><If when={parts()[2]}><Label size="xs" wrap tone="muted" text={parts()[2]} /></If></View>
         <If when={spec().type === "bool"}><Switch label={name()} on={!!value()} onChange={(on) => void set(props.plugin, spec().key, on)} /></If>
         <If when={spec().type === "choice"}><Select class="w-32" label={name()} value={String(value())} options={(spec().choices ?? []).map((c) => ({ value: c, text: choice(c) }))} onChange={(c) => { if (c) void set(props.plugin, spec().key, c); }} /></If>
+        <If when={number()}><EditField number class="w-32" label={name()} value={shown()} onSave={(text) => void commit(text)} /></If>
       </View>
       <If when={typed()}><EditField class="w-full" label={name()} placeholder={spec().type === "map" ? t("plugins.map_hint") : ""} value={shown()} onSave={(text) => void commit(text)} /></If>
     </View>
@@ -208,7 +213,11 @@ function Group(props: { icon: IconName; name: string; items: Plugin[]; red?: boo
     </If>
   );
 }
-const GROUPS = [{ id: "route", icon: "rotation" }, { id: "detect", icon: "test" }, { id: "record", icon: "requests" }, { id: "client", icon: "client" }] as const;
+/** 宽窗口分两栏，一屏看全。 */
+const COLUMNS: { id: "route" | "detect" | "record" | "client"; icon: IconName }[][] = [
+  [{ id: "route", icon: "rotation" }, { id: "record", icon: "requests" }],
+  [{ id: "detect", icon: "test" }, { id: "client", icon: "client" }],
+];
 
 export function Plugins() {
   effect(() => untracked(() => void load()));
@@ -219,7 +228,7 @@ export function Plugins() {
   const resume = async () => { try { await call("POST", "plugins/resume"); toast(t("plugins.resumed")); } catch (error) { complain(error); } await load(); };
   return (
     <If when={listing()} else={<If when={problem()} else={<Empty icon="spin" title={t("plugins.loading")} />}><Empty icon="warn" title={t("plugins.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={load} /></Empty></If>}>
-      <View class="w-full max-w-240 gap-3 self-center">
+      <View class="w-full gap-3">
         <If when={listing()!.paused}><Card><Label wrap tone="yellow" text={say(listing()!.paused)} /><Button text={t("plugins.resume")} onPress={resume} /></Card></If>
         <View class="flex-row flex-wrap items-center gap-2">
           <SearchField label={t("plugins.search")} placeholder={t("plugins.search")} value={query()} onChange={query.set} />
@@ -227,7 +236,11 @@ export function Plugins() {
         </View>
         <If when={items().length} else={<Empty icon="search" title={t("plugins.no_match")} />}>
           <Group red icon="warn" name={t("plugins.halted")} items={items().filter(halted)} />
-          <Each of={GROUPS} key={(one) => one.id}>{(one) => <Group icon={one().icon} name={t(`plugins.group_${one().id}`)} items={mine(one().id)} />}</Each>
+          <View class={`gap-3 ${wide() ? "flex-row items-start" : ""}`}>
+            <Each of={COLUMNS} key={(_, at) => at}>
+              {(groups) => <View class={`gap-3 ${wide() ? "min-w-0 flex-1" : ""}`}><Each of={groups()} key={(one) => one.id}>{(one) => <Group icon={one().icon} name={t(`plugins.group_${one().id}`)} items={mine(one().id)} />}</Each></View>}
+            </Each>
+          </View>
         </If>
       </View>
       <Panel />
