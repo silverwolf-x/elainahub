@@ -201,7 +201,7 @@ const card = (row: () => Row) => (
   <View class="flex-row items-center gap-3">
     {box(row)}
     <View class="min-w-0 flex-1"><Label strong tone={free(row()) ? "default" : "muted"} text={row().name} /><Label size="xs" tone="muted" text={row().description || row().models.join(", ")} /></View>
-    <View class="items-end"><Amount kind="ratio" value={row().ratio} /><Key row={row()} /></View>
+    <View class="items-end"><Amount kind="ratio" value={row().ratio} /><View class="h-5 flex-row items-center gap-2"><If when={row().models.length}><Mini icon="models" text={String(row().models.length)} tip={t("common.model")} /></If><Key row={row()} /></View></View>
   </View>
 );
 
@@ -209,7 +209,7 @@ const card = (row: () => Row) => (
 export function SiteGroups() {
   const every = () => selectable().length > 0 && selectable().every((one) => picked().has(one.name));
   const all = (on: boolean) => picked.update((set) => { const next = new Set(set); for (const one of selectable()) if (on) next.add(one.name); else next.delete(one.name); return next; });
-  const plan = () => (!picked().size ? t("channels.site_plan_none") : fresh() ? t("channels.site_plan_keys", { n: picked().size, keys: fresh() }) : t("channels.site_plan", { n: picked().size }));
+  const plan = () => (!picked().size ? narrow() ? "" : t("channels.site_plan_none") : fresh() ? t("channels.site_plan_keys", { n: picked().size, keys: fresh() }) : t("channels.site_plan", { n: picked().size }));
   return (
     <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
       <View class="shrink-0 flex-row flex-wrap items-center gap-2 border-b border-line px-4 py-3">
