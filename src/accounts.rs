@@ -722,6 +722,15 @@ impl Pool {
         core.wake.notify_one();
     }
 
+    /// 启动时补回“上次用”（账号编号和毫秒时间），它只在内存里。
+    pub fn keep_last_used(&self, saved: Vec<(u32, i64)>) {
+        for (id, at_ms) in saved {
+            if let Some(account) = self.get(id) {
+                account.state().last_used_ms = at_ms;
+            }
+        }
+    }
+
     pub fn get(&self, id: u32) -> Option<Arc<Account>> {
         read(&self.0.accounts).get(&id).cloned()
     }

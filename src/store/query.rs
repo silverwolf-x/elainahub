@@ -655,6 +655,12 @@ impl Store {
         self.read(|db| compare_rows(db, from_ms))
     }
 
+    /// 这些账号最后一次请求的时间（没有请求是 0）。走 `request_account` 索引，O(账号数 × log 请求数)。
+    pub fn last_used(&self, accounts: impl Iterator<Item = u32>) -> Result<Vec<(u32, i64)>, DbError> {
+        let sql = "SELECT max(id) FROM request WHERE account_id = ?1";
+        self.read(|db| accounts.map(|id| Ok((id, db.int(sql, &[Value::Int(id.into())])? >> 10))).collect())
+    }
+
     /// 重启前存下、现在仍要遵守的冷却和停用。
     pub fn health(&self) -> Result<Vec<HealthRow>, DbError> {
         let sql = "SELECT scope, key, until_ms, disabled, rule FROM health_state WHERE disabled <> 0 OR until_ms > ?1";

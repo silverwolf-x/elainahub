@@ -249,13 +249,18 @@ fn backups(app: &App) -> Outcome {
 
 #[derive(Deserialize)]
 struct Preview {
+    name: String,
     pattern: String,
 }
 
-/// 渠道列出的名字里，这个正则会匹配哪些。
+/// 这个模型的规则存成 `pattern` 后，渠道列出的名字里哪些归到它。
 fn preview(app: &App, ask: Preview) -> Outcome {
     let snapshot = app.snapshot();
-    let models = snapshot.routes.index.preview(&ask.pattern).map_err(Failure::bad)?;
+    let models = snapshot
+        .routes
+        .index
+        .preview(&snapshot.plugins.models(), &snapshot.config.names, &ask.name, &ask.pattern)
+        .map_err(Failure::bad)?;
     Ok(json!({ "models": models }))
 }
 

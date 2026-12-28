@@ -53,7 +53,7 @@ function Body(props: { one: Official }) {
     wrong.set("");
     const timer = setTimeout(async () => {
       try {
-        const got = await previewNames(pattern);
+        const got = await previewNames(props.one.official, pattern);
         if (draft() === pattern) hits.set(got);
       } catch (error) {
         if (draft() === pattern) wrong.set(why(error));

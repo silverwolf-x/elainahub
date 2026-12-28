@@ -153,10 +153,9 @@ impl Names {
             let at = names.rules.len() - 1;
             names.rules[at].builtin = true;
             names.rules[at].price = model.price;
-            if pattern.is_none() {
-                for name in std::iter::once(&model.name).chain(&model.same) {
-                    names.keys.entry(key(&clean(name).0)).or_insert(at);
-                }
+            // 用户改了规则也登记：内置表认得的叫法只有被用户规则明确分走才离开（见 direct）。
+            for name in std::iter::once(&model.name).chain(&model.same) {
+                names.keys.entry(key(&clean(name).0)).or_insert(at);
             }
         }
         for name in models.iter().flat_map(|m| std::iter::once(&m.name).chain(&m.same)) {
@@ -227,7 +226,8 @@ impl Names {
         self.unsplit.contains(model)
     }
 
-    /// 用户的规则在前，匹配到两条就不归类。然后查表：先看完整的名字，再看去掉日期的。
+    /// 优先级只写在这里：用户正则 > 内置表。内置的默认正则只给人看，不参与匹配。
+    /// 用户规则匹配到两条就不归类；然后查表：先看完整的名字，再看去掉日期的。
     fn direct(&self, model: &str) -> Option<usize> {
         if self.rules.is_empty() {
             return None;
@@ -286,13 +286,20 @@ impl Names {
             }
     }
 
-    /// 渠道列出的名字里，这个正则会匹配哪些。
-    pub fn preview(&self, pattern: &str) -> Result<Vec<&str>, Said> {
-        let regex = compile(pattern)?;
-        let fits = |model: &&str| {
-            let (full, base) = clean(model);
-            regex.is_match(&full) || base.is_some_and(|base| regex.is_match(&base))
+    /// `official` 的规则存成 `pattern` 后，渠道列出的名字里哪些归到它。和真正归类是同一套函数。
+    /// 规则改过时重建一份，时间 O(型号数 + 名字数 × 名字长度 × (1 + 用户规则数))。
+    pub fn preview(&self, models: &[Model], user: &BTreeMap<String, NameConfig>, official: &str, pattern: &str) -> Result<Vec<&str>, Said> {
+        let same = self.rules.iter().any(|r| *r.official == *official && r.pattern == pattern);
+        let changed = if same {
+            None
+        } else {
+            let mut user = user.clone();
+            let own = user.entry(official.to_owned()).or_insert(NameConfig { pattern: None, enabled: true, split: true });
+            own.pattern = Some(pattern.to_owned());
+            Some(Names::new(models, &user)?)
         };
+        let next = changed.as_ref().unwrap_or(self);
+        let fits = |model: &&str| next.official(model).is_some_and(|found| **found == *official);
         let mut all: Vec<&str> = self.known.keys().map(String::as_str).filter(fits).collect();
         all.sort_unstable();
         Ok(all)

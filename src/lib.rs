@@ -484,6 +484,11 @@ impl Gateway {
             );
             Vec::new()
         });
+        let ids = config.channels.iter().flat_map(|c| c.accounts.iter().map(|a| a.id));
+        pool.keep_last_used(store.last_used(ids).unwrap_or_else(|e| {
+            notices.raise("warn", "last_used", Said::new("notice.last_used").with("detail", e.to_string()));
+            Vec::new()
+        }));
         pool.keep_health(saved, {
             let store = store.clone();
             move |row| store.put_health(row)

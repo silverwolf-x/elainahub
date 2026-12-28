@@ -117,7 +117,7 @@ export async function load() {
     const hourly = to - from <= 25 * HOUR;
     if (hourly) {
       bars = [];
-      for (let at = from; at < Math.min(to, Date.now()); at += HOUR) bars.push({ ...zero(), at: from, label: T.clock(at).slice(0, 5) });
+      for (let at = from; at < Math.min(to, Date.now()); at += HOUR) bars.push({ ...zero(), at, label: T.clock(at).slice(0, 5) });
       for (const row of all.items) { const i = Math.floor((Number(row.key) - from) / HOUR); if (bars[i]) add(bars[i], row); }
     } else {
       const start = from || midnight(first);

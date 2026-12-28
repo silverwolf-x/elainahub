@@ -17,6 +17,8 @@ function arg(name: string, value: SaidArg): string {
 /** 网关没话时给 null、"" 或 0。 */
 export function say(said: Said | "" | 0 | null | undefined): string {
   if (!said) return "";
+  // 网关对没名字的账号只知道编号，名字照页面的写法。
+  if (said.key === "login.account_n") { const id = Number(said.args?.id); return accountName(known.get(id) ?? { id }); }
   const args = Object.fromEntries(Object.entries(said.args ?? {}).map(([name, value]) => [name, arg(name, value)]));
   return t(said.key as TranslationKey, args as never);
 }
@@ -167,13 +169,15 @@ export function listRequests(query: RequestQuery) {
   return call<{ items: Row[]; stats?: Stats }>("GET", "requests?" + search).then(async (page) => ({ ...page, items: await named(page.items) }));
 }
 const known = new Map<number, Parameters<typeof accountName>[0]>();
+/** 从渠道状态里记下这些账号，say 和请求记录照它起名。 */
+export async function learn(ids: number[]) {
+  if (ids.every((id) => known.has(id))) return;
+  for (const channel of (await getAccounts()).channels) for (const account of channel.accounts) known.set(account.id, account);
+  for (const id of ids) if (!known.has(id)) known.set(id, { id }); // 删掉的账号不再反复查
+}
 /** 请求记录里只有账号的编号和名字。没名字的从渠道状态里查，页面直接用；账号删了才剩编号。 */
 async function named<T extends { account: string; account_id: number }>(rows: T[]): Promise<T[]> {
-  const unnamed = rows.filter((row) => !row.account && row.account_id);
-  if (unnamed.some((row) => !known.has(row.account_id))) {
-    for (const channel of (await getAccounts()).channels) for (const account of channel.accounts) known.set(account.id, account);
-    for (const { account_id: id } of unnamed) if (!known.has(id)) known.set(id, { id }); // 删掉的账号不再反复查
-  }
+  await learn(rows.filter((row) => !row.account && row.account_id).map((row) => row.account_id));
   return rows.map((row) => (row.account || !row.account_id ? row : { ...row, account: accountName(known.get(row.account_id)!) }));
 }
 export const getRequest = async (id: number) => {
@@ -275,7 +279,7 @@ export const getModels = () => call<ModelsState>("GET", "state");
 export const getPrices = () => call<Prices>("GET", "prices");
 export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
 export const acceptPrices = (models: string[]) => call<Prices>("POST", "prices/accept", { models });
-export const previewNames = async (pattern: string) => (await call<{ models: string[] }>("POST", "names/preview", { pattern })).models;
+export const previewNames = async (name: string, pattern: string) => (await call<{ models: string[] }>("POST", "names/preview", { name, pattern })).models;
 export const tryModel = (channel_id: number, model: string) => call<{ error?: Said | null; duration_ms: number }>("POST", "try", { channel_id, model });
 
 // ---- 渠道，字段照 src/types.rs 的 ChannelView、AccountView 和 LoginStatus
