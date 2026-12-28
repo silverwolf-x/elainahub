@@ -229,3 +229,66 @@ export interface BoardAccount {
   windows: { label: string; used_permille: number; reset_at_ms: number }[];
 }
 export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");
+
+// ---- 渠道，字段照 src/types.rs 的 ChannelView、AccountView 和 LoginStatus
+export type AccountKind = "api_key" | "codex" | "claude" | "client_login";
+export type Strategy = "weighted" | "priority" | "least_used" | "least_inflight";
+export type AccountState =
+  | { state: "ready" | "disabled" | "full" | "refreshing" }
+  | { state: "cooling"; until_ms: number; rule: number; reason: string }
+  | { state: "needs_login" | "restricted"; reason: string; cause?: string };
+/** 读不到时只有 error，数字是空的，不是 0。 */
+export interface Balance { left: number | null; used: number | null; total: number | null; currency: string; low: boolean; unlimited: boolean; checked_ms: number; error: string | null }
+export interface QuotaWindow { label: string; used_permille: number; reset_at_ms: number; seen_at_ms: number }
+export interface Account {
+  id: number; label: string; note: string; kind: AccountKind; key_tail: string; email: string; plan: string;
+  enabled: boolean; priority: number; concurrency: number; rpm: number; proxy: string;
+  status: AccountState; limited: { what: string; until_ms: number; reason: string }[]; notice: string;
+  windows: QuotaWindow[]; balance: Balance | null; usage_checked_ms: number; usage_error: string;
+  plan_expires_ms: number | null; reset_credits: { available: number; expires_ms: number | null } | null;
+  inflight: number; token_expires_at_ms: number | null; last_error: string; last_used_ms: number;
+  requests: number; errors: number; recent: boolean[];
+}
+export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: string; manual: boolean }
+export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: { label: string; value: string }[]; hidden_tokens: number | null; latency_ms: number | null; checked_at_ms: number }
+export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: string; verdict: "signal" | "no_evidence" | "insufficient"; message_zh: string }
+export interface Channel {
+  id: number; name: string; enabled: boolean; priority: number; strategy: Strategy; sticky: boolean; proxy: string;
+  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
+  hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: string; retry_ms: number } | null;
+}
+export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
+export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
+export interface ServerState { revision: number; presets: Preset[]; channels: Channel[] }
+export const getState = () => call<ServerState>("GET", "state");
+
+/** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */
+export interface ImportReport { added: number[]; updated: number[]; rejected: [number, string][]; blank: number; notes: [number, string][] }
+export type LoginStatus = { ticket: string } & (
+  | { state: "waiting"; url: string; expires_at_ms: number; listening: boolean; note: string }
+  | { state: "done"; account: number }
+  | { state: "failed"; reason: string });
+export interface NewChannel { name?: string; base_url?: string; keys?: string; discovery?: Discovery; preset?: string; login?: LoginWay; channel?: string }
+export const discover = (base_url: string, key: string) => call<Discovery>("POST", "discover", { base_url, key });
+export const createChannel = (fields: NewChannel) => call<{ id: number; accounts: ImportReport; login?: LoginStatus }>("POST", "upstreams", fields);
+export const deleteChannel = (id: number) => call<unknown>("DELETE", `upstreams/${id}`);
+/** 重新检测接口和模型，再量一次隐藏提示词。hidden_only 只量后面这个。 */
+export const rediscover = (id: number, hidden_only = false) => call<Channel>("POST", `upstreams/${id}/rediscover`, { hidden_only });
+export const addKeys = (id: number, keys: string) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { keys });
+export const addClientLogin = (id: number) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { kind: "client_login" });
+/** content 是登录文件的内容；local 读这台电脑上的登录，只在用户点了以后用。 */
+export const importAccounts = (id: number, from: { content: string } | { local: "codex" | "claude" }) => call<ImportReport>("POST", `upstreams/${id}/import`, from);
+export const startLogin = (id: number, kind: "codex" | "claude") => call<LoginStatus>("POST", `upstreams/${id}/login`, { kind });
+export const loginStatus = (ticket: string) => call<LoginStatus>("GET", `login/${ticket}`);
+export const cancelLogin = (ticket: string) => call<unknown>("DELETE", `login/${ticket}`);
+export const finishLogin = (ticket: string, url: string) => call<LoginStatus>("POST", `login/${ticket}/callback`, { url });
+export const deleteAccount = (id: number) => call<unknown>("DELETE", `accounts/${id}`);
+export const accountAction = (id: number, action: "reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: string; balance?: Balance }>("POST", `accounts/${id}/${action}`);
+/** 登录账号的令牌原文，后端只在这里给。 */
+export const exportAccount = async (id: number) => (await call<{ content: string }>("POST", "accounts/export", { ids: [id] })).content;
+export interface Trial { cost_usd: number | null; request_id: number | null; status: number; ttft_ms: number | null; duration_ms: number; model_reported: string | null; text: string; error: string | null }
+/** 用密钥账号发一句真的话。会计费，也会记进请求。 */
+export const tryChannel = (channel_id: number, account_id?: number, model = "") => call<Trial>("POST", "try", { channel_id, account_id, model });
+export interface UsageRow { key: string; name: string; requests: number; errors: number; usage: Usage; ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null }
+/** 从某一刻起的用量，按渠道或账号合并，key 是编号。 */
+export const usageSince = async (by: "upstream" | "account", from: number) => (await call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}`)).items;

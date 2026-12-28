@@ -15,3 +15,5 @@ export type { PillTone, Tone } from "./tokens";
 export { PILL_HANG, REQUEST_COLUMN, REQUEST_SIZE } from "./widths";
 
 export { ChartPress } from "./ChartTip";
+
+export { EditField } from "./Edit";
