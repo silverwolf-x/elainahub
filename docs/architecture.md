@@ -248,7 +248,7 @@ tests/          公开接口测试
 
 ### 11.1 渠道
 
-用户给一个 Base URL，`src/channels/discover.rs` 探测端点和模型，结果缓存在 `discovery.json`，手写的 `endpoints` 和 `models` 优先。new-api 和 sub2api 站点可整站导入（`src/channels/sites.rs`，配置 `[[site]]`）：先把各分组的密钥拿齐，同时最多 4 个，再把站点和渠道一次写进配置。只有登录账号的渠道没有东西可探测，页面上按账号种类给出官方接口。
+用户给一个 Base URL，`src/channels/discover.rs` 探测端点和模型，结果缓存在 `discovery.json`，手写的 `endpoints` 和 `models` 优先。new-api 和 sub2api 站点可整站导入（`src/channels/sites.rs`，配置 `[[site]]`）：先把各分组的密钥拿齐，同时最多 4 个，再把站点和渠道一次写进配置；同时只许一个导入，能停止，导过的站点能接着导。只有登录账号的渠道没有东西可探测，页面上按账号种类给出官方接口。
 
 ### 11.2 凭据来源
 

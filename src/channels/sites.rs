@@ -232,27 +232,39 @@ impl Site {
         Ok(if key.starts_with("sk-") { key.to_owned() } else { format!("sk-{key}") })
     }
 
-    /// 这个分组里已有的第一把密钥，没有就新建一把。
-    pub(crate) async fn key_for(&self, groups: &[Group], tokens: &[Token], group: &Group) -> Result<String, Said> {
-        if let Some(token) = tokens.iter().find(|t| t.group == group.name) {
-            return self.key(token).await;
-        }
+    /// 在这个分组里新建一把密钥。new-api 的回答里没有新密钥，回空，要再列一次才拿得到。
+    pub(crate) async fn make(&self, group: &Group) -> Result<Option<String>, Said> {
         let name: String = format!("elainahub-{}", group.name).chars().take(30).collect();
         match self.kind {
-            // controller/token.go:299。回答里没有新密钥，要再列一次。
+            // controller/token.go:299。
             SiteKind::NewApi => {
                 let body = json!({ "name": name, "group": group.name, "unlimited_quota": true, "expired_time": -1 });
                 self.ask(Method::POST, "/api/token/", Some(body)).await?;
-                let fresh = self.tokens(groups).await?;
-                let made = fresh.iter().find(|t| t.group == group.name);
-                self.key(made.ok_or_else(|| Said::new("site.key_unmade"))?).await
+                Ok(None)
             }
             // internal/handler/api_key_handler.go:34。
             SiteKind::Sub2api => {
                 let body = json!({ "name": name, "group_id": group.id });
                 let data = self.ask(Method::POST, "/api/v1/keys", Some(body)).await?;
-                data["key"].as_str().map(str::to_owned).ok_or_else(|| Said::new("site.key_unmade"))
+                data["key"].as_str().map(|key| Some(key.to_owned())).ok_or_else(|| Said::new("site.key_unmade"))
             }
         }
+    }
+
+    /// 这个分组里已有的第一把密钥，没有就新建一把。
+    pub(crate) async fn key_for(&self, groups: &[Group], tokens: &[Token], group: &Group) -> Result<String, Said> {
+        if tokens.iter().any(|t| t.group == group.name) {
+            return self.key_in(tokens, &group.name).await;
+        }
+        match self.make(group).await? {
+            Some(key) => Ok(key),
+            None => self.key_in(&self.tokens(groups).await?, &group.name).await,
+        }
+    }
+
+    /// 这个分组里第一把密钥的明文。
+    pub(crate) async fn key_in(&self, tokens: &[Token], group: &str) -> Result<String, Said> {
+        let token = tokens.iter().find(|t| t.group == group).ok_or_else(|| Said::new("site.key_unmade"))?;
+        self.key(token).await
     }
 }
