@@ -100,6 +100,7 @@ light = "Switch to light mode"
 dark = "Switch to dark mode"
 
 banners_more = "%{n} more"
+accounts_down = "some accounts stopped working"
 
 [ui]
 over_ws = "Responses, sent over WebSocket"

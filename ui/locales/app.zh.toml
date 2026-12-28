@@ -100,6 +100,7 @@ light = "切换到浅色模式"
 dark = "切换到深色模式"
 
 banners_more = "另有 %{n} 条"
+accounts_down = "有账号不能用了"
 
 [ui]
 over_ws = "Responses，经 WebSocket 发送"

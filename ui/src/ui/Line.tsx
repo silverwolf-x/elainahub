@@ -52,7 +52,7 @@ function Spark(props: { values: number[] }) {
 }
 /** 一排大数字放几列：窄屏两列，中等三列，宽屏六列。 */
 export const statColumns = () => (windowSize().width < 760 ? 2 : windowSize().width < 1100 ? 3 : 6);
-/** 一排大数字。每格一样宽、一样高，数字怎么变版面都不动。里面的东西接在数字下面，占满整行。 */
+/** 一排大数字。每格一样宽、一样高，数字怎么变版面都不动：只要有一项写了 note，哪怕现在是空的，也留着那一行。里面的东西接在数字下面，占满整行。 */
 export function Stats(props: { items: StatItem[]; columns: number; children?: JSX.Element }) {
   return (
     <View class="shrink-0 flex-row flex-wrap overflow-hidden rounded-lg border border-border bg-card">
@@ -64,7 +64,7 @@ export function Stats(props: { items: StatItem[]; columns: number; children?: JS
               <If when={one().sign}><Text class="text-base font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="text-base font-normal text-muted-foreground">{one().unit}</Text></If>
             </Text>
             <If when={one().spark}>{(values) => <Spark values={values()} />}</If>
-            <View class="h-4.5 flex-row items-center gap-2 overflow-hidden">{one().note}</View>
+            <If when={props.items.some((item) => "note" in item)}><View class="h-4.5 flex-row items-center gap-2 overflow-hidden">{one().note}</View></If>
           </View>
         )}
       </Each>
