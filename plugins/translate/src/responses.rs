@@ -465,6 +465,17 @@ fn stop_of(response: &Node<'_>) -> Stop {
     }
 }
 
+/// 失败或取消的原因，正常的是空的。有的中转事件名写完成，状态却是失败：
+/// 当成正常答完的话，客户端会去执行只写了一半的调用。
+fn broken<'a>(response: &'a Node<'_>) -> Option<&'a str> {
+    let otherwise = match response.str("status")? {
+        "failed" => "The upstream reported an error without a reason",
+        "cancelled" | "canceled" => "The upstream cancelled the response",
+        _ => return None,
+    };
+    Some(response.at(&["error", "message"]).and_then(Node::text).unwrap_or(otherwise))
+}
+
 /// 读 Responses 上游的响应。
 #[derive(Default)]
 pub struct Upstream {
@@ -527,7 +538,9 @@ impl Reader for Upstream {
     fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         let index = data.number("output_index");
         let delta = data.str("delta").unwrap_or_default();
-        match data.str("type").unwrap_or(name) {
+        // 走 WebSocket 时有的上游报错不写类型。
+        let untyped = if name.is_empty() && data.get("error").is_some() { "error" } else { name };
+        match data.str("type").unwrap_or(untyped) {
             "response.created" => {
                 let of = |key| data.at(&["response", key]).and_then(Node::text).unwrap_or_default();
                 flow.start(of("id"), of("model"));
@@ -565,12 +578,17 @@ impl Reader for Upstream {
                     if let Some(usage) = response.get("usage") {
                         flow.usage.merge(usage_of(usage));
                     }
+                    if let Some(why) = broken(response) {
+                        flow.fail(why);
+                        return Ok(());
+                    }
                     flow.stop(stop_of(response));
                 }
                 flow.finish();
             }
-            "response.failed" => {
+            "response.failed" | "response.cancelled" => {
                 let why = data.at(&["response", "error", "message"]).and_then(Node::text);
+                let why = why.or_else(|| data.get("response").and_then(broken));
                 flow.fail(why.unwrap_or("The upstream reported an error without a reason"));
             }
             "error" => {
@@ -602,6 +620,9 @@ impl Reader for Upstream {
         }
         if !matches!(data.get("output").map(|n| &n.kind), Some(Kind::List(_))) {
             return Err(elaina_plugin::said!("no_output").to_string());
+        }
+        if let Some(why) = broken(data) {
+            return Err(why.to_owned());
         }
         flow.start(data.str("id").unwrap_or_default(), data.str("model").unwrap_or_default());
         for (index, item) in (0..).zip(data.list("output")) {

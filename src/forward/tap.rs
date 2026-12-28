@@ -316,8 +316,10 @@ fn responses(kind: &[u8], data: &[u8], hold: bool, long: bool) -> Look {
         b"response.in_progress" | b"response.queued" | b"codex.rate_limits" | b"keepalive" => QUIET,
         b"response.completed" => Look { content: hold && (long || output_filled(data)), ..done },
         b"response.incomplete" => done,
-        b"response.failed" => Look { failed: true, keep: Keep::Yes, ..QUIET },
+        b"response.failed" | b"response.cancelled" => Look { failed: true, keep: Keep::Yes, ..QUIET },
         b"error" => Look { failed: true, ..QUIET },
+        // 走 WebSocket 时有的上游报错不写类型。
+        b"" if is_error(data) => Look { failed: true, ..QUIET },
         _ if !hold || long => content_if(true),
         b"response.output_item.added" | b"response.output_item.done" => {
             let item = member(data, "item").unwrap_or(data);
