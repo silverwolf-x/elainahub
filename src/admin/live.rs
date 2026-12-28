@@ -18,7 +18,7 @@ use crate::App;
 use crate::notice::{Banner, frame};
 use crate::plugins::Event;
 use crate::server::Body;
-use crate::types::{AccountView, Check, Protocol};
+use crate::types::{AccountView, Check, Origin, Protocol, RequestRecord};
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
 const TICK: Duration = Duration::from_millis(250);
@@ -35,8 +35,12 @@ pub(crate) struct Flight {
     pub(crate) id: u64,
     time_ms: i64,
     protocol: Protocol,
+    origin: Origin,
+    /// 客户端密钥的编号和客户端程序。
+    key: Arc<str>,
+    client: String,
     start: tokio::time::Instant,
-    /// 选定渠道前全是空的。
+    /// 客户端的请求在选定渠道前没有渠道。
     route: Mutex<Routed>,
     /// `u32::MAX` 表示首字还没到。
     ttft_ms: AtomicU32,
@@ -45,7 +49,6 @@ pub(crate) struct Flight {
     dirty: AtomicBool,
 }
 
-#[derive(Default)]
 struct Routed {
     model: String,
     stream: bool,
@@ -60,13 +63,28 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Flights {
-    pub(crate) fn start(&self, id: u64, time_ms: i64, protocol: Protocol, start: tokio::time::Instant) -> Arc<Flight> {
+    /// 网关自己发的请求开记录时就带着那次尝试，直接显示渠道。
+    pub(crate) fn start(&self, record: &RequestRecord, start: tokio::time::Instant) -> Arc<Flight> {
+        let req = &record.req;
+        let tried = record.tries.last();
+        let route = Routed {
+            model: req.model.clone(),
+            stream: req.stream,
+            upstream: tried.map(|t| t.protocol),
+            channel: tried.map_or(0, |t| t.channel_id),
+            account: tried.map_or(0, |t| t.account_id),
+            attempts: u32::from(tried.is_some()),
+        };
+        let id = req.id;
         let flight = Arc::new(Flight {
             id,
-            time_ms,
-            protocol,
+            time_ms: record.time_ms,
+            protocol: req.protocol,
+            origin: record.origin.clone(),
+            key: req.client.clone(),
+            client: crate::parse::program(&req.headers),
             start,
-            route: Mutex::default(),
+            route: Mutex::new(route),
             ttft_ms: AtomicU32::new(u32::MAX),
             bytes: AtomicU64::new(0),
             dirty: AtomicBool::new(true),
@@ -85,6 +103,15 @@ impl Flights {
 }
 
 impl Flight {
+    /// 读到了模型名。
+    pub(crate) fn named(&self, model: &str, stream: bool) {
+        let mut route = lock(&self.route);
+        model.clone_into(&mut route.model);
+        route.stream = stream;
+        drop(route);
+        self.dirty.store(true, Relaxed);
+    }
+
     /// 选定了渠道和账号，每次尝试一次。
     pub(crate) fn routed(&self, model: &str, stream: bool, upstream: Protocol, channel: u32, account: u32) {
         let mut route = lock(&self.route);
@@ -118,6 +145,10 @@ impl Flight {
             "id": self.id,
             "time_ms": self.time_ms,
             "protocol": self.protocol,
+            "origin": self.origin.name(),
+            "plugin": self.origin.plugin(),
+            "key": &*self.key,
+            "client": self.client,
             "upstream_protocol": route.upstream,
             "model": route.model,
             "stream": route.stream,

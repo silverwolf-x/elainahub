@@ -123,7 +123,7 @@ impl Plugin for Fingerprint {
         let ranking = ranked.iter().map(|(id, s)| format!("{id} {s:.2}")).collect::<Vec<_>>().join(", ");
         let int = |key: &str| args[key].as_i64().unwrap_or_default();
         out.row(
-            "ft_model_fingerprint",
+            "",
             &[
                 Value::Int(view.now_ms),
                 Value::Int(int("channel")),

@@ -130,7 +130,7 @@ pub(super) async fn measure(
     account: u32,
     model: &str,
 ) -> Result<(Option<u32>, u64), Said> {
-    let (_, asked) = trial::ask(app, Origin::Hidden, channel, account, model, ("hi", 16)).await?;
+    let (_, asked) = trial::ask(app, Origin::Hidden, channel, account, model, ("hi", 16), false).await?;
     let (input, id) = (asked.input(), asked.id);
     // 等记录落盘，页面马上就能读到这次花了多少。这里读不到不算没测成：页面取历史时会再读，那时报错。
     if id > 0 {

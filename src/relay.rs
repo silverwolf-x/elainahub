@@ -82,7 +82,7 @@ const MAX_GUESSES: u8 = 3;
 
 impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
-        let flight = app.flights.start(record.req.id, record.time_ms, record.req.protocol, start);
+        let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
         Log { app, record, flight, upload: None, start, live: None, committed: false, guesses: 0 }
     }
@@ -94,6 +94,12 @@ impl Log {
     /// 当前这次尝试。
     pub(crate) fn this(&mut self) -> &mut Try {
         self.record().tries.last_mut().expect("a try is recorded before it is sent")
+    }
+
+    /// 在途表先显示模型，不等选完渠道。
+    pub(crate) fn named(&self) {
+        let req = &self.record.as_deref().expect("record is only taken in drop").req;
+        self.flight.named(&req.model, req.stream);
     }
 
     /// 先记下再发：客户端在等响应头时断开，日志里也要有这次尝试。
@@ -472,6 +478,11 @@ impl Answer {
             self.ready = VecDeque::from([secrets.mask(text.into_owned()).into()]);
             self.head.headers.remove(CONTENT_LENGTH);
         }
+    }
+
+    /// 已经收到、还没给客户端的开头几百字节，报错时用。
+    pub(crate) fn heard(&self) -> Vec<u8> {
+        self.ready.iter().chain(&self.tail).flat_map(|chunk| chunk.iter().copied()).take(MAX_ERROR).collect()
     }
 
     /// 上游关了流。最后一个事件没有空行收尾，但内容完整，就照样算数。返回有没有这样的事件。

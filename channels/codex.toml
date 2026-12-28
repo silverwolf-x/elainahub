@@ -3,7 +3,7 @@
 # - https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs
 id = "codex"
 vendor = "openai"
-name = "Codex（ChatGPT 登录）"
+name = { zh = "Codex（ChatGPT 登录）", en = "Codex (ChatGPT sign-in)" }
 base_url = "https://chatgpt.com/backend-api/codex"
 hosts = ["chatgpt.com"]
 marks = ["codex"]

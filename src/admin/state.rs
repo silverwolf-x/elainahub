@@ -121,7 +121,7 @@ pub(super) fn state(app: &App) -> Value {
     let preset = |p: &discover::Preset| {
         json!({
             "id": p.id,
-            "name": p.name,
+            "name": p.name.in_language(&config.language),
             "base_url": p.base_url,
             "allow_private": p.allow_private,
             "logins": upstreams::logins(&p.id),

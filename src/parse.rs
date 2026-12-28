@@ -704,6 +704,12 @@ fn header(headers: &HeaderMap, names: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
 }
 
+/// 客户端程序：`user-agent` 去掉版本。没有写时为空。
+pub(crate) fn program(headers: &HeaderMap) -> String {
+    let agent = header(headers, &["user-agent"]).unwrap_or_default();
+    agent.split(['/', '(']).next().unwrap_or_default().trim().to_owned()
+}
+
 struct Context<'a> {
     known: Known<'a>,
     sent: &'a ReqFacts,
@@ -844,7 +850,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
     let last = tries.last();
     let from_client = r.origin.is_client();
     let short = |text: &str| redact::text(text.to_owned(), known, MAX_NAME);
-    let agent = header(&r.req.headers, &["user-agent"]).unwrap_or_default();
+    let app = program(&r.req.headers);
     Parsed {
         id: r.req.id,
         origin: r.origin,
@@ -864,7 +870,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
             ..r.req.facts.clone()
         },
         complete: r.req.complete,
-        app: short(agent.split(['/', '(']).next().unwrap_or_default().trim()),
+        app: short(&app),
         stream: r.req.stream,
         body_bytes: r.req.body_bytes,
         outcome: r.outcome,

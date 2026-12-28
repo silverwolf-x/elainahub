@@ -40,12 +40,35 @@ pub struct Prefixes {
     pub gemini: String,
 }
 
+/// 只有一个写法，或者中英两份，写法同插件清单。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Name {
+    One(String),
+    Two { zh: String, en: String },
+}
+
+impl Default for Name {
+    fn default() -> Name {
+        Name::One(String::new())
+    }
+}
+
+impl Name {
+    pub fn in_language(&self, language: &str) -> &str {
+        match self {
+            Name::One(name) => name,
+            Name::Two { zh, en } => if language == "en" { en } else { zh },
+        }
+    }
+}
+
 /// `channels/` 里的一个文件。都是默认值，发现结果和手写配置优先。
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preset {
     pub id: String,
-    pub name: String,
+    pub name: Name,
     pub base_url: String,
     /// 域名以它结尾就是这一家。
     pub hosts: Vec<String>,
@@ -594,10 +617,12 @@ pub(crate) async fn ask(
     client: &HttpClient,
     (protocol, prefix, model): (Protocol, &str, &str),
     (text, most): (&str, u32),
+    // 关掉或调低推理的字段，上游不认就去掉。
+    off: Option<(&str, Value)>,
     apply: Apply<'_>,
 ) -> Asked {
     let messages = json!([{"role": "user", "content": text}]);
-    let body = match protocol {
+    let mut body = match protocol {
         Protocol::Chat | Protocol::Messages => json!({"model": model, "messages": messages, "max_tokens": most}),
         Protocol::Responses => json!({"model": model, "input": text, "max_output_tokens": most}),
         Protocol::Gemini => json!({
@@ -644,19 +669,46 @@ pub(crate) async fn ask(
             duration_ms: this.duration_ms,
         }
     };
-    let asked = post(body).await;
-    // Some models reject the usual output limit field; retry once in the form they accept.
-    let rejects = |field: &str| {
-        let refused = asked.sent.as_ref().ok().filter(|reply| reply.status == 400);
-        refused.is_some_and(|reply| String::from_utf8_lossy(&reply.body).contains(field))
-    };
-    match protocol {
-        Protocol::Chat if rejects("max_completion_tokens") => {
-            post(json!({"model": model, "messages": messages, "max_completion_tokens": most})).await
+    // Gemini 的推理开关在 generationConfig 里面。
+    let inner = |body: &mut Value, key: &str, value: Option<Value>| -> Option<Value> {
+        let at = if protocol == Protocol::Gemini { &mut body["generationConfig"] } else { body };
+        let fields = at.as_object_mut()?;
+        match value {
+            Some(value) => fields.insert(key.to_owned(), value),
+            None => fields.remove(key),
         }
-        Protocol::Responses if rejects("max_output_tokens") => post(json!({"model": model, "input": text})).await,
-        _ => asked,
+    };
+    let mut on = off.map(|(key, value)| {
+        inner(&mut body, key, Some(value));
+        key
+    });
+    let mut asked = post(body.clone()).await;
+    // Some models reject the usual output limit field or the reasoning switch; each is fixed once.
+    for _ in 0..2 {
+        let Some(reply) = asked.sent.as_ref().ok().filter(|reply| reply.status == 400) else { break };
+        let why = String::from_utf8_lossy(&reply.body).into_owned();
+        let fields = body.as_object_mut();
+        if protocol == Protocol::Chat
+            && why.contains("max_completion_tokens")
+            && let Some(fields) = fields
+            && fields.remove("max_tokens").is_some()
+        {
+            fields.insert("max_completion_tokens".to_owned(), most.into());
+        } else if protocol == Protocol::Responses
+            && why.contains("max_output_tokens")
+            && body.as_object_mut().and_then(|fields| fields.remove("max_output_tokens")).is_some()
+        {
+            // 去掉就行，让上游用它自己的上限。
+        } else if (why.contains("thinking") || why.contains("reasoning"))
+            && let Some(key) = on.take()
+        {
+            inner(&mut body, key, None);
+        } else {
+            break;
+        }
+        asked = post(body.clone()).await;
     }
+    asked
 }
 
 async fn generate(
@@ -668,7 +720,7 @@ async fn generate(
     key: &str,
 ) -> Asked {
     let apply = |protocol, headers: &mut HeaderMap| headers.extend(auth_headers(protocol, key));
-    ask(payer, client, (protocol, prefix, model), ("hi", 16), &apply).await
+    ask(payer, client, (protocol, prefix, model), ("hi", 16), None, &apply).await
 }
 
 struct Resolved {
@@ -825,7 +877,7 @@ async fn probe_key(
         return Ok(Said::new("detect.key_ok"));
     }
     let model = picked.ok_or_else(|| Said::new("detect.no_model"))?;
-    let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), apply).await;
+    let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), None, apply).await;
     let reply = asked.sent.map_err(|f| f.message)?;
     let result = if reply.ok() {
         Ok(Said::new("detect.key_tried").with("model", model).with("ms", reply.latency_ms))

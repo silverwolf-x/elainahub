@@ -192,6 +192,7 @@ pub(crate) async fn forward(
         }
         None => client.allows_all(),
     };
+    log.named();
     if !allowed {
         let message = match found {
             Some((name, _)) => Said::new("error.model_denied").with("model", name),
@@ -1012,7 +1013,10 @@ impl Flow<'_> {
                         return Held::Empty;
                     }
                     let lost = if heard.is_some() { Lost::Preamble } else { Lost::Timeout };
-                    return Held::Lost(lost, Said::new("attempt.reply_closed"));
+                    // 回显可能带凭据。
+                    let detail = self.log.masked(String::from_utf8_lossy(&answer.heard()).into_owned());
+                    let said = Said::new("attempt.reply_closed").with("status", self.log.this().status);
+                    return Held::Lost(lost, said.with("bytes", total).with("detail", detail));
                 }
                 None => {
                     answer.source = None;

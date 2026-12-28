@@ -7,7 +7,7 @@
 # 流式默认在最后一块给用量，它的 stream_options 是别的意思，所以不发。
 id = "zhipu"
 vendor = "zai"
-name = "智谱"
+name = { zh = "智谱", en = "Zhipu AI" }
 base_url = "https://open.bigmodel.cn"
 hosts = ["bigmodel.cn"]
 models = ["glm"]

@@ -137,12 +137,14 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
     // 接口里叫 preset，配置文件里这个键叫 channel。
     let id = fields.remove("preset").as_ref().and_then(Value::as_str).unwrap_or_default().to_owned();
     let preset = discover::preset(&id).ok_or_else(|| Failure::bad(Said::new("error.preset_missing")))?;
+    let language = app.config().language.clone();
+    let name = preset.name.in_language(&language);
     if !logins(&id).contains(&login.as_str()) {
-        return Err(Failure::bad(Said::new("error.login_unsupported").with("name", preset.name.as_str())));
+        return Err(Failure::bad(Said::new("error.login_unsupported").with("name", name)));
     }
     check_keys(&login, &fields)?;
     fields.insert("channel".into(), id.as_str().into());
-    fields.entry("name").or_insert_with(|| preset.name.as_str().into());
+    fields.entry("name").or_insert_with(|| name.into());
     fields.entry("base_url").or_insert_with(|| preset.base_url.as_str().into());
     let mut made = add(app, fields)?;
     let channel =
