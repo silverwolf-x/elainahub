@@ -835,7 +835,7 @@ impl Plugins {
             let Some(models) = plugin.vtable.models else { continue };
             let mut sink = Sink::new(allow::MODELS);
             // 出错的原因 `call` 已经记在插件上。
-            if plugin.call(&mut sink, false, false, |this, out| models(this, out)).is_err() {
+            if plugin.call(&mut sink, false, false, models).is_err() {
                 continue;
             }
             for op in sink.ops {

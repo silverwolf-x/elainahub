@@ -5,9 +5,12 @@ set -euo pipefail
 
 seen=target/seen.txt
 rust=/d/rust
-# 推送分支的运行取最新的依赖和工具链，并存下缓存。PR、手动和发布标签沿用缓存里的，编译结果才接得上。
-fresh=
-if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF != refs/tags/* ]]; then fresh=1; fi
+# 推送分支的运行存缓存（saving）。它和发往 main 的 PR 取最新的依赖和工具链（fresh），合并后的推送不会冒出 PR 里没见过的检查结果。
+# 其他运行沿用缓存里的，编译结果才接得上。
+saving=
+if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF != refs/tags/* ]]; then saving=1; fi
+fresh=$saving
+if [[ $GITHUB_BASE_REF == main ]]; then fresh=1; fi
 
 # 这些一变，依赖就可能要重编。
 inputs() {
@@ -17,7 +20,7 @@ inputs() {
 }
 
 # 工具链在 C 盘，第一次读要十几秒，比编译还慢。所以单独存一份缓存，恢复到 D 盘。
-# 推送分支时看预装的 stable 换了没有，其他触发直接用缓存里的。
+# 推送分支和发往 main 的 PR 看 stable 换了没有，其他触发直接用缓存里的。
 toolchain() {
   local home installed
   home=$(cygpath -u "$USERPROFILE")/.rustup
@@ -46,14 +49,14 @@ restore() {
     cp target/Cargo.lock Cargo.lock
     git ls-tree -rt HEAD | grep -Fxf "$seen" | cut -f2 | xargs -d '\n' touch -c -d 2000-01-01
   fi
-  # 依赖版本不锁：推送 next 和 main 时取最新。
+  # 依赖版本不锁：推送 next、main 和发往 main 的 PR 取最新。
   if [[ -n $fresh || ! -f $seen ]]; then cargo generate-lockfile; fi
   if [[ -f $seen ]] && inputs | cmp - target/inputs.txt; then return; fi
   echo "没有缓存，或者工具链、依赖、构建参数变了，依赖可能要重编"
   # 缓存里的源码不全，删掉后 cargo 会从 registry/cache 重新解开。
   rm -rf "$CARGO_HOME/registry/src"
   # 推送时从头编译，存下的缓存里才没有旧版本的产物。其他触发能接多少接多少。
-  if [[ -n $fresh ]]; then rm -rf target; fi
+  if [[ -n $saving ]]; then rm -rf target; fi
 }
 
 # 全部依赖的清单和目标。
@@ -98,7 +101,7 @@ save() {
 # 推送分支时不跳过：跳过就没有重编，存下的产物会和源码对不上。
 only_page() {
   local changed
-  [[ -z $fresh && -f $seen ]] && inputs | cmp -s - target/inputs.txt || return 1
+  [[ -z $saving && -f $seen ]] && inputs | cmp -s - target/inputs.txt || return 1
   changed=$({ grep ' blob ' "$seen"; git ls-tree -r HEAD; } | sort | uniq -u | cut -f2 | sort -u)
   if grep -qvE '^(src/ui|docs|installer)/|\.md$' <<< "$changed"; then return 1; fi
   echo "和上次通过的比，只改了页面或文档，跳过：" $changed
