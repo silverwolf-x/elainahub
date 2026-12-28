@@ -305,7 +305,7 @@ pub(super) fn findings(app: &App, given: Value) -> Outcome {
     let mut all: Vec<Finding> = Vec::new();
     for (at, finding) in given.into_iter().enumerate() {
         let finding = serde_json::from_value(finding);
-        all.push(finding.map_err(|e| bad_finding(at, e.to_string().into()))?);
+        all.push(finding.map_err(|e| bad_finding(at, Said::new("error.detail").with("detail", e.to_string())))?);
     }
     for (at, finding) in all.iter().enumerate() {
         let limits = [("detector", &finding.detector, 64), ("dedup_key", &finding.dedup_key, 200)];

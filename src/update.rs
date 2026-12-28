@@ -94,7 +94,7 @@ async fn download(app: &App, url: &str, limit: usize) -> Result<Bytes, Said> {
     let client = app.upstreams.client("", false)?;
     let mut url = url.to_owned();
     for _ in 0..5 {
-        let uri: Uri = url.parse().map_err(|e| Said::new("update.address").with("detail", e.to_string()))?;
+        let uri = url.parse::<Uri>().map_err(|e| Said::new("update.address").with("detail", e.to_string()))?;
         if uri.scheme_str() != Some("https") {
             return Err(Said::new("update.not_https"));
         }

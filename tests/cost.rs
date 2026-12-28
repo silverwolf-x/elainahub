@@ -15,6 +15,7 @@ use elainahub::cost::{self, CostState};
 use elainahub::parse::{Parsed, parse};
 use elainahub::plugins::Plugins;
 use elainahub::redact::HeaderRules;
+use elainahub::said::Said;
 use elainahub::secrets::Secrets;
 use elainahub::sqlite::{Db, DbError};
 use elainahub::store::Store;
@@ -443,7 +444,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let again = parse(record(10, "by-hand", samples[0].0, &plugins), &secrets, &rules);
     let failed = db.transaction(|tx| {
         assert!(plugins.record(&again, tx).errors.is_empty());
-        Err::<(), _>(DbError::new(13, "磁盘满"))
+        Err::<(), _>(DbError::new(13, Said::new("error.detail").with("detail", "磁盘满")))
     });
     assert!(failed.is_err());
     assert_eq!((hourly("n"), hourly("cost_nano")), (5, total));

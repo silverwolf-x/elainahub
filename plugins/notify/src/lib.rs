@@ -32,17 +32,6 @@ struct Notify {
     told: Mutex<HashMap<String, i64>>,
 }
 
-/// 账号不能用时的通知正文，按原因分句。
-fn refused(rule: u8, channel: &str, account: &str) -> Option<serde_json::Value> {
-    Some(match rule {
-        21 => elaina_plugin::said!("down_balance", channel = channel, account = account),
-        23 => elaina_plugin::said!("down_payment", channel = channel, account = account),
-        31 => elaina_plugin::said!("down_key", channel = channel, account = account),
-        34 => elaina_plugin::said!("down_forbidden", channel = channel, account = account),
-        _ => return None,
-    })
-}
-
 impl Notify {
     /// 一小时内第一次发生这件事。均摊 O(1)。
     fn fresh(&self, what: String, now: i64) -> bool {
@@ -67,11 +56,19 @@ impl Notify {
         Ok(name.unwrap_or_else(|| format!("#{id}")))
     }
 
+    /// 账号不能用时弹一次，正文按原因分句。
     fn key(&self, t: &TryView<'_>, now: i64, out: &Out) -> Result<(), String> {
-        let Some(body) = refused(t.rule, &self.name(0, t.channel)?, &self.name(1, t.account)?) else { return Ok(()) };
-        if self.fresh(format!("key {} {}", t.account, t.rule), now) {
-            out.notify(&elaina_plugin::said!("account_down").to_string(), &body.to_string());
+        if !matches!(t.rule, 21 | 23 | 31 | 34) || !self.fresh(format!("key {} {}", t.account, t.rule), now) {
+            return Ok(());
         }
+        let (channel, account) = (self.name(0, t.channel)?, self.name(1, t.account)?);
+        let body = match t.rule {
+            21 => elaina_plugin::said!("down_balance", channel = channel, account = account),
+            23 => elaina_plugin::said!("down_payment", channel = channel, account = account),
+            31 => elaina_plugin::said!("down_key", channel = channel, account = account),
+            _ => elaina_plugin::said!("down_forbidden", channel = channel, account = account),
+        };
+        out.notify(&elaina_plugin::said!("account_down").to_string(), &body.to_string());
         Ok(())
     }
 

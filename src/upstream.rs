@@ -709,6 +709,6 @@ fn reason(error: &(dyn Error + 'static)) -> Option<Said> {
 
 /// 网络错误是怎么回事。
 pub fn explain(error: &(dyn Error + 'static)) -> Said {
-    let deepest = || iter::successors(Some(error), |e| e.source()).last().map(ToString::to_string);
+    let deepest = || iter::successors(Some(error), |&e| e.source()).last().map(ToString::to_string);
     reason(error).unwrap_or_else(|| Said::new("upstream.network").with("detail", deepest()))
 }

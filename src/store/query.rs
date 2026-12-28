@@ -13,6 +13,7 @@ use crate::cost::CostState;
 use crate::now_ms;
 use crate::redact::HeaderList;
 use crate::rules::describe;
+use crate::said::Said;
 use crate::scan::class_name;
 use crate::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{

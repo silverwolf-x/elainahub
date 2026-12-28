@@ -802,7 +802,7 @@ impl Pool {
             return Err(Said::new("login.setup_token_fixed"));
         }
         let version = read(&a.live).version;
-        self.0.refreshed(&a, version, true).await.map_err(|e| e.to_string())
+        self.0.refreshed(&a, version, true).await.map_err(Said::from)
     }
 
     /// 丢掉这个渠道读过的余额，下一轮重新查。`failed` 时只丢读失败的。O(账号数)。
@@ -960,7 +960,7 @@ impl Pool {
         let auth = match self.auth(a).await {
             Ok(auth) => auth,
             Err(why) => {
-                let say = Said::new("login.extras_failed").with("why", why);
+                let say = Said::new("login.extras_failed").with("why", Said::from(why));
                 a.state().extras_error = vec![self.0.secrets.mask_said(say, &[])];
                 return;
             }
