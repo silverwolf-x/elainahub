@@ -3,8 +3,8 @@ import { Text, View } from "nsh";
 import { type AmountKind, parts } from "../text";
 import { TEXT, type Tone } from "./tokens";
 
-// 13 号字里一个数字约 7.2 点宽，小数点约 3 点。
-const CELL = 7.2;
+/** 14 号字里一个数字的宽，小数点约 3 点。 */
+export const CELL = 7.6;
 const FRAC: Record<AmountKind, number> = { money: 2, price: 4, tokens: 1, count: 0, time: 2, percent: 1, ratio: 2, speed: 0 };
 
 /** 一组数里整数部分最多几个字，交给 Amount 的 int，同一列就对得齐。 */

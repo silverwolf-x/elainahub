@@ -1,11 +1,11 @@
 import { t } from "nsh/i18n";
 import { Picker, Scroll, signal, View, windowSize } from "nsh";
-import { addClientLogin, addKeys, type Channel, createChannel, deleteChannel, discover, type Discovery, importAccounts, type ImportReport, type Preset, say, why } from "../../api";
+import { addClientLogin, addKeys, type Channel, createChannel, discover, type Discovery, importAccounts, type ImportReport, type Preset, say, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, Button, Card, Dialog, Field, IconButton, Label, PressArea, Protocols, StateMark, TextField, toast } from "../../ui";
 import { follow, fromSettings, LoginDialog, loginTo } from "./Login";
-import { busy, channels, load, place, presets, run } from "./state";
+import { busy, channels, discard, load, place, presets, run } from "./state";
 import { SiteImport } from "./Site";
 
 const narrow = () => windowSize().width < 760;
@@ -111,7 +111,7 @@ function Official(props: { preset: Preset; target?: Channel }) {
       if (!got.added.length && !got.updated.length) throw new Error(say(got.rejected[0]?.[1]) || none);
       await settle(id, got);
     } catch (error) {
-      if (!props.target) { await deleteChannel(id); await load(); }
+      if (!props.target) { await discard(id); await load(); }
       throw error;
     }
   };
@@ -166,7 +166,6 @@ export function Add(props: { target?: Channel }) {
   const pick = (id: string) => { keys.set(""); go("channels", ...(id ? ["new", id] : ["new"])); };
   return (
     <>
-      <View class="flex-row items-center gap-2"><IconButton icon="back" size="md" label={t("channels.go_back")} onPress={() => (props.target ? go("channels", String(props.target.id)) : go("channels"))} /><Label size="base" strong grow text={props.target ? t("channels.add_to", { name: props.target.name }) : t("channels.add")} /></View>
       <Scroll class="min-h-0 flex-1" contentClass={`gap-3 pb-6 ${narrow() || props.target ? "" : "flex-row items-start"}`}>
         <If when={!props.target} else={<Official preset={owner()} target={props.target} />}>
           <View class={narrow() ? "flex-row flex-wrap gap-2" : "w-56 gap-1.5"}>

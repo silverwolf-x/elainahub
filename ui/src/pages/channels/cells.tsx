@@ -1,9 +1,10 @@
 import { t } from "nsh/i18n";
-import { View } from "nsh";
-import { type Account, type AccountKind, type Balance, type Channel, type QuotaWindow, say } from "../../api";
+import { Canvas, Text, token, View } from "nsh";
+import { type Account, type Balance, type Channel, type HiddenCheck, type QuotaWindow, say } from "../../api";
 import * as T from "../../text";
-import { Amount, Bar, type IconName, Label, StateMark, Tap, type Tone } from "../../ui";
-import { seeRequest, type Tested } from "./state";
+import { Icon, type IconName, Label, Mini, tip, type Tone } from "../../ui";
+import { type Print, prints } from "./state";
+import { keyOf, runOf, testing, VERDICT } from "./test";
 
 export const STRATEGY = [
   { value: "round_robin" as const, get text() { return t("common.round_robin"); }, get help() { return t("channels.rr_help"); } },
@@ -17,8 +18,7 @@ export const brandOf = (channel: Channel) => {
   return (BRAND[id] ?? id) || channel.name;
 };
 export const host = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
-export const protocolsOf = (channel: Channel) => channel.discovery.endpoints.filter((one) => one.status === "yes" || one.manual).map((one) => one.protocol);
-export const nameOf = T.accountName;
+export const protocolsOf = (channel: Channel) => channel.discovery.endpoints.filter((one) => one.status === "yes").map((one) => one.protocol);
 
 export interface Look { text: string; tone: Tone; icon: IconName; note: string }
 /** 账号现在怎么样，第一个对得上的算。 */
@@ -35,67 +35,186 @@ export function stateOf(account: Account): Look {
   if (account.limited[0]) return { get text() { return t("channels.st_partial"); }, tone: "yellow", icon: "warn", note: t("channels.part_back", { what: say(account.limited[0].what), when: T.until(account.limited[0].until_ms) }) };
   return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice.map(say).join(" · ") };
 }
-export const usable = (channel: Channel) => channel.accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state));
-/** 渠道最要紧的一个问题，没有就是空。 */
-export function troubleOf(channel: Channel): Look | null {
-  if (channel.check?.state === "failed") return { get text() { return t("channels.check_failed"); }, tone: "red", icon: "bad", note: say(channel.check.reason) };
-  if (!channel.accounts.length) return { get text() { return t("channels.no_account"); }, tone: "red", icon: "warn", note: "" };
-  if (channel.accounts.every((one) => !one.enabled)) return { get text() { return t("channels.all_off"); }, tone: "yellow", icon: "pause", note: "" };
-  const bad = channel.accounts.filter((one) => one.enabled).map(stateOf).filter((one) => one.tone === "red" || one.tone === "yellow").sort((a, b) => Number(b.tone === "red") - Number(a.tone === "red"));
-  if (bad[0]) return { ...bad[0], text: channel.accounts.length > 1 ? t("channels.bad_accounts", { state: bad[0].text, n: bad.length }) : bad[0].text };
-  if (channel.check) return { text: channel.check.state === "running" ? t("channels.checking") : t("channels.check_queued"), tone: "blue", icon: "spin", note: "" };
-  return null;
+export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state));
+/** 渠道名下面的小标记：先是坏的，再是要留意的。没有问题就是空的。 */
+export interface Mark { key: string; icon: IconName; tone: Tone; text: string; tip: string; bad?: boolean }
+export function marksOf(channel: Channel): Mark[] {
+  const out: Mark[] = [];
+  const add = (key: string, icon: IconName, tone: Tone, text: string, tip: string, bad = false) => out.push({ key, icon, tone, text, tip, bad });
+  const on = channel.accounts.filter((one) => one.enabled);
+  const counted = (list: Account[], text: string) => (channel.accounts.length > 1 ? `${list.length} ${text}` : text);
+  const names = (list: Account[]) => list.slice(0, 8).map((one) => [T.accountName(one), "reason" in one.status && say(one.status.reason)].filter(Boolean).join(" · ")).join("\n");
+  const of = (state: string) => on.filter((one) => one.status.state === state);
+  if (channel.check?.state === "failed") add("check", "bad", "red", t("channels.check_failed"), say(channel.check.reason), true);
+  else if (channel.check) add("check", "spin", "blue", channel.check.state === "running" ? t("channels.checking") : t("channels.check_queued"), t("channels.checking"));
+  if (!channel.accounts.length) add("none", "account", "red", t("channels.no_account"), t("channels.add_one"), true);
+  else if (!on.length) add("off", "pause", "yellow", t("channels.all_off"), t("channels.all_off"), true);
+  const login = of("needs_login"), banned = of("restricted"), cooling = on.filter((one) => one.status.state === "cooling");
+  if (login.length) add("login", "login", "red", counted(login, t("channels.mark_expired")), names(login), true);
+  if (banned.length) add("banned", "bad", "red", counted(banned, t("channels.st_restricted")), names(banned), true);
+  if (cooling.length) add("cooling", "time", "yellow", T.brief(Math.min(...cooling.map((one) => (one.status as { until_ms: number }).until_ms)) - Date.now()), `${t("channels.st_cooling")}\n${names(cooling)}`);
+  if (pursesOf(channel.accounts).some((one) => one.low)) add("low", "balance", "yellow", t("channels.mark_low"), t("channels.mark_low"), pursesOf(channel.accounts).every((one) => one.left <= 0));
+  const print = printOf(channel);
+  if (print?.verdict === "mismatch") add("print", "fingerprint", "red", t("channels.mark_mismatch"), VERDICT.mismatch.text(print.model, print.first), true);
+  const rate = channel.accounts.find((one) => one.balance?.rate != null)?.balance?.rate;
+  if (rate != null && rate !== 1) add("rate", "ratio", "muted", `×${rate}`, t("channels.multiplier"));
+  const extra = extraOf(channel);
+  if (extra) add("hidden", "hidden", "yellow", `+${T.count(extra)}`, t("channels.hidden_found", { n: T.count(extra) }));
+  return out;
 }
+/** 隐藏提示词最多的那次测量多计了多少 token，没有就是 0。 */
+export const extraOf = (channel: Channel) => Math.max(0, ...channel.hidden.filter((one) => one.verdict === "signal").map((one) => one.tokens ?? 0));
 
-const SIGN: Record<string, string> = { USD: "$", CNY: "¥" };
-/** 余额。不是美元的写自己的符号，不折算。 */
-export function Left(props: { balance: Balance | null; int?: number }) {
-  const now = () => props.balance;
+/** 渠道的指纹结论：有不像的就是它，否则是最近测的那次。 */
+export function printOf(channel: Channel): Print | undefined {
+  const all = channel.accounts.map((one) => prints().get(one.id)).filter((one): one is Print => !!one?.verdict);
+  return all.find((one) => one.verdict === "mismatch") ?? all.sort((a, b) => b.time - a.time)[0];
+}
+/** 结论的全部说明：像谁、前三名、多久前。 */
+const printTip = (one: Print) => [VERDICT[one.verdict].text(one.model, one.first), one.ranking, t("channels.tested_at", { ago: T.ago(one.time) })].filter(Boolean).join("\n");
+/** 指纹图标：颜色是结论，悬停说清。正在测时转圈，刚才没测成是红的，没测过不画。 */
+export function PrintIcon(props: { print: Print | undefined; run: string }) {
   return (
-    <If when={now() && !now()!.error && !now()!.unlimited && now()!.left != null} else={<Label tone={now()?.error ? "muted" : "faint"} text={now()?.unlimited ? t("channels.unlimited") : now()?.error ? t("channels.unknown") : "–"} tip={say(now()?.error) || undefined} />}>
-      <View class="flex-row items-center"><View class="w-4 items-end"><Label tone="muted" text={SIGN[now()!.currency] ?? ""} tip={now()!.currency} /></View><Amount kind="count" digits={2} int={props.int ?? 5} value={now()!.left} tone={now()!.low ? "yellow" : "default"} /></View>
+    <If when={testing(props.run)} else={
+      <If when={runOf(props.run)?.error} else={<If when={props.print}>{(one) => <Mini icon="fingerprint" tone={VERDICT[one().verdict].tone} tip={printTip(one())} />}</If>}>
+        {(why) => <Mini icon="test" tone="red" tip={t("channels.test_error", { why: why() })} />}
+      </If>
+    }>
+      <Icon name="spin" size="sm" tone="blue" label={t("channels.testing")} />
     </If>
   );
 }
-/** 上游倍率，只展示。读不到写原因；还没查过的是一个横线。 */
-export function Multiplier(props: { balance: Balance | null }) {
-  const text = () => props.balance?.rate != null ? `×${props.balance.rate}` : props.balance?.checked_ms ? t("channels.multiplier_unknown") : "–";
-  return <Label tone={props.balance?.rate != null ? "default" : "muted"} text={text()} tip={say(props.balance?.rate_why) || undefined} />;
-}
-/** 渠道的余额：几个账号同一种钱才加起来。 */
-export function leftOf(channel: Channel): Balance | null {
-  const all = channel.accounts.map((one) => one.balance).filter((one): one is Balance => !!one);
-  const good = all.filter((one) => !one.error && one.left != null && !one.unlimited);
-  if (!good.length || good.some((one) => one.currency !== good[0].currency)) return all[0] ?? null;
-  return { ...good[0], left: good.reduce((sum, one) => sum + one.left!, 0), low: good.every((one) => one.low) };
-}
-export const windowTone = (used: number) => (used >= 950 ? "red" : used >= 800 ? "yellow" : "default") as "red" | "yellow" | "default";
-/** 一个额度窗口：名字、横条、用了百分之几。 */
-export function Window(props: { one: QuotaWindow; reset?: boolean }) {
+/** 最近一次测试写成一行：结论、模型、像谁，后面是隐藏提示词和多久前。 */
+export function PrintLine(props: { print: Print | undefined; run: string; hidden: HiddenCheck[] }) {
+  const hidden = () => props.hidden.reduce<HiddenCheck | undefined>((last, one) => (last && last.checked_at_ms >= one.checked_at_ms ? last : one), undefined);
+  const error = () => runOf(props.run)?.error;
   return (
-    <View class="h-5 w-full flex-row items-center gap-2">
-      <View class="w-8"><Label size="xs" tone="muted" text={props.one.label} tip={props.one.reset_at_ms ? t("channels.resets", { when: T.until(props.one.reset_at_ms) }) : t("channels.reset_unknown")} /></View>
-      <Bar label={t("channels.quota_used", { name: props.one.label })} value={props.one.used_permille / 1000} tone={windowTone(props.one.used_permille)} />
-      <Amount kind="percent" digits={0} int={3} value={props.one.used_permille / 1000} />
-      <If when={props.reset}><View class="w-24 items-end"><Label size="xs" tone="muted" text={props.one.reset_at_ms ? t("channels.resets", { when: T.until(props.one.reset_at_ms) }) : ""} /></View></If>
+    <View class="min-h-6 min-w-0 flex-1 flex-row items-center gap-2">
+      <Icon name="fingerprint" size="sm" tone="muted" /><Text class="shrink-0 text-xs text-muted-foreground">{t("channels.fingerprint")}</Text>
+      <If when={testing(props.run)} else={
+        <If when={error()} else={
+          <If when={props.print} else={<Label tone="faint" text={t("channels.never_tested")} />}>
+            {(one) => (
+              <>
+                <Mini icon={VERDICT[one().verdict].icon} tone={VERDICT[one().verdict].tone} tip={printTip(one())} />
+                <Label strong text={one().model} tip={printTip(one())} />
+                <If when={one().verdict !== "match" && one().first}><Icon name="to" size="xs" tone="muted" /><Label tone={VERDICT[one().verdict].tone} text={one().first} tip={printTip(one())} /></If>
+                <View class="flex-1" />
+                <If when={hidden()}>{(check) => <Mini icon="hidden" tone={check().verdict === "signal" ? "yellow" : "muted"} text={check().verdict === "signal" ? `+${T.count(check().tokens ?? 0)}` : check().verdict === "no_evidence" ? "0" : "–"} tip={check().error ? say(check().error) : say(check().say)} />}</If>
+                <Mini icon="time" text={T.brief(Date.now() - one().time)} tip={t("channels.tested_at", { ago: T.ago(one().time) })} />
+              </>
+            )}
+          </If>
+        }>
+          {(why) => <><Icon name="bad" size="sm" tone="red" /><Label grow tone="red" text={why()} tip={why()} /></>}
+        </If>
+      }>
+        <Icon name="spin" size="sm" tone="blue" /><Label tone="muted" text={t("channels.testing")} />
+      </If>
     </View>
   );
 }
-/** 测试的结果，写在按钮旁边。能点过去看那条请求。 */
-export function Outcome(props: { result: Tested | null | undefined }) {
+/** 账号状态：正常只有图标，冷却写还要多久，其余写原因。 */
+export function StateMini(props: { account: Account }) {
+  const look = () => stateOf(props.account);
+  const text = () => { const now = props.account.status; return now.state === "cooling" ? T.brief(now.until_ms - Date.now()) : look().tone === "green" || look().tone === "faint" ? undefined : look().text; };
+  return <Mini icon={look().icon} tone={look().tone} text={text()} tip={[look().text, look().note].filter(Boolean).join("\n")} />;
+}
+
+export const SIGN: Record<string, string> = { USD: "$", CNY: "¥" };
+/** 一种钱还剩多少。不同的钱不折算，也不加在一起。 */
+export interface Purse { currency: string; left: number; low: boolean }
+export function pursesOf(accounts: Account[]): Purse[] {
+  const out = new Map<string, Purse>();
+  for (const { balance: one } of accounts) {
+    if (!one || one.error || one.unlimited || one.left == null) continue;
+    const old = out.get(one.currency);
+    if (old) { old.left += one.left; old.low &&= one.low || one.left <= 0; } else out.set(one.currency, { currency: one.currency, left: one.left, low: one.low || one.left <= 0 });
+  }
+  return [...out.values()];
+}
+/** 钱：符号淡一点，跟着数字走。没有值画一条短线。 */
+export function Money(props: { value: number | null | undefined; sign?: string; tone?: Tone; strong?: boolean; tip?: string }) {
   return (
-    <If when={props.result !== undefined}>
-      <View class="flex-row items-center gap-2 rounded-(--radius) bg-muted px-3 py-2">
-        <If when={props.result} else={<StateMark icon="spin" tone="blue" text={t("channels.testing")} />}>
-          {(got) => (
-            <>
-              <StateMark icon={got().ok ? "ok" : "bad"} tone={got().ok ? "green" : "red"} text={got().ok ? t("channels.works") : t("channels.broken")} />
-              <View class="min-w-0 flex-1"><Label wrap text={got().text} /><If when={got().facts}><Label size="xs" tone="muted" wrap text={got().facts} /></If></View>
-              <If when={got().request}>{(id) => <Tap label={t("channels.see_this")} onPress={() => seeRequest(id())}><Label size="xs" tone="brand" text={t("channels.see_this")} /></Tap>}</If>
-            </>
-          )}
-        </If>
-      </View>
+    <Text tooltip={tip(props.tip)} class={`truncate text-right text-sm tabular-nums ${props.strong ? "font-semibold" : ""} ${props.value == null ? "text-faint" : props.tone === "yellow" ? "text-warning" : "text-foreground"}`}>
+      <If when={props.value != null}><Text class="font-normal text-muted-foreground">{props.sign ?? "$"}</Text></If>{props.value == null ? "–" : T.cash(props.value)}
+    </Text>
+  );
+}
+/** 余额，几种钱就几行，最多两行。查不到的说原因。 */
+export function Left(props: { accounts: Account[] }) {
+  const purses = () => pursesOf(props.accounts);
+  const known = () => props.accounts.map((one) => one.balance).find((one): one is Balance => !!one);
+  const note = () => (known()?.checked_ms ? t("channels.checked_at", { ago: T.ago(known()!.checked_ms) }) : undefined);
+  return (
+    <If when={purses().length} else={<Label tone="faint" text={props.accounts.some((one) => one.balance?.unlimited) ? t("channels.unlimited") : "–"} tip={say(known()?.error) || note()} />}>
+      <Each of={purses().slice(0, 2)} key={(one) => one.currency}>{(one) => <Money sign={SIGN[one().currency] ?? `${one().currency} `} value={one().left} tone={one().low ? "yellow" : undefined} tip={note()} />}</Each>
     </If>
+  );
+}
+
+export const windowTone = (used: number) => (used >= 950 ? "red" : used >= 800 ? "yellow" : "default") as "red" | "yellow" | "default";
+/** 重置时间已过、还没再查的窗口按没用过算。 */
+const usedOf = (one: QuotaWindow) => (one.reset_at_ms > 0 && one.reset_at_ms <= Date.now() ? 0 : one.used_permille);
+/** 列头用的短名：单个模型的窗口只写型号。 */
+export const windowName = (label: string) => label.replace(/^\d+[hd] (?=\S)/, "");
+const ORDER = ["5h", "7d"];
+/** 这些账号里出现过的额度窗口，5h、7d 在前。 */
+export const windowsOf = (accounts: Account[]) => [...new Set(accounts.flatMap((one) => one.windows.map((window) => window.label)))].sort((a, b) => (ORDER.indexOf(a) + 1 || 9) - (ORDER.indexOf(b) + 1 || 9) || a.localeCompare(b));
+/** 一个渠道的一种窗口：各账号已用的平均，就是这一池子还剩多少。登录失效的不算。 */
+export function gaugeOf(accounts: Account[], label: string) {
+  const live = accounts.filter((one) => one.enabled && !["needs_login", "restricted", "disabled"].includes(one.status.state));
+  const list = live.flatMap((one) => one.windows.filter((window) => window.label === label).map((window) => ({ one, used: usedOf(window), reset: window.reset_at_ms }))).sort((a, b) => b.used - a.used);
+  if (!list.length) return null;
+  const used = list.reduce((sum, one) => sum + one.used, 0) / list.length;
+  const most = list[0];
+  const reset = most.reset > Date.now() ? t("channels.resets", { when: T.until(most.reset) }) : t("channels.reset_unknown");
+  return { used, reset: most.reset, tip: list.length > 1 ? t("channels.gauge_many", { n: list.length, used: T.percent(used / 1000), name: T.accountName(most.one), most: T.percent(most.used / 1000), reset }) : `${label} · ${reset}` };
+}
+/** 快用完：最紧的窗口用了八成，或者余额低。 */
+export const lowOf = (channel: Channel) => pursesOf(channel.accounts).some((one) => one.low) || windowsOf(channel.accounts).some((label) => (gaugeOf(channel.accounts, label)?.used ?? 0) >= 800);
+
+/** 额度：数字和下面一条细条。row 是把重置时间也写出来。 */
+export function Gauge(props: { accounts: Account[]; label: string; reset?: boolean }) {
+  const now = () => gaugeOf(props.accounts, props.label);
+  return (
+    <If when={now()} else={<Text class="text-right text-sm text-faint">{props.reset ? "–" : ""}</Text>}>
+      {(one) => (
+        <View tooltip={tip(one().tip)} accessibilityLabel={`${props.label} ${T.percent(one().used / 1000)}`} class="gap-1.5">
+          <View class="h-5 flex-row items-center justify-end">
+            <If when={props.reset && one().reset > Date.now()}><Mini icon="refresh" text={T.brief(one().reset - Date.now())} tip={t("channels.resets", { when: T.until(one().reset) })} /></If>
+            <Text class={`flex-1 text-right text-sm tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
+          </View>
+          <Level value={one().used / 1000} tone={windowTone(one().used)} />
+        </View>
+      )}
+    </If>
+  );
+}
+/** 细条，两个节点。 */
+export const Level = (props: { value: number; tone: "red" | "yellow" | "default" }) => (
+  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-edge" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
+);
+const FLEET = { ok: "edge", wait: "warning", bad: "destructive", off: "track" } as const;
+const kindOf = (one: Account): keyof typeof FLEET => { const look = stateOf(one); return look.tone === "red" ? "bad" : look.tone === "yellow" ? "wait" : look.tone === "faint" ? "off" : "ok"; };
+/** 一池账号一条：每个账号一段，多了按比例合成四段。一张 Canvas 一个节点。 */
+export function Fleet(props: { accounts: Account[] }) {
+  const parts = () => {
+    const kinds = props.accounts.map(kindOf).sort((a, b) => Object.keys(FLEET).indexOf(a) - Object.keys(FLEET).indexOf(b));
+    return kinds.length <= 12 ? kinds.map((kind) => ({ kind, n: 1 })) : (Object.keys(FLEET) as (keyof typeof FLEET)[]).map((kind) => ({ kind, n: kinds.filter((one) => one === kind).length })).filter((one) => one.n);
+  };
+  return (
+    <Canvas class="h-1 w-full" role="image" accessibilityLabel={t("channels.accounts_of", { usable: usable(props.accounts).length, total: props.accounts.length })} draw={(cx, { width, height }) => {
+      const list = parts();
+      const all = list.reduce((sum, one) => sum + one.n, 0);
+      const room = width - (list.length - 1) * 2;
+      let x = 0;
+      for (const { kind, n } of list) {
+        const wide = (room * n) / all;
+        cx.fillStyle = token(FLEET[kind]);
+        cx.fillRect(x, 0, wide, height);
+        x += wide + 2;
+      }
+    }} />
   );
 }

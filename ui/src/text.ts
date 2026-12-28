@@ -22,6 +22,13 @@ export function money(n: number) {
   return (n < 0 ? "-$" : "$") + group(size, size >= 1 ? 2 : size >= 0.1 ? 3 : 4);
 }
 
+/** 窄列里的钱，不带符号：固定两位小数，上千不写小数，上万用 K。 */
+export function cash(n: number) {
+  const size = Math.abs(n);
+  if (size > 0 && size < 0.005) return "<0.01";
+  return size >= 1e6 ? tokens(n) : size >= 1e4 ? `${(n / 1e3).toFixed(1)}K` : group(n, size >= 1000 ? 0 : 2);
+}
+
 /** token 数：K、M、B。0.9995 让 999.95K 直接写成 1.00M。 */
 export function tokens(n: number) {
   for (const [size, unit] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) {
@@ -65,6 +72,8 @@ function relative(ms: number, sign: 1 | -1) {
 }
 export const ago = (at: number, now = Date.now()) => (now - at < 5000 ? t("time.now") : relative(now - at, -1));
 export const until = (at: number, now = Date.now()) => (at <= now ? t("time.due") : relative(at - now, 1));
+/** 一眼看的时长，取最大的一级：37m、4h、3d。 */
+export const brief = (ms: number) => (ms < 3600000 ? `${Math.max(1, Math.round(ms / 60000))}m` : ms < 172800000 ? `${Math.round(ms / 3600000)}h` : `${Math.round(ms / 86400000)}d`);
 export function clock(at: number) {
   const day = new Date(at);
   return `${two(day.getHours())}:${two(day.getMinutes())}:${two(day.getSeconds())}`;

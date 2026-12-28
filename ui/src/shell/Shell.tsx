@@ -1,13 +1,14 @@
-import { cleanup, colorScheme, effect, type JSX, Scroll, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { cleanup, colorScheme, effect, type JSX, lifecycle, Scroll, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, followLanguage, locked, redeem, restore, signIn, why } from "../api";
+import { adminToken, followHello, locked, redeem, restore, signIn, version, why } from "../api";
 import { followPlugins } from "../pages/plugins/data";
 import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
 import { RequestsHead } from "../pages/Requests";
 import { BoardHead } from "../pages/Board";
 import { ModelsHead } from "../pages/Models";
-import { ChannelsHead } from "../pages/Channels";
+import { ChannelsHead, ChannelsTitle } from "../pages/Channels";
+import { flush } from "../pages/channels/state";
 import { Button, Card, Field, Icon, IconButton, TextField, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { Banners } from "./Banners";
@@ -49,6 +50,10 @@ const narrow = () => windowSize().width < 760;
 
 /** 顶栏右边各页的主操作（时间范围、刷新、添加）。页面导出一个 XxxHead，在这里登记一行。 */
 const HEADS: Partial<Record<string, () => JSX.Element>> = { board: BoardHead, requests: RequestsHead, channels: ChannelsHead, models: ModelsHead };
+
+/** 顶栏左边不只是页名的页，在这里登记。 */
+const TITLES: Partial<Record<string, () => JSX.Element>> = { channels: ChannelsTitle };
+const Theme = () => <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? t("shell.light") : t("shell.dark")} onPress={flip} />;
 
 /** 不是表格的页整页滚。每次切进来都是新的滚动容器，所以从顶部开始；表格页自己滚，不套这一层。 */
 const scrolled = (children: JSX.Element) => <Scroll class="min-h-0 flex-1" contentClass="gap-3">{children}</Scroll>;
@@ -102,28 +107,34 @@ function SignIn() {
 export function Shell() {
   const at = (id: string) => route().page === id;
   effect(() => { if (ready() && login()) void enter(); });
-  cleanup(followLanguage());
+  cleanup(followHello());
+  // 页面藏起来或关掉以后计时器不一定还走，等着删的现在就删。
+  effect(() => { if (lifecycle() === "background") flush(); });
   cleanup(followPlugins());
   return (
-    <View class="flex-1 bg-background font-sans">
+    <View class="flex-1 bg-background">
       <If when={adminToken() && !locked()} else={<If when={ready()}><SignIn /></If>}>
         <View class={narrow() ? "flex-1" : "flex-1 flex-row"}>
           <If when={!narrow()}>
-            <View role="navigation" accessibilityLabel={t("shell.nav")} class="w-50 gap-0.5 border-r border-border bg-card px-2.5 pb-3">
+            <View role="navigation" accessibilityLabel={t("shell.nav")} class="w-48 gap-0.5 px-3 pb-3">
               <View class="h-14 flex-row items-center gap-2.5 px-2">
                 <View class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
                 <Text class="text-sm font-semibold text-foreground">elainahub</Text>
               </View>
               <Links />
+              <View class="flex-1" />
+              <View class="flex-row items-center border-t border-border pl-2 pt-2"><Text class="flex-1 text-xs tabular-nums text-muted-foreground">{version() && `v${version()}`}</Text><Theme /></View>
             </View>
           </If>
           <View class="min-h-0 min-w-0 flex-1">
-            <View class="h-14 flex-row items-center gap-3 border-b border-border bg-card px-5">
-              <Text role="header" accessibilityLevel={1} class="flex-1 text-xl font-semibold text-foreground">{t(`nav.${route().page}`)}</Text>
+            <View class={`h-14 flex-row items-center gap-2 ${narrow() ? "px-3" : "px-6"}`}>
+              <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                <Each of={[route().page]} key={(page) => page}>{(page) => TITLES[page()]?.() ?? <Text role="header" accessibilityLevel={1} class="truncate text-xl font-semibold text-foreground">{t(`nav.${page()}`)}</Text>}</Each>
+              </View>
               <Each of={[route().page]} key={(page) => page}>{(page) => HEADS[page()]?.()}</Each>
-              <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? t("shell.light") : t("shell.dark")} onPress={flip} />
+              <If when={narrow()}><Theme /></If>
             </View>
-            <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3" : "px-5 pb-6 pt-3.5"}`}>
+            <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3 pt-1" : "px-6 pb-5 pt-1"}`}>
               <Banners />
               <If when={at("board")}><Board /></If>
               <If when={at("requests")}><Requests /></If>
