@@ -1,0 +1,49 @@
+.tr-desks{display:flex;flex-wrap:wrap;gap:16px;align-items:stretch}
+.tr-desk{display:flex;flex-direction:column;flex:1 1 320px;max-width:460px;min-width:0;border:1px solid var(--line);border-radius:12px;overflow:hidden;color:var(--text);position:relative}
+.tr-light{--card:#fff;--soft:#f6f5f4;--line:#e3e1de;--line2:#eeecea;--text:#1d1b19;--dim:#6f6a65;--head:#1d1b19;--hover:#efedeb;--accent:#a94f21;--red:#c22f2f;--redbg:#fdeceb;--grn:#0c7a41;--yel:#9a6b00;--blue:#2563c9;color-scheme:light;background:#cbd4de}
+.tr-dark{--card:#2a2826;--soft:#1d1b1a;--line:#423e3a;--line2:#383431;--text:#eeeae6;--dim:#a8a19a;--head:#eeeae6;--hover:#35312e;--accent:#d97a45;--red:#f07a70;--redbg:#40201d;--grn:#4cc98a;--yel:#e0ad3a;--blue:#8ab4ff;color-scheme:dark;background:#262c35}
+.tr-mode{position:absolute;top:8px;left:10px;font-size:12px;color:var(--dim)}
+.tr-area{display:flex;flex-direction:column;justify-content:flex-end;align-items:flex-end;padding:32px 8px 8px;min-height:600px;flex:1}
+.tr-hint{align-self:center;margin:auto}
+.tr-panel{width:100%;max-width:380px;box-sizing:border-box;height:720px;overflow:hidden;font-variant-numeric:tabular-nums;display:flex;flex-direction:column;gap:8px;padding:12px;background:var(--soft);border:1px solid var(--line);border-radius:12px;font-size:13px}
+.tr-panel>*{flex:none}
+.tr-panel>.tr-body{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:8px}
+.tr-body>*{flex:none}
+.tr-run{height:96px;box-sizing:border-box;overflow:hidden}
+.tr-title{display:flex;align-items:center;gap:4px;align-self:flex-start;border:0;background:none;padding:0;font:inherit;cursor:pointer}
+.tr-none{height:58px;display:grid;place-items:center}
+.tr-acc{flex:0 0 auto;max-width:100%;font-weight:600}
+.tr-chn{flex:1 1 0;min-width:0}
+.tr-head,.tr-foot{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tr-logo{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:6px;background:var(--accent);color:#fff;font-weight:700}
+.tr-dot{width:8px;height:8px;border-radius:50%;background:var(--dim)}
+.tr-dot.on{background:var(--grn)}
+.tr-box{display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:var(--card);border:1px solid var(--line);border-radius:10px;min-width:0}
+.tr-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+.tr-stats>div:not(.tr-spark){display:flex;flex-direction:column}
+.tr-stats b{font-size:15px}
+.tr-stats b.red{color:var(--red)}.tr-stats b.yel{color:var(--yel)}.tr-stats b.blue{color:var(--blue)}.tr-stats b.grn{color:var(--grn)}
+.tr-spark{grid-column:1/-1;display:flex;gap:3px;align-items:flex-end;height:30px}
+.tr-spark i{flex:1;background:var(--accent);opacity:.35;border-radius:2px}
+.tr-spark i:last-child{opacity:1}
+.tr-line{display:flex;gap:8px;align-items:center;min-width:0;height:26px;flex:none;white-space:nowrap}
+button.tr-line{border:0;background:none;color:inherit;font:inherit;padding:0;cursor:pointer;text-align:left}
+button.tr-line.tr-alert{padding:8px 10px;border-radius:10px;background:var(--redbg);color:var(--red)}
+.tr-face{width:112px;display:flex;flex:none}
+.tr-meter>b{font-weight:400}
+.tr-time{color:var(--blue);width:52px;text-align:right;flex:none}
+.tr-quota{height:46px;overflow:hidden}
+.tr-meter>b{text-align:right}.tr-meter>.dim{overflow:hidden}
+.tr-stats b{white-space:nowrap;overflow:hidden;height:22px}
+button.tr-line.tr-alert,.tr-line.tr-alert{height:36px;padding:0 10px;border-radius:10px}
+.tr-line.tr-alert.ok{color:var(--dim)}
+.tr-quota .row{gap:8px;min-width:0}
+.tr-meter{display:grid;grid-template-columns:auto minmax(20px,1fr) auto auto;gap:5px;align-items:center;flex:1;font-size:12px;white-space:nowrap;min-width:0}
+.tr-chans{display:flex;flex-direction:column;gap:4px;height:236px;overflow-y:auto;scroll-snap-type:y mandatory}
+.tr-chans>*{scroll-snap-align:start}
+.tr-more{border:0;background:none;color:var(--accent);font:inherit;cursor:pointer;align-self:flex-start;padding:0}
+.tr-bar{display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:6px 14px;background:var(--card);border-top:1px solid var(--line)}
+.tr-icon{border:0;background:none;padding:6px 8px;border-radius:6px;cursor:pointer}
+.tr-icon.on,.tr-icon:hover{background:var(--hover)}
+.tr-clock{font-size:12px}
+@media (max-width:760px){.tr-panel{height:min(720px,calc(100dvh - 180px))}}

@@ -1,0 +1,47 @@
+.md-page{display:flex;flex-direction:column;gap:10px;min-width:0}
+.md-tools,.md-meta{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.md-tools>.grow{min-width:200px}
+.md-source,.md-bulk{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px;color:var(--dim)}
+.md-bulk{background:var(--soft);color:var(--text);border-radius:8px;padding:8px 12px}
+.md-list{display:flex;flex-direction:column;gap:12px;min-width:0}
+.md-name,.md-link{display:flex;gap:6px;align-items:center;min-width:0;border:0;background:none;color:inherit;font:inherit;padding:2px;cursor:pointer;text-align:left}
+.md-first{display:flex;gap:4px 10px;align-items:center;min-width:0}
+.md-count{color:var(--dim);font-weight:400}
+.md-detail{display:flex;flex-direction:column;gap:8px;padding:6px 14px 14px 40px;background:var(--soft);min-width:0}
+.md-detail>.bd,.md-hits{display:flex;flex-wrap:wrap;gap:6px}
+.md-detail span,.md-hits span{overflow-wrap:anywhere}
+.md-label{display:flex;gap:8px;align-items:baseline;font-weight:600;margin-top:4px}
+.md-label .sub{font-weight:400}
+.md-rule{flex-wrap:wrap}
+.md-rule>.grow{min-width:200px}
+.md-err{color:var(--red);font-size:13px}
+.md-scroll{overflow-x:auto}
+.md-price{border-collapse:collapse;font-size:13px}
+.md-price th,.md-price td{padding:3px 14px 3px 0;text-align:right;white-space:nowrap}
+.md-price th:first-child{text-align:left}
+.md-price thead th{color:var(--dim);font-weight:400}
+.md-ch{display:flex;gap:8px;align-items:center;padding:3px 0;min-width:0}
+.md-stray{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 14px;border-top:1px solid var(--line)}
+.md-raw{flex:1;min-width:180px;overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace;font-size:13px}
+.md-form{display:flex;flex-direction:column;gap:12px}
+.md-table{overflow:hidden}
+.md-row,.md-vendor{display:grid;align-items:center;grid-template-columns:16px minmax(0,1fr) 72px repeat(4,76px) 128px 30px;column-gap:clamp(12px,1.15vw,28px);height:var(--row-s);padding:0 var(--pad);border-bottom:1px solid var(--line2);min-width:0}
+.md-row:not(.md-heads):hover{background:var(--hover)}
+.md-vendor{grid-template-columns:16px minmax(0,1fr) auto 30px;height:36px;background:var(--head)}
+.md-heads{height:36px;background:var(--head);color:var(--dim);font-size:var(--fs-s);border-bottom-color:var(--line)}
+.md-group:last-child>.md-item:last-child>.md-row:last-child{border-bottom:0}
+.md-p{text-align:right;white-space:nowrap}.md-free{grid-column:span 4}
+.md-marks{display:flex}.md-serve{display:flex;gap:4px;align-items:center}.md-serve .md-link{padding:0}
+.md-row .md-name,.md-vendor .md-name{padding:2px 0}.md-heads .md-first{padding-left:22px}.md-first{flex-wrap:nowrap}
+.md-off .md-first,.md-off .md-p,.md-off .md-marks,.md-off .md-serve{opacity:.45}
+@media (max-width:1100px){.md-heads{display:none}.md-row{grid-template-columns:16px repeat(4,minmax(0,1fr)) 30px;column-gap:8px;height:104px;padding:8px 12px;grid-template-rows:28px 20px 34px;row-gap:3px}.md-vendor{padding:0 12px}.md-row>.checkbox,.md-row>.switch{grid-row:1}.md-row>.switch{grid-column:6}.md-row>.md-first{grid-area:1/2/2/6;overflow:hidden}.md-row>.md-serve{grid-area:2/2/3/4}.md-row>.md-marks{grid-area:2/4/3/7;justify-content:flex-end}.md-row>.md-p{grid-row:3}.md-free{grid-column:2/6}.md-p[data-l]{display:grid;justify-items:end;line-height:17px;font-size:12px}.md-p[data-l]:before{content:attr(data-l);font-size:11px;line-height:15px;color:var(--dim)}.md-detail{padding-left:14px}}
+
+.md-effort,.md-split{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
+.md-effort .ad-code{overflow-wrap:anywhere}
+.md-split{gap:4px}
+.md-eff{display:inline-flex;align-items:center;gap:1px;padding:0 2px 0 9px;border:1px solid var(--line);border-radius:11px;font-size:12px;background:var(--card)}
+.md-eff{height:22px;position:relative}
+.md-item .md-eff,.ch-chip .md-eff{padding:0 8px}.md-item .md-eff{height:18px;border-radius:9px;color:var(--dim)}
+.md-eff .btn{position:absolute;right:0;top:0;height:100%;min-height:0;width:18px;border:0;border-radius:9px;background:var(--card);opacity:0}
+.md-eff:hover .btn,.md-eff:focus-within .btn{opacity:1}
+@media (hover:none){.md-eff .btn{opacity:1}}
