@@ -42,7 +42,7 @@ function stepOf(peak: number) {
   return metric() === "cost" ? step : Math.max(1, Math.ceil(step));
 }
 /** 刻度上不写没用的零。 */
-const tick = (value: number, step: number) => (metric() === "cost" ? (step % 1 ? `$${value.toFixed(step < 0.1 ? 3 : 2)}` : `$${T.count(value)}`) : metric() === "count" ? T.count(value) : T.tokens(value).replace(/\.?0+(?=[KMB]$)/, (tail) => (tail.includes(".") ? "" : tail)));
+const tick = (value: number, step: number) => (metric() === "cost" ? (step % 1 ? `$${value.toFixed(step < 0.1 ? 3 : 2)}` : `$${T.count(value)}`) : metric() === "count" ? T.count(value) : T.tokens(value).replace(/\.0(?=[KMB]$)/, ""));
 
 /** 趋势柱，按模型分层。画面 O(柱数)。 */
 export function Trend() {

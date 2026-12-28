@@ -13,7 +13,7 @@ export type Kind = (typeof KINDS)[number];
 const PAGE = 100;
 
 /** 筛选条件只有一份，就在地址里。 */
-export const query = computed(() => (route().page === "requests" ? route().query : {}));
+export const query = computed(() => (route().page === "requests" ? route().query : {}), { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
 export const session = () => query().session;
 export const active = () => KINDS.filter((kind) => query()[kind]);
 export function toggle(kind: Kind, value: string) {

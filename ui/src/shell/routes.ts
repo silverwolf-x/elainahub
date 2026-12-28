@@ -29,10 +29,10 @@ export function go(page: PageId, ...args: string[]) {
   UrlScheme.setUrl(link(page, ...args), { history: "push" });
   address.set(UrlScheme.url() ?? "");
 }
-/** 只换这一页的条件。push 留一条历史，浏览器后退能回来；边打字边改的用 replace。 */
-export function setQuery(query: Record<string, string>, history: "push" | "replace" = "push") {
+/** 只换这一页的条件，页名后面的参数不给就留着。push 留一条历史，浏览器后退能回来；边打字边改的用 replace。 */
+export function setQuery(query: Record<string, string>, history: "push" | "replace" = "push", args = route().args.filter(Boolean)) {
   const search = Object.entries(query).filter(([, value]) => value).map((pair) => pair.map(encodeURIComponent).join("=")).join("&");
-  UrlScheme.setUrl(link(route().page, ...route().args.filter(Boolean)) + (search && "?" + search), { history });
+  UrlScheme.setUrl(link(route().page, ...args) + (search && "?" + search), { history });
   address.set(UrlScheme.url() ?? "");
 }
 /** 地址里带来的登录：#t=口令，或托盘给的一次性 #o=票。 */

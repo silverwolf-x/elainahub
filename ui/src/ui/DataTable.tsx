@@ -130,7 +130,7 @@ export function DataTable<T extends { id: string | number }>(props: {
         {(one) => (
           <View tooltip={tip(one().note)} class={`group size-full flex-row items-center gap-1 ${pads().get(cell.key) ?? "px-2"} ${isEnd(one()) ? "justify-end" : ""} ${one().sort ? "cursor-pointer hover:bg-accent" : ""}`}>
             <If when={way() && isEnd(one())}>{arrow()}</If>
-            <If when={one().icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
+            <If when={way() ? undefined : one().icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
             <Text class={`truncate min-w-0 text-xs ${way() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{one().title}</Text>
             <If when={way() && !isEnd(one())}>{arrow()}</If>
           </View>
