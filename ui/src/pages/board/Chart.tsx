@@ -49,7 +49,7 @@ export function Trend() {
   const step = computed(() => stepOf(Math.max(1e-3, ...buckets().map((one) => valueOf(one, metric())))));
   // 手机上只放得下 4 个日期。
   const every = () => Math.max(1, Math.ceil(buckets().length / (windowSize().width < 760 ? 4 : 7)));
-  const legend = () => { const rest = buckets().some((one) => layers(one)[0]?.at === REST); return [...leaders().map((name, at) => ({ name, at })), ...(rest ? [{ name: t("plugins.group_other"), at: REST }] : [])]; };
+  const legend = () => { const rest = buckets().some((one) => layers(one)[0]?.at === REST); return [...leaders().map((name, at) => ({ name, at })), ...(rest ? [{ name: t("common.other"), at: REST }] : [])]; };
   return (
     <If when={buckets().some((one) => valueOf(one, metric()) > 0)} else={<Empty icon="board" title={metric() === "cost" ? t("board.no_cost") : t("common.no_requests_in_range")} />}>
     <View class="min-h-0 flex-1 px-4 pb-3 pt-5">

@@ -1,7 +1,8 @@
 id = "cost"
 version = "0.1.0"
 order = 90
-group = "cost"
+group = "record"
+icon = "cost"
 plugin_requests = true
 default = true
 name = { zh = "模型和价格", en = "Models and prices" }

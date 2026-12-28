@@ -1,7 +1,8 @@
 id = "translate"
 version = "0.1.0"
 order = 600
-group = "convert"
+group = "route"
+icon = "sync"
 default = true
 name = { zh = "协议转换", en = "API format conversion" }
 about = { zh = "在不同 API 格式之间转换，使渠道可服务其他格式的客户端。", en = "Lets a channel serve clients that speak another API." }
