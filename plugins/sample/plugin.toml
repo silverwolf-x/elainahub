@@ -4,6 +4,7 @@ order = 9000
 group = "record"
 name = { zh = "样例插件", en = "Sample" }
 about = { zh = "给写插件的人看的例子，平时不用开。", en = "An example for plugin authors; leave it off." }
+off = { zh = "没有影响", en = "No effect" }
 tick = true
 # 每对协议只能有一个插件管。这一对没有别人要，主程序也只在正文带签名标记时才叫它。
 converts = ["chat>chat"]

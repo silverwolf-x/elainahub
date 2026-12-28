@@ -4,6 +4,7 @@ order = 300
 group = "route"
 name = { zh = "会话固定账号", en = "Sticky sessions" }
 about = { zh = "同一个会话一直用同一个账号，缓存不浪费。", en = "Keeps a conversation on one account so its cache is reused." }
+off = { zh = "同一会话可能换账号，缓存命中变低", en = "A session may change accounts, so fewer cache hits" }
 default = true
 
 [[setting]]

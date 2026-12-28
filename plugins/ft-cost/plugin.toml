@@ -6,6 +6,7 @@ plugin_requests = true
 default = true
 name = { zh = "模型和价格", en = "Models and prices" }
 about = { zh = "按官方美元价算出每个请求花了多少钱。", en = "Prices every request at official US dollar rates." }
+off = { zh = "看不到花费", en = "Costs are not shown" }
 
 [[source]]
 repo = "https://github.com/tbphp/gpt-load"

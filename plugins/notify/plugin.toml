@@ -4,6 +4,7 @@ order = 1120
 group = "notify"
 name = { zh = "系统通知", en = "Notifications" }
 about = { zh = "请求全部失败或密钥失效时弹 Windows 通知。", en = "Shows a Windows notification when requests fail or a key stops working." }
+off = { zh = "出问题不弹系统通知", en = "No system notification on problems" }
 
 [[setting]]
 key = "all_failed"

@@ -160,23 +160,28 @@ pub fn usage(
     rename: &dyn Fn(String) -> String,
     rows: &mut Vec<UsageRow>,
 ) -> Result<(), DbError> {
-    if !on(db, plugins)? {
+    // 花费表里没有接口这一列。
+    if by == UsageBy::Protocol || !on(db, plugins)? {
         return Ok(());
     }
-    let (key, name) = by.columns();
+    let ((key, name), group) = (by.columns(), by.group());
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, total(cost_nano), total(n), total(missing)
-         FROM {HOURS} WHERE hour BETWEEN ?1 AND ?2 GROUP BY {key} ORDER BY {key}"
+         FROM {HOURS} WHERE hour BETWEEN ?1 AND ?2 GROUP BY {group} ORDER BY {group}"
     );
     let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
-    let costs = db.rows(&sql, &hours, |r| (rename(r.text(0)), r.text(1), total(r, 2)))?;
-    let mut at: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+    let costs = db.rows(&sql, &hours, |r| {
+        let (id, key, name) = by.merged(r.text(0), r.text(1), rename);
+        (id, key, name, total(r, 2))
+    })?;
+    let mut at: HashMap<(String, Option<String>), usize> = HashMap::with_capacity(rows.len());
     for (n, row) in rows.iter_mut().enumerate() {
         row.unpriced = Some(0);
-        at.insert(row.key.clone(), n);
+        // 这里的名字已经归过了。
+        at.insert(by.merged(row.key.clone(), row.name.clone(), &|name| name).0, n);
     }
-    for (key, name, cost) in costs {
-        let n = *at.entry(key.clone()).or_insert_with(|| {
+    for (id, key, name, cost) in costs {
+        let n = *at.entry(id).or_insert_with(|| {
             rows.push(UsageRow { key, name, ..UsageRow::default() });
             rows.len() - 1
         });

@@ -21,7 +21,7 @@ use crate::plugins::{PluginError, Plugins};
 use crate::redact::{HeaderList, HeaderRules};
 use crate::scan::{class_name, same_model};
 use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{Finding, HealthRow, Protocol, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
+use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Usage, UsageState};
 
 /// 一个事务至多写这么多条。
 const BATCH: usize = 256;
@@ -43,7 +43,7 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 表的版本。改了 `SCHEMA` 就加一：版本不同的库改名留存，另建新的，不升级。
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 /// 库的版本不同。只在程序里用，SQLite 没有这个编号。
 const OTHER_VERSION: i32 = -1;
 
@@ -95,8 +95,8 @@ CREATE TABLE usage_hourly (
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
   ttft_sum_ms INTEGER NOT NULL, ttft_n INTEGER NOT NULL, gen_sum_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL,
-  gw_sum_us INTEGER NOT NULL, gw_n INTEGER NOT NULL,
-  PRIMARY KEY (hour, channel_id, account_id, model, client)) WITHOUT ROWID;
+  gw_sum_us INTEGER NOT NULL, gw_n INTEGER NOT NULL, protocol INTEGER NOT NULL,
+  PRIMARY KEY (hour, channel_id, account_id, model, client, protocol)) WITHOUT ROWID;
 CREATE TABLE health_state (
   scope TEXT NOT NULL, key TEXT NOT NULL, until_ms INTEGER NOT NULL,
   disabled INTEGER NOT NULL, rule INTEGER NOT NULL,
@@ -364,6 +364,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         model: last.map_or(&p.model, |t| &t.facts.model_sent).clone(),
         client: p.client.clone(),
         origin: p.origin.group(),
+        protocol: p.protocol,
     };
     let hour = Hour {
         n: 1,
@@ -387,7 +388,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) ->
         origin: key.origin.clone(),
         time_ms: key.hour * HOUR_MS,
         client: key.client.clone(),
-        protocol: Protocol::Chat,
+        protocol: key.protocol,
         operation: 0,
         agent: 0,
         class: 0,
@@ -546,7 +547,7 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
         return Ok(());
     }
     let mut upsert = tx.cached(
-        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
          ON CONFLICT DO UPDATE SET n = n + ?6, n_err = n_err + ?7, n_no_detail = n_no_detail + ?8,
          in_uncached = in_uncached + ?9, in_cache_read = in_cache_read + ?10, in_cache_write = in_cache_write + ?11,
          in_cache_write_1h = in_cache_write_1h + ?12, out_tokens = out_tokens + ?13,
@@ -576,6 +577,7 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
             int(h.gen_tokens),
             int(h.gw_sum),
             int(h.gw_n),
+            Value::Int(key.protocol as i64),
         ])?;
     }
     Ok(())

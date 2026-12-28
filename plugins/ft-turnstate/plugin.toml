@@ -4,6 +4,8 @@ order = 400
 group = "route"
 name = { zh = "会话状态隔离", en = "Turn state isolation" }
 about = { zh = "换账号时删掉上一个账号留下的 Codex 会话状态。", en = "Drops Codex session state left by another account." }
+off = { zh = "换账号时带着上一家的会话状态，可能报错", en = "The previous account's session state is sent along, which may fail" }
+edits = true
 default = true
 on_error = "fail"
 

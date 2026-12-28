@@ -4,6 +4,7 @@ order = 100
 group = "client"
 name = { zh = "认出 Claude Code", en = "Claude Code" }
 about = { zh = "认出 Claude Code 发来的请求，并给它模型列表。", en = "Recognizes Claude Code requests and gives it a model list." }
+off = { zh = "认不出 Claude Code，它拿不到模型列表", en = "Claude Code is not recognised and gets no model list" }
 default = true
 
 [[source]]

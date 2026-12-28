@@ -4,6 +4,8 @@ order = 500
 group = "route"
 name = { zh = "空回复换一家", en = "Retry empty replies" }
 about = { zh = "回复是空的就换一家重试，重试会再次收费。", en = "Retries an empty reply elsewhere; retries are billed." }
+off = { zh = "空回复直接交给客户端", en = "Empty replies go straight to the client" }
+spends = true
 
 [[source]]
 repo = "https://github.com/decolua/9router"

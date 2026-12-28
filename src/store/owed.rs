@@ -11,7 +11,7 @@ use crate::parse::{Parsed, ParsedTry};
 use crate::plugins::{PRICES, PluginError, Plugins};
 use crate::redact::HeaderList;
 use crate::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{AttemptFacts, Origin, Usage, UsageState};
+use crate::types::{AttemptFacts, Origin, Protocol, Usage, UsageState};
 
 /// 一个事务补算这么多条。
 const CHUNK: usize = 256;
@@ -98,6 +98,8 @@ fn restore(row: &Stmt<'_>, plugins: &Arc<Plugins>) -> Result<Parsed, String> {
         model: row.text(5),
         client: row.text(6).into(),
         origin: Origin::Client,
+        // 花费不看接口。
+        protocol: Protocol::Chat,
     };
     let hour = Hour { n: row.int(7).unsigned_abs(), usage: owed.usage, ..Hour::default() };
     let mut p = lost_record(&key, &hour, plugins);
