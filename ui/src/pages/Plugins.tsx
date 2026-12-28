@@ -221,7 +221,7 @@ function Item(props: { plugin: Plugin }) {
       <View class={narrow() ? "" : COL.off}><Label size="xs" wrap tone="muted" text={(narrow() && off() ? "关掉后：" : "") + (off() || one().warning)} /></View>
       <View class={`flex-row flex-wrap items-center gap-1 ${narrow() ? "" : COL.marks}`}>
         <If when={halted()}><Pill text="已停用" tone="red" /></If>
-        <If when={one().manifest.edits} else={<Pill text="只看" />}><Pill text="会改请求" /></If>
+        <If when={one().manifest.edits}><Pill text="会改请求" /></If>
         <If when={one().manifest.spends}><Pill text="会花钱" tone="yellow" /></If>
       </View>
       <If when={!narrow()}><Actions plugin={one()} configurable={configurable()} /></If>
