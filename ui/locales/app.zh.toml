@@ -818,6 +818,8 @@ face_off = "已关闭"
 add_alias = "添加别名"
 changed = "已更改：%{names}"
 deleted_accounts = "已删除 %{n} 个账号"
+first_timeout_help = "流式请求等待首字的最长时间，超时后切换渠道。"
+stream_timeout_help = "流式响应无新内容的最长时间，超时后断开连接。"
 
 [models]
 abilities = "模型能力"

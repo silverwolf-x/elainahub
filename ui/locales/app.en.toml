@@ -818,6 +818,8 @@ face_off = "Off"
 add_alias = "Add alias"
 changed = "Changed: %{names}"
 deleted_accounts = "Deleted %{n} accounts"
+first_timeout_help = "Maximum wait for the first token of a stream before switching channels."
+stream_timeout_help = "Maximum time a stream may stay idle before it is closed."
 
 [models]
 abilities = "Capabilities"
