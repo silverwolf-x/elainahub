@@ -1,0 +1,24 @@
+# 临时：模拟发布标签怎样调用 build.yml，合并前删掉。
+name: tmp-reuse
+on:
+  push:
+    branches: [chore/ci-reuse-tested-tree]
+permissions:
+  contents: read
+jobs:
+  build:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/build.yml
+  publish:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - run: ls -l dist && test -s dist/elainahub-portable-x64.zip && test -s dist/elainahub-setup-x64.exe

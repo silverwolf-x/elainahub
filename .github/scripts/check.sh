@@ -5,28 +5,27 @@ set -euo pipefail
 
 seen=target/seen.txt
 rust=/d/rust
-# 推送分支的运行存缓存（saving）。它和发往 main 的 PR 取最新的依赖和工具链（fresh），合并后的推送不会冒出 PR 里没见过的检查结果。
-# 其他运行沿用缓存里的，编译结果才接得上。
-saving=
-if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF != refs/tags/* ]]; then saving=1; fi
-fresh=$saving
-if [[ $GITHUB_BASE_REF == main ]]; then fresh=1; fi
+# 只有 REFRESH 的运行（每天一次，或手动）取最新的工具链和依赖，并存缓存。其他运行沿用缓存里的，编译结果才接得上。
+refresh=
+if [[ $REFRESH == true ]]; then refresh=1; fi
 
-# 这些一变，依赖就可能要重编。
+# 这些一变，依赖就可能要重编。脚本里只算带编译参数的行，改别的不影响。
 inputs() {
   rustc -vV
   cat Cargo.lock
-  git ls-tree -r HEAD | grep -E $'\t(.*Cargo\\.toml|\\.cargo/.*|\\.github/(workflows/build\\.yml|scripts/check\\.sh))$'
+  git ls-tree -r HEAD | grep -E $'\t(.*Cargo\\.toml|\\.cargo/.*)$'
+  env | grep -E '^(CARGO_(BUILD|INCREMENTAL|PROFILE|TARGET)|RUSTFLAGS)' | LC_ALL=C sort
+  grep -E '^[^#]*(cargo |CARGO_[A-Z]|run_tests |release |targets=)' .github/scripts/check.sh
 }
 
 # 工具链在 C 盘，第一次读要十几秒，比编译还慢。所以单独存一份缓存，恢复到 D 盘。
-# 推送分支和发往 main 的 PR 看 stable 换了没有，其他触发直接用缓存里的。
+# 只有 REFRESH 的运行看 stable 换了没有，其他触发直接用缓存里的。
 toolchain() {
   local home installed
   home=$(cygpath -u "$USERPROFILE")/.rustup
   installed=$home/update-hashes/stable-x86_64-pc-windows-msvc
   if [[ -f $rust/installed ]]; then PATH=$rust/bin:$PATH; fi
-  if [[ -n $fresh || ! -f $rust/installed ]]; then
+  if [[ -n $refresh || ! -f $rust/installed ]]; then
     bash .github/scripts/toolchain.sh
     if ! cmp "$installed" "$rust/installed"; then
       rm -rf "$rust"
@@ -45,18 +44,19 @@ toolchain() {
 
 restore() {
   toolchain
+  echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
   if [[ -f $seen ]]; then
     cp target/Cargo.lock Cargo.lock
     git ls-tree -rt HEAD | grep -Fxf "$seen" | cut -f2 | xargs -d '\n' touch -c -d 2000-01-01
   fi
-  # 依赖版本不锁：推送 next、main 和发往 main 的 PR 取最新。
-  if [[ -n $fresh || ! -f $seen ]]; then cargo generate-lockfile; fi
+  # 依赖版本不锁，每天取一次最新。平时 Cargo.toml 里新加的依赖由 cargo 补进缓存里的 Cargo.lock。
+  if [[ -n $refresh || ! -f $seen ]]; then cargo generate-lockfile; fi
   if [[ -f $seen ]] && inputs | cmp - target/inputs.txt; then return; fi
   echo "没有缓存，或者工具链、依赖、构建参数变了，依赖可能要重编"
   # 缓存里的源码不全，删掉后 cargo 会从 registry/cache 重新解开。
   rm -rf "$CARGO_HOME/registry/src"
-  # 推送时从头编译，存下的缓存里才没有旧版本的产物。其他触发能接多少接多少。
-  if [[ -n $saving ]]; then rm -rf target; fi
+  # 要存缓存的从头编译，里面才没有旧版本的产物。其他触发能接多少接多少。
+  if [[ -n $refresh ]]; then rm -rf target; fi
 }
 
 # 全部依赖的清单和目标。
@@ -98,10 +98,10 @@ save() {
 }
 
 # 存缓存的那次已经全部通过。从那以后只改了页面或文档时，Rust 的检查和测试结果不会变，不用重跑。
-# 推送分支时不跳过：跳过就没有重编，存下的产物会和源码对不上。
+# 要存缓存时不跳过：跳过就没有重编，存下的产物会和源码对不上。
 only_page() {
   local changed
-  [[ -z $saving && -f $seen ]] && inputs | cmp -s - target/inputs.txt || return 1
+  [[ -z $refresh && -f $seen ]] && inputs | cmp -s - target/inputs.txt || return 1
   changed=$({ grep ' blob ' "$seen"; git ls-tree -r HEAD; } | sort | uniq -u | cut -f2 | sort -u)
   if grep -qvE '^(src/ui|docs|installer)/|\.md$' <<< "$changed"; then return 1; fi
   echo "和上次通过的比，只改了页面或文档，跳过：" $changed
@@ -187,9 +187,8 @@ job_rest() {
   return $failed
 }
 
-# LTO 由工作流给。thin：进 main 之前。fat：发布，参数全按 Cargo.toml。
+# 主程序和插件 DLL 只有这一种编法：测的、压测的、发布的是同一份。参数写在 Cargo.toml 和这个函数里。
 release() {
-  if [[ $LTO == thin ]]; then export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; fi
   # 增量编译和 LTO 不能同时用。用户拿到的程序用系统自带的链接器。
   export CARGO_INCREMENTAL=0
   unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER

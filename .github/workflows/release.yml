@@ -31,6 +31,8 @@ jobs:
   # 测的就是要发布的那个 exe。和以前一样，不挡发布。
   gui:
     needs: build
+    # 找到测过的产物时 build 里有跳过的 job，不写明会连带跳过。
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     permissions:
       contents: read
       actions: read
@@ -38,6 +40,7 @@ jobs:
 
   publish:
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: windows-latest
     permissions:
       contents: write
