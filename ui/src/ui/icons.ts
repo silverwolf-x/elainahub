@@ -1,5 +1,4 @@
-// 16 格、线宽 1.5 的一套图标，一个意思一个。形状和已确认的界面稿（docs/design/app/shell.js）一致。
-export const ICONS = {
+// 16 格、线宽 1.5 的一套图标，一个意思一个。export const ICONS = {
   sessions: "M2.5 3h11v8H7l-3 2.5V11H2.5zM5 5.8h6M5 8.2h4",
   board: "M2 13.5h12M4 11V7M8 11V3M12 11V5.5",
   requests: "M2.5 5h10M10 2.5 12.5 5 10 7.5M13.5 11h-10M6 8.5 3.5 11 6 13.5",
