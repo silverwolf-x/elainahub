@@ -21,7 +21,6 @@ bench = false
 default = [
     "agent-claude-code",
     "agent-codex",
-    "cache-check",
     "codex-guard",
     "ft-affinity",
     "ft-bodies",
@@ -29,7 +28,6 @@ default = [
     "ft-empty-guard",
     "ft-facts",
     "ft-headers",
-    "ft-key-budget",
     "ft-loss-report",
     "ft-model-check",
     "ft-quota-window",
@@ -40,24 +38,19 @@ default = [
 agent-claude-code = ["dep:agent-claude-code"]
 agent-codex = ["dep:agent-codex"]
 bill-check = ["dep:bill-check"]
-cache-check = ["dep:cache-check"]
 codex-guard = ["dep:codex-guard"]
 ft-affinity = ["dep:ft-affinity"]
-ft-anchor = ["dep:ft-anchor"]
 ft-bodies = ["dep:ft-bodies"]
 ft-cost = ["dep:ft-cost"]
 ft-empty-guard = ["dep:ft-empty-guard"]
 ft-facts = ["dep:ft-facts"]
 ft-headers = ["dep:ft-headers"]
-ft-key-budget = ["dep:ft-key-budget"]
 ft-loss-report = ["dep:ft-loss-report"]
 ft-model-check = ["dep:ft-model-check"]
 ft-quota-window = ["dep:ft-quota-window"]
 ft-scene = ["dep:ft-scene"]
 ft-turnstate = ["dep:ft-turnstate"]
 notify = ["dep:notify"]
-quota-forecast = ["dep:quota-forecast"]
-replay = ["dep:replay"]
 sample = ["dep:sample"]
 translate = ["dep:translate"]
 
@@ -68,18 +61,15 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"]
 base64 = "0.23"
 bill-check = { path = "plugins/bill-check", optional = true }
 bytes = "1"
-cache-check = { path = "plugins/cache-check", optional = true }
 codex-guard = { path = "plugins/codex-guard", optional = true }
 elaina-plugin = { path = "sdk", features = ["clock"] }
 flate2 = "1"
 ft-affinity = { path = "plugins/ft-affinity", optional = true }
-ft-anchor = { path = "plugins/ft-anchor", optional = true }
 ft-bodies = { path = "plugins/ft-bodies", optional = true }
 ft-cost = { path = "plugins/ft-cost", optional = true }
 ft-empty-guard = { path = "plugins/ft-empty-guard", optional = true }
 ft-facts = { path = "plugins/ft-facts", optional = true }
 ft-headers = { path = "plugins/ft-headers", optional = true }
-ft-key-budget = { path = "plugins/ft-key-budget", optional = true }
 ft-loss-report = { path = "plugins/ft-loss-report", optional = true }
 ft-model-check = { path = "plugins/ft-model-check", optional = true }
 ft-quota-window = { path = "plugins/ft-quota-window", optional = true }
@@ -97,9 +87,7 @@ nsh-base = { version = "0.11", default-features = false }
 nsh-core = { version = "0.11", features = ["woff-gate"] }
 nsh-platform-windows = { version = "0.11", default-features = false }
 percent-encoding = "2"
-quota-forecast = { path = "plugins/quota-forecast", optional = true }
 regex-lite = "0.1"
-replay = { path = "plugins/replay", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }
 serde = { version = "1", features = ["derive"] }

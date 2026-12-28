@@ -807,7 +807,7 @@ impl Plugins {
         let request = view::recorded_request(record);
         // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
         let everyone = record.origin.is_client();
-        let asked = |p: &&Arc<Instance>| !late || p.id() == PRICES || p.manifest.late_costs;
+        let asked = |p: &&Arc<Instance>| !late || p.id() == PRICES;
         let wants = |p: &&Arc<Instance>| !p.stopped() && (everyone || p.manifest.plugin_requests);
         for plugin in self.record.iter().filter(asked).filter(wants) {
             let Some(hook) = plugin.vtable.record else { continue };

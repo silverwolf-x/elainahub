@@ -169,9 +169,6 @@ pub struct Manifest {
     /// `record` 也看插件和网关自己发的请求。
     #[serde(default)]
     pub plugin_requests: bool,
-    /// 花费补算成功后再叫一次 `record`。
-    #[serde(default)]
-    pub late_costs: bool,
     #[serde(default)]
     converts: Vec<String>,
     #[serde(default)]
