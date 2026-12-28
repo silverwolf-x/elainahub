@@ -128,6 +128,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
         quirks: "{}",
         model: "used",
         body: br#"{"messages":[],"model":"asked"}"#,
+        about: Default::default(),
     };
     let (body, mut conversion) = converter.open(&opening).expect("open");
     let mut chunks = vec![body];
