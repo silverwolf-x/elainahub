@@ -674,6 +674,8 @@ async fn generate(
 struct Resolved {
     endpoint: Endpoint,
     asked: Option<Asked>,
+    /// 没确认下来只因为试发回了 401 或 403。
+    denied: bool,
 }
 
 async fn resolve(
@@ -687,12 +689,14 @@ async fn resolve(
     let done = |status, prefix: &str, reason: Said, asked| Resolved {
         endpoint: Endpoint { protocol, status, prefix: prefix.to_owned(), reason, manual: false },
         asked,
+        denied: false,
     };
     if let Some(c) = probed.candidates.iter().find(|c| c.verdict == Verdict::Yes) {
         return done(Availability::Yes, &c.prefix, c.note.clone(), None);
     }
     let mut unknown: Option<(&str, Said)> = None;
     let mut refused: Option<(&str, Said)> = None;
+    let mut denied: Option<(&str, Said)> = None;
     for candidate in &probed.candidates {
         let prefix = candidate.prefix.as_str();
         if candidate.verdict != Verdict::Unsure {
@@ -712,6 +716,9 @@ async fn resolve(
             Ok(reply) if (200..500).contains(&reply.status) && !matches!(reply.status, 401..=403 | 408 | 429) => {
                 refused.get_or_insert((prefix, reply.describe(key)));
             }
+            Ok(reply) if matches!(reply.status, 401 | 403) => {
+                denied.get_or_insert((prefix, reply.describe(key)));
+            }
             Ok(reply) => {
                 unknown.get_or_insert((prefix, reply.describe(key)));
             }
@@ -722,6 +729,9 @@ async fn resolve(
     }
     if let Some((prefix, reason)) = unknown {
         return done(Availability::Unknown, prefix, reason, None);
+    }
+    if let Some((prefix, reason)) = denied {
+        return Resolved { denied: true, ..done(Availability::Unknown, prefix, reason, None) };
     }
     if let Some((prefix, reason)) = refused {
         return done(Availability::No, prefix, reason, None);
@@ -882,6 +892,12 @@ pub(crate) async fn discover(
     // 有端点没模型的渠道什么模型都接。接口一个都没确认时不能先交出去，否则会抢走别的渠道的请求。
     if !confirmed && let Some(broken) = flaky() {
         return Err(broken);
+    }
+    // 同一把密钥别的接口能用，这个却回 401、403：这把密钥用不了这个接口。
+    if confirmed {
+        for r in resolved.iter_mut().filter(|r| r.denied) {
+            r.endpoint.status = Availability::No;
+        }
     }
 
     if models.is_empty() && resolved.iter().all(|r| r.endpoint.status == Availability::No) {

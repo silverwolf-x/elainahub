@@ -110,6 +110,6 @@ export function Detail() {
 /** 这次尝试走了 WebSocket，还是退回了 HTTP 和原因。 */
 function wsLine(one: Try) {
   if (one.upstream_ws) return t("requests.ws_used");
-  const why = [t("requests.ws_cooling"), t("requests.ws_status"), t("requests.ws_connect"), t("requests.ws_timeout"), t("requests.ws_upgrade"), t("requests.ws_body")][one.ws_fallback - 1];
+  const why = [t("requests.ws_cooling"), t("requests.ws_status"), t("requests.ws_connect"), t("requests.ws_timeout"), t("requests.ws_upgrade"), t("requests.ws_body"), t("requests.ws_closed")][one.ws_fallback - 1];
   return [t("requests.ws_fallback", { why: why ?? String(one.ws_fallback) }), one.ws_error].filter(Boolean).join(" · ");
 }

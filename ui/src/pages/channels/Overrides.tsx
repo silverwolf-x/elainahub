@@ -28,11 +28,10 @@ export function Overrides(props: { channel: Channel }) {
     }
     void set("convert", Object.keys(next).length ? next : null);
   };
-  // Gemini 的请求转不成别的接口，只能原样。
   const targets = (from: Protocol) => [
     { value: AUTO, text: t("channels.convert_auto") },
     { value: from, text: t("channels.convert_same") },
-    ...(from === "gemini" ? [] : FACES.filter((to) => to !== from).map((to) => ({ value: to as string, text: t("channels.convert_to", { name: protocolPill(to).text }) }))),
+    ...FACES.filter((to) => to !== from).map((to) => ({ value: to as string, text: t("channels.convert_to", { name: protocolPill(to).text }) })),
     { value: OFF, text: t("channels.convert_off") },
   ];
   return (

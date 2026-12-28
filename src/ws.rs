@@ -13,6 +13,7 @@ use aws_lc_rs::rand;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE};
 use hyper::upgrade::Upgraded;
@@ -140,13 +141,14 @@ struct Decoder {
     /// 正在收一条文本消息，可能分了片。
     open: bool,
     length: u64,
-    closed: bool,
+    /// 对端的关闭帧：码和原因。
+    close: Option<String>,
 }
 
 impl Decoder {
     /// SSE 事件写进 `events`，要回给上游的帧写进 `replies`。
     fn feed(&mut self, mut input: &[u8], events: &mut BytesMut, replies: &mut BytesMut) -> io::Result<()> {
-        while !input.is_empty() && !self.closed {
+        while !input.is_empty() && self.close.is_none() {
             let Some(left) = self.payload else {
                 self.header[self.have] = input[0];
                 self.have += 1;
@@ -227,7 +229,12 @@ impl Decoder {
         match self.header[0] & 0x0f {
             PING => frame(replies, PONG, &self.control)?,
             CLOSE => {
-                self.closed = true;
+                // 没带码记成 1005。
+                let (code, why) = match self.control.split_first_chunk() {
+                    Some((code, why)) => (u16::from_be_bytes(*code), why),
+                    None => (1005, &[][..]),
+                };
+                self.close = Some(format!("{code} {}", String::from_utf8_lossy(why)).trim_end().to_owned());
                 frame(replies, CLOSE, &self.control)?;
             }
             PONG => {}
@@ -262,12 +269,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
         loop {
             let mut read = ReadBuf::new(&mut space);
             match Pin::new(&mut self.io).poll_read(cx, &mut read) {
-                Poll::Pending => return self.decoder.closed || !events.is_empty(),
+                Poll::Pending => return self.decoder.close.is_some() || !events.is_empty(),
                 Poll::Ready(Err(_)) => return true,
                 Poll::Ready(Ok(())) => {}
             }
             let bad = read.filled().is_empty() || self.decoder.feed(read.filled(), &mut events, &mut self.out).is_err();
-            if bad || self.decoder.closed || !events.is_empty() {
+            if bad || self.decoder.close.is_some() || !events.is_empty() {
                 return true;
             }
         }
@@ -283,7 +290,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
     /// 只有完整结束的连接能接着用。
     pub(crate) fn reusable(self) -> Option<T> {
         let d = &self.decoder;
-        (!d.closed && !d.open && d.have == 0 && d.payload.is_none() && self.out.is_empty()).then_some(self.io)
+        (d.close.is_none() && !d.open && d.have == 0 && d.payload.is_none() && self.out.is_empty()).then_some(self.io)
     }
 
     /// 写出排着的帧。写不动时留着下次写。
@@ -314,8 +321,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Body for Turn<T> {
             if let Err(e) = this.poll_send(cx) {
                 return Poll::Ready(Some(Err(e)));
             }
-            if this.decoder.closed {
-                return Poll::Ready(None);
+            if let Some(why) = &this.decoder.close {
+                return Poll::Ready(Some(Err(io::Error::other(format!("websocket: closed {why}")))));
             }
             let mut read = ReadBuf::new(&mut space);
             match Pin::new(&mut this.io).poll_read(cx, &mut read) {
@@ -324,7 +331,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Body for Turn<T> {
                 Poll::Ready(Ok(())) => {}
             }
             if read.filled().is_empty() {
-                return Poll::Ready(None);
+                return Poll::Ready(Some(Err(io::Error::other("websocket: connection lost without a close frame"))));
             }
             let mut events = BytesMut::new();
             if let Err(e) = this.decoder.feed(read.filled(), &mut events, &mut this.out) {
@@ -412,6 +419,8 @@ pub(crate) const FALLBACK_TIMEOUT: u8 = 4;
 pub(crate) const FALLBACK_UPGRADE: u8 = 5;
 /// 请求体不是 JSON 对象，发不成消息。
 pub(crate) const FALLBACK_BODY: u8 = 6;
+/// 一条消息都没给就发了关闭帧。
+pub(crate) const FALLBACK_CLOSED: u8 = 7;
 
 impl Unopened {
     /// 记进请求记录的原文。
@@ -441,6 +450,8 @@ pub(crate) struct Live {
     key: Option<Key>,
     id: u64,
     born: Instant,
+    /// `first` 收下、还没交出去的消息。
+    early: Option<Bytes>,
     /// 收到终止事件后是它成没成功。
     over: Option<bool>,
 }
@@ -448,7 +459,7 @@ pub(crate) struct Live {
 impl Live {
     pub(crate) fn new(pool: Arc<Pool<Socket>>, key: Option<Key>, conn: Conn<Socket>, message: &[u8]) -> io::Result<Live> {
         let Conn { io, id, born } = conn;
-        Ok(Live { turn: Some(Turn::new(io, message)?), pool, key, id, born, over: None })
+        Ok(Live { turn: Some(Turn::new(io, message)?), pool, key, id, born, early: None, over: None })
     }
 
     /// 发出请求。`reused` 的连接先探一下是不是已经被关了。返回错误时上游肯定没收到完整请求。
@@ -458,6 +469,20 @@ impl Live {
             return Err(io::ErrorKind::ConnectionReset.into());
         }
         timeout(SEND, turn.send()).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+    }
+
+    /// 等第一条消息，留给下一次读。返回 `Some` 是对端一条都没给就发了关闭帧。
+    pub(crate) async fn first(&mut self) -> io::Result<Option<String>> {
+        let Some(turn) = &mut self.turn else { return Ok(None) };
+        let got = turn.frame().await;
+        if let Some(Ok(frame)) = got {
+            self.early = frame.into_data().ok();
+            return Ok(None);
+        }
+        match &turn.decoder.close {
+            Some(why) => Ok(Some(why.clone())),
+            None => got.transpose().map(|_| None),
+        }
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -475,6 +500,9 @@ impl Body for Live {
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let this = self.get_mut();
+        if let Some(early) = this.early.take() {
+            return Poll::Ready(Some(Ok(Frame::data(early))));
+        }
         match &mut this.turn {
             Some(turn) if this.over.is_none() => Pin::new(turn).poll_frame(cx),
             _ => Poll::Ready(None),

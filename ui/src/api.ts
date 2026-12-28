@@ -148,7 +148,7 @@ export interface Try {
   seq: number; channel: string; account: string; channel_id: number; account_id: number; model_sent: string;
   status: number; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
-  /** ws_fallback：0 没退回，1 冷却中，2 握手状态码，3 连不上，4 超时，5 升级失败，6 请求体不是 JSON。ws_error 是原文。 */
+  /** ws_fallback：0 没退回，1 冷却中，2 握手状态码，3 连不上，4 超时，5 升级失败，6 请求体不是 JSON，7 没给消息就关闭。ws_error 是原文。 */
   upstream_ws: boolean; ws_fallback: number; ws_error: string | null;
 }
 export interface Bill {

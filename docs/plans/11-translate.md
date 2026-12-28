@@ -32,7 +32,7 @@
 最后一行是真实代价：多维护约 2,400 行，换来少 52 个依赖和不必跟上游的缺陷较劲。接口是卡 01 的 `convert`，以后想换回 respan 只换这一个插件目录。
 
 ## 覆盖
-Messages、Responses、Chat 两两互转，三者都能转给 Gemini 上游。Gemini **客户端**转出按计划放第二版。`count_tokens`、`compact` 不转换，没有同协议候选时返回 404 或明确报错。
+Messages、Responses、Chat 两两互转，三者都能转给 Gemini 上游。Gemini 客户端也能用另外三种接口的渠道（优先 Responses，其次 Messages、Chat）。转换后的流一律是 SSE：不带 `alt=sse` 的 `streamGenerateContent` 期望 JSON 数组，这种还不支持。`count_tokens`、`compact` 不转换，没有同协议候选时返回 404 或明确报错。
 
 ## 硬性要求（计划 12 节，全部保留）
 - 每个推理增量立即输出，不等签名。

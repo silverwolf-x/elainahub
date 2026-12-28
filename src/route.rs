@@ -673,7 +673,7 @@ impl Source {
             Messages => &[Responses, Chat, Gemini],
             Responses => &[Messages, Chat, Gemini],
             Chat => &[Responses, Messages, Gemini],
-            Gemini => &[],
+            Gemini => &[Responses, Messages, Chat],
         };
         // 渠道按客户端接口设过的话只用那一个，设成不接就没有账号可用。
         let set = self.channel.convert.get(&from).copied();

@@ -603,7 +603,10 @@ impl Relay {
                     }
                     self.emit();
                 }
-                Poll::Ready(Some(Err(e))) => self.cut(Said::new("attempt.stream_broken").with("detail", e.to_string())),
+                Poll::Ready(Some(Err(e))) => {
+                    let detail = self.log.masked(e.to_string());
+                    self.cut(Said::new("attempt.stream_broken").with("detail", detail))
+                }
                 Poll::Ready(None) => self.finish(),
                 Poll::Pending if !self.answer.ready.is_empty() => {
                     self.asked += 1;

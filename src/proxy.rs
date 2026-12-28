@@ -661,7 +661,7 @@ impl Flow<'_> {
         self.receive(head, source, pipe).await
     }
 
-    /// 改走上游 WebSocket：复用空闲连接或握手。握手失败且能退回时还回 HTTP 请求，请求发出后不在这里重发。
+    /// 改走上游 WebSocket：复用空闲连接或握手。握手失败且能退回，或一条消息都没给就被关闭帧关掉时还回 HTTP 请求。
     /// 时间 O(请求体)。
     async fn socket(
         &mut self,
@@ -702,7 +702,7 @@ impl Flow<'_> {
         });
         // 101 的头属于整条连接，复用时是旧的，不带。
         let mut idle = key.and_then(|key| pool.take(key));
-        let (mut headers, live) = loop {
+        let (mut headers, mut live) = loop {
             let reused = idle.is_some();
             let (headers, conn) = match idle.take() {
                 Some(conn) => (HeaderMap::new(), conn),
@@ -719,10 +719,7 @@ impl Flow<'_> {
                             return Ok(Sent::Answered(*response));
                         }
                         Err(unopened) => {
-                            pool.cool(account, url);
-                            let this = self.log.this();
-                            this.ws_fallback = unopened.reason();
-                            this.ws_error = Some(unopened.detail());
+                            self.leave_socket(&pool, account, url, unopened.reason(), unopened.detail());
                             return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
                         }
                     }
@@ -740,6 +737,18 @@ impl Flow<'_> {
         let this = self.log.this();
         this.upstream_ws = true;
         this.ws_conn = live.id();
+        // 等第一条消息的期限和 `hold` 等首个事件的一样。
+        let deadline = (self.sent_at + self.log.first_timeout()).min(self.log.start + STREAM_BUDGET);
+        match timeout_at(deadline, live.first()).await {
+            Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
+            Ok(Err(e)) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
+            // 上游明说没做，同一账号改走 HTTP。原因在落盘时遮凭据。
+            Ok(Ok(Some(why))) => {
+                self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, why);
+                return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+            }
+            Ok(Ok(None)) => {}
+        }
         for name in ["connection", "upgrade", "sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"] {
             headers.remove(name);
         }
@@ -747,6 +756,16 @@ impl Flow<'_> {
         let mut head = Response::new(()).into_parts().0;
         head.headers = headers;
         Ok(Sent::Socket(Box::new(head), Box::new(live)))
+    }
+
+    /// 放弃 WebSocket 改走 HTTP，记下原因，冷却一会儿。
+    fn leave_socket(&mut self, pool: &ws::Pool<ws::Socket>, account: u32, url: &str, reason: u8, detail: String) {
+        pool.cool(account, url);
+        let this = self.log.this();
+        this.upstream_ws = false;
+        this.ws_conn = 0;
+        this.ws_fallback = reason;
+        this.ws_error = Some(detail);
     }
 
     /// 这次尝试到此为止。
@@ -974,7 +993,9 @@ impl Flow<'_> {
                 },
                 Some(Err(e)) => {
                     let lost = if sse && heard.is_some() { Lost::Preamble } else { Lost::Timeout };
-                    return Held::Lost(lost, Said::new("attempt.stream_broken").with("detail", e.to_string()));
+                    // 关闭帧的原因是上游给的，可能带凭据。
+                    let detail = self.log.masked(e.to_string());
+                    return Held::Lost(lost, Said::new("attempt.stream_broken").with("detail", detail));
                 }
                 None if sse => {
                     match answer.last_event() {
