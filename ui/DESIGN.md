@@ -26,7 +26,7 @@
 
 Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
-- 每列写平常的宽度，多出来的由 DataTable 按比例分给每一列，名称列（name）按两倍算；List 做的表照同样的比例，表头和行用同一份宽度。不许只让一列独占。
+- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），表头和行用同一份宽度。条会撑满的列照常分一份。
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表给 fit={最多行数}，不要自己算高度（手机上会多出空白）。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
 - Stats 的一格给 press 和 hint，整格就是按钮；格里的小角标点了只算点它自己。不另写“查看”。
