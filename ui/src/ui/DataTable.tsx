@@ -138,6 +138,8 @@ export function DataTable<T extends { id: string | number }>(props: {
       </If>
     );
   };
+  /** 表格的行 Tab 不到，给每行头一个不带点按的格子做成按钮，回车等于点这一行。 */
+  const opener = computed(() => (props.onRow ? ordered().find((one) => isShown(one) && !one.press && !one.head)?.key : undefined));
   const columns = computed(() => ordered().map((one) => {
     const pad = pads().get(one.key) ?? "px-2";
     const end = isEnd(one);
@@ -162,7 +164,7 @@ export function DataTable<T extends { id: string | number }>(props: {
         const box = `size-full justify-center ${pad} ${end ? "items-end" : "items-start"}`;
         return (
           <View class="size-full">
-            <If when={one.press} else={<View class={box}>{lines(one)}</View>}>
+            <If when={one.press} else={<If when={opener() === one.key} else={<View class={box}>{lines(one)}</View>}><Base onPress={() => open(cell.row)} class={`${box} ${RING}`}>{lines(one)}</Base></If>}>
               <Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{lines(one)}</Tap>
             </If>
           </View>
