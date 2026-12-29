@@ -18,19 +18,22 @@
 1. 分类用药丸：它是哪一种，不会自己变，例如接口、推理强度、传输方式、服务层级、套餐、标签。状态用 StateMark（图标加彩色字）：现在怎么样，会变，例如可用、冷却、已停用。数量用图标加数字。同一个意思在哪一页都是同一种画法。
    “未定价”顶替的是金额那个位置，算标签，用黄药丸。
 2. 只有一个尺寸：高 18，左右各 7，字 12、字重 400，圆角 9，浅底。没有描边，没有深底白字。页面不许另写。
-3. 按内容定宽。靠左时向外挂出 7，字和表头、同列各行对齐：表格第一行在列上写 pills，别处用 Pills。靠右时用 SIZE.pillHangEnd。
-   字不缩写。一排放不下就从后往前收成一个“+N”，提示里写全，只写在 fitPills；列宽和画法用同一份药丸算。抽屉里地方够，用 Pills wrap 换行。
-4. 接口药丸用提出方的主题色，看颜色就知道是谁家的协议：Messages 用 anthropic，Chat 和 Responses 用 openai，Gemini 用 google。WS 只属于 Responses，也用 openai。流式、非流式不归哪一家，都用灰。服务层级等要注意的用黄药丸，其余灰。写字不画图标。
+3. 除了渠道的接口，都按内容定宽。靠左时向外挂出 7，字和表头、同列各行对齐：表格第一行在列上写 pills，别处用 Pills。靠右时用 SIZE.pillHangEnd。
+   抽屉里一排放不下用 Pills wrap 换行，它占满一整行。
+4. 接口药丸用提出方的主题色，看颜色就知道是谁家的协议：Messages 用 anthropic，Chat 和 Responses 用 openai，Gemini 用 google。请求页的 WS 只属于 Responses，也用 openai。流式、非流式不归哪一家，都用灰。服务层级等要注意的用黄药丸，其余灰。写字不画图标。
    推理强度是一个量的高低，不是类别，所以只用一个紫色由浅到深；none 和认不出的用灰。
-   所有药丸色按 OKLCH 取同一明度和彩度、只换色相，字和底的对比度不低于 5.2。颜色键：anthropic、openai、google、notice、effort-*。
-5. 接口名只有一种写法，写在 protocolPill：Chat、Responses、Messages、Gemini。“Chat Completions”只在悬停提示里。渠道的 Responses 走 WebSocket 时，旁边另放一个 WS 药丸。
+   所有药丸色按 OKLCH 取同一明度和彩度、只换色相，字和底的对比度不低于 5.2。颜色键：anthropic、openai、openai-strong、google、notice、effort-*。灰药丸的底是 secondary，要和行悬停的 accent、按下的 muted 分得开，只在 theme.json 改。
+5. 接口名只有一种写法，写在 protocolPill：药丸、筛选和排行写 Chat、Resp、Msg、Gem，全名只在悬停提示里。
+   渠道有哪几种接口只用 Protocols 画：渠道列表的每种行和卡片、渠道详情、站点分组、添加时的检测结果都是它。固定四个位置，先后不变，每个宽 42，上下行对齐。能用的亮自己的颜色；不支持、关掉、没测出来的是灰的，位置照样占着。
+   没有单独的 WS 药丸。Responses 开了 WebSocket，就把 Resp 换成同色相更深的 openai-strong。
+   悬停写全名、能不能用、WebSocket 已开启和原因，灰的也写；读屏念的是同一句，不只靠颜色。站点那一行有一个分组能用就亮，悬停写几个分组能用。
 6. 药丸带 testID="pill"。
 
 ## 控件
 
-Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、Pills、Protocols、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Area、Spark、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
+Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、Pills、Protocols、FacePill、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Area、Spark、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
-- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），表头和行用同一份宽度。条会撑满的列照常分一份。
+- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），多分一份，放不下时也只有它缩；渠道列表先给它留 170，额度窗口按剩下的宽放一到三列。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表外面给高度：表头 36 加行数乘行高；窄屏是卡片，按卡片高算。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
 - Stats 的一格给 press 和 hint，整格就是按钮；格里的小角标点了只算点它自己。不另写“查看”。

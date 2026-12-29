@@ -121,6 +121,7 @@ accounts_down = "some accounts are unavailable"
 
 [ui]
 over_ws = "Sent to the upstream over WebSocket"
+ws_on = "WebSocket is on"
 no_data = "No data"
 protocols = "API formats"
 sync = "Non-stream"

@@ -4,10 +4,10 @@ import { type Channel, firstOf, paceOf, rateOf } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, pageWidth, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone, widthOf } from "../../ui";
+import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone, widthOf } from "../../ui";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
-import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, sharingSite, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
+import { channelFaces, Fleet, gaugeOf, Level, PrintLine, printOf, pursesOf, sharingSite, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
 import { FacesDialog } from "./Faces";
 import { redetect, redetectable } from "./List";
 import { Setup } from "./Setup";
@@ -58,7 +58,7 @@ function Facts(props: { channel: Channel }) {
     <View class={`w-full border-t border-line ${beside() ? "flex-row" : ""}`}>
       <View class={`min-h-12 flex-row items-center px-4 ${beside() ? "min-w-0 flex-1" : ""}`}><PrintLine print={printOf(props.channel)} run={keyOf(props.channel.id)} hidden={props.channel.hidden} /></View>
       <View class={`min-h-12 flex-row flex-wrap content-center items-center gap-x-2 gap-y-1 px-4 py-2 ${beside() ? "border-l border-line" : "border-t border-line"}`}>
-        <Protocols room={(pageWidth() - 2) / (beside() ? 2 : 1) - 32} ws={props.channel.websocket} list={protocolsOf(props.channel)} />
+        <Protocols list={channelFaces([props.channel])} />
         <View class="min-w-0 flex-row flex-wrap items-center gap-2">
           <If when={found().latency_ms}>{(ms) => <Mini icon="duration" text={t("channels.latency", { time: T.duration(ms()) })} tip={t("channels.latency_full", { time: T.duration(ms()) })} />}</If>
           <If when={found().checked_at_ms > 0}><Mini icon="time" text={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} tip={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} /></If>

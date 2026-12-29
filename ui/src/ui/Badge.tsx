@@ -4,15 +4,15 @@ import { Button as Base, Toggle } from "nsh/base";
 import { BRANDS } from "./brands";
 import { BrandMark, type BrandName, Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
-import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, type Tone, widthOf } from "./tokens";
+import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, type Tone } from "./tokens";
 
 export interface PillSpec { text: string; tone?: PillTone; tip?: string }
 
-/** 药丸，全站只有这一种，只表示类别。状态用 StateMark，数量用图标加数字。按内容定宽。 */
-export function Pill(props: PillSpec) {
+/** 药丸，全站只有这一种，只表示类别。状态用 StateMark，数量用图标加数字。按内容定宽，slot 是占一个固定宽的位置。label 给读屏念，代替字。 */
+export function Pill(props: PillSpec & { slot?: boolean; label?: string }) {
   const look = () => PILL[props.tone ?? "default"];
   return (
-    <View testID="pill" tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center self-start ${SIZE.pill} ${look().box}`}>
+    <View testID="pill" role={props.label ? "image" : undefined} accessibilityLabel={props.label} tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center self-start ${props.slot ? SIZE.pillSlot : ""} ${SIZE.pill} ${look().box}`}>
       <Text class={`truncate text-xs ${look().text}`}>{props.text}</Text>
     </View>
   );
@@ -52,38 +52,39 @@ export function StateMark(props: { text: string; icon: IconName; tone: Tone; tip
 }
 
 export type Protocol = "chat" | "responses" | "messages" | "gemini";
-/** 接口名只有这一种写法，颜色是提出方的主题色。 */
-const PROTOCOL: Record<Protocol, PillSpec> = {
+type Named = PillSpec & { tip: string };
+/** 接口名只有这一种写法：药丸写短名，提示里是全名。颜色是提出方的主题色，先后也按这里。 */
+const PROTOCOL: Record<Protocol, Named> = {
   chat: { text: "Chat", tone: "openai", tip: "Chat Completions" },
-  responses: { text: "Responses", tone: "openai" },
-  messages: { text: "Messages", tone: "anthropic" },
-  gemini: { text: "Gemini", tone: "google" },
+  responses: { text: "Resp", tone: "openai", tip: "Responses" },
+  messages: { text: "Msg", tone: "anthropic", tip: "Messages" },
+  gemini: { text: "Gem", tone: "google", tip: "Gemini" },
 };
 export const PROTOCOLS = Object.keys(PROTOCOL) as Protocol[];
-export const protocolPill = (id: Protocol): PillSpec => PROTOCOL[id] ?? { text: id };
+export const protocolPill = (id: Protocol): Named => PROTOCOL[id] ?? { text: id, tip: id };
 
-/** 一排药丸，向外挂出去，让第一个药丸的字和上下的字对齐。wrap 是放不下时换行，只给高度不限的地方。 */
+/** 一排药丸，向外挂出去，让第一个药丸的字和上下的字对齐。wrap 是占满一行、放不下时换行，只给高度不限的地方。 */
 export function Pills(props: { list: PillSpec[]; label?: string; wrap?: boolean }) {
   return (
-    <View accessibilityLabel={props.label} class={`flex-row items-center gap-1 ${props.wrap ? "min-w-0 flex-wrap" : "shrink-0"} ${SIZE.pillHangStart}`}>
+    <View accessibilityLabel={props.label} class={`flex-row items-center gap-1 ${props.wrap ? "w-full min-w-0 flex-wrap" : "shrink-0"} ${SIZE.pillHangStart}`}>
       <Each of={props.list} key={(one) => one.text}>{(one) => <Pill text={one().text} tone={one().tone} tip={one().tip} />}</Each>
     </View>
   );
 }
-/** 一排药丸多宽：每个是字加左右各 7，间隔 4。 */
-const pillsWidth = (list: PillSpec[]) => list.reduce((sum, one) => sum + widthOf(one.text, 12) + 18, -4);
-/** 放不下就从后往前收成一个“+N”，提示里写全。至少留一个。 */
-export function fitPills(list: PillSpec[], room: number) {
-  const cut = (n: number) => (n === list.length ? list : [...list.slice(0, n), { text: `+${list.length - n}`, tip: list.slice(n).map((one) => one.text).join(", ") }]);
-  let n = list.length;
-  while (n > 1 && pillsWidth(cut(n)) > room) n--;
-  return cut(n);
+/** 一种接口在渠道里怎么样。on 是能用，ws 是 Responses 走 WebSocket，note 是能不能用和原因。 */
+export interface Face { id: Protocol; on: boolean; ws: boolean; note: string }
+/** 一种接口：能用的亮自己的颜色，走 WebSocket 的更深，其余是灰的。悬停和读屏都说全名和能不能用。 */
+export function FacePill(props: { face: Face }) {
+  const name = () => protocolPill(props.face.id);
+  const says = () => `${name().tip} · ${props.face.note}`;
+  return <Pill slot text={name().text} tone={!props.face.on ? "default" : props.face.ws ? "openaiStrong" : name().tone} tip={says()} label={says()} />;
 }
-/** 有哪几种接口。ws 是 Responses 走 WebSocket，紧跟着多一个 WS。 */
-const facePills = (list: Protocol[], ws?: boolean) => PROTOCOLS.filter((one) => list.includes(one)).flatMap((one) => [protocolPill(one), ...(ws && one === "responses" ? [transportPill("ws")] : [])]);
-export const protocolsWidth = (list: Protocol[], ws?: boolean) => pillsWidth(facePills(list, ws));
-/** 一排接口药丸。room 是最多占多宽。 */
-export const Protocols = (props: { list: Protocol[]; ws?: boolean; room: number }) => <Pills label={t("ui.protocols")} list={fitPills(facePills(props.list, props.ws), props.room)} />;
+/** 渠道有哪几种接口，全站只有这一种画法：四个位置固定，上下行对齐。 */
+export const Protocols = (props: { list: Face[] }) => (
+  <View role="group" accessibilityLabel={t("ui.protocols")} class={`shrink-0 flex-row items-center gap-1 ${SIZE.pillHangStart}`}>
+    <Each of={props.list} key={(one) => one.id}>{(one) => <FacePill face={one()} />}</Each>
+  </View>
+);
 
 export type Transport = "ws" | "stream" | "sync";
 /** 传输方式的药丸，三选一。WS 只指网关到上游这一段。 */

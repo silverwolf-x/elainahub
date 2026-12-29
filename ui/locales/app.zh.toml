@@ -121,6 +121,7 @@ accounts_down = "有账号不可用"
 
 [ui]
 over_ws = "网关经 WebSocket 发往上游"
+ws_on = "WebSocket 已开启"
 no_data = "暂无数据"
 protocols = "接口格式"
 sync = "非流式"

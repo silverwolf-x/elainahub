@@ -3,9 +3,9 @@ import { cleanup, computed, type JSX, List as Rows, signal, Text, View, windowSi
 import { type Channel, firstOf, rateOf, say, type Site, type Usage, type UsageRow } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Button, Card, Checkbox, type Column, DataTable, DropLine, Empty, FilterChip, Icon, type IconName, Label, Mini, pageWidth, Pill, Protocols, SearchField, Segmented, share, statColumns, type StatItem, Stats, StateMark, Tap, textWidth, type Tone } from "../../ui";
+import { Amount, Button, Checkbox, type Column, DataTable, DropLine, Empty, FilterChip, Icon, type IconName, Label, Mini, Pill, Protocols, SearchField, Segmented, share, statColumns, type StatItem, Stats, StateMark, Tap, textWidth, type Tone } from "../../ui";
 import { ChannelsDrawer } from "./Batch";
-import { groupLook, Level, PrintIcon, printOf, protocolsOf, pursesOf, ratioText, Recent, sharedBalance, SIGN, Today, usable } from "./cells";
+import { channelFaces, groupLook, Level, PrintIcon, printOf, pursesOf, ratioText, Recent, sharedBalance, SIGN, Today, usable } from "./cells";
 import { split } from "./Detail";
 import { Batch, cards, createKeys, DIM, drop, FOCUS, landing, Movable, paint, pickBox, picked, positions, ROW, span, spentOn, TOOLS, Tools } from "./List";
 import { type Kind, model, only, opened, partial, reset, tab, word } from "./look";
@@ -166,7 +166,7 @@ function Inside(props: { id: number; look: (name: string) => void }) {
   return (
     <View class={`gap-2 border-b border-line bg-background py-3 pr-4 ${narrow() ? "pl-4" : "pl-18"}`}>
       {line(t("common.key"), <Each of={one().accounts} key={(account) => account.id}>{(account) => <View class="flex-row items-center gap-1.5 pr-3"><Label mono size="xs" tone={account().enabled ? "default" : "muted"} text={account().key_tail ? `sk-…${account().key_tail}` : T.accountName(account())} tip={T.accountName(account())} /></View>}</Each>)}
-      {line(t("common.api"), <Protocols room={pageWidth() - (narrow() ? 110 : 166)} ws={one().websocket} list={protocolsOf(one())} />)}
+      {line(t("common.api"), <Protocols list={channelFaces([one()])} />)}
       {line(t("common.model"), <If when={names().length} else={<Label size="xs" tone="muted" text={t("channels.no_models")} />}>
         <Each of={names().slice(0, MOST)} key={(name) => name}>{(name) => <Tap label={t("channels.see_model", { name: name() })} onPress={() => props.look(name())}><Pill text={name()} /></Tap>}</Each>
         <If when={names().length > MOST}><Label size="xs" tone="muted" text={t("channels.and_more", { n: names().length - MOST })} /></If>

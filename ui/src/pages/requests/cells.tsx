@@ -128,7 +128,7 @@ export const columns: Column<Row>[] = [
     cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} /> },
   { key: "channel", get title() { return t("common.channel"); }, get width() { return tight() ? T.wide(108, 104) : T.wide(108, 104); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(140, 118) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
+  { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(160, 138) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
       // 药丸的字和模型名对齐，所以比普通的字少缩进 7。“请求的 → 实际的”太长，这一种不缩进。
@@ -146,10 +146,10 @@ export const columns: Column<Row>[] = [
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     // 发给上游的强度不一样时才写。
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pills list={[{ ...effortPill(sent()), tip: t("requests.effort_sent", { name: sent() }) }]} />}</If> },
-  { key: "protocol", get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, width: 84, pills: (row) => [protocolPill(row.protocol)],
-    press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
+  { key: "protocol", get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, width: 64, pills: (row) => [protocolPill(row.protocol)],
+    press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).tip),
     second: (row) => (
-      <If when={converted(row())}><Pills list={[{ ...protocolPill(row().upstream_protocol!), tip: t("requests.converted", { name: protocolPill(row().upstream_protocol!).text }) }]} /></If>
+      <If when={converted(row())}><Pills list={[{ ...protocolPill(row().upstream_protocol!), tip: t("requests.converted", { name: protocolPill(row().upstream_protocol!).tip }) }]} /></If>
     ) },
   { key: "client", get title() { return t("requests.client"); }, width: 124, hidden: true, press: (row) => (row.client ? toggle("client", row.client) : open(row.id)), hint: (row) => (row.client ? only("client", row.client, row.client) : t("requests.see_detail")),
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
