@@ -490,23 +490,34 @@ fn codex_windows(body: &Value) -> Vec<QuotaWindow> {
 }
 
 fn claude_windows(body: &Value) -> Vec<QuotaWindow> {
-    let window = |(name, w): (&String, &Value)| {
+    let window = |label: String, used: &Value, reset: &Value| {
+        Some(QuotaWindow {
+            label,
+            used_permille: quota::permille(used.as_f64()? / 100.0)?,
+            reset_at_ms: reset.as_str().and_then(crate::routing::rules::date_ms).unwrap_or(0),
+            seen_at_ms: now_ms(),
+        })
+    };
+    // Fable 周限额有两种写法：`limits[]` 里的 `weekly_scoped`，和 `seven_day_overage_included`
+    // （照 sub2api 的 ClaudeUsageResponse 和 AxonHub 的 claudecode_usage.go）。两种都在时后者为准。
+    let scoped = body["limits"].as_array().into_iter().flatten().filter_map(|one| {
+        let model = one.pointer("/scope/model/display_name")?.as_str()?;
+        let fable = one["kind"] == "weekly_scoped" && model.trim().eq_ignore_ascii_case("fable");
+        fable.then(|| window(quota::FABLE_WEEK.to_owned(), &one["percent"], &one["resets_at"]))?
+    });
+    // 额外付费的用量也有 `utilization`，但它不是限额窗口。
+    let named = body.as_object().into_iter().flatten().filter(|(name, _)| *name != "extra_usage");
+    let named = named.filter_map(|(name, w)| {
         // 按模型细分的窗口用空格隔开，见 `State::fullest`。
         let label = match name.as_str() {
             "five_hour" => "5h".to_owned(),
             "seven_day" => "7d".to_owned(),
+            "seven_day_overage_included" => quota::FABLE_WEEK.to_owned(),
             other => other.replace("seven_day_", "7d ").replace("five_hour_", "5h ").replace('_', " "),
         };
-        Some(QuotaWindow {
-            label,
-            used_permille: quota::permille(w.get("utilization")?.as_f64()? / 100.0)?,
-            reset_at_ms: w["resets_at"].as_str().and_then(crate::routing::rules::date_ms).unwrap_or(0),
-            seen_at_ms: now_ms(),
-        })
-    };
-    // 额外付费的用量也有 `utilization`，但它不是限额窗口。
-    let limits = body.as_object().into_iter().flatten().filter(|(name, _)| *name != "extra_usage");
-    limits.filter_map(window).collect()
+        window(label, w.get("utilization")?, &w["resets_at"])
+    });
+    scoped.chain(named).collect()
 }
 
 /// 登录成功后存下账号，返回账号编号。

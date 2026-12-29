@@ -249,7 +249,7 @@ fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     Ok(json!({ "id": id, "accounts": report }))
 }
 
-/// 重新探测。失败时什么都不改。登录账号的接口是写死的，没有东西可探测。
+/// 用渠道的 Admin 密钥查这个组织的 API 花费。只有 Anthropic 官方渠道能查。
 pub(super) async fn spend(app: &App, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
@@ -260,6 +260,7 @@ pub(super) async fn spend(app: &App, id: u32) -> Outcome {
     Ok(json!(found))
 }
 
+/// 重新探测。失败时什么都不改。登录账号的接口是写死的，没有东西可探测。
 pub(super) async fn rediscover(app: &Arc<App>, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;

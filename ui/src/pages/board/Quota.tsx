@@ -31,7 +31,7 @@ export function Quota() {
                   <Each of={one().windows.slice(0, 3)} key={(window) => window.label}>
                     {(window) => (
                       <View tooltip={tip(window().now.tip)} class="h-4.5 flex-row items-center gap-2">
-                        <Text class="truncate w-10 text-xs text-muted-foreground">{windowName(window().label)}</Text>
+                        <Text class="truncate w-14 text-xs text-muted-foreground">{windowName(window().label)}</Text>
                         <View class="flex-1"><Level value={window().now.used / 1000} tone={windowTone(window().now.used)} /></View>
                         <Text class={`w-9 text-right text-xs tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(window().now.used)]}`}>{T.percent(window().now.used / 1000)}</Text>
                         <View class="w-11"><If when={window().now.reset > Date.now()}><Mini icon="refresh" text={T.brief(window().now.reset - Date.now())} tip={t("channels.resets", { when: T.until(window().now.reset) })} /></If></View>

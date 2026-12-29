@@ -560,6 +560,7 @@ output_note = "总输出，含推理 Token"
 of_1h = "其中有效期 1 小时 %{n}"
 
 [channels]
+fable_week = "7 天 Fable"
 spend = "API 花费"
 spend_of = "%{about}$%{spent} / $%{credit}"
 spend_only = "已花 %{about}$%{spent}"

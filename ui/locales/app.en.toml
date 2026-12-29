@@ -560,6 +560,7 @@ output_note = "Total output, including reasoning tokens"
 of_1h = "%{n} of it with 1-hour lifetime"
 
 [channels]
+fable_week = "7d Fable"
 spend = "API spend"
 spend_of = "%{about}$%{spent} / $%{credit}"
 spend_only = "Spent %{about}$%{spent}"
