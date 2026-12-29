@@ -569,9 +569,9 @@ function Head(props: { ids: number[] }) {
         <View style={share(FACES_WIDTH, 0)}>{word(t("common.api"))}</View>
         <View style={share(countWidth())}>{word(t(inside ? "common.status" : sites().length ? "channels.groups_or_accounts" : "channels.accounts"))}</View>
         <If when={labels().length}><View class="flex-row" style={{ ...share(gauges(), 0), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <Text class="truncate text-right text-xs text-muted-foreground" style={share(span().gauge, 0)}>{windowName(label())}</Text>}</Each></View></If>
-        <View class="items-end" style={share(span().money)}>{word(t("common.balance"))}</View>
+        <View class="items-end" style={share(span().money)}><If when={!inside || props.ids.some((id) => sharingSite(id) === undefined)}>{word(t("common.balance"))}</If></View>
         <View class="items-end" style={share(span().today)}>{word(t("common.today"))}</View>
-        <If when={span().recent}><View class="items-end" style={share(span().recent)}>{word(t("channels.recent_short"))}</View></If>
+        <If when={span().recent}><View class="items-end" style={share(span().recent)}><If when={!inside}>{word(t("channels.recent_short"))}</If></View></If>
         <View style={{ width: TOOLS }} />
       </If>
     </View>
@@ -761,8 +761,9 @@ export function ChannelList() {
     </>
   );
 }
-/** 一屏最多画几个分组，多的在里面滚。 */
-const MANY = 12;
+/** 一屏最多画几个分组，多的在里面滚。卡片窄屏时费用另占一行，高一些。 */
+const most = () => (stacked() ? 6 : 12);
+const tall = () => (stacked() ? (narrow() ? 137 : 115) : 44);
 /** 站点自己的页里的全部分组，和列表里展开的是同一种行。勾选另算，走的时候把列表里勾着的放回去。 */
 export function SiteGroups(props: { site: Site }) {
   const before = untracked(picked);
@@ -785,8 +786,8 @@ export function SiteGroups(props: { site: Site }) {
         <If when={ids().length} else={<Empty icon="channels" title={t("channels.no_groups")} />}>
           <View {...keys.area}>
             <Head ids={ids()} />
-            <View style={{ height: (stacked() ? 116 : 44) * Math.min(stacked() ? 6 : MANY, ids().length) }}>
-              <Rows {...keys.list} each={rows()} keyExtractor={(row) => row} estimatedItemSize={stacked() ? 116 : 44} accessibilityLabel={t("channels.site_group")} class="flex-1">{(row) => <GroupRow id={Number(row().slice(1))} />}</Rows>
+            <View style={{ height: tall() * Math.min(most(), ids().length) }}>
+              <Rows {...keys.list} each={rows()} keyExtractor={(row) => row} estimatedItemSize={tall()} accessibilityLabel={t("channels.site_group")} class="flex-1">{(row) => <GroupRow id={Number(row().slice(1))} />}</Rows>
             </View>
           </View>
         </If>

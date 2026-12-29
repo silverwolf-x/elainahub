@@ -35,7 +35,7 @@ export function ChannelsTitle() {
     </>
   );
   return (
-    <If when={place().at === "add" ? undefined : one()} else={<If when={site()} else={heading(t(place().at === "add" ? "channels.add_account" : place().at === "new" ? "channels.add" : place().at === "list" || phase() !== "ready" ? "nav.channels" : "channels.missing"))}>{own}</If>}>
+    <If when={place().at === "add" ? undefined : one()} else={<If when={site()} else={heading(t(place().at === "add" ? "channels.add_account" : place().at === "new" ? "channels.add" : place().at === "list" || phase() !== "ready" ? "nav.channels" : "channels.missing"))}>{(site) => own(site)}</If>}>
       {(channel) => {
         const site = () => groupOf().get(channel().id)?.site.name;
         return (
