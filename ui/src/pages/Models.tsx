@@ -5,7 +5,6 @@ import { Jump } from "../shell/Jump";
 import { toRequests } from "../shell/routes";
 import * as T from "../text";
 import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, keepOffset, Label, Mini, modelBrand, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
-import { SIZE } from "../ui/tokens";
 import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
@@ -159,7 +158,7 @@ function ModelRow(props: { name: string }) {
           {box()}{title()}
           <View class="items-center" style={share(COLS.caps, 0)}><Caps about={one().about} /></View>
           {limit(one().about?.context)}{limit(one().about?.output)}
-          <If when={!unpriced(one())} else={<View class="items-end" style={share(COLS.price * 3 + GAP * 2, 3)}><View class={SIZE.pillHangEnd}>{none()}</View></View>}>
+          <If when={!unpriced(one())} else={<View class="items-end" style={share(COLS.price * 3 + GAP * 2, 3)}>{none()}</View>}>
             {price1("in")}{cache()}{price1("out")}
           </If>
           <View style={share(COLS.channels)}><Jump label={from()} query={{ model: one().official }} class="items-end"><Text class={`text-right text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`}>{ids().length ? String(ids().length) : "–"}</Text></Jump></View>
@@ -169,7 +168,7 @@ function ModelRow(props: { name: string }) {
         <View class={`gap-1 border-b border-line px-4 py-2 ${FOCUS} ${paint()}`}>
           <View class="flex-row items-center gap-3">{box()}{title()}{requests()}{enable()}</View>
           <View class="h-5 flex-row items-center gap-3 pl-7">
-            <If when={!unpriced(one())} else={<View class={SIZE.pillHangStart}>{none()}</View>}><Mini icon="input" text={price() ? `$${price()!.in}` : "–"} tip={t("common.input")} /><Mini icon="output" text={price() ? `$${price()!.out}` : "–"} tip={t("common.output")} /></If>
+            <If when={!unpriced(one())} else={none()}><Mini icon="input" text={price() ? `$${price()!.in}` : "–"} tip={t("common.input")} /><Mini icon="output" text={price() ? `$${price()!.out}` : "–"} tip={t("common.output")} /></If>
             <Mini icon="quota" text={sizeOf(one().about?.context)} tip={t("models.context")} /><Jump label={from()} query={{ model: one().official }}><Mini icon="channels" text={String(ids().length)} tip={from()} /></Jump>
           </View>
         </View>

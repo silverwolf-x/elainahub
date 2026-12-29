@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
+use crate::accounts::KeyCheck;
 use crate::config::{Channel, private_url};
 use crate::forward::compact;
 use crate::forward::relay::Log;
 use crate::forward::upstream::HttpClient;
 use crate::now_ms;
+use crate::routing::rules;
 use crate::said::{self, Said};
 use crate::store::ledger::{self, Payer};
 use crate::store::parse::usage_of;
@@ -188,8 +190,6 @@ const LIST_WAIT: Duration = Duration::from_secs(1);
 const ENDPOINT_SUFFIXES: [&str; 6] =
     ["/chat/completions", "/completions", "/responses", "/messages", "/embeddings", "/models"];
 const VERSION_SUFFIXES: [&str; 2] = ["/v1", "/v1beta"];
-const STATUS_RULES: [(u16, Verdict); 4] =
-    [(401, Verdict::BadKey), (404, Verdict::No), (405, Verdict::No), (501, Verdict::No)];
 const REQUIRED_FIELDS: [&str; 5] = ["model", "messages", "input", "contents", "max_tokens"];
 const NON_CHAT_MARKS: [&str; 10] =
     ["embed", "image", "dall-e", "tts", "whisper", "rerank", "moderation", "audio", "realtime", "transcribe"];
@@ -198,7 +198,7 @@ const NON_CHAT_MARKS: [&str; 10] =
 pub enum Verdict {
     Yes,
     No,
-    BadKey,
+    BadKey(u16),
     Unsure,
 }
 
@@ -207,10 +207,10 @@ fn is_html(content_type: &str, body: &[u8]) -> bool {
 }
 
 pub fn classify(status: u16, content_type: &str, body: &[u8]) -> Verdict {
-    if let Some(&(_, verdict)) = STATUS_RULES.iter().find(|rule| rule.0 == status) {
-        return verdict;
+    if rules::bad_key(status, body) {
+        return Verdict::BadKey(status);
     }
-    if is_html(content_type, body) {
+    if matches!(status, 404 | 405 | 501) || is_html(content_type, body) {
         return Verdict::No;
     }
     if matches!(status, 400 | 422) && serde_json::from_slice::<Value>(body).is_ok() {
@@ -446,7 +446,7 @@ struct ModelList {
     flaky: Option<Said>,
     /// 几个地址各回了什么。
     said: Vec<Said>,
-    rejected: bool,
+    rejected: Option<u16>,
     responded: bool,
 }
 
@@ -469,7 +469,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         problem: None,
         flaky: None,
         said: Vec::new(),
-        rejected: false,
+        rejected: None,
         responded: false,
     };
     let mut v1 = pin!(exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None));
@@ -507,7 +507,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         let problem = match sent {
             Ok(reply) => {
                 out.responded = true;
-                out.rejected |= reply.status == 401;
+                if rules::bad_key(reply.status, &reply.body) {
+                    out.rejected = Some(reply.status);
+                }
                 forbidden |= reply.status == 403;
                 flaky = matches!(reply.status, 408 | 429 | 500 | 502..=599);
                 if let Some(models) = parsed {
@@ -543,7 +545,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         }
     }
     // 密钥不对或没有权限，再试也一样。
-    if forbidden || out.rejected {
+    if forbidden || out.rejected.is_some() {
         out.flaky = None;
     }
     match unreachable {
@@ -700,7 +702,7 @@ async fn probe(
                     let verdict = classify(reply.status, &reply.content_type, &reply.body);
                     let note = match verdict {
                         Verdict::Yes => Said::new("detect.checked"),
-                        Verdict::BadKey => Said::new("detect.key_refused"),
+                        Verdict::BadKey(_) => Said::new("detect.key_refused"),
                         Verdict::No | Verdict::Unsure => reply.describe(key),
                     };
                     (Candidate { prefix, verdict, note, said: Some(reply.brief()) }, true)
@@ -872,8 +874,9 @@ async fn generate(
 struct Resolved {
     endpoint: Endpoint,
     asked: Option<Asked>,
-    /// 没确认下来只因为试发回了 401 或 403。
+    /// 没确认下来只因为试发时凭据被拒或缺少权限。
     denied: bool,
+    rejected: Option<u16>,
 }
 
 async fn resolve(
@@ -888,6 +891,7 @@ async fn resolve(
         endpoint: Endpoint { protocol, status, prefix: prefix.to_owned(), reason, manual: false },
         asked,
         denied: false,
+        rejected: None,
     };
     if let Some(c) = probed.candidates.iter().find(|c| c.verdict == Verdict::Yes) {
         return done(Availability::Yes, &c.prefix, c.note.clone(), None);
@@ -895,6 +899,7 @@ async fn resolve(
     let mut unknown: Option<(&str, Said)> = None;
     let mut refused: Option<(&str, Said)> = None;
     let mut denied: Option<(&str, Said)> = None;
+    let mut rejected = None;
     for candidate in &probed.candidates {
         let prefix = candidate.prefix.as_str();
         if candidate.verdict != Verdict::Unsure {
@@ -911,10 +916,14 @@ async fn resolve(
                 return done(Availability::Yes, prefix, reason, Some(asked));
             }
             // 密钥、余额和限流的问题说明不了支不支持这个协议。
+            Ok(reply) if rules::bad_key(reply.status, &reply.body) => {
+                rejected = Some(reply.status);
+                denied.get_or_insert((prefix, reply.describe(key)));
+            }
             Ok(reply) if (200..500).contains(&reply.status) && !matches!(reply.status, 401..=403 | 408 | 429) => {
                 refused.get_or_insert((prefix, reply.describe(key)));
             }
-            Ok(reply) if matches!(reply.status, 401 | 403) => {
+            Ok(reply) if reply.status == 403 => {
                 denied.get_or_insert((prefix, reply.describe(key)));
             }
             Ok(reply) => {
@@ -926,10 +935,10 @@ async fn resolve(
         }
     }
     if let Some((prefix, reason)) = unknown {
-        return done(Availability::Unknown, prefix, reason, None);
+        return Resolved { rejected, ..done(Availability::Unknown, prefix, reason, None) };
     }
     if let Some((prefix, reason)) = denied {
-        return Resolved { denied: true, ..done(Availability::Unknown, prefix, reason, None) };
+        return Resolved { denied: true, rejected, ..done(Availability::Unknown, prefix, reason, None) };
     }
     if let Some((prefix, reason)) = refused {
         return done(Availability::No, prefix, reason, None);
@@ -942,7 +951,7 @@ async fn resolve(
 
 /// 读一次余额，写成一句话。查不到时写原因。
 async fn balance_quota(client: &HttpClient, base: &str, key: &str) -> Vec<Said> {
-    let found = crate::accounts::balance::left(client, base, key, "").await;
+    let (found, _) = crate::accounts::balance::left(client, base, key, "").await;
     vec![match (found.error, found.left) {
         (Some(error), _) => Said::new("balance.unread").with("why", error),
         (None, Some(left)) => {
@@ -992,6 +1001,8 @@ pub(crate) async fn discover(
         return Err(Broken::fixed(Fault::Key, Said::new("login.key_chars")));
     }
 
+    let started_ms = now_ms();
+    let record = |result| payer.app.pool.probed(payer, base_url, key, result, started_ms);
     let list = list_models(client, &base, key).await?;
     let models = &list.models;
     let price = |model: &str| payer.price(model);
@@ -1021,10 +1032,22 @@ pub(crate) async fn discover(
     let mut resolved = [r_chat, r_responses, r_messages, r_gemini];
 
     // One endpoint refusing the key is not proof the key is wrong: gateways differ in which header they read.
-    let key_refused = list.rejected || probes.iter().any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
+    let key_refused = list.rejected.or_else(|| resolved.iter().find_map(|r| r.rejected)).or_else(|| {
+        probes.iter().flat_map(|p| &p.candidates).find_map(|c| match c.verdict {
+            Verdict::BadKey(status) => Some(status),
+            _ => None,
+        })
+    });
     let confirmed = resolved.iter().any(|r| r.endpoint.status == Availability::Yes);
-    if key_refused && !confirmed {
-        return Err(Broken::fixed(Fault::Key, Said::new("detect.key_invalid")));
+    if let Some(status) = key_refused.filter(|_| !confirmed) {
+        record(KeyCheck::Rejected);
+        let why = if status == 401 { "detect.key_invalid" } else { "login.key_invalid" };
+        return Err(Broken::fixed(Fault::Key, Said::new(why)));
+    }
+    // 空请求报缺字段只证明地址可用。有可试发的模型时只认实际试发成功。
+    let accepted = resolved.iter().any(|r| r.asked.is_some());
+    if accepted {
+        record(KeyCheck::Accepted);
     }
     // 没有模型就没有试发过，再试不花钱。
     let flaky = || {
@@ -1035,7 +1058,7 @@ pub(crate) async fn discover(
     if !confirmed && let Some(broken) = flaky() {
         return Err(broken);
     }
-    // 同一把密钥别的接口能用，这个却回 401、403：这把密钥用不了这个接口。
+    // 同一把密钥别的接口能用，这个却拒绝：这把密钥用不了这个接口。
     if confirmed {
         for r in resolved.iter_mut().filter(|r| r.denied) {
             r.endpoint.status = Availability::No;
@@ -1101,8 +1124,15 @@ pub(crate) async fn discover(
         };
         let failed = match asked.map(|asked| asked.sent) {
             Some(Ok(reply)) if reply.ok() => {
+                if !accepted {
+                    record(KeyCheck::Accepted);
+                }
                 latency_ms = Some(reply.latency_ms);
                 None
+            }
+            Some(Ok(reply)) if !accepted && rules::bad_key(reply.status, &reply.body) => {
+                record(KeyCheck::Rejected);
+                Some(reply.describe(key))
             }
             Some(Ok(reply)) => Some(reply.describe(key)),
             Some(Err(failure)) => Some(failure.message),
@@ -1121,6 +1151,9 @@ pub(crate) async fn discover(
         }
     }
 
+    if chat.is_none() && list.problem.is_none() && key_refused.is_none() {
+        record(KeyCheck::Accepted);
+    }
     let vendor = vendor(&host, models).to_owned();
     Ok(Discovery {
         base_url: base,

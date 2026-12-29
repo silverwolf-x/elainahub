@@ -390,7 +390,7 @@ impl Route {
         }
     }
 
-    /// 现在能不能用它。`guess` 时越过猜测的冷却。
+    /// 现在能不能用它。`guess` 时只越过 R31 以外的推算冷却。
     fn skip<C: Fn(Protocol) -> bool>(&self, ask: &Ask<'_, C>, lane: &Lane, seat: &Seat, guess: bool) -> Option<Skip> {
         let (req, now_ms) = (ask.req, ask.now_ms);
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
@@ -412,7 +412,7 @@ impl Route {
                 return Some(Skip::Never(CLOSED));
             }
         }
-        let holds = |b: &Block| b.sure || !guess;
+        let holds = |b: &Block| !guess || b.required();
         if let Some(block) = seat.gate.blocked(&job, now_ms).filter(holds) {
             return Some(Skip::Gate(block));
         }

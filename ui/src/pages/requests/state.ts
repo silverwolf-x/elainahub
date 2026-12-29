@@ -111,12 +111,13 @@ export const rows = computed(() => { const top = mark(); return top === null ? m
 /** 翻到后面时，钉住以后又来了几条。key 是哪组条件下数的。 */
 const fresh = signal({ key: "", n: 0 });
 export const waiting = () => (at() > 1 ? (fresh().key === filtered() ? fresh().n : 0) : merged().length - rows().length);
-export const top = signal(0);
-/** 放开停住的行，回到最上面。暂停了自动刷新的，换成新的以后接着停。 */
-function release() {
+/** 表格该滚到哪，每次换一个新的。 */
+export const jump = signal({ y: 0 });
+/** 放开停住的行，回到最上面，或者上次滚到的地方。暂停了自动刷新的，换成新的以后接着停。 */
+function release(y = 0) {
   mark.set(null);
   if ((!auto() || inside()) && newest() && at() === 1) mark.set(merged()[0]?.id ?? null);
-  top.update((n) => n + 1);
+  jump.set({ y });
 }
 /** 看新来的：在后面就回第 1 页，在第 1 页就放开停住的行。 */
 export const showNew = () => (at() > 1 ? change({}) : release());
@@ -147,8 +148,8 @@ function clamp() {
 }
 
 let turn = 0;
-/** 条件或页变了：重新取这一页。旧的行留着，取到了再换。 */
-export async function reload() {
+/** 条件或页变了：重新取这一页。旧的行留着，取到了再换，然后滚到 y。 */
+export async function reload(y = 0) {
   const mine = ++turn;
   if (phase() === "failed") phase.set("loading");
   busy.set(true);
@@ -160,7 +161,7 @@ export async function reload() {
     if (latest.length) edge = latest[0].id;
     if (lost) return latest.length ? setQuery({ ...query(), upto: String(edge) }, "replace") : change({}, "replace");
     batch(() => { all.set(items); phase.set("ready"); busy.set(false); });
-    release();
+    release(y);
     clamp();
   } catch (error) {
     if (mine !== turn) return;

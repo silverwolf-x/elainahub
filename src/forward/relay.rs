@@ -233,7 +233,7 @@ impl Log {
                 decision.next,
                 Next::Stop | Next::SameOnce | Next::StripOnce | Next::RefreshOnce | Next::CompactOnce
             );
-        let guessed = decision.scope != Scope::None && decision.until_ms.is_none();
+        let guessed = decision.rule != 31 && decision.scope != Scope::None && decision.until_ms.is_none();
         let enough = guessed && self.guesses >= MAX_GUESSES;
         if harmless || enough {
             return;

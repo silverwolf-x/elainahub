@@ -4,7 +4,6 @@ import { type Account, accountAction, type Channel, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, pageWidth, Pill, SearchField, Select, Switch, toast } from "../../ui";
-import { SIZE } from "../../ui/tokens";
 import { accountMenu, canRefresh, noLimits, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
 import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
@@ -58,7 +57,7 @@ const Kind = (props: { account: Account }) => (
   <View class="w-full min-w-0">
     <View class="h-5 flex-row items-center"><Label text={T.KIND[props.account.kind]} /></View>
     <If when={props.account.plan} else={<If when={props.account.label && props.account.key_tail}><View class="h-5 flex-row items-center"><Label size="xs" mono tone="muted" text={`…${props.account.key_tail}`} /></View></If>}>
-      <View class={`h-5 flex-row items-center gap-1.5 ${SIZE.pillHangStart}`}><Plan account={props.account} /></View>
+      <View class="h-5 flex-row items-center gap-1.5"><Plan account={props.account} /></View>
     </If>
   </View>
 );
@@ -146,9 +145,7 @@ export function Accounts(props: { channel: Channel }) {
     { key: "act", get title() { return t("channels.actions"); }, get width() { return T.wide(126, 118); }, share: 0, whole: true, align: "end", cell: (row) => <Actions channel={props.channel} account={row()} /> },
   ];
   /** 一个账号都没有额度和余额时没有额度列，列设置里也不列。 */
-  const metered = computed(() => list().some((one) => one.plan_quota || one.windows.length || (one.balance && !one.balance.error && (sharingSite(props.channel.id) === undefined || (one.balance.rate ?? 1) !== 1))));
-  // 列的数组不换，表格就不重画格子。不然账号状态一变，开着的菜单就没了。
-  const usable = computed(() => (metered() ? columns : columns.filter((one) => one.key !== "usage")));
+  const usable = () => (list().some((one) => one.plan_quota || one.windows.length || (one.balance && !one.balance.error && (sharingSite(props.channel.id) === undefined || (one.balance.rate ?? 1) !== 1))) ? columns : columns.filter((one) => one.key !== "usage"));
   /** 默认的列放不下就画卡片，不然开关和操作会被切掉。用户自己多开的列不算，那时横着滚。 */
   const cards = computed(() => usable().reduce((sum, one) => sum + (one.hidden ? 0 : one.width), 2) > pageWidth());
   const card = (row: () => Account) => (
