@@ -256,27 +256,12 @@ impl Route {
         Route { from, lanes, freed: pool.freed(), sticky: pool.sticky().clone(), keep, nearly }
     }
 
-    /// 候选数。
-    pub fn len(&self) -> usize {
-        self.lanes.iter().map(|lane| lane.seats.len()).sum()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.lanes.is_empty()
     }
 
-    /// 上游名字要看请求的强度：选之前得先扫到它。
-    pub fn by_effort(&self) -> bool {
-        self.lanes.iter().any(|lane| !lane.variants.is_empty())
-    }
-
     fn mixed(&self) -> bool {
         self.lanes.iter().flat_map(|lane| lane.seats.iter()).any(|seat| seat.protocol != self.from)
-    }
-
-    /// 要不要知道是哪个会话：有渠道会固定账号，而且不止一个候选。
-    pub fn sticky(&self) -> bool {
-        self.keep != 0 && self.len() > 1 && self.lanes.iter().any(|lane| lane.channel.sticky)
     }
 
     /// 选下一个没试过的候选。`tried` 是试过的 `Pick::slot`。没有可用的就返回最早恢复时间，0 表示不知道。

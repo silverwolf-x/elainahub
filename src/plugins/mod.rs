@@ -397,7 +397,6 @@ pub struct Plugins {
     head: Vec<Arc<Instance>>,
     record: Vec<Arc<Instance>>,
     converters: Vec<(Protocol, Protocol, Arc<Instance>)>,
-    needs_body: bool,
     keeps_body: bool,
 }
 
@@ -917,11 +916,6 @@ impl Plugins {
         all
     }
 
-    /// 有启用的插件要在选路前读完整的请求正文，转发要先收完再选路。
-    pub fn needs_body(&self) -> bool {
-        self.needs_body
-    }
-
     /// 有启用的插件要记录失败请求的正文，转发要把正文留到能判定成败为止。
     pub fn keeps_body(&self) -> bool {
         self.keeps_body
@@ -941,7 +935,6 @@ impl Plugins {
         };
         let request = using(hook::REQUEST);
         let record = using(hook::RECORD);
-        self.needs_body = request.iter().any(|p| p.manifest.needs_body());
         self.keeps_body = record.iter().any(|p| p.manifest.needs_body());
         self.pick = using(hook::PICK);
         self.outbound = using(hook::OUTBOUND);

@@ -21,7 +21,6 @@ use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
 use crate::forward::proxy::{PLAIN_BUDGET, generates};
-use crate::forward::scan::Scan;
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
@@ -128,11 +127,9 @@ impl Log {
         self.live.as_ref().map_or(AccountKind::ApiKey, |live| live.pick.account.kind)
     }
 
-    /// 是不是一次压缩。正文可能在选完候选之后才收完，所以现看。
+    /// 是不是一次压缩。
     pub(crate) fn compacts(&self) -> Option<CompactKind> {
-        let req = &self.record.as_deref()?.req;
-        let late = self.upload.as_ref().filter(|upload| !req.complete && upload.complete());
-        late.and_then(|upload| upload.scan(Scan::compaction)).or(req.facts.compact)
+        self.record.as_deref()?.req.facts.compact
     }
 
     /// 提交前就失败时，把请求正文留给要它的插件。
@@ -257,7 +254,7 @@ impl Drop for Log {
         self.app.flights.end(self.flight.id);
         let Some(mut record) = self.record.take() else { return };
         record.duration_ms = millis(self.start);
-        let last = Submission { app: self.app.clone(), record: Some(record), upload: self.upload.take() };
+        let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。
         if let Ok(runtime) = Handle::try_current() {
             runtime.spawn(async move { drop(last) });
@@ -269,18 +266,11 @@ impl Drop for Log {
 struct Submission {
     app: Arc<App>,
     record: Option<Box<RequestRecord>>,
-    upload: Option<Arc<Upload>>,
 }
 
 impl Drop for Submission {
     fn drop(&mut self) {
         let Some(mut record) = self.record.take() else { return };
-        if let Some(upload) = &self.upload
-            && !record.req.complete
-            && upload.complete()
-        {
-            super::proxy::note(&mut record.req, upload, &self.app);
-        }
         // 切片会拖住整个读缓冲，排队之前换成自己的内存。
         for kept in record.tries.iter_mut().flat_map(|t| &mut t.events) {
             *kept = Bytes::copy_from_slice(kept);

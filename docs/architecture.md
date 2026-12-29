@@ -116,7 +116,7 @@ tests/          公开接口测试
 ## 9. 一次请求怎么走
 
 1. `server.rs` 查路径、`Host`、`Origin` 和客户端密钥，把全部凭据从请求头里移出。
-2. `upload.rs` 边收边用 `scan.rs` 扫描，读到 `model` 就可以选账号并开始发送。
+2. `upload.rs` 收完整个请求体（边收边用 `scan.rs` 扫描），然后才选账号和发送。最长收 600 秒，超时回 408；重试的总时限从收完算起。
 3. 插件 `request`，然后 `route.rs` 选账号，插件 `pick`、`outbound`。
 4. 同协议只替换要改的字段；否则调用转换插件。
 5. 失败按 10.5 判定，决定换谁或停止。
@@ -126,7 +126,13 @@ tests/          公开接口测试
 
 ### 9.1 请求体
 
-不建 JSON 树，只找要改的字节区间。已收到的块按引用计数保留到提交，换账号时重放。时间 O(请求体)。
+不建 JSON 树，只找要改的字节区间。收到的块按引用计数保留到提交，换账号时重放。时间和空间 O(请求体)。
+
+选路前收完，和 AxonHub（`llm/httpclient/utils.go`）、sub2api（`ReadRequestBodyWithPrealloc`）一样。`stream`、会话、强度、是否压缩都可能写在正文末尾；只看到 `model` 就往下走，会拿没收完的结果做判断（流式请求曾被当成非流式）。代价只是客户端传得慢时晚一点开始转发，本机和局域网上传几乎没有差别。
+
+写明长度的请求体一开始就占满全进程的内存额度（单个最多 64 MiB，合计 128 MiB），分块编码的收多少占多少。一直不发数据的连接占到超时或断开为止，两个声明 64 MiB 的这种连接会让别的请求收到 429。另有 120 秒空闲超时（每收到一块重新计时，超时回 408），占着的额度随之归还。照 sub2api 的默认值（`request_body_read_timeout_seconds` 120）；AxonHub 只有默认不开的整段 `read_timeout`。要它是因为额度是全进程共用的，停住的连接不能占满 600 秒。
+
+发给 Codex 登录账号、这次只能走 HTTP（渠道没开 WebSocket、握手失败、冷却中、被关闭帧退回）而正文带 `previous_response_id` 时，回 400，`code` 是 `previous_response_not_found`。AxonHub（`llm/transformer/openai/codex/outbound.go`）删掉这个字段照发；我们不删，因为客户端可能只发了新增内容，删了会答非所问还照样扣费。WebSocket 续接原样发。
 
 ### 9.2 提交点
 
