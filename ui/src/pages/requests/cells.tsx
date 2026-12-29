@@ -114,17 +114,17 @@ export const columns: Column<Row>[] = [
     // 有报错只写报错。没有就是：推理强度、服务层级、压缩三个药丸，再是上游模型名。药丸不截断，放不下的整个不画；后面的字才截断。
     second: (row) => (
       <If when={row().error} else={
-        <View class="w-full min-w-0 flex-row items-center gap-1.5">
+        <View class="w-full min-w-0 flex-row items-center gap-1.5 overflow-hidden">
           <If when={effortOf(row()) || tierOf(row()) || row().compact}>
-            {/* 高度只够一行，放不下的药丸折到看不见的下一行，不会剩半个。 */}
+            {/* 高度只够一行，放不下的折到看不见的下一行，不会剩半个。 */}
             <View class="h-4.5 max-w-full shrink-0 flex-row flex-wrap gap-x-1 overflow-hidden">
               <If when={effortOf(row())}>{(effort) => <Tap label={only("effort", row().effort || "unset", row().effort || t("requests.unset"))} onPress={() => toggle("effort", row().effort || "unset")}><Pill {...effort()} /></Tap>}</If>
               {/* 这里只写实际的层级，请求的在悬停里。 */}
               <If when={tierOf(row())}>{(tier) => <Pill {...tier()} text={tier().text.split(" → ").at(-1)!} />}</If>
               <If when={row().compact}><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(row())}`} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></If>
+              <If when={row().compact?.after}>{(after) => <View class="shrink-0"><Label size="xs" tone="muted" text={`→ ${T.tokens(after())}`} tip={compactLine(row())} /></View>}</If>
             </View>
           </If>
-          <If when={row().compact?.after}>{(after) => <Label size="xs" tone="muted" text={`→ ${T.tokens(after())}`} tip={compactLine(row())} />}</If>
           <If when={renamed(row())}>{(name) => <Tap label={only("model", name(), name())} onPress={() => toggle("model", name())}><Label size="xs" tone="yellow" text={name()} /></Tap>}</If>
         </View>
       }>
@@ -152,7 +152,7 @@ export const columns: Column<Row>[] = [
     // 进行中的还没有用量，写收到了多少。
     cell: (row) => <If when={row().flying && row().bytes ? `${Math.ceil(row().bytes! / 1024)} KB` : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(size) => <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />}</If>,
     second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
-  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, get width() { return T.wide(68, 75); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <Partial row={row()} /> },
+  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, get width() { return T.wide(70, 75); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <Partial row={row()} /> },
   { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, get width() { return T.wide(76, 56); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
     amount: { kind: "time", digits: 1, tone: (row) => T.level.first(row.ttft_ms), value: (row) => row.ttft_ms } },
   { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get width() { return T.wide(80, 86); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
