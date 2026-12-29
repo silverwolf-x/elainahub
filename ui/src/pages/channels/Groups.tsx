@@ -310,7 +310,7 @@ export function Groups(props: { site: Site }) {
           <Batch />
         </If>
       </View>
-      <ChannelsDrawer ids={list().map((one) => one.id)} open={setting()} onClose={() => setting.set(false)} />
+      <ChannelsDrawer site={props.site.name} ids={list().map((one) => one.id)} open={setting()} onClose={() => setting.set(false)} />
     </>
   );
 }
