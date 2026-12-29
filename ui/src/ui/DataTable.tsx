@@ -73,8 +73,6 @@ export function DataTable<T extends { id: string | number }>(props: {
   twoLines?: boolean;
   /** 一行多高，不给就按几行字算。 */
   rowHeight?: number;
-  /** 这一行上方画一条细线。线浮在行里，不改行高。 */
-  ruled?: (row: T) => boolean;
   /** 离顶上多远。 */
   onOffset?: (offset: number) => void;
   /** 变了就回到最上面。 */
@@ -167,7 +165,6 @@ export function DataTable<T extends { id: string | number }>(props: {
             <If when={one.press} else={<View class={box}>{lines(one)}</View>}>
               <Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{lines(one)}</Tap>
             </If>
-            <If when={props.ruled?.(row())}><View class="absolute inset-x-0 top-0 h-px bg-edge" /></If>
           </View>
         );
       },

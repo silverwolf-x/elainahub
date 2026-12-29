@@ -4,17 +4,17 @@ import { firstOf, getState, getValues, listen, online, rateOf } from "../api";
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
-import { Bar, Button, Client, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, Icon, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, transportPill } from "../ui";
+import { Bar, Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, transportPill } from "../ui";
 import { Cached, card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
-import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, KINDS, leaveSession, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, session, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
+import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
-const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); } };
+const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); }, get session() { return t("requests.session"); } };
 /** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。没有按钮的条件筛上后显示成标签。 */
 const PICKS = ["channel", "model", "account", "result", "protocol", "transport", "effort", "key", "client"] as const;
-const TAGS = ["class", "unpriced"] as const;
+const TAGS = ["class", "unpriced", "session"] as const;
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", get text() { return t("requests.unset"); } }],
   protocol: (["chat", "responses", "messages", "gemini"] as const).map((value) => ({ value, text: protocolName(value) })),
@@ -41,6 +41,7 @@ async function learnOptions() {
 }
 /** 正在筛的那个可能已经删了，名字从手上的请求里找。 */
 function gone(kind: Kind, value: string) {
+  if (kind === "session") return short(value);
   const row = all()[0];
   if (kind === "channel") return row?.channel || t("common.deleted_channel");
   return kind === "account" ? row?.account || t("common.deleted_account") : value;
@@ -76,7 +77,7 @@ function numbers(): StatItem[] {
   const rate = usage ? rateOf(usage) : null;
   const first = now && firstOf(now);
   return [
-    { key: "count", label: session() ? t("requests.turns") : t("nav.requests"), icon: "requests", ...(now ? { value: T.count(now.count) } : none), note: now?.failed ? <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(now.failed)} tip={t("common.failed_n", { n: now.failed })} /></Tap> : undefined },
+    { key: "count", label: t("nav.requests"), icon: "requests", ...(now ? { value: T.count(now.count) } : none), note: now?.failed ? <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(now.failed)} tip={t("common.failed_n", { n: now.failed })} /></Tap> : undefined },
     { key: "cost", label: t("common.cost"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
       note: (
         <>
@@ -90,18 +91,6 @@ function numbers(): StatItem[] {
     { key: "rate", label: t("common.cache_rate"), icon: "cache", tip: T.bands("cache"), ...(rate === null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: rate === null ? undefined : <Bar label={t("common.cache_rate")} value={rate} tone={T.level.cache(rate)} /> },
     { key: "first", label: t("common.ttft"), icon: "firstToken", tip: T.bands("first"), ...seconds(first ?? null), ...(first ? { tone: T.level.first(first) } : {}), note: now?.count ? <Mini icon="duration" text={T.duration(now.duration_sum_ms / now.count)} tip={t("requests.avg_time")} /> : undefined },
   ];
-}
-function Talk() {
-  const lasting = () => { const now = totals(); return now?.first_ms && now.last_ms ? T.lasted(now.last_ms - now.first_ms) : "–"; };
-  return (
-    <View class="min-h-8 flex-row flex-wrap items-center gap-x-4 gap-y-1">
-      <View class="flex-row items-center gap-1.5"><Icon name="sessions" tone="muted" /><Label strong text={t("requests.session_n", { id: short(session() ?? "") })} /></View>
-      <If when={all()[0]?.client}>{(name) => <Client name={name()} />}</If>
-      <Label tone="muted" text={t("requests.started", { time: totals()?.first_ms ? T.clock(totals()!.first_ms!) : "–" })} /><Label tone="muted" text={t("requests.lasted", { time: lasting() })} />
-      <If when={totals()?.account_changes} else={<Label tone="muted" text={t("requests.same_account")} />}>{(times) => <StateMark icon="warn" tone="yellow" text={t("requests.switched", { n: times() })} />}</If>
-      <View class="flex-1" /><Button size="sm" icon="close" text={t("requests.see_all")} onPress={leaveSession} /><If when={!narrow()}><ColumnPicker layout={layout} columns={columns} /></If>
-    </View>
-  );
 }
 /** 一个按钮。结果和状态码合成“状态”，值前面带上是哪一组。 */
 function Pick(props: { kind: (typeof PICKS)[number]; class?: string }) {
@@ -130,16 +119,6 @@ const Chosen = (props: { kinds: readonly Kind[] }) => (
   <Each of={props.kinds.filter((kind) => query()[kind])} key={(kind) => kind}>{(kind) => <FilterTag name={NAMES[kind()]} value={nameOf(kind())} onRemove={() => pick(kind(), "")} />}</Each>
 );
 const Clear = () => <If when={active().length || query().q}><Button size="sm" variant="ghost" text={t("common.clear_filters")} onPress={clear} /></If>;
-/** 看一场对话时没有筛选栏，正在用的条件单独排一行。 */
-const Tags = () => (
-  <If when={active().length || query().q}>
-    <View class="flex-row flex-wrap items-center gap-1.5">
-      <If when={query().q}>{(q) => <FilterTag name={t("common.search")} value={q()} onRemove={() => change({ q: "" })} />}</If>
-      <Chosen kinds={KINDS} />
-      <Clear />
-    </View>
-  </If>
-);
 function Filters() {
   return (
     <View class="flex-row items-start gap-2">
@@ -161,10 +140,10 @@ function Filters() {
   );
 }
 function Blank() {
-  const wider = () => <If when={!session() && range() !== "all"}><Button variant="primary" text={t("requests.all_time")} onPress={() => pickRange("all")} /></If>;
+  const wider = () => <If when={range() !== "all"}><Button variant="primary" text={t("requests.all_time")} onPress={() => pickRange("all")} /></If>;
   return (
     <If when={phase() === "ready"} else={<Empty icon="spin" title={t("requests.loading")} />}>
-      <If when={active().length || query().q} else={<Empty icon="requests" title={session() ? t("requests.empty_session") : t("common.no_requests_in_range")}>{wider()}</Empty>}><Empty title={t("requests.no_match")}><View class="flex-row items-center gap-2">{wider()}<Button text={t("common.clear_filters")} onPress={clear} /></View></Empty></If>
+      <If when={active().length || query().q} else={<Empty icon="requests" title={t("common.no_requests_in_range")}>{wider()}</Empty>}><Empty title={t("requests.no_match")}><View class="flex-row items-center gap-2">{wider()}<Button text={t("common.clear_filters")} onPress={clear} /></View></Empty></If>
     </If>
   );
 }
@@ -198,11 +177,11 @@ export function Requests() {
       <If when={narrow()}><Range /></If>
       <If when={tight() ? stretch() : ""}>{(text) => <Label size="xs" tone="muted" text={text()} />}</If>
       <Stats columns={narrow() ? 3 : statColumns()} items={numbers()} />
-      <If when={session()} else={<Filters />}><Talk /><Tags /></If>
+      <Filters />
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
         <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>
-        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
+        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} empty={<Blank />} />
         </View>
         <Foot />
       </View>

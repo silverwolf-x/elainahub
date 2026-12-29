@@ -1,9 +1,9 @@
 import { t } from "nsh/i18n";
-import { computed, type JSX, View, windowSize } from "nsh";
+import { type JSX, View, windowSize } from "nsh";
 import { inputOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, Pill, type PillSpec, protocolPill, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
-import { at, type Kind, newest, open, opened, openSession, query, rows, session, size, toggle, totals } from "./state";
+import { type Kind, open, opened, query, toggle } from "./state";
 
 export function speedOf(row: Row) {
   // 和网关的小时汇总一个算法：非流式的首个 Token 和整段一起到，按总用时算。
@@ -30,6 +30,7 @@ export const when = (at: number) => (at >= new Date().setHours(0, 0, 0, 0) ? T.c
 export const only = (kind: Kind, value: string, name: string) => t(query()[kind] === value ? "requests.unfilter" : "requests.filter", { name });
 
 export const compactSize = (row: Row) => (row.compact ? `${T.tokens(row.compact.before)} → ${row.compact.after == null ? t("requests.summary", { n: T.tokens(row.compact.out) }) : T.tokens(row.compact.after)}` : "");
+
 export const compactLine = (row: Row) => t("requests.compacted_here", { size: compactSize(row).replace(" → ", "→") });
 
 /** 说得清结果的状态码。回到一半才断的是 200，写结果。 */
@@ -113,13 +114,6 @@ export function tierOf(row: Row): PillSpec | undefined {
   const tip = t("common.pair", { name: t("requests.tier"), value: last });
   return { text: asked && used && asked !== used ? `${asked} → ${used}` : last, tone: PLAIN.includes(last) || last === "flex" ? undefined : "yellow", tip: used ? tip : `${tip}\n${t("requests.tier_unsaid")}` };
 }
-/** 第几轮、和上一轮是不是换了账号。只有看一场对话、新的在前时才算得准。O(行数)。 */
-const rounds = computed(() => {
-  const out = new Map<number, { n: number; moved: boolean }>();
-  const count = totals()?.count;
-  if (session() && newest() && count !== undefined) rows().forEach((row, i, list) => out.set(row.id, { n: count - (at() - 1) * size() - i, moved: !!list[i + 1] && list[i + 1].account_id !== row.account_id }));
-  return out;
-});
 /** 上游用的名字不一样时才有。 */
 const renamed = (row: Row) => (row.upstream_model !== row.model ? row.upstream_model : "");
 const channelOf = (row: Row) => row.channel || t("requests.no_channel");
@@ -132,11 +126,9 @@ export const columns: Column<Row>[] = [
     second: (row) => (
       <View class="flex-row items-center gap-1.5"><Status row={row()} /><Tries row={row()} /></View>
     ) },
-  { key: "session", get title() { return session() ? t("requests.turns") : t("requests.session"); }, get width() { return T.wide(48, 56); }, hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
-    press: (row) => (row.session ? openSession(row.session) : open(row.id)),
-    // 看一场对话时每行都是同一个编号，改写第几轮。
-    cell: (row) => <If when={rounds().get(row().id)} else={<Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />}>{(at) => <Label text={String(at().n)} />}</If>,
-    second: (row) => <If when={rounds().get(row().id)?.moved}><Icon name="warn" size="sm" tone="yellow" label={t("requests.moved")} /></If> },
+  { key: "session", get title() { return t("requests.session"); }, get width() { return T.wide(48, 56); }, hint: (row) => (row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id")),
+    press: (row) => (row.session ? toggle("session", row.session) : open(row.id)),
+    cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} /> },
   { key: "channel", get title() { return t("common.channel"); }, get width() { return tight() ? T.wide(108, 104) : T.wide(108, 104); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
   { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(160, 158) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
@@ -160,7 +152,7 @@ export const columns: Column<Row>[] = [
   { key: "protocol", get title() { return t("common.api"); }, get width() { return tight() ? 64 : 84; }, pills: (row) => [{ ...protocolPill(row.protocol), text: tight() ? protocolShort(row.protocol) : protocolName(row.protocol) }],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => (
-      <If when={converted(row())}><View class="-ml-1.75"><Pill text={`→ ${protocolShort(row().upstream_protocol!)}`} tone={row().upstream_protocol!} tip={t("requests.converted", { name: protocolPill(row().upstream_protocol!).text })} /></View></If>
+      <If when={converted(row())}><View class="-ml-1.75"><Pill text={`→ ${protocolShort(row().upstream_protocol!)}`} tone={protocolPill(row().upstream_protocol!).tone} tip={t("requests.converted", { name: protocolPill(row().upstream_protocol!).text })} /></View></If>
     ) },
   { key: "client", get title() { return t("requests.client"); }, width: 124, hidden: true, press: (row) => (row.client ? toggle("client", row.client) : open(row.id)), hint: (row) => (row.client ? only("client", row.client, row.client) : t("requests.see_detail")),
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
@@ -182,7 +174,6 @@ export const columns: Column<Row>[] = [
 export function card(row: () => Row) {
   return (
     <View class="gap-1">
-      <If when={session() && row().compact}><View class="border-t border-edge pt-1"><Label size="xs" tone="muted" text={compactLine(row())} /></View></If>
       <View class="h-5 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label text={row().model} strong grow /><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Money row={row()} /></View>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={1} value={row().duration_ms} /></View>
       <If when={row().error} else={
