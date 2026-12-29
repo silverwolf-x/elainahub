@@ -9,13 +9,14 @@ import type { Layout } from "./Columns";
 import { Icon, type IconName } from "./Icon";
 import { Tap } from "./Line";
 import { tip } from "./Tip";
-import { RING, SIZE } from "./tokens";
+import { RING, SIZE, type Tone as IconTone } from "./tokens";
 
 export interface Column<T> {
   key: string;
   title: string;
-  /** 画在标题前面。 */
+  /** 画在标题前面。tint 是图标的颜色，默认灰。 */
   icon?: IconName;
+  tint?: IconTone;
   /** 悬停在标题上时说明这一列。 */
   note?: string;
   width: number;
@@ -59,9 +60,6 @@ export function DataTable<T extends { id: string | number }>(props: {
   columns: Column<T>[];
   label: string;
   onRow?: (row: T) => void;
-  hasMore?: boolean;
-  loading?: boolean;
-  onLoadMore?: () => void;
   empty?: JSX.Element;
   /** 窄屏（小于 760）改画成一条条卡片。row 是函数，理由同上。 */
   card: (row: () => T) => JSX.Element;
@@ -115,7 +113,7 @@ export function DataTable<T extends { id: string | number }>(props: {
         {(one) => (
           <View tooltip={tip(one().note)} class={`group size-full flex-row items-center gap-1 ${pads().get(cell.key) ?? "px-2"} ${isEnd(one()) ? "justify-end" : ""} ${one().sort ? "cursor-pointer hover:bg-accent" : ""}`}>
             <If when={way() && isEnd(one())}>{arrow()}</If>
-            <If when={way() ? undefined : one().icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
+            <If when={way() ? undefined : one().icon}>{(name) => <Icon name={name()} size="sm" tone={one().tint ?? "muted"} />}</If>
             <Text class={`truncate min-w-0 text-xs ${way() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{one().title}</Text>
             <If when={way() && !isEnd(one())}>{arrow()}</If>
           </View>
@@ -170,7 +168,6 @@ export function DataTable<T extends { id: string | number }>(props: {
             rowHeight={props.twoLines ? 52 : 44} headerHeight={36} fontSize={14} rowHeader={false}
             renderHeaderCell={head}
             onRowPress={({ row }) => open(row)} onRowActivate={({ row }) => open(row)}
-            hasMore={props.hasMore} loading={props.loading} onLoadMore={() => props.onLoadMore?.()}
             empty={props.empty}
             classes={{
               root: "bg-card", header: "border-b border-border bg-head", headerCell: "px-0",
@@ -181,7 +178,7 @@ export function DataTable<T extends { id: string | number }>(props: {
       </Each>
     }>
       <If when={count()} else={props.empty}>
-        <List ref={(ref: ListRef) => (list = ref)} onScroll={(event) => props.onOffset?.(event.offset.y)} each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1" onLoadMore={() => { if (props.hasMore && !props.loading) props.onLoadMore?.(); }}>
+        <List ref={(ref: ListRef) => (list = ref)} onScroll={(event) => props.onOffset?.(event.offset.y)} each={view()} keyExtractor={(row) => String(row.id)} estimatedItemSize={92} accessibilityLabel={props.label} class="min-h-0 flex-1">
           {card}
         </List>
       </If>
