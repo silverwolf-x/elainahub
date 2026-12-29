@@ -2,12 +2,12 @@ import { t } from "nsh/i18n";
 import { cleanup, Text, View, windowSize } from "nsh";
 import { listen } from "../api";
 import { go, toRequests } from "../shell/routes";
-import { Brand, Brands, Button, complain, CopyButton, Empty, Icon, IconButton, Label, MoreMenu, PressArea, Switch } from "../ui";
+import { Brand, Brands, Button, complain, CopyButton, Empty, Icon, IconButton, Label, MoreMenu, PressArea, Switch, textWidth, widthOf } from "../ui";
 import { Add, AddOverlays } from "./channels/Add";
 import { brandsOf, host, siteBrand } from "./channels/cells";
 import { Detail } from "./channels/Detail";
 import { Groups } from "./channels/Groups";
-import { channelMenu, ChannelList, flip, flipSite, ListDialogs, siteMenu, testSite } from "./channels/List";
+import { cards, channelMenu, ChannelList, flip, flipSite, ListDialogs, siteMenu, testSite } from "./channels/List";
 import { sync } from "./channels/Site";
 import { busy, find, groupOf, groupsIn, hear, load, loadPrints, loadToday, nameOf, phase, place, problem, sites } from "./channels/state";
 import { keyOf, test, testable, testing } from "./channels/test";
@@ -19,9 +19,11 @@ const site = () => { const now = place(); return now.at === "one" ? sites().find
 
 /** 顶栏左边：渠道 > 站点 > 哪一个 > 添加账号。 */
 export function ChannelsTitle() {
-  const heading = (text: string) => <Text role="header" accessibilityLevel={1} class="truncate min-w-0 shrink text-xl font-semibold text-foreground">{text}</Text>;
+  /** 再挤也留 120，认得出是哪个。 */
+  const heading = (text: string) => <Text role="header" accessibilityLevel={1} class="truncate shrink text-xl font-semibold text-foreground" style={{ minWidth: Math.min(120, textWidth(text)) }}>{text}</Text>;
   const step = () => <Icon name="next" size="sm" tone="muted" />;
-  const address = (url: () => string) => <If when={narrow() ? "" : host(url())}>{(text) => <><View class="min-w-0 max-w-80 shrink"><Label size="xs" tone="muted" text={text()} tip={text()} /></View><CopyButton label={t("channels.copy_url")} text={url()} /></>}</If>;
+  /** 地址先让位给名字，窗口窄于 1180 时不写。 */
+  const address = (url: () => string) => <If when={cards() ? "" : host(url())}>{(text) => <><View class="max-w-80 shrink-1000" style={{ minWidth: Math.min(80, widthOf(text(), 12)) }}><Label size="xs" tone="muted" text={text()} tip={text()} /></View><CopyButton label={t("channels.copy_url")} text={url()} /></>}</If>;
   const back = (name: () => string, id: () => number) => <If when={!narrow()}><PressArea role="link" accessibilityLabel={name()} onPress={() => go("channels", String(id()))} class="min-w-0 shrink rounded-sm hover:opacity-70 active:opacity-50 focus-visible:outline-2 focus-visible:outline-ring"><Label tone="muted" text={name()} /></PressArea>{step()}</If>;
   const group = () => { const channel = one(); return channel && groupOf().get(channel.id); };
   return (
@@ -66,7 +68,8 @@ export function ChannelsHead() {
       <If when={place().at === "one" ? one() : undefined}>
         {(channel) => (
           <>
-            <If when={!narrow()}><Button icon="requests" text={t("common.see_requests")} onPress={() => toRequests({ channel: String(channel().id) })} /></If>
+            {/* 收起时在“更多”里也有。 */}
+            <If when={!cards()}><Button icon="requests" text={t("common.see_requests")} onPress={() => toRequests({ channel: String(channel().id) })} /></If>
             <If when={narrow()} else={<Button variant="primary" icon="test" text={t("common.test")} tip={t("channels.test_tip")} busy={testing(keyOf(channel().id))} disabled={!testable(channel())} onPress={() => void test(channel())} />}>
               <IconButton size="md" icon="test" label={t("channels.test_tip")} busy={testing(keyOf(channel().id))} disabled={!testable(channel())} onPress={() => void test(channel())} />
             </If>

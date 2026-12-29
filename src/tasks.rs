@@ -162,10 +162,10 @@ pub(crate) async fn watch_usage(app: Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
         let mut reads = JoinSet::new();
-        for id in app.pool.usage_due(crate::now_ms()) {
+        for account in app.pool.usage_due(crate::now_ms()) {
             let app = app.clone();
             // 失败原因记在账号上。
-            reads.spawn(async move { app.pool.limits(&app, id).await });
+            reads.spawn(async move { app.pool.limits(&app, account, false).await });
         }
         while let Some(done) = reads.join_next().await {
             if let Err(e) = done {

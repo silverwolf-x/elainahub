@@ -13,7 +13,7 @@ use crate::accounts::{Place, header_value, utc};
 use crate::config::{Config, Draft, EditError};
 use crate::said::Said;
 use crate::secrets::Secrets;
-use crate::types::{AccountKind, ImportReport, OAuthTokens, Secret};
+use crate::types::{AccountKind, ImportReport, Secret};
 use crate::{App, channels::discover, now_ms, proxy_for};
 
 /// 一次最多导入多少个。
@@ -25,11 +25,12 @@ fn exists(config: &Config, channel: u32) -> Result<(), EditError> {
     config.channel(channel).map(|_| ()).ok_or_else(|| EditError::Missing(Said::new("error.channel_missing")))
 }
 
-/// 这个渠道已有的 API 密钥，和它们的账号编号。时间 O(账号数)。
+/// 这个渠道已有的密钥和访问令牌，和它们的账号编号。时间 O(账号数)。
 pub(super) fn known_keys(config: &Config, secrets: &Secrets, channel: u32) -> HashMap<String, u32> {
     let accounts = config.channel(channel).map(|c| c.accounts.as_slice()).unwrap_or_default();
     let key = |reference: &str| match secrets.resolve(reference) {
         Some(Secret::ApiKey(key)) => Some(key),
+        Some(Secret::OAuth(t)) => Some(t.access),
         _ => None,
     };
     accounts.iter().filter_map(|a| Some((key(&a.secret)?, a.id))).collect()
@@ -37,10 +38,12 @@ pub(super) fn known_keys(config: &Config, secrets: &Secrets, channel: u32) -> Ha
 
 /// `env:变量` 是引用环境变量，换成它现在的值。别的就是密钥本身。
 pub(super) fn real_key(app: &App, key: &str) -> Result<String, Said> {
-    let Some(name) = key.strip_prefix("env:") else { return Ok(key.to_owned()) };
+    if !key.starts_with("env:") {
+        return Ok(key.to_owned());
+    }
     match app.secrets.resolve(key) {
         Some(Secret::ApiKey(value)) => Ok(value),
-        _ => Err(Said::new("login.env_missing").with("name", name)),
+        _ => Err(Said::new("login.env_missing")),
     }
 }
 
@@ -66,7 +69,8 @@ pub(super) fn family(preset: &str, base_url: &str) -> &'static str {
         .into_iter()
         .find(|id| {
             let official = discover::preset(id).map(|p| p.base_url.as_str());
-            preset == *id || official.is_some_and(|url| base_url.starts_with(url))
+            preset == *id || official.and_then(|url| base_url.strip_prefix(url))
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
         })
         .unwrap_or_default()
 }
@@ -83,10 +87,43 @@ fn recognize(family: &str, value: &str) -> Result<bool, Said> {
         "anthropic" if value.starts_with("sk-ant-ort") => {
             Err(Said::new("login.refresh_token_given"))
         }
-        "anthropic" if anthropic && value.len() < 80 => Err(Said::new("login.key_short")),
+        "anthropic" if !value.starts_with("sk-ant-api") && !value.starts_with("sk-ant-oat") => {
+            Err(Said::new("login.anthropic_credential"))
+        }
+        "anthropic" if value.len() < 80 => Err(Said::new("login.key_short")),
         "anthropic" => Ok(value.starts_with("sk-ant-oat")),
         _ => Ok(false),
     }
+}
+
+/// 只解开官方渠道的已知赋值写法，不执行命令，也不改中转密钥。
+fn pasted<'a>(app: &App, family: &str, input: &'a str) -> Result<(&'a str, String, AccountKind), Said> {
+    fn unquote(s: &str) -> &str {
+        for (left, right) in [('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’'), ('`', '`')] {
+            if let Some(value) = s.strip_prefix(left).and_then(|v| v.strip_suffix(right)) {
+                return value.trim();
+            }
+        }
+        s
+    }
+    let mut key = input;
+    if family == "anthropic" {
+        key = unquote(key);
+        if let Some((command, rest)) = key.split_once(char::is_whitespace)
+            && (command == "export" || command.eq_ignore_ascii_case("set"))
+        {
+            key = unquote(rest.trim());
+        }
+        if let Some((name, value)) = key.split_once('=') {
+            let name = name.trim().trim_start_matches("$env:");
+            if matches!(name, "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN") {
+                key = unquote(value.trim());
+            }
+        }
+    }
+    let value = checked(app, key)?;
+    let kind = if recognize(family, &value)? { AccountKind::Claude } else { AccountKind::ApiKey };
+    Ok((key, value, kind))
 }
 
 /// 一行拆成密钥和名称。
@@ -100,7 +137,7 @@ pub(super) fn checked(app: &App, key: &str) -> Result<String, Said> {
     problem(key, &value).map_or(Ok(value), Err)
 }
 
-/// 每行一把密钥，可以写成 `密钥,名称`。空行跳过，重复和写错的逐条说明。时间 O(行数)。
+/// 每行一把密钥，可以写成 `密钥,名称`。空行跳过，重复和写错的逐条说明。识别和去重期望 O(输入字节数 + 账号数)。
 /// `known` 是渠道已有的密钥，收下的会加进去。
 /// `family` 由调用的人给：刚新建的渠道还不在 `draft.now` 里，这里查不到它是哪一家。
 pub(super) fn paste(
@@ -111,6 +148,7 @@ pub(super) fn paste(
     known: &mut HashMap<String, u32>,
     report: &mut ImportReport,
 ) -> Result<(), EditError> {
+    let mut tokens = None;
     for (line, text) in (1u32..).zip(text.lines()) {
         let text = text.trim();
         if text.is_empty() {
@@ -118,32 +156,32 @@ pub(super) fn paste(
             continue;
         }
         let (key, label) = split(text);
-        let checked = checked(app, key).and_then(|value| match known.get(&value) {
-            Some(id) => Err(Said::new("login.key_twice").with("id", *id)),
-            _ if report.added.len() >= MAX_IMPORT => Err(Said::new("login.too_many").with("max", MAX_IMPORT)),
-            _ => Ok(value),
+        let result = pasted(app, family, key).and_then(|found| {
+            let other = known.get(&found.1).copied().or_else(|| {
+                if found.2 != AccountKind::Claude {
+                    return None;
+                }
+                tokens.get_or_insert_with(|| app.pool.setup_tokens()).get(&found.1).copied()
+            });
+            if let Some(id) = other {
+                return Err(Said::new("login.key_twice").with("id", id));
+            }
+            if report.added.len() >= MAX_IMPORT {
+                return Err(Said::new("login.too_many").with("max", MAX_IMPORT));
+            }
+            Ok(found)
         });
-        let checked = checked.and_then(|value| Ok((recognize(family, &value)?, value)));
-        let (setup_token, value) = match checked {
+        let (key, value, kind) = match result {
             Ok(found) => found,
             Err(problem) => {
                 report.rejected.push((line, problem));
                 continue;
             }
         };
-        let id = if setup_token {
-            match put_setup_token(app, draft, channel, label, &value)? {
-                Ok(id) => id,
-                Err(problem) => {
-                    report.rejected.push((line, problem));
-                    continue;
-                }
-            }
-        } else {
-            let id = draft.new_id();
-            put_key(draft, channel, id, label, key)?;
-            id
-        };
+        let id = draft.new_id();
+        let secret = credential(draft, id, kind, key).map_err(EditError::Invalid)?;
+        let account = json!({ "label": label, "kind": kind, "secret": secret });
+        draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)?;
         known.insert(value, id);
         if let Some(name) = key.strip_prefix("env:") {
             report.notes.push((id, Said::new("login.env_kept").with("line", line).with("name", name)));
@@ -160,33 +198,14 @@ fn put_key(draft: &mut Draft, channel: u32, id: u32, label: &str, key: &str) -> 
     draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)
 }
 
-/// Claude 的长期令牌存成没有刷新令牌、不会到期的 Claude 账号。
-fn put_setup_token(
-    app: &App,
-    draft: &mut Draft,
-    channel: u32,
-    label: &str,
-    token: &str,
-) -> Result<Result<u32, Said>, EditError> {
-    let secret = Secret::OAuth(OAuthTokens {
-        access: token.to_owned(),
-        refresh: String::new(),
-        expires_at_ms: 0,
-        subject: String::new(),
-        email: String::new(),
-        plan: "setup-token".into(),
-        origin: oauth::origin(token),
-    });
-    if let Place::Keep(id) | Place::Update(id) = app.pool.place(channel, &secret) {
-        return Ok(Err(Said::new("login.key_twice").with("id", id)));
+/// 环境变量只保存引用，明文另存新槽，避免覆盖备份仍引用的旧凭据。
+fn credential(draft: &mut Draft, id: u32, kind: AccountKind, key: &str) -> Result<String, Said> {
+    if kind == AccountKind::ApiKey || key.starts_with("env:") {
+        return Ok(key.to_owned());
     }
-    let id = draft.new_id();
-    let label = label.to_owned();
-    let name = format!("account.{id}");
-    let account = json!({ "label": label, "kind": "claude", "secret": format!("secret:{name}") });
-    draft.set(&["upstream", &channel.to_string(), "account", &id.to_string()], &account)?;
-    draft.keep(name, secret);
-    Ok(Ok(id))
+    let name = format!("account.{id}-{}", crate::config::random_hex(8)?);
+    draft.keep(name.clone(), oauth::setup_token(key.to_owned()));
+    Ok(format!("secret:{name}"))
 }
 
 #[derive(Deserialize)]
@@ -196,12 +215,15 @@ pub(super) struct Reveal {
 }
 
 /// 查看或改一个账号的凭据。回答带明文，只能走不打码的回复。`local` 是本机口令登录的会话，手机口令的不给。
-pub(super) fn secret(app: &App, id: u32, local: bool, ask: Reveal) -> Outcome {
+pub(super) fn secret(app: &Arc<App>, id: u32, local: bool, ask: Reveal) -> Outcome {
     if !local {
         return Err(Failure::new(StatusCode::FORBIDDEN, "local_only", Said::new("error.local_only")));
     }
     if let Some(value) = &ask.value {
-        app.update(None, |draft| replace(app, draft, id, value.trim()))?;
+        let changed = app.update(None, |draft| replace(app, draft, id, value.trim()))?;
+        if changed {
+            check_limits(app.clone(), id);
+        }
         return Ok(json!({}));
     }
     let config = app.config();
@@ -209,7 +231,7 @@ pub(super) fn secret(app: &App, id: u32, local: bool, ask: Reveal) -> Outcome {
     let content = match (account.kind, app.secrets.resolve(&account.secret)) {
         (AccountKind::ClientLogin, _) => return Err(Failure::bad(Said::new("login.client_login_secret"))),
         // 引用环境变量的给引用本身，原样存回去不会变成明文。
-        (AccountKind::ApiKey, Some(Secret::ApiKey(_))) if account.secret.starts_with("env:") => account.secret.clone(),
+        (_, _) if account.secret.starts_with("env:") => account.secret.clone(),
         (AccountKind::ApiKey, Some(Secret::ApiKey(key))) => key,
         // 长期令牌没有刷新令牌，只有它本身。
         (_, Some(Secret::OAuth(t))) if t.refresh.is_empty() => t.access,
@@ -222,55 +244,49 @@ pub(super) fn secret(app: &App, id: u32, local: bool, ask: Reveal) -> Outcome {
 }
 
 /// 换掉一个账号的凭据，名称、优先级和统计都留着。
-fn replace(app: &App, draft: &mut Draft, id: u32, value: &str) -> Result<(), EditError> {
+fn replace(app: &App, draft: &mut Draft, id: u32, value: &str) -> Result<bool, EditError> {
     let now = draft.now.clone();
     let (channel, account) =
         now.account(id).ok_or_else(|| EditError::Missing(Said::new("error.account_missing")))?;
     let invalid = |key: &'static str| EditError::Invalid(Said::new(key));
-    match account.kind {
-        AccountKind::ApiKey => {
-            let real = real_key(app, value).map_err(EditError::Invalid)?;
-            if let Some(why) = problem(value, &real) {
-                return Err(EditError::Invalid(why));
-            }
-            if recognize(family(&channel.preset, &channel.base_url), &real).map_err(EditError::Invalid)? {
-                return Err(invalid("login.token_not_key"));
-            }
-            if let Some(&other) = known_keys(&now, &app.secrets, channel.id).get(&real)
-                && other != id
-            {
-                return Err(EditError::Invalid(Said::new("login.key_twice").with("id", other)));
-            }
-            draft.set(&["upstream", &channel.id.to_string(), "account", &id.to_string(), "secret"], &json!(value))
+    if account.kind == AccountKind::ClientLogin {
+        return Err(invalid("login.client_login_secret"));
+    }
+    let old = app.secrets.resolve(&account.secret);
+    let long = account.kind == AccountKind::Claude && (account.secret.starts_with("env:")
+        || matches!(&old, Some(Secret::OAuth(t)) if t.refresh.is_empty()));
+    if account.kind == AccountKind::ApiKey || long && !value.starts_with(['{', '[']) && !value.starts_with("sk-ant-ort") {
+        let family = family(&channel.preset, &channel.base_url);
+        let (key, real, kind) = pasted(app, family, value).map_err(EditError::Invalid)?;
+        if let Some(&other) = known_keys(&now, &app.secrets, channel.id).get(&real)
+            && other != id
+        {
+            return Err(EditError::Invalid(Said::new("login.key_twice").with("id", other)));
         }
-        AccountKind::Codex | AccountKind::Claude => {
-            let name = account.secret.strip_prefix("secret:").ok_or_else(|| invalid("login.token_unread"))?;
-            let Some(Secret::OAuth(old)) = app.secrets.resolve(&account.secret) else {
-                return Err(invalid("login.token_unread"));
-            };
-            let tokens = if old.refresh.is_empty() && value.starts_with("sk-ant-oat") {
-                if let Some(why) = problem(value, value) {
-                    return Err(EditError::Invalid(why));
-                }
-                OAuthTokens { access: value.to_owned(), origin: oauth::origin(value), ..old }
-            } else {
-                let mut parsed = parse_import(value);
-                match (parsed.pop(), parsed.is_empty()) {
-                    (Some(Ok((kind, Secret::OAuth(mut new)))), true) if kind == account.kind => {
-                        // 导出的内容里没有套餐。
-                        if new.plan.is_empty() {
-                            new.plan = old.plan;
-                        }
-                        new
-                    }
-                    (Some(Err(why)), true) => return Err(EditError::Invalid(why)),
-                    _ => return Err(invalid("login.one_same_kind")),
-                }
-            };
-            draft.keep(name.to_owned(), Secret::OAuth(tokens));
-            Ok(())
+        if kind == AccountKind::Claude
+            && let Some(&other) = app.pool.setup_tokens().get(&real)
+            && other != id
+        {
+            return Err(EditError::Invalid(Said::new("login.key_twice").with("id", other)));
         }
-        AccountKind::ClientLogin => Err(invalid("login.client_login_secret")),
+        let secret = credential(draft, id, kind, key).map_err(EditError::Invalid)?;
+        let fields = json!({ "kind": kind, "secret": secret });
+        draft.set(&["upstream", &channel.id.to_string(), "account", &id.to_string()], &fields)?;
+        return Ok(kind != account.kind);
+    }
+    let name = account.secret.strip_prefix("secret:").ok_or_else(|| invalid("login.token_unread"))?;
+    let Some(Secret::OAuth(old)) = old else { return Err(invalid("login.token_unread")) };
+    let mut parsed = parse_import(value);
+    match (parsed.pop(), parsed.is_empty()) {
+        (Some(Ok((kind, Secret::OAuth(mut new)))), true) if kind == account.kind => {
+            if new.plan.is_empty() && !long {
+                new.plan = old.plan;
+            }
+            draft.keep(name.to_owned(), Secret::OAuth(new));
+            Ok(long)
+        }
+        (Some(Err(why)), true) => Err(EditError::Invalid(why)),
+        _ => Err(invalid("login.one_same_kind")),
     }
 }
 
@@ -341,8 +357,10 @@ fn place(
     let who = format!("{kind:?} {} {}", own.map_or("", String::as_str), tokens.email.to_lowercase());
     let now = draft.now.clone();
     if let Some(id) = seen.get(&who) {
-        let old = now.account(*id).and_then(|(_, a)| a.secret.strip_prefix("secret:"));
-        draft.keep(old.map_or_else(|| format!("account.{id}"), str::to_owned), Secret::OAuth(tokens));
+        if !tokens.refresh.is_empty() {
+            let old = now.account(*id).and_then(|(_, a)| a.secret.strip_prefix("secret:"));
+            draft.keep(old.map_or_else(|| format!("account.{id}"), str::to_owned), Secret::OAuth(tokens));
+        }
         report.notes.push((*id, Said::new("login.same_twice")));
         return Ok(());
     }
@@ -406,13 +424,25 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
     }
     let mut report = ImportReport::default();
     app.update(None, |draft| {
-        exists(&draft.now, channel)?;
+        let owner = draft.now.channel(channel).ok_or_else(|| EditError::Missing(Said::new("error.channel_missing")))?;
+        let family = family(&owner.preset, &owner.base_url);
         let mut seen = HashMap::new();
         for (at, item) in (1u32..).zip(parsed) {
             match item {
                 Ok((_, Secret::ApiKey(key))) if key.starts_with("env:") || problem(&key, &key).is_some() => {
                     let why = problem(&key, &key);
                     report.rejected.push((at, why.unwrap_or_else(|| Said::new("login.env_in_file"))));
+                }
+                Ok((kind, Secret::ApiKey(key))) if family == "anthropic" => {
+                    let account = match recognize(family, &key) {
+                        Ok(true) => (AccountKind::Claude, oauth::setup_token(key)),
+                        Ok(false) => (kind, Secret::ApiKey(key)),
+                        Err(why) => {
+                            report.rejected.push((at, why));
+                            continue;
+                        }
+                    };
+                    place(app, draft, channel, account, &mut seen, &mut report)?;
                 }
                 Ok(account) => place(app, draft, channel, account, &mut seen, &mut report)?,
                 Err(why) => report.rejected.push((at, why)),
@@ -424,7 +454,7 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
     let ids: Vec<u32> = report.added.iter().chain(&report.updated).copied().collect();
     let expired = |id: &u32| {
         let secret = config.account(*id).and_then(|(_, a)| app.secrets.resolve(&a.secret));
-        matches!(secret, Some(Secret::OAuth(t)) if t.expires_at_ms <= now_ms())
+        matches!(secret, Some(Secret::OAuth(t)) if !t.refresh.is_empty() && t.expires_at_ms <= now_ms())
     };
     let ids: Vec<u32> = ids.into_iter().filter(expired).collect();
     // 一个个刷新，账号多时页面要等很久。
@@ -470,18 +500,7 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
         })?;
         let id = report.added.iter().chain(&report.updated).copied().next();
         let id = id.ok_or_else(|| Said::new("login.not_saved"))?;
-        tokio::spawn(async move {
-            // 查不到额度不影响使用，原因放在横幅里。
-            let code = format!("usage.{id}");
-            match app.pool.limits(&app, id).await {
-                Ok(_) => app.notices.clear(&code),
-                Err(why) => app.notices.raise(
-                    "info",
-                    &code,
-                    Said::new("notice.usage_unread").with("id", id).with("detail", why),
-                ),
-            }
-        });
+        check_limits(app, id);
         Ok(id)
     });
     let proxy = proxy_for(&config, owner, "");
@@ -489,6 +508,13 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
     let mut body = json!(status);
     body["ticket"] = ticket.into();
     Ok(body)
+}
+
+fn check_limits(app: Arc<App>, id: u32) {
+    app.notices.clear(&format!("usage.{id}"));
+    if let Some(account) = app.pool.get(id) {
+        tokio::spawn(async move { app.pool.limits(&app, account, true).await });
+    }
 }
 
 fn login_failed(why: Said) -> Failure {
@@ -536,7 +562,7 @@ pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
         }
         "reset-credit" => app.pool.use_reset_credit(id).await.map(Some),
         "refresh" => app.pool.refresh(id).await.map(|()| Some(Said::new("login.refreshed"))),
-        _ => app.pool.limits(app, id).await.map(|note| Some(note.unwrap_or_else(|| Said::new("login.usage_updated")))),
+        _ => app.pool.limits(app, account, false).await.map(|note| Some(note.unwrap_or_else(|| Said::new("login.usage_updated")))),
     };
     message.map(|message| json!({ "message": message })).map_err(Failure::upstream)
 }

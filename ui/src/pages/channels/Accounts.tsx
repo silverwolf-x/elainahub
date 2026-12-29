@@ -1,10 +1,11 @@
 import { t } from "nsh/i18n";
 import { computed, effect, signal, Text, View, windowSize } from "nsh";
-import { type Account, accountAction, type Channel, say, why } from "../../api";
+import { type Account, accountAction, type Channel, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, Pill, SearchField, Select, Switch, toast } from "../../ui";
-import { accountMenu, opened, recoverable, retry, signAgain, signedIn } from "./Account";
+import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, pageWidth, Pill, SearchField, Select, Switch, toast } from "../../ui";
+import { SIZE } from "../../ui/tokens";
+import { accountMenu, canRefresh, noLimits, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
 import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
 import { busy, load, prints, removeAccounts, run, save, today } from "./state";
@@ -15,8 +16,8 @@ import { keyOf, test, testAll, testing } from "./test";
 const MANY = 12;
 /** 多于这么多个才有搜索和筛选。 */
 const FEW = 5;
-/** 窄屏一张卡多高：内容 136，上下各空 12，加一条线。 */
-const CARD = 161;
+/** 一张卡多高：内容 162，上下各空 12，加一条线。 */
+const CARD = 187;
 /** 优先级最大能写多少。 */
 const LAST = 65535;
 const layout = createLayout("accounts");
@@ -48,12 +49,16 @@ function Name(props: { account: Account; channel: Channel }) {
     </View>
   );
 }
+/** 套餐和到期日。 */
+const Plan = (props: { account: Account }) => (
+  <><Pill text={props.account.plan} /><If when={props.account.plan_expires_ms}>{(at) => <Label size="xs" tone={at() < Date.now() ? "red" : "muted"} text={t("channels.plan_until", { date: T.date(at()) })} />}</If></>
+);
 /** 怎么登录的，下面是套餐和到期日。 */
 const Kind = (props: { account: Account }) => (
   <View class="w-full min-w-0">
     <View class="h-5 flex-row items-center"><Label text={T.KIND[props.account.kind]} /></View>
     <If when={props.account.plan} else={<If when={props.account.label && props.account.key_tail}><View class="h-5 flex-row items-center"><Label size="xs" mono tone="muted" text={`…${props.account.key_tail}`} /></View></If>}>
-      <View class="h-5 flex-row items-center gap-1.5"><Pill text={props.account.plan} /><If when={props.account.plan_expires_ms}>{(at) => <Label size="xs" tone={at() < Date.now() ? "red" : "muted"} text={t("channels.plan_until", { date: T.date(at()) })} />}</If></View>
+      <View class={`h-5 flex-row items-center gap-1.5 ${SIZE.pillHangStart}`}><Plan account={props.account} /></View>
     </If>
   </View>
 );
@@ -67,12 +72,12 @@ const Load = (props: { account: Account }) => {
     </View>
   );
 };
-/** 查限额的账号写各个窗口，其余写余额；站点共用的余额不在账号上写。 */
+/** 查限额的账号写各个窗口，没有窗口就写原因，悬停看全文；其余写余额；站点共用的余额不在账号上写。 */
 const Usage = (props: { channel: Channel; account: Account; most?: number }) => (
   <If when={props.account.windows.length} else={
-    <View class="items-start">
+    <View class="w-full min-w-0 items-start">
       <If when={props.account.plan_quota} else={<If when={sharingSite(props.channel.id) === undefined}><View class="h-5 justify-center"><Left accounts={[props.account]} /></View></If>}>
-        <View class="h-5 justify-center"><Label tone="faint" text="–" tip={say(props.account.usage_error) || t("channels.never_checked")} /></View>
+        <View class="h-5 w-full min-w-0 flex-row items-center"><Label size="xs" tone={noLimits(props.account).tone} text={noLimits(props.account).short} tip={noLimits(props.account).full} /></View>
       </If>
       <If when={props.account.balance?.rate != null && props.account.balance!.rate !== 1}><View class="h-5 justify-center"><Mini icon="ratio" text={`×${props.account.balance!.rate}`} tip={t("channels.multiplier")} /></View></If>
     </View>
@@ -120,7 +125,7 @@ export function Accounts(props: { channel: Channel }) {
   const columns: Column<Account>[] = [
     { key: "pick", get title() { return t("common.select_every"); }, width: 40, share: 0, whole: true, cell: (row) => <Pick account={row()} />,
       head: () => <Checkbox label={t("common.select_every")} on={every()} some={!every() && picked().size > 0} onChange={() => picked.set(every() ? new Set() : new Set(shown().map((one) => one.id)))} /> },
-    { key: "name", get title() { return t("common.name"); }, get width() { return T.wide(150, 140); }, share: 2, whole: true, sort: T.accountName, cell: (row) => <Name account={row()} channel={props.channel} /> },
+    { key: "name", get title() { return t("common.name"); }, get width() { return T.wide(132, 124); }, share: 2, whole: true, sort: T.accountName, cell: (row) => <Name account={row()} channel={props.channel} /> },
     { key: "kind", get title() { return t("channels.kind"); }, get width() { return T.wide(116, 122); }, whole: true, sort: (one) => T.KIND[one.kind] + one.plan, cell: (row) => <Kind account={row()} /> },
     { key: "load", get title() { return t("channels.concurrency_short"); }, get note() { return t("channels.concurrency_note"); }, width: 64, whole: true, asc: false, sort: (one) => one.inflight, cell: (row) => <Load account={row()} /> },
     { key: "state", get title() { return t("common.status"); }, get width() { return T.wide(108, 128); }, whole: true, asc: false, sort: (one) => STATES.findIndex((state) => state.value === kindOf(one)), cell: (row) => <State account={row()} /> },
@@ -142,21 +147,24 @@ export function Accounts(props: { channel: Channel }) {
   ];
   /** 一个账号都没有额度和余额时没有额度列，列设置里也不列。 */
   const usable = () => (list().some((one) => one.plan_quota || one.windows.length || (one.balance && !one.balance.error && (sharingSite(props.channel.id) === undefined || (one.balance.rate ?? 1) !== 1))) ? columns : columns.filter((one) => one.key !== "usage"));
+  /** 默认的列放不下就画卡片，不然开关和操作会被切掉。用户自己多开的列不算，那时横着滚。 */
+  const cards = computed(() => usable().reduce((sum, one) => sum + (one.hidden ? 0 : one.width), 2) > pageWidth());
   const card = (row: () => Account) => (
-    <View class="h-34 gap-1.5">
+    <View class="h-40.5 gap-1.5">
       <View class="h-10 flex-row items-center gap-3"><Pick account={row()} /><View class="min-w-0 flex-1"><Name account={row()} channel={props.channel} /></View><Actions channel={props.channel} account={row()} /><Enable channel={props.channel} account={row()} /></View>
+      <View class="h-5 flex-row items-center gap-2 pl-7"><Label text={T.KIND[row().kind]} /><If when={row().plan}><Plan account={row()} /></If></View>
       <View class="h-10 flex-row gap-4 pl-7"><View class="min-w-0 flex-1"><State account={row()} /></View><Load account={row()} /><Today usd={spent(row())?.cost_usd} n={spent(row())?.requests} query={{ account: String(row().id) }} /></View>
       <View class="pl-7"><Usage channel={props.channel} account={row()} most={2} /></View>
     </View>
   );
   /** 有第三个窗口时行要高一点。 */
   const tall = () => (list().some((one) => one.windows.length > 2) ? 66 : 52);
-  const height = () => (narrow() ? CARD * Math.min(MANY, Math.max(1, shown().length)) : 36 + tall() * Math.min(MANY, Math.max(1, shown().length)));
+  const height = () => (cards() ? CARD * Math.min(MANY, Math.max(1, shown().length)) : 36 + tall() * Math.min(MANY, Math.max(1, shown().length)));
   return (
     <Card flush title={t("channels.accounts_title", { n: list().length })} icon="account" actions={
       <>
         <IconButton icon="refresh" label={t("channels.check_quota")} busy={busy().quota} disabled={!list().length} onPress={() => void each("quota", list().filter((one) => one.enabled && one.kind !== "client_login"), () => "quota", t("channels.refreshed"))} />
-        <If when={!narrow() && list().length}><ColumnPicker layout={layout} columns={usable().filter((one) => !["pick", "act"].includes(one.key))} /></If>
+        <If when={!cards() && list().length}><ColumnPicker layout={layout} columns={usable().filter((one) => !["pick", "act"].includes(one.key))} /></If>
         <Button size="sm" icon="plus" text={t("channels.add_account")} onPress={() => go("channels", String(props.channel.id), "add")} />
       </>
     }>
@@ -169,7 +177,7 @@ export function Accounts(props: { channel: Channel }) {
           </View>
         </If>
         <View style={{ height: height() }}>
-          <DataTable label={t("channels.accounts")} twoLines rowHeight={tall()} rows={shown()} columns={usable()} layout={layout} sort={{ key: "priority", asc: true }} card={card} onRow={(row) => opened.set(row.id)} empty={<Empty title={t("common.no_match")} />} />
+          <DataTable label={t("channels.accounts")} twoLines rowHeight={tall()} rows={shown()} columns={usable()} layout={layout} sort={{ key: "priority", asc: true }} card={card} cards={cards()} onRow={(row) => opened.set(row.id)} empty={<Empty title={t("common.no_match")} />} />
         </View>
       </If>
     </Card>
@@ -189,7 +197,7 @@ export function AccountBatch(props: { channel: Channel }) {
         <Button variant="ghost" icon="pause" text={t("common.disable")} onPress={() => all(false)} />
         <Button variant="ghost" icon="settings" text={t("nav.settings")} onPress={() => { ids.set([...picked()]); open.set(true); }} />
         <If when={chosen().some(recoverable)}><Button variant="ghost" icon="undo" text={t("channels.retry_now")} busy={busy().reset} onPress={() => void each("reset", chosen().filter(recoverable), () => "reset", t("channels.usable_again"))} /></If>
-        <If when={chosen().some(signedIn)}><Button variant="ghost" icon="refresh" text={t("channels.refresh_token")} busy={busy().refresh} onPress={() => void each("refresh", chosen().filter(signedIn), () => "refresh", t("channels.token_refreshed"))} /></If>
+        <If when={chosen().some(canRefresh)}><Button variant="ghost" icon="refresh" text={t("channels.refresh_token")} busy={busy().refresh} onPress={() => void each("refresh", chosen().filter(canRefresh), () => "refresh", t("channels.token_refreshed"))} /></If>
         <Button variant="ghost" icon="test" text={t("common.test")} tip={t("channels.test_many_tip")} busy={busy().test_accounts} onPress={() => void run("test_accounts", () => testAll(chosen().map((account) => ({ channel: props.channel, account }))))} />
         <Button variant="ghost" icon="trash" text={t("common.delete")} onPress={() => removeAccounts(props.channel.id, chosen().map((one) => ({ id: one.id, name: T.accountName(one) })))} />
       </FloatBar>

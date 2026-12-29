@@ -128,7 +128,11 @@ impl Core {
             (None, None) => true,
             (Some(Secret::ApiKey(old)), Some(Secret::ApiKey(new))) => old == new,
             (Some(Secret::OAuth(old)), Some(Secret::OAuth(new))) => {
-                old.refresh == new.refresh || self.spent(a, &new.refresh)
+                if old.refresh.is_empty() || new.refresh.is_empty() {
+                    old.refresh == new.refresh && old.access == new.access
+                } else {
+                    old.refresh == new.refresh || self.spent(a, &new.refresh)
+                }
             }
             _ => false,
         }

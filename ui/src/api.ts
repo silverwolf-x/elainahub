@@ -356,7 +356,7 @@ export interface Channel {
   spend: { has_key: boolean; credit: number; credit_day: number; credit_since: string } | null;
   hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;
 }
-export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
+export type LoginWay = "oauth" | "api_key" | "client";
 export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
 export interface ServerState { revision: number; presets: Preset[]; channels: Channel[]; sites: Site[]; clients: ClientKey[] }
 export const getState = () => call<ServerState>("GET", "state");
