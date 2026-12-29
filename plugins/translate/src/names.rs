@@ -42,7 +42,9 @@ fn shorten(name: &mut Text<'_>, limit: usize) {
 }
 
 /// 把所有工具名换成上游收得下的，返回怎么换回来。
-pub fn apply(request: &mut Request<'_>, upstream: u8) -> Names {
+/// 时间 O(工具数 + 历史块数)。
+pub fn apply(request: &mut Request<'_>, upstream: u8) -> Result<Names, String> {
+    let mut sent = std::collections::HashMap::new();
     let limit = if upstream == protocol::MESSAGES { 128 } else { 64 };
     let mut names = Vec::new();
     let mut chosen = false;
@@ -50,6 +52,10 @@ pub fn apply(request: &mut Request<'_>, upstream: u8) -> Names {
         let name = tool.name.clone();
         tool.name = qualified(tool.namespace.as_deref(), name.clone());
         shorten(&mut tool.name, limit);
+        let from = (tool.namespace.as_deref().map(str::to_owned), name.clone().into_owned());
+        if sent.insert(tool.name.clone().into_owned(), from.clone()).is_some_and(|before| before != from) {
+            return Err(elaina_plugin::said!("tool_names", name = tool.name.as_ref()).to_string());
+        }
         if let Some(Choice::Tool(wanted)) = &mut request.tool_choice
             && !chosen
             && *wanted == name
@@ -80,5 +86,5 @@ pub fn apply(request: &mut Request<'_>, upstream: u8) -> Names {
     if let Some(Choice::Tool(name)) = &mut request.tool_choice {
         shorten(name, limit);
     }
-    Names(names)
+    Ok(Names(names))
 }

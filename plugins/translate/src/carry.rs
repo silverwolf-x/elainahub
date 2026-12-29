@@ -12,7 +12,7 @@ const MAX_CARRY: usize = 1024 * 1024;
 pub fn wanted(quirks: &Node<'_>, model: &str) -> bool {
     quirks.get("carry_reasoning").and_then(Node::as_bool).unwrap_or_else(|| {
         let model = model.to_ascii_lowercase();
-        ["deepseek", "kimi", "glm-"].iter().any(|name| model.contains(name))
+        ["deepseek", "kimi", "glm-", "mimo"].iter().any(|name| model.contains(name))
     })
 }
 

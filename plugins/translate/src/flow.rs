@@ -159,6 +159,11 @@ impl Flow {
         self.finished
     }
 
+    /// 有工具调用的参数写到一半。
+    pub fn cut_short(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.shape.started && !o.shape.whole())
+    }
+
     /// 上游说过它为什么停。
     pub fn stopped(&self) -> bool {
         self.stop.is_some()
@@ -245,8 +250,11 @@ impl Flow {
         if text.is_empty() {
             return Ok(());
         }
-        if self.open.as_ref().is_some_and(|o| o.slot == slot) {
-            self.write_args(text);
+        if let Some(open) = self.open.as_ref().filter(|o| o.slot == slot) {
+            // 百炼在参数写完后再发一个 `{}`，接上去就不是 JSON 了。
+            if !(open.shape.whole() && text.trim() == "{}") {
+                self.write_args(text);
+            }
             return Ok(());
         }
         for waiting in &mut self.waiting {

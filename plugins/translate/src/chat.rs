@@ -276,6 +276,14 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
             _ => {}
         }
     }
+    // Chat 只能用网址带图片，PDF、视频的网址写成图片会被拒。
+    media.retain(|m| {
+        let writable = m.image || matches!(m.source, Source::Data { .. });
+        if !writable {
+            context.losses.add("messages[].content[].file_url");
+        }
+        writable
+    });
     if texts.is_empty() && media.is_empty() {
         return;
     }
@@ -314,11 +322,8 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, co
     }
     list.object(|o| {
         o.str("role", "assistant");
-        if text.is_empty() && has_calls {
-            o.raw("content", "null")
-        } else {
-            o.str("content", &text)
-        }
+        // 有的兼容站要求 content 在且不是 null，空串所有实现都收。
+        o.str("content", &text);
         if let Some(reasoning) = reasoning {
             o.str("reasoning_content", &reasoning);
         }
@@ -346,12 +351,23 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, co
 }
 
 /// 参数的 schema。没有参数的工具，OpenAI 也要求写明是空对象。
+/// OpenAI 还拒绝只写 `"type":"object"` 的。时间 O(schema 长度)，写着 `properties` 的不解析。
 pub fn write_schema(out: &mut String, tool: &Tool<'_>) {
-    out.push_str(match tool.schema.trim() {
+    let schema = match tool.schema.trim() {
         _ if tool.form == Form::Custom => custom_tools::SCHEMA,
         "" | "{}" | "null" => r#"{"type":"object","properties":{}}"#,
         schema => schema,
-    });
+    };
+    let bare = !schema.contains(r#""properties""#)
+        && json::parse(schema.as_bytes())
+            .is_ok_and(|node| node.str("type") == Some("object") && node.get("properties").is_none());
+    match schema.strip_suffix('}') {
+        Some(open) if bare => {
+            out.push_str(open);
+            out.push_str(r#","properties":{}}"#);
+        }
+        _ => out.push_str(schema),
+    }
 }
 
 /// 名字以 `json_schema` 要求的方式写出。
@@ -408,7 +424,13 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     });
                 }
             });
+            // 智谱的接口只收 `auto`。
+            let auto_only = context.model.to_ascii_lowercase().contains("glm-");
             match &request.tool_choice {
+                Some(Choice::Tool(_) | Choice::Required) if auto_only => {
+                    o.str("tool_choice", "auto");
+                    context.lose(Field::Choice);
+                }
                 Some(Choice::Tool(name)) => o.object("tool_choice", |o| {
                     o.str("type", "function");
                     o.object("function", |o| o.str("name", name));

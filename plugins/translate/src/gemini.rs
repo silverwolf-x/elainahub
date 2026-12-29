@@ -55,7 +55,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     let schema = schema.or_else(|| config.take("responseSchema").map(|n| lowered(&n).into()));
     let json = config.text("responseMimeType").is_some_and(|m| m == "application/json");
     request.format = match schema {
-        Some(schema) => Some(Format::Schema { name: None, description: None, schema, strict: true }),
+        Some(schema) => Some(Format::Schema { name: None, description: None, schema, strict: false }),
         None => json.then_some(Format::Json),
     };
     context.losses.rest("generationConfig.", config);
@@ -130,12 +130,27 @@ fn lowered(node: &Node<'_>) -> String {
     out
 }
 
+/// 只动 schema 本身的位置：`default` 这类字段里是客户端的数据，原样留着。时间 O(schema 长度)。
 fn lower(node: &Node<'_>, out: &mut String) {
     match &node.kind {
         Kind::Object(fields) => json::object(out, |o| {
             for (key, value) in &fields.0 {
-                match value.text() {
-                    Some(name) if key == "type" => o.str(key, &name.to_ascii_lowercase()),
+                let key: &str = key;
+                match (key, value.text()) {
+                    ("type", Some(name)) => o.str(key, &name.to_ascii_lowercase()),
+                    // proto3 JSON 把 int64 写成字符串，JSON Schema 不收。
+                    (
+                        "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties" | "maxProperties",
+                        Some(number),
+                    ) if number.parse::<u64>().is_ok() => o.raw(key, number),
+                    ("default" | "example" | "enum" | "const", _) => o.raw(key, value.raw),
+                    // 这里的键是名字，叫什么都行。
+                    ("properties" | "$defs" | "definitions", _) => match &value.kind {
+                        Kind::Object(named) => json::object(o.key(key), |o| {
+                            named.0.iter().for_each(|(name, schema)| lower(schema, o.key(name)));
+                        }),
+                        _ => o.raw(key, value.raw),
+                    },
                     _ => lower(value, o.key(key)),
                 }
             }
@@ -227,7 +242,10 @@ fn read_media<'a>(item: &mut Fields<'a>) -> Option<Media<'a>> {
     let mut data = either(item, "fileData", "file_data")?.into_fields()?;
     let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or_default();
     let url = either(&mut data, "fileUri", "file_uri")?.into_text()?;
-    let image = mime.is_empty() || mime.starts_with("image/");
+    // 没写类型时看扩展名，认得出不是图片的不当图片。
+    let other = [".pdf", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".txt", ".csv", ".docx"];
+    let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    let image = mime.starts_with("image/") || (mime.is_empty() && !other.iter().any(|e| path.ends_with(e)));
     Some(Media { image, source: Source::Url(url), name: None, cache: None })
 }
 

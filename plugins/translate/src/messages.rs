@@ -90,7 +90,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             name: None,
             description: None,
             schema: schema.raw.into(),
-            strict: true,
+            // Claude 和 Gemini 的格式要求不按 OpenAI 严格模式的规矩写，开严格会被拒。
+            strict: false,
         });
     }
     context.losses.rest("output_config.", output);
@@ -242,9 +243,42 @@ fn write_text(list: &mut List<'_>, block: &Block<'_>) {
     }
 }
 
+/// base64 解成 UTF-8 文字，不是的给 `None`。时间和空间 O(长度)。
+fn decoded(data: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    let (mut bits, mut have) = (0u32, 0u32);
+    for byte in data.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
         Part::Text(block) => write_text(list, block),
+        // Claude 的 base64 文件只收 PDF：文字类文件按文字写，别的记为丢失。
+        Part::Media(Media { image: false, source: Source::Data { mime, data }, cache, .. })
+            if mime.as_ref() != "application/pdf" =>
+        {
+            let textual = mime.starts_with("text/") || matches!(mime.as_ref(), "application/json" | "application/xml");
+            match textual.then(|| decoded(data)).flatten() {
+                Some(text) => write_text(list, &Block { text: text.into(), cache: *cache }),
+                None => context.losses.add("messages[].content[].document"),
+            }
+        }
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
             o.object("source", |o| match &media.source {

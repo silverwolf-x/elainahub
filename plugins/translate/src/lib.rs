@@ -164,7 +164,12 @@ impl Turn {
                 b"" => {}
                 b"[DONE]" => {
                     self.reader.done(flow);
-                    flow.finish();
+                    // 没说为什么停、参数又只有半截：当成功的话客户端会执行半截命令。
+                    if !flow.stopped() && flow.cut_short() {
+                        flow.fail("The upstream disconnected before finishing");
+                    } else {
+                        flow.finish();
+                    }
                 }
                 data => match json::parse(data) {
                     Ok(node) => self.reader.event(name, &node, flow)?,
@@ -315,7 +320,10 @@ impl Plugin for Translate {
             _ => chat::read(body, &mut context),
         }?;
         pairs::apply(&mut request, client, &mut context.losses);
-        let names = names::apply(&mut request, upstream);
+        if request.messages.is_empty() && matches!(upstream, protocol::MESSAGES | protocol::GEMINI) {
+            return Err(elaina_plugin::said!("system_only").to_string());
+        }
+        let names = names::apply(&mut request, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);
         if upstream == protocol::MESSAGES && settings.cache_marks {

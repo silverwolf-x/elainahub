@@ -361,7 +361,26 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if !request.system.is_empty() {
             o.str("instructions", &joined(request.system.iter().map(|b| &b.text), "\n\n"));
         }
-        o.list("input", |l| request.messages.iter().for_each(|m| write_message(l, m, context)));
+        o.list("input", |l| {
+            // `json_object` 要求 input 里出现 json 字样，`instructions` 不算。提醒放最前面，每一轮的前缀才一样。
+            let texts = || request.messages.iter().flat_map(|m| &m.parts).filter_map(|p| match p {
+                Part::Text(block) => Some(&block.text),
+                _ => None,
+            });
+            if matches!(request.format, Some(Format::Json)) && !texts().any(|t| t.contains("json")) {
+                l.object(|o| {
+                    o.str("type", "message");
+                    o.str("role", "developer");
+                    o.list("content", |l| {
+                        l.object(|o| {
+                            o.str("type", "input_text");
+                            o.str("text", "Respond with a json object.");
+                        });
+                    });
+                });
+            }
+            request.messages.iter().for_each(|m| write_message(l, m, context));
+        });
         if !request.tools.is_empty() {
             o.list("tools", |l| {
                 for tool in &request.tools {
@@ -481,6 +500,8 @@ fn broken<'a>(response: &'a Node<'_>) -> Option<&'a str> {
 pub struct Upstream {
     /// 已经有增量的输出项。没有增量的，在它结束时一次补上。
     seen: Vec<u64>,
+    /// 上游发过输出项事件。
+    listed: bool,
     /// 当前推理项里有几段摘要。
     parts: u32,
 }
@@ -547,6 +568,7 @@ impl Reader for Upstream {
                 flow.start(of("id"), of("model"));
             }
             "response.output_item.added" => {
+                self.listed = true;
                 if let Some(item) = data.get("item") {
                     self.open(index, item, flow);
                 }
@@ -570,6 +592,7 @@ impl Reader for Upstream {
                 flow.args(index, delta)?;
             }
             "response.output_item.done" => {
+                self.listed = true;
                 if let Some(item) = data.get("item") {
                     self.item(index, item, flow)?;
                 }
@@ -582,6 +605,13 @@ impl Reader for Upstream {
                     if let Some(why) = broken(response) {
                         flow.fail(why);
                         return Ok(());
+                    }
+                    // 有的中转整段回答只放在结束事件里，之前一个输出项、一段增量都没发。
+                    if !self.listed && self.seen.is_empty() {
+                        for (index, item) in (0..).zip(response.list("output")) {
+                            self.open(index, item, flow);
+                            self.item(index, item, flow)?;
+                        }
                     }
                     flow.stop(stop_of(response));
                 }
