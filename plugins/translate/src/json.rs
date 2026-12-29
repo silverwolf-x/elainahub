@@ -1,15 +1,16 @@
 //! 借用输入的 JSON 树，和直接往字符串里写的小工具。
 //!
 //! 不用 `serde_json::Value`：它给每个键和字符串都分配内存，还会重排键，让工具说明的缓存前缀失效。
-//! 这里每个节点都留着原文，工具的 schema 和参数原样搬过去。解析 O(字节数)，每个字节读一遍；
+//! 这里每个节点都留着原文，工具的 schema 和参数原样搬过去。校验 UTF-8 后，语法检查和建树合为一次；
 //! 没有转义的字符串不复制，有转义的复制一遍。
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::{Display, Write};
 
 use memchr::memchr2;
 use serde_json::value::RawValue;
 
-/// 嵌套上限，和 serde_json 一致。再深就会撑爆栈。
+/// 根深度是 0。深度 128 仍可放空容器，不能再有子值。
 const MAX_DEPTH: usize = 128;
 
 #[derive(Debug, Clone)]
@@ -31,13 +32,42 @@ pub struct Node<'a> {
 
 /// 一个对象。读过的键用 `take` 拿走，剩下的就是不认识的。
 #[derive(Debug, Clone, Default)]
-pub struct Fields<'a>(pub Vec<(Cow<'a, str>, Node<'a>)>);
+pub struct Fields<'a>(pub Vec<(Cow<'a, str>, Node<'a>)>, Option<Box<HashMap<Cow<'a, str>, usize>>>);
 
 impl<'a> Fields<'a> {
+    fn position(&self, key: &str) -> Option<usize> {
+        match &self.1 {
+            Some(index) => index.get(key).copied(),
+            None => self.0.iter().position(|(k, _)| k == key),
+        }
+    }
+
+    /// 小对象直接比键，大对象建索引。重复键取最后的值，其他键不换位置。
+    pub fn insert(&mut self, key: Cow<'a, str>, value: Node<'a>) {
+        if let Some(at) = self.position(&key) {
+            self.0[at].1 = value;
+            return;
+        }
+        if self.0.len() == 8 {
+            let mut index = HashMap::with_capacity(16);
+            index.extend(self.0.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)));
+            self.1 = Some(Box::new(index));
+        }
+        if let Some(index) = &mut self.1 {
+            index.insert(key.clone(), self.0.len());
+        }
+        self.0.push((key, value));
+    }
+
+    pub fn remaining(self) -> impl Iterator<Item = (Cow<'a, str>, Node<'a>)> {
+        self.0.into_iter().filter(|(_, v)| !v.raw.is_empty() || !matches!(v.kind, Kind::Null))
+    }
+
     /// 拿走一个键。值是 null 时当作没有。
     pub fn take(&mut self, key: &str) -> Option<Node<'a>> {
-        let at = self.0.iter().position(|(k, _)| k == key)?;
-        Some(self.0.remove(at).1).filter(|v| !matches!(v.kind, Kind::Null))
+        let at = self.position(key)?;
+        let value = std::mem::replace(&mut self.0[at].1, Node { raw: "", kind: Kind::Null });
+        (!matches!(value.kind, Kind::Null)).then_some(value)
     }
 
     pub fn text(&mut self, key: &str) -> Option<Cow<'a, str>> {
@@ -54,14 +84,17 @@ impl<'a> Fields<'a> {
 
     /// 看过但不用转换、丢了也没有影响的键。
     pub fn skip(&mut self, keys: &[&str]) {
-        self.0.retain(|(k, _)| !keys.contains(&&**k));
+        for key in keys {
+            drop(self.take(key));
+        }
     }
 }
 
 impl<'a> Node<'a> {
     pub fn get(&self, key: &str) -> Option<&Node<'a>> {
         let Kind::Object(fields) = &self.kind else { return None };
-        fields.0.iter().find(|(k, _)| k == key).map(|(_, v)| v).filter(|v| !matches!(v.kind, Kind::Null))
+        let value = &fields.0[fields.position(key)?].1;
+        (!matches!(value.kind, Kind::Null)).then_some(value)
     }
 
     pub fn at(&self, path: &[&str]) -> Option<&Node<'a>> {
@@ -118,7 +151,7 @@ impl<'a> Node<'a> {
     }
 }
 
-/// 一遍读完：边校验边建树。接受和拒绝的范围和 serde_json 一样。
+/// 含字段索引，平均时间和空间 O(输入字节数)。
 pub fn parse(text: &[u8]) -> Result<Node<'_>, String> {
     std::str::from_utf8(text).ok().and_then(Parser::whole).ok_or_else(|| wrong(text))
 }
@@ -135,13 +168,14 @@ fn wrong(text: &[u8]) -> String {
 struct Parser<'a> {
     text: &'a str,
     at: usize,
-    /// 正在读的字符串里反斜杠的位置。留着重复用，不为每个字符串分配。
-    slashes: Vec<usize>,
+    // 工具历史中相邻条目通常同形。按同层上一次的宽度预留，限制异形数据的浪费。
+    objects: [u8; MAX_DEPTH + 1],
+    arrays: [u8; MAX_DEPTH + 1],
 }
 
 impl<'a> Parser<'a> {
     fn whole(text: &'a str) -> Option<Node<'a>> {
-        let mut parser = Parser { text, at: 0, slashes: Vec::new() };
+        let mut parser = Parser { text, at: 0, objects: [0; MAX_DEPTH + 1], arrays: [0; MAX_DEPTH + 1] };
         let node = parser.value(0)?;
         parser.space();
         (parser.at == text.len()).then_some(node)
@@ -166,8 +200,11 @@ impl<'a> Parser<'a> {
         let start = self.at;
         let kind = match first {
             b'{' => {
-                let mut fields = Vec::new();
                 let mut more = self.opened(b'}');
+                let mut fields = Fields::default();
+                if more {
+                    fields.0.reserve_exact(self.objects[depth] as usize);
+                }
                 while more {
                     self.space();
                     let key = self.string()?;
@@ -175,18 +212,20 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                     self.at += 1;
-                    fields.push((key, self.value(depth + 1)?));
+                    fields.insert(key, self.value(depth + 1)?);
                     more = self.more(b'}')?;
                 }
-                Kind::Object(Fields(fields))
+                self.objects[depth] = fields.0.len().min(16) as u8;
+                Kind::Object(fields)
             }
             b'[' => {
-                let mut items = Vec::new();
                 let mut more = self.opened(b']');
+                let mut items = Vec::with_capacity(if more { self.arrays[depth] as usize } else { 0 });
                 while more {
                     items.push(self.value(depth + 1)?);
                     more = self.more(b']')?;
                 }
+                self.arrays[depth] = items.len().min(16) as u8;
                 Kind::List(items)
             }
             b'"' => Kind::Text(self.string()?),
@@ -249,49 +288,43 @@ impl<'a> Parser<'a> {
         (self.at > from).then_some(())
     }
 
-    /// 找结尾时记下转义的位置，解码时照着跳，不再找第二遍。
+    /// 没有转义直接借用，遇到第一个反斜杠才分配。额外空间只存解码结果。
     fn string(&mut self) -> Option<Cow<'a, str>> {
         if self.peek() != b'"' {
             return None;
         }
         let (text, bytes) = (self.text, self.text.as_bytes());
         let start = self.at + 1;
-        let mut end = start;
-        self.slashes.clear();
-        loop {
-            end += plain(&bytes[end..]);
-            match bytes.get(end)? {
-                b'"' => break,
-                b'\\' => {
-                    self.slashes.push(end);
-                    end += match *bytes.get(end + 1)? {
-                        b'u' if bytes.get(end + 2..end + 6)?.iter().all(u8::is_ascii_hexdigit) => 6,
-                        code => simple(code).map(|_| 2)?,
-                    };
-                }
-                // 控制字符要写成转义。
-                _ => return None,
-            }
-        }
-        self.at = end + 1;
-        if self.slashes.is_empty() {
+        let mut end = start + plain(&bytes[start..]);
+        if bytes.get(end)? == &b'"' {
+            self.at = end + 1;
             return Some(text[start..end].into());
         }
-        let mut out = String::with_capacity(end - start);
+        let mut out = String::with_capacity(end - start + 16);
         let mut unescape = Unescape::default();
-        let mut from = start;
-        for &at in &self.slashes {
-            unescape.plain(&text[from..at], &mut out);
-            if let Some(plain) = simple(bytes[at + 1]) {
-                unescape.finish(&mut out);
-                out.push(plain);
-                from = at + 2;
+        out.push_str(&text[start..end]);
+        while bytes.get(end)? == &b'\\' {
+            let code = *bytes.get(end + 1)?;
+            if code == b'u' {
+                let mut unit = 0;
+                for &byte in bytes.get(end + 2..end + 6)? {
+                    unit = unit * 16 + char::from(byte).to_digit(16)?;
+                }
+                unescape.unit(unit, &mut out);
+                end += 6;
             } else {
-                from = at + 6;
-                unescape.unit(u32::from_str_radix(&text[at + 2..from], 16).ok()?, &mut out);
+                unescape.finish(&mut out);
+                out.push(simple(code)?);
+                end += 2;
             }
+            let from = end;
+            end += plain(&bytes[from..]);
+            unescape.plain(&text[from..end], &mut out);
         }
-        unescape.plain(&text[from..end], &mut out);
+        if bytes[end] != b'"' {
+            return None;
+        }
+        self.at = end + 1;
         unescape.finish(&mut out);
         Some(out.into())
     }

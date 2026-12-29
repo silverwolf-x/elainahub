@@ -152,7 +152,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         }
         // 不包在消息里的图片和文件。
         "input_image" | "input_file" => {
-            item.0.push(("type".into(), Node { raw: "", kind: Kind::Text(kind.clone()) }));
+            item.insert("type".into(), Node { raw: "", kind: Kind::Text(kind.clone()) });
             let node = Node { raw: "", kind: Kind::Object(item) };
             push(&mut request.messages, Role::User, content_part(node, context).into_iter().collect());
             return Ok(());

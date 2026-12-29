@@ -362,7 +362,7 @@ impl Losses {
 
     /// 对象里剩下的都是没读懂的键。空值和 false 写不写都一样，不算丢失。
     pub fn rest(&mut self, prefix: &str, fields: Fields<'_>) {
-        for (key, value) in fields.0 {
+        for (key, value) in fields.remaining() {
             let blank = match &value.kind {
                 Kind::Null | Kind::Bool(false) => true,
                 Kind::List(items) => items.is_empty(),

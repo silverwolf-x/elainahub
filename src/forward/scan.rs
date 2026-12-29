@@ -500,6 +500,10 @@ impl Scan {
         } else {
             parent.child(&self.text)
         };
+        // 重复的强度或外层对象以最后一次为准，包括 null 和不含强度的对象。
+        if matches!(self.slot, Slot::Effort | Slot::Reasoning | Slot::Generation) {
+            self.effort = None;
+        }
         if self.slot == Slot::Model {
             if self.ignore_model {
                 self.slot = Slot::Skip;
@@ -611,7 +615,10 @@ impl Scan {
 pub fn effort(body: &[u8]) -> Option<Box<str>> {
     let mut scan = Scan::new(true);
     // 只有 `model` 写坏了才会出错，这里不看它。
-    scan.feed(body).ok()?;
+    if let Err(why) = scan.feed(body) {
+        log::warn!("读取发送强度失败：{why}");
+        return None;
+    }
     scan.effort
 }
 

@@ -91,8 +91,9 @@ pub struct Forced {
 impl Forced {
     /// 会不会改到推理强度。O(字段数)。
     pub(crate) fn touches_effort(&self) -> bool {
-        let holds = |key: &str| matches!(key, "reasoning" | "reasoning_effort" | "output_config" | "generationConfig");
-        let writes = |value: &Value| value.is_string() || value.get("effort").is_some();
+        let holds = |key: &str| matches!(key, "reasoning" | "reasoning_effort" | "output_config" | "generationConfig" | "generation_config");
+        let writes = |value: &Value| value.is_string() || value.get("effort").is_some()
+            || value.get("thinkingLevel").is_some() || value.pointer("/thinkingConfig/thinkingLevel").is_some();
         self.set.keys().chain(&self.drop).any(|key| holds(key))
             || self.default.iter().any(|(key, value)| holds(key) && writes(value))
     }
@@ -100,7 +101,9 @@ impl Forced {
     /// 改成合要求的正文；本来就合要求时是 `None`，原文一个字节都不动。读不懂的也原样发，由上游报错。
     /// 时间和空间 O(正文字节数)。
     pub(crate) fn apply(&self, body: &[u8], session: Option<&[u8]>) -> Option<Vec<u8>> {
-        let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
+        let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body)
+            .inspect_err(|e| log::warn!("强制参数未应用，正文解析失败：{}:{}", e.line(), e.column()))
+            .ok()?;
         let mut changed = false;
         for key in &self.drop {
             changed |= all.remove(key).is_some();
@@ -108,13 +111,13 @@ impl Forced {
         for (key, value) in &self.set {
             let wanted = value.to_string();
             if all.get(key).is_none_or(|old| old.get() != wanted) {
-                all.insert(key.clone(), RawValue::from_string(wanted).ok()?);
+                all.insert(key.clone(), RawValue::from_string(wanted).expect("serialized JSON value"));
                 changed = true;
             }
         }
         for (key, value) in &self.default {
             if !all.contains_key(key) {
-                all.insert(key.clone(), RawValue::from_string(value.to_string()).ok()?);
+                all.insert(key.clone(), RawValue::from_string(value.to_string()).expect("serialized JSON default"));
                 changed = true;
             }
         }
@@ -124,7 +127,7 @@ impl Forced {
         {
             let text = old.get();
             let list = format!(r#"[{{"type":"message","role":"user","content":[{{"type":"input_text","text":{text}}}]}}]"#);
-            *old = RawValue::from_string(list).ok()?;
+            *old = RawValue::from_string(list).expect("message wrapping a JSON string");
             changed = true;
         }
         // 上游对缓存键限长 64，超长的宁可不写。
@@ -133,10 +136,10 @@ impl Forced {
             && !self.session.is_empty()
             && !all.contains_key(&self.session)
         {
-            all.insert(self.session.clone(), RawValue::from_string(Value::from(id).to_string()).ok()?);
+            all.insert(self.session.clone(), RawValue::from_string(Value::from(id).to_string()).expect("serialized session"));
             changed = true;
         }
-        if changed { serde_json::to_vec(&all).ok() } else { None }
+        changed.then(|| serde_json::to_vec(&all).expect("string keys and validated JSON values"))
     }
 }
 

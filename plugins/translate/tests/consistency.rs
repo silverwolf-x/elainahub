@@ -34,6 +34,7 @@ macro_rules! holds {
 #[derive(Default)]
 struct Sink {
     bytes: Vec<u8>,
+    effort: Option<String>,
     losses: Vec<String>,
     error: String,
 }
@@ -45,7 +46,7 @@ extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, _b: Str<'_>) {
     match op {
         op::BYTES => sink.bytes.extend(a.bytes().unwrap_or_default()),
         op::LOSS => sink.losses.push(text()),
-        op::EFFORT => {}
+        op::EFFORT => sink.effort = Some(text()),
         op::ERROR => sink.error = text(),
         _ => sink.error = format!("转换插件用了操作 {op}"),
     }
@@ -124,7 +125,19 @@ impl Kit {
             return Err(sink.error);
         }
         let raw = String::from_utf8(sink.bytes).map_err(|e| e.to_string())?;
-        let sent = serde_json::from_str(&raw).map_err(|e| format!("{e}：{raw}"))?;
+        let sent: Value = serde_json::from_str(&raw).map_err(|e| format!("{e}：{raw}"))?;
+        if from != to {
+            let path = match to {
+                CHAT => "/reasoning_effort",
+                RESPONSES => "/reasoning/effort",
+                MESSAGES => "/output_config/effort",
+                GEMINI => "/generationConfig/thinkingConfig/thinkingLevel",
+                _ => return Err(format!("未知目标协议 {to}")),
+            };
+            if sent.pointer(path).and_then(Value::as_str) != sink.effort.as_deref() {
+                return Err(format!("上报的推理强度与 {path} 不符"));
+            }
+        }
         Ok(Turn { kit: self, state, raw, sent, losses: sink.losses })
     }
 }

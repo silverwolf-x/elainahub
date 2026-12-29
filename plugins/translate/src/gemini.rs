@@ -124,7 +124,7 @@ fn read_tools<'a>(tool: Node<'a>, request: &mut Request<'a>, context: &mut Conte
         context.losses.rest("tools[].functionDeclarations[].", one);
     }
     // 剩下的键都是 Google 自己执行的工具，例如 googleSearch。
-    for (kind, _) in tool.0 {
+    for (kind, _) in tool.remaining() {
         context.hosted(&kind)?;
         context.losses.add(&format!("tools[].{kind}"));
     }
