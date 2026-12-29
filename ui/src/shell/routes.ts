@@ -74,9 +74,6 @@ export function setQuery(query: Record<string, string>, history: "push" | "repla
 }
 /** 现在这一页和筛选，不带 #/。交给网关打开浏览器用，只留它收的字符。 */
 export const here = () => (link(route().page, ...route().args.filter(Boolean)).slice(2) + search(route().query)).replace(/[!'()*~]/g, (one) => "%" + one.charCodeAt(0).toString(16));
-/** 等换过的地址写进浏览器历史。提示条和对话框自己会压一条历史，要等这个再出，不然旧地址留在下面，它们一关就退回去。
- * 界面框架不说什么时候写完，它在下一两轮任务里写，100 毫秒够用。 */
-export const moved = () => new Promise<void>((done) => setTimeout(done, 100));
 /** 登录办完，把口令从地址和历史里去掉。办完之前留着：中途页面重新加载，还能接着登录。 */
 export function dropLogin() {
   const found = login();

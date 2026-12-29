@@ -11,7 +11,7 @@ import { ChannelsHead, ChannelsTitle } from "../pages/Channels";
 import { Icon, IconButton, Page, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { accountsDown, Banners } from "./Banners";
-import { dropLogin, go, login, moved, PAGES, route } from "./routes";
+import { dropLogin, go, login, PAGES, route } from "./routes";
 import { SignIn, spent } from "./SignIn";
 import { Version } from "./Version";
 
@@ -53,7 +53,6 @@ async function enter() {
       if (login()?.value !== given.value) continue;
       dropLogin();
       if (!wrong) continue;
-      await moved();
       // 票用过或过期时还没登录，落到登录页说明。
       if (given.kind === "o") spent.set(true);
       if (given.kind !== "o" || adminToken()) toast({ text: why(wrong), tone: "red" });
