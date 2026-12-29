@@ -2,9 +2,9 @@ import { t } from "nsh/i18n";
 import { Canvas, computed, Text, token, View } from "nsh";
 import { FAILURES } from "../../shell/routes";
 import { Jump } from "../../shell/Jump";
-import { type Account, type Balance, type Channel, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
+import { type Account, type Balance, type Channel, type Endpoint, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
-import { brandTitle, Dots, Icon, type IconName, isBrand, Label, Mini, modelBrands, tip, type Tone } from "../../ui";
+import { brandTitle, Dots, type Face, Icon, type IconName, isBrand, Label, Mini, modelBrands, PROTOCOLS, tip, type Tone } from "../../ui";
 import { channels, groupOf, groupsIn, type Print, prints, sites } from "./state";
 import { GROW } from "../../ui/tokens";
 import { runOf, testing, VERDICT } from "./test";
@@ -28,6 +28,19 @@ export const host = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/
 export const protocolsOf = (channel: Channel) => channel.discovery.endpoints.filter((one) => one.status === "yes").map((one) => one.protocol);
 /** 几个渠道合起来有哪几种接口。 */
 export const facesOf = (list: Channel[]): Protocol[] => [...new Set(list.flatMap(protocolsOf))];
+/** 一种接口检测下来怎么样。 */
+export const faceLook = (one?: Endpoint) => (one?.status === "yes" ? { text: t("channels.usable"), icon: "ok" as const, tone: "green" as const }
+  : one?.status === "no" ? { text: t(one.manual ? "channels.face_off" : "channels.none"), icon: "cancel" as const, tone: "faint" as const }
+  : { text: t("channels.undetected"), icon: "info" as const, tone: "muted" as const });
+/** 四种接口各怎么样，给 Protocols 画。几个分组合起来时，有一个能用就算能用。O(渠道数)。 */
+export const facesIn = (list: { endpoints: Endpoint[]; ws: boolean }[]): Face[] => PROTOCOLS.map((id) => {
+  const all = list.map((one) => ({ ws: one.ws, at: one.endpoints.find((at) => at.protocol === id) }));
+  const good = all.filter((one) => one.at?.status === "yes");
+  const main = (good[0] ?? all.find((one) => one.at?.status !== "no") ?? all[0])?.at;
+  const ws = id === "responses" && good.some((one) => one.ws);
+  return { id, on: good.length > 0, ws, note: [faceLook(main).text, ws && t("ui.ws_on"), all.length > 1 ? t("channels.groups_usable", { usable: good.length, total: all.length }) : say(main?.reason)].filter(Boolean).join("\n") };
+});
+export const channelFaces = (list: Channel[]) => facesIn(list.map((one) => ({ endpoints: one.discovery.endpoints, ws: one.websocket })));
 
 export const siteBrand = (kind: Site["kind"]) => (kind === "new_api" ? "newapi" : kind ?? "site");
 /** 哪种站点；粘贴密钥来的不知道是哪种。 */
@@ -191,7 +204,7 @@ export function State(props: { account: Account }) {
     </View>
   );
 }
-export function stateText(account: Account) {
+function stateText(account: Account) {
   const now = account.status, look = stateOf(account);
   return now.state === "cooling" ? t("channels.cooling_for", { time: T.brief(now.until_ms - Date.now()) }) : look.tone === "green" || look.tone === "faint" ? undefined : look.text;
 }
@@ -314,7 +327,8 @@ export function Windows(props: { account: Account; most?: number }) {
         {(one) => (
           <View tooltip={tip(`${fullName(one().label)} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${fullName(one().label)} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-1.5">
             <View class="w-14"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
-            <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={windowTone(one().used)} /></View>
+            {/* 条短于 40 就换到第二行，被这一行的高度盖住，只留数字。 */}
+            <View class="h-full min-w-0 flex-1 flex-row flex-wrap overflow-hidden"><View class="h-full w-0" /><View class="h-full min-w-10 flex-1 justify-center"><Level value={one().used / 1000} tone={windowTone(one().used)} /></View></View>
             <Text class={`w-8 text-right text-xs font-semibold tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
             <Text class="w-6.5 text-right text-xs tabular-nums text-muted-foreground">{one().reset > Date.now() ? T.brief(one().reset - Date.now()) : "–"}</Text>
           </View>
@@ -325,7 +339,7 @@ export function Windows(props: { account: Account; most?: number }) {
 }
 /** 细条，两个节点。绿是还多，黄是用了八成，红是快没了。 */
 export const Level = (props: { value: number; tone: "red" | "yellow" | "default" }) => (
-  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
+  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ translate: [`${Math.min(100, Math.max(0, props.value * 100)) - 100}%`, 0] }} /></View>
 );
 const FLEET = { ok: "edge", wait: "warning", bad: "destructive", off: "track" } as const;
 export const kindOf = (one: Account): keyof typeof FLEET => { const look = stateOf(one); return look.tone === "red" ? "bad" : look.tone === "yellow" ? "wait" : look.tone === "faint" ? "off" : "ok"; };

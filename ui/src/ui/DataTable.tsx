@@ -3,13 +3,13 @@ import { computed, effect, type JSX, List, type ListRef, signal, Text, untracked
 import { Button as Base, DataTable as BaseTable, type DataTableRef } from "nsh/base";
 import type { AmountKind } from "../text";
 import { Amount } from "./Amount";
-import { Pill, type PillSpec } from "./Badge";
+import { Pills, type PillSpec } from "./Badge";
 import { Button } from "./Button";
 import type { Layout } from "./Columns";
 import { Icon, type IconName } from "./Icon";
 import { Tap } from "./Line";
 import { tip } from "./Tip";
-import { RING, SIZE, type Tone as IconTone } from "./tokens";
+import { RING, type Tone as IconTone } from "./tokens";
 
 export interface Column<T> {
   key: string;
@@ -67,8 +67,10 @@ export function DataTable<T extends { id: string | number }>(props: {
   label: string;
   onRow?: (row: T) => void;
   empty?: JSX.Element;
-  /** 窄屏（小于 760）改画成一条条卡片。row 是函数，理由同上。 */
+  /** 窄屏改画成一条条卡片。row 是函数，理由同上。 */
   card: (row: () => T) => JSX.Element;
+  /** 什么时候画卡片，不给就是窗口窄于 760。 */
+  cards?: boolean;
   /** 每行两行字，两条基线全表对齐。 */
   twoLines?: boolean;
   /** 一行多高，不给就按几行字算。 */
@@ -175,7 +177,7 @@ export function DataTable<T extends { id: string | number }>(props: {
   const open = (at: number) => { const row = view()[at]; if (row) props.onRow?.(row); };
   const card = (row: () => T) => <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>{props.card(row)}</Base>;
   return (
-    <If when={windowSize().width < 760} else={
+    <If when={props.cards ?? windowSize().width < 760} else={
       <Each of={[`${props.layout?.epoch() ?? 0} ${props.columns.map((one) => one.width).join()}`]} key={(made) => made}>
         {() => (
           <BaseTable
@@ -201,13 +203,5 @@ export function DataTable<T extends { id: string | number }>(props: {
         </List>
       </If>
     </If>
-  );
-}
-
-function Pills(props: { list: PillSpec[] }) {
-  return (
-    <View class={`shrink-0 flex-row items-center gap-1 ${SIZE.pillHangStart}`}>
-      <Each of={props.list} key={(one) => one.text}>{(one) => <Pill text={one().text} tone={one().tone} tip={one().tip} />}</Each>
-    </View>
   );
 }

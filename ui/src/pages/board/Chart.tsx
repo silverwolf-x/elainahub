@@ -2,19 +2,18 @@ import { t } from "nsh/i18n";
 import { computed, type JSX, Text, View, windowSize } from "nsh";
 import { Jump } from "../../shell/Jump";
 import { Amount, ChartPress, Empty } from "../../ui";
-import { GROW } from "../../ui/tokens";
 import { midnight } from "../../span";
 import * as T from "../../text";
-import { type Bucket, buckets, type Metric, metric, openDay, range, show, tokensOf, valueOf } from "./data";
+import { type Bucket, buckets, days, type Metric, metric, openDay, range, show, tokensOf, valueOf } from "./data";
 
-function Tip(props: { row: Bucket; by: Metric }) {
+function Tip(props: { row: Bucket }) {
   return (
     <>
       <Text class="text-xs font-semibold text-popover-foreground">{props.row.label}</Text>
       <TipLine name={t("common.cost")}><Amount kind="money" value={props.row.cost} /></TipLine>
       <TipLine name={t("nav.requests")}><Amount kind="count" value={props.row.requests} /></TipLine>
       <TipLine name={t("common.tokens")}><Amount kind="tokens" value={tokensOf(props.row)} /></TipLine>
-      <Each of={[...props.row.parts].sort((a, b) => valueOf(b[1], props.by) - valueOf(a[1], props.by)).slice(0, 6)} key={(one) => one[0]}>{(one) => <TipLine name={one()[0]}><Text class="text-xs tabular-nums text-popover-foreground">{show(valueOf(one()[1], props.by), props.by)}</Text></TipLine>}</Each>
+      <Each of={[...props.row.parts].sort((a, b) => valueOf(b[1], metric()) - valueOf(a[1], metric())).slice(0, 6)} key={(one) => one[0]}>{(one) => <TipLine name={one()[0]}><Text class="text-xs tabular-nums text-popover-foreground">{show(valueOf(one()[1], metric()), metric())}</Text></TipLine>}</Each>
     </>
   );
 }
@@ -72,8 +71,8 @@ export function Trend() {
           <View class="min-h-0 flex-1 flex-row justify-start">
             <Each of={buckets()} key={(one) => one.at}>
               {(one) => (
-                <ChartPress class="h-full min-w-0 max-w-16 flex-1 items-center justify-end" label={`${one().label} ${show(valueOf(one(), metric()), metric())}`} tip={() => <Tip row={one()} by={metric()} />} onPress={() => openDay(midnight(one().at))}>
-                  <View class={`w-2/3 max-w-8 gap-px overflow-hidden rounded-t-sm ${GROW}`} style={{ height: `${(valueOf(one(), metric()) / (step() * 4)) * 100}%` }}>
+                <ChartPress class="h-full min-w-0 max-w-16 flex-1 items-center justify-end" label={`${one().label} ${show(valueOf(one(), metric()), metric())}`} tip={() => <Tip row={one()} />} onPress={() => openDay(midnight(one().at))}>
+                  <View class="w-2/3 max-w-8 gap-px overflow-hidden rounded-t-sm" style={{ height: `${(valueOf(one(), metric()) / (step() * 4)) * 100}%` }}>
                     <Each of={layers(one())} key={(part) => part.at}>{(part) => <View class={`w-full ${LAYERS[part().at]}`} style={{ flexGrow: part().value, flexBasis: 0 }} />}</Each>
                   </View>
                 </ChartPress>
@@ -115,21 +114,21 @@ export function Legend() {
   );
 }
 
-/** 一天一格，一列一周，周一在上，铺满给它的宽度。看板和托盘面板共用。 */
-export function Heat(props: { weeks: number; days: Bucket[]; by: Metric; onDay: (at: number) => void; class?: string }) {
+/** 一天一格，一列一周，周一在上，铺满给它的宽度。 */
+export function Heat(props: { weeks: number }) {
   /** 有用量的日子从少到多排好，四等分，一档一个深浅。按峰值的比例分的话，有一天特别多，其余就全是最浅的。O(天数 log 天数)。 */
-  const cuts = computed(() => { const used = props.days.map((one) => valueOf(one, props.by)).filter((value) => value > 0).sort((a, b) => a - b); return [0.25, 0.5, 0.75].map((part) => used[Math.floor(used.length * part)]); });
+  const cuts = computed(() => { const used = days().map((one) => valueOf(one, metric())).filter((value) => value > 0).sort((a, b) => a - b); return [0.25, 0.5, 0.75].map((part) => used[Math.floor(used.length * part)]); });
   const weeks = () => {
-    const first = props.days[0];
+    const first = days()[0];
     if (!first) return [];
-    const cells: (Bucket | null)[] = [...Array<null>((new Date(first.at).getDay() + 6) % 7).fill(null), ...props.days];
+    const cells: (Bucket | null)[] = [...Array<null>((new Date(first.at).getDay() + 6) % 7).fill(null), ...days()];
     // 不足一周的地方补空位，最后一列和别的列一样高。
     const out = Array.from({ length: Math.ceil(cells.length / 7) }, (_, i) => ({ id: i, list: Array.from({ length: 7 }, (_, d) => ({ d, cell: cells[i * 7 + d] ?? null })) }));
     return out.slice(-props.weeks);
   };
-  const shade = (one: Bucket) => { const value = valueOf(one, props.by); return SHADE[value > 0 ? 1 + cuts().filter((cut) => value >= cut).length : 0]; };
+  const shade = (one: Bucket) => { const value = valueOf(one, metric()); return SHADE[value > 0 ? 1 + cuts().filter((cut) => value >= cut).length : 0]; };
   return (
-    <View class={`flex-row gap-0.75 ${props.class ?? "p-4"}`}>
+    <View class="flex-row gap-0.75 p-4">
       <Each of={weeks()} key={(week) => week.id}>
         {(week) => (
           <View class="min-w-0 flex-1 gap-0.75">
@@ -137,7 +136,7 @@ export function Heat(props: { weeks: number; days: Bucket[]; by: Metric; onDay: 
               {(one) => (
                 <If when={one().cell} else={<View class="w-full aspect-square rounded-sm border border-line" />}>
                   {(cell) => (
-                    <ChartPress class="w-full rounded-sm" label={`${cell().label} ${show(valueOf(cell(), props.by), props.by)}`} tip={() => <Tip row={cell()} by={props.by} />} onPress={() => props.onDay(cell().at)}>
+                    <ChartPress class="w-full rounded-sm" label={`${cell().label} ${show(valueOf(cell(), metric()), metric())}`} tip={() => <Tip row={cell()} />} onPress={() => openDay(cell().at)}>
                       <View class={`w-full aspect-square rounded-sm ${shade(cell())}`} />
                     </ChartPress>
                   )}
