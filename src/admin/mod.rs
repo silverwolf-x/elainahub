@@ -143,7 +143,7 @@ async fn open_session(app: &App, headers: &HeaderMap, loopback: bool, body: Inco
     let body = Limited::new(body, 4096).collect().await;
     let body = body.map_err(|e| Failure::bad(Said::new("error.body_unread").with("detail", e.to_string())))?.to_bytes();
     let page = page_name(&body)?;
-    if app.opened_recently() {
+    if !app.may_open() {
         return Err(Failure::new(StatusCode::TOO_MANY_REQUESTS, "too_soon", Said::new("error.panel_recent")));
     }
     show_page(app, page)?;

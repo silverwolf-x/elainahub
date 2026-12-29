@@ -149,6 +149,8 @@ pub(crate) struct App {
     panel: OnceLock<PanelDo>,
     /// 打开管理页和托盘面板用的一次性口令，和发出的时间。
     tickets: Mutex<Vec<(String, Instant)>>,
+    /// 登录页上次让这台电脑打开浏览器的时间。
+    opened: Mutex<Option<Instant>>,
     /// 实际监听的地址。端口被占时和配置里的不同。
     pub(crate) addr: SocketAddr,
 }
@@ -168,9 +170,14 @@ impl App {
         all
     }
 
-    /// 刚打开过页面：3 秒内发过票。
-    pub(crate) fn opened_recently(&self) -> bool {
-        self.tickets().iter().any(|(_, made)| made.elapsed() < Duration::from_secs(3))
+    /// 登录页每 3 秒最多打开一次浏览器。能开就记下时间。
+    pub(crate) fn may_open(&self) -> bool {
+        let mut last = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = last.is_none_or(|at| at.elapsed() >= Duration::from_secs(3));
+        if ready {
+            *last = Some(Instant::now());
+        }
+        ready
     }
 
     /// 口令对就换成管理口令，同一个只能换一次。比摘要，不泄漏比较到第几个字符。
@@ -532,6 +539,7 @@ impl Gateway {
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),
             tickets: Mutex::default(),
+            opened: Mutex::default(),
             addr,
         });
         let (stop, stopped) = watch::channel(false);
