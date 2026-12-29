@@ -93,7 +93,7 @@
 | `site.query_failed` | balance | 别的查询失败（含缺权限的 403），详情在 `balance.error` | 显示原因 |
 | `site.no_ratio` | ratio | 站点列出的分组没有数字倍率（例如 `auto`），或还没有分组 | 显示原因 |
 
-站点余额每查一次（`checked_ms` 变了）推一次 `config` 事件，页面收到后重读。
+站点余额每查一次（`checked_ms` 变了）推一次 `config` 事件，页面收到后重读。同步被站点拒绝登录时马上在后台重查一次，不等下一轮。
 
 单个账号的 `balance.error`、`balance.rate_why` 照旧（粘贴的密钥是 `balance.unsupported`、`rate.unsupported` 等）。没登录时不显示倍率，也不编站点余额。登录过但还没有分组的站点也给 `balance`。
 
