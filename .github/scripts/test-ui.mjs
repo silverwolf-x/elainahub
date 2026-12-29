@@ -15,6 +15,7 @@ const WIDTHS = [380, 759, 760, 1180, 1400, 1700, 2560];
 const MASS_CHANNELS = 300;
 const MASS_ACCOUNTS = 1200;
 const MASS_REQUESTS = 10_000;
+const MASS_GROUPS = 40;
 const PARALLEL = 4;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const argv = process.argv.slice(2);
@@ -89,11 +90,18 @@ async function cdp(endpoint) {
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
     if (!message.id) return listeners.forEach((one) => one(message));
+    if (!waiting.has(message.id)) return; // 超时后迟到的回话
     const { done, fail } = waiting.get(message.id);
     waiting.delete(message.id);
     message.error ? fail(new Error(message.error.message)) : done(message.result);
   };
-  const send = (method, params = {}, sessionId) => new Promise((done, fail) => { waiting.set(++next, { done, fail }); socket.send(JSON.stringify({ id: next, method, params, sessionId })); });
+  const send = (method, params = {}, sessionId) => new Promise((done, fail) => {
+    const id = ++next;
+    // 每条命令都有上限：浏览器不回话时报出是哪一条，不无限等。
+    const timer = setTimeout(() => { waiting.delete(id); fail(new Error(method + " 20 秒没有回话：" + JSON.stringify(params).slice(0, 120))); }, 20_000);
+    waiting.set(id, { done: (got) => { clearTimeout(timer); done(got); }, fail: (error) => { clearTimeout(timer); fail(error); } });
+    socket.send(JSON.stringify({ id, method, params, sessionId }));
+  });
   return { send, on: (one) => listeners.push(one) };
 }
 
@@ -125,8 +133,9 @@ function inspect() {
     }
   };
   walk(document.body);
-  // 浮层（弹窗、提示、吸顶表头）盖住下面的字是有意的：上层在固定或吸附层里且另一个不在同一层时忽略。
-  const layer = (el) => { for (let up = el; up; up = up.parentElement) if (["fixed", "sticky"].includes(getComputedStyle(up).position)) return up; return null; };
+  // 分层比较：只有同一层里的字互相盖住才算。层是最近的对话框（抽屉、弹窗）或固定、吸附祖先，
+  // 上层盖住下层页面是有意的。页面里的普通卡片和面板不算层，跨卡片边缘盖住照样报。
+  const layer = (el) => { for (let up = el; up; up = up.parentElement) if (up.matches("dialog, [role=dialog], [role=alertdialog]") || ["fixed", "sticky"].includes(getComputedStyle(up).position)) return up; return null; };
   boxes.sort((a, b) => a.top - b.top);
   for (let i = 0; i < boxes.length; i++)
     for (let j = i + 1; j < boxes.length && boxes[j].top < boxes[i].bottom; j++) {
@@ -134,12 +143,6 @@ function inspect() {
       // 行高留白会让上下两行的矩形咬住几像素，所以纵向要超过 4px、横向超过 2px 才算盖住。
       if (a.el === b.el || Math.min(a.right, b.right) - Math.max(a.left, b.left) <= 2 || Math.min(a.bottom, b.bottom) - b.top <= 4) continue;
       if (layer(a.el) !== layer(b.el)) continue;
-      // 抽屉、弹窗常用绝对定位：交叠处被一块大的（至少 300x200）不透明面板盖住、而字不在面板里时，用户看不见它。
-      // 只认大面板，小药丸底色盖住别的字仍然算问题。
-      const top = document.elementFromPoint((Math.max(a.left, b.left) + Math.min(a.right, b.right)) / 2, (b.top + Math.min(a.bottom, b.bottom)) / 2);
-      let panel = top;
-      while (panel && !(panel.offsetWidth >= 300 && panel.offsetHeight >= 200 && !/rgba\(.*, 0\)$|transparent/.test(getComputedStyle(panel).backgroundColor))) panel = panel.parentElement;
-      if (panel && (!panel.contains(a.el) || !panel.contains(b.el))) continue;
       problems.push({ kind: "重叠", what: "“" + a.text + "”(" + name(a.el) + ") 与 “" + b.text + "”(" + name(b.el) + ")" });
     }
   for (const el of document.querySelectorAll("body *")) {
@@ -195,6 +198,16 @@ function mass(path, body) {
   }
 }
 
+const SECTIONS = ["access", "network", "forward", "storage", "program", "updates", "advanced"].map((part) => "settings/" + part);
+/** 一个聚合站点带几十个分组。分组是照第一个渠道复制的。 */
+function grouped(path, body) {
+  if (path !== "state" || !body.channels?.length) return;
+  const groups = copies(body.channels.slice(0, 1), MASS_GROUPS, (channel, at) => put(channel, { id: 5000 + at, name: "分组渠道 " + at }));
+  body.channels.push(...groups);
+  const names = groups.map((_, at) => (at % 5 ? "group-" + at : LONG + at));
+  body.sites.push({ id: 9001, name: "聚合站点 " + LONG, kind: "new_api", base_url: "https://relay.example.invalid", user: "fake", enabled: true, order: "ratio", groups: Object.fromEntries(names.map((name, at) => [name, 5000 + at])), ratios: Object.fromEntries(names.map((name, at) => [name, at % 3 ? at / 7 : 123456.789])), keys: MASS_GROUPS, can_sync: true, synced_at_ms: Date.now(), balance: { left: 987654321.12, used: 1, total: null, currency: "USD", low: false, unlimited: false, checked_ms: Date.now(), error: null, rate: null, rate_why: null } });
+}
+
 async function main() {
   rmSync(out, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   mkdirSync(join(work, "data"), { recursive: true });
@@ -228,6 +241,22 @@ async function main() {
   const sessions = new Map();
   browser.on((message) => sessions.get(message.sessionId)?.(message));
 
+  // 先验检测器本身：面板里、面板边缘、小药丸底色的真重叠必须抓到，对话框盖住页面不能报。改坏了退出 2。
+  {
+    const at = (text, x, y, more = "") => '<span style="position:absolute;left:' + x + 'px;top:' + y + 'px;' + more + '">' + text + "</span>";
+    const panel = '<div style="position:absolute;left:0;top:0;width:400px;height:300px;background:#eee">';
+    const html = panel + at("面板内甲", 20, 20) + at("面板内乙", 30, 22) + at("边缘内", 350, 100) + "</div>" + at("边缘外", 370, 102) +
+      at("药丸", 20, 150, "background:#cde;padding:0 20px") + at("数字", 30, 150) + at("页面字", 500, 50) +
+      '<div role="dialog" style="position:absolute;left:480px;top:0;width:400px;height:300px;background:#fff">' + at("对话框字", 25, 52) + "</div>";
+    const { targetId } = await browser.send("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await browser.send("Target.attachToTarget", { targetId, flatten: true });
+    const got = await browser.send("Runtime.evaluate", { expression: "document.body.innerHTML = " + JSON.stringify(html) + "; (" + inspect.toString() + ")().problems.map(p => p.what).join()", returnByValue: true }, sessionId);
+    const said = got.result.value;
+    for (const word of ["面板内甲", "边缘外", "药丸"]) if (!said.includes(word)) throw new Error("重叠检测漏了 " + word + "：" + said);
+    if (said.includes("对话框字")) throw new Error("重叠检测把对话框盖住页面当成了问题：" + said);
+    console.log("检测器自检通过");
+    await browser.send("Target.closeTarget", { targetId });
+  }
   const found = [];
   const shots = new Map();
   const numbers = [];
@@ -244,6 +273,8 @@ async function main() {
       const path = new URL(request.url).pathname.slice("/api/".length);
       // 实时推送是长连接，登录信息接口不改。
       if (path === "live" || path === "session") return tab("Fetch.continueRequest", { requestId });
+      // 带口令打开页面时先拿 requests?limit=1 校验一次，放过第一次，否则停在登录页，测不到各页。
+      if (fail && !passed && request.url.endsWith("/api/requests?limit=1")) { passed = true; return tab("Fetch.continueRequest", { requestId }); }
       if (delay) await sleep(delay);
       if (fail) return tab("Fetch.fulfillRequest", { requestId, responseCode: 500, body: Buffer.from('{"error":{"code":"test"}}').toString("base64") });
       if (!change || responseStatusCode !== 200) return tab("Fetch.continueRequest", { requestId });
@@ -253,15 +284,21 @@ async function main() {
       return tab("Fetch.fulfillRequest", { requestId, responseCode: 200, body: Buffer.from(JSON.stringify(body)).toString("base64") });
     };
     let broken;
+    let passed = false;
     sessions.set(sessionId, ({ method, params }) => {
       if (method === "Runtime.exceptionThrown") errors.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text);
       // 报错场景里浏览器自己记的 500 是脚本造的，不是页面的错。
       if (method === "Runtime.consoleAPICalled" && params.type === "error") errors.push(params.args.map((one) => one.value ?? one.description).join(" "));
-      if (method === "Fetch.requestPaused") intercept(params).catch((error) => { broken ??= error; });
+      if (method === "Fetch.requestPaused") intercept(params).catch((error) => {
+        // 页面重新加载时，还在路上的请求被浏览器取消，这两种错就是它，不是脚本坏了。
+        if (!/Invalid InterceptionId|No resource with given identifier/.test(error.message)) broken ??= error;
+      });
     });
     await tab("Runtime.enable");
     await tab("Page.enable");
     await tab("Performance.enable");
+    // 记下页面最后一次变化的时刻，用来等内容出现，不用固定等待。
+    await tab("Page.addScriptToEvaluateOnNewDocument", { source: "new MutationObserver(() => { window.__last = performance.now(); }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true })" });
     await tab("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }] });
     if (change || fail || delay) await tab("Fetch.enable", { patterns: [{ urlPattern: "*/api/*", requestStage: "Response" }] });
     const evaluate = async (expression) => {
@@ -275,13 +312,18 @@ async function main() {
     const ready = "!!document.querySelector('.nsh-root') && document.querySelector('.nsh-root').innerText.trim().length > 0" + (signedOut ? "" : " && !!document.querySelector('[role=navigation]')");
     let rendered = false;
     while (!(rendered = await evaluate(ready)) && Date.now() - began < 15_000 + delay) await sleep(50);
-    const first = Date.now() - began;
+    /** 等页面连续 300ms 没有变化，返回最后一次变化的时刻；一直在动就最多等 4 秒。 */
+    const quiet = () => evaluate("new Promise(done => { const began = performance.now(); const poll = () => performance.now() - (window.__last ?? 0) > 300 || performance.now() - began > 4000 ? done(window.__last ?? 0) : setTimeout(poll, 30); poll(); })");
     for (const page of pages)
       for (const width of widths) {
         await tab("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
-        const switched = Date.now();
+        await quiet();
+        const switched = await evaluate("performance.now()");
         if (!signedOut) await evaluate("location.hash = '#/" + page + "'");
-        await sleep(700);
+        const settled = await quiet();
+        const switching = Math.max(0, Math.round(settled - switched));
+        // 聚合分组改成原地展开后，这里把收起的行点开。
+        if (page === "channels") { await evaluate("[...document.querySelectorAll('[aria-expanded=false]:not([aria-haspopup])')].slice(0, 3).forEach(el => el.click())"); await quiet(); }
         const result = await evaluate("(" + inspect.toString() + ")()");
         const shot = join(out, [label, page.replaceAll("/", "_"), width].join("-") + ".png");
         writeFileSync(shot, Buffer.from((await tab("Page.captureScreenshot")).data, "base64"));
@@ -295,7 +337,17 @@ async function main() {
           // 滚动最大的滚动容器，量最长的一帧间隔。
           const stall = await evaluate("new Promise(done => { const el = [...document.querySelectorAll('*')].filter(e => e.scrollHeight > e.clientHeight + 50 && /auto|scroll/.test(getComputedStyle(e).overflowY)).sort((a, b) => b.scrollHeight - a.scrollHeight)[0]; if (!el) return done(null); let last = performance.now(), worst = 0, n = 0; const step = now => { worst = Math.max(worst, now - last); last = now; el.scrollTop += 600; ++n < 30 ? requestAnimationFrame(step) : done(Math.round(worst)); }; requestAnimationFrame(step); })");
           const metrics = Object.fromEntries((await tab("Performance.getMetrics")).metrics.map((one) => [one.name, one.value]));
-          numbers.push({ page, width, "首屏ms": first, "切页ms(含固定等待700)": Date.now() - switched, "滚动最长帧ms": stall, "JS堆MB": Math.round(metrics.JSHeapUsedSize / 1048576), "DOM节点": result.nodes });
+          const firsts = [];
+          for (let round = 0; round < 3; round++) {
+            await tab("Page.navigate", { url: origin + "/?round=" + round + page + "#/" + page });
+            const until = Date.now() + 10_000;
+            while (!(await evaluate(ready).catch(() => false))) {
+              if (Date.now() > until) throw new Error("重新打开 " + page + " 10 秒没渲染出来");
+              await sleep(30);
+            }
+            firsts.push(Math.round(await quiet()));
+          }
+          numbers.push({ page, width, "首屏ms(3次中位)": firsts.sort((a, b) => a - b)[1], "切页ms": switching, "滚动最长帧ms": stall, "JS堆MB": Math.round(metrics.JSHeapUsedSize / 1048576), "DOM节点": result.nodes });
         }
       }
     if (broken) throw broken;
@@ -318,8 +370,8 @@ async function main() {
     while (sent < MASS_REQUESTS) {
       sent++;
       const response = await fetch(origin + "/v1/chat/completions", { method: "POST", headers: { authorization: "Bearer sk-fake-client", "content-type": "application/json" }, body: '{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}' });
-      await response.arrayBuffer();
-      if (!response.ok) throw new Error("造请求数据失败：" + response.status);
+      const text = await response.text();
+      if (!response.ok) throw new Error("造请求数据失败：" + response.status + " " + text);
     }
   }));
   const state = await api("GET", "state");
@@ -333,6 +385,8 @@ async function main() {
     { label: "常规", widths: WIDTHS, pages: MAIN },
     { label: "常规详情", widths: [380, 1400], pages: DETAILS },
     ...sweep(""),
+    { label: "设置各节", widths: [380, 1400], pages: SECTIONS },
+    { label: "聚合站点", widths: [380, 1180, 1400], pages: ["channels", "channels/" + (9001).toString(36).padStart(6, "0")], change: grouped },
     { label: "深色极端", widths: [380, 1400], pages: ["board", "requests", "channels", "settings"], change: extreme, dark: true },
     { label: "海量", widths: [1400], pages: ["channels", "requests", "board", "models"], change: mass },
     { label: "接口报错", widths: [1400], pages: MAIN, fail: true },
