@@ -283,7 +283,7 @@ struct Shared {
     wake: Condvar,
     status: Mutex<Status>,
     /// 两条只读连接：合计在扫全表时，列表和详情不用等它。
-    readers: [Mutex<Option<Db>>; 2],
+    readers: [Mutex<Option<(Db, Instant)>>; 2],
     live: broadcast::Sender<Option<Arc<RequestView>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     bodies_lost: AtomicU64,
@@ -367,14 +367,20 @@ impl Store {
         block_in_place(|| {
             let free = self.shared.readers.iter().find_map(|reader| reader.try_lock().ok());
             let mut slot = free.unwrap_or_else(|| lock(&self.shared.readers[0]));
-            let db = match slot.take() {
-                Some(db) => db,
-                None => Db::open(&self.shared.path, true)?,
+            let (db, opened) = match slot.take() {
+                Some((db, _)) => (db, false),
+                None => (Db::open(&self.shared.path, true)?, true),
             };
             let result = db.bounded(READ_LIMIT, work);
             // 库坏了会被换掉，不留着旧连接。
             if result.as_ref().err().is_none_or(|e| !e.is_corrupt()) {
-                *slot = Some(db);
+                *slot = Some((db, Instant::now()));
+            }
+            drop(slot);
+            if opened {
+                // 叫醒写线程，让它记下什么时候关这条连接。先过一下队列锁，免得叫在它睡着之前。
+                drop(lock(&self.shared.queue));
+                self.shared.wake.notify_one();
             }
             result
         })

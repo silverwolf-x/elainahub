@@ -156,6 +156,8 @@ pub(crate) struct App {
     tickets: Mutex<Vec<(String, Instant)>>,
     /// 登录页上次让这台电脑打开浏览器的时间。
     opened: Mutex<Option<Instant>>,
+    /// 正在打开的面板：口令、点图标的时间、换口令时已经过了多少毫秒。
+    opening: Mutex<Option<(String, Instant, Option<u128>)>>,
     /// 实际监听的地址。端口被占时和配置里的不同。
     pub(crate) addr: SocketAddr,
 }
@@ -200,7 +202,25 @@ impl App {
         let mut all = self.tickets();
         let at = all.iter().position(|(one, _)| sha256(one) == sha256(ticket))?;
         all.swap_remove(at);
+        if let Some((mine, clicked, redeemed)) = self.opening().as_mut()
+            && mine.as_str() == ticket
+        {
+            *redeemed = Some(clicked.elapsed().as_millis());
+        }
         Some(&self.admin_token)
+    }
+
+    fn opening(&self) -> MutexGuard<'_, Option<(String, Instant, Option<u128>)>> {
+        self.opening.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 面板第一次拿到数据时记一行。第一帧在换口令之前画出。级别用 warn，低于它的不进日志。
+    pub(crate) fn panel_served(&self) {
+        let done = self.opening().take_if(|(_, _, redeemed)| redeemed.is_some());
+        if let Some((_, clicked, Some(redeemed))) = done {
+            let data = clicked.elapsed().as_millis();
+            log::warn!("打开面板：点击到换口令 {redeemed} 毫秒（进程启动和界面初始化），到取到数据 {data} 毫秒");
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
@@ -559,6 +579,7 @@ impl Gateway {
             panel: OnceLock::new(),
             tickets: Mutex::new(update::handed().map(|ticket| (ticket, Instant::now())).into_iter().collect()),
             opened: Mutex::default(),
+            opening: Mutex::default(),
             addr,
         });
         let (stop, stopped) = watch::channel(false);
@@ -592,6 +613,16 @@ impl Gateway {
         let ticket = config::random_hex(16)?;
         self.app.tickets().push((ticket.clone(), Instant::now()));
         Ok(ticket)
+    }
+
+    /// 界面语言。
+    pub fn language(&self) -> String {
+        self.app.config().language.clone()
+    }
+
+    /// 点图标开面板时记下时间，用来量打开用了多久。
+    pub fn panel_opening(&self, ticket: &str, clicked: std::time::Instant) {
+        *self.app.opening() = Some((ticket.to_owned(), clicked, None));
     }
 
     /// 在浏览器里打开管理页的地址，口令用一次就作废。`page` 是地址里 `#/` 后面那段，空的是首页。

@@ -401,7 +401,7 @@ export const accountAction = (id: number, action: "reset" | "refresh" | "quota" 
 export const accountSecret = async (id: number, value?: string) => (await call<{ content?: string }>("POST", `accounts/${id}/secret`, { value })).content ?? "";
 
 // ---- 用量和额度（看板、渠道页）
-export type UsageBy = "hour" | "model" | "hour_model" | "upstream" | "account" | "key" | "protocol";
+export type UsageBy = "hour" | "day" | "model" | "hour_model" | "upstream" | "account" | "key" | "protocol";
 export interface UsageRow {
   /** 小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
