@@ -10,6 +10,7 @@ use hyper::Method;
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
+use crate::accounts::balance::{self, Balance};
 use crate::channels::discover::{exchange, key_models};
 use crate::config::SiteKind;
 use crate::forward::upstream::HttpClient;
@@ -62,6 +63,8 @@ pub(crate) struct Site {
     client: HttpClient,
     base: String,
     pub(crate) kind: SiteKind,
+    /// new-api 多少额度合 1 美元；sub2api 没有。
+    per_unit: Option<f64>,
     headers: HeaderMap,
     /// 登录换来的会话令牌，或者用户给的访问令牌。给报错打码用。
     pub(crate) session: String,
@@ -173,13 +176,35 @@ pub(crate) async fn connect(
     if let Some(id) = user_id.filter(|_| kind == SiteKind::NewApi) {
         headers.insert("new-api-user", HeaderValue::from(id));
     }
-    Ok(Site { client, base: base.to_owned(), kind, headers, session: token })
+    let per_unit = public["quota_per_unit"].as_f64().filter(|per| *per > 0.0);
+    Ok(Site { client, base: base.to_owned(), kind, per_unit, headers, session: token })
 }
 
 impl Site {
     async fn get(&self, path: &str) -> Result<Value, Said> {
         let answer = call(&self.client, &self.base, Method::GET, path, &self.headers, None).await?;
         unwrap(self.kind, path, answer)
+    }
+
+    /// 登录账户自己的余额，一个请求。
+    pub(crate) async fn balance(&self) -> Result<Balance, Said> {
+        let bad = |path: &str| Said::new("site.bad_answer").with("path", path).with("status", 200);
+        match self.kind {
+            // new-api: controller/user.go:487、514，quota 是剩下的额度。
+            SiteKind::NewApi => {
+                let path = "/api/user/self";
+                let me = self.get(path).await?;
+                let per = self.per_unit.ok_or_else(|| Said::new("balance.unit_missing").with("status", 200))?;
+                let left = me["quota"].as_f64().ok_or_else(|| bad(path))?;
+                Ok(balance::wallet(left / per, me["used_quota"].as_f64().map(|used| used / per)))
+            }
+            // sub2api: internal/server/routes/auth.go:257，handler/auth_handler.go:423。
+            SiteKind::Sub2api => {
+                let path = "/api/v1/auth/me";
+                let left = self.get(path).await?["balance"].as_f64().ok_or_else(|| bad(path))?;
+                Ok(balance::wallet(left, None))
+            }
+        }
     }
 
     /// 全部分组和密钥，停用的密钥也在。互不等待，同时问。时间 O(分组数 + 密钥数)。

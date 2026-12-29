@@ -955,6 +955,7 @@ pub(crate) async fn discover(
     client: &HttpClient,
     base_url: &str,
     key: &str,
+    shared_wallet: bool,
     old: Option<&Discovery>,
     early: Option<&(dyn Fn(Step) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
@@ -1065,8 +1066,7 @@ pub(crate) async fn discover(
     if let Some(broken) = flaky() {
         return Err(broken);
     }
-    // 后台检测不读余额：账号自己会查，再读一遍请求就翻倍。
-    let quota = if early.is_some() { Vec::new() } else { balance_quota(client, &base, key).await };
+    let quota = if early.is_some() || shared_wallet { Vec::new() } else { balance_quota(client, &base, key).await };
 
     let mut latency_ms = None;
     if let Some(first) = resolved.iter_mut().find(|r| r.endpoint.status == Availability::Yes) {

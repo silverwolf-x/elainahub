@@ -1,6 +1,6 @@
 //! 账号的运行状态：凭据、冷却、在途、额度。改配置不清空，换凭据才重来。
 //! 请求路径 O(1)：能不能用只读几个原子量，有冷却时才加锁。规则见 docs/plans/03-accounts.md。
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -46,6 +46,18 @@ const MARGIN_MS: i64 = 60_000;
 const MAX_REFUSED: u32 = 3;
 const BALANCE_USED_MS: i64 = 600_000;
 const BALANCE_IDLE_MS: i64 = 6 * 3_600_000;
+
+/// 余额该不该再查。没查过的马上查；用过的最多 10 分钟一次，没用的 6 小时一次；
+/// 连续查不到就逐次加倍，最长 6 小时。
+pub(crate) fn balance_stale(last: Option<&Balance>, failed: u32, used_ms: i64, now_ms: i64) -> bool {
+    let Some(last) = last else { return true };
+    let wait = match failed {
+        0 if used_ms > last.checked_ms => BALANCE_USED_MS,
+        0 => BALANCE_IDLE_MS,
+        n => (BALANCE_USED_MS << (n - 1).min(6)).min(BALANCE_IDLE_MS),
+    };
+    now_ms - last.checked_ms >= wait
+}
 /// 登录账号查用量的间隔：用过的、空闲的、失败退避的上限。
 const USAGE_USED_MS: i64 = 600_000;
 const USAGE_IDLE_MS: i64 = 30 * 60_000;
@@ -767,8 +779,11 @@ impl Pool {
         }
         let new = channels.iter().map(|c| (c.id, Arc::new(c.clone()))).collect();
         let before = std::mem::replace(&mut *write(&core.channels), new);
-        // 地址改了，读过的余额是旧地址的。
-        for channel in channels.iter().filter(|c| before.get(&c.id).is_some_and(|old| old.base_url != c.base_url)) {
+        // 地址改了，读过的余额是旧地址的；改记到站点上了，账号上的就不要了。
+        let stale = |c: &&Channel| {
+            before.get(&c.id).is_some_and(|old| old.base_url != c.base_url || (old.wallet.is_none() && c.wallet.is_some()))
+        };
+        for channel in channels.iter().filter(stale) {
             self.forget_balance(channel.id, false);
         }
         lock(&core.gates).retain(|id, _| channels.iter().any(|c| c.id == *id));
@@ -901,24 +916,41 @@ impl Pool {
         state.balance = Some(Balance { source, checked_ms: now_ms(), error: Some(why), ..Balance::default() });
     }
 
-    /// 到时间该查余额的账号。没查过的马上查；用过的最多 10 分钟一次，没用的 6 小时一次；
-    /// 连续查不到就逐次加倍，最长 6 小时。O(账号数)，不在请求路径上。
+    /// 到时间该自己查余额的账号，余额记在站点上的不在内。O(账号数)，不在请求路径上。
     pub(crate) fn balance_due(&self, now_ms: i64) -> Vec<u32> {
+        let channels = read(&self.0.channels);
         let accounts = read(&self.0.accounts);
         let due = accounts.values().filter(|a| {
             if a.kind != AccountKind::ApiKey || a.plan_quota() || !a.active.load(Relaxed) {
                 return false;
             }
+            if channels.get(&a.channel).is_some_and(|c| c.wallet.is_some()) {
+                return false;
+            }
             let s = a.state();
-            let Some(last) = &s.balance else { return true };
-            let wait = match s.balance_failed {
-                0 if s.last_used_ms > last.checked_ms => BALANCE_USED_MS,
-                0 => BALANCE_IDLE_MS,
-                n => (BALANCE_USED_MS << (n - 1).min(6)).min(BALANCE_IDLE_MS),
-            };
-            now_ms - last.checked_ms >= wait
+            balance_stale(s.balance.as_ref(), s.balance_failed, s.last_used_ms, now_ms)
         });
         due.map(|a| a.id).collect()
+    }
+
+    /// 余额记在站点上、还有账号开着的站点，和它的账号最近一次被用的时间。O(账号数)。
+    pub(crate) fn wallets_used(&self) -> BTreeMap<u32, i64> {
+        let channels = read(&self.0.channels);
+        let accounts = read(&self.0.accounts);
+        let mut sites = BTreeMap::new();
+        for a in accounts.values().filter(|a| a.kind == AccountKind::ApiKey && a.active.load(Relaxed)) {
+            if let Some(site) = channels.get(&a.channel).and_then(|c| c.wallet) {
+                let used = sites.entry(site).or_insert(0);
+                *used = a.state().last_used_ms.max(*used);
+            }
+        }
+        sites
+    }
+
+    /// 这个账号的余额记在哪个站点上。
+    pub(crate) fn wallet_of(&self, id: u32) -> Option<u32> {
+        let channel = self.get(id)?.channel;
+        read(&self.0.channels).get(&channel)?.wallet
     }
 
     /// 到时间该查限额的账号：没查过的、窗口刚重置的马上查；用过的 10 分钟一次，空闲的 30 分钟一次；
