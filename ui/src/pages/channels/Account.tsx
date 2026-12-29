@@ -6,7 +6,7 @@ import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { KIND } from "../../text";
 import { Button, Confirm, CopyButton, Drawer, Label, type MenuOption, Section, StateMark, TextField, toast } from "../../ui";
-import { Left, PrintLine, stateOf, Windows } from "./cells";
+import { Left, PrintLine, sharingSite, stateOf, Windows } from "./cells";
 import { Form } from "./Form";
 import { loginTo } from "./Login";
 import { ACCOUNT, accountTarget } from "./settings";
@@ -78,7 +78,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} see={one().last_used_ms > 0 ? { label: t("channels.see_account_requests"), query: { account: String(one().id) }, before: close } : undefined} />
               <Fact name={t("channels.last_error")} tone="red" text={say(one().last_error)} see={{ label: t("board.see_failed"), query: { account: String(one().id), ...FAILURES }, before: close }} />
             </Section>
-            <If when={one().kind !== "client_login"}>
+            <If when={one().kind !== "client_login" && sharingSite(props.channel.id) === undefined}>
               <Section title={signedIn(one()) ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy()[`usage${one().id}`] || busy()[`balance${one().id}`]} onPress={() => void checkQuota(one())} />}>
                 <If when={one().windows.length}><Windows account={one()} /></If>
                 <If when={signedIn(one())} else={<View class="flex-row items-center gap-2"><Left accounts={[one()]} /><Label size="xs" tone="muted" grow wrap text={say(one().balance?.error) || (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>

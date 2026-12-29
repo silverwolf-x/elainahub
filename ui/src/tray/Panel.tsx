@@ -6,8 +6,8 @@ import { type Account, adminToken, type Banner, call, configure, firstOf, follow
 import { paced } from "../pace";
 import { cacheOf, sumOf, type Sum } from "../pages/board/data";
 import { quotas } from "../pages/board/Quota";
-import { brandsOf, Level, Money, pursesOf, SIGN, troubled, windowName, windowTone } from "../pages/channels/cells";
-import { channels, follow, phase } from "../pages/channels/state";
+import { brandsOf, Level, Money, pursesOf, sharedBalance, sharingSite, SIGN, siteBrand, troubled, windowName, windowTone } from "../pages/channels/cells";
+import { channels, follow, groupOf, phase } from "../pages/channels/state";
 import { followPlugins } from "../pages/plugins/data";
 import { errorText, RESULT } from "../pages/requests/cells";
 import { flying, now } from "../pages/requests/state";
@@ -168,13 +168,23 @@ function Quota() {
 }
 
 function Balance() {
-  /** 快没钱的在前，然后剩得少的在前。 */
-  const list = computed(() => channels().filter((one) => one.enabled).flatMap((channel) => pursesOf(channel.accounts).map((purse) => ({ key: `${channel.id} ${purse.currency}`, channel, purse }))).sort((a, b) => Number(b.purse.low) - Number(a.purse.low) || a.purse.left - b.purse.left));
+  /** 快没钱的在前，然后剩得少的在前。站点共用的余额一个站点一行。 */
+  const list = computed(() => {
+    const told = new Set<number>();
+    return channels().filter((one) => one.enabled).flatMap((channel) => {
+      const id = sharingSite(channel.id);
+      if (id === undefined) return pursesOf(channel.accounts).map((purse) => ({ id: channel.id, name: channel.name, brands: brandsOf(channel), purse }));
+      if (told.has(id)) return [];
+      told.add(id);
+      const site = groupOf().get(channel.id)!.site;
+      return pursesOf(sharedBalance(id)!).map((purse) => ({ id, name: site.name, brands: [siteBrand(site.kind)], purse }));
+    }).sort((a, b) => Number(b.purse.low) - Number(a.purse.low) || a.purse.left - b.purse.left);
+  });
   return (
     <If when={list().length}>
       <Part icon="balance" title={t("common.balance")} rest={list().length - 2} page="channels">
-        <Each of={list().slice(0, 2)} key={(one) => one.key}>
-          {(one) => <Line label={one().channel.name} page={channelAt(one().channel.id)}><Brands names={brandsOf(one().channel)} /><Label grow text={one().channel.name} /><Money strong sign={SIGN[one().purse.currency] ?? `${one().purse.currency} `} value={one().purse.left} tone={one().purse.low ? "yellow" : undefined} /></Line>}
+        <Each of={list().slice(0, 2)} key={(one) => `${one.id} ${one.purse.currency}`}>
+          {(one) => <Line label={one().name} page={channelAt(one().id)}><Brands names={one().brands} /><Label grow text={one().name} /><Money strong sign={SIGN[one().purse.currency] ?? `${one().purse.currency} `} value={one().purse.left} tone={one().purse.low ? "yellow" : undefined} /></Line>}
         </Each>
       </Part>
     </If>
