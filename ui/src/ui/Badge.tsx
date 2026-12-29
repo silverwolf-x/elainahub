@@ -64,13 +64,13 @@ export const PROTOCOLS = Object.keys(PROTOCOL) as Protocol[];
 export const protocolPill = (id: Protocol): Named => PROTOCOL[id] ?? { text: id, tip: id };
 /** 每种接口的药丸固定多宽：名字的宽加左右空 14。 */
 const SLOT = Object.fromEntries(PROTOCOLS.map((id) => [id, widthOf(PROTOCOL[id].text, 12) + 14])) as Record<Protocol, number>;
-/** Protocols 占多宽：四个药丸，间隔 4，减去向外挂出的 7。 */
-export const FACES_WIDTH = PROTOCOLS.reduce((sum, id) => sum + SLOT[id] + 4, -4 - 7);
+/** Protocols 占多宽：四个药丸，间隔 4。 */
+export const FACES_WIDTH = PROTOCOLS.reduce((sum, id) => sum + SLOT[id] + 4, -4);
 
-/** 一排药丸，向外挂出去，让第一个药丸的字和上下的字对齐。wrap 是占满一行、放不下时换行，只给高度不限的地方。 */
+/** 一排药丸，左边缘和上下的字对齐。wrap 是占满一行、放不下时换行，只给高度不限的地方。 */
 export function Pills(props: { list: PillSpec[]; label?: string; wrap?: boolean }) {
   return (
-    <View accessibilityLabel={props.label} class={`flex-row items-center gap-1 ${props.wrap ? "w-full min-w-0 flex-wrap" : "shrink-0"} ${SIZE.pillHangStart}`}>
+    <View accessibilityLabel={props.label} class={`flex-row items-center gap-1 ${props.wrap ? "w-full min-w-0 flex-wrap" : "shrink-0"}`}>
       <Each of={props.list} key={(one) => one.text}>{(one) => <Pill text={one().text} tone={one().tone} tip={one().tip} />}</Each>
     </View>
   );
@@ -85,7 +85,7 @@ export function FacePill(props: { face: Face }) {
 }
 /** 渠道有哪几种接口，全站只有这一种画法：四个位置固定，上下行对齐。 */
 export const Protocols = (props: { list: Face[] }) => (
-  <View role="group" accessibilityLabel={t("ui.protocols")} class={`shrink-0 flex-row items-center gap-1 ${SIZE.pillHangStart}`}>
+  <View role="group" accessibilityLabel={t("ui.protocols")} class="shrink-0 flex-row items-center gap-1">
     <Each of={props.list} key={(one) => one.id}>{(one) => <FacePill face={one()} />}</Each>
   </View>
 );

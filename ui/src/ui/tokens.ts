@@ -40,9 +40,6 @@ export type PillTone = keyof typeof PILL;
 /** 尺寸表。每种东西只有这一份，控件里不另写高度、圆角、左右空。 */
 export const SIZE = {
   pill: "h-4.5 rounded-full px-1.75",
-  /** 药丸向外挂出的距离，等于它的左右空。 */
-  pillHangStart: "-ml-1.75",
-  pillHangEnd: "-mr-1.75",
   button: "h-8 rounded-(--radius) px-3 gap-1.5",
   buttonSmall: "h-6.5 rounded-md px-2.5 gap-1.5",
   iconButton: "size-8 rounded-(--radius)",

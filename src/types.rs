@@ -353,7 +353,7 @@ pub enum Cause {
     Reused,
     Revoked,
     Expired,
-    /// 连续 401。
+    /// 上游连续拒绝账号凭据。
     Refused,
     /// 账号被限制或封停。
     Banned,
@@ -365,7 +365,7 @@ impl Cause {
             Cause::Reused => "reason.reused",
             Cause::Revoked => "reason.revoked",
             Cause::Expired => "reason.expired",
-            Cause::Refused => "reason.refused",
+            Cause::Refused => return Said::rule(31),
             Cause::Banned => "reason.banned",
         })
     }
