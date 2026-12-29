@@ -39,7 +39,7 @@ use crate::plugins::Opening;
 use crate::routing::route::{CLOSED, MAX_TRIES, Pick, Route, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
-use crate::server::{Body, error_reply};
+use crate::server::{Body, error_reply, json_reply};
 use crate::types::{
     AccountKind, AttemptState, CompactKind, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
@@ -348,6 +348,18 @@ fn reject(mut log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Bo
     response
 }
 
+/// OpenAI 的写法：客户端认这个 `code`，收到后去掉 `previous_response_id` 重发全部内容。
+fn no_continuation(log: Log) -> Response<Body> {
+    let say = Said::new("attempt.no_continuation");
+    let message = say.text(&log.language());
+    let mut response = reject(log, StatusCode::BAD_REQUEST, say);
+    let error = serde_json::json!({"message": message, "type": "invalid_request_error",
+        "param": "previous_response_id", "code": "previous_response_not_found"});
+    let body = json_reply(StatusCode::BAD_REQUEST, &serde_json::json!({ "error": error }));
+    *response.body_mut() = body.into_body();
+    response
+}
+
 /// 改过的正文，和模型名在里面的位置。原来的已经扫过一遍，不会带来新的错误；万一有，就当作没改成。
 fn ranged(body: Vec<u8>) -> Option<(Bytes, Option<Range<usize>>)> {
     let mut scan = Scan::new(false);
@@ -380,6 +392,8 @@ enum Step {
     Reject(StatusCode, Said),
     /// 客户端走了。
     Gone,
+    /// 续接上一次回复的请求没法走 HTTP。
+    NoContinuation,
 }
 
 /// 这一次发不出去。
@@ -478,6 +492,7 @@ impl Flow<'_> {
                 Step::Deliver(answer, outcome) => return self.deliver(*answer, outcome),
                 Step::Reject(status, message) => return reject(self.log, status, message),
                 Step::Gone => return Response::new(Body::empty()),
+                Step::NoContinuation => return no_continuation(self.log),
             }
         }
         self.give_up(until)
@@ -626,6 +641,12 @@ impl Flow<'_> {
             && self.log.record().req.operation == operation::GENERATE
             && self.log.compacts().is_none()
             && (self.streaming() || self.collect);
+        // Codex 登录账号的 HTTP 接口不认 `previous_response_id`。AxonHub 走 HTTP 时直接删掉；我们不删，
+        // 客户端可能只发了新增内容，删了会答非所问还照样扣费，回错误让它重发全量。
+        let continues = account.kind == AccountKind::Codex
+            && target == Protocol::Responses
+            && self.log.record().req.operation == operation::GENERATE
+            && scan::member(&self.latest(), "previous_response_id").is_some_and(|id| id != b"null");
         let sent = match ready {
             Err(message) => Err((Lost::Connect, message)),
             Ok((client, request)) => {
@@ -637,6 +658,11 @@ impl Flow<'_> {
                 } else {
                     Ok(Sent::Http(request))
                 } {
+                    Ok(Sent::Http(_)) if continues => {
+                        self.clock.resume();
+                        self.log.end(outcome::ERROR, 1);
+                        return Step::NoContinuation;
+                    }
                     Ok(Sent::Http(request)) => self.response(client.request(request)).await.map(Sent::Answered),
                     other => other,
                 };

@@ -132,6 +132,8 @@ tests/          公开接口测试
 
 写明长度的请求体一开始就占满全进程的内存额度（单个最多 64 MiB，合计 128 MiB），分块编码的收多少占多少。一直不发数据的连接占到 600 秒超时或断开为止，两个声明 64 MiB 的这种连接会让别的请求收到 429。没有单独的空闲超时：sub2api 默认每次读最长 120 秒，AxonHub 只有默认不开的 `read_timeout`，两家没有共识。
 
+发给 Codex 登录账号、这次只能走 HTTP（渠道没开 WebSocket、握手失败、冷却中、被关闭帧退回）而正文带 `previous_response_id` 时，回 400，`code` 是 `previous_response_not_found`。AxonHub（`llm/transformer/openai/codex/outbound.go`）删掉这个字段照发；我们不删，因为客户端可能只发了新增内容，删了会答非所问还照样扣费。WebSocket 续接原样发。
+
 ### 9.2 提交点
 
 提交前只扣住前导事件（`src/forward/tap.rs`），不向客户端发任何字节，所以失败时还能换账号，并带真实状态码返回。出现内容事件，或扣住的事件达到 64 个或 256 KiB，就提交。
