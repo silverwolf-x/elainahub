@@ -121,7 +121,7 @@ label = { zh = "保留 Anthropic 缓存断点，最多 4 个（禁用后全部�
 key = "auto_cache"
 type = "bool"
 default = true
-label = { zh = "Anthropic 自动缓存（别的客户端未标缓存断点时缓存历史；仅带工具或多轮的请求）", en = "Anthropic automatic caching (caches history when another client sets no breakpoints; tool or multi-turn requests only)" }
+label = { zh = "Anthropic 自动缓存（别的客户端未给历史标缓存断点时缓存历史；仅带工具或多轮的请求）", en = "Anthropic automatic caching (caches history when another client marks none of the messages; tool or multi-turn requests only)" }
 
 [[setting]]
 key = "loss_report"
