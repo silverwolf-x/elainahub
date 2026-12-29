@@ -412,6 +412,7 @@ struct Found {
     any_usage: bool,
     /// 看到了最终用量，而不是开头或中途的。
     final_usage: bool,
+    gemini_usage: bool,
     unread: u32,
 }
 
@@ -614,7 +615,7 @@ impl Found {
         }
         if let Some(u) = o.usage_metadata.take() {
             self.gemini(&u);
-            self.final_usage |= self.finish.is_some();
+            self.gemini_usage = true;
         }
     }
 
@@ -674,7 +675,7 @@ impl Found {
     fn usage_state(&self, cut: bool) -> UsageState {
         if !self.any_usage {
             UsageState::Missing
-        } else if self.final_usage && (!cut || self.finish.is_some()) {
+        } else if self.gemini_usage && self.finish.is_some() || self.final_usage && (!cut || self.finish.is_some()) {
             UsageState::Complete
         } else {
             UsageState::Partial

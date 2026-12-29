@@ -216,8 +216,8 @@ impl Frames {
 enum Keep {
     No,
     Yes,
-    /// 每块都带的用量，只留最后一个。
-    Latest,
+    /// 首帧和停止原因另留，中间的累计用量只留最新一份。
+    Usage,
 }
 
 /// 一个事件说明了什么。
@@ -377,19 +377,14 @@ fn chat(data: &[u8], hold: bool, first: bool) -> Look {
     if data.starts_with(b"{\"error\"") {
         return Look { failed: true, ..QUIET };
     }
-    if !has(data, "\"choices\"") {
-        return if is_error(data) { Look { failed: true, ..QUIET } } else { content_if(true) };
+    let choices = has(data, "\"choices\"");
+    if !choices && is_error(data) {
+        return Look { failed: true, ..QUIET };
     }
     let finished = filled(data, b"\"finish_reason\"") == Some(true);
-    let keep = if first || finished {
-        Keep::Yes
-    } else if filled(data, b"\"usage\"") == Some(true) {
-        Keep::Latest
-    } else {
-        Keep::No
-    };
+    let keep = if (first && choices) || finished { Keep::Yes } else { Keep::Usage };
     let blocked = finished && moderated(Protocol::Chat, data);
-    Look { content: hold && (blocked || any_filled(data, &CHAT_TEXT)), finished, keep, ..QUIET }
+    Look { content: !choices || hold && (blocked || any_filled(data, &CHAT_TEXT)), finished, keep, ..QUIET }
 }
 
 fn gemini(data: &[u8], hold: bool, first: bool) -> Look {
@@ -397,7 +392,7 @@ fn gemini(data: &[u8], hold: bool, first: bool) -> Look {
         return Look { failed: true, ..QUIET };
     }
     let finished = any_filled(data, &[b"\"finishReason\"", b"\"blockReason\""]);
-    let keep = if first { Keep::Yes } else { Keep::Latest };
+    let keep = if first || finished { Keep::Yes } else { Keep::Usage };
     let blocked = finished && moderated(Protocol::Gemini, data);
     Look { content: hold && (blocked || any_filled(data, &GEMINI_TEXT)), finished, keep, ..QUIET }
 }
@@ -424,7 +419,7 @@ struct Watch {
     /// 见过压缩条目。
     compacted: bool,
     kept: Vec<Bytes>,
-    latest: Option<Bytes>,
+    latest: Option<usize>,
     partial: bool,
     headers: Option<HeaderMap>,
     /// 回答没说完就停了（`response.incomplete`）。
@@ -432,6 +427,10 @@ struct Watch {
 }
 
 impl Watch {
+    fn usage_key(&self) -> (&'static str, &'static [u8]) {
+        if self.protocol == Protocol::Gemini { ("usageMetadata", b"\"usageMetadata\"") } else { ("usage", b"\"usage\"") }
+    }
+
     fn see(&mut self, event: &Event<'_>, chunk: &Bytes) {
         self.events += 1;
         if self.failed.is_some() {
@@ -472,9 +471,32 @@ impl Watch {
         }
         match look.keep {
             Keep::No => {}
-            Keep::Latest => self.latest = Some(bytes()),
+            Keep::Usage => {
+                let (key, quoted) = self.usage_key();
+                let data = if event.cut.is_empty() && event.data.len() <= MAX_EVENT {
+                    let Some(value) = member(event.data, key) else { return };
+                    if !value.starts_with(b"{") || !value[1..].trim_ascii_start().starts_with(b"\"") {
+                        return;
+                    }
+                    bytes()
+                } else {
+                    let (head, tail) = if event.cut.is_empty() {
+                        (&event.data[..LONG_HEAD], &event.data[event.data.len() - LONG_TAIL..])
+                    } else {
+                        (event.cut, event.data)
+                    };
+                    let usage = [tail, head].into_iter().find(|part| filled(part, quoted) == Some(true));
+                    let Some(part) = usage else { return };
+                    self.partial = true;
+                    Bytes::copy_from_slice(part)
+                };
+                if let Some(index) = self.latest.take() {
+                    self.kept.remove(index);
+                }
+                self.keep(data);
+                self.latest = Some(self.kept.len() - 1);
+            }
             Keep::Yes => {
-                self.latest = None;
                 if !event.cut.is_empty() {
                     self.keep(Bytes::copy_from_slice(event.cut));
                     self.partial = true;
@@ -490,9 +512,16 @@ impl Watch {
             self.keep(data.slice(..LONG_HEAD));
             return self.keep(data.slice(data.len() - LONG_TAIL..));
         }
-        // 用量在最后一个事件里，满了就换掉末尾那个。
+        // 留出首帧和最新用量的位置。
         if self.kept.len() == MAX_KEPT {
-            self.kept.pop();
+            let (_, key) = self.usage_key();
+            let index = (1..MAX_KEPT)
+                .find(|&i| Some(i) != self.latest && filled(&self.kept[i], key) != Some(true))
+                .unwrap_or(if self.latest == Some(1) { 2 } else { 1 });
+            self.kept.remove(index);
+            if let Some(latest) = &mut self.latest {
+                *latest -= usize::from(*latest > index);
+            }
             self.partial = true;
         }
         self.kept.push(data);
@@ -583,9 +612,7 @@ impl Tap {
 
     /// 留给写线程解析的事件，以及是不是不完整。
     pub fn into_events(self) -> (Vec<Bytes>, bool) {
-        let mut events = self.watch.kept;
-        events.extend(self.watch.latest);
-        (events, self.watch.partial)
+        (self.watch.kept, self.watch.partial)
     }
 }
 
