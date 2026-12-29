@@ -117,10 +117,16 @@ export const pointer = (...at: string[]) => at.map((part) => "/" + escape(part))
 export const configureServer = (revision: number, set: Record<string, unknown>) =>
   call<{ revision: number; restart_required: boolean }>("PATCH", "config", { revision, set });
 
-/** 撤销前先比版本号：那次改动之后配置又变过就不退，免得把后面的改动一起退掉。 */
-export async function unchanged(at: number) {
-  if ((await getState()).revision !== at) throw new Failure(t("common.undo_stale"), "stale", 409);
+/** 撤销前的核对。look 现读我这次改过的那些值；现在就记下改完的样子，撤销时不一样了就不退。
+ * 不比版本号：检测结果落盘也会让版本号变。 */
+export function guard(look: () => Promise<unknown>) {
+  const mine = look().then((now) => JSON.stringify(now));
+  mine.catch((error) => console.warn("guard", error)); // 读失败在撤销时由 await mine 抛给用户
+  return async () => {
+    if (JSON.stringify(await look()) !== (await mine)) throw new Failure(t("common.undo_stale"), "stale", 409);
+  };
 }
+export type Check = ReturnType<typeof guard>;
 
 // ---- 请求，字段照 docs/plans/91-backend-backlog.md 的“请求接口”
 export type Protocol = "chat" | "responses" | "messages" | "gemini";

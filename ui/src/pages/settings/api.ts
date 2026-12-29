@@ -1,6 +1,6 @@
 import { signal } from "nsh";
 import { t } from "nsh/i18n";
-import { type Backup, call, configureServer, unchanged, type DiskUsage, Failure, type Phone, redeem, type SettingsState, type StoragePart, type Update, why } from "../../api";
+import { type Backup, call, configureServer, type Check, guard, type DiskUsage, Failure, type Phone, redeem, type SettingsState, type StoragePart, type Update, why } from "../../api";
 import { complain, toast } from "../../ui";
 
 export const state = signal<SettingsState | null>(null);
@@ -61,15 +61,22 @@ export async function follow(ticket?: string | null) {
   }
 }
 
+/** 网关上现在能改的设置，撤销前后对这一份。 */
+async function editable() {
+  const s = await call<SettingsState>("GET", "state");
+  return [s.language, s.listen, s.allowed_hosts, s.proxy, s.close_to_tray, s.sticky_minutes, s.quota_percent, s.retry_empty, s.replay_unknown, s.strategy, s.sticky, s.max_tries, s.stream_timeout, s.first_timeout, s.storage, s.headers, s.clients.map((c) => [c.id, c.models, c.enabled])];
+}
+
 /** 改设置立即生效。失败时重读，界面自然回到原样。 */
-export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = "", at?: number) {
+export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = "", check?: Check) {
   const now = state();
   if (!now) return false;
   try {
-    if (at) await unchanged(at);
+    await check?.();
     const answer = await configureServer(now.revision, set);
     await load();
-    if (done) toast({ text: answer.restart_required ? t("settings.after_restart", { done }) : done, undo: undo && (() => void save(undo, undefined, t("common.undone"), answer.revision)) });
+    const mine = undo && guard(editable);
+    if (done) toast({ text: answer.restart_required ? t("settings.after_restart", { done }) : done, undo: mine && (() => void save(undo!, undefined, t("common.undone"), mine)) });
     return true;
   } catch (error) {
     complain(error);
