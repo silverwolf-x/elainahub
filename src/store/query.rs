@@ -18,7 +18,7 @@ use crate::store::redact::HeaderList;
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
     Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
-    RequestView, StorageView, Transport, TryView, Usage, UsageBy, UsageRow, UsageState,
+    RequestView, ResultFilter, StorageView, Transport, TransportFilter, TryView, Usage, UsageBy, UsageRow, UsageState,
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
@@ -253,7 +253,6 @@ struct Filter {
 #[derive(Clone)]
 enum Bound {
     Int(i64),
-    Real(f64),
     Text(String),
 }
 
@@ -261,7 +260,6 @@ impl Bound {
     fn value(&self) -> Value<'_> {
         match self {
             Bound::Int(v) => Value::Int(*v),
-            Bound::Real(v) => Value::Real(*v),
             Bound::Text(v) => Value::Text(v),
         }
     }
@@ -307,6 +305,11 @@ fn words(filter: &mut Filter, q: &str) {
     filter.and(&format!("({any})"), values);
 }
 
+/// 没有成功的，含取消、空响应和不完整。和小时汇总用的 `super::failed` 是同一个口径。三列都不会是 NULL。
+const FAILED: &str = "(r.outcome <> 0 OR r.status = 0 OR r.status >= 400)";
+/// 最后一次尝试走上游 WebSocket 的。条件要和 `writer::open` 里的部分索引一字不差，才用得上它。
+const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
+
 fn conditions(q: &RequestQuery, priced: bool) -> Filter {
     // 边答边压的是主对话，按压缩筛时也要有它。
     let kind = if q.class == Some(class::COMPACTION) { "r.compact IS NOT NULL AND ? >= 0" } else { "r.class = ?" };
@@ -316,11 +319,12 @@ fn conditions(q: &RequestQuery, priced: bool) -> Filter {
     let given = [
         ("r.id >= ?", number(q.since.map(time))),
         ("r.id < ?", number(q.until.map(time))),
+        ("r.id <= ?", number(q.upto.map(|id| i64::try_from(id).unwrap_or(i64::MAX)))),
         ("r.channel_id = ?", number(q.channel.map(i64::from))),
         ("r.account_id = ?", number(q.account.map(i64::from))),
         ("r.client = ?", text(&q.client)),
         ("r.protocol = ?", number(q.protocol.map(|p| p as i64))),
-        ("r.stream = ?", number(q.stream.map(i64::from))),
+        ("r.status = ?", number(q.status.map(i64::from))),
         ("r.effort = ?", text(&q.effort)),
         (kind, number(q.class.map(i64::from))),
         ("r.session = ?", number(q.session.map(|v| v as i64))),
@@ -333,14 +337,21 @@ fn conditions(q: &RequestQuery, priced: bool) -> Filter {
             filter.and(clause, [value]);
         }
     }
-    let marks = |n: usize| vec!["?"; n].join(",");
-    if !q.outcomes.is_empty() {
-        let codes = q.outcomes.iter().map(|one| Bound::Int((*one).into()));
-        filter.and(&format!("r.outcome IN ({})", marks(q.outcomes.len())), codes);
+    match q.result {
+        None => {}
+        Some(ResultFilter::Ok) => filter.and(&format!("NOT {FAILED}"), []),
+        Some(ResultFilter::Error) => filter.and(FAILED, []),
+        Some(ResultFilter::Only(code)) => filter.and("r.outcome = ?", [Bound::Int(code.into())]),
+    }
+    match q.transport {
+        None => {}
+        Some(TransportFilter::Ws) => filter.and(&format!("r.id IN {WS}"), []),
+        Some(TransportFilter::Stream) => filter.and(&format!("r.stream <> 0 AND r.id NOT IN {WS}"), []),
+        Some(TransportFilter::Sync) => filter.and(&format!("r.stream = 0 AND r.id NOT IN {WS}"), []),
     }
     if !q.models.is_empty() {
         let names = q.models.iter().cloned().map(Bound::Text);
-        let n = marks(q.models.len());
+        let n = vec!["?"; q.models.len()].join(",");
         filter.and(&format!("(r.model IN ({n}) OR r.sent IN ({n}))"), names.clone().chain(names));
     }
     if q.origin.as_deref() == Some("external") {
@@ -371,35 +382,13 @@ fn sort_key(sort: RequestSort) -> &'static str {
 }
 
 /// 一页。先在 `request` 上挑出编号，再按编号取要显示的。没有数的排最后，一样的新的在前。
-/// `None` 是上一页最后那条已经不在了，不知道从哪里接着排。
-fn search(db: &Db, q: &RequestQuery, priced: bool) -> Result<Option<Vec<RequestView>>, DbError> {
+fn search(db: &Db, q: &RequestQuery, priced: bool) -> Result<Vec<RequestView>, DbError> {
     let mut filter = conditions(q, priced);
     let key = sort_key(q.sort);
-    let (way, past) = if q.asc { ("ASC", ">") } else { ("DESC", "<") };
-    if let Some(after) = q.after {
-        let id = i64::try_from(after).unwrap_or(i64::MAX);
-        if q.sort == RequestSort::Time {
-            filter.and(&format!("r.id {past} ?"), [Bound::Int(id)]);
-        } else {
-            let sql = format!("SELECT {key} FROM request r WHERE r.id = ?1");
-            let at = db.rows(&sql, &[Value::Int(id)], |r| match r.column(0) {
-                Value::Int(v) => Some(Bound::Int(v)),
-                Value::Real(v) => Some(Bound::Real(v)),
-                _ => None,
-            })?;
-            match at.into_iter().next() {
-                None => return Ok(None),
-                Some(None) => filter.and(&format!("{key} IS NULL AND r.id < ?"), [Bound::Int(id)]),
-                Some(Some(at)) => {
-                    let clause = format!("({key} {past} ? OR ({key} = ? AND r.id < ?) OR {key} IS NULL)");
-                    filter.and(&clause, [at.clone(), at, Bound::Int(id)]);
-                }
-            }
-        }
-    }
+    let way = if q.asc { "ASC" } else { "DESC" };
     let order = if q.sort == RequestSort::Time { format!("r.id {way}") } else { format!("{key} IS NULL, {key} {way}, r.id DESC") };
-    filter.values.push(Bound::Int(i64::try_from(q.limit).unwrap_or(i64::MAX)));
-    let sql = format!("SELECT r.id FROM request r WHERE {} ORDER BY {order} LIMIT ?", filter.sql);
+    filter.values.extend([Bound::Int(i64::try_from(q.limit).unwrap_or(i64::MAX)), Bound::Int(q.offset.into())]);
+    let sql = format!("SELECT r.id FROM request r WHERE {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
     let ids = db.rows(&sql, &filter.values(), |r| r.int(0))?;
     let mut one = db.prepare(ONE)?;
     let mut out = Vec::with_capacity(ids.len());
@@ -411,13 +400,13 @@ fn search(db: &Db, q: &RequestQuery, priced: bool) -> Result<Option<Vec<RequestV
         }
         one.reset();
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbError> {
     let filter = conditions(q, priced);
     let sql = format!(
-        "SELECT count(*), sum(outcome <> 0 OR status = 0 OR status >= 400), sum(in_uncached), sum(in_cache_read),
+        "SELECT count(*), sum({FAILED}), sum(in_uncached), sum(in_cache_read),
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), sum(ttft_ms), count(ttft_ms),
          sum(duration_ms), min(id) >> 10, max(id) >> 10, total(cost_nano), count(*) - count(cost_nano),
          count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END)
@@ -617,9 +606,9 @@ fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
 }
 
 impl Store {
-    /// 一页请求，顺序和起点见 `RequestQuery`。按时间排时 O(limit + 跳过的)；按别的列排要扫一遍筛出来的 k 条，
-    /// O(k log limit)。`None` 是 `after` 那条已经被清理。`priced` 是花费插件开着，下同。
-    pub fn search(&self, query: &RequestQuery, priced: bool) -> Result<Option<Vec<RequestView>>, DbError> {
+    /// 一页请求，顺序和起点见 `RequestQuery`。按时间排时走主键，O(offset + limit + 没筛中的)；按别的列排要扫一遍
+    /// 筛出来的 k 条，O(k log(offset + limit))。`priced` 是花费插件开着，下同。
+    pub fn search(&self, query: &RequestQuery, priced: bool) -> Result<Vec<RequestView>, DbError> {
         self.read(|db| search(db, query, priced))
     }
 
