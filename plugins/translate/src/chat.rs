@@ -80,7 +80,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
         if let Some(message) = message.into_fields() {
-            read_message(message, &mut request, context)?;
+            read_message(message, &mut request, context);
         }
     }
     for tool in body.list("tools") {
@@ -151,13 +151,16 @@ pub fn choice_of(node: Node<'_>) -> Option<Choice<'_>> {
     }
 }
 
-fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
+fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) {
     let role = message.text("role").unwrap_or_default();
     let cache = cache_marks::read(&mut message, "messages[].cache_control");
+    let mut content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context));
     if message.take("audio").is_some_and(|n| !matches!(n.kind, Kind::Null)) {
-        return Err(crate::ir::unsupported());
+        content.push(Part::Missing("audio"));
     }
-    let content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context))?;
+    for image in message.list("images") {
+        content.push(content_part(image, context).unwrap_or(Part::Missing("image")));
+    }
     match &*role {
         "system" | "developer" => {
             let mut parts = content;
@@ -219,7 +222,6 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
         }
     }
     context.losses.rest("messages[].", message);
-    Ok(())
 }
 
 /// 写在整条消息上的断点，等于写在最后一块上。
@@ -361,14 +363,13 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
     });
 }
 
-fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pad: bool, context: &mut Context<'_>) {
+fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pad: bool, google: Option<bool>, context: &mut Context<'_>) {
     let path = Field::Thinking.path(context.client);
     let keep = context.settings.signature;
     let has_calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
-    let google = context.vendor == "gemini";
     let signed = |p: &Part<'_>| matches!(p, Part::Call(c) if keep && c.seal.as_ref()
         .is_some_and(|s| s.vendor == "gemini" && !s.value.is_empty()));
-    let mut spare = (google && !models::gemini_budget(context.model) && !message.parts.iter().any(signed))
+    let mut spare = (google == Some(true) && !message.parts.iter().any(signed))
         .then_some(crate::gemini::NO_SIGNATURE);
     let mut kept = Vec::new();
     for part in &message.parts {
@@ -412,7 +413,7 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
             o.list("tool_calls", |l| {
                 for part in &message.parts {
                     if let Part::Call(call) = part {
-                        let own = call.seal.as_ref().filter(|s| keep && google && s.vendor == "gemini" && !s.value.is_empty());
+                        let own = call.seal.as_ref().filter(|s| keep && google.is_some() && s.vendor == "gemini" && !s.value.is_empty());
                         if call.seal.is_some() && own.is_none() {
                             context.losses.add(path);
                         }
@@ -491,11 +492,15 @@ pub fn cache_key(key: &str) -> Cow<'_, str> {
 }
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
+    let name = &context.model_lower;
+    // Google 扩展有明确来源。只有新版 Gemini 在整轮无签名时需要占位值。
+    let google = (context.vendor == signature::vendor_of(protocol::GEMINI) || name.contains("gemini"))
+        .then(|| !context.gemini_budget());
     let reasoner = context.quirk("max_completion_tokens").unwrap_or(false) || models::openai_reasoner(context.model);
     let carries = carry::wanted(context.quirks, context.model);
     let pad = carries
         && context.settings.reasoning_carry
-        && context.model.to_ascii_lowercase().contains("deepseek")
+        && name.contains("deepseek")
         && !request.reasoning.is_some_and(|r| r.off());
     json::object(out, |o| {
         o.str("model", context.model);
@@ -509,14 +514,14 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             for message in &request.messages {
                 match message.role {
                     Role::User | Role::System | Role::Developer => write_user(l, message, context),
-                    Role::Assistant => write_assistant(l, message, carries, pad, context),
+                    Role::Assistant => write_assistant(l, message, carries, pad, google, context),
                 }
             }
         });
         // 智谱文档：`tool_choice` 默认且仅支持 `auto`。中转站上的同款模型能收别的，渠道怪癖可以关掉。
         let auto_only = context
             .quirk("auto_tool_choice_only")
-            .unwrap_or_else(|| context.model.to_ascii_lowercase().contains("glm-"));
+            .unwrap_or_else(|| context.model_lower.contains("glm-"));
         // 只收 `auto` 的上游没法说“不许用”，干脆不带工具；历史里的调用照旧。
         let banned = auto_only && matches!(request.tool_choice, Some(Choice::None));
         if !request.tools.is_empty() && !banned {
@@ -577,7 +582,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         let effort = request.reasoning.and_then(|r| r.effort());
         // 这几款总在思考：Kimi K3 起连 `thinking` 字段都拒收（platform.kimi.ai 的思考模型文档），
         // GLM 5.3、5.4 是强制思考（docs.z.ai 的 Thinking Mode）。
-        let name = context.model.to_ascii_lowercase();
+        let name = &context.model_lower;
         let kimi = name.contains("kimi-k3");
         let forced = kimi || name.contains("glm-5.3") || name.contains("glm-5.4");
         // MiniMax 只回传历史推理；关思考没查到它的官方写法，不写。

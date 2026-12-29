@@ -405,6 +405,7 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                     }
                 }),
                 Part::Thinking(_) => {}
+                Part::Missing(_) => unreachable!("fit_media"),
             }
         });
     }

@@ -18,25 +18,27 @@ pub fn unsupported() -> String {
 pub fn content_parts<'a>(
     content: Option<Node<'a>>,
     mut read: impl FnMut(Node<'a>) -> Option<Part<'a>>,
-) -> Result<Vec<Part<'a>>, String> {
+) -> Vec<Part<'a>> {
     let mut parts = Vec::new();
     match content.map(|n| n.kind) {
         Some(Kind::Text(text)) if !text.is_empty() => parts.push(Part::Text(Block::new(text))),
         Some(Kind::List(items)) => {
             for item in items {
-                let attachment = matches!(item.str("type"), Some(
-                    "file" | "input_file" | "input_image" | "image_url" | "input_audio" | "video_url"
-                ));
-                match read(item) {
-                    Some(part) => parts.push(part),
-                    None if attachment => return Err(unsupported()),
-                    None => {}
+                let missing = match item.str("type") {
+                    Some("file" | "input_file") => Some("file"),
+                    Some("input_image" | "output_image" | "image_url") => Some("image"),
+                    Some("input_audio") => Some("audio"),
+                    Some("video_url") => Some("video"),
+                    _ => None,
+                };
+                if let Some(part) = read(item).or_else(|| missing.map(Part::Missing)) {
+                    parts.push(part);
                 }
             }
         }
         _ => {}
     }
-    Ok(parts)
+    parts
 }
 
 #[derive(Default)]
@@ -119,6 +121,8 @@ pub struct Message<'a> {
 pub enum Part<'a> {
     Text(Block<'a>),
     Media(Media<'a>),
+    /// 原厂的文件编号等无法跨协议读取的附件，留到知道所在轮次时再处理。
+    Missing(&'static str),
     Thinking(Thinking<'a>),
     Call(Call<'a>),
     Result(ToolResult<'a>),
@@ -461,11 +465,13 @@ impl Usage {
     }
 }
 
-/// 接在同角色的上一条后面，或另起一条。
+/// 保留用户上传的轮次边界，工具结果仍和该轮的正文放在一起。
 pub fn push<'a>(messages: &mut Vec<Message<'a>>, role: Role, parts: Vec<Part<'a>>) {
     match messages.last_mut() {
         _ if parts.is_empty() => {}
-        Some(last) if last.role == role => last.parts.extend(parts),
+        Some(last) if last.role == role && (role != Role::User
+            || matches!(parts.first(), Some(Part::Result(_)))
+            || matches!(last.parts.last(), Some(Part::Result(_)))) => last.parts.extend(parts),
         _ => messages.push(Message { role, parts }),
     }
 }

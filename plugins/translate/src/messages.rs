@@ -236,7 +236,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
                     let text = source.text("data").ok_or_else(unsupported)?;
                     return Ok(Some(Part::Text(Block { seal: None, text, cache })));
                 }
-                _ => return Err(unsupported()),
+                _ => return Ok(Some(Part::Missing(if kind == "image" { "image" } else { "file" }))),
             };
             Part::Media(Media { seal: None, image: kind == "image", source, name, detail: None, cache })
         }
@@ -343,6 +343,7 @@ pub(crate) fn decoded(data: &str) -> Option<String> {
 
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
+        Part::Missing(_) => unreachable!("fit_media"),
         Part::Text(block) => write_text(list, block),
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
@@ -486,7 +487,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.list("system", |l| request.system.iter().for_each(|b| write_text(l, b)));
         }
         // DeepSeek 开着思考时，历史助手消息要有 thinking 块；客户端没带回来的补空块。
-        let pad = context.model.to_ascii_lowercase().contains("deepseek")
+        let pad = context.model_lower.contains("deepseek")
             && !request.reasoning.is_some_and(|r| r.off());
         o.list("messages", |l| {
             for message in &request.messages {

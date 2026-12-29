@@ -31,9 +31,9 @@
 |---|---|---|---|
 | 中途 system / developer | Chat、Responses 原位保留。Claude Opus 4.8、5 系列在 user 后且下一轮是 assistant 或已到末尾时用 system。其余 Claude 位置和 Gemini 原位降为 user。角色变化记入损失 | 已实测（假上游） | #154，559b7eb 只测 Chat 与 Responses 双向及 Claude 4.8 的合法位置。27a37e7 另测 Gemini 和 Claude 4.5 原位降级。损失字段只读代码。lib.rs fit_input，[Claude 位置限制](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
 | 只有系统提示 | Messages 和 Gemini 只收到开头指令时拒绝转换 | 只读过代码 | lib.rs fit_input |
-| 图片和文件 | 已识别附件无法表达时拒绝转换，含工具结果、仅原厂可读的 file_id 和发往 Chat 的文件网址。清晰度等显示属性可丢，记入损失 | 已实测（假上游） | #154，27a37e7 验证 Responses 文件编号、PDF 网址及 Messages 工具结果文件编号被拒，未转发。显示属性只读代码。lib.rs fit_media，替代 #144 删除附件的旧行为 |
-| 音视频 | Chat 和 Gemini 可传内嵌音频和视频。Chat 不接收音频网址，Messages 和 Responses 拒绝音视频 | 已实测（假上游） | #154，559b7eb 只测 Chat 音频转 Messages 被拒且假上游未收到请求。其余只读代码。ir.rs kind_av |
-| 文件发给 Claude | PDF 保留。内嵌文本、JSON 和 XML 解码为 UTF-8，无法解码或不支持的类型拒绝转换 | 只读过代码 | #154，messages.rs decoded |
+| 图片和文件 | 仅末条 user 直接上传且无法表达时拒绝。旧附件、助手图片和工具结果无法表达时，原位写明类型和当前模型收不到，记录损失。Gemini 可接收助手图片。仅有 file_id 时不跨厂商读取 | 只读过代码 | #154，lib.rs fit_media，responses.rs read_item。27a37e7 的工具结果拒绝行为已撤销 |
+| 音视频 | Chat 和 Gemini 可传内嵌音频和视频。Chat 不接收音频网址，Messages 和 Responses 不接收音视频。无法表达时同上 | 已实测（假上游） | #154，559b7eb 只测本轮 Chat 音频转 Messages 被拒且假上游未收到请求。其余只读代码。ir.rs kind_av |
+| 文件发给 Claude | PDF 保留。内嵌文本、JSON 和 XML 解码为 UTF-8，无法解码或不支持的类型按上传轮次处理 | 只读过代码 | #154，messages.rs decoded |
 | 工具定义 | 函数工具四向互转。没有参数的工具补空的参数表 | 已实测（真实上游） | DeepSeek，251a238（带工具、无参数工具）；补空参数表另经 95c3bc8 假上游 |
 | 严格工具到 Gemini | 校验方式写 VALIDATED | 已实测（假上游） | #144 |
 | 只能在客户端执行的特殊工具 | apply_patch、shell、编辑器等换成普通函数，回复时变回原样 | 只读过代码 | custom_tools.rs |
@@ -54,7 +54,8 @@
 | 工具编号和结果 | Gemini 按编号取结果，缺编号按同名先后取。转入 Gemini 按调用顺序发结果，不写历史 id。Claude 非法编号两端统一改写，带 64 位哈希 | 已实测（假上游） | #154，559b7eb 只测转入 Gemini 的同名调用逆序结果。27a37e7 另测 Gemini 同轮混用编号与名字，以及 a.b 和 a:b 改写后各自匹配。gemini.rs Calls、pairs.rs、signature.rs plain_id，[Vertex v1 声明](https://github.com/googleapis/googleapis/blob/master/google/cloud/aiplatform/v1/tool.proto) |
 | GLM、豆包的用户标识 | 少于 6 个字符不发，超过 128 换成会话编号或哈希 | 只读过代码 | #154，chat.rs |
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
-| 缓存断点 | 保留给 Claude，最多 4 个 | 只读过代码 | cache_marks.rs trim |
+| 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
+| 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
 | 联网搜索的转换 |  | 没做 | 另有人在做 |
 
 ## 3. 回复怎么转
@@ -63,7 +64,7 @@
 |---|---|---|---|
 | 文字 | 四向互转；上游把思考写在正文 think 标签里时拆出来 | 已实测（真实上游） | DeepSeek，251a238（think 标签拆分没测） |
 | 思考和签名 | Claude、GPT 的签名打标记带给客户端。上游交错发多项思考时分开配对 | 已实测（假上游） | #144，responses.rs thought（真实的交错流没见过） |
-| Gemini 签名 | 思考、正文、图片、调用的签名分开。Chat 客户端用调用的 extra_content，Messages 和 Responses 用带来源及调用编号的标记。没有厂商的 Chat 中转不回放密文或调用签名 | 已实测（假上游） | #154，559b7eb 只测 Messages 客户端格式往返两个同名调用，第二个带签名。27a37e7 另测两段正文各自的签名往返。其余只读代码。flow.rs signed_call、signature.rs bind。目标没有承载字段时有损 |
+| Gemini 签名 | 思考、正文、图片、调用的签名分开。Chat 客户端用调用的 extra_content，Messages 和 Responses 用带来源及调用编号的标记。Chat 目标预设为 gemini 或型号名含 gemini（忽略大小写）时回放 Google 调用签名。无厂商不回放 reasoning_details | 已实测（假上游） | #154，559b7eb 只测 Messages 客户端格式往返两个同名调用，第二个带签名。27a37e7 另测两段正文各自的签名往返。未标厂商的回放只读代码。flow.rs signed_call、signature.rs bind。目标没有承载字段时有损 |
 | 工具调用 | 名字或参数晚到时扣住再发；参数只在结束事件里时也能取到 | 已实测（真实上游） | DeepSeek，251a238（带工具两轮）；名字和参数晚到另经假上游，#144 |
 | Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
@@ -87,13 +88,15 @@
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
 | 上游走 WebSocket | 请求超过 1 MiB 分片发，期间照常回心跳；空闲连接 50 分钟才关 | 已实测（假上游） | #147，src/forward/ws.rs |
-| WebSocket 只发新增内容 | Codex 账号同一条上游连接的下一轮只发新增的 input | 已实测（假上游） | #150 |
+| WebSocket 只发新增内容 | Codex 同一条上游连接、参数相同且新 input 前缀匹配上一轮输入和输出时，只发 previous_response_id 和新增 input。否则发全量 | 已实测（假上游） | #150 历史记录，匹配条件本轮只读 src/forward/ws.rs |
+| HTTP 连接复用 | 按实际连接记录是否用过。HTTP/1 提前结束时在原期限内限并发排空，最多 64 KiB，便于连接回池 | 只读过代码 | #157，upstream.rs、forward/relay.rs |
 
 ## 5. 出错
 
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
+| 结果未知时重放 | 复用连接失败可在原候选换新连接，首事件、响应头前或超时失败可换路。共用一次重放额度，关闭 replay_unknown 后不重放，已向客户端提交则停止 | 只读过代码 | #157，routing/rules.rs R11–13、R15–16、forward/proxy.rs |
 | 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
 | 思考签名被拒 | 去掉历史思考在同一账号重试一次 | 已实测（假上游） | #147，src/routing/rules.rs |
@@ -181,7 +184,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 ## 9. 没做的和没验证的
 
 没做：
-- 联网搜索的跨协议转换、自动加缓存断点、Claude 客户端收图（另有人在做）。
+- 联网搜索的跨协议转换、Claude 客户端收图（另有人在做）。
 - MiniMax 关思考：没找到官方写法。
 - 切换中转站后旧思考签名让官方 Claude 回 400：现在靠去掉思考重试和固定标记，没专门实测。
 - 大请求在没有分片的路径上的发送、客户端侧长时间空闲的关闭时间。

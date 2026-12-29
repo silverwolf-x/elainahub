@@ -136,7 +136,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
     let (role, parts) = match &*kind {
         "message" => {
             let role = item.text("role").unwrap_or_default();
-            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context))?;
+            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context));
             match &*role {
                 "system" => (Role::System, parts),
                 "developer" => (Role::Developer, parts),
@@ -144,11 +144,26 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 _ => (Role::User, parts),
             }
         }
-        // 不包在消息里的图片和文件。
+        "image_generation_call" => {
+            let part = match item.text("result").filter(|s| !s.is_empty()) {
+                Some(data) => {
+                    let mime = match item.text("output_format").as_deref() {
+                        Some("jpeg" | "jpg") => "image/jpeg",
+                        Some("webp") => "image/webp",
+                        _ => "image/png",
+                    };
+                    let source = Source::Data { mime: mime.into(), data };
+                    Part::Media(Media { seal: None, image: true, source, name: None, detail: None, cache: None })
+                }
+                None => Part::Missing("image"),
+            };
+            (Role::Assistant, vec![part])
+        }
         "input_image" | "input_file" => {
             item.0.push(("type".into(), Node { raw: "", kind: Kind::Text(kind.clone()) }));
             let node = Node { raw: "", kind: Kind::Object(item) };
-            let part = content_part(node, context).ok_or_else(crate::ir::unsupported)?;
+            let missing = if kind == "input_image" { "image" } else { "file" };
+            let part = content_part(node, context).unwrap_or(Part::Missing(missing));
             push(&mut request.messages, Role::User, vec![part]);
             return Ok(());
         }
@@ -186,7 +201,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
                 // 每条命令的 stdout、stderr 和退出码。
                 Some(Node { raw, .. }) if kind == "shell_call_output" => vec![Part::Text(Block::new(raw))],
-                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context))?,
+                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context)),
                 None if kind == "apply_patch_call_output" => {
                     vec![Part::Text(Block::new(status.clone().unwrap_or("completed".into())))]
                 }
@@ -262,7 +277,7 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     let part = match &*kind {
         "input_text" | "output_text" | "text" => Part::Text(Block::new(fields.text("text").filter(|t| !t.is_empty())?)),
         "refusal" => Part::Text(Block::new(fields.text("refusal")?)),
-        "input_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
+        "input_image" | "output_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
             let source = source_of(fields.text("image_url")?);
             Part::Media(Media { seal: None, image: true, source, name: None, detail: fields.text("detail"), cache: None })
         }
@@ -317,6 +332,7 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Conte
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
         match &group[0] {
+            Part::Missing(_) => unreachable!("fit_media"),
             Part::Text(_) | Part::Media(_) => list.object(|o| {
                 o.str("type", "message");
                 o.str("role", role);

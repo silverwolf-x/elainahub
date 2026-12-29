@@ -57,6 +57,7 @@ struct Context<'c> {
     client: u8,
     /// 上游的模型名。
     model: &'c str,
+    model_lower: String,
     stream: bool,
     quirks: &'c Node<'c>,
     settings: &'c Settings,
@@ -97,7 +98,7 @@ impl Context<'_> {
     /// Gemini 写预算还是档位：价表说了就听价表的，没说按型号名。
     fn gemini_budget(&self) -> bool {
         let wire = self.about.wire;
-        wire & about::BUDGET != 0 || wire & about::LEVEL == 0 && models::gemini_budget(self.model)
+        wire & about::BUDGET != 0 || wire & about::LEVEL == 0 && self.model_lower.contains("gemini-2")
     }
 
     /// 写给上游的强度名。
@@ -228,21 +229,28 @@ fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
 
 /// 顶层指令只取连续前缀。中途指令保留时序，Claude 还要检查相邻轮次。
 /// 时间 O(消息数 + 内容长度)，除输出及文本解码外额外空间 O(1)。
-fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -> Result<(), String> {
+fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -> Result<bool, String> {
     use ir::Role;
     let messages = &mut request.messages;
     let instruction = |role| matches!(role, Role::System | Role::Developer);
     let path = if context.client == protocol::RESPONSES { "input[].role" } else { "messages[].role" };
-    for message in &mut *messages {
-        fit_media(&mut message.parts, context, target, message.role)?;
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    let mut safe_tail = true;
+    for (i, message) in messages.iter_mut().enumerate() {
+        let changed = fit_media(&mut message.parts, context, target, message.role, Some(i) == last_user)?;
+        // 末尾只有思考块时，Claude 可能回退到上一条可缓存的消息。
+        if message.parts.iter().any(|p| !matches!(p, Part::Thinking(_))) {
+            safe_tail = !changed;
+        }
     }
     if !matches!(target, protocol::MESSAGES | protocol::GEMINI) {
-        return Ok(());
+        return Ok(safe_tail);
     }
     let prefix = messages.iter().take_while(|m| instruction(m.role)).count();
-    for message in messages.drain(..prefix) {
+    for mut message in messages.drain(..prefix) {
         if message.role == Role::Developer {
             context.losses.add(path);
+            cache_marks::clear_parts(&mut message.parts, &mut context.losses);
         }
         for part in message.parts {
             match part {
@@ -269,19 +277,28 @@ fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -
         let allowed = native && messages[start - 1].role == Role::User
             && messages.get(i).is_none_or(|m| m.role == Role::Assistant);
         let role = if allowed { Role::System } else { Role::User };
+        let tail = i == messages.len();
         for message in &mut messages[start..i] {
             if message.role != role {
                 context.losses.add(path);
+                cache_marks::clear_parts(&mut message.parts, &mut context.losses);
+                safe_tail &= !tail;
                 message.role = role;
             }
         }
     }
-    Ok(())
+    if !safe_tail && let Some(mark) = request.cache.take() {
+        context.losses.add(mark.path);
+    }
+    Ok(safe_tail)
 }
 
-/// 内容无法表示就拒绝转换，避免把缺附件的请求交给模型。显示属性允许记损失。
-fn fit_media(parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role: ir::Role) -> Result<(), String> {
+/// 只有末条用户消息直接提供的附件不可替换。返回是否改写过块，供外层工具结果和缓存判断。
+fn fit_media(
+    parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role: ir::Role, strict: bool,
+) -> Result<bool, String> {
     use ir::{Block, Role, Source, unsupported};
+    let mut changed = false;
     for part in parts {
         let seal = match &*part {
             Part::Text(block) => &block.seal,
@@ -292,54 +309,72 @@ fn fit_media(parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role
         if target != protocol::GEMINI && seal.is_some() {
             context.lose(Field::Thinking);
         }
-        match part {
+        let kind = match part {
+            Part::Result(result) => {
+                if fit_media(&mut result.parts, context, target, Role::User, false)? {
+                    changed = true;
+                    if let Some(mark) = result.cache.take() {
+                        context.losses.add(mark.path);
+                    }
+                }
+                continue;
+            }
+            Part::Missing(kind) => *kind,
             Part::Media(media) => {
-                if match &media.source {
+                let av = media.kind_av();
+                let empty = match &media.source {
                     Source::Data { data, .. } => data.is_empty(),
                     Source::Url(url, _) => url.is_empty(),
-                } {
-                    return Err(unsupported());
-                }
-                if matches!(role, Role::Developer | Role::System)
-                    || role == Role::Assistant && target != protocol::GEMINI
-                {
-                    return Err(unsupported());
-                }
-                if !matches!(target, protocol::CHAT | protocol::RESPONSES) && media.detail.take().is_some() {
-                    context.losses.add("messages[].content[].image_url.detail");
-                }
-                if media.image || target == protocol::GEMINI {
-                    continue;
-                }
-                let av = media.kind_av();
-                match (target, &media.source) {
-                    (protocol::CHAT, Source::Url(..)) if av != Some("video") => return Err(unsupported()),
-                    (protocol::RESPONSES | protocol::MESSAGES, _) if av.is_some() => return Err(unsupported()),
+                };
+                let allowed = role == Role::User || role == Role::Assistant && target == protocol::GEMINI;
+                let mut decoded = None;
+                let fits = allowed && !empty && (media.image || match (target, &media.source) {
+                    (protocol::CHAT, Source::Url(..)) => av == Some("video"),
+                    (protocol::RESPONSES | protocol::MESSAGES, _) if av.is_some() => false,
                     (protocol::MESSAGES, Source::Data { mime, data }) if mime != "application/pdf" => {
-                        if !mime.starts_with("text/") && !matches!(mime.as_ref(), "application/json" | "application/xml") {
-                            return Err(unsupported());
+                        if mime.starts_with("text/") || matches!(mime.as_ref(), "application/json" | "application/xml") {
+                            decoded = messages::decoded(data).filter(|s| !s.is_empty());
                         }
-                        let text = messages::decoded(data).filter(|s| !s.is_empty()).ok_or_else(unsupported)?;
-                        *part = Part::Text(Block { seal: None, text: text.into(), cache: media.cache });
+                        false
                     }
                     (protocol::MESSAGES, Source::Url(url, mime)) => {
                         let path = url.split(['?', '#']).next().unwrap_or_default();
                         let ext = path.rsplit('/').next().and_then(|s| s.rsplit_once('.'));
-                        if mime.as_ref().map_or_else(
-                            || ext.is_some_and(|(_, ext)| !ext.eq_ignore_ascii_case("pdf")),
-                            |mime| mime != "application/pdf",
-                        ) {
-                            return Err(unsupported());
-                        }
+                        mime.as_ref().map_or_else(
+                            || ext.is_none_or(|(_, ext)| ext.eq_ignore_ascii_case("pdf")),
+                            |mime| mime == "application/pdf",
+                        )
                     }
-                    _ => {}
+                    _ => true,
+                });
+                if fits {
+                    if !matches!(target, protocol::CHAT | protocol::RESPONSES) && media.detail.take().is_some() {
+                        context.losses.add("messages[].content[].image_url.detail");
+                    }
+                    continue;
                 }
+                if let Some(mark) = media.cache.take() {
+                    context.losses.add(mark.path);
+                }
+                if let Some(text) = decoded {
+                    *part = Part::Text(Block::new(text));
+                    changed = true;
+                    continue;
+                }
+                if media.image { "image" } else { av.unwrap_or("file") }
             }
-            Part::Result(result) => fit_media(&mut result.parts, context, target, ir::Role::User)?,
-            _ => {}
+            _ => continue,
+        };
+        if strict {
+            return Err(unsupported());
         }
+        let key = format!("attachment_{kind}");
+        let note = context.quirks.str(&key).ok_or_else(unsupported)?;
+        context.losses.add(&key);
+        *part = Part::Text(Block::new(note.to_owned()));
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// 点名的工具可能没有带过去，留着会被上游拒绝，改成由模型自己选。
@@ -439,9 +474,11 @@ impl Plugin for Translate {
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
             .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;
         let (client, upstream) = (view.from, view.to);
+        let model = view.model.text().unwrap_or_default();
         let mut context = Context {
             client,
-            model: view.model.text().unwrap_or_default(),
+            model,
+            model_lower: if client == upstream { String::new() } else { model.to_ascii_lowercase() },
             stream: view.stream != 0,
             quirks: &quirks,
             settings: &settings,
@@ -466,7 +503,7 @@ impl Plugin for Translate {
         }?;
         signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
-        fit_input(&mut request, &mut context, upstream)?;
+        let safe_tail = fit_input(&mut request, &mut context, upstream)?;
         if context.about.wire & about::NO_SAMPLING != 0 {
             drop_sampling(&mut request, &mut context);
         }
@@ -475,6 +512,7 @@ impl Plugin for Translate {
         fit_effort(&mut request, &mut context, upstream);
         // 要在去掉断点之前看客户端标没标。`auto_cache` 怪癖是网关在上游拒绝这个字段后重试时加的。
         let auto = upstream == protocol::MESSAGES
+            && safe_tail
             && client != protocol::MESSAGES
             && settings.cache_marks
             && settings.auto_cache
