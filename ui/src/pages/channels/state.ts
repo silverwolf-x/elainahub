@@ -122,12 +122,12 @@ export function groupBy<R, K>(rows: readonly R[], key: (row: R) => K): Map<K, R[
 // ---- 改设置：先改眼前的，不成再改回来
 export interface Edit { channel: number; account?: number; name: string; value: unknown }
 const at = (one: Edit) => (one.account === undefined ? pointer("upstream", String(one.channel), ...one.name.split("/")) : pointer("upstream", String(one.channel), "account", String(one.account), one.name));
-/** 渠道可以跟全局的几项：own_ 开头的是自己写的值，没写是 null。 */
-const follows = (one: Edit) => one.account === undefined && ["strategy", "sticky", "first_timeout", "stream_timeout"].includes(one.name);
+/** 可以跟全局的几项，自己写的值在 own_ 开头的字段里，没写是 null。 */
+const own = (row: object, name: string) => (`own_${name}` in row ? `own_${name}` : name);
 function show(edits: Edit[]) {
   // 跟全局的项写回空值时，生效值等重读。
-  const fields = (one: Edit): [string, unknown][] => (!follows(one) ? [[one.name, one.value]] : one.value === null ? [[`own_${one.name}`, null]] : [[`own_${one.name}`, one.value], [one.name, one.value]]);
-  const patch = <R extends object>(row: R, mine: Edit[]) => (mine.length ? Object.assign({ ...row }, Object.fromEntries(mine.flatMap(fields))) : row);
+  const fields = (row: object, { name, value }: Edit): [string, unknown][] => (value === null ? [[own(row, name), null]] : [[own(row, name), value], [name, value]]);
+  const patch = <R extends object>(row: R, mine: Edit[]) => (mine.length ? Object.assign({ ...row }, Object.fromEntries(mine.flatMap((one) => fields(row, one)))) : row);
   const byChannel = groupBy(edits, (one) => one.channel);
   all.update((list) => list.map((channel) => {
     const mine = byChannel.get(channel.id);
@@ -135,11 +135,11 @@ function show(edits: Edit[]) {
     return patch({ ...channel, accounts: channel.accounts.map((account) => patch(account, mine.filter((one) => one.account === account.id))) }, mine.filter((one) => one.account === undefined));
   }));
 }
-const before = (one: Edit): Edit => {
-  const channel = find(one.channel)!;
-  const row = one.account === undefined ? channel : channel.accounts.find((account) => account.id === one.account)!;
-  return { ...one, value: (row as unknown as Record<string, unknown>)[follows(one) ? `own_${one.name}` : one.name] };
-};
+/** 改的是哪一行，已经删了就没有。 */
+const rowOf = (one: Edit) => (one.account === undefined ? find(one.channel) : find(one.channel)?.accounts.find((account) => account.id === one.account)) as Record<string, unknown> | undefined;
+const before = (one: Edit): Edit => { const row = rowOf(one)!; return { ...one, value: row[own(row, one.name)] }; };
+/** 改回跟全局。 */
+const follows = (one: Edit) => { const row = rowOf(one); return one.value === null && !!row && own(row, one.name) !== one.name; };
 let queue: Promise<unknown> = Promise.resolve();
 /** 存进配置，text 是成了以后说的话。不成就用 revert 把眼前的改回来。 */
 function commit(set: Record<string, unknown>, text: string, revert: () => void, undo?: () => void) {
@@ -167,14 +167,22 @@ function commit(set: Record<string, unknown>, text: string, revert: () => void, 
   queue = mine;
   return mine;
 }
-/** 存几项设置。遮住密码的旧值写不回去，这时不给撤销。 */
-export function save(edits: Edit[], text: string, undoable = true) {
+/** 存几项设置，一次请求，有一项不行就都不存。 */
+export async function save(edits: Edit[], text: string, undoable = true) {
   const old = edits.map(before);
   show(edits);
-  const back = undoable && !old.some((one) => String(one.value).includes("•"));
+  // 旧代理的账号密码是网关遮住的。写回去会配上新代理的密码，所以不给撤销。
+  const masked = undoable && old.some((one) => String(one.value).includes("://***@"));
+  const undo = () => {
+    const left = old.filter(rowOf);
+    const said = left.length < old.length ? t("channels.undone_part") : t("common.undone");
+    if (left.length) void save(left, said, false);
+    else toast(said);
+  };
+  const done = await commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), masked ? t("channels.no_undo", { text }) : text, () => { show(old); void load(); }, undoable && !masked ? undo : undefined);
   // 改回跟全局以后，生效值只有服务器知道。
-  const undo = async () => { if (await save(old, t("common.undone"), false) && old.some((one) => follows(one) && one.value === null)) await load(); };
-  return commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), text, () => { show(old); void load(); }, back ? () => void undo() : undefined);
+  if (done && edits.some(follows)) await load();
+  return done;
 }
 /** 渠道的先后就是配置里的先后，上面的先用。O(n log n)。 */
 export function arrange(ids: readonly number[], text: string, undoable = true) {

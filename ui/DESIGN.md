@@ -33,6 +33,7 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - 能撤销的直接做并给撤销；不能撤销的才用 Confirm。
 - 行里最多三个操作：测试、更多、开关。其余放进 MoreMenu。勾了几行以后的操作放 FloatBar。
 - 要拖动排序或就地展开的用 NSH 的 List，不用 DataTable，例子是渠道页。
+- 渠道和账号的设置只在 pages/channels/settings.ts 定义，单个和批量用同一份 Form。单个改完就存；批量先攒着，点“应用到 N 个”一次写完，值不一致写“多个值”，有没应用的更改时关闭前先问（Drawer 的 ask）。
 
 ## 顶栏和弹层
 
