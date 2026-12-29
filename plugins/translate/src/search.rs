@@ -21,7 +21,7 @@ pub struct Search<'a> {
     /// 客户端写的类型，记丢失和报错用。
     pub kind: Text<'a>,
     pub name: Text<'a>,
-    max_uses: Option<&'a str>,
+    pub max_uses: Option<&'a str>,
     allowed: Option<&'a str>,
     blocked: Option<&'a str>,
     location: Option<Node<'a>>,
@@ -113,12 +113,12 @@ impl<'a> Search<'a> {
     }
 }
 
-/// 上游能不能搜。不能的去掉工具、告诉模型；返回值是“这个请求只为搜索而来，却搜不了”。
-pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) -> Result<bool, String> {
-    let Some(search) = &request.search else { return Ok(false) };
+/// 搜索范围不能放宽。次数和强制选择尽量表达。时间 O(工具数)，额外空间 O(1)。
+pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) -> Result<(), String> {
+    let Some(search) = &mut request.search else { return Ok(()) };
     if matches!(request.tool_choice, Some(Choice::None)) {
         request.search = None;
-        return Ok(false);
+        return Ok(());
     }
     let forced = match &mut request.tool_choice {
         Some(Choice::Tool(name)) if *name == search.name || *name == search.kind => {
@@ -128,29 +128,41 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         Some(Choice::Required) => request.tools.is_empty(),
         _ => false,
     };
-    // 不能用协议推测渠道厂商。价表只能确认型号，不能替中转站承诺服务端工具。
+    let only = request.tools.is_empty();
     let vendor = context.quirks.str("vendor");
+    let relay = vendor.is_none() && (forced || only);
     let capable = !search.cached_only && context.about.can & (1 << 10) != 0;
     let can = capable && match upstream {
-        protocol::RESPONSES => matches!(vendor, Some("openai" | "codex")) && search.blocked.is_none() && search.max_uses.is_none(),
-        protocol::MESSAGES => vendor == Some("anthropic") && context.settings.claude_search
+        protocol::RESPONSES => (relay || matches!(vendor, Some("openai" | "codex"))) && search.blocked.is_none(),
+        protocol::MESSAGES => (relay || vendor == Some("anthropic")) && context.settings.claude_search
             && !(search.allowed.is_some() && search.blocked.is_some())
             && !request.tools.iter().any(|tool| tool.name == "web_search"),
-        protocol::GEMINI => vendor == Some("gemini") && request.tools.is_empty() && !forced
-            && search.allowed.is_none() && search.blocked.is_none() && search.max_uses.is_none(),
+        protocol::GEMINI => (relay || vendor == Some("gemini")) && only
+            && search.allowed.is_none() && search.blocked.is_none(),
         _ => false,
     };
     if can {
-        return Ok(false);
+        if upstream == protocol::GEMINI && forced {
+            context.losses.add("tool_choice");
+            request.tool_choice = None;
+        }
+        // Codex 登录后端不收 max_tool_calls，未知中转也不能假定支持它。
+        if upstream != protocol::MESSAGES
+            && (vendor != Some("openai") || context.quirk("codex_login") == Some(true))
+            && search.max_uses.take().is_some()
+        {
+            context.losses.add("tools[].max_uses");
+        }
+        return Ok(());
     }
-    if forced || search.allowed.is_some() || search.blocked.is_some() || search.max_uses.is_some() {
+    if forced || (only && context.client == protocol::MESSAGES) || search.allowed.is_some() || search.blocked.is_some() {
         return Err(elaina_plugin::said!("search_limits").to_string());
     }
     context.hosted(&search.kind)?;
     context.losses.add(&format!("tools[].{}", search.kind));
     request.search = None;
     request.system.push(Block::new(NOTE));
-    Ok(context.client == protocol::MESSAGES && request.tools.is_empty())
+    Ok(())
 }
 
 /// Claude 的参数增量按块收集，结果按 tool_use_id 配对。只提取公开字段。

@@ -520,7 +520,7 @@ impl Plugin for Translate {
         };
         if client == upstream {
             let Context { model, vendor, mut losses, .. } = context;
-            let clean = signature::scrub(body.raw, &body, client, model, &vendor, quirks.str("vendor") == Some("anthropic"), &mut losses);
+            let clean = signature::scrub(body.raw, &body, client, model, &vendor, &mut losses);
             out.bytes(clean.as_bytes());
             report(&mut losses, settings.loss_report, out);
             return Ok(Convert::Same(client));
@@ -533,7 +533,7 @@ impl Plugin for Translate {
         }?;
         signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
-        let unsearched = search::settle(&mut request, &mut context, upstream)?;
+        search::settle(&mut request, &mut context, upstream)?;
         let safe_tail = fit_input(&mut request, &mut context, upstream)?;
         if context.about.wire & about::NO_SAMPLING != 0 {
             drop_sampling(&mut request, &mut context);
@@ -583,7 +583,6 @@ impl Plugin for Translate {
                 carry: settings.reasoning_carry,
                 losses,
                 hide: request.hide_thoughts,
-                unsearched,
             },
             // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
             match view.stream {

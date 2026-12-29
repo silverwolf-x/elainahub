@@ -1435,19 +1435,17 @@ impl Flow<'_> {
         if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
             return Err(Unsendable::Convert(Said::new("attempt.no_converter")));
         }
-        // 搜索历史可能来自另一条路由。Messages 的原生搜索密文也不能交给兼容站。
+        // 同协议只有带着我们自己的签名标记时才需要清洗。标记来自转换，没有候选会转换就不找，正文原样发。
         let same = target == self.protocol;
         if let Some(converter) = converter
             && self.generates
-            && (!same || matches!(target, Protocol::Messages | Protocol::Responses) || self.snapshot.routes.mixed(self.protocol))
+            && (!same || self.snapshot.routes.mixed(self.protocol))
         {
             let whole = self.latest();
-            if !same || memmem::find(&whole, b"elaina:").is_some()
-                || target == Protocol::Messages && memmem::find(&whole, b"web_search_").is_some()
-            {
+            if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
-                let quirks = quirks(channel, !self.uncached);
+                let quirks = quirks(channel, !self.uncached, forced.is_some());
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };

@@ -19,7 +19,7 @@ converts = [
 
 [text]
 losses_bad = { zh = "丢失字段列表解析失败：%{detail}", en = "Cannot read the list of losses: %{detail}" }
-search_limits = { zh = "该渠道无法保证联网搜索的范围、次数或工具选择。请使用支持这些限制的渠道，转到 Claude 还需开启付费搜索", en = "This channel cannot honor the web search limits or tool choice. Use a supported channel and enable paid search for Claude." }
+search_limits = { zh = "该渠道不支持所需的联网搜索或域名限制。请检查搜索配置或切换渠道，转到 Claude 还需开启付费搜索", en = "This channel cannot perform the requested web search or enforce its domain filters. Check the search settings or switch channels. Claude requires paid search to be enabled." }
 tool_unrunnable = { zh = "工具 %{kind} 在格式转换后无法执行。请使用原生渠道，或在“接口格式转换”设置中选择“移除后继续”", en = "Tool %{kind} cannot run after conversion. Use a native channel, or select “Remove tools” in the API format conversion settings" }
 quirk_bad = { zh = "渠道兼容性规则：%{detail}", en = "Channel quirk: %{detail}" }
 not_object = { zh = "请求体不是 JSON 对象", en = "The body is not a JSON object" }

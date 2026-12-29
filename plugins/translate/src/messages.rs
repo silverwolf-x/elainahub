@@ -706,14 +706,19 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
     });
 }
 
-fn stop_of(reason: &str) -> Stop {
-    match reason {
+fn stop_at(reason: &str, flow: &mut Flow) {
+    let stop = match reason {
+        "pause_turn" => {
+            flow.losses.add("response.stop_reason.pause_turn");
+            Stop::MaxTokens
+        }
         "max_tokens" | "model_context_window_exceeded" => Stop::MaxTokens,
         "tool_use" => Stop::ToolUse,
         "stop_sequence" => Stop::Sequence,
         "refusal" => Stop::Refusal,
         _ => Stop::End,
-    }
+    };
+    flow.stop(stop);
 }
 
 fn stop_text(stop: Stop) -> &'static str {
@@ -827,11 +832,7 @@ impl Reader for Upstream {
                     flow.usage.merge(usage_of(usage));
                 }
                 if let Some(reason) = data.at(&["delta", "stop_reason"]).and_then(Node::text) {
-                    if reason == "pause_turn" {
-                        flow.fail(PAUSED);
-                    } else {
-                        flow.stop(stop_of(reason));
-                    }
+                    stop_at(reason, flow);
                 }
             }
             "message_stop" => flow.finish(),
@@ -860,16 +861,11 @@ impl Reader for Upstream {
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
         }
-        if data.str("stop_reason") == Some("pause_turn") {
-            return Err(PAUSED.to_owned());
-        }
-        flow.stop(stop_of(data.str("stop_reason").unwrap_or_default()));
+        stop_at(data.str("stop_reason").unwrap_or_default(), flow);
         flow.finish();
         Ok(())
     }
 }
-
-const PAUSED: &str = "Claude returned pause_turn. Resume through native Messages with the unchanged assistant content.";
 
 #[derive(PartialEq)]
 enum Opened {

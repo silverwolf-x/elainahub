@@ -188,8 +188,6 @@ pub struct Flow {
     cited: HashSet<(String, Option<(u64, u64)>)>,
     /// 正在写的推理块。封装 Claude 的签名时要原文，其余情况是空的。
     thought: Option<String>,
-    /// 还没告诉客户端这次搜不了。
-    unsearched: bool,
 }
 
 pub struct Setup {
@@ -204,13 +202,11 @@ pub struct Setup {
     pub losses: Losses,
     /// Gemini 和 Messages 客户端说了不要看思考：上游照样给的也不写文字，签名照旧。
     pub hide: bool,
-    /// 请求只为搜索而来，上游却搜不了。
-    pub unsearched: bool,
 }
 
 impl Flow {
     pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
-        let Setup { seed, client, upstream, vendor, model, names, keep_seals, carry, losses, hide, unsearched } = setup;
+        let Setup { seed, client, upstream, vendor, model, names, keep_seals, carry, losses, hide } = setup;
         Flow {
             client,
             upstream,
@@ -236,7 +232,6 @@ impl Flow {
             ids: Ids::new(seed),
             cited: HashSet::new(),
             thought: None,
-            unsearched,
         }
     }
 
@@ -270,11 +265,6 @@ impl Flow {
         if !std::mem::replace(&mut self.begun, true) {
             let model = if model.is_empty() { &self.model } else { model };
             self.writer.start(id, model, &mut self.out);
-            if std::mem::take(&mut self.unsearched) {
-                let id = format!("{}unavailable", crate::search::OURS);
-                let found = Searched { id, queries: Vec::new(), sources: Vec::new(), failed: true };
-                self.writer.searched(&found, &mut self.out);
-            }
         }
     }
 

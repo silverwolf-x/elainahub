@@ -27,7 +27,7 @@ const NATIVE_PREFIXES: [&str; 8] =
     ["anthropic-", "openai-", "x-openai-", "x-stainless-", "x-codex-", "x-claude-", "x-goog-", "content-type"];
 
 /// 转换插件要知道的渠道信息：预设里的怪癖，加上厂商名。通用预设说不出是哪家，就不写厂商。O(怪癖数)。
-pub(crate) fn quirks(channel: &Channel, auto_cache: bool) -> String {
+pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool) -> String {
     let id = if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset };
     let mut all = match discover::preset(id) {
         Some(preset) => {
@@ -39,6 +39,9 @@ pub(crate) fn quirks(channel: &Channel, auto_cache: bool) -> String {
         }
         None => Default::default(),
     };
+    if codex_login {
+        all.insert("codex_login".into(), true.into());
+    }
     if !auto_cache {
         all.insert("auto_cache".into(), false.into());
     }

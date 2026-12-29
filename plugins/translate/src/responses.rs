@@ -426,6 +426,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             request.messages.iter().for_each(|m| write_message(l, m, context));
         });
         if !request.tools.is_empty() || request.search.is_some() {
+            if let Some(limit) = request.search.as_ref().and_then(|s| s.max_uses) {
+                o.raw("max_tool_calls", limit);
+            }
             o.list("tools", |l| {
                 for tool in &request.tools {
                     l.object(|o| {

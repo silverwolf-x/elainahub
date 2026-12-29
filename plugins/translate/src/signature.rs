@@ -145,7 +145,7 @@ pub fn plain_id(id: &str) -> Text<'_> {
 
 /// 同协议直通前的清洗：本厂的签名去掉标记，别家的连推理一起去掉。其余字节不动。
 /// 时间 O(正文)，只复制一次。
-pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, anthropic: bool, losses: &mut Losses) -> String {
+pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, losses: &mut Losses) -> String {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     // Gemini 的模型名在路径里。
     if let Some(old) = root.get("model").filter(|_| client != protocol::GEMINI) {
@@ -165,7 +165,7 @@ pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str,
         let cleaned = match client {
             protocol::RESPONSES => reasoning_item(item, vendor),
             protocol::GEMINI => content(item, vendor),
-            _ => message(item, vendor, anthropic, &mut bare_tools),
+            _ => message(item, vendor, &mut bare_tools),
         };
         kept.push(match cleaned {
             Cleaned::Same => Some(String::new()),
@@ -298,7 +298,8 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
 }
 
 /// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。
-fn message(item: &Node<'_>, vendor: &str, anthropic: bool, bare_tools: &mut bool) -> Cleaned {
+fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
+    let anthropic = vendor == "anthropic";
     let Some(content) = item.get("content") else { return Cleaned::Same };
     let Kind::List(blocks) = &content.kind else { return Cleaned::Same };
     let (mut changed, mut lost, mut thinks, mut tools) = (false, false, false, false);
