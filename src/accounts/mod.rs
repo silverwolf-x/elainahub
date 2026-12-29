@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::R
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use hyper::HeaderMap;
-use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
+use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore};
 
@@ -31,6 +31,7 @@ pub mod import;
 pub mod oauth;
 pub(crate) mod quota;
 mod refresh;
+pub(crate) mod spend;
 
 pub(crate) use cooling::Block;
 use cooling::{ANY_OP, Cooling, Key};
@@ -620,10 +621,14 @@ impl Account {
 }
 
 fn official_key(channel: &Channel, config: &AccountConfig) -> bool {
+    config.kind == AccountKind::ApiKey && official_anthropic(channel)
+}
+
+/// 渠道地址是不是 Anthropic 官方接口。
+pub(crate) fn official_anthropic(channel: &Channel) -> bool {
     let official = oauth::official(AccountKind::Claude, Protocol::Messages);
-    config.kind == AccountKind::ApiKey
-        && discover::normalize(&channel.base_url)
-            .is_ok_and(|(base, _)| official.is_some_and(|api| api.strip_suffix("/v1") == Some(&*base)))
+    discover::normalize(&channel.base_url)
+        .is_ok_and(|(base, _)| official.is_some_and(|api| api.strip_suffix("/v1") == Some(&*base)))
 }
 
 /// 界面上的请求头的值：短的一个字都不给，长的给末 4 位。真的值不会用这几个圆点开头。
@@ -1012,7 +1017,7 @@ impl Pool {
 
     /// 发一句 hi，最多回 1 个 token，从回答的头里读限额，照样记账。被限流的回答也带着限额。
     /// 长期令牌先问 Fable（只有它的回答带 Fable 周限额），没读到再问 Haiku；API 密钥只问一次 Haiku。
-    /// 请求头和 system 的写法照 claude-terminal 的 probeLimits、probeApiKey。
+    /// system 的写法照 claude-terminal 的 probeLimits、probeApiKey。
     async fn ask_hi(&self, app: &Arc<App>, id: u32) -> Result<Option<Said>, Said> {
         let a = self.find(id)?;
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
@@ -1029,12 +1034,7 @@ impl Pool {
         });
         let auth = self.auth(&a).await?;
         let payer = Payer::of(app, Origin::Probe, &channel, id);
-        let apply = |protocol, headers: &mut HeaderMap| {
-            auth.apply(protocol, headers);
-            if token {
-                headers.insert(USER_AGENT, HeaderValue::from_static("claude-terminal-vscode"));
-            }
-        };
+        let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
         let mut failed = Said::new("login.usage_none");
         for model in models {
             let to = (Protocol::Messages, &*prefix, model.as_str());

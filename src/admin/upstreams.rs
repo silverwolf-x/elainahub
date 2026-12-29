@@ -12,7 +12,7 @@ use crate::forward::upstream::mask_proxy;
 use crate::said::Said;
 use crate::store::ledger::Payer;
 use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, ImportReport, Origin, Secret};
-use crate::{App, accounts::oauth, proxy_for};
+use crate::{App, accounts::oauth, accounts::official_anthropic, accounts::spend, proxy_for};
 
 /// 页面上看到的型号和接口。登录账号的官方接口是写死的，检测不到，在这里补上；
 /// 没有密钥的渠道只有它，手写的别的接口用不了，不列。
@@ -250,6 +250,16 @@ fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
 }
 
 /// 重新探测。失败时什么都不改。登录账号的接口是写死的，没有东西可探测。
+pub(super) async fn spend(app: &App, id: u32) -> Outcome {
+    let config = app.config();
+    let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
+    if !official_anthropic(channel) {
+        return Err(Failure::bad(Said::new("spend.official_only")));
+    }
+    let found = spend::read(app, channel).await.map_err(Failure::upstream)?;
+    Ok(json!(found))
+}
+
 pub(super) async fn rediscover(app: &Arc<App>, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;

@@ -165,6 +165,15 @@ pub struct RequestView {
     pub cost_state: CostState,
 }
 
+/// 查花费的设置。密钥本身不给，只说有没有。
+#[derive(Serialize, Clone, Debug)]
+pub struct SpendView {
+    pub has_key: bool,
+    pub credit: f64,
+    pub credit_day: u8,
+    pub credit_since: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ChannelView {
     pub id: u32,
@@ -183,6 +192,8 @@ pub struct ChannelView {
     /// 代理里的密码已遮住。
     pub proxy: String,
     pub accounts: Vec<AccountView>,
+    /// 官方 Anthropic 渠道才有。
+    pub spend: Option<SpendView>,
     pub discovery: Discovery,
     /// 客户端模型名到上游模型名。
     pub aliases: std::collections::BTreeMap<String, String>,

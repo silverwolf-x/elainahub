@@ -330,12 +330,15 @@ export interface Account {
 export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: Said; manual: boolean }
 export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; latency_ms: number | null; checked_at_ms: number }
 export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
+export interface Spent { spent: number; today: number; estimated: boolean; unpriced_tokens: number; start: string; resets: string | null; price_error: Said | null }
 export interface Channel {
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
   own_strategy: Strategy | null; own_sticky: boolean | null;  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   websocket: boolean;
   own_stream_timeout: number | null;
   own_first_timeout: number | null;
+  /** 官方 Anthropic 渠道才有。 */
+  spend: { has_key: boolean; credit: number; credit_day: number; credit_since: string } | null;
   hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;
 }
 export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";

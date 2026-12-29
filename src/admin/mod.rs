@@ -357,6 +357,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["try"]) => trial::run(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
         ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
+        ("POST", ["upstreams", n, "spend"]) => upstreams::spend(app, id(n)?).await,
         ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?).await,
         ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),
         ("POST", ["upstreams", n, "accounts"]) => accounts::add(app, id(n)?, parse(body)?),
