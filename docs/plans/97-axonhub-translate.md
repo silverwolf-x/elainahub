@@ -152,7 +152,7 @@
 | 定2 | 归属头：x-title、http-referer、x-zcode-*、x-os-* 要不要在发给 Codex 登录后端前删掉？ | 现在原样透传（src/outgoing.rs:77-99）。AxonHub 会删，理由是这些头只说明用的是哪个第三方客户端（openai/codex/headers.go:60-107，issue #2635） | **先不删，守住“原样透传”。** 混用已实测都是 200，没有功能坏；删掉唯一的作用是让上游看不出客户端 | R88 T42 | 不做：删了没有功能上的好处，还破坏原样透传 | 不做 |
 | 定3 | 联网搜索跨协议转换：整组做不做？ | 现在默认去掉搜索工具继续，记进丢失报告（plugin.toml:124-127），模型不会上网。AxonHub 把搜索工具、结果、来源链接、历史在三家之间互转。要一起做的有：工具声明、强制搜索、搜索结果两种写法、引用、历史里的旧搜索 | **做，单独开分支，先做 Claude Code 接 GPT 这一对，再做 Gemini。** 这是用户最容易察觉的缺口；约 300 行，和小修混在一起不好验收 | R71 R72 R73 C13 C14 T23 T24 T25 T26 M4 M5 M7 M8 M66 MT13 MT14 MT15 G31 | 做，单独开分支 | 没开始 |
 | 定4 | 一个会话里的多个子代理要不要各用一个缓存编号？ | AxonHub 用“会话编号 + 开头几句话的哈希”，子代理互不挤占（openai/responses/cache_anchor.go:15-94）。我们同会话共用一个 | **先不做。** 先把 B1 修好，再用真实账单看命中率 | H8 | 不做：先看真实账单的命中率 | 不做 |
-| 定5 | 思考预算和强度怎么互换？ | Claude 客户端给的是数字，GPT 收的是档位。AxonHub 自己就有两套分界（anthropic/thinking.go:41-52、gemini/convert.go:394-406），我们是 4096 和 16384（ir.rs:202-223） | **不动。** 两家没有共识，改了也说不出更对 | G5 GT5 | 不做：两家没有共识 | 不做 |
+| 定5 | 思考预算和强度怎么互换？ | AxonHub anthropic/thinking.go 与 shared/gemini_thinking.go | 0 关闭，正预算按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | M9 G5 GT5 | 价表优先，Claude 4.6 起默认 adaptive 加 output_config.effort，不发 budget_tokens | #154 |
 | 定6 | 要不要加 /v1/completions（代码补全）和 /alpha/search 两个入口？ | 现在不认这两个地址（src/server.rs:135-155） | **不加。** 没找到哪个常用客户端在用，等有人要 | CT27 CT40 R90 | 不做：没找到常用客户端在用 | 不做 |
 
 ## 四、不做的
@@ -217,7 +217,7 @@
 | R4 | 已有 | 任意→Codex,请求:删 user、metadata | openai/codex/outbound.go 置空 | 后端对 user 回 400;TransformRequestStripsUserField | codex.toml drop | 一样 | - | 不做 |
 | R5 | 不做 | 任意→Codex,请求:instructions 缺省 | 只从 system 消息拼,不注入 CLI 提示词 | TestCodexOutbound_DoesNotInjectCLIInstructions | 实测 instructions 可以没有 | 一样 | 后端是否要求必带:没查到 | 待定:实测一次无 system 的请求 |
 | R6 | 已有 | Chat/Messages→Responses,请求:单条纯文本 | 单条消息时可写成字符串 input;Codex 强制数组(ForcesArrayInputs) | ForcesArrayInputsForSingleMessage | responses.rs:364 总是数组 | 我们更好(少一个分支) | - | 不做 |
-| R7 | 不做 | 任意→Responses,请求:system/developer | 全部 system 消息用换行拼进 instructions;developer 保留为 input 消息(outbound_convert.go:52,114) | TestConvertInstructionsFromMessages | responses.rs:135:开头的 system/developer 进 system;中间的 developer 变 user | 做法不同 | 对话中段的 developer 指令降级成用户话,权重变低;Responses 同协议直通不受影响,转去 Chat/Messages 时受影响 | 待定:ir.rs/responses.rs,约 30 行 |
+| R7 | #154 | system/developer | AxonHub 在 Responses 把 system 提到 instructions，保留 developer。Chat 可合并 system，Messages 和 Gemini 收到顶层 | lib.rs fit_input 保持中途顺序 | 两种 OpenAI 格式保留身份，Claude 按型号和位置写 system | 无法表示时就地降级并记损失，避免改变之前轮次的指令 | #154 |
 | R8 | 错2 | Chat→Responses:json_object 但 input 里没有 "json" | 前面补一条 developer 提醒,且固定放第一条;assistant 里的 json 不算(outbound_convert.go:161-251) | #3004、#3005:上游拒收;提醒位置变了会破坏前缀复用 | 没有任何补提醒的代码（responses.rs:361-364 只写 instructions） | 缺 | assistant 历史里出现 json 时不补,上游可能仍拒;同一对话各轮决定会变,前缀缓存失效 | 做:responses.rs 只看非 assistant 文本,约 3 行 |
 | R9 | 已有 | 任意→Responses:response_format/verbosity | text.format 带 name/schema/strict/description;text.verbosity | TestConvertToTextOptions | responses.rs:45-55,440-452;chat.rs:89、359(缺 name 补 output) | 一样 | - | 不做 |
 | R10 | 已有 | Responses→其它:metadata、include、max_tool_calls、truncation、prompt_cache_retention | 记在元数据里,回到 Responses 上游时还原 | TestConvertToLLMRequest_TransformerMetadata | 同协议直通(lib.rs:251);跨协议记丢失 responses.rs:25、71 | 我们更好(直通不重写) | - | 不做 |
@@ -403,7 +403,7 @@
 | M6 | 丢4 | 引用（citations）：流式 citations_delta、整段 text.citations | 两个方向都和 annotations 互转（outbound_stream.go:298-306；inbound_stream.go:105-126；inbound_convert.go:432-510） | 测试 InboundStream_EmitsCitations* | messages.rs:610 记为丢失 `event:citations_delta` | 缺 | 搜索回答没有来源链接 | 待定；flow.rs、各读写端；约 60 行 |
 | M7 | 定3 | Anthropic 上游流里出现 server_tool_use（转换时） | 当工具调用处理；没登记过的参数增量直接忽略（outbound_stream.go:261-269） | 测试 ServerToolUse_NoPanic | messages.rs:607-609 对任何块的 input_json_delta 都调 flow.args；flow.rs:253 对没登记的块报 late_arguments | 缺（目前走不到：我们不向上游发服务端工具） | 一旦放行联网搜索，整条流会报错中断 | 做，和第 4 条一起；只对 self.tools 里的编号调 args；约 2 行 |
 | M8 | 定3 | Messages→别家；历史里的 server_tool_use / *_tool_result 块 | 原样保存 caller 和内容字节，发回 Anthropic 时还原（tool_blocks.go；inline_tool_result.go） | server_tool_use_roundtrip_test.go | messages.rs:217-219 丢掉并记丢失；同协议直通原样保留 | 做法不同 | 换到别家后模型看不到搜索历史（正文还在） | 不做 |
-| M9 | 错1 | Messages→别家；thinking.type=enabled 的预算换强度 | ≤5000 low，≤15000 medium，≤30000 high，更大 xhigh（thinking.go:41-52） | 注释：档位单调 | ir.rs:202-211：<4096 low，<16384 medium，其余 high，没有 xhigh | 做法不同 | 31999 这种大预算在 GPT 上只到 high | 待定（先看别家网关档位）；ir.rs；2 行 |
+| M9 | 定5 | 预算换档位 | ≤5000 low，≤15000 medium，≤30000 high，更大 xhigh | anthropic/thinking.go | ir.rs 同一组分界 | 一致 | 目标能力限制时选支持的档位 | #154 |
 | M10 | 不做 | thinking.type=enabled 但没给预算和强度 | 默认 medium（inbound_convert.go:350-357） | 测试 EnabledWithoutBudget（注释提到 Z.AI/GLM 客户端） | messages.rs:98-101 得到空强度、空预算 | 做法不同 | 上游用自己的默认强度 | 不做 |
 | M11 | 已有 | adaptive 没给强度 | 记 high；output_config.effort 原样带（inbound_convert.go:371-394） | 注释：官方默认 high | messages.rs:102 同样 | 一样 | 无 | 不做 |
 | M12 | 错1 | disabled；effort=max/xhigh 到 OpenAI | disabled→none；max 原样带出 | 注释 | GPT-6 系列支持 max，我们把 max 写成 xhigh（ir.rs:178-187），降了一档 | 缺 | 无 | 不做 |
@@ -643,7 +643,7 @@
 | G2 | 错1 | 任意→Gemini，推理档位 | 按模型名单给出可用档位，支持 minimal/medium (S/gemini_thinking.go:57-82,235-245) | 注释：变体能力不按代推断；thinking_outbound_test | Gemini 3 起只写 low/high (gemini.rs:427-429) | 缺 | 3 Flash、3.1 Pro 上 medium 变 high、minimal 变 low，花费和延迟变大 | 做；models.rs+gemini.rs；约 40 行 |
 | G3 | 错1 | 任意→Gemini 2.0/1.x、tts、image、认不出的名字 | 不发 thinkingConfig，认不出的记警告 (S/gemini_thinking.go:101-142) | 注释 never guess a budget | 名字含 gemini-2 就发预算，其余发档位 (models.rs:44, gemini.rs:420-429) | 缺 | 2.0 等收到不支持的 thinkingConfig，可能 400 | 做；同上 |
 | G4 | 错1 | 任意→2.5，预算上下限 | pro 128-32768，flash 0-24576，flash-lite 512-24576 (S/gemini_thinking.go:61-63) | 模型能力表 | 统一 128-24576 (gemini.rs:19-20,421-423) | 缺 | flash-lite 给 128-511 会超范围；pro 被压到 24576 | 做；并入上一条 |
-| G5 | 定5 | 任意→2.5，强度换预算 | low 1024/medium 8192/high 24576，xhigh、max 取上限，可按渠道覆盖 (S/gemini_thinking.go:198-217) | Google 兼容层同一组数 | low 4096/medium 10240/high 31999 再截断 (ir.rs:214-222) | 做法不同 | 同一强度比直连 Google 兼容层多用推理 token | 待定；ir.rs 或 gemini.rs；几行 |
+| G5 | 定5 | Gemini 2.5 强度换预算 | low 1024、medium 8192、high 24576 | shared/gemini_thinking.go | ir.rs 同一组值 | 一致 | 更高档受目标上限约束 | #154 |
 | G6 | 已有 | Gemini客户端→别家，thinkingBudget=-1 | 当成 <=1024，折成 low (G/convert.go:394-406) | 没有专门用例 | as_u64 读不出负数，不设强度 (gemini.rs:49) | 它做错了 | 照抄会把“模型自定”变成低强度 | 不做 |
 | G7 | 已有 | Gemini客户端→别家，thinkingLevel=minimal | 改成 low (G/inbound_convert.go:79-81) | 注释 consistency | 保留 Minimal (gemini.rs:47) | 我们更好 | - | 不做 |
 | G8 | 缺3 | Gemini客户端→别家，includeThoughts | 经 extra_body 保留 (G/inbound_convert.go:328-356) | 注释：只选摘要时强度留给上游默认 | 读时跳过 (gemini.rs:50) | 缺 | 客户端要求不给思考时仍可能收到 | 待定；gemini.rs、ir.rs；约 10 行 |
@@ -726,7 +726,7 @@
 | GT2 | 错13 | Gemini 客户端 fileData 声明了 application/pdf 或 video，URL 形式，转 Chat（filedata_mimetype_test、inbound_convert_test: VideoFileData） | 按类型分成 document、video_url、input_audio | 同上 | gemini.rs:227-231 丢掉 mimeType；chat.rs write_media 对任何 URL 都写 image_url | 缺 | PDF、视频链接被当图片发，推断上游报错（未实测） | 做；并入上一条和 G19；Source::Url 保留 mime |
 | GT3 | 缺7 | Chat 客户端用 extra_body.google.thinking_config 指定思考（thinking_outbound_test、outbound_test: ExtraBody 一组） | thinking_level、thinking_budget（数字或字符串）优先于 reasoning_effort；只给 include_thoughts 时保留原强度 | Google 兼容层的写法，客户端在用 | chat.rs 不读 extra_body，记丢失 | 缺 | 客户端设的预算无效 | 待定；chat.rs；约 20 行 |
 | GT4 | 不做 | 历史里别家或 Claude 的思考文字发给 Gemini（outbound_convert_test testdata: thinking request） | 思考文字写成 thought:true 的 part | 保留上下文 | gemini.rs:274-280 没有本家签名就丢并记丢失；有本家签名也只发签名不发文字 | 做法不同 | 模型看不到以前的思考；好处是不把别家思考喂给它 | 不做 |
-| GT5 | 定5 | Gemini 客户端给 thinkingBudget=2048（inbound_convert_test: Basic 与 ThinkingBudgetToReasoningEffort） | 1024 及以下 low，8192 及以下 medium，以上 high | 固定分档 | ir.rs effort()：4096 以下 low，16384 以下 medium | 做法不同 | 2048 到 4095 我们给 low，它给 medium；8193 到 16383 我们给 medium，它给 high | 待定；先定一套分档 |
+| GT5 | 定5 | Gemini 预算换强度 | AxonHub Gemini 单独分档 | 1024、8192 | 统一用 5000、15000、30000 | 不同 | 同一预算跨来源得到相同强度，2048 对应 low | #154 |
 | GT6 | 丢2 | 上游流中途发 error 块 503 UNAVAILABLE（outbound_stream_test: ErrorChunk） | 保留状态码 503、status、message，流以错误结束 | 客户端要按状态决定重试 | gemini.rs:508-509 只取 message，flow.fail 只带文字（flow.rs:354） | 缺 | 限流和过载在客户端看来是一样的错误 | 做（低优先）；flow.fail 带状态码 |
 | GT7 | 小10 | 上游回多个候选（outbound_stream_test: PreservesMultipartThoughts） | 每个候选各自输出并各记结束原因 | 协议允许 | gemini.rs:518 只取第一个，不记丢失。客户端 n 大于 1 已在入口拒绝 (chat.rs:16) | 做法不同 | 正常请求不会有多候选 | 不做；加一条丢失记录即可 |
 | GT8 | 不做 | 流开头只有元数据、还没有正文时断流（pipeline_retry_test: KeepsMetadataPrivate、FailsClosedAtPreCommitBufferLimit） | 有重试预算时一直扣着，直到出正文；超过 1024 条或 8 MiB 直接报错且不重试；64 条空事件之后出正文仍能换渠道 | 先放出去就不能重试了 | 扣 64 条或 256 KiB 就提交 | 做法不同 | 少一次换路机会 | 不做 |

@@ -1,6 +1,7 @@
 //! OpenAI Chat Completions，多数兼容站点说的协议。
 //! 移植自 pansy `proto/chat.rs`（MIT，提交 2c32011）。补了缓存断点、结构化输出、文件、并行工具排队和丢失报告。
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, now};
@@ -156,21 +157,10 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
     let content = message.take("content");
     match &*role {
         "system" | "developer" => {
-            let mut blocks = Vec::new();
-            for part in content.map(|c| content_parts(c, context)).unwrap_or_default() {
-                if let Part::Text(block) = part {
-                    blocks.push(block);
-                }
-            }
-            if let Some(last) = blocks.last_mut() {
-                last.cache = last.cache.or(cache);
-            }
-            // 对话中间的系统消息留在原位，挪到开头会让前缀缓存失效。
-            if request.messages.is_empty() {
-                request.system.extend(blocks);
-            } else {
-                push(&mut request.messages, Role::User, blocks.into_iter().map(Part::Text).collect());
-            }
+            let mut parts = content.map(|c| content_parts(c, context)).unwrap_or_default();
+            set_mark(&mut parts, cache);
+            let role = if role == "system" { Role::System } else { Role::Developer };
+            push(&mut request.messages, role, parts);
         }
         "tool" | "function" => {
             let result = ToolResult {
@@ -196,13 +186,10 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
                 let custom = call.text("type").as_deref() == Some("custom");
                 call.skip(&["index"]);
                 // Gemini 的 OpenAI 兼容接口把思考签名放在这里，原样记成 Gemini 的签名。
-                if let Some(mut extra) = call.fields("extra_content")
-                    && let Some(mut google) = extra.fields("google")
-                    && let Some(seal) = google.text("thought_signature")
-                {
-                    let thinking = signature::read("".into(), seal, signature::vendor_of(protocol::GEMINI));
-                    parts.push(Part::Thinking(thinking));
-                }
+                let seal = call.fields("extra_content")
+                    .and_then(|mut extra| extra.fields("google"))
+                    .and_then(|mut google| google.text("thought_signature"))
+                    .and_then(|value| signature::read("".into(), value, signature::vendor_of(protocol::GEMINI)).seal);
                 let id = call.text("id").unwrap_or_default();
                 let mut function = call.fields(if custom { "custom" } else { "function" }).unwrap_or_default();
                 let args = function.take(if custom { "input" } else { "arguments" }).map(|n| match n.kind {
@@ -211,6 +198,7 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
                 });
                 parts.push(Part::Call(Call {
                     id,
+                    seal,
                     name: function.text("name").unwrap_or_default(),
                     args: args.unwrap_or_default(),
                     custom,
@@ -254,8 +242,8 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     let kind = fields.text("type").unwrap_or_default();
     let cache = cache_marks::read(&mut fields, "messages[].content[].cache_control");
     let part = match &*kind {
-        "text" => Part::Text(Block { text: fields.text("text").filter(|t| !t.is_empty())?, cache }),
-        "refusal" => Part::Text(Block { text: fields.text("refusal")?, cache }),
+        "text" => Part::Text(Block { seal: None, text: fields.text("text").filter(|t| !t.is_empty())?, cache }),
+        "refusal" => Part::Text(Block { seal: None, text: fields.text("refusal")?, cache }),
         "image_url" => {
             let image = fields.take("image_url")?;
             let mut detail = None;
@@ -268,12 +256,12 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
                 }
                 _ => image.into_text()?,
             };
-            Part::Media(Media { image: true, source: source_of(url), name: None, detail, cache })
+            Part::Media(Media { seal: None, image: true, source: source_of(url), name: None, detail, cache })
         }
         "file" if fields.0.iter().any(|(k, v)| k == "file" && v.get("file_data").is_some()) => {
             let mut file = fields.fields("file")?;
             let name = file.text("filename");
-            Part::Media(Media { image: false, source: source_of(file.text("file_data")?), name, detail: None, cache })
+            Part::Media(Media { seal: None, image: false, source: source_of(file.text("file_data")?), name, detail: None, cache })
         }
         "input_audio" => {
             let mut audio = fields.fields("input_audio")?;
@@ -282,12 +270,12 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
                 format => format!("audio/{format}").into(),
             };
             let source = Source::Data { mime, data: audio.text("data")? };
-            Part::Media(Media { image: false, source, name: None, detail: None, cache })
+            Part::Media(Media { seal: None, image: false, source, name: None, detail: None, cache })
         }
         "video_url" => {
             let mut video = fields.fields("video_url")?;
             let source = source_of(video.text("url")?);
-            Part::Media(Media { image: false, source, name: None, detail: None, cache })
+            Part::Media(Media { seal: None, image: false, source, name: None, detail: None, cache })
         }
         kind => {
             context.losses.add(&format!("messages[].content[].{kind}"));
@@ -353,19 +341,11 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
             _ => {}
         }
     }
-    // Chat 只能用网址带图片，PDF、视频的网址写成图片会被拒。
-    media.retain(|m| {
-        let writable = m.image || matches!(m.source, Source::Data { .. }) || m.kind_av() == Some("video");
-        if !writable {
-            context.losses.add("messages[].content[].file_url");
-        }
-        writable
-    });
     if texts.is_empty() && media.is_empty() {
         return;
     }
     list.object(|o| {
-        o.str("role", "user");
+        o.str("role", message.role.name());
         if media.is_empty() {
             return o.str("content", &joined(texts.into_iter(), "\n"));
         }
@@ -383,32 +363,31 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
 
 fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pad: bool, context: &mut Context<'_>) {
     let path = Field::Thinking.path(context.client);
-    let gemini = signature::vendor_of(protocol::GEMINI);
-    // Gemini 3 起每一轮的第一个调用必须有签名，别家发起的调用用官方的占位值。
-    let model = context.model.to_ascii_lowercase();
-    let mut spare = (model.contains("gemini") && !models::gemini_budget(&model)).then_some(crate::gemini::NO_SIGNATURE);
     let keep = context.settings.signature;
     let has_calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
-    // 上游自己给的 `reasoning_details`（见 `seal_details`）原样放回，不再另写明文。
+    let google = context.vendor == "gemini";
+    let signed = |p: &Part<'_>| matches!(p, Part::Call(c) if keep && c.seal.as_ref()
+        .is_some_and(|s| s.vendor == "gemini" && !s.value.is_empty()));
+    let mut spare = (google && !models::gemini_budget(context.model) && !message.parts.iter().any(signed))
+        .then_some(crate::gemini::NO_SIGNATURE);
     let mut kept = Vec::new();
     for part in &message.parts {
         let Part::Thinking(t) = part else { continue };
-        let Some(seal) = t.own(&context.vendor).filter(|_| keep) else { continue };
-        let Ok(node) = json::parse(seal.value.as_bytes()) else { continue };
-        kept.extend(node.list(DETAILS).iter().map(|detail| detail.raw.to_owned()));
+        let Some(seal) = t.seal.as_ref().filter(|s| keep && context.vendor != "chat"
+            && s.vendor.strip_prefix("details@") == Some(context.vendor.as_str())) else { continue };
+        match json::parse(seal.value.as_bytes()) {
+            Ok(node) if !node.list(DETAILS).is_empty() => {
+                kept.extend(node.list(DETAILS).iter().map(|detail| detail.raw.to_owned()));
+            }
+            _ => context.losses.add(path),
+        }
     }
     let details = (!kept.is_empty()).then(|| format!("[{}]", kept.join(",")));
     let mut reasoning = None;
-    if details.is_some() {
-    } else if carries && context.settings.reasoning_carry {
+    if details.is_none() && carries && context.settings.reasoning_carry {
         let text = carry::restored(&message.parts, &mut context.losses, path);
-        // 客户端把推理弄丢了：有工具调用时厂商要求这个字段在，只好给空串。
         reasoning = (has_calls || !text.is_empty()).then_some(text);
-    } else if message
-        .parts
-        .iter()
-        .any(|p| matches!(p, Part::Thinking(t) if !keep || !t.text.is_empty() || t.own(gemini).is_none()))
-    {
+    } else if details.is_none() && message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
         context.losses.add(path);
     }
     let texts = message.parts.iter().filter_map(|p| if let Part::Text(b) = p { Some(&b.text) } else { None });
@@ -416,7 +395,6 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
     if text.is_empty() && !has_calls && reasoning.is_none() && details.is_none() {
         return;
     }
-    // DeepSeek 开着思考时每条助手消息都要有这个字段，没有的给空串。
     if reasoning.is_none() && details.is_none() && pad {
         reasoning = Some(Default::default());
     }
@@ -432,21 +410,16 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
         }
         if has_calls {
             o.list("tool_calls", |l| {
-                let mut seal = None;
                 for part in &message.parts {
-                    if let Part::Thinking(thinking) = part
-                        && let Some(own) = thinking.own(gemini).filter(|_| keep)
-                    {
-                        seal = Some(own.value.as_ref());
-                    }
                     if let Part::Call(call) = part {
-                        let seal = seal.take().or(spare);
-                        spare = None;
+                        let own = call.seal.as_ref().filter(|s| keep && google && s.vendor == "gemini" && !s.value.is_empty());
+                        if call.seal.is_some() && own.is_none() {
+                            context.losses.add(path);
+                        }
+                        let seal = own.map(|s| s.value.as_ref()).or(spare.take());
                         l.object(|o| {
                             if let Some(seal) = seal {
-                                o.object("extra_content", |o| {
-                                    o.object("google", |o| o.str("thought_signature", seal));
-                                });
+                                write_sign(o, seal);
                             }
                             o.str("id", &call.id);
                             o.str("type", "function");
@@ -535,7 +508,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             }
             for message in &request.messages {
                 match message.role {
-                    Role::User => write_user(l, message, context),
+                    Role::User | Role::System | Role::Developer => write_user(l, message, context),
                     Role::Assistant => write_assistant(l, message, carries, pad, context),
                 }
             }
@@ -784,10 +757,10 @@ const CLOSE: &str = "</think>";
 #[derive(Default)]
 pub struct Upstream {
     /// 上游的编号、调用标识和我们的槽位。
-    calls: Vec<(u64, String, u64)>,
+    calls: HashMap<u64, (String, u64)>,
     slots: u64,
-    /// 名字还没到的调用：槽位、编号、已经收到的参数。
-    nameless: Vec<(u64, String, String)>,
+    /// 尚未给名字的调用，按槽位保存编号、参数和签名。
+    nameless: HashMap<u64, (String, String, String)>,
     think: Think,
     /// 可能是标签开头的几个字。
     held: String,
@@ -797,6 +770,7 @@ pub struct Upstream {
     tail: bool,
     /// 还没交出去的 `reasoning_details`。
     details: Vec<Detail>,
+    detail_slots: HashMap<u64, usize>,
 }
 
 /// OpenRouter 的一段推理。密文和签名下一轮要原样带回，流里按 `index` 分片到达。
@@ -851,6 +825,7 @@ impl Upstream {
     /// 只有明文的不用封：文字已经在推理块里。时间和空间 O(推理长度)。
     fn seal_details(&mut self, flow: &mut Flow) {
         let details = std::mem::take(&mut self.details);
+        self.detail_slots.clear();
         if !details.iter().any(|d| !d.data.is_empty() || !d.signature.is_empty()) {
             return;
         }
@@ -877,23 +852,30 @@ impl Upstream {
                 }
             });
         });
-        flow.seal(&sealed, false);
+        flow.seal_from(Some("details"), &sealed, false);
     }
 
-    fn keep_detail(&mut self, detail: &Node<'_>) {
-        let index = detail.number("index");
+    fn keep_detail(&mut self, detail: &Node<'_>, position: u64) {
+        let index = detail.get("index").and_then(Node::as_u64).unwrap_or(position);
         let kind = detail.str("type").unwrap_or_default();
-        let at = self.details.iter().rposition(|d| d.index == index && d.kind == kind);
-        let at = at.unwrap_or_else(|| {
-            self.details.push(Detail { index, kind: kind.to_owned(), ..Detail::default() });
-            self.details.len() - 1
+        let id = detail.str("id").unwrap_or_default();
+        let at = self.detail_slots.get(&index).copied().filter(|&at| {
+            let d = &self.details[at];
+            (kind.is_empty() || d.kind.is_empty() || d.kind == kind)
+                && (id.is_empty() || d.id.is_empty() || d.id == id)
+        }).unwrap_or_else(|| {
+            let at = self.details.len();
+            self.details.push(Detail { index, ..Detail::default() });
+            self.detail_slots.insert(index, at);
+            at
         });
         let kept = &mut self.details[at];
-        for (key, into) in [("text", &mut kept.text), ("summary", &mut kept.summary), ("data", &mut kept.data)] {
+        for (key, into) in [("text", &mut kept.text), ("summary", &mut kept.summary),
+            ("data", &mut kept.data), ("signature", &mut kept.signature)] {
             into.push_str(detail.str(key).unwrap_or_default());
         }
-        for (key, into) in [("signature", &mut kept.signature), ("id", &mut kept.id), ("format", &mut kept.format)] {
-            if let Some(value) = detail.str(key) {
+        for (key, into) in [("type", &mut kept.kind), ("id", &mut kept.id), ("format", &mut kept.format)] {
+            if let Some(value) = detail.str(key).filter(|s| !s.is_empty()) {
                 value.clone_into(into);
             }
         }
@@ -910,8 +892,8 @@ impl Upstream {
         if let Some(text) = plain {
             flow.thinking(text);
         }
-        for detail in delta.list(DETAILS) {
-            self.keep_detail(detail);
+        for (position, detail) in (0..).zip(delta.list(DETAILS)) {
+            self.keep_detail(detail, position);
             if plain.is_none() {
                 flow.thinking(detail.str("text").or(detail.str("summary")).unwrap_or_default());
             }
@@ -921,23 +903,19 @@ impl Upstream {
     fn call(&mut self, call: &Node<'_>, index: u64, flow: &mut Flow) -> Result<(), String> {
         self.wrote = true;
         let id = call.str("id").unwrap_or_default();
-        let known = self.calls.iter().rfind(|(i, known, _)| *i == index && (id.is_empty() || known == id));
+        let known = self.calls.get(&index).filter(|(known, _)| id.is_empty() || known == id);
         let name = call.at(&["function", "name"]).and_then(Node::text).unwrap_or_default();
         let slot = match known {
-            Some((_, _, slot)) => *slot,
+            Some((_, slot)) => *slot,
             None => {
                 self.slots += 1;
-                self.calls.push((index, id.to_owned(), self.slots));
+                self.calls.insert(index, (id.to_owned(), self.slots));
                 self.flush(flow);
-                let seal = call.at(&["extra_content", "google", "thought_signature"]).and_then(Node::text);
-                if let Some(seal) = seal {
-                    flow.seal_from(Some(signature::vendor_of(protocol::GEMINI)), seal, false);
-                }
-                // 工具名晚到的先扣着。
+                let seal = call.at(&["extra_content", "google", "thought_signature"]).and_then(Node::text).unwrap_or_default();
                 if name.is_empty() {
-                    self.nameless.push((self.slots, id.to_owned(), String::new()));
+                    self.nameless.insert(self.slots, (id.to_owned(), String::new(), seal.to_owned()));
                 } else {
-                    flow.call(self.slots, id, name);
+                    flow.signed_call(self.slots, id, name, seal);
                 }
                 self.slots
             }
@@ -947,14 +925,18 @@ impl Upstream {
             Some(args) if args.is_object() => args.raw,
             _ => "",
         };
-        if let Some(at) = self.nameless.iter().position(|(held, ..)| *held == slot) {
-            if name.is_empty() {
-                self.nameless[at].2.push_str(args);
-                return Ok(());
+        if let Some((_, before, seal)) = self.nameless.get_mut(&slot) {
+            if let Some(more) = call.at(&["extra_content", "google", "thought_signature"]).and_then(Node::text)
+                && seal.is_empty()
+            {
+                more.clone_into(seal);
             }
-            let (_, id, before) = self.nameless.remove(at);
-            flow.call(slot, &id, name);
-            flow.args(slot, &before)?;
+            before.push_str(args);
+            if !name.is_empty() && let Some((id, before, seal)) = self.nameless.remove(&slot) {
+                flow.signed_call(slot, &id, name, &seal);
+                flow.args(slot, &before)?;
+            }
+            return Ok(());
         }
         flow.args(slot, args)
     }
@@ -962,7 +944,7 @@ impl Upstream {
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         self.reasoning(message, flow);
         // 正文或调用一来，推理就说完了。
-        if message.str("content").is_some() || !message.list("content").is_empty() || !message.list("tool_calls").is_empty()
+        if message.str("content").is_some_and(|s| !s.is_empty()) || !message.list("content").is_empty() || !message.list("tool_calls").is_empty()
         {
             self.seal_details(flow);
         }
@@ -993,10 +975,6 @@ impl Upstream {
 }
 
 impl Reader for Upstream {
-    fn complete(&self, flow: &Flow) -> bool {
-        flow.stopped() && flow.usage.output > 0
-    }
-
     /// 只认单独的用量块：有的上游每一块都带用量，那种断在半中间的不能算说完。时间 O(1)。
     fn settled(&self, flow: &Flow) -> bool {
         self.tail && self.wrote && !flow.cut_short()
@@ -1006,8 +984,9 @@ impl Reader for Upstream {
         self.seal_details(flow);
         self.flush(flow);
         // 名字始终没来的，照原样交给客户端。
-        for (slot, id, args) in std::mem::take(&mut self.nameless) {
-            flow.call(slot, &id, "");
+        for slot in 1..=self.slots {
+            let Some((id, args, seal)) = self.nameless.remove(&slot) else { continue };
+            flow.signed_call(slot, &id, "", &seal);
             if let Err(why) = flow.args(slot, &args) {
                 flow.fail(&why);
             }
@@ -1253,10 +1232,10 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let (mut calls, mut images) = (Vec::new(), Vec::new());
     for piece in &answer.pieces {
         match piece {
-            Piece::Text(more) => text.push_str(more),
+            Piece::Text(more, _) => text.push_str(more),
             Piece::Image(url) => images.push(url),
             Piece::Thinking { text: more, .. } => reasoning.push_str(more),
-            Piece::Call { id, name, args, form, .. } => calls.push((id, name, args, *form == Form::Custom)),
+            Piece::Call { id, name, args, form, seal, .. } => calls.push((id, name, args, seal, *form == Form::Custom)),
         }
     }
     json::object(out, |o| {
@@ -1293,9 +1272,9 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                     }
                     if !calls.is_empty() {
                         o.list("tool_calls", |l| {
-                            for (id, name, args, custom) in &calls {
+                            for (id, name, args, seal, custom) in &calls {
                                 l.object(|o| {
-                                    if let Some((_, seal)) = answer.signs.iter().find(|(of, _)| of == *id) {
+                                    if let Some(seal) = seal {
                                         write_sign(o, seal);
                                     }
                                     o.str("id", id);

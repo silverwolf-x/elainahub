@@ -64,7 +64,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 if billing(&text) {
                     context.losses.add("system[].x-anthropic-billing-header");
                 } else if !text.is_empty() {
-                    request.system.push(Block { text, cache });
+                    request.system.push(Block { seal: None, text, cache });
                 }
             }
         }
@@ -77,7 +77,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         };
         let role = match message.text("role").as_deref() {
             Some("assistant") => Role::Assistant,
-            Some("user" | "system") => Role::User,
+            Some("user") => Role::User,
+            Some("system") => Role::System,
+            Some("developer") => Role::Developer,
             _ => {
                 context.losses.add("messages[].role");
                 Role::User
@@ -196,11 +198,11 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             if text.is_empty() {
                 return None;
             }
-            Part::Text(Block { text, cache })
+            Part::Text(Block { seal: None, text, cache })
         }
         // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。
         "compaction" => match fields.text("content").filter(|text| !text.is_empty()) {
-            Some(text) => Part::Text(Block { text, cache }),
+            Some(text) => Part::Text(Block { seal: None, text, cache }),
             None => {
                 context.losses.add(&format!("{prefix}.compaction"));
                 return None;
@@ -213,13 +215,13 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             let source = match &*from {
                 "base64" => Source::Data { mime: source.text("media_type")?, data: source.text("data")? },
                 "url" => Source::Url(source.text("url")?),
-                "text" => return Some(Part::Text(Block { text: source.text("data")?, cache })),
+                "text" => return Some(Part::Text(Block { seal: None, text: source.text("data")?, cache })),
                 _ => {
                     context.losses.add(&format!("{prefix}.source.{from}"));
                     return None;
                 }
             };
-            Part::Media(Media { image: kind == "image", source, name, detail: None, cache })
+            Part::Media(Media { seal: None, image: kind == "image", source, name, detail: None, cache })
         }
         "thinking" => {
             let text = fields.text("thinking").unwrap_or_default();
@@ -236,6 +238,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
         "tool_use" => {
             fields.skip(&["caller"]);
             Part::Call(Call {
+                seal: None,
                 id: fields.text("id").unwrap_or_default(),
                 name: fields.text("name").unwrap_or_default(),
                 args: fields.take("input").map_or("{}", |n| n.raw).into(),
@@ -285,7 +288,7 @@ fn write_text(list: &mut List<'_>, block: &Block<'_>) {
 }
 
 /// base64 解成 UTF-8 文字，不是的给 `None`。时间和空间 O(长度)。
-fn decoded(data: &str) -> Option<String> {
+pub(crate) fn decoded(data: &str) -> Option<String> {
     let mut out = Vec::with_capacity(data.len() / 4 * 3);
     let (mut bits, mut have) = (0u32, 0u32);
     for byte in data.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
@@ -310,16 +313,6 @@ fn decoded(data: &str) -> Option<String> {
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
         Part::Text(block) => write_text(list, block),
-        // Claude 的 base64 文件只收 PDF：文字类文件按文字写，别的记为丢失。
-        Part::Media(Media { image: false, source: Source::Data { mime, data }, cache, .. })
-            if mime.as_ref() != "application/pdf" =>
-        {
-            let textual = mime.starts_with("text/") || matches!(mime.as_ref(), "application/json" | "application/xml");
-            match textual.then(|| decoded(data)).flatten() {
-                Some(text) => write_text(list, &Block { text: text.into(), cache: *cache }),
-                None => context.losses.add("messages[].content[].document"),
-            }
-        }
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
             o.object("source", |o| match &media.source {
@@ -402,9 +395,7 @@ const FAST_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-m
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let version = models::claude(context.model);
-    // 价表说了就听价表的，没说按版本号。
-    let said = |bit| context.about.wire & bit != 0;
-    let adaptive = said(about::ADAPTIVE) || !said(about::NOT_ADAPTIVE) && version.is_some_and(|v| v >= (4, 6));
+    let adaptive = context.adaptive();
     let modern = version.is_some_and(|v| v >= (4, 7));
     // 客户端没给上限：渠道写了的优先，再是价表里这个模型的，最后是插件设置。
     let most = match context.about.output {
@@ -478,7 +469,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
                 if blocks != "[]" {
                     l.object(|o| {
-                        o.str("role", if message.role == Role::User { "user" } else { "assistant" });
+                        o.str("role", message.role.name());
                         o.raw("content", &blocks);
                     });
                 }
@@ -713,6 +704,7 @@ impl Upstream {
             }
             "redacted_thinking" => flow.seal(block.str("data").unwrap_or_default(), true),
             "text" => {
+                flow.text_boundary();
                 flow.text(block.str("text").unwrap_or_default());
                 for citation in block.list("citations") {
                     cite(citation, flow);
@@ -961,7 +953,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         o.list("content", |l| {
             for piece in &answer.pieces {
                 l.object(|o| match piece {
-                    Piece::Text(text) => {
+                    Piece::Text(text, _) => {
                         o.str("type", "text");
                         o.str("text", text);
                     }

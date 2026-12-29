@@ -138,15 +138,9 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
             let role = item.text("role").unwrap_or_default();
             let parts = item.take("content").map(|c| content_parts(c, context)).unwrap_or_default();
             match &*role {
-                "system" | "developer" if request.messages.is_empty() => {
-                    request.system.extend(parts.into_iter().filter_map(|p| match p {
-                        Part::Text(block) => Some(block),
-                        _ => None,
-                    }));
-                    (Role::User, Vec::new())
-                }
+                "system" => (Role::System, parts),
+                "developer" => (Role::Developer, parts),
                 "assistant" => (Role::Assistant, parts),
-                // Codex 在对话中间也发 developer 消息，留在原位。
                 _ => (Role::User, parts),
             }
         }
@@ -168,6 +162,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
             });
             item.skip(&["environment", "caller", "created_by"]);
             let call = Call {
+                seal: None,
                 id: item.text("call_id").or(own).unwrap_or_default(),
                 name: qualified(space.as_deref(), item.text("name").unwrap_or(form.name().into())),
                 args: args.unwrap_or_default(),
@@ -276,11 +271,11 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
         "refusal" => Part::Text(Block::new(fields.text("refusal")?)),
         "input_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
             let source = source_of(fields.text("image_url")?);
-            Part::Media(Media { image: true, source, name: None, detail: fields.text("detail"), cache: None })
+            Part::Media(Media { seal: None, image: true, source, name: None, detail: fields.text("detail"), cache: None })
         }
         "input_file" if fields.0.iter().any(|(k, _)| k == "file_data" || k == "file_url") => {
             let source = source_of(fields.text("file_data").or_else(|| fields.text("file_url"))?);
-            Part::Media(Media { image: false, source, name: fields.text("filename"), detail: None, cache: None })
+            Part::Media(Media { seal: None, image: false, source, name: fields.text("filename"), detail: None, cache: None })
         }
         kind => {
             context.losses.add(&format!("input[].content[].{kind}"));
@@ -323,7 +318,8 @@ fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
 }
 
 fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
-    let (role, kind) = if message.role == Role::User { ("user", "input_text") } else { ("assistant", "output_text") };
+    let role = message.role.name();
+    let kind = if message.role == Role::Assistant { "output_text" } else { "input_text" };
     let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Media(_));
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
@@ -1142,6 +1138,12 @@ impl Write for Client {
         self.whole("response.in_progress", "in_progress", Stop::End, None, None, out);
     }
 
+    fn text_boundary(&mut self, out: &mut String) {
+        if self.shape() == Some(Shape::Message) {
+            self.close(out);
+        }
+    }
+
     fn text(&mut self, text: &str, out: &mut String) {
         if self.shape() != Some(Shape::Message) {
             let item = Item::new(Shape::Message, &mut self.ids);
@@ -1246,19 +1248,15 @@ impl Write for Client {
 /// 写给 Responses 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let mut output = String::new();
-    // 引用挂在最后一段正文上。
-    let last = answer.pieces.iter().rposition(|p| matches!(p, Piece::Text(_)));
-    for (at, piece) in answer.pieces.iter().enumerate() {
+    for piece in &answer.pieces {
         let item = match piece {
-            Piece::Text(text) => {
+            Piece::Text(text, range) => {
                 let mut item = Item::new(Shape::Message, ids);
-                if Some(at) == last {
-                    for cite in &answer.cites {
-                        if !item.cites.is_empty() {
-                            item.cites.push(',');
-                        }
-                        json::object(&mut item.cites, |o| write_cite(o, cite));
+                for cite in &answer.cites[range.clone()] {
+                    if !item.cites.is_empty() {
+                        item.cites.push(',');
                     }
+                    json::object(&mut item.cites, |o| write_cite(o, cite));
                 }
                 json::escape(&mut item.text, text);
                 item
@@ -1274,7 +1272,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 item.seal.clone_from(seal);
                 item
             }
-            Piece::Call { id, name, namespace, form, args } => {
+            Piece::Call { id, name, namespace, form, args, .. } => {
                 let mut item = Item::call(*form, id, name, namespace.as_ref(), ids);
                 if form.streams() {
                     json::escape(&mut item.text, args);

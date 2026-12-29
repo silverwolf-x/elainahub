@@ -338,6 +338,15 @@ fn gemini_seal_returns(kit: &Kit) -> Check {
     let next = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &next_turn(&content))?;
     same!(next.sent["contents"][1]["parts"], json!([part]));
     same!(next.sent["contents"][2]["parts"][0]["functionResponse"]["name"], json!("run"));
+
+    // 两个同名调用只有第二个带签名，回传时即使推理块被排到最前面也不能串号。
+    let first = json!({"functionCall": {"name": "run", "args": {"n": 2}}});
+    let mut turn = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[json!({"candidates": [{"content": {"parts": [first, part]}, "finishReason": "STOP"}]})])?;
+    let mut content = blocks(&seen);
+    content.sort_by_key(|block| block["type"] == "tool_use");
+    let next = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &next_turn(&content))?;
+    same!(next.sent["contents"][1]["parts"], json!([first, part]));
     Ok(())
 }
 

@@ -44,13 +44,14 @@ pub struct Request<'a> {
 /// 一段文字，和它后面的缓存断点。
 #[derive(Clone)]
 pub struct Block<'a> {
+    pub seal: Option<Seal<'a>>,
     pub text: Text<'a>,
     pub cache: Option<Mark<'a>>,
 }
 
 impl<'a> Block<'a> {
     pub fn new(text: impl Into<Text<'a>>) -> Self {
-        Block { text: text.into(), cache: None }
+        Block { seal: None, text: text.into(), cache: None }
     }
 }
 
@@ -66,6 +67,19 @@ pub struct Mark<'a> {
 pub enum Role {
     User,
     Assistant,
+    System,
+    Developer,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::System => "system",
+            Self::Developer => "developer",
+        }
+    }
 }
 
 pub struct Message<'a> {
@@ -83,6 +97,7 @@ pub enum Part<'a> {
 
 /// 图片或文件。
 pub struct Media<'a> {
+    pub seal: Option<Seal<'a>>,
     pub image: bool,
     pub source: Source<'a>,
     pub name: Option<Text<'a>>,
@@ -99,7 +114,11 @@ impl Media<'_> {
             Source::Data { mime, .. } if mime.starts_with("video/") => Some("video"),
             Source::Url(url) if !self.image => {
                 let path = url.split(['?', '#']).next()?;
-                [".mp4", ".mov", ".webm"].iter().any(|e| path.ends_with(e)).then_some("video")
+                match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+                    "mp4" | "mov" | "webm" => Some("video"),
+                    "mp3" | "wav" | "ogg" | "flac" | "m4a" => Some("audio"),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -117,6 +136,7 @@ pub struct Thinking<'a> {
 }
 
 /// 厂商对推理的签名，只有它自己认。
+#[derive(Clone)]
 pub struct Seal<'a> {
     pub vendor: Text<'a>,
     pub value: Text<'a>,
@@ -125,6 +145,7 @@ pub struct Seal<'a> {
 }
 
 pub struct Call<'a> {
+    pub seal: Option<Seal<'a>>,
     pub id: Text<'a>,
     pub name: Text<'a>,
     /// JSON 原文。自定义工具是原始输入。

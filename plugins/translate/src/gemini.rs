@@ -1,12 +1,14 @@
 //! Gemini `generateContent` 和 `streamGenerateContent`。
 //! 移植自 pansy `proto/gemini.rs`（MIT，提交 2c32011）。工具返回的图片、结构化输出和丢失报告是补的。
+use std::collections::{HashMap, VecDeque};
+
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url};
 use crate::ir::{
     status_of_code,
-    Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Seal, Source, Stop,
+    Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop,
     Text, Thinking, Tool, ToolResult, Usage, joined, push, text_of,
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
@@ -171,7 +173,9 @@ fn lower(node: &Node<'_>, out: &mut String) {
 /// 没有编号的调用由我们编。没有编号的结果，归给同名调用里最早还没有结果的那个。
 #[derive(Default)]
 struct Calls<'a> {
-    pending: Vec<(Text<'a>, Text<'a>)>,
+    by_id: HashMap<Text<'a>, VecDeque<usize>>,
+    by_name: HashMap<Text<'a>, VecDeque<usize>>,
+    pending: Vec<Option<Text<'a>>>,
     count: u32,
 }
 
@@ -181,17 +185,27 @@ impl<'a> Calls<'a> {
             self.count += 1;
             format!("call_{}", self.count).into()
         });
-        self.pending.push((id.clone(), name.clone()));
+        let at = self.pending.len();
+        self.by_id.entry(id.clone()).or_default().push_back(at);
+        self.by_name.entry(name.clone()).or_default().push_back(at);
+        self.pending.push(Some(id.clone()));
         id
     }
 
+    /// 两个队列共用槽位，每个槽最多出队两次。总时间、空间 O(调用数 + 名称和编号总长)。
     fn answered(&mut self, id: Option<Text<'a>>, name: &Text<'a>) -> Text<'a> {
-        let at = self.pending.iter().position(|(made, called)| match &id {
-            Some(id) => made == id,
-            None => called == name,
-        });
-        let made = at.map(|at| self.pending.remove(at).0);
-        id.or(made).unwrap_or_default()
+        let queue = match &id {
+            Some(id) => self.by_id.get_mut(id),
+            None => self.by_name.get_mut(name),
+        };
+        if let Some(queue) = queue {
+            while let Some(at) = queue.pop_front() {
+                if let Some(made) = self.pending[at].take() {
+                    return made;
+                }
+            }
+        }
+        id.unwrap_or_default()
     }
 }
 
@@ -200,25 +214,26 @@ fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Ca
     let seal = seal.filter(|s| !s.is_empty() && s != NO_SIGNATURE);
     let thought = item.take("thought").and_then(|n| n.as_bool()).unwrap_or(false);
     let text = item.text("text");
-    if thought || seal.is_some() {
-        let words = if thought { text.clone().unwrap_or_default() } else { "".into() };
+    if thought {
+        let words = text.unwrap_or_default();
         parts.push(Part::Thinking(match seal {
             Some(seal) => signature::read(words, seal, signature::vendor_of(protocol::GEMINI)),
             None => Thinking { text: words, seal: None },
         }));
-    }
-    if thought {
         return;
     }
+    let seal = seal.and_then(|value| signature::read("".into(), value, signature::vendor_of(protocol::GEMINI)).seal);
     if let Some(text) = text {
-        if !text.is_empty() {
-            parts.push(Part::Text(Block::new(text)));
+        if !text.is_empty() || seal.is_some() {
+            parts.push(Part::Text(Block { text, seal, cache: None }));
         }
-    } else if let Some(media) = read_media(&mut item) {
+    } else if let Some(mut media) = read_media(&mut item) {
+        media.seal = seal;
         parts.push(Part::Media(media));
     } else if let Some(mut call) = either(&mut item, "functionCall", "function_call").and_then(Node::into_fields) {
         let name = call.text("name").unwrap_or_default();
         parts.push(Part::Call(Call {
+            seal,
             id: calls.made(call.text("id"), &name),
             name,
             args: call.take("args").map_or("{}", |n| n.raw).into(),
@@ -245,7 +260,7 @@ fn read_media<'a>(item: &mut Fields<'a>) -> Option<Media<'a>> {
         let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or("image/png".into());
         let name = data.text("displayName");
         let source = Source::Data { mime: mime.clone(), data: data.text("data")? };
-        return Some(Media { image: mime.starts_with("image/"), source, name, detail: None, cache: None });
+        return Some(Media { seal: None, image: mime.starts_with("image/"), source, name, detail: None, cache: None });
     }
     let mut data = either(item, "fileData", "file_data")?.into_fields()?;
     let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or_default();
@@ -254,7 +269,7 @@ fn read_media<'a>(item: &mut Fields<'a>) -> Option<Media<'a>> {
     let other = [".pdf", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".txt", ".csv", ".docx"];
     let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     let image = mime.starts_with("image/") || (mime.is_empty() && !other.iter().any(|e| path.ends_with(e)));
-    Some(Media { image, source: Source::Url(url), name: None, detail: None, cache: None })
+    Some(Media { seal: None, image, source: Source::Url(url), name: None, detail: None, cache: None })
 }
 
 /// 工具结果的文字，和是不是出错。
@@ -315,33 +330,43 @@ fn write_media(o: &mut Object<'_>, media: &Media<'_>, context: &mut Context<'_>)
 }
 
 fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
-    let own = |p: &Part<'_>| matches!(p, Part::Thinking(t) if t.own(&context.vendor).is_some());
-    let sealed = context.settings.signature && message.parts.iter().any(own);
-    // 3 代起每一轮的第一个调用必须有签名。别家发起的调用没有，用官方的占位值。
-    let mut spare = !sealed && !context.gemini_budget();
-    let mut seal: Option<&Seal<'_>> = None;
+    let mut spare = !context.gemini_budget() && !message.parts.iter().any(|p| {
+        matches!(p, Part::Call(c) if context.settings.signature && c.seal.as_ref().is_some_and(|s| {
+            s.vendor == context.vendor && !s.value.is_empty()
+        }))
+    });
     for part in &message.parts {
-        match part {
-            Part::Thinking(thinking) => {
-                match thinking.own(&context.vendor).filter(|_| context.settings.signature) {
-                    Some(own) => seal = Some(own),
-                    None => context.lose(Field::Thinking),
-                }
+        if let Part::Thinking(thinking) = part {
+            let Some(own) = thinking.own(&context.vendor).filter(|_| context.settings.signature) else {
+                context.lose(Field::Thinking);
                 continue;
-            }
-            Part::Text(block) if block.text.is_empty() => continue,
-            _ => {}
+            };
+            list.object(|o| {
+                o.put("thought", true);
+                o.str("text", &thinking.text);
+                o.str("thoughtSignature", &own.value);
+            });
+            continue;
         }
         list.object(|o| {
+            let seal = match part {
+                Part::Text(block) => &block.seal,
+                Part::Media(media) => &media.seal,
+                Part::Call(call) => &call.seal,
+                _ => &None,
+            };
+            if let Some(s) = seal {
+                if context.settings.signature && s.vendor == context.vendor && !s.value.is_empty() {
+                    o.str("thoughtSignature", &s.value);
+                } else {
+                    context.lose(Field::Thinking);
+                }
+            }
             match part {
                 Part::Text(block) => o.str("text", &block.text),
                 Part::Media(media) => write_media(o, media, context),
                 Part::Call(call) => {
                     o.object("functionCall", |o| {
-                        // 同名调用并行时靠编号和结果对上。
-                        if !call.id.is_empty() {
-                            o.str("id", &call.id);
-                        }
                         o.str("name", &call.name);
                         if call.custom {
                             o.raw("args", &custom_tools::arguments(&call.args));
@@ -354,9 +379,6 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                     }
                 }
                 Part::Result(result) => o.object("functionResponse", |o| {
-                    if !result.id.is_empty() {
-                        o.str("id", &result.id);
-                    }
                     o.str("name", result.name.as_deref().unwrap_or("tool"));
                     let text = result.text();
                     // 本来就是 JSON 对象的结果原样给。带 `$ref` 的除外：Gemini 把它当媒体引用。
@@ -372,15 +394,6 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                 }),
                 Part::Thinking(_) => {}
             }
-            if let Some(seal) = seal.take() {
-                o.str("thoughtSignature", &seal.value);
-            }
-        });
-    }
-    if let Some(seal) = seal {
-        list.object(|o| {
-            o.str("text", "");
-            o.str("thoughtSignature", &seal.value);
         });
     }
     // 工具返回的图片排在所有结果后面，结果之间不能夹别的。
@@ -568,19 +581,19 @@ impl Upstream {
             flow.seal(seal, false);
             return Ok(());
         }
-        // 签名写在它后面那一块上，盖的是前面的推理。
-        flow.seal(seal, false);
         if let Some(call) = part.get("functionCall") {
             self.calls += 1;
-            flow.call(self.calls, call.str("id").unwrap_or_default(), call.str("name").unwrap_or_default());
+            flow.signed_call(self.calls, call.str("id").unwrap_or_default(), call.str("name").unwrap_or_default(), seal);
             flow.args(self.calls, call.get("args").map_or("{}", |n| n.raw))?;
             flow.call_end(self.calls);
         } else if let Some(text) = part.get("text") {
+            flow.seal_from(Some("text"), seal, false);
             flow.text(text.text().unwrap_or_default());
         } else if let Some(blob) = part.get("inlineData").or_else(|| part.get("inline_data"))
             && let Some(data) = blob.str("data")
             && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type")).filter(|m| m.starts_with("image/"))
         {
+            flow.seal_from(Some("image"), seal, false);
             flow.image(&format!("data:{mime};base64,{data}"));
         } else if let Kind::Object(fields) = &part.kind {
             for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
@@ -820,7 +833,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         write_candidate(o, Some(answer.stop), &answer.cites, |l| {
             for piece in &answer.pieces {
                 match piece {
-                    Piece::Text(text) => l.object(|o| o.str("text", text)),
+                    Piece::Text(text, _) => l.object(|o| o.str("text", text)),
                     Piece::Image(url) => {
                         if let Some((mime, data)) = data_url(url) {
                             l.object(|o| write_image(o, mime, data));

@@ -86,6 +86,12 @@ impl Context<'_> {
         Err(elaina_plugin::said!("tool_unrunnable", kind = kind).to_string())
     }
 
+    fn adaptive(&self) -> bool {
+        let wire = self.about.wire;
+        wire & about::ADAPTIVE != 0
+            || wire & about::NOT_ADAPTIVE == 0 && models::claude(self.model).is_some_and(|v| v >= (4, 6))
+    }
+
     /// Gemini 写预算还是档位：价表说了就听价表的，没说按型号名。
     fn gemini_budget(&self) -> bool {
         let wire = self.about.wire;
@@ -179,14 +185,7 @@ impl Turn {
                     }
                 }
                 data => match json::parse(data) {
-                    Ok(node) => {
-                        self.reader.event(name, &node, flow)?;
-                        // 有的上游说完了不断开，客户端不用跟着等。
-                        if self.reader.complete(flow) {
-                            self.reader.done(flow);
-                            flow.finish();
-                        }
-                    }
+                    Ok(node) => self.reader.event(name, &node, flow)?,
                     Err(_) => flow.losses.add("event:(not JSON)"),
                 },
             },
@@ -230,34 +229,102 @@ fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
     }
 }
 
-/// 上游收不下的媒体属性记为丢失：清晰度只有 OpenAI 两种协议收，音视频 Responses 和 Messages 不收。
-/// 只走一遍内容块。
-fn unsupported_media(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) {
-    let openai = matches!(upstream, protocol::CHAT | protocol::RESPONSES);
-    let av = matches!(upstream, protocol::CHAT | protocol::GEMINI);
-    for message in &mut request.messages {
-        fit_media(&mut message.parts, &mut context.losses, openai, av);
+/// 顶层指令只取连续前缀。中途指令保留时序，Claude 还要检查相邻轮次。
+/// 时间 O(消息数 + 内容长度)，除输出及文本解码外额外空间 O(1)。
+fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -> Result<(), String> {
+    use ir::Role;
+    let messages = &mut request.messages;
+    let instruction = |role| matches!(role, Role::System | Role::Developer);
+    let path = if context.client == protocol::RESPONSES { "input[].role" } else { "messages[].role" };
+    for message in &mut *messages {
+        fit_media(&mut message.parts, context, target, message.role)?;
     }
+    if !matches!(target, protocol::MESSAGES | protocol::GEMINI) {
+        return Ok(());
+    }
+    let prefix = messages.iter().take_while(|m| instruction(m.role)).count();
+    for message in messages.drain(..prefix) {
+        if message.role == Role::Developer {
+            context.losses.add(path);
+        }
+        for part in message.parts {
+            match part {
+                Part::Text(block) => request.system.push(block),
+                _ => return Err(elaina_plugin::said!("unsupported_media").to_string()),
+            }
+        }
+    }
+    if messages.is_empty() {
+        return Err(elaina_plugin::said!("system_only").to_string());
+    }
+    let native = target == protocol::MESSAGES
+        && models::claude(context.model).is_some_and(|v| v >= (4, 8) && v.0 != u32::MAX);
+    let mut i = 1;
+    while i < messages.len() {
+        if !instruction(messages[i].role) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < messages.len() && instruction(messages[i].role) {
+            i += 1;
+        }
+        let allowed = native && messages[start - 1].role == Role::User
+            && messages.get(i).is_none_or(|m| m.role == Role::Assistant);
+        let role = if allowed { Role::System } else { Role::User };
+        for message in &mut messages[start..i] {
+            if message.role != role {
+                context.losses.add(path);
+                message.role = role;
+            }
+        }
+    }
+    Ok(())
 }
 
-fn fit_media(parts: &mut Vec<Part<'_>>, losses: &mut Losses, openai: bool, av: bool) {
-    parts.retain_mut(|part| match part {
-        Part::Media(media) => {
-            if !openai && media.detail.take().is_some() {
-                losses.add("messages[].content[].image_url.detail");
+/// 内容无法表示就拒绝转换，避免把缺附件的请求交给模型。显示属性允许记损失。
+fn fit_media(parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role: ir::Role) -> Result<(), String> {
+    use ir::{Block, Role, Source};
+    for part in parts {
+        match part {
+            Part::Media(media) => {
+                let unsupported = || elaina_plugin::said!("unsupported_media").to_string();
+                if matches!(role, Role::Developer | Role::System)
+                    || role == Role::Assistant && target != protocol::GEMINI
+                {
+                    return Err(unsupported());
+                }
+                if !matches!(target, protocol::CHAT | protocol::RESPONSES) && media.detail.take().is_some() {
+                    context.losses.add("messages[].content[].image_url.detail");
+                }
+                if media.image || target == protocol::GEMINI {
+                    continue;
+                }
+                let av = media.kind_av();
+                match (target, &media.source) {
+                    (protocol::CHAT, Source::Url(_)) if av != Some("video") => return Err(unsupported()),
+                    (protocol::RESPONSES | protocol::MESSAGES, _) if av.is_some() => return Err(unsupported()),
+                    (protocol::MESSAGES, Source::Data { mime, data }) if mime != "application/pdf" => {
+                        if !mime.starts_with("text/") && !matches!(mime.as_ref(), "application/json" | "application/xml") {
+                            return Err(unsupported());
+                        }
+                        let text = messages::decoded(data).filter(|s| !s.is_empty()).ok_or_else(unsupported)?;
+                        *part = Part::Text(Block { seal: None, text: text.into(), cache: media.cache });
+                    }
+                    (protocol::MESSAGES, Source::Url(url)) => {
+                        let path = url.split(['?', '#']).next().unwrap_or_default();
+                        if path.rsplit_once('.').is_some_and(|(_, ext)| !ext.contains('/') && !ext.eq_ignore_ascii_case("pdf")) {
+                            return Err(unsupported());
+                        }
+                    }
+                    _ => {}
+                }
             }
-            let fits = av || media.kind_av().is_none();
-            if !fits {
-                losses.add("messages[].content[].audio_video");
-            }
-            fits
+            Part::Result(result) => fit_media(&mut result.parts, context, target, ir::Role::User)?,
+            _ => {}
         }
-        Part::Result(result) => {
-            fit_media(&mut result.parts, losses, openai, av);
-            true
-        }
-        _ => true,
-    });
+    }
+    Ok(())
 }
 
 /// 点名的工具可能没有带过去，留着会被上游拒绝，改成由模型自己选。
@@ -302,7 +369,11 @@ fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
     context.exact = true;
     context.floor = if levels & (1 << Effort::None as u8) != 0 { Effort::None } else { low };
     // 只给了预算、上游也收预算的，预算原样带过去。
-    let budgeted = reasoning.effort.is_none() && matches!(upstream, protocol::MESSAGES | protocol::GEMINI);
+    let budgeted = reasoning.effort.is_none() && match upstream {
+        protocol::MESSAGES => !context.adaptive(),
+        protocol::GEMINI => context.gemini_budget(),
+        _ => false,
+    };
     if reasoning.off() || budgeted {
         return;
     }
@@ -378,11 +449,9 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
+        signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
-        if request.messages.is_empty() && matches!(upstream, protocol::MESSAGES | protocol::GEMINI) {
-            return Err(elaina_plugin::said!("system_only").to_string());
-        }
-        unsupported_media(&mut request, &mut context, upstream);
+        fit_input(&mut request, &mut context, upstream)?;
         if context.about.wire & about::NO_SAMPLING != 0 {
             drop_sampling(&mut request, &mut context);
         }
@@ -407,6 +476,7 @@ impl Plugin for Translate {
         let seed = seed(view.request.id);
         let flow = Flow::new(
             Setup {
+                seed,
                 client,
                 upstream,
                 vendor,
