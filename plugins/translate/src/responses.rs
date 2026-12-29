@@ -102,8 +102,7 @@ fn read_tool<'a>(
     let kind = tool.text("type").unwrap_or_default();
     // `web_search`、`web_search_preview` 和带日期的版本。
     if kind.starts_with("web_search") {
-        request.search = Some(Search::read(kind, tool, &mut context.losses));
-        return Ok(());
+        return Search::read(request, kind, tool, &mut context.losses);
     }
     let form = Form::of_tool(&kind, &tool).filter(|f| *f == Form::Function || context.settings.custom_tools);
     let Some(form) = form else {
@@ -443,7 +442,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     });
                 }
                 if let Some(search) = &request.search {
-                    search.write_responses(l, &mut context.losses);
+                    search.write_responses(l);
                 }
             });
             match &request.tool_choice {
@@ -503,8 +502,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             }
             None => {}
         }
-        // Claude 客户端要显示搜到的链接，不点名要的话上游不给（同 AxonHub）。
-        let sources = request.search.is_some() && context.client == protocol::MESSAGES;
+        // 搜索结果的链接需要显式请求。
+        let sources = request.search.is_some();
         if sealed || sources {
             o.list("include", |l| {
                 if sealed {
@@ -608,11 +607,12 @@ impl Upstream {
             "message" => {
                 for part in item.list("content") {
                     if !streamed {
+                        flow.text_boundary();
                         flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
                     }
                     for annotation in part.list("annotations") {
                         self.searches.cite(annotation);
-                        if !streamed {
+                        if !streamed || item.list("content").len() == 1 {
                             cite(annotation, flow);
                         }
                     }
@@ -732,6 +732,15 @@ impl Reader for Upstream {
                     self.open(index, item, flow);
                 }
             }
+            "response.content_part.added" => flow.text_boundary(),
+            "response.content_part.done" => {
+                if let Some(part) = data.get("part") {
+                    for annotation in part.list("annotations") {
+                        self.searches.cite(annotation);
+                        cite(annotation, flow);
+                    }
+                }
+            }
             "response.output_text.delta" | "response.refusal.delta" => {
                 self.see(index);
                 flow.text(delta);
@@ -828,8 +837,6 @@ impl Reader for Upstream {
             // 下面这些只是同一内容的另一种报告。
             "response.queued"
             | "response.in_progress"
-            | "response.content_part.added"
-            | "response.content_part.done"
             | "response.output_text.done"
             | "response.refusal.done"
             | "response.reasoning_text.done"
@@ -873,6 +880,7 @@ impl Reader for Upstream {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
+    WebSearch { failed: bool },
     Message,
     Reasoning,
     /// 画出来的图，`text` 是转义过的 base64。
@@ -897,6 +905,7 @@ struct Item {
 impl Item {
     fn new(shape: Shape, ids: &mut Ids) -> Item {
         let prefix = match shape {
+            Shape::WebSearch { .. } => "ws_",
             Shape::Message => "msg_",
             Shape::Reasoning => "rs_",
             Shape::Image => "ig_",
@@ -909,6 +918,23 @@ impl Item {
         };
         let (text, call_id, name) = Default::default();
         Item { shape, id: ids.next(prefix), text, call_id, name, namespace: None, seal: None, cites: String::new(), cited: 0 }
+    }
+
+    fn search(found: &crate::flow::Searched, ids: &mut Ids) -> Item {
+        let mut item = Item::new(Shape::WebSearch { failed: found.failed }, ids);
+        json::object(&mut item.text, |o| {
+            o.str("type", "search");
+            search::input(o, found);
+            o.list("sources", |l| {
+                for (url, _) in &found.sources {
+                    l.object(|o| {
+                        o.str("type", "url");
+                        o.str("url", url);
+                    });
+                }
+            });
+        });
+        item
     }
 
     fn call(form: Form, id: &str, name: &str, namespace: Option<&String>, ids: &mut Ids) -> Item {
@@ -925,6 +951,7 @@ impl Item {
 
     fn write(&self, o: &mut Object<'_>, done: bool) {
         let kind = match self.shape {
+            Shape::WebSearch { .. } => "web_search_call",
             Shape::Message => "message",
             Shape::Reasoning => "reasoning",
             Shape::Image => "image_generation_call",
@@ -932,10 +959,17 @@ impl Item {
         };
         o.str("id", &self.id);
         o.str("type", kind);
-        if self.shape != Shape::Reasoning {
+        if done && matches!(self.shape, Shape::WebSearch { failed: true }) {
+            o.str("status", "failed");
+        } else if self.shape != Shape::Reasoning {
             o.str("status", if done { "completed" } else { "in_progress" });
         }
         match self.shape {
+            Shape::WebSearch { .. } => {
+                if done {
+                    o.raw("action", &self.text);
+                }
+            }
             Shape::Image => {
                 if done {
                     o.escaped("result", &self.text);
@@ -1174,7 +1208,7 @@ impl Client {
             Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
             }
-            Shape::Reasoning | Shape::Image | Shape::Call(_) => {}
+            Shape::Reasoning | Shape::Image | Shape::Call(_) | Shape::WebSearch { .. } => {}
         }
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
@@ -1223,6 +1257,18 @@ impl Write for Client {
         let mut item = Item::new(Shape::Image, &mut self.ids);
         json::escape(&mut item.text, data);
         self.begin(item, out);
+        self.close(out);
+    }
+
+    fn searched(&mut self, found: &crate::flow::Searched, out: &mut String) {
+        let item = Item::search(found, &mut self.ids);
+        let id = item.id.clone();
+        self.begin(item, out);
+        self.about("response.web_search_call.in_progress", &id, out, |_| {});
+        self.about("response.web_search_call.searching", &id, out, |_| {});
+        if !found.failed {
+            self.about("response.web_search_call.completed", &id, out, |_| {});
+        }
         self.close(out);
     }
 
@@ -1316,7 +1362,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let mut output = String::new();
     for piece in &answer.pieces {
         let item = match piece {
-            Piece::Search(_) => continue,
+            Piece::Search(found) => Item::search(found, ids),
             Piece::Text(text, range) => {
                 let mut item = Item::new(Shape::Message, ids);
                 for cite in &answer.cites[range.clone()] {

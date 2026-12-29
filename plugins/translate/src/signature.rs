@@ -307,12 +307,23 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
                 }
                 "tool_result" => renumbered(block, "tool_use_id"),
                 // 从别家换回来时，我们造的搜索块没有 `encrypted_content`，原样发给 Anthropic 会被拒。
-                "server_tool_use" | "web_search_tool_result" if ours(block) => {
-                    let words = search::history(block).unwrap_or_default();
+                "server_tool_use" | "web_search_tool_result" if ours(block) || vendor != "anthropic" && search::history(block).is_some() => {
+                    let words = search::history(block).unwrap_or_else(|| "[Web search unavailable]".to_owned());
                     let mut new = String::new();
                     json::object(&mut new, |o| {
                         o.str("type", "text");
                         o.str("text", &words);
+                    });
+                    Cleaned::Changed(new)
+                }
+                "text" if block.list("citations").iter().any(|c| {
+                    c.str("type") == Some("web_search_result_location")
+                        && (vendor != "anthropic" || c.str("encrypted_index").is_none())
+                }) => {
+                    let mut new = String::new();
+                    json::object(&mut new, |o| {
+                        o.str("type", "text");
+                        o.str("text", block.str("text").unwrap_or_default());
                     });
                     Cleaned::Changed(new)
                 }

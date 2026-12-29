@@ -60,8 +60,7 @@ impl Cite {
 #[derive(Clone)]
 pub struct Searched {
     pub id: String,
-    /// 查询，JSON 原文。
-    pub input: String,
+    pub queries: Vec<String>,
     /// 网址和标题。
     pub sources: Vec<(String, String)>,
     pub failed: bool,
@@ -77,7 +76,7 @@ pub trait Writer: Send {
     fn image(&mut self, _url: &str, _out: &mut String) {}
     /// 下一个工具调用的 Gemini 思考签名。只有 Chat 客户端放得下。
     fn sign(&mut self, _seal: &str) {}
-    /// 搜索过程和来源。只有 Messages 客户端有放它的块，别家靠正文引用。
+    /// 搜索过程和来源，与客户端执行的函数调用分开。
     fn searched(&mut self, _found: &Searched, _out: &mut String) {}
     /// 正文引用的网址。
     fn cite(&mut self, _cite: &Cite, _out: &mut String) {}
@@ -273,7 +272,7 @@ impl Flow {
             self.writer.start(id, model, &mut self.out);
             if std::mem::take(&mut self.unsearched) {
                 let id = format!("{}unavailable", crate::search::OURS);
-                let found = Searched { id, input: "{}".to_owned(), sources: Vec::new(), failed: true };
+                let found = Searched { id, queries: Vec::new(), sources: Vec::new(), failed: true };
                 self.writer.searched(&found, &mut self.out);
             }
         }
@@ -313,13 +312,9 @@ impl Flow {
         self.writer.image(url, &mut self.out);
     }
 
-    /// Messages 的引用要服务器给的 `encrypted_index`，造不出来，记下来。上游重发同一条只算一次。
+    /// 上游重发同一条只算一次。
     /// 时间 O(网址长度)，空间 O(引用总长)。
     pub fn cite(&mut self, cite: Cite) {
-        if self.client == protocol::MESSAGES {
-            self.losses.add("response.annotations");
-            return;
-        }
         self.send_cite(cite);
     }
 

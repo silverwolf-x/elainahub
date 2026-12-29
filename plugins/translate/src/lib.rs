@@ -33,6 +33,7 @@ struct Settings {
     loss_report: bool,
     /// 只有原厂能执行的工具：拒绝整个请求，还是去掉它继续。
     drop_hosted: bool,
+    claude_search: bool,
     max_tokens: u64,
 }
 
@@ -48,6 +49,7 @@ impl Settings {
             auto_cache: on("auto_cache"),
             loss_report: on("loss_report"),
             drop_hosted: all.str("hosted_tools") == Some("drop"),
+            claude_search: all.get("claude_search").and_then(Node::as_bool) == Some(true),
             max_tokens: all.get("max_tokens").and_then(Node::as_u64).unwrap_or(32_000),
         })
     }

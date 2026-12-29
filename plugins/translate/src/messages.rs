@@ -104,7 +104,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         if tool.str("type").is_some_and(|kind| search::CLAUDE.contains(&kind)) {
             let Some(mut fields) = tool.into_fields() else { continue };
             let kind = fields.text("type").unwrap_or_default();
-            request.search = Some(Search::read(kind, fields, &mut context.losses));
+            Search::read(&mut request, kind, fields, &mut context.losses)?;
         } else {
             request.tools.extend(read_tool(tool, context)?);
         }
@@ -723,6 +723,7 @@ fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
 /// 读 Anthropic 的响应。
 #[derive(Default)]
 pub struct Upstream {
+    searches: search::Claude,
     /// 流里的块编号就是工具调用的编号，只有它是工具时才有结束。
     tools: Vec<u64>,
     /// 签名可能分几段到，块结束时一起封。
@@ -740,6 +741,8 @@ fn cite(citation: &Node<'_>, flow: &mut Flow) {
 impl Upstream {
     fn block(&mut self, index: u64, block: &Node<'_>, flow: &mut Flow) {
         match block.str("type").unwrap_or_default() {
+            "server_tool_use" if block.str("name") == Some("web_search") => self.searches.start(index, block),
+            "web_search_tool_result" => self.searches.result(block, flow),
             "tool_use" => {
                 self.tools.push(index);
                 flow.call(index, block.str("id").unwrap_or_default(), block.str("name").unwrap_or_default());
@@ -791,8 +794,11 @@ impl Reader for Upstream {
                     "input_json_delta" => {
                         // 服务端工具（联网搜索）的输入也走这个事件，它不是要客户端执行的调用。
                         let index = data.number("index");
+                        let text = delta.str("partial_json").unwrap_or_default();
                         if self.tools.contains(&index) {
-                            flow.args(index, delta.str("partial_json").unwrap_or_default())?;
+                            flow.args(index, text)?;
+                        } else {
+                            self.searches.delta(index, text, flow);
                         }
                     }
                     kind => flow.losses.add(&format!("event:{kind}")),
@@ -800,6 +806,7 @@ impl Reader for Upstream {
             }
             "content_block_stop" => {
                 let index = data.number("index");
+                self.searches.end(index)?;
                 flow.seal(&std::mem::take(&mut self.signature), false);
                 if self.tools.contains(&index) {
                     flow.call_end(index);
@@ -810,7 +817,11 @@ impl Reader for Upstream {
                     flow.usage.merge(usage_of(usage));
                 }
                 if let Some(reason) = data.at(&["delta", "stop_reason"]).and_then(Node::text) {
-                    flow.stop(stop_of(reason));
+                    if reason == "pause_turn" {
+                        flow.fail(PAUSED);
+                    } else {
+                        flow.stop(stop_of(reason));
+                    }
                 }
             }
             "message_stop" => flow.finish(),
@@ -839,11 +850,16 @@ impl Reader for Upstream {
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
         }
+        if data.str("stop_reason") == Some("pause_turn") {
+            return Err(PAUSED.to_owned());
+        }
         flow.stop(stop_of(data.str("stop_reason").unwrap_or_default()));
         flow.finish();
         Ok(())
     }
 }
+
+const PAUSED: &str = "Claude returned pause_turn. Resume through native Messages with the unchanged assistant content.";
 
 #[derive(PartialEq)]
 enum Opened {
@@ -925,6 +941,25 @@ impl Write for Client {
         self.delta("text_delta", "text", text, out);
     }
 
+    fn text_boundary(&mut self, out: &mut String) {
+        if self.open == Some(Opened::Text) {
+            self.close(out);
+        }
+    }
+
+    fn cite(&mut self, cite: &Cite, out: &mut String) {
+        if self.open != Some(Opened::Text) {
+            self.text("", out);
+        }
+        sse(out, "content_block_delta", |o| {
+            o.put("index", self.index);
+            o.object("delta", |o| {
+                o.str("type", "citations_delta");
+                o.object("citation", |o| search::citation(o, cite));
+            });
+        });
+    }
+
     fn thinking(&mut self, text: &str, out: &mut String) {
         self.open_thinking(out);
         self.delta("thinking_delta", "thinking", text, out);
@@ -957,7 +992,9 @@ impl Write for Client {
             search::use_head(o, found);
             o.raw("input", "{}");
         });
-        self.delta("input_json_delta", "partial_json", &found.input, out);
+        let mut input = String::new();
+        json::object(&mut input, |o| search::input(o, found));
+        self.delta("input_json_delta", "partial_json", &input, out);
         self.open(Opened::Tool, out, |o| search::result_block(o, found));
         self.close(out);
     }
@@ -1015,15 +1052,22 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 if let Piece::Search(found) = piece {
                     l.object(|o| {
                         search::use_head(o, found);
-                        o.raw("input", &found.input);
+                        o.object("input", |o| search::input(o, found));
                     });
                     l.object(|o| search::result_block(o, found));
                     continue;
                 }
                 l.object(|o| match piece {
-                    Piece::Text(text, _) => {
+                    Piece::Text(text, range) => {
                         o.str("type", "text");
                         o.str("text", text);
+                        if !range.is_empty() {
+                            o.list("citations", |l| {
+                                for cite in &answer.cites[range.clone()] {
+                                    l.object(|o| search::citation(o, cite));
+                                }
+                            });
+                        }
                     }
                     // `Flow::image` 不把图交给 Messages，记在丢失报告里。
                     Piece::Image(_) | Piece::Search(_) => {}

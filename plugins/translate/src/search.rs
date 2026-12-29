@@ -4,9 +4,9 @@
 use elaina_plugin::protocol;
 
 use crate::flow::{Flow, Searched};
-use crate::ir::{Block, Losses, Request, Text};
+use crate::ir::{Block, Choice, Losses, Request, Text};
 use crate::json::{self, Fields, Kind, List, Node, Object};
-use crate::{Context, models};
+use crate::Context;
 
 /// 只认这两版 Claude 的搜索工具，别的版本按原厂专属工具处理。
 pub const CLAUDE: [&str; 2] = ["web_search_20250305", "web_search_20260209"];
@@ -24,33 +24,44 @@ pub struct Search<'a> {
     max_uses: Option<&'a str>,
     allowed: Option<&'a str>,
     blocked: Option<&'a str>,
-    location: Option<&'a str>,
+    location: Option<Node<'a>>,
+    cached_only: bool,
 }
 
 impl<'a> Search<'a> {
     /// Messages 把域名写在工具上，Responses 写在 `filters` 里。
-    pub fn read(kind: Text<'a>, mut tool: Fields<'a>, losses: &mut Losses) -> Search<'a> {
+    pub fn read(request: &mut Request<'a>, kind: Text<'a>, mut tool: Fields<'a>, losses: &mut Losses) -> Result<(), String> {
+        let cached_only = tool.take("external_web_access").and_then(|n| n.as_bool()) == Some(false);
+        if request.search.is_some() {
+            return Err(elaina_plugin::said!("search_limits").to_string());
+        }
         let filled = |node: Option<Node<'a>>| {
             node.filter(|n| !matches!(&n.kind, Kind::Null) && !matches!(&n.kind, Kind::List(l) if l.is_empty()))
                 .map(|n| n.raw)
         };
         let name = tool.text("name").unwrap_or("web_search".into());
         let mut filters = tool.fields("filters").unwrap_or_default();
-        let allowed = filled(tool.take("allowed_domains").or_else(|| filters.take("allowed_domains")));
-        let blocked = filled(tool.take("blocked_domains").or_else(|| filters.take("blocked_domains")));
+        let mut domains = |key| {
+            let outer = filled(tool.take(key));
+            let inner = filled(filters.take(key));
+            if outer.is_some() && inner.is_some() {
+                return Err(elaina_plugin::said!("search_limits").to_string());
+            }
+            Ok(outer.or(inner))
+        };
+        let allowed = domains("allowed_domains")?;
+        let blocked = domains("blocked_domains")?.or_else(|| filled(tool.take("excludeDomains"))).or_else(|| filled(tool.take("exclude_domains")));
         let max_uses = filled(tool.take("max_uses"));
-        let location = filled(tool.take("user_location"));
+        let location = tool.take("user_location").filter(Node::is_object);
         losses.rest("tools[].filters.", filters);
         losses.rest("tools[].", tool);
-        Search { kind, name, max_uses, allowed, blocked, location }
-    }
-
-    pub fn bare(kind: Text<'a>) -> Search<'a> {
-        Search { kind, name: "web_search".into(), max_uses: None, allowed: None, blocked: None, location: None }
+        request.search = Some(Search { kind, name, max_uses, allowed, blocked, location, cached_only });
+        Ok(())
     }
 
     fn location(&self, o: &mut Object<'_>) {
-        let Some(Ok(place)) = self.location.map(|raw| json::parse(raw.as_bytes())) else { return };
+        let Some(place) = &self.location else { return };
+        let place = place.get("approximate").unwrap_or(place);
         o.object("user_location", |o| {
             o.str("type", place.str("type").unwrap_or("approximate"));
             for key in ["city", "country", "region", "timezone"] {
@@ -61,7 +72,7 @@ impl<'a> Search<'a> {
         });
     }
 
-    pub fn write_responses(&self, list: &mut List<'_>, losses: &mut Losses) {
+    pub fn write_responses(&self, list: &mut List<'_>) {
         list.object(|o| {
             o.str("type", "web_search");
             if let Some(domains) = self.allowed {
@@ -69,12 +80,6 @@ impl<'a> Search<'a> {
             }
             self.location(o);
         });
-        if self.max_uses.is_some() {
-            losses.add("tools[].max_uses");
-        }
-        if self.blocked.is_some() {
-            losses.add("tools[].blocked_domains");
-        }
     }
 
     pub fn write_claude(&self, list: &mut List<'_>) {
@@ -94,15 +99,8 @@ impl<'a> Search<'a> {
 
     pub fn write_gemini(&self, list: &mut List<'_>, losses: &mut Losses) {
         list.object(|o| o.object("googleSearch", |_| {}));
-        for (given, path) in [
-            (self.max_uses, "tools[].max_uses"),
-            (self.allowed, "tools[].allowed_domains"),
-            (self.blocked, "tools[].blocked_domains"),
-            (self.location, "tools[].user_location"),
-        ] {
-            if given.is_some() {
-                losses.add(path);
-            }
+        if self.location.is_some() {
+            losses.add("tools[].user_location");
         }
     }
 }
@@ -110,26 +108,89 @@ impl<'a> Search<'a> {
 /// 上游能不能搜。不能的去掉工具、告诉模型；返回值是“这个请求只为搜索而来，却搜不了”。
 pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) -> Result<bool, String> {
     let Some(search) = &request.search else { return Ok(false) };
-    let can = match upstream {
-        protocol::RESPONSES => true,
-        // 兼容站的 Messages 接口执行不了 Anthropic 的服务端工具。
-        protocol::MESSAGES => {
-            context.vendor == "anthropic"
-                && models::claude(context.model).is_some()
-                && !request.tools.iter().any(|tool| tool.name == "web_search")
+    if matches!(request.tool_choice, Some(Choice::None)) {
+        request.search = None;
+        return Ok(false);
+    }
+    let forced = match &mut request.tool_choice {
+        Some(Choice::Tool(name)) if *name == search.name || *name == search.kind => {
+            *name = "web_search".into();
+            true
         }
-        // Gemini 不许搜索和函数声明混用。
-        protocol::GEMINI => context.model.to_ascii_lowercase().contains("gemini") && request.tools.is_empty(),
+        Some(Choice::Required) => request.tools.is_empty(),
+        _ => false,
+    };
+    // 不能用协议推测渠道厂商。价表只能确认型号，不能替中转站承诺服务端工具。
+    let vendor = context.quirks.str("vendor");
+    let capable = !search.cached_only && context.about.can & (1 << 10) != 0;
+    let can = capable && match upstream {
+        protocol::RESPONSES => matches!(vendor, Some("openai" | "codex")) && search.blocked.is_none() && search.max_uses.is_none(),
+        protocol::MESSAGES => vendor == Some("anthropic") && context.settings.claude_search
+            && !(search.allowed.is_some() && search.blocked.is_some())
+            && !request.tools.iter().any(|tool| tool.name == "web_search"),
+        protocol::GEMINI => vendor == Some("gemini") && request.tools.is_empty() && !forced
+            && search.allowed.is_none() && search.blocked.is_none() && search.max_uses.is_none(),
         _ => false,
     };
     if can {
         return Ok(false);
     }
+    if forced || search.allowed.is_some() || search.blocked.is_some() || search.max_uses.is_some() {
+        return Err(elaina_plugin::said!("search_limits").to_string());
+    }
     context.hosted(&search.kind)?;
     context.losses.add(&format!("tools[].{}", search.kind));
     request.search = None;
     request.system.push(Block::new(NOTE));
-    Ok(request.tools.is_empty())
+    Ok(context.client == protocol::MESSAGES && request.tools.is_empty())
+}
+
+/// Claude 的参数增量按块收集，结果按 tool_use_id 配对。只提取公开字段。
+#[derive(Default)]
+pub struct Claude {
+    active: Option<(u64, String, String)>,
+    queries: std::collections::HashMap<String, String>,
+}
+
+impl Claude {
+    pub fn start(&mut self, index: u64, block: &Node<'_>) {
+        let id = block.str("id").unwrap_or_default().to_owned();
+        if let Some(query) = block.at(&["input", "query"]).and_then(Node::text) {
+            self.queries.insert(id, query.to_owned());
+        } else {
+            self.active = Some((index, id, String::new()));
+        }
+    }
+
+    pub fn delta(&mut self, index: u64, text: &str, flow: &mut Flow) {
+        if let Some((at, _, input)) = &mut self.active && *at == index {
+            input.push_str(text);
+        } else {
+            flow.losses.add("response.server_tool_use.input");
+        }
+    }
+
+    pub fn end(&mut self, index: u64) -> Result<(), String> {
+        if let Some((_, id, input)) = self.active.take_if(|(at, ..)| *at == index) {
+            let node = json::parse(input.as_bytes())?;
+            self.queries.insert(id, node.str("query").unwrap_or_default().to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn result(&mut self, block: &Node<'_>, flow: &mut Flow) {
+        let id = block.str("tool_use_id").unwrap_or_default();
+        let query = self.queries.remove(id).unwrap_or_else(|| {
+            flow.losses.add("response.web_search_tool_result.tool_use_id");
+            String::new()
+        });
+        let sources = block.list("content").iter().filter_map(|result| {
+            let url = result.str("url").filter(|u| web(u))?;
+            Some((url.to_owned(), result.str("title").unwrap_or(url).to_owned()))
+        }).collect();
+        let failed = !matches!(block.get("content").map(|n| &n.kind), Some(Kind::List(_)));
+        flow.searched(Searched { id: id.to_owned(), queries: vec![query], sources, failed });
+    }
 }
 
 fn web(url: &str) -> bool {
@@ -184,97 +245,89 @@ fn bare_url(url: &str) -> String {
 #[derive(Default)]
 struct Call {
     id: String,
-    query: String,
-    /// `queries` 数组原文。
-    queries: String,
-    sources: Vec<(String, String)>,
+    queries: Vec<String>,
+    sources: Sources,
     status: String,
-    sent: bool,
+    skip: bool,
 }
 
-/// Responses 上游做过的搜索。同一次会报好几遍，来源可能只在结束事件里，标题只在引用里。
+#[derive(Default)]
+struct Sources {
+    rows: Vec<(String, String)>,
+    positions: std::collections::HashMap<String, usize>,
+}
+
+impl Sources {
+    fn add(&mut self, node: &Node<'_>) {
+        let Some(url) = node.str("url").filter(|u| web(u)) else { return };
+        let title = node.str("title").unwrap_or_default().trim();
+        let at = self.positions.entry(url.to_owned()).or_insert_with(|| {
+            self.rows.push((url.to_owned(), String::new()));
+            self.rows.len() - 1
+        });
+        if !title.is_empty() {
+            title.clone_into(&mut self.rows[*at].1);
+        }
+    }
+}
+
+/// 事件和结束快照按调用编号合并，保留第一次出现的顺序。平均时间和空间 O(搜索与来源总长)。
 #[derive(Default)]
 pub struct Found {
     calls: Vec<Call>,
-    cited: Vec<(String, String)>,
+    positions: std::collections::HashMap<String, usize>,
+    cited: Sources,
 }
 
 impl Found {
-    /// 一份快照。缺的字段不代表删掉。
     pub fn item(&mut self, item: &Node<'_>, flow: &mut Flow) {
         let Some(id) = item.str("id").filter(|id| !id.is_empty()) else {
             return flow.losses.add("response.output[].web_search_call");
         };
-        let action = item.get("action");
-        // 打开网页、页内查找不是搜索。
-        if action.and_then(|a| a.str("type")).is_some_and(|kind| kind != "search") {
-            return;
-        }
-        let at = self.calls.iter().position(|c| c.id == id).unwrap_or_else(|| {
+        let at = self.positions.entry(id.to_owned()).or_insert_with(|| {
             self.calls.push(Call { id: id.to_owned(), ..Call::default() });
             self.calls.len() - 1
         });
-        let call = &mut self.calls[at];
-        if let Some(status) = item.str("status").filter(|_| !matches!(&*call.status, "completed" | "failed")) {
+        let call = &mut self.calls[*at];
+        if let Some(status) = item.str("status") {
             status.clone_into(&mut call.status);
         }
-        let Some(action) = action else { return };
-        if let Some(query) = action.str("query").filter(|q| !q.is_empty()) {
-            query.clone_into(&mut call.query);
+        let Some(action) = item.get("action") else { return };
+        if action.str("type").is_some_and(|kind| kind != "search") {
+            call.skip = true;
+            return flow.losses.add("response.web_search_call.action.type");
         }
-        if let Some(queries) = action.get("queries").filter(|_| !action.list("queries").is_empty()) {
-            queries.raw.clone_into(&mut call.queries);
+        if !action.list("queries").is_empty() {
+            call.queries = action.list("queries").iter().filter_map(Node::text).map(str::to_owned).collect();
+        } else if let Some(q) = action.str("query") && call.queries.is_empty() {
+            call.queries.push(q.to_owned());
         }
         for source in action.list("sources") {
-            let Some(url) = source.str("url").filter(|u| web(u)) else { continue };
-            let title = source.str("title").unwrap_or_default().trim();
-            match call.sources.iter_mut().find(|s| s.0 == url) {
-                Some(old) if !title.is_empty() => title.clone_into(&mut old.1),
-                Some(_) => {}
-                None => call.sources.push((url.to_owned(), title.to_owned())),
-            }
+            call.sources.add(source);
         }
     }
 
     pub fn cite(&mut self, annotation: &Node<'_>) {
-        let Some(url) = annotation.str("url").filter(|u| web(u)) else { return };
-        let title = annotation.str("title").unwrap_or_default();
-        match self.cited.iter_mut().find(|s| s.0 == url) {
-            Some(old) if !title.is_empty() => title.clone_into(&mut old.1),
-            Some(_) => {}
-            None => self.cited.push((url.to_owned(), title.to_owned())),
-        }
+        self.cited.add(annotation);
     }
 
-    /// 回答结束时写给客户端。
     pub fn flush(&mut self, flow: &mut Flow) {
         let only = self.calls.len() == 1;
-        let titles: std::collections::HashMap<String, &str> =
-            self.cited.iter().filter(|c| !c.1.is_empty()).map(|(url, title)| (bare_url(url), title.as_str())).collect();
-        for call in self.calls.iter_mut().filter(|c| !c.sent) {
-            call.sent = true;
+        let titles: std::collections::HashMap<String, &str> = self.cited.rows.iter()
+            .filter(|c| !c.1.is_empty()).map(|(url, title)| (bare_url(url), title.as_str())).collect();
+        for call in self.calls.drain(..).filter(|c| !c.skip) {
             let failed = !matches!(&*call.status, "" | "completed");
-            let mut sources = std::mem::take(&mut call.sources);
-            // 引用说的是整段回答，只有一次搜索时才知道是它的。
-            if sources.is_empty() && only {
-                sources.clone_from(&self.cited);
+            let mut sources = call.sources.rows;
+            if sources.is_empty() && only && !failed {
+                sources.clone_from(&self.cited.rows);
             }
             for (url, title) in &mut sources {
                 if title.is_empty() {
                     *title = titles.get(&bare_url(url)).map_or_else(|| url.clone(), |t| (*t).to_owned());
                 }
             }
-            let mut input = String::new();
-            json::object(&mut input, |o| {
-                if !call.query.is_empty() {
-                    o.str("query", &call.query);
-                }
-                if !call.queries.is_empty() {
-                    o.raw("queries", &call.queries);
-                }
-            });
             let id = format!("{OURS}{}", crate::signature::plain_id(&call.id));
-            flow.searched(Searched { id, input, sources, failed });
+            flow.searched(Searched { id, queries: call.queries, sources, failed });
         }
     }
 }
@@ -284,6 +337,21 @@ pub fn use_head(o: &mut Object<'_>, found: &Searched) {
     o.str("type", "server_tool_use");
     o.str("id", &found.id);
     o.str("name", "web_search");
+}
+
+pub fn input(o: &mut Object<'_>, found: &Searched) {
+    if let Some(query) = found.queries.first() {
+        o.str("query", query);
+    }
+    if found.queries.len() > 1 {
+        o.list("queries", |l| found.queries.iter().for_each(|q| l.str(q)));
+    }
+}
+
+pub fn citation(o: &mut Object<'_>, cite: &crate::flow::Cite) {
+    o.str("type", "web_search_result_location");
+    o.str("url", &cite.url);
+    o.str("title", &cite.title);
 }
 
 /// 结果块。失败给错误块，不写 `encrypted_content`。

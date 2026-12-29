@@ -132,9 +132,9 @@ fn read_tools<'a>(tool: Node<'a>, request: &mut Request<'a>, context: &mut Conte
         context.losses.rest("tools[].functionDeclarations[].", one);
     }
     // 剩下的键都是 Google 自己执行的工具，例如 googleSearch。
-    for (kind, _) in tool.0 {
+    for (kind, value) in tool.0 {
         if matches!(&*kind, "googleSearch" | "google_search" | "googleSearchRetrieval" | "google_search_retrieval") {
-            request.search = Some(Search::bare(kind));
+            Search::read(request, kind, value.into_fields().unwrap_or_default(), &mut context.losses)?;
             continue;
         }
         context.hosted(&kind)?;
@@ -593,9 +593,9 @@ fn stop_text(stop: Stop) -> &'static str {
 pub struct Upstream {
     calls: u64,
     /// 搜索依据里的查询和网页，回答结束时一起给。
-    query: Option<String>,
+    queries: Vec<String>,
     found: Vec<(String, String)>,
-    searched: bool,
+    seen: std::collections::HashSet<String>,
 }
 
 impl Upstream {
@@ -660,26 +660,16 @@ impl Upstream {
                 flow.cite(Cite { url: url.to_owned(), title, span: None });
             }
         }
-        if let Some(query) = grounding.and_then(|g| g.list("webSearchQueries").first()).and_then(Node::text) {
-            self.query.get_or_insert_with(|| query.to_owned());
+        if let Some(g) = grounding {
+            self.queries.extend(g.list("webSearchQueries").iter().filter_map(Node::text).map(str::to_owned));
         }
         for web in chunks.iter().filter_map(|c| c.get("web")) {
             let Some(url) = web.str("uri").filter(|u| u.starts_with("https://") || u.starts_with("http://")) else {
                 continue;
             };
-            if !self.found.iter().any(|f| f.0 == url) {
+            if self.seen.insert(url.to_owned()) {
                 self.found.push((url.to_owned(), web.str("title").filter(|t| !t.is_empty()).unwrap_or(url).to_owned()));
             }
-        }
-        if candidate.str("finishReason").is_some()
-            && !self.searched
-            && let Some(query) = &self.query
-        {
-            self.searched = true;
-            let mut input = String::new();
-            json::object(&mut input, |o| o.str("query", query));
-            let id = format!("{}{}", search::OURS, self.calls);
-            flow.searched(Searched { id, input, sources: std::mem::take(&mut self.found), failed: false });
         }
         if let Some(Kind::Object(fields)) = grounding.map(|g| &g.kind) {
             for (key, _) in fields.0.iter().filter(|(k, _)| !matches!(&**k, "groundingChunks" | "webSearchQueries")) {
@@ -704,6 +694,16 @@ impl Upstream {
 }
 
 impl Reader for Upstream {
+    fn done(&mut self, flow: &mut Flow) {
+        if self.queries.is_empty() && self.found.is_empty() {
+            return;
+        }
+        let id = format!("{}{}", search::OURS, self.calls);
+        let queries = std::mem::take(&mut self.queries);
+        let sources = std::mem::take(&mut self.found);
+        flow.searched(Searched { id, queries, sources, failed: false });
+    }
+
     fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         if let Some(why) = self.chunk(data, flow)? {
             flow.code_from(data.get("response").unwrap_or(data));
@@ -719,6 +719,7 @@ impl Reader for Upstream {
         if !flow.stopped() {
             return Err(elaina_plugin::said!("no_candidates").to_string());
         }
+        self.done(flow);
         flow.finish();
         Ok(())
     }
@@ -731,18 +732,20 @@ pub struct Client {
     model: String,
     call: Option<(String, String, String)>,
     cites: Vec<Cite>,
+    searches: Vec<Searched>,
 }
 
 impl Client {
     pub fn new(mut ids: Ids) -> Client {
         let id = ids.next("");
-        Client { ids, id, model: String::new(), call: None, cites: Vec::new() }
+        Client { ids, id, model: String::new(), call: None, cites: Vec::new(), searches: Vec::new() }
     }
 
     fn chunk(&self, stop: Option<(Stop, &Usage)>, out: &mut String, part: Option<impl FnOnce(&mut Object<'_>)>) {
         sse(out, "", |o| {
             let cites: &[Cite] = if stop.is_some() { &self.cites } else { &[] };
-            write_candidate(o, stop.map(|(s, _)| s), cites, |l| {
+            let searches = self.searches.iter().filter(|_| stop.is_some());
+            write_candidate(o, stop.map(|(s, _)| s), cites, searches, |l| {
                 if let Some(part) = part {
                     l.object(part);
                 }
@@ -756,7 +759,7 @@ impl Client {
     }
 }
 
-fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, cites: &[Cite], parts: impl FnOnce(&mut List<'_>)) {
+fn write_candidate<'a>(o: &mut Object<'_>, stop: Option<Stop>, cites: &[Cite], searches: impl Iterator<Item = &'a Searched>, parts: impl FnOnce(&mut List<'_>)) {
     o.list("candidates", |l| {
         l.object(|o| {
             o.object("content", |o| {
@@ -766,14 +769,27 @@ fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, cites: &[Cite], parts
             if let Some(stop) = stop {
                 o.str("finishReason", stop_text(stop));
             }
-            if !cites.is_empty() {
+            let searches: Vec<_> = searches.filter(|s| !s.failed).collect();
+            if !cites.is_empty() || !searches.is_empty() {
                 o.object("groundingMetadata", |o| {
+                    if !searches.is_empty() {
+                        o.list("webSearchQueries", |l| {
+                            for query in searches.iter().flat_map(|s| &s.queries) {
+                                l.str(query);
+                            }
+                        });
+                    }
                     o.list("groundingChunks", |l| {
-                        for cite in cites {
+                        let mut seen = std::collections::HashSet::new();
+                        let sources = searches.iter().flat_map(|s| &s.sources).map(|(url, title)| (url, title));
+                        for (url, title) in cites.iter().map(|c| (&c.url, &c.title)).chain(sources) {
+                            if !seen.insert(url) {
+                                continue;
+                            }
                             l.object(|o| {
                                 o.object("web", |o| {
-                                    o.str("uri", &cite.url);
-                                    o.str("title", &cite.title);
+                                    o.str("uri", url);
+                                    o.str("title", title);
                                 });
                             });
                         }
@@ -818,6 +834,10 @@ impl Write for Client {
         if let Some((mime, data)) = data_url(url) {
             self.chunk(None, out, Some(|o: &mut Object<'_>| write_image(o, mime, data)));
         }
+    }
+
+    fn searched(&mut self, found: &Searched, _out: &mut String) {
+        self.searches.push(found.clone());
     }
 
     fn cite(&mut self, cite: &Cite, _out: &mut String) {
@@ -876,7 +896,11 @@ pub fn error(message: &str, code: &str, out: &mut String) {
 /// 写给 Gemini 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     json::object(out, |o| {
-        write_candidate(o, Some(answer.stop), &answer.cites, |l| {
+        let searches = answer.pieces.iter().filter_map(|p| match p {
+            Piece::Search(found) => Some(found),
+            _ => None,
+        });
+        write_candidate(o, Some(answer.stop), &answer.cites, searches, |l| {
             for piece in &answer.pieces {
                 match piece {
                     Piece::Text(text, _) => l.object(|o| o.str("text", text)),
