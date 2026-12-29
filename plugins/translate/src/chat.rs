@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::Name;
 use crate::{Context, cache_marks, carry, custom_tools, messages, models, signature};
-use elaina_plugin::protocol;
+use elaina_plugin::{about, protocol};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -585,7 +585,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         // GLM 5.3、5.4 是强制思考（docs.z.ai 的 Thinking Mode）。
         let name = context.model.to_ascii_lowercase();
         let kimi = name.contains("kimi-k3");
-        let forced = kimi || name.contains("glm-5.3") || name.contains("glm-5.4");
+        let forced = context.about.thinks == about::ALWAYS_THINKING
+            || kimi || name.contains("glm-5.3") || name.contains("glm-5.4");
         // MiMo、MiniMax 只回传历史推理；关思考没查到它们的官方写法，不写。
         let unknown = name.contains("mimo") || name.contains("minimax");
         if carries && !forced && !unknown && effort == Some(Effort::None) {

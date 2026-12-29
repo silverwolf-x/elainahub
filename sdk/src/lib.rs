@@ -522,6 +522,8 @@ pub mod about {
     /// Gemini 写档位、写预算。
     pub const LEVEL: u8 = 16;
     pub const BUDGET: u8 = 32;
+    /// 明确不收 effort=none，缺少标注不置位。
+    pub const NO_NONE: u8 = 64;
     pub const CAN: [&str; 13] = [
         "vision", "pdf", "audio_in", "audio_out", "video_in", "image_out", "tools", "parallel_tools", "tool_choice",
         "schema", "web_search", "cache", "computer",
@@ -530,6 +532,7 @@ pub mod about {
     pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
     pub const THINKS: [&str; 4] = ["no", "yes", "always", "default"];
     pub const NO_THINKING: u8 = 1;
+    pub const ALWAYS_THINKING: u8 = 3;
 }
 
 #[repr(C)]
