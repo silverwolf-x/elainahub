@@ -148,11 +148,11 @@ macro_rules! said {
 }
 
 /// 接口版本。边界上的结构或编号有任何改动就加一；主程序只加载版本和函数表大小都相同的插件。
-pub const ABI: u32 = 4;
+pub const ABI: u32 = 5;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-4\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-5\0";
 const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
@@ -595,6 +595,8 @@ pub mod op {
     pub const QUERY_ROW: u32 = 17;
     /// task：[`Plugin::models`](super::Plugin::models) 的结果变了，请主程序重新取一次。
     pub const MODELS: u32 = 19;
+    /// convert：a 是写进上游请求的推理强度。协议不同的转换写了就要报，主程序不再从正文里找。
+    pub const EFFORT: u32 = 20;
 }
 
 #[repr(C)]

@@ -590,7 +590,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {
-            o.str("reasoning_effort", "low");
+            o.str("reasoning_effort", context.send("low"));
             context.lose(Field::Reasoning);
         } else if let Some(effort) = effort {
             // 别家不一定认这个字段，带上可能整个请求被拒。
@@ -604,7 +604,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             // 要关掉推理时，上游收 `none` 就写它；不收的只有 OpenAI 那一类写最低一档，别家不写，免得反而打开。
             let off = effort == Effort::None && context.floor == Effort::None;
             if known && (effort != Effort::None || reasoner || off) {
-                o.str("reasoning_effort", context.word(if effort == Effort::None { context.floor } else { effort }));
+                let word = context.word(if effort == Effort::None { context.floor } else { effort });
+                o.str("reasoning_effort", context.send(word));
             }
             if !known || effort == Effort::None && !off {
                 context.lose(Field::Reasoning);

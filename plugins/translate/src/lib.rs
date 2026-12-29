@@ -70,6 +70,8 @@ struct Context<'c> {
     exact: bool,
     /// 要关掉推理时写哪一档：上游收 `none` 就是它，否则是最低一档。
     floor: Effort,
+    /// 写进上游请求的强度，报给主程序记录。
+    sent: Option<&'static str>,
 }
 
 impl Context<'_> {
@@ -104,6 +106,12 @@ impl Context<'_> {
     /// 写给上游的强度名。
     fn word(&self, effort: Effort) -> &'static str {
         if self.exact && effort == Effort::Max { "max" } else { effort.openai() }
+    }
+
+    /// 记下要写进上游请求的强度名。
+    fn send(&mut self, word: &'static str) -> &'static str {
+        self.sent = Some(word);
+        word
     }
 
     fn max_tokens(&self) -> u64 {
@@ -488,6 +496,7 @@ impl Plugin for Translate {
             about: view.about,
             exact: false,
             floor: Effort::Low,
+            sent: None,
         };
         if client == upstream {
             let Context { model, vendor, mut losses, .. } = context;
@@ -535,7 +544,10 @@ impl Plugin for Translate {
             _ => chat::write(&request, &mut context, &mut text),
         }
         out.put(elaina_plugin::op::BYTES, u64::from(auto), text.as_str().into(), elaina_plugin::Str::NONE);
-        let Context { model, vendor, mut losses, .. } = context;
+        let Context { model, vendor, mut losses, sent, .. } = context;
+        if let Some(word) = sent {
+            out.effort(word);
+        }
         report(&mut losses, settings.loss_report, out);
         let seed = seed(view.request.id);
         let flow = Flow::new(

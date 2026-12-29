@@ -1018,8 +1018,9 @@ impl Converter {
             if state.is_null() { status::FAILED } else { status::OK }
         })
         .map_err(|why| Said::new("error.detail").with("detail", worded(plugin, &why)))?;
-        let mut conversion =
-            Conversion { plugin: plugin.clone(), state, sink, losses: Vec::new(), timed, broken: false, auto_cache: false };
+        let mut conversion = Conversion {
+            plugin: plugin.clone(), state, sink, losses: Vec::new(), effort: None, timed, broken: false, auto_cache: false,
+        };
         let mut parts = Vec::new();
         conversion.take(&mut parts);
         let body = match parts.len() {
@@ -1037,6 +1038,8 @@ pub struct Conversion {
     state: *mut c_void,
     sink: Sink,
     losses: Vec<Box<str>>,
+    /// 插件写进上游请求的推理强度。
+    pub effort: Option<Box<str>>,
     timed: bool,
     /// 出过错，插件里的状态不能再信。
     broken: bool,
@@ -1072,6 +1075,7 @@ impl Conversion {
                     out.push(bytes);
                 }
                 Op::Loss(path) => self.losses.push(path),
+                Op::Effort(word) => self.effort = Some(word),
                 _ => {}
             }
         }
