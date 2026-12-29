@@ -66,20 +66,19 @@ const Pair = (props: { left: JSX.Element; right: JSX.Element }) => (
   </View>
 );
 
-/** 每日方块图和近一年的三个数。 */
+/** 每日方块图和近一年的三个数。窄屏标题旁放不下，挪到下面。 */
 function Daily() {
   const name = () => METRICS.find((one) => one.value === metric())!.text;
+  const Facts = () => (
+    <View class="flex-row flex-wrap items-center gap-x-4">
+      <Label size="xs" tone="muted" text={t("board.active_days", { n: year().active })} />
+      <Label size="xs" tone="muted" text={t("board.streak", { n: year().streak })} />
+      <If when={year().peak}>{(peak) => <View class="-mx-2"><Button size="sm" variant="ghost" text={t("board.peak", { value: show(valueOf(peak(), metric()), metric()), date: peak().label })} tip={t("common.see_requests")} onPress={() => openDay(peak().at)} /></View>}</If>
+    </View>
+  );
   return (
-    <Card title={t("board.daily", { name: name() })} note={narrow() ? undefined : t("board.year_note")} flush
-      actions={
-        <View class="flex-row flex-wrap items-center gap-x-4">
-          <Label size="xs" tone="muted" text={t("board.active_days", { n: year().active })} />
-          <Label size="xs" tone="muted" text={t("board.streak", { n: year().streak })} />
-          <If when={year().peak}>{(peak) => <Button size="sm" variant="ghost" text={t("board.peak", { value: show(valueOf(peak(), metric()), metric()), date: peak().label })} tip={t("common.see_requests")} onPress={() => openDay(peak().at)} />}</If>
-          <If when={!narrow()}><Legend /></If>
-        </View>
-      }>
-      <If when={narrow()}><View class="flex-row items-center justify-between gap-3 px-4 pt-3"><Label size="xs" tone="muted" text={t("board.year_note")} /><Legend /></View></If>
+    <Card title={t("board.daily", { name: name() })} note={t("board.year_note")} flush actions={<If when={!narrow()}><View class="flex-row items-center gap-4"><Facts /><Legend /></View></If>}>
+      <If when={narrow()}><View class="gap-1 px-4 pt-3"><Facts /><Legend /></View></If>
       <Heat weeks={narrow() ? 20 : 53} days={days()} by={metric()} onDay={openDay} />
     </Card>
   );

@@ -55,7 +55,7 @@ const Change = (props: { value: number | null }) => <Text class={`text-right tex
 
 const columns: Column<Group>[] = [
   { key: "name", get title() { return t("common.name"); }, width: 188, share: 2, sort: title, cell: (row) => <Name row={row()} /> },
-  { key: "share", get title() { return t("board.share"); }, width: 116, sort: share, cell: (row) => <Share row={row()} /> },
+  { key: "share", get title() { return t("board.share"); }, get width() { return windowSize().width < 1400 ? 116 : 180; }, sort: share, cell: (row) => <Share row={row()} /> },
   { key: "cost", get title() { return t("common.cost"); }, icon: "cost", width: 100, sort: (row) => row.cost, amount: { kind: "money", value: (row) => row.cost, strong: true } },
   { key: "change", get title() { return t("board.change"); }, get note() { return t("board.change_note"); }, width: 80, align: "end", sort: change, cell: (row) => <Change value={change(row())} /> },
   { key: "requests", get title() { return t("nav.requests"); }, icon: "requests", width: 80, sort: (row) => row.requests, amount: { kind: "count", value: (row) => row.requests } },
