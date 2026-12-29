@@ -181,7 +181,10 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         | "local_shell_call_output"
         | "shell_call_output"
         | "apply_patch_call_output" => {
-            let named = item.text("name").is_some();
+            let named = item.text("name").is_some_and(|n| {
+                n.starts_with("codex_apps_")
+                    || ["automation_update", "create_thread", "goal_objective", "send_message_to_thread"].contains(&&*n)
+            });
             item.skip(&["max_output_length", "caller", "created_by"]);
             let parts = match item.take("output") {
                 Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
@@ -194,7 +197,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 None => Vec::new(),
             };
             let call = item.text("call_id").filter(|id| !id.trim().is_empty());
-            // Codex Desktop 启动时发的几项只有工具名、没有调用编号，HTTP 接口不收，按用户文字传。
+            // Codex Desktop 启动时发的几项（名单同 AxonHub）只有工具名、没有调用编号，HTTP 接口不收，按用户文字传。
             if call.is_none() && named {
                 (Role::User, parts)
             } else {
