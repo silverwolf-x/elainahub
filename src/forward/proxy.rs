@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -18,7 +17,6 @@ use hyper::header::{
 use hyper::http::Extensions;
 use hyper::http::response::Parts;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::client::legacy::connect::HttpInfo;
 use memchr::memmem;
 use tokio::time::{Instant, timeout_at};
 
@@ -33,7 +31,7 @@ use crate::forward::relay::{Answer, Convert, Log, Pipe, Relay, Source};
 use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
 use crate::forward::upload::{SendBody, Unread, Upload};
-use crate::forward::upstream::{HttpClient, explain, first_proxy};
+use crate::forward::upstream::{HttpClient, explain, first_proxy, reused};
 use crate::forward::{compact, ws};
 use crate::plugins::Opening;
 use crate::routing::route::{CLOSED, MAX_TRIES, Pick, Route, bare};
@@ -60,26 +58,13 @@ const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
 /// 跨请求共用的转发状态。
 pub(crate) struct Engine {
     pub(crate) app: Arc<App>,
-    /// 用过的本地端口，一个端口一位。响应来自见过的端口，说明是复用的连接。
-    /// 系统重新分配同一个端口时会误判成复用，后果只是多允许一次重放。
-    ports: Box<[AtomicU64]>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
 }
 
 impl Engine {
     pub(crate) fn new(app: Arc<App>) -> Engine {
-        let ports = (0..1024).map(|_| AtomicU64::new(0)).collect();
-        Engine { app, ports, no_compact: Mutex::default() }
-    }
-
-    /// 记下连接的本地端口，返回之前是否见过。
-    fn reused(&self, extensions: &Extensions) -> bool {
-        let Some(info) = extensions.get::<HttpInfo>() else { return false };
-        let port = usize::from(info.local_addr().port());
-        let bit = 1 << (port % 64);
-        let word = &self.ports[port / 64];
-        word.load(Relaxed) & bit != 0 || word.fetch_or(bit, Relaxed) & bit != 0
+        Engine { app, no_compact: Mutex::default() }
     }
 }
 
@@ -698,7 +683,7 @@ impl Flow<'_> {
         let (head, source) = match sent {
             Ok(Sent::Socket(head, live)) => (*head, Source::Socket(live)),
             Ok(Sent::Answered(response)) => {
-                engine.reused(response.extensions());
+                reused(response.extensions());
                 let (head, body) = response.into_parts();
                 (head, Source::Http(body))
             }
@@ -710,8 +695,7 @@ impl Flow<'_> {
         self.receive(head, source, pipe).await
     }
 
-    /// 改走上游 WebSocket：复用空闲连接或握手。握手失败且能退回，或一条消息都没给就被关闭帧关掉时还回 HTTP 请求。
-    /// 时间 O(请求体)。
+    /// 握手失败或能确认未执行时才退回 HTTP。时间和空间 O(请求体 + 首条消息)。
     async fn socket(
         &mut self,
         client: &HttpClient,
@@ -726,8 +710,10 @@ impl Flow<'_> {
             Err(e) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
         };
         let pool = self.engine.app.upstreams.sockets.clone();
-        // 只有 Codex 账号走增量：它那边 `store=false`，回复只记在这条连接上。
-        let track = self.log.kind() == AccountKind::Codex && self.log.record().req.operation == operation::GENERATE;
+        // 正文推断的会话可能跨对话相同，只允许显式会话头触发自动续接。
+        let track = self.log.kind() == AccountKind::Codex
+            && self.log.record().req.operation == operation::GENERATE
+            && scan::session_header(&self.log.record().req.headers).is_some();
         let skip = if pool.cooling(account, url) {
             Err(ws::FALLBACK_COOLING)
         } else {
@@ -813,7 +799,10 @@ impl Flow<'_> {
             let got = timeout_at(deadline, live.first(delta)).await;
             match got {
                 Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
-                Ok(Err(e)) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
+                Ok(Err(e)) => {
+                    let detail = self.log.masked(e.to_string());
+                    return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", detail)));
+                }
                 // 上游明说没做，同一账号改走 HTTP。原因在落盘时遮凭据。
                 Ok(Ok(Some(why))) => {
                     self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, why);
@@ -897,7 +886,7 @@ impl Flow<'_> {
                 }
                 let lost = if e.is_connect() {
                     Lost::Connect
-                } else if self.engine.reused(&connection) {
+                } else if reused(&connection) {
                     Lost::Reused
                 } else {
                     Lost::Timeout
