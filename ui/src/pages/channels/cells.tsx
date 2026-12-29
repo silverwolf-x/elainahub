@@ -2,9 +2,9 @@ import { t } from "nsh/i18n";
 import { Canvas, Text, token, View } from "nsh";
 import { FAILURES } from "../../shell/routes";
 import { Jump } from "../../shell/Jump";
-import { type Account, type Balance, type Channel, type HiddenCheck, type QuotaWindow, say } from "../../api";
+import { type Account, type Balance, type Channel, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
-import { Dots, Icon, type IconName, isBrand, Label, Mini, modelBrands, tip, type Tone } from "../../ui";
+import { brandTitle, Dots, Icon, type IconName, isBrand, Label, Mini, modelBrands, tip, type Tone } from "../../ui";
 import { type Print, prints } from "./state";
 import { runOf, testing, VERDICT } from "./test";
 
@@ -25,6 +25,23 @@ export const brandsOf = (channel: Channel) => {
 };
 export const host = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 export const protocolsOf = (channel: Channel) => channel.discovery.endpoints.filter((one) => one.status === "yes").map((one) => one.protocol);
+/** 几个渠道合起来有哪几种接口。 */
+export const facesOf = (list: Channel[]): Protocol[] => [...new Set(list.flatMap(protocolsOf))];
+
+export const siteBrand = (kind: Site["kind"]) => (kind === "new_api" ? "newapi" : kind ?? "site");
+/** 哪种站点；粘贴密钥来的不知道是哪种。 */
+export const siteKind = (kind: Site["kind"]) => (kind ? brandTitle(siteBrand(kind)) : t("channels.site_paste"));
+const times = (ratio: number) => String(Number(ratio.toFixed(3)));
+export const ratioText = (ratio: number | null) => (ratio === null ? "–" : `×${times(ratio)}`);
+/** 这些倍率从多少到多少。 */
+export function ratioRange(list: (number | null)[]) {
+  const known = list.filter((one) => one !== null);
+  if (!known.length) return "–";
+  const low = Math.min(...known), high = Math.max(...known);
+  return low === high ? ratioText(low) : `${ratioText(low)}–${times(high)}`;
+}
+/** 站点的余额是所有分组共用的，只取最近查到的那一个账号。 */
+export const sharedBalance = (list: Channel[]) => list.flatMap((one) => one.accounts).filter((one) => one.balance).sort((a, b) => b.balance!.checked_ms - a.balance!.checked_ms).slice(0, 1);
 
 export interface Look { text: string; tone: Tone; icon: IconName; note: string }
 /** 账号现在怎么样，第一个对得上的算。 */
@@ -48,6 +65,14 @@ export function stateOf(account: Account): Look {
   return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice.map(say).join(" · ") };
 }
 export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state));
+/** 一个分组现在怎么样：能用的账号说了算，都不能用时看第一个。 */
+export function groupLook(channel: Channel, on = channel.enabled): Look {
+  const check = channel.check;
+  if (!on) return { get text() { return t("models.off"); }, tone: "faint", icon: "pause", note: "" };
+  if (check) return check.state === "failed" ? { get text() { return t("channels.check_failed"); }, tone: "red", icon: "bad", note: say(check.reason) } : { get text() { return t("channels.checking"); }, tone: "blue", icon: "spin", note: "" };
+  const one = usable(channel.accounts)[0] ?? channel.accounts.find((one) => one.enabled);
+  return one ? stateOf(one) : { get text() { return t(channel.accounts.length ? "channels.all_off" : "channels.no_account"); }, tone: "yellow", icon: "warn", note: "" };
+}
 /** 渠道名下面的小标记：先是坏的，再是要留意的。没有问题就是空的。 */
 export interface Mark { key: string; icon: IconName; tone: Tone; text: string; tip: string; bad?: boolean }
 export function marksOf(channel: Channel): Mark[] {
@@ -172,18 +197,18 @@ export function Money(props: { value: number | null | undefined; sign?: string; 
     </Text>
   );
 }
-/** 今天花了多少、几次，点了看今天的这些请求。 */
-export function Today(props: { usd: number | null | undefined; n: number | undefined; query: Record<string, string> }) {
+/** 今天花了多少、几次，点了看今天的这些请求。几个渠道的合计没有 query，不能点。 */
+export function Today(props: { usd: number | null | undefined; n: number | undefined; query?: Record<string, string> }) {
   return (
-    <If when={props.n} else={<View class="items-end"><Money strong value={props.usd} /></View>}>
+    <If when={props.query && props.n} else={<View class="items-end"><Money strong value={props.usd} /><If when={props.n}>{(n) => <Mini icon="requests" text={T.count(n())} tip={t("channels.times_n", { n: T.count(n()) })} />}</If></View>}>
       {(n) => { const hint = () => `${t("common.see_today")}\n${t("channels.times_n", { n: T.count(n()) })}`; return <Jump label={hint()} query={{ ...props.query, range: "today" }} class="items-end"><Money strong value={props.usd} tip={hint()} /><Mini icon="requests" text={T.count(n())} tip={hint()} /></Jump>; }}
     </If>
   );
 }
-/** 最近十二次的成败，点了看这些请求；有失败的只看失败的。 */
-export function Recent(props: { list: boolean[]; query: Record<string, string> }) {
+/** 最近十二次的成败，点了看这些请求；有失败的只看失败的。没有 query 的不能点。 */
+export function Recent(props: { list: boolean[]; query?: Record<string, string> }) {
   const failed = () => props.list.slice(-12).includes(false);
-  return <If when={props.list.length} else={<Dots recent={[]} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end"><Dots recent={props.list} /></Jump></If>;
+  return <If when={props.query && props.list.length} else={<Dots recent={props.list} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end"><Dots recent={props.list} /></Jump></If>;
 }
 /** 余额，几种钱就几行，最多两行。查不到的说原因。 */
 export function Left(props: { accounts: Account[] }) {

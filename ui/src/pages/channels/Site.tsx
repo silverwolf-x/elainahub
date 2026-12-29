@@ -1,36 +1,28 @@
 import { t } from "nsh/i18n";
 import { cleanup, computed, signal, View, windowSize } from "nsh";
-import { importSite, type Importing, listSites, lookSite, say, type Site, type SiteKey, type SiteSource, type Skipped, stopImport, type Synced, syncSite } from "../../api";
+import { importSite, getImporting, type Importing, lookSite, say, type Site, type SiteKey, type SiteSource, type Skipped, stopImport, type Synced, syncSite } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Amount, Bar, Brand, BrandLead, BrandRest, brandTitle, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, isBrand, Label, Mini, modelBrand, modelBrands, Pill, SearchField, Segmented, Tap, TextField, toast } from "../../ui";
-import { host } from "./cells";
+import { host, ratioText, siteKind } from "./cells";
 import { withScheme } from "./paste";
-import { accountById, busy, load, place, run } from "./state";
+import { accountById, busy, load, place, run, sites } from "./state";
 
-const KIND = { new_api: "New API", sub2api: "Sub2API" };
 const narrow = () => windowSize().width < 760;
 
 // ---- 放在页面外面：导入要好几分钟，离开再回来还接得上
-const sites = signal<Site[]>([]);
 const importing = signal<Importing | null>(null);
 const stopping = signal(false);
 /** 列出来等着选的密钥。from 是导入时再用的：新站点是填的那些，导过的是编号，粘贴来的是那几行。 */
-const found = signal<{ from: SiteSource; kind: Site["kind"] | null; url: string; keys: SiteKey[]; keyless: number } | null>(null);
+const found = signal<{ from: SiteSource; kind: Site["kind"]; url: string; keys: SiteKey[]; keyless: number } | null>(null);
 const picked = signal<ReadonlySet<number>>(new Set<number>());
 /** 上次导入里没成的。 */
 const skipped = signal<Skipped[]>([]);
-/** 站点编号对上次同步的结果。 */
-const synced = signal<Record<number, string>>({});
 export const choosing = () => !!found() && !importing();
 /** 还在导入站点那一页。走开了就不留列出来的密钥，里面可能有粘贴的明文。 */
 const here = () => { const now = place(); return now.at === "new" && now.preset === "site"; };
 
-async function reload() {
-  const got = await listSites();
-  sites.set(got.items);
-  importing.set(got.importing);
-}
+const reload = async () => importing.set(await getImporting());
 let watching = false;
 /** 正在导入时每秒问一次到哪了，完了就重读渠道。 */
 async function watch() {
@@ -57,6 +49,7 @@ function reasons(list: Skipped[]) {
   return [...out];
 }
 const changed = (got: Synced) => [
+  got.ratios.length && t("channels.site_ratios", { list: T.list(got.ratios.map((one) => `${one.group} ${ratioText(one.from)} → ${ratioText(one.to)}`)) }),
   got.groups.length && t("channels.site_groups_off", { names: T.list(got.groups) }),
   got.accounts.length && t("channels.site_keys_off", { names: T.list(got.accounts.map((one) => `${one.channel} · ${T.accountName(accountById().get(one.id)?.account ?? one)}`)) }),
 ].filter(Boolean).join("\n") || t("channels.site_same");
@@ -92,10 +85,10 @@ const bring = () => run("siteImport", async () => {
     try { await reload(); } finally { if (importing() || !here()) found.set(null); }
   }
 });
-const sync = (id: number) => run(`site${id}`, async () => {
+export const sync = (id: number) => run(`site${id}`, async () => {
   const got = await syncSite(id);
-  await Promise.all([load(), reload()]);
-  synced.update((all) => ({ ...all, [id]: changed(got) }));
+  await load();
+  toast(changed(got));
 });
 
 /** 登录一个新站点，或者直接粘贴密钥。 */
@@ -156,16 +149,15 @@ export function SiteHome() {
       <If when={skipped().length}>
         <Card title={t("channels.site_part")} flush><Each of={reasons(skipped())} key={(one) => one[0]}>{(one) => <View class="gap-0.5 border-t border-line px-4 py-2.5"><Label wrap tone="red" text={one()[0]} /><Label wrap size="xs" tone="muted" text={one()[1].join(", ")} /></View>}</Each></Card>
       </If>
-      <If when={sites().length}>
+      <If when={sites().some((one) => one.can_sync)}>
         <Card title={t("channels.site_done")} flush>
-          <Each of={sites()} key={(one) => one.id}>{(one) => (
+          <Each of={sites().filter((one) => one.can_sync)} key={(one) => one.id}>{(one) => (
             <View class="gap-1.5 border-t border-line px-4 py-2.5">
               <View class="flex-row flex-wrap items-center gap-2">
-                <View class="min-w-40 flex-1 gap-0.5"><Label strong text={host(one().base_url)} tip={one().base_url} /><Label size="xs" tone="muted" text={[KIND[one().kind], one().user, t("channels.site_groups_n", { n: Object.keys(one().groups).length }), t("channels.site_keys_n", { n: one().keys })].filter(Boolean).join(" · ")} /></View>
+                <View class="min-w-40 flex-1 gap-0.5"><Label strong text={one().name} tip={one().base_url} /><Label size="xs" tone="muted" text={[siteKind(one().kind), one().user, t("channels.site_groups_n", { n: Object.keys(one().groups).length }), t("channels.site_keys_n", { n: one().keys })].filter(Boolean).join(" · ")} /></View>
                 <Button size="sm" icon="refresh" text={t("channels.site_sync")} tip={t("channels.site_sync_tip")} busy={busy()[`site${one().id}`]} disabled={!!importing()} onPress={() => sync(one().id)} />
                 <Button size="sm" icon="plus" text={t("channels.site_pick")} busy={busy()[`look${one().id}`]} disabled={!!importing()} onPress={() => void list(`look${one().id}`, { id: one().id })} />
               </View>
-              <If when={synced()[one().id]}>{(text) => <Label size="xs" tone="muted" wrap text={text()} />}</If>
             </View>
           )}</Each>
         </Card>
@@ -235,7 +227,7 @@ export function SiteKeys() {
   const every = () => selectable().length > 0 && selectable().every((one) => picked().has(one.id));
   const all = (on: boolean) => picked.update((set) => { const next = new Set(set); for (const one of selectable()) if (on) next.add(one.id); else next.delete(one.id); return next; });
   const plan = () => (picked().size ? t("channels.site_plan", { n: picked().size, channels: channels() }) : narrow() ? "" : t("channels.site_plan_none"));
-  const kind = () => { const now = found()?.kind; return now ? KIND[now] : t("channels.site_paste"); };
+  const kind = () => siteKind(found()?.kind ?? null);
   return (
     <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
       <View class="shrink-0 gap-2 border-b border-line px-4 py-3">
