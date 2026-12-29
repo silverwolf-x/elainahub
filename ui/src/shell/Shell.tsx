@@ -11,7 +11,7 @@ import { ChannelsHead, ChannelsTitle } from "../pages/Channels";
 import { Icon, IconButton, Page, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { accountsDown, Banners } from "./Banners";
-import { go, login, PAGES, route, takeLogin } from "./routes";
+import { dropLogin, go, login, PAGES, route } from "./routes";
 import { SignIn, spent } from "./SignIn";
 import { Version } from "./Version";
 
@@ -33,7 +33,7 @@ void boot();
 
 /** 地址里带来的登录。换不成就留着原来的口令：点了旧链接时本来可能就进得去。 */
 async function enter() {
-  const given = takeLogin();
+  const given = login();
   if (!given) return;
   try {
     await (given.kind === "o" ? redeem(given.value) : signIn(given.value));
@@ -42,6 +42,8 @@ async function enter() {
     if (given.kind === "o") spent.set(true);
     if (given.kind !== "o" || adminToken()) toast({ text: why(error), tone: "red" });
   }
+  // 等的时候又打开了另一个登录链接，那个还没办，留着。
+  if (login()?.value === given.value) dropLogin();
 }
 
 function flip() {
