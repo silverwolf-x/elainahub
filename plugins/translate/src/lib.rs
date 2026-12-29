@@ -20,7 +20,7 @@ mod responses;
 mod signature;
 
 use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
-use ir::{Choice, Effort, Field, Losses, Reasoning, Request};
+use ir::{Choice, Effort, Field, Losses, Part, Reasoning, Request};
 use json::Node;
 
 struct Settings {
@@ -202,6 +202,36 @@ impl Turn {
     }
 }
 
+/// 上游收不下的媒体属性记为丢失：清晰度只有 OpenAI 两种协议收，音视频 Responses 和 Messages 不收。
+/// 只走一遍内容块。
+fn unsupported_media(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) {
+    let openai = matches!(upstream, protocol::CHAT | protocol::RESPONSES);
+    let av = matches!(upstream, protocol::CHAT | protocol::GEMINI);
+    for message in &mut request.messages {
+        fit_media(&mut message.parts, &mut context.losses, openai, av);
+    }
+}
+
+fn fit_media(parts: &mut Vec<Part<'_>>, losses: &mut Losses, openai: bool, av: bool) {
+    parts.retain_mut(|part| match part {
+        Part::Media(media) => {
+            if !openai && media.detail.take().is_some() {
+                losses.add("messages[].content[].image_url.detail");
+            }
+            let fits = av || media.kind_av().is_none();
+            if !fits {
+                losses.add("messages[].content[].audio_video");
+            }
+            fits
+        }
+        Part::Result(result) => {
+            fit_media(&mut result.parts, losses, openai, av);
+            true
+        }
+        _ => true,
+    });
+}
+
 /// 点名的工具可能没有带过去，留着会被上游拒绝，改成由模型自己选。
 /// 一个工具都不剩时，写出函数不写 `tools`、`tool_choice` 和并行开关。O(工具数)。
 fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
@@ -324,6 +354,7 @@ impl Plugin for Translate {
         if request.messages.is_empty() && matches!(upstream, protocol::MESSAGES | protocol::GEMINI) {
             return Err(elaina_plugin::said!("system_only").to_string());
         }
+        unsupported_media(&mut request, &mut context, upstream);
         let names = names::apply(&mut request, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);

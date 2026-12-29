@@ -214,7 +214,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
                     return None;
                 }
             };
-            Part::Media(Media { image: kind == "image", source, name, cache })
+            Part::Media(Media { image: kind == "image", source, name, detail: None, cache })
         }
         "thinking" => {
             let text = fields.text("thinking").unwrap_or_default();

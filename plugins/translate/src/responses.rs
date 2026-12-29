@@ -272,11 +272,12 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
         "input_text" | "output_text" | "text" => Part::Text(Block::new(fields.text("text").filter(|t| !t.is_empty())?)),
         "refusal" => Part::Text(Block::new(fields.text("refusal")?)),
         "input_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
-            Part::Media(Media { image: true, source: source_of(fields.text("image_url")?), name: None, cache: None })
+            let source = source_of(fields.text("image_url")?);
+            Part::Media(Media { image: true, source, name: None, detail: fields.text("detail"), cache: None })
         }
         "input_file" if fields.0.iter().any(|(k, _)| k == "file_data" || k == "file_url") => {
             let source = source_of(fields.text("file_data").or_else(|| fields.text("file_url"))?);
-            Part::Media(Media { image: false, source, name: fields.text("filename"), cache: None })
+            Part::Media(Media { image: false, source, name: fields.text("filename"), detail: None, cache: None })
         }
         kind => {
             context.losses.add(&format!("input[].content[].{kind}"));
@@ -291,7 +292,11 @@ fn write_media(list: &mut List<'_>, media: &Media<'_>) {
     list.object(|o| {
         if media.image {
             o.str("type", "input_image");
-            return write_url(o.key("image_url"), &media.source);
+            write_url(o.key("image_url"), &media.source);
+            if let Some(detail) = &media.detail {
+                o.str("detail", detail);
+            }
+            return;
         }
         o.str("type", "input_file");
         if let Source::Data { .. } = media.source {

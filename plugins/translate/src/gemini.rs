@@ -241,7 +241,7 @@ fn read_media<'a>(item: &mut Fields<'a>) -> Option<Media<'a>> {
         let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or("image/png".into());
         let name = data.text("displayName");
         let source = Source::Data { mime: mime.clone(), data: data.text("data")? };
-        return Some(Media { image: mime.starts_with("image/"), source, name, cache: None });
+        return Some(Media { image: mime.starts_with("image/"), source, name, detail: None, cache: None });
     }
     let mut data = either(item, "fileData", "file_data")?.into_fields()?;
     let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or_default();
@@ -250,7 +250,7 @@ fn read_media<'a>(item: &mut Fields<'a>) -> Option<Media<'a>> {
     let other = [".pdf", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".txt", ".csv", ".docx"];
     let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     let image = mime.starts_with("image/") || (mime.is_empty() && !other.iter().any(|e| path.ends_with(e)));
-    Some(Media { image, source: Source::Url(url), name: None, cache: None })
+    Some(Media { image, source: Source::Url(url), name: None, detail: None, cache: None })
 }
 
 /// 工具结果的文字，和是不是出错。

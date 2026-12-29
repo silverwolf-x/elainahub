@@ -244,20 +244,36 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
         "refusal" => Part::Text(Block { text: fields.text("refusal")?, cache }),
         "image_url" => {
             let image = fields.take("image_url")?;
+            let mut detail = None;
             let url = match image.kind {
                 Kind::Object(mut image) => {
                     let url = image.text("url")?;
+                    detail = image.text("detail");
                     context.losses.rest("messages[].content[].image_url.", image);
                     url
                 }
                 _ => image.into_text()?,
             };
-            Part::Media(Media { image: true, source: source_of(url), name: None, cache })
+            Part::Media(Media { image: true, source: source_of(url), name: None, detail, cache })
         }
         "file" if fields.0.iter().any(|(k, v)| k == "file" && v.get("file_data").is_some()) => {
             let mut file = fields.fields("file")?;
             let name = file.text("filename");
-            Part::Media(Media { image: false, source: source_of(file.text("file_data")?), name, cache })
+            Part::Media(Media { image: false, source: source_of(file.text("file_data")?), name, detail: None, cache })
+        }
+        "input_audio" => {
+            let mut audio = fields.fields("input_audio")?;
+            let mime = match &*audio.text("format")? {
+                "mp3" => "audio/mpeg".into(),
+                format => format!("audio/{format}").into(),
+            };
+            let source = Source::Data { mime, data: audio.text("data")? };
+            Part::Media(Media { image: false, source, name: None, detail: None, cache })
+        }
+        "video_url" => {
+            let mut video = fields.fields("video_url")?;
+            let source = source_of(video.text("url")?);
+            Part::Media(Media { image: false, source, name: None, detail: None, cache })
         }
         kind => {
             context.losses.add(&format!("messages[].content[].{kind}"));
@@ -270,6 +286,18 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
 
 fn write_media(list: &mut List<'_>, media: &Media<'_>) {
     list.object(|o| match (&media.source, media.image) {
+        (Source::Data { mime, data }, _) if media.kind_av() == Some("audio") => {
+            o.str("type", "input_audio");
+            o.object("input_audio", |o| {
+                o.str("data", data);
+                let format = mime.trim_start_matches("audio/").trim_start_matches("x-");
+                o.str("format", if format == "mpeg" { "mp3" } else { format });
+            });
+        }
+        (source, _) if media.kind_av() == Some("video") => {
+            o.str("type", "video_url");
+            o.object("video_url", |o| write_url(o.key("url"), source));
+        }
         (source @ Source::Data { .. }, false) => {
             o.str("type", "file");
             o.object("file", |o| {
@@ -279,7 +307,12 @@ fn write_media(list: &mut List<'_>, media: &Media<'_>) {
         }
         (source, _) => {
             o.str("type", "image_url");
-            o.object("image_url", |o| write_url(o.key("url"), source));
+            o.object("image_url", |o| {
+                write_url(o.key("url"), source);
+                if let Some(detail) = &media.detail {
+                    o.str("detail", detail);
+                }
+            });
         }
     });
 }
@@ -308,7 +341,7 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
     }
     // Chat 只能用网址带图片，PDF、视频的网址写成图片会被拒。
     media.retain(|m| {
-        let writable = m.image || matches!(m.source, Source::Data { .. });
+        let writable = m.image || matches!(m.source, Source::Data { .. }) || m.kind_av() == Some("video");
         if !writable {
             context.losses.add("messages[].content[].file_url");
         }

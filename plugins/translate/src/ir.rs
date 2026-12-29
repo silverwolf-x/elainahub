@@ -81,7 +81,24 @@ pub struct Media<'a> {
     pub image: bool,
     pub source: Source<'a>,
     pub name: Option<Text<'a>>,
+    /// OpenAI 的图片清晰度。
+    pub detail: Option<Text<'a>>,
     pub cache: Option<Mark<'a>>,
+}
+
+impl Media<'_> {
+    /// 音频或视频。内联的看类型，网址看扩展名。
+    pub fn kind_av(&self) -> Option<&'static str> {
+        match &self.source {
+            Source::Data { mime, .. } if mime.starts_with("audio/") => Some("audio"),
+            Source::Data { mime, .. } if mime.starts_with("video/") => Some("video"),
+            Source::Url(url) if !self.image => {
+                let path = url.split(['?', '#']).next()?;
+                [".mp4", ".mov", ".webm"].iter().any(|e| path.ends_with(e)).then_some("video")
+            }
+            _ => None,
+        }
+    }
 }
 
 pub enum Source<'a> {
