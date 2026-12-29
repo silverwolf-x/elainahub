@@ -576,7 +576,7 @@ function RenameDialog() {
   };
   return (
     <Dialog open={!!renaming()} onClose={close} title={t("channels.rename_title")} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("common.save")} variant="primary" onPress={apply} /></>}>
-      <Field label={t("common.name")}><TextField label={t("common.name")} placeholder={host(renaming()?.base_url ?? "")} value={now()} onChange={text.set} onSubmit={apply} /></Field>
+      <Field label={t("common.name")}><TextField selectOnFocus label={t("common.name")} placeholder={host(renaming()?.base_url ?? "")} value={now()} onChange={text.set} onSubmit={apply} /></Field>
     </Dialog>
   );
 }
