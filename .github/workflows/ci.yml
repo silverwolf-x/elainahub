@@ -12,8 +12,8 @@ on:
   # 手动补存缓存，在 dev 或 main 上跑。新的 Rust 稳定版出来后各跑一次。
   workflow_dispatch:
     inputs:
-      optimized:
-        description: 改编一份和发布同样优化的主程序，供本机测速，不存缓存也不发版
+      test_build:
+        description: 编一份测试版主程序：编译方式和正式版相同，只供本机测试，不发布，不存缓存
         type: boolean
         default: false
 
@@ -85,9 +85,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: build
-          save-if: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' && !inputs.optimized }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' && !inputs.test_build }}
       - name: Compile
-        if: steps.changes.outputs.rust != 'false' && !inputs.optimized
+        if: steps.changes.outputs.rust != 'false' && !inputs.test_build
         run: bash .github/scripts/check.sh job_build
       - uses: actions/upload-artifact@v7
         if: steps.changes.outputs.rust == 'true'
@@ -97,13 +97,13 @@ jobs:
           retention-days: 7
           overwrite: true
           if-no-files-found: error
-      - name: Optimized program
-        if: inputs.optimized
+      - name: Test build
+        if: inputs.test_build
         run: bash .github/scripts/check.sh job_exe
       - uses: actions/upload-artifact@v7
-        if: inputs.optimized
+        if: inputs.test_build
         with:
-          name: optimized
+          name: test-build
           path: target/x86_64-pc-windows-msvc/release/elainahub.exe
           retention-days: 7
           overwrite: true

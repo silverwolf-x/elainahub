@@ -170,7 +170,7 @@
 | JSON 解析 | 解码孤立代理项时写 U+FFFD。根深度为 0，深度 128 可放空容器。读取重复键取最后值，重复 model 仍在选路前拒绝，原样搬运的 schema 不改写 | 已实测（假上游） | #155，json.rs parse。153 组差分，7 组重复键按新规则变化 |
 | 发送强度 | 跨协议由 ABI 5 的 EFFORT 报告每次写出的强度。同协议清洗或强制改写可能影响强度时再读正文 | 已实测（假上游） | #155，lib.rs convert_open。Codex 强制参数、R47 和 R48 两种顺序 |
 
-### 优化版对照
+### 测试版对照
 
 同机、本机假上游，左为 v0.2.1，右为 dev `659f49e`。后者不含 #153、#161 和 #162。来源为 `tmp/perf/bench.mjs` 的 `load` 和 `tmp/perf/base2-v021.log`、`base2-opt.log` 的逐轮记录。
 
@@ -254,7 +254,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 接收连接 | 与 sub2api 交给 HTTP 服务监听不同，Windows 传 -4096，其他系统传 4096，给突发握手留队列。客户端中止就接下一个，其他接受错误提示后等 50 ms，避免空转。拒收正文后最多同时续读 64 条，每条限 2 秒、64 MiB，让客户端读到错误 | 部分实测 | #116、#162，lib.rs bind、server.rs serve、forward/upload.rs drain。未注入句柄不足。对照 sub2api backend/internal/server/http.go:121 |
-| 线程和插件 | 用 Tokio 可用并行度，允许 TOKIO_WORKER_THREADS 指定；超过 256 KiB 的同步正文处理用 block_in_place，让其他任务继续运行。与 new-api 分任务读写流不同，不给每条流再建处理队列。插件钩子不统一加锁，SDK 要求 Plugin 可跨线程共享，每份转换状态只由独占引用修改 | 只读过代码 | #162，lib.rs Gateway::start、forward/proxy.rs apart、plugins/instance.rs call、plugins/mod.rs Conversion::event、sdk/src/lib.rs Plugin。未用优化版定线程数，手写 ABI 的 DLL 须遵守同一契约。对照 new-api relay/helper/stream_scanner.go:298 |
+| 线程和插件 | 用 Tokio 可用并行度，允许 TOKIO_WORKER_THREADS 指定；超过 256 KiB 的同步正文处理用 block_in_place，让其他任务继续运行。与 new-api 分任务读写流不同，不给每条流再建处理队列。插件钩子不统一加锁，SDK 要求 Plugin 可跨线程共享，每份转换状态只由独占引用修改 | 只读过代码 | #162，lib.rs Gateway::start、forward/proxy.rs apart、plugins/instance.rs call、plugins/mod.rs Conversion::event、sdk/src/lib.rs Plugin。未用测试版定线程数，手写 ABI 的 DLL 须遵守同一契约。对照 new-api relay/helper/stream_scanner.go:298 |
 | 正文内存 | 重放正文单请求 64 MiB，超出回 413；合计 128 MiB，超出回 429。已知长度先占额度，未知长度按块占，释放时归还。与 new-api 的磁盘缓存不同，正文留在内存，拼接和转换的临时副本不在此额度内 | 部分实测 | #145、#162，forward/upload.rs receive、whole、Share::drop。413 见 #162，429 见第 5 节。对照 new-api common/body_storage.go:185 |
 | 账号和渠道名额 | 账号有余量才原子占位，取消、失败和完成都归还，观察到满位后首次归还才广播；渠道 Gate 管冷却。粘性账号满就试其他候选，必要时先登记再复查，最多等 5 秒，不像 sub2api 单独长等粘性账号。分钟窗口首次对齐自然分钟，随后按单调时间推进，竞争失败重新采样，防止旧请求重置新计数 | 部分实测 | #161，accounts/mod.rs InFlight::take、drop、Account::full、rpm_window，routing/route.rs Route::choose、pick。全池共享通知，仍会唤醒其他账号的等待者。对照 sub2api backend/internal/service/gateway_scheduling.go:441 |
 | 连上游 | 按代理和访问权限分池，按目标去重预热；HTTP/1 每主机空闲位从 16 增至 64，覆盖 50 并发，跟随 AxonHub 在 90 秒回收。按物理连接识别复用，结束后限量读尾部，减少新建 TCP 和临时端口耗尽 | 部分实测 | #157，lib.rs warm、forward/upstream.rs pooled、pick、reused。5503 次请求的业务 TCP 从 129 条降至 50 条；第 7 节两版日志中上游 10048 从 433 次降至 0 次，未单独验证各措施的贡献。对照 AxonHub llm/httpclient/client.go:76 |
