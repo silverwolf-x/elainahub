@@ -57,7 +57,7 @@ struct Context<'c> {
     client: u8,
     /// 上游的模型名。
     model: &'c str,
-    model_lower: String,
+    model_lower: &'c str,
     stream: bool,
     quirks: &'c Node<'c>,
     settings: &'c Settings,
@@ -475,10 +475,11 @@ impl Plugin for Translate {
             .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;
         let (client, upstream) = (view.from, view.to);
         let model = view.model.text().unwrap_or_default();
+        let model_lower = if client == upstream { String::new() } else { model.to_ascii_lowercase() };
         let mut context = Context {
             client,
             model,
-            model_lower: if client == upstream { String::new() } else { model.to_ascii_lowercase() },
+            model_lower: &model_lower,
             stream: view.stream != 0,
             quirks: &quirks,
             settings: &settings,

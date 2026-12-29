@@ -492,7 +492,7 @@ pub fn cache_key(key: &str) -> Cow<'_, str> {
 }
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
-    let name = &context.model_lower;
+    let name = context.model_lower;
     // Google 扩展有明确来源。只有新版 Gemini 在整轮无签名时需要占位值。
     let google = (context.vendor == signature::vendor_of(protocol::GEMINI) || name.contains("gemini"))
         .then(|| !context.gemini_budget());
@@ -521,7 +521,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         // 智谱文档：`tool_choice` 默认且仅支持 `auto`。中转站上的同款模型能收别的，渠道怪癖可以关掉。
         let auto_only = context
             .quirk("auto_tool_choice_only")
-            .unwrap_or_else(|| context.model_lower.contains("glm-"));
+            .unwrap_or_else(|| name.contains("glm-"));
         // 只收 `auto` 的上游没法说“不许用”，干脆不带工具；历史里的调用照旧。
         let banned = auto_only && matches!(request.tool_choice, Some(Choice::None));
         if !request.tools.is_empty() && !banned {
@@ -582,7 +582,6 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         let effort = request.reasoning.and_then(|r| r.effort());
         // 这几款总在思考：Kimi K3 起连 `thinking` 字段都拒收（platform.kimi.ai 的思考模型文档），
         // GLM 5.3、5.4 是强制思考（docs.z.ai 的 Thinking Mode）。
-        let name = &context.model_lower;
         let kimi = name.contains("kimi-k3");
         let forced = kimi || name.contains("glm-5.3") || name.contains("glm-5.4");
         // MiniMax 只回传历史推理；关思考没查到它的官方写法，不写。
