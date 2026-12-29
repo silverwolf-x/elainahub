@@ -79,7 +79,7 @@ function Daily() {
   return (
     <Card title={t("board.daily", { name: name() })} note={t("board.year_note")} flush actions={<If when={!narrow()}><View class="flex-row items-center gap-4"><Facts /><Legend /></View></If>}>
       <If when={narrow()}><View class="gap-1 px-4 pt-3"><Facts /><Legend /></View></If>
-      <Heat weeks={narrow() ? 20 : 53} days={days()} by={metric()} onDay={openDay} />
+      <Heat weeks={narrow() ? 20 : 53} />
     </Card>
   );
 }

@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
 import { firstOf, getUsage, inputOf, type UsageBy, type UsageRow, why } from "../../api";
 import { toRequests } from "../../shell/routes";
-import { midnight, type Range, shift, span } from "../../span";
+import { HOUR, midnight, type Range, shift, span } from "../../span";
 import * as T from "../../text";
 import type { Tone } from "../../ui";
 
@@ -11,7 +11,6 @@ export type Dim = "model" | "channel" | "account" | "key" | "protocol";
 export const METRICS = [{ value: "cost" as const, get text() { return t("common.cost"); } }, { value: "count" as const, get text() { return t("nav.requests"); } }, { value: "tokens" as const, get text() { return t("common.tokens"); } }];
 export const DIMS = [{ value: "model" as const, get text() { return t("common.model"); } }, { value: "channel" as const, get text() { return t("common.channel"); } }, { value: "account" as const, get text() { return t("common.account"); } }, { value: "key" as const, get text() { return t("common.key"); } }, { value: "protocol" as const, get text() { return t("common.api"); } }];
 const BY: Record<Dim, UsageBy> = { model: "model", channel: "upstream", account: "account", key: "key", protocol: "protocol" };
-const HOUR = 3600000;
 
 export const range = signal<Range>("month");
 export const metric = signal<Metric>("cost");
