@@ -1,6 +1,8 @@
-//! 更新：从 GitHub 的公开发布里查新版本；安装版下载安装包，SHA-256 对上了才运行。
+//! 更新：从 GitHub 的公开发布里查新版本。安装版下载安装包，SHA-256 对上了，等在途请求结束就静默安装；
+//! 安装包装完把程序开回来（installer/elainahub.iss），安装包由重开后的程序删掉。
+use std::io::ErrorKind;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use aws_lc_rs::digest;
@@ -9,10 +11,10 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::header::{ACCEPT, CONTENT_RANGE, ETAG, HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION, RANGE, USER_AGENT};
 use hyper::{Request, Response, Uri};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::UpdateChannel;
+use crate::config::{UpdateChannel, random_hex};
 use crate::said::Said;
 use crate::secrets::hex;
 use crate::{App, chain, now_ms};
@@ -23,10 +25,14 @@ const TAGS: &str = "https://data.jsdelivr.com/v1/packages/gh/silverwolf-x/elaina
 const PAGE: &str = "https://github.com/silverwolf-x/elainahub/releases/tag/v";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const SETUP: &str = "elainahub-setup-x64.exe";
+/// 交给重开后的程序的环境变量，见 `handed`。
+const HANDED: &str = "ELAINAHUB_PAGE_TICKET";
 const PORTABLE: &str = "elainahub-portable-x64.zip";
 const CHECK: Duration = Duration::from_secs(8);
 /// 这么久没有回应或没有新数据就换一次连接。
 const STALL: Duration = Duration::from_secs(30);
+/// 装之前等在途请求结束，最多等这么久，到点照装。
+const DRAIN: Duration = Duration::from_secs(300);
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_LIST: usize = 4 * 1024 * 1024;
 const MAX_SETUP: usize = 200 * 1024 * 1024;
@@ -60,13 +66,29 @@ struct Last {
     error: Option<Said>,
 }
 
+/// 正在做的更新走到哪一步。
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "name", rename_all = "lowercase")]
+enum Step {
+    Downloading { done: usize, total: u64 },
+    /// 等在途请求结束。
+    Waiting,
+    Installing,
+}
+
 #[derive(Default)]
 pub(crate) struct Updates {
     last: Mutex<Last>,
-    /// 同一时间只下载一份安装包。
-    installing: tokio::sync::Mutex<()>,
+    /// 空的是没在更新。同一时间只有一个。
+    step: Mutex<Option<Step>>,
     /// 上次的发布列表和它的 ETag。没变时 GitHub 回 304，不算查询次数。
     list: Mutex<Option<(HeaderValue, Bytes)>>,
+}
+
+impl Updates {
+    fn step(&self) -> MutexGuard<'_, Option<Step>> {
+        self.step.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Deserialize)]
@@ -254,6 +276,8 @@ pub(crate) async fn check(app: &App) {
 pub(crate) fn status(app: &App) -> Value {
     let config = app.config();
     let installed = installed();
+    // 先读这一项：失败时先写原因再清掉它，读到空就一定也读得到原因。
+    let step = *app.updates.step();
     let last = app.updates.last.lock().unwrap_or_else(PoisonError::into_inner);
     let latest = last.latest.as_ref();
     let wanted = if matches!(installed, Ok(false)) { PORTABLE } else { SETUP };
@@ -275,6 +299,7 @@ pub(crate) fn status(app: &App) -> Value {
             "name": a.name, "size": a.size, "digest": a.digest, "url": a.browser_download_url,
         })),
         "installed": matches!(installed, Ok(true)),
+        "step": step,
         "error": error,
     })
 }
@@ -341,6 +366,7 @@ async fn fetch(app: &App, url: &str, size: u64) -> Result<Vec<u8>, Said> {
                             return Err(Said::new("update.too_big"));
                         }
                         bytes.extend_from_slice(&data);
+                        *app.updates.step() = Some(Step::Downloading { done: bytes.len(), total: size });
                     }
                 }
                 Ok(Some(Err(e))) => break Said::new("update.cut").with("detail", chain(&e)),
@@ -353,13 +379,13 @@ async fn fetch(app: &App, url: &str, size: u64) -> Result<Vec<u8>, Said> {
     Err(why)
 }
 
-/// 下载安装包，核对 SHA-256，对上了才运行。时间和空间都是 O(安装包字节数)。
-pub(crate) async fn install(app: &App) -> Result<(), Said> {
+/// 查一遍能不能装，能就在后台开始，马上返回。进度和失败原因在 `status` 里。
+/// 返回的票由重开后的程序认，能换一次新的管理口令，让打开着的页面不用重新登录。
+pub(crate) fn install(app: &Arc<App>) -> Result<String, Said> {
     if !installed()? {
         return Err(Said::new("update.portable"));
     }
-    let _one = app.updates.installing.try_lock().map_err(|_| Said::new("update.busy"))?;
-    let asset = {
+    let (asset, number) = {
         let last = app.updates.last.lock().unwrap_or_else(PoisonError::into_inner);
         let release = last.latest.as_ref().ok_or_else(|| Said::new("update.unchecked"))?;
         if version(&release.tag_name) <= version(CURRENT) {
@@ -368,28 +394,138 @@ pub(crate) async fn install(app: &App) -> Result<(), Said> {
         if release.assets.is_empty() {
             return Err(Said::new("update.listed_only"));
         }
-        release.assets.iter().find(|a| a.name == SETUP).cloned().ok_or_else(|| Said::new("update.no_setup"))?
+        let asset = release.assets.iter().find(|a| a.name == SETUP).cloned();
+        (asset.ok_or_else(|| Said::new("update.no_setup"))?, release.tag_name.trim_start_matches('v').to_owned())
     };
     let expected = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"));
-    let expected = expected.ok_or_else(|| Said::new("update.no_digest"))?;
+    let expected = expected.ok_or_else(|| Said::new("update.no_digest"))?.to_owned();
+    let ticket = random_hex(16)?;
+    {
+        let mut step = app.updates.step();
+        if step.is_some() {
+            return Err(Said::new("update.busy"));
+        }
+        *step = Some(Step::Downloading { done: 0, total: asset.size });
+    }
+    let (app, handed) = (app.clone(), ticket.clone());
+    tokio::spawn(async move {
+        if let Err(why) = replace(&app, &asset, &expected, &number, &handed).await {
+            tokio::task::block_in_place(|| failed(&app, why));
+        }
+    });
+    Ok(ticket)
+}
+
+/// 下载、核对、等在途请求、运行安装包。时间和空间都是 O(安装包字节数)。
+async fn replace(app: &Arc<App>, asset: &Asset, expected: &str, number: &str, ticket: &str) -> Result<(), Said> {
     let all = tokio::time::timeout(Duration::from_secs(600), fetch(app, &asset.browser_download_url, asset.size));
     let bytes = all.await.map_err(|_| Said::new("update.download_timeout"))??;
-    tokio::task::block_in_place(|| {
-        if !hex(digest::digest(&digest::SHA256, &bytes).as_ref()).eq_ignore_ascii_case(expected) {
-            return Err(Said::new("update.digest"));
+    let sum = tokio::task::block_in_place(|| hex(digest::digest(&digest::SHA256, &bytes).as_ref()));
+    if !sum.eq_ignore_ascii_case(expected) {
+        return Err(Said::new("update.digest"));
+    }
+    *app.updates.step() = Some(Step::Waiting);
+    let drained = async {
+        while app.flights.any() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    };
+    // 到点还有请求也照装，不然一直有人用就永远装不上。
+    let _ = tokio::time::timeout(DRAIN, drained).await;
+    *app.updates.step() = Some(Step::Installing);
+    // 核对过的内容到这时才写盘，写完马上运行，不给别的程序留时间换掉它。
+    tokio::task::block_in_place(|| {
         let folder = app.data_dir.join("update");
         std::fs::create_dir_all(&folder).map_err(|e| Said::new("update.folder").with("detail", e.to_string()))?;
-        let path = folder.join(SETUP);
+        let path = folder.join(format!("elainahub-{number}.exe"));
         std::fs::write(&path, &bytes).map_err(|e| Said::new("update.save").with("detail", e.to_string()))?;
-        std::process::Command::new(&path).spawn().map_err(|e| Said::new("update.run").with("detail", e.to_string()))?;
+        let ran = |e: std::io::Error| Said::new("update.run").with("detail", e.to_string());
+        let mut setup = std::process::Command::new(&path)
+            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+            .env("ELAINAHUB_RELAUNCH", relaunch().map_err(ran)?)
+            .env(HANDED, ticket)
+            .spawn()
+            .map_err(ran)?;
+        let app = app.clone();
+        // 正常时安装包先关掉我们，等不到它结束。等到了就是没装成。
+        std::thread::spawn(move || {
+            let why = match setup.wait() {
+                Ok(status) => Said::new("update.setup_ended").with("code", status.code().unwrap_or(-1)),
+                Err(e) => ran(e),
+            };
+            failed(&app, why);
+        });
         Ok(())
     })
 }
 
-/// 启动半分钟后查一次，之后每 24 小时一次。关掉 `auto` 就不联网。
+/// 更新没成：删掉安装包，留下原因。
+fn failed(app: &App, why: Said) {
+    clear(app);
+    app.updates.last.lock().unwrap_or_else(PoisonError::into_inner).error = Some(why);
+    *app.updates.step() = None;
+}
+
+/// 装好后重开程序用的参数：和这次启动一样，有托盘的不弹面板。
+fn relaunch() -> std::io::Result<String> {
+    let mut args = std::env::args_os().skip(1);
+    let mut line = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--data"
+            && let Some(dir) = args.next()
+        {
+            let dir = std::path::absolute(dir)?.display().to_string();
+            // 引号前的反斜杠要写两遍，不然引号会被当成路径的一部分。
+            let tail = &dir[dir.trim_end_matches('\\').len()..];
+            line.push(format!("--data \"{dir}{tail}\""));
+        } else {
+            line.push(arg.to_string_lossy().into_owned());
+        }
+    }
+    if !line.iter().any(|arg| arg == "--headless" || arg == "--tray") {
+        line.push("--tray".to_owned());
+    }
+    Ok(line.join(" "))
+}
+
+/// 上一个程序装更新时留给打开着的页面的票。
+pub(crate) fn handed() -> Option<String> {
+    std::env::var(HANDED).ok().filter(|ticket| !ticket.is_empty())
+}
+
+/// 删掉放安装包的目录。
+fn clear(app: &App) {
+    if let Err(e) = std::fs::remove_dir_all(app.data_dir.join("update"))
+        && e.kind() != ErrorKind::NotFound
+    {
+        app.notices.raise("warn", "update.left", Said::new("update.left").with("detail", e.to_string()));
+    }
+}
+
+/// 清掉上次更新留下的安装包。它比现在的版本新，就是上次没装成，要说出来。
+fn sweep(app: &App) {
+    // 锁着它删，这期间开始不了新的下载。
+    let step = app.updates.step();
+    if step.is_some() {
+        return;
+    }
+    // 目录不在是平常情况；打不开的，下面删的时候会报。
+    let names = std::fs::read_dir(app.data_dir.join("update")).into_iter().flatten().flatten();
+    for name in names.map(|entry| entry.file_name()) {
+        let name = name.to_string_lossy();
+        let number = name.strip_prefix("elainahub-").and_then(|n| n.strip_suffix(".exe"));
+        if let Some(number) = number.filter(|n| version(n) > version(CURRENT)) {
+            let say = Said::new("update.not_installed").with("version", number);
+            app.notices.raise("warn", "update.not_installed", say);
+        }
+    }
+    clear(app);
+}
+
+/// 启动半分钟后清掉用过的安装包（那时它已经退出）并查一次，之后每 24 小时一次。关掉 `auto` 就不联网。
 pub(crate) async fn watch(app: Arc<App>) {
     tokio::time::sleep(Duration::from_secs(30)).await;
+    tokio::task::block_in_place(|| sweep(&app));
     loop {
         let checked = app.updates.last.lock().unwrap_or_else(PoisonError::into_inner).checked_ms;
         if app.config().update.auto && now_ms() - checked >= DAY_MS {

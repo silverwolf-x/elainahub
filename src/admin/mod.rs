@@ -388,10 +388,6 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
             update::check(app).await;
             Ok(update::status(app))
         }
-        ("POST", ["update", "install"]) => {
-            update::install(app).await.map_err(|why| Failure::new(StatusCode::CONFLICT, "update", why))?;
-            Ok(json!({}))
-        }
 
         ("GET", ["requests"]) => query::requests(app, query),
         ("GET", ["requests", "totals"]) => query::totals(app, query),
@@ -487,21 +483,26 @@ async fn answer(
     if let ["phone"] = path {
         return phone::handle(app, parts.method.as_str()).await.map(Answer::Key);
     }
+    // 用的是这台电脑的管理口令，不是手机口令。
+    let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
     // 回答里是凭据明文，走不打码的回复（带 no-store，不进日志）。
     if let ("POST", ["accounts", n, "secret"]) = (parts.method.as_str(), path) {
         let id = n.parse().map_err(|_| Failure::missing("error.id_invalid"))?;
-        let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
         return accounts::secret(app, id, local, parse(&body)?).map(Answer::Key);
     }
     if let ("POST", ["panel"]) = (parts.method.as_str(), path) {
-        // 手机口令不能动电脑上的窗口。
-        let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
         let page = page_name(&body)?;
+        // 手机口令不能动电脑上的窗口。
         if !local {
             return Err(Failure::missing("error.panel_missing"));
         }
         show_page(app, page)?;
         return Ok(Answer::Json(json!({})));
+    }
+    if let ("POST", ["update", "install"]) = (parts.method.as_str(), path) {
+        let ticket = update::install(app).map_err(|why| Failure::new(StatusCode::CONFLICT, "update", why))?;
+        // 手机口令重启后照样能用，也不能拿它换到管理口令。
+        return Ok(Answer::Key(json!({ "ticket": local.then_some(ticket) })));
     }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
 }

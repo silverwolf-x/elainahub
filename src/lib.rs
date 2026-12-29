@@ -538,7 +538,7 @@ impl Gateway {
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),
-            tickets: Mutex::default(),
+            tickets: Mutex::new(update::handed().map(|ticket| (ticket, Instant::now())).into_iter().collect()),
             opened: Mutex::default(),
             addr,
         });

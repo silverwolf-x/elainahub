@@ -70,6 +70,30 @@ Name: "{autodesktop}\elainahub"; Filename: "{app}\elainahub.exe"; Tasks: desktop
 Filename: "{app}\elainahub.exe"; Description: "{cm:LaunchProgram,elainahub}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+var
+  { 静默安装（程序内更新）结束后要重新打开的程序。空的是不用打开。 }
+  Relaunch: String;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  { 从这里往后程序会被关掉。只认静默安装：手动安装由向导最后一页打开。 }
+  if WizardSilent then
+    Relaunch := ExpandConstant('{app}\elainahub.exe');
+  Result := '';
+end;
+
+{ 装没装成都会走到这里。ELAINAHUB_RELAUNCH 是重开时的参数，由 src/update.rs 给。 }
+procedure DeinitializeSetup;
+var
+  Args: String;
+  Code: Integer;
+begin
+  Args := GetEnv('ELAINAHUB_RELAUNCH');
+  if (Relaunch <> '') and (Args <> '') then
+    if not Exec(Relaunch, Args, '', SW_SHOWNORMAL, ewNoWait, Code) then
+      Log('Could not reopen ' + Relaunch + ': ' + SysErrorMessage(Code));
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   I: Integer;
