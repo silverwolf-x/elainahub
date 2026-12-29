@@ -991,6 +991,8 @@ pub struct RequestDetail {
 #[serde(rename_all = "snake_case")]
 pub enum UsageBy {
     Hour,
+    /// `key` 是网关这台机器当天零点的毫秒数。
+    Day,
     Model,
     /// `key` 是小时，`name` 是模型。
     HourModel,
@@ -1007,6 +1009,7 @@ impl UsageBy {
     pub(crate) fn columns(self) -> (&'static str, &'static str) {
         match self {
             UsageBy::Hour => ("hour * 3600000", "NULL"),
+            UsageBy::Day => ("CAST(strftime('%s', hour * 3600, 'unixepoch', 'localtime', 'start of day', 'utc') AS INTEGER) * 1000", "NULL"),
             UsageBy::Model => ("model", "NULL"),
             UsageBy::HourModel => ("hour * 3600000", "model"),
             UsageBy::Key => ("key", "NULL"),

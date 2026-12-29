@@ -8,7 +8,7 @@ import { RANGES } from "../span";
 import * as T from "../text";
 import { Brands, Button, Card, Empty, Icon, IconButton, Label, Mini, Page, PressArea, Segmented, statColumns, type StatItem, Stats } from "../ui";
 import { Heat, Legend, Trend } from "./board/Chart";
-import { type Bucket, buckets, cacheOf, days, dim, firstOf, forget, load, metric, METRICS, okRate, phase, previous, problem, range, tokensOf, totals } from "./board/data";
+import { type Bucket, buckets, cacheOf, days, dim, firstOf, forget, load, metric, METRICS, okRate, openDay, phase, previous, problem, range, tokensOf, totals } from "./board/data";
 import { Quota } from "./board/Quota";
 import { Rank } from "./board/Rank";
 import { brandsOf, troubled } from "./channels/cells";
@@ -108,7 +108,7 @@ export function Board() {
               </View>
               <Rank />
               <PluginViews slot="overview" card stamp={totals().requests} />
-              <Card title={t("board.daily", { name: METRICS.find((one) => one.value === metric())!.text })} actions={<Legend />} flush><Heat weeks={narrow() ? 20 : 53} /></Card>
+              <Card title={t("board.daily", { name: METRICS.find((one) => one.value === metric())!.text })} actions={<Legend />} flush><Heat weeks={narrow() ? 20 : 53} days={days()} by={metric()} onDay={openDay} /></Card>
               <Text class="text-xs text-muted-foreground">{t("board.hourly_note")}</Text>
             </View>
           </Page>
