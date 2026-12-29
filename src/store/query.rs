@@ -526,13 +526,26 @@ fn usage_rows(
     priced: bool,
 ) -> Result<Vec<UsageRow>, DbError> {
     let ((key, name), group) = (by.columns(), by.group());
+    let (source, which) = if by == UsageBy::Minute {
+        // 主键的高位就是开始时间，只碰这段里开始的行。列名照小时汇总。
+        let rows = format!(
+            "(SELECT ((id >> 10) + duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
+              cost_nano IS NULL AS n_unpriced, {TOKENS}, ttft_ms AS ttft_sum_ms, ttft_ms IS NOT NULL AS ttft_n,
+              0 AS gen_sum_ms, 0 AS gen_tokens, cost_nano FROM request r
+              WHERE id BETWEEN ?1 AND ?2 AND (origin IN ('probe', 'hidden', 'test')) = ?3)"
+        );
+        (rows, [id_at(from_ms), id_at(to_ms.min(i64::MAX >> 11)) | 1023, own.into()])
+    } else {
+        let rows = "usage_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3";
+        (rows.to_owned(), [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()])
+    };
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_unpriced), {},
          sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), total(cost_nano)
-         FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3 GROUP BY {group} ORDER BY {group}",
+         FROM {source} GROUP BY {group} ORDER BY {group}",
         TOKENS.split(", ").map(|column| format!("sum({column})")).collect::<Vec<_>>().join(", ")
     );
-    let which = [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()].map(Value::Int);
+    let which = which.map(Value::Int);
     let found = db.rows(&sql, &which, |r| {
         let sums = Hour {
             n: small(r, 2),
@@ -636,7 +649,7 @@ impl Store {
     }
 
     /// 小时汇总。`own` 是只看网关自己发的（检测和测试），否则只看别人发的。`rename` 之后同名的并成一行。
-    /// O(时间段内的汇总行数)。
+    /// O(时间段内的汇总行数)；按分钟是 O(log 请求数 + 时间段内的请求数)。
     pub fn usage(
         &self,
         by: UsageBy,
