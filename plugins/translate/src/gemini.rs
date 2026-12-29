@@ -2,7 +2,7 @@
 //! 移植自 pansy `proto/gemini.rs`（MIT，提交 2c32011）。工具返回的图片、结构化输出和丢失报告是补的。
 use std::collections::{HashMap, VecDeque};
 
-use elaina_plugin::protocol;
+use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url};
@@ -520,10 +520,10 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
         o.object("thinkingConfig", |o| {
             o.put("includeThoughts", !off && !request.hide_thoughts);
             if context.gemini_budget() {
-                let pro = context.model.contains("pro");
-                let least = if off && !pro { 0 } else { MIN_BUDGET };
+                let forced = context.about.thinks == about::ALWAYS_THINKING || context.model_lower.contains("pro");
+                let least = if off && !forced { 0 } else { MIN_BUDGET };
                 o.put("thinkingBudget", reasoning.budget().clamp(least, MAX_BUDGET));
-                if off && pro {
+                if off && forced {
                     context.lose(Field::Reasoning);
                 }
             } else {

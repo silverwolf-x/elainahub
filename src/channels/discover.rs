@@ -646,8 +646,17 @@ fn known(base: &str) -> Option<&'static Preset> {
     })
 }
 
+/// Anthropic 的 Chat 兼容层接受请求却忽略 reasoning_effort。
+/// https://platform.claude.com/docs/en/api/openai-sdk
+pub(crate) fn ignores_effort(protocol: Protocol, url: &str) -> bool {
+    protocol == Protocol::Chat && preset("anthropic").is_some_and(|p| under(url, &p.base_url))
+}
+
 /// 可能的前缀，至多两个。预设里有的只信预设。
 fn prefixes(protocol: Protocol, base: &str, versioned: bool) -> Vec<String> {
+    if ignores_effort(protocol, base) {
+        return Vec::new();
+    }
     if let Some(prefix) = known(base).map(|p| p.prefix(protocol)).filter(|prefix| !prefix.is_empty()) {
         return vec![prefix.to_owned()];
     }

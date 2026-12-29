@@ -363,6 +363,13 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
             base_url = discover::normalize(&url).map_err(|why| node.wrong("endpoints", bad(why)))?.0;
         }
     }
+    // 旧发现缓存和手填端点也按实际地址判断，不能按渠道名排除中转站。
+    for endpoint in &mut discovery.endpoints {
+        if discover::ignores_effort(endpoint.protocol, &endpoint.prefix) {
+            endpoint.status = Availability::No;
+            endpoint.reason = Said::new("detect.no_address");
+        }
+    }
     if discovery.base_url.is_empty() {
         discovery.base_url = base_url.clone();
     }

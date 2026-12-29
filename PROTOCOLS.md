@@ -41,8 +41,9 @@
 | MCP 工具名 | 拼接成一个名字；撞名时回错误 | 只读过代码 | #144，names.rs |
 | 工具选择 | 必须用、指定某个、只许用几个都带过去；智谱见第 6 节 | 只读过代码 | chat.rs allowed |
 | 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs（正常顺序的两轮经 DeepSeek，251a238 通过；重排和补缺没测） |
-| 思考强度 | 按价表里这个型号支持的档位换成最近的一档，改了就记丢失 | 只读过代码 | #144，lib.rs；plugins/cost |
-| 关掉思考 | DeepSeek、GLM、Kimi 写 thinking disabled；总在思考的型号只记丢失 | 已实测（假上游） | #144；真实 DeepSeek 在 251a238 上测出过没关掉的错，改完后还没用真实上游复测 |
+| 思考强度 | 优先用价表，其次用渠道档位，取最近的非关闭档。官方 Anthropic 的 Chat 请求转 Messages，中转站保留 Chat | 只读过代码 | lib.rs fit_effort、discover.rs prefixes。[Anthropic 兼容接口忽略 reasoning_effort](https://platform.claude.com/docs/en/api/openai-sdk) |
+| 关掉思考 | 完整档位表和明确的 false 优先。缺少标注时 DeepSeek Responses 写 none，其他未知型号不猜。无法关闭时降档或省略并记丢失 | 只读过代码 | litellm.rs about、lib.rs fit_effort。[DeepSeek Responses](https://api-docs.deepseek.com/api/create-response/) |
+| 输出上限 | Claude 手动思考不提高客户端上限。预算碰到上限时尽量给回答留 4096，思考至少 1024。上限 ≤1024 时不开思考。压低或取消预算均记丢失。未指定上限沿用原规则 | 只读过代码 | messages.rs write，[Claude 预算约束](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) |
 | 预算与档位 | 0 关闭，正预算依次按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | 已实测（假上游） | #154，559b7eb 只测 5000、5001、15000、15001、30000、30001 到 Responses 的映射。其余只读代码。ir.rs Reasoning，AxonHub anthropic/thinking.go |
 | 不要显示思考 | 传给 Gemini、Claude 上游，回给这两种客户端时滤掉思考文字 | 已实测（假上游） | #144，flow.rs Flow::thinking（假上游只核对了发给 Gemini 的内容） |
 | 历史思考文字 | DeepSeek、Kimi、GLM、MiMo、MiniMax 按渠道回传 | 已实测（真实上游） | 仅 DeepSeek，251a238，两轮思考加工具结果 |
@@ -114,7 +115,7 @@
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 缓存命中用量 | 读它自己的字段 | 只读过代码 | chat.rs usage_of |
-| 思考强度 | 写 reasoning_effort；关掉时写 thinking disabled | 已实测（假上游） | #144（只测了关掉；出处是 DeepSeek 官方文档） |
+| 思考强度 | Chat 写 reasoning_effort。关掉时 Chat 和 Messages 写 thinking.type=disabled，Responses 写 reasoning.effort=none | 已实测（假上游） | #144 只测 Chat 关闭。[Chat 和 Messages](https://api-docs.deepseek.com/guides/thinking_mode)、[Responses](https://api-docs.deepseek.com/api/create-response/) |
 | 历史思考 | 回传；Claude 接口缺了补空块 | 已实测（真实上游） | 见第 2 节 |
 
 ### 智谱 GLM

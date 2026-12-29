@@ -400,7 +400,7 @@ fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
 }
 
 /// 把客户端要的强度对到上游收的档位上。价表按型号写了档位就用它，没写才用渠道的 `efforts`；
-/// 都没写时不动。价表说不会推理的不写，记进丢掉的字段。O(档数)。
+/// 关闭开关与开启后的档位分开判断。时间 O(档数 + 型号长度)，额外空间 O(1)。
 fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) {
     let Some(reasoning) = request.reasoning else { return };
     if context.about.thinks == about::NO_THINKING {
@@ -423,16 +423,30 @@ fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         // 一样近时取高的。
         fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), std::cmp::Reverse(*e)))
     };
-    let Some(low) = Effort::ALL.into_iter().skip(1).find(|e| levels & (1 << *e as u8) != 0) else { return };
-    context.exact = true;
-    context.floor = if levels & (1 << Effort::None as u8) != 0 { Effort::None } else { low };
+    // LiteLLM 的单档标注可能不全。DeepSeek Responses 明确收 none，其他未知型号不冒险发。
+    // https://api-docs.deepseek.com/api/create-response/
+    let off_bit = 1u8 << Effort::None as u8;
+    context.exact = levels & !off_bit != 0;
+    if reasoning.off() {
+        let name = context.model_lower.rsplit('/').next().unwrap_or_default();
+        let deepseek = upstream == protocol::RESPONSES
+            && (context.vendor == "deepseek" || name.starts_with("deepseek-"));
+        let none = context.about.thinks != about::ALWAYS_THINKING
+            && context.about.wire & about::NO_NONE == 0
+            && (levels & off_bit != 0 || deepseek);
+        context.floor = if none { Effort::None } else { nearest(Effort::Minimal).unwrap_or(Effort::Low) };
+        return;
+    }
+    if !context.exact {
+        return;
+    }
     // 只给了预算、上游也收预算的，预算原样带过去。
     let budgeted = reasoning.effort.is_none() && match upstream {
         protocol::MESSAGES => !context.adaptive(),
         protocol::GEMINI => context.gemini_budget(),
         _ => false,
     };
-    if reasoning.off() || budgeted {
+    if budgeted {
         return;
     }
     let Some(want) = reasoning.effort() else { return };

@@ -142,7 +142,8 @@ fn about(raw: &Map<String, Json>) -> Option<Json> {
         can |= 1 << 5;
     }
     let flag = |name: &str| raw.get(name).and_then(Json::as_bool);
-    let efforts = match raw.get("reasoning_effort_levels").and_then(Json::as_array) {
+    let levels = raw.get("reasoning_effort_levels").and_then(Json::as_array);
+    let efforts = match levels {
         Some(levels) => levels.iter().filter_map(level).fold(0u8, |all, at| all | 1 << at),
         None if FLAGS.iter().all(|(name, _)| flag(name).is_none()) => 0,
         None => FLAGS.iter().fold(BASE_EFFORTS, |all, &(name, at)| match flag(name) {
@@ -154,7 +155,7 @@ fn about(raw: &Map<String, Json>) -> Option<Json> {
     let thinks: u8 = if flag("supports_reasoning") == Some(false) {
         1
     } else if yes("thinking_always_on") {
-        3
+        about::ALWAYS_THINKING
     } else if yes("thinking_on_by_default") {
         4
     } else if yes("supports_reasoning") || efforts != 0 {
@@ -170,7 +171,12 @@ fn about(raw: &Map<String, Json>) -> Option<Json> {
     let wire = bit("supports_sampling_params", 0, about::NO_SAMPLING)
         | bit("supports_adaptive_thinking", about::ADAPTIVE, about::NOT_ADAPTIVE)
         | bit("supports_between_tools_thinking", about::BETWEEN_TOOLS, 0)
-        | bit("gemini_uses_thinking_level", about::LEVEL, about::BUDGET);
+        | bit("gemini_uses_thinking_level", about::LEVEL, about::BUDGET)
+        | match levels {
+            Some(_) if efforts & 1 == 0 => about::NO_NONE,
+            Some(_) => 0,
+            None => bit("supports_none_reasoning_effort", 0, about::NO_NONE),
+        };
     let said = context > 0 || output > 0 || can > 0 || thinks > 0 || effort > 0 || wire > 0 || retires.is_some();
     said.then(|| json!([context, output, can, efforts, thinks, effort, wire, retires]))
 }

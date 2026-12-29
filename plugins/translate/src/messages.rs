@@ -16,8 +16,9 @@ use crate::{Context, cache_marks, chat, custom_tools, models, signature};
 
 /// Claude Code 放在 system 开头的计费标记，每个请求都变，会让别家的前缀缓存失效。
 const BILLING: &str = "x-anthropic-billing-header:";
-/// 推理预算之外，至少给回答留这么多 token。
+/// 需要调整预算时，尽量给回答留这么多 token。
 const ANSWER: u64 = 4096;
+const MIN_BUDGET: u64 = 1024;
 
 fn billing(text: &str) -> bool {
     text.trim_start().get(..BILLING.len()).is_some_and(|head| head.eq_ignore_ascii_case(BILLING))
@@ -440,7 +441,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         && FAST_MODELS.iter().any(|name| context.model.contains(name));
     let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_))) && !request.tools.is_empty();
     let mut thinks = request.reasoning.filter(|r| !r.off());
-    if thinks.is_some() && !adaptive && (forced || bare_tools(request, context)) {
+    let too_small = request.max_tokens.is_some_and(|limit| limit <= MIN_BUDGET);
+    if thinks.is_some() && !adaptive && (too_small || forced || bare_tools(request, context)) {
         // 旧款不许同时强制工具，也要求带工具的那一轮以自己签名的推理开头。
         thinks = None;
         context.lose(Field::Reasoning);
@@ -508,6 +510,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             }
         });
         let mut effort = None;
+        let off = request.reasoning.is_some_and(|r| r.off());
         match thinks {
             Some(reasoning) if adaptive => {
                 o.object("thinking", |o| {
@@ -528,17 +531,20 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                         Some(Effort::Medium) | None => 15_000,
                         Some(Effort::High | Effort::Xhigh | Effort::Max) => 30_000,
                     })
-                    .max(1024);
-                // 要给回答留出位置，加起来又不能超过这些型号的输出上限。
-                if request.max_tokens.is_none() || max_tokens <= budget {
+                    .max(MIN_BUDGET);
+                if request.max_tokens.is_none() {
                     let cap = match context.about.output {
                         0 => models::claude_output(context.model),
                         output => output.into(),
                     };
-                    budget = budget.min(cap.saturating_sub(ANSWER)).max(1024);
-                }
-                if max_tokens <= budget {
-                    max_tokens = budget + ANSWER;
+                    budget = budget.min(cap.saturating_sub(ANSWER)).max(MIN_BUDGET);
+                    if max_tokens <= budget {
+                        max_tokens = budget + ANSWER;
+                    }
+                } else if max_tokens <= budget {
+                    // 上限不动，尽量给回答留 4096。能开思考时至少留 1 个回答 token。
+                    budget = max_tokens.saturating_sub(ANSWER).max(MIN_BUDGET);
+                    context.lose(Field::Reasoning);
                 }
                 o.object("thinking", |o| {
                     o.str("type", "enabled");
@@ -546,13 +552,17 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 });
             }
             // 5 代起多数型号关不掉推理，只能用最低一档。
-            None if request.reasoning.is_some_and(|r| r.off()) && context.about.wire & about::BETWEEN_TOOLS != 0 => {
+            None if off && context.about.wire & about::BETWEEN_TOOLS != 0 => {
                 o.object("thinking", |o| o.str("type", "between_tools"));
             }
-            None if request.reasoning.is_some_and(|r| r.off()) && version.is_some_and(|v| v >= (5, 0)) => {
-                effort = Some(Effort::Low);
+            None if off && (context.about.thinks == about::ALWAYS_THINKING || version.is_some_and(|v| v >= (5, 0))) => {
+                effort = Some(context.floor);
                 context.lose(Field::Reasoning);
             }
+            None if off && (version.is_some() || context.vendor == "deepseek" || context.model_lower.contains("deepseek")) => {
+                o.object("thinking", |o| o.str("type", "disabled"));
+            }
+            None if off => context.lose(Field::Reasoning),
             None => {}
         }
         o.put("max_tokens", max_tokens);
