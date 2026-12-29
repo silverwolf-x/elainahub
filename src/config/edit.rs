@@ -267,10 +267,8 @@ impl Draft {
         let all = entries(self.doc.as_table_mut(), "site")?;
         for mut old in sites {
             let id = number(&old);
-            if let Some(at) = all.iter().position(|now| number(now) == id) {
-                if let Some(now) = all.get_mut(at) {
-                    relink(now, &old);
-                }
+            if let Some(now) = all.iter_mut().find(|now| number(now) == id) {
+                relink(now, &old);
                 continue;
             }
             let groups = old.get("groups").and_then(Item::as_table_like);
