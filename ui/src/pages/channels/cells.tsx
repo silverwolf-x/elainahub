@@ -236,11 +236,11 @@ export function Windows(props: { account: Account; most?: number }) {
     <View class="w-full">
       <Each of={list()} key={(one) => one.label}>
         {(one) => (
-          <View tooltip={tip(`${one().label} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${one().label} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-2">
-            <View class="w-9"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
+          <View tooltip={tip(`${one().label} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${one().label} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-1.5">
+            <View class="w-7"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
             <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={windowTone(one().used)} /></View>
-            <Text class={`w-9 text-right text-xs font-semibold tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
-            <Text class="w-7 text-right text-xs tabular-nums text-muted-foreground">{one().reset > Date.now() ? T.brief(one().reset - Date.now()) : "–"}</Text>
+            <Text class={`w-8 text-right text-xs font-semibold tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
+            <Text class="w-6.5 text-right text-xs tabular-nums text-muted-foreground">{one().reset > Date.now() ? T.brief(one().reset - Date.now()) : "–"}</Text>
           </View>
         )}
       </Each>

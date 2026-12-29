@@ -13,16 +13,18 @@ import { keyOf, test, testAll, testing } from "./test";
 const MANY = 12;
 /** 多于这么多个才有搜索和筛选。 */
 const FEW = 5;
-/** 窄屏一张卡多高：内容 118，上下各空 12，加一条线。 */
-const CARD = 143;
+/** 窄屏一张卡多高：内容 136，上下各空 12，加一条线。 */
+const CARD = 161;
 const LAST = 99999;
 const layout = createLayout("accounts");
 const narrow = () => windowSize().width < 760;
 
 const picked = signal<ReadonlySet<number>>(new Set());
 const toggle = (id: number) => picked.update((set) => { const next = new Set(set); if (!next.delete(id)) next.add(id); return next; });
-/** 正在问优先级的那些账号。 */
+/** 正在问优先级的那些账号，和填的数。 */
 const asking = signal<number[] | null>(null);
+const wanted = signal("");
+const ask = (ids: number[], now = "") => { wanted.set(now); asking.set(ids); };
 const setPriority = (channel: Channel, ids: number[], priority: number) => {
   const moving = channel.accounts.filter((one) => ids.includes(one.id) && one.priority !== priority);
   if (moving.length) void save(moving.map((one) => ({ channel: channel.id, account: one.id, name: "priority", value: priority })), t("channels.priority_saved"));
@@ -34,9 +36,10 @@ const each = (name: string, list: Account[], action: (one: Account) => Parameter
   const bad = got.filter((one) => one.status === "rejected");
   toast(bad.length ? { text: t("channels.some_failed", { n: bad.length, why: why((bad[0] as PromiseRejectedResult).reason) }), tone: "red" } : done);
 });
+/** 从好到坏，排序也用这个先后。 */
 const STATES = [
-  { value: "ok", get text() { return t("channels.st_ok"); } }, { value: "wait", get text() { return t("channels.st_limited"); } },
-  { value: "bad", get text() { return t("channels.st_bad"); } }, { value: "off", get text() { return t("common.disabled"); } },
+  { value: "ok", get text() { return t("channels.st_ok"); } }, { value: "off", get text() { return t("common.disabled"); } }, { value: "wait", get text() { return t("channels.st_limited"); } },
+  { value: "bad", get text() { return t("channels.st_bad"); } },
 ];
 
 /** 名字，下面是备注或邮箱。 */
@@ -116,35 +119,35 @@ export function Accounts(props: { channel: Channel }) {
   effect(() => { const now = new Set(shown().map((one) => one.id)); if ([...picked()].some((id) => !now.has(id))) picked.set(new Set([...picked()].filter((id) => now.has(id)))); });
   const every = () => shown().length > 0 && shown().every((one) => picked().has(one.id));
   const step = (one: Account, by: number) => setPriority(props.channel, [one.id], one.priority + by);
-  /** 列和先后照 sub2api 的账号表：名称、类型、并发、状态、调度开关、用量窗口、优先级，操作在最后。 */
+  /** 列和先后照 sub2api 的账号表：名称、类型、并发、状态、调度开关、用量窗口、优先级，操作在最后。默认的列加起来 958 以内，窗口 1200 宽时不横着滚，中英文都是。 */
   const columns: Column<Account>[] = [
     { key: "pick", get title() { return t("common.select_every"); }, width: 40, share: 0, whole: true, cell: (row) => <Pick account={row()} />,
       head: () => <Checkbox label={t("common.select_every")} on={every()} some={!every() && picked().size > 0} onChange={() => picked.set(every() ? new Set() : new Set(shown().map((one) => one.id)))} /> },
-    { key: "name", get title() { return t("common.name"); }, width: 164, share: 2, whole: true, sort: T.accountName, cell: (row) => <Name account={row()} channel={props.channel} /> },
-    { key: "kind", get title() { return t("channels.kind"); }, width: 116, whole: true, sort: (one) => T.KIND[one.kind] + one.plan, cell: (row) => <Kind account={row()} /> },
-    { key: "load", get title() { return t("channels.concurrency_short"); }, get note() { return t("channels.concurrency_note"); }, width: 66, whole: true, sort: (one) => one.inflight, cell: (row) => <Load account={row()} /> },
-    { key: "state", get title() { return t("common.status"); }, width: 112, whole: true, sort: (one) => STATES.findIndex((state) => state.value === kindOf(one)), cell: (row) => <State account={row()} /> },
-    { key: "on", get title() { return t("common.enable"); }, width: 54, share: 0, whole: true, cell: (row) => <Enable channel={props.channel} account={row()} /> },
-    { key: "usage", get title() { return t("common.quota"); }, get note() { return t("channels.quota_note"); }, width: 176, whole: true, sort: (one) => Math.max(0, ...one.windows.map((window) => window.used_permille)) || null, cell: (row) => <Usage account={row()} /> },
-    { key: "priority", get title() { return t("common.priority"); }, get note() { return t("channels.priority_help"); }, width: 88, share: 0, whole: true, sort: (one) => one.priority,
+    { key: "name", get title() { return t("common.name"); }, get width() { return T.wide(156, 140); }, share: 2, whole: true, sort: T.accountName, cell: (row) => <Name account={row()} channel={props.channel} /> },
+    { key: "kind", get title() { return t("channels.kind"); }, get width() { return T.wide(116, 122); }, whole: true, sort: (one) => T.KIND[one.kind] + one.plan, cell: (row) => <Kind account={row()} /> },
+    { key: "load", get title() { return t("channels.concurrency_short"); }, get note() { return t("channels.concurrency_note"); }, width: 64, whole: true, asc: false, sort: (one) => one.inflight, cell: (row) => <Load account={row()} /> },
+    { key: "state", get title() { return t("common.status"); }, get width() { return T.wide(108, 128); }, whole: true, asc: false, sort: (one) => STATES.findIndex((state) => state.value === kindOf(one)), cell: (row) => <State account={row()} /> },
+    { key: "on", get title() { return t("common.enable"); }, width: 50, share: 0, whole: true, cell: (row) => <Enable channel={props.channel} account={row()} /> },
+    { key: "usage", get title() { return t("common.quota"); }, get note() { return t("channels.quota_note"); }, get width() { return T.wide(150, 144); }, whole: true, get hidden() { return !list().some((one) => one.windows.length || one.balance); }, asc: false, sort: (one) => Math.max(0, ...one.windows.map((window) => window.used_permille)) || null, cell: (row) => <Usage account={row()} /> },
+    { key: "priority", get title() { return t("common.priority"); }, get note() { return t("channels.priority_help"); }, width: 84, share: 0, whole: true, sort: (one) => one.priority,
       cell: (row) => (
         <View class="-ml-1.5 flex-row items-center">
           <IconButton icon="up" label={t("channels.priority_up")} disabled={row().priority <= 0} onPress={() => step(row(), -1)} />
-          <Tap label={t("channels.set_priority")} onPress={() => asking.set([row().id])}><Text class="min-w-5 text-center text-sm tabular-nums text-foreground">{String(row().priority)}</Text></Tap>
+          <Tap label={t("channels.set_priority")} onPress={() => ask([row().id], String(row().priority))}><Text class="min-w-5 text-center text-sm tabular-nums text-foreground">{String(row().priority)}</Text></Tap>
           <IconButton icon="down" label={t("channels.priority_down")} disabled={row().priority >= LAST} onPress={() => step(row(), 1)} />
         </View>
       ) },
-    { key: "today", get title() { return t("common.today"); }, width: 68, whole: true, align: "end", sort: (one) => spent(one)?.cost_usd, cell: (row) => <Today usd={spent(row())?.cost_usd} n={spent(row())?.requests} query={{ account: String(row().id) }} /> },
+    { key: "today", get title() { return t("common.today"); }, width: 64, whole: true, align: "end", sort: (one) => spent(one)?.cost_usd, cell: (row) => <Today usd={spent(row())?.cost_usd} n={spent(row())?.requests} query={{ account: String(row().id) }} /> },
     { key: "recent", get title() { return t("channels.recent_short"); }, width: 92, hidden: true, whole: true, cell: (row) => <Recent list={row().recent} query={{ account: String(row().id) }} /> },
-    { key: "used", get title() { return t("channels.last_used"); }, width: 92, hidden: true, whole: true, sort: (one) => -one.last_used_ms, cell: (row) => <Label tone="muted" text={row().last_used_ms > 0 ? T.ago(row().last_used_ms) : t("channels.never_used")} /> },
+    { key: "used", get title() { return t("channels.last_used"); }, width: 92, hidden: true, whole: true, asc: false, sort: (one) => one.last_used_ms, cell: (row) => <Label tone="muted" text={row().last_used_ms > 0 ? T.ago(row().last_used_ms) : t("channels.never_used")} /> },
     { key: "proxy", get title() { return t("channels.proxy"); }, width: 120, hidden: true, whole: true, cell: (row) => <Label mono tone="muted" text={row().proxy || "–"} /> },
-    { key: "act", get title() { return t("channels.actions"); }, width: 116, share: 0, whole: true, align: "end", cell: (row) => <Actions channel={props.channel} account={row()} /> },
+    { key: "act", get title() { return t("channels.actions"); }, get width() { return T.wide(126, 118); }, share: 0, whole: true, align: "end", cell: (row) => <Actions channel={props.channel} account={row()} /> },
   ];
   const card = (row: () => Account) => (
-    <View class="h-29.5 gap-1.5">
+    <View class="h-34 gap-1.5">
       <View class="h-10 flex-row items-center gap-3"><Pick account={row()} /><View class="min-w-0 flex-1"><Name account={row()} channel={props.channel} /></View><Actions channel={props.channel} account={row()} /><Enable channel={props.channel} account={row()} /></View>
       <View class="h-10 flex-row gap-4 pl-7"><View class="min-w-0 flex-1"><State account={row()} /></View><Load account={row()} /><Today usd={spent(row())?.cost_usd} n={spent(row())?.requests} query={{ account: String(row().id) }} /></View>
-      <View class="pl-7"><Usage account={row()} most={1} /></View>
+      <View class="pl-7"><Usage account={row()} most={2} /></View>
     </View>
   );
   /** 有第三个窗口时行要高一点。 */
@@ -176,25 +179,24 @@ export function Accounts(props: { channel: Channel }) {
 
 /** 勾了账号以后的操作条，和问优先级的对话框。放在滚动区外面。 */
 export function AccountBatch(props: { channel: Channel }) {
-  const text = signal("");
   const chosen = () => props.channel.accounts.filter((one) => picked().has(one.id));
   const all = (value: boolean) => void save(chosen().map((one) => ({ channel: props.channel.id, account: one.id, name: "enabled", value })), t("channels.batch_accounts", { n: picked().size }));
-  const good = () => /^\d{1,5}$/.test(text().trim());
-  const close = () => { asking.set(null); text.set(""); };
-  const apply = () => { const ids = asking(); if (!ids || !good()) return; setPriority(props.channel, ids, Number(text().trim())); close(); };
+  const good = () => /^\d{1,5}$/.test(wanted().trim());
+  const close = () => asking.set(null);
+  const apply = () => { const ids = asking(); if (!ids || !good()) return; setPriority(props.channel, ids, Number(wanted().trim())); close(); };
   return (
     <>
       <FloatBar n={picked().size} onClear={() => picked.set(new Set())}>
         <Button variant="ghost" icon="power" text={t("common.enable")} onPress={() => all(true)} />
         <Button variant="ghost" icon="pause" text={t("common.disable")} onPress={() => all(false)} />
-        <Button variant="ghost" icon="priority" text={t("common.priority")} onPress={() => asking.set([...picked()])} />
+        <Button variant="ghost" icon="priority" text={t("common.priority")} onPress={() => ask([...picked()])} />
         <If when={chosen().some(recoverable)}><Button variant="ghost" icon="undo" text={t("channels.retry_now")} busy={busy().reset} onPress={() => void each("reset", chosen().filter(recoverable), () => "reset", t("channels.usable_again"))} /></If>
         <If when={chosen().some(signedIn)}><Button variant="ghost" icon="refresh" text={t("channels.refresh_token")} busy={busy().refresh} onPress={() => void each("refresh", chosen().filter(signedIn), () => "refresh", t("channels.token_refreshed"))} /></If>
         <Button variant="ghost" icon="test" text={t("common.test")} tip={t("channels.test_many_tip")} busy={busy().test_accounts} onPress={() => void run("test_accounts", () => testAll(chosen().map((account) => ({ channel: props.channel, account }))))} />
         <Button variant="ghost" icon="trash" text={t("common.delete")} onPress={() => removeAccounts(props.channel.id, chosen().map((one) => ({ id: one.id, name: T.accountName(one) })))} />
       </FloatBar>
       <Dialog open={!!asking()} onClose={close} title={t("channels.set_priority")} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("channels.apply")} variant="primary" disabled={!good()} onPress={apply} /></>}>
-        <Field label={t("common.priority")} help={t("channels.priority_help")}><TextField number label={t("common.priority")} value={text()} onChange={text.set} onSubmit={apply} /></Field>
+        <Field label={t("common.priority")} help={t("channels.priority_help")}><TextField number label={t("common.priority")} value={wanted()} onChange={wanted.set} onSubmit={apply} /></Field>
       </Dialog>
     </>
   );

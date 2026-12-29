@@ -25,6 +25,8 @@ export interface Column<T> {
   align?: "start" | "end";
   /** 能按这列排序。true 是由外面排；给函数就在这里排，没有值的排最后。 */
   sort?: true | ((row: T) => string | number | null | undefined);
+  /** 第一次点从小到大还是从大到小。不给就是：数字和由外面排的从大到小，名字从小到大。 */
+  asc?: boolean;
   /** 数字列：靠右，小数点对齐。 */
   amount?: { kind: AmountKind; value: (row: T) => number | null | undefined; digits?: number; tone?: Tone<T>; strong?: boolean };
   /** 自己画表头，比如全选框。 */
@@ -51,9 +53,9 @@ type Tone<T> = (row: T) => Parameters<typeof Amount>[0]["tone"];
 export interface Sort { key: string; asc: boolean }
 
 const isEnd = <T,>(one: Column<T>) => (one.align ?? (one.amount ? "end" : "start")) === "end";
-/** 点一下按这列排，再点反过来，第三下回到原来的。数字和由外面排的先从大到小，名字先从小到大。 */
+/** 点一下按这列排，再点反过来，第三下回到原来的。 */
 function nextSort<T>(now: Sort | null, column: Column<T>): Sort | null {
-  const asc = typeof column.sort === "function" && !isEnd(column);
+  const asc = column.asc ?? (typeof column.sort === "function" && !isEnd(column));
   return now?.key !== column.key ? { key: column.key, asc } : now.asc === asc ? { key: column.key, asc: !asc } : null;
 }
 

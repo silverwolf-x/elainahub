@@ -472,7 +472,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
 
 /// Anthropic 的档位名和 OpenAI 的不是一回事。
 pub fn write_tier(o: &mut Object<'_>, tier: &str, context: &mut Context<'_>) {
-    if context.client == elaina_plugin::protocol::MESSAGES {
+    // Messages 客户端只有要快速模式时这里是 `priority`，它自己的档位名和 OpenAI 的对不上。
+    if context.client == elaina_plugin::protocol::MESSAGES && tier != "priority" {
         context.lose(Field::Tier);
     } else {
         o.str("service_tier", tier);

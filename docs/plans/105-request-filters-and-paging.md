@@ -64,7 +64,7 @@
 | 传输方式 | WS 紫，流式蓝，非流式灰，都是药丸 |
 | 接口 | 四种接口各一色，不变；换了接口时写"→ Responses"，用那种接口的颜色 |
 | 推理强度 | 单独一列，从冷到暖：minimal、low 青，medium 琥珀，high 橙，xhigh 玫红，max 品红，none 灰。浅色深色对比度都在 4.5 以上 |
-| 服务层级 | 写在模型名下面：Fast、Ultrafast 黄，Flex 灰；要了 Fast 却按标准跑的写“Fast → 标准”，灰 |
+| 服务层级 | 写在模型名下面，照原文（priority、fast、ultrafast、flex），上游回报的为准；和请求的不一样写“请求的 → 实际的”；标准档和 flex 灰，其余黄 |
 | 费用 | 黑；未定价是黄药丸 |
 | 上游模型和请求的不一样 | 第二行黄 |
 | 输入、输出、模型、渠道、账号、时间、总耗时 | 黑或灰 |
@@ -132,7 +132,18 @@
 
 默认的列从左到右：时间、会话、渠道、模型、推理强度、接口格式、Token、费用、首字延迟、总耗时。首字在总耗时前面，会话默认显示。
 
-服务层级不单开列：绝大多数请求是标准的，标准不写。cc-switch 跟在模型名后面，CCH 写在费用旁边，都没有单开列。OpenAI 的 `priority` 2026 年 7 月改名 Fast，按 Fast 写；Anthropic 的 `priority` 是预购容量，照原文写，它的快速模式是 `speed: "fast"`，网关以前不记请求里的这个字段，这次补上。
+服务层级不单开列：绝大多数请求是标准的，标准不写。cc-switch 跟在模型名后面，CCH 写在费用旁边，都没有单开列。层级一律照上游原文，不改名、不改大小写、不按厂商换叫法。Anthropic 的快速模式是 `speed: "fast"`。
+
+Claude 快速模式（出处：https://platform.claude.com/docs/en/build-with-claude/fast-mode 和 https://platform.claude.com/docs/en/about-claude/pricing 的 Fast mode pricing，2026-12-29 查）：
+
+- 请求字段 `speed: "fast"`；响应 `usage.speed` 是 `fast` 或 `standard`。
+- Claude API 上支持 Fable 5.2、Mythos 5.2、Opus 5.5，Opus 5 是研究预览且要 `anthropic-beta: fast-mode-2026-02-01`。Opus 5.6 只在 Google Cloud 上有。
+- 价格：Fable/Mythos 5.2 输入 16 输出 80，Opus 5.5/5.6 8/40，Opus 5 10/50（美元每百万 token），缓存倍率叠加在快速价上。
+- 超快速限流回 429 或容量不足回 529，不支持的型号报错；快慢两档不共享缓存。
+
+协议转换：`speed: "fast"` 和 `service_tier: "priority"` 互换。CLIProxyAPI（两个方向）、agentgateway（两个方向）、sub2api（Claude 到 OpenAI）都这么做。和共识不同：转到 Claude 时只给 Opus 5.5、Fable 5.2、Mythos 5.2 写 `speed`，别的型号会报错或要 beta 头，网关不补头。
+
+已知限制：价表没有该层级时按标准价算，只在费用明细里用黄字说明，列表里看不出；快速档的 429 按普通 429 处理。
 
 模型页的缓存价也是一列，上面读取，下面写入，sub2api 这样做。
 
@@ -178,4 +189,4 @@ N 是时间范围内的请求数，p 是页码，s 是每页条数。
 11. 请求、渠道、模型三页表头和每一行对齐到同一个像素；任何两列内容之间的最大空白 1440、1920 不超过 240，2560 不超过 320（内容只有这么多，等分后仍有这么宽）。1200 宽不横着滚。
 12. 桌面宽度没有"更多"。九个筛选各选一次再去掉，条数对；点表格里的一格，表格不上下跳。
 13. 请求页只有一列 Token，三个数各自能排序，数字和抽屉里的一样；模型页只有一列缓存价。
-14. Fast、Ultrafast、Flex、要了 Fast 按标准跑的各发一条，模型名下面写的都对；OpenAI 和 Anthropic 各一条 Fast。
+14. priority、ultrafast、flex、要了 fast 按标准跑的各发一条，模型名下面都是原文；OpenAI 和 Anthropic 各一条 fast，Claude 再加一条要了 fast 回 standard 的。
