@@ -867,7 +867,7 @@ fn mend(
     made.extend(&placed.made);
 
     // 挪空的渠道删掉；还有模型指着的删不得，留着并说出来。
-    let mut kept = Vec::new();
+    let (mut removed, mut kept) = (Vec::new(), Vec::new());
     for (channel, count) in left {
         let Some(channel) = config.channel(channel) else { continue };
         if channel.accounts.len() > count || placed.channels.contains(&channel.id) || moved.iter().any(|one| groups.get(one["to"].as_str().unwrap_or_default()) == Some(&channel.id)) {
@@ -878,6 +878,7 @@ fn mend(
         } else {
             draft.set(&["upstream", &channel.id.to_string()], &Value::Null)?;
             groups.retain(|_, at| *at != channel.id);
+            removed.push(channel.name.to_string());
         }
     }
 
@@ -936,7 +937,7 @@ fn mend(
     draft.arrange(id, &made)?;
     let added: Vec<Value> = placed.added.into_iter().map(|(name, group)| json!({ "name": name, "group": group })).collect();
     Ok(json!({
-        "added": added, "moved": moved, "kept": kept, "restored": on, "restored_groups": groups_on,
+        "added": added, "moved": moved, "removed": removed, "kept": kept, "restored": on, "restored_groups": groups_on,
         "groups": groups_off, "accounts": off, "ratios": changed,
     }))
 }

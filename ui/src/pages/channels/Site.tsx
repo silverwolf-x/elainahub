@@ -52,14 +52,15 @@ function reasons(list: Skipped[]) {
 function changed(got: Synced) {
   const account = (one: { id: number; label: string }) => T.accountName(accountById().get(one.id)?.account ?? one);
   const done = [
-  got.added.length && t("channels.site_added", { names: T.list(got.added.map((one) => `${one.group} · ${one.name}`)) }),
-  got.moved.length && t("channels.site_moved", { list: T.list(got.moved.map((one) => `${account(one)} ${one.from} → ${one.to}`)) }),
-  got.restored_groups.length && t("channels.site_groups_on", { names: T.list(got.restored_groups) }),
-  got.restored.length && t("channels.site_keys_on", { names: T.list(got.restored.map((one) => `${one.channel} · ${account(one)}`)) }),
-  got.ratios.length && t("channels.site_ratios", { list: T.list(got.ratios.map((one) => `${one.group} ${ratioText(one.from)} → ${ratioText(one.to)}`)) }),
-  got.groups.length && t("channels.site_groups_off", { names: T.list(got.groups) }),
-  got.accounts.length && t("channels.site_keys_off", { names: T.list(got.accounts.map((one) => `${one.channel} · ${account(one)}`)) }),
-].filter(Boolean);
+    got.added.length && t("channels.site_added", { names: T.list(got.added.map((one) => `${one.group} · ${one.name}`)) }),
+    got.moved.length && t("channels.site_moved", { list: T.list(got.moved.map((one) => `${account(one)} ${one.from} → ${one.to}`)) }),
+    got.restored_groups.length && t("channels.site_groups_on", { names: T.list(got.restored_groups) }),
+    got.restored.length && t("channels.site_keys_on", { names: T.list(got.restored.map((one) => `${one.channel} · ${account(one)}`)) }),
+    got.removed.length && t("channels.site_removed", { names: T.list(got.removed) }),
+    got.ratios.length && t("channels.site_ratios", { list: T.list(got.ratios.map((one) => `${one.group} ${ratioText(one.from)} → ${ratioText(one.to)}`)) }),
+    got.groups.length && t("channels.site_groups_off", { names: T.list(got.groups) }),
+    got.accounts.length && t("channels.site_keys_off", { names: T.list(got.accounts.map((one) => `${one.channel} · ${account(one)}`)) }),
+  ].filter(Boolean);
   return [
     done.length ? done.join("\n") : t("channels.site_same"),
     got.kept.length && t("channels.site_kept", { names: T.list(got.kept) }),
