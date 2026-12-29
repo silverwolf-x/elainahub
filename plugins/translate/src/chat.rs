@@ -729,6 +729,7 @@ pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
     let error = data.get("error")?;
     let nested = || error.at(&["error", "message"]).and_then(Node::text).or_else(|| error.str("msg"));
     let told = error.text().or_else(|| error.str("message")).or_else(nested);
+    let told = told.or_else(|| data.at(&["errors", "message"]).and_then(Node::text));
     Some(told.unwrap_or("The upstream reported an error without a reason"))
 }
 
@@ -935,13 +936,15 @@ pub struct Client {
     usage_chunk: bool,
     calls: i32,
     images: u32,
+    /// 下一个调用的思考签名。
+    sign: Option<String>,
     /// 正在写的是自定义工具。
     custom: bool,
 }
 
 impl Client {
     pub fn new(ids: Ids, usage_chunk: bool) -> Client {
-        Client { ids, head: String::new(), tier: String::new(), usage_chunk, calls: -1, images: 0, custom: false }
+        Client { ids, head: String::new(), tier: String::new(), usage_chunk, calls: -1, images: 0, sign: None, custom: false }
     }
 
     fn chunk(&self, finish: Option<&str>, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
@@ -991,6 +994,10 @@ fn write_call(o: &mut Object<'_>, name: &str, args: &str, custom: bool) {
         o.str("name", name);
         o.str(key, args);
     });
+}
+
+fn write_sign(o: &mut Object<'_>, seal: &str) {
+    o.object("extra_content", |o| o.object("google", |o| o.str("thought_signature", seal)));
 }
 
 fn write_cite(o: &mut Object<'_>, cite: &Cite) {
@@ -1055,11 +1062,19 @@ impl Write for Client {
     /// Chat 没有放签名的地方。
     fn seal(&mut self, _seal: Option<&str>, _out: &mut String) {}
 
+    fn sign(&mut self, seal: &str) {
+        self.sign = Some(seal.to_owned());
+    }
+
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, out: &mut String) {
         self.calls += 1;
+        let sign = self.sign.take();
         let id = self.ids.or_new(id, "call_");
         self.custom = origin.is_some_and(|n| n.form == Form::Custom);
         self.tool(out, |o| {
+            if let Some(seal) = &sign {
+                write_sign(o, seal);
+            }
             o.str("id", &id);
             write_call(o, origin.map_or(name, |n| &n.name), "", self.custom);
         });
@@ -1150,6 +1165,9 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                         o.list("tool_calls", |l| {
                             for (id, name, args, custom) in &calls {
                                 l.object(|o| {
+                                    if let Some((_, seal)) = answer.signs.iter().find(|(of, _)| of == *id) {
+                                        write_sign(o, seal);
+                                    }
                                     o.str("id", id);
                                     write_call(o, name, args, *custom);
                                 });

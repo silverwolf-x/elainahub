@@ -167,7 +167,17 @@ const CODES: [&str; 8] = [
     "/code",
     "/type",
 ];
-const MESSAGES: [&str; 6] = ["/error/message", "/response/error/message", "/message", "/error", "/detail", "/msg"];
+const MESSAGES: [&str; 9] = [
+    "/error/message",
+    "/error/error/message",
+    "/errors/message",
+    "/errors/0/message",
+    "/response/error/message",
+    "/message",
+    "/error",
+    "/detail",
+    "/msg",
+];
 
 fn strings<'a>(json: &'a Value, at: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
     at.iter().filter_map(|p| json.pointer(p)?.as_str())

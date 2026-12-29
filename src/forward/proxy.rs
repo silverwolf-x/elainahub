@@ -337,16 +337,26 @@ fn only_off(snapshot: &Snapshot, model: &str) -> bool {
 
 /// 网关自己拒绝这个请求。
 fn reject(log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
-    refused(log, status, say, None)
+    refused(log, status, say, None, None)
 }
 
-fn refused(mut log: Log, status: StatusCode, say: impl Into<Said>, code: Option<String>) -> Response<Body> {
+/// `marker` 是给 Claude Code 认的拒绝原因，只写给 Messages 客户端。
+fn refused(
+    mut log: Log,
+    status: StatusCode,
+    say: impl Into<Said>,
+    code: Option<String>,
+    marker: Option<&str>,
+) -> Response<Body> {
     log.keep_request();
     let code = code.map(|c| log.masked(c));
     let say = say.into();
     let message = say.text(&log.language());
-    let message = log.masked(message);
+    let mut message = log.masked(message);
     let record = log.record();
+    if let Some(marker) = marker.filter(|_| record.req.protocol == Protocol::Messages) {
+        message = format!("capability_rejected: {marker} {message}");
+    }
     record.status = status.as_u16();
     record.outcome = outcome::ERROR;
     record.error = Some(say);
@@ -1490,8 +1500,14 @@ impl Flow<'_> {
             let code = serde_json::from_slice::<serde_json::Value>(&answer.error).ok().and_then(|body| {
                 body.get("error").unwrap_or(&body).get("code")?.as_str().map(str::to_owned)
             });
+            let said = rules::message(&answer.error).unwrap_or_default();
             self.log.record().error_body = answer.error;
-            let mut response = refused(self.log, status, message, code);
+            let marker = elaina_plugin::rejected(code.as_deref().unwrap_or_default(), &said);
+            let code = match marker {
+                Some("prompt_too_long") => Some("context_length_exceeded".to_owned()),
+                _ => code,
+            };
+            let mut response = refused(self.log, status, message, code, marker);
             if let Some(after) = answer.head.headers.remove(RETRY_AFTER) {
                 response.headers_mut().insert(RETRY_AFTER, after);
             }

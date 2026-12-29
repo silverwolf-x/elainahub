@@ -59,6 +59,8 @@ pub trait Writer: Send {
     fn thinking(&mut self, text: &str, out: &mut String);
     /// 一张图，data URL 或网址。只有放得下它的客户端协议才会收到，见 `Flow::image`。
     fn image(&mut self, _url: &str, _out: &mut String) {}
+    /// 下一个工具调用的 Gemini 思考签名。只有 Chat 客户端放得下。
+    fn sign(&mut self, _seal: &str) {}
     /// 正文引用的网址。
     fn cite(&mut self, _cite: &Cite, _out: &mut String) {}
     /// 推理块结束，带着给客户端的签名。
@@ -318,6 +320,13 @@ impl Flow {
         }
         self.start("", "");
         let thought = self.thought.take();
+        // Chat 客户端照 Gemini 的 OpenAI 兼容写法，签名挂在工具调用的 `extra_content` 上（同 AxonHub）。
+        if self.client == protocol::CHAT
+            && !redacted
+            && of.unwrap_or(&self.vendor) == signature::vendor_of(protocol::GEMINI)
+        {
+            self.writer.sign(value);
+        }
         let text = thought.as_deref().unwrap_or_default();
         let sealed = self
             .keep_seals
@@ -497,7 +506,17 @@ impl Flow {
     /// 用客户端协议的错误事件收尾，不补假的结束。
     pub fn fail(&mut self, message: &str) {
         if !std::mem::replace(&mut self.finished, true) {
-            self.writer.error(message, &self.code, &mut self.out);
+            let mut message = Cow::Borrowed(message);
+            if let Some(marker) = elaina_plugin::rejected(&self.code, &message) {
+                if marker == "prompt_too_long" {
+                    "context_length_exceeded".clone_into(&mut self.code);
+                }
+                // Claude Code 靠这个固定标记决定压缩或去掉旧推理重试。
+                if self.client == protocol::MESSAGES {
+                    message = format!("capability_rejected: {marker} {message}").into();
+                }
+            }
+            self.writer.error(&message, &self.code, &mut self.out);
         }
     }
 }
@@ -541,6 +560,8 @@ pub struct Answer {
     pub usage: Usage,
     pub tier: String,
     pub cites: Vec<Cite>,
+    /// 调用编号和它的 Gemini 思考签名。
+    pub signs: Vec<(String, String)>,
 }
 
 /// 非流式：先攒着，结束时一次写出。
@@ -549,11 +570,12 @@ pub struct Collector {
     write: fn(&Answer, &mut Ids, &mut String),
     ids: Ids,
     fresh: bool,
+    sign: Option<String>,
 }
 
 impl Collector {
     pub fn new(ids: Ids, write: fn(&Answer, &mut Ids, &mut String)) -> Collector {
-        Collector { answer: Answer::default(), write, ids, fresh: true }
+        Collector { answer: Answer::default(), write, ids, fresh: true, sign: None }
     }
 }
 
@@ -578,6 +600,10 @@ impl Writer for Collector {
         self.answer.pieces.push(Piece::Image(url.to_owned()));
     }
 
+    fn sign(&mut self, seal: &str) {
+        self.sign = Some(seal.to_owned());
+    }
+
     fn cite(&mut self, cite: &Cite, _out: &mut String) {
         self.answer.cites.push(cite.clone());
     }
@@ -600,8 +626,12 @@ impl Writer for Collector {
     }
 
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, _out: &mut String) {
+        let id = self.ids.or_new(id, "call_");
+        if let Some(seal) = self.sign.take() {
+            self.answer.signs.push((id.clone(), seal));
+        }
         self.answer.pieces.push(Piece::Call {
-            id: self.ids.or_new(id, "call_"),
+            id,
             name: origin.map_or(name, |n| &n.name).to_owned(),
             namespace: origin.and_then(|n| n.namespace.clone()),
             form: origin.map_or(Form::Function, |n| n.form),

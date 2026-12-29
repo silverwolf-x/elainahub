@@ -488,6 +488,29 @@ pub struct About {
     pub wire: u8,
 }
 
+/// 上游的拒绝能不能对上 Claude Code 认的固定标记
+/// （code.claude.com/docs/en/llm-gateway-protocol 的 Automatic retry and error forwarding）。
+/// 主程序改写报错和转换插件写流内报错共用这一份。时间 O(正文长度)。
+pub fn rejected(code: &str, message: &str) -> Option<&'static str> {
+    let text = message.to_ascii_lowercase();
+    let says = |any: &[&str]| any.iter().any(|p| text.contains(p));
+    let long = [
+        "context_length_exceeded",
+        "prompt is too long",
+        "maximum context length",
+        "exceeds the context window",
+        "input is too long",
+        "input token count exceeds",
+        "exceeded model token limit",
+        "prompt exceeds max length",
+    ];
+    if code == "context_length_exceeded" || says(&long) {
+        return Some("prompt_too_long");
+    }
+    let signature = says(&["signature"]) && says(&["thinking", "thought"]) || says(&["bound to a different conversation"]);
+    signature.then_some("thinking_signature")
+}
+
 pub mod about {
     /// 不收 temperature 这类采样参数。
     pub const NO_SAMPLING: u8 = 1;
