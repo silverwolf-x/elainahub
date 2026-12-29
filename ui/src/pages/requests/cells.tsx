@@ -1,9 +1,8 @@
 import { t } from "nsh/i18n";
-import { type JSX, View, windowSize } from "nsh";
+import { type JSX, untracked, View, windowSize } from "nsh";
 import { inputOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, Pills, type PillSpec, protocolPill, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
-import { SIZE } from "../../ui/tokens";
+import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
 import { type Kind, open, opened, query, toggle } from "./state";
 
 export function speedOf(row: Row) {
@@ -51,41 +50,14 @@ export function Cached(props: { kind: "read" | "write"; text: string; note?: str
   const name = () => [t(props.kind === "read" ? "common.cache_read" : "common.cache_write"), props.note].filter(Boolean).join("\n");
   return <View accessibilityLabel={name()} tooltip={tip(name())} class="shrink-0 flex-row items-center gap-0.5"><Icon name={props.kind === "read" ? "cache" : "cacheWrite"} size="sm" tone={props.kind === "read" ? "blue" : "yellow"} /><Label size="xs" tone="muted" text={props.text} /></View>;
 }
-/** 三格等宽，数字靠右，上下两行对齐。 */
-const Slot = (props: { children?: JSX.Element }) => <View class="h-5 min-w-0 flex-row items-center justify-end" style={{ flexGrow: 1, flexBasis: 0 }}>{props.children}</View>;
-/** 大数字：总输入和输出。 */
-const Total = (props: { icon: IconName; tip: string; value: number }) => <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-0.5"><Icon name={props.icon} size="sm" tone="muted" /><Amount flush kind="tokens" value={props.value} /></View>;
-/** 六个数：左两格是输入组，右一格是输出组。上面总输入、命中率、输出，下面是各自的细分：缓存读、缓存写、推理。没有的那格空着。 */
-function Usage(props: { row: Row }) {
-  const usage = () => props.row.usage;
-  const size = () => `${Math.ceil((props.row.bytes ?? 0) / 1024)} KB`;
-  const received = () => !!(props.row.flying && props.row.bytes);
-  const hitTip = () => `${t("common.cache_rate")}\n${t("requests.hit_note")}\n${T.bands("cache")}`;
-  return (
-    <If when={used(props.row) || received()} else={<View class="items-end"><View class="h-5 justify-center"><Label tone="faint" text="–" /></View><View class="h-5" /></View>}>
-      <View class="w-full">
-        <View class="flex-row">
-          <Slot><If when={used(props.row)}><Total icon="input" tip={t("requests.input_note")} value={inputOf(usage())} /></If></Slot>
-          <Slot><If when={used(props.row) && inputOf(usage()) ? { rate: rateOf(usage())! } : undefined}>{(hit) => <View accessibilityLabel={hitTip()} tooltip={tip(hitTip())} class="shrink-0"><Amount kind="percent" value={hit().rate} tone={T.level.cache(hit().rate)} /></View>}</If></Slot>
-          <Slot><If when={received()} else={<If when={used(props.row)}><Total icon="output" tip={t("requests.output_note")} value={usage().output} /></If>}><Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} /></If></Slot>
-        </View>
-        <View class="flex-row">
-          <Slot><If when={usage().cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If></Slot>
-          <Slot><If when={usage().cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} note={usage().cache_write_1h ? t("requests.of_1h", { n: T.tokens(usage().cache_write_1h) }) : undefined} />}</If></Slot>
-          <Slot><If when={usage().reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Slot>
-        </View>
-      </View>
-    </If>
-  );
-}
-/** 花了多少，四位小数。没有价格的能点来只看这些。 */
+/** 花了多少，四位小数，用量不全的是黄字。没有价格的能点来只看这些。 */
 const Money = (props: { row: Row }) => (
-  <If when={props.row.cost_state !== "unpriced"} else={<View class={SIZE.pillHangEnd}><Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Pill text={t("common.unpriced")} tone="yellow" /></Tap></View>}>
-    <If when={props.row.cost_state === "partial"} else={<Amount kind="money" digits={4} strong value={props.row.cost_usd} />}>
-      <View accessibilityLabel={t("requests.bill_partial")} tooltip={tip(t("requests.bill_partial"))} class="flex-row items-center gap-0.5"><Icon name="warn" size="sm" tone="yellow" /><Amount kind="money" digits={4} strong tone="yellow" value={props.row.cost_usd} /></View>
-    </If>
+  <If when={props.row.cost_state !== "unpriced"} else={<Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Pill text={t("common.unpriced")} tone="yellow" /></Tap>}>
+    <Amount kind="money" digits={4} strong tone={props.row.cost_state === "partial" ? "yellow" : undefined} value={props.row.cost_usd} />
   </If>
 );
+/** 费用只供参考时才有，悬停说原因。 */
+const Partial = (props: { row: Row }) => <If when={props.row.cost_state === "partial"}><Mini icon="warn" tone="yellow" tip={t("requests.bill_partial")} /></If>;
 /** 上游回的是 JSON 时只拿里面的那句话；不是 JSON 或里面没有话，就是原文。 */
 export function errorText(error: Said | "") {
   const detail = error && error.args?.detail;
@@ -107,62 +79,83 @@ const PLAIN = ["", "auto", "default", "standard", "standard_only"];
 export function tierOf(row: Row): PillSpec | undefined {
   const asked = row.tier ?? "", used = row.tier_used ?? "";
   if (PLAIN.includes(asked) && PLAIN.includes(used)) return undefined;
-  const last = used || asked;
-  const tip = t("common.pair", { name: t("requests.tier"), value: last });
-  return { text: asked && used && asked !== used ? `${asked} → ${used}` : last, tone: PLAIN.includes(last) || last === "flex" ? undefined : "yellow", tip: used ? tip : `${tip}\n${t("requests.tier_unsaid")}` };
+  const last = used || asked, text = asked && used && asked !== used ? `${asked} → ${used}` : last;
+  const tip = t("common.pair", { name: t("requests.tier"), value: text });
+  return { text, tone: PLAIN.includes(last) || last === "flex" ? undefined : "yellow", tip: used ? tip : `${tip}\n${t("requests.tier_unsaid")}` };
+}
+/** 推理强度。发给上游的不一样时写“请求的 → 发出的”，颜色照发出的。 */
+function effortOf(row: Row): PillSpec | undefined {
+  const asked = row.effort ?? "", sent = row.effort_sent ?? "", last = sent || asked;
+  if (!last) return undefined;
+  const text = asked && sent && asked !== sent ? `${asked} → ${sent}` : last;
+  return { ...effortPill(last), text, tip: t("common.pair", { name: t("requests.effort"), value: text }) };
 }
 /** 上游用的名字不一样时才有。 */
 const renamed = (row: Row) => (row.upstream_model !== row.model ? row.upstream_model : "");
+/** 模型名下面那一行的全部内容，一样一行。那一行放不下时，悬停在格子上能看全。 */
+const marks = (row: Row) => [effortOf(row)?.tip, tierOf(row)?.tip, row.compact && compactLine(row), renamed(row) && t("common.pair", { name: t("requests.upstream_name"), value: renamed(row) })].filter(Boolean);
 const channelOf = (row: Row) => row.channel || t("requests.no_channel");
 
-/** 窄于 1440 时几列收窄一些。 */
-const tight = () => windowSize().width < 1440;
-/** 一格一个数字，靠右；相关的小数字在第二行。默认的列加起来 958 以内，窗口 1200 宽时不用横着滚，中英文都是。 */
+/** 会话列默认显不显示。只在打开网页时按窗口宽算一次，拖窗口不变；用户自己开关过的以列设置为准。 */
+const roomy = untracked(windowSize).width >= 1440;
+/** 一列只放一件事，列名就是它的名字；相关的小字在第二行。平常宽度加起来 938 以内（会话另算），窗口 1180 宽时不用横着滚，中英文都是。改宽度前先加一遍。 */
 export const columns: Column<Row>[] = [
-  { key: "time", get title() { return t("requests.time"); }, get width() { return tight() ? 102 : T.wide(108, 116); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
+  { key: "time", get title() { return t("requests.time"); }, get width() { return T.wide(100, 104); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
       <View class="flex-row items-center gap-1.5"><Status row={row()} /><Tries row={row()} /></View>
     ) },
-  { key: "session", get title() { return t("requests.session"); }, get width() { return T.wide(48, 56); }, hint: (row) => (row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id")),
+  { key: "session", get title() { return t("requests.session"); }, width: 52, hidden: !roomy, hint: (row) => (row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id")),
     press: (row) => (row.session ? toggle("session", row.session) : open(row.id)),
     cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} /> },
-  { key: "channel", get title() { return t("common.channel"); }, get width() { return tight() ? T.wide(108, 104) : T.wide(108, 104); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(95, 100); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(156, 138) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
+  { key: "model", get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, get width() { return T.wide(147, 148); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong text={row().model} /></View>,
+    // 有报错只写报错。没有就是：推理强度、服务层级、压缩三个药丸，再是上游模型名。药丸不截断，放不下的整个不画；后面的字才截断。
     second: (row) => (
-      // 药丸的字和模型名对齐，所以比普通的字少缩进 7。“请求的 → 实际的”太长，这一种不缩进。
-      <View class={`w-full min-w-0 flex-row items-center gap-2 overflow-hidden ${tierOf(row())?.text.includes("→") ? SIZE.pillHangStart : tierOf(row()) || row().compact ? "pl-4.75" : "pl-6.5"}`}>
-        <If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If>
-        <If when={row().compact}><View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(row())}`} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></View><If when={row().compact!.after}>{(after) => <Label size="xs" tone="muted" text={`→ ${T.tokens(after())}`} tip={compactLine(row())} />}</If></If>
-        <If when={row().error} else={
+      <If when={row().error} else={
+        <View class="w-full min-w-0 flex-row items-center gap-1.5">
+          <If when={effortOf(row()) || tierOf(row()) || row().compact}>
+            {/* 高度只够一行，放不下的药丸折到看不见的下一行，不会剩半个。 */}
+            <View class="h-4.5 max-w-full shrink-0 flex-row flex-wrap gap-x-1 overflow-hidden">
+              <If when={effortOf(row())}>{(effort) => <Tap label={only("effort", row().effort || "unset", row().effort || t("requests.unset"))} onPress={() => toggle("effort", row().effort || "unset")}><Pill {...effort()} /></Tap>}</If>
+              {/* 这里只写实际的层级，请求的在悬停里。 */}
+              <If when={tierOf(row())}>{(tier) => <Pill {...tier()} text={tier().text.split(" → ").at(-1)!} />}</If>
+              <If when={row().compact}><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(row())}`} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></If>
+            </View>
+          </If>
+          <If when={row().compact?.after}>{(after) => <Label size="xs" tone="muted" text={`→ ${T.tokens(after())}`} tip={compactLine(row())} />}</If>
           <If when={renamed(row())}>{(name) => <Tap label={only("model", name(), name())} onPress={() => toggle("model", name())}><Label size="xs" tone="yellow" text={name()} /></Tap>}</If>
-        }>
-          <View class="min-w-0 shrink flex-row"><Tap label={errorText(row().error)} onPress={() => open(row().id, "tries")}><Label size="xs" tone="red" text={errorText(row().error)} /></Tap></View>
-        </If>
-      </View>
+        </View>
+      }>
+        <Tap label={[errorText(row().error), ...marks(row())].join("\n")} onPress={() => open(row().id, "tries")}><Label size="xs" tone="red" text={errorText(row().error)} /></Tap>
+      </If>
     ) },
-  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, get width() { return T.wide(66, 64); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
-    press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
-    // 发给上游的强度不一样时才写。
-    second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pills list={[{ ...effortPill(sent()), tip: t("requests.effort_sent", { name: sent() }) }]} />}</If> },
-  { key: "protocol", get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, width: 74, pills: (row) => [protocolPill(row.protocol)],
+  { key: "protocol", get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, width: 82, pills: (row) => [protocolPill(row.protocol)],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).tip),
     second: (row) => (
-      <If when={converted(row())}><Pills list={[{ ...protocolPill(row().upstream_protocol!), tip: t("requests.converted", { name: protocolPill(row().upstream_protocol!).tip }) }]} /></If>
+      <If when={converted(row())}><Pill {...protocolPill(row().upstream_protocol!)} tip={t("requests.converted", { name: protocolPill(row().upstream_protocol!).tip })} /></If>
     ) },
+  // 进行中的还不知道是不是 WebSocket，先不写。
+  { key: "transport", get title() { return t("requests.transport"); }, get width() { return T.wide(86, 90); }, pills: (row) => (row.flying ? [] : [transportPill(transportOf(row))]),
+    press: (row) => (row.flying ? open(row.id) : toggle("transport", transportOf(row))), hint: (row) => (row.flying ? t("requests.see_detail") : only("transport", transportOf(row), transportPill(transportOf(row)).text)) },
   { key: "client", get title() { return t("requests.client"); }, width: 124, hidden: true, press: (row) => (row.client ? toggle("client", row.client) : open(row.id)), hint: (row) => (row.client ? only("client", row.client, row.client) : t("requests.see_detail")),
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
   { key: "key", get title() { return t("common.key"); }, width: 112, hidden: true, text: (row) => row.key || row.plugin || "–", press: (row) => (row.key ? toggle("key", row.key) : open(row.id)), hint: (row) => (row.key ? only("key", row.key, row.key) : t("requests.see_detail")) },
-  // 键是 input：整列只能按一样排，按总输入。
-  { key: "input", get title() { return t("common.tokens"); }, get note() { return t("requests.sort_input"); }, get width() { return tight() ? 188 : 196; }, share: 2, align: "end", sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
-    cell: (row) => <Usage row={row()} />, whole: true },
-  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, get icon() { return tight() ? undefined : "cost" as const; }, get width() { return tight() ? 66 : T.wide(74, 76); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
-  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, get icon() { return tight() ? undefined : "firstToken" as const; }, get width() { return tight() ? T.wide(78, 94) : T.wide(82, 94); }, sort: true, align: "end", press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
-    cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={1} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label tone="faint" text="–" /></If>,
-    // 进行中的还不知道是不是 WebSocket，先不写。
-    second: (row) => <If when={!row().flying}><View class={SIZE.pillHangEnd}><Tap label={only("transport", transportOf(row()), transportPill(transportOf(row())).text)} onPress={() => toggle("transport", transportOf(row()))}><Pill {...transportPill(transportOf(row()))} /></Tap></View></If> },
-  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get icon() { return tight() ? undefined : "duration" as const; }, get width() { return tight() ? 72 : 80; }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
+  { key: "input", get title() { return t("common.input"); }, get note() { return t("requests.input_note"); }, width: 64, sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
+    amount: { kind: "tokens", value: (row) => (used(row) ? inputOf(row.usage) : null) },
+    second: (row) => <If when={row().usage.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} note={row().usage.cache_write_1h ? t("requests.of_1h", { n: T.tokens(row().usage.cache_write_1h) }) : undefined} />}</If> },
+  { key: "hit", get title() { return t("requests.hit_rate"); }, get note() { return `${t("common.cache_rate")}\n${t("requests.hit_note")}\n${T.bands("cache")}`; }, get width() { return T.wide(72, 64); }, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
+    amount: { kind: "percent", tone: (row) => T.level.cache(rateOf(row.usage)), value: (row) => rateOf(row.usage) },
+    second: (row) => <If when={row().usage.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If> },
+  { key: "output", get title() { return t("common.output"); }, get note() { return t("requests.output_note"); }, width: 66, align: "end", press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
+    // 进行中的还没有用量，写收到了多少。
+    cell: (row) => <If when={row().flying && row().bytes ? `${Math.ceil(row().bytes! / 1024)} KB` : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(size) => <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />}</If>,
+    second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
+  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, get width() { return T.wide(68, 75); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <Partial row={row()} /> },
+  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, get width() { return T.wide(76, 56); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
+    amount: { kind: "time", digits: 1, tone: (row) => T.level.first(row.ttft_ms), value: (row) => row.ttft_ms } },
+  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get width() { return T.wide(80, 86); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];
@@ -171,7 +164,7 @@ export const columns: Column<Row>[] = [
 export function card(row: () => Row) {
   return (
     <View class="gap-1">
-      <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Money row={row()} /></View>
+      <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Partial row={row()} /><Money row={row()} /></View>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={1} value={row().duration_ms} /></View>
       <If when={row().error} else={
         <If when={used(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-x-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} />}</If>

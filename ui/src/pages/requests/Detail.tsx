@@ -3,7 +3,6 @@ import { computed, effect, type JSX, signal, untracked, View, type ViewRef, wind
 import { type Detail as Full, getRequest, inputOf, rateOf, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, type Protocol, protocolPill, SearchField, Section, Segments, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
-import { SIZE } from "../../ui/tokens";
 import { PluginViews } from "../plugins/Views";
 import { converted, errorText, RESULT, short, speedOf, Status, tierOf, transportOf, used, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, rows } from "./state";
@@ -75,7 +74,7 @@ export function Detail() {
       <If when={row()}>{(row) => (
         <Section title={t("requests.summary_title")} ref={(view) => (places.top = view)}>
           <View class="flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><View class="min-w-0 flex-1 flex-row"><See kind="model" value={row().model} name={row().model}><Label text={row().model} size="base" strong wrap /></See></View><Status row={row()} /></View>
-          <View class={`flex-row flex-wrap items-center gap-1.5 ${SIZE.pillHangStart}`}><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).tip}><Pill {...protocolPill(row().protocol)} /></See><If when={converted(row())}><Label text={t("requests.upstream_uses")} size="xs" tone="muted" /><Pill {...protocolPill(row().upstream_protocol!)} /></If>
+          <View class="flex-row flex-wrap items-center gap-1.5"><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).tip}><Pill {...protocolPill(row().protocol)} /></See><If when={converted(row())}><Label text={t("requests.upstream_uses")} size="xs" tone="muted" /><Pill {...protocolPill(row().upstream_protocol!)} /></If>
             <If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={!row().flying}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If></View>
           <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1"><Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} /><Where one={row()} size="xs" /><If when={row().client}><See kind="client" value={row().client} name={row().client}><Client name={row().client} /></See></If>
             <If when={row().session} else={<If when={!row().flying}><Label size="xs" tone="muted" text={t("requests.no_session")} /></If>}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); change({ session: id() }); }} />}</If></View>
@@ -127,7 +126,7 @@ export function Detail() {
               )}</Each>
               <If when={full().usage.reasoning}><Label size="xs" tone="muted" text={t("requests.of_reasoning", { n: T.count(full().usage.reasoning) })} /></If>
               <If when={rateOf(full().usage) != null}><View class="h-6 flex-row items-center"><Label grow text={t("requests.rate_of", { n: T.count(inputOf(full().usage)) })} /><Label strong tone={T.level.cache(rateOf(full().usage))} text={T.percent(rateOf(full().usage) ?? 0, 1)} /></View></If>
-              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<View class={`shrink-0 ${SIZE.pillHangEnd}`}><Pill text={t("common.unpriced")} tone="yellow" /></View>}><Amount kind="money" digits={4} strong value={full().cost_usd} /></If></View>
+              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<View class="shrink-0"><Pill text={t("common.unpriced")} tone="yellow" /></View>}><Amount kind="money" digits={4} strong value={full().cost_usd} /></If></View>
             </If>
           </Section>
         </>

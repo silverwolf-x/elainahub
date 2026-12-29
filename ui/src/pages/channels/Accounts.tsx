@@ -4,7 +4,6 @@ import { type Account, accountAction, type Channel, say, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, pageWidth, Pill, SearchField, Select, Switch, toast } from "../../ui";
-import { SIZE } from "../../ui/tokens";
 import { accountMenu, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
 import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
@@ -58,7 +57,7 @@ const Kind = (props: { account: Account }) => (
   <View class="w-full min-w-0">
     <View class="h-5 flex-row items-center"><Label text={T.KIND[props.account.kind]} /></View>
     <If when={props.account.plan} else={<If when={props.account.label && props.account.key_tail}><View class="h-5 flex-row items-center"><Label size="xs" mono tone="muted" text={`…${props.account.key_tail}`} /></View></If>}>
-      <View class={`h-5 flex-row items-center gap-1.5 ${SIZE.pillHangStart}`}><Plan account={props.account} /></View>
+      <View class="h-5 flex-row items-center gap-1.5"><Plan account={props.account} /></View>
     </If>
   </View>
 );
