@@ -341,7 +341,7 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 
 ## 19. 管理接口与界面
 
-接口前缀 `/api/`，请求头 `x-elaina-admin` 带管理令牌（每次启动随机生成）。路由全部列在 `src/admin/mod.rs` 的 `dispatch`：状态和配置、站点、渠道和账号、登录、客户端密钥、更新、请求、用量、对比、事实和结论、存储、价格、插件；另有 `/api/live` 实时推送。请求和用量接口的字段见 [plans/91](plans/91-backend-backlog.md)。
+接口前缀 `/api/`，请求头 `x-elaina-admin` 带管理令牌（每次启动随机生成）。路由全部列在 `src/admin/mod.rs` 的 `dispatch`：状态和配置、站点、渠道和账号、登录、客户端密钥、更新、请求、用量、对比、事实和结论、存储、价格、插件；另有 `/api/live` 实时推送。请求和用量接口的字段见 [plans/91](plans/91-backend-backlog.md)，请求的翻页（`offset`、`upto`）和筛选见 [plans/105](plans/105-request-filters-and-paging.md)。
 
 界面是 `ui/` 的 NSH TSX，六页：仪表盘、请求、渠道、模型、插件、设置。托盘打开网页时带一次性访问令牌（60 秒内有效）。见 [plans/93](plans/93-one-ui.md)，托盘面板见 [plans/104](plans/104-tray-panel.md)。
 

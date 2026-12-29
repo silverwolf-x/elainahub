@@ -874,6 +874,28 @@ pub enum RequestSort {
     Ttft,
 }
 
+/// 请求页按结果筛。`Ok` 和 `Error` 合起来是全部。
+#[derive(Clone, Copy, Debug)]
+pub enum ResultFilter {
+    Ok,
+    /// 一切没有成功的，口径同 `RequestTotals::failed`。
+    Error,
+    /// 只要这一种，编号见 `elaina_plugin::outcome`。
+    Only(u8),
+}
+
+/// 请求页按传输方式筛。三种合起来是全部，互不重叠。
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportFilter {
+    /// 最后一次尝试走的是上游 WebSocket。
+    Ws,
+    /// 流式，没走上游 WebSocket。
+    Stream,
+    /// 非流式，没走上游 WebSocket。
+    Sync,
+}
+
 /// 请求页的全部筛选条件，都要满足。`None` 和空的表示不限。
 #[derive(Clone, Default, Debug)]
 pub struct RequestQuery {
@@ -881,16 +903,19 @@ pub struct RequestQuery {
     pub sort: RequestSort,
     /// 从小到大、从旧到新。
     pub asc: bool,
-    /// 上一页最后那条的编号，从它后面接着取。
-    pub after: Option<u64>,
+    /// 跳过前面这么多条。
+    pub offset: u32,
+    /// 只要编号不大于它的，含。翻页时钉住，新来的请求不会把行往后挤。
+    pub upto: Option<u64>,
     pub channel: Option<u32>,
     pub account: Option<u32>,
     /// 客户端程序。
     pub client: Option<String>,
     /// 客户端要的或发给上游的是其中一个就算，要完全一样。
     pub models: Vec<String>,
-    /// 是其中一种就算。编号见 `elaina_plugin::outcome`。
-    pub outcomes: Vec<u8>,
+    pub result: Option<ResultFilter>,
+    /// 回给客户端的状态码，0 是没有回。
+    pub status: Option<u16>,
     /// 谁发的，写法同 `Origin::name`；`external` 是除网关自己发的（probe、hidden、test）外全部。
     pub origin: Option<String>,
     /// 从这个 Unix 毫秒起，含。
@@ -899,7 +924,7 @@ pub struct RequestQuery {
     pub until: Option<i64>,
     /// 客户端用的接口。
     pub protocol: Option<Protocol>,
-    pub stream: Option<bool>,
+    pub transport: Option<TransportFilter>,
     /// 空串是客户端没有写强度的。
     pub effort: Option<String>,
     pub session: Option<u64>,

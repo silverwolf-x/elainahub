@@ -337,7 +337,13 @@ fn failover_stream_usage_and_restart() {
     }
     assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good"));
     let session = check(items);
-    for (path, count) in [(format!("session={session}&model=my-alias"), 1), ("session=1".to_owned(), 0)] {
+    for (path, count) in [
+        (format!("session={session}&model=my-alias"), 1),
+        ("session=1".to_owned(), 0),
+        ("transport=stream&status=200".to_owned(), 1),
+        ("transport=sync".to_owned(), 0),
+        ("status=404".to_owned(), 0),
+    ] {
         let found = api.admin(&gateway, "GET", &format!("/api/requests?{path}"), json!(null));
         assert_eq!(found["items"].as_array().map(Vec::len), Some(count), "{found}");
         let sums = api.admin(&gateway, "GET", &format!("/api/requests/totals?{path}"), json!(null));

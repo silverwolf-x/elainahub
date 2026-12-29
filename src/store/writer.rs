@@ -188,6 +188,8 @@ fn open(path: &Path) -> Result<Db, DbError> {
             tx.run("INSERT INTO meta VALUES ('created_ms', ?1)", &[Value::Int(now_ms())])
         })?;
     }
+    // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
+    db.exec("CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1")?;
     Ok(db)
 }
 
