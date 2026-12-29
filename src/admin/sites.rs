@@ -243,7 +243,13 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
         let (shared, key) = (shared.clone(), first[&at].clone());
         async move { shared.0.models(&shared.1[at], &key).await }
     };
-    let models = each(first.keys().copied().collect(), LOOKS_AT_ONCE, || true, run, |_, _| ()).await?;
+    let mut models = each(first.keys().copied().collect(), LOOKS_AT_ONCE, || true, run, |_, _| ()).await?;
+    // 上游的报错里可能带着用来问的那把密钥。
+    for (at, got) in &mut models {
+        if let Err(why) = got {
+            *why = hidden(app, hide(why.clone()), &first[at]);
+        }
+    }
 
     let groups = &shared.1;
     let config = app.config();
@@ -255,7 +261,7 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
         let empty = Vec::new();
         let (models, why) = match at.and_then(|at| models.get(&at)) {
             None => (&empty, Some(Said::new("site.group_gone"))),
-            Some(Err(why)) => (&empty, Some(hide(why.clone()))),
+            Some(Err(why)) => (&empty, Some(why.clone())),
             Some(Ok(models)) if models.is_empty() => (models, Some(Said::new("site.no_models"))),
             Some(Ok(models)) => (models, None),
         };
@@ -368,8 +374,7 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
     }
     let login = login(&app, &ask)?;
     let site = open(&app, &login).await?;
-    let hide = |why| hidden(&app, why, &login.secret);
-    let fail = |why| Failure::upstream(hide(why));
+    let fail = |why| Failure::upstream(hidden(&app, why, &login.secret));
     let groups = site.groups().await.map_err(fail)?;
     let mut tokens = site.tokens(&groups).await.map_err(fail)?;
     tokens.retain(|t| t.live && ask.tokens.contains(&t.id));
@@ -382,11 +387,22 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
     let kind = site.kind;
     let mut keys: BTreeMap<usize, Result<String, Said>> = BTreeMap::new();
     let mut single = Vec::new();
+    // 整批读失败的原因。
+    let mut whole: Option<Said> = None;
     if kind == SiteKind::NewApi {
-        // 读明文限流很严（默认 20 分钟 20 次），先整批要。旧版没有整批的接口，要不到的再一把一把读，那时失败会写明原因。
+        // 读明文限流很严（默认 20 分钟 20 次），先整批要。旧版没有整批的接口，失败一次就全改成一把一把读。
         for (page, part) in tokens.chunks(PAGE).enumerate() {
-            let ids: Vec<i64> = part.iter().map(|t| t.id).collect();
-            let mut got = site.batch(&ids).await.unwrap_or_default();
+            if busy.stopped() {
+                break;
+            }
+            let mut got = BTreeMap::new();
+            if whole.is_none() {
+                let ids: Vec<i64> = part.iter().map(|t| t.id).collect();
+                match site.batch(&ids).await {
+                    Ok(all) => got = all,
+                    Err(why) => whole = Some(why),
+                }
+            }
             for (at, token) in part.iter().enumerate() {
                 match got.remove(&token.id) {
                     Some(key) => drop(keys.insert(page * PAGE + at, Ok(key))),
@@ -427,7 +443,13 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
                 });
                 pot.keys.push(Picked { name, token: Some(token.id), text: format!("{key},{label}") });
             }
-            Err(why) => skipped.push((name, hide(why))),
+            Err(why) => {
+                let why = match &whole {
+                    Some(batch) if *batch != why => Said::new("site.key_unread").with("why", why).with("batch", batch.clone()),
+                    _ => why,
+                };
+                skipped.push((name, why));
+            }
         }
     }
     save(&app, &login.base, pots.into_values().collect(), Some((&login, kind)), skipped)

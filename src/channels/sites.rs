@@ -147,13 +147,9 @@ pub(crate) async fn connect(
 }
 
 impl Site {
-    async fn ask(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, Said> {
-        let answer = call(&self.client, &self.base, method, path, &self.headers, body).await?;
-        unwrap(self.kind, path, answer)
-    }
-
     async fn get(&self, path: &str) -> Result<Value, Said> {
-        self.ask(Method::GET, path, None).await
+        let answer = call(&self.client, &self.base, Method::GET, path, &self.headers, None).await?;
+        unwrap(self.kind, path, answer)
     }
 
     pub(crate) async fn groups(&self) -> Result<Vec<Group>, Said> {
@@ -176,19 +172,18 @@ impl Site {
             SiteKind::Sub2api => {
                 let data = self.get("/api/v1/groups/available").await?;
                 let rates = self.get("/api/v1/groups/rates").await?;
-                let all = data.as_array().ok_or_else(|| Said::new("site.bad_answer").with("path", "/api/v1/groups/available").with("status", 200))?;
-                Ok(all
-                    .iter()
-                    .filter_map(|group| {
-                        let id = group["id"].as_i64()?;
-                        Some(Group {
-                            name: group["name"].as_str()?.to_owned(),
-                            id,
-                            ratio: rates[id.to_string().as_str()].as_f64().or_else(|| group["rate_multiplier"].as_f64()),
-                            platform: group["platform"].as_str().unwrap_or_default().to_owned(),
-                        })
+                let bad = || Said::new("site.bad_answer").with("path", "/api/v1/groups/available").with("status", 200);
+                // 字段不全就报错：丢掉它，同步会当成分组没了。
+                let read = |group: &Value| {
+                    let id = group["id"].as_i64()?;
+                    Some(Group {
+                        name: group["name"].as_str()?.to_owned(),
+                        id,
+                        ratio: rates[id.to_string().as_str()].as_f64().or_else(|| group["rate_multiplier"].as_f64()),
+                        platform: group["platform"].as_str().unwrap_or_default().to_owned(),
                     })
-                    .collect())
+                };
+                data.as_array().ok_or_else(bad)?.iter().map(|group| read(group).ok_or_else(bad)).collect()
             }
         }
     }
@@ -256,20 +251,29 @@ impl Site {
         Ok(all)
     }
 
+    /// 读明文。失败只写路径和状态码：站点的原话里可能带着明文，这时还不知道该遮哪几个字。
+    async fn reveal<T>(&self, path: &str, body: Option<Value>, take: impl Fn(&Value) -> Option<T>) -> Result<T, Said> {
+        let answer = call(&self.client, &self.base, Method::POST, path, &self.headers, body).await?;
+        let status = answer.0;
+        if status == 429 {
+            return Err(Said::new("site.key_limited"));
+        }
+        let data = unwrap(self.kind, path, answer).ok();
+        data.as_ref().and_then(take).ok_or_else(|| Said::new("site.key_refused").with("path", path).with("status", status))
+    }
+
     /// 一次取多把明文，最多 `PAGE` 把。new-api: controller/token.go:544。旧版没有这个接口。
     pub(crate) async fn batch(&self, ids: &[i64]) -> Result<BTreeMap<i64, String>, Said> {
-        let path = "/api/token/batch/keys";
-        let data = self.ask(Method::POST, path, Some(json!({ "ids": ids }))).await?;
-        let keys = data["keys"].as_object().ok_or_else(|| Said::new("site.bad_answer").with("path", path).with("status", 200))?;
-        Ok(keys.iter().filter_map(|(id, key)| Some((id.parse().ok()?, prefixed(key.as_str()?)))).collect())
+        let read = |data: &Value| {
+            let keys = data["keys"].as_object()?;
+            Some(keys.iter().filter_map(|(id, key)| Some((id.parse().ok()?, prefixed(key.as_str()?)))).collect())
+        };
+        self.reveal("/api/token/batch/keys", Some(json!({ "ids": ids })), read).await
     }
 
     /// 一把密钥的明文。new-api: controller/token.go:190。
     pub(crate) async fn key(&self, id: i64) -> Result<String, Said> {
-        let path = format!("/api/token/{id}/key");
-        let data = self.ask(Method::POST, &path, None).await?;
-        let key = data["key"].as_str().ok_or_else(|| Said::new("site.bad_answer").with("path", path.as_str()).with("status", 200))?;
-        Ok(prefixed(key))
+        self.reveal(&format!("/api/token/{id}/key"), None, |data| data["key"].as_str().map(prefixed)).await
     }
 }
 
