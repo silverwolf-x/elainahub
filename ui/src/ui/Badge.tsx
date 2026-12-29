@@ -4,15 +4,15 @@ import { Button as Base, Toggle } from "nsh/base";
 import { BRANDS } from "./brands";
 import { BrandMark, type BrandName, Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
-import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, textWidth, type Tone } from "./tokens";
+import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, type Tone, widthOf } from "./tokens";
 
 export interface PillSpec { text: string; tone?: PillTone; tip?: string }
 
-/** 药丸，全站只有这一种，只表示类别。状态用 StateMark，数量用图标加数字。按内容定宽。 */
-export function Pill(props: PillSpec) {
+/** 药丸，全站只有这一种，只表示类别。状态用 StateMark，数量用图标加数字。按内容定宽，slot 是至少占这么宽、字居中。label 给读屏念，代替字。 */
+export function Pill(props: PillSpec & { slot?: number; label?: string }) {
   const look = () => PILL[props.tone ?? "default"];
   return (
-    <View testID="pill" tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center self-start ${SIZE.pill} ${look().box}`}>
+    <View testID="pill" role={props.label ? "image" : undefined} accessibilityLabel={props.label} tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center justify-center self-start ${SIZE.pill} ${look().box}`} style={{ minWidth: props.slot }}>
       <Text class={`truncate text-xs ${look().text}`}>{props.text}</Text>
     </View>
   );
@@ -52,44 +52,47 @@ export function StateMark(props: { text: string; icon: IconName; tone: Tone; tip
 }
 
 export type Protocol = "chat" | "responses" | "messages" | "gemini";
-const FACES: { id: Protocol; text: string; short: string; full: string }[] = [
-  { id: "chat", text: "Chat", short: "Chat", full: "Chat Completions" },
-  { id: "responses", text: "Responses", short: "Resp", full: "Responses" },
-  { id: "messages", text: "Messages", short: "Msg", full: "Messages" },
-  { id: "gemini", text: "Gemini", short: "Gem", full: "Gemini" },
-];
+type Named = PillSpec & { tip: string };
+/** 接口名只有这一种写法，都写全名。颜色是提出方的主题色，先后也按这里。 */
+const PROTOCOL: Record<Protocol, Named> = {
+  chat: { text: "Chat", tone: "openai", tip: "Chat Completions" },
+  responses: { text: "Responses", tone: "openai", tip: "Responses" },
+  messages: { text: "Messages", tone: "anthropic", tip: "Messages" },
+  gemini: { text: "Gemini", tone: "google", tip: "Gemini" },
+};
+export const PROTOCOLS = Object.keys(PROTOCOL) as Protocol[];
+export const protocolPill = (id: Protocol): Named => PROTOCOL[id] ?? { text: id, tip: id };
+/** 每种接口的药丸固定多宽：名字的宽加左右空 14。 */
+const SLOT = Object.fromEntries(PROTOCOLS.map((id) => [id, widthOf(PROTOCOL[id].text, 12) + 14])) as Record<Protocol, number>;
+/** Protocols 占多宽：四个药丸，间隔 4。 */
+export const FACES_WIDTH = PROTOCOLS.reduce((sum, id) => sum + SLOT[id] + 4, -4);
 
-/** 接口药丸。表格的 pills 直接用 protocolPill。 */
-const VENDOR: Record<Protocol, PillTone> = { chat: "openai", responses: "openai", messages: "anthropic", gemini: "google" };
-export const protocolPill = (id: Protocol): PillSpec => ({ text: FACES.find((one) => one.id === id)?.full ?? id, tone: VENDOR[id] });
-export function ProtocolPill(props: { protocol: Protocol; brief?: boolean }) {
-  const spec = () => protocolPill(props.protocol);
-  const brief = () => (props.brief ? FACES.find((one) => one.id === props.protocol)?.text : undefined);
-  return <Pill text={brief() ?? spec().text} tip={brief() && spec().text} tone={spec().tone} />;
-}
-
-/** 一排接口药丸多宽：每个是字加左右各 7，间隔 4。 */
-export const protocolsWidth = (list: Protocol[], ws?: boolean, compact?: boolean) =>
-  [...FACES.filter((one) => list.includes(one.id)).map((one) => (compact ? one.short : one.text)), ...(ws && list.includes("responses") ? ["WS"] : [])].reduce((sum, text) => sum + textWidth(text) + 18, 0);
-/** 有哪几种接口就从左往右排哪几种。ws 是 Responses 走 WebSocket，写成旁边的一个 WS 药丸。 */
-export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean }) {
+/** 一排药丸，左边缘和上下的字对齐。wrap 是占满一行、放不下时换行，只给高度不限的地方。 */
+export function Pills(props: { list: PillSpec[]; label?: string; wrap?: boolean }) {
   return (
-    <View accessibilityLabel={t("ui.protocols")} class="flex-row items-center gap-1">
-      <Each of={FACES.filter((one) => props.list.includes(one.id))} key={(one) => one.id}>
-        {(one) => (
-          <View class="flex-row items-center gap-1">
-            <Pill text={props.compact ? one().short : one().text} tone={VENDOR[one().id]} tip={one().full} />
-            <If when={props.ws && one().id === "responses"}><Pill {...transportPill("ws")} /></If>
-          </View>
-        )}
-      </Each>
+    <View accessibilityLabel={props.label} class={`flex-row items-center gap-1 ${props.wrap ? "w-full min-w-0 flex-wrap" : "shrink-0"}`}>
+      <Each of={props.list} key={(one) => one.text}>{(one) => <Pill text={one().text} tone={one().tone} tip={one().tip} />}</Each>
     </View>
   );
 }
+/** 一种接口在渠道里怎么样。on 是能用，ws 是 Responses 走 WebSocket，note 是能不能用和原因。 */
+export interface Face { id: Protocol; on: boolean; ws: boolean; note: string }
+/** 一种接口：能用的亮自己的颜色，走 WebSocket 的更深，其余是灰的。悬停和读屏都说全名和能不能用。 */
+export function FacePill(props: { face: Face }) {
+  const name = () => protocolPill(props.face.id);
+  const says = () => `${name().tip} · ${props.face.note}`;
+  return <Pill slot={SLOT[props.face.id]} text={name().text} tone={!props.face.on ? "default" : props.face.ws ? "openaiStrong" : name().tone} tip={says()} label={says()} />;
+}
+/** 渠道有哪几种接口，全站只有这一种画法：四个位置固定，上下行对齐。 */
+export const Protocols = (props: { list: Face[] }) => (
+  <View role="group" accessibilityLabel={t("ui.protocols")} class="shrink-0 flex-row items-center gap-1">
+    <Each of={props.list} key={(one) => one.id}>{(one) => <FacePill face={one()} />}</Each>
+  </View>
+);
 
 export type Transport = "ws" | "stream" | "sync";
-/** 传输方式的药丸，三选一。WS 只指网关到上游这一段。 */
-export const transportPill = (kind: Transport): PillSpec => (kind === "ws" ? { text: "WS", tone: "openai", tip: t("ui.over_ws") } : kind === "stream" ? { text: t("ui.stream") } : { text: t("ui.sync") });
+/** 传输方式的药丸，三选一。WebSocket 只指网关到上游这一段。 */
+export const transportPill = (kind: Transport): PillSpec => (kind === "ws" ? { text: "WebSocket", tone: "openai", tip: t("ui.over_ws") } : kind === "stream" ? { text: t("ui.stream") } : { text: t("ui.sync") });
 
 const EFFORT: Record<string, PillTone> = { minimal: "effortLow", low: "effortLow", medium: "effortMedium", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
 /** 推理强度的药丸：一个紫色，越高越深；none 和认不出的是灰。表格的 pills 直接用它。 */

@@ -8,14 +8,18 @@
 
 导入时显示：「刷新令牌只能用一次。导入后由网关负责刷新，原来的 Codex 或 Claude Code 可能要重新登录。想两边都用，请选浏览器登录。」
 
-## 官方渠道的两种登录
-账号登录（OAuth）和官方 API key 并排，不分主次。`/api/state` 的每个预设带 `logins`，`POST /api/upstreams` 收 `{preset, login}` 一次建好渠道和账号；`api_key` 和 `setup_token` 另带 `keys`，一个账号也没建成就不留渠道。`oauth` 的回答多一个 `login`（含 `ticket`），账号在网页登录完才出现，中途放弃会留下空渠道。
+## 官方渠道的登录和粘贴
+账号登录（OAuth）和官方 API key 并排，不分主次。`/api/state` 的每个预设带 `logins`，`POST /api/upstreams` 收 `{preset, login}` 一次建好渠道和账号；粘贴统一传 `login: "api_key"` 和多行 `keys`，一个账号也没建成就不留渠道。`oauth` 的回答多一个 `login`（含 `ticket`），账号在网页登录完才出现，中途放弃会留下空渠道。
 
 同一个官方渠道里两类账号可以混用，按账号优先级接力。网关里存着的 Codex 和 Claude 登录账号给任何客户端用（用户要求）：后端分别只有 Responses 和 Messages，别家协议走转换，非流式由网关收完再合成。正文要求写在预设的 `[forced]`（对照表见卡 11），身份头和身份提示词不补不改。
 
-`claude setup-token` 的长期令牌按 OAuth 令牌发送（`Authorization: Bearer` 加 `anthropic-beta: oauth-2025-04-20`），不刷新，也没有用量接口。额度从回答的响应头里读：平时靠真实请求，启动后还不知道额度时自动发一句 hi（最多 1 个 token；先问 Fable，只有它的回答带 Fable 周限额，没读到再问 Haiku；额度不存盘，所以每次重启会再发一次），之后手动刷新才再发；上游回 401 时账号停下，提示重新生成。官方 Anthropic 渠道的 API 密钥同样办理，只问一次 Haiku；回答里没有限额头时只写密钥可用、额度用完或失效。官方文档见 <https://code.claude.com/docs/en/authentication>（本机打不开该域名，发送方式按现有 OAuth 账号的做法，未对官方实测）。
+`POST /api/upstreams` 建渠道、给渠道添加账号和修改单个凭据共用后端识别。官方 Anthropic 渠道可以混贴，每行一条，可附 `，名称`。支持直接粘贴、成对引号、`名称=值`、`export 名称=值`、`$env:名称="值"` 和 `set "名称=值"`。赋值名称限 `CLAUDE_CODE_OAUTH_TOKEN`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`。按值识别，`env:变量` 按环境变量的值识别，保存和查看都保留引用。
 
-粘贴密钥时按前缀认（只对官方渠道）：`sk-ant-oat` 是长期令牌，`sk-ant-ort` 是刷新令牌（拒收），`sk-proj-`、`sk-svcacct-` 是 OpenAI；`sk-ant-` 开头但不足 80 个字符当作少粘了一截。前缀和长度没有官方文档。
+- `sk-ant-oat` 存成 `claude` 长期令牌，走 Bearer，无刷新令牌。限额探测见 [112](112-claude-quota.md)。
+- `sk-ant-api` 存成 `api_key`，走 `x-api-key`。两种都沿用至少 80 字节的防截断检查，这是经验值。
+- 拒绝刷新令牌 `sk-ant-ort`、管理密钥、其他厂商的密钥和未知格式，按原行号报错。中转渠道保持原有规则。
+
+`POST /api/accounts/{id}/secret` 可在 API 密钥和长期令牌间切换。同渠道已有的密钥和其他渠道已有的同一长期令牌都不能重复添加。换类型保留编号、名称、启用状态、优先级和统计，清空旧凭据的限额、余额和停用状态，保存后立即在后台查新限额。查询失败保留新凭据，状态和横幅显示原因。
 
 ## 别人怎么做，弱在哪
 - CLIProxyAPI `internal/auth/codex/openai_auth.go`、`internal/auth/claude/anthropic_auth.go`（MIT）：流程完整；请求伪装成官方客户端标识，我们不照做。

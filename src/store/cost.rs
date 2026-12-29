@@ -4,9 +4,11 @@
 use serde::Serialize;
 use serde_json::{Value as Json, json};
 
+use super::writer::state_code;
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
+use crate::types::UsageState;
 
 pub(super) const NANO: f64 = 1e9;
 /// `ft_cost` 的 `state`，含义见 `cost` 的清单。
@@ -17,15 +19,13 @@ const CACHE_GUESSED: i64 = 4;
 const CAPPED: i64 = 5;
 /// 插件会计价的操作：生成和压缩。别的不花钱。
 const PRICED: &str = "r.operation IN (0, 2)";
-/// 插件会计价的尝试：报了用量，或者成功了。失败又没报用量的不计费。
-const BILLED: &str = "(a.usage_state <> 2 OR a.status BETWEEN 200 AND 299)";
 
 /// 数字是 `request.cost_state` 存的。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CostState {
     Ok = 0,
-    /// 用量不全，或有一部分没算出来。金额是下限。
+    /// 用量不全、缺少档位价格、金额封顶或有一部分没算出来。
     Partial = 1,
     /// 没有价格。
     Unpriced = 2,
@@ -178,9 +178,11 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         return Ok(Vec::new());
     }
     let sql = format!(
-        "SELECT a.seq, {PRICED} AND {BILLED}, c.seq, c.cost_nano, c.state, p.source, p.rates,
+        "SELECT a.seq, {PRICED}, c.seq, c.cost_nano, c.state, p.source, p.rates,
            a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
-           EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq)
+           EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
+           a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
+           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1)
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
          LEFT JOIN ft_cost_price p ON p.id = c.price_id WHERE a.request_id = ?1 ORDER BY a.seq"
@@ -200,7 +202,12 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
                 one["state"] = json!(CostState::Unpriced);
                 one["pending"] = true.into();
                 one["note"] = json!([Said::new(owed)]);
-            } else if r.int(1) == 0 {
+            } else if r.int(1) == 0 || !elaina_plugin::billed(
+                r.int(13) as u16,
+                r.int(14) as u8,
+                !r.is_null(15),
+                r.int(16) != state_code(UsageState::Missing),
+            ) {
                 one["state"] = json!(CostState::Ok);
                 one["usd"] = 0.0.into();
                 one["note"] = json!([Said::new("bill.free")]);
@@ -208,17 +215,26 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
             return Ok(one);
         }
         one["state"] = json!(state_of(r.int(4)));
+        let mut note = Vec::new();
+        if r.int(16) != state_code(UsageState::Complete)
+            && r.int(17) == i64::from(elaina_plugin::outcome::INCOMPLETE)
+            && r.int(18) != 0
+        {
+            note.push(Said::new("upstream.incomplete"));
+        }
         if r.is_null(3) {
+            one["note"] = json!(note);
             return Ok(one);
         }
         let stored = r.int(3);
         one["usd"] = (stored as f64 / NANO).into();
         if r.is_null(6) {
-            one["note"] = json!([Said::new("bill.price_lost")]);
+            note.push(Said::new("bill.price_lost"));
+            one["note"] = json!(note);
             return Ok(one);
         }
         let rates: Json = serde_json::from_str(&r.text(6)).map_err(bad)?;
-        let mut note = spell(rates["note"].as_str().unwrap_or_default());
+        note.extend(spell(rates["note"].as_str().unwrap_or_default()));
         match r.int(4) {
             CACHE_GUESSED => note.push(Said::new("bill.cache_guessed")),
             CAPPED => note.push(Said::new("bill.capped")),

@@ -24,9 +24,15 @@ pub(super) struct Key<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Block {
     pub until_ms: i64,
-    /// 上游明确给的时间。猜的在没有别的办法时可以越过，明确的不行。
+    /// 只有上游明确给的恢复时间需要存盘。
     pub sure: bool,
     pub rule: u8,
+}
+
+impl Block {
+    pub(crate) fn required(self) -> bool {
+        self.sure || self.rule == 31
+    }
 }
 
 struct Mark {
@@ -71,14 +77,14 @@ impl Cooling {
         self.latest.store(marks.iter().map(|m| m.block.until_ms.max(1)).max().unwrap_or(0), Relaxed);
     }
 
-    /// 明确的优先，其次看谁更晚。
+    /// 不能越过的冷却优先，其次看谁更晚。
     pub(super) fn check(&self, key: Key<'_>, now_ms: i64) -> Option<Block> {
         if self.latest.load(Relaxed) <= now_ms {
             return None;
         }
         let marks = self.marks();
         let active = marks.iter().filter(|m| m.block.until_ms > now_ms && m.covers(key)).map(|m| m.block);
-        active.max_by_key(|b| (b.sure, b.until_ms))
+        active.max_by_key(|b| (b.required(), b.until_ms))
     }
 
     /// `stated` 是上游明确给的恢复时间，没有就按表退避。返回是不是记下了更晚的明确时间。
@@ -87,7 +93,8 @@ impl Cooling {
             return false;
         }
         let mut marks = self.marks();
-        let at = marks.iter().position(|m| m.is(key)).unwrap_or_else(|| {
+        // R31 单独计退避，验证成功不能清掉同一个账号的额度冷却。
+        let at = marks.iter().position(|m| m.is(key) && (m.block.rule == 31) == (rule == 31)).unwrap_or_else(|| {
             if marks.len() == MAX_MARKS {
                 let soonest = marks.iter().enumerate().min_by_key(|(_, m)| m.block.until_ms).map_or(0, |(at, _)| at);
                 marks.swap_remove(soonest);
@@ -130,6 +137,14 @@ impl Cooling {
         let mut marks = self.marks();
         marks.retain(|m| !m.covers(key) || (m.block.sure && m.block.until_ms > now_ms));
         self.publish(&marks);
+    }
+
+    pub(super) fn authenticated(&self) {
+        if self.latest.load(Relaxed) != 0 {
+            let mut marks = self.marks();
+            marks.retain(|m| m.block.rule != 31);
+            self.publish(&marks);
+        }
     }
 
     /// 全部作废，把其中明确的交给 `forget`。

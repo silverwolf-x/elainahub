@@ -28,6 +28,7 @@ impl Core {
     fn who(&self, a: &Account) -> u64 {
         match &read(&a.live).secret {
             Some(Secret::ApiKey(key)) => self.secrets.fingerprint(key.as_bytes()),
+            Some(Secret::OAuth(t)) if t.refresh.is_empty() => self.secrets.fingerprint(t.access.as_bytes()),
             Some(Secret::OAuth(tokens)) => self.secrets.fingerprint(tokens.subject.as_bytes()),
             None => 0,
         }
@@ -55,11 +56,20 @@ impl Core {
     pub(super) fn revive(&self, a: &Account) {
         let broken = a.headers().is_err();
         let mut state = a.state();
-        state.stopped = None;
-        state.refused = 0;
+        let stopped = state.stopped.take().is_some();
+        let refused = state.refused != 0;
+        state.authenticated(now_ms());
+        if refused {
+            a.cooling.authenticated();
+        }
         a.stopped.store(broken, Relaxed);
         drop(state);
-        self.save_stopped(a);
+        if stopped {
+            self.save_stopped(a);
+        }
+        if stopped || refused {
+            a.changed();
+        }
     }
 
     /// 把停用状态写成和现在一致：停了就存，恢复了就删。
@@ -117,6 +127,7 @@ impl Pool {
                     Some((a, cause, at_ms, why)) => {
                         let why = match cause {
                             Cause::Banned => AuthError::Restricted(why),
+                            Cause::Refused => AuthError::NeedsLogin(a.refused_reason()),
                             _ => AuthError::NeedsLogin(why),
                         };
                         a.stop(why, cause, at_ms);

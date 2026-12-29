@@ -189,6 +189,19 @@ pub(crate) fn origin(refresh: &str) -> String {
     URL_SAFE_NO_PAD.encode(&digest(&SHA256, refresh.as_bytes()).as_ref()[..12])
 }
 
+/// 长期令牌没有刷新令牌，以访问令牌本身去重。
+pub(crate) fn setup_token(access: String) -> Secret {
+    Secret::OAuth(OAuthTokens {
+        origin: origin(&access),
+        access,
+        refresh: String::new(),
+        expires_at_ms: 0,
+        subject: String::new(),
+        email: String::new(),
+        plan: "setup-token".into(),
+    })
+}
+
 /// 是不是同一个官方账号。读不到编号时只能看刷新令牌。
 pub(crate) fn same_account(a: &OAuthTokens, b: &OAuthTokens) -> bool {
     let known = !a.subject.is_empty() && a.subject == b.subject;
@@ -406,21 +419,22 @@ pub(crate) async fn refresh(
     Err(RefreshError::Later(why, after.map(|seconds| i64::from(seconds) * 1000)))
 }
 
-/// 查用量。`headers` 里已经有凭据。失败时给出状态码（0 表示没有回复）和原因。
+/// 查用量。失败时给出状态码、是否符合 R31 和原因，错误正文不离开这里。
 pub(crate) async fn usage(
     client: &HttpClient,
     kind: AccountKind,
     headers: HeaderMap,
-) -> Result<Vec<QuotaWindow>, (u16, Said)> {
-    let Some((_, vendor)) = login(kind) else { return Err((0, Said::new("login.usage_none"))) };
-    let reply = call(client, Method::GET, &vendor.usage, headers, String::new()).await.map_err(|e| (0, e.why()))?;
+) -> Result<Vec<QuotaWindow>, (u16, bool, Said)> {
+    let Some((_, vendor)) = login(kind) else { return Err((0, false, Said::new("login.usage_none"))) };
+    let reply = call(client, Method::GET, &vendor.usage, headers, String::new()).await.map_err(|e| (0, false, e.why()))?;
     if reply.status != 200 {
+        let rejected = crate::routing::rules::bad_key(reply.status, &reply.body);
         let why = describe(reply.status, &error_code(&reply.body));
-        return Err((reply.status, Said::new("login.usage_refused").with("why", why)));
+        return Err((reply.status, rejected, Said::new("login.usage_refused").with("why", why)));
     }
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     let windows = if kind == AccountKind::Codex { codex_windows(&body) } else { claude_windows(&body) };
-    if windows.is_empty() { Err((200, Said::new("login.usage_unknown"))) } else { Ok(windows) }
+    if windows.is_empty() { Err((200, false, Said::new("login.usage_unknown"))) } else { Ok(windows) }
 }
 
 /// Codex 账号接口和用量接口在同一处：`…/wham/usage` 旁边。路径和字段照 codex-proxy-rs。

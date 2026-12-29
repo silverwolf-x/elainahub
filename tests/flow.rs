@@ -466,6 +466,7 @@ fn failover_stream_usage_and_restart() {
     // 官方渠道没有模型列表时什么名字都接，别家的除外。
     let mut official = channel(format!("{mock}/official/v1"));
     official["channel"] = json!("anthropic");
+    official["key"] = json!(format!("sk-ant-api03-{}", "x".repeat(80)));
     official["discovery"]["base_url"] = json!("https://api.anthropic.com");
     official["discovery"]["models"] = json!([]);
     let official = api.admin(&gateway, "POST", "/api/upstreams", official);

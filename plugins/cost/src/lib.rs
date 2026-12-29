@@ -207,7 +207,7 @@ impl Cost {
         Ok(())
     }
 
-    /// 失败的尝试没报用量就当作没计费。成功却没报用量的，金额未知。
+    /// 首字前失败且没报用量才免计。出字后中断又没报用量的，金额未知。
     fn attempt(
         &self,
         prices: (&Manual, &Table),
@@ -216,7 +216,8 @@ impl Cost {
         model: &str,
         out: &Out,
     ) -> Result<(), String> {
-        if t.tokens.state == MISSING && !(200..300).contains(&t.status) {
+        // 补算队列只收已判定要计价的尝试，重建时没有首字和规则。
+        if !view.late() && !elaina_plugin::billed(t.status, t.rule, t.ttft_ms != u32::MAX, t.tokens.state != MISSING) {
             return Ok(());
         }
         // 按上游报的档位计价，没报才看请求里写的。

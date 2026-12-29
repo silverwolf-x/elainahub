@@ -30,6 +30,7 @@ pub(crate) struct Group {
     pub(crate) platform: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct Token {
     pub(crate) id: i64,
     pub(crate) name: String,
@@ -261,16 +262,16 @@ impl Site {
         }
     }
 
-    /// 一个分组能用的模型。new-api 按分组问（controller/user.go:638），sub2api 拿这个分组的一把密钥问 `/v1/models`。
+    /// 一个分组能用的模型。new-api 按分组问（router/api-router.go:101，controller/user.go:638），sub2api 拿这个分组的一把密钥问 `/v1/models`。
     pub(crate) async fn models(&self, group: &Group, key: &str) -> Result<Vec<String>, Said> {
         if self.kind == SiteKind::Sub2api {
             return key_models(&self.client, &self.base, key).await;
         }
         let group = percent_encoding::utf8_percent_encode(&group.name, percent_encoding::NON_ALPHANUMERIC);
-        let data = self.get(&format!("/api/user/self/models?group={group}")).await?;
+        let data = self.get(&format!("/api/user/models?group={group}")).await?;
         // 一个模型都没有时是 null。别的样子是读不懂，不能当成没有模型。
         if !data.is_array() && !data.is_null() {
-            return Err(Said::new("site.bad_answer").with("path", "/api/user/self/models").with("status", 200));
+            return Err(Said::new("site.bad_answer").with("path", "/api/user/models").with("status", 200));
         }
         Ok(data.as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect())
     }
@@ -322,6 +323,10 @@ impl Site {
         let status = answer.0;
         if status == 429 {
             return Err(Said::new("site.key_limited"));
+        }
+        // new-api 的访问令牌要勾 api_key:reveal 才能读明文，没勾是 403；有的改过的站点只让网页登录的会话读。
+        if status == 403 {
+            return Err(Said::new("site.key_session"));
         }
         let data = unwrap(self.kind, path, answer).ok();
         data.as_ref().and_then(take).ok_or_else(|| Said::new("site.key_refused").with("path", path).with("status", status))

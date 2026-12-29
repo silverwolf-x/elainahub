@@ -21,7 +21,7 @@ const PLACES: Record<string, PageId> = { channels: "channels", plugin: "plugins"
 const place = (one: Banner) => PLACES[one.code.split(".")[0]];
 
 /** 排在页面标题下、内容上面，占自己的高度；没有提醒时不占地方。网关按严重程度排好了，一次最多显示三条，多的合成一句。关掉的不再显示。 */
-export function Banners() {
+export function Banners(props: { class: string }) {
   cleanup(listen((event, data) => {
     if (event === "banners") put(data as Banner[]);
     else if (event === "open") call<{ banners: Banner[] }>("GET", "state").then((state) => put(state.banners)).catch((error) => console.warn("banners", error));
@@ -31,7 +31,7 @@ export function Banners() {
   const more = () => open().length - shown().length;
   return (
     <If when={open().length}>
-      <View class="gap-1">
+      <View class={`gap-1 ${props.class}`}>
         <Each of={shown()} key={id}>
           {(one) => (
             <View role={one().level === "error" ? "alert" : "status"} class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-card px-3 py-1.5">

@@ -464,7 +464,14 @@ fn model(node: &Node<'_>, channels: &[Channel]) -> Result<ModelConfig, Problem> 
 fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
     node.known(&[
         "id", "name", "enabled", "order", "kind", "base_url", "user", "user_id", "secret", "groups", "ratios", "keys",
+        "skipped", "stopped",
     ]);
+    let numbers = |key: &str| {
+        node.get(key, Said::new("config.need_list"), |item| {
+            item.as_array()?.iter().map(toml_edit::Value::as_integer).collect::<Option<BTreeSet<i64>>>()
+        })
+    };
+    let stopped = numbers("stopped")?.unwrap_or_default().into_iter().filter_map(|id| u32::try_from(id).ok()).collect();
     let ids = |field: &str| -> Result<BTreeMap<String, u32>, Problem> {
         let Some(child) = node.child(field)? else { return Ok(BTreeMap::new()) };
         child.table.iter().map(|(name, _)| child.number(name, 0, 1..=u32::MAX).map(|id| (name.to_owned(), id))).collect()
@@ -495,6 +502,8 @@ fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
         groups: ids("groups")?,
         ratios,
         keys: ids("keys")?,
+        skipped: numbers("skipped")?.unwrap_or_default(),
+        stopped,
     })
 }
 

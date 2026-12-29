@@ -2,10 +2,10 @@ import { t } from "nsh/i18n";
 import { Canvas, computed, Text, token, View } from "nsh";
 import { FAILURES } from "../../shell/routes";
 import { Jump } from "../../shell/Jump";
-import { type Account, type Balance, type Channel, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
+import { type Account, type Balance, type Channel, type Endpoint, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
-import { brandTitle, Dots, Icon, type IconName, isBrand, Label, Mini, modelBrands, tip, type Tone } from "../../ui";
-import { channels, groupOf, groupsIn, type Print, prints, sites } from "./state";
+import { brandTitle, Dots, type Face, Icon, type IconName, isBrand, Label, Mini, modelBrands, PROTOCOLS, tip, type Tone } from "../../ui";
+import { channels, groupOf, groupsIn, type Print, prints, refusedKey, sites } from "./state";
 import { GROW } from "../../ui/tokens";
 import { runOf, testing, VERDICT } from "./test";
 
@@ -28,6 +28,19 @@ export const host = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/
 export const protocolsOf = (channel: Channel) => channel.discovery.endpoints.filter((one) => one.status === "yes").map((one) => one.protocol);
 /** 几个渠道合起来有哪几种接口。 */
 export const facesOf = (list: Channel[]): Protocol[] => [...new Set(list.flatMap(protocolsOf))];
+/** 一种接口检测下来怎么样。 */
+export const faceLook = (one?: Endpoint) => (one?.status === "yes" ? { text: t("channels.usable"), icon: "ok" as const, tone: "green" as const }
+  : one?.status === "no" ? { text: t(one.manual ? "channels.face_off" : "channels.none"), icon: "cancel" as const, tone: "faint" as const }
+  : { text: t("channels.undetected"), icon: "info" as const, tone: "muted" as const });
+/** 四种接口各怎么样，给 Protocols 画。几个分组合起来时，有一个能用就算能用。O(渠道数)。 */
+export const facesIn = (list: { endpoints: Endpoint[]; ws: boolean }[]): Face[] => PROTOCOLS.map((id) => {
+  const all = list.map((one) => ({ ws: one.ws, at: one.endpoints.find((at) => at.protocol === id) }));
+  const good = all.filter((one) => one.at?.status === "yes");
+  const main = (good[0] ?? all.find((one) => one.at?.status !== "no") ?? all[0])?.at;
+  const ws = id === "responses" && good.some((one) => one.ws);
+  return { id, on: good.length > 0, ws, note: [faceLook(main).text, ws && t("ui.ws_on"), all.length > 1 ? t("channels.groups_usable", { usable: good.length, total: all.length }) : say(main?.reason)].filter(Boolean).join("\n") };
+});
+export const channelFaces = (list: Channel[]) => facesIn(list.map((one) => ({ endpoints: one.discovery.endpoints, ws: one.websocket })));
 
 export const siteBrand = (kind: Site["kind"]) => (kind === "new_api" ? "newapi" : kind ?? "site");
 /** 哪种站点；粘贴密钥来的不知道是哪种。 */
@@ -62,6 +75,8 @@ export interface Look { text: string; tone: Tone; icon: IconName; note: string }
 export function stateOf(account: Account): Look {
   const now = account.status;
   if (!account.enabled || now.state === "disabled") return { get text() { return t("models.off"); }, tone: "faint", icon: "pause", note: "" };
+  const refused = refusedKey(account);
+  if (refused) return { get text() { return t("channels.st_key"); }, tone: "red", icon: "bad", note: refused.key === "login.key_invalid" ? "" : say(refused) };
   if (now.state === "needs_login") return { get text() { return t("common.sign_in_again"); }, tone: "red", icon: "bad", note: say(now.reason) };
   if (now.state === "restricted") return { get text() { return t("channels.st_restricted"); }, tone: "red", icon: "bad", note: say(now.reason) };
   if (now.state === "cooling") return { get text() { return t("channels.st_cooling"); }, tone: "yellow", icon: "time", note: [t("channels.back", { when: T.until(now.until_ms) }), say(now.reason)].filter(Boolean).join(" · ") };
@@ -78,7 +93,7 @@ export function stateOf(account: Account): Look {
   }
   return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice.map(say).join(" · ") };
 }
-export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state));
+export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state) && !refusedKey(one));
 /** 一个分组现在怎么样：能用的账号说了算，都不能用时看第一个。 */
 export function groupLook(channel: Channel, on = channel.enabled): Look {
   const check = channel.check;
@@ -95,12 +110,15 @@ export function marksOf(channel: Channel): Mark[] {
   const on = channel.accounts.filter((one) => one.enabled);
   const counted = (list: Account[], text: string) => (channel.accounts.length > 1 ? `${list.length} ${text}` : text);
   const names = (list: Account[]) => list.slice(0, 8).map((one) => [T.accountName(one), "reason" in one.status && say(one.status.reason)].filter(Boolean).join(" · ")).join("\n");
-  const of = (state: string) => on.filter((one) => one.status.state === state);
+  const refused = on.filter(refusedKey);
+  const of = (state: string) => on.filter((one) => one.status.state === state && !refusedKey(one));
   if (channel.check?.state === "failed") add("check", "bad", "red", t("channels.check_failed"), say(channel.check.reason), true);
   else if (channel.check) add("check", "spin", "blue", channel.check.state === "running" ? t("channels.checking") : t("channels.check_queued"), t("channels.checking"));
   if (!channel.accounts.length) add("none", "account", "red", t("channels.no_account"), t("channels.add_one"), true);
   else if (!on.length) add("off", "pause", "yellow", t("channels.all_off"), t("channels.all_off"), true);
-  const login = of("needs_login"), banned = of("restricted"), cooling = on.filter((one) => one.status.state === "cooling");
+  const login = of("needs_login"), banned = of("restricted"), cooling = of("cooling");
+  // 检测失败的标记已经写了原因。
+  if (refused.length && channel.check?.state !== "failed") add("key", "key", "red", counted(refused, t("channels.st_key")), `${t("channels.st_key")}\n${names(refused)}`, true);
   if (login.length) add("login", "login", "red", counted(login, t("channels.mark_expired")), `${t("channels.mark_expired")}\n${names(login)}`, true);
   if (banned.length) add("banned", "bad", "red", counted(banned, t("channels.st_restricted")), `${t("channels.st_restricted")}\n${names(banned)}`, true);
   if (cooling.length) add("cooling", "time", "yellow", t("channels.cooling_for", { time: T.brief(Math.min(...cooling.map((one) => (one.status as { until_ms: number }).until_ms)) - Date.now()) }), `${t("channels.st_cooling")}\n${names(cooling)}`);
@@ -178,12 +196,12 @@ export function PrintLine(props: { print: Print | undefined; run: string; hidden
   );
 }
 /** 什么时候恢复：冷却、额度用尽或部分模型受限时才有。 */
-const backAt = (account: Account) => (account.status.state === "cooling" ? account.status.until_ms : account.status.state === "ready" ? (spentOf(account)?.reset_at_ms ?? account.limited[0]?.until_ms) : undefined);
+const backAt = (account: Account) => (refusedKey(account) ? undefined : account.status.state === "cooling" ? account.status.until_ms : account.status.state === "ready" ? (spentOf(account)?.reset_at_ms ?? account.limited[0]?.until_ms) : undefined);
 /** 账号表里的状态：第一行结论，第二行几时恢复和原因。 */
 export function State(props: { account: Account }) {
   const look = () => stateOf(props.account);
   const back = () => { const at = backAt(props.account); return at && at > Date.now() ? t("channels.back_in", { time: T.brief(at - Date.now()) }) : ""; };
-  const reason = () => { const now = props.account.status; return "reason" in now ? say(now.reason) : now.state === "ready" ? (fullName(spentOf(props.account)?.label ?? "") || say(props.account.limited[0]?.what)) : ""; };
+  const reason = () => { const now = props.account.status; return refusedKey(props.account) ? look().note : "reason" in now ? say(now.reason) : now.state === "ready" ? (fullName(spentOf(props.account)?.label ?? "") || say(props.account.limited[0]?.what)) : ""; };
   return (
     <View tooltip={tip([look().text, look().note].filter(Boolean).join("\n"))} class="w-full min-w-0">
       <View class="h-5 flex-row items-center gap-1"><Icon name={look().icon} size="sm" tone={look().tone} /><Label tone={look().tone} text={look().text} /></View>
@@ -191,7 +209,7 @@ export function State(props: { account: Account }) {
     </View>
   );
 }
-export function stateText(account: Account) {
+function stateText(account: Account) {
   const now = account.status, look = stateOf(account);
   return now.state === "cooling" ? t("channels.cooling_for", { time: T.brief(now.until_ms - Date.now()) }) : look.tone === "green" || look.tone === "faint" ? undefined : look.text;
 }
@@ -241,10 +259,18 @@ export function Today(props: { usd: number | null | undefined; n: number | undef
     </If>
   );
 }
-/** 最近十二次的成败，点了看这些请求；有失败的只看失败的。没有 query 的不能点。 */
-export function Recent(props: { list: boolean[]; query?: Record<string, string> }) {
-  const failed = () => props.list.slice(-12).includes(false);
-  return <If when={props.query && props.list.length} else={<Dots recent={props.list} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end"><Dots recent={props.list} /></Jump></If>;
+/** 最近十二次成了几次，一次都没成是红的。点了看这些请求；有失败的只看失败的。没有 query 的不能点。bars 是画成小竖条。 */
+export function Recent(props: { list: boolean[]; query?: Record<string, string>; bars?: boolean }) {
+  const last = computed(() => props.list.slice(-12));
+  const ok = () => last().filter(Boolean).length;
+  const failed = () => last().length - ok();
+  const note = () => t("ui.recent", { n: last().length, failed: failed() });
+  const look = () => (
+    <If when={!props.bars} else={<Dots recent={last()} />}>
+      <Label size="xs" tone={!last().length ? "faint" : ok() ? undefined : "red"} text={last().length ? t("channels.recent_ok", { ok: ok(), n: last().length }) : "–"} tip={props.query || !last().length ? undefined : note()} />
+    </If>
+  );
+  return <If when={props.query && last().length} else={look()}><Jump label={`${t(failed() ? "board.see_failed" : "common.see_requests")}\n${note()}`} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end">{look()}</Jump></If>;
 }
 /** 余额，几种钱就几行，最多两行。查不到的说原因。 */
 export function Left(props: { accounts: Holder[] }) {
@@ -314,7 +340,8 @@ export function Windows(props: { account: Account; most?: number }) {
         {(one) => (
           <View tooltip={tip(`${fullName(one().label)} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${fullName(one().label)} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-1.5">
             <View class="w-14"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
-            <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={windowTone(one().used)} /></View>
+            {/* 条短于 40 就换到第二行，被这一行的高度盖住，只留数字。 */}
+            <View class="h-full min-w-0 flex-1 flex-row flex-wrap overflow-hidden"><View class="h-full w-0" /><View class="h-full min-w-10 flex-1 justify-center"><Level value={one().used / 1000} tone={windowTone(one().used)} /></View></View>
             <Text class={`w-8 text-right text-xs font-semibold tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
             <Text class="w-6.5 text-right text-xs tabular-nums text-muted-foreground">{one().reset > Date.now() ? T.brief(one().reset - Date.now()) : "–"}</Text>
           </View>
@@ -325,7 +352,7 @@ export function Windows(props: { account: Account; most?: number }) {
 }
 /** 细条，两个节点。绿是还多，黄是用了八成，红是快没了。 */
 export const Level = (props: { value: number; tone: "red" | "yellow" | "default" }) => (
-  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
+  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ translate: [`${Math.min(100, Math.max(0, props.value * 100)) - 100}%`, 0] }} /></View>
 );
 const FLEET = { ok: "edge", wait: "warning", bad: "destructive", off: "track" } as const;
 export const kindOf = (one: Account): keyof typeof FLEET => { const look = stateOf(one); return look.tone === "red" ? "bad" : look.tone === "yellow" ? "wait" : look.tone === "faint" ? "off" : "ok"; };

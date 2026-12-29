@@ -1,9 +1,9 @@
 import { t } from "nsh/i18n";
 import { signal } from "nsh";
-import { type Account, type Channel, fingerprint, type Fingerprint, say, type Verdict, why } from "../../api";
+import { type Account, type Channel, Failure, fingerprint, type Fingerprint, say, type Verdict, why } from "../../api";
 import * as T from "../../text";
 import { type IconName, toast, type Tone } from "../../ui";
-import { load, loadPrints } from "./state";
+import { load, loadPrints, refusedKey } from "./state";
 
 /** 一次测试。got 和 error 都空着就是正在测。 */
 export interface Run { got?: Fingerprint; error?: string }
@@ -15,6 +15,13 @@ export const keyOf = (channel: number, account?: number, model?: string) => (mod
 /** 客户端登录只在客户端请求时能用，网关自己发不了。 */
 export const testable = (channel: Channel) => channel.accounts.some((one) => one.enabled && one.kind !== "client_login");
 
+/** 渠道里一个模型都没有时，网关只说缺少模型名。为什么没有，页面已经知道，先说它。 */
+function untested(channel: Channel, account: Account | undefined, error: unknown) {
+  if (!(error instanceof Failure && error.said?.key === "error.model_missing")) return why(error);
+  const reason = channel.check?.reason ?? (account ? [account] : channel.accounts).map(refusedKey).find(Boolean);
+  return reason ? t("channels.no_model_why", { why: say(reason) }) : t("channels.not_read");
+}
+
 /** 测试只有模型指纹这一种。没写账号和模型时网关挑能用的账号和最便宜的模型。 */
 async function one(channel: Channel, account: Account | undefined, model: string, hidden: boolean): Promise<Run> {
   const key = keyOf(channel.id, account?.id, model);
@@ -24,7 +31,7 @@ async function one(channel: Channel, account: Account | undefined, model: string
     const got = await fingerprint(channel.id, account?.id, model, hidden);
     return put(got.valid ? { got } : { got, error: say(got.error) });
   } catch (error) {
-    return put({ error: why(error) });
+    return put({ error: untested(channel, account, error) });
   }
 }
 export async function test(channel: Channel, account?: Account, model = "") {

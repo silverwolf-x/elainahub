@@ -1,6 +1,6 @@
 import { announce, cleanup, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
-import { adopt, Failure, getSession, locked, openSignIn, type Session, signIn, useLanguage, why } from "../api";
+import { adopt, getSession, locked, openSignIn, type Session, signIn, useLanguage, why } from "../api";
 import { Button, Card, Field, TextField } from "../ui";
 import { here } from "./routes";
 
@@ -70,7 +70,7 @@ export function SignIn() {
     try {
       await signIn(token);
     } catch (error) {
-      wrong.set(error instanceof Failure && error.status === 403 ? t("shell.token_refused") : why(error));
+      wrong.set(why(error));
       announce(wrong());
     }
     busy.set(false);

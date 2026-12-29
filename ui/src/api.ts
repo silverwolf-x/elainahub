@@ -18,8 +18,10 @@ function arg(name: string, value: SaidArg): string {
 export function say(said: Said | "" | 0 | null | undefined): string {
   if (!said) return "";
   // 网关对没名字的账号只知道编号，名字照页面的写法。
-  if (said.key === "login.account_n") { const id = Number(said.args?.id); return accountName(known.get(id) ?? { id }); }
+  const id = Number(said.args?.id);
+  if (said.key === "login.account_n") return accountName(known.get(id)?.account ?? { id });
   const args = Object.fromEntries(Object.entries(said.args ?? {}).map(([name, value]) => [name, arg(name, value)]));
+  if (said.key === "login.key_twice") args.id = [accountName(known.get(id)?.account ?? { id }), known.get(id)?.channel].filter(Boolean).join(" · ");
   return t(said.key as TranslationKey, args as never);
 }
 
@@ -52,7 +54,7 @@ function keep(token: string) {
 }
 /** 先拿口令问一次服务器，认了才存。不认抛 Failure。 */
 export async function signIn(token: string) {
-  await call("GET", "requests?limit=1", undefined, token);
+  await call("GET", "requests?limit=1", undefined, token).catch((error) => { throw error instanceof Failure && error.status === 403 ? new Failure(t("shell.token_refused"), error.code, 403) : error; });
   await keep(token);
 }
 /** 用托盘给的一次性票换口令。 */
@@ -180,6 +182,8 @@ export interface Try {
 }
 export interface Bill {
   seq: number; state: Row["cost_state"]; usd: number | null; source: string; note: Said[];
+  /** 没算出来，等着补算。 */
+  pending?: boolean;
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
 export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; tries: Try[]; bill: Bill[] }
@@ -198,17 +202,17 @@ export const listRequests = async (query: RequestQuery & { limit?: number; offse
 export const getTotals = (query: RequestQuery) => call<Totals>("GET", "requests/totals?" + search(query));
 /** 筛选里能选的模型或客户端，只有来过的。 */
 export const getValues = async (field: "model" | "client") => (await call<{ items: string[] }>("GET", "requests/values?field=" + field)).items;
-const known = new Map<number, Parameters<typeof accountName>[0]>();
-/** 从渠道状态里记下这些账号，say 和请求记录照它起名。 */
+/** 渠道状态里见过的账号，getState 记下，say 和请求记录照它起名。 */
+const known = new Map<number, { account: Parameters<typeof accountName>[0]; channel?: string }>();
 export async function learn(ids: number[]) {
   if (ids.every((id) => known.has(id))) return;
-  for (const channel of (await getState()).channels) for (const account of channel.accounts) known.set(account.id, account);
-  for (const id of ids) if (!known.has(id)) known.set(id, { id }); // 删掉的账号不再反复查
+  await getState();
+  for (const id of ids) if (!known.has(id)) known.set(id, { account: { id } }); // 删掉的账号不再反复查
 }
 /** 请求记录里只有账号的编号和名字。没名字的从渠道状态里查，页面直接用；账号删了才剩编号。 */
 async function named<T extends { account: string; account_id: number }>(rows: T[]): Promise<T[]> {
   await learn(rows.filter((row) => !row.account && row.account_id).map((row) => row.account_id));
-  return rows.map((row) => (row.account || !row.account_id ? row : { ...row, account: accountName(known.get(row.account_id)!) }));
+  return rows.map((row) => (row.account || !row.account_id ? row : { ...row, account: accountName(known.get(row.account_id)!.account) }));
 }
 export const getRequest = async (id: number) => {
   const got = await call<Detail>("GET", `requests/${id}`);
@@ -356,10 +360,14 @@ export interface Channel {
   spend: { has_key: boolean; credit: number; credit_day: number; credit_since: string } | null;
   hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;
 }
-export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
+export type LoginWay = "oauth" | "api_key" | "client";
 export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
 export interface ServerState { revision: number; presets: Preset[]; channels: Channel[]; sites: Site[]; clients: ClientKey[] }
-export const getState = () => call<ServerState>("GET", "state");
+export const getState = async () => {
+  const got = await call<ServerState>("GET", "state");
+  for (const channel of got.channels) for (const account of channel.accounts) known.set(account.id, { account, channel: channel.name });
+  return got;
+};
 
 // ---- 整站导入（new-api、sub2api）
 type SiteKind = "new_api" | "sub2api";
@@ -371,6 +379,8 @@ export interface Site {
   groups: Record<string, number>; ratios: Record<string, number>; /** 导过几把密钥。 */ keys: number; can_sync: boolean; synced_at_ms: number | null;
   /** 整站共用的余额；null 是这个站点的分组仍逐个密钥查（贴密钥导入的）。 */
   balance: Balance | null;
+  /** 看不到余额、倍率时的原因码，看得到是 null。站点的原话在 balance.error。 */
+  why: { balance: "site.no_login" | "site.login_expired" | "site.not_checked" | "site.query_failed" | null; ratio: "site.no_login" | "site.no_ratio" | null };
 }
 /** 能导的一把密钥。id 是它在站点上的编号，粘贴来的是第几把。channel 是导进了哪个渠道。能用的也可能有 why：sub2api 没问到模型。 */
 export interface SiteKey { id: number; name: string; key_tail: string; group: string; platform: string; ratio: number | null; models: string[]; channel: number | null; usable: boolean; why: Said | null }
@@ -379,14 +389,22 @@ export type SiteSource = { id: number } | { base_url: string; user: string; secr
 export interface Importing { done: number; total: number; failed: number }
 export interface Skipped { name: string; why: Said }
 /** 同步停用了哪些：站点上没了的分组，和没了的密钥对应的账号；还有哪些分组的倍率变了，from 空着是以前没读到。 */
-export interface Synced { groups: string[]; accounts: { channel: string; id: number; label: string }[]; ratios: { group: string; from: number | null; to: number }[] }
+type SyncedAccount = { channel: string; id: number; label: string };
+/** 同步改了什么。removed 是挪空删掉的渠道，kept 是挪空了但还有模型指着的渠道，keyless 是没有密钥加不了的分组，linked 是本地已有、对上了站点密钥的账号，need_paste 是站点不让读明文的密钥。 */
+export interface Synced {
+  added: { name: string; group: string }[]; linked: { id: number; label: string; group: string }[]; need_paste: { name: string; group: string }[]; moved: { id: number; label: string; from: string; to: string }[];
+  restored: SyncedAccount[]; restored_groups: string[]; accounts: SyncedAccount[]; groups: string[]; removed: string[]; kept: string[];
+  ratios: { group: string; from: number | null; to: number }[]; keyless: string[]; skipped: Skipped[];
+}
 export const getImporting = async () => (await call<{ importing: Importing | null }>("GET", "sites")).importing;
 export const stopImport = () => call("POST", "sites/stop");
 /** keyless 是有几个分组没有密钥。粘贴来的不知道是哪种站点，kind 是空的。 */
 export const lookSite = (from: SiteSource) => call<{ kind: Site["kind"]; base_url: string; keys: SiteKey[]; keyless: number }>("POST", "sites/look", from);
-/** 登录来的用 tokens 说导哪几把，粘贴来的只交要导的那几行。几百把要好几分钟，最多等一小时。 */
-export const importSite = (from: SiteSource & { tokens?: number[] }) => call<{ id: number | null; channels: number[]; added: number; skipped: Skipped[] }>("POST", "sites/import", from, undefined, 3_600_000);
-export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`);
+/** 登录来的用 tokens 说导哪几把，粘贴来的只交要导的那几行。几百把要好几分钟，最多等一小时。同地址有粘贴来的站点就给它补上登录，回答里多了同步的那几项。 */
+export const importSite = (from: SiteSource & { tokens?: number[] }) => call<{ id: number | null; channels: number[]; added: number; skipped: Skipped[] } & (Omit<Synced, "added"> | { linked?: undefined; need_paste?: undefined })>("POST", "sites/import", from, undefined, 3_600_000);
+/** 给粘贴来的站点补登录，或者换登录，接着同步一次。user 空着时 secret 是访问令牌。 */
+export const loginSite = (id: number, login: { user: string; secret: string; user_id?: number }) => call<Synced>("POST", `sites/${id}/login`, login, undefined, 3_600_000);
+export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`, undefined, undefined, 3_600_000);
 
 /** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */
 export interface ImportReport { added: number[]; updated: number[]; rejected: [number, Said][]; blank: number; notes: [number, Said][] }
@@ -456,7 +474,7 @@ export interface SettingsState {
   headers: { enabled: boolean; keep_days: number; unknown_response: "value" | "length"; unknown_request: "value" | "length"; record: string[] };
 }
 export interface Phone { key: string | null; addresses: string[]; error: Said | null }
-export interface Update { channel: "release" | "prerelease"; auto: boolean; current: string; latest: string | null; newer: boolean; notes: string | null; url: string | null; checked_ms: number | null; installed: boolean; step: UpdateStep | null; error: Said | null }
+export interface Update { channel: "release" | "prerelease"; auto: boolean; latest: string | null; newer: boolean; url: string | null; checked_ms: number | null; installed: boolean; step: UpdateStep | null; error: Said | null }
 /** 正在做的更新走到哪一步。done 和 total 是字节数。 */
 export type UpdateStep = { name: "downloading"; done: number; total: number } | { name: "waiting" } | { name: "installing" };
 export interface DiskUsage { disk_bytes: number; limit_bytes: number; oldest_ms: number; error: Said | null }

@@ -6,7 +6,7 @@ import { FAILURES, toRequests } from "../../shell/routes";
 import { RANGES } from "../../span";
 import * as T from "../../text";
 import { Card, ChartPress, Mini, Spark, type Tone } from "../../ui";
-import { GROW, TEXT } from "../../ui/tokens";
+import { TEXT } from "../../ui/tokens";
 import { TipLine } from "./Chart";
 import { type Bucket, buckets, cacheOf, calm, firstOf, okRate, previous, range, type Sum, tokensOf, totals } from "./data";
 
@@ -93,7 +93,7 @@ function Mix() {
     <If when={parts().length} else={<Text class="text-xs text-muted-foreground">{t("common.no_requests_in_range")}</Text>}>
       <View class="gap-2">
         <View class="h-2.5 flex-row gap-0.5 overflow-hidden rounded-full">
-          <Each of={parts()} key={(one) => one.key}>{(one) => <Piece part={one()} class={`h-full min-w-1 shrink ${GROW}`} width={one().share}><View class={`h-full w-full ${MIX[one().key]}`} /></Piece>}</Each>
+          <Each of={parts()} key={(one) => one.key}>{(one) => <Piece part={one()} class="h-full min-w-1 shrink" width={one().share}><View class={`h-full w-full ${MIX[one().key]}`} /></Piece>}</Each>
         </View>
         <View class="flex-row items-center justify-between gap-6">
           <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-4 gap-y-0.5">

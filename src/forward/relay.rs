@@ -132,6 +132,24 @@ impl Log {
         self.live.as_ref().map_or(AccountKind::ApiKey, |live| live.pick.account.kind)
     }
 
+    /// 响应头成功，但正文或流内事件报了错。内部探测只记录判定，不在这里操作号池。
+    pub(crate) fn rejection(&mut self, error: &[u8]) -> Decision {
+        classify(&Seen {
+            status: rules::normalize(error),
+            headers: &HeaderMap::new(),
+            body: error,
+            lost: None,
+            op: self.record().req.operation,
+            kind: self.kind(),
+            now_ms: crate::now_ms(),
+            renewed: true,
+            stripped: true,
+            auto_cache: false,
+            remote: false,
+            sealed: false,
+        })
+    }
+
     /// 是不是一次压缩。
     pub(crate) fn compacts(&self) -> Option<CompactKind> {
         self.record.as_deref()?.req.facts.compact
@@ -149,9 +167,22 @@ impl Log {
 
     /// 上游给出了第一段内容。流式的见到内容才算，非流式的收到正文就算。
     pub(crate) fn first_content(&mut self) {
+        if self.live.is_none() || self.this().ttft_ms.is_some() {
+            return;
+        }
         let elapsed = millis(self.start);
-        self.this().ttft_ms.get_or_insert(elapsed);
+        self.this().ttft_ms = Some(elapsed);
         self.flight.first(elapsed);
+    }
+
+    /// 在转换前记首字。内容和错误可能在同一块，提交也可能只是排队或超过暂存上限。
+    fn observe(&mut self, tap: &mut Tap, chunk: &Bytes) -> usize {
+        let had_content = tap.content();
+        let whole = tap.feed(chunk);
+        if !had_content && tap.content() {
+            self.first_content();
+        }
+        whole
     }
 
     pub(crate) fn keep(&mut self, (events, partial): (Vec<Bytes>, bool)) {
@@ -202,7 +233,7 @@ impl Log {
                 decision.next,
                 Next::Stop | Next::SameOnce | Next::StripOnce | Next::RefreshOnce | Next::CompactOnce
             );
-        let guessed = decision.scope != Scope::None && decision.until_ms.is_none();
+        let guessed = decision.rule != 31 && decision.scope != Scope::None && decision.until_ms.is_none();
         let enough = guessed && self.guesses >= MAX_GUESSES;
         if harmless || enough {
             return;
@@ -222,9 +253,6 @@ impl Log {
         let this = self.this();
         this.rule = rule;
         this.duration_ms = millis(live.sent);
-        if !committed && outcome != outcome::OK {
-            this.ttft_ms = None;
-        }
         let took_ms = this.duration_ms;
         // 用户中途按停的，上游已经建好了缓存。数 token 走单独的限流，不说明这个账号能用。
         let served = outcome == outcome::OK || outcome == outcome::CANCELED && committed;
@@ -451,8 +479,11 @@ impl Answer {
         complete
     }
 
-    pub(crate) fn feed(&mut self, chunk: Bytes) -> Result<(), Said> {
-        let whole = self.tap.as_mut().map_or(chunk.len(), |tap| tap.feed(&chunk));
+    pub(crate) fn feed(&mut self, chunk: Bytes, log: &mut Log) -> Result<(), Said> {
+        let whole = self.tap.as_mut().map_or(chunk.len(), |tap| log.observe(tap, &chunk));
+        if self.tap.is_none() && !chunk.is_empty() {
+            log.first_content();
+        }
         // WebSocket 不会自己收尾，终止事件由旁路认。
         if let (Some(Source::Socket(live)), Some(tap)) = (&mut self.source, &self.tap)
             && (tap.ended() || tap.failed().is_some())
@@ -509,10 +540,10 @@ impl Answer {
     }
 
     /// 上游关了流。最后一个事件没有空行收尾，但内容完整，就照样算数。返回有没有这样的事件。
-    pub(crate) fn last_event(&mut self) -> Result<bool, Said> {
+    pub(crate) fn last_event(&mut self, log: &mut Log) -> Result<bool, Said> {
         let Some(tap) = self.tap.as_mut().filter(|tap| tap.unclosed()) else { return Ok(false) };
         let blank = Bytes::from_static(b"\n\n");
-        tap.feed(&blank);
+        log.observe(tap, &blank);
         match &mut self.pipe {
             Pipe::Direct => {
                 self.flush();
@@ -721,7 +752,7 @@ impl Relay {
                 return;
             }
         }
-        if let Err(reason) = self.answer.feed(chunk) {
+        if let Err(reason) = self.answer.feed(chunk, &mut self.log) {
             return self.cut(reason);
         }
         self.watch();
@@ -738,7 +769,6 @@ impl Relay {
             self.answer.queued = false;
             self.timer = None;
             if tap.content() && tap.failed().is_none() {
-                self.log.first_content();
                 self.log.succeed(&self.answer.head.headers);
             }
         }
@@ -813,7 +843,7 @@ impl Relay {
 
     /// 上游关了流。
     fn finish(&mut self) {
-        if let Err(e) = self.answer.last_event() {
+        if let Err(e) = self.answer.last_event(&mut self.log) {
             return self.cut(e);
         }
         if self.failed_inside() {
@@ -838,21 +868,7 @@ impl Relay {
         }
         self.answer.source = None;
         self.answer.flush();
-        let op = self.log.record().req.operation;
-        let decision = classify(&Seen {
-            status: rules::normalize(&error),
-            headers: &HeaderMap::new(),
-            body: &error,
-            lost: None,
-            op,
-            kind: self.log.kind(),
-            now_ms: crate::now_ms(),
-            renewed: true,
-            stripped: true,
-            auto_cache: false,
-            remote: false,
-            sealed: false,
-        });
+        let decision = self.log.rejection(&error);
         self.log.punish(&decision);
         self.log.record().error_body = error;
         self.settle(outcome::INCOMPLETE, decision.rule, None);

@@ -55,7 +55,8 @@ type = "map"
 default = {}
 label = { zh = "自定义价格（优先于内置价格）。键：模型名或 渠道 ID/模型名；值：每百万 Token 美元价，输入/输出/缓存读取/缓存写入/1 小时缓存写入，后三项可省略，例如 3/15/0.3", en = "Custom prices, used before the built-in ones. Key: model, or channel ID/model. Value: USD per million tokens as input/output/cache read/cache write/1h cache write, the last three optional, e.g. 3/15/0.3" }
 
-# state：0 正常，1 用量不全，2 未定价，3 上游没报用量，4 缓存价未知，按输入价算，5 数字太大，已封顶。
+# 生成和压缩按尝试计价。非 2xx 或命中失败规则，且没有首字、没有用量时，不写费用行。
+# state：0 正常，1 用量不全或缺档按标准价算，2 未定价，3 没有用量（含出字后中断），4 缓存价未知，按输入价算，5 数字太大，已封顶。
 [[table]]
 columns = [
     "time_ms int", "request_id int", "seq int", "cost_nano int", "price_id int", "state int",

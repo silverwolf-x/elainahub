@@ -115,6 +115,10 @@ pub(crate) async fn watch_balances(app: Arc<App>) {
         tokio::time::sleep(WATCH).await;
         let now = crate::now_ms();
         let mut sites = app.pool.wallets_used();
+        // 还没有分组的登录站点也要查余额。
+        for site in app.config().sites.iter().filter(|site| site.logged()) {
+            sites.entry(site.id).or_insert(0);
+        }
         {
             let wallets = app.wallets();
             sites.retain(|id, used| {
@@ -162,10 +166,10 @@ pub(crate) async fn watch_usage(app: Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
         let mut reads = JoinSet::new();
-        for id in app.pool.usage_due(crate::now_ms()) {
+        for account in app.pool.usage_due(crate::now_ms()) {
             let app = app.clone();
             // 失败原因记在账号上。
-            reads.spawn(async move { app.pool.limits(&app, id).await });
+            reads.spawn(async move { app.pool.limits(&app, account, false).await });
         }
         while let Some(done) = reads.join_next().await {
             if let Err(e) = done {

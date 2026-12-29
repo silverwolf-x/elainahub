@@ -37,7 +37,7 @@ pub(super) fn shown(channel: &Channel) -> Discovery {
 
 /// 探测用哪个账号的密钥：第一个启用的 API 密钥账号。
 pub(crate) fn usable_key(app: &App, channel: &Channel) -> Option<(u32, String)> {
-    let mut accounts: Vec<_> = channel.accounts.iter().filter(|a| a.enabled).collect();
+    let mut accounts: Vec<_> = channel.accounts.iter().filter(|a| a.enabled && a.kind == AccountKind::ApiKey).collect();
     accounts.sort_by_key(|a| a.priority);
     accounts.into_iter().find_map(|a| match app.secrets.resolve(&a.secret)? {
         Secret::ApiKey(key) => Some((a.id, key)),
@@ -129,8 +129,7 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
 /// 官方预设有哪几种登录方式。
 pub(super) fn logins(preset: &str) -> &'static [&'static str] {
     match preset {
-        "anthropic" => &["oauth", "api_key", "setup_token", "client"],
-        "openai" => &["oauth", "api_key", "client"],
+        "anthropic" | "openai" => &["oauth", "api_key", "client"],
         "codex" => &["oauth", "client"],
         _ => &["api_key"],
     }
@@ -138,20 +137,12 @@ pub(super) fn logins(preset: &str) -> &'static [&'static str] {
 
 /// 密钥和登录方式对不对得上。时间 O(文字长)。
 fn check_keys(login: &str, fields: &Map<String, Value>) -> Result<(), Failure> {
-    let keys = ["key", "keys"].iter().filter_map(|name| fields.get(*name)?.as_str()).collect::<Vec<_>>().join("\n");
-    let mut lines = keys.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
-    let needs_keys = matches!(login, "api_key" | "setup_token");
-    if needs_keys && lines.peek().is_none() {
+    let has_keys = ["key", "keys"].iter().filter_map(|name| fields.get(*name)?.as_str()).any(|s| !s.trim().is_empty());
+    if login == "api_key" && !has_keys {
         return Err(Failure::bad(Said::new("error.key_missing")));
     }
-    if !needs_keys && lines.peek().is_some() {
+    if login != "api_key" && has_keys {
         return Err(Failure::bad(Said::new("error.key_unneeded")));
-    }
-    if login == "setup_token" && lines.any(|line| !line.starts_with("sk-ant-oat")) {
-        return Err(Failure::bad(Said::new("error.setup_token_invalid")));
-    }
-    if login == "api_key" && lines.any(|line| line.starts_with("sk-ant-oat")) {
-        return Err(Failure::bad(Said::new("error.setup_token_given")));
     }
     Ok(())
 }
@@ -266,7 +257,7 @@ pub(super) async fn spend(app: &App, id: u32) -> Outcome {
     Ok(json!(found))
 }
 
-/// 重新探测。失败时什么都不改。登录账号的接口是写死的，没有东西可探测。
+/// 重新探测。失败时保留旧端点，明确的密钥失效记在被测账号上。
 pub(super) async fn rediscover(app: &Arc<App>, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
