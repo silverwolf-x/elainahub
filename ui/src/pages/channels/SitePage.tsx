@@ -34,14 +34,14 @@ function Basics(props: { site: Site }) {
     </Card>
   );
 }
-/** 一个站点自己的页：它的几项，用于全部分组的设置，全部分组。gone 是它被删掉以后做的事。 */
+/** 一个站点自己的页：它的几项，全部分组，最后是用于全部分组的设置。进来多半是看和管分组，所以分组在前。gone 是它被删掉以后做的事。 */
 export function SitePage(props: { site: Site; gone: (id: number) => void }) {
   return (
     <>
       <Page class="pb-20">
         <Basics site={props.site} />
-        <If when={Object.keys(props.site.groups).length}><SiteSettings site={props.site} /></If>
         <SiteGroups site={props.site} />
+        <If when={Object.keys(props.site.groups).length}><SiteSettings site={props.site} /></If>
       </Page>
       <Batch gone={props.gone} />
     </>
