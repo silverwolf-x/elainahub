@@ -1,7 +1,7 @@
 import { cleanup, colorScheme, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, followHello, locked, redeem, restore, signIn, why } from "../api";
+import { adminToken, Failure, followHello, locked, redeem, restore, signIn, why } from "../api";
 import { followPlugins } from "../pages/plugins/data";
 import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
 import { RequestsHead } from "../pages/Requests";
@@ -11,7 +11,7 @@ import { ChannelsHead, ChannelsTitle } from "../pages/Channels";
 import { Icon, IconButton, Page, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { accountsDown, Banners } from "./Banners";
-import { dropLogin, go, login, PAGES, route } from "./routes";
+import { dropLogin, go, login, moved, PAGES, route } from "./routes";
 import { SignIn, spent } from "./SignIn";
 import { Version } from "./Version";
 
@@ -31,19 +31,36 @@ async function boot() {
 }
 void boot();
 
-/** 地址里带来的登录。换不成就留着原来的口令：点了旧链接时本来可能就进得去。 */
+/** 地址里带来的登录，一次只办一个。换不成就留着原来的口令：点了旧链接时本来可能就进得去。 */
+let entering = false;
 async function enter() {
-  const given = login();
-  if (!given) return;
+  if (entering) return;
+  entering = true;
   try {
-    await (given.kind === "o" ? redeem(given.value) : signIn(given.value));
-  } catch (error) {
-    // 票用过或过期时还没登录，落到登录页说明。
-    if (given.kind === "o") spent.set(true);
-    if (given.kind !== "o" || adminToken()) toast({ text: why(error), tone: "red" });
+    // 每一轮都现读地址：等的时候又打开了另一个登录链接，就改办那个。
+    for (let given = login(); given; given = login()) {
+      let wrong: unknown;
+      try {
+        await (given.kind === "o" ? redeem(given.value) : signIn(given.value));
+      } catch (error) {
+        wrong = error;
+      }
+      // 没等到回答不算口令错，留着再试。票只能用一次，不重试。
+      if (given.kind === "t" && wrong instanceof Failure && (wrong.code === "timeout" || wrong.code === "network")) {
+        await new Promise((done) => setTimeout(done, 1000));
+        continue;
+      }
+      if (login()?.value !== given.value) continue;
+      dropLogin();
+      if (!wrong) continue;
+      await moved();
+      // 票用过或过期时还没登录，落到登录页说明。
+      if (given.kind === "o") spent.set(true);
+      if (given.kind !== "o" || adminToken()) toast({ text: why(wrong), tone: "red" });
+    }
+  } finally {
+    entering = false;
   }
-  // 等的时候又打开了另一个登录链接，那个还没办，留着。
-  if (login()?.value === given.value) dropLogin();
 }
 
 function flip() {
