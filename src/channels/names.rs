@@ -39,6 +39,8 @@ pub(crate) struct Rule {
     /// 用户写了自己的正则。只开关过的不算。
     pub changed: bool,
     pub enabled: bool,
+    /// 用户明确写的开或关，没写是 `None`。
+    pub set: Option<bool>,
     /// 用户写了正则才有，这时不再用默认规则。
     regex: Option<Regex>,
     /// 价表里有它的带日期版本，而且不是同一个模型，所以不认别的日期。
@@ -59,6 +61,8 @@ pub(crate) struct Names {
     /// 渠道列出的名字，建快照时归好。
     known: HashMap<String, Option<usize>>,
     any_off: bool,
+    /// 没写开关的名字算启用。
+    auto: bool,
 }
 
 /// 中转写在模型名末尾的强度，AxonHub 和 new-api 认的那几个。
@@ -172,8 +176,8 @@ pub(crate) fn is_marked(model: &str) -> bool {
 
 impl Names {
     /// `models` 是空的（插件关着）时不归类，只留下用户的开关。时间 O(型号数 + 用户规则数)。
-    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>) -> Result<Names, Said> {
-        let mut names = Names::default();
+    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>, auto: bool) -> Result<Names, Said> {
+        let mut names = Names { auto, ..Names::default() };
         for model in models {
             let own = user.get(&model.name);
             let pattern = own.and_then(|own| own.pattern.as_deref());
@@ -199,11 +203,13 @@ impl Names {
             match own.pattern.as_deref().filter(|_| !models.is_empty()) {
                 Some(pattern) => names.add(name, "", Some(pattern), Some(own))?,
                 None => {
-                    names.toggles.insert(name.clone(), own.enabled);
+                    if let Some(on) = own.enabled {
+                        names.toggles.insert(name.clone(), on);
+                    }
                 }
             }
         }
-        names.any_off = names.rules.iter().any(|r| !r.enabled) || names.toggles.values().any(|on| !on);
+        names.any_off = !auto || names.rules.iter().any(|r| !r.enabled) || names.toggles.values().any(|on| !on);
         Ok(names)
     }
 
@@ -219,7 +225,8 @@ impl Names {
             pattern: pattern.map_or_else(|| hyphens(&clean(name).0, "-?"), str::to_owned),
             builtin: false,
             changed: pattern.is_some(),
-            enabled: own.is_none_or(|own| own.enabled),
+            enabled: own.and_then(|own| own.enabled).unwrap_or(self.auto),
+            set: own.and_then(|own| own.enabled),
             regex: pattern.map(compile).transpose().map_err(|why| Said::new("error.start.model_regex").with("name", name).with("why", why))?,
             strict: false,
         });
@@ -320,13 +327,19 @@ impl Names {
         self.find(model).and_then(|at| self.rules[at].price)
     }
 
-    /// 用户停用了这个名字，或它归到的官方名。
+    /// 这个名字或它归到的官方名是停用的：明确关掉，或关了自动启用而没有明确打开。
     pub fn is_off(&self, model: &str) -> bool {
         self.any_off
             && match self.find(model) {
                 Some(at) => !self.rules[at].enabled || self.toggles.get(model) == Some(&false),
-                None => self.toggles.get(model) == Some(&false),
+                None => !self.toggles.get(model).copied().unwrap_or(self.auto),
             }
+    }
+
+    /// 这个名字或它归到的官方名被明确关掉了。
+    pub fn denied(&self, model: &str) -> bool {
+        self.toggles.get(model) == Some(&false)
+            || self.find(model).is_some_and(|at| self.rules[at].set == Some(false))
     }
 
     /// `official` 的规则存成 `pattern` 后，渠道列出的名字里哪些归到它。和真正归类是同一套函数。
@@ -337,9 +350,9 @@ impl Names {
             None
         } else {
             let mut user = user.clone();
-            let own = user.entry(official.to_owned()).or_insert(NameConfig { pattern: None, enabled: true, split: true });
+            let own = user.entry(official.to_owned()).or_insert(NameConfig { pattern: None, enabled: None, split: true });
             own.pattern = Some(pattern.to_owned());
-            Some(Names::new(models, &user)?)
+            Some(Names::new(models, &user, self.auto)?)
         };
         let next = changed.as_ref().unwrap_or(self);
         let fits = |model: &&str| next.official(model).is_some_and(|found| **found == *official);

@@ -304,7 +304,7 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
     req.models.retain(|name| client.allows(name));
     match (official, snapshot.plugins.request(&mut req, &|_| true)) {
         (Some(official), plugin) if plugin.as_ref().is_none_or(|reply| reply.status == 200) => official
-            .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name))
+            .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name) && !snapshot.routes.is_off(name))
             .unwrap_or_else(|why| error_reply(Protocol::Responses, StatusCode::INTERNAL_SERVER_ERROR, &why.text(&snapshot.config.language))),
         (_, Some(plugin)) => plugin_reply(plugin),
         (_, None) => json_reply(StatusCode::OK, &model_list(&req.models)),

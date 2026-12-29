@@ -196,7 +196,7 @@ pub struct ModelConfig {
 pub struct NameConfig {
     /// 匹配整个干净的名字。`None` 沿用默认规则。
     pub pattern: Option<String>,
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     /// 名字末尾的强度要不要拆出来，默认拆。
     pub split: bool,
 }
@@ -248,6 +248,8 @@ pub struct Config {
     pub proxy: String,
     /// 请求发出去却不知道结果时，要不要再发一次。可能多付一次输入的钱，换来对话不中断。
     pub replay_unknown: bool,
+    /// 没写开关的模型名算启用。关掉后只对外提供模型页里打开的和自定义的。
+    pub auto_enable_models: bool,
     /// 会话多少分钟没有请求就不再固定账号，0 是不固定。
     pub sticky_minutes: u32,
     /// 账号额度用到百分之几就先用别的，0 是不管。
@@ -287,6 +289,7 @@ impl Default for Config {
             allowed_hosts: Vec::new(),
             proxy: String::new(),
             replay_unknown: true,
+            auto_enable_models: true,
             sticky_minutes: 60,
             quota_percent: 95,
             retry_empty: false,
