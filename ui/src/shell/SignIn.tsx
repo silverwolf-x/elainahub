@@ -1,6 +1,6 @@
 import { announce, cleanup, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
-import { adopt, getSession, locked, openSignIn, type Session, signIn, useLanguage, why } from "../api";
+import { adopt, Failure, getSession, locked, openSignIn, type Session, signIn, useLanguage, why } from "../api";
 import { Button, Card, Field, TextField } from "../ui";
 import { here } from "./routes";
 
@@ -70,14 +70,15 @@ export function SignIn() {
     try {
       await signIn(token);
     } catch (error) {
-      wrong.set(why(error));
+      wrong.set(error instanceof Failure && error.status === 403 ? t("shell.token_refused") : why(error));
       announce(wrong());
     }
     busy.set(false);
   };
   const tokenForm = (help: string, main: boolean) => (
     <View class="gap-3">
-      <Field label={t("shell.token")} help={help} error={wrong() || null}>
+      <Note text={help} />
+      <Field label={t("shell.token")} error={wrong() || null}>
         <TextField secret label={t("shell.token")} placeholder={t("shell.token_hint")} value={text()} invalid={!!wrong()} onChange={(value) => text.set(value)} onSubmit={submit} />
       </Field>
       <Button text={t("shell.sign_in")} variant={main ? "primary" : "secondary"} busy={busy()} disabled={!text().trim()} onPress={submit} />
@@ -91,7 +92,6 @@ export function SignIn() {
         <If when={spent()}><Note text={t("shell.link_spent")} /></If>
         <If when={!info() && !down()}><Note text={t("shell.checking")} /></If>
         <If when={down()}>
-          <Note text={t("shell.unreachable")} />
           <Text class="text-sm text-destructive">{down()}</Text>
           <Button text={t("shell.retry")} variant="primary" busy={busy()} onPress={load} />
         </If>

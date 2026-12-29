@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { type InputRef, type JSX, signal, Text, View } from "nsh";
 import { Button as Base, Checkbox as BaseCheckbox, Input, Switch as BaseSwitch } from "nsh/base";
-import { CopyButton, IconButton } from "./Button";
+import { IconButton } from "./Button";
 import { Icon, type IconName } from "./Icon";
 import { RING, SIZE } from "./tokens";
 
@@ -37,7 +37,7 @@ export interface TextFieldProps {
   mono?: boolean;
   /** 多行。 */
   multiline?: boolean;
-  /** 遮住内容，带眼睛和复制。 */
+  /** 遮住内容，带显示按钮。 */
   secret?: boolean;
   number?: boolean;
   invalid?: boolean;
@@ -73,7 +73,6 @@ export function TextField(props: TextFieldProps) {
       <If when={props.clearable && props.value}><IconButton icon="close" label={t("ui.clear")} onPress={() => props.onChange("")} /></If>
       <If when={props.secret}>
         <IconButton icon={shown() ? "eyeoff" : "eye"} label={shown() ? t("ui.hide") : t("ui.show")} onPress={() => shown.update((on) => !on)} />
-        <CopyButton text={() => props.value} />
       </If>
     </View>
   );
