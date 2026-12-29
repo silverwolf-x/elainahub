@@ -10,7 +10,7 @@ version() {
   hash=${desc##*-g} rest=${desc%-g*}
   count=${rest##*-} tag=${rest%-*}
   tag=${tag#v}
-  if [ "$count" = 0 ]; then echo "$tag+g$hash"; return; fi
+  if [ "$count" = 0 ]; then echo "$tag"; return; fi
   cargo=$(sed -n '/^\[package\]/,/^\[features\]/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
   [[ $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $cargo =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
     { echo "::error::标签 v$tag 或 Cargo.toml 的版本 '$cargo' 不是 x.y.z" >&2; return 1; }
