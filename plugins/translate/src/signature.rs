@@ -81,10 +81,15 @@ impl Thinking<'_> {
     }
 }
 
-/// 工具调用编号里 Anthropic 不收的字符换成下划线。
+/// 工具调用编号里 Anthropic 不收的字符换成下划线，末尾加哈希：只换字符的话 `a.b` 和 `a:b` 会撞名。
+/// 时间 O(编号长度)。
 pub fn plain_id(id: &str) -> Text<'_> {
     let fine = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    if id.chars().all(fine) { id.into() } else { id.replace(|c| !fine(c), "_").into() }
+    if id.chars().all(fine) {
+        return id.into();
+    }
+    let hash = id.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("{}_{hash:08x}", id.replace(|c| !fine(c), "_")).into()
 }
 
 /// 同协议直通前的清洗：本厂的签名去掉标记，别家的连推理一起去掉。其余字节不动。

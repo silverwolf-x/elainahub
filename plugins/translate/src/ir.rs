@@ -226,26 +226,27 @@ impl Reasoning {
         self.effort == Some(Effort::None) || self.budget == Some(0)
     }
 
-    /// 只给了预算时折算成强度。档位照 pansy。
+    /// 只给了预算时折算成强度。档位照 AxonHub。
     pub fn effort(&self) -> Option<Effort> {
         self.effort.or_else(|| {
             self.budget.map(|b| match b {
                 0 => Effort::None,
-                1..4096 => Effort::Low,
-                4096..16384 => Effort::Medium,
-                _ => Effort::High,
+                ..=5000 => Effort::Low,
+                ..=15000 => Effort::Medium,
+                ..=30000 => Effort::High,
+                _ => Effort::Xhigh,
             })
         })
     }
 
-    /// 只给了强度时折算成预算。
+    /// 只给了强度时折算成预算。Gemini 的档位，照 AxonHub。
     pub fn budget(&self) -> u64 {
         self.budget.unwrap_or(match self.effort {
             Some(Effort::None) => 0,
             Some(Effort::Minimal) => 1024,
-            Some(Effort::Low) => 4096,
-            Some(Effort::Medium) | None => 10_240,
-            Some(Effort::High) => 31_999,
+            Some(Effort::Low) => 1024,
+            Some(Effort::Medium) | None => 8192,
+            Some(Effort::High) => 24_576,
             Some(Effort::Xhigh | Effort::Max) => 63_999,
         })
     }

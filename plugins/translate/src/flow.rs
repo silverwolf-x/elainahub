@@ -20,6 +20,14 @@ pub trait Reader: Send {
     fn body(&mut self, data: &Node<'_>, flow: &mut Flow) -> Result<(), String>;
     /// 流正常结束，把还攥着的几个字交出来。
     fn done(&mut self, _flow: &mut Flow) {}
+    /// 停止原因和用量都到了，不用再等结束标记。
+    fn complete(&self, _flow: &Flow) -> bool {
+        false
+    }
+    /// 没说停止原因就断开，但看得出已经说完了。
+    fn settled(&self, _flow: &Flow) -> bool {
+        false
+    }
 }
 
 /// 回答引用的一个网址。位置按字符计，只有 OpenAI 系的上游给。

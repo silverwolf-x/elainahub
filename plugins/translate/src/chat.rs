@@ -381,7 +381,7 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
     });
 }
 
-fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, context: &mut Context<'_>) {
+fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pad: bool, context: &mut Context<'_>) {
     let path = Field::Thinking.path(context.client);
     let gemini = signature::vendor_of(protocol::GEMINI);
     // Gemini 3 起每一轮的第一个调用必须有签名，别家发起的调用用官方的占位值。
@@ -405,6 +405,10 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, co
     let text = joined(texts, "");
     if text.is_empty() && !has_calls && reasoning.is_none() {
         return;
+    }
+    // DeepSeek 开着思考时每条助手消息都要有这个字段，没有的给空串。
+    if reasoning.is_none() && pad {
+        reasoning = Some(Default::default());
     }
     list.object(|o| {
         o.str("role", "assistant");
@@ -503,6 +507,10 @@ pub fn cache_key(key: &str) -> Cow<'_, str> {
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let reasoner = context.quirk("max_completion_tokens").unwrap_or(false) || models::openai_reasoner(context.model);
     let carries = carry::wanted(context.quirks, context.model);
+    let pad = carries
+        && context.settings.reasoning_carry
+        && context.model.to_ascii_lowercase().contains("deepseek")
+        && !request.reasoning.is_some_and(|r| r.off());
     json::object(out, |o| {
         o.str("model", context.model);
         o.list("messages", |l| {
@@ -515,7 +523,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             for message in &request.messages {
                 match message.role {
                     Role::User => write_user(l, message, context),
-                    Role::Assistant => write_assistant(l, message, carries, context),
+                    Role::Assistant => write_assistant(l, message, carries, pad, context),
                 }
             }
         });
@@ -630,7 +638,18 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.str("prompt_cache_key", &cache_key(key));
         }
         if let Some(user) = &request.user {
-            if user.len() <= MAX_USER { o.str("user", user) } else { context.lose(Field::User) }
+            // GLM 和豆包只收 6 到 128 个字符。超长的换成会话编号或哈希，不截断：截掉的正是区分会话的那一段。
+            if name.contains("glm") || name.contains("doubao") {
+                match user.len() {
+                    ..6 => context.lose(Field::User),
+                    6..=128 => o.str("user", user),
+                    _ => o.str("user", &cache_key(user)),
+                }
+            } else if user.len() <= MAX_USER {
+                o.str("user", user)
+            } else {
+                context.lose(Field::User)
+            }
         }
         if context.stream {
             o.put("stream", true);
@@ -758,6 +777,10 @@ pub struct Upstream {
     think: Think,
     /// 可能是标签开头的几个字。
     held: String,
+    /// 写出过正文、推理或调用。
+    wrote: bool,
+    /// 单独的用量块到了，它是流里最后一块。
+    tail: bool,
 }
 
 impl Upstream {
@@ -765,6 +788,7 @@ impl Upstream {
         if text.is_empty() {
             return;
         }
+        self.wrote = true;
         if self.think == Think::Outside {
             return flow.text(text);
         }
@@ -810,6 +834,7 @@ impl Upstream {
     }
 
     fn call(&mut self, call: &Node<'_>, index: u64, flow: &mut Flow) -> Result<(), String> {
+        self.wrote = true;
         let id = call.str("id").unwrap_or_default();
         let known = self.calls.iter().rfind(|(i, known, _)| *i == index && (id.is_empty() || known == id));
         let name = call.at(&["function", "name"]).and_then(Node::text).unwrap_or_default();
@@ -878,6 +903,15 @@ impl Upstream {
 }
 
 impl Reader for Upstream {
+    fn complete(&self, flow: &Flow) -> bool {
+        flow.stopped() && flow.usage.output > 0
+    }
+
+    /// 只认单独的用量块：有的上游每一块都带用量，那种断在半中间的不能算说完。时间 O(1)。
+    fn settled(&self, flow: &Flow) -> bool {
+        self.tail && self.wrote && !flow.cut_short()
+    }
+
     fn done(&mut self, flow: &mut Flow) {
         self.flush(flow);
         // 名字始终没来的，照原样交给客户端。
@@ -911,6 +945,7 @@ impl Reader for Upstream {
         }
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
+            self.tail |= data.list("choices").is_empty() && usage.is_object();
         }
         Ok(())
     }

@@ -99,6 +99,19 @@ pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, b
     (out, removed)
 }
 
+/// 客户端用来标明自己是谁的头。Codex 官方后端不认，带过去只是交出指纹（AxonHub 的 `ScrubClientFingerprintHeaders`）。
+/// 时间 O(头数)。
+pub(crate) fn strip_attribution(headers: &mut HeaderMap) {
+    let private = |name: &&HeaderName| {
+        let n = name.as_str();
+        ["http-referer", "x-title", "x-platform"].contains(&n) || n.starts_with("x-zcode-") || n.starts_with("x-os-")
+    };
+    let names: Vec<HeaderName> = headers.keys().filter(private).cloned().collect();
+    for name in names {
+        headers.remove(name);
+    }
+}
+
 /// 换协议时，只留下和协议无关的头。
 pub(crate) fn translate_headers(headers: &mut HeaderMap, target: Protocol) {
     let native = |name: &&HeaderName| NATIVE_PREFIXES.iter().any(|p| name.as_str().starts_with(p));

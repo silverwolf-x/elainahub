@@ -338,6 +338,10 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                 Part::Media(media) => write_media(o, media, context),
                 Part::Call(call) => {
                     o.object("functionCall", |o| {
+                        // 同名调用并行时靠编号和结果对上。
+                        if !call.id.is_empty() {
+                            o.str("id", &call.id);
+                        }
                         o.str("name", &call.name);
                         if call.custom {
                             o.raw("args", &custom_tools::arguments(&call.args));
@@ -350,8 +354,21 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                     }
                 }
                 Part::Result(result) => o.object("functionResponse", |o| {
+                    if !result.id.is_empty() {
+                        o.str("id", &result.id);
+                    }
                     o.str("name", result.name.as_deref().unwrap_or("tool"));
-                    o.object("response", |o| o.str(if result.failed { "error" } else { "output" }, &result.text()));
+                    let text = result.text();
+                    // 本来就是 JSON 对象的结果原样给。带 `$ref` 的除外：Gemini 把它当媒体引用。
+                    let object = !result.failed
+                        && text.trim_start().starts_with('{')
+                        && !text.contains(r#""$ref""#)
+                        && json::parse(text.as_bytes()).is_ok_and(|n| n.is_object());
+                    if object {
+                        o.raw("response", &text);
+                    } else {
+                        o.object("response", |o| o.str(if result.failed { "error" } else { "output" }, &text));
+                    }
                 }),
                 Part::Thinking(_) => {}
             }

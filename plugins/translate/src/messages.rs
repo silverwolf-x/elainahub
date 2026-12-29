@@ -140,6 +140,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         Some("disabled" | "between_tools") => Some(Reasoning { effort: Some(Effort::None), budget: None }),
         Some("enabled") => {
             let budget = thinking.and_then(|mut t| t.take("budget_tokens")).and_then(|n| n.as_u64());
+            // 开了思考却既没预算也没强度的按中档。
+            let effort = effort.or(budget.is_none().then_some(Effort::Medium));
             Some(Reasoning { effort, budget })
         }
         Some(_) => Some(Reasoning { effort: effort.or(Some(Effort::High)), budget: None }),
@@ -495,7 +497,15 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 effort = reasoning.effort();
             }
             Some(reasoning) => {
-                let mut budget = reasoning.budget().max(1024);
+                // Claude 的档位比 Gemini 的宽，照 AxonHub。
+                let mut budget = reasoning
+                    .budget
+                    .unwrap_or(match reasoning.effort {
+                        Some(Effort::None | Effort::Minimal | Effort::Low) => 5000,
+                        Some(Effort::Medium) | None => 15_000,
+                        Some(Effort::High | Effort::Xhigh | Effort::Max) => 30_000,
+                    })
+                    .max(1024);
                 // 要给回答留出位置，加起来又不能超过这些型号的输出上限。
                 if request.max_tokens.is_none() || max_tokens <= budget {
                     let cap = match context.about.output {

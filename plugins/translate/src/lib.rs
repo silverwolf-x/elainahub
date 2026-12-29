@@ -179,7 +179,14 @@ impl Turn {
                     }
                 }
                 data => match json::parse(data) {
-                    Ok(node) => self.reader.event(name, &node, flow)?,
+                    Ok(node) => {
+                        self.reader.event(name, &node, flow)?;
+                        // 有的上游说完了不断开，客户端不用跟着等。
+                        if self.reader.complete(flow) {
+                            self.reader.done(flow);
+                            flow.finish();
+                        }
+                    }
                     Err(_) => flow.losses.add("event:(not JSON)"),
                 },
             },
@@ -189,7 +196,7 @@ impl Turn {
             }
             event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("The upstream disconnected")),
             // Chat 和 Gemini 的流没有单独的结束事件，断开前说过为什么停就算说完。
-            event::END if flow.stopped() => {
+            event::END if flow.stopped() || self.reader.settled(flow) => {
                 self.reader.done(flow);
                 flow.finish();
             }

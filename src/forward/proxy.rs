@@ -26,7 +26,7 @@ use crate::accounts::client_login::Login;
 use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
 use crate::forward::outgoing::{
-    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
+    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, strip_attribution, translate_headers, upstream_uri,
     wire_headers,
 };
 use crate::forward::relay::{Answer, Convert, Log, Pipe, Relay, Source};
@@ -567,6 +567,9 @@ impl Flow<'_> {
         let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
         if target != self.protocol {
             translate_headers(&mut headers, target);
+        }
+        if account.kind == AccountKind::Codex {
+            strip_attribution(&mut headers);
         }
         let attempt =
             AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
