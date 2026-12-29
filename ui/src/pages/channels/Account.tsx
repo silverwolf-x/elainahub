@@ -1,6 +1,8 @@
 import { t } from "nsh/i18n";
 import { signal, View } from "nsh";
 import { type Account, accountAction, accountSecret, type Channel, say } from "../../api";
+import { Jump } from "../../shell/Jump";
+import { FAILURES } from "../../shell/routes";
 import * as T from "../../text";
 import { KIND } from "../../text";
 import { Button, Confirm, CopyButton, Drawer, EditField, Field, Label, Section, StateMark, Switch, TextField, toast } from "../../ui";
@@ -12,8 +14,16 @@ import { keyOf, test, testing } from "./test";
 /** 开着抽屉的账号。 */
 export const opened = signal<number | null>(null);
 
-function Fact(props: { name: string; text: string; tone?: "red" }) {
-  return <If when={props.text}><View class="min-h-6 flex-row items-start gap-3"><View class="w-20"><Label size="xs" tone="muted" text={props.name} /></View><Label wrap grow tone={props.tone} text={props.text} /></View></If>;
+/** 一行：名字和值。给了 see 就能点，关上抽屉去看对应的请求。 */
+function Fact(props: { name: string; text: string; tone?: "red"; see?: { label: string; query: Record<string, string>; before: () => void } }) {
+  return (
+    <If when={props.text}>
+      <View class="min-h-6 flex-row items-start gap-3">
+        <View class="w-20"><Label size="xs" tone="muted" text={props.name} /></View>
+        <If when={props.see} else={<Label wrap grow tone={props.tone} text={props.text} />}>{(see) => <Jump {...see()}><Label wrap tone={props.tone} text={props.text} tip={see().label} /></Jump>}</If>
+      </View>
+    </If>
+  );
 }
 export function AccountDrawer(props: { channel: Channel }) {
   const asking = signal(false);
@@ -41,7 +51,8 @@ export function AccountDrawer(props: { channel: Channel }) {
                 <If when={["cooling", "restricted", "needs_login"].includes(one().status.state) || one().limited.length}><Button size="sm" text={t("channels.retry_now")} busy={busy().reset} onPress={() => act("reset", t("channels.usable_again"))} /></If></View>
               <Fact name={t("channels.kind")} text={[KIND[one().kind], one().plan].filter(Boolean).join(" · ")} /><Fact name={t("channels.email")} text={one().email} />
               <Fact name={t("channels.multiplier")} text={one().balance?.rate != null ? `×${one().balance!.rate}` : say(one().balance?.rate_why)} />
-              <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} /><Fact name={t("channels.last_error")} tone="red" text={say(one().last_error)} />
+              <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} see={one().last_used_ms > 0 ? { label: t("channels.see_account_requests"), query: { account: String(one().id) }, before: close } : undefined} />
+              <Fact name={t("channels.last_error")} tone="red" text={say(one().last_error)} see={{ label: t("board.see_failed"), query: { account: String(one().id), ...FAILURES }, before: close }} />
             </Section>
             <If when={one().kind !== "client_login"}>
               <Section title={signedIn(one()) ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy().usage || busy().balance} onPress={() => act(signedIn(one()) ? "usage" : "balance", t("channels.updated"))} />}>
