@@ -594,18 +594,15 @@ pub struct Upstream {
     held: Vec<(u64, String, Option<String>)>,
     /// 上游做过的联网搜索。
     searches: search::Found,
-    text_parts: HashSet<(u64, u64)>,
+    /// 中转可能漏写或错写增量编号，不能只靠编号判断正文是否已发。
+    streaming_text: bool,
+    added: (u64, u64),
     current_text: Option<(u64, u64)>,
 }
 
 impl Upstream {
-    // 正文、引用可能分别到达增量、块结束、输出项结束和整轮结束。只补当前块的引用。
-    fn text_part(&mut self, key: (u64, u64), part: &Node<'_>, flow: &mut Flow) {
-        if self.text_parts.insert(key) {
-            self.current_text = Some(key);
-            flow.text_boundary();
-            flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
-        }
+    // 快照仅能给仍在写的正文块补引用。平均时间和空间 O(引用总长)。
+    fn annotations(&mut self, key: (u64, u64), part: &Node<'_>, flow: &mut Flow) {
         for annotation in part.list("annotations") {
             self.searches.cite(annotation);
             if self.current_text == Some(key) {
@@ -619,8 +616,14 @@ impl Upstream {
         let streamed = self.seen.contains(&index);
         match item.str("type").unwrap_or_default() {
             "message" => {
+                let emitted = std::mem::take(&mut self.streaming_text) || streamed;
                 for (at, part) in (0..).zip(item.list("content")) {
-                    self.text_part((index, at), part, flow);
+                    if !emitted {
+                        self.current_text = Some((index, at));
+                        flow.text_boundary();
+                        flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                    }
+                    self.annotations((index, at), part, flow);
                 }
             }
             "web_search_call" => self.searches.item(item, flow),
@@ -733,19 +736,30 @@ impl Reader for Upstream {
             }
             "response.output_item.added" => {
                 self.listed = true;
+                self.added = (index, 0);
                 if let Some(item) = data.get("item") {
                     self.open(index, item, flow);
                 }
             }
+            "response.content_part.added" => {
+                self.added = (
+                    data.get("output_index").and_then(Node::as_u64).unwrap_or(self.added.0),
+                    data.number("content_index"),
+                );
+            }
             "response.content_part.done" => {
                 if let Some(part) = data.get("part") {
-                    self.text_part((index, data.number("content_index")), part, flow);
+                    self.annotations((index, data.number("content_index")), part, flow);
                 }
             }
             "response.output_text.delta" | "response.refusal.delta" => {
-                self.seen.insert(index);
-                let key = (index, data.number("content_index"));
-                if self.text_parts.insert(key) {
+                let key = (
+                    data.get("output_index").and_then(Node::as_u64).unwrap_or(self.added.0),
+                    data.get("content_index").and_then(Node::as_u64).unwrap_or(self.added.1),
+                );
+                self.streaming_text = true;
+                self.seen.insert(key.0);
+                if self.current_text != Some(key) {
                     self.current_text = Some(key);
                     flow.text_boundary();
                 }
@@ -795,6 +809,9 @@ impl Reader for Upstream {
                 self.listed = true;
                 if let Some(item) = data.get("item") {
                     self.item(index, item, flow)?;
+                    if item.str("type") == Some("message") {
+                        self.seen.insert(index);
+                    }
                 }
             }
             "response.completed" | "response.incomplete" => {
@@ -811,9 +828,17 @@ impl Reader for Upstream {
                     for (index, item) in (0..).zip(response.list("output")) {
                         if whole {
                             self.open(index, item, flow);
-                        }
-                        if whole || matches!(item.str("type"), Some("message" | "web_search_call")) {
                             self.item(index, item, flow)?;
+                        } else {
+                            match item.str("type") {
+                                Some("web_search_call") => self.searches.item(item, flow),
+                                Some("message") => {
+                                    for (at, part) in (0..).zip(item.list("content")) {
+                                        self.annotations((index, at), part, flow);
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     self.searches.flush(flow);
@@ -839,7 +864,6 @@ impl Reader for Upstream {
             // 下面这些只是同一内容的另一种报告。
             "response.queued"
             | "response.in_progress"
-            | "response.content_part.added"
             | "response.output_text.done"
             | "response.refusal.done"
             | "response.reasoning_text.done"
