@@ -1,6 +1,7 @@
 import { signal, View, windowSize } from "nsh";
 import { t } from "nsh/i18n";
 import { call, type ClientKey, getModels, pointer } from "../../api";
+import { toRequests } from "../../shell/routes";
 import { Button, Card, Checkbox, complain, CopyButton, Dialog, IconButton, Label, MoreMenu, SearchField, Switch, TextField } from "../../ui";
 import { act, ask, put, state } from "./api";
 import { Row } from "./Row";
@@ -67,7 +68,7 @@ function Key(props: { client: ClientKey }) {
         <Label mono tone="muted" text={"••••" + one().key_tail} />
         <CopyButton label={t("settings.copy_key_of", { id: one().id })} text={() => keyOf(one().id)} />
         <IconButton icon="edit" label={t("settings.models_of", { id: one().id })} onPress={() => void pickModels(one())} />
-        <MoreMenu label={t("settings.more_of", { id: one().id })} items={[{ text: t("settings.rotate_key"), icon: "refresh", onSelect: rotate }, null, { text: t("common.delete"), icon: "trash", danger: true, onSelect: remove }]} />
+        <MoreMenu label={t("settings.more_of", { id: one().id })} items={[{ text: t("common.see_requests"), icon: "requests", onSelect: () => toRequests({ key: one().id }) }, { text: t("settings.rotate_key"), icon: "refresh", onSelect: rotate }, null, { text: t("common.delete"), icon: "trash", danger: true, onSelect: remove }]} />
         <Switch label={t("common.enable_name", { name: one().id })} on={one().enabled} onChange={(on) => void put(pointer("client", one().id, "enabled"), on, !on)} />
       </View>
     </Row>

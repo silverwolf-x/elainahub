@@ -1,6 +1,8 @@
 import { t } from "nsh/i18n";
 import { cleanup, computed, effect, List, signal, Storage, Text, View, windowSize } from "nsh";
 import { listen, type Held, type Official, say } from "../api";
+import { Jump } from "../shell/Jump";
+import { toRequests } from "../shell/routes";
 import * as T from "../text";
 import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, Pill, PressArea, SearchField, Segmented, Select, StateMark, Switch, TextField, tip } from "../ui";
 import { able, Caps, COMMON, sizeOf } from "./models/about";
@@ -66,7 +68,7 @@ const channelNames = (ids: number[]) => [...new Set(ids)].map(channelName).join(
 export const ModelsHead = () => <Button text={tab() === "custom" ? t("models.new_custom") : t("models.add")} icon="plus" variant="primary" onPress={() => (tab() === "custom" ? naming : adding).set(true)} />;
 
 // ---- 列宽，表头和行共用
-const COLS = { caps: 96, size: 72, price: 76, channels: 40, end: 30 };
+const COLS = { caps: 96, size: 72, price: 76, channels: 40, see: 26, end: 30 };
 const GAP = 12;
 const HEADS: { key: string; icon: IconName; readonly text: string; width: number }[] = [
   { key: "context", icon: "input", get text() { return t("models.context"); }, width: COLS.size }, { key: "output", icon: "output", get text() { return t("models.max_output"); }, width: COLS.size },
@@ -88,6 +90,7 @@ function Head() {
         </Each>
         <View class="items-end" style={{ width: COLS.channels }}><Text class="text-xs text-muted-foreground">{t("common.channel")}</Text></View>
       </If>
+      <View style={{ width: COLS.see }} />
       <View style={{ width: COLS.end }} />
     </View>
   );
@@ -120,6 +123,9 @@ function ModelRow(props: { name: string }) {
   const none = () => <Pill text={t("common.unpriced")} tone="yellow" tip={t("models.not_listed")} />;
   const title = () => <View class="min-w-0 flex-1 flex-row items-center gap-2"><Label strong text={one().official} /><Marks list={tags()} /></View>;
   const box = () => <Checkbox focusable={false} label={t("models.select", { name: one().official })} on={picked().has(one().official)} onChange={() => picked.update((set) => flipped(set, one().official))} />;
+  const see = () => t("common.see_of", { name: one().official });
+  const requests = () => <IconButton icon="requests" label={see()} onPress={() => toRequests({ model: one().official })} />;
+  const from = () => `${see()}\n${channelNames(ids()) || t("models.no_channel")}`;
   const enable = () => <Switch label={t("common.enable_name", { name: one().official })} on={one().enabled} onChange={(on) => void turn(named([one()]), on)} />;
   const paint = () => (picked().has(one().official) ? "bg-brand-soft" : "bg-card hover:bg-accent active:bg-muted");
   return (
@@ -132,15 +138,15 @@ function ModelRow(props: { name: string }) {
           <If when={!unpriced(one())} else={<View class="items-end" style={{ width: COLS.price * 4 + GAP * 3 }}>{none()}</View>}>
             <Each of={KEYS} key={(key) => key[0]}>{(key) => <View class="items-end" style={{ width: COLS.price }}><Amount kind="price" digits={3} value={price()?.[key()[0]]} /></View>}</Each>
           </If>
-          <Text tooltip={tip(channelNames(ids()) || t("models.no_channel"))} class={`text-right text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`} style={{ width: COLS.channels }}>{ids().length ? String(ids().length) : "–"}</Text>
-          {enable()}
+          <View style={{ width: COLS.channels }}><Jump label={from()} query={{ model: one().official }} class="items-end"><Text class={`text-right text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`}>{ids().length ? String(ids().length) : "–"}</Text></Jump></View>
+          {requests()}{enable()}
         </View>
       }>
         <View class={`gap-1 border-b border-line px-4 py-2 ${FOCUS} ${paint()}`}>
-          <View class="flex-row items-center gap-3">{box()}{title()}{enable()}</View>
+          <View class="flex-row items-center gap-3">{box()}{title()}{requests()}{enable()}</View>
           <View class="h-5 flex-row items-center gap-3 pl-7">
             <If when={!unpriced(one())} else={none()}><Mini icon="input" text={price() ? `$${price()!.in}` : "–"} tip={t("common.input")} /><Mini icon="output" text={price() ? `$${price()!.out}` : "–"} tip={t("common.output")} /></If>
-            <Mini icon="quota" text={sizeOf(one().about?.context)} tip={t("models.context")} /><Mini icon="channels" text={String(ids().length)} tip={channelNames(ids()) || t("models.no_channel")} />
+            <Mini icon="quota" text={sizeOf(one().about?.context)} tip={t("models.context")} /><Jump label={from()} query={{ model: one().official }}><Mini icon="channels" text={String(ids().length)} tip={from()} /></Jump>
           </View>
         </View>
       </If>
@@ -175,7 +181,7 @@ function LooseRow(props: { name: string }) {
   const flip = (on: boolean) => void change([{ name: one().model, field: "enabled", value: on ? null : false }], [{ name: one().model, field: "enabled", value: on ? false : null }], on ? t("common.enabled") : t("common.disabled"));
   return (
     <View class={`min-h-13 flex-wrap bg-card py-1.5 ${ROW}`}>
-      <View class="min-w-40 flex-1 gap-0.5"><Label mono text={one().model} /><Label size="xs" tone="muted" text={channelNames(one().channel_ids)} /></View>
+      <View class="min-w-40 flex-1 gap-0.5"><View class="flex-row"><Jump label={t("common.see_of", { name: one().model })} query={{ model: one().model }}><Label mono text={one().model} /></Jump></View><Label size="xs" tone="muted" text={channelNames(one().channel_ids)} /></View>
       <If when={one().unsplit}><Button size="sm" text={t("models.split_back")} tip={t("models.split_help")} onPress={() => void split(one().model, true, t("models.split_on"))} /></If>
       <Select class="w-52" searchable label={t("models.assign", { name: one().model })} placeholder={t("models.assign_to")} value={null} options={targets()} onChange={assign} />
       <Switch label={t("common.enable_name", { name: one().model })} on={one().enabled} onChange={flip} />

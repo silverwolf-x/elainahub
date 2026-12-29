@@ -1,6 +1,8 @@
 import { t } from "nsh/i18n";
 import { cleanup, effect, signal, untracked, View } from "nsh";
 import { type Member, type Official, fingerprint, previewNames, say, why } from "../../api";
+import { Jump } from "../../shell/Jump";
+import { toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, Drawer, EditField, type IconName, Label, Pill, StateMark, TextField, type Tone } from "../../ui";
 import { VERDICT } from "../channels/test";
@@ -17,6 +19,8 @@ function Channel(props: { member: Member }) {
   const busy = signal(false);
   const result = signal<{ icon: IconName; tone: Tone; text: string } | null>(null);
   const channel = () => data()?.channels.find((one) => one.id === props.member.channel_id);
+  const name = () => channel()?.name ?? t("models.channel_n", { id: props.member.channel_id });
+  const see = () => t("common.see_of", { name: `${name()} · ${props.member.model}` });
   const test = async () => {
     busy.set(true);
     try {
@@ -31,7 +35,7 @@ function Channel(props: { member: Member }) {
   return (
     <View class="flex-row items-center gap-2 border-b border-line py-2">
       <View class="min-w-0 flex-1 gap-0.5">
-        <Label strong text={channel()?.name ?? t("models.channel_n", { id: props.member.channel_id })} />
+        <View class="flex-row"><Jump label={see()} query={{ channel: String(props.member.channel_id), model: props.member.model }} before={() => opened.set(null)}><Label strong text={name()} tip={see()} /></Jump></View>
         <View class="h-5 flex-row items-center">
           <If when={result()} else={<Label mono size="xs" tone="muted" text={props.member.model} />}>{(now) => <StateMark {...now()} />}</If>
         </View>
@@ -130,7 +134,8 @@ export function Detail() {
     void reroute(name, [], t("models.removed", { name }));
   };
   return (
-    <Drawer open={!!one() || !!own()} onClose={() => opened.set(null)} title={opened() ?? ""} note={one() ? vendorName(one()!.vendor) : t("models.custom")}>
+    <Drawer open={!!one() || !!own()} onClose={() => opened.set(null)} title={opened() ?? ""} note={one() ? vendorName(one()!.vendor) : t("models.custom")}
+      footer={<Button icon="requests" text={t("common.see_requests")} tip={t("common.see_of", { name: opened() ?? "" })} onPress={() => { const model = opened()!; opened.set(null); toRequests({ model }); }} />}>
       <Each of={one() ? [one()!] : []} key={(now) => now.official}>{(now) => <Body one={now()} />}</Each>
       <Each of={own() ? [own()!.name] : []} key={(name) => name}>
         {(name) => (
