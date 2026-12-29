@@ -5,7 +5,7 @@ import { Jump } from "../../shell/Jump";
 import { type Account, type Balance, type Channel, type Endpoint, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
 import { brandTitle, Dots, type Face, Icon, type IconName, isBrand, Label, Mini, modelBrands, PROTOCOLS, tip, type Tone } from "../../ui";
-import { channels, groupOf, groupsIn, type Print, prints, sites } from "./state";
+import { channels, groupOf, groupsIn, type Print, prints, refusedKey, sites } from "./state";
 import { GROW } from "../../ui/tokens";
 import { runOf, testing, VERDICT } from "./test";
 
@@ -75,6 +75,8 @@ export interface Look { text: string; tone: Tone; icon: IconName; note: string }
 export function stateOf(account: Account): Look {
   const now = account.status;
   if (!account.enabled || now.state === "disabled") return { get text() { return t("models.off"); }, tone: "faint", icon: "pause", note: "" };
+  const refused = refusedKey(account);
+  if (refused) return { get text() { return t("channels.st_key"); }, tone: "red", icon: "bad", note: refused.key === "login.key_invalid" ? "" : say(refused) };
   if (now.state === "needs_login") return { get text() { return t("common.sign_in_again"); }, tone: "red", icon: "bad", note: say(now.reason) };
   if (now.state === "restricted") return { get text() { return t("channels.st_restricted"); }, tone: "red", icon: "bad", note: say(now.reason) };
   if (now.state === "cooling") return { get text() { return t("channels.st_cooling"); }, tone: "yellow", icon: "time", note: [t("channels.back", { when: T.until(now.until_ms) }), say(now.reason)].filter(Boolean).join(" · ") };
@@ -91,7 +93,7 @@ export function stateOf(account: Account): Look {
   }
   return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice.map(say).join(" · ") };
 }
-export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state));
+export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state) && !refusedKey(one));
 /** 一个分组现在怎么样：能用的账号说了算，都不能用时看第一个。 */
 export function groupLook(channel: Channel, on = channel.enabled): Look {
   const check = channel.check;
@@ -108,12 +110,15 @@ export function marksOf(channel: Channel): Mark[] {
   const on = channel.accounts.filter((one) => one.enabled);
   const counted = (list: Account[], text: string) => (channel.accounts.length > 1 ? `${list.length} ${text}` : text);
   const names = (list: Account[]) => list.slice(0, 8).map((one) => [T.accountName(one), "reason" in one.status && say(one.status.reason)].filter(Boolean).join(" · ")).join("\n");
-  const of = (state: string) => on.filter((one) => one.status.state === state);
+  const refused = on.filter(refusedKey);
+  const of = (state: string) => on.filter((one) => one.status.state === state && !refusedKey(one));
   if (channel.check?.state === "failed") add("check", "bad", "red", t("channels.check_failed"), say(channel.check.reason), true);
   else if (channel.check) add("check", "spin", "blue", channel.check.state === "running" ? t("channels.checking") : t("channels.check_queued"), t("channels.checking"));
   if (!channel.accounts.length) add("none", "account", "red", t("channels.no_account"), t("channels.add_one"), true);
   else if (!on.length) add("off", "pause", "yellow", t("channels.all_off"), t("channels.all_off"), true);
-  const login = of("needs_login"), banned = of("restricted"), cooling = on.filter((one) => one.status.state === "cooling");
+  const login = of("needs_login"), banned = of("restricted"), cooling = of("cooling");
+  // 检测失败的标记已经写了原因。
+  if (refused.length && channel.check?.state !== "failed") add("key", "key", "red", counted(refused, t("channels.st_key")), `${t("channels.st_key")}\n${names(refused)}`, true);
   if (login.length) add("login", "login", "red", counted(login, t("channels.mark_expired")), `${t("channels.mark_expired")}\n${names(login)}`, true);
   if (banned.length) add("banned", "bad", "red", counted(banned, t("channels.st_restricted")), `${t("channels.st_restricted")}\n${names(banned)}`, true);
   if (cooling.length) add("cooling", "time", "yellow", t("channels.cooling_for", { time: T.brief(Math.min(...cooling.map((one) => (one.status as { until_ms: number }).until_ms)) - Date.now()) }), `${t("channels.st_cooling")}\n${names(cooling)}`);
@@ -191,12 +196,12 @@ export function PrintLine(props: { print: Print | undefined; run: string; hidden
   );
 }
 /** 什么时候恢复：冷却、额度用尽或部分模型受限时才有。 */
-const backAt = (account: Account) => (account.status.state === "cooling" ? account.status.until_ms : account.status.state === "ready" ? (spentOf(account)?.reset_at_ms ?? account.limited[0]?.until_ms) : undefined);
+const backAt = (account: Account) => (refusedKey(account) ? undefined : account.status.state === "cooling" ? account.status.until_ms : account.status.state === "ready" ? (spentOf(account)?.reset_at_ms ?? account.limited[0]?.until_ms) : undefined);
 /** 账号表里的状态：第一行结论，第二行几时恢复和原因。 */
 export function State(props: { account: Account }) {
   const look = () => stateOf(props.account);
   const back = () => { const at = backAt(props.account); return at && at > Date.now() ? t("channels.back_in", { time: T.brief(at - Date.now()) }) : ""; };
-  const reason = () => { const now = props.account.status; return "reason" in now ? say(now.reason) : now.state === "ready" ? (fullName(spentOf(props.account)?.label ?? "") || say(props.account.limited[0]?.what)) : ""; };
+  const reason = () => { const now = props.account.status; return refusedKey(props.account) ? look().note : "reason" in now ? say(now.reason) : now.state === "ready" ? (fullName(spentOf(props.account)?.label ?? "") || say(props.account.limited[0]?.what)) : ""; };
   return (
     <View tooltip={tip([look().text, look().note].filter(Boolean).join("\n"))} class="w-full min-w-0">
       <View class="h-5 flex-row items-center gap-1"><Icon name={look().icon} size="sm" tone={look().tone} /><Label tone={look().tone} text={look().text} /></View>

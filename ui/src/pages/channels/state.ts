@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { type Account, call, type Channel, configureServer, type Check, guard, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type Site, type UsageRow, usageSince, type Verdict, why } from "../../api";
+import { type Account, call, type Channel, configureServer, type Check, guard, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type Said, type Site, type UsageRow, usageSince, type Verdict, why } from "../../api";
 import { paced } from "../../pace";
 import { route } from "../../shell/routes";
 import { midnight } from "../../span";
@@ -21,6 +21,15 @@ export const channels = computed(() => {
 /** 按编号取。每行只看自己那一个，别的渠道变了不用重画。 */
 export const byId = computed(() => new Map(channels().map((one) => [one.id, one])));
 export const accountById = computed(() => new Map(channels().flatMap((channel) => channel.accounts.map((account) => [account.id, { channel, account }]))));
+
+/** 上游不认这把 API 密钥的原因：已经停用，或最近一次查额度、检测时回了 401。查额度以后又成功过的不算。 */
+export function refusedKey(one: Account): Said | null {
+  if (one.kind !== "api_key") return null;
+  if (one.status.state === "needs_login" && one.status.cause === "refused") return one.status.reason;
+  if (one.usage_error?.key === "login.key_invalid" && !(one.last_used_ms > one.usage_checked_ms && one.recent.at(-1))) return one.usage_error;
+  const check = accountById().get(one.id)?.channel.check;
+  return check?.state === "failed" && check.account === one.id && check.reason?.key === "detect.key_invalid" ? check.reason : null;
+}
 
 // ---- 站点是页面上的一个渠道，它的分组在选路里各是一个渠道
 export const sites = computed(() => allSites().filter((one) => !leaving().has(`s${one.id}`)));
