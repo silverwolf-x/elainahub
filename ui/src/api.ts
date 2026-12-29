@@ -306,7 +306,7 @@ export function followHello() {
 export interface Member { channel_id: number; model: string; effort: string | null }
 export type Ability = "vision" | "pdf" | "audio_in" | "audio_out" | "video_in" | "image_out" | "tools" | "parallel_tools" | "tool_choice" | "schema" | "web_search" | "cache" | "computer";
 /** 价表对这个模型的说明。can 只列价表写 true 的；efforts 从低到高，空的是会思考但没写档位。 */
-export interface About { context: number | null; output: number | null; can: Ability[]; efforts: string[]; thinks: "no" | "yes" | "always" | "default" | null; effort: string | null; retires: string | null }
+export interface About { context: number | null; output: number | null; can: Ability[]; efforts: string[]; thinks: "no" | "yes" | "always" | "default" | null; effort: string | null; retires: string | null; released: string | null }
 export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[]; about: About | null }
 export interface Loose { model: string; channel_ids: number[]; enabled: boolean; unsplit: boolean }
 /** 配置里的 [[model]]：别名和分组，targets 前面的先用。 */

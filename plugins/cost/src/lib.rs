@@ -7,6 +7,7 @@ mod litellm;
 mod merge;
 mod names;
 mod prices;
+mod releases;
 mod table;
 
 use std::borrow::Cow;
@@ -20,6 +21,7 @@ use serde_json::{Value as Json, json};
 
 use merge::merge;
 use prices::{Manual, Price, Terms, date, find, priced};
+use releases::Releases;
 use table::{Rates, Table, Tier, Why, why};
 
 /// 联不上网时用的那份。
@@ -69,6 +71,7 @@ struct Cost {
     host: Host,
     manual: Live<Manual>,
     table: Live<Table>,
+    releases: Live<Releases>,
     /// 内嵌价表的日期。
     built: Arc<str>,
 }
@@ -99,6 +102,12 @@ impl Cost {
     /// 换上下载的或上次存盘的价表。返回要存盘的内容，`None` 表示照原样存。
     fn renew(&self, view: &TaskView<'_>, out: &Out) -> Result<Option<String>, Why> {
         let text = view.data.text().ok_or_else(|| why("not_text", json!({})))?;
+        if view.name.text() == Some("releases") {
+            let (dates, save) = Releases::parse(text, view.status == 0)?;
+            self.releases.set(dates);
+            out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+            return Ok(save);
+        }
         // `status` 是 0 表示上次存盘的，已经换算过；刚下载的是 LiteLLM 的原样。
         let text = if view.status == 0 {
             text.to_owned()
@@ -239,7 +248,8 @@ impl Plugin for Cost {
     fn create(host: Host, text: &str) -> Result<Self, String> {
         let table = Table::parse(Cow::Borrowed(EMBEDDED)).map_err(|why| why.0.to_string())?;
         let built = table.updated.clone();
-        Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table), built })
+        let releases = Live::new(Releases::embedded(&table, &host));
+        Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table), releases, built })
     }
 
     fn configure(&self, text: &str) -> Result<(), String> {
@@ -250,7 +260,7 @@ impl Plugin for Cost {
     /// 收下载的价表，用上用户确认的新价，或把正在用的价表给界面看。
     fn task(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
         let answer = match (view.kind, view.name.text()) {
-            (task::FEED, Some("prices")) => match self.renew(view, out) {
+            (task::FEED, Some("prices" | "releases")) => match self.renew(view, out) {
                 Ok(None) => return Ok(()),
                 Ok(Some(text)) => json!({ "save": text }),
                 Err(why) => why.0,
@@ -259,6 +269,15 @@ impl Plugin for Cost {
             (task::ACTION, Some("prices")) => {
                 let table = self.table.get();
                 let mut all: Json = serde_json::from_str(&table.text).map_err(|e| e.to_string())?;
+                let releases = self.releases.get();
+                for model in &table.models {
+                    let entry = &mut all["models"][&model.name];
+                    if let Some(about) = releases.about(model) {
+                        entry["about"] = about;
+                    } else if let Some(fields) = entry.as_object_mut() {
+                        fields.remove("about");
+                    }
+                }
                 json!({ "updated": &*table.updated, "models": all["models"].take(), "held": all["held"].take(), "own": &self.manual.get().own })
             }
             _ => return Ok(()),
@@ -270,13 +289,12 @@ impl Plugin for Cost {
     /// 正在用的那份价表里的官方名，内嵌的或下载的。时间 O(型号数)。
     fn models(&self) -> Result<String, String> {
         let table = self.table.get();
+        let releases = self.releases.get();
         let all = table.models.iter().map(|m| {
             let row = m.rows.iter().find(|r| r.tier == table::Tier::Standard && r.over == 0);
             // 皮美元每 token 换成美元每百万 token。
             let price = row.map(|r| (r.rates.input + r.rates.output) as f64 / 1e6);
-            let about = m.about.as_ref().map(|(a, retires)| {
-                json!([a.context, a.output, a.can, a.efforts, a.thinks, a.effort, a.wire, retires])
-            });
+            let about = releases.about(m);
             json!({ "name": m.name, "vendor": m.vendor, "same": m.same, "price": price, "about": about })
         });
         Ok(all.collect::<Json>().to_string())

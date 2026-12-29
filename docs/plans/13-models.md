@@ -86,7 +86,7 @@ Codex 的后台任务同样按卡 10 的类别走。
 
 ## 模型能力
 
-从 LiteLLM 价表里和价格一起取，一次解析、同一份缓存和更新。存成每个型号的 `about`：`[context, output, can, efforts, thinks, effort, retires]`。`can` 和 `efforts` 是位集，名字和顺序在 `sdk` 的 `about` 模块。每个型号在插件和主程序各多几十字节，价表原文每个型号多约 45 字节。
+能力和下线日期随 LiteLLM 价表更新，发布时间由 models.dev 单独更新。插件返回的 `about` 是 `[context, output, can, efforts, thinks, effort, wire, retires, released]`。`can` 和 `efforts` 是位集，名字和顺序在 `sdk` 的 `about` 模块。
 
 | 字段 | 来源 |
 | --- | --- |
@@ -94,9 +94,11 @@ Codex 的后台任务同样按卡 10 的类别走。
 | `can` | `supports_vision`、`pdf_input`、`audio_input`、`audio_output`、`video_input`、`function_calling`、`parallel_function_calling`、`tool_choice`、`response_schema`（或 `native_structured_output`）、`web_search`、`prompt_caching`、`computer_use`；出图看 `supported_output_modalities` |
 | `efforts`、`effort` | 有 `reasoning_effort_levels` 用它。没有而有任一 `supports_{none,minimal,low,xhigh,max}_reasoning_effort` 时，以 low、medium、high 为底，true 的加上，false 的去掉。都没有是空。默认档看 `default_reasoning_effort`。参照 LiteLLM 的 [reasoning_effort_capability.py](https://github.com/BerriAI/litellm/blob/main/litellm/litellm_core_utils/reasoning_effort_capability.py)；它的 none、minimal 没写也算收，这里写 true 才算 |
 | `thinks` | `supports_reasoning` 写 false → no；否则 `thinking_always_on` → always，`thinking_on_by_default` → default，`supports_reasoning` 为 true 或有档位 → yes；都没有是不知道（null） |
-| `retires` | `deprecation_date` |
+| `wire` | LiteLLM 的采样、推理和工具调用参数标志，仅供协议转换使用 |
+| `retires` | LiteLLM 的 `deprecation_date` |
+| `released` | models.dev 官方厂商的 `release_date`，其次取主型号 ID 末尾的完整日期，输出 `YYYY-MM-DD` 或 null |
 
-`GET /api/state` 的每个官方模型带 `about`，价表里没有是 null。`can` 只列写 true 的，没列出的意思是“价表没写支持”。同一型号带日期的写法并到主名字时，用主名字的能力。价格被扣下的型号，能力也沿用旧的。内嵌的 `prices.json` 和升级前存盘的价表没有 `about`，下次下载成功才有。
+`GET /api/state` 的每个官方模型带 `about`。只有发布时间时也返回对象，全部未知才是 null。`can` 只列写 true 的，没列出的意思是“价表没写支持”。同价的版本可能在不同日期发布，合并后以主型号为准。价格被扣下的型号，能力沿用旧的，发布时间仍独立更新。
 
 用法（只在协议转换时，同协议直通不改）：
 

@@ -536,9 +536,13 @@ impl Plugins {
         let plugin = self.running(PRICES).map_err(|why| said(PRICES, &why))?;
         let app = self.core.app.get().and_then(Weak::upgrade);
         let app = app.ok_or_else(|| said(PRICES, &not_ready()))?;
-        // 原因已经存下，下面读得到。
-        let _ = feed::run(app, plugin, true).await;
-        self.prices().await
+        let feed = plugin.manifest.feeds.first().ok_or_else(|| Said::new("error.plugin.no_feed"))?;
+        let refreshed = feed::refresh(&app, &plugin, feed).await;
+        let mut prices = self.prices().await?;
+        if let Err(why) = refreshed && prices["error"].is_null() {
+            prices["error"] = said(PRICES, &why).into();
+        }
+        Ok(prices)
     }
 
     /// 用户确认了几个型号的新价。`args` 是 `{"models": [名字]}`。

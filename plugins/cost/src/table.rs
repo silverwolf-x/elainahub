@@ -67,8 +67,13 @@ pub struct Model {
     /// 同一个模型的其他官方写法：带日期的、别名。价格完全一样。
     pub same: Vec<String>,
     pub rows: Vec<Row>,
-    /// 能力和停用日期。旧版存盘的和内嵌里没带的是 `None`。
-    pub about: Option<(About, Option<Box<str>>)>,
+    pub about: Option<Card>,
+}
+
+pub struct Card {
+    pub info: About,
+    pub retires: Option<Box<str>>,
+    pub released: Option<Box<str>>,
 }
 
 /// 不收的原因，形状同 `said!` 的结果。
@@ -111,11 +116,14 @@ fn part(text: &str, range: Range<usize>) -> Option<i64> {
 }
 
 /// `2027-01-01` → 从 1970-01-01 数的天数。没有的日子（2 月 30 日）不收。
-fn day(text: &str) -> Option<i64> {
+pub fn day(text: &str) -> Option<i64> {
     if text.len() != 10 || text.get(4..5) != Some("-") || text.get(7..8) != Some("-") {
         return None;
     }
     let (year, month, day) = (part(text, 0..4)?, part(text, 5..7)?, part(text, 8..10)?);
+    if year == 0 {
+        return None;
+    }
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let longest = match month {
         2 => 28 + i64::from(leap),
@@ -148,8 +156,10 @@ fn span(pair: &Json) -> Option<(u16, u16)> {
     (from < to && to <= 7 * 1440).then_some((from, to))
 }
 
-fn about(value: &Json) -> Option<(About, Option<Box<str>>)> {
-    let [context, output, can, efforts, thinks, effort, wire, retires] = value.as_array()?.as_slice() else { return None };
+fn about(value: &Json) -> Option<Card> {
+    let [context, output, can, efforts, thinks, effort, wire, retires, released] = value.as_array()?.as_slice() else {
+        return None;
+    };
     let wide = |v: &Json| u32::try_from(v.as_u64()?).ok();
     let narrow = |v: &Json| u8::try_from(v.as_u64()?).ok();
     let about = About {
@@ -165,7 +175,12 @@ fn about(value: &Json) -> Option<(About, Option<Box<str>>)> {
         Json::Null => None,
         date => Some(date.as_str()?.into()),
     };
-    Some((about, retires))
+    let released = match released {
+        Json::Null => None,
+        Json::String(date) => Some(date.as_str().into()),
+        other => Some(other.to_string().into()),
+    };
+    Some(Card { info: about, retires, released })
 }
 
 fn row(row: &Json) -> Result<Row, String> {

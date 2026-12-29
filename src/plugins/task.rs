@@ -157,7 +157,7 @@ pub async fn ticker(app: Weak<App>, migrated: Arc<Notify>) {
         let Some(app) = app.upgrade() else { return };
         for plugin in app.snapshot().plugins.feeding() {
             // 失败已经记在插件上。
-            tokio::spawn(super::feed::run(app.clone(), plugin, false));
+            tokio::spawn(super::feed::run(app.clone(), plugin));
         }
         for plugin in app.snapshot().plugins.ticking() {
             let first = !plugin.ticked.swap(true, Relaxed);

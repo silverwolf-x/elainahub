@@ -12,7 +12,7 @@ use crate::table::{Why, moment, why};
 
 /// LiteLLM 里的供应商、我们叫它什么、它自己的模型名怎么开头。
 /// 别家也会托管这些模型，价格不是官方价，所以名字像别家的不收。
-const VENDORS: [(&str, &str, &[&str]); 12] = [
+pub(crate) const VENDORS: [(&str, &str, &[&str]); 12] = [
     ("anthropic", "anthropic", &["claude"]),
     ("openai", "openai", &["gpt", "chatgpt", "codex"]),
     ("gemini", "google", &["gemini", "gemma"]),
@@ -123,7 +123,7 @@ const FLAGS: [(&str, usize); 5] = [
 /// 有任意一个标注时的底：`low`、`medium`、`high`。
 const BASE_EFFORTS: u8 = 0b001_1100;
 
-/// 什么都没写就是 `None`。价表里的 `about`：`[context, output, can, efforts, thinks, effort, wire, retires]`，含义见 `elaina_plugin::About`。
+/// 什么都没写就是 `None`。最后两项是下线日期和发布时间，后者另取自 models.dev。
 fn about(raw: &Map<String, Json>) -> Option<Json> {
     let yes = |name: &str| raw.get(name).and_then(Json::as_bool) == Some(true);
     let count = |name: &str| raw.get(name).and_then(Json::as_u64).and_then(|n| u32::try_from(n).ok());
@@ -178,7 +178,7 @@ fn about(raw: &Map<String, Json>) -> Option<Json> {
             None => bit("supports_none_reasoning_effort", 0, about::NO_NONE),
         };
     let said = context > 0 || output > 0 || can > 0 || thinks > 0 || effort > 0 || wire > 0 || retires.is_some();
-    said.then(|| json!([context, output, can, efforts, thinks, effort, wire, retires]))
+    said.then(|| json!([context, output, can, efforts, thinks, effort, wire, retires, null]))
 }
 
 /// 门槛和档位。空的档位是标准价，排在最前。

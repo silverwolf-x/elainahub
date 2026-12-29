@@ -22,12 +22,12 @@ pub(crate) struct Model {
     /// 标准档每百万 token 的输入价加输出价，只用来挑最便宜的模型做测试。
     #[serde(default)]
     pub price: Option<f64>,
-    /// `[context, output, can, efforts, thinks, effort, wire, retires]`，含义见 `elaina_plugin::About`。
+    /// 前七项见 `elaina_plugin::About`，最后两项是下线日期和发布时间。
     #[serde(default)]
     pub about: Option<Card>,
 }
 
-type Card = (u32, u32, u16, u8, u8, u8, u8, Option<String>);
+type Card = (u32, u32, u16, u8, u8, u8, u8, Option<String>, Option<String>);
 
 pub(crate) struct Rule {
     pub official: Arc<str>,
@@ -71,7 +71,9 @@ const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh",
 impl Rule {
     /// `/api/state` 里的 `about`，价表没有就是 null。
     pub fn card(&self) -> Value {
-        let Some((context, output, can, efforts, thinks, effort, _, retires)) = &self.about else { return Value::Null };
+        let Some((context, output, can, efforts, thinks, effort, _, retires, released)) = &self.about else {
+            return Value::Null;
+        };
         let named = |all: &[&'static str], bits: u16| -> Vec<&'static str> {
             all.iter().enumerate().filter(|(at, _)| bits & 1 << at != 0).map(|(_, name)| *name).collect()
         };
@@ -84,6 +86,7 @@ impl Rule {
             "thinks": at(&about::THINKS, *thinks),
             "effort": at(&about::EFFORTS, *effort),
             "retires": retires,
+            "released": released,
         })
     }
 }
@@ -312,7 +315,7 @@ impl Names {
     /// 价表对这个模型能力的说法，给转换插件。不认识就全是 0。O(1)（渠道列出过的名字）。
     pub fn about(&self, model: &str) -> About {
         let card = self.find(model).and_then(|at| self.rules[at].about.as_ref());
-        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, wire, _)| About {
+        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, wire, ..)| About {
             context,
             output,
             can,

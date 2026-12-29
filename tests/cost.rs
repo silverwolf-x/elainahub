@@ -278,7 +278,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         "gpt-99": {
             "vendor": "openai", "in": 5.0, "write": 6.25, "out": 30.0,
             "more": [{"tier": "priority", "over": 272_000, "in": 20.0, "out": 90.0}],
-            "about": [0, 0, 0, 0, 0, 0, 0, "2999-01-01"]
+            "about": [0, 0, 0, 0, 0, 0, 0, "2999-01-01", null]
         },
         "claude-opus-99": {
             "vendor": "anthropic", "in": 4.0, "write": 5.0, "write_1h": 8.0, "out": 20.0,

@@ -351,7 +351,7 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 
 ## 18. 价格与费用
 
-插件 `cost` 按官方美元定价在写线程上计价，内嵌 `plugins/cost/prices.json`，并定时下载新价表；异常变动等用户确认。未定价显示为未定价，不显示 0。见 [plans/58](plans/58-cost.md)。
+插件 `cost` 按官方美元定价在写线程上计价。LiteLLM 提供价格、能力和下线日期，models.dev 提供发布时间。两份 feed 分开更新和缓存，`plugins/cost/prices.json` 提供离线价格和发布时间。异常价格变动等用户确认。未定价显示为未定价，不显示 0。见 [plans/58](plans/58-cost.md)。
 
 ## 19. 管理接口与界面
 

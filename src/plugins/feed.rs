@@ -9,7 +9,7 @@ use bytes::Bytes;
 use elaina_plugin::task;
 use flate2::bufread::GzDecoder;
 use http_body_util::{BodyExt, Limited};
-use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, ETAG, HeaderValue, IF_NONE_MATCH, USER_AGENT};
+use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, ETAG, HeaderValue, IF_NONE_MATCH};
 use hyper::{Request, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -100,8 +100,6 @@ async fn offer(
 enum Got {
     New(Bytes, String),
     Unchanged,
-    /// 地址上还没有这个文件。
-    Missing,
 }
 
 /// 没收完、坏了、解开后太大的都不收。时间和空间 O(解开后的字节数)。
@@ -115,18 +113,19 @@ fn unzip(data: &[u8]) -> Result<Bytes, Said> {
     Ok(all.into())
 }
 
-async fn download(app: &App, url: &str, etag: &str) -> Result<Got, Said> {
+async fn download(app: &App, url: &str, etag: &mut String) -> Result<Got, Said> {
     let client = app.upstreams.client(&app.config().proxy, oauth::endpoints().local)?;
     let mut request = Request::new(SendBody::from(Bytes::new()));
     *request.uri_mut() = url.parse().map_err(|e: hyper::http::uri::InvalidUri| {
         Said::new("error.feed.url").with("detail", e.to_string())
     })?;
     let headers = request.headers_mut();
-    headers.insert(USER_AGENT, HeaderValue::from_static("elainahub"));
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-    if let Ok(etag) = HeaderValue::from_str(etag)
-        && !etag.is_empty()
-    {
+    if !etag.is_empty() {
+        let etag = HeaderValue::from_str(etag).map_err(|e| {
+            etag.clear();
+            Said::new("error.detail").with("detail", format!("ETag: {e}"))
+        })?;
         headers.insert(IF_NONE_MATCH, etag);
     }
     let exchange = async {
@@ -136,8 +135,7 @@ async fn download(app: &App, url: &str, etag: &str) -> Result<Got, Said> {
             .map_err(|e| Said::new("error.feed.connect").with("detail", explain(&e)))?;
         let (head, body) = response.into_parts();
         match head.status {
-            StatusCode::NOT_MODIFIED => return Ok(Got::Unchanged),
-            StatusCode::NOT_FOUND => return Ok(Got::Missing),
+            StatusCode::NOT_MODIFIED if !etag.is_empty() => return Ok(Got::Unchanged),
             StatusCode::OK => {}
             other => return Err(refused(other)),
         }
@@ -147,7 +145,9 @@ async fn download(app: &App, url: &str, etag: &str) -> Result<Got, Said> {
         if head.headers.get(CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip")) {
             body = block_in_place(|| unzip(&body))?;
         }
-        let etag = head.headers.get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        let etag = head.headers.get(ETAG).map(HeaderValue::to_str).transpose()
+            .map_err(|e| Said::new("error.detail").with("detail", format!("ETag: {e}")))?
+            .unwrap_or_default();
         Ok(Got::New(body, etag.to_owned()))
     };
     tokio::time::timeout(TIMEOUT, exchange).await.unwrap_or_else(|_| {
@@ -216,18 +216,14 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, force: bool)
     if !(due || force) || !app.snapshot().plugins.is_live(plugin) {
         return Ok(());
     }
-    // 从没取到过、地址上也还没有：用内嵌的那份，不算出错，按平常的间隔再看。
-    let mut unpublished = false;
     let done = async {
-        match download(app, &url, &now.etag).await? {
+        match download(app, &url, &mut now.etag).await? {
             Got::New(data, etag) => {
                 let better = offer(app, plugin, feed, StatusCode::OK.as_u16(), data.clone()).await?;
                 save(&file, &better.unwrap_or(data))?;
                 now.etag = etag;
             }
             Got::Unchanged => {}
-            Got::Missing if now.fetched_ms == 0 => unpublished = true,
-            Got::Missing => return Err(refused(StatusCode::NOT_FOUND)),
         }
         Ok::<(), Said>(())
     };
@@ -235,20 +231,17 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, force: bool)
     now.checked_ms = now_ms();
     match &done {
         Ok(()) => {
-            if !unpublished {
-                now.fetched_ms = now.checked_ms;
-            }
+            now.fetched_ms = now.checked_ms;
             now.error = None;
             now.reader = reader;
         }
         Err(why) => {
-            plugin.complain(&coded(Said::new("error.feed.fetch").with("url", url.to_string()).with("why", why.clone())));
             now.error = Some(why.clone());
         }
     }
     let text = serde_json::to_vec(&now).map_err(|e| e.to_string())?;
-    save(&note, &text).map_err(coded).inspect_err(|why| plugin.complain(why))?;
-    done.map_err(coded)
+    save(&note, &text).map_err(coded)?;
+    done.map_err(|why| coded(Said::new("error.feed.fetch").with("url", url.to_string()).with("why", why)))
 }
 
 /// 用户按的按钮会改存盘的内容，和下载排队，免得互相盖掉。
@@ -259,16 +252,17 @@ pub async fn press(app: Arc<App>, plugin: Arc<Instance>, feed: &Feed, name: &str
     save(&paths(&app.data_dir, &plugin, feed).0, data.as_bytes()).map_err(coded)
 }
 
-/// 同一个插件同时只跑一份。定时来的遇上正在跑的就算了，用户按的排队等。
-pub async fn run(app: Arc<App>, plugin: Arc<Instance>, force: bool) -> Result<(), String> {
-    let _turn = match plugin.feeding.try_lock() {
-        Ok(turn) => turn,
-        Err(_) if force => plugin.feeding.lock().await,
-        Err(_) => return Ok(()),
-    };
-    let mut all = Ok(());
+/// 按钮只刷新价表，其他下载仍按各自的间隔。
+pub async fn refresh(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed) -> Result<(), String> {
+    let _turn = plugin.feeding.lock().await;
+    renew(app, plugin, feed, true).await.inspect_err(|why| plugin.complain(why))
+}
+
+pub async fn run(app: Arc<App>, plugin: Arc<Instance>) {
+    let Ok(_turn) = plugin.feeding.try_lock() else { return };
     for feed in &plugin.manifest.feeds {
-        all = all.and(renew(&app, &plugin, feed, force).await);
+        if let Err(why) = renew(&app, &plugin, feed, false).await {
+            plugin.complain(&why);
+        }
     }
-    all
 }
