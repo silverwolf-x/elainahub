@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
-use hyper::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderName, HeaderValue, IF_RANGE, LOCATION, RANGE, USER_AGENT};
+use hyper::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderName, HeaderValue, LOCATION, RANGE, USER_AGENT};
 use hyper::{Request, Response, Uri};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -245,10 +245,10 @@ async fn fetch(app: &App, url: &str) -> Result<Vec<u8>, Said> {
     let mut why = Said::new("update.redirects");
     for _ in 0..5 {
         let range = match &etag {
-            Some(etag) if !bytes.is_empty() => {
+            Some(_) if !bytes.is_empty() => {
                 let value = HeaderValue::try_from(format!("bytes={}-", bytes.len()));
                 let value = value.map_err(|e| Said::new("update.address").with("detail", e.to_string()))?;
-                vec![(RANGE, value), (IF_RANGE, etag.clone())]
+                vec![(RANGE, value)]
             }
             // 没有 ETag 就认不出文件换没换，从头下。
             _ => {
@@ -272,10 +272,12 @@ async fn fetch(app: &App, url: &str) -> Result<Vec<u8>, Said> {
             if total > MAX_SETUP {
                 return Err(Said::new("update.too_big"));
             }
-            // 弱 ETag 不能用在 If-Range 里。
+            // 弱 ETag 不保证逐字节相同，不拿它续传。
             etag = response.headers().get(ETAG).filter(|v| !v.as_bytes().starts_with(b"W/")).cloned();
+        // 发布附件的服务器实测忽略 If-Range，标识不对也回 206，所以文件换没换要自己比 ETag。
         } else if status != 206
             || range.is_empty()
+            || response.headers().get(ETAG) != etag.as_ref()
             || !header(CONTENT_RANGE)
                 .is_some_and(|r| r.starts_with(&format!("bytes {}-", bytes.len())) && r.ends_with(&format!("/{total}")))
         {
