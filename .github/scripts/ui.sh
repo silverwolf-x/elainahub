@@ -27,5 +27,6 @@ cd ..
 mv "$out/elainahub" dist/ui
 mv "$out/tray/elainahub-tray" dist/tray
 test -f dist/ui/index.html
+(cd ui && node ../.github/scripts/first-screen.mjs ../dist/ui)
 test -f dist/tray/elainahub-tray.exe
 nsh --version > dist/ui/nsh-version.txt
