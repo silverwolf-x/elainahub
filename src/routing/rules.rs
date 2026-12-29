@@ -1,8 +1,11 @@
 //! 失败判定。一次尝试的结果按表自上而下，先命中的那一行决定冷却范围和下一步。
 //! 编号和参数见 docs/architecture.md 10.5，R35 见 docs/plans/07-failover-commit.md。
 //! 时间 O(行数 + 错误正文)，只在失败时跑。
+use std::sync::LazyLock;
+
 use elaina_plugin::operation;
 use hyper::HeaderMap;
+use regex_lite::Regex;
 use serde_json::Value;
 
 use crate::said::Said;
@@ -374,28 +377,31 @@ impl<'a> Facts<'a> {
         }
     }
 
-    // 只匹配完整字段报错，拒绝 tools[0].cache_control 等路径。时间 O(错误正文长度)，额外空间 O(JSON 深度)。
+    // 中转站会包前缀、追加请求编号。只匹配字段附近的拒绝原因。时间 O(错误长度)，额外空间 O(JSON 深度)。
     fn rejects_auto_cache(&self) -> bool {
-        if let Some(json) = &self.json
-            && ["param", "path", "loc"].iter().filter_map(|key| find(json, key)).any(|v| {
-                !v.is_null() && !matches!(v.as_str(), Some("cache_control" | "body.cache_control"))
-            })
-        {
+        static REJECTED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r#"\bcache_control\b['"`:\s]*(?:is )?(?:extra inputs are not permitted|not supported|not allowed|unknown field|unsupported)\b"#,
+                r#"|\b(?:unknown|unrecognized|unexpected|unsupported) (?:top-level )?(?:field|parameter|argument)['"`:\s]*(?:[\w*]+\.)*cache_control\b"#,
+            ))
+            .expect("cache_control rejection pattern")
+        });
+        static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)\b(?:messages|tools|system)\s*(?:[./]\d+\b|\[\s*['"]?\d+)"#)
+                .expect("cache_control block path")
+        });
+        if !REJECTED.is_match(&self.text) || BLOCK.is_match(&self.text) {
             return false;
         }
-        let text = self.text.trim().trim_end_matches(['.', '!', ' ', '\'', '"', '`']);
-        let Some((before, after)) = text.split_once("cache_control") else { return false };
-        let before = before.trim_end_matches(['\'', '"', '`', ' ', ':']);
-        let after = after.trim_start_matches(['\'', '"', '`', ' ', ':']);
-        match before {
-            "" | "body." | "top-level" | "top level" => matches!(
-                after,
-                "extra inputs are not permitted" | "is not supported" | "not supported" | "is not allowed" | "unknown field"
-            ),
-            "unknown field" | "unrecognized field" | "unexpected field" | "unsupported field"
-            | "unknown parameter" | "unrecognized parameter" | "unknown top-level field" => after.is_empty(),
-            _ => false,
-        }
+        let Some(json) = &self.json else { return true };
+        ["param", "path", "loc"].iter().filter_map(|key| find(json, key)).all(|path| {
+            !path.as_str().is_some_and(|s| BLOCK.is_match(s))
+                && !path.as_array().is_some_and(|parts| {
+                    parts.iter().filter_map(Value::as_str).any(|s| {
+                        matches!(s, "messages" | "tools" | "system") || BLOCK.is_match(s)
+                    })
+                })
+        })
     }
 
     fn foreign_reasoning(&self) -> bool {
