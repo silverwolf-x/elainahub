@@ -796,7 +796,7 @@ model = "top 中的 model 长度须为 1 到 200 个字符"
 score = "top 中的 score 须为有限数值"
 
 [site]
-importing = "已有站点正在导入，请等待完成"
+importing = "正在导入或同步站点，请等待完成"
 unknown_kind = "无法识别站点类型（new-api 或 sub2api）：%{why}"
 request_failed = "请求 %{path} 失败：%{detail}"
 bad_answer = "%{path} 响应解析失败（HTTP %{status}）"

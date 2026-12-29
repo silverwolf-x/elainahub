@@ -191,7 +191,7 @@ export const channelMenu = (channel: Channel, gone?: () => void): (MenuOption | 
   return [
     ...(site && !("id" in now && now.id === channel.id) ? [{ text: t("channels.group_enter"), icon: "next" as const, onSelect: () => go("channels", String(channel.id)) }] : []),
     { text: t("channels.see_requests"), icon: "requests", onSelect: () => toRequests({ channel: String(channel.id) }) },
-    { text: t("channels.rediscover"), icon: "refresh", disabled: !redetectable(channel), onSelect: () => void redetect(channel) },
+    { text: t("channels.rediscover"), icon: "models", disabled: !redetectable(channel), onSelect: () => void redetect(channel) },
     null,
     ...(site ? [{ text: t("channels.site_top"), icon: "up" as const, onSelect: () => toSiteTop(channel.id, site) }] : []),
     { text: t(site ? "channels.all_top" : "channels.to_top"), icon: "up", onSelect: () => place(load, 1) },

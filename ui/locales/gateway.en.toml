@@ -796,7 +796,7 @@ model = "Each model in top needs 1 to 200 characters"
 score = "Each score in top must be a finite number"
 
 [site]
-importing = "Another site is being imported; wait for it to finish"
+importing = "A site is being imported or synced; wait for it to finish"
 unknown_kind = "Cannot tell whether this is new-api or sub2api: %{why}"
 request_failed = "Request to %{path} failed: %{detail}"
 bad_answer = "Unable to parse the response from %{path} (HTTP %{status})"
