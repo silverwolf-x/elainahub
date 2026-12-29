@@ -524,8 +524,11 @@ impl Flow {
             return;
         }
         while self.open.is_some() || !self.waiting.is_empty() {
-            // 每个排队调用轮到写出时只检查一次，不能因另一个调用完整就放行半截参数。
-            if self.upstream == protocol::CHAT && self.open.as_ref().is_some_and(|o| o.shape.started && !o.shape.whole()) {
+            // 明确报长度上限时保留截断状态，客户端工具会把不完整的命令变成空命令。
+            // 没有停止原因时，每个排队调用在写出前都要检查，不能只看第一个。
+            if self.upstream == protocol::CHAT && self.stop.is_none()
+                && self.open.as_ref().is_some_and(|o| o.shape.started && !o.shape.whole())
+            {
                 return self.fail("The upstream disconnected before finishing");
             }
             self.close();
