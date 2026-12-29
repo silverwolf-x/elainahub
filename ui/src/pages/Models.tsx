@@ -51,11 +51,12 @@ const flipped = (set: ReadonlySet<string>, one: string) => { const next = new Se
 const rows = computed(() => {
   if (tab() === "held") return [...heldByName().keys()].filter(has).map((name) => `h${name}`);
   if (tab() === "loose") return [...looseByName().keys()].filter(has).map((name) => `l${name}`);
-  /** “已禁用”也要有没关联的停用名字：关掉自动启用后，上游新来的多半是这种。 */
-  const looseOff = () => (tab() === "off" ? looseOffNames().filter(has).map((name) => `l${name}`) : []);
-  if (tab() === "custom") return (data()?.models ?? []).filter((one) => has(one.name)).map((one) => `c${one.name}`);
+  const customs = () => (data()?.models ?? []).filter((one) => has(one.name)).map((one) => `c${one.name}`);
+  if (tab() === "custom") return customs();
+  /** 没关联的和自定义的也能请求到，“全部”里要有；关掉自动启用后，上游新来的停用名字多半没关联，“已禁用”里也要有。它们没有能力说明，按能力筛时不列。 */
+  const rest = () => (canFilter() ? [] : tab() === "all" ? [...customs(), ...[...looseByName().keys()].filter(has).map((name) => `l${name}`)] : tab() === "off" ? looseOffNames().filter(has).map((name) => `l${name}`) : []);
   const vendors = [...groups().keys()].sort((a, b) => Number(!a) - Number(!b) || vendorName(a).localeCompare(vendorName(b)));
-  return vendors.flatMap((vendor) => [`g${vendor}`, ...(folded().has(vendor) ? [] : groups().get(vendor)!.map((one) => `m${one.official}`))]).concat(looseOff());
+  return vendors.flatMap((vendor) => [`g${vendor}`, ...(folded().has(vendor) ? [] : groups().get(vendor)!.map((one) => `m${one.official}`))]).concat(rest());
 }, { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
 const looseOffNames = () => (data()?.unnamed ?? []).filter((one) => !one.enabled).map((one) => one.model);
 const listing = () => tab() === "all" || tab() === "off" || tab() === "unpriced";
@@ -296,7 +297,7 @@ function Nothing() {
   return (
     <If when={!filtered()} else={<Empty title={t("models.no_match")}><Button text={t("common.clear_filters")} onPress={clear} /></Empty>}>
       <If when={tab() === "all"} else={tab() === "custom" ? <Empty icon="models" title={t("models.no_custom")} text={t("models.custom_note")} /> : <Empty icon="ok" title={t(tab() === "loose" ? "models.all_sorted" : "models.none_held")} />}>
-        <Empty icon="models" title={t("models.empty")} text={looseByName().size ? t("models.loose_hint") : t("models.empty_hint")} />
+        <Empty icon="models" title={t("models.empty")} text={t("models.empty_hint")} />
       </If>
     </If>
   );
