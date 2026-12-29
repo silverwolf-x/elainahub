@@ -513,7 +513,7 @@ fn failover_stream_usage_and_restart() {
     let import = json!({"content": account.to_string()});
     api.admin(&gateway, "POST", &format!("/api/upstreams/{}/import", made["id"]), import);
     let late = format!(r#"{{"model":"gpt-6-sol","input":"{}","stream":true}}"#, "x".repeat(300_000));
-    let (status, received) = api.send("POST", &format!("{base}/v1/responses"), &headers[..1], late);
+    let (status, received) = api.send("POST", &messages.replace("messages", "responses"), &headers, late);
     assert_eq!(status, 200);
     assert!(received.starts_with(b"event: "), "{}", String::from_utf8_lossy(&received));
     gateway.shutdown();
