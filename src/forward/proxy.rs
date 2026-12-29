@@ -1265,7 +1265,7 @@ impl Flow<'_> {
             return Step::Same(pick, "attempt.compact");
         }
         if decision.next == Next::StripOnce {
-            if !self.strip() {
+            if !self.strip(decision.rule) {
                 decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
                 self.log.this().rule = decision.rule;
             }
@@ -1322,11 +1322,16 @@ impl Flow<'_> {
         pick
     }
 
-    /// 剥掉加密推理和 Claude 的 thinking 块。返回 false 表示没有可剥的。
-    fn strip(&mut self) -> bool {
+    /// 按拒绝的原因改正文：R47 给历史回复补空的 thinking 块，其余剥掉加密推理和 thinking 块。返回 false 表示没有可改的。
+    fn strip(&mut self, rule: u8) -> bool {
         let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
-        let stripped = scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body));
+        let stripped = if rule == 47 {
+            // 转换过协议的请求，手里这份正文不是 Messages 的写法。
+            scan::with_thinking(&body).filter(|_| self.protocol == Protocol::Messages)
+        } else {
+            scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body))
+        };
         self.stripped = stripped.map(Bytes::from);
         self.stripped.is_some()
     }

@@ -121,6 +121,10 @@ pub static RULES: &[Rule] = rules! {
     41 None         StripOnce   None, |f| {
         !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
+    47 None         StripOnce   None, |f| {
+        !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.seen.status == 400
+            && f.text.contains("in the thinking mode must be passed back")
+    };
     46 None         Candidate   None, |f| {
         f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
