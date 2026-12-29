@@ -29,6 +29,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         top_p: body.take("top_p").map(|n| n.raw),
         top_k: body.take("top_k").map(|n| n.raw),
         parallel: body.take("parallel_tool_calls").and_then(|n| n.as_bool()),
+        seed: body.take("seed").map(|n| n.raw),
+        presence_penalty: body.take("presence_penalty").map(|n| n.raw),
+        frequency_penalty: body.take("frequency_penalty").map(|n| n.raw),
         verbosity: body.text("verbosity"),
         tier: body.text("service_tier"),
         cache: cache_marks::read(&mut body, "cache_control"),
@@ -45,7 +48,18 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         _ => {}
     }
     let mut nested = body.fields("reasoning").unwrap_or_default();
-    let effort = body.text("reasoning_effort").or_else(|| nested.text("effort"));
+    // Gemini 的 OpenAI 兼容写法。SDK 有的包在 `extra_body` 里，有的摊在顶层；写明的盖过别处。
+    let mut extra = body.fields("extra_body");
+    let google = extra.as_mut().and_then(|e| e.fields("google")).or_else(|| body.fields("google"));
+    let mut google = google.unwrap_or_default();
+    let mut thinking = google.fields("thinking_config").unwrap_or_default();
+    let level = thinking.text("thinking_level");
+    let budget = thinking.take("thinking_budget").and_then(|n| n.as_u64());
+    request.hide_thoughts = thinking.take("include_thoughts").and_then(|n| n.as_bool()) == Some(false);
+    context.losses.rest("extra_body.google.thinking_config.", thinking);
+    context.losses.rest("extra_body.google.", google);
+    context.losses.rest("extra_body.", extra.unwrap_or_default());
+    let effort = level.or_else(|| body.text("reasoning_effort")).or_else(|| nested.text("effort"));
     let effort = effort.and_then(|e| {
         let known = Effort::parse(&e);
         if known.is_none() {
@@ -53,7 +67,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         }
         known
     });
-    let budget = nested.take("max_tokens").and_then(|n| n.as_u64());
+    let budget = budget.or_else(|| nested.take("max_tokens").and_then(|n| n.as_u64()));
     request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
     if let Some(mut format) = body.fields("response_format") {
         let kind = format.text("type").unwrap_or_default();
@@ -551,6 +565,18 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put(if reasoner { "max_completion_tokens" } else { "max_tokens" }, limit);
         }
         write_sampling(o, request, reasoner, context);
+        if let Some(seed) = request.seed {
+            o.raw("seed", seed);
+        }
+        // 推理型号不收惩罚项。
+        for (key, value, field) in [
+            ("presence_penalty", request.presence_penalty, Field::PresencePenalty),
+            ("frequency_penalty", request.frequency_penalty, Field::FrequencyPenalty),
+        ] {
+            if let Some(raw) = value {
+                if reasoner { context.lose(field) } else { o.raw(key, raw) }
+            }
+        }
         if !request.stop.is_empty() {
             o.list("stop", |l| request.stop.iter().for_each(|s| l.str(s)));
         }

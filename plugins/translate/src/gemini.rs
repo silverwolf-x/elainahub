@@ -42,13 +42,16 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         top_p: config.take("topP").map(|n| n.raw),
         top_k: config.take("topK").map(|n| n.raw),
         stop: config.list("stopSequences").into_iter().filter_map(Node::into_text).collect(),
+        seed: config.take("seed").map(|n| n.raw),
+        presence_penalty: config.take("presencePenalty").map(|n| n.raw),
+        frequency_penalty: config.take("frequencyPenalty").map(|n| n.raw),
         ..Request::default()
     };
     if let Some(mut thinking) = config.fields("thinkingConfig") {
         let effort = thinking.text("thinkingLevel").and_then(|e| Effort::parse(&e));
         // 负数是让模型自己定。
         let budget = thinking.take("thinkingBudget").and_then(|n| n.as_u64());
-        thinking.skip(&["includeThoughts"]);
+        request.hide_thoughts = thinking.take("includeThoughts").and_then(|n| n.as_bool()) == Some(false);
         context.losses.rest("generationConfig.thinkingConfig.", thinking);
         request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
     }
@@ -454,7 +457,14 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
     if let Some(limit) = request.max_tokens {
         o.put("maxOutputTokens", limit);
     }
-    for (key, value) in [("temperature", request.temperature), ("topP", request.top_p), ("topK", request.top_k)] {
+    for (key, value) in [
+        ("temperature", request.temperature),
+        ("topP", request.top_p),
+        ("topK", request.top_k),
+        ("seed", request.seed),
+        ("presencePenalty", request.presence_penalty),
+        ("frequencyPenalty", request.frequency_penalty),
+    ] {
         if let Some(raw) = value {
             o.raw(key, raw);
         }
@@ -465,7 +475,7 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
     if let Some(reasoning) = request.reasoning {
         let off = reasoning.off();
         o.object("thinkingConfig", |o| {
-            o.put("includeThoughts", !off);
+            o.put("includeThoughts", !off && !request.hide_thoughts);
             if context.gemini_budget() {
                 let pro = context.model.contains("pro");
                 let least = if off && !pro { 0 } else { MIN_BUDGET };
@@ -487,6 +497,8 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
                 }
             }
         });
+    } else if request.hide_thoughts {
+        o.object("thinkingConfig", |o| o.put("includeThoughts", false));
     }
     if let Some(format) = &request.format {
         o.str("responseMimeType", "application/json");

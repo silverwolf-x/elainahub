@@ -132,6 +132,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     context.losses.rest("output_config.", output);
     let thinking = body.fields("thinking");
+    let shown = thinking.as_ref().and_then(|t| t.0.iter().find(|(k, _)| k == "display")).and_then(|(_, v)| v.text());
+    request.hide_thoughts = shown == Some("omitted");
     let kind = thinking.as_ref().and_then(|t| t.0.iter().find(|(k, _)| k == "type")).and_then(|(_, v)| v.text());
     request.reasoning = match kind {
         // `between_tools` 是不收 `disabled` 的型号关思考的写法。
@@ -487,7 +489,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     o.str("type", "adaptive");
                     // 4.7 起默认不给推理文字。
                     if modern {
-                        o.str("display", "summarized");
+                        o.str("display", if request.hide_thoughts { "omitted" } else { "summarized" });
                     }
                 });
                 effort = reasoning.effort();
@@ -565,8 +567,15 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put("stream", true);
         }
     });
-    if request.verbosity.is_some() {
-        context.lose(Field::Verbosity);
+    for (dropped, field) in [
+        (request.verbosity.is_some(), Field::Verbosity),
+        (request.seed.is_some(), Field::Seed),
+        (request.presence_penalty.is_some(), Field::PresencePenalty),
+        (request.frequency_penalty.is_some(), Field::FrequencyPenalty),
+    ] {
+        if dropped {
+            context.lose(field);
+        }
     }
     if request.tier.is_some() && !fast {
         context.lose(Field::Tier);

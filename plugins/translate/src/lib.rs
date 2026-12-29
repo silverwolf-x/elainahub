@@ -408,6 +408,7 @@ impl Plugin for Translate {
                 keep_seals: settings.signature,
                 carry: settings.reasoning_carry,
                 losses,
+                hide: request.hide_thoughts,
             },
             // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
             match view.stream {

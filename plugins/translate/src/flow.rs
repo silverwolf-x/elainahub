@@ -150,6 +150,7 @@ pub struct Flow {
     carry: bool,
     pub out: String,
     pub losses: Losses,
+    hide: bool,
     pub usage: Usage,
     /// 上游给的错误码，空串是没给。
     code: String,
@@ -173,11 +174,13 @@ pub struct Setup {
     pub keep_seals: bool,
     pub carry: bool,
     pub losses: Losses,
+    /// Gemini 和 Messages 客户端说了不要看思考：上游照样给的也不写文字，签名照旧。
+    pub hide: bool,
 }
 
 impl Flow {
     pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
-        let Setup { client, upstream, vendor, model, names, keep_seals, carry, losses } = setup;
+        let Setup { client, upstream, vendor, model, names, keep_seals, carry, losses, hide } = setup;
         Flow {
             client,
             upstream,
@@ -189,6 +192,7 @@ impl Flow {
             carry,
             out: String::new(),
             losses,
+            hide: hide && matches!(client, protocol::GEMINI | protocol::MESSAGES),
             usage: Usage::default(),
             code: String::new(),
             stop: None,
@@ -288,7 +292,7 @@ impl Flow {
     }
 
     pub fn thinking(&mut self, text: &str) {
-        if text.is_empty() || self.queued(|| Waiting::Thinking(text.to_owned())) {
+        if text.is_empty() || self.hide || self.queued(|| Waiting::Thinking(text.to_owned())) {
             return;
         }
         self.start("", "");

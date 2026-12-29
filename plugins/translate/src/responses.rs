@@ -445,6 +445,15 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put("max_output_tokens", limit.max(MIN_OUTPUT));
         }
         chat::write_sampling(o, request, reasoner, context);
+        for (dropped, field) in [
+            (request.seed.is_some(), Field::Seed),
+            (request.presence_penalty.is_some(), Field::PresencePenalty),
+            (request.frequency_penalty.is_some(), Field::FrequencyPenalty),
+        ] {
+            if dropped {
+                context.lose(field);
+            }
+        }
         if !request.stop.is_empty() {
             context.lose(Field::Stop);
         }
@@ -460,7 +469,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             Some(effort) => {
                 o.object("reasoning", |o| {
                     o.str("effort", context.word(effort));
-                    o.str("summary", "auto");
+                    if !request.hide_thoughts {
+                        o.str("summary", "auto");
+                    }
                 });
                 if context.settings.signature {
                     o.list("include", |l| l.str("reasoning.encrypted_content"));

@@ -34,6 +34,11 @@ pub struct Request<'a> {
     pub cache: Option<Mark<'a>>,
     /// Chat 客户端要不要末尾的用量块。
     pub usage_chunk: bool,
+    /// 客户端说了不要看思考。
+    pub hide_thoughts: bool,
+    pub seed: Option<&'a str>,
+    pub presence_penalty: Option<&'a str>,
+    pub frequency_penalty: Option<&'a str>,
 }
 
 /// 一段文字，和它后面的缓存断点。
@@ -254,6 +259,9 @@ pub enum Format<'a> {
 /// 目标协议没有的字段，在客户端协议里叫什么。
 #[derive(Clone, Copy)]
 pub enum Field {
+    Seed,
+    PresencePenalty,
+    FrequencyPenalty,
     Temperature,
     TopP,
     TopK,
@@ -286,6 +294,13 @@ impl Field {
                 "toolConfig.functionCallingConfig",
             ],
             Field::Reasoning => ["reasoning_effort", "reasoning", "thinking", "generationConfig.thinkingConfig"],
+            Field::Seed => ["seed", "seed", "seed", "generationConfig.seed"],
+            Field::PresencePenalty => {
+                ["presence_penalty", "presence_penalty", "presence_penalty", "generationConfig.presencePenalty"]
+            }
+            Field::FrequencyPenalty => {
+                ["frequency_penalty", "frequency_penalty", "frequency_penalty", "generationConfig.frequencyPenalty"]
+            }
             Field::Verbosity => ["verbosity", "text.verbosity", "verbosity", "verbosity"],
             Field::Tier => ["service_tier", "service_tier", "service_tier", "service_tier"],
             Field::User => ["user", "prompt_cache_key", "metadata.user_id", "user"],
