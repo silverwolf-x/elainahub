@@ -3,13 +3,13 @@ import { computed, effect, type JSX, List, type ListRef, signal, Text, untracked
 import { Button as Base, DataTable as BaseTable, type DataTableRef } from "nsh/base";
 import type { AmountKind } from "../text";
 import { Amount } from "./Amount";
-import { Pill, type PillSpec } from "./Badge";
+import { Pills, type PillSpec } from "./Badge";
 import { Button } from "./Button";
 import type { Layout } from "./Columns";
 import { Icon, type IconName } from "./Icon";
 import { Tap } from "./Line";
 import { tip } from "./Tip";
-import { RING, SIZE, type Tone as IconTone } from "./tokens";
+import { RING, type Tone as IconTone } from "./tokens";
 
 export interface Column<T> {
   key: string;
@@ -201,13 +201,5 @@ export function DataTable<T extends { id: string | number }>(props: {
         </List>
       </If>
     </If>
-  );
-}
-
-function Pills(props: { list: PillSpec[] }) {
-  return (
-    <View class={`shrink-0 flex-row items-center gap-1 ${SIZE.pillHangStart}`}>
-      <Each of={props.list} key={(one) => one.text}>{(one) => <Pill text={one().text} tone={one().tone} tip={one().tip} />}</Each>
-    </View>
   );
 }

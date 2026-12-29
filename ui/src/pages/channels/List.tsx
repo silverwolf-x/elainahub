@@ -4,7 +4,7 @@ import { type Account, type Channel, rediscover, type Site } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Brand, BrandLead, BrandRest, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, PressArea, Protocols, protocolsWidth, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, toast } from "../../ui";
+import { Brand, BrandLead, BrandRest, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, protocolsWidth, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
 import { brandsOf, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
@@ -17,9 +17,9 @@ import { keyOf, test, testable, testAll, testing } from "./test";
 
 // ---- 版面：每种宽度一份列宽，表头和行共用
 const SPAN = {
-  wide: { short: false, accounts: 96, gauge: 60, gap: 14, money: 76, today: 76, recent: 70, space: 20 },
-  mid: { short: false, accounts: 60, gauge: 56, gap: 10, money: 66, today: 60, recent: 70, space: 12 },
-  slim: { short: true, accounts: 56, gauge: 56, gap: 10, money: 64, today: 58, recent: 0, space: 12 },
+  wide: { accounts: 96, gauge: 60, gap: 14, money: 76, today: 76, recent: 70, space: 20 },
+  mid: { accounts: 60, gauge: 56, gap: 10, money: 66, today: 60, recent: 70, space: 12 },
+  slim: { accounts: 56, gauge: 56, gap: 10, money: 64, today: 58, recent: 0, space: 12 },
 };
 /** 窗口多宽用哪份；card 是一行放不下，改画卡片。 */
 const size = computed(() => { const width = windowSize().width; return width < 1180 ? "card" as const : width < 1400 ? "slim" as const : width < 1700 ? "mid" as const : "wide" as const; });
@@ -42,7 +42,7 @@ const TABS: { id: Tab; icon: IconName }[] = [{ id: "all", icon: "channels" }, { 
 const tab = signal<Tab>("all");
 const query = signal("");
 const face = signal<string | null>(null);
-const FACES = [{ value: "chat", text: "Chat Completions" }, { value: "responses", text: "Responses" }, { value: "messages", text: "Messages" }, { value: "gemini", text: "Gemini" }];
+const FACES = PROTOCOLS.map((value) => ({ value, text: protocolPill(value).text }));
 /** 每个渠道算不算要处理、快用完，站点按它的全部分组算。键是渠道或站点的编号。O(账号数)。 */
 const facts = computed(() => {
   const judge = (on: boolean, list: Channel[]) => ({ all: true, fix: on && list.some((one) => one.enabled && marksOf(one).some((mark) => mark.bad)), low: on && list.some((one) => one.enabled && lowOf(one)), off: !on });
@@ -84,13 +84,19 @@ const nameWidth = computed(() => Math.min(320, Math.max(160, ...shown().map((one
   const channel = one.list[0];
   return (channel.preset ? 26 : 50) + Math.max(textWidth(channel.name) + 20, textWidth(host(channel.base_url) || t("channels.official_url")) + marksOf(channel).reduce((sum, mark) => sum + 26 + textWidth(mark.text), 0));
 }))));
-/** 接口列：药丸最多的那个渠道；最少放得下表头、账号行和分组行的状态。 */
-const apiWidth = computed(() => Math.max(textWidth(t("common.api")) + 7, ...shown().flatMap((one) => [
-  protocolsWidth(facesOf(one.list), one.list.some((channel) => channel.websocket), compact(one.list)),
+/** 接口列最多能占多宽：表格的宽（窗口减去侧栏 192、页边 48、边框 2）减去别的列和间隔，给名称列留 120。 */
+const apiRoom = () => {
+  const { money, today, recent, space } = span();
+  const others = [16, 16, numberWidth(), 120, countWidth(), labels().length && gauges(), money, today, recent, TOOLS].filter(Boolean);
+  return windowSize().width - 242 - 32 - others.reduce((sum, one) => sum + one + space, 0);
+};
+/** 卡片里那一排接口最多能占多宽：右边留给今天的用量。 */
+const cardRoom = () => windowSize().width - (narrow() ? 24 : 240) - 174;
+/** 接口列：药丸最多的那个渠道，不超过能占的宽；最少放得下表头、账号行和分组行的状态。画的时候用同一个宽，放不下的收成“+N”。 */
+const apiWidth = computed(() => Math.max(textWidth(t("common.api")), ...shown().flatMap((one) => [
+  Math.min(apiRoom(), protocolsWidth(facesOf(one.list), one.list.some((channel) => channel.websocket))),
   ...(one.site ? (isOpen(one) ? one.list.map((group) => 24 + textWidth(groupLook(group).text)) : []) : one.list[0].accounts.map((account) => 18 + textWidth(stateText(account) ?? ""))),
 ])));
-/** 站点的接口常有三四种，写短的。 */
-const compact = (list: Channel[]) => span().short || facesOf(list).length > 2;
 const nameCell = () => share(nameWidth(), 1, 1);
 
 // ---- 行：渠道是 c3，展开的账号是 a5；站点是 s7，拆开的另一段是 s7/3，展开的分组是 g3，分组下面的一行是 ms7。拍平在一张列表里
@@ -321,7 +327,7 @@ function ChannelRow(props: { id: number }) {
         <If when={cards()} else={
           <Cells class={`h-13 ${FOCUS} ${paint(picked().has(props.id))}`} lead={<>{pickBox(one)}{grip()}</>} n={String(at())} dim={off()}
             name={<><BrandLead names={brands()} /><View class="min-w-0 flex-1 gap-0.5">{title()}{note()}</View></>}
-            api={<Protocols compact={span().short} ws={one().websocket} list={protocolsOf(one())} />}
+            api={<Protocols room={apiWidth()} ws={one().websocket} list={protocolsOf(one())} />}
             count={count()} accounts={one().accounts} money={<If when={!group() || purse().length}><Left accounts={purse()} /></If>} today={spentOn(props.id)}
             recent={<Recent list={recentOf(one())} query={{ channel: String(props.id) }} />} tools={<Tools channel={one()} />} />
         }>
@@ -331,7 +337,7 @@ function ChannelRow(props: { id: number }) {
               <View class={`min-w-0 flex-1 gap-0.5 ${off() ? DIM : ""}`}>{title()}{note()}</View>
               <Tools channel={one()} />
             </View>
-            <View class="flex-row items-center justify-between gap-4 pl-13"><Protocols compact ws={one().websocket} list={protocolsOf(one())} />{spentOn(props.id)}</View>
+            <View class="flex-row items-center justify-between gap-4 pl-13"><Protocols room={cardRoom()} ws={one().websocket} list={protocolsOf(one())} />{spentOn(props.id)}</View>
             <If when={one().accounts.length}>
               <View class="flex-row items-end gap-4 pl-13">
                 <View class={group() ? "" : "w-16"}>{count()}</View>
@@ -379,7 +385,7 @@ function SiteRow(props: { row: string }) {
   const every = () => ids().length > 0 && ids().every((id) => picked().has(id));
   const pickAll = () => { const on = !every(); picked.update((set) => { const next = new Set(set); for (const id of ids()) if (on) next.add(id); else next.delete(id); return next; }); };
   const box = () => <Checkbox disabled={!ids().length} label={t("common.select_name", { name: site().name })} on={every()} some={!every() && ids().some((id) => picked().has(id))} onChange={pickAll} />;
-  const faces = () => <Protocols compact={cards() || compact(part().list)} ws={part().list.some((one) => one.websocket)} list={facesOf(part().list)} />;
+  const faces = () => <Protocols room={cards() ? cardRoom() : apiWidth()} ws={part().list.some((one) => one.websocket)} list={facesOf(part().list)} />;
   const lead = () => <Brand name={siteBrand(site().kind)} />;
   const title = () => <><View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View><View class="h-4 flex-row items-center"><Label size="xs" tone="muted" text={under(part())} tip={under(part())} /></View></>;
   const purse = () => (part().main ? (sharedBalance(site().id) ?? []) : []);
@@ -465,7 +471,7 @@ function AccountRow(props: { id: number }) {
   const name = () => (
     <View class={`min-w-0 flex-1 flex-row items-center gap-1.5 ${one().enabled ? "" : DIM}`}>
       <Jump label={see()} query={{ account: String(props.id) }}><Label text={T.accountName(one())} tip={see()} /></Jump><PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} />
-      <If when={!cards() && one().plan}><Text class="shrink-0 text-xs text-muted-foreground">{one().plan}</Text></If>
+      <If when={!cards() && one().plan}><Pill text={one().plan} /></If>
     </View>
   );
   return (
@@ -495,7 +501,7 @@ function Head() {
       <If when={!cards()} else={word(t("common.select_every"))}>
         <View class="w-4" /><Text class="text-right text-xs text-muted-foreground" style={{ width: numberWidth() }}>#</Text>
         <View class="pl-6.5" style={nameCell()}>{word(t("common.channel"))}</View>
-        <View class="pl-1.75" style={share(apiWidth())}>{word(t("common.api"))}</View>
+        <View style={share(apiWidth())}>{word(t("common.api"))}</View>
         <View style={share(countWidth())}>{word(t(sites().length ? "channels.groups_or_accounts" : "channels.accounts"))}</View>
         <If when={labels().length}><View class="flex-row" style={{ ...share(gauges(), 0), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <Text class="truncate text-right text-xs text-muted-foreground" style={share(span().gauge, 0)}>{windowName(label())}</Text>}</Each></View></If>
         <View class="items-end" style={share(span().money)}>{word(t("common.balance"))}</View>

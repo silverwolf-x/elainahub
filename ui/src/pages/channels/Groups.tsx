@@ -166,7 +166,7 @@ function Inside(props: { id: number; look: (name: string) => void }) {
   return (
     <View class={`gap-2 border-b border-line bg-background py-3 pr-4 ${narrow() ? "pl-4" : "pl-18"}`}>
       {line(t("common.key"), <Each of={one().accounts} key={(account) => account.id}>{(account) => <View class="flex-row items-center gap-1.5 pr-3"><Label mono size="xs" tone={account().enabled ? "default" : "muted"} text={account().key_tail ? `sk-…${account().key_tail}` : T.accountName(account())} tip={T.accountName(account())} /></View>}</Each>)}
-      {line(t("common.api"), <Protocols compact={cards()} ws={one().websocket} list={protocolsOf(one())} />)}
+      {line(t("common.api"), <Protocols room={windowSize().width - 134} ws={one().websocket} list={protocolsOf(one())} />)}
       {line(t("common.model"), <If when={names().length} else={<Label size="xs" tone="muted" text={t("channels.no_models")} />}>
         <Each of={names().slice(0, MOST)} key={(name) => name}>{(name) => <Tap label={t("channels.see_model", { name: name() })} onPress={() => props.look(name())}><Pill text={name()} /></Tap>}</Each>
         <If when={names().length > MOST}><Label size="xs" tone="muted" text={t("channels.and_more", { n: names().length - MOST })} /></If>
@@ -236,7 +236,7 @@ function Models(props: { site: number; look: (name: string) => void }) {
   const Uses = (cell: { row: Model }) => (
     <If when={cell.row.all.length} else={<Label size="xs" tone="red" text={t("channels.none_usable")} />}>
       <View class="min-w-0 flex-row items-center gap-1.5 overflow-hidden">
-        <Each of={cell.row.all.slice(0, 3)} key={(one) => one.id}>{(one, at) => <><If when={at()}><Icon name="next" size="xs" tone="muted" /></If><View class={groupOf().get(one().id)?.site.id === props.site ? "min-w-0 shrink" : "min-w-0 shrink rounded-sm bg-muted px-1.5"}><Label size="xs" text={groupOf().get(one().id)?.site.id === props.site ? nameOf(one()) : fullName(one())} tip={fullName(one())} /></View></>}</Each>
+        <Each of={cell.row.all.slice(0, 3)} key={(one) => one.id}>{(one, at) => <><If when={at()}><Icon name="next" size="xs" tone="muted" /></If><View class="min-w-0 shrink"><Label size="xs" tone={groupOf().get(one().id)?.site.id === props.site ? "default" : "muted"} text={groupOf().get(one().id)?.site.id === props.site ? nameOf(one()) : fullName(one())} tip={fullName(one())} /></View></>}</Each>
         <If when={cell.row.all.length > 3}><Text class="shrink-0 text-xs text-muted-foreground">{t("channels.and_more", { n: cell.row.all.length - 3 })}</Text></If>
       </View>
     </If>

@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
-import { computed, List, OffscreenCanvas, signal, View, windowSize } from "nsh";
+import { computed, List, signal, View, windowSize } from "nsh";
 import { type Channel, firstOf, paceOf, rateOf } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone } from "../../ui";
+import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone, widthOf } from "../../ui";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
 import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, sharingSite, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
@@ -57,7 +57,7 @@ function Facts(props: { channel: Channel }) {
     <View class={`w-full border-t border-line ${narrow() ? "" : "flex-row"}`}>
       <View class={`min-h-12 flex-row items-center px-4 ${narrow() ? "" : "min-w-0 flex-1"}`}><PrintLine print={printOf(props.channel)} run={keyOf(props.channel.id)} hidden={props.channel.hidden} /></View>
       <View class={`min-h-12 flex-row flex-wrap content-center items-center gap-2 px-4 ${narrow() ? "border-t border-line" : "border-l border-line"}`}>
-        <Protocols compact ws={props.channel.websocket} list={protocolsOf(props.channel)} />
+        <Protocols room={windowSize().width - 60} ws={props.channel.websocket} list={protocolsOf(props.channel)} />
         <If when={found().latency_ms}>{(ms) => <Mini icon="duration" text={t("channels.latency", { time: T.duration(ms()) })} tip={t("channels.latency_full", { time: T.duration(ms()) })} />}</If>
         <If when={found().checked_at_ms > 0}><Mini icon="time" text={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} tip={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} /></If>
         <If when={redetectable(props.channel)}>
@@ -77,17 +77,8 @@ const TALL = 240;
 /** 一个标签：模型，或者别名。别名的 name 是客户端用的名字，to 是发给上游的。 */
 interface Tag { name: string; to?: string }
 const idOf = (one: Tag) => (one.to === undefined ? `m${one.name}` : `a${one.name}`);
-const pen = new OffscreenCanvas(1, 1).getContext("2d");
-pen.font = "14px system-ui";
-const widths = new Map<string, number>();
-/** 一段字多宽，量过的记住。留 2 的余地，再不够时标签自己会截断。 */
-function widthOf(text: string) {
-  let width = widths.get(text);
-  if (width === undefined) widths.set(text, width = Math.ceil(pen.measureText(text).width) + 2);
-  return width;
-}
 /** 边框 2、左空 10、右空 2、按钮 26；别名多一个箭头和它两边的空。 */
-const tagWidth = (one: Tag) => 40 + widthOf(one.name) + (one.to === undefined ? 0 : 24 + widthOf(one.to));
+const tagWidth = (one: Tag) => 40 + widthOf(one.name, 14) + (one.to === undefined ? 0 : 24 + widthOf(one.to, 14));
 
 /** 模型和别名在一处，别名在最前面：客户端用左边的名字，发给上游的是右边的。
  *  标签按量好的宽度分行，行放进 List，只画看得见的那几行。分行 O(标签数)，画面 O(看得见的)。 */

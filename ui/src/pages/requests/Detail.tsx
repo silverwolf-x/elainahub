@@ -2,7 +2,8 @@ import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Detail as Full, getRequest, inputOf, rateOf, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, protocolPill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
+import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, type Protocol, protocolPill, SearchField, Section, Segments, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
+import { SIZE } from "../../ui/tokens";
 import { PluginViews } from "../plugins/Views";
 import { converted, errorText, RESULT, short, speedOf, Status, tierOf, transportOf, used, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, rows } from "./state";
@@ -21,7 +22,7 @@ function compare(before: [string, string][], after: [string, string][]): Change[
   const list = [...new Set([...a.keys(), ...b.keys()])].map((key) => ({ name: names.get(key)!, before: a.get(key) ?? null, after: b.get(key) ?? null }));
   return [...list.filter((one) => one.before !== one.after), ...list.filter((one) => one.before === one.after)];
 }
-const facts = (model: string | null, effort: string | null, protocol: string | null) => [[t("common.model"), model], [t("requests.effort"), effort], [t("common.api"), protocol]].filter((one): one is [string, string] => !!one[1]);
+const facts = (model: string | null, effort: string | null, protocol: string | null) => [[t("common.model"), model], [t("requests.effort"), effort], [t("common.api"), protocol && protocolPill(protocol as Protocol).text]].filter((one): one is [string, string] => !!one[1]);
 function changes(full: Full) {
   const last = full.tries.at(-1);
   const request = last && (full.req_headers.length || last.req_headers.length) ? compare([...facts(full.model, full.effort, full.protocol), ...full.req_headers], [...facts(last.model_sent || full.upstream_model, full.effort_sent, last.protocol ?? full.upstream_protocol), ...last.req_headers]) : [];
@@ -74,13 +75,13 @@ export function Detail() {
       <If when={row()}>{(row) => (
         <Section title={t("requests.summary_title")} ref={(view) => (places.top = view)}>
           <View class="flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><View class="min-w-0 flex-1 flex-row"><See kind="model" value={row().model} name={row().model}><Label text={row().model} size="base" strong wrap /></See></View><Status row={row()} /></View>
-          <View class="flex-row flex-wrap items-center gap-1.5"><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).text}><ProtocolPill protocol={row().protocol} /></See><If when={converted(row())}><Label text={t("requests.upstream_uses")} size="xs" tone="muted" /><ProtocolPill protocol={row().upstream_protocol!} /></If>
+          <View class={`flex-row flex-wrap items-center gap-1.5 ${SIZE.pillHangStart}`}><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).text}><Pill {...protocolPill(row().protocol)} /></See><If when={converted(row())}><Label text={t("requests.upstream_uses")} size="xs" tone="muted" /><Pill {...protocolPill(row().upstream_protocol!)} /></If>
             <If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={!row().flying}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If></View>
           <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1"><Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} /><Where one={row()} size="xs" /><If when={row().client}><See kind="client" value={row().client} name={row().client}><Client name={row().client} /></See></If>
             <If when={row().session} else={<If when={!row().flying}><Label size="xs" tone="muted" text={t("requests.no_session")} /></If>}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); change({ session: id() }); }} />}</If></View>
           <If when={row().error}><StateMark icon="bad" tone="red" text={t("requests.why_failed")} /><Label text={errorText(row().error)} wrap /><If when={errorText(row().error) !== say(row().error)}><Label size="xs" tone="muted" text={t("requests.original", { text: say(row().error) })} wrap /></If></If>
           <If when={!row().flying} else={<View class="flex-row flex-wrap items-center gap-x-3"><Label size="xs" tone="muted" text={t("requests.elapsed", { time: T.duration(row().duration_ms) })} /><If when={row().ttft_ms}>{(ms) => <Label size="xs" tone="muted" text={t("common.pair", { name: t("common.ttft"), value: T.duration(ms()) })} />}</If><If when={row().bytes}>{(bytes) => <Label size="xs" tone="muted" text={t("requests.received", { size: `${Math.ceil(bytes() / 1024)} KB` })} />}</If></View>}>
-          <Stats columns={windowSize().width < 760 ? 2 : 4} items={[{ key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", ...(whole(row()) ? { tip: t("requests.no_ttft"), value: transportPill("sync").text, tone: "muted" as const, note: <If when={full()?.tries.at(-1)?.ttft_ms}>{(ms) => <Label size="xs" tone="muted" text={t("requests.upstream_ttft", { time: T.duration(ms()) })} />}</If> } : { tip: T.bands("first"), value: row().ttft_ms == null ? "–" : T.duration(row().ttft_ms!), tone: row().ttft_ms == null ? "faint" as const : T.level.first(row().ttft_ms) }) },
+          <Stats columns={windowSize().width < 760 ? 2 : 4} items={[{ key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", ...(whole(row()) ? { tip: t("requests.no_ttft"), value: "–", tone: "faint" as const, note: <If when={full()?.tries.at(-1)?.ttft_ms}>{(ms) => <Label size="xs" tone="muted" text={t("requests.upstream_ttft", { time: T.duration(ms()) })} />}</If> } : { tip: T.bands("first"), value: row().ttft_ms == null ? "–" : T.duration(row().ttft_ms!), tone: row().ttft_ms == null ? "faint" as const : T.level.first(row().ttft_ms) }) },
             { key: "dur", get label() { return t("requests.total"); }, icon: "duration", value: T.duration(row().duration_ms) }, { key: "speed", get label() { return t("requests.speed"); }, icon: "speed", tip: T.bands("speed"), value: speedOf(row()) == null ? "–" : T.speed(speedOf(row())!), tone: speedOf(row()) == null ? "faint" : T.level.speed(speedOf(row())) }, { key: "cost", get label() { return t("common.cost"); }, icon: "cost", value: row().cost_usd == null ? "–" : T.money(row().cost_usd!) }]} />
           </If>
         </Section>
@@ -126,7 +127,7 @@ export function Detail() {
               )}</Each>
               <If when={full().usage.reasoning}><Label size="xs" tone="muted" text={t("requests.of_reasoning", { n: T.count(full().usage.reasoning) })} /></If>
               <If when={rateOf(full().usage) != null}><View class="h-6 flex-row items-center"><Label grow text={t("requests.rate_of", { n: T.count(inputOf(full().usage)) })} /><Label strong tone={T.level.cache(rateOf(full().usage))} text={T.percent(rateOf(full().usage) ?? 0, 1)} /></View></If>
-              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<View class="shrink-0"><Pill text={t("common.unpriced")} tone="yellow" /></View>}><Amount kind="money" digits={4} strong value={full().cost_usd} /></If></View>
+              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<View class={`shrink-0 ${SIZE.pillHangEnd}`}><Pill text={t("common.unpriced")} tone="yellow" /></View>}><Amount kind="money" digits={4} strong value={full().cost_usd} /></If></View>
             </If>
           </Section>
         </>

@@ -82,7 +82,7 @@ function Custom() {
         <View class="gap-2 rounded-(--radius) bg-muted px-3 py-2.5">
           <If when={got().found} else={<><StateMark icon="bad" tone="red" text={t("channels.unreachable")} /><Label wrap text={got().wrong ?? ""} /></>}>{(found) => (
             <><View class="flex-row items-center gap-2"><StateMark icon="ok" tone="green" text={t("channels.usable")} /><Label size="xs" tone="muted" grow text={[t("channels.models_n", { n: found().models.length }), found().latency_ms != null && t("channels.latency", { time: T.duration(found().latency_ms!) }), ...found().quota.map(say)].filter(Boolean).join(" · ")} /></View>
-              <View class="-ml-1.75"><Protocols compact={narrow()} list={found().endpoints.filter((one) => one.status === "yes").map((one) => one.protocol)} /></View>
+              <Protocols room={windowSize().width - 90} list={found().endpoints.filter((one) => one.status === "yes").map((one) => one.protocol)} />
               <Label size="xs" tone="muted" wrap text={found().models.slice(0, 12).join(", ") + (found().models.length > 12 ? " …" : "")} /></>
           )}</If>
         </View>

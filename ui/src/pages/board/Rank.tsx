@@ -3,11 +3,10 @@ import { computed, signal, Text, View, windowSize } from "nsh";
 import { paceOf, type Protocol } from "../../api";
 import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Brands, Card, type Column, DataTable, Empty, modelBrand, SearchField, Segmented, toast, type Tone } from "../../ui";
+import { Amount, Brands, Card, type Column, DataTable, Empty, modelBrand, protocolPill, SearchField, Segmented, toast, type Tone } from "../../ui";
 import { GROW } from "../../ui/tokens";
 import { brandsOf } from "../channels/cells";
 import { accountById, byId } from "../channels/state";
-import { protocolName } from "../requests/cells";
 import { colorOf } from "./Chart";
 import { cacheOf, calm, dim, DIMS, firstOf, type Group, groups, okRate, range, tokensOf, totals } from "./data";
 
@@ -16,7 +15,7 @@ const share = (row: Group) => (totals().cost ? row.cost / totals().cost : null);
 const change = (row: Group) => (row.before ? (row.cost - row.before) / row.before : null);
 /** 账号大多没起名，带上渠道才分得清。 */
 function title(row: Group) {
-  if (dim() === "protocol") return protocolName(row.id as Protocol);
+  if (dim() === "protocol") return protocolPill(row.id as Protocol).text;
   const found = dim() === "account" ? accountById().get(Number(row.id)) : undefined;
   if (found) return `${T.accountName(found.account)} · ${found.channel.name}`;
   if (row.name) return row.name;

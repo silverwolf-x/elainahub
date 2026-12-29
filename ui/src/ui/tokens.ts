@@ -1,4 +1,5 @@
 // 语义颜色和动效的唯一出处。颜色值在 theme.json，页面只写 tone，不写颜色。
+import { OffscreenCanvas } from "nsh";
 
 /** 颜色的意思。brand 是强调色，其余只表示状态和缓存档位。 */
 export type Tone =
@@ -53,7 +54,16 @@ export const SIZE = {
 
 /** List 做的表里一列的宽度，和 DataTable 一个分法：width 是内容要多宽，多出来的按份数分，和宽度无关。表头和行都用它。给了 shrink 的列放不下时能缩。 */
 export const share = (width: number, grow = 1, shrink = 0) => ({ flexBasis: width, flexGrow: grow, flexShrink: shrink, minWidth: 0 });
-/** 估一段字多宽（NSH 没有给应用用的测量函数）：中日韩 14，其他 7.5。偏宽。 */
+const pen = new OffscreenCanvas(1, 1).getContext("2d");
+const widths = new Map<string, number>();
+/** 量一段字多宽，量过的记住。留 2 的余地。 */
+export function widthOf(text: string, size: 12 | 14) {
+  const key = `${size} ${text}`;
+  let width = widths.get(key);
+  if (width === undefined) { pen.font = `${size}px system-ui`; widths.set(key, width = Math.ceil(pen.measureText(text).width) + 2); }
+  return width;
+}
+/** 粗估一段字多宽，列宽有余地的地方用：中日韩 14，其他 7.5。偏宽。 */
 export const textWidth = (text: string) => [...text].reduce((sum, one) => sum + (one.charCodeAt(0) > 0x2e7f ? 14 : 7.5), 0);
 
 /** 实心颜色，画进度条和小格。 */

@@ -6,6 +6,7 @@ import { go } from "../shell/routes";
 import { RANGES } from "../span";
 import * as T from "../text";
 import { Brands, Button, Card, Empty, IconButton, Label, Mini, Page, PressArea, Segmented } from "../ui";
+import { SIZE } from "../ui/tokens";
 import { Heat, Legend, Trend } from "./board/Chart";
 import { days, dim, forget, load, metric, METRICS, openDay, phase, problem, range, show, stale, totals, valueOf, year } from "./board/data";
 import { Now } from "./board/Now";
@@ -40,7 +41,7 @@ function Todo() {
         <Mini icon="warn" tone="red" text={T.count(list().length)} tip={t("board.todo", { n: list().length })} />
         <Each of={list().slice(0, room())} key={(one) => one.id}>
           {(one) => (
-            <PressArea accessibilityLabel={`${one().channel.name} ${one().mark.text}`} onPress={() => go("channels", String(one().id))} class="h-7 flex-row items-center gap-1.5 rounded-full border border-border bg-card pl-1.5 pr-2.5 hover:border-edge hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+            <PressArea accessibilityLabel={`${one().channel.name} ${one().mark.text}`} onPress={() => go("channels", String(one().id))} class={`${SIZE.buttonSmall} flex-row items-center border border-border bg-card hover:border-edge hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring`}>
               <Brands names={brandsOf(one().channel)} size="sm" /><View class="max-w-36"><Label size="xs" text={one().channel.name} /></View><Mini icon={one().mark.icon} tone={one().mark.tone} text={one().mark.text} tip={one().mark.tip} />
             </PressArea>
           )}

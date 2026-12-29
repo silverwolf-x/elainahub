@@ -3,7 +3,7 @@ import { computed, effect, signal, Text, View, windowSize } from "nsh";
 import { type Account, accountAction, type Channel, say, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, Pill, SearchField, Select, Switch, toast } from "../../ui";
+import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, Pills, SearchField, Select, Switch, toast } from "../../ui";
 import { accountMenu, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
 import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
@@ -53,7 +53,7 @@ const Kind = (props: { account: Account }) => (
   <View class="w-full min-w-0">
     <View class="h-5 flex-row items-center"><Label text={T.KIND[props.account.kind]} /></View>
     <If when={props.account.plan} else={<If when={props.account.label && props.account.key_tail}><View class="h-5 flex-row items-center"><Label size="xs" mono tone="muted" text={`…${props.account.key_tail}`} /></View></If>}>
-      <View class="h-5 flex-row items-center gap-1.5"><Pill text={props.account.plan} /><If when={props.account.plan_expires_ms}>{(at) => <Label size="xs" tone={at() < Date.now() ? "red" : "muted"} text={t("channels.plan_until", { date: T.date(at()) })} />}</If></View>
+      <View class="h-5 flex-row items-center gap-1.5"><Pills list={[{ text: props.account.plan }]} /><If when={props.account.plan_expires_ms}>{(at) => <Label size="xs" tone={at() < Date.now() ? "red" : "muted"} text={t("channels.plan_until", { date: T.date(at()) })} />}</If></View>
     </If>
   </View>
 );
