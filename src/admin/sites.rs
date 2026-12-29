@@ -2,6 +2,7 @@
 //! 同一分组的密钥放进一个渠道，各是一个账号；站点记着分组对渠道、密钥对账号。
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -390,7 +391,7 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
     // 整批读失败的原因。
     let mut whole: Option<Said> = None;
     if kind == SiteKind::NewApi {
-        // 读明文限流很严（默认 20 分钟 20 次），先整批要。旧版没有整批的接口，失败一次就全改成一把一把读。
+        // 读明文限流很严（默认 20 分钟 20 次），先整批要。旧版没有整批的接口，失败一次就全改成一把一把读；被限流的不再读。
         for (page, part) in tokens.chunks(PAGE).enumerate() {
             if busy.stopped() {
                 break;
@@ -420,7 +421,24 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
         let (site, id) = (site.clone(), tokens[at].id);
         async move { site.key(id).await }
     };
-    keys.extend(each(single, KEYS_AT_ONCE, || !busy.stopped(), read, |_, got| busy.count(got.is_ok())).await?);
+    // 限流以后再发也是白发，还会拖长限流：不再读，没读到的都记同一个原因。
+    let limited = Said::new("site.key_limited");
+    let full = AtomicBool::new(whole.as_ref() == Some(&limited));
+    let done = |_, got: &Result<String, Said>| {
+        busy.count(got.is_ok());
+        if got.as_ref().err() == Some(&limited) {
+            full.store(true, Relaxed);
+        }
+    };
+    keys.extend(each(single.clone(), KEYS_AT_ONCE, || !busy.stopped() && !full.load(Relaxed), read, done).await?);
+    if full.load(Relaxed) {
+        for at in single {
+            keys.entry(at).or_insert_with(|| {
+                busy.count(false);
+                Err(limited.clone())
+            });
+        }
+    }
 
     let had = imported(&app.config(), &login).map(|had| had.groups).unwrap_or_default();
     // 渠道的先后照分组原来的次序。
@@ -445,7 +463,7 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
             }
             Err(why) => {
                 let why = match &whole {
-                    Some(batch) if *batch != why => Said::new("site.key_unread").with("why", why).with("batch", batch.clone()),
+                    Some(batch) if why != limited => Said::new("site.key_unread").with("why", why).with("batch", batch.clone()),
                     _ => why,
                 };
                 skipped.push((name, why));
