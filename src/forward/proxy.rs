@@ -288,7 +288,7 @@ async fn read(upload: &Upload, clock: &mut Clock, enough: impl Fn(&Scan) -> bool
 }
 
 /// 记下目前收到的正文说明了什么。
-fn note(req: &mut RequestState, upload: &Upload, app: &App) {
+pub(super) fn note(req: &mut RequestState, upload: &Upload, app: &App) {
     req.complete = upload.complete();
     req.body_bytes = upload.size();
     upload.scan(|scan| {
@@ -515,6 +515,15 @@ impl Flow<'_> {
         self.log.record().req.stream || self.upload.scan(|scan| scan.stream())
     }
 
+    /// 正文可能在记下之后才收完，收完了就重记一次。
+    fn refresh(&mut self) {
+        let req = &mut self.log.record().req;
+        if !req.complete && self.upload.complete() {
+            note(req, &self.upload, &self.engine.app);
+            self.log.named();
+        }
+    }
+
     fn deadline(&mut self) -> Instant {
         let short = self.streaming() && self.log.compacts().is_none();
         self.log.start + if short { STREAM_BUDGET } else { PLAIN_BUDGET }
@@ -537,6 +546,21 @@ impl Flow<'_> {
         let target = pick.protocol;
         let started_ms = now_ms();
         let first = *self.first.get_or_insert(account.id);
+        // 同协议的 Codex 客户端本来就合要求，不为它读整个正文。
+        let req = &self.log.record().req;
+        let forced = (account.kind == AccountKind::Codex
+            && req.operation == operation::GENERATE
+            && (target != self.protocol || req.agent != agent::CODEX))
+            .then(|| discover::preset("codex").map(|p| &p.forced))
+            .flatten();
+        // 改写本来就要整个正文。先收完，是不是流式、强度、层级、是不是压缩才看得准。
+        if forced.is_some()
+            && !req.complete
+            && let Err(unread) = self.whole().await
+        {
+            return Step::Unread(unread);
+        }
+        self.refresh();
         if !self.tried.contains(&pick.slot) {
             self.tried.push(pick.slot);
         }
@@ -598,13 +622,6 @@ impl Flow<'_> {
         if self.rewritten {
             headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         }
-        // 同协议的 Codex 客户端本来就合要求，不为它读整个正文。
-        let req = &self.log.record().req;
-        let forced = (account.kind == AccountKind::Codex
-            && req.operation == operation::GENERATE
-            && (target != self.protocol || req.agent != agent::CODEX))
-            .then(|| discover::preset("codex").map(|p| &p.forced))
-            .flatten();
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
         self.collect = streams && !self.streaming();
         let (mut path, body, pipe) = match self.outgoing_body(&channel, target, &model_sent, forced).await {
@@ -654,7 +671,8 @@ impl Flow<'_> {
             && !self.rewritten
             && self.log.record().req.operation == operation::GENERATE
             && self.log.compacts().is_none()
-            && (self.streaming() || self.collect);
+            // 正文没收完还不知道是不是流式，socket 里收完再定。
+            && (self.streaming() || self.collect || !self.upload.complete());
         let sent = match ready {
             Err(message) => Err((Lost::Connect, message)),
             Ok((client, request)) => {
@@ -707,6 +725,10 @@ impl Flow<'_> {
             Ok(all) => all.to_bytes(),
             Err(e) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
         };
+        self.refresh();
+        if !(self.streaming() || self.collect) || self.log.compacts().is_some() {
+            return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+        }
         let pool = self.engine.app.upstreams.sockets.clone();
         let skip = if pool.cooling(account, url) {
             Err(ws::FALLBACK_COOLING)
@@ -871,6 +893,7 @@ impl Flow<'_> {
     }
 
     async fn receive(&mut self, mut head: Parts, source: Source, pipe: Pipe) -> Step {
+        self.refresh();
         let status = head.status.as_u16();
         let this = self.log.this();
         this.status = status;
