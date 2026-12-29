@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinSet, block_in_place};
 use tokio::time::{Instant, sleep_until};
 
-use crate::channels::discover::Broken;
+use crate::channels::discover::{Broken, Step};
 use crate::config::{Config, EditError, Found};
 use crate::notice::{Finder, Trouble};
 use crate::said::Said;
@@ -25,6 +25,8 @@ const SETTLE: Duration = Duration::from_millis(200);
 pub(crate) async fn watch_config(app: Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
+        // 过期的站点会话在这里清掉。
+        drop(app.looked());
         let seen = {
             let file = app.file();
             file.touched().then(|| file.stamp_now())
@@ -150,9 +152,9 @@ pub(crate) async fn watch_usage(app: Arc<App>) {
     }
 }
 
-/// 同时检测几个渠道。每个要发十来个请求。
+/// 同时探几个渠道的接口，每个发一个列表请求，再一口气发五个。探完只等模型回答的不占名额。
 const DISCOVERS: usize = 8;
-/// 测了这么久还没完的是慢渠道，只是在等网络，不再占名额，免得挡住后来的。
+/// 这么久还没探完的是慢渠道，只是在等网络，也不再占名额，免得挡住后来的。
 const SLOW: Duration = Duration::from_secs(2);
 /// 连慢的一起，最多同时检测几个。
 const DISCOVERS_MOST: usize = 32;
@@ -174,8 +176,17 @@ struct Job {
     retry_ms: i64,
     /// 正在检测，从什么时候开始的。
     since: Option<Instant>,
+    /// 接口还没探完。
+    probing: bool,
     /// 上次怎么失败的。
     broken: Option<Broken>,
+}
+
+impl Job {
+    /// 占着名额的，最晚占到什么时候。
+    fn holds(&self, now: Instant) -> Option<Instant> {
+        self.since.filter(|_| self.probing).map(|since| since + SLOW).filter(|&until| until > now)
+    }
 }
 
 /// 存下一批检测结果，只写一次盘。渠道删了、换了地址，或别处已经测完的不动。
@@ -263,7 +274,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
         let mut open = BTreeSet::new();
         // 没失败过、还没有接口的新渠道排在重试和旧渠道复查前面。
         let mut order: Vec<_> = config.channels.iter().filter(|c| c.enabled && !c.base_url.is_empty()).collect();
-        let mut taken = jobs.values().filter(|job| job.since.is_some_and(|since| since + SLOW > now)).count();
+        let mut taken = jobs.values().filter(|job| job.holds(now).is_some()).count();
         order.sort_by_key(|c| !c.discovery.endpoints.is_empty() || jobs.get(&c.id).is_some_and(|job| job.failed > 0));
         for channel in order {
             let id = channel.id;
@@ -275,7 +286,16 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             let proxy = proxy_for(&config, channel, "");
             let mark = format!("{}\n{key}\n{proxy}\n{}", channel.base_url, channel.allow_private);
             let mark = app.secrets.fingerprint(mark.as_bytes());
-            let fresh = || Job { mark, account, failed: 0, due: Some(now), retry_ms: 0, since: None, broken: None };
+            let fresh = || Job {
+                mark,
+                account,
+                failed: 0,
+                due: Some(now),
+                retry_ms: 0,
+                since: None,
+                probing: false,
+                broken: None,
+            };
             let job = jobs.entry(id).or_insert_with(fresh);
             if job.mark != mark {
                 *job = fresh();
@@ -286,12 +306,18 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             }
             job.due = None;
             job.since = Some(now);
+            job.probing = true;
             taken += 1;
             let (app, channel, early_in) = (app.clone(), channel.clone(), early_in.clone());
             let work = async move {
-                let early = |discovery| {
-                    let from = channel.base_url.clone();
-                    let found = Found { from, discovery: Some(discovery), partial: true, hidden: Vec::new() };
+                let early = |step| {
+                    let found = match step {
+                        Step::Probed => None,
+                        Step::Usable(discovery) => {
+                            let from = channel.base_url.clone();
+                            Some(Found { from, discovery: Some(discovery), partial: true, hidden: Vec::new() })
+                        }
+                    };
                     // 收的一端没了，说明程序正在退出。
                     let _ = early_in.send((id, mark, found));
                 };
@@ -306,11 +332,11 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             Some(("usage", id)) => id.parse().is_ok_and(|id| config.account(id).is_some()),
             _ => true,
         });
-        // 名额满了，就等有一个结束，或有一个慢到让出名额。
+        // 名额满了，就等有一个探完，或有一个慢到让出名额。
         let wake = if running.len() >= DISCOVERS_MOST {
             None
         } else if taken >= DISCOVERS {
-            jobs.values().filter_map(|job| job.since).map(|since| since + SLOW).filter(|&at| at > now).min()
+            jobs.values().filter_map(|job| job.holds(now)).min()
         } else {
             jobs.values().filter_map(|job| job.due).min()
         };
@@ -326,12 +352,16 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             () = app.changed.notified() => {}
             Some(first) = early_out.recv() => {
                 let more = std::iter::from_fn(|| early_out.try_recv().ok());
-                let current = |id: &u32, mark: u64| jobs.get(id).is_some_and(|job| job.mark == mark);
-                let found = std::iter::once(first).chain(more).filter(|(id, mark, _)| current(id, *mark));
-                let found: Vec<_> = found.map(|(id, _, found)| (id, found)).collect();
+                let mut found = Vec::new();
+                for (id, mark, one) in std::iter::once(first).chain(more) {
+                    let Some(job) = jobs.get_mut(&id).filter(|job| job.mark == mark) else { continue };
+                    job.probing = false;
+                    found.extend(one.map(|one| (id, one)));
+                }
                 let ids: Vec<u32> = found.iter().map(|(id, _)| *id).collect();
                 // 端点和模型先存下，渠道立刻能接请求。
                 match keep(&app, found) {
+                    Ok(()) if ids.is_empty() => {}
                     Ok(()) => app.warm(),
                     Err(e) => {
                         for id in ids {

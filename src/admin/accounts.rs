@@ -25,8 +25,8 @@ fn exists(config: &Config, channel: u32) -> Result<(), EditError> {
     config.channel(channel).map(|_| ()).ok_or_else(|| EditError::Missing(Said::new("error.channel_missing")))
 }
 
-/// 这个渠道已有的 API 密钥，和它们的账号编号。
-fn known_keys(config: &Config, secrets: &Secrets, channel: u32) -> HashMap<String, u32> {
+/// 这个渠道已有的 API 密钥，和它们的账号编号。时间 O(账号数)。
+pub(super) fn known_keys(config: &Config, secrets: &Secrets, channel: u32) -> HashMap<String, u32> {
     let accounts = config.channel(channel).map(|c| c.accounts.as_slice()).unwrap_or_default();
     let key = |reference: &str| match secrets.resolve(reference) {
         Some(Secret::ApiKey(key)) => Some(key),
@@ -100,16 +100,17 @@ pub(super) fn checked(app: &App, key: &str) -> Result<String, Said> {
     problem(key, &value).map_or(Ok(value), Err)
 }
 
-/// 每行一把密钥，可以写成 `密钥,名称`。空行跳过，重复和写错的逐条说明。时间 O(行数 × 账号数)。
+/// 每行一把密钥，可以写成 `密钥,名称`。空行跳过，重复和写错的逐条说明。时间 O(行数)。
+/// `known` 是渠道已有的密钥，收下的会加进去。
 /// `family` 由调用的人给：刚新建的渠道还不在 `draft.now` 里，这里查不到它是哪一家。
 pub(super) fn paste(
     app: &App,
     draft: &mut Draft,
     (channel, family): (u32, &str),
     text: &str,
+    known: &mut HashMap<String, u32>,
     report: &mut ImportReport,
 ) -> Result<(), EditError> {
-    let mut known = known_keys(&draft.now, &app.secrets, channel);
     for (line, text) in (1u32..).zip(text.lines()) {
         let text = text.trim();
         if text.is_empty() {
@@ -290,7 +291,8 @@ pub(super) fn add(app: &Arc<App>, channel: u32, new: NewAccounts) -> Outcome {
         let old = now.channel(channel).ok_or_else(|| EditError::Missing(Said::new("error.channel_missing")))?;
         match new.kind {
             None | Some(AccountKind::ApiKey) => {
-                paste(app, draft, (channel, family(&old.preset, &old.base_url)), &new.keys, &mut report)
+                let mut known = known_keys(&now, &app.secrets, channel);
+                paste(app, draft, (channel, family(&old.preset, &old.base_url)), &new.keys, &mut known, &mut report)
             }
             Some(AccountKind::ClientLogin) => {
                 let id = draft.new_id();

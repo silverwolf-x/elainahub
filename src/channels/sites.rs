@@ -1,7 +1,9 @@
 //! new-api 和 sub2api 站点的接口：认出是哪一种、登录、列分组和已有的密钥。只读，不在站点上建、改、删任何东西。
 //! 字段出处见 docs/plans/91-backend-backlog.md“站点导入”。
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hyper::Method;
@@ -30,6 +32,8 @@ pub(crate) struct Group {
 pub(crate) struct Token {
     pub(crate) id: i64,
     pub(crate) name: String,
+    /// sub2api 只给分组编号，`Site::list` 换成名字。
+    group_id: Option<i64>,
     /// 分组名。sub2api 的分组认不出来时是空的。
     pub(crate) group: String,
     /// 启用着。
@@ -59,6 +63,14 @@ pub(crate) struct Site {
     base: String,
     pub(crate) kind: SiteKind,
     headers: HeaderMap,
+}
+
+/// 列密钥时登录好的会话，留给紧接着的导入用。只放内存，不写日志，也不返回给页面。
+pub(crate) struct Looked {
+    /// 地址、账号、密码和代理的摘要，都一样才能用。
+    pub(crate) mark: [u8; 32],
+    pub(crate) site: Arc<Site>,
+    pub(crate) at: Instant,
 }
 
 async fn call(
@@ -93,6 +105,33 @@ fn unwrap(kind: SiteKind, path: &str, (status, body): (u16, Option<Value>)) -> R
     Ok(body["data"].take())
 }
 
+/// 认出是哪一种，和它的公开设置。两家的接口同时问，new-api 的先认。
+async fn recognize(client: &HttpClient, base: &str) -> Result<(SiteKind, Value), Said> {
+    let none = HeaderMap::new();
+    let path = "/api/v1/settings/public";
+    // new-api: router/api-router.go:28；sub2api 的公开设置在 /api/v1/settings/public。
+    let mut status = pin!(call(client, base, Method::GET, "/api/status", &none, None));
+    let mut settings = pin!(call(client, base, Method::GET, path, &none, None));
+    let mut early = None;
+    let status = loop {
+        tokio::select! {
+            got = &mut status => break got?,
+            got = &mut settings, if early.is_none() => early = Some(got),
+        }
+    };
+    if let Ok(data) = unwrap(SiteKind::NewApi, "/api/status", status)
+        && data.get("quota_per_unit").is_some()
+    {
+        return Ok((SiteKind::NewApi, data));
+    }
+    let settings = match early {
+        Some(got) => got?,
+        None => settings.await?,
+    };
+    let data = unwrap(SiteKind::Sub2api, path, settings).map_err(|why| Said::new("site.unknown_kind").with("why", why))?;
+    Ok((SiteKind::Sub2api, data))
+}
+
 /// 认出是哪一种，再登录。`user` 为空时 `secret` 是访问令牌，否则是密码。
 /// 要验证码或两步验证的直接报错，让用户改用令牌。
 pub(crate) async fn connect(
@@ -102,18 +141,7 @@ pub(crate) async fn connect(
     user_id: Option<u64>,
     secret: &str,
 ) -> Result<Site, Said> {
-    let none = HeaderMap::new();
-    // new-api: router/api-router.go:28；sub2api 的公开设置在 /api/v1/settings/public。
-    let status = call(&client, base, Method::GET, "/api/status", &none, None).await?;
-    let (kind, public) = match unwrap(SiteKind::NewApi, "/api/status", status) {
-        Ok(data) if data.get("quota_per_unit").is_some() => (SiteKind::NewApi, data),
-        _ => {
-            let path = "/api/v1/settings/public";
-            let settings = call(&client, base, Method::GET, path, &none, None).await?;
-            let data = unwrap(SiteKind::Sub2api, path, settings).map_err(|why| Said::new("site.unknown_kind").with("why", why))?;
-            (SiteKind::Sub2api, data)
-        }
-    };
+    let (kind, public) = recognize(&client, base).await?;
     let token = if user.is_empty() {
         secret.to_owned()
     } else {
@@ -126,7 +154,7 @@ pub(crate) async fn connect(
             SiteKind::NewApi => ("/api/user/login", json!({ "username": user, "password": secret })),
             SiteKind::Sub2api => ("/api/v1/auth/login", json!({ "email": user, "password": secret })),
         };
-        let answer = call(&client, base, Method::POST, path, &none, Some(body)).await?;
+        let answer = call(&client, base, Method::POST, path, &HeaderMap::new(), Some(body)).await?;
         let data = unwrap(kind, path, answer)?;
         // new-api: service/login_verification.go:15；sub2api: auth_handler.go:286。
         if data.get("flow_token").is_some() || data["requires_2fa"].as_bool() == Some(true) {
@@ -152,7 +180,25 @@ impl Site {
         unwrap(self.kind, path, answer)
     }
 
-    pub(crate) async fn groups(&self) -> Result<Vec<Group>, Said> {
+    /// 全部分组和密钥，停用的密钥也在。互不等待，同时问。时间 O(分组数 + 密钥数)。
+    pub(crate) async fn list(&self) -> Result<(Vec<Group>, Vec<Token>), Said> {
+        // new-api 没指定分组的密钥走用户自己的分组。
+        let own = async {
+            Ok::<_, Said>(match self.kind {
+                SiteKind::NewApi => self.get("/api/user/self").await?["group"].as_str().unwrap_or_default().to_owned(),
+                SiteKind::Sub2api => String::new(),
+            })
+        };
+        let (groups, mut tokens, own) = tokio::try_join!(self.groups(), self.tokens(), own)?;
+        let names: HashMap<i64, &str> = groups.iter().map(|g| (g.id, g.name.as_str())).collect();
+        for token in tokens.iter_mut().filter(|t| t.group.is_empty()) {
+            let name = token.group_id.and_then(|id| names.get(&id).copied());
+            token.group = name.unwrap_or(&own).to_owned();
+        }
+        Ok((groups, tokens))
+    }
+
+    async fn groups(&self) -> Result<Vec<Group>, Said> {
         match self.kind {
             // controller/group.go:26。
             SiteKind::NewApi => {
@@ -170,8 +216,8 @@ impl Site {
             }
             // internal/handler/api_key_handler.go:322、344；dto/types.go:93。用户专属倍率盖过分组的。
             SiteKind::Sub2api => {
-                let data = self.get("/api/v1/groups/available").await?;
-                let rates = self.get("/api/v1/groups/rates").await?;
+                let (data, rates) =
+                    tokio::try_join!(self.get("/api/v1/groups/available"), self.get("/api/v1/groups/rates"))?;
                 let bad = || Said::new("site.bad_answer").with("path", "/api/v1/groups/available").with("status", 200);
                 // 字段不全就报错：丢掉它，同步会当成分组没了。
                 let read = |group: &Value| {
@@ -195,17 +241,15 @@ impl Site {
         }
         let group = percent_encoding::utf8_percent_encode(&group.name, percent_encoding::NON_ALPHANUMERIC);
         let data = self.get(&format!("/api/user/self/models?group={group}")).await?;
+        // 一个模型都没有时是 null。别的样子是读不懂，不能当成没有模型。
+        if !data.is_array() && !data.is_null() {
+            return Err(Said::new("site.bad_answer").with("path", "/api/user/self/models").with("status", 200));
+        }
         Ok(data.as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect())
     }
 
-    /// 全部密钥，停用的也在。`groups` 用来把 sub2api 的分组编号换成名字。没列全就报错，不当成被删了。
-    /// 时间 O(密钥数 × 分组数)。
-    pub(crate) async fn tokens(&self, groups: &[Group]) -> Result<Vec<Token>, Said> {
-        // new-api 没指定分组的密钥走用户自己的分组。
-        let own = match self.kind {
-            SiteKind::NewApi => self.get("/api/user/self").await?["group"].as_str().unwrap_or_default().to_owned(),
-            SiteKind::Sub2api => String::new(),
-        };
+    /// 全部密钥，分组名还没补全。没列全就报错，不当成被删了。
+    async fn tokens(&self) -> Result<Vec<Token>, Said> {
         let mut all = Vec::new();
         let mut seen = BTreeSet::new();
         for page in 1.. {
@@ -225,17 +269,11 @@ impl Site {
                 }
                 let text = |field: &str| item[field].as_str().unwrap_or_default().to_owned();
                 let (group, live) = match self.kind {
-                    SiteKind::NewApi => {
-                        let group = Some(text("group")).filter(|g| !g.is_empty()).unwrap_or_else(|| own.clone());
-                        (group, item["status"].as_i64().is_none_or(|s| s == 1))
-                    }
-                    SiteKind::Sub2api => {
-                        let group = groups.iter().find(|g| Some(g.id) == item["group_id"].as_i64());
-                        let group = group.map(|g| g.name.clone()).unwrap_or_default();
-                        (group, item["status"].as_str().is_none_or(|s| s == "active"))
-                    }
+                    SiteKind::NewApi => (text("group"), item["status"].as_i64().is_none_or(|s| s == 1)),
+                    SiteKind::Sub2api => (String::new(), item["status"].as_str().is_none_or(|s| s == "active")),
                 };
-                all.push(Token { id, name: text("name"), group, live, key: text("key") });
+                let group_id = item["group_id"].as_i64().filter(|_| self.kind == SiteKind::Sub2api);
+                all.push(Token { id, name: text("name"), group_id, group, live, key: text("key") });
             }
             // 站点可能把每页条数压小，所以看总数；sub2api 有时只给总数的下限（pkg/response/response.go:31）。
             let exact = data["total_is_lower_bound"].as_bool() != Some(true);

@@ -3,24 +3,25 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::task::{JoinError, JoinSet};
 
 use super::{Failure, Outcome, accounts};
-use crate::App;
 use crate::channels::discover::{key_models, normalize, preset, vendor};
-use crate::channels::sites::{self, PAGE, Site};
+use crate::channels::sites::{self, Group, Looked, PAGE, Site, Token};
 use crate::config::{Config, EditError, SiteKind, private_url};
 use crate::forward::upstream::HttpClient;
 use crate::said::Said;
 use crate::types::{ImportReport, Importing, Secret};
+use crate::{App, sha256};
 
 /// 一把一把读明文时同时读几把。
 const KEYS_AT_ONCE: usize = 4;
-/// 同时问几份模型列表。
-const LOOKS_AT_ONCE: usize = 8;
+/// 同时问几份模型列表，一份通常只要一个请求。
+const LOOKS_AT_ONCE: usize = 24;
 
 #[derive(Deserialize)]
 pub(super) struct Ask {
@@ -124,6 +125,26 @@ async fn open(app: &App, login: &Login) -> Result<Site, Failure> {
     site.map_err(|why| Failure::upstream(hidden(app, why, &login.secret)))
 }
 
+/// 会话能不能接着用，看这几项变没变。代理变了也不能用：会话还连着旧的代理。
+fn mark(app: &App, login: &Login) -> [u8; 32] {
+    let config = app.config();
+    sha256(&json!([login.base, login.user, login.user_id, login.secret, config.proxy]).to_string())
+}
+
+/// 登录好的站点，和它现在的分组、密钥。刚列过密钥的会话直接用，用过就丢；它用不了就重新登录再列，原因由这一次报。
+async fn listed(app: &App, login: &Login) -> Result<(Arc<Site>, Vec<Group>, Vec<Token>), Failure> {
+    let mark = mark(app, login);
+    let held = app.looked().take_if(|looked| looked.mark == mark);
+    if let Some(held) = held
+        && let Ok((groups, tokens)) = held.site.list().await
+    {
+        return Ok((held.site, groups, tokens));
+    }
+    let site = open(app, login).await?;
+    let (groups, tokens) = site.list().await.map_err(|why| Failure::upstream(hidden(app, why, &login.secret)))?;
+    Ok((Arc::new(site), groups, tokens))
+}
+
 /// 粘贴来的一行。
 struct Line {
     text: String,
@@ -224,11 +245,9 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
         return look_lines(app, &ask).await;
     }
     let login = login(app, &ask)?;
-    let site = open(app, &login).await?;
+    let mark = mark(app, &login);
+    let (site, groups, mut tokens) = listed(app, &login).await?;
     let hide = |why| hidden(app, why, &login.secret);
-    let fail = |why| Failure::upstream(hide(why));
-    let groups = site.groups().await.map_err(fail)?;
-    let mut tokens = site.tokens(&groups).await.map_err(fail)?;
     tokens.retain(|t| t.live);
     // 每个分组用它的第一把密钥问模型。
     let index: HashMap<&str, usize> = groups.iter().enumerate().map(|(at, g)| (g.name.as_str(), at)).collect();
@@ -278,6 +297,7 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
     }
     // auto 不是真的分组。
     let keyless = groups.iter().enumerate().filter(|(at, g)| g.name != "auto" && !first.contains_key(at)).count();
+    *app.looked() = Some(Looked { mark, site: shared.0.clone(), at: Instant::now() });
     Ok(json!({ "kind": kind, "base_url": login.base, "keys": rows, "keyless": keyless }))
 }
 
@@ -374,10 +394,7 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
         return import_lines(&app, &ask, &busy).await;
     }
     let login = login(&app, &ask)?;
-    let site = open(&app, &login).await?;
-    let fail = |why| Failure::upstream(hidden(&app, why, &login.secret));
-    let groups = site.groups().await.map_err(fail)?;
-    let mut tokens = site.tokens(&groups).await.map_err(fail)?;
+    let (site, groups, mut tokens) = listed(&app, &login).await?;
     tokens.retain(|t| t.live && ask.tokens.contains(&t.id));
     let mut skipped: Skipped = Vec::new();
     // 列出来以后在站点上删掉或停用了的。
@@ -416,7 +433,6 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
         keys.extend(tokens.iter().enumerate().map(|(at, t)| (at, Ok(t.key.clone()))));
         busy.set(|now| now.done = keys.len());
     }
-    let site = Arc::new(site);
     let read = |at: usize| {
         let (site, id) = (site.clone(), tokens[at].id);
         async move { site.key(id).await }
@@ -528,10 +544,11 @@ fn save(app: &Arc<App>, base: &str, pots: Vec<Pot>, login: Option<(&Login, SiteK
                     }
                     draft.set(&["upstream", &number], &fields)?;
                 }
+                let mut known = accounts::known_keys(&draft.now, &app.secrets, channel);
                 let mut kept = 0;
                 for key in pot.keys {
                     let mut report = ImportReport::default();
-                    accounts::paste(app, draft, (channel, family), &key.text, &mut report)?;
+                    accounts::paste(app, draft, (channel, family), &key.text, &mut known, &mut report)?;
                     skipped.extend(report.rejected.into_iter().map(|(_, why)| (key.name.clone(), why)));
                     if let Some(account) = report.added.first() {
                         kept += 1;
@@ -575,10 +592,7 @@ fn save(app: &Arc<App>, base: &str, pots: Vec<Pot>, login: Option<(&Login, SiteK
 /// 对一遍上游：没了的分组停用渠道，没了或停用了的密钥停用账号。不换密钥，什么都不删；没读全就什么都不改。
 pub(super) async fn sync(app: &Arc<App>, id: u32) -> Outcome {
     let login = saved(app, id)?;
-    let site = open(app, &login).await?;
-    let fail = |why| Failure::upstream(hidden(app, why, &login.secret));
-    let groups = site.groups().await.map_err(fail)?;
-    let tokens = site.tokens(&groups).await.map_err(fail)?;
+    let (_, groups, tokens) = listed(app, &login).await?;
     let live: BTreeSet<String> = tokens.iter().filter(|t| t.live).map(|t| t.id.to_string()).collect();
     let config = app.config();
     let saved = config.sites.iter().find(|s| s.id == id).ok_or_else(|| Failure::missing("error.site_missing"))?;
