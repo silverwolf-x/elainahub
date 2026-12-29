@@ -463,13 +463,15 @@ impl Live {
         Ok(Live { turn: Some(Turn::new(io, message)?), pool, key, id, born, early: None, over: None })
     }
 
-    /// 发出请求。`reused` 的连接先探一下是不是已经被关了。返回错误时上游肯定没收到完整请求。
-    pub(crate) async fn send(&mut self, reused: bool) -> io::Result<()> {
-        let Some(turn) = &mut self.turn else { return Ok(()) };
+    /// 发出请求。`reused` 的连接先探一下是不是已经被关了：返回 `false` 表示已经关了，一个字节都没写，可以换连接发。
+    /// 返回错误时请求可能已经写出去一部分或全部，不能重发。
+    pub(crate) async fn send(&mut self, reused: bool) -> io::Result<bool> {
+        let Some(turn) = &mut self.turn else { return Ok(true) };
         if reused && std::future::poll_fn(|cx| Poll::Ready(turn.poll_stale(cx))).await {
-            return Err(io::ErrorKind::ConnectionReset.into());
+            return Ok(false);
         }
-        timeout(SEND, turn.send()).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        timeout(SEND, turn.send()).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
+        Ok(true)
     }
 
     /// 等第一条消息，留给下一次读。返回 `Some` 是对端一条都没给就发了关闭帧。

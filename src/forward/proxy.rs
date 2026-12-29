@@ -752,10 +752,14 @@ impl Flow<'_> {
             let failed = |e: std::io::Error| (Lost::Connect, Said::new("attempt.connect_failed").with("why", e.to_string()));
             let mut live = ws::Live::new(pool.clone(), key, conn, &message).map_err(failed)?;
             match live.send(reused).await {
-                Ok(()) => break (headers, live),
-                // 旧连接已经坏了，请求没发全，换新连接发一次。
-                Err(_) if reused => {}
-                Err(e) => return Err(failed(e)),
+                Ok(true) => break (headers, live),
+                // 旧连接已经坏了，什么都没写，换新连接发一次。
+                Ok(false) => {}
+                // 写到一半或超时：上游可能已经收到，不换账号重发。
+                Err(e) => {
+                    self.unknown = true;
+                    return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string())));
+                }
             }
         };
         let this = self.log.this();
