@@ -30,6 +30,7 @@ pub(crate) struct Group {
     pub(crate) platform: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct Token {
     pub(crate) id: i64,
     pub(crate) name: String,

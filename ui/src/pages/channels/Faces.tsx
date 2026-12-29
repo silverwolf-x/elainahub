@@ -27,7 +27,7 @@ export function FacesDialog(props: { channel: Channel; open: boolean; onClose: (
   };
   return (
     <Dialog open={props.open} onClose={() => { writing.set(null); props.onClose(); }} title={t("common.api")} note={t("channels.faces_note")}
-      footer={<Button icon="refresh" text={t("channels.rediscover")} tip={t("channels.rediscover_tip")} disabled={!redetectable(props.channel)} busy={busy()[`detect${props.channel.id}`]} onPress={() => void redetect(props.channel)} />}>
+      footer={<Button icon="models" text={t("channels.rediscover")} tip={t("channels.rediscover_tip")} disabled={!redetectable(props.channel)} busy={busy()[`detect${props.channel.id}`]} onPress={() => void redetect(props.channel)} />}>
       <Each of={FACES} key={(id) => id}>
         {(id) => (
           <View class="gap-1.5">

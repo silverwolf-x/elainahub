@@ -62,7 +62,7 @@ function Facts(props: { channel: Channel }) {
         <If when={found().checked_at_ms > 0}><Mini icon="time" text={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} tip={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} /></If>
         <If when={redetectable(props.channel)}>
           <IconButton icon="edit" label={t("channels.edit_faces")} onPress={() => editing.set(true)} />
-          <IconButton icon="refresh" busy={busy()[`detect${props.channel.id}`]} label={t("channels.rediscover_tip")} onPress={() => void redetect(props.channel)} />
+          <IconButton icon="models" busy={busy()[`detect${props.channel.id}`]} label={t("channels.rediscover_tip")} onPress={() => void redetect(props.channel)} />
         </If>
       </View>
       <FacesDialog channel={props.channel} open={editing()} onClose={() => editing.set(false)} />

@@ -48,11 +48,26 @@ function reasons(list: Skipped[]) {
   for (const one of list) { const text = say(one.why); const names = out.get(text); if (names) names.push(one.name); else out.set(text, [one.name]); }
   return [...out];
 }
-const changed = (got: Synced) => [
+/** 同步的结果。没有任何改动时说已与站点一致，加不了的另起一行。 */
+function changed(got: Synced) {
+  const account = (one: { id: number; label: string }) => T.accountName(accountById().get(one.id)?.account ?? one);
+  const done = [
+  got.added.length && t("channels.site_added", { names: T.list(got.added.map((one) => `${one.group} · ${one.name}`)) }),
+  got.moved.length && t("channels.site_moved", { list: T.list(got.moved.map((one) => `${account(one)} ${one.from} → ${one.to}`)) }),
+  got.restored_groups.length && t("channels.site_groups_on", { names: T.list(got.restored_groups) }),
+  got.restored.length && t("channels.site_keys_on", { names: T.list(got.restored.map((one) => `${one.channel} · ${account(one)}`)) }),
   got.ratios.length && t("channels.site_ratios", { list: T.list(got.ratios.map((one) => `${one.group} ${ratioText(one.from)} → ${ratioText(one.to)}`)) }),
   got.groups.length && t("channels.site_groups_off", { names: T.list(got.groups) }),
-  got.accounts.length && t("channels.site_keys_off", { names: T.list(got.accounts.map((one) => `${one.channel} · ${T.accountName(accountById().get(one.id)?.account ?? one)}`)) }),
-].filter(Boolean).join("\n") || t("channels.site_same");
+  got.accounts.length && t("channels.site_keys_off", { names: T.list(got.accounts.map((one) => `${one.channel} · ${account(one)}`)) }),
+].filter(Boolean);
+  return [
+    done.length ? done.join("\n") : t("channels.site_same"),
+    got.kept.length && t("channels.site_kept", { names: T.list(got.kept) }),
+    got.keyless.length && t("channels.site_keyless_named", { names: T.list(got.keyless) }),
+    got.skipped.length && t("channels.site_left", { n: got.skipped.length, why: reasons(got.skipped).map((one) => one[0]).join(" ") }),
+    got.unimported && t("channels.site_unimported", { n: got.unimported }),
+  ].filter(Boolean).join("\n");
+}
 
 /** 一行一把，重复的只留第一把。交给网关的就是这几行，它回的编号是第几行。O(字数)。 */
 function linesOf(text: string) {
@@ -107,7 +122,10 @@ const bring = () => run("siteImport", async () => {
 export const sync = (id: number) => run(`site${id}`, async () => {
   const got = await syncSite(id);
   await load();
-  toast(changed(got));
+  const site = sites().find((one) => one.id === id);
+  // 有没导入的密钥时，直接给打开“选择 API 密钥”的按钮。
+  const action = got.unimported && site ? { text: t("channels.site_pick"), onPress: () => pick(site) } : undefined;
+  toast({ text: changed(got), tone: got.skipped.length ? "red" : "default", action });
 });
 
 /** 从粘贴来的站点点“添加分组”时，先填好的地址。 */
