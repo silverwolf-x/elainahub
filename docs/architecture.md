@@ -371,26 +371,9 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 
 网关里存着的 Codex、Claude 登录账号可给任何客户端用，按需转换协议（用户要求）。这违反厂商条款，封号风险由用户承担。客户端自带登录只走同协议、只发给官方主机，401 和 403 原样返回。
 
-## 22. 并发
+## 22. 性能目标
 
-下表的本项目路径从 `src/` 算起。参考项目只取源码里能核对的做法。
-
-| 阶段 | 参考 | 本机网关的取舍 |
-|---|---|---|
-| 监听 | aisix 的 `aisix-server/src/main.rs:3707–3728` 用 socket2 排队 4096，只有 Unix 复用地址 | `lib.rs` 的 `bind` 在 Windows 传 `SOMAXCONN_HINT(4096)`，即 -4096。普通正数在本机只能排约 200 条。其他系统传 4096。`server.rs` 的 `serve` 遇到资源错误等 50 毫秒再接 |
-| 调度 | gproxy 的 `gproxy/src/lib.rs:116` 用 Tokio 多线程运行时 | `lib.rs` 的 `Gateway::start` 用 Tokio 默认并行度，可用 `TOKIO_WORKER_THREADS` 指定。`forward/proxy.rs` 的 `apart` 处理超过 256 KiB 的正文时让出调度，省去专用线程池 |
-| 正文 | new-api 的 `common/body_storage.go:153–185` 支持写临时文件 | `forward/upload.rs` 按块复用，单请求 64 MiB，重放正文合计 128 MiB，避免正文落盘。拒收后最多同时续读 64 条，每条最多 2 秒、64 MiB，给客户端读错误回复的机会 |
-| 上游连接 | sub2api 的 `backend/internal/repository/http_upstream.go:971–979` 可按账号收紧池容量 | `forward/upstream.rs` 的 `pooled` 和 `pick` 按代理及访问权限复用 HTTP/1 连接，每主机最多保留 64 条空闲连接，90 秒回收，避免每个账号养一套空闲池 |
-| 名额占用 | 见 `fix/account-concurrency` 的 PR | 由该 PR 说明 |
-| 限流 | aisix 的 `aisix-proxy/src/routing.rs:208–229` 优先采用 Retry-After，再加随机延迟 | `routing/rules.rs` 的 `retry_after` 读取恢复时间，`forward/proxy.rs` 的 `run` 同时限制次数和总时间，健康候选不用等固定退避 |
-| 流 | new-api 的 `relay/helper/stream_scanner.go:298` 用 10 条消息缓冲读写 | `forward/relay.rs` 的 `poll_frame` 由下游驱动读取，慢客户端不会再积一条独立预读队列。中断时释放上游，已结束的 HTTP/1 响应才限时排空 |
-| 共享状态 | gproxy 的 `gproxy-core/src/lib.rs:93` 用 ArcSwap 发布快照 | `lib.rs` 的 `snapshot` 在读锁内只克隆 Arc。未发现需要换掉读锁的证据，省一个依赖 |
-| 日志和用量 | Bifrost 的 `plugins/logging/writer.go:221,997` 攒批，队列满可丢日志 | `store/mod.rs` 的 `push` 先舍正文、再舍头、再汇总用量，`store/writer.rs` 单线程批写 SQLite，避免转发等待磁盘 |
-| 退出 | new-api 的 `main.go:272–283,353–369` 分阶段停止接收和记账 | `server.rs` 给连接 3 秒收尾，`lib.rs` 的 `shutdown` 先停运行时再关存储，给取消记录提交机会。桌面退出不无限等待，磁盘长期不可写时仍可能丢记录 |
-
-单进程不需要 Redis 协调。暂不设置慢请求头期限，避免误关本机空闲长连接。等待人数、并行建连、重试抖动和额外正文预算都缺少瓶颈证据，暂不加限制或设置。更新交接窗口另行处理。
-
-## 23. 性能目标
+并发设计、取舍和验证记录见 [PROTOCOLS.md 的并发一章](../PROTOCOLS.md#11-并发)。
 
 目标值，本文没有新的实测。全插件开关对比见 [security.md](security.md)。
 
@@ -401,6 +384,6 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 | 冷启动到可服务 | 300 ms |
 | 请求路径数据库访问 | 0 次 |
 
-## 24. 明确不做
+## 23. 明确不做
 
 多用户、充值和按用户计费；依赖 Postgres 或 Redis；语义缓存；上下文裁剪式压缩；内置 MCP 网关；写入客户端配置；指纹伪装、MITM、为躲风控换 IP。
