@@ -53,7 +53,7 @@ function Share(props: { row: Group }) {
 const Change = (props: { value: number | null }) => <Text class={`text-right text-sm tabular-nums ${props.value === null ? "text-faint" : "text-muted-foreground"}`}>{props.value === null ? "–" : `${props.value >= 0 ? "▲" : "▼"}${(Math.abs(props.value) * 100).toFixed(1)}%`}</Text>;
 
 const columns: Column<Group>[] = [
-  { key: "name", get title() { return t("common.name"); }, width: 200, name: true, sort: title, cell: (row) => <Name row={row()} /> },
+  { key: "name", get title() { return t("common.name"); }, width: 200, share: 2, sort: title, cell: (row) => <Name row={row()} /> },
   { key: "share", get title() { return t("board.share"); }, width: 180, sort: share, cell: (row) => <Share row={row()} /> },
   { key: "cost", get title() { return t("common.cost"); }, icon: "cost", width: 112, sort: (row) => row.cost, amount: { kind: "money", value: (row) => row.cost, strong: true } },
   { key: "change", get title() { return t("board.change"); }, get note() { return t("board.change_note"); }, width: 88, align: "end", sort: change, cell: (row) => <Change value={change(row())} /> },

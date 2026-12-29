@@ -430,6 +430,7 @@ speed = "输出速率"
 
 [requests]
 running = "进行中"
+bill_off = "请求时“模型和价格”插件未启用"
 bill_partial = "用量不完整，费用仅供参考"
 bill_unknown = "上游未返回用量，费用未知"
 price_source = "价格来源：%{source}"

@@ -11,7 +11,7 @@ const COMPACTED = { get prompt() { return t("requests.by_client"); }, get remote
 const LINES = { get input() { return t("common.input"); }, get cache_read() { return t("common.cache_read"); }, get cache_write() { return t("requests.cache_write_5m"); }, get cache_write_1h() { return t("requests.cache_write_1h"); }, get output() { return t("common.output"); } };
 
 /** 这次尝试的金额不能照单全收时说明原因。 */
-const STATE: Partial<Record<Full["bill"][number]["state"], string>> = { get partial() { return t("requests.bill_partial"); }, get unknown() { return t("requests.bill_unknown"); }, get unpriced() { return t("common.unpriced"); } };
+const STATE: Partial<Record<Full["bill"][number]["state"], string>> = { get partial() { return t("requests.bill_partial"); }, get unknown() { return t("requests.bill_unknown"); }, get unpriced() { return t("common.unpriced"); }, get off() { return t("requests.bill_off"); } };
 /** 两边合成一份，名字不分大小写；改过的在前，一样的在后。 */
 function compare(before: [string, string][], after: [string, string][]): Change[] {
   // 按小写对齐，显示用第一次出现的写法。
@@ -99,7 +99,7 @@ export function Detail() {
               return (
               <View class="border-b border-line"><View class="h-8 flex-row items-center gap-2"><Label text={String(one().seq)} size="xs" tone="muted" />
                 <View class="w-14"><StateMark icon={look().icon} tone={look().tone} text={one().status ? String(one().status) : t("requests.no_reply")} /></View>
-                <View class="min-w-0 flex-1 flex-row"><Where one={one()} /></View><Pill text={say(one().why)} tip={t("requests.why_picked")} /><Amount kind="time" digits={1} value={one().duration_ms} /></View>
+                <View class="min-w-0 flex-1 flex-row"><Where one={one()} /></View><View class="shrink-0"><Pill text={say(one().why)} tip={t("requests.why_picked")} /></View><Amount kind="time" digits={1} value={one().duration_ms} /></View>
                 <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If></View>
               );
             }}</Each>
@@ -119,7 +119,7 @@ export function Detail() {
               )}</Each>
               <If when={full().usage.reasoning}><Label size="xs" tone="muted" text={t("requests.of_reasoning", { n: T.count(full().usage.reasoning) })} /></If>
               <If when={rateOf(full().usage) != null}><View class="h-6 flex-row items-center"><Label grow text={t("requests.rate_of", { n: T.count(inputOf(full().usage)) })} /><Label strong tone={T.level.cache(rateOf(full().usage))} text={T.percent(rateOf(full().usage) ?? 0, 1)} /></View></If>
-              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<Pill text={t("common.unpriced")} tone="yellow" />}><Amount kind="money" digits={4} strong value={full().cost_usd} /></If></View>
+              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<View class="shrink-0"><Pill text={t("common.unpriced")} tone="yellow" /></View>}><Amount kind="money" digits={4} strong value={full().cost_usd} /></If></View>
             </If>
           </Section>
         </>

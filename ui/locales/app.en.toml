@@ -430,6 +430,7 @@ speed = "Throughput"
 
 [requests]
 running = "Running"
+bill_off = "The Models and prices plugin was off for this request"
 bill_partial = "Usage is incomplete, so the cost is partial"
 bill_unknown = "The upstream returned no usage. Cost unknown"
 price_source = "Price source: %{source}"

@@ -104,13 +104,14 @@ export const columns: Column<Row>[] = [
     second: (row) => (
       <View class="flex-row items-center gap-1.5"><Status row={row()} /><Tries row={row()} /></View>
     ) },
-  { key: "session", get title() { return t("requests.session"); }, width: 88, hidden: true, hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
+  { key: "session", get title() { return session() ? t("requests.turns") : t("requests.session"); }, width: 80, hidden: true, hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
     press: (row) => (row.session ? openSession(row.session) : open(row.id)),
-    cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />,
-    second: (row) => <If when={rounds().get(row().id)}>{(at) => <View class="flex-row items-center gap-1"><Label size="xs" tone="muted" text={t("requests.round", { n: at().n })} /><If when={at().moved}><Icon name="warn" size="xs" tone="yellow" label={t("requests.moved")} /></If></View>}</If> },
-  { key: "channel", get title() { return t("common.channel"); }, get width() { return wide(104, 96); }, name: true, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+    // 看一场对话时每行都是同一个编号，改写第几轮。
+    cell: (row) => <If when={rounds().get(row().id)} else={<Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />}>{(at) => <Label text={t("requests.round", { n: at().n })} />}</If>,
+    second: (row) => <If when={rounds().get(row().id)?.moved}><Icon name="warn" size="sm" tone="yellow" label={t("requests.moved")} /></If> },
+  { key: "channel", get title() { return t("common.channel"); }, get width() { return wide(104, 96); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get width() { return wide(130, 114); }, name: true, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
+  { key: "model", get title() { return t("common.model"); }, get width() { return wide(130, 114); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
       <View class="w-full min-w-0 flex-row items-center gap-2 overflow-hidden pl-6.5">

@@ -20,8 +20,8 @@ export interface Column<T> {
   /** 悬停在标题上时说明这一列。 */
   note?: string;
   width: number;
-  /** 名称列：多出来的宽度分两份。 */
-  name?: boolean;
+  /** 多出来的宽度分几份，默认一份。名称列多分。 */
+  share?: number;
   align?: "start" | "end";
   /** 能按这列排序。true 是由外面排；给函数就在这里排，没有值的排最后。 */
   sort?: true | ((row: T) => string | number | null | undefined);
@@ -98,10 +98,10 @@ export function DataTable<T extends { id: string | number }>(props: {
     const shown = ordered().filter(isShown);
     return new Map(shown.map((one, i) => [one.key, `${i ? "pl-2" : "pl-4"} ${i === shown.length - 1 ? "pr-4" : "pr-2"}`]));
   });
-  /** 多出来的宽度每列一份，名称列两份。后面紧跟右对齐列的左对齐列不分：那一列分到的已经是它俩之间的空白。 */
+  /** 多出来的宽度按 share 分。后面紧跟右对齐列的左对齐列不分：那一列分到的已经是它俩之间的空白。 */
   const shares = computed(() => {
     const shown = ordered().filter(isShown);
-    return new Map(shown.map((one, i) => [one.key, !isEnd(one) && shown[i + 1] && isEnd(shown[i + 1]) ? 0 : one.name ? 2 : 1]));
+    return new Map(shown.map((one, i) => [one.key, !isEnd(one) && shown[i + 1] && isEnd(shown[i + 1]) ? 0 : one.share ?? 1]));
   });
   const press = (column: number) => {
     const one = ordered()[column];

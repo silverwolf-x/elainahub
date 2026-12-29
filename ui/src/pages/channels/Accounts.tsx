@@ -77,7 +77,7 @@ export function Accounts(props: { channel: Channel }) {
           <Mini icon={one().kind === "api_key" ? "key" : one().kind === "client_login" ? "client" : "login"} text={one().key_tail && one().label ? `…${one().key_tail}` : T.KIND[one().kind]} tip={T.KIND[one().kind]} />
           <If when={one().balance?.rate != null && one().balance!.rate !== 1}><Mini icon="ratio" text={`${t("channels.multiplier")} ×${one().balance!.rate}`} tip={t("channels.multiplier")} /></If>
           <If when={one().inflight}><Mini icon="stream" tone="blue" text={t("channels.inflight", { n: one().inflight })} tip={t("channels.inflight", { n: one().inflight })} /></If>
-          <Label size="xs" tone="muted" text={one().note || (one().label ? one().email : "")} />
+          <Label size="xs" tone="muted" text={one().note || (one().email === name() ? "" : one().email)} />
         </View>
       </View>
     );
