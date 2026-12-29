@@ -21,11 +21,6 @@ const cards = () => size() === "card";
 const span = () => SPAN[size() as keyof typeof SPAN] ?? SPAN.slim;
 const narrow = () => windowSize().width < 760;
 const TOOLS = 90;
-/** 名称列：最长的名称或地址那一行（带小标记），加品牌方块。 */
-const nameWidth = computed(() => Math.min(320, Math.max(160, ...shown().map((one) => 26 + Math.max(textWidth(one.name) + 20, textWidth(host(one.base_url) || t("channels.official_url")) + marksOf(one).reduce((sum, mark) => sum + 26 + textWidth(mark.text), 0))))));
-/** 接口列：药丸最多的那个渠道；最少放得下表头和账号行的状态。 */
-const apiWidth = computed(() => Math.max(textWidth(t("common.api")) + 7, ...shown().flatMap((one) => [protocolsWidth(protocolsOf(one), one.websocket, span().short), ...one.accounts.map((account) => 18 + textWidth(stateText(account) ?? ""))])));
-const nameCell = () => share(nameWidth(), 1, 1);
 /** 全部渠道里出现过的额度窗口，最多三列，其余在详情里看。 */
 const labels = computed(() => windowsOf(channels().flatMap((one) => one.accounts)).slice(0, 3), { equals: (a, b) => a.join() === b.join() });
 const gauges = () => labels().length * (span().gauge + span().gap) - span().gap;
@@ -46,6 +41,13 @@ const shown = computed(() => {
 });
 const filtered = () => tab() !== "all" || !!query() || !!face();
 const clear = () => { tab.set("all"); query.set(""); face.set(null); };
+
+// ---- 按内容算的列宽。computed 一建就算，要放在 shown 后面
+/** 名称列：最长的名称或地址那一行（带小标记），加品牌方块。 */
+const nameWidth = computed(() => Math.min(320, Math.max(160, ...shown().map((one) => 26 + Math.max(textWidth(one.name) + 20, textWidth(host(one.base_url) || t("channels.official_url")) + marksOf(one).reduce((sum, mark) => sum + 26 + textWidth(mark.text), 0))))));
+/** 接口列：药丸最多的那个渠道；最少放得下表头和账号行的状态。 */
+const apiWidth = computed(() => Math.max(textWidth(t("common.api")) + 7, ...shown().flatMap((one) => [protocolsWidth(protocolsOf(one), one.websocket, span().short), ...one.accounts.map((account) => 18 + textWidth(stateText(account) ?? ""))])));
+const nameCell = () => share(nameWidth(), 1, 1);
 
 // ---- 行：渠道是 c3，展开的账号是 a5，拍平在一张列表里
 const open = signal<ReadonlySet<number>>(new Set());
