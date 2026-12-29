@@ -75,8 +75,8 @@ export const SOLID: Record<"default" | "red" | "yellow" | "blue" | "green", stri
 export const WASH = "transition-colors duration-[120ms] ease-out";
 /** 按下：整个控件缩一点，减少动效时不缩。 */
 export const PRESS = "transition duration-[120ms] ease-out active:scale-[0.97] motion-reduce:active:scale-100";
-/** 条和柱跟着数字长短变：240 毫秒，减少动效时直接到位。 */
-export const GROW = "transition-[width,height] duration-[240ms] ease-in-out motion-reduce:transition-none";
+/** 横条跟着数字变：满宽的条往左平移，露出多少就是多长。宽和高 NSH 不做过渡。240 毫秒，减少动效时直接到位。 */
+export const GROW = "w-full transition-transform duration-[240ms] ease-in-out motion-reduce:transition-none";
 /** 键盘焦点圈，画在边框外。 */
 export const RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
 /** 分段控件里的一段。 */

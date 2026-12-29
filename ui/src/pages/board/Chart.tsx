@@ -2,7 +2,6 @@ import { t } from "nsh/i18n";
 import { computed, type JSX, Text, View, windowSize } from "nsh";
 import { Jump } from "../../shell/Jump";
 import { Amount, ChartPress, Empty } from "../../ui";
-import { GROW } from "../../ui/tokens";
 import { midnight } from "../../span";
 import * as T from "../../text";
 import { type Bucket, buckets, days, type Metric, metric, openDay, range, show, tokensOf, valueOf } from "./data";
@@ -73,7 +72,7 @@ export function Trend() {
             <Each of={buckets()} key={(one) => one.at}>
               {(one) => (
                 <ChartPress class="h-full min-w-0 max-w-16 flex-1 items-center justify-end" label={`${one().label} ${show(valueOf(one(), metric()), metric())}`} tip={() => <Tip row={one()} />} onPress={() => openDay(midnight(one().at))}>
-                  <View class={`w-2/3 max-w-8 gap-px overflow-hidden rounded-t-sm ${GROW}`} style={{ height: `${(valueOf(one(), metric()) / (step() * 4)) * 100}%` }}>
+                  <View class="w-2/3 max-w-8 gap-px overflow-hidden rounded-t-sm" style={{ height: `${(valueOf(one(), metric()) / (step() * 4)) * 100}%` }}>
                     <Each of={layers(one())} key={(part) => part.at}>{(part) => <View class={`w-full ${LAYERS[part().at]}`} style={{ flexGrow: part().value, flexBasis: 0 }} />}</Each>
                   </View>
                 </ChartPress>

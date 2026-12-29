@@ -67,8 +67,10 @@ export function DataTable<T extends { id: string | number }>(props: {
   label: string;
   onRow?: (row: T) => void;
   empty?: JSX.Element;
-  /** 窄屏（小于 760）改画成一条条卡片。row 是函数，理由同上。 */
+  /** 窄屏改画成一条条卡片。row 是函数，理由同上。 */
   card: (row: () => T) => JSX.Element;
+  /** 什么时候画卡片，不给就是窗口窄于 760。 */
+  cards?: boolean;
   /** 每行两行字，两条基线全表对齐。 */
   twoLines?: boolean;
   /** 一行多高，不给就按几行字算。 */
@@ -175,7 +177,7 @@ export function DataTable<T extends { id: string | number }>(props: {
   const open = (at: number) => { const row = view()[at]; if (row) props.onRow?.(row); };
   const card = (row: () => T) => <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>{props.card(row)}</Base>;
   return (
-    <If when={windowSize().width < 760} else={
+    <If when={props.cards ?? windowSize().width < 760} else={
       <Each of={[`${props.layout?.epoch() ?? 0} ${props.columns.map((one) => one.width).join()}`]} key={(made) => made}>
         {() => (
           <BaseTable

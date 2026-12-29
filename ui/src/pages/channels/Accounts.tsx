@@ -3,7 +3,7 @@ import { computed, effect, signal, Text, View, windowSize } from "nsh";
 import { type Account, accountAction, type Channel, say, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, Pills, SearchField, Select, Switch, toast } from "../../ui";
+import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, pageWidth, Pills, SearchField, Select, Switch, toast } from "../../ui";
 import { accountMenu, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
 import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
@@ -15,7 +15,7 @@ import { keyOf, test, testAll, testing } from "./test";
 const MANY = 12;
 /** 多于这么多个才有搜索和筛选。 */
 const FEW = 5;
-/** 窄屏一张卡多高：内容 136，上下各空 12，加一条线。 */
+/** 一张卡多高：内容 136，上下各空 12，加一条线。 */
 const CARD = 161;
 /** 优先级最大能写多少。 */
 const LAST = 65535;
@@ -142,6 +142,8 @@ export function Accounts(props: { channel: Channel }) {
   ];
   /** 一个账号都没有额度和余额时没有额度列，列设置里也不列。 */
   const usable = () => (list().some((one) => one.plan_quota || one.windows.length || (one.balance && !one.balance.error && (sharingSite(props.channel.id) === undefined || (one.balance.rate ?? 1) !== 1))) ? columns : columns.filter((one) => one.key !== "usage"));
+  /** 默认的列放不下就画卡片，不然开关和操作会被切掉。用户自己多开的列不算，那时横着滚。 */
+  const cards = computed(() => usable().reduce((sum, one) => sum + (one.hidden ? 0 : one.width), 2) > pageWidth());
   const card = (row: () => Account) => (
     <View class="h-34 gap-1.5">
       <View class="h-10 flex-row items-center gap-3"><Pick account={row()} /><View class="min-w-0 flex-1"><Name account={row()} channel={props.channel} /></View><Actions channel={props.channel} account={row()} /><Enable channel={props.channel} account={row()} /></View>
@@ -151,12 +153,12 @@ export function Accounts(props: { channel: Channel }) {
   );
   /** 有第三个窗口时行要高一点。 */
   const tall = () => (list().some((one) => one.windows.length > 2) ? 66 : 52);
-  const height = () => (narrow() ? CARD * Math.min(MANY, Math.max(1, shown().length)) : 36 + tall() * Math.min(MANY, Math.max(1, shown().length)));
+  const height = () => (cards() ? CARD * Math.min(MANY, Math.max(1, shown().length)) : 36 + tall() * Math.min(MANY, Math.max(1, shown().length)));
   return (
     <Card flush title={t("channels.accounts_title", { n: list().length })} icon="account" actions={
       <>
         <IconButton icon="refresh" label={t("channels.check_quota")} busy={busy().quota} disabled={!list().length} onPress={() => void each("quota", list().filter((one) => one.enabled && one.kind !== "client_login"), () => "quota", t("channels.refreshed"))} />
-        <If when={!narrow() && list().length}><ColumnPicker layout={layout} columns={usable().filter((one) => !["pick", "act"].includes(one.key))} /></If>
+        <If when={!cards() && list().length}><ColumnPicker layout={layout} columns={usable().filter((one) => !["pick", "act"].includes(one.key))} /></If>
         <Button size="sm" icon="plus" text={t("channels.add_account")} onPress={() => go("channels", String(props.channel.id), "add")} />
       </>
     }>
@@ -169,7 +171,7 @@ export function Accounts(props: { channel: Channel }) {
           </View>
         </If>
         <View style={{ height: height() }}>
-          <DataTable label={t("channels.accounts")} twoLines rowHeight={tall()} rows={shown()} columns={usable()} layout={layout} sort={{ key: "priority", asc: true }} card={card} onRow={(row) => opened.set(row.id)} empty={<Empty title={t("common.no_match")} />} />
+          <DataTable label={t("channels.accounts")} twoLines rowHeight={tall()} rows={shown()} columns={usable()} layout={layout} sort={{ key: "priority", asc: true }} card={card} cards={cards()} onRow={(row) => opened.set(row.id)} empty={<Empty title={t("common.no_match")} />} />
         </View>
       </If>
     </Card>

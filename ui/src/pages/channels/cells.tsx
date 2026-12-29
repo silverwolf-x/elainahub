@@ -325,7 +325,7 @@ export function Windows(props: { account: Account; most?: number }) {
 }
 /** 细条，两个节点。绿是还多，黄是用了八成，红是快没了。 */
 export const Level = (props: { value: number; tone: "red" | "yellow" | "default" }) => (
-  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
+  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ translate: [`${Math.min(100, Math.max(0, props.value * 100)) - 100}%`, 0] }} /></View>
 );
 const FLEET = { ok: "edge", wait: "warning", bad: "destructive", off: "track" } as const;
 export const kindOf = (one: Account): keyof typeof FLEET => { const look = stateOf(one); return look.tone === "red" ? "bad" : look.tone === "yellow" ? "wait" : look.tone === "faint" ? "off" : "ok"; };

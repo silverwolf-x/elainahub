@@ -65,7 +65,8 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 | 提示 | 淡入 100 毫秒 |
 | 底部消息 | 200 毫秒，上移 8 |
 | 进行中 | 图标转，减少动效时不转 |
-| 条和柱变长变短 | 240 毫秒 ease-in-out（GROW），减少动效时直接到位 |
+| 横条变长变短 | 满宽的条平移，240 毫秒 ease-in-out（GROW），减少动效时直接到位 |
+| 柱和分段条变长变短 | 直接到位，NSH 的宽高没有过渡 |
 | 翻页 | 旧的行留着，取到了直接换并回到最上面，底栏转圈 |
 
 ## 仪表盘

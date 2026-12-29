@@ -4,7 +4,7 @@ import { type Account, type Channel, rediscover, type Site } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Brand, BrandLead, BrandRest, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, protocolsWidth, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, toast } from "../../ui";
+import { Brand, BrandLead, BrandRest, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, pageWidth, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, protocolsWidth, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
 import { brandsOf, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
@@ -84,14 +84,14 @@ const nameWidth = computed(() => Math.min(320, Math.max(160, ...shown().map((one
   const channel = one.list[0];
   return (channel.preset ? 26 : 50) + Math.max(textWidth(channel.name) + 20, textWidth(host(channel.base_url) || t("channels.official_url")) + marksOf(channel).reduce((sum, mark) => sum + 26 + textWidth(mark.text), 0));
 }))));
-/** 接口列最多能占多宽：表格的宽（窗口减去侧栏 192、页边 48、边框 2）减去别的列和间隔，给名称列留 120。 */
+/** 接口列最多能占多宽：表格的宽（页面减去边框 2 和行两头 32）减去别的列和间隔，给名称列留 120。 */
 const apiRoom = () => {
   const { money, today, recent, space } = span();
   const others = [16, 16, numberWidth(), 120, countWidth(), labels().length && gauges(), money, today, recent, TOOLS].filter(Boolean);
-  return windowSize().width - 242 - 32 - others.reduce((sum, one) => sum + one + space, 0);
+  return pageWidth() - 34 - others.reduce((sum, one) => sum + one + space, 0);
 };
 /** 卡片里那一排接口最多能占多宽：右边留给今天的用量。 */
-const cardRoom = () => windowSize().width - (narrow() ? 24 : 240) - 174;
+const cardRoom = () => pageWidth() - 174;
 /** 接口列：药丸最多的那个渠道，不超过能占的宽；最少放得下表头、账号行和分组行的状态。画的时候用同一个宽，放不下的收成“+N”。 */
 const apiWidth = computed(() => Math.max(textWidth(t("common.api")), ...shown().flatMap((one) => [
   Math.min(apiRoom(), protocolsWidth(facesOf(one.list), one.list.some((channel) => channel.websocket))),
