@@ -66,6 +66,7 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 
 ## 提示、撤销和操作条
 
+- 弹层关掉后焦点回到打开它的按钮，鼠标打开的也一样。Button、IconButton、MoreMenu 已经接好；自己画的按钮要打开对话框或抽屉，按下时包一层 ui/opener.ts 的 `pressed`。
 - 提示条只有一条，新的换掉旧的。带撤销 8 秒，其他 4 秒，都有关闭按钮；鼠标或键盘焦点停在上面时不计时。
 - 提示条不占浏览器历史，也不接 Esc，所以不给它的 Overlay 加 `onCancel`。
 - 报错留满自己的时间，这期间的普通提示排在它后面（只留最新一条），否则失败会被下一句“已……”盖掉而看不见。新的报错直接换掉旧的。
