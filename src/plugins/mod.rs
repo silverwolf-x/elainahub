@@ -983,12 +983,30 @@ impl Converter {
         let timed = sampled(opening.req.id);
         let shown = view::Shown::new(&opening.req.headers, plugin.core().known());
         let request = view::request(opening.req, shown.headers(), &[]);
+        // 转换器写进正文的提示要在发送前按当前语言展开。仅传清单中声明的 convert_ 文案。
+        let localized;
+        let quirks = if opening.from != opening.to && let Some(words) = plugin.manifest.text.as_object() {
+            let language = plugin.core().language();
+            let mut values: serde_json::Map<String, Value> = serde_json::from_str(opening.quirks)
+                .map_err(|e| Said::new("error.detail").with("detail", e.to_string()))?;
+            for (key, translations) in words {
+                if let Some(name) = key.strip_prefix("convert_")
+                    && let Some(text) = translations.get(&language).or_else(|| translations.get("zh"))
+                {
+                    values.insert(name.to_owned(), text.clone());
+                }
+            }
+            localized = Value::Object(values).to_string();
+            localized.as_str()
+        } else {
+            opening.quirks
+        };
         let view = elaina_plugin::ConvertView {
             from: opening.from as u8,
             to: opening.to as u8,
             stream: u8::from(opening.stream),
             request: &request,
-            quirks: opening.quirks.into(),
+            quirks: quirks.into(),
             model: opening.model.into(),
             body: Str::new(opening.body),
             about: opening.about,

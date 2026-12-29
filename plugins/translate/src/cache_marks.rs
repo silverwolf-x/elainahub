@@ -36,7 +36,7 @@ fn parts<'a>(all: &mut [Part<'a>], visit: &mut impl FnMut(Place, &mut Option<Mar
                 parts(&mut result.parts, visit);
                 visit(Place::Message, &mut result.cache);
             }
-            Part::Thinking(_) => {}
+            Part::Thinking(_) | Part::Missing(_) => {}
         }
     }
 }
@@ -57,6 +57,14 @@ pub fn wants_auto(request: &mut Request<'_>) -> bool {
 
 pub fn automatic<'a>() -> Mark<'a> {
     Mark { raw: r#"{"type":"ephemeral"}"#, path: "cache_control" }
+}
+
+pub fn clear_parts(all: &mut [Part<'_>], losses: &mut Losses) {
+    parts(all, &mut |_, mark| {
+        if let Some(mark) = mark.take() {
+            losses.add(mark.path);
+        }
+    });
 }
 
 /// 目标不认断点，或者用户关了这个开关：全部去掉。

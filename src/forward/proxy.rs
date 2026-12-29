@@ -49,6 +49,12 @@ const BLOCKING_BODY: usize = 256 * 1024;
 const STREAM_BUDGET: Duration = Duration::from_secs(240);
 /// 压缩请求也用它：上游要先读完整段对话，很久才出第一个字。
 pub(crate) const PLAIN_BUDGET: Duration = Duration::from_secs(600);
+/// DeepSeek 忙时先回 200，之后只发 `: keep-alive` 排队。首条完整注释后满这么久就提交，
+/// 客户端先拿到回复头和保活。取 60 秒：在此之前上游失败仍由网关换账号，又远小于客户端 300 秒的空闲超时。
+const QUEUE_COMMIT: Duration = Duration::from_secs(60);
+/// 排队提交以后，从发给上游算起这么久还没有正文就结束。取 10 分钟：DeepSeek 限流页写明这么久没开始推理，
+/// 服务器就关连接。<https://api-docs.deepseek.com/quick_start/rate_limit>
+pub(crate) const QUEUE_LIMIT: Duration = Duration::from_secs(600);
 /// 非流式正文收到这么多还没完，就不再等，直接提交。
 const MAX_WHOLE: usize = 32 * 1024 * 1024;
 /// 上游错误正文读这么多就够判定了，剩下的边收边交给客户端。
@@ -950,7 +956,9 @@ impl Flow<'_> {
         match held {
             Held::Refused(message) => self.refuse(message),
             Held::Commit => {
-                self.log.succeed(&answer.head.headers);
+                if answer.queued.is_none() {
+                    self.log.succeed(&answer.head.headers);
+                }
                 self.log.this().partial = answer.tap.is_none();
                 Step::Deliver(answer, outcome::OK)
             }
@@ -1040,10 +1048,20 @@ impl Flow<'_> {
         }
         let mut heard = None;
         let mut total = 0;
+        let mut waiting = None;
+        let may_queue = !self.collect && !self.rewritten && self.log.compacts().is_none() && self.streaming();
         loop {
             let sse = answer.sse;
             let patient = !sse || self.collect || self.log.compacts().is_some();
-            let deadline = self.begin + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
+            let mut deadline = self.begin + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
+            if let Some(since) = waiting {
+                deadline = deadline.min(since + QUEUE_COMMIT);
+                // timeout_at 不会抢占一直就绪的流。
+                if Instant::now() >= deadline {
+                    answer.queued = Some(self.sent_at + QUEUE_LIMIT);
+                    return Held::Commit;
+                }
+            }
             let patience = match heard {
                 _ if patient => deadline,
                 None => self.sent_at + self.log.first_timeout(),
@@ -1053,6 +1071,7 @@ impl Flow<'_> {
             let frame = match timeout_at(patience.min(deadline), source.frame()).await {
                 Ok(frame) => frame,
                 Err(_) if sse && !self.rewritten && !self.collect && heard.is_some() && Instant::now() >= deadline => {
+                    answer.queued = waiting.map(|_| self.sent_at + QUEUE_LIMIT);
                     return Held::Commit;
                 }
                 Err(_) if sse && heard.is_none() => {
@@ -1060,7 +1079,7 @@ impl Flow<'_> {
                 }
                 Err(_) => return Held::Lost(Lost::Timeout, Said::new("attempt.reply_stalled")),
             };
-            let chunk = match frame {
+            let mut chunk = match frame {
                 Some(Ok(frame)) => match frame.into_data() {
                     Ok(chunk) => chunk,
                     Err(_) => continue,
@@ -1096,7 +1115,6 @@ impl Flow<'_> {
                     continue;
                 }
             };
-            total += chunk.len();
             if heard.is_none() && !sse && (self.rewritten || self.collect || self.streaming()) {
                 // 有的中转不写 content-type。
                 let text = tap::without_bom(&chunk);
@@ -1110,6 +1128,17 @@ impl Flow<'_> {
                 }
             }
             heard = Some(Instant::now());
+            if may_queue && answer.sse && answer.preamble {
+                let comment = answer.strip_comments(&mut chunk);
+                if chunk.is_empty() {
+                    if comment && waiting.is_none() {
+                        waiting = heard;
+                    }
+                    continue;
+                }
+                waiting = None;
+            }
+            total += chunk.len();
             if answer.sse {
                 if let Err(message) = answer.feed(chunk) {
                     return Held::Lost(Lost::Undecodable, message);
@@ -1589,6 +1618,9 @@ impl Flow<'_> {
             record.error_body = answer.error.clone();
         }
         let (status, headers) = (answer.head.status, std::mem::take(&mut answer.head.headers));
+        if answer.queued.is_some() {
+            answer.head.headers.clone_from(&headers);
+        }
         let mut response = Response::new(Body::Proxied(Box::new(Relay::new(self.log, answer))));
         *response.status_mut() = status;
         *response.headers_mut() = headers;

@@ -12,6 +12,7 @@ use bytes::Bytes;
 use elaina_plugin::outcome;
 use elainahub::Gateway;
 use elainahub::config::FeatureConfig;
+use elainahub::forward::tap::Tap;
 use elainahub::forward::upstream::http_client;
 use elainahub::plugins::Plugins;
 use elainahub::said::Said;
@@ -395,6 +396,38 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         let errors = db.transaction(|tx| Ok(plugins.record(parsed, tx).errors)).expect("transaction");
         assert!(errors.is_empty(), "{errors:?}");
     };
+
+    // 累计用量早于停止原因，重复上报也只计一次。
+    for (protocol, start, usage, stop, reason) in [
+        (
+            Protocol::Gemini,
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+            r#"{"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":50}}"#,
+            r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+            "STOP",
+        ),
+        (
+            Protocol::Chat,
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50}}"#,
+            r#"{"choices":[{"finish_reason":"stop"}],"usage":null}"#,
+            "stop",
+        ),
+    ] {
+        let mut tap = Tap::new(protocol);
+        for event in [start, usage, usage, stop] {
+            tap.feed(&Bytes::from(format!("data: {event}\n\n")));
+        }
+        let mut r = record(0, "by-hand", &[], &plugins);
+        r.req.protocol = protocol;
+        let t = &mut r.tries[0];
+        t.protocol = protocol;
+        (t.events, t.partial) = tap.into_events();
+        let parsed = parse(r, &secrets, &rules);
+        assert_eq!((parsed.usage.input, parsed.usage.output), (1000, 50));
+        assert_eq!(parsed.usage_state, UsageState::Complete);
+        assert_eq!(parsed.tries[0].facts.finish.as_deref(), Some(reason));
+    }
 
     // 每百万 token：输入 3，输出 15，缓存读 0.3，缓存写 3.75，1 小时缓存写 6 美元。金额单位是十亿分之一美元。
     let samples: [(&[&'static str], i64); 4] = [

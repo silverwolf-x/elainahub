@@ -39,8 +39,3 @@ pub fn openai_plain(model: &str) -> bool {
     let name = base(model);
     ["gpt-3", "gpt-4", "chatgpt-4"].iter().any(|old| name.starts_with(old))
 }
-
-/// Gemini 2.x 用预算，之后的用档位。
-pub fn gemini_budget(model: &str) -> bool {
-    base(model).contains("gemini-2")
-}
