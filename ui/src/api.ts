@@ -18,8 +18,10 @@ function arg(name: string, value: SaidArg): string {
 export function say(said: Said | "" | 0 | null | undefined): string {
   if (!said) return "";
   // 网关对没名字的账号只知道编号，名字照页面的写法。
-  if (said.key === "login.account_n") { const id = Number(said.args?.id); return accountName(known.get(id) ?? { id }); }
+  const id = Number(said.args?.id);
+  if (said.key === "login.account_n") return accountName(known.get(id)?.account ?? { id });
   const args = Object.fromEntries(Object.entries(said.args ?? {}).map(([name, value]) => [name, arg(name, value)]));
+  if (said.key === "login.key_twice") args.id = [accountName(known.get(id)?.account ?? { id }), known.get(id)?.channel].filter(Boolean).join(" · ");
   return t(said.key as TranslationKey, args as never);
 }
 
@@ -198,17 +200,17 @@ export const listRequests = async (query: RequestQuery & { limit?: number; offse
 export const getTotals = (query: RequestQuery) => call<Totals>("GET", "requests/totals?" + search(query));
 /** 筛选里能选的模型或客户端，只有来过的。 */
 export const getValues = async (field: "model" | "client") => (await call<{ items: string[] }>("GET", "requests/values?field=" + field)).items;
-const known = new Map<number, Parameters<typeof accountName>[0]>();
-/** 从渠道状态里记下这些账号，say 和请求记录照它起名。 */
+/** 渠道状态里见过的账号，getState 记下，say 和请求记录照它起名。 */
+const known = new Map<number, { account: Parameters<typeof accountName>[0]; channel?: string }>();
 export async function learn(ids: number[]) {
   if (ids.every((id) => known.has(id))) return;
-  for (const channel of (await getState()).channels) for (const account of channel.accounts) known.set(account.id, account);
-  for (const id of ids) if (!known.has(id)) known.set(id, { id }); // 删掉的账号不再反复查
+  await getState();
+  for (const id of ids) if (!known.has(id)) known.set(id, { account: { id } }); // 删掉的账号不再反复查
 }
 /** 请求记录里只有账号的编号和名字。没名字的从渠道状态里查，页面直接用；账号删了才剩编号。 */
 async function named<T extends { account: string; account_id: number }>(rows: T[]): Promise<T[]> {
   await learn(rows.filter((row) => !row.account && row.account_id).map((row) => row.account_id));
-  return rows.map((row) => (row.account || !row.account_id ? row : { ...row, account: accountName(known.get(row.account_id)!) }));
+  return rows.map((row) => (row.account || !row.account_id ? row : { ...row, account: accountName(known.get(row.account_id)!.account) }));
 }
 export const getRequest = async (id: number) => {
   const got = await call<Detail>("GET", `requests/${id}`);
@@ -359,7 +361,11 @@ export interface Channel {
 export type LoginWay = "oauth" | "api_key" | "client";
 export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
 export interface ServerState { revision: number; presets: Preset[]; channels: Channel[]; sites: Site[]; clients: ClientKey[] }
-export const getState = () => call<ServerState>("GET", "state");
+export const getState = async () => {
+  const got = await call<ServerState>("GET", "state");
+  for (const channel of got.channels) for (const account of channel.accounts) known.set(account.id, { account, channel: channel.name });
+  return got;
+};
 
 // ---- 整站导入（new-api、sub2api）
 type SiteKind = "new_api" | "sub2api";
