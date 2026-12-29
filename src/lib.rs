@@ -168,6 +168,11 @@ impl App {
         all
     }
 
+    /// 刚打开过页面：3 秒内发过票。
+    pub(crate) fn opened_recently(&self) -> bool {
+        self.tickets().iter().any(|(_, made)| made.elapsed() < Duration::from_secs(3))
+    }
+
     /// 口令对就换成管理口令，同一个只能换一次。比摘要，不泄漏比较到第几个字符。
     pub(crate) fn redeem(&self, ticket: &str) -> Option<&str> {
         let mut all = self.tickets();

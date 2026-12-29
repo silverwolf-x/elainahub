@@ -59,6 +59,16 @@ export async function signIn(token: string) {
 export async function redeem(ticket: string) {
   await keep((await call<{ token: string }>("POST", "session", { ticket })).token);
 }
+/** 登录前问网关：能不能由它打开浏览器，是不是本机，界面用什么语言。 */
+export interface Session { tray: boolean; local: boolean; language: string }
+export const getSession = () => call<Session>("GET", "session", undefined, "");
+/** 让网关在默认浏览器里打开一页并登录。 */
+export const openSignIn = (open: string) => call<{}>("POST", "session/open", { open }, "");
+/** 别的标签页登录后把口令存进了浏览器，读到新的就用。 */
+export async function adopt() {
+  const token = await Storage.getItem(KEY);
+  if (token && token !== adminToken()) batch(() => { adminToken.set(token); locked.set(false); });
+}
 /** 开机时读回上次的口令。 */
 export async function restore() {
   const language = await Storage.getItem("language");
@@ -96,7 +106,7 @@ export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path:
     throw new Failure(t("api.bad_json", { status }), "bad_json", status);
   }
   if (status >= 200 && status < 300) return data as T;
-  if (status === 403 && data?.error?.code === "forbidden" && token === adminToken()) locked.set(true);
+  if (status === 403 && data?.error?.code === "forbidden" && token && token === adminToken()) locked.set(true);
   throw new Failure(data?.error?.say ? say(data.error.say) : t("api.failed", { status }), data?.error?.code ?? "http", status, data?.error?.say);
 }
 

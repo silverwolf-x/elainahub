@@ -97,14 +97,64 @@ fn decode(text: &str) -> Result<String, Failure> {
     decoded.map(|text| text.into_owned()).map_err(|_| Failure::bad(Said::new("error.url_escape")))
 }
 
+/// Host 去掉端口。
+fn host_name(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    }
+}
+
+fn is_local(name: &str) -> bool {
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// 请求是不是这台电脑上的浏览器发的：对端是回环地址，Host 是本机名（不算用户允许的别名）。
+fn this_machine(headers: &HeaderMap, allowed_hosts: &[String], loopback: bool) -> bool {
+    let host = headers.get(HOST).and_then(|v| v.to_str().ok());
+    loopback && same_site(headers, allowed_hosts) && host.is_some_and(|host| is_local(host_name(host)))
+}
+
+/// 页名拼进网址 `#` 后面交给 ShellExecuteW 打开，不经过 cmd。只收页名和编码后的参数用得到的字符，没有空格和引号。
+fn page_name(body: &[u8]) -> Result<String, Failure> {
+    #[derive(Deserialize)]
+    struct Page {
+        open: String,
+    }
+    let Page { open } = parse(body)?;
+    if !open.bytes().all(|b| b.is_ascii_alphanumeric() || b"/?=&_-%.".contains(&b)) {
+        return Err(query::invalid("open", &open));
+    }
+    Ok(open)
+}
+
+/// 让托盘程序在默认浏览器里打开带一次性票的页面。
+fn show_page(app: &App, page: String) -> Result<(), Failure> {
+    let open = app.panel.get().ok_or_else(|| Failure::missing("error.panel_missing"))?;
+    open(page).map_err(|e| Failure::internal(Said::new("error.panel_silent").with("detail", e.to_string())))
+}
+
+/// 不带令牌就能让这台电脑打开管理页。回答里绝不带令牌、票或网址：局域网设备能伪造 Host，本机反向代理会把
+/// 外来连接变成回环，所以就算被外面的人调到，最多是这台电脑弹一个网页，拿不到权限。
+async fn open_session(app: &App, headers: &HeaderMap, loopback: bool, body: Incoming) -> Outcome {
+    if !this_machine(headers, &app.config().allowed_hosts, loopback) || app.panel.get().is_none() {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "forbidden", Said::new("error.forbidden")));
+    }
+    let body = Limited::new(body, 4096).collect().await;
+    let body = body.map_err(|e| Failure::bad(Said::new("error.body_unread").with("detail", e.to_string())))?.to_bytes();
+    let page = page_name(&body)?;
+    if app.opened_recently() {
+        return Err(Failure::new(StatusCode::TOO_MANY_REQUESTS, "too_soon", Said::new("error.panel_recent")));
+    }
+    show_page(app, page)?;
+    Ok(json!({}))
+}
+
 /// 挡住别的网页和 DNS 重绑定：Host 必须是本机或用户允许的名字，Origin 要么没有，要么就是它自己。
 fn same_site(headers: &HeaderMap, allowed_hosts: &[String]) -> bool {
     let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else { return false };
-    let name = match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => host,
-    };
-    let local = matches!(name, "127.0.0.1" | "localhost" | "[::1]");
+    let name = host_name(host);
+    let local = is_local(name);
     let allowed = allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(host) || h.eq_ignore_ascii_case(name));
     let origin_ok = |origin: &HeaderValue| {
         let Ok(origin) = origin.to_str() else { return false };
@@ -396,10 +446,29 @@ async fn session(app: &App, headers: &HeaderMap, body: Incoming) -> Outcome {
     Ok(json!({ "token": token }))
 }
 
-async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) -> Result<Answer, Failure> {
+async fn answer(
+    app: &Arc<App>,
+    parts: &Parts,
+    path: &[&str],
+    loopback: bool,
+    body: Incoming,
+) -> Result<Answer, Failure> {
     // 还没有口令，只查来源。
     if (parts.method.as_str(), path) == ("POST", &["session"][..]) {
         return session(app, &parts.headers, body).await.map(Answer::Key);
+    }
+    // 登录页要知道能给哪种登录办法。
+    if (parts.method.as_str(), path) == ("GET", &["session"][..]) {
+        let config = app.config();
+        if !same_site(&parts.headers, &config.allowed_hosts) {
+            return Err(Failure::new(StatusCode::FORBIDDEN, "forbidden", Said::new("error.forbidden")));
+        }
+        let local = this_machine(&parts.headers, &config.allowed_hosts, loopback);
+        let tray = local && app.panel.get().is_some();
+        return Ok(Answer::Json(json!({ "tray": tray, "local": local, "language": config.language })));
+    }
+    if (parts.method.as_str(), path) == ("POST", &["session", "open"][..]) {
+        return open_session(app, &parts.headers, loopback, body).await.map(Answer::Json);
     }
     let caller = caller(app, &parts.headers)?;
     if caller == Caller::Detector && !matches!(path, ["facts" | "findings"]) {
@@ -425,28 +494,22 @@ async fn answer(app: &Arc<App>, parts: &Parts, path: &[&str], body: Incoming) ->
         return accounts::secret(app, id, local, parse(&body)?).map(Answer::Key);
     }
     if let ("POST", ["panel"]) = (parts.method.as_str(), path) {
-        #[derive(Deserialize)]
-        struct Page {
-            open: String,
-        }
         // 手机口令不能动电脑上的窗口。
         let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
-        let Page { open: page } = parse(&body)?;
-        // 拼进网址 `#` 后面交给 ShellExecuteW 打开，不经过 cmd。只收页名和编码后的参数用得到的字符，没有空格和引号。
-        if !page.bytes().all(|b| b.is_ascii_alphanumeric() || b"/?=&_-%.".contains(&b)) {
-            return Err(query::invalid("open", page));
+        let page = page_name(&body)?;
+        if !local {
+            return Err(Failure::missing("error.panel_missing"));
         }
-        let open = app.panel.get().filter(|_| local).ok_or_else(|| Failure::missing("error.panel_missing"))?;
-        open(page).map_err(|e| Failure::internal(Said::new("error.panel_silent").with("detail", e.to_string())))?;
+        show_page(app, page)?;
         return Ok(Answer::Json(json!({})));
     }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
 }
 
-pub(crate) async fn handle(app: Arc<App>, request: Request<Incoming>) -> Response<Body> {
+pub(crate) async fn handle(app: Arc<App>, request: Request<Incoming>, loopback: bool) -> Response<Body> {
     let (parts, body) = request.into_parts();
     let path: Vec<&str> = parts.uri.path().strip_prefix("/api/").unwrap_or_default().split('/').collect();
-    let (status, mut body) = match answer(&app, &parts, &path, body).await {
+    let (status, mut body) = match answer(&app, &parts, &path, loopback, body).await {
         Ok(Answer::Live(response)) => return response,
         Ok(Answer::Key(key)) => return no_store(json_reply(StatusCode::OK, &key)),
         Ok(Answer::Json(value)) => (StatusCode::OK, value),

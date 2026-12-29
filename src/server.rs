@@ -365,10 +365,10 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     proxy::forward(engine, &snapshot, call, body).await
 }
 
-async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>) -> Response<Body> {
+async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, loopback: bool) -> Response<Body> {
     let path = request.uri().path();
     if path.starts_with("/api/") {
-        return admin::handle(engine.app.clone(), request).await;
+        return admin::handle(engine.app.clone(), request, loopback).await;
     }
     if request.method() == Method::GET {
         let config = engine.app.config();
@@ -393,8 +393,8 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
             accepted = listener.accept() => accepted,
             _ = stopped.changed() => break,
         };
-        let stream = match accepted {
-            Ok((stream, _)) => stream,
+        let (stream, peer) = match accepted {
+            Ok(pair) => pair,
             // 客户端没等接上就走了，和网关无关，下一个照常接。
             Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => continue,
             Err(e) => {
@@ -408,6 +408,7 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
         if std::mem::take(&mut failing) {
             engine.app.notices.clear("accept");
         }
+        let loopback = peer.ip().to_canonical().is_loopback();
         // 只有连接已经断了才会失败，后面读的时候自然会发现。
         let _ = stream.set_nodelay(true);
         let engine = engine.clone();
@@ -418,7 +419,7 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
             let service = service_fn(move |request| {
                 let engine = engine.clone();
                 let site = site.clone();
-                async move { Ok::<_, Infallible>(route(&engine, &site, request).await) }
+                async move { Ok::<_, Infallible>(route(&engine, &site, request, loopback).await) }
             });
             // 不给 hyper 定时器：它会在空闲 30 秒后关掉客户端的长连接。
             let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);

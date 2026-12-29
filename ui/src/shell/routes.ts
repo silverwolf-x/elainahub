@@ -64,6 +64,8 @@ export function setQuery(query: Record<string, string>, history: "push" | "repla
   UrlScheme.setUrl(link(route().page, ...args) + search(query), { history });
   address.set(UrlScheme.url() ?? "");
 }
+/** 现在这一页和筛选，不带 #/。交给网关打开浏览器用，只留它收的字符。 */
+export const here = () => (link(route().page, ...route().args.filter(Boolean)).slice(2) + search(route().query)).replace(/[!'()*~]/g, (one) => "%" + one.charCodeAt(0).toString(16));
 /** 地址里带来的登录：#t=口令，或托盘给的一次性 #o=票。 */
 export const login = computed(() => {
   const [, kind, value, rest] = /#(?:(t)=(.+)|)$/.exec(address()) ?? /#(o)=([0-9a-f]+)(\/.*)?$/.exec(address()) ?? [];
