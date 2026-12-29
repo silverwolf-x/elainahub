@@ -1498,7 +1498,9 @@ impl Flow<'_> {
             // 客户端靠错误码决定压缩还是重试。时间和空间 O(错误正文)，上限 MAX_ERROR_BODY。
             // 不是 JSON 的正文没有错误码，原文仍记在请求记录里。
             let code = serde_json::from_slice::<serde_json::Value>(&answer.error).ok().and_then(|body| {
-                body.get("error").unwrap_or(&body).get("code")?.as_str().map(str::to_owned)
+                // Responses 的 `response.failed` 把错误包在 `response` 里。
+                let root = body.get("response").unwrap_or(&body);
+                root.get("error").unwrap_or(root).get("code")?.as_str().map(str::to_owned)
             });
             let said = rules::message(&answer.error).unwrap_or_default();
             self.log.record().error_body = answer.error;
