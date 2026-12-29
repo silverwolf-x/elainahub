@@ -789,6 +789,7 @@ no_plugin = "The plugin is not running"
 owed_retry = "Late pricing failed, will retry at the next cleanup: %{why}"
 plugin_clean = "Plugin table cleanup failed: %{detail}"
 owed = "Late pricing failed: %{detail}"
+images = "Cannot clean up images drawn by models: %{detail}"
 
 [tray.start]
 loop = "The message loop failed: %{detail}"

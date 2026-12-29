@@ -551,8 +551,11 @@ impl Upstream {
             flow.seal(seal, false);
             return Ok(());
         }
-        // 签名写在它后面那一块上，盖的是前面的推理。
-        flow.seal(seal, false);
+        // 签名写在它后面那一块上，盖的是前面的推理。给 Claude 的图例外：签名和图一起存。
+        let pictured = part.get("inlineData").or_else(|| part.get("inline_data")).is_some();
+        if !(pictured && flow.stores_seals()) {
+            flow.seal(seal, false);
+        }
         if let Some(call) = part.get("functionCall") {
             self.calls += 1;
             flow.call(self.calls, call.str("id").unwrap_or_default(), call.str("name").unwrap_or_default());
@@ -564,7 +567,7 @@ impl Upstream {
             && let Some(data) = blob.str("data")
             && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type")).filter(|m| m.starts_with("image/"))
         {
-            flow.image(&format!("data:{mime};base64,{data}"));
+            flow.image(&format!("data:{mime};base64,{data}"), seal);
         } else if let Kind::Object(fields) = &part.kind {
             for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
                 flow.losses.add(&format!("candidates[].content.parts[].{kind}"));

@@ -867,7 +867,7 @@ impl Upstream {
         }
         // OpenRouter 画的图。
         for url in message.list("images").iter().filter_map(|i| i.at(&["image_url", "url"]).and_then(Node::text)) {
-            flow.image(url);
+            flow.image(url, "");
         }
         for (at, call) in (0..).zip(message.list("tool_calls")) {
             let index = call.get("index").and_then(Node::as_u64).unwrap_or(at);

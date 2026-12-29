@@ -230,6 +230,32 @@ impl Host {
         (self.channels)(self.ctx, Out { ctx: (&raw mut told).cast(), put });
         told
     }
+
+    /// 存一张图，返回文件路径。
+    pub fn keep(&self, url: &str, seal: &str) -> Result<String, String> {
+        image_call(|out| (self.keep_image)(self.ctx, url.into(), seal.into(), out)).map(|(path, _)| path)
+    }
+
+    /// 读回存过的图：data URL 和签名。
+    pub fn load(&self, name: &str) -> Result<(String, String), String> {
+        image_call(|out| (self.load_image)(self.ctx, name.into(), out))
+    }
+}
+
+fn image_call(call: impl FnOnce(Out)) -> Result<(String, String), String> {
+    extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, b: Str<'_>) {
+        // SAFETY: `ctx` 是下面传出去的 `told`，主程序只在这次调用期间回调。
+        let told = unsafe { &mut *ctx.cast::<Result<(String, String), String>>() };
+        let text = |s: Str<'_>| s.text().unwrap_or_default().to_owned();
+        match op {
+            op::RESULT => *told = Ok((text(a), text(b))),
+            op::ERROR => *told = Err(text(a)),
+            _ => {}
+        }
+    }
+    let mut told = Err("the host returned nothing".to_owned());
+    call(Out { ctx: (&raw mut told).cast(), put });
+    told
 }
 
 impl<'a> Value<'a> {

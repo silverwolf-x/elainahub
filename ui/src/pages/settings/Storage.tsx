@@ -20,6 +20,7 @@ const KINDS: { id: string; tone: keyof typeof SOLID; clean?: boolean; keep?: { p
   { id: "findings", tone: "default", keep: { path: "/storage/finding_days", now: () => state()!.storage.finding_days } },
   { id: "logs", tone: "default", clean: true },
   { id: "prices", tone: "default", clean: true },
+  { id: "images", tone: "default", clean: true },
   { id: "config_backups", tone: "default" },
   { id: "backups", tone: "red", clean: true },
   { id: "free", tone: "default" },
