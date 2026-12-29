@@ -1,6 +1,7 @@
 import { batch, computed, type Signal, signal, UrlScheme, windowSize } from "nsh";
 import { createNavStack } from "nsh/base";
 import type { IconName } from "../ui";
+import { shutAll } from "../ui/opener";
 
 export const PAGES: { id: PageId; icon: IconName }[] = [
   { id: "board", icon: "board" },
@@ -92,7 +93,7 @@ function turn(address: string, history: "push" | "replace" = "push") {
 UrlScheme.on("change", ({ url }) => {
   const address = hash(url);
   if (address === top()()) return;
-  if (stack.routes().length > 1 || pile(address).length > 1) return open(address);
+  if (stack.routes().length > 1 || pile(address).length > 1) { shutAll(); return open(address); }
   top().set(address);
   UrlScheme.setUrl(address, { history: "push" }); // 地址栏本来就是它，不会多一条。盖着的对话框跟着关，会退一条历史，写了才留得住新地址。
 });

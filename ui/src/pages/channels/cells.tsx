@@ -254,10 +254,18 @@ export function Today(props: { usd: number | null | undefined; n: number | undef
     </If>
   );
 }
-/** 最近十二次的成败，点了看这些请求；有失败的只看失败的。没有 query 的不能点。 */
-export function Recent(props: { list: boolean[]; query?: Record<string, string> }) {
-  const failed = () => props.list.slice(-12).includes(false);
-  return <If when={props.query && props.list.length} else={<Dots recent={props.list} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end"><Dots recent={props.list} /></Jump></If>;
+/** 最近十二次成了几次，一次都没成是红的。点了看这些请求；有失败的只看失败的。没有 query 的不能点。bars 是画成小竖条。 */
+export function Recent(props: { list: boolean[]; query?: Record<string, string>; bars?: boolean }) {
+  const last = computed(() => props.list.slice(-12));
+  const ok = () => last().filter(Boolean).length;
+  const failed = () => last().length - ok();
+  const note = () => t("ui.recent", { n: last().length, failed: failed() });
+  const look = () => (
+    <If when={!props.bars} else={<Dots recent={last()} />}>
+      <Label size="xs" tone={!last().length ? "faint" : ok() ? undefined : "red"} text={last().length ? t("channels.recent_ok", { ok: ok(), n: last().length }) : "–"} tip={props.query || !last().length ? undefined : note()} />
+    </If>
+  );
+  return <If when={props.query && last().length} else={look()}><Jump label={`${t(failed() ? "board.see_failed" : "common.see_requests")}\n${note()}`} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end">{look()}</Jump></If>;
 }
 /** 余额，几种钱就几行，最多两行。查不到的说原因。 */
 export function Left(props: { accounts: Holder[] }) {

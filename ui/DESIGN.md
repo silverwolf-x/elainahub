@@ -38,6 +38,7 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
 - Stats 的一格给 press 和 hint，整格就是按钮；格里的小角标点了只算点它自己。不另写“查看”。
 - 能撤销的直接做并给撤销；不能撤销的才用 Confirm。
+- 最近的成败写数字“成功 11/12”，没有请求写“–”，不画成排的小竖条、点和格子。
 - 行里最多三个操作：测试、更多、开关。其余放进 MoreMenu。勾了几行以后的操作放 FloatBar。
 - 要拖动排序或就地展开的用 NSH 的 List，不用 DataTable，例子是渠道页。
 - 从站点导入的一个站点是一个渠道，下面是分组。总顺序就是 channels 的先后，挨着的收成一行只在 state.ts 的 segs 算；挪位置只走 order.ts 的 place，拖过分组的站点在同一次里改成手动。整段走不改。站点只是文件夹，没有自己的页：点它那一行的任何空白都是就地展开全部分组，余额、同步、测试整站、添加分组、设置全部分组都在它那一行和“更多”里。点“n 个失败”只列失败的几个。
@@ -66,7 +67,8 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 
 ## 提示、撤销和操作条
 
-- 弹层关掉后焦点回到打开它的按钮，鼠标打开的也一样。Button、IconButton、MoreMenu 已经接好；自己画的按钮要打开对话框或抽屉，按下时包一层 ui/opener.ts 的 `pressed`。
+- 弹层关掉后焦点回到打开它的按钮，鼠标打开的也一样；点表格一行打开的回到那一行，按编号找，行换了位置也对。Button、IconButton、MoreMenu、DataTable 已经接好；自己画的按钮要打开对话框或抽屉，按下时包一层 ui/opener.ts 的 `pressed`。
+- 用户自己改地址到另一页时，开着的对话框和抽屉都关掉；有没应用的更改（ask）的留着。
 - 提示条只有一条，新的换掉旧的。带撤销 8 秒，其他 4 秒，都有关闭按钮；鼠标或键盘焦点停在上面时不计时。
 - 提示条不占浏览器历史，也不接 Esc，所以不给它的 Overlay 加 `onCancel`。
 - 报错留满自己的时间，这期间的普通提示排在它后面（只留最新一条），否则失败会被下一句“已……”盖掉而看不见。新的报错直接换掉旧的。
