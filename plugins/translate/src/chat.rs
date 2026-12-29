@@ -8,7 +8,8 @@ use crate::ir::{
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::Name;
-use crate::{Context, cache_marks, carry, custom_tools, messages, models};
+use crate::{Context, cache_marks, carry, custom_tools, messages, models, signature};
+use elaina_plugin::protocol;
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -159,6 +160,14 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
                 let Some(mut call) = call.into_fields() else { continue };
                 let custom = call.text("type").as_deref() == Some("custom");
                 call.skip(&["index"]);
+                // Gemini 的 OpenAI 兼容接口把思考签名放在这里，原样记成 Gemini 的签名。
+                if let Some(mut extra) = call.fields("extra_content")
+                    && let Some(mut google) = extra.fields("google")
+                    && let Some(seal) = google.text("thought_signature")
+                {
+                    let thinking = signature::read("".into(), seal, signature::vendor_of(protocol::GEMINI));
+                    parts.push(Part::Thinking(thinking));
+                }
                 let id = call.text("id").unwrap_or_default();
                 let mut function = call.fields(if custom { "custom" } else { "function" }).unwrap_or_default();
                 let args = function.take(if custom { "input" } else { "arguments" }).map(|n| match n.kind {
@@ -306,13 +315,22 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
 
 fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, context: &mut Context<'_>) {
     let path = Field::Thinking.path(context.client);
+    let gemini = signature::vendor_of(protocol::GEMINI);
+    // Gemini 3 起每一轮的第一个调用必须有签名，别家发起的调用用官方的占位值。
+    let model = context.model.to_ascii_lowercase();
+    let mut spare = (model.contains("gemini") && !models::gemini_budget(&model)).then_some(crate::gemini::NO_SIGNATURE);
+    let keep = context.settings.signature;
     let has_calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
     let mut reasoning = None;
     if carries && context.settings.reasoning_carry {
         let text = carry::restored(&message.parts, &mut context.losses, path);
         // 客户端把推理弄丢了：有工具调用时厂商要求这个字段在，只好给空串。
         reasoning = (has_calls || !text.is_empty()).then_some(text);
-    } else if message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
+    } else if message
+        .parts
+        .iter()
+        .any(|p| matches!(p, Part::Thinking(t) if !keep || !t.text.is_empty() || t.own(gemini).is_none()))
+    {
         context.losses.add(path);
     }
     let texts = message.parts.iter().filter_map(|p| if let Part::Text(b) = p { Some(&b.text) } else { None });
@@ -329,9 +347,22 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, co
         }
         if has_calls {
             o.list("tool_calls", |l| {
+                let mut seal = None;
                 for part in &message.parts {
+                    if let Part::Thinking(thinking) = part
+                        && let Some(own) = thinking.own(gemini).filter(|_| keep)
+                    {
+                        seal = Some(own.value.as_ref());
+                    }
                     if let Part::Call(call) = part {
+                        let seal = seal.take().or(spare);
+                        spare = None;
                         l.object(|o| {
+                            if let Some(seal) = seal {
+                                o.object("extra_content", |o| {
+                                    o.object("google", |o| o.str("thought_signature", seal));
+                                });
+                            }
                             o.str("id", &call.id);
                             o.str("type", "function");
                             o.object("function", |o| {
@@ -424,8 +455,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     });
                 }
             });
-            // 智谱的接口只收 `auto`。
-            let auto_only = context.model.to_ascii_lowercase().contains("glm-");
+            // 智谱文档：`tool_choice` 默认且仅支持 `auto`。中转站上的同款模型能收别的，渠道怪癖可以关掉。
+            let auto_only = context
+                .quirk("auto_tool_choice_only")
+                .unwrap_or_else(|| context.model.to_ascii_lowercase().contains("glm-"));
             match &request.tool_choice {
                 Some(Choice::Tool(_) | Choice::Required) if auto_only => {
                     o.str("tool_choice", "auto");
@@ -592,6 +625,8 @@ pub struct Upstream {
     /// 上游的编号、调用标识和我们的槽位。
     calls: Vec<(u64, String, u64)>,
     slots: u64,
+    /// 名字还没到的调用：槽位、编号、已经收到的参数。
+    nameless: Vec<(u64, String, String)>,
     think: Think,
     /// 可能是标签开头的几个字。
     held: String,
@@ -649,22 +684,41 @@ impl Upstream {
     fn call(&mut self, call: &Node<'_>, index: u64, flow: &mut Flow) -> Result<(), String> {
         let id = call.str("id").unwrap_or_default();
         let known = self.calls.iter().rfind(|(i, known, _)| *i == index && (id.is_empty() || known == id));
+        let name = call.at(&["function", "name"]).and_then(Node::text).unwrap_or_default();
         let slot = match known {
             Some((_, _, slot)) => *slot,
             None => {
                 self.slots += 1;
                 self.calls.push((index, id.to_owned(), self.slots));
                 self.flush(flow);
-                let name = call.at(&["function", "name"]).and_then(Node::text).unwrap_or_default();
-                flow.call(self.slots, id, name);
+                let seal = call.at(&["extra_content", "google", "thought_signature"]).and_then(Node::text);
+                if let Some(seal) = seal {
+                    flow.seal_from(Some(signature::vendor_of(protocol::GEMINI)), seal, false);
+                }
+                // 工具名晚到的先扣着。
+                if name.is_empty() {
+                    self.nameless.push((self.slots, id.to_owned(), String::new()));
+                } else {
+                    flow.call(self.slots, id, name);
+                }
                 self.slots
             }
         };
-        match call.at(&["function", "arguments"]) {
-            Some(Node { kind: Kind::Text(args), .. }) => flow.args(slot, args),
-            Some(args) if args.is_object() => flow.args(slot, args.raw),
-            _ => Ok(()),
+        let args = match call.at(&["function", "arguments"]) {
+            Some(Node { kind: Kind::Text(args), .. }) => args.as_ref(),
+            Some(args) if args.is_object() => args.raw,
+            _ => "",
+        };
+        if let Some(at) = self.nameless.iter().position(|(held, ..)| *held == slot) {
+            if name.is_empty() {
+                self.nameless[at].2.push_str(args);
+                return Ok(());
+            }
+            let (_, id, before) = self.nameless.remove(at);
+            flow.call(slot, &id, name);
+            flow.args(slot, &before)?;
         }
+        flow.args(slot, args)
     }
 
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
@@ -688,6 +742,13 @@ impl Upstream {
 impl Reader for Upstream {
     fn done(&mut self, flow: &mut Flow) {
         self.flush(flow);
+        // 名字始终没来的，照原样交给客户端。
+        for (slot, id, args) in std::mem::take(&mut self.nameless) {
+            flow.call(slot, &id, "");
+            if let Err(why) = flow.args(slot, &args) {
+                flow.fail(&why);
+            }
+        }
     }
 
     fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {

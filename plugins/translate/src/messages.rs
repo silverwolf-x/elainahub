@@ -98,7 +98,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     let thinking = body.fields("thinking");
     let kind = thinking.as_ref().and_then(|t| t.0.iter().find(|(k, _)| k == "type")).and_then(|(_, v)| v.text());
     request.reasoning = match kind {
-        Some("disabled") => Some(Reasoning { effort: Some(Effort::None), budget: None }),
+        // `between_tools` 是不收 `disabled` 的型号关思考的写法。
+        Some("disabled" | "between_tools") => Some(Reasoning { effort: Some(Effort::None), budget: None }),
         Some("enabled") => {
             let budget = thinking.and_then(|mut t| t.take("budget_tokens")).and_then(|n| n.as_u64());
             Some(Reasoning { effort, budget })

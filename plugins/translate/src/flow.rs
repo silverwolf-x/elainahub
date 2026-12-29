@@ -82,7 +82,7 @@ enum Waiting {
     Call { slot: u64, id: String, name: String, args: String, ended: bool },
     Text(String),
     Thinking(String),
-    Seal(String, bool),
+    Seal(String, bool, Option<&'static str>),
 }
 
 pub struct Flow {
@@ -159,6 +159,11 @@ impl Flow {
         self.finished
     }
 
+    /// 这个槽位正在写的参数是不是还没写完。
+    pub fn partial(&self, slot: u64) -> bool {
+        self.open.as_ref().is_some_and(|o| o.slot == slot && o.shape.started && !o.shape.whole())
+    }
+
     /// 有工具调用的参数写到一半。
     pub fn cut_short(&self) -> bool {
         self.open.as_ref().is_some_and(|o| o.shape.started && !o.shape.whole())
@@ -198,7 +203,12 @@ impl Flow {
 
     /// 上游对刚才那段推理的签名。推理可以是空的。
     pub fn seal(&mut self, value: &str, redacted: bool) {
-        if value.is_empty() || self.queued(|| Waiting::Seal(value.to_owned(), redacted)) {
+        self.seal_from(None, value, redacted);
+    }
+
+    /// `of` 是签名的出处和上游不是同一家时用的，例如 Chat 中转后面的 Gemini。
+    pub fn seal_from(&mut self, of: Option<&'static str>, value: &str, redacted: bool) {
+        if value.is_empty() || self.queued(|| Waiting::Seal(value.to_owned(), redacted, of)) {
             return;
         }
         if redacted {
@@ -209,7 +219,7 @@ impl Flow {
         let text = thought.as_deref().unwrap_or_default();
         let sealed = self
             .keep_seals
-            .then(|| signature::for_client(self.client, self.upstream, &self.vendor, text, value, redacted))
+            .then(|| signature::for_client(self.client, self.upstream, of.unwrap_or(&self.vendor), text, value, redacted))
             .flatten();
         if sealed.is_some() || thought.is_some() {
             self.writer.seal(sealed.as_deref(), &mut self.out);
@@ -332,7 +342,7 @@ impl Flow {
             match next {
                 Waiting::Text(text) => self.text(&text),
                 Waiting::Thinking(text) => self.thinking(&text),
-                Waiting::Seal(value, redacted) => self.seal(&value, redacted),
+                Waiting::Seal(value, redacted, of) => self.seal_from(of, &value, redacted),
                 Waiting::Call { slot, id, name, args, ended } => {
                     self.call(slot, &id, &name);
                     self.write_args(&args);

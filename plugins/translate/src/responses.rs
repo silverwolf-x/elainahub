@@ -503,6 +503,10 @@ pub struct Upstream {
     seen: Vec<u64>,
     /// 上游发过输出项事件。
     listed: bool,
+    /// 每个调用已经收到多少字节参数。
+    sent: Vec<(u64, usize)>,
+    /// 开头没给工具名、等结束事件补的输出项。
+    nameless: Vec<u64>,
     /// 当前推理项里有几段摘要。
     parts: u32,
 }
@@ -535,8 +539,18 @@ impl Upstream {
                 flow.seal(item.str("encrypted_content").unwrap_or_default(), false);
             }
             "function_call" => {
-                if !streamed {
-                    flow.args(index, item.str("arguments").unwrap_or_default())?;
+                let args = item.str("arguments").unwrap_or_default();
+                if let Some(at) = self.nameless.iter().position(|held| *held == index) {
+                    self.nameless.remove(at);
+                    let id = item.str("call_id").unwrap_or_default();
+                    flow.call(index, id, item.str("name").unwrap_or_default());
+                    flow.args(index, args)?;
+                } else if !streamed {
+                    flow.args(index, args)?;
+                } else if flow.partial(index) {
+                    // 增量漏了后半截的，用完整值补上。
+                    let sent = self.sent.iter().rfind(|(i, _)| *i == index).map_or(0, |(_, n)| *n);
+                    flow.args(index, args.get(sent..).unwrap_or_default())?;
                 }
                 flow.call_end(index);
             }
@@ -547,6 +561,7 @@ impl Upstream {
 
     fn open(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) {
         match item.str("type") {
+            Some("function_call") if item.str("name").is_none() => self.nameless.push(index),
             Some("function_call") => {
                 flow.call(index, item.str("call_id").unwrap_or_default(), item.str("name").unwrap_or_default());
             }
@@ -589,8 +604,15 @@ impl Reader for Upstream {
                 flow.thinking(delta);
             }
             "response.function_call_arguments.delta" => {
-                self.see(index);
-                flow.args(index, delta)?;
+                // 名字没到的调用还没开，结束事件里有完整参数。
+                if !self.nameless.contains(&index) {
+                    self.see(index);
+                    match self.sent.iter_mut().rfind(|(i, _)| *i == index) {
+                        Some((_, n)) => *n += delta.len(),
+                        None => self.sent.push((index, delta.len())),
+                    }
+                    flow.args(index, delta)?;
+                }
             }
             "response.output_item.done" => {
                 self.listed = true;

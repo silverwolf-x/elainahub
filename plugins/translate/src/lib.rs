@@ -237,9 +237,10 @@ fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
     // 开着推理时不会改成 `none`。
     let nearest = |want: Effort| {
         let fits = Effort::ALL.into_iter().skip(1).filter(|e| levels & (1 << *e as u8) != 0);
-        fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), *e))
+        // 一样近时取高的。
+        fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), std::cmp::Reverse(*e)))
     };
-    let Some(low) = nearest(Effort::Low) else { return };
+    let Some(low) = Effort::ALL.into_iter().skip(1).find(|e| levels & (1 << *e as u8) != 0) else { return };
     context.exact = true;
     context.floor = if levels & (1 << Effort::None as u8) != 0 { Effort::None } else { low };
     // 只给了预算、上游也收预算的，预算原样带过去。

@@ -268,6 +268,25 @@ fn outcome(response: Node<'_>) -> (Text<'_>, bool) {
     }
 }
 
+fn mime_of(url: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next()?;
+    Some(match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        _ => return None,
+    })
+}
+
 fn write_media(o: &mut Object<'_>, media: &Media<'_>, context: &mut Context<'_>) {
     if media.name.is_some() {
         context.lose(Field::FileName);
@@ -277,7 +296,13 @@ fn write_media(o: &mut Object<'_>, media: &Media<'_>, context: &mut Context<'_>)
             o.str("mimeType", mime);
             o.str("data", data);
         }),
-        Source::Url(url) => o.object("fileData", |o| o.str("fileUri", url)),
+        Source::Url(url) => o.object("fileData", |o| {
+            // 按扩展名补类型，认不出的不猜。
+            if let Some(mime) = mime_of(url) {
+                o.str("mimeType", mime);
+            }
+            o.str("fileUri", url);
+        }),
     }
 }
 
@@ -443,8 +468,14 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
                     context.lose(Field::Reasoning);
                 }
             } else {
+                // 知道这个型号有哪几档时按原名写；只给了预算或不知道时只分高低。
+                let listed = match reasoning.effort {
+                    _ if !context.exact => None,
+                    _ if off => Some(context.floor).filter(|floor| *floor != Effort::None),
+                    effort => effort,
+                };
                 let low = reasoning.effort().is_some_and(|e| e <= Effort::Low);
-                o.str("thinkingLevel", if low { "low" } else { "high" });
+                o.str("thinkingLevel", listed.map_or(if low { "low" } else { "high" }, |e| context.word(e)));
                 if off {
                     context.lose(Field::Reasoning);
                 }
