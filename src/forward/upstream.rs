@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ use crate::said::{self, Said};
 use crate::types::AccountKind;
 
 /// 建连、代理握手和 TLS 加起来的上限。
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 // 与 AxonHub 一样空闲 90 秒。64 条可容纳 50 并发的一整批 HTTP/1 连接。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const IDLE_PER_HOST: usize = 64;
@@ -418,19 +418,42 @@ fn proxy_error(proxy: &Arc<str>, error: &(dyn Error + 'static)) -> BoxError {
 #[derive(Clone)]
 pub struct Connect(HttpsConnector<Dial>);
 
-/// 每次拨号独立分配。响应和发送失败都从同一条连接的扩展中取标记，时间和空间 O(1)。
-#[derive(Clone)]
-struct Used(Arc<AtomicBool>);
-
-pub(crate) fn reused(extensions: &hyper::http::Extensions) -> bool {
-    extensions.get::<Used>().is_some_and(|used| used.0.swap(true, Relaxed))
+/// HTTP/1 每次 checkout 时 capture_connection 克隆连接扩展，冻结发送前的写入进度。
+/// 后续 get_extras 再克隆时保留原快照。每次写入 O(1)，每条物理连接 O(1) 空间。
+struct Writes {
+    bytes: Arc<AtomicU64>,
+    start: Option<u64>,
 }
 
-pub struct Stream(MaybeHttpsStream<Hop>, Used);
+impl Clone for Writes {
+    fn clone(&self) -> Self {
+        Self { bytes: self.bytes.clone(), start: self.start.or_else(|| Some(self.bytes.load(Relaxed))) }
+    }
+}
+
+pub(crate) fn unwritten(capture: &hyper_util::client::legacy::connect::CaptureConnection) -> Option<bool> {
+    let mut extensions = hyper::http::Extensions::new();
+    capture.connection_metadata().as_ref()?.get_extras(&mut extensions);
+    let writes = extensions.get::<Writes>()?;
+    let start = writes.start?;
+    // 只有确认本次零写入才能安全重试。返回是否复用了旧连接。
+    (writes.bytes.load(Relaxed) == start).then_some(start != 0)
+}
+
+pub struct Stream(MaybeHttpsStream<Hop>, Arc<AtomicU64>);
+
+impl Stream {
+    fn written(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Ok(n)) = result {
+            self.1.fetch_add(n as u64, Relaxed);
+        }
+        result
+    }
+}
 
 impl Connection for Stream {
     fn connected(&self) -> Connected {
-        self.0.connected().extra(self.1.clone())
+        self.0.connected().extra(Writes { bytes: self.1.clone(), start: None })
     }
 }
 
@@ -442,7 +465,8 @@ impl Read for Stream {
 
 impl Write for Stream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        let result = Pin::new(&mut self.0).poll_write(cx, buf);
+        self.written(result)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -458,7 +482,8 @@ impl Write for Stream {
     }
 
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+        let result = Pin::new(&mut self.0).poll_write_vectored(cx, bufs);
+        self.written(result)
     }
 }
 
@@ -475,7 +500,7 @@ impl Service<Uri> for Connect {
         let connecting = self.0.call(uri);
         Box::pin(async move {
             match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-                Ok(connected) => connected.map(|io| Stream(io, Used(Arc::default()))),
+                Ok(connected) => connected.map(|io| Stream(io, Arc::default())),
                 Err(_) => {
                     let say = Said::new("upstream.connect_timeout").with("seconds", CONNECT_TIMEOUT.as_secs());
                     Err(DialError(say).into())

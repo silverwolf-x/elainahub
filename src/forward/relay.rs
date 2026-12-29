@@ -22,7 +22,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
-use crate::forward::proxy::{PLAIN_BUDGET, QUEUE_LIMIT, generates};
+use crate::forward::proxy::generates;
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
@@ -43,14 +43,12 @@ const DRAIN_BYTES: usize = 64 * 1024;
 /// 全进程最多续读一池 HTTP/1 连接，满时直接关闭，不排队。
 static DRAINS: Semaphore = Semaphore::const_new(64);
 /// 转换流里客户端这么久没收到东西，就补一个保活。
-const KEEPALIVE: Duration = Duration::from_secs(30);
+pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
 /// 一次写最多合并这么多。hyper 的写缓冲最多排 16 段。
 const BATCH: usize = 16;
 const BATCH_BYTES: usize = 64 * 1024;
 /// 上游接连两次说没有才写。hyper 在同一轮里会连着问两遍，第二遍时上游的连接任务还没轮到。
 const ASKS: u8 = 2;
-/// 转换时单个事件的上限。
-const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// 直通时没收完的事件最多扣这么多，再长就边收边发。
 const MAX_TAIL: usize = 1024 * 1024;
 
@@ -77,6 +75,8 @@ pub(crate) struct Log {
     live: Option<Live>,
     /// 已经有字节交给客户端。
     committed: bool,
+    /// 已发送网关排队响应头，但上游内容仍未交付，允许换候选。
+    pub(crate) early: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -88,7 +88,7 @@ impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
         let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
-        Log { app, record, flight, upload: None, start, live: None, committed: false, guesses: 0 }
+        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, guesses: 0 }
     }
 
     pub(crate) fn record(&mut self) -> &mut RequestRecord {
@@ -125,7 +125,7 @@ impl Log {
 
     /// 当前渠道的首字超时。
     pub(crate) fn first_timeout(&self) -> Duration {
-        Duration::from_secs(self.live.as_ref().map_or(120, |live| live.pick.channel.first_timeout.into()))
+        Duration::from_secs(self.live.as_ref().map_or(600, |live| live.pick.channel.first_timeout.into()))
     }
 
     pub(crate) fn kind(&self) -> AccountKind {
@@ -301,7 +301,7 @@ pub(crate) struct Convert {
 
 impl Convert {
     pub(crate) fn new(conversion: Conversion, fallback: Option<Converter>) -> Convert {
-        Convert { frames: Frames::new(MAX_FRAME), conversion, broken: false, fallback }
+        Convert { frames: Frames::new(usize::MAX), conversion, broken: false, fallback }
     }
 
     fn event(&mut self, kind: u8, data: &[u8], out: &mut VecDeque<Bytes>) -> Result<(), Said> {
@@ -317,12 +317,8 @@ impl Convert {
         let Convert { frames, conversion, broken, fallback } = self;
         frames.feed(chunk, |e| {
             if done.is_ok() {
-                done = if e.cut.is_empty() {
-                    let name = std::str::from_utf8(e.name).unwrap_or_default();
-                    translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces)
-                } else {
-                    Err(Said::new("attempt.event_too_large").with("mib", MAX_FRAME >> 20))
-                };
+                let name = std::str::from_utf8(e.name).unwrap_or_default();
+                done = translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces);
             }
         });
         out.extend(pieces);
@@ -393,13 +389,13 @@ pub(crate) struct Answer {
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
+    pub(crate) error_cut: bool,
     /// 还没收完的事件。扣着它，断流时客户端手里就没有半截的数据。
     tail: Vec<Bytes>,
     tail_bytes: usize,
     /// 有一个事件只交出去了一半。
     torn: bool,
-    /// 上游还在排队时就提交了：到这个时刻还没有正文就结束。
-    pub(crate) queued: Option<Instant>,
+    pub(crate) queued: bool,
     pub(crate) preamble: bool,
     in_comment: bool,
 }
@@ -414,10 +410,11 @@ impl Answer {
             tap: None,
             sse: false,
             error: Bytes::new(),
+            error_cut: false,
             tail: Vec::new(),
             tail_bytes: 0,
             torn: false,
-            queued: None,
+            queued: false,
             preamble: true,
             in_comment: false,
         }
@@ -484,7 +481,7 @@ impl Answer {
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.torn || self.tail_bytes > MAX_TAIL && self.queued.is_none() {
+        if self.torn || self.tail_bytes > MAX_TAIL && !self.queued {
             self.flush();
             self.torn = true;
         }
@@ -553,7 +550,7 @@ impl Answer {
 }
 
 /// 该协议原生的流内错误事件。绝不补假的结束。
-fn cut_event(protocol: Protocol, message: &str) -> Bytes {
+pub(crate) fn cut_event(protocol: Protocol, message: &str) -> Bytes {
     let text = match protocol {
         Protocol::Messages => format!(
             "event: error\ndata: {}\n\n",
@@ -575,6 +572,15 @@ fn cut_event(protocol: Protocol, message: &str) -> Bytes {
     text.into()
 }
 
+pub(crate) fn ping(protocol: Protocol, client: u8, opened: bool) -> Bytes {
+    Bytes::from_static(match protocol {
+        Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+        // Codex 只认事件。其他 Responses 客户端在 response.created 之前只能收注释。
+        Protocol::Responses if opened || client == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
+        _ => b": keepalive\n\n",
+    })
+}
+
 /// 提交之后的响应正文。
 pub(crate) struct Relay {
     log: Log,
@@ -594,13 +600,14 @@ pub(crate) struct Relay {
     broken: Option<io::Error>,
     /// 客户端已经拿到过正文，Responses 的流里也就有了 `response.created`。
     opened: bool,
+    shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl Relay {
     pub(crate) fn new(mut log: Log, answer: Answer) -> Relay {
         let now = Instant::now();
         log.committed = true;
-        let idle = if log.compacts().is_some() { PLAIN_BUDGET } else { log.stream_timeout() };
+        let idle = log.stream_timeout();
         let mut relay = Relay {
             log,
             answer,
@@ -614,29 +621,37 @@ impl Relay {
             timer: None,
             broken: None,
             opened: false,
+            shutdown: None,
         };
         relay.watch();
-        if relay.answer.queued.is_some() {
+        if relay.answer.queued {
             // 客户端干等到现在，马上给它第一个字节。
             relay.ping();
         }
         relay
     }
 
+    pub(crate) fn stop_on(&mut self, mut stopped: tokio::sync::watch::Receiver<bool>) {
+        self.shutdown = Some(Box::pin(async move {
+            let _closed = stopped.changed().await;
+        }));
+    }
+
     pub(crate) fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.answer.source.is_some()
+            && self.shutdown.as_mut().is_some_and(|stop| stop.as_mut().poll(cx).is_ready())
+        {
+            self.shutdown = None;
+            self.interrupt(Said::new("attempt.shutting_down"), Lost::Local);
+        }
         loop {
             if self.answer.source.is_some() && self.linger.is_some_and(|until| Instant::now() >= until) {
                 self.finish();
             }
-            if self.answer.source.is_some() && let Some(limit) = self.answer.queued {
-                let now = Instant::now();
-                if now >= limit {
-                    self.cut(Said::new("attempt.queue_timeout").with("seconds", QUEUE_LIMIT.as_secs()));
-                } else if now >= self.spoke + KEEPALIVE {
-                    self.spoke = now;
-                    self.ping();
-                    self.emit();
-                }
+            if self.answer.source.is_some() && self.answer.queued && Instant::now() >= self.spoke + KEEPALIVE {
+                self.spoke = Instant::now();
+                self.ping();
+                self.emit();
             }
             if self.emitting || self.answer.source.is_none() {
                 if let Some(chunk) = self.answer.ready.pop_front() {
@@ -688,7 +703,7 @@ impl Relay {
     fn emit(&mut self) {
         // 保活也走这里，那时最近的动静是网关自己，不能往回拨。排队时直通的注释不算数：Codex 只认事件，
         // 网关要按自己的节奏发。
-        if self.answer.queued.is_none() {
+        if !self.answer.queued {
             self.spoke = self.spoke.max(self.heard);
         }
         self.emitting = true;
@@ -700,7 +715,7 @@ impl Relay {
         self.gathered += chunk.len();
         self.log.flight.received(chunk.len());
         self.asked = 0;
-        if self.answer.queued.is_some() && self.answer.preamble {
+        if self.answer.queued && self.answer.preamble {
             self.answer.strip_comments(&mut chunk);
             if chunk.is_empty() {
                 return;
@@ -708,9 +723,6 @@ impl Relay {
         }
         if let Err(reason) = self.answer.feed(chunk) {
             return self.cut(reason);
-        }
-        if self.answer.tail_bytes > MAX_FRAME {
-            return self.cut(Said::new("attempt.reply_too_large"));
         }
         self.watch();
     }
@@ -722,8 +734,8 @@ impl Relay {
             self.opened |= tap.created();
         }
         let over = tap.ended() || tap.failed().is_some();
-        if self.answer.queued.is_some() && (tap.content() || over) {
-            self.answer.queued = None;
+        if self.answer.queued && (tap.content() || over) {
+            self.answer.queued = false;
             self.timer = None;
             if tap.content() && tap.failed().is_none() {
                 self.log.first_content();
@@ -746,11 +758,10 @@ impl Relay {
     fn wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
             // 直通流平时不补保活，排队时例外。
-            let keeping = matches!(self.answer.pipe, Pipe::Convert(_)) || self.answer.queued.is_some();
-            let queued = self.answer.queued.filter(|_| self.linger.is_none());
-            let silent = self.linger.unwrap_or(self.heard + self.idle);
-            let mut next = if keeping { silent.min(self.spoke + KEEPALIVE) } else { silent };
-            next = queued.map_or(next, |limit| next.min(limit));
+            let keeping = matches!(self.answer.pipe, Pipe::Convert(_)) || self.answer.queued;
+            let silent = self.linger.or_else(|| (!self.idle.is_zero()).then(|| self.heard + self.idle));
+            let ping = keeping.then(|| self.spoke + KEEPALIVE);
+            let Some(next) = silent.into_iter().chain(ping).min() else { return Poll::Pending };
             let timer = self.timer.get_or_insert_with(|| Box::pin(sleep_until(next)));
             if timer.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
@@ -763,9 +774,7 @@ impl Relay {
             self.timer = None;
             if self.linger.is_some() {
                 self.finish();
-            } else if queued.is_some_and(|limit| now >= limit) {
-                self.cut(Said::new("attempt.queue_timeout").with("seconds", QUEUE_LIMIT.as_secs()));
-            } else if now >= silent {
+            } else if silent.is_some_and(|at| now >= at) {
                 self.cut(Said::new("attempt.silent").with("seconds", self.idle.as_secs()));
             } else {
                 self.spoke = now;
@@ -782,14 +791,7 @@ impl Relay {
             return;
         }
         let req = &self.log.record().req;
-        let ping: &[u8] = match req.protocol {
-            Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
-            // Codex 按事件算空闲时间，注释行不算；它忽略不认识的 type，`response.created` 之前也一样。OpenAI SDK
-            // 的流助手要求第一个事件是 `response.created`，别的客户端在那之前发注释。
-            Protocol::Responses if self.opened || req.agent == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
-            _ => b": keepalive\n\n",
-        };
-        self.answer.ready.push_back(Bytes::from_static(ping));
+        self.answer.ready.push_back(ping(req.protocol, req.agent, self.opened));
     }
 
     /// 这个路径的流说完时一定有结束标记。图片、语音这类子资源各有各的结尾，不替它们下结论。
@@ -814,8 +816,8 @@ impl Relay {
         if let Err(e) = self.answer.last_event() {
             return self.cut(e);
         }
-        if let Some(error) = self.answer.tap.as_ref().and_then(|tap| tap.failed()).cloned() {
-            return self.failed_inside(&error);
+        if self.failed_inside() {
+            return;
         }
         // 只缺 `[DONE]` 的中转很多，说过停下的原因就算说完。两样都没有，客户端分不清是断了还是答完了。
         if self.answer.tap.as_ref().is_some_and(|tap| !tap.finished()) && self.marked() {
@@ -829,14 +831,18 @@ impl Relay {
     }
 
     /// 上游自己在流里报了错。原文已经给了客户端。
-    fn failed_inside(&mut self, error: &Bytes) {
+    fn failed_inside(&mut self) -> bool {
+        let Some(error) = self.answer.tap.as_ref().and_then(Tap::failed).cloned() else { return false };
+        if matches!(&self.answer.pipe, Pipe::Convert(c) if c.broken && c.fallback.is_none()) {
+            return false;
+        }
         self.answer.source = None;
         self.answer.flush();
         let op = self.log.record().req.operation;
         let decision = classify(&Seen {
-            status: rules::normalize(error),
+            status: rules::normalize(&error),
             headers: &HeaderMap::new(),
-            body: error,
+            body: &error,
             lost: None,
             op,
             kind: self.log.kind(),
@@ -848,14 +854,22 @@ impl Relay {
             sealed: false,
         });
         self.log.punish(&decision);
-        self.log.record().error_body = error.clone();
+        self.log.record().error_body = error;
         self.settle(outcome::INCOMPLETE, decision.rule, None);
+        true
     }
 
-    fn cut(&mut self, mut reason: Said) {
+    fn cut(&mut self, reason: Said) {
+        self.interrupt(reason, Lost::Committed);
+    }
+
+    fn interrupt(&mut self, mut reason: Said, lost: Lost) {
         self.answer.source = None;
         // 收到一半的事件不给客户端，否则它会和后面的错误事件拼成一条坏数据。
         self.answer.tail.clear();
+        if self.failed_inside() {
+            return;
+        }
         // 该说的都说完了，之后连接怎么断都不影响客户端。
         if self.done() {
             match self.answer.end() {
@@ -867,7 +881,7 @@ impl Relay {
             status: 0,
             headers: &HeaderMap::new(),
             body: &[],
-            lost: Some(Lost::Committed),
+            lost: Some(lost),
             op: 0,
             kind: self.log.kind(),
             now_ms: crate::now_ms(),
@@ -980,7 +994,7 @@ fn drain(mut body: Incoming, until: Instant) {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        if self.answer.source.is_none() {
+        if self.answer.source.is_none() || self.failed_inside() {
             return;
         }
         if self.done() {

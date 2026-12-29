@@ -345,7 +345,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         reported_model: reported_model.to_owned(),
         model_mismatch,
         status: p.status,
-        attempts: u8::try_from(p.tries.len()).unwrap_or(u8::MAX),
+        attempts: p.tries.len() as u32,
         stream: p.stream,
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
         gw_us: p.gw_us,
@@ -588,6 +588,8 @@ impl<'a> Inserts<'a> {
         for (seq, req, res, stream) in
             client.into_iter().chain(p.tries.iter().map(|t| (t.seq, &t.req_headers, &t.res_headers, &t.stream_headers)))
         {
+            // 库版本 7 的 headers 键只留 8 位序号，后续尝试仅省略头，明细和费用照存。
+            let Ok(seq) = u8::try_from(seq) else { continue };
             if req.is_empty() && res.is_empty() && stream.is_empty() {
                 continue;
             }

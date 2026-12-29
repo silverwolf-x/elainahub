@@ -9,10 +9,11 @@ import { RING, WASH } from "../ui/tokens";
 import { STRATEGY } from "./channels/cells";
 import { Access } from "./settings/Access";
 import { act, ask, follow, load, phone, problem, put, restarting, save, state, update } from "./settings/api";
-import { Amounts, Either, Flag, Names, Row, Typed } from "./settings/Row";
+import { Amounts, Either, Flag, Names, Row, timeoutLabel, timeouts, Typed } from "./settings/Row";
 import { Storage } from "./settings/Storage";
 
-const seconds = (n: number) => t("settings.seconds", { n });
+const unlimited = (unit: (n: number) => string) => (n: number) => n ? unit(n) : t("channels.unlimited");
+const mib = unlimited((n) => n + " MiB");
 /** 0 是关闭。 */
 const orOff = (unit: (n: number) => string) => (n: number) => (n ? unit(n) : t("settings.turned_off"));
 
@@ -56,15 +57,17 @@ const Forward = () => (
   <>
     <Card title={t("settings.picking")} flush>
       <Row title={t("settings.default_strategy")} note={t("settings.default_strategy_note")}>
-        <Select class="w-32" label={t("settings.default_strategy")} value={state()!.strategy} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) void put("/server/strategy", value, state()!.strategy, t("settings.default_strategy")); }} />
+        <Select class="w-40" label={t("settings.default_strategy")} value={state()!.strategy} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) void put("/server/strategy", value, state()!.strategy, t("settings.default_strategy")); }} />
       </Row>
       <Flag path="/server/sticky" value={state()!.sticky} title={t("settings.default_sticky")} note={t("settings.default_sticky_note")} />
-      <Amounts path="/server/sticky_minutes" value={state()!.sticky_minutes} title={t("settings.sticky")} note={t("settings.sticky_note")} options={[0, 15, 30, 60, 240, 1440]} unit={orOff((n) => t("settings.minutes", { n }))} />
-      <Amounts path="/server/quota_percent" value={state()!.quota_percent} title={t("settings.quota_limit")} note={t("settings.quota_limit_note")} options={[0, 80, 90, 95, 100]} unit={orOff((n) => n + "%")} />
+      <Amounts path="/server/sticky_minutes" value={state()!.sticky_minutes} title={t("settings.sticky")} note={t("settings.sticky_note")} max={1440} options={[0, 15, 30, 60, 240, 1440]} unit={orOff((n) => t("settings.minutes", { n }))} />
+      <Amounts path="/server/quota_percent" value={state()!.quota_percent} title={t("settings.quota_limit")} note={t("settings.quota_limit_note")} max={100} options={[0, 80, 90, 95, 100]} unit={orOff((n) => n + "%")} />
+      <Amounts path="/server/wait_timeout" value={state()!.wait_timeout} title={t("settings.wait_timeout")} note={t("settings.wait_timeout_note")} options={[0, 5, 30, 60, 120]} unit={unlimited((n) => t("settings.seconds", { n }))} />
     </Card>
     <Card title={t("settings.failing")} flush>
-      <Amounts path="/server/max_tries" value={state()!.max_tries} title={t("settings.max_tries")} note={t("settings.max_tries_note")} options={[1, 2, 3, 4, 6, 10]} unit={String} />
-      <Amounts path="/server/first_timeout" value={state()!.first_timeout} title={t("settings.first_timeout")} note={t("settings.first_timeout_note")} options={[30, 60, 120, 240]} unit={seconds} />
+      <Amounts path="/server/max_tries" value={state()!.max_tries} title={t("settings.max_tries")} note={t("settings.max_tries_note")} options={[0, 1, 2, 4, 10]} unit={unlimited((n) => t("settings.attempts_n", { n }))} />
+      <Amounts path="/server/first_timeout" value={state()!.first_timeout} title={t("settings.first_timeout")} note={t("settings.first_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
+      <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={timeouts.stream_timeout} unit={timeoutLabel} />
       <Flag path="/server/retry_empty" value={state()!.retry_empty} title={t("settings.retry_empty")} note={t("settings.retry_empty_note")} />
       <Flag path="/server/replay_unknown" value={state()!.replay_unknown} title={t("settings.replay")} note={t("settings.replay_note")} />
     </Card>
@@ -144,7 +147,8 @@ function Advanced() {
     <>
       <Card flush>
         <Names path="/server/allowed_hosts" value={state()!.allowed_hosts} title={t("settings.hosts")} note={t("settings.hosts_note")} placeholder="192.168.1.5" />
-        <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={[60, 180, 300, 600, 900]} unit={seconds} />
+        <Amounts path="/server/max_body_mb" value={state()!.max_body_mb} title={t("settings.max_body_mb")} note={t("settings.max_body_mb_note")} options={[0, 64, 128, 256]} unit={mib} />
+        <Amounts path="/server/max_total_body_mb" value={state()!.max_total_body_mb} title={t("settings.max_total_body_mb")} note={t("settings.max_total_body_mb_note")} options={[0, 128, 256, 512, 1024]} unit={mib} />
       </Card>
       <Card title={t("settings.part_headers")} flush>
         <Flag path="/headers/enabled" value={now().enabled} title={t("settings.headers_on")} />

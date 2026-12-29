@@ -1,5 +1,5 @@
 //! 客户端请求体。整个收完、边收边扫一遍，然后才选路和发送；收到的块按引用计数保留到提交，换候选时重放。
-//! 时间 O(请求体)，不拷贝；一个请求最多保留 MAX_BODY 字节，全进程最多 MAX_KEPT 字节。
+//! 时间和空间 O(请求体)。只有设置合计上限才按 FIFO 预留额度。
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
@@ -20,37 +20,53 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::forward::scan::Scan;
 use crate::said::Said;
 
-pub const MAX_BODY: u64 = 64 * 1024 * 1024;
-/// 全进程留着等重放的请求体，合起来最多这么多。
-const MAX_KEPT: u64 = 128 * 1024 * 1024;
+/// 仅用于拒收后的后台续读。
+const DRAIN_BYTES: u64 = 64 * 1024 * 1024;
 /// 超过它的请求体，换到另一个任务里归还内存。
 const LARGE: u64 = 64 * 1024;
 /// 收正文时这么久一块都没来就放弃，占着的额度还回去。和 sub2api 的默认值一样。
 const IDLE: Duration = Duration::from_secs(120);
 const LINGER: Duration = Duration::from_secs(2);
 static DRAINS: Semaphore = Semaphore::const_new(64);
-
 static KEPT: AtomicU64 = AtomicU64::new(0);
+static ADMIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// 占着的一份额度。不管请求怎么结束，丢掉它就归还。
 #[derive(Default)]
 struct Share(u64);
 
 impl Share {
-    /// 再占 `bytes` 字节。返回 false 表示全进程的额度不够了，什么都没占。
-    fn grow(&mut self, bytes: u64) -> bool {
-        let fits = |kept: u64| kept.checked_add(bytes).filter(|kept| *kept <= MAX_KEPT);
-        let taken = KEPT.try_update(Relaxed, Relaxed, fits).is_ok();
-        self.0 += if taken { bytes } else { 0 };
-        taken
+    async fn reserve(&mut self, bytes: u64, limit: u64) {
+        loop {
+            if KEPT.try_update(Relaxed, Relaxed, |used| {
+                used.checked_add(bytes).filter(|&n| n <= limit)
+            }).is_ok() {
+                self.0 += bytes;
+                return;
+            }
+            FREED.notified().await;
+        }
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
-        KEPT.fetch_sub(self.0, Relaxed);
+        if self.0 != 0 {
+            KEPT.fetch_sub(self.0, Relaxed);
+            FREED.notify_one();
+        }
     }
 }
+
+/// 仅累计真正等待的时间，客户端上传和上游执行不消耗排队时间。
+pub(crate) async fn wait<T>(left: &mut Option<Duration>, work: impl Future<Output = T>) -> Option<T> {
+    let Some(budget) = left else { return Some(work.await) };
+    let start = Instant::now();
+    let result = timeout(*budget, work).await;
+    *budget = budget.saturating_sub(start.elapsed());
+    result.ok()
+}
+
 
 /// 客户端没有把一个能用的请求体发完：该回的状态码和原因。
 #[derive(Clone, Debug)]
@@ -62,13 +78,13 @@ pub(crate) struct Unread {
 }
 
 impl Unread {
-    fn too_large() -> Unread {
-        let reason = Said::new("attempt.body_too_large").with("mib", MAX_BODY >> 20);
+    fn too_large(limit: u64) -> Unread {
+        let reason = Said::new("attempt.body_too_large").with("mib", limit >> 20);
         Unread { status: StatusCode::PAYLOAD_TOO_LARGE, reason, gone: false }
     }
 
-    fn busy() -> Unread {
-        let reason = Said::new("attempt.bodies_too_large").with("mib", MAX_KEPT >> 20);
+    fn busy(limit: u64) -> Unread {
+        let reason = Said::new("attempt.bodies_too_large").with("mib", limit >> 20);
         Unread { status: StatusCode::TOO_MANY_REQUESTS, reason, gone: false }
     }
 
@@ -106,9 +122,9 @@ fn drain(mut source: Incoming) {
             match timeout_at(until, source.frame()).await {
                 Ok(Some(Ok(frame))) => {
                     dropped += frame.data_ref().map_or(0, |d| d.len() as u64);
-                    if dropped >= MAX_BODY {
+                    if dropped >= DRAIN_BYTES {
                         if !source.is_end_stream() {
-                            log::warn!("请求体续读达到 {MAX_BODY} 字节，放弃复用");
+                            log::warn!("请求体续读达到 {DRAIN_BYTES} 字节，放弃复用");
                         }
                         return;
                     }
@@ -133,35 +149,47 @@ pub(crate) struct Upload {
 }
 
 impl Upload {
-    /// 收完整个请求体，最晚到 `until`。出错时也交回已经收到的部分，记录插件要它。时间 O(请求体)。
-    pub(crate) async fn read(mut source: Incoming, scan: Scan, until: Instant) -> (Upload, Result<(), Unread>) {
+    pub(crate) async fn read(
+        mut source: Incoming, scan: Scan, config: &crate::config::Config, left: &mut Option<Duration>,
+    ) -> (Upload, Result<(), Unread>) {
         let mut upload = Upload { kept: Mutex::default(), size: 0, scan };
-        let received = timeout_at(until, upload.receive(&mut source)).await.unwrap_or_else(|_| Err(Unread::slow()));
+        let received = upload.receive(&mut source, config, left).await;
         if received.as_ref().is_err_and(|unread| !unread.gone) {
             drain(source);
         }
         (upload, received)
     }
 
-    async fn receive(&mut self, source: &mut Incoming) -> Result<(), Unread> {
-        // 长度已知的一开始就占满，未知的收一块占一块。
+    async fn receive(&mut self, source: &mut Incoming, config: &crate::config::Config, left: &mut Option<Duration>) -> Result<(), Unread> {
         let total = source.size_hint().exact();
-        let (chunks, share) = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
-        match total {
-            Some(n) if n > MAX_BODY => return Err(Unread::too_large()),
-            Some(n) if !share.grow(n) => return Err(Unread::busy()),
-            _ => {}
+        let pool = u64::from(config.max_total_body_mb) << 20;
+        let max = [pool, u64::from(config.max_body_mb) << 20].into_iter().filter(|&n| n != 0).min().unwrap_or(u64::MAX);
+        if total.is_some_and(|n| n > max) {
+            return Err(Unread::too_large(max));
         }
+        let (chunks, share) = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // 已知长度一次预留。分块上传独占增长权，防止多个半份正文互等。
+        let _growing = if pool == 0 || total == Some(0) {
+            None
+        } else {
+            let turn = wait(left, ADMIT.lock()).await.ok_or_else(|| Unread::busy(pool))?;
+            if let Some(n) = total {
+                wait(left, share.reserve(n, pool)).await.ok_or_else(|| Unread::busy(pool))?;
+                None
+            } else {
+                Some(turn)
+            }
+        };
         loop {
             let Some(frame) = timeout(IDLE, source.frame()).await.map_err(|_| Unread::slow())? else { break };
             let frame = frame.map_err(|e| Unread::gone(unreadable(&e)))?;
             let Ok(chunk) = frame.into_data() else { continue };
             self.size += chunk.len() as u64;
-            if self.size > MAX_BODY {
-                return Err(Unread::too_large());
+            if self.size > max {
+                return Err(Unread::too_large(max));
             }
-            if total.is_none() && !share.grow(chunk.len() as u64) {
-                return Err(Unread::busy());
+            if total.is_none() && pool != 0 {
+                wait(left, share.reserve(chunk.len() as u64, pool)).await.ok_or_else(|| Unread::busy(pool))?;
             }
             self.scan.feed(&chunk).map_err(|reason| Unread::bad(Said::new(reason)))?;
             chunks.push(chunk);

@@ -28,7 +28,7 @@ pub enum Lost {
     Committed,
     /// 没连上，请求没有发出。
     Connect,
-    /// 复用的旧连接断开，一个响应字节都没收到。
+    /// 复用的旧连接断开，本次请求没有写出任何字节。
     Reused,
     /// 流式请求迟迟没有首个事件。
     FirstEvent,

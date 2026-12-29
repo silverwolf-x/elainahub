@@ -1,9 +1,8 @@
 //! 转发：选候选、发送、判定、换人，直到提交。规则见 docs/architecture.md 9.2、10.5、10.6。
-//! 请求体边收边发：找到 `model` 就选候选并开始发送。时间 O(请求体 + 尝试次数 × 候选数)，不查数据库。
+//! 收完正文再选路。时间 O(正文 + 尝试次数 × 候选数)，空间 O(正文 + 候选数 + 缓冲回复)。
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
-use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use hyper::body::Incoming;
 use hyper::header::{
     ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
 };
-use hyper::http::Extensions;
+use hyper_util::client::legacy::connect::capture_connection;
 use hyper::http::response::Parts;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use memchr::memmem;
@@ -27,14 +26,14 @@ use crate::forward::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
     wire_headers,
 };
-use crate::forward::relay::{Answer, Convert, Log, Pipe, Relay, Source};
+use crate::forward::relay::{self, Answer, Convert, Log, Pipe, Relay, Source};
 use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
 use crate::forward::upload::{SendBody, Unread, Upload};
-use crate::forward::upstream::{HttpClient, explain, first_proxy, reused};
+use crate::forward::upstream::{HttpClient, explain, first_proxy, unwritten};
 use crate::forward::{compact, ws};
 use crate::plugins::Opening;
-use crate::routing::route::{CLOSED, MAX_TRIES, Pick, Route, bare};
+use crate::routing::route::{CLOSED, Pick, Queue, Route, Tried, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
 use crate::server::{Body, coded_reply, json_reply};
@@ -45,16 +44,20 @@ use crate::{App, Snapshot, admin, now_ms};
 
 /// 大正文同步解析和转换会占用异步工作线程。沿用 256 KiB 调度门槛，实际开销还取决于节点数和转义密度。
 const BLOCKING_BODY: usize = 256 * 1024;
-/// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
-const STREAM_BUDGET: Duration = Duration::from_secs(240);
-/// 压缩请求也用它：上游要先读完整段对话，很久才出第一个字。
-pub(crate) const PLAIN_BUDGET: Duration = Duration::from_secs(600);
+fn deadline(start: Instant, timeout: Duration) -> Option<Instant> {
+    (!timeout.is_zero()).then(|| start + timeout)
+}
+
+async fn before<T>(end: Option<Instant>, work: impl Future<Output = T>) -> Result<T, tokio::time::error::Elapsed> {
+    match end {
+        Some(at) => timeout_at(at, work).await,
+        None => Ok(work.await),
+    }
+}
+
 /// DeepSeek 忙时先回 200，之后只发 `: keep-alive` 排队。首条完整注释后满这么久就提交，
 /// 客户端先拿到回复头和保活。取 60 秒：在此之前上游失败仍由网关换账号，又远小于客户端 300 秒的空闲超时。
 const QUEUE_COMMIT: Duration = Duration::from_secs(60);
-/// 排队提交以后，从发给上游算起这么久还没有正文就结束。取 10 分钟：DeepSeek 限流页写明这么久没开始推理，
-/// 服务器就关连接。<https://api-docs.deepseek.com/quick_start/rate_limit>
-pub(crate) const QUEUE_LIMIT: Duration = Duration::from_secs(600);
 /// 非流式正文收到这么多还没完，就不再等，直接提交。
 const MAX_WHOLE: usize = 32 * 1024 * 1024;
 /// 上游错误正文读这么多就够判定了，剩下的边收边交给客户端。
@@ -64,13 +67,14 @@ const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
 /// 跨请求共用的转发状态。
 pub(crate) struct Engine {
     pub(crate) app: Arc<App>,
+    stopped: tokio::sync::watch::Receiver<bool>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
 }
 
 impl Engine {
-    pub(crate) fn new(app: Arc<App>) -> Engine {
-        Engine { app, no_compact: Mutex::default() }
+    pub(crate) fn new(app: Arc<App>, stopped: tokio::sync::watch::Receiver<bool>) -> Engine {
+        Engine { app, stopped, no_compact: Mutex::default() }
     }
 }
 
@@ -163,7 +167,14 @@ pub(crate) async fn forward(
     }
     // 整个收完再选路：是不是流式、会话、强度、层级、是不是压缩，一开始就都看得准。
     clock.pause();
-    let (upload, received) = Upload::read(body, Scan::new(protocol == Protocol::Gemini), start + PLAIN_BUDGET).await;
+    let seconds = snapshot.config.wait_timeout;
+    let mut left = (seconds != 0).then(|| Duration::from_secs(seconds.into()));
+    let mut stop = engine.stopped.clone();
+    let (upload, received) = tokio::select! {
+        biased;
+        _ = stop.changed() => return shutting_down(log),
+        result = Upload::read(body, Scan::new(protocol == Protocol::Gemini), &snapshot.config, &mut left) => result,
+    };
     clock.resume();
     let upload = Arc::new(upload);
     log.upload = Some(upload.clone());
@@ -223,10 +234,17 @@ pub(crate) async fn forward(
         return reject(log, StatusCode::NOT_FOUND, message);
     };
     let generates = generates(&req.path);
+    let mut queue = Queue::default();
+    if req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
+        && !req.headers.contains_key(hyper::header::UPGRADE)
+        && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"))
+    {
+        queue.commit_after = Some(QUEUE_COMMIT);
+    }
     let flow = Flow {
-        engine,
-        snapshot,
-        route,
+        engine: engine.clone(),
+        snapshot: snapshot.clone(),
+        queue,
         upload,
         protocol,
         method,
@@ -236,16 +254,15 @@ pub(crate) async fn forward(
         generates,
         log,
         clock,
-        tried: Vec::with_capacity(MAX_TRIES),
+        tried: Tried::default(),
         sent: 0,
         sent_at: start,
-        // 各种总时限从收完正文算起，客户端传得慢不占重试的时间。
-        begin: Instant::now(),
         first: None,
         unknown: !snapshot.config.replay_unknown,
+        reconnected: false,
         renewed: false,
         version: 0,
-        waited: false,
+        left,
         stripped: None,
         uncached: false,
         auto_cache: false,
@@ -258,7 +275,7 @@ pub(crate) async fn forward(
         error: None,
         lost: None,
     };
-    flow.run().await
+    flow.run(route).await
 }
 
 /// 记下正文说明了什么。
@@ -329,7 +346,10 @@ fn only_off(snapshot: &Snapshot, model: &str) -> bool {
     holders.peek().is_some() && holders.all(|c| !c.enabled)
 }
 
-/// 网关自己拒绝这个请求。
+fn shutting_down(log: Log) -> Response<Body> {
+    reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down"))
+}
+
 fn reject(log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
     refused(log, status, say, None, None)
 }
@@ -347,13 +367,18 @@ fn refused(
     let say = say.into();
     let message = say.text(&log.language());
     let mut message = log.masked(message);
+    let early = log.early;
     let record = log.record();
     if let Some(marker) = marker.filter(|_| record.req.protocol == Protocol::Messages) {
         message = format!("capability_rejected: {marker} {message}");
     }
-    record.status = status.as_u16();
     record.outcome = outcome::ERROR;
     record.error = Some(say);
+    if early {
+        let event = relay::cut_event(record.req.protocol, &message);
+        return crate::server::reply(StatusCode::OK, "text/event-stream", event);
+    }
+    record.status = status.as_u16();
     let response = coded_reply(record.req.protocol, status, &message, code);
     record.res_headers.clone_from(response.headers());
     response
@@ -362,6 +387,7 @@ fn refused(
 /// OpenAI 的写法：客户端认这个 `code`，收到后去掉 `previous_response_id` 重发全部内容。
 fn no_continuation(log: Log) -> Response<Body> {
     let say = Said::new("attempt.no_continuation");
+    if log.early { return reject(log, StatusCode::BAD_REQUEST, say) }
     let message = say.text(&log.language());
     let mut response = reject(log, StatusCode::BAD_REQUEST, say);
     let error = serde_json::json!({"message": message, "type": "invalid_request_error",
@@ -398,6 +424,7 @@ const REPLAY: &str = "attempt.replay";
 
 enum Step {
     Next,
+    Exclude(u32, Next),
     /// 同一个候选再来一次，以及为什么。
     Same(Pick, &'static str),
     /// 不再试了，交付手上最好的结果。
@@ -441,10 +468,10 @@ enum Held {
     Lost(Lost, Said),
 }
 
-struct Flow<'a> {
-    engine: &'a Arc<Engine>,
-    snapshot: &'a Snapshot,
-    route: &'a Route,
+struct Flow {
+    engine: Arc<Engine>,
+    snapshot: Arc<Snapshot>,
+    queue: Queue,
     upload: Arc<Upload>,
     protocol: Protocol,
     method: Method,
@@ -456,17 +483,16 @@ struct Flow<'a> {
     log: Log,
     clock: Clock,
     /// 这一轮不再选的账号。
-    tried: Vec<u32>,
-    sent: usize,
+    tried: Tried,
+    sent: u32,
     sent_at: Instant,
-    /// 正文收完的时刻。
-    begin: Instant,
     first: Option<u32>,
     /// “结果未知”的那一次重放已经用掉，或者用户关掉了它。
     unknown: bool,
+    reconnected: bool,
     renewed: bool,
     version: u32,
-    waited: bool,
+    left: Option<Duration>,
     /// 被拒后改过、用来重试的正文：剥掉了加密推理，或者补了空的 thinking 块。
     stripped: Option<Bytes>,
     /// 上游不认自动缓存的顶层字段，重试和之后的尝试都不写。
@@ -489,26 +515,70 @@ struct Flow<'a> {
     lost: Option<(StatusCode, Said)>,
 }
 
-impl Flow<'_> {
-    async fn run(mut self) -> Response<Body> {
+impl Flow {
+    /// 到提交点才装箱。原票据和剩余等待时间随 Flow 进入响应体，客户端取消即一起释放。
+    fn queued(mut self) -> Response<Body> {
+        self.log.early = true;
+        self.empty = self.empty.filter(|answer| answer.sse);
+        let record = self.log.record();
+        record.status = 200;
+        let ping = relay::ping(self.protocol, record.req.agent, false);
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        headers.insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        record.res_headers.clone_from(&headers);
+        let task = async move {
+            let snapshot = self.snapshot.clone();
+            let route = if self.found.is_some() {
+                snapshot.routes.find(self.protocol, &self.log.record().req.model)
+            } else {
+                snapshot.routes.any(self.protocol)
+            };
+            let route = route.expect("same request and immutable route snapshot");
+            self.run(route).await.into_body()
+        };
+        let mut response = Response::new(Body::waiting(ping, task));
+        *response.headers_mut() = headers;
+        response
+    }
+
+    async fn run(mut self, route: &Route) -> Response<Body> {
         let mut same: Option<(Pick, &'static str)> = None;
         let mut until = 0;
-        while self.sent < self.snapshot.config.max_tries && Instant::now() < self.deadline() {
+        while self.snapshot.config.max_tries == 0 || self.sent < self.snapshot.config.max_tries {
             let (pick, why) = match same.take() {
                 Some(again) => again,
-                None => match self.choose().await {
-                    Ok(pick) => {
+                None => match self.choose(route).await {
+                    None => return self.queued(),
+                    Some(Ok(pick)) => {
                         let why = pick.why;
                         (pick, why)
                     }
-                    Err(earliest) => {
+                    Some(Err(earliest)) => {
+                        if self.engine.stopped.has_changed().unwrap_or(true) {
+                            return shutting_down(self.log);
+                        }
                         until = earliest;
                         break;
                     }
                 },
             };
-            match self.attempt(pick, why).await {
+            let step = if self.log.early {
+                let mut stopped = self.engine.stopped.clone();
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed() => {
+                        self.log.end(outcome::ERROR, 1);
+                        return shutting_down(self.log);
+                    }
+                    step = self.attempt(pick, why) => step,
+                }
+            } else {
+                self.attempt(pick, why).await
+            };
+            match step {
                 Step::Next => {}
+                Step::Exclude(slot, next) => route.exclude(slot, next, &mut self.tried),
                 Step::Same(pick, why) => same = Some((pick, why)),
                 Step::Stop => break,
                 Step::Deliver(answer, outcome) => return self.deliver(*answer, outcome),
@@ -517,31 +587,33 @@ impl Flow<'_> {
                 Step::NoContinuation => return no_continuation(self.log),
             }
         }
-        self.give_up(until)
+        self.give_up(route, until)
     }
 
     fn streaming(&mut self) -> bool {
         self.log.record().req.stream
     }
 
-    fn deadline(&mut self) -> Instant {
-        let short = self.streaming() && self.log.compacts().is_none();
-        self.begin + if short { STREAM_BUDGET } else { PLAIN_BUDGET }
-    }
-
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
-    async fn choose(&mut self) -> Result<Pick, i64> {
+    async fn choose(&mut self, route: &Route) -> Option<Result<Pick, i64>> {
         self.clock.pause();
         let RequestRecord { req, skipped, .. } = self.log.record();
-        let picked = self.route.pick(req, &self.tried, &self.snapshot.plugins, skipped, &mut self.waited).await;
+        let mut stop = self.engine.stopped.clone();
+        let picking = route.pick(req, &self.tried, &self.snapshot.plugins, skipped, self.left, &mut self.queue);
+        let picked = tokio::select! {
+            biased;
+            _ = stop.changed() => Some(Err(0)),
+            result = crate::forward::upload::wait(&mut self.left, picking) => result.unwrap_or(Some(Err(0))),
+        };
+        if picked.is_some() {
+            self.queue.finish();
+        }
         self.clock.resume();
         picked
     }
 
     async fn attempt(&mut self, pick: Pick, why: &'static str) -> Step {
         self.auto_cache = false;
-        let engine = self.engine;
-        let app = &engine.app;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         let target = pick.protocol;
@@ -554,12 +626,10 @@ impl Flow<'_> {
             && (target != self.protocol || req.agent != agent::CODEX))
             .then(|| discover::preset("codex").map(|p| &p.forced))
             .flatten();
-        if !self.tried.contains(&pick.slot) {
-            self.tried.push(pick.slot);
-        }
+        self.tried.insert(pick.slot);
 
         let record = self.log.record();
-        let seq = u8::try_from(record.tries.len() + 1).unwrap_or(u8::MAX);
+        let seq = record.tries.len() as u32 + 1;
         let req = &record.req;
         let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
         let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
@@ -611,7 +681,7 @@ impl Flow<'_> {
             && self.log.record().req.operation == operation::COMPACT
             && (account.kind != AccountKind::ApiKey
                 || self.missing.as_ref() == Some(&prefix)
-                || engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).contains(&prefix));
+                || self.engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).contains(&prefix));
         if self.rewritten {
             headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         }
@@ -632,6 +702,7 @@ impl Flow<'_> {
             path.push_str(&self.query);
         }
 
+        let app = &self.engine.app;
         match app.pool.auth(&account).await {
             Ok(auth) => {
                 self.version = auth.version;
@@ -678,7 +749,7 @@ impl Flow<'_> {
             Ok((client, request)) => {
                 self.clock.pause();
                 let sent = match if socket {
-                    let (snapshot, own) = (self.snapshot, account.config());
+                    let (snapshot, own) = (self.snapshot.clone(), account.config());
                     let proxy = first_proxy(&own.proxy, &channel.proxy, &snapshot.config.proxy);
                     self.socket(&client, account.id, proxy, &url, request).await
                 } else {
@@ -689,7 +760,7 @@ impl Flow<'_> {
                         self.log.end(outcome::ERROR, 1);
                         return Step::NoContinuation;
                     }
-                    Ok(Sent::Http(request)) => self.response(client.request(request)).await.map(Sent::Answered),
+                    Ok(Sent::Http(request)) => self.response(&client, request).await.map(Sent::Answered),
                     other => other,
                 };
                 self.clock.resume();
@@ -699,7 +770,6 @@ impl Flow<'_> {
         let (head, source) = match sent {
             Ok(Sent::Socket(head, live)) => (*head, Source::Socket(live)),
             Ok(Sent::Answered(response)) => {
-                reused(response.extensions());
                 let (head, body) = response.into_parts();
                 (head, Source::Http(body))
             }
@@ -797,10 +867,15 @@ impl Flow<'_> {
             };
             let delta = message.delta;
             let mut live = ws::Live::new(pool.clone(), key, conn, message).map_err(failed)?;
-            match live.send(reused).await {
+            let end = deadline(self.sent_at, self.log.first_timeout());
+            match before(end, live.send(reused)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
                 Ok(true) => {}
                 // 旧连接已经坏了，什么都没写，换新连接发一次。
-                Ok(false) => continue,
+                Ok(false) if reused => continue,
+                Ok(false) => {
+                    self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, "no bytes written".into());
+                    return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+                }
                 // 写到一半或超时：上游可能已经收到，不换账号重发。
                 Err(e) => {
                     self.unknown = true;
@@ -811,8 +886,7 @@ impl Flow<'_> {
             this.upstream_ws = true;
             this.ws_conn = live.id();
             // 等第一条消息的期限和 `hold` 等首个事件的一样。
-            let deadline = (self.sent_at + self.log.first_timeout()).min(self.begin + STREAM_BUDGET);
-            let got = timeout_at(deadline, live.first(delta)).await;
+            let got = before(end, live.first(delta)).await;
             match got {
                 Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
                 Ok(Err(e)) => {
@@ -880,33 +954,26 @@ impl Flow<'_> {
     /// 等响应头。
     async fn response(
         &mut self,
-        sending: impl Future<Output = Result<Response<Incoming>, hyper_util::client::legacy::Error>>,
+        client: &HttpClient,
+        mut request: Request<SendBody>,
     ) -> Result<Response<Incoming>, (Lost, Said)> {
-        let mut sending = pin!(sending);
         let sent = self.sent_at;
-        let soon = (sent + self.log.first_timeout()).min(self.begin + STREAM_BUDGET);
-        let mut result = timeout_at(soon, &mut sending).await;
-        // 非流式和压缩等得更久。
-        if result.is_err() && (!self.streaming() || self.log.compacts().is_some()) {
-            result = timeout_at(self.begin + PLAIN_BUDGET, &mut sending).await;
-        }
-        match result {
+        let capture = capture_connection(&mut request);
+        match before(deadline(sent, self.log.first_timeout()), client.request(request)).await {
             Ok(Ok(response)) => Ok(response),
             Err(_) => {
                 let lost = if self.streaming() { Lost::FirstEvent } else { Lost::Timeout };
                 Err((lost, Said::new("attempt.no_reply").with("seconds", sent.elapsed().as_secs())))
             }
             Ok(Err(e)) => {
-                let mut connection = Extensions::new();
-                if let Some(info) = e.connect_info() {
-                    info.get_extras(&mut connection);
-                }
                 let lost = if e.is_connect() {
                     Lost::Connect
-                } else if reused(&connection) {
-                    Lost::Reused
                 } else {
-                    Lost::Timeout
+                    match unwritten(&capture) {
+                        Some(true) if !self.reconnected => Lost::Reused,
+                        Some(_) => Lost::Connect,
+                        None => Lost::Timeout,
+                    }
                 };
                 Err((lost, Said::new("attempt.connect_failed").with("why", explain(&e))))
             }
@@ -954,8 +1021,11 @@ impl Flow<'_> {
         self.clock.resume();
         match held {
             Held::Refused(message) => self.refuse(message),
+            Held::Commit | Held::Good | Held::Empty if self.log.early && !answer.sse => {
+                self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::rule(60)).await
+            }
             Held::Commit => {
-                if answer.queued.is_none() {
+                if !answer.queued {
                     self.log.succeed(&answer.head.headers);
                 }
                 self.log.this().partial = answer.tap.is_none();
@@ -1022,6 +1092,7 @@ impl Flow<'_> {
                 if let Some(tap) = answer.tap.take() {
                     self.log.keep(tap.into_events());
                 }
+                drop(answer);
                 self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await
             }
         }
@@ -1033,7 +1104,7 @@ impl Flow<'_> {
         if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
-                Pipe::Direct if !self.rewritten && !self.collect => Held::Commit,
+                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect => Held::Commit,
                 _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed")),
             };
         }
@@ -1051,26 +1122,21 @@ impl Flow<'_> {
         let may_queue = !self.collect && !self.rewritten && self.log.compacts().is_none() && self.streaming();
         loop {
             let sse = answer.sse;
-            let patient = !sse || self.collect || self.log.compacts().is_some();
-            let mut deadline = self.begin + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
-            if let Some(since) = waiting {
-                deadline = deadline.min(since + QUEUE_COMMIT);
-                // timeout_at 不会抢占一直就绪的流。
-                if Instant::now() >= deadline {
-                    answer.queued = Some(self.sent_at + QUEUE_LIMIT);
-                    return Held::Commit;
-                }
-            }
+            let commit = waiting.map(|since: Instant| since + QUEUE_COMMIT);
             let patience = match heard {
-                _ if patient => deadline,
-                None => self.sent_at + self.log.first_timeout(),
-                Some(last) => last + self.log.stream_timeout(),
+                None => deadline(self.sent_at, self.log.first_timeout()),
+                Some(last) => deadline(last, self.log.stream_timeout()),
             };
             let Some(source) = &mut answer.source else { return self.judge(answer) };
-            let frame = match timeout_at(patience.min(deadline), source.frame()).await {
+            let end = patience.into_iter().chain(commit).min();
+            if commit.is_some_and(|at| Instant::now() >= at) {
+                answer.queued = true;
+                return Held::Commit;
+            }
+            let frame = match before(end, source.frame()).await {
                 Ok(frame) => frame,
-                Err(_) if sse && !self.rewritten && !self.collect && heard.is_some() && Instant::now() >= deadline => {
-                    answer.queued = waiting.map(|_| self.sent_at + QUEUE_LIMIT);
+                Err(_) if end == commit => {
+                    answer.queued = true;
                     return Held::Commit;
                 }
                 Err(_) if sse && heard.is_none() => {
@@ -1130,7 +1196,7 @@ impl Flow<'_> {
             if may_queue && answer.sse && answer.preamble {
                 let comment = answer.strip_comments(&mut chunk);
                 if chunk.is_empty() {
-                    if comment && waiting.is_none() {
+                    if !self.log.early && comment && waiting.is_none() {
                         waiting = heard;
                     }
                     continue;
@@ -1149,14 +1215,11 @@ impl Flow<'_> {
                 self.log.first_content();
                 answer.ready.push_back(chunk);
             }
-            if total > MAX_WHOLE {
-                if !answer.sse && matches!(answer.pipe, Pipe::Direct) {
+            if total > MAX_WHOLE && matches!(answer.pipe, Pipe::Direct) && !self.rewritten && !self.collect {
+                if !answer.sse {
                     self.engine.app.notices.raise("warn", "usage_unknown", Said::new("notice.usage_unknown"));
                 }
-                return match answer.pipe {
-                    Pipe::Direct if !self.rewritten && !self.collect => Held::Commit,
-                    _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_too_large")),
-                };
+                return Held::Commit;
             }
         }
     }
@@ -1291,6 +1354,10 @@ impl Flow<'_> {
     /// 这次尝试没有成。定下编号、冷却和下一步。
     async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, mut message: Said) -> Step {
         let mut decision = classify(&seen);
+        if decision.next == Next::UnknownOnce && self.unknown {
+            self.empty = None;
+            self.error = None;
+        }
         if seen.remote && decision.next == Next::UnknownOnce {
             // 换账号就丢了缓存，所以在原来的账号上重发。
             decision.next = Next::SameOnce;
@@ -1317,7 +1384,7 @@ impl Flow<'_> {
             // 报 400：Codex 见到 404 和 5xx 会自己重试。
             let status = StatusCode::BAD_REQUEST;
             let message = Said::new("attempt.cannot_compact").with("channel", pick.channel.name.as_str());
-            if self.rewritten || self.log.record().req.operation != operation::COMPACT {
+            if self.missing.is_some() || self.rewritten || self.log.record().req.operation != operation::COMPACT {
                 return Step::Reject(status, message);
             }
             self.missing = Some(pick.prefix.clone());
@@ -1352,12 +1419,13 @@ impl Flow<'_> {
         match decision.next {
             // 换新写法的已经在上面走了。
             Next::Stop | Next::CompactOnce => Step::Stop,
+            Next::SameOnce if decision.rule == 11 => {
+                self.reconnected = true;
+                Step::Same(pick, REPLAY)
+            }
             Next::SameOnce | Next::UnknownOnce if self.unknown => Step::Stop,
             Next::Candidate => Step::Next,
-            Next::Route | Next::Endpoint => {
-                self.route.exclude(pick.slot, decision.next, &mut self.tried);
-                Step::Next
-            }
+            Next::Route | Next::Endpoint => Step::Exclude(pick.slot, decision.next),
             Next::RefreshOnce => Step::Same(self.renewed_pick(pick), "attempt.refresh"),
             Next::StripOnce if decision.rule == 48 => {
                 self.uncached = true;
@@ -1370,8 +1438,7 @@ impl Flow<'_> {
             }
             Next::UnknownOnce => {
                 self.unknown = true;
-                self.route.exclude(pick.slot, Next::Route, &mut self.tried);
-                Step::Next
+                Step::Exclude(pick.slot, Next::Route)
             }
         }
     }
@@ -1442,7 +1509,7 @@ impl Flow<'_> {
         {
             let whole = self.latest();
             if !same || memmem::find(&whole, b"elaina:").is_some() {
-                let stream = self.streaming();
+                let stream = self.log.record().req.stream;
                 let req = &self.log.record().req;
                 let quirks = quirks(channel, !self.uncached, forced.is_some());
                 let about = self.snapshot.routes.index.about(model);
@@ -1515,7 +1582,7 @@ impl Flow<'_> {
     }
 
     /// 候选用完，或者不该再试。
-    fn give_up(mut self, until: i64) -> Response<Body> {
+    fn give_up(mut self, route: &Route, until: i64) -> Response<Body> {
         if let Some(answer) = self.empty.take() {
             return self.deliver(*answer, outcome::EMPTY);
         }
@@ -1534,7 +1601,7 @@ impl Flow<'_> {
             return reject(self.log, status, message);
         }
         let RequestRecord { req, skipped, .. } = self.log.record();
-        let status = self.route.refusal(req, &self.snapshot.plugins, now);
+        let status = route.refusal(req, &self.snapshot.plugins, now);
         let mut reasons: Vec<Said> = Vec::new();
         for (_, why) in skipped.iter() {
             if !reasons.contains(why) {
@@ -1566,6 +1633,12 @@ impl Flow<'_> {
     /// 把一个响应交给客户端。之后不再换上游。
     fn deliver(mut self, mut answer: Answer, outcome: u8) -> Response<Body> {
         let failed = outcome == outcome::ERROR;
+        if self.log.early && failed {
+            let status = answer.head.status;
+            let reason = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()));
+            self.log.record().error_body = answer.error;
+            return reject(self.log, status, reason);
+        }
         if failed && matches!(answer.pipe, Pipe::Convert(_)) {
             // 上游的错误是另一种协议的形状，客户端读不懂，换成它自己的。
             let status = match answer.head.status.is_success() {
@@ -1596,7 +1669,7 @@ impl Flow<'_> {
         if failed {
             self.log.keep_request();
             // 没读完的部分没法遮，不再转发。流里只交出过完整的事件，末尾不会有半个密钥。
-            let cut = answer.source.take().is_some() && !answer.sse;
+            let cut = (answer.error_cut || answer.source.take().is_some()) && !answer.sse;
             answer.mask(&self.engine.app.secrets);
             if cut {
                 // 截断处可能剩半个密钥，认不出来，把末尾连着的一串密钥字符丢掉。
@@ -1618,9 +1691,12 @@ impl Flow<'_> {
             headers.remove(CONTENT_LENGTH);
         }
         self.clock.pause();
+        let early = self.log.early;
         let record = self.log.record();
-        record.res_headers.clone_from(headers);
-        record.status = answer.head.status.as_u16();
+        if !early {
+            record.res_headers.clone_from(headers);
+            record.status = answer.head.status.as_u16();
+        }
         record.req.stream |= answer.sse;
         record.gw_us = u32::try_from(self.clock.spent.as_micros()).unwrap_or(u32::MAX);
         if failed || outcome == outcome::EMPTY || answer.source.is_none() {
@@ -1630,10 +1706,14 @@ impl Flow<'_> {
             record.error_body = answer.error.clone();
         }
         let (status, headers) = (answer.head.status, std::mem::take(&mut answer.head.headers));
-        if answer.queued.is_some() {
+        if answer.queued {
             answer.head.headers.clone_from(&headers);
         }
-        let mut response = Response::new(Body::Proxied(Box::new(Relay::new(self.log, answer))));
+        let mut relay = Relay::new(self.log, answer);
+        if early {
+            relay.stop_on(self.engine.stopped.clone());
+        }
+        let mut response = Response::new(Body::Proxied(Box::new(relay)));
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response
@@ -1654,7 +1734,7 @@ fn origin(headers: &HeaderMap) -> Option<String> {
     Some(format!("{}://{}{port}", uri.scheme_str()?, uri.host()?))
 }
 
-/// 读错误正文的开头。读不完的留给客户端接着收。
+/// 只保留错误正文开头。截断时立即释放连接，转发前仍须遮掉不完整的尾部。
 async fn read_error(answer: &mut Answer) {
     let until = Instant::now() + ERROR_BODY_WAIT;
     let mut text = Vec::new();
@@ -1668,10 +1748,17 @@ async fn read_error(answer: &mut Answer) {
                     answer.ready.push_back(chunk);
                 }
             }
-            // 正文断在半路：状态码已经有了，照样判定，把收到的部分交出去。
-            Ok(Some(Err(_)) | None) => answer.source = None,
-            Err(_) => break,
+            Ok(Some(Err(error))) => {
+                log::warn!("读取上游错误正文时断开：{error}");
+                break;
+            }
+            Ok(None) => answer.source = None,
+            Err(_) => {
+                log::warn!("等待上游错误正文超时，停止读取");
+                break;
+            }
         }
     }
+    answer.error_cut = answer.source.take().is_some();
     answer.error = text.into();
 }

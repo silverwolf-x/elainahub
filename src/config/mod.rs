@@ -152,7 +152,7 @@ pub struct Channel {
     /// 流开始后这么多秒没有新字节就断开。
     pub stream_timeout: u32,
     pub own_stream_timeout: Option<u32>,
-    /// 流式请求发出后这么多秒等不到首字就换人。
+    /// 每次尝试等待响应头和首块数据的时限，0 不限。
     pub first_timeout: u32,
     pub own_first_timeout: Option<u32>,
     /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
@@ -258,8 +258,11 @@ pub struct Config {
     pub quota_percent: u16,
     /// 回复是空的就换一家重试，会再收一次费。
     pub retry_empty: bool,
-    /// 一个请求最多发给上游几次。
-    pub max_tries: usize,
+    pub max_body_mb: u32,
+    pub max_total_body_mb: u32,
+    pub wait_timeout: u32,
+    /// 包含首次发送，0 试完可用候选。
+    pub max_tries: u32,
     /// 渠道没写时的流中断超时（秒）。
     pub stream_timeout: u32,
     /// 渠道没写时的首字超时（秒）。
@@ -290,14 +293,17 @@ impl Default for Config {
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
             proxy: String::new(),
-            replay_unknown: true,
+            replay_unknown: false,
             auto_enable_models: true,
             sticky_minutes: 60,
             quota_percent: 95,
             retry_empty: false,
-            max_tries: crate::routing::route::MAX_TRIES,
+            max_body_mb: 0,
+            max_total_body_mb: 0,
+            wait_timeout: 0,
+            max_tries: 0,
             stream_timeout: 180,
-            first_timeout: 120,
+            first_timeout: 600,
             strategy: Strategy::default(),
             sticky: true,
             close_to_tray: false,

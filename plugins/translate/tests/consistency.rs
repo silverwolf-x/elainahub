@@ -663,12 +663,19 @@ fn losses_are_told(kit: &Kit) -> Check {
     );
     let body = json!({
         "model": "a", "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}],
-        "tools": [{"type": "web_search_20250305", "name": "web_search"}, {"type": "computer_20250124", "name": "computer"}],
-        "tool_choice": {"type": "tool", "name": "web_search"},
+        "tools": [
+            {"type": "web_search_20250305", "name": "web_search"},
+            {"type": "computer_20250124", "name": "computer"},
+            {"name": "run", "input_schema": {"type": "object"}}
+        ],
+        "tool_choice": {"type": "tool", "name": "computer"},
     });
     let mut turn = kit.open((MESSAGES, CHAT), "m", false, &body.to_string())?;
     turn.losses.sort();
     same!(turn.losses, ["tool_choice", "tools[].computer_20250124", "tools[].web_search_20250305"]);
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    same!(turn.sent["tools"][0]["function"]["name"], json!("run"));
+    same!(turn.sent["tool_choice"], json!("auto"));
     let file = json!({"type": "input_file", "file_id": "remote-only"});
     let mixed = json!({"input": [{"role":"user","content":[{"type":"input_text","text":"read"},file]}]});
     holds!(kit.open((RESPONSES, CHAT), "m", false, &mixed.to_string()).is_err(), "文件编号不能跨厂商读取");
@@ -877,7 +884,10 @@ fn client_tools_round_trip(kit: &Kit) -> Check {
 fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     for client in [CHAT, RESPONSES, MESSAGES] {
         let mut body: Value = serde_json::from_str(&ask(client)).map_err(|e| e.to_string())?;
-        let hosted = json!({"type": "web_search", "name": "web_search"});
+        let (hosted, name) = match client {
+            MESSAGES => (json!({"type": "computer_20250124", "name": "computer"}), "computer"),
+            _ => (json!({"type": "file_search"}), "file_search"),
+        };
         let run = match client {
             CHAT => json!({"type": "function", "function": {"name": "run"}}),
             RESPONSES => json!({"type": "function", "name": "run"}),
@@ -886,12 +896,12 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         for upstream in [CHAT, RESPONSES, MESSAGES, GEMINI].into_iter().filter(|u| *u != client) {
             body["tools"] = json!([run, hosted]);
             body["tool_choice"] = match client {
-                CHAT => json!({"type": "function", "function": {"name": "web_search"}}),
-                RESPONSES => json!({"type": "web_search"}),
-                _ => json!({"type": "tool", "name": "web_search"}),
+                CHAT => json!({"type": "function", "function": {"name": name}}),
+                RESPONSES => json!({"type": name}),
+                _ => json!({"type": "tool", "name": name}),
             };
             let turn = kit.open((client, upstream), "m", false, &body.to_string())?;
-            holds!(turn.raw.contains("run") && !turn.raw.contains("web_search"), "{}", turn.raw);
+            holds!(turn.raw.contains("run") && !turn.raw.contains(name), "{}", turn.raw);
             let choice = match upstream {
                 GEMINI => &turn.sent["toolConfig"]["functionCallingConfig"]["mode"],
                 MESSAGES => &turn.sent["tool_choice"]["type"],
@@ -907,6 +917,11 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
             same!(left, [false; 4]);
         }
     }
+    // 还有函数可用也不能把点名的联网搜索降成自动。
+    let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "web_search"},
+        "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
+    let error = kit.open((RESPONSES, CHAT), "m", false, &body.to_string()).err();
+    same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
     // 分了组的工具，点名时没写组。
     let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "function", "name": "add"},
         "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});

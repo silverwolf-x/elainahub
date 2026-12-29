@@ -31,10 +31,7 @@ use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
 use crate::forward::upstream::HttpClient;
 
-const MAX_MESSAGE: u64 = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(15);
-/// 发一条请求最久这么长。
-const SEND: Duration = Duration::from_secs(60);
 /// 上游限一条连接的寿命，提前关。
 const LIFETIME: Duration = Duration::from_secs(50 * 60);
 /// 空闲的连接留多久。和 AxonHub 的默认值一样（`llm/transformer/openai/responses/websocket_executor.go` 的
@@ -467,9 +464,6 @@ impl Decoder {
         }
         if opcode < CLOSE {
             self.length = self.length.saturating_add(length);
-            if self.length > MAX_MESSAGE {
-                return Err(io::Error::other("websocket: message too large"));
-            }
             if self.length > RECORD_MESSAGE {
                 self.record = None;
             }
@@ -573,13 +567,23 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
     }
 
     /// 片间收到关闭帧时保留未发的尾部，供 first 判定重放。
-    async fn send(&mut self) -> io::Result<()> {
+    async fn send(&mut self) -> io::Result<bool> {
+        let first = match self.io.write(&self.out).await {
+            Ok(0) => return Ok(false),
+            Ok(n) => n,
+            Err(error) => {
+                log::debug!("WebSocket 首次写入失败：{error}");
+                return Ok(false);
+            }
+        };
+        let mut offset = first;
         loop {
-            self.io.write_all(&self.out).await?;
+            self.io.write_all(&self.out[offset..]).await?;
             self.out.clear();
+            offset = 0;
             self.io.flush().await?;
             if self.rest.is_empty() || self.decoder.close.is_some() {
-                return Ok(());
+                return Ok(true);
             }
             std::future::poll_fn(|cx| Poll::Ready(self.poll_hear(cx))).await?;
             if self.decoder.close.is_none() {
@@ -825,8 +829,7 @@ impl Live {
         if reused && std::future::poll_fn(|cx| Poll::Ready(turn.poll_stale(cx))).await {
             return Ok(false);
         }
-        timeout(SEND, turn.send()).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
-        Ok(true)
+        turn.send().await
     }
 
     /// 仅在请求没发完，或首条消息前明确拒绝（1013）时返回可退回 HTTP 的原因。
