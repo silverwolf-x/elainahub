@@ -2,7 +2,11 @@
 
 ## 限额
 
-`POST /api/accounts/{id}/quota` 是唯一入口。账号自己决定怎么查：OAuth 登录走官方用量接口；长期令牌和官方 Anthropic 渠道的 API 密钥发一次 hi 读 `anthropic-ratelimit-unified-*` 头；其余密钥查余额。
+`POST /api/accounts/{id}/quota` 手动刷新，渠道停用时也可用。定时任务跳过停用渠道。普通 OAuth 登录走官方用量接口，非官方渠道的 API 密钥查余额。
+
+官方 Anthropic 渠道的长期令牌和 API 密钥从真实响应头读限额。启动后没有窗口时自动探测，换类型后立即探测。每次探测发送 hi，最多输出 1 个 token，会计费，长期令牌可能开启新的 5 小时窗口。长期令牌先问预设里的 Fable，未获得窗口时再问 Haiku，401 则停止并提示重新生成令牌。API 密钥只问一次 Haiku。
+
+成功或 429 时读取 `anthropic-ratelimit-unified-{5h,7d,7d_oi}-{utilization,reset}`，其中 `7d_oi` 是 Fable 周限额。普通请求数和 token 速率头不能换算成套餐限额。未查过时 `usage_checked_ms` 为 0。查过后记录毫秒时间，API 密钥未返回窗口时 `usage_error` 为 `login.key_no_limits`，提示粘贴 `claude setup-token` 生成的令牌；该提示不计入失败退避。失败时同一字段显示原因。
 
 ## API 花费
 
@@ -29,4 +33,6 @@
 | AxonHub | 地址是官方时查 OAuth 用量接口，自定义地址发请求读响应头 | `internal/server/biz/provider_quota/claudecode_usage.go:46-61`、`internal/server/biz/provider_quota.go:318-323` |
 | new-api | 按渠道类型查余额，Anthropic 不在列表里，返回 `Not implemented yet` | `controller/channel-billing.go:647-678` |
 
-在这三个仓库里搜 `cost_report`、`usage_report/messages`、`sk-ant-admin` 没有命中：没有一家用 Admin 密钥查组织花费。限额部分和 sub2api、AxonHub 一致；花费部分是照 claude-terminal 加的，理由是同一组织的额度还被别的程序用，只有官方账单是全的。
+在这三个仓库里搜 `cost_report`、`usage_report/messages`、`sk-ant-admin` 没有命中：没有一家用 Admin 密钥查组织花费。花费部分是照 claude-terminal 加的，理由是同一组织的额度还被别的程序用，只有官方账单是全的。
+
+两家都区分 OAuth 和 API 密钥。长期令牌无法用 OAuth 用量接口，探测走 Messages。参考 sub2api 的无工具请求，使用 Bearer、`anthropic-version: 2023-06-01`、`x-app: cli`、`anthropic-dangerous-direct-browser-access: true`，beta 合并为 `claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14`，system 用 Claude Code 文本块。只改长期令牌探测，不改客户端转发。AxonHub 探测固定用 `claude-haiku-4-5`。这里从预设取 `claude-fable-5-2` 和 `claude-haiku-5-5`，为读到 Fable 周限额并随预设更新，避免再维护一份型号表。

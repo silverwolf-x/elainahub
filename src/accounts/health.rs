@@ -28,6 +28,7 @@ impl Core {
     fn who(&self, a: &Account) -> u64 {
         match &read(&a.live).secret {
             Some(Secret::ApiKey(key)) => self.secrets.fingerprint(key.as_bytes()),
+            Some(Secret::OAuth(t)) if t.refresh.is_empty() => self.secrets.fingerprint(t.access.as_bytes()),
             Some(Secret::OAuth(tokens)) => self.secrets.fingerprint(tokens.subject.as_bytes()),
             None => 0,
         }

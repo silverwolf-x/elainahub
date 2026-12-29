@@ -356,7 +356,7 @@ export interface Channel {
   spend: { has_key: boolean; credit: number; credit_day: number; credit_since: string } | null;
   hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;
 }
-export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
+export type LoginWay = "oauth" | "api_key" | "client";
 export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
 export interface ServerState { revision: number; presets: Preset[]; channels: Channel[]; sites: Site[]; clients: ClientKey[] }
 export const getState = () => call<ServerState>("GET", "state");
@@ -379,14 +379,20 @@ export type SiteSource = { id: number } | { base_url: string; user: string; secr
 export interface Importing { done: number; total: number; failed: number }
 export interface Skipped { name: string; why: Said }
 /** 同步停用了哪些：站点上没了的分组，和没了的密钥对应的账号；还有哪些分组的倍率变了，from 空着是以前没读到。 */
-export interface Synced { groups: string[]; accounts: { channel: string; id: number; label: string }[]; ratios: { group: string; from: number | null; to: number }[] }
+type SyncedAccount = { channel: string; id: number; label: string };
+/** 同步改了什么。removed 是挪空删掉的渠道，kept 是挪空了但还有模型指着的渠道，keyless 是没有密钥加不了的分组。 */
+export interface Synced {
+  added: { name: string; group: string }[]; moved: { id: number; label: string; from: string; to: string }[];
+  restored: SyncedAccount[]; restored_groups: string[]; accounts: SyncedAccount[]; groups: string[]; removed: string[]; kept: string[];
+  ratios: { group: string; from: number | null; to: number }[]; keyless: string[]; skipped: Skipped[];
+}
 export const getImporting = async () => (await call<{ importing: Importing | null }>("GET", "sites")).importing;
 export const stopImport = () => call("POST", "sites/stop");
 /** keyless 是有几个分组没有密钥。粘贴来的不知道是哪种站点，kind 是空的。 */
 export const lookSite = (from: SiteSource) => call<{ kind: Site["kind"]; base_url: string; keys: SiteKey[]; keyless: number }>("POST", "sites/look", from);
 /** 登录来的用 tokens 说导哪几把，粘贴来的只交要导的那几行。几百把要好几分钟，最多等一小时。 */
 export const importSite = (from: SiteSource & { tokens?: number[] }) => call<{ id: number | null; channels: number[]; added: number; skipped: Skipped[] }>("POST", "sites/import", from, undefined, 3_600_000);
-export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`);
+export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`, undefined, undefined, 3_600_000);
 
 /** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */
 export interface ImportReport { added: number[]; updated: number[]; rejected: [number, Said][]; blank: number; notes: [number, Said][] }
