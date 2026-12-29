@@ -424,13 +424,10 @@ fn model(node: &Node<'_>, channels: &[Channel]) -> Result<ModelConfig, Problem> 
 }
 
 fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
-    node.known(&["id", "kind", "base_url", "user", "user_id", "secret", "groups"]);
-    let groups = match node.child("groups")? {
-        Some(child) => {
-            let ids = child.table.iter().map(|(name, _)| child.number(name, 0, 1..=u32::MAX).map(|id| (name.to_owned(), id)));
-            ids.collect::<Result<_, _>>()?
-        }
-        None => BTreeMap::new(),
+    node.known(&["id", "kind", "base_url", "user", "user_id", "secret", "groups", "keys"]);
+    let ids = |field: &str| -> Result<BTreeMap<String, u32>, Problem> {
+        let Some(child) = node.child(field)? else { return Ok(BTreeMap::new()) };
+        child.table.iter().map(|(name, _)| child.number(name, 0, 1..=u32::MAX).map(|id| (name.to_owned(), id))).collect()
     };
     Ok(SiteConfig {
         id: node.id()?,
@@ -441,7 +438,8 @@ fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
         user: node.text("user")?,
         user_id: node.table.get("user_id").map(|_| node.number("user_id", 0u32, 0..=u32::MAX)).transpose()?.map(u64::from),
         secret: node.text("secret")?,
-        groups,
+        groups: ids("groups")?,
+        keys: ids("keys")?,
     })
 }
 

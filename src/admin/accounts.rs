@@ -89,6 +89,17 @@ fn recognize(family: &str, value: &str) -> Result<bool, Said> {
     }
 }
 
+/// 一行拆成密钥和名称。
+pub(super) fn split(line: &str) -> (&str, &str) {
+    line.split_once([',', '，', '\t']).map_or((line, ""), |(key, label)| (key.trim(), label.trim()))
+}
+
+/// 换掉环境变量引用，并看它有没有问题。
+pub(super) fn checked(app: &App, key: &str) -> Result<String, Said> {
+    let value = real_key(app, key)?;
+    problem(key, &value).map_or(Ok(value), Err)
+}
+
 /// 每行一把密钥，可以写成 `密钥,名称`。空行跳过，重复和写错的逐条说明。时间 O(行数 × 账号数)。
 /// `family` 由调用的人给：刚新建的渠道还不在 `draft.now` 里，这里查不到它是哪一家。
 pub(super) fn paste(
@@ -105,10 +116,9 @@ pub(super) fn paste(
             report.blank += 1;
             continue;
         }
-        let (key, label) = text.split_once([',', '，', '\t']).map_or((text, ""), |(k, l)| (k.trim(), l.trim()));
-        let checked = real_key(app, key).and_then(|value| match (problem(key, &value), known.get(&value)) {
-            (Some(problem), _) => Err(problem),
-            (None, Some(id)) => Err(Said::new("login.key_twice").with("id", *id)),
+        let (key, label) = split(text);
+        let checked = checked(app, key).and_then(|value| match known.get(&value) {
+            Some(id) => Err(Said::new("login.key_twice").with("id", *id)),
             _ if report.added.len() >= MAX_IMPORT => Err(Said::new("login.too_many").with("max", MAX_IMPORT)),
             _ => Ok(value),
         });

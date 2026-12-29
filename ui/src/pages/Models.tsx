@@ -4,13 +4,13 @@ import { listen, type Held, type Official, say } from "../api";
 import { Jump } from "../shell/Jump";
 import { toRequests } from "../shell/routes";
 import * as T from "../text";
-import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
+import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, modelBrand, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
 import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { channelName, New, naming } from "./models/Route";
 import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
-import { brandOf, Cached } from "./requests/cells";
+import { Cached } from "./requests/cells";
 
 type Tab = "all" | "off" | "unpriced" | "held" | "loose" | "custom";
 const narrow = () => windowSize().width < 760;
@@ -112,7 +112,7 @@ function VendorRow(props: { name: string }) {
     <View class={`h-9 bg-head ${ROW}`}>
       <Checkbox label={t("models.select_all", { name: vendorName(props.name) })} on={n() > 0 && n() === list().length} some={n() > 0 && n() < list().length} onChange={all} />
       <PressArea accessibilityLabel={vendorName(props.name)} expanded={!folded().has(props.name)} onPress={() => fold(props.name)} class={`h-full min-w-0 flex-1 flex-row items-center gap-2 ${FOCUS}`}>
-        <If when={list()[0]}>{(one) => <Brand name={brandOf(one().official)} size="sm" />}</If>
+        <If when={list()[0]}>{(one) => <Brand name={modelBrand(one().official)} size="sm" />}</If>
         <Label strong text={vendorName(props.name)} /><Text class="text-xs tabular-nums text-muted-foreground">{String(list().length)}</Text>
         <Icon name={folded().has(props.name) ? "next" : "down"} size="xs" tone="muted" />
       </PressArea>

@@ -26,7 +26,7 @@
 
 ## 控件
 
-Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
+Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
 - 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），表头和行用同一份宽度。条会撑满的列照常分一份。
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表外面给高度：表头 36 加行数乘行高；窄屏是卡片，按卡片高算。

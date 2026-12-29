@@ -342,18 +342,22 @@ export interface ServerState { revision: number; presets: Preset[]; channels: Ch
 export const getState = () => call<ServerState>("GET", "state");
 
 // ---- 整站导入（new-api、sub2api）
-export interface Site { id: number; kind: "new_api" | "sub2api"; base_url: string; user: string; groups: Record<string, number> }
-export interface SiteGroup { name: string; description: string; ratio: number | null; models: string[]; keys: number; /** 已经导成的渠道。 */ channel: number | null }
-/** user 空着时 secret 是访问令牌。导过的给编号就行。 */
-export type SiteLogin = { id: number } | { base_url: string; user: string; secret: string; user_id?: number };
+type SiteKind = "new_api" | "sub2api";
+export interface Site { id: number; kind: SiteKind; base_url: string; user: string; groups: Record<string, number>; /** 导过几把密钥。 */ keys: number }
+/** 能导的一把密钥。id 是它在站点上的编号，粘贴来的是第几把。channel 是导进了哪个渠道。能用的也可能有 why：sub2api 没问到模型。 */
+export interface SiteKey { id: number; name: string; key_tail: string; group: string; platform: string; ratio: number | null; models: string[]; channel: number | null; usable: boolean; why: Said | null }
+/** 导过的给编号就行；user 空着时 secret 是访问令牌；keys 是粘贴的密钥，一行一把，可以写“密钥,名称”。 */
+export type SiteSource = { id: number } | { base_url: string; user: string; secret: string; user_id?: number } | { base_url: string; keys: string };
 export interface Importing { done: number; total: number; failed: number }
-export interface Skipped { group: string; why: Said }
-export interface Synced { disabled: string[]; rekeyed: string[]; deleted_here: string[]; new: string[]; skipped: Skipped[] }
+export interface Skipped { name: string; why: Said }
+/** 同步停用了哪些：站点上没了的分组，和没了的密钥对应的账号。 */
+export interface Synced { groups: string[]; accounts: { channel: string; id: number; label: string }[] }
 export const listSites = () => call<{ items: Site[]; importing: Importing | null }>("GET", "sites");
 export const stopImport = () => call("POST", "sites/stop");
-export const lookSite = (login: SiteLogin) => call<{ kind: Site["kind"]; base_url: string; groups: SiteGroup[] }>("POST", "sites/look", login);
-/** 几百个分组要导好几分钟，最多等一小时。 */
-export const importSite = (login: SiteLogin, groups: string[]) => call<{ id: number | null; channels: Record<string, number>; skipped: Skipped[] }>("POST", "sites/import", { ...login, groups }, undefined, 3_600_000);
+/** keyless 是有几个分组没有密钥。粘贴来的不知道是哪种站点，kind 是空的。 */
+export const lookSite = (from: SiteSource) => call<{ kind: SiteKind | null; base_url: string; keys: SiteKey[]; keyless: number }>("POST", "sites/look", from);
+/** 登录来的用 tokens 说导哪几把，粘贴来的只交要导的那几行。几百把要好几分钟，最多等一小时。 */
+export const importSite = (from: SiteSource & { tokens?: number[] }) => call<{ id: number | null; channels: number[]; added: number; skipped: Skipped[] }>("POST", "sites/import", from, undefined, 3_600_000);
 export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`);
 
 /** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */

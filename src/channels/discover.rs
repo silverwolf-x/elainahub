@@ -512,6 +512,18 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     }
 }
 
+/// 一把密钥能用的模型，排好序、不重复。没问到就是原因。
+pub(crate) async fn key_models(client: &HttpClient, base: &str, key: &str) -> Result<Vec<String>, Said> {
+    let found = list_models(client, base, key).await?;
+    if let Some(why) = found.problem {
+        return Err(why);
+    }
+    let mut models = found.models;
+    models.sort_unstable();
+    models.dedup();
+    Ok(models)
+}
+
 /// 渠道里的登录账号走哪个官方接口，按账号种类定；没有登录账号是空的。
 pub(crate) fn login_protocol(channel: &Channel) -> Option<Protocol> {
     channel.accounts.iter().find_map(|a| match a.kind {
@@ -880,7 +892,7 @@ async fn balance_quota(client: &HttpClient, base: &str, key: &str) -> Vec<Said> 
 }
 
 /// 先看域名，再看模型名。认不出是 `other`。
-fn vendor(host: &str, models: &[String]) -> &'static str {
+pub(crate) fn vendor(host: &str, models: &[String]) -> &'static str {
     let starts = |p: &Preset, model: &String| p.models.iter().any(|start| model.starts_with(start.as_str()));
     let on_host = |p: &&Preset| {
         p.hosts.iter().any(|h| host.strip_suffix(h.as_str()).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')))
