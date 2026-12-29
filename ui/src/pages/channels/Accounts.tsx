@@ -146,7 +146,9 @@ export function Accounts(props: { channel: Channel }) {
     { key: "act", get title() { return t("channels.actions"); }, get width() { return T.wide(126, 118); }, share: 0, whole: true, align: "end", cell: (row) => <Actions channel={props.channel} account={row()} /> },
   ];
   /** 一个账号都没有额度和余额时没有额度列，列设置里也不列。 */
-  const usable = () => (list().some((one) => one.plan_quota || one.windows.length || (one.balance && !one.balance.error && (sharingSite(props.channel.id) === undefined || (one.balance.rate ?? 1) !== 1))) ? columns : columns.filter((one) => one.key !== "usage"));
+  const metered = computed(() => list().some((one) => one.plan_quota || one.windows.length || (one.balance && !one.balance.error && (sharingSite(props.channel.id) === undefined || (one.balance.rate ?? 1) !== 1))));
+  // 列的数组不换，表格就不重画格子。不然账号状态一变，开着的菜单就没了。
+  const usable = computed(() => (metered() ? columns : columns.filter((one) => one.key !== "usage")));
   /** 默认的列放不下就画卡片，不然开关和操作会被切掉。用户自己多开的列不算，那时横着滚。 */
   const cards = computed(() => usable().reduce((sum, one) => sum + (one.hidden ? 0 : one.width), 2) > pageWidth());
   const card = (row: () => Account) => (
