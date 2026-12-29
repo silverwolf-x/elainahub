@@ -47,7 +47,7 @@ impl<'a> Fact<'a> {
     /// 只有成功的推理请求才比。计数和模型列表本来就不带模型报告。
     fn of(view: &RecordView<'a>, t: &TryView<'a>) -> Option<Fact<'a>> {
         let generates = matches!(view.request.operation, operation::GENERATE | operation::COMPACT);
-        if !generates || !(200..300).contains(&t.status) {
+        if !generates || t.rule != 0 || !(200..300).contains(&t.status) {
             return None;
         }
         let text = |s: Str<'a>| s.text();
@@ -87,7 +87,7 @@ impl<'a> Fact<'a> {
 const REPLAY: &str = "SELECT r.id >> 10, f.request_id, f.seq, f.channel_id, f.account_id, f.model_sent, f.model_hdr,
   f.model_first, f.model_last, f.effort_sent, f.effort_reported, f.tier_sent, f.tier_reported, f.fallback
 FROM attempt f JOIN request r ON r.id = f.request_id
-WHERE f.rowid > ?1 AND f.rowid <= ?2 AND f.status BETWEEN 200 AND 299 AND r.operation IN (0, 2)
+WHERE f.rowid > ?1 AND f.rowid <= ?2 AND f.rule = 0 AND f.status BETWEEN 200 AND 299 AND r.operation IN (0, 2)
   AND NOT EXISTS (SELECT 1 FROM ft_model_check c WHERE c.time_ms = r.id >> 10 AND c.request_id = f.request_id
     AND c.seq = f.seq AND c.version = ?3)";
 
