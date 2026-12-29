@@ -147,6 +147,8 @@ pub(crate) struct App {
     looked: Mutex<Option<Looked>>,
     /// 每个站点上次读到分组和倍率的时间，Unix 毫秒。只在内存里。
     synced: Mutex<BTreeMap<u32, i64>>,
+    /// 按站点记的余额。
+    wallets: Mutex<BTreeMap<u32, admin::Wallet>>,
     /// 预热过几轮。
     warmed: AtomicU64,
     pub(crate) admin_token: String,
@@ -173,6 +175,10 @@ impl App {
 
     pub(crate) fn synced(&self) -> MutexGuard<'_, BTreeMap<u32, i64>> {
         self.synced.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn wallets(&self) -> MutexGuard<'_, BTreeMap<u32, admin::Wallet>> {
+        self.wallets.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn looked(&self) -> MutexGuard<'_, Option<Looked>> {
@@ -574,6 +580,7 @@ impl Gateway {
             importing: Mutex::default(),
             looked: Mutex::default(),
             synced: Mutex::default(),
+            wallets: Mutex::default(),
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),

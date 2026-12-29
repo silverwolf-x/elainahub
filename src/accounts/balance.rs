@@ -220,6 +220,18 @@ fn host_of(base: &str) -> &str {
     base.rsplit("://").next().unwrap_or(base).split(['/', ':']).next().unwrap_or_default()
 }
 
+/// 直连官方或已知厂商的地址：一把密钥一个账户，没有“整站余额”。
+pub(crate) fn direct(base: &str) -> bool {
+    let host = host_of(base);
+    official(host) || KINDS.iter().any(|k| k.host == host)
+}
+
+/// 站点账户的美元余额，整个账户的密钥共用。
+pub(crate) fn wallet(left: f64, used: Option<f64>) -> Balance {
+    let found = Balance { used, checked_ms: now_ms(), ..money(left, "USD") };
+    Balance { low: low(&found), ..found }
+}
+
 /// `base` 是不带 `/v1` 的站点地址。`last` 是上次成功的接口。倍率跟余额一起读，一个读不到不影响另一个。
 pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Balance {
     let host = host_of(base);

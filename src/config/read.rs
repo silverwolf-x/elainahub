@@ -14,6 +14,7 @@ use super::{
     Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, NameConfig, Role,
     SiteConfig, SpendConfig, host,
 };
+use crate::accounts::balance;
 use crate::accounts::import::refuse_admin_key;
 use crate::channels::discover;
 use crate::channels::names;
@@ -417,6 +418,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         own_first_timeout,
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
+        wallet: None,
         aliases: node.map("aliases")?,
         accounts,
         spend,
@@ -601,10 +603,17 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
     }
     let off = config.sites.iter().filter(|site| !site.enabled).flat_map(|site| site.groups.values().copied());
     let off: BTreeSet<u32> = off.collect();
+    // 余额记在站点上的渠道。贴密钥来的直连官方站点没有整站余额，仍逐个查。
+    let shared = config.sites.iter().filter(|site| site.logged() || !balance::direct(&site.base_url));
+    let shared: BTreeMap<u32, (u32, String)> = shared
+        .flat_map(|site| site.groups.values().map(|channel| (*channel, (site.id, site.base_url.clone()))))
+        .collect();
     let mut accounts = BTreeSet::new();
     for node in root.rows("upstream")? {
         let mut channel = upstream(&node, &config, cache, secret)?;
         channel.enabled &= !off.contains(&channel.id);
+        channel.wallet =
+            shared.get(&channel.id).filter(|(_, base)| *base == channel.base_url).map(|(site, _)| *site);
         if config.channel(channel.id).is_some() {
             return Err(node.wrong("id", Said::new("config.channel_twice").with("id", channel.id)));
         }

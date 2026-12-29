@@ -561,6 +561,8 @@ refused = "The balance API %{path} returned: %{why}"
 unreadable = "Unable to parse the balance endpoint response (%{path})"
 unit_unread = "Could not read the site's credit rate: %{why}"
 unit_missing = "Could not read the site's credit rate (/api/status returned %{status})"
+no_login = "No login is saved for this site, so its balance cannot be checked. Import it with an account or access token"
+site_failed = "Could not check the balance with the site login: %{why}"
 
 [update]
 address = "Invalid download address: %{detail}"

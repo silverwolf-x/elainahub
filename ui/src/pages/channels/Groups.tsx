@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { cleanup, computed, type JSX, List as Rows, signal, Text, View, windowSize } from "nsh";
-import { type Channel, firstOf, rateOf, type Site, type Usage, type UsageRow } from "../../api";
+import { type Channel, firstOf, rateOf, say, type Site, type Usage, type UsageRow } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Amount, Button, Card, Checkbox, type Column, DataTable, DropLine, Empty, FilterChip, Icon, type IconName, Label, Mini, Pill, Protocols, SearchField, Segmented, share, statColumns, type StatItem, Stats, StateMark, Tap, textWidth, type Tone } from "../../ui";
@@ -52,7 +52,7 @@ function numbers(site: Site): StatItem[] {
     { key: "rate", label: t("common.cache_rate"), icon: "cache", ...(rate === null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: undefined },
     { key: "first", label: t("common.ttft"), icon: "firstToken", ...(first === null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: undefined },
     { key: "ok", label: t("channels.usable_groups"), icon: "channels", value: String(good), unit: `/${list.length}`, tone: good || !list.length ? undefined : "red", note: list.length ? <View class="flex-1"><Level value={good / list.length} tone="default" /></View> : undefined },
-    ...(shared ? [{ key: "balance", label: t("common.balance"), icon: "balance", ...(purse ? { sign: SIGN[purse.currency] ?? `${purse.currency} `, value: T.cash(purse.left), tone: purse.low ? "yellow" as const : undefined } : none), note: <Label size="xs" tone="muted" text={t("channels.shared")} tip={t("channels.shared")} /> } satisfies StatItem] : []),
+    ...(shared ? [{ key: "balance", label: t("common.balance"), icon: "balance", ...(purse ? { sign: SIGN[purse.currency] ?? `${purse.currency} `, value: T.cash(purse.left), tone: purse.low ? "yellow" as const : undefined } : none), note: shared[0]?.balance?.error ? <Mini icon="warn" tone="yellow" text={say(shared[0].balance.error)} tip={say(shared[0].balance.error)} /> : <Label size="xs" tone="muted" text={t("channels.shared")} tip={t("channels.shared")} /> } satisfies StatItem] : []),
   ];
 }
 

@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinSet, block_in_place};
 use tokio::time::{Instant, sleep_until};
 
+use crate::accounts;
 use crate::channels::discover::{Broken, Step};
 use crate::config::{Config, EditError, Found};
 use crate::notice::{Finder, Trouble};
@@ -108,11 +109,31 @@ pub(crate) async fn watch_health(app: Arc<App>) {
 /// 一次最多同时查几个账号的余额。
 const BALANCES: usize = 4;
 
-/// 按 `Pool::balance_due` 查余额。新加的账号几秒内查到。
+/// 查余额：站点的分组每站查一次，其余按 `Pool::balance_due` 逐个账号查。新加的几秒内查到。
 pub(crate) async fn watch_balances(app: Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
-        for batch in app.pool.balance_due(crate::now_ms()).chunks(BALANCES) {
+        let now = crate::now_ms();
+        let mut sites = app.pool.wallets_used();
+        {
+            let wallets = app.wallets();
+            sites.retain(|id, used| {
+                let held = wallets.get(id);
+                let (last, failed) = held.map_or((None, 0), |w| (w.balance.as_ref(), w.failed));
+                accounts::balance_stale(last, failed, *used, now)
+            });
+        }
+        let mut reads = JoinSet::new();
+        for id in sites.into_keys() {
+            let app = app.clone();
+            reads.spawn(async move { drop(admin::check_balance(&app, id).await) });
+        }
+        while let Some(done) = reads.join_next().await {
+            if let Err(e) = done {
+                app.notices.raise("error", "balance", Said::new("notice.balance_task").with("detail", e.to_string()));
+            }
+        }
+        for batch in app.pool.balance_due(now).chunks(BALANCES) {
             let mut reads = JoinSet::new();
             for &id in batch {
                 let app = app.clone();
