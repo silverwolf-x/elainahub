@@ -1,13 +1,14 @@
 //! 上游的响应怎么变成客户端的响应。读取函数把每个事件拆成几步交给 `Flow`，它排好次序再写出。
 //! 每个增量当场写出，不等签名，也不等用量。时间 O(事件长度)。
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{HashSet, VecDeque};
 
 use elaina_plugin::protocol;
 
 use crate::carry;
 use crate::custom_tools::{Decoder, Form};
 use crate::ir::{Losses, Stop, Usage};
-use crate::json::Node;
+use crate::json::{self, Kind, Node, Object};
 use crate::names::{Name, Names};
 use crate::signature;
 
@@ -21,18 +22,54 @@ pub trait Reader: Send {
     fn done(&mut self, _flow: &mut Flow) {}
 }
 
+/// 回答引用的一个网址。位置按字符计，只有 OpenAI 系的上游给。
+#[derive(Clone)]
+pub struct Cite {
+    pub url: String,
+    pub title: String,
+    pub span: Option<(u64, u64)>,
+}
+
+impl Cite {
+    /// Chat 套在 `url_citation` 里，Responses 和 Messages 摊平写。没有网址的不是这一种。
+    pub fn read(node: &Node<'_>) -> Option<Cite> {
+        let inner = node.get("url_citation").unwrap_or(node);
+        let at = |key| inner.get(key).and_then(Node::as_u64);
+        Some(Cite {
+            url: inner.str("url").filter(|u| !u.is_empty())?.to_owned(),
+            title: inner.str("title").unwrap_or_default().to_owned(),
+            span: at("start_index").zip(at("end_index")),
+        })
+    }
+
+    pub fn fields(&self, o: &mut Object<'_>) {
+        o.str("url", &self.url);
+        o.str("title", &self.title);
+        if let Some((start, end)) = self.span {
+            o.put("start_index", start);
+            o.put("end_index", end);
+        }
+    }
+}
+
 /// 按客户端的协议写。每个方法都把字节追加到 `out`。块一个一个来，不会交错。
 pub trait Writer: Send {
     fn start(&mut self, id: &str, model: &str, out: &mut String);
     fn text(&mut self, text: &str, out: &mut String);
     fn thinking(&mut self, text: &str, out: &mut String);
+    /// 一张图，data URL 或网址。只有放得下它的客户端协议才会收到，见 `Flow::image`。
+    fn image(&mut self, _url: &str, _out: &mut String) {}
+    /// 下一个工具调用的 Gemini 思考签名。只有 Chat 客户端放得下。
+    fn sign(&mut self, _seal: &str) {}
+    /// 正文引用的网址。
+    fn cite(&mut self, _cite: &Cite, _out: &mut String) {}
     /// 推理块结束，带着给客户端的签名。
     fn seal(&mut self, seal: Option<&str>, out: &mut String);
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, out: &mut String);
     fn args(&mut self, text: &str, out: &mut String);
     fn call_end(&mut self, out: &mut String);
     fn finish(&mut self, stop: Stop, usage: &Usage, out: &mut String);
-    fn error(&mut self, message: &str, out: &mut String);
+    fn error(&mut self, message: &str, code: &str, out: &mut String);
     /// 上游回报的服务层级。Chat、Responses 客户端原样带回（sub2api、agentgateway 都这么做），别的不写。
     fn tier(&mut self, _tier: &str) {}
 }
@@ -76,13 +113,31 @@ struct Open {
     decoder: Option<Decoder>,
     empty: bool,
     custom: bool,
+    /// Claude Code 的 `Read` 参数攒齐再发。
+    held: Option<String>,
 }
 
 enum Waiting {
     Call { slot: u64, id: String, name: String, args: String, ended: bool },
     Text(String),
+    Image(String),
+    Cite(Cite),
     Thinking(String),
-    Seal(String, bool),
+    Seal(String, bool, Option<&'static str>),
+}
+
+/// GPT 常给 `Read` 填空的 `pages`，Claude Code 会因此报参数错。时间和空间 O(参数长度)。
+fn without_empty_pages(args: &str) -> Cow<'_, str> {
+    let Ok(Node { kind: Kind::Object(fields), .. }) = json::parse(args.as_bytes()) else { return args.into() };
+    if !fields.0.iter().any(|(k, v)| k == "pages" && v.text() == Some("")) {
+        return args.into();
+    }
+    let mut out = String::with_capacity(args.len());
+    json::object(&mut out, |o| {
+        let kept = fields.0.iter().filter(|(k, v)| !(k == "pages" && v.text() == Some("")));
+        kept.for_each(|(k, v)| o.raw(k, v.raw));
+    });
+    out.into()
 }
 
 pub struct Flow {
@@ -97,13 +152,17 @@ pub struct Flow {
     carry: bool,
     pub out: String,
     pub losses: Losses,
+    hide: bool,
     pub usage: Usage,
+    /// 上游给的错误码，空串是没给。
+    code: String,
     stop: Option<Stop>,
     begun: bool,
     finished: bool,
     called: bool,
     open: Option<Open>,
     waiting: VecDeque<Waiting>,
+    cited: HashSet<(String, Option<(u64, u64)>)>,
     /// 正在写的推理块。封装 Claude 的签名时要原文，其余情况是空的。
     thought: Option<String>,
 }
@@ -117,11 +176,13 @@ pub struct Setup {
     pub keep_seals: bool,
     pub carry: bool,
     pub losses: Losses,
+    /// Gemini 和 Messages 客户端说了不要看思考：上游照样给的也不写文字，签名照旧。
+    pub hide: bool,
 }
 
 impl Flow {
     pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
-        let Setup { client, upstream, vendor, model, names, keep_seals, carry, losses } = setup;
+        let Setup { client, upstream, vendor, model, names, keep_seals, carry, losses, hide } = setup;
         Flow {
             client,
             upstream,
@@ -133,13 +194,16 @@ impl Flow {
             carry,
             out: String::new(),
             losses,
+            hide: hide && matches!(client, protocol::GEMINI | protocol::MESSAGES),
             usage: Usage::default(),
+            code: String::new(),
             stop: None,
             begun: false,
             finished: false,
             called: false,
             open: None,
             waiting: VecDeque::new(),
+            cited: HashSet::new(),
             thought: None,
         }
     }
@@ -157,6 +221,16 @@ impl Flow {
 
     pub fn finished(&self) -> bool {
         self.finished
+    }
+
+    /// 这个槽位正在写的参数是不是还没写完。
+    pub fn partial(&self, slot: u64) -> bool {
+        self.open.as_ref().is_some_and(|o| o.slot == slot && o.shape.started && !o.shape.whole())
+    }
+
+    /// 有工具调用的参数写到一半。
+    pub fn cut_short(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.shape.started && !o.shape.whole())
     }
 
     /// 上游说过它为什么停。
@@ -179,8 +253,48 @@ impl Flow {
         self.writer.text(text, &mut self.out);
     }
 
+    /// 画出来的图走客户端协议自己的图片位置。不写进正文：下一轮会当文字发回来按 Token 计费。
+    /// 时间和空间 O(图的长度)。
+    pub fn image(&mut self, url: &str) {
+        let fits = match self.client {
+            protocol::CHAT => true,
+            protocol::RESPONSES | protocol::GEMINI => data_url(url).is_some(),
+            _ => false,
+        };
+        if !fits {
+            self.losses.add("response.images");
+            return;
+        }
+        if self.queued(|| Waiting::Image(url.to_owned())) {
+            return;
+        }
+        self.end_thought();
+        self.writer.image(url, &mut self.out);
+    }
+
+    /// Messages 的引用要服务器给的 `encrypted_index`，造不出来，记下来。上游重发同一条只算一次。
+    /// 时间 O(网址长度)，空间 O(引用总长)。
+    pub fn cite(&mut self, cite: Cite) {
+        if self.client == protocol::MESSAGES {
+            self.losses.add("response.annotations");
+            return;
+        }
+        if !self.cited.insert((cite.url.clone(), cite.span)) {
+            return;
+        }
+        self.send_cite(cite);
+    }
+
+    fn send_cite(&mut self, cite: Cite) {
+        if self.queued(|| Waiting::Cite(cite.clone())) {
+            return;
+        }
+        self.end_thought();
+        self.writer.cite(&cite, &mut self.out);
+    }
+
     pub fn thinking(&mut self, text: &str) {
-        if text.is_empty() || self.queued(|| Waiting::Thinking(text.to_owned())) {
+        if text.is_empty() || self.hide || self.queued(|| Waiting::Thinking(text.to_owned())) {
             return;
         }
         self.start("", "");
@@ -193,7 +307,12 @@ impl Flow {
 
     /// 上游对刚才那段推理的签名。推理可以是空的。
     pub fn seal(&mut self, value: &str, redacted: bool) {
-        if value.is_empty() || self.queued(|| Waiting::Seal(value.to_owned(), redacted)) {
+        self.seal_from(None, value, redacted);
+    }
+
+    /// `of` 是签名的出处和上游不是同一家时用的，例如 Chat 中转后面的 Gemini。
+    pub fn seal_from(&mut self, of: Option<&'static str>, value: &str, redacted: bool) {
+        if value.is_empty() || self.queued(|| Waiting::Seal(value.to_owned(), redacted, of)) {
             return;
         }
         if redacted {
@@ -201,10 +320,17 @@ impl Flow {
         }
         self.start("", "");
         let thought = self.thought.take();
+        // Chat 客户端照 Gemini 的 OpenAI 兼容写法，签名挂在工具调用的 `extra_content` 上（同 AxonHub）。
+        if self.client == protocol::CHAT
+            && !redacted
+            && of.unwrap_or(&self.vendor) == signature::vendor_of(protocol::GEMINI)
+        {
+            self.writer.sign(value);
+        }
         let text = thought.as_deref().unwrap_or_default();
         let sealed = self
             .keep_seals
-            .then(|| signature::for_client(self.client, self.upstream, &self.vendor, text, value, redacted))
+            .then(|| signature::for_client(self.client, self.upstream, of.unwrap_or(&self.vendor), text, value, redacted))
             .flatten();
         if sealed.is_some() || thought.is_some() {
             self.writer.seal(sealed.as_deref(), &mut self.out);
@@ -237,16 +363,20 @@ impl Flow {
         let origin = self.names.find(name);
         let custom = origin.is_some_and(|n| n.form == Form::Custom);
         self.writer.call(id, name, origin, &mut self.out);
-        self.open =
-            Some(Open { slot, shape: Shape::default(), decoder: custom.then(Decoder::new), empty: true, custom });
+        let held = (self.client == protocol::MESSAGES && name == "Read").then(String::new);
+        let decoder = custom.then(Decoder::new);
+        self.open = Some(Open { slot, shape: Shape::default(), decoder, empty: true, custom, held });
     }
 
     pub fn args(&mut self, slot: u64, text: &str) -> Result<(), String> {
         if text.is_empty() {
             return Ok(());
         }
-        if self.open.as_ref().is_some_and(|o| o.slot == slot) {
-            self.write_args(text);
+        if let Some(open) = self.open.as_ref().filter(|o| o.slot == slot) {
+            // 百炼在参数写完后再发一个 `{}`，接上去就不是 JSON 了。
+            if !(open.shape.whole() && text.trim() == "{}") {
+                self.write_args(text);
+            }
             return Ok(());
         }
         for waiting in &mut self.waiting {
@@ -265,6 +395,9 @@ impl Flow {
         let Some(open) = self.open.as_mut().filter(|_| !text.is_empty()) else { return };
         open.shape.feed(text);
         open.empty = false;
+        if let Some(held) = &mut open.held {
+            return held.push_str(text);
+        }
         let Some(decoder) = &mut open.decoder else { return self.writer.args(text, &mut self.out) };
         let mut plain = String::new();
         decoder.feed(text, &mut plain);
@@ -290,7 +423,9 @@ impl Flow {
     /// 关上正在写的工具调用。
     fn close(&mut self) {
         let Some(open) = self.open.take() else { return };
-        if let Some(decoder) = open.decoder {
+        if let Some(held) = open.held.filter(|held| !held.is_empty()) {
+            self.writer.args(&without_empty_pages(&held), &mut self.out);
+        } else if let Some(decoder) = open.decoder {
             let mut plain = String::new();
             decoder.finish(&mut plain);
             if !plain.is_empty() {
@@ -323,8 +458,10 @@ impl Flow {
         {
             match next {
                 Waiting::Text(text) => self.text(&text),
+                Waiting::Image(url) => self.image(&url),
+                Waiting::Cite(cite) => self.send_cite(cite),
                 Waiting::Thinking(text) => self.thinking(&text),
-                Waiting::Seal(value, redacted) => self.seal(&value, redacted),
+                Waiting::Seal(value, redacted, of) => self.seal_from(of, &value, redacted),
                 Waiting::Call { slot, id, name, args, ended } => {
                     self.call(slot, &id, &name);
                     self.write_args(&args);
@@ -358,10 +495,28 @@ impl Flow {
         self.writer.finish(stop, &self.usage, &mut self.out);
     }
 
+    /// 记下错误体里的错误码，之后的 `fail` 带给客户端：客户端靠它决定压缩还是重试。
+    pub fn code_from(&mut self, body: &Node<'_>) {
+        let error = body.get("error").unwrap_or(body);
+        if let Some(code) = error.str("code").or_else(|| error.str("status")).or_else(|| error.str("type")) {
+            code.clone_into(&mut self.code);
+        }
+    }
+
     /// 用客户端协议的错误事件收尾，不补假的结束。
     pub fn fail(&mut self, message: &str) {
         if !std::mem::replace(&mut self.finished, true) {
-            self.writer.error(message, &mut self.out);
+            let mut message = Cow::Borrowed(message);
+            if let Some(marker) = elaina_plugin::rejected(&self.code, &message) {
+                if marker == "prompt_too_long" {
+                    "context_length_exceeded".clone_into(&mut self.code);
+                }
+                // Claude Code 靠这个固定标记决定压缩或去掉旧推理重试。
+                if self.client == protocol::MESSAGES {
+                    message = format!("capability_rejected: {marker} {message}").into();
+                }
+            }
+            self.writer.error(&message, &self.code, &mut self.out);
         }
     }
 }
@@ -391,6 +546,7 @@ impl Ids {
 /// 一次写完的响应里的一块。
 pub enum Piece {
     Text(String),
+    Image(String),
     Thinking { text: String, seal: Option<String> },
     Call { id: String, name: String, namespace: Option<String>, form: Form, args: String },
 }
@@ -403,6 +559,9 @@ pub struct Answer {
     pub stop: Stop,
     pub usage: Usage,
     pub tier: String,
+    pub cites: Vec<Cite>,
+    /// 调用编号和它的 Gemini 思考签名。
+    pub signs: Vec<(String, String)>,
 }
 
 /// 非流式：先攒着，结束时一次写出。
@@ -411,11 +570,12 @@ pub struct Collector {
     write: fn(&Answer, &mut Ids, &mut String),
     ids: Ids,
     fresh: bool,
+    sign: Option<String>,
 }
 
 impl Collector {
     pub fn new(ids: Ids, write: fn(&Answer, &mut Ids, &mut String)) -> Collector {
-        Collector { answer: Answer::default(), write, ids, fresh: true }
+        Collector { answer: Answer::default(), write, ids, fresh: true, sign: None }
     }
 }
 
@@ -436,6 +596,18 @@ impl Writer for Collector {
         }
     }
 
+    fn image(&mut self, url: &str, _out: &mut String) {
+        self.answer.pieces.push(Piece::Image(url.to_owned()));
+    }
+
+    fn sign(&mut self, seal: &str) {
+        self.sign = Some(seal.to_owned());
+    }
+
+    fn cite(&mut self, cite: &Cite, _out: &mut String) {
+        self.answer.cites.push(cite.clone());
+    }
+
     fn thinking(&mut self, text: &str, _out: &mut String) {
         match self.answer.pieces.last_mut() {
             Some(Piece::Thinking { text: last, .. }) if !self.fresh => last.push_str(text),
@@ -454,8 +626,12 @@ impl Writer for Collector {
     }
 
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, _out: &mut String) {
+        let id = self.ids.or_new(id, "call_");
+        if let Some(seal) = self.sign.take() {
+            self.answer.signs.push((id.clone(), seal));
+        }
         self.answer.pieces.push(Piece::Call {
-            id: self.ids.or_new(id, "call_"),
+            id,
             name: origin.map_or(name, |n| &n.name).to_owned(),
             namespace: origin.and_then(|n| n.namespace.clone()),
             form: origin.map_or(Form::Function, |n| n.form),
@@ -478,7 +654,12 @@ impl Writer for Collector {
     }
 
     /// 非流式的错误由主程序写，这里不会走到。
-    fn error(&mut self, _message: &str, _out: &mut String) {}
+    fn error(&mut self, _message: &str, _code: &str, _out: &mut String) {}
+}
+
+/// data URL 拆成类型和 base64。
+pub fn data_url(url: &str) -> Option<(&str, &str)> {
+    url.strip_prefix("data:")?.split_once(";base64,")
 }
 
 /// Unix 秒。

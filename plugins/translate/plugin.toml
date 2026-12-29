@@ -33,6 +33,8 @@ no_messages = { zh = "缺少 messages", en = "messages is missing" }
 mcp_servers = { zh = "mcp_servers 仅 Anthropic 支持执行，无法转换", en = "Only Anthropic can run mcp_servers; it cannot be converted" }
 cached_content = { zh = "cachedContent 引用了 Google 侧缓存，无法转换", en = "cachedContent points to a cache stored by Google and cannot be converted" }
 candidate_count = { zh = "格式转换不支持 candidateCount 大于 1", en = "candidateCount above 1 cannot be converted" }
+system_only = { zh = "只有系统提示词，没有对话消息", en = "Only a system prompt, no conversation message" }
+tool_names = { zh = "两个工具拼出来的名字相同：%{name}", en = "Two tools end up with the same name: %{name}" }
 no_contents = { zh = "缺少 contents", en = "contents is missing" }
 gemini_blocked = { zh = "Gemini 拒绝了该输入：%{reason}", en = "Gemini rejected this input: %{reason}" }
 gemini_bad_call = { zh = "Gemini 返回的工具调用格式错误：%{reason}", en = "Gemini returned a malformed tool call: %{reason}" }

@@ -723,6 +723,41 @@ pub fn without_thinking(body: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// 给 Messages 请求里没带 thinking 块的历史回复开头补一个空的，DeepSeek 的思考模式要求每条都带；其余字节不动。
+/// 没有可补的返回 `None`。时间 O(正文)。
+pub fn with_thinking(body: &[u8]) -> Option<Vec<u8>> {
+    const EMPTY: &[u8] = br#"{"type":"thinking","thinking":""}"#;
+    let messages = member(body, "messages")?;
+    let mut changed = false;
+    let is = |block: &[u8], kind: &[u8]| member(block, "type").is_some_and(|found| found == kind);
+    let kept: Vec<Vec<u8>> = items(messages)
+        .into_iter()
+        .map(|message| {
+            let reply = member(message, "role").is_some_and(|role| role == b"\"assistant\"");
+            let content = member(message, "content").filter(|_| reply);
+            let added = content.and_then(|content| {
+                let new = match content.first()? {
+                    b'"' if content == b"\"\"" => [b"[", EMPTY, b"]"].concat(),
+                    b'"' => [b"[", EMPTY, br#",{"type":"text","text":"#, content, b"}]"].concat(),
+                    b'[' => {
+                        let blocks = items(content);
+                        if blocks.iter().any(|b| is(b, b"\"thinking\"") || is(b, b"\"redacted_thinking\"")) {
+                            return None;
+                        }
+                        let comma: &[u8] = if blocks.is_empty() { b"" } else { b"," };
+                        [b"[", EMPTY, comma, &content[1..]].concat()
+                    }
+                    _ => return None,
+                };
+                Some(replaced(message, content, &new))
+            });
+            changed |= added.is_some();
+            added.unwrap_or_else(|| message.to_vec())
+        })
+        .collect();
+    changed.then(|| replaced(body, messages, &[&b"["[..], &kept.join(&b","[..]), b"]"].concat()))
+}
+
 /// 把 `outer` 里的一段 `old`（必须是它的切片）换成 `new`。
 fn replaced(outer: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
     let start = old.as_ptr() as usize - outer.as_ptr() as usize;

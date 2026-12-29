@@ -549,6 +549,8 @@ pub(crate) struct Relay {
     idle: Duration,
     timer: Option<Pin<Box<Sleep>>>,
     broken: Option<io::Error>,
+    /// 客户端已经拿到过正文，Responses 的流里也就有了 `response.created`。
+    opened: bool,
 }
 
 impl Relay {
@@ -568,7 +570,9 @@ impl Relay {
             idle,
             timer: None,
             broken: None,
+            opened: false,
         };
+        relay.opened = !relay.answer.ready.is_empty();
         relay.watch();
         relay
     }
@@ -634,6 +638,7 @@ impl Relay {
         if let Err(reason) = self.answer.feed(chunk) {
             return self.cut(reason);
         }
+        self.opened |= !self.answer.ready.is_empty();
         self.watch();
     }
 
@@ -675,6 +680,9 @@ impl Relay {
                 self.spoke = now;
                 let ping: &[u8] = match self.log.record().req.protocol {
                     Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                    // Codex 按事件算空闲时间，注释行不算；它忽略不认识的 type。OpenAI SDK 的流助手
+                    // 要求第一个事件是 `response.created`，之前还是发注释。
+                    Protocol::Responses if self.opened => b"data: {\"type\":\"keepalive\"}\n\n",
                     _ => b": keepalive\n\n",
                 };
                 self.answer.ready.push_back(Bytes::from_static(ping));

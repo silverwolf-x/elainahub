@@ -121,6 +121,10 @@ pub static RULES: &[Rule] = rules! {
     41 None         StripOnce   None, |f| {
         !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
+    47 None         StripOnce   None, |f| {
+        !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.seen.status == 400
+            && f.text.contains("in the thinking mode must be passed back")
+    };
     46 None         Candidate   None, |f| {
         f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
@@ -167,7 +171,17 @@ const CODES: [&str; 8] = [
     "/code",
     "/type",
 ];
-const MESSAGES: [&str; 6] = ["/error/message", "/response/error/message", "/message", "/error", "/detail", "/msg"];
+const MESSAGES: [&str; 9] = [
+    "/error/message",
+    "/error/error/message",
+    "/errors/message",
+    "/errors/0/message",
+    "/response/error/message",
+    "/message",
+    "/error",
+    "/detail",
+    "/msg",
+];
 
 fn strings<'a>(json: &'a Value, at: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
     at.iter().filter_map(|p| json.pointer(p)?.as_str())
@@ -355,6 +369,8 @@ impl<'a> Facts<'a> {
     }
 
     fn foreign_reasoning(&self) -> bool {
+        // Claude 的原文有时给字段名加反引号。
+        let plain = || self.text.replace('`', "");
         self.seen.status == 400
             && (self.code(&["invalid_encrypted_content"])
                 || self.text.contains("encrypted")
@@ -365,8 +381,13 @@ impl<'a> Facts<'a> {
                         "not issued to",
                     ])
                 || self.text.contains("items are not persisted when")
-                // Claude 思考块的签名无效。原文出自 sub2api 的 `gateway_upstream_response.go`（AxonHub 没有同类匹配），没有实测过。
-                || self.says(&["invalid `signature` in `thinking`", "invalid signature in thinking"]))
+                // Claude 思考块的签名无效、和这段对话对不上，或密文块读不了。原文出自 sub2api 的
+                // `gateway_upstream_response.go` 和 magpie 的 `thinking_bound.go`，没有实测过。
+                // `invalid ` 带空格，免得认到错误类型 `invalid_request_error` 上。
+                || Some(plain()).is_some_and(|text| {
+                    text.contains("invalid signature in thinking")
+                        || text.contains("redacted_thinking") && text.contains("invalid ")
+                }))
     }
 }
 

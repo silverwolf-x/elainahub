@@ -1,22 +1,27 @@
 //! Anthropic Messages，Claude Code 用的协议。
 //! 移植自 pansy `proto/anthropic.rs`（MIT，提交 2c32011）。补了缓存断点、结构化输出、文件和丢失报告；
 //! 新款 Claude 改用 adaptive 推理。
-use elaina_plugin::protocol;
+use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write};
 use crate::ir::{
+    status_of_code,
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Part, Reasoning, Request, Role, Seal, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, push,
 };
 use crate::json::{self, Kind, List, Node, Object, sse};
 use crate::names::Name;
-use crate::{Context, cache_marks, custom_tools, models, signature};
+use crate::{Context, cache_marks, chat, custom_tools, models, signature};
 
 /// Claude Code 放在 system 开头的计费标记，每个请求都变，会让别家的前缀缓存失效。
 const BILLING: &str = "x-anthropic-billing-header:";
 /// 推理预算之外，至少给回答留这么多 token。
 const ANSWER: u64 = 4096;
+
+fn billing(text: &str) -> bool {
+    text.trim_start().get(..BILLING.len()).is_some_and(|head| head.eq_ignore_ascii_case(BILLING))
+}
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -42,6 +47,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("metadata.", metadata);
     }
     match body.take("system").map(|n| n.kind) {
+        // 字符串写法里计费头是第一行，后面是正经的提示词。
+        Some(Kind::Text(text)) if billing(&text) => {
+            context.losses.add("system.x-anthropic-billing-header");
+            if let Some((_, rest)) = text.trim_start().split_once('\n') {
+                request.system.push(Block::new(rest.to_owned()));
+            }
+        }
         Some(Kind::Text(text)) => request.system.push(Block::new(text)),
         Some(Kind::List(blocks)) => {
             for mut fields in blocks.into_iter().filter_map(Node::into_fields) {
@@ -49,7 +61,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 let text = fields.text("text").unwrap_or_default();
                 let cache = cache_marks::read(&mut fields, "system[].cache_control");
                 context.losses.rest("system[].", fields);
-                if text.trim_start().starts_with(BILLING) {
+                if billing(&text) {
                     context.losses.add("system[].x-anthropic-billing-header");
                 } else if !text.is_empty() {
                     request.system.push(Block { text, cache });
@@ -59,14 +71,28 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         _ => {}
     }
     for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
-        let Some(mut message) = message.into_fields() else { continue };
-        let role = if message.text("role").as_deref() == Some("assistant") { Role::Assistant } else { Role::User };
+        let Some(mut message) = message.into_fields() else {
+            context.losses.add("messages[]");
+            continue;
+        };
+        let role = match message.text("role").as_deref() {
+            Some("assistant") => Role::Assistant,
+            Some("user" | "system") => Role::User,
+            _ => {
+                context.losses.add("messages[].role");
+                Role::User
+            }
+        };
         let parts = match message.take("content").map(|n| n.kind) {
             Some(Kind::Text(text)) if !text.is_empty() => vec![Part::Text(Block::new(text))],
             Some(Kind::List(blocks)) => {
                 blocks.into_iter().filter_map(|b| part(b, "messages[].content[]", context)).collect()
             }
-            _ => Vec::new(),
+            Some(Kind::Text(_)) => Vec::new(),
+            _ => {
+                context.losses.add("messages[].content");
+                Vec::new()
+            }
         };
         context.losses.rest("messages[].", message);
         push(&mut request.messages, role, parts);
@@ -79,25 +105,39 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             Some("any") => Some(Choice::Required),
             Some("none") => Some(Choice::None),
             Some("tool") => choice.text("name").map(Choice::Tool),
-            _ => Some(Choice::Auto),
+            Some("auto") => Some(Choice::Auto),
+            _ => {
+                context.lose(Field::Choice);
+                Some(Choice::Auto)
+            }
         };
         request.parallel = choice.take("disable_parallel_tool_use").and_then(|n| n.as_bool()).map(|off| !off);
     }
     let mut output = body.fields("output_config").unwrap_or_default();
-    let effort = output.text("effort").and_then(|e| Effort::parse(&e));
+    let effort = output.text("effort").and_then(|e| {
+        let known = Effort::parse(&e);
+        if known.is_none() {
+            context.lose(Field::Reasoning);
+        }
+        known
+    });
     if let Some(mut format) = output.fields("format") {
         request.format = format.take("schema").map(|schema| Format::Schema {
             name: None,
             description: None,
             schema: schema.raw.into(),
-            strict: true,
+            // Claude 和 Gemini 的格式要求不按 OpenAI 严格模式的规矩写，开严格会被拒。
+            strict: false,
         });
     }
     context.losses.rest("output_config.", output);
     let thinking = body.fields("thinking");
+    let shown = thinking.as_ref().and_then(|t| t.0.iter().find(|(k, _)| k == "display")).and_then(|(_, v)| v.text());
+    request.hide_thoughts = shown == Some("omitted");
     let kind = thinking.as_ref().and_then(|t| t.0.iter().find(|(k, _)| k == "type")).and_then(|(_, v)| v.text());
     request.reasoning = match kind {
-        Some("disabled") => Some(Reasoning { effort: Some(Effort::None), budget: None }),
+        // `between_tools` 是不收 `disabled` 的型号关思考的写法。
+        Some("disabled" | "between_tools") => Some(Reasoning { effort: Some(Effort::None), budget: None }),
         Some("enabled") => {
             let budget = thinking.and_then(|mut t| t.take("budget_tokens")).and_then(|n| n.as_u64());
             Some(Reasoning { effort, budget })
@@ -177,7 +217,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
                     return None;
                 }
             };
-            Part::Media(Media { image: kind == "image", source, name, cache })
+            Part::Media(Media { image: kind == "image", source, name, detail: None, cache })
         }
         "thinking" => {
             let text = fields.text("thinking").unwrap_or_default();
@@ -242,9 +282,42 @@ fn write_text(list: &mut List<'_>, block: &Block<'_>) {
     }
 }
 
+/// base64 解成 UTF-8 文字，不是的给 `None`。时间和空间 O(长度)。
+fn decoded(data: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    let (mut bits, mut have) = (0u32, 0u32);
+    for byte in data.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
         Part::Text(block) => write_text(list, block),
+        // Claude 的 base64 文件只收 PDF：文字类文件按文字写，别的记为丢失。
+        Part::Media(Media { image: false, source: Source::Data { mime, data }, cache, .. })
+            if mime.as_ref() != "application/pdf" =>
+        {
+            let textual = mime.starts_with("text/") || matches!(mime.as_ref(), "application/json" | "application/xml");
+            match textual.then(|| decoded(data)).flatten() {
+                Some(text) => write_text(list, &Block { text: text.into(), cache: *cache }),
+                None => context.losses.add("messages[].content[].document"),
+            }
+        }
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
             o.object("source", |o| match &media.source {
@@ -327,7 +400,9 @@ const FAST_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-m
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let version = models::claude(context.model);
-    let adaptive = version.is_some_and(|v| v >= (4, 6));
+    // 价表说了就听价表的，没说按版本号。
+    let said = |bit| context.about.wire & bit != 0;
+    let adaptive = said(about::ADAPTIVE) || !said(about::NOT_ADAPTIVE) && version.is_some_and(|v| v >= (4, 6));
     let modern = version.is_some_and(|v| v >= (4, 7));
     // 客户端没给上限：渠道写了的优先，再是价表里这个模型的，最后是插件设置。
     let most = match context.about.output {
@@ -386,10 +461,19 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if !request.system.is_empty() {
             o.list("system", |l| request.system.iter().for_each(|b| write_text(l, b)));
         }
+        // DeepSeek 开着思考时，历史助手消息要有 thinking 块；客户端没带回来的补空块。
+        let pad = context.model.to_ascii_lowercase().contains("deepseek")
+            && !request.reasoning.is_some_and(|r| r.off());
         o.list("messages", |l| {
             for message in &request.messages {
                 let mut blocks = String::new();
                 json::list(&mut blocks, |l| message.parts.iter().for_each(|p| write_part(l, p, context)));
+                let thought = |p: &Part<'_>| {
+                    matches!(p, Part::Thinking(t) if context.settings.signature && t.own(&context.vendor).is_some())
+                };
+                if pad && message.role == Role::Assistant && blocks != "[]" && !message.parts.iter().any(thought) {
+                    blocks.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
+                }
                 if blocks != "[]" {
                     l.object(|o| {
                         o.str("role", if message.role == Role::User { "user" } else { "assistant" });
@@ -405,7 +489,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     o.str("type", "adaptive");
                     // 4.7 起默认不给推理文字。
                     if modern {
-                        o.str("display", "summarized");
+                        o.str("display", if request.hide_thoughts { "omitted" } else { "summarized" });
                     }
                 });
                 effort = reasoning.effort();
@@ -429,6 +513,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 });
             }
             // 5 代起多数型号关不掉推理，只能用最低一档。
+            None if request.reasoning.is_some_and(|r| r.off()) && context.about.wire & about::BETWEEN_TOOLS != 0 => {
+                o.object("thinking", |o| o.str("type", "between_tools"));
+            }
             None if request.reasoning.is_some_and(|r| r.off()) && version.is_some_and(|v| v >= (5, 0)) => {
                 effort = Some(Effort::Low);
                 context.lose(Field::Reasoning);
@@ -470,7 +557,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
             });
         }
-        if let Some(user) = &request.user {
+        if let Some(user) = request.cache_key.as_ref().or(request.user.as_ref()) {
             o.object("metadata", |o| o.str("user_id", user));
         }
         if let Some(mark) = request.cache {
@@ -480,8 +567,15 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put("stream", true);
         }
     });
-    if request.verbosity.is_some() {
-        context.lose(Field::Verbosity);
+    for (dropped, field) in [
+        (request.verbosity.is_some(), Field::Verbosity),
+        (request.seed.is_some(), Field::Seed),
+        (request.presence_penalty.is_some(), Field::PresencePenalty),
+        (request.frequency_penalty.is_some(), Field::FrequencyPenalty),
+    ] {
+        if dropped {
+            context.lose(field);
+        }
     }
     if request.tier.is_some() && !fast {
         context.lose(Field::Tier);
@@ -576,7 +670,7 @@ fn stop_text(stop: Stop) -> &'static str {
 }
 
 fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
-    node.at(&["error", "message"]).and_then(Node::text).unwrap_or("The upstream reported an error without a reason")
+    chat::message_of(node).or_else(|| node.str("message")).unwrap_or("The upstream reported an error without a reason")
 }
 
 /// 读 Anthropic 的响应。
@@ -584,6 +678,16 @@ fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
 pub struct Upstream {
     /// 流里的块编号就是工具调用的编号，只有它是工具时才有结束。
     tools: Vec<u64>,
+    /// 签名可能分几段到，块结束时一起封。
+    signature: String,
+}
+
+/// 只带网页引用；指向请求里文档的那些没有网址。
+fn cite(citation: &Node<'_>, flow: &mut Flow) {
+    match Cite::read(citation) {
+        Some(cite) => flow.cite(cite),
+        None => flow.losses.add("response.content[].citations"),
+    }
 }
 
 impl Upstream {
@@ -598,7 +702,12 @@ impl Upstream {
                 flow.seal(block.str("signature").unwrap_or_default(), false);
             }
             "redacted_thinking" => flow.seal(block.str("data").unwrap_or_default(), true),
-            "text" => flow.text(block.str("text").unwrap_or_default()),
+            "text" => {
+                flow.text(block.str("text").unwrap_or_default());
+                for citation in block.list("citations") {
+                    cite(citation, flow);
+                }
+            }
             kind => flow.losses.add(&format!("response.content[].{kind}")),
         }
     }
@@ -624,8 +733,13 @@ impl Reader for Upstream {
                 let Some(delta) = data.get("delta") else { return Ok(()) };
                 match delta.str("type").unwrap_or_default() {
                     "text_delta" => flow.text(delta.str("text").unwrap_or_default()),
+                    "citations_delta" => {
+                        if let Some(citation) = delta.get("citation") {
+                            cite(citation, flow);
+                        }
+                    }
                     "thinking_delta" => flow.thinking(delta.str("thinking").unwrap_or_default()),
-                    "signature_delta" => flow.seal(delta.str("signature").unwrap_or_default(), false),
+                    "signature_delta" => self.signature.push_str(delta.str("signature").unwrap_or_default()),
                     "input_json_delta" => {
                         flow.args(data.number("index"), delta.str("partial_json").unwrap_or_default())?;
                     }
@@ -634,6 +748,7 @@ impl Reader for Upstream {
             }
             "content_block_stop" => {
                 let index = data.number("index");
+                flow.seal(&std::mem::take(&mut self.signature), false);
                 if self.tools.contains(&index) {
                     flow.call_end(index);
                 }
@@ -647,7 +762,10 @@ impl Reader for Upstream {
                 }
             }
             "message_stop" => flow.finish(),
-            "error" => flow.fail(message_of(data)),
+            "error" => {
+                flow.code_from(data);
+                flow.fail(message_of(data));
+            }
             "ping" => {}
             kind => flow.losses.add(&format!("event:{kind}")),
         }
@@ -798,15 +916,21 @@ impl Write for Client {
         sse(out, "message_stop", |_| {});
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        error(message, out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        error(message, code, out);
     }
 }
 
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     sse(out, "error", |o| {
         o.object("error", |o| {
-            o.str("type", "api_error");
+            let kind = match status_of_code(code) {
+                429 => "rate_limit_error",
+                400 => "invalid_request_error",
+                503 => "overloaded_error",
+                _ => "api_error",
+            };
+            o.str("type", kind);
             o.str("message", message);
         });
     });
@@ -831,6 +955,8 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                         o.str("type", "text");
                         o.str("text", text);
                     }
+                    // `Flow::image` 不把图交给 Messages，记在丢失报告里。
+                    Piece::Image(_) => {}
                     Piece::Thinking { text, seal } => {
                         o.str("type", "thinking");
                         o.str("thinking", text);

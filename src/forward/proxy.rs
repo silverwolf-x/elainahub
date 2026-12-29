@@ -39,7 +39,7 @@ use crate::plugins::Opening;
 use crate::routing::route::{CLOSED, MAX_TRIES, Pick, Route, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
-use crate::server::{Body, error_reply, json_reply};
+use crate::server::{Body, coded_reply, json_reply};
 use crate::types::{
     AccountKind, AttemptState, CompactKind, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
@@ -256,6 +256,7 @@ pub(crate) async fn forward(
         version: 0,
         waited: false,
         stripped: None,
+        padded_for: None,
         sealed: false,
         rewritten: false,
         collect: false,
@@ -336,16 +337,31 @@ fn only_off(snapshot: &Snapshot, model: &str) -> bool {
 }
 
 /// 网关自己拒绝这个请求。
-fn reject(mut log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
+fn reject(log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
+    refused(log, status, say, None, None)
+}
+
+/// `marker` 是给 Claude Code 认的拒绝原因，只写给 Messages 客户端。
+fn refused(
+    mut log: Log,
+    status: StatusCode,
+    say: impl Into<Said>,
+    code: Option<String>,
+    marker: Option<&str>,
+) -> Response<Body> {
     log.keep_request();
+    let code = code.map(|c| log.masked(c));
     let say = say.into();
     let message = say.text(&log.language());
-    let message = log.masked(message);
+    let mut message = log.masked(message);
     let record = log.record();
+    if let Some(marker) = marker.filter(|_| record.req.protocol == Protocol::Messages) {
+        message = format!("capability_rejected: {marker} {message}");
+    }
     record.status = status.as_u16();
     record.outcome = outcome::ERROR;
     record.error = Some(say);
-    let response = error_reply(record.req.protocol, status, &message);
+    let response = coded_reply(record.req.protocol, status, &message, code);
     record.res_headers.clone_from(response.headers());
     response
 }
@@ -458,8 +474,10 @@ struct Flow<'a> {
     renewed: bool,
     version: u32,
     waited: bool,
-    /// 剥掉加密推理后的正文。
+    /// 被拒后改过、用来重试的正文：剥掉了加密推理，或者补了空的 thinking 块。
     stripped: Option<Bytes>,
+    /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
+    padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
     sealed: bool,
     /// 这一次把旧写法的压缩请求改成了新写法。
@@ -708,13 +726,15 @@ impl Flow<'_> {
             Err(e) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
         };
         let pool = self.engine.app.upstreams.sockets.clone();
+        // 只有 Codex 账号走增量：它那边 `store=false`，回复只记在这条连接上。
+        let track = self.log.kind() == AccountKind::Codex && self.log.record().req.operation == operation::GENERATE;
         let skip = if pool.cooling(account, url) {
             Err(ws::FALLBACK_COOLING)
         } else {
-            apart(bytes.len(), || ws::create(&bytes)).ok_or(ws::FALLBACK_BODY)
+            apart(bytes.len(), || ws::create(&bytes, track)).ok_or(ws::FALLBACK_BODY)
         };
-        let message = match skip {
-            Ok(message) => Bytes::from(message),
+        let create = match skip {
+            Ok(create) => create,
             Err(reason) => {
                 self.log.this().ws_fallback = reason;
                 return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
@@ -742,7 +762,9 @@ impl Flow<'_> {
         });
         // 101 的头属于整条连接，复用时是旧的，不带。
         let mut idle = key.and_then(|key| pool.take(key));
-        let (mut headers, mut live) = loop {
+        // 上游说找不到要续的回复时，只用全量再发一次。
+        let mut resend = false;
+        let (mut headers, live) = loop {
             let reused = idle.is_some();
             let (headers, conn) = match idle.take() {
                 Some(conn) => (HeaderMap::new(), conn),
@@ -766,33 +788,42 @@ impl Flow<'_> {
                 }
             };
             let failed = |e: std::io::Error| (Lost::Connect, Said::new("attempt.connect_failed").with("why", e.to_string()));
-            let mut live = ws::Live::new(pool.clone(), key, conn, message.clone()).map_err(failed)?;
+            let last = conn.last.as_ref().filter(|_| !resend);
+            let Some(message) = apart(bytes.len(), || create.message(last)) else {
+                self.log.this().ws_fallback = ws::FALLBACK_BODY;
+                return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+            };
+            let delta = message.delta;
+            let mut live = ws::Live::new(pool.clone(), key, conn, message).map_err(failed)?;
             match live.send(reused).await {
-                Ok(true) => break (headers, live),
+                Ok(true) => {}
                 // 旧连接已经坏了，什么都没写，换新连接发一次。
-                Ok(false) => {}
+                Ok(false) => continue,
                 // 写到一半或超时：上游可能已经收到，不换账号重发。
                 Err(e) => {
                     self.unknown = true;
                     return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string())));
                 }
             }
-        };
-        let this = self.log.this();
-        this.upstream_ws = true;
-        this.ws_conn = live.id();
-        // 等第一条消息的期限和 `hold` 等首个事件的一样。
-        let deadline = (self.sent_at + self.log.first_timeout()).min(self.begin + STREAM_BUDGET);
-        match timeout_at(deadline, live.first()).await {
-            Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
-            Ok(Err(e)) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
-            // 上游明说没做，同一账号改走 HTTP。原因在落盘时遮凭据。
-            Ok(Ok(Some(why))) => {
-                self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, why);
-                return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+            let this = self.log.this();
+            this.upstream_ws = true;
+            this.ws_conn = live.id();
+            // 等第一条消息的期限和 `hold` 等首个事件的一样。
+            let deadline = (self.sent_at + self.log.first_timeout()).min(self.begin + STREAM_BUDGET);
+            let got = timeout_at(deadline, live.first(delta)).await;
+            match got {
+                Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
+                Ok(Err(e)) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
+                // 上游明说没做，同一账号改走 HTTP。原因在落盘时遮凭据。
+                Ok(Ok(Some(why))) => {
+                    self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, why);
+                    return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+                }
+                // 这条连接不再用，下一轮开新的，自然是全量。
+                Ok(Ok(None)) if delta && live.lost() => resend = true,
+                Ok(Ok(None)) => break (headers, live),
             }
-            Ok(Ok(None)) => {}
-        }
+        };
         for name in ["connection", "upgrade", "sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"] {
             headers.remove(name);
         }
@@ -1265,7 +1296,7 @@ impl Flow<'_> {
             return Step::Same(pick, "attempt.compact");
         }
         if decision.next == Next::StripOnce {
-            if !self.strip() {
+            if !self.strip(decision.rule, pick.account.id) {
                 decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
                 self.log.this().rule = decision.rule;
             }
@@ -1322,21 +1353,30 @@ impl Flow<'_> {
         pick
     }
 
-    /// 剥掉加密推理和 Claude 的 thinking 块。返回 false 表示没有可剥的。
-    fn strip(&mut self) -> bool {
+    /// 按拒绝的原因改正文：R47 给历史回复补空的 thinking 块，其余剥掉加密推理和 thinking 块。返回 false 表示没有可改的。
+    fn strip(&mut self, rule: u8, account: u32) -> bool {
+        self.padded_for = (rule == 47).then_some(account);
         let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
-        let stripped = scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body));
+        let stripped = if rule == 47 {
+            // 转换过协议的请求，手里这份正文不是 Messages 的写法。
+            scan::with_thinking(&body).filter(|_| self.protocol == Protocol::Messages)
+        } else {
+            scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body))
+        };
         self.stripped = stripped.map(Bytes::from);
         self.stripped.is_some()
     }
 
-    /// 完整的正文，剥过就是剥过的。
+    /// 这次尝试要用的改过的正文。
+    fn retry_body(&self) -> Option<Bytes> {
+        let elsewhere = self.padded_for.is_some_and(|id| self.log.account().is_none_or(|a| a.id != id));
+        self.stripped.clone().filter(|_| !elsewhere)
+    }
+
+    /// 完整的正文，改过就是改过的。
     fn latest(&self) -> Bytes {
-        match &self.stripped {
-            Some(body) => body.clone(),
-            None => self.upload.whole(),
-        }
+        self.retry_body().unwrap_or_else(|| self.upload.whole())
     }
 
     /// 发给上游的路径、正文，以及响应怎么变回来。
@@ -1406,9 +1446,9 @@ impl Flow<'_> {
         } else if let Some(forced) = forced {
             let whole = self.latest();
             let session = scan::session_header(&self.log.record().req.headers);
-            forced.apply(&whole, session).map(Bytes::from).or_else(|| self.stripped.clone())
+            forced.apply(&whole, session).map(Bytes::from).or_else(|| self.retry_body())
         } else {
-            self.stripped.clone()
+            self.retry_body()
         };
         let name = renamed.as_ref().map(|_| escaped(model));
         let body = match &edited {
@@ -1480,8 +1520,21 @@ impl Flow<'_> {
                 false => answer.head.status,
             };
             let message = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()));
+            // 客户端靠错误码决定压缩还是重试。时间和空间 O(错误正文)，上限 MAX_ERROR_BODY。
+            // 不是 JSON 的正文没有错误码，原文仍记在请求记录里。
+            let code = serde_json::from_slice::<serde_json::Value>(&answer.error).ok().and_then(|body| {
+                // Responses 的 `response.failed` 把错误包在 `response` 里。
+                let root = body.get("response").unwrap_or(&body);
+                root.get("error").unwrap_or(root).get("code")?.as_str().map(str::to_owned)
+            });
+            let said = rules::message(&answer.error).unwrap_or_default();
             self.log.record().error_body = answer.error;
-            let mut response = reject(self.log, status, message);
+            let marker = elaina_plugin::rejected(code.as_deref().unwrap_or_default(), &said);
+            let code = match marker {
+                Some("prompt_too_long") => Some("context_length_exceeded".to_owned()),
+                _ => code,
+            };
+            let mut response = refused(self.log, status, message, code, marker);
             if let Some(after) = answer.head.headers.remove(RETRY_AFTER) {
                 response.headers_mut().insert(RETRY_AFTER, after);
             }

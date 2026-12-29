@@ -28,10 +28,17 @@ pub struct Request<'a> {
     pub verbosity: Option<Text<'a>>,
     pub tier: Option<Text<'a>>,
     pub user: Option<Text<'a>>,
+    /// OpenAI 客户端的 `prompt_cache_key`。和用户标识分开存，各写各的。
+    pub cache_key: Option<Text<'a>>,
     /// Messages 顶层的自动断点。
     pub cache: Option<Mark<'a>>,
     /// Chat 客户端要不要末尾的用量块。
     pub usage_chunk: bool,
+    /// 客户端说了不要看思考。
+    pub hide_thoughts: bool,
+    pub seed: Option<&'a str>,
+    pub presence_penalty: Option<&'a str>,
+    pub frequency_penalty: Option<&'a str>,
 }
 
 /// 一段文字，和它后面的缓存断点。
@@ -79,7 +86,24 @@ pub struct Media<'a> {
     pub image: bool,
     pub source: Source<'a>,
     pub name: Option<Text<'a>>,
+    /// OpenAI 的图片清晰度。
+    pub detail: Option<Text<'a>>,
     pub cache: Option<Mark<'a>>,
+}
+
+impl Media<'_> {
+    /// 音频或视频。内联的看类型，网址看扩展名。
+    pub fn kind_av(&self) -> Option<&'static str> {
+        match &self.source {
+            Source::Data { mime, .. } if mime.starts_with("audio/") => Some("audio"),
+            Source::Data { mime, .. } if mime.starts_with("video/") => Some("video"),
+            Source::Url(url) if !self.image => {
+                let path = url.split(['?', '#']).next()?;
+                [".mp4", ".mov", ".webm"].iter().any(|e| path.ends_with(e)).then_some("video")
+            }
+            _ => None,
+        }
+    }
 }
 
 pub enum Source<'a> {
@@ -235,6 +259,9 @@ pub enum Format<'a> {
 /// 目标协议没有的字段，在客户端协议里叫什么。
 #[derive(Clone, Copy)]
 pub enum Field {
+    Seed,
+    PresencePenalty,
+    FrequencyPenalty,
     Temperature,
     TopP,
     TopK,
@@ -245,7 +272,6 @@ pub enum Field {
     Tier,
     User,
     Format,
-    Strict,
     Thinking,
     Failed,
     Orphan,
@@ -268,14 +294,18 @@ impl Field {
                 "toolConfig.functionCallingConfig",
             ],
             Field::Reasoning => ["reasoning_effort", "reasoning", "thinking", "generationConfig.thinkingConfig"],
+            Field::Seed => ["seed", "seed", "seed", "generationConfig.seed"],
+            Field::PresencePenalty => {
+                ["presence_penalty", "presence_penalty", "presence_penalty", "generationConfig.presencePenalty"]
+            }
+            Field::FrequencyPenalty => {
+                ["frequency_penalty", "frequency_penalty", "frequency_penalty", "generationConfig.frequencyPenalty"]
+            }
             Field::Verbosity => ["verbosity", "text.verbosity", "verbosity", "verbosity"],
             Field::Tier => ["service_tier", "service_tier", "service_tier", "service_tier"],
             Field::User => ["user", "prompt_cache_key", "metadata.user_id", "user"],
             Field::Format => {
                 ["response_format", "text.format", "output_config.format", "generationConfig.responseJsonSchema"]
-            }
-            Field::Strict => {
-                ["tools[].function.strict", "tools[].strict", "tools[].strict", "tools[].functionDeclarations[].strict"]
             }
             Field::Thinking => [
                 "messages[].reasoning_content",
@@ -449,5 +479,19 @@ pub fn text_of<'a>(node: Node<'a>) -> Text<'a> {
             }
         }
         _ => "".into(),
+    }
+}
+
+/// 上游的错误码归到哪个状态。各家叫法不同，认不出的当上游故障。
+pub fn status_of_code(code: &str) -> u16 {
+    let has = |names: &[&str]| names.iter().any(|name| code.contains(name));
+    if has(&["rate_limit", "quota", "RESOURCE_EXHAUSTED"]) {
+        429
+    } else if has(&["context_length", "invalid_request", "INVALID_ARGUMENT"]) {
+        400
+    } else if has(&["overloaded", "UNAVAILABLE"]) {
+        503
+    } else {
+        502
     }
 }
