@@ -62,7 +62,7 @@ WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止�
 
 - 第一步每轮发全量 `input`，除第 1 节那三个字段外请求体不改。`prompt_cache_key`、同账号（粘性默认开）、同样的头不变，上游缓存命中就不变【猜】，验收时看 `cached_tokens`。
 - 客户端自己带了 `previous_response_id` 时，只有复用到产出它的那条连接才转发，否则报错让它发全量（AX:1112-1123【读】）。
-- 增量续接已实现，待实测（`ws.rs` 的 `Create::message`，只对 Codex 账号），规则照 AxonHub 的 `websocket_retention.go`。它只省上传，不省 token【猜】。
+- 增量续接已实现，假上游实测通过、没用真账号跑过（`ws.rs` 的 `Create::message`，只对 Codex 账号），规则照 AxonHub 的 `websocket_retention.go`。它只省上传，不省 token【猜】。
   - 只发增量要同时满足：复用的是同一条连接；上一轮正常完成；除 `input`、`client_metadata`、`stream_options`、`access_programs`、`request_country` 外的参数逐字节相同；历史开头逐字节等于上一轮的输入；接着是上一轮的输出（只放过 Codex 回放时省掉的元数据）；之后还有新项，且开头不是模型说的话。
   - 带 `previous_response_id`、`conversation`、`prompt`、`context_management` 的请求不记也不裁。上游回 `previous_response_not_found` 时换连接发一次全量。
   - 时间 O(请求体)：客户端每轮重发整段历史，要核对就得读一遍。AxonHub 解析后重新编码再做哈希，我们直接对原文做一遍。每条连接存 32 字节的输入指纹和上一轮输出（上限 1 MiB，超过就发全量；最多 256 条连接）；AxonHub 单轮上限 16 MiB。
