@@ -1,7 +1,8 @@
 # elainahub 项目规则
 
 用户定的规则优先于 agent 的判断。
-
+- 一切使用pua skill载入
+- 按照任务难度分配subagent，多用sonnet，haiku，少用opus
 - **最少步骤。** 用最少的步骤拿到对的结果，不能让结果更对的步骤就不做，规则冲突时按这条取舍；没有证据不说做好了、密钥、用户数据、合并发版要下令除外。
 - **依据。** `PLAN.md`、`docs/architecture.md`、`docs/features.md` 里的功能一个不少。实现可以换成复杂度更低的，但要写出对比。
 - **先找共识。** 做一个功能前，先看 AxonHub、sub2api、new-api 等现有网关的源码和界面，找出至少两家都这么做的，优先拿过来用。
