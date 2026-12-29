@@ -321,7 +321,8 @@ fn write_schema(o: &mut Object<'_>, tool: &Tool<'_>) {
     }
 }
 
-/// Claude API 上不带 beta 头就能开快速模式的型号。
+/// Claude API 上不带 beta 头就能开快速模式的型号。出处：
+/// https://platform.claude.com/docs/en/build-with-claude/fast-mode 的 Availability 和 beta headers。
 const FAST_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2"];
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {

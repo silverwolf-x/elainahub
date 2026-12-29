@@ -673,6 +673,7 @@ impl Reader for Upstream {
             flow.fail(message);
             return Ok(());
         }
+        flow.tier(data.str("service_tier"));
         flow.start(data.str("id").unwrap_or_default(), data.str("model").unwrap_or_default());
         if let Some(choice) = data.list("choices").first() {
             if let Some(delta) = choice.get("delta").or(choice.get("message")) {
@@ -711,6 +712,7 @@ pub struct Client {
     ids: Ids,
     /// 每一块开头都一样的部分。
     head: String,
+    tier: String,
     usage_chunk: bool,
     calls: i32,
     /// 正在写的是自定义工具。
@@ -719,12 +721,12 @@ pub struct Client {
 
 impl Client {
     pub fn new(ids: Ids, usage_chunk: bool) -> Client {
-        Client { ids, head: String::new(), usage_chunk, calls: -1, custom: false }
+        Client { ids, head: String::new(), tier: String::new(), usage_chunk, calls: -1, custom: false }
     }
 
     fn chunk(&self, finish: Option<&str>, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
         out.push_str("data: ");
-        out.push_str(&self.head);
+        self.head(out);
         out.push_str(r#""choices":[{"index":0,"delta":"#);
         json::object(out, fill);
         out.push_str(r#","finish_reason":"#);
@@ -733,6 +735,16 @@ impl Client {
             None => out.push_str("null"),
         }
         out.push_str("}]}\n\n");
+    }
+
+    /// 每一块开头一样的那段。层级可能开头之后才知道。
+    fn head(&self, out: &mut String) {
+        out.push_str(&self.head);
+        if !self.tier.is_empty() {
+            out.push_str(r#""service_tier":"#);
+            json::quote(out, &self.tier);
+            out.push(',');
+        }
     }
 
     fn tool(&self, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
@@ -769,6 +781,10 @@ fn head(o: &mut Object<'_>, id: &str, kind: &str, model: &str) {
 }
 
 impl Write for Client {
+    fn tier(&mut self, tier: &str) {
+        tier.clone_into(&mut self.tier);
+    }
+
     fn start(&mut self, _id: &str, model: &str, out: &mut String) {
         let id = self.ids.next("chatcmpl-");
         json::object(&mut self.head, |o| head(o, &id, "chat.completion.chunk", model));
@@ -812,7 +828,7 @@ impl Write for Client {
         self.chunk(Some(stop_text(stop)), out, |_| {});
         if self.usage_chunk {
             out.push_str("data: ");
-            out.push_str(&self.head);
+            self.head(out);
             out.push_str(r#""choices":[],"#);
             let mut text = String::new();
             json::object(&mut text, |o| write_usage(o, usage));
@@ -851,6 +867,9 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     }
     json::object(out, |o| {
         head(o, &ids.next("chatcmpl-"), "chat.completion", &answer.model);
+        if !answer.tier.is_empty() {
+            o.str("service_tier", &answer.tier);
+        }
         o.list("choices", |l| {
             l.object(|o| {
                 o.put("index", 0);

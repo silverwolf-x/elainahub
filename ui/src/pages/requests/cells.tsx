@@ -56,7 +56,9 @@ export function Cached(props: { kind: "read" | "write"; text: string; note?: str
 /** 花了多少，四位小数。没有价格的能点来只看这些。 */
 const Money = (props: { row: Row }) => (
   <If when={props.row.cost_state !== "unpriced"} else={<Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Pill text={t("common.unpriced")} tone="yellow" /></Tap>}>
-    <Amount kind="money" digits={4} strong value={props.row.cost_usd} />
+    <If when={props.row.cost_state === "partial"} else={<Amount kind="money" digits={4} strong value={props.row.cost_usd} />}>
+      <View accessibilityLabel={t("requests.bill_partial")} tooltip={tip(t("requests.bill_partial"))} class="flex-row items-center gap-0.5"><Icon name="warn" size="sm" tone="yellow" /><Amount kind="money" digits={4} strong tone="yellow" value={props.row.cost_usd} /></View>
+    </If>
   </If>
 );
 /** 上游回的是 JSON 时只拿里面的那句话；不是 JSON 或里面没有话，就是原文。 */
@@ -121,7 +123,7 @@ export const columns: Column<Row>[] = [
         </If>
       </View>
     ) },
-  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, get width() { return T.wide(72, 72); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
+  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, width: 72, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     // 发给上游的强度不一样时才写。
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Label size="xs" tone="muted" text={`→ ${sent()}`} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
@@ -149,7 +151,7 @@ export const columns: Column<Row>[] = [
     amount: { kind: "time", digits: 1, value: (row) => row.ttft_ms, tone: (row) => T.level.first(row.ttft_ms) },
     // 进行中的还不知道是不是 WS，先不写。
     second: (row) => <If when={!row().flying}><Tap label={only("transport", transportOf(row()), transportPill(transportOf(row())).text)} onPress={() => toggle("transport", transportOf(row()))}><Pill {...transportPill(transportOf(row()))} /></Tap></If> },
-  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, icon: "duration", get width() { return T.wide(80, 80); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
+  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, icon: "duration", width: 80, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];

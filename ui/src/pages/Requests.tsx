@@ -81,6 +81,7 @@ function numbers(): StatItem[] {
       note: (
         <>
           <If when={now?.cost_unknown}>{(n) => <Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Mini icon="warn" tone="yellow" text={T.count(n())} tip={t("common.unpriced_n", { n: n() })} /></Tap>}</If>
+          <If when={now?.cost_partial}>{(n) => <Mini icon="warn" tone="yellow" text={t("requests.partial_n", { n: n() })} tip={t("requests.bill_partial")} />}</If>
           <If when={now?.compactions}>{(n) => <Tap label={t("requests.only_compaction")} onPress={() => toggle("class", "compaction")}><Label size="xs" tone="muted" text={[t("requests.compactions", { n: n() }), now?.compaction_cost_usd == null ? "" : T.money(now.compaction_cost_usd)].join(" ").trim()} /></Tap>}</If>
         </>
       ) },

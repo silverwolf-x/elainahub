@@ -143,7 +143,13 @@ Claude 快速模式（出处：https://platform.claude.com/docs/en/build-with-cl
 
 协议转换：`speed: "fast"` 和 `service_tier: "priority"` 互换。CLIProxyAPI（两个方向）、agentgateway（两个方向）、sub2api（Claude 到 OpenAI）都这么做。和共识不同：转到 Claude 时只给 Opus 5.5、Fable 5.2、Mythos 5.2 写 `speed`，别的型号会报错或要 beta 头，网关不补头。
 
-已知限制：价表没有该层级时按标准价算，只在费用明细里用黄字说明，列表里看不出；快速档的 429 按普通 429 处理。
+快速档限流：文档写明快速模式有单独的限额（Rate limits 一节），所以快速请求的 429、529 只冷却快速请求，标准请求的 429 也不挡快速请求。OpenAI 这边没有改。
+
+价表没有该层级时按标准价算，记成“费用仅供参考”：列表那一格黄色带警告图标，请求页合计旁写条数。
+
+回给客户端的层级：Chat、Responses 上游转给 Chat、Responses 客户端时原样带回 `service_tier`（sub2api 的 apicompat、agentgateway 的 conversion/ir 都这么做）。Messages 客户端的 `usage.speed` 和 Claude 上游转给 OpenAI 客户端的档位只有 agentgateway 做，不做。请求表记的始终是上游原始响应里的值。
+
+已知限制：总览和排行的合计不标“仅供参考”（按小时汇总里没有这个数）；OpenAI 客户端带 `priority` 转到不支持快速模式的 Claude 型号时，没有写 `speed`，它的 429 仍记在快速档上。
 
 模型页的缓存价也是一列，上面读取，下面写入，sub2api 这样做。
 

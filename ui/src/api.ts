@@ -155,7 +155,7 @@ export const firstOf = (sum: { ttft_sum_ms: number; ttft_n: number }) => (sum.tt
 export const paceOf = (sum: { gen_ms: number; gen_tokens: number }) => (sum.gen_ms ? sum.gen_tokens / (sum.gen_ms / 1000) : null);
 /** 筛选条件下全部请求的合计。 */
 export interface Totals {
-  count: number; failed: number; usage: Usage; cost_usd: number | null; cost_unknown: number;
+  count: number; failed: number; usage: Usage; cost_usd: number | null; cost_unknown: number; cost_partial: number;
   ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; first_ms: number | null; last_ms: number | null;
   account_changes: number; compactions: number; compaction_cost_usd: number | null;
 }

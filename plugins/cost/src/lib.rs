@@ -191,9 +191,11 @@ impl Cost {
             Some(price) => {
                 let (pico, guessed) = charge(tokens, &price.rates);
                 let (cost, capped) = nano(pico);
+                // 价表没有这一档、按标准价算的，和用量不全一样：金额不能当准的。
+                let untiered = price.note.split(", ").any(|part| part.starts_with("no "));
                 let state = match (capped, tokens.state, guessed) {
                     (true, ..) => State::Capped,
-                    (_, PARTIAL, _) => State::Partial,
+                    _ if untiered || tokens.state == PARTIAL => State::Partial,
                     (_, _, true) => State::CacheGuessed,
                     _ => State::Exact,
                 };

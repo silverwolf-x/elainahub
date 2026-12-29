@@ -540,6 +540,7 @@ impl Reader for Upstream {
         let delta = data.str("delta").unwrap_or_default();
         // 走 WebSocket 时有的上游报错不写类型。
         let untyped = if name.is_empty() && data.get("error").is_some() { "error" } else { name };
+        flow.tier(data.at(&["response", "service_tier"]).and_then(Node::text));
         match data.str("type").unwrap_or(untyped) {
             "response.created" => {
                 let of = |key| data.at(&["response", key]).and_then(Node::text).unwrap_or_default();
@@ -747,6 +748,7 @@ fn write_summary(o: &mut Object<'_>, text: &str) {
 struct Head<'h> {
     id: &'h str,
     model: &'h str,
+    tier: &'h str,
     created: u64,
     status: &'h str,
     /// 写好的输出项，用逗号隔开。
@@ -759,6 +761,9 @@ fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option
     o.put("created_at", head.created);
     o.str("status", head.status);
     o.str("model", head.model);
+    if !head.tier.is_empty() {
+        o.str("service_tier", head.tier);
+    }
     let out = o.key("output");
     out.push('[');
     out.push_str(head.output);
@@ -799,6 +804,7 @@ pub struct Client {
     ids: Ids,
     id: String,
     model: String,
+    tier: String,
     created: u64,
     sequence: u64,
     output: String,
@@ -810,7 +816,7 @@ impl Client {
     pub fn new(mut ids: Ids) -> Client {
         let id = ids.next("resp_");
         let (model, output) = Default::default();
-        Client { ids, id, model, created: now(), sequence: 0, output, index: 0, open: None }
+        Client { ids, id, model, tier: String::new(), created: now(), sequence: 0, output, index: 0, open: None }
     }
 
     fn emit(&mut self, name: &str, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
@@ -843,7 +849,7 @@ impl Client {
     ) {
         let sequence = self.sequence;
         self.sequence += 1;
-        let head = Head { id: &self.id, model: &self.model, created: self.created, status, output: &self.output };
+        let head = Head { id: &self.id, model: &self.model, tier: &self.tier, created: self.created, status, output: &self.output };
         sse(out, name, |o| {
             o.put("sequence_number", sequence);
             o.object("response", |o| write_response(o, &head, stop, usage, error));
@@ -930,6 +936,10 @@ impl Client {
 }
 
 impl Write for Client {
+    fn tier(&mut self, tier: &str) {
+        tier.clone_into(&mut self.tier);
+    }
+
     fn start(&mut self, _id: &str, model: &str, out: &mut String) {
         model.clone_into(&mut self.model);
         self.whole("response.created", "in_progress", Stop::End, None, None, out);
@@ -1042,13 +1052,13 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         json::object(&mut output, |o| item.write(o, true));
     }
     let id = ids.next("resp_");
-    let head = Head { id: &id, model: &answer.model, created: now(), status: status_of(answer.stop), output: &output };
+    let head = Head { id: &id, model: &answer.model, tier: &answer.tier, created: now(), status: status_of(answer.stop), output: &output };
     json::object(out, |o| write_response(o, &head, answer.stop, Some(&answer.usage), None));
 }
 
 /// 流内报错，还没有写过任何东西时用。
 pub fn error(message: &str, out: &mut String) {
-    let head = Head { id: "resp_failed", model: "", created: now(), status: "failed", output: "" };
+    let head = Head { id: "resp_failed", model: "", tier: "", created: now(), status: "failed", output: "" };
     sse(out, "response.failed", |o| {
         o.put("sequence_number", 0);
         o.object("response", |o| write_response(o, &head, Stop::End, None, Some(message)));

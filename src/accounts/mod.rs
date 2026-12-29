@@ -19,7 +19,7 @@ use crate::secrets::Secrets;
 use crate::store::ledger::Payer;
 use crate::types::{
     AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
-    QuotaWindow, ResetCredits, Scope, Secret, Stop,
+    QuotaWindow, RequestState, ResetCredits, Scope, Secret, Stop,
 };
 use crate::{App, now_ms, routing::rules};
 
@@ -196,12 +196,26 @@ impl From<AuthError> for Said {
     }
 }
 
+/// `Job::op` 的这一位：Anthropic 快速模式。它有自己的限额（fast-mode 文档的 Rate limits），
+/// 429 和 529 只挡快速请求，标准请求的 429 也不挡它。
+const FAST: u8 = 0x80;
+
+/// 这次尝试的冷却记在哪个操作上。快速与否看客户端写的层级，转成 Messages 时 `priority` 也算。
+pub(crate) fn op_of(req: &RequestState, upstream: Protocol) -> u8 {
+    let fast = match req.facts.tier.as_deref() {
+        Some("fast") => true,
+        Some("priority") => req.protocol != Protocol::Messages,
+        _ => false,
+    };
+    if fast && upstream == Protocol::Messages { req.operation | FAST } else { req.operation }
+}
+
 /// 一次尝试要做的事，冷却按它细分。
 #[derive(Clone, Copy)]
 pub struct Job<'a> {
     /// 上游模型名。
     pub model: &'a str,
-    /// 编号见 `elaina_plugin::operation`。
+    /// 见 [`op_of`]。
     pub op: u8,
     /// `RequestState::login`。
     pub login: u64,
@@ -216,7 +230,7 @@ pub struct Gate {
 
 impl Gate {
     pub(crate) fn blocked(&self, job: &Job<'_>, now_ms: i64) -> Option<Block> {
-        self.cooling.check(Key { login: 0, model: job.model, op: ANY_OP }, now_ms)
+        self.cooling.check(Key { login: 0, model: job.model, op: job.op }, now_ms)
     }
 }
 
@@ -494,6 +508,7 @@ impl Account {
                 (true, _) => {}
                 (false, op) => {
                     let what = Said::new(match op {
+                        op if op & FAST != 0 => "login.limit_fast",
                         elaina_plugin::operation::COUNT_TOKENS => "login.limit_count",
                         elaina_plugin::operation::COMPACT => "login.limit_compact",
                         _ => "login.limit_model",
@@ -504,8 +519,15 @@ impl Account {
         }
         for gate in gates {
             let prefix = &gate.prefix;
-            for (model, _, block) in gate.cooling.active(now_ms) {
-                let what = Said::new(if model.is_empty() { "login.limit_address" } else { "login.limit_route" });
+            for (model, op, block) in gate.cooling.active(now_ms) {
+                let fast = op != ANY_OP && op & FAST != 0;
+                let what = Said::new(if model.is_empty() {
+                    "login.limit_address"
+                } else if fast {
+                    "login.limit_fast_route"
+                } else {
+                    "login.limit_route"
+                });
                 limit(what.with("address", &**prefix).with("model", &*model), block);
             }
         }
@@ -1123,7 +1145,11 @@ impl Pool {
         let (cooling, key, owner) = match d.scope {
             Scope::None => return,
             Scope::Endpoint => (&gate.cooling, Key { login: 0, model: "", op: ANY_OP }, Owner::Gate(gate)),
-            Scope::Route => (&gate.cooling, Key { login: 0, model: job.model, op: ANY_OP }, Owner::Gate(gate)),
+            Scope::Route => {
+                // 529 和过载（R50）在快速请求上只说明快速档没容量。
+                let op = if d.rule == 50 && job.op != ANY_OP && job.op & FAST != 0 { job.op } else { ANY_OP };
+                (&gate.cooling, Key { login: 0, model: job.model, op }, Owner::Gate(gate))
+            }
             Scope::Account | Scope::AccountModel => (&a.cooling, a.key(job, d.scope), Owner::Account(a)),
         };
         if cooling.punish(key, d.rule, d.until_ms, started_ms, now_ms)
@@ -1137,7 +1163,7 @@ impl Pool {
         self.observe(a, headers);
         let now_ms = now_ms();
         a.cooling.succeed(a.key(job, Scope::AccountModel), now_ms);
-        gate.cooling.succeed(Key { login: 0, model: job.model, op: ANY_OP }, now_ms);
+        gate.cooling.succeed(Key { login: 0, model: job.model, op: job.op }, now_ms);
         let mut s = a.state();
         s.refused = 0;
         s.push(true, now_ms);
