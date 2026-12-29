@@ -1,11 +1,12 @@
 //! 渠道：探测、新建、删除、重测。
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, state};
-use crate::channels::discover::{self, Broken, discover, normalize};
+use crate::channels::discover::{self, Broken, Step, discover, normalize};
 use crate::config::{Channel, Found, private_url};
 use crate::forward::upstream::mask_proxy;
 use crate::said::Said;
@@ -51,7 +52,7 @@ async fn probe(
     base_url: &str,
     key: &str,
     old: Option<&Discovery>,
-    early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
+    early: Option<&(dyn Fn(Step) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
     let client = payer.app.upstreams.client(proxy, private);
     let client = client.map_err(|why| Broken::fixed(Fault::Proxy(mask_proxy(proxy)), why))?;
@@ -65,7 +66,7 @@ pub(crate) async fn discover_channel(
     app: &Arc<App>,
     channel: &Channel,
     (account, key): (u32, &str),
-    early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
+    early: Option<&(dyn Fn(Step) + Send + Sync)>,
 ) -> Result<Found, Broken> {
     let config = app.config();
     let payer = Payer::of(app, Origin::Probe, channel, account);
@@ -238,7 +239,7 @@ fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
             fields.insert("name".into(), name.into());
         }
         draft.set(&["upstream", &id.to_string()], &Value::Object(fields))?;
-        accounts::paste(app, draft, (id, family), &keys, &mut report)?;
+        accounts::paste(app, draft, (id, family), &keys, &mut HashMap::new(), &mut report)?;
         if discovery.is_some() {
             draft.cache.insert(id, Found { from: base_url, discovery, ..Found::default() });
         }

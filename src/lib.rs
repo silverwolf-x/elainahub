@@ -36,6 +36,7 @@ use tokio::task::{JoinSet, block_in_place};
 use crate::accounts::Pool;
 use crate::accounts::oauth::Logins;
 use crate::channels::names;
+use crate::channels::sites::Looked;
 use crate::config::{Channel, ClientConfig, Config, ConfigFile, Draft, EditError, Prepared};
 use crate::forward::upstream::{HttpClient, Upstreams, dead_proxy, explain, first_proxy};
 use crate::notice::{Finder, Live, Notices, Trouble};
@@ -142,6 +143,8 @@ pub(crate) struct App {
     checks: Mutex<BTreeMap<u32, types::Check>>,
     /// 正在整站导入，同时只许一个。
     importing: Mutex<Option<types::Importing>>,
+    /// 刚列过密钥的站点会话，只留最近一个。
+    looked: Mutex<Option<Looked>>,
     /// 预热过几轮。
     warmed: AtomicU64,
     pub(crate) admin_token: String,
@@ -162,6 +165,12 @@ impl App {
 
     pub(crate) fn importing(&self) -> MutexGuard<'_, Option<types::Importing>> {
         self.importing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn looked(&self) -> MutexGuard<'_, Option<Looked>> {
+        let mut last = self.looked.lock().unwrap_or_else(PoisonError::into_inner);
+        last.take_if(|looked| looked.at.elapsed() >= LOOKED_LIFE);
+        last
     }
 
     fn tickets(&self) -> MutexGuard<'_, Vec<(String, Instant)>> {
@@ -450,6 +459,8 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, Said> {
 
 /// 浏览器冷启动也够用，抄走的地址很快失效。
 const TICKET_LIFE: Duration = Duration::from_secs(60);
+/// 列完密钥后，会话最多留这么久等导入。
+const LOOKED_LIFE: Duration = Duration::from_secs(600);
 
 pub struct Gateway {
     runtime: tokio::runtime::Runtime,
@@ -535,6 +546,7 @@ impl Gateway {
             changed: Notify::new(),
             checks: Mutex::default(),
             importing: Mutex::default(),
+            looked: Mutex::default(),
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),
