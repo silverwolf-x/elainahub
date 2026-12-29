@@ -3,14 +3,15 @@ import { Canvas, type JSX, Text, token, View } from "nsh";
 import { Icon, type IconName } from "./Icon";
 import { SIZE, SOLID } from "./tokens";
 
-/** 一块内容。actions 在标题右边。 */
-export function Card(props: { title?: string; icon?: IconName; actions?: JSX.Element; flush?: boolean; class?: string; children?: JSX.Element }) {
+/** 一块内容。note 是跟着标题的一句小字，actions 在最右边。 */
+export function Card(props: { title?: string; note?: string; icon?: IconName; actions?: JSX.Element; flush?: boolean; class?: string; children?: JSX.Element }) {
   return (
     <View class={`overflow-hidden rounded-lg border border-border bg-card ${props.class ?? ""}`}>
       <If when={props.title}>
         <View class={`flex-row flex-wrap content-center items-center border-b border-line ${SIZE.cardTitle}`}>
           <If when={props.icon}>{(name) => <Icon name={name()} tone="muted" />}</If>
-          <Text role="header" accessibilityLevel={2} class="truncate min-w-0 flex-1 text-sm font-semibold text-card-foreground">{props.title}</Text>
+          <Text role="header" accessibilityLevel={2} class={`truncate min-w-0 ${props.note ? "shrink-0" : "flex-1"} text-sm font-semibold text-card-foreground`}>{props.title}</Text>
+          <If when={props.note}><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{props.note}</Text></If>
           {props.actions}
         </View>
       </If>

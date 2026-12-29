@@ -13,7 +13,7 @@ export { ColumnPicker, createLayout } from "./Columns";
 export { type Column, DataTable, type Sort } from "./DataTable";
 export { Checkbox, Field, PressArea, SearchField, Switch, TextField } from "./Field";
 export { BrandMark, Icon, type IconName } from "./Icon";
-export { type Change, Changes, Label, Mini, Section, Segments, statColumns, type StatItem, Stats, Tap } from "./Line";
+export { type Change, Area, Changes, Label, Mini, Section, Segments, Spark, statColumns, type StatItem, Stats, Tap } from "./Line";
 export { Confirm, Dialog, Drawer } from "./Overlay";
 export { Popup } from "./Popup";
 export { RangePicker, type Stretch } from "./RangePicker";

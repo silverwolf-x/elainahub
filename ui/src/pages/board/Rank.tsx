@@ -4,11 +4,12 @@ import { paceOf, type Protocol } from "../../api";
 import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { Amount, Brands, Card, type Column, DataTable, Empty, modelBrand, SearchField, Segmented, toast, type Tone } from "../../ui";
+import { GROW } from "../../ui/tokens";
 import { brandsOf } from "../channels/cells";
 import { accountById, byId } from "../channels/state";
 import { protocolName } from "../requests/cells";
 import { colorOf } from "./Chart";
-import { cacheOf, dim, DIMS, firstOf, type Group, groups, okRate, range, tokensOf, totals } from "./data";
+import { cacheOf, calm, dim, DIMS, firstOf, type Group, groups, okRate, range, tokensOf, totals } from "./data";
 
 const search = signal("");
 const share = (row: Group) => (totals().cost ? row.cost / totals().cost : null);
@@ -30,8 +31,8 @@ const mark = (row: Group) => {
 };
 /** 没有名字的一行筛不出来，说一声，不带着空条件跳过去。 */
 const see = (row: Group, more: Record<string, string> = {}) => { if (row.id) toRequests({ range: range(), [dim()]: row.id, ...more }); else toast(t("board.no_filter")); };
-/** 三个快慢好坏的指标，没有数据的不上色。 */
-const toned = (value: (row: Group) => number | null, level: (value: number) => Tone) => (row: Group) => { const now = value(row); return now === null ? undefined : level(now); };
+/** 三个快慢好坏的指标，只标差的，没有数据的不上色。 */
+const toned = (value: (row: Group) => number | null, level: (value: number) => Tone) => (row: Group) => { const now = value(row); return now === null ? undefined : calm(level(now)); };
 
 function Name(props: { row: Group }) {
   return (
@@ -45,7 +46,7 @@ function Name(props: { row: Group }) {
 function Share(props: { row: Group }) {
   return (
     <View class="w-full flex-row items-center gap-3">
-      <View class="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${dim() === "model" ? colorOf(props.row.id) : "bg-edge"}`} style={{ width: `${(share(props.row) ?? 0) * 100}%` }} /></View>
+      <View class="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${dim() === "model" ? colorOf(props.row.id) : "bg-edge"}`} style={{ width: `${(share(props.row) ?? 0) * 100}%` }} /></View>
       <View class="w-13"><Amount kind="percent" value={share(props.row)} /></View>
     </View>
   );

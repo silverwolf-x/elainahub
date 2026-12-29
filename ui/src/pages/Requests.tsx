@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
-import { cleanup, computed, effect, signal, untracked, View, windowSize } from "nsh";
-import { firstOf, getState, getValues, listen, online, rateOf } from "../api";
+import { cleanup, computed, effect, type JSX, signal, untracked, View, windowSize } from "nsh";
+import { firstOf, getState, getValues, inputOf, listen, online, rateOf } from "../api";
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
-import { Bar, Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, transportPill } from "../ui";
+import { Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
 import { Cached, card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
 import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
@@ -68,29 +68,37 @@ const tight = () => windowSize().width < 1100;
 const stretch = () => { const one = custom(); return one ? T.stretch(one.since, one.until) : ""; };
 const Range = () => <Segmented label={t("common.range")} value={range()} options={RANGES} onChange={pickRange}><RangePicker value={custom()} text={(!tight() && stretch()) || t("ui.custom")} onChange={pickCustom} /></Segmented>;
 
-function numbers(): StatItem[] {
-  const now = totals();
-  const none = { value: "–", tone: "faint" as const };
-  const tokens = (n: number) => { const got = T.parts("tokens", n); return { value: got.int + got.frac, unit: got.unit }; };
-  const seconds = (ms: number | null) => (ms === null ? none : { value: (ms / 1000).toFixed(1), unit: " s" });
-  const usage = now?.usage;
-  const rate = usage ? rateOf(usage) : null;
-  const first = now && firstOf(now);
-  return [
-    { key: "count", label: t("nav.requests"), icon: "requests", ...(now ? { value: T.count(now.count) } : none), note: now?.failed ? <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(now.failed)} tip={t("common.failed_n", { n: now.failed })} /></Tap> : undefined },
-    { key: "cost", label: t("common.cost"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
-      note: (
-        <>
-          <If when={now?.cost_unknown}>{(n) => <View class="shrink-0"><Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Mini icon="warn" tone="yellow" text={T.count(n())} tip={t("common.unpriced_n", { n: n() })} /></Tap></View>}</If>
-          <If when={now?.cost_partial}>{(n) => <Mini icon="warn" tone="yellow" text={`≈${T.count(n())}`} tip={`${t("requests.partial_n", { n: n() })}\n${t("requests.bill_partial")}`} />}</If>
-          <If when={now?.compactions}>{(n) => { const said = () => [t("requests.compactions", { n: n() }), now?.compaction_cost_usd == null ? "" : T.money(now.compaction_cost_usd)].join(" ").trim(); return <View class="shrink-0"><Tap label={`${said()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={said()} /></Tap></View>; }}</If>
-        </>
-      ) },
-    { key: "input", label: t("common.input"), icon: "input", ...(usage ? tokens(usage.input + usage.cache_read + usage.cache_write) : none), note: <><If when={usage?.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={usage?.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If></> },
-    { key: "output", label: t("common.output"), icon: "output", ...(usage ? tokens(usage.output) : none), note: <If when={usage?.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
-    { key: "rate", label: t("common.cache_rate"), icon: "cache", tip: T.bands("cache"), ...(rate === null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: rate === null ? undefined : <Bar label={t("common.cache_rate")} value={rate} tone={T.level.cache(rate)} /> },
-    { key: "first", label: t("common.ttft"), icon: "firstToken", tip: T.bands("first"), ...seconds(first ?? null), ...(first ? { tone: T.level.first(first) } : {}), note: now?.count ? <Mini icon="duration" text={T.duration(now.duration_sum_ms / now.count)} tip={t("requests.avg_time")} /> : undefined },
-  ];
+/** 合计里的一项：名字、数，后面跟能点来筛的小数字。 */
+const Figure = (props: { name: string; value: string | null; tone?: Tone; tip?: string; children?: JSX.Element }) => (
+  <View class="h-6 flex-row items-center gap-1.5"><Label size="xs" tone="muted" text={props.name} /><Label strong tone={props.value === null ? "faint" : props.tone} text={props.value ?? "–"} tip={props.tip} />{props.children}</View>
+);
+/** 符合当前筛选的全部请求合起来，不管翻到第几页。走势和构成在仪表盘看。 */
+function Tally() {
+  const usage = () => totals()?.usage;
+  const rate = () => { const one = usage(); return one ? rateOf(one) : null; };
+  const first = () => { const now = totals(); return now && firstOf(now); };
+  const tokens = (n: number | undefined) => (n === undefined ? null : T.tokens(n));
+  const compactions = () => [t("requests.compactions", { n: totals()?.compactions ?? 0 }), totals()?.compaction_cost_usd == null ? "" : T.money(totals()!.compaction_cost_usd!)].join(" ").trim();
+  return (
+    <View role="group" accessibilityLabel={t("requests.filtered_sum")} class="flex-row flex-wrap items-center gap-x-5">
+      <Label size="xs" strong text={t("requests.filtered_sum")} />
+      <Figure name={t("nav.requests")} value={totals() && T.count(totals()!.count)}>
+        <If when={totals()?.failed}>{(n) => <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(n())} tip={t("common.failed_n", { n: n() })} /></Tap>}</If>
+      </Figure>
+      <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.list_price")}>
+        <If when={totals()?.cost_unknown}>{(n) => <Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Mini icon="warn" tone="yellow" text={T.count(n())} tip={t("common.unpriced_n", { n: n() })} /></Tap>}</If>
+        <If when={totals()?.cost_partial}>{(n) => <Mini icon="warn" tone="yellow" text={`≈${T.count(n())}`} tip={`${t("requests.partial_n", { n: n() })}\n${t("requests.bill_partial")}`} />}</If>
+        <If when={totals()?.compactions}>{(n) => <Tap label={`${compactions()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={compactions()} /></Tap>}</If>
+      </Figure>
+      <Figure name={t("common.input")} value={tokens(usage() && inputOf(usage()!))}>
+        <If when={usage()?.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={usage()?.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If>
+      </Figure>
+      <Figure name={t("common.output")} value={tokens(usage()?.output)}><If when={usage()?.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Figure>
+      <Figure name={t("common.cache_rate")} value={rate() === null ? null : T.percent(rate()!, 1)} tone={T.level.cache(rate())} tip={T.bands("cache")} />
+      <Figure name={t("common.ttft")} value={first() == null ? null : T.duration(first()!)} tone={T.level.first(first())} tip={T.bands("first")} />
+      <Figure name={t("requests.avg_time")} value={totals()?.count ? T.duration(totals()!.duration_sum_ms / totals()!.count) : null} />
+    </View>
+  );
 }
 /** 一个按钮。结果和状态码合成“状态”，值前面带上是哪一组。 */
 function Pick(props: { kind: (typeof PICKS)[number]; class?: string }) {
@@ -176,8 +184,8 @@ export function Requests() {
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("requests.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { void reload(); void sum(); }} /></Empty>}>
       <If when={narrow()}><Range /></If>
       <If when={tight() ? stretch() : ""}>{(text) => <Label size="xs" tone="muted" text={text()} />}</If>
-      <Stats columns={narrow() ? 3 : statColumns()} items={numbers()} />
       <Filters />
+      <Tally />
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
         <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>

@@ -33,9 +33,9 @@ export function Mini(props: { icon: IconName; tip: string; text?: string; tone?:
 }
 
 /** sign 和 unit 是数字前后的小字。给了 press 整格就是一个按钮，hint 说点了去哪；note 里能点的小角标只算点它自己。 */
-export interface StatItem { key: string; label: string; icon: IconName; value: string; sign?: string; unit?: string; tip?: string; tone?: Tone; note?: JSX.Element; change?: string; spark?: number[]; press?: () => void; hint?: string }
+export interface StatItem { key: string; label: string; icon: IconName; value: string; sign?: string; unit?: string; tip?: string; tone?: Tone; note?: JSX.Element; press?: () => void; hint?: string }
 /** 小折线。画面 O(点数)。 */
-function Spark(props: { values: number[] }) {
+export function Spark(props: { values: number[] }) {
   const draw = (cx: CanvasRenderingContext2D, size: { width: number; height: number }) => {
     const values = props.values;
     if (values.length < 2) return;
@@ -54,25 +54,48 @@ function Spark(props: { values: number[] }) {
 }
 /** 一排大数字放几列：窄屏两列，中等三列，宽屏六列。 */
 export const statColumns = () => (windowSize().width < 760 ? 2 : windowSize().width < 1100 ? 3 : 6);
+/** 面积图，最后一点画一个圆点。全是 0 时是贴底的一条线。画面 O(点数)。 */
+export function Area(props: { values: number[]; label: string }) {
+  const draw = (cx: CanvasRenderingContext2D, { width, height }: { width: number; height: number }) => {
+    const values = props.values;
+    if (values.length < 2) return;
+    const top = Math.max(1e-9, ...values);
+    const at = (value: number, i: number) => [3 + (i / (values.length - 1)) * (width - 6), height - 2 - (value / top) * (height - 7)] as const;
+    const line = () => { cx.beginPath(); values.forEach((value, i) => { const [x, y] = at(value, i); if (i) cx.lineTo(x, y); else cx.moveTo(x, y); }); };
+    cx.fillStyle = cx.strokeStyle = token("brand");
+    line();
+    cx.lineTo(width - 3, height);
+    cx.lineTo(3, height);
+    cx.closePath();
+    cx.globalAlpha = 0.16;
+    cx.fill();
+    cx.globalAlpha = 1;
+    line();
+    cx.lineWidth = 1.5;
+    cx.stroke();
+    const [x, y] = at(values.at(-1)!, values.length - 1);
+    cx.beginPath();
+    cx.arc(x, y, 2.5, 0, Math.PI * 2);
+    cx.fill();
+  };
+  return <Canvas class="min-h-0 w-full flex-1" role="image" accessibilityLabel={props.label} draw={draw} />;
+}
 /** 一排大数字。每格一样宽、一样高，数字怎么变版面都不动：只要有一项写了 note，哪怕现在是空的，也留着那一行。里面的东西接在数字下面，占满整行。 */
 export function Stats(props: { items: StatItem[]; columns: number; children?: JSX.Element }) {
-  // 窄屏排三列时一格只有一百来像素，数字用小一号。
-  const small = () => props.columns > 2 && windowSize().width < 760;
   return (
     <View class="shrink-0 flex-row flex-wrap overflow-hidden rounded-lg border border-border bg-card">
       <Each of={props.items} key={(one) => one.key}>
         {(one, at) => {
-          const box = () => `min-w-0 gap-0.5 py-2.5 ${small() ? "px-2" : props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`;
+          const box = () => `min-w-0 gap-0.5 py-2.5 ${props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`;
           // 数字每次刷新都换一个对象；字没变就不重建提示，不然气泡会闪。
           const hint = computed(() => one().hint);
           const width = () => ({ width: `${100 / props.columns}%` as const });
           const name = () => `${t("common.pair", { name: one().label, value: `${one().sign ?? ""}${one().value}${one().unit ?? ""}` })}\n${one().hint ?? ""}`.trim();
           const inside = () => (<>
-            <View class="h-4 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{one().label}</Text><Text class="text-xs tabular-nums text-muted-foreground">{one().change ?? ""}</Text></View>
-            <Text tooltip={tip(one().tip)} class={`truncate min-h-8 self-start ${small() ? "text-lg" : "text-2xl"} font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}>
+            <View class="h-4 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{one().label}</Text></View>
+            <Text tooltip={tip(one().tip)} class={`truncate min-h-8 self-start text-2xl font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}>
               <If when={one().sign}><Text class="text-base font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="text-base font-normal text-muted-foreground">{one().unit}</Text></If>
             </Text>
-            <If when={one().spark}>{(values) => <Spark values={values()} />}</If>
             <If when={props.items.some((item) => "note" in item)}><View class="min-h-4.5 flex-row flex-wrap items-center gap-x-2">{one().note}</View></If>
           </>);
           return (

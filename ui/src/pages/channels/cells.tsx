@@ -5,7 +5,8 @@ import { Jump } from "../../shell/Jump";
 import { type Account, type Balance, type Channel, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
 import { brandTitle, Dots, Icon, type IconName, isBrand, Label, Mini, modelBrands, tip, type Tone } from "../../ui";
-import { groupOf, groupsIn, type Print, prints, sites } from "./state";
+import { channels, groupOf, groupsIn, type Print, prints, sites } from "./state";
+import { GROW } from "../../ui/tokens";
 import { runOf, testing, VERDICT } from "./test";
 
 export const STRATEGY = [
@@ -209,6 +210,18 @@ export function pursesOf(accounts: Account[]): Purse[] {
   }
   return [...out.values()];
 }
+/** 每种余额一行，快没钱的在前，然后剩得少的在前。站点共用的余额一个站点只有一行。O(n log n)，n 是账号数。 */
+export const balances = computed(() => {
+  const told = new Set<number>();
+  return channels().filter((one) => one.enabled).flatMap((channel) => {
+    const id = sharingSite(channel.id);
+    if (id === undefined) return pursesOf(channel.accounts).map((purse) => ({ id: channel.id, name: channel.name, brands: brandsOf(channel), purse }));
+    if (told.has(id)) return [];
+    told.add(id);
+    const site = groupOf().get(channel.id)!.site;
+    return pursesOf(sharedBalance(id)!).map((purse) => ({ id, name: site.name, brands: [siteBrand(site.kind)], purse }));
+  }).sort((a, b) => Number(b.purse.low) - Number(a.purse.low) || a.purse.left - b.purse.left);
+});
 /** 钱：符号淡一点，跟着数字走。没有值画一条短线。 */
 export function Money(props: { value: number | null | undefined; sign?: string; tone?: Tone; strong?: boolean; tip?: string }) {
   return (
@@ -252,7 +265,10 @@ export const windowName = (label: string) => label.replace(/^\d+[hd] (?=\S)/, ""
 const ORDER = ["5h", "7d"];
 /** 这些账号里出现过的额度窗口，5h、7d 在前。 */
 export const windowsOf = (accounts: Account[]) => [...new Set(accounts.flatMap((one) => one.windows.map((window) => window.label)))].sort((a, b) => (ORDER.indexOf(a) + 1 || 9) - (ORDER.indexOf(b) + 1 || 9) || a.localeCompare(b));
-/** 一个渠道的一种窗口：各账号已用的平均，就是这一池子还剩多少。登录失效的不算。 */
+const UNIT: Record<string, number> = { h: 3600000, d: 86400000 };
+/** 窗口多长，写在名字开头（5h、7d）。认不出的是 null。 */
+const lengthOf = (label: string) => { const [, n, unit] = /^(\d+)([hd])\b/.exec(label) ?? []; return n ? Number(n) * UNIT[unit] : null; };
+/** 一个渠道的一种窗口：各账号已用的平均，就是这一池子还剩多少。登录失效的不算。even 是匀速用的话现在该用到多少，窗口多长或几时重置有一样不知道就没有。 */
 export function gaugeOf(accounts: Account[], label: string) {
   const live = accounts.filter((one) => one.enabled && !["needs_login", "restricted", "disabled"].includes(one.status.state));
   const list = live.flatMap((one) => one.windows.filter((window) => window.label === label).map((window) => ({ one, used: usedOf(window), reset: window.reset_at_ms }))).sort((a, b) => b.used - a.used);
@@ -260,7 +276,9 @@ export function gaugeOf(accounts: Account[], label: string) {
   const used = list.reduce((sum, one) => sum + one.used, 0) / list.length;
   const most = list[0];
   const reset = most.reset > Date.now() ? t("channels.resets", { when: T.until(most.reset) }) : t("channels.reset_unknown");
-  return { used, reset: most.reset, tip: list.length > 1 ? t("channels.gauge_many", { n: list.length, used: T.percent(used / 1000), name: T.accountName(most.one), most: T.percent(most.used / 1000), reset }) : `${label} · ${reset}` };
+  const length = lengthOf(label);
+  const even = length && list.every((one) => one.reset > Date.now()) ? list.reduce((sum, one) => sum + Math.max(0, Math.min(1, 1 - (one.reset - Date.now()) / length)) * 1000, 0) / list.length : null;
+  return { used, even, reset: most.reset, tip: list.length > 1 ? t("channels.gauge_many", { n: list.length, used: T.percent(used / 1000), name: T.accountName(most.one), most: T.percent(most.used / 1000), reset }) : `${label} · ${reset}` };
 }
 /** 快用完：最紧的窗口用了八成，或者余额低。 */
 export const lowOf = (channel: Channel) => pursesOf(balanceOf(channel)).some((one) => one.low) || windowsOf(channel.accounts).some((label) => (gaugeOf(channel.accounts, label)?.used ?? 0) >= 800);
@@ -302,7 +320,7 @@ export function Windows(props: { account: Account; most?: number }) {
 }
 /** 细条，两个节点。绿是还多，黄是用了八成，红是快没了。 */
 export const Level = (props: { value: number; tone: "red" | "yellow" | "default" }) => (
-  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
+  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
 );
 const FLEET = { ok: "edge", wait: "warning", bad: "destructive", off: "track" } as const;
 export const kindOf = (one: Account): keyof typeof FLEET => { const look = stateOf(one); return look.tone === "red" ? "bad" : look.tone === "yellow" ? "wait" : look.tone === "faint" ? "off" : "ok"; };
