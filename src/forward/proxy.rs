@@ -706,7 +706,7 @@ impl Flow<'_> {
             ws::create(&bytes).ok_or(ws::FALLBACK_BODY)
         };
         let message = match skip {
-            Ok(message) => message,
+            Ok(message) => Bytes::from(message),
             Err(reason) => {
                 self.log.this().ws_fallback = reason;
                 return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
@@ -758,7 +758,7 @@ impl Flow<'_> {
                 }
             };
             let failed = |e: std::io::Error| (Lost::Connect, Said::new("attempt.connect_failed").with("why", e.to_string()));
-            let mut live = ws::Live::new(pool.clone(), key, conn, &message).map_err(failed)?;
+            let mut live = ws::Live::new(pool.clone(), key, conn, message.clone()).map_err(failed)?;
             match live.send(reused).await {
                 Ok(true) => break (headers, live),
                 // 旧连接已经坏了，什么都没写，换新连接发一次。
