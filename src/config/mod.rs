@@ -85,6 +85,8 @@ pub struct SiteConfig {
     pub secret: String,
     /// 分组名对渠道编号。
     pub groups: BTreeMap<String, u32>,
+    /// 站点上的密钥编号对账号编号，同步时按它认。
+    pub keys: BTreeMap<String, u32>,
 }
 
 /// 一个渠道，配置文件里叫 `upstream`。

@@ -195,7 +195,7 @@ pub struct ChannelView {
     pub check: Option<Check>,
 }
 
-/// 整站导入到哪了，按分组数。
+/// 站点导入到哪了，按密钥数。
 #[derive(Default, Serialize)]
 pub struct Importing {
     pub done: usize,
