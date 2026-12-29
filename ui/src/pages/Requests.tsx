@@ -7,7 +7,7 @@ import { RANGES } from "../span";
 import { Bar, Button, Client, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, Icon, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, transportPill } from "../ui";
 import { Cached, card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
-import { active, all, at, auto, busy, change, clear, custom, filtered, type Kind, KINDS, leaveSession, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, session, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
+import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, KINDS, leaveSession, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, session, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
@@ -185,9 +185,10 @@ export function Requests() {
   effect(() => { void query(); size(); untracked(() => void reload()); });
   effect(() => { filtered(); untracked(() => void sum()); });
   effect(() => {
-    const hold = newest() && at() === 1 && (!auto() || offset() > 8 || !!opened());
+    const hold = newest() && at() === 1 && (!auto() || inside() || offset() > 8 || !!opened());
     untracked(() => mark.set(hold ? mark() ?? merged()[0]?.id ?? null : null));
   });
+  cleanup(() => inside.set(false));
   cleanup(listen((event) => {
     if (event === "open" && phase() === "failed") { void reload(); void sum(); }
     else if (event === "open" || event === "request" || event === "costs" || event === "totals") refresh();
@@ -199,7 +200,11 @@ export function Requests() {
       <Stats columns={narrow() ? 3 : statColumns()} items={numbers()} />
       <If when={session()} else={<Filters />}><Talk /><Tags /></If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
+        {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
+        <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>
         <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
+          <If when={inside() && at() === 1 && waiting() > 0}><View class="absolute right-3 top-10"><Button size="sm" variant="primary" icon="up" text={t("requests.new_n", { n: waiting() })} onPress={showNew} /></View></If>
+        </View>
         <Foot />
       </View>
       <Detail />

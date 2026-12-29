@@ -69,7 +69,9 @@ export const phase = signal<"loading" | "ready" | "failed">("loading");
 export const problem = signal("");
 export const busy = signal(false);
 export const auto = signal(true);
-/** 有人在看下面的行或开着抽屉时，新来的先不插，免得行跳走。mark 是停住时最上面那条。 */
+/** 鼠标在表格上，或键盘焦点在表格里。 */
+export const inside = signal(false);
+/** 有人指着表格、在看下面的行或开着抽屉时，新来的先不插，免得行跳走。mark 是停住时最上面那条。 */
 export const mark = signal<number | null>(null);
 
 /** 进行中的请求。结束了的留几秒，等数据库里同一编号的行换掉它。 */
@@ -123,7 +125,7 @@ export const top = signal(0);
 /** 放开停住的行，回到最上面。暂停了自动刷新的，换成新的以后接着停。 */
 function release() {
   mark.set(null);
-  if (!auto() && newest() && at() === 1) mark.set(merged()[0]?.id ?? null);
+  if ((!auto() || inside()) && newest() && at() === 1) mark.set(merged()[0]?.id ?? null);
   top.update((n) => n + 1);
 }
 /** 看新来的：在后面就回第 1 页，在第 1 页就放开停住的行。 */
