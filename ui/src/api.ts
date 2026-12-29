@@ -54,7 +54,7 @@ function keep(token: string) {
 }
 /** 先拿口令问一次服务器，认了才存。不认抛 Failure。 */
 export async function signIn(token: string) {
-  await call("GET", "requests?limit=1", undefined, token);
+  await call("GET", "requests?limit=1", undefined, token).catch((error) => { throw error instanceof Failure && error.status === 403 ? new Failure(t("shell.token_refused"), error.code, 403) : error; });
   await keep(token);
 }
 /** 用托盘给的一次性票换口令。 */
