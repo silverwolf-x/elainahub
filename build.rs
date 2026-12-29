@@ -6,13 +6,21 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=channels");
     println!("cargo:rerun-if-changed=ui/locales");
+    println!("cargo:rerun-if-env-changed=ELAINA_VERSION");
+    // 线上由 check.sh 算好传进来，本机随手编的没有提交号。
+    let version = env::var("ELAINA_VERSION").unwrap_or_else(|_| {
+        format!("{}-dev", env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION"))
+    });
+    println!("cargo:rustc-env=ELAINA_VERSION={version}");
     generate("plugins.rs", &plugins());
     generate("presets.rs", &embed("pub static PRESETS", "channels", ""));
     generate("locales.rs", &embed("static LOCALES", "ui/locales", "gateway."));
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    if let Err(e) = winresource::WindowsResource::new().set_icon("installer/icon.ico").compile() {
+    let mut resource = winresource::WindowsResource::new();
+    resource.set_icon("installer/icon.ico").set("ProductVersion", &version);
+    if let Err(e) = resource.compile() {
         panic!("嵌入图标和版本信息失败：{e}");
     }
 }

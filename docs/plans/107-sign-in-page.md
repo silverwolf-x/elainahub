@@ -16,7 +16,7 @@
 
 | 接口 | 条件 | 回答 |
 |---|---|---|
-| `GET /api/session` | 只过来源检查 | `{tray, local, language}`。`local`：对端是回环地址且 Host 是本机名（不算 `allowed_hosts`）；`tray`：`local` 且托盘登记过 |
+| `GET /api/session` | 只过来源检查 | `{tray, local, language, version}`。`local`：对端是回环地址且 Host 是本机名（不算 `allowed_hosts`）；`tray`：`local` 且托盘登记过 |
 | `POST /api/session/open` `{open}` | 同 `tray`，否则 403 | `{}`；3 秒内打开过回 429 |
 
 `open` 的回答不带令牌、票和网址。局域网设备能伪造 Host，本机反向代理会把外来连接变成回环，所以就算外面的人调到了，最多让这台电脑弹一个网页。

@@ -40,7 +40,7 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 
 ## 顶栏和弹层
 
-- 侧栏和顶栏没有底色和边框，和页面同色。页名之外还要显示别的（面包屑）时，页面导出 `XxxTitle`，在 Shell.tsx 的 `TITLES` 登记一行。深浅色按钮在侧栏底部，窄屏在顶栏右边。
+- 侧栏和顶栏没有底色和边框，和页面同色。页名之外还要显示别的（面包屑）时，页面导出 `XxxTitle`，在 Shell.tsx 的 `TITLES` 登记一行。深浅色按钮在侧栏底部，窄屏在顶栏右边。完整版本号每个界面都看得到，只用 shell/Version.tsx：侧栏底部、窄屏底部导航下面、登录页底部、托盘面板顶栏右边。
 - 每页的主操作（时间范围、刷新、添加按钮）放顶栏右边，在深浅色按钮左边，页面内容里不另起一行。页面导出 `XxxHead`（片段，不带外框），在 src/shell/Shell.tsx 的 `HEADS` 登记一行。添加按钮用 `<Button variant="primary" icon="plus" text="添加渠道" />`，窄屏顶栏放不下的时间范围挪进页面内容。
 - Dialog 居中靠弹层上的 `m-auto`。
 - 提示条画在最上面那层弹层里（useLayer），新加的弹层控件要放 `<Toasts />`。窄屏抬高到底部导航之上。

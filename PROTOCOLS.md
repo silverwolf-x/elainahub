@@ -170,7 +170,7 @@
 | JSON 解析 | 解码孤立代理项时写 U+FFFD。根深度为 0，深度 128 可放空容器。读取重复键取最后值，重复 model 仍在选路前拒绝，原样搬运的 schema 不改写 | 已实测（假上游） | #155，json.rs parse。153 组差分，7 组重复键按新规则变化 |
 | 发送强度 | 跨协议由 ABI 5 的 EFFORT 报告每次写出的强度。同协议清洗或强制改写可能影响强度时再读正文 | 已实测（假上游） | #155，lib.rs convert_open。Codex 强制参数、R47 和 R48 两种顺序 |
 
-### 优化版对照
+### 测试版对照
 
 同机、本机假上游，左为 v0.2.1，右为 dev `659f49e`。后者不含 #153、#161 和 #162。来源为 `tmp/perf/bench.mjs` 的 `load` 和 `tmp/perf/base2-v021.log`、`base2-opt.log` 的逐轮记录。
 
@@ -254,7 +254,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 接收连接 | 与 sub2api 交给 HTTP 服务监听不同，Windows 传 -4096，其他系统传 4096，给突发握手留队列。客户端中止就接下一个，其他接受错误提示后等 50 ms，避免空转。拒收正文后最多同时续读 64 条，每条限 2 秒、64 MiB，让客户端读到错误 | 部分实测 | #116、#162，lib.rs bind、server.rs serve、forward/upload.rs drain。未注入句柄不足。对照 sub2api backend/internal/server/http.go:121 |
-| 线程和插件 | 用 Tokio 可用并行度，允许 TOKIO_WORKER_THREADS 指定；超过 256 KiB 的同步正文处理用 block_in_place，让其他任务继续运行。与 new-api 分任务读写流不同，不给每条流再建处理队列。插件钩子不统一加锁，SDK 要求 Plugin 可跨线程共享，每份转换状态只由独占引用修改 | 只读过代码 | #162，lib.rs Gateway::start、forward/proxy.rs apart、plugins/instance.rs call、plugins/mod.rs Conversion::event、sdk/src/lib.rs Plugin。未用优化版定线程数，手写 ABI 的 DLL 须遵守同一契约。对照 new-api relay/helper/stream_scanner.go:298 |
+| 线程和插件 | 用 Tokio 可用并行度，允许 TOKIO_WORKER_THREADS 指定；超过 256 KiB 的同步正文处理用 block_in_place，让其他任务继续运行。与 new-api 分任务读写流不同，不给每条流再建处理队列。插件钩子不统一加锁，SDK 要求 Plugin 可跨线程共享，每份转换状态只由独占引用修改 | 只读过代码 | #162，lib.rs Gateway::start、forward/proxy.rs apart、plugins/instance.rs call、plugins/mod.rs Conversion::event、sdk/src/lib.rs Plugin。未用测试版定线程数，手写 ABI 的 DLL 须遵守同一契约。对照 new-api relay/helper/stream_scanner.go:298 |
 | 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
 | 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，纯冷却最多等 60 秒。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
 | 账号排队保活 | 流式 HTTP 等账号累计满 60 秒提交 200 和 SSE 头，立即保活，随后每 30 秒一次。保留原排位，交付内容前仍可换账号。之后不能补回上游请求编号、限额等响应头，失败发流内错误。非流式、上下文压缩、WebSocket、Gemini 未指定 alt=sse 和等待正文额度时不保活。提前提交后不向 SSE 拼接压缩正文或普通 JSON | 部分实测 | #163，b7c9c54 假上游实测 Messages 在 60.011、90.010 秒收到 ping，非 Codex Responses 在 60.009、90.008 秒收到注释。两者和 Messages 转 Responses 都只有一个开头。上游 500 发流内错误并记失败，排队断开未到上游。Gemini 和非 SSE 处理只读过代码，forward/proxy.rs queued、receive、hold，server.rs Body::Waiting，forward/relay.rs ping |

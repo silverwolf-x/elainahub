@@ -60,8 +60,8 @@ export async function redeem(ticket: string) {
   await keep((await call<{ token: string }>("POST", "session", { ticket })).token);
 }
 /** 登录前问网关：能不能由它打开浏览器，是不是本机，界面用什么语言。 */
-export interface Session { tray: boolean; local: boolean; language: string }
-export const getSession = () => call<Session>("GET", "session", undefined, "");
+export interface Session { tray: boolean; local: boolean; language: string; version: string }
+export const getSession = () => call<Session>("GET", "session", undefined, "").then((got) => (sawVersion(got.version), got));
 /** 让网关在默认浏览器里打开一页并登录。 */
 export const openSignIn = (open: string) => call<{}>("POST", "session/open", { open }, "");
 /** 别的标签页登录后把口令存进了浏览器，读到新的就用。 */
@@ -282,17 +282,21 @@ async function run() {
   running = false;
 }
 
-/** 网关的版本，连上以后才有。 */
+/** 网关的版本，登录页或连上以后才有。断线不清空。 */
 export const version = signal("");
+/** 网关换了版本，页面还是旧的。界面代码跑在页面里的一个隐藏 iframe 里，要重新加载的是最外层；托盘面板没有 top。 */
+function sawVersion(now?: string) {
+  if (!now) return;
+  if (version() && now !== version()) (globalThis as { top?: { location: { reload(): void } } }).top?.location.reload();
+  version.set(now);
+}
 /** 跟着网关的界面语言走，别处改的也跟上。返回停止函数。 */
 export function followHello() {
   let seen = "";
   return listen((event, data) => {
     if (event !== "hello" && event !== "config") return;
     const { language, version: now } = data as { language: string; version?: string };
-    // 网关换了版本，页面还是旧的。界面代码跑在页面里的一个隐藏 iframe 里，要重新加载的是最外层；托盘面板没有 top。
-    if (now && version() && now !== version()) (globalThis as { top?: { location: { reload(): void } } }).top?.location.reload();
-    if (now) version.set(now);
+    sawVersion(now);
     if (language !== seen) useLanguage(seen = language);
   });
 }

@@ -13,6 +13,7 @@ import { followPlugins } from "../pages/plugins/data";
 import { errorText, RESULT } from "../pages/requests/cells";
 import { flying, now } from "../pages/requests/state";
 import { FAILURES, channelAt, requestsAt } from "../shell/routes";
+import { Version } from "../shell/Version";
 import { midnight, shift } from "../span";
 import * as T from "../text";
 import { Brand, Brands, Button, complain, CopyButton, Icon, type IconName, Label, Mini, modelBrand, Tap, tip, Toaster, type Tone } from "../ui";
@@ -207,6 +208,7 @@ export function Panel() {
         <View class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
         <Text class="text-base font-semibold text-foreground">elainahub</Text>
         <If when={shown() || trouble()}><View class="ml-1 flex-row items-center gap-1.5"><View class={`size-1.5 rounded-full ${trouble() ? "bg-destructive" : "bg-success"}`} /><Label size="xs" tone={trouble() ? "red" : "muted"} text={trouble() ? t("panel.trouble") : t("panel.ok")} /></View></If>
+        <Version class="ml-auto" />
       </View>
       <If when={trouble()}><View class="px-4 pb-2"><Label size="xs" tone="red" wrap text={trouble()} /></View></If>
       <If when={shown()} else={<View class="flex-1 px-4"><Label tone="muted" text={problem() ? "" : t("panel.loading")} /></View>}>

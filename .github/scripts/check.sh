@@ -1,10 +1,37 @@
 # 编译命令，由 ci.yml 调用：check.sh job_名字。工具链和依赖缓存由公用动作管。
 set -euo pipefail
 
+# 版本号只在这里算，规则见 docs/ci.md。参数是要编的提交。
+# 基础版本取工作区的 Cargo.toml：和最近的标签相同就补丁号加一。
+version() {
+  local desc rest hash count tag cargo
+  desc=$(git describe --tags --long --abbrev=7 --match 'v*' "$1") ||
+    { echo "::error::从 $1 往前找不到 v* 标签，算不出版本号。检出要带完整历史和标签" >&2; return 1; }
+  hash=${desc##*-g} rest=${desc%-g*}
+  count=${rest##*-} tag=${rest%-*}
+  tag=${tag#v}
+  if [ "$count" = 0 ]; then echo "$tag+g$hash"; return; fi
+  cargo=$(sed -n '/^\[package\]/,/^\[features\]/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
+  [[ $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $cargo =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    { echo "::error::标签 v$tag 或 Cargo.toml 的版本 '$cargo' 不是 x.y.z" >&2; return 1; }
+  [ "$(printf '%s\n' "$tag" "$cargo" | sort -V | tail -n 1)" = "$cargo" ] ||
+    { echo "::error::Cargo.toml 的版本 $cargo 比标签 v$tag 旧" >&2; return 1; }
+  if [ "$cargo" = "$tag" ]; then cargo=${tag%.*}.$((${tag##*.} + 1)); fi
+  echo "$cargo-dev.$count+g$hash"
+}
+
+# build.rs 读 ELAINA_VERSION。PR 检出的是临时合并提交，HEAD_SHA 是分支自己的提交。
+export_version() {
+  ELAINA_VERSION=$(version "${HEAD_SHA:-HEAD}")
+  export ELAINA_VERSION
+  echo "版本 $ELAINA_VERSION"
+}
+
 # tests/ 编成一个测试程序（见 tests/main.rs），主库只编一遍。
 # 线上只编译。编好的东西放进 dist/build，由 .github/scripts/test-local.mjs 在本机下载来测。
 job_build() {
   local root
+  export_version
   # 这些目标在清单里写了 test = false，里面的单元测试不会编，也不会报错。
   if git grep -nE '#\[(cfg\(test|(tokio::)?test)' -- 'plugins/*/src/*' 'sdk/src/*' src/main.rs; then
     echo "::error::上面的单元测试不会跑。先删掉它的 Cargo.toml 里的 test = false，再删掉这条检查里的路径"
@@ -34,6 +61,7 @@ job_build() {
 # ltocache 超过 300 MB 就删最久没用的。
 # import-instr-limit 是跨模块内联的上限。默认 100，改一个常用的小函数要重做几百个模块。
 job_exe() {
+  export_version
   export CARGO_INCREMENTAL=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Ctarget-feature=+crt-static -Clinker-plugin-lto"
