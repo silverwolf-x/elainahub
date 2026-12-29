@@ -563,6 +563,7 @@ refused = "余额接口 %{path} 返回错误：%{why}"
 unreadable = "无法识别余额接口的响应格式（%{path}）"
 unit_unread = "读取站点额度换算比例失败：%{why}"
 unit_missing = "读取站点额度换算比例失败（/api/status 返回 %{status}）"
+site_failed = "用站点登录查余额失败：%{why}"
 
 [update]
 address = "下载地址无效：%{detail}"
