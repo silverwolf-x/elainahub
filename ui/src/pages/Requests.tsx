@@ -4,10 +4,10 @@ import { firstOf, getState, getValues, inputOf, listen, online, rateOf } from ".
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
-import { Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, Label, Mini, type Option, Pager, Popup, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
+import { Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, keepOffset, Label, Mini, type Option, Pager, Popup, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, Shown, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
 import { Cached, card, columns, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
-import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
+import { active, all, at, auto, busy, change, clear, custom, filtered, inside, jump, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, totals, turnTo, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
@@ -164,19 +164,23 @@ const Foot = () => (
 
 export function Requests() {
   const offset = signal(0);
+  const kept = keepOffset();
+  // 被别的页盖住时地址不是这一页的：不取数，也不记滚到哪。露出来再取一次，滚回原处。
+  const front = Shown();
   void learnOptions();
   // 地址里带编号（托盘面板点过来的）就打开那一条；关掉或换了一条，编号也从地址里去掉。
-  const linked = computed(() => Number(route().args[0]) || 0);
+  const linked = computed(() => (front() && Number(route().args[0])) || 0);
   effect(() => { const id = linked(); if (id) untracked(() => open(id)); });
   effect(() => { const id = opened()?.id; untracked(() => { if (linked() && linked() !== id) setQuery(query(), "replace", []); }); });
-  effect(() => { void query(); size(); untracked(() => void reload()); });
-  effect(() => { filtered(); untracked(() => void sum()); });
+  effect(() => { if (!front()) return; void query(); size(); untracked(() => void reload(kept.contentOffset.y)); });
+  effect(() => { if (!front()) return; filtered(); untracked(() => void sum()); });
   effect(() => {
     const hold = newest() && at() === 1 && (!auto() || inside() || offset() > 8 || !!opened());
     untracked(() => mark.set(hold ? mark() ?? merged()[0]?.id ?? null : null));
   });
   cleanup(() => inside.set(false));
   cleanup(listen((event) => {
+    if (!front()) return;
     if (event === "open" && phase() === "failed") { void reload(); void sum(); }
     else if (event === "open" || event === "request" || event === "costs" || event === "totals") refresh();
   }));
@@ -189,11 +193,11 @@ export function Requests() {
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
         <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>
-        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} empty={<Blank />} />
+        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={(y) => { if (front()) { offset.set(y); kept.onScroll({ offset: { y } }); } }} jump={jump()} empty={<Blank />} />
         </View>
         <Foot />
       </View>
-      <Detail />
+      <If when={front()}><Detail /></If>
     </If>
   );
 }

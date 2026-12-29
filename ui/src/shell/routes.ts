@@ -85,6 +85,7 @@ const put = (address: string) => batch(() => {
 });
 /** 最上面那页换个地址。叠在别的页上面时不另留历史，浏览器后退才和返回按钮一样，一步回到下面那页。 */
 function turn(address: string, history: "push" | "replace" = "push") {
+  offsets.delete(address);
   top().set(address);
   UrlScheme.setUrl(address, { history: stack.routes().length > 1 ? "replace" : history });
 }
