@@ -88,14 +88,14 @@ pub(crate) struct Draft {
     secrets: Vec<(String, Secret)>,
     /// 这次改动里已经发出去的编号。
     issued: Vec<u32>,
-    /// 从备份放回来的内容里本来就带着的不认识的键。
-    restored: Vec<Problem>,
+    /// 内容是从备份放回来的，里面不认识的键是用户自己以前写的，不拦。
+    restored: bool,
 }
 
 impl Draft {
     pub(super) fn new(text: &str, cache: &Cache, now: Arc<Config>) -> Result<Draft, EditError> {
         let doc = parse(text)?;
-        Ok(Draft { restored: Vec::new(), issued: Vec::new(), now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
+        Ok(Draft { restored: false, issued: Vec::new(), now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
     }
 
     /// 渠道、账号和站点共用的随机编号，写成三十六进制正好 6 位。编号里看不出先后。
@@ -192,7 +192,6 @@ impl Draft {
         (owner, ids): (Option<u32>, &BTreeSet<u32>),
         backup: &str,
         dropped: &Cache,
-        secrets: &Secrets,
     ) -> Result<bool, EditError> {
         let mut old = parse(backup)?;
         let Some(old) = siblings(&mut old, owner)? else { return Ok(false) };
@@ -202,7 +201,7 @@ impl Draft {
         if !ids.iter().all(|id| here.contains(id) || there.contains(id)) {
             return Ok(false);
         }
-        self.restored = prepare(backup, self.cache.clone(), Vec::new(), secrets)?.ignored;
+        self.restored = true;
         // 放在备份里它后面第一个还在的前面，没有就放最后。
         let (mut before, mut waiting) = (BTreeMap::new(), Vec::new());
         for table in old.iter() {
@@ -268,14 +267,13 @@ impl Draft {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, secrets: &Secrets) -> Result<Prepared, EditError> {
+    pub(super) fn finish(self, secrets: &Secrets) -> Result<Prepared, EditError> {
         let text = weave(&self.text, &self.doc.to_string());
         let cache = self.cache.clone();
         let next = prepare(&text, self.cache, self.secrets, secrets)?;
         // 手改时放过的不认识的键，接口新写进来的仍然拒绝：只比改动前后多了哪些。时间 O(文件字节数 + 键数²)。
-        if !next.ignored.is_empty() {
+        if !self.restored && !next.ignored.is_empty() {
             let mut before = prepare(&self.text, cache, Vec::new(), secrets)?.ignored;
-            before.append(&mut self.restored);
             for one in &next.ignored {
                 let Some(at) = before.iter().position(|old| old.say == one.say) else {
                     return Err(EditError::Invalid(one.say.clone()));

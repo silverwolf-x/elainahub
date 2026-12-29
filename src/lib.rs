@@ -235,7 +235,7 @@ impl App {
         })?;
         self.update(None, |draft| {
             for text in &backups {
-                if draft.put_back((owner, ids), text, &dropped, &self.secrets)? {
+                if draft.put_back((owner, ids), text, &dropped)? {
                     return Ok(());
                 }
             }
