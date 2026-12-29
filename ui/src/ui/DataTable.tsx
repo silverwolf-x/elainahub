@@ -39,7 +39,8 @@ export interface Column<T> {
   hidden?: boolean;
   /** 点这一格做什么，不给就是点整行。hint 是悬停时说会做什么。 */
   press?: (row: T) => void;
-  hint?: (row: T) => string;}
+  hint?: (row: T) => string;
+}
 type Tone<T> = (row: T) => Parameters<typeof Amount>[0]["tone"];
 export interface Sort { key: string; asc: boolean }
 

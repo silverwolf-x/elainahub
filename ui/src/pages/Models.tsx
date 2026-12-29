@@ -146,7 +146,7 @@ function ModelRow(props: { name: string }) {
           {box()}{title()}
           <View class="items-center" style={share(COLS.caps)}><Caps about={one().about} /></View>
           {limit(one().about?.context)}{limit(one().about?.output)}
-          <If when={!unpriced(one())} else={<View class="items-end" style={share(COLS.price * 3 + GAP * 2)}>{none()}</View>}>
+          <If when={!unpriced(one())} else={<View class="items-end" style={{ ...share(COLS.price * 3), flexBasis: COLS.price * 3 + GAP * 2 }}>{none()}</View>}>
             {price1("in")}{cache()}{price1("out")}
           </If>
           <View style={share(COLS.channels)}><Jump label={from()} query={{ model: one().official }} class="items-end"><Text class={`text-right text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`}>{ids().length ? String(ids().length) : "–"}</Text></Jump></View>
