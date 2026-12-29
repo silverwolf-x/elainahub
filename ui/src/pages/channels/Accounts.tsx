@@ -3,7 +3,8 @@ import { computed, effect, signal, Text, View, windowSize } from "nsh";
 import { type Account, accountAction, type Channel, say, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, pageWidth, Pills, SearchField, Select, Switch, toast } from "../../ui";
+import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, pageWidth, Pill, SearchField, Select, Switch, toast } from "../../ui";
+import { SIZE } from "../../ui/tokens";
 import { accountMenu, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
 import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
@@ -15,8 +16,8 @@ import { keyOf, test, testAll, testing } from "./test";
 const MANY = 12;
 /** 多于这么多个才有搜索和筛选。 */
 const FEW = 5;
-/** 一张卡多高：内容 136，上下各空 12，加一条线。 */
-const CARD = 161;
+/** 一张卡多高：内容 162，上下各空 12，加一条线。 */
+const CARD = 187;
 /** 优先级最大能写多少。 */
 const LAST = 65535;
 const layout = createLayout("accounts");
@@ -48,12 +49,16 @@ function Name(props: { account: Account; channel: Channel }) {
     </View>
   );
 }
+/** 套餐和到期日。 */
+const Plan = (props: { account: Account }) => (
+  <><Pill text={props.account.plan} /><If when={props.account.plan_expires_ms}>{(at) => <Label size="xs" tone={at() < Date.now() ? "red" : "muted"} text={t("channels.plan_until", { date: T.date(at()) })} />}</If></>
+);
 /** 怎么登录的，下面是套餐和到期日。 */
 const Kind = (props: { account: Account }) => (
   <View class="w-full min-w-0">
     <View class="h-5 flex-row items-center"><Label text={T.KIND[props.account.kind]} /></View>
     <If when={props.account.plan} else={<If when={props.account.label && props.account.key_tail}><View class="h-5 flex-row items-center"><Label size="xs" mono tone="muted" text={`…${props.account.key_tail}`} /></View></If>}>
-      <View class="h-5 flex-row items-center gap-1.5"><Pills list={[{ text: props.account.plan }]} /><If when={props.account.plan_expires_ms}>{(at) => <Label size="xs" tone={at() < Date.now() ? "red" : "muted"} text={t("channels.plan_until", { date: T.date(at()) })} />}</If></View>
+      <View class={`h-5 flex-row items-center gap-1.5 ${SIZE.pillHangStart}`}><Plan account={props.account} /></View>
     </If>
   </View>
 );
@@ -145,8 +150,9 @@ export function Accounts(props: { channel: Channel }) {
   /** 默认的列放不下就画卡片，不然开关和操作会被切掉。用户自己多开的列不算，那时横着滚。 */
   const cards = computed(() => usable().reduce((sum, one) => sum + (one.hidden ? 0 : one.width), 2) > pageWidth());
   const card = (row: () => Account) => (
-    <View class="h-34 gap-1.5">
+    <View class="h-40.5 gap-1.5">
       <View class="h-10 flex-row items-center gap-3"><Pick account={row()} /><View class="min-w-0 flex-1"><Name account={row()} channel={props.channel} /></View><Actions channel={props.channel} account={row()} /><Enable channel={props.channel} account={row()} /></View>
+      <View class="h-5 flex-row items-center gap-2 pl-7"><Label text={T.KIND[row().kind]} /><If when={row().plan}><Plan account={row()} /></If></View>
       <View class="h-10 flex-row gap-4 pl-7"><View class="min-w-0 flex-1"><State account={row()} /></View><Load account={row()} /><Today usd={spent(row())?.cost_usd} n={spent(row())?.requests} query={{ account: String(row().id) }} /></View>
       <View class="pl-7"><Usage channel={props.channel} account={row()} most={2} /></View>
     </View>
