@@ -414,6 +414,7 @@ pub enum Gate {
 }
 
 struct Watch {
+    created: bool,
     protocol: Protocol,
     events: usize,
     bytes: usize,
@@ -444,6 +445,7 @@ impl Watch {
             Protocol::Messages => messages(type_of(event.name, front), event.data, hold),
             Protocol::Responses => {
                 let kind = type_of(event.name, front);
+                self.created |= kind == b"response.created";
                 if kind.ends_with(b".metadata") || kind == b"response.headers" {
                     self.headers = stream_headers(event.data);
                 } else if kind == b"codex.rate_limits" {
@@ -510,6 +512,7 @@ impl Tap {
         Tap {
             frames: Frames::new(MAX_EVENT),
             watch: Watch {
+                created: false,
                 protocol,
                 events: 0,
                 bytes: 0,
@@ -549,15 +552,12 @@ impl Tap {
         }
     }
 
-    /// 一个事件都还没有，最多收到过注释。
-    pub fn quiet(&self) -> bool {
-        self.watch.events == 0
+    pub fn content(&self) -> bool {
+        self.watch.content
     }
 
-    /// 回答开始了：见过正文、停下的原因、结束事件或错误。
-    pub fn started(&self) -> bool {
-        let w = &self.watch;
-        w.content || w.finished || w.ended || w.failed.is_some()
+    pub fn created(&self) -> bool {
+        self.watch.created
     }
 
     /// 上游说了停下的原因，或者发了结束事件。

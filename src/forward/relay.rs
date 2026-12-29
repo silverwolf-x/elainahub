@@ -400,6 +400,8 @@ pub(crate) struct Answer {
     torn: bool,
     /// 上游还在排队时就提交了：到这个时刻还没有正文就结束。
     pub(crate) queued: Option<Instant>,
+    pub(crate) preamble: bool,
+    in_comment: bool,
 }
 
 impl Answer {
@@ -416,7 +418,40 @@ impl Answer {
             tail_bytes: 0,
             torn: false,
             queued: None,
+            preamble: true,
+            in_comment: false,
         }
+    }
+
+    /// 只吃流开头的注释和空行。首个字段即使只到了一个字节也原样留给 SSE 解析器。
+    /// 返回是否收齐了注释行。时间 O(前导字节)，额外空间 O(1)。
+    pub(crate) fn strip_comments(&mut self, chunk: &mut Bytes) -> bool {
+        let mut complete = false;
+        let mut at = 0;
+        while at < chunk.len() {
+            if !self.in_comment {
+                match chunk[at] {
+                    b'\r' | b'\n' => {
+                        at += 1;
+                        continue;
+                    }
+                    b':' => self.in_comment = true,
+                    _ => {
+                        self.preamble = false;
+                        break;
+                    }
+                }
+            }
+            let Some(end) = memchr::memchr(b'\n', &chunk[at..]) else {
+                *chunk = Bytes::new();
+                return complete;
+            };
+            at += end + 1;
+            self.in_comment = false;
+            complete = true;
+        }
+        *chunk = chunk.slice(at..);
+        complete
     }
 
     pub(crate) fn feed(&mut self, chunk: Bytes) -> Result<(), Said> {
@@ -449,7 +484,7 @@ impl Answer {
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.torn || self.tail_bytes > MAX_TAIL {
+        if self.torn || self.tail_bytes > MAX_TAIL && self.queued.is_none() {
             self.flush();
             self.torn = true;
         }
@@ -580,7 +615,6 @@ impl Relay {
             broken: None,
             opened: false,
         };
-        relay.opened = !relay.answer.ready.is_empty() && !relay.answer.tap.as_ref().is_some_and(Tap::quiet);
         relay.watch();
         if relay.answer.queued.is_some() {
             // 客户端干等到现在，马上给它第一个字节。
@@ -594,8 +628,21 @@ impl Relay {
             if self.answer.source.is_some() && self.linger.is_some_and(|until| Instant::now() >= until) {
                 self.finish();
             }
+            if self.answer.source.is_some() && let Some(limit) = self.answer.queued {
+                let now = Instant::now();
+                if now >= limit {
+                    self.cut(Said::new("attempt.queue_timeout").with("seconds", QUEUE_LIMIT.as_secs()));
+                } else if now >= self.spoke + KEEPALIVE {
+                    self.spoke = now;
+                    self.ping();
+                    self.emit();
+                }
+            }
             if self.emitting || self.answer.source.is_none() {
                 if let Some(chunk) = self.answer.ready.pop_front() {
+                    if !self.opened && matches!(self.answer.pipe, Pipe::Convert(_)) {
+                        self.opened = chunk.starts_with(b"event: response.created\n");
+                    }
                     return Poll::Ready(Some(Ok(Frame::data(chunk))));
                 }
                 self.emitting = false;
@@ -648,30 +695,46 @@ impl Relay {
         self.asked = 0;
     }
 
-    fn take(&mut self, chunk: Bytes) {
+    fn take(&mut self, mut chunk: Bytes) {
         self.heard = Instant::now();
         self.gathered += chunk.len();
         self.log.flight.received(chunk.len());
         self.asked = 0;
+        if self.answer.queued.is_some() && self.answer.preamble {
+            self.answer.strip_comments(&mut chunk);
+            if chunk.is_empty() {
+                return;
+            }
+        }
         if let Err(reason) = self.answer.feed(chunk) {
             return self.cut(reason);
         }
-        self.opened |= !self.answer.ready.is_empty() && !self.answer.tap.as_ref().is_some_and(Tap::quiet);
+        if self.answer.tail_bytes > MAX_FRAME {
+            return self.cut(Said::new("attempt.reply_too_large"));
+        }
         self.watch();
     }
 
     /// 看旁路有没有新发现。
     fn watch(&mut self) {
         let Some(tap) = &mut self.answer.tap else { return };
+        if matches!(self.answer.pipe, Pipe::Direct) {
+            self.opened |= tap.created();
+        }
         let over = tap.ended() || tap.failed().is_some();
-        if self.answer.queued.is_some() && tap.started() {
+        if self.answer.queued.is_some() && (tap.content() || over) {
             self.answer.queued = None;
             self.timer = None;
-            self.log.first_content();
+            if tap.content() && tap.failed().is_none() {
+                self.log.first_content();
+                self.log.succeed(&self.answer.head.headers);
+            }
         }
         // 已经提交，插件报错也挽回不了这个请求。错误记在插件自己的账上。
         if let Some(headers) = tap.take_headers() {
-            let _ = self.log.upstream_headers(&headers, true);
+            if let Err(reason) = self.log.upstream_headers(&headers, true) {
+                log::warn!("流已提交，响应头插件报错：{}", reason.text(&self.log.language()));
+            }
         }
         if over && self.linger.is_none() {
             self.linger = Some(Instant::now() + LINGER);
@@ -701,7 +764,7 @@ impl Relay {
             if self.linger.is_some() {
                 self.finish();
             } else if queued.is_some_and(|limit| now >= limit) {
-                self.cut(Said::new("attempt.queued").with("seconds", QUEUE_LIMIT.as_secs()));
+                self.cut(Said::new("attempt.queue_timeout").with("seconds", QUEUE_LIMIT.as_secs()));
             } else if now >= silent {
                 self.cut(Said::new("attempt.silent").with("seconds", self.idle.as_secs()));
             } else {
@@ -788,13 +851,16 @@ impl Relay {
         self.settle(outcome::INCOMPLETE, decision.rule, None);
     }
 
-    fn cut(&mut self, reason: Said) {
+    fn cut(&mut self, mut reason: Said) {
         self.answer.source = None;
         // 收到一半的事件不给客户端，否则它会和后面的错误事件拼成一条坏数据。
         self.answer.tail.clear();
         // 该说的都说完了，之后连接怎么断都不影响客户端。
-        if self.done() && self.answer.end().is_ok() {
-            return self.settle(outcome::OK, 0, None);
+        if self.done() {
+            match self.answer.end() {
+                Ok(()) => return self.settle(outcome::OK, 0, None),
+                Err(error) => reason = error,
+            }
         }
         let decision = classify(&Seen {
             status: 0,
@@ -818,8 +884,13 @@ impl Relay {
                 // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {
                     let before = self.answer.ready.len();
-                    convert.event(event::CUT, text.as_bytes(), &mut self.answer.ready).is_ok()
-                        && self.answer.ready.len() > before
+                    match convert.event(event::CUT, message.as_bytes(), &mut self.answer.ready) {
+                        Ok(()) => self.answer.ready.len() > before,
+                        Err(error) => {
+                            log::warn!("转换流内错误失败：{}", error.text(&self.log.language()));
+                            false
+                        }
+                    }
                 }
                 _ => false,
             };
