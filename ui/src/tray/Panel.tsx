@@ -11,7 +11,7 @@ import { channels, follow, phase } from "../pages/channels/state";
 import { followPlugins } from "../pages/plugins/data";
 import { brandOf as modelBrand, errorText, RESULT } from "../pages/requests/cells";
 import { flying, now } from "../pages/requests/state";
-import { FAILURES, requestsAt } from "../shell/routes";
+import { FAILURES, channelAt, requestsAt } from "../shell/routes";
 import { midnight } from "../span";
 import * as T from "../text";
 import { Brand, Button, complain, CopyButton, Icon, type IconName, Label, Mini, Tap, tip, Toaster, type Tone } from "../ui";
@@ -125,7 +125,7 @@ function Trouble() {
     <If when={list().length}>
       <Part icon="warn" tone="red" title={t("panel.attention")} rest={list().length - 2} page="channels">
         <Each of={list().slice(0, 2)} key={(one) => one.id}>
-          {(one) => <Line label={`${one().channel.name} ${one().mark.text}`} page={`channels/${one().id}`}><Brand name={brandOf(one().channel)} /><Label grow text={one().channel.name} /><Mini icon={one().mark.icon} tone={one().mark.tone} text={one().mark.text} tip={one().mark.tip} /></Line>}
+          {(one) => <Line label={`${one().channel.name} ${one().mark.text}`} page={channelAt(one().id)}><Brand name={brandOf(one().channel)} /><Label grow text={one().channel.name} /><Mini icon={one().mark.icon} tone={one().mark.tone} text={one().mark.text} tip={one().mark.tip} /></Line>}
         </Each>
       </Part>
     </If>
@@ -139,7 +139,7 @@ function Quota() {
       <Part icon="quota" title={t("common.quota")} rest={quotas().length - 3} page="board">
         <Each of={quotas().slice(0, 3)} key={(one) => one.id}>
           {(one) => (
-            <Line tall label={one().channel.name} page={`channels/${one().id}`}>
+            <Line tall label={one().channel.name} page={channelAt(one().id)}>
               <View class="flex-row items-center gap-2"><Brand name={brandOf(one().channel)} /><Label grow text={one().channel.name} /><If when={one().channel.accounts.length > 1}><Mini icon="account" text={String(one().channel.accounts.length)} tip={t("channels.accounts_n", { n: one().channel.accounts.length })} /></If></View>
               <View class="h-4 flex-row items-center gap-3 pl-6.5">
                 <Each of={one().windows.slice(0, 3)} key={(window) => window.label}>
@@ -174,7 +174,7 @@ function Balance() {
     <If when={list().length}>
       <Part icon="balance" title={t("common.balance")} rest={list().length - 2} page="channels">
         <Each of={list().slice(0, 2)} key={(one) => one.key}>
-          {(one) => <Line label={one().channel.name} page={`channels/${one().channel.id}`}><Brand name={brandOf(one().channel)} /><Label grow text={one().channel.name} /><Money strong sign={SIGN[one().purse.currency] ?? `${one().purse.currency} `} value={one().purse.left} tone={one().purse.low ? "yellow" : undefined} /></Line>}
+          {(one) => <Line label={one().channel.name} page={channelAt(one().channel.id)}><Brand name={brandOf(one().channel)} /><Label grow text={one().channel.name} /><Money strong sign={SIGN[one().purse.currency] ?? `${one().purse.currency} `} value={one().purse.left} tone={one().purse.low ? "yellow" : undefined} /></Line>}
         </Each>
       </Part>
     </If>

@@ -454,13 +454,13 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     })?;
     let root = Node { text, table: doc.as_table(), span: None };
     root.known(&[
-        "schema", "next_id", "language", "server", "window", "storage", "update", "client", "site", "upstream", "model", "name", "feature", "headers",
+        "schema", "language", "server", "window", "storage", "update", "client", "site", "upstream", "model", "name", "feature", "headers",
     ])?;
     let schema = root.number("schema", 2u32, 0..=u32::MAX)?;
     if schema != 2 {
         return Err(root.wrong("schema", Said::new("config.schema").with("schema", schema)));
     }
-    let mut config = Config { next_id: root.number("next_id", 1u32, 1..=u32::MAX)?, ..Config::default() };
+    let mut config = Config::default();
     let language = root.text("language")?;
     if !language.is_empty() {
         config.language = language;
@@ -595,7 +595,5 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             config.features.insert(id.to_owned(), feature);
         }
     }
-    let used = config.channels.iter().map(|c| c.id).chain(config.sites.iter().map(|s| s.id)).chain(accounts).max().unwrap_or(0);
-    config.next_id = config.next_id.max(used.saturating_add(1));
     Ok(config)
 }

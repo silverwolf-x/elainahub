@@ -84,21 +84,36 @@ pub(crate) struct Draft {
     text: String,
     doc: DocumentMut,
     secrets: Vec<(String, Secret)>,
-    next_id: u32,
+    /// 这次改动里已经发出去的编号。
+    issued: Vec<u32>,
 }
 
 impl Draft {
     pub(super) fn new(text: &str, cache: &Cache, now: Arc<Config>) -> Result<Draft, EditError> {
         let doc = parse(text)?;
-        Ok(Draft { next_id: now.next_id, now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
+        Ok(Draft { issued: Vec::new(), now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
     }
 
-    /// 渠道和账号共用一套编号，用过的不再用，否则旧日志会算到新账号头上。
+    /// 渠道、账号和站点共用的随机编号，写成三十六进制正好 6 位。编号里看不出先后。
+    /// 范围有两亿多个，不记删掉过哪些。时间 O(现有条目数)。
     pub(crate) fn new_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id = id.saturating_add(1);
-        id
+        const LOW: u32 = 36u32.pow(5);
+        const SPAN: u64 = (36u32.pow(6) - LOW) as u64;
+        loop {
+            let mut buf = [0u8; 8];
+            aws_lc_rs::rand::fill(&mut buf).expect("系统取不到随机数");
+            let id = LOW + (u64::from_le_bytes(buf) % SPAN) as u32;
+            let used = self.issued.contains(&id)
+                || self.now.channel(id).is_some()
+                || self.now.account(id).is_some()
+                || self.now.sites.iter().any(|site| site.id == id);
+            if !used {
+                self.issued.push(id);
+                return id;
+            }
+        }
     }
+
 
     /// 和这次改动一起保存一个密钥。配置里用 `secret:名字` 引用它。
     pub(crate) fn keep(&mut self, name: String, secret: Secret) {
@@ -115,7 +130,7 @@ impl Draft {
     pub(crate) fn set_path(&mut self, path: &str, value: &Json) -> Result<(), EditError> {
         let parts = split(path);
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        if matches!(parts.as_slice(), ["schema" | "next_id", ..]) {
+        if matches!(parts.as_slice(), ["schema", ..]) {
             return Err(EditError::Invalid(Said::new("config.path_fixed").with("path", path)));
         }
         match (parts.as_slice(), value) {
@@ -235,9 +250,6 @@ impl Draft {
     }
 
     pub(super) fn finish(mut self, secrets: &Secrets) -> Result<Prepared, EditError> {
-        if self.next_id != self.now.next_id {
-            self.set(&["next_id"], &self.next_id.into())?;
-        }
         let text = weave(&self.text, &self.doc.to_string());
         Ok(prepare(&text, self.cache, self.secrets, secrets)?)
     }

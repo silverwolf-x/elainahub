@@ -347,8 +347,7 @@ impl ConfigFile {
             let copied = fs::copy(self.path(), self.dir.join("config.bad.toml"));
             copied.map_err(|e| EditError::Disk(Said::new("config.keep_bad_failed").with("detail", e.to_string())))?;
         }
-        let mut draft = Draft::new(text, &self.cache, self.now.clone())?;
-        draft.set(&["next_id"], &self.now.next_id.into())?;
+        let draft = Draft::new(text, &self.cache, self.now.clone())?;
         draft.finish(&self.secrets)
     }
 
