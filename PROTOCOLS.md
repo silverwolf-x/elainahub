@@ -8,6 +8,7 @@
 - 真实客户端单独标注，例如 #144 用 Claude Code 接假上游验证超长压缩。假上游只证明网关收发的内容，不能证明厂商会接受。
 - “只读过代码”包括对照官方文档和源码。编译通过不算协议实测。尚未实现的标“没做”。
 - #154 未使用真实账号。GPT、Claude、Gemini 官方上游没有逐项验证。
+- #154 的 559b7eb 在本机运行 PR 便携版，用脚本接一次性假上游。普通转换请求的 X-Title 已核对，Codex 登录后端只比对代码。
 
 ## 1. 支持表
 
@@ -28,10 +29,10 @@
 
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
-| 中途 system / developer | Chat、Responses 原位保留。Claude Opus 4.8、5 系列在 user 后且下一轮是 assistant 或已到末尾时用 system。其余 Claude 位置和 Gemini 原位降为 user。角色变化记入损失 | 只读过代码 | #154，lib.rs fit_input，[Claude 位置限制](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
+| 中途 system / developer | Chat、Responses 原位保留。Claude Opus 4.8、5 系列在 user 后且下一轮是 assistant 或已到末尾时用 system。其余 Claude 位置和 Gemini 原位降为 user。角色变化记入损失 | 已实测（假上游） | #154，559b7eb 只测 Chat 与 Responses 双向及 Claude 4.8 的合法位置。其余只读代码。lib.rs fit_input，[Claude 位置限制](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
 | 只有系统提示 | Messages 和 Gemini 只收到开头指令时拒绝转换 | 只读过代码 | lib.rs fit_input |
-| 图片和文件 | 已识别附件无法表达时拒绝转换，含工具结果和 Chat 文件网址。清晰度等显示属性可丢，记入损失 | 只读过代码 | #154，lib.rs fit_media，替代 #144 删除附件的旧行为 |
-| 音视频 | Chat 和 Gemini 可传内嵌音频和视频。Chat 不接收音频网址，Messages 和 Responses 拒绝音视频 | 只读过代码 | #154，ir.rs kind_av |
+| 图片和文件 | 已识别附件无法表达时拒绝转换，含工具结果、仅原厂可读的 file_id 和发往 Chat 的文件网址。清晰度等显示属性可丢，记入损失 | 只读过代码 | #154，lib.rs fit_media，替代 #144 删除附件的旧行为 |
+| 音视频 | Chat 和 Gemini 可传内嵌音频和视频。Chat 不接收音频网址，Messages 和 Responses 拒绝音视频 | 已实测（假上游） | #154，559b7eb 只测 Chat 音频转 Messages 被拒且假上游未收到请求。其余只读代码。ir.rs kind_av |
 | 文件发给 Claude | PDF 保留。内嵌文本、JSON 和 XML 解码为 UTF-8，无法解码或不支持的类型拒绝转换 | 只读过代码 | #154，messages.rs decoded |
 | 工具定义 | 函数工具四向互转。没有参数的工具补空的参数表 | 已实测（真实上游） | DeepSeek，251a238（带工具、无参数工具）；补空参数表另经 95c3bc8 假上游 |
 | 严格工具到 Gemini | 校验方式写 VALIDATED | 已实测（假上游） | #144 |
@@ -42,7 +43,7 @@
 | 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs（正常顺序的两轮经 DeepSeek，251a238 通过；重排和补缺没测） |
 | 思考强度 | 按价表里这个型号支持的档位换成最近的一档，改了就记丢失 | 只读过代码 | #144，lib.rs；plugins/cost |
 | 关掉思考 | DeepSeek、GLM、Kimi 写 thinking disabled；总在思考的型号只记丢失 | 已实测（假上游） | #144；真实 DeepSeek 在 251a238 上测出过没关掉的错，改完后还没用真实上游复测 |
-| 预算与档位 | 0 关闭，正预算依次按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | 只读过代码 | #154，ir.rs Reasoning，AxonHub anthropic/thinking.go |
+| 预算与档位 | 0 关闭，正预算依次按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | 已实测（假上游） | #154，559b7eb 只测 5000、5001、15000、15001、30000、30001 到 Responses 的映射。其余只读代码。ir.rs Reasoning，AxonHub anthropic/thinking.go |
 | 不要显示思考 | 传给 Gemini、Claude 上游，回给这两种客户端时滤掉思考文字 | 已实测（假上游） | #144，flow.rs Flow::thinking（假上游只核对了发给 Gemini 的内容） |
 | 历史思考文字 | DeepSeek、Kimi、GLM、MiMo、MiniMax 按渠道回传 | 已实测（真实上游） | 仅 DeepSeek，251a238，两轮思考加工具结果 |
 | DeepSeek 历史缺思考块 | 转给它的 Claude 接口时补空块 | 已实测（真实上游） | 经网关打过真实上游：Chat 客户端转它的 Claude 接口，网关补空块，200 |
@@ -50,7 +51,7 @@
 | 采样参数 | 型号不收时去掉并记丢失；Claude 的 temperature 超过 1 截到 1 | 只读过代码 | messages.rs sampling；chat.rs write_sampling |
 | seed 和两个惩罚项 | 带到 Chat、Gemini 上游，其余记丢失 | 已实测（假上游） | #144（假上游只核对了 Gemini） |
 | Gemini 兼容写法里的思考预算 | 读 extra_body.google.thinking_config | 已实测（假上游） | #144 |
-| 工具编号和结果 | Gemini 按编号取结果，缺编号按同名先后取。转入 Gemini 按调用顺序发结果，不写历史 id。Claude 非法编号两端统一改写，带 64 位哈希 | 只读过代码 | #154，gemini.rs Calls、pairs.rs、signature.rs plain_id，[Vertex v1 声明](https://github.com/googleapis/googleapis/blob/master/google/cloud/aiplatform/v1/tool.proto) |
+| 工具编号和结果 | Gemini 按编号取结果，缺编号按同名先后取。转入 Gemini 按调用顺序发结果，不写历史 id。Claude 非法编号两端统一改写，带 64 位哈希 | 已实测（假上游） | #154，559b7eb 只测转入 Gemini 的同名调用逆序结果。其余只读代码。gemini.rs Calls、pairs.rs、signature.rs plain_id，[Vertex v1 声明](https://github.com/googleapis/googleapis/blob/master/google/cloud/aiplatform/v1/tool.proto) |
 | GLM、豆包的用户标识 | 少于 6 个字符不发，超过 128 换成会话编号或哈希 | 只读过代码 | #154，chat.rs |
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
 | 缓存断点 | 保留给 Claude，最多 4 个 | 只读过代码 | cache_marks.rs trim |
@@ -62,13 +63,13 @@
 |---|---|---|---|
 | 文字 | 四向互转；上游把思考写在正文 think 标签里时拆出来 | 已实测（真实上游） | DeepSeek，251a238（think 标签拆分没测） |
 | 思考和签名 | Claude、GPT 的签名打标记带给客户端。上游交错发多项思考时分开配对 | 已实测（假上游） | #144，responses.rs thought（真实的交错流没见过） |
-| Gemini 签名 | 思考、正文、图片、调用的签名分开。Chat 客户端用调用的 extra_content，Messages 和 Responses 用带来源及调用编号的标记。没有厂商的 Chat 中转不回放密文或调用签名 | 只读过代码 | #154，flow.rs signed_call、signature.rs bind。目标没有承载字段时有损 |
+| Gemini 签名 | 思考、正文、图片、调用的签名分开。Chat 客户端用调用的 extra_content，Messages 和 Responses 用带来源及调用编号的标记。没有厂商的 Chat 中转不回放密文或调用签名 | 已实测（假上游） | #154，559b7eb 只测 Messages 客户端格式往返两个同名调用，第二个带签名。其余只读代码。flow.rs signed_call、signature.rs bind。目标没有承载字段时有损 |
 | 工具调用 | 名字或参数晚到时扣住再发；参数只在结束事件里时也能取到 | 已实测（真实上游） | DeepSeek，251a238（带工具两轮）；名字和参数晚到另经假上游，#144 |
 | Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
 | 图片给 Claude 客户端 | 只记丢失 | 没做 | 另有人在做 |
-| 网址引用 | Responses 按正文块保存，Chat 和 Gemini 使用协议级列表，Messages 缺 encrypted_index 时记损失 | 只读过代码 | #154，flow.rs、responses.rs |
-| Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 只读过代码 | #154，lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
+| 网址引用 | Responses 按正文块保存，Chat 和 Gemini 使用协议级列表，Messages 缺 encrypted_index 时记损失 | 已实测（假上游） | #154，559b7eb 只测 Messages 两个正文块引用同一网址，Responses 非流式各自保留标题。其余只读代码。flow.rs、responses.rs |
+| Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 已实测（假上游） | #154，559b7eb 只测停止原因和用量同到后仍收到迟到正文。其余只读代码。lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
 | Responses 客户端收到空回复 | 非流式给一条空消息 | 只读过代码 | #154，responses.rs answer |
 | 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |
 | 用量 | 输入、输出、缓存读写、思考 Token 互转 | 只读过代码 | 各协议的 usage_of、write_usage |
@@ -137,7 +138,7 @@
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 推理文字 | 读 reasoning 和 reasoning_details 里的文字 | 只读过代码 | chat.rs reasoning |
-| 推理密文和签名回传 | reasoning_details 按 index 归并，缺省用数组位置。拼接 text、summary、data、signature，保留类型、编号和格式。仅回放给同一已标识厂商的 Chat 接口 | 只读过代码 | #154，chat.rs keep_detail。未识别扩展字段不保证保留 |
+| 推理密文和签名回传 | reasoning_details 按 index 归并，缺省用数组位置。拼接 text、summary、data、signature，保留类型、编号和格式。仅回放给同一已标识厂商的 Chat 接口 | 已实测（假上游） | #154，559b7eb 只测两个 index 交错、续片省略类型、同厂回放及未标厂商隔离。其余只读代码。chat.rs keep_detail。未识别扩展字段不保证保留 |
 | 生成的图片 | 读 message.images | 只读过代码 | #144，chat.rs |
 
 ### Codex
@@ -151,7 +152,7 @@
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 开头的计费标记 | 去掉，免得别家缓存失效 | 只读过代码 | messages.rs |
-| 思考写法 | 优先看价表，未知时 Claude 4.6 起走 adaptive 加 output_config.effort，不发固定预算。旧款用 budget_tokens | 只读过代码 | #154，lib.rs adaptive，[Claude 自适应思考](https://platform.claude.com/docs/en/build-with-claude/adaptive-thinking) |
+| 思考写法 | 优先看价表，未知时 Claude 4.6 起走 adaptive 加 output_config.effort，不发固定预算。旧款用 budget_tokens | 已实测（假上游） | #154，559b7eb 只测 Opus 4.8 的 high 档和无固定预算。其余只读代码。lib.rs adaptive，[Claude 自适应思考](https://platform.claude.com/docs/en/build-with-claude/adaptive-thinking) |
 | 私有请求头 | x-openai- 头不发给别的协议 | 只读过代码 | #145 |
 
 ## 7. 速度

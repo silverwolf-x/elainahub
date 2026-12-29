@@ -21,7 +21,7 @@ pub trait Reader: Send {
     /// 流正常结束，把还攥着的几个字交出来。
     fn done(&mut self, _flow: &mut Flow) {}
     /// 没说停止原因就断开，但看得出已经说完了。
-    fn settled(&self, _flow: &Flow) -> bool {
+    fn settled(&self) -> bool {
         false
     }
 }
@@ -242,10 +242,6 @@ impl Flow {
         self.open.as_ref().is_some_and(|o| o.slot == slot && o.shape.started && !o.shape.whole())
     }
 
-    /// 有工具调用的参数写到一半。
-    pub fn cut_short(&self) -> bool {
-        self.open.as_ref().is_some_and(|o| o.shape.started && !o.shape.whole())
-    }
 
     /// 上游说过它为什么停。
     pub fn stopped(&self) -> bool {
@@ -528,6 +524,10 @@ impl Flow {
             return;
         }
         while self.open.is_some() || !self.waiting.is_empty() {
+            // 每个排队调用轮到写出时只检查一次，不能因另一个调用完整就放行半截参数。
+            if self.upstream == protocol::CHAT && self.open.as_ref().is_some_and(|o| o.shape.started && !o.shape.whole()) {
+                return self.fail("The upstream disconnected before finishing");
+            }
             self.close();
             self.drain();
         }

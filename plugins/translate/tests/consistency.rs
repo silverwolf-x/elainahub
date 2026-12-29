@@ -655,6 +655,9 @@ fn losses_are_told(kit: &Kit) -> Check {
     let mut turn = kit.open((MESSAGES, CHAT), "m", false, &body.to_string())?;
     turn.losses.sort();
     same!(turn.losses, ["tool_choice", "tools[].computer_20250124", "tools[].web_search_20250305"]);
+    let file = json!({"type": "input_file", "file_id": "remote-only"});
+    let mixed = json!({"input": [{"role":"user","content":[{"type":"input_text","text":"read"},file]}]});
+    holds!(kit.open((RESPONSES, CHAT), "m", false, &mixed.to_string()).is_err(), "文件编号不能跨厂商读取");
     let raw = "{ \"messages\" : [{\"role\":\"user\",\"content\":\"a\\/b\"}],  \"model\":\"a\", \"x\":1.50 }";
     let turn = kit.open((MESSAGES, MESSAGES), "b", false, raw)?;
     same!(turn.raw, raw.replace("\"a\"", "\"b\""));

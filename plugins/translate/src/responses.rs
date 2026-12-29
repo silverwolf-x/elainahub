@@ -136,7 +136,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
     let (role, parts) = match &*kind {
         "message" => {
             let role = item.text("role").unwrap_or_default();
-            let parts = item.take("content").map(|c| content_parts(c, context)).unwrap_or_default();
+            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context))?;
             match &*role {
                 "system" => (Role::System, parts),
                 "developer" => (Role::Developer, parts),
@@ -148,7 +148,8 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         "input_image" | "input_file" => {
             item.0.push(("type".into(), Node { raw: "", kind: Kind::Text(kind.clone()) }));
             let node = Node { raw: "", kind: Kind::Object(item) };
-            push(&mut request.messages, Role::User, content_part(node, context).into_iter().collect());
+            let part = content_part(node, context).ok_or_else(crate::ir::unsupported)?;
+            push(&mut request.messages, Role::User, vec![part]);
             return Ok(());
         }
         "function_call" | "custom_tool_call" | "local_shell_call" | "shell_call" | "apply_patch_call"
@@ -185,7 +186,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
                 // 每条命令的 stdout、stderr 和退出码。
                 Some(Node { raw, .. }) if kind == "shell_call_output" => vec![Part::Text(Block::new(raw))],
-                Some(output) => content_parts(output, context),
+                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context))?,
                 None if kind == "apply_patch_call_output" => {
                     vec![Part::Text(Block::new(status.clone().unwrap_or("completed".into())))]
                 }
@@ -252,14 +253,6 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
     context.losses.rest("input[].", item);
     push(&mut request.messages, role, parts);
     Ok(())
-}
-
-fn content_parts<'a>(content: Node<'a>, context: &mut Context<'_>) -> Vec<Part<'a>> {
-    match content.kind {
-        Kind::Text(text) if !text.is_empty() => vec![Part::Text(Block::new(text))],
-        Kind::List(items) => items.into_iter().filter_map(|item| content_part(item, context)).collect(),
-        _ => Vec::new(),
-    }
 }
 
 fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a>> {

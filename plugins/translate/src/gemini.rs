@@ -72,10 +72,15 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     let mut calls = Calls::default();
     for content in body.take("contents").ok_or(elaina_plugin::said!("no_contents").to_string())?.into_list() {
         let Some(mut content) = content.into_fields() else { continue };
-        let role = if content.text("role").as_deref() == Some("model") { Role::Assistant } else { Role::User };
+        let role = match content.text("role").as_deref() {
+            Some("model") => Role::Assistant,
+            Some("system") => Role::System,
+            Some("developer") => Role::Developer,
+            _ => Role::User,
+        };
         let mut parts = Vec::new();
         for item in content.list("parts").into_iter().filter_map(Node::into_fields) {
-            read_part(item, &mut parts, &mut calls, context);
+            read_part(item, &mut parts, &mut calls, context)?;
         }
         context.losses.rest("contents[].", content);
         push(&mut request.messages, role, parts);
@@ -181,7 +186,7 @@ struct Calls<'a> {
 
 impl<'a> Calls<'a> {
     fn made(&mut self, id: Option<Text<'a>>, name: &Text<'a>) -> Text<'a> {
-        let id = id.unwrap_or_else(|| {
+        let id = id.filter(|id| !id.is_empty()).unwrap_or_else(|| {
             self.count += 1;
             format!("call_{}", self.count).into()
         });
@@ -194,6 +199,7 @@ impl<'a> Calls<'a> {
 
     /// 两个队列共用槽位，每个槽最多出队两次。总时间、空间 O(调用数 + 名称和编号总长)。
     fn answered(&mut self, id: Option<Text<'a>>, name: &Text<'a>) -> Text<'a> {
+        let id = id.filter(|id| !id.is_empty());
         let queue = match &id {
             Some(id) => self.by_id.get_mut(id),
             None => self.by_name.get_mut(name),
@@ -209,7 +215,7 @@ impl<'a> Calls<'a> {
     }
 }
 
-fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Calls<'a>, context: &mut Context<'_>) {
+fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Calls<'a>, context: &mut Context<'_>) -> Result<(), String> {
     let seal = either(&mut item, "thoughtSignature", "thought_signature").and_then(Node::into_text);
     let seal = seal.filter(|s| !s.is_empty() && s != NO_SIGNATURE);
     let thought = item.take("thought").and_then(|n| n.as_bool()).unwrap_or(false);
@@ -220,14 +226,14 @@ fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Ca
             Some(seal) => signature::read(words, seal, signature::vendor_of(protocol::GEMINI)),
             None => Thinking { text: words, seal: None },
         }));
-        return;
+        return Ok(());
     }
     let seal = seal.and_then(|value| signature::read("".into(), value, signature::vendor_of(protocol::GEMINI)).seal);
     if let Some(text) = text {
         if !text.is_empty() || seal.is_some() {
             parts.push(Part::Text(Block { text, seal, cache: None }));
         }
-    } else if let Some(mut media) = read_media(&mut item) {
+    } else if let Some(mut media) = read_media(&mut item)? {
         media.seal = seal;
         parts.push(Part::Media(media));
     } else if let Some(mut call) = either(&mut item, "functionCall", "function_call").and_then(Node::into_fields) {
@@ -246,30 +252,37 @@ fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Ca
         let name = done.text("name").unwrap_or_default();
         let (text, failed) = done.take("response").map(outcome).unwrap_or_default();
         let mut content = vec![Part::Text(Block::new(text))];
-        let more = done.list("parts").into_iter().filter_map(Node::into_fields);
-        content.extend(more.filter_map(|mut p| read_media(&mut p)).map(Part::Media));
+        for part in done.list("parts") {
+            let mut fields = part.into_fields().ok_or_else(crate::ir::unsupported)?;
+            content.push(Part::Media(read_media(&mut fields)?.ok_or_else(crate::ir::unsupported)?));
+        }
         let id = calls.answered(done.text("id"), &name);
         parts.push(Part::Result(ToolResult { id, name: Some(name), parts: content, failed, cache: None }));
         context.losses.rest("contents[].parts[].functionResponse.", done);
     }
     context.losses.rest("contents[].parts[].", item);
+    Ok(())
 }
 
-fn read_media<'a>(item: &mut Fields<'a>) -> Option<Media<'a>> {
-    if let Some(mut data) = either(item, "inlineData", "inline_data").and_then(Node::into_fields) {
-        let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or("image/png".into());
+fn read_media<'a>(item: &mut Fields<'a>) -> Result<Option<Media<'a>>, String> {
+    use crate::ir::unsupported;
+    if let Some(inline) = either(item, "inlineData", "inline_data") {
+        let mut data = inline.into_fields().ok_or_else(unsupported)?;
+        let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).ok_or_else(unsupported)?;
         let name = data.text("displayName");
-        let source = Source::Data { mime: mime.clone(), data: data.text("data")? };
-        return Some(Media { seal: None, image: mime.starts_with("image/"), source, name, detail: None, cache: None });
+        let source = Source::Data { mime: mime.clone(), data: data.text("data").ok_or_else(unsupported)? };
+        return Ok(Some(Media { seal: None, image: mime.starts_with("image/"), source, name, detail: None, cache: None }));
     }
-    let mut data = either(item, "fileData", "file_data")?.into_fields()?;
+    let Some(file) = either(item, "fileData", "file_data") else { return Ok(None) };
+    let mut data = file.into_fields().ok_or_else(unsupported)?;
     let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or_default();
-    let url = either(&mut data, "fileUri", "file_uri")?.into_text()?;
+    let url = either(&mut data, "fileUri", "file_uri").and_then(Node::into_text).ok_or_else(unsupported)?;
     // 没写类型时看扩展名，认得出不是图片的不当图片。
     let other = [".pdf", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".txt", ".csv", ".docx"];
     let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     let image = mime.starts_with("image/") || (mime.is_empty() && !other.iter().any(|e| path.ends_with(e)));
-    Some(Media { seal: None, image, source: Source::Url(url), name: None, detail: None, cache: None })
+    let source = Source::Url(url, (!mime.is_empty()).then_some(mime));
+    Ok(Some(Media { seal: None, image, source, name: None, detail: None, cache: None }))
 }
 
 /// 工具结果的文字，和是不是出错。
@@ -319,9 +332,8 @@ fn write_media(o: &mut Object<'_>, media: &Media<'_>, context: &mut Context<'_>)
             o.str("mimeType", mime);
             o.str("data", data);
         }),
-        Source::Url(url) => o.object("fileData", |o| {
-            // 按扩展名补类型，认不出的不猜。
-            if let Some(mime) = mime_of(url) {
+        Source::Url(url, declared) => o.object("fileData", |o| {
+            if let Some(mime) = declared.as_deref().filter(|s| !s.ends_with("/*")).or_else(|| mime_of(url)) {
                 o.str("mimeType", mime);
             }
             o.str("fileUri", url);

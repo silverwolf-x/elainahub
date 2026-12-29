@@ -10,6 +10,35 @@ use crate::json::{Fields, Kind, Node, escape};
 
 pub type Text<'a> = Cow<'a, str>;
 
+pub fn unsupported() -> String {
+    elaina_plugin::said!("unsupported_media").to_string()
+}
+
+/// Chat 和 Responses 都用字符串或块数组。文件编号只在原厂有意义，不能当成空内容。
+pub fn content_parts<'a>(
+    content: Option<Node<'a>>,
+    mut read: impl FnMut(Node<'a>) -> Option<Part<'a>>,
+) -> Result<Vec<Part<'a>>, String> {
+    let mut parts = Vec::new();
+    match content.map(|n| n.kind) {
+        Some(Kind::Text(text)) if !text.is_empty() => parts.push(Part::Text(Block::new(text))),
+        Some(Kind::List(items)) => {
+            for item in items {
+                let attachment = matches!(item.str("type"), Some(
+                    "file" | "input_file" | "input_image" | "image_url" | "input_audio" | "video_url"
+                ));
+                match read(item) {
+                    Some(part) => parts.push(part),
+                    None if attachment => return Err(unsupported()),
+                    None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(parts)
+}
+
 #[derive(Default)]
 pub struct Request<'a> {
     pub system: Vec<Block<'a>>,
@@ -107,12 +136,15 @@ pub struct Media<'a> {
 }
 
 impl Media<'_> {
-    /// 音频或视频。内联的看类型，网址看扩展名。
+    /// 声明的 MIME 优先，缺省时才看扩展名。
     pub fn kind_av(&self) -> Option<&'static str> {
         match &self.source {
-            Source::Data { mime, .. } if mime.starts_with("audio/") => Some("audio"),
-            Source::Data { mime, .. } if mime.starts_with("video/") => Some("video"),
-            Source::Url(url) if !self.image => {
+            Source::Data { mime, .. } | Source::Url(_, Some(mime)) => match mime.split('/').next()? {
+                "audio" => Some("audio"),
+                "video" => Some("video"),
+                _ => None,
+            },
+            Source::Url(url, None) if !self.image => {
                 let path = url.split(['?', '#']).next()?;
                 match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
                     "mp4" | "mov" | "webm" => Some("video"),
@@ -127,7 +159,7 @@ impl Media<'_> {
 
 pub enum Source<'a> {
     Data { mime: Text<'a>, data: Text<'a> },
-    Url(Text<'a>),
+    Url(Text<'a>, Option<Text<'a>>),
 }
 
 pub struct Thinking<'a> {
@@ -459,7 +491,7 @@ pub fn source_of<'a>(url: Text<'a>) -> Source<'a> {
         let (meta, _) = url.strip_prefix("data:")?.split_once(',')?;
         Some((meta.strip_suffix(";base64")?.len(), meta.len()))
     };
-    let Some((mime, meta)) = split(&url) else { return Source::Url(url) };
+    let Some((mime, meta)) = split(&url) else { return Source::Url(url, None) };
     let (mime, data) = ("data:".len().."data:".len() + mime, "data:".len() + meta + 1);
     match url {
         Cow::Borrowed(url) => Source::Data { mime: url[mime].into(), data: url[data..].into() },
@@ -471,7 +503,7 @@ pub fn source_of<'a>(url: Text<'a>) -> Source<'a> {
 pub fn write_url(out: &mut String, source: &Source<'_>) {
     out.push('"');
     match source {
-        Source::Url(url) => escape(out, url),
+        Source::Url(url, _) => escape(out, url),
         Source::Data { mime, data } => {
             out.push_str("data:");
             escape(out, mime);

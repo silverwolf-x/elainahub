@@ -88,7 +88,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         let parts = match message.take("content").map(|n| n.kind) {
             Some(Kind::Text(text)) if !text.is_empty() => vec![Part::Text(Block::new(text))],
             Some(Kind::List(blocks)) => {
-                blocks.into_iter().filter_map(|b| part(b, "messages[].content[]", context)).collect()
+                parts_of(blocks, "messages[].content[]", context)?
             }
             Some(Kind::Text(_)) => Vec::new(),
             _ => {
@@ -185,9 +185,23 @@ fn read_tool<'a>(tool: Node<'a>, context: &mut Context<'_>) -> Result<Option<Too
     Ok(Some(tool))
 }
 
-fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) -> Option<Part<'a>> {
+fn parts_of<'a>(blocks: Vec<Node<'a>>, prefix: &'static str, context: &mut Context<'_>) -> Result<Vec<Part<'a>>, String> {
+    let mut parts = Vec::new();
+    for block in blocks {
+        if let Some(part) = part(block, prefix, context)? {
+            parts.push(part);
+        }
+    }
+    Ok(parts)
+}
+
+fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) -> Result<Option<Part<'a>>, String> {
+    use crate::ir::unsupported;
     let inner = prefix.len() > "messages[].content[]".len();
-    let mut fields = block.into_fields()?;
+    let Some(mut fields) = block.into_fields() else {
+        context.losses.add(prefix);
+        return Ok(None);
+    };
     let kind = fields.text("type").unwrap_or_default();
     let path =
         if inner { "messages[].content[].content[].cache_control" } else { "messages[].content[].cache_control" };
@@ -196,7 +210,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
         "text" => {
             let text = fields.text("text").unwrap_or_default();
             if text.is_empty() {
-                return None;
+                return Ok(None);
             }
             Part::Text(Block { seal: None, text, cache })
         }
@@ -205,21 +219,24 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             Some(text) => Part::Text(Block { seal: None, text, cache }),
             None => {
                 context.losses.add(&format!("{prefix}.compaction"));
-                return None;
+                return Ok(None);
             }
         },
         "image" | "document" => {
             let name = fields.text("title");
-            let mut source = fields.fields("source")?;
+            let mut source = fields.fields("source").ok_or_else(unsupported)?;
             let from = source.text("type").unwrap_or_default();
             let source = match &*from {
-                "base64" => Source::Data { mime: source.text("media_type")?, data: source.text("data")? },
-                "url" => Source::Url(source.text("url")?),
-                "text" => return Some(Part::Text(Block { seal: None, text: source.text("data")?, cache })),
-                _ => {
-                    context.losses.add(&format!("{prefix}.source.{from}"));
-                    return None;
+                "base64" => Source::Data {
+                    mime: source.text("media_type").ok_or_else(unsupported)?,
+                    data: source.text("data").ok_or_else(unsupported)?,
+                },
+                "url" => Source::Url(source.text("url").ok_or_else(unsupported)?, None),
+                "text" => {
+                    let text = source.text("data").ok_or_else(unsupported)?;
+                    return Ok(Some(Part::Text(Block { seal: None, text, cache })));
                 }
+                _ => return Err(unsupported()),
             };
             Part::Media(Media { seal: None, image: kind == "image", source, name, detail: None, cache })
         }
@@ -250,7 +267,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             let content = match fields.take("content").map(|n| n.kind) {
                 Some(Kind::Text(text)) => vec![Part::Text(Block::new(text))],
                 Some(Kind::List(blocks)) => {
-                    blocks.into_iter().filter_map(|b| part(b, "messages[].content[].content[]", context)).collect()
+                    parts_of(blocks, "messages[].content[].content[]", context)?
                 }
                 _ => Vec::new(),
             };
@@ -264,11 +281,11 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
         }
         kind => {
             context.losses.add(&format!("{prefix}.{kind}"));
-            return None;
+            return Ok(None);
         }
     };
     context.losses.rest(&format!("{prefix}."), fields);
-    Some(part)
+    Ok(Some(part))
 }
 
 fn write_mark(o: &mut Object<'_>, cache: Option<Mark<'_>>) {
@@ -291,7 +308,18 @@ fn write_text(list: &mut List<'_>, block: &Block<'_>) {
 pub(crate) fn decoded(data: &str) -> Option<String> {
     let mut out = Vec::with_capacity(data.len() / 4 * 3);
     let (mut bits, mut have) = (0u32, 0u32);
-    for byte in data.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
+    let mut padding = 0;
+    for byte in data.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if byte == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return None;
+            }
+            continue;
+        }
+        if padding != 0 {
+            return None;
+        }
         let value = match byte {
             b'A'..=b'Z' => byte - b'A',
             b'a'..=b'z' => byte - b'a' + 26,
@@ -307,6 +335,9 @@ pub(crate) fn decoded(data: &str) -> Option<String> {
             out.push((bits >> have) as u8);
         }
     }
+    if have == 6 || bits & ((1 << have) - 1) != 0 || padding != 0 && padding * 2 != have {
+        return None;
+    }
     String::from_utf8(out).ok()
 }
 
@@ -316,7 +347,7 @@ fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
             o.object("source", |o| match &media.source {
-                Source::Url(url) => {
+                Source::Url(url, _) => {
                     o.str("type", "url");
                     o.str("url", url);
                 }

@@ -177,12 +177,7 @@ impl Turn {
                 b"" => {}
                 b"[DONE]" => {
                     self.reader.done(flow);
-                    // 没说为什么停、参数又只有半截：当成功的话客户端会执行半截命令。
-                    if !flow.stopped() && flow.cut_short() {
-                        flow.fail("The upstream disconnected before finishing");
-                    } else {
-                        flow.finish();
-                    }
+                    flow.finish();
                 }
                 data => match json::parse(data) {
                     Ok(node) => self.reader.event(name, &node, flow)?,
@@ -195,7 +190,7 @@ impl Turn {
             }
             event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("The upstream disconnected")),
             // Chat 和 Gemini 的流没有单独的结束事件，断开前说过为什么停就算说完。
-            event::END if flow.stopped() || self.reader.settled(flow) => {
+            event::END if flow.stopped() || self.reader.settled() => {
                 self.reader.done(flow);
                 flow.finish();
             }
@@ -284,11 +279,25 @@ fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -
 
 /// 内容无法表示就拒绝转换，避免把缺附件的请求交给模型。显示属性允许记损失。
 fn fit_media(parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role: ir::Role) -> Result<(), String> {
-    use ir::{Block, Role, Source};
+    use ir::{Block, Role, Source, unsupported};
     for part in parts {
+        let seal = match &*part {
+            Part::Text(block) => &block.seal,
+            Part::Media(media) => &media.seal,
+            Part::Call(call) if target != protocol::CHAT => &call.seal,
+            _ => &None,
+        };
+        if target != protocol::GEMINI && seal.is_some() {
+            context.lose(Field::Thinking);
+        }
         match part {
             Part::Media(media) => {
-                let unsupported = || elaina_plugin::said!("unsupported_media").to_string();
+                if match &media.source {
+                    Source::Data { data, .. } => data.is_empty(),
+                    Source::Url(url, _) => url.is_empty(),
+                } {
+                    return Err(unsupported());
+                }
                 if matches!(role, Role::Developer | Role::System)
                     || role == Role::Assistant && target != protocol::GEMINI
                 {
@@ -302,7 +311,7 @@ fn fit_media(parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role
                 }
                 let av = media.kind_av();
                 match (target, &media.source) {
-                    (protocol::CHAT, Source::Url(_)) if av != Some("video") => return Err(unsupported()),
+                    (protocol::CHAT, Source::Url(..)) if av != Some("video") => return Err(unsupported()),
                     (protocol::RESPONSES | protocol::MESSAGES, _) if av.is_some() => return Err(unsupported()),
                     (protocol::MESSAGES, Source::Data { mime, data }) if mime != "application/pdf" => {
                         if !mime.starts_with("text/") && !matches!(mime.as_ref(), "application/json" | "application/xml") {
@@ -311,9 +320,13 @@ fn fit_media(parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role
                         let text = messages::decoded(data).filter(|s| !s.is_empty()).ok_or_else(unsupported)?;
                         *part = Part::Text(Block { seal: None, text: text.into(), cache: media.cache });
                     }
-                    (protocol::MESSAGES, Source::Url(url)) => {
+                    (protocol::MESSAGES, Source::Url(url, mime)) => {
                         let path = url.split(['?', '#']).next().unwrap_or_default();
-                        if path.rsplit_once('.').is_some_and(|(_, ext)| !ext.contains('/') && !ext.eq_ignore_ascii_case("pdf")) {
+                        let ext = path.rsplit('/').next().and_then(|s| s.rsplit_once('.'));
+                        if mime.as_ref().map_or_else(
+                            || ext.is_some_and(|(_, ext)| !ext.eq_ignore_ascii_case("pdf")),
+                            |mime| mime != "application/pdf",
+                        ) {
                             return Err(unsupported());
                         }
                     }

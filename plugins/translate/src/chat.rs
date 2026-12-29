@@ -80,7 +80,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
         if let Some(message) = message.into_fields() {
-            read_message(message, &mut request, context);
+            read_message(message, &mut request, context)?;
         }
     }
     for tool in body.list("tools") {
@@ -151,13 +151,16 @@ pub fn choice_of(node: Node<'_>) -> Option<Choice<'_>> {
     }
 }
 
-fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) {
+fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
     let role = message.text("role").unwrap_or_default();
     let cache = cache_marks::read(&mut message, "messages[].cache_control");
-    let content = message.take("content");
+    if message.take("audio").is_some_and(|n| !matches!(n.kind, Kind::Null)) {
+        return Err(crate::ir::unsupported());
+    }
+    let content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context))?;
     match &*role {
         "system" | "developer" => {
-            let mut parts = content.map(|c| content_parts(c, context)).unwrap_or_default();
+            let mut parts = content;
             set_mark(&mut parts, cache);
             let role = if role == "system" { Role::System } else { Role::Developer };
             push(&mut request.messages, role, parts);
@@ -166,7 +169,7 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
             let result = ToolResult {
                 id: message.text("tool_call_id").unwrap_or_default(),
                 name: message.text("name"),
-                parts: content.map(|c| content_parts(c, context)).unwrap_or_default(),
+                parts: content,
                 failed: false,
                 cache,
             };
@@ -180,7 +183,7 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
             }
             // 和上面是同一段推理的另一种写法。
             message.skip(&["reasoning_details", "annotations"]);
-            parts.extend(content.map(|c| content_parts(c, context)).unwrap_or_default());
+            parts.extend(content);
             for call in message.list("tool_calls") {
                 let Some(mut call) = call.into_fields() else { continue };
                 let custom = call.text("type").as_deref() == Some("custom");
@@ -210,12 +213,13 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
             push(&mut request.messages, Role::Assistant, parts);
         }
         _ => {
-            let mut parts = content.map(|c| content_parts(c, context)).unwrap_or_default();
+            let mut parts = content;
             set_mark(&mut parts, cache);
             push(&mut request.messages, Role::User, parts);
         }
     }
     context.losses.rest("messages[].", message);
+    Ok(())
 }
 
 /// 写在整条消息上的断点，等于写在最后一块上。
@@ -227,14 +231,6 @@ fn set_mark<'a>(parts: &mut [Part<'a>], cache: Option<Mark<'a>>) {
         _ => return,
     };
     *slot = slot.or(cache);
-}
-
-fn content_parts<'a>(content: Node<'a>, context: &mut Context<'_>) -> Vec<Part<'a>> {
-    match content.kind {
-        Kind::Text(text) if !text.is_empty() => vec![Part::Text(Block::new(text))],
-        Kind::List(items) => items.into_iter().filter_map(|item| content_part(item, context)).collect(),
-        _ => Vec::new(),
-    }
 }
 
 fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a>> {
@@ -258,10 +254,11 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
             };
             Part::Media(Media { seal: None, image: true, source: source_of(url), name: None, detail, cache })
         }
-        "file" if fields.0.iter().any(|(k, v)| k == "file" && v.get("file_data").is_some()) => {
+        "file" => {
             let mut file = fields.fields("file")?;
             let name = file.text("filename");
-            Part::Media(Media { seal: None, image: false, source: source_of(file.text("file_data")?), name, detail: None, cache })
+            let source = source_of(file.text("file_data").or_else(|| file.text("file_url"))?);
+            Part::Media(Media { seal: None, image: false, source, name, detail: None, cache })
         }
         "input_audio" => {
             let mut audio = fields.fields("input_audio")?;
@@ -274,7 +271,10 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
         }
         "video_url" => {
             let mut video = fields.fields("video_url")?;
-            let source = source_of(video.text("url")?);
+            let mut source = source_of(video.text("url")?);
+            if let Source::Url(_, mime) = &mut source {
+                *mime = Some("video/*".into());
+            }
             Part::Media(Media { seal: None, image: false, source, name: None, detail: None, cache })
         }
         kind => {
@@ -962,6 +962,9 @@ impl Upstream {
                 None => flow.losses.add("response.annotations"),
             }
         }
+        if message.get("audio").is_some_and(|a| !matches!(a.kind, Kind::Null)) {
+            flow.losses.add("response.audio");
+        }
         // OpenRouter 画的图。
         for url in message.list("images").iter().filter_map(|i| i.at(&["image_url", "url"]).and_then(Node::text)) {
             flow.image(url);
@@ -976,14 +979,17 @@ impl Upstream {
 
 impl Reader for Upstream {
     /// 只认单独的用量块：有的上游每一块都带用量，那种断在半中间的不能算说完。时间 O(1)。
-    fn settled(&self, flow: &Flow) -> bool {
-        self.tail && self.wrote && !flow.cut_short()
+    fn settled(&self) -> bool {
+        self.tail && self.wrote
     }
 
     fn done(&mut self, flow: &mut Flow) {
         self.seal_details(flow);
         self.flush(flow);
-        // 名字始终没来的，照原样交给客户端。
+        if self.nameless.is_empty() {
+            return;
+        }
+        // 名字始终没来的，按槽位顺序交给客户端。
         for slot in 1..=self.slots {
             let Some((id, args, seal)) = self.nameless.remove(&slot) else { continue };
             flow.signed_call(slot, &id, "", &seal);
@@ -1002,6 +1008,7 @@ impl Reader for Upstream {
         flow.tier(data.str("service_tier"));
         flow.start(data.str("id").unwrap_or_default(), data.str("model").unwrap_or_default());
         if let Some(choice) = data.list("choices").first() {
+            self.tail = false;
             if let Some(delta) = choice.get("delta").or(choice.get("message")) {
                 self.message(delta, flow)?;
             }
@@ -1016,7 +1023,7 @@ impl Reader for Upstream {
         }
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
-            self.tail |= data.list("choices").is_empty() && usage.is_object();
+            self.tail = data.list("choices").is_empty() && usage.is_object();
         }
         Ok(())
     }
@@ -1029,8 +1036,7 @@ impl Reader for Upstream {
             return Err(elaina_plugin::said!("no_choices").to_string());
         }
         self.event("", data, flow)?;
-        self.seal_details(flow);
-        self.flush(flow);
+        self.done(flow);
         flow.finish();
         Ok(())
     }
