@@ -1,6 +1,6 @@
 // 页面只从这里拿控件。
 export { Amount } from "./Amount";
-export { Brand, Brands, brandTitle, Client, effortPill, FilterChip, FilterTag, isBrand, modelBrand, modelBrands, Pill, type PillSpec, type Protocol, protocolPill, ProtocolPill, Protocols, protocolsWidth, StateMark, type Transport, transportPill } from "./Badge";
+export { Brand, BrandLead, BrandRest, Brands, brandTitle, Client, effortPill, FilterChip, FilterTag, isBrand, modelBrand, modelBrands, Pill, type PillSpec, type Protocol, protocolPill, ProtocolPill, Protocols, protocolsWidth, StateMark, type Transport, transportPill } from "./Badge";
 export { Button, type ButtonProps, CopyButton, copyText, IconButton } from "./Button";
 export { Bar, Card, Dots, Empty } from "./Card";
 export { createDrop, DropLine, Grip, move, moveTo } from "./Drag";

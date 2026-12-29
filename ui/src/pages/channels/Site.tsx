@@ -1,12 +1,12 @@
 import { t } from "nsh/i18n";
-import { computed, signal, View, windowSize } from "nsh";
+import { cleanup, computed, signal, View, windowSize } from "nsh";
 import { importSite, type Importing, listSites, lookSite, say, type Site, type SiteKey, type SiteSource, type Skipped, stopImport, type Synced, syncSite } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Bar, Brand, Brands, brandTitle, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, isBrand, Label, Mini, modelBrand, modelBrands, Pill, SearchField, Segmented, Tap, TextField, toast } from "../../ui";
+import { Amount, Bar, Brand, BrandLead, BrandRest, brandTitle, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, isBrand, Label, Mini, modelBrand, modelBrands, Pill, SearchField, Segmented, Tap, TextField, toast } from "../../ui";
 import { host } from "./cells";
 import { withScheme } from "./paste";
-import { accountById, busy, load, run } from "./state";
+import { accountById, busy, load, place, run } from "./state";
 
 const KIND = { new_api: "New API", sub2api: "Sub2API" };
 const narrow = () => windowSize().width < 760;
@@ -23,6 +23,8 @@ const skipped = signal<Skipped[]>([]);
 /** 站点编号对上次同步的结果。 */
 const synced = signal<Record<number, string>>({});
 export const choosing = () => !!found() && !importing();
+/** 还在导入站点那一页。走开了就不留列出来的密钥，里面可能有粘贴的明文。 */
+const here = () => { const now = place(); return now.at === "new" && now.preset === "site"; };
 
 async function reload() {
   const got = await listSites();
@@ -67,6 +69,7 @@ function linesOf(text: string) {
 }
 const list = (key: string, from: SiteSource) => run(key, async () => {
   const got = await lookSite(from);
+  if (!here()) return;
   picked.set(new Set<number>());
   query.set("");
   tab.set("all");
@@ -86,8 +89,7 @@ const bring = () => run("siteImport", async () => {
     toast({ text: t("channels.site_imported", { n: got.added }), tone: got.added ? "green" : "red" });
   } finally {
     // 中途断开了，网关还在导：以它说的为准，选过的不再适用。
-    await reload();
-    if (importing()) found.set(null);
+    try { await reload(); } finally { if (importing() || !here()) found.set(null); }
   }
 });
 const sync = (id: number) => run(`site${id}`, async () => {
@@ -194,7 +196,7 @@ const flip = (one: SiteKey) => { if (free(one)) picked.update((all) => { const n
 const channels = computed(() => new Set(keys().filter((one) => picked().has(one.id)).map((one) => one.group || one.models.join())).size);
 
 const box = (row: () => Row) => <Checkbox focusable={false} disabled={!free(row())} label={t("common.select_name", { name: row().title })} on={picked().has(row().id)} onChange={() => flip(row())} />;
-const Name = (props: { row: Row }) => <View class="min-w-0 max-w-full flex-row items-center gap-2"><Brands names={props.row.brands} /><Label strong tone={free(props.row) ? "default" : "muted"} text={props.row.title} tip={props.row.title} /></View>;
+const Name = (props: { row: Row }) => <View class="min-w-0 max-w-full flex-row items-center gap-2"><BrandLead names={props.row.brands} /><Label strong tone={free(props.row) ? "default" : "muted"} text={props.row.title} tip={props.row.title} /><BrandRest names={props.row.brands} /></View>;
 const Tail = (props: { row: Row }) => <Label mono size="xs" tone="muted" text={props.row.name && props.row.key_tail ? `…${props.row.key_tail}` : ""} />;
 /** 导过的点进渠道；不能导的、没问到模型的写为什么。 */
 const State = (props: { row: Row }) => (
@@ -202,14 +204,15 @@ const State = (props: { row: Row }) => (
     <Label size="xs" tone={props.row.usable ? "muted" : "red"} text={say(props.row.why)} tip={say(props.row.why)} />
   </If>
 );
+// 多出来的宽度主要给名称；平台后面是数字列，表格不分给它，所以一开始就放得下三家。
 const COLUMNS: Column<Row>[] = [
   { key: "pick", title: "", width: 44, share: 0, cell: box },
-  { key: "name", get title() { return t("common.name"); }, width: 200, share: 2, sort: (row) => row.title, cell: (row) => <Name row={row()} />, second: (row) => <Tail row={row()} /> },
-  { key: "group", get title() { return t("channels.site_group"); }, width: 130, sort: (row) => row.group, text: (row) => row.group },
-  { key: "platform", get title() { return t("channels.site_platform"); }, width: 120, sort: (row) => row.from || null, text: (row) => row.from || "–" },
-  { key: "ratio", get title() { return t("channels.site_ratio"); }, width: 90, sort: (row) => row.ratio, amount: { kind: "ratio", value: (row) => row.ratio } },
-  { key: "models", get title() { return t("common.model"); }, width: 90, sort: (row) => row.models.length, amount: { kind: "count", value: (row) => row.models.length || null } },
-  { key: "state", get title() { return t("common.status"); }, width: 170, cell: (row) => <State row={row()} /> },
+  { key: "name", get title() { return t("common.name"); }, width: 200, share: 4, sort: (row) => row.title, cell: (row) => <Name row={row()} />, second: (row) => <Tail row={row()} /> },
+  { key: "group", get title() { return t("channels.site_group"); }, width: 120, sort: (row) => row.group, text: (row) => row.group },
+  { key: "platform", get title() { return t("channels.site_platform"); }, width: 190, sort: (row) => row.from || null, text: (row) => row.from || "–" },
+  { key: "ratio", get title() { return t("channels.site_ratio"); }, width: 90, share: 0, sort: (row) => row.ratio, amount: { kind: "ratio", value: (row) => row.ratio } },
+  { key: "models", get title() { return t("common.model"); }, width: 80, share: 0, sort: (row) => row.models.length, amount: { kind: "count", value: (row) => row.models.length || null } },
+  { key: "state", get title() { return t("common.status"); }, width: 130, share: 0, cell: (row) => <State row={row()} /> },
 ];
 /** 粘贴来的不知道分组和倍率。 */
 const columns = computed(() => (found()?.kind ? COLUMNS : COLUMNS.filter((one) => one.key !== "group" && one.key !== "ratio")));
@@ -227,6 +230,8 @@ const card = (row: () => Row) => (
 
 /** 选要导的密钥，占满整页。只画看得见的行，搜索 O(密钥数 + 模型数)。 */
 export function SiteKeys() {
+  // 开始导入也会换掉这张表，那时留着，没导成还能接着选。
+  cleanup(() => { if (!importing()) found.set(null); });
   const every = () => selectable().length > 0 && selectable().every((one) => picked().has(one.id));
   const all = (on: boolean) => picked.update((set) => { const next = new Set(set); for (const one of selectable()) if (on) next.add(one.id); else next.delete(one.id); return next; });
   const plan = () => (picked().size ? t("channels.site_plan", { n: picked().size, channels: channels() }) : narrow() ? "" : t("channels.site_plan_none"));

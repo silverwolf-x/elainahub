@@ -113,11 +113,11 @@ export const brandTitle = (name: string) => (isBrand(name) ? BRANDS[name].title 
 const FAMILY: [RegExp, BrandName][] = [[/claude/, "anthropic"], [/gpt|^o\d|codex/, "openai"], [/gemini/, "gemini"], [/deepseek/, "deepseek"], [/kimi|moonshot/, "kimi"], [/glm|zhipu/, "zhipu"], [/qwen/, "qwen"], [/grok/, "xai"], [/minimax/, "minimax"], [/doubao/, "doubao"]];
 /** 模型是哪家的，认不出就原样还回来。 */
 export const modelBrand = (model: string): string => { const name = model.toLowerCase(); return FAMILY.find(([test]) => test.test(name))?.[1] ?? model; };
-/** 这些模型是哪几家的，模型多的在前，认不出的不算。O(模型数)。 */
+/** 这些模型是哪几家的，模型多的在前，一样多的照 FAMILY 的次序，认不出的不算。O(模型数)。 */
 export function modelBrands(models: string[]) {
-  const count = new Map<string, number>();
-  for (const name of models.map(modelBrand)) if (isBrand(name)) count.set(name, (count.get(name) ?? 0) + 1);
-  return [...count].sort((a, b) => b[1] - a[1]).map(([name]) => name);
+  const count = new Map<string, number>(FAMILY.map(([, name]) => [name, 0]));
+  for (const name of models.map(modelBrand)) if (count.has(name)) count.set(name, count.get(name)! + 1);
+  return [...count].filter(([, n]) => n).sort((a, b) => b[1] - a[1]).map(([name]) => name);
 }
 
 /** 品牌方块。认不出的用名字的第一个字，中转站和自定义渠道画图标。plain 是外面已经写了名字，自己不再说。 */
@@ -147,6 +147,21 @@ export function Brands(props: { names: string[]; size?: "sm" | "md" }) {
       <View role="image" accessibilityLabel={all()} tooltip={tip(all())} class="shrink-0 flex-row items-center gap-0.5">
         <Each of={names().slice(0, 2)} key={(name) => name}>{(name) => <Brand plain name={name()} size={props.size} />}</Each>
         <If when={names().length > 2}><Text class="text-xs tabular-nums text-muted-foreground">{`+${names().length - 2}`}</Text></If>
+      </View>
+    </If>
+  );
+}
+
+/** 名字要上下对齐的表里分两处放：名字前只放第一家，悬停和读屏有全部名字。 */
+export const BrandLead = (props: { names: string[] }) => <Brand name={props.names[0] ?? "site"} title={props.names.map(brandTitle).join(", ") || undefined} />;
+/** 其余几家放在名字后面，放不下就从后往前省。开头那个空格子占住第一行，放不下的图标都折到看不见的下一行，不会剩半个。 */
+export function BrandRest(props: { names: string[] }) {
+  const rest = computed(() => props.names.slice(1));
+  return (
+    <If when={rest().length}>
+      <View tooltip={tip(props.names.map(brandTitle).join(", "))} class="-ml-1 h-4.5 min-w-0 shrink-1000 flex-row flex-wrap gap-x-1 overflow-hidden">
+        <View class="h-4.5 w-0" />
+        <Each of={rest()} key={(name) => name}>{(name) => <Brand plain name={name()} />}</Each>
       </View>
     </If>
   );
