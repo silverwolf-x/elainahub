@@ -571,8 +571,16 @@ pub(crate) fn listed_models(channel: &Channel) -> &[String] {
     if !own.is_empty() || channel.has_api_key() {
         return own;
     }
+    match login_protocol(channel) {
+        None => own,
+        Some(_) => login_names(channel),
+    }
+}
+
+/// 渠道里登录账号对应预设的 `login_names`，没有登录账号是空的。
+pub(crate) fn login_names(channel: &Channel) -> &'static [String] {
     let id = match login_protocol(channel) {
-        None => return own,
+        None => return &[],
         Some(Protocol::Responses) => "codex",
         Some(_) => "anthropic",
     };
