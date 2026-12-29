@@ -23,9 +23,15 @@ function numberOf(code: string) {
 
 /** 一个渠道的页，不带 #/，给托盘用。 */
 export const channelAt = (id: number) => `channels/${codeOf(String(id))}`;
+/** 地址里带来的登录：#t=口令，或托盘给的一次性 #o=票。rest 是登录后去的那页。 */
+function carried(address: string) {
+  const [, kind, value, rest] = /#(?:(t)=(.+)|)$/.exec(address) ?? /#(o)=([0-9a-f]+)(\/.*)?$/.exec(address) ?? [];
+  return kind ? { kind: kind as "t" | "o", value: decode(value), rest } : undefined;
+}
 /** 地址里的页、后面的参数和条件：#/requests/12?model=a 是 requests、["12"] 和 { model: "a" }。不认识的页当看板。 */
 export function read(address: string) {
-  const [path, search = ""] = (address.split("#")[1] ?? "").split("?");
+  const given = carried(address);
+  const [path, search = ""] = ((given ? given.rest : address.split("#")[1]) ?? "").split("?");
   const [id, ...args] = path.replace(/^\//, "").split("/").map(decode);
   if (id === "channels" && args[0] && args[0] !== "new") args[0] = numberOf(args[0]);
   const query = Object.fromEntries(search.split("&").filter(Boolean).map((pair) => {
@@ -47,7 +53,7 @@ const hash = (url: string | null | undefined) => "#" + (url?.split("#").slice(1)
 /** 直接打开一个地址时，下面该垫着哪些页，返回才有地方去。 */
 function pile(address: string) {
   const { page, args: [first, second] } = read(address);
-  if (page !== "channels" || !first) return [address];
+  if (page !== "channels" || !first || carried(address)) return [address];
   return [link(page), ...(second && (first !== "new" || windowSize().width < 760) ? [link(page, first)] : []), address];
 }
 export const stack = createNavStack<Spot>(pile(hash(UrlScheme.url())).map((one) => signal(one)));
@@ -59,6 +65,9 @@ export const below = computed(() => { const under = stack.routes().at(-2); retur
 export const back = () => stack.pop();
 /** 地址栏跟着最上面那页走。退回来以后也要写：直接打开的渠道，下面那页在历史里还没有自己的地址。 */
 export const follow = () => { if (hash(UrlScheme.url()) !== top()()) UrlScheme.setUrl(top()()); };
+/** 每个地址滚到过哪。前进后退回来接着看，点进去的从头看。 */
+const offsets = new Map<string, number>();
+export const offsetOf = (spot: Spot) => ({ from: () => offsets.get(spot()) ?? 0, save: (y: number) => void offsets.set(spot(), y) });
 /** 从头打开一个地址。 */
 function open(address: string) {
   const [root, ...more] = pile(address);
@@ -70,6 +79,7 @@ function open(address: string) {
 }
 /** 叠一页上去。页和地址一起变：有人一看到新页就换走时，后写的才是他的地址。 */
 const put = (address: string) => batch(() => {
+  offsets.delete(address);
   stack.push(signal(address));
   UrlScheme.setUrl(address, { history: "push" });
 });
@@ -82,15 +92,16 @@ function turn(address: string, history: "push" | "replace" = "push") {
 UrlScheme.on("change", ({ url }) => {
   const address = hash(url);
   if (address === top()()) return;
-  if (stack.routes().length === 1 && pile(address).length === 1) top().set(address);
-  else open(address);
+  if (stack.routes().length > 1 || pile(address).length > 1) return open(address);
+  top().set(address);
+  UrlScheme.setUrl(address, { history: "push" }); // 地址栏本来就是它，不会多一条。盖着的对话框跟着关，会退一条历史，写了才留得住新地址。
 });
 // 前进到已经去掉的那一页。
 UrlScheme.on("open", ({ url }) => { if (hash(url) !== top()()) stack.push(signal(hash(url))); });
 
 const adding = (spot: Spot) => { const { page, args } = read(spot()); return page === "channels" && args[0] === "new"; };
 /** 去一页。已经叠着的就退回到它；一个渠道、添加渠道叠上去；其余的是侧栏里的页，整叠换掉。 */
-export function go(page: PageId, ...args: string[]) {
+export const go = (page: PageId, ...args: string[]) => clean(() => {
   const address = link(page, ...args);
   const now = stack.routes();
   const at = now.findIndex((spot) => spot() === address);
@@ -99,6 +110,7 @@ export function go(page: PageId, ...args: string[]) {
     return follow();
   }
   if (page !== "channels" || !args[0]) {
+    offsets.delete(address);
     stack.popToRoot();
     now[0].set(address);
     UrlScheme.setUrl(address, { history: "push" });
@@ -110,7 +122,7 @@ export function go(page: PageId, ...args: string[]) {
       UrlScheme.setUrl(address);
     });
   } else put(address);
-}
+});
 /** 条件写成 ?a=1&b=2，空的不写。括号这几个字也转义，托盘传的地址只收转义过的。 */
 function search(query: Record<string, string>) {
   const text = Object.entries(query).filter(([, value]) => value).map(([key, value]) => [key, CODED.includes(key) ? codeOf(value) : value].map((part) => encodeURIComponent(part).replace(/[!'()*~]/g, (one) => "%" + one.charCodeAt(0).toString(16))).join("=")).join("&");
@@ -120,25 +132,22 @@ function search(query: Record<string, string>) {
 export const requestsAt = (query: Record<string, string> = {}) => "requests" + search({ range: "all", ...query });
 /** 去请求页并筛好，返回一次就回到原来那页。已经在请求页就只换条件。 */
 export function toRequests(query: Record<string, string> = {}) {
-  (route().page === "requests" ? turn : put)("#/" + requestsAt(query));
+  clean(() => (route().page === "requests" ? turn : put)("#/" + requestsAt(query)));
 }
 /** 只看没成功的，条数和各处的失败数一致。 */
 export const FAILURES = { result: "error" };
 /** 只换这一页的条件，页名后面的参数不给就留着。push 留一条历史，浏览器后退能回来；边打字边改的用 replace。 */
 export function setQuery(query: Record<string, string>, history: "push" | "replace" = "push", args = route().args.filter(Boolean)) {
-  turn(link(route().page, ...args) + search(query), history);
+  const address = link(route().page, ...args) + search(query);
+  clean(() => turn(address, history));
 }
 /** 现在这一页和筛选，不带 #/。交给网关打开浏览器用，只留它收的字符。 */
 export const here = () => (link(route().page, ...route().args.filter(Boolean)).slice(2) + search(route().query)).replace(/[!'()*~]/g, (one) => "%" + one.charCodeAt(0).toString(16));
-/** 地址里带来的登录：#t=口令，或托盘给的一次性 #o=票。 */
-export const login = computed(() => {
-  const [, kind, value, rest] = /#(?:(t)=(.+)|)$/.exec(top()()) ?? /#(o)=([0-9a-f]+)(\/.*)?$/.exec(top()()) ?? [];
-  return kind ? { kind: kind as "t" | "o", value: decode(value), rest } : undefined;
-});
-/** 取走，并从地址和历史里去掉，免得留下口令。 */
-export function takeLogin() {
+export const login = computed(() => carried(top()()));
+/** 登录办完，把口令从地址和历史里去掉。办完之前留着：中途页面重新加载，还能接着登录。 */
+export function dropLogin() {
   const found = login();
-  if (!found) return undefined;
-  open(found.rest ? "#" + found.rest : link("board"));
-  return found;
+  if (found) open(found.rest ? "#" + found.rest : link("board"));
 }
+/** 还带着口令就先去掉，等那条历史换好再走，不能把口令留在后面。 */
+const clean = (then: () => void) => { if (!login()) return then(); dropLogin(); setTimeout(then); };

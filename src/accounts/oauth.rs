@@ -189,6 +189,19 @@ pub(crate) fn origin(refresh: &str) -> String {
     URL_SAFE_NO_PAD.encode(&digest(&SHA256, refresh.as_bytes()).as_ref()[..12])
 }
 
+/// 长期令牌没有刷新令牌，以访问令牌本身去重。
+pub(crate) fn setup_token(access: String) -> Secret {
+    Secret::OAuth(OAuthTokens {
+        origin: origin(&access),
+        access,
+        refresh: String::new(),
+        expires_at_ms: 0,
+        subject: String::new(),
+        email: String::new(),
+        plan: "setup-token".into(),
+    })
+}
+
 /// 是不是同一个官方账号。读不到编号时只能看刷新令牌。
 pub(crate) fn same_account(a: &OAuthTokens, b: &OAuthTokens) -> bool {
     let known = !a.subject.is_empty() && a.subject == b.subject;

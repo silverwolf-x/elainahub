@@ -4,7 +4,7 @@ import { type Account, type Channel, rediscover, type Site } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Brand, BrandLead, BrandRest, Button, Checkbox, copyText, createDrop, Dialog, DropLine, Empty, FACES_WIDTH, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, pageWidth, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, tip, toast } from "../../ui";
+import { Brand, BrandLead, BrandRest, Button, Checkbox, copyText, createDrop, Dialog, DropLine, Empty, FACES_WIDTH, Field, FloatBar, Grip, Icon, IconButton, type IconName, keepOffset, Label, Mini, type MenuOption, MoreMenu, pageWidth, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, tip, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
 import { brandsOf, channelFaces, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, Today, usable, windowName, windowsOf } from "./cells";
@@ -188,7 +188,7 @@ export const channelMenu = (channel: Channel, gone?: () => void): (MenuOption | 
   const load = { ids: [channel.id], whole: false };
   return [
     { text: t("channels.see_requests"), icon: "requests", onSelect: () => toRequests({ channel: String(channel.id) }) },
-    { text: t("channels.rediscover"), icon: "refresh", disabled: !redetectable(channel), onSelect: () => void redetect(channel) },
+    { text: t("channels.rediscover"), icon: "models", disabled: !redetectable(channel), onSelect: () => void redetect(channel) },
     null,
     ...(site ? [{ text: t("channels.site_top"), icon: "up" as const, onSelect: () => toSiteTop(channel.id, site) }] : []),
     { text: t(site ? "channels.all_top" : "channels.to_top"), icon: "up", onSelect: () => place(load, 1) },
@@ -720,6 +720,7 @@ function createKeys(rows: () => string[], ids: () => number[]) {
   };
 }
 export function ChannelList() {
+  const kept = keepOffset();
   picked.set(new Set());
   const keys = createKeys(rows, () => visible().map((one) => one.id));
   // 从一个渠道返回：亮一下它那一行，新加的可能在画面外，滚过去。
@@ -748,7 +749,7 @@ export function ChannelList() {
           </If>
         }>
           <Head />
-          <Rows {...keys.list} each={rows()} keyExtractor={(row) => row} estimatedItemSize={stacked() ? 96 : 52} accessibilityLabel={t("common.channel")} class="min-h-0 flex-1" contentClass={picked().size ? "pb-18" : ""}>
+          <Rows {...keys.list} {...kept} each={rows()} keyExtractor={(row) => row} estimatedItemSize={stacked() ? 96 : 52} accessibilityLabel={t("common.channel")} class="min-h-0 flex-1" contentClass={picked().size ? "pb-18" : ""}>
             {(row) => <Row row={row()} />}
           </Rows>
         </If>

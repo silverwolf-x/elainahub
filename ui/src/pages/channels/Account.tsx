@@ -18,6 +18,9 @@ import { keyOf, test, testing } from "./test";
 export const opened = signal<number | null>(null);
 
 export const signedIn = (one: Account) => one.kind === "codex" || one.kind === "claude";
+/** claude setup-token 生成的长期令牌，没有刷新令牌。后端只给这一种账号写这个套餐名。 */
+const longLived = (one: Account) => one.plan === "setup-token";
+export const canRefresh = (one: Account) => signedIn(one) && !longLived(one);
 /** 能让它马上再试一次的：在冷却、被禁用、登录失效，或者部分模型受限。 */
 export const recoverable = (one: Account) => ["cooling", "restricted", "needs_login"].includes(one.status.state) || one.limited.length > 0;
 type Action = "reset" | "refresh" | "quota" | "reset-credit";
@@ -26,6 +29,13 @@ export const act = (one: Account, action: Action, text: string) => run(action + 
 export const retry = (one: Account) => act(one, "reset", t("channels.usable_again"));
 export const refreshToken = (one: Account) => act(one, "refresh", t("channels.token_refreshed"));
 export const checkQuota = (one: Account) => act(one, "quota", t("channels.refreshed"));
+/** 查限额的账号没有窗口可画时，为什么。short 写在表格里，full 是全文。 */
+export function noLimits(one: Account): { short: string; full: string; tone: "muted" | "yellow" } {
+  if (one.usage_error?.key === "login.key_no_limits") return { short: t("channels.key_no_limits"), full: say(one.usage_error), tone: "muted" };
+  if (one.usage_error) return { short: say(one.usage_error), full: say(one.usage_error), tone: "yellow" };
+  const text = one.usage_checked_ms ? t("channels.no_limits") : t("channels.never_checked");
+  return { short: text, full: text, tone: "muted" };
+}
 export const signAgain = (channel: Channel, one: Account) => void loginTo(channel.id, one.kind as "codex" | "claude");
 
 /** 账号的更多菜单，渠道列表和账号表共用。extra 是只有账号表才有的几项。 */
@@ -33,7 +43,8 @@ export const accountMenu = (channel: Channel, one: Account, extra: MenuOption[] 
   ...extra,
   { text: t("channels.see_account_requests"), icon: "requests", onSelect: () => toRequests({ account: String(one.id) }) },
   ...(one.kind === "client_login" ? [] : [{ text: t("channels.check_quota"), icon: "quota", onSelect: () => void checkQuota(one) } satisfies MenuOption]),
-  ...(signedIn(one) ? [{ text: t("channels.refresh_token"), icon: "refresh", onSelect: () => void refreshToken(one) }, { text: t("channels.sign_again"), icon: "login", onSelect: () => signAgain(channel, one) }] satisfies MenuOption[] : []),
+  ...(canRefresh(one) ? [{ text: t("channels.refresh_token"), icon: "refresh", onSelect: () => void refreshToken(one) } satisfies MenuOption] : []),
+  ...(signedIn(one) ? [{ text: t("channels.sign_again"), icon: "login", onSelect: () => signAgain(channel, one) } satisfies MenuOption] : []),
   ...(recoverable(one) ? [{ text: t("channels.retry_now"), icon: "undo", onSelect: () => void retry(one) } satisfies MenuOption] : []),
   null,
   { text: t("common.delete"), icon: "trash", danger: true, onSelect: () => removeAccounts(channel.id, [{ id: one.id, name: T.accountName(one) }]) },
@@ -82,7 +93,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               <Section title={one().plan_quota ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy()[`quota${one().id}`]} onPress={() => void checkQuota(one())} />}>
                 <If when={one().windows.length}><Windows account={one()} /></If>
                 <If when={one().plan_quota} else={<View class="flex-row items-center gap-2"><Left accounts={[one()]} /><Label size="xs" tone="muted" grow wrap text={say(one().balance?.error) || (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
-                  <If when={!one().windows.length}><Label tone="muted" text={say(one().usage_error) || t("channels.never_checked")} /></If>
+                  <If when={!one().windows.length}><Label wrap tone={noLimits(one()).tone} text={noLimits(one()).full} /></If>
                   <If when={one().reset_credits?.available}>{(count) => <View class="flex-row items-center gap-2"><Label grow text={t("channels.reset_credits", { n: count() })} /><Button size="sm" text={t("channels.use_one")} busy={busy()[`reset-credit${one().id}`]} onPress={() => asking.set(true)} /></View>}</If>
                 </If>
               </Section>
@@ -98,8 +109,8 @@ export function AccountDrawer(props: { channel: Channel }) {
                 </If>
               </If>
               <If when={signedIn(one())}>
-                <If when={one().status.state !== "needs_login"}><Label size="xs" tone="muted" wrap text={one().token_expires_at_ms ? (one().token_expires_at_ms! > Date.now() ? t("channels.token_until", { when: T.until(one().token_expires_at_ms!) }) : t("channels.token_expired")) : t("channels.token_long")} /></If>
-                <View class="flex-row flex-wrap items-center gap-2"><If when={one().status.state !== "needs_login"}><Button size="sm" icon="login" text={t("channels.sign_again")} onPress={() => { const mine = one(); close(); signAgain(props.channel, mine); }} /></If><Button size="sm" icon="refresh" text={t("channels.refresh_token")} busy={busy()[`refresh${one().id}`]} onPress={() => void refreshToken(one())} /></View>
+                <If when={one().status.state !== "needs_login"}><Label size="xs" tone="muted" wrap text={longLived(one()) ? t("channels.token_long") : !one().token_expires_at_ms ? "" : one().token_expires_at_ms! > Date.now() ? t("channels.token_until", { when: T.until(one().token_expires_at_ms!) }) : t("channels.token_expired")} /></If>
+                <View class="flex-row flex-wrap items-center gap-2"><If when={one().status.state !== "needs_login"}><Button size="sm" icon="login" text={t("channels.sign_again")} onPress={() => { const mine = one(); close(); signAgain(props.channel, mine); }} /></If><If when={canRefresh(one())}><Button size="sm" icon="refresh" text={t("channels.refresh_token")} busy={busy()[`refresh${one().id}`]} onPress={() => void refreshToken(one())} /></If></View>
               </If>
               <If when={one().kind === "client_login"}><Label tone="muted" wrap text={t("channels.client_note")} /></If>
             </Section>

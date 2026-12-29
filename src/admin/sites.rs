@@ -13,7 +13,7 @@ use super::{Failure, Outcome, accounts};
 use crate::accounts::balance::Balance;
 use crate::channels::discover::{key_models, normalize, preset, vendor};
 use crate::channels::sites::{self, Group, Looked, PAGE, Site, Token};
-use crate::config::{Config, EditError, SiteConfig, SiteKind, free, host, private_url};
+use crate::config::{Config, Draft, EditError, SiteConfig, SiteKind, free, host, private_url};
 use crate::forward::upstream::HttpClient;
 use crate::said::Said;
 use crate::types::{ImportReport, Importing, Secret};
@@ -477,6 +477,7 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
     }
     let login = login(&app, &ask)?;
     let (site, groups, mut tokens) = listed(&app, &login).await?;
+    let all: Vec<i64> = tokens.iter().filter(|t| t.live).map(|t| t.id).collect();
     tokens.retain(|t| t.live && ask.tokens.contains(&t.id));
     let mut skipped: Skipped = Vec::new();
     // 列出来以后在站点上删掉或停用了的。
@@ -484,6 +485,26 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
     skipped.extend(gone.map(|id| (format!("#{id}"), Said::new("site.token_gone"))));
     busy.set(|now| now.total = tokens.len());
 
+    let kind = site.kind;
+    let (keys, whole) = read_keys(&site, &tokens, &busy).await?;
+    let had = imported(&app.config(), &login.base, Some(&login.user)).cloned();
+    let mut pots = sort(&login.base, &tokens, &groups, keys, whole, &mut skipped);
+    for pot in &mut pots {
+        pot.channel = had.as_ref().and_then(|site| site.groups.get(&pot.group)).copied();
+    }
+    // 列出来给用户看过、这次没选的记下来，同步不替用户加回来。
+    let mut unwanted = had.map(|site| site.skipped).unwrap_or_default();
+    unwanted.extend(all.iter().filter(|id| !ask.tokens.contains(id)));
+    unwanted.retain(|id| !ask.tokens.contains(id));
+    save(&app, &login.base, pots, Some((&login, kind, &groups[..], unwanted)), skipped)
+}
+
+/// 读这些密钥的明文，下标对 `tokens`。整批读失败的原因另外回。只读给进来的这几把。时间 O(密钥数)。
+async fn read_keys(
+    site: &Arc<Site>,
+    tokens: &[Token],
+    busy: &Busy,
+) -> Result<(BTreeMap<usize, Result<String, Said>>, Option<Said>), Failure> {
     let kind = site.kind;
     let mut keys: BTreeMap<usize, Result<String, Said>> = BTreeMap::new();
     let mut single = Vec::new();
@@ -538,12 +559,23 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
         }
     }
 
-    let had = imported(&app.config(), &login.base, Some(&login.user)).map(|site| site.groups.clone()).unwrap_or_default();
-    // 渠道的先后照分组原来的次序。
+    Ok((keys, whole))
+}
+
+/// 读到明文的密钥按分组归堆，渠道的先后照分组原来的次序；没读到的、分组没了的记进 `skipped`。时间 O(密钥数 × 分组数)。
+fn sort(
+    base: &str,
+    tokens: &[Token],
+    groups: &[Group],
+    keys: BTreeMap<usize, Result<String, Said>>,
+    whole: Option<Said>,
+    skipped: &mut Skipped,
+) -> Vec<Pot> {
+    let limited = Said::new("site.key_limited");
     let mut pots: BTreeMap<usize, Pot> = BTreeMap::new();
     for (at, key) in keys {
         let token = &tokens[at];
-        let name = if token.name.is_empty() { format!("#{}", token.id) } else { token.name.clone() };
+        let name = named(token);
         let Some(place) = groups.iter().position(|g| g.name == token.group) else {
             skipped.push((name, Said::new("site.group_gone")));
             continue;
@@ -553,8 +585,8 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
                 let label = token.name.replace(['\r', '\n'], " ");
                 let pot = pots.entry(place).or_insert_with(|| Pot {
                     group: token.group.clone(),
-                    title: format!("{} · {}", token.group, host(&login.base)),
-                    channel: had.get(&token.group).copied(),
+                    title: format!("{} · {}", token.group, host(base)),
+                    channel: None,
                     keys: Vec::new(),
                 });
                 pot.keys.push(Picked { name, token: Some(token.id), text: format!("{key},{label}") });
@@ -568,7 +600,12 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
             }
         }
     }
-    save(&app, &login.base, pots.into_values().collect(), Some((&login, kind, &groups[..])), skipped)
+    pots.into_values().collect()
+}
+
+/// 密钥在界面上怎么称呼。
+fn named(token: &Token) -> String {
+    if token.name.is_empty() { format!("#{}", token.id) } else { token.name.clone() }
 }
 
 /// 粘贴来的没有分组：选路认定一个渠道里的账号能接同样的模型，所以模型列表完全相同的才放进一个渠道。
@@ -607,71 +644,108 @@ async fn import_lines(app: &Arc<App>, ask: &Ask, busy: &Busy) -> Outcome {
     save(app, &base, pots, None, skipped)
 }
 
-/// 写进配置：渠道和它们的站点。登录来的还记下登录、倍率和密钥对账号。
+/// 一次放进渠道的结果。
+#[derive(Default)]
+struct Placed {
+    /// 收下了密钥的渠道。
+    channels: Vec<u32>,
+    /// 其中新建的。
+    made: Vec<u32>,
+    /// 收下的密钥：叫什么、哪个分组。
+    added: Vec<(String, String)>,
+}
+
+/// 把密钥放进渠道，分组对渠道记进 `groups`，密钥对账号记进 `links`。`pasted` 时分组名是我们起的。
+fn place(
+    app: &App,
+    draft: &mut Draft,
+    (base, pasted): (&str, bool),
+    pots: Vec<Pot>,
+    (groups, links): (&mut BTreeMap<String, u32>, &mut BTreeMap<String, u32>),
+    skipped: &mut Skipped,
+) -> Result<Placed, EditError> {
+    let mut placed = Placed::default();
+    for pot in pots {
+        // `draft.now` 是改之前的样子，这次刚建的渠道只在 `groups` 里。
+        let old = pot.channel.and_then(|id| match draft.now.channel(id) {
+            Some(c) => Some((id, accounts::family(&c.preset, &c.base_url))),
+            None => groups.values().any(|made| *made == id).then(|| (id, accounts::family("", base))),
+        });
+        let fresh = old.is_none();
+        let (channel, family) = match old {
+            Some(old) => old,
+            None => (open_channel(draft, base, &pot.title)?, accounts::family("", base)),
+        };
+        let mut known = accounts::known_keys(&draft.now, &app.secrets, channel);
+        let mut kept = Vec::new();
+        for key in pot.keys {
+            let mut report = ImportReport::default();
+            accounts::paste(app, draft, (channel, family), &key.text, &mut known, &mut report)?;
+            skipped.extend(report.rejected.into_iter().map(|(_, why)| (key.name.clone(), why)));
+            if let Some(account) = report.added.first() {
+                links.extend(key.token.map(|token| (token.to_string(), *account)));
+                kept.push(key.name);
+            }
+        }
+        if !kept.is_empty() {
+            placed.channels.push(channel);
+            // 粘贴来的名字是我们起的，重名的是另一组。
+            let name = if pasted { free(&pot.group, |name| groups.contains_key(name)) } else { pot.group };
+            placed.added.extend(kept.into_iter().map(|key| (key, name.clone())));
+            groups.insert(name, channel);
+            if fresh {
+                placed.made.push(channel);
+            }
+        } else if fresh {
+            // 一把都没收下的渠道用不了，不留。
+            draft.set(&["upstream", &channel.to_string()], &Value::Null)?;
+        }
+    }
+    Ok(placed)
+}
+
+/// 在这个地址上建一个空渠道。
+fn open_channel(draft: &mut Draft, base: &str, title: &str) -> Result<u32, EditError> {
+    let channel = draft.new_id();
+    let mut fields = json!({ "name": draft.free_name(title), "base_url": base });
+    if private_url(base) {
+        fields["allow_private"] = true.into();
+    }
+    draft.set(&["upstream", &channel.to_string()], &fields)?;
+    Ok(channel)
+}
+
+/// 写进配置：渠道和它们的站点。登录来的还记下登录、倍率、密钥对账号和不要的密钥。
 fn save(
     app: &Arc<App>,
     base: &str,
     pots: Vec<Pot>,
-    login: Option<(&Login, SiteKind, &[Group])>,
+    login: Option<(&Login, SiteKind, &[Group], BTreeSet<i64>)>,
     mut skipped: Skipped,
 ) -> Outcome {
     let (mut id, mut channels, mut added) = (None, Vec::new(), 0);
     if !pots.is_empty() {
         app.update(None, |draft| {
             let now = draft.now.clone();
-            let had = imported(&now, base, login.map(|(login, ..)| login.user.as_str()));
+            let had = imported(&now, base, login.as_ref().map(|(login, ..)| login.user.as_str()));
             let mut groups = had.map(|site| site.groups.clone()).unwrap_or_default();
             let mut links = had.map(|site| site.keys.clone()).unwrap_or_default();
-            let mut made = Vec::new();
-            for pot in pots {
-                let old = pot.channel.and_then(|id| draft.now.channel(id));
-                let old = old.map(|c| (c.id, accounts::family(&c.preset, &c.base_url)));
-                let fresh = old.is_none();
-                let (channel, family) = old.unwrap_or_else(|| (draft.new_id(), accounts::family("", base)));
-                let number = channel.to_string();
-                if fresh {
-                    let mut fields = json!({ "name": draft.free_name(&pot.title), "base_url": base });
-                    if private_url(base) {
-                        fields["allow_private"] = true.into();
-                    }
-                    draft.set(&["upstream", &number], &fields)?;
-                }
-                let mut known = accounts::known_keys(&draft.now, &app.secrets, channel);
-                let mut kept = 0;
-                for key in pot.keys {
-                    let mut report = ImportReport::default();
-                    accounts::paste(app, draft, (channel, family), &key.text, &mut known, &mut report)?;
-                    skipped.extend(report.rejected.into_iter().map(|(_, why)| (key.name.clone(), why)));
-                    if let Some(account) = report.added.first() {
-                        kept += 1;
-                        links.extend(key.token.map(|token| (token.to_string(), *account)));
-                    }
-                }
-                if kept > 0 {
-                    added += kept;
-                    channels.push(channel);
-                    // 粘贴来的名字是我们起的，重名的是另一组。
-                    let name = if login.is_none() { free(&pot.group, |name| groups.contains_key(name)) } else { pot.group };
-                    groups.insert(name, channel);
-                    if fresh {
-                        made.push(channel);
-                    }
-                } else if fresh {
-                    // 一把都没收下的渠道用不了，不留。
-                    draft.set(&["upstream", &number], &Value::Null)?;
-                }
-            }
+            let placed = place(app, draft, (base, login.is_none()), pots, (&mut groups, &mut links), &mut skipped)?;
+            added = placed.added.len();
             if added == 0 {
                 return Ok(());
             }
+            channels = placed.channels;
             let site = had.map_or_else(|| draft.new_id(), |had| had.id);
             let mut entry = json!({ "base_url": base, "groups": groups });
-            if let Some((login, kind, listed)) = login {
+            if let Some((login, kind, listed, mut unwanted)) = login {
                 let name = format!("site.{site}");
                 draft.keep(name.clone(), Secret::ApiKey(login.secret.clone()));
                 entry["kind"] = json!(kind);
                 entry["user"] = login.user.as_str().into();
                 entry["secret"] = format!("secret:{name}").into();
+                unwanted.retain(|token| !links.contains_key(&token.to_string()));
+                entry["skipped"] = json!(unwanted);
                 entry["keys"] = json!(links);
                 entry["ratios"] = json!(rates(&groups, &had.map(|site| site.ratios.clone()).unwrap_or_default(), listed));
                 if let Some(user_id) = login.user_id {
@@ -679,11 +753,11 @@ fn save(
                 }
             }
             draft.set(&["site", &site.to_string()], &entry)?;
-            draft.arrange(site, &made)?;
+            draft.arrange(site, &placed.made)?;
             id = Some(site);
             Ok(())
         })?;
-        if let Some(site) = id.filter(|_| login.is_some()) {
+        if let Some(site) = id.filter(|id| app.config().sites.iter().any(|s| s.id == *id && s.logged())) {
             app.synced().insert(site, now_ms());
         }
         // 登录可能换了，余额马上重查。
@@ -692,51 +766,177 @@ fn save(
         }
         app.warm();
     }
-    let skipped: Vec<Value> = skipped.into_iter().map(|(name, why)| json!({ "name": name, "why": why })).collect();
+    let skipped = unsaid(skipped);
     Ok(json!({ "id": id, "channels": channels, "added": added, "skipped": skipped }))
 }
 
-/// 对一遍上游：没了的分组停用渠道，没了或停用了的密钥停用账号，倍率换成新的，按倍率排的重新排。
-/// 不换密钥，什么都不删；没读全就什么都不改。
-pub(super) async fn sync(app: &Arc<App>, id: u32) -> Outcome {
-    let login = saved(app, id)?;
-    let (_, groups, tokens) = listed(app, &login).await?;
-    let live: BTreeSet<String> = tokens.iter().filter(|t| t.live).map(|t| t.id.to_string()).collect();
+fn unsaid(skipped: Skipped) -> Vec<Value> {
+    skipped.into_iter().map(|(name, why)| json!({ "name": name, "why": why })).collect()
+}
+
+/// 让本地和站点一致：新密钥连同新分组加进来，换了分组的账号挪过去，挪空的渠道删掉；没了或停用的停用，
+/// 同步停用过的回来了就启用；倍率换成新的。对站点只读。站点没读全就什么都不改，改动一次写盘。
+/// 时间 O(密钥数 × (分组数 + 账号数))，只读新密钥的明文。
+pub(super) async fn sync(app: Arc<App>, id: u32) -> Outcome {
+    // 和导入同时只许一个，不会重复加。
+    let busy = Busy::start(&app)?;
+    let login = saved(&app, id)?;
+    let (site, groups, tokens) = listed(&app, &login).await?;
     let config = app.config();
-    let saved = config.sites.iter().find(|s| s.id == id).ok_or_else(|| Failure::missing("error.site_missing"))?;
-    let gone = saved.groups.iter().filter(|(name, channel)| {
-        config.channel(**channel).is_some_and(|c| c.own_enabled) && !groups.iter().any(|g| g.name == **name)
+    let entry = config.sites.iter().find(|s| s.id == id).ok_or_else(|| Failure::missing("error.site_missing"))?;
+    let stored = stored(&app, &config, &login.base);
+    // 要加的：启用着、本地没有、用户没说过不要的。
+    let fresh = tokens.iter().filter(|t| {
+        t.live
+            && !entry.skipped.contains(&t.id)
+            && !entry.keys.contains_key(&t.id.to_string())
+            && !stored.iter().any(|(key, _)| t.is(key))
     });
-    let gone: Vec<(&String, u32)> = gone.map(|(name, channel)| (name, *channel)).collect();
-    let dead = saved.keys.iter().filter(|(token, _)| !live.contains(*token));
-    let dead: Vec<_> = dead.filter_map(|(_, id)| config.account(*id)).filter(|(_, account)| account.enabled).collect();
-    let ratios = rates(&saved.groups, &saved.ratios, &groups);
-    if !gone.is_empty() || !dead.is_empty() || ratios != saved.ratios {
-        app.update(None, |draft| {
-            for (_, channel) in &gone {
-                draft.set(&["upstream", &channel.to_string(), "enabled"], &false.into())?;
-            }
-            for (channel, account) in &dead {
-                let path = ["upstream", &channel.id.to_string(), "account", &account.id.to_string(), "enabled"];
-                draft.set(&path, &false.into())?;
-            }
-            if ratios != saved.ratios {
-                draft.set(&["site", &id.to_string(), "ratios"], &json!(ratios))?;
-                draft.arrange(id, &[])?;
-            }
-            Ok::<_, EditError>(())
-        })?;
-        app.warm();
-    }
+    let fresh: Vec<Token> = fresh.cloned().collect();
+    busy.set(|now| now.total = fresh.len());
+    let (keys, whole) = read_keys(&site, &fresh, &busy).await?;
+    let mut skipped: Skipped = Vec::new();
+    let pots = sort(&login.base, &fresh, &groups, keys, whole, &mut skipped);
+    let names: BTreeSet<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+    let by_id: HashMap<String, &Token> = tokens.iter().map(|t| (t.id.to_string(), t)).collect();
+    let report = app.update(None, |draft| mend(&app, draft, id, &login.base, &names, &by_id, &groups, pots, &mut skipped))?;
+    app.warm();
     app.synced().insert(id, now_ms());
     app.wallets().remove(&id);
-    let moved = ratios.iter().map(|(group, to)| (group, saved.ratios.get(group), to));
-    let moved = moved.filter(|(_, from, to)| *from != Some(*to));
-    let moved: Vec<Value> = moved.map(|(group, from, to)| json!({ "group": group, "from": from, "to": to })).collect();
-    let gone: Vec<&String> = gone.into_iter().map(|(name, _)| name).collect();
-    let dead: Vec<Value> = dead
-        .into_iter()
-        .map(|(channel, account)| json!({ "channel": channel.name, "id": account.id, "label": account.label }))
+    // auto 不是真的分组。
+    let keyed: BTreeSet<&str> = tokens.iter().filter(|t| t.live).map(|t| t.group.as_str()).collect();
+    let config = app.config();
+    let have = config.sites.iter().find(|s| s.id == id).map(|s| &s.groups);
+    let keyless: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| *name != "auto" && !keyed.contains(name) && !have.is_some_and(|have| have.contains_key(*name)))
         .collect();
-    Ok(json!({ "groups": gone, "accounts": dead, "ratios": moved }))
+    let mut report = report;
+    report["keyless"] = json!(keyless);
+    report["skipped"] = json!(unsaid(skipped));
+    Ok(report)
+}
+
+/// 按站点现在的样子改配置，回改了什么。`draft.now` 是改之前的样子。
+#[allow(clippy::too_many_arguments)]
+fn mend(
+    app: &App,
+    draft: &mut Draft,
+    id: u32,
+    base: &str,
+    names: &BTreeSet<&str>,
+    by_id: &HashMap<String, &Token>,
+    listed: &[Group],
+    mut pots: Vec<Pot>,
+    skipped: &mut Skipped,
+) -> Result<Value, EditError> {
+    let config = draft.now.clone();
+    let Some(site) = config.sites.iter().find(|s| s.id == id) else {
+        return Err(EditError::Missing(Said::new("error.site_missing")));
+    };
+    let (mut groups, mut links, mut stopped) = (site.groups.clone(), site.keys.clone(), site.stopped.clone());
+    let group_of: BTreeMap<u32, &str> = site.groups.iter().map(|(name, at)| (*at, name.as_str())).collect();
+
+    // 换了分组的账号挪过去。
+    let (mut moved, mut left, mut made, mut places) = (Vec::new(), BTreeMap::new(), Vec::new(), BTreeMap::new());
+    for (token, account) in &site.keys {
+        let Some(token) = by_id.get(token).filter(|t| names.contains(t.group.as_str())) else { continue };
+        let Some((channel, account)) = config.account(*account) else { continue };
+        let Some(from) = group_of.get(&channel.id).filter(|from| **from != token.group) else { continue };
+        let to = match groups.get(&token.group) {
+            Some(to) => *to,
+            None => {
+                let to = open_channel(draft, base, &format!("{} · {}", token.group, host(base)))?;
+                groups.insert(token.group.clone(), to);
+                made.push(to);
+                to
+            }
+        };
+        draft.move_account(channel.id, to, account.id)?;
+        places.insert(account.id, to);
+        *left.entry(channel.id).or_insert(0) += 1;
+        moved.push(json!({ "id": account.id, "label": account.label, "from": from, "to": token.group }));
+    }
+
+    for pot in &mut pots {
+        pot.channel = groups.get(&pot.group).copied();
+    }
+    let placed = place(app, draft, (base, false), pots, (&mut groups, &mut links), skipped)?;
+    made.extend(&placed.made);
+
+    // 挪空的渠道删掉；还有模型指着的删不得，留着并说出来。
+    let (mut removed, mut kept) = (Vec::new(), Vec::new());
+    for (channel, count) in left {
+        let Some(channel) = config.channel(channel) else { continue };
+        if channel.accounts.len() > count || placed.channels.contains(&channel.id) || moved.iter().any(|one| groups.get(one["to"].as_str().unwrap_or_default()) == Some(&channel.id)) {
+            continue;
+        }
+        if config.models.iter().any(|m| m.targets.iter().any(|t| t.upstream == channel.id)) {
+            kept.push(channel.name.to_string());
+        } else {
+            draft.set(&["upstream", &channel.id.to_string()], &Value::Null)?;
+            groups.retain(|_, at| *at != channel.id);
+            removed.push(channel.name.to_string());
+        }
+    }
+
+    let (mut off, mut on, mut groups_off, mut groups_on) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (token, account) in &site.keys {
+        let Some((channel, account)) = config.account(*account) else { continue };
+        let live = by_id.get(token).is_some_and(|t| t.live);
+        // 挪过的账号在新渠道里。
+        let at = places.get(&account.id).copied().unwrap_or(channel.id);
+        let turn = if account.enabled && !live {
+            stopped.insert(account.id);
+            off.push(json!({ "channel": channel.name, "id": account.id, "label": account.label }));
+            false
+        } else if !account.enabled && live && stopped.remove(&account.id) {
+            on.push(json!({ "channel": channel.name, "id": account.id, "label": account.label }));
+            true
+        } else {
+            continue;
+        };
+        let path = ["upstream", &at.to_string(), "account", &account.id.to_string(), "enabled"];
+        draft.set(&path, &turn.into())?;
+    }
+    for (name, at) in &groups {
+        let Some(channel) = config.channel(*at) else { continue };
+        let turn = if channel.own_enabled && !names.contains(name.as_str()) {
+            stopped.insert(channel.id);
+            groups_off.push(name.clone());
+            false
+        } else if !channel.own_enabled && names.contains(name.as_str()) && stopped.remove(&channel.id) {
+            groups_on.push(name.clone());
+            true
+        } else {
+            continue;
+        };
+        draft.set(&["upstream", &at.to_string(), "enabled"], &turn.into())?;
+    }
+
+    let ratios = rates(&groups, &site.ratios, listed);
+    let changed: Vec<Value> = ratios
+        .iter()
+        .filter(|(group, to)| site.ratios.get(*group) != Some(*to))
+        .map(|(group, to)| json!({ "group": group, "from": site.ratios.get(group), "to": to }))
+        .collect();
+    let number = id.to_string();
+    let fields = [
+        ("groups", json!(groups), groups != site.groups),
+        ("keys", json!(links), links != site.keys),
+        ("ratios", json!(ratios), ratios != site.ratios),
+        ("stopped", json!(stopped), stopped != site.stopped),
+    ];
+    for (field, value, differs) in fields {
+        if differs {
+            draft.set(&["site", &number, field], &value)?;
+        }
+    }
+    draft.arrange(id, &made)?;
+    let added: Vec<Value> = placed.added.into_iter().map(|(name, group)| json!({ "name": name, "group": group })).collect();
+    Ok(json!({
+        "added": added, "moved": moved, "removed": removed, "kept": kept, "restored": on, "restored_groups": groups_on,
+        "groups": groups_off, "accounts": off, "ratios": changed,
+    }))
 }

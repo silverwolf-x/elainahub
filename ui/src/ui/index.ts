@@ -5,7 +5,7 @@ export { Button, type ButtonProps, CopyButton, copyText, IconButton } from "./Bu
 export { Bar, Card, Dots, Empty } from "./Card";
 export { createDrop, DropLine, Grip, move, moveTo } from "./Drag";
 export { FloatBar, Shown } from "./Float";
-export { Page, pageWidth } from "./Page";
+export { keepOffset, Offset, Page, pageWidth } from "./Page";
 export { Pager } from "./Pager";
 export { type MenuOption, MoreMenu } from "./Menu";
 export { type Option, Segmented, Select } from "./Choice";

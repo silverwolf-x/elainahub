@@ -40,10 +40,10 @@
 - 每条站点多了 `name`、`enabled`、`order`、`ratios`、`can_sync`、`synced_at_ms`，`kind` 可以是空。
 - `PATCH config` 能一次写 `upstream` 的顺序和 `site.编号.order`，有一项不行就都不写。`site.编号` 写 `null` 是连同渠道删掉。
 - `POST config/undelete` 多了可选的 `site`。
-- `POST sites/:id/sync` 多回 `ratios: [{ group, from, to }]`，只有变了的。
+- `POST sites/:id/sync` 多回 `ratios: [{ group, from, to }]`，只有变了的；全部字段见 [110](110-site-import-keys.md)。
 
 ## 没做
 
 - 不兼容旧配置。以前导入的站点没有倍率，同步一次就有；以前粘贴来的渠道没有站点，照旧单独显示。
-- 分组在站点上改了名，会当成没了，和以前一样。
+- 分组在站点上改了名，同步时按换了分组处理，见 [110](110-site-import-keys.md)。
 - 站点没有自己的代理。
