@@ -1,0 +1,386 @@
+// 前端压力测试：起一个无头网关和假上游，用本机 Chrome/Edge 无头走 CDP 打开页面，截图并检查重叠、截断、横向滚动和脚本报错。
+// 用法：node .github/scripts/test-ui.mjs <程序目录> [--only 页面,页面] [--out 目录]
+// 没问题退出 0，有问题退出 1，环境不对（参数、浏览器、网关起不来）退出 2。只结束自己记下进程号的进程。
+// 场景不做全排列：常规数据配全部宽度（每个断点上下），极端内容配每档布局各一个宽度，海量、空、报错、慢只看一个常用宽度，
+// 深色、英文各挑极端内容里最容易撑破的宽度。托盘面板是原生窗口，无头浏览器打不开，不在这里测。
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { createServer } from "node:http";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const WIDTHS = [380, 759, 760, 1180, 1400, 1700, 2560];
+const MASS_CHANNELS = 300;
+const MASS_ACCOUNTS = 1200;
+const MASS_REQUESTS = 10_000;
+const PARALLEL = 4;
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const argv = process.argv.slice(2);
+const option = (name) => { const at = argv.indexOf(name); return at < 0 ? undefined : argv.splice(at, 2)[1]; };
+const only = option("--only")?.split(",");
+const out = resolve(option("--out") ?? join(root, "tmp", "test-ui"));
+if (argv.length !== 1 || !existsSync(join(argv[0], "elainahub.exe")) || !existsSync(join(argv[0], "ui"))) {
+  console.error("用法：node .github/scripts/test-ui.mjs <带 elainahub.exe 和 ui/ 的目录> [--only 页面] [--out 目录]");
+  process.exit(2);
+}
+const app = resolve(argv[0]);
+if (!existsSync(join(app, "ui", "index.html"))) {
+  console.error("缺 " + join(app, "ui", "index.html") + "：ui 产物要直接下载到程序目录里");
+  process.exit(2);
+}
+
+const INSTALL = "装 Edge 或 Chrome（官方安装版），或运行 npx @puppeteer/browsers install chrome-headless-shell@stable --path <用户目录>/.cache/puppeteer，也可以用 UI_TEST_BROWSER 指定其中之一";
+function findBrowser() {
+  // 只认无头专用的 shell 和官方安装的 Edge、Chrome：便携版等别的浏览器可能把命令转给用户正在用的那个。
+  const known = (path) => existsSync(path) && /(chrome-headless-shell\.exe|\\(Microsoft\\Edge|Google\\Chrome)\\Application\\(msedge|chrome)\.exe)$/i.test(resolve(path));
+  const given = process.env.UI_TEST_BROWSER;
+  if (given) {
+    if (!known(given)) throw new Error("UI_TEST_BROWSER 不是认得的浏览器：" + given + "。" + INSTALL);
+    return given;
+  }
+  const paths = [];
+  const cache = join(homedir(), ".cache", "puppeteer", "chrome-headless-shell");
+  if (existsSync(cache)) for (const version of readdirSync(cache).sort().reverse()) paths.push(join(cache, version, "chrome-headless-shell-win64", "chrome-headless-shell.exe"));
+  for (const base of [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA].filter(Boolean))
+    paths.push(join(base, "Microsoft", "Edge", "Application", "msedge.exe"), join(base, "Google", "Chrome", "Application", "chrome.exe"));
+  const found = paths.find(known);
+  if (!found) throw new Error("找不到可用的浏览器。" + INSTALL);
+  return found;
+}
+
+const children = [];
+let closeBrowser;
+const work = join(out, "work");
+const gone = (child) => child.exitCode !== null || child.signalCode !== null;
+function cleanup() {
+  for (const child of children.splice(0)) {
+    if (gone(child)) continue;
+    // 带 /T 连子进程一起结束。128 是进程刚好已经退出，不算失败。
+    try { execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "pipe", windowsHide: true }); }
+    catch (error) { if (error.status !== 128) console.error("结束进程 " + child.pid + " 失败：" + error.message); }
+  }
+}
+process.on("exit", cleanup);
+process.on("SIGINT", () => process.exit(2));
+
+/** 启动子进程，等某一路输出里出现 pattern。 */
+function start(exe, args, pattern, env) {
+  const child = spawn(exe, args, { env: { ...process.env, ...env }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  children.push(child);
+  return new Promise((done, fail) => {
+    let text = "";
+    const timer = setTimeout(() => fail(new Error(exe + " 启动超时：" + text)), 20_000);
+    const hear = (chunk) => { text += chunk; const found = text.match(pattern); if (found) { clearTimeout(timer); done(found[1]); } };
+    child.stdout.on("data", hear);
+    child.stderr.on("data", hear);
+    child.on("error", fail);
+    child.on("exit", (code) => fail(new Error(exe + " 退出 " + code + "：" + text)));
+  });
+}
+
+async function cdp(endpoint) {
+  const socket = new WebSocket(endpoint);
+  await new Promise((done, fail) => { socket.onopen = done; socket.onerror = () => fail(new Error("连不上浏览器")); });
+  let next = 0;
+  const waiting = new Map();
+  const listeners = [];
+  socket.onmessage = ({ data }) => {
+    const message = JSON.parse(data);
+    if (!message.id) return listeners.forEach((one) => one(message));
+    const { done, fail } = waiting.get(message.id);
+    waiting.delete(message.id);
+    message.error ? fail(new Error(message.error.message)) : done(message.result);
+  };
+  const send = (method, params = {}, sessionId) => new Promise((done, fail) => { waiting.set(++next, { done, fail }); socket.send(JSON.stringify({ id: next, method, params, sessionId })); });
+  return { send, on: (one) => listeners.push(one) };
+}
+
+/** 在页面里跑的检查。按文字实际画出来的矩形判断，时间 O(文字块数 × 同一横带内的块数)。 */
+function inspect() {
+  const boxes = [];
+  const problems = [];
+  const name = (el) => el.tagName.toLowerCase() + (el.getAttribute("role") ? "[" + el.getAttribute("role") + "]" : "");
+  const walk = (node) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 1) { if (child.shadowRoot) walk(child.shadowRoot); walk(child); continue; }
+      if (child.nodeType !== 3 || !child.textContent.trim()) continue;
+      const el = child.parentElement;
+      // 看不见的不算；只给读屏软件的 1px 元素会被下面按裁剪矩形去掉。
+      if (!el || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+      const range = document.createRange();
+      range.selectNodeContents(child);
+      for (const raw of range.getClientRects()) {
+        let { left, right, top, bottom } = raw;
+        // 被祖先裁掉或滚出去的部分用户看不见，按裁剪后的矩形算。
+        for (let up = el; up; up = up.parentElement) {
+          const style = getComputedStyle(up);
+          if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+          const clip = up.getBoundingClientRect();
+          left = Math.max(left, clip.left); right = Math.min(right, clip.right); top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom);
+        }
+        if (right - left > 1 && bottom - top > 1) boxes.push({ el, text: child.textContent.trim().slice(0, 40), left, right, top, bottom });
+      }
+    }
+  };
+  walk(document.body);
+  // 浮层（弹窗、提示、吸顶表头）盖住下面的字是有意的：上层在固定或吸附层里且另一个不在同一层时忽略。
+  const layer = (el) => { for (let up = el; up; up = up.parentElement) if (["fixed", "sticky"].includes(getComputedStyle(up).position)) return up; return null; };
+  boxes.sort((a, b) => a.top - b.top);
+  for (let i = 0; i < boxes.length; i++)
+    for (let j = i + 1; j < boxes.length && boxes[j].top < boxes[i].bottom; j++) {
+      const a = boxes[i], b = boxes[j];
+      // 行高留白会让上下两行的矩形咬住几像素，所以纵向要超过 4px、横向超过 2px 才算盖住。
+      if (a.el === b.el || Math.min(a.right, b.right) - Math.max(a.left, b.left) <= 2 || Math.min(a.bottom, b.bottom) - b.top <= 4) continue;
+      if (layer(a.el) !== layer(b.el)) continue;
+      // 抽屉、弹窗常用绝对定位：交叠处被一块大的（至少 300x200）不透明面板盖住、而字不在面板里时，用户看不见它。
+      // 只认大面板，小药丸底色盖住别的字仍然算问题。
+      const top = document.elementFromPoint((Math.max(a.left, b.left) + Math.min(a.right, b.right)) / 2, (b.top + Math.min(a.bottom, b.bottom)) / 2);
+      let panel = top;
+      while (panel && !(panel.offsetWidth >= 300 && panel.offsetHeight >= 200 && !/rgba\(.*, 0\)$|transparent/.test(getComputedStyle(panel).backgroundColor))) panel = panel.parentElement;
+      if (panel && (!panel.contains(a.el) || !panel.contains(b.el))) continue;
+      problems.push({ kind: "重叠", what: "“" + a.text + "”(" + name(a.el) + ") 与 “" + b.text + "”(" + name(b.el) + ")" });
+    }
+  for (const el of document.querySelectorAll("body *")) {
+    const style = getComputedStyle(el);
+    if (el.scrollWidth <= el.clientWidth + 1 || el.clientWidth <= 1 || style.overflowX !== "hidden" || !el.innerText?.trim()) continue;
+    // 有省略号或提示的截断是有意的。
+    if (style.textOverflow === "ellipsis" || el.closest("[title]")) continue;
+    problems.push({ kind: "截断无省略号", what: "“" + el.innerText.trim().slice(0, 40) + "”(" + name(el) + ")" });
+  }
+  if (document.documentElement.scrollWidth > innerWidth + 1) problems.push({ kind: "页面横向滚动条", what: document.documentElement.scrollWidth + " > " + innerWidth });
+  if (!boxes.length) problems.push({ kind: "白屏", what: "页面上没有可见文字" });
+  return { problems, texts: boxes.length, nodes: document.querySelectorAll("*").length, frames: document.querySelectorAll("iframe").length };
+}
+
+/** 假上游：四种接口都认。 */
+async function fakeUpstream() {
+  const server = createServer((request, response) => {
+    request.resume();
+    request.on("end", () => {
+      response.writeHead(200, { "content-type": "application/json" });
+      if (request.url.includes("models")) return response.end(JSON.stringify({ data: [{ id: "gpt-5" }, { id: "claude-sonnet-4-5" }], models: [{ name: "models/gemini-2.5-pro" }] }));
+      response.end(JSON.stringify({ id: "x", object: "chat.completion", model: "gpt-5", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 1234567, completion_tokens: 7654321 } }));
+    });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  server.unref();
+  return "http://127.0.0.1:" + server.address().port;
+}
+
+/** 改接口响应里的字段。字段不在就报错：接口改名时这里要跟着改，不能悄悄不生效。 */
+function put(target, fields) {
+  for (const [key, value] of Object.entries(fields)) {
+    if (!(key in target)) throw new Error("响应里没有字段 " + key + "，对照 ui/src/api.ts 改脚本。现有：" + Object.keys(target).join(","));
+    target[key] = value;
+  }
+  return target;
+}
+const LONG = "超长名称 ExtremelyLongNameWithoutAnyBreakpoint-0123456789-超长名称超长名称 <b>&\"'%_😀";
+const copies = (items, n, change) => Array.from({ length: n }, (_, at) => change(structuredClone(items[at % items.length]), at));
+function extreme(path, body) {
+  if (path === "state" && body.channels) {
+    body.channels.forEach((channel, at) => {
+      put(channel, { name: LONG + at, base_url: "https://" + "very-long-subdomain.".repeat(6) + "example.invalid/v1", websocket: true });
+      for (const account of channel.accounts) put(account, { label: LONG, last_error: null, windows: [{ label: LONG, used_permille: 1000, reset_at_ms: Date.now() + 9e9, seen_at_ms: Date.now() }], balance: { left: 123456789012.34, used: 0, total: null, currency: "USD", low: true, unlimited: false, checked_ms: 0, error: null, rate: 999.999, rate_why: null }, status: { state: "needs_login", reason: { key: LONG.repeat(3) } } });
+    });
+  }
+  if (path === "requests") for (const row of body.items) put(row, { model: LONG, channel: LONG, cost_usd: 9876543210.123, result: "error", status: 599, error: { key: LONG.repeat(6) }, usage: { input: 999999999999, cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 999999999999, reasoning: 0 }, ttft_ms: null, duration_ms: 0 });
+}
+function mass(path, body) {
+  if (path === "state" && body.channels?.length) {
+    let account = 0;
+    body.channels = copies(body.channels, MASS_CHANNELS, (channel, at) => put(channel, { id: at + 1, name: "渠道 " + (at + 1), accounts: copies(channel.accounts, MASS_ACCOUNTS / MASS_CHANNELS, (one) => put(one, { id: ++account })) }));
+  }
+}
+
+async function main() {
+  rmSync(out, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  mkdirSync(join(work, "data"), { recursive: true });
+  const browserPath = findBrowser();
+  const upstream = await fakeUpstream();
+  // 配置里的端口不能写 0：先向系统要一个空闲端口。
+  const probe = createServer();
+  await new Promise((done) => probe.listen(0, "127.0.0.1", done));
+  const listen = "127.0.0.1:" + probe.address().port;
+  await new Promise((done) => probe.close(done));
+  writeFileSync(join(work, "data", "config.toml"), 'schema = 2\n[server]\nlisten = "' + listen + '"\n[[client]]\nid = "default"\nkey = "sk-fake-client"\nmodels = ["*"]\n');
+  const home = join(work, "home");
+  mkdirSync(home);
+  const url = await start(join(app, "elainahub.exe"), ["--headless", "--data", join(work, "data")], /(http:\/\/\S+#t=\w+)/, { ELAINA_LISTEN: listen, LOCALAPPDATA: home, APPDATA: home });
+  const [origin, token] = url.split("/#t=");
+  if (new URL(origin).port === "8417") throw new Error("拿到了默认端口 8417，停止");
+  const api = async (method, path, body) => {
+    const response = await fetch(origin + "/api/" + path, { method, headers: { "x-elaina-admin": token, "content-type": "application/json" }, body: body && JSON.stringify(body) });
+    const text = await response.text();
+    if (!response.ok) throw new Error(method + " " + path + " " + response.status + " " + text);
+    return JSON.parse(text);
+  };
+
+  const endpoint = await start(browserPath, ["--headless=new", "--remote-debugging-port=0", "--user-data-dir=" + join(work, "browser"), "--no-first-run", "--no-default-browser-check", "--disable-extensions", "about:blank"], /DevTools listening on (ws:\S+)/);
+  const browser = await cdp(endpoint);
+  closeBrowser = async () => {
+    const child = children.at(-1);
+    await browser.send("Browser.close");
+    if (!gone(child)) await Promise.race([new Promise((done) => child.once("exit", done)), sleep(3000)]);
+  };
+  const sessions = new Map();
+  browser.on((message) => sessions.get(message.sessionId)?.(message));
+
+  const found = [];
+  const shots = new Map();
+  const numbers = [];
+  /** 一个场景一个独立的浏览器上下文，主题和语言互不影响。 */
+  async function scenario({ label, widths, pages, change, fail, delay = 0, dark = false, signedOut = false }) {
+    pages = pages.filter((page) => !only || only.includes(page.split("/")[0]));
+    if (!pages.length) return;
+    const { browserContextId } = await browser.send("Target.createBrowserContext");
+    const { targetId } = await browser.send("Target.createTarget", { url: "about:blank", browserContextId, newWindow: true });
+    const { sessionId } = await browser.send("Target.attachToTarget", { targetId, flatten: true });
+    const tab = (method, params) => browser.send(method, params, sessionId);
+    let errors = [];
+    const intercept = async ({ requestId, request, responseStatusCode }) => {
+      const path = new URL(request.url).pathname.slice("/api/".length);
+      // 实时推送是长连接，登录信息接口不改。
+      if (path === "live" || path === "session") return tab("Fetch.continueRequest", { requestId });
+      if (delay) await sleep(delay);
+      if (fail) return tab("Fetch.fulfillRequest", { requestId, responseCode: 500, body: Buffer.from('{"error":{"code":"test"}}').toString("base64") });
+      if (!change || responseStatusCode !== 200) return tab("Fetch.continueRequest", { requestId });
+      const got = await tab("Fetch.getResponseBody", { requestId });
+      const body = JSON.parse(Buffer.from(got.body, got.base64Encoded ? "base64" : "utf8"));
+      change(path, body);
+      return tab("Fetch.fulfillRequest", { requestId, responseCode: 200, body: Buffer.from(JSON.stringify(body)).toString("base64") });
+    };
+    let broken;
+    sessions.set(sessionId, ({ method, params }) => {
+      if (method === "Runtime.exceptionThrown") errors.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text);
+      // 报错场景里浏览器自己记的 500 是脚本造的，不是页面的错。
+      if (method === "Runtime.consoleAPICalled" && params.type === "error") errors.push(params.args.map((one) => one.value ?? one.description).join(" "));
+      if (method === "Fetch.requestPaused") intercept(params).catch((error) => { broken ??= error; });
+    });
+    await tab("Runtime.enable");
+    await tab("Page.enable");
+    await tab("Performance.enable");
+    await tab("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }] });
+    if (change || fail || delay) await tab("Fetch.enable", { patterns: [{ urlPattern: "*/api/*", requestStage: "Response" }] });
+    const evaluate = async (expression) => {
+      const got = await tab("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      if (got.exceptionDetails) throw new Error(got.exceptionDetails.exception?.description ?? got.exceptionDetails.text);
+      return got.result.value;
+    };
+    await tab("Emulation.setDeviceMetricsOverride", { width: widths[0], height: 900, deviceScaleFactor: 1, mobile: false });
+    const began = Date.now();
+    await tab("Page.navigate", { url: signedOut ? origin + "/" : url });
+    const ready = "!!document.querySelector('.nsh-root') && document.querySelector('.nsh-root').innerText.trim().length > 0" + (signedOut ? "" : " && !!document.querySelector('[role=navigation]')");
+    let rendered = false;
+    while (!(rendered = await evaluate(ready)) && Date.now() - began < 15_000 + delay) await sleep(50);
+    const first = Date.now() - began;
+    for (const page of pages)
+      for (const width of widths) {
+        await tab("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+        const switched = Date.now();
+        if (!signedOut) await evaluate("location.hash = '#/" + page + "'");
+        await sleep(700);
+        const result = await evaluate("(" + inspect.toString() + ")()");
+        const shot = join(out, [label, page.replaceAll("/", "_"), width].join("-") + ".png");
+        writeFileSync(shot, Buffer.from((await tab("Page.captureScreenshot")).data, "base64"));
+        const kind = page.split("/")[0];
+        shots.set(kind, [...(shots.get(kind) ?? []), shot]);
+        const problems = [...result.problems, ...errors.splice(0).filter((what) => !(fail && /500|test|api/i.test(what))).map((what) => ({ kind: "脚本报错", what: String(what).slice(0, 200) }))];
+        if (!rendered) problems.push({ kind: "页面没渲染", what: (await evaluate("document.body.innerText")).slice(0, 120) });
+        if (fail && !(await evaluate("/失败|错误|出错|没有保存|failed|error|500/i.test(document.body.innerText)"))) problems.push({ kind: "请求失败没有提示", what: "接口全部 500，页面上没有任何说明" });
+        for (const problem of problems) found.push({ scenario: label, page, width, ...problem, shot });
+        if (label === "海量") {
+          // 滚动最大的滚动容器，量最长的一帧间隔。
+          const stall = await evaluate("new Promise(done => { const el = [...document.querySelectorAll('*')].filter(e => e.scrollHeight > e.clientHeight + 50 && /auto|scroll/.test(getComputedStyle(e).overflowY)).sort((a, b) => b.scrollHeight - a.scrollHeight)[0]; if (!el) return done(null); let last = performance.now(), worst = 0, n = 0; const step = now => { worst = Math.max(worst, now - last); last = now; el.scrollTop += 600; ++n < 30 ? requestAnimationFrame(step) : done(Math.round(worst)); }; requestAnimationFrame(step); })");
+          const metrics = Object.fromEntries((await tab("Performance.getMetrics")).metrics.map((one) => [one.name, one.value]));
+          numbers.push({ page, width, "首屏ms": first, "切页ms(含固定等待700)": Date.now() - switched, "滚动最长帧ms": stall, "JS堆MB": Math.round(metrics.JSHeapUsedSize / 1048576), "DOM节点": result.nodes });
+        }
+      }
+    if (broken) throw broken;
+    await browser.send("Target.disposeBrowserContext", { browserContextId });
+  }
+  /** 最多同时开 PARALLEL 个页面。 */
+  async function all(list) {
+    const queue = [...list];
+    await Promise.all(Array.from({ length: PARALLEL }, async () => { while (queue.length) await scenario(queue.shift()); }));
+  }
+
+  const MAIN = ["board", "requests", "channels", "models", "plugins", "settings"];
+  await all([
+    { label: "空", widths: [380, 1400], pages: MAIN },
+    { label: "登录", widths: [380, 1400], pages: ["login"], signedOut: true },
+  ]);
+  for (const [name, key] of [["常规渠道", "sk-fake-1"], ["第二个渠道", "sk-fake-2"]]) await api("POST", "upstreams", { name, base_url: upstream, keys: key });
+  let sent = 0;
+  await Promise.all(Array.from({ length: 64 }, async () => {
+    while (sent < MASS_REQUESTS) {
+      sent++;
+      const response = await fetch(origin + "/v1/chat/completions", { method: "POST", headers: { authorization: "Bearer sk-fake-client", "content-type": "application/json" }, body: '{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}' });
+      await response.arrayBuffer();
+      if (!response.ok) throw new Error("造请求数据失败：" + response.status);
+    }
+  }));
+  const state = await api("GET", "state");
+  const channel = "channels/" + state.channels[0].id.toString(36).padStart(6, "0");
+  const request = "requests/" + (await api("GET", "requests?limit=1")).items[0].id;
+  const DETAILS = [channel, "channels/new", request];
+  const sweep = (language) => [
+    { label: language + "极端", widths: [380, 760, 1400, 2560], pages: [...MAIN, ...DETAILS], change: extreme },
+  ];
+  await all([
+    { label: "常规", widths: WIDTHS, pages: MAIN },
+    { label: "常规详情", widths: [380, 1400], pages: DETAILS },
+    ...sweep(""),
+    { label: "深色极端", widths: [380, 1400], pages: ["board", "requests", "channels", "settings"], change: extreme, dark: true },
+    { label: "海量", widths: [1400], pages: ["channels", "requests", "board", "models"], change: mass },
+    { label: "接口报错", widths: [1400], pages: MAIN, fail: true },
+    { label: "接口很慢", widths: [1400], pages: ["board", "requests", "channels"], delay: 4000 },
+  ]);
+  await api("PATCH", "config", { revision: (await api("GET", "state")).revision, set: { "/language": "en" } });
+  await all([{ label: "英文极端", widths: [760, 1180], pages: [...MAIN, channel], change: extreme }]);
+
+  // 总览图：同一页的截图排成网格，再截一张整图。
+  const { targetId } = await browser.send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await browser.send("Target.attachToTarget", { targetId, flatten: true });
+  const sheets = [];
+  await browser.send("Page.enable", {}, sessionId);
+  await browser.send("Emulation.setDeviceMetricsOverride", { width: 1940, height: 900, deviceScaleFactor: 1, mobile: false }, sessionId);
+  for (const [page, list] of shots) {
+    const html = join(work, page + ".html");
+    writeFileSync(html, '<meta charset="utf-8"><body style="margin:0;display:flex;flex-wrap:wrap;gap:4px;background:#888;font:12px sans-serif">' + list.map((shot) => '<figure style="margin:0;width:480px;background:#fff">' + basename(shot) + '<img style="width:480px;display:block" src="' + pathToFileURL(shot) + '"></figure>').join(""));
+    await browser.send("Page.navigate", { url: pathToFileURL(html).href }, sessionId);
+    while (!(await browser.send("Runtime.evaluate", { expression: "location.href.endsWith('.html') && document.readyState === 'complete'", returnByValue: true }, sessionId)).result.value) await sleep(50);
+    const { cssContentSize } = await browser.send("Page.getLayoutMetrics", {}, sessionId);
+    const sheet = join(out, "总览-" + page + ".png");
+    writeFileSync(sheet, Buffer.from((await browser.send("Page.captureScreenshot", { captureBeyondViewport: true, clip: { x: 0, y: 0, width: 1940, height: cssContentSize.height, scale: 1 } }, sessionId)).data, "base64"));
+    sheets.push(sheet);
+  }
+
+  writeFileSync(join(out, "problems.json"), JSON.stringify(found, null, 1));
+  // 同一处问题常在多个场景和宽度重复，打印时按内容合并。
+  const groups = new Map();
+  for (const one of found) {
+    const id = one.page.split("/")[0] + "，" + one.kind + "：" + one.what;
+    groups.set(id, [...(groups.get(id) ?? []), one]);
+  }
+  for (const [id, list] of groups) console.log(id + "｜" + list.length + " 处，场景 " + [...new Set(list.map((one) => one.scenario))].join("/") + "，宽 " + [...new Set(list.map((one) => one.width))].join("/") + "｜" + list[0].shot);
+  console.log("压力数字（只记录，不设上限）：");
+  console.table(numbers);
+  console.log("总览图：\n" + sheets.join("\n"));
+  console.log("共 " + found.length + " 处、" + groups.size + " 种问题，截图在 " + out);
+  process.exitCode = found.length ? 1 : 0;
+}
+
+try {
+  await main();
+} catch (error) {
+  console.error("跑不下去：" + (error.stack ?? error));
+  process.exitCode = 2;
+} finally {
+  try { await closeBrowser?.(); }
+  catch (error) { console.error("关浏览器失败：" + error.message); }
+  cleanup();
+}
+process.exit();

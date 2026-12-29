@@ -43,6 +43,14 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 - 没有单元测试的目标在清单里写 `test = false`、`bench = false`，往里加 `#[test]` 时编译会失败。
 - 产物里的 `elainahub.exe` 是开发版，旁边有 `portable.txt`，可用 `--keep` 留下来手动验收。
 
+界面压力测试（要本机有官方 Edge、Chrome 或 chrome-headless-shell，只用无头模式）：
+
+```sh
+node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目录]
+```
+
+程序目录里放 `build` 产物，`ui` 产物直接下载到同一层（得到 `ui/index.html`）。没问题退出 0，有问题退出 1，环境不对退出 2。截图和按页面拼的 `总览-*.png` 默认在 `tmp/test-ui`。平时开发用 `--only`，`dev` 合进 main 前跑全部。CI 上不跑。托盘面板是原生窗口，测不到。
+
 ## 现在哪里都不查的
 
 格式、clippy、一个插件都不带的编译、托盘和面板、安装包的安装和升级。外部插件 DLL（`sample` 除外）要到打标签时才编，发布版主程序在打标签或手动带 `test_build` 时编。
