@@ -245,7 +245,8 @@ impl Links {
             Ok(path) => {
                 let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
                 let link = format!("{}/images/{name}", self.base);
-                if self.local { format!("{path}\n{link}") } else { link }
+                // 前后留换行：`claude -p` 把相邻的正文块直接拼在一起。
+                if self.local { format!("\n{path}\n{link}\n") } else { format!("\n{link}\n") }
             }
             Err(why) => {
                 self.host.note(2, &why);

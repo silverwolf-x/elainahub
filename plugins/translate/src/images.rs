@@ -7,7 +7,7 @@ use crate::signature;
 
 /// 整块正是我们写的链接（前面可以有一行路径）时返回文件名。别的文字不动。
 fn linked(text: &str) -> Option<&str> {
-    let mut lines = text.lines();
+    let mut lines = text.trim().lines();
     let (first, second) = (lines.next()?, lines.next());
     let link = second.unwrap_or(first);
     let (base, name) = link.rsplit_once('/')?;
