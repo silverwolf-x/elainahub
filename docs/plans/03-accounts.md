@@ -37,7 +37,7 @@ pub struct Account {               // Arc，按 id 存在 accounts::Pool
 | 依赖 / 行数（估） | 0 | 0 / 计划无账号池 | 0 / 300 |
 
 ## 状态与额度
-额度来自响应头（卡 56），重启后空着，等第一个响应。登录账号可点「刷新额度」查官方用量接口：Codex `GET chatgpt.com/backend-api/wham/usage`，Claude `GET api.anthropic.com/api/oauth/usage`（出处 pansy `subscription/codex.rs:713`、cc-switch `services/subscription.rs:480-640`，均 MIT）。两个接口没有公开文档，随时可能变。刷新后仍回 401 的账号按 R31 冷却，其他查询失败只显示原因。
+额度来自响应头（卡 56），重启后空着，等第一个响应。登录账号可点「刷新额度」查官方用量接口：Codex `GET chatgpt.com/backend-api/wham/usage`，Claude `GET api.anthropic.com/api/oauth/usage`（出处 pansy `subscription/codex.rs:713`、cc-switch `services/subscription.rs:480-640`，均 MIT）。两个接口没有公开文档，随时可能变。刷新后仍回 401 或 400、403 正文明示密钥失效的账号按 R31 冷却，其他查询失败只显示原因。
 
 ## 测试一个账号
 登录账号：需要时刷新令牌，再查用量接口，不耗额度。API 密钥：先取模型列表，仍无法判断才发一个最小请求，按钮旁写明会计费。

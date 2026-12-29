@@ -44,7 +44,7 @@ const RECENT: usize = 13;
 const WINDOWS: usize = 8;
 /// 令牌剩不到这么久，请求就等它刷新。
 const MARGIN_MS: i64 = 60_000;
-/// 连续几次 401 就停用。
+/// 连续几次被判为密钥失效就停用。
 const MAX_REFUSED: u32 = 3;
 
 pub(crate) enum KeyCheck {
@@ -313,7 +313,7 @@ struct State {
     stopped_as: Option<(Cause, i64)>,
     /// 已经存盘的停用记录的键，撤销时按它删。
     stopped_row: Option<String>,
-    /// 连续几次 401，以及不再接受更早在途失败的时间。
+    /// 连续几次 R31，以及不再接受更早在途失败的时间。
     refused: u32,
     refused_ms: i64,
     token: refresh::Token,
@@ -1087,7 +1087,7 @@ impl Pool {
             let started_ms = now_ms();
             let result = oauth::usage(&client, a.kind, headers).await;
             let known = auth.credential().is_some();
-            if known && matches!(&result, Ok(_) | Err((200, _))) {
+            if known && matches!(&result, Ok(_) | Err((200, ..))) {
                 self.0.revive(a);
             }
             match result {
@@ -1098,8 +1098,8 @@ impl Pool {
                     }
                     return Ok(());
                 }
-                Err((401, why)) if known => {
-                    let why = if renewed {
+                Err((status, true, why)) if known => {
+                    let why = if renewed || status != 401 {
                         why
                     } else {
                         match self.renew(a, auth.version).await {
@@ -1113,7 +1113,7 @@ impl Pool {
                     self.refused(a, started_ms);
                     return Err(why);
                 }
-                Err((_, why)) => return Err(why),
+                Err((_, _, why)) => return Err(why),
             }
         }
     }
@@ -1153,7 +1153,7 @@ impl Pool {
             let started_ms = now_ms();
             let asked = discover::ask(&payer, &client, to, ("hi", 1), None, system.as_ref(), &apply).await;
             let reply = asked.sent.map_err(|f| f.message)?;
-            if reply.status == 401 {
+            if rules::bad_key(reply.status, &reply.body) {
                 if credential.is_none() {
                     return Err(Said::new("detect.http").with("status", reply.status));
                 }
@@ -1287,7 +1287,7 @@ impl Pool {
         }
     }
 
-    /// 手动测试的回答和真实请求记同一份账号状态。只记成功和账号本身的错（401、402、403、429）：
+    /// 手动测试的回答和真实请求记同一份账号状态。只记成功和账号本身的错（R31、402、403、429）：
     /// 别的错可能只是测试请求的写法上游不收，不能因此冷却好账号。`started_ms` 见 [`Self::punish`]。
     pub(crate) fn tested(&self, a: &Account, prefix: &str, model: &str, reply: &discover::Reply, started_ms: i64) {
         let gate = self.gate(a.channel, &prefix.into());
@@ -1295,7 +1295,7 @@ impl Pool {
         if reply.ok() {
             self.0.revive(a);
             self.succeed(a, &gate, &job, &reply.headers);
-        } else if matches!(reply.status, 401 | 402 | 403 | 429) {
+        } else if matches!(reply.status, 400..=403 | 429) {
             let decision = rules::classify(&rules::Seen {
                 status: reply.status,
                 headers: &reply.headers,
@@ -1310,7 +1310,9 @@ impl Pool {
                 remote: false,
                 sealed: false,
             });
-            self.punish(a, &gate, &job, &decision, started_ms);
+            if reply.status != 400 || decision.rule == 31 {
+                self.punish(a, &gate, &job, &decision, started_ms);
+            }
         }
     }
 
@@ -1318,7 +1320,7 @@ impl Pool {
     fn refused(&self, a: &Account, started_ms: i64) {
         let now_ms = now_ms();
         let mut s = a.state();
-        // 同时在途的一批 401 只算一次。
+        // 同时在途的一批 R31 只算一次。
         if started_ms < s.refused_ms {
             return;
         }
@@ -1329,7 +1331,7 @@ impl Pool {
         let stop = s.refused >= MAX_REFUSED && s.stopped.is_none();
         a.cooling.punish(Key { login: 0, model: "", op: ANY_OP }, 31, None, started_ms, now_ms);
         if stop {
-            let why = Said::new("login.refused_often").with("n", MAX_REFUSED);
+            let why = Said::new("login.key_invalid");
             a.stop_locked(&mut s, AuthError::NeedsLogin(why), Cause::Refused, now_ms);
         }
         drop(s);

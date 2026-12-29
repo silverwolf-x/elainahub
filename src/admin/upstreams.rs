@@ -257,7 +257,7 @@ pub(super) async fn spend(app: &App, id: u32) -> Outcome {
     Ok(json!(found))
 }
 
-/// 重新探测。失败时保留旧端点，明确的 401 记在被测账号上。
+/// 重新探测。失败时保留旧端点，明确的密钥失效记在被测账号上。
 pub(super) async fn rediscover(app: &Arc<App>, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;

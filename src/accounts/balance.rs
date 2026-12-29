@@ -265,13 +265,12 @@ pub(crate) async fn left(client: &HttpClient, base: &str, key: &str, last: &str)
             .await
         {
             Err(failure) => (1, Said::new("balance.unreachable").with("why", failure.message)),
-            Ok(reply) if matches!(reply.status, 401 | 403) => {
-                if reply.status == 401 {
-                    denied += 1;
-                    rejected |= !kind.host.is_empty() || kind.id == last;
-                }
-                (3, Said::new("balance.denied").with("status", reply.status))
+            Ok(reply) if crate::routing::rules::bad_key(reply.status, &reply.body) => {
+                denied += 1;
+                rejected |= reply.status != 401 || !kind.host.is_empty() || kind.id == last;
+                (4, Said::new("balance.denied").with("status", reply.status))
             }
+            Ok(reply) if reply.status == 403 => (3, Said::new("balance.denied").with("status", reply.status)),
             // 404 和网页是没有这个接口；别的错照实说。
             Ok(reply) if matches!(reply.status, 404 | 405) || (reply.status < 400 && !reply.ok()) => continue,
             Ok(reply) if !reply.ok() => {

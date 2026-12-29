@@ -113,7 +113,7 @@ pub static RULES: &[Rule] = rules! {
     35 None         RefreshOnce None, |f| {
         f.seen.status == 401 && !f.seen.renewed && matches!(f.seen.kind, AccountKind::Codex | AccountKind::Claude)
     };
-    31 Account      Candidate   cool(300, 3600, 1), |f| f.seen.status == 401;
+    31 Account      Candidate   cool(300, 3600, 1), |f| f.bad_key();
     32 Endpoint     Endpoint    cool(60, 600, 1), |f| f.blocked();
     33 Route        Route       cool(1800, 21600, 1), |f| {
         matches!(f.seen.status, 400 | 403 | 451) && f.says(REGION)
@@ -210,17 +210,47 @@ fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
+fn fields(json: Option<&Value>, body: &[u8]) -> (Vec<String>, String) {
+    let Some(json) = json else { return (Vec::new(), String::from_utf8_lossy(body).to_lowercase()) };
+    let codes = strings(json, &CODES).map(str::to_lowercase).collect();
+    let text = strings(json, &MESSAGES).next().or_else(|| json.as_str()).unwrap_or_default().to_lowercase();
+    (codes, text)
+}
+
+fn invalid_key(json: Option<&Value>, codes: &[String], text: &str) -> bool {
+    let code = |s: &str| matches!(s, "invalid_api_key" | "api_key_invalid" | "authentication_error");
+    let says = |s: &str| ["api key not valid", "invalid api key", "incorrect api key", "无效的令牌"]
+        .iter().any(|p| s.contains(p));
+    codes.iter().any(|c| code(c) || says(c))
+        || says(text)
+        || text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(code)
+        || json.and_then(|v| v.pointer("/error/details")).and_then(Value::as_array).is_some_and(|details| {
+            details.iter().any(|d| d.get("reason").and_then(Value::as_str) == Some("API_KEY_INVALID"))
+        })
+}
+
+fn rejected(status: u16, explicit: impl FnOnce() -> bool) -> bool {
+    status == 401 || matches!(status, 400 | 403) && explicit()
+}
+
+/// 额度查询和渠道检测也只认 R31 的状态和错误字段。
+pub(crate) fn bad_key(status: u16, body: &[u8]) -> bool {
+    rejected(status, || {
+        let json = parse(body);
+        let (codes, text) = fields(json.as_ref(), body);
+        invalid_key(json.as_ref(), &codes, &text)
+    })
+}
+
 impl<'a> Facts<'a> {
     fn new(seen: &'a Seen<'a>) -> Facts<'a> {
         let json = if seen.lost.is_some() { None } else { parse(seen.body) };
-        let (codes, text) = match &json {
-            Some(json) => (
-                strings(json, &CODES).map(str::to_lowercase).collect(),
-                strings(json, &MESSAGES).next().unwrap_or_default().to_lowercase(),
-            ),
-            None => (Vec::new(), String::from_utf8_lossy(seen.body).to_lowercase()),
-        };
+        let (codes, text) = fields(json.as_ref(), seen.body);
         Facts { seen, json, codes, text }
+    }
+
+    fn bad_key(&self) -> bool {
+        rejected(self.seen.status, || invalid_key(self.json.as_ref(), &self.codes, &self.text))
     }
 
     fn lost(&self, lost: Lost) -> bool {
@@ -441,6 +471,9 @@ pub fn rule(id: u8) -> Option<&'static Rule> {
 
 /// 给人看的说明，句子在语言文件的 `[rule]` 下。
 pub fn describe(id: u8) -> Said {
+    if id == 31 {
+        return Said::new("login.key_invalid");
+    }
     Said::rule(rule(id).map_or(99, |r| r.id))
 }
 
