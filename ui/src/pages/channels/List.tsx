@@ -21,25 +21,31 @@ const SPAN = {
   mid: { accounts: 60, gauge: 56, gap: 10, money: 66, today: 60, recent: 70, space: 12 },
   slim: { accounts: 56, gauge: 56, gap: 10, money: 64, today: 58, recent: 0, space: 12 },
 };
-/** 窗口多宽用哪份；card 是一行放不下，改画卡片。 */
+/** 窗口多宽用哪份，card 是画卡片。渠道列表看 stacked，它放不下时更早换。 */
 const size = computed(() => { const width = windowSize().width; return width < 1180 ? "card" as const : width < 1400 ? "slim" as const : width < 1700 ? "mid" as const : "wide" as const; });
 export const cards = () => size() === "card";
 export const span = () => SPAN[size() as keyof typeof SPAN] ?? SPAN.slim;
 const narrow = () => windowSize().width < 760;
 export const TOOLS = 90;
 /** 账号列里有分组时要写“58/62 分组”和倍率。 */
-const countWidth = () => (sites().length ? Math.max(span().accounts, size() === "slim" ? 112 : 160) : span().accounts);
+const countWidth = () => (sites().length ? Math.max(span().accounts, span().recent ? 160 : 112) : span().accounts);
 /** 一段占第几到第几位。 */
 const range = (seg: Seg) => (seg.list.length > 1 ? `${seg.from + 1}–${seg.from + seg.list.length}` : seg.list.length ? String(seg.from + 1) : "");
 const numberWidth = computed(() => Math.max(20, ...segs().map((seg) => Math.ceil(textWidth(range(seg)) * 0.86) + 2)));
 /** 名称列至少留这么宽，再窄就认不出是哪个渠道。 */
 const NAME = 170;
-/** 全部渠道里出现过的额度窗口，一到三列：表格的宽（页面减去边框 2 和行两头 32）先给名称列和别的列，剩下够几列放几列，其余在详情里看。 */
-const labels = computed(() => {
-  const { gauge, gap, money, today, recent, space } = span();
+/** 表格的宽（页面减去边框 2 和行两头 32）先给名称列、接口和别的列，剩下多少。 */
+const spare = computed(() => {
+  const { money, today, recent, space } = span();
   const others = [16, 16, numberWidth(), NAME, FACES_WIDTH, countWidth(), money, today, recent, TOOLS].filter(Boolean);
-  const room = pageWidth() - 34 - others.reduce((sum, one) => sum + one + space, 0);
-  return windowsOf(channels().flatMap((one) => one.accounts)).slice(0, Math.max(1, Math.min(3, Math.floor((room + gap) / (gauge + gap)))));
+  return pageWidth() - 34 - others.reduce((sum, one) => sum + one + space, -space);
+});
+/** 没有额度列也放不下，就改画卡片。 */
+const stacked = () => cards() || spare() < 0;
+/** 全部渠道里出现过的额度窗口：剩下的宽够几列放几列，最多三列，其余在详情里看。 */
+const labels = computed(() => {
+  const { gauge, gap, space } = span();
+  return windowsOf(channels().flatMap((one) => one.accounts)).slice(0, Math.max(0, Math.min(3, Math.floor((spare() - space + gap) / (gauge + gap)))));
 }, { equals: (a, b) => a.join() === b.join() });
 const gauges = () => labels().length * (span().gauge + span().gap) - span().gap;
 
@@ -211,12 +217,12 @@ export const siteMenu = (site: Site, part?: Seg, gone?: () => void): (MenuOption
 export const testSite = (site: Site) => run(`test${site.id}`, () => testAll(groupsIn(site.id).filter((one) => one.enabled).map((channel) => ({ channel }))));
 
 const usageOf = (id: number) => today().channel.get(String(id));
-/** 名字下面一行：先是小标记，剩下的地方放地址。放不下先收地址，再把标记的字收成省略号。 */
+/** 名字下面一行：先是小标记，剩下的地方放地址。放不下先收地址，再把标记的字收成省略号；不是宽屏时第二个标记起只画图标。 */
 function Notes(props: { channel: Channel }) {
   const url = () => host(props.channel.base_url) || t("channels.official_url");
   return (
     <View class="h-4 min-w-0 flex-row items-center gap-2 overflow-hidden">
-      <Each of={marksOf(props.channel)} key={(one) => one.key}>{(one, at) => <Mini icon={one().icon} tone={one().tone} text={at() && size() === "slim" ? "" : one().text} tip={one().tip} shrink />}</Each>
+      <Each of={marksOf(props.channel)} key={(one) => one.key}>{(one, at) => <Mini icon={one().icon} tone={one().tone} text={at() && size() !== "wide" ? "" : one().text} tip={one().tip} shrink />}</Each>
       <View class="min-w-0 shrink-1000 flex-row"><Label size="xs" tone="muted" text={url()} tip={url()} /></View>
     </View>
   );
@@ -298,6 +304,9 @@ function GroupState(props: { channel: Channel }) {
   return <View class="min-w-0 gap-0.5"><StateMark shrink text={look().text} icon={look().icon} tone={look().tone} tip={look().note || undefined} /><Label size="xs" tone="muted" text={t("channels.ratio_of", { ratio: ratio() })} /></View>;
 }
 
+/** 卡片里的接口和今天的费用。一行放不下时接口单独一行，费用换到下面靠右。 */
+const Front = (props: { list: Channel[]; today: JSX.Element }) => <View class="flex-row flex-wrap items-center gap-x-4 gap-y-1 pl-13"><Protocols list={channelFaces(props.list)} /><View class="min-w-16 grow items-end">{props.today}</View></View>;
+
 /** 不是站点的渠道，或者从站点里拆出来的一个分组。 */
 function ChannelRow(props: { id: number }) {
   let last = byId().get(props.id)!;
@@ -320,7 +329,7 @@ function ChannelRow(props: { id: number }) {
   return (
     <Movable row={`c${props.id}`} name={name()} label={`${at()} ${name()}`} onPress={() => go("channels", String(props.id))}>
       {(grip) => (
-        <If when={cards()} else={
+        <If when={stacked()} else={
           <Cells class={`h-13 ${FOCUS} ${paint(picked().has(props.id))}`} lead={<>{pickBox(one)}{grip()}</>} n={String(at())} dim={off()}
             name={<><BrandLead names={brands()} /><View class="min-w-0 flex-1 gap-0.5">{title()}{note()}</View></>}
             api={<Protocols list={channelFaces([one()])} />}
@@ -333,7 +342,7 @@ function ChannelRow(props: { id: number }) {
               <View class={`min-w-0 flex-1 gap-0.5 ${off() ? DIM : ""}`}>{title()}{note()}</View>
               <Tools channel={one()} />
             </View>
-            <View class="flex-row items-center justify-between gap-4 pl-13"><Protocols list={channelFaces([one()])} />{spentOn(props.id)}</View>
+            <Front list={[one()]} today={spentOn(props.id)} />
             <If when={one().accounts.length}>
               <View class="flex-row items-end gap-4 pl-13">
                 <View class={group() ? "" : "w-16"}>{count()}</View>
@@ -381,7 +390,6 @@ function SiteRow(props: { row: string }) {
   const every = () => ids().length > 0 && ids().every((id) => picked().has(id));
   const pickAll = () => { const on = !every(); picked.update((set) => { const next = new Set(set); for (const id of ids()) if (on) next.add(id); else next.delete(id); return next; }); };
   const box = () => <Checkbox disabled={!ids().length} label={t("common.select_name", { name: site().name })} on={every()} some={!every() && ids().some((id) => picked().has(id))} onChange={pickAll} />;
-  const faces = () => <Protocols list={channelFaces(part().list)} />;
   const lead = () => <Brand name={siteBrand(site().kind)} />;
   const title = () => <><View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View><View class="h-4 flex-row items-center"><Label size="xs" tone="muted" text={under(part())} tip={under(part())} /></View></>;
   const purse = () => (part().main ? (sharedBalance(site().id) ?? []) : []);
@@ -396,14 +404,14 @@ function SiteRow(props: { row: string }) {
   return (
     <Movable row={props.row} name={site().name} label={`${range(part())} ${site().name}`} onPress={() => go("channels", String(site().id))}>
       {(grip) => (
-        <If when={cards()} else={
+        <If when={stacked()} else={
           <Cells class={`h-13 ${FOCUS} ${paint(every())}`} lead={<>{box()}{grip()}</>} n={range(part())} dim={!site().enabled}
-            name={<>{lead()}<View class="min-w-0 flex-1 gap-0.5">{title()}</View></>} api={faces()} count={<Groups part={part()} />} accounts={part().list.flatMap((one) => one.accounts)}
+            name={<>{lead()}<View class="min-w-0 flex-1 gap-0.5">{title()}</View></>} api={<Protocols list={channelFaces(part().list)} />} count={<Groups part={part()} />} accounts={part().list.flatMap((one) => one.accounts)}
             money={<If when={purse().length}><Left accounts={purse()} /></If>} today={<Today usd={used().usd} n={used().n} />} recent={<Recent list={recentIn(new Set(part().list.map((one) => one.id)))} />} tools={tools()} />
         }>
           <View class={`gap-2 border-b border-line py-3 pl-3 pr-3 ${FOCUS} ${paint(every())}`}>
             <View class="flex-row items-center gap-2">{box()}{grip()}{lead()}<View class={`min-w-0 flex-1 gap-0.5 ${site().enabled ? "" : DIM}`}>{title()}</View>{tools()}</View>
-            <View class="flex-row items-center justify-between gap-4 pl-13">{faces()}<Today usd={used().usd} n={used().n} /></View>
+            <Front list={part().list} today={<Today usd={used().usd} n={used().n} />} />
             <View class="flex-row items-end justify-between gap-4 pl-13"><Groups part={part()} /><If when={purse().length}><Left accounts={purse()} /></If></View>
           </View>
         </If>
@@ -422,14 +430,14 @@ function GroupRow(props: { id: number }) {
   return (
     <Movable row={`g${props.id}`} name={name()} label={`${at()} ${name()}`} onPress={() => go("channels", String(props.id))}>
       {(grip) => (
-        <If when={cards()} else={
+        <If when={stacked()} else={
           <Cells class={`h-11 ${FOCUS} ${paint(picked().has(props.id), "bg-background")}`} lead={<>{pickBox(one)}{grip()}</>} n={at()} dim={off()} name={<View class="min-w-0 flex-1 flex-row items-center gap-2 pl-4">{title()}</View>}
             api={<Protocols list={channelFaces([one()])} />} count={<GroupState channel={one()} />} accounts={one().accounts} money={<If when={sharingSite(props.id) === undefined}><Left accounts={one().accounts} /></If>} today={spentOn(props.id)}
             recent={<Recent list={recentOf(one())} query={{ channel: String(props.id) }} />} tools={<Tools channel={one()} />} />
         }>
           <View class={`gap-1 border-b border-line py-2 pl-3 pr-3 ${FOCUS} ${paint(picked().has(props.id), "bg-background")}`}>
             <View class="flex-row items-center gap-2">{pickBox(one)}{grip()}<View class={`min-w-0 flex-1 flex-row items-center gap-2 ${off() ? DIM : ""}`}>{title()}</View><Tools channel={one()} /></View>
-            <View class="flex-row items-center justify-between gap-4 pl-13"><Protocols list={channelFaces([one()])} />{spentOn(props.id)}</View>
+            <Front list={[one()]} today={spentOn(props.id)} />
             <View class="flex-row pl-13"><GroupState channel={one()} /></View>
           </View>
         </If>
@@ -467,11 +475,11 @@ function AccountRow(props: { id: number }) {
   const name = () => (
     <View class={`min-w-0 flex-1 flex-row items-center gap-1.5 ${one().enabled ? "" : DIM}`}>
       <Jump label={see()} query={{ account: String(props.id) }}><Label text={T.accountName(one())} tip={see()} /></Jump><PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} />
-      <If when={!cards() && one().plan}><Pill text={one().plan} /></If>
+      <If when={!stacked() && one().plan}><Pill text={one().plan} /></If>
     </View>
   );
   return (
-    <If when={cards()} else={
+    <If when={stacked()} else={
       <Cells class="h-11 bg-background" lead={<><View class="w-4" /><View class="w-4" /></>} n="" name={<View class="min-w-0 flex-1 flex-row pl-6.5">{name()}</View>}
         api={<StateMini account={one()} />} count={<View class="items-start"><Mini icon="priority" text={String(one().priority)} tip={t("channels.priority_help")} /></View>} accounts={[one()]}
         money={<Left accounts={[one()]} />} today={spentOn(found().channel.id, props.id)} recent={<Recent list={one().recent} query={{ account: String(props.id) }} />} tools={act()} />
@@ -492,9 +500,9 @@ function Head() {
   const pickAll = () => picked.set(every() ? new Set() : new Set(visible().map((one) => one.id)));
   const word = (text: string) => <Text class="text-xs text-muted-foreground">{text}</Text>;
   return (
-    <View class="h-9 shrink-0 flex-row items-center border-b border-border bg-head px-4" style={{ gap: cards() ? 12 : span().space }}>
+    <View class="h-9 shrink-0 flex-row items-center border-b border-border bg-head px-4" style={{ gap: stacked() ? 12 : span().space }}>
       <Checkbox label={t("common.select_every")} on={every()} some={!every() && picked().size > 0} onChange={pickAll} />
-      <If when={!cards()} else={word(t("common.select_every"))}>
+      <If when={!stacked()} else={word(t("common.select_every"))}>
         <View class="w-4" /><Text class="text-right text-xs text-muted-foreground" style={{ width: numberWidth() }}>#</Text>
         <View class="pl-6.5" style={nameCell()}>{word(t("common.channel"))}</View>
         <View style={share(FACES_WIDTH, 0)}>{word(t("common.api"))}</View>
@@ -654,7 +662,7 @@ export function ChannelList() {
           </If>
         }>
           <Head />
-          <Rows {...keys.list} each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 96 : 52} accessibilityLabel={t("common.channel")} class="min-h-0 flex-1" contentClass={picked().size ? "pb-18" : ""}>
+          <Rows {...keys.list} each={rows()} keyExtractor={(row) => row} estimatedItemSize={stacked() ? 96 : 52} accessibilityLabel={t("common.channel")} class="min-h-0 flex-1" contentClass={picked().size ? "pb-18" : ""}>
             {(row) => <Row row={row()} />}
           </Rows>
         </If>

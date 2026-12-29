@@ -4,15 +4,15 @@ import { Button as Base, Toggle } from "nsh/base";
 import { BRANDS } from "./brands";
 import { BrandMark, type BrandName, Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
-import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, type Tone } from "./tokens";
+import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, type Tone, widthOf } from "./tokens";
 
 export interface PillSpec { text: string; tone?: PillTone; tip?: string }
 
-/** 药丸，全站只有这一种，只表示类别。状态用 StateMark，数量用图标加数字。按内容定宽，slot 是占一个固定宽的位置。label 给读屏念，代替字。 */
-export function Pill(props: PillSpec & { slot?: boolean; label?: string }) {
+/** 药丸，全站只有这一种，只表示类别。状态用 StateMark，数量用图标加数字。按内容定宽，slot 是至少占这么宽、字居中。label 给读屏念，代替字。 */
+export function Pill(props: PillSpec & { slot?: number; label?: string }) {
   const look = () => PILL[props.tone ?? "default"];
   return (
-    <View testID="pill" role={props.label ? "image" : undefined} accessibilityLabel={props.label} tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center self-start ${props.slot ? SIZE.pillSlot : ""} ${SIZE.pill} ${look().box}`}>
+    <View testID="pill" role={props.label ? "image" : undefined} accessibilityLabel={props.label} tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center justify-center self-start ${SIZE.pill} ${look().box}`} style={{ minWidth: props.slot }}>
       <Text class={`truncate text-xs ${look().text}`}>{props.text}</Text>
     </View>
   );
@@ -53,15 +53,19 @@ export function StateMark(props: { text: string; icon: IconName; tone: Tone; tip
 
 export type Protocol = "chat" | "responses" | "messages" | "gemini";
 type Named = PillSpec & { tip: string };
-/** 接口名只有这一种写法：药丸写短名，提示里是全名。颜色是提出方的主题色，先后也按这里。 */
+/** 接口名只有这一种写法，都写全名。颜色是提出方的主题色，先后也按这里。 */
 const PROTOCOL: Record<Protocol, Named> = {
   chat: { text: "Chat", tone: "openai", tip: "Chat Completions" },
-  responses: { text: "Resp", tone: "openai", tip: "Responses" },
-  messages: { text: "Msg", tone: "anthropic", tip: "Messages" },
-  gemini: { text: "Gem", tone: "google", tip: "Gemini" },
+  responses: { text: "Responses", tone: "openai", tip: "Responses" },
+  messages: { text: "Messages", tone: "anthropic", tip: "Messages" },
+  gemini: { text: "Gemini", tone: "google", tip: "Gemini" },
 };
 export const PROTOCOLS = Object.keys(PROTOCOL) as Protocol[];
 export const protocolPill = (id: Protocol): Named => PROTOCOL[id] ?? { text: id, tip: id };
+/** 每种接口的药丸固定多宽：名字的宽加左右空 14。 */
+const SLOT = Object.fromEntries(PROTOCOLS.map((id) => [id, widthOf(PROTOCOL[id].text, 12) + 14])) as Record<Protocol, number>;
+/** Protocols 占多宽：四个药丸，间隔 4，减去向外挂出的 7。 */
+export const FACES_WIDTH = PROTOCOLS.reduce((sum, id) => sum + SLOT[id] + 4, -4 - 7);
 
 /** 一排药丸，向外挂出去，让第一个药丸的字和上下的字对齐。wrap 是占满一行、放不下时换行，只给高度不限的地方。 */
 export function Pills(props: { list: PillSpec[]; label?: string; wrap?: boolean }) {
@@ -77,7 +81,7 @@ export interface Face { id: Protocol; on: boolean; ws: boolean; note: string }
 export function FacePill(props: { face: Face }) {
   const name = () => protocolPill(props.face.id);
   const says = () => `${name().tip} · ${props.face.note}`;
-  return <Pill slot text={name().text} tone={!props.face.on ? "default" : props.face.ws ? "openaiStrong" : name().tone} tip={says()} label={says()} />;
+  return <Pill slot={SLOT[props.face.id]} text={name().text} tone={!props.face.on ? "default" : props.face.ws ? "openaiStrong" : name().tone} tip={says()} label={says()} />;
 }
 /** 渠道有哪几种接口，全站只有这一种画法：四个位置固定，上下行对齐。 */
 export const Protocols = (props: { list: Face[] }) => (

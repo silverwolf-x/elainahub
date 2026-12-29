@@ -79,7 +79,7 @@
 
 ### 5. WebSocket
 
-- 渠道列表和渠道详情固定画 Chat、Resp、Msg、Gem 四个药丸，Responses 开了 WebSocket 时 Resp 的颜色更深，不另写"WS"。渠道详情的开关写"WS"两个字。
+- 渠道列表和渠道详情固定画 Chat、Responses、Messages、Gemini 四个药丸，Responses 开了 WebSocket 时颜色更深，不另写"WS"。渠道详情的开关写"WS"两个字。
 - 网关只在往上游发时用 WebSocket，客户端到网关这一段没有，所以请求页的 WS 指上游，悬停提示写明。
 
 ### 6. 文案

@@ -27,7 +27,7 @@ export function FacesDialog(props: { channel: Channel; open: boolean; onClose: (
         {(face) => { const id = () => face().id; return (
           <View class="gap-1.5">
             <View class="flex-row flex-wrap items-center gap-2">
-              <View class="min-w-40 flex-1 flex-row items-center gap-2"><FacePill face={face()} /><StateMark {...faceLook(at(id()))} tip={say(at(id())?.reason) || undefined} /></View>
+              <View class="min-w-48 flex-1 flex-row items-center gap-2"><FacePill face={face()} /><StateMark {...faceLook(at(id()))} tip={say(at(id())?.reason) || undefined} /></View>
               <Segmented label={protocolPill(id()).tip} value={mode(id())} options={[{ value: "auto", text: t("channels.face_auto") }, { value: "off", text: t("channels.face_close") }, { value: "manual", text: t("channels.face_write") }]} onChange={(next) => choose(id(), next)} />
             </View>
             <If when={mode(id()) === "manual"} else={<If when={at(id())?.status === "yes"}><Label size="xs" mono tone="muted" text={at(id())!.prefix} tip={at(id())!.prefix} /></If>}>

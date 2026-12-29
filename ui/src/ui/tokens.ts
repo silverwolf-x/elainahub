@@ -40,8 +40,6 @@ export type PillTone = keyof typeof PILL;
 /** 尺寸表。每种东西只有这一份，控件里不另写高度、圆角、左右空。 */
 export const SIZE = {
   pill: "h-4.5 rounded-full px-1.75",
-  /** 接口药丸一个位置的宽，和 FACES_WIDTH 一起改。 */
-  pillSlot: "w-10.5 justify-center",
   /** 药丸向外挂出的距离，等于它的左右空。 */
   pillHangStart: "-ml-1.75",
   pillHangEnd: "-mr-1.75",
@@ -55,8 +53,6 @@ export const SIZE = {
   cardTitle: "min-h-11 px-4 py-1 gap-2",
 };
 
-/** 四个接口药丸占多宽：每个 42，间隔 4，减去向外挂出的 7。 */
-export const FACES_WIDTH = 173;
 /** List 做的表里一列的宽度，和 DataTable 一个分法：width 是内容要多宽，多出来的按份数分，和宽度无关。表头和行都用它。给了 shrink 的列放不下时能缩。 */
 export const share = (width: number, grow = 1, shrink = 0) => ({ flexBasis: width, flexGrow: grow, flexShrink: shrink, minWidth: 0 });
 const pen = new OffscreenCanvas(1, 1).getContext("2d");

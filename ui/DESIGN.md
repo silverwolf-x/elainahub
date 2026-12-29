@@ -23,17 +23,17 @@
 4. 接口药丸用提出方的主题色，看颜色就知道是谁家的协议：Messages 用 anthropic，Chat 和 Responses 用 openai，Gemini 用 google。请求页的 WS 只属于 Responses，也用 openai。流式、非流式不归哪一家，都用灰。服务层级等要注意的用黄药丸，其余灰。写字不画图标。
    推理强度是一个量的高低，不是类别，所以只用一个紫色由浅到深；none 和认不出的用灰。
    所有药丸色按 OKLCH 取同一明度和彩度、只换色相，字和底的对比度不低于 5.2。颜色键：anthropic、openai、openai-strong、google、notice、effort-*。灰药丸的底是 secondary，要和行悬停的 accent、按下的 muted 分得开，只在 theme.json 改。
-5. 接口名只有一种写法，写在 protocolPill：药丸、筛选和排行写 Chat、Resp、Msg、Gem，全名只在悬停提示里。
-   渠道有哪几种接口只用 Protocols 画：渠道列表的每种行和卡片、渠道详情、站点分组、添加时的检测结果都是它。固定四个位置，先后不变，每个宽 42，上下行对齐。能用的亮自己的颜色；不支持、关掉、没测出来的是灰的，位置照样占着。
-   没有单独的 WS 药丸。Responses 开了 WebSocket，就把 Resp 换成同色相更深的 openai-strong。
-   悬停写全名、能不能用、WebSocket 已开启和原因，灰的也写；读屏念的是同一句，不只靠颜色。站点那一行有一个分组能用就亮，悬停写几个分组能用。
+5. 接口名只有一种写法，写在 protocolPill：各处都写全名 Chat、Responses、Messages、Gemini，不简写。Chat 的悬停提示写 Chat Completions。
+   渠道有哪几种接口只用 Protocols 画：渠道列表的每种行和卡片、渠道详情、站点分组、添加时的检测结果都是它。固定四个位置，先后不变，每个位置按自己的名字定宽，每行都一样，上下行对齐。四个总在，不截断、不收成 +N、不盖别的列，地方不够是别的让位。能用的亮自己的颜色；不支持、关掉、没测出来的是灰的，位置照样占着。
+   没有单独的 WS 药丸。Responses 开了 WebSocket，就把它换成同色相更深的 openai-strong。
+   悬停写名字、能不能用、WebSocket 已开启和原因，灰的也写；读屏念的是同一句，不只靠颜色。站点那一行有一个分组能用就亮，悬停写几个分组能用。
 6. 药丸带 testID="pill"。
 
 ## 控件
 
 Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、Pills、Protocols、FacePill、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Area、Spark、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
-- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），多分一份，放不下时也只有它缩；渠道列表先给它留 170，额度窗口按剩下的宽放一到三列。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
+- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），多分一份，放不下时也只有它缩；渠道列表先给它留 170，额度窗口按剩下的宽放零到三列，一列不放也不够就改画卡片。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表外面给高度：表头 36 加行数乘行高；窄屏是卡片，按卡片高算。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
 - Stats 的一格给 press 和 hint，整格就是按钮；格里的小角标点了只算点它自己。不另写“查看”。

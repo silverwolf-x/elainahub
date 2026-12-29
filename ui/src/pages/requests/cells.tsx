@@ -142,11 +142,11 @@ export const columns: Column<Row>[] = [
         </If>
       </View>
     ) },
-  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, width: 74, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
+  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, width: 64, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     // 发给上游的强度不一样时才写。
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pills list={[{ ...effortPill(sent()), tip: t("requests.effort_sent", { name: sent() }) }]} />}</If> },
-  { key: "protocol", get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, width: 64, pills: (row) => [protocolPill(row.protocol)],
+  { key: "protocol", get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, width: 74, pills: (row) => [protocolPill(row.protocol)],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).tip),
     second: (row) => (
       <If when={converted(row())}><Pills list={[{ ...protocolPill(row().upstream_protocol!), tip: t("requests.converted", { name: protocolPill(row().upstream_protocol!).tip }) }]} /></If>
