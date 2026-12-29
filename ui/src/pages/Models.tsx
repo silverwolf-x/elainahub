@@ -4,7 +4,7 @@ import { listen, type Held, type Official, say } from "../api";
 import { Jump } from "../shell/Jump";
 import { toRequests } from "../shell/routes";
 import * as T from "../text";
-import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, modelBrand, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
+import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, keepOffset, Label, Mini, modelBrand, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
 import { SIZE } from "../ui/tokens";
 import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, vendorName } from "./models/cells";
@@ -305,6 +305,7 @@ function Nothing() {
 }
 
 export function Models() {
+  const kept = keepOffset();
   void reload();
   void loadPrices();
   cleanup(listen((event) => { if (event === "open") void reload(); }));
@@ -317,7 +318,7 @@ export function Models() {
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         <If when={rows().length} else={<Nothing />}>
           <If when={listing() && shown().length}><Head /></If>
-          <List each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 62 : 40} accessibilityLabel={t("nav.models")} class="min-h-0 flex-1" contentClass={chosen().length ? "pb-18" : ""}>
+          <List {...kept} each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 62 : 40} accessibilityLabel={t("nav.models")} class="min-h-0 flex-1" contentClass={chosen().length ? "pb-18" : ""}>
             {(row) => { const kind = computed(() => row()[0] as keyof typeof ROWS); return <Each of={[kind()]} key={(one) => one}>{(one) => { const Line = ROWS[one()]; return <Line name={row().slice(1)} />; }}</Each>; }}
           </List>
         </If>

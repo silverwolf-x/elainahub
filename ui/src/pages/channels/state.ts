@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
 import { type Account, call, type Channel, configureServer, type Check, guard, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type Site, type UsageRow, usageSince, type Verdict, why } from "../../api";
 import { paced } from "../../pace";
-import { route } from "../../shell/routes";
+import { read as readAddress, stack } from "../../shell/routes";
 import { midnight } from "../../span";
 import { list } from "../../text";
 import { complain, toast } from "../../ui";
@@ -62,10 +62,11 @@ export const problem = signal("");
 let revision = 0;
 
 /** 地址里的第几个渠道：#/channels/3、#/channels/new/openai、#/channels/3/add。 */
-export const place = computed(() => {
-  const [first = "", second = ""] = route().page === "channels" ? route().args : [];
+export function placeOf([first = "", second = ""]: string[]) {
   return first === "new" ? { at: "new" as const, preset: second } : first ? { at: second === "add" ? "add" as const : "one" as const, id: Number(first) } : { at: "list" as const };
-});
+}
+/** 渠道的几页里最上面那一页。 */
+export const place = computed(() => placeOf(stack.routes().map((spot) => readAddress(spot())).filter((one) => one.page === "channels").at(-1)?.args ?? []));
 export const find = (id: number | undefined) => (id === undefined ? undefined : byId().get(id));
 
 const same = (a: unknown, b: unknown): boolean => {
@@ -272,14 +273,16 @@ export async function saveSite<K extends "name" | "enabled">(site: Site, name: K
 }
 
 // ---- 删除：马上真删，撤销时网关从备份里原样放回，先后、密钥和探测结果都还在
-function remove(channel: number | undefined, ids: number[], text: string, gone: Site[] = []) {
+function remove(channel: number | undefined, ids: number[], text: string, gone: Site[] = [], done?: () => void) {
   // 删站点时网关连它的分组一起删。
   const under = new Set(gone.flatMap((one) => Object.values(one.groups)));
   const paths = [...gone.map((one) => pointer("site", String(one.id))), ...ids.filter((id) => !under.has(id)).map((id) => (channel === undefined ? pointer("upstream", String(id)) : pointer("upstream", String(channel), "account", String(id))))];
   const set = Object.fromEntries(paths.map((path) => [path, null]));
   const keys = [...ids.map((id) => `${channel === undefined ? "c" : "a"}${id}`), ...gone.map((one) => `s${one.id}`)];
   const back = () => leaving.update((old) => { const next = new Set(old); keys.forEach((key) => next.delete(key)); return next; });
-  leaving.update((old) => new Set([...old, ...keys]));
+  const hide = () => leaving.update((old) => new Set([...old, ...keys]));
+  // 正看着的那个等真删掉了才走，删不掉就还在原页。
+  if (!done) hide();
   // 放回只加回删掉的这几个，不会盖掉后面的改动，不用核对。
   const undo = async () => {
     try {
@@ -291,17 +294,22 @@ function remove(channel: number | undefined, ids: number[], text: string, gone: 
     }
   };
   // 有一个删不掉就都不删，原因由 commit 说。
-  void commit(set, text, back, { look: async () => null, run: () => void undo() }).then(async (ok) => { if (ok) { await load(); back(); } });
+  void commit(set, text, back, { look: async () => null, run: () => void undo() }).then(async (ok) => {
+    if (!ok) return;
+    if (done) batch(() => { done(); hide(); });
+    await load();
+    back();
+  });
 }
 /** 刚建好又不要的渠道，马上删。 */
 export const discard = (id: number) => commit({ [pointer("upstream", String(id))]: null }, "", () => {});
-/** gone 是整个删掉的站点，它们的分组也在 list 里。 */
-export function removeChannels(list: Channel[], gone: Site[] = []) {
+/** gone 是整个删掉的站点，它们的分组也在 list 里。done 是删成以后做的事。 */
+export function removeChannels(list: Channel[], gone: Site[] = [], done?: () => void) {
   const under = new Set(gone.flatMap((one) => Object.values(one.groups)));
   const rest = list.filter((one) => !under.has(one.id));
   const text = rest.length + gone.length > 1 ? t("channels.deleted", { name: tally(rest.map((one) => one.id), gone.length) })
     : rest.length ? t("channels.deleted", { name: nameOf(rest[0]) }) : t("channels.site_deleted", { name: gone[0].name, n: list.length });
-  remove(undefined, list.map((one) => one.id), text, gone);
+  remove(undefined, list.map((one) => one.id), text, gone, done);
 }
 export const removeAccounts = (channel: number, list: { id: number; name: string }[]) => remove(channel, list.map((one) => one.id), list.length === 1 ? t("channels.deleted", { name: list[0].name }) : t("channels.deleted_accounts", { n: list.length }));
 

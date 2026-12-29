@@ -1,9 +1,10 @@
 import { t } from "nsh/i18n";
-import { Clipboard, signal, Text } from "nsh";
+import { Clipboard, signal, Text, type ViewRef } from "nsh";
 import { Button as Base } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
 import { why } from "../api";
+import { pressed } from "./opener";
 import { toast } from "./Toast";
 import { PRESS, RING, SIZE, type Tone } from "./tokens";
 
@@ -37,13 +38,15 @@ export interface ButtonProps {
 export function Button(props: ButtonProps) {
   const look = () => LOOK[props.variant ?? "secondary"];
   const small = () => props.size === "sm";
+  let me: ViewRef | undefined;
   return (
     <Base
+      ref={(ref: ViewRef) => (me = ref)}
       disabled={props.disabled || props.busy}
       busy={props.busy}
       accessibilityLabel={props.text}
       tooltip={tip(props.tip)}
-      onPress={() => props.onPress?.()}
+      onPress={() => pressed(me, props.onPress)}
       class={`${FRAME} ${small() ? SIZE.buttonSmall : SIZE.button} ${look().box} ${props.class ?? ""}`}
     >
       <If when={props.busy ? "spin" as const : props.icon}>{(name) => <Icon name={name()} size={small() ? "sm" : "md"} tone={look().tone} />}</If>
@@ -68,13 +71,15 @@ export interface IconButtonProps {
 /** 只有图标的方按钮。 */
 export function IconButton(props: IconButtonProps) {
   const look = () => LOOK[props.variant ?? "ghost"];
+  let me: ViewRef | undefined;
   return (
     <Base
+      ref={(ref: ViewRef) => (me = ref)}
       disabled={props.disabled || props.busy}
       busy={props.busy}
       accessibilityLabel={props.label}
       tooltip={tip(props.label)}
-      onPress={() => props.onPress?.()}
+      onPress={() => pressed(me, props.onPress)}
       class={`${FRAME} ${props.size === "md" ? SIZE.iconButton : SIZE.iconButtonSmall} ${look().box}`}
     >
       <Icon name={props.busy ? "spin" : props.icon} tone={props.tone ?? look().tone} />

@@ -4,8 +4,8 @@ export { Brand, BrandLead, BrandRest, Brands, brandTitle, Client, effortPill, ty
 export { Button, type ButtonProps, CopyButton, copyText, IconButton } from "./Button";
 export { Bar, Card, Dots, Empty } from "./Card";
 export { createDrop, DropLine, Grip, move, moveTo } from "./Drag";
-export { FloatBar } from "./Float";
-export { Page, pageWidth } from "./Page";
+export { FloatBar, Shown } from "./Float";
+export { keepOffset, Offset, Page, pageWidth } from "./Page";
 export { Pager } from "./Pager";
 export { type MenuOption, MoreMenu } from "./Menu";
 export { type Option, Segmented, Select } from "./Choice";

@@ -14,6 +14,7 @@ import { Quota } from "./board/Quota";
 import { Rank } from "./board/Rank";
 import { Total } from "./board/Total";
 import { brandsOf, troubled } from "./channels/cells";
+import { showTroubled } from "./channels/List";
 import { channels, follow, load as loadChannels, loadPrints } from "./channels/state";
 import { PluginViews } from "./plugins/Views";
 
@@ -46,7 +47,7 @@ function Todo() {
             </PressArea>
           )}
         </Each>
-        <If when={list().length > room()}><Button size="sm" variant="ghost" text={`+${list().length - room()}`} tip={t("nav.channels")} onPress={() => go("channels")} /></If>
+        <If when={list().length > room()}><Button size="sm" variant="ghost" text={`+${list().length - room()}`} tip={t("channels.tab_fix")} onPress={() => { showTroubled(); go("channels"); }} /></If>
       </View>
     </If>
   );
