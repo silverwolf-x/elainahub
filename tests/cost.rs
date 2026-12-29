@@ -404,9 +404,10 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
                 "prompt_tokens_details":{"cached_tokens":400},"completion_tokens_details":{"reasoning_tokens":20}}}"#],
             2_670_000,
         ),
-        // 500×3 + 1500×0.3 + 100×15 = 3450
+        // 500×3 + 1500×0.3 + 100×15 = 3450。开头那份没分缓存，不能和结尾分好的相加。
         (
-            &[r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2000,
+            &[r#"{"type":"message_start","message":{"usage":{"input_tokens":2000,"output_tokens":1}}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2000,
                 "input_tokens_details":{"cached_tokens":1500},"output_tokens":100,
                 "output_tokens_details":{"reasoning_tokens":40}}}}"#],
             3_450_000,
@@ -419,6 +420,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
                 "cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":200,
                 "ephemeral_1h_input_tokens":100},"output_tokens":1}}}"#,
                 r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":200,
+                "input_tokens":10,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,
                 "iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},
                 {"type":"message","input_tokens":10,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,
                 "output_tokens":200}]}}"#,
