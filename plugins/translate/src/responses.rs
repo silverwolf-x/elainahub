@@ -37,7 +37,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         request.system.push(Block::new(text));
     }
     if let Some(mut reasoning) = body.fields("reasoning") {
-        let effort = reasoning.text("effort").and_then(|e| Effort::parse(&e));
+        let effort = reasoning.text("effort").and_then(|e| {
+            let known = Effort::parse(&e);
+            if known.is_none() {
+                context.lose(Field::Reasoning);
+            }
+            known
+        });
         reasoning.skip(&["summary", "generate_summary"]);
         context.losses.rest("reasoning.", reasoning);
         request.reasoning = effort.map(|e| Reasoning { effort: Some(e), budget: None });
@@ -144,6 +150,13 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 _ => (Role::User, parts),
             }
         }
+        // 不包在消息里的图片和文件。
+        "input_image" | "input_file" => {
+            item.0.push(("type".into(), Node { raw: "", kind: Kind::Text(kind.clone()) }));
+            let node = Node { raw: "", kind: Kind::Object(item) };
+            push(&mut request.messages, Role::User, content_part(node, context).into_iter().collect());
+            return Ok(());
+        }
         "function_call" | "custom_tool_call" | "local_shell_call" | "shell_call" | "apply_patch_call"
         | "tool_search_call" => {
             let form = Form::of_call(&kind);
@@ -168,7 +181,8 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         | "local_shell_call_output"
         | "shell_call_output"
         | "apply_patch_call_output" => {
-            item.skip(&["name", "max_output_length", "caller", "created_by"]);
+            let named = item.text("name").is_some();
+            item.skip(&["max_output_length", "caller", "created_by"]);
             let parts = match item.take("output") {
                 Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
                 // 每条命令的 stdout、stderr 和退出码。
@@ -179,9 +193,15 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 }
                 None => Vec::new(),
             };
-            let id = item.text("call_id").or(own).unwrap_or_default();
-            let failed = kind == "apply_patch_call_output" && status.as_deref() == Some("failed");
-            (Role::User, vec![Part::Result(ToolResult { id, name: None, parts, failed, cache: None })])
+            let call = item.text("call_id").filter(|id| !id.trim().is_empty());
+            // Codex Desktop 启动时发的几项只有工具名、没有调用编号，HTTP 接口不收，按用户文字传。
+            if call.is_none() && named {
+                (Role::User, parts)
+            } else {
+                let id = call.or(own).unwrap_or_default();
+                let failed = kind == "apply_patch_call_output" && status.as_deref() == Some("failed");
+                (Role::User, vec![Part::Result(ToolResult { id, name: None, parts, failed, cache: None })])
+            }
         }
         // 搜到的工具从这一轮起可以用。
         "tool_search_output" => {

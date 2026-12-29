@@ -91,7 +91,11 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 Some(Choice::Required)
             }
             Some("AUTO") => Some(Choice::Auto),
-            _ => None,
+            None => None,
+            Some(_) => {
+                context.losses.add("toolConfig.functionCallingConfig.mode");
+                None
+            }
         };
     }
     context.losses.rest("", body);
@@ -568,10 +572,14 @@ impl Upstream {
         for part in candidate.get("content").map(|c| c.list("parts")).unwrap_or_default() {
             self.part(part, flow)?;
         }
+        if candidate.get("groundingMetadata").is_some() {
+            flow.losses.add("response.groundingMetadata");
+        }
         match candidate.str("finishReason") {
             None | Some("FINISH_REASON_UNSPECIFIED") => {}
             Some("MAX_TOKENS") => flow.stop(Stop::MaxTokens),
-            Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY") => {
+            Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY" | "LANGUAGE"
+                | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION") => {
                 flow.stop(Stop::Refusal);
             }
             // 模型写坏了工具调用，回复里什么也没有。

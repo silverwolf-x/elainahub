@@ -44,7 +44,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     let mut nested = body.fields("reasoning").unwrap_or_default();
     let effort = body.text("reasoning_effort").or_else(|| nested.text("effort"));
-    let effort = effort.and_then(|e| Effort::parse(&e));
+    let effort = effort.and_then(|e| {
+        let known = Effort::parse(&e);
+        if known.is_none() {
+            context.lose(Field::Reasoning);
+        }
+        known
+    });
     let budget = nested.take("max_tokens").and_then(|n| n.as_u64());
     request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
     if let Some(mut format) = body.fields("response_format") {
@@ -460,7 +466,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 .quirk("auto_tool_choice_only")
                 .unwrap_or_else(|| context.model.to_ascii_lowercase().contains("glm-"));
             match &request.tool_choice {
-                Some(Choice::Tool(_) | Choice::Required) if auto_only => {
+                Some(Choice::Tool(_) | Choice::Required | Choice::None) if auto_only => {
                     o.str("tool_choice", "auto");
                     context.lose(Field::Choice);
                 }
@@ -586,7 +592,8 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
 
 fn stop_of(reason: &str) -> Stop {
     match reason {
-        "length" => Stop::MaxTokens,
+        "length" | "model_length" => Stop::MaxTokens,
+        "sensitive" => Stop::Refusal,
         "tool_calls" | "function_call" => Stop::ToolUse,
         "content_filter" => Stop::Refusal,
         _ => Stop::End,
@@ -723,6 +730,12 @@ impl Upstream {
 
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         self.reasoning(message, flow);
+        // 来源链接和生成的图片还写不过去，记下来。
+        for key in ["annotations", "images"] {
+            if !message.list(key).is_empty() {
+                flow.losses.add(&format!("response.{key}"));
+            }
+        }
         match message.get("content") {
             Some(Node { kind: Kind::Text(text), .. }) => self.content(text, flow),
             Some(content) => self.content(&text_of(content.clone()), flow),

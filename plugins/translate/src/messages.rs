@@ -18,6 +18,10 @@ const BILLING: &str = "x-anthropic-billing-header:";
 /// 推理预算之外，至少给回答留这么多 token。
 const ANSWER: u64 = 4096;
 
+fn billing(text: &str) -> bool {
+    text.trim_start().get(..BILLING.len()).is_some_and(|head| head.eq_ignore_ascii_case(BILLING))
+}
+
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     body.skip(&["model", "stream"]);
@@ -42,6 +46,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("metadata.", metadata);
     }
     match body.take("system").map(|n| n.kind) {
+        // 字符串写法里计费头是第一行，后面是正经的提示词。
+        Some(Kind::Text(text)) if billing(&text) => {
+            context.losses.add("system.x-anthropic-billing-header");
+            if let Some((_, rest)) = text.trim_start().split_once('\n') {
+                request.system.push(Block::new(rest.to_owned()));
+            }
+        }
         Some(Kind::Text(text)) => request.system.push(Block::new(text)),
         Some(Kind::List(blocks)) => {
             for mut fields in blocks.into_iter().filter_map(Node::into_fields) {
@@ -49,7 +60,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 let text = fields.text("text").unwrap_or_default();
                 let cache = cache_marks::read(&mut fields, "system[].cache_control");
                 context.losses.rest("system[].", fields);
-                if text.trim_start().starts_with(BILLING) {
+                if billing(&text) {
                     context.losses.add("system[].x-anthropic-billing-header");
                 } else if !text.is_empty() {
                     request.system.push(Block { text, cache });
@@ -59,14 +70,28 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         _ => {}
     }
     for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
-        let Some(mut message) = message.into_fields() else { continue };
-        let role = if message.text("role").as_deref() == Some("assistant") { Role::Assistant } else { Role::User };
+        let Some(mut message) = message.into_fields() else {
+            context.losses.add("messages[]");
+            continue;
+        };
+        let role = match message.text("role").as_deref() {
+            Some("assistant") => Role::Assistant,
+            Some("user" | "system") => Role::User,
+            _ => {
+                context.losses.add("messages[].role");
+                Role::User
+            }
+        };
         let parts = match message.take("content").map(|n| n.kind) {
             Some(Kind::Text(text)) if !text.is_empty() => vec![Part::Text(Block::new(text))],
             Some(Kind::List(blocks)) => {
                 blocks.into_iter().filter_map(|b| part(b, "messages[].content[]", context)).collect()
             }
-            _ => Vec::new(),
+            Some(Kind::Text(_)) => Vec::new(),
+            _ => {
+                context.losses.add("messages[].content");
+                Vec::new()
+            }
         };
         context.losses.rest("messages[].", message);
         push(&mut request.messages, role, parts);
@@ -79,12 +104,22 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             Some("any") => Some(Choice::Required),
             Some("none") => Some(Choice::None),
             Some("tool") => choice.text("name").map(Choice::Tool),
-            _ => Some(Choice::Auto),
+            Some("auto") => Some(Choice::Auto),
+            _ => {
+                context.lose(Field::Choice);
+                Some(Choice::Auto)
+            }
         };
         request.parallel = choice.take("disable_parallel_tool_use").and_then(|n| n.as_bool()).map(|off| !off);
     }
     let mut output = body.fields("output_config").unwrap_or_default();
-    let effort = output.text("effort").and_then(|e| Effort::parse(&e));
+    let effort = output.text("effort").and_then(|e| {
+        let known = Effort::parse(&e);
+        if known.is_none() {
+            context.lose(Field::Reasoning);
+        }
+        known
+    });
     if let Some(mut format) = output.fields("format") {
         request.format = format.take("schema").map(|schema| Format::Schema {
             name: None,
@@ -421,10 +456,19 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if !request.system.is_empty() {
             o.list("system", |l| request.system.iter().for_each(|b| write_text(l, b)));
         }
+        // DeepSeek 开着思考时，历史助手消息要有 thinking 块；客户端没带回来的补空块。
+        let pad = context.model.to_ascii_lowercase().contains("deepseek")
+            && !request.reasoning.is_some_and(|r| r.off());
         o.list("messages", |l| {
             for message in &request.messages {
                 let mut blocks = String::new();
                 json::list(&mut blocks, |l| message.parts.iter().for_each(|p| write_part(l, p, context)));
+                let thought = |p: &Part<'_>| {
+                    matches!(p, Part::Thinking(t) if context.settings.signature && t.own(&context.vendor).is_some())
+                };
+                if pad && message.role == Role::Assistant && blocks != "[]" && !message.parts.iter().any(thought) {
+                    blocks.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
+                }
                 if blocks != "[]" {
                     l.object(|o| {
                         o.str("role", if message.role == Role::User { "user" } else { "assistant" });
@@ -619,6 +663,8 @@ fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
 pub struct Upstream {
     /// 流里的块编号就是工具调用的编号，只有它是工具时才有结束。
     tools: Vec<u64>,
+    /// 签名可能分几段到，块结束时一起封。
+    signature: String,
 }
 
 impl Upstream {
@@ -660,7 +706,7 @@ impl Reader for Upstream {
                 match delta.str("type").unwrap_or_default() {
                     "text_delta" => flow.text(delta.str("text").unwrap_or_default()),
                     "thinking_delta" => flow.thinking(delta.str("thinking").unwrap_or_default()),
-                    "signature_delta" => flow.seal(delta.str("signature").unwrap_or_default(), false),
+                    "signature_delta" => self.signature.push_str(delta.str("signature").unwrap_or_default()),
                     "input_json_delta" => {
                         flow.args(data.number("index"), delta.str("partial_json").unwrap_or_default())?;
                     }
@@ -669,6 +715,7 @@ impl Reader for Upstream {
             }
             "content_block_stop" => {
                 let index = data.number("index");
+                flow.seal(&std::mem::take(&mut self.signature), false);
                 if self.tools.contains(&index) {
                     flow.call_end(index);
                 }
