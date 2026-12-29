@@ -141,4 +141,4 @@ export async function load() {
 }
 
 /** 去请求页看那一天（给当天零点）。 */
-export const openDay = (at: number) => toRequests({ range: "", since: String(at), until: String(shift(at, 1) - 1) });
+export const openDay = (at: number) => toRequests({ range: "", since: String(at), until: String(shift(at, 1)) });

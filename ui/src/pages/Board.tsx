@@ -2,8 +2,8 @@ import { t } from "nsh/i18n";
 import { cleanup, effect, Text, untracked, View, windowSize } from "nsh";
 import { listen, paceOf } from "../api";
 import { paced } from "../pace";
-import { Jump, See } from "../shell/Jump";
-import { FAILURES, go } from "../shell/routes";
+import { Jump } from "../shell/Jump";
+import { FAILURES, go, toRequests } from "../shell/routes";
 import { RANGES } from "../span";
 import * as T from "../text";
 import { Brand, Button, Card, Empty, Icon, IconButton, Label, Mini, Page, PressArea, Segmented, statColumns, type StatItem, Stats } from "../ui";
@@ -46,17 +46,18 @@ function numbers(): StatItem[] {
   const running = channels().reduce((n, one) => n + one.accounts.reduce((m, account) => m + account.inflight, 0), 0);
   // 没请求的那几格没有值，跳过，不画成 0。最后一格还没过完，画上去总像在跌，也不画。
   const line = (get: (one: Bucket) => number | null) => buckets().slice(0, -1).filter((one) => one.requests).map(get).filter((value) => value !== null);
+  const see = (hint: string, sort = "") => ({ hint, press: () => toRequests({ range: range(), sort }) });
   return [
-    { key: "cost", label: t("common.cost"), icon: "cost", tip: t("common.list_price"), sign: "$", value: T.cash(sum.cost), change: delta(sum.cost, b && b.cost), spark: line((one) => one.cost),
-      note: <><If when={sum.unpriced}><Jump label={t("common.see_unpriced")} query={{ range: range(), unpriced: "1" }}><Mini icon="warn" tone="yellow" text={T.count(sum.unpriced)} tip={t("common.see_unpriced")} /></Jump></If><See label={t("common.see_costly")} query={{ range: range(), sort: "cost" }} /></> },
-    { key: "count", label: t("nav.requests"), icon: "requests", value: T.count(sum.requests), change: delta(sum.requests, b && b.requests), spark: line((one) => one.requests),
-      note: <><If when={running} else={<Mini icon="ok" text={t("board.idle")} tip={t("board.idle_note")} />}><Mini icon="spin" tone="blue" text={T.count(running)} tip={t("board.running", { n: running })} /></If><See label={t("common.see_requests")} query={{ range: range() }} /></> },
-    { key: "tokens", label: t("common.tokens"), icon: "tokens", value: all.int + all.frac, unit: all.unit, change: delta(tokensOf(sum), b && tokensOf(b)), spark: line(tokensOf),
+    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("common.cost"), icon: "cost", tip: t("common.list_price"), sign: "$", value: T.cash(sum.cost), change: delta(sum.cost, b && b.cost), spark: line((one) => one.cost),
+      note: <If when={sum.unpriced}><Jump label={t("common.see_unpriced")} query={{ range: range(), unpriced: "1" }}><Mini icon="warn" tone="yellow" text={T.count(sum.unpriced)} tip={t("common.see_unpriced")} /></Jump></If> },
+    { key: "count", ...see(t("common.see_requests")), label: t("nav.requests"), icon: "requests", value: T.count(sum.requests), change: delta(sum.requests, b && b.requests), spark: line((one) => one.requests),
+      note: <If when={running} else={<Mini icon="ok" text={t("board.idle")} tip={t("board.idle_note")} />}><Mini icon="spin" tone="blue" text={T.count(running)} tip={t("board.running", { n: running })} /></If> },
+    { key: "tokens", ...see(t("common.see_requests")), label: t("common.tokens"), icon: "tokens", value: all.int + all.frac, unit: all.unit, change: delta(tokensOf(sum), b && tokensOf(b)), spark: line(tokensOf),
       note: <><Mini icon="input" text={T.tokens(sum.input)} tip={t("common.input")} /><Mini icon="output" text={T.tokens(sum.output)} tip={t("common.output")} /></> },
-    { key: "cache", label: t("common.cache_rate"), icon: "cache", ...rateText(cache), ...(cache === null ? {} : { tone: T.level.cache(cache) }), change: delta(cache, b && cacheOf(b), true), spark: line(cacheOf), note: <Mini icon="cache" text={T.tokens(sum.cacheRead)} tip={t("common.cache_read")} /> },
-    { key: "ok", label: t("board.success"), icon: "ok", ...rateText(okRate(sum)), change: delta(okRate(sum), b && okRate(b), true), spark: line(okRate),
+    { key: "cache", ...see(t("common.see_requests")), label: t("common.cache_rate"), icon: "cache", ...rateText(cache), ...(cache === null ? {} : { tone: T.level.cache(cache) }), change: delta(cache, b && cacheOf(b), true), spark: line(cacheOf), note: <Mini icon="cache" text={T.tokens(sum.cacheRead)} tip={t("common.cache_read")} /> },
+    { key: "ok", ...see(t("common.see_requests")), label: t("board.success"), icon: "ok", ...rateText(okRate(sum)), change: delta(okRate(sum), b && okRate(b), true), spark: line(okRate),
       note: sum.errors ? <Jump label={t("board.see_failed")} query={{ range: range(), ...FAILURES }}><Mini icon="bad" tone="red" text={T.count(sum.errors)} tip={t("board.see_failed")} /></Jump> : <Mini icon="ok" text="0" tip={t("common.no_failures")} /> },
-    { key: "first", label: t("common.ttft"), icon: "firstToken", ...(first === null ? NONE : { value: (first / 1000).toFixed(1), unit: " s", tone: T.level.first(first) }), change: delta(first, b && firstOf(b)), spark: line(firstOf), note: pace === null ? undefined : <Mini icon="speed" tone={T.level.speed(pace)} text={T.speed(pace)} tip={t("channels.speed")} /> },
+    { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.ttft"), icon: "firstToken", ...(first === null ? NONE : { value: (first / 1000).toFixed(1), unit: " s", tone: T.level.first(first) }), change: delta(first, b && firstOf(b)), spark: line(firstOf), note: pace === null ? undefined : <Mini icon="speed" tone={T.level.speed(pace)} text={T.speed(pace)} tip={t("channels.speed")} /> },
   ];
 }
 

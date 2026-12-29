@@ -76,6 +76,13 @@ export function date(at: number) {
   const day = new Date(at);
   return `${two(day.getMonth() + 1)}-${two(day.getDate())}`;
 }
+/** 一段时间，until 不含，写成算在内的最后一分钟：12-28 02:00 – 03:00，跨天才写两个日期。 */
+export function stretch(since: number, until?: number) {
+  const point = (at: number) => `${date(at)} ${clock(at).slice(0, 5)}`;
+  if (until === undefined) return `${point(since)} –`;
+  const last = point(until - 1);
+  return `${point(since)} – ${new Date(since).toDateString() === new Date(until - 1).toDateString() ? last.slice(6) : last}`;
+}
 
 // 三个指标各分五档，界限和 AxonHub 的默认值一样，从差到好写。正好在界限上算好的那一档，没有数据不上色。
 const TIERS = ["red", "yellow", "default", "blue", "green"] as const;

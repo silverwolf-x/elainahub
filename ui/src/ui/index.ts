@@ -16,6 +16,7 @@ export { BrandMark, Icon, type IconName } from "./Icon";
 export { type Change, Changes, Label, Mini, Section, Segments, statColumns, type StatItem, Stats, Tap } from "./Line";
 export { Confirm, Dialog, Drawer } from "./Overlay";
 export { Popup } from "./Popup";
+export { RangePicker, type Stretch } from "./RangePicker";
 export { tip } from "./Tip";
 export { complain, toast, Toaster } from "./Toast";
 export type { PillTone, Tone } from "./tokens";

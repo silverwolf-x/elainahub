@@ -66,6 +66,8 @@ export const WASH = "transition-colors duration-[120ms] ease-out";
 export const PRESS = "transition duration-[120ms] ease-out active:scale-[0.97] motion-reduce:active:scale-100";
 /** 键盘焦点圈，画在边框外。 */
 export const RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
+/** 分段控件里的一段。 */
+export const SEGMENT = "group h-full flex-row items-center justify-center gap-1.5 rounded-sm px-3";
 /** 弹出层共用的外观和进出场：从触发处长出来，离开更快。 */
 export const POPUP = "rounded-lg border border-border bg-popover shadow-xl transition duration-[140ms] ease-out";
 export const POPUP_START = "opacity-0 scale-[0.97]";

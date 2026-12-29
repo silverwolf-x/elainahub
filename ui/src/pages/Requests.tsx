@@ -3,10 +3,11 @@ import { cleanup, computed, effect, signal, untracked, View, windowSize } from "
 import { firstOf, getState, getValues, listen, online, rateOf } from "../api";
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
-import { Bar, Button, Client, ColumnPicker, complain, createLayout, DataTable, Empty, FilterChip, FilterTag, Icon, IconButton, Label, Mini, type Option, Pager, Popup, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, transportPill } from "../ui";
+import { RANGES } from "../span";
+import { Bar, Button, Client, ColumnPicker, complain, createLayout, DataTable, Empty, FilterChip, FilterTag, Icon, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, transportPill } from "../ui";
 import { Cached, card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
-import { active, all, at, auto, busy, change, clear, filtered, type Kind, leaveSession, mark, merged, newest, open, opened, own, phase, pickRange, problem, query, range, ranges, refresh, reload, resize, rows, session, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
+import { active, all, at, auto, busy, change, clear, custom, filtered, type Kind, leaveSession, mark, merged, newest, open, opened, own, phase, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, session, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
@@ -63,7 +64,10 @@ export function RequestsHead() {
     </>
   );
 }
-const Range = () => <Segmented label={t("common.range")} value={range()} options={ranges()} onChange={pickRange} />;
+/** 选中的那段时间写全要 160 宽，顶栏放不下时写在页面最上面。 */
+const tight = () => windowSize().width < 1100;
+const stretch = () => { const one = custom(); return one ? T.stretch(one.since, one.until) : ""; };
+const Range = () => <Segmented label={t("common.range")} value={range()} options={RANGES} onChange={pickRange}><RangePicker value={custom()} text={(!tight() && stretch()) || t("ui.custom")} onChange={pickCustom} /></Segmented>;
 
 function numbers(): StatItem[] {
   const now = totals();
@@ -148,7 +152,7 @@ function Blank() {
   const wider = () => <If when={!session() && range() !== "all"}><Button variant="primary" text={t("requests.all_time")} onPress={() => pickRange("all")} /></If>;
   return (
     <If when={phase() === "ready"} else={<Empty icon="spin" title={t("requests.loading")} />}>
-      <If when={active().length || query().q} else={<Empty icon="requests" title={session() ? t("requests.empty_session") : t("common.no_requests_in_range")} text={t("requests.empty_hint")}>{wider()}</Empty>}><Empty title={t("requests.no_match")}><View class="flex-row items-center gap-2">{wider()}<Button text={t("common.clear_filters")} onPress={clear} /></View></Empty></If>
+      <If when={active().length || query().q} else={<Empty icon="requests" title={session() ? t("requests.empty_session") : t("common.no_requests_in_range")}>{wider()}</Empty>}><Empty title={t("requests.no_match")}><View class="flex-row items-center gap-2">{wider()}<Button text={t("common.clear_filters")} onPress={clear} /></View></Empty></If>
     </If>
   );
 }
@@ -179,6 +183,7 @@ export function Requests() {
   return (
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("requests.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { void reload(); void sum(); }} /></Empty>}>
       <If when={narrow()}><Range /></If>
+      <If when={tight() ? stretch() : ""}>{(text) => <Label size="xs" tone="muted" text={text()} />}</If>
       <Stats columns={statColumns()} items={numbers()} />
       <If when={session()} else={<Filters />}><Talk /></If>
       <Tags />

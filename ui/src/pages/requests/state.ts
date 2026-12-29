@@ -3,9 +3,8 @@ import { batch, computed, signal, Storage } from "nsh";
 import { getTotals, listen, listRequests, online, type RequestQuery, type RequestSort, type Row, type Totals, why } from "../../api";
 import { paced } from "../../pace";
 import { route, setQuery } from "../../shell/routes";
-import { type Range, RANGES, span } from "../../span";
-import * as T from "../../text";
-import { complain, type Sort } from "../../ui";
+import { type Range, span } from "../../span";
+import { complain, type Sort, type Stretch } from "../../ui";
 
 /** 能点来筛的类别，名字就是接口的参数名。 */
 export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "transport", "status", "result", "class", "key", "unpriced"] as const;
@@ -41,12 +40,11 @@ export const sortBy = (next: Sort | null) => change({ sort: next?.key ?? "", asc
 /** 新的在前时，刚来的和进行中的才接在最上面。 */
 export const newest = () => sort().key === "time" && !sort().asc;
 
-/** 地址里带 since（看板点某一天）时多出一档，写那天的日期。 */
-export const ranges = () => (query().since ? [...RANGES, { value: "day", text: T.date(Number(query().since)) }] : RANGES);
-export const range = () => (query().since ? "day" : query().range || "today");
-export function pickRange(value: string) {
-  if (value !== "day") change({ range: value, since: "", until: "" });
-}
+/** 地址里写了从哪一刻起（自定义，或看板、托盘点了一天、一小时），就按它，不看 range。 */
+export const custom = computed<Stretch | null>(() => { const { since, until } = query(); return since ? { since: Number(since), until: until ? Number(until) : undefined } : null; });
+export const range = () => (custom() ? "custom" : query().range || "today");
+export const pickRange = (value: Range) => change({ range: value, since: "", until: "" });
+export const pickCustom = (value: Required<Stretch>) => change({ range: "", since: String(value.since), until: String(value.until) });
 
 /** 每页条数，记在这台设备上。 */
 export const SIZES = [20, 50, 100];
@@ -140,10 +138,10 @@ export function turnTo(page: number, history: "push" | "replace" = "push") {
 
 /** 筛选条件，合计和列表用同一份。 */
 function filter(): RequestQuery {
-  const { range, since, until, own, sort, asc, page, upto, ...rest } = query();
+  const { range, since: _since, until: _until, own, sort, asc, page, upto, ...rest } = query();
   if (rest.session) return rest; // 看一场对话时，时间不挡它的早先几轮，检测的也不藏
-  const from = since ? Number(since) : span((range || "today") as Range).from;
-  return { ...rest, origin: own ? undefined : "external", since: from || undefined, until: until ? Number(until) : undefined };
+  const { since, until } = custom() ?? { since: span((range || "today") as Range).from };
+  return { ...rest, origin: own ? undefined : "external", since: since || undefined, until };
 }
 const fetchPage = () => listRequests({ ...filter(), limit: size(), offset: (at() - 1) * size(), upto: pin(), sort: query().sort as RequestSort || undefined, asc: query().asc ? "1" : undefined });
 /** 筛选或钉住的编号变了合计才要重算，换排序、在后面几页里翻不用。 */
