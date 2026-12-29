@@ -1,6 +1,7 @@
 import { windowSize } from "nsh";
 import { t } from "nsh/i18n";
 import { EditField, Field, IconButton, Segmented, Select, Switch } from "../../ui";
+import { Pick, timeoutLabel, timeouts, UINT_MAX } from "../settings/Row";
 import { common, type Control, fitting, problem, type Setting, type Target } from "./settings";
 import type { Changes } from "./submit";
 
@@ -38,6 +39,8 @@ function Line<T>(props: Props<T> & { setting: Setting<T> }) {
         const choices = () => one.choices(fits().map((target) => props.setting.read(target.row)));
         return <Select class="w-40" label={label()} placeholder={hint()} value={value() === undefined ? null : String(value())} options={choices().map((choice) => ({ value: String(choice.value), text: choice.text }))} onChange={(next) => { const found = choices().find((choice) => String(choice.value) === next); if (found) set(found.value); }} />;
       }
+      case "timeout":
+        return <Pick label={label()} value={value() as number | null | undefined} options={timeouts[one.key]} unit={timeoutLabel} max={UINT_MAX} onFollow={() => set(null)} onPick={set} />;
       case "number": {
         const put = (next: string, done: boolean) => set(/^\d+$/.test(next.trim()) ? Number(next) : next.trim(), done);
         return <EditField number class="w-28" label={label()} unit={one.unit?.()} placeholder={hint()} value={text()} onType={(next) => put(next, false)} onSave={(next) => put(next, true)} />;
