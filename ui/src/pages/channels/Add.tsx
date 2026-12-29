@@ -138,11 +138,12 @@ function Official(props: { preset: Preset; target?: Channel }) {
     const gateway = fromSettings(text);
     // 只能登录的一家，这个框里粘的只会是登录数据。
     const file = !gateway.keys && (!has("api_key") && !props.target || /^([[{]|rt_|sk-ant-ort)/.test(text));
-    if (gateway.keys && props.target) throw new Error(t("channels.gateway_new"));
+    if (gateway.base_url && props.target) throw new Error(t("channels.gateway_new"));
     if (file) await bring({ content: text }, t("channels.file_no_login"));
-    else if (props.target) await settle(props.target.id, await addKeys(props.target.id, text));
+    else if (props.target) await settle(props.target.id, await addKeys(props.target.id, gateway.keys ?? text));
     else {
-      const made = await createChannel({ preset: props.preset.id, login: text.startsWith("sk-ant-oat") ? "setup_token" : "api_key", keys: text, ...gateway });
+      // 是令牌还是密钥由网关逐行认。
+      const made = await createChannel({ preset: props.preset.id, login: "api_key", keys: text, ...gateway });
       await settle(made.id, made.accounts);
     }
     keys.set("");

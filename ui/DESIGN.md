@@ -37,6 +37,8 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - 要拖动排序或就地展开的用 NSH 的 List，不用 DataTable，例子是渠道页。
 - 从站点导入的一个站点是一个渠道，下面是分组。总顺序就是 channels 的先后，挨着的收成一行只在 state.ts 的 segs 算；挪位置只走 order.ts 的 place，拖过分组的站点在同一次里改成手动。整段走不改。站点自己的一页在 Groups.tsx，怎么看（搜索、状态、哪个模型）在 look.ts，带条件进去用 enter；别的渠道夹在中间的画灰底行。
 - 渠道和账号的设置只在 pages/channels/settings.ts 定义，单个和批量用同一份 Form。单个改完就存；批量先攒着，点“应用到 N 个”一次写完，值不一致写“多个值”，有没应用的更改时关闭前先问（Drawer 的 ask）。
+- 查限额的账号没有窗口可画时，限额那格直接写一句原因（noLimits），不写“–”；放不下就截断，悬停和抽屉里看全文。API 密钥没有限额是灰字，查失败是黄字。
+- 粘贴凭据时界面不分令牌和密钥，原样交给网关逐行认。
 
 ## 顶栏和弹层
 

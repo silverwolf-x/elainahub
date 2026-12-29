@@ -72,7 +72,8 @@ export function fromSettings(text: string): { base_url?: string; keys?: string }
     // 不是 JSON，就是一行一把的密钥，往下按原文处理。
   }
   const value = (name: string) => { const found = env?.[name]; return typeof found === "string" ? found.trim() : ""; };
-  const keys = value("ANTHROPIC_AUTH_TOKEN") || value("ANTHROPIC_API_KEY");
+  // 几样都有时，先后和 Claude Code 一样。
+  const keys = value("ANTHROPIC_AUTH_TOKEN") || value("ANTHROPIC_API_KEY") || value("CLAUDE_CODE_OAUTH_TOKEN");
   if (/^\s*sk-ant-admin/m.test(keys || text)) throw new Error(t("channels.admin_key"));
   return keys ? { keys, base_url: value("ANTHROPIC_BASE_URL") || undefined } : {};
 }

@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
 import { computed, effect, signal, Text, View, windowSize } from "nsh";
-import { type Account, accountAction, type Channel, say, why } from "../../api";
+import { type Account, accountAction, type Channel, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, Pill, SearchField, Select, Switch, toast } from "../../ui";
-import { accountMenu, opened, recoverable, retry, signAgain, signedIn } from "./Account";
+import { accountMenu, noLimits, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
 import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
 import { busy, load, prints, removeAccounts, run, save, today } from "./state";
@@ -67,12 +67,12 @@ const Load = (props: { account: Account }) => {
     </View>
   );
 };
-/** 查限额的账号写各个窗口，其余写余额；站点共用的余额不在账号上写。 */
+/** 查限额的账号写各个窗口，没有窗口就写原因，悬停看全文；其余写余额；站点共用的余额不在账号上写。 */
 const Usage = (props: { channel: Channel; account: Account; most?: number }) => (
   <If when={props.account.windows.length} else={
-    <View class="items-start">
+    <View class="w-full min-w-0 items-start">
       <If when={props.account.plan_quota} else={<If when={sharingSite(props.channel.id) === undefined}><View class="h-5 justify-center"><Left accounts={[props.account]} /></View></If>}>
-        <View class="h-5 justify-center"><Label tone="faint" text="–" tip={say(props.account.usage_error) || t("channels.never_checked")} /></View>
+        <View class="h-5 w-full min-w-0 flex-row items-center"><Label size="xs" tone={noLimits(props.account).tone} text={noLimits(props.account).short} tip={noLimits(props.account).full} /></View>
       </If>
       <If when={props.account.balance?.rate != null && props.account.balance!.rate !== 1}><View class="h-5 justify-center"><Mini icon="ratio" text={`×${props.account.balance!.rate}`} tip={t("channels.multiplier")} /></View></If>
     </View>

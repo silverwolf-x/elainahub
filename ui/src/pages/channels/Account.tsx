@@ -26,6 +26,13 @@ export const act = (one: Account, action: Action, text: string) => run(action + 
 export const retry = (one: Account) => act(one, "reset", t("channels.usable_again"));
 export const refreshToken = (one: Account) => act(one, "refresh", t("channels.token_refreshed"));
 export const checkQuota = (one: Account) => act(one, "quota", t("channels.refreshed"));
+/** 查限额的账号没有窗口可画时，为什么。short 写在表格里，full 是全文。 */
+export function noLimits(one: Account): { short: string; full: string; tone: "muted" | "yellow" } {
+  if (one.usage_error?.key === "login.key_no_limits") return { short: t("channels.key_no_limits"), full: say(one.usage_error), tone: "muted" };
+  if (one.usage_error) return { short: say(one.usage_error), full: say(one.usage_error), tone: "yellow" };
+  const text = one.usage_checked_ms ? t("channels.no_limits") : t("channels.never_checked");
+  return { short: text, full: text, tone: "muted" };
+}
 export const signAgain = (channel: Channel, one: Account) => void loginTo(channel.id, one.kind as "codex" | "claude");
 
 /** 账号的更多菜单，渠道列表和账号表共用。extra 是只有账号表才有的几项。 */
@@ -82,7 +89,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               <Section title={one().plan_quota ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy()[`quota${one().id}`]} onPress={() => void checkQuota(one())} />}>
                 <If when={one().windows.length}><Windows account={one()} /></If>
                 <If when={one().plan_quota} else={<View class="flex-row items-center gap-2"><Left accounts={[one()]} /><Label size="xs" tone="muted" grow wrap text={say(one().balance?.error) || (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
-                  <If when={!one().windows.length}><Label tone="muted" text={say(one().usage_error) || t("channels.never_checked")} /></If>
+                  <If when={!one().windows.length}><Label wrap tone={noLimits(one()).tone} text={noLimits(one()).full} /></If>
                   <If when={one().reset_credits?.available}>{(count) => <View class="flex-row items-center gap-2"><Label grow text={t("channels.reset_credits", { n: count() })} /><Button size="sm" text={t("channels.use_one")} busy={busy()[`reset-credit${one().id}`]} onPress={() => asking.set(true)} /></View>}</If>
                 </If>
               </Section>
