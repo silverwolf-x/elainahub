@@ -179,7 +179,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
     // auto_vacuum 只在建第一张表之前有效。
     db.exec(
         "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-         PRAGMA journal_size_limit = 4194304; PRAGMA cache_size = -1024",
+         PRAGMA journal_size_limit = 4194304",
     )?;
     if empty {
         db.transaction(|tx| {
@@ -758,6 +758,24 @@ fn save(
     Ok(errors)
 }
 
+/// 读连接空闲这么久就关掉。
+const READER_IDLE: Duration = Duration::from_secs(60);
+
+/// 关掉空闲的读连接，返回下一次该来看的时间。
+fn close_idle(shared: &Shared, now: Instant) -> Option<Instant> {
+    let due = shared.readers.iter().filter_map(|reader| {
+        // 正在查的过一会儿再看。
+        let Ok(mut slot) = reader.try_lock() else { return Some(now + READER_IDLE) };
+        let at = slot.as_ref()?.1 + READER_IDLE;
+        if at > now {
+            return Some(at);
+        }
+        *slot = None;
+        None
+    });
+    due.min()
+}
+
 pub(super) struct Writer {
     pub(super) shared: Arc<Shared>,
     db: Option<Db>,
@@ -947,6 +965,7 @@ impl Writer {
                 (None, None) if self.cleaner.is_due(now) => return VecDeque::new(),
                 (None, None) => self.cleaner.next_at(),
             };
+            let next = close_idle(&shared, now).map_or(next, |at| at.min(next));
             queue.waiting = waiting_retry.is_none();
             queue = shared.wake.wait_timeout(queue, next - now).unwrap_or_else(|e| e.into_inner()).0;
             queue.waiting = false;

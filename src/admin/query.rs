@@ -235,7 +235,7 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
     let by = query.text("by").unwrap_or("hour");
     let by: UsageBy = serde_json::from_value(by.into())
-        .map_err(|_| choice("by", &["hour", "model", "hour_model", "upstream", "account", "key", "protocol"]))?;
+        .map_err(|_| choice("by", &["hour", "day", "model", "hour_model", "upstream", "account", "key", "protocol"]))?;
     let from = match query.number("from_ms")? {
         Some(from) => from,
         None => now_ms() - 7 * 24 * HOUR_MS,
@@ -250,7 +250,12 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
         Some(official) => official.to_string(),
         None => key,
     };
-    Ok(json!({ "items": app.store.usage(by, (from, to), own, &rename, priced(app))? }))
+    let items = app.store.usage(by, (from, to), own, &rename, priced(app))?;
+    // 只有托盘面板按天取。
+    if by == UsageBy::Day {
+        app.panel_served();
+    }
+    Ok(json!({ "items": items }))
 }
 
 /// 同一段时间里各渠道、账号、模型的表现，按尝试统计。`window` 是小时数，默认 24。
