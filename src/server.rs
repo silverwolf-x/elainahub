@@ -93,6 +93,11 @@ pub(crate) fn json_reply(status: StatusCode, value: &Value) -> Response<Body> {
 
 /// 推理接口上由网关自己产生的错误，用客户端那种协议的形状。
 pub(crate) fn error_reply(protocol: Protocol, status: StatusCode, message: &str) -> Response<Body> {
+    coded_reply(protocol, status, message, None)
+}
+
+/// 同上，带上上游给的错误码。只有 OpenAI 的两种形状有 `code`。
+pub(crate) fn coded_reply(protocol: Protocol, status: StatusCode, message: &str, code: Option<String>) -> Response<Body> {
     let kind = match status.as_u16() {
         401 => "authentication_error",
         403 => "permission_error",
@@ -106,7 +111,7 @@ pub(crate) fn error_reply(protocol: Protocol, status: StatusCode, message: &str)
     let value = match protocol {
         Protocol::Messages => json!({"type": "error", "error": {"type": kind, "message": message}}),
         Protocol::Chat | Protocol::Responses => {
-            json!({"error": {"message": message, "type": kind, "param": null, "code": null}})
+            json!({"error": {"message": message, "type": kind, "param": null, "code": code}})
         }
         Protocol::Gemini => {
             let name = match status.as_u16() {

@@ -39,7 +39,7 @@ use crate::plugins::Opening;
 use crate::routing::route::{CLOSED, MAX_TRIES, Pick, Route, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
-use crate::server::{Body, error_reply, json_reply};
+use crate::server::{Body, coded_reply, json_reply};
 use crate::types::{
     AccountKind, AttemptState, CompactKind, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
@@ -334,8 +334,13 @@ fn only_off(snapshot: &Snapshot, model: &str) -> bool {
 }
 
 /// 网关自己拒绝这个请求。
-fn reject(mut log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
+fn reject(log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
+    refused(log, status, say, None)
+}
+
+fn refused(mut log: Log, status: StatusCode, say: impl Into<Said>, code: Option<String>) -> Response<Body> {
     log.keep_request();
+    let code = code.map(|c| log.masked(c));
     let say = say.into();
     let message = say.text(&log.language());
     let message = log.masked(message);
@@ -343,7 +348,7 @@ fn reject(mut log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Bo
     record.status = status.as_u16();
     record.outcome = outcome::ERROR;
     record.error = Some(say);
-    let response = error_reply(record.req.protocol, status, &message);
+    let response = coded_reply(record.req.protocol, status, &message, code);
     record.res_headers.clone_from(response.headers());
     response
 }
@@ -1472,8 +1477,13 @@ impl Flow<'_> {
                 false => answer.head.status,
             };
             let message = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()));
+            // 客户端靠错误码决定压缩还是重试。时间和空间 O(错误正文)，上限 MAX_ERROR_BODY。
+            // 不是 JSON 的正文没有错误码，原文仍记在请求记录里。
+            let code = serde_json::from_slice::<serde_json::Value>(&answer.error).ok().and_then(|body| {
+                body.get("error").unwrap_or(&body).get("code")?.as_str().map(str::to_owned)
+            });
             self.log.record().error_body = answer.error;
-            let mut response = reject(self.log, status, message);
+            let mut response = refused(self.log, status, message, code);
             if let Some(after) = answer.head.headers.remove(RETRY_AFTER) {
                 response.headers_mut().insert(RETRY_AFTER, after);
             }
