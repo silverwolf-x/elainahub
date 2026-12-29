@@ -5,8 +5,6 @@ use crate::ir::{Losses, Part, Text, joined};
 use crate::json::Node;
 
 pub const VENDOR: &str = "carry";
-/// 再长就不带，记入丢失。
-const MAX_CARRY: usize = 1024 * 1024;
 
 /// 渠道怪癖说了算。没有说的按模型名认，这样中转站上的同款模型也能用。
 pub fn wanted(quirks: &Node<'_>, model: &str) -> bool {
@@ -26,10 +24,5 @@ pub fn restored<'b>(parts: &'b [Part<'b>], losses: &mut Losses, path: &str) -> T
         }
         _ => None,
     });
-    let text = joined(texts, "\n\n");
-    if text.len() > MAX_CARRY {
-        losses.add(path);
-        return "".into();
-    }
-    text
+    joined(texts, "\n\n")
 }

@@ -31,10 +31,7 @@ use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
 use crate::forward::upstream::HttpClient;
 
-const MAX_MESSAGE: u64 = 32 * 1024 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(15);
-/// 发一条请求最久这么长。
-const SEND: Duration = Duration::from_secs(60);
 /// 上游限一条连接的寿命，提前关。
 const LIFETIME: Duration = Duration::from_secs(50 * 60);
 /// 空闲的连接留多久。和 AxonHub 的默认值一样（`llm/transformer/openai/responses/websocket_executor.go` 的
@@ -467,9 +464,6 @@ impl Decoder {
         }
         if opcode < CLOSE {
             self.length = self.length.saturating_add(length);
-            if self.length > MAX_MESSAGE {
-                return Err(io::Error::other("websocket: message too large"));
-            }
             if self.length > RECORD_MESSAGE {
                 self.record = None;
             }
@@ -825,7 +819,7 @@ impl Live {
         if reused && std::future::poll_fn(|cx| Poll::Ready(turn.poll_stale(cx))).await {
             return Ok(false);
         }
-        timeout(SEND, turn.send()).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
+        turn.send().await?;
         Ok(true)
     }
 

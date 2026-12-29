@@ -28,6 +28,7 @@ pub mod balance;
 pub(crate) mod client_login;
 mod cooling;
 mod health;
+pub(crate) mod queue;
 pub mod import;
 pub mod oauth;
 pub(crate) mod quota;
@@ -317,7 +318,7 @@ impl State {
     }
 }
 
-const BUSY_SEEN: u64 = 1 << 32;
+use queue::Queues;
 
 pub struct Account {
     pub id: u32,
@@ -325,8 +326,10 @@ pub struct Account {
     pub kind: AccountKind,
     /// 官方 Anthropic 渠道上的 API 密钥：它查的是限额，不是余额。
     official: AtomicBool,
-    /// 低 32 位是在途数。有人看到满位时置第 32 位，下一次归还负责通知。
+    /// 低 32 位为在途数，高位标记排队和已转交的名额。
     inflight: AtomicU64,
+    limits: AtomicU64,
+    head: AtomicU64,
     /// 分钟号和这一分钟的请求数，各占 32 位。
     minute: AtomicU64,
     /// 最满窗口的千分比（低 16 位）和重置时间（Unix 秒，其余位）。
@@ -346,8 +349,7 @@ pub struct Account {
     state: Mutex<State>,
     /// 同一账号同时只有一个刷新。
     refreshing: tokio::sync::Mutex<()>,
-    /// 有并发位空出来时叫醒等着的请求。
-    freed: Arc<Notify>,
+    queues: Arc<Queues>,
 }
 
 impl Account {
@@ -356,7 +358,7 @@ impl Account {
         config: &AccountConfig,
         secret: Option<Secret>,
         old: Option<&Account>,
-        freed: &Arc<Notify>,
+        queues: &Arc<Queues>,
     ) -> Account {
         let version = old.map_or(1, |old| read(&old.live).version + 1);
         let mut state = State::default();
@@ -381,6 +383,8 @@ impl Account {
             kind: config.kind,
             official: AtomicBool::new(official_key(channel, config)),
             inflight: AtomicU64::new(0),
+            head: AtomicU64::new(0),
+            limits: AtomicU64::new(queue::limits(config)),
             minute: AtomicU64::new(0),
             used: AtomicU64::new(u64::from(u16::MAX)),
             turn: AtomicU64::new(0),
@@ -393,7 +397,7 @@ impl Account {
             live: RwLock::new(Live { version, secret, headers }),
             state: Mutex::new(state),
             refreshing: tokio::sync::Mutex::new(()),
-            freed: freed.clone(),
+            queues: queues.clone(),
         }
     }
 
@@ -408,6 +412,7 @@ impl Account {
     /// 凭据没变，只换配置。
     fn configure(&self, channel: &Channel, config: &AccountConfig) {
         *write(&self.config) = Arc::new(config.clone());
+        self.limits.store(queue::limits(config), Relaxed);
         self.official.store(official_key(channel, config), Relaxed);
         self.active.store(channel.enabled && config.enabled, Relaxed);
         let mut live = write(&self.live);
@@ -416,6 +421,8 @@ impl Account {
         drop(live);
         let state = self.state();
         self.stopped.store(broken || state.stopped.is_some(), Relaxed);
+        drop(state);
+        self.changed();
     }
 
     fn headers(&self) -> Result<Arc<HeaderSet>, AuthError> {
@@ -448,6 +455,7 @@ impl Account {
         state.stopped_as = Some((cause, at_ms));
         drop(state);
         self.stopped.store(true, Relaxed);
+        self.changed();
     }
 
     fn key<'a>(&self, job: &Job<'a>, scope: Scope) -> Key<'a> {
@@ -460,7 +468,7 @@ impl Account {
 
     /// 停用、冷却和令牌，不看上限。
     pub(crate) fn unfit(&self, job: &Job<'_>, now_ms: i64) -> Option<Unfit> {
-        if self.stopped.load(Relaxed) {
+        if !self.active.load(Relaxed) || self.stopped.load(Relaxed) {
             return Some(Unfit::Stopped);
         }
         let (expires, retry) = (self.expires_ms.load(Relaxed), self.retry_ms.load(Relaxed));
@@ -474,26 +482,6 @@ impl Account {
         self.inflight.load(Relaxed) as u32
     }
 
-    /// 达到上限时返回最早什么时候会空出来。并发位说不准，按一秒后算。
-    pub(crate) fn full(&self, concurrency: u32, rpm: u32, now_ms: i64) -> Option<Unfit> {
-        // 和归还排在同一个原子的修改序里。归还抢先时重新看计数，不能错过空位。
-        if concurrency != 0 {
-            let mark = |state: u64| {
-                (state as u32 >= concurrency && state & BUSY_SEEN == 0).then_some(state | BUSY_SEEN)
-            };
-            let state = self.inflight.try_update(Relaxed, Relaxed, mark).unwrap_or_else(|seen| seen);
-            if state as u32 >= concurrency {
-                return Some(Unfit::Busy(now_ms + 1000));
-            }
-        }
-        if rpm != 0 {
-            let (window, left) = rpm_window(self.minute.load(Relaxed));
-            if window as u32 >= rpm {
-                return Some(Unfit::Minute(now_ms + left));
-            }
-        }
-        None
-    }
 
     /// 最满窗口的千分比和重置时间。不知道时是 `(u16::MAX, 0)`。
     pub(crate) fn used(&self, now_ms: i64) -> (u16, i64) {
@@ -572,7 +560,7 @@ impl Account {
             }
         }
         let retry_ms = self.retry_ms.load(Relaxed);
-        let full = self.full(config.concurrency, config.rpm, now_ms).is_some();
+        let full = self.full(0, now_ms).is_some();
         let expires_ms = self.expires_ms.load(Relaxed);
         let expired = expires_ms != 0 && expires_ms <= now_ms;
         let live = read(&self.live);
@@ -688,34 +676,6 @@ fn rpm_window(packed: u64) -> (u64, i64) {
 /// 占着一个并发位的守卫。请求取消时也会归还。
 pub struct InFlight(Arc<Account>);
 
-impl InFlight {
-    /// 占一个并发位，记进这一分钟的次数。已经到上限就占不到。
-    /// 每次尝试时间、额外空间 O(1)。两个计数各自原子更新，不发布其他数据。
-    pub(crate) fn take(account: &Arc<Account>, concurrency: u32, rpm: u32) -> Option<InFlight> {
-        let limit = if concurrency == 0 { u32::MAX } else { concurrency };
-        account.inflight.try_update(Relaxed, Relaxed, |state| {
-            ((state as u32) < limit).then_some(state + 1)
-        }).ok()?;
-        // RPM 竞争失败也要归还：这段时间其他请求可能已看到满位。
-        let guard = InFlight(account.clone());
-        if rpm != 0 {
-            account.minute.try_update(Relaxed, Relaxed, |packed| {
-                let (window, _) = rpm_window(packed);
-                ((window as u32) < rpm).then(|| window + 1)
-            }).ok()?;
-        }
-        Some(guard)
-    }
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        let before = self.0.inflight.update(Relaxed, Relaxed, |state| u64::from(state as u32 - 1));
-        if before & BUSY_SEEN != 0 {
-            self.0.freed.notify_waiters();
-        }
-    }
-}
 
 type Gates = HashMap<u32, Vec<Arc<Gate>>>;
 
@@ -731,7 +691,7 @@ struct Core {
     swap: Mutex<()>,
     /// 有账号变了，叫醒后台重新算到期时间。
     wake: Notify,
-    freed: Arc<Notify>,
+    queues: Arc<Queues>,
     sticky: Arc<Sticky>,
     /// 存一条要跨重启的冷却。
     save: OnceLock<Box<dyn Fn(HealthRow) + Send + Sync>>,
@@ -769,7 +729,7 @@ impl Pool {
             gates: Mutex::default(),
             swap: Mutex::default(),
             wake: Notify::new(),
-            freed: Arc::default(),
+            queues: Arc::default(),
             sticky: Arc::default(),
             save: OnceLock::new(),
         }))
@@ -791,13 +751,15 @@ impl Pool {
                         old.configure(channel, config);
                         old.clone()
                     }
-                    _ => Arc::new(Account::new(channel, config, secret, old.map(|a| &**a), &core.freed)),
+                    _ => Arc::new(Account::new(channel, config, secret, old.map(|a| &**a), &core.queues)),
                 };
                 next.insert(config.id, account);
             }
         }
         let old = std::mem::replace(&mut *write(&core.accounts), next);
         for account in old.values().filter(|a| !core.current(a)) {
+            account.active.store(false, Relaxed);
+            account.changed();
             core.forget_stopped(account);
         }
         let new = channels.iter().map(|c| (c.id, Arc::new(c.clone()))).collect();
@@ -836,10 +798,6 @@ impl Pool {
         let gate = Arc::new(Gate { channel, prefix: prefix.clone(), cooling: Cooling::default() });
         gates.push(gate.clone());
         gate
-    }
-
-    pub(crate) fn freed(&self) -> Arc<Notify> {
-        self.0.freed.clone()
     }
 
     /// 会话上次用的账号。
@@ -1255,10 +1213,14 @@ impl Pool {
             }
             Scope::Account | Scope::AccountModel => (&a.cooling, a.key(job, d.scope), Owner::Account(a)),
         };
-        if cooling.punish(key, d.rule, d.until_ms, started_ms, now_ms)
-            && let Some(until_ms) = d.until_ms
-        {
-            self.0.save_cooldown(owner, key, until_ms, d.rule);
+        if cooling.punish(key, d.rule, d.until_ms, started_ms, now_ms) {
+            match d.scope {
+                Scope::Endpoint | Scope::Route => self.0.queues.changed_gate(gate),
+                _ => a.changed(),
+            }
+            if let Some(until_ms) = d.until_ms {
+                self.0.save_cooldown(owner, key, until_ms, d.rule);
+            }
         }
     }
 

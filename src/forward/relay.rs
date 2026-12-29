@@ -22,7 +22,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
-use crate::forward::proxy::{PLAIN_BUDGET, QUEUE_LIMIT, generates};
+use crate::forward::proxy::generates;
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
@@ -49,8 +49,6 @@ const BATCH: usize = 16;
 const BATCH_BYTES: usize = 64 * 1024;
 /// 上游接连两次说没有才写。hyper 在同一轮里会连着问两遍，第二遍时上游的连接任务还没轮到。
 const ASKS: u8 = 2;
-/// 转换时单个事件的上限。
-const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// 直通时没收完的事件最多扣这么多，再长就边收边发。
 const MAX_TAIL: usize = 1024 * 1024;
 
@@ -125,7 +123,7 @@ impl Log {
 
     /// 当前渠道的首字超时。
     pub(crate) fn first_timeout(&self) -> Duration {
-        Duration::from_secs(self.live.as_ref().map_or(120, |live| live.pick.channel.first_timeout.into()))
+        Duration::from_secs(self.live.as_ref().map_or(600, |live| live.pick.channel.first_timeout.into()))
     }
 
     pub(crate) fn kind(&self) -> AccountKind {
@@ -301,7 +299,7 @@ pub(crate) struct Convert {
 
 impl Convert {
     pub(crate) fn new(conversion: Conversion, fallback: Option<Converter>) -> Convert {
-        Convert { frames: Frames::new(MAX_FRAME), conversion, broken: false, fallback }
+        Convert { frames: Frames::new(usize::MAX), conversion, broken: false, fallback }
     }
 
     fn event(&mut self, kind: u8, data: &[u8], out: &mut VecDeque<Bytes>) -> Result<(), Said> {
@@ -317,12 +315,8 @@ impl Convert {
         let Convert { frames, conversion, broken, fallback } = self;
         frames.feed(chunk, |e| {
             if done.is_ok() {
-                done = if e.cut.is_empty() {
-                    let name = std::str::from_utf8(e.name).unwrap_or_default();
-                    translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces)
-                } else {
-                    Err(Said::new("attempt.event_too_large").with("mib", MAX_FRAME >> 20))
-                };
+                let name = std::str::from_utf8(e.name).unwrap_or_default();
+                done = translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces);
             }
         });
         out.extend(pieces);
@@ -398,8 +392,7 @@ pub(crate) struct Answer {
     tail_bytes: usize,
     /// 有一个事件只交出去了一半。
     torn: bool,
-    /// 上游还在排队时就提交了：到这个时刻还没有正文就结束。
-    pub(crate) queued: Option<Instant>,
+    pub(crate) queued: bool,
     pub(crate) preamble: bool,
     in_comment: bool,
 }
@@ -417,7 +410,7 @@ impl Answer {
             tail: Vec::new(),
             tail_bytes: 0,
             torn: false,
-            queued: None,
+            queued: false,
             preamble: true,
             in_comment: false,
         }
@@ -484,7 +477,7 @@ impl Answer {
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.torn || self.tail_bytes > MAX_TAIL && self.queued.is_none() {
+        if self.torn || self.tail_bytes > MAX_TAIL && !self.queued {
             self.flush();
             self.torn = true;
         }
@@ -600,7 +593,7 @@ impl Relay {
     pub(crate) fn new(mut log: Log, answer: Answer) -> Relay {
         let now = Instant::now();
         log.committed = true;
-        let idle = if log.compacts().is_some() { PLAIN_BUDGET } else { log.stream_timeout() };
+        let idle = log.stream_timeout();
         let mut relay = Relay {
             log,
             answer,
@@ -616,7 +609,7 @@ impl Relay {
             opened: false,
         };
         relay.watch();
-        if relay.answer.queued.is_some() {
+        if relay.answer.queued {
             // 客户端干等到现在，马上给它第一个字节。
             relay.ping();
         }
@@ -628,15 +621,10 @@ impl Relay {
             if self.answer.source.is_some() && self.linger.is_some_and(|until| Instant::now() >= until) {
                 self.finish();
             }
-            if self.answer.source.is_some() && let Some(limit) = self.answer.queued {
-                let now = Instant::now();
-                if now >= limit {
-                    self.cut(Said::new("attempt.queue_timeout").with("seconds", QUEUE_LIMIT.as_secs()));
-                } else if now >= self.spoke + KEEPALIVE {
-                    self.spoke = now;
-                    self.ping();
-                    self.emit();
-                }
+            if self.answer.source.is_some() && self.answer.queued && Instant::now() >= self.spoke + KEEPALIVE {
+                self.spoke = Instant::now();
+                self.ping();
+                self.emit();
             }
             if self.emitting || self.answer.source.is_none() {
                 if let Some(chunk) = self.answer.ready.pop_front() {
@@ -688,7 +676,7 @@ impl Relay {
     fn emit(&mut self) {
         // 保活也走这里，那时最近的动静是网关自己，不能往回拨。排队时直通的注释不算数：Codex 只认事件，
         // 网关要按自己的节奏发。
-        if self.answer.queued.is_none() {
+        if !self.answer.queued {
             self.spoke = self.spoke.max(self.heard);
         }
         self.emitting = true;
@@ -700,7 +688,7 @@ impl Relay {
         self.gathered += chunk.len();
         self.log.flight.received(chunk.len());
         self.asked = 0;
-        if self.answer.queued.is_some() && self.answer.preamble {
+        if self.answer.queued && self.answer.preamble {
             self.answer.strip_comments(&mut chunk);
             if chunk.is_empty() {
                 return;
@@ -708,9 +696,6 @@ impl Relay {
         }
         if let Err(reason) = self.answer.feed(chunk) {
             return self.cut(reason);
-        }
-        if self.answer.tail_bytes > MAX_FRAME {
-            return self.cut(Said::new("attempt.reply_too_large"));
         }
         self.watch();
     }
@@ -722,8 +707,8 @@ impl Relay {
             self.opened |= tap.created();
         }
         let over = tap.ended() || tap.failed().is_some();
-        if self.answer.queued.is_some() && (tap.content() || over) {
-            self.answer.queued = None;
+        if self.answer.queued && (tap.content() || over) {
+            self.answer.queued = false;
             self.timer = None;
             if tap.content() && tap.failed().is_none() {
                 self.log.first_content();
@@ -746,11 +731,10 @@ impl Relay {
     fn wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
             // 直通流平时不补保活，排队时例外。
-            let keeping = matches!(self.answer.pipe, Pipe::Convert(_)) || self.answer.queued.is_some();
-            let queued = self.answer.queued.filter(|_| self.linger.is_none());
-            let silent = self.linger.unwrap_or(self.heard + self.idle);
-            let mut next = if keeping { silent.min(self.spoke + KEEPALIVE) } else { silent };
-            next = queued.map_or(next, |limit| next.min(limit));
+            let keeping = matches!(self.answer.pipe, Pipe::Convert(_)) || self.answer.queued;
+            let silent = self.linger.or_else(|| (!self.idle.is_zero()).then(|| self.heard + self.idle));
+            let ping = keeping.then(|| self.spoke + KEEPALIVE);
+            let Some(next) = silent.into_iter().chain(ping).min() else { return Poll::Pending };
             let timer = self.timer.get_or_insert_with(|| Box::pin(sleep_until(next)));
             if timer.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
@@ -763,9 +747,7 @@ impl Relay {
             self.timer = None;
             if self.linger.is_some() {
                 self.finish();
-            } else if queued.is_some_and(|limit| now >= limit) {
-                self.cut(Said::new("attempt.queue_timeout").with("seconds", QUEUE_LIMIT.as_secs()));
-            } else if now >= silent {
+            } else if silent.is_some_and(|at| now >= at) {
                 self.cut(Said::new("attempt.silent").with("seconds", self.idle.as_secs()));
             } else {
                 self.spoke = now;

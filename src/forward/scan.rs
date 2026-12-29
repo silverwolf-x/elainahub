@@ -356,7 +356,9 @@ impl Scan {
                 At::KeyText | At::Text => {
                     let close = self.close_quote(b, i);
                     let end = close.unwrap_or(b.len());
-                    if self.at == At::KeyText || self.slot != Slot::Skip {
+                    if self.at == At::Text && self.slot == Slot::Model {
+                        self.text.extend_from_slice(&b[i..end]);
+                    } else if self.at == At::KeyText || self.slot != Slot::Skip {
                         push_capped(&mut self.text, &b[i..end]);
                     }
                     if close.is_none() {
@@ -526,9 +528,6 @@ impl Scan {
     fn string(&mut self, end: usize) -> Result<(), &'static str> {
         match self.slot {
             Slot::Model => {
-                if end - self.start > CAP {
-                    return Err("attempt.model_long");
-                }
                 let name = self.decoded().ok_or("attempt.model_bad_text")?;
                 self.model = Some((name, self.start..end));
             }

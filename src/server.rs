@@ -390,7 +390,7 @@ async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, lo
 
 pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: watch::Receiver<bool>) {
     let site = Arc::new(Site::load(&app.notices));
-    let engine = Arc::new(Engine::new(app));
+    let engine = Arc::new(Engine::new(app, stopped.clone()));
     let (alive, mut drained) = mpsc::channel::<()>(1);
     let mut failing = false;
     loop {

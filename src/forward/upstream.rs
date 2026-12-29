@@ -35,7 +35,7 @@ use crate::said::{self, Said};
 use crate::types::AccountKind;
 
 /// 建连、代理握手和 TLS 加起来的上限。
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 // 与 AxonHub 一样空闲 90 秒。64 条可容纳 50 并发的一整批 HTTP/1 连接。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const IDLE_PER_HOST: usize = 64;

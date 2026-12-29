@@ -6,11 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use elaina_plugin::{Candidate, agent, operation};
 use hyper::StatusCode;
-use tokio::sync::Notify;
+use crate::accounts::queue::Ticket;
 
 use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit, op_of};
 use crate::channels::names::{Names, is_marked};
@@ -21,12 +22,25 @@ use crate::said::Said;
 use crate::types::{AccountKind, Availability, Next, Protocol, RequestState, Strategy};
 use crate::{accounts::oauth, channels::discover, now_ms, routing::rules};
 
-/// 一次请求最多尝试几次。
-pub const MAX_TRIES: usize = 4;
+#[derive(Default)]
+pub(crate) struct Tried(Vec<u64>);
+
+impl Tried {
+    fn contains(&self, slot: u32) -> bool {
+        self.0.get(slot as usize / 64).is_some_and(|word| word & (1 << (slot % 64)) != 0)
+    }
+
+    pub fn insert(&mut self, slot: u32) {
+        let index = slot as usize / 64;
+        if index >= self.0.len() {
+            self.0.resize(index + 1, 0);
+        }
+        self.0[index] |= 1 << (slot % 64);
+    }
+}
 /// 跳过的原因里唯一能靠启用插件解决的。
 pub(crate) const CLOSED: &str = "attempt.converter_off";
-/// 没有可用的账号时，每个请求最多等这么久。
-const WAIT: Duration = Duration::from_secs(5);
+const RECOVERY: Duration = Duration::from_secs(60);
 /// Claude Code 只显示名字里有 claude 的模型，列表里给别的模型加上这个前缀。
 const VIA: &str = "claude-via-";
 /// 每选一次加一，记在选中的账号上。数字最小的就是最久没轮到的，0 是还没有用过。
@@ -40,8 +54,6 @@ struct Seat {
     prefix: Arc<str>,
     gate: Arc<Gate>,
     priority: u16,
-    concurrency: u32,
-    rpm: u32,
 }
 
 /// 路由里的一个渠道，和它在上游的模型名。
@@ -85,7 +97,6 @@ pub struct Route {
     from: Protocol,
     /// 按先后，前面的用不了才用后面的。
     lanes: Vec<Lane>,
-    freed: Arc<Notify>,
     sticky: Arc<Sticky>,
     /// 会话多少秒没有请求就不再固定账号，0 是不固定。
     keep: u32,
@@ -175,9 +186,9 @@ impl Lane {
     }
 
     /// 占一个位子。刚好被占满时没有。
-    fn take(&self, at: usize, req: &RequestState, why: &'static str) -> Option<Pick> {
+    fn take(&self, at: usize, req: &RequestState, ticket: u64, why: &'static str) -> Option<Pick> {
         let seat = &self.seats[at];
-        let guard = InFlight::take(&seat.account, seat.concurrency, seat.rpm)?;
+        let guard = InFlight::take(&seat.account, ticket)?;
         Some(Pick {
             account: seat.account.clone(),
             channel: self.channel.clone(),
@@ -225,7 +236,8 @@ impl Lane {
 /// 一次选择的条件。
 struct Ask<'a, C> {
     req: &'a RequestState,
-    tried: &'a [u32],
+    tried: &'a Tried,
+    ticket: u64,
     now_ms: i64,
     /// 能不能把请求转成这个协议。
     converts: C,
@@ -253,7 +265,7 @@ impl Route {
         }
         let nearly = if config.quota_percent == 0 { u16::MAX } else { config.quota_percent * 10 };
         let keep = config.sticky_minutes * 60;
-        Route { from, lanes, freed: pool.freed(), sticky: pool.sticky().clone(), keep, nearly }
+        Route { from, lanes, sticky: pool.sticky().clone(), keep, nearly }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -264,63 +276,77 @@ impl Route {
         self.lanes.iter().flat_map(|lane| lane.seats.iter()).any(|seat| seat.protocol != self.from)
     }
 
-    /// 选下一个没试过的候选。`tried` 是试过的 `Pick::slot`。没有可用的就返回最早恢复时间，0 表示不知道。
-    /// 都不可用时才越过猜测的冷却。上游明确给了时间的永远不越过，不管它是什么时候开始的。
-    /// 第一次选时把用不了的都记进 `skipped`。
-    pub fn next(
+    /// 只在选不到时登记。仅队首为 RPM 定时，其余等待交接或状态变化。
+    pub(crate) async fn pick(
         &self,
         req: &RequestState,
-        tried: &[u32],
-        plugins: &Plugins,
-        now_ms: i64,
-        skipped: &mut Vec<(u32, Said)>,
-    ) -> Result<Pick, i64> {
-        let mut scratch = SCRATCH.take();
-        let ask = Ask { req, tried, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
-        let picked = self.choose(&ask, skipped, &mut scratch, |seen| plugins.pick(req, seen));
-        SCRATCH.set(scratch);
-        picked
-    }
-
-    /// 同 `next`，但很快就会有账号可用时等一等，每个请求至多 5 秒，只等一次。
-    pub async fn pick(
-        &self,
-        req: &RequestState,
-        tried: &[u32],
+        tried: &Tried,
         plugins: &Plugins,
         skipped: &mut Vec<(u32, Said)>,
-        waited: &mut bool,
+        left: Option<Duration>,
     ) -> Result<Pick, i64> {
-        let first = self.next(req, tried, plugins, now_ms(), skipped);
-        if *waited || first.is_ok() {
-            return first;
-        }
-        let deadline = Instant::now() + WAIT;
+        let mut ticket = None::<Ticket>;
+        let end = left.map(|d| Instant::now() + d);
+        let mut recovery = None;
         loop {
-            let freed = self.freed.notified();
-            tokio::pin!(freed);
-            // 先登记再看一眼，两者之间空出来的位子才不会错过。
-            freed.as_mut().enable();
-            let until_ms = match self.next(req, tried, plugins, now_ms(), skipped) {
-                Ok(pick) => return Ok(pick),
-                Err(until_ms) => until_ms,
+            let now = now_ms();
+            let ask = Ask {
+                req, tried, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
+                converts: |to| plugins.converter(self.from, to).is_some(),
             };
-            let left = deadline.saturating_duration_since(Instant::now());
-            let ahead = Duration::from_millis((until_ms - now_ms()).max(1) as u64);
-            // 并发位的恢复时间总是写一秒后，不能因为剩下不到一秒就不等。
-            if until_ms == 0 || left.is_zero() || ahead > left.max(Duration::from_secs(1)) {
-                return Err(until_ms);
+            let mut scratch = SCRATCH.take();
+            let result = self.choose(&ask, skipped, &mut scratch, |seen| plugins.pick(req, seen));
+            SCRATCH.set(scratch);
+            let Err(until) = result else { return result };
+            if until == 0 { return Err(0) }
+            let mut wanted = HashMap::new();
+            let mut minute = None;
+            let mut cool = None;
+            let mut retry = false;
+            for lane in &self.lanes {
+                for (at, seat) in lane.seats.iter().enumerate() {
+                    if tried.contains(lane.slot(at)) { continue }
+                    match self.skip(&ask, lane, seat, true) {
+                        Some(Skip::Account(reason @ (Unfit::Busy(_) | Unfit::Minute(_)))) => {
+                            if let Unfit::Minute(end) = reason {
+                                minute = Some(end.min(minute.unwrap_or(end)));
+                            }
+                            wanted.insert(Arc::as_ptr(&seat.account) as usize, (seat.account.clone(), seat.gate.clone()));
+                        }
+                        Some(skip) => if let Some(end) = skip.until_ms() {
+                            cool = Some(end.min(cool.unwrap_or(end)));
+                        },
+                        None => retry = true,
+                    }
+                }
             }
-            *waited = true;
-            tokio::select! {
-                () = tokio::time::sleep(ahead.min(left)) => {}
-                () = freed => {}
+            let queued = !wanted.is_empty();
+            let t = ticket.get_or_insert_with(Ticket::new);
+            if t.sync(wanted) { continue }
+            if retry {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let delay = |end: i64| Duration::from_millis((end - now).max(1) as u64);
+            let soon = cool.map(delay).filter(|d| {
+                let now = Instant::now();
+                let cutoff = *recovery.get_or_insert_with(|| now + RECOVERY);
+                now + *d <= cutoff && end.is_none_or(|at| now + *d <= at)
+            });
+            if !queued && soon.is_none() { return Err(cool.unwrap_or(until)) }
+            let timer = minute.map(delay).into_iter().chain(soon).min();
+            match timer {
+                Some(d) => tokio::select! {
+                    () = t.wake.notified() => {}
+                    () = tokio::time::sleep(d) => {}
+                },
+                None => t.wake.notified().await,
             }
         }
     }
 
     /// 按判定表的下一步，把同一个地址（`Next::Route` 时还要同一个模型）的候选都算作试过。
-    pub fn exclude(&self, slot: u32, next: Next, tried: &mut Vec<u32>) {
+    pub(crate) fn exclude(&self, slot: u32, next: Next, tried: &mut Tried) {
         let whole = match next {
             Next::Endpoint => true,
             Next::Route => false,
@@ -331,8 +357,8 @@ impl Route {
         let gate = &lane.seats[at].gate;
         for other in self.lanes.iter().filter(|other| whole || other.rename == lane.rename) {
             for (at, seat) in other.seats.iter().enumerate() {
-                if Arc::ptr_eq(&seat.gate, gate) && !tried.contains(&other.slot(at)) {
-                    tried.push(other.slot(at));
+                if Arc::ptr_eq(&seat.gate, gate) {
+                    tried.insert(other.slot(at));
                 }
             }
         }
@@ -369,12 +395,12 @@ impl Route {
             Some(unfit) => return Some(Skip::Account(unfit)),
             None => {}
         }
-        seat.account.full(seat.concurrency, seat.rpm, now_ms).map(Skip::Account)
+        seat.account.full(ask.ticket, now_ms).map(Skip::Account)
     }
 
     /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的渠道里只剩名单上的账号。
     fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
-        let ask = Ask { req, tried: &[], now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let ask = Ask { req, tried: &Tried::default(), ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
         for lane in &self.lanes {
             let usable = |seat: &&Seat| self.skip(&ask, lane, seat, false).is_none();
             let mut open: Vec<&Seat> = lane.seats.iter().filter(usable).collect();
@@ -394,7 +420,7 @@ impl Route {
     /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
     /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
-        let ask = Ask { req, tried: &[], now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let ask = Ask { req, tried: &Tried::default(), ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
         let (mut limited, mut login, mut other) = (false, false, false);
         for lane in &self.lanes {
             for seat in lane.seats.iter() {
@@ -439,8 +465,8 @@ impl Route {
         scratch: &mut Scratch,
         advise: impl Fn(&[Candidate]) -> Advice,
     ) -> Result<Pick, i64> {
-        let first = ask.tried.is_empty() && skipped.is_empty();
-        let bound = ask.tried.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
+        let first = ask.tried.0.is_empty() && skipped.is_empty();
+        let bound = ask.tried.0.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
         // 记下原因和找会话上次的账号共用这一遍。
         let mut kept: Option<(&Lane, usize)> = None;
         if first || bound.is_some() {
@@ -463,7 +489,7 @@ impl Route {
             scratch.seen.push(lane.candidate(at, ask.now_ms));
             if advise(&scratch.seen).avoid & 1 == 0
                 && !self.nearly(&scratch.seen[0], ask.now_ms)
-                && let Some(pick) = lane.take(at, ask.req, "attempt.sticky")
+                && let Some(pick) = lane.take(at, ask.req, ask.ticket, "attempt.sticky")
             {
                 return Ok(pick);
             }
@@ -473,7 +499,7 @@ impl Route {
             for lane in &self.lanes {
                 scratch.spots.clear();
                 for (at, seat) in lane.seats.iter().enumerate() {
-                    if ask.tried.contains(&lane.slot(at)) {
+                    if ask.tried.contains(lane.slot(at)) {
                         continue;
                     }
                     match self.skip(ask, lane, seat, guess) {
@@ -493,7 +519,7 @@ impl Route {
                         // 最后一轮也可能输掉竞争。登记满位或分钟截止时间，已经空了就尽快重试。
                         Some(Err(spot)) => {
                             let seat = &lane.seats[spot];
-                            let until = seat.account.full(seat.concurrency, seat.rpm, ask.now_ms)
+                            let until = seat.account.full(ask.ticket, ask.now_ms)
                                 .and_then(|why| Skip::Account(why).until_ms())
                                 .unwrap_or(ask.now_ms);
                             soonest = Some(soonest.map_or(until, |old| old.min(until)));
@@ -543,7 +569,7 @@ impl Route {
         }
         let (spot, why) = lane.choose(spots, now_ms)?;
         let why = if avoiding { "attempt.avoid" } else { why };
-        Some(lane.take(spot, ask.req, why).ok_or(spot))
+        Some(lane.take(spot, ask.req, ask.ticket, why).ok_or(spot))
     }
 
     /// 额度快用完的靠后。不知道什么时候重置的照常用：一直不用它，就再也收不到新的数字。
@@ -667,8 +693,6 @@ impl Source {
                 gate: pool.gate(self.channel.id, &prefix),
                 prefix,
                 priority: config.priority,
-                concurrency: config.concurrency,
-                rpm: config.rpm,
             })
         };
         self.accounts.iter().filter_map(seat).collect()

@@ -398,14 +398,12 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
     };
     let own_strategy = node.choice("strategy", STRATEGIES)?;
     let own_sticky = node.flag("sticky")?;
-    let own_first_timeout = match node.number("first_timeout", 0u32, 0..=240)? {
-        0 => None,
-        seconds => Some(seconds),
+    let timeout = |key: &str| {
+        let wrong = Said::new("config.need_number").with("min", 0).with("max", u32::MAX);
+        node.get(key, wrong, |item| u32::try_from(item.as_integer()?).ok())
     };
-    let own_stream_timeout = match node.number("stream_timeout", 0u32, 0..=3600)? {
-        0 => None,
-        seconds => Some(seconds),
-    };
+    let own_first_timeout = timeout("first_timeout")?;
+    let own_stream_timeout = timeout("stream_timeout")?;
     let own_enabled = node.flag("enabled")?.unwrap_or(true);
     Ok(Channel {
         id,
@@ -528,6 +526,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         server.known(&[
             "listen", "allowed_hosts", "proxy", "replay_unknown", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
             "strategy", "sticky", "max_tries", "stream_timeout", "first_timeout",
+            "max_body_mb", "max_total_body_mb", "wait_timeout",
         ]);
         let listen = server.text("listen")?;
         config.listen = if listen.is_empty() { DEFAULT_LISTEN.into() } else { listen };
@@ -539,9 +538,12 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
         config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);
-        config.max_tries = server.number("max_tries", config.max_tries, 1..=10)?;
-        config.stream_timeout = server.number("stream_timeout", config.stream_timeout, 10..=3600)?;
-        config.first_timeout = server.number("first_timeout", config.first_timeout, 10..=240)?;
+        config.max_body_mb = server.number("max_body_mb", config.max_body_mb, 0..=u32::MAX)?;
+        config.max_total_body_mb = server.number("max_total_body_mb", config.max_total_body_mb, 0..=u32::MAX)?;
+        config.wait_timeout = server.number("wait_timeout", config.wait_timeout, 0..=u32::MAX)?;
+        config.max_tries = server.number("max_tries", config.max_tries, 0..=u32::MAX)?;
+        config.stream_timeout = server.number("stream_timeout", config.stream_timeout, 0..=u32::MAX)?;
+        config.first_timeout = server.number("first_timeout", config.first_timeout, 0..=u32::MAX)?;
         config.strategy = server.choice("strategy", STRATEGIES)?.unwrap_or_default();
         config.sticky = server.flag("sticky")?.unwrap_or(true);
     }
