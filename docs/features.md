@@ -25,6 +25,8 @@
 
 ### 协议转换
 
+做到哪一步见 [PROTOCOLS.md](../PROTOCOLS.md)。下表只记做法的出处。
+
 | 功能（位置） | 做什么 | 好在哪里 | 来源 | 钩子 | 热路径代价 | 关掉后 | 默认 | 状态 |
 |---|---|---|---|---|---|---|---|---|
 | `translate-respan`<br/>`plugins/translate`（自己实现，未用 respan） | 四种协议互转 | 纯库、无 IO、许可证宽松，是现成最大的轮子 | [respan-gateway `src/lib.rs:19-27`](https://github.com/respanai/respan-gateway/blob/1bfda572988ff062ee9ffe11ce168514a0b6d48f/crates/formats/conversation-http/src/lib.rs#L19-L27)，依赖 | 转换端口 | 只在协议不同时发生 | 同协议直通 | 开 | 已做 |
