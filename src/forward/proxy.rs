@@ -360,12 +360,11 @@ fn no_continuation(log: Log) -> Response<Body> {
     response
 }
 
-/// 改过的正文，和模型名在里面的位置。原来的已经扫过一遍，不会带来新的错误；万一有，就当作没改成。
-fn ranged(body: Vec<u8>) -> Option<(Bytes, Option<Range<usize>>)> {
+/// 改过的正文里模型名的位置。原来的已经扫过一遍，不会带来新的错误；万一有，就当作没找到。O(正文)，只在要换名字时用。
+fn model_range(body: &[u8]) -> Option<Range<usize>> {
     let mut scan = Scan::new(false);
-    scan.feed(&body).ok()?;
-    let range = scan.model().map(|(_, range)| range.clone());
-    Some((body.into(), range))
+    scan.feed(body).ok()?;
+    scan.model().map(|(_, range)| range.clone())
 }
 
 /// 把回复换成一段 JSON。
@@ -451,8 +450,8 @@ struct Flow<'a> {
     renewed: bool,
     version: u32,
     waited: bool,
-    /// 剥掉加密推理后的正文，和模型名在里面的位置。
-    stripped: Option<(Bytes, Option<Range<usize>>)>,
+    /// 剥掉加密推理后的正文。
+    stripped: Option<Bytes>,
     /// 剥过以后，正文里还有压缩密文。
     sealed: bool,
     /// 这一次把旧写法的压缩请求改成了新写法。
@@ -646,7 +645,7 @@ impl Flow<'_> {
         let continues = account.kind == AccountKind::Codex
             && target == Protocol::Responses
             && self.log.record().req.operation == operation::GENERATE
-            && scan::member(&self.latest(), "previous_response_id").is_some_and(|id| id != b"null");
+            && self.upload.scan.continues();
         let sent = match ready {
             Err(message) => Err((Lost::Connect, message)),
             Ok((client, request)) => {
@@ -1319,14 +1318,14 @@ impl Flow<'_> {
     fn strip(&mut self) -> bool {
         let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
-        self.stripped = scan::without_encrypted_reasoning(&body).and_then(ranged);
+        self.stripped = scan::without_encrypted_reasoning(&body).map(Bytes::from);
         self.stripped.is_some()
     }
 
     /// 完整的正文，剥过就是剥过的。
     fn latest(&self) -> Bytes {
         match &self.stripped {
-            Some((body, _)) => body.clone(),
+            Some(body) => body.clone(),
             None => self.upload.whole(),
         }
     }
@@ -1394,20 +1393,20 @@ impl Flow<'_> {
             path.truncate(path.trim_end_matches("/compact").len());
             let body = compact::request(&self.latest(), self.log.kind() != AccountKind::ApiKey);
             let unfit = || Unsendable::Convert(Said::new("attempt.compact_input"));
-            Some(body.and_then(ranged).ok_or_else(unfit)?)
+            Some(body.map(Bytes::from).ok_or_else(unfit)?)
         } else if let Some(forced) = forced {
             let whole = self.latest();
             let session = scan::session_header(&self.log.record().req.headers);
-            match forced.apply(&whole, session).and_then(ranged) {
-                Some(fixed) => Some(fixed),
-                None => self.stripped.clone(),
-            }
+            forced.apply(&whole, session).map(Bytes::from).or_else(|| self.stripped.clone())
         } else {
             self.stripped.clone()
         };
         let name = renamed.as_ref().map(|_| escaped(model));
         let body = match &edited {
-            Some((body, range)) => SendBody::new(vec![body.clone()], body.len() as u64, range.as_ref().zip(name)),
+            Some(body) => {
+                let range = name.as_ref().and_then(|_| model_range(body));
+                SendBody::new(vec![body.clone()], body.len() as u64, range.as_ref().zip(name))
+            }
             None => self.upload.body(renamed.as_ref().map(|(_, range)| range).zip(name)),
         };
         Ok((path, body, Pipe::Direct))

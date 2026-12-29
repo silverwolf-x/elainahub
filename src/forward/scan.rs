@@ -177,6 +177,8 @@ enum Slot {
     UserId,
     Role,
     Metadata,
+    /// `previous_response_id`，只记有没有。
+    Previous,
     /// 装着强度的对象。
     Reasoning,
     Generation,
@@ -194,6 +196,7 @@ impl Slot {
             // 有的上游认字段名不分大小写。
             (Slot::Root, key) if key.eq_ignore_ascii_case(b"model") => Slot::Model,
             (Slot::Root, b"stream") => Slot::Stream,
+            (Slot::Root, b"previous_response_id") => Slot::Previous,
             (Slot::Root, b"reasoning_effort") => Slot::Effort,
             // Anthropic 的快速模式写在 `speed` 里。
             (Slot::Root, b"service_tier" | b"speed") => Slot::Tier,
@@ -269,6 +272,8 @@ pub struct Scan {
     ignore_model: bool,
     model: Option<(String, Range<usize>)>,
     stream: bool,
+    /// 正文续接上一次回复。
+    continues: bool,
     effort: Option<Box<str>>,
     tier: Option<Box<str>>,
     top_p: Option<f64>,
@@ -319,6 +324,11 @@ impl Scan {
 
     pub fn stream(&self) -> bool {
         self.stream
+    }
+
+    /// 最外层有不是 `null` 的 `previous_response_id`。
+    pub fn continues(&self) -> bool {
+        self.continues
     }
 
     /// 出错表示这个请求不能转发，返回给人看的原因。JSON 有别的毛病时静静停下，交给上游去说。
@@ -430,6 +440,7 @@ impl Scan {
 
     fn open(&mut self, object: bool) -> Result<(), &'static str> {
         self.model_is_text()?;
+        self.continues |= self.slot == Slot::Previous;
         if self.slot == Slot::Message {
             self.trigger = false;
         }
@@ -517,6 +528,7 @@ impl Scan {
                 let name = self.decoded().ok_or("attempt.model_bad_text")?;
                 self.model = Some((name, self.start..end));
             }
+            Slot::Previous => self.continues = true,
             Slot::Effort => self.effort = self.decoded().map(String::into_boxed_str),
             // 两个都写时，要了快速的算数。
             Slot::Tier if self.tier.as_deref() != Some("fast") => self.tier = self.decoded().map(String::into_boxed_str),
@@ -550,6 +562,7 @@ impl Scan {
         self.model_is_text()?;
         match self.slot {
             Slot::Stream => self.stream = self.text == b"true",
+            Slot::Previous => self.continues = self.text != b"null",
             Slot::TopP => self.top_p = std::str::from_utf8(&self.text).ok().and_then(|t| t.parse().ok()),
             _ => {}
         }
