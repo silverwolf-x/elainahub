@@ -98,6 +98,10 @@ impl Flights {
         lock(&self.0).remove(&id);
     }
 
+    pub(crate) fn any(&self) -> bool {
+        !lock(&self.0).is_empty()
+    }
+
     fn all(&self) -> Vec<Arc<Flight>> {
         lock(&self.0).values().cloned().collect()
     }

@@ -1,6 +1,6 @@
 import { signal } from "nsh";
 import { t } from "nsh/i18n";
-import { type Backup, call, configureServer, type DiskUsage, Failure, type Phone, type SettingsState, type StoragePart, type Update, why } from "../../api";
+import { type Backup, call, configureServer, type DiskUsage, Failure, type Phone, redeem, type SettingsState, type StoragePart, type Update, why } from "../../api";
 import { complain, toast } from "../../ui";
 
 export const state = signal<SettingsState | null>(null);
@@ -17,9 +17,47 @@ export async function load() {
     problem.set("");
     const [p, u, d, b, s] = await Promise.all([call<Phone>("GET", "phone"), call<Update>("GET", "update"), call<DiskUsage>("GET", "storage"), call<{ items: Backup[] }>("GET", "config/backups"), call<{ items: StoragePart[] }>("GET", "storage/parts")]);
     phone.set(p); update.set(u); disk.set(d); backups.set(b.items); parts.set(s.items);
+    if (u.step) void follow();
   } catch (error) {
     problem.set(why(error));
     if (state()) complain(error);
+  }
+}
+
+/** 更新时网关关了，还没回来。 */
+export const restarting = signal(false);
+let following = false;
+/** 每秒问一次更新到哪了，到装完或失败为止。换了版本由 followHello 重新加载页面。ticket 用来换重启后的管理口令。 */
+export async function follow(ticket?: string | null) {
+  if (following) return;
+  following = true;
+  let gone = 0;
+  try {
+    for (;;) {
+      await new Promise<void>((done) => setTimeout(done, 1000));
+      try {
+        if (gone && ticket) { await redeem(ticket); ticket = null; }
+        const now = await call<Update>("GET", "update");
+        update.set(now);
+        if (!now.step) return;
+        gone = 0;
+        restarting.set(false);
+      } catch (error) {
+        const code = error instanceof Failure ? error.code : "";
+        if (code === "timeout") continue;
+        // 网关停下时发出的请求可能连到了重开后的程序，旧口令不认，当场换新的。
+        if (code === "forbidden" && ticket) { await redeem(ticket); ticket = null; continue; }
+        if (code !== "network") throw error;
+        gone ||= Date.now();
+        restarting.set(true);
+        if (Date.now() - gone > 120_000) throw new Error(t("settings.not_back"));
+      }
+    }
+  } catch (error) {
+    complain(error);
+  } finally {
+    following = false;
+    restarting.set(false);
   }
 }
 

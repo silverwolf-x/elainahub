@@ -8,7 +8,7 @@ import { Button, Card, complain, Confirm, CopyButton, EditField, Empty, Icon, ty
 import { RING, WASH } from "../ui/tokens";
 import { STRATEGY } from "./channels/cells";
 import { Access } from "./settings/Access";
-import { act, ask, load, phone, problem, put, save, state, update } from "./settings/api";
+import { act, ask, follow, load, phone, problem, put, restarting, save, state, update } from "./settings/api";
 import { Amounts, Either, Flag, Names, Row, Typed } from "./settings/Row";
 import { Storage } from "./settings/Storage";
 
@@ -90,25 +90,37 @@ async function check() {
   await act(() => call("POST", "update/check"));
   busy.set("");
 }
+const install = () => ask.set({
+  title: t("settings.install_update"), text: t("settings.install_warn"), action: t("settings.install"),
+  run: () => act(async () => { void follow((await call<{ ticket: string | null }>("POST", "update/install")).ticket); }),
+});
+/** 正在更新时说到哪一步，没在更新是空的。 */
+const doing = () => {
+  const step = update()?.step;
+  if (restarting()) return t("settings.restarting");
+  if (step?.name === "downloading") return t("settings.downloading", { percent: Math.floor((step.done * 100) / step.total) });
+  return step?.name === "waiting" ? t("settings.draining") : step ? t("settings.installing") : "";
+};
 const REPO = "https://github.com/silverwolf-x/elainahub";
 function Updates() {
   const visit = () => openUrl(REPO).then(({ opened }) => { if (!opened) throw new Error(t("channels.no_browser")); }).catch(complain);
   const found = () => {
     const u = update();
     if (!u) return t("settings.reading");
+    if (doing()) return doing();
     // 查到了版本时，error 只是某个来源没通，接在结果后面说。
     if (u.error && !u.latest) return say(u.error);
     const result = u.newer ? (u.installed ? t("settings.newer", { version: u.latest ?? "" }) : t("settings.newer_portable", { version: u.latest ?? "" }))
       : u.checked_ms ? t("settings.latest", { when: T.ago(u.checked_ms) }) : t("settings.never_checked");
     return u.error ? result + " · " + say(u.error) : result;
   };
-  const failed = () => !!update()?.error && !update()?.latest;
+  const failed = () => !doing() && !!update()?.error && !update()?.latest;
   return (
     <Card flush>
       <Row title={"elainahub " + state()!.version} note={found()} tone={failed() ? "red" : update()?.newer ? "yellow" : "muted"}>
         <View class="flex-row items-center gap-2">
           <If when={update()?.newer && update()?.url}><CopyButton label={t("settings.copy_release")} text={() => update()!.url!} /></If>
-          <If when={update()?.newer && update()?.installed}><Button size="sm" variant="primary" text={t("settings.install_restart")} onPress={() => ask.set({ title: t("settings.install_update"), text: t("settings.install_warn"), action: t("settings.install"), run: () => act(() => call("POST", "update/install"), t("settings.installing")) })} /></If>
+          <If when={update()?.newer && update()?.installed}><Button size="sm" variant="primary" text={t("settings.install_restart")} busy={!!doing()} onPress={install} /></If>
           <Button size="sm" icon="refresh" text={t("settings.check_update")} busy={busy() === "check"} onPress={check} />
           <Button size="sm" icon="external" text="GitHub" tip={REPO} onPress={() => void visit()} />
         </View>

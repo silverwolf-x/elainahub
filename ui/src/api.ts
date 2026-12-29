@@ -279,6 +279,8 @@ export function followHello() {
   return listen((event, data) => {
     if (event !== "hello" && event !== "config") return;
     const { language, version: now } = data as { language: string; version?: string };
+    // 网关换了版本，页面还是旧的。界面代码跑在页面里的一个隐藏 iframe 里，要重新加载的是最外层；托盘面板没有 top。
+    if (now && version() && now !== version()) (globalThis as { top?: { location: { reload(): void } } }).top?.location.reload();
     if (now) version.set(now);
     if (language !== seen) useLanguage(seen = language);
   });
@@ -428,7 +430,9 @@ export interface SettingsState {
   headers: { enabled: boolean; keep_days: number; unknown_response: "value" | "length"; unknown_request: "value" | "length"; record: string[] };
 }
 export interface Phone { key: string | null; addresses: string[]; error: Said | null }
-export interface Update { channel: "release" | "prerelease"; auto: boolean; current: string; latest: string | null; newer: boolean; notes: string | null; url: string | null; checked_ms: number | null; installed: boolean; error: Said | null }
+export interface Update { channel: "release" | "prerelease"; auto: boolean; current: string; latest: string | null; newer: boolean; notes: string | null; url: string | null; checked_ms: number | null; installed: boolean; step: UpdateStep | null; error: Said | null }
+/** 正在做的更新走到哪一步。done 和 total 是字节数。 */
+export type UpdateStep = { name: "downloading"; done: number; total: number } | { name: "waiting" } | { name: "installing" };
 export interface DiskUsage { disk_bytes: number; limit_bytes: number; oldest_ms: number; error: Said | null }
 export interface Backup { n: number; bytes: number }
 export interface StoragePart { kind: string; bytes: number }
