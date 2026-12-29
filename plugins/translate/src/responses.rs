@@ -550,6 +550,10 @@ pub struct Upstream {
     nameless: Vec<u64>,
     /// 当前推理项里有几段摘要。
     parts: u32,
+    /// 正在往外写的推理项。
+    active: Option<u64>,
+    /// 和它交错到达的别的推理项：编号、攒下的文字、已经结束时它的密文。
+    held: Vec<(u64, String, Option<String>)>,
 }
 
 impl Upstream {
@@ -581,7 +585,8 @@ impl Upstream {
                     }
                 }
                 let opened = self.sealed.take().unwrap_or_default();
-                flow.seal(item.str("encrypted_content").filter(|s| !s.is_empty()).unwrap_or(&opened), false);
+                let seal = item.str("encrypted_content").filter(|s| !s.is_empty()).unwrap_or(&opened);
+                self.sealed_off(index, seal, flow);
             }
             "function_call" => {
                 let args = item.str("arguments").unwrap_or_default();
@@ -602,6 +607,38 @@ impl Upstream {
             kind => flow.losses.add(&format!("response.output[].{kind}")),
         }
         Ok(())
+    }
+
+    /// 推理按项分开，签名配给自己那项（同 AxonHub）。时间 O(事件长度 + 交错的项数)，空间是交错那几项的文字。
+    fn thought(&mut self, index: u64, text: &str, flow: &mut Flow) {
+        if *self.active.get_or_insert(index) == index {
+            return flow.thinking(text);
+        }
+        match self.held.iter_mut().find(|h| h.0 == index) {
+            Some(held) => held.1.push_str(text),
+            None => self.held.push((index, text.to_owned(), None)),
+        }
+    }
+
+    /// 一项推理结束。不是正在写的那项就先记下密文，轮到它再封。
+    fn sealed_off(&mut self, index: u64, seal: &str, flow: &mut Flow) {
+        if self.active.is_some_and(|a| a != index) {
+            match self.held.iter_mut().find(|h| h.0 == index) {
+                Some(held) => held.2 = Some(seal.to_owned()),
+                None => self.held.push((index, String::new(), Some(seal.to_owned()))),
+            }
+            return;
+        }
+        flow.seal(seal, false);
+        self.active = None;
+        while self.active.is_none() && !self.held.is_empty() {
+            let (next, text, seal) = self.held.remove(0);
+            flow.thinking(&text);
+            match seal {
+                Some(seal) => flow.seal(&seal, false),
+                None => self.active = Some(next),
+            }
+        }
     }
 
     fn open(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) {
@@ -662,7 +699,20 @@ impl Reader for Upstream {
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 self.see(index);
-                flow.thinking(delta);
+                self.thought(index, delta, flow);
+            }
+            // 上游没发增量、也可能不发 `output_item.done`：参数只在这里。
+            "response.function_call_arguments.done" => {
+                if !self.nameless.contains(&index) {
+                    let sent = self.sent.iter().rfind(|(i, _)| *i == index).map(|(_, n)| *n);
+                    if sent.is_none() || flow.partial(index) {
+                        let args = data.str("arguments").unwrap_or_default();
+                        let rest = args.get(sent.unwrap_or(0)..).unwrap_or_default();
+                        self.see(index);
+                        self.sent.push((index, args.len()));
+                        flow.args(index, rest)?;
+                    }
+                }
             }
             "response.function_call_arguments.delta" => {
                 // 名字没到的调用还没开，结束事件里有完整参数。
@@ -727,7 +777,6 @@ impl Reader for Upstream {
             | "response.reasoning_text.done"
             | "response.reasoning_summary_text.done"
             | "response.reasoning_summary_part.done"
-            | "response.function_call_arguments.done"
             | "response.metadata"
             | "response.headers"
             | "keepalive" => {}

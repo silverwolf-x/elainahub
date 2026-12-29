@@ -586,7 +586,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         let name = context.model.to_ascii_lowercase();
         let kimi = name.contains("kimi-k3");
         let forced = kimi || name.contains("glm-5.3") || name.contains("glm-5.4");
-        if carries && !forced && effort == Some(Effort::None) {
+        // MiMo、MiniMax 只回传历史推理；关思考没查到它们的官方写法，不写。
+        let unknown = name.contains("mimo") || name.contains("minimax");
+        if carries && !forced && !unknown && effort == Some(Effort::None) {
             // DeepSeek、GLM、Kimi 默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {
