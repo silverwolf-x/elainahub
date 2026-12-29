@@ -904,7 +904,7 @@ async fn align(app: &Arc<App>, busy: &Busy, id: u32, login: Login, chosen: Optio
     let refused = Said::new("site.key_session");
     let need_paste: Vec<Value> = keys
         .iter()
-        .filter(|(_, got)| got.as_ref().err() == Some(&refused))
+        .filter(|&(_, got)| got.as_ref().err() == Some(&refused))
         .map(|(at, _)| json!({ "name": named(&fresh[*at]), "group": fresh[*at].group }))
         .collect();
     keys.retain(|_, got| got.as_ref().err() != Some(&refused));
