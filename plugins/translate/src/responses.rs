@@ -531,6 +531,8 @@ pub struct Upstream {
     seen: Vec<u64>,
     /// 上游发过输出项事件。
     listed: bool,
+    /// 有的上游只在推理项开头给密文。
+    sealed: Option<String>,
     /// 每个调用已经收到多少字节参数。
     sent: Vec<(u64, usize)>,
     /// 开头没给工具名、等结束事件补的输出项。
@@ -567,7 +569,8 @@ impl Upstream {
                         flow.thinking(part.str("text").unwrap_or_default());
                     }
                 }
-                flow.seal(item.str("encrypted_content").unwrap_or_default(), false);
+                let opened = self.sealed.take().unwrap_or_default();
+                flow.seal(item.str("encrypted_content").filter(|s| !s.is_empty()).unwrap_or(&opened), false);
             }
             "function_call" => {
                 let args = item.str("arguments").unwrap_or_default();
@@ -596,7 +599,10 @@ impl Upstream {
             Some("function_call") => {
                 flow.call(index, item.str("call_id").unwrap_or_default(), item.str("name").unwrap_or_default());
             }
-            Some("reasoning") => self.parts = 0,
+            Some("reasoning") => {
+                self.parts = 0;
+                self.sealed = item.str("encrypted_content").map(str::to_owned);
+            }
             _ => {}
         }
     }
@@ -686,6 +692,10 @@ impl Reader for Upstream {
                 flow.finish();
             }
             "response.failed" | "response.cancelled" => {
+                // 失败的请求上游照样收钱，用量要记。
+                if let Some(usage) = data.at(&["response", "usage"]) {
+                    flow.usage.merge(usage_of(usage));
+                }
                 let why = data.at(&["response", "error", "message"]).and_then(Node::text);
                 let why = why.or_else(|| data.get("response").and_then(broken));
                 flow.code_from(data.get("response").unwrap_or(data));
@@ -904,7 +914,12 @@ fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option
     if let Some(usage) = usage {
         o.object("usage", |o| {
             o.put("input_tokens", usage.input);
-            o.object("input_tokens_details", |o| o.put("cached_tokens", usage.cache_read));
+            o.object("input_tokens_details", |o| {
+                o.put("cached_tokens", usage.cache_read);
+                if usage.cache_write > 0 {
+                    o.put("cache_write_tokens", usage.cache_write);
+                }
+            });
             o.put("output_tokens", usage.output);
             o.object("output_tokens_details", |o| o.put("reasoning_tokens", usage.reasoning));
             o.put("total_tokens", usage.input + usage.output);
@@ -1028,7 +1043,11 @@ impl Client {
                 });
             }
             Shape::Call(Form::Function) => {
-                self.about("response.function_call_arguments.done", id, out, |o| o.escaped("arguments", text));
+                self.about("response.function_call_arguments.done", id, out, |o| {
+                    o.str("call_id", &item.call_id);
+                    o.str("name", &item.name);
+                    o.escaped("arguments", text);
+                });
             }
             Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));

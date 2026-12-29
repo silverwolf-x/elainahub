@@ -645,7 +645,9 @@ fn usage_of(node: &Node<'_>) -> Usage {
             .or_else(|| node.get("cached_tokens").and_then(Node::as_u64))
             .unwrap_or(0),
         cache_write: nested(["prompt_tokens_details", "cache_write_tokens"]).unwrap_or(0),
-        reasoning: nested(["completion_tokens_details", "reasoning_tokens"]).unwrap_or(0),
+        reasoning: nested(["completion_tokens_details", "reasoning_tokens"])
+            .or_else(|| node.get("reasoning_tokens").and_then(Node::as_u64))
+            .unwrap_or(0),
     }
 }
 
@@ -654,7 +656,12 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
         o.put("prompt_tokens", usage.input);
         o.put("completion_tokens", usage.output);
         o.put("total_tokens", usage.input + usage.output);
-        o.object("prompt_tokens_details", |o| o.put("cached_tokens", usage.cache_read));
+        o.object("prompt_tokens_details", |o| {
+            o.put("cached_tokens", usage.cache_read);
+            if usage.cache_write > 0 {
+                o.put("cache_write_tokens", usage.cache_write);
+            }
+        });
         o.object("completion_tokens_details", |o| o.put("reasoning_tokens", usage.reasoning));
     });
 }
@@ -680,7 +687,9 @@ fn stop_text(stop: Stop) -> &'static str {
 
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
     let error = data.get("error")?;
-    Some(error.text().or(error.str("message")).unwrap_or("The upstream reported an error without a reason"))
+    let nested = || error.at(&["error", "message"]).and_then(Node::text).or_else(|| error.str("msg"));
+    let told = error.text().or_else(|| error.str("message")).or_else(nested);
+    Some(told.unwrap_or("The upstream reported an error without a reason"))
 }
 
 /// 有的上游把推理写进正文开头的 `<think>` 里。

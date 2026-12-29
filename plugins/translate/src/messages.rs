@@ -661,7 +661,7 @@ fn stop_text(stop: Stop) -> &'static str {
 }
 
 fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
-    node.at(&["error", "message"]).and_then(Node::text).unwrap_or("The upstream reported an error without a reason")
+    chat::message_of(node).or_else(|| node.str("message")).unwrap_or("The upstream reported an error without a reason")
 }
 
 /// 读 Anthropic 的响应。

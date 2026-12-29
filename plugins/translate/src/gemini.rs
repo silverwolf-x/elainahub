@@ -423,25 +423,26 @@ fn write_tools(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<
                         }
                         chat::write_schema(o.key("parametersJsonSchema"), tool);
                     });
-                    if tool.strict {
-                        context.lose(Field::Strict);
-                    }
                 }
             });
         });
     });
-    if let Some(choice) = &request.tool_choice {
+    // 有严格工具时用 VALIDATED 代替 AUTO，让 Gemini 按模式校验参数（同 AxonHub）。
+    let strict = request.tools.iter().any(|t| t.strict);
+    let choice = request.tool_choice.as_ref();
+    if choice.is_some() || strict {
         o.object("toolConfig", |o| {
             o.object("functionCallingConfig", |o| {
                 o.str(
                     "mode",
                     match choice {
-                        Choice::Auto => "AUTO",
-                        Choice::None => "NONE",
-                        Choice::Required | Choice::Tool(_) => "ANY",
+                        None | Some(Choice::Auto) if strict => "VALIDATED",
+                        None | Some(Choice::Auto) => "AUTO",
+                        Some(Choice::None) => "NONE",
+                        Some(Choice::Required | Choice::Tool(_)) => "ANY",
                     },
                 );
-                if let Choice::Tool(name) = choice {
+                if let Some(Choice::Tool(name)) = choice {
                     o.list("allowedFunctionNames", |l| l.str(name));
                 }
             });
@@ -573,6 +574,9 @@ impl Upstream {
         flow.start(data.str("responseId").unwrap_or_default(), data.str("modelVersion").unwrap_or_default());
         if let Some(usage) = data.get("usageMetadata") {
             flow.usage.merge(usage_of(usage));
+        }
+        if data.list("candidates").len() > 1 {
+            flow.losses.add("response.candidates[1..]");
         }
         let Some(candidate) = data.list("candidates").first() else { return Ok(None) };
         for part in candidate.get("content").map(|c| c.list("parts")).unwrap_or_default() {
