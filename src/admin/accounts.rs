@@ -474,7 +474,7 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
             // 查不到额度不影响使用，原因放在横幅里。
             let code = format!("usage.{id}");
             match app.pool.limits(&app, id).await {
-                Ok(()) => app.notices.clear(&code),
+                Ok(_) => app.notices.clear(&code),
                 Err(why) => app.notices.raise(
                     "info",
                     &code,
@@ -519,10 +519,10 @@ pub(super) fn delete(app: &App, id: u32) -> Outcome {
 }
 
 pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
-    if app.pool.get(id).is_none() {
+    let Some(account) = app.pool.get(id) else {
         return Err(Failure::missing("error.account_missing"));
-    }
-    if action == "balance" {
+    };
+    if action == "quota" && !account.plan_quota() {
         let balance = app.pool.balance(id).await.map_err(Failure::upstream)?;
         return Ok(json!({ "balance": balance }));
     }
@@ -533,7 +533,7 @@ pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
         }
         "reset-credit" => app.pool.use_reset_credit(id).await.map(Some),
         "refresh" => app.pool.refresh(id).await.map(|()| Some(Said::new("login.refreshed"))),
-        _ => app.pool.limits(app, id).await.map(|()| Some(Said::new("login.usage_updated"))),
+        _ => app.pool.limits(app, id).await.map(|note| Some(note.unwrap_or_else(|| Said::new("login.usage_updated")))),
     };
     message.map(|message| json!({ "message": message })).map_err(Failure::upstream)
 }

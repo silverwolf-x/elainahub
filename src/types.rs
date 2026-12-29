@@ -447,7 +447,9 @@ pub struct AccountView {
     pub windows: Vec<QuotaWindow>,
     /// 用密钥的账号查到的余额。还没查过是空。
     pub balance: Option<crate::accounts::balance::Balance>,
-    /// 登录账号最近一次查官方用量的时间（0 是还没查过）和失败原因。
+    /// 查的是限额窗口（登录账号和官方 Anthropic 密钥），其余查余额。
+    pub plan_quota: bool,
+    /// 最近一次查限额的时间（0 是还没查过），和没查到或没返回限额的原因。
     pub usage_checked_ms: i64,
     pub usage_error: Option<Said>,
     /// 订阅到期时间和重置券。查不到是空，不当成 0。

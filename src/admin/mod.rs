@@ -375,7 +375,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
 
         ("DELETE", ["accounts", n]) => accounts::delete(app, id(n)?),
-        ("POST", ["accounts", n, action @ ("reset" | "refresh" | "usage" | "balance" | "reset-credit")]) => {
+        ("POST", ["accounts", n, action @ ("reset" | "refresh" | "quota" | "reset-credit")]) => {
             accounts::act(app, id(n)?, action).await
         }
 

@@ -322,7 +322,7 @@ export interface Account {
   id: number; label: string; note: string; kind: AccountKind; key_tail: string; email: string; plan: string;
   enabled: boolean; priority: number; concurrency: number; rpm: number; proxy: string;
   status: AccountState; limited: { what: Said; until_ms: number; reason: Said }[]; notice: Said[];
-  windows: QuotaWindow[]; balance: Balance | null; usage_checked_ms: number; usage_error: Said | null;
+  windows: QuotaWindow[]; balance: Balance | null; plan_quota: boolean; usage_checked_ms: number; usage_error: Said | null;
   plan_expires_ms: number | null; reset_credits: { available: number; expires_ms: number | null } | null;
   inflight: number; token_expires_at_ms: number | null; last_error: Said | null; last_used_ms: number;
   recent: boolean[];
@@ -393,7 +393,7 @@ export const loginStatus = (ticket: string) => call<LoginStatus>("GET", `login/$
 export const deviceLogin = (ticket: string) => call<LoginStatus>("POST", `login/${ticket}/device`);
 export const cancelLogin = (ticket: string) => call<unknown>("DELETE", `login/${ticket}`);
 export const finishLogin = (ticket: string, url: string) => call<LoginStatus>("POST", `login/${ticket}/callback`, { url });
-export const accountAction = (id: number, action: "reset" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
+export const accountAction = (id: number, action: "reset" | "refresh" | "quota" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
 /** 账号的凭据原文。不带 value 是查看，带上是改成它。 */
 export const accountSecret = async (id: number, value?: string) => (await call<{ content?: string }>("POST", `accounts/${id}/secret`, { value })).content ?? "";
 
