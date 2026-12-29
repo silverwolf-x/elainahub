@@ -520,7 +520,7 @@ impl Plugin for Translate {
         };
         if client == upstream {
             let Context { model, vendor, mut losses, .. } = context;
-            let clean = signature::scrub(body.raw, &body, client, model, &vendor, &mut losses);
+            let clean = signature::scrub(body.raw, &body, client, model, &vendor, quirks.str("vendor") == Some("anthropic"), &mut losses);
             out.bytes(clean.as_bytes());
             report(&mut losses, settings.loss_report, out);
             return Ok(Convert::Same(client));

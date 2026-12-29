@@ -145,7 +145,7 @@ pub fn plain_id(id: &str) -> Text<'_> {
 
 /// 同协议直通前的清洗：本厂的签名去掉标记，别家的连推理一起去掉。其余字节不动。
 /// 时间 O(正文)，只复制一次。
-pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, losses: &mut Losses) -> String {
+pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, anthropic: bool, losses: &mut Losses) -> String {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     // Gemini 的模型名在路径里。
     if let Some(old) = root.get("model").filter(|_| client != protocol::GEMINI) {
@@ -165,7 +165,7 @@ pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str,
         let cleaned = match client {
             protocol::RESPONSES => reasoning_item(item, vendor),
             protocol::GEMINI => content(item, vendor),
-            _ => message(item, vendor, &mut bare_tools),
+            _ => message(item, vendor, anthropic, &mut bare_tools),
         };
         kept.push(match cleaned {
             Cleaned::Same => Some(String::new()),
@@ -239,6 +239,14 @@ fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
 }
 
 fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
+    if item.str("type") == Some("web_search_call") && item.str("id").is_some_and(|id| id.starts_with("ws_elaina:")) {
+        let mut text = String::new();
+        json::object(&mut text, |o| {
+            o.str("role", "assistant");
+            o.str("content", &search::call_history(item.get("action")));
+        });
+        return Cleaned::Changed(text);
+    }
     if item.str("type") != Some("reasoning") {
         return Cleaned::Same;
     }
@@ -290,7 +298,7 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
 }
 
 /// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。
-fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
+fn message(item: &Node<'_>, vendor: &str, anthropic: bool, bare_tools: &mut bool) -> Cleaned {
     let Some(content) = item.get("content") else { return Cleaned::Same };
     let Kind::List(blocks) = &content.kind else { return Cleaned::Same };
     let (mut changed, mut lost, mut thinks, mut tools) = (false, false, false, false);
@@ -307,7 +315,8 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
                 }
                 "tool_result" => renumbered(block, "tool_use_id"),
                 // 从别家换回来时，我们造的搜索块没有 `encrypted_content`，原样发给 Anthropic 会被拒。
-                "server_tool_use" | "web_search_tool_result" if ours(block) || vendor != "anthropic" && search::history(block).is_some() => {
+                "server_tool_use" | "web_search_tool_result" if ours(block) || !anthropic
+                    && (block.str("name") == Some("web_search") || block.str("type") == Some("web_search_tool_result")) => {
                     let words = search::history(block).unwrap_or_else(|| "[Web search unavailable]".to_owned());
                     let mut new = String::new();
                     json::object(&mut new, |o| {
@@ -318,7 +327,7 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
                 }
                 "text" if block.list("citations").iter().any(|c| {
                     c.str("type") == Some("web_search_result_location")
-                        && (vendor != "anthropic" || c.str("encrypted_index").is_none())
+                        && (!anthropic || c.str("encrypted_index").is_none())
                 }) => {
                     let mut new = String::new();
                     json::object(&mut new, |o| {
