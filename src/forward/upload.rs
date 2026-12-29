@@ -7,12 +7,13 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::StatusCode;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use tokio::runtime::Handle;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::forward::scan::Scan;
 use crate::said::Said;
@@ -22,6 +23,8 @@ pub const MAX_BODY: u64 = 64 * 1024 * 1024;
 const MAX_KEPT: u64 = 128 * 1024 * 1024;
 /// 超过它的请求体，换到另一个任务里归还内存。
 const LARGE: u64 = 64 * 1024;
+/// 收正文时这么久一块都没来就放弃，占着的额度还回去。和 sub2api 的默认值一样。
+const IDLE: Duration = Duration::from_secs(120);
 
 static KEPT: AtomicU64 = AtomicU64::new(0);
 
@@ -125,7 +128,9 @@ impl Upload {
             Some(n) if !share.grow(n) => return Err(Unread::busy()),
             _ => {}
         }
-        while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut *source).poll_frame(cx)).await {
+        loop {
+            let next = std::future::poll_fn(|cx| Pin::new(&mut *source).poll_frame(cx));
+            let Some(frame) = timeout(IDLE, next).await.map_err(|_| Unread::slow())? else { break };
             let frame = frame.map_err(|e| Unread::gone(unreadable(&e)))?;
             let Ok(chunk) = frame.into_data() else { continue };
             self.size += chunk.len() as u64;
