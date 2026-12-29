@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { computed, View, windowSize } from "nsh";
+import { computed, type JSX, View, windowSize } from "nsh";
 import { inputOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, Pill, type PillSpec, protocolPill, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
@@ -52,6 +52,32 @@ const Tries = (props: { row: Row }) => <If when={props.row.attempts > 1}><View c
 export function Cached(props: { kind: "read" | "write"; text: string; note?: string }) {
   const name = () => [t(props.kind === "read" ? "common.cache_read" : "common.cache_write"), props.note].filter(Boolean).join("\n");
   return <View accessibilityLabel={name()} tooltip={tip(name())} class="shrink-0 flex-row items-center gap-0.5"><Icon name={props.kind === "read" ? "cache" : "cacheWrite"} size="sm" tone={props.kind === "read" ? "blue" : "yellow"} /><Label size="xs" tone="muted" text={props.text} /></View>;
+}
+/** 三格等宽，数字靠右，上下两行对齐。 */
+const Slot = (props: { children?: JSX.Element }) => <View class="h-5 min-w-0 flex-row items-center justify-end" style={{ flexGrow: 1, flexBasis: 0 }}>{props.children}</View>;
+/** 大数字：总输入和输出。 */
+const Total = (props: { icon: IconName; tip: string; value: number }) => <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-0.5"><Icon name={props.icon} size="sm" tone="muted" /><Amount kind="tokens" value={props.value} /></View>;
+/** 六个数：第一行输入、缓存读、缓存写，第二行输出、推理、缓存命中率。缓存属于输入，推理属于输出。没有的那格空着。 */
+function Usage(props: { row: Row }) {
+  const usage = () => props.row.usage;
+  const size = () => `${Math.ceil((props.row.bytes ?? 0) / 1024)} KB`;
+  const received = () => !!(props.row.flying && props.row.bytes);
+  return (
+    <If when={used(props.row) || received()} else={<Label tone="faint" text="–" />}>
+      <View class="w-full">
+        <View class="flex-row">
+          <Slot><If when={used(props.row)}><Total icon="input" tip={t("requests.input_note")} value={inputOf(usage())} /></If></Slot>
+          <Slot><If when={usage().cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If></Slot>
+          <Slot><If when={usage().cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} note={usage().cache_write_1h ? t("requests.of_1h", { n: T.tokens(usage().cache_write_1h) }) : undefined} />}</If></Slot>
+        </View>
+        <View class="flex-row">
+          <Slot><If when={received()} else={<If when={used(props.row)}><Total icon="output" tip={t("requests.output_note")} value={usage().output} /></If>}><Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} /></If></Slot>
+          <Slot><If when={usage().reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Slot>
+          <Slot><If when={used(props.row) && inputOf(usage()) ? { rate: rateOf(usage())! } : undefined}>{(hit) => <Mini icon="ratio" tone={T.level.cache(hit().rate)} text={T.percent(hit().rate, 1)} tip={`${t("common.cache_rate")}\n${t("requests.hit_note")}\n${T.bands("cache")}`} />}</If></Slot>
+        </View>
+      </View>
+    </If>
+  );
 }
 /** 花了多少，四位小数。没有价格的能点来只看这些。 */
 const Money = (props: { row: Row }) => (
@@ -138,17 +164,9 @@ export const columns: Column<Row>[] = [
   { key: "client", get title() { return t("requests.client"); }, width: 124, hidden: true, press: (row) => (row.client ? toggle("client", row.client) : open(row.id)), hint: (row) => (row.client ? only("client", row.client, row.client) : t("requests.see_detail")),
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
   { key: "key", get title() { return t("common.key"); }, width: 112, hidden: true, text: (row) => row.key || row.plugin || "–", press: (row) => (row.key ? toggle("key", row.key) : open(row.id)), hint: (row) => (row.key ? only("key", row.key, row.key) : t("requests.see_detail")) },
-  // 照官方的定义分两组：缓存读取、写入都是输入的一部分，推理是输出的一部分。命中率挨着输入，它的分母就是总输入。
-  { key: "tokens", get title() { return t("common.tokens"); }, get width() { return tight() ? T.wide(196, 190) : 196; }, share: 2, align: "end", press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"), parts: [
-    { key: "input", get title() { return t("common.input"); }, get note() { return t("requests.input_note"); }, width: 60, sort: true, amount: { kind: "tokens", value: (row) => (used(row) ? inputOf(row.usage) : null) },
-      second: (row) => <If when={row().usage.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If> },
-    { key: "cache_rate", get title() { return t("requests.hit_rate"); }, get note() { return `${t("requests.hit_note")}\n${T.bands("cache")}`; }, width: 60, sort: true, amount: { kind: "percent", value: (row) => rateOf(row.usage), tone: (row) => T.level.cache(rateOf(row.usage)) },
-      second: (row) => <If when={row().usage.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} note={row().usage.cache_write_1h ? t("requests.of_1h", { n: T.tokens(row().usage.cache_write_1h) }) : undefined} />}</If> },
-    { key: "output", get title() { return t("common.output"); }, get note() { return t("requests.output_note"); }, width: 60, sort: true, align: "end",
-      // 还没回完的只知道收了多少字节。
-      cell: (row) => <If when={row().flying ? row().bytes : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(bytes) => { const size = () => `${Math.ceil(bytes() / 1024)} KB`; return <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />; }}</If>,
-      second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
-  ] },
+  // 键是 input：整列只能按一样排，按总输入。
+  { key: "input", get title() { return t("common.tokens"); }, get note() { return t("requests.sort_input"); }, get width() { return tight() ? T.wide(196, 190) : 196; }, share: 2, align: "end", sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
+    cell: (row) => <Usage row={row()} />, whole: true },
   { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, icon: "cost", get width() { return T.wide(74, 76); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
   { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, icon: "firstToken", get width() { return T.wide(82, 84); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.ttft_ms, tone: (row) => T.level.first(row.ttft_ms) },

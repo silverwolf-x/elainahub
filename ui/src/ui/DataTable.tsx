@@ -9,7 +9,7 @@ import type { Layout } from "./Columns";
 import { Icon, type IconName } from "./Icon";
 import { Tap } from "./Line";
 import { tip } from "./Tip";
-import { RING, share, SIZE, type Tone as IconTone } from "./tokens";
+import { RING, SIZE, type Tone as IconTone } from "./tokens";
 
 export interface Column<T> {
   key: string;
@@ -41,8 +41,6 @@ export interface Column<T> {
   pills?: (row: T) => PillSpec[];
   /** 第二行，小图标加字。 */
   second?: (row: () => T) => JSX.Element;
-  /** 一列里并排的几小列：表头各写各的、各自能排序，拖动和列设置里还是一列。 */
-  parts?: Column<T>[];
   /** 默认收起，在列设置里能打开。 */
   hidden?: boolean;
   /** 点这一格做什么，不给就是点整行。hint 是悬停时说会做什么。 */
@@ -137,17 +135,7 @@ export function DataTable<T extends { id: string | number }>(props: {
     return (
       <If when={one()}>
         {(one) => (
-          <If when={one().parts} else={
-            <View tooltip={tip(one().note)} class={`group size-full flex-row items-center gap-1 ${pad()} ${isEnd(one()) ? "justify-end" : ""} ${one().sort ? "cursor-pointer hover:bg-accent active:bg-muted" : ""}`}><If when={one().head} else={title(one)}>{(head) => head()()}</If></View>
-          }>
-            {(parts) => (
-              <View class={`size-full flex-row ${pad()}`}>
-                <Each of={parts()} key={(part) => part.key}>
-                  {(part) => <Base accessibilityLabel={part().title} tooltip={tip(part().note)} onPress={() => press(part())} style={share(part().width, 1, 1)} class={`h-full flex-row items-center justify-end gap-1 hover:bg-accent active:bg-muted ${RING}`}>{title(part)}</Base>}
-                </Each>
-              </View>
-            )}
-          </If>
+          <View tooltip={tip(one().note)} class={`group size-full flex-row items-center gap-1 ${pad()} ${isEnd(one()) ? "justify-end" : ""} ${one().sort ? "cursor-pointer hover:bg-accent active:bg-muted" : ""}`}><If when={one().head} else={title(one)}>{(head) => head()()}</If></View>
         )}
       </If>
     );
@@ -173,16 +161,11 @@ export function DataTable<T extends { id: string | number }>(props: {
             <View class="h-5 max-w-full flex-row items-center">{one.second?.(row)}</View>
           </View>
         ));
-        const inside = () => (
-          <If when={one.parts} else={lines(one)}>
-            {(parts) => <View class="w-full flex-row"><Each of={parts()} key={(part) => part.key}>{(part) => <View style={share(part().width, 1, 1)}>{lines(part())}</View>}</Each></View>}
-          </If>
-        );
         const box = `size-full justify-center ${pad} ${end ? "items-end" : "items-start"}`;
         return (
           <View class="size-full">
-            <If when={one.press} else={<View class={box}>{inside()}</View>}>
-              <Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{inside()}</Tap>
+            <If when={one.press} else={<View class={box}>{lines(one)}</View>}>
+              <Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{lines(one)}</Tap>
             </If>
             <If when={props.ruled?.(row())}><View class="absolute inset-x-0 top-0 h-px bg-edge" /></If>
           </View>
