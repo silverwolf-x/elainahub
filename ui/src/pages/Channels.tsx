@@ -7,6 +7,7 @@ import { Add, AddOverlays } from "./channels/Add";
 import { brandsOf, host } from "./channels/cells";
 import { Detail } from "./channels/Detail";
 import { cards, channelMenu, ChannelList, flip, ListDialogs, showSite } from "./channels/List";
+import { SiteDialogs } from "./channels/SiteLogin";
 import { find, groupOf, hear, load, loadPrints, loadToday, nameOf, phase, place, placeOf, problem, sites } from "./channels/state";
 import { keyOf, test, testable, testing } from "./channels/test";
 
@@ -81,7 +82,7 @@ export function ChannelsHost() {
     const site = now.at === "one" ? sites().find((one) => one.id === now.id) : undefined;
     if (site) untracked(() => { go("channels"); showSite(site.id); });
   });
-  return <><ListDialogs /><AddOverlays /></>;
+  return <><ListDialogs /><SiteDialogs /><AddOverlays /></>;
 }
 /** args 是这一页地址里页名后面的部分。 */
 export function Channels(props: { args: string[] }) {

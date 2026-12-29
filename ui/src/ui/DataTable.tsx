@@ -178,7 +178,7 @@ export function DataTable<T extends { id: string | number }>(props: {
   /** 画着的每一行的按钮。 */
   const doors = new Set<{ row: () => T; view?: ViewRef }>();
   /** 点这一行打开的抽屉关掉后，焦点回到这一行。按编号找：开着的时候行可能换了位置。O(画着的行)。 */
-  const from = (row: T, run: () => void) => pressed({ focus: () => [...doors].find((door) => untracked(door.row).id === row.id)?.view?.focus() }, run);
+  const from = (row: T, run: () => void) => pressed(() => [...doors].find((door) => untracked(door.row).id === row.id)?.view, run);
   const open = (at: number) => { const row = view()[at]; if (row) from(row, () => props.onRow?.(row)); };
   const Door = (one: { row: () => T; label?: string; class: string; onPress: () => void; children?: JSX.Element }) => {
     const door: { row: () => T; view?: ViewRef } = { row: one.row };

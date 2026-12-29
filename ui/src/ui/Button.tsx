@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { Clipboard, signal, Text, type ViewRef } from "nsh";
+import { cleanup, Clipboard, signal, Text, type ViewRef } from "nsh";
 import { Button as Base } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
@@ -39,6 +39,7 @@ export function Button(props: ButtonProps) {
   const look = () => LOOK[props.variant ?? "secondary"];
   const small = () => props.size === "sm";
   let me: ViewRef | undefined;
+  cleanup(() => { me = undefined; });
   return (
     <Base
       ref={(ref: ViewRef) => (me = ref)}
@@ -46,7 +47,7 @@ export function Button(props: ButtonProps) {
       busy={props.busy}
       accessibilityLabel={props.text}
       tooltip={tip(props.tip)}
-      onPress={() => pressed(me, props.onPress)}
+      onPress={() => pressed(() => me, props.onPress)}
       class={`${FRAME} ${small() ? SIZE.buttonSmall : SIZE.button} ${look().box} ${props.class ?? ""}`}
     >
       <If when={props.busy ? "spin" as const : props.icon}>{(name) => <Icon name={name()} size={small() ? "sm" : "md"} tone={look().tone} />}</If>
@@ -72,6 +73,7 @@ export interface IconButtonProps {
 export function IconButton(props: IconButtonProps) {
   const look = () => LOOK[props.variant ?? "ghost"];
   let me: ViewRef | undefined;
+  cleanup(() => { me = undefined; });
   return (
     <Base
       ref={(ref: ViewRef) => (me = ref)}
@@ -79,7 +81,7 @@ export function IconButton(props: IconButtonProps) {
       busy={props.busy}
       accessibilityLabel={props.label}
       tooltip={tip(props.label)}
-      onPress={() => pressed(me, props.onPress)}
+      onPress={() => pressed(() => me, props.onPress)}
       class={`${FRAME} ${props.size === "md" ? SIZE.iconButton : SIZE.iconButtonSmall} ${look().box}`}
     >
       <Icon name={props.busy ? "spin" : props.icon} tone={props.tone ?? look().tone} />

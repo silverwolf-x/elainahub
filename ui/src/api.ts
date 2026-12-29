@@ -371,6 +371,8 @@ export interface Site {
   groups: Record<string, number>; ratios: Record<string, number>; /** 导过几把密钥。 */ keys: number; can_sync: boolean; synced_at_ms: number | null;
   /** 整站共用的余额；null 是这个站点的分组仍逐个密钥查（贴密钥导入的）。 */
   balance: Balance | null;
+  /** 看不到余额、倍率时的原因码，看得到是 null。站点的原话在 balance.error。 */
+  why: { balance: "site.no_login" | "site.login_expired" | "site.not_checked" | "site.query_failed" | null; ratio: "site.no_login" | "site.no_ratio" | null };
 }
 /** 能导的一把密钥。id 是它在站点上的编号，粘贴来的是第几把。channel 是导进了哪个渠道。能用的也可能有 why：sub2api 没问到模型。 */
 export interface SiteKey { id: number; name: string; key_tail: string; group: string; platform: string; ratio: number | null; models: string[]; channel: number | null; usable: boolean; why: Said | null }
@@ -380,9 +382,9 @@ export interface Importing { done: number; total: number; failed: number }
 export interface Skipped { name: string; why: Said }
 /** 同步停用了哪些：站点上没了的分组，和没了的密钥对应的账号；还有哪些分组的倍率变了，from 空着是以前没读到。 */
 type SyncedAccount = { channel: string; id: number; label: string };
-/** 同步改了什么。removed 是挪空删掉的渠道，kept 是挪空了但还有模型指着的渠道，keyless 是没有密钥加不了的分组。 */
+/** 同步改了什么。removed 是挪空删掉的渠道，kept 是挪空了但还有模型指着的渠道，keyless 是没有密钥加不了的分组，linked 是本地已有、对上了站点密钥的账号，need_paste 是站点不让读明文的密钥。 */
 export interface Synced {
-  added: { name: string; group: string }[]; moved: { id: number; label: string; from: string; to: string }[];
+  added: { name: string; group: string }[]; linked: { id: number; label: string; group: string }[]; need_paste: { name: string; group: string }[]; moved: { id: number; label: string; from: string; to: string }[];
   restored: SyncedAccount[]; restored_groups: string[]; accounts: SyncedAccount[]; groups: string[]; removed: string[]; kept: string[];
   ratios: { group: string; from: number | null; to: number }[]; keyless: string[]; skipped: Skipped[];
 }
@@ -390,8 +392,10 @@ export const getImporting = async () => (await call<{ importing: Importing | nul
 export const stopImport = () => call("POST", "sites/stop");
 /** keyless 是有几个分组没有密钥。粘贴来的不知道是哪种站点，kind 是空的。 */
 export const lookSite = (from: SiteSource) => call<{ kind: Site["kind"]; base_url: string; keys: SiteKey[]; keyless: number }>("POST", "sites/look", from);
-/** 登录来的用 tokens 说导哪几把，粘贴来的只交要导的那几行。几百把要好几分钟，最多等一小时。 */
-export const importSite = (from: SiteSource & { tokens?: number[] }) => call<{ id: number | null; channels: number[]; added: number; skipped: Skipped[] }>("POST", "sites/import", from, undefined, 3_600_000);
+/** 登录来的用 tokens 说导哪几把，粘贴来的只交要导的那几行。几百把要好几分钟，最多等一小时。同地址有粘贴来的站点就给它补上登录，回答里多了同步的那几项。 */
+export const importSite = (from: SiteSource & { tokens?: number[] }) => call<{ id: number | null; channels: number[]; added: number; skipped: Skipped[] } & (Omit<Synced, "added"> | { linked?: undefined; need_paste?: undefined })>("POST", "sites/import", from, undefined, 3_600_000);
+/** 给粘贴来的站点补登录，或者换登录，接着同步一次。user 空着时 secret 是访问令牌。 */
+export const loginSite = (id: number, login: { user: string; secret: string; user_id?: number }) => call<Synced>("POST", `sites/${id}/login`, login, undefined, 3_600_000);
 export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`, undefined, undefined, 3_600_000);
 
 /** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */

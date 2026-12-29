@@ -1,9 +1,9 @@
 import { cleanup, effect, type ViewRef } from "nsh";
 
 type Spot = Pick<ViewRef, "focus">;
-let from: Spot | undefined;
-/** 按下 button 时做 run。鼠标按下不给焦点，框架关掉弹层时就不知道还给谁，这里记住。 */
-export function pressed(button: Spot | undefined, run: (() => void) | undefined) {
+let from: (() => Spot | undefined) | undefined;
+/** 按下 button 时做 run。还的时候再读一次 button，它可能已经没了。鼠标按下不给焦点，框架关掉弹层时就不知道还给谁，这里记住。 */
+export function pressed(button: () => Spot | undefined, run: (() => void) | undefined) {
   from = button;
   run?.();
   setTimeout(() => { if (from === button) from = undefined; });
@@ -23,6 +23,6 @@ export function giveBack(open: () => boolean) {
   effect(() => {
     if (!open()) return;
     const button = from;
-    cleanup(() => setTimeout(() => { if (!gone) button?.focus(); }));
+    cleanup(() => setTimeout(() => { if (!gone) button?.()?.focus(); }));
   });
 }
