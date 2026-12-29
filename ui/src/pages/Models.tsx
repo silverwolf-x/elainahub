@@ -4,13 +4,13 @@ import { listen, type Held, type Official, say } from "../api";
 import { Jump } from "../shell/Jump";
 import { toRequests } from "../shell/routes";
 import * as T from "../text";
-import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, tip } from "../ui";
+import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
 import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { channelName, New, naming } from "./models/Route";
 import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
-import { brandOf } from "./requests/cells";
+import { brandOf, Cached } from "./requests/cells";
 
 type Tab = "all" | "off" | "unpriced" | "held" | "loose" | "custom";
 const narrow = () => windowSize().width < 760;
@@ -64,11 +64,13 @@ const chosen = () => shown().filter((one) => picked().has(one.official));
 const named = (list: Official[]) => list.map((one) => ({ name: one.official, enabled: one.enabled }));
 const channelNames = (ids: number[]) => [...new Set(ids)].map(channelName).join(t("models.sep"));
 
+const dollars = (value: number) => { const got = T.parts("price", value, 3); return `${got.sign}${got.int}${got.frac}`; };
+
 /** 顶栏右边：添加。看自定义时加的是自定义名字。 */
 export const ModelsHead = () => <Button text={tab() === "custom" ? t("models.new_custom") : t("models.add")} icon="plus" variant="primary" onPress={() => (tab() === "custom" ? naming : adding).set(true)} />;
 
 // ---- 列宽，表头和行共用
-const COLS = { name: 220, caps: 96, size: 72, price: 76, channels: 40, see: 26, end: 30 };
+const COLS = { caps: 96, size: 72, price: 76, channels: 40, see: 26, end: 30 };
 const GAP = 12;
 const HEADS: { key: string; icon: IconName; readonly text: string; width: number }[] = [
   { key: "context", icon: "input", get text() { return t("models.context"); }, width: COLS.size }, { key: "output", icon: "output", get text() { return t("models.max_output"); }, width: COLS.size },
@@ -76,6 +78,10 @@ const HEADS: { key: string; icon: IconName; readonly text: string; width: number
   { key: "cache", icon: "cache", get text() { return t("requests.cache_column"); }, width: COLS.price },
   { key: "out", icon: "output", get text() { return t("common.output"); }, width: COLS.price },
 ];
+const tagsOf = (one: Official) => [...marks(priceOf(one.official)), ...(ownPrice(one.official) ? [{ text: t("models.own_price") }] : []), ...(one.changed ? [{ text: t("models.custom_rule") }] : [])];
+/** 名称列：当前列表里最长的“名称 + 标签”。 */
+const nameWidth = computed(() => Math.min(320, Math.max(160, ...shown().map((one) => textWidth(one.official) + tagsOf(one).reduce((sum, tag) => sum + 22 + textWidth(tag.text), 0)))));
+const nameCell = () => share(nameWidth(), 1, 1);
 const ROW = "group flex-row items-center gap-3 border-b border-line px-4";
 const FOCUS = "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
 
@@ -84,9 +90,9 @@ function Head() {
   return (
     <View class="h-9 shrink-0 flex-row items-center gap-3 border-b border-border bg-head px-4">
       <Checkbox label={t("common.select_every")} on={every()} some={!every() && chosen().length > 0} onChange={() => picked.set(every() ? new Set() : new Set(shown().map((one) => one.official)))} />
-      <Text class="text-xs text-muted-foreground" style={share(COLS.name, true)}>{t("common.model")}</Text>
+      <Text class="text-xs text-muted-foreground" style={nameCell()}>{t("common.model")}</Text>
       <If when={!cards()}>
-        <View class="items-center" style={share(COLS.caps)}><Text class="text-xs text-muted-foreground">{t("models.abilities")}</Text></View>
+        <View class="items-center" style={share(COLS.caps, 0)}><Text class="text-xs text-muted-foreground">{t("models.abilities")}</Text></View>
         <Each of={HEADS} key={(one) => one.key}>
           {(one) => <View tooltip={tip(one().width === COLS.price ? t("models.price_note") : undefined)} class="flex-row items-center justify-end gap-1" style={share(one().width)}><Icon name={one().icon} size="sm" tone="muted" /><Text class="text-xs text-muted-foreground">{one().text}</Text></View>}
         </Each>
@@ -120,19 +126,20 @@ function ModelRow(props: { name: string }) {
   const one = computed(() => (last = byName().get(props.name) ?? last));
   const price = () => priceOf(one().official);
   const ids = () => [...new Set(one().members.map((member) => member.channel_id))];
-  const tags = () => [...marks(price()), ...(ownPrice(one().official) ? [{ text: t("models.own_price") }] : []), ...(one().changed ? [{ text: t("models.custom_rule") }] : [])];
+  const tags = () => tagsOf(one());
   const limit = (n: number | null | undefined) => <Text class={`text-right text-sm tabular-nums ${n == null ? "text-faint" : "text-foreground"}`} style={share(COLS.size)}>{sizeOf(n)}</Text>;
   const price1 = (key: "in" | "out") => <View class="items-end" style={share(COLS.price)}><Amount kind="price" digits={3} value={price()?.[key]} /></View>;
   /** 上面读取，下面写入；都没有只写一个 –。 */
   const cache = () => (
     <View class="items-end" style={share(COLS.price)}>
       <If when={price()?.read != null || price()?.write != null} else={<Text class="text-sm text-faint">–</Text>}>
-        <Amount kind="price" digits={3} value={price()?.read} /><Amount kind="price" digits={3} value={price()?.write} />
+        <If when={price()?.read != null}><Cached kind="read" text={dollars(price()!.read!)} /></If>
+        <If when={price()?.write != null}><Cached kind="write" text={dollars(price()!.write!)} /></If>
       </If>
     </View>
   );
   const none = () => <Pill text={t("common.unpriced")} tone="yellow" tip={t("models.not_listed")} />;
-  const title = () => <View class="min-w-0 flex-row items-center gap-2" style={cards() ? { flex: 1 } : share(COLS.name, true)}><Label strong text={one().official} /><Marks list={tags()} /></View>;
+  const title = () => <View class="min-w-0 flex-row items-center gap-2" style={cards() ? { flex: 1 } : nameCell()}><Label strong text={one().official} /><Marks list={tags()} /></View>;
   const box = () => <Checkbox focusable={false} label={t("models.select", { name: one().official })} on={picked().has(one().official)} onChange={() => picked.update((set) => flipped(set, one().official))} />;
   const see = () => t("common.see_of", { name: one().official });
   const requests = () => <IconButton icon="requests" label={see()} onPress={() => toRequests({ model: one().official })} />;
@@ -144,9 +151,9 @@ function ModelRow(props: { name: string }) {
       <If when={cards()} else={
         <View class={`h-10 ${ROW} ${FOCUS} ${paint()}`}>
           {box()}{title()}
-          <View class="items-center" style={share(COLS.caps)}><Caps about={one().about} /></View>
+          <View class="items-center" style={share(COLS.caps, 0)}><Caps about={one().about} /></View>
           {limit(one().about?.context)}{limit(one().about?.output)}
-          <If when={!unpriced(one())} else={<View class="items-end" style={{ ...share(COLS.price * 3), flexBasis: COLS.price * 3 + GAP * 2 }}>{none()}</View>}>
+          <If when={!unpriced(one())} else={<View class="items-end" style={share(COLS.price * 3 + GAP * 2, 3)}>{none()}</View>}>
             {price1("in")}{cache()}{price1("out")}
           </If>
           <View style={share(COLS.channels)}><Jump label={from()} query={{ model: one().official }} class="items-end"><Text class={`text-right text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`}>{ids().length ? String(ids().length) : "–"}</Text></Jump></View>

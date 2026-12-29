@@ -118,11 +118,14 @@ export function PrintLine(props: { print: Print | undefined; run: string; hidden
     </View>
   );
 }
+export function stateText(account: Account) {
+  const now = account.status, look = stateOf(account);
+  return now.state === "cooling" ? t("channels.cooling_for", { time: T.brief(now.until_ms - Date.now()) }) : look.tone === "green" || look.tone === "faint" ? undefined : look.text;
+}
 /** 账号状态：正常只有图标，冷却写还要多久，其余写原因。 */
 export function StateMini(props: { account: Account }) {
   const look = () => stateOf(props.account);
-  const text = () => { const now = props.account.status; return now.state === "cooling" ? t("channels.cooling_for", { time: T.brief(now.until_ms - Date.now()) }) : look().tone === "green" || look().tone === "faint" ? undefined : look().text; };
-  return <Mini icon={look().icon} tone={look().tone} text={text()} tip={[look().text, look().note].filter(Boolean).join("\n")} />;
+  return <Mini icon={look().icon} tone={look().tone} text={stateText(props.account)} tip={[look().text, look().note].filter(Boolean).join("\n")} />;
 }
 
 export const SIGN: Record<string, string> = { USD: "$", CNY: "¥" };
@@ -156,7 +159,7 @@ export function Today(props: { usd: number | null | undefined; n: number | undef
 /** 最近十二次的成败，点了看这些请求；有失败的只看失败的。 */
 export function Recent(props: { list: boolean[]; query: Record<string, string> }) {
   const failed = () => props.list.slice(-12).includes(false);
-  return <If when={props.list.length} else={<Dots recent={[]} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-start"><Dots recent={props.list} /></Jump></If>;
+  return <If when={props.list.length} else={<Dots recent={[]} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end"><Dots recent={props.list} /></Jump></If>;
 }
 /** 余额，几种钱就几行，最多两行。查不到的说原因。 */
 export function Left(props: { accounts: Account[] }) {

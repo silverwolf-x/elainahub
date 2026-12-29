@@ -4,7 +4,7 @@ import { Button as Base, Toggle } from "nsh/base";
 import { BRANDS } from "./brands";
 import { BrandMark, type BrandName, Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
-import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, type Tone } from "./tokens";
+import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, textWidth, type Tone } from "./tokens";
 
 export interface PillSpec { text: string; tone?: PillTone; tip?: string }
 
@@ -67,6 +67,9 @@ export function ProtocolPill(props: { protocol: Protocol; brief?: boolean }) {
   return <Pill text={brief() ?? spec().text} tip={brief() && spec().text} tone={spec().tone} />;
 }
 
+/** 一排接口药丸多宽：每个是字加左右各 7，间隔 4。 */
+export const protocolsWidth = (list: Protocol[], ws?: boolean, compact?: boolean) =>
+  [...FACES.filter((one) => list.includes(one.id)).map((one) => (compact ? one.short : one.text)), ...(ws && list.includes("responses") ? ["WS"] : [])].reduce((sum, text) => sum + textWidth(text) + 18, 0);
 /** 有哪几种接口就从左往右排哪几种。ws 是 Responses 走 WebSocket，写成旁边的一个 WS 药丸。 */
 export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean }) {
   return (

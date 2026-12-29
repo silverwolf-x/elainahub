@@ -20,7 +20,7 @@ export interface Column<T> {
   /** 悬停在标题上时说明这一列。 */
   note?: string;
   width: number;
-  /** 名称列：多出来的宽度按平常宽度成比例分给每一列，它按两倍算。 */
+  /** 名称列：多出来的宽度分两份。 */
   name?: boolean;
   align?: "start" | "end";
   /** 能按这列排序。true 是由外面排；给函数就在这里排，没有值的排最后。 */
@@ -98,6 +98,11 @@ export function DataTable<T extends { id: string | number }>(props: {
     const shown = ordered().filter(isShown);
     return new Map(shown.map((one, i) => [one.key, `${i ? "pl-2" : "pl-4"} ${i === shown.length - 1 ? "pr-4" : "pr-2"}`]));
   });
+  /** 多出来的宽度每列一份，名称列两份。后面紧跟右对齐列的左对齐列不分：那一列分到的已经是它俩之间的空白。 */
+  const shares = computed(() => {
+    const shown = ordered().filter(isShown);
+    return new Map(shown.map((one, i) => [one.key, !isEnd(one) && shown[i + 1] && isEnd(shown[i + 1]) ? 0 : one.name ? 2 : 1]));
+  });
   const press = (column: number) => {
     const one = ordered()[column];
     if (!one?.sort) return;
@@ -126,7 +131,7 @@ export function DataTable<T extends { id: string | number }>(props: {
     const end = isEnd(one);
     const wide = untracked(() => props.layout?.width(one.key));
     return {
-      key: one.key, title: one.title, width: wide ?? one.width, minWidth: props.layout ? 48 : one.width, grow: wide === undefined ? one.width * (one.name ? 2 : 1) : undefined, hidden: !isShown(one), align: end ? "end" as const : "start" as const,
+      key: one.key, title: one.title, width: wide ?? one.width, minWidth: props.layout ? 48 : one.width, grow: wide === undefined ? shares().get(one.key) : undefined, hidden: !isShown(one), align: end ? "end" as const : "start" as const,
       renderCell: (cell: { row: number }) => {
         // 行数变少的那一刻，旧格子还会读一次，留住上一行。行没换就不往下传，只重画真变了的格子。
         const row = computed<T>((last: T | undefined) => view()[cell.row] ?? last!);
