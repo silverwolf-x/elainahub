@@ -208,7 +208,7 @@ function commit(set: Record<string, unknown>, text: string, revert: () => void, 
   return mine;
 }
 /** 网关上这几项现在的值。删掉的行是 undefined。O(改的项数 × 账号数)。 */
-async function read(edits: Edit[]) {
+async function values(edits: Edit[]) {
   const got = await getState();
   return edits.map((one) => {
     const channel = got.channels.find((c) => c.id === one.channel);
@@ -233,7 +233,7 @@ export async function save(edits: Edit[], text: string, undoable = true, check?:
     if (left.length) void save(left, said, false, check);
     else toast(said);
   };
-  const done = await commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), masked ? t("channels.no_undo", { text }) : text, () => { show(old); void load(); }, undoable && !masked ? { look: () => read(edits), run: undo } : undefined, check);
+  const done = await commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), masked ? t("channels.no_undo", { text }) : text, () => { show(old); void load(); }, undoable && !masked ? { look: () => values(edits), run: undo } : undefined, check);
   // 改回跟全局以后，生效值只有服务器知道。
   if (done && edits.some(follows)) await load();
   return done;
