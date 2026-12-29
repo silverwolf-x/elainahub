@@ -101,7 +101,7 @@ const install = () => ask.set({
 const doing = () => {
   const step = update()?.step;
   if (restarting()) return t("settings.restarting");
-  if (step?.name === "downloading") return t("settings.downloading", { percent: Math.floor((step.done * 100) / step.total) });
+  if (step?.name === "downloading") return t("settings.downloading", { percent: step.total ? Math.floor((step.done * 100) / step.total) : 0 });
   return step?.name === "waiting" ? t("settings.draining") : step ? t("settings.installing") : "";
 };
 const REPO = "https://github.com/silverwolf-x/elainahub";
@@ -111,7 +111,7 @@ function Updates() {
     const u = update();
     if (!u) return t("settings.reading");
     if (doing()) return doing();
-    // 查到了版本时，error 只是某个来源没通，接在结果后面说。
+    // 之前查到过版本时，error 是这次没查成的原因，接在结果后面说。
     if (u.error && !u.latest) return say(u.error);
     const result = u.newer ? (u.installed ? t("settings.newer", { version: u.latest ?? "" }) : t("settings.newer_portable", { version: u.latest ?? "" }))
       : u.checked_ms ? t("settings.latest", { when: T.ago(u.checked_ms) }) : t("settings.never_checked");
