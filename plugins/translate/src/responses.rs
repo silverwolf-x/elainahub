@@ -13,6 +13,7 @@ use crate::ir::{
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::{Name, qualified};
+use crate::search::{self, Search};
 use crate::{Context, chat, custom_tools, messages, models, signature};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
@@ -99,6 +100,11 @@ fn read_tool<'a>(
     context: &mut Context<'_>,
 ) -> Result<(), String> {
     let kind = tool.text("type").unwrap_or_default();
+    // `web_search`、`web_search_preview` 和带日期的版本。
+    if kind.starts_with("web_search") {
+        request.search = Some(Search::read(kind, tool, &mut context.losses));
+        return Ok(());
+    }
     let form = Form::of_tool(&kind, &tool).filter(|f| *f == Form::Function || context.settings.custom_tools);
     let Some(form) = form else {
         let name = if kind == "custom" { tool.text("name").unwrap_or_default() } else { kind };
@@ -241,6 +247,11 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 None => Thinking { text, seal: None },
             };
             (Role::Assistant, vec![Part::Thinking(thinking)])
+        }
+        "web_search_call" => {
+            let action = item.take("action");
+            let text = search::call_history(action.as_ref());
+            (Role::Assistant, vec![Part::Text(Block::new(text))])
         }
         "compaction" | "compaction_summary" | "context_compaction" => {
             return Err(elaina_plugin::said!("encrypted_history").to_string());
@@ -410,7 +421,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             }
             request.messages.iter().for_each(|m| write_message(l, m, context));
         });
-        if !request.tools.is_empty() {
+        if !request.tools.is_empty() || request.search.is_some() {
             o.list("tools", |l| {
                 for tool in &request.tools {
                     l.object(|o| {
@@ -426,8 +437,17 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                         o.put("strict", tool.strict);
                     });
                 }
+                if let Some(search) = &request.search {
+                    search.write_responses(l, &mut context.losses);
+                }
             });
             match &request.tool_choice {
+                Some(Choice::Tool(name))
+                    if request.search.as_ref().is_some_and(|s| s.name == *name)
+                        && !request.tools.iter().any(|t| t.name == *name) =>
+                {
+                    o.object("tool_choice", |o| o.str("type", "web_search"));
+                }
                 Some(Choice::Tool(name)) => o.object("tool_choice", |o| {
                     o.str("type", "function");
                     o.str("name", name);
@@ -457,6 +477,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if !request.stop.is_empty() {
             context.lose(Field::Stop);
         }
+        let mut sealed = false;
         match request.reasoning.and_then(|r| r.effort()) {
             Some(_) if plain => context.lose(Field::Reasoning),
             // 型号收 `none` 就照写；不收的关不掉，用最低一档。
@@ -473,11 +494,21 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                         o.str("summary", "auto");
                     }
                 });
-                if context.settings.signature {
-                    o.list("include", |l| l.str("reasoning.encrypted_content"));
-                }
+                sealed = context.settings.signature;
             }
             None => {}
+        }
+        // Claude 客户端要显示搜到的链接，不点名要的话上游不给（同 AxonHub）。
+        let sources = request.search.is_some() && context.client == protocol::MESSAGES;
+        if sealed || sources {
+            o.list("include", |l| {
+                if sealed {
+                    l.str("reasoning.encrypted_content");
+                }
+                if sources {
+                    l.str("web_search_call.action.sources");
+                }
+            });
         }
         if request.format.is_some() || request.verbosity.is_some() {
             o.object("text", |o| {
@@ -554,6 +585,8 @@ pub struct Upstream {
     active: Option<u64>,
     /// 和它交错到达的别的推理项：编号、攒下的文字、已经结束时它的密文。
     held: Vec<(u64, String, Option<String>)>,
+    /// 上游做过的联网搜索。
+    searches: search::Found,
 }
 
 impl Upstream {
@@ -568,13 +601,19 @@ impl Upstream {
         let streamed = self.seen.contains(&index);
         match item.str("type").unwrap_or_default() {
             "message" => {
-                for part in item.list("content").iter().filter(|_| !streamed) {
-                    flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                for part in item.list("content") {
+                    if !streamed {
+                        flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                    }
                     for annotation in part.list("annotations") {
-                        cite(annotation, flow);
+                        self.searches.cite(annotation);
+                        if !streamed {
+                            cite(annotation, flow);
+                        }
                     }
                 }
             }
+            "web_search_call" => self.searches.item(item, flow),
             "reasoning" => {
                 if !streamed {
                     for (at, part) in item.list("summary").iter().chain(item.list("content")).enumerate() {
@@ -647,6 +686,7 @@ impl Upstream {
             Some("function_call") => {
                 flow.call(index, item.str("call_id").unwrap_or_default(), item.str("name").unwrap_or_default());
             }
+            Some("web_search_call") => self.searches.item(item, flow),
             Some("reasoning") => {
                 self.parts = 0;
                 self.sealed = item.str("encrypted_content").map(str::to_owned);
@@ -665,6 +705,11 @@ fn cite(annotation: &Node<'_>, flow: &mut Flow) {
 }
 
 impl Reader for Upstream {
+    // 只发 `[DONE]` 不发结束事件的上游。
+    fn done(&mut self, flow: &mut Flow) {
+        self.searches.flush(flow);
+    }
+
     fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         let index = data.number("output_index");
         let delta = data.str("delta").unwrap_or_default();
@@ -688,6 +733,7 @@ impl Reader for Upstream {
             }
             "response.output_text.annotation.added" => {
                 if let Some(annotation) = data.get("annotation") {
+                    self.searches.cite(annotation);
                     cite(annotation, flow);
                 }
             }
@@ -748,6 +794,13 @@ impl Reader for Upstream {
                             self.item(index, item, flow)?;
                         }
                     }
+                    // 有的来源只在结束事件里。
+                    for item in response.list("output") {
+                        if item.str("type") == Some("web_search_call") {
+                            self.searches.item(item, flow);
+                        }
+                    }
+                    self.searches.flush(flow);
                     flow.stop(stop_of(response));
                 }
                 flow.finish();
@@ -777,6 +830,9 @@ impl Reader for Upstream {
             | "response.reasoning_text.done"
             | "response.reasoning_summary_text.done"
             | "response.reasoning_summary_part.done"
+            | "response.web_search_call.in_progress"
+            | "response.web_search_call.searching"
+            | "response.web_search_call.completed"
             | "response.metadata"
             | "response.headers"
             | "keepalive" => {}
@@ -800,6 +856,7 @@ impl Reader for Upstream {
             self.open(index, item, flow);
             self.item(index, item, flow)?;
         }
+        self.searches.flush(flow);
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
         }
@@ -1250,6 +1307,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let last = answer.pieces.iter().rposition(|p| matches!(p, Piece::Text(_)));
     for (at, piece) in answer.pieces.iter().enumerate() {
         let item = match piece {
+            Piece::Search(_) => continue,
             Piece::Text(text) => {
                 let mut item = Item::new(Shape::Message, ids);
                 if Some(at) == last {

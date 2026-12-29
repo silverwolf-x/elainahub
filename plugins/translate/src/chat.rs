@@ -1127,6 +1127,8 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         match piece {
             Piece::Text(more) => text.push_str(more),
             Piece::Image(url) => images.push(url),
+            // 来源走引用。
+            Piece::Search(_) => {}
             Piece::Thinking { text: more, .. } => reasoning.push_str(more),
             Piece::Call { id, name, args, form, .. } => calls.push((id, name, args, *form == Form::Custom)),
         }

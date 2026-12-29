@@ -52,6 +52,17 @@ impl Cite {
     }
 }
 
+/// 上游做过的一次联网搜索。
+#[derive(Clone)]
+pub struct Searched {
+    pub id: String,
+    /// 查询，JSON 原文。
+    pub input: String,
+    /// 网址和标题。
+    pub sources: Vec<(String, String)>,
+    pub failed: bool,
+}
+
 /// 按客户端的协议写。每个方法都把字节追加到 `out`。块一个一个来，不会交错。
 pub trait Writer: Send {
     fn start(&mut self, id: &str, model: &str, out: &mut String);
@@ -61,6 +72,8 @@ pub trait Writer: Send {
     fn image(&mut self, _url: &str, _out: &mut String) {}
     /// 下一个工具调用的 Gemini 思考签名。只有 Chat 客户端放得下。
     fn sign(&mut self, _seal: &str) {}
+    /// 搜索过程和来源。只有 Messages 客户端有放它的块，别家靠正文引用。
+    fn searched(&mut self, _found: &Searched, _out: &mut String) {}
     /// 正文引用的网址。
     fn cite(&mut self, _cite: &Cite, _out: &mut String) {}
     /// 推理块结束，带着给客户端的签名。
@@ -122,6 +135,7 @@ enum Waiting {
     Text(String),
     Image(String),
     Cite(Cite),
+    Search(Searched),
     Thinking(String),
     Seal(String, bool, Option<&'static str>),
 }
@@ -165,6 +179,8 @@ pub struct Flow {
     cited: HashSet<(String, Option<(u64, u64)>)>,
     /// 正在写的推理块。封装 Claude 的签名时要原文，其余情况是空的。
     thought: Option<String>,
+    /// 还没告诉客户端这次搜不了。
+    unsearched: bool,
 }
 
 pub struct Setup {
@@ -178,11 +194,13 @@ pub struct Setup {
     pub losses: Losses,
     /// Gemini 和 Messages 客户端说了不要看思考：上游照样给的也不写文字，签名照旧。
     pub hide: bool,
+    /// 请求只为搜索而来，上游却搜不了。
+    pub unsearched: bool,
 }
 
 impl Flow {
     pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
-        let Setup { client, upstream, vendor, model, names, keep_seals, carry, losses, hide } = setup;
+        let Setup { client, upstream, vendor, model, names, keep_seals, carry, losses, hide, unsearched } = setup;
         Flow {
             client,
             upstream,
@@ -205,6 +223,7 @@ impl Flow {
             waiting: VecDeque::new(),
             cited: HashSet::new(),
             thought: None,
+            unsearched,
         }
     }
 
@@ -242,6 +261,11 @@ impl Flow {
         if !std::mem::replace(&mut self.begun, true) {
             let model = if model.is_empty() { &self.model } else { model };
             self.writer.start(id, model, &mut self.out);
+            if std::mem::take(&mut self.unsearched) {
+                let id = format!("{}unavailable", crate::search::OURS);
+                let found = Searched { id, input: "{}".to_owned(), sources: Vec::new(), failed: true };
+                self.writer.searched(&found, &mut self.out);
+            }
         }
     }
 
@@ -291,6 +315,14 @@ impl Flow {
         }
         self.end_thought();
         self.writer.cite(&cite, &mut self.out);
+    }
+
+    pub fn searched(&mut self, found: Searched) {
+        if self.queued(|| Waiting::Search(found.clone())) {
+            return;
+        }
+        self.end_thought();
+        self.writer.searched(&found, &mut self.out);
     }
 
     pub fn thinking(&mut self, text: &str) {
@@ -460,6 +492,7 @@ impl Flow {
                 Waiting::Text(text) => self.text(&text),
                 Waiting::Image(url) => self.image(&url),
                 Waiting::Cite(cite) => self.send_cite(cite),
+                Waiting::Search(found) => self.searched(found),
                 Waiting::Thinking(text) => self.thinking(&text),
                 Waiting::Seal(value, redacted, of) => self.seal_from(of, &value, redacted),
                 Waiting::Call { slot, id, name, args, ended } => {
@@ -547,6 +580,7 @@ impl Ids {
 pub enum Piece {
     Text(String),
     Image(String),
+    Search(Searched),
     Thinking { text: String, seal: Option<String> },
     Call { id: String, name: String, namespace: Option<String>, form: Form, args: String },
 }
@@ -602,6 +636,10 @@ impl Writer for Collector {
 
     fn sign(&mut self, seal: &str) {
         self.sign = Some(seal.to_owned());
+    }
+
+    fn searched(&mut self, found: &Searched, _out: &mut String) {
+        self.answer.pieces.push(Piece::Search(found.clone()));
     }
 
     fn cite(&mut self, cite: &Cite, _out: &mut String) {

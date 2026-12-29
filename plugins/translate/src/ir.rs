@@ -7,6 +7,7 @@ use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
 use crate::json::{Fields, Kind, Node, escape};
+use crate::search::Search;
 
 pub type Text<'a> = Cow<'a, str>;
 
@@ -16,6 +17,8 @@ pub struct Request<'a> {
     pub messages: Vec<Message<'a>>,
     pub tools: Vec<Tool<'a>>,
     pub tool_choice: Option<Choice<'a>>,
+    /// 联网搜索，厂商自己执行。
+    pub search: Option<Search<'a>>,
     pub parallel: Option<bool>,
     pub max_tokens: Option<u64>,
     /// 数字照原文搬，不换算、不改写法。

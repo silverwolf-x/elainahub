@@ -11,6 +11,7 @@ use elaina_plugin::protocol;
 use crate::gemini::NO_SIGNATURE;
 use crate::ir::{Losses, Seal, Text, Thinking};
 use crate::json::{self, Kind, Node};
+use crate::search;
 
 pub const TAG: &str = "elaina:";
 
@@ -250,6 +251,16 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
                     renumbered(block, "id")
                 }
                 "tool_result" => renumbered(block, "tool_use_id"),
+                // 从别家换回来时，我们造的搜索块没有 `encrypted_content`，原样发给 Anthropic 会被拒。
+                "server_tool_use" | "web_search_tool_result" if ours(block) => {
+                    let words = search::history(block).unwrap_or_default();
+                    let mut new = String::new();
+                    json::object(&mut new, |o| {
+                        o.str("type", "text");
+                        o.str("text", &words);
+                    });
+                    Cleaned::Changed(new)
+                }
                 kind => {
                     thinks |= kind == "redacted_thinking";
                     Cleaned::Same
@@ -277,6 +288,10 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
         "[]" => Cleaned::Dropped,
         _ => Cleaned::Changed(replaced(item.raw, content.raw, &text)),
     }
+}
+
+fn ours(block: &Node<'_>) -> bool {
+    block.str("id").or_else(|| block.str("tool_use_id")).is_some_and(|id| id.starts_with(search::OURS))
 }
 
 fn renumbered(block: &Node<'_>, key: &str) -> Cleaned {

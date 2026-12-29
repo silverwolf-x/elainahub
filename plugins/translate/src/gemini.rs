@@ -3,7 +3,7 @@
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Searched, Writer as Write, data_url};
 use crate::ir::{
     status_of_code,
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Seal, Source, Stop,
@@ -12,6 +12,7 @@ use crate::ir::{
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::messages::object_text;
 use crate::names::Name;
+use crate::search::{self, Search};
 use crate::{Context, chat, custom_tools, signature};
 
 /// Google 文档给的占位值，用在别家模型发起的工具调用上。不是签名。
@@ -125,6 +126,10 @@ fn read_tools<'a>(tool: Node<'a>, request: &mut Request<'a>, context: &mut Conte
     }
     // 剩下的键都是 Google 自己执行的工具，例如 googleSearch。
     for (kind, _) in tool.0 {
+        if matches!(&*kind, "googleSearch" | "google_search" | "googleSearchRetrieval" | "google_search_retrieval") {
+            request.search = Some(Search::bare(kind));
+            continue;
+        }
         context.hosted(&kind)?;
         context.losses.add(&format!("tools[].{kind}"));
     }
@@ -383,7 +388,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 });
             });
         }
-        if !request.tools.is_empty() {
+        // 上游能搜时一定没有函数声明（`search::settle`）。
+        if let Some(search) = &request.search {
+            o.list("tools", |l| search.write_gemini(l, &mut context.losses));
+        } else if !request.tools.is_empty() {
             write_tools(o, request);
         }
         o.list("contents", |l| {
@@ -541,6 +549,10 @@ fn stop_text(stop: Stop) -> &'static str {
 #[derive(Default)]
 pub struct Upstream {
     calls: u64,
+    /// 搜索依据里的查询和网页，回答结束时一起给。
+    query: Option<String>,
+    found: Vec<(String, String)>,
+    searched: bool,
 }
 
 impl Upstream {
@@ -605,8 +617,29 @@ impl Upstream {
                 flow.cite(Cite { url: url.to_owned(), title, span: None });
             }
         }
+        if let Some(query) = grounding.and_then(|g| g.list("webSearchQueries").first()).and_then(Node::text) {
+            self.query.get_or_insert_with(|| query.to_owned());
+        }
+        for web in chunks.iter().filter_map(|c| c.get("web")) {
+            let Some(url) = web.str("uri").filter(|u| u.starts_with("https://") || u.starts_with("http://")) else {
+                continue;
+            };
+            if !self.found.iter().any(|f| f.0 == url) {
+                self.found.push((url.to_owned(), web.str("title").filter(|t| !t.is_empty()).unwrap_or(url).to_owned()));
+            }
+        }
+        if candidate.str("finishReason").is_some()
+            && !self.searched
+            && let Some(query) = &self.query
+        {
+            self.searched = true;
+            let mut input = String::new();
+            json::object(&mut input, |o| o.str("query", query));
+            let id = format!("{}{}", search::OURS, self.calls);
+            flow.searched(Searched { id, input, sources: std::mem::take(&mut self.found), failed: false });
+        }
         if let Some(Kind::Object(fields)) = grounding.map(|g| &g.kind) {
-            for (key, _) in fields.0.iter().filter(|(k, _)| k != "groundingChunks") {
+            for (key, _) in fields.0.iter().filter(|(k, _)| !matches!(&**k, "groundingChunks" | "webSearchQueries")) {
                 flow.losses.add(&format!("response.groundingMetadata.{key}"));
             }
         }
@@ -809,6 +842,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                             l.object(|o| write_image(o, mime, data));
                         }
                     }
+                    Piece::Search(_) => {}
                     Piece::Thinking { text, .. } if text.is_empty() => {}
                     Piece::Thinking { text, .. } => l.object(|o| write_thought(o, text)),
                     Piece::Call { id, name, args, .. } => l.object(|o| write_call(o, id, name, args)),

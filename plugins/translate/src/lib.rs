@@ -17,6 +17,7 @@ mod models;
 mod names;
 mod pairs;
 mod responses;
+mod search;
 mod signature;
 
 use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
@@ -256,9 +257,12 @@ fn fit_media(parts: &mut Vec<Part<'_>>, losses: &mut Losses, openai: bool, av: b
 /// 点名的工具可能没有带过去，留着会被上游拒绝，改成由模型自己选。
 /// 一个工具都不剩时，写出函数不写 `tools`、`tool_choice` 和并行开关。O(工具数)。
 fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
+    let search = request.search.as_ref();
     let gone = match &request.tool_choice {
-        Some(Choice::Tool(name)) => !request.tools.iter().any(|tool| tool.name == *name),
-        Some(Choice::Required) => request.tools.is_empty(),
+        Some(Choice::Tool(name)) => {
+            !request.tools.iter().any(|tool| tool.name == *name) && !search.is_some_and(|s| s.name == *name)
+        }
+        Some(Choice::Required) => request.tools.is_empty() && search.is_none(),
         _ => false,
     };
     if gone {
@@ -372,6 +376,7 @@ impl Plugin for Translate {
             _ => chat::read(body, &mut context),
         }?;
         pairs::apply(&mut request, client, &mut context.losses);
+        let unsearched = search::settle(&mut request, &mut context, upstream)?;
         if request.messages.is_empty() && matches!(upstream, protocol::MESSAGES | protocol::GEMINI) {
             return Err(elaina_plugin::said!("system_only").to_string());
         }
@@ -409,6 +414,7 @@ impl Plugin for Translate {
                 carry: settings.reasoning_carry,
                 losses,
                 hide: request.hide_thoughts,
+                unsearched,
             },
             // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
             match view.stream {
