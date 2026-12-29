@@ -156,7 +156,7 @@ function Directory(props: { at: string; narrow: boolean }) {
         const on = () => one().id === props.at;
         return (
           <Base role="link" selected={on()} accessibilityLabel={t(`settings.${one().id}`)} onPress={() => go("settings", one().id)}
-            class={`h-8.5 flex-row items-center gap-2 rounded-(--radius) ${props.narrow ? "px-3" : "px-2.5"} ${on() ? "bg-brand-soft" : "hover:bg-accent"} ${WASH} ${RING}`}>
+            class={`h-8.5 flex-row items-center gap-2 rounded-(--radius) ${props.narrow ? "px-3" : "px-2.5"} ${on() ? "bg-brand-soft" : "hover:bg-accent active:bg-muted"} ${WASH} ${RING}`}>
             <If when={!props.narrow}><Icon name={one().icon} tone={on() ? "brand" : "muted"} /></If>
             <Text class={`text-sm ${on() ? "font-semibold text-brand" : "text-foreground"}`}>{t(`settings.${one().id}`)}</Text>
             <If when={one().id === "updates" && update()?.newer}><View class="size-2 rounded-full bg-warning" /></If>

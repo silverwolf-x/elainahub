@@ -19,7 +19,7 @@ export function Quota() {
         <If when={quotas().length} else={<Empty icon="account" title={t("board.no_accounts")}><Button text={t("channels.add")} onPress={() => go("channels", "new")} /></Empty>}>
           <Each of={quotas()} key={(one) => one.id}>
             {(one) => (
-              <PressArea accessibilityLabel={one().channel.name} onPress={() => go("channels", String(one().id))} class="w-full flex-row items-center gap-3 border-b border-line px-4 py-2 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+              <PressArea accessibilityLabel={one().channel.name} onPress={() => go("channels", String(one().id))} class="w-full flex-row items-center gap-3 border-b border-line px-4 py-2 hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
                 <View class="min-w-0 flex-1 gap-0.5">
                   <View class="flex-row items-center gap-2"><Brand name={brandOf(one().channel)} size="sm" /><Label strong text={one().channel.name} tip={one().channel.name} /></View>
                   <View class="h-4 flex-row items-center gap-2 pl-7">

@@ -7,7 +7,7 @@ import { toRequests } from "./routes";
 export function Jump(props: { label: string; query: Record<string, string>; before?: () => void; class?: string; children?: JSX.Element }) {
   return (
     <PressArea role="link" accessibilityLabel={props.label} tooltip={tip(props.label)} onPress={() => { const query = props.query; props.before?.(); toRequests(query); }}
-      class={`min-w-0 shrink rounded-sm hover:opacity-70 focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring ${WASH} ${props.class ?? "flex-row items-center gap-1"}`}>
+      class={`min-w-0 shrink rounded-sm hover:opacity-70 active:opacity-50 focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring ${WASH} ${props.class ?? "flex-row items-center gap-1"}`}>
       {props.children}
     </PressArea>
   );

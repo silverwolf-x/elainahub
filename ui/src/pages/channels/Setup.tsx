@@ -18,7 +18,7 @@ export function Setup(props: { channel: Channel }) {
   ].filter((one): one is string => !!one);
   return (
     <View class="overflow-hidden rounded-lg border border-border bg-card">
-      <PressArea expanded={open()} accessibilityLabel={t("channels.how")} onPress={() => open.update((now) => !now)} class="h-12 flex-row items-center gap-2 px-4 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+      <PressArea expanded={open()} accessibilityLabel={t("channels.how")} onPress={() => open.update((now) => !now)} class="h-12 flex-row items-center gap-2 px-4 hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
         <Icon name="settings" tone="muted" />
         <Text class="shrink-0 text-sm font-semibold text-card-foreground">{t("channels.how")}</Text>
         <Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{changed().length ? t("channels.changed", { names: T.list(changed()) }) : ""}</Text>

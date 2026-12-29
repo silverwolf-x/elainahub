@@ -34,7 +34,7 @@ function Tile(props: { id: string; name: string; note?: string; wide?: boolean }
   const on = () => { const now = place(); return now.at === "new" && (now.preset || (narrow() ? "" : "custom")) === props.id; };
   return (
     <PressArea accessibilityLabel={props.name} selected={on()} onPress={() => { keys.set(""); way.set("login"); go("channels", "new", props.id); }}
-      class={`rounded-lg border ${props.wide ? "h-14 w-full flex-row items-center gap-3 px-3" : `h-20 items-center justify-center gap-1.5 ${narrow() ? "w-[31.5%]" : "w-29"}`} ${on() ? "border-brand bg-brand-soft" : "border-border bg-card hover:border-edge hover:bg-accent"} ${WASH} ${RING}`}>
+      class={`rounded-lg border ${props.wide ? "h-14 w-full flex-row items-center gap-3 px-3" : `h-20 items-center justify-center gap-1.5 ${narrow() ? "w-[31.5%]" : "w-29"}`} ${on() ? "border-brand bg-brand-soft" : "border-border bg-card hover:border-edge hover:bg-accent active:bg-muted"} ${WASH} ${RING}`}>
       <Brand name={brandOf(props.id)} title={props.name} size="lg" />
       <View class={props.wide ? "min-w-0 flex-1" : "max-w-full px-1"}><Label strong text={props.name} /><If when={props.note}><Label size="xs" tone="muted" text={props.note ?? ""} /></If></View>
     </PressArea>

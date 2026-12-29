@@ -42,7 +42,7 @@ export function Select(props: {
       searchClass="mb-1 h-8 border-b border-line px-2.5 text-sm text-popover-foreground placeholder:text-muted-foreground"
       cleanable={props.clearable}
       clearButtonAccessibilityLabel={t("ui.clear_of", { name: props.label })}
-      clearButtonClass={`absolute right-1 top-1 size-6 items-center justify-center rounded-md bg-card hover:bg-accent ${RING}`}
+      clearButtonClass={`absolute right-1 top-1 size-6 items-center justify-center rounded-md bg-card hover:bg-accent active:bg-muted ${RING}`}
       clearButton={<Icon name="close" size="xs" tone="muted" />}
       accessibilityLabel={props.label}
       offset={5}
@@ -65,7 +65,7 @@ export function Select(props: {
       )}
       class={props.class}
       trigger={
-        <View class={`min-w-0 flex-row items-center justify-between ${SIZE.field} border disabled:opacity-50 ${marked() ? "border-brand bg-brand-soft" : "border-input bg-card hover:border-edge"} ${WASH} ${RING}`}>
+        <View class={`min-w-0 flex-row items-center justify-between ${SIZE.field} border disabled:opacity-50 ${marked() ? "border-brand bg-brand-soft" : "border-input bg-card hover:border-edge active:bg-muted"} ${WASH} ${RING}`}>
           <If when={now()?.icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
           <Text class={`truncate min-w-0 shrink grow text-sm ${props.filter ? "max-w-40" : ""} ${now() ? "text-foreground" : "text-muted-foreground"}`}>{now()?.text ?? props.placeholder ?? props.label}</Text>
           {/* 能清掉时右边让给叉，叉不盖字，按钮也不变宽。 */}

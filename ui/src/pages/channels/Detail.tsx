@@ -131,7 +131,7 @@ function Models(props: { channel: Channel }) {
       <If when={adding()}>
         <View class="flex-row flex-wrap items-center gap-2">
           <TextField mono class="min-w-40 flex-1" label={t("channels.alias_from")} placeholder={t("channels.alias_from")} value={from()} onChange={from.set} onSubmit={add} />
-          <Label tone="muted" text="→" />
+          <Icon name="to" size="xs" tone="muted" />
           <TextField mono class="min-w-40 flex-1" label={t("channels.alias_to")} placeholder={t("channels.alias_to")} value={to()} onChange={to.set} onSubmit={add} />
           <Button text={t("common.add")} disabled={!from().trim() || !to().trim()} onPress={add} />
         </View>

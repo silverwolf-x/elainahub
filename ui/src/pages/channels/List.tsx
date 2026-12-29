@@ -100,7 +100,7 @@ function Accounts(props: { channel: Channel }) {
   const total = () => props.channel.accounts.length;
   const good = () => usable(props.channel.accounts).length;
   return (
-    <PressArea focusable={false} accessibilityLabel={t("channels.accounts_of", { usable: good(), total: total() })} onPress={() => open.update((set) => toggle(set, props.channel.id))} class="gap-1.5 rounded-sm hover:opacity-70">
+    <PressArea focusable={false} accessibilityLabel={t("channels.accounts_of", { usable: good(), total: total() })} onPress={() => open.update((set) => toggle(set, props.channel.id))} class="gap-1.5 rounded-sm hover:opacity-70 active:opacity-50">
       <View class="h-5 flex-row items-center gap-1">
         <Text class="text-sm tabular-nums"><Text class={`font-semibold ${good() ? "text-foreground" : "text-destructive"}`}>{good()}</Text><Text class="text-muted-foreground">/{total()}</Text></Text>
         <Icon name={open().has(props.channel.id) ? "down" : "next"} size="xs" tone="muted" />
@@ -241,7 +241,7 @@ function Tabs() {
       <Each of={TABS} key={(one) => one.id}>
         {(one) => (
           <PressArea role="tab" selected={tab() === one().id} accessibilityLabel={`${t(`channels.tab_${one().id}`)} ${count(one().id)}`} onPress={() => tab.set(one().id)}
-            class={`gap-1 rounded-lg border py-2 focus-visible:outline-2 focus-visible:outline-ring ${narrow() ? "min-w-0 flex-1 px-2.5" : "min-w-23 px-3"} ${tab() === one().id ? "border-border bg-card" : "border-transparent hover:bg-accent"}`}>
+            class={`gap-1 rounded-lg border py-2 focus-visible:outline-2 focus-visible:outline-ring ${narrow() ? "min-w-0 flex-1 px-2.5" : "min-w-23 px-3"} ${tab() === one().id ? "border-border bg-card" : "border-transparent hover:bg-accent active:bg-muted"}`}>
             <View class="flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone={one().id === "fix" && count("fix") ? "yellow" : "muted"} /><Text class="min-w-0 shrink truncate text-xs text-muted-foreground">{t(`channels.tab_${one().id}`)}</Text></View>
             <Text class="text-2xl font-semibold tabular-nums text-foreground">{String(count(one().id))}</Text>
           </PressArea>

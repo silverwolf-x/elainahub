@@ -11,7 +11,7 @@ export interface MenuOption { text: string; icon: IconName; danger?: boolean; di
 export function MoreMenu(props: { label: string; items: (MenuOption | null)[]; large?: boolean }) {
   return (
     <Menu accessibilityLabel={props.label} align="end" offset={5} margin={8} popupClass={`min-w-44 p-1 ${POPUP}`} popupStartingClass={POPUP_START} popupEndingClass={POPUP_END}
-      trigger={<View accessibilityLabel={props.label} tooltip={tip(props.label)} class={`shrink-0 items-center justify-center ${props.large ? `${SIZE.iconButton} border border-border bg-card` : SIZE.iconButtonSmall} hover:bg-accent aria-expanded:bg-accent ${WASH} ${RING}`}><Icon name="more" tone="muted" /></View>}>
+      trigger={<View accessibilityLabel={props.label} tooltip={tip(props.label)} class={`shrink-0 items-center justify-center ${props.large ? `${SIZE.iconButton} border border-border bg-card` : SIZE.iconButtonSmall} hover:bg-accent active:bg-muted aria-expanded:bg-accent ${WASH} ${RING}`}><Icon name="more" tone="muted" /></View>}>
       <Each of={props.items} key={(_, at) => at}>
         {(one) => (
           <If when={one()} else={<MenuSeparator class="my-1 h-px bg-line" />}>

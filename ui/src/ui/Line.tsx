@@ -16,7 +16,7 @@ export function Label(props: { text: string; tone?: Tone; size?: "xs" | "sm" | "
 export function Tap(props: { label: string; onPress: () => void; fill?: string; children?: JSX.Element }) {
   return (
     <Base focusable={false} accessibilityLabel={props.label} tooltip={tip(props.label)} onPress={() => props.onPress()}
-      class={`${props.fill ? `${props.fill} hover:bg-muted` : "min-w-0 shrink flex-row items-center gap-1 rounded-sm hover:opacity-70"} ${WASH}`}>
+      class={`${props.fill ? `${props.fill} hover:bg-muted active:opacity-70` : "min-w-0 shrink flex-row items-center gap-1 rounded-sm hover:opacity-70 active:opacity-50"} ${WASH}`}>
       {props.children}
     </Base>
   );

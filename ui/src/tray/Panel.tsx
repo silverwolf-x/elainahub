@@ -63,7 +63,7 @@ const open = (page: string) => void call("POST", "panel", { open: page }).catch(
 
 /** 一行，整行能点。 */
 const Line = (props: { label: string; page: string; tall?: boolean; children?: JSX.Element }) => (
-  <Base accessibilityLabel={props.label} onPress={() => open(props.page)} class={`w-full shrink-0 px-4 hover:bg-accent ${props.tall ? "gap-0.5 py-1.5" : "h-8 flex-row items-center gap-2"} ${WASH} focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring`}>{props.children}</Base>
+  <Base accessibilityLabel={props.label} onPress={() => open(props.page)} class={`w-full shrink-0 px-4 hover:bg-accent active:bg-muted ${props.tall ? "gap-0.5 py-1.5" : "h-8 flex-row items-center gap-2"} ${WASH} focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring`}>{props.children}</Base>
 );
 /** 一段：小标题，右边是没画出来的还有几个。 */
 const Part = (props: { icon: IconName; title: string; tone?: Tone; rest: number; page: string; children?: JSX.Element }) => (
@@ -93,7 +93,7 @@ function Numbers(props: { sum: Sum }) {
     <View class="shrink-0 flex-row justify-between px-4 pb-2">
       <Each of={list()} key={(one) => one.key}>
         {(one) => (
-          <Base role="link" accessibilityLabel={`${one().label} ${one().value}`} tooltip={tip(one().tip)} onPress={() => open(requestsAt({ range: "today", sort: one().sort ?? "" }))} class={`gap-0.5 rounded-sm hover:opacity-70 ${WASH} focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring`}>
+          <Base role="link" accessibilityLabel={`${one().label} ${one().value}`} tooltip={tip(one().tip)} onPress={() => open(requestsAt({ range: "today", sort: one().sort ?? "" }))} class={`gap-0.5 rounded-sm hover:opacity-70 active:opacity-50 ${WASH} focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring`}>
             <View class="h-4 flex-row items-center gap-1"><Icon name={one().icon} size="sm" tone="muted" /><Label size="xs" tone="muted" text={one().label} /></View>
             <Text class={`text-base font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}><If when={one().sign}><Text class="font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="font-normal text-muted-foreground">{one().unit}</Text></If></Text>
           </Base>
@@ -110,7 +110,7 @@ function Hours(props: { list: Shown["hours"] }) {
     <View role="group" accessibilityLabel={t("panel.hours")} class="h-11 shrink-0 flex-row items-end gap-0.75 px-4">
       <Each of={props.list} key={(one) => one.at}>
         {(one, i) => (
-          <Base role="link" focusable={false} accessibilityLabel={`${T.clock(one().at).slice(0, 5)} ${T.money(one().cost)}`} onPress={() => open(requestsAt({ range: "", since: String(one().at), until: String(one().at + HOUR) }))} tooltip={tip(`${T.clock(one().at).slice(0, 5)}  ${T.money(one().cost)}\n${t("panel.requests_n", { n: T.count(one().requests) })}`)} class={`h-full min-w-0 flex-1 justify-end hover:opacity-70 ${WASH}`}>
+          <Base role="link" focusable={false} accessibilityLabel={`${T.clock(one().at).slice(0, 5)} ${T.money(one().cost)}`} onPress={() => open(requestsAt({ range: "", since: String(one().at), until: String(one().at + HOUR) }))} tooltip={tip(`${T.clock(one().at).slice(0, 5)}  ${T.money(one().cost)}\n${t("panel.requests_n", { n: T.count(one().requests) })}`)} class={`h-full min-w-0 flex-1 justify-end hover:opacity-70 active:opacity-50 ${WASH}`}>
             <View class={`w-full rounded-t-sm ${one().cost ? "bg-series-1" : "bg-track"} ${i() === 23 ? "" : "opacity-45"}`} style={{ height: one().cost ? `${Math.max(5, (one().cost / top()) * 100)}%` : 2 }} />
           </Base>
         )}

@@ -20,14 +20,14 @@ export function ChannelsTitle() {
   return (
     <If when={place().at !== "list"} else={heading(t("nav.channels"))}>
       <If when={!narrow()} else={<IconButton icon="back" size="md" label={t("nav.channels")} onPress={() => { const now = place(); if (now.at === "add") go("channels", String(now.id)); else if (now.at === "new" && now.preset) go("channels", "new"); else go("channels"); }} />}>
-        <PressArea role="link" accessibilityLabel={t("nav.channels")} onPress={() => go("channels")} class="shrink-0 rounded-sm hover:opacity-70 focus-visible:outline-2 focus-visible:outline-ring"><Text class="text-sm text-muted-foreground">{t("nav.channels")}</Text></PressArea>{step()}
+        <PressArea role="link" accessibilityLabel={t("nav.channels")} onPress={() => go("channels")} class="shrink-0 rounded-sm hover:opacity-70 active:opacity-50 focus-visible:outline-2 focus-visible:outline-ring"><Text class="text-sm text-muted-foreground">{t("nav.channels")}</Text></PressArea>{step()}
       </If>
       <If when={one()} else={heading(place().at === "new" ? t("channels.add") : t("channels.missing"))}>
         {(channel) => (
           <>
             <Brand name={brandOf(channel())} />
             <If when={place().at === "add"} else={<>{heading(channel().name)}<If when={narrow() ? "" : host(channel().base_url)}>{(url) => <><View class="min-w-0 max-w-80 shrink"><Label size="xs" tone="muted" text={url()} tip={url()} /></View><CopyButton label={t("channels.copy_url")} text={channel().base_url} /></>}</If></>}>
-              <If when={!narrow()}><PressArea role="link" accessibilityLabel={channel().name} onPress={() => go("channels", String(channel().id))} class="min-w-0 shrink rounded-sm hover:opacity-70 focus-visible:outline-2 focus-visible:outline-ring"><Label tone="muted" text={channel().name} /></PressArea>{step()}</If>
+              <If when={!narrow()}><PressArea role="link" accessibilityLabel={channel().name} onPress={() => go("channels", String(channel().id))} class="min-w-0 shrink rounded-sm hover:opacity-70 active:opacity-50 focus-visible:outline-2 focus-visible:outline-ring"><Label tone="muted" text={channel().name} /></PressArea>{step()}</If>
               {heading(t("channels.add_account"))}
             </If>
           </>

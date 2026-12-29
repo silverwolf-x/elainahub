@@ -71,7 +71,7 @@ function Todo() {
         <Mini icon="warn" tone="red" text={T.count(list().length)} tip={t("board.todo", { n: list().length })} />
         <Each of={list().slice(0, room())} key={(one) => one.id}>
           {(one) => (
-            <PressArea accessibilityLabel={`${one().channel.name} ${one().mark.text}`} onPress={() => go("channels", String(one().id))} class="h-7 flex-row items-center gap-1.5 rounded-full border border-border bg-card pl-1.5 pr-2.5 hover:border-edge hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+            <PressArea accessibilityLabel={`${one().channel.name} ${one().mark.text}`} onPress={() => go("channels", String(one().id))} class="h-7 flex-row items-center gap-1.5 rounded-full border border-border bg-card pl-1.5 pr-2.5 hover:border-edge hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
               <Brand name={brandOf(one().channel)} size="sm" /><View class="max-w-36"><Label size="xs" text={one().channel.name} /></View><Mini icon={one().mark.icon} tone={one().mark.tone} text={one().mark.text} tip={one().mark.tip} />
             </PressArea>
           )}
