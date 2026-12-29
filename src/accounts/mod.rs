@@ -458,6 +458,15 @@ impl Account {
         matches!(&read(&self.live).secret, Some(Secret::OAuth(t)) if t.refresh.is_empty())
     }
 
+    fn refused_reason(&self) -> Said {
+        Said::new(match self.kind {
+            AccountKind::ApiKey => "login.key_invalid",
+            AccountKind::Claude if self.long_lived() => "login.setup_token_dead",
+            AccountKind::Claude | AccountKind::Codex => "reason.invalid",
+            AccountKind::ClientLogin => return Cause::Refused.say(),
+        })
+    }
+
     /// Claude 的长期令牌和 API 密钥没有用量接口，额度只写在回答的头里。
     fn limits_in_headers(&self) -> bool {
         self.official.load(Relaxed) || self.kind == AccountKind::Claude && self.long_lived()
@@ -550,7 +559,11 @@ impl Account {
         let config = self.config();
         let trouble = self.trouble();
         let job = Job { model: "", op: ANY_OP, login: 0 };
-        let whole = self.cooling.check(self.key(&job, Scope::Account), now_ms);
+        let whole = self.cooling.check(self.key(&job, Scope::Account), now_ms).map(|b| AccountStatus::Cooling {
+            until_ms: b.until_ms,
+            rule: b.rule,
+            reason: if b.rule == 31 { self.refused_reason() } else { rules::describe(b.rule) },
+        });
         let mut limited = Vec::new();
         let mut limit = |what: Said, b: Block| {
             let reason = rules::describe(b.rule);
@@ -602,11 +615,7 @@ impl Account {
             Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.into(), stop: None },
             None if s.token.busy => AccountStatus::Refreshing,
             None => match whole {
-                Some(b) => AccountStatus::Cooling {
-                    until_ms: b.until_ms,
-                    rule: b.rule,
-                    reason: rules::describe(b.rule),
-                },
+                Some(cooling) => cooling,
                 None if expired && retry_ms > now_ms => AccountStatus::Cooling {
                     until_ms: retry_ms,
                     rule: 35,
@@ -1158,7 +1167,7 @@ impl Pool {
                     return Err(Said::new("detect.http").with("status", reply.status));
                 }
                 self.refused(a, started_ms);
-                return Err(Said::new(if token { "login.setup_token_dead" } else { "login.key_invalid" }));
+                return Err(a.refused_reason());
             }
             if reply.ok() && credential.is_some() {
                 self.0.revive(a);
@@ -1319,19 +1328,19 @@ impl Pool {
     /// R31 只作用于被拒的账号，和探测的模型、协议地址无关。
     fn refused(&self, a: &Account, started_ms: i64) {
         let now_ms = now_ms();
+        let why = a.refused_reason();
         let mut s = a.state();
         // 同时在途的一批 R31 只算一次。
         if started_ms < s.refused_ms {
             return;
         }
         s.push(false, now_ms);
-        s.last_error = Some(rules::describe(31));
+        s.last_error = Some(why.clone());
         s.refused = s.refused.saturating_add(1);
         s.refused_ms = now_ms;
         let stop = s.refused >= MAX_REFUSED && s.stopped.is_none();
         a.cooling.punish(Key { login: 0, model: "", op: ANY_OP }, 31, None, started_ms, now_ms);
         if stop {
-            let why = Said::new("login.key_invalid");
             a.stop_locked(&mut s, AuthError::NeedsLogin(why), Cause::Refused, now_ms);
         }
         drop(s);
@@ -1409,7 +1418,11 @@ impl Pool {
         dead.filter_map(|a| {
             let state = a.state();
             let why = state.stopped.clone()?;
-            let why = state.stopped_as.map_or_else(|| why.into(), |(cause, _)| cause.say());
+            let why = match (state.stopped_as, why) {
+                (Some((Cause::Refused, _)), AuthError::NeedsLogin(reason)) => reason,
+                (Some((cause, _)), _) => cause.say(),
+                (None, why) => why.into(),
+            };
             drop(state);
             let config = a.config();
             let name = match config.label.as_str() {

@@ -471,9 +471,6 @@ pub fn rule(id: u8) -> Option<&'static Rule> {
 
 /// 给人看的说明，句子在语言文件的 `[rule]` 下。
 pub fn describe(id: u8) -> Said {
-    if id == 31 {
-        return Said::new("login.key_invalid");
-    }
     Said::rule(rule(id).map_or(99, |r| r.id))
 }
 

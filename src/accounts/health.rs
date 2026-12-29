@@ -127,6 +127,7 @@ impl Pool {
                     Some((a, cause, at_ms, why)) => {
                         let why = match cause {
                             Cause::Banned => AuthError::Restricted(why),
+                            Cause::Refused => AuthError::NeedsLogin(a.refused_reason()),
                             _ => AuthError::NeedsLogin(why),
                         };
                         a.stop(why, cause, at_ms);
