@@ -7,7 +7,7 @@ import * as T from "../../text";
 import { Brand, BrandLead, BrandRest, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, PressArea, Protocols, protocolsWidth, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
-import { brandsOf, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
+import { brandsOf, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
 import { enter, partial } from "./look";
 import { gather, order, place, placeAt, placing, scattered, toSiteTop } from "./order";
 import { sync } from "./Site";
@@ -336,7 +336,7 @@ function ChannelRow(props: { id: number }) {
               <View class="flex-row items-end gap-4 pl-13">
                 <View class={group() ? "" : "w-16"}>{count()}</View>
                 <Each of={windowsOf(one().accounts).slice(0, 3)} key={(label) => label}>{(label) => <View class="min-w-0 max-w-28 flex-1"><Label size="xs" tone="muted" text={windowName(label())} /><Gauge accounts={one().accounts} label={label()} /></View>}</Each>
-                <If when={pursesOf(purse()).length}><View class="flex-1 items-end"><Left accounts={purse()} /></View></If>
+                <If when={purse().length}><View class="flex-1 items-end"><Left accounts={purse()} /></View></If>
               </View>
             </If>
           </View>
@@ -402,7 +402,7 @@ function SiteRow(props: { row: string }) {
           <View class={`gap-2 border-b border-line py-3 pl-3 pr-3 ${FOCUS} ${paint(every())}`}>
             <View class="flex-row items-center gap-2">{box()}{grip()}{lead()}<View class={`min-w-0 flex-1 gap-0.5 ${site().enabled ? "" : DIM}`}>{title()}</View>{tools()}</View>
             <View class="flex-row items-center justify-between gap-4 pl-13">{faces()}<Today usd={used().usd} n={used().n} /></View>
-            <View class="flex-row items-end justify-between gap-4 pl-13"><Groups part={part()} /><If when={pursesOf(purse()).length}><Left accounts={purse()} /></If></View>
+            <View class="flex-row items-end justify-between gap-4 pl-13"><Groups part={part()} /><If when={purse().length}><Left accounts={purse()} /></If></View>
           </View>
         </If>
       )}
