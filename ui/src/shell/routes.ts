@@ -1,4 +1,4 @@
-import { computed, type Signal, signal, UrlScheme, windowSize } from "nsh";
+import { batch, computed, type Signal, signal, UrlScheme, windowSize } from "nsh";
 import { createNavStack } from "nsh/base";
 import type { IconName } from "../ui";
 
@@ -68,11 +68,11 @@ function open(address: string) {
   // 等下面那页的历史写好再往上叠，它才有自己的地址。
   if (more.length) setTimeout(() => more.forEach(put));
 }
-/** 叠一页上去。 */
-function put(address: string) {
+/** 叠一页上去。页和地址一起变：有人一看到新页就换走时，后写的才是他的地址。 */
+const put = (address: string) => batch(() => {
   stack.push(signal(address));
   UrlScheme.setUrl(address, { history: "push" });
-}
+});
 /** 最上面那页换个地址。叠在别的页上面时不另留历史，浏览器后退才和返回按钮一样，一步回到下面那页。 */
 function turn(address: string, history: "push" | "replace" = "push") {
   top().set(address);
@@ -105,8 +105,10 @@ export function go(page: PageId, ...args: string[]) {
   } else if (adding(top()) && args[0] === "new" && windowSize().width >= 760) turn(address); // 左右两栏同时看得见，换一家还是这一页
   else if (adding(top()) && args[0] !== "new") {
     // 加完了，添加的页不留在下面。
-    stack.setRoutes([...now.filter((spot) => !adding(spot)), signal(address)]);
-    UrlScheme.setUrl(address);
+    batch(() => {
+      stack.setRoutes([...now.filter((spot) => !adding(spot)), signal(address)]);
+      UrlScheme.setUrl(address);
+    });
   } else put(address);
 }
 /** 条件写成 ?a=1&b=2，空的不写。括号这几个字也转义，托盘传的地址只收转义过的。 */
