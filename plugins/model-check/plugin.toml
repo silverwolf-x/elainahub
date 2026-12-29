@@ -27,7 +27,7 @@ type = "map"
 default = {}
 label = { zh = "模型别名（发送模型 → 上游可能返回的名称，逗号分隔；仅对后续请求生效）", en = "Aliases: model sent → names the upstream may report, comma separated. Applies to later requests" }
 
-# 每次成功的尝试一行。flags：1 模型，2 声明的回退，4 强度，8 档位。
+# 生成或压缩只收 2xx 且未命中失败规则的尝试。flags：1 模型，2 声明的回退，4 强度，8 档位。
 [[table]]
 columns = [
     "time_ms int", "request_id int", "seq int", "channel_id int", "account_id int", "model text", "seen int",

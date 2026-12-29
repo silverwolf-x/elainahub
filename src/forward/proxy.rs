@@ -1020,12 +1020,17 @@ impl Flow {
         let held = self.hold(&mut answer).await;
         self.clock.resume();
         match held {
-            Held::Refused(message) => self.refuse(message),
+            Held::Refused(message) => {
+                if let Some(tap) = answer.tap.take() {
+                    self.log.keep(tap.into_events());
+                }
+                self.refuse(message)
+            }
             Held::Commit | Held::Good | Held::Empty if self.log.early && !answer.sse => {
                 self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::rule(60)).await
             }
             Held::Commit => {
-                if !answer.queued {
+                if !answer.queued && answer.tap.as_ref().and_then(Tap::failed).is_none() {
                     self.log.succeed(&answer.head.headers);
                 }
                 self.log.this().partial = answer.tap.is_none();
@@ -1156,7 +1161,7 @@ impl Flow {
                     return Held::Lost(lost, Said::new("attempt.stream_broken").with("detail", detail));
                 }
                 None if sse => {
-                    match answer.last_event() {
+                    match answer.last_event(&mut self.log) {
                         Ok(true) => {
                             if let Some(held) = self.look(answer) {
                                 return held;
@@ -1180,6 +1185,9 @@ impl Flow {
                     continue;
                 }
             };
+            if chunk.is_empty() {
+                continue;
+            }
             if heard.is_none() && !sse && (self.rewritten || self.collect || self.streaming()) {
                 // 有的中转不写 content-type。
                 let text = tap::without_bom(&chunk);
@@ -1205,7 +1213,7 @@ impl Flow {
             }
             total += chunk.len();
             if answer.sse {
-                if let Err(message) = answer.feed(chunk) {
+                if let Err(message) = answer.feed(chunk, &mut self.log) {
                     return Held::Lost(Lost::Undecodable, message);
                 }
                 if let Some(held) = self.look(answer) {
@@ -1234,9 +1242,6 @@ impl Flow {
         }
         if self.log.compacts() == Some(CompactKind::Remote) {
             // 收完才知道压没压成，中途不提交。
-            if tap.gate() == Gate::Commit {
-                self.log.first_content();
-            }
             return match tap.failed() {
                 Some(error) => Some(Held::Failed(error.clone())),
                 None if !tap.ended() => None,
@@ -1247,9 +1252,6 @@ impl Flow {
         }
         if self.collect {
             // 整段回复要收完才能合成，中途不提交。
-            if tap.gate() == Gate::Commit {
-                self.log.first_content();
-            }
             return match tap.failed() {
                 Some(error) => Some(Held::Failed(error.clone())),
                 None => tap.ended().then_some(Held::Good),
@@ -1257,10 +1259,7 @@ impl Flow {
         }
         match tap.gate() {
             Gate::Hold => None,
-            Gate::Commit => {
-                self.log.first_content();
-                Some(Held::Commit)
-            }
+            Gate::Commit => Some(Held::Commit),
             Gate::Empty => Some(Held::Empty),
             Gate::Failed => Some(Held::Failed(tap.failed().cloned().unwrap_or_default())),
         }
@@ -1281,7 +1280,12 @@ impl Flow {
         if partial || !self.generates && !remote || remote && tap::compacted_body(&body) {
             return Held::Good;
         }
-        match tap::judge_body(self.log.this().protocol, &body) {
+        let reply = tap::judge_body(self.log.this().protocol, &body);
+        // 非流式先记正文到达时间。收齐后确认只有错误或空回复才清掉，中途断开不能推断免费。
+        if matches!(reply, Reply::Empty | Reply::Failed) {
+            self.log.this().ttft_ms = None;
+        }
+        match reply {
             // 让原厂压缩，却没有压缩条目。
             Reply::Good if remote => Held::Empty,
             Reply::Good => Held::Good,
@@ -1314,6 +1318,9 @@ impl Flow {
 
     /// 收完的事件流合成客户端要的那一段 JSON。转换过的由插件攒好，同协议的这里拼。O(回复)。
     async fn collected(&mut self, mut answer: Box<Answer>) -> Step {
+        if let Some(tap) = answer.tap.take() {
+            self.log.keep(tap.into_events());
+        }
         let ended = if matches!(answer.pipe, Pipe::Convert(_)) {
             answer.end().map(|()| Some(answer.ready.make_contiguous().concat()))
         } else {
@@ -1329,9 +1336,6 @@ impl Flow {
         let Some(body) = body else {
             return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::rule(60)).await;
         };
-        if let Some(tap) = answer.tap.take() {
-            self.log.keep(tap.into_events());
-        }
         self.log.succeed(&answer.head.headers);
         self.log.this().losses = answer.take_losses();
         plain(&mut answer, body.into());

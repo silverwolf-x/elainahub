@@ -48,11 +48,12 @@ struct Cell {
     own: bool,
 }
 
-/// 要计价的尝试。失败又没报用量的不计费，和 `cost` 一样。
+/// 首字前失败且没报用量的尝试不进补算队列。
 pub(super) fn billed(p: &Parsed) -> impl Iterator<Item = &ParsedTry> {
     let priced = matches!(p.operation, operation::GENERATE | operation::COMPACT);
-    let used = |t: &&ParsedTry| t.usage_state != UsageState::Missing || (200..300).contains(&t.status);
-    p.tries.iter().filter(move |_| priced).filter(used)
+    p.tries.iter().filter(move |t| {
+        priced && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing)
+    })
 }
 
 /// 每次要计费的尝试一行；丢了明细的合成一行。O(尝试数)。

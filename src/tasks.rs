@@ -115,6 +115,10 @@ pub(crate) async fn watch_balances(app: Arc<App>) {
         tokio::time::sleep(WATCH).await;
         let now = crate::now_ms();
         let mut sites = app.pool.wallets_used();
+        // 还没有分组的登录站点也要查余额。
+        for site in app.config().sites.iter().filter(|site| site.logged()) {
+            sites.entry(site.id).or_insert(0);
+        }
         {
             let wallets = app.wallets();
             sites.retain(|id, used| {

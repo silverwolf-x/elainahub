@@ -180,6 +180,23 @@ impl Draft {
         Ok(())
     }
 
+    /// 照 `from` 的设置建一个没有账号的渠道，紧跟在它后面。时间 O(渠道数)。
+    pub(crate) fn split_channel(&mut self, from: u32, name: &str) -> Result<u32, EditError> {
+        let (id, name) = (self.new_id(), self.free_name(name));
+        let all = entries(self.doc.as_table_mut(), "upstream")?;
+        let mut tables: Vec<Table> = std::mem::take(all).into_iter().collect();
+        let at = tables.iter().position(|table| number(table) == Some(from));
+        let at = at.ok_or_else(|| EditError::Missing(Said::new("error.channel_missing")))?;
+        let mut copy = tables[at].clone();
+        copy.remove("account");
+        put(&mut copy, "id", &id.into())?;
+        put(&mut copy, "name", &name.into())?;
+        tables.insert(at + 1, copy);
+        tables.iter_mut().for_each(unplace);
+        *all = tables.into_iter().collect();
+        Ok(id)
+    }
+
     /// 改之前还有模型指着的渠道不能删，说出是哪些。时间 O(模型数 × 目标数)。
     fn unused(&self, id: &str) -> Result<(), EditError> {
         let Some(channel) = id.parse().ok().and_then(|id| self.now.channel(id)) else { return Ok(()) };
