@@ -324,6 +324,10 @@ impl Site {
         if status == 429 {
             return Err(Said::new("site.key_limited"));
         }
+        // 新版 new-api 只让网页登录的会话读明文，访问令牌一律 403。
+        if status == 403 {
+            return Err(Said::new("site.key_session"));
+        }
         let data = unwrap(self.kind, path, answer).ok();
         data.as_ref().and_then(take).ok_or_else(|| Said::new("site.key_refused").with("path", path).with("status", status))
     }
