@@ -18,7 +18,10 @@ function title(row: Group) {
   if (dim() === "protocol") return protocolName(row.id as Protocol);
   const found = dim() === "account" ? accountById().get(Number(row.id)) : undefined;
   if (found) return `${T.accountName(found.account)} · ${found.channel.name}`;
-  return row.name || (dim() === "account" ? T.accountName({ id: Number(row.id) }) : row.id) || t("board.unnamed");
+  if (row.name) return row.name;
+  if (dim() === "account" && Number(row.id)) return t("common.deleted_account");
+  if (dim() === "channel" && Number(row.id)) return byId().get(Number(row.id))?.name ?? t("common.deleted_channel");
+  return row.id || t("board.unnamed");
 }
 const mark = (row: Group) => {
   if (dim() === "model") return brandOf(row.id);

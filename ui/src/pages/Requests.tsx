@@ -44,7 +44,8 @@ async function learnOptions() {
 /** 正在筛的那个可能已经删了，名字从手上的请求里找。 */
 function gone(kind: Kind, value: string) {
   const row = all()[0];
-  return (kind === "channel" ? row?.channel : kind === "account" ? row?.account : "") || value;
+  if (kind === "channel") return row?.channel || t("common.deleted_channel");
+  return kind === "account" ? row?.account || t("common.deleted_account") : value;
 }
 const options = (kind: Kind): Option[] => {
   const list = FIXED[kind] ?? known()[kind] ?? [];
