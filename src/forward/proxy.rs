@@ -1444,7 +1444,7 @@ impl Flow<'_> {
             if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
-                let quirks = quirks(channel, !self.uncached);
+                let quirks = quirks(channel, !self.uncached, forced.is_some());
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };

@@ -105,6 +105,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("tools[].", tool);
         context.losses.rest("tools[].function.", function);
     }
+    if let Some(fields) = body.fields("web_search_options") {
+        crate::search::Search::read(&mut request, "web_search_options".into(), fields, &mut context.losses)?;
+    }
     request.tool_choice = body.take("tool_choice").and_then(|node| allowed(node, &mut request));
     context.losses.rest("", body);
     Ok(request)
@@ -125,6 +128,9 @@ pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Option<Choice<'
         return choice_of(node);
     }
     let list = node.get("allowed_tools").unwrap_or(&node);
+    if !list.list("tools").iter().any(|t| t.str("type").is_some_and(|k| k.starts_with("web_search"))) {
+        request.search = None;
+    }
     let names = list.list("tools").iter();
     let names: std::collections::HashSet<&str> =
         names.filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
@@ -1248,6 +1254,8 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         match piece {
             Piece::Text(more, _) => text.push_str(more),
             Piece::Image(url) => images.push(url),
+            // 来源走引用。
+            Piece::Search(_) => {}
             Piece::Thinking { text: more, .. } => reasoning.push_str(more),
             Piece::Call { id, name, args, form, seal, .. } => calls.push((id, name, args, seal, *form == Form::Custom)),
         }

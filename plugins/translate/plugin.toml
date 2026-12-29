@@ -19,6 +19,7 @@ converts = [
 
 [text]
 losses_bad = { zh = "丢失字段列表解析失败：%{detail}", en = "Cannot read the list of losses: %{detail}" }
+search_limits = { zh = "该渠道不支持所需的联网搜索或域名限制。请检查搜索配置或切换渠道，转到 Claude 还需开启付费搜索", en = "This channel cannot perform the requested web search or enforce its domain filters. Check the search settings or switch channels. Claude requires paid search to be enabled." }
 tool_unrunnable = { zh = "工具 %{kind} 在格式转换后无法执行。请使用原生渠道，或在“接口格式转换”设置中选择“移除后继续”", en = "Tool %{kind} cannot run after conversion. Use a native channel, or select “Remove tools” in the API format conversion settings" }
 quirk_bad = { zh = "渠道兼容性规则：%{detail}", en = "Channel quirk: %{detail}" }
 not_object = { zh = "请求体不是 JSON 对象", en = "The body is not a JSON object" }
@@ -133,6 +134,12 @@ key = "loss_report"
 type = "bool"
 default = true
 label = { zh = "记录转换丢失字段", en = "Record fields lost in conversion" }
+
+[[setting]]
+key = "claude_search"
+type = "bool"
+default = false
+label = { zh = "允许跨协议请求使用 Claude 联网搜索（每千次 10 美元，另计 Token）", en = "Allow Claude web search for converted requests ($10 per 1,000 searches plus tokens)" }
 
 [[setting]]
 key = "hosted_tools"

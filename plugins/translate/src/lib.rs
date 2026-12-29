@@ -17,6 +17,7 @@ mod models;
 mod names;
 mod pairs;
 mod responses;
+mod search;
 mod signature;
 
 use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
@@ -32,6 +33,7 @@ struct Settings {
     loss_report: bool,
     /// 只有原厂能执行的工具：拒绝整个请求，还是去掉它继续。
     drop_hosted: bool,
+    claude_search: bool,
     max_tokens: u64,
 }
 
@@ -47,6 +49,7 @@ impl Settings {
             auto_cache: on("auto_cache"),
             loss_report: on("loss_report"),
             drop_hosted: all.str("hosted_tools") == Some("drop"),
+            claude_search: all.get("claude_search").and_then(Node::as_bool) == Some(true),
             max_tokens: all.get("max_tokens").and_then(Node::as_u64).unwrap_or(32_000),
         })
     }
@@ -388,9 +391,12 @@ fn fit_media(
 /// 点名的工具可能没有带过去，留着会被上游拒绝，改成由模型自己选。
 /// 一个工具都不剩时，写出函数不写 `tools`、`tool_choice` 和并行开关。O(工具数)。
 fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
+    let search = request.search.as_ref();
     let gone = match &request.tool_choice {
-        Some(Choice::Tool(name)) => !request.tools.iter().any(|tool| tool.name == *name),
-        Some(Choice::Required) => request.tools.is_empty(),
+        Some(Choice::Tool(name)) => {
+            !request.tools.iter().any(|tool| tool.name == *name) && !search.is_some_and(|s| s.name == *name)
+        }
+        Some(Choice::Required) => request.tools.is_empty() && search.is_none(),
         _ => false,
     };
     if gone {
@@ -527,6 +533,7 @@ impl Plugin for Translate {
         }?;
         signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
+        search::settle(&mut request, &mut context, upstream)?;
         let safe_tail = fit_input(&mut request, &mut context, upstream)?;
         if context.about.wire & about::NO_SAMPLING != 0 {
             drop_sampling(&mut request, &mut context);

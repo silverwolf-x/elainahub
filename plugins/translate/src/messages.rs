@@ -4,7 +4,7 @@
 use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Searched, Writer as Write};
 use crate::ir::{
     status_of_code,
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Part, Reasoning, Request, Role, Seal, Source, Stop, Text,
@@ -12,6 +12,7 @@ use crate::ir::{
 };
 use crate::json::{self, Kind, List, Node, Object, sse};
 use crate::names::Name;
+use crate::search::{self, Search};
 use crate::{Context, cache_marks, chat, custom_tools, models, signature};
 
 /// Claude Code 放在 system 开头的计费标记，每个请求都变，会让别家的前缀缓存失效。
@@ -101,7 +102,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         push(&mut request.messages, role, parts);
     }
     for tool in body.list("tools") {
-        request.tools.extend(read_tool(tool, context)?);
+        if tool.str("type").is_some_and(|kind| search::CLAUDE.contains(&kind)) {
+            let Some(mut fields) = tool.into_fields() else { continue };
+            let kind = fields.text("type").unwrap_or_default();
+            Search::read(&mut request, kind, fields, &mut context.losses)?;
+        } else {
+            request.tools.extend(read_tool(tool, context)?);
+        }
     }
     if let Some(mut choice) = body.fields("tool_choice") {
         request.tool_choice = match choice.text("type").as_deref() {
@@ -199,6 +206,9 @@ fn parts_of<'a>(blocks: Vec<Node<'a>>, prefix: &'static str, context: &mut Conte
 fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) -> Result<Option<Part<'a>>, String> {
     use crate::ir::unsupported;
     let inner = prefix.len() > "messages[].content[]".len();
+    if let Some(text) = search::history(&block) {
+        return Ok(Some(Part::Text(Block::new(text))));
+    }
     let Some(mut fields) = block.into_fields() else {
         context.losses.add(prefix);
         return Ok(None);
@@ -439,7 +449,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     // 反过来也换。只给不用 beta 头就支持快速模式的型号写：别的型号会报错，网关也不补头。
     let fast = matches!(request.tier.as_deref(), Some("priority" | "fast"))
         && FAST_MODELS.iter().any(|name| context.model.contains(name));
-    let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_))) && !request.tools.is_empty();
+    let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_)))
+        && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());
     let too_small = request.max_tokens.is_some_and(|limit| limit <= MIN_BUDGET);
     if thinks.is_some() && !adaptive && (too_small || forced || bare_tools(request, context)) {
@@ -452,7 +463,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if fast {
             o.str("speed", "fast");
         }
-        if !request.tools.is_empty() {
+        if !request.tools.is_empty() || request.search.is_some() {
             o.list("tools", |l| {
                 for tool in &request.tools {
                     l.object(|o| {
@@ -468,6 +479,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                         }
                         write_mark(o, tool.cache);
                     });
+                }
+                if let Some(search) = &request.search {
+                    search.write_claude(l);
                 }
             });
             o.object("tool_choice", |o| {
@@ -692,14 +706,19 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
     });
 }
 
-fn stop_of(reason: &str) -> Stop {
-    match reason {
+fn stop_at(reason: &str, flow: &mut Flow) {
+    let stop = match reason {
+        "pause_turn" => {
+            flow.losses.add("response.stop_reason.pause_turn");
+            Stop::MaxTokens
+        }
         "max_tokens" | "model_context_window_exceeded" => Stop::MaxTokens,
         "tool_use" => Stop::ToolUse,
         "stop_sequence" => Stop::Sequence,
         "refusal" => Stop::Refusal,
         _ => Stop::End,
-    }
+    };
+    flow.stop(stop);
 }
 
 fn stop_text(stop: Stop) -> &'static str {
@@ -719,6 +738,7 @@ fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
 /// 读 Anthropic 的响应。
 #[derive(Default)]
 pub struct Upstream {
+    searches: search::Claude,
     /// 流里的块编号就是工具调用的编号，只有它是工具时才有结束。
     tools: Vec<u64>,
     /// 签名可能分几段到，块结束时一起封。
@@ -736,6 +756,8 @@ fn cite(citation: &Node<'_>, flow: &mut Flow) {
 impl Upstream {
     fn block(&mut self, index: u64, block: &Node<'_>, flow: &mut Flow) {
         match block.str("type").unwrap_or_default() {
+            "server_tool_use" if block.str("name") == Some("web_search") => self.searches.start(index, block),
+            "web_search_tool_result" => self.searches.result(block, flow),
             "tool_use" => {
                 self.tools.push(index);
                 flow.call(index, block.str("id").unwrap_or_default(), block.str("name").unwrap_or_default());
@@ -785,13 +807,21 @@ impl Reader for Upstream {
                     "thinking_delta" => flow.thinking(delta.str("thinking").unwrap_or_default()),
                     "signature_delta" => self.signature.push_str(delta.str("signature").unwrap_or_default()),
                     "input_json_delta" => {
-                        flow.args(data.number("index"), delta.str("partial_json").unwrap_or_default())?;
+                        // 服务端工具（联网搜索）的输入也走这个事件，它不是要客户端执行的调用。
+                        let index = data.number("index");
+                        let text = delta.str("partial_json").unwrap_or_default();
+                        if self.tools.contains(&index) {
+                            flow.args(index, text)?;
+                        } else {
+                            self.searches.delta(index, text, flow);
+                        }
                     }
                     kind => flow.losses.add(&format!("event:{kind}")),
                 }
             }
             "content_block_stop" => {
                 let index = data.number("index");
+                self.searches.end(index)?;
                 flow.seal(&std::mem::take(&mut self.signature), false);
                 if self.tools.contains(&index) {
                     flow.call_end(index);
@@ -802,7 +832,7 @@ impl Reader for Upstream {
                     flow.usage.merge(usage_of(usage));
                 }
                 if let Some(reason) = data.at(&["delta", "stop_reason"]).and_then(Node::text) {
-                    flow.stop(stop_of(reason));
+                    stop_at(reason, flow);
                 }
             }
             "message_stop" => flow.finish(),
@@ -831,7 +861,7 @@ impl Reader for Upstream {
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
         }
-        flow.stop(stop_of(data.str("stop_reason").unwrap_or_default()));
+        stop_at(data.str("stop_reason").unwrap_or_default(), flow);
         flow.finish();
         Ok(())
     }
@@ -917,6 +947,25 @@ impl Write for Client {
         self.delta("text_delta", "text", text, out);
     }
 
+    fn text_boundary(&mut self, out: &mut String) {
+        if self.open == Some(Opened::Text) {
+            self.close(out);
+        }
+    }
+
+    fn cite(&mut self, cite: &Cite, out: &mut String) {
+        if self.open != Some(Opened::Text) {
+            self.text("", out);
+        }
+        sse(out, "content_block_delta", |o| {
+            o.put("index", self.index);
+            o.object("delta", |o| {
+                o.str("type", "citations_delta");
+                o.object("citation", |o| search::citation(o, cite));
+            });
+        });
+    }
+
     fn thinking(&mut self, text: &str, out: &mut String) {
         self.open_thinking(out);
         self.delta("thinking_delta", "thinking", text, out);
@@ -942,6 +991,18 @@ impl Write for Client {
 
     fn args(&mut self, text: &str, out: &mut String) {
         self.delta("input_json_delta", "partial_json", text, out);
+    }
+
+    fn searched(&mut self, found: &Searched, out: &mut String) {
+        self.open(Opened::Tool, out, |o| {
+            search::use_head(o, found);
+            o.raw("input", "{}");
+        });
+        let mut input = String::new();
+        json::object(&mut input, |o| search::input(o, found));
+        self.delta("input_json_delta", "partial_json", &input, out);
+        self.open(Opened::Tool, out, |o| search::result_block(o, found));
+        self.close(out);
     }
 
     fn call_end(&mut self, out: &mut String) {
@@ -994,13 +1055,28 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         head(o, &id, &answer.model);
         o.list("content", |l| {
             for piece in &answer.pieces {
+                if let Piece::Search(found) = piece {
+                    l.object(|o| {
+                        search::use_head(o, found);
+                        o.object("input", |o| search::input(o, found));
+                    });
+                    l.object(|o| search::result_block(o, found));
+                    continue;
+                }
                 l.object(|o| match piece {
-                    Piece::Text(text, _) => {
+                    Piece::Text(text, range) => {
                         o.str("type", "text");
                         o.str("text", text);
+                        if !range.is_empty() {
+                            o.list("citations", |l| {
+                                for cite in &answer.cites[range.clone()] {
+                                    l.object(|o| search::citation(o, cite));
+                                }
+                            });
+                        }
                     }
                     // `Flow::image` 不把图交给 Messages，记在丢失报告里。
-                    Piece::Image(_) => {}
+                    Piece::Image(_) | Piece::Search(_) => {}
                     Piece::Thinking { text, seal } => {
                         o.str("type", "thinking");
                         o.str("thinking", text);
