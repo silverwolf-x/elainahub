@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::task::{JoinError, JoinSet};
 
 use super::{Failure, Outcome, accounts};
+use crate::accounts::balance::Balance;
 use crate::channels::discover::{key_models, normalize, preset, vendor};
 use crate::channels::sites::{self, Group, Looked, PAGE, Site, Token};
 use crate::config::{Config, EditError, SiteConfig, SiteKind, free, host, private_url};
@@ -151,6 +152,66 @@ async fn listed(app: &App, login: &Login) -> Result<(Arc<Site>, Vec<Group>, Vec<
     Ok((Arc::new(site), groups, tokens))
 }
 
+/// 一个站点的余额和查它用的会话。只在内存里。
+#[derive(Default)]
+pub(crate) struct Wallet {
+    pending: Option<Arc<()>>,
+    /// 登录好的会话和它的摘要，下一轮接着用。
+    session: Option<([u8; 32], Arc<Site>)>,
+    /// 还没查过是空的。
+    pub(crate) balance: Option<Balance>,
+    /// 连续查不到几次。
+    pub(crate) failed: u32,
+}
+
+/// 用站点登录查一次整站余额，记在站点上。会话能接着用时一个请求，否则重新登录。查不到记原因，不退回逐个密钥查。
+pub(crate) async fn check_balance(app: &App, id: u32) -> Balance {
+    // 只有最后发起的查询能写回，重新导入重建同一 id 也会使旧查询失效。时间 O(log S)，额外空间 O(1)。
+    let ticket = Arc::new(());
+    let held = {
+        let mut wallets = app.wallets();
+        let wallet = wallets.entry(id).or_default();
+        wallet.pending = Some(ticket.clone());
+        wallet.session.clone()
+    };
+    let read = read_balance(app, id, held).await;
+    let (session, found, ok) = match read {
+        Ok((session, found)) => (Some(session), found, true),
+        Err(why) => (None, Balance { checked_ms: now_ms(), error: Some(why), ..Balance::default() }, false),
+    };
+    let mut wallets = app.wallets();
+    let Some(wallet) = wallets.get_mut(&id) else { return Balance::default() };
+    match &wallet.pending {
+        Some(current) if Arc::ptr_eq(current, &ticket) => wallet.pending = None,
+        Some(_) => return Balance::default(),
+        None => return wallet.balance.clone().unwrap_or_default(),
+    }
+    wallet.failed = if ok { 0 } else { wallet.failed.saturating_add(1) };
+    (wallet.session, wallet.balance) = (session, Some(found.clone()));
+    found
+}
+
+type Session = ([u8; 32], Arc<Site>);
+
+async fn read_balance(app: &App, id: u32, held: Option<Session>) -> Result<(Session, Balance), Said> {
+    let failed = |why: Said| Said::new("balance.site_failed").with("why", why);
+    let login = saved(app, id).map_err(|failure| failed(failure.say))?;
+    let mark = mark(app, &login);
+    let hide = |why: Said, site: &Site| hidden(app, why, &[&login.secret, &site.session]);
+    if let Some(held) = held.filter(|held| held.0 == mark) {
+        match held.1.balance().await {
+            Ok(found) => return Ok((held, found)),
+            Err(why) => {
+                let why = hide(why, &held.1).text(&app.config().language);
+                log::warn!("{} 存着的会话查不到余额，重新登录：{why}", login.base);
+            }
+        }
+    }
+    let site = open(app, &login).await.map_err(|failure| failed(failure.say))?;
+    let found = site.balance().await.map_err(|why| failed(hide(why, &site)))?;
+    Ok(((mark, Arc::new(site)), found))
+}
+
 /// 粘贴来的一行。
 struct Line {
     text: String,
@@ -229,10 +290,15 @@ where
 /// 导入过的站点。不带密码和令牌。
 pub(super) fn items(app: &App, config: &Config) -> Vec<Value> {
     let synced = app.synced();
+    let wallets = app.wallets();
+    let shared: BTreeSet<u32> = config.channels.iter().filter_map(|c| c.wallet).collect();
     let view = |s: &SiteConfig| {
+        // 共用余额的站点总给一项，还没查到时是空的那种；其余是 null。
+        let balance = shared.contains(&s.id).then(|| wallets.get(&s.id).and_then(|w| w.balance.clone()).unwrap_or_default());
         json!({
             "id": s.id, "name": s.name, "kind": s.kind, "base_url": s.base_url, "user": s.user,
             "enabled": s.enabled, "order": s.order, "groups": s.groups, "ratios": s.ratios, "keys": s.keys.len(),
+            "balance": balance,
             // 粘贴密钥来的没有登录，不能同步。
             "can_sync": s.logged(),
             // 这次启动以后还没读过站点的是 null。
@@ -620,6 +686,10 @@ fn save(
         if let Some(site) = id.filter(|_| login.is_some()) {
             app.synced().insert(site, now_ms());
         }
+        // 登录可能换了，余额马上重查。
+        if let Some(site) = id {
+            app.wallets().remove(&site);
+        }
         app.warm();
     }
     let skipped: Vec<Value> = skipped.into_iter().map(|(name, why)| json!({ "name": name, "why": why })).collect();
@@ -659,6 +729,7 @@ pub(super) async fn sync(app: &Arc<App>, id: u32) -> Outcome {
         app.warm();
     }
     app.synced().insert(id, now_ms());
+    app.wallets().remove(&id);
     let moved = ratios.iter().map(|(group, to)| (group, saved.ratios.get(group), to));
     let moved = moved.filter(|(_, from, to)| *from != Some(*to));
     let moved: Vec<Value> = moved.map(|(group, from, to)| json!({ "group": group, "from": from, "to": to })).collect();

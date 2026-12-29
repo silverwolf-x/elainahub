@@ -119,6 +119,7 @@ fn many_requests_refresh_once_and_save_first() {
         own_sticky: None,
         proxy: String::new(),
         allow_private: false,
+        wallet: None,
         aliases: BTreeMap::new(),
         accounts: vec![account],
         base_url: String::new(),

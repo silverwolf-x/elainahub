@@ -523,6 +523,9 @@ pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
         return Err(Failure::missing("error.account_missing"));
     };
     if action == "quota" && !account.plan_quota() {
+        if let Some(site) = app.pool.wallet_of(id) {
+            return Ok(json!({ "balance": super::check_balance(app, site).await }));
+        }
         let balance = app.pool.balance(id).await.map_err(Failure::upstream)?;
         return Ok(json!({ "balance": balance }));
     }
