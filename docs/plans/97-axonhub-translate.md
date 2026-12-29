@@ -28,7 +28,7 @@
 | 错5 | Codex 或 Claude Code 接 GPT 中转站，上游其实说了失败、取消或截断，客户端却当成正常答完，还会执行只写了一半的命令 | 先看状态，再看有没有工具调用；failed 是错误，cancelled 是取消，incomplete 没写原因算截断。openai/responses/outbound.go:459-484、outbound_stream.go:721-751 | responses.rs:458-464 只看 incomplete_details.reason，其余都算正常；flow.rs:345-348 再把它升成“要调用工具” | stop_of 读 status；失败和取消走报错 | 8 | 代码确认；哪家中转这样报，没抓到实例 | R60 R61 R45 T1 | 已做（47ec58e） |
 | 错6 | 有的中转站把整段回答只放在最后一个事件里：客户端收到空回答 | 它从最后的事件补压缩块和搜索结果；正文没看到补。openai/responses/outbound_stream.go:710-760 | responses.rs:561-569 收到 completed 只读用量和停止原因。主程序 src/tap.rs:350-354 已经写明“有的中转只在最后一个事件里给出全部内容”，转换这边没跟上 | 前面一项都没收到时，用 completed 里的 output 补 | 8 | 代码确认；要用假上游实测 | T17 | 已做（PR #144） |
 | 错7 | 走 WebSocket 时上游报错但没写 type，或发了 response.cancelled：客户端一直等到超时，429 也不会换账号 | 没有 type 但带 error 的帧也当错误；cancelled 是终点。openai/responses/websocket_executor.go:186-330、1475-1491 | responses.rs:528、592 当成不认识的事件；src/tap.rs:310-336 不认这两种；src/relay.rs:433-439 靠它收尾。带 type 的错误帧没事，已实测 0.9 秒返回 | tap.rs 和 responses.rs 各加两个分支 | 12 | 代码确认；没实测 | R62 C3 C5 T2 T7 | 已做（47ec58e） |
-| 错8 | 同一段对话先用中转站的 Claude（或 DeepSeek、智谱的 Claude 接口），再切到官方 Claude：可能 400，说思考签名无效，而且不会自动重试 | 发官方前认一遍签名，认不出是 Anthropic 的就丢掉。anthropic/outbound_convert.go:90-117 | signature.rs:246-247 同协议时只清理带我们标记的签名；src/rules.rs:357-367 的“去掉旧推理再试”只认 OpenAI 的报错 | 先抓官方的报错原文，加进 rules.rs 的判断，复用现有重试 | 5 | 代码确认；报错文字要实测 | M43 | 没做 |
+| 错8 | 同一段对话先用中转站的 Claude（或 DeepSeek、智谱的 Claude 接口），再切到官方 Claude：可能 400，说思考签名无效，而且不会自动重试 | 发官方前认一遍签名，认不出是 Anthropic 的就丢掉。anthropic/outbound_convert.go:90-117 | signature.rs:246-247 同协议时只清理带我们标记的签名；src/rules.rs:357-367 的“去掉旧推理再试”只认 OpenAI 的报错 | 先抓官方的报错原文，加进 rules.rs 的判断，复用现有重试 | 5 | 代码确认；报错文字要实测 | M43 | 已做（#147、#148） |
 | 错9 | 中转站上的 Gemini 3 走 Chat 接口，Claude Code 第二轮带工具结果：可能 400，缺思考签名 | 把 tool_calls 里 extra_content 的签名读出来，下一轮放回去。openai/inbound_convert.go:23-33、outbound_convert.go:464-470 | chat.rs 读写都没有这个字段 | 签名存进我们已有的签名标记，写回时放回；没有签名的用 Google 给的占位值 | 25 | 代码确认；400 要实测 | H50 G63 | 已做（PR #144） |
 | 错10 | 小米 MiMo 用工具，第二轮 400，因为没把上一轮的思考带回去 | 默认所有模型都带回。openai/outbound.go:184-194，issue #1654 | carry.rs:15 只认 deepseek、kimi、glm-。LiteLLM 没有这个字段 | 改成渠道没说就都带回，删掉名单；或名单加 mimo | 1 | 代码确认；没有 MiMo 账号实测 | H47 H48 | 已做（PR #144） |
 | 错11 | Gemini 客户端带工具用 GPT 或 Claude：工具 schema 里 "minItems":"1" 这种带引号的数字被拒；默认值里叫 type 的数据还会被改成小写 | 只在 schema 的节点上改大小写，并把五种带引号的整数改回数字。gemini/inbound_convert.go:147-160、763-810，PR #3175 | gemini.rs:127-146 递归改所有叫 type 的值，不动带引号的数字 | lower() 只在 schema 位置改，顺便去引号 | 20 | 代码确认；被拒是推断 | G24 G25 GT27 | 已做（PR #144） |
@@ -100,7 +100,7 @@
 | 丢10 | Codex 客户端把图片单独放一项（不在消息里）：模型看不到图 | 转成用户消息。openai/responses/inbound.go:642-663 | responses.rs:229-231 当不认识的项丢掉，记丢失 | read_item 加两个分支 | 8 | 代码确认；没见官方客户端这么发 | R23 | 已做（PR #144） |
 | 丢11 | Claude Code 的计费标记写成一整段文字时没剥掉，每次都变，别家的缓存全部失效 | 字符串和大小写不同的也剥。anthropic/claudecode/outbound_test.go:289-311 | messages.rs:42 字符串 system 不检查；49 只认全小写 | 两处用同一个判断 | 3 | 代码确认；没见 Claude Code 这么发 | MT2 | 已做（PR #144） |
 | 丢12 | 中转站把一个思考签名分几段发：下一轮推理接不上 | 攒齐再写。anthropic/inbound_stream.go:745-752 | messages.rs:606 每来一段就封口，后面的变成新的一块 | 攒到这一块结束再封 | 10 | 代码确认；官方只发一次，中转没抓到 | M44 MT5 T15 | 已做（PR #144） |
-| 丢13 | Codex 转给 Claude 或 DeepSeek 时，OpenAI 的私有头 x-openai-… 也发过去了 | 非官方后端时删掉。openai/codex/outbound.go:230-236 | src/outgoing.rs:26-27 的名单有 openai-，没有 x-openai- | 名单加一项 | 1 | 代码确认 | C20 R89 T41 | 没做 |
+| 丢13 | Codex 转给 Claude 或 DeepSeek 时，OpenAI 的私有头 x-openai-… 也发过去了 | 非官方后端时删掉。openai/codex/outbound.go:230-236 | src/outgoing.rs:26-27 的名单有 openai-，没有 x-openai- | 名单加一项 | 1 | 代码确认 | C20 R89 T41 | 已做（#145） |
 | 丢14 | 走 WebSocket 时正文被拆开重写：很大的整数会变，字段顺序也变，退回 HTTP 后缓存可能对不上 | 保留数字原文。openai/responses/websocket_executor.go:1182-1200 | src/ws.rs:103-110 整个解析再写回，Cargo.toml:80 没开保留顺序和精度 | 照 src/discover.rs:93-130 的做法，只动顶层字段 | 6 | 代码确认；影响没测 | C8 | 已做（47ec58e） |
 
 ### 缺的功能（8 件）
@@ -114,7 +114,7 @@
 | 缺5 | 选了高清或低清读图，转换后都按默认清晰度 | 保留 detail。openai/outbound_convert.go:345 | chat.rs:220、responses.rs:254-266 记丢失 | 媒体加一个字段 | 12 | 代码确认 | R25 H29 | 已做（PR #144） |
 | 缺6 | 会画图的 Gemini 经转换后，客户端拿不到图 | 转成图片内容。gemini/outbound_convert.go:675-696 | gemini.rs:496-499 记丢失；OpenRouter 的 images（chat.rs:641-656）连记都不记 | 先补记录；真正转图等有人要 | 2（只记录） | 代码确认 | G59 GT38 H68 MT18 | 做了一部分（PR #144：Chat、Responses、Gemini 客户端收得到图；Messages 客户端只记丢失，另开分支做） |
 | 缺7 | Chat 客户端用 Google 的 extra_body 写法设思考预算，不生效 | 读出来，优先于 reasoning_effort。gemini/thinking_outbound_test.go | chat.rs:85 记丢失 | chat.rs 读这一处 | 20 | 代码确认；有多少客户端这么写没查 | GT3 G64 | 已做（PR #144） |
-| 缺8 | Codex 长对话走 WebSocket，每轮都重传整段历史；停 5 分钟再问就重连 | 同一条连接只发新增的部分，历史对不上就发全量；空闲 50 分钟才关。openai/responses/websocket_retention.go:36-113、websocket_executor.go:43-50 | src/ws.rs:103-110 每轮发全量，33-34 空闲 5 分钟就关 | 先实测缓存命中有没有差别。可以先只改空闲时间 | 1 起 | 代码确认；收益没测 | C1 C2 T48 R91 | 没做 |
+| 缺8 | Codex 长对话走 WebSocket，每轮都重传整段历史；停 5 分钟再问就重连 | 同一条连接只发新增的部分，历史对不上就发全量；空闲 50 分钟才关。openai/responses/websocket_retention.go:36-113、websocket_executor.go:43-50 | src/ws.rs:103-110 每轮发全量，33-34 空闲 5 分钟就关 | 先实测缓存命中有没有差别。可以先只改空闲时间 | 1 起 | 代码确认；收益没测 | C1 C2 T48 R91 | 已做（PR #150，假上游实测通过） |
 
 ### 顺手的小修（10 件）
 
@@ -123,10 +123,10 @@
 | 小1 | Codex 接别家时看不到“写了多少缓存”，Chat 客户端也看不到 | 回写缓存写入量。openai/responses/usage.go、openai/usage.go:15 | responses.rs:762、chat.rs:520 只写缓存读取量 | 各加一行 | 2 | 代码确认 | R66 H60 | 已做（PR #144） |
 | 小2 | SGLang 上的模型，思考用量显示 0 | 也读顶层的 reasoning_tokens。openai/usage.go:94-97 | chat.rs:511 只读嵌套的 | 加一个来源 | 1 | 代码确认 | H59 | 已做（PR #144） |
 | 小3 | 缓存标记超过 4 个时，去掉的不是最没用的那个 | 结构上的标记先去工具的，再去 system 的。anthropic/ensure_cache_control.go:262-277 | cache_marks.rs:60-66 先去 system，再去工具。Claude 的缓存次序是工具在最前，靠前的工具标记最没用 | 对调两步 | 2 | 代码确认 | M49 | 已做（PR #144） |
-| 小4 | 开了“空回复重试”时，被审核拦下的请求会换号再发一次，白花钱 | 被拦算有结果，不重试。llm/pipeline/empty_response.go:31-167 | src/tap.rs:366-374、381-383 只看有没有内容；src/proxy.rs:932，默认关 | 这几个停止原因按有结果算 | 4 | 代码确认；默认不受影响 | G74 GT42 GT47 | 没做 |
-| 小5 | Codex 非流式时，几项输出的次序可能乱 | 按序号排。openai/responses/aggregator.go:816-835 | src/compact.rs:52-56 按到达次序拼 | 按 output_index 排 | 6 | 代码确认；少见 | C17 | 没做 |
+| 小4 | 开了“空回复重试”时，被审核拦下的请求会换号再发一次，白花钱 | 被拦算有结果，不重试。llm/pipeline/empty_response.go:31-167 | src/tap.rs:366-374、381-383 只看有没有内容；src/proxy.rs:932，默认关 | 这几个停止原因按有结果算 | 4 | 代码确认；默认不受影响 | G74 GT42 GT47 | 已做（#145） |
+| 小5 | Codex 非流式时，几项输出的次序可能乱 | 按序号排。openai/responses/aggregator.go:816-835 | src/compact.rs:52-56 按到达次序拼 | 按 output_index 排 | 6 | 代码确认；少见 | C17 | 已做（#145） |
 | 小6 | 只看参数结束事件的客户端拿不到工具名 | 结束事件带 name 和 call_id。openai/responses/inbound_stream.go:1190-1198 | responses.rs:884-886 只写参数 | 加两项 | 2 | 代码确认；没见客户端报错 | C15 | 已做（PR #144） |
-| 小7 | 同一会话换了 OpenAI 组织，用量可能记到旧组织上 | 组织头参与认连接。openai/responses/websocket_executor_test.go:766-806 | src/proxy.rs:712 的名单没有 openai-organization、openai-project | 名单加两项 | 1 | 代码确认；少见 | T49 | 没做 |
+| 小7 | 同一会话换了 OpenAI 组织，用量可能记到旧组织上 | 组织头参与认连接。openai/responses/websocket_executor_test.go:766-806 | src/proxy.rs:712 的名单没有 openai-organization、openai-project | 名单加两项 | 1 | 代码确认；少见 | T49 | 已做（#145） |
 | 小8 | 失败的请求没有带回用量 | 先记用量再报错。openai/responses/outbound_stream.go:766-780 | responses.rs:570-573 不读 usage | 加一行 | 3 | 代码确认；账本从上游事件另读 | R68 | 已做（PR #144） |
 | 小9 | 推理密文只在开头给、结尾没给时丢失（个别中转） | 结尾没有就用开头的。openai/responses/outbound_stream.go:315-324 | responses.rs:500 只读结尾的 | 记住开头的值 | 5 | 代码确认；没抓到实例 | R53 | 已做（PR #144） |
 | 小10 | Gemini 一次回了几个候选，只用第一个，没有记录 | 每个都输出。gemini/outbound_stream_test.go 的 PreservesMultipartThoughts | gemini.rs:518 只取第一个 | 记一条丢失 | 1 | 代码确认；正常不会发生 | GT7 | 已做（PR #144） |
@@ -135,24 +135,24 @@
 
 | 编号 | 用户会看到的现象 | 怎么做 | 状态 | 附录 |
 |---|---|---|---|---|
-| 新1 | Codex 账号走 HTTP 时带着 previous_response_id，上游可能 400 | 回 400 previous_response_not_found，让客户端重发全量。和 AxonHub 不同（它直接删）：删掉后客户端只发了新增内容，上游看不到历史，会答非所问还照扣钱 | 没做 | R93 |
-| 新2 | 非流式拿到空回复或丢半截正文 | 没有 done 项时用 delta 拼，和小5 一起改 | 没做 | R84 C18 |
-| 新3 | 复用的 WebSocket 连接发送出错时可能扣两次 | 只在确认没写出时换连接重发 | 没做 | R92 C9 |
-| 新4 | 几 MB 的请求走 WebSocket 一帧发完，慢网络可能断 | 按 1 MiB 分片 | 没做 | C7 |
+| 新1 | Codex 账号走 HTTP 时带着 previous_response_id，上游可能 400 | 回 400 previous_response_not_found，让客户端重发全量。和 AxonHub 不同（它直接删）：删掉后客户端只发了新增内容，上游看不到历史，会答非所问还照扣钱 | 没做 | 已做（#145） |
+| 新2 | 非流式拿到空回复或丢半截正文 | 没有 done 项时用 delta 拼，和小5 一起改 | 没做 | 已做（#145） |
+| 新3 | 复用的 WebSocket 连接发送出错时可能扣两次 | 只在确认没写出时换连接重发 | 没做 | 已做（#145） |
+| 新4 | 几 MB 的请求走 WebSocket 一帧发完，慢网络可能断 | 按 1 MiB 分片 | 没做 | 已做（#147） |
 | 新5 | 转到 DeepSeek 的 messages 接口可能 400 | 给历史助手消息补空 thinking 块 | 没做 | M48 |
 | 新6 | 正文没收完就判断流式，长对话拿不到回复 | 先收完再判断 | 已做（#142） | - |
-| 新7 | 正文没收完就选路，服务层级等还读不到 | 收完整个正文再选路 | 正在做（分支 fix/forward-gaps，还没有提交） | - |
+| 新7 | 正文没收完就选路，服务层级等还读不到 | 收完整个正文再选路 | 正在做（分支 fix/forward-gaps，还没有提交） | 已做（#145） |
 | 新8 | 两个推理项交错时签名可能配错 | 按项缓冲；先录一段真实流确认会不会交错 | 没做 | 已做（PR #144） |
 
 ## 三、六件待定的决定
 
 | 编号 | 问题 | 现在怎样，AxonHub 怎样 | 建议和理由 | 附录 | 决定 | 状态 |
 |---|---|---|---|---|---|---|
-| 定1 | 自动缓存标记：别家客户端用 Claude 时，要不要替它加缓存标记？ | Codex、普通 SDK 不会写 Claude 的缓存标记，现在每轮都按全价重读整段历史。AxonHub 在这种请求的最外层加一个 cache_control（anthropic/outbound.go:209-215），由 Claude 自己决定缓存到哪；Claude Code 自己会写，不动。写缓存按输入价的 1.25 倍收，命中按 0.1 倍收 | **做，默认开，给开关；只对带工具或已有多轮的请求加。** 第二轮命中就回本，一问一答的请求不加，不会多花 | M2 M50 M52 | 做。默认开、可关，只对多轮或带工具的请求加 | 没开始 |
+| 定1 | 非 Messages 客户端转到 Claude 时自动缓存历史 | AxonHub 在没有断点时加顶层 cache_control（anthropic/outbound.go:209-215） | cache_marks 和 auto_cache 默认开，二者都开、带工具或已有回复且历史和顶层没标记时才补，最多 4 个断点。只写未命中可能增加费用 | M2 M50 M52 | convert_open 用 BYTES 的 n=1 报告本次自动添加。仅明确拒绝自动顶层字段时 R48 去掉重试一次，与 R41/R47 的一次正文修复共用总次数上限 | #151 |
 | 定2 | 归属头：x-title、http-referer、x-zcode-*、x-os-* 要不要在发给 Codex 登录后端前删掉？ | 现在原样透传（src/outgoing.rs:77-99）。AxonHub 会删，理由是这些头只说明用的是哪个第三方客户端（openai/codex/headers.go:60-107，issue #2635） | **先不删，守住“原样透传”。** 混用已实测都是 200，没有功能坏；删掉唯一的作用是让上游看不出客户端 | R88 T42 | 不做：删了没有功能上的好处，还破坏原样透传 | 不做 |
 | 定3 | 联网搜索跨协议转换：整组做不做？ | 现在默认去掉搜索工具继续，记进丢失报告（plugin.toml:124-127），模型不会上网。AxonHub 把搜索工具、结果、来源链接、历史在三家之间互转。要一起做的有：工具声明、强制搜索、搜索结果两种写法、引用、历史里的旧搜索 | **做，单独开分支，先做 Claude Code 接 GPT 这一对，再做 Gemini。** 这是用户最容易察觉的缺口；约 300 行，和小修混在一起不好验收 | R71 R72 R73 C13 C14 T23 T24 T25 T26 M4 M5 M7 M8 M66 MT13 MT14 MT15 G31 | 做，单独开分支 | 没开始 |
 | 定4 | 一个会话里的多个子代理要不要各用一个缓存编号？ | AxonHub 用“会话编号 + 开头几句话的哈希”，子代理互不挤占（openai/responses/cache_anchor.go:15-94）。我们同会话共用一个 | **先不做。** 先把 B1 修好，再用真实账单看命中率 | H8 | 不做：先看真实账单的命中率 | 不做 |
-| 定5 | 思考预算和强度怎么互换？ | Claude 客户端给的是数字，GPT 收的是档位。AxonHub 自己就有两套分界（anthropic/thinking.go:41-52、gemini/convert.go:394-406），我们是 4096 和 16384（ir.rs:202-223） | **不动。** 两家没有共识，改了也说不出更对 | G5 GT5 | 不做：两家没有共识 | 不做 |
+| 定5 | 思考预算和强度怎么互换？ | AxonHub anthropic/thinking.go 与 shared/gemini_thinking.go | 0 关闭，正预算按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | M9 G5 GT5 | 价表优先，Claude 4.6 起默认 adaptive 加 output_config.effort，不发 budget_tokens | #154 |
 | 定6 | 要不要加 /v1/completions（代码补全）和 /alpha/search 两个入口？ | 现在不认这两个地址（src/server.rs:135-155） | **不加。** 没找到哪个常用客户端在用，等有人要 | CT27 CT40 R90 | 不做：没找到常用客户端在用 | 不做 |
 
 ## 四、不做的
@@ -217,7 +217,7 @@
 | R4 | 已有 | 任意→Codex,请求:删 user、metadata | openai/codex/outbound.go 置空 | 后端对 user 回 400;TransformRequestStripsUserField | codex.toml drop | 一样 | - | 不做 |
 | R5 | 不做 | 任意→Codex,请求:instructions 缺省 | 只从 system 消息拼,不注入 CLI 提示词 | TestCodexOutbound_DoesNotInjectCLIInstructions | 实测 instructions 可以没有 | 一样 | 后端是否要求必带:没查到 | 待定:实测一次无 system 的请求 |
 | R6 | 已有 | Chat/Messages→Responses,请求:单条纯文本 | 单条消息时可写成字符串 input;Codex 强制数组(ForcesArrayInputs) | ForcesArrayInputsForSingleMessage | responses.rs:364 总是数组 | 我们更好(少一个分支) | - | 不做 |
-| R7 | 不做 | 任意→Responses,请求:system/developer | 全部 system 消息用换行拼进 instructions;developer 保留为 input 消息(outbound_convert.go:52,114) | TestConvertInstructionsFromMessages | responses.rs:135:开头的 system/developer 进 system;中间的 developer 变 user | 做法不同 | 对话中段的 developer 指令降级成用户话,权重变低;Responses 同协议直通不受影响,转去 Chat/Messages 时受影响 | 待定:ir.rs/responses.rs,约 30 行 |
+| R7 | #154 | system/developer | AxonHub 在 Responses 把 system 提到 instructions，保留 developer。Chat 可合并 system，Messages 和 Gemini 收到顶层 | lib.rs fit_input 保持中途顺序 | 两种 OpenAI 格式保留身份，Claude 按型号和位置写 system | 无法表示时就地降级并记损失，避免改变之前轮次的指令 | #154 |
 | R8 | 错2 | Chat→Responses:json_object 但 input 里没有 "json" | 前面补一条 developer 提醒,且固定放第一条;assistant 里的 json 不算(outbound_convert.go:161-251) | #3004、#3005:上游拒收;提醒位置变了会破坏前缀复用 | 没有任何补提醒的代码（responses.rs:361-364 只写 instructions） | 缺 | assistant 历史里出现 json 时不补,上游可能仍拒;同一对话各轮决定会变,前缀缓存失效 | 做:responses.rs 只看非 assistant 文本,约 3 行 |
 | R9 | 已有 | 任意→Responses:response_format/verbosity | text.format 带 name/schema/strict/description;text.verbosity | TestConvertToTextOptions | responses.rs:45-55,440-452;chat.rs:89、359(缺 name 补 output) | 一样 | - | 不做 |
 | R10 | 已有 | Responses→其它:metadata、include、max_tool_calls、truncation、prompt_cache_retention | 记在元数据里,回到 Responses 上游时还原 | TestConvertToLLMRequest_TransformerMetadata | 同协议直通(lib.rs:251);跨协议记丢失 responses.rs:25、71 | 我们更好(直通不重写) | - | 不做 |
@@ -301,7 +301,7 @@
 | R88 | 定2 | 删客户端归属头(X-Title、Http-Referer、X-Zcode-* 等) | 发 Codex 前删(headers.go:64-107) | #2635 | 客户端带来的头原样透传 | 做法不同 | 上游看到第三方客户端指纹 | 待定:先查 outgoing.rs |
 | R89 | 丢13 | Responses Lite 头 | 只在客户端自带且官方后端时保留 | ResponsesLiteIsExplicitAndOfficialOnly | x- 头原样透传;未按后端区分 | 做法不同 | 中转站收到私有头 | 不做 |
 | R90 | 定6 | alpha/search(Codex 独立搜索端点) | 单独请求类型,改 model,走非流式(alpha_search.go) | alpha_search_test.go | server.rs 不认 /alpha/search | 缺 | Codex 用它会 404 | 不做（定6） |
-| R91 | 缺8 | WebSocket:复用连接时只发新增 input,前缀按指纹比对 | websocket_executor.go、websocket_retention.go | 省流量;replay 测试 | ws.rs 每轮发全量 | 缺 | 费流量 | 随缺8 |
+| R91 | 缺8 | WebSocket:复用连接时只发新增 input,前缀按指纹比对 | websocket_executor.go、websocket_retention.go | 省流量;replay 测试 | ws.rs 每轮发全量 | 缺 | 费流量 | 已实现，假上游实测通过，见 96-websocket.md |
 | R92 | 新3 | WebSocket:发送前连接已关才重试;发过就不重放;带 previous_response_id 时报恢复错误 | websocket_executor.go:438-453 | 避免重复执行和扣费 | 复用连接上任何发送错误都换新连接重发 | 做法不同 | 字节已发出时可能扣两次 | 做 |
 | R93 | 新1 | WS 退回 HTTP:去掉 responses_websockets beta 头;Codex 去掉 previous_response_id | http_executor.go:38-64,128-180 | HTTP 端点不收 | 删字段清单没有 previous_response_id；退回 HTTP 发原字节 | 缺 | 上游可能 400 | 做：回 400 让客户端重发全量 |
 
@@ -309,7 +309,7 @@
 
 | 编号 | 归到 | 场景 | AxonHub 怎么做 | 为什么 | 我们现在 | 差距 | 不做会怎样 | 笔记里的建议 |
 |---|---|---|---|---|---|---|---|---|
-| C1 | 缺8 | Codex WS 复用连接,第 2 轮。输入:整段历史 input。期望:只发 previous_response_id + 新增项;对不上就发全量 | websocket_retention.go:36-113;websocket_executor.go:1112-1179 | 注释(executor 43-48):实探发现缓存命中只在复用同一条 WS 时出现,重连会丢续接。assistant 开头的后缀不裁;native WS、conversation、prompt、context_management 不裁 | src/ws.rs:103-109 每轮发全量 input,只去掉 stream、background | 缺 | 上传量随轮数增长;缓存命中是否受影响没实测 | 待定。先实测缓存。时间 O(输入字节),空间 O(上轮输出) |
+| C1 | 缺8 | Codex WS 复用连接,第 2 轮。输入:整段历史 input。期望:只发 previous_response_id + 新增项;对不上就发全量 | websocket_retention.go:36-113;websocket_executor.go:1112-1179 | 注释(executor 43-48):实探发现缓存命中只在复用同一条 WS 时出现,重连会丢续接。assistant 开头的后缀不裁;native WS、conversation、prompt、context_management 不裁 | src/ws.rs:103-109 每轮发全量 input,只去掉 stream、background | 缺 | 上传量随轮数增长;缓存命中是否受影响没实测 | 已实现，假上游实测通过，见 96-websocket.md |
 | C2 | 缺8 | WS 连接空闲 10 分钟后来下一轮。期望:还用原连接 | websocket_executor.go:49-50(空闲 50 分钟、寿命 50 分钟) | 同 C1 | ws.rs:33-34 寿命 50 分钟,空闲 5 分钟就关 | 做法不同 | 停下来想一会儿再问就重连,可能掉缓存 | 待定:先实测,改一个常量 |
 | C3 | 错7 | WS 上游发 response.cancelled 后不再发数据、不关连接。期望:立刻结束并丢掉连接 | websocket_executor.go:1475-1491 | cancelled 是终态 | tap.rs:310-335 不认它是终态;relay.rs:438 的 over 不会被调,只能等超时(relay.rs:119)。按代码推断,没跑 | 缺 | 请求挂到超时才失败 | 做:tap.rs 加一个分支,和 responses.md 第 62 条一起改 |
 | C4 | 已有 | 复用连接时上游回 error,code=previous_response_not_found。期望:400 同名错误,提示重发全量;连接淘汰 | websocket_executor.go:1295-1299;websocket_lease_write.go:23-30;shared/responses_continuation.go:14-42 | 客户端靠这个 code 决定重发 | 错误帧按状态 400 停下，原文交给客户端 | 大体一样（流式时在 200 的事件流里） | 缺证据：客户端认不认事件流里的错误码 | 不做 |
@@ -382,7 +382,7 @@
 | T45 | 不做 | 已发出后读失败:不许重发;发送前发现连接已关:无 previous_response_id 的整轮换新连接发一次,带的报"续接不可用" | websocket_executor_test.go:2095-2384 | 防重复执行和扣费 | 只有 send 失败且是复用连接才换新连接(proxy.rs:745-750);带 previous_response_id 时不特判,照样重发 | 做法不同(R92 核实:不重放) | 换新连接后上游回 previous_response_not_found | 不做(错误原样给客户端) |
 | T46 | 已有 | 上游回 previous_response_not_found → 标记为不可重试的续接错误,不换账号乱试 | websocket_recovery_test.go:15-41;shared/responses_session_test.go:11-41;continuation_lease_test.go:19-45 | 换账号也找不到历史 | 4xx 停下，不换号 | 一样 | - | 不做 |
 | T47 | 已有 | failed/cancelled/incomplete 结束后连接不回池 | websocket_executor_test.go:1295-1360 | 上游会话状态不可信 | over(tap 未失败且未 incomplete)才回池(relay.rs:438);cancelled 不被 tap 认,见 R2 | 一样(cancelled 除外) | - | 随第 2 条 |
-| T48 | 缺8 | 复用连接只发新增 input + previous_response_id;历史被改写或最新输出之外有差异就发全量;指纹忽略对象键序但区分大整数 | websocket_executor_test.go:1364-1560;websocket_replay_test.go:16-134;websocket_retention_test.go:15-85 | 省上行流量;比错会让上游用错历史 | 每轮发客户端给的完整 input,不做裁剪 | 做法不同 | 只多占上行带宽 | 不做(正确性风险高) |
+| T48 | 缺8 | 复用连接只发新增 input + previous_response_id;历史被改写或最新输出之外有差异就发全量;指纹忽略对象键序但区分大整数 | websocket_executor_test.go:1364-1560;websocket_replay_test.go:16-134;websocket_retention_test.go:15-85 | 省上行流量;比错会让上游用错历史 | 每轮发客户端给的完整 input,不做裁剪 | 做法不同 | 只多占上行带宽 | 已实现，假上游实测通过，见 96-websocket.md |
 | T49 | 小7 | 连接池要按组织头和会话分开;没有会话不进池;每请求追踪头不参与键 | websocket_executor_test.go:766-806,1246-1292,2386 | 串账号/串组织 | 键 = 账号 + 地址/代理/客户端密钥/会话 + authorization、chatgpt-account-id、openai-beta、user-agent、session_id(proxy.rs:709-716);追踪头不进键;openai-organization、openai-project 不在名单 | 缺(少见;追踪头部分一样) | 同一会话换组织头时复用旧握手,记到旧组织上 | 做:名单加两个头,1 行 |
 | T50 | 不做 | 终态后上游不发关闭帧也要结束;应答上游 ping(含大上传期间);空闲超时不算排队和消费慢的时间;超大消息 | websocket_executor_test.go:151-188,1627-2000,2578-2770;websocket_coder_test.go:25-55 | 长回合的实际故障 | 终态由旁路解析收;ping 回 pong;消息有 MAX_MESSAGE 上限(ws.rs start);大上传期间不读不回 ping | 做法不同 | 极大请求体上传时上游可能因 ping 超时断开(未测) | 不做 |
 | T51 | 不做 | 客户端 stream_id、generate=false 预热帧转 HTTP 必须拒绝,不能变成真生成 | protocol_codec_test.go:129-139;inbound_test.go:592-605 | 预热变生成会扣费 | 没有 WS 入口，不会把预热帧转成 HTTP | 不适用 | - | 不做 |
@@ -403,7 +403,7 @@
 | M6 | 丢4 | 引用（citations）：流式 citations_delta、整段 text.citations | 两个方向都和 annotations 互转（outbound_stream.go:298-306；inbound_stream.go:105-126；inbound_convert.go:432-510） | 测试 InboundStream_EmitsCitations* | messages.rs:610 记为丢失 `event:citations_delta` | 缺 | 搜索回答没有来源链接 | 待定；flow.rs、各读写端；约 60 行 |
 | M7 | 定3 | Anthropic 上游流里出现 server_tool_use（转换时） | 当工具调用处理；没登记过的参数增量直接忽略（outbound_stream.go:261-269） | 测试 ServerToolUse_NoPanic | messages.rs:607-609 对任何块的 input_json_delta 都调 flow.args；flow.rs:253 对没登记的块报 late_arguments | 缺（目前走不到：我们不向上游发服务端工具） | 一旦放行联网搜索，整条流会报错中断 | 做，和第 4 条一起；只对 self.tools 里的编号调 args；约 2 行 |
 | M8 | 定3 | Messages→别家；历史里的 server_tool_use / *_tool_result 块 | 原样保存 caller 和内容字节，发回 Anthropic 时还原（tool_blocks.go；inline_tool_result.go） | server_tool_use_roundtrip_test.go | messages.rs:217-219 丢掉并记丢失；同协议直通原样保留 | 做法不同 | 换到别家后模型看不到搜索历史（正文还在） | 不做 |
-| M9 | 错1 | Messages→别家；thinking.type=enabled 的预算换强度 | ≤5000 low，≤15000 medium，≤30000 high，更大 xhigh（thinking.go:41-52） | 注释：档位单调 | ir.rs:202-211：<4096 low，<16384 medium，其余 high，没有 xhigh | 做法不同 | 31999 这种大预算在 GPT 上只到 high | 待定（先看别家网关档位）；ir.rs；2 行 |
+| M9 | 定5 | 预算换档位 | ≤5000 low，≤15000 medium，≤30000 high，更大 xhigh | anthropic/thinking.go | ir.rs 同一组分界 | 一致 | 目标能力限制时选支持的档位 | #154 |
 | M10 | 不做 | thinking.type=enabled 但没给预算和强度 | 默认 medium（inbound_convert.go:350-357） | 测试 EnabledWithoutBudget（注释提到 Z.AI/GLM 客户端） | messages.rs:98-101 得到空强度、空预算 | 做法不同 | 上游用自己的默认强度 | 不做 |
 | M11 | 已有 | adaptive 没给强度 | 记 high；output_config.effort 原样带（inbound_convert.go:371-394） | 注释：官方默认 high | messages.rs:102 同样 | 一样 | 无 | 不做 |
 | M12 | 错1 | disabled；effort=max/xhigh 到 OpenAI | disabled→none；max 原样带出 | 注释 | GPT-6 系列支持 max，我们把 max 写成 xhigh（ir.rs:178-187），降了一档 | 缺 | 无 | 不做 |
@@ -643,7 +643,7 @@
 | G2 | 错1 | 任意→Gemini，推理档位 | 按模型名单给出可用档位，支持 minimal/medium (S/gemini_thinking.go:57-82,235-245) | 注释：变体能力不按代推断；thinking_outbound_test | Gemini 3 起只写 low/high (gemini.rs:427-429) | 缺 | 3 Flash、3.1 Pro 上 medium 变 high、minimal 变 low，花费和延迟变大 | 做；models.rs+gemini.rs；约 40 行 |
 | G3 | 错1 | 任意→Gemini 2.0/1.x、tts、image、认不出的名字 | 不发 thinkingConfig，认不出的记警告 (S/gemini_thinking.go:101-142) | 注释 never guess a budget | 名字含 gemini-2 就发预算，其余发档位 (models.rs:44, gemini.rs:420-429) | 缺 | 2.0 等收到不支持的 thinkingConfig，可能 400 | 做；同上 |
 | G4 | 错1 | 任意→2.5，预算上下限 | pro 128-32768，flash 0-24576，flash-lite 512-24576 (S/gemini_thinking.go:61-63) | 模型能力表 | 统一 128-24576 (gemini.rs:19-20,421-423) | 缺 | flash-lite 给 128-511 会超范围；pro 被压到 24576 | 做；并入上一条 |
-| G5 | 定5 | 任意→2.5，强度换预算 | low 1024/medium 8192/high 24576，xhigh、max 取上限，可按渠道覆盖 (S/gemini_thinking.go:198-217) | Google 兼容层同一组数 | low 4096/medium 10240/high 31999 再截断 (ir.rs:214-222) | 做法不同 | 同一强度比直连 Google 兼容层多用推理 token | 待定；ir.rs 或 gemini.rs；几行 |
+| G5 | 定5 | Gemini 2.5 强度换预算 | low 1024、medium 8192、high 24576 | shared/gemini_thinking.go | ir.rs 同一组值 | 一致 | 更高档受目标上限约束 | #154 |
 | G6 | 已有 | Gemini客户端→别家，thinkingBudget=-1 | 当成 <=1024，折成 low (G/convert.go:394-406) | 没有专门用例 | as_u64 读不出负数，不设强度 (gemini.rs:49) | 它做错了 | 照抄会把“模型自定”变成低强度 | 不做 |
 | G7 | 已有 | Gemini客户端→别家，thinkingLevel=minimal | 改成 low (G/inbound_convert.go:79-81) | 注释 consistency | 保留 Minimal (gemini.rs:47) | 我们更好 | - | 不做 |
 | G8 | 缺3 | Gemini客户端→别家，includeThoughts | 经 extra_body 保留 (G/inbound_convert.go:328-356) | 注释：只选摘要时强度留给上游默认 | 读时跳过 (gemini.rs:50) | 缺 | 客户端要求不给思考时仍可能收到 | 待定；gemini.rs、ir.rs；约 10 行 |
@@ -726,7 +726,7 @@
 | GT2 | 错13 | Gemini 客户端 fileData 声明了 application/pdf 或 video，URL 形式，转 Chat（filedata_mimetype_test、inbound_convert_test: VideoFileData） | 按类型分成 document、video_url、input_audio | 同上 | gemini.rs:227-231 丢掉 mimeType；chat.rs write_media 对任何 URL 都写 image_url | 缺 | PDF、视频链接被当图片发，推断上游报错（未实测） | 做；并入上一条和 G19；Source::Url 保留 mime |
 | GT3 | 缺7 | Chat 客户端用 extra_body.google.thinking_config 指定思考（thinking_outbound_test、outbound_test: ExtraBody 一组） | thinking_level、thinking_budget（数字或字符串）优先于 reasoning_effort；只给 include_thoughts 时保留原强度 | Google 兼容层的写法，客户端在用 | chat.rs 不读 extra_body，记丢失 | 缺 | 客户端设的预算无效 | 待定；chat.rs；约 20 行 |
 | GT4 | 不做 | 历史里别家或 Claude 的思考文字发给 Gemini（outbound_convert_test testdata: thinking request） | 思考文字写成 thought:true 的 part | 保留上下文 | gemini.rs:274-280 没有本家签名就丢并记丢失；有本家签名也只发签名不发文字 | 做法不同 | 模型看不到以前的思考；好处是不把别家思考喂给它 | 不做 |
-| GT5 | 定5 | Gemini 客户端给 thinkingBudget=2048（inbound_convert_test: Basic 与 ThinkingBudgetToReasoningEffort） | 1024 及以下 low，8192 及以下 medium，以上 high | 固定分档 | ir.rs effort()：4096 以下 low，16384 以下 medium | 做法不同 | 2048 到 4095 我们给 low，它给 medium；8193 到 16383 我们给 medium，它给 high | 待定；先定一套分档 |
+| GT5 | 定5 | Gemini 预算换强度 | AxonHub Gemini 单独分档 | 1024、8192 | 统一用 5000、15000、30000 | 不同 | 同一预算跨来源得到相同强度，2048 对应 low | #154 |
 | GT6 | 丢2 | 上游流中途发 error 块 503 UNAVAILABLE（outbound_stream_test: ErrorChunk） | 保留状态码 503、status、message，流以错误结束 | 客户端要按状态决定重试 | gemini.rs:508-509 只取 message，flow.fail 只带文字（flow.rs:354） | 缺 | 限流和过载在客户端看来是一样的错误 | 做（低优先）；flow.fail 带状态码 |
 | GT7 | 小10 | 上游回多个候选（outbound_stream_test: PreservesMultipartThoughts） | 每个候选各自输出并各记结束原因 | 协议允许 | gemini.rs:518 只取第一个，不记丢失。客户端 n 大于 1 已在入口拒绝 (chat.rs:16) | 做法不同 | 正常请求不会有多候选 | 不做；加一条丢失记录即可 |
 | GT8 | 不做 | 流开头只有元数据、还没有正文时断流（pipeline_retry_test: KeepsMetadataPrivate、FailsClosedAtPreCommitBufferLimit） | 有重试预算时一直扣着，直到出正文；超过 1024 条或 8 MiB 直接报错且不重试；64 条空事件之后出正文仍能换渠道 | 先放出去就不能重试了 | 扣 64 条或 256 KiB 就提交 | 做法不同 | 少一次换路机会 | 不做 |

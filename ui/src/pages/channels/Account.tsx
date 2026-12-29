@@ -6,11 +6,11 @@ import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { KIND } from "../../text";
 import { Button, Confirm, CopyButton, Drawer, Label, type MenuOption, Section, StateMark, TextField, toast } from "../../ui";
-import { Left, PrintLine, sharingSite, stateOf, Windows } from "./cells";
+import { Left, PrintLine, ratioText, sharingSite, stateOf, Windows } from "./cells";
 import { Form } from "./Form";
 import { loginTo } from "./Login";
 import { ACCOUNT, accountTarget } from "./settings";
-import { busy, load, prints, removeAccounts, run } from "./state";
+import { busy, groupOf, load, prints, removeAccounts, run } from "./state";
 import { live } from "./submit";
 import { keyOf, test, testing } from "./test";
 
@@ -74,7 +74,7 @@ export function AccountDrawer(props: { channel: Channel }) {
                 <If when={one().status.state === "needs_login" && signedIn(one())}><Button size="sm" icon="login" text={t("channels.sign_again")} onPress={() => { const mine = one(); close(); signAgain(props.channel, mine); }} /></If>
                 <If when={recoverable(one())}><Button size="sm" text={t("channels.retry_now")} busy={busy()[`reset${one().id}`]} onPress={() => void retry(one())} /></If></View>
               <Fact name={t("channels.kind")} text={[KIND[one().kind], one().plan].filter(Boolean).join(" · ")} /><Fact name={t("channels.email")} text={one().email === T.accountName(one()) ? "" : one().email} />
-              <Fact name={t("channels.multiplier")} text={one().balance?.rate != null ? `×${one().balance!.rate}` : say(one().balance?.rate_why)} />
+              <Fact name={t("channels.multiplier")} text={groupOf().get(props.channel.id)?.ratio != null ? ratioText(groupOf().get(props.channel.id)!.ratio) : one().balance?.rate != null ? `×${one().balance!.rate}` : say(one().balance?.rate_why)} />
               <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} see={one().last_used_ms > 0 ? { label: t("channels.see_account_requests"), query: { account: String(one().id) }, before: close } : undefined} />
               <Fact name={t("channels.last_error")} tone="red" text={say(one().last_error)} see={{ label: t("board.see_failed"), query: { account: String(one().id), ...FAILURES }, before: close }} />
             </Section>

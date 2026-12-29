@@ -352,6 +352,15 @@ fn gemini_seal_returns(kit: &Kit) -> Check {
     let next = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &next_turn(&content))?;
     same!(next.sent["contents"][1]["parts"], json!([part]));
     same!(next.sent["contents"][2]["parts"][0]["functionResponse"]["name"], json!("run"));
+
+    // 两个同名调用只有第二个带签名，回传时即使推理块被排到最前面也不能串号。
+    let first = json!({"functionCall": {"name": "run", "args": {"n": 2}}});
+    let mut turn = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[json!({"candidates": [{"content": {"parts": [first, part]}, "finishReason": "STOP"}]})])?;
+    let mut content = blocks(&seen);
+    content.sort_by_key(|block| block["type"] == "tool_use");
+    let next = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &next_turn(&content))?;
+    same!(next.sent["contents"][1]["parts"], json!([first, part]));
     Ok(())
 }
 
@@ -660,6 +669,9 @@ fn losses_are_told(kit: &Kit) -> Check {
     let mut turn = kit.open((MESSAGES, CHAT), "m", false, &body.to_string())?;
     turn.losses.sort();
     same!(turn.losses, ["tool_choice", "tools[].computer_20250124", "tools[].web_search_20250305"]);
+    let file = json!({"type": "input_file", "file_id": "remote-only"});
+    let mixed = json!({"input": [{"role":"user","content":[{"type":"input_text","text":"read"},file]}]});
+    holds!(kit.open((RESPONSES, CHAT), "m", false, &mixed.to_string()).is_err(), "文件编号不能跨厂商读取");
     let raw = "{ \"messages\" : [{\"role\":\"user\",\"content\":\"a\\/b\"}],  \"model\":\"a\", \"x\":1.50 }";
     let turn = kit.open((MESSAGES, MESSAGES), "b", false, raw)?;
     same!(turn.raw, raw.replace("\"a\"", "\"b\""));

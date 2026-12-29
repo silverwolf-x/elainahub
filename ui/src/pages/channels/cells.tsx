@@ -41,8 +41,11 @@ export function ratioRange(list: (number | null)[]) {
   const low = Math.min(...known), high = Math.max(...known);
   return low === high ? ratioText(low) : `${ratioText(low)}–${times(high)}`;
 }
-/** 站点的余额是所有分组共用的，只取最近查到的那一个账号。粘贴密钥来的站点，各把查到的不一样就不算共用，没有这一项。O(账号数·log)。 */
-const shared = computed(() => new Map(sites().flatMap((site): [number, Account[]][] => {
+/** 带余额的东西：账号，或查过整站余额的站点。 */
+type Holder = Pick<Account, "balance">;
+/** 站点的余额是所有分组共用的。网关按站点查的直接用；贴密钥来的逐个查，只取最近的一个，各把查到的不一样就不算共用。O(账号数·log)。 */
+const shared = computed(() => new Map(sites().flatMap((site): [number, Holder[]][] => {
+  if (site.balance) return [[site.id, [site]]];
   const known = groupsIn(site.id).flatMap((one) => one.accounts).filter((one) => one.balance).sort((a, b) => b.balance!.checked_ms - a.balance!.checked_ms);
   const good = known.filter((one) => !one.balance!.error);
   if (!site.can_sync && new Set(good.map(({ balance }) => `${balance!.unlimited} ${balance!.currency} ${balance!.left}`)).size > 1) return [];
@@ -201,7 +204,7 @@ export function StateMini(props: { account: Account }) {
 export const SIGN: Record<string, string> = { USD: "$", CNY: "¥" };
 /** 一种钱还剩多少。不同的钱不折算，也不加在一起。 */
 export interface Purse { currency: string; left: number; low: boolean }
-export function pursesOf(accounts: Account[]): Purse[] {
+export function pursesOf(accounts: Holder[]): Purse[] {
   const out = new Map<string, Purse>();
   for (const { balance: one } of accounts) {
     if (!one || one.error || one.unlimited || one.left == null) continue;
@@ -244,7 +247,7 @@ export function Recent(props: { list: boolean[]; query?: Record<string, string> 
   return <If when={props.query && props.list.length} else={<Dots recent={props.list} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end"><Dots recent={props.list} /></Jump></If>;
 }
 /** 余额，几种钱就几行，最多两行。查不到的说原因。 */
-export function Left(props: { accounts: Account[] }) {
+export function Left(props: { accounts: Holder[] }) {
   const purses = () => pursesOf(props.accounts);
   const known = () => props.accounts.map((one) => one.balance).find((one): one is Balance => !!one);
   const note = () => (known()?.checked_ms ? t("channels.checked_at", { ago: T.ago(known()!.checked_ms) }) : undefined);
