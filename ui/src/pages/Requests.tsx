@@ -87,7 +87,7 @@ function Tally() {
       </Figure>
       <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.list_price")}>
         <If when={totals()?.cost_unknown}>{(n) => <Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Mini icon="warn" tone="yellow" text={T.count(n())} tip={t("common.unpriced_n", { n: n() })} /></Tap>}</If>
-        <If when={totals()?.cost_partial}>{(n) => <Mini icon="warn" tone="yellow" text={`≈${T.count(n())}`} tip={`${t("requests.partial_n", { n: n() })}\n${t("requests.bill_partial")}`} />}</If>
+        <If when={totals()?.cost_partial}>{(n) => <Mini icon="warn" tone="yellow" text={`≈${T.count(n())}`} tip={t("requests.partial_n", { n: n() })} />}</If>
         <If when={totals()?.compactions}>{(n) => <Tap label={`${compactions()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={compactions()} /></Tap>}</If>
       </Figure>
       <Figure name={t("common.input")} value={tokens(usage() && inputOf(usage()!))}>

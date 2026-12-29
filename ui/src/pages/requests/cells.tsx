@@ -56,8 +56,8 @@ const Money = (props: { row: Row }) => (
     <Amount kind="money" digits={4} strong tone={props.row.cost_state === "partial" ? "yellow" : undefined} value={props.row.cost_usd} />
   </If>
 );
-/** 费用只供参考时才有，悬停说原因。 */
-const Partial = (props: { row: Row }) => <If when={props.row.cost_state === "partial"}><Mini icon="warn" tone="yellow" tip={t("requests.bill_partial")} /></If>;
+/** 费用只供参考时才有。列表里不知道原因，点开看费用那一段。 */
+const Partial = (props: { row: Row }) => <If when={props.row.cost_state === "partial"}><Tap label={t("requests.see_partial")} onPress={() => open(props.row.id, "cost")}><Icon name="warn" size="sm" tone="yellow" /></Tap></If>;
 /** 上游回的是 JSON 时只拿里面的那句话；不是 JSON 或里面没有话，就是原文。 */
 export function errorText(error: Said | "") {
   const detail = error && error.args?.detail;
@@ -152,7 +152,7 @@ export const columns: Column<Row>[] = [
     // 进行中的还没有用量，写收到了多少。
     cell: (row) => <If when={row().flying && row().bytes ? `${Math.ceil(row().bytes! / 1024)} KB` : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(size) => <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />}</If>,
     second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
-  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, get width() { return T.wide(70, 75); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <Partial row={row()} /> },
+  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, get width() { return T.wide(70, 75); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: (row) => t(row.cost_state === "partial" ? "requests.see_partial" : "requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <Partial row={row()} /> },
   { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, get width() { return T.wide(76, 56); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
     amount: { kind: "time", digits: 1, tone: (row) => T.level.first(row.ttft_ms), value: (row) => row.ttft_ms } },
   { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get width() { return T.wide(80, 86); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),

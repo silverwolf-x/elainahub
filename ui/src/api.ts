@@ -182,6 +182,8 @@ export interface Try {
 }
 export interface Bill {
   seq: number; state: Row["cost_state"]; usd: number | null; source: string; note: Said[];
+  /** 没算出来，等着补算。 */
+  pending?: boolean;
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
 export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; tries: Try[]; bill: Bill[] }
