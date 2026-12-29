@@ -57,23 +57,24 @@ export function Cached(props: { kind: "read" | "write"; text: string; note?: str
 const Slot = (props: { children?: JSX.Element }) => <View class="h-5 min-w-0 flex-row items-center justify-end" style={{ flexGrow: 1, flexBasis: 0 }}>{props.children}</View>;
 /** 大数字：总输入和输出。 */
 const Total = (props: { icon: IconName; tip: string; value: number }) => <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-0.5"><Icon name={props.icon} size="sm" tone="muted" /><Amount kind="tokens" value={props.value} /></View>;
-/** 六个数：第一行输入、缓存读、缓存写，第二行输出、推理、缓存命中率。缓存属于输入，推理属于输出。没有的那格空着。 */
+/** 六个数：左两格是输入组，右一格是输出组。上面总输入、命中率、输出，下面是各自的细分：缓存读、缓存写、推理。没有的那格空着。 */
 function Usage(props: { row: Row }) {
   const usage = () => props.row.usage;
   const size = () => `${Math.ceil((props.row.bytes ?? 0) / 1024)} KB`;
   const received = () => !!(props.row.flying && props.row.bytes);
+  const hitTip = () => `${t("common.cache_rate")}\n${t("requests.hit_note")}\n${T.bands("cache")}`;
   return (
     <If when={used(props.row) || received()} else={<Label tone="faint" text="–" />}>
       <View class="w-full">
         <View class="flex-row">
           <Slot><If when={used(props.row)}><Total icon="input" tip={t("requests.input_note")} value={inputOf(usage())} /></If></Slot>
-          <Slot><If when={usage().cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If></Slot>
-          <Slot><If when={usage().cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} note={usage().cache_write_1h ? t("requests.of_1h", { n: T.tokens(usage().cache_write_1h) }) : undefined} />}</If></Slot>
+          <Slot><If when={used(props.row) && inputOf(usage()) ? { rate: rateOf(usage())! } : undefined}>{(hit) => <View accessibilityLabel={hitTip()} tooltip={tip(hitTip())} class="shrink-0"><Amount kind="percent" value={hit().rate} tone={T.level.cache(hit().rate)} /></View>}</If></Slot>
+          <Slot><If when={received()} else={<If when={used(props.row)}><Total icon="output" tip={t("requests.output_note")} value={usage().output} /></If>}><Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} /></If></Slot>
         </View>
         <View class="flex-row">
-          <Slot><If when={received()} else={<If when={used(props.row)}><Total icon="output" tip={t("requests.output_note")} value={usage().output} /></If>}><Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} /></If></Slot>
+          <Slot><If when={usage().cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If></Slot>
+          <Slot><If when={usage().cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} note={usage().cache_write_1h ? t("requests.of_1h", { n: T.tokens(usage().cache_write_1h) }) : undefined} />}</If></Slot>
           <Slot><If when={usage().reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Slot>
-          <Slot><If when={used(props.row) && inputOf(usage()) ? { rate: rateOf(usage())! } : undefined}>{(hit) => <Mini icon="ratio" tone={T.level.cache(hit().rate)} text={T.percent(hit().rate, 1)} tip={`${t("common.cache_rate")}\n${t("requests.hit_note")}\n${T.bands("cache")}`} />}</If></Slot>
         </View>
       </View>
     </If>
