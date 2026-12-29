@@ -434,7 +434,7 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
 }
 
 /// 粘贴来的没有分组：选路认定一个渠道里的账号能接同样的模型，所以模型列表完全相同的才放进一个渠道。
-async fn import_lines(app: &App, ask: &Ask, busy: &Busy) -> Outcome {
+async fn import_lines(app: &Arc<App>, ask: &Ask, busy: &Busy) -> Outcome {
     let (base, _) = normalize(&ask.base_url).map_err(Failure::bad)?;
     let lines = lines(app, &ask.keys);
     busy.set(|now| now.total = lines.len());
@@ -470,7 +470,7 @@ async fn import_lines(app: &App, ask: &Ask, busy: &Busy) -> Outcome {
 }
 
 /// 写进配置。登录来的同时记下站点、分组对渠道和密钥对账号；粘贴来的只有渠道。
-fn save(app: &App, base: &str, pots: Vec<Pot>, login: Option<(&Login, SiteKind)>, mut skipped: Skipped) -> Outcome {
+fn save(app: &Arc<App>, base: &str, pots: Vec<Pot>, login: Option<(&Login, SiteKind)>, mut skipped: Skipped) -> Outcome {
     let (mut id, mut channels, mut added) = (None, Vec::new(), 0);
     if !pots.is_empty() {
         app.update(None, |draft| {
