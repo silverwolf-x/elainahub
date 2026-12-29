@@ -1,17 +1,17 @@
 import { t } from "nsh/i18n";
-import { computed, createMotion, effect, type JSX, keymap, List as Rows, type ListRef, reduceMotion, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
+import { cleanup, computed, context, createMotion, effect, type JSX, keymap, List as Rows, type ListRef, reduceMotion, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Account, type Channel, rediscover, say, type Site } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Brand, BrandLead, BrandRest, Button, Checkbox, copyText, createDrop, Dialog, DropLine, Empty, FACES_WIDTH, Field, FloatBar, Grip, Icon, IconButton, type IconName, keepOffset, Label, Mini, type MenuOption, MoreMenu, pageWidth, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, tip, toast } from "../../ui";
+import { Brand, BrandLead, BrandRest, Button, Card, Checkbox, createDrop, Dialog, DropLine, Empty, FACES_WIDTH, Field, FloatBar, Grip, Icon, IconButton, type IconName, keepOffset, Label, Mini, type MenuOption, MoreMenu, pageWidth, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, SearchField, Select, share, Shown, StateMark, Switch, Tap, TextField, textWidth, tip, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
 import { brandsOf, channelFaces, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, Today, usable, windowName, windowsOf } from "./cells";
 import { gather, order, place, placeAt, placing, scattered, toSiteTop } from "./order";
 import { pick } from "./Site";
-import { pasteKeys, signIn, SiteStep, sync } from "./SiteLogin";
-import { accountById, busy, byId, byRatio, channels, groupOf, groupsIn, load, nameOf, place as where, prints, recentIn, recentOf, removeChannels, run, save, saveSite, type Seg, segs, sites, tally, today } from "./state";
+import { pasteKeys, SiteStep, sync } from "./SiteLogin";
+import { accountById, busy, byId, channels, groupOf, groupsIn, load, nameOf, place as where, prints, recentIn, recentOf, removeChannels, run, save, saveSite, type Seg, segs, sites, tally, today } from "./state";
 import { counted } from "./submit";
 import { keyOf, test, testable, testAll, testing } from "./test";
 
@@ -50,6 +50,9 @@ const labels = computed(() => {
   return windowsOf(channels().flatMap((one) => one.accounts)).slice(0, Math.max(0, Math.min(3, Math.floor((spare() - space + gap) / (gauge + gap)))));
 }, { equals: (a, b) => a.join() === b.join() });
 const gauges = () => labels().length * (span().gauge + span().gap) - span().gap;
+
+/** 在站点自己的页里：只有它的分组，不用缩进，列表的筛选也管不到。 */
+const Inside = context(false);
 
 // ---- 筛选
 type Tab = "all" | "fix" | "low" | "off";
@@ -163,23 +166,21 @@ function follow(row: string, { ids }: { ids: number[] }) {
   const next = rows().includes(row) ? row : rows().find((one) => one === `g${ids[0]}` || one === `c${ids[0]}`) ?? shown().find((one) => one.list.some((channel) => channel.id === ids[0]))?.row;
   if (next) cursor.set(next);
 }
-/** 往上或往下一步。整段走，或者旁边是收起的站点时，跨过旁边一整段。 */
-function step(row: string, way: -1 | 1) {
+/** 往上或往下一步。整段走，或者旁边是收起的站点时，跨过旁边一整段。inside 是在站点自己的页里，行不会换样子。 */
+function step(row: string, way: -1 | 1, inside: boolean) {
   const load = carried(row);
-  if (frozen() || !load.ids.length) return;
+  if ((!inside && frozen()) || !load.ids.length) return;
   const at = way < 0 ? positions().get(load.ids[0])! - 1 : positions().get(load.ids.at(-1)!)! + 1;
   if (at < 0 || at >= order().length) return;
   const beside = shown().find((one) => at >= one.from && at < one.from + one.list.length);
   const jump = beside && beside.site?.id !== groupOf().get(load.ids[0])?.site.id && (load.whole || !isOpen(beside));
   const slot = jump ? beside.from + (way < 0 ? 0 : beside.list.length) : at + (way < 0 ? 0 : 1);
   place(load, placeAt(load.ids, slot));
-  follow(row, load);
+  if (inside) cursor.set(row); else follow(row, load);
 }
 
 export const flip = (channel: Channel, on: boolean) => void save([{ channel: channel.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: nameOf(channel) }));
-const flipSite = (site: Site, on: boolean) => void saveSite(site, "enabled", on, t(on ? "channels.enabled_name" : "channels.site_off", { name: site.name }));
-/** 正在改名的站点。 */
-const renaming = signal<Site | null>(null);
+export const flipSite = (site: Site, on: boolean) => void saveSite(site, "enabled", on, t(on ? "channels.enabled_name" : "channels.site_off", { name: site.name }));
 /** 登录的渠道接口固定，没有可检测的。 */
 export const redetectable = (channel: Channel) => channel.accounts.some((one) => one.enabled && one.kind === "api_key");
 export const redetect = (channel: Channel) => run(`detect${channel.id}`, async () => { await rediscover(channel.id); await load(); toast(t("channels.detected", { name: nameOf(channel) })); });
@@ -202,31 +203,18 @@ export const channelMenu = (channel: Channel, gone?: (id: number) => void): (Men
     { text: t(site ? "channels.remove_group" : "common.delete"), icon: "trash", danger: true, onSelect: () => removeChannels([channel], [], gone && (() => gone(channel.id))) },
   ];
 };
-/** 整个站点的几项。part 是点的那一段。 */
-const siteMenu = (site: Site, part: Seg): (MenuOption | null)[] => {
-  const load = { ids: part.list.map((one) => one.id), whole: true };
-  return [
-    ...(site.can_sync ? [{ text: t("channels.site_sync"), icon: "refresh" as const, onSelect: () => void sync(site) }] : []),
-    { text: t(site.can_sync ? "channels.sign_again" : "channels.site_login"), icon: "account" as const, onSelect: () => signIn(site) },
-    { text: t("channels.rename"), icon: "edit", onSelect: () => renaming.set(site) },
+/** 整个站点的几项，改设置去它的页。part 是点的那一段，在它自己的页里不给，就是全部分组。gone 是删成以后做的事。 */
+export const siteMenu = (site: Site, part?: Seg, gone?: (id: number) => void): (MenuOption | null)[] => {
+  const load = { ids: (part?.list ?? groupsIn(site.id)).map((one) => one.id), whole: true };
+  const some: MenuOption[] = [
+    ...(part && site.can_sync ? [{ text: t("channels.site_sync"), icon: "refresh" as const, onSelect: () => void sync(site) }] : []),
     ...(load.ids.length ? [{ text: t("channels.to_top"), icon: "up" as const, onSelect: () => place(load, 1) }, { text: t("channels.to_place"), icon: "priority" as const, onSelect: () => placing.set(load) }] : []),
-    ...(scattered(site) ? [{ text: t("channels.gather"), icon: "channels" as const, onSelect: () => gather(site, part.from) }] : []),
-    null,
-    { text: t("channels.delete_channel"), icon: "trash", danger: true, onSelect: () => removeChannels(groupsIn(site.id), [site]) },
+    ...(scattered(site) ? [{ text: t("channels.gather"), icon: "channels" as const, onSelect: () => gather(site, part?.from) }] : []),
   ];
+  return [...some, ...(some.length ? [null] : []), { text: t("channels.delete_channel"), icon: "trash", danger: true, onSelect: () => removeChannels(groupsIn(site.id), [site], gone && (() => gone(site.id))) }];
 };
-/** 正在改全部分组设置的站点。 */
-const setting = signal<{ site: Site; open: boolean } | null>(null);
-/** 站点里面的事：加分组、改全部分组、地址、分组的先后。和上面整个站点的几项合成一个菜单。 */
-const insideMenu = (site: Site): (MenuOption | null)[] => [
-  { text: t("channels.add_group"), icon: "plus", onSelect: () => pick(site) },
-  ...(site.can_sync ? [{ text: t("channels.site_paste"), icon: "key" as const, onSelect: () => pasteKeys(site.base_url) }] : []),
-  { text: t("channels.site_settings"), icon: "settings", disabled: !groupsIn(site.id).length, onSelect: () => setting.set({ site, open: true }) },
-  ...(site.order === "manual" ? [{ text: t("channels.order_ratio"), icon: "priority" as const, onSelect: () => void byRatio(site) }] : []),
-  { text: t("channels.copy_url"), icon: "copy", onSelect: () => void copyText(site.base_url).then((done) => { if (done) toast(t("ui.copied")); }) },
-  null,
-];
-const testSite = (site: Site) => run(`test${site.id}`, () => testAll(groupsIn(site.id).filter((one) => one.enabled).map((channel) => ({ channel }))));
+export const siteTestable = (site: Site) => groupsIn(site.id).some((one) => one.enabled && testable(one));
+export const testSite = (site: Site) => run(`test${site.id}`, () => testAll(groupsIn(site.id).filter((one) => one.enabled).map((channel) => ({ channel }))));
 
 const usageOf = (id: number) => today().channel.get(String(id));
 /** 名字下面一行：先是小标记，剩下的地方放地址。放不下先收地址，再把标记的字收成省略号；不是宽屏时第二个标记起只画图标。 */
@@ -258,12 +246,11 @@ function Accounts(props: { channel: Channel }) {
     </View>
   );
 }
-/** 展开的箭头，占品牌图标前面固定的一格，没有可展开的也占着，名字才对得齐。站点点整行都是展开，箭头只表示状态；多个账号的渠道点箭头才展开，点别处是进详情，所以给 onPress。 */
-const Arrow = (props: { on: boolean; onPress?: () => void }) => (
-  <If when={props.onPress} else={<View class="w-4 items-center"><Icon name={props.on ? "down" : "next"} size="xs" tone="muted" /></View>}>
-    <PressArea focusable={false} accessibilityLabel={t(props.on ? "channels.fold_accounts" : "channels.unfold_accounts")} tooltip={tip(t(props.on ? "channels.fold_accounts" : "channels.unfold_accounts"))} onPress={() => props.onPress?.()} class="-mx-1.5 h-8 w-7 items-center justify-center rounded-sm hover:bg-muted active:opacity-50"><Icon name={props.on ? "down" : "next"} size="xs" tone="muted" /></PressArea>
-  </If>
-);
+/** 展开的箭头，占品牌图标前面固定的一格，没有可展开的也占着，名字才对得齐。点它是就地展开，点这一行别处是进去。 */
+const Arrow = (props: { on: boolean; groups?: boolean; onPress: () => void }) => {
+  const label = () => t(props.groups ? (props.on ? "channels.fold_groups" : "channels.unfold_groups") : props.on ? "channels.fold_accounts" : "channels.unfold_accounts");
+  return <PressArea focusable={false} accessibilityLabel={label()} tooltip={tip(label())} onPress={() => props.onPress()} class="-mx-1.5 h-8 w-7 items-center justify-center rounded-sm hover:bg-muted active:opacity-50"><Icon name={props.on ? "down" : "next"} size="xs" tone="muted" /></PressArea>;
+};
 /** 展开的行前面一条竖线，和上面的箭头对齐，看得出归谁。 */
 const Rail = () => <View class="h-11 w-4 items-center"><View class="w-px flex-1 bg-border" /></View>;
 const CardRail = () => <View class="absolute inset-y-0 left-17 w-px bg-border" />;
@@ -292,22 +279,24 @@ const wanted = signal<string | null>(null);
 /** 能挪的一行：键盘焦点、拖动柄、插入线。里面怎么画由 children 定。open 是展开没有，不能展开的不给。 */
 function Movable(props: { row: string; name: string; label: string; open?: boolean; onPress: () => void; children: (grip: () => JSX.Element) => JSX.Element }) {
   const mark = drop.mark(() => props.row);
+  const front = Shown();
+  const inside = Inside();
   let view: ViewRef | undefined;
   let handle: ViewRef | undefined;
   // 挪了位置，这一行换到别的格子里画，键盘要跟着行走。
   effect(() => { const row = props.row; if (untracked(cursor) !== row) return; const grip = untracked(held); queueMicrotask(() => (grip ? handle : view)?.focus()); });
-  effect(() => { if (wanted() === props.row) queueMicrotask(() => { wanted.set(null); view?.focus(); }); });
+  effect(() => { if (front() && wanted() === props.row) queueMicrotask(() => { wanted.set(null); view?.focus(); }); });
   const many = () => carried(props.row).ids.length;
   const grip = () => (
-    <If when={!frozen()} else={<View class="w-4" />}>
-      <Grip ref={(ref) => (handle = ref)} value={props.row} label={t("channels.drag", { name: props.name })} onStep={(way) => { held.set(true); step(props.row, way); }}
+    <If when={inside || !frozen()} else={<View class="w-4" />}>
+      <Grip ref={(ref) => (handle = ref)} value={props.row} label={t("channels.drag", { name: props.name })} onStep={(way) => { held.set(true); step(props.row, way, inside); }}
         preview={many() > 1 ? (props.row[0] === "s" && !picked().size ? t("channels.groups_of", { name: props.name, n: many() }) : t("common.selected", { n: many() })) : props.name} />
     </If>
   );
-  const inside = props.children(grip);
+  const body = props.children(grip);
   return (
     <View ref={(ref: ViewRef) => (view = ref)} focusable accessibilityLabel={props.label} accessibilityState={{ expanded: props.open }} onFocusIn={() => cursor.set(props.row)} onFocusOut={() => { if (cursor() === props.row) cursor.set(null); }} onPress={() => props.onPress()} {...landing(() => props.row)}>
-      {inside}
+      {body}
       <If when={lit() === props.row}><Glow /></If>
       <DropLine at={mark()} />
     </View>
@@ -396,11 +385,11 @@ function ChannelRow(props: { id: number }) {
 }
 
 /** 用户能看到这个站点的余额：登录查的，或者粘贴来的密钥自己能查。 */
-const priced = (site: Site) => { const list = sharedBalance(site.id) ?? []; return pursesOf(list).length > 0 || list.some((one) => one.balance?.unlimited && !one.balance.error); };
-/** 看不到余额是为什么。没登录的说清缺什么，登录失效、查失败的写站点的原话。只写在站点最大的那段。 */
-const missing = (part: Part): { text: string; tone: "yellow" | "red" } | undefined => {
-  const site = part.site!, why = site.why.balance;
-  if (!part.main || !stuck(site) || !why) return;
+export const priced = (site: Site) => { const list = sharedBalance(site.id) ?? []; return pursesOf(list).length > 0 || list.some((one) => one.balance?.unlimited && !one.balance.error); };
+/** 看不到余额是为什么。没登录的说清缺什么，登录失效、查失败的写站点的原话。 */
+export const missing = (site: Site): { text: string; tone: "yellow" | "red" } | undefined => {
+  const why = site.why.balance;
+  if (!stuck(site) || !why) return;
   return why === "site.no_login" ? { text: t(priced(site) ? "channels.no_login_ratio" : "channels.no_login_note"), tone: "yellow" } : { text: say(site.balance?.error ?? { key: why }), tone: "red" };
 };
 /** 站点名下面的一行：正在检测的写进度，拆开的写这里有几个分组，其余写哪种站点、几时同步的。 */
@@ -427,12 +416,6 @@ function seeBad(part: Part) {
 export function showTroubled() {
   clear();
   tab.set("fix");
-}
-/** 到列表里看一个站点：展开它，亮一下。 */
-export function showSite(id: number) {
-  clear();
-  open.update((set) => new Set(set).add(id));
-  light(`s${id}`);
 }
 /** 能用几个分组；下面是倍率范围，和点了只看失败的几个失败。 */
 function Groups(props: { part: Part }) {
@@ -462,9 +445,9 @@ function SiteRow(props: { row: string }) {
   const every = () => ids().length > 0 && ids().every((id) => picked().has(id));
   const pickAll = () => { const on = !every(); picked.update((set) => { const next = new Set(set); for (const id of ids()) if (on) next.add(id); else next.delete(id); return next; }); };
   const box = () => <Checkbox disabled={!ids().length} label={t("common.select_name", { name: site().name })} on={every()} some={!every() && ids().some((id) => picked().has(id))} onChange={pickAll} />;
-  const lead = () => <><Arrow on={isOpen(part())} /><Brand name={siteBrand(site().kind)} /></>;
+  const lead = () => <><Arrow groups on={isOpen(part())} onPress={() => fold(part())} /><Brand name={siteBrand(site().kind)} /></>;
   const title = () => <><View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View><View class="h-4 flex-row items-center"><Label size="xs" tone={note()?.tone ?? "muted"} text={note()?.text ?? under(part())} tip={note()?.text ?? under(part())} /></View></>;
-  const note = () => missing(part());
+  const note = () => (part().main ? missing(site()) : undefined); // 只写在站点最大的那段
   const money = () => (
     <If when={part().main}>
       <View class="items-end gap-0.5">
@@ -477,13 +460,13 @@ function SiteRow(props: { row: string }) {
   const used = computed(() => part().list.reduce((sum, one) => { const usage = usageOf(one.id); return { usd: usage?.cost_usd == null ? sum.usd : (sum.usd ?? 0) + usage.cost_usd, n: sum.n + (usage?.requests ?? 0) }; }, { usd: null as number | null, n: 0 }));
   const tools = () => (
     <View class="flex-row items-center justify-end gap-1" style={{ width: TOOLS }}>
-      <If when={part().main}><IconButton icon="test" busy={busy()[`test${site().id}`]} disabled={!part().list.some((one) => one.enabled && testable(one))} label={t("channels.test_many_tip")} onPress={() => void testSite(site())} /></If>
-      <MoreMenu label={t("channels.more")} items={[...(part().main ? insideMenu(site()) : []), ...siteMenu(site(), part())]} />
+      <If when={part().main}><IconButton icon="test" busy={busy()[`test${site().id}`]} disabled={!siteTestable(site())} label={t("channels.test_many_tip")} onPress={() => void testSite(site())} /></If>
+      <MoreMenu label={t("channels.more")} items={siteMenu(site(), part())} />
       <If when={part().main} else={<View class="w-7.5" />}><Switch label={t("common.enable_name", { name: site().name })} on={site().enabled} onChange={(on) => flipSite(site(), on)} /></If>
     </View>
   );
   return (
-    <Movable row={props.row} name={site().name} label={`${range(part())} ${site().name}`} open={isOpen(part())} onPress={() => fold(part())}>
+    <Movable row={props.row} name={site().name} label={`${range(part())} ${site().name}`} open={isOpen(part())} onPress={() => go("channels", String(site().id))}>
       {(grip) => (
         <If when={stacked()} else={
           <Cells class={`h-13 ${FOCUS} ${paint(every())}`} lead={<>{box()}{grip()}</>} n={range(part())} dim={!site().enabled}
@@ -507,20 +490,22 @@ function GroupRow(props: { id: number }) {
   const at = () => String((positions().get(props.id) ?? 0) + 1);
   const name = () => nameOf(one());
   const off = () => !one().enabled || groupOf().get(props.id)?.site.enabled === false;
+  const inside = Inside();
+  const back = inside ? "bg-card" : "bg-background";
   const title = () => <><BrandLead names={brandsOf(one())} /><Label text={name()} tip={name()} /><PrintIcon print={printOf(one())} run={keyOf(props.id)} /></>;
   return (
     <Movable row={`g${props.id}`} name={name()} label={`${at()} ${name()}`} onPress={() => go("channels", String(props.id))}>
       {(grip) => (
         <If when={stacked()} else={
-          <Cells class={`h-11 ${FOCUS} ${paint(picked().has(props.id), "bg-background")}`} lead={<>{pickBox(one)}{grip()}</>} n={at()} dim={off()} name={<><Rail /><View class="min-w-0 flex-1 flex-row items-center gap-2 pl-4">{title()}</View></>}
+          <Cells class={`h-11 ${FOCUS} ${paint(picked().has(props.id), back)}`} lead={<>{pickBox(one)}{grip()}</>} n={at()} dim={off()} name={inside ? title() : <><Rail /><View class="min-w-0 flex-1 flex-row items-center gap-2 pl-4">{title()}</View></>}
             api={<Protocols list={channelFaces([one()])} />} count={<GroupState channel={one()} />} accounts={one().accounts} money={<If when={sharingSite(props.id) === undefined}><Left accounts={one().accounts} /></If>} today={spentOn(props.id)}
             recent={null} tools={<Tools channel={one()} />} />
         }>
-          <View class={`gap-1 border-b border-line py-2 pl-3 pr-3 ${FOCUS} ${paint(picked().has(props.id), "bg-background")}`}>
-            <CardRail />
-            <View class="flex-row items-center gap-2">{pickBox(one)}{grip()}<View class={`min-w-0 flex-1 flex-row items-center gap-2 pl-6 ${off() ? DIM : ""}`}>{title()}</View><Tools channel={one()} /></View>
-            <Front list={[one()]} today={spentOn(props.id)} inset="pl-18" />
-            <View class="flex-row pl-18"><GroupState channel={one()} /></View>
+          <View class={`gap-1 border-b border-line py-2 pl-3 pr-3 ${FOCUS} ${paint(picked().has(props.id), back)}`}>
+            <If when={!inside}><CardRail /></If>
+            <View class="flex-row items-center gap-2">{pickBox(one)}{grip()}<View class={`min-w-0 flex-1 flex-row items-center gap-2 ${inside ? "" : "pl-6"} ${off() ? DIM : ""}`}>{title()}</View><Tools channel={one()} /></View>
+            <Front list={[one()]} today={spentOn(props.id)} inset={inside ? "pl-12" : "pl-18"} />
+            <View class={`flex-row ${inside ? "pl-12" : "pl-18"}`}><GroupState channel={one()} /></View>
           </View>
         </If>
       )}
@@ -569,18 +554,20 @@ function Row(props: { row: string }) {
   return <>{kind() === "s" ? <SiteRow row={props.row} /> : kind() === "g" ? <GroupRow id={id()} /> : kind() === "m" ? <EmptyRow row={props.row.slice(1)} /> : kind() === "a" ? <AccountRow id={id()} /> : <ChannelRow id={id()} />}</>;
 }
 
-function Head() {
-  const every = () => visible().length > 0 && visible().every((one) => picked().has(one.id));
-  const pickAll = () => picked.set(every() ? new Set() : new Set(visible().map((one) => one.id)));
+/** ids 是全选选哪些。 */
+function Head(props: { ids: number[] }) {
+  const inside = Inside();
+  const every = () => props.ids.length > 0 && props.ids.every((id) => picked().has(id));
+  const pickAll = () => picked.set(every() ? new Set() : new Set(props.ids));
   const word = (text: string) => <Text class="text-xs text-muted-foreground">{text}</Text>;
   return (
     <View class="h-9 shrink-0 flex-row items-center border-b border-border bg-head px-4" style={{ gap: stacked() ? 12 : span().space }}>
       <Checkbox label={t("common.select_every")} on={every()} some={!every() && picked().size > 0} onChange={pickAll} />
       <If when={!stacked()} else={word(t("common.select_every"))}>
         <View class="w-4" /><Text class="text-right text-xs text-muted-foreground" style={{ width: numberWidth() }}>#</Text>
-        <View class="pl-12.5" style={nameCell()}>{word(t("common.channel"))}</View>
+        <View class={inside ? "pl-6.5" : "pl-12.5"} style={nameCell()}>{word(t(inside ? "channels.site_group" : "common.channel"))}</View>
         <View style={share(FACES_WIDTH, 0)}>{word(t("common.api"))}</View>
-        <View style={share(countWidth())}>{word(t(sites().length ? "channels.groups_or_accounts" : "channels.accounts"))}</View>
+        <View style={share(countWidth())}>{word(t(inside ? "common.status" : sites().length ? "channels.groups_or_accounts" : "channels.accounts"))}</View>
         <If when={labels().length}><View class="flex-row" style={{ ...share(gauges(), 0), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <Text class="truncate text-right text-xs text-muted-foreground" style={share(span().gauge, 0)}>{windowName(label())}</Text>}</Each></View></If>
         <View class="items-end" style={share(span().money)}>{word(t("common.balance"))}</View>
         <View class="items-end" style={share(span().today)}>{word(t("common.today"))}</View>
@@ -624,7 +611,8 @@ const Filters = () => (
 );
 
 // ---- 批量
-function PlaceDialog() {
+/** 菜单打开的，列表和详情都用。 */
+export function PlaceDialog() {
   const text = signal("");
   const load = () => placing()?.ids ?? [];
   const max = () => order().length - load().length + 1;
@@ -647,38 +635,18 @@ function PlaceDialog() {
     </Dialog>
   );
 }
-function RenameDialog() {
-  const text = signal<string | null>(null);
-  const now = () => text() ?? renaming()?.name ?? "";
-  const close = () => { renaming.set(null); text.set(null); };
-  const apply = () => {
-    const site = renaming(), name = now().trim();
-    if (!site) return;
-    const next = name || host(site.base_url);
-    if (next !== site.name) void saveSite(site, "name", name || null, t("channels.renamed", { name: next }));
-    close();
-  };
-  return (
-    <Dialog open={!!renaming()} onClose={close} title={t("channels.rename_title")} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("common.save")} variant="primary" onPress={apply} /></>}>
-      <Field label={t("common.name")}><TextField selectOnFocus label={t("common.name")} placeholder={host(renaming()?.base_url ?? "")} value={now()} onChange={text.set} onSubmit={apply} /></Field>
-    </Dialog>
-  );
-}
-/** 菜单打开的对话框，列表和详情都用。 */
-export const ListDialogs = () => (
-  <>
-    <PlaceDialog />
-    <RenameDialog />
-    <ChannelsDrawer site={setting()?.site.name ?? ""} ids={setting() ? groupsIn(setting()!.site.id).map((one) => one.id) : []} open={!!setting()?.open} onClose={() => setting.update((now) => now && { ...now, open: false })} />
-  </>
-);
-function Batch() {
+/** 勾选以后的操作条。gone 是删掉了整个站点以后做的事。 */
+export function Batch(props: { gone?: (id: number) => void }) {
   /** 打开时勾着的。 */
   const ids = signal<number[]>([]);
   const open = signal<"settings" | "alias" | null>(null);
   const show = (what: "settings" | "alias") => { ids.set([...picked()]); open.set(what); };
   /** 分组全选中的站点整个删掉，不留空的。 */
-  const removeAll = () => removeChannels(chosen(), sites().filter((one) => { const list = groupsIn(one.id); return list.length > 0 && list.every((group) => picked().has(group.id)); }));
+  const removeAll = () => {
+    const whole = sites().filter((one) => { const list = groupsIn(one.id); return list.length > 0 && list.every((group) => picked().has(group.id)); });
+    const gone = props.gone;
+    removeChannels(chosen(), whole, gone && whole.length ? () => whole.forEach((one) => gone(one.id)) : undefined);
+  };
   const all = (value: boolean) => { const edits = chosen().map((one) => ({ channel: one.id, name: "enabled", value })); void save(edits, t("channels.batch_saved", { what: counted(edits) })); };
   return (
     <>
@@ -697,12 +665,14 @@ function Batch() {
   );
 }
 
-/** 列表的键盘：焦点在里面时 alt 加方向键挪动，挪出画面就跟着滚；右键展开，左键收起，在分组上按左键回到它的站点。ids 是筛选后还看得见的，筛掉了、删掉了的不再算选中。 */
-function createKeys(rows: () => string[], ids: () => number[]) {
+/** 列表的键盘：焦点在里面时 alt 加方向键挪动，挪出画面就跟着滚；右键展开，左键收起，在分组上按左键回到它的站点。ids 是筛选后还看得见的，筛掉了、删掉了的不再算选中。站点自己的页也用。 */
+function createKeys(rows: () => string[], ids: () => number[], inside = false) {
+  const front = Shown();
   let list: ListRef | undefined;
   const within = signal(false);
   const seen = signal({ first: 0, last: 0 });
   effect(() => {
+    if (!front()) return; // 被站点的页盖着时，勾的是那一页的
     const now = new Set(ids());
     if ([...picked()].some((id) => !now.has(id))) picked.set(new Set([...picked()].filter((id) => now.has(id))));
   });
@@ -719,18 +689,18 @@ function createKeys(rows: () => string[], ids: () => number[]) {
   };
   const shift = (go: (row: string) => void) => () => {
     const row = cursor();
-    if (row === null || row[0] === "a" || frozen()) return;
+    if (row === null || row[0] === "a" || (!inside && frozen())) return;
     held.set(false);
     go(row);
     show(cursor() ?? row);
   };
-  const jump = (n: () => number) => shift((row) => { const load = carried(row); if (load.ids.length) { place(load, n()); follow(row, load); } });
+  const jump = (n: () => number) => shift((row) => { const load = carried(row); if (load.ids.length) { place(load, n()); if (inside) cursor.set(row); else follow(row, load); } });
   const turn = (on: boolean) => () => {
     const row = cursor();
     const part = row === null ? undefined : parts().get(row);
     if (part && (part.site ? !part.alone : part.list[0].accounts.length > 1)) return fold(part, on);
     const home = !on && row?.[0] === "g" ? shown().find((one) => one.list.some((group) => group.id === Number(row.slice(1))))?.row : undefined;
-    if (home) { show(home); wanted.set(home); }
+    if (home && rows().includes(home)) { show(home); wanted.set(home); }
   };
   effect(() => {
     if (!within()) return;
@@ -738,7 +708,7 @@ function createKeys(rows: () => string[], ids: () => number[]) {
   });
   effect(() => {
     if (!within()) return;
-    return keymap.bind({ "alt+up": shift((row) => step(row, -1)), "alt+down": shift((row) => step(row, 1)), "alt+home": jump(() => 1), "alt+end": jump(() => order().length) }, { repeat: true, when: "notEditing" });
+    return keymap.bind({ "alt+up": shift((row) => step(row, -1, inside)), "alt+down": shift((row) => step(row, 1, inside)), "alt+home": jump(() => 1), "alt+end": jump(() => order().length) }, { repeat: true, when: "notEditing" });
   });
   return {
     area: { onFocusIn: () => within.set(true), onFocusOut: () => within.set(false) },
@@ -750,24 +720,26 @@ function createKeys(rows: () => string[], ids: () => number[]) {
     reveal,
   };
 }
-export function ChannelList() {
-  const kept = keepOffset();
-  picked.set(new Set());
-  const keys = createKeys(rows, () => visible().map((one) => one.id));
-  // 从一个渠道返回：亮一下它那一行，新加的可能在画面外，滚过去。
+/** 从一个渠道、站点或分组返回：亮一下它那一行，焦点也回去；新加的可能在画面外，滚过去。home 是回到了这一页。 */
+function createReturn(rows: () => string[], show: (row: string) => void, home: (now: ReturnType<typeof where>) => boolean) {
+  const front = Shown();
   let from: number | undefined;
   effect(() => {
     const now = where();
     untracked(() => {
-      if ("id" in now) from = now.id;
-      else if (now.at === "list" && from !== undefined) {
-        const row = rows().find((one) => one === `g${from}` || one === `c${from}`);
-        from = undefined;
-        if (row) { light(row); wanted.set(row); }
-      }
+      if (!home(now)) { if ("id" in now) from = now.id; return; }
+      const row = from === undefined ? undefined : rows().find((one) => ["g", "c", "s"].some((kind) => one === `${kind}${from}`));
+      from = undefined;
+      if (row) { light(row); wanted.set(row); }
     });
   });
-  effect(() => { const row = lit(); if (row) setTimeout(() => keys.show(row)); });
+  effect(() => { const row = lit(); if (row && front()) setTimeout(() => show(row)); });
+}
+export function ChannelList() {
+  const kept = keepOffset();
+  picked.set(new Set());
+  const keys = createKeys(rows, () => visible().map((one) => one.id));
+  createReturn(rows, keys.show, (now) => now.at === "list");
   effect(() => { const row = grown(); if (row) setTimeout(() => { grown.set(null); keys.reveal(row); }); });
   return (
     <>
@@ -779,7 +751,7 @@ export function ChannelList() {
             <Empty title={t("channels.no_match")}><Button text={t("common.clear_filters")} onPress={clear} /></Empty>
           </If>
         }>
-          <Head />
+          <Head ids={visible().map((one) => one.id)} />
           <Rows {...keys.list} {...kept} each={rows()} keyExtractor={(row) => row} estimatedItemSize={stacked() ? 96 : 52} accessibilityLabel={t("common.channel")} class="min-h-0 flex-1" contentClass={picked().size ? "pb-18" : ""}>
             {(row) => <Row row={row()} />}
           </Rows>
@@ -787,5 +759,38 @@ export function ChannelList() {
         <Batch />
       </View>
     </>
+  );
+}
+/** 一屏最多画几个分组，多的在里面滚。 */
+const MANY = 12;
+/** 站点自己的页里的全部分组，和列表里展开的是同一种行。勾选另算，走的时候把列表里勾着的放回去。 */
+export function SiteGroups(props: { site: Site }) {
+  const before = untracked(picked);
+  picked.set(new Set());
+  cleanup(() => picked.set(before));
+  const list = () => groupsIn(props.site.id);
+  const ids = computed(() => list().map((one) => one.id), { equals: (a, b) => a.join() === b.join() });
+  const rows = computed(() => ids().map((id) => `g${id}`));
+  const keys = createKeys(rows, ids, true);
+  createReturn(rows, keys.show, (now) => "id" in now && now.id === props.site.id);
+  const left = () => list().filter((one) => one.check && one.check.state !== "failed").length;
+  return (
+    <Inside.Provider value={true}>
+      <Card flush icon="channels" title={t("channels.site_groups_n", { n: ids().length })} note={left() ? t("channels.checking_n", { done: ids().length - left(), total: ids().length }) : undefined} actions={
+        <>
+          <If when={props.site.can_sync}><Button size="sm" icon="plus" text={t("channels.add_group")} busy={busy()[`look${props.site.id}`]} onPress={() => pick(props.site)} /></If>
+          <Button size="sm" icon="key" text={t("channels.site_paste")} onPress={() => pasteKeys(props.site.base_url)} />
+        </>
+      }>
+        <If when={ids().length} else={<Empty icon="channels" title={t("channels.no_groups")} />}>
+          <View {...keys.area}>
+            <Head ids={ids()} />
+            <View style={{ height: (stacked() ? 116 : 44) * Math.min(stacked() ? 6 : MANY, ids().length) }}>
+              <Rows {...keys.list} each={rows()} keyExtractor={(row) => row} estimatedItemSize={stacked() ? 116 : 44} accessibilityLabel={t("channels.site_group")} class="flex-1">{(row) => <GroupRow id={Number(row().slice(1))} />}</Rows>
+            </View>
+          </View>
+        </If>
+      </Card>
+    </Inside.Provider>
   );
 }

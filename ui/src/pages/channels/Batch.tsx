@@ -1,9 +1,10 @@
-import { computed, signal, View } from "nsh";
+import { cleanup, computed, signal, untracked, View, windowSize } from "nsh";
 import { t } from "nsh/i18n";
-import { Button, Confirm, Dialog, Drawer, Field, Label, Segmented, TextField } from "../../ui";
-import { Form } from "./Form";
+import type { Channel, Site } from "../../api";
+import { Button, Card, Confirm, Dialog, Drawer, Field, Label, Segmented, TextField, toast } from "../../ui";
+import { FormColumns } from "./Form";
 import { ACCOUNT, accountTarget, CHANNEL, channelTarget, type Setting, type Target } from "./settings";
-import { accountById, byId, type Edit, save, tally } from "./state";
+import { accountById, byId, type Edit, groupsIn, save, tally } from "./state";
 import { counted, staged } from "./submit";
 
 /** ids 是打开时勾着的。开着的时候筛选结果变了也不换目标，删掉的才去掉。 */
@@ -11,48 +12,75 @@ interface Props { ids: number[]; open: boolean; onClose: () => void }
 const channelsOf = (ids: number[]) => ids.flatMap((id) => byId().get(id) ?? []);
 const store = (edits: Edit[]) => save(edits, t("channels.batch_saved", { what: counted(edits) }));
 
-/** 抽屉里的一页：一组设置、改谁、攒着的改动。 */
+/** 一页：一组设置、改谁、攒着的改动。 */
 function part<T>(settings: Setting<T>[], targets: () => Target<T>[], tab: () => string) {
   const changes = staged(settings, targets);
-  return { tab, changes, size: () => targets().length, form: () => <Form settings={settings} targets={targets()} changes={changes} /> };
+  return { tab, changes, size: () => targets().length, form: (split: boolean) => <FormColumns settings={settings} targets={targets()} changes={changes} split={split} /> };
 }
 type Part = ReturnType<typeof part>;
+/** 改这些渠道：渠道一页，它们的账号一页。 */
+function channelParts(rows: () => Channel[], settings = CHANNEL) {
+  const accounts = computed(() => rows().flatMap((row) => row.accounts.map((one) => accountTarget(row.id, one))));
+  return [part(settings, computed(() => rows().map(channelTarget)), () => t("channels.how")), part(ACCOUNT, accounts, () => t("channels.how_accounts", { n: accounts().length }))];
+}
 
-/** 一次改多个：几页各攒各的，点应用合成一次请求。 */
-function Panel(props: { open: boolean; title: string; note?: string; parts: Part[]; onClose: () => void }) {
+/** 一次改多个：几页各攒各的，点应用合成一次请求。抽屉和站点的页都用。done 是存好以后做的事。 */
+function createBatch(all: Part[], done: () => void) {
   const at = signal(0);
-  const asking = signal(false);
   const saving = signal(false);
-  const parts = () => props.parts.filter((one) => one.size() > 0);
+  const parts = () => all.filter((one) => one.size() > 0);
   const page = () => Math.min(at(), parts().length - 1);
-  const size = () => props.parts.reduce((all, one) => all + one.changes.size(), 0);
-  const edits = computed(() => props.parts.flatMap((one) => one.changes.edits()));
-  const close = () => { asking.set(false); at.set(0); props.parts.forEach((one) => one.changes.clear()); props.onClose(); };
-  const leave = () => { if (size()) asking.set(true); else close(); };
+  const edits = computed(() => all.flatMap((one) => one.changes.edits()));
   const apply = async () => {
     saving.set(true);
-    const done = await store(edits());
+    const ok = await store(edits());
     saving.set(false);
-    if (done) close();
+    if (ok) done();
   };
+  return {
+    size: () => all.reduce((sum, one) => sum + one.changes.size(), 0),
+    clear: () => all.forEach((one) => one.changes.clear()),
+    first: () => at.set(0),
+    fields: (split: () => boolean) => (
+      <>
+        <If when={parts().length > 1}><Segmented label={t("nav.settings")} value={String(page())} options={parts().map((one, i) => ({ value: String(i), text: one.tab() }))} onChange={(value) => at.set(Number(value))} /></If>
+        <Each of={parts().slice(page(), page() + 1)}>{(one) => <View>{one().form(split())}</View>}</Each>
+      </>
+    ),
+    action: () => <Button variant="primary" text={edits().length ? t("channels.apply_to", { what: counted(edits()) }) : t("channels.apply")} busy={saving()} disabled={!edits().length || all.some((one) => one.changes.wrong())} onPress={() => void apply()} />,
+  };
+}
+
+function Panel(props: { open: boolean; title: string; parts: Part[]; onClose: () => void }) {
+  const asking = signal(false);
+  const close = () => { asking.set(false); batch.first(); batch.clear(); props.onClose(); };
+  const batch = createBatch(props.parts, close);
+  const leave = () => { if (batch.size()) asking.set(true); else close(); };
   return (
     <>
-      <Drawer open={props.open} ask={size() > 0} onClose={leave} title={props.title} note={props.note ?? t("channels.batch_note")}
-        footer={<><Button text={t("common.cancel")} onPress={leave} /><Button variant="primary" text={edits().length ? t("channels.apply_to", { what: counted(edits()) }) : t("channels.apply")} busy={saving()} disabled={!edits().length || props.parts.some((one) => one.changes.wrong())} onPress={() => void apply()} /></>}>
-        <If when={parts().length > 1}><Segmented label={t("nav.settings")} value={String(page())} options={parts().map((one, i) => ({ value: String(i), text: one.tab() }))} onChange={(value) => at.set(Number(value))} /></If>
-        <Each of={parts().slice(page(), page() + 1)}>{(one) => <View class="gap-3">{one().form()}</View>}</Each>
-      </Drawer>
-      <Confirm danger open={asking()} onClose={() => asking.set(false)} title={t("channels.discard")} text={t("channels.discard_text", { n: size() })} action={t("channels.discard")} onConfirm={close} />
+      <Drawer open={props.open} ask={batch.size() > 0} onClose={leave} title={props.title} note={t("channels.batch_note")} footer={<><Button text={t("common.cancel")} onPress={leave} />{batch.action()}</>}>{batch.fields(() => false)}</Drawer>
+      <Confirm danger open={asking()} onClose={() => asking.set(false)} title={t("channels.discard")} text={t("channels.discard_text", { n: batch.size() })} action={t("channels.discard")} onConfirm={close} />
     </>
   );
 }
 
-/** 在站点详情里打开时传 site：改的是这一个渠道的全部分组。 */
-export function ChannelsDrawer(props: Props & { site?: string }) {
+export function ChannelsDrawer(props: Props) {
   const rows = computed(() => channelsOf(props.ids));
-  const accounts = computed(() => rows().flatMap((row) => row.accounts.map((one) => accountTarget(row.id, one))));
-  const parts = [part(CHANNEL, computed(() => rows().map(channelTarget)), () => t("channels.how")), part(ACCOUNT, accounts, () => t("channels.how_accounts", { n: accounts().length }))];
-  return <Panel open={props.open && rows().length > 0} title={props.site ?? tally(rows().map((row) => row.id))} note={props.site === undefined ? undefined : t("channels.site_batch_note", { n: rows().length })} parts={parts} onClose={props.onClose} />;
+  const parts = channelParts(rows);
+  return <Panel open={props.open && rows().length > 0} title={tally(rows().map((row) => row.id))} parts={parts} onClose={props.onClose} />;
+}
+/** 站点的页里直接摆着的：改它的全部分组。名字和地址是每个分组自己的，不在这里。 */
+export function SiteSettings(props: { site: Site }) {
+  const rows = () => groupsIn(props.site.id);
+  const batch = createBatch(channelParts(rows, CHANNEL.filter((one) => !one.own)), () => batch.clear());
+  // 没应用就走了，说一声，不悄悄丢掉。
+  cleanup(() => { const n = untracked(batch.size); if (n) toast({ text: t("channels.not_applied", { n }), tone: "red" }); });
+  return (
+    <Card icon="settings" title={t("channels.site_settings")} note={t("channels.batch_note")}>
+      {batch.fields(() => windowSize().width >= 1180)}
+      <View class="flex-row justify-end gap-2"><If when={batch.size()}><Button text={t("channels.discard")} onPress={batch.clear} /></If>{batch.action()}</View>
+    </Card>
+  );
 }
 export function AccountsDrawer(props: Props) {
   const targets = computed(() => props.ids.flatMap((id) => { const found = accountById().get(id); return found ? [accountTarget(found.channel.id, found.account)] : []; }));

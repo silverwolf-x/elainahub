@@ -1,22 +1,25 @@
 import { t } from "nsh/i18n";
-import { cleanup, computed, effect, Text, untracked, View, windowSize } from "nsh";
-import { listen } from "../api";
+import { cleanup, computed, Text, View, windowSize } from "nsh";
+import { listen, type Site } from "../api";
 import { back, go, route, toRequests } from "../shell/routes";
-import { Brands, Button, complain, CopyButton, Empty, IconButton, Label, MoreMenu, Switch, textWidth, widthOf } from "../ui";
+import { Brand, Brands, Button, complain, CopyButton, Empty, IconButton, Label, MoreMenu, Switch, textWidth, widthOf } from "../ui";
 import { Add, AddOverlays } from "./channels/Add";
-import { brandsOf, host } from "./channels/cells";
+import { brandsOf, host, siteBrand } from "./channels/cells";
 import { Detail } from "./channels/Detail";
-import { cards, channelMenu, ChannelList, flip, ListDialogs, showSite } from "./channels/List";
-import { SiteDialogs } from "./channels/SiteLogin";
-import { find, groupOf, hear, load, loadPrints, loadToday, nameOf, phase, place, placeOf, problem, sites } from "./channels/state";
+import { cards, channelMenu, ChannelList, flip, flipSite, PlaceDialog, siteMenu, siteTestable, testSite } from "./channels/List";
+import { SiteDialogs, sync } from "./channels/SiteLogin";
+import { SitePage } from "./channels/SitePage";
+import { busy, find, groupOf, hear, load, loadPrints, loadToday, nameOf, phase, place, placeOf, problem, sites } from "./channels/state";
 import { keyOf, test, testable, testing } from "./channels/test";
 
 const narrow = () => windowSize().width < 760;
 const channelAt = (at: ReturnType<typeof placeOf>) => ("id" in at ? find(at.id) : undefined);
+const siteAt = (at: ReturnType<typeof placeOf>) => (at.at === "one" ? sites().find((one) => one.id === at.id) : undefined);
 const one = () => channelAt(place());
+const site = () => siteAt(place());
 
-/** 返回按钮上写的：渠道写它的名字，列表写“渠道”。 */
-export const channelsName = (args: string[]) => { const at = placeOf(args), channel = channelAt(at); return channel ? nameOf(channel) : t(at.at === "new" ? "channels.add" : "nav.channels"); };
+/** 返回按钮上写的：渠道和站点写它的名字，列表写“渠道”。 */
+export const channelsName = (args: string[]) => { const at = placeOf(args), channel = channelAt(at); return channel ? nameOf(channel) : siteAt(at)?.name ?? t(at.at === "new" ? "channels.add" : "nav.channels"); };
 
 /** 顶栏左边：现在是哪一个。站点的分组前面写站点名，窄屏写在第二行；只说明它在哪，不能点。 */
 export function ChannelsTitle() {
@@ -24,8 +27,15 @@ export function ChannelsTitle() {
   const heading = (text: string) => <Text role="header" accessibilityLevel={1} class="truncate shrink text-xl font-semibold text-foreground" style={{ minWidth: Math.min(120, textWidth(text)) }}>{text}</Text>;
   /** 地址先让位给名字，窗口窄于 1180 时不写。 */
   const address = (url: () => string) => <If when={cards() ? "" : host(url())}>{(text) => <><View class="max-w-80 shrink-1000" style={{ minWidth: Math.min(80, widthOf(text(), 12)) }}><Label size="xs" tone="muted" text={text()} tip={text()} /></View><CopyButton label={t("channels.copy_url")} text={url()} /></>}</If>;
+  const own = (one: () => Site) => (
+    <>
+      <Brand name={siteBrand(one().kind)} />
+      {heading(one().name)}
+      <If when={!narrow() && one().name !== host(one().base_url)}>{address(() => one().base_url)}</If>
+    </>
+  );
   return (
-    <If when={place().at === "add" ? undefined : one()} else={heading(t(place().at === "add" ? "channels.add_account" : place().at === "new" ? "channels.add" : place().at === "list" || phase() !== "ready" ? "nav.channels" : "channels.missing"))}>
+    <If when={place().at === "add" ? undefined : one()} else={<If when={site()} else={heading(t(place().at === "add" ? "channels.add_account" : place().at === "new" ? "channels.add" : place().at === "list" || phase() !== "ready" ? "nav.channels" : "channels.missing"))}>{own}</If>}>
       {(channel) => {
         const site = () => groupOf().get(channel().id)?.site.name;
         return (
@@ -44,13 +54,33 @@ export function ChannelsTitle() {
 }
 /** 删掉以后离开它的页。等的时候已经去了别处就不动。 */
 const leave = (id: number) => { const now = route(); if (now.page === "channels" && now.args[0] === String(id)) back(); };
-/** 顶栏右边：列表页是导入和添加，详情页是测试、更多和开关。 */
+/** 顶栏右边：列表页是导入和添加，详情页是测试、更多和开关，站点多一个同步。 */
 export function ChannelsHead() {
   return (
     <>
       <If when={place().at === "list"}>
         <If when={!narrow()}><Button icon="site" text={t("channels.import_site")} onPress={() => go("channels", "new", "site")} /></If>
         <Button text={t("channels.add")} icon="plus" variant="primary" onPress={() => go("channels", "new")} />
+      </If>
+      <If when={site()}>
+        {(site) => {
+          const testing = () => busy()[`test${site().id}`], syncing = () => busy()[`site${site().id}`];
+          return (
+            <>
+              <If when={narrow()} else={
+                <>
+                  <If when={site().can_sync}><Button icon="refresh" text={t("channels.site_sync")} tip={t("channels.site_sync_tip")} busy={syncing()} onPress={() => void sync(site())} /></If>
+                  <Button variant="primary" icon="test" text={t("common.test")} tip={t("channels.test_many_tip")} busy={testing()} disabled={!siteTestable(site())} onPress={() => void testSite(site())} />
+                </>
+              }>
+                <If when={site().can_sync}><IconButton size="md" icon="refresh" label={t("channels.site_sync")} busy={syncing()} onPress={() => void sync(site())} /></If>
+                <IconButton size="md" icon="test" label={t("channels.test_many_tip")} busy={testing()} disabled={!siteTestable(site())} onPress={() => void testSite(site())} />
+              </If>
+              <MoreMenu large label={t("channels.more")} items={siteMenu(site(), undefined, leave)} />
+              <Switch label={t("common.enable_name", { name: site().name })} on={site().enabled} onChange={(on) => flipSite(site(), on)} />
+            </>
+          );
+        }}
       </If>
       <If when={place().at === "one" ? one() : undefined}>
         {(channel) => (
@@ -76,24 +106,21 @@ export function ChannelsHost() {
   void loadToday();
   void loadPrints();
   cleanup(listen(hear));
-  // 站点没有自己的页：导入完，或者地址里是站点的编号，就到列表里展开它。
-  effect(() => {
-    const now = place();
-    const site = now.at === "one" ? sites().find((one) => one.id === now.id) : undefined;
-    if (site) untracked(() => { go("channels"); showSite(site.id); });
-  });
-  return <><ListDialogs /><SiteDialogs /><AddOverlays /></>;
+  return <><PlaceDialog /><SiteDialogs /><AddOverlays /></>;
 }
 /** args 是这一页地址里页名后面的部分。 */
 export function Channels(props: { args: string[] }) {
   const at = computed(() => placeOf(props.args));
   const mine = () => channelAt(at());
-  const missing = () => { const now = at(); return "id" in now && !sites().some((one) => one.id === now.id); };
   return (
     <If when={phase() === "ready"} else={<If when={phase() === "failed"} else={<Empty icon="spin" title={t("channels.loading")} />}><Empty icon="warn" title={t("channels.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { phase.set("loading"); load().catch(complain); }} /></Empty></If>}>
       <If when={at().at === "list"}><ChannelList /></If>
       <If when={at().at === "new"}><Add /></If>
-      <If when={mine()} else={<If when={missing()}><Empty icon="channels" title={t("channels.missing")}><Button text={t("channels.see_all")} onPress={() => go("channels")} /></Empty></If>}>
+      <If when={mine()} else={
+        <If when={siteAt(at())} else={<If when={"id" in at()}><Empty icon="channels" title={t("channels.missing")}><Button text={t("channels.see_all")} onPress={() => go("channels")} /></Empty></If>}>
+          {(site) => <Each of={[site().id]} key={(id) => id}>{() => <SitePage site={site()} gone={leave} />}</Each>}
+        </If>
+      }>
         {(channel) => <If when={at().at === "add"} else={<Each of={[channel().id]} key={(id) => id}>{() => <Detail channel={channel()} />}</Each>}><Add target={channel()} /></If>}
       </If>
     </If>
