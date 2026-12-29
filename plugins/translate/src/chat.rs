@@ -580,7 +580,11 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if !request.stop.is_empty() {
             o.list("stop", |l| request.stop.iter().for_each(|s| l.str(s)));
         }
-        if let Some(effort) = request.reasoning.and_then(|r| r.effort()) {
+        let effort = request.reasoning.and_then(|r| r.effort());
+        if carries && effort == Some(Effort::None) {
+            // DeepSeek、GLM、Kimi 默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
+            o.object("thinking", |o| o.str("type", "disabled"));
+        } else if let Some(effort) = effort {
             // 别家不一定认这个字段，带上可能整个请求被拒。
             // `effort_models` 写了时，只有这些开头的模型收它。
             let prefixes = context.quirks.list("effort_models");
