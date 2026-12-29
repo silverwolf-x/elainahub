@@ -849,6 +849,7 @@ test_tip = "检测模型指纹和隐藏提示词。发送 4 个计费请求，�
 test_many_tip = "逐个检测模型指纹。每项发送 3 个计费请求，同时检测 4 项"
 test_model = "检测 %{name} 的指纹"
 test_error = "检测失败：%{why}"
+no_model_why = "%{why}，暂无可测试的模型"
 tests_done = "已完成 %{n} 项检测"
 fingerprint = "指纹"
 never_tested = "尚未检测"

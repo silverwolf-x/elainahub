@@ -849,6 +849,7 @@ test_tip = "Checks the model fingerprint and hidden prompt. Sends 4 billed reque
 test_many_tip = "Checks each model fingerprint. Sends 3 billed requests per item, 4 items at a time"
 test_model = "Check the fingerprint of %{name}"
 test_error = "Check failed: %{why}"
+no_model_why = "%{why}. There is no model to check"
 tests_done = "Finished %{n} checks"
 fingerprint = "Fingerprint"
 never_tested = "Not checked"
