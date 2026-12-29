@@ -2,6 +2,12 @@
 
 网关接四种接口格式：Chat Completions、Responses、Claude Messages、Gemini。下面写现在做到了什么、测到什么程度。改了协议转换的 PR 要同时改这里。
 
+## 一眼看懂
+
+- 能放心用：Claude、Responses、Gemini 客户端接 DeepSeek 这类 Chat 上游的文字、工具、思考、JSON 模式（真实上游测过）；四种格式互转的图片输出、引用、报错和超长压缩（假上游测过）。
+- 还没做：跨格式的联网搜索、自动加缓存断点、Claude 客户端收图、WebSocket 只发新增内容、OpenRouter 推理密文回传。
+- 表里 75 行：真实上游 8 行，假上游 30 行，只读过代码 33 行，没做 4 行。GPT、Claude、Gemini 官方上游都还没逐项测。
+
 状态只有四种：已实测（真实上游）、已实测（假上游）、只读过代码、没做。“假上游”是本机模拟的上游服务，证明网关发出和交回的内容对，不证明真实厂商一定接受。
 
 ## 1. 支持表
@@ -23,24 +29,24 @@
 
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
-| 系统提示和消息 | 四种写法互转。对话中间的系统消息留在原位，不提到开头，免得缓存失效 | 只读过代码 | #144，plugins/translate/src/chat.rs read_message |
+| 系统提示和消息 | 四种写法互转。对话中间的系统消息留在原位，不提到开头，免得缓存失效 | 已实测（真实上游） | DeepSeek，251a238（Claude、Responses、Gemini 客户端的文字问答和 200 KB 正文；对话中间的系统消息没单独测） |
 | 只有系统提示 | 回 400 说明原因 | 只读过代码 | #144，lib.rs |
-| 图片和文件 | 图片清晰度带到 OpenAI 系。目标收不了的内容从请求里去掉，记进丢失字段 | 只读过代码 | lib.rs fit_media |
+| 图片和文件 | 图片清晰度带到 OpenAI 系。目标收不了的内容从请求里去掉，记进丢失字段 | 已实测（假上游） | #144，95c3bc8 假上游（只核对了 Chat 上游收不了的 PDF 网址被去掉并记丢失）；lib.rs fit_media |
 | 音频和视频 | Chat 和 Gemini 之间互转，其余目标去掉并记丢失 | 只读过代码 | #144，lib.rs unsupported_media |
 | 文字类文件发给 Claude | 按文字发；其他类型记丢失 | 只读过代码 | #144，messages.rs |
-| 工具定义 | 函数工具四向互转。没有参数的工具补空的参数表 | 只读过代码 | #144，chat.rs write_schema |
+| 工具定义 | 函数工具四向互转。没有参数的工具补空的参数表 | 已实测（真实上游） | DeepSeek，251a238（带工具、无参数工具）；补空参数表另经 95c3bc8 假上游 |
 | 严格工具到 Gemini | 校验方式写 VALIDATED | 已实测（假上游） | #144 |
 | 只能在客户端执行的特殊工具 | apply_patch、shell、编辑器等换成普通函数，回复时变回原样 | 只读过代码 | custom_tools.rs |
 | 只有原厂能执行的工具（联网搜索等） | 默认去掉并记丢失，可改成换渠道 | 只读过代码 | lib.rs Context::hosted |
 | MCP 工具名 | 拼接成一个名字；撞名时回错误 | 只读过代码 | #144，names.rs |
 | 工具选择 | 必须用、指定某个、只许用几个都带过去；智谱见第 6 节 | 只读过代码 | chat.rs allowed |
-| 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs |
+| 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs（正常顺序的两轮经 DeepSeek，251a238 通过；重排和补缺没测） |
 | 思考强度 | 按价表里这个型号支持的档位换成最近的一档，改了就记丢失 | 只读过代码 | #144，lib.rs；plugins/cost |
-| 关掉思考 | DeepSeek、GLM、Kimi 写 thinking disabled；总在思考的型号只记丢失 | 已实测（假上游） | #144，chat.rs write |
+| 关掉思考 | DeepSeek、GLM、Kimi 写 thinking disabled；总在思考的型号只记丢失 | 已实测（假上游） | #144；真实 DeepSeek 在 251a238 上测出过没关掉的错，改完后还没用真实上游复测 |
 | 不要显示思考 | 传给 Gemini、Claude 上游，回给这两种客户端时滤掉思考文字 | 已实测（假上游） | #144，flow.rs Flow::thinking（假上游只核对了发给 Gemini 的内容） |
-| 历史思考 | 签名打上厂商标记，只还给原厂；DeepSeek、Kimi、GLM、MiMo、MiniMax 回传思考文字 | 只读过代码 | signature.rs；carry.rs |
-| DeepSeek 历史缺思考块 | 转给它的 Claude 接口时补空块 | 已实测（真实上游） | #144，messages.rs（直连确认：缺了回 400，补空块回 200；经网关转换这条路没打真实上游） |
-| 结构化输出 | JSON 模式和 JSON Schema 互转。发给 Responses 上游时补一句含 json 的提醒 | 只读过代码 | #144，responses.rs |
+| 历史思考 | 签名打上厂商标记，只还给原厂；DeepSeek、Kimi、GLM、MiMo、MiniMax 回传思考文字 | 已实测（真实上游） | DeepSeek，251a238（思考两轮加工具结果；签名标记只还原厂这部分没用真实上游测） |
+| DeepSeek 历史缺思考块 | 转给它的 Claude 接口时补空块 | 已实测（真实上游） | 经网关打过真实上游：Chat 客户端转它的 Claude 接口，网关补空块，200 |
+| 结构化输出 | JSON 模式和 JSON Schema 互转。发给 Responses 上游时补一句含 json 的提醒 | 已实测（真实上游） | DeepSeek，251a238（JSON 模式；JSON Schema 没测）；不写严格模式另经 95c3bc8 假上游 |
 | 采样参数 | 型号不收时去掉并记丢失；Claude 的 temperature 超过 1 截到 1 | 只读过代码 | messages.rs sampling；chat.rs write_sampling |
 | seed 和两个惩罚项 | 带到 Chat、Gemini 上游，其余记丢失 | 已实测（假上游） | #144（假上游只核对了 Gemini） |
 | Gemini 兼容写法里的思考预算 | 读 extra_body.google.thinking_config | 已实测（假上游） | #144 |
@@ -52,10 +58,10 @@
 
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
-| 文字 | 四向互转；上游把思考写在正文 think 标签里时拆出来 | 只读过代码 | chat.rs |
+| 文字 | 四向互转；上游把思考写在正文 think 标签里时拆出来 | 已实测（真实上游） | DeepSeek，251a238（think 标签拆分没测） |
 | 思考和签名 | Claude、GPT 的签名打标记带给客户端。上游交错发多项思考时分开配对 | 已实测（假上游） | #144，responses.rs thought（真实的交错流没见过） |
 | Gemini 思考签名给 Chat 客户端 | 写在工具调用的 extra_content 里，下一轮带回 | 已实测（假上游） | #144，flow.rs seal_from |
-| 工具调用 | 名字或参数晚到时扣住再发；参数只在结束事件里时也能取到 | 已实测（假上游） | #144 |
+| 工具调用 | 名字或参数晚到时扣住再发；参数只在结束事件里时也能取到 | 已实测（真实上游） | DeepSeek，251a238（带工具两轮）；名字和参数晚到另经假上游，#144 |
 | Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
 | 图片给 Claude 客户端 | 只记丢失 | 没做 | 另有人在做 |
@@ -71,7 +77,9 @@
 | 事件顺序 | 按客户端格式重新发事件，内容块一个接一个，不交错 | 已实测（假上游） | flow.rs Flow；#144 |
 | 保活 | 转换中的流 30 秒没字时发一次：Claude 发 ping，Responses 发 keepalive 事件，其余发注释行 | 已实测（假上游） | #148，src/forward/relay.rs |
 | 长时间无数据 | 超过渠道的流超时（默认 180 秒）就断开并报错 | 只读过代码 | src/forward/relay.rs |
-| 中途断流 | 用客户端格式的错误事件收尾，不补假的结束 | 只读过代码 | flow.rs Flow::fail |
+| 中途断流 | 用客户端格式的错误事件收尾，不补假的结束 | 已实测（假上游） | 压测 911717f：直通和转换各 20 次都收到错误事件；flow.rs Flow::fail |
+| 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
+| 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | 参数只发到一半就结束 | 当成失败，不让客户端执行半条命令 | 只读过代码 | #144，lib.rs |
 | 上游走 WebSocket | 请求超过 1 MiB 分片发，期间照常回心跳；空闲连接 50 分钟才关 | 已实测（假上游） | #147，src/forward/ws.rs |
 | WebSocket 只发新增内容 |  | 没做 | 另一条分支在做 |
@@ -86,6 +94,8 @@
 | 思考签名被拒 | 去掉历史思考在同一账号重试一次 | 已实测（假上游） | #147，src/routing/rules.rs |
 | DeepSeek 要求回传思考 | 补空块重试一次 | 已实测（假上游） | #148，src/routing/rules.rs |
 | 限流和额度用完 | 换账号或换渠道，并让出问题的账号冷却 | 只读过代码 | src/routing/rules.rs |
+| 上游回 429 | 换成客户端格式原样带回 | 已实测（假上游） | 压测 911717f（直通和转换各 20 次） |
+| 处理中的请求体超过 128 MiB | 回 429，请客户端稍后重试 | 已实测（假上游） | 压测 911717f |
 | 上游没回内容 | 开了空回复重试时换号；被审核拦下的不重发 | 已实测（假上游） | #145 |
 | 请求发出后断开 | 默认换路重发一次，可能让上游计两次费 | 只读过代码 | #145，设置 replay_unknown |
 | 上游非 2xx 的报错 | 换成客户端格式，认几种嵌套写法 | 已实测（假上游） | #144，src/routing/rules.rs message |
@@ -142,22 +152,24 @@
 
 ## 7. 速度
 
-复杂度（n 是正文或单个事件的长度）：
+复杂度（n 是正文或单个事件的长度）：请求转换时间 O(n)，一遍解析一遍写出；流式每个事件 O(事件长度)，写给 Responses 客户端时保留整份输出；工具配对 O(消息块数)。
 
-- 请求转换：时间 O(n)，一遍解析一遍写出。
-- 流式：每个事件 O(事件长度)。写给 Responses 客户端时要保留整份输出，空间 O(输出)。
-- 工具配对 O(消息块数)；缓存编号、引用去重 O(长度)。
+实测基线：提交 911717f，单线程，每格只跑 1 次，正文里引号和换行很密（转义多，偏慢的情况）。上游是本机假服务，流式回复带固定间隔，所以耗时是整条流的时间。格子里是“耗时中位数 ms / 每秒请求数”。
 
-实测（#147，便携版对本机假上游，测时机器上另有压测，CPU 约 19%，正文是纯文字消息；整个请求耗时中位数，9 次）：
+| 正文 | 并发 | 同协议直通 | 转换（Chat 到 Responses） |
+|---|---|---|---|
+| 2 KB | 1 | 2.9 / 341 | 6.6 / 149 |
+| 2 KB | 50 | 95 / 514 | 319 / 155 |
+| 2 KB | 200 | 419 / 479 | 1231 / 154 |
+| 200 KB | 1 | 6.7 / 149 | 25 / 40 |
+| 200 KB | 50 | 269 / 186 | 1129 / 42 |
+| 200 KB | 200 | 982 / 187 | 4780 / 42 |
+| 2 MB | 1（只有 1 个请求） | 43 | 191 |
+| 2 MB | 50 | 1751 / 28 | 2297 / 21 |
+| 2 MB | 200（200 个里 58 个成功，其余 429） | 2198 / 26 | 2424 / 24 |
 
-| 正文大小 | 转换 | 同协议直通 |
-|---|---|---|
-| 64 KiB | 3.3 ms | 1.4 ms |
-| 256 KiB | 9.0 ms | 3.7 ms |
-| 1 MiB | 36.9 ms | 9.5 ms |
-| 2 MB | 66.8 ms | 28.2 ms |
-
-正文超过 256 KiB 时转换不占住工作线程。工具很多的请求没测。#144 之后没重新测过速度。
+- 处理中的请求体总量上限 128 MiB，超过的请求回 429。
+- 并发 1000 时有连接被拒，同一台机器上不经网关也一样，这几格没列。
 
 ## 8. 和 AxonHub 比
 
@@ -188,3 +200,14 @@
 - 标“只读过代码”的各行只过了编译。
 - 除 DeepSeek 的直连确认外，转换路径没有逐项打真实上游。
 - Claude Code 的自动压缩请求头值没看到。
+
+## 10. 做法出处
+
+| 功能（位置） | 抄的源码 |
+|---|---|
+| `translate-respan`<br/>`plugins/translate`（自己实现，未用 respan） | [respan-gateway `src/lib.rs:19-27`](https://github.com/respanai/respan-gateway/blob/1bfda572988ff062ee9ffe11ce168514a0b6d48f/crates/formats/conversation-http/src/lib.rs#L19-L27)，依赖 |
+| `translate`：签名<br/>`plugins/translate/src/signature.rs` | [pansy `proto/mod.rs:134-201`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/mod.rs#L134-L201)，移植<br/>[Switchyard `responses/mod.rs:85-103`](https://github.com/NVIDIA-NeMo/Switchyard/blob/718e0ef1efcce6eeec84948c45bd72705d3bf3a0/crates/switchyard-translation/src/codecs/responses/mod.rs#L85-L103)，移植 |
+| `translate`：推理回传<br/>`plugins/translate/src/carry.rs` | [pansy `proto/chat.rs:317-319`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/chat.rs#L317-L319)，移植<br/>[CLIProxyAPI `claude/openai_claude_request.go:213-226`](https://github.com/router-for-me/CLIProxyAPI/blob/41c5a700726273757b3b754fea054f6ebc31e68d/internal/translator/openai/claude/openai_claude_request.go#L213-L226)，移植<br/>[CLIProxyAPI `claude/openai_claude_request.go:352-360`](https://github.com/router-for-me/CLIProxyAPI/blob/41c5a700726273757b3b754fea054f6ebc31e68d/internal/translator/openai/claude/openai_claude_request.go#L352-L360)，移植 |
+| `translate`：自定义工具<br/>`plugins/translate/src/custom_tools.rs` | [pansy `proto/responses.rs:78-101`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/responses.rs#L78-L101)，移植<br/>[pansy `proto/responses.rs:582-606`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/responses.rs#L582-L606)，移植 |
+| `translate`：缓存断点<br/>`plugins/translate/src/cache_marks.rs` | [CLIProxyAPI `executor/claude_executor_cloaking.go:5450-5530`](https://github.com/router-for-me/CLIProxyAPI/blob/41c5a700726273757b3b754fea054f6ebc31e68d/internal/runtime/executor/claude_executor_cloaking.go#L5450-L5530)，移植<br/>[axonhub `anthropic/ensure_cache_control.go:225-231`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/llm/transformer/anthropic/ensure_cache_control.go#L225-L231)，重写 |
+| `translate`：丢失报告<br/>`plugins/translate` | [Switchyard `src/util.rs:55-68`](https://github.com/NVIDIA-NeMo/Switchyard/blob/718e0ef1efcce6eeec84948c45bd72705d3bf3a0/crates/switchyard-translation/src/util.rs#L55-L68)，移植<br/>[Switchyard `src/diagnostic.rs`](https://github.com/NVIDIA-NeMo/Switchyard/blob/718e0ef1efcce6eeec84948c45bd72705d3bf3a0/crates/switchyard-translation/src/diagnostic.rs)，移植 |
