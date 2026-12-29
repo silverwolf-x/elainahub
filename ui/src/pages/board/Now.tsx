@@ -19,13 +19,12 @@ export function Now() {
   const tick = signal(0);
   const timer = setInterval(() => tick.update((n) => n + 1), 10_000);
   cleanup(() => clearInterval(timer));
-  /** 每分钟完成的 Token，最后一格是还没过完的这一分钟。O(SPAN)。 */
+  /** 每分钟完成的 Token。没过完的这一分钟不画，画上去总像在跌。O(SPAN)。 */
   const flow = computed(() => {
     tick();
     const last = Math.floor(Date.now() / MINUTE) * MINUTE;
-    const values = Array.from({ length: SPAN }, (_, i) => minutes().get(last - (SPAN - 1 - i) * MINUTE) ?? 0);
-    const spent = RECENT - 1 + (Date.now() - last) / MINUTE;
-    return { values, rate: values.slice(-RECENT).reduce((sum, one) => sum + one, 0) / spent, peak: Math.max(...values) };
+    const values = Array.from({ length: SPAN }, (_, i) => minutes().get(last - (SPAN - i) * MINUTE) ?? 0);
+    return { values, rate: values.slice(-RECENT).reduce((sum, one) => sum + one, 0) / RECENT, peak: Math.max(...values) };
   });
   const running = computed(() => [...flying().values()].filter((one) => !one.ended && !OWN.includes(one.row.origin)));
   /** 按模型归并，个数多的在前，一样多的先列跑得久的。 */
@@ -34,6 +33,8 @@ export function Now() {
     for (const { row, since } of running()) { const one = out.get(row.model); if (one) { one.n++; one.since = Math.min(one.since, since); } else out.set(row.model, { model: row.model, n: 1, since }); }
     return [...out.values()].sort((a, b) => b.n - a.n || a.since - b.since);
   });
+  /** 最多四行：正好四个就都列，再多列三个，剩下的写个数。 */
+  const listed = () => (models().length > 4 ? 3 : 4);
   const rate = () => T.parts("tokens", flow().rate);
   return (
     <Card class="grow">
@@ -59,7 +60,7 @@ export function Now() {
         </View>
         <If when={online() && models().length}>
           <View>
-            <Each of={models().slice(0, 3)} key={(one) => one.model}>
+            <Each of={models().slice(0, listed())} key={(one) => one.model}>
               {(one) => (
                 <Jump label={t("common.see_of", { name: one().model })} query={{ range: "today", model: one().model }} class="h-6 flex-row items-center gap-2">
                   <Brand plain name={modelBrand(one().model)} size="sm" /><Label size="xs" grow text={one().model} />
@@ -68,7 +69,7 @@ export function Now() {
                 </Jump>
               )}
             </Each>
-            <If when={models().length > 3}><Text class="text-xs text-muted-foreground">{t("board.more_models", { n: models().length - 3 })}</Text></If>
+            <If when={models().length > listed()}><Text class="text-xs text-muted-foreground">{t("board.more_models", { n: models().length - listed() })}</Text></If>
           </View>
         </If>
       </View>

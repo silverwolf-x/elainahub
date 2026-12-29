@@ -58,10 +58,10 @@ function See(props: { of: keyof ReturnType<typeof facts>; class?: string; childr
 }
 const Change = (props: { of: keyof ReturnType<typeof facts> }) => <Text class="text-xs tabular-nums text-muted-foreground">{facts()[props.of].change}</Text>;
 /** 名字、数、环比和旁边的小数字，三行。 */
-function Metric(props: { of: "count" | "ok" | "first"; children?: JSX.Element }) {
+function Metric(props: { of: "count" | "ok" | "first" | "cache"; children?: JSX.Element }) {
   const fact = () => facts()[props.of];
   return (
-    <See of={props.of} class="min-w-20 gap-0.5">
+    <See of={props.of} class="gap-0.5">
       <Text class="text-xs text-muted-foreground">{fact().name}</Text>
       <Text class={`text-xl font-semibold tabular-nums ${TEXT[fact().tone ?? "default"]}`}>{fact().text}<If when={fact().unit}><Text class="text-sm font-normal text-muted-foreground">{fact().unit}</Text></If></Text>
       <View class="h-4.5 flex-row items-center gap-2"><Change of={props.of} />{props.children}</View>
@@ -87,17 +87,21 @@ function Piece(props: { part: Part; class?: string; width?: number; children?: J
   );
 }
 function Mix() {
+  // 左右两栏、窗口又不宽时，四项一排放不下，排成两行两列。
+  const paired = () => windowSize().width >= 1100 && windowSize().width < 1400;
   return (
     <If when={parts().length} else={<Text class="text-xs text-muted-foreground">{t("common.no_requests_in_range")}</Text>}>
       <View class="gap-2">
         <View class="h-2.5 flex-row gap-0.5 overflow-hidden rounded-full">
           <Each of={parts()} key={(one) => one.key}>{(one) => <Piece part={one()} class={`h-full min-w-1 shrink ${GROW}`} width={one().share}><View class={`h-full w-full ${MIX[one().key]}`} /></Piece>}</Each>
         </View>
-        <View class="flex-row flex-wrap items-center gap-x-4 gap-y-0.5">
+        <View class="flex-row items-center justify-between gap-6">
+          <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-4 gap-y-0.5">
           <Each of={parts()} key={(one) => one.key}>
-            {(one) => <Piece part={one()} class="flex-row items-center gap-1.5 rounded-sm py-0.5"><View class={`size-2 rounded-sm ${MIX[one().key]}`} /><Text class="text-xs text-muted-foreground">{one().name}</Text><Text class="text-xs font-semibold tabular-nums text-foreground">{T.tokens(one().value)}</Text><Text class="text-xs tabular-nums text-muted-foreground">{shareOf(one())}</Text></Piece>}
+            {(one) => <Piece part={one()} class={`flex-row items-center gap-1.5 rounded-sm py-0.5 ${paired() ? "w-5/12" : ""}`}><View class={`size-2 rounded-sm ${MIX[one().key]}`} /><Text class="text-xs text-muted-foreground">{one().name}</Text><Text class="text-xs font-semibold tabular-nums text-foreground">{T.tokens(one().value)}</Text><Text class="text-xs tabular-nums text-muted-foreground">{shareOf(one())}</Text></Piece>}
           </Each>
-          <View class="ml-auto"><See of="cache" class="flex-row items-center gap-1.5"><Text class="text-xs text-muted-foreground">{facts().cache.name}</Text><Text class={`text-xs font-semibold tabular-nums ${TEXT[facts().cache.tone ?? "default"]}`}>{facts().cache.text + (facts().cache.unit ?? "")}</Text><Change of="cache" /></See></View>
+          </View>
+          <View class="shrink-0"><Metric of="cache" /></View>
         </View>
       </View>
     </If>

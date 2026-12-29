@@ -76,10 +76,10 @@ function Daily() {
           <Label size="xs" tone="muted" text={t("board.active_days", { n: year().active })} />
           <Label size="xs" tone="muted" text={t("board.streak", { n: year().streak })} />
           <If when={year().peak}>{(peak) => <Button size="sm" variant="ghost" text={t("board.peak", { value: show(valueOf(peak(), metric()), metric()), date: peak().label })} tip={t("common.see_requests")} onPress={() => openDay(peak().at)} />}</If>
-          <Legend />
+          <If when={!narrow()}><Legend /></If>
         </View>
       }>
-      <If when={narrow()}><View class="px-4 pt-3"><Label size="xs" tone="muted" text={t("board.year_note")} /></View></If>
+      <If when={narrow()}><View class="flex-row items-center justify-between gap-3 px-4 pt-3"><Label size="xs" tone="muted" text={t("board.year_note")} /><Legend /></View></If>
       <Heat weeks={narrow() ? 20 : 53} days={days()} by={metric()} onDay={openDay} />
     </Card>
   );
@@ -88,7 +88,7 @@ function Daily() {
 /** 第一次取数时先画出版式，数来了不跳。 */
 function Skeleton() {
   const block = (height: string) => <View class={`gap-3 rounded-lg border border-border bg-card p-4 ${height}`}><View class="h-4 w-24 rounded-sm bg-muted" /><View class="min-h-0 flex-1 rounded-md bg-muted" /></View>;
-  return <View accessibilityLabel={t("board.loading")} class="gap-3"><Pair left={block("h-50")} right={block("h-50")} /><Pair left={block("h-92")} right={block("h-92")} />{block("h-60")}</View>;
+  return <View accessibilityLabel={t("board.loading")} class="gap-3"><Pair left={block("h-59")} right={block("h-59")} /><Pair left={block("h-92")} right={block("h-92")} />{block("h-60")}</View>;
 }
 
 export function Board() {
@@ -110,9 +110,9 @@ export function Board() {
           <Stale />
           <Todo />
           <If when={phase() === "ready"} else={<Skeleton />}>
-            <If when={days().some((one) => one.requests)} else={<Pair left={<Card class="grow justify-center"><Empty icon="board" title={t("board.empty")} /></Card>} right={<><Now /><Quota /></>} />}>
+            <If when={days().some((one) => one.requests)} else={<Pair left={<Card class="grow"><View class="grow justify-center"><Empty icon="board" title={t("board.empty")} /></View></Card>} right={<><Now /><Quota /></>} />}>
               <Pair left={<Total />} right={<Now />} />
-              <Pair left={<Card title={t("board.trend")} icon="board" flush actions={<Segmented label={t("board.trend_metric")} value={metric()} options={METRICS} onChange={metric.set} />}><View class="h-81"><Trend /></View></Card>} right={<Quota />} />
+              <Pair left={<Card title={t("board.trend")} icon="board" flush actions={<Segmented label={t("board.trend_metric")} value={metric()} options={METRICS} onChange={metric.set} />}><View class={windowSize().width < 480 ? "h-100" : "h-81"}><Trend /></View></Card>} right={<Quota />} />
               <Rank />
               <PluginViews slot="overview" card stamp={totals().requests} />
               <Daily />

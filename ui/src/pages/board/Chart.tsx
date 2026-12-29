@@ -58,7 +58,8 @@ export function Trend() {
     const rest = all - list.reduce((sum, one) => sum + one.value, 0);
     return rest > all * 1e-9 ? [...list, { name: t("common.other"), at: REST, value: rest, share: rest / all }] : list;
   });
-  const columns = () => (windowSize().width < 760 ? 2 : 3);
+  // 名字要写得全：左右两栏时趋势卡窄，也只排两列。
+  const columns = () => { const { width } = windowSize(); return width < 480 ? 1 : width < 760 || (width >= 1100 && width < 1400) ? 2 : 3; };
   return (
     <If when={buckets().some((one) => valueOf(one, metric()) > 0)} else={<Empty icon="board" title={metric() === "cost" ? t("board.no_cost") : t("common.no_requests_in_range")} />}>
     <View class="min-h-0 flex-1 px-4 pb-3 pt-5">
@@ -116,7 +117,8 @@ export function Legend() {
 
 /** 一天一格，一列一周，周一在上，铺满给它的宽度。看板和托盘面板共用。 */
 export function Heat(props: { weeks: number; days: Bucket[]; by: Metric; onDay: (at: number) => void; class?: string }) {
-  const peak = () => Math.max(1e-9, ...props.days.map((one) => valueOf(one, props.by)));
+  /** 有用量的日子从少到多排好，四等分，一档一个深浅。按峰值的比例分的话，有一天特别多，其余就全是最浅的。O(天数 log 天数)。 */
+  const cuts = computed(() => { const used = props.days.map((one) => valueOf(one, props.by)).filter((value) => value > 0).sort((a, b) => a - b); return [0.25, 0.5, 0.75].map((part) => used[Math.floor(used.length * part)]); });
   const weeks = () => {
     const first = props.days[0];
     if (!first) return [];
@@ -125,7 +127,7 @@ export function Heat(props: { weeks: number; days: Bucket[]; by: Metric; onDay: 
     const out = Array.from({ length: Math.ceil(cells.length / 7) }, (_, i) => ({ id: i, list: Array.from({ length: 7 }, (_, d) => ({ d, cell: cells[i * 7 + d] ?? null })) }));
     return out.slice(-props.weeks);
   };
-  const shade = (one: Bucket) => SHADE[valueOf(one, props.by) > 0 ? Math.ceil((valueOf(one, props.by) / peak()) * 4) : 0];
+  const shade = (one: Bucket) => { const value = valueOf(one, props.by); return SHADE[value > 0 ? 1 + cuts().filter((cut) => value >= cut).length : 0]; };
   return (
     <View class={`flex-row gap-0.75 ${props.class ?? "p-4"}`}>
       <Each of={weeks()} key={(week) => week.id}>

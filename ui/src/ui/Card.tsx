@@ -15,7 +15,7 @@ export function Card(props: { title?: string; note?: string; icon?: IconName; ac
           {props.actions}
         </View>
       </If>
-      <View class={props.flush ? "min-h-0 flex-1" : "gap-3 p-4"}>{props.children}</View>
+      <View class={props.flush ? "min-h-0 flex-1" : "grow gap-3 p-4"}>{props.children}</View>
     </View>
   );
 }
