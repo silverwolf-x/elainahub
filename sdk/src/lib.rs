@@ -573,7 +573,7 @@ pub mod op {
     pub const REMOVE_HEADER: u32 = 7;
     /// outbound：把名为 a 的头设成 b。凭据头和逐跳头会被拒绝并计数。
     pub const SET_HEADER: u32 = 8;
-    /// convert：a 是要发给下一方的字节。
+    /// convert：a 是要发给下一方的字节。convert_open 中 n=1 表示插件给请求加了顶层自动缓存。
     pub const BYTES: u32 = 9;
     /// convert：a 是丢掉的字段路径。
     pub const LOSS: u32 = 10;

@@ -54,6 +54,8 @@ pub struct Seen<'a> {
     pub renewed: bool,
     /// 这个请求已经剥过一次加密推理。
     pub stripped: bool,
+    /// 这次发送的顶层缓存标记由转换插件添加，且还没去掉重试过。
+    pub auto_cache: bool,
     /// 客户端让原厂压缩这段对话。
     pub remote: bool,
     /// 剥过加密推理以后，对话里还有压缩密文。
@@ -127,9 +129,7 @@ pub static RULES: &[Rule] = rules! {
     };
     // 有的第三方 Claude 接口可能不认顶层 cache_control（自动缓存）。只认明说不认这个字段的报错。
     48 None         StripOnce   None, |f| {
-        !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.seen.status == 400
-            && f.text.contains("cache_control")
-            && f.says(&["extra inputs are not permitted", "unknown", "unrecognized", "unexpected", "not supported"])
+        f.seen.auto_cache && f.seen.op == operation::GENERATE && f.seen.status == 400 && f.rejects_auto_cache()
     };
     46 None         Candidate   None, |f| {
         f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
@@ -370,6 +370,30 @@ impl<'a> Facts<'a> {
                 self.says(&["compact", "压缩"])
                     && self.says(&["unsupported", "not support", "not available", "不支持"])
             }
+            _ => false,
+        }
+    }
+
+    // 只匹配完整字段报错，拒绝 tools[0].cache_control 等路径。时间 O(错误正文长度)，额外空间 O(JSON 深度)。
+    fn rejects_auto_cache(&self) -> bool {
+        if let Some(json) = &self.json
+            && ["param", "path", "loc"].iter().filter_map(|key| find(json, key)).any(|v| {
+                !v.is_null() && !matches!(v.as_str(), Some("cache_control" | "body.cache_control"))
+            })
+        {
+            return false;
+        }
+        let text = self.text.trim().trim_end_matches(['.', '!', ' ', '\'', '"', '`']);
+        let Some((before, after)) = text.split_once("cache_control") else { return false };
+        let before = before.trim_end_matches(['\'', '"', '`', ' ', ':']);
+        let after = after.trim_start_matches(['\'', '"', '`', ' ', ':']);
+        match before {
+            "" | "body." | "top-level" | "top level" => matches!(
+                after,
+                "extra inputs are not permitted" | "is not supported" | "not supported" | "is not allowed" | "unknown field"
+            ),
+            "unknown field" | "unrecognized field" | "unexpected field" | "unsupported field"
+            | "unknown parameter" | "unrecognized parameter" | "unknown top-level field" => after.is_empty(),
             _ => false,
         }
     }

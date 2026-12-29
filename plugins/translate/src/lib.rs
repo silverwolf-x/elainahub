@@ -387,6 +387,7 @@ impl Plugin for Translate {
         // 要在去掉断点之前看客户端标没标。`auto_cache` 怪癖是网关在上游拒绝这个字段后重试时加的。
         let auto = upstream == protocol::MESSAGES
             && client != protocol::MESSAGES
+            && settings.cache_marks
             && settings.auto_cache
             && context.quirk("auto_cache") != Some(false)
             && cache_marks::wants_auto(&mut request);
@@ -405,7 +406,7 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::write(&request, &mut context, &mut text),
             _ => chat::write(&request, &mut context, &mut text),
         }
-        out.bytes(text.as_bytes());
+        out.put(elaina_plugin::op::BYTES, u64::from(auto), text.as_str().into(), elaina_plugin::Str::NONE);
         let Context { model, vendor, mut losses, .. } = context;
         report(&mut losses, settings.loss_report, out);
         let seed = seed(view.request.id);

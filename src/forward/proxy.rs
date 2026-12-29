@@ -257,6 +257,7 @@ pub(crate) async fn forward(
         waited: false,
         stripped: None,
         uncached: false,
+        auto_cache: false,
         padded_for: None,
         sealed: false,
         rewritten: false,
@@ -422,6 +423,7 @@ enum Step {
 
 /// 这一次发不出去。
 enum Unsendable {
+    NoThinkingChange,
     Convert(Said),
     /// 插件出错又不能跳过。
     Refused(Said),
@@ -479,6 +481,8 @@ struct Flow<'a> {
     stripped: Option<Bytes>,
     /// 上游不认自动缓存的顶层字段，重试和之后的尝试都不写。
     uncached: bool,
+    /// 本次转换实际添加了自动缓存标记。
+    auto_cache: bool,
     /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
     padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
@@ -545,6 +549,7 @@ impl Flow<'_> {
     }
 
     async fn attempt(&mut self, pick: Pick, why: &'static str) -> Step {
+        self.auto_cache = false;
         let engine = self.engine;
         let app = &engine.app;
         let plugins = &self.snapshot.plugins;
@@ -624,6 +629,9 @@ impl Flow<'_> {
         self.collect = streams && !self.streaming();
         let (mut path, body, pipe) = match apart(self.upload.size() as usize, || self.outgoing_body(&channel, target, &model_sent, forced)) {
             Ok(prepared) => prepared,
+            Err(Unsendable::NoThinkingChange) => {
+                return self.end(outcome::ERROR, 47).err().unwrap_or(Step::Stop);
+            }
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
             }
@@ -868,7 +876,8 @@ impl Flow<'_> {
             kind: self.log.kind(),
             now_ms: now_ms(),
             renewed: self.renewed,
-            stripped: self.stripped.is_some() || self.uncached,
+            stripped: self.stripped.is_some() || self.padded_for.is_some(),
+            auto_cache: self.auto_cache && !self.uncached,
             remote: self.log.compacts() == Some(CompactKind::Remote),
             sealed: self.sealed,
         }
@@ -1298,11 +1307,9 @@ impl Flow<'_> {
             self.lost = Some((status, message));
             return Step::Same(pick, "attempt.compact");
         }
-        if decision.next == Next::StripOnce {
-            if !self.strip(decision.rule, pick.account.id) {
-                decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
-                self.log.this().rule = decision.rule;
-            }
+        if decision.next == Next::StripOnce && decision.rule != 48 && !self.strip(decision.rule, &pick) {
+            decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
+            self.log.this().rule = decision.rule;
         }
         if decision.rule == 46 {
             self.lost = Some((StatusCode::BAD_REQUEST, Said::new("attempt.sealed")));
@@ -1335,7 +1342,10 @@ impl Flow<'_> {
                 Step::Next
             }
             Next::RefreshOnce => Step::Same(self.renewed_pick(pick), "attempt.refresh"),
-            Next::StripOnce if decision.rule == 48 => Step::Same(pick, "attempt.auto_cache"),
+            Next::StripOnce if decision.rule == 48 => {
+                self.uncached = true;
+                Step::Same(pick, "attempt.auto_cache")
+            }
             Next::StripOnce => Step::Same(pick, "attempt.strip"),
             Next::SameOnce => {
                 self.unknown = true;
@@ -1357,24 +1367,21 @@ impl Flow<'_> {
         pick
     }
 
-    /// 按拒绝的原因改正文：R47 给历史回复补空的 thinking 块，R48 让转换时不开自动缓存，其余剥掉加密推理和 thinking 块。
-    /// 返回 false 表示没有可改的。
-    fn strip(&mut self, rule: u8, account: u32) -> bool {
-        if rule == 48 {
-            // 只有转换过来的请求才可能是我们加的字段。
-            self.uncached = self.protocol != Protocol::Messages;
-            return self.uncached;
+    /// R47 补空 thinking，跨协议时等转成 Messages 再补。R41 剥掉加密推理和 thinking。时间、空间 O(正文长度)。
+    fn strip(&mut self, rule: u8, pick: &Pick) -> bool {
+        if rule == 47 && self.protocol != Protocol::Messages {
+            self.padded_for = (pick.protocol == Protocol::Messages).then_some(pick.account.id);
+            return self.padded_for.is_some();
         }
-        self.padded_for = (rule == 47).then_some(account);
         let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
         let stripped = if rule == 47 {
-            // 转换过协议的请求，手里这份正文不是 Messages 的写法。
-            scan::with_thinking(&body).filter(|_| self.protocol == Protocol::Messages)
+            scan::with_thinking(&body)
         } else {
             scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body))
         };
         self.stripped = stripped.map(Bytes::from);
+        self.padded_for = (rule == 47 && self.stripped.is_some()).then_some(pick.account.id);
         self.stripped.is_some()
     }
 
@@ -1426,6 +1433,12 @@ impl Flow<'_> {
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };
                 match converter.open(&opening) {
                     Ok((mut body, conversion)) => {
+                        self.auto_cache = conversion.auto_cache && !same && target == Protocol::Messages;
+                        if !same && target == Protocol::Messages
+                            && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
+                        {
+                            body = scan::with_thinking(&body).ok_or(Unsendable::NoThinkingChange)?.into();
+                        }
                         let session = scan::session_header(&self.log.record().req.headers);
                         if let Some(fixed) = forced.and_then(|f| f.apply(&body, session)) {
                             body = fixed.into();
