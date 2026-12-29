@@ -106,6 +106,7 @@ fn many_requests_refresh_once_and_save_first() {
         id: 1,
         name: "codex".into(),
         enabled: true,
+        own_enabled: true,
         preset: String::new(),
         strategy: Strategy::default(),
         sticky: true,

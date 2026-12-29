@@ -145,6 +145,8 @@ pub(crate) struct App {
     importing: Mutex<Option<types::Importing>>,
     /// 刚列过密钥的站点会话，只留最近一个。
     looked: Mutex<Option<Looked>>,
+    /// 每个站点上次读到分组和倍率的时间，Unix 毫秒。只在内存里。
+    synced: Mutex<BTreeMap<u32, i64>>,
     /// 预热过几轮。
     warmed: AtomicU64,
     pub(crate) admin_token: String,
@@ -165,6 +167,10 @@ impl App {
 
     pub(crate) fn importing(&self) -> MutexGuard<'_, Option<types::Importing>> {
         self.importing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn synced(&self) -> MutexGuard<'_, BTreeMap<u32, i64>> {
+        self.synced.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn looked(&self) -> MutexGuard<'_, Option<Looked>> {
@@ -244,8 +250,8 @@ impl App {
         })
     }
 
-    /// 撤销删除：从最近一份还有它们的备份里放回渠道，有 `owner` 时是那个渠道的账号。
-    pub(crate) fn put_back(&self, owner: Option<u32>, ids: &BTreeSet<u32>) -> Result<(), EditError> {
+    /// 撤销删除：从最近一份还有它们的备份里放回渠道，有 `owner` 时是那个渠道的账号；`site` 是一起删掉的站点。
+    pub(crate) fn put_back(&self, owner: Option<u32>, ids: &BTreeSet<u32>, site: Option<u32>) -> Result<(), EditError> {
         let (backups, dropped) = block_in_place(|| {
             let file = self.file();
             let all = file.backups().map_err(|e| {
@@ -256,7 +262,7 @@ impl App {
         })?;
         self.update(None, |draft| {
             for text in &backups {
-                if draft.put_back((owner, ids), text, &dropped)? {
+                if draft.put_back((owner, ids), site, text, &dropped)? {
                     return Ok(());
                 }
             }
@@ -547,6 +553,7 @@ impl Gateway {
             checks: Mutex::default(),
             importing: Mutex::default(),
             looked: Mutex::default(),
+            synced: Mutex::default(),
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),

@@ -340,24 +340,30 @@ export interface Channel {
 }
 export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
 export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
-export interface ServerState { revision: number; presets: Preset[]; channels: Channel[]; clients: ClientKey[] }
+export interface ServerState { revision: number; presets: Preset[]; channels: Channel[]; sites: Site[]; clients: ClientKey[] }
 export const getState = () => call<ServerState>("GET", "state");
 
 // ---- 整站导入（new-api、sub2api）
 type SiteKind = "new_api" | "sub2api";
-export interface Site { id: number; kind: SiteKind; base_url: string; user: string; groups: Record<string, number>; /** 导过几把密钥。 */ keys: number }
+/** 一个站点就是页面上的一个渠道。groups 是分组名对渠道编号，ratios 里没有的是没读到倍率。粘贴密钥来的 kind 是空的，不能同步。synced_at_ms 在网关重启后是空的。 */
+export interface Site {
+  id: number; name: string; kind: SiteKind | null; base_url: string; user: string; enabled: boolean;
+  /** ratio 是倍率低的先用，manual 是用户自己排。 */
+  order: "ratio" | "manual";
+  groups: Record<string, number>; ratios: Record<string, number>; /** 导过几把密钥。 */ keys: number; can_sync: boolean; synced_at_ms: number | null;
+}
 /** 能导的一把密钥。id 是它在站点上的编号，粘贴来的是第几把。channel 是导进了哪个渠道。能用的也可能有 why：sub2api 没问到模型。 */
 export interface SiteKey { id: number; name: string; key_tail: string; group: string; platform: string; ratio: number | null; models: string[]; channel: number | null; usable: boolean; why: Said | null }
 /** 导过的给编号就行；user 空着时 secret 是访问令牌；keys 是粘贴的密钥，一行一把，可以写“密钥,名称”。 */
 export type SiteSource = { id: number } | { base_url: string; user: string; secret: string; user_id?: number } | { base_url: string; keys: string };
 export interface Importing { done: number; total: number; failed: number }
 export interface Skipped { name: string; why: Said }
-/** 同步停用了哪些：站点上没了的分组，和没了的密钥对应的账号。 */
-export interface Synced { groups: string[]; accounts: { channel: string; id: number; label: string }[] }
-export const listSites = () => call<{ items: Site[]; importing: Importing | null }>("GET", "sites");
+/** 同步停用了哪些：站点上没了的分组，和没了的密钥对应的账号；还有哪些分组的倍率变了，from 空着是以前没读到。 */
+export interface Synced { groups: string[]; accounts: { channel: string; id: number; label: string }[]; ratios: { group: string; from: number | null; to: number }[] }
+export const getImporting = async () => (await call<{ importing: Importing | null }>("GET", "sites")).importing;
 export const stopImport = () => call("POST", "sites/stop");
 /** keyless 是有几个分组没有密钥。粘贴来的不知道是哪种站点，kind 是空的。 */
-export const lookSite = (from: SiteSource) => call<{ kind: SiteKind | null; base_url: string; keys: SiteKey[]; keyless: number }>("POST", "sites/look", from);
+export const lookSite = (from: SiteSource) => call<{ kind: Site["kind"]; base_url: string; keys: SiteKey[]; keyless: number }>("POST", "sites/look", from);
 /** 登录来的用 tokens 说导哪几把，粘贴来的只交要导的那几行。几百把要好几分钟，最多等一小时。 */
 export const importSite = (from: SiteSource & { tokens?: number[] }) => call<{ id: number | null; channels: number[]; added: number; skipped: Skipped[] }>("POST", "sites/import", from, undefined, 3_600_000);
 export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`);

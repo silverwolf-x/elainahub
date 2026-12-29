@@ -1,5 +1,6 @@
-import { computed, signal, Text, View } from "nsh";
+import { computed, signal, Text, View, type ViewRef } from "nsh";
 import { Icon } from "./Icon";
+import { RING } from "./tokens";
 
 type Key = string | number;
 interface At { y: number; height: number }
@@ -14,12 +15,13 @@ export function createDrop(land: (from: Key, to: Key, after: boolean) => void) {
     drop: (id: Key, { value, y, height }: At & { value: unknown }) => { line.set(null); land(value as Key, id, y > height / 2); },
   };
 }
-/** 行首的拖动手柄。只有它是拖动源，行里的按钮和选字不受影响。 */
-export function Grip(props: { value: Key; label: string; preview: string }) {
+/** 行首的拖动手柄。只有它是拖动源，行里的按钮和选字不受影响。给了 onStep 就能用键盘选中，按上下键挪。 */
+export function Grip(props: { value: Key; label: string; preview: string; onStep?: (way: -1 | 1) => void; ref?: (view: ViewRef) => void }) {
   return (
-    <View dragValue={props.value} accessibilityLabel={props.label}
+    <View ref={(view: ViewRef) => props.ref?.(view)} dragValue={props.value} accessibilityLabel={props.label} focusable={!!props.onStep} captureKeys={props.onStep ? ["up", "down"] : "none"}
+      onKeyDown={({ key, modifiers }) => { if (!modifiers.alt && (key === "ArrowUp" || key === "ArrowDown")) props.onStep?.(key === "ArrowUp" ? -1 : 1); }}
       dragPreview={<View class="rounded-md bg-tip px-3 py-2 shadow-xl"><Text class="text-sm text-tip-foreground">{props.preview}</Text></View>}
-      class="h-8 w-4 shrink-0 cursor-grab items-center justify-center opacity-40 group-hover:opacity-100 data-dragging:opacity-20">
+      class={`h-8 w-4 shrink-0 cursor-grab items-center justify-center rounded-sm opacity-40 focus:opacity-100 group-hover:opacity-100 data-dragging:opacity-20 ${RING}`}>
       <Icon name="grip" tone="muted" />
     </View>
   );

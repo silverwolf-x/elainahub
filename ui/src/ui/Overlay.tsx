@@ -4,12 +4,15 @@ import { Dialog as BaseDialog, Sheet } from "nsh/base";
 import { Button, IconButton, type ButtonProps } from "./Button";
 import { useLayer } from "./Toast";
 
-function Head(props: { title: string; note?: string; onClose: () => void }) {
+const Close = (props: { onClose: () => void }) => <IconButton icon="close" label={t("common.close")} size="md" onPress={props.onClose} />;
+
+/** 打开时焦点给里面第一个能聚焦的控件，所以对话框的关闭按钮画在最后（closeLast），这里只给它留位置。 */
+function Head(props: { title: string; note?: string; onClose: () => void; closeLast?: boolean }) {
   return (
-    <View class="min-h-13 flex-row items-center gap-2 border-b border-line py-2 pl-5 pr-3">
+    <View class={`min-h-13 flex-row items-center gap-2 border-b border-line py-2 pl-5 ${props.closeLast ? "pr-13" : "pr-3"}`}>
       <Text role="header" accessibilityLevel={2} class="truncate min-w-0 shrink text-base font-semibold text-popover-foreground">{props.title}</Text>
       <Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{props.note ?? ""}</Text>
-      <IconButton icon="close" label={t("common.close")} size="md" onPress={props.onClose} />
+      <If when={!props.closeLast}><Close onClose={props.onClose} /></If>
     </View>
   );
 }
@@ -22,9 +25,10 @@ export function Dialog(props: PanelProps) {
   return (
     <BaseDialog open={props.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }} accessibilityLabel={props.title} backdropClass="bg-scrim"
       class="m-auto max-h-[90%] w-130 max-w-[94%] overflow-hidden rounded-xl border border-border bg-popover shadow-2xl">
-      <Head title={props.title} note={props.note} onClose={props.onClose} />
+      <Head closeLast title={props.title} note={props.note} onClose={props.onClose} />
       <Scroll class="min-h-0 shrink" contentClass="gap-3.5 px-5 py-4">{props.children}</Scroll>
       <If when={props.footer}><View class="flex-row justify-end gap-2 border-t border-line px-5 py-3">{props.footer}</View></If>
+      <View class="absolute right-3 top-2.5"><Close onClose={props.onClose} /></View>
       <Toasts />
     </BaseDialog>
   );

@@ -169,6 +169,7 @@ pub struct RequestView {
 pub struct ChannelView {
     pub id: u32,
     pub name: String,
+    /// 渠道自己的开关。所在站点关着时，它开着也不参与选路。
     pub enabled: bool,
     pub strategy: Strategy,
     pub sticky: bool,

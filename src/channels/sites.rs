@@ -63,6 +63,8 @@ pub(crate) struct Site {
     base: String,
     pub(crate) kind: SiteKind,
     headers: HeaderMap,
+    /// 登录换来的会话令牌，或者用户给的访问令牌。给报错打码用。
+    pub(crate) session: String,
 }
 
 /// 列密钥时登录好的会话，留给紧接着的导入用。只放内存，不写日志，也不返回给页面。
@@ -171,7 +173,7 @@ pub(crate) async fn connect(
     if let Some(id) = user_id.filter(|_| kind == SiteKind::NewApi) {
         headers.insert("new-api-user", HeaderValue::from(id));
     }
-    Ok(Site { client, base: base.to_owned(), kind, headers })
+    Ok(Site { client, base: base.to_owned(), kind, headers, session: token })
 }
 
 impl Site {

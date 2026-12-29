@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use crate::App;
 use crate::accounts::{MASK, masked};
-use crate::config::{self, Config, EditError, Role};
+use crate::config::{self, Config, EditError, Role, SiteOrder};
 use crate::forward::upstream::unmask_proxy;
 use crate::said::Said;
 use crate::server::{Body, json_reply};
@@ -287,7 +287,10 @@ fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
             unmask(&draft.now, &parts, &mut value)?;
             draft.set_path(&path, &value)
         })?;
-        draft.follow_address()
+        draft.follow_address()?;
+        // 原来手动排的站点里，刚改成按倍率排的现在排好；还是手动的不会动。
+        let manual: Vec<u32> = draft.now.sites.iter().filter(|s| s.order == SiteOrder::Manual).map(|s| s.id).collect();
+        manual.into_iter().try_for_each(|site| draft.arrange(site, &[]))
     })?;
     app.warm();
     let now = app.config();
@@ -299,15 +302,16 @@ fn backups(app: &App) -> Outcome {
     Ok(json!({ "items": all }))
 }
 
-/// 撤销删除。`channel` 空着时 `ids` 是渠道，否则是这个渠道的账号。
+/// 撤销删除。`channel` 空着时 `ids` 是渠道，否则是这个渠道的账号。删的是站点时 `site` 是它，`ids` 是它的渠道。
 #[derive(Deserialize)]
 struct Undelete {
     channel: Option<u32>,
     ids: BTreeSet<u32>,
+    site: Option<u32>,
 }
 
 fn undelete(app: &Arc<App>, back: Undelete) -> Outcome {
-    app.put_back(back.channel, &back.ids)?;
+    app.put_back(back.channel, &back.ids, back.site)?;
     app.warm();
     Ok(json!({ "revision": app.config().revision }))
 }

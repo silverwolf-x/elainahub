@@ -3,7 +3,7 @@ import { t } from "nsh/i18n";
 import { Button, Confirm, Dialog, Drawer, Field, Label, Segmented, TextField } from "../../ui";
 import { Form } from "./Form";
 import { ACCOUNT, accountTarget, CHANNEL, channelTarget, type Setting, type Target } from "./settings";
-import { accountById, byId, type Edit, save } from "./state";
+import { accountById, byId, type Edit, save, tally } from "./state";
 import { counted, staged } from "./submit";
 
 /** ids 是打开时勾着的。开着的时候筛选结果变了也不换目标，删掉的才去掉。 */
@@ -19,7 +19,7 @@ function part<T>(settings: Setting<T>[], targets: () => Target<T>[], tab: () => 
 type Part = ReturnType<typeof part>;
 
 /** 一次改多个：几页各攒各的，点应用合成一次请求。 */
-function Panel(props: { open: boolean; title: string; parts: Part[]; onClose: () => void }) {
+function Panel(props: { open: boolean; title: string; note?: string; parts: Part[]; onClose: () => void }) {
   const at = signal(0);
   const asking = signal(false);
   const saving = signal(false);
@@ -37,7 +37,7 @@ function Panel(props: { open: boolean; title: string; parts: Part[]; onClose: ()
   };
   return (
     <>
-      <Drawer open={props.open} ask={size() > 0} onClose={leave} title={props.title} note={t("channels.batch_note")}
+      <Drawer open={props.open} ask={size() > 0} onClose={leave} title={props.title} note={props.note ?? t("channels.batch_note")}
         footer={<><Button text={t("common.cancel")} onPress={leave} /><Button variant="primary" text={edits().length ? t("channels.apply_to", { what: counted(edits()) }) : t("channels.apply")} busy={saving()} disabled={!edits().length || props.parts.some((one) => one.changes.wrong())} onPress={() => void apply()} /></>}>
         <If when={parts().length > 1}><Segmented label={t("nav.settings")} value={String(page())} options={parts().map((one, i) => ({ value: String(i), text: one.tab() }))} onChange={(value) => at.set(Number(value))} /></If>
         <Each of={parts().slice(page(), page() + 1)}>{(one) => <View class="gap-3">{one().form()}</View>}</Each>
@@ -47,11 +47,12 @@ function Panel(props: { open: boolean; title: string; parts: Part[]; onClose: ()
   );
 }
 
-export function ChannelsDrawer(props: Props) {
+/** 在站点详情里打开时传 site：改的是这一个渠道的全部分组。 */
+export function ChannelsDrawer(props: Props & { site?: string }) {
   const rows = computed(() => channelsOf(props.ids));
   const accounts = computed(() => rows().flatMap((row) => row.accounts.map((one) => accountTarget(row.id, one))));
   const parts = [part(CHANNEL, computed(() => rows().map(channelTarget)), () => t("channels.how")), part(ACCOUNT, accounts, () => t("channels.how_accounts", { n: accounts().length }))];
-  return <Panel open={props.open && rows().length > 0} title={t("channels.channels_n", { n: rows().length })} parts={parts} onClose={props.onClose} />;
+  return <Panel open={props.open && rows().length > 0} title={props.site ?? tally(rows().map((row) => row.id))} note={props.site === undefined ? undefined : t("channels.site_batch_note", { n: rows().length })} parts={parts} onClose={props.onClose} />;
 }
 export function AccountsDrawer(props: Props) {
   const targets = computed(() => props.ids.flatMap((id) => { const found = accountById().get(id); return found ? [accountTarget(found.channel.id, found.account)] : []; }));
@@ -71,7 +72,7 @@ export function AliasDialog(props: Props) {
   const close = () => { from.set(""); to.set(""); props.onClose(); };
   const apply = async () => { if (ready() && (await store(rows().map((one) => ({ channel: one.id, name: "aliases", value: { ...one.aliases, [name()]: model() } }))))) close(); };
   return (
-    <Dialog open={props.open} onClose={close} title={t("channels.add_alias")} note={t("channels.channels_n", { n: props.ids.length })} footer={<><Button text={t("common.cancel")} onPress={close} /><Button variant="primary" text={t("common.add")} disabled={!ready()} onPress={() => void apply()} /></>}>
+    <Dialog open={props.open} onClose={close} title={t("channels.add_alias")} note={tally(props.ids)} footer={<><Button text={t("common.cancel")} onPress={close} /><Button variant="primary" text={t("common.add")} disabled={!ready()} onPress={() => void apply()} /></>}>
       <Field label={t("channels.alias_from")}><TextField mono label={t("channels.alias_from")} value={from()} onChange={from.set} onSubmit={() => void apply()} /></Field>
       <Field label={t("channels.alias_to")}><TextField mono label={t("channels.alias_to")} value={to()} onChange={to.set} onSubmit={() => void apply()} /></Field>
       <If when={covered()}>{(n) => <Label wrap tone="yellow" text={t("channels.alias_covers", { n: n() })} />}</If>

@@ -45,6 +45,8 @@ export interface TextFieldProps {
   clearable?: boolean;
   onSubmit?: () => void;
   onBlur?: () => void;
+  /** 拿到焦点时全选，给改名这种大多整个重打的。 */
+  selectOnFocus?: boolean;
   ref?: (input: InputRef) => void;
   class?: string;
 }
@@ -57,6 +59,7 @@ export function TextField(props: TextFieldProps) {
       <Input
         ref={(input: InputRef) => props.ref?.(input)}
         value={props.value}
+        selectTextOnFocus={props.selectOnFocus}
         onChange={({ value }) => props.onChange(value)}
         onSubmit={() => props.onSubmit?.()}
         onBlur={() => props.onBlur?.()}

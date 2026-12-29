@@ -1,14 +1,16 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { type Account, call, type Channel, configureServer, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type UsageRow, usageSince, type Verdict, why } from "../../api";
+import { type Account, call, type Channel, configureServer, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type Site, type UsageRow, usageSince, type Verdict, why } from "../../api";
 import { paced } from "../../pace";
 import { route } from "../../shell/routes";
 import { midnight } from "../../span";
+import { list } from "../../text";
 import { complain, toast } from "../../ui";
 
 /** 服务器给的全部渠道，先后就是选路的先后。 */
 const all = signal<Channel[]>([]);
-/** 删了还能撤销的：渠道是 c3，账号是 a5。 */
+const allSites = signal<Site[]>([]);
+/** 删了还能撤销的：渠道是 c3，账号是 a5，站点是 s7。 */
 const leaving = signal<ReadonlySet<string>>(new Set());
 /** 页面看到的渠道，不含正要删的。 */
 export const channels = computed(() => {
@@ -19,6 +21,41 @@ export const channels = computed(() => {
 /** 按编号取。每行只看自己那一个，别的渠道变了不用重画。 */
 export const byId = computed(() => new Map(channels().map((one) => [one.id, one])));
 export const accountById = computed(() => new Map(channels().flatMap((channel) => channel.accounts.map((account) => [account.id, { channel, account }]))));
+
+// ---- 站点是页面上的一个渠道，它的分组在选路里各是一个渠道
+export const sites = computed(() => allSites().filter((one) => !leaving().has(`s${one.id}`)));
+export interface Group { site: Site; name: string; ratio: number | null }
+/** 渠道编号对它是哪个站点的哪个分组。不是从站点导入的没有。O(分组数)。 */
+export const groupOf = computed(() => new Map(sites().flatMap((site) => Object.entries(site.groups).map(([name, id]): [number, Group] => [id, { site, name, ratio: site.ratios[name] ?? null }]))));
+const bySite = computed(() => groupBy(channels().filter((one) => groupOf().has(one.id)), (one) => groupOf().get(one.id)!.site.id));
+/** 一个站点的全部分组，照使用的先后。 */
+export const groupsIn = (site: number) => bySite().get(site) ?? [];
+/** 分组只叫分组名，站点名另外写。 */
+export const nameOf = (one: Channel) => groupOf().get(one.id)?.name ?? one.name;
+/** 总顺序里挨着、属于同一个站点的一段；不是站点的渠道自己一段。from 从 0 数，main 是这个站点分组最多的那段。 */
+export interface Seg { site?: Site; from: number; list: Channel[]; main: boolean }
+/** 把总顺序收成一段一段，列表和详情都用它。还没有分组的站点放在最后。O(渠道数)。 */
+export const segs = computed(() => {
+  const out: Seg[] = [];
+  const most = new Map<number, Seg>();
+  channels().forEach((channel, from) => {
+    const site = groupOf().get(channel.id)?.site;
+    const last = out.at(-1);
+    if (site && last?.site?.id === site.id) last.list.push(channel);
+    else out.push({ site, from, list: [channel], main: !site });
+  });
+  for (const one of out) if (one.site && one.list.length > (most.get(one.site.id)?.list.length ?? 0)) most.set(one.site.id, one);
+  for (const one of most.values()) one.main = true;
+  for (const site of sites()) if (!most.has(site.id)) out.push({ site, from: channels().length, list: [], main: true });
+  return out;
+});
+/** 这些里有几个渠道、几个分组。sites 是另外算上的整个站点。 */
+export function tally(ids: readonly number[], sites = 0) {
+  const groups = ids.filter((id) => groupOf().has(id)).length;
+  const others = ids.length - groups + sites;
+  return list([others ? t("channels.channels_n", { n: others }) : "", groups ? t("channels.site_groups_n", { n: groups }) : ""].filter(Boolean));
+}
+
 export const presets = signal<Preset[]>([]);
 export const phase = signal<"loading" | "ready" | "failed">("loading");
 export const problem = signal("");
@@ -38,7 +75,8 @@ const same = (a: unknown, b: unknown): boolean => {
   return keys.length === Object.keys(b).length && keys.every((key) => same(a[key as never], b[key as never]));
 };
 /** 整份读回来时，没变的渠道和账号留用原来的，对应的行就不重画。O(字段数)。 */
-function settle(next: Channel[]) {
+function settle(next: Channel[], sites: Site[]) {
+  if (!same(allSites(), sites)) allSites.set(sites);
   const old = new Map(all().map((one) => [one.id, one]));
   all.set(next.map((one) => {
     const before = old.get(one.id);
@@ -57,7 +95,7 @@ async function read() {
     const got = await getState();
     revision = got.revision;
     if (saving) { stale = true; return; }
-    batch(() => { settle(got.channels); presets.set(got.presets); phase.set("ready"); });
+    batch(() => { settle(got.channels, got.sites); presets.set(got.presets); phase.set("ready"); });
   } catch (error) {
     if (phase() === "ready") return console.warn("channels", error); // 手上的还能看，断线另有提示
     batch(() => { phase.set("failed"); problem.set(why(error)); });
@@ -73,20 +111,18 @@ export function load(): Promise<void> {
 
 // ---- 今天的用量和最近的成败
 export const today = signal<{ channel: Map<string, UsageRow>; account: Map<string, UsageRow> }>({ channel: new Map(), account: new Map() });
-const recents = signal<Map<number, boolean[]>>(new Map());
+/** 最近的请求是哪个渠道的、成没成，新的在前。 */
+const trail = signal<{ id: number; ok: boolean }[]>([]);
 const index = (rows: UsageRow[]) => new Map(rows.map((row) => [row.key, row]));
 /** 一个账号时网关记得最近几次；多个账号的先后只有请求记录里有。 */
-export const recentOf = (channel: Channel) => (channel.accounts.length === 1 ? channel.accounts[0].recent : recents().get(channel.id) ?? []);
+export const recentOf = (channel: Channel) => (channel.accounts.length === 1 ? channel.accounts[0].recent : recentIn(new Set([channel.id])));
+/** 几个渠道合起来最近十二次，旧的在前。O(300)。 */
+export const recentIn = (ids: ReadonlySet<number>) => trail().filter((one) => ids.has(one.id)).slice(0, 12).map((one) => one.ok).reverse();
 export async function loadToday() {
   const from = midnight();
   try {
     const [channel, account, rows] = await Promise.all([usageSince("upstream", from), usageSince("account", from), listRequests({ limit: 300 })]);
-    const seen = new Map<number, boolean[]>();
-    for (const row of rows) {
-      const list = seen.get(row.channel_id) ?? [];
-      if (list.length < 12 && row.result !== "canceled") seen.set(row.channel_id, [row.result === "ok", ...list]);
-    }
-    batch(() => { today.set({ channel: index(channel), account: index(account) }); recents.set(seen); });
+    batch(() => { today.set({ channel: index(channel), account: index(account) }); trail.set(rows.filter((row) => row.result !== "canceled").map((row) => ({ id: row.channel_id, ok: row.result === "ok" }))); });
   } catch (error) {
     toast({ text: t("channels.today_failed", { why: why(error) }), tone: "red" });
   }
@@ -184,24 +220,51 @@ export async function save(edits: Edit[], text: string, undoable = true) {
   if (done && edits.some(follows)) await load();
   return done;
 }
-/** 渠道的先后就是配置里的先后，上面的先用。O(n log n)。 */
-export function arrange(ids: readonly number[], text: string, undoable = true) {
+/** 改站点自己的字段，只改眼前的。 */
+const patchSite = (id: number, fields: Partial<Site>) => allSites.update((list) => list.map((one) => (one.id === id ? { ...one, ...fields } : one)));
+type Orders = ReadonlyMap<number, Site["order"]>;
+/** 渠道的先后就是配置里的先后，上面的先用。orders 是同一次里要改排法的站点。O(n log n)。 */
+export function arrange(ids: readonly number[], text: string, orders: Orders = new Map(), undoable = true) {
   const old = all().map((one) => one.id);
-  if (ids.length === old.length && ids.every((id, i) => id === old[i])) return;
-  const sort = (order: readonly number[]) => { const at = new Map(order.map((id, i) => [id, i])); all.update((list) => list.slice().sort((a, b) => (at.get(a.id) ?? 1e9) - (at.get(b.id) ?? 1e9))); };
-  sort(ids);
-  void commit({ upstream: all().map((one) => one.id) }, text, () => sort(old), undoable ? () => arrange(old, t("common.undone"), false) : undefined);
+  const had = allSites().filter((one) => orders.has(one.id));
+  const before: Orders = new Map(had.map((one) => [one.id, one.order]));
+  const show = (order: readonly number[], how: Orders) => batch(() => {
+    const at = new Map(order.map((id, i) => [id, i]));
+    all.update((list) => list.slice().sort((a, b) => (at.get(a.id) ?? 1e9) - (at.get(b.id) ?? 1e9)));
+    for (const one of had) patchSite(one.id, { order: how.get(one.id)! });
+  });
+  show(ids, orders);
+  const set = { upstream: all().map((one) => one.id), ...Object.fromEntries(had.map((one) => [pointer("site", String(one.id), "order"), orders.get(one.id)])) };
+  void commit(set, text, () => show(old, before), undoable ? () => arrange(old, t("common.undone"), before, false) : undefined);
+}
+/** 改成倍率低的先用，新的先后由网关排。撤销时旧的先后和排法一起写回。 */
+export async function byRatio(site: Site) {
+  const old = all().map((one) => one.id);
+  const back: Orders = new Map([[site.id, site.order]]);
+  patchSite(site.id, { order: "ratio" });
+  const done = await commit({ [pointer("site", String(site.id), "order")]: "ratio" }, t("channels.order_ratio_done"), () => patchSite(site.id, { order: back.get(site.id)! }), () => arrange(old, t("common.undone"), back, false));
+  if (done) await load();
+}
+/** 改站点的名字或开关。名字写 null 是恢复成主机名。 */
+export async function saveSite<K extends "name" | "enabled">(site: Site, name: K, value: Site[K] | null, text: string, undoable = true) {
+  const old = (allSites().find((one) => one.id === site.id) ?? site)[name];
+  if (value !== null) patchSite(site.id, { [name]: value });
+  const done = await commit({ [pointer("site", String(site.id), name)]: value }, text, () => patchSite(site.id, { [name]: old }), undoable ? () => void saveSite(site, name, old, t("common.undone"), false) : undefined);
+  if (done && value === null) await load();
 }
 
 // ---- 删除：马上真删，撤销时网关从备份里原样放回，先后、密钥和探测结果都还在
-function remove(channel: number | undefined, ids: number[], text: string) {
-  const set = Object.fromEntries(ids.map((id) => [channel === undefined ? pointer("upstream", String(id)) : pointer("upstream", String(channel), "account", String(id)), null]));
-  const keys = ids.map((id) => `${channel === undefined ? "c" : "a"}${id}`);
+function remove(channel: number | undefined, ids: number[], text: string, gone: Site[] = []) {
+  // 删站点时网关连它的分组一起删。
+  const under = new Set(gone.flatMap((one) => Object.values(one.groups)));
+  const paths = [...gone.map((one) => pointer("site", String(one.id))), ...ids.filter((id) => !under.has(id)).map((id) => (channel === undefined ? pointer("upstream", String(id)) : pointer("upstream", String(channel), "account", String(id))))];
+  const set = Object.fromEntries(paths.map((path) => [path, null]));
+  const keys = [...ids.map((id) => `${channel === undefined ? "c" : "a"}${id}`), ...gone.map((one) => `s${one.id}`)];
   const back = () => leaving.update((old) => { const next = new Set(old); keys.forEach((key) => next.delete(key)); return next; });
   leaving.update((old) => new Set([...old, ...keys]));
   const undo = async () => {
     try {
-      await call("POST", "config/undelete", { channel, ids });
+      await call("POST", "config/undelete", { channel, ids, site: gone[0]?.id });
       await load();
       toast(t("common.undone"));
     } catch (error) {
@@ -213,7 +276,14 @@ function remove(channel: number | undefined, ids: number[], text: string) {
 }
 /** 刚建好又不要的渠道，马上删。 */
 export const discard = (id: number) => commit({ [pointer("upstream", String(id))]: null }, "", () => {});
-export const removeChannels = (list: Channel[]) => remove(undefined, list.map((one) => one.id), list.length === 1 ? t("channels.deleted", { name: list[0].name }) : t("channels.deleted_n", { n: list.length }));
+/** gone 是整个删掉的站点，它们的分组也在 list 里。 */
+export function removeChannels(list: Channel[], gone: Site[] = []) {
+  const under = new Set(gone.flatMap((one) => Object.values(one.groups)));
+  const rest = list.filter((one) => !under.has(one.id));
+  const text = rest.length + gone.length > 1 ? t("channels.deleted", { name: tally(rest.map((one) => one.id), gone.length) })
+    : rest.length ? t("channels.deleted", { name: nameOf(rest[0]) }) : t("channels.site_deleted", { name: gone[0].name, n: list.length });
+  remove(undefined, list.map((one) => one.id), text, gone);
+}
 export const removeAccounts = (channel: number, list: { id: number; name: string }[]) => remove(channel, list.map((one) => one.id), list.length === 1 ? t("channels.deleted", { name: list[0].name }) : t("channels.deleted_accounts", { n: list.length }));
 
 // ---- 每个账号最近一次指纹测试的结论，存在 model-fingerprint 插件里
