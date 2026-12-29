@@ -363,11 +363,12 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         o.list("input", |l| {
             // `json_object` 要求 input 里出现 json 字样，`instructions` 不算。提醒放最前面，每一轮的前缀才一样。
-            let texts = || request.messages.iter().flat_map(|m| &m.parts).filter_map(|p| match p {
+            let asked = request.messages.iter().filter(|m| !matches!(m.role, Role::Assistant));
+            let mut texts = asked.flat_map(|m| &m.parts).filter_map(|p| match p {
                 Part::Text(block) => Some(&block.text),
                 _ => None,
             });
-            if matches!(request.format, Some(Format::Json)) && !texts().any(|t| t.contains("json")) {
+            if matches!(request.format, Some(Format::Json)) && !texts.any(|t| t.contains("json")) {
                 l.object(|o| {
                     o.str("type", "message");
                     o.str("role", "developer");
