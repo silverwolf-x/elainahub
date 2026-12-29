@@ -72,6 +72,7 @@ model_unnamed = "This client key is limited to certain models, but the request n
 model_field = "The request has no model field"
 model_off = "The model %{model} is disabled"
 model_unserved = "No channel offers the model %{model}"
+model_channels_off = "Every channel that offers the model %{model} is turned off"
 client_login_needed = "This channel uses the client credential. Sign in on the client first"
 no_account = "No account is available"
 no_account_why = "No account is available: %{reasons}"

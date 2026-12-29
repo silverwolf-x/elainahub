@@ -72,6 +72,7 @@ model_unnamed = "该客户端密钥限定了可用模型，请求中必须指定
 model_field = "请求缺少 model 字段"
 model_off = "模型 %{model} 已禁用"
 model_unserved = "没有渠道提供模型 %{model}"
+model_channels_off = "提供模型 %{model} 的渠道都关着"
 client_login_needed = "该渠道使用客户端凭据，请先在客户端登录"
 no_account = "没有可用的账号"
 no_account_why = "没有可用的账号：%{reasons}"
