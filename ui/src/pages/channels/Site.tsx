@@ -65,9 +65,7 @@ function changed(got: Synced) {
     done.length ? done.join("\n") : t("channels.site_same"),
     got.kept.length && t("channels.site_kept", { names: T.list(got.kept) }),
     got.keyless.length && t("channels.site_keyless_named", { names: T.list(got.keyless) }),
-    got.skipped.length && t("channels.site_left", { n: got.skipped.length, why: reasons(got.skipped).map((one) => one[0]).join(" ") }),
-    got.unimported && t("channels.site_unimported", { n: got.unimported }),
-  ].filter(Boolean).join("\n");
+    got.skipped.length && t("channels.site_left", { n: got.skipped.length, why: reasons(got.skipped).map((one) => one[0]).join(" ") }),  ].filter(Boolean).join("\n");
 }
 
 /** 一行一把，重复的只留第一把。交给网关的就是这几行，它回的编号是第几行。O(字数)。 */
@@ -123,10 +121,7 @@ const bring = () => run("siteImport", async () => {
 export const sync = (id: number) => run(`site${id}`, async () => {
   const got = await syncSite(id);
   await load();
-  const site = sites().find((one) => one.id === id);
-  // 有没导入的密钥时，直接给打开“选择 API 密钥”的按钮。
-  const action = got.unimported && site ? { text: t("channels.site_pick"), onPress: () => pick(site) } : undefined;
-  toast({ text: changed(got), tone: got.skipped.length ? "red" : "default", action });
+  toast({ text: changed(got), tone: got.skipped.length ? "red" : "default" });
 });
 
 /** 从粘贴来的站点点“添加分组”时，先填好的地址。 */

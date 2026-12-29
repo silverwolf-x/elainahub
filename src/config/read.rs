@@ -502,7 +502,7 @@ fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
         groups: ids("groups")?,
         ratios,
         keys: ids("keys")?,
-        skipped: numbers("skipped")?,
+        skipped: numbers("skipped")?.unwrap_or_default(),
         stopped,
     })
 }

@@ -493,7 +493,7 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
         pot.channel = had.as_ref().and_then(|site| site.groups.get(&pot.group)).copied();
     }
     // 列出来给用户看过、这次没选的记下来，同步不替用户加回来。
-    let mut unwanted = had.and_then(|site| site.skipped).unwrap_or_default();
+    let mut unwanted = had.map(|site| site.skipped).unwrap_or_default();
     unwanted.extend(all.iter().filter(|id| !ask.tokens.contains(id)));
     unwanted.retain(|id| !ask.tokens.contains(id));
     save(&app, &login.base, pots, Some((&login, kind, &groups[..], unwanted)), skipped)
@@ -785,14 +785,14 @@ pub(super) async fn sync(app: Arc<App>, id: u32) -> Outcome {
     let config = app.config();
     let entry = config.sites.iter().find(|s| s.id == id).ok_or_else(|| Failure::missing("error.site_missing"))?;
     let stored = stored(&app, &config, &login.base);
-    let unlinked = tokens.iter().filter(|t| {
-        t.live && !entry.keys.contains_key(&t.id.to_string()) && !stored.iter().any(|(key, _)| t.is(key))
+    // 要加的：启用着、本地没有、用户没说过不要的。
+    let fresh = tokens.iter().filter(|t| {
+        t.live
+            && !entry.skipped.contains(&t.id)
+            && !entry.keys.contains_key(&t.id.to_string())
+            && !stored.iter().any(|(key, _)| t.is(key))
     });
-    // 没有“不要哪些”的记录时不知道哪些是用户故意不选的，只说有几个。
-    let (fresh, unimported): (Vec<Token>, usize) = match &entry.skipped {
-        Some(skipped) => (unlinked.filter(|t| !skipped.contains(&t.id)).cloned().collect(), 0),
-        None => (Vec::new(), unlinked.count()),
-    };
+    let fresh: Vec<Token> = fresh.cloned().collect();
     busy.set(|now| now.total = fresh.len());
     let (keys, whole) = read_keys(&site, &fresh, &busy).await?;
     let mut skipped: Skipped = Vec::new();
@@ -814,7 +814,6 @@ pub(super) async fn sync(app: Arc<App>, id: u32) -> Outcome {
         .collect();
     let mut report = report;
     report["keyless"] = json!(keyless);
-    report["unimported"] = json!(unimported);
     report["skipped"] = json!(unsaid(skipped));
     Ok(report)
 }

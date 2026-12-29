@@ -354,6 +354,9 @@ impl Draft {
                 .filter(|(_, id)| !id_of(id).is_some_and(|id| accounts.contains(&id)))
                 .filter_map(|(token, _)| token.parse().ok())
                 .collect();
+            if !dropped.is_empty() && !site.contains_key("skipped") {
+                site.insert("skipped", Item::Value(Value::Array(Array::new())));
+            }
             if let Some(skipped) = site.get_mut("skipped").and_then(Item::as_array_mut) {
                 for token in dropped {
                     if !skipped.iter().any(|one| one.as_integer() == Some(token)) {

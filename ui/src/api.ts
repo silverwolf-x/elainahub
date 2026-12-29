@@ -380,11 +380,11 @@ export interface Importing { done: number; total: number; failed: number }
 export interface Skipped { name: string; why: Said }
 /** 同步停用了哪些：站点上没了的分组，和没了的密钥对应的账号；还有哪些分组的倍率变了，from 空着是以前没读到。 */
 type SyncedAccount = { channel: string; id: number; label: string };
-/** 同步改了什么。removed 是挪空删掉的渠道，kept 是挪空了但还有模型指着的渠道，keyless 是没有密钥加不了的分组，unimported 是旧记录里没导入、不敢自动加的密钥数。 */
+/** 同步改了什么。removed 是挪空删掉的渠道，kept 是挪空了但还有模型指着的渠道，keyless 是没有密钥加不了的分组。 */
 export interface Synced {
   added: { name: string; group: string }[]; moved: { id: number; label: string; from: string; to: string }[];
   restored: SyncedAccount[]; restored_groups: string[]; accounts: SyncedAccount[]; groups: string[]; removed: string[]; kept: string[];
-  ratios: { group: string; from: number | null; to: number }[]; keyless: string[]; unimported: number; skipped: Skipped[];
+  ratios: { group: string; from: number | null; to: number }[]; keyless: string[]; skipped: Skipped[];
 }
 export const getImporting = async () => (await call<{ importing: Importing | null }>("GET", "sites")).importing;
 export const stopImport = () => call("POST", "sites/stop");

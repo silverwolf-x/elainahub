@@ -106,8 +106,8 @@ pub struct SiteConfig {
     pub ratios: BTreeMap<String, f64>,
     /// 站点上的密钥编号对账号编号，同步时按它认。
     pub keys: BTreeMap<String, u32>,
-    /// 见过但用户不要的密钥编号（导入时没选的、本地删掉的），同步不加回来。没有这份记录时同步不自动加密钥。
-    pub skipped: Option<BTreeSet<i64>>,
+    /// 用户不要的密钥编号（导入时没选的、本地删掉的），同步不加回来。
+    pub skipped: BTreeSet<i64>,
     /// 同步停用的渠道和账号编号，站点上恢复了就启用。用户关掉的不在里面。
     pub stopped: BTreeSet<u32>,
 }

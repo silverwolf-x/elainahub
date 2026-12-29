@@ -22,7 +22,7 @@
 6. 没有密钥的分组不能导，用一行写有几个。
 7. 同步：让本地和站点一致，仍只读站点。
    - 站点上新出现的密钥连同新分组自动加进来，走导入同一条路。没有密钥的分组加不了，列出名字。
-   - 导入时列出来没选的、本地删掉的密钥记在 `skipped`，不加回来。没有这份记录的旧配置不自动加，只说有几个没导入，给按钮打开“选择 API 密钥”；导一次以后就有记录。
+   - 导入时列出来没选的、本地删掉的密钥记在 `skipped`，不加回来；其余本地没有的都加进来，结果里列出名字，删掉以后不再回来。
    - 密钥换了分组，账号连同编号挪到对应分组；挪空的渠道删掉（渠道上自己设过的东西跟着没了，结果里列出名字），还有模型指着的留着并说出来。
    - 密钥没了或停用了就停用对应账号，分组没了就停用渠道，记在 `stopped`；回来了只启用记着的这些。用户打开过就从记录里去掉，用户自己关的不会被打开。
    - 站点没读全就什么都不改，改动一次写盘。读明文只读新增的那几把，读不到的写明原因，下次同步再读。和导入同时只许一个。
@@ -40,7 +40,7 @@
 
 - `POST sites/look`：给登录信息，或者 `base_url` 加 `keys`（粘贴的文字）。回 `{ kind, base_url, keys, keyless }`，每把是 `{ id, name, key_tail, group, platform, ratio, models, channel, usable, why }`。粘贴来的 `kind` 是空，`id` 是第几把。
 - `POST sites/import`：登录来的给 `tokens`（编号），粘贴来的再交一次 `keys`。回 `{ id, channels, added, skipped: [{ name, why }] }`。
-- `POST sites/:id/sync`：回 `{ added, moved, restored, restored_groups, accounts, groups, removed, kept, ratios, keyless, unimported, skipped }`。
+- `POST sites/:id/sync`：回 `{ added, moved, restored, restored_groups, accounts, groups, removed, kept, ratios, keyless, skipped }`。
 - `[[site]]` 加 `skipped`（不要的密钥编号）和 `stopped`（同步停用的渠道、账号编号）。
 - 同步时间 O(密钥数 × (分组数 + 账号数))。
 - `[[site]]` 加 `keys`：站点上的密钥编号对账号编号。同步按编号认，不读明文，用户自己加进渠道的别的密钥不受影响。
