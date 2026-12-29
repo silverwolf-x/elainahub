@@ -2,7 +2,7 @@
 
 我们把 AxonHub 的转换代码、测试和相关 issue 拆成 **517 条**细节，逐条和我们的代码对比，去掉重复后是 **364 条**。
 
-**现状（2026-12-29 核对，dev 7eefd13，PR #144 到 c40478f）：** 值得做的 53 件里，已做 3 件，做了一部分 1 件（错1），正在做 14 件（PR #144，还没合进 dev），没做 35 件。另有这次新发现的 8 件（新1 到 新8）和 6 件待定的决定。
+**现状（PR #144）：** 各行最后一列是当前状态。PR #144 做完的行标“已做（PR #144）”，用假上游在便携版上测过其中一部分，范围见 PR 评论，其余只过了编译。和 2.1 节不同的两处：DeepSeek 和 kimi-k3 的思考强度按它们的官方文档写；MiMo、MiniMax 只回传历史推理，不写关思考。错9 遇到改了模型名的中转站时，用渠道文件的 quirk `vendor = "gemini"` 指明出处。新8 没有真实流的录像。
 
 第三节的决定是主 agent 按调研建议定的，用户没有另外表态。
 
@@ -21,27 +21,27 @@
 
 | 编号 | 用户会看到的现象 | AxonHub 怎么做 | 我们现在怎么做 | 怎么改 | 大概几行 | 把握 | 附录 | 状态 |
 |---|---|---|---|---|---|---|---|---|
-| 错1 | Claude Code 或 Codex 选的思考强度到了 DeepSeek、智谱、Kimi、Gemini 上没用或变了档；关不掉思考；新型号收到它不认的参数时，整个请求可能 400 | 也是手写名单，散在各厂商目录：shared/gemini_thinking.go:57-142、zai/outbound.go:139-206、moonshot/outbound.go:129-139、xai/outbound.go:112-143、deepseek/outbound.go:105-131 | 名单写死在 models.rs 全部 46 行；ir.rs:178-187 把 max 一律写成 xhigh；gemini.rs:19-20、408-435；chat.rs:373、430-438、476-486；messages.rs:322-324、385-414、432-441 | 能力从 LiteLLM 来，随价表每天更新，写请求时查。见 2.1 | 90，删掉约 50 | 字段和我们的代码都核对过；上游反应要实测 | G2 G3 G4 GT25 H1 H2 H3 H4 H5 H6 H12 H13 H14 CT3 CT4 CT5 CT6 CT7 CT8 M1 M9 M12 M19 R46 R47 G76 G77 MT25 | 已做一部分（6eab122）。还差：价表再取 4 个能力字段、between_tools 别读成开思考、Gemini 不止 low/high、Claude 写法别按版本号、一样近时取高 |
-| 错2 | Chat 客户端要 GPT 回 JSON（`response_format` 是 json_object），“用 JSON 回答”只写在 system 里：整个请求 400 | 发给 Responses 上游前看一遍用户消息，没有 json 字样就在 input 最前面补一条固定的提醒；助手说过的话不算。openai/responses/outbound_convert.go:161-251，issue #3004 | responses.rs:361-364 把 system 挪进 instructions，input 里就没有 json 了；全插件没有补提醒的代码 | 写 input 时判断一次，缺了就在第一条补提醒 | 12 | 代码确认；400 要实测 | R8 T21 | 正在做（PR #144） |
-| 错3 | Gemini 客户端要按格式回 JSON，上游是 GPT：400，说 schema 不合严格模式。Claude 客户端的 output_config.format 也有同样问题 | 只带名字和 schema，不写 strict。gemini/inbound_convert.go:313-324 | gemini.rs:58 和 messages.rs:90 都写死 strict:true，chat.rs:365 原样写出。严格模式要求每个字段都必填、不许有多余字段，一般的 schema 不满足 | 两处改成 false | 2 | 代码确认；400 要实测 | G1 | 正在做（PR #144） |
-| 错4 | 无参数的工具（很多 MCP 工具）在 GPT 上：一个工具写得不全，整个请求 400 | schema 只写了 type:object 时补空的 properties。openai/responses/outbound_convert.go:609-614 | chat.rs:349-354 只处理空串、{}、null 三种，{"type":"object"} 原样发 | write_schema 多认这一种 | 6 | 代码确认；400 要实测 | C10 T22 | 正在做（PR #144） |
+| 错1 | Claude Code 或 Codex 选的思考强度到了 DeepSeek、智谱、Kimi、Gemini 上没用或变了档；关不掉思考；新型号收到它不认的参数时，整个请求可能 400 | 也是手写名单，散在各厂商目录：shared/gemini_thinking.go:57-142、zai/outbound.go:139-206、moonshot/outbound.go:129-139、xai/outbound.go:112-143、deepseek/outbound.go:105-131 | 名单写死在 models.rs 全部 46 行；ir.rs:178-187 把 max 一律写成 xhigh；gemini.rs:19-20、408-435；chat.rs:373、430-438、476-486；messages.rs:322-324、385-414、432-441 | 能力从 LiteLLM 来，随价表每天更新，写请求时查。见 2.1 | 90，删掉约 50 | 字段和我们的代码都核对过；上游反应要实测 | G2 G3 G4 GT25 H1 H2 H3 H4 H5 H6 H12 H13 H14 CT3 CT4 CT5 CT6 CT7 CT8 M1 M9 M12 M19 R46 R47 G76 G77 MT25 | 已做（PR #144） |
+| 错2 | Chat 客户端要 GPT 回 JSON（`response_format` 是 json_object），“用 JSON 回答”只写在 system 里：整个请求 400 | 发给 Responses 上游前看一遍用户消息，没有 json 字样就在 input 最前面补一条固定的提醒；助手说过的话不算。openai/responses/outbound_convert.go:161-251，issue #3004 | responses.rs:361-364 把 system 挪进 instructions，input 里就没有 json 了；全插件没有补提醒的代码 | 写 input 时判断一次，缺了就在第一条补提醒 | 12 | 代码确认；400 要实测 | R8 T21 | 已做（PR #144） |
+| 错3 | Gemini 客户端要按格式回 JSON，上游是 GPT：400，说 schema 不合严格模式。Claude 客户端的 output_config.format 也有同样问题 | 只带名字和 schema，不写 strict。gemini/inbound_convert.go:313-324 | gemini.rs:58 和 messages.rs:90 都写死 strict:true，chat.rs:365 原样写出。严格模式要求每个字段都必填、不许有多余字段，一般的 schema 不满足 | 两处改成 false | 2 | 代码确认；400 要实测 | G1 | 已做（PR #144） |
+| 错4 | 无参数的工具（很多 MCP 工具）在 GPT 上：一个工具写得不全，整个请求 400 | schema 只写了 type:object 时补空的 properties。openai/responses/outbound_convert.go:609-614 | chat.rs:349-354 只处理空串、{}、null 三种，{"type":"object"} 原样发 | write_schema 多认这一种 | 6 | 代码确认；400 要实测 | C10 T22 | 已做（PR #144） |
 | 错5 | Codex 或 Claude Code 接 GPT 中转站，上游其实说了失败、取消或截断，客户端却当成正常答完，还会执行只写了一半的命令 | 先看状态，再看有没有工具调用；failed 是错误，cancelled 是取消，incomplete 没写原因算截断。openai/responses/outbound.go:459-484、outbound_stream.go:721-751 | responses.rs:458-464 只看 incomplete_details.reason，其余都算正常；flow.rs:345-348 再把它升成“要调用工具” | stop_of 读 status；失败和取消走报错 | 8 | 代码确认；哪家中转这样报，没抓到实例 | R60 R61 R45 T1 | 已做（47ec58e） |
-| 错6 | 有的中转站把整段回答只放在最后一个事件里：客户端收到空回答 | 它从最后的事件补压缩块和搜索结果；正文没看到补。openai/responses/outbound_stream.go:710-760 | responses.rs:561-569 收到 completed 只读用量和停止原因。主程序 src/tap.rs:350-354 已经写明“有的中转只在最后一个事件里给出全部内容”，转换这边没跟上 | 前面一项都没收到时，用 completed 里的 output 补 | 8 | 代码确认；要用假上游实测 | T17 | 正在做（PR #144） |
+| 错6 | 有的中转站把整段回答只放在最后一个事件里：客户端收到空回答 | 它从最后的事件补压缩块和搜索结果；正文没看到补。openai/responses/outbound_stream.go:710-760 | responses.rs:561-569 收到 completed 只读用量和停止原因。主程序 src/tap.rs:350-354 已经写明“有的中转只在最后一个事件里给出全部内容”，转换这边没跟上 | 前面一项都没收到时，用 completed 里的 output 补 | 8 | 代码确认；要用假上游实测 | T17 | 已做（PR #144） |
 | 错7 | 走 WebSocket 时上游报错但没写 type，或发了 response.cancelled：客户端一直等到超时，429 也不会换账号 | 没有 type 但带 error 的帧也当错误；cancelled 是终点。openai/responses/websocket_executor.go:186-330、1475-1491 | responses.rs:528、592 当成不认识的事件；src/tap.rs:310-336 不认这两种；src/relay.rs:433-439 靠它收尾。带 type 的错误帧没事，已实测 0.9 秒返回 | tap.rs 和 responses.rs 各加两个分支 | 12 | 代码确认；没实测 | R62 C3 C5 T2 T7 | 已做（47ec58e） |
 | 错8 | 同一段对话先用中转站的 Claude（或 DeepSeek、智谱的 Claude 接口），再切到官方 Claude：可能 400，说思考签名无效，而且不会自动重试 | 发官方前认一遍签名，认不出是 Anthropic 的就丢掉。anthropic/outbound_convert.go:90-117 | signature.rs:246-247 同协议时只清理带我们标记的签名；src/rules.rs:357-367 的“去掉旧推理再试”只认 OpenAI 的报错 | 先抓官方的报错原文，加进 rules.rs 的判断，复用现有重试 | 5 | 代码确认；报错文字要实测 | M43 | 没做 |
-| 错9 | 中转站上的 Gemini 3 走 Chat 接口，Claude Code 第二轮带工具结果：可能 400，缺思考签名 | 把 tool_calls 里 extra_content 的签名读出来，下一轮放回去。openai/inbound_convert.go:23-33、outbound_convert.go:464-470 | chat.rs 读写都没有这个字段 | 签名存进我们已有的签名标记，写回时放回；没有签名的用 Google 给的占位值 | 25 | 代码确认；400 要实测 | H50 G63 | 没做 |
-| 错10 | 小米 MiMo 用工具，第二轮 400，因为没把上一轮的思考带回去 | 默认所有模型都带回。openai/outbound.go:184-194，issue #1654 | carry.rs:15 只认 deepseek、kimi、glm-。LiteLLM 没有这个字段 | 改成渠道没说就都带回，删掉名单；或名单加 mimo | 1 | 代码确认；没有 MiMo 账号实测 | H47 H48 | 正在做（PR #144） |
-| 错11 | Gemini 客户端带工具用 GPT 或 Claude：工具 schema 里 "minItems":"1" 这种带引号的数字被拒；默认值里叫 type 的数据还会被改成小写 | 只在 schema 的节点上改大小写，并把五种带引号的整数改回数字。gemini/inbound_convert.go:147-160、763-810，PR #3175 | gemini.rs:127-146 递归改所有叫 type 的值，不动带引号的数字 | lower() 只在 schema 位置改，顺便去引号 | 20 | 代码确认；被拒是推断 | G24 G25 GT27 | 正在做（PR #144） |
-| 错12 | 只写了 system、没写用户消息的请求发给 Claude 或 Gemini：上游回一个看不懂的 400 | 本地直接说清楚缺什么。anthropic/outbound.go:191-197、gemini/outbound.go:172-179，issue #2505 | messages.rs:371-382 发空 messages，gemini.rs:338-349 发空 contents | lib.rs 转换前判断一次 | 4 | 代码确认 | M21 G15 GT21 | 正在做（PR #144） |
-| 错13 | Gemini 客户端发 PDF 或视频的网址，或 Chat 客户端发文件网址：上游当成图片打开，报错 | 按声明的类型或扩展名分开；Chat 上游不收文件网址时直接说清楚。gemini/image_mime.go:12-33、openai/outbound_convert.go:379-391 | gemini.rs:228-231 读完就丢掉类型，没写类型的一律当图片；chat.rs:250-253 把任何网址都写成图片；gemini.rs:262 发网址时不写类型 | 网址带上类型；写不了的报清楚 | 30 | 代码确认；报错是推断 | G19 G20 GT2 H27 | 正在做（PR #144）。还差：发给 Gemini 的网址带 mimeType |
-| 错14 | 兼容站漏掉工具参数的后半截，或工具名晚到：客户端拿到残缺参数或没有名字的工具 | 用结束事件里的完整值补缺的部分；名字没到就先扣着。openai/responses/outbound_stream.go:436-514、inbound_stream.go:828-835 | responses.rs:503-505 只有一点增量都没有时才用完整值，588 忽略参数结束事件；responses.rs:516、chat.rs:629-630 没名字也直接开始写 | 记住已发长度，补后缀；名字空着时先不写 | 30 | 代码确认；官方后端不会这样，中转没抓到实例 | R42 R43 T3 T4 T30 | 没做 |
-| 错15 | 上游流以 [DONE] 收尾但没说为什么停，工具参数只到一半：客户端当成完整命令执行 | 补停止原因前先查每个工具参数是不是完整 JSON。openai/inbound_stream.go:114-143 | lib.rs:154-156 见到 [DONE] 就按成功收尾 | 没有停止原因且参数不完整时报错 | 5 | 代码确认；没抓到实例 | H63 | 正在做（PR #144） |
-| 错16 | Claude Code 接 GPT 读文件时，模型给 Read 工具填了空的 pages：可能报参数错误，反复重试 | 删掉这个空参数；流式时等参数齐了再发。anthropic/read_tool_args.go:8-55 | 没有处理，插件里搜不到 pages | 写给 Messages 客户端时，只对 Read 工具删空 pages | 20 | 代码确认；要先抓一次真实失败 | M3 | 没做 |
-| 错17 | Codex 的两个工具拼名后重名（组 docs 里的 search，和组外的 docs__search）：上游报重名，或把调用还给了错的工具 | 发出前报错。openai/responses/namespace.go:30-83 | names.rs:45-68 不查重；responses.rs:69 只按组加名字去重 | 拼名后查一次重名，报清楚 | 6 | 代码确认；少见 | R31 T29 GT50 | 正在做（PR #144） |
-| 错18 | Codex 接严格的兼容站（例如 llama.cpp），历史里只有工具调用的那条被拒 | content 写空字符串，不写 null。openai/outbound_convert.go:274-285 | chat.rs:317-318 写 null | 改成空字符串 | 1 | 代码确认；被拒是推断 | H22 CT37 | 正在做（PR #144） |
-| 错19 | 智谱收到“必须用工具”：可能 400 | 一律改成 auto。zai/outbound.go:275-279 | chat.rs:411-418 原样发 | 先查文档；只改“必须用”，用户说不许用工具时不能改 | 6 | 代码确认；现状要查 | H36 | 正在做（PR #144） |
-| 错20 | 阿里百炼在工具参数后又多发一个 {}：参数拼坏，工具执行失败 | 前面已有参数时丢掉单独的 {}。bailian/stream_filter.go:133-153 | flow.rs:240-241 直接接在后面 | 参数已经完整时忽略多出来的 {} | 3 | 代码确认；没有百炼账号实测 | H40 CT1 | 正在做（PR #144） |
-| 错21 | 给 Claude 传 docx、csv 这类文件：可能 400 | 它不把这类文件发给 Claude。anthropic/outbound_convert.go:417-466 | messages.rs:245-256 不管什么类型都按 document 发 | 先实测；文本类转成文字，其余报清楚 | 5 | 代码确认；400 要实测 | M30 | 正在做（PR #144） |
+| 错9 | 中转站上的 Gemini 3 走 Chat 接口，Claude Code 第二轮带工具结果：可能 400，缺思考签名 | 把 tool_calls 里 extra_content 的签名读出来，下一轮放回去。openai/inbound_convert.go:23-33、outbound_convert.go:464-470 | chat.rs 读写都没有这个字段 | 签名存进我们已有的签名标记，写回时放回；没有签名的用 Google 给的占位值 | 25 | 代码确认；400 要实测 | H50 G63 | 已做（PR #144） |
+| 错10 | 小米 MiMo 用工具，第二轮 400，因为没把上一轮的思考带回去 | 默认所有模型都带回。openai/outbound.go:184-194，issue #1654 | carry.rs:15 只认 deepseek、kimi、glm-。LiteLLM 没有这个字段 | 改成渠道没说就都带回，删掉名单；或名单加 mimo | 1 | 代码确认；没有 MiMo 账号实测 | H47 H48 | 已做（PR #144） |
+| 错11 | Gemini 客户端带工具用 GPT 或 Claude：工具 schema 里 "minItems":"1" 这种带引号的数字被拒；默认值里叫 type 的数据还会被改成小写 | 只在 schema 的节点上改大小写，并把五种带引号的整数改回数字。gemini/inbound_convert.go:147-160、763-810，PR #3175 | gemini.rs:127-146 递归改所有叫 type 的值，不动带引号的数字 | lower() 只在 schema 位置改，顺便去引号 | 20 | 代码确认；被拒是推断 | G24 G25 GT27 | 已做（PR #144） |
+| 错12 | 只写了 system、没写用户消息的请求发给 Claude 或 Gemini：上游回一个看不懂的 400 | 本地直接说清楚缺什么。anthropic/outbound.go:191-197、gemini/outbound.go:172-179，issue #2505 | messages.rs:371-382 发空 messages，gemini.rs:338-349 发空 contents | lib.rs 转换前判断一次 | 4 | 代码确认 | M21 G15 GT21 | 已做（PR #144） |
+| 错13 | Gemini 客户端发 PDF 或视频的网址，或 Chat 客户端发文件网址：上游当成图片打开，报错 | 按声明的类型或扩展名分开；Chat 上游不收文件网址时直接说清楚。gemini/image_mime.go:12-33、openai/outbound_convert.go:379-391 | gemini.rs:228-231 读完就丢掉类型，没写类型的一律当图片；chat.rs:250-253 把任何网址都写成图片；gemini.rs:262 发网址时不写类型 | 网址带上类型；写不了的报清楚 | 30 | 代码确认；报错是推断 | G19 G20 GT2 H27 | 已做（PR #144） |
+| 错14 | 兼容站漏掉工具参数的后半截，或工具名晚到：客户端拿到残缺参数或没有名字的工具 | 用结束事件里的完整值补缺的部分；名字没到就先扣着。openai/responses/outbound_stream.go:436-514、inbound_stream.go:828-835 | responses.rs:503-505 只有一点增量都没有时才用完整值，588 忽略参数结束事件；responses.rs:516、chat.rs:629-630 没名字也直接开始写 | 记住已发长度，补后缀；名字空着时先不写 | 30 | 代码确认；官方后端不会这样，中转没抓到实例 | R42 R43 T3 T4 T30 | 已做（PR #144） |
+| 错15 | 上游流以 [DONE] 收尾但没说为什么停，工具参数只到一半：客户端当成完整命令执行 | 补停止原因前先查每个工具参数是不是完整 JSON。openai/inbound_stream.go:114-143 | lib.rs:154-156 见到 [DONE] 就按成功收尾 | 没有停止原因且参数不完整时报错 | 5 | 代码确认；没抓到实例 | H63 | 已做（PR #144） |
+| 错16 | Claude Code 接 GPT 读文件时，模型给 Read 工具填了空的 pages：可能报参数错误，反复重试 | 删掉这个空参数；流式时等参数齐了再发。anthropic/read_tool_args.go:8-55 | 没有处理，插件里搜不到 pages | 写给 Messages 客户端时，只对 Read 工具删空 pages | 20 | 代码确认；要先抓一次真实失败 | M3 | 已做（PR #144） |
+| 错17 | Codex 的两个工具拼名后重名（组 docs 里的 search，和组外的 docs__search）：上游报重名，或把调用还给了错的工具 | 发出前报错。openai/responses/namespace.go:30-83 | names.rs:45-68 不查重；responses.rs:69 只按组加名字去重 | 拼名后查一次重名，报清楚 | 6 | 代码确认；少见 | R31 T29 GT50 | 已做（PR #144） |
+| 错18 | Codex 接严格的兼容站（例如 llama.cpp），历史里只有工具调用的那条被拒 | content 写空字符串，不写 null。openai/outbound_convert.go:274-285 | chat.rs:317-318 写 null | 改成空字符串 | 1 | 代码确认；被拒是推断 | H22 CT37 | 已做（PR #144） |
+| 错19 | 智谱收到“必须用工具”：可能 400 | 一律改成 auto。zai/outbound.go:275-279 | chat.rs:411-418 原样发 | 先查文档；只改“必须用”，用户说不许用工具时不能改 | 6 | 代码确认；现状要查 | H36 | 已做（PR #144） |
+| 错20 | 阿里百炼在工具参数后又多发一个 {}：参数拼坏，工具执行失败 | 前面已有参数时丢掉单独的 {}。bailian/stream_filter.go:133-153 | flow.rs:240-241 直接接在后面 | 参数已经完整时忽略多出来的 {} | 3 | 代码确认；没有百炼账号实测 | H40 CT1 | 已做（PR #144） |
+| 错21 | 给 Claude 传 docx、csv 这类文件：可能 400 | 它不把这类文件发给 Claude。anthropic/outbound_convert.go:417-466 | messages.rs:245-256 不管什么类型都按 document 发 | 先实测；文本类转成文字，其余报清楚 | 5 | 代码确认；400 要实测 | M30 | 已做（PR #144） |
 
 #### 2.1 错1 的做法：模型能力从 LiteLLM 来
 
@@ -88,18 +88,18 @@
 
 | 编号 | 用户会看到的现象 | AxonHub 怎么做 | 我们现在怎么做 | 怎么改 | 大概几行 | 把握 | 附录 | 状态 |
 |---|---|---|---|---|---|---|---|---|
-| 丢1 | Claude Code 或 Codex 接 GPT 中转站，上游收不到缓存编号，长对话可能常按全价重读，费用变高 | 编号太长就换成哈希，不丢；Chat 上游也原样带 prompt_cache_key。shared/openai.go:39、openai/outbound_convert.go:35、48-52 | chat.rs:34-35、responses.rs:34-35 把缓存编号和用户名并成一项；responses.rs:438-439、chat.rs:454-455 超过 64 字就不写，Claude Code 的 user_id 通常更长；发给 Chat 时写成 user。Codex 登录渠道没事，会用会话头补（src/discover.rs:121-128） | 两项分开存；user_id 里本来就有会话编号，取出来用；仍太长的换哈希 | 20 | 代码确认；命中差多少没测 | R57 C12 T37 H7 M56 | 没做 |
-| 丢2 | 上下文超长、额度用完时，Codex、Claude Code 只看到一句话，认不出是哪种错，可能不会自动压缩或等一等再试 | 错误的 code、type 一路带给客户端。openai/responses/outbound_stream.go:908-940、openai/inbound.go:254-269 | 只留文字：responses.rs:745 固定 server_error，chat.rs:827-829 固定 upstream_error，messages.rs:787 固定 api_error，gemini.rs:661-663 固定 502，src/server.rs:109 的 code 固定 null | 报错时带上 code 和状态，四个写出端各自翻译 | 25 | 代码确认；客户端会不会因此压缩，没查它们的源码 | R75 R76 T9 M63 G50 GT6 H73 CT25 C16 T13 | 没做 |
-| 丢3 | 内容被审核拦下，客户端看起来像正常答完，只是空的或只有半截（智谱、Mistral、Gemini） | sensitive 当作被拦，model_length 当截断；Gemini 的 LANGUAGE 等三种也算被拦。openai/outbound_convert.go:524-535、gemini/convert.go:109-110 | chat.rs:525-532、gemini.rs:525-532 都落到正常结束 | 各加几个词 | 3 | 代码确认 | H55 H56 CT24 G45 GT33 GT48 | 没做 |
-| 丢4 | 联网模型（Perplexity、OpenRouter、Gemini）回答里的来源链接不见了，也没有任何记录 | 各家的引用统一成网址引用，再写给客户端。openai/aggregator.go:87-112、gemini/outbound_convert.go:509-587 | chat.rs:641-656、gemini.rs:505-534 不读也不记；Claude、GPT 上游的会记丢失（messages.rs:610、responses.rs:592） | 先记丢失；真正转换随第 3 节的联网搜索做 | 4 | 代码确认 | R74 T20 M6 MT17 H66 CT19 CT20 G57 G58 GT28 GT29 | 没做 |
-| 丢5 | 用户把强度或选项写错，或用了新出的值：没有提示，直接按别的意思执行 | 入口就回 400。anthropic/inbound.go:92-117 | 三处强度认不出就没了（messages.rs:84、responses.rs:40、chat.rs:46）；messages.rs:78-79 认不出的工具选择当 auto；gemini.rs:94 认不出的模式直接丢 | 都记进丢失报告 | 10 | 代码确认 | M13 M14 MT4 G27 | 没做 |
-| 丢6 | 客户端说“只许用这两个工具”，转换后限制没了，“必须用”也变成随意 | 保留模式和名单。openai/outbound_convert.go:425-433，issue #2504 | chat.rs:106-112 把它当成名叫 allowed_tools 的工具，lib.rs:191-200 再改成 auto；gemini.rs:87-91 多个名字时不限制。都记了丢失 | 读出名单，只发名单里的工具 | 20 | 代码确认 | R37 T27 H35 G28 | 没做 |
-| 丢7 | Codex Desktop 启动时塞进来的内容（交代的任务、目标），转给 Claude 或 DeepSeek 后没了 | 没有编号的工具结果改成用户消息。openai/responses/http_executor.go:71-125 | responses.rs:182 编号为空也当工具结果，pairs.rs:68-70 找不到对应调用就丢，记了丢失 | 编号为空时转成用户文字 | 6 | 代码确认；要抓一条真实请求 | R21 T33 H25 | 没做 |
-| 丢8 | 请求里格式不对的消息、system 整段消失，没有提示；历史里写坏的工具参数变成空的 | 格式不对回 400。anthropic/inbound_test.go:2025-2095 | messages.rs:56、59、66、166-169 直接跳过；messages.rs:299-303、gemini.rs:294 换成 {}。都不记 | 都记丢失 | 10 | 代码确认 | MT1 G37 G38 | 没做 |
-| 丢9 | 上游报了错，用户只看到“没给原因”或“断开了” | 认多种错误写法。anthropic/outbound_stream.go:382-437、mistral/error.go:63-161、openrouter/outbound.go:498-513 | messages.rs:556-557 只认 error.message；chat.rs:543-545 只认 error，不认 errors、detail、metadata.raw 和数组；665 不看事件名 | 两个 message_of 合成一个，多认几种 | 15 | 代码确认；智谱有样例，其余没抓到 | M62 H70 H71 H72 CT11 CT30 G66 | 没做 |
-| 丢10 | Codex 客户端把图片单独放一项（不在消息里）：模型看不到图 | 转成用户消息。openai/responses/inbound.go:642-663 | responses.rs:229-231 当不认识的项丢掉，记丢失 | read_item 加两个分支 | 8 | 代码确认；没见官方客户端这么发 | R23 | 没做 |
-| 丢11 | Claude Code 的计费标记写成一整段文字时没剥掉，每次都变，别家的缓存全部失效 | 字符串和大小写不同的也剥。anthropic/claudecode/outbound_test.go:289-311 | messages.rs:42 字符串 system 不检查；49 只认全小写 | 两处用同一个判断 | 3 | 代码确认；没见 Claude Code 这么发 | MT2 | 没做 |
-| 丢12 | 中转站把一个思考签名分几段发：下一轮推理接不上 | 攒齐再写。anthropic/inbound_stream.go:745-752 | messages.rs:606 每来一段就封口，后面的变成新的一块 | 攒到这一块结束再封 | 10 | 代码确认；官方只发一次，中转没抓到 | M44 MT5 T15 | 没做 |
+| 丢1 | Claude Code 或 Codex 接 GPT 中转站，上游收不到缓存编号，长对话可能常按全价重读，费用变高 | 编号太长就换成哈希，不丢；Chat 上游也原样带 prompt_cache_key。shared/openai.go:39、openai/outbound_convert.go:35、48-52 | chat.rs:34-35、responses.rs:34-35 把缓存编号和用户名并成一项；responses.rs:438-439、chat.rs:454-455 超过 64 字就不写，Claude Code 的 user_id 通常更长；发给 Chat 时写成 user。Codex 登录渠道没事，会用会话头补（src/discover.rs:121-128） | 两项分开存；user_id 里本来就有会话编号，取出来用；仍太长的换哈希 | 20 | 代码确认；命中差多少没测 | R57 C12 T37 H7 M56 | 已做（PR #144） |
+| 丢2 | 上下文超长、额度用完时，Codex、Claude Code 只看到一句话，认不出是哪种错，可能不会自动压缩或等一等再试 | 错误的 code、type 一路带给客户端。openai/responses/outbound_stream.go:908-940、openai/inbound.go:254-269 | 只留文字：responses.rs:745 固定 server_error，chat.rs:827-829 固定 upstream_error，messages.rs:787 固定 api_error，gemini.rs:661-663 固定 502，src/server.rs:109 的 code 固定 null | 报错时带上 code 和状态，四个写出端各自翻译 | 25 | 代码确认；客户端会不会因此压缩，没查它们的源码 | R75 R76 T9 M63 G50 GT6 H73 CT25 C16 T13 | 已做（PR #144） |
+| 丢3 | 内容被审核拦下，客户端看起来像正常答完，只是空的或只有半截（智谱、Mistral、Gemini） | sensitive 当作被拦，model_length 当截断；Gemini 的 LANGUAGE 等三种也算被拦。openai/outbound_convert.go:524-535、gemini/convert.go:109-110 | chat.rs:525-532、gemini.rs:525-532 都落到正常结束 | 各加几个词 | 3 | 代码确认 | H55 H56 CT24 G45 GT33 GT48 | 已做（PR #144） |
+| 丢4 | 联网模型（Perplexity、OpenRouter、Gemini）回答里的来源链接不见了，也没有任何记录 | 各家的引用统一成网址引用，再写给客户端。openai/aggregator.go:87-112、gemini/outbound_convert.go:509-587 | chat.rs:641-656、gemini.rs:505-534 不读也不记；Claude、GPT 上游的会记丢失（messages.rs:610、responses.rs:592） | 先记丢失；真正转换随第 3 节的联网搜索做 | 4 | 代码确认 | R74 T20 M6 MT17 H66 CT19 CT20 G57 G58 GT28 GT29 | 已做（PR #144） |
+| 丢5 | 用户把强度或选项写错，或用了新出的值：没有提示，直接按别的意思执行 | 入口就回 400。anthropic/inbound.go:92-117 | 三处强度认不出就没了（messages.rs:84、responses.rs:40、chat.rs:46）；messages.rs:78-79 认不出的工具选择当 auto；gemini.rs:94 认不出的模式直接丢 | 都记进丢失报告 | 10 | 代码确认 | M13 M14 MT4 G27 | 已做（PR #144） |
+| 丢6 | 客户端说“只许用这两个工具”，转换后限制没了，“必须用”也变成随意 | 保留模式和名单。openai/outbound_convert.go:425-433，issue #2504 | chat.rs:106-112 把它当成名叫 allowed_tools 的工具，lib.rs:191-200 再改成 auto；gemini.rs:87-91 多个名字时不限制。都记了丢失 | 读出名单，只发名单里的工具 | 20 | 代码确认 | R37 T27 H35 G28 | 已做（PR #144） |
+| 丢7 | Codex Desktop 启动时塞进来的内容（交代的任务、目标），转给 Claude 或 DeepSeek 后没了 | 没有编号的工具结果改成用户消息。openai/responses/http_executor.go:71-125 | responses.rs:182 编号为空也当工具结果，pairs.rs:68-70 找不到对应调用就丢，记了丢失 | 编号为空时转成用户文字 | 6 | 代码确认；要抓一条真实请求 | R21 T33 H25 | 已做（PR #144） |
+| 丢8 | 请求里格式不对的消息、system 整段消失，没有提示；历史里写坏的工具参数变成空的 | 格式不对回 400。anthropic/inbound_test.go:2025-2095 | messages.rs:56、59、66、166-169 直接跳过；messages.rs:299-303、gemini.rs:294 换成 {}。都不记 | 都记丢失 | 10 | 代码确认 | MT1 G37 G38 | 已做（PR #144） |
+| 丢9 | 上游报了错，用户只看到“没给原因”或“断开了” | 认多种错误写法。anthropic/outbound_stream.go:382-437、mistral/error.go:63-161、openrouter/outbound.go:498-513 | messages.rs:556-557 只认 error.message；chat.rs:543-545 只认 error，不认 errors、detail、metadata.raw 和数组；665 不看事件名 | 两个 message_of 合成一个，多认几种 | 15 | 代码确认；智谱有样例，其余没抓到 | M62 H70 H71 H72 CT11 CT30 G66 | 已做（PR #144） |
+| 丢10 | Codex 客户端把图片单独放一项（不在消息里）：模型看不到图 | 转成用户消息。openai/responses/inbound.go:642-663 | responses.rs:229-231 当不认识的项丢掉，记丢失 | read_item 加两个分支 | 8 | 代码确认；没见官方客户端这么发 | R23 | 已做（PR #144） |
+| 丢11 | Claude Code 的计费标记写成一整段文字时没剥掉，每次都变，别家的缓存全部失效 | 字符串和大小写不同的也剥。anthropic/claudecode/outbound_test.go:289-311 | messages.rs:42 字符串 system 不检查；49 只认全小写 | 两处用同一个判断 | 3 | 代码确认；没见 Claude Code 这么发 | MT2 | 已做（PR #144） |
+| 丢12 | 中转站把一个思考签名分几段发：下一轮推理接不上 | 攒齐再写。anthropic/inbound_stream.go:745-752 | messages.rs:606 每来一段就封口，后面的变成新的一块 | 攒到这一块结束再封 | 10 | 代码确认；官方只发一次，中转没抓到 | M44 MT5 T15 | 已做（PR #144） |
 | 丢13 | Codex 转给 Claude 或 DeepSeek 时，OpenAI 的私有头 x-openai-… 也发过去了 | 非官方后端时删掉。openai/codex/outbound.go:230-236 | src/outgoing.rs:26-27 的名单有 openai-，没有 x-openai- | 名单加一项 | 1 | 代码确认 | C20 R89 T41 | 没做 |
 | 丢14 | 走 WebSocket 时正文被拆开重写：很大的整数会变，字段顺序也变，退回 HTTP 后缓存可能对不上 | 保留数字原文。openai/responses/websocket_executor.go:1182-1200 | src/ws.rs:103-110 整个解析再写回，Cargo.toml:80 没开保留顺序和精度 | 照 src/discover.rs:93-130 的做法，只动顶层字段 | 6 | 代码确认；影响没测 | C8 | 已做（47ec58e） |
 
@@ -107,29 +107,29 @@
 
 | 编号 | 用户会看到的现象 | AxonHub 怎么做 | 我们现在怎么做 | 怎么改 | 大概几行 | 把握 | 附录 | 状态 |
 |---|---|---|---|---|---|---|---|---|
-| 缺1 | Chat 客户端发录音或视频，模型说没看到 | 转成 Gemini 的内嵌数据或文件链接。gemini/outbound_convert_test.go 的音频、视频用例 | chat.rs:232-235 丢掉并记丢失；反过来，内嵌的音频写成普通文件（chat.rs:243-249） | 媒体带上类型，Chat 和 Gemini 两边读写。编码客户端很少用，排后 | 30 | 代码确认 | GT1 G21 H30 | 没做 |
-| 缺2 | 要求工具参数严格符合格式，转给 Gemini 后没有保证 | 用 Gemini 的 VALIDATED 模式。gemini/outbound_convert.go:219-253 | gemini.rs:378-380 记丢失 | 有严格工具且没强制时写 VALIDATED | 6 | 代码确认 | G26 GT26 | 没做 |
-| 缺3 | 客户端说不要显示思考内容，还是会收到 | 保留 includeThoughts 和 display。gemini/inbound_convert.go:328-356、anthropic/inbound_convert.go:378-380 | gemini.rs:50 跳过，不记；messages.rs:94-104 不看 display，389-391 固定写 summarized | 记住这个选择，写给对应上游 | 12 | 代码确认 | G8 MT3 | 没做 |
-| 缺4 | Chat 客户端设了 seed 或惩罚项，换到 Gemini 不生效 | 原样带。gemini/outbound_convert.go:50-63 | ir.rs:14-35 没有这三项，记丢失 | 中间表示加三项 | 20 | 代码确认 | G9 | 没做 |
-| 缺5 | 选了高清或低清读图，转换后都按默认清晰度 | 保留 detail。openai/outbound_convert.go:345 | chat.rs:220、responses.rs:254-266 记丢失 | 媒体加一个字段 | 12 | 代码确认 | R25 H29 | 没做 |
-| 缺6 | 会画图的 Gemini 经转换后，客户端拿不到图 | 转成图片内容。gemini/outbound_convert.go:675-696 | gemini.rs:496-499 记丢失；OpenRouter 的 images（chat.rs:641-656）连记都不记 | 先补记录；真正转图等有人要 | 2（只记录） | 代码确认 | G59 GT38 H68 MT18 | 没做 |
-| 缺7 | Chat 客户端用 Google 的 extra_body 写法设思考预算，不生效 | 读出来，优先于 reasoning_effort。gemini/thinking_outbound_test.go | chat.rs:85 记丢失 | chat.rs 读这一处 | 20 | 代码确认；有多少客户端这么写没查 | GT3 G64 | 没做 |
+| 缺1 | Chat 客户端发录音或视频，模型说没看到 | 转成 Gemini 的内嵌数据或文件链接。gemini/outbound_convert_test.go 的音频、视频用例 | chat.rs:232-235 丢掉并记丢失；反过来，内嵌的音频写成普通文件（chat.rs:243-249） | 媒体带上类型，Chat 和 Gemini 两边读写。编码客户端很少用，排后 | 30 | 代码确认 | GT1 G21 H30 | 已做（PR #144） |
+| 缺2 | 要求工具参数严格符合格式，转给 Gemini 后没有保证 | 用 Gemini 的 VALIDATED 模式。gemini/outbound_convert.go:219-253 | gemini.rs:378-380 记丢失 | 有严格工具且没强制时写 VALIDATED | 6 | 代码确认 | G26 GT26 | 已做（PR #144） |
+| 缺3 | 客户端说不要显示思考内容，还是会收到 | 保留 includeThoughts 和 display。gemini/inbound_convert.go:328-356、anthropic/inbound_convert.go:378-380 | gemini.rs:50 跳过，不记；messages.rs:94-104 不看 display，389-391 固定写 summarized | 记住这个选择，写给对应上游 | 12 | 代码确认 | G8 MT3 | 已做（PR #144） |
+| 缺4 | Chat 客户端设了 seed 或惩罚项，换到 Gemini 不生效 | 原样带。gemini/outbound_convert.go:50-63 | ir.rs:14-35 没有这三项，记丢失 | 中间表示加三项 | 20 | 代码确认 | G9 | 已做（PR #144） |
+| 缺5 | 选了高清或低清读图，转换后都按默认清晰度 | 保留 detail。openai/outbound_convert.go:345 | chat.rs:220、responses.rs:254-266 记丢失 | 媒体加一个字段 | 12 | 代码确认 | R25 H29 | 已做（PR #144） |
+| 缺6 | 会画图的 Gemini 经转换后，客户端拿不到图 | 转成图片内容。gemini/outbound_convert.go:675-696 | gemini.rs:496-499 记丢失；OpenRouter 的 images（chat.rs:641-656）连记都不记 | 先补记录；真正转图等有人要 | 2（只记录） | 代码确认 | G59 GT38 H68 MT18 | 做了一部分（PR #144：Chat、Responses、Gemini 客户端收得到图；Messages 客户端只记丢失，另开分支做） |
+| 缺7 | Chat 客户端用 Google 的 extra_body 写法设思考预算，不生效 | 读出来，优先于 reasoning_effort。gemini/thinking_outbound_test.go | chat.rs:85 记丢失 | chat.rs 读这一处 | 20 | 代码确认；有多少客户端这么写没查 | GT3 G64 | 已做（PR #144） |
 | 缺8 | Codex 长对话走 WebSocket，每轮都重传整段历史；停 5 分钟再问就重连 | 同一条连接只发新增的部分，历史对不上就发全量；空闲 50 分钟才关。openai/responses/websocket_retention.go:36-113、websocket_executor.go:43-50 | src/ws.rs:103-110 每轮发全量，33-34 空闲 5 分钟就关 | 先实测缓存命中有没有差别。可以先只改空闲时间 | 1 起 | 代码确认；收益没测 | C1 C2 T48 R91 | 没做 |
 
 ### 顺手的小修（10 件）
 
 | 编号 | 用户会看到的现象 | AxonHub 怎么做 | 我们现在怎么做 | 怎么改 | 大概几行 | 把握 | 附录 | 状态 |
 |---|---|---|---|---|---|---|---|---|
-| 小1 | Codex 接别家时看不到“写了多少缓存”，Chat 客户端也看不到 | 回写缓存写入量。openai/responses/usage.go、openai/usage.go:15 | responses.rs:762、chat.rs:520 只写缓存读取量 | 各加一行 | 2 | 代码确认 | R66 H60 | 没做 |
-| 小2 | SGLang 上的模型，思考用量显示 0 | 也读顶层的 reasoning_tokens。openai/usage.go:94-97 | chat.rs:511 只读嵌套的 | 加一个来源 | 1 | 代码确认 | H59 | 没做 |
-| 小3 | 缓存标记超过 4 个时，去掉的不是最没用的那个 | 结构上的标记先去工具的，再去 system 的。anthropic/ensure_cache_control.go:262-277 | cache_marks.rs:60-66 先去 system，再去工具。Claude 的缓存次序是工具在最前，靠前的工具标记最没用 | 对调两步 | 2 | 代码确认 | M49 | 没做 |
+| 小1 | Codex 接别家时看不到“写了多少缓存”，Chat 客户端也看不到 | 回写缓存写入量。openai/responses/usage.go、openai/usage.go:15 | responses.rs:762、chat.rs:520 只写缓存读取量 | 各加一行 | 2 | 代码确认 | R66 H60 | 已做（PR #144） |
+| 小2 | SGLang 上的模型，思考用量显示 0 | 也读顶层的 reasoning_tokens。openai/usage.go:94-97 | chat.rs:511 只读嵌套的 | 加一个来源 | 1 | 代码确认 | H59 | 已做（PR #144） |
+| 小3 | 缓存标记超过 4 个时，去掉的不是最没用的那个 | 结构上的标记先去工具的，再去 system 的。anthropic/ensure_cache_control.go:262-277 | cache_marks.rs:60-66 先去 system，再去工具。Claude 的缓存次序是工具在最前，靠前的工具标记最没用 | 对调两步 | 2 | 代码确认 | M49 | 已做（PR #144） |
 | 小4 | 开了“空回复重试”时，被审核拦下的请求会换号再发一次，白花钱 | 被拦算有结果，不重试。llm/pipeline/empty_response.go:31-167 | src/tap.rs:366-374、381-383 只看有没有内容；src/proxy.rs:932，默认关 | 这几个停止原因按有结果算 | 4 | 代码确认；默认不受影响 | G74 GT42 GT47 | 没做 |
 | 小5 | Codex 非流式时，几项输出的次序可能乱 | 按序号排。openai/responses/aggregator.go:816-835 | src/compact.rs:52-56 按到达次序拼 | 按 output_index 排 | 6 | 代码确认；少见 | C17 | 没做 |
-| 小6 | 只看参数结束事件的客户端拿不到工具名 | 结束事件带 name 和 call_id。openai/responses/inbound_stream.go:1190-1198 | responses.rs:884-886 只写参数 | 加两项 | 2 | 代码确认；没见客户端报错 | C15 | 没做 |
+| 小6 | 只看参数结束事件的客户端拿不到工具名 | 结束事件带 name 和 call_id。openai/responses/inbound_stream.go:1190-1198 | responses.rs:884-886 只写参数 | 加两项 | 2 | 代码确认；没见客户端报错 | C15 | 已做（PR #144） |
 | 小7 | 同一会话换了 OpenAI 组织，用量可能记到旧组织上 | 组织头参与认连接。openai/responses/websocket_executor_test.go:766-806 | src/proxy.rs:712 的名单没有 openai-organization、openai-project | 名单加两项 | 1 | 代码确认；少见 | T49 | 没做 |
-| 小8 | 失败的请求没有带回用量 | 先记用量再报错。openai/responses/outbound_stream.go:766-780 | responses.rs:570-573 不读 usage | 加一行 | 3 | 代码确认；账本从上游事件另读 | R68 | 没做 |
-| 小9 | 推理密文只在开头给、结尾没给时丢失（个别中转） | 结尾没有就用开头的。openai/responses/outbound_stream.go:315-324 | responses.rs:500 只读结尾的 | 记住开头的值 | 5 | 代码确认；没抓到实例 | R53 | 没做 |
-| 小10 | Gemini 一次回了几个候选，只用第一个，没有记录 | 每个都输出。gemini/outbound_stream_test.go 的 PreservesMultipartThoughts | gemini.rs:518 只取第一个 | 记一条丢失 | 1 | 代码确认；正常不会发生 | GT7 | 没做 |
+| 小8 | 失败的请求没有带回用量 | 先记用量再报错。openai/responses/outbound_stream.go:766-780 | responses.rs:570-573 不读 usage | 加一行 | 3 | 代码确认；账本从上游事件另读 | R68 | 已做（PR #144） |
+| 小9 | 推理密文只在开头给、结尾没给时丢失（个别中转） | 结尾没有就用开头的。openai/responses/outbound_stream.go:315-324 | responses.rs:500 只读结尾的 | 记住开头的值 | 5 | 代码确认；没抓到实例 | R53 | 已做（PR #144） |
+| 小10 | Gemini 一次回了几个候选，只用第一个，没有记录 | 每个都输出。gemini/outbound_stream_test.go 的 PreservesMultipartThoughts | gemini.rs:518 只取第一个 | 记一条丢失 | 1 | 代码确认；正常不会发生 | GT7 | 已做（PR #144） |
 
 ### 这次核对新发现的（53 件之外）
 
@@ -142,7 +142,7 @@
 | 新5 | 转到 DeepSeek 的 messages 接口可能 400 | 给历史助手消息补空 thinking 块 | 没做 | M48 |
 | 新6 | 正文没收完就判断流式，长对话拿不到回复 | 先收完再判断 | 已做（#142） | - |
 | 新7 | 正文没收完就选路，服务层级等还读不到 | 收完整个正文再选路 | 正在做（分支 fix/forward-gaps，还没有提交） | - |
-| 新8 | 两个推理项交错时签名可能配错 | 按项缓冲；先录一段真实流确认会不会交错 | 没做 | MT6 |
+| 新8 | 两个推理项交错时签名可能配错 | 按项缓冲；先录一段真实流确认会不会交错 | 没做 | 已做（PR #144） |
 
 ## 三、六件待定的决定
 
@@ -442,7 +442,7 @@
 | M45 | 不做 | 签名先于推理文字到、多个推理项交错 | 缓冲、按项分组（inbound_stream.go:228-438） | inbound_stream_pending_signature_test.go | 按到达顺序排队 | 做法不同 | 两个推理项交错时同 MT6 | 不做 |
 | M46 | 不做 | 非 Anthropic 上游的推理写给 Claude Code，没有签名 | 编一个随机签名（inbound_stream.go:77-80,298-301） | 为了让客户端收下 | 从不编造（signature.rs:3）；用 carry 标记回传 | 我们更好 | 无 | 不做（伪造类） |
 | M47 | 已有 | redacted_thinking 流式和整段 | 完整搬运（outbound_stream.go:231-243；inbound_stream.go:755-819） | outbound_stream_redacted_test.go | messages.rs:186-190,264-267,578 | 一样 | 无 | 不做 |
-| M48 | 新5 | DeepSeek Anthropic 接口：开推理时历史助手消息要有 thinking 块 | 每条缺的补空块；effort 用 output_config，不用 adaptive（outbound_convert.go:34-87,150-175） | DeepSeek_EnsureThinkingBlocks* 测试 | 没本厂签名的推理直接丢 | 缺 | 转到 DeepSeek 的 messages 接口可能 400 | 做，先实测 |
+| M48 | 新5 | DeepSeek Anthropic 接口：开推理时历史助手消息要有 thinking 块 | 每条缺的补空块；effort 用 output_config，不用 adaptive（outbound_convert.go:34-87,150-175） | DeepSeek_EnsureThinkingBlocks* 测试 | 没本厂签名的推理直接丢 | 缺 | 转到 DeepSeek 的 messages 接口可能 400 | 已做（PR #144；直连 DeepSeek 实测：历史缺 thinking 回 400，补的空块回 200） |
 | M49 | 小3 | 缓存标记超过 4 个 | 删不能标的、从最早消息起裁（ensure_cache_control.go:21-40,225-280） | regression 测试 8 个 | 裁剪顺序和 AxonHub 不同（cache_marks.rs:60-66） | 做法不同 | 无 | 不做 |
 | M50 | 定1 | 客户端标了部分断点时补足断点 | 自动补 tools、system、末尾、往前 20 块（ensure_cache_control.go:298-464） | — | 从不自己补 | 做法不同 | 少量缓存命中损失 | 不做 |
 | M51 | 已有 | thinking 块、空文字上的缓存标记 | 清掉（ensure_cache_control.go:381-401,640-648） | Anthropic 不许 | 读写时本来就不带（cache_marks.rs:38；messages.rs:233） | 一样 | 无 | 不做 |
