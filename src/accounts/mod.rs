@@ -1195,6 +1195,7 @@ impl Pool {
                 now_ms: now_ms(),
                 renewed: false,
                 stripped: false,
+                auto_cache: false,
                 remote: false,
                 sealed: false,
             });

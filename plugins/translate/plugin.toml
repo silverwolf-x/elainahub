@@ -118,6 +118,12 @@ default = true
 label = { zh = "保留 Anthropic 缓存断点，最多 4 个（禁用后全部移除）", en = "Keep cache breakpoints for Anthropic, at most 4. Off: all are removed" }
 
 [[setting]]
+key = "auto_cache"
+type = "bool"
+default = true
+label = { zh = "Anthropic 自动缓存（仅转换带工具或已有回复的请求，写入后未复用可能增加费用）", en = "Anthropic automatic caching for converted requests with tools or prior replies. Unused cache writes may cost more." }
+
+[[setting]]
 key = "loss_report"
 type = "bool"
 default = true

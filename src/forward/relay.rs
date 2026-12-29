@@ -750,6 +750,7 @@ impl Relay {
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            auto_cache: false,
             remote: false,
             sealed: false,
         });
@@ -776,6 +777,7 @@ impl Relay {
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            auto_cache: false,
             remote: false,
             sealed: false,
         });
