@@ -152,7 +152,7 @@ pub struct Channel {
     /// 流开始后这么多秒没有新字节就断开。
     pub stream_timeout: u32,
     pub own_stream_timeout: Option<u32>,
-    /// 流式请求发出后这么多秒等不到首字就换人。
+    /// 每次尝试等待响应头和首块数据的时限，0 不限。
     pub first_timeout: u32,
     pub own_first_timeout: Option<u32>,
     /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
@@ -293,7 +293,7 @@ impl Default for Config {
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
             proxy: String::new(),
-            replay_unknown: true,
+            replay_unknown: false,
             auto_enable_models: true,
             sticky_minutes: 60,
             quota_percent: 95,

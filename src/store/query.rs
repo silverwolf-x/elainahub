@@ -187,7 +187,7 @@ fn compact(row: &Stmt<'_>, at: i32) -> Option<Compact> {
 /// `priced` 是花费插件开着。关掉就不显示花费。
 fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
     let model = row.text(3);
-    let attempts: u8 = small(row, 7);
+    let attempts: u32 = small(row, 7);
     let sent = maybe_text(row, 27).unwrap_or_else(|| if attempts > 0 { model.clone() } else { String::new() });
     let cost = if priced { cost::cost(row, 41) } else { Cost::default() };
     RequestView {
@@ -232,13 +232,13 @@ fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
 }
 
 /// 一条请求的几组头：第几次尝试，发出、收到、流内。
-fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<Vec<(u8, [HeaderList; 3])>, DbError> {
+fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<Vec<(u32, [HeaderList; 3])>, DbError> {
     let mut rows = db.prepare("SELECT key, req, res, stream FROM headers WHERE key BETWEEN ?1 AND ?2 ORDER BY key")?;
     rows.bind_all(&[Value::Int(header_key(id, 0)), Value::Int(header_key(id, u8::MAX))])?;
     let mut out = Vec::new();
     while rows.step()? {
         let lists = [pairs.decode(rows.column(1))?, pairs.decode(rows.column(2))?, pairs.decode(rows.column(3))?];
-        out.push(((rows.int(0) & 0xff) as u8, lists));
+        out.push(((rows.int(0) & 0xff) as u32, lists));
     }
     Ok(out)
 }
@@ -452,7 +452,7 @@ fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbErr
     let key = i64::try_from(id).unwrap_or(i64::MAX);
     let mut views = db.rows(ONE, &[Value::Int(key)], |r| view(r, priced))?;
     let Some(view) = views.pop() else { return Ok(None) };
-    let mut all: HashMap<u8, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
+    let mut all: HashMap<u32, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
         "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request_info WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,

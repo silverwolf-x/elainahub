@@ -21,7 +21,7 @@ const CHUNK: usize = 256;
 #[derive(Serialize, Deserialize)]
 struct Owed {
     time_ms: i64,
-    seq: u8,
+    seq: u32,
     channel: u32,
     account: u32,
     status: u16,

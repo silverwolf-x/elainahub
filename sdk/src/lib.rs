@@ -302,7 +302,7 @@ pub struct PickView<'a> {
 #[repr(C)]
 pub struct AttemptView<'a> {
     /// 从 1 开始。
-    pub seq: u8,
+    pub seq: u32,
     /// 发往上游的协议。
     pub protocol: u8,
     pub request: &'a RequestView<'a>,
@@ -353,7 +353,7 @@ pub struct Tokens {
 /// 写线程解析好的一次尝试。没有的文本是 [`Str::NONE`]，没有的小数是 NaN。
 #[repr(C)]
 pub struct TryView<'a> {
-    pub seq: u8,
+    pub seq: u32,
     pub rule: u8,
     /// 1 表示事件超出上限，事实不完整。2 表示响应压缩过，读不了。
     pub partial: u8,

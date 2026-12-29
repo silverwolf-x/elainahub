@@ -387,6 +387,7 @@ pub(crate) struct Answer {
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
+    pub(crate) error_cut: bool,
     /// 还没收完的事件。扣着它，断流时客户端手里就没有半截的数据。
     tail: Vec<Bytes>,
     tail_bytes: usize,
@@ -407,6 +408,7 @@ impl Answer {
             tap: None,
             sse: false,
             error: Bytes::new(),
+            error_cut: false,
             tail: Vec::new(),
             tail_bytes: 0,
             torn: false,

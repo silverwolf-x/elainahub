@@ -329,6 +329,7 @@ impl Route {
             }
             let delay = |end: i64| Duration::from_millis((end - now).max(1) as u64);
             let soon = cool.map(delay).filter(|d| {
+                if queued { return true }
                 let now = Instant::now();
                 let cutoff = *recovery.get_or_insert_with(|| now + RECOVERY);
                 now + *d <= cutoff && end.is_none_or(|at| now + *d <= at)

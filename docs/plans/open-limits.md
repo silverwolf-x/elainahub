@@ -6,12 +6,19 @@
 |---|---|
 | upload.rs 单次 64、合计 128 MiB 防止重放占满内存 | max_body_mb、max_total_body_mb 默认 0，内存随并发正文增长。单份无法容纳回 413，暂满等额度。拒收后的 64 MiB、2 秒仅回收连接 |
 | route.rs 名额、短恢复共等 5 秒 | wait_timeout 秒默认 0，与正文共用。RPM 和并发按账号 FIFO，纯冷却最多等一个分钟窗口 60 秒且不续期 |
-| route.rs、config/read.rs 默认 4 次，1–10 | max_tries 默认 0，试完候选。地址失败排除同渠道同地址，结果未知重放仍全请求共享一次，默认开 |
+| route.rs、config/read.rs 默认 4 次，1–10 | max_tries 默认 0，试完候选。地址失败排除同渠道同地址，结果未知重放仍全请求共享一次，默认关 |，关闭时将错误交给客户端，开启可能重复计费
 | proxy.rs 上传和非流式 600 秒、流式 240 秒、上游排队 600 秒 | 删除总期限。保留上传无数据 120 秒，等额度不计。保留上游排队 60 秒提交和 30 秒保活，网关排队保活在下一步实现 |
-| config/read.rs 首字 120 秒（10–240）、流空闲 180 秒（10–3600） | first_timeout 600 秒、stream_timeout 180 秒，均可关闭。WS 发送 60 秒并入单次首字期限 |
+| config/read.rs 首字 120 秒（10–240）、流空闲 180 秒（10–3600） | first_timeout 600 秒、stream_timeout 180 秒，均可关闭。WS 发送 60 秒并入单次首字期限 |，首字期限也适用于非流式和压缩
 | upstream.rs 建连 10 秒、ws.rs 握手 15 秒 | 含 TLS 建连 30 秒，WS 握手仍 15 秒，便于换路 |
 | ws.rs 消息 32、relay.rs 转换事件 16、proxy.rs 整体回复 32 MiB | 响应不限，直通 32 MiB 提前提交仅作内存优化 |
 | scan.rs 模型名 4096 字节、translate/carry.rs 文本 1 MiB | 去掉拒绝或丢弃，保留内部采样 |
+
+## 2a 收尾
+
+- 等待沿用进入时的 Route。新增账号和换密钥产生的新账号对象不加入旧请求。旧对象移除、停用会通知等待者，改选原候选或返回错误。还有队可排时在最早恢复点重新选路，只有纯冷却等待受 60 秒约束。
+- 内存、费用、插件序号统一 u32，未发布的 ABI 5 同步改布局。保留库版本 7，headers 键只有 8 位序号，第 256 次起只省略头，明细和费用继续记录。
+- HTTP/1 按次比较写入进度。建连失败换地址，复用连接零写入可重连一次。已写出或无法确认进度时，默认将错误交给客户端。开启后全程最多重放一次，可能重复计费。客户端可自行重试。
+- AxonHub llm/pipeline/pipeline.go:349–391 对超时允许换渠道。sub2api gateway_upstream_transport_error.go:52–68 对非取消传输错误允许换号。这里再区分是否写出，避免已受理请求重复计费。
 
 sub2api config.go:2602–2749 的正文 256 MiB、响应头 600 秒、流空闲 180 秒、换号 10 次、排队 30/120 秒与 new-api common/init.go:115–193 的 128 MiB、1800 秒、300 秒不同。沿用两家的单位，按用户要求默认放开。AxonHub biz/system.go:322–327 用 0 关闭超时。new-api service/http_client.go:85 拨号 30 秒，sub2api repository/http_upstream.go:65–68 拨号和 TLS 各 10 秒。
 

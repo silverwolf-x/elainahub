@@ -119,7 +119,7 @@ pub struct RequestView {
     pub reported_model: String,
     pub model_mismatch: bool,
     pub status: u16,
-    pub attempts: u8,
+    pub attempts: u32,
     pub stream: bool,
     pub aborted: bool,
     pub gw_us: u32,
@@ -546,7 +546,7 @@ pub enum Transport {
 /// 热路径交给写线程的一次尝试。写线程解析后得到 `AttemptFacts`。
 #[derive(Clone, Debug)]
 pub struct Try {
-    pub seq: u8,
+    pub seq: u32,
     pub channel_id: u32,
     pub account_id: u32,
     pub channel: Arc<str>,
@@ -692,7 +692,7 @@ pub struct Finding {
     #[serde(flatten)]
     pub verdict: Verdict,
     /// 请求编号和第几次尝试。
-    pub sample: Option<(u64, u8)>,
+    pub sample: Option<(u64, u32)>,
     pub dedup_key: String,
 }
 
@@ -730,7 +730,7 @@ pub struct RequestState {
 pub struct AttemptState<'a> {
     pub req: &'a RequestState,
     /// 从 1 开始。
-    pub seq: u8,
+    pub seq: u32,
     /// 发往上游的协议。
     pub protocol: Protocol,
     pub channel: u32,
@@ -811,7 +811,7 @@ pub struct RequestRecord {
     /// 失败时的上游错误正文，至多 64 KiB。
     pub error_body: Bytes,
     /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
-    pub efforts: Vec<(u8, Option<Box<str>>)>,
+    pub efforts: Vec<(u32, Option<Box<str>>)>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -847,7 +847,7 @@ pub struct TryView {
     /// 0 没退回；1 冷却中，2 握手状态码，3 连不上，4 超时，5 升级失败，6 请求体不是 JSON。
     pub ws_fallback: u8,
     pub ws_error: Option<String>,
-    pub seq: u8,
+    pub seq: u32,
     pub channel: String,
     pub account: String,
     pub model_sent: String,

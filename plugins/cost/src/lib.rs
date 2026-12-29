@@ -179,7 +179,7 @@ impl Cost {
         &self,
         prices: (&Manual, &Table),
         view: &RecordView<'_>,
-        (seq, channel, model): (u8, u32, &str),
+        (seq, channel, model): (u32, u32, &str),
         tokens: &Tokens,
         terms: Terms,
         out: &Out,

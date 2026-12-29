@@ -34,7 +34,7 @@ const MAX_ERROR_BODY: usize = 64 * 1024;
 const TORN: usize = 4096;
 
 pub struct ParsedTry {
-    pub seq: u8,
+    pub seq: u32,
     pub channel_id: u32,
     pub account_id: u32,
     pub channel: Arc<str>,
@@ -716,7 +716,7 @@ pub(crate) fn program(headers: &HeaderMap) -> String {
 struct Context<'a> {
     known: Known<'a>,
     sent: &'a ReqFacts,
-    efforts: &'a [(u8, Option<Box<str>>)],
+    efforts: &'a [(u32, Option<Box<str>>)],
     /// 最后一次尝试的响应没有收完。
     cut: bool,
 }

@@ -533,7 +533,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         check_listen(&config.listen).map_err(|e| server.wrong("listen", e))?;
         config.allowed_hosts = server.list("allowed_hosts")?.unwrap_or_default();
         config.proxy = proxy(&server, secret)?;
-        config.replay_unknown = server.flag("replay_unknown")?.unwrap_or(true);
+        config.replay_unknown = server.flag("replay_unknown")?.unwrap_or(false);
         config.auto_enable_models = server.flag("auto_enable_models")?.unwrap_or(true);
         config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
