@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, data_url, now};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, joined, push, source_of, write_url,
@@ -553,6 +553,9 @@ impl Upstream {
             "message" => {
                 for part in item.list("content").iter().filter(|_| !streamed) {
                     flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                    for annotation in part.list("annotations") {
+                        cite(annotation, flow);
+                    }
                 }
             }
             "reasoning" => {
@@ -599,6 +602,14 @@ impl Upstream {
     }
 }
 
+/// 只带网页引用；文件引用没有网址。
+fn cite(annotation: &Node<'_>, flow: &mut Flow) {
+    match Cite::read(annotation) {
+        Some(cite) => flow.cite(cite),
+        None => flow.losses.add("response.output[].content[].annotations"),
+    }
+}
+
 impl Reader for Upstream {
     fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         let index = data.number("output_index");
@@ -620,6 +631,11 @@ impl Reader for Upstream {
             "response.output_text.delta" | "response.refusal.delta" => {
                 self.see(index);
                 flow.text(delta);
+            }
+            "response.output_text.annotation.added" => {
+                if let Some(annotation) = data.get("annotation") {
+                    cite(annotation, flow);
+                }
             }
             "response.reasoning_summary_part.added" => {
                 if self.parts > 0 {
@@ -741,6 +757,9 @@ struct Item {
     name: String,
     namespace: Option<String>,
     seal: Option<String>,
+    /// 正文引用，逗号分隔的 JSON。
+    cites: String,
+    cited: usize,
 }
 
 impl Item {
@@ -757,7 +776,7 @@ impl Item {
             Shape::Call(Form::Search) => "tsc_",
         };
         let (text, call_id, name) = Default::default();
-        Item { shape, id: ids.next(prefix), text, call_id, name, namespace: None, seal: None }
+        Item { shape, id: ids.next(prefix), text, call_id, name, namespace: None, seal: None, cites: String::new(), cited: 0 }
     }
 
     fn call(form: Form, id: &str, name: &str, namespace: Option<&String>, ids: &mut Ids) -> Item {
@@ -794,7 +813,7 @@ impl Item {
                 o.str("role", "assistant");
                 o.list("content", |l| {
                     if done {
-                        l.object(|o| write_part(o, &self.text));
+                        l.object(|o| write_part(o, &self.text, &self.cites));
                     }
                 });
             }
@@ -827,10 +846,15 @@ impl Item {
     }
 }
 
-fn write_part(o: &mut Object<'_>, text: &str) {
+fn write_part(o: &mut Object<'_>, text: &str, cites: &str) {
     o.str("type", "output_text");
     o.escaped("text", text);
-    o.raw("annotations", "[]");
+    o.raw("annotations", &format!("[{cites}]"));
+}
+
+fn write_cite(o: &mut Object<'_>, cite: &Cite) {
+    o.str("type", "url_citation");
+    cite.fields(o);
 }
 
 fn write_summary(o: &mut Object<'_>, text: &str) {
@@ -959,7 +983,7 @@ impl Client {
         if item.shape == Shape::Message {
             self.about("response.content_part.added", &item.id, out, |o| {
                 o.put("content_index", 0);
-                o.object("part", |o| write_part(o, ""));
+                o.object("part", |o| write_part(o, "", ""));
             });
         }
         self.open = Some(item);
@@ -990,7 +1014,7 @@ impl Client {
                 });
                 self.about("response.content_part.done", id, out, |o| {
                     o.put("content_index", 0);
-                    o.object("part", |o| write_part(o, text));
+                    o.object("part", |o| write_part(o, text, &item.cites));
                 });
             }
             Shape::Reasoning if !text.is_empty() => {
@@ -1053,6 +1077,25 @@ impl Write for Client {
         json::escape(&mut item.text, data);
         self.begin(item, out);
         self.close(out);
+    }
+
+    fn cite(&mut self, cite: &Cite, out: &mut String) {
+        if self.shape() != Some(Shape::Message) {
+            let item = Item::new(Shape::Message, &mut self.ids);
+            self.begin(item, out);
+        }
+        let Some(mut item) = self.open.take() else { return };
+        self.about("response.output_text.annotation.added", &item.id, out, |o| {
+            o.put("content_index", 0);
+            o.put("annotation_index", item.cited);
+            o.object("annotation", |o| write_cite(o, cite));
+        });
+        if item.cited > 0 {
+            item.cites.push(',');
+        }
+        json::object(&mut item.cites, |o| write_cite(o, cite));
+        item.cited += 1;
+        self.open = Some(item);
     }
 
     fn thinking(&mut self, text: &str, out: &mut String) {
@@ -1124,10 +1167,20 @@ impl Write for Client {
 /// 写给 Responses 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let mut output = String::new();
-    for piece in &answer.pieces {
+    // 引用挂在最后一段正文上。
+    let last = answer.pieces.iter().rposition(|p| matches!(p, Piece::Text(_)));
+    for (at, piece) in answer.pieces.iter().enumerate() {
         let item = match piece {
             Piece::Text(text) => {
                 let mut item = Item::new(Shape::Message, ids);
+                if Some(at) == last {
+                    for cite in &answer.cites {
+                        if !item.cites.is_empty() {
+                            item.cites.push(',');
+                        }
+                        json::object(&mut item.cites, |o| write_cite(o, cite));
+                    }
+                }
                 json::escape(&mut item.text, text);
                 item
             }

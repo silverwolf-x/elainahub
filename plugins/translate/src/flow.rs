@@ -1,14 +1,14 @@
 //! 上游的响应怎么变成客户端的响应。读取函数把每个事件拆成几步交给 `Flow`，它排好次序再写出。
 //! 每个增量当场写出，不等签名，也不等用量。时间 O(事件长度)。
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use elaina_plugin::protocol;
 
 use crate::carry;
 use crate::custom_tools::{Decoder, Form};
 use crate::ir::{Losses, Stop, Usage};
-use crate::json::{self, Kind, Node};
+use crate::json::{self, Kind, Node, Object};
 use crate::names::{Name, Names};
 use crate::signature;
 
@@ -22,6 +22,36 @@ pub trait Reader: Send {
     fn done(&mut self, _flow: &mut Flow) {}
 }
 
+/// 回答引用的一个网址。位置按字符计，只有 OpenAI 系的上游给。
+#[derive(Clone)]
+pub struct Cite {
+    pub url: String,
+    pub title: String,
+    pub span: Option<(u64, u64)>,
+}
+
+impl Cite {
+    /// Chat 套在 `url_citation` 里，Responses 和 Messages 摊平写。没有网址的不是这一种。
+    pub fn read(node: &Node<'_>) -> Option<Cite> {
+        let inner = node.get("url_citation").unwrap_or(node);
+        let at = |key| inner.get(key).and_then(Node::as_u64);
+        Some(Cite {
+            url: inner.str("url").filter(|u| !u.is_empty())?.to_owned(),
+            title: inner.str("title").unwrap_or_default().to_owned(),
+            span: at("start_index").zip(at("end_index")),
+        })
+    }
+
+    pub fn fields(&self, o: &mut Object<'_>) {
+        o.str("url", &self.url);
+        o.str("title", &self.title);
+        if let Some((start, end)) = self.span {
+            o.put("start_index", start);
+            o.put("end_index", end);
+        }
+    }
+}
+
 /// 按客户端的协议写。每个方法都把字节追加到 `out`。块一个一个来，不会交错。
 pub trait Writer: Send {
     fn start(&mut self, id: &str, model: &str, out: &mut String);
@@ -29,6 +59,8 @@ pub trait Writer: Send {
     fn thinking(&mut self, text: &str, out: &mut String);
     /// 一张图，data URL 或网址。只有放得下它的客户端协议才会收到，见 `Flow::image`。
     fn image(&mut self, _url: &str, _out: &mut String) {}
+    /// 正文引用的网址。
+    fn cite(&mut self, _cite: &Cite, _out: &mut String) {}
     /// 推理块结束，带着给客户端的签名。
     fn seal(&mut self, seal: Option<&str>, out: &mut String);
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, out: &mut String);
@@ -87,6 +119,7 @@ enum Waiting {
     Call { slot: u64, id: String, name: String, args: String, ended: bool },
     Text(String),
     Image(String),
+    Cite(Cite),
     Thinking(String),
     Seal(String, bool, Option<&'static str>),
 }
@@ -126,6 +159,7 @@ pub struct Flow {
     called: bool,
     open: Option<Open>,
     waiting: VecDeque<Waiting>,
+    cited: HashSet<(String, Option<(u64, u64)>)>,
     /// 正在写的推理块。封装 Claude 的签名时要原文，其余情况是空的。
     thought: Option<String>,
 }
@@ -163,6 +197,7 @@ impl Flow {
             called: false,
             open: None,
             waiting: VecDeque::new(),
+            cited: HashSet::new(),
             thought: None,
         }
     }
@@ -229,6 +264,27 @@ impl Flow {
         }
         self.end_thought();
         self.writer.image(url, &mut self.out);
+    }
+
+    /// Messages 的引用要服务器给的 `encrypted_index`，造不出来，记下来。上游重发同一条只算一次。
+    /// 时间 O(网址长度)，空间 O(引用总长)。
+    pub fn cite(&mut self, cite: Cite) {
+        if self.client == protocol::MESSAGES {
+            self.losses.add("response.annotations");
+            return;
+        }
+        if !self.cited.insert((cite.url.clone(), cite.span)) {
+            return;
+        }
+        self.send_cite(cite);
+    }
+
+    fn send_cite(&mut self, cite: Cite) {
+        if self.queued(|| Waiting::Cite(cite.clone())) {
+            return;
+        }
+        self.end_thought();
+        self.writer.cite(&cite, &mut self.out);
     }
 
     pub fn thinking(&mut self, text: &str) {
@@ -390,6 +446,7 @@ impl Flow {
             match next {
                 Waiting::Text(text) => self.text(&text),
                 Waiting::Image(url) => self.image(&url),
+                Waiting::Cite(cite) => self.send_cite(cite),
                 Waiting::Thinking(text) => self.thinking(&text),
                 Waiting::Seal(value, redacted, of) => self.seal_from(of, &value, redacted),
                 Waiting::Call { slot, id, name, args, ended } => {
@@ -479,6 +536,7 @@ pub struct Answer {
     pub stop: Stop,
     pub usage: Usage,
     pub tier: String,
+    pub cites: Vec<Cite>,
 }
 
 /// 非流式：先攒着，结束时一次写出。
@@ -514,6 +572,10 @@ impl Writer for Collector {
 
     fn image(&mut self, url: &str, _out: &mut String) {
         self.answer.pieces.push(Piece::Image(url.to_owned()));
+    }
+
+    fn cite(&mut self, cite: &Cite, _out: &mut String) {
+        self.answer.cites.push(cite.clone());
     }
 
     fn thinking(&mut self, text: &str, _out: &mut String) {

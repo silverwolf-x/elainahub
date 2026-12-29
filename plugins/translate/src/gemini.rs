@@ -3,7 +3,7 @@
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, data_url};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url};
 use crate::ir::{
     status_of_code,
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Seal, Source, Stop,
@@ -578,8 +578,21 @@ impl Upstream {
         for part in candidate.get("content").map(|c| c.list("parts")).unwrap_or_default() {
             self.part(part, flow)?;
         }
-        if candidate.get("groundingMetadata").is_some() {
-            flow.losses.add("response.groundingMetadata");
+        // 引用：有 citationMetadata 用它，不然用搜索依据里的网页（同 AxonHub）。它按字节计位置，不带。
+        let sources = candidate.get("citationMetadata").map(|m| [m.list("citationSources"), m.list("citations")]);
+        let grounding = candidate.get("groundingMetadata");
+        let chunks = grounding.map(|g| g.list("groundingChunks")).unwrap_or_default();
+        let web = chunks.iter().filter_map(|c| c.get("web").or_else(|| c.get("retrievedContext")));
+        for source in sources.into_iter().flatten().flatten().chain(web) {
+            if let Some(url) = source.str("uri").filter(|u| !u.is_empty()) {
+                let title = source.str("title").unwrap_or_default().to_owned();
+                flow.cite(Cite { url: url.to_owned(), title, span: None });
+            }
+        }
+        if let Some(Kind::Object(fields)) = grounding.map(|g| &g.kind) {
+            for (key, _) in fields.0.iter().filter(|(k, _)| k != "groundingChunks") {
+                flow.losses.add(&format!("response.groundingMetadata.{key}"));
+            }
         }
         match candidate.str("finishReason") {
             None | Some("FINISH_REASON_UNSPECIFIED") => {}
@@ -625,17 +638,19 @@ pub struct Client {
     id: String,
     model: String,
     call: Option<(String, String, String)>,
+    cites: Vec<Cite>,
 }
 
 impl Client {
     pub fn new(mut ids: Ids) -> Client {
         let id = ids.next("");
-        Client { ids, id, model: String::new(), call: None }
+        Client { ids, id, model: String::new(), call: None, cites: Vec::new() }
     }
 
     fn chunk(&self, stop: Option<(Stop, &Usage)>, out: &mut String, part: Option<impl FnOnce(&mut Object<'_>)>) {
         sse(out, "", |o| {
-            write_candidate(o, stop.map(|(s, _)| s), |l| {
+            let cites: &[Cite] = if stop.is_some() { &self.cites } else { &[] };
+            write_candidate(o, stop.map(|(s, _)| s), cites, |l| {
                 if let Some(part) = part {
                     l.object(part);
                 }
@@ -649,7 +664,7 @@ impl Client {
     }
 }
 
-fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, parts: impl FnOnce(&mut List<'_>)) {
+fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, cites: &[Cite], parts: impl FnOnce(&mut List<'_>)) {
     o.list("candidates", |l| {
         l.object(|o| {
             o.object("content", |o| {
@@ -658,6 +673,20 @@ fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, parts: impl FnOnce(&m
             });
             if let Some(stop) = stop {
                 o.str("finishReason", stop_text(stop));
+            }
+            if !cites.is_empty() {
+                o.object("groundingMetadata", |o| {
+                    o.list("groundingChunks", |l| {
+                        for cite in cites {
+                            l.object(|o| {
+                                o.object("web", |o| {
+                                    o.str("uri", &cite.url);
+                                    o.str("title", &cite.title);
+                                });
+                            });
+                        }
+                    });
+                });
             }
             o.put("index", 0);
         });
@@ -697,6 +726,10 @@ impl Write for Client {
         if let Some((mime, data)) = data_url(url) {
             self.chunk(None, out, Some(|o: &mut Object<'_>| write_image(o, mime, data)));
         }
+    }
+
+    fn cite(&mut self, cite: &Cite, _out: &mut String) {
+        self.cites.push(cite.clone());
     }
 
     fn thinking(&mut self, text: &str, out: &mut String) {
@@ -751,7 +784,7 @@ pub fn error(message: &str, code: &str, out: &mut String) {
 /// 写给 Gemini 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     json::object(out, |o| {
-        write_candidate(o, Some(answer.stop), |l| {
+        write_candidate(o, Some(answer.stop), &answer.cites, |l| {
             for piece in &answer.pieces {
                 match piece {
                     Piece::Text(text) => l.object(|o| o.str("text", text)),

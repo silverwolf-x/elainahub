@@ -4,7 +4,7 @@
 use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write};
 use crate::ir::{
     status_of_code,
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Part, Reasoning, Request, Role, Seal, Source, Stop, Text,
@@ -673,6 +673,14 @@ pub struct Upstream {
     signature: String,
 }
 
+/// 只带网页引用；指向请求里文档的那些没有网址。
+fn cite(citation: &Node<'_>, flow: &mut Flow) {
+    match Cite::read(citation) {
+        Some(cite) => flow.cite(cite),
+        None => flow.losses.add("response.content[].citations"),
+    }
+}
+
 impl Upstream {
     fn block(&mut self, index: u64, block: &Node<'_>, flow: &mut Flow) {
         match block.str("type").unwrap_or_default() {
@@ -685,7 +693,12 @@ impl Upstream {
                 flow.seal(block.str("signature").unwrap_or_default(), false);
             }
             "redacted_thinking" => flow.seal(block.str("data").unwrap_or_default(), true),
-            "text" => flow.text(block.str("text").unwrap_or_default()),
+            "text" => {
+                flow.text(block.str("text").unwrap_or_default());
+                for citation in block.list("citations") {
+                    cite(citation, flow);
+                }
+            }
             kind => flow.losses.add(&format!("response.content[].{kind}")),
         }
     }
@@ -711,6 +724,11 @@ impl Reader for Upstream {
                 let Some(delta) = data.get("delta") else { return Ok(()) };
                 match delta.str("type").unwrap_or_default() {
                     "text_delta" => flow.text(delta.str("text").unwrap_or_default()),
+                    "citations_delta" => {
+                        if let Some(citation) = delta.get("citation") {
+                            cite(citation, flow);
+                        }
+                    }
                     "thinking_delta" => flow.thinking(delta.str("thinking").unwrap_or_default()),
                     "signature_delta" => self.signature.push_str(delta.str("signature").unwrap_or_default()),
                     "input_json_delta" => {

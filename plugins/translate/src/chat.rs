@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, now};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Message, Part, Reasoning, Request, Role, Source, Stop,
     Text, Thinking, Tool, ToolResult, Usage, joined, push, source_of, text_of, write_url,
@@ -799,10 +799,6 @@ impl Upstream {
 
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         self.reasoning(message, flow);
-        // 来源链接还写不过去，记下来。
-        if !message.list("annotations").is_empty() {
-            flow.losses.add("response.annotations");
-        }
         match message.get("content") {
             Some(Node { kind: Kind::Text(text), .. }) => self.content(text, flow),
             Some(content) => self.content(&text_of(content.clone()), flow),
@@ -810,6 +806,12 @@ impl Upstream {
         }
         if let Some(text) = message.str("refusal") {
             flow.text(text);
+        }
+        for annotation in message.list("annotations") {
+            match Cite::read(annotation) {
+                Some(cite) => flow.cite(cite),
+                None => flow.losses.add("response.annotations"),
+            }
         }
         // OpenRouter 画的图。
         for url in message.list("images").iter().filter_map(|i| i.at(&["image_url", "url"]).and_then(Node::text)) {
@@ -942,6 +944,11 @@ fn write_call(o: &mut Object<'_>, name: &str, args: &str, custom: bool) {
     });
 }
 
+fn write_cite(o: &mut Object<'_>, cite: &Cite) {
+    o.str("type", "url_citation");
+    o.object("url_citation", |o| cite.fields(o));
+}
+
 fn write_image(o: &mut Object<'_>, url: &str) {
     o.str("type", "image_url");
     o.object("image_url", |o| o.str("url", url));
@@ -986,6 +993,10 @@ impl Write for Client {
                 });
             });
         });
+    }
+
+    fn cite(&mut self, cite: &Cite, out: &mut String) {
+        self.chunk(None, out, |o| o.list("annotations", |l| l.object(|o| write_cite(o, cite))));
     }
 
     fn thinking(&mut self, text: &str, out: &mut String) {
@@ -1071,6 +1082,13 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                     }
                     if !reasoning.is_empty() {
                         o.str("reasoning_content", &reasoning);
+                    }
+                    if !answer.cites.is_empty() {
+                        o.list("annotations", |l| {
+                            for cite in &answer.cites {
+                                l.object(|o| write_cite(o, cite));
+                            }
+                        });
                     }
                     if !images.is_empty() {
                         o.list("images", |l| {
