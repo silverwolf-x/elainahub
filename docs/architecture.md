@@ -239,6 +239,7 @@ tests/          公开接口测试
 | 流中断超时 `stream_timeout` | 180 s | 全局可设 10–3600，渠道可覆盖 |
 | 提交前总预算，流式 | 240 s | `proxy.rs` 的 `STREAM_BUDGET` |
 | 提交前总预算，非流式 | 600 s | `PLAIN_BUDGET`；压缩请求提交后的空闲时限也用它 |
+| 只收到注释的流式请求提交 / 放弃 | 60 s / 600 s | `QUEUE_COMMIT`、`QUEUE_LIMIT`，从发给上游算起 |
 | 读错误正文 | 10 s | `ERROR_BODY_WAIT` |
 | 等短冷却 | 至多 5 s | `route.rs` 的 `WAIT` |
 | 空闲连接 | 300 s，每主机 16 个 | HTTP/1.1 |
