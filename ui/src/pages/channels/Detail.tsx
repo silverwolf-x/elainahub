@@ -1,8 +1,8 @@
 import { t } from "nsh/i18n";
 import { computed, List, OffscreenCanvas, signal, View, windowSize } from "nsh";
 import { type Channel, firstOf, paceOf, rateOf } from "../../api";
-import { Jump, See } from "../../shell/Jump";
-import { FAILURES } from "../../shell/routes";
+import { Jump } from "../../shell/Jump";
+import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, Switch, TextField, tip, type Tone } from "../../ui";
 import { AccountDrawer } from "./Account";
@@ -26,12 +26,14 @@ function numbers(channel: Channel): StatItem[] {
   const pace = now ? paceOf(now) : null;
   const none = { value: "–", tone: "faint" as const };
   const good = usable(channel.accounts).length;
+  // 今天没有请求就没有可看的。
+  const see = (hint: string, sort = "") => (now?.requests ? { hint, press: () => toRequests({ ...mine, sort }) } : {});
   return [
-    { key: "count", label: t("channels.requests_today"), icon: "requests", value: T.count(now?.requests ?? 0), note: now?.requests ? <><If when={now.errors}><Jump label={t("board.see_failed")} query={{ ...mine, ...FAILURES }}><Mini icon="bad" tone="red" text={T.count(now.errors)} tip={t("board.see_failed")} /></Jump></If><See label={t("common.see_today")} query={mine} /></> : undefined },
-    { key: "cost", label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
-      note: now?.requests ? <><If when={now.unpriced}><Jump label={t("common.see_unpriced")} query={{ ...mine, unpriced: "1" }}><Mini icon="warn" tone="yellow" text={T.count(now.unpriced)} tip={t("common.see_unpriced")} /></Jump></If><See label={t("common.see_costly")} query={{ ...mine, sort: "cost" }} /></> : undefined },
-    { key: "rate", label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },
-    { key: "first", label: t("common.ttft"), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: now?.requests ? <><If when={pace != null}><Mini icon="speed" tone={T.level.speed(pace!)} text={T.speed(pace!)} tip={t("channels.speed")} /></If><See label={t("common.see_slow")} query={{ ...mine, sort: "ttft" }} /></> : undefined },
+    { key: "count", ...see(t("common.see_today")), label: t("channels.requests_today"), icon: "requests", value: T.count(now?.requests ?? 0), note: now?.requests ? <If when={now.errors}><Jump label={t("board.see_failed")} query={{ ...mine, ...FAILURES }}><Mini icon="bad" tone="red" text={T.count(now.errors)} tip={t("board.see_failed")} /></Jump></If> : undefined },
+    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
+      note: now?.requests ? <If when={now.unpriced}><Jump label={t("common.see_unpriced")} query={{ ...mine, unpriced: "1" }}><Mini icon="warn" tone="yellow" text={T.count(now.unpriced)} tip={t("common.see_unpriced")} /></Jump></If> : undefined },
+    { key: "rate", ...see(t("common.see_today")), label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },
+    { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.ttft"), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: now?.requests ? <If when={pace != null}><Mini icon="speed" tone={T.level.speed(pace!)} text={T.speed(pace!)} tip={t("channels.speed")} /></If> : undefined },
     { key: "ok", label: t("channels.usable_accounts"), icon: "account", value: String(good), unit: `/${channel.accounts.length}`, tone: good ? undefined : "red", note: channel.accounts.length ? <View class="flex-1"><Fleet accounts={channel.accounts} /></View> : undefined },
     ...windowsOf(channel.accounts).slice(0, 3).flatMap((label): StatItem[] => {
       const one = gaugeOf(channel.accounts, label);

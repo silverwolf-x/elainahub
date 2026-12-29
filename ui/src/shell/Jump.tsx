@@ -1,6 +1,5 @@
-import { t } from "nsh/i18n";
 import type { JSX } from "nsh";
-import { Label, PressArea, tip } from "../ui";
+import { PressArea, tip } from "../ui";
 import { WASH } from "../ui/tokens";
 import { toRequests } from "./routes";
 
@@ -13,5 +12,3 @@ export function Jump(props: { label: string; query: Record<string, string>; befo
     </PressArea>
   );
 }
-/** 大数字下面那行右边的“查看”。 */
-export const See = (props: { label: string; query: Record<string, string> }) => <Jump label={props.label} query={props.query} class="ml-auto"><Label size="xs" tone="brand" text={t("common.see")} tip={props.label} /></Jump>;
