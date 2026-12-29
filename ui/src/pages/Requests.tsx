@@ -143,18 +143,21 @@ const Tags = () => (
 );
 function Filters() {
   return (
-    <View class="flex-row flex-wrap items-center gap-2">
-      <SearchField class={narrow() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
-      <If when={narrow()} else={<Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} />}</Each>}>
-        <Popup label={t("requests.filters")} text={t("requests.filters")} n={active().length}>
-          <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
-        </Popup>
-      </If>
-      <Chosen kinds={TAGS} />
-      <Clear />
-      <If when={!narrow()}><View class="flex-1" /></If>
-      <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />
-      <If when={!narrow()}><ColumnPicker layout={layout} columns={table()} /></If>
+    <View class="flex-row items-start gap-2">
+      <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
+        <SearchField class={narrow() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
+        <If when={narrow()} else={<Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} />}</Each>}>
+          <Popup label={t("requests.filters")} text={t("requests.filters")} n={active().length}>
+            <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
+          </Popup>
+        </If>
+        <Chosen kinds={TAGS} />
+        <Clear />
+      </View>
+      <View class="h-8 shrink-0 flex-row items-center gap-2">
+        <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />
+        <If when={!narrow()}><ColumnPicker layout={layout} columns={table()} /></If>
+      </View>
     </View>
   );
 }

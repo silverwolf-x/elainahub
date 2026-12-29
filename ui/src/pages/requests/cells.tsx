@@ -8,7 +8,8 @@ import { at, type Kind, newest, open, opened, openSession, query, rows, session,
 export function speedOf(row: Row) {
   // 和网关的小时汇总一个算法：非流式的首个 Token 和整段一起到，按总用时算。
   const ms = row.duration_ms - (row.stream ? (row.ttft_ms ?? 0) : 0);
-  return row.usage.output > 0 && ms > 0 ? row.usage.output / (ms / 1000) : null;
+  // 不到 0.1 秒是上游攒好了一次吐出来的，算出来的是传输速度。
+  return row.usage.output > 0 && ms >= 100 ? row.usage.output / (ms / 1000) : null;
 }
 export const used = (row: Row) => inputOf(row.usage) + row.usage.output > 0;
 export const short = (id: string) => id.slice(-4);
@@ -112,14 +113,14 @@ export const columns: Column<Row>[] = [
   { key: "model", get title() { return t("common.model"); }, get width() { return wide(130, 114); }, name: true, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
-      <View class="w-full min-w-0 flex-row items-center gap-2 pl-6.5">
-        <If when={row().effort}>{(effort) => <Tap label={only("effort", effort(), effort())} onPress={() => toggle("effort", effort())}><Pill {...effortPill(effort())} /></Tap>}</If>
+      <View class="w-full min-w-0 flex-row items-center gap-2 overflow-hidden pl-6.5">
+        <If when={row().effort}>{(effort) => <View class="shrink-0"><Tap label={only("effort", effort(), effort())} onPress={() => toggle("effort", effort())}><Pill {...effortPill(effort())} /></Tap></View>}</If>
+        <If when={row().compact}><View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(row())}`} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></View></If>
         <If when={row().error} else={
-          <If when={row().compact} else={<If when={renamed(row())}>{(name) => <Tap label={only("model", name(), name())} onPress={() => toggle("model", name())}><Label size="xs" tone="yellow" text={name()} /></Tap>}</If>}><Label size="xs" tone="muted" text={compactSize(row())} tip={row().upstream_model || undefined} /></If>
+          <If when={renamed(row())}>{(name) => <Tap label={only("model", name(), name())} onPress={() => toggle("model", name())}><Label size="xs" tone="yellow" text={name()} /></Tap>}</If>
         }>
           <View class="min-w-0 shrink flex-row"><Tap label={errorText(row().error)} onPress={() => open(row().id, "tries")}><Label size="xs" tone="red" text={errorText(row().error)} /></Tap></View>
         </If>
-        <If when={row().compact}><Tap label={query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></If>
         <Each of={tagsOf(row())} key={(one) => one.text}>{(one) => <Pill text={one().text} tip={one().tip} />}</Each>
       </View>
     ) },
@@ -131,7 +132,9 @@ export const columns: Column<Row>[] = [
   { key: "client", get title() { return t("requests.client"); }, width: 124, hidden: true, press: (row) => (row.client ? toggle("client", row.client) : open(row.id)), hint: (row) => (row.client ? only("client", row.client, row.client) : t("requests.see_detail")),
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
   { key: "key", get title() { return t("common.key"); }, width: 112, hidden: true, text: (row) => row.key || row.plugin || "–", press: (row) => (row.key ? toggle("key", row.key) : open(row.id)), hint: (row) => (row.key ? only("key", row.key, row.key) : t("requests.see_detail")) },
-  usage("input", () => t("common.input"), "input", 72, (row) => inputOf(row.usage), { sort: true }),
+  usage("input", () => t("common.input"), "input", 72, (row) => inputOf(row.usage), { sort: true,
+    // 压缩后剩多少，写在压缩前的输入下面。
+    second: (row) => <If when={row().compact?.after}>{(after) => <Label size="xs" tone="muted" text={`→ ${T.tokens(after())}`} tip={compactLine(row())} />}</If> }),
   usage("output", () => t("common.output"), "output", 72, (row) => row.usage.output, { sort: true, second: (row) => <If when={row().usage.reasoning}><Mini icon="reasoning" text={T.count(row().usage.reasoning)} tip={t("requests.reasoning_tokens")} /></If>,
     // 还没回完的只知道收了多少字节。
     amount: undefined, align: "end", cell: (row) => <If when={row().flying ? row().bytes : undefined} else={<Amount kind="count" value={used(row()) ? row().usage.output : null} />}>{(bytes) => { const size = () => `${Math.ceil(bytes() / 1024)} KB`; return <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />; }}</If> }),
