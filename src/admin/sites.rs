@@ -102,9 +102,10 @@ fn stored(app: &App, config: &Config, base: &str) -> Vec<(String, u32)> {
     keys.collect()
 }
 
-/// 回给界面的原因里不能带密码和令牌。
-fn hidden(app: &App, why: Said, secret: &str) -> Said {
-    app.secrets.mask_said(why, &[secret.to_owned()])
+/// 回给界面和写进日志的原因里不能带密码和令牌。
+fn hidden(app: &App, why: Said, secrets: &[&str]) -> Said {
+    let secrets: Vec<String> = secrets.iter().map(|secret| (*secret).to_owned()).collect();
+    app.secrets.mask_said(why, &secrets)
 }
 
 pub(super) fn crashed(e: JoinError) -> Failure {
@@ -118,7 +119,7 @@ fn client(app: &App, base: &str) -> Result<HttpClient, Failure> {
 
 async fn open(app: &App, login: &Login) -> Result<Site, Failure> {
     let site = sites::connect(client(app, &login.base)?, &login.base, &login.user, login.user_id, &login.secret).await;
-    site.map_err(|why| Failure::upstream(hidden(app, why, &login.secret)))
+    site.map_err(|why| Failure::upstream(hidden(app, why, &[&login.secret])))
 }
 
 /// 会话能不能接着用，看这几项变没变。代理变了也不能用：会话还连着旧的代理。
@@ -127,17 +128,26 @@ fn mark(app: &App, login: &Login) -> [u8; 32] {
     sha256(&json!([login.base, login.user, login.user_id, login.secret, config.proxy]).to_string())
 }
 
-/// 登录好的站点，和它现在的分组、密钥。刚列过密钥的会话直接用，用过就丢；它用不了就重新登录再列，原因由这一次报。
+/// 站点现在的分组和密钥。站点可能在报错里回显密码和会话令牌，都遮住。
+async fn contents(app: &App, login: &Login, site: &Site) -> Result<(Vec<Group>, Vec<Token>), Said> {
+    site.list().await.map_err(|why| hidden(app, why, &[&login.secret, &site.session]))
+}
+
+/// 登录好的站点，和它现在的分组、密钥。刚列过密钥的会话直接用，用过就丢；它用不了就记进日志，重新登录再列。
 async fn listed(app: &App, login: &Login) -> Result<(Arc<Site>, Vec<Group>, Vec<Token>), Failure> {
     let mark = mark(app, login);
     let held = app.looked().take_if(|looked| looked.mark == mark);
-    if let Some(held) = held
-        && let Ok((groups, tokens)) = held.site.list().await
-    {
-        return Ok((held.site, groups, tokens));
+    if let Some(held) = held {
+        match contents(app, login, &held.site).await {
+            Ok((groups, tokens)) => return Ok((held.site, groups, tokens)),
+            Err(why) => {
+                let why = why.text(&app.config().language);
+                log::warn!("{} 刚才的会话用不了，重新登录：{why}", login.base);
+            }
+        }
     }
     let site = open(app, login).await?;
-    let (groups, tokens) = site.list().await.map_err(|why| Failure::upstream(hidden(app, why, &login.secret)))?;
+    let (groups, tokens) = contents(app, login, &site).await.map_err(Failure::upstream)?;
     Ok((Arc::new(site), groups, tokens))
 }
 
@@ -182,7 +192,7 @@ async fn ask_lines(
     let mut all = each((0..lines.len()).collect(), LOOKS_AT_ONCE, go, run, |_, got| done(got.is_ok())).await?;
     for (at, got) in &mut all {
         if let (Err(why), Ok(key)) = (&mut *got, &lines[*at].key) {
-            *why = hidden(app, why.clone(), key);
+            *why = hidden(app, why.clone(), &[key]);
         }
     }
     Ok(all)
@@ -253,7 +263,6 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
     let login = login(app, &ask)?;
     let mark = mark(app, &login);
     let (site, groups, mut tokens) = listed(app, &login).await?;
-    let hide = |why| hidden(app, why, &login.secret);
     tokens.retain(|t| t.live);
     // 每个分组用它的第一把密钥问模型。
     let index: HashMap<&str, usize> = groups.iter().enumerate().map(|(at, g)| (g.name.as_str(), at)).collect();
@@ -273,7 +282,7 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
     // 上游的报错里可能带着用来问的那把密钥。
     for (at, got) in &mut models {
         if let Err(why) = got {
-            *why = hidden(app, hide(why.clone()), &first[at]);
+            *why = hidden(app, why.clone(), &[&login.secret, &shared.0.session, &first[at]]);
         }
     }
 
