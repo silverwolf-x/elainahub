@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { View } from "nsh";
 import type { About, Ability } from "../../api";
 import * as T from "../../text";
-import { effortPill, Icon, type IconName, Label, Pill, StateMark, Tap, tip } from "../../ui";
+import { effortPill, Icon, type IconName, Label, Pills, StateMark, Tap, tip } from "../../ui";
 import { canFilter } from "./state";
 
 /** 价表的能力，这里的顺序就是抽屉里的顺序。 */
@@ -67,14 +67,14 @@ export function AboutSection(props: { about: About }) {
       <If when={able(props.about, "think")}>
         <Fact label={t("models.efforts")}>
           <If when={props.about.efforts.length} else={<Label tone="muted" text={t("models.efforts_none")} />}>
-            <Each of={props.about.efforts} key={(one) => one}>{(one) => <Pill {...effortPill(one())} />}</Each>
+            <Pills wrap list={props.about.efforts.map(effortPill)} />
           </If>
         </Fact>
-        <Fact label={t("models.effort_default")}><If when={props.about.effort} else={<Label tone="muted" text="–" />}>{(effort) => <Pill {...effortPill(effort())} />}</If></Fact>
+        <Fact label={t("models.effort_default")}><If when={props.about.effort} else={<Label tone="muted" text="–" />}>{(effort) => <Pills list={[effortPill(effort())]} />}</If></Fact>
       </If>
       <Fact label={t("models.retires")}><Label text={props.about.retires ?? "–"} tone={retiring()?.tone ?? "default"} /></Fact>
       <Fact label={t("models.abilities")}>
-        <If when={yes().length} else={<Label tone="muted" text="–" />}><Each of={yes()} key={(one) => one}>{(one) => <Pill text={name(one())} />}</Each></If>
+        <If when={yes().length} else={<Label tone="muted" text="–" />}><Pills wrap list={yes().map((one) => ({ text: name(one) }))} /></If>
       </Fact>
       <If when={no().length}>
         <Fact label={t("models.unwritten")}><Label size="xs" tone="muted" wrap text={no().map(name).join(t("models.sep"))} /></Fact>

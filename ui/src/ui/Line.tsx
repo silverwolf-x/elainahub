@@ -22,12 +22,12 @@ export function Tap(props: { label: string; onPress: () => void; fill?: string; 
   );
 }
 
-/** 小图标加一点字，放在次要的一行里。没有字就只有图标。 */
-export function Mini(props: { icon: IconName; tip: string; text?: string; tone?: Tone }) {
+/** 小图标加一点字，放在次要的一行里。没有字就只有图标。给了 shrink 的放不下时字收成省略号。 */
+export function Mini(props: { icon: IconName; tip: string; text?: string; tone?: Tone; shrink?: boolean }) {
   return (
-    <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-1">
+    <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class={`${props.shrink ? "min-w-0 shrink" : "shrink-0"} flex-row items-center gap-1`}>
       <Icon name={props.icon} size="sm" tone={props.tone ?? "muted"} />
-      <If when={props.text}><Text class={`text-right text-xs tabular-nums ${TEXT[props.tone ?? "muted"]}`}>{props.text}</Text></If>
+      <If when={props.text}><Text class={`${props.shrink ? "min-w-0 truncate " : ""}text-right text-xs tabular-nums ${TEXT[props.tone ?? "muted"]}`}>{props.text}</Text></If>
     </View>
   );
 }
