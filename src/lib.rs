@@ -29,7 +29,8 @@ use aws_lc_rs::digest;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Uri};
-use tokio::net::TcpListener;
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::{TcpListener, lookup_host};
 use tokio::sync::{Notify, watch};
 use tokio::task::{JoinSet, block_in_place};
 
@@ -248,7 +249,7 @@ impl App {
         revision: Option<u64>,
         change: impl FnOnce(&mut Draft) -> Result<T, EditError>,
     ) -> Result<T, EditError> {
-        // 落盘要几毫秒。工作线程只有一个，让出来，别卡住正在转发的流。
+        // 落盘期间让 Tokio 调度其他请求。
         block_in_place(|| {
             let mut file = self.file();
             self.catch_up(&mut file)?;
@@ -464,9 +465,32 @@ fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, Said> {
     }
 }
 
+fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_nonblocking(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    // Winsock 的 SOMAXCONN_HINT(4096) 是负数，Tokio 的 listen(u32) 无法传递。
+    socket.listen(if cfg!(windows) { -4096 } else { 4096 })?;
+    TcpListener::from_std(socket.into())
+}
+
+/// 逐个尝试解析出的地址。时间 O(地址数)，除解析结果外空间 O(1)。
+async fn bind_wanted(wanted: &str) -> std::io::Result<TcpListener> {
+    let mut last = None;
+    for addr in lookup_host(wanted).await? {
+        match bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "could not resolve to any address")))
+}
+
 /// 端口被占也要打开：先试后面 20 个，再让系统挑。
 async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, Said> {
-    let taken = match TcpListener::bind(wanted).await {
+    let taken = match bind_wanted(wanted).await {
         Ok(listener) => return Ok(listener),
         Err(e) => e,
     };
@@ -474,7 +498,13 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, Said> {
     let (ip, port) = wanted.parse::<SocketAddr>().map_or((local, 0), |a| (a.ip(), a.port()));
     let near = (1..=20).filter_map(|n| port.checked_add(n)).filter(|_| port != 0).map(|port| (ip, port));
     for at in near.chain([(ip, 0), (local, 0)]) {
-        let Ok(listener) = TcpListener::bind(at).await else { continue };
+        let listener = match bind(at.into()) {
+            Ok(listener) => listener,
+            Err(e) => {
+                log::warn!("备用监听地址 {} 不可用：{e}", SocketAddr::from(at));
+                continue;
+            }
+        };
         let used = listener.local_addr().map_err(|e| Said::new("error.start.listen_addr").with("detail", e.to_string()))?;
         notices.raise(
             "error",
@@ -514,9 +544,7 @@ impl Gateway {
         let secrets = Arc::new(Secrets::open(&data_dir, notices.clone())?);
         let file = ConfigFile::open(&data_dir, secrets.clone(), notices.clone())?;
         let mut config = file.now.clone();
-        // 转发几乎只等网络。单线程省掉跨线程唤醒，实测比两个线程快。
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| Said::new("error.start.runtime").with("detail", e.to_string()))?;

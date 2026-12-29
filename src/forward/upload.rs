@@ -10,9 +10,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use hyper::StatusCode;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::forward::scan::Scan;
@@ -25,6 +27,8 @@ const MAX_KEPT: u64 = 128 * 1024 * 1024;
 const LARGE: u64 = 64 * 1024;
 /// 收正文时这么久一块都没来就放弃，占着的额度还回去。和 sub2api 的默认值一样。
 const IDLE: Duration = Duration::from_secs(120);
+const LINGER: Duration = Duration::from_secs(2);
+static DRAINS: Semaphore = Semaphore::const_new(64);
 
 static KEPT: AtomicU64 = AtomicU64::new(0);
 
@@ -85,19 +89,39 @@ fn unreadable(error: &dyn std::error::Error) -> Said {
     Said::new("error.body_unread").with("detail", error.to_string())
 }
 
-/// 没收完就回了响应时，把剩下的请求体读掉并丢弃，最多再读 MAX_BODY。
-/// 直接关连接会让还在发送的客户端收到复位，看不到响应。
+/// 给仍在上传的客户端留时间读到错误响应。时间 O(丢弃字节数)，额外空间 O(1)。
 fn drain(mut source: Incoming) {
-    // 运行时关闭时没有句柄，连接本来就要断。
-    let Ok(runtime) = Handle::try_current() else { return };
-    runtime.spawn(async move {
+    if source.is_end_stream() {
+        return;
+    }
+    let Ok(permit) = DRAINS.try_acquire() else {
+        log::warn!("请求体续读并发已满，放弃复用");
+        return;
+    };
+    let until = Instant::now() + LINGER;
+    tokio::spawn(async move {
+        let _permit = permit;
         let mut dropped = 0;
-        while dropped <= MAX_BODY {
-            match std::future::poll_fn(|cx| Pin::new(&mut source).poll_frame(cx)).await {
-                Some(Ok(frame)) => dropped += frame.data_ref().map_or(0, |d| d.len() as u64),
-                _ => return,
+        while Instant::now() < until {
+            match timeout_at(until, source.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    dropped += frame.data_ref().map_or(0, |d| d.len() as u64);
+                    if dropped >= MAX_BODY {
+                        if !source.is_end_stream() {
+                            log::warn!("请求体续读达到 {MAX_BODY} 字节，放弃复用");
+                        }
+                        return;
+                    }
+                }
+                Ok(Some(Err(error))) => {
+                    log::warn!("请求体续读失败，放弃复用：{error}");
+                    return;
+                }
+                Ok(None) => return,
+                Err(_) => break,
             }
         }
+        log::warn!("请求体续读到期，放弃复用");
     });
 }
 
@@ -129,8 +153,7 @@ impl Upload {
             _ => {}
         }
         loop {
-            let next = std::future::poll_fn(|cx| Pin::new(&mut *source).poll_frame(cx));
-            let Some(frame) = timeout(IDLE, next).await.map_err(|_| Unread::slow())? else { break };
+            let Some(frame) = timeout(IDLE, source.frame()).await.map_err(|_| Unread::slow())? else { break };
             let frame = frame.map_err(|e| Unread::gone(unreadable(&e)))?;
             let Ok(chunk) = frame.into_data() else { continue };
             self.size += chunk.len() as u64;

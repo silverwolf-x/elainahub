@@ -16,7 +16,7 @@ pub(super) fn plugin_failed(why: Said) -> Failure {
 
 fn find(app: &App, id: &str) -> Option<PluginView> {
     let plugins = app.snapshot().plugins.clone();
-    // 新放进来的文件要整个读一遍算哈希。工作线程只有一个，让出来。
+    // 新插件要读完整个文件算哈希，期间让 Tokio 调度其他请求。
     block_in_place(|| plugins.views()).into_iter().find(|p| p.id == id)
 }
 
