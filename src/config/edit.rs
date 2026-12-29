@@ -733,6 +733,8 @@ fn scrub(text: &str, staged: &mut Vec<(String, Secret)>, secrets: &Secrets) -> S
     for upstream in rows(doc.as_table_mut(), "upstream") {
         let name = format!("proxy.{}", id(upstream));
         take(upstream, ("proxy", &name), has_login, staged, secrets);
+        let name = format!("admin.{}", id(upstream));
+        take(upstream, ("admin_key", &name), |_| true, staged, secrets);
         for account in rows(upstream, "account") {
             let id = id(account);
             take(account, ("secret", &format!("account.{id}")), |_| true, staged, secrets);
