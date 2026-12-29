@@ -799,11 +799,9 @@ impl Upstream {
 
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         self.reasoning(message, flow);
-        // 来源链接和生成的图片还写不过去，记下来。
-        for key in ["annotations", "images"] {
-            if !message.list(key).is_empty() {
-                flow.losses.add(&format!("response.{key}"));
-            }
+        // 来源链接还写不过去，记下来。
+        if !message.list("annotations").is_empty() {
+            flow.losses.add("response.annotations");
         }
         match message.get("content") {
             Some(Node { kind: Kind::Text(text), .. }) => self.content(text, flow),
@@ -812,6 +810,10 @@ impl Upstream {
         }
         if let Some(text) = message.str("refusal") {
             flow.text(text);
+        }
+        // OpenRouter 画的图，写法同 Gemini 那边。
+        for url in message.list("images").iter().filter_map(|i| i.at(&["image_url", "url"]).and_then(Node::text)) {
+            flow.text(&format!("![image]({url})"));
         }
         for (at, call) in (0..).zip(message.list("tool_calls")) {
             let index = call.get("index").and_then(Node::as_u64).unwrap_or(at);

@@ -547,6 +547,12 @@ impl Upstream {
             flow.call_end(self.calls);
         } else if let Some(text) = part.get("text") {
             flow.text(text.text().unwrap_or_default());
+        } else if let Some(blob) = either(part, "inlineData", "inline_data")
+            && let Some(data) = blob.str("data")
+            && let Some(mime) = either(blob, "mimeType", "mime_type").and_then(Node::text).filter(|m| m.starts_with("image/"))
+        {
+            // 四种客户端都认得的只有正文：图按 markdown 写进去（new-api 的做法）。时间和空间 O(图的长度)。
+            flow.text(&format!("![image](data:{mime};base64,{data})"));
         } else if let Kind::Object(fields) = &part.kind {
             for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
                 flow.losses.add(&format!("candidates[].content.parts[].{kind}"));
