@@ -381,7 +381,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             });
         }
         if !request.tools.is_empty() {
-            write_tools(o, request, context);
+            write_tools(o, request);
         }
         o.list("contents", |l| {
             for message in &request.messages {
@@ -409,7 +409,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     }
 }
 
-fn write_tools(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<'_>) {
+fn write_tools(o: &mut Object<'_>, request: &Request<'_>) {
     o.list("tools", |l| {
         l.object(|o| {
             o.list("functionDeclarations", |l| {
