@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { cleanup, computed, effect, Text, untracked, View, windowSize } from "nsh";
 import { listen } from "../api";
-import { back, go, toRequests } from "../shell/routes";
+import { back, go, route, toRequests } from "../shell/routes";
 import { Brands, Button, complain, CopyButton, Empty, IconButton, Label, MoreMenu, Switch, textWidth, widthOf } from "../ui";
 import { Add, AddOverlays } from "./channels/Add";
 import { brandsOf, host } from "./channels/cells";
@@ -41,6 +41,8 @@ export function ChannelsTitle() {
     </If>
   );
 }
+/** 删掉以后离开它的页。等的时候已经去了别处就不动。 */
+const leave = (id: number) => { const now = route(); if (now.page === "channels" && now.args[0] === String(id)) back(); };
 /** 顶栏右边：列表页是导入和添加，详情页是测试、更多和开关。 */
 export function ChannelsHead() {
   return (
@@ -57,7 +59,7 @@ export function ChannelsHead() {
             <If when={narrow()} else={<Button variant="primary" icon="test" text={t("common.test")} tip={t("channels.test_tip")} busy={testing(keyOf(channel().id))} disabled={!testable(channel())} onPress={() => void test(channel())} />}>
               <IconButton size="md" icon="test" label={t("channels.test_tip")} busy={testing(keyOf(channel().id))} disabled={!testable(channel())} onPress={() => void test(channel())} />
             </If>
-            <MoreMenu large label={t("channels.more")} items={channelMenu(channel(), back)} />
+            <MoreMenu large label={t("channels.more")} items={channelMenu(channel(), leave)} />
             <Switch label={t("common.enable_name", { name: nameOf(channel()) })} on={channel().enabled} onChange={(on) => flip(channel(), on)} />
           </>
         )}

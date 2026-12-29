@@ -182,8 +182,8 @@ export const redetectable = (channel: Channel) => channel.accounts.some((one) =>
 export const redetect = (channel: Channel) => run(`detect${channel.id}`, async () => { await rediscover(channel.id); await load(); toast(t("channels.detected", { name: nameOf(channel) })); });
 /** 只启用这一个分组，站点里别的都禁用。 */
 const only = (channel: Channel, site: Site) => { const edits = groupsIn(site.id).filter((one) => one.enabled !== (one.id === channel.id)).map((one) => ({ channel: one.id, name: "enabled", value: one.id === channel.id })); if (edits.length) void save(edits, t("channels.only_done", { name: nameOf(channel) })); };
-/** 渠道的更多菜单，站点的分组换成自己的几项。gone 是删除以后做的事。 */
-export const channelMenu = (channel: Channel, gone?: () => void): (MenuOption | null)[] => {
+/** 渠道的更多菜单，站点的分组换成自己的几项。gone 是删成以后做的事。 */
+export const channelMenu = (channel: Channel, gone?: (id: number) => void): (MenuOption | null)[] => {
   const site = groupOf().get(channel.id)?.site;
   const load = { ids: [channel.id], whole: false };
   return [
@@ -196,7 +196,7 @@ export const channelMenu = (channel: Channel, gone?: () => void): (MenuOption | 
     { text: t("channels.to_place"), icon: "priority", onSelect: () => placing.set(load) },
     ...(site ? [{ text: t("channels.only_on"), icon: "ok" as const, onSelect: () => only(channel, site) }] : []),
     null,
-    { text: t(site ? "channels.remove_group" : "common.delete"), icon: "trash", danger: true, onSelect: () => { gone?.(); removeChannels([channel]); } },
+    { text: t(site ? "channels.remove_group" : "common.delete"), icon: "trash", danger: true, onSelect: () => removeChannels([channel], [], gone && (() => gone(channel.id))) },
   ];
 };
 /** 整个站点的几项。part 是点的那一段。 */
@@ -409,6 +409,11 @@ function fold(part: Part, on = !isOpen(part)) {
 function seeBad(part: Part) {
   failing.update((set) => toggle(set, part.id));
   fold(part, true);
+}
+/** 到列表里只看要处理的。 */
+export function showTroubled() {
+  clear();
+  tab.set("fix");
 }
 /** 到列表里看一个站点：展开它，亮一下。 */
 export function showSite(id: number) {
