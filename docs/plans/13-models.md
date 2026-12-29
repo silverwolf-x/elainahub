@@ -35,7 +35,7 @@
 别人怎么做：
 - axonhub `internal/server/biz/system_default.go:92-93`：`query_all_channel_models` 和 `fallback_to_channels_on_model_not_found` 默认都是 true；`biz/model.go:791` 关掉后列表只给配置过的模型，`orchestrator/candidates.go:116` 关掉后请求报模型无效。
 - sub2api `backend/internal/domain/model_allowlist.go:3`：分组白名单默认不开，开了同时过滤列表和请求。
-- new-api `controller/model.go:268`：列表只给分组里启用了的模型。
+- new-api `controller/model.go:280-282`：列表取分组里启用的模型，再按 `modelListPolicy.allows`（`:261-265`）过滤：密钥开了模型限制就只留限制内的，没配价格的默认不列（自用模式或用户设置接受未定价时列）。
 
 跟共识：默认全部对外，收紧后列表和请求一起管。不同：axonhub 分两个开关，这里合成一个，因为要求是“列出的等于能请求的”；sub2api 按分组配，这里没有分组，放全局。
 
