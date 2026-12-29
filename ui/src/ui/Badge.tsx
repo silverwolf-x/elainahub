@@ -62,6 +62,8 @@ const PROTOCOL: Record<Protocol, Named> = {
 };
 export const PROTOCOLS = Object.keys(PROTOCOL) as Protocol[];
 export const protocolPill = (id: Protocol): Named => PROTOCOL[id] ?? { text: id, tip: id };
+/** 接口药丸的颜色。走 WebSocket 的 Responses 更深，渠道和请求都用它。 */
+export const protocolTone = (id: Protocol, ws: boolean) => (ws && id === "responses" ? "openaiStrong" as const : protocolPill(id).tone);
 /** 每种接口的药丸固定多宽：名字的宽加左右空 14。 */
 const SLOT = Object.fromEntries(PROTOCOLS.map((id) => [id, widthOf(PROTOCOL[id].text, 12) + 14])) as Record<Protocol, number>;
 /** Protocols 占多宽：四个药丸，间隔 4。 */
@@ -81,7 +83,7 @@ export interface Face { id: Protocol; on: boolean; ws: boolean; note: string }
 export function FacePill(props: { face: Face }) {
   const name = () => protocolPill(props.face.id);
   const says = () => `${name().tip} · ${props.face.note}`;
-  return <Pill slot={SLOT[props.face.id]} text={name().text} tone={!props.face.on ? "default" : props.face.ws ? "openaiStrong" : name().tone} tip={says()} label={says()} />;
+  return <Pill slot={SLOT[props.face.id]} text={name().text} tone={props.face.on ? protocolTone(props.face.id, props.face.ws) : "default"} tip={says()} label={says()} />;
 }
 /** 渠道有哪几种接口，全站只有这一种画法：四个位置固定，上下行对齐。 */
 export const Protocols = (props: { list: Face[] }) => (
