@@ -27,6 +27,8 @@ pub trait Writer: Send {
     fn start(&mut self, id: &str, model: &str, out: &mut String);
     fn text(&mut self, text: &str, out: &mut String);
     fn thinking(&mut self, text: &str, out: &mut String);
+    /// 一张图，data URL 或网址。只有放得下它的客户端协议才会收到，见 `Flow::image`。
+    fn image(&mut self, _url: &str, _out: &mut String) {}
     /// 推理块结束，带着给客户端的签名。
     fn seal(&mut self, seal: Option<&str>, out: &mut String);
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, out: &mut String);
@@ -84,6 +86,7 @@ struct Open {
 enum Waiting {
     Call { slot: u64, id: String, name: String, args: String, ended: bool },
     Text(String),
+    Image(String),
     Thinking(String),
     Seal(String, bool, Option<&'static str>),
 }
@@ -207,6 +210,25 @@ impl Flow {
         }
         self.end_thought();
         self.writer.text(text, &mut self.out);
+    }
+
+    /// 画出来的图走客户端协议自己的图片位置。不写进正文：下一轮会当文字发回来按 Token 计费。
+    /// 时间和空间 O(图的长度)。
+    pub fn image(&mut self, url: &str) {
+        let fits = match self.client {
+            protocol::CHAT => true,
+            protocol::RESPONSES | protocol::GEMINI => data_url(url).is_some(),
+            _ => false,
+        };
+        if !fits {
+            self.losses.add("response.images");
+            return;
+        }
+        if self.queued(|| Waiting::Image(url.to_owned())) {
+            return;
+        }
+        self.end_thought();
+        self.writer.image(url, &mut self.out);
     }
 
     pub fn thinking(&mut self, text: &str) {
@@ -367,6 +389,7 @@ impl Flow {
         {
             match next {
                 Waiting::Text(text) => self.text(&text),
+                Waiting::Image(url) => self.image(&url),
                 Waiting::Thinking(text) => self.thinking(&text),
                 Waiting::Seal(value, redacted, of) => self.seal_from(of, &value, redacted),
                 Waiting::Call { slot, id, name, args, ended } => {
@@ -443,6 +466,7 @@ impl Ids {
 /// 一次写完的响应里的一块。
 pub enum Piece {
     Text(String),
+    Image(String),
     Thinking { text: String, seal: Option<String> },
     Call { id: String, name: String, namespace: Option<String>, form: Form, args: String },
 }
@@ -488,6 +512,10 @@ impl Writer for Collector {
         }
     }
 
+    fn image(&mut self, url: &str, _out: &mut String) {
+        self.answer.pieces.push(Piece::Image(url.to_owned()));
+    }
+
     fn thinking(&mut self, text: &str, _out: &mut String) {
         match self.answer.pieces.last_mut() {
             Some(Piece::Thinking { text: last, .. }) if !self.fresh => last.push_str(text),
@@ -531,6 +559,11 @@ impl Writer for Collector {
 
     /// 非流式的错误由主程序写，这里不会走到。
     fn error(&mut self, _message: &str, _code: &str, _out: &mut String) {}
+}
+
+/// data URL 拆成类型和 base64。
+pub fn data_url(url: &str) -> Option<(&str, &str)> {
+    url.strip_prefix("data:")?.split_once(";base64,")
 }
 
 /// Unix 秒。

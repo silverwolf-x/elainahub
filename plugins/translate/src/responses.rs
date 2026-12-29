@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, now};
+use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, data_url, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, joined, push, source_of, write_url,
@@ -727,6 +727,8 @@ impl Reader for Upstream {
 enum Shape {
     Message,
     Reasoning,
+    /// 画出来的图，`text` 是转义过的 base64。
+    Image,
     Call(Form),
 }
 
@@ -746,6 +748,7 @@ impl Item {
         let prefix = match shape {
             Shape::Message => "msg_",
             Shape::Reasoning => "rs_",
+            Shape::Image => "ig_",
             Shape::Call(Form::Function) => "fc_",
             Shape::Call(Form::Custom) => "ctc_",
             Shape::Call(Form::LocalShell) => "lsh_",
@@ -773,6 +776,7 @@ impl Item {
         let kind = match self.shape {
             Shape::Message => "message",
             Shape::Reasoning => "reasoning",
+            Shape::Image => "image_generation_call",
             Shape::Call(form) => form.item(),
         };
         o.str("id", &self.id);
@@ -781,6 +785,11 @@ impl Item {
             o.str("status", if done { "completed" } else { "in_progress" });
         }
         match self.shape {
+            Shape::Image => {
+                if done {
+                    o.escaped("result", &self.text);
+                }
+            }
             Shape::Message => {
                 o.str("role", "assistant");
                 o.list("content", |l| {
@@ -1000,7 +1009,7 @@ impl Client {
             Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
             }
-            Shape::Reasoning | Shape::Call(_) => {}
+            Shape::Reasoning | Shape::Image | Shape::Call(_) => {}
         }
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
@@ -1036,6 +1045,14 @@ impl Write for Client {
             self.begin(item, out);
         }
         self.delta("response.output_text.delta", "content_index", text, out);
+    }
+
+    fn image(&mut self, url: &str, out: &mut String) {
+        let Some((_, data)) = data_url(url) else { return };
+        let mut item = Item::new(Shape::Image, &mut self.ids);
+        json::escape(&mut item.text, data);
+        self.begin(item, out);
+        self.close(out);
     }
 
     fn thinking(&mut self, text: &str, out: &mut String) {
@@ -1112,6 +1129,11 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
             Piece::Text(text) => {
                 let mut item = Item::new(Shape::Message, ids);
                 json::escape(&mut item.text, text);
+                item
+            }
+            Piece::Image(url) => {
+                let mut item = Item::new(Shape::Image, ids);
+                json::escape(&mut item.text, data_url(url).map_or("", |(_, data)| data));
                 item
             }
             Piece::Thinking { text, seal } => {

@@ -3,7 +3,7 @@
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
+use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, data_url};
 use crate::ir::{
     status_of_code,
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Seal, Source, Stop,
@@ -551,8 +551,7 @@ impl Upstream {
             && let Some(data) = blob.str("data")
             && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type")).filter(|m| m.starts_with("image/"))
         {
-            // 四种客户端都认得的只有正文：图按 markdown 写进去（new-api 的做法）。时间和空间 O(图的长度)。
-            flow.text(&format!("![image](data:{mime};base64,{data})"));
+            flow.image(&format!("data:{mime};base64,{data}"));
         } else if let Kind::Object(fields) = &part.kind {
             for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
                 flow.losses.add(&format!("candidates[].content.parts[].{kind}"));
@@ -670,6 +669,13 @@ fn write_thought(o: &mut Object<'_>, text: &str) {
     o.put("thought", true);
 }
 
+fn write_image(o: &mut Object<'_>, mime: &str, data: &str) {
+    o.object("inlineData", |o| {
+        o.str("mimeType", mime);
+        o.str("data", data);
+    });
+}
+
 fn write_call(o: &mut Object<'_>, id: &str, name: &str, args: &str) {
     o.object("functionCall", |o| {
         o.str("id", id);
@@ -685,6 +691,12 @@ impl Write for Client {
 
     fn text(&mut self, text: &str, out: &mut String) {
         self.chunk(None, out, Some(|o: &mut Object<'_>| o.str("text", text)));
+    }
+
+    fn image(&mut self, url: &str, out: &mut String) {
+        if let Some((mime, data)) = data_url(url) {
+            self.chunk(None, out, Some(|o: &mut Object<'_>| write_image(o, mime, data)));
+        }
     }
 
     fn thinking(&mut self, text: &str, out: &mut String) {
@@ -743,6 +755,11 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
             for piece in &answer.pieces {
                 match piece {
                     Piece::Text(text) => l.object(|o| o.str("text", text)),
+                    Piece::Image(url) => {
+                        if let Some((mime, data)) = data_url(url) {
+                            l.object(|o| write_image(o, mime, data));
+                        }
+                    }
                     Piece::Thinking { text, .. } if text.is_empty() => {}
                     Piece::Thinking { text, .. } => l.object(|o| write_thought(o, text)),
                     Piece::Call { id, name, args, .. } => l.object(|o| write_call(o, id, name, args)),

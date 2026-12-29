@@ -928,6 +928,8 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                         o.str("type", "text");
                         o.str("text", text);
                     }
+                    // `Flow::image` 不把图交给 Messages，记在丢失报告里。
+                    Piece::Image(_) => {}
                     Piece::Thinking { text, seal } => {
                         o.str("type", "thinking");
                         o.str("thinking", text);

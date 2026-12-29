@@ -811,9 +811,9 @@ impl Upstream {
         if let Some(text) = message.str("refusal") {
             flow.text(text);
         }
-        // OpenRouter 画的图，写法同 Gemini 那边。
+        // OpenRouter 画的图。
         for url in message.list("images").iter().filter_map(|i| i.at(&["image_url", "url"]).and_then(Node::text)) {
-            flow.text(&format!("![image]({url})"));
+            flow.image(url);
         }
         for (at, call) in (0..).zip(message.list("tool_calls")) {
             let index = call.get("index").and_then(Node::as_u64).unwrap_or(at);
@@ -883,13 +883,14 @@ pub struct Client {
     tier: String,
     usage_chunk: bool,
     calls: i32,
+    images: u32,
     /// 正在写的是自定义工具。
     custom: bool,
 }
 
 impl Client {
     pub fn new(ids: Ids, usage_chunk: bool) -> Client {
-        Client { ids, head: String::new(), tier: String::new(), usage_chunk, calls: -1, custom: false }
+        Client { ids, head: String::new(), tier: String::new(), usage_chunk, calls: -1, images: 0, custom: false }
     }
 
     fn chunk(&self, finish: Option<&str>, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
@@ -941,6 +942,11 @@ fn write_call(o: &mut Object<'_>, name: &str, args: &str, custom: bool) {
     });
 }
 
+fn write_image(o: &mut Object<'_>, url: &str) {
+    o.str("type", "image_url");
+    o.object("image_url", |o| o.str("url", url));
+}
+
 fn head(o: &mut Object<'_>, id: &str, kind: &str, model: &str) {
     o.str("id", id);
     o.str("object", kind);
@@ -966,6 +972,20 @@ impl Write for Client {
 
     fn text(&mut self, text: &str, out: &mut String) {
         self.chunk(None, out, |o| o.str("content", text));
+    }
+
+    /// OpenRouter 的写法：图在 `images` 里，不在正文里。
+    fn image(&mut self, url: &str, out: &mut String) {
+        let at = self.images;
+        self.images += 1;
+        self.chunk(None, out, |o| {
+            o.list("images", |l| {
+                l.object(|o| {
+                    o.put("index", at);
+                    write_image(o, url);
+                });
+            });
+        });
     }
 
     fn thinking(&mut self, text: &str, out: &mut String) {
@@ -1025,10 +1045,11 @@ pub fn error(message: &str, code: &str, out: &mut String) {
 /// 写给 Chat 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let (mut text, mut reasoning) = (String::new(), String::new());
-    let mut calls = Vec::new();
+    let (mut calls, mut images) = (Vec::new(), Vec::new());
     for piece in &answer.pieces {
         match piece {
             Piece::Text(more) => text.push_str(more),
+            Piece::Image(url) => images.push(url),
             Piece::Thinking { text: more, .. } => reasoning.push_str(more),
             Piece::Call { id, name, args, form, .. } => calls.push((id, name, args, *form == Form::Custom)),
         }
@@ -1050,6 +1071,13 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                     }
                     if !reasoning.is_empty() {
                         o.str("reasoning_content", &reasoning);
+                    }
+                    if !images.is_empty() {
+                        o.list("images", |l| {
+                            for url in &images {
+                                l.object(|o| write_image(o, url));
+                            }
+                        });
                     }
                     if !calls.is_empty() {
                         o.list("tool_calls", |l| {
