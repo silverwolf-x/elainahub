@@ -91,7 +91,7 @@ function Stack(props: { layer: number }) {
                 <If when={value().tone !== "default"}><Icon name={value().tone === "red" ? "bad" : "ok"} tone="tip" /></If>
                 <Text class="flex-1 text-sm text-tip-foreground">{value().text}</Text>
                 <If when={value().action}>
-                  <Base onPress={() => { presses.get(one().id)?.(); dismiss(one().id); }} class={`h-7 justify-center rounded-md bg-tip-foreground/15 px-2.5 hover:bg-tip-foreground/25 ${WASH} ${RING}`}>
+                  <Base onPress={() => { presses.get(one().id)?.(); dismiss(one().id); }} class={`h-7 justify-center rounded-md bg-tip-foreground/15 px-2.5 hover:bg-tip-foreground/25 active:bg-tip-foreground/35 ${WASH} ${RING}`}>
                     <Text class="text-sm font-semibold text-tip-foreground">{value().action}</Text>
                   </Base>
                 </If>

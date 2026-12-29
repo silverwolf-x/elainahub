@@ -10,7 +10,7 @@ use crate::forward::scan::CLASSES;
 use crate::said::Said;
 use crate::store::put_finding;
 use crate::store::sqlite::{Db, DbError, Value as Cell};
-use crate::types::{Finding, Protocol, RequestQuery, RequestSort, UsageBy};
+use crate::types::{Finding, Protocol, RequestQuery, RequestSort, ResultFilter, TransportFilter, UsageBy};
 use crate::{App, now_ms, store::cost};
 
 /// 一页最多多少行。
@@ -81,16 +81,20 @@ impl Query {
 }
 
 /// 筛选条件，列表和合计共用。`result` 的 error 包括一切没有成功的。
-/// 参数和返回的形状见 docs/plans/101-requests-board.md。
+/// 参数和返回的形状见 docs/plans/101-requests-board.md 和 105-request-filters-and-paging.md。
+/// `limit` 超过一页的上限就按上限取；`offset`、`upto` 不是数或装不下的报 400。
 fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
-    let outcomes: &[u8] = match query.text("result") {
-        None => &[],
-        Some("ok") => &[outcome::OK],
-        Some("error") => &[outcome::EMPTY, outcome::ERROR, outcome::CANCELED, outcome::INCOMPLETE],
-        Some("empty") => &[outcome::EMPTY],
-        Some("canceled") => &[outcome::CANCELED],
-        Some("incomplete") => &[outcome::INCOMPLETE],
-        Some(_) => return Err(choice("result", &["ok", "error", "empty", "canceled", "incomplete"])),
+    let result = |given: &str| match given {
+        "ok" => Ok(ResultFilter::Ok),
+        "error" => Ok(ResultFilter::Error),
+        "empty" => Ok(ResultFilter::Only(outcome::EMPTY)),
+        "canceled" => Ok(ResultFilter::Only(outcome::CANCELED)),
+        "incomplete" => Ok(ResultFilter::Only(outcome::INCOMPLETE)),
+        _ => Err(choice("result", &["ok", "error", "empty", "canceled", "incomplete"])),
+    };
+    let transport = |given: &str| {
+        let known = serde_json::from_value::<TransportFilter>(given.into());
+        known.map_err(|_| choice("transport", &["ws", "stream", "sync"]))
     };
     let text = |name: &str| query.text(name).map(str::to_owned);
     let protocol = |given: &str| {
@@ -114,17 +118,19 @@ fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
         limit: query.number::<usize>("limit")?.unwrap_or(100).clamp(1, PAGE),
         sort: query.text("sort").map(sort).transpose()?.unwrap_or_default(),
         asc: query.flag("asc")? == Some(true),
-        after: query.number("after")?,
+        offset: query.number("offset")?.unwrap_or(0),
+        upto: query.number("upto")?,
         channel: query.number("channel")?,
         account: query.number("account")?,
         client: text("client"),
         models: query.text("model").map(|name| same_model(app, name)).transpose()?.unwrap_or_default(),
-        outcomes: outcomes.to_vec(),
+        result: query.text("result").map(result).transpose()?,
+        status: query.number("status")?,
         origin: text("origin"),
         since: query.number("since")?,
         until: query.number("until")?,
         protocol: query.text("protocol").map(protocol).transpose()?,
-        stream: query.flag("stream")?,
+        transport: query.text("transport").map(transport).transpose()?,
         effort: text("effort").map(|given| if given == "unset" { String::new() } else { given }),
         session: query.text("session").map(session).transpose()?,
         class: query.text("class").map(class).transpose()?,
@@ -153,11 +159,10 @@ fn priced(app: &App) -> bool {
     app.snapshot().plugins.prices_wanted()
 }
 
-/// 一页。翻页带上最后一条的编号；它已经被清理就回 410，界面从头取。
+/// 一页。翻页用 `offset`，用 `upto` 钉住第一页时最新的那条。
 pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     let filter = filter(app, &Query::parse(query)?)?;
-    let gone = || Failure::new(StatusCode::GONE, "cursor_gone", Said::new("error.cursor_gone"));
-    Ok(json!({ "items": app.store.search(&filter, priced(app))?.ok_or_else(gone)? }))
+    Ok(json!({ "items": app.store.search(&filter, priced(app))? }))
 }
 
 /// 同样条件的合计，不管翻到了哪一页。

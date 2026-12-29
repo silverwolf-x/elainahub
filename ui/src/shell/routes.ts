@@ -29,10 +29,23 @@ export function go(page: PageId, ...args: string[]) {
   UrlScheme.setUrl(link(page, ...args), { history: "push" });
   address.set(UrlScheme.url() ?? "");
 }
+/** 条件写成 ?a=1&b=2，空的不写。括号这几个字也转义，托盘传的地址只收转义过的。 */
+function search(query: Record<string, string>) {
+  const text = Object.entries(query).filter(([, value]) => value).map((pair) => pair.map((part) => encodeURIComponent(part).replace(/[!'()*~]/g, (one) => "%" + one.charCodeAt(0).toString(16))).join("=")).join("&");
+  return text && "?" + text;
+}
+/** 筛好的请求页的地址，不带 #/。不给时间就看全部。 */
+export const requestsAt = (query: Record<string, string> = {}) => "requests" + search({ range: "all", ...query });
+/** 去请求页并筛好。只留一条历史，后退一次就回到原来那页。 */
+export function toRequests(query: Record<string, string> = {}) {
+  UrlScheme.setUrl("#/" + requestsAt(query), { history: "push" });
+  address.set(UrlScheme.url() ?? "");
+}
+/** 只看没成功的，条数和各处的失败数一致。 */
+export const FAILURES = { result: "error" };
 /** 只换这一页的条件，页名后面的参数不给就留着。push 留一条历史，浏览器后退能回来；边打字边改的用 replace。 */
 export function setQuery(query: Record<string, string>, history: "push" | "replace" = "push", args = route().args.filter(Boolean)) {
-  const search = Object.entries(query).filter(([, value]) => value).map((pair) => pair.map(encodeURIComponent).join("=")).join("&");
-  UrlScheme.setUrl(link(route().page, ...args) + (search && "?" + search), { history });
+  UrlScheme.setUrl(link(route().page, ...args) + search(query), { history });
   address.set(UrlScheme.url() ?? "");
 }
 /** 地址里带来的登录：#t=口令，或托盘给的一次性 #o=票。 */

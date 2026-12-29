@@ -135,9 +135,9 @@ function Advanced() {
         <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={[60, 180, 300, 600, 900]} unit={seconds} />
       </Card>
       <Card title={t("settings.part_headers")} flush>
-        <Flag path="/headers/enabled" value={now().enabled} title={t("settings.headers_on")} note={t("settings.headers_on_note")} />
-        <Either path="/headers/unknown_response" value={now().unknown_response} title={t("settings.unknown_response")} note={t("settings.unknown_response_note")} options={words()} />
-        <Either path="/headers/unknown_request" value={now().unknown_request} title={t("settings.unknown_request")} note={t("settings.unknown_request_note")} options={words()} />
+        <Flag path="/headers/enabled" value={now().enabled} title={t("settings.headers_on")} />
+        <Either path="/headers/unknown_response" value={now().unknown_response} title={t("settings.unknown_response")} options={words()} />
+        <Either path="/headers/unknown_request" value={now().unknown_request} title={t("settings.unknown_request")} options={words()} />
         <Names path="/headers/record" value={now().record} title={t("settings.headers_record")} note={t("settings.headers_record_note")} />
       </Card>
     </>
@@ -156,7 +156,7 @@ function Directory(props: { at: string; narrow: boolean }) {
         const on = () => one().id === props.at;
         return (
           <Base role="link" selected={on()} accessibilityLabel={t(`settings.${one().id}`)} onPress={() => go("settings", one().id)}
-            class={`h-8.5 flex-row items-center gap-2 rounded-(--radius) ${props.narrow ? "px-3" : "px-2.5"} ${on() ? "bg-brand-soft" : "hover:bg-accent"} ${WASH} ${RING}`}>
+            class={`h-8.5 flex-row items-center gap-2 rounded-(--radius) ${props.narrow ? "px-3" : "px-2.5"} ${on() ? "bg-brand-soft" : "hover:bg-accent active:bg-muted"} ${WASH} ${RING}`}>
             <If when={!props.narrow}><Icon name={one().icon} tone={on() ? "brand" : "muted"} /></If>
             <Text class={`text-sm ${on() ? "font-semibold text-brand" : "text-foreground"}`}>{t(`settings.${one().id}`)}</Text>
             <If when={one().id === "updates" && update()?.newer}><View class="size-2 rounded-full bg-warning" /></If>

@@ -46,9 +46,9 @@ export async function testAll(list: { channel: Channel; account?: Account }[]) {
 }
 
 /** 结论怎么画、怎么说。 */
-export const VERDICT: Record<Verdict, { icon: IconName; tone: Tone; text: (model: string, first: string) => string }> = {
-  match: { icon: "ok", tone: "green", text: (model) => t("channels.fp_match", { model }) },
-  mismatch: { icon: "bad", tone: "red", text: (model, first) => t("channels.fp_mismatch", { model, first }) },
-  unknown: { icon: "info", tone: "muted", text: (model, first) => t("channels.fp_unknown", { model, first }) },
-  "": { icon: "info", tone: "muted", text: (model) => t("channels.fp_none", { model }) },
+export const VERDICT: Record<Verdict, { icon: IconName; tone: Tone; readonly word: string; text: (model: string, first: string) => string }> = {
+  match: { icon: "ok", tone: "green", get word() { return t("channels.word_match"); }, text: (model) => t("channels.fp_match", { model }) },
+  mismatch: { icon: "bad", tone: "red", get word() { return t("channels.word_mismatch"); }, text: (model, first) => t("channels.fp_mismatch", { model, first }) },
+  unknown: { icon: "info", tone: "muted", get word() { return t("channels.word_unknown"); }, text: (model, first) => t("channels.fp_unknown", { model, first }) },
+  "": { icon: "info", tone: "muted", get word() { return t("channels.word_none"); }, text: (model) => t("channels.fp_none", { model }) },
 };

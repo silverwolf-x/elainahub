@@ -76,13 +76,33 @@ export function date(at: number) {
   const day = new Date(at);
   return `${two(day.getMonth() + 1)}-${two(day.getDate())}`;
 }
+/** 一段时间，until 不含，写成算在内的最后一分钟：12-28 02:00 – 03:00，跨天才写两个日期。 */
+export function stretch(since: number, until?: number) {
+  const point = (at: number) => `${date(at)} ${clock(at).slice(0, 5)}`;
+  if (until === undefined) return `${point(since)} –`;
+  const last = point(until - 1);
+  return `${point(since)} – ${new Date(since).toDateString() === new Date(until - 1).toDateString() ? last.slice(6) : last}`;
+}
 
-// 只给差的上色，正常的不上，不然整列花花绿绿。界限取 AxonHub 默认分档里最低的两档。
+// 三个指标各分五档，界限和 AxonHub 的默认值一样，从差到好写。正好在界限上算好的那一档，没有数据不上色。
+const TIERS = ["red", "yellow", "default", "blue", "green"] as const;
+const CUTS = { cache: [0.5, 0.8, 0.9, 0.95], speed: [10, 20, 60, 100], first: [20000, 10000, 5000, 3000] };
+type Maybe = number | null | undefined;
+const tier = (value: Maybe, reached: (value: number) => number) => (value == null ? "default" : TIERS[reached(value)]);
 export const level = {
-  cache: (ratio: number) => (ratio < 0.5 ? "yellow" : "default"),
-  speed: (value: number) => (value < 10 ? "red" : value < 20 ? "yellow" : "default"),
-  first: (ms: number) => (ms >= 20000 ? "red" : ms >= 10000 ? "yellow" : "default"),
+  cache: (ratio: Maybe) => tier(ratio, (n) => CUTS.cache.filter((cut) => n >= cut).length),
+  /** 超过 500 是算出来的假快，不上色。 */
+  speed: (value: Maybe) => (value != null && value > 500 ? "default" : tier(value, (n) => CUTS.speed.filter((cut) => n >= cut).length)),
+  first: (ms: Maybe) => tier(ms, (n) => CUTS.first.filter((cut) => n <= cut).length),
+  /** 出错的状态码：4xx 黄，5xx 红。 */
+  status: (code: number) => (code >= 500 ? "red" : "yellow"),
 };
+/** 五档的界限写成一句话，放在表头的提示里。 */
+export function bands(kind: keyof typeof CUTS) {
+  const show = (cut: number) => (kind === "cache" ? percent(cut) : kind === "speed" ? `${cut} t/s` : `${cut / 1000} s`);
+  const [worse, better] = kind === "first" ? [">", "≤"] : ["<", "≥"];
+  return TIERS.map((tone, i) => `${t(`ui.tone_${tone}`)} ${i ? better : worse} ${show(CUTS[kind][Math.max(0, i - 1)])}`).join(" · ");
+}
 
 export type AmountKind = "money" | "price" | "tokens" | "count" | "time" | "percent" | "ratio" | "speed";
 const DIGITS: Record<AmountKind, number> = { money: 2, price: 4, tokens: 1, count: 0, time: 2, percent: 1, ratio: 2, speed: 0 };

@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { batch, signal } from "nsh";
 import { firstOf, getUsage, inputOf, type UsageBy, type UsageRow, why } from "../../api";
-import { go, setQuery } from "../../shell/routes";
+import { toRequests } from "../../shell/routes";
 import { midnight, type Range, shift, span } from "../../span";
 import * as T from "../../text";
 import { toast } from "../../ui";
@@ -37,8 +37,6 @@ export const tokensOf = (sum: Sum) => sum.input + sum.output;
 export const cacheOf = (sum: Sum) => (sum.input ? sum.cacheRead / sum.input : null);
 export const okRate = (sum: Sum) => (sum.requests ? 1 - sum.errors / sum.requests : null);
 export { firstOf };
-/** 跳到请求页看没成功的，条数和 `errors` 一致。 */
-export const FAILURES = { result: "error" };
 export const valueOf = (sum: Sum, by: Metric) => (by === "cost" ? sum.cost : by === "count" ? sum.requests : tokensOf(sum));
 export const show = (value: number, by: Metric) => (by === "cost" ? T.money(value) : by === "count" ? T.count(value) : T.tokens(value));
 
@@ -142,10 +140,5 @@ export async function load() {
   }
 }
 
-/** 去请求页并筛好，时间范围跟着带过去。 */
-export function toRequests(query: Record<string, string> = {}) {
-  go("requests");
-  setQuery({ range: range() === "today" ? "" : range(), ...query }, "replace");
-}
 /** 去请求页看那一天（给当天零点）。 */
-export const openDay = (at: number) => toRequests({ range: "", since: String(at), until: String(shift(at, 1) - 1) });
+export const openDay = (at: number) => toRequests({ range: "", since: String(at), until: String(shift(at, 1)) });

@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
 import { Text, View } from "nsh";
-import { Toggle } from "nsh/base";
+import { Button as Base, Toggle } from "nsh/base";
 import { BRANDS } from "./brands";
 import { BrandMark, type BrandName, Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
-import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, type Tone } from "./tokens";
+import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, textWidth, type Tone } from "./tokens";
 
 export interface PillSpec { text: string; tone?: PillTone; tip?: string }
 
@@ -27,6 +27,17 @@ export function FilterChip(props: { text: string; on: boolean; icon?: IconName; 
       <Text class={`text-sm ${props.on ? "text-brand" : "text-foreground"}`}>{props.text}</Text>
       <If when={props.count !== undefined}><Text class="text-xs tabular-nums text-muted-foreground">{String(props.count)}</Text></If>
     </Toggle>
+  );
+}
+
+/** 正在用的一个条件，点一下去掉。 */
+export function FilterTag(props: { name: string; value: string; onRemove: () => void }) {
+  const text = () => t("common.pair", { name: props.name, value: props.value });
+  return (
+    <Base accessibilityLabel={t("ui.clear_of", { name: text() })} tooltip={tip(t("ui.clear_of", { name: text() }))} onPress={() => props.onRemove()}
+      class={`max-w-full flex-row items-center border border-brand-line bg-brand-soft hover:border-brand ${SIZE.buttonSmall} ${PRESS} ${RING}`}>
+      <Text class="truncate min-w-0 shrink text-xs text-brand">{text()}</Text><Icon name="close" size="xs" tone="brand" />
+    </Base>
   );
 }
 
@@ -56,21 +67,18 @@ export function ProtocolPill(props: { protocol: Protocol; brief?: boolean }) {
   return <Pill text={brief() ?? spec().text} tip={brief() && spec().text} tone={spec().tone} />;
 }
 
-const SLOT = { chat: 40, responses: 90, messages: 70, gemini: 54 };
-const SHORT = { chat: 40, responses: 56, messages: 38, gemini: 40 };
-/** 四种接口各占一个固定位置，没有的画一个淡点，上下行才对得齐。only 是只画有的，用在单独一行里。ws 是 Responses 走 WebSocket。 */
-export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean; only?: boolean }) {
+/** 一排接口药丸多宽：每个是字加左右各 7，间隔 4。 */
+export const protocolsWidth = (list: Protocol[], ws?: boolean, compact?: boolean) =>
+  [...FACES.filter((one) => list.includes(one.id)).map((one) => (compact ? one.short : one.text)), ...(ws && list.includes("responses") ? ["WS"] : [])].reduce((sum, text) => sum + textWidth(text) + 18, 0);
+/** 有哪几种接口就从左往右排哪几种。ws 是 Responses 走 WebSocket，写成旁边的一个 WS 药丸。 */
+export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean }) {
   return (
     <View accessibilityLabel={t("ui.protocols")} class="flex-row items-center gap-1">
-      <Each of={props.only ? FACES.filter((one) => props.list.includes(one.id)) : FACES} key={(one) => one.id}>
+      <Each of={FACES.filter((one) => props.list.includes(one.id))} key={(one) => one.id}>
         {(one) => (
-          <View style={{ width: props.only ? undefined : (props.compact ? SHORT : SLOT)[one().id] }}>
-            <If when={props.list.includes(one().id)} else={<View class="ml-2 size-0.75 rounded-full bg-track" />}>
-              <View tooltip={tip(props.ws && one().id === "responses" ? t("ui.over_ws") : one().full)} class={`shrink-0 flex-row items-center gap-1 self-start ${SIZE.pill} ${PILL[one().id].box}`}>
-                <Text class={`text-xs ${PILL[one().id].text}`}>{props.compact ? one().short : one().text}</Text>
-                <If when={props.ws && one().id === "responses"}><Icon name="ws" size="xs" tone="responses" /></If>
-              </View>
-            </If>
+          <View class="flex-row items-center gap-1">
+            <Pill text={props.compact ? one().short : one().text} tone={one().id} tip={one().full} />
+            <If when={props.ws && one().id === "responses"}><Pill {...transportPill("ws")} /></If>
           </View>
         )}
       </Each>
@@ -78,13 +86,12 @@ export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boo
   );
 }
 
-/** 流式、非流式，或接口列里的 WS。 */
-export function StreamPill(props: { kind: "stream" | "sync" | "ws" }) {
-  return <Pill text={props.kind === "ws" ? "WS" : props.kind === "sync" ? t("ui.sync") : t("ui.stream")} tip={props.kind === "ws" ? "WebSocket" : undefined} />;
-}
+export type Transport = "ws" | "stream" | "sync";
+/** 传输方式的药丸，三选一。WS 只指网关到上游这一段。 */
+export const transportPill = (kind: Transport): PillSpec => (kind === "ws" ? { text: "WS", tone: "purple", tip: t("ui.over_ws") } : kind === "stream" ? { text: t("ui.stream"), tone: "blue" } : { text: t("ui.sync") });
 
 const EFFORT: Record<string, PillTone> = { medium: "effortMid", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
-/** 思考强度的药丸：由浅到深，字重都一样。表格的 pills 直接用它。 */
+/** 推理强度的药丸：由浅到深，字重都一样。表格的 pills 直接用它。 */
 export const effortPill = (effort: string): PillSpec => ({ text: effort, tone: EFFORT[effort], tip: t("ui.effort") });
 
 const CLIENTS: Record<string, BrandName> = {

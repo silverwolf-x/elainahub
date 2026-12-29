@@ -1,11 +1,11 @@
 import { t } from "nsh/i18n";
 import { computed, effect, List, signal, Text, View, windowSize } from "nsh";
 import { type Account, accountAction, type Channel } from "../../api";
-import { go, setQuery } from "../../shell/routes";
+import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Checkbox, createDrop, Dialog, Dots, Empty, Field, FloatBar, Grip, Icon, IconButton, Label, Mini, type MenuOption, MoreMenu, Pill, SearchField, Switch, TextField, toast } from "../../ui";
+import { Button, Card, Checkbox, createDrop, Dialog, Empty, Field, FloatBar, Grip, Icon, IconButton, Label, Mini, type MenuOption, MoreMenu, Pill, SearchField, Switch, TextField, toast } from "../../ui";
 import { opened } from "./Account";
-import { Gauge, Left, Money, PrintIcon, pursesOf, StateMini, windowName, windowsOf } from "./cells";
+import { Gauge, Left, PrintIcon, pursesOf, Recent, StateMini, Today, windowName, windowsOf } from "./cells";
 import { accountById, busy, groupBy, load, prints, removeAccounts, run, save, today } from "./state";
 import { keyOf, test, testAll, testing } from "./test";
 
@@ -26,7 +26,7 @@ const setPriority = (channel: Channel, ids: number[], priority: number) => {
 /** 正在问优先级的那些账号。 */
 const asking = signal<number[] | null>(null);
 const menu = (channel: Channel, one: Account): (MenuOption | null)[] => [
-  { text: t("channels.see_account_requests"), icon: "requests", onSelect: () => { go("requests"); setQuery({ account: String(one.id) }); } },
+  { text: t("channels.see_account_requests"), icon: "requests", onSelect: () => toRequests({ account: String(one.id) }) },
   { text: t("channels.set_priority"), icon: "priority", onSelect: () => asking.set([one.id]) },
   null,
   { text: t("common.delete"), icon: "trash", danger: true, onSelect: () => removeAccounts(channel.id, [{ id: one.id, name: T.accountName(one) }]) },
@@ -75,8 +75,8 @@ export function Accounts(props: { channel: Channel }) {
         <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><If when={one().plan}><Pill text={one().plan} /></If><PrintIcon print={prints().get(row.id)} run={key()} /></View>
         <View class="h-4 min-w-0 flex-row items-center gap-2 overflow-hidden">
           <Mini icon={one().kind === "api_key" ? "key" : one().kind === "client_login" ? "client" : "login"} text={one().key_tail && one().label ? `…${one().key_tail}` : T.KIND[one().kind]} tip={T.KIND[one().kind]} />
-          <If when={one().balance?.rate != null && one().balance!.rate !== 1}><Mini icon="ratio" text={`×${one().balance!.rate}`} tip={t("channels.multiplier")} /></If>
-          <If when={one().inflight}><Mini icon="stream" tone="blue" text={String(one().inflight)} tip={t("channels.inflight", { n: one().inflight })} /></If>
+          <If when={one().balance?.rate != null && one().balance!.rate !== 1}><Mini icon="ratio" text={`${t("channels.multiplier")} ×${one().balance!.rate}`} tip={t("channels.multiplier")} /></If>
+          <If when={one().inflight}><Mini icon="stream" tone="blue" text={t("channels.inflight", { n: one().inflight })} tip={t("channels.inflight", { n: one().inflight })} /></If>
           <Label size="xs" tone="muted" text={one().note || (one().label ? one().email : "")} />
         </View>
       </View>
@@ -89,7 +89,7 @@ export function Accounts(props: { channel: Channel }) {
         <Switch label={t("common.enable_name", { name: name() })} on={one().enabled} onChange={(on) => void save([{ channel: props.channel.id, account: row.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: name() }))} />
       </View>
     );
-    const spent = () => <View class="items-end"><Money strong value={usage()?.cost_usd} /><If when={usage()?.requests}>{(n) => <Mini icon="requests" text={T.count(n())} tip={t("channels.times_n", { n: T.count(n()) })} />}</If></View>;
+    const spent = () => <Today usd={usage()?.cost_usd} n={usage()?.requests} query={{ account: String(row.id) }} />;
     return (
       <View focusable accessibilityLabel={name()} onPress={() => opened.set(row.id)} onDragOver={(e) => drop.over(group(), e)} onDragLeave={() => drop.leave(group())} onDrop={(e) => drop.drop(group(), e)}
         class={`group border-b border-line focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring ${mark() || picked().has(row.id) ? "bg-brand-soft" : "hover:bg-accent active:bg-muted"}`}>
@@ -100,7 +100,7 @@ export function Accounts(props: { channel: Channel }) {
             <Each of={labels()} key={(label) => label}>{(label) => <View style={{ width: GAUGE }}><Gauge reset accounts={[one()]} label={label()} /></View>}</Each>
             <If when={money()}><View class="w-19 items-end"><Left accounts={[one()]} /></View></If>
             <View class="w-19">{spent()}</View>
-            <If when={windowSize().width >= 1400}><View class="w-17.5"><Dots recent={one().recent} /></View></If>
+            <If when={windowSize().width >= 1400}><View class="w-17.5"><Recent list={one().recent} query={{ account: String(row.id) }} /></View></If>
             {tools()}
           </View>
         }>

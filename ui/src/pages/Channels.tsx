@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { cleanup, Text, View, windowSize } from "nsh";
 import { listen } from "../api";
-import { go } from "../shell/routes";
+import { go, toRequests } from "../shell/routes";
 import { Brand, Button, complain, CopyButton, Empty, Icon, IconButton, Label, MoreMenu, PressArea, Switch } from "../ui";
 import { Add, AddOverlays } from "./channels/Add";
 import { brandOf, host } from "./channels/cells";
@@ -20,14 +20,14 @@ export function ChannelsTitle() {
   return (
     <If when={place().at !== "list"} else={heading(t("nav.channels"))}>
       <If when={!narrow()} else={<IconButton icon="back" size="md" label={t("nav.channels")} onPress={() => { const now = place(); if (now.at === "add") go("channels", String(now.id)); else if (now.at === "new" && now.preset) go("channels", "new"); else go("channels"); }} />}>
-        <PressArea role="link" accessibilityLabel={t("nav.channels")} onPress={() => go("channels")} class="shrink-0 rounded-sm hover:opacity-70 focus-visible:outline-2 focus-visible:outline-ring"><Text class="text-sm text-muted-foreground">{t("nav.channels")}</Text></PressArea>{step()}
+        <PressArea role="link" accessibilityLabel={t("nav.channels")} onPress={() => go("channels")} class="shrink-0 rounded-sm hover:opacity-70 active:opacity-50 focus-visible:outline-2 focus-visible:outline-ring"><Text class="text-sm text-muted-foreground">{t("nav.channels")}</Text></PressArea>{step()}
       </If>
       <If when={one()} else={heading(place().at === "new" ? t("channels.add") : t("channels.missing"))}>
         {(channel) => (
           <>
             <Brand name={brandOf(channel())} />
             <If when={place().at === "add"} else={<>{heading(channel().name)}<If when={narrow() ? "" : host(channel().base_url)}>{(url) => <><View class="min-w-0 max-w-80 shrink"><Label size="xs" tone="muted" text={url()} tip={url()} /></View><CopyButton label={t("channels.copy_url")} text={channel().base_url} /></>}</If></>}>
-              <If when={!narrow()}><PressArea role="link" accessibilityLabel={channel().name} onPress={() => go("channels", String(channel().id))} class="min-w-0 shrink rounded-sm hover:opacity-70 focus-visible:outline-2 focus-visible:outline-ring"><Label tone="muted" text={channel().name} /></PressArea>{step()}</If>
+              <If when={!narrow()}><PressArea role="link" accessibilityLabel={channel().name} onPress={() => go("channels", String(channel().id))} class="min-w-0 shrink rounded-sm hover:opacity-70 active:opacity-50 focus-visible:outline-2 focus-visible:outline-ring"><Label tone="muted" text={channel().name} /></PressArea>{step()}</If>
               {heading(t("channels.add_account"))}
             </If>
           </>
@@ -47,6 +47,7 @@ export function ChannelsHead() {
       <If when={place().at === "one" ? one() : undefined}>
         {(channel) => (
           <>
+            <If when={!narrow()}><Button icon="requests" text={t("common.see_requests")} onPress={() => toRequests({ channel: String(channel().id) })} /></If>
             <If when={narrow()} else={<Button variant="primary" icon="test" text={t("common.test")} tip={t("channels.test_tip")} busy={testing(keyOf(channel().id))} disabled={!testable(channel())} onPress={() => void test(channel())} />}>
               <IconButton size="md" icon="test" label={t("channels.test_tip")} busy={testing(keyOf(channel().id))} disabled={!testable(channel())} onPress={() => void test(channel())} />
             </If>
@@ -70,7 +71,7 @@ export function Channels() {
       <If when={place().at === "list"}><ChannelList /></If>
       <If when={place().at === "new"}><Add /></If>
       <If when={place().at === "one" || place().at === "add"}>
-        <If when={one()} else={<Empty icon="channels" title={t("channels.missing")} text={t("channels.maybe_deleted")}><Button text={t("channels.see_all")} onPress={() => go("channels")} /></Empty>}>
+        <If when={one()} else={<Empty icon="channels" title={t("channels.missing")}><Button text={t("channels.see_all")} onPress={() => go("channels")} /></Empty>}>
           {(channel) => <If when={place().at === "add"} else={<Each of={[channel().id]} key={(id) => id}>{() => <Detail channel={channel()} />}</Each>}><Add target={channel()} /></If>}
         </If>
       </If>
