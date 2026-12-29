@@ -7,9 +7,13 @@ export function pressed(button: ViewRef | undefined, run: (() => void) | undefin
   run?.();
   setTimeout(() => { if (from === button) from = undefined; });
 }
-/** 对话框、抽屉关掉以后，焦点回到打开它的按钮。 */
-export const giveBack = (open: () => boolean) => effect(() => {
-  if (!open()) return;
-  const button = from;
-  cleanup(() => { if (button) setTimeout(() => button.focus()); });
-});
+/** 对话框、抽屉关掉以后，焦点回到打开它的按钮。整页换走时按钮也没了，不还。 */
+export function giveBack(open: () => boolean) {
+  let gone = false;
+  cleanup(() => { gone = true; });
+  effect(() => {
+    if (!open()) return;
+    const button = from;
+    cleanup(() => setTimeout(() => { if (!gone) button?.focus(); }));
+  });
+}
