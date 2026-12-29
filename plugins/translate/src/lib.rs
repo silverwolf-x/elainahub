@@ -28,6 +28,7 @@ struct Settings {
     reasoning_carry: bool,
     custom_tools: bool,
     cache_marks: bool,
+    auto_cache: bool,
     loss_report: bool,
     /// 只有原厂能执行的工具：拒绝整个请求，还是去掉它继续。
     drop_hosted: bool,
@@ -43,6 +44,7 @@ impl Settings {
             reasoning_carry: on("reasoning_carry"),
             custom_tools: on("custom_tools"),
             cache_marks: on("cache_marks"),
+            auto_cache: on("auto_cache"),
             loss_report: on("loss_report"),
             drop_hosted: all.str("hosted_tools") == Some("drop"),
             max_tokens: all.get("max_tokens").and_then(Node::as_u64).unwrap_or(32_000),
@@ -471,10 +473,20 @@ impl Plugin for Translate {
         let names = names::apply(&mut request, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);
+        // 要在去掉断点之前看客户端标没标。`auto_cache` 怪癖是网关在上游拒绝这个字段后重试时加的。
+        let auto = upstream == protocol::MESSAGES
+            && client != protocol::MESSAGES
+            && settings.cache_marks
+            && settings.auto_cache
+            && context.quirk("auto_cache") != Some(false)
+            && cache_marks::wants_auto(&mut request);
         if upstream == protocol::MESSAGES && settings.cache_marks {
             cache_marks::trim(&mut request, &mut context.losses);
         } else {
             cache_marks::clear(&mut request, &mut context.losses);
+        }
+        if auto {
+            request.cache = Some(cache_marks::automatic());
         }
         let mut text = String::with_capacity(view.body.bytes().map_or(0, <[u8]>::len) + 1024);
         match upstream {
@@ -483,7 +495,7 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::write(&request, &mut context, &mut text),
             _ => chat::write(&request, &mut context, &mut text),
         }
-        out.bytes(text.as_bytes());
+        out.put(elaina_plugin::op::BYTES, u64::from(auto), text.as_str().into(), elaina_plugin::Str::NONE);
         let Context { model, vendor, mut losses, .. } = context;
         report(&mut losses, settings.loss_report, out);
         let seed = seed(view.request.id);

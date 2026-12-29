@@ -9,12 +9,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use elaina_plugin::{event, operation, outcome};
+use http_body_util::BodyExt;
 use hyper::HeaderMap;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::CONTENT_LENGTH;
 use hyper::http::response::Parts;
 use serde_json::json;
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::App;
@@ -37,6 +39,9 @@ const MAX_ERROR: usize = 300;
 const IDLE: Duration = Duration::from_secs(180);
 /// 结束事件之后，最多再等这么久让上游关流。
 const LINGER: Duration = Duration::from_secs(2);
+const DRAIN_BYTES: usize = 64 * 1024;
+/// 全进程最多续读一池 HTTP/1 连接，满时直接关闭，不排队。
+static DRAINS: Semaphore = Semaphore::const_new(64);
 /// 转换流里客户端这么久没收到东西，就补一个保活。
 const KEEPALIVE: Duration = Duration::from_secs(30);
 /// 一次写最多合并这么多。hyper 的写缓冲最多排 16 段。
@@ -579,6 +584,9 @@ impl Relay {
 
     pub(crate) fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         loop {
+            if self.answer.source.is_some() && self.linger.is_some_and(|until| Instant::now() >= until) {
+                self.finish();
+            }
             if self.emitting || self.answer.source.is_none() {
                 if let Some(chunk) = self.answer.ready.pop_front() {
                     return Poll::Ready(Some(Ok(Frame::data(chunk))));
@@ -742,6 +750,7 @@ impl Relay {
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            auto_cache: false,
             remote: false,
             sealed: false,
         });
@@ -768,6 +777,7 @@ impl Relay {
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            auto_cache: false,
             remote: false,
             sealed: false,
         });
@@ -829,14 +839,57 @@ impl Relay {
     }
 }
 
+/// 复用只值得等到原期限。时间 O(尾部字节)，空间 O(一帧)。
+fn drain(mut body: Incoming, until: Instant) {
+    let Ok(runtime) = Handle::try_current() else {
+        log::warn!("HTTP/1 续读取消，运行时不可用");
+        return;
+    };
+    let Ok(permit) = DRAINS.try_acquire() else {
+        log::warn!("HTTP/1 续读并发已满，放弃复用");
+        return;
+    };
+    runtime.spawn(async move {
+        let _permit = permit;
+        let mut remaining = DRAIN_BYTES;
+        while Instant::now() < until {
+            match tokio::time::timeout_at(until, body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Some(chunk) = frame.data_ref() {
+                        remaining = remaining.saturating_sub(chunk.len());
+                        if remaining == 0 {
+                            if !body.is_end_stream() {
+                                log::warn!("HTTP/1 续读达到 {DRAIN_BYTES} 字节，放弃复用");
+                            }
+                            return;
+                        }
+                    }
+                }
+                Ok(Some(Err(error))) => {
+                    log::warn!("HTTP/1 续读失败，放弃复用：{error}");
+                    return;
+                }
+                Ok(None) => return,
+                Err(_) => break,
+            }
+        }
+        log::warn!("HTTP/1 续读到期，放弃复用");
+    });
+}
+
 impl Drop for Relay {
     fn drop(&mut self) {
         if self.answer.source.is_none() {
             return;
         }
         if self.done() {
-            // 客户端看到结束事件就断开了，不等上游关流。
-            self.answer.source = None;
+            if let Some(Source::Http(body)) = self.answer.source.take()
+                && matches!(self.answer.head.version, hyper::Version::HTTP_10 | hyper::Version::HTTP_11)
+                && let Some(until) = self.linger
+                && !body.is_end_stream()
+            {
+                drain(body, until);
+            }
             return self.settle(outcome::OK, 0, None);
         }
         // 中途断开：按已收到的事件落库，结果由 Log 记成取消。

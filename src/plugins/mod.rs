@@ -1001,7 +1001,7 @@ impl Converter {
         })
         .map_err(|why| Said::new("error.detail").with("detail", worded(plugin, &why)))?;
         let mut conversion =
-            Conversion { plugin: plugin.clone(), state, sink, losses: Vec::new(), timed, broken: false };
+            Conversion { plugin: plugin.clone(), state, sink, losses: Vec::new(), timed, broken: false, auto_cache: false };
         let mut parts = Vec::new();
         conversion.take(&mut parts);
         let body = match parts.len() {
@@ -1014,6 +1014,7 @@ impl Converter {
 
 /// 一次进行中的转换。丢掉它就结束。
 pub struct Conversion {
+    pub(crate) auto_cache: bool,
     plugin: Arc<Instance>,
     state: *mut c_void,
     sink: Sink,
@@ -1048,7 +1049,10 @@ impl Conversion {
     fn take(&mut self, out: &mut Vec<Bytes>) {
         for op in self.sink.ops.drain(..) {
             match op {
-                Op::Bytes(bytes) => out.push(bytes),
+                Op::Bytes(bytes, auto_cache) => {
+                    self.auto_cache |= auto_cache;
+                    out.push(bytes);
+                }
                 Op::Loss(path) => self.losses.push(path),
                 _ => {}
             }

@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -18,7 +17,6 @@ use hyper::header::{
 use hyper::http::Extensions;
 use hyper::http::response::Parts;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::client::legacy::connect::HttpInfo;
 use memchr::memmem;
 use tokio::time::{Instant, timeout_at};
 
@@ -33,7 +31,7 @@ use crate::forward::relay::{Answer, Convert, Log, Pipe, Relay, Source};
 use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
 use crate::forward::upload::{SendBody, Unread, Upload};
-use crate::forward::upstream::{HttpClient, explain, first_proxy};
+use crate::forward::upstream::{HttpClient, explain, first_proxy, reused};
 use crate::forward::{compact, ws};
 use crate::plugins::Opening;
 use crate::routing::route::{CLOSED, MAX_TRIES, Pick, Route, bare};
@@ -60,26 +58,13 @@ const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
 /// 跨请求共用的转发状态。
 pub(crate) struct Engine {
     pub(crate) app: Arc<App>,
-    /// 用过的本地端口，一个端口一位。响应来自见过的端口，说明是复用的连接。
-    /// 系统重新分配同一个端口时会误判成复用，后果只是多允许一次重放。
-    ports: Box<[AtomicU64]>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
 }
 
 impl Engine {
     pub(crate) fn new(app: Arc<App>) -> Engine {
-        let ports = (0..1024).map(|_| AtomicU64::new(0)).collect();
-        Engine { app, ports, no_compact: Mutex::default() }
-    }
-
-    /// 记下连接的本地端口，返回之前是否见过。
-    fn reused(&self, extensions: &Extensions) -> bool {
-        let Some(info) = extensions.get::<HttpInfo>() else { return false };
-        let port = usize::from(info.local_addr().port());
-        let bit = 1 << (port % 64);
-        let word = &self.ports[port / 64];
-        word.load(Relaxed) & bit != 0 || word.fetch_or(bit, Relaxed) & bit != 0
+        Engine { app, no_compact: Mutex::default() }
     }
 }
 
@@ -256,6 +241,8 @@ pub(crate) async fn forward(
         version: 0,
         waited: false,
         stripped: None,
+        uncached: false,
+        auto_cache: false,
         padded_for: None,
         sealed: false,
         rewritten: false,
@@ -421,6 +408,7 @@ enum Step {
 
 /// 这一次发不出去。
 enum Unsendable {
+    NoThinkingChange,
     Convert(Said),
     /// 插件出错又不能跳过。
     Refused(Said),
@@ -476,6 +464,10 @@ struct Flow<'a> {
     waited: bool,
     /// 被拒后改过、用来重试的正文：剥掉了加密推理，或者补了空的 thinking 块。
     stripped: Option<Bytes>,
+    /// 上游不认自动缓存的顶层字段，重试和之后的尝试都不写。
+    uncached: bool,
+    /// 本次转换实际添加了自动缓存标记。
+    auto_cache: bool,
     /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
     padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
@@ -542,6 +534,7 @@ impl Flow<'_> {
     }
 
     async fn attempt(&mut self, pick: Pick, why: &'static str) -> Step {
+        self.auto_cache = false;
         let engine = self.engine;
         let app = &engine.app;
         let plugins = &self.snapshot.plugins;
@@ -621,6 +614,9 @@ impl Flow<'_> {
         self.collect = streams && !self.streaming();
         let (mut path, body, pipe) = match apart(self.upload.size() as usize, || self.outgoing_body(&channel, target, &model_sent, forced)) {
             Ok(prepared) => prepared,
+            Err(Unsendable::NoThinkingChange) => {
+                return self.end(outcome::ERROR, 47).err().unwrap_or(Step::Stop);
+            }
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
             }
@@ -698,7 +694,7 @@ impl Flow<'_> {
         let (head, source) = match sent {
             Ok(Sent::Socket(head, live)) => (*head, Source::Socket(live)),
             Ok(Sent::Answered(response)) => {
-                engine.reused(response.extensions());
+                reused(response.extensions());
                 let (head, body) = response.into_parts();
                 (head, Source::Http(body))
             }
@@ -710,8 +706,7 @@ impl Flow<'_> {
         self.receive(head, source, pipe).await
     }
 
-    /// 改走上游 WebSocket：复用空闲连接或握手。握手失败且能退回，或一条消息都没给就被关闭帧关掉时还回 HTTP 请求。
-    /// 时间 O(请求体)。
+    /// 握手失败或能确认未执行时才退回 HTTP。时间和空间 O(请求体 + 首条消息)。
     async fn socket(
         &mut self,
         client: &HttpClient,
@@ -726,8 +721,10 @@ impl Flow<'_> {
             Err(e) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
         };
         let pool = self.engine.app.upstreams.sockets.clone();
-        // 只有 Codex 账号走增量：它那边 `store=false`，回复只记在这条连接上。
-        let track = self.log.kind() == AccountKind::Codex && self.log.record().req.operation == operation::GENERATE;
+        // 正文推断的会话可能跨对话相同，只允许显式会话头触发自动续接。
+        let track = self.log.kind() == AccountKind::Codex
+            && self.log.record().req.operation == operation::GENERATE
+            && scan::session_header(&self.log.record().req.headers).is_some();
         let skip = if pool.cooling(account, url) {
             Err(ws::FALLBACK_COOLING)
         } else {
@@ -813,7 +810,10 @@ impl Flow<'_> {
             let got = timeout_at(deadline, live.first(delta)).await;
             match got {
                 Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
-                Ok(Err(e)) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
+                Ok(Err(e)) => {
+                    let detail = self.log.masked(e.to_string());
+                    return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", detail)));
+                }
                 // 上游明说没做，同一账号改走 HTTP。原因在落盘时遮凭据。
                 Ok(Ok(Some(why))) => {
                     self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, why);
@@ -865,7 +865,8 @@ impl Flow<'_> {
             kind: self.log.kind(),
             now_ms: now_ms(),
             renewed: self.renewed,
-            stripped: self.stripped.is_some(),
+            stripped: self.stripped.is_some() || self.padded_for.is_some(),
+            auto_cache: self.auto_cache && !self.uncached,
             remote: self.log.compacts() == Some(CompactKind::Remote),
             sealed: self.sealed,
         }
@@ -897,7 +898,7 @@ impl Flow<'_> {
                 }
                 let lost = if e.is_connect() {
                     Lost::Connect
-                } else if self.engine.reused(&connection) {
+                } else if reused(&connection) {
                     Lost::Reused
                 } else {
                     Lost::Timeout
@@ -1295,11 +1296,9 @@ impl Flow<'_> {
             self.lost = Some((status, message));
             return Step::Same(pick, "attempt.compact");
         }
-        if decision.next == Next::StripOnce {
-            if !self.strip(decision.rule, pick.account.id) {
-                decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
-                self.log.this().rule = decision.rule;
-            }
+        if decision.next == Next::StripOnce && decision.rule != 48 && !self.strip(decision.rule, &pick) {
+            decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
+            self.log.this().rule = decision.rule;
         }
         if decision.rule == 46 {
             self.lost = Some((StatusCode::BAD_REQUEST, Said::new("attempt.sealed")));
@@ -1332,6 +1331,10 @@ impl Flow<'_> {
                 Step::Next
             }
             Next::RefreshOnce => Step::Same(self.renewed_pick(pick), "attempt.refresh"),
+            Next::StripOnce if decision.rule == 48 => {
+                self.uncached = true;
+                Step::Same(pick, "attempt.auto_cache")
+            }
             Next::StripOnce => Step::Same(pick, "attempt.strip"),
             Next::SameOnce => {
                 self.unknown = true;
@@ -1353,18 +1356,21 @@ impl Flow<'_> {
         pick
     }
 
-    /// 按拒绝的原因改正文：R47 给历史回复补空的 thinking 块，其余剥掉加密推理和 thinking 块。返回 false 表示没有可改的。
-    fn strip(&mut self, rule: u8, account: u32) -> bool {
-        self.padded_for = (rule == 47).then_some(account);
+    /// R47 补空 thinking，跨协议时等转成 Messages 再补。R41 剥掉加密推理和 thinking。时间、空间 O(正文长度)。
+    fn strip(&mut self, rule: u8, pick: &Pick) -> bool {
+        if rule == 47 && self.protocol != Protocol::Messages {
+            self.padded_for = (pick.protocol == Protocol::Messages).then_some(pick.account.id);
+            return self.padded_for.is_some();
+        }
         let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
         let stripped = if rule == 47 {
-            // 转换过协议的请求，手里这份正文不是 Messages 的写法。
-            scan::with_thinking(&body).filter(|_| self.protocol == Protocol::Messages)
+            scan::with_thinking(&body)
         } else {
             scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body))
         };
         self.stripped = stripped.map(Bytes::from);
+        self.padded_for = (rule == 47 && self.stripped.is_some()).then_some(pick.account.id);
         self.stripped.is_some()
     }
 
@@ -1410,12 +1416,18 @@ impl Flow<'_> {
             if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
-                let quirks = quirks(channel);
+                let quirks = quirks(channel, !self.uncached);
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };
                 match converter.open(&opening) {
                     Ok((mut body, conversion)) => {
+                        self.auto_cache = conversion.auto_cache && !same && target == Protocol::Messages;
+                        if !same && target == Protocol::Messages
+                            && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
+                        {
+                            body = scan::with_thinking(&body).ok_or(Unsendable::NoThinkingChange)?.into();
+                        }
                         let session = scan::session_header(&self.log.record().req.headers);
                         if let Some(fixed) = forced.and_then(|f| f.apply(&body, session)) {
                             body = fixed.into();

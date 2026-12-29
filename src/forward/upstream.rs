@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -13,9 +14,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hyper::Uri;
 use hyper::header::HeaderValue;
+use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_rustls::{ConfigBuilderExt, HttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -34,8 +36,9 @@ use crate::types::AccountKind;
 
 /// 建连、代理握手和 TLS 加起来的上限。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-const IDLE_PER_HOST: usize = 16;
+// 与 AxonHub 一样空闲 90 秒。64 条可容纳 50 并发的一整批 HTTP/1 连接。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const IDLE_PER_HOST: usize = 64;
 /// 代理的连接池多久不用就关。
 const PROXY_KEEP: Duration = Duration::from_secs(600);
 /// 明确要求直连，不沿用上一级的代理。
@@ -415,8 +418,52 @@ fn proxy_error(proxy: &Arc<str>, error: &(dyn Error + 'static)) -> BoxError {
 #[derive(Clone)]
 pub struct Connect(HttpsConnector<Dial>);
 
+/// 每次拨号独立分配。响应和发送失败都从同一条连接的扩展中取标记，时间和空间 O(1)。
+#[derive(Clone)]
+struct Used(Arc<AtomicBool>);
+
+pub(crate) fn reused(extensions: &hyper::http::Extensions) -> bool {
+    extensions.get::<Used>().is_some_and(|used| used.0.swap(true, Relaxed))
+}
+
+pub struct Stream(MaybeHttpsStream<Hop>, Used);
+
+impl Connection for Stream {
+    fn connected(&self) -> Connected {
+        self.0.connected().extra(self.1.clone())
+    }
+}
+
+impl Read for Stream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: ReadBufCursor<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl Write for Stream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+}
+
 impl Service<Uri> for Connect {
-    type Response = MaybeHttpsStream<Hop>;
+    type Response = Stream;
     type Error = BoxError;
     type Future = Connecting<Self::Response>;
 
@@ -428,7 +475,7 @@ impl Service<Uri> for Connect {
         let connecting = self.0.call(uri);
         Box::pin(async move {
             match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-                Ok(connected) => connected,
+                Ok(connected) => connected.map(|io| Stream(io, Used(Arc::default()))),
                 Err(_) => {
                     let say = Said::new("upstream.connect_timeout").with("seconds", CONNECT_TIMEOUT.as_secs());
                     Err(DialError(say).into())
