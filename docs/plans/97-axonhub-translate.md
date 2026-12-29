@@ -114,7 +114,7 @@
 | 缺5 | 选了高清或低清读图，转换后都按默认清晰度 | 保留 detail。openai/outbound_convert.go:345 | chat.rs:220、responses.rs:254-266 记丢失 | 媒体加一个字段 | 12 | 代码确认 | R25 H29 | 已做（PR #144） |
 | 缺6 | 会画图的 Gemini 经转换后，客户端拿不到图 | 转成图片内容。gemini/outbound_convert.go:675-696 | gemini.rs:496-499 记丢失；OpenRouter 的 images（chat.rs:641-656）连记都不记 | 先补记录；真正转图等有人要 | 2（只记录） | 代码确认 | G59 GT38 H68 MT18 | 做了一部分（PR #144：Chat、Responses、Gemini 客户端收得到图；Messages 客户端只记丢失，另开分支做） |
 | 缺7 | Chat 客户端用 Google 的 extra_body 写法设思考预算，不生效 | 读出来，优先于 reasoning_effort。gemini/thinking_outbound_test.go | chat.rs:85 记丢失 | chat.rs 读这一处 | 20 | 代码确认；有多少客户端这么写没查 | GT3 G64 | 已做（PR #144） |
-| 缺8 | Codex 长对话走 WebSocket，每轮都重传整段历史；停 5 分钟再问就重连 | 同一条连接只发新增的部分，历史对不上就发全量；空闲 50 分钟才关。openai/responses/websocket_retention.go:36-113、websocket_executor.go:43-50 | src/ws.rs:103-110 每轮发全量，33-34 空闲 5 分钟就关 | 先实测缓存命中有没有差别。可以先只改空闲时间 | 1 起 | 代码确认；收益没测 | C1 C2 T48 R91 | 正在做（分支 feat/ws-incremental） |
+| 缺8 | Codex 长对话走 WebSocket，每轮都重传整段历史；停 5 分钟再问就重连 | 同一条连接只发新增的部分，历史对不上就发全量；空闲 50 分钟才关。openai/responses/websocket_retention.go:36-113、websocket_executor.go:43-50 | src/ws.rs:103-110 每轮发全量，33-34 空闲 5 分钟就关 | 先实测缓存命中有没有差别。可以先只改空闲时间 | 1 起 | 代码确认；收益没测 | C1 C2 T48 R91 | 已做（PR #150，假上游实测通过） |
 
 ### 顺手的小修（10 件）
 
@@ -301,7 +301,7 @@
 | R88 | 定2 | 删客户端归属头(X-Title、Http-Referer、X-Zcode-* 等) | 发 Codex 前删(headers.go:64-107) | #2635 | 客户端带来的头原样透传 | 做法不同 | 上游看到第三方客户端指纹 | 待定:先查 outgoing.rs |
 | R89 | 丢13 | Responses Lite 头 | 只在客户端自带且官方后端时保留 | ResponsesLiteIsExplicitAndOfficialOnly | x- 头原样透传;未按后端区分 | 做法不同 | 中转站收到私有头 | 不做 |
 | R90 | 定6 | alpha/search(Codex 独立搜索端点) | 单独请求类型,改 model,走非流式(alpha_search.go) | alpha_search_test.go | server.rs 不认 /alpha/search | 缺 | Codex 用它会 404 | 不做（定6） |
-| R91 | 缺8 | WebSocket:复用连接时只发新增 input,前缀按指纹比对 | websocket_executor.go、websocket_retention.go | 省流量;replay 测试 | ws.rs 每轮发全量 | 缺 | 费流量 | 随缺8 |
+| R91 | 缺8 | WebSocket:复用连接时只发新增 input,前缀按指纹比对 | websocket_executor.go、websocket_retention.go | 省流量;replay 测试 | ws.rs 每轮发全量 | 缺 | 费流量 | 已实现，假上游实测通过，见 96-websocket.md |
 | R92 | 新3 | WebSocket:发送前连接已关才重试;发过就不重放;带 previous_response_id 时报恢复错误 | websocket_executor.go:438-453 | 避免重复执行和扣费 | 复用连接上任何发送错误都换新连接重发 | 做法不同 | 字节已发出时可能扣两次 | 做 |
 | R93 | 新1 | WS 退回 HTTP:去掉 responses_websockets beta 头;Codex 去掉 previous_response_id | http_executor.go:38-64,128-180 | HTTP 端点不收 | 删字段清单没有 previous_response_id；退回 HTTP 发原字节 | 缺 | 上游可能 400 | 做：回 400 让客户端重发全量 |
 
@@ -309,7 +309,7 @@
 
 | 编号 | 归到 | 场景 | AxonHub 怎么做 | 为什么 | 我们现在 | 差距 | 不做会怎样 | 笔记里的建议 |
 |---|---|---|---|---|---|---|---|---|
-| C1 | 缺8 | Codex WS 复用连接,第 2 轮。输入:整段历史 input。期望:只发 previous_response_id + 新增项;对不上就发全量 | websocket_retention.go:36-113;websocket_executor.go:1112-1179 | 注释(executor 43-48):实探发现缓存命中只在复用同一条 WS 时出现,重连会丢续接。assistant 开头的后缀不裁;native WS、conversation、prompt、context_management 不裁 | src/ws.rs:103-109 每轮发全量 input,只去掉 stream、background | 缺 | 上传量随轮数增长;缓存命中是否受影响没实测 | 待定。先实测缓存。时间 O(输入字节),空间 O(上轮输出) |
+| C1 | 缺8 | Codex WS 复用连接,第 2 轮。输入:整段历史 input。期望:只发 previous_response_id + 新增项;对不上就发全量 | websocket_retention.go:36-113;websocket_executor.go:1112-1179 | 注释(executor 43-48):实探发现缓存命中只在复用同一条 WS 时出现,重连会丢续接。assistant 开头的后缀不裁;native WS、conversation、prompt、context_management 不裁 | src/ws.rs:103-109 每轮发全量 input,只去掉 stream、background | 缺 | 上传量随轮数增长;缓存命中是否受影响没实测 | 已实现，假上游实测通过，见 96-websocket.md |
 | C2 | 缺8 | WS 连接空闲 10 分钟后来下一轮。期望:还用原连接 | websocket_executor.go:49-50(空闲 50 分钟、寿命 50 分钟) | 同 C1 | ws.rs:33-34 寿命 50 分钟,空闲 5 分钟就关 | 做法不同 | 停下来想一会儿再问就重连,可能掉缓存 | 待定:先实测,改一个常量 |
 | C3 | 错7 | WS 上游发 response.cancelled 后不再发数据、不关连接。期望:立刻结束并丢掉连接 | websocket_executor.go:1475-1491 | cancelled 是终态 | tap.rs:310-335 不认它是终态;relay.rs:438 的 over 不会被调,只能等超时(relay.rs:119)。按代码推断,没跑 | 缺 | 请求挂到超时才失败 | 做:tap.rs 加一个分支,和 responses.md 第 62 条一起改 |
 | C4 | 已有 | 复用连接时上游回 error,code=previous_response_not_found。期望:400 同名错误,提示重发全量;连接淘汰 | websocket_executor.go:1295-1299;websocket_lease_write.go:23-30;shared/responses_continuation.go:14-42 | 客户端靠这个 code 决定重发 | 错误帧按状态 400 停下，原文交给客户端 | 大体一样（流式时在 200 的事件流里） | 缺证据：客户端认不认事件流里的错误码 | 不做 |
@@ -382,7 +382,7 @@
 | T45 | 不做 | 已发出后读失败:不许重发;发送前发现连接已关:无 previous_response_id 的整轮换新连接发一次,带的报"续接不可用" | websocket_executor_test.go:2095-2384 | 防重复执行和扣费 | 只有 send 失败且是复用连接才换新连接(proxy.rs:745-750);带 previous_response_id 时不特判,照样重发 | 做法不同(R92 核实:不重放) | 换新连接后上游回 previous_response_not_found | 不做(错误原样给客户端) |
 | T46 | 已有 | 上游回 previous_response_not_found → 标记为不可重试的续接错误,不换账号乱试 | websocket_recovery_test.go:15-41;shared/responses_session_test.go:11-41;continuation_lease_test.go:19-45 | 换账号也找不到历史 | 4xx 停下，不换号 | 一样 | - | 不做 |
 | T47 | 已有 | failed/cancelled/incomplete 结束后连接不回池 | websocket_executor_test.go:1295-1360 | 上游会话状态不可信 | over(tap 未失败且未 incomplete)才回池(relay.rs:438);cancelled 不被 tap 认,见 R2 | 一样(cancelled 除外) | - | 随第 2 条 |
-| T48 | 缺8 | 复用连接只发新增 input + previous_response_id;历史被改写或最新输出之外有差异就发全量;指纹忽略对象键序但区分大整数 | websocket_executor_test.go:1364-1560;websocket_replay_test.go:16-134;websocket_retention_test.go:15-85 | 省上行流量;比错会让上游用错历史 | 每轮发客户端给的完整 input,不做裁剪 | 做法不同 | 只多占上行带宽 | 不做(正确性风险高) |
+| T48 | 缺8 | 复用连接只发新增 input + previous_response_id;历史被改写或最新输出之外有差异就发全量;指纹忽略对象键序但区分大整数 | websocket_executor_test.go:1364-1560;websocket_replay_test.go:16-134;websocket_retention_test.go:15-85 | 省上行流量;比错会让上游用错历史 | 每轮发客户端给的完整 input,不做裁剪 | 做法不同 | 只多占上行带宽 | 已实现，假上游实测通过，见 96-websocket.md |
 | T49 | 小7 | 连接池要按组织头和会话分开;没有会话不进池;每请求追踪头不参与键 | websocket_executor_test.go:766-806,1246-1292,2386 | 串账号/串组织 | 键 = 账号 + 地址/代理/客户端密钥/会话 + authorization、chatgpt-account-id、openai-beta、user-agent、session_id(proxy.rs:709-716);追踪头不进键;openai-organization、openai-project 不在名单 | 缺(少见;追踪头部分一样) | 同一会话换组织头时复用旧握手,记到旧组织上 | 做:名单加两个头,1 行 |
 | T50 | 不做 | 终态后上游不发关闭帧也要结束;应答上游 ping(含大上传期间);空闲超时不算排队和消费慢的时间;超大消息 | websocket_executor_test.go:151-188,1627-2000,2578-2770;websocket_coder_test.go:25-55 | 长回合的实际故障 | 终态由旁路解析收;ping 回 pong;消息有 MAX_MESSAGE 上限(ws.rs start);大上传期间不读不回 ping | 做法不同 | 极大请求体上传时上游可能因 ping 超时断开(未测) | 不做 |
 | T51 | 不做 | 客户端 stream_id、generate=false 预热帧转 HTTP 必须拒绝,不能变成真生成 | protocol_codec_test.go:129-139;inbound_test.go:592-605 | 预热变生成会扣费 | 没有 WS 入口，不会把预热帧转成 HTTP | 不适用 | - | 不做 |

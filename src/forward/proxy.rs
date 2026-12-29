@@ -729,13 +729,15 @@ impl Flow<'_> {
             Err(e) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
         };
         let pool = self.engine.app.upstreams.sockets.clone();
+        // 只有 Codex 账号走增量：它那边 `store=false`，回复只记在这条连接上。
+        let track = self.log.kind() == AccountKind::Codex && self.log.record().req.operation == operation::GENERATE;
         let skip = if pool.cooling(account, url) {
             Err(ws::FALLBACK_COOLING)
         } else {
-            apart(bytes.len(), || ws::create(&bytes)).ok_or(ws::FALLBACK_BODY)
+            apart(bytes.len(), || ws::create(&bytes, track)).ok_or(ws::FALLBACK_BODY)
         };
-        let message = match skip {
-            Ok(message) => Bytes::from(message),
+        let create = match skip {
+            Ok(create) => create,
             Err(reason) => {
                 self.log.this().ws_fallback = reason;
                 return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
@@ -763,7 +765,9 @@ impl Flow<'_> {
         });
         // 101 的头属于整条连接，复用时是旧的，不带。
         let mut idle = key.and_then(|key| pool.take(key));
-        let (mut headers, mut live) = loop {
+        // 上游说找不到要续的回复时，只用全量再发一次。
+        let mut resend = false;
+        let (mut headers, live) = loop {
             let reused = idle.is_some();
             let (headers, conn) = match idle.take() {
                 Some(conn) => (HeaderMap::new(), conn),
@@ -787,33 +791,42 @@ impl Flow<'_> {
                 }
             };
             let failed = |e: std::io::Error| (Lost::Connect, Said::new("attempt.connect_failed").with("why", e.to_string()));
-            let mut live = ws::Live::new(pool.clone(), key, conn, message.clone()).map_err(failed)?;
+            let last = conn.last.as_ref().filter(|_| !resend);
+            let Some(message) = apart(bytes.len(), || create.message(last)) else {
+                self.log.this().ws_fallback = ws::FALLBACK_BODY;
+                return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+            };
+            let delta = message.delta;
+            let mut live = ws::Live::new(pool.clone(), key, conn, message).map_err(failed)?;
             match live.send(reused).await {
-                Ok(true) => break (headers, live),
+                Ok(true) => {}
                 // 旧连接已经坏了，什么都没写，换新连接发一次。
-                Ok(false) => {}
+                Ok(false) => continue,
                 // 写到一半或超时：上游可能已经收到，不换账号重发。
                 Err(e) => {
                     self.unknown = true;
                     return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string())));
                 }
             }
-        };
-        let this = self.log.this();
-        this.upstream_ws = true;
-        this.ws_conn = live.id();
-        // 等第一条消息的期限和 `hold` 等首个事件的一样。
-        let deadline = (self.sent_at + self.log.first_timeout()).min(self.begin + STREAM_BUDGET);
-        match timeout_at(deadline, live.first()).await {
-            Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
-            Ok(Err(e)) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
-            // 上游明说没做，同一账号改走 HTTP。原因在落盘时遮凭据。
-            Ok(Ok(Some(why))) => {
-                self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, why);
-                return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+            let this = self.log.this();
+            this.upstream_ws = true;
+            this.ws_conn = live.id();
+            // 等第一条消息的期限和 `hold` 等首个事件的一样。
+            let deadline = (self.sent_at + self.log.first_timeout()).min(self.begin + STREAM_BUDGET);
+            let got = timeout_at(deadline, live.first(delta)).await;
+            match got {
+                Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
+                Ok(Err(e)) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
+                // 上游明说没做，同一账号改走 HTTP。原因在落盘时遮凭据。
+                Ok(Ok(Some(why))) => {
+                    self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, why);
+                    return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
+                }
+                // 这条连接不再用，下一轮开新的，自然是全量。
+                Ok(Ok(None)) if delta && live.lost() => resend = true,
+                Ok(Ok(None)) => break (headers, live),
             }
-            Ok(Ok(None)) => {}
-        }
+        };
         for name in ["connection", "upgrade", "sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"] {
             headers.remove(name);
         }

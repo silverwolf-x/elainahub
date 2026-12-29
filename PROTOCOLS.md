@@ -5,7 +5,7 @@
 ## 一眼看懂
 
 - 能放心用：Claude、Responses、Gemini 客户端接 DeepSeek 这类 Chat 上游的文字、工具、思考、JSON 模式（真实上游测过）；四种格式互转的图片输出、引用、报错和超长压缩（假上游测过）。
-- 还没做：跨格式的联网搜索、自动加缓存断点、Claude 客户端收图、WebSocket 只发新增内容、OpenRouter 推理密文回传。
+- 还没做：跨格式的联网搜索、自动加缓存断点、Claude 客户端收图。
 - 表里 75 行：真实上游 8 行，假上游 30 行，只读过代码 33 行，没做 4 行。GPT、Claude、Gemini 官方上游都还没逐项测。
 
 状态只有四种：已实测（真实上游）、已实测（假上游）、只读过代码、没做。“假上游”是本机模拟的上游服务，证明网关发出和交回的内容对，不证明真实厂商一定接受。
@@ -43,6 +43,7 @@
 | 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs（正常顺序的两轮经 DeepSeek，251a238 通过；重排和补缺没测） |
 | 思考强度 | 按价表里这个型号支持的档位换成最近的一档，改了就记丢失 | 只读过代码 | #144，lib.rs；plugins/cost |
 | 关掉思考 | DeepSeek、GLM、Kimi 写 thinking disabled；总在思考的型号只记丢失 | 已实测（假上游） | #144；真实 DeepSeek 在 251a238 上测出过没关掉的错，改完后还没用真实上游复测 |
+| 预算和强度互换 | 预算转强度按 5000、15000、30000 分低、中、高、最高；强度转预算 Gemini 用 1024、8192、24576，Claude 用 5000、15000、30000；开了思考没给档位按中档 | 只读过代码 | #154，ir.rs、messages.rs |
 | 不要显示思考 | 传给 Gemini、Claude 上游，回给这两种客户端时滤掉思考文字 | 已实测（假上游） | #144，flow.rs Flow::thinking（假上游只核对了发给 Gemini 的内容） |
 | 历史思考 | 签名打上厂商标记，只还给原厂；DeepSeek、Kimi、GLM、MiMo、MiniMax 回传思考文字 | 已实测（真实上游） | DeepSeek，251a238（思考两轮加工具结果；签名标记只还原厂这部分没用真实上游测） |
 | DeepSeek 历史缺思考块 | 转给它的 Claude 接口时补空块 | 已实测（真实上游） | 经网关打过真实上游：Chat 客户端转它的 Claude 接口，网关补空块，200 |
@@ -50,6 +51,8 @@
 | 采样参数 | 型号不收时去掉并记丢失；Claude 的 temperature 超过 1 截到 1 | 只读过代码 | messages.rs sampling；chat.rs write_sampling |
 | seed 和两个惩罚项 | 带到 Chat、Gemini 上游，其余记丢失 | 已实测（假上游） | #144（假上游只核对了 Gemini） |
 | Gemini 兼容写法里的思考预算 | 读 extra_body.google.thinking_config | 已实测（假上游） | #144 |
+| 工具编号和结果 | Gemini 上游的调用和结果带编号；结果本来是 JSON 对象的原样给；Claude 不收的编号换字符并加哈希 | 只读过代码 | #154，gemini.rs、signature.rs plain_id |
+| GLM、豆包的用户标识 | 少于 6 个字符不发，超过 128 换成会话编号或哈希 | 只读过代码 | #154，chat.rs |
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
 | 缓存断点 | 保留给 Claude，最多 4 个 | 只读过代码 | cache_marks.rs trim |
 | 联网搜索的转换 |  | 没做 | 另有人在做 |
@@ -66,6 +69,8 @@
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
 | 图片给 Claude 客户端 | 只记丢失 | 没做 | 另有人在做 |
 | 网址引用 | 统一成网址加标题；Claude 客户端造不出引用，记丢失 | 已实测（假上游） | #144，flow.rs Flow::cite |
+| 说完了不断开、没说结束原因就断开 | Chat 上游的停止原因和用量都到了就立刻收尾；只来了单独的用量块就断开也算说完 | 只读过代码 | #154，chat.rs complete、settled |
+| Responses 客户端收到空回复 | 非流式给一条空消息 | 只读过代码 | #154，responses.rs answer |
 | 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |
 | 用量 | 输入、输出、缓存读写、思考 Token 互转 | 只读过代码 | 各协议的 usage_of、write_usage |
 | 费用统计 | 开头和结尾两次报用量时不重复相加 | 已实测（假上游） | #148，plugins/cost |
@@ -82,7 +87,7 @@
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | 参数只发到一半就结束 | 当成失败，不让客户端执行半条命令 | 只读过代码 | #144，lib.rs |
 | 上游走 WebSocket | 请求超过 1 MiB 分片发，期间照常回心跳；空闲连接 50 分钟才关 | 已实测（假上游） | #147，src/forward/ws.rs |
-| WebSocket 只发新增内容 |  | 没做 | 另一条分支在做 |
+| WebSocket 只发新增内容 | Codex 账号同一条上游连接的下一轮只发新增的 input | 已实测（假上游） | #150 |
 
 ## 5. 出错
 
@@ -133,7 +138,7 @@
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 推理文字 | 读 reasoning 和 reasoning_details 里的文字 | 只读过代码 | chat.rs reasoning |
-| 推理密文和签名回传 |  | 没做 | 下一步做 |
+| 推理密文和签名回传 | 上游给的 reasoning_details 封进推理签名带给客户端，下一轮原样放回。AxonHub 只留文字 | 只读过代码 | #154，chat.rs seal_details |
 | 生成的图片 | 读 message.images | 只读过代码 | #144，chat.rs |
 
 ### Codex
@@ -158,6 +163,8 @@
 
 ## 8. 和 AxonHub 比
 
+DeepSeek 开着思考时每条助手消息都带 reasoning_content（#154，照它做，只读过代码）；MiMo 关思考写 thinking disabled（#154，mimo.mi.com 文档，只读过代码）；发给 Codex 官方账号的请求去掉客户端的标识头（#154，照它做，只读过代码）。
+
 学它的：收完整个请求再选路；历史思考签名挂在工具调用上；没有编号的 Codex 启动项名单；推理按项分开；严格工具用 VALIDATED。
 
 和它不一样的：
@@ -175,9 +182,7 @@
 
 没做：
 - 联网搜索的跨协议转换、自动加缓存断点、Claude 客户端收图（另有人在做）。
-- WebSocket 只发新增内容（另一条分支）。
-- OpenRouter 推理密文和签名回传。
-- MiMo、MiniMax 关思考：没找到官方写法。
+- MiniMax 关思考：没找到官方写法。
 - 切换中转站后旧思考签名让官方 Claude 回 400：现在靠去掉思考重试和固定标记，没专门实测。
 - 大请求在没有分片的路径上的发送、客户端侧长时间空闲的关闭时间。
 
