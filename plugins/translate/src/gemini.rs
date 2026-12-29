@@ -400,7 +400,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         (request.parallel == Some(false), Field::Parallel),
         (request.verbosity.is_some(), Field::Verbosity),
         (request.tier.is_some(), Field::Tier),
-        (request.user.is_some(), Field::User),
+        (request.user.is_some() || request.cache_key.is_some(), Field::User),
     ] {
         if dropped {
             context.lose(field);

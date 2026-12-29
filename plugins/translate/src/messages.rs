@@ -549,7 +549,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
             });
         }
-        if let Some(user) = &request.user {
+        if let Some(user) = request.cache_key.as_ref().or(request.user.as_ref()) {
             o.object("metadata", |o| o.str("user_id", user));
         }
         if let Some(mark) = request.cache {

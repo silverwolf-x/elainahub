@@ -28,6 +28,8 @@ pub struct Request<'a> {
     pub verbosity: Option<Text<'a>>,
     pub tier: Option<Text<'a>>,
     pub user: Option<Text<'a>>,
+    /// OpenAI 客户端的 `prompt_cache_key`。和用户标识分开存，各写各的。
+    pub cache_key: Option<Text<'a>>,
     /// Messages 顶层的自动断点。
     pub cache: Option<Mark<'a>>,
     /// Chat 客户端要不要末尾的用量块。

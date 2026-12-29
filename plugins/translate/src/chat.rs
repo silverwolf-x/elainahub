@@ -1,5 +1,7 @@
 //! OpenAI Chat Completions，多数兼容站点说的协议。
 //! 移植自 pansy `proto/chat.rs`（MIT，提交 2c32011）。补了缓存断点、结构化输出、文件、并行工具排队和丢失报告。
+use std::borrow::Cow;
+
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, now};
 use crate::ir::{
@@ -32,8 +34,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         cache: cache_marks::read(&mut body, "cache_control"),
         ..Request::default()
     };
-    let key = body.text("prompt_cache_key");
-    request.user = key.or(body.text("user"));
+    request.cache_key = body.text("prompt_cache_key");
+    request.user = body.text("user");
     if let Some(mut options) = body.fields("stream_options") {
         request.usage_chunk = options.take("include_usage").and_then(|n| n.as_bool()).unwrap_or(false);
     }
@@ -109,7 +111,7 @@ pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Option<Choice<'
     }
     let list = node.get("allowed_tools").unwrap_or(&node);
     let names = list.list("tools").iter();
-    let names: Vec<&str> =
+    let names: std::collections::HashSet<&str> =
         names.filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
     request.tools.retain(|tool| names.contains(&tool.name.as_ref()));
     Some(if list.str("mode") == Some("required") { Choice::Required } else { Choice::Auto })
@@ -435,6 +437,22 @@ pub fn write_format(o: &mut Object<'_>, format: &Format<'_>) {
 /// OpenAI 对 `user` 和 `prompt_cache_key` 的长度上限。
 pub const MAX_USER: usize = 64;
 
+/// 超长的缓存编号换成里面的会话编号（Claude Code 的 `user_id` 带着它），没有就换成哈希：
+/// 整个不写的话上游认不出是同一段对话，缓存按全价重读。时间 O(长度)。
+pub fn cache_key(key: &str) -> Cow<'_, str> {
+    if key.len() <= MAX_USER {
+        return key.into();
+    }
+    // 两种写法：`..._session_<编号>`，或一段带 `"session_id":"<编号>"` 的 JSON。
+    let marked = key.rsplit_once("_session_").map(|(_, id)| id);
+    let quoted = || key.split_once(r#""session_id":""#).and_then(|(_, rest)| rest.split_once('"')).map(|(id, _)| id);
+    if let Some(id) = marked.or_else(quoted).filter(|id| !id.is_empty() && id.len() <= MAX_USER) {
+        return id.into();
+    }
+    let hash = |seed: u64| key.bytes().fold(seed, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{:016x}{:016x}", hash(0xcbf2_9ce4_8422_2325), hash(0x6c62_272e_07bb_0142)).into()
+}
+
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let reasoner = context.quirk("max_completion_tokens").unwrap_or(false) || models::openai_reasoner(context.model);
     let carries = carry::wanted(context.quirks, context.model);
@@ -454,7 +472,13 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
             }
         });
-        if !request.tools.is_empty() {
+        // 智谱文档：`tool_choice` 默认且仅支持 `auto`。中转站上的同款模型能收别的，渠道怪癖可以关掉。
+        let auto_only = context
+            .quirk("auto_tool_choice_only")
+            .unwrap_or_else(|| context.model.to_ascii_lowercase().contains("glm-"));
+        // 只收 `auto` 的上游没法说“不许用”，干脆不带工具；历史里的调用照旧。
+        let banned = auto_only && matches!(request.tool_choice, Some(Choice::None));
+        if !request.tools.is_empty() && !banned {
             o.list("tools", |l| {
                 for tool in &request.tools {
                     l.object(|o| {
@@ -474,12 +498,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     });
                 }
             });
-            // 智谱文档：`tool_choice` 默认且仅支持 `auto`。中转站上的同款模型能收别的，渠道怪癖可以关掉。
-            let auto_only = context
-                .quirk("auto_tool_choice_only")
-                .unwrap_or_else(|| context.model.to_ascii_lowercase().contains("glm-"));
             match &request.tool_choice {
-                Some(Choice::Tool(_) | Choice::Required | Choice::None) if auto_only => {
+                Some(Choice::Tool(_) | Choice::Required) if auto_only => {
                     o.str("tool_choice", "auto");
                     context.lose(Field::Choice);
                 }
@@ -530,6 +550,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         if let Some(tier) = &request.tier {
             write_tier(o, tier, context);
+        }
+        if let Some(key) = &request.cache_key {
+            o.str("prompt_cache_key", &cache_key(key));
         }
         if let Some(user) = &request.user {
             if user.len() <= MAX_USER { o.str("user", user) } else { context.lose(Field::User) }

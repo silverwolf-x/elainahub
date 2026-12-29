@@ -31,8 +31,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         tier: body.text("service_tier"),
         ..Request::default()
     };
-    let key = body.text("prompt_cache_key");
-    request.user = key.or(body.text("user"));
+    request.cache_key = body.text("prompt_cache_key");
+    request.user = body.text("user");
     if let Some(text) = body.text("instructions").filter(|t| !t.is_empty()) {
         request.system.push(Block::new(text));
     }
@@ -477,8 +477,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if let Some(tier) = &request.tier {
             chat::write_tier(o, tier, context);
         }
-        if let Some(user) = &request.user {
-            if user.len() <= chat::MAX_USER { o.str("prompt_cache_key", user) } else { context.lose(Field::User) }
+        if let Some(key) = request.cache_key.as_ref().or(request.user.as_ref()) {
+            o.str("prompt_cache_key", &chat::cache_key(key));
         }
         if context.stream {
             o.put("stream", true);
