@@ -13,6 +13,7 @@ import { followPlugins } from "../pages/plugins/data";
 import { errorText, RESULT } from "../pages/requests/cells";
 import { flying, now } from "../pages/requests/state";
 import { FAILURES, channelAt, requestsAt } from "../shell/routes";
+import { Version } from "../shell/Version";
 import { midnight, shift } from "../span";
 import * as T from "../text";
 import { Brand, Brands, Button, complain, CopyButton, Icon, type IconName, Label, Mini, modelBrand, Tap, tip, Toaster, type Tone } from "../ui";
@@ -226,13 +227,14 @@ export function Panel() {
           </>
         )}
       </If>
-      <View class="shrink-0 flex-row items-center gap-1 border-t border-border py-2.5 pl-4 pr-3">
+      <View class="shrink-0 flex-row items-center gap-1 border-t border-border pb-1 pt-2.5 pl-4 pr-3">
         <Button text={t("panel.open_admin")} icon="external" variant="primary" onPress={() => open("")} />
         <View class="flex-1" />
         <Label size="xs" tone="muted" mono text={url.replace("http://", "")} />
         <CopyButton text={url} label={t("panel.copy_address")} />
         <CopyButton icon="key" text={key} label={t("panel.copy_key")} />
       </View>
+      <Version class="shrink-0 items-center pb-1.5" />
       <Toaster />
     </View>
   );

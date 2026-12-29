@@ -19,7 +19,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 
 ## 版本号
 
-只在 `check.sh` 的 `version` 里算，经环境变量 `ELAINA_VERSION` 交给 `build.rs`，显示在设置页、侧栏和 exe 属性的“产品版本”。
+只在 `check.sh` 的 `version` 里算，经环境变量 `ELAINA_VERSION` 交给 `build.rs`，写进 exe 属性的“产品版本”。网页每个界面（侧栏、窄屏底部、登录页）、设置页和托盘面板都显示完整版本号；登录页的版本来自 `GET session`，没登录、通过 Host 检查就能看到。
 
 | 构建 | 版本号 |
 |---|---|

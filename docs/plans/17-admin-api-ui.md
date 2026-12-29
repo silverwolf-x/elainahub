@@ -8,7 +8,7 @@
 
 | 方法与路径 | 作用 |
 |---|---|
-| `GET /api/session` | 不要令牌。回 `{tray, local, language}`，登录页用（见 [107](107-sign-in-page.md)） |
+| `GET /api/session` | 不要令牌。回 `{tray, local, language, version}`，登录页用（见 [107](107-sign-in-page.md)） |
 | `POST /api/session/open` | 不要令牌，只认本机且有托盘。`{open: 页名}`，在默认浏览器打开带一次性票的页面，回答不带任何凭据；3 秒内重复回 429 |
 | `GET /api/state` | 一次拿全：渠道、账号状态、客户端、模型、插件、统计、提示横幅。带 `revision` |
 | `PATCH /api/config` | `{revision, set: {路径: 值}}`，改任意配置字段。冲突 409 |
