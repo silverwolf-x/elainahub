@@ -128,7 +128,7 @@ export const columns: Column<Row>[] = [
     cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} /> },
   { key: "channel", get title() { return t("common.channel"); }, get width() { return tight() ? T.wide(108, 104) : T.wide(108, 104); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(160, 138) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
+  { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(156, 138) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
       // 药丸的字和模型名对齐，所以比普通的字少缩进 7。“请求的 → 实际的”太长，这一种不缩进。
@@ -142,7 +142,7 @@ export const columns: Column<Row>[] = [
         </If>
       </View>
     ) },
-  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, width: 64, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
+  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, get width() { return T.wide(66, 64); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     // 发给上游的强度不一样时才写。
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pills list={[{ ...effortPill(sent()), tip: t("requests.effort_sent", { name: sent() }) }]} />}</If> },
@@ -155,12 +155,12 @@ export const columns: Column<Row>[] = [
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
   { key: "key", get title() { return t("common.key"); }, width: 112, hidden: true, text: (row) => row.key || row.plugin || "–", press: (row) => (row.key ? toggle("key", row.key) : open(row.id)), hint: (row) => (row.key ? only("key", row.key, row.key) : t("requests.see_detail")) },
   // 键是 input：整列只能按一样排，按总输入。
-  { key: "input", get title() { return t("common.tokens"); }, get note() { return t("requests.sort_input"); }, get width() { return tight() ? T.wide(196, 188) : 196; }, share: 2, align: "end", sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
+  { key: "input", get title() { return t("common.tokens"); }, get note() { return t("requests.sort_input"); }, get width() { return tight() ? 188 : 196; }, share: 2, align: "end", sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
     cell: (row) => <Usage row={row()} />, whole: true },
   { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, get icon() { return tight() ? undefined : "cost" as const; }, get width() { return tight() ? 66 : T.wide(74, 76); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
-  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, get icon() { return tight() ? undefined : "firstToken" as const; }, get width() { return tight() ? T.wide(68, 94) : T.wide(82, 94); }, sort: true, align: "end", press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
+  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, get icon() { return tight() ? undefined : "firstToken" as const; }, get width() { return tight() ? T.wide(78, 94) : T.wide(82, 94); }, sort: true, align: "end", press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
     cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={1} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label tone="faint" text="–" /></If>,
-    // 进行中的还不知道是不是 WS，先不写。
+    // 进行中的还不知道是不是 WebSocket，先不写。
     second: (row) => <If when={!row().flying}><View class={SIZE.pillHangEnd}><Tap label={only("transport", transportOf(row()), transportPill(transportOf(row())).text)} onPress={() => toggle("transport", transportOf(row()))}><Pill {...transportPill(transportOf(row()))} /></Tap></View></If> },
   { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get icon() { return tight() ? undefined : "duration" as const; }, get width() { return tight() ? 72 : 80; }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.duration_ms },

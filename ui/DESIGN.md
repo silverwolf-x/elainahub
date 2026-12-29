@@ -8,7 +8,7 @@
 - 颜色只在 theme.json，浅色深色各一套。页面写 tone，不写颜色。
 - 每种控件只有一份尺寸，在 src/ui/tokens.ts 的 SIZE：按钮、小按钮、输入框（下拉、筛选框同一份）、卡片标题、药丸。
 - 字号：正文 14，小字 12，对话框标题 16，页标题 20，大数字 24，仪表盘的 Token 总量 36（很窄时 30）。字重只有 400 和 600。数字前后的符号和单位用小一号的灰字。
-- 名词写成字，不画成图标：WS、流式、非流式、重试、接口名都写出来。图标只配在字或数字旁边。没有问题就不画。
+- 名词写成字，不画成图标：WebSocket、流式、非流式、重试、接口名都写出来。图标只配在字或数字旁边。没有问题就不画。
 - 界面用词照 docs/plans/105 第 6 节的固定用词，中英文都是。说明只写后果，一眼能懂的不加说明。
 - 名字和数字能点的都通向请求页并筛好，统一用 routes.ts 的 toRequests。
 - 页面只从 src/ui 拿控件，文字用 src/text.ts，接口用 src/api.ts，跳转用 src/shell/routes.ts。
@@ -20,12 +20,12 @@
 2. 只有一个尺寸：高 18，左右各 7，字 12、字重 400，圆角 9，浅底。没有描边，没有深底白字。页面不许另写。
 3. 除了渠道的接口，都按内容定宽。靠左时向外挂出 7，字和表头、同列各行对齐：表格第一行在列上写 pills，别处用 Pills。靠右时用 SIZE.pillHangEnd。
    抽屉里一排放不下用 Pills wrap 换行，它占满一整行。
-4. 接口药丸用提出方的主题色，看颜色就知道是谁家的协议：Messages 用 anthropic，Chat 和 Responses 用 openai，Gemini 用 google。请求页的 WS 只属于 Responses，也用 openai。流式、非流式不归哪一家，都用灰。服务层级等要注意的用黄药丸，其余灰。写字不画图标。
+4. 接口药丸用提出方的主题色，看颜色就知道是谁家的协议：Messages 用 anthropic，Chat 和 Responses 用 openai，Gemini 用 google。请求页的传输方式写 WebSocket、流式、非流式，不写 WS；WebSocket 只属于 Responses，也用 openai。流式、非流式不归哪一家，都用灰。服务层级等要注意的用黄药丸，其余灰。写字不画图标。
    推理强度是一个量的高低，不是类别，所以只用一个紫色由浅到深；none 和认不出的用灰。
    所有药丸色按 OKLCH 取同一明度和彩度、只换色相，字和底的对比度不低于 5.2。颜色键：anthropic、openai、openai-strong、google、notice、effort-*。灰药丸的底是 secondary，要和行悬停的 accent、按下的 muted 分得开，只在 theme.json 改。
 5. 接口名只有一种写法，写在 protocolPill：各处都写全名 Chat、Responses、Messages、Gemini，不简写。Chat 的悬停提示写 Chat Completions。
    渠道有哪几种接口只用 Protocols 画：渠道列表的每种行和卡片、渠道详情、站点分组、添加时的检测结果都是它。固定四个位置，先后不变，每个位置按自己的名字定宽，每行都一样，上下行对齐。四个总在，不截断、不收成 +N、不盖别的列，地方不够是别的让位。能用的亮自己的颜色；不支持、关掉、没测出来的是灰的，位置照样占着。
-   没有单独的 WS 药丸。Responses 开了 WebSocket，就把它换成同色相更深的 openai-strong。
+   渠道里没有单独的 WebSocket 药丸。Responses 开了 WebSocket，就把它换成同色相更深的 openai-strong。
    悬停写名字、能不能用、WebSocket 已开启和原因，灰的也写；读屏念的是同一句，不只靠颜色。站点那一行有一个分组能用就亮，悬停写几个分组能用。
 6. 药丸带 testID="pill"。
 

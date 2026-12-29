@@ -91,8 +91,8 @@ export const Protocols = (props: { list: Face[] }) => (
 );
 
 export type Transport = "ws" | "stream" | "sync";
-/** 传输方式的药丸，三选一。WS 只指网关到上游这一段。 */
-export const transportPill = (kind: Transport): PillSpec => (kind === "ws" ? { text: "WS", tone: "openai", tip: t("ui.over_ws") } : kind === "stream" ? { text: t("ui.stream") } : { text: t("ui.sync") });
+/** 传输方式的药丸，三选一。WebSocket 只指网关到上游这一段。 */
+export const transportPill = (kind: Transport): PillSpec => (kind === "ws" ? { text: "WebSocket", tone: "openai", tip: t("ui.over_ws") } : kind === "stream" ? { text: t("ui.stream") } : { text: t("ui.sync") });
 
 const EFFORT: Record<string, PillTone> = { minimal: "effortLow", low: "effortLow", medium: "effortMedium", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
 /** 推理强度的药丸：一个紫色，越高越深；none 和认不出的是灰。表格的 pills 直接用它。 */
