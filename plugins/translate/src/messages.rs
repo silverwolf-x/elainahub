@@ -1,7 +1,7 @@
 //! Anthropic Messages，Claude Code 用的协议。
 //! 移植自 pansy `proto/anthropic.rs`（MIT，提交 2c32011）。补了缓存断点、结构化输出、文件和丢失报告；
 //! 新款 Claude 改用 adaptive 推理。
-use elaina_plugin::protocol;
+use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
@@ -398,7 +398,9 @@ const FAST_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-m
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let version = models::claude(context.model);
-    let adaptive = version.is_some_and(|v| v >= (4, 6));
+    // 价表说了就听价表的，没说按版本号。
+    let said = |bit| context.about.wire & bit != 0;
+    let adaptive = said(about::ADAPTIVE) || !said(about::NOT_ADAPTIVE) && version.is_some_and(|v| v >= (4, 6));
     let modern = version.is_some_and(|v| v >= (4, 7));
     // 客户端没给上限：渠道写了的优先，再是价表里这个模型的，最后是插件设置。
     let most = match context.about.output {
@@ -509,6 +511,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 });
             }
             // 5 代起多数型号关不掉推理，只能用最低一档。
+            None if request.reasoning.is_some_and(|r| r.off()) && context.about.wire & about::BETWEEN_TOOLS != 0 => {
+                o.object("thinking", |o| o.str("type", "between_tools"));
+            }
             None if request.reasoning.is_some_and(|r| r.off()) && version.is_some_and(|v| v >= (5, 0)) => {
                 effort = Some(Effort::Low);
                 context.lose(Field::Reasoning);

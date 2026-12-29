@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use elaina_plugin::about::{CAN, EFFORTS};
+use elaina_plugin::about::{self, CAN, EFFORTS};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value as Json, json};
 
@@ -85,7 +85,11 @@ const CAN_FIELDS: [&str; 13] = [
 ];
 const _: () = assert!(CAN_FIELDS.len() == CAN.len());
 /// 能力清单里的其他字段。
-const ABOUT: [&str; 15] = [
+const ABOUT: [&str; 19] = [
+    "supports_sampling_params",
+    "supports_adaptive_thinking",
+    "supports_between_tools_thinking",
+    "gemini_uses_thinking_level",
     "max_input_tokens",
     "max_output_tokens",
     "max_tokens",
@@ -119,7 +123,7 @@ const FLAGS: [(&str, usize); 5] = [
 /// 有任意一个标注时的底：`low`、`medium`、`high`。
 const BASE_EFFORTS: u8 = 0b001_1100;
 
-/// 什么都没写就是 `None`。价表里的 `about`：`[context, output, can, efforts, thinks, effort, retires]`，含义见 `elaina_plugin::About`。
+/// 什么都没写就是 `None`。价表里的 `about`：`[context, output, can, efforts, thinks, effort, wire, retires]`，含义见 `elaina_plugin::About`。
 fn about(raw: &Map<String, Json>) -> Option<Json> {
     let yes = |name: &str| raw.get(name).and_then(Json::as_bool) == Some(true);
     let count = |name: &str| raw.get(name).and_then(Json::as_u64).and_then(|n| u32::try_from(n).ok());
@@ -162,8 +166,13 @@ fn about(raw: &Map<String, Json>) -> Option<Json> {
     let output = count("max_output_tokens").or_else(|| count("max_tokens")).unwrap_or(0);
     let effort = raw.get("default_reasoning_effort").and_then(level).map_or(0, |at| at + 1);
     let retires = raw.get("deprecation_date").and_then(Json::as_str);
-    let said = context > 0 || output > 0 || can > 0 || thinks > 0 || effort > 0 || retires.is_some();
-    said.then(|| json!([context, output, can, efforts, thinks, effort, retires]))
+    let bit = |name: &str, on: u8, off: u8| flag(name).map_or(0, |is| if is { on } else { off });
+    let wire = bit("supports_sampling_params", 0, about::NO_SAMPLING)
+        | bit("supports_adaptive_thinking", about::ADAPTIVE, about::NOT_ADAPTIVE)
+        | bit("supports_between_tools_thinking", about::BETWEEN_TOOLS, 0)
+        | bit("gemini_uses_thinking_level", about::LEVEL, about::BUDGET);
+    let said = context > 0 || output > 0 || can > 0 || thinks > 0 || effort > 0 || wire > 0 || retires.is_some();
+    said.then(|| json!([context, output, can, efforts, thinks, effort, wire, retires]))
 }
 
 /// 门槛和档位。空的档位是标准价，排在最前。

@@ -484,9 +484,21 @@ pub struct About {
     pub thinks: u8,
     /// 默认强度：[`about::EFFORTS`] 的下标加一。0 是没写。
     pub effort: u8,
+    /// 这个型号的参数写法，见 [`about::NO_SAMPLING`] 起的几位。0 是价表没说。
+    pub wire: u8,
 }
 
 pub mod about {
+    /// 不收 temperature 这类采样参数。
+    pub const NO_SAMPLING: u8 = 1;
+    /// Claude 收、不收 adaptive 写法。
+    pub const ADAPTIVE: u8 = 2;
+    pub const NOT_ADAPTIVE: u8 = 4;
+    /// 关思考写成 `between_tools`。
+    pub const BETWEEN_TOOLS: u8 = 8;
+    /// Gemini 写档位、写预算。
+    pub const LEVEL: u8 = 16;
+    pub const BUDGET: u8 = 32;
     pub const CAN: [&str; 13] = [
         "vision", "pdf", "audio_in", "audio_out", "video_in", "image_out", "tools", "parallel_tools", "tool_choice",
         "schema", "web_search", "cache", "computer",

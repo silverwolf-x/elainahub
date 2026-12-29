@@ -12,7 +12,7 @@ use crate::ir::{
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::messages::object_text;
 use crate::names::Name;
-use crate::{Context, chat, custom_tools, models, signature};
+use crate::{Context, chat, custom_tools, signature};
 
 /// Google 文档给的占位值，用在别家模型发起的工具调用上。不是签名。
 pub const NO_SIGNATURE: &str = "skip_thought_signature_validator";
@@ -315,7 +315,7 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
     let own = |p: &Part<'_>| matches!(p, Part::Thinking(t) if t.own(&context.vendor).is_some());
     let sealed = context.settings.signature && message.parts.iter().any(own);
     // 3 代起每一轮的第一个调用必须有签名。别家发起的调用没有，用官方的占位值。
-    let mut spare = !sealed && !models::gemini_budget(context.model);
+    let mut spare = !sealed && !context.gemini_budget();
     let mut seal: Option<&Seal<'_>> = None;
     for part in &message.parts {
         match part {
@@ -465,7 +465,7 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
         let off = reasoning.off();
         o.object("thinkingConfig", |o| {
             o.put("includeThoughts", !off);
-            if models::gemini_budget(context.model) {
+            if context.gemini_budget() {
                 let pro = context.model.contains("pro");
                 let least = if off && !pro { 0 } else { MIN_BUDGET };
                 o.put("thinkingBudget", reasoning.budget().clamp(least, MAX_BUDGET));

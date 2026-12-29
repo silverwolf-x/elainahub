@@ -86,6 +86,12 @@ impl Context<'_> {
         Err(elaina_plugin::said!("tool_unrunnable", kind = kind).to_string())
     }
 
+    /// Gemini 写预算还是档位：价表说了就听价表的，没说按型号名。
+    fn gemini_budget(&self) -> bool {
+        let wire = self.about.wire;
+        wire & about::BUDGET != 0 || wire & about::LEVEL == 0 && models::gemini_budget(self.model)
+    }
+
     /// 写给上游的强度名。
     fn word(&self, effort: Effort) -> &'static str {
         if self.exact && effort == Effort::Max { "max" } else { effort.openai() }
@@ -200,6 +206,20 @@ impl Turn {
             self.flow.out.clear();
         }
         report(&mut self.flow.losses, self.report, out);
+    }
+}
+
+/// 价表说这个型号不收采样参数。写着默认值 1 的不算丢。
+fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
+    let given = [
+        (request.temperature.take(), Field::Temperature),
+        (request.top_p.take(), Field::TopP),
+        (request.top_k.take(), Field::TopK),
+    ];
+    for (value, field) in given {
+        if value.is_some_and(|raw| raw.parse::<f64>() != Ok(1.0)) {
+            context.lose(field);
+        }
     }
 }
 
@@ -356,6 +376,9 @@ impl Plugin for Translate {
             return Err(elaina_plugin::said!("system_only").to_string());
         }
         unsupported_media(&mut request, &mut context, upstream);
+        if context.about.wire & about::NO_SAMPLING != 0 {
+            drop_sampling(&mut request, &mut context);
+        }
         let names = names::apply(&mut request, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);
