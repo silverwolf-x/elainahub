@@ -71,7 +71,7 @@ export function Channels() {
       <If when={place().at === "list"}><ChannelList /></If>
       <If when={place().at === "new"}><Add /></If>
       <If when={place().at === "one" || place().at === "add"}>
-        <If when={one()} else={<Empty icon="channels" title={t("channels.missing")} text={t("channels.maybe_deleted")}><Button text={t("channels.see_all")} onPress={() => go("channels")} /></Empty>}>
+        <If when={one()} else={<Empty icon="channels" title={t("channels.missing")}><Button text={t("channels.see_all")} onPress={() => go("channels")} /></Empty>}>
           {(channel) => <If when={place().at === "add"} else={<Each of={[channel().id]} key={(id) => id}>{() => <Detail channel={channel()} />}</Each>}><Add target={channel()} /></If>}
         </If>
       </If>

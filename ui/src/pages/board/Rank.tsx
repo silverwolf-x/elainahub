@@ -56,7 +56,7 @@ const columns: Column<Group>[] = [
   { key: "change", get title() { return t("board.change"); }, get note() { return t("board.change_note"); }, width: 88, align: "end", sort: change, cell: (row) => <Change value={change(row())} /> },
   { key: "requests", get title() { return t("nav.requests"); }, icon: "requests", width: 92, sort: (row) => row.requests, amount: { kind: "count", value: (row) => row.requests } },
   { key: "tokens", get title() { return t("common.tokens"); }, icon: "tokens", width: 96, sort: tokensOf, amount: { kind: "tokens", value: tokensOf } },
-  { key: "cache", get title() { return t("common.cache_rate"); }, icon: "cache", width: 96, sort: cacheOf, amount: { kind: "percent", value: cacheOf, tone: toned(cacheOf, T.level.cache) } },
+  { key: "cache", get title() { return t("common.cache_rate"); }, icon: "cache", width: 116, sort: cacheOf, amount: { kind: "percent", value: cacheOf, tone: toned(cacheOf, T.level.cache) } },
   { key: "ok", get title() { return t("board.success"); }, icon: "ok", width: 96, sort: okRate, amount: { kind: "percent", value: okRate, tone: (row) => { const rate = okRate(row) ?? 1; return rate < 0.8 ? "red" : rate < 0.9 ? "yellow" : "default"; } },
     press: (row) => see(row, row.errors ? FAILURES : {}), hint: (row) => (!row.id ? t("board.no_filter") : row.errors ? t("board.see_failed") : t("board.see_these")) },
   { key: "first", get title() { return t("common.ttft"); }, icon: "firstToken", width: 84, sort: firstOf, amount: { kind: "time", digits: 1, value: firstOf, tone: toned(firstOf, T.level.first) } },

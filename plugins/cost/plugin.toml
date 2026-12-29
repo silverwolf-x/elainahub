@@ -6,20 +6,20 @@ icon = "cost"
 plugin_requests = true
 default = true
 name = { zh = "模型和价格", en = "Models and prices" }
-about = { zh = "按官方美元定价计算每个请求的费用。", en = "Prices every request at official US dollar rates." }
-off = { zh = "不再显示费用", en = "Costs are not shown" }
+about = { zh = "按官方美元定价计算每个请求的费用。", en = "Calculates the cost of each request at official USD list prices." }
+off = { zh = "不再显示费用", en = "Costs are no longer shown" }
 
 [text]
 settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }
 prices_not_json = { zh = "JSON 无效（解析中断于第 %{line} 行第 %{column} 列），可能下载不完整", en = "Not valid JSON (stopped at line %{line}, column %{column}); the download may be incomplete" }
 prices_date = { zh = "更新日期“%{date}”无效", en = "The update date \"%{date}\" is not a real date" }
-prices_empty = { zh = "价格数据中没有模型", en = "It lists no models" }
+prices_empty = { zh = "价格数据中没有模型", en = "The price data lists no models" }
 prices_entry = { zh = "模型 %{model} 的条目无效：%{detail}", en = "Model %{model} has a bad entry: %{detail}" }
 prices_conflict = { zh = "%{model} 与 %{other} 为同一模型，但价格不一致", en = "%{model} and %{other} are the same model but have different prices" }
-prices_unknown = { zh = "没有可识别的模型，数据格式可能已变更", en = "It lists no known models; its format may have changed" }
-not_text = { zh = "内容不是文本", en = "It is not text" }
-prices_ahead = { zh = "数据更新日期 %{date} 比当前日期晚 %{days} 天（本机日期错误也会导致此问题）", en = "It is dated %{date}, %{days} days ahead of today; a wrong PC clock also causes this" }
-prices_older = { zh = "数据日期 %{date} 早于当前使用的 %{used}", en = "It is dated %{date}, older than the one in use (%{used})" }
+prices_unknown = { zh = "没有可识别的模型，数据格式可能已变更", en = "No known models found. The data format may have changed" }
+not_text = { zh = "内容不是文本", en = "The content is not text" }
+prices_ahead = { zh = "数据更新日期 %{date} 比当前日期晚 %{days} 天（本机日期错误也会导致此问题）", en = "The data is dated %{date}, %{days} days ahead of today. A wrong system date also causes this" }
+prices_older = { zh = "数据日期 %{date} 早于当前使用的 %{used}", en = "The data is dated %{date}, older than the one in use (%{used})" }
 nothing_pending = { zh = "没有待确认的价格", en = "No prices are waiting for confirmation" }
 price_bad = { zh = "%{model} 的价格格式错误，应为 输入/输出/缓存读取/缓存写入/1 小时缓存写入，例如 3/15/0.3", en = "The price of %{model} must be input/output/cache read/cache write/1-hour cache write, for example 3/15/0.3" }
 
@@ -53,7 +53,7 @@ hours = 6
 key = "prices"
 type = "map"
 default = {}
-label = { zh = "自定义价格（优先于内置价格）。键：模型名或 渠道 ID/模型名；值：每百万 Token 美元价，输入/输出/缓存读取/缓存写入/1 小时缓存写入，后三项可省略，例如 3/15/0.3", en = "Your own prices, used before the built-in ones. Left: model, or channel id/model. Right: US dollars per million tokens as input/output/cache read/cache write/1h cache write, the last three optional, e.g. 3/15/0.3" }
+label = { zh = "自定义价格（优先于内置价格）。键：模型名或 渠道 ID/模型名；值：每百万 Token 美元价，输入/输出/缓存读取/缓存写入/1 小时缓存写入，后三项可省略，例如 3/15/0.3", en = "Custom prices, used before the built-in ones. Key: model, or channel ID/model. Value: USD per million tokens as input/output/cache read/cache write/1h cache write, the last three optional, e.g. 3/15/0.3" }
 
 # state：0 正常，1 用量不全，2 未定价，3 上游没报用量，4 缓存价未知，按输入价算，5 数字太大，已封顶。
 [[table]]
