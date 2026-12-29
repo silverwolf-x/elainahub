@@ -315,10 +315,6 @@ impl Flow {
     /// 上游重发同一条只算一次。
     /// 时间 O(网址长度)，空间 O(引用总长)。
     pub fn cite(&mut self, cite: Cite) {
-        self.send_cite(cite);
-    }
-
-    fn send_cite(&mut self, cite: Cite) {
         if self.queued(|| Waiting::Cite(cite.clone())) {
             return;
         }
@@ -526,7 +522,7 @@ impl Flow {
                 Waiting::Boundary => self.text_boundary(),
                 Waiting::Text(text) => self.text(&text),
                 Waiting::Image(url) => self.image(&url),
-                Waiting::Cite(cite) => self.send_cite(cite),
+                Waiting::Cite(cite) => self.cite(cite),
                 Waiting::Search(found) => self.searched(found),
                 Waiting::Thinking(text) => self.thinking(&text),
                 Waiting::Seal(value, redacted, of) => self.seal_from(of, &value, redacted),

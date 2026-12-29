@@ -57,7 +57,7 @@
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
 | 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
 | 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
-| 联网搜索的转换 | 接收 Chat web_search_options、Responses web_search、Messages web_search_*、Gemini googleSearch。价表标明支持且渠道匹配才发送。域名、次数上限、强制搜索无法满足时拒绝该候选。跨协议转 Claude 需开启付费搜索 | 只读过代码 | #153，search.rs settle、plugin.toml claude_search |
+| 联网搜索的转换 | 接收 Chat web_search_options、Responses web_search、Messages web_search_*、Gemini googleSearch。价表标明支持且渠道匹配才发送。域名、次数上限、强制搜索无法满足时拒绝该候选。跨协议转 Claude 需开启付费搜索 | 已实测（假上游） | #153 c1d05e4，Messages → Responses、Responses → Messages、Chat → Gemini、Gemini → Responses 各测流式、非流式和历史回放。拦截禁止域名、混用域名列表、次数上限。search.rs settle、plugin.toml claude_search |
 
 ## 3. 回复怎么转
 
@@ -70,7 +70,7 @@
 | Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
 | 图片给 Claude 客户端 | 只记丢失 | 没做 | 另有人在做 |
-| 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。跨协议只写公开网址和标题，不伪造 Claude 密文 | 已实测（假上游） | #154，559b7eb 只测 Messages 两个正文块引用同一网址，Responses 非流式各自保留标题。其余只读代码。flow.rs、responses.rs |
+| 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。跨协议只写公开网址和标题，不伪造 Claude 密文 | 已实测（假上游） | #154，559b7eb 测 Messages 两个正文块引用同一网址，Responses 非流式各自保留标题。#153 c1d05e4 测四种客户端的单块引用、切回原协议及 Claude 与兼容站的密文隔离。flow.rs、responses.rs、signature.rs |
 | Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 已实测（假上游） | #154，559b7eb 只测停止原因和用量同到后仍收到迟到正文。其余只读代码。lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
 | Responses 客户端收到空回复 | 非流式给一条空消息 | 只读过代码 | #154，responses.rs answer |
 | 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |
@@ -190,7 +190,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 ## 9. 没做的和没验证的
 
 没做：
-- 联网搜索只转换服务端搜索。Chat 客户端只能收 annotations，不向 Chat 上游推测搜索专用型号。Gemini 不混用函数和搜索。没有价表能力、仅缓存搜索或未知渠道时，普通可选搜索按原厂工具策略处理。打开网页、页内查找不转成搜索。
+- 联网搜索只转换服务端搜索。Chat 客户端只能收 annotations，不向 Chat 上游推测搜索专用型号。Gemini 不混用函数和搜索。没有价表能力、仅缓存搜索或未知渠道时，普通可选搜索按原厂工具策略处理。打开网页、页内查找不转成搜索。搜索结果可能到末帧才齐，合成的搜索事件不代表实时进度。已关闭的流式正文块不能补写迟到的引用。
 - Claude 搜索单独收费，[官方价格](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)为每千次 10 美元，另计 Token。跨协议转 Claude 默认关闭。费用插件只收到 Token，未计搜索次数。跨协议遇到 pause_turn 明确报错，不代用户续费重试。未验证真实厂商、计费或客户端对无密文引用的处理。
 - Claude 客户端收图（另有人在做）。
 - MiniMax 关思考：没找到官方写法。

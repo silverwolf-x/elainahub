@@ -16,7 +16,7 @@ pub const OURS: &str = "srvtoolu_elaina:";
 const NOTE: &str = "Web search is unavailable for this request. Do not claim or imply that you searched the web; \
                     if the answer needs a search, say that you could not search.";
 
-/// 客户端声明的联网搜索。列表和位置是 JSON 原文。
+/// 客户端声明的联网搜索。域名列表保留 JSON 原文。
 pub struct Search<'a> {
     /// 客户端写的类型，记丢失和报错用。
     pub kind: Text<'a>,
@@ -35,23 +35,31 @@ impl<'a> Search<'a> {
         if request.search.is_some() {
             return Err(elaina_plugin::said!("search_limits").to_string());
         }
-        let filled = |node: Option<Node<'a>>| {
-            node.filter(|n| !matches!(&n.kind, Kind::Null) && !matches!(&n.kind, Kind::List(l) if l.is_empty()))
-                .map(|n| n.raw)
-        };
+        let invalid = || elaina_plugin::said!("search_limits").to_string();
         let name = tool.text("name").unwrap_or("web_search".into());
-        let mut filters = tool.fields("filters").unwrap_or_default();
-        let mut domains = |key| {
-            let outer = filled(tool.take(key));
-            let inner = filled(filters.take(key));
-            if outer.is_some() && inner.is_some() {
-                return Err(elaina_plugin::said!("search_limits").to_string());
-            }
-            Ok(outer.or(inner))
+        let mut filters = match tool.take("filters") {
+            Some(node) => node.into_fields().ok_or_else(invalid)?,
+            None => Fields::default(),
         };
-        let allowed = domains("allowed_domains")?;
-        let blocked = domains("blocked_domains")?.or_else(|| filled(tool.take("excludeDomains"))).or_else(|| filled(tool.take("exclude_domains")));
-        let max_uses = filled(tool.take("max_uses"));
+        let mut domains = |keys: &[&str]| {
+            let mut list = None;
+            for key in keys {
+                for node in [tool.take(key), filters.take(key)].into_iter().flatten() {
+                    let Kind::List(items) = &node.kind else { return Err(invalid()) };
+                    if items.is_empty() {
+                        continue;
+                    }
+                    if list.is_some() || items.iter().any(|v| v.text().is_none_or(|s| s.trim().is_empty())) {
+                        return Err(invalid());
+                    }
+                    list = Some(node.raw);
+                }
+            }
+            Ok(list)
+        };
+        let allowed = domains(&["allowed_domains"])?;
+        let blocked = domains(&["blocked_domains", "excludeDomains", "exclude_domains"])?;
+        let max_uses = tool.take("max_uses").map(|n| n.raw);
         let location = tool.take("user_location").filter(Node::is_object);
         losses.rest("tools[].filters.", filters);
         losses.rest("tools[].", tool);
@@ -223,9 +231,11 @@ pub fn history(block: &Node<'_>) -> Option<String> {
 
 /// Codex 历史里的 `web_search_call`。
 pub fn call_history(action: Option<&Node<'_>>) -> String {
-    let mut text = match action.and_then(|a| a.str("query")) {
-        Some(query) => format!("[Web search: {query}]"),
-        None => "[Web search]".to_owned(),
+    let queries = action.map(|a| a.list("queries")).unwrap_or_default();
+    let mut text = if !queries.is_empty() {
+        format!("[Web search: {}]", queries.iter().filter_map(Node::text).collect::<Vec<_>>().join(", "))
+    } else {
+        action.and_then(|a| a.str("query")).map_or_else(|| "[Web search]".to_owned(), |q| format!("[Web search: {q}]"))
     };
     for source in action.map(|a| a.list("sources")).unwrap_or_default() {
         if let Some(url) = source.str("url") {

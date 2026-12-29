@@ -574,7 +574,7 @@ fn broken<'a>(response: &'a Node<'_>) -> Option<&'a str> {
 #[derive(Default)]
 pub struct Upstream {
     /// 已经有增量的输出项。没有增量的，在它结束时一次补上。
-    seen: Vec<u64>,
+    seen: HashSet<u64>,
     /// 上游发过输出项事件。
     listed: bool,
     /// 有的上游只在推理项开头给密文。
@@ -591,12 +591,23 @@ pub struct Upstream {
     held: Vec<(u64, String, Option<String>)>,
     /// 上游做过的联网搜索。
     searches: search::Found,
+    text_parts: HashSet<(u64, u64)>,
+    current_text: Option<(u64, u64)>,
 }
 
 impl Upstream {
-    fn see(&mut self, index: u64) {
-        if self.seen.last() != Some(&index) {
-            self.seen.push(index);
+    // 正文、引用可能分别到达增量、块结束、输出项结束和整轮结束。只补当前块的引用。
+    fn text_part(&mut self, key: (u64, u64), part: &Node<'_>, flow: &mut Flow) {
+        if self.text_parts.insert(key) {
+            self.current_text = Some(key);
+            flow.text_boundary();
+            flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+        }
+        for annotation in part.list("annotations") {
+            self.searches.cite(annotation);
+            if self.current_text == Some(key) {
+                cite(annotation, flow);
+            }
         }
     }
 
@@ -605,17 +616,8 @@ impl Upstream {
         let streamed = self.seen.contains(&index);
         match item.str("type").unwrap_or_default() {
             "message" => {
-                for part in item.list("content") {
-                    if !streamed {
-                        flow.text_boundary();
-                        flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
-                    }
-                    for annotation in part.list("annotations") {
-                        self.searches.cite(annotation);
-                        if !streamed || item.list("content").len() == 1 {
-                            cite(annotation, flow);
-                        }
-                    }
+                for (at, part) in (0..).zip(item.list("content")) {
+                    self.text_part((index, at), part, flow);
                 }
             }
             "web_search_call" => self.searches.item(item, flow),
@@ -732,17 +734,18 @@ impl Reader for Upstream {
                     self.open(index, item, flow);
                 }
             }
-            "response.content_part.added" => flow.text_boundary(),
             "response.content_part.done" => {
                 if let Some(part) = data.get("part") {
-                    for annotation in part.list("annotations") {
-                        self.searches.cite(annotation);
-                        cite(annotation, flow);
-                    }
+                    self.text_part((index, data.number("content_index")), part, flow);
                 }
             }
             "response.output_text.delta" | "response.refusal.delta" => {
-                self.see(index);
+                self.seen.insert(index);
+                let key = (index, data.number("content_index"));
+                if self.text_parts.insert(key) {
+                    self.current_text = Some(key);
+                    flow.text_boundary();
+                }
                 flow.text(delta);
             }
             "response.output_text.annotation.added" => {
@@ -758,7 +761,7 @@ impl Reader for Upstream {
                 self.parts += 1;
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.see(index);
+                self.seen.insert(index);
                 self.thought(index, delta, flow);
             }
             // 上游没发增量、也可能不发 `output_item.done`：参数只在这里。
@@ -768,7 +771,7 @@ impl Reader for Upstream {
                     if sent.is_none() || flow.partial(index) {
                         let args = data.str("arguments").unwrap_or_default();
                         let rest = args.get(sent.unwrap_or(0)..).unwrap_or_default();
-                        self.see(index);
+                        self.seen.insert(index);
                         self.sent.push((index, args.len()));
                         flow.args(index, rest)?;
                     }
@@ -777,7 +780,7 @@ impl Reader for Upstream {
             "response.function_call_arguments.delta" => {
                 // 名字没到的调用还没开，结束事件里有完整参数。
                 if !self.nameless.contains(&index) {
-                    self.see(index);
+                    self.seen.insert(index);
                     match self.sent.iter_mut().rfind(|(i, _)| *i == index) {
                         Some((_, n)) => *n += delta.len(),
                         None => self.sent.push((index, delta.len())),
@@ -801,17 +804,13 @@ impl Reader for Upstream {
                         flow.fail(why);
                         return Ok(());
                     }
-                    // 有的中转整段回答只放在结束事件里，之前一个输出项、一段增量都没发。
-                    if !self.listed && self.seen.is_empty() {
-                        for (index, item) in (0..).zip(response.list("output")) {
+                    let whole = !self.listed && self.seen.is_empty();
+                    for (index, item) in (0..).zip(response.list("output")) {
+                        if whole {
                             self.open(index, item, flow);
-                            self.item(index, item, flow)?;
                         }
-                    }
-                    // 有的来源只在结束事件里。
-                    for item in response.list("output") {
-                        if item.str("type") == Some("web_search_call") {
-                            self.searches.item(item, flow);
+                        if whole || matches!(item.str("type"), Some("message" | "web_search_call")) {
+                            self.item(index, item, flow)?;
                         }
                     }
                     self.searches.flush(flow);
@@ -837,6 +836,7 @@ impl Reader for Upstream {
             // 下面这些只是同一内容的另一种报告。
             "response.queued"
             | "response.in_progress"
+            | "response.content_part.added"
             | "response.output_text.done"
             | "response.refusal.done"
             | "response.reasoning_text.done"
