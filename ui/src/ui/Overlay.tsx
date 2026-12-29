@@ -1,7 +1,8 @@
 import { t } from "nsh/i18n";
-import { type JSX, Scroll, Text, View } from "nsh";
+import { cleanup, type JSX, Scroll, Text, untracked, View } from "nsh";
 import { Dialog as BaseDialog, Sheet } from "nsh/base";
 import { Button, IconButton, type ButtonProps } from "./Button";
+import { giveBack } from "./opener";
 import { useLayer } from "./Toast";
 
 const Close = (props: { onClose: () => void }) => <IconButton icon="close" label={t("common.close")} size="md" onPress={props.onClose} />;
@@ -19,9 +20,16 @@ function Head(props: { title: string; note?: string; onClose: () => void; closeL
 
 interface PanelProps { open: boolean; onClose: () => void; title: string; note?: string; footer?: JSX.Element; children?: JSX.Element }
 
+/** 焦点还给打开它的按钮。开着时整页换走了（手改地址）就算关掉，不然后退回来又弹出来；有没存的留着。 */
+function leaving(props: PanelProps & { ask?: boolean }) {
+  giveBack(() => props.open);
+  cleanup(() => { if (untracked(() => props.open && !props.ask)) setTimeout(props.onClose); });
+}
+
 /** 对话框。footer 放按钮，靠右，主按钮在最后。 */
 export function Dialog(props: PanelProps) {
   const Toasts = useLayer(() => props.open);
+  leaving(props);
   return (
     <BaseDialog open={props.open} onOpenChange={({ open }) => { if (!open) props.onClose(); }} accessibilityLabel={props.title} backdropClass="bg-scrim"
       class="m-auto max-h-[90%] w-130 max-w-[94%] overflow-hidden rounded-xl border border-border bg-popover shadow-2xl">
@@ -48,6 +56,7 @@ export function Confirm(props: { open: boolean; onClose: () => void; title: stri
 /** 右边滑出的抽屉，看一条的详情。窄屏占满。ask 是里面有没存的：怎么关都只叫 onClose，由外面问过再关。 */
 export function Drawer(props: PanelProps & { ask?: boolean }) {
   const Toasts = useLayer(() => props.open);
+  leaving(props);
   return (
     <Sheet open={props.open} closeOnEscape={!props.ask} closeOnBackdropPress={!props.ask} onCancel={() => { if (props.ask) props.onClose(); }} onOpenChange={({ open }) => { if (!open) props.onClose(); }} side="right" accessibilityLabel={props.title} backdropClass="bg-scrim"
       popupClass="h-full w-144 max-w-full border-l border-border bg-popover shadow-2xl">
