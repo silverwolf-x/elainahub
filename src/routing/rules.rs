@@ -125,6 +125,12 @@ pub static RULES: &[Rule] = rules! {
         !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.seen.status == 400
             && f.text.contains("in the thinking mode must be passed back")
     };
+    // 有的第三方 Claude 接口可能不认顶层 cache_control（自动缓存）。只认明说不认这个字段的报错。
+    48 None         StripOnce   None, |f| {
+        !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.seen.status == 400
+            && f.text.contains("cache_control")
+            && f.says(&["extra inputs are not permitted", "unknown", "unrecognized", "unexpected", "not supported"])
+    };
     46 None         Candidate   None, |f| {
         f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };

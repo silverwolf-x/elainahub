@@ -118,6 +118,12 @@ default = true
 label = { zh = "保留 Anthropic 缓存断点，最多 4 个（禁用后全部移除）", en = "Keep cache breakpoints for Anthropic, at most 4. Off: all are removed" }
 
 [[setting]]
+key = "auto_cache"
+type = "bool"
+default = true
+label = { zh = "自动缓存：别的客户端用 Claude 且没标缓存断点时，让 Claude 缓存历史（仅带工具或多轮的请求）", en = "Automatic caching: let Claude cache the history when another client uses Claude without cache breakpoints (tool or multi-turn requests only)" }
+
+[[setting]]
 key = "loss_report"
 type = "bool"
 default = true

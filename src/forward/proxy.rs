@@ -256,6 +256,7 @@ pub(crate) async fn forward(
         version: 0,
         waited: false,
         stripped: None,
+        uncached: false,
         padded_for: None,
         sealed: false,
         rewritten: false,
@@ -476,6 +477,8 @@ struct Flow<'a> {
     waited: bool,
     /// 被拒后改过、用来重试的正文：剥掉了加密推理，或者补了空的 thinking 块。
     stripped: Option<Bytes>,
+    /// 上游不认自动缓存的顶层字段，重试和之后的尝试都不写。
+    uncached: bool,
     /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
     padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
@@ -852,7 +855,7 @@ impl Flow<'_> {
             kind: self.log.kind(),
             now_ms: now_ms(),
             renewed: self.renewed,
-            stripped: self.stripped.is_some(),
+            stripped: self.stripped.is_some() || self.uncached,
             remote: self.log.compacts() == Some(CompactKind::Remote),
             sealed: self.sealed,
         }
@@ -1319,6 +1322,7 @@ impl Flow<'_> {
                 Step::Next
             }
             Next::RefreshOnce => Step::Same(self.renewed_pick(pick), "attempt.refresh"),
+            Next::StripOnce if decision.rule == 48 => Step::Same(pick, "attempt.auto_cache"),
             Next::StripOnce => Step::Same(pick, "attempt.strip"),
             Next::SameOnce => {
                 self.unknown = true;
@@ -1340,8 +1344,14 @@ impl Flow<'_> {
         pick
     }
 
-    /// 按拒绝的原因改正文：R47 给历史回复补空的 thinking 块，其余剥掉加密推理和 thinking 块。返回 false 表示没有可改的。
+    /// 按拒绝的原因改正文：R47 给历史回复补空的 thinking 块，R48 让转换时不开自动缓存，其余剥掉加密推理和 thinking 块。
+    /// 返回 false 表示没有可改的。
     fn strip(&mut self, rule: u8, account: u32) -> bool {
+        if rule == 48 {
+            // 只有转换过来的请求才可能是我们加的字段。
+            self.uncached = self.protocol != Protocol::Messages;
+            return self.uncached;
+        }
         self.padded_for = (rule == 47).then_some(account);
         let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
@@ -1397,7 +1407,7 @@ impl Flow<'_> {
             if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
-                let quirks = quirks(channel);
+                let quirks = quirks(channel, !self.uncached);
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };
