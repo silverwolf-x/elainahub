@@ -57,7 +57,7 @@ const Forward = () => (
   <>
     <Card title={t("settings.picking")} flush>
       <Row title={t("settings.default_strategy")} note={t("settings.default_strategy_note")}>
-        <Select class="w-32" label={t("settings.default_strategy")} value={state()!.strategy} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) void put("/server/strategy", value, state()!.strategy, t("settings.default_strategy")); }} />
+        <Select class="w-40" label={t("settings.default_strategy")} value={state()!.strategy} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) void put("/server/strategy", value, state()!.strategy, t("settings.default_strategy")); }} />
       </Row>
       <Flag path="/server/sticky" value={state()!.sticky} title={t("settings.default_sticky")} note={t("settings.default_sticky_note")} />
       <Amounts path="/server/sticky_minutes" value={state()!.sticky_minutes} title={t("settings.sticky")} note={t("settings.sticky_note")} max={1440} options={[0, 15, 30, 60, 240, 1440]} unit={orOff((n) => t("settings.minutes", { n }))} />

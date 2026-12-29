@@ -8,7 +8,7 @@ export function Row(props: { title: string; note?: string; tone?: "muted" | "red
   return (
     <View class="min-h-13 flex-row flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-line px-4 py-2">
       <View class="min-w-40 flex-1 gap-0.5">
-        <Label strong text={props.title} />
+        <Label strong wrap text={props.title} />
         <If when={props.note}><Label size="xs" wrap tone={props.tone ?? "muted"} text={props.note ?? ""} /></If>
       </View>
       {props.children}
