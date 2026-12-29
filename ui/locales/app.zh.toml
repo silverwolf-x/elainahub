@@ -543,7 +543,6 @@ retried = "重试 %{n}"
 all_time = "查看全部时间"
 cache_column = "缓存"
 filters = "筛选"
-code = "状态码"
 
 [channels]
 site_tile = "站点导入"

@@ -543,7 +543,6 @@ retried = "Retry %{n}"
 all_time = "View all time"
 cache_column = "Cache"
 filters = "Filters"
-code = "Status code"
 
 [channels]
 site_tile = "Import from site"

@@ -106,9 +106,9 @@ function Talk() {
 /** 一个按钮。结果和状态码合成“状态”，值前面带上是哪一组。 */
 function Pick(props: { kind: (typeof PICKS)[number]; class?: string }) {
   const state = () => props.kind === "result";
-  const label = () => (state() ? t("requests.status") : NAMES[props.kind]);
+  const label = () => (state() ? t("common.status") : NAMES[props.kind]);
   const list = () => (state()
-    ? (["result", "status"] as const).flatMap((kind) => options(kind).map((one) => ({ value: `${kind}:${one.value}`, text: one.text, group: kind === "result" ? NAMES.result : t("requests.code") })))
+    ? (["result", "status"] as const).flatMap((kind) => options(kind).map((one) => ({ value: `${kind}:${one.value}`, text: one.text, group: kind === "result" ? NAMES.result : NAMES.status })))
     : options(props.kind));
   const value = () => {
     if (!state()) return query()[props.kind] || null;
