@@ -20,8 +20,8 @@ export interface Column<T> {
   /** 悬停在标题上时说明这一列。 */
   note?: string;
   width: number;
-  /** 分多余的宽度。 */
-  grow?: number;
+  /** 名称列：多出来的宽度按平常宽度成比例分给每一列，它按两倍算。 */
+  name?: boolean;
   align?: "start" | "end";
   /** 能按这列排序。true 是由外面排；给函数就在这里排，没有值的排最后。 */
   sort?: true | ((row: T) => string | number | null | undefined);
@@ -128,7 +128,7 @@ export function DataTable<T extends { id: string | number }>(props: {
     const end = isEnd(one);
     const wide = untracked(() => props.layout?.width(one.key));
     return {
-      key: one.key, title: one.title, width: wide ?? one.width, minWidth: props.layout ? 48 : one.width, grow: wide === undefined ? one.grow : undefined, hidden: !isShown(one), align: end ? "end" as const : "start" as const,
+      key: one.key, title: one.title, width: wide ?? one.width, minWidth: props.layout ? 48 : one.width, grow: wide === undefined ? one.width * (one.name ? 2 : 1) : undefined, hidden: !isShown(one), align: end ? "end" as const : "start" as const,
       renderCell: (cell: { row: number }) => {
         // 行数变少的那一刻，旧格子还会读一次，留住上一行。行没换就不往下传，只重画真变了的格子。
         const row = computed<T>((last: T | undefined) => view()[cell.row] ?? last!);

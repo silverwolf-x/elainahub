@@ -26,10 +26,10 @@
 
 Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
+- 每列写平常的宽度，多出来的由 DataTable 按比例分给每一列，名称列（name）按两倍算；List 做的表照同样的比例，表头和行用同一份宽度。不许只让一列独占。
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表给 fit={最多行数}，不要自己算高度（手机上会多出空白）。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
 - Stats 的一格给 press 和 hint，整格就是按钮；格里的小角标点了只算点它自己。不另写“查看”。
-- 悬停要列几行数字时用 detailTip（表格列写 detail，格里的小块给 Tap 的 detail），出来时才画。
 - 能撤销的直接做并给撤销；不能撤销的才用 Confirm。
 - 行里最多三个操作：测试、更多、开关。其余放进 MoreMenu。勾了几行以后的操作放 FloatBar。
 - 要拖动排序或就地展开的用 NSH 的 List，不用 DataTable，例子是渠道页。
@@ -59,11 +59,10 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - 颜色只表示快慢好坏和状态，不许拿来当装饰。缓存命中率、输出速率、首字延迟固定分五档：红、黄、默认、蓝、绿。界限只写在 src/text.ts 的 level，不许减成“只标差的”。正好在界限上算好的那一档；没有数据、输出速率超过 500 的不上色。表格、合计、抽屉、窄屏卡片用同一份，表头悬停写出界限（text.bands）。
 - 状态码 2xx 绿、4xx 黄、5xx 红；取消、空响应、不完整黄；进行中蓝。缓存读取、写入只有图标蓝、黄。上游模型名和请求的不一样时黄。费用、Token、总耗时、名字都是黑或灰。
 - 格子点了就按它筛，再点取消；数字点了开抽屉。抽屉里的模型、渠道、账号、客户端、接口、推理强度、传输方式点了关抽屉并筛选。
-- 每列第二行：时间是状态和“重试 n”，渠道是账号，模型是推理强度和上游模型名，接口是换成的“→ 接口”，输入是缓存读取，输出是推理 Token，耗时是输出速率，首字延迟是传输方式。
-- 筛选栏下面一个条件一个标签（FilterTag），最后是“清除筛选”；没有条件时不占地方。
+- 每列第二行：时间是状态和“重试 n”，渠道是账号，模型是推理强度和上游模型名，接口是换成的“→ 接口”，缓存是读取和写入，输出是推理 Token，耗时是输出速率，首字延迟是传输方式。
+- 筛选平铺在一排，不收进“更多”；选了就在按钮上显示值，末尾“清除筛选”。只有窄屏收进一个“筛选”按钮。没有按钮的条件（未定价、上下文压缩）筛上后显示成标签。
 - 翻页用 Pager，页码和钉住的编号写在地址里。只有第 1 页实时进新请求；翻到后面时列表和合计都只算钉住的那批，顶栏写有几条新的，点了回第 1 页。改条件、排序、每页条数都回第 1 页。
 - 看一场对话时，压缩那一行上方一条细线（DataTable 的 ruled）；窄屏卡片在这条线下写“上下文已压缩，前→后”。
 - 时间范围最后一段是“自定义”（RangePicker）。地址里的 until 不含，界面写成算在内的最后一分钟（text.stretch）；看板的一天、托盘的一小时也这样写。
-- 输入、输出、缓存命中率、费用悬停列用量明细，只用列表已有的数。“重试 n”悬停停 200 毫秒才取执行记录，记最近 100 条，正在取和取失败都写出来。
 - 默认的列在 1200 宽的窗口里不横着滚，加起来不超过 958，中英文都是。英文表头和药丸用短写：TTFT、Cache、Stream、Non-stream。
 - 经过的时间用 text.lasted：取最大的两级。

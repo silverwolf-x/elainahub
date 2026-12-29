@@ -175,9 +175,9 @@ export const columns: Column<Row>[] = [
     press: (row) => (row.session ? openSession(row.session) : open(row.id)),
     cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />,
     second: (row) => <If when={rounds().get(row().id)}>{(at) => <View class="flex-row items-center gap-1"><Label size="xs" tone="muted" text={t("requests.round", { n: at().n })} /><If when={at().moved}><Icon name="warn" size="xs" tone="yellow" label={t("requests.moved")} /></If></View>}</If> },
-  { key: "channel", get title() { return t("common.channel"); }, width: 104, grow: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", get title() { return t("common.channel"); }, width: 104, name: true, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get width() { return wide(140, 134); }, grow: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
+  { key: "model", get title() { return t("common.model"); }, get width() { return wide(140, 134); }, name: true, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
       <View class="w-full min-w-0 flex-row items-center gap-2 pl-6.5">
