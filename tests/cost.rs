@@ -649,8 +649,20 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
         assert_eq!(bill[0]["state"], first);
         assert_eq!(bill[0]["usd"], if ttft_ms.is_none() { json!(0.0) } else { Value::Null });
+        if ttft_ms.is_none() {
+            assert_eq!(bill[0]["note"][0]["key"], "bill.free");
+        }
         assert_eq!(bill[1]["state"], "ok");
     }
+    let mut cut = record(11, "by-hand", &[], &plugins);
+    cut.outcome = outcome::INCOMPLETE;
+    cut.tries[0].rule = 15;
+    let id = cut.req.id;
+    store.submit(cut);
+    store.write(|_| Ok(())).expect("written");
+    let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+    assert_eq!(bill[0]["state"], "unknown");
+    assert_eq!(bill[0]["note"][0]["key"], "upstream.incomplete");
 
     store.close();
     drop(store);

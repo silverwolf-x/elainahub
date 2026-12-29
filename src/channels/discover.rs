@@ -800,7 +800,11 @@ pub(crate) async fn ask(
         crate::forward::outgoing::wire_headers(url, Some(bytes.len() as u64), &mut headers);
         let mut log = payer.open(protocol, &url[prefix.len()..], model, &headers, &bytes);
         let mut sent = exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
-        if let Ok(reply) = &mut sent
+        // 生成探测按上游正文判错，避免把拒绝合成空回答并恢复账号。插件代发仍拿原始响应。
+        let rule = log.this().rule;
+        if rule != 0 && sent.is_ok() {
+            sent = Err(Failure { connect: false, proxy: None, message: Said::rule(rule) });
+        } else if let Ok(reply) = &mut sent
             && reply.ok()
             && forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true))
             && let Some(whole) = compact::whole(&reply.body)

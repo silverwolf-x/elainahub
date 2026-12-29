@@ -211,7 +211,7 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             channel: t.channel_id,
             account: t.account_id,
             duration_ms: t.duration_ms,
-            ttft_ms: f.ttft_ms.unwrap_or(u32::MAX),
+            ttft_ms: f.ttft_ms.map_or(u32::MAX, |ms| ms.min(u32::MAX - 1)),
             body_bytes: f.body_bytes,
             tokens: Tokens {
                 reported: u8::from(f.cache_read.is_some()) | u8::from(f.reasoning_tokens.is_some()) << 1,
