@@ -7,30 +7,20 @@ import { type Range, span } from "../../span";
 import { complain, type Sort, type Stretch } from "../../ui";
 
 /** 能点来筛的类别，名字就是接口的参数名。 */
-export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "transport", "status", "result", "class", "key", "unpriced"] as const;
+export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "transport", "status", "result", "class", "key", "unpriced", "session"] as const;
 export type Kind = (typeof KINDS)[number];
 
 /** 筛选条件只有一份，就在地址里。 */
 export const query = computed(() => (route().page === "requests" ? route().query : {}), { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
-export const session = () => query().session;
 export const active = () => KINDS.filter((kind) => query()[kind]);
 /** 改条件、排序或时间范围，都从第 1 页看起。 */
 export const change = (patch: Record<string, string>, history: "push" | "replace" = "push") => setQuery({ ...query(), page: "", upto: "", ...patch }, history);
 /** 结果和状态码是“状态”这一个下拉里的两组，选一个就换掉另一个。 */
 export const pick = (kind: Kind, value: string) => change({ ...(kind === "result" ? { status: "" } : kind === "status" ? { result: "" } : {}), [kind]: value });
 export const toggle = (kind: Kind, value: string) => pick(kind, query()[kind] === value ? "" : value);
-let before: Record<string, string> = {};
 /** 清掉筛选时留下的：时间范围、排序、要不要看检测和测试。 */
 const kept = () => { const { range = "", since = "", until = "", own = "", sort = "", asc = "" } = query(); return { range, since, until, own, sort, asc }; };
-/** 只看一场对话；再点一次回到原来的筛选。 */
-export function openSession(id: string) {
-  if (session() === id) return leaveSession();
-  if (!session()) before = query();
-  // 时间范围跟着走，不然顶上会跳回“今天”。
-  setQuery({ ...kept(), sort: "", asc: "", session: id });
-}
-export const leaveSession = () => setQuery(before);
-export const clear = () => setQuery({ ...kept(), session: session() ?? "" });
+export const clear = () => setQuery(kept());
 
 /** 网关自己发的检测和测试默认不看，和看板的数字一致。 */
 export const own = () => !!query().own;
@@ -69,7 +59,9 @@ export const phase = signal<"loading" | "ready" | "failed">("loading");
 export const problem = signal("");
 export const busy = signal(false);
 export const auto = signal(true);
-/** 有人在看下面的行或开着抽屉时，新来的先不插，免得行跳走。mark 是停住时最上面那条。 */
+/** 鼠标在表格上，或键盘焦点在表格里。 */
+export const inside = signal(false);
+/** 有人指着表格、在看下面的行或开着抽屉时，新来的先不插，免得行跳走。mark 是停住时最上面那条。 */
 export const mark = signal<number | null>(null);
 
 /** 进行中的请求。结束了的留几秒，等数据库里同一编号的行换掉它。 */
@@ -123,7 +115,7 @@ export const top = signal(0);
 /** 放开停住的行，回到最上面。暂停了自动刷新的，换成新的以后接着停。 */
 function release() {
   mark.set(null);
-  if (!auto() && newest() && at() === 1) mark.set(merged()[0]?.id ?? null);
+  if ((!auto() || inside()) && newest() && at() === 1) mark.set(merged()[0]?.id ?? null);
   top.update((n) => n + 1);
 }
 /** 看新来的：在后面就回第 1 页，在第 1 页就放开停住的行。 */
@@ -141,7 +133,6 @@ export function turnTo(page: number, history: "push" | "replace" = "push") {
 /** 筛选条件，合计和列表用同一份。 */
 function filter(): RequestQuery {
   const { range, since: _since, until: _until, own, sort, asc, page, upto, ...rest } = query();
-  if (rest.session) return rest; // 看一场对话时，时间不挡它的早先几轮，检测的也不藏
   const { since, until } = custom() ?? { since: span((range || "today") as Range).from };
   return { ...rest, origin: own ? undefined : "external", since: since || undefined, until };
 }
@@ -230,5 +221,4 @@ export function refresh() {
 
 export type Part = "top" | "tries" | "cost" | "head";
 export const opened = signal<{ id: number; part: Part } | null>(null);
-/** 进行中的还没有详情可看。 */
-export const open = (id: number, part: Part = "top") => { if (!merged().some((row) => row.id === id && row.flying)) opened.set({ id, part }); };
+export const open = (id: number, part: Part = "top") => opened.set({ id, part });

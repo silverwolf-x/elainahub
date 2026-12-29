@@ -73,7 +73,7 @@ export function Stats(props: { items: StatItem[]; columns: number; children?: JS
               <If when={one().sign}><Text class="text-base font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="text-base font-normal text-muted-foreground">{one().unit}</Text></If>
             </Text>
             <If when={one().spark}>{(values) => <Spark values={values()} />}</If>
-            <If when={props.items.some((item) => "note" in item)}><View class="h-4.5 flex-row items-center gap-2 overflow-hidden">{one().note}</View></If>
+            <If when={props.items.some((item) => "note" in item)}><View class="min-h-4.5 flex-row flex-wrap items-center gap-x-2">{one().note}</View></If>
           </>);
           return (
             <If when={!!one().press} else={<View class={box()} style={width()}>{inside()}</View>}>

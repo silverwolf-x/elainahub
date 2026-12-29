@@ -5,10 +5,13 @@ import { Jump } from "../../shell/Jump";
 import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { KIND } from "../../text";
-import { Button, Confirm, CopyButton, Drawer, EditField, Field, Label, type MenuOption, Section, StateMark, Switch, TextField, toast } from "../../ui";
+import { Button, Confirm, CopyButton, Drawer, Label, type MenuOption, Section, StateMark, TextField, toast } from "../../ui";
 import { Left, PrintLine, stateOf, Windows } from "./cells";
+import { Form } from "./Form";
 import { loginTo } from "./Login";
-import { busy, load, prints, removeAccounts, run, save } from "./state";
+import { ACCOUNT, accountTarget } from "./settings";
+import { busy, load, prints, removeAccounts, run } from "./state";
+import { live } from "./submit";
 import { keyOf, test, testing } from "./test";
 
 /** 开着抽屉的账号。 */
@@ -54,7 +57,8 @@ export function AccountDrawer(props: { channel: Channel }) {
   let last: Account | undefined;
   // 关上的动画里还要画，留住最后那个。
   const now = () => (last = props.channel.accounts.find((one) => one.id === opened()) ?? last);
-  const set = (name: string, value: unknown, text: string) => save([{ channel: props.channel.id, account: now()!.id, name, value }], text, true);
+  const targets = () => { const one = now(); return one ? [accountTarget(props.channel.id, one)] : []; };
+  const changes = live(ACCOUNT, targets);
   const close = () => { opened.set(null); secret.set(null); };
   const reveal = () => run("secret", async () => { secret.set(await accountSecret(now()!.id)); });
   const store = () => run("secret", async () => { await accountSecret(now()!.id, secret()!.trim()); await load(); toast(t("channels.secret_saved")); });
@@ -65,7 +69,7 @@ export function AccountDrawer(props: { channel: Channel }) {
         footer={<><Button text={t("common.delete")} icon="trash" variant="danger" onPress={remove} /><View class="flex-1" /><If when={now()?.kind === "client_login" ? undefined : now()}>{(one) => <Button icon="test" text={t("common.test")} tip={t("channels.test_tip")} busy={testing(keyOf(props.channel.id, one().id))} onPress={() => void test(props.channel, one())} />}</If></>}>
         <If when={now()}>{(one) => (
           <>
-            <Section title={t("common.status")} actions={<Switch label={t("common.enable")} text={t("common.enable")} on={one().enabled} onChange={(on) => void set("enabled", on, on ? t("common.enabled") : t("common.disabled"))} />}>
+            <Section title={t("common.status")}>
               <View class="flex-row items-center gap-2"><StateMark icon={stateOf(one()).icon} tone={stateOf(one()).tone} text={stateOf(one()).text} /><Label grow tone="muted" wrap text={stateOf(one()).note} />
                 <If when={one().status.state === "needs_login" && signedIn(one())}><Button size="sm" icon="login" text={t("channels.sign_again")} onPress={() => { const mine = one(); close(); signAgain(props.channel, mine); }} /></If>
                 <If when={recoverable(one())}><Button size="sm" text={t("channels.retry_now")} busy={busy()[`reset${one().id}`]} onPress={() => void retry(one())} /></If></View>
@@ -84,12 +88,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               </Section>
             </If>
             <Section title={t("nav.settings")}>
-              <Field row label={t("common.name")}><EditField class="w-60" label={t("common.name")} value={one().label} placeholder={T.accountName(one())} onSave={(value) => void set("label", value, t("channels.name_saved"))} /></Field>
-              <Field row label={t("channels.note")}><EditField class="w-60" label={t("channels.note")} value={one().note} onSave={(value) => void set("note", value, t("channels.note_saved"))} /></Field>
-              <Field row label={t("common.priority")} help={t("channels.priority_help")}><EditField number class="w-28" label={t("common.priority")} value={String(one().priority)} onSave={(value) => void set("priority", Number(value), t("channels.priority_saved"))} /></Field>
-              <Field row label={t("channels.concurrency")} help={t("channels.zero_unlimited")}><EditField number class="w-28" unit={t("channels.concurrency_unit")} label={t("channels.concurrency_label")} value={String(one().concurrency)} onSave={(value) => void set("concurrency", Number(value), t("channels.limit_saved"))} /></Field>
-              <Field row label={t("channels.rpm")} help={t("channels.zero_unlimited")}><EditField number class="w-28" unit={t("channels.rpm_unit")} label={t("channels.rpm_label")} value={String(one().rpm)} onSave={(value) => void set("rpm", Number(value), t("channels.limit_saved"))} /></Field>
-              <Field row label={t("channels.proxy")} help={t("channels.proxy_help")}><EditField mono class="w-60" label={t("channels.proxy")} placeholder={t("channels.proxy_channel")} value={one().proxy} onSave={(value) => void set("proxy", value, t("channels.proxy_saved"))} /></Field>
+              <Form settings={ACCOUNT} targets={targets()} changes={changes} />
             </Section>
             <Section title={t("channels.secrets")}>
               <If when={one().kind !== "client_login"}>

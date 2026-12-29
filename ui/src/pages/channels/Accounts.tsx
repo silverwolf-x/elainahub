@@ -3,10 +3,12 @@ import { computed, effect, signal, Text, View, windowSize } from "nsh";
 import { type Account, accountAction, type Channel, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Dialog, Empty, Field, FloatBar, IconButton, Label, Mini, MoreMenu, Pill, SearchField, Select, Switch, Tap, TextField, toast } from "../../ui";
+import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, Pill, SearchField, Select, Switch, toast } from "../../ui";
 import { accountMenu, opened, recoverable, retry, signAgain, signedIn } from "./Account";
+import { AccountsDrawer } from "./Batch";
 import { kindOf, Left, PrintIcon, Recent, State, Today, Windows } from "./cells";
 import { busy, load, prints, removeAccounts, run, save, today } from "./state";
+import { counted } from "./submit";
 import { keyOf, test, testAll, testing } from "./test";
 
 /** 到这么多个账号都整个铺开，跟着页面滚；再多才在卡片里滚。 */
@@ -15,20 +17,13 @@ const MANY = 12;
 const FEW = 5;
 /** 窄屏一张卡多高：内容 136，上下各空 12，加一条线。 */
 const CARD = 161;
-const LAST = 99999;
+/** 优先级最大能写多少。 */
+const LAST = 65535;
 const layout = createLayout("accounts");
 const narrow = () => windowSize().width < 760;
 
 const picked = signal<ReadonlySet<number>>(new Set());
 const toggle = (id: number) => picked.update((set) => { const next = new Set(set); if (!next.delete(id)) next.add(id); return next; });
-/** 正在问优先级的那些账号，和填的数。 */
-const asking = signal<number[] | null>(null);
-const wanted = signal("");
-const ask = (ids: number[], now = "") => { wanted.set(now); asking.set(ids); };
-const setPriority = (channel: Channel, ids: number[], priority: number) => {
-  const moving = channel.accounts.filter((one) => ids.includes(one.id) && one.priority !== priority);
-  if (moving.length) void save(moving.map((one) => ({ channel: channel.id, account: one.id, name: "priority", value: priority })), t("channels.priority_saved"));
-};
 /** 对一批账号做同一件事，没成的说几个、为什么。 */
 const each = (name: string, list: Account[], action: (one: Account) => Parameters<typeof accountAction>[1], done: string) => run(name, async () => {
   const got = await Promise.allSettled(list.map((one) => accountAction(one.id, action(one))));
@@ -118,7 +113,7 @@ export function Accounts(props: { channel: Channel }) {
   const spent = (one: Account) => today().account.get(String(one.id));
   effect(() => { const now = new Set(shown().map((one) => one.id)); if ([...picked()].some((id) => !now.has(id))) picked.set(new Set([...picked()].filter((id) => now.has(id)))); });
   const every = () => shown().length > 0 && shown().every((one) => picked().has(one.id));
-  const step = (one: Account, by: number) => setPriority(props.channel, [one.id], one.priority + by);
+  const step = (one: Account, by: number) => void save([{ channel: props.channel.id, account: one.id, name: "priority", value: one.priority + by }], t("channels.setting_saved", { name: t("common.priority") }));
   /** 列和先后照 sub2api 的账号表：名称、类型、并发、状态、调度开关、用量窗口、优先级，操作在最后。默认的列加起来 958 以内，窗口 1200 宽时不横着滚，中英文都是。 */
   const columns: Column<Account>[] = [
     { key: "pick", get title() { return t("common.select_every"); }, width: 40, share: 0, whole: true, cell: (row) => <Pick account={row()} />,
@@ -133,7 +128,7 @@ export function Accounts(props: { channel: Channel }) {
       cell: (row) => (
         <View class="-ml-1.5 flex-row items-center">
           <IconButton icon="up" label={t("channels.priority_up")} disabled={row().priority <= 0} onPress={() => step(row(), -1)} />
-          <Tap label={t("channels.set_priority")} onPress={() => ask([row().id], String(row().priority))}><Text class="min-w-5 text-center text-sm tabular-nums text-foreground">{String(row().priority)}</Text></Tap>
+          <Text class="min-w-5 text-center text-sm tabular-nums text-foreground">{String(row().priority)}</Text>
           <IconButton icon="down" label={t("channels.priority_down")} disabled={row().priority >= LAST} onPress={() => step(row(), 1)} />
         </View>
       ) },
@@ -179,27 +174,24 @@ export function Accounts(props: { channel: Channel }) {
   );
 }
 
-/** 勾了账号以后的操作条，和问优先级的对话框。放在滚动区外面。 */
+/** 勾了账号以后的操作条，和它打开的设置抽屉。放在滚动区外面。 */
 export function AccountBatch(props: { channel: Channel }) {
   const chosen = () => props.channel.accounts.filter((one) => picked().has(one.id));
-  const all = (value: boolean) => void save(chosen().map((one) => ({ channel: props.channel.id, account: one.id, name: "enabled", value })), t("channels.batch_accounts", { n: picked().size }));
-  const good = () => /^\d{1,5}$/.test(wanted().trim());
-  const close = () => asking.set(null);
-  const apply = () => { const ids = asking(); if (!ids || !good()) return; setPriority(props.channel, ids, Number(wanted().trim())); close(); };
+  const ids = signal<number[]>([]);
+  const open = signal(false);
+  const all = (value: boolean) => { const edits = chosen().map((one) => ({ channel: props.channel.id, account: one.id, name: "enabled", value })); void save(edits, t("channels.batch_saved", { what: counted(edits) })); };
   return (
     <>
       <FloatBar n={picked().size} onClear={() => picked.set(new Set())}>
         <Button variant="ghost" icon="power" text={t("common.enable")} onPress={() => all(true)} />
         <Button variant="ghost" icon="pause" text={t("common.disable")} onPress={() => all(false)} />
-        <Button variant="ghost" icon="priority" text={t("common.priority")} onPress={() => ask([...picked()])} />
+        <Button variant="ghost" icon="settings" text={t("nav.settings")} onPress={() => { ids.set([...picked()]); open.set(true); }} />
         <If when={chosen().some(recoverable)}><Button variant="ghost" icon="undo" text={t("channels.retry_now")} busy={busy().reset} onPress={() => void each("reset", chosen().filter(recoverable), () => "reset", t("channels.usable_again"))} /></If>
         <If when={chosen().some(signedIn)}><Button variant="ghost" icon="refresh" text={t("channels.refresh_token")} busy={busy().refresh} onPress={() => void each("refresh", chosen().filter(signedIn), () => "refresh", t("channels.token_refreshed"))} /></If>
         <Button variant="ghost" icon="test" text={t("common.test")} tip={t("channels.test_many_tip")} busy={busy().test_accounts} onPress={() => void run("test_accounts", () => testAll(chosen().map((account) => ({ channel: props.channel, account }))))} />
         <Button variant="ghost" icon="trash" text={t("common.delete")} onPress={() => removeAccounts(props.channel.id, chosen().map((one) => ({ id: one.id, name: T.accountName(one) })))} />
       </FloatBar>
-      <Dialog open={!!asking()} onClose={close} title={t("channels.set_priority")} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("channels.apply")} variant="primary" disabled={!good()} onPress={apply} /></>}>
-        <Field label={t("common.priority")} help={t("channels.priority_help")}><TextField number label={t("common.priority")} value={wanted()} onChange={wanted.set} onSubmit={apply} /></Field>
-      </Dialog>
+      <AccountsDrawer ids={ids()} open={open()} onClose={() => open.set(false)} />
     </>
   );
 }
