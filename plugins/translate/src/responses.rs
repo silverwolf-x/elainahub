@@ -1289,6 +1289,11 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         }
         json::object(&mut output, |o| item.write(o, true));
     }
+    // 一个输出项都没有时给一条空消息，客户端按 `output[0]` 取正文（同 AxonHub）。
+    if output.is_empty() {
+        let item = Item::new(Shape::Message, ids);
+        json::object(&mut output, |o| item.write(o, true));
+    }
     let id = ids.next("resp_");
     let head = Head { id: &id, model: &answer.model, tier: &answer.tier, created: now(), status: status_of(answer.stop), output: &output };
     json::object(out, |o| write_response(o, &head, answer.stop, Some(&answer.usage), None));
