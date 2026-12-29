@@ -21,7 +21,7 @@ export const TINT: Record<Tone, string> = {
   inverse: "tint-primary-foreground", tip: "tint-tip-foreground",
 };
 
-/** 药丸的颜色：接口四色、思考四档，其余类别用灰，黄只给要注意的，红只给失败。 */
+/** 药丸的颜色：接口四色、推理强度四档，WS 紫、流式蓝，其余类别用灰，黄只给要注意的。 */
 export const PILL = {
   default: { box: "bg-secondary", text: "text-secondary-foreground" },
   chat: { box: "bg-chat-soft", text: "text-chat" },
@@ -34,6 +34,8 @@ export const PILL = {
   effortMax: { box: "bg-effort-max-soft", text: "text-effort-max" },
   yellow: { box: "bg-warning-soft", text: "text-warning" },
   red: { box: "bg-destructive-soft", text: "text-destructive" },
+  purple: { box: "bg-special-soft", text: "text-special" },
+  blue: { box: "bg-info-soft", text: "text-info" },
 };
 export type PillTone = keyof typeof PILL;
 

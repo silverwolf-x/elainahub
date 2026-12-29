@@ -1,11 +1,12 @@
 // 页面只从这里拿控件。
 export { Amount } from "./Amount";
-export { Brand, Client, effortPill, FilterChip, Pill, type PillSpec, type Protocol, protocolPill, ProtocolPill, Protocols, StateMark, StreamPill } from "./Badge";
+export { Brand, Client, effortPill, FilterChip, FilterTag, Pill, type PillSpec, type Protocol, protocolPill, ProtocolPill, Protocols, StateMark, type Transport, transportPill } from "./Badge";
 export { Button, type ButtonProps, CopyButton, copyText, IconButton } from "./Button";
 export { Bar, Card, Dots, Empty } from "./Card";
 export { createDrop, DropLine, Grip, move, moveTo } from "./Drag";
 export { FloatBar } from "./Float";
 export { Page } from "./Page";
+export { Pager } from "./Pager";
 export { type MenuOption, MoreMenu } from "./Menu";
 export { type Option, Segmented, Select } from "./Choice";
 export { ColumnPicker, createLayout } from "./Columns";
