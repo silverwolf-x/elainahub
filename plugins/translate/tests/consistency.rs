@@ -78,6 +78,8 @@ struct Kit {
 }
 
 extern "C" fn channels(_: *const std::ffi::c_void, _: Out) {}
+extern "C" fn keep_image(_: *const c_void, _: Str<'_>, _: Str<'_>, _: Out) {}
+extern "C" fn load_image(_: *const c_void, _: Str<'_>, _: Out) {}
 
 struct Turn<'k> {
     kit: &'k Kit,
@@ -92,7 +94,7 @@ struct Turn<'k> {
 impl Kit {
     fn new(settings: &Value) -> Kit {
         let table = translate::ENTRY.vtable;
-        let host = Host { ctx: std::ptr::null(), log, query, channels };
+        let host = Host { ctx: std::ptr::null(), log, query, channels, keep_image, load_image };
         let mut sink = Sink::default();
         let plugin = (table.create)(&host, settings.to_string().as_str().into(), &out(&mut sink));
         assert!(!plugin.is_null(), "{}", sink.error);
