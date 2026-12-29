@@ -324,7 +324,7 @@ impl Site {
         if status == 429 {
             return Err(Said::new("site.key_limited"));
         }
-        // 新版 new-api 只让网页登录的会话读明文，访问令牌一律 403。
+        // new-api 的访问令牌要勾 api_key:reveal 才能读明文，没勾是 403；有的改过的站点只让网页登录的会话读。
         if status == 403 {
             return Err(Said::new("site.key_session"));
         }

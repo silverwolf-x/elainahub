@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { cleanup, computed, effect, type JSX, List, type ListRef, signal, Text, untracked, View, windowSize } from "nsh";
+import { cleanup, computed, effect, type JSX, List, type ListRef, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { Button as Base, DataTable as BaseTable, type DataTableRef } from "nsh/base";
 import type { AmountKind } from "../text";
 import { Amount } from "./Amount";
@@ -8,6 +8,7 @@ import { Button } from "./Button";
 import type { Layout } from "./Columns";
 import { Icon, type IconName } from "./Icon";
 import { Tap } from "./Line";
+import { pressed } from "./opener";
 import { tip } from "./Tip";
 import { RING, type Tone as IconTone } from "./tokens";
 
@@ -174,16 +175,26 @@ export function DataTable<T extends { id: string | number }>(props: {
         const box = `size-full justify-center ${pad} ${end ? "items-end" : "items-start"}`;
         return (
           <View class="size-full">
-            <If when={opener() === one.key} else={<If when={one.press} else={<View class={box}>{lines(one)}</View>}><Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{lines(one)}</Tap></If>}>
-              <Base accessibilityLabel={one.hint?.(row())} onPress={() => (one.press ? one.press(row()) : open(cell.row))} class={`${box} ${RING}`}>{lines(one)}</Base>
+            <If when={opener() === one.key} else={<If when={one.press} else={<View class={box}>{lines(one)}</View>}><Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => from(row(), () => one.press!(row()))}>{lines(one)}</Tap></If>}>
+              <Door row={row} label={one.hint?.(row())} onPress={() => (one.press ?? props.onRow)?.(row())} class={box}>{lines(one)}</Door>
             </If>
           </View>
         );
       },
     };
   }));
-  const open = (at: number) => { const row = view()[at]; if (row) props.onRow?.(row); };
-  const card = (row: () => T) => <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>{props.card(row)}</Base>;
+  /** 画着的每一行的按钮。 */
+  const doors = new Set<{ row: () => T; view?: ViewRef }>();
+  /** 点这一行打开的抽屉关掉后，焦点回到这一行。按编号找：开着的时候行可能换了位置。O(画着的行)。 */
+  const from = (row: T, run: () => void) => pressed(() => [...doors].find((door) => untracked(door.row).id === row.id)?.view, run);
+  const open = (at: number) => { const row = view()[at]; if (row) from(row, () => props.onRow?.(row)); };
+  const Door = (one: { row: () => T; label?: string; class: string; onPress: () => void; children?: JSX.Element }) => {
+    const door: { row: () => T; view?: ViewRef } = { row: one.row };
+    doors.add(door);
+    cleanup(() => { doors.delete(door); });
+    return <Base ref={(ref: ViewRef) => { door.view = ref; }} accessibilityLabel={one.label} onPress={() => from(one.row(), one.onPress)} class={`${one.class} ${RING}`}>{one.children}</Base>;
+  };
+  const card = (row: () => T) => <Door row={row} onPress={() => props.onRow?.(row())} class="border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted">{props.card(row)}</Door>;
   return (
     <If when={props.cards ?? windowSize().width < 760} else={
       <Each of={[`${props.layout?.epoch() ?? 0} ${props.columns.map((one) => one.width).join()}`]} key={(made) => made}>

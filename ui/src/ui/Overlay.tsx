@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { cleanup, type JSX, Scroll, Text, untracked, View } from "nsh";
 import { Dialog as BaseDialog, Sheet } from "nsh/base";
 import { Button, IconButton, type ButtonProps } from "./Button";
-import { giveBack } from "./opener";
+import { closes, giveBack } from "./opener";
 import { useLayer } from "./Toast";
 
 const Close = (props: { onClose: () => void }) => <IconButton icon="close" label={t("common.close")} size="md" onPress={props.onClose} />;
@@ -23,7 +23,9 @@ interface PanelProps { open: boolean; onClose: () => void; title: string; note?:
 /** 焦点还给打开它的按钮。开着时整页换走了（手改地址）就算关掉，不然后退回来又弹出来；有没存的留着。 */
 function leaving(props: PanelProps & { ask?: boolean }) {
   giveBack(() => props.open);
-  cleanup(() => { if (untracked(() => props.open && !props.ask)) setTimeout(props.onClose); });
+  const free = () => untracked(() => props.open && !props.ask);
+  closes(() => { if (free()) props.onClose(); });
+  cleanup(() => { if (free()) setTimeout(props.onClose); });
 }
 
 /** 对话框。footer 放按钮，靠右，主按钮在最后。 */

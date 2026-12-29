@@ -108,12 +108,13 @@ function Head() {
   );
 }
 
+/** 高和模型那行一样，也是列表给没画过的行估的 40：矮一截的话，后退回来时上面有几行就偏几截。 */
 function VendorRow(props: { name: string }) {
   const list = () => groups().get(props.name) ?? [];
   const n = () => list().filter((one) => picked().has(one.official)).length;
   const all = (on: boolean) => picked.update((set) => { const next = new Set(set); for (const one of list()) if (on) next.add(one.official); else next.delete(one.official); return next; });
   return (
-    <View class={`h-9 bg-head ${ROW}`}>
+    <View class={`h-10 bg-head ${ROW}`}>
       <Checkbox label={t("models.select_all", { name: vendorName(props.name) })} on={n() > 0 && n() === list().length} some={n() > 0 && n() < list().length} onChange={all} />
       <PressArea accessibilityLabel={vendorName(props.name)} expanded={!folded().has(props.name)} onPress={() => fold(props.name)} class={`h-full min-w-0 flex-1 flex-row items-center gap-2 ${FOCUS}`}>
         <If when={list()[0]}>{(one) => <Brand name={modelBrand(one().official)} size="sm" />}</If>

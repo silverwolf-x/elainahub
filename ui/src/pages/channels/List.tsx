@@ -1,15 +1,16 @@
 import { t } from "nsh/i18n";
 import { computed, createMotion, effect, type JSX, keymap, List as Rows, type ListRef, reduceMotion, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
-import { type Account, type Channel, rediscover, type Site } from "../../api";
+import { type Account, type Channel, rediscover, say, type Site } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, BrandLead, BrandRest, Button, Checkbox, copyText, createDrop, Dialog, DropLine, Empty, FACES_WIDTH, Field, FloatBar, Grip, Icon, IconButton, type IconName, keepOffset, Label, Mini, type MenuOption, MoreMenu, pageWidth, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, tip, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
-import { brandsOf, channelFaces, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, Today, usable, windowName, windowsOf } from "./cells";
+import { brandsOf, channelFaces, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, Today, usable, windowName, windowsOf } from "./cells";
 import { gather, order, place, placeAt, placing, scattered, toSiteTop } from "./order";
-import { pick, sync } from "./Site";
+import { pick } from "./Site";
+import { pasteKeys, signIn, SiteStep, sync } from "./SiteLogin";
 import { accountById, busy, byId, byRatio, channels, groupOf, groupsIn, load, nameOf, place as where, prints, recentIn, recentOf, removeChannels, run, save, saveSite, type Seg, segs, sites, tally, today } from "./state";
 import { counted } from "./submit";
 import { keyOf, test, testable, testAll, testing } from "./test";
@@ -23,7 +24,9 @@ const SPAN = {
 /** 窗口多宽用哪份，card 是画卡片。渠道列表看 stacked，它放不下时更早换。 */
 const size = computed(() => { const width = windowSize().width; return width < 1180 ? "card" as const : width < 1400 ? "slim" as const : width < 1700 ? "mid" as const : "wide" as const; });
 export const cards = () => size() === "card";
-const span = () => SPAN[size() as keyof typeof SPAN] ?? SPAN.slim;
+/** 站点看不到余额时，余额那一格放登录或同步的按钮，要宽一点。 */
+const stuck = (site: Site) => !!site.why.balance && site.why.balance !== "site.not_checked";
+const span = computed(() => { const now = SPAN[size() as keyof typeof SPAN] ?? SPAN.slim; return sites().some(stuck) ? { ...now, money: Math.max(now.money, 76) } : now; });
 const narrow = () => windowSize().width < 760;
 const TOOLS = 90;
 /** 账号列里有分组时要写“58/62 分组”和倍率。 */
@@ -203,7 +206,8 @@ export const channelMenu = (channel: Channel, gone?: (id: number) => void): (Men
 const siteMenu = (site: Site, part: Seg): (MenuOption | null)[] => {
   const load = { ids: part.list.map((one) => one.id), whole: true };
   return [
-    ...(site.can_sync ? [{ text: t("channels.site_sync"), icon: "refresh" as const, onSelect: () => void sync(site.id) }] : []),
+    ...(site.can_sync ? [{ text: t("channels.site_sync"), icon: "refresh" as const, onSelect: () => void sync(site) }] : []),
+    { text: t(site.can_sync ? "channels.sign_again" : "channels.site_login"), icon: "account" as const, onSelect: () => signIn(site) },
     { text: t("channels.rename"), icon: "edit", onSelect: () => renaming.set(site) },
     ...(load.ids.length ? [{ text: t("channels.to_top"), icon: "up" as const, onSelect: () => place(load, 1) }, { text: t("channels.to_place"), icon: "priority" as const, onSelect: () => placing.set(load) }] : []),
     ...(scattered(site) ? [{ text: t("channels.gather"), icon: "channels" as const, onSelect: () => gather(site, part.from) }] : []),
@@ -216,6 +220,7 @@ const setting = signal<{ site: Site; open: boolean } | null>(null);
 /** 站点里面的事：加分组、改全部分组、地址、分组的先后。和上面整个站点的几项合成一个菜单。 */
 const insideMenu = (site: Site): (MenuOption | null)[] => [
   { text: t("channels.add_group"), icon: "plus", onSelect: () => pick(site) },
+  ...(site.can_sync ? [{ text: t("channels.site_paste"), icon: "key" as const, onSelect: () => pasteKeys(site.base_url) }] : []),
   { text: t("channels.site_settings"), icon: "settings", disabled: !groupsIn(site.id).length, onSelect: () => setting.set({ site, open: true }) },
   ...(site.order === "manual" ? [{ text: t("channels.order_ratio"), icon: "priority" as const, onSelect: () => void byRatio(site) }] : []),
   { text: t("channels.copy_url"), icon: "copy", onSelect: () => void copyText(site.base_url).then((done) => { if (done) toast(t("ui.copied")); }) },
@@ -390,6 +395,14 @@ function ChannelRow(props: { id: number }) {
   );
 }
 
+/** 用户能看到这个站点的余额：登录查的，或者粘贴来的密钥自己能查。 */
+const priced = (site: Site) => { const list = sharedBalance(site.id) ?? []; return pursesOf(list).length > 0 || list.some((one) => one.balance?.unlimited && !one.balance.error); };
+/** 看不到余额是为什么。没登录的说清缺什么，登录失效、查失败的写站点的原话。只写在站点最大的那段。 */
+const missing = (part: Part): { text: string; tone: "yellow" | "red" } | undefined => {
+  const site = part.site!, why = site.why.balance;
+  if (!part.main || !stuck(site) || !why) return;
+  return why === "site.no_login" ? { text: t(priced(site) ? "channels.no_login_ratio" : "channels.no_login_note"), tone: "yellow" } : { text: say(site.balance?.error ?? { key: why }), tone: "red" };
+};
 /** 站点名下面的一行：正在检测的写进度，拆开的写这里有几个分组，其余写哪种站点、几时同步的。 */
 const under = (part: Part) => {
   const site = part.site!, total = groupsIn(site.id).length, address = host(site.base_url);
@@ -430,7 +443,11 @@ function Groups(props: { part: Part }) {
     <View class="gap-0.5">
       <View class="h-5 flex-row items-center"><Text accessibilityLabel={t("channels.groups_usable", { usable: good(), total: list().length })} class="truncate min-w-0 shrink text-sm tabular-nums"><Text class={`font-semibold ${good() || !list().length ? "text-foreground" : "text-destructive"}`}>{good()}</Text><Text class="text-muted-foreground">/{list().length} {t("channels.groups_unit")}</Text></Text></View>
       <View class="h-4 flex-row items-center gap-1">
-        <If when={!onlyBad(props.part)}><Label size="xs" tone="muted" text={t("channels.ratio_of", { ratio: ratioRange(list().filter((one) => one.enabled).map((one) => groupOf().get(one.id)?.ratio ?? null)) })} /></If>
+        <If when={!onlyBad(props.part)}>
+          <If when={props.part.main && props.part.site!.why.ratio === "site.no_ratio"} else={<Label size="xs" tone="muted" text={t("channels.ratio_of", { ratio: ratioRange(list().filter((one) => one.enabled).map((one) => groupOf().get(one.id)?.ratio ?? null)) })} />}>
+            <Label size="xs" tone="muted" text={t("channels.no_ratio")} tip={say({ key: "site.no_ratio" })} /><Tap label={t("channels.add_group")} onPress={() => pick(props.part.site!)}><Label size="xs" tone="brand" text={t("channels.add_group")} /></Tap>
+          </If>
+        </If>
         <If when={bad()}>{(n) => <Tap label={t(onlyBad(props.part) ? "channels.all_groups" : "channels.see_bad")} onPress={() => seeBad(props.part)}><Label size="xs" tone="red" text={onlyBad(props.part) ? t("channels.only_bad", { n: n() }) : `· ${t("channels.groups_bad", { n: n() })}`} /></Tap>}</If>
       </View>
     </View>
@@ -446,8 +463,17 @@ function SiteRow(props: { row: string }) {
   const pickAll = () => { const on = !every(); picked.update((set) => { const next = new Set(set); for (const id of ids()) if (on) next.add(id); else next.delete(id); return next; }); };
   const box = () => <Checkbox disabled={!ids().length} label={t("common.select_name", { name: site().name })} on={every()} some={!every() && ids().some((id) => picked().has(id))} onChange={pickAll} />;
   const lead = () => <><Arrow on={isOpen(part())} /><Brand name={siteBrand(site().kind)} /></>;
-  const title = () => <><View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View><View class="h-4 flex-row items-center"><Label size="xs" tone="muted" text={under(part())} tip={under(part())} /></View></>;
-  const purse = () => (part().main ? (sharedBalance(site().id) ?? []) : []);
+  const title = () => <><View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View><View class="h-4 flex-row items-center"><Label size="xs" tone={note()?.tone ?? "muted"} text={note()?.text ?? under(part())} tip={note()?.text ?? under(part())} /></View></>;
+  const note = () => missing(part());
+  const money = () => (
+    <If when={part().main}>
+      <View class="items-end gap-0.5">
+        <If when={priced(site()) || !site().why.balance}><Left accounts={sharedBalance(site().id) ?? []} /></If>
+        <If when={stuck(site())}><SiteStep site={site()} /></If>
+        <If when={site().why.balance === "site.not_checked"}><Label size="xs" tone="muted" text={t("channels.checking_balance")} tip={say({ key: "site.not_checked" })} /></If>
+      </View>
+    </If>
+  );
   const used = computed(() => part().list.reduce((sum, one) => { const usage = usageOf(one.id); return { usd: usage?.cost_usd == null ? sum.usd : (sum.usd ?? 0) + usage.cost_usd, n: sum.n + (usage?.requests ?? 0) }; }, { usd: null as number | null, n: 0 }));
   const tools = () => (
     <View class="flex-row items-center justify-end gap-1" style={{ width: TOOLS }}>
@@ -462,12 +488,12 @@ function SiteRow(props: { row: string }) {
         <If when={stacked()} else={
           <Cells class={`h-13 ${FOCUS} ${paint(every())}`} lead={<>{box()}{grip()}</>} n={range(part())} dim={!site().enabled}
             name={<>{lead()}<View class="min-w-0 flex-1 gap-0.5">{title()}</View></>} api={<Protocols list={channelFaces(part().list)} />} count={<Groups part={part()} />} accounts={part().list.flatMap((one) => one.accounts)}
-            money={<If when={purse().length}><Left accounts={purse()} /></If>} today={<Today usd={used().usd} n={used().n} />} recent={<Recent list={recentIn(new Set(part().list.map((one) => one.id)))} />} tools={tools()} />
+            money={money()} today={<Today usd={used().usd} n={used().n} />} recent={<Recent list={recentIn(new Set(part().list.map((one) => one.id)))} />} tools={tools()} />
         }>
           <View class={`gap-2 border-b border-line py-3 pl-3 pr-3 ${FOCUS} ${paint(every())}`}>
             <View class="flex-row items-center gap-2">{box()}{grip()}{lead()}<View class={`min-w-0 flex-1 gap-0.5 ${site().enabled ? "" : DIM}`}>{title()}</View>{tools()}</View>
             <Front list={part().list} today={<Today usd={used().usd} n={used().n} />} />
-            <View class="flex-row items-end justify-between gap-4 pl-13"><Groups part={part()} /><If when={purse().length}><Left accounts={purse()} /></If></View>
+            <View class="flex-row items-end justify-between gap-4 pl-13"><Groups part={part()} />{money()}</View>
           </View>
         </If>
       )}
@@ -505,7 +531,7 @@ function GroupRow(props: { id: number }) {
 function EmptyRow(props: { row: string }) {
   let last = parts().get(props.row)!;
   const part = computed(() => (last = parts().get(props.row) ?? last));
-  return <View class="h-11 flex-row items-center gap-2 border-b border-line bg-background pl-19 pr-4"><Label tone="muted" text={t("channels.no_groups")} /><Button variant="ghost" size="sm" icon="plus" text={t("channels.add_group")} onPress={() => pick(part().site!)} /></View>;
+  return <View class="h-11 flex-row items-center gap-2 border-b border-line bg-background pl-19 pr-4"><Label tone="muted" text={t("channels.no_groups")} /><Button variant="ghost" size="sm" icon="plus" text={t("channels.add_group")} onPress={() => pick(part().site!)} /><If when={part().site!.can_sync}><Button variant="ghost" size="sm" icon="key" text={t("channels.site_paste")} onPress={() => pasteKeys(part().site!.base_url)} /></If></View>;
 }
 /** 展开后的一个账号，列和渠道对齐。改设置去详情。 */
 function AccountRow(props: { id: number }) {

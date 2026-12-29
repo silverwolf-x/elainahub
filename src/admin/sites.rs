@@ -287,6 +287,19 @@ where
     }
 }
 
+/// 站点的回答里重新登录就能好的，`why` 是序列化的 `Said`。缺权限的 403 不算，那是令牌没勾权限。
+fn needs_login(why: &Value) -> bool {
+    match why["key"].as_str().unwrap_or_default() {
+        // 401 是令牌或密码不认了；new-api 密码错是 200，所以登录接口被拒也算，限流和站点自己出错不算。
+        "site.refused" => {
+            let login = why["args"]["path"].as_str().is_some_and(|path| path.ends_with("/login"));
+            why["args"]["status"].as_u64().is_some_and(|status| status == 401 || (login && status < 429))
+        }
+        "site.captcha" | "site.two_factor" | "site.no_token" | "site.token_invalid" | "error.key_lost" => true,
+        _ => false,
+    }
+}
+
 /// 导入过的站点。不带密码和令牌。
 pub(super) fn items(app: &App, config: &Config) -> Vec<Value> {
     let synced = app.synced();
@@ -297,6 +310,8 @@ pub(super) fn items(app: &App, config: &Config) -> Vec<Value> {
         // 没有余额、倍率时的原因码，见 docs/plans/110。
         let why_balance = match &balance {
             None => Some("site.no_login"),
+            // 站点的原话还在 `balance.error` 里。
+            Some(balance) if balance.error.as_ref().and_then(|error| error.arg("why")).is_some_and(needs_login) => Some("site.login_expired"),
             Some(balance) if balance.error.is_some() => Some("site.query_failed"),
             Some(balance) if balance.checked_ms == 0 => Some("site.not_checked"),
             Some(_) => None,
@@ -818,8 +833,33 @@ fn unsaid(skipped: Skipped) -> Vec<Value> {
 pub(super) async fn sync(app: Arc<App>, id: u32) -> Outcome {
     // 和导入同时只许一个，不会重复加。
     let busy = Busy::start(&app)?;
-    let login = saved(&app, id)?;
-    align(&app, &busy, id, login, None, false).await
+    let done = match saved(&app, id) {
+        Ok(login) => align(&app, &busy, id, login, None, false).await,
+        Err(why) => Err(why),
+    };
+    // 站点不认这个登录了：马上重查余额，页面上变成要重新登录。网络错误之类不算。
+    if let Err(failure) = &done
+        && needs_login(&json!(failure.say))
+    {
+        expired(&app, id);
+    }
+    done
+}
+
+/// 丢掉旧会话，在后台重新登录查一次余额。已经在查就不另起。
+fn expired(app: &Arc<App>, id: u32) {
+    {
+        let mut wallets = app.wallets();
+        let wallet = wallets.entry(id).or_default();
+        if wallet.pending.is_some() {
+            return;
+        }
+        // 这里就占上，任务还没跑起来时再来的也不重复。`check_balance` 会换成自己的。
+        wallet.pending = Some(Arc::new(()));
+        wallet.session = None;
+    }
+    let app = app.clone();
+    tokio::spawn(async move { drop(check_balance(&app, id).await) });
 }
 
 /// 给站点补登录（或换登录），然后和同步一样对齐。粘贴来的站点原地升级，编号不变。

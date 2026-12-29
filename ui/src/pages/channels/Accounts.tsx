@@ -139,7 +139,7 @@ export function Accounts(props: { channel: Channel }) {
         </View>
       ) },
     { key: "today", get title() { return t("common.today"); }, width: 64, whole: true, align: "end", sort: (one) => spent(one)?.cost_usd, cell: (row) => <Today usd={spent(row())?.cost_usd} n={spent(row())?.requests} query={{ account: String(row().id) }} /> },
-    { key: "recent", get title() { return t("channels.recent_short"); }, width: 92, hidden: true, whole: true, cell: (row) => <Recent list={row().recent} query={{ account: String(row().id) }} /> },
+    { key: "recent", get title() { return t("channels.recent_short"); }, width: 92, hidden: true, whole: true, cell: (row) => <Recent bars list={row().recent} query={{ account: String(row().id) }} /> },
     { key: "used", get title() { return t("channels.last_used"); }, width: 92, hidden: true, whole: true, asc: false, sort: (one) => one.last_used_ms, cell: (row) => <Label tone="muted" text={row().last_used_ms > 0 ? T.ago(row().last_used_ms) : t("channels.never_used")} /> },
     { key: "proxy", get title() { return t("channels.proxy"); }, width: 120, hidden: true, whole: true, cell: (row) => <Label mono tone="muted" text={row().proxy || "–"} /> },
     { key: "act", get title() { return t("channels.actions"); }, get width() { return T.wide(126, 118); }, share: 0, whole: true, align: "end", cell: (row) => <Actions channel={props.channel} account={row()} /> },
