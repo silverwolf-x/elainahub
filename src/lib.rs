@@ -508,9 +508,10 @@ impl Gateway {
         let secrets = Arc::new(Secrets::open(&data_dir, notices.clone())?);
         let file = ConfigFile::open(&data_dir, secrets.clone(), notices.clone())?;
         let mut config = file.now.clone();
-        // 转发几乎只等网络。单线程省掉跨线程唤醒，实测比两个线程快。
+        // 对比数字见 PR。
+        let workers = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(4));
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+            .worker_threads(workers)
             .enable_all()
             .build()
             .map_err(|e| Said::new("error.start.runtime").with("detail", e.to_string()))?;

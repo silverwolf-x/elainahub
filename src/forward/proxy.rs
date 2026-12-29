@@ -362,7 +362,7 @@ fn no_continuation(log: Log) -> Response<Body> {
     response
 }
 
-/// 对整份正文做同步处理（拼接、转换、改写）。只有一个工作线程：正文大时用 `block_in_place` 把调度器交给
+/// 对整份正文做同步处理（拼接、转换、改写）。工作线程很少：正文大时用 `block_in_place` 把调度器交给
 /// 另一个线程，别的连接继续走，本请求照样同步跑完。流式的逐事件转换很小，不经过这里。
 fn apart<T>(size: usize, work: impl FnOnce() -> T) -> T {
     if size > BLOCKING_BODY { tokio::task::block_in_place(work) } else { work() }
