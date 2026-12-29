@@ -215,6 +215,8 @@ struct Seen {
     accounts: BTreeMap<u32, (u32, AccountView)>,
     banners: Vec<Banner>,
     checks: BTreeMap<u32, Check>,
+    /// 各站点的余额是什么时候查的。
+    balances: BTreeMap<u32, i64>,
     /// 最后推过的插件消息。
     event: Option<Event>,
     /// 上次推过的在途编号，从小到大。
@@ -228,23 +230,27 @@ impl Seen {
             accounts: accounts(app),
             banners: app.notices.list(),
             checks: app.checks().clone(),
+            balances: balances(app),
             event: app.snapshot().plugins.events().pop(),
             flying: Vec::new(),
         }
     }
 
-    /// 时间 O(账号数 + 插件消息数)，消息至多 200 条。
+    /// 时间 O(账号数 + 站点数 + 插件消息数)，消息至多 200 条。
     fn step(&mut self, app: &App) {
         let config = app.config();
         let revision = config.revision;
         let checks = app.checks().clone();
         // 检测进度变了，页面也要重读一次。
         let checked = checks != self.checks;
-        if revision != self.revision || checked {
+        let balances = balances(app);
+        let unversioned = checked || balances != self.balances;
+        if revision != self.revision || unversioned {
             self.revision = revision;
             self.checks = checks;
-            // 检测进度变了版本号不变，要另外说一声，页面才会重读。
-            push(app, "config", json!({ "revision": revision, "language": config.language, "checks": checked }));
+            self.balances = balances;
+            // 检测进度和站点余额变了版本号不变，要另外说一声，页面才会重读。
+            push(app, "config", json!({ "revision": revision, "language": config.language, "checks": unversioned }));
         }
         let accounts = accounts(app);
         for (id, now) in &accounts {
@@ -277,6 +283,11 @@ impl Seen {
         }
         self.event = events.pop().or_else(|| self.event.take());
     }
+}
+
+/// 查过余额的站点和查的时间。时间 O(站点数)。
+fn balances(app: &App) -> BTreeMap<u32, i64> {
+    app.wallets().iter().filter_map(|(id, wallet)| Some((*id, wallet.balance.as_ref()?.checked_ms))).collect()
 }
 
 /// 每个账号一份。每个 `TICK` 都要取，变了的才转成 JSON。
