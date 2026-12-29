@@ -250,6 +250,12 @@ fn failover_stream_usage_and_restart() {
     let mock = format!("http://{}", listener.local_addr().expect("addr"));
     let gate = Gate::default();
     api.rt.spawn(upstream(seen.clone(), listener, gate.clone()));
+    // Codex 账号固定走官方地址，这里换成另一个假上游。单独的端口，免得别的渠道也被当成官方的。
+    let codex = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
+    let address = codex.local_addr().expect("addr");
+    // SAFETY: CI 让每个测试各占一个进程，运行时的线程都还没有读过环境变量。
+    unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", format!("http://{address}")) };
+    api.rt.spawn(upstream(seen.clone(), codex, gate.clone()));
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);
@@ -501,6 +507,15 @@ fn failover_stream_usage_and_restart() {
             assert!(got.headers.contains(key), "{key}");
         }
     }
+    // `stream` 排在大段正文后面：网关曾当成非流式回一段 JSON，客户端一直重发，每次都计费。
+    let made = api.admin(&gateway, "POST", "/api/upstreams", json!({"preset": "codex", "login": "oauth"}));
+    let account = json!({"type": "codex", "access_token": "a", "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"});
+    let import = json!({"content": account.to_string()});
+    api.admin(&gateway, "POST", &format!("/api/upstreams/{}/import", made["id"]), import);
+    let late = format!(r#"{{"model":"gpt-6-sol","input":"{}","stream":true}}"#, "x".repeat(300_000));
+    let (status, received) = api.send("POST", &format!("{base}/v1/responses"), &headers[..2], late);
+    assert_eq!(status, 200);
+    assert!(received.starts_with(b"event: "), "{}", String::from_utf8_lossy(&received));
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");

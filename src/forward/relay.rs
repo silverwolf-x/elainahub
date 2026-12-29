@@ -21,7 +21,7 @@ use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
 use crate::forward::proxy::{PLAIN_BUDGET, generates};
-use crate::forward::scan::{self, Scan};
+use crate::forward::scan::Scan;
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
