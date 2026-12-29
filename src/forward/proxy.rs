@@ -348,6 +348,11 @@ fn unready(app: &App, config: &Config) -> Vec<Said> {
 
 /// 有渠道提供这个模型，但全都关着（自己关的，或整个站点关了）。时间 O(渠道数 × 模型数)，只在找不到模型时用。
 fn only_off(snapshot: &Snapshot, model: &str) -> bool {
+    // 自己定义的模型只看它点名的渠道。
+    if let Some(own) = snapshot.config.models.iter().find(|m| m.name == model) {
+        let off = |id| snapshot.config.channel(id).is_some_and(|c| !c.enabled);
+        return !own.targets.is_empty() && own.targets.iter().all(|t| off(t.upstream));
+    }
     let index = &snapshot.routes.index;
     let is = |name: &str| bare(name) == model || index.official(bare(name)).is_some_and(|o| **o == *model);
     let offers = |c: &&Channel| c.aliases.contains_key(model) || discover::listed_models(c).iter().any(|m| is(m));
