@@ -470,3 +470,17 @@ pub fn text_of<'a>(node: Node<'a>) -> Text<'a> {
         _ => "".into(),
     }
 }
+
+/// 上游的错误码归到哪个状态。各家叫法不同，认不出的当上游故障。
+pub fn status_of_code(code: &str) -> u16 {
+    let has = |names: &[&str]| names.iter().any(|name| code.contains(name));
+    if has(&["rate_limit", "quota", "RESOURCE_EXHAUSTED"]) {
+        429
+    } else if has(&["context_length", "invalid_request", "INVALID_ARGUMENT"]) {
+        400
+    } else if has(&["overloaded", "UNAVAILABLE"]) {
+        503
+    } else {
+        502
+    }
+}

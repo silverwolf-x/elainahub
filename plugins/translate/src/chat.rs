@@ -835,6 +835,7 @@ impl Reader for Upstream {
 
     fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         if let Some(message) = message_of(data) {
+            flow.code_from(data);
             flow.fail(message);
             return Ok(());
         }
@@ -1003,18 +1004,18 @@ impl Write for Client {
         out.push_str("data: [DONE]\n\n");
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        error(message, out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        error(message, code, out);
     }
 }
 
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     sse(out, "", |o| {
         o.object("error", |o| {
             o.str("message", message);
             o.str("type", "server_error");
             o.raw("param", "null");
-            o.str("code", "upstream_error");
+            o.str("code", if code.is_empty() { "upstream_error" } else { code });
         });
     });
 }

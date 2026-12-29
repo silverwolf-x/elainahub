@@ -651,6 +651,7 @@ impl Reader for Upstream {
                         flow.usage.merge(usage_of(usage));
                     }
                     if let Some(why) = broken(response) {
+                        flow.code_from(response);
                         flow.fail(why);
                         return Ok(());
                     }
@@ -668,9 +669,11 @@ impl Reader for Upstream {
             "response.failed" | "response.cancelled" => {
                 let why = data.at(&["response", "error", "message"]).and_then(Node::text);
                 let why = why.or_else(|| data.get("response").and_then(broken));
+                flow.code_from(data.get("response").unwrap_or(data));
                 flow.fail(why.unwrap_or("The upstream reported an error without a reason"));
             }
             "error" => {
+                flow.code_from(data);
                 let why = data.str("message").or_else(|| chat::message_of(data));
                 flow.fail(why.unwrap_or("The upstream reported an error without a reason"));
             }
@@ -833,7 +836,7 @@ struct Head<'h> {
     output: &'h str,
 }
 
-fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option<&Usage>, error: Option<&str>) {
+fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option<&Usage>, error: Option<(&str, &str)>) {
     o.str("id", head.id);
     o.str("object", "response");
     o.put("created_at", head.created);
@@ -847,8 +850,8 @@ fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option
     out.push_str(head.output);
     out.push(']');
     match error {
-        Some(message) => o.object("error", |o| {
-            o.str("code", "server_error");
+        Some((message, code)) => o.object("error", |o| {
+            o.str("code", if code.is_empty() { "server_error" } else { code });
             o.str("message", message);
         }),
         None => o.raw("error", "null"),
@@ -922,7 +925,7 @@ impl Client {
         status: &str,
         stop: Stop,
         usage: Option<&Usage>,
-        error: Option<&str>,
+        error: Option<(&str, &str)>,
         out: &mut String,
     ) {
         let sequence = self.sequence;
@@ -1093,8 +1096,8 @@ impl Write for Client {
         self.whole(&format!("response.{status}"), status, stop, Some(usage), None, out);
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        self.whole("response.failed", "failed", Stop::End, None, Some(message), out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        self.whole("response.failed", "failed", Stop::End, None, Some((message, code)), out);
     }
 }
 
@@ -1135,10 +1138,10 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
 }
 
 /// 流内报错，还没有写过任何东西时用。
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     let head = Head { id: "resp_failed", model: "", tier: "", created: now(), status: "failed", output: "" };
     sse(out, "response.failed", |o| {
         o.put("sequence_number", 0);
-        o.object("response", |o| write_response(o, &head, Stop::End, None, Some(message)));
+        o.object("response", |o| write_response(o, &head, Stop::End, None, Some((message, code))));
     });
 }

@@ -6,6 +6,7 @@ use elaina_plugin::protocol;
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
 use crate::ir::{
+    status_of_code,
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Part, Reasoning, Request, Role, Seal, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, push,
 };
@@ -729,7 +730,10 @@ impl Reader for Upstream {
                 }
             }
             "message_stop" => flow.finish(),
-            "error" => flow.fail(message_of(data)),
+            "error" => {
+                flow.code_from(data);
+                flow.fail(message_of(data));
+            }
             "ping" => {}
             kind => flow.losses.add(&format!("event:{kind}")),
         }
@@ -880,15 +884,21 @@ impl Write for Client {
         sse(out, "message_stop", |_| {});
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        error(message, out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        error(message, code, out);
     }
 }
 
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     sse(out, "error", |o| {
         o.object("error", |o| {
-            o.str("type", "api_error");
+            let kind = match status_of_code(code) {
+                429 => "rate_limit_error",
+                400 => "invalid_request_error",
+                503 => "overloaded_error",
+                _ => "api_error",
+            };
+            o.str("type", kind);
             o.str("message", message);
         });
     });

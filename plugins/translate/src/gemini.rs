@@ -5,6 +5,7 @@ use elaina_plugin::protocol;
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
 use crate::ir::{
+    status_of_code,
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Seal, Source, Stop,
     Text, Thinking, Tool, ToolResult, Usage, joined, push, text_of,
 };
@@ -595,6 +596,7 @@ impl Upstream {
 impl Reader for Upstream {
     fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         if let Some(why) = self.chunk(data, flow)? {
+            flow.code_from(data.get("response").unwrap_or(data));
             flow.fail(&why);
         }
         Ok(())
@@ -707,17 +709,23 @@ impl Write for Client {
         self.chunk(Some((stop, usage)), out, None::<fn(&mut Object<'_>)>);
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        error(message, out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        error(message, code, out);
     }
 }
 
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     sse(out, "", |o| {
         o.object("error", |o| {
-            o.put("code", 502);
+            let status = status_of_code(code);
+            o.put("code", status);
             o.str("message", message);
-            o.str("status", "INTERNAL");
+            o.str("status", match status {
+                429 => "RESOURCE_EXHAUSTED",
+                400 => "INVALID_ARGUMENT",
+                503 => "UNAVAILABLE",
+                _ => "INTERNAL",
+            });
         });
     });
 }

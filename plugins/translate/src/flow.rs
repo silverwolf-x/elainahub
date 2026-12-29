@@ -33,7 +33,7 @@ pub trait Writer: Send {
     fn args(&mut self, text: &str, out: &mut String);
     fn call_end(&mut self, out: &mut String);
     fn finish(&mut self, stop: Stop, usage: &Usage, out: &mut String);
-    fn error(&mut self, message: &str, out: &mut String);
+    fn error(&mut self, message: &str, code: &str, out: &mut String);
     /// 上游回报的服务层级。Chat、Responses 客户端原样带回（sub2api、agentgateway 都这么做），别的不写。
     fn tier(&mut self, _tier: &str) {}
 }
@@ -115,6 +115,8 @@ pub struct Flow {
     pub out: String,
     pub losses: Losses,
     pub usage: Usage,
+    /// 上游给的错误码，空串是没给。
+    code: String,
     stop: Option<Stop>,
     begun: bool,
     finished: bool,
@@ -151,6 +153,7 @@ impl Flow {
             out: String::new(),
             losses,
             usage: Usage::default(),
+            code: String::new(),
             stop: None,
             begun: false,
             finished: false,
@@ -399,10 +402,18 @@ impl Flow {
         self.writer.finish(stop, &self.usage, &mut self.out);
     }
 
+    /// 记下错误体里的错误码，之后的 `fail` 带给客户端：客户端靠它决定压缩还是重试。
+    pub fn code_from(&mut self, body: &Node<'_>) {
+        let error = body.get("error").unwrap_or(body);
+        if let Some(code) = error.str("code").or_else(|| error.str("status")).or_else(|| error.str("type")) {
+            code.clone_into(&mut self.code);
+        }
+    }
+
     /// 用客户端协议的错误事件收尾，不补假的结束。
     pub fn fail(&mut self, message: &str) {
         if !std::mem::replace(&mut self.finished, true) {
-            self.writer.error(message, &mut self.out);
+            self.writer.error(message, &self.code, &mut self.out);
         }
     }
 }
@@ -519,7 +530,7 @@ impl Writer for Collector {
     }
 
     /// 非流式的错误由主程序写，这里不会走到。
-    fn error(&mut self, _message: &str, _out: &mut String) {}
+    fn error(&mut self, _message: &str, _code: &str, _out: &mut String) {}
 }
 
 /// Unix 秒。

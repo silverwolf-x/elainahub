@@ -127,11 +127,12 @@ fn collector(client: u8, ids: Ids) -> Box<dyn Writer> {
 }
 
 fn error(client: u8, message: &str, out: &mut String) {
+    // 网关自己发现的断流，没有上游的错误码。
     match client {
-        protocol::RESPONSES => responses::error(message, out),
-        protocol::MESSAGES => messages::error(message, out),
-        protocol::GEMINI => gemini::error(message, out),
-        _ => chat::error(message, out),
+        protocol::RESPONSES => responses::error(message, "", out),
+        protocol::MESSAGES => messages::error(message, "", out),
+        protocol::GEMINI => gemini::error(message, "", out),
+        _ => chat::error(message, "", out),
     }
 }
 
