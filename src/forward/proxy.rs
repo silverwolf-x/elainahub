@@ -237,6 +237,7 @@ pub(crate) async fn forward(
     let mut queue = Queue::default();
     if req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
         && !req.headers.contains_key(hyper::header::UPGRADE)
+        && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"))
     {
         queue.commit_after = Some(QUEUE_COMMIT);
     }
@@ -518,6 +519,7 @@ impl Flow {
     /// 到提交点才装箱。原票据和剩余等待时间随 Flow 进入响应体，客户端取消即一起释放。
     fn queued(mut self) -> Response<Body> {
         self.log.early = true;
+        self.empty = self.empty.filter(|answer| answer.sse);
         let record = self.log.record();
         record.status = 200;
         let ping = relay::ping(self.protocol, record.req.agent, false);
@@ -612,8 +614,6 @@ impl Flow {
 
     async fn attempt(&mut self, pick: Pick, why: &'static str) -> Step {
         self.auto_cache = false;
-        let engine = self.engine.clone();
-        let app = &engine.app;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         let target = pick.protocol;
@@ -681,7 +681,7 @@ impl Flow {
             && self.log.record().req.operation == operation::COMPACT
             && (account.kind != AccountKind::ApiKey
                 || self.missing.as_ref() == Some(&prefix)
-                || engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).contains(&prefix));
+                || self.engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).contains(&prefix));
         if self.rewritten {
             headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         }
@@ -702,6 +702,7 @@ impl Flow {
             path.push_str(&self.query);
         }
 
+        let app = &self.engine.app;
         match app.pool.auth(&account).await {
             Ok(auth) => {
                 self.version = auth.version;
@@ -1020,6 +1021,9 @@ impl Flow {
         self.clock.resume();
         match held {
             Held::Refused(message) => self.refuse(message),
+            Held::Commit | Held::Good | Held::Empty if self.log.early && !answer.sse => {
+                self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::rule(60)).await
+            }
             Held::Commit => {
                 if !answer.queued {
                     self.log.succeed(&answer.head.headers);
@@ -1100,7 +1104,7 @@ impl Flow {
         if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
-                Pipe::Direct if !self.rewritten && !self.collect => Held::Commit,
+                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect => Held::Commit,
                 _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed")),
             };
         }

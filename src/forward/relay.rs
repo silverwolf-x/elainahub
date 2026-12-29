@@ -816,8 +816,8 @@ impl Relay {
         if let Err(e) = self.answer.last_event() {
             return self.cut(e);
         }
-        if let Some(error) = self.answer.tap.as_ref().and_then(|tap| tap.failed()).cloned() {
-            return self.failed_inside(&error);
+        if self.failed_inside() {
+            return;
         }
         // 只缺 `[DONE]` 的中转很多，说过停下的原因就算说完。两样都没有，客户端分不清是断了还是答完了。
         if self.answer.tap.as_ref().is_some_and(|tap| !tap.finished()) && self.marked() {
@@ -831,14 +831,18 @@ impl Relay {
     }
 
     /// 上游自己在流里报了错。原文已经给了客户端。
-    fn failed_inside(&mut self, error: &Bytes) {
+    fn failed_inside(&mut self) -> bool {
+        let Some(error) = self.answer.tap.as_ref().and_then(Tap::failed).cloned() else { return false };
+        if matches!(&self.answer.pipe, Pipe::Convert(c) if c.broken && c.fallback.is_none()) {
+            return false;
+        }
         self.answer.source = None;
         self.answer.flush();
         let op = self.log.record().req.operation;
         let decision = classify(&Seen {
-            status: rules::normalize(error),
+            status: rules::normalize(&error),
             headers: &HeaderMap::new(),
-            body: error,
+            body: &error,
             lost: None,
             op,
             kind: self.log.kind(),
@@ -850,8 +854,9 @@ impl Relay {
             sealed: false,
         });
         self.log.punish(&decision);
-        self.log.record().error_body = error.clone();
+        self.log.record().error_body = error;
         self.settle(outcome::INCOMPLETE, decision.rule, None);
+        true
     }
 
     fn cut(&mut self, reason: Said) {
@@ -862,6 +867,9 @@ impl Relay {
         self.answer.source = None;
         // 收到一半的事件不给客户端，否则它会和后面的错误事件拼成一条坏数据。
         self.answer.tail.clear();
+        if self.failed_inside() {
+            return;
+        }
         // 该说的都说完了，之后连接怎么断都不影响客户端。
         if self.done() {
             match self.answer.end() {
@@ -986,7 +994,7 @@ fn drain(mut body: Incoming, until: Instant) {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        if self.answer.source.is_none() {
+        if self.answer.source.is_none() || self.failed_inside() {
             return;
         }
         if self.done() {
