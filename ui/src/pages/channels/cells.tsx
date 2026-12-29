@@ -36,7 +36,11 @@ export function stateOf(account: Account): Look {
   if (spent) return { get text() { return t("channels.st_spent"); }, tone: "yellow", icon: "quota", note: t("channels.part_back", { what: spent.label, when: T.until(spent.reset_at_ms) }) };
   const left = account.balance;
   if (left && !left.error && !left.unlimited && left.left != null && left.left <= 0) return { get text() { return t("channels.st_empty"); }, tone: "yellow", icon: "warn", note: "" };
-  if (account.limited[0]) return { get text() { return t("channels.st_partial"); }, tone: "yellow", icon: "warn", note: t("channels.part_back", { what: say(account.limited[0].what), when: T.until(account.limited[0].until_ms) }) };
+  if (account.limited[0]) {
+    // 快速档有自己的限额：只有它受限时，标准请求照常能发，结论直接写明。
+    const fast = account.limited.every((one) => one.what.key.startsWith("login.limit_fast"));
+    return { get text() { return fast ? t("channels.st_fast") : t("channels.st_partial"); }, tone: "yellow", icon: "warn", note: account.limited.map((one) => t("channels.part_back", { what: say(one.what), when: T.until(one.until_ms) })).join("\n") };
+  }
   return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice.map(say).join(" · ") };
 }
 export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state));

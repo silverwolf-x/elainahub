@@ -99,21 +99,22 @@ const channelOf = (row: Row) => row.channel || t("requests.no_channel");
 
 /** 一格一个数字，靠右；相关的小数字在第二行。默认的列加起来 958 以内，窗口 1200 宽时不用横着滚，中英文都是。 */
 export const columns: Column<Row>[] = [
-  { key: "time", get title() { return t("requests.time"); }, get width() { return T.wide(112, 124); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
+  { key: "time", get title() { return t("requests.time"); }, get width() { return T.wide(108, 116); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
       <View class="flex-row items-center gap-1.5"><Status row={row()} /><Tries row={row()} /></View>
     ) },
-  { key: "session", get title() { return session() ? t("requests.turns") : t("requests.session"); }, get width() { return T.wide(56, 62); }, hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
+  { key: "session", get title() { return session() ? t("requests.turns") : t("requests.session"); }, width: 56, hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
     press: (row) => (row.session ? openSession(row.session) : open(row.id)),
     // 看一场对话时每行都是同一个编号，改写第几轮。
     cell: (row) => <If when={rounds().get(row().id)} else={<Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />}>{(at) => <Label text={String(at().n)} />}</If>,
     second: (row) => <If when={rounds().get(row().id)?.moved}><Icon name="warn" size="sm" tone="yellow" label={t("requests.moved")} /></If> },
-  { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(92, 86); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(88, 84); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get width() { return T.wide(116, 104); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
+  { key: "model", get title() { return t("common.model"); }, get width() { return T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
-      <View class="w-full min-w-0 flex-row items-center gap-2 overflow-hidden pl-6.5">
+      // “请求的 → 实际的”比模型列缩进后的位置长，这一种不缩进。
+      <View class={`w-full min-w-0 flex-row items-center gap-2 overflow-hidden ${tierOf(row())?.text.includes("→") ? "" : "pl-6.5"}`}>
         <If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If>
         <If when={row().compact}><View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(row())}`} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></View><If when={row().compact!.after}>{(after) => <Label size="xs" tone="muted" text={`→ ${T.tokens(after())}`} tip={compactLine(row())} />}</If></If>
         <If when={row().error} else={
@@ -123,11 +124,11 @@ export const columns: Column<Row>[] = [
         </If>
       </View>
     ) },
-  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, width: 72, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
+  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, width: 64, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     // 发给上游的强度不一样时才写。
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Label size="xs" tone="muted" text={`→ ${sent()}`} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
-  { key: "protocol", get title() { return t("common.api"); }, width: 88, pills: (row) => [{ ...protocolPill(row.protocol), text: protocolName(row.protocol) }],
+  { key: "protocol", get title() { return t("common.api"); }, width: 84, pills: (row) => [{ ...protocolPill(row.protocol), text: protocolName(row.protocol) }],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => (
       <If when={converted(row())}><View class="-ml-1.75"><Pill text={`→ ${protocolShort(row().upstream_protocol!)}`} tone={row().upstream_protocol!} tip={t("requests.converted", { name: protocolPill(row().upstream_protocol!).text })} /></View></If>
@@ -146,8 +147,8 @@ export const columns: Column<Row>[] = [
       cell: (row) => <If when={row().flying ? row().bytes : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(bytes) => { const size = () => `${Math.ceil(bytes() / 1024)} KB`; return <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />; }}</If>,
       second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
   ] },
-  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, icon: "cost", get width() { return T.wide(74, 78); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
-  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, icon: "firstToken", get width() { return T.wide(82, 90); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
+  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, icon: "cost", get width() { return T.wide(74, 76); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
+  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, icon: "firstToken", get width() { return T.wide(82, 84); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.ttft_ms, tone: (row) => T.level.first(row.ttft_ms) },
     // 进行中的还不知道是不是 WS，先不写。
     second: (row) => <If when={!row().flying}><Tap label={only("transport", transportOf(row()), transportPill(transportOf(row())).text)} onPress={() => toggle("transport", transportOf(row()))}><Pill {...transportPill(transportOf(row()))} /></Tap></If> },
