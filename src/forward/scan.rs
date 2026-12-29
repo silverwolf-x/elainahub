@@ -687,6 +687,48 @@ pub fn without_encrypted_reasoning(body: &[u8]) -> Option<Vec<u8>> {
     Some([&body[..=start], &kept.join(&b","[..]), &body[start + input.len() - 1..]].concat())
 }
 
+/// 去掉 Messages 请求里历史回复的 thinking 块，其余字节不动。没有可去的返回 `None`。只剩思考的回复整条去掉。
+/// 最后一条回复调了工具时，开着思考就要求它带 thinking 块，这时把顶层的 `thinking` 改成关闭。时间 O(正文)。
+pub fn without_thinking(body: &[u8]) -> Option<Vec<u8>> {
+    let messages = member(body, "messages")?;
+    let (mut kept, mut changed, mut tools) = (Vec::new(), false, false);
+    let is = |block: &[u8], kind: &[u8]| member(block, "type").is_some_and(|found| found == kind);
+    for message in items(messages) {
+        let reply = member(message, "role").is_some_and(|role| role == b"\"assistant\"");
+        let Some(content) = member(message, "content").filter(|_| reply) else {
+            kept.push(message.to_vec());
+            continue;
+        };
+        let blocks = items(content);
+        let mut rest = blocks.clone();
+        rest.retain(|block| !is(block, b"\"thinking\"") && !is(block, b"\"redacted_thinking\""));
+        tools = rest.iter().any(|block| is(block, b"\"tool_use\""));
+        if rest.len() == blocks.len() {
+            kept.push(message.to_vec());
+            continue;
+        }
+        changed = true;
+        if !rest.is_empty() {
+            kept.push(replaced(message, content, &[&b"["[..], &rest.join(&b","[..]), b"]"].concat()));
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let out = replaced(body, messages, &[&b"["[..], &kept.join(&b","[..]), b"]"].concat());
+    let thinking = member(&out, "thinking").filter(|_| tools);
+    Some(match thinking {
+        Some(old) => replaced(&out, old, br#"{"type":"disabled"}"#),
+        None => out,
+    })
+}
+
+/// 把 `outer` 里的一段 `old`（必须是它的切片）换成 `new`。
+fn replaced(outer: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let start = old.as_ptr() as usize - outer.as_ptr() as usize;
+    [&outer[..start], new, &outer[start + old.len()..]].concat()
+}
+
 /// 每个未转义的 `"key":` 之后值的起始下标。
 fn values_of<'a>(hay: &'a [u8], quoted_key: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
     memmem::find_iter(hay, quoted_key).filter_map(move |at| {

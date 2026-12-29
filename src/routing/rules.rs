@@ -364,7 +364,9 @@ impl<'a> Facts<'a> {
                         "could not be decrypted",
                         "not issued to",
                     ])
-                || self.text.contains("items are not persisted when"))
+                || self.text.contains("items are not persisted when")
+                // Claude 思考块的签名无效。原文出自 sub2api 的 `gateway_upstream_response.go`（AxonHub 没有同类匹配），没有实测过。
+                || self.says(&["invalid `signature` in `thinking`", "invalid signature in thinking"]))
     }
 }
 

@@ -46,6 +46,8 @@ use crate::types::{
 use crate::{App, Snapshot, admin, now_ms};
 
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
+/// 正文超过它，同步处理期间要让出工作线程。门槛等压测数字。
+const BLOCKING_BODY: usize = 256 * 1024;
 const STREAM_BUDGET: Duration = Duration::from_secs(240);
 /// 压缩请求也用它：上游要先读完整段对话，很久才出第一个字。
 pub(crate) const PLAIN_BUDGET: Duration = Duration::from_secs(600);
@@ -360,6 +362,12 @@ fn no_continuation(log: Log) -> Response<Body> {
     response
 }
 
+/// 对整份正文做同步处理（拼接、转换、改写）。只有一个工作线程：正文大时用 `block_in_place` 把调度器交给
+/// 另一个线程，别的连接继续走，本请求照样同步跑完。流式的逐事件转换很小，不经过这里。
+fn apart<T>(size: usize, work: impl FnOnce() -> T) -> T {
+    if size > BLOCKING_BODY { tokio::task::block_in_place(work) } else { work() }
+}
+
 /// 改过的正文里模型名的位置。原来的已经扫过一遍，不会带来新的错误；万一有，就当作没找到。O(正文)，只在要换名字时用。
 fn model_range(body: &[u8]) -> Option<Range<usize>> {
     let mut scan = Scan::new(false);
@@ -593,7 +601,7 @@ impl Flow<'_> {
         }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
         self.collect = streams && !self.streaming();
-        let (mut path, body, pipe) = match self.outgoing_body(&channel, target, &model_sent, forced) {
+        let (mut path, body, pipe) = match apart(self.upload.size() as usize, || self.outgoing_body(&channel, target, &model_sent, forced)) {
             Ok(prepared) => prepared,
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
@@ -703,7 +711,7 @@ impl Flow<'_> {
         let skip = if pool.cooling(account, url) {
             Err(ws::FALLBACK_COOLING)
         } else {
-            ws::create(&bytes).ok_or(ws::FALLBACK_BODY)
+            apart(bytes.len(), || ws::create(&bytes)).ok_or(ws::FALLBACK_BODY)
         };
         let message = match skip {
             Ok(message) => Bytes::from(message),
@@ -1314,11 +1322,12 @@ impl Flow<'_> {
         pick
     }
 
-    /// 剥掉加密推理。返回 false 表示没有可剥的。
+    /// 剥掉加密推理和 Claude 的 thinking 块。返回 false 表示没有可剥的。
     fn strip(&mut self) -> bool {
         let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
-        self.stripped = scan::without_encrypted_reasoning(&body).map(Bytes::from);
+        let stripped = scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body));
+        self.stripped = stripped.map(Bytes::from);
         self.stripped.is_some()
     }
 
