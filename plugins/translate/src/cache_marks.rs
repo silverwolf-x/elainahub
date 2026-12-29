@@ -66,6 +66,8 @@ pub fn clear(request: &mut Request<'_>, losses: &mut Losses) {
 
 /// 裁到上限以内。O(块数)。
 pub fn trim(request: &mut Request<'_>, losses: &mut Losses) {
+    // 客户端给 null 或 false 是在说不要缓存（sub2api 同样这么认），不能原样发给 Claude。
+    request.cache = request.cache.filter(|m| !matches!(m.raw, "null" | "false"));
     let mut count = [0usize; 4];
     each(request, &mut |place, mark| count[place as usize] += usize::from(mark.is_some()));
     let [_, system, tools, messages] = count;
