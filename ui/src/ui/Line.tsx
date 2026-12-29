@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { Canvas, type CanvasRenderingContext2D, computed, type JSX, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
-import { detailTip, tip } from "./Tip";
+import { tip } from "./Tip";
 import { SOLID, TEXT, type Tone, WASH } from "./tokens";
 
 /** 一段文字，一行放不下就截断。 */
@@ -12,20 +12,20 @@ export function Label(props: { text: string; tone?: Tone; size?: "xs" | "sm" | "
   return <Text tooltip={tip(hint())} class={`min-w-0 tabular-nums ${props.wrap ? "" : "truncate"} ${props.grow ? "flex-1" : "shrink"} ${{ xs: "text-xs", sm: "text-sm", base: "text-base" }[props.size ?? "sm"]} ${props.strong ? "font-semibold" : ""} ${props.mono ? "font-mono" : ""} ${TEXT[props.tone ?? "default"]}`}>{props.text}</Text>;
 }
 
-/** 格子里能单独点的一小块。不占 Tab：同样的事在筛选框和抽屉里用键盘都能做。fill 是占满整格时的排法。detail 是悬停时画的明细，代替 label 的气泡。 */
-export function Tap(props: { label: string; onPress: () => void; fill?: string; detail?: () => JSX.Element; children?: JSX.Element }) {
+/** 格子里能单独点的一小块。不占 Tab：同样的事在筛选框和抽屉里用键盘都能做。fill 是占满整格时的排法。 */
+export function Tap(props: { label: string; onPress: () => void; fill?: string; children?: JSX.Element }) {
   return (
-    <Base focusable={false} accessibilityLabel={props.label} tooltip={props.detail ? detailTip(props.detail) : tip(props.label)} onPress={() => props.onPress()}
+    <Base focusable={false} accessibilityLabel={props.label} tooltip={tip(props.label)} onPress={() => props.onPress()}
       class={`${props.fill ? `${props.fill} hover:bg-muted` : "min-w-0 shrink flex-row items-center gap-1 rounded-sm hover:opacity-70"} ${WASH}`}>
       {props.children}
     </Base>
   );
 }
 
-/** 小图标加一点字，放在次要的一行里。没有字就只有图标。quiet 是外面那格自己有提示，这里的 tip 只给读屏。 */
-export function Mini(props: { icon: IconName; tip: string; text?: string; tone?: Tone; quiet?: boolean }) {
+/** 小图标加一点字，放在次要的一行里。没有字就只有图标。 */
+export function Mini(props: { icon: IconName; tip: string; text?: string; tone?: Tone }) {
   return (
-    <View accessibilityLabel={props.tip} tooltip={props.quiet ? undefined : tip(props.tip)} class="shrink-0 flex-row items-center gap-1">
+    <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-1">
       <Icon name={props.icon} size="sm" tone={props.tone ?? "muted"} />
       <If when={props.text}><Text class={`text-right text-xs tabular-nums ${TEXT[props.tone ?? "muted"]}`}>{props.text}</Text></If>
     </View>

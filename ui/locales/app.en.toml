@@ -543,11 +543,6 @@ transport = "Transport"
 retried = "Retry %{n}"
 all_time = "View all time"
 cache_column = "Cache"
-total_cost = "Total cost"
-of_which_reasoning = "Of which reasoning"
-tries_loading = "Loading attempts"
-tries_failed = "Failed to load attempts: %{why}"
-tries_later = "Attempts are available once the request finishes"
 
 [channels]
 site_tile = "Import from site"

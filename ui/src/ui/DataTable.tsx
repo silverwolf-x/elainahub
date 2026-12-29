@@ -39,10 +39,7 @@ export interface Column<T> {
   hidden?: boolean;
   /** 点这一格做什么，不给就是点整行。hint 是悬停时说会做什么。 */
   press?: (row: T) => void;
-  hint?: (row: T) => string;
-  /** 悬停时画的明细，代替 hint 的气泡；hint 仍是读屏的名字。row 是函数，理由同 cell。 */
-  detail?: (row: () => T) => JSX.Element;
-}
+  hint?: (row: T) => string;}
 type Tone<T> = (row: T) => Parameters<typeof Amount>[0]["tone"];
 export interface Sort { key: string; asc: boolean }
 
@@ -148,7 +145,7 @@ export function DataTable<T extends { id: string | number }>(props: {
         return (
           <View class="size-full">
             <If when={one.press} else={<View class={box}>{inside()}</View>}>
-              <Tap fill={box} label={one.hint?.(row()) ?? one.title} detail={one.detail && (() => one.detail!(row))} onPress={() => one.press!(row())}>{inside()}</Tap>
+              <Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{inside()}</Tap>
             </If>
             <If when={props.ruled?.(row())}><View class="absolute inset-x-0 top-0 h-px bg-edge" /></If>
           </View>

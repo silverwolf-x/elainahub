@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
-import { computed, effect, locale, signal, View } from "nsh";
-import { type Detail, getRequest, inputOf, rateOf, type Row, type Said, say, type Try, why } from "../../api";
+import { computed, locale, View } from "nsh";
+import { inputOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, Pill, type PillSpec, protocolPill, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
 import { at, type Kind, newest, open, opened, openSession, query, rows, session, size, toggle, totals } from "./state";
@@ -43,84 +43,16 @@ export function Status(props: { row: Row }) {
     </If>
   );
 }
-type Tried = Pick<Detail, "result" | "tries">;
-/** 尝试没有自己的结果：后面还有一次的就是失败了，最后一次跟着整个请求。 */
-export const lookOf = (one: Try, whole: Tried) => ({ ...RESULT[one.seq === whole.tries.at(-1)?.seq ? whole.result : "error"], text: one.status ? String(one.status) : t("requests.no_reply"), ...(one.status >= 400 ? { tone: T.level.status(one.status) as Tone } : {}) });
-/** 看过的执行记录，最多记 100 条，先取的先丢。结束了的请求不会再变。 */
-const KEPT = 100;
-const kept = new Map<number, Promise<Tried>>();
-function triesOf(id: number) {
-  const old = kept.get(id);
-  if (old) return old;
-  const mine = getRequest(id).then(({ result, tries }) => ({ result, tries }));
-  kept.set(id, mine);
-  mine.catch(() => kept.delete(id)); // 没取到的下次再取，报错由等它的人说
-  if (kept.size > KEPT) kept.delete(kept.keys().next().value!);
-  return mine;
-}
-/** 停够这么久才去取。提示一个接一个出来时没有延迟，光靠它挡不住快速划过。 */
-const REST = 200;
-/** 每次尝试用了哪个渠道和账号、状态码、耗时、为什么选它。 */
-function Attempts(props: { row: Row }) {
-  const id = computed(() => props.row.id);
-  const got = signal<Tried | null>(null);
-  const failed = signal("");
-  effect(() => {
-    const now = id();
-    let live = true;
-    got.set(null);
-    failed.set("");
-    const load = async () => {
-      try {
-        const one = await triesOf(now);
-        if (live) got.set(one);
-      } catch (error) {
-        if (live) failed.set(why(error));
-      }
-    };
-    const timer = setTimeout(() => void load(), kept.has(now) ? 0 : REST);
-    return () => { live = false; clearTimeout(timer); };
-  });
-  return (
-    <If when={got()} else={<Label size="xs" wrap tone={failed() ? "red" : "muted"} text={failed() ? t("requests.tries_failed", { why: failed() }) : t("requests.tries_loading")} />}>
-      {(got) => (
-        <Each of={got().tries} key={(one) => one.seq}>
-          {(one) => {
-            const look = () => lookOf(one(), got());
-            return (
-              <View class="py-0.5">
-                <View class="flex-row items-center gap-2"><Label size="xs" tone="muted" text={String(one().seq)} /><View class="w-14 shrink-0 flex-row items-center gap-1"><Icon name={look().icon} size="sm" tone={look().tone} /><Label size="xs" tone={look().tone} text={look().text} /></View>
-                  <Label size="xs" grow text={[one().channel || t("requests.no_channel"), one().account].filter(Boolean).join(" · ")} /><Label size="xs" tone="muted" text={T.duration(one().duration_ms)} /></View>
-                <If when={say(one().why)}>{(text) => <View class="pl-4"><Label size="xs" tone="muted" wrap text={text()} /></View>}</If>
-              </View>
-            );
-          }}
-        </Each>
-      )}
-    </If>
-  );
-}
-/** 重试过才有，悬停看每次尝试，点了开抽屉。进行中的还没有记录可取。 */
-const Tries = (props: { row: Row }) => <If when={props.row.attempts > 1}><View class="shrink-0"><Tap label={t("requests.tried", { n: props.row.attempts })} detail={() => <If when={!props.row.flying} else={<Label size="xs" tone="muted" text={t("requests.tries_later")} />}><Attempts row={props.row} /></If>} onPress={() => open(props.row.id, "tries")}><Label size="xs" tone="yellow" text={t("requests.retried", { n: props.row.attempts - 1 })} /></Tap></View></If>;
+/** 重试过才有，点了开抽屉。 */
+const Tries = (props: { row: Row }) => <If when={props.row.attempts > 1}><View class="shrink-0"><Tap label={t("requests.tried", { n: props.row.attempts })} onPress={() => open(props.row.id, "tries")}><Label size="xs" tone="yellow" text={t("requests.retried", { n: props.row.attempts - 1 })} /></Tap></View></If>;
 /** 缓存读了、写了多少：只有图标上色。 */
 export function Cached(props: { kind: "read" | "write"; text: string }) {
   const name = () => t(props.kind === "read" ? "common.cache_read" : "common.cache_write");
   return <View accessibilityLabel={name()} tooltip={tip(name())} class="shrink-0 flex-row items-center gap-0.5"><Icon name={props.kind === "read" ? "cache" : "cacheWrite"} size="sm" tone={props.kind === "read" ? "blue" : "yellow"} /><Label size="xs" tone="muted" text={props.text} /></View>;
 }
-const SPENT: { key: "input" | "cache_read" | "cache_write" | "output" | "reasoning"; name: () => string }[] = [
-  { key: "input", name: () => t("common.input") }, { key: "cache_read", name: () => t("common.cache_read") }, { key: "cache_write", name: () => t("common.cache_write") },
-  { key: "output", name: () => t("common.output") }, { key: "reasoning", name: () => t("requests.of_which_reasoning") },
-];
-/** 用量和费用的明细，只用列表里已有的数。输入是没命中缓存的，和抽屉里一个算法。 */
-const Spent = (props: { row: Row }) => (
-  <If when={used(props.row)} else={<Label size="xs" tone="muted" text={props.row.flying ? t("requests.running") : t("requests.no_usage")} />}>
-    <Each of={SPENT} key={(one) => one.key}>{(one) => <View class="flex-row items-center gap-6"><Label size="xs" tone="muted" grow text={one().name()} /><Label size="xs" text={T.count(props.row.usage[one().key])} /></View>}</Each>
-    <View class="mt-1 flex-row items-center gap-6 border-t border-line pt-1"><Label size="xs" tone="muted" grow text={t("requests.total_cost")} /><If when={props.row.cost_state !== "unpriced"} else={<Label size="xs" tone="yellow" text={t("common.unpriced")} />}><Amount kind="money" digits={4} strong value={props.row.cost_usd} /></If></View>
-  </If>
-);
 /** 花了多少，四位小数。没有价格的能点来只看这些。 */
 const Money = (props: { row: Row }) => (
-  <If when={props.row.cost_state !== "unpriced"} else={<Tap label={t("requests.only_unpriced")} detail={() => <Spent row={props.row} />} onPress={() => toggle("unpriced", "1")}><Pill text={t("common.unpriced")} tone="yellow" /></Tap>}>
+  <If when={props.row.cost_state !== "unpriced"} else={<Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Pill text={t("common.unpriced")} tone="yellow" /></Tap>}>
     <Amount kind="money" digits={4} strong value={props.row.cost_usd} />
   </If>
 );
@@ -157,7 +89,7 @@ const rounds = computed(() => {
 const usage = (key: string, title: () => string, icon: IconName, width: number, value: (row: Row) => number, more: Partial<Column<Row>>): Column<Row> => Object.assign({
   // 名字每次现取，换语言才跟着变；Object.assign 不动前一个对象的取值函数，展开会。
   key, get title() { return title(); }, icon, width, amount: { kind: "count", value: (row: Row) => (used(row) ? value(row) : null) },
-  press: (row: Row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"), detail: (row: () => Row) => <Spent row={row()} />,
+  press: (row: Row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
 } satisfies Column<Row>, more);
 /** 上游用的名字不一样时才有。 */
 const renamed = (row: Row) => (row.upstream_model !== row.model ? row.upstream_model : "");
@@ -200,10 +132,10 @@ export const columns: Column<Row>[] = [
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
   { key: "key", get title() { return t("common.key"); }, width: 112, hidden: true, text: (row) => row.key || row.plugin || "–", press: (row) => (row.key ? toggle("key", row.key) : open(row.id)), hint: (row) => (row.key ? only("key", row.key, row.key) : t("requests.see_detail")) },
   usage("input", () => t("common.input"), "input", 72, (row) => inputOf(row.usage), { sort: true }),
-  usage("output", () => t("common.output"), "output", 72, (row) => row.usage.output, { sort: true, second: (row) => <If when={row().usage.reasoning}><Mini quiet icon="reasoning" text={T.count(row().usage.reasoning)} tip={t("requests.reasoning_tokens")} /></If>,
+  usage("output", () => t("common.output"), "output", 72, (row) => row.usage.output, { sort: true, second: (row) => <If when={row().usage.reasoning}><Mini icon="reasoning" text={T.count(row().usage.reasoning)} tip={t("requests.reasoning_tokens")} /></If>,
     // 还没回完的只知道收了多少字节。
     amount: undefined, align: "end", cell: (row) => <If when={row().flying ? row().bytes : undefined} else={<Amount kind="count" value={used(row()) ? row().usage.output : null} />}>{(bytes) => { const size = () => `${Math.ceil(bytes() / 1024)} KB`; return <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />; }}</If> }),
-  { key: "cache_rate", get title() { return t("requests.cache_column"); }, get note() { return T.bands("cache"); }, icon: "cache", width: 120, sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_usage"), detail: (row) => <Spent row={row()} />,
+  { key: "cache_rate", get title() { return t("requests.cache_column"); }, get note() { return T.bands("cache"); }, icon: "cache", width: 120, sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_usage"),
     amount: { kind: "percent", value: (row) => rateOf(row.usage), tone: (row) => T.level.cache(rateOf(row.usage)) },
     second: (row) => (
       <View class="flex-row items-center gap-1">
@@ -211,7 +143,7 @@ export const columns: Column<Row>[] = [
         <If when={row().usage.cache_write}><Cached kind="write" text={T.tokens(row().usage.cache_write)} /></If>
       </View>
     ) },
-  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, icon: "cost", get width() { return wide(74, 78); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), detail: (row) => <Spent row={row()} />, cell: (row) => <Money row={row()} /> },
+  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, icon: "cost", get width() { return wide(74, 78); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
   { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, icon: "duration", get width() { return wide(83, 82); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },

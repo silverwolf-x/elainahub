@@ -4,7 +4,7 @@ import { type Detail as Full, getRequest, inputOf, rateOf, type Row, say, type T
 import * as T from "../../text";
 import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, IconButton, Label, Pill, protocolPill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
-import { brandOf, converted, errorText, lookOf, short, speedOf, Status, tagsOf, transportOf, used } from "./cells";
+import { brandOf, converted, errorText, RESULT, short, speedOf, Status, tagsOf, transportOf, used } from "./cells";
 import { all, change, type Kind, open, opened, openSession, type Part, rows, session } from "./state";
 
 const COMPACTED = { get prompt() { return t("requests.by_client"); }, get remote() { return t("requests.by_vendor"); }, get inline() { return t("requests.by_vendor_inline"); } };
@@ -94,10 +94,11 @@ export function Detail() {
           </Section>
           <Section title={t("requests.tries")} note={full().tries.length > 1 ? t("requests.tried_n", { n: full().tries.length }) : full().result === "ok" ? t("requests.first_try") : ""} ref={(view) => (places.tries = view)}>
             <Each of={full().tries} key={(one) => one.seq}>{(one) => {
-              const look = () => lookOf(one(), full());
+              // 尝试没有自己的结果：后面还有一次的就是失败了，最后一次跟着整个请求。
+              const look = () => ({ ...RESULT[one().seq === full().tries.at(-1)?.seq ? full().result : "error"], ...(one().status >= 400 ? { tone: T.level.status(one().status) as Tone } : {}) });
               return (
               <View class="border-b border-line"><View class="h-8 flex-row items-center gap-2"><Label text={String(one().seq)} size="xs" tone="muted" />
-                <View class="w-14"><StateMark icon={look().icon} tone={look().tone} text={look().text} /></View>
+                <View class="w-14"><StateMark icon={look().icon} tone={look().tone} text={one().status ? String(one().status) : t("requests.no_reply")} /></View>
                 <View class="min-w-0 flex-1 flex-row"><Where one={one()} /></View><Pill text={say(one().why)} tip={t("requests.why_picked")} /><Amount kind="time" digits={1} value={one().duration_ms} /></View>
                 <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If></View>
               );
