@@ -112,7 +112,7 @@ fn estimate(models: &Value, row: &Value) -> Result<f64, u64> {
         ("read", n("/cache_read_input_tokens")),
         ("out", n("/output_tokens")),
     ];
-    let tokens = parts.iter().map(|part| part.1).sum();
+    let tokens: u64 = parts.iter().map(|part| part.1).sum();
     let found = row["model"].as_str().and_then(|name| price(models, name)).ok_or(tokens)?;
     let mut usd = 0.0;
     for (field, count) in parts {

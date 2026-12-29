@@ -364,6 +364,7 @@ impl ConfigFile {
     }
 
     /// 删掉配置和备份都不再引用的密钥。备份还引用着的留下，回滚后账号才能用。
+    /// Admin 密钥（`admin.`）只看现在的配置：移除就从密钥库删掉。
     pub(crate) fn tidy(&self) {
         let unused = |texts: &[String], name: &str| !texts.iter().any(|text| mentions(text, name));
         let tidied = (|| {
@@ -376,7 +377,7 @@ impl ConfigFile {
             for backup in self.backups().map_err(raw)? {
                 texts.push(fs::read_to_string(self.backup_path(backup.n)).map_err(raw)?);
             }
-            self.secrets.retain(|name| !unused(&texts, name))
+            self.secrets.retain(|name| !unused(&texts[..if name.starts_with("admin.") { 1 } else { texts.len() }], name))
         })();
         match tidied {
             Ok(()) => self.notices.clear("secrets_tidy"),
