@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { cleanup, computed, signal, View, windowSize } from "nsh";
+import { cleanup, computed, signal, untracked, View, windowSize } from "nsh";
 import { importSite, getImporting, type Importing, lookSite, say, type Site, type SiteKey, type SiteSource, type Skipped, stopImport, type Synced, syncSite } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
@@ -69,8 +69,19 @@ const list = (key: string, from: SiteSource) => run(key, async () => {
   skipped.set([]);
   found.set({ from, kind: got.kind, url: got.base_url, keys: got.keys, keyless: got.keyless });
 });
+/** 会加进哪个已有的渠道，和网关一样认：编号；粘贴来的看地址；登录来的再看账号。用访问令牌登录时不知道账号，只看地址。 */
+const target = computed(() => {
+  const now = found();
+  if (!now) return undefined;
+  const { from, url } = now;
+  if ("id" in from) return sites().find((one) => one.id === from.id);
+  return sites().find((one) => one.base_url === url && ("keys" in from ? !one.can_sync : one.can_sync && (!from.user || one.user === from.user)));
+});
+const groupCount = (id: number | undefined) => Object.keys(sites().find((one) => one.id === id)?.groups ?? {}).length;
+const added = (groups: number, keys: number) => (groups ? t("channels.site_groups_n", { n: groups }) : t("channels.site_keys_n", { n: keys }));
 const bring = () => run("siteImport", async () => {
   const { from } = found()!;
+  const old = new Map(sites().map((one) => [one.id, groupCount(one.id)]));
   const chosen = picked();
   skipped.set([]);
   importing.set({ done: 0, total: chosen.size, failed: 0 });
@@ -79,7 +90,15 @@ const bring = () => run("siteImport", async () => {
     const got = await importSite("keys" in from ? { ...from, keys: from.keys.split("\n").filter((_, at) => chosen.has(at)).join("\n") } : { ...from, tokens: [...chosen] });
     found.set(null);
     skipped.set(got.skipped);
-    toast({ text: t("channels.site_imported", { n: got.added }), tone: got.added ? "green" : "red" });
+    await load();
+    const site = sites().find((one) => one.id === got.id);
+    const was = site && old.get(site.id);
+    const said = [
+      !site || !got.added ? t("channels.site_imported", { n: got.added }) : was === undefined ? t("channels.site_made", { name: site.name, n: groupCount(site.id) }) : t("channels.site_grew", { what: added(groupCount(site.id) - was, got.added) }),
+      got.skipped.length ? t("channels.site_left", { n: got.skipped.length, why: reasons(got.skipped).map((one) => one[0]).join(" ") }) : "",
+    ].filter(Boolean).join("\n");
+    toast({ text: said, tone: got.added && !got.skipped.length ? "green" : "red" });
+    if (site && got.added && here()) go("channels", String(site.id));
   } finally {
     // 中途断开了，网关还在导：以它说的为准，选过的不再适用。
     try { await reload(); } finally { if (importing() || !here()) found.set(null); }
@@ -91,10 +110,20 @@ export const sync = (id: number) => run(`site${id}`, async () => {
   toast(changed(got));
 });
 
+/** 从粘贴来的站点点“添加分组”时，先填好的地址。 */
+const filled = signal("");
+/** 给一个站点添加分组：登录过的直接列出密钥来选，粘贴来的再粘贴一次。 */
+export function pick(site: Site) {
+  filled.set(site.can_sync ? "" : site.base_url);
+  go("channels", "new", "site");
+  if (site.can_sync) void list(`look${site.id}`, { id: site.id });
+}
 /** 登录一个新站点，或者直接粘贴密钥。 */
 function SignIn() {
-  const url = signal("");
-  const by = signal<"password" | "token" | "keys">("password");
+  const start = untracked(filled);
+  filled.set("");
+  const url = signal(start);
+  const by = signal<"password" | "token" | "keys">(start ? "keys" : "password");
   const user = signal("");
   const secret = signal("");
   const userId = signal("");
@@ -184,8 +213,8 @@ const matching = computed(() => { const text = query().trim().toLowerCase(); ret
 const shown = computed(() => matching().filter((one) => tab() === "all" || (tab() === "free" ? free(one) : picked().has(one.id))));
 const selectable = computed(() => shown().filter(free));
 const flip = (one: SiteKey) => { if (free(one)) picked.update((all) => { const next = new Set(all); if (!next.delete(one.id)) next.add(one.id); return next; }); };
-/** 会放进几个渠道：同一分组一个；粘贴来的没有分组，模型一样的一个。 */
-const channels = computed(() => new Set(keys().filter((one) => picked().has(one.id)).map((one) => one.group || one.models.join())).size);
+/** 会建出几个分组：同一分组一个；粘贴来的没有分组，模型一样的一个。渠道里已经有的不算。 */
+const groups = computed(() => { const have = target()?.groups ?? {}; return new Set(keys().filter((one) => picked().has(one.id) && !(one.group && one.group in have)).map((one) => one.group || one.models.join())).size; });
 
 const box = (row: () => Row) => <Checkbox focusable={false} disabled={!free(row())} label={t("common.select_name", { name: row().title })} on={picked().has(row().id)} onChange={() => flip(row())} />;
 const Name = (props: { row: Row }) => <View class="min-w-0 max-w-full flex-row items-center gap-2"><BrandLead names={props.row.brands} /><Label strong tone={free(props.row) ? "default" : "muted"} text={props.row.title} tip={props.row.title} /><BrandRest names={props.row.brands} /></View>;
@@ -226,7 +255,7 @@ export function SiteKeys() {
   cleanup(() => { if (!importing()) found.set(null); });
   const every = () => selectable().length > 0 && selectable().every((one) => picked().has(one.id));
   const all = (on: boolean) => picked.update((set) => { const next = new Set(set); for (const one of selectable()) if (on) next.add(one.id); else next.delete(one.id); return next; });
-  const plan = () => (picked().size ? t("channels.site_plan", { n: picked().size, channels: channels() }) : narrow() ? "" : t("channels.site_plan_none"));
+  const plan = () => (picked().size ? (target() ? t("channels.site_into", { what: added(groups(), picked().size) }) : t("channels.site_new", { n: groups() })) : narrow() ? "" : t("channels.site_plan_none"));
   const kind = () => siteKind(found()?.kind ?? null);
   return (
     <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">

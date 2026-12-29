@@ -4,10 +4,11 @@ import { type Account, type Channel, rediscover, type Site } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Brand, BrandLead, BrandRest, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, PressArea, Protocols, protocolsWidth, SearchField, Select, share, StateMark, Switch, TextField, textWidth, toast } from "../../ui";
+import { Brand, BrandLead, BrandRest, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, PressArea, Protocols, protocolsWidth, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
 import { brandsOf, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, siteBrand, siteKind, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
+import { enter, partial } from "./look";
 import { gather, order, place, placeAt, placing, scattered, toSiteTop } from "./order";
 import { sync } from "./Site";
 import { accountById, busy, byId, channels, groupOf, groupsIn, load, nameOf, place as where, prints, recentIn, recentOf, removeChannels, run, save, saveSite, type Seg, segs, sites, tally, today } from "./state";
@@ -22,12 +23,12 @@ const SPAN = {
 };
 /** 窗口多宽用哪份；card 是一行放不下，改画卡片。 */
 const size = computed(() => { const width = windowSize().width; return width < 1180 ? "card" as const : width < 1400 ? "slim" as const : width < 1700 ? "mid" as const : "wide" as const; });
-const cards = () => size() === "card";
-const span = () => SPAN[size() as keyof typeof SPAN] ?? SPAN.slim;
+export const cards = () => size() === "card";
+export const span = () => SPAN[size() as keyof typeof SPAN] ?? SPAN.slim;
 const narrow = () => windowSize().width < 760;
-const TOOLS = 90;
-/** 全部渠道里出现过的额度窗口，最多三列，其余在详情里看。 */
-const labels = computed(() => windowsOf(channels().flatMap((one) => one.accounts)).slice(0, 3), { equals: (a, b) => a.join() === b.join() });
+export const TOOLS = 90;
+/** 全部渠道里出现过的额度窗口，最多三列，其余在详情里看。窗口不到 1400 宽、又有站点时，分组那一列要宽一些，只放两列。 */
+const labels = computed(() => windowsOf(channels().flatMap((one) => one.accounts)).slice(0, sites().length && size() === "slim" ? 2 : 3), { equals: (a, b) => a.join() === b.join() });
 /** 账号列里有分组时要写“58/62 分组”和倍率。 */
 const countWidth = () => (sites().length ? Math.max(span().accounts, size() === "slim" ? 112 : 160) : span().accounts);
 /** 一段占第几到第几位。 */
@@ -71,8 +72,8 @@ const parts = computed(() => new Map(shown().map((one) => [one.row, one])));
 /** 筛选以后还算数的渠道和分组。 */
 const visible = computed(() => shown().flatMap((one) => one.scope));
 const filtered = () => tab() !== "all" || !!query() || !!face();
-/** 筛选时看不到全部先后，不能挪。站点那一页总是全的。 */
-const frozen = () => where().at === "list" && filtered();
+/** 筛选时看不到全部先后，不能挪。 */
+const frozen = () => (where().at === "list" ? filtered() : partial());
 const search = (text: string) => { query.set(text); shut.set(new Set()); };
 const clear = () => { tab.set("all"); search(""); face.set(null); };
 
@@ -102,9 +103,10 @@ const rows = computed(() => shown().flatMap((one) => {
   if (!one.site) return [one.row, ...one.list[0].accounts.map((account) => `a${account.id}`)];
   return [one.row, ...(full().has(one.id) ? one.scope : one.scope.slice(0, FEW)).map((group) => `g${group.id}`), `m${one.row}`];
 }), { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
-const picked = signal<ReadonlySet<number>>(new Set());
+/** 列表和站点详情共用，换页就清空。 */
+export const picked = signal<ReadonlySet<number>>(new Set());
 const chosen = () => channels().filter((one) => picked().has(one.id));
-const positions = computed(() => new Map(order().map((id, i) => [id, i])));
+export const positions = computed(() => new Map(order().map((id, i) => [id, i])));
 
 /** 拖的这一行在选中里，就整批走；站点那一行带着它这一段。 */
 const carried = (row: string) => {
@@ -112,13 +114,14 @@ const carried = (row: string) => {
   const batch = ids.length > 0 && picked().size > ids.length && ids.every((id) => picked().has(id));
   return { ids: batch ? order().filter((id) => picked().has(id)) : ids, whole: row[0] === "s" && !batch };
 };
-/** 落在这一行的前面或后面，是总顺序里第几个前面。展开的站点那一行，后面就是它第一个分组前面。 */
+/** 落在这一行的前面或后面，是总顺序里第几个前面。展开的站点那一行，后面就是它第一个分组前面；o3/4 是站点详情里别的渠道从 3 起的四个。 */
 const slotOf = (row: string, after: boolean) => {
+  if (row[0] === "o") { const [first, n] = row.slice(1).split("/").map(Number); return positions().get(first)! + (after ? n : 0); }
   if (row[0] === "c" || row[0] === "g") return positions().get(Number(row.slice(1)))! + (after ? 1 : 0);
   const part = parts().get(row[0] === "m" ? row.slice(1) : row)!;
   return part.from + (row[0] === "m" || (after && !isOpen(part)) ? part.list.length : 0);
 };
-const drop = createDrop((from, to, after) => { const load = carried(String(from)); if (load.ids.length) place(load, placeAt(load.ids, slotOf(String(to), after))); });
+export const drop = createDrop((from, to, after) => { const load = carried(String(from)); if (load.ids.length) place(load, placeAt(load.ids, slotOf(String(to), after))); });
 let spring: { row: string; timer: ReturnType<typeof setTimeout> } | undefined;
 const settle = () => { clearTimeout(spring?.timer); spring = undefined; };
 /** 拖着分组在收起的站点中间停半秒，就展开它。 */
@@ -129,7 +132,7 @@ function hover(row: string, at: { value: unknown; y: number; height: number }) {
   if (!near) settle();
   else if (spring?.row !== row) { settle(); spring = { row, timer: setTimeout(() => { spring = undefined; open.update((set) => new Set(set).add(part.id)); }, 500) }; }
 }
-const landing = (row: () => string) => ({
+export const landing = (row: () => string) => ({
   onDragOver: (e: { value: unknown; y: number; height: number }) => hover(row(), e),
   onDragLeave: () => { settle(); drop.leave(row()); },
   onDrop: (e: { value: unknown; y: number; height: number }) => { settle(); drop.drop(row(), e); },
@@ -139,17 +142,18 @@ const cursor = signal<string | null>(null);
 const held = signal(false);
 /** 挪完以后键盘跟着走：同一个分组可能从站点里的一行变成单独一行，也可能反过来。 */
 function follow(row: string, { ids }: { ids: number[] }) {
+  if (where().at !== "list") return void cursor.set(row);
   const next = rows().includes(row) ? row : rows().find((one) => one === `g${ids[0]}` || one === `c${ids[0]}`) ?? shown().find((one) => one.list.some((channel) => channel.id === ids[0]))?.row;
   if (next) cursor.set(next);
 }
-/** 往上或往下一步。整段走，或者旁边是收起的站点时，跨过旁边一整段。 */
+/** 往上或往下一步。列表里整段走，或者旁边是收起的站点时，跨过旁边一整段。 */
 function step(row: string, way: -1 | 1) {
   const load = carried(row);
   if (frozen() || !load.ids.length) return;
   const at = way < 0 ? positions().get(load.ids[0])! - 1 : positions().get(load.ids.at(-1)!)! + 1;
-  const beside = shown().find((one) => at >= one.from && at < one.from + one.list.length);
-  if (!beside) return;
-  const jump = beside.site?.id !== groupOf().get(load.ids[0])?.site.id && (load.whole || where().at === "list" && !isOpen(beside));
+  if (at < 0 || at >= order().length) return;
+  const beside = where().at === "list" ? shown().find((one) => at >= one.from && at < one.from + one.list.length) : undefined;
+  const jump = beside && beside.site?.id !== groupOf().get(load.ids[0])?.site.id && (load.whole || !isOpen(beside));
   const slot = jump ? beside.from + (way < 0 ? 0 : beside.list.length) : at + (way < 0 ? 0 : 1);
   place(load, placeAt(load.ids, slot));
   follow(row, load);
@@ -168,7 +172,9 @@ const only = (channel: Channel, site: Site) => { const edits = groupsIn(site.id)
 export const channelMenu = (channel: Channel, gone?: () => void): (MenuOption | null)[] => {
   const site = groupOf().get(channel.id)?.site;
   const load = { ids: [channel.id], whole: false };
+  const now = where();
   return [
+    ...(site && !("id" in now && now.id === channel.id) ? [{ text: t("channels.group_enter"), icon: "next" as const, onSelect: () => go("channels", String(channel.id)) }] : []),
     { text: t("channels.see_requests"), icon: "requests", onSelect: () => toRequests({ channel: String(channel.id) }) },
     { text: t("channels.rediscover"), icon: "refresh", disabled: !redetectable(channel), onSelect: () => void redetect(channel) },
     null,
@@ -206,7 +212,7 @@ function Notes(props: { channel: Channel }) {
     </View>
   );
 }
-function Tools(props: { channel: Channel }) {
+export function Tools(props: { channel: Channel }) {
   return (
     <View class="flex-row items-center justify-end gap-1" style={{ width: TOOLS }}>
       <IconButton icon="test" busy={testing(keyOf(props.channel.id))} disabled={!testable(props.channel)} label={t("channels.test_tip")} onPress={() => void test(props.channel)} />
@@ -229,14 +235,14 @@ function Accounts(props: { channel: Channel }) {
   );
 }
 
-const ROW = "group flex-row items-center border-b border-line px-4";
+export const ROW = "group flex-row items-center border-b border-line px-4";
 /** 选中的底色压过悬停。 */
-const paint = (on: boolean, base = "bg-card") => (on ? "bg-brand-soft" : `${base} hover:bg-accent active:bg-muted`);
-const FOCUS = "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
-const DIM = "opacity-50";
+export const paint = (on: boolean, base = "bg-card") => (on ? "bg-brand-soft" : `${base} hover:bg-accent active:bg-muted`);
+export const FOCUS = "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
+export const DIM = "opacity-50";
 
 /** 能挪的一行：键盘焦点、拖动柄、插入线。里面怎么画由 children 定。 */
-function Movable(props: { row: string; name: string; label: string; onPress: () => void; children: (grip: () => JSX.Element) => JSX.Element }) {
+export function Movable(props: { row: string; name: string; label: string; onPress: () => void; children: (grip: () => JSX.Element) => JSX.Element }) {
   const mark = drop.mark(() => props.row);
   let view: ViewRef | undefined;
   let handle: ViewRef | undefined;
@@ -274,8 +280,8 @@ function Cells(props: { class: string; lead: JSX.Element; n: string; dim?: boole
     </View>
   );
 }
-const pickBox = (channel: () => Channel) => <Checkbox focusable={false} label={t("common.select_name", { name: nameOf(channel()) })} on={picked().has(channel().id)} onChange={() => picked.update((set) => toggle(set, channel().id))} />;
-const spentOn = (id: number, account?: number) => { const usage = () => (account ? today().account.get(String(account)) : usageOf(id)); return <Today usd={usage()?.cost_usd} n={usage()?.requests} query={account ? { account: String(account) } : { channel: String(id) }} />; };
+export const pickBox = (channel: () => Channel) => <Checkbox focusable={false} label={t("common.select_name", { name: nameOf(channel()) })} on={picked().has(channel().id)} onChange={() => picked.update((set) => toggle(set, channel().id))} />;
+export const spentOn = (id: number, account?: number) => { const usage = () => (account ? today().account.get(String(account)) : usageOf(id)); return <Today usd={usage()?.cost_usd} n={usage()?.requests} query={account ? { account: String(account) } : { channel: String(id) }} />; };
 /** 分组的状态，站点关了它也不会用。 */
 function GroupState(props: { channel: Channel }) {
   const look = () => groupLook(props.channel, props.channel.enabled && groupOf().get(props.channel.id)?.site.enabled !== false);
@@ -338,22 +344,22 @@ const under = (part: Part) => {
   return part.list.length < total ? t("channels.part_of", { total, n: part.list.length }) : [site.name === address ? siteKind(site.kind) : address, site.synced_at_ms && t("channels.synced_ago", { ago: T.ago(site.synced_at_ms) })].filter(Boolean).join(" · ");
 };
 const fold = (part: Part) => (part.hits.length ? shut : open).update((set) => toggle(set, part.id));
-/** 能用几个分组，点了展开；下面是倍率范围和失败几个。 */
+/** 能用几个分组，点了展开；下面是倍率范围，和点了只看失败的几个失败。 */
 function Groups(props: { part: Part }) {
   const list = () => props.part.list;
   const good = () => list().filter((one) => one.enabled && usable(one.accounts).length).length;
   const bad = () => (props.part.site!.enabled ? list().filter((one) => groupLook(one).tone === "red").length : 0);
   return (
-    <PressArea focusable={false} accessibilityLabel={t("channels.groups_usable", { usable: good(), total: list().length })} onPress={() => fold(props.part)} class="gap-0.5 rounded-sm hover:opacity-70 active:opacity-50">
-      <View class="h-5 flex-row items-center gap-1">
+    <View class="gap-0.5">
+      <PressArea focusable={false} accessibilityLabel={t("channels.groups_usable", { usable: good(), total: list().length })} onPress={() => fold(props.part)} class="h-5 flex-row items-center gap-1 rounded-sm hover:opacity-70 active:opacity-50">
         <Text class="truncate min-w-0 shrink text-sm tabular-nums"><Text class={`font-semibold ${good() || !list().length ? "text-foreground" : "text-destructive"}`}>{good()}</Text><Text class="text-muted-foreground">/{list().length} {t("channels.groups_unit")}</Text></Text>
         <Icon name={isOpen(props.part) ? "down" : "next"} size="xs" tone="muted" />
-      </View>
+      </PressArea>
       <View class="h-4 flex-row items-center gap-1">
         <Label size="xs" tone="muted" text={t("channels.ratio_of", { ratio: ratioRange(list().filter((one) => one.enabled).map((one) => groupOf().get(one.id)?.ratio ?? null)) })} />
-        <If when={bad()}>{(n) => <Label size="xs" tone="red" text={`· ${t("channels.groups_bad", { n: n() })}`} />}</If>
+        <If when={bad()}>{(n) => <Tap label={t("channels.see_bad")} onPress={() => enter(props.part.site!.id, { only: "bad" })}><Label size="xs" tone="red" text={`· ${t("channels.groups_bad", { n: n() })}`} /></Tap>}</If>
       </View>
-    </PressArea>
+    </View>
   );
 }
 /** 站点的一段分组收成一行。 */
@@ -430,7 +436,7 @@ function MoreRow(props: { row: string }) {
   return (
     <View class="h-11 flex-row items-center gap-2 border-b border-line bg-background pl-13 pr-4" {...landing(() => `m${props.row}`)}>
       <If when={rest() > 0}><Button variant="ghost" size="sm" text={full().has(part().id) ? t("channels.fewer_groups", { n: FEW }) : t("channels.more_groups", { n: rest() })} onPress={() => full.update((set) => toggle(set, part().id))} /></If>
-      <Button variant="ghost" size="sm" icon="next" text={t("channels.site_enter")} onPress={() => go("channels", String(part().id))} />
+      <Button variant="ghost" size="sm" icon="next" text={t("channels.site_enter")} onPress={() => enter(part().id, { word: part().hits.length ? query() : "" })} />
       <DropLine at={mark()} />
     </View>
   );
@@ -472,9 +478,8 @@ function Row(props: { row: string }) {
 }
 
 function Head() {
-  const list = () => { const now = where(); return now.at === "one" ? groupsIn(now.id) : visible(); };
-  const every = () => list().length > 0 && list().every((one) => picked().has(one.id));
-  const pickAll = () => picked.set(every() ? new Set() : new Set(list().map((one) => one.id)));
+  const every = () => visible().length > 0 && visible().every((one) => picked().has(one.id));
+  const pickAll = () => picked.set(every() ? new Set() : new Set(visible().map((one) => one.id)));
   const word = (text: string) => <Text class="text-xs text-muted-foreground">{text}</Text>;
   return (
     <View class="h-9 shrink-0 flex-row items-center border-b border-border bg-head px-4" style={{ gap: cards() ? 12 : span().space }}>
@@ -544,7 +549,7 @@ function PlaceDialog() {
     return T.list([at > 1 ? t("channels.place_after", { name: full(left[at - 2]) }) : "", at <= left.length ? t("channels.place_before", { name: full(left[at - 1]) }) : ""].filter(Boolean));
   };
   return (
-    <Dialog open={!!placing()} onClose={close} title={t("channels.to_place")} note={load().length === 1 ? full(load()[0]) : tally(load())} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("channels.move")} variant="primary" disabled={n() === null} onPress={apply} /></>}>
+    <Dialog open={!!placing()} onClose={close} title={t("channels.move")} note={load().length === 1 ? full(load()[0]) : tally(load())} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("channels.move")} variant="primary" disabled={n() === null} onPress={apply} /></>}>
       <Field label={t("channels.place_of", { total: max() })}><TextField number label={t("channels.to_place")} value={text()} onChange={text.set} onSubmit={apply} /></Field>
       <Label size="xs" wrap tone={text().trim() && n() === null ? "red" : "muted"} text={text().trim() && n() === null ? t("channels.place_bad", { n: max() }) : between()} />
     </Dialog>
@@ -562,14 +567,14 @@ function RenameDialog() {
     close();
   };
   return (
-    <Dialog open={!!renaming()} onClose={close} title={t("channels.rename")} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("common.save")} variant="primary" onPress={apply} /></>}>
+    <Dialog open={!!renaming()} onClose={close} title={t("channels.rename_title")} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("common.save")} variant="primary" onPress={apply} /></>}>
       <Field label={t("common.name")}><TextField label={t("common.name")} placeholder={host(renaming()?.base_url ?? "")} value={now()} onChange={text.set} onSubmit={apply} /></Field>
     </Dialog>
   );
 }
 /** 菜单打开的两个对话框，列表和详情都用。 */
 export const ListDialogs = () => <><PlaceDialog /><RenameDialog /></>;
-function Batch() {
+export function Batch() {
   /** 打开时勾着的。 */
   const ids = signal<number[]>([]);
   const open = signal<"settings" | "alias" | null>(null);
@@ -594,13 +599,13 @@ function Batch() {
   );
 }
 
-export function ChannelList() {
+/** 列表和站点详情共用的键盘：焦点在里面时 alt 加方向键挪动，挪出画面就跟着滚。ids 是筛选后还看得见的，筛掉了、删掉了的不再算选中。 */
+export function createKeys(rows: () => string[], ids: () => number[]) {
   let list: ListRef | undefined;
   const within = signal(false);
   const seen = signal({ first: 0, last: 0 });
-  // 筛掉了、删掉了的不再算选中。
   effect(() => {
-    const now = new Set(visible().map((one) => one.id));
+    const now = new Set(ids());
     if ([...picked()].some((id) => !now.has(id))) picked.set(new Set([...picked()].filter((id) => now.has(id))));
   });
   const shift = (go: (row: string) => void) => () => {
@@ -616,36 +621,35 @@ export function ChannelList() {
     if (!within()) return;
     return keymap.bind({ "alt+up": shift((row) => step(row, -1)), "alt+down": shift((row) => step(row, 1)), "alt+home": jump(() => 1), "alt+end": jump(() => order().length) }, { repeat: true, when: "notEditing" });
   });
+  return {
+    area: { onFocusIn: () => within.set(true), onFocusOut: () => within.set(false) },
+    list: {
+      ref: (ref: ListRef) => { list = ref; },
+      onViewableItemsChange: ({ viewableItems }: { viewableItems: { index: number }[] }) => { if (viewableItems.length) seen.set({ first: viewableItems[0].index, last: viewableItems.at(-1)!.index }); },
+    },
+    top: () => list?.scrollToIndex({ index: 0, animated: false }),
+  };
+}
+export function ChannelList() {
+  picked.set(new Set());
+  const keys = createKeys(rows, () => visible().map((one) => one.id));
   return (
     <>
       <Tabs />
       <Filters />
-      <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card" onFocusIn={() => within.set(true)} onFocusOut={() => within.set(false)}>
+      <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card" {...keys.area}>
         <If when={shown().length} else={
           <If when={filtered()} else={<Empty icon="channels" title={t("channels.empty")} text={t("channels.empty_hint")}><Button text={t("channels.add")} icon="plus" variant="primary" onPress={() => go("channels", "new")} /></Empty>}>
             <Empty title={t("channels.no_match")}><Button text={t("common.clear_filters")} onPress={clear} /></Empty>
           </If>
         }>
           <Head />
-          <Rows ref={(ref: ListRef) => (list = ref)} each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 96 : 52} accessibilityLabel={t("common.channel")} class="min-h-0 flex-1" contentClass={picked().size ? "pb-18" : ""}
-            onViewableItemsChange={({ viewableItems }) => { if (viewableItems.length) seen.set({ first: viewableItems[0].index, last: viewableItems.at(-1)!.index }); }}>
+          <Rows {...keys.list} each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 96 : 52} accessibilityLabel={t("common.channel")} class="min-h-0 flex-1" contentClass={picked().size ? "pb-18" : ""}>
             {(row) => <Row row={row()} />}
           </Rows>
         </If>
         <Batch />
       </View>
     </>
-  );
-}
-/** 一个站点的全部分组。 */
-export function SiteGroups(props: { site: Site }) {
-  return (
-    <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
-      <If when={groupsIn(props.site.id).length} else={<Empty icon="channels" title={t("channels.no_groups")} />}>
-        <Head />
-        <Rows each={groupsIn(props.site.id).map((one) => `g${one.id}`)} keyExtractor={(row) => row} estimatedItemSize={cards() ? 72 : 44} accessibilityLabel={t("channels.site_group")} class="min-h-0 flex-1" contentClass={picked().size ? "pb-18" : ""}>{(row) => <Row row={row()} />}</Rows>
-      </If>
-      <Batch />
-    </View>
   );
 }

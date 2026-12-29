@@ -6,7 +6,8 @@ import { Brand, Brands, Button, complain, CopyButton, Empty, Icon, IconButton, L
 import { Add, AddOverlays } from "./channels/Add";
 import { brandsOf, host, siteBrand } from "./channels/cells";
 import { Detail } from "./channels/Detail";
-import { channelMenu, ChannelList, flip, flipSite, ListDialogs, SiteGroups, siteMenu, testSite } from "./channels/List";
+import { Groups } from "./channels/Groups";
+import { channelMenu, ChannelList, flip, flipSite, ListDialogs, siteMenu, testSite } from "./channels/List";
 import { sync } from "./channels/Site";
 import { busy, find, groupOf, groupsIn, hear, load, loadPrints, loadToday, nameOf, phase, place, problem, sites } from "./channels/state";
 import { keyOf, test, testable, testing } from "./channels/test";
@@ -88,7 +89,7 @@ export function Channels() {
     <If when={phase() === "ready"} else={<If when={phase() === "failed"} else={<Empty icon="spin" title={t("channels.loading")} />}><Empty icon="warn" title={t("channels.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { phase.set("loading"); load().catch(complain); }} /></Empty></If>}>
       <If when={place().at === "list"}><ChannelList /></If>
       <If when={place().at === "new"}><Add /></If>
-      <If when={site()}>{(site) => <SiteGroups site={site()} />}</If>
+      <If when={site()}>{(site) => <Each of={[site().id]} key={(id) => id}>{() => <Groups site={site()} />}</Each>}</If>
       <If when={(place().at === "one" || place().at === "add") && !site()}>
         <If when={one()} else={<Empty icon="channels" title={t("channels.missing")}><Button text={t("channels.see_all")} onPress={() => go("channels")} /></Empty>}>
           {(channel) => <If when={place().at === "add"} else={<Each of={[channel().id]} key={(id) => id}>{() => <Detail channel={channel()} />}</Each>}><Add target={channel()} /></If>}

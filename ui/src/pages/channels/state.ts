@@ -237,6 +237,14 @@ export function arrange(ids: readonly number[], text: string, orders: Orders = n
   const set = { upstream: all().map((one) => one.id), ...Object.fromEntries(had.map((one) => [pointer("site", String(one.id), "order"), orders.get(one.id)])) };
   void commit(set, text, () => show(old, before), undoable ? () => arrange(old, t("common.undone"), before, false) : undefined);
 }
+/** 改成倍率低的先用，新的先后由网关排。撤销时旧的先后和排法一起写回。 */
+export async function byRatio(site: Site) {
+  const old = all().map((one) => one.id);
+  const back: Orders = new Map([[site.id, site.order]]);
+  patchSite(site.id, { order: "ratio" });
+  const done = await commit({ [pointer("site", String(site.id), "order")]: "ratio" }, t("channels.order_ratio_done"), () => patchSite(site.id, { order: back.get(site.id)! }), () => arrange(old, t("common.undone"), back, false));
+  if (done) await load();
+}
 /** 改站点的名字或开关。名字写 null 是恢复成主机名。 */
 export async function saveSite<K extends "name" | "enabled">(site: Site, name: K, value: Site[K] | null, text: string, undoable = true) {
   const old = (allSites().find((one) => one.id === site.id) ?? site)[name];
