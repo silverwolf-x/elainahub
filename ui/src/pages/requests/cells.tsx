@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { type JSX, View, windowSize } from "nsh";
 import { inputOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, Pill, type PillSpec, protocolPill, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
+import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
 import { type Kind, open, opened, query, toggle } from "./state";
 
 export function speedOf(row: Row) {
@@ -20,8 +20,6 @@ export const transportOf = (row: Row): Transport => (row.upstream_ws ? "ws" : ro
 export const protocolName = (id: Row["protocol"]) => protocolPill(id).text.split(" ")[0];
 /** 换成了哪种接口，跟在箭头后面，写最短的。 */
 const protocolShort = (id: Row["protocol"]) => ({ chat: "Chat", responses: "Resp", messages: "Msg", gemini: "Gem" })[id];
-const FAMILY: [RegExp, string][] = [[/claude/, "anthropic"], [/gpt|^o\d|codex/, "openai"], [/gemini/, "gemini"], [/deepseek/, "deepseek"], [/kimi|moonshot/, "kimi"], [/glm|zhipu/, "zhipu"], [/qwen/, "qwen"], [/grok/, "xai"], [/minimax/, "minimax"], [/doubao/, "doubao"]];
-export const brandOf = (model: string) => FAMILY.find(([test]) => test.test(model.toLowerCase()))?.[1] ?? model;
 export const RESULT: Record<Row["result"], { text: string; icon: IconName; tone: Tone }> = {
   ok: { get text() { return t("requests.ok"); }, icon: "ok", tone: "green" }, error: { get text() { return t("requests.failed"); }, icon: "bad", tone: "red" }, canceled: { get text() { return t("requests.canceled"); }, icon: "cancel", tone: "yellow" },
   empty: { get text() { return t("requests.empty_reply"); }, icon: "warn", tone: "yellow" }, incomplete: { get text() { return t("requests.incomplete"); }, icon: "warn", tone: "yellow" },
@@ -132,7 +130,7 @@ export const columns: Column<Row>[] = [
   { key: "channel", get title() { return t("common.channel"); }, get width() { return tight() ? T.wide(108, 104) : T.wide(108, 104); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
   { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(160, 158) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
-    cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label strong text={row().model} /></View>,
+    cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
       // “请求的 → 实际的”比模型列缩进后的位置长，这一种不缩进。
       <View class={`w-full min-w-0 flex-row items-center gap-2 overflow-hidden ${tierOf(row())?.text.includes("→") ? "" : "pl-6.5"}`}>
@@ -174,7 +172,7 @@ export const columns: Column<Row>[] = [
 export function card(row: () => Row) {
   return (
     <View class="gap-1">
-      <View class="h-5 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label text={row().model} strong grow /><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Money row={row()} /></View>
+      <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Money row={row()} /></View>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={1} value={row().duration_ms} /></View>
       <If when={row().error} else={
         <If when={used(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-x-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} />}</If>

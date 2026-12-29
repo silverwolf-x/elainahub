@@ -4,7 +4,7 @@ import { FAILURES } from "../../shell/routes";
 import { Jump } from "../../shell/Jump";
 import { type Account, type Balance, type Channel, type HiddenCheck, type QuotaWindow, say } from "../../api";
 import * as T from "../../text";
-import { Dots, Icon, type IconName, Label, Mini, tip, type Tone } from "../../ui";
+import { Dots, Icon, type IconName, isBrand, Label, Mini, modelBrands, tip, type Tone } from "../../ui";
 import { type Print, prints } from "./state";
 import { runOf, testing, VERDICT } from "./test";
 
@@ -14,10 +14,14 @@ export const STRATEGY = [
   { value: "most_left" as const, get text() { return t("common.most_left"); }, get help() { return t("channels.most_left_help"); } },
   { value: "least_busy" as const, get text() { return t("common.least_busy"); }, get help() { return t("channels.idle_help"); } },
 ];
-const BRAND: Record<string, string> = { codex: "openai", moonshot: "kimi", other: "" };
-export const brandOf = (channel: Channel) => {
-  const id = channel.preset || channel.discovery.vendor;
-  return (BRAND[id] ?? id) || channel.name;
+const BRAND: Record<string, string> = { codex: "openai", moonshot: "kimi" };
+/** 预设的图标。 */
+export const presetBrand = (id: string) => BRAND[id] ?? id;
+/** 渠道的图标：先看选的预设，没有预设看模型是哪几家的，再看检测出的厂商，都认不出就是站点。 */
+export const brandsOf = (channel: Channel) => {
+  const found = channel.preset ? [presetBrand(channel.preset)] : modelBrands(channel.discovery.models);
+  const vendor = presetBrand(channel.discovery.vendor);
+  return found.length ? found : [isBrand(vendor) ? vendor : "site"];
 };
 export const host = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 export const protocolsOf = (channel: Channel) => channel.discovery.endpoints.filter((one) => one.status === "yes").map((one) => one.protocol);

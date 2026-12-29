@@ -2,8 +2,8 @@ import { t } from "nsh/i18n";
 import { computed, Scroll, Text, View } from "nsh";
 import * as T from "../../text";
 import { go } from "../../shell/routes";
-import { Brand, Button, Card, Empty, Label, Mini, PressArea, tip } from "../../ui";
-import { brandOf, gaugeOf, Level, usable, windowName, windowsOf, windowTone } from "../channels/cells";
+import { Brands, Button, Card, Empty, Label, Mini, PressArea, tip } from "../../ui";
+import { brandsOf, gaugeOf, Level, usable, windowName, windowsOf, windowTone } from "../channels/cells";
 import { channels } from "../channels/state";
 
 /** 一行一个渠道，用得最多的在前。算法和渠道页一样：各账号已用的平均。 */
@@ -21,7 +21,7 @@ export function Quota() {
             {(one) => (
               <PressArea accessibilityLabel={one().channel.name} onPress={() => go("channels", String(one().id))} class="w-full flex-row items-center gap-3 border-b border-line px-4 py-2 hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
                 <View class="min-w-0 flex-1 gap-0.5">
-                  <View class="flex-row items-center gap-2"><Brand name={brandOf(one().channel)} size="sm" /><Label strong text={one().channel.name} tip={one().channel.name} /></View>
+                  <View class="flex-row items-center gap-2"><Brands names={brandsOf(one().channel)} size="sm" /><Label strong text={one().channel.name} tip={one().channel.name} /></View>
                   <View class="h-4 flex-row items-center gap-2 pl-7">
                     <Mini icon="account" text={`${usable(one().channel.accounts).length}/${one().channel.accounts.length}`} tip={t("channels.accounts_of", { usable: usable(one().channel.accounts).length, total: one().channel.accounts.length })} />
                     <If when={one().channel.accounts.length === 1}><Label size="xs" tone="muted" text={T.accountName(one().channel.accounts[0])} /></If>

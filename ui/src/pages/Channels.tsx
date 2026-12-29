@@ -2,9 +2,9 @@ import { t } from "nsh/i18n";
 import { cleanup, Text, View, windowSize } from "nsh";
 import { listen } from "../api";
 import { go, toRequests } from "../shell/routes";
-import { Brand, Button, complain, CopyButton, Empty, Icon, IconButton, Label, MoreMenu, PressArea, Switch } from "../ui";
+import { Brands, Button, complain, CopyButton, Empty, Icon, IconButton, Label, MoreMenu, PressArea, Switch } from "../ui";
 import { Add, AddOverlays } from "./channels/Add";
-import { brandOf, host } from "./channels/cells";
+import { brandsOf, host } from "./channels/cells";
 import { Detail } from "./channels/Detail";
 import { channelMenu, ChannelList, flip, PlaceDialog } from "./channels/List";
 import { find, hear, load, loadPrints, loadToday, phase, place, problem } from "./channels/state";
@@ -25,7 +25,7 @@ export function ChannelsTitle() {
       <If when={one()} else={heading(place().at === "new" ? t("channels.add") : t("channels.missing"))}>
         {(channel) => (
           <>
-            <Brand name={brandOf(channel())} />
+            <Brands names={brandsOf(channel())} />
             <If when={place().at === "add"} else={<>{heading(channel().name)}<If when={narrow() ? "" : host(channel().base_url)}>{(url) => <><View class="min-w-0 max-w-80 shrink"><Label size="xs" tone="muted" text={url()} tip={url()} /></View><CopyButton label={t("channels.copy_url")} text={channel().base_url} /></>}</If></>}>
               <If when={!narrow()}><PressArea role="link" accessibilityLabel={channel().name} onPress={() => go("channels", String(channel().id))} class="min-w-0 shrink rounded-sm hover:opacity-70 active:opacity-50 focus-visible:outline-2 focus-visible:outline-ring"><Label tone="muted" text={channel().name} /></PressArea>{step()}</If>
               {heading(t("channels.add_account"))}

@@ -5,9 +5,10 @@ import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, Button, Card, Dialog, Field, Label, Page, PressArea, Protocols, Segmented, Select, StateMark, TextField, toast } from "../../ui";
 import { RING, WASH } from "../../ui/tokens";
+import { presetBrand } from "./cells";
 import { follow, fromSettings, LoginDialog, loginTo } from "./Login";
 import { parsePaste, withScheme } from "./paste";
-import { choosing, SiteGroups, SiteHome } from "./Site";
+import { choosing, SiteHome, SiteKeys } from "./Site";
 import { busy, discard, load, place, presets, run } from "./state";
 
 const narrow = () => windowSize().width < 760;
@@ -26,8 +27,6 @@ const look = signal<{ url: string; found?: Discovery; wrong?: string } | null>(n
 
 /** 能用订阅账号登录的两家，放在最前面。 */
 const LOGIN = ["codex", "anthropic"];
-const BRAND: Record<string, string> = { codex: "openai", moonshot: "kimi" };
-const brandOf = (id: string) => BRAND[id] ?? id;
 
 /** 图标在上、名字在下的方块。wide 占一整行，字在右边。 */
 function Tile(props: { id: string; name: string; note?: string; wide?: boolean }) {
@@ -35,7 +34,7 @@ function Tile(props: { id: string; name: string; note?: string; wide?: boolean }
   return (
     <PressArea accessibilityLabel={props.name} selected={on()} onPress={() => { keys.set(""); way.set("login"); go("channels", "new", props.id); }}
       class={`rounded-lg border ${props.wide ? "h-14 w-full flex-row items-center gap-3 px-3" : `h-20 items-center justify-center gap-1.5 ${narrow() ? "w-[31.5%]" : "w-29"}`} ${on() ? "border-brand bg-brand-soft" : "border-border bg-card hover:border-edge hover:bg-accent active:bg-muted"} ${WASH} ${RING}`}>
-      <Brand name={brandOf(props.id)} title={props.name} size="lg" />
+      <Brand name={presetBrand(props.id)} title={props.name} size="lg" />
       <View class={props.wide ? "min-w-0 flex-1" : "max-w-full px-1"}><Label strong text={props.name} /><If when={props.note}><Label size="xs" tone="muted" text={props.note ?? ""} /></If></View>
     </PressArea>
   );
@@ -154,7 +153,7 @@ function Official(props: { preset: Preset; target?: Channel }) {
     <Card>
       <If when={props.preset.id}>
         <View class="flex-row items-center gap-3">
-          <Brand name={brandOf(props.preset.id)} title={props.preset.name} size="lg" />
+          <Brand name={presetBrand(props.preset.id)} title={props.preset.name} size="lg" />
           <View class="min-w-0 flex-1"><Label strong size="base" text={props.preset.name} /><Label size="xs" tone="muted" text={oauth() ? t("channels.subscription", { name: who() }) : props.preset.base_url} /></View>
         </View>
       </If>
@@ -193,7 +192,7 @@ export function Add(props: { target?: Channel }) {
   const owner = (): Preset => presets().find((one) => one.id === props.target?.preset) ?? { id: "", name: "", base_url: "", allow_private: false, logins: ["api_key"] };
   return (
     <If when={!props.target} else={<Page class="pb-6"><View class="w-full max-w-200"><Official preset={owner()} target={props.target} /></View></Page>}>
-      <If when={!(preset() === "site" && choosing())} else={<SiteGroups />}>
+      <If when={!(preset() === "site" && choosing())} else={<SiteKeys />}>
         <Page class={`pb-6 ${narrow() ? "" : "flex-row items-start gap-6"}`}>
           <If when={!narrow() || !preset()}><Shelves /></If>
           <If when={!narrow() || preset()}>

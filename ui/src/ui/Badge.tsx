@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { Text, View } from "nsh";
+import { computed, Text, View } from "nsh";
 import { Button as Base, Toggle } from "nsh/base";
 import { BRANDS } from "./brands";
 import { BrandMark, type BrandName, Icon, type IconName } from "./Icon";
@@ -107,13 +107,26 @@ const TILE = {
 /** 不是哪家公司的两种渠道。 */
 const GLYPH = new Map<string, IconName>([["site", "site"], ["custom", "address"]]);
 
-/** 品牌方块。认不出的用名字的第一个字，中转站和自定义渠道画图标。 */
-export function Brand(props: { name: string; title?: string; size?: keyof typeof TILE }) {
+export const isBrand = (name: string): name is BrandName => Object.hasOwn(BRANDS, name);
+export const brandTitle = (name: string) => (isBrand(name) ? BRANDS[name].title : name === "site" ? t("ui.site") : name);
+
+const FAMILY: [RegExp, BrandName][] = [[/claude/, "anthropic"], [/gpt|^o\d|codex/, "openai"], [/gemini/, "gemini"], [/deepseek/, "deepseek"], [/kimi|moonshot/, "kimi"], [/glm|zhipu/, "zhipu"], [/qwen/, "qwen"], [/grok/, "xai"], [/minimax/, "minimax"], [/doubao/, "doubao"]];
+/** 模型是哪家的，认不出就原样还回来。 */
+export const modelBrand = (model: string): string => { const name = model.toLowerCase(); return FAMILY.find(([test]) => test.test(name))?.[1] ?? model; };
+/** 这些模型是哪几家的，模型多的在前，认不出的不算。O(模型数)。 */
+export function modelBrands(models: string[]) {
+  const count = new Map<string, number>();
+  for (const name of models.map(modelBrand)) if (isBrand(name)) count.set(name, (count.get(name) ?? 0) + 1);
+  return [...count].sort((a, b) => b[1] - a[1]).map(([name]) => name);
+}
+
+/** 品牌方块。认不出的用名字的第一个字，中转站和自定义渠道画图标。plain 是外面已经写了名字，自己不再说。 */
+export function Brand(props: { name: string; title?: string; size?: keyof typeof TILE; plain?: boolean }) {
   const size = () => TILE[props.size ?? "md"];
-  const known = () => (Object.hasOwn(BRANDS, props.name) ? (props.name as BrandName) : undefined);
-  const label = () => props.title ?? (known() ? BRANDS[known()!].title : props.name === "site" ? t("ui.site") : props.name);
+  const known = () => (isBrand(props.name) ? props.name : undefined);
+  const label = () => props.title ?? brandTitle(props.name);
   return (
-    <View role="image" accessibilityLabel={label()} tooltip={tip(label())} class={`shrink-0 items-center justify-center border border-border bg-card ${size().box}`}>
+    <View role={props.plain ? undefined : "image"} accessibilityLabel={props.plain ? undefined : label()} tooltip={tip(props.plain ? undefined : label())} class={`shrink-0 items-center justify-center border border-border bg-card ${size().box}`}>
       <If when={known()} else={
         <If when={GLYPH.get(props.name)} else={<Text class={`font-semibold text-muted-foreground ${size().text}`}>{(label() || "?").slice(0, 1)}</Text>}>
           {(name) => <Icon name={name()} size={size().icon} tone="muted" />}
@@ -122,6 +135,20 @@ export function Brand(props: { name: string; title?: string; size?: keyof typeof
         {(name) => <BrandMark name={name()} class={size().mark} />}
       </If>
     </View>
+  );
+}
+
+/** 可能混着几家的图标：最多并排两个，其余写 +N，悬停和读屏有全部名字。 */
+export function Brands(props: { names: string[]; size?: "sm" | "md" }) {
+  const names = computed(() => props.names);
+  const all = () => names().map(brandTitle).join(", ");
+  return (
+    <If when={names().length > 1} else={<Brand name={names()[0] ?? "site"} size={props.size} />}>
+      <View role="image" accessibilityLabel={all()} tooltip={tip(all())} class="shrink-0 flex-row items-center gap-0.5">
+        <Each of={names().slice(0, 2)} key={(name) => name}>{(name) => <Brand plain name={name()} size={props.size} />}</Each>
+        <If when={names().length > 2}><Text class="text-xs tabular-nums text-muted-foreground">{`+${names().length - 2}`}</Text></If>
+      </View>
+    </If>
   );
 }
 

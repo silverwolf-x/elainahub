@@ -3,10 +3,10 @@ import { computed, signal, Text, View, windowSize } from "nsh";
 import { paceOf, type Protocol } from "../../api";
 import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Brand, Card, type Column, DataTable, Empty, SearchField, Segmented, toast, type Tone } from "../../ui";
-import { brandOf as channelBrand } from "../channels/cells";
+import { Amount, Brands, Card, type Column, DataTable, Empty, modelBrand, SearchField, Segmented, toast, type Tone } from "../../ui";
+import { brandsOf } from "../channels/cells";
 import { accountById, byId } from "../channels/state";
-import { brandOf, protocolName } from "../requests/cells";
+import { protocolName } from "../requests/cells";
 import { colorOf } from "./Chart";
 import { cacheOf, dim, DIMS, firstOf, type Group, groups, okRate, range, tokensOf, totals } from "./data";
 
@@ -24,9 +24,9 @@ function title(row: Group) {
   return row.id || t("board.unnamed");
 }
 const mark = (row: Group) => {
-  if (dim() === "model") return brandOf(row.id);
+  if (dim() === "model") return [modelBrand(row.id)];
   const channel = dim() === "channel" ? byId().get(Number(row.id)) : dim() === "account" ? accountById().get(Number(row.id))?.channel : undefined;
-  return channel && channelBrand(channel);
+  return channel && brandsOf(channel);
 };
 /** 没有名字的一行筛不出来，说一声，不带着空条件跳过去。 */
 const see = (row: Group, more: Record<string, string> = {}) => { if (row.id) toRequests({ range: range(), [dim()]: row.id, ...more }); else toast(t("board.no_filter")); };
@@ -36,7 +36,7 @@ const toned = (value: (row: Group) => number | null, level: (value: number) => T
 function Name(props: { row: Group }) {
   return (
     <View class="min-w-0 max-w-full flex-row items-center gap-2">
-      <If when={mark(props.row)}>{(name) => <Brand name={name()} size="sm" />}</If>
+      <If when={mark(props.row)}>{(names) => <Brands names={names()} size="sm" />}</If>
       <Text class="truncate min-w-0 shrink text-sm font-semibold text-card-foreground">{title(props.row)}</Text>
     </View>
   );

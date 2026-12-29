@@ -4,10 +4,10 @@ import { type Channel, rediscover } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Brand, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, move, moveTo, PressArea, Protocols, protocolsWidth, SearchField, Select, share, Switch, TextField, textWidth, toast } from "../../ui";
+import { Brands, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, move, moveTo, PressArea, Protocols, protocolsWidth, SearchField, Select, share, Switch, TextField, textWidth, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
-import { brandOf, Fleet, Gauge, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, Recent, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
+import { brandsOf, Fleet, Gauge, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, Recent, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
 import { accountById, arrange, busy, byId, channels, load, prints, recentOf, removeChannels, run, save, today } from "./state";
 import { counted } from "./submit";
 import { keyOf, test, testable, testAll, testing } from "./test";
@@ -47,7 +47,7 @@ const clear = () => { tab.set("all"); query.set(""); face.set(null); };
 
 // ---- 按内容算的列宽。computed 一建就算，要放在 shown 后面
 /** 名称列：最长的名称或地址那一行（带小标记），加品牌方块。 */
-const nameWidth = computed(() => Math.min(320, Math.max(160, ...shown().map((one) => 26 + Math.max(textWidth(one.name) + 20, textWidth(host(one.base_url) || t("channels.official_url")) + marksOf(one).reduce((sum, mark) => sum + 26 + textWidth(mark.text), 0))))));
+const nameWidth = computed(() => Math.min(320, Math.max(160, ...shown().map((one) => (one.preset ? 26 : 50) + Math.max(textWidth(one.name) + 20, textWidth(host(one.base_url) || t("channels.official_url")) + marksOf(one).reduce((sum, mark) => sum + 26 + textWidth(mark.text), 0))))));
 /** 接口列：药丸最多的那个渠道；最少放得下表头和账号行的状态。 */
 const apiWidth = computed(() => Math.max(textWidth(t("common.api")) + 7, ...shown().flatMap((one) => [protocolsWidth(protocolsOf(one), one.websocket, span().short), ...one.accounts.map((account) => 18 + textWidth(stateText(account) ?? ""))])));
 const nameCell = () => share(nameWidth(), 1, 1);
@@ -147,7 +147,7 @@ function ChannelRow(props: { id: number }) {
         <View class={`h-13 ${ROW} ${FOCUS} ${paint(props.id)}`} style={{ gap: span().space }}>
           {box()}{grip()}
           <Text class="w-5 text-right text-xs tabular-nums text-muted-foreground">{at()}</Text>
-          <View class={`flex-row items-center gap-2 ${one().enabled ? "" : "opacity-50"}`} style={nameCell()}><Brand name={brandOf(one())} /><View class="min-w-0 flex-1 gap-0.5">{title()}<Notes channel={one()} /></View></View>
+          <View class={`flex-row items-center gap-2 ${one().enabled ? "" : "opacity-50"}`} style={nameCell()}><Brands names={brandsOf(one())} /><View class="min-w-0 flex-1 gap-0.5">{title()}<Notes channel={one()} /></View></View>
           <View style={share(apiWidth())}><Protocols compact={span().short} ws={one().websocket} list={protocolsOf(one())} /></View>
           <View style={share(span().accounts)}><If when={one().accounts.length}><Accounts channel={one()} /></If></View>
           <If when={labels().length}><View class="flex-row" style={{ ...share(gauges(), 0), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <View style={share(span().gauge, 0)}><Gauge accounts={one().accounts} label={label()} /></View>}</Each></View></If>
@@ -159,7 +159,7 @@ function ChannelRow(props: { id: number }) {
       }>
         <View class={`gap-2 border-b border-line py-3 pl-3 pr-3 ${FOCUS} ${paint(props.id)}`}>
           <View class="flex-row items-center gap-2">
-            {box()}{grip()}<Brand name={brandOf(one())} />
+            {box()}{grip()}<Brands names={brandsOf(one())} />
             <View class={`min-w-0 flex-1 gap-0.5 ${one().enabled ? "" : "opacity-50"}`}>{title()}<Notes channel={one()} /></View>
             <Tools channel={one()} />
           </View>

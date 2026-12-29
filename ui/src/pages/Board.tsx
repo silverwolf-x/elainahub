@@ -6,12 +6,12 @@ import { Jump } from "../shell/Jump";
 import { FAILURES, go, toRequests } from "../shell/routes";
 import { RANGES } from "../span";
 import * as T from "../text";
-import { Brand, Button, Card, Empty, Icon, IconButton, Label, Mini, Page, PressArea, Segmented, statColumns, type StatItem, Stats } from "../ui";
+import { Brands, Button, Card, Empty, Icon, IconButton, Label, Mini, Page, PressArea, Segmented, statColumns, type StatItem, Stats } from "../ui";
 import { Heat, Legend, Trend } from "./board/Chart";
 import { type Bucket, buckets, cacheOf, days, dim, firstOf, forget, load, metric, METRICS, okRate, phase, previous, problem, range, tokensOf, totals } from "./board/data";
 import { Quota } from "./board/Quota";
 import { Rank } from "./board/Rank";
-import { brandOf, troubled } from "./channels/cells";
+import { brandsOf, troubled } from "./channels/cells";
 import { channels, follow, load as loadChannels, loadPrints } from "./channels/state";
 import { PluginViews } from "./plugins/Views";
 
@@ -72,7 +72,7 @@ function Todo() {
         <Each of={list().slice(0, room())} key={(one) => one.id}>
           {(one) => (
             <PressArea accessibilityLabel={`${one().channel.name} ${one().mark.text}`} onPress={() => go("channels", String(one().id))} class="h-7 flex-row items-center gap-1.5 rounded-full border border-border bg-card pl-1.5 pr-2.5 hover:border-edge hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
-              <Brand name={brandOf(one().channel)} size="sm" /><View class="max-w-36"><Label size="xs" text={one().channel.name} /></View><Mini icon={one().mark.icon} tone={one().mark.tone} text={one().mark.text} tip={one().mark.tip} />
+              <Brands names={brandsOf(one().channel)} size="sm" /><View class="max-w-36"><Label size="xs" text={one().channel.name} /></View><Mini icon={one().mark.icon} tone={one().mark.tone} text={one().mark.text} tip={one().mark.tip} />
             </PressArea>
           )}
         </Each>
