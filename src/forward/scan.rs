@@ -177,6 +177,8 @@ enum Slot {
     UserId,
     Role,
     Metadata,
+    /// `previous_response_id`，只记有没有。
+    Previous,
     /// 装着强度的对象。
     Reasoning,
     Generation,
@@ -194,6 +196,7 @@ impl Slot {
             // 有的上游认字段名不分大小写。
             (Slot::Root, key) if key.eq_ignore_ascii_case(b"model") => Slot::Model,
             (Slot::Root, b"stream") => Slot::Stream,
+            (Slot::Root, b"previous_response_id") => Slot::Previous,
             (Slot::Root, b"reasoning_effort") => Slot::Effort,
             // Anthropic 的快速模式写在 `speed` 里。
             (Slot::Root, b"service_tier" | b"speed") => Slot::Tier,
@@ -269,6 +272,8 @@ pub struct Scan {
     ignore_model: bool,
     model: Option<(String, Range<usize>)>,
     stream: bool,
+    /// 正文续接上一次回复。
+    continues: bool,
     effort: Option<Box<str>>,
     tier: Option<Box<str>>,
     top_p: Option<f64>,
@@ -319,6 +324,11 @@ impl Scan {
 
     pub fn stream(&self) -> bool {
         self.stream
+    }
+
+    /// 最外层有不是 `null` 的 `previous_response_id`。
+    pub fn continues(&self) -> bool {
+        self.continues
     }
 
     /// 出错表示这个请求不能转发，返回给人看的原因。JSON 有别的毛病时静静停下，交给上游去说。
@@ -430,6 +440,7 @@ impl Scan {
 
     fn open(&mut self, object: bool) -> Result<(), &'static str> {
         self.model_is_text()?;
+        self.continues |= self.slot == Slot::Previous;
         if self.slot == Slot::Message {
             self.trigger = false;
         }
@@ -517,6 +528,7 @@ impl Scan {
                 let name = self.decoded().ok_or("attempt.model_bad_text")?;
                 self.model = Some((name, self.start..end));
             }
+            Slot::Previous => self.continues = true,
             Slot::Effort => self.effort = self.decoded().map(String::into_boxed_str),
             // 两个都写时，要了快速的算数。
             Slot::Tier if self.tier.as_deref() != Some("fast") => self.tier = self.decoded().map(String::into_boxed_str),
@@ -550,6 +562,7 @@ impl Scan {
         self.model_is_text()?;
         match self.slot {
             Slot::Stream => self.stream = self.text == b"true",
+            Slot::Previous => self.continues = self.text != b"null",
             Slot::TopP => self.top_p = std::str::from_utf8(&self.text).ok().and_then(|t| t.parse().ok()),
             _ => {}
         }
@@ -672,6 +685,48 @@ pub fn without_encrypted_reasoning(body: &[u8]) -> Option<Vec<u8>> {
     }
     let start = input.as_ptr() as usize - body.as_ptr() as usize;
     Some([&body[..=start], &kept.join(&b","[..]), &body[start + input.len() - 1..]].concat())
+}
+
+/// 去掉 Messages 请求里历史回复的 thinking 块，其余字节不动。没有可去的返回 `None`。只剩思考的回复整条去掉。
+/// 最后一条回复调了工具时，开着思考就要求它带 thinking 块，这时把顶层的 `thinking` 改成关闭。时间 O(正文)。
+pub fn without_thinking(body: &[u8]) -> Option<Vec<u8>> {
+    let messages = member(body, "messages")?;
+    let (mut kept, mut changed, mut tools) = (Vec::new(), false, false);
+    let is = |block: &[u8], kind: &[u8]| member(block, "type").is_some_and(|found| found == kind);
+    for message in items(messages) {
+        let reply = member(message, "role").is_some_and(|role| role == b"\"assistant\"");
+        let Some(content) = member(message, "content").filter(|_| reply) else {
+            kept.push(message.to_vec());
+            continue;
+        };
+        let blocks = items(content);
+        let mut rest = blocks.clone();
+        rest.retain(|block| !is(block, b"\"thinking\"") && !is(block, b"\"redacted_thinking\""));
+        tools = rest.iter().any(|block| is(block, b"\"tool_use\""));
+        if rest.len() == blocks.len() {
+            kept.push(message.to_vec());
+            continue;
+        }
+        changed = true;
+        if !rest.is_empty() {
+            kept.push(replaced(message, content, &[&b"["[..], &rest.join(&b","[..]), b"]"].concat()));
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let out = replaced(body, messages, &[&b"["[..], &kept.join(&b","[..]), b"]"].concat());
+    let thinking = member(&out, "thinking").filter(|_| tools);
+    Some(match thinking {
+        Some(old) => replaced(&out, old, br#"{"type":"disabled"}"#),
+        None => out,
+    })
+}
+
+/// 把 `outer` 里的一段 `old`（必须是它的切片）换成 `new`。
+fn replaced(outer: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let start = old.as_ptr() as usize - outer.as_ptr() as usize;
+    [&outer[..start], new, &outer[start + old.len()..]].concat()
 }
 
 /// 每个未转义的 `"key":` 之后值的起始下标。

@@ -32,7 +32,11 @@ const HANDSHAKE: Duration = Duration::from_secs(15);
 const SEND: Duration = Duration::from_secs(60);
 /// 上游限一条连接的寿命，提前关。
 const LIFETIME: Duration = Duration::from_secs(50 * 60);
-const IDLE_CLOSE: Duration = Duration::from_secs(5 * 60);
+/// 空闲的连接留多久。和 AxonHub 的默认值一样（`llm/transformer/openai/responses/websocket_executor.go` 的
+/// `defaultWebSocketIdleTTL`）：续接只认原来那条连接，关早了客户端就得重发全部内容。
+const IDLE_CLOSE: Duration = Duration::from_secs(50 * 60);
+/// 请求消息超过它就分片发，片与片之间能回 pong。
+const FRAGMENT: usize = 1024 * 1024;
 const MAX_IDLE: usize = 256;
 /// 握手退回 HTTP 后这么久不再试。
 const COOLDOWN: Duration = Duration::from_secs(30);
@@ -110,11 +114,16 @@ pub(crate) fn create(body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&all).ok()
 }
 
-/// 组一个客户端帧：不分片，必须掩码。
+/// 组一个不分片的客户端帧。
 fn frame(out: &mut BytesMut, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    part(out, true, opcode, payload)
+}
+
+/// 组一个客户端帧，必须掩码。`fin` 表示这是消息的最后一片。
+fn part(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8]) -> io::Result<()> {
     let mut mask = [0; 4];
     rand::fill(&mut mask).map_err(|_| io::Error::other("random"))?;
-    out.put_u8(0x80 | opcode);
+    out.put_u8(u8::from(fin) << 7 | opcode);
     match payload.len() {
         n @ 0..126 => out.put_u8(0x80 | n as u8),
         n @ 126..=0xffff => {
@@ -253,14 +262,45 @@ impl Decoder {
 pub(crate) struct Turn<T> {
     io: T,
     out: BytesMut,
+    /// 还没组帧的请求内容。
+    rest: Bytes,
+    /// 请求还没发完时上游已经说的话，下次读的时候先交出去。
+    heard: BytesMut,
     decoder: Decoder,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
-    pub(crate) fn new(io: T, message: &[u8]) -> io::Result<Turn<T>> {
-        let mut out = BytesMut::new();
-        frame(&mut out, TEXT, message)?;
-        Ok(Turn { io, out, decoder: Decoder::default() })
+    pub(crate) fn new(io: T, message: Bytes) -> io::Result<Turn<T>> {
+        let (out, heard) = (BytesMut::new(), BytesMut::new());
+        let mut turn = Turn { io, out, rest: message, heard, decoder: Decoder::default() };
+        turn.cut(TEXT)?;
+        Ok(turn)
+    }
+
+    /// 从请求里切下一片排进待发。时间 O(片)。
+    fn cut(&mut self, opcode: u8) -> io::Result<()> {
+        let now = self.rest.split_to(self.rest.len().min(FRAGMENT));
+        part(&mut self.out, self.rest.is_empty(), opcode, &now)
+    }
+
+    /// 不等待地收下已经到了的帧，ping 的回应排进待发。
+    fn poll_hear(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        let mut space = [0; READ];
+        loop {
+            let mut read = ReadBuf::new(&mut space);
+            match Pin::new(&mut self.io).poll_read(cx, &mut read) {
+                Poll::Pending => return Ok(()),
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(())) => {}
+            }
+            if read.filled().is_empty() {
+                return Err(io::Error::other("websocket: connection lost without a close frame"));
+            }
+            self.decoder.feed(read.filled(), &mut self.heard, &mut self.out)?;
+            if self.decoder.close.is_some() {
+                return Ok(());
+            }
+        }
     }
 
     /// 复用前看一眼：对端关了，或空闲时来了数据消息，返回 true。ping 的回应排进待发。
@@ -283,15 +323,28 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
 
     /// 把排着的帧发完。出错说明上游没收到完整的请求。
     async fn send(&mut self) -> io::Result<()> {
-        self.io.write_all(&self.out).await?;
-        self.out.clear();
-        self.io.flush().await
+        loop {
+            self.io.write_all(&self.out).await?;
+            self.out.clear();
+            self.io.flush().await?;
+            if self.rest.is_empty() {
+                return Ok(());
+            }
+            std::future::poll_fn(|cx| Poll::Ready(self.poll_hear(cx))).await?;
+            if self.decoder.close.is_some() {
+                // 关闭帧之后不能再发数据。上游没收到完整请求，`first` 会把关闭的原因交出去。
+                self.rest.clear();
+            } else {
+                self.cut(CONTINUATION)?;
+            }
+        }
     }
 
     /// 只有完整结束的连接能接着用。
     pub(crate) fn reusable(self) -> Option<T> {
         let d = &self.decoder;
-        (d.close.is_none() && !d.open && d.have == 0 && d.payload.is_none() && self.out.is_empty()).then_some(self.io)
+        let sent = self.out.is_empty() && self.rest.is_empty() && self.heard.is_empty();
+        (d.close.is_none() && !d.open && d.have == 0 && d.payload.is_none() && sent).then_some(self.io)
     }
 
     /// 写出排着的帧。写不动时留着下次写。
@@ -317,6 +370,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Body for Turn<T> {
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let this = self.get_mut();
+        if !this.heard.is_empty() {
+            return Poll::Ready(Some(Ok(Frame::data(this.heard.split().freeze()))));
+        }
         let mut space = [0; READ];
         loop {
             if let Err(e) = this.poll_send(cx) {
@@ -458,7 +514,7 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    pub(crate) fn new(pool: Arc<Pool<Socket>>, key: Option<Key>, conn: Conn<Socket>, message: &[u8]) -> io::Result<Live> {
+    pub(crate) fn new(pool: Arc<Pool<Socket>>, key: Option<Key>, conn: Conn<Socket>, message: Bytes) -> io::Result<Live> {
         let Conn { io, id, born } = conn;
         Ok(Live { turn: Some(Turn::new(io, message)?), pool, key, id, born, early: None, over: None })
     }
