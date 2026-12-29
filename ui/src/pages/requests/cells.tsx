@@ -56,7 +56,7 @@ export function Cached(props: { kind: "read" | "write"; text: string; note?: str
 /** 三格等宽，数字靠右，上下两行对齐。 */
 const Slot = (props: { children?: JSX.Element }) => <View class="h-5 min-w-0 flex-row items-center justify-end" style={{ flexGrow: 1, flexBasis: 0 }}>{props.children}</View>;
 /** 大数字：总输入和输出。 */
-const Total = (props: { icon: IconName; tip: string; value: number }) => <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-0.5"><Icon name={props.icon} size="sm" tone="muted" /><Amount kind="tokens" value={props.value} /></View>;
+const Total = (props: { icon: IconName; tip: string; value: number }) => <View accessibilityLabel={props.tip} tooltip={tip(props.tip)} class="shrink-0 flex-row items-center gap-0.5"><Icon name={props.icon} size="sm" tone="muted" /><Amount flush kind="tokens" value={props.value} /></View>;
 /** 六个数：左两格是输入组，右一格是输出组。上面总输入、命中率、输出，下面是各自的细分：缓存读、缓存写、推理。没有的那格空着。 */
 function Usage(props: { row: Row }) {
   const usage = () => props.row.usage;
@@ -64,7 +64,7 @@ function Usage(props: { row: Row }) {
   const received = () => !!(props.row.flying && props.row.bytes);
   const hitTip = () => `${t("common.cache_rate")}\n${t("requests.hit_note")}\n${T.bands("cache")}`;
   return (
-    <If when={used(props.row) || received()} else={<Label tone="faint" text="–" />}>
+    <If when={used(props.row) || received()} else={<View class="items-end"><View class="h-5 justify-center"><Label tone="faint" text="–" /></View><View class="h-5" /></View>}>
       <View class="w-full">
         <View class="flex-row">
           <Slot><If when={used(props.row)}><Total icon="input" tip={t("requests.input_note")} value={inputOf(usage())} /></If></Slot>
@@ -128,18 +128,18 @@ const channelOf = (row: Row) => row.channel || t("requests.no_channel");
 const tight = () => windowSize().width < 1440;
 /** 一格一个数字，靠右；相关的小数字在第二行。默认的列加起来 958 以内，窗口 1200 宽时不用横着滚，中英文都是。 */
 export const columns: Column<Row>[] = [
-  { key: "time", get title() { return t("requests.time"); }, get width() { return tight() ? 108 : T.wide(108, 116); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
+  { key: "time", get title() { return t("requests.time"); }, get width() { return tight() ? 102 : T.wide(108, 116); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
       <View class="flex-row items-center gap-1.5"><Status row={row()} /><Tries row={row()} /></View>
     ) },
-  { key: "session", get title() { return session() ? t("requests.turns") : t("requests.session"); }, width: 54, hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
+  { key: "session", get title() { return session() ? t("requests.turns") : t("requests.session"); }, get width() { return T.wide(48, 56); }, hint: (row) => (!row.session ? t("requests.no_session_id") : session() ? t("requests.back_all") : t("requests.this_session")),
     press: (row) => (row.session ? openSession(row.session) : open(row.id)),
     // 看一场对话时每行都是同一个编号，改写第几轮。
     cell: (row) => <If when={rounds().get(row().id)} else={<Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />}>{(at) => <Label text={String(at().n)} />}</If>,
     second: (row) => <If when={rounds().get(row().id)?.moved}><Icon name="warn" size="sm" tone="yellow" label={t("requests.moved")} /></If> },
-  { key: "channel", get title() { return t("common.channel"); }, get width() { return tight() ? 100 : T.wide(100, 96); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", get title() { return t("common.channel"); }, get width() { return tight() ? T.wide(108, 104) : T.wide(108, 104); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(144, 142) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
+  { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(160, 158) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
       // “请求的 → 实际的”比模型列缩进后的位置长，这一种不缩进。
@@ -153,7 +153,7 @@ export const columns: Column<Row>[] = [
         </If>
       </View>
     ) },
-  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, width: 60, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
+  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, width: 74, pills: (row) => (row.effort ? [effortPill(row.effort)] : []), cell: () => <Label tone="faint" text="–" />,
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     // 发给上游的强度不一样时才写。
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Label size="xs" tone="muted" text={`→ ${sent()}`} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
@@ -166,14 +166,14 @@ export const columns: Column<Row>[] = [
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
   { key: "key", get title() { return t("common.key"); }, width: 112, hidden: true, text: (row) => row.key || row.plugin || "–", press: (row) => (row.key ? toggle("key", row.key) : open(row.id)), hint: (row) => (row.key ? only("key", row.key, row.key) : t("requests.see_detail")) },
   // 键是 input：整列只能按一样排，按总输入。
-  { key: "input", get title() { return t("common.tokens"); }, get note() { return t("requests.sort_input"); }, get width() { return tight() ? T.wide(196, 190) : 196; }, share: 2, align: "end", sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
+  { key: "input", get title() { return t("common.tokens"); }, get note() { return t("requests.sort_input"); }, get width() { return tight() ? T.wide(196, 188) : 196; }, share: 2, align: "end", sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
     cell: (row) => <Usage row={row()} />, whole: true },
-  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, icon: "cost", get width() { return T.wide(74, 76); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
-  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, icon: "firstToken", get width() { return T.wide(82, 84); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
+  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, get icon() { return tight() ? undefined : "cost" as const; }, get width() { return tight() ? 66 : T.wide(74, 76); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
+  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, get icon() { return tight() ? undefined : "firstToken" as const; }, get width() { return tight() ? T.wide(68, 74) : T.wide(82, 84); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.ttft_ms, tone: (row) => T.level.first(row.ttft_ms) },
     // 进行中的还不知道是不是 WS，先不写。
     second: (row) => <If when={!row().flying}><Tap label={only("transport", transportOf(row()), transportPill(transportOf(row())).text)} onPress={() => toggle("transport", transportOf(row()))}><Pill {...transportPill(transportOf(row()))} /></Tap></If> },
-  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, icon: "duration", get width() { return tight() ? T.wide(76, 80) : 80; }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
+  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get icon() { return tight() ? undefined : "duration" as const; }, get width() { return tight() ? 72 : 80; }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];
@@ -186,8 +186,9 @@ export function card(row: () => Row) {
       <View class="h-5 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label text={row().model} strong grow /><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Money row={row()} /></View>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={1} value={row().duration_ms} /></View>
       <If when={row().error} else={
-        <If when={used(row())}><View class="h-5 flex-row items-center gap-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} />}</If>
-          <If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If></View></If>
+        <If when={used(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-x-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} />}</If>
+          <If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If>
+          <If when={row().usage.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={row().usage.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If><If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></View></If>
       }><Label text={errorText(row().error)} size="xs" tone="red" /></If>
     </View>
   );

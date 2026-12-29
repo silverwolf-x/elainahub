@@ -203,7 +203,6 @@ export function Requests() {
         {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
         <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>
         <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
-          <If when={inside() && at() === 1 && waiting() > 0}><View class="absolute right-3 top-10"><Button size="sm" variant="primary" icon="up" text={t("requests.new_n", { n: waiting() })} onPress={showNew} /></View></If>
         </View>
         <Foot />
       </View>

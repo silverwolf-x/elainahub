@@ -232,5 +232,4 @@ export function refresh() {
 
 export type Part = "top" | "tries" | "cost" | "head";
 export const opened = signal<{ id: number; part: Part } | null>(null);
-/** 进行中的还没有详情可看。 */
-export const open = (id: number, part: Part = "top") => { if (!merged().some((row) => row.id === id && row.flying)) opened.set({ id, part }); };
+export const open = (id: number, part: Part = "top") => opened.set({ id, part });
