@@ -165,7 +165,7 @@ pub struct Channel {
     pub spend: SpendConfig,
     /// 用户填的地址，重新发现时从它开始。空串表示只用手写的端点。
     pub base_url: String,
-    /// 余额记在哪个站点上：是那个站点的分组，这里不再逐个密钥查。直连官方和改过地址的渠道没有。
+    /// 余额记在哪个站点上：是那个站点的分组，这里不再逐个密钥查。贴密钥导入、手工和改过地址的渠道没有。
     pub wallet: Option<u32>,
     /// 生效的端点和模型：发现结果是缓存，存在 `discovery.json`；配置里手写的 `endpoints` 和 `models` 盖过它。
     pub discovery: Discovery,

@@ -365,7 +365,7 @@ export interface Site {
   /** ratio 是倍率低的先用，manual 是用户自己排。 */
   order: "ratio" | "manual";
   groups: Record<string, number>; ratios: Record<string, number>; /** 导过几把密钥。 */ keys: number; can_sync: boolean; synced_at_ms: number | null;
-  /** 整站共用的余额；null 是这个站点的分组仍逐个密钥查（直连官方）。 */
+  /** 整站共用的余额；null 是这个站点的分组仍逐个密钥查（贴密钥导入的）。 */
   balance: Balance | null;
 }
 /** 能导的一把密钥。id 是它在站点上的编号，粘贴来的是第几把。channel 是导进了哪个渠道。能用的也可能有 why：sub2api 没问到模型。 */

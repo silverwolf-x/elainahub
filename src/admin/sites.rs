@@ -182,9 +182,6 @@ pub(crate) async fn check_balance(app: &App, id: u32) -> Balance {
 type Session = ([u8; 32], Arc<Site>);
 
 async fn read_balance(app: &App, id: u32, held: Option<Session>) -> Result<(Session, Balance), Said> {
-    if app.config().sites.iter().any(|s| s.id == id && !s.logged()) {
-        return Err(Said::new("balance.no_login"));
-    }
     let failed = |why: Said| Said::new("balance.site_failed").with("why", why);
     let login = saved(app, id).map_err(|failure| failed(failure.say))?;
     let mark = mark(app, &login);

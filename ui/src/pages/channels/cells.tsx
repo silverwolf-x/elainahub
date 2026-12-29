@@ -43,12 +43,12 @@ export function ratioRange(list: (number | null)[]) {
 }
 /** 带余额的东西：账号，或查过整站余额的站点。 */
 type Holder = Pick<Account, "balance">;
-/** 站点的余额是所有分组共用的。网关按站点查的直接用；直连官方的逐个查，只取最近的一个，各把查到的不一样就不算共用。O(账号数·log)。 */
+/** 站点的余额是所有分组共用的。网关按站点查的直接用；贴密钥来的逐个查，只取最近的一个，各把查到的不一样就不算共用。O(账号数·log)。 */
 const shared = computed(() => new Map(sites().flatMap((site): [number, Holder[]][] => {
   if (site.balance) return [[site.id, [site]]];
   const known = groupsIn(site.id).flatMap((one) => one.accounts).filter((one) => one.balance).sort((a, b) => b.balance!.checked_ms - a.balance!.checked_ms);
   const good = known.filter((one) => !one.balance!.error);
-  if (new Set(good.map(({ balance }) => `${balance!.unlimited} ${balance!.currency} ${balance!.left}`)).size > 1) return [];
+  if (!site.can_sync && new Set(good.map(({ balance }) => `${balance!.unlimited} ${balance!.currency} ${balance!.left}`)).size > 1) return [];
   return [[site.id, (good.length ? good : known).slice(0, 1)]];
 })));
 export const sharedBalance = (site: number) => shared().get(site);
