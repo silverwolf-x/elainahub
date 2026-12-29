@@ -188,7 +188,8 @@ function commit(set: Record<string, unknown>, text: string, revert: () => void, 
         return configureServer(revision, set);
       });
       revision = done.revision;
-      if (text) toast({ text, undo });
+      // 后面还排着改动时不给撤销：撤销只退最近一次。
+      if (text) toast({ text, undo: queue === mine ? undo : undefined });
       return true;
     } catch (error) {
       revert();

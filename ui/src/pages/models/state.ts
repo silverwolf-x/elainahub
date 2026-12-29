@@ -59,7 +59,7 @@ export function priceOf(name: string): PriceEntry | undefined {
 export async function setPrice(name: string, value: string) {
   const old = ownPrice(name);
   const send = async (text: string) => { const done = await write({ [pointer("feature", "cost", "prices", name)]: text || null }); if (done) await loadPrices(); return done; };
-  if (await send(value)) toast({ text: t(value ? "models.price_saved" : "models.price_reset"), undo: () => void send(old) });
+  if (await send(value)) toast({ text: t(value ? "models.price_saved" : "models.price_reset", { name }), undo: () => void send(old) });
 }
 
 /** 一处名字改动。null 是删掉，回到默认。 */

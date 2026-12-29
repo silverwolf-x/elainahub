@@ -115,7 +115,7 @@ export function Accounts(props: { channel: Channel }) {
   const spent = (one: Account) => today().account.get(String(one.id));
   effect(() => { const now = new Set(shown().map((one) => one.id)); if ([...picked()].some((id) => !now.has(id))) picked.set(new Set([...picked()].filter((id) => now.has(id)))); });
   const every = () => shown().length > 0 && shown().every((one) => picked().has(one.id));
-  const step = (one: Account, by: number) => void save([{ channel: props.channel.id, account: one.id, name: "priority", value: one.priority + by }], t("channels.setting_saved", { name: t("common.priority") }));
+  const step = (one: Account, by: number) => void save([{ channel: props.channel.id, account: one.id, name: "priority", value: one.priority + by }], t("channels.setting_saved", { name: `${T.accountName(one)} · ${t("common.priority")}` }));
   /** 列和先后照 sub2api 的账号表：名称、类型、并发、状态、调度开关、用量窗口、优先级，操作在最后。默认的列加起来 958 以内，窗口 1200 宽时不横着滚，中英文都是。 */
   const columns: Column<Account>[] = [
     { key: "pick", get title() { return t("common.select_every"); }, width: 40, share: 0, whole: true, cell: (row) => <Pick account={row()} />,

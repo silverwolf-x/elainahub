@@ -34,7 +34,7 @@ export function live<T>(settings: Setting<T>[], targets: () => Target<T>[]): Cha
       const bad = problem(setting, value);
       if (bad) return toast({ text: bad, tone: "red" });
       const edits = editsOf(setting, targets(), value);
-      if (edits.length) void save(edits, t("channels.setting_saved", { name: setting.label() }));
+      if (edits.length) void save(edits, t(typeof value === "boolean" ? (value ? "channels.enabled_name" : "channels.disabled_name") : "channels.setting_saved", { name: setting.label() }));
     },
   };
 }

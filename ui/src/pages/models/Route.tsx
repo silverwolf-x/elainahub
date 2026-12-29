@@ -21,7 +21,7 @@ function target(value: string, name: string): Target {
 /** 一个名字换到哪里：加、减、拖动换先后。 */
 export function Targets(props: { name: string }) {
   const list = () => custom(props.name)?.targets ?? [];
-  const save = (next: Target[]) => void reroute(props.name, next, t("models.route_saved"));
+  const save = (next: Target[]) => void reroute(props.name, next, t("models.route_saved", { name: props.name }));
   const order = () => list().map((_, at) => at);
   const drop = createDrop((from, to, after) => { const old = list(); save(move(order(), [Number(from)], Number(to), after).map((at) => old[at]!)); });
   return (

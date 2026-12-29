@@ -59,7 +59,9 @@ function toggle(plugin: Plugin, on: boolean) {
 async function set(plugin: Plugin, key: string, value: unknown) {
   try {
     await call("PATCH", "config", { revision: revision(), set: { [`/feature/${plugin.id}/${key}`]: value } });
-    toast(t("common.saved"));
+    const field = plugin.manifest.setting?.find((one) => one.key === key);
+    const name = field ? word(plugin.id, `setting_${key}`, field.label) : key;
+    toast(t(typeof value === "boolean" ? (value ? "plugins.turned_on" : "plugins.turned_off") : "channels.setting_saved", { name }));
   } catch (error) {
     complain(error);
   }

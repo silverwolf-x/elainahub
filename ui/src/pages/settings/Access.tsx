@@ -28,7 +28,7 @@ function Models() {
   const commit = async () => {
     const { id, chosen: next } = picking()!;
     picking.set(null);
-    await put(pointer("client", id, "models"), next, state()!.clients.find((c) => c.id === id)!.models);
+    await put(pointer("client", id, "models"), next, state()!.clients.find((c) => c.id === id)!.models, id);
   };
   return (
     <Dialog open={!!picking()} onClose={() => picking.set(null)} title={t("settings.models_of", { id: picking()?.id ?? "" })}
@@ -69,7 +69,7 @@ function Key(props: { client: ClientKey }) {
         <CopyButton label={t("settings.copy_key_of", { id: one().id })} text={() => keyOf(one().id)} />
         <IconButton icon="edit" label={t("settings.models_of", { id: one().id })} onPress={() => void pickModels(one())} />
         <MoreMenu label={t("settings.more_of", { id: one().id })} items={[{ text: t("common.see_requests"), icon: "requests", onSelect: () => toRequests({ key: one().id }) }, { text: t("settings.rotate_key"), icon: "refresh", onSelect: rotate }, null, { text: t("common.delete"), icon: "trash", danger: true, onSelect: remove }]} />
-        <Switch label={t("common.enable_name", { name: one().id })} on={one().enabled} onChange={(on) => void put(pointer("client", one().id, "enabled"), on, !on)} />
+        <Switch label={t("common.enable_name", { name: one().id })} on={one().enabled} onChange={(on) => void put(pointer("client", one().id, "enabled"), on, !on, one().id)} />
       </View>
     </Row>
   );

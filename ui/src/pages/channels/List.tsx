@@ -173,7 +173,7 @@ export const flipSite = (site: Site, on: boolean) => void saveSite(site, "enable
 const renaming = signal<Site | null>(null);
 /** 登录的渠道接口固定，没有可检测的。 */
 export const redetectable = (channel: Channel) => channel.accounts.some((one) => one.enabled && one.kind === "api_key");
-export const redetect = (channel: Channel) => run(`detect${channel.id}`, async () => { await rediscover(channel.id); await load(); toast(t("channels.detected")); });
+export const redetect = (channel: Channel) => run(`detect${channel.id}`, async () => { await rediscover(channel.id); await load(); toast(t("channels.detected", { name: nameOf(channel) })); });
 /** 只启用这一个分组，站点里别的都禁用。 */
 const only = (channel: Channel, site: Site) => { const edits = groupsIn(site.id).filter((one) => one.enabled !== (one.id === channel.id)).map((one) => ({ channel: one.id, name: "enabled", value: one.id === channel.id })); if (edits.length) void save(edits, t("channels.only_done", { name: nameOf(channel) })); };
 /** 渠道的更多菜单，站点的分组换成自己的几项。gone 是删除以后做的事。 */
@@ -288,7 +288,7 @@ function Cells(props: { class: string; lead: JSX.Element; n: string; dim?: boole
     </View>
   );
 }
-export const pickBox = (channel: () => Channel) => <Checkbox focusable={false} label={t("common.select_name", { name: nameOf(channel()) })} on={picked().has(channel().id)} onChange={() => picked.update((set) => toggle(set, channel().id))} />;
+export const pickBox = (channel: () => Channel) => <Checkbox label={t("common.select_name", { name: nameOf(channel()) })} on={picked().has(channel().id)} onChange={() => picked.update((set) => toggle(set, channel().id))} />;
 export const spentOn = (id: number, account?: number) => { const usage = () => (account ? today().account.get(String(account)) : usageOf(id)); return <Today usd={usage()?.cost_usd} n={usage()?.requests} query={account ? { account: String(account) } : { channel: String(id) }} />; };
 /** 分组的状态，站点关了它也不会用。 */
 function GroupState(props: { channel: Channel }) {
@@ -378,7 +378,7 @@ function SiteRow(props: { row: string }) {
   const ids = () => part().scope.map((one) => one.id);
   const every = () => ids().length > 0 && ids().every((id) => picked().has(id));
   const pickAll = () => { const on = !every(); picked.update((set) => { const next = new Set(set); for (const id of ids()) if (on) next.add(id); else next.delete(id); return next; }); };
-  const box = () => <Checkbox focusable={false} disabled={!ids().length} label={t("common.select_name", { name: site().name })} on={every()} some={!every() && ids().some((id) => picked().has(id))} onChange={pickAll} />;
+  const box = () => <Checkbox disabled={!ids().length} label={t("common.select_name", { name: site().name })} on={every()} some={!every() && ids().some((id) => picked().has(id))} onChange={pickAll} />;
   const faces = () => <Protocols compact={cards() || compact(part().list)} ws={part().list.some((one) => one.websocket)} list={facesOf(part().list)} />;
   const lead = () => <Brand name={siteBrand(site().kind)} />;
   const title = () => <><View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View><View class="h-4 flex-row items-center"><Label size="xs" tone="muted" text={under(part())} tip={under(part())} /></View></>;

@@ -62,13 +62,13 @@ export async function follow(ticket?: string | null) {
 }
 
 /** 改设置立即生效。失败时重读，界面自然回到原样。 */
-export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = t("common.saved")) {
+export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = "") {
   const now = state();
   if (!now) return false;
   try {
     const answer = await configureServer(now.revision, set);
     await load();
-    toast({ text: answer.restart_required ? t("settings.after_restart", { done }) : done, undo: undo && (() => void save(undo, undefined, t("common.undone"))) });
+    if (done) toast({ text: answer.restart_required ? t("settings.after_restart", { done }) : done, undo: undo && (() => void save(undo, undefined, t("common.undone"))) });
     return true;
   } catch (error) {
     complain(error);
@@ -77,8 +77,9 @@ export async function save(set: Record<string, unknown>, undo?: Record<string, u
   }
 }
 
-/** 存一项，能撤销。 */
-export const put = (path: string, next: unknown, before: unknown) => save({ [path]: next }, { [path]: before });
+/** 存一项，能撤销。name 是界面上这项设置的名字。 */
+export const put = (path: string, next: unknown, before: unknown, name: string) =>
+  save({ [path]: next }, { [path]: before }, t(typeof next === "boolean" ? (next ? "channels.enabled_name" : "channels.disabled_name") : "channels.setting_saved", { name }));
 
 /** 要先问一句才做的事。整页共用一个确认框。 */
 export interface Ask { title: string; text: string; action: string; run: () => Promise<unknown> }
