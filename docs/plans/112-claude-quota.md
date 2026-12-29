@@ -6,6 +6,8 @@
 
 官方 Anthropic 渠道的长期令牌和 API 密钥从真实响应头读限额。启动后没有窗口时自动探测，换类型后立即探测。每次探测发送 hi，最多输出 1 个 token，会计费，长期令牌可能开启新的 5 小时窗口。长期令牌先问预设里的 Fable，未获得窗口时再问 Haiku，401 则停止并提示重新生成令牌。API 密钥只问一次 Haiku。
 
+查额度和检测渠道共用真实请求的 R31。只记明确的 401，成功清零，429 即使带有额度窗口也不清零。没有刷新令牌的 Claude 账号在 `key_tail` 中只显示访问令牌末四位。
+
 成功或 429 时读取 `anthropic-ratelimit-unified-{5h,7d,7d_oi}-{utilization,reset}`，其中 `7d_oi` 是 Fable 周限额。普通请求数和 token 速率头不能换算成套餐限额。未查过时 `usage_checked_ms` 为 0。查过后记录毫秒时间，API 密钥未返回窗口时 `usage_error` 为 `login.key_no_limits`，提示粘贴 `claude setup-token` 生成的令牌；该提示不计入失败退避。失败时同一字段显示原因。
 
 ## API 花费

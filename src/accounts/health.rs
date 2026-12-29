@@ -56,11 +56,20 @@ impl Core {
     pub(super) fn revive(&self, a: &Account) {
         let broken = a.headers().is_err();
         let mut state = a.state();
-        state.stopped = None;
-        state.refused = 0;
+        let stopped = state.stopped.take().is_some();
+        let refused = state.refused != 0;
+        state.authenticated(now_ms());
+        if refused {
+            a.cooling.authenticated();
+        }
         a.stopped.store(broken, Relaxed);
         drop(state);
-        self.save_stopped(a);
+        if stopped {
+            self.save_stopped(a);
+        }
+        if stopped || refused {
+            a.changed();
+        }
     }
 
     /// 把停用状态写成和现在一致：停了就存，恢复了就删。

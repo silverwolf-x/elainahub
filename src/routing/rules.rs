@@ -113,7 +113,7 @@ pub static RULES: &[Rule] = rules! {
     35 None         RefreshOnce None, |f| {
         f.seen.status == 401 && !f.seen.renewed && matches!(f.seen.kind, AccountKind::Codex | AccountKind::Claude)
     };
-    31 Account      Candidate   cool(300, 3600, 1), |f| f.bad_key();
+    31 Account      Candidate   cool(300, 3600, 1), |f| f.seen.status == 401;
     32 Endpoint     Endpoint    cool(60, 600, 1), |f| f.blocked();
     33 Route        Route       cool(1800, 21600, 1), |f| {
         matches!(f.seen.status, 400 | 403 | 451) && f.says(REGION)
@@ -331,13 +331,6 @@ impl<'a> Facts<'a> {
                 "billing_not_active",
                 "arrearage",
             ]) || self.says(&["credit balance is too low", "insufficient balance", "余额不足", "额度不足", "欠费"]))
-    }
-
-    fn bad_key(&self) -> bool {
-        self.seen.status == 401
-            || matches!(self.seen.status, 400 | 403)
-                && (self.code(&["invalid_api_key", "authentication_error"])
-                    || self.says(&["api key not valid", "invalid api key", "incorrect api key", "无效的令牌"]))
     }
 
     fn blocked(&self) -> bool {

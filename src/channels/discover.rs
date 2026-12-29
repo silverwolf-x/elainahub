@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
+use crate::accounts::KeyCheck;
 use crate::config::{Channel, private_url};
 use crate::forward::compact;
 use crate::forward::relay::Log;
@@ -870,6 +871,7 @@ struct Resolved {
     asked: Option<Asked>,
     /// 没确认下来只因为试发回了 401 或 403。
     denied: bool,
+    rejected: bool,
 }
 
 async fn resolve(
@@ -884,6 +886,7 @@ async fn resolve(
         endpoint: Endpoint { protocol, status, prefix: prefix.to_owned(), reason, manual: false },
         asked,
         denied: false,
+        rejected: false,
     };
     if let Some(c) = probed.candidates.iter().find(|c| c.verdict == Verdict::Yes) {
         return done(Availability::Yes, &c.prefix, c.note.clone(), None);
@@ -891,6 +894,7 @@ async fn resolve(
     let mut unknown: Option<(&str, Said)> = None;
     let mut refused: Option<(&str, Said)> = None;
     let mut denied: Option<(&str, Said)> = None;
+    let mut rejected = false;
     for candidate in &probed.candidates {
         let prefix = candidate.prefix.as_str();
         if candidate.verdict != Verdict::Unsure {
@@ -911,6 +915,7 @@ async fn resolve(
                 refused.get_or_insert((prefix, reply.describe(key)));
             }
             Ok(reply) if matches!(reply.status, 401 | 403) => {
+                rejected |= reply.status == 401;
                 denied.get_or_insert((prefix, reply.describe(key)));
             }
             Ok(reply) => {
@@ -922,10 +927,10 @@ async fn resolve(
         }
     }
     if let Some((prefix, reason)) = unknown {
-        return done(Availability::Unknown, prefix, reason, None);
+        return Resolved { rejected, ..done(Availability::Unknown, prefix, reason, None) };
     }
     if let Some((prefix, reason)) = denied {
-        return Resolved { denied: true, ..done(Availability::Unknown, prefix, reason, None) };
+        return Resolved { denied: true, rejected, ..done(Availability::Unknown, prefix, reason, None) };
     }
     if let Some((prefix, reason)) = refused {
         return done(Availability::No, prefix, reason, None);
@@ -938,7 +943,7 @@ async fn resolve(
 
 /// 读一次余额，写成一句话。查不到时写原因。
 async fn balance_quota(client: &HttpClient, base: &str, key: &str) -> Vec<Said> {
-    let found = crate::accounts::balance::left(client, base, key, "").await;
+    let (found, _) = crate::accounts::balance::left(client, base, key, "").await;
     vec![match (found.error, found.left) {
         (Some(error), _) => Said::new("balance.unread").with("why", error),
         (None, Some(left)) => {
@@ -988,6 +993,8 @@ pub(crate) async fn discover(
         return Err(Broken::fixed(Fault::Key, Said::new("login.key_chars")));
     }
 
+    let started_ms = now_ms();
+    let record = |result| payer.app.pool.probed(payer, base_url, key, result, started_ms);
     let list = list_models(client, &base, key).await?;
     let models = &list.models;
     let price = |model: &str| payer.price(model);
@@ -1017,10 +1024,17 @@ pub(crate) async fn discover(
     let mut resolved = [r_chat, r_responses, r_messages, r_gemini];
 
     // One endpoint refusing the key is not proof the key is wrong: gateways differ in which header they read.
-    let key_refused = list.rejected || probes.iter().any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
+    let key_refused = list.rejected || resolved.iter().any(|r| r.rejected)
+        || probes.iter().any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
     let confirmed = resolved.iter().any(|r| r.endpoint.status == Availability::Yes);
     if key_refused && !confirmed {
+        record(KeyCheck::Rejected);
         return Err(Broken::fixed(Fault::Key, Said::new("detect.key_invalid")));
+    }
+    // 空请求报缺字段只证明地址可用。有可试发的模型时只认实际试发成功。
+    let accepted = resolved.iter().any(|r| r.asked.is_some());
+    if accepted {
+        record(KeyCheck::Accepted);
     }
     // 没有模型就没有试发过，再试不花钱。
     let flaky = || {
@@ -1097,8 +1111,15 @@ pub(crate) async fn discover(
         };
         let failed = match asked.map(|asked| asked.sent) {
             Some(Ok(reply)) if reply.ok() => {
+                if !accepted {
+                    record(KeyCheck::Accepted);
+                }
                 latency_ms = Some(reply.latency_ms);
                 None
+            }
+            Some(Ok(reply)) if reply.status == 401 && !accepted => {
+                record(KeyCheck::Rejected);
+                Some(reply.describe(key))
             }
             Some(Ok(reply)) => Some(reply.describe(key)),
             Some(Err(failure)) => Some(failure.message),
@@ -1117,6 +1138,9 @@ pub(crate) async fn discover(
         }
     }
 
+    if chat.is_none() && list.problem.is_none() && !key_refused {
+        record(KeyCheck::Accepted);
+    }
     let vendor = vendor(&host, models).to_owned();
     Ok(Discovery {
         base_url: base,
