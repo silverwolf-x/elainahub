@@ -1107,8 +1107,24 @@ impl Pool {
                 a.windows(windows, bad, now_ms());
                 return Ok(None);
             }
-            // 上游可能把凭据写进错误文本，截断后无法完整脱敏。
-            let refused = || Said::new("login.usage_refused").with("why", Said::new("detect.http").with("status", reply.status));
+            let refused = || {
+                // 用本次请求的凭据头，包含账号自定义头的覆盖。两种头不一致时不能只遮其中一个。
+                let mut sent = HeaderMap::new();
+                apply(Protocol::Messages, &mut sent);
+                let key = sent.get(X_API_KEY).and_then(|v| v.to_str().ok());
+                let bearer = sent.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+                let credential = match (sent.contains_key(X_API_KEY), sent.contains_key(AUTHORIZATION)) {
+                    (true, false) => key,
+                    (false, true) => bearer,
+                    (true, true) if key == bearer => key,
+                    _ => None,
+                };
+                let why = match credential.filter(|v| !v.is_empty()) {
+                    Some(value) => reply.describe(value),
+                    None => Said::new("detect.http").with("status", reply.status),
+                };
+                Said::new("login.usage_refused").with("why", why)
+            };
             if !token {
                 // 官方没给限额头时只说密钥的状态，不编数字。
                 return match reply.status {
