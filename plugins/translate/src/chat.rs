@@ -389,8 +389,18 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
     let mut spare = (model.contains("gemini") && !models::gemini_budget(&model)).then_some(crate::gemini::NO_SIGNATURE);
     let keep = context.settings.signature;
     let has_calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
+    // 上游自己给的 `reasoning_details`（见 `seal_details`）原样放回，不再另写明文。
+    let mut kept = Vec::new();
+    for part in &message.parts {
+        let Part::Thinking(t) = part else { continue };
+        let Some(seal) = t.own(&context.vendor).filter(|_| keep) else { continue };
+        let Ok(node) = json::parse(seal.value.as_bytes()) else { continue };
+        kept.extend(node.list(DETAILS).iter().map(|detail| detail.raw.to_owned()));
+    }
+    let details = (!kept.is_empty()).then(|| format!("[{}]", kept.join(",")));
     let mut reasoning = None;
-    if carries && context.settings.reasoning_carry {
+    if details.is_some() {
+    } else if carries && context.settings.reasoning_carry {
         let text = carry::restored(&message.parts, &mut context.losses, path);
         // 客户端把推理弄丢了：有工具调用时厂商要求这个字段在，只好给空串。
         reasoning = (has_calls || !text.is_empty()).then_some(text);
@@ -403,11 +413,11 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
     }
     let texts = message.parts.iter().filter_map(|p| if let Part::Text(b) = p { Some(&b.text) } else { None });
     let text = joined(texts, "");
-    if text.is_empty() && !has_calls && reasoning.is_none() {
+    if text.is_empty() && !has_calls && reasoning.is_none() && details.is_none() {
         return;
     }
     // DeepSeek 开着思考时每条助手消息都要有这个字段，没有的给空串。
-    if reasoning.is_none() && pad {
+    if reasoning.is_none() && details.is_none() && pad {
         reasoning = Some(Default::default());
     }
     list.object(|o| {
@@ -416,6 +426,9 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
         o.str("content", &text);
         if let Some(reasoning) = reasoning {
             o.str("reasoning_content", &reasoning);
+        }
+        if let Some(details) = &details {
+            o.raw(DETAILS, details);
         }
         if has_calls {
             o.list("tool_calls", |l| {
@@ -763,6 +776,7 @@ enum Think {
     Outside,
 }
 
+const DETAILS: &str = "reasoning_details";
 const OPEN: &str = "<think>";
 const CLOSE: &str = "</think>";
 
@@ -781,6 +795,21 @@ pub struct Upstream {
     wrote: bool,
     /// 单独的用量块到了，它是流里最后一块。
     tail: bool,
+    /// 还没交出去的 `reasoning_details`。
+    details: Vec<Detail>,
+}
+
+/// OpenRouter 的一段推理。密文和签名下一轮要原样带回，流里按 `index` 分片到达。
+#[derive(Default)]
+struct Detail {
+    index: u64,
+    kind: String,
+    text: String,
+    summary: String,
+    data: String,
+    signature: String,
+    id: String,
+    format: String,
 }
 
 impl Upstream {
@@ -818,6 +847,58 @@ impl Upstream {
         self.held.drain(..ready);
     }
 
+    /// 带密文或签名的推理整段封进推理块的签名里，下一轮由 `write_assistant` 原样放回。
+    /// 只有明文的不用封：文字已经在推理块里。时间和空间 O(推理长度)。
+    fn seal_details(&mut self, flow: &mut Flow) {
+        let details = std::mem::take(&mut self.details);
+        if !details.iter().any(|d| !d.data.is_empty() || !d.signature.is_empty()) {
+            return;
+        }
+        let mut sealed = String::new();
+        json::object(&mut sealed, |o| {
+            o.list(DETAILS, |l| {
+                for d in &details {
+                    l.object(|o| {
+                        for (key, value) in [
+                            ("type", &d.kind),
+                            ("text", &d.text),
+                            ("summary", &d.summary),
+                            ("data", &d.data),
+                            ("signature", &d.signature),
+                            ("id", &d.id),
+                            ("format", &d.format),
+                        ] {
+                            if !value.is_empty() {
+                                o.str(key, value);
+                            }
+                        }
+                        o.put("index", d.index);
+                    });
+                }
+            });
+        });
+        flow.seal(&sealed, false);
+    }
+
+    fn keep_detail(&mut self, detail: &Node<'_>) {
+        let index = detail.number("index");
+        let kind = detail.str("type").unwrap_or_default();
+        let at = self.details.iter().rposition(|d| d.index == index && d.kind == kind);
+        let at = at.unwrap_or_else(|| {
+            self.details.push(Detail { index, kind: kind.to_owned(), ..Detail::default() });
+            self.details.len() - 1
+        });
+        let kept = &mut self.details[at];
+        for (key, into) in [("text", &mut kept.text), ("summary", &mut kept.summary), ("data", &mut kept.data)] {
+            into.push_str(detail.str(key).unwrap_or_default());
+        }
+        for (key, into) in [("signature", &mut kept.signature), ("id", &mut kept.id), ("format", &mut kept.format)] {
+            if let Some(value) = detail.str(key) {
+                value.clone_into(into);
+            }
+        }
+    }
+
     fn flush(&mut self, flow: &mut Flow) {
         let held = std::mem::take(&mut self.held);
         if self.think == Think::Inside { flow.thinking(&held) } else { flow.text(&held) }
@@ -825,11 +906,15 @@ impl Upstream {
 
     /// 三种写法是同一段推理，只取第一个有内容的。
     fn reasoning(&mut self, delta: &Node<'_>, flow: &mut Flow) {
-        if let Some(text) = delta.str("reasoning_content").or(delta.str("reasoning")) {
-            return flow.thinking(text);
+        let plain = delta.str("reasoning_content").or(delta.str("reasoning"));
+        if let Some(text) = plain {
+            flow.thinking(text);
         }
-        for detail in delta.list("reasoning_details") {
-            flow.thinking(detail.str("text").or(detail.str("summary")).unwrap_or_default());
+        for detail in delta.list(DETAILS) {
+            self.keep_detail(detail);
+            if plain.is_none() {
+                flow.thinking(detail.str("text").or(detail.str("summary")).unwrap_or_default());
+            }
         }
     }
 
@@ -876,6 +961,11 @@ impl Upstream {
 
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         self.reasoning(message, flow);
+        // 正文或调用一来，推理就说完了。
+        if message.str("content").is_some() || !message.list("content").is_empty() || !message.list("tool_calls").is_empty()
+        {
+            self.seal_details(flow);
+        }
         match message.get("content") {
             Some(Node { kind: Kind::Text(text), .. }) => self.content(text, flow),
             Some(content) => self.content(&text_of(content.clone()), flow),
@@ -913,6 +1003,7 @@ impl Reader for Upstream {
     }
 
     fn done(&mut self, flow: &mut Flow) {
+        self.seal_details(flow);
         self.flush(flow);
         // 名字始终没来的，照原样交给客户端。
         for (slot, id, args) in std::mem::take(&mut self.nameless) {
@@ -939,6 +1030,7 @@ impl Reader for Upstream {
                 flow.usage.merge(usage_of(usage));
             }
             if let Some(reason) = choice.str("finish_reason") {
+                self.seal_details(flow);
                 self.flush(flow);
                 flow.stop(stop_of(reason));
             }
@@ -958,6 +1050,7 @@ impl Reader for Upstream {
             return Err(elaina_plugin::said!("no_choices").to_string());
         }
         self.event("", data, flow)?;
+        self.seal_details(flow);
         self.flush(flow);
         flow.finish();
         Ok(())
