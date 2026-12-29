@@ -169,15 +169,15 @@ impl Lane {
             channel: self.channel.id,
             account: account.id,
             used_permille,
-            inflight: account.inflight.load(Relaxed),
+            inflight: account.inflight(),
             reset_at_ms,
         }
     }
 
     /// 占一个位子。刚好被占满时没有。
-    fn take(&self, at: usize, req: &RequestState, why: &'static str, now_ms: i64) -> Option<Pick> {
+    fn take(&self, at: usize, req: &RequestState, why: &'static str) -> Option<Pick> {
         let seat = &self.seats[at];
-        let guard = InFlight::take(&seat.account, seat.concurrency, seat.rpm, now_ms)?;
+        let guard = InFlight::take(&seat.account, seat.concurrency, seat.rpm)?;
         Some(Pick {
             account: seat.account.clone(),
             channel: self.channel.clone(),
@@ -202,7 +202,7 @@ impl Lane {
                     u16::MAX => 500,
                     used => u64::from(used),
                 },
-                Strategy::LeastBusy => u64::from(seat.account.inflight.load(Relaxed)),
+                Strategy::LeastBusy => u64::from(seat.account.inflight()),
             }
         };
         let rank = |seat: &Seat| (seat.account.kind != AccountKind::ClientLogin, seat.priority);
@@ -463,7 +463,7 @@ impl Route {
             scratch.seen.push(lane.candidate(at, ask.now_ms));
             if advise(&scratch.seen).avoid & 1 == 0
                 && !self.nearly(&scratch.seen[0], ask.now_ms)
-                && let Some(pick) = lane.take(at, ask.req, "attempt.sticky", ask.now_ms)
+                && let Some(pick) = lane.take(at, ask.req, "attempt.sticky")
             {
                 return Ok(pick);
             }
@@ -490,8 +490,15 @@ impl Route {
                             }
                             return Ok(pick);
                         }
-                        // 刚好被别的请求占满，去掉它再选。
-                        Some(Err(spot)) => scratch.spots.retain(|other| *other != spot),
+                        // 最后一轮也可能输掉竞争。登记满位或分钟截止时间，已经空了就尽快重试。
+                        Some(Err(spot)) => {
+                            let seat = &lane.seats[spot];
+                            let until = seat.account.full(seat.concurrency, seat.rpm, ask.now_ms)
+                                .and_then(|why| Skip::Account(why).until_ms())
+                                .unwrap_or(ask.now_ms);
+                            soonest = Some(soonest.map_or(until, |old| old.min(until)));
+                            scratch.spots.retain(|other| *other != spot);
+                        }
                         None => break,
                     }
                 }
@@ -536,7 +543,7 @@ impl Route {
         }
         let (spot, why) = lane.choose(spots, now_ms)?;
         let why = if avoiding { "attempt.avoid" } else { why };
-        Some(lane.take(spot, ask.req, why, now_ms).ok_or(spot))
+        Some(lane.take(spot, ask.req, why).ok_or(spot))
     }
 
     /// 额度快用完的靠后。不知道什么时候重置的照常用：一直不用它，就再也收不到新的数字。

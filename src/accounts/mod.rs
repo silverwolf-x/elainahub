@@ -1,8 +1,9 @@
 //! 账号的运行状态：凭据、冷却、在途、额度。改配置不清空，换凭据才重来。
 //! 请求路径 O(1)：能不能用只读几个原子量，有冷却时才加锁。规则见 docs/plans/03-accounts.md。
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Instant;
 
 use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
@@ -316,13 +317,16 @@ impl State {
     }
 }
 
+const BUSY_SEEN: u64 = 1 << 32;
+
 pub struct Account {
     pub id: u32,
     pub channel: u32,
     pub kind: AccountKind,
     /// 官方 Anthropic 渠道上的 API 密钥：它查的是限额，不是余额。
     official: AtomicBool,
-    pub inflight: AtomicU32,
+    /// 低 32 位是在途数。有人看到满位时置第 32 位，下一次归还负责通知。
+    inflight: AtomicU64,
     /// 分钟号和这一分钟的请求数，各占 32 位。
     minute: AtomicU64,
     /// 最满窗口的千分比（低 16 位）和重置时间（Unix 秒，其余位）。
@@ -376,7 +380,7 @@ impl Account {
             channel: channel.id,
             kind: config.kind,
             official: AtomicBool::new(official_key(channel, config)),
-            inflight: AtomicU32::new(0),
+            inflight: AtomicU64::new(0),
             minute: AtomicU64::new(0),
             used: AtomicU64::new(u64::from(u16::MAX)),
             turn: AtomicU64::new(0),
@@ -466,15 +470,29 @@ impl Account {
         self.cooling.check(self.key(job, Scope::AccountModel), now_ms).map(Unfit::Cooling)
     }
 
+    pub(crate) fn inflight(&self) -> u32 {
+        self.inflight.load(Relaxed) as u32
+    }
+
     /// 达到上限时返回最早什么时候会空出来。并发位说不准，按一秒后算。
     pub(crate) fn full(&self, concurrency: u32, rpm: u32, now_ms: i64) -> Option<Unfit> {
-        if concurrency != 0 && self.inflight.load(Relaxed) >= concurrency {
-            return Some(Unfit::Busy(now_ms + 1000));
+        // 和归还排在同一个原子的修改序里。归还抢先时重新看计数，不能错过空位。
+        if concurrency != 0 {
+            let mark = |state: u64| {
+                (state as u32 >= concurrency && state & BUSY_SEEN == 0).then_some(state | BUSY_SEEN)
+            };
+            let state = self.inflight.try_update(Relaxed, Relaxed, mark).unwrap_or_else(|seen| seen);
+            if state as u32 >= concurrency {
+                return Some(Unfit::Busy(now_ms + 1000));
+            }
         }
-        let minute = now_ms / 60_000;
-        let packed = self.minute.load(Relaxed);
-        let full = rpm != 0 && packed >> 32 == minute as u64 && packed as u32 >= rpm;
-        full.then(|| Unfit::Minute((minute + 1) * 60_000))
+        if rpm != 0 {
+            let (window, left) = rpm_window(self.minute.load(Relaxed));
+            if window as u32 >= rpm {
+                return Some(Unfit::Minute(now_ms + left));
+            }
+        }
+        None
     }
 
     /// 最满窗口的千分比和重置时间。不知道时是 `(u16::MAX, 0)`。
@@ -622,7 +640,7 @@ impl Account {
             usage_error: s.usage_error.clone(),
             plan_expires_ms: s.plan_expires_ms,
             reset_credits: s.reset_credits,
-            inflight: self.inflight.load(Relaxed),
+            inflight: self.inflight(),
             token_expires_at_ms,
             last_error: s.last_error.clone(),
             last_used_ms: s.last_used_ms,
@@ -657,31 +675,34 @@ pub(crate) fn key_tail(key: &str) -> String {
     if count < 12 { String::new() } else { key.chars().skip(count - 4).collect() }
 }
 
+/// 首次按自然分钟对齐，此后用单调时间，系统回拨也最多等到下个分钟边界。
+/// 返回当前窗口的打包值和剩余毫秒。旧采样不能覆盖已经推进的窗口。
+fn rpm_window(packed: u64) -> (u64, i64) {
+    static START: OnceLock<(Instant, i64)> = OnceLock::new();
+    let &(start, offset) = START.get_or_init(|| (Instant::now(), now_ms().rem_euclid(60_000)));
+    let elapsed = start.elapsed().as_millis() as i64 + offset;
+    let window = ((elapsed / 60_000) as u64) << 32;
+    (packed.max(window), 60_000 - elapsed % 60_000)
+}
+
 /// 占着一个并发位的守卫。请求取消时也会归还。
 pub struct InFlight(Arc<Account>);
 
 impl InFlight {
     /// 占一个并发位，记进这一分钟的次数。已经到上限就占不到。
-    pub(crate) fn take(account: &Arc<Account>, concurrency: u32, rpm: u32, now_ms: i64) -> Option<InFlight> {
-        let before = account.inflight.fetch_add(1, Relaxed);
+    /// 每次尝试时间、额外空间 O(1)。两个计数各自原子更新，不发布其他数据。
+    pub(crate) fn take(account: &Arc<Account>, concurrency: u32, rpm: u32) -> Option<InFlight> {
+        let limit = if concurrency == 0 { u32::MAX } else { concurrency };
+        account.inflight.try_update(Relaxed, Relaxed, |state| {
+            ((state as u32) < limit).then_some(state + 1)
+        }).ok()?;
+        // RPM 竞争失败也要归还：这段时间其他请求可能已看到满位。
         let guard = InFlight(account.clone());
-        if concurrency != 0 && before >= concurrency {
-            return None;
-        }
         if rpm != 0 {
-            let minute = (now_ms / 60_000) as u64;
-            let mut packed = account.minute.load(Relaxed);
-            loop {
-                let count = if packed >> 32 == minute { packed as u32 } else { 0 };
-                if count >= rpm {
-                    return None;
-                }
-                let next = minute << 32 | u64::from(count + 1);
-                match account.minute.compare_exchange_weak(packed, next, Relaxed, Relaxed) {
-                    Ok(_) => break,
-                    Err(now) => packed = now,
-                }
-            }
+            account.minute.try_update(Relaxed, Relaxed, |packed| {
+                let (window, _) = rpm_window(packed);
+                ((window as u32) < rpm).then(|| window + 1)
+            }).ok()?;
         }
         Some(guard)
     }
@@ -689,8 +710,10 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Relaxed);
-        self.0.freed.notify_waiters();
+        let before = self.0.inflight.update(Relaxed, Relaxed, |state| u64::from(state as u32 - 1));
+        if before & BUSY_SEEN != 0 {
+            self.0.freed.notify_waiters();
+        }
     }
 }
 
