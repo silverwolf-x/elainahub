@@ -53,7 +53,8 @@
 
 ## 和官网核对（2026-12-28）
 - OpenAI 定价页：“use Short for requests with up to 272,000 input tokens, including cached input. Above 272,000 input tokens, Long rates apply to all input and output tokens in that request.” 价表用 `over: 272000`，输入总量含缓存，超过才用，整个请求都按长上下文价，一致。
-- OpenAI Fast mode 页：“`service_tier: "priority"` and `service_tier: "fast"` have the same”价格，GPT-5.6 及更早的响应写 `priority`，之后的写 `fast`。价表没有 `fast` 那一档时用 `priority`。
+- OpenAI Fast mode 页：“`service_tier: "priority"` and `service_tier: "fast"` have the same”价格，GPT-5.6 及更早的响应写 `priority`，之后的写 `fast`。价表没有 `fast` 那一档时用 `priority`，费用说明仍写 `fast`。
+- Anthropic Fast mode pricing（2026-12-29）：快速价之上叠加缓存倍率；价表由 litellm 的快速倍数乘出来，`claude-opus-5-6` 没有快速档（Claude API 上不支持）。价表没有请求的那一档时按标准价算，状态记为不完整。
 - DeepSeek 定价页：“Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays.” 价表的低谷时段一致，周末全天低谷。中国法定节假日全天低谷没有表达，节假日的高峰时段会多算一倍。官网只写规则，没给日期清单，所以价表里不列。
 
 ## 文件

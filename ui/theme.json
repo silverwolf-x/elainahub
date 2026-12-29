@@ -76,14 +76,16 @@
       "messages-soft": "#fbe9dc",
       "gemini": "#1b54ad",
       "gemini-soft": "#deebfd",
-      "effort-mid": "#3a3a42",
-      "effort-mid-soft": "#dddde2",
-      "effort-high": "#a94f22",
-      "effort-high-soft": "#fdf4ee",
-      "effort-xhigh": "#8f421b",
-      "effort-xhigh-soft": "#f9dfd0",
-      "effort-max": "#7a3412",
-      "effort-max-soft": "#f3c6ae"
+      "effort-low": "#0e6f87",
+      "effort-low-soft": "#dcf3f9",
+      "effort-mid": "#85590a",
+      "effort-mid-soft": "#fbefc7",
+      "effort-high": "#b0470c",
+      "effort-high-soft": "#ffe6d3",
+      "effort-xhigh": "#be123c",
+      "effort-xhigh-soft": "#ffe0e6",
+      "effort-max": "#86198f",
+      "effort-max-soft": "#f9dcfb"
     },
     "dark": {
       "background": "#131315",
@@ -143,14 +145,16 @@
       "messages-soft": "#47291a",
       "gemini": "#94c0ff",
       "gemini-soft": "#1b3357",
-      "effort-mid": "#dcdce2",
-      "effort-mid-soft": "#3f3f47",
-      "effort-high": "#e08a58",
-      "effort-high-soft": "#33231a",
-      "effort-xhigh": "#eda27a",
-      "effort-xhigh-soft": "#4a2f20",
-      "effort-max": "#f7bf9f",
-      "effort-max-soft": "#633b26"
+      "effort-low": "#6fd3ea",
+      "effort-low-soft": "#12343e",
+      "effort-mid": "#f0c25a",
+      "effort-mid-soft": "#3d3113",
+      "effort-high": "#ff9f66",
+      "effort-high-soft": "#46270f",
+      "effort-xhigh": "#ff8fa3",
+      "effort-xhigh-soft": "#4a1c28",
+      "effort-max": "#f0a0f7",
+      "effort-max-soft": "#45194b"
     }
   }
 }

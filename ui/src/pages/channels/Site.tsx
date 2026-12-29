@@ -192,7 +192,7 @@ const Key = (props: { row: Row }) => (
 );
 const COLUMNS: Column<Row>[] = [
   { key: "pick", title: "", width: 44, cell: box },
-  { key: "name", get title() { return t("channels.site_group"); }, width: 200, name: true, sort: (row) => row.name, cell: (row) => <Label strong tone={free(row()) ? "default" : "muted"} text={row().name} tip={row().name} />, second: (row) => <Label size="xs" tone="muted" text={row().description || row().models.join(", ")} /> },
+  { key: "name", get title() { return t("channels.site_group"); }, width: 200, share: 2, sort: (row) => row.name, cell: (row) => <Label strong tone={free(row()) ? "default" : "muted"} text={row().name} tip={row().name} />, second: (row) => <Label size="xs" tone="muted" text={row().description || row().models.join(", ")} /> },
   { key: "ratio", get title() { return t("channels.site_ratio"); }, width: 100, sort: (row) => row.ratio, amount: { kind: "ratio", value: (row) => row.ratio } },
   { key: "models", get title() { return t("common.model"); }, get note() { return found()?.kind === "sub2api" ? t("channels.site_models_later") : undefined; }, width: 100, sort: (row) => row.models.length, amount: { kind: "count", value: (row) => (found()?.kind === "sub2api" ? null : row.models.length) } },
   { key: "keys", get title() { return t("common.key"); }, width: 120, align: "end", sort: (row) => row.keys, cell: (row) => <Key row={row()} /> },

@@ -12,7 +12,7 @@ use elaina_plugin::{Candidate, agent, operation};
 use hyper::StatusCode;
 use tokio::sync::Notify;
 
-use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit};
+use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit, op_of};
 use crate::channels::names::{Names, is_marked};
 use crate::config::{Channel, Config, ModelConfig};
 use crate::plugins::{Advice, Plugins};
@@ -357,7 +357,7 @@ impl Route {
     fn skip<C: Fn(Protocol) -> bool>(&self, ask: &Ask<'_, C>, lane: &Lane, seat: &Seat, guess: bool) -> Option<Skip> {
         let (req, now_ms) = (ask.req, ask.now_ms);
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
-        let job = Job { model, op: req.operation, login: req.login };
+        let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
         if seat.account.kind != AccountKind::ApiKey {
             // 存着的登录给任何客户端用；客户端自带的登录只能用请求里带来的。
             if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {

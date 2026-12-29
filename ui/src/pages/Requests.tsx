@@ -11,8 +11,6 @@ import { active, all, at, auto, busy, change, clear, custom, filtered, type Kind
 
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
-/** 看一场对话时才有第几轮，那一列默认打开。 */
-const table = computed(() => (session() ? columns.map((one) => (one.key === "session" ? Object.create(one, { hidden: { value: false } }) : one)) : columns));
 const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); } };
 /** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。没有按钮的条件筛上后显示成标签。 */
 const PICKS = ["channel", "model", "account", "result", "protocol", "transport", "effort", "key", "client"] as const;
@@ -44,7 +42,8 @@ async function learnOptions() {
 /** 正在筛的那个可能已经删了，名字从手上的请求里找。 */
 function gone(kind: Kind, value: string) {
   const row = all()[0];
-  return (kind === "channel" ? row?.channel : kind === "account" ? row?.account : "") || value;
+  if (kind === "channel") return row?.channel || t("common.deleted_channel");
+  return kind === "account" ? row?.account || t("common.deleted_account") : value;
 }
 const options = (kind: Kind): Option[] => {
   const list = FIXED[kind] ?? known()[kind] ?? [];
@@ -81,8 +80,9 @@ function numbers(): StatItem[] {
     { key: "cost", label: t("common.cost"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
       note: (
         <>
-          <If when={now?.cost_unknown}>{(n) => <Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Mini icon="warn" tone="yellow" text={T.count(n())} tip={t("common.unpriced_n", { n: n() })} /></Tap>}</If>
-          <If when={now?.compactions}>{(n) => <Tap label={t("requests.only_compaction")} onPress={() => toggle("class", "compaction")}><Label size="xs" tone="muted" text={[t("requests.compactions", { n: n() }), now?.compaction_cost_usd == null ? "" : T.money(now.compaction_cost_usd)].join(" ").trim()} /></Tap>}</If>
+          <If when={now?.cost_unknown}>{(n) => <View class="shrink-0"><Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Mini icon="warn" tone="yellow" text={T.count(n())} tip={t("common.unpriced_n", { n: n() })} /></Tap></View>}</If>
+          <If when={now?.cost_partial}>{(n) => <Mini icon="warn" tone="yellow" text={`≈${T.count(n())}`} tip={`${t("requests.partial_n", { n: n() })}\n${t("requests.bill_partial")}`} />}</If>
+          <If when={now?.compactions}>{(n) => { const said = () => [t("requests.compactions", { n: n() }), now?.compaction_cost_usd == null ? "" : T.money(now.compaction_cost_usd)].join(" ").trim(); return <View class="shrink-0"><Tap label={`${said()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={said()} /></Tap></View>; }}</If>
         </>
       ) },
     { key: "input", label: t("common.input"), icon: "input", ...(usage ? tokens(usage.input + usage.cache_read + usage.cache_write) : none), note: <><If when={usage?.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={usage?.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If></> },
@@ -99,7 +99,7 @@ function Talk() {
       <If when={all()[0]?.client}>{(name) => <Client name={name()} />}</If>
       <Label tone="muted" text={t("requests.started", { time: totals()?.first_ms ? T.clock(totals()!.first_ms!) : "–" })} /><Label tone="muted" text={t("requests.lasted", { time: lasting() })} />
       <If when={totals()?.account_changes} else={<Label tone="muted" text={t("requests.same_account")} />}>{(times) => <StateMark icon="warn" tone="yellow" text={t("requests.switched", { n: times() })} />}</If>
-      <View class="flex-1" /><Button size="sm" icon="close" text={t("requests.see_all")} onPress={leaveSession} /><If when={!narrow()}><ColumnPicker layout={layout} columns={table()} /></If>
+      <View class="flex-1" /><Button size="sm" icon="close" text={t("requests.see_all")} onPress={leaveSession} /><If when={!narrow()}><ColumnPicker layout={layout} columns={columns} /></If>
     </View>
   );
 }
@@ -142,18 +142,21 @@ const Tags = () => (
 );
 function Filters() {
   return (
-    <View class="flex-row flex-wrap items-center gap-2">
-      <SearchField class={narrow() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
-      <If when={narrow()} else={<Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} />}</Each>}>
-        <Popup label={t("requests.filters")} text={t("requests.filters")} n={active().length}>
-          <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
-        </Popup>
-      </If>
-      <Chosen kinds={TAGS} />
-      <Clear />
-      <If when={!narrow()}><View class="flex-1" /></If>
-      <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />
-      <If when={!narrow()}><ColumnPicker layout={layout} columns={table()} /></If>
+    <View class="flex-row items-start gap-2">
+      <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
+        <SearchField class={narrow() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
+        <If when={narrow()} else={<Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} />}</Each>}>
+          <Popup label={t("requests.filters")} text={t("requests.filters")} n={active().length}>
+            <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
+          </Popup>
+        </If>
+        <Chosen kinds={TAGS} />
+        <Clear />
+      </View>
+      <View class="h-8 shrink-0 flex-row items-center gap-2">
+        <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />
+        <If when={!narrow()}><ColumnPicker layout={layout} columns={columns} /></If>
+      </View>
     </View>
   );
 }
@@ -193,10 +196,10 @@ export function Requests() {
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("requests.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { void reload(); void sum(); }} /></Empty>}>
       <If when={narrow()}><Range /></If>
       <If when={tight() ? stretch() : ""}>{(text) => <Label size="xs" tone="muted" text={text()} />}</If>
-      <Stats columns={statColumns()} items={numbers()} />
+      <Stats columns={narrow() ? 3 : statColumns()} items={numbers()} />
       <If when={session()} else={<Filters />}><Talk /><Tags /></If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
-        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={table()} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
+        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
         <Foot />
       </View>
       <Detail />

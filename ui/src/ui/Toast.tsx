@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { cleanup, effect, Overlay, safeAreaInsets, signal, Text, windowSize } from "nsh";
 import { Button as Base, Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
-import { why } from "../api";
+import { locked, why } from "../api";
 import { floating } from "./Float";
 import { Icon } from "./Icon";
 import { RING, WASH } from "./tokens";
@@ -29,6 +29,8 @@ const dismiss = (id: string) => {
 /** 在底部说一句话。时间到自己走，悬停时不走。 */
 export function toast(options: ToastOptions | string) {
   const given = typeof options === "string" ? { text: options } : options;
+  // 登录失效时登录页已经写了原因，后台刷新跟着失败的不再弹。
+  if (locked() && given.tone === "red") return console.warn(given.text);
   const action = given.action ?? (given.undo && { text: t("ui.undo"), onPress: given.undo });
   const id = `toast-${++next}`;
   if (action) presses.set(id, action.onPress);

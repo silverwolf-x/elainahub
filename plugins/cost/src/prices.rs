@@ -143,7 +143,8 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
     let row = pick(listed(table, &model)?, terms)?;
     let mut note = Vec::new();
     if row.tier != Tier::Standard {
-        note.push(row.tier.name().to_owned());
+        // 写上游报的叫法：`fast` 借用 `priority` 价时仍写 `fast`。
+        note.push(terms.tier.name().to_owned());
     } else if terms.tier != Tier::Standard {
         note.push(format!("no {} price", terms.tier.name()));
     }

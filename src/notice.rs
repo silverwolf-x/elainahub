@@ -29,6 +29,8 @@ pub struct Banner {
 
 /// 一个渠道用不了，或没检测完。
 pub(crate) struct Trouble {
+    /// 渠道在配置里排第几，横幅照这个先后点名。
+    pub(crate) at: usize,
     pub(crate) name: String,
     pub(crate) level: &'static str,
     pub(crate) cause: Fault,
@@ -87,7 +89,8 @@ impl Notices {
                 Fault::List => "channels.list".to_owned(),
                 Fault::Internal => "channels.internal".to_owned(),
             };
-            let group: Vec<&Trouble> = group.into_values().collect();
+            let mut group: Vec<&Trouble> = group.into_values().collect();
+            group.sort_by_key(|t| t.at);
             let level = if group.iter().any(|t| t.level == "warn") { "warn" } else { "info" };
             now.insert(code, (level, tell(cause, &group)));
         }

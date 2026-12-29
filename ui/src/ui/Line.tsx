@@ -56,18 +56,20 @@ function Spark(props: { values: number[] }) {
 export const statColumns = () => (windowSize().width < 760 ? 2 : windowSize().width < 1100 ? 3 : 6);
 /** 一排大数字。每格一样宽、一样高，数字怎么变版面都不动：只要有一项写了 note，哪怕现在是空的，也留着那一行。里面的东西接在数字下面，占满整行。 */
 export function Stats(props: { items: StatItem[]; columns: number; children?: JSX.Element }) {
+  // 窄屏排三列时一格只有一百来像素，数字用小一号。
+  const small = () => props.columns > 2 && windowSize().width < 760;
   return (
     <View class="shrink-0 flex-row flex-wrap overflow-hidden rounded-lg border border-border bg-card">
       <Each of={props.items} key={(one) => one.key}>
         {(one, at) => {
-          const box = () => `min-w-0 gap-0.5 py-2.5 ${props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`;
+          const box = () => `min-w-0 gap-0.5 py-2.5 ${small() ? "px-2" : props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`;
           // 数字每次刷新都换一个对象；字没变就不重建提示，不然气泡会闪。
           const hint = computed(() => one().hint);
           const width = () => ({ width: `${100 / props.columns}%` as const });
           const name = () => `${t("common.pair", { name: one().label, value: `${one().sign ?? ""}${one().value}${one().unit ?? ""}` })}\n${one().hint ?? ""}`.trim();
           const inside = () => (<>
             <View class="h-4 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{one().label}</Text><Text class="text-xs tabular-nums text-muted-foreground">{one().change ?? ""}</Text></View>
-            <Text tooltip={tip(one().tip)} class={`truncate min-h-8 self-start text-2xl font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}>
+            <Text tooltip={tip(one().tip)} class={`truncate min-h-8 self-start ${small() ? "text-lg" : "text-2xl"} font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}>
               <If when={one().sign}><Text class="text-base font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="text-base font-normal text-muted-foreground">{one().unit}</Text></If>
             </Text>
             <If when={one().spark}>{(values) => <Spark values={values()} />}</If>

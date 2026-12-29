@@ -949,6 +949,8 @@ pub struct RequestTotals {
     pub cost_usd: Option<f64>,
     /// 没算出价钱的请求数。没有开计价时为空。
     pub cost_unknown: Option<u64>,
+    /// 金额不能当准的请求数：用量不全，或该层级没有价、按标准价算的。
+    pub cost_partial: Option<u64>,
     /// 压缩了几次，含边答边压的。
     pub compactions: u64,
     /// 压缩花的钱。边答边压的算整个请求的。什么时候为空同 `cost_usd`。

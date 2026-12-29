@@ -21,13 +21,14 @@ export const TINT: Record<Tone, string> = {
   inverse: "tint-primary-foreground", tip: "tint-tip-foreground",
 };
 
-/** 药丸的颜色：接口四色、推理强度四档，WS 紫、流式蓝，其余类别用灰，黄只给要注意的。 */
+/** 药丸的颜色：接口四色、推理强度由冷到暖五档，WS 紫、流式蓝，其余类别用灰，黄只给要注意的。 */
 export const PILL = {
   default: { box: "bg-secondary", text: "text-secondary-foreground" },
   chat: { box: "bg-chat-soft", text: "text-chat" },
   responses: { box: "bg-responses-soft", text: "text-responses" },
   messages: { box: "bg-messages-soft", text: "text-messages" },
   gemini: { box: "bg-gemini-soft", text: "text-gemini" },
+  effortLow: { box: "bg-effort-low-soft", text: "text-effort-low" },
   effortMid: { box: "bg-effort-mid-soft", text: "text-effort-mid" },
   effortHigh: { box: "bg-effort-high-soft", text: "text-effort-high" },
   effortXhigh: { box: "bg-effort-xhigh-soft", text: "text-effort-xhigh" },

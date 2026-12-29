@@ -24,13 +24,16 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     if body.take("compaction").is_some() {
         return Err(elaina_plugin::said!("compact_messages").to_string());
     }
+    // Anthropic 的快速模式是 `speed`，别家叫 `service_tier: "priority"`（CLIProxyAPI、sub2api、agentgateway 都这么换）。
+    let tier = body.text("service_tier");
+    let fast = body.text("speed").is_some_and(|speed| speed == "fast");
     let mut request = Request {
         max_tokens: body.take("max_tokens").and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
         top_p: body.take("top_p").map(|n| n.raw),
         top_k: body.take("top_k").map(|n| n.raw),
         stop: body.list("stop_sequences").into_iter().filter_map(Node::into_text).collect(),
-        tier: body.text("service_tier"),
+        tier: if fast { Some("priority".into()) } else { tier },
         cache: cache_marks::read(&mut body, "cache_control"),
         ..Request::default()
     };
@@ -318,6 +321,10 @@ fn write_schema(o: &mut Object<'_>, tool: &Tool<'_>) {
     }
 }
 
+/// Claude API 上不带 beta 头就能开快速模式的型号。出处：
+/// https://platform.claude.com/docs/en/build-with-claude/fast-mode 的 Availability 和 beta headers。
+const FAST_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2"];
+
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let version = models::claude(context.model);
     let adaptive = version.is_some_and(|v| v >= (4, 6));
@@ -328,6 +335,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         _ => context.max_tokens(),
     };
     let mut max_tokens = request.max_tokens.unwrap_or(most);
+    // 反过来也换。只给不用 beta 头就支持快速模式的型号写：别的型号会报错，网关也不补头。
+    let fast = matches!(request.tier.as_deref(), Some("priority" | "fast"))
+        && FAST_MODELS.iter().any(|name| context.model.contains(name));
     let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_))) && !request.tools.is_empty();
     let mut thinks = request.reasoning.filter(|r| !r.off());
     if thinks.is_some() && !adaptive && (forced || bare_tools(request, context)) {
@@ -337,6 +347,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     }
     json::object(out, |o| {
         o.str("model", context.model);
+        if fast {
+            o.str("speed", "fast");
+        }
         if !request.tools.is_empty() {
             o.list("tools", |l| {
                 for tool in &request.tools {
@@ -470,7 +483,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     if request.verbosity.is_some() {
         context.lose(Field::Verbosity);
     }
-    if request.tier.is_some() {
+    if request.tier.is_some() && !fast {
         context.lose(Field::Tier);
     }
 }

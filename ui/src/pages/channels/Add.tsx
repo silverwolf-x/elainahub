@@ -8,7 +8,7 @@ import { RING, WASH } from "../../ui/tokens";
 import { follow, fromSettings, LoginDialog, loginTo } from "./Login";
 import { parsePaste, withScheme } from "./paste";
 import { choosing, SiteGroups, SiteHome } from "./Site";
-import { busy, channels, discard, load, place, presets, run } from "./state";
+import { busy, discard, load, place, presets, run } from "./state";
 
 const narrow = () => windowSize().width < 760;
 const report = signal<ImportReport | null>(null);
@@ -67,11 +67,9 @@ function Custom() {
     const at = withScheme(url());
     try { look.set({ url: at, found: await discover(at, keys().trim().split("\n")[0].split(/[,，\t]/)[0].trim()) }); } catch (error) { look.set({ url: at, wrong: why(error) }); }
   });
-  const free = (name: string) => { const taken = new Set(channels().map((one) => one.name)); let next = name; for (let n = 2; taken.has(next); n++) next = `${name} ${n}`; return next; };
   const add = () => run("add", async () => {
     const at = withScheme(url());
-    const name = free(at.replace(/^https?:\/\//, "").replace(/^(api|www)\./, "").split(/[/:]/)[0]);
-    const made = await createChannel({ name, base_url: at, keys: keys(), discovery: look()?.found });
+    const made = await createChannel({ base_url: at, keys: keys(), discovery: look()?.found });
     keys.set(""); url.set(""); look.set(null);
     await settle(made.id, made.accounts);
     if (!made.accounts.added.length) go("channels", String(made.id));

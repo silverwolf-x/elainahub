@@ -6,7 +6,7 @@ import { type Account, type Balance, type Channel, type HiddenCheck, type QuotaW
 import * as T from "../../text";
 import { Dots, Icon, type IconName, Label, Mini, tip, type Tone } from "../../ui";
 import { type Print, prints } from "./state";
-import { keyOf, runOf, testing, VERDICT } from "./test";
+import { runOf, testing, VERDICT } from "./test";
 
 export const STRATEGY = [
   { value: "round_robin" as const, get text() { return t("common.round_robin"); }, get help() { return t("channels.rr_help"); } },
@@ -32,9 +32,15 @@ export function stateOf(account: Account): Look {
   if (now.state === "cooling") return { get text() { return t("channels.st_cooling"); }, tone: "yellow", icon: "time", note: [t("channels.back", { when: T.until(now.until_ms) }), say(now.reason)].filter(Boolean).join(" · ") };
   if (now.state === "refreshing") return { get text() { return t("channels.st_refreshing"); }, tone: "blue", icon: "spin", note: "" };
   if (now.state === "full") return { get text() { return t("channels.st_full"); }, tone: "yellow", icon: "warn", get note() { return t("channels.st_full_note"); } };
+  const spent = spentOf(account);
+  if (spent) return { get text() { return t("channels.st_spent"); }, tone: "yellow", icon: "quota", note: t("channels.part_back", { what: spent.label, when: T.until(spent.reset_at_ms) }) };
   const left = account.balance;
   if (left && !left.error && !left.unlimited && left.left != null && left.left <= 0) return { get text() { return t("channels.st_empty"); }, tone: "yellow", icon: "warn", note: "" };
-  if (account.limited[0]) return { get text() { return t("channels.st_partial"); }, tone: "yellow", icon: "warn", note: t("channels.part_back", { what: say(account.limited[0].what), when: T.until(account.limited[0].until_ms) }) };
+  if (account.limited[0]) {
+    // 快速档有自己的限额：只有它受限时，标准请求照常能发，结论直接写明。
+    const fast = account.limited.every((one) => one.what.key.startsWith("login.limit_fast"));
+    return { get text() { return fast ? t("channels.st_fast") : t("channels.st_partial"); }, tone: "yellow", icon: "warn", note: account.limited.map((one) => t("channels.part_back", { what: say(one.what), when: T.until(one.until_ms) })).join("\n") };
+  }
   return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice.map(say).join(" · ") };
 }
 export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state));
@@ -118,6 +124,20 @@ export function PrintLine(props: { print: Print | undefined; run: string; hidden
     </View>
   );
 }
+/** 什么时候恢复：冷却、额度用尽或部分模型受限时才有。 */
+const backAt = (account: Account) => (account.status.state === "cooling" ? account.status.until_ms : account.status.state === "ready" ? (spentOf(account)?.reset_at_ms ?? account.limited[0]?.until_ms) : undefined);
+/** 账号表里的状态：第一行结论，第二行几时恢复和原因。 */
+export function State(props: { account: Account }) {
+  const look = () => stateOf(props.account);
+  const back = () => { const at = backAt(props.account); return at && at > Date.now() ? t("channels.back_in", { time: T.brief(at - Date.now()) }) : ""; };
+  const reason = () => { const now = props.account.status; return "reason" in now ? say(now.reason) : now.state === "ready" ? (spentOf(props.account)?.label ?? say(props.account.limited[0]?.what)) : ""; };
+  return (
+    <View tooltip={tip([look().text, look().note].filter(Boolean).join("\n"))} class="w-full min-w-0">
+      <View class="h-5 flex-row items-center gap-1"><Icon name={look().icon} size="sm" tone={look().tone} /><Label tone={look().tone} text={look().text} /></View>
+      <If when={back() || reason()}>{(text) => <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={text()} /></View>}</If>
+    </View>
+  );
+}
 export function stateText(account: Account) {
   const now = account.status, look = stateOf(account);
   return now.state === "cooling" ? t("channels.cooling_for", { time: T.brief(now.until_ms - Date.now()) }) : look.tone === "green" || look.tone === "faint" ? undefined : look.text;
@@ -176,6 +196,8 @@ export function Left(props: { accounts: Account[] }) {
 export const windowTone = (used: number) => (used >= 950 ? "red" : used >= 800 ? "yellow" : "default") as "red" | "yellow" | "default";
 /** 重置时间已过、还没再查的窗口按没用过算。 */
 const usedOf = (one: QuotaWindow) => (one.reset_at_ms > 0 && one.reset_at_ms <= Date.now() ? 0 : one.used_permille);
+/** 用完了、还没到重置时间的窗口，几个都用完时取最晚恢复的。 */
+const spentOf = (account: Account) => account.windows.filter((one) => usedOf(one) >= 1000 && one.reset_at_ms > Date.now()).sort((a, b) => b.reset_at_ms - a.reset_at_ms)[0];
 /** 列头用的短名：单个模型的窗口只写型号。 */
 export const windowName = (label: string) => label.replace(/^\d+[hd] (?=\S)/, "");
 const ORDER = ["5h", "7d"];
@@ -211,12 +233,30 @@ export function Gauge(props: { accounts: Account[]; label: string; reset?: boole
     </If>
   );
 }
-/** 细条，两个节点。 */
+/** 一个账号的额度：每个窗口一行，名字、用了多少、几时重置，顺序和 windowsOf 一样。O(窗口数)。 */
+export function Windows(props: { account: Account; most?: number }) {
+  const list = () => windowsOf([props.account]).slice(0, props.most).map((label) => { const window = props.account.windows.find((one) => one.label === label)!; return { label, used: usedOf(window), reset: window.reset_at_ms }; });
+  return (
+    <View class="w-full">
+      <Each of={list()} key={(one) => one.label}>
+        {(one) => (
+          <View tooltip={tip(`${one().label} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${one().label} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-1.5">
+            <View class="w-7"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
+            <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={windowTone(one().used)} /></View>
+            <Text class={`w-8 text-right text-xs font-semibold tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
+            <Text class="w-6.5 text-right text-xs tabular-nums text-muted-foreground">{one().reset > Date.now() ? T.brief(one().reset - Date.now()) : "–"}</Text>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+/** 细条，两个节点。绿是还多，黄是用了八成，红是快没了。 */
 export const Level = (props: { value: number; tone: "red" | "yellow" | "default" }) => (
-  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-edge" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
+  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
 );
 const FLEET = { ok: "edge", wait: "warning", bad: "destructive", off: "track" } as const;
-const kindOf = (one: Account): keyof typeof FLEET => { const look = stateOf(one); return look.tone === "red" ? "bad" : look.tone === "yellow" ? "wait" : look.tone === "faint" ? "off" : "ok"; };
+export const kindOf = (one: Account): keyof typeof FLEET => { const look = stateOf(one); return look.tone === "red" ? "bad" : look.tone === "yellow" ? "wait" : look.tone === "faint" ? "off" : "ok"; };
 /** 一池账号一条：每个账号一段，多了按比例合成四段。一张 Canvas 一个节点。 */
 export function Fleet(props: { accounts: Account[] }) {
   const parts = () => {

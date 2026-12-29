@@ -17,7 +17,7 @@ function put(list: Banner[]) {
 }
 
 /** 代号开头对应能处理它的页。 */
-const PLACES: Record<string, PageId> = { channels: "channels", plugin: "plugins", plugins: "plugins", plugins_paused: "plugins", plugin_defaults: "plugins", config: "settings", config_missing: "settings", language: "settings", store: "settings" };
+const PLACES: Record<string, PageId> = { channels: "channels", plugin: "plugins", plugins: "plugins", plugins_paused: "plugins", plugin_defaults: "plugins", config: "settings", config_missing: "settings", config_unknown: "settings", language: "settings", store: "settings" };
 const place = (one: Banner) => PLACES[one.code.split(".")[0]];
 
 /** 排在页面标题下、内容上面，占自己的高度；没有提醒时不占地方。网关按严重程度排好了，一次最多显示三条，多的合成一句。关掉的不再显示。 */
