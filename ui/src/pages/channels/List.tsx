@@ -143,6 +143,14 @@ const held = signal(false);
 /** 挪完以后键盘跟着走：同一个分组可能从站点里的一行变成单独一行，也可能反过来。 */
 function follow(row: string, { ids }: { ids: number[] }) {
   if (where().at !== "list") return void cursor.set(row);
+  // 单个分组并进了站点那一段：展开到看得见它。先放键盘位置，新画出来的这一行才会接住焦点。
+  const merged = row[0] === "s" ? undefined : shown().find((one) => one.site && !one.alone && one.list.some((channel) => channel.id === ids[0]));
+  if (merged) {
+    cursor.set(`g${ids[0]}`);
+    if (!isOpen(merged)) open.update((set) => new Set(set).add(merged.id));
+    if (merged.scope.findIndex((channel) => channel.id === ids[0]) >= FEW) full.update((set) => new Set(set).add(merged.id));
+    return;
+  }
   const next = rows().includes(row) ? row : rows().find((one) => one === `g${ids[0]}` || one === `c${ids[0]}`) ?? shown().find((one) => one.list.some((channel) => channel.id === ids[0]))?.row;
   if (next) cursor.set(next);
 }
@@ -247,7 +255,7 @@ export function Movable(props: { row: string; name: string; label: string; onPre
   let view: ViewRef | undefined;
   let handle: ViewRef | undefined;
   // 挪了位置，这一行换到别的格子里画，键盘要跟着行走。
-  effect(() => { const row = props.row; if (untracked(cursor) === row) (untracked(held) ? handle : view)?.focus(); });
+  effect(() => { const row = props.row; if (untracked(cursor) !== row) return; const grip = untracked(held); queueMicrotask(() => (grip ? handle : view)?.focus()); });
   const many = () => carried(props.row).ids.length;
   const grip = () => (
     <If when={!frozen()} else={<View class="w-4" />}>
