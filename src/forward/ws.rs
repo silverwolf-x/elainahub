@@ -1,5 +1,5 @@
 //! 上游 WebSocket（Codex 的 Responses）的客户端一侧，见 docs/plans/96-websocket.md。
-//! 收到的消息边收边改写成 SSE 的 `data:` 事件，转换和记账照旧。时间 O(收发字节)，空间 O(一次读取)。
+//! 边收边改写成 SSE。时间 O(收发字节)，续接记录空间 O(单轮预算)，空闲记录另有总预算。
 //!
 //! 同一条连接上的下一轮只发新增的内容（见 [`Create::message`]），做法和匹配规则照 AxonHub 的
 //! `websocket_retention.go`、`websocket_executor.go`。
@@ -48,6 +48,7 @@ const COOLDOWN: Duration = Duration::from_secs(30);
 const READ: usize = 16 * 1024;
 /// 一条连接最多记这么多上一轮的输出，超过就不记，下一轮发全量。最多 `MAX_IDLE` 条连接。
 const KEPT_OUTPUT: usize = 1024 * 1024;
+const IDLE_RECORD_BYTES: usize = 32 * KEPT_OUTPUT;
 
 const CONTINUATION: u8 = 0;
 const TEXT: u8 = 1;
@@ -141,7 +142,8 @@ pub(crate) struct Sent {
 struct Turned {
     id: String,
     sent: Sent,
-    output: Vec<Box<RawValue>>,
+    output: Box<[Box<RawValue>]>,
+    bytes: usize,
 }
 
 fn put(hash: &mut Hash, bytes: &[u8]) {
@@ -288,28 +290,45 @@ struct Record {
 }
 
 impl Record {
-    /// 收完一条消息。返回 false 表示输出太多，不记了。
+    /// 只接受从零连续递增的完成项。异常只影响下一轮续接。
     fn end(&mut self) -> bool {
+        if self.done.is_some() {
+            return false;
+        }
         let text = |value: Option<&[u8]>| value.and_then(|v| serde_json::from_slice::<String>(v).ok());
         match text(member(&self.message, "type")).as_deref() {
             Some("response.output_item.done") => {
-                let item = member(&self.message, "item");
-                let Some(item) = item.and_then(|item| serde_json::from_slice::<Box<RawValue>>(item).ok()) else {
+                let index = member(&self.message, "output_index").and_then(|v| serde_json::from_slice::<usize>(v).ok());
+                let Some(item) = member(&self.message, "item").filter(|v| v.starts_with(b"{")) else { return false };
+                if index != Some(self.output.len()) {
                     return false;
-                };
-                self.kept += item.get().len();
+                }
+                self.kept += item.len() + size_of::<Box<RawValue>>();
+                if self.kept > KEPT_OUTPUT {
+                    return false;
+                }
+                let Ok(item) = serde_json::from_slice(item) else { return false };
                 self.output.push(item);
             }
             Some("response.completed") => {
                 let response = member(&self.message, "response").unwrap_or_default();
-                if text(member(response, "status")).as_deref() == Some("completed") {
-                    self.done = text(member(response, "id")).filter(|id| !id.is_empty());
+                let output = member(response, "output").and_then(|v| serde_json::from_slice::<Vec<&RawValue>>(v).ok());
+                let Some(output) = output else { return false };
+                if text(member(response, "status")).as_deref() != Some("completed")
+                    || output.len() != self.output.len()
+                    || !output.iter().zip(&self.output).all(|(a, b)| {
+                        a.get() == b.get() || compact(a.get()).is_some_and(|a| Some(a) == compact(b.get()))
+                    })
+                {
+                    return false;
                 }
+                self.done = text(member(response, "id")).filter(|id| !id.is_empty());
             }
+            None => return false,
             _ => {}
         }
         self.message.clear();
-        self.kept <= KEPT_OUTPUT
+        true
     }
 }
 
@@ -351,7 +370,7 @@ struct Decoder {
     open: bool,
     length: u64,
     /// 对端的关闭帧：码和原因。
-    close: Option<String>,
+    close: Option<(u16, String)>,
     record: Option<Record>,
 }
 
@@ -428,6 +447,9 @@ impl Decoder {
             if self.length > MAX_MESSAGE {
                 return Err(io::Error::other("websocket: message too large"));
             }
+            if self.record.as_ref().is_some_and(|r| self.length > (KEPT_OUTPUT - r.kept) as u64) {
+                self.record = None;
+            }
         }
         self.payload = Some(length);
         if length == 0 {
@@ -447,7 +469,7 @@ impl Decoder {
                     Some((code, why)) => (u16::from_be_bytes(*code), why),
                     None => (1005, &[][..]),
                 };
-                self.close = Some(format!("{code} {}", String::from_utf8_lossy(why)).trim_end().to_owned());
+                self.close = Some((code, format!("{code} {}", String::from_utf8_lossy(why)).trim_end().to_owned()));
                 frame(replies, CLOSE, &self.control)?;
             }
             PONG => {}
@@ -527,20 +549,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
         }
     }
 
-    /// 把排着的帧发完。出错说明上游没收到完整的请求。
+    /// 片间收到关闭帧时保留未发的尾部，供 first 判定重放。
     async fn send(&mut self) -> io::Result<()> {
         loop {
             self.io.write_all(&self.out).await?;
             self.out.clear();
             self.io.flush().await?;
-            if self.rest.is_empty() {
+            if self.rest.is_empty() || self.decoder.close.is_some() {
                 return Ok(());
             }
             std::future::poll_fn(|cx| Poll::Ready(self.poll_hear(cx))).await?;
-            if self.decoder.close.is_some() {
-                // 关闭帧之后不能再发数据。上游没收到完整请求，`first` 会把关闭的原因交出去。
-                self.rest.clear();
-            } else {
+            if self.decoder.close.is_none() {
                 self.cut(CONTINUATION)?;
             }
         }
@@ -584,7 +603,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Body for Turn<T> {
             if let Err(e) = this.poll_send(cx) {
                 return Poll::Ready(Some(Err(e)));
             }
-            if let Some(why) = &this.decoder.close {
+            if let Some((_, why)) = &this.decoder.close {
                 return Poll::Ready(Some(Err(io::Error::other(format!("websocket: closed {why}")))));
             }
             let mut read = ReadBuf::new(&mut space);
@@ -627,7 +646,7 @@ pub(crate) struct Last(Turned);
 
 /// 空闲连接和握手冷却。一键一条连接；取走即独占，正忙时调用方另开一条。各操作 O(1)，清理 O(条数)。
 pub(crate) struct Pool<T> {
-    idle: Mutex<HashMap<Key, (Conn<T>, Instant)>>,
+    idle: Mutex<(HashMap<Key, (Conn<T>, Instant)>, usize)>,
     cooled: Mutex<HashMap<(u32, String), Instant>>,
     ids: AtomicU64,
 }
@@ -644,15 +663,29 @@ impl<T> Pool<T> {
     }
 
     pub(crate) fn take(&self, key: Key) -> Option<Conn<T>> {
-        let (conn, since) = self.idle.lock().unwrap_or_else(PoisonError::into_inner).remove(&key)?;
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let (conn, since) = idle.0.remove(&key)?;
+        if let Some(last) = &conn.last {
+            idle.1 -= last.0.bytes;
+        }
         (conn.born.elapsed() < LIFETIME && since.elapsed() < IDLE_CLOSE).then_some(conn)
     }
 
     /// 满了或这个键已经有一条，就关掉。
-    pub(crate) fn put(&self, key: Key, conn: Conn<T>) {
+    pub(crate) fn put(&self, key: Key, mut conn: Conn<T>) {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.len() < MAX_IDLE && conn.born.elapsed() < LIFETIME {
-            idle.entry(key).or_insert((conn, Instant::now()));
+        let (connections, bytes) = &mut *idle;
+        if connections.len() < MAX_IDLE && conn.born.elapsed() < LIFETIME
+            && let std::collections::hash_map::Entry::Vacant(slot) = connections.entry(key)
+        {
+            if let Some(last) = &conn.last {
+                if *bytes + last.0.bytes <= IDLE_RECORD_BYTES {
+                    *bytes += last.0.bytes;
+                } else {
+                    conn.last = None;
+                }
+            }
+            slot.insert((conn, Instant::now()));
         }
     }
 
@@ -668,10 +701,17 @@ impl<T> Pool<T> {
 
     pub(crate) fn sweep(&self) {
         let now = Instant::now();
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, (conn, since)| conn.born.elapsed() < LIFETIME && since.elapsed() < IDLE_CLOSE);
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            let (connections, bytes) = &mut *idle;
+            connections.retain(|_, (conn, since)| {
+                let keep = conn.born.elapsed() < LIFETIME && since.elapsed() < IDLE_CLOSE;
+                if !keep && let Some(last) = &conn.last {
+                    *bytes -= last.0.bytes;
+                }
+                keep
+            });
+        }
         self.cooled.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, until| *until > now);
     }
 }
@@ -738,7 +778,21 @@ impl Live {
     pub(crate) fn lost(&self) -> bool {
         let early = self.early.as_deref().unwrap_or_default();
         let first = memchr::memmem::find(early, b"\n\n").map_or(early, |end| &early[..end]);
-        memchr::memmem::find(first, b"previous_response_not_found").is_some()
+        let Some(data) = first.strip_prefix(b"data: ") else { return false };
+        let mut joined = Vec::new();
+        let json = if data.contains(&b'\n') {
+            for line in first.split(|&b| b == b'\n') {
+                let Some(line) = line.strip_prefix(b"data: ") else { return false };
+                joined.extend_from_slice(line);
+                joined.push(b'\n');
+            }
+            joined.as_slice()
+        } else {
+            data
+        };
+        let Ok(event) = serde_json::from_slice::<Value>(json) else { return false };
+        const LOST: &str = "previous_response_not_found";
+        event["type"] == "error" && (event["code"] == LOST || event["error"]["code"] == LOST)
     }
 
     /// 发出请求。`reused` 的连接先探一下是不是已经被关了：返回 `false` 表示已经关了，一个字节都没写，可以换连接发。
@@ -752,24 +806,25 @@ impl Live {
         Ok(true)
     }
 
-    /// 等第一条消息，留给下一次读；`whole` 时等到它收完。返回 `Some` 是对端一条都没给就发了关闭帧。
+    /// 仅在请求没发完，或首条消息前明确拒绝（1013）时返回可退回 HTTP 的原因。
     pub(crate) async fn first(&mut self, whole: bool) -> io::Result<Option<String>> {
         let Some(turn) = &mut self.turn else { return Ok(None) };
         let mut early = BytesMut::new();
         let got = loop {
             let got = turn.frame().await;
             let Some(Ok(frame)) = got else { break got };
+            let start = early.len().saturating_sub(1);
             if let Some(data) = frame.data_ref() {
                 early.extend_from_slice(data);
             }
-            if !whole || !turn.decoder.open {
+            if !whole || !turn.decoder.open || memchr::memmem::find(&early[start..], b"\n\n").is_some() {
                 self.early = Some(early.freeze());
                 return Ok(None);
             }
         };
         match &turn.decoder.close {
-            Some(why) => Ok(Some(why.clone())),
-            None => got.transpose().map(|_| None),
+            Some((code, why)) if !turn.rest.is_empty() || (*code == 1013 && early.is_empty()) => Ok(Some(why.clone())),
+            _ => got.transpose().map(|_| None),
         }
     }
 
@@ -806,7 +861,9 @@ impl Drop for Live {
         {
             let record = turn.decoder.record.take();
             let last = record.zip(self.sent.take()).and_then(|(record, sent)| {
-                Some(Last(Turned { id: record.done?, sent, output: record.output }))
+                let id = record.done?;
+                let bytes = record.kept + id.capacity() + size_of::<Turned>();
+                Some(Last(Turned { id, sent, output: record.output.into_boxed_slice(), bytes }))
             });
             if let Some(io) = turn.reusable() {
                 self.pool.put(key, Conn { io, id: self.id, born: self.born, last });

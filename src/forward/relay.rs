@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use elaina_plugin::{event, operation, outcome};
+use http_body_util::BodyExt;
 use hyper::HeaderMap;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::CONTENT_LENGTH;
@@ -37,6 +38,7 @@ const MAX_ERROR: usize = 300;
 const IDLE: Duration = Duration::from_secs(180);
 /// 结束事件之后，最多再等这么久让上游关流。
 const LINGER: Duration = Duration::from_secs(2);
+const DRAIN_BYTES: usize = 64 * 1024;
 /// 转换流里客户端这么久没收到东西，就补一个保活。
 const KEEPALIVE: Duration = Duration::from_secs(30);
 /// 一次写最多合并这么多。hyper 的写缓冲最多排 16 段。
@@ -579,6 +581,9 @@ impl Relay {
 
     pub(crate) fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         loop {
+            if self.answer.source.is_some() && self.linger.is_some_and(|until| Instant::now() >= until) {
+                self.finish();
+            }
             if self.emitting || self.answer.source.is_none() {
                 if let Some(chunk) = self.answer.ready.pop_front() {
                     return Poll::Ready(Some(Ok(Frame::data(chunk))));
@@ -835,8 +840,31 @@ impl Drop for Relay {
             return;
         }
         if self.done() {
-            // 客户端看到结束事件就断开了，不等上游关流。
-            self.answer.source = None;
+            // 只有明确的结束事件才续读，沿用原期限。时间 O(尾部字节)，空间 O(一帧)。
+            if let Some(Source::Http(mut body)) = self.answer.source.take()
+                && matches!(self.answer.head.version, hyper::Version::HTTP_10 | hyper::Version::HTTP_11)
+                && let Some(until) = self.linger
+                && Instant::now() < until
+                && !body.is_end_stream()
+            {
+                tokio::spawn(async move {
+                    let mut remaining = DRAIN_BYTES;
+                    while remaining > 0 && Instant::now() < until {
+                        match tokio::time::timeout_at(until, body.frame()).await {
+                            Ok(Some(Ok(frame))) => {
+                                if let Some(chunk) = frame.data_ref() {
+                                    remaining = remaining.saturating_sub(chunk.len());
+                                }
+                            }
+                            Ok(Some(Err(_))) => {
+                                eprintln!("HTTP/1 上游响应尾部读取失败，放弃复用");
+                                break;
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                });
+            }
             return self.settle(outcome::OK, 0, None);
         }
         // 中途断开：按已收到的事件落库，结果由 Log 记成取消。
