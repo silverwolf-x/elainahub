@@ -48,6 +48,8 @@ const COOLDOWN: Duration = Duration::from_secs(30);
 const READ: usize = 16 * 1024;
 /// 一条连接最多记这么多上一轮的输出，超过就不记，下一轮发全量。最多 `MAX_IDLE` 条连接。
 const KEPT_OUTPUT: usize = 1024 * 1024;
+/// completed 还可能带回 instructions、tools 和整份 output，只临时解析，不计入留存。
+const RECORD_MESSAGE: u64 = 4 * 1024 * 1024;
 const IDLE_RECORD_BYTES: usize = 32 * KEPT_OUTPUT;
 
 const CONTINUATION: u8 = 0;
@@ -283,6 +285,8 @@ fn compact(text: &str) -> Option<Vec<u8>> {
 struct Record {
     /// 正在收的这一条消息。
     message: Vec<u8>,
+    /// added 可缺省，但它声明过的最后一项必须有 done。
+    last_added: Option<usize>,
     output: Vec<Box<RawValue>>,
     kept: usize,
     /// 正常说完时的回复 ID。
@@ -297,10 +301,19 @@ impl Record {
         }
         let text = |value: Option<&[u8]>| value.and_then(|v| serde_json::from_slice::<String>(v).ok());
         match text(member(&self.message, "type")).as_deref() {
-            Some("response.output_item.done") => {
+            Some(kind @ ("response.output_item.added" | "response.output_item.done")) => {
                 let index = member(&self.message, "output_index").and_then(|v| serde_json::from_slice::<usize>(v).ok());
+                let Some(index) = index else { return false };
+                if kind == "response.output_item.added" {
+                    if index < self.output.len() || self.last_added.is_some_and(|last| index <= last) {
+                        return false;
+                    }
+                    self.last_added = Some(index);
+                    self.message.clear();
+                    return true;
+                }
                 let Some(item) = member(&self.message, "item").filter(|v| v.starts_with(b"{")) else { return false };
-                if index != Some(self.output.len()) {
+                if index != self.output.len() {
                     return false;
                 }
                 self.kept += item.len() + size_of::<Box<RawValue>>();
@@ -312,17 +325,27 @@ impl Record {
             }
             Some("response.completed") => {
                 let response = member(&self.message, "response").unwrap_or_default();
-                let output = member(response, "output").and_then(|v| serde_json::from_slice::<Vec<&RawValue>>(v).ok());
-                let Some(output) = output else { return false };
                 if text(member(response, "status")).as_deref() != Some("completed")
-                    || output.len() != self.output.len()
-                    || !output.iter().zip(&self.output).all(|(a, b)| {
-                        a.get() == b.get() || compact(a.get()).is_some_and(|a| Some(a) == compact(b.get()))
-                    })
+                    || self.output.is_empty()
+                    || self.last_added.is_some_and(|last| last >= self.output.len())
                 {
                     return false;
                 }
+                if let Some(raw) = member(response, "output") {
+                    let Ok(output) = serde_json::from_slice::<Vec<&RawValue>>(raw) else { return false };
+                    if !output.is_empty()
+                        && (output.len() != self.output.len()
+                            || !output.iter().zip(&self.output).all(|(a, b)| {
+                                a.get() == b.get() || compact(a.get()).is_some_and(|a| Some(a) == compact(b.get()))
+                            }))
+                    {
+                        return false;
+                    }
+                }
                 self.done = text(member(response, "id")).filter(|id| !id.is_empty());
+                if self.done.as_ref().is_none_or(|id| self.kept + id.capacity() > KEPT_OUTPUT) {
+                    return false;
+                }
             }
             None => return false,
             _ => {}
@@ -447,7 +470,7 @@ impl Decoder {
             if self.length > MAX_MESSAGE {
                 return Err(io::Error::other("websocket: message too large"));
             }
-            if self.record.as_ref().is_some_and(|r| self.length > (KEPT_OUTPUT - r.kept) as u64) {
+            if self.length > RECORD_MESSAGE {
                 self.record = None;
             }
         }
