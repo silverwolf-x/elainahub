@@ -12,6 +12,7 @@ use elaina_plugin::protocol;
 use crate::gemini::NO_SIGNATURE;
 use crate::ir::{Losses, Part, Request, Seal, Text, Thinking};
 use crate::json::{self, Kind, Node};
+use crate::search;
 
 pub const TAG: &str = "elaina:";
 
@@ -238,6 +239,14 @@ fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
 }
 
 fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
+    if item.str("type") == Some("web_search_call") && item.str("id").is_some_and(|id| id.starts_with("ws_elaina:")) {
+        let mut text = String::new();
+        json::object(&mut text, |o| {
+            o.str("role", "assistant");
+            o.str("content", &search::call_history(item.get("action")));
+        });
+        return Cleaned::Changed(text);
+    }
     if item.str("type") != Some("reasoning") {
         return Cleaned::Same;
     }
@@ -290,6 +299,7 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
 
 /// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。
 fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
+    let anthropic = vendor == "anthropic";
     let Some(content) = item.get("content") else { return Cleaned::Same };
     let Kind::List(blocks) = &content.kind else { return Cleaned::Same };
     let (mut changed, mut lost, mut thinks, mut tools) = (false, false, false, false);
@@ -305,6 +315,28 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
                     renumbered(block, "id")
                 }
                 "tool_result" => renumbered(block, "tool_use_id"),
+                // 从别家换回来时，我们造的搜索块没有 `encrypted_content`，原样发给 Anthropic 会被拒。
+                "server_tool_use" | "web_search_tool_result" if ours(block) || !anthropic
+                    && (block.str("name") == Some("web_search") || block.str("type") == Some("web_search_tool_result")) => {
+                    let words = search::history(block).unwrap_or_else(|| "[Web search unavailable]".to_owned());
+                    let mut new = String::new();
+                    json::object(&mut new, |o| {
+                        o.str("type", "text");
+                        o.str("text", &words);
+                    });
+                    Cleaned::Changed(new)
+                }
+                "text" if block.list("citations").iter().any(|c| {
+                    c.str("type") == Some("web_search_result_location")
+                        && (!anthropic || c.str("encrypted_index").is_none())
+                }) => {
+                    let mut new = String::new();
+                    json::object(&mut new, |o| {
+                        o.str("type", "text");
+                        o.str("text", block.str("text").unwrap_or_default());
+                    });
+                    Cleaned::Changed(new)
+                }
                 kind => {
                     thinks |= kind == "redacted_thinking";
                     Cleaned::Same
@@ -332,6 +364,10 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
         "[]" => Cleaned::Dropped,
         _ => Cleaned::Changed(replaced(item.raw, content.raw, &text)),
     }
+}
+
+fn ours(block: &Node<'_>) -> bool {
+    block.str("id").or_else(|| block.str("tool_use_id")).is_some_and(|id| id.starts_with(search::OURS))
 }
 
 fn renumbered(block: &Node<'_>, key: &str) -> Cleaned {

@@ -56,6 +56,16 @@ impl Cite {
     }
 }
 
+/// 上游做过的一次联网搜索。
+#[derive(Clone)]
+pub struct Searched {
+    pub id: String,
+    pub queries: Vec<String>,
+    /// 网址和标题。
+    pub sources: Vec<(String, String)>,
+    pub failed: bool,
+}
+
 /// 按客户端的协议写。每个方法都把字节追加到 `out`。块一个一个来，不会交错。
 pub trait Writer: Send {
     fn start(&mut self, id: &str, model: &str, out: &mut String);
@@ -66,6 +76,8 @@ pub trait Writer: Send {
     fn image(&mut self, _url: &str, _out: &mut String) {}
     /// 下一个工具调用的 Gemini 思考签名。只有 Chat 客户端放得下。
     fn sign(&mut self, _seal: &str) {}
+    /// 搜索过程和来源，与客户端执行的函数调用分开。
+    fn searched(&mut self, _found: &Searched, _out: &mut String) {}
     /// 正文引用的网址。
     fn cite(&mut self, _cite: &Cite, _out: &mut String) {}
     /// 推理块结束，带着给客户端的签名。
@@ -128,6 +140,7 @@ enum Waiting {
     Text(String),
     Image(String),
     Cite(Cite),
+    Search(Searched),
     Thinking(String),
     Seal(String, bool, Option<&'static str>),
 }
@@ -289,17 +302,9 @@ impl Flow {
         self.writer.image(url, &mut self.out);
     }
 
-    /// Messages 的引用要服务器给的 `encrypted_index`，造不出来，记下来。上游重发同一条只算一次。
+    /// 上游重发同一条只算一次。
     /// 时间 O(网址长度)，空间 O(引用总长)。
     pub fn cite(&mut self, cite: Cite) {
-        if self.client == protocol::MESSAGES {
-            self.losses.add("response.annotations");
-            return;
-        }
-        self.send_cite(cite);
-    }
-
-    fn send_cite(&mut self, cite: Cite) {
         if self.queued(|| Waiting::Cite(cite.clone())) {
             return;
         }
@@ -308,6 +313,14 @@ impl Flow {
         }
         self.end_thought();
         self.writer.cite(&cite, &mut self.out);
+    }
+
+    pub fn searched(&mut self, found: Searched) {
+        if self.queued(|| Waiting::Search(found.clone())) {
+            return;
+        }
+        self.end_thought();
+        self.writer.searched(&found, &mut self.out);
     }
 
     pub fn thinking(&mut self, text: &str) {
@@ -499,7 +512,8 @@ impl Flow {
                 Waiting::Boundary => self.text_boundary(),
                 Waiting::Text(text) => self.text(&text),
                 Waiting::Image(url) => self.image(&url),
-                Waiting::Cite(cite) => self.send_cite(cite),
+                Waiting::Cite(cite) => self.cite(cite),
+                Waiting::Search(found) => self.searched(found),
                 Waiting::Thinking(text) => self.thinking(&text),
                 Waiting::Seal(value, redacted, of) => self.seal_from(of, &value, redacted),
                 Waiting::Call { slot, id, name, args, ended, seal } => {
@@ -595,6 +609,7 @@ impl Ids {
 pub enum Piece {
     Text(String, std::ops::Range<usize>),
     Image(String),
+    Search(Searched),
     Thinking { text: String, seal: Option<String> },
     Call { id: String, name: String, namespace: Option<String>, form: Form, args: String, seal: Option<String> },
 }
@@ -655,6 +670,10 @@ impl Writer for Collector {
 
     fn sign(&mut self, seal: &str) {
         self.sign = Some(seal.to_owned());
+    }
+
+    fn searched(&mut self, found: &Searched, _out: &mut String) {
+        self.answer.pieces.push(Piece::Search(found.clone()));
     }
 
     fn cite(&mut self, cite: &Cite, _out: &mut String) {
