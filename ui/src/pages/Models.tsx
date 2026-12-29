@@ -9,7 +9,7 @@ import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { channelName, New, naming } from "./models/Route";
-import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
+import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setAuto, setPattern, split, turn } from "./models/state";
 import { Cached } from "./requests/cells";
 
 type Tab = "all" | "off" | "unpriced" | "held" | "loose" | "custom";
@@ -196,7 +196,7 @@ function LooseRow(props: { name: string }) {
     const target = byName().get(official) ?? { official, vendor: "", pattern: rule(official), builtin: true, changed: false, enabled: true, members: [], about: null };
     void setPattern(target, `${target.pattern}|${literal(one().model)}`, t("models.moved_to", { name: official }));
   };
-  const flip = (on: boolean) => void change([{ name: one().model, field: "enabled", value: on ? null : false }], [{ name: one().model, field: "enabled", value: on ? false : null }], on ? t("common.enabled") : t("common.disabled"));
+  const flip = (on: boolean) => void turn([{ name: one().model, enabled: one().enabled }], on);
   return (
     <View class={`min-h-13 flex-wrap bg-card py-1.5 ${ROW}`}>
       <View class="min-w-40 flex-1 gap-0.5"><View class="flex-row"><Jump label={t("common.see_of", { name: one().model })} query={{ model: one().model }}><Label mono text={one().model} /></Jump></View><Label size="xs" tone="muted" text={channelNames(one().channel_ids)} /></View>
@@ -258,6 +258,14 @@ const tabs = (): { value: Tab; text: string }[] => {
     ...some("held", t("models.held"), heldByName().size), ...some("loose", t("models.loose"), looseByName().size), { value: "custom", text: `${t("models.custom")} ${data()?.models.length || ""}`.trim() }];
 };
 
+/** 对外提供几个、上游共有几个。O(名字数)。 */
+const exposed = () => {
+  const listed = names().filter((one) => one.members.length);
+  const loose = data()?.unnamed ?? [];
+  const on = new Set([...listed.filter((one) => one.enabled).map((one) => one.official), ...loose.filter((one) => one.enabled).map((one) => one.model), ...(data()?.models ?? []).map((one) => one.name)]);
+  return { n: on.size, total: listed.length + loose.length };
+};
+
 function Toolbar() {
   const able = () => COMMON.find((one) => one.key === canFilter());
   return (
@@ -268,7 +276,14 @@ function Toolbar() {
       </If>
       <If when={able()}>{(one) => <FilterChip text={one().text} icon={one().icon} on onChange={() => canFilter.set(null)} />}</If>
       <If when={tab() === "held" && heldByName().size}><Button text={t("models.use_all")} onPress={() => confirming.set([...heldByName().keys()])} /></If>
+      <If when={tab() === "off"}><Button text={t("models.enable_all")} onPress={() => void turn(named(shown()), true)} /></If>
+      <If when={tab() === "loose" && [...looseByName().values()].some((one) => !one.enabled)}><Button text={t("models.enable_all")} onPress={() => void turn([...looseByName().values()].filter((one) => has(one.model)).map((one) => ({ name: one.model, enabled: one.enabled })), true)} /></If>
       <If when={!narrow()}><View class="flex-1" /></If>
+      <Label size="xs" tone="muted" text={t("models.exposed", exposed())} />
+      <View tooltip={tip(t("models.auto_new_help"))} class="flex-row items-center gap-2">
+        <Label size="xs" text={t("models.auto_new")} />
+        <Switch label={t("models.auto_new")} on={data()!.auto_enable_models} onChange={(on) => void setAuto(on)} />
+      </View>
       <Source />
     </View>
   );

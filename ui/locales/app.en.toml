@@ -936,6 +936,12 @@ alias_covers = "Channels where this alias exists and will be replaced: %{n}."
 batch_saved = "Updated (%{what})"
 
 [models]
+auto_new = "Enable new models automatically"
+auto_new_help = "When off, only models switched on here and custom models are served; models added upstream later stay disabled"
+auto_on = "New models are enabled automatically"
+auto_off = "New models are disabled by default"
+exposed = "Serving %{n}, %{total} upstream"
+enable_all = "Enable all"
 abilities = "Capabilities"
 context = "Max input"
 max_output = "Max output"

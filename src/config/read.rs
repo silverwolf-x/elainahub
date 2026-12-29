@@ -493,7 +493,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
     }
     if let Some(server) = root.child("server")? {
         server.known(&[
-            "listen", "allowed_hosts", "proxy", "replay_unknown", "sticky_minutes", "quota_percent", "retry_empty",
+            "listen", "allowed_hosts", "proxy", "replay_unknown", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
             "strategy", "sticky", "max_tries", "stream_timeout", "first_timeout",
         ]);
         let listen = server.text("listen")?;
@@ -502,6 +502,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         config.allowed_hosts = server.list("allowed_hosts")?.unwrap_or_default();
         config.proxy = proxy(&server, secret)?;
         config.replay_unknown = server.flag("replay_unknown")?.unwrap_or(true);
+        config.auto_enable_models = server.flag("auto_enable_models")?.unwrap_or(true);
         config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
         config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);
@@ -602,7 +603,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
             if let Some(pattern) = &pattern {
                 names::compile(pattern).map_err(|why| node.wrong("pattern", why))?;
             }
-            let enabled = node.flag("enabled")?.unwrap_or(true);
+            let enabled = node.flag("enabled")?;
             let split = node.flag("split")?.unwrap_or(true);
             config.names.insert(name.to_owned(), NameConfig { pattern, enabled, split });
         }

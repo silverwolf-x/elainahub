@@ -582,6 +582,8 @@ pub struct Routes {
     pub(crate) index: Names,
     /// 用户自己定义的模型，停用名字管不到它们。
     own: BTreeSet<String>,
+    /// 自定义通配去掉星号。
+    own_starts: Vec<String>,
 }
 
 pub(crate) fn bare(model: &str) -> &str {
@@ -786,7 +788,8 @@ impl Routes {
             all.extend(source.channel.aliases.keys().map(String::as_str));
             all.extend(source.officials.keys().map(|name| &**name));
         }
-        all.retain(|name| own.contains_key(name) || !index.is_off(name));
+        // 渠道的通配要留着：放不放行看请求的具体名字。
+        all.retain(|name| own.contains_key(name) || !index.is_off(name) || name.ends_with('*') && !index.denied(name));
         let table = |from: Protocol| {
             let offers = |native| sources.iter().map(|s| (s, s.seats(pool, from, native))).collect::<Vec<Offer<'_>>>();
             let (all_native, offers) = (offers(true), offers(false));
@@ -857,14 +860,18 @@ impl Routes {
         let tables = Protocol::ALL.map(table);
         let listed = |name: &&&str| !name.ends_with('*') && (own.contains_key(**name) || !folded.contains(**name));
         let names = all.iter().filter(listed).map(|name| (*name).to_owned()).collect();
+        let own_starts = own.keys().filter_map(|name| name.strip_suffix('*')).map(str::to_owned).collect();
         let own = own.keys().map(|name| (*name).to_owned()).collect();
-        Ok(Routes { tables, names, index, own })
+        Ok(Routes { tables, names, index, own, own_starts })
     }
 
-    /// 用户停用了这个名字。
+    /// 这个名字不对外。列模型和收请求都用它。
+    /// 时间 O(1)（渠道列出过的名字），空间 O(名字数)，建表时算好。
     pub fn is_off(&self, model: &str) -> bool {
-        let model = model.strip_prefix(VIA).unwrap_or(model);
-        self.index.is_off(model) && !self.own.contains(model)
+        let model = bare(model.strip_prefix(VIA).unwrap_or(model));
+        // 自定义通配盖得住没写开关的名字，盖不住明确关掉的。
+        let custom = || !self.index.denied(model) && self.own_starts.iter().any(|start| model.starts_with(start.as_str()));
+        self.index.is_off(model) && !self.own.contains(model) && !custom()
     }
 
     /// 先找一模一样的名字，再找最长的通配，最后是没写模型列表的渠道。停用的名字不给后两种。

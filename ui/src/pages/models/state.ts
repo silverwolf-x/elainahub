@@ -69,7 +69,7 @@ export interface Edit { name: string; field: "enabled" | "pattern" | "split"; va
 function show(edits: Edit[]) {
   const now = data();
   if (!now) return;
-  const on = new Map(edits.filter((one) => one.field === "enabled").map((one) => [one.name, one.value !== false]));
+  const on = new Map(edits.filter((one) => one.field === "enabled").map((one) => [one.name, Boolean(one.value ?? now.auto_enable_models)]));
   data.set({
     ...now,
     names: now.names.map((one) => (on.has(one.official) ? { ...one, enabled: on.get(one.official)! } : one)),
@@ -121,8 +121,8 @@ export async function reroute(name: string, targets: Target[], text: string) {
   if (await write(entry(targets))) toast({ text, undo: () => void write(entry(old)) });
 }
 
-/** 默认就是启用，所以打开写 null。 */
-const flag = (name: string, on: boolean): Edit => ({ name, field: "enabled", value: on ? null : false });
+/** 和默认一样的写 null。默认开还是关看“新模型自动启用”。 */
+const flag = (name: string, on: boolean): Edit => ({ name, field: "enabled", value: on === data()!.auto_enable_models ? null : on });
 export function turn(list: { name: string; enabled: boolean }[], on: boolean) {
   const moved = list.filter((one) => one.enabled !== on);
   return change(moved.map((one) => flag(one.name, on)), moved.map((one) => flag(one.name, !on)), t(on ? "models.enabled_n" : "models.disabled_n", { n: moved.length }));
@@ -132,3 +132,11 @@ export const split = (name: string, on: boolean, text: string) =>
   change([{ name, field: "split", value: on ? null : false }], [{ name, field: "split", value: on ? false : null }], text);
 export const setPattern = (one: Official, pattern: string | null, text: string) =>
   change([{ name: one.official, field: "pattern", value: pattern }], [{ name: one.official, field: "pattern", value: one.changed ? one.pattern : null }], text);
+
+/** 关掉时，同一次保存把开着的官方名和自定义模型写成明确启用；没关联的名字不写，也就是停用。撤销一次全回去。 */
+export async function setAuto(on: boolean) {
+  const now = data()!;
+  const keep = on ? [] : [...new Set([...now.names.filter((one) => one.enabled).map((one) => one.official), ...now.models.map((one) => one.name)])];
+  const set = (auto: boolean, value: true | null) => ({ [pointer("server", "auto_enable_models")]: auto, ...Object.fromEntries(keep.map((name) => [pointer("name", name, "enabled"), value])) });
+  if (await write(set(on, on ? null : true))) toast({ text: t(on ? "models.auto_on" : "models.auto_off"), undo: () => void write(set(!on, null)) });
+}

@@ -1,7 +1,7 @@
 # 13 模型：别名、分组、换路、场景
 
 ## 用户看到什么
-「模型」页一行一个名字，点开是几层目标，拖动排序。例如 `cheap` 第一层用 DeepSeek，第二层用 Kimi。不建也能用：渠道自己有的模型自动出现。支持 `gpt-*` 这样的通配。起标题、压缩这类小请求可以自动走便宜模型。
+「模型」页一行一个名字，点开是几层目标，拖动排序。例如 `cheap` 第一层用 DeepSeek，第二层用 Kimi。不建也能用：渠道自己有的模型默认自动出现（见下面“对外名单”）。支持 `gpt-*` 这样的通配。起标题、压缩这类小请求可以自动走便宜模型。
 
 ## 别人怎么做，弱在哪
 - GoModel `internal/virtualmodels/types.go:30-75`（MIT）：一个「虚拟模型」概念管别名、分流和转移。照这个思路。
@@ -28,6 +28,18 @@
 - 停用的模型留在“在用”里，开关显示关着。
 - 有没归类的名字而列表是空的时候，页面说明并给按钮过去。
 - “立即同步”每次都有回话：按钮旁写上次同步时间或失败原因，另弹一条提示。
+
+## 对外名单
+模型页是唯一的名单。`/v1/models`、`/models` 和请求放行用同一个判断 `Routes::is_off`，关着的请求 404。全局开关 `server.auto_enable_models`（页面叫“新模型自动启用”，默认开）关掉后，没明确启用的名字一律停用；自定义模型总是开着，自定义通配盖得住没写开关的名字，渠道通配别名盖不住。网关自己的测试和探测不经过这个判断。
+
+别人怎么做：
+- axonhub `internal/server/biz/system_default.go:92-93`：`query_all_channel_models` 和 `fallback_to_channels_on_model_not_found` 默认都是 true；`biz/model.go:791` 关掉后列表只给配置过的模型，`orchestrator/candidates.go:116` 关掉后请求报模型无效。
+- sub2api `backend/internal/domain/model_allowlist.go:3`：分组白名单默认不开，开了同时过滤列表和请求。
+- new-api `controller/model.go:268`：列表只给分组里启用了的模型。
+
+跟共识：默认全部对外，收紧后列表和请求一起管。不同：axonhub 分两个开关，这里合成一个，因为要求是“列出的等于能请求的”；sub2api 按分组配，这里没有分组，放全局。
+
+时间：请求时 O(1) 查表（自定义通配 O(通配数)，同原有通配）；空间 O(名字数)。
 
 ## 模型名归类
 中转把同一个型号写成 `DeepSeek-Flash`、`deepseek/deepseek-v4-flash`、`deepseek-flash-free`、`[xx]deepseek-flash-1017`。官方名和价格同一个来源：插件的 `models()` 给出 `[{name, vendor, same}]`，由 `cost` 的价表提供，不另存名字表。插件关掉就不归类。
