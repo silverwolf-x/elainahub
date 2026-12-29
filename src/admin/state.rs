@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{hidden, sites, upstreams};
-use crate::accounts::key_tail;
+use crate::accounts::{key_tail, official_anthropic};
 use crate::channels::discover;
 use crate::config::{Channel, Role};
 use crate::forward::upstream::mask_proxy;
 use crate::routing::route::bare;
-use crate::types::{ChannelView, Secret};
+use crate::types::{ChannelView, Secret, SpendView};
 use crate::{App, Snapshot};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
@@ -34,6 +34,12 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         hidden: channel.hidden.iter().map(hidden::view).collect(),
         check: app.checks().get(&channel.id).cloned(),
         accounts,
+        spend: official_anthropic(channel).then(|| SpendView {
+            has_key: !channel.spend.admin_key.is_empty(),
+            credit: channel.spend.credit,
+            credit_day: channel.spend.credit_day,
+            credit_since: channel.spend.credit_since.clone(),
+        }),
     }
 }
 

@@ -124,6 +124,7 @@ fn many_requests_refresh_once_and_save_first() {
         base_url: String::new(),
         discovery,
         hidden: Vec::new(),
+        spend: Default::default(),
     };
     let pool = Arc::new(Pool::new(secrets.clone(), Arc::new(Upstreams::new())));
     pool.sync(std::slice::from_ref(&channel), "");

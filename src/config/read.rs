@@ -12,7 +12,7 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 use super::UpdateChannel;
 use super::{
     Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, NameConfig, Role,
-    SiteConfig, host,
+    SiteConfig, SpendConfig, host,
 };
 use crate::accounts::import::refuse_admin_key;
 use crate::channels::discover;
@@ -309,6 +309,10 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "allow_private",
         "aliases",
         "account",
+        "admin_key",
+        "api_credit",
+        "credit_day",
+        "credit_since",
     ]);
     let id = node.id()?;
     let preset = node.text("channel")?;
@@ -365,6 +369,26 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
     if let Some(models) = node.list("models")? {
         discovery.models = models;
     }
+    let admin_key = node.text("admin_key")?;
+    let real = if is_reference(&admin_key) { secret(&admin_key) } else { Some(Secret::ApiKey(admin_key.clone())) };
+    if let Some(Secret::ApiKey(real)) = real
+        && !real.is_empty()
+        && !real.starts_with("sk-ant-admin")
+    {
+        return Err(node.wrong("admin_key", Said::new("config.admin_key")));
+    }
+    let credit_since = node.text("credit_since")?;
+    let dated = credit_since.len() == 10
+        && credit_since.bytes().enumerate().all(|(at, b)| if at == 4 || at == 7 { b == b'-' } else { b.is_ascii_digit() });
+    if !credit_since.is_empty() && !dated {
+        return Err(node.wrong("credit_since", Said::new("config.credit_since")));
+    }
+    let spend = SpendConfig {
+        admin_key,
+        credit: node.get("api_credit", Said::new("config.need_decimal"), decimal)?.unwrap_or(0.0),
+        credit_day: node.number("credit_day", 0, 0..=28)?,
+        credit_since,
+    };
     let own_strategy = node.choice("strategy", STRATEGIES)?;
     let own_sticky = node.flag("sticky")?;
     let own_first_timeout = match node.number("first_timeout", 0u32, 0..=240)? {
@@ -395,6 +419,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         allow_private: node.flag("allow_private")?.unwrap_or(false),
         aliases: node.map("aliases")?,
         accounts,
+        spend,
         base_url,
         discovery,
         hidden: found.hidden,

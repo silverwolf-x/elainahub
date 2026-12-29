@@ -17,9 +17,9 @@ import { keyOf, test, testable, testAll, testing } from "./test";
 
 // ---- 版面：每种宽度一份列宽，表头和行共用
 const SPAN = {
-  wide: { short: false, accounts: 96, gauge: 56, gap: 14, money: 76, today: 76, recent: 70, space: 20 },
-  mid: { short: false, accounts: 60, gauge: 42, gap: 10, money: 66, today: 60, recent: 70, space: 12 },
-  slim: { short: true, accounts: 56, gauge: 42, gap: 10, money: 64, today: 58, recent: 0, space: 12 },
+  wide: { short: false, accounts: 96, gauge: 60, gap: 14, money: 76, today: 76, recent: 70, space: 20 },
+  mid: { short: false, accounts: 60, gauge: 56, gap: 10, money: 66, today: 60, recent: 70, space: 12 },
+  slim: { short: true, accounts: 56, gauge: 56, gap: 10, money: 64, today: 58, recent: 0, space: 12 },
 };
 /** 窗口多宽用哪份；card 是一行放不下，改画卡片。 */
 const size = computed(() => { const width = windowSize().width; return width < 1180 ? "card" as const : width < 1400 ? "slim" as const : width < 1700 ? "mid" as const : "wide" as const; });

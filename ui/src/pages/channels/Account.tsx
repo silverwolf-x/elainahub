@@ -20,12 +20,12 @@ export const opened = signal<number | null>(null);
 export const signedIn = (one: Account) => one.kind === "codex" || one.kind === "claude";
 /** 能让它马上再试一次的：在冷却、被禁用、登录失效，或者部分模型受限。 */
 export const recoverable = (one: Account) => ["cooling", "restricted", "needs_login"].includes(one.status.state) || one.limited.length > 0;
-type Action = "reset" | "refresh" | "usage" | "balance" | "reset-credit";
+type Action = "reset" | "refresh" | "quota" | "reset-credit";
 /** 对一个账号做一件事。转圈按账号记，别的行不跟着转。 */
 export const act = (one: Account, action: Action, text: string) => run(action + one.id, async () => { const got = await accountAction(one.id, action); await load(); toast(say(got.message) || text); });
 export const retry = (one: Account) => act(one, "reset", t("channels.usable_again"));
 export const refreshToken = (one: Account) => act(one, "refresh", t("channels.token_refreshed"));
-export const checkQuota = (one: Account) => act(one, signedIn(one) ? "usage" : "balance", t("channels.updated"));
+export const checkQuota = (one: Account) => act(one, "quota", t("channels.updated"));
 export const signAgain = (channel: Channel, one: Account) => void loginTo(channel.id, one.kind as "codex" | "claude");
 
 /** 账号的更多菜单，渠道列表和账号表共用。extra 是只有账号表才有的几项。 */
@@ -78,10 +78,10 @@ export function AccountDrawer(props: { channel: Channel }) {
               <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} see={one().last_used_ms > 0 ? { label: t("channels.see_account_requests"), query: { account: String(one().id) }, before: close } : undefined} />
               <Fact name={t("channels.last_error")} tone="red" text={say(one().last_error)} see={{ label: t("board.see_failed"), query: { account: String(one().id), ...FAILURES }, before: close }} />
             </Section>
-            <If when={one().kind !== "client_login" && sharingSite(props.channel.id) === undefined}>
-              <Section title={signedIn(one()) ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy()[`usage${one().id}`] || busy()[`balance${one().id}`]} onPress={() => void checkQuota(one())} />}>
+            <If when={one().kind !== "client_login" && (one().plan_quota || sharingSite(props.channel.id) === undefined)}>
+              <Section title={one().plan_quota ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy()[`quota${one().id}`]} onPress={() => void checkQuota(one())} />}>
                 <If when={one().windows.length}><Windows account={one()} /></If>
-                <If when={signedIn(one())} else={<View class="flex-row items-center gap-2"><Left accounts={[one()]} /><Label size="xs" tone="muted" grow wrap text={say(one().balance?.error) || (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
+                <If when={one().plan_quota} else={<View class="flex-row items-center gap-2"><Left accounts={[one()]} /><Label size="xs" tone="muted" grow wrap text={say(one().balance?.error) || (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
                   <If when={!one().windows.length}><Label tone="muted" text={say(one().usage_error) || t("channels.never_checked")} /></If>
                   <If when={one().reset_credits?.available}>{(count) => <View class="flex-row items-center gap-2"><Label grow text={t("channels.reset_credits", { n: count() })} /><Button size="sm" text={t("channels.use_one")} busy={busy()[`reset-credit${one().id}`]} onPress={() => asking.set(true)} /></View>}</If>
                 </If>
