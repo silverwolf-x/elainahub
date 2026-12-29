@@ -134,7 +134,7 @@ export function State(props: { account: Account }) {
   return (
     <View tooltip={tip([look().text, look().note].filter(Boolean).join("\n"))} class="w-full min-w-0">
       <View class="h-5 flex-row items-center gap-1"><Icon name={look().icon} size="sm" tone={look().tone} /><Label tone={look().tone} text={look().text} /></View>
-      <If when={[back(), reason()].filter(Boolean).join(" · ")}>{(text) => <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={text()} /></View>}</If>
+      <If when={back() || reason()}>{(text) => <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={text()} /></View>}</If>
     </View>
   );
 }

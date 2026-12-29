@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { computed, View } from "nsh";
+import { computed, View, windowSize } from "nsh";
 import { inputOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, Pill, type PillSpec, protocolPill, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
@@ -97,9 +97,11 @@ const rounds = computed(() => {
 const renamed = (row: Row) => (row.upstream_model !== row.model ? row.upstream_model : "");
 const channelOf = (row: Row) => row.channel || t("requests.no_channel");
 
+/** 窄于 1440 时接口列写短名，省出的宽度给模型名。 */
+const tight = () => windowSize().width < 1440;
 /** 一格一个数字，靠右；相关的小数字在第二行。默认的列加起来 958 以内，窗口 1200 宽时不用横着滚，中英文都是。 */
 export const columns: Column<Row>[] = [
-  { key: "time", get title() { return t("requests.time"); }, get width() { return T.wide(108, 116); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
+  { key: "time", get title() { return t("requests.time"); }, get width() { return tight() ? 108 : T.wide(108, 116); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
       <View class="flex-row items-center gap-1.5"><Status row={row()} /><Tries row={row()} /></View>
     ) },
@@ -108,9 +110,9 @@ export const columns: Column<Row>[] = [
     // 看一场对话时每行都是同一个编号，改写第几轮。
     cell: (row) => <If when={rounds().get(row().id)} else={<Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />}>{(at) => <Label text={String(at().n)} />}</If>,
     second: (row) => <If when={rounds().get(row().id)?.moved}><Icon name="warn" size="sm" tone="yellow" label={t("requests.moved")} /></If> },
-  { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(88, 84); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", get title() { return t("common.channel"); }, get width() { return tight() ? 76 : T.wide(88, 84); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get width() { return T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
+  { key: "model", get title() { return t("common.model"); }, get width() { return tight() ? T.wide(160, 158) : T.wide(126, 118); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => only("model", row.model, row.model),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => (
       // “请求的 → 实际的”比模型列缩进后的位置长，这一种不缩进。
@@ -128,7 +130,7 @@ export const columns: Column<Row>[] = [
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     // 发给上游的强度不一样时才写。
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Label size="xs" tone="muted" text={`→ ${sent()}`} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
-  { key: "protocol", get title() { return t("common.api"); }, width: 84, pills: (row) => [{ ...protocolPill(row.protocol), text: protocolName(row.protocol) }],
+  { key: "protocol", get title() { return t("common.api"); }, get width() { return tight() ? 66 : 84; }, pills: (row) => [{ ...protocolPill(row.protocol), text: tight() ? protocolShort(row.protocol) : protocolName(row.protocol) }],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => only("protocol", row.protocol, protocolPill(row.protocol).text),
     second: (row) => (
       <If when={converted(row())}><View class="-ml-1.75"><Pill text={`→ ${protocolShort(row().upstream_protocol!)}`} tone={row().upstream_protocol!} tip={t("requests.converted", { name: protocolPill(row().upstream_protocol!).text })} /></View></If>
@@ -137,7 +139,7 @@ export const columns: Column<Row>[] = [
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
   { key: "key", get title() { return t("common.key"); }, width: 112, hidden: true, text: (row) => row.key || row.plugin || "–", press: (row) => (row.key ? toggle("key", row.key) : open(row.id)), hint: (row) => (row.key ? only("key", row.key, row.key) : t("requests.see_detail")) },
   // 照官方的定义分两组：缓存读取、写入都是输入的一部分，推理是输出的一部分。命中率挨着输入，它的分母就是总输入。
-  { key: "tokens", get title() { return t("common.tokens"); }, width: 196, share: 2, align: "end", press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"), parts: [
+  { key: "tokens", get title() { return t("common.tokens"); }, get width() { return tight() ? T.wide(196, 190) : 196; }, share: 2, align: "end", press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"), parts: [
     { key: "input", get title() { return t("common.input"); }, get note() { return t("requests.input_note"); }, width: 60, sort: true, amount: { kind: "tokens", value: (row) => (used(row) ? inputOf(row.usage) : null) },
       second: (row) => <If when={row().usage.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If> },
     { key: "cache_rate", get title() { return t("requests.hit_rate"); }, get note() { return `${t("requests.hit_note")}\n${T.bands("cache")}`; }, width: 60, sort: true, amount: { kind: "percent", value: (row) => rateOf(row.usage), tone: (row) => T.level.cache(rateOf(row.usage)) },
@@ -152,7 +154,7 @@ export const columns: Column<Row>[] = [
     amount: { kind: "time", digits: 1, value: (row) => row.ttft_ms, tone: (row) => T.level.first(row.ttft_ms) },
     // 进行中的还不知道是不是 WS，先不写。
     second: (row) => <If when={!row().flying}><Tap label={only("transport", transportOf(row()), transportPill(transportOf(row())).text)} onPress={() => toggle("transport", transportOf(row()))}><Pill {...transportPill(transportOf(row()))} /></Tap></If> },
-  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, icon: "duration", width: 80, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
+  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, icon: "duration", get width() { return tight() ? T.wide(76, 80) : 80; }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];

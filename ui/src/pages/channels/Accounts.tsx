@@ -128,7 +128,7 @@ export function Accounts(props: { channel: Channel }) {
     { key: "load", get title() { return t("channels.concurrency_short"); }, get note() { return t("channels.concurrency_note"); }, width: 64, whole: true, asc: false, sort: (one) => one.inflight, cell: (row) => <Load account={row()} /> },
     { key: "state", get title() { return t("common.status"); }, get width() { return T.wide(108, 128); }, whole: true, asc: false, sort: (one) => STATES.findIndex((state) => state.value === kindOf(one)), cell: (row) => <State account={row()} /> },
     { key: "on", get title() { return t("common.enable"); }, width: 50, share: 0, whole: true, cell: (row) => <Enable channel={props.channel} account={row()} /> },
-    { key: "usage", get title() { return t("common.quota"); }, get note() { return t("channels.quota_note"); }, get width() { return T.wide(146, 136); }, whole: true, get hidden() { return !list().some((one) => one.windows.length || (one.balance && !one.balance.error)); }, asc: false, sort: (one) => Math.max(0, ...one.windows.map((window) => window.used_permille)) || null, cell: (row) => <Usage account={row()} /> },
+    { key: "usage", get title() { return t("common.quota"); }, get note() { return t("channels.quota_note"); }, get width() { return T.wide(146, 136); }, whole: true, asc: false, sort: (one) => Math.max(0, ...one.windows.map((window) => window.used_permille)) || null, cell: (row) => <Usage account={row()} /> },
     { key: "priority", get title() { return t("common.priority"); }, get note() { return t("channels.priority_help"); }, width: 84, share: 0, whole: true, sort: (one) => one.priority,
       cell: (row) => (
         <View class="-ml-1.5 flex-row items-center">
@@ -143,6 +143,8 @@ export function Accounts(props: { channel: Channel }) {
     { key: "proxy", get title() { return t("channels.proxy"); }, width: 120, hidden: true, whole: true, cell: (row) => <Label mono tone="muted" text={row().proxy || "–"} /> },
     { key: "act", get title() { return t("channels.actions"); }, get width() { return T.wide(126, 118); }, share: 0, whole: true, align: "end", cell: (row) => <Actions channel={props.channel} account={row()} /> },
   ];
+  /** 一个账号都没有额度和余额时没有额度列，列设置里也不列。 */
+  const usable = () => (list().some((one) => one.windows.length || (one.balance && !one.balance.error)) ? columns : columns.filter((one) => one.key !== "usage"));
   const card = (row: () => Account) => (
     <View class="h-34 gap-1.5">
       <View class="h-10 flex-row items-center gap-3"><Pick account={row()} /><View class="min-w-0 flex-1"><Name account={row()} channel={props.channel} /></View><Actions channel={props.channel} account={row()} /><Enable channel={props.channel} account={row()} /></View>
@@ -152,12 +154,12 @@ export function Accounts(props: { channel: Channel }) {
   );
   /** 有第三个窗口时行要高一点。 */
   const tall = () => (list().some((one) => one.windows.length > 2) ? 66 : 52);
-  const height = () => (narrow() ? CARD * Math.min(MANY, Math.max(1, shown().length)) : 36 + tall() * Math.min(MANY, Math.max(2, shown().length)));
+  const height = () => (narrow() ? CARD * Math.min(MANY, Math.max(1, shown().length)) : 36 + tall() * Math.min(MANY, Math.max(1, shown().length)));
   return (
     <Card flush title={t("channels.accounts_title", { n: list().length })} icon="account" actions={
       <>
         <IconButton icon="refresh" label={t("channels.check_quota")} busy={busy().quota} disabled={!list().length} onPress={() => void each("quota", list().filter((one) => one.enabled && one.kind !== "client_login"), (one) => (one.kind === "api_key" ? "balance" : "usage"), t("channels.refreshed"))} />
-        <If when={!narrow() && list().length}><ColumnPicker layout={layout} columns={columns.filter((one) => !["pick", "act"].includes(one.key))} /></If>
+        <If when={!narrow() && list().length}><ColumnPicker layout={layout} columns={usable().filter((one) => !["pick", "act"].includes(one.key))} /></If>
         <Button size="sm" icon="plus" text={t("channels.add_account")} onPress={() => go("channels", String(props.channel.id), "add")} />
       </>
     }>
@@ -170,7 +172,7 @@ export function Accounts(props: { channel: Channel }) {
           </View>
         </If>
         <View style={{ height: height() }}>
-          <DataTable label={t("channels.accounts")} twoLines rowHeight={tall()} rows={shown()} columns={columns} layout={layout} sort={{ key: "priority", asc: true }} card={card} onRow={(row) => opened.set(row.id)} empty={<Empty title={t("common.no_match")} />} />
+          <DataTable label={t("channels.accounts")} twoLines rowHeight={tall()} rows={shown()} columns={usable()} layout={layout} sort={{ key: "priority", asc: true }} card={card} onRow={(row) => opened.set(row.id)} empty={<Empty title={t("common.no_match")} />} />
         </View>
       </If>
     </Card>

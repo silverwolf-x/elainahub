@@ -194,7 +194,7 @@ export function DataTable<T extends { id: string | number }>(props: {
   const card = (row: () => T) => <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>{props.card(row)}</Base>;
   return (
     <If when={windowSize().width < 760} else={
-      <Each of={[props.layout?.epoch() ?? 0]} key={(epoch) => epoch}>
+      <Each of={[`${props.layout?.epoch() ?? 0} ${props.columns.map((one) => one.width).join()}`]} key={(made) => made}>
         {() => (
           <BaseTable
             ref={(ref: DataTableRef) => (table = ref)} onScroll={({ offset }) => props.onOffset?.(offset.y)}

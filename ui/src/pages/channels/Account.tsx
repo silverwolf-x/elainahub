@@ -99,7 +99,7 @@ export function AccountDrawer(props: { channel: Channel }) {
                 </If>
               </If>
               <If when={signedIn(one())}>
-                <Label size="xs" tone="muted" wrap text={one().token_expires_at_ms ? (one().token_expires_at_ms! > Date.now() ? t("channels.token_until", { when: T.until(one().token_expires_at_ms!) }) : t("channels.token_expired")) : t("channels.token_long")} />
+                <If when={one().status.state !== "needs_login"}><Label size="xs" tone="muted" wrap text={one().token_expires_at_ms ? (one().token_expires_at_ms! > Date.now() ? t("channels.token_until", { when: T.until(one().token_expires_at_ms!) }) : t("channels.token_expired")) : t("channels.token_long")} /></If>
                 <View class="flex-row flex-wrap items-center gap-2"><If when={one().status.state !== "needs_login"}><Button size="sm" icon="login" text={t("channels.sign_again")} onPress={() => { const mine = one(); close(); signAgain(props.channel, mine); }} /></If><Button size="sm" icon="refresh" text={t("channels.refresh_token")} busy={busy()[`refresh${one().id}`]} onPress={() => void refreshToken(one())} /></View>
               </If>
               <If when={one().kind === "client_login"}><Label tone="muted" wrap text={t("channels.client_note")} /></If>
