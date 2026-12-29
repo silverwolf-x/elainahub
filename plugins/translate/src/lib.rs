@@ -17,10 +17,11 @@ mod models;
 mod names;
 mod pairs;
 mod responses;
+mod search;
 mod signature;
 
 use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
-use ir::{Choice, Effort, Field, Losses, Reasoning, Request};
+use ir::{Choice, Effort, Field, Losses, Part, Reasoning, Request};
 use json::Node;
 
 struct Settings {
@@ -28,9 +29,11 @@ struct Settings {
     reasoning_carry: bool,
     custom_tools: bool,
     cache_marks: bool,
+    auto_cache: bool,
     loss_report: bool,
     /// 只有原厂能执行的工具：拒绝整个请求，还是去掉它继续。
     drop_hosted: bool,
+    claude_search: bool,
     max_tokens: u64,
 }
 
@@ -43,8 +46,10 @@ impl Settings {
             reasoning_carry: on("reasoning_carry"),
             custom_tools: on("custom_tools"),
             cache_marks: on("cache_marks"),
+            auto_cache: on("auto_cache"),
             loss_report: on("loss_report"),
             drop_hosted: all.str("hosted_tools") == Some("drop"),
+            claude_search: all.get("claude_search").and_then(Node::as_bool) == Some(true),
             max_tokens: all.get("max_tokens").and_then(Node::as_u64).unwrap_or(32_000),
         })
     }
@@ -55,6 +60,7 @@ struct Context<'c> {
     client: u8,
     /// 上游的模型名。
     model: &'c str,
+    model_lower: &'c str,
     stream: bool,
     quirks: &'c Node<'c>,
     settings: &'c Settings,
@@ -67,6 +73,8 @@ struct Context<'c> {
     exact: bool,
     /// 要关掉推理时写哪一档：上游收 `none` 就是它，否则是最低一档。
     floor: Effort,
+    /// 写进上游请求的强度，报给主程序记录。
+    sent: Option<&'static str>,
 }
 
 impl Context<'_> {
@@ -86,9 +94,27 @@ impl Context<'_> {
         Err(elaina_plugin::said!("tool_unrunnable", kind = kind).to_string())
     }
 
+    fn adaptive(&self) -> bool {
+        let wire = self.about.wire;
+        wire & about::ADAPTIVE != 0
+            || wire & about::NOT_ADAPTIVE == 0 && models::claude(self.model).is_some_and(|v| v >= (4, 6))
+    }
+
+    /// Gemini 写预算还是档位：价表说了就听价表的，没说按型号名。
+    fn gemini_budget(&self) -> bool {
+        let wire = self.about.wire;
+        wire & about::BUDGET != 0 || wire & about::LEVEL == 0 && self.model_lower.contains("gemini-2")
+    }
+
     /// 写给上游的强度名。
     fn word(&self, effort: Effort) -> &'static str {
         if self.exact && effort == Effort::Max { "max" } else { effort.openai() }
+    }
+
+    /// 记下要写进上游请求的强度名。
+    fn send(&mut self, word: &'static str) -> &'static str {
+        self.sent = Some(word);
+        word
     }
 
     fn max_tokens(&self) -> u64 {
@@ -127,11 +153,12 @@ fn collector(client: u8, ids: Ids) -> Box<dyn Writer> {
 }
 
 fn error(client: u8, message: &str, out: &mut String) {
+    // 网关自己发现的断流，没有上游的错误码。
     match client {
-        protocol::RESPONSES => responses::error(message, out),
-        protocol::MESSAGES => messages::error(message, out),
-        protocol::GEMINI => gemini::error(message, out),
-        _ => chat::error(message, out),
+        protocol::RESPONSES => responses::error(message, "", out),
+        protocol::MESSAGES => messages::error(message, "", out),
+        protocol::GEMINI => gemini::error(message, "", out),
+        _ => chat::error(message, "", out),
     }
 }
 
@@ -177,7 +204,7 @@ impl Turn {
             }
             event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("The upstream disconnected")),
             // Chat 和 Gemini 的流没有单独的结束事件，断开前说过为什么停就算说完。
-            event::END if flow.stopped() => {
+            event::END if flow.stopped() || self.reader.settled() => {
                 self.reader.done(flow);
                 flow.finish();
             }
@@ -197,12 +224,179 @@ impl Turn {
     }
 }
 
+/// 价表说这个型号不收采样参数。写着默认值 1 的不算丢。
+fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
+    let given = [
+        (request.temperature.take(), Field::Temperature),
+        (request.top_p.take(), Field::TopP),
+        (request.top_k.take(), Field::TopK),
+    ];
+    for (value, field) in given {
+        if value.is_some_and(|raw| raw.parse::<f64>() != Ok(1.0)) {
+            context.lose(field);
+        }
+    }
+}
+
+/// 顶层指令只取连续前缀。中途指令保留时序，Claude 还要检查相邻轮次。
+/// 时间 O(消息数 + 内容长度)，除输出及文本解码外额外空间 O(1)。
+fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -> Result<bool, String> {
+    use ir::Role;
+    let messages = &mut request.messages;
+    let instruction = |role| matches!(role, Role::System | Role::Developer);
+    let path = if context.client == protocol::RESPONSES { "input[].role" } else { "messages[].role" };
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    let mut safe_tail = true;
+    for (i, message) in messages.iter_mut().enumerate() {
+        let changed = fit_media(&mut message.parts, context, target, message.role, Some(i) == last_user)?;
+        // 末尾只有思考块时，Claude 可能回退到上一条可缓存的消息。
+        if message.parts.iter().any(|p| !matches!(p, Part::Thinking(_))) {
+            safe_tail = !changed;
+        }
+    }
+    if !matches!(target, protocol::MESSAGES | protocol::GEMINI) {
+        return Ok(safe_tail);
+    }
+    let prefix = messages.iter().take_while(|m| instruction(m.role)).count();
+    for mut message in messages.drain(..prefix) {
+        if message.role == Role::Developer {
+            context.losses.add(path);
+            cache_marks::clear_parts(&mut message.parts, &mut context.losses);
+        }
+        for part in message.parts {
+            match part {
+                Part::Text(block) => request.system.push(block),
+                _ => return Err(elaina_plugin::said!("unsupported_media").to_string()),
+            }
+        }
+    }
+    if messages.is_empty() {
+        return Err(elaina_plugin::said!("system_only").to_string());
+    }
+    let native = target == protocol::MESSAGES
+        && models::claude(context.model).is_some_and(|v| v >= (4, 8) && v.0 != u32::MAX);
+    let mut i = 1;
+    while i < messages.len() {
+        if !instruction(messages[i].role) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < messages.len() && instruction(messages[i].role) {
+            i += 1;
+        }
+        let allowed = native && messages[start - 1].role == Role::User
+            && messages.get(i).is_none_or(|m| m.role == Role::Assistant);
+        let role = if allowed { Role::System } else { Role::User };
+        let tail = i == messages.len();
+        for message in &mut messages[start..i] {
+            if message.role != role {
+                context.losses.add(path);
+                cache_marks::clear_parts(&mut message.parts, &mut context.losses);
+                safe_tail &= !tail;
+                message.role = role;
+            }
+        }
+    }
+    if !safe_tail && let Some(mark) = request.cache.take() {
+        context.losses.add(mark.path);
+    }
+    Ok(safe_tail)
+}
+
+/// 只有末条用户消息直接提供的附件不可替换。返回是否改写过块，供外层工具结果和缓存判断。
+fn fit_media(
+    parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role: ir::Role, strict: bool,
+) -> Result<bool, String> {
+    use ir::{Block, Role, Source, unsupported};
+    let mut changed = false;
+    for part in parts {
+        let seal = match &*part {
+            Part::Text(block) => &block.seal,
+            Part::Media(media) => &media.seal,
+            Part::Call(call) if target != protocol::CHAT => &call.seal,
+            _ => &None,
+        };
+        if target != protocol::GEMINI && seal.is_some() {
+            context.lose(Field::Thinking);
+        }
+        let kind = match part {
+            Part::Result(result) => {
+                if fit_media(&mut result.parts, context, target, Role::User, false)? {
+                    changed = true;
+                    if let Some(mark) = result.cache.take() {
+                        context.losses.add(mark.path);
+                    }
+                }
+                continue;
+            }
+            Part::Missing(kind) => *kind,
+            Part::Media(media) => {
+                let av = media.kind_av();
+                let empty = match &media.source {
+                    Source::Data { data, .. } => data.is_empty(),
+                    Source::Url(url, _) => url.is_empty(),
+                };
+                let allowed = role == Role::User || role == Role::Assistant && target == protocol::GEMINI;
+                let mut decoded = None;
+                let fits = allowed && !empty && (media.image || match (target, &media.source) {
+                    (protocol::CHAT, Source::Url(..)) => av == Some("video"),
+                    (protocol::RESPONSES | protocol::MESSAGES, _) if av.is_some() => false,
+                    (protocol::MESSAGES, Source::Data { mime, data }) if mime != "application/pdf" => {
+                        if mime.starts_with("text/") || matches!(mime.as_ref(), "application/json" | "application/xml") {
+                            decoded = messages::decoded(data).filter(|s| !s.is_empty());
+                        }
+                        false
+                    }
+                    (protocol::MESSAGES, Source::Url(url, mime)) => {
+                        let path = url.split(['?', '#']).next().unwrap_or_default();
+                        let ext = path.rsplit('/').next().and_then(|s| s.rsplit_once('.'));
+                        mime.as_ref().map_or_else(
+                            || ext.is_none_or(|(_, ext)| ext.eq_ignore_ascii_case("pdf")),
+                            |mime| mime == "application/pdf",
+                        )
+                    }
+                    _ => true,
+                });
+                if fits {
+                    if !matches!(target, protocol::CHAT | protocol::RESPONSES) && media.detail.take().is_some() {
+                        context.losses.add("messages[].content[].image_url.detail");
+                    }
+                    continue;
+                }
+                if let Some(mark) = media.cache.take() {
+                    context.losses.add(mark.path);
+                }
+                if let Some(text) = decoded {
+                    *part = Part::Text(Block::new(text));
+                    changed = true;
+                    continue;
+                }
+                if media.image { "image" } else { av.unwrap_or("file") }
+            }
+            _ => continue,
+        };
+        if strict {
+            return Err(unsupported());
+        }
+        let key = format!("attachment_{kind}");
+        let note = context.quirks.str(&key).ok_or_else(unsupported)?;
+        context.losses.add(&key);
+        *part = Part::Text(Block::new(note.to_owned()));
+        changed = true;
+    }
+    Ok(changed)
+}
+
 /// 点名的工具可能没有带过去，留着会被上游拒绝，改成由模型自己选。
 /// 一个工具都不剩时，写出函数不写 `tools`、`tool_choice` 和并行开关。O(工具数)。
 fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
+    let search = request.search.as_ref();
     let gone = match &request.tool_choice {
-        Some(Choice::Tool(name)) => !request.tools.iter().any(|tool| tool.name == *name),
-        Some(Choice::Required) => request.tools.is_empty(),
+        Some(Choice::Tool(name)) => {
+            !request.tools.iter().any(|tool| tool.name == *name) && !search.is_some_and(|s| s.name == *name)
+        }
+        Some(Choice::Required) => request.tools.is_empty() && search.is_none(),
         _ => false,
     };
     if gone {
@@ -212,7 +406,7 @@ fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
 }
 
 /// 把客户端要的强度对到上游收的档位上。价表按型号写了档位就用它，没写才用渠道的 `efforts`；
-/// 都没写时不动。价表说不会推理的不写，记进丢掉的字段。O(档数)。
+/// 关闭开关与开启后的档位分开判断。时间 O(档数 + 型号长度)，额外空间 O(1)。
 fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) {
     let Some(reasoning) = request.reasoning else { return };
     if context.about.thinks == about::NO_THINKING {
@@ -232,14 +426,33 @@ fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
     // 开着推理时不会改成 `none`。
     let nearest = |want: Effort| {
         let fits = Effort::ALL.into_iter().skip(1).filter(|e| levels & (1 << *e as u8) != 0);
-        fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), *e))
+        // 一样近时取高的。
+        fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), std::cmp::Reverse(*e)))
     };
-    let Some(low) = nearest(Effort::Low) else { return };
-    context.exact = true;
-    context.floor = if levels & (1 << Effort::None as u8) != 0 { Effort::None } else { low };
+    // LiteLLM 的单档标注可能不全。DeepSeek Responses 明确收 none，其他未知型号不冒险发。
+    // https://api-docs.deepseek.com/api/create-response/
+    let off_bit = 1u8 << Effort::None as u8;
+    context.exact = levels & !off_bit != 0;
+    if reasoning.off() {
+        let name = context.model_lower.rsplit('/').next().unwrap_or_default();
+        let deepseek = upstream == protocol::RESPONSES
+            && (context.vendor == "deepseek" || name.starts_with("deepseek-"));
+        let none = context.about.thinks != about::ALWAYS_THINKING
+            && context.about.wire & about::NO_NONE == 0
+            && (levels & off_bit != 0 || deepseek);
+        context.floor = if none { Effort::None } else { nearest(Effort::Minimal).unwrap_or(Effort::Low) };
+        return;
+    }
+    if !context.exact {
+        return;
+    }
     // 只给了预算、上游也收预算的，预算原样带过去。
-    let budgeted = reasoning.effort.is_none() && matches!(upstream, protocol::MESSAGES | protocol::GEMINI);
-    if reasoning.off() || budgeted {
+    let budgeted = reasoning.effort.is_none() && match upstream {
+        protocol::MESSAGES => !context.adaptive(),
+        protocol::GEMINI => context.gemini_budget(),
+        _ => false,
+    };
+    if budgeted {
         return;
     }
     let Some(want) = reasoning.effort() else { return };
@@ -289,9 +502,12 @@ impl Plugin for Translate {
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
             .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;
         let (client, upstream) = (view.from, view.to);
+        let model = view.model.text().unwrap_or_default();
+        let model_lower = if client == upstream { String::new() } else { model.to_ascii_lowercase() };
         let mut context = Context {
             client,
-            model: view.model.text().unwrap_or_default(),
+            model,
+            model_lower: &model_lower,
             stream: view.stream != 0,
             quirks: &quirks,
             settings: &settings,
@@ -300,6 +516,7 @@ impl Plugin for Translate {
             about: view.about,
             exact: false,
             floor: Effort::Low,
+            sent: None,
         };
         if client == upstream {
             let Context { model, vendor, mut losses, .. } = context;
@@ -314,14 +531,31 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
+        signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
-        let names = names::apply(&mut request, upstream);
+        search::settle(&mut request, &mut context, upstream)?;
+        let safe_tail = fit_input(&mut request, &mut context, upstream)?;
+        if context.about.wire & about::NO_SAMPLING != 0 {
+            drop_sampling(&mut request, &mut context);
+        }
+        let names = names::apply(&mut request, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);
+        // 要在去掉断点之前看客户端标没标。`auto_cache` 怪癖是网关在上游拒绝这个字段后重试时加的。
+        let auto = upstream == protocol::MESSAGES
+            && safe_tail
+            && client != protocol::MESSAGES
+            && settings.cache_marks
+            && settings.auto_cache
+            && context.quirk("auto_cache") != Some(false)
+            && cache_marks::wants_auto(&mut request);
         if upstream == protocol::MESSAGES && settings.cache_marks {
             cache_marks::trim(&mut request, &mut context.losses);
         } else {
             cache_marks::clear(&mut request, &mut context.losses);
+        }
+        if auto {
+            request.cache = Some(cache_marks::automatic());
         }
         let mut text = String::with_capacity(view.body.bytes().map_or(0, <[u8]>::len) + 1024);
         match upstream {
@@ -330,12 +564,16 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::write(&request, &mut context, &mut text),
             _ => chat::write(&request, &mut context, &mut text),
         }
-        out.bytes(text.as_bytes());
-        let Context { model, vendor, mut losses, .. } = context;
+        out.put(elaina_plugin::op::BYTES, u64::from(auto), text.as_str().into(), elaina_plugin::Str::NONE);
+        let Context { model, vendor, mut losses, sent, .. } = context;
+        if let Some(word) = sent {
+            out.effort(word);
+        }
         report(&mut losses, settings.loss_report, out);
         let seed = seed(view.request.id);
         let flow = Flow::new(
             Setup {
+                seed,
                 client,
                 upstream,
                 vendor,
@@ -344,6 +582,7 @@ impl Plugin for Translate {
                 keep_seals: settings.signature,
                 carry: settings.reasoning_carry,
                 losses,
+                hide: request.hide_thoughts,
             },
             // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
             match view.stream {

@@ -7,8 +7,40 @@ use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
 use crate::json::{Fields, Kind, Node, escape};
+use crate::search::Search;
 
 pub type Text<'a> = Cow<'a, str>;
+
+pub fn unsupported() -> String {
+    elaina_plugin::said!("unsupported_media").to_string()
+}
+
+/// Chat 和 Responses 都用字符串或块数组。文件编号只在原厂有意义，不能当成空内容。
+pub fn content_parts<'a>(
+    content: Option<Node<'a>>,
+    mut read: impl FnMut(Node<'a>) -> Option<Part<'a>>,
+) -> Vec<Part<'a>> {
+    let mut parts = Vec::new();
+    match content.map(|n| n.kind) {
+        Some(Kind::Text(text)) if !text.is_empty() => parts.push(Part::Text(Block::new(text))),
+        Some(Kind::List(items)) => {
+            for item in items {
+                let missing = match item.str("type") {
+                    Some("file" | "input_file") => Some("file"),
+                    Some("input_image" | "output_image" | "image_url") => Some("image"),
+                    Some("input_audio") => Some("audio"),
+                    Some("video_url") => Some("video"),
+                    _ => None,
+                };
+                if let Some(part) = read(item).or_else(|| missing.map(Part::Missing)) {
+                    parts.push(part);
+                }
+            }
+        }
+        _ => {}
+    }
+    parts
+}
 
 #[derive(Default)]
 pub struct Request<'a> {
@@ -16,6 +48,8 @@ pub struct Request<'a> {
     pub messages: Vec<Message<'a>>,
     pub tools: Vec<Tool<'a>>,
     pub tool_choice: Option<Choice<'a>>,
+    /// 联网搜索，厂商自己执行。
+    pub search: Option<Search<'a>>,
     pub parallel: Option<bool>,
     pub max_tokens: Option<u64>,
     /// 数字照原文搬，不换算、不改写法。
@@ -28,22 +62,30 @@ pub struct Request<'a> {
     pub verbosity: Option<Text<'a>>,
     pub tier: Option<Text<'a>>,
     pub user: Option<Text<'a>>,
+    /// OpenAI 客户端的 `prompt_cache_key`。和用户标识分开存，各写各的。
+    pub cache_key: Option<Text<'a>>,
     /// Messages 顶层的自动断点。
     pub cache: Option<Mark<'a>>,
     /// Chat 客户端要不要末尾的用量块。
     pub usage_chunk: bool,
+    /// 客户端说了不要看思考。
+    pub hide_thoughts: bool,
+    pub seed: Option<&'a str>,
+    pub presence_penalty: Option<&'a str>,
+    pub frequency_penalty: Option<&'a str>,
 }
 
 /// 一段文字，和它后面的缓存断点。
 #[derive(Clone)]
 pub struct Block<'a> {
+    pub seal: Option<Seal<'a>>,
     pub text: Text<'a>,
     pub cache: Option<Mark<'a>>,
 }
 
 impl<'a> Block<'a> {
     pub fn new(text: impl Into<Text<'a>>) -> Self {
-        Block { text: text.into(), cache: None }
+        Block { seal: None, text: text.into(), cache: None }
     }
 }
 
@@ -59,6 +101,19 @@ pub struct Mark<'a> {
 pub enum Role {
     User,
     Assistant,
+    System,
+    Developer,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::System => "system",
+            Self::Developer => "developer",
+        }
+    }
 }
 
 pub struct Message<'a> {
@@ -69,6 +124,8 @@ pub struct Message<'a> {
 pub enum Part<'a> {
     Text(Block<'a>),
     Media(Media<'a>),
+    /// 原厂的文件编号等无法跨协议读取的附件，留到知道所在轮次时再处理。
+    Missing(&'static str),
     Thinking(Thinking<'a>),
     Call(Call<'a>),
     Result(ToolResult<'a>),
@@ -76,15 +133,40 @@ pub enum Part<'a> {
 
 /// 图片或文件。
 pub struct Media<'a> {
+    pub seal: Option<Seal<'a>>,
     pub image: bool,
     pub source: Source<'a>,
     pub name: Option<Text<'a>>,
+    /// OpenAI 的图片清晰度。
+    pub detail: Option<Text<'a>>,
     pub cache: Option<Mark<'a>>,
+}
+
+impl Media<'_> {
+    /// 声明的 MIME 优先，缺省时才看扩展名。
+    pub fn kind_av(&self) -> Option<&'static str> {
+        match &self.source {
+            Source::Data { mime, .. } | Source::Url(_, Some(mime)) => match mime.split('/').next()? {
+                "audio" => Some("audio"),
+                "video" => Some("video"),
+                _ => None,
+            },
+            Source::Url(url, None) if !self.image => {
+                let path = url.split(['?', '#']).next()?;
+                match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+                    "mp4" | "mov" | "webm" => Some("video"),
+                    "mp3" | "wav" | "ogg" | "flac" | "m4a" => Some("audio"),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 pub enum Source<'a> {
     Data { mime: Text<'a>, data: Text<'a> },
-    Url(Text<'a>),
+    Url(Text<'a>, Option<Text<'a>>),
 }
 
 pub struct Thinking<'a> {
@@ -93,6 +175,7 @@ pub struct Thinking<'a> {
 }
 
 /// 厂商对推理的签名，只有它自己认。
+#[derive(Clone)]
 pub struct Seal<'a> {
     pub vendor: Text<'a>,
     pub value: Text<'a>,
@@ -101,6 +184,7 @@ pub struct Seal<'a> {
 }
 
 pub struct Call<'a> {
+    pub seal: Option<Seal<'a>>,
     pub id: Text<'a>,
     pub name: Text<'a>,
     /// JSON 原文。自定义工具是原始输入。
@@ -202,26 +286,27 @@ impl Reasoning {
         self.effort == Some(Effort::None) || self.budget == Some(0)
     }
 
-    /// 只给了预算时折算成强度。档位照 pansy。
+    /// 只给了预算时折算成强度。档位照 AxonHub。
     pub fn effort(&self) -> Option<Effort> {
         self.effort.or_else(|| {
             self.budget.map(|b| match b {
                 0 => Effort::None,
-                1..4096 => Effort::Low,
-                4096..16384 => Effort::Medium,
-                _ => Effort::High,
+                ..=5000 => Effort::Low,
+                ..=15000 => Effort::Medium,
+                ..=30000 => Effort::High,
+                _ => Effort::Xhigh,
             })
         })
     }
 
-    /// 只给了强度时折算成预算。
+    /// 只给了强度时折算成预算。Gemini 的档位，照 AxonHub。
     pub fn budget(&self) -> u64 {
         self.budget.unwrap_or(match self.effort {
             Some(Effort::None) => 0,
             Some(Effort::Minimal) => 1024,
-            Some(Effort::Low) => 4096,
-            Some(Effort::Medium) | None => 10_240,
-            Some(Effort::High) => 31_999,
+            Some(Effort::Low) => 1024,
+            Some(Effort::Medium) | None => 8192,
+            Some(Effort::High) => 24_576,
             Some(Effort::Xhigh | Effort::Max) => 63_999,
         })
     }
@@ -235,6 +320,9 @@ pub enum Format<'a> {
 /// 目标协议没有的字段，在客户端协议里叫什么。
 #[derive(Clone, Copy)]
 pub enum Field {
+    Seed,
+    PresencePenalty,
+    FrequencyPenalty,
     Temperature,
     TopP,
     TopK,
@@ -245,7 +333,6 @@ pub enum Field {
     Tier,
     User,
     Format,
-    Strict,
     Thinking,
     Failed,
     Orphan,
@@ -268,14 +355,18 @@ impl Field {
                 "toolConfig.functionCallingConfig",
             ],
             Field::Reasoning => ["reasoning_effort", "reasoning", "thinking", "generationConfig.thinkingConfig"],
+            Field::Seed => ["seed", "seed", "seed", "generationConfig.seed"],
+            Field::PresencePenalty => {
+                ["presence_penalty", "presence_penalty", "presence_penalty", "generationConfig.presencePenalty"]
+            }
+            Field::FrequencyPenalty => {
+                ["frequency_penalty", "frequency_penalty", "frequency_penalty", "generationConfig.frequencyPenalty"]
+            }
             Field::Verbosity => ["verbosity", "text.verbosity", "verbosity", "verbosity"],
             Field::Tier => ["service_tier", "service_tier", "service_tier", "service_tier"],
             Field::User => ["user", "prompt_cache_key", "metadata.user_id", "user"],
             Field::Format => {
                 ["response_format", "text.format", "output_config.format", "generationConfig.responseJsonSchema"]
-            }
-            Field::Strict => {
-                ["tools[].function.strict", "tools[].strict", "tools[].strict", "tools[].functionDeclarations[].strict"]
             }
             Field::Thinking => [
                 "messages[].reasoning_content",
@@ -332,7 +423,7 @@ impl Losses {
 
     /// 对象里剩下的都是没读懂的键。空值和 false 写不写都一样，不算丢失。
     pub fn rest(&mut self, prefix: &str, fields: Fields<'_>) {
-        for (key, value) in fields.0 {
+        for (key, value) in fields.remaining() {
             let blank = match &value.kind {
                 Kind::Null | Kind::Bool(false) => true,
                 Kind::List(items) => items.is_empty(),
@@ -377,11 +468,13 @@ impl Usage {
     }
 }
 
-/// 接在同角色的上一条后面，或另起一条。
+/// 保留用户上传的轮次边界，工具结果仍和该轮的正文放在一起。
 pub fn push<'a>(messages: &mut Vec<Message<'a>>, role: Role, parts: Vec<Part<'a>>) {
     match messages.last_mut() {
         _ if parts.is_empty() => {}
-        Some(last) if last.role == role => last.parts.extend(parts),
+        Some(last) if last.role == role && (role != Role::User
+            || matches!(parts.first(), Some(Part::Result(_)))
+            || matches!(last.parts.last(), Some(Part::Result(_)))) => last.parts.extend(parts),
         _ => messages.push(Message { role, parts }),
     }
 }
@@ -407,7 +500,7 @@ pub fn source_of<'a>(url: Text<'a>) -> Source<'a> {
         let (meta, _) = url.strip_prefix("data:")?.split_once(',')?;
         Some((meta.strip_suffix(";base64")?.len(), meta.len()))
     };
-    let Some((mime, meta)) = split(&url) else { return Source::Url(url) };
+    let Some((mime, meta)) = split(&url) else { return Source::Url(url, None) };
     let (mime, data) = ("data:".len().."data:".len() + mime, "data:".len() + meta + 1);
     match url {
         Cow::Borrowed(url) => Source::Data { mime: url[mime].into(), data: url[data..].into() },
@@ -419,7 +512,7 @@ pub fn source_of<'a>(url: Text<'a>) -> Source<'a> {
 pub fn write_url(out: &mut String, source: &Source<'_>) {
     out.push('"');
     match source {
-        Source::Url(url) => escape(out, url),
+        Source::Url(url, _) => escape(out, url),
         Source::Data { mime, data } => {
             out.push_str("data:");
             escape(out, mime);
@@ -449,5 +542,19 @@ pub fn text_of<'a>(node: Node<'a>) -> Text<'a> {
             }
         }
         _ => "".into(),
+    }
+}
+
+/// 上游的错误码归到哪个状态。各家叫法不同，认不出的当上游故障。
+pub fn status_of_code(code: &str) -> u16 {
+    let has = |names: &[&str]| names.iter().any(|name| code.contains(name));
+    if has(&["rate_limit", "quota", "RESOURCE_EXHAUSTED"]) {
+        429
+    } else if has(&["context_length", "invalid_request", "INVALID_ARGUMENT"]) {
+        400
+    } else if has(&["overloaded", "UNAVAILABLE"]) {
+        503
+    } else {
+        502
     }
 }

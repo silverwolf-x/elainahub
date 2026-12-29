@@ -8,20 +8,21 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use elaina_plugin::{event, operation, outcome};
+use elaina_plugin::{agent, event, operation, outcome};
+use http_body_util::BodyExt;
 use hyper::HeaderMap;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::CONTENT_LENGTH;
 use hyper::http::response::Parts;
 use serde_json::json;
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
-use crate::forward::proxy::{PLAIN_BUDGET, generates};
-use crate::forward::scan::{self, Scan};
+use crate::forward::proxy::generates;
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
@@ -38,15 +39,16 @@ const MAX_ERROR: usize = 300;
 const IDLE: Duration = Duration::from_secs(180);
 /// 结束事件之后，最多再等这么久让上游关流。
 const LINGER: Duration = Duration::from_secs(2);
+const DRAIN_BYTES: usize = 64 * 1024;
+/// 全进程最多续读一池 HTTP/1 连接，满时直接关闭，不排队。
+static DRAINS: Semaphore = Semaphore::const_new(64);
 /// 转换流里客户端这么久没收到东西，就补一个保活。
-const KEEPALIVE: Duration = Duration::from_secs(30);
+pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
 /// 一次写最多合并这么多。hyper 的写缓冲最多排 16 段。
 const BATCH: usize = 16;
 const BATCH_BYTES: usize = 64 * 1024;
 /// 上游接连两次说没有才写。hyper 在同一轮里会连着问两遍，第二遍时上游的连接任务还没轮到。
 const ASKS: u8 = 2;
-/// 转换时单个事件的上限。
-const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// 直通时没收完的事件最多扣这么多，再长就边收边发。
 const MAX_TAIL: usize = 1024 * 1024;
 
@@ -73,6 +75,8 @@ pub(crate) struct Log {
     live: Option<Live>,
     /// 已经有字节交给客户端。
     committed: bool,
+    /// 已发送网关排队响应头，但上游内容仍未交付，允许换候选。
+    pub(crate) early: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -84,7 +88,7 @@ impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
         let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
-        Log { app, record, flight, upload: None, start, live: None, committed: false, guesses: 0 }
+        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, guesses: 0 }
     }
 
     pub(crate) fn record(&mut self) -> &mut RequestRecord {
@@ -121,18 +125,16 @@ impl Log {
 
     /// 当前渠道的首字超时。
     pub(crate) fn first_timeout(&self) -> Duration {
-        Duration::from_secs(self.live.as_ref().map_or(120, |live| live.pick.channel.first_timeout.into()))
+        Duration::from_secs(self.live.as_ref().map_or(600, |live| live.pick.channel.first_timeout.into()))
     }
 
     pub(crate) fn kind(&self) -> AccountKind {
         self.live.as_ref().map_or(AccountKind::ApiKey, |live| live.pick.account.kind)
     }
 
-    /// 是不是一次压缩。正文可能在选完候选之后才收完，所以现看。
+    /// 是不是一次压缩。
     pub(crate) fn compacts(&self) -> Option<CompactKind> {
-        let req = &self.record.as_deref()?.req;
-        let late = self.upload.as_ref().filter(|upload| !req.complete && upload.complete());
-        late.and_then(|upload| upload.scan(Scan::compaction)).or(req.facts.compact)
+        self.record.as_deref()?.req.facts.compact
     }
 
     /// 提交前就失败时，把请求正文留给要它的插件。
@@ -257,7 +259,7 @@ impl Drop for Log {
         self.app.flights.end(self.flight.id);
         let Some(mut record) = self.record.take() else { return };
         record.duration_ms = millis(self.start);
-        let last = Submission { app: self.app.clone(), record: Some(record), upload: self.upload.take() };
+        let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。
         if let Ok(runtime) = Handle::try_current() {
             runtime.spawn(async move { drop(last) });
@@ -269,25 +271,11 @@ impl Drop for Log {
 struct Submission {
     app: Arc<App>,
     record: Option<Box<RequestRecord>>,
-    upload: Option<Arc<Upload>>,
 }
 
 impl Drop for Submission {
     fn drop(&mut self) {
         let Some(mut record) = self.record.take() else { return };
-        if let Some(upload) = &self.upload
-            && !record.req.complete
-            && upload.complete()
-        {
-            let session = record.req.facts.session;
-            record.req.facts = upload.scan(|scan| scan.facts(&self.app.secrets));
-            if session != 0 {
-                record.req.facts.session = session;
-            }
-            record.req.complete = true;
-            record.req.body_bytes = upload.size();
-            scan::mark(&mut record.req, upload.scan(Scan::compaction));
-        }
         // 切片会拖住整个读缓冲，排队之前换成自己的内存。
         for kept in record.tries.iter_mut().flat_map(|t| &mut t.events) {
             *kept = Bytes::copy_from_slice(kept);
@@ -313,7 +301,7 @@ pub(crate) struct Convert {
 
 impl Convert {
     pub(crate) fn new(conversion: Conversion, fallback: Option<Converter>) -> Convert {
-        Convert { frames: Frames::new(MAX_FRAME), conversion, broken: false, fallback }
+        Convert { frames: Frames::new(usize::MAX), conversion, broken: false, fallback }
     }
 
     fn event(&mut self, kind: u8, data: &[u8], out: &mut VecDeque<Bytes>) -> Result<(), Said> {
@@ -329,12 +317,8 @@ impl Convert {
         let Convert { frames, conversion, broken, fallback } = self;
         frames.feed(chunk, |e| {
             if done.is_ok() {
-                done = if e.cut.is_empty() {
-                    let name = std::str::from_utf8(e.name).unwrap_or_default();
-                    translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces)
-                } else {
-                    Err(Said::new("attempt.event_too_large").with("mib", MAX_FRAME >> 20))
-                };
+                let name = std::str::from_utf8(e.name).unwrap_or_default();
+                done = translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces);
             }
         });
         out.extend(pieces);
@@ -405,11 +389,15 @@ pub(crate) struct Answer {
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
+    pub(crate) error_cut: bool,
     /// 还没收完的事件。扣着它，断流时客户端手里就没有半截的数据。
     tail: Vec<Bytes>,
     tail_bytes: usize,
     /// 有一个事件只交出去了一半。
     torn: bool,
+    pub(crate) queued: bool,
+    pub(crate) preamble: bool,
+    in_comment: bool,
 }
 
 impl Answer {
@@ -422,10 +410,45 @@ impl Answer {
             tap: None,
             sse: false,
             error: Bytes::new(),
+            error_cut: false,
             tail: Vec::new(),
             tail_bytes: 0,
             torn: false,
+            queued: false,
+            preamble: true,
+            in_comment: false,
         }
+    }
+
+    /// 只吃流开头的注释和空行。首个字段即使只到了一个字节也原样留给 SSE 解析器。
+    /// 返回是否收齐了注释行。时间 O(前导字节)，额外空间 O(1)。
+    pub(crate) fn strip_comments(&mut self, chunk: &mut Bytes) -> bool {
+        let mut complete = false;
+        let mut at = 0;
+        while at < chunk.len() {
+            if !self.in_comment {
+                match chunk[at] {
+                    b'\r' | b'\n' => {
+                        at += 1;
+                        continue;
+                    }
+                    b':' => self.in_comment = true,
+                    _ => {
+                        self.preamble = false;
+                        break;
+                    }
+                }
+            }
+            let Some(end) = memchr::memchr(b'\n', &chunk[at..]) else {
+                *chunk = Bytes::new();
+                return complete;
+            };
+            at += end + 1;
+            self.in_comment = false;
+            complete = true;
+        }
+        *chunk = chunk.slice(at..);
+        complete
     }
 
     pub(crate) fn feed(&mut self, chunk: Bytes) -> Result<(), Said> {
@@ -458,7 +481,7 @@ impl Answer {
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.torn || self.tail_bytes > MAX_TAIL {
+        if self.torn || self.tail_bytes > MAX_TAIL && !self.queued {
             self.flush();
             self.torn = true;
         }
@@ -527,7 +550,7 @@ impl Answer {
 }
 
 /// 该协议原生的流内错误事件。绝不补假的结束。
-fn cut_event(protocol: Protocol, message: &str) -> Bytes {
+pub(crate) fn cut_event(protocol: Protocol, message: &str) -> Bytes {
     let text = match protocol {
         Protocol::Messages => format!(
             "event: error\ndata: {}\n\n",
@@ -549,6 +572,15 @@ fn cut_event(protocol: Protocol, message: &str) -> Bytes {
     text.into()
 }
 
+pub(crate) fn ping(protocol: Protocol, client: u8, opened: bool) -> Bytes {
+    Bytes::from_static(match protocol {
+        Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+        // Codex 只认事件。其他 Responses 客户端在 response.created 之前只能收注释。
+        Protocol::Responses if opened || client == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
+        _ => b": keepalive\n\n",
+    })
+}
+
 /// 提交之后的响应正文。
 pub(crate) struct Relay {
     log: Log,
@@ -566,13 +598,16 @@ pub(crate) struct Relay {
     idle: Duration,
     timer: Option<Pin<Box<Sleep>>>,
     broken: Option<io::Error>,
+    /// 客户端已经拿到过正文，Responses 的流里也就有了 `response.created`。
+    opened: bool,
+    shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl Relay {
     pub(crate) fn new(mut log: Log, answer: Answer) -> Relay {
         let now = Instant::now();
         log.committed = true;
-        let idle = if log.compacts().is_some() { PLAIN_BUDGET } else { log.stream_timeout() };
+        let idle = log.stream_timeout();
         let mut relay = Relay {
             log,
             answer,
@@ -585,15 +620,44 @@ impl Relay {
             idle,
             timer: None,
             broken: None,
+            opened: false,
+            shutdown: None,
         };
         relay.watch();
+        if relay.answer.queued {
+            // 客户端干等到现在，马上给它第一个字节。
+            relay.ping();
+        }
         relay
     }
 
+    pub(crate) fn stop_on(&mut self, mut stopped: tokio::sync::watch::Receiver<bool>) {
+        self.shutdown = Some(Box::pin(async move {
+            let _closed = stopped.changed().await;
+        }));
+    }
+
     pub(crate) fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.answer.source.is_some()
+            && self.shutdown.as_mut().is_some_and(|stop| stop.as_mut().poll(cx).is_ready())
+        {
+            self.shutdown = None;
+            self.interrupt(Said::new("attempt.shutting_down"), Lost::Local);
+        }
         loop {
+            if self.answer.source.is_some() && self.linger.is_some_and(|until| Instant::now() >= until) {
+                self.finish();
+            }
+            if self.answer.source.is_some() && self.answer.queued && Instant::now() >= self.spoke + KEEPALIVE {
+                self.spoke = Instant::now();
+                self.ping();
+                self.emit();
+            }
             if self.emitting || self.answer.source.is_none() {
                 if let Some(chunk) = self.answer.ready.pop_front() {
+                    if !self.opened && matches!(self.answer.pipe, Pipe::Convert(_)) {
+                        self.opened = chunk.starts_with(b"event: response.created\n");
+                    }
                     return Poll::Ready(Some(Ok(Frame::data(chunk))));
                 }
                 self.emitting = false;
@@ -637,17 +701,26 @@ impl Relay {
     }
 
     fn emit(&mut self) {
-        // 保活也走这里，那时最近的动静是网关自己，不能往回拨。
-        self.spoke = self.spoke.max(self.heard);
+        // 保活也走这里，那时最近的动静是网关自己，不能往回拨。排队时直通的注释不算数：Codex 只认事件，
+        // 网关要按自己的节奏发。
+        if !self.answer.queued {
+            self.spoke = self.spoke.max(self.heard);
+        }
         self.emitting = true;
         self.asked = 0;
     }
 
-    fn take(&mut self, chunk: Bytes) {
+    fn take(&mut self, mut chunk: Bytes) {
         self.heard = Instant::now();
         self.gathered += chunk.len();
         self.log.flight.received(chunk.len());
         self.asked = 0;
+        if self.answer.queued && self.answer.preamble {
+            self.answer.strip_comments(&mut chunk);
+            if chunk.is_empty() {
+                return;
+            }
+        }
         if let Err(reason) = self.answer.feed(chunk) {
             return self.cut(reason);
         }
@@ -657,10 +730,23 @@ impl Relay {
     /// 看旁路有没有新发现。
     fn watch(&mut self) {
         let Some(tap) = &mut self.answer.tap else { return };
+        if matches!(self.answer.pipe, Pipe::Direct) {
+            self.opened |= tap.created();
+        }
         let over = tap.ended() || tap.failed().is_some();
+        if self.answer.queued && (tap.content() || over) {
+            self.answer.queued = false;
+            self.timer = None;
+            if tap.content() && tap.failed().is_none() {
+                self.log.first_content();
+                self.log.succeed(&self.answer.head.headers);
+            }
+        }
         // 已经提交，插件报错也挽回不了这个请求。错误记在插件自己的账上。
         if let Some(headers) = tap.take_headers() {
-            let _ = self.log.upstream_headers(&headers, true);
+            if let Err(reason) = self.log.upstream_headers(&headers, true) {
+                log::warn!("流已提交，响应头插件报错：{}", reason.text(&self.log.language()));
+            }
         }
         if over && self.linger.is_none() {
             self.linger = Some(Instant::now() + LINGER);
@@ -671,9 +757,11 @@ impl Relay {
     /// 上游没有新字节。返回 Ready 表示状态变了，再看一遍。
     fn wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
-            let converting = matches!(self.answer.pipe, Pipe::Convert(_));
-            let silent = self.linger.unwrap_or(self.heard + self.idle);
-            let next = if converting { silent.min(self.spoke + KEEPALIVE) } else { silent };
+            // 直通流平时不补保活，排队时例外。
+            let keeping = matches!(self.answer.pipe, Pipe::Convert(_)) || self.answer.queued;
+            let silent = self.linger.or_else(|| (!self.idle.is_zero()).then(|| self.heard + self.idle));
+            let ping = keeping.then(|| self.spoke + KEEPALIVE);
+            let Some(next) = silent.into_iter().chain(ping).min() else { return Poll::Pending };
             let timer = self.timer.get_or_insert_with(|| Box::pin(sleep_until(next)));
             if timer.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
@@ -686,18 +774,24 @@ impl Relay {
             self.timer = None;
             if self.linger.is_some() {
                 self.finish();
-            } else if now >= silent {
+            } else if silent.is_some_and(|at| now >= at) {
                 self.cut(Said::new("attempt.silent").with("seconds", self.idle.as_secs()));
             } else {
                 self.spoke = now;
-                let ping: &[u8] = match self.log.record().req.protocol {
-                    Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
-                    _ => b": keepalive\n\n",
-                };
-                self.answer.ready.push_back(Bytes::from_static(ping));
+                self.ping();
             }
             return Poll::Ready(());
         }
+    }
+
+    /// 给客户端补一个保活。
+    fn ping(&mut self) {
+        // 半个事件已经交出去时插话会拼坏它。
+        if self.answer.torn {
+            return;
+        }
+        let req = &self.log.record().req;
+        self.answer.ready.push_back(ping(req.protocol, req.agent, self.opened));
     }
 
     /// 这个路径的流说完时一定有结束标记。图片、语音这类子资源各有各的结尾，不替它们下结论。
@@ -722,8 +816,8 @@ impl Relay {
         if let Err(e) = self.answer.last_event() {
             return self.cut(e);
         }
-        if let Some(error) = self.answer.tap.as_ref().and_then(|tap| tap.failed()).cloned() {
-            return self.failed_inside(&error);
+        if self.failed_inside() {
+            return;
         }
         // 只缺 `[DONE]` 的中转很多，说过停下的原因就算说完。两样都没有，客户端分不清是断了还是答完了。
         if self.answer.tap.as_ref().is_some_and(|tap| !tap.finished()) && self.marked() {
@@ -737,46 +831,63 @@ impl Relay {
     }
 
     /// 上游自己在流里报了错。原文已经给了客户端。
-    fn failed_inside(&mut self, error: &Bytes) {
+    fn failed_inside(&mut self) -> bool {
+        let Some(error) = self.answer.tap.as_ref().and_then(Tap::failed).cloned() else { return false };
+        if matches!(&self.answer.pipe, Pipe::Convert(c) if c.broken && c.fallback.is_none()) {
+            return false;
+        }
         self.answer.source = None;
         self.answer.flush();
         let op = self.log.record().req.operation;
         let decision = classify(&Seen {
-            status: rules::normalize(error),
+            status: rules::normalize(&error),
             headers: &HeaderMap::new(),
-            body: error,
+            body: &error,
             lost: None,
             op,
             kind: self.log.kind(),
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            auto_cache: false,
             remote: false,
             sealed: false,
         });
         self.log.punish(&decision);
-        self.log.record().error_body = error.clone();
+        self.log.record().error_body = error;
         self.settle(outcome::INCOMPLETE, decision.rule, None);
+        true
     }
 
     fn cut(&mut self, reason: Said) {
+        self.interrupt(reason, Lost::Committed);
+    }
+
+    fn interrupt(&mut self, mut reason: Said, lost: Lost) {
         self.answer.source = None;
         // 收到一半的事件不给客户端，否则它会和后面的错误事件拼成一条坏数据。
         self.answer.tail.clear();
+        if self.failed_inside() {
+            return;
+        }
         // 该说的都说完了，之后连接怎么断都不影响客户端。
-        if self.done() && self.answer.end().is_ok() {
-            return self.settle(outcome::OK, 0, None);
+        if self.done() {
+            match self.answer.end() {
+                Ok(()) => return self.settle(outcome::OK, 0, None),
+                Err(error) => reason = error,
+            }
         }
         let decision = classify(&Seen {
             status: 0,
             headers: &HeaderMap::new(),
             body: &[],
-            lost: Some(Lost::Committed),
+            lost: Some(lost),
             op: 0,
             kind: self.log.kind(),
             now_ms: crate::now_ms(),
             renewed: true,
             stripped: true,
+            auto_cache: false,
             remote: false,
             sealed: false,
         });
@@ -789,8 +900,13 @@ impl Relay {
                 // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {
                     let before = self.answer.ready.len();
-                    convert.event(event::CUT, text.as_bytes(), &mut self.answer.ready).is_ok()
-                        && self.answer.ready.len() > before
+                    match convert.event(event::CUT, message.as_bytes(), &mut self.answer.ready) {
+                        Ok(()) => self.answer.ready.len() > before,
+                        Err(error) => {
+                            log::warn!("转换流内错误失败：{}", error.text(&self.log.language()));
+                            false
+                        }
+                    }
                 }
                 _ => false,
             };
@@ -838,14 +954,57 @@ impl Relay {
     }
 }
 
+/// 复用只值得等到原期限。时间 O(尾部字节)，空间 O(一帧)。
+fn drain(mut body: Incoming, until: Instant) {
+    let Ok(runtime) = Handle::try_current() else {
+        log::warn!("HTTP/1 续读取消，运行时不可用");
+        return;
+    };
+    let Ok(permit) = DRAINS.try_acquire() else {
+        log::warn!("HTTP/1 续读并发已满，放弃复用");
+        return;
+    };
+    runtime.spawn(async move {
+        let _permit = permit;
+        let mut remaining = DRAIN_BYTES;
+        while Instant::now() < until {
+            match tokio::time::timeout_at(until, body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Some(chunk) = frame.data_ref() {
+                        remaining = remaining.saturating_sub(chunk.len());
+                        if remaining == 0 {
+                            if !body.is_end_stream() {
+                                log::warn!("HTTP/1 续读达到 {DRAIN_BYTES} 字节，放弃复用");
+                            }
+                            return;
+                        }
+                    }
+                }
+                Ok(Some(Err(error))) => {
+                    log::warn!("HTTP/1 续读失败，放弃复用：{error}");
+                    return;
+                }
+                Ok(None) => return,
+                Err(_) => break,
+            }
+        }
+        log::warn!("HTTP/1 续读到期，放弃复用");
+    });
+}
+
 impl Drop for Relay {
     fn drop(&mut self) {
-        if self.answer.source.is_none() {
+        if self.answer.source.is_none() || self.failed_inside() {
             return;
         }
         if self.done() {
-            // 客户端看到结束事件就断开了，不等上游关流。
-            self.answer.source = None;
+            if let Some(Source::Http(body)) = self.answer.source.take()
+                && matches!(self.answer.head.version, hyper::Version::HTTP_10 | hyper::Version::HTTP_11)
+                && let Some(until) = self.linger
+                && !body.is_end_stream()
+            {
+                drain(body, until);
+            }
             return self.settle(outcome::OK, 0, None);
         }
         // 中途断开：按已收到的事件落库，结果由 Log 记成取消。

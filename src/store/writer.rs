@@ -179,7 +179,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
     // auto_vacuum 只在建第一张表之前有效。
     db.exec(
         "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-         PRAGMA journal_size_limit = 4194304; PRAGMA cache_size = -1024",
+         PRAGMA journal_size_limit = 4194304",
     )?;
     if empty {
         db.transaction(|tx| {
@@ -345,7 +345,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         reported_model: reported_model.to_owned(),
         model_mismatch,
         status: p.status,
-        attempts: u8::try_from(p.tries.len()).unwrap_or(u8::MAX),
+        attempts: p.tries.len() as u32,
         stream: p.stream,
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
         gw_us: p.gw_us,
@@ -588,6 +588,8 @@ impl<'a> Inserts<'a> {
         for (seq, req, res, stream) in
             client.into_iter().chain(p.tries.iter().map(|t| (t.seq, &t.req_headers, &t.res_headers, &t.stream_headers)))
         {
+            // 库版本 7 的 headers 键只留 8 位序号，后续尝试仅省略头，明细和费用照存。
+            let Ok(seq) = u8::try_from(seq) else { continue };
             if req.is_empty() && res.is_empty() && stream.is_empty() {
                 continue;
             }
@@ -756,6 +758,24 @@ fn save(
     add_hours(tx, &hours)?;
     extra.health.values().try_for_each(|row| put_health(tx, row))?;
     Ok(errors)
+}
+
+/// 读连接空闲这么久就关掉。
+const READER_IDLE: Duration = Duration::from_secs(60);
+
+/// 关掉空闲的读连接，返回下一次该来看的时间。
+fn close_idle(shared: &Shared, now: Instant) -> Option<Instant> {
+    let due = shared.readers.iter().filter_map(|reader| {
+        // 正在查的过一会儿再看。
+        let Ok(mut slot) = reader.try_lock() else { return Some(now + READER_IDLE) };
+        let at = slot.as_ref()?.1 + READER_IDLE;
+        if at > now {
+            return Some(at);
+        }
+        *slot = None;
+        None
+    });
+    due.min()
 }
 
 pub(super) struct Writer {
@@ -947,6 +967,7 @@ impl Writer {
                 (None, None) if self.cleaner.is_due(now) => return VecDeque::new(),
                 (None, None) => self.cleaner.next_at(),
             };
+            let next = close_idle(&shared, now).map_or(next, |at| at.min(next));
             queue.waiting = waiting_retry.is_none();
             queue = shared.wake.wait_timeout(queue, next - now).unwrap_or_else(|e| e.into_inner()).0;
             queue.waiting = false;

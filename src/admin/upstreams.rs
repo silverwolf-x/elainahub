@@ -1,17 +1,18 @@
 //! 渠道：探测、新建、删除、重测。
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, state};
-use crate::channels::discover::{self, Broken, discover, normalize};
+use crate::channels::discover::{self, Broken, Step, discover, normalize};
 use crate::config::{Channel, Found, private_url};
 use crate::forward::upstream::mask_proxy;
 use crate::said::Said;
 use crate::store::ledger::Payer;
 use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, ImportReport, Origin, Secret};
-use crate::{App, accounts::oauth, proxy_for};
+use crate::{App, accounts::oauth, accounts::official_anthropic, accounts::spend, proxy_for};
 
 /// 页面上看到的型号和接口。登录账号的官方接口是写死的，检测不到，在这里补上；
 /// 没有密钥的渠道只有它，手写的别的接口用不了，不列。
@@ -50,14 +51,15 @@ async fn probe(
     private: bool,
     base_url: &str,
     key: &str,
+    shared_wallet: bool,
     old: Option<&Discovery>,
-    early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
+    early: Option<&(dyn Fn(Step) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
     let client = payer.app.upstreams.client(proxy, private);
     let client = client.map_err(|why| Broken::fixed(Fault::Proxy(mask_proxy(proxy)), why))?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
     let hide = |broken: Broken| Broken { why: payer.app.secrets.mask_said(broken.why, &[key.to_owned()]), ..broken };
-    discover(payer, &client, base_url, key, old, early).await.map_err(hide)
+    discover(payer, &client, base_url, key, shared_wallet, old, early).await.map_err(hide)
 }
 
 /// 按渠道自己的地址和代理探测，用这个账号的密钥。结果还没有保存。
@@ -65,14 +67,17 @@ pub(crate) async fn discover_channel(
     app: &Arc<App>,
     channel: &Channel,
     (account, key): (u32, &str),
-    early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
+    early: Option<&(dyn Fn(Step) + Send + Sync)>,
 ) -> Result<Found, Broken> {
     let config = app.config();
     let payer = Payer::of(app, Origin::Probe, channel, account);
     let proxy = proxy_for(&config, channel, "");
     // 原来探测到过什么：这次半途失败时不能冲掉它。手写的模型不算。
     let old = app.file().found(channel.id).filter(|f| f.from == channel.base_url).and_then(|f| f.discovery.clone());
-    let discovery = probe(&payer, proxy, channel.allow_private, &channel.base_url, key, old.as_ref(), early).await?;
+    let discovery = probe(
+        &payer, proxy, channel.allow_private, &channel.base_url, key, channel.wallet.is_some(), old.as_ref(), early,
+    )
+    .await?;
     Ok(Found {
         from: channel.base_url.clone(),
         discovery: Some(discovery),
@@ -115,7 +120,9 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
     };
     let (_, key) = found.filter(|(_, key)| !key.is_empty()).ok_or_else(|| Failure::bad(Said::new("error.key_missing")))?;
     let found =
-        probe(&payer, proxy, private || ask.allow_private, &base_url, &key, None, None).await.map_err(Failure::upstream)?;
+        probe(&payer, proxy, private || ask.allow_private, &base_url, &key, false, None, None)
+            .await
+            .map_err(Failure::upstream)?;
     Ok(json!(found))
 }
 
@@ -238,7 +245,7 @@ fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
             fields.insert("name".into(), name.into());
         }
         draft.set(&["upstream", &id.to_string()], &Value::Object(fields))?;
-        accounts::paste(app, draft, (id, family), &keys, &mut report)?;
+        accounts::paste(app, draft, (id, family), &keys, &mut HashMap::new(), &mut report)?;
         if discovery.is_some() {
             draft.cache.insert(id, Found { from: base_url, discovery, ..Found::default() });
         }
@@ -246,6 +253,17 @@ fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     })?;
     app.warm();
     Ok(json!({ "id": id, "accounts": report }))
+}
+
+/// 用渠道的 Admin 密钥查这个组织的 API 花费。只有 Anthropic 官方渠道能查。
+pub(super) async fn spend(app: &App, id: u32) -> Outcome {
+    let config = app.config();
+    let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
+    if !official_anthropic(channel) {
+        return Err(Failure::bad(Said::new("spend.official_only")));
+    }
+    let found = spend::read(app, channel).await.map_err(Failure::upstream)?;
+    Ok(json!(found))
 }
 
 /// 重新探测。失败时什么都不改。登录账号的接口是写死的，没有东西可探测。

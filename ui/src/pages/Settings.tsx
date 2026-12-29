@@ -8,11 +8,12 @@ import { Button, Card, complain, Confirm, CopyButton, EditField, Empty, Icon, ty
 import { RING, WASH } from "../ui/tokens";
 import { STRATEGY } from "./channels/cells";
 import { Access } from "./settings/Access";
-import { act, ask, load, phone, problem, put, save, state, update } from "./settings/api";
-import { Amounts, Either, Flag, Names, Row, Typed } from "./settings/Row";
+import { act, ask, follow, load, phone, problem, put, restarting, save, state, update } from "./settings/api";
+import { Amounts, Either, Flag, Names, Row, timeoutLabel, timeouts, Typed } from "./settings/Row";
 import { Storage } from "./settings/Storage";
 
-const seconds = (n: number) => t("settings.seconds", { n });
+const unlimited = (unit: (n: number) => string) => (n: number) => n ? unit(n) : t("channels.unlimited");
+const mib = unlimited((n) => n + " MiB");
 /** 0 是关闭。 */
 const orOff = (unit: (n: number) => string) => (n: number) => (n ? unit(n) : t("settings.turned_off"));
 
@@ -20,7 +21,7 @@ function Network() {
   const cut = () => state()!.listen.lastIndexOf(":");
   const host = () => state()!.listen.slice(0, cut());
   const port = () => state()!.listen.slice(cut() + 1);
-  const listen = (next: string) => put("/server/listen", next, state()!.listen);
+  const listen = (next: string) => put("/server/listen", next, state()!.listen, t("settings.listen_address"));
   const local = () => host() === "127.0.0.1";
   const addresses = () => phone()?.addresses ?? [];
   const reach = () => (local() ? t("settings.local_only") : addresses().length ? t("settings.lan_use", { list: T.list(addresses().map((ip) => ip + ":" + port())) }) : say(phone()?.error) || t("settings.no_lan"));
@@ -47,7 +48,7 @@ function Network() {
           </If>
         </View>
       </Row>
-      <Row title={t("settings.proxy")} note={t("settings.proxy_note")}><Typed label={t("settings.proxy")} placeholder="http://127.0.0.1:7890" value={state()!.proxy} onSave={(value) => put("/server/proxy", value, state()!.proxy)} /></Row>
+      <Row title={t("settings.proxy")} note={t("settings.proxy_note")}><Typed label={t("settings.proxy")} placeholder="http://127.0.0.1:7890" value={state()!.proxy} onSave={(value) => put("/server/proxy", value, state()!.proxy, t("settings.proxy"))} /></Row>
     </Card>
   );
 }
@@ -56,15 +57,17 @@ const Forward = () => (
   <>
     <Card title={t("settings.picking")} flush>
       <Row title={t("settings.default_strategy")} note={t("settings.default_strategy_note")}>
-        <Select class="w-32" label={t("settings.default_strategy")} value={state()!.strategy} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) void put("/server/strategy", value, state()!.strategy); }} />
+        <Select class="w-40" label={t("settings.default_strategy")} value={state()!.strategy} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) void put("/server/strategy", value, state()!.strategy, t("settings.default_strategy")); }} />
       </Row>
       <Flag path="/server/sticky" value={state()!.sticky} title={t("settings.default_sticky")} note={t("settings.default_sticky_note")} />
-      <Amounts path="/server/sticky_minutes" value={state()!.sticky_minutes} title={t("settings.sticky")} note={t("settings.sticky_note")} options={[0, 15, 30, 60, 240, 1440]} unit={orOff((n) => t("settings.minutes", { n }))} />
-      <Amounts path="/server/quota_percent" value={state()!.quota_percent} title={t("settings.quota_limit")} note={t("settings.quota_limit_note")} options={[0, 80, 90, 95, 100]} unit={orOff((n) => n + "%")} />
+      <Amounts path="/server/sticky_minutes" value={state()!.sticky_minutes} title={t("settings.sticky")} note={t("settings.sticky_note")} max={1440} options={[0, 15, 30, 60, 240, 1440]} unit={orOff((n) => t("settings.minutes", { n }))} />
+      <Amounts path="/server/quota_percent" value={state()!.quota_percent} title={t("settings.quota_limit")} note={t("settings.quota_limit_note")} max={100} options={[0, 80, 90, 95, 100]} unit={orOff((n) => n + "%")} />
+      <Amounts path="/server/wait_timeout" value={state()!.wait_timeout} title={t("settings.wait_timeout")} note={t("settings.wait_timeout_note")} options={[0, 5, 30, 60, 120]} unit={unlimited((n) => t("settings.seconds", { n }))} />
     </Card>
     <Card title={t("settings.failing")} flush>
-      <Amounts path="/server/max_tries" value={state()!.max_tries} title={t("settings.max_tries")} note={t("settings.max_tries_note")} options={[1, 2, 3, 4, 6, 10]} unit={String} />
-      <Amounts path="/server/first_timeout" value={state()!.first_timeout} title={t("settings.first_timeout")} note={t("settings.first_timeout_note")} options={[30, 60, 120, 240]} unit={seconds} />
+      <Amounts path="/server/max_tries" value={state()!.max_tries} title={t("settings.max_tries")} note={t("settings.max_tries_note")} options={[0, 1, 2, 4, 10]} unit={unlimited((n) => t("settings.attempts_n", { n }))} />
+      <Amounts path="/server/first_timeout" value={state()!.first_timeout} title={t("settings.first_timeout")} note={t("settings.first_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
+      <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={timeouts.stream_timeout} unit={timeoutLabel} />
       <Flag path="/server/retry_empty" value={state()!.retry_empty} title={t("settings.retry_empty")} note={t("settings.retry_empty_note")} />
       <Flag path="/server/replay_unknown" value={state()!.replay_unknown} title={t("settings.replay")} note={t("settings.replay_note")} />
     </Card>
@@ -75,7 +78,7 @@ async function pickLanguage(next: string | null) {
   if (!next) return;
   const before = state()!.language;
   useLanguage(next);
-  if (!(await save({ "/language": next }))) useLanguage(before);
+  if (!(await save({ "/language": next }, undefined, t("channels.setting_saved", { name: t("settings.language") })))) useLanguage(before);
 }
 const Program = () => (
   <Card flush>
@@ -90,25 +93,37 @@ async function check() {
   await act(() => call("POST", "update/check"));
   busy.set("");
 }
+const install = () => ask.set({
+  title: t("settings.install_update"), text: t("settings.install_warn"), action: t("settings.install"),
+  run: () => act(async () => { void follow((await call<{ ticket: string | null }>("POST", "update/install")).ticket); }),
+});
+/** 正在更新时说到哪一步，没在更新是空的。 */
+const doing = () => {
+  const step = update()?.step;
+  if (restarting()) return t("settings.restarting");
+  if (step?.name === "downloading") return t("settings.downloading", { percent: Math.floor((step.done * 100) / step.total) });
+  return step?.name === "waiting" ? t("settings.draining") : step ? t("settings.installing") : "";
+};
 const REPO = "https://github.com/silverwolf-x/elainahub";
 function Updates() {
   const visit = () => openUrl(REPO).then(({ opened }) => { if (!opened) throw new Error(t("channels.no_browser")); }).catch(complain);
   const found = () => {
     const u = update();
     if (!u) return t("settings.reading");
+    if (doing()) return doing();
     // 查到了版本时，error 只是某个来源没通，接在结果后面说。
     if (u.error && !u.latest) return say(u.error);
     const result = u.newer ? (u.installed ? t("settings.newer", { version: u.latest ?? "" }) : t("settings.newer_portable", { version: u.latest ?? "" }))
       : u.checked_ms ? t("settings.latest", { when: T.ago(u.checked_ms) }) : t("settings.never_checked");
     return u.error ? result + " · " + say(u.error) : result;
   };
-  const failed = () => !!update()?.error && !update()?.latest;
+  const failed = () => !doing() && !!update()?.error && !update()?.latest;
   return (
     <Card flush>
       <Row title={"elainahub " + state()!.version} note={found()} tone={failed() ? "red" : update()?.newer ? "yellow" : "muted"}>
         <View class="flex-row items-center gap-2">
           <If when={update()?.newer && update()?.url}><CopyButton label={t("settings.copy_release")} text={() => update()!.url!} /></If>
-          <If when={update()?.newer && update()?.installed}><Button size="sm" variant="primary" text={t("settings.install_restart")} onPress={() => ask.set({ title: t("settings.install_update"), text: t("settings.install_warn"), action: t("settings.install"), run: () => act(() => call("POST", "update/install"), t("settings.installing")) })} /></If>
+          <If when={update()?.newer && update()?.installed}><Button size="sm" variant="primary" text={t("settings.install_restart")} busy={!!doing()} onPress={install} /></If>
           <Button size="sm" icon="refresh" text={t("settings.check_update")} busy={busy() === "check"} onPress={check} />
           <Button size="sm" icon="external" text="GitHub" tip={REPO} onPress={() => void visit()} />
         </View>
@@ -132,7 +147,8 @@ function Advanced() {
     <>
       <Card flush>
         <Names path="/server/allowed_hosts" value={state()!.allowed_hosts} title={t("settings.hosts")} note={t("settings.hosts_note")} placeholder="192.168.1.5" />
-        <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={[60, 180, 300, 600, 900]} unit={seconds} />
+        <Amounts path="/server/max_body_mb" value={state()!.max_body_mb} title={t("settings.max_body_mb")} note={t("settings.max_body_mb_note")} options={[0, 64, 128, 256]} unit={mib} />
+        <Amounts path="/server/max_total_body_mb" value={state()!.max_total_body_mb} title={t("settings.max_total_body_mb")} note={t("settings.max_total_body_mb_note")} options={[0, 128, 256, 512, 1024]} unit={mib} />
       </Card>
       <Card title={t("settings.part_headers")} flush>
         <Flag path="/headers/enabled" value={now().enabled} title={t("settings.headers_on")} />

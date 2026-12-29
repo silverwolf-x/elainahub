@@ -1,5 +1,6 @@
 //! 渠道预设，和按地址加密钥认出上游的协议、模型。不在请求路径上。
 use std::collections::BTreeMap;
+use std::pin::pin;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -88,10 +89,21 @@ pub struct Forced {
 }
 
 impl Forced {
+    /// 会不会改到推理强度。O(字段数)。
+    pub(crate) fn touches_effort(&self) -> bool {
+        let holds = |key: &str| matches!(key, "reasoning" | "reasoning_effort" | "output_config" | "generationConfig" | "generation_config");
+        let writes = |value: &Value| value.is_string() || value.get("effort").is_some()
+            || value.get("thinkingLevel").is_some() || value.pointer("/thinkingConfig/thinkingLevel").is_some();
+        self.set.keys().chain(&self.drop).any(|key| holds(key))
+            || self.default.iter().any(|(key, value)| holds(key) && writes(value))
+    }
+
     /// 改成合要求的正文；本来就合要求时是 `None`，原文一个字节都不动。读不懂的也原样发，由上游报错。
     /// 时间和空间 O(正文字节数)。
     pub(crate) fn apply(&self, body: &[u8], session: Option<&[u8]>) -> Option<Vec<u8>> {
-        let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
+        let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body)
+            .inspect_err(|e| log::warn!("强制参数未应用，正文解析失败：{}:{}", e.line(), e.column()))
+            .ok()?;
         let mut changed = false;
         for key in &self.drop {
             changed |= all.remove(key).is_some();
@@ -99,13 +111,13 @@ impl Forced {
         for (key, value) in &self.set {
             let wanted = value.to_string();
             if all.get(key).is_none_or(|old| old.get() != wanted) {
-                all.insert(key.clone(), RawValue::from_string(wanted).ok()?);
+                all.insert(key.clone(), RawValue::from_string(wanted).expect("serialized JSON value"));
                 changed = true;
             }
         }
         for (key, value) in &self.default {
             if !all.contains_key(key) {
-                all.insert(key.clone(), RawValue::from_string(value.to_string()).ok()?);
+                all.insert(key.clone(), RawValue::from_string(value.to_string()).expect("serialized JSON default"));
                 changed = true;
             }
         }
@@ -115,7 +127,7 @@ impl Forced {
         {
             let text = old.get();
             let list = format!(r#"[{{"type":"message","role":"user","content":[{{"type":"input_text","text":{text}}}]}}]"#);
-            *old = RawValue::from_string(list).ok()?;
+            *old = RawValue::from_string(list).expect("message wrapping a JSON string");
             changed = true;
         }
         // 上游对缓存键限长 64，超长的宁可不写。
@@ -124,10 +136,10 @@ impl Forced {
             && !self.session.is_empty()
             && !all.contains_key(&self.session)
         {
-            all.insert(self.session.clone(), RawValue::from_string(Value::from(id).to_string()).ok()?);
+            all.insert(self.session.clone(), RawValue::from_string(Value::from(id).to_string()).expect("serialized session"));
             changed = true;
         }
-        if changed { serde_json::to_vec(&all).ok() } else { None }
+        changed.then(|| serde_json::to_vec(&all).expect("string keys and validated JSON values"))
     }
 }
 
@@ -169,6 +181,8 @@ pub fn preset(id: &str) -> Option<&'static Preset> {
 const BODY_CAP: usize = 4 * 1024 * 1024;
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 最常见的模型列表地址这么久没答，就把另外两个也问了。
+const LIST_WAIT: Duration = Duration::from_secs(1);
 
 /// 完整端点的结尾，长的在前。
 const ENDPOINT_SUFFIXES: [&str; 6] =
@@ -436,6 +450,11 @@ struct ModelList {
     responded: bool,
 }
 
+fn listed(sent: &Sent) -> Option<Vec<String>> {
+    sent.as_ref().ok().filter(|reply| reply.ok())?.json().as_ref().and_then(parse_models)
+}
+
+/// 先问 `/v1/models`，它给了列表就用它。没给，或 `LIST_WAIT` 内没答，才同时问另外两个地址。
 async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<ModelList, Broken> {
     let shared = auth_headers(Protocol::Messages, key);
     // Google rejects an API key sent as a Bearer token, so its path gets its own header only.
@@ -444,12 +463,6 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     let v1 = known(base).map(|p| p.prefix(Protocol::Chat)).filter(|prefix| !prefix.is_empty());
     let v1 = v1.map_or_else(|| format!("{base}/v1/models"), |prefix| format!("{prefix}/models"));
     let urls = [v1, format!("{base}/models"), format!("{base}/v1beta/models")];
-    // All at once, so a silent upstream costs one timeout and not three.
-    let (v1, bare, v1beta) = tokio::join!(
-        exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None),
-        exchange(client, Method::GET, &urls[1], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None),
-        exchange(client, Method::GET, &urls[2], google, Bytes::new(), PROBE_TIMEOUT, None),
-    );
     let mut out = ModelList {
         models: Vec::new(),
         versioned: ends_with_version(base),
@@ -459,9 +472,37 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         rejected: false,
         responded: false,
     };
+    let mut v1 = pin!(exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None));
+    let mut others = pin!(async {
+        tokio::join!(
+            exchange(client, Method::GET, &urls[1], shared, Bytes::new(), PROBE_TIMEOUT, None),
+            exchange(client, Method::GET, &urls[2], google, Bytes::new(), PROBE_TIMEOUT, None),
+        )
+    });
+    let mut early = None;
+    let v1 = match tokio::time::timeout(LIST_WAIT, &mut v1).await {
+        Ok(sent) => sent,
+        Err(_) => loop {
+            tokio::select! {
+                sent = &mut v1 => break sent,
+                both = &mut others, if early.is_none() => early = Some(both),
+            }
+        },
+    };
+    if let Some(models) = listed(&v1) {
+        out.models = models;
+        out.versioned = false;
+        out.responded = true;
+        return Ok(out);
+    }
+    let (bare, v1beta) = match early {
+        Some(both) => both,
+        None => others.await,
+    };
     let mut unreachable = None;
     let mut forbidden = false;
     for (sent, versioned) in [(v1, false), (bare, true), (v1beta, false)] {
+        let parsed = listed(&sent);
         let flaky;
         let problem = match sent {
             Ok(reply) => {
@@ -469,7 +510,6 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
                 out.rejected |= reply.status == 401;
                 forbidden |= reply.status == 403;
                 flaky = matches!(reply.status, 408 | 429 | 500 | 502..=599);
-                let parsed = if reply.ok() { reply.json().as_ref().and_then(parse_models) } else { None };
                 if let Some(models) = parsed {
                     out.models = models;
                     out.versioned = versioned;
@@ -542,8 +582,16 @@ pub(crate) fn listed_models(channel: &Channel) -> &[String] {
     if !own.is_empty() || channel.has_api_key() {
         return own;
     }
+    match login_protocol(channel) {
+        None => own,
+        Some(_) => login_names(channel),
+    }
+}
+
+/// 渠道里登录账号对应预设的 `login_names`，没有登录账号是空的。
+pub(crate) fn login_names(channel: &Channel) -> &'static [String] {
     let id = match login_protocol(channel) {
-        None => return own,
+        None => return &[],
         Some(Protocol::Responses) => "codex",
         Some(_) => "anthropic",
     };
@@ -598,8 +646,17 @@ fn known(base: &str) -> Option<&'static Preset> {
     })
 }
 
+/// Anthropic 的 Chat 兼容层接受请求却忽略 reasoning_effort。
+/// https://platform.claude.com/docs/en/api/openai-sdk
+pub(crate) fn ignores_effort(protocol: Protocol, url: &str) -> bool {
+    protocol == Protocol::Chat && preset("anthropic").is_some_and(|p| under(url, &p.base_url))
+}
+
 /// 可能的前缀，至多两个。预设里有的只信预设。
 fn prefixes(protocol: Protocol, base: &str, versioned: bool) -> Vec<String> {
+    if ignores_effort(protocol, base) {
+        return Vec::new();
+    }
     if let Some(prefix) = known(base).map(|p| p.prefix(protocol)).filter(|prefix| !prefix.is_empty()) {
         return vec![prefix.to_owned()];
     }
@@ -905,13 +962,22 @@ pub(crate) fn vendor(host: &str, models: &[String]) -> &'static str {
     found.map_or("other", |p| p.id.as_str())
 }
 
+/// 后台检测走到哪了。
+pub(crate) enum Step {
+    /// 接口都探过了，剩下的只是等模型回答。
+    Probed,
+    /// 端点和模型已经够接请求，延迟随后补上。
+    Usable(Discovery),
+}
+
 pub(crate) async fn discover(
     payer: &Payer<'_>,
     client: &HttpClient,
     base_url: &str,
     key: &str,
+    shared_wallet: bool,
     old: Option<&Discovery>,
-    early: Option<&(dyn Fn(Discovery) + Send + Sync)>,
+    early: Option<&(dyn Fn(Step) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
     let (base, host) = normalize(base_url).map_err(|why| Broken::fixed(Fault::Address, why))?;
     let key = key.trim();
@@ -933,6 +999,9 @@ pub(crate) async fn discover(
         probe(client, Protocol::Messages, &base, versioned, messages, key),
         probe(client, Protocol::Gemini, &base, versioned, gemini, key),
     );
+    if let Some(early) = early {
+        early(Step::Probed);
+    }
     let probes = [&p_chat, &p_responses, &p_messages, &p_gemini];
     if !list.responded && !probes.iter().any(|p| p.responded) {
         let why = list.problem.unwrap_or_else(|| Said::new("detect.list_empty"));
@@ -1004,7 +1073,7 @@ pub(crate) async fn discover(
 
     // 端点和模型已经够接请求了，先交出去；延迟随后补上。
     if let Some(early) = early {
-        early(Discovery {
+        early(Step::Usable(Discovery {
             base_url: base.clone(),
             vendor: vendor(&host, models).to_owned(),
             endpoints: resolved.iter().map(|r| r.endpoint.clone()).collect(),
@@ -1012,13 +1081,12 @@ pub(crate) async fn discover(
             quota: Vec::new(),
             latency_ms: None,
             checked_at_ms: now_ms(),
-        });
+        }));
     }
     if let Some(broken) = flaky() {
         return Err(broken);
     }
-    // 后台检测不读余额：账号自己会查，再读一遍请求就翻倍。
-    let quota = if early.is_some() { Vec::new() } else { balance_quota(client, &base, key).await };
+    let quota = if early.is_some() || shared_wallet { Vec::new() } else { balance_quota(client, &base, key).await };
 
     let mut latency_ms = None;
     if let Some(first) = resolved.iter_mut().find(|r| r.endpoint.status == Availability::Yes) {

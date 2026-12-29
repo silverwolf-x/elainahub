@@ -1,4 +1,4 @@
-import { cleanup, createMotion, type JSX, signal, Text, View } from "nsh";
+import { cleanup, createMotion, type JSX, Overlay, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { IconButton } from "./Button";
 
@@ -14,6 +14,8 @@ function Panel(props: { n: number; onClear: () => void; children?: JSX.Element }
       <Text class="px-2 text-sm font-semibold tabular-nums text-foreground">{t("common.selected", { n: props.n })}</Text>
       {props.children}
       <IconButton icon="close" size="md" label={t("common.deselect")} onPress={() => props.onClear()} />
+      {/* 只为接 Esc：后开的菜单和对话框排在它上面，先关它们。 */}
+      <Overlay onCancel={() => props.onClear()} />
     </View>
   );
 }

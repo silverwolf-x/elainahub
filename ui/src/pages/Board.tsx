@@ -1,21 +1,24 @@
 import { t } from "nsh/i18n";
-import { cleanup, effect, Text, untracked, View, windowSize } from "nsh";
-import { listen, paceOf } from "../api";
+import { cleanup, effect, type JSX, Text, untracked, View, windowSize } from "nsh";
+import { listen } from "../api";
 import { paced } from "../pace";
-import { Jump } from "../shell/Jump";
-import { FAILURES, go, toRequests } from "../shell/routes";
+import { go } from "../shell/routes";
 import { RANGES } from "../span";
 import * as T from "../text";
-import { Brands, Button, Card, Empty, Icon, IconButton, Label, Mini, Page, PressArea, Segmented, statColumns, type StatItem, Stats } from "../ui";
+import { Brands, Button, Card, Empty, IconButton, Label, Mini, Page, PressArea, Segmented } from "../ui";
 import { Heat, Legend, Trend } from "./board/Chart";
-import { type Bucket, buckets, cacheOf, days, dim, firstOf, forget, load, metric, METRICS, okRate, phase, previous, problem, range, tokensOf, totals } from "./board/data";
+import { days, dim, forget, load, metric, METRICS, openDay, phase, problem, range, show, stale, totals, valueOf, year } from "./board/data";
+import { Now } from "./board/Now";
 import { Quota } from "./board/Quota";
 import { Rank } from "./board/Rank";
+import { Total } from "./board/Total";
 import { brandsOf, troubled } from "./channels/cells";
 import { channels, follow, load as loadChannels, loadPrints } from "./channels/state";
 import { PluginViews } from "./plugins/Views";
 
 const narrow = () => windowSize().width < 760;
+/** 左右两栏排不下，改成上下。 */
+const stacked = () => windowSize().width < 1100;
 
 /** 顶栏右边：时间范围和刷新。 */
 export function BoardHead() {
@@ -27,44 +30,10 @@ export function BoardHead() {
   );
 }
 
-/** 和上一个同样长的时段比，差得太少不写。 */
-function delta(now: number | null, before: number | null, points = false) {
-  if (now === null || before === null || (!points && !before)) return "";
-  const value = points ? (now - before) * 100 : ((now - before) / before) * 100;
-  return Math.abs(value) < 0.05 ? "" : `${value > 0 ? "▲" : "▼"}${Math.abs(value).toFixed(1)}${points ? "pt" : "%"}`;
-}
-const NONE = { value: "–", tone: "faint" as const };
-const rateText = (rate: number | null) => (rate === null ? NONE : { value: (rate * 100).toFixed(1), unit: "%" });
-
-function numbers(): StatItem[] {
-  const sum = totals();
-  const b = previous();
-  const all = T.parts("tokens", tokensOf(sum));
-  const cache = cacheOf(sum);
-  const first = firstOf(sum);
-  const pace = paceOf(sum);
-  const running = channels().reduce((n, one) => n + one.accounts.reduce((m, account) => m + account.inflight, 0), 0);
-  // 没请求的那几格没有值，跳过，不画成 0。最后一格还没过完，画上去总像在跌，也不画。
-  const line = (get: (one: Bucket) => number | null) => buckets().slice(0, -1).filter((one) => one.requests).map(get).filter((value) => value !== null);
-  const see = (hint: string, sort = "") => ({ hint, press: () => toRequests({ range: range(), sort }) });
-  return [
-    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("common.cost"), icon: "cost", tip: t("common.list_price"), sign: "$", value: T.cash(sum.cost), change: delta(sum.cost, b && b.cost), spark: line((one) => one.cost),
-      note: <If when={sum.unpriced}><Jump label={t("common.see_unpriced")} query={{ range: range(), unpriced: "1" }}><Mini icon="warn" tone="yellow" text={T.count(sum.unpriced)} tip={t("common.see_unpriced")} /></Jump></If> },
-    { key: "count", ...see(t("common.see_requests")), label: t("nav.requests"), icon: "requests", value: T.count(sum.requests), change: delta(sum.requests, b && b.requests), spark: line((one) => one.requests),
-      note: <If when={running} else={<Mini icon="ok" text={t("board.idle")} tip={t("board.idle_note")} />}><Mini icon="spin" tone="blue" text={T.count(running)} tip={t("board.running", { n: running })} /></If> },
-    { key: "tokens", ...see(t("common.see_requests")), label: t("common.tokens"), icon: "tokens", value: all.int + all.frac, unit: all.unit, change: delta(tokensOf(sum), b && tokensOf(b)), spark: line(tokensOf),
-      note: <><Mini icon="input" text={T.tokens(sum.input)} tip={t("common.input")} /><Mini icon="output" text={T.tokens(sum.output)} tip={t("common.output")} /></> },
-    { key: "cache", ...see(t("common.see_requests")), label: t("common.cache_rate"), icon: "cache", ...rateText(cache), ...(cache === null ? {} : { tone: T.level.cache(cache) }), change: delta(cache, b && cacheOf(b), true), spark: line(cacheOf), note: <Mini icon="cache" text={T.tokens(sum.cacheRead)} tip={t("common.cache_read")} /> },
-    { key: "ok", ...see(t("common.see_requests")), label: t("board.success"), icon: "ok", ...rateText(okRate(sum)), change: delta(okRate(sum), b && okRate(b), true), spark: line(okRate),
-      note: sum.errors ? <Jump label={t("board.see_failed")} query={{ range: range(), ...FAILURES }}><Mini icon="bad" tone="red" text={T.count(sum.errors)} tip={t("board.see_failed")} /></Jump> : <Mini icon="ok" text="0" tip={t("common.no_failures")} /> },
-    { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.ttft"), icon: "firstToken", ...(first === null ? NONE : { value: (first / 1000).toFixed(1), unit: " s", tone: T.level.first(first) }), change: delta(first, b && firstOf(b)), spark: line(firstOf), note: pace === null ? undefined : <Mini icon="speed" tone={T.level.speed(pace)} text={T.speed(pace)} tip={t("channels.speed")} /> },
-  ];
-}
-
 /** 要处理的渠道，一行画得下几个就几个，其余的去渠道页看。 */
 function Todo() {
   const list = () => troubled(channels());
-  const room = () => (narrow() ? 2 : windowSize().width < 1100 ? 3 : 5);
+  const room = () => (narrow() ? 2 : stacked() ? 3 : 5);
   return (
     <If when={list().length}>
       <View class="flex-row flex-wrap items-center gap-2">
@@ -82,6 +51,45 @@ function Todo() {
   );
 }
 
+/** 刷新没成：手上的数停在几点，为什么。取到了就消失。 */
+const Stale = () => (
+  <If when={stale()}>
+    {(one) => <View class="flex-row items-center gap-2"><Mini icon="warn" tone="yellow" tip={one().why} /><View class="min-w-0 shrink"><Label size="xs" tone="yellow" text={t("board.stale", { time: T.clock(one().at).slice(0, 5), why: one().why })} tip={one().why} /></View><Button size="sm" text={t("common.retry")} onPress={load} /></View>}
+  </If>
+);
+
+/** 左三右二，两排的缝对齐。 */
+const Pair = (props: { left: JSX.Element; right: JSX.Element }) => (
+  <View class={stacked() ? "gap-3" : "flex-row items-stretch gap-3"}>
+    <View class={stacked() ? "" : "min-w-0 flex-3"}>{props.left}</View>
+    <View class={stacked() ? "gap-3" : "min-w-0 flex-2 gap-3"}>{props.right}</View>
+  </View>
+);
+
+/** 每日方块图和近一年的三个数。窄屏标题旁放不下，挪到下面。 */
+function Daily() {
+  const name = () => METRICS.find((one) => one.value === metric())!.text;
+  const Facts = () => (
+    <View class="flex-row flex-wrap items-center gap-x-4">
+      <Label size="xs" tone="muted" text={t("board.active_days", { n: year().active })} />
+      <Label size="xs" tone="muted" text={t("board.streak", { n: year().streak })} />
+      <If when={year().peak}>{(peak) => <View class="-mx-2"><Button size="sm" variant="ghost" text={t("board.peak", { value: show(valueOf(peak(), metric()), metric()), date: peak().label })} tip={t("common.see_requests")} onPress={() => openDay(peak().at)} /></View>}</If>
+    </View>
+  );
+  return (
+    <Card title={t("board.daily", { name: name() })} note={t("board.year_note")} flush actions={<If when={!narrow()}><View class="flex-row items-center gap-4"><Facts /><Legend /></View></If>}>
+      <If when={narrow()}><View class="gap-1 px-4 pt-3"><Facts /><Legend /></View></If>
+      <Heat weeks={narrow() ? 20 : 53} days={days()} by={metric()} onDay={openDay} />
+    </Card>
+  );
+}
+
+/** 第一次取数时先画出版式，数来了不跳。 */
+function Skeleton() {
+  const block = (height: string) => <View class={`gap-3 rounded-lg border border-border bg-card p-4 ${height}`}><View class="h-4 w-24 rounded-sm bg-muted" /><View class="min-h-0 flex-1 rounded-md bg-muted" /></View>;
+  return <View accessibilityLabel={t("board.loading")} class="gap-3"><Pair left={block("h-59")} right={block("h-59")} /><Pair left={block("h-92")} right={block("h-92")} />{block("h-60")}</View>;
+}
+
 export function Board() {
   void loadChannels();
   void loadPrints();
@@ -95,25 +103,23 @@ export function Board() {
   cleanup(() => { stop(); fresh.stop(); });
   return (
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("board.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={load} /></Empty>}>
-      <If when={phase() === "ready"} else={<Empty icon="spin" title={t("board.loading")} />}>
-        <If when={days().some((one) => one.requests)} else={<Empty icon="board" title={t("board.empty")} />}>
-          <Page>
-            <View class="gap-3">
-              <If when={narrow()}><Segmented label={t("common.range")} value={range()} options={RANGES} onChange={range.set} /></If>
-              <Todo />
-              <Stats columns={statColumns()} items={numbers()} />
-              <View class={windowSize().width < 1100 ? "gap-3" : "flex-row items-stretch gap-3"}>
-                <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-3"}><Card title={t("board.trend")} icon="board" flush actions={<Segmented label={t("board.trend_metric")} value={metric()} options={METRICS} onChange={metric.set} />}><View class="h-81"><Trend /></View></Card></View>
-                <View class={windowSize().width < 1100 ? "" : "min-w-0 flex-2"}><Quota /></View>
-              </View>
+      <Page>
+        <View class="gap-3">
+          <If when={narrow()}><Segmented label={t("common.range")} value={range()} options={RANGES} onChange={range.set} /></If>
+          <Stale />
+          <Todo />
+          <If when={phase() === "ready"} else={<Skeleton />}>
+            <If when={days().some((one) => one.requests)} else={<Pair left={<Card class="grow"><View class="grow justify-center"><Empty icon="board" title={t("board.empty")} /></View></Card>} right={<><Now /><Quota /></>} />}>
+              <Pair left={<Total />} right={<Now />} />
+              <Pair left={<Card title={t("board.trend")} icon="board" flush actions={<Segmented label={t("board.trend_metric")} value={metric()} options={METRICS} onChange={metric.set} />}><View class={windowSize().width < 480 ? "h-100" : "h-81"}><Trend /></View></Card>} right={<Quota />} />
               <Rank />
               <PluginViews slot="overview" card stamp={totals().requests} />
-              <Card title={t("board.daily", { name: METRICS.find((one) => one.value === metric())!.text })} actions={<Legend />} flush><Heat weeks={narrow() ? 20 : 53} /></Card>
+              <Daily />
               <Text class="text-xs text-muted-foreground">{t("board.hourly_note")}</Text>
-            </View>
-          </Page>
-        </If>
-      </If>
+            </If>
+          </If>
+        </View>
+      </Page>
     </If>
   );
 }

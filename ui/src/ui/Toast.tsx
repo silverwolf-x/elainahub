@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
-import { cleanup, effect, Overlay, safeAreaInsets, signal, Text, windowSize } from "nsh";
-import { Button as Base, Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
+import { cleanup, createMotion, effect, Overlay, safeAreaInsets, signal, Text, untracked, View, windowSize } from "nsh";
+import { Button as Base } from "nsh/base";
 import { locked, why } from "../api";
 import { floating } from "./Float";
 import { Icon } from "./Icon";
@@ -14,33 +14,32 @@ export interface ToastOptions {
   action?: { text: string; onPress: () => void };
 }
 
-const manager = new ToastManager();
-const shown = signal<ToastEntry[]>([]);
-const expanded = signal(false);
-// 回调放不进 manager（它只收 JSON），按编号另存。
-const presses = new Map<string, () => void>();
-let next = 0;
-const sync = () => shown.set(manager.visible(3));
-const dismiss = (id: string) => {
-  manager.dismiss(id);
-  sync();
-};
+interface Note { id: number; text: string; tone: string; action?: { text: string; onPress: () => void }; left: number }
 
-/** 在底部说一句话。时间到自己走，悬停时不走。 */
+// 只留一条，新的换掉旧的，撤销按钮也就只对应最近一次改动。
+const now = signal<Note | null>(null);
+// 报错要留满它的时间：这期间来的普通提示先等着（只留最新一条），报错走了再出。
+let after: Note | null = null;
+let next = 0;
+
+function close(note: Note) {
+  if (untracked(now) !== note) return;
+  now.set(after);
+  after = null;
+}
+
+/** 在底部说一句话。时间到自己走，鼠标或键盘焦点停在上面时不走。 */
 export function toast(options: ToastOptions | string) {
   const given = typeof options === "string" ? { text: options } : options;
   // 登录失效时登录页已经写了原因，后台刷新跟着失败的不再弹。
   if (locked() && given.tone === "red") return console.warn(given.text);
   const action = given.action ?? (given.undo && { text: t("ui.undo"), onPress: given.undo });
-  const id = `toast-${++next}`;
-  if (action) presses.set(id, action.onPress);
-  manager.push(id, { text: given.text, tone: given.tone ?? "default", action: action?.text ?? "" }, { timeout: action ? 8000 : 4000 });
-  sync();
+  const note: Note = { id: ++next, text: given.text, tone: given.tone ?? "default", action, left: action ? 8000 : 4000 };
+  if (note.tone !== "red" && untracked(now)?.tone === "red") after = note;
+  else now.set(note);
 }
 
 export const complain = (error: unknown) => toast({ text: why(error), tone: "red" });
-
-type Shown = { text: string; tone: string; action: string };
 
 // 对话框和抽屉盖在根视图上面，提示条要画在最后打开的那一层里，才看得见、点得到。0 是根视图。
 const layers = signal<number[]>([0]);
@@ -54,55 +53,56 @@ export function useLayer(open: () => boolean) {
     layers.update((all) => [...all, id]);
     cleanup(() => layers.update((all) => all.filter((one) => one !== id)));
   });
-  return () => <Stack layer={id} />;
+  return () => <Slot layer={id} />;
 }
 
 /** 提示条的位置，整个界面只放一个。 */
-export function Toaster() {
-  effect(() => {
-    if (!shown().length) return;
-    const timer = setInterval(() => {
-      const step = manager.advance(expanded());
-      if (!step.changed) return;
-      for (const one of shown()) if (!manager.get(one.id)) presses.delete(one.id);
-      sync();
-    }, 50);
-    cleanup(() => clearInterval(timer));
-  });
-  return <Stack layer={0} />;
-}
+export const Toaster = () => <Slot layer={0} />;
 
-function Stack(props: { layer: number }) {
-  const insets = safeAreaInsets();
-  // 窄屏要让开底部导航（高 55）；抽屉和对话框里要让开底部按钮条；勾了行时要让开操作条。
-  const lift = () => insets().bottom + (props.layer || windowSize().width < 760 ? 67 : 20) + (!props.layer && floating() ? 72 : 0);
+function Slot(props: { layer: number }) {
   return (
     <If when={layers().at(-1) === props.layer}>
-    {/* 用 bottom 抬高，不用内边距：内边距那一块会挡住下面的导航和抽屉按钮。 */}
-    <Overlay class="inset-x-0 items-center px-3" style={{ bottom: lift() }}>
-      <ToastStack placement="bottomCenter" closeOnEscape={props.layer === 0} class="w-96 max-w-full" onExpandedChange={(e) => expanded.set(e.expanded)} onCancel={() => {
-        const newest = shown().filter((one) => one.status !== "ending").at(-1);
-        if (newest) dismiss(newest.id);
-      }}>
-        <Each of={shown()} key={(one) => one.id}>
-          {(one) => {
-            const value = () => one().value as Shown;
-            return (
-              <Toast role="status" transitionStatus={one().status} accessibilityLabel={value().text} onDismissRequest={() => dismiss(one().id)}
-                class="min-h-10.5 flex-row items-center gap-2.5 rounded-lg bg-tip py-1.5 pl-3.5 pr-2 shadow-xl transition duration-200 ease-out" startingClass="opacity-0 translate-y-2" endingClass="opacity-0">
-                <If when={value().tone !== "default"}><Icon name={value().tone === "red" ? "bad" : "ok"} tone="tip" /></If>
-                <Text class="flex-1 text-sm text-tip-foreground">{value().text}</Text>
-                <If when={value().action}>
-                  <Base onPress={() => { presses.get(one().id)?.(); dismiss(one().id); }} class={`h-7 justify-center rounded-md bg-tip-foreground/15 px-2.5 hover:bg-tip-foreground/25 active:bg-tip-foreground/35 ${WASH} ${RING}`}>
-                    <Text class="text-sm font-semibold text-tip-foreground">{value().action}</Text>
-                  </Base>
-                </If>
-              </Toast>
-            );
-          }}
-        </Each>
-      </ToastStack>
-    </Overlay>
+      <Each of={now() ? [now()!] : []} key={(note) => note.id}>{(note) => <Strip note={note()} layer={props.layer} />}</Each>
     </If>
+  );
+}
+
+function Strip(props: { note: Note; layer: number }) {
+  const note = props.note;
+  const insets = safeAreaInsets();
+  const come = createMotion({ enter: { duration: 200, keyframes: { opacity: [0, 1], translateY: [8, 0] } } });
+  // 停住的状态跟着这个组件走，换层重画时一起丢掉，剩下的时间记在 note 上。
+  const hover = signal(false);
+  const focus = signal(false);
+  effect(() => {
+    if (hover() || focus()) return;
+    const from = Date.now();
+    const timer = setTimeout(() => close(note), note.left);
+    cleanup(() => {
+      clearTimeout(timer);
+      note.left -= Date.now() - from;
+    });
+  });
+  // 窄屏要让开底部导航（高 71，含版本号一行）；抽屉和对话框里要让开底部按钮条；勾了行时要让开操作条。
+  const lift = () => insets().bottom + (props.layer ? 67 : windowSize().width < 760 ? 83 : 20) + (!props.layer && floating() ? 72 : 0);
+  const press = `h-7 justify-center rounded-md hover:bg-tip-foreground/25 active:bg-tip-foreground/35 ${WASH} ${RING}`;
+  return (
+    // 用 bottom 抬高，不用内边距：内边距那一块会挡住下面的导航和抽屉按钮。
+    // 弹层里不接 Esc，让它先关弹层。
+    <Overlay class="inset-x-0 items-center px-3" style={{ bottom: lift() }} onCancel={props.layer ? undefined : () => close(note)}>
+      <View role="status" accessibilityLabel={note.text} style={come.style} onMouseEnter={() => hover.set(true)} onMouseLeave={() => hover.set(false)} onFocusIn={() => focus.set(true)} onFocusOut={() => focus.set(false)}
+        class="min-h-10.5 w-96 max-w-full flex-row items-center gap-2.5 rounded-lg bg-tip py-1.5 pl-3.5 pr-2 shadow-xl">
+        <If when={note.tone !== "default"}><Icon name={note.tone === "red" ? "bad" : "ok"} tone="tip" /></If>
+        <Text class="flex-1 text-sm text-tip-foreground">{note.text}</Text>
+        <If when={note.action}>
+          <Base onPress={() => { close(note); note.action!.onPress(); }} class={`bg-tip-foreground/15 px-2.5 ${press}`}>
+            <Text class="text-sm font-semibold text-tip-foreground">{note.action!.text}</Text>
+          </Base>
+        </If>
+        <Base accessibilityLabel={t("common.close")} onPress={() => close(note)} class={`w-7 items-center ${press}`}>
+          <Icon name="close" tone="tip" />
+        </Base>
+      </View>
+    </Overlay>
   );
 }

@@ -1,7 +1,7 @@
 import { cleanup, colorScheme, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, followHello, locked, redeem, restore, signIn, version, why } from "../api";
+import { adminToken, followHello, locked, redeem, restore, signIn, why } from "../api";
 import { followPlugins } from "../pages/plugins/data";
 import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
 import { RequestsHead } from "../pages/Requests";
@@ -13,6 +13,7 @@ import { RING, WASH } from "../ui/tokens";
 import { accountsDown, Banners } from "./Banners";
 import { go, login, PAGES, route, takeLogin } from "./routes";
 import { SignIn, spent } from "./SignIn";
+import { Version } from "./Version";
 
 const ready = signal(false);
 const fail = (error: unknown) => toast({ text: t("shell.not_saved", { why: why(error) }), tone: "red" });
@@ -85,7 +86,7 @@ export function Shell() {
   cleanup(followPlugins());
   return (
     <View class="flex-1 bg-background">
-      <If when={adminToken() && !locked()} else={<If when={ready()}><SignIn /></If>}>
+      <If when={adminToken() && !locked()} else={<If when={ready()}><SignIn /><View class="items-center pb-[env(safe-area-inset-bottom)]"><Version class="mb-4" /></View></If>}>
         <View class={narrow() ? "flex-1" : "flex-1 flex-row"}>
           <If when={!narrow()}>
             <View role="navigation" accessibilityLabel={t("shell.nav")} class="w-48 gap-0.5 px-3 pb-3">
@@ -95,7 +96,7 @@ export function Shell() {
               </View>
               <Links />
               <View class="flex-1" />
-              <View class="flex-row items-center border-t border-border pl-2 pt-2"><Text class="flex-1 text-xs tabular-nums text-muted-foreground">{version() && `v${version()}`}</Text><Theme /></View>
+              <View class="flex-row items-center border-t border-border pl-2 pt-2"><Version stack class="mr-auto" /><Theme /></View>
             </View>
           </If>
           <View class="min-h-0 min-w-0 flex-1">
@@ -116,7 +117,12 @@ export function Shell() {
               <If when={at("settings")}><Settings /></If>
             </View>
           </View>
-          <If when={narrow()}><View role="navigation" accessibilityLabel={t("shell.nav")} class="flex-row border-t border-border bg-card p-1"><Links /></View></If>
+          <If when={narrow()}>
+            <View role="navigation" accessibilityLabel={t("shell.nav")} class="border-t border-border bg-card px-1 pt-1 pb-[env(safe-area-inset-bottom)]">
+              <View class="flex-row"><Links /></View>
+              <Version class="mb-1 self-center" />
+            </View>
+          </If>
         </View>
       </If>
       <Toaster />

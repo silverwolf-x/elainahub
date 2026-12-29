@@ -397,7 +397,6 @@ pub struct Plugins {
     head: Vec<Arc<Instance>>,
     record: Vec<Arc<Instance>>,
     converters: Vec<(Protocol, Protocol, Arc<Instance>)>,
-    needs_body: bool,
     keeps_body: bool,
 }
 
@@ -917,11 +916,6 @@ impl Plugins {
         all
     }
 
-    /// 有启用的插件要在选路前读完整的请求正文，转发要先收完再选路。
-    pub fn needs_body(&self) -> bool {
-        self.needs_body
-    }
-
     /// 有启用的插件要记录失败请求的正文，转发要把正文留到能判定成败为止。
     pub fn keeps_body(&self) -> bool {
         self.keeps_body
@@ -941,7 +935,6 @@ impl Plugins {
         };
         let request = using(hook::REQUEST);
         let record = using(hook::RECORD);
-        self.needs_body = request.iter().any(|p| p.manifest.needs_body());
         self.keeps_body = record.iter().any(|p| p.manifest.needs_body());
         self.pick = using(hook::PICK);
         self.outbound = using(hook::OUTBOUND);
@@ -990,12 +983,30 @@ impl Converter {
         let timed = sampled(opening.req.id);
         let shown = view::Shown::new(&opening.req.headers, plugin.core().known());
         let request = view::request(opening.req, shown.headers(), &[]);
+        // 转换器写进正文的提示要在发送前按当前语言展开。仅传清单中声明的 convert_ 文案。
+        let localized;
+        let quirks = if opening.from != opening.to && let Some(words) = plugin.manifest.text.as_object() {
+            let language = plugin.core().language();
+            let mut values: serde_json::Map<String, Value> = serde_json::from_str(opening.quirks)
+                .map_err(|e| Said::new("error.detail").with("detail", e.to_string()))?;
+            for (key, translations) in words {
+                if let Some(name) = key.strip_prefix("convert_")
+                    && let Some(text) = translations.get(&language).or_else(|| translations.get("zh"))
+                {
+                    values.insert(name.to_owned(), text.clone());
+                }
+            }
+            localized = Value::Object(values).to_string();
+            localized.as_str()
+        } else {
+            opening.quirks
+        };
         let view = elaina_plugin::ConvertView {
             from: opening.from as u8,
             to: opening.to as u8,
             stream: u8::from(opening.stream),
             request: &request,
-            quirks: opening.quirks.into(),
+            quirks: quirks.into(),
             model: opening.model.into(),
             body: Str::new(opening.body),
             about: opening.about,
@@ -1007,8 +1018,9 @@ impl Converter {
             if state.is_null() { status::FAILED } else { status::OK }
         })
         .map_err(|why| Said::new("error.detail").with("detail", worded(plugin, &why)))?;
-        let mut conversion =
-            Conversion { plugin: plugin.clone(), state, sink, losses: Vec::new(), timed, broken: false };
+        let mut conversion = Conversion {
+            plugin: plugin.clone(), state, sink, losses: Vec::new(), effort: None, timed, broken: false, auto_cache: false,
+        };
         let mut parts = Vec::new();
         conversion.take(&mut parts);
         let body = match parts.len() {
@@ -1021,10 +1033,13 @@ impl Converter {
 
 /// 一次进行中的转换。丢掉它就结束。
 pub struct Conversion {
+    pub(crate) auto_cache: bool,
     plugin: Arc<Instance>,
     state: *mut c_void,
     sink: Sink,
     losses: Vec<Box<str>>,
+    /// 插件写进上游请求的推理强度。
+    pub effort: Option<Box<str>>,
     timed: bool,
     /// 出过错，插件里的状态不能再信。
     broken: bool,
@@ -1055,8 +1070,12 @@ impl Conversion {
     fn take(&mut self, out: &mut Vec<Bytes>) {
         for op in self.sink.ops.drain(..) {
             match op {
-                Op::Bytes(bytes) => out.push(bytes),
+                Op::Bytes(bytes, auto_cache) => {
+                    self.auto_cache |= auto_cache;
+                    out.push(bytes);
+                }
                 Op::Loss(path) => self.losses.push(path),
+                Op::Effort(word) => self.effort = Some(word),
                 _ => {}
             }
         }

@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{hidden, upstreams};
-use crate::accounts::key_tail;
+use super::{hidden, sites, upstreams};
+use crate::accounts::{key_tail, official_anthropic};
 use crate::channels::discover;
 use crate::config::{Channel, Role};
 use crate::forward::upstream::mask_proxy;
 use crate::routing::route::bare;
-use crate::types::{ChannelView, Secret};
+use crate::types::{ChannelView, Secret, SpendView};
 use crate::{App, Snapshot};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
@@ -17,7 +17,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
     ChannelView {
         id: channel.id,
         name: channel.name.clone(),
-        enabled: channel.enabled,
+        enabled: channel.own_enabled,
         strategy: channel.strategy,
         sticky: channel.sticky,
         websocket: channel.websocket,
@@ -34,6 +34,12 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         hidden: channel.hidden.iter().map(hidden::view).collect(),
         check: app.checks().get(&channel.id).cloned(),
         accounts,
+        spend: official_anthropic(channel).then(|| SpendView {
+            has_key: !channel.spend.admin_key.is_empty(),
+            credit: channel.spend.credit,
+            credit_day: channel.spend.credit_day,
+            credit_since: channel.spend.credit_since.clone(),
+        }),
     }
 }
 
@@ -64,7 +70,11 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
     // 渠道照配置里的先后放进去，重复的只会挨着。
     let mut loose: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for channel in &snapshot.config.channels {
-        for model in discover::listed_models(channel).iter().map(|model| bare(model)) {
+        // 能请求到的名字都要在页面上，不然关了自动启用没处打开：登录账号的预设名字和不带通配的别名也算。
+        let listed = discover::listed_models(channel);
+        let login = discover::login_names(channel).iter().filter(|name| !listed.contains(name));
+        let aliases = channel.aliases.keys().filter(|name| !name.ends_with('*') && !listed.contains(name));
+        for model in listed.iter().chain(login).chain(aliases).map(|model| bare(model)) {
             match index.find(model) {
                 Some(at) => {
                     let effort = index.effort(model);
@@ -80,7 +90,7 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
         }
     }
     let rules =
-        index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || !rule.enabled || !members.is_empty());
+        index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || rule.set.is_some() || !members.is_empty());
     let names = rules.map(|(rule, members)| {
         json!({
             "official": &*rule.official,
@@ -133,7 +143,7 @@ pub(super) fn state(app: &App) -> Value {
     };
     let channels: Vec<ChannelView> = config.channels.iter().map(|c| channel(app, c)).collect();
     let mut state = json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": env!("ELAINA_VERSION"),
         "revision": config.revision,
         "language": config.language,
         "listen": config.listen,
@@ -142,6 +152,7 @@ pub(super) fn state(app: &App) -> Value {
         "allowed_hosts": config.allowed_hosts,
         "proxy": mask_proxy(&config.proxy),
         "replay_unknown": config.replay_unknown,
+        "auto_enable_models": config.auto_enable_models,
         "sticky_minutes": config.sticky_minutes,
         "quota_percent": config.quota_percent,
         "headers": {
@@ -152,6 +163,9 @@ pub(super) fn state(app: &App) -> Value {
             "record": config.headers.record,
         },
         "retry_empty": config.retry_empty,
+        "max_body_mb": config.max_body_mb,
+        "max_total_body_mb": config.max_total_body_mb,
+        "wait_timeout": config.wait_timeout,
         "max_tries": config.max_tries,
         "stream_timeout": config.stream_timeout,
         "first_timeout": config.first_timeout,
@@ -162,6 +176,7 @@ pub(super) fn state(app: &App) -> Value {
         "data_dir": app.data_dir.display().to_string(),
         "presets": discover::presets().iter().map(preset).collect::<Vec<_>>(),
         "channels": channels,
+        "sites": sites::items(app, config),
         "clients": clients(app),
         "models": config.models,
         "names": names,

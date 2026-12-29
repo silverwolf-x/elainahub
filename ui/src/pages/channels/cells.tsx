@@ -1,11 +1,12 @@
 import { t } from "nsh/i18n";
-import { Canvas, Text, token, View } from "nsh";
+import { Canvas, computed, Text, token, View } from "nsh";
 import { FAILURES } from "../../shell/routes";
 import { Jump } from "../../shell/Jump";
-import { type Account, type Balance, type Channel, type HiddenCheck, type QuotaWindow, say } from "../../api";
+import { type Account, type Balance, type Channel, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
-import { Dots, Icon, type IconName, isBrand, Label, Mini, modelBrands, tip, type Tone } from "../../ui";
-import { type Print, prints } from "./state";
+import { brandTitle, Dots, Icon, type IconName, isBrand, Label, Mini, modelBrands, tip, type Tone } from "../../ui";
+import { channels, groupOf, groupsIn, type Print, prints, sites } from "./state";
+import { GROW } from "../../ui/tokens";
 import { runOf, testing, VERDICT } from "./test";
 
 export const STRATEGY = [
@@ -25,6 +26,36 @@ export const brandsOf = (channel: Channel) => {
 };
 export const host = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 export const protocolsOf = (channel: Channel) => channel.discovery.endpoints.filter((one) => one.status === "yes").map((one) => one.protocol);
+/** 几个渠道合起来有哪几种接口。 */
+export const facesOf = (list: Channel[]): Protocol[] => [...new Set(list.flatMap(protocolsOf))];
+
+export const siteBrand = (kind: Site["kind"]) => (kind === "new_api" ? "newapi" : kind ?? "site");
+/** 哪种站点；粘贴密钥来的不知道是哪种。 */
+export const siteKind = (kind: Site["kind"]) => (kind ? brandTitle(siteBrand(kind)) : t("channels.site_paste"));
+const times = (ratio: number) => String(Number(ratio.toFixed(3)));
+export const ratioText = (ratio: number | null) => (ratio === null ? "–" : `×${times(ratio)}`);
+/** 这些倍率从多少到多少。 */
+export function ratioRange(list: (number | null)[]) {
+  const known = list.filter((one) => one !== null);
+  if (!known.length) return "–";
+  const low = Math.min(...known), high = Math.max(...known);
+  return low === high ? ratioText(low) : `${ratioText(low)}–${times(high)}`;
+}
+/** 带余额的东西：账号，或查过整站余额的站点。 */
+type Holder = Pick<Account, "balance">;
+/** 站点的余额是所有分组共用的。网关按站点查的直接用；贴密钥来的逐个查，只取最近的一个，各把查到的不一样就不算共用。O(账号数·log)。 */
+const shared = computed(() => new Map(sites().flatMap((site): [number, Holder[]][] => {
+  if (site.balance) return [[site.id, [site]]];
+  const known = groupsIn(site.id).flatMap((one) => one.accounts).filter((one) => one.balance).sort((a, b) => b.balance!.checked_ms - a.balance!.checked_ms);
+  const good = known.filter((one) => !one.balance!.error);
+  if (!site.can_sync && new Set(good.map(({ balance }) => `${balance!.unlimited} ${balance!.currency} ${balance!.left}`)).size > 1) return [];
+  return [[site.id, (good.length ? good : known).slice(0, 1)]];
+})));
+export const sharedBalance = (site: number) => shared().get(site);
+/** 这个渠道是站点的分组、余额已经在站点上写了的，给出站点编号。 */
+export const sharingSite = (channel: number) => { const id = groupOf().get(channel)?.site.id; return id !== undefined && shared().has(id) ? id : undefined; };
+/** 按哪些账号算这个渠道的余额：共用的看站点那一个。 */
+const balanceOf = (channel: Channel) => { const site = sharingSite(channel.id); return site === undefined ? channel.accounts : shared().get(site)!; };
 
 export interface Look { text: string; tone: Tone; icon: IconName; note: string }
 /** 账号现在怎么样，第一个对得上的算。 */
@@ -37,7 +68,7 @@ export function stateOf(account: Account): Look {
   if (now.state === "refreshing") return { get text() { return t("channels.st_refreshing"); }, tone: "blue", icon: "spin", note: "" };
   if (now.state === "full") return { get text() { return t("channels.st_full"); }, tone: "yellow", icon: "warn", get note() { return t("channels.st_full_note"); } };
   const spent = spentOf(account);
-  if (spent) return { get text() { return t("channels.st_spent"); }, tone: "yellow", icon: "quota", note: t("channels.part_back", { what: spent.label, when: T.until(spent.reset_at_ms) }) };
+  if (spent) return { get text() { return t("channels.st_spent"); }, tone: "yellow", icon: "quota", note: t("channels.part_back", { what: fullName(spent.label), when: T.until(spent.reset_at_ms) }) };
   const left = account.balance;
   if (left && !left.error && !left.unlimited && left.left != null && left.left <= 0) return { get text() { return t("channels.st_empty"); }, tone: "yellow", icon: "warn", note: "" };
   if (account.limited[0]) {
@@ -48,6 +79,14 @@ export function stateOf(account: Account): Look {
   return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice.map(say).join(" · ") };
 }
 export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state));
+/** 一个分组现在怎么样：能用的账号说了算，都不能用时看第一个。 */
+export function groupLook(channel: Channel, on = channel.enabled): Look {
+  const check = channel.check;
+  if (!on) return { get text() { return t("models.off"); }, tone: "faint", icon: "pause", note: "" };
+  if (check) return check.state === "failed" ? { get text() { return t("channels.check_failed"); }, tone: "red", icon: "bad", note: say(check.reason) } : { get text() { return t("channels.checking"); }, tone: "blue", icon: "spin", note: "" };
+  const one = usable(channel.accounts)[0] ?? channel.accounts.find((one) => one.enabled);
+  return one ? stateOf(one) : { get text() { return t(channel.accounts.length ? "channels.all_off" : "channels.no_account"); }, tone: "yellow", icon: "warn", note: "" };
+}
 /** 渠道名下面的小标记：先是坏的，再是要留意的。没有问题就是空的。 */
 export interface Mark { key: string; icon: IconName; tone: Tone; text: string; tip: string; bad?: boolean }
 export function marksOf(channel: Channel): Mark[] {
@@ -65,7 +104,8 @@ export function marksOf(channel: Channel): Mark[] {
   if (login.length) add("login", "login", "red", counted(login, t("channels.mark_expired")), `${t("channels.mark_expired")}\n${names(login)}`, true);
   if (banned.length) add("banned", "bad", "red", counted(banned, t("channels.st_restricted")), `${t("channels.st_restricted")}\n${names(banned)}`, true);
   if (cooling.length) add("cooling", "time", "yellow", t("channels.cooling_for", { time: T.brief(Math.min(...cooling.map((one) => (one.status as { until_ms: number }).until_ms)) - Date.now()) }), `${t("channels.st_cooling")}\n${names(cooling)}`);
-  if (pursesOf(channel.accounts).some((one) => one.low)) add("low", "balance", "yellow", t("channels.mark_low"), t("channels.mark_low"), pursesOf(channel.accounts).every((one) => one.left <= 0));
+  const purses = pursesOf(balanceOf(channel));
+  if (purses.some((one) => one.low)) add("low", "balance", "yellow", t("channels.mark_low"), t("channels.mark_low"), purses.every((one) => one.left <= 0));
   const print = printOf(channel);
   if (print?.verdict === "mismatch") add("print", "fingerprint", "red", t("channels.mark_mismatch"), VERDICT.mismatch.text(print.model, print.first), true);
   const rate = channel.accounts.find((one) => one.balance?.rate != null)?.balance?.rate;
@@ -74,8 +114,17 @@ export function marksOf(channel: Channel): Mark[] {
   if (extra) add("hidden", "hidden", "yellow", `${t("channels.hidden_prompt")} +${T.count(extra)}`, t("channels.hidden_found", { n: T.count(extra) }));
   return out;
 }
-/** 要人处理的渠道和最要紧的那条原因。 */
-export const troubled = (list: Channel[]) => list.flatMap((channel) => { const mark = channel.enabled && marksOf(channel).find((one) => one.bad); return mark ? [{ id: channel.id, channel, mark }] : []; });
+/** 要人处理的渠道和最要紧的那条原因。共用的余额快用完，一个站点只提一次。 */
+export function troubled(list: Channel[]) {
+  const told = new Set<number>();
+  return list.flatMap((channel) => {
+    const site = sharingSite(channel.id);
+    const mark = channel.enabled && marksOf(channel).find((one) => one.bad && !(one.key === "low" && site !== undefined && told.has(site)));
+    if (!mark) return [];
+    if (mark.key === "low" && site !== undefined) told.add(site);
+    return [{ id: channel.id, channel, mark }];
+  });
+}
 /** 隐藏提示词最多的那次测量多计了多少 token，没有就是 0。 */
 export const extraOf = (channel: Channel) => Math.max(0, ...channel.hidden.filter((one) => one.verdict === "signal").map((one) => one.tokens ?? 0));
 
@@ -134,7 +183,7 @@ const backAt = (account: Account) => (account.status.state === "cooling" ? accou
 export function State(props: { account: Account }) {
   const look = () => stateOf(props.account);
   const back = () => { const at = backAt(props.account); return at && at > Date.now() ? t("channels.back_in", { time: T.brief(at - Date.now()) }) : ""; };
-  const reason = () => { const now = props.account.status; return "reason" in now ? say(now.reason) : now.state === "ready" ? (spentOf(props.account)?.label ?? say(props.account.limited[0]?.what)) : ""; };
+  const reason = () => { const now = props.account.status; return "reason" in now ? say(now.reason) : now.state === "ready" ? (fullName(spentOf(props.account)?.label ?? "") || say(props.account.limited[0]?.what)) : ""; };
   return (
     <View tooltip={tip([look().text, look().note].filter(Boolean).join("\n"))} class="w-full min-w-0">
       <View class="h-5 flex-row items-center gap-1"><Icon name={look().icon} size="sm" tone={look().tone} /><Label tone={look().tone} text={look().text} /></View>
@@ -155,7 +204,7 @@ export function StateMini(props: { account: Account }) {
 export const SIGN: Record<string, string> = { USD: "$", CNY: "¥" };
 /** 一种钱还剩多少。不同的钱不折算，也不加在一起。 */
 export interface Purse { currency: string; left: number; low: boolean }
-export function pursesOf(accounts: Account[]): Purse[] {
+export function pursesOf(accounts: Holder[]): Purse[] {
   const out = new Map<string, Purse>();
   for (const { balance: one } of accounts) {
     if (!one || one.error || one.unlimited || one.left == null) continue;
@@ -164,6 +213,18 @@ export function pursesOf(accounts: Account[]): Purse[] {
   }
   return [...out.values()];
 }
+/** 每种余额一行，快没钱的在前，然后剩得少的在前。站点共用的余额一个站点只有一行。O(n log n)，n 是账号数。 */
+export const balances = computed(() => {
+  const told = new Set<number>();
+  return channels().filter((one) => one.enabled).flatMap((channel) => {
+    const id = sharingSite(channel.id);
+    if (id === undefined) return pursesOf(channel.accounts).map((purse) => ({ id: channel.id, name: channel.name, brands: brandsOf(channel), purse }));
+    if (told.has(id)) return [];
+    told.add(id);
+    const site = groupOf().get(channel.id)!.site;
+    return pursesOf(sharedBalance(id)!).map((purse) => ({ id, name: site.name, brands: [siteBrand(site.kind)], purse }));
+  }).sort((a, b) => Number(b.purse.low) - Number(a.purse.low) || a.purse.left - b.purse.left);
+});
 /** 钱：符号淡一点，跟着数字走。没有值画一条短线。 */
 export function Money(props: { value: number | null | undefined; sign?: string; tone?: Tone; strong?: boolean; tip?: string }) {
   return (
@@ -172,21 +233,21 @@ export function Money(props: { value: number | null | undefined; sign?: string; 
     </Text>
   );
 }
-/** 今天花了多少、几次，点了看今天的这些请求。 */
-export function Today(props: { usd: number | null | undefined; n: number | undefined; query: Record<string, string> }) {
+/** 今天花了多少、几次，点了看今天的这些请求。几个渠道的合计没有 query，不能点。 */
+export function Today(props: { usd: number | null | undefined; n: number | undefined; query?: Record<string, string> }) {
   return (
-    <If when={props.n} else={<View class="items-end"><Money strong value={props.usd} /></View>}>
+    <If when={props.query && props.n} else={<View class="items-end"><Money strong value={props.usd} /><If when={props.n}>{(n) => <Mini icon="requests" text={T.count(n())} tip={t("channels.times_n", { n: T.count(n()) })} />}</If></View>}>
       {(n) => { const hint = () => `${t("common.see_today")}\n${t("channels.times_n", { n: T.count(n()) })}`; return <Jump label={hint()} query={{ ...props.query, range: "today" }} class="items-end"><Money strong value={props.usd} tip={hint()} /><Mini icon="requests" text={T.count(n())} tip={hint()} /></Jump>; }}
     </If>
   );
 }
-/** 最近十二次的成败，点了看这些请求；有失败的只看失败的。 */
-export function Recent(props: { list: boolean[]; query: Record<string, string> }) {
+/** 最近十二次的成败，点了看这些请求；有失败的只看失败的。没有 query 的不能点。 */
+export function Recent(props: { list: boolean[]; query?: Record<string, string> }) {
   const failed = () => props.list.slice(-12).includes(false);
-  return <If when={props.list.length} else={<Dots recent={[]} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end"><Dots recent={props.list} /></Jump></If>;
+  return <If when={props.query && props.list.length} else={<Dots recent={props.list} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end"><Dots recent={props.list} /></Jump></If>;
 }
 /** 余额，几种钱就几行，最多两行。查不到的说原因。 */
-export function Left(props: { accounts: Account[] }) {
+export function Left(props: { accounts: Holder[] }) {
   const purses = () => pursesOf(props.accounts);
   const known = () => props.accounts.map((one) => one.balance).find((one): one is Balance => !!one);
   const note = () => (known()?.checked_ms ? t("channels.checked_at", { ago: T.ago(known()!.checked_ms) }) : undefined);
@@ -203,11 +264,16 @@ const usedOf = (one: QuotaWindow) => (one.reset_at_ms > 0 && one.reset_at_ms <= 
 /** 用完了、还没到重置时间的窗口，几个都用完时取最晚恢复的。 */
 const spentOf = (account: Account) => account.windows.filter((one) => usedOf(one) >= 1000 && one.reset_at_ms > Date.now()).sort((a, b) => b.reset_at_ms - a.reset_at_ms)[0];
 /** 列头用的短名：单个模型的窗口只写型号。 */
-export const windowName = (label: string) => label.replace(/^\d+[hd] (?=\S)/, "");
+export const windowName = (label: string) => (label === "7d fable" ? fullName(label) : label.replace(/^\d+[hd] (?=\S)/, ""));
+/** 提示里写全名。`7d fable` 是网关给 Fable 周限额定的键，换成人看得懂的叫法。 */
+const fullName = (label: string) => (label === "7d fable" ? t("channels.fable_week") : label);
 const ORDER = ["5h", "7d"];
 /** 这些账号里出现过的额度窗口，5h、7d 在前。 */
 export const windowsOf = (accounts: Account[]) => [...new Set(accounts.flatMap((one) => one.windows.map((window) => window.label)))].sort((a, b) => (ORDER.indexOf(a) + 1 || 9) - (ORDER.indexOf(b) + 1 || 9) || a.localeCompare(b));
-/** 一个渠道的一种窗口：各账号已用的平均，就是这一池子还剩多少。登录失效的不算。 */
+const UNIT: Record<string, number> = { h: 3600000, d: 86400000 };
+/** 窗口多长，写在名字开头（5h、7d）。认不出的是 null。 */
+const lengthOf = (label: string) => { const [, n, unit] = /^(\d+)([hd])\b/.exec(label) ?? []; return n ? Number(n) * UNIT[unit] : null; };
+/** 一个渠道的一种窗口：各账号已用的平均，就是这一池子还剩多少。登录失效的不算。even 是匀速用的话现在该用到多少，窗口多长或几时重置有一样不知道就没有。 */
 export function gaugeOf(accounts: Account[], label: string) {
   const live = accounts.filter((one) => one.enabled && !["needs_login", "restricted", "disabled"].includes(one.status.state));
   const list = live.flatMap((one) => one.windows.filter((window) => window.label === label).map((window) => ({ one, used: usedOf(window), reset: window.reset_at_ms }))).sort((a, b) => b.used - a.used);
@@ -215,10 +281,12 @@ export function gaugeOf(accounts: Account[], label: string) {
   const used = list.reduce((sum, one) => sum + one.used, 0) / list.length;
   const most = list[0];
   const reset = most.reset > Date.now() ? t("channels.resets", { when: T.until(most.reset) }) : t("channels.reset_unknown");
-  return { used, reset: most.reset, tip: list.length > 1 ? t("channels.gauge_many", { n: list.length, used: T.percent(used / 1000), name: T.accountName(most.one), most: T.percent(most.used / 1000), reset }) : `${label} · ${reset}` };
+  const length = lengthOf(label);
+  const even = length && list.every((one) => one.reset > Date.now()) ? list.reduce((sum, one) => sum + Math.max(0, Math.min(1, 1 - (one.reset - Date.now()) / length)) * 1000, 0) / list.length : null;
+  return { used, even, reset: most.reset, tip: list.length > 1 ? t("channels.gauge_many", { n: list.length, used: T.percent(used / 1000), name: T.accountName(most.one), most: T.percent(most.used / 1000), reset }) : `${fullName(label)} · ${reset}` };
 }
 /** 快用完：最紧的窗口用了八成，或者余额低。 */
-export const lowOf = (channel: Channel) => pursesOf(channel.accounts).some((one) => one.low) || windowsOf(channel.accounts).some((label) => (gaugeOf(channel.accounts, label)?.used ?? 0) >= 800);
+export const lowOf = (channel: Channel) => pursesOf(balanceOf(channel)).some((one) => one.low) || windowsOf(channel.accounts).some((label) => (gaugeOf(channel.accounts, label)?.used ?? 0) >= 800);
 
 /** 额度：数字和下面一条细条。row 是把重置时间也写出来。 */
 export function Gauge(props: { accounts: Account[]; label: string; reset?: boolean }) {
@@ -226,7 +294,7 @@ export function Gauge(props: { accounts: Account[]; label: string; reset?: boole
   return (
     <If when={now()} else={<Text class="text-right text-sm text-faint">{props.reset ? "–" : ""}</Text>}>
       {(one) => (
-        <View tooltip={tip(one().tip)} accessibilityLabel={`${props.label} ${T.percent(one().used / 1000)}`} class="gap-1.5">
+        <View tooltip={tip(one().tip)} accessibilityLabel={`${fullName(props.label)} ${T.percent(one().used / 1000)}`} class="gap-1.5">
           <View class="h-5 flex-row items-center justify-end">
             <If when={props.reset && one().reset > Date.now()}><Mini icon="refresh" text={T.brief(one().reset - Date.now())} tip={t("channels.resets", { when: T.until(one().reset) })} /></If>
             <Text class={`flex-1 text-right text-sm tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
@@ -244,8 +312,8 @@ export function Windows(props: { account: Account; most?: number }) {
     <View class="w-full">
       <Each of={list()} key={(one) => one.label}>
         {(one) => (
-          <View tooltip={tip(`${one().label} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${one().label} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-1.5">
-            <View class="w-7"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
+          <View tooltip={tip(`${fullName(one().label)} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${fullName(one().label)} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-1.5">
+            <View class="w-14"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
             <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={windowTone(one().used)} /></View>
             <Text class={`w-8 text-right text-xs font-semibold tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
             <Text class="w-6.5 text-right text-xs tabular-nums text-muted-foreground">{one().reset > Date.now() ? T.brief(one().reset - Date.now()) : "–"}</Text>
@@ -257,7 +325,7 @@ export function Windows(props: { account: Account; most?: number }) {
 }
 /** 细条，两个节点。绿是还多，黄是用了八成，红是快没了。 */
 export const Level = (props: { value: number; tone: "red" | "yellow" | "default" }) => (
-  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
+  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ width: `${Math.min(100, Math.max(0, props.value * 100))}%` }} /></View>
 );
 const FLEET = { ok: "edge", wait: "warning", bad: "destructive", off: "track" } as const;
 export const kindOf = (one: Account): keyof typeof FLEET => { const look = stateOf(one); return look.tone === "red" ? "bad" : look.tone === "yellow" ? "wait" : look.tone === "faint" ? "off" : "ok"; };

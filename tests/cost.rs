@@ -12,6 +12,7 @@ use bytes::Bytes;
 use elaina_plugin::outcome;
 use elainahub::Gateway;
 use elainahub::config::FeatureConfig;
+use elainahub::forward::tap::Tap;
 use elainahub::forward::upstream::http_client;
 use elainahub::plugins::Plugins;
 use elainahub::said::Said;
@@ -277,7 +278,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         "gpt-99": {
             "vendor": "openai", "in": 5.0, "write": 6.25, "out": 30.0,
             "more": [{"tier": "priority", "over": 272_000, "in": 20.0, "out": 90.0}],
-            "about": [0, 0, 0, 0, 0, 0, "2999-01-01"]
+            "about": [0, 0, 0, 0, 0, 0, 0, "2999-01-01"]
         },
         "claude-opus-99": {
             "vendor": "anthropic", "in": 4.0, "write": 5.0, "write_1h": 8.0, "out": 20.0,
@@ -396,6 +397,38 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         assert!(errors.is_empty(), "{errors:?}");
     };
 
+    // 累计用量早于停止原因，重复上报也只计一次。
+    for (protocol, start, usage, stop, reason) in [
+        (
+            Protocol::Gemini,
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+            r#"{"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":50}}"#,
+            r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+            "STOP",
+        ),
+        (
+            Protocol::Chat,
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50}}"#,
+            r#"{"choices":[{"finish_reason":"stop"}],"usage":null}"#,
+            "stop",
+        ),
+    ] {
+        let mut tap = Tap::new(protocol);
+        for event in [start, usage, usage, stop] {
+            tap.feed(&Bytes::from(format!("data: {event}\n\n")));
+        }
+        let mut r = record(0, "by-hand", &[], &plugins);
+        r.req.protocol = protocol;
+        let t = &mut r.tries[0];
+        t.protocol = protocol;
+        (t.events, t.partial) = tap.into_events();
+        let parsed = parse(r, &secrets, &rules);
+        assert_eq!((parsed.usage.input, parsed.usage.output), (1000, 50));
+        assert_eq!(parsed.usage_state, UsageState::Complete);
+        assert_eq!(parsed.tries[0].facts.finish.as_deref(), Some(reason));
+    }
+
     // 每百万 token：输入 3，输出 15，缓存读 0.3，缓存写 3.75，1 小时缓存写 6 美元。金额单位是十亿分之一美元。
     let samples: [(&[&'static str], i64); 4] = [
         // 600×3 + 400×0.3 + 50×15 = 2670
@@ -404,9 +437,10 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
                 "prompt_tokens_details":{"cached_tokens":400},"completion_tokens_details":{"reasoning_tokens":20}}}"#],
             2_670_000,
         ),
-        // 500×3 + 1500×0.3 + 100×15 = 3450
+        // 500×3 + 1500×0.3 + 100×15 = 3450。开头那份没分缓存，不能和结尾分好的相加。
         (
-            &[r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2000,
+            &[r#"{"type":"message_start","message":{"usage":{"input_tokens":2000,"output_tokens":1}}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2000,
                 "input_tokens_details":{"cached_tokens":1500},"output_tokens":100,
                 "output_tokens_details":{"reasoning_tokens":40}}}}"#],
             3_450_000,
@@ -419,6 +453,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
                 "cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":200,
                 "ephemeral_1h_input_tokens":100},"output_tokens":1}}}"#,
                 r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":200,
+                "input_tokens":10,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,
                 "iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},
                 {"type":"message","input_tokens":10,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,
                 "output_tokens":200}]}}"#,

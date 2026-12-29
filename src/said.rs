@@ -1,7 +1,7 @@
 //! 网关说的话：编号加参数。页面自己翻译，没有页面的地方（客户端报错、托盘菜单、日志）用 [`Said::text`] 翻译。
 //! 句子在 `ui/locales/gateway.语言.toml`，`build.rs` 列目录嵌进来，加语言不用改这里。
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use elaina_plugin::clock;
 use serde::{Deserialize, Serialize};
@@ -12,20 +12,19 @@ include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 /// 没设语言，或设的语言没有文件时用它。
 pub const DEFAULT: &str = "zh";
 
-static TABLES: LazyLock<Vec<(&str, Value)>> = LazyLock::new(|| {
-    let read = |&(language, text): &(&'static str, &str)| match toml_edit::de::from_str(text) {
-        Ok(table) => (language, table),
-        Err(e) => panic!("gateway.{language}.toml 读不懂：{e}"),
-    };
-    LOCALES.iter().map(read).collect()
-});
+/// 和 `LOCALES` 一一对应，哪种语言用到了才解析哪种。
+static TABLES: LazyLock<Vec<OnceLock<Value>>> = LazyLock::new(|| LOCALES.iter().map(|_| OnceLock::new()).collect());
 
 pub fn known(language: &str) -> bool {
     LOCALES.iter().any(|(name, _)| *name == language)
 }
 
 fn phrase(language: &str, key: &str) -> Option<&'static str> {
-    let (_, table) = TABLES.iter().find(|(name, _)| *name == language)?;
+    let at = LOCALES.iter().position(|(name, _)| *name == language)?;
+    let table = TABLES[at].get_or_init(|| match toml_edit::de::from_str(LOCALES[at].1) {
+        Ok(table) => table,
+        Err(e) => panic!("gateway.{language}.toml 读不懂：{e}"),
+    });
     key.split('.').try_fold(table, |at, part| at.get(part))?.as_str()
 }
 

@@ -14,6 +14,7 @@ export type Control<T> =
   | { kind: "switch" }
   /** now 是各个目标现在的值，列表里没有的也要能显示。 */
   | { kind: "select"; choices: (now: unknown[]) => Choice[] }
+  | { kind: "timeout"; key: "first_timeout" | "stream_timeout" }
   | { kind: "text"; mono?: boolean; required?: boolean; placeholder?: (row: T) => string }
   | { kind: "number"; max: number; unit?: () => string };
 /** 一项设置：叫什么、怎么读、写到配置的哪一项、哪些目标适用。 */
@@ -43,10 +44,6 @@ export const editsOf = <T>(setting: Setting<T>, targets: Target<T>[], value: unk
 
 // ---- 渠道
 const follow = (): Choice => ({ value: null, text: t("channels.follow_global") });
-const seconds = (usual: number[]): Control<Channel> => ({
-  kind: "select",
-  choices: (now) => [follow(), ...[...new Set([...usual, ...now.filter((one) => typeof one === "number")])].sort((a, b) => a - b).map((n) => ({ value: n, text: t("channels.seconds", { n }) }))],
-});
 export const CHANNEL: Setting<Channel>[] = [
   { name: "name", own: true, label: () => t("common.name"), control: { kind: "text", required: true }, read: (one) => one.name },
   { name: "base_url", own: true, label: () => t("channels.url"), help: () => t("channels.url_help_edit"), control: { kind: "text", mono: true }, read: (one) => one.base_url },
@@ -57,8 +54,8 @@ export const CHANNEL: Setting<Channel>[] = [
   { name: "websocket", label: () => "WebSocket", help: () => t("channels.ws_help"), control: { kind: "switch" }, read: (one) => one.websocket, fits: (one) => protocolsOf(one).includes("responses") },
   { name: "strategy", label: () => t("channels.pick"), help: () => t("channels.pick_help"), control: { kind: "select", choices: () => [follow(), ...STRATEGY] }, read: (one) => one.own_strategy },
   { name: "sticky", label: () => t("channels.sticky"), help: () => t("channels.sticky_help"), control: { kind: "select", choices: () => [follow(), { value: true, text: t("common.enable") }, { value: false, text: t("common.disable") }] }, read: (one) => one.own_sticky },
-  { name: "first_timeout", label: () => t("channels.first_timeout"), help: () => t("channels.first_timeout_help"), control: seconds([30, 60, 120, 240]), read: (one) => one.own_first_timeout },
-  { name: "stream_timeout", label: () => t("channels.stream_timeout"), help: () => t("channels.stream_timeout_help"), control: seconds([60, 180, 300, 600, 900]), read: (one) => one.own_stream_timeout },
+  { name: "first_timeout", label: () => t("settings.first_timeout"), help: () => t("settings.first_timeout_note"), control: { kind: "timeout", key: "first_timeout" }, read: (one) => one.own_first_timeout },
+  { name: "stream_timeout", label: () => t("settings.stream_timeout"), help: () => t("settings.stream_timeout_note"), control: { kind: "timeout", key: "stream_timeout" }, read: (one) => one.own_stream_timeout },
 ];
 
 // ---- 账号

@@ -2,24 +2,26 @@
 import { cleanup, computed, type JSX, Scroll, signal, Text, View } from "nsh";
 import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
-import { type Account, adminToken, type Banner, call, configure, firstOf, followHello, getUsage, listen, listRequests, locked, online, restore, type Row, say, why } from "../api";
+import { type Account, adminToken, type Banner, call, configure, firstOf, followHello, getUsage, listen, listRequests, locked, online, type Row, say, useLanguage, why } from "../api";
 import { paced } from "../pace";
-import { cacheOf, sumOf, type Sum } from "../pages/board/data";
+import { Heat } from "../pages/board/Chart";
+import { type Bucket, cacheOf, sumOf, type Sum } from "../pages/board/data";
 import { quotas } from "../pages/board/Quota";
-import { brandsOf, Level, Money, pursesOf, SIGN, troubled, windowName, windowTone } from "../pages/channels/cells";
+import { balances, brandsOf, Level, Money, SIGN, troubled, windowName, windowTone } from "../pages/channels/cells";
 import { channels, follow, phase } from "../pages/channels/state";
 import { followPlugins } from "../pages/plugins/data";
 import { errorText, RESULT } from "../pages/requests/cells";
 import { flying, now } from "../pages/requests/state";
 import { FAILURES, channelAt, requestsAt } from "../shell/routes";
-import { midnight } from "../span";
+import { Version } from "../shell/Version";
+import { midnight, shift } from "../span";
 import * as T from "../text";
 import { Brand, Brands, Button, complain, CopyButton, Icon, type IconName, Label, Mini, modelBrand, Tap, tip, Toaster, type Tone } from "../ui";
 import { TEXT, WASH } from "../ui/tokens";
 
-const HOUR = 3600000;
+const WEEKS = 24;
 const url = process.env.ELAINAHUB_URL ?? "";
-interface Shown { today: Sum; hours: { at: number; cost: number; requests: number }[]; failed: Row | undefined }
+interface Shown { today: Sum; days: Bucket[]; failed: Row | undefined }
 const shown = signal<Shown | null>(null);
 const problem = signal("");
 const banners = signal<Banner[]>([]);
@@ -31,15 +33,17 @@ async function enter() {
   adminToken.set(token);
 }
 
-/** 今天的数从小时汇总里加，不另查请求表。O(24 小时)。 */
+/** 按天的汇总，今天的数也在里面，不查请求表。到手的行数不超过 WEEKS × 7。 */
 async function load() {
   const day = midnight();
-  const last = Math.floor(Date.now() / HOUR) * HOUR;
+  // 从 WEEKS 周前的周一起。
+  const from = shift(day, -((new Date(day).getDay() + 6) % 7) - 7 * (WEEKS - 1));
   try {
-    const [{ items }, [failed]] = await Promise.all([getUsage("hour", Math.min(day, last - 23 * HOUR)), listRequests({ ...FAILURES, since: day, origin: "external", limit: 1 })]);
+    const [{ items }, [failed]] = await Promise.all([getUsage("day", from), listRequests({ ...FAILURES, since: day, origin: "external", limit: 1 })]);
     const by = new Map(items.map((one) => [Number(one.key), one]));
-    const hours = Array.from({ length: 24 }, (_, i) => { const at = last - (23 - i) * HOUR; const one = by.get(at); return { at, cost: one?.cost_usd ?? 0, requests: one?.requests ?? 0 }; });
-    shown.set({ today: sumOf(items, day, Infinity), hours, failed });
+    const days: Bucket[] = [];
+    for (let at = from; at <= day; at = shift(at, 1)) { const one = by.get(at); days.push({ ...sumOf(one ? [one] : [], 0, Infinity), at, label: T.date(at), parts: new Map() }); }
+    shown.set({ today: sumOf(items, day, Infinity), days, failed });
     problem.set("");
   } catch (error) {
     problem.set(why(error));
@@ -49,7 +53,7 @@ async function load() {
 /** 渠道和进行中的请求跟着推送走，合计有新请求才重取，一秒最多一次。 */
 function watch() {
   const fresh = paced(load, 1000);
-  fresh.later(); // 推送没连上也要有数据
+  void load(); // 马上取，不等推送连上
   const stop = listen((event, data) => {
     follow(event, data);
     if (event === "banners") banners.set(data as Banner[]);
@@ -96,22 +100,6 @@ function Numbers(props: { sum: Sum }) {
           <Base role="link" accessibilityLabel={`${one().label} ${one().value}`} tooltip={tip(one().tip)} onPress={() => open(requestsAt({ range: "today", sort: one().sort ?? "" }))} class={`gap-0.5 rounded-sm hover:opacity-70 active:opacity-50 ${WASH} focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring`}>
             <View class="h-4 flex-row items-center gap-1"><Icon name={one().icon} size="sm" tone="muted" /><Label size="xs" tone="muted" text={one().label} /></View>
             <Text class={`text-base font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}><If when={one().sign}><Text class="font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="font-normal text-muted-foreground">{one().unit}</Text></If></Text>
-          </Base>
-        )}
-      </Each>
-    </View>
-  );
-}
-
-/** 最近 24 小时，一根一小时，最右边是现在，点了看那一小时。24 根不占 Tab，同样的事点上面的数字也能做。 */
-function Hours(props: { list: Shown["hours"] }) {
-  const top = () => Math.max(1e-9, ...props.list.map((one) => one.cost));
-  return (
-    <View role="group" accessibilityLabel={t("panel.hours")} class="h-11 shrink-0 flex-row items-end gap-0.75 px-4">
-      <Each of={props.list} key={(one) => one.at}>
-        {(one, i) => (
-          <Base role="link" focusable={false} accessibilityLabel={`${T.clock(one().at).slice(0, 5)} ${T.money(one().cost)}`} onPress={() => open(requestsAt({ range: "", since: String(one().at), until: String(one().at + HOUR) }))} tooltip={tip(`${T.clock(one().at).slice(0, 5)}  ${T.money(one().cost)}\n${t("panel.requests_n", { n: T.count(one().requests) })}`)} class={`h-full min-w-0 flex-1 justify-end hover:opacity-70 active:opacity-50 ${WASH}`}>
-            <View class={`w-full rounded-t-sm ${one().cost ? "bg-series-1" : "bg-track"} ${i() === 23 ? "" : "opacity-45"}`} style={{ height: one().cost ? `${Math.max(5, (one().cost / top()) * 100)}%` : 2 }} />
           </Base>
         )}
       </Each>
@@ -168,13 +156,11 @@ function Quota() {
 }
 
 function Balance() {
-  /** 快没钱的在前，然后剩得少的在前。 */
-  const list = computed(() => channels().filter((one) => one.enabled).flatMap((channel) => pursesOf(channel.accounts).map((purse) => ({ key: `${channel.id} ${purse.currency}`, channel, purse }))).sort((a, b) => Number(b.purse.low) - Number(a.purse.low) || a.purse.left - b.purse.left));
   return (
-    <If when={list().length}>
-      <Part icon="balance" title={t("common.balance")} rest={list().length - 2} page="channels">
-        <Each of={list().slice(0, 2)} key={(one) => one.key}>
-          {(one) => <Line label={one().channel.name} page={channelAt(one().channel.id)}><Brands names={brandsOf(one().channel)} /><Label grow text={one().channel.name} /><Money strong sign={SIGN[one().purse.currency] ?? `${one().purse.currency} `} value={one().purse.left} tone={one().purse.low ? "yellow" : undefined} /></Line>}
+    <If when={balances().length}>
+      <Part icon="balance" title={t("common.balance")} rest={balances().length - 2} page="channels">
+        <Each of={balances().slice(0, 2)} key={(one) => `${one.id} ${one.purse.currency}`}>
+          {(one) => <Line label={one().name} page={channelAt(one().id)}><Brands names={one().brands} /><Label grow text={one().name} /><Money strong sign={SIGN[one().purse.currency] ?? `${one().purse.currency} `} value={one().purse.left} tone={one().purse.low ? "yellow" : undefined} /></Line>}
         </Each>
       </Part>
     </If>
@@ -210,8 +196,9 @@ async function key() {
 export function Panel() {
   let stop = () => {};
   let unfollow = () => {};
-  // 先用上次存的语言，再跟着配置走。
-  restore().catch((error) => console.warn("language", error)).then(enter).then(() => { stop = watch(); const words = followPlugins(), language = followHello(); unfollow = () => { words(); language(); }; }).catch((error) => problem.set(why(error)));
+  // 主程序把语言一起给了，之后跟着配置走。
+  useLanguage(process.env.ELAINAHUB_LANG ?? "zh");
+  enter().then(() => { stop = watch(); const words = followPlugins(), language = followHello(); unfollow = () => { words(); language(); }; }).catch((error) => problem.set(why(error)));
   cleanup(() => { stop(); unfollow(); });
   const banner = () => { const found = banners().find((one) => one.level === "error"); return found && say(found.say); };
   const trouble = () => problem() || (locked() ? t("panel.locked") : !online() ? t("panel.offline") : banner()) || "";
@@ -221,13 +208,16 @@ export function Panel() {
         <View class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
         <Text class="text-base font-semibold text-foreground">elainahub</Text>
         <If when={shown() || trouble()}><View class="ml-1 flex-row items-center gap-1.5"><View class={`size-1.5 rounded-full ${trouble() ? "bg-destructive" : "bg-success"}`} /><Label size="xs" tone={trouble() ? "red" : "muted"} text={trouble() ? t("panel.trouble") : t("panel.ok")} /></View></If>
+        <Version class="ml-auto" />
       </View>
       <If when={trouble()}><View class="px-4 pb-2"><Label size="xs" tone="red" wrap text={trouble()} /></View></If>
       <If when={shown()} else={<View class="flex-1 px-4"><Label tone="muted" text={problem() ? "" : t("panel.loading")} /></View>}>
         {(data) => (
           <>
             <Numbers sum={data().today} />
-            <Hours list={data().hours} />
+            <View role="group" accessibilityLabel={t("panel.days")} class="shrink-0 px-4">
+              <Heat class="" weeks={WEEKS} days={data().days} by="tokens" onDay={(at) => open(requestsAt({ range: "", since: String(at), until: String(shift(at, 1)) }))} />
+            </View>
             <Scroll class="mt-3 min-h-0 flex-1">
               <If when={phase() === "ready" && !channels().length}><Part icon="channels" title={t("nav.channels")} rest={0} page="channels"><Line label={t("channels.add")} page="channels/new"><Icon name="plus" size="sm" tone="brand" /><Label tone="brand" text={t("channels.add")} /></Line></Part></If>
               <Trouble />

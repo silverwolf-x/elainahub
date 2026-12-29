@@ -34,6 +34,7 @@ macro_rules! holds {
 #[derive(Default)]
 struct Sink {
     bytes: Vec<u8>,
+    effort: Option<String>,
     losses: Vec<String>,
     error: String,
 }
@@ -45,6 +46,7 @@ extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, _b: Str<'_>) {
     match op {
         op::BYTES => sink.bytes.extend(a.bytes().unwrap_or_default()),
         op::LOSS => sink.losses.push(text()),
+        op::EFFORT => sink.effort = Some(text()),
         op::ERROR => sink.error = text(),
         _ => sink.error = format!("转换插件用了操作 {op}"),
     }
@@ -123,7 +125,19 @@ impl Kit {
             return Err(sink.error);
         }
         let raw = String::from_utf8(sink.bytes).map_err(|e| e.to_string())?;
-        let sent = serde_json::from_str(&raw).map_err(|e| format!("{e}：{raw}"))?;
+        let sent: Value = serde_json::from_str(&raw).map_err(|e| format!("{e}：{raw}"))?;
+        if from != to {
+            let path = match to {
+                CHAT => "/reasoning_effort",
+                RESPONSES => "/reasoning/effort",
+                MESSAGES => "/output_config/effort",
+                GEMINI => "/generationConfig/thinkingConfig/thinkingLevel",
+                _ => return Err(format!("未知目标协议 {to}")),
+            };
+            if sent.pointer(path).and_then(Value::as_str) != sink.effort.as_deref() {
+                return Err(format!("上报的推理强度与 {path} 不符"));
+            }
+        }
         Ok(Turn { kit: self, state, raw, sent, losses: sink.losses })
     }
 }
@@ -338,6 +352,15 @@ fn gemini_seal_returns(kit: &Kit) -> Check {
     let next = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &next_turn(&content))?;
     same!(next.sent["contents"][1]["parts"], json!([part]));
     same!(next.sent["contents"][2]["parts"][0]["functionResponse"]["name"], json!("run"));
+
+    // 两个同名调用只有第二个带签名，回传时即使推理块被排到最前面也不能串号。
+    let first = json!({"functionCall": {"name": "run", "args": {"n": 2}}});
+    let mut turn = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[json!({"candidates": [{"content": {"parts": [first, part]}, "finishReason": "STOP"}]})])?;
+    let mut content = blocks(&seen);
+    content.sort_by_key(|block| block["type"] == "tool_use");
+    let next = kit.open((MESSAGES, GEMINI), "gemini-3-pro", true, &next_turn(&content))?;
+    same!(next.sent["contents"][1]["parts"], json!([first, part]));
     Ok(())
 }
 
@@ -640,12 +663,22 @@ fn losses_are_told(kit: &Kit) -> Check {
     );
     let body = json!({
         "model": "a", "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}],
-        "tools": [{"type": "web_search_20250305", "name": "web_search"}, {"type": "computer_20250124", "name": "computer"}],
-        "tool_choice": {"type": "tool", "name": "web_search"},
+        "tools": [
+            {"type": "web_search_20250305", "name": "web_search"},
+            {"type": "computer_20250124", "name": "computer"},
+            {"name": "run", "input_schema": {"type": "object"}}
+        ],
+        "tool_choice": {"type": "tool", "name": "computer"},
     });
     let mut turn = kit.open((MESSAGES, CHAT), "m", false, &body.to_string())?;
     turn.losses.sort();
     same!(turn.losses, ["tool_choice", "tools[].computer_20250124", "tools[].web_search_20250305"]);
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    same!(turn.sent["tools"][0]["function"]["name"], json!("run"));
+    same!(turn.sent["tool_choice"], json!("auto"));
+    let file = json!({"type": "input_file", "file_id": "remote-only"});
+    let mixed = json!({"input": [{"role":"user","content":[{"type":"input_text","text":"read"},file]}]});
+    holds!(kit.open((RESPONSES, CHAT), "m", false, &mixed.to_string()).is_err(), "文件编号不能跨厂商读取");
     let raw = "{ \"messages\" : [{\"role\":\"user\",\"content\":\"a\\/b\"}],  \"model\":\"a\", \"x\":1.50 }";
     let turn = kit.open((MESSAGES, MESSAGES), "b", false, raw)?;
     same!(turn.raw, raw.replace("\"a\"", "\"b\""));
@@ -851,7 +884,10 @@ fn client_tools_round_trip(kit: &Kit) -> Check {
 fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     for client in [CHAT, RESPONSES, MESSAGES] {
         let mut body: Value = serde_json::from_str(&ask(client)).map_err(|e| e.to_string())?;
-        let hosted = json!({"type": "web_search", "name": "web_search"});
+        let (hosted, name) = match client {
+            MESSAGES => (json!({"type": "computer_20250124", "name": "computer"}), "computer"),
+            _ => (json!({"type": "file_search"}), "file_search"),
+        };
         let run = match client {
             CHAT => json!({"type": "function", "function": {"name": "run"}}),
             RESPONSES => json!({"type": "function", "name": "run"}),
@@ -860,12 +896,12 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         for upstream in [CHAT, RESPONSES, MESSAGES, GEMINI].into_iter().filter(|u| *u != client) {
             body["tools"] = json!([run, hosted]);
             body["tool_choice"] = match client {
-                CHAT => json!({"type": "function", "function": {"name": "web_search"}}),
-                RESPONSES => json!({"type": "web_search"}),
-                _ => json!({"type": "tool", "name": "web_search"}),
+                CHAT => json!({"type": "function", "function": {"name": name}}),
+                RESPONSES => json!({"type": name}),
+                _ => json!({"type": "tool", "name": name}),
             };
             let turn = kit.open((client, upstream), "m", false, &body.to_string())?;
-            holds!(turn.raw.contains("run") && !turn.raw.contains("web_search"), "{}", turn.raw);
+            holds!(turn.raw.contains("run") && !turn.raw.contains(name), "{}", turn.raw);
             let choice = match upstream {
                 GEMINI => &turn.sent["toolConfig"]["functionCallingConfig"]["mode"],
                 MESSAGES => &turn.sent["tool_choice"]["type"],
@@ -881,6 +917,11 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
             same!(left, [false; 4]);
         }
     }
+    // 还有函数可用也不能把点名的联网搜索降成自动。
+    let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "web_search"},
+        "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
+    let error = kit.open((RESPONSES, CHAT), "m", false, &body.to_string()).err();
+    same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
     // 分了组的工具，点名时没写组。
     let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "function", "name": "add"},
         "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});

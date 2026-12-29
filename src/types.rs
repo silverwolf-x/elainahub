@@ -119,7 +119,7 @@ pub struct RequestView {
     pub reported_model: String,
     pub model_mismatch: bool,
     pub status: u16,
-    pub attempts: u8,
+    pub attempts: u32,
     pub stream: bool,
     pub aborted: bool,
     pub gw_us: u32,
@@ -165,10 +165,20 @@ pub struct RequestView {
     pub cost_state: CostState,
 }
 
+/// 查花费的设置。密钥本身不给，只说有没有。
+#[derive(Serialize, Clone, Debug)]
+pub struct SpendView {
+    pub has_key: bool,
+    pub credit: f64,
+    pub credit_day: u8,
+    pub credit_since: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ChannelView {
     pub id: u32,
     pub name: String,
+    /// 渠道自己的开关。所在站点关着时，它开着也不参与选路。
     pub enabled: bool,
     pub strategy: Strategy,
     pub sticky: bool,
@@ -182,6 +192,8 @@ pub struct ChannelView {
     /// 代理里的密码已遮住。
     pub proxy: String,
     pub accounts: Vec<AccountView>,
+    /// 官方 Anthropic 渠道才有。
+    pub spend: Option<SpendView>,
     pub discovery: Discovery,
     /// 客户端模型名到上游模型名。
     pub aliases: std::collections::BTreeMap<String, String>,
@@ -446,7 +458,9 @@ pub struct AccountView {
     pub windows: Vec<QuotaWindow>,
     /// 用密钥的账号查到的余额。还没查过是空。
     pub balance: Option<crate::accounts::balance::Balance>,
-    /// 登录账号最近一次查官方用量的时间（0 是还没查过）和失败原因。
+    /// 查的是限额窗口（登录账号和官方 Anthropic 密钥），其余查余额。
+    pub plan_quota: bool,
+    /// 最近一次查限额的时间（0 是还没查过），和没查到或没返回限额的原因。
     pub usage_checked_ms: i64,
     pub usage_error: Option<Said>,
     /// 订阅到期时间和重置券。查不到是空，不当成 0。
@@ -532,7 +546,7 @@ pub enum Transport {
 /// 热路径交给写线程的一次尝试。写线程解析后得到 `AttemptFacts`。
 #[derive(Clone, Debug)]
 pub struct Try {
-    pub seq: u8,
+    pub seq: u32,
     pub channel_id: u32,
     pub account_id: u32,
     pub channel: Arc<str>,
@@ -678,7 +692,7 @@ pub struct Finding {
     #[serde(flatten)]
     pub verdict: Verdict,
     /// 请求编号和第几次尝试。
-    pub sample: Option<(u64, u8)>,
+    pub sample: Option<(u64, u32)>,
     pub dedup_key: String,
 }
 
@@ -716,7 +730,7 @@ pub struct RequestState {
 pub struct AttemptState<'a> {
     pub req: &'a RequestState,
     /// 从 1 开始。
-    pub seq: u8,
+    pub seq: u32,
     /// 发往上游的协议。
     pub protocol: Protocol,
     pub channel: u32,
@@ -797,7 +811,7 @@ pub struct RequestRecord {
     /// 失败时的上游错误正文，至多 64 KiB。
     pub error_body: Bytes,
     /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
-    pub efforts: Vec<(u8, Option<Box<str>>)>,
+    pub efforts: Vec<(u32, Option<Box<str>>)>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -833,7 +847,7 @@ pub struct TryView {
     /// 0 没退回；1 冷却中，2 握手状态码，3 连不上，4 超时，5 升级失败，6 请求体不是 JSON。
     pub ws_fallback: u8,
     pub ws_error: Option<String>,
-    pub seq: u8,
+    pub seq: u32,
     pub channel: String,
     pub account: String,
     pub model_sent: String,
@@ -989,7 +1003,11 @@ pub struct RequestDetail {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageBy {
+    /// `key` 是请求完成的那一分钟的起点。只看最近一小时，从请求表现算，不给速度。
+    Minute,
     Hour,
+    /// `key` 是网关这台机器当天零点的毫秒数。
+    Day,
     Model,
     /// `key` 是小时，`name` 是模型。
     HourModel,
@@ -1005,7 +1023,9 @@ impl UsageBy {
     /// 分组的列和名字。
     pub(crate) fn columns(self) -> (&'static str, &'static str) {
         match self {
+            UsageBy::Minute => ("minute", "NULL"),
             UsageBy::Hour => ("hour * 3600000", "NULL"),
+            UsageBy::Day => ("CAST(strftime('%s', hour * 3600, 'unixepoch', 'localtime', 'start of day', 'utc') AS INTEGER) * 1000", "NULL"),
             UsageBy::Model => ("model", "NULL"),
             UsageBy::HourModel => ("hour * 3600000", "model"),
             UsageBy::Key => ("key", "NULL"),
@@ -1047,7 +1067,7 @@ impl UsageBy {
 /// 小时汇总表按 `UsageBy` 合并后的一行。明细丢了也算在内。
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct UsageRow {
-    /// 小时起点的 Unix 毫秒、模型名、渠道或账号编号、接入密钥编号、接口名。
+    /// 分钟或小时起点的 Unix 毫秒、模型名、渠道或账号编号、接入密钥编号、接口名。
     pub key: String,
     /// 渠道和账号的名字，其余为空。
     pub name: String,

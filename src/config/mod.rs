@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub(crate) use crate::forward::upstream::private_url;
-pub(crate) use edit::{Draft, EditError, Prepared, split};
+pub(crate) use edit::{Draft, EditError, Prepared, free, split};
 pub(crate) use file::{Backup, ConfigFile};
 pub(crate) use read::{check_listen, is_reference};
 
@@ -72,21 +72,65 @@ pub enum SiteKind {
     Sub2api,
 }
 
-/// 一个导入过的 new-api 或 sub2api 站点。
+/// 站点里分组的先后怎么来。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteOrder {
+    /// 倍率低的先用。
+    #[default]
+    Ratio,
+    /// 用户自己排。
+    Manual,
+}
+
+/// 一个导入过的站点，页面上是一个渠道，它的每个分组是一个 `[[upstream]]`。
 #[derive(Clone, Debug)]
 pub struct SiteConfig {
     pub id: u32,
-    pub kind: SiteKind,
+    /// 没写时是 `base_url` 的主机名。
+    pub name: String,
+    /// 关着时里面的分组都不参与选路，分组自己的开关不变。
+    pub enabled: bool,
+    pub order: SiteOrder,
+    /// 粘贴密钥来的没有登录，不知道是哪一种。
+    pub kind: Option<SiteKind>,
     pub base_url: String,
     /// 账号或邮箱。空着时 `secret` 是访问令牌。
     pub user: String,
     pub user_id: Option<u64>,
-    /// `secret:名字`，密码或访问令牌。
+    /// `secret:名字`，密码或访问令牌。粘贴密钥来的是空的。
     pub secret: String,
     /// 分组名对渠道编号。
     pub groups: BTreeMap<String, u32>,
+    /// 分组名对倍率，上次导入或同步时读到的。读不到的没有。
+    pub ratios: BTreeMap<String, f64>,
     /// 站点上的密钥编号对账号编号，同步时按它认。
     pub keys: BTreeMap<String, u32>,
+}
+
+impl SiteConfig {
+    /// 存着登录，能同步。
+    pub(crate) fn logged(&self) -> bool {
+        !self.secret.is_empty()
+    }
+}
+
+/// 地址里的主机。带端口，同一台机器上的两个站点才分得开。
+pub(crate) fn host(base: &str) -> &str {
+    base.split('/').nth(2).unwrap_or(base)
+}
+
+/// 查组织 API 花费用的设置，只在官方 Anthropic 渠道上有意义。
+#[derive(Clone, Default, Debug)]
+pub struct SpendConfig {
+    /// `secret:名字`，Admin 密钥。空着时不查。
+    pub admin_key: String,
+    /// 额度金额（美元），0 表示只显示已花。
+    pub credit: f64,
+    /// 每月几号更新，0 表示按自然月。
+    pub credit_day: u8,
+    /// 一次性额度的发放日 `YYYY-MM-DD`。
+    pub credit_since: String,
 }
 
 /// 一个渠道，配置文件里叫 `upstream`。
@@ -94,7 +138,10 @@ pub struct SiteConfig {
 pub struct Channel {
     pub id: u32,
     pub name: String,
+    /// 能不能参与选路：自己开着，所在的站点也开着。
     pub enabled: bool,
+    /// 渠道自己的开关。
+    pub own_enabled: bool,
     /// 预设名，见 `channels/`。空串表示没有用预设。
     pub preset: String,
     pub strategy: Strategy,
@@ -105,7 +152,7 @@ pub struct Channel {
     /// 流开始后这么多秒没有新字节就断开。
     pub stream_timeout: u32,
     pub own_stream_timeout: Option<u32>,
-    /// 流式请求发出后这么多秒等不到首字就换人。
+    /// 每次尝试等待响应头和首块数据的时限，0 不限。
     pub first_timeout: u32,
     pub own_first_timeout: Option<u32>,
     /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
@@ -115,8 +162,11 @@ pub struct Channel {
     pub allow_private: bool,
     pub aliases: BTreeMap<String, String>,
     pub accounts: Vec<AccountConfig>,
+    pub spend: SpendConfig,
     /// 用户填的地址，重新发现时从它开始。空串表示只用手写的端点。
     pub base_url: String,
+    /// 余额记在哪个站点上：是那个站点的分组，这里不再逐个密钥查。贴密钥导入、手工和改过地址的渠道没有。
+    pub wallet: Option<u32>,
     /// 生效的端点和模型：发现结果是缓存，存在 `discovery.json`；配置里手写的 `endpoints` 和 `models` 盖过它。
     pub discovery: Discovery,
     /// 隐藏提示词的检测记录。
@@ -148,7 +198,7 @@ pub struct ModelConfig {
 pub struct NameConfig {
     /// 匹配整个干净的名字。`None` 沿用默认规则。
     pub pattern: Option<String>,
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     /// 名字末尾的强度要不要拆出来，默认拆。
     pub split: bool,
 }
@@ -200,14 +250,19 @@ pub struct Config {
     pub proxy: String,
     /// 请求发出去却不知道结果时，要不要再发一次。可能多付一次输入的钱，换来对话不中断。
     pub replay_unknown: bool,
+    /// 没写开关的模型名算启用。关掉后只对外提供模型页里打开的和自定义的。
+    pub auto_enable_models: bool,
     /// 会话多少分钟没有请求就不再固定账号，0 是不固定。
     pub sticky_minutes: u32,
     /// 账号额度用到百分之几就先用别的，0 是不管。
     pub quota_percent: u16,
     /// 回复是空的就换一家重试，会再收一次费。
     pub retry_empty: bool,
-    /// 一个请求最多发给上游几次。
-    pub max_tries: usize,
+    pub max_body_mb: u32,
+    pub max_total_body_mb: u32,
+    pub wait_timeout: u32,
+    /// 包含首次发送，0 试完可用候选。
+    pub max_tries: u32,
     /// 渠道没写时的流中断超时（秒）。
     pub stream_timeout: u32,
     /// 渠道没写时的首字超时（秒）。
@@ -217,7 +272,7 @@ pub struct Config {
     pub sticky: bool,
     pub close_to_tray: bool,
     pub clients: Vec<ClientConfig>,
-    /// 整站导入过的站点。
+    /// 导入过的站点。
     pub sites: Vec<SiteConfig>,
     /// 照文件里的先后，前面的先用。
     pub channels: Vec<Channel>,
@@ -238,13 +293,17 @@ impl Default for Config {
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
             proxy: String::new(),
-            replay_unknown: true,
+            replay_unknown: false,
+            auto_enable_models: true,
             sticky_minutes: 60,
             quota_percent: 95,
             retry_empty: false,
-            max_tries: crate::routing::route::MAX_TRIES,
+            max_body_mb: 0,
+            max_total_body_mb: 0,
+            wait_timeout: 0,
+            max_tries: 0,
             stream_timeout: 180,
-            first_timeout: 120,
+            first_timeout: 600,
             strategy: Strategy::default(),
             sticky: true,
             close_to_tray: false,

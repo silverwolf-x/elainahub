@@ -22,12 +22,12 @@ pub(crate) struct Model {
     /// 标准档每百万 token 的输入价加输出价，只用来挑最便宜的模型做测试。
     #[serde(default)]
     pub price: Option<f64>,
-    /// `[context, output, can, efforts, thinks, effort, retires]`，含义见 `elaina_plugin::About`。
+    /// `[context, output, can, efforts, thinks, effort, wire, retires]`，含义见 `elaina_plugin::About`。
     #[serde(default)]
     pub about: Option<Card>,
 }
 
-type Card = (u32, u32, u16, u8, u8, u8, Option<String>);
+type Card = (u32, u32, u16, u8, u8, u8, u8, Option<String>);
 
 pub(crate) struct Rule {
     pub official: Arc<str>,
@@ -39,6 +39,8 @@ pub(crate) struct Rule {
     /// 用户写了自己的正则。只开关过的不算。
     pub changed: bool,
     pub enabled: bool,
+    /// 用户明确写的开或关，没写是 `None`。
+    pub set: Option<bool>,
     /// 用户写了正则才有，这时不再用默认规则。
     regex: Option<Regex>,
     /// 价表里有它的带日期版本，而且不是同一个模型，所以不认别的日期。
@@ -59,6 +61,8 @@ pub(crate) struct Names {
     /// 渠道列出的名字，建快照时归好。
     known: HashMap<String, Option<usize>>,
     any_off: bool,
+    /// 没写开关的名字算启用。
+    auto: bool,
 }
 
 /// 中转写在模型名末尾的强度，AxonHub 和 new-api 认的那几个。
@@ -67,7 +71,7 @@ const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh",
 impl Rule {
     /// `/api/state` 里的 `about`，价表没有就是 null。
     pub fn card(&self) -> Value {
-        let Some((context, output, can, efforts, thinks, effort, retires)) = &self.about else { return Value::Null };
+        let Some((context, output, can, efforts, thinks, effort, _, retires)) = &self.about else { return Value::Null };
         let named = |all: &[&'static str], bits: u16| -> Vec<&'static str> {
             all.iter().enumerate().filter(|(at, _)| bits & 1 << at != 0).map(|(_, name)| *name).collect()
         };
@@ -172,8 +176,8 @@ pub(crate) fn is_marked(model: &str) -> bool {
 
 impl Names {
     /// `models` 是空的（插件关着）时不归类，只留下用户的开关。时间 O(型号数 + 用户规则数)。
-    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>) -> Result<Names, Said> {
-        let mut names = Names::default();
+    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>, auto: bool) -> Result<Names, Said> {
+        let mut names = Names { auto, ..Names::default() };
         for model in models {
             let own = user.get(&model.name);
             let pattern = own.and_then(|own| own.pattern.as_deref());
@@ -199,11 +203,13 @@ impl Names {
             match own.pattern.as_deref().filter(|_| !models.is_empty()) {
                 Some(pattern) => names.add(name, "", Some(pattern), Some(own))?,
                 None => {
-                    names.toggles.insert(name.clone(), own.enabled);
+                    if let Some(on) = own.enabled {
+                        names.toggles.insert(name.clone(), on);
+                    }
                 }
             }
         }
-        names.any_off = names.rules.iter().any(|r| !r.enabled) || names.toggles.values().any(|on| !on);
+        names.any_off = !auto || names.rules.iter().any(|r| !r.enabled) || names.toggles.values().any(|on| !on);
         Ok(names)
     }
 
@@ -219,7 +225,8 @@ impl Names {
             pattern: pattern.map_or_else(|| hyphens(&clean(name).0, "-?"), str::to_owned),
             builtin: false,
             changed: pattern.is_some(),
-            enabled: own.is_none_or(|own| own.enabled),
+            enabled: own.and_then(|own| own.enabled).unwrap_or(self.auto),
+            set: own.and_then(|own| own.enabled),
             regex: pattern.map(compile).transpose().map_err(|why| Said::new("error.start.model_regex").with("name", name).with("why", why))?,
             strict: false,
         });
@@ -305,13 +312,14 @@ impl Names {
     /// 价表对这个模型能力的说法，给转换插件。不认识就全是 0。O(1)（渠道列出过的名字）。
     pub fn about(&self, model: &str) -> About {
         let card = self.find(model).and_then(|at| self.rules[at].about.as_ref());
-        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, _)| About {
+        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, wire, _)| About {
             context,
             output,
             can,
             efforts,
             thinks,
             effort,
+            wire,
         })
     }
 
@@ -320,13 +328,19 @@ impl Names {
         self.find(model).and_then(|at| self.rules[at].price)
     }
 
-    /// 用户停用了这个名字，或它归到的官方名。
+    /// 这个名字或它归到的官方名是停用的：明确关掉，或关了自动启用而没有明确打开。
     pub fn is_off(&self, model: &str) -> bool {
         self.any_off
             && match self.find(model) {
                 Some(at) => !self.rules[at].enabled || self.toggles.get(model) == Some(&false),
-                None => self.toggles.get(model) == Some(&false),
+                None => !self.toggles.get(model).copied().unwrap_or(self.auto),
             }
+    }
+
+    /// 这个名字或它归到的官方名被明确关掉了。
+    pub fn denied(&self, model: &str) -> bool {
+        self.toggles.get(model) == Some(&false)
+            || self.find(model).is_some_and(|at| self.rules[at].set == Some(false))
     }
 
     /// `official` 的规则存成 `pattern` 后，渠道列出的名字里哪些归到它。和真正归类是同一套函数。
@@ -337,9 +351,9 @@ impl Names {
             None
         } else {
             let mut user = user.clone();
-            let own = user.entry(official.to_owned()).or_insert(NameConfig { pattern: None, enabled: true, split: true });
+            let own = user.entry(official.to_owned()).or_insert(NameConfig { pattern: None, enabled: None, split: true });
             own.pattern = Some(pattern.to_owned());
-            Some(Names::new(models, &user)?)
+            Some(Names::new(models, &user, self.auto)?)
         };
         let next = changed.as_ref().unwrap_or(self);
         let fits = |model: &&str| next.official(model).is_some_and(|found| **found == *official);

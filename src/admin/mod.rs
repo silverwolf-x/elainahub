@@ -6,6 +6,7 @@ mod phone;
 mod plugins;
 mod query;
 mod sites;
+pub(crate) use sites::{Wallet, check_balance};
 mod state;
 mod trial;
 mod upstreams;
@@ -25,7 +26,7 @@ use serde_json::{Map, Value, json};
 
 use crate::App;
 use crate::accounts::{MASK, masked};
-use crate::config::{self, Config, EditError, Role};
+use crate::config::{self, Config, EditError, Role, SiteOrder};
 use crate::forward::upstream::unmask_proxy;
 use crate::said::Said;
 use crate::server::{Body, json_reply};
@@ -287,7 +288,10 @@ fn patch_config(app: &Arc<App>, patch: Patch) -> Outcome {
             unmask(&draft.now, &parts, &mut value)?;
             draft.set_path(&path, &value)
         })?;
-        draft.follow_address()
+        draft.follow_address()?;
+        // 原来手动排的站点里，刚改成按倍率排的现在排好；还是手动的不会动。
+        let manual: Vec<u32> = draft.now.sites.iter().filter(|s| s.order == SiteOrder::Manual).map(|s| s.id).collect();
+        manual.into_iter().try_for_each(|site| draft.arrange(site, &[]))
     })?;
     app.warm();
     let now = app.config();
@@ -299,15 +303,16 @@ fn backups(app: &App) -> Outcome {
     Ok(json!({ "items": all }))
 }
 
-/// 撤销删除。`channel` 空着时 `ids` 是渠道，否则是这个渠道的账号。
+/// 撤销删除。`channel` 空着时 `ids` 是渠道，否则是这个渠道的账号。删的是站点时 `site` 是它，`ids` 是它的渠道。
 #[derive(Deserialize)]
 struct Undelete {
     channel: Option<u32>,
     ids: BTreeSet<u32>,
+    site: Option<u32>,
 }
 
 fn undelete(app: &Arc<App>, back: Undelete) -> Outcome {
-    app.put_back(back.channel, &back.ids)?;
+    app.put_back(back.channel, &back.ids, back.site)?;
     app.warm();
     Ok(json!({ "revision": app.config().revision }))
 }
@@ -353,6 +358,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["try"]) => trial::run(app, parse(body)?).await,
         ("POST", ["discover"]) => upstreams::discover_address(app, parse(body)?).await,
         ("POST", ["upstreams"]) => upstreams::create(app, parse(body)?).await,
+        ("POST", ["upstreams", n, "spend"]) => upstreams::spend(app, id(n)?).await,
         ("POST", ["upstreams", n, "rediscover"]) => upstreams::rediscover(app, id(n)?).await,
         ("GET", ["upstreams", n, "hidden"]) => hidden::history(app, id(n)?),
         ("POST", ["upstreams", n, "accounts"]) => accounts::add(app, id(n)?, parse(body)?),
@@ -371,7 +377,7 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         }
 
         ("DELETE", ["accounts", n]) => accounts::delete(app, id(n)?),
-        ("POST", ["accounts", n, action @ ("reset" | "refresh" | "usage" | "balance" | "reset-credit")]) => {
+        ("POST", ["accounts", n, action @ ("reset" | "refresh" | "quota" | "reset-credit")]) => {
             accounts::act(app, id(n)?, action).await
         }
 
@@ -387,10 +393,6 @@ async fn dispatch(app: &Arc<App>, method: &str, path: &[&str], query: Option<&st
         ("POST", ["update", "check"]) => {
             update::check(app).await;
             Ok(update::status(app))
-        }
-        ("POST", ["update", "install"]) => {
-            update::install(app).await.map_err(|why| Failure::new(StatusCode::CONFLICT, "update", why))?;
-            Ok(json!({}))
         }
 
         ("GET", ["requests"]) => query::requests(app, query),
@@ -457,7 +459,7 @@ async fn answer(
     if (parts.method.as_str(), path) == ("POST", &["session"][..]) {
         return session(app, &parts.headers, body).await.map(Answer::Key);
     }
-    // 登录页要知道能给哪种登录办法。
+    // 登录页要知道能给哪种登录办法，也显示版本号，所以没登录就能看到版本。
     if (parts.method.as_str(), path) == ("GET", &["session"][..]) {
         let config = app.config();
         if !same_site(&parts.headers, &config.allowed_hosts) {
@@ -465,7 +467,7 @@ async fn answer(
         }
         let local = this_machine(&parts.headers, &config.allowed_hosts, loopback);
         let tray = local && app.panel.get().is_some();
-        return Ok(Answer::Json(json!({ "tray": tray, "local": local, "language": config.language })));
+        return Ok(Answer::Json(json!({ "tray": tray, "local": local, "language": config.language, "version": env!("ELAINA_VERSION") })));
     }
     if (parts.method.as_str(), path) == ("POST", &["session", "open"][..]) {
         return open_session(app, &parts.headers, loopback, body).await.map(Answer::Json);
@@ -487,21 +489,26 @@ async fn answer(
     if let ["phone"] = path {
         return phone::handle(app, parts.method.as_str()).await.map(Answer::Key);
     }
+    // 用的是这台电脑的管理口令，不是手机口令。
+    let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
     // 回答里是凭据明文，走不打码的回复（带 no-store，不进日志）。
     if let ("POST", ["accounts", n, "secret"]) = (parts.method.as_str(), path) {
         let id = n.parse().map_err(|_| Failure::missing("error.id_invalid"))?;
-        let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
         return accounts::secret(app, id, local, parse(&body)?).map(Answer::Key);
     }
     if let ("POST", ["panel"]) = (parts.method.as_str(), path) {
-        // 手机口令不能动电脑上的窗口。
-        let local = parts.headers.get("x-elaina-admin").is_some_and(|token| token == app.admin_token.as_str());
         let page = page_name(&body)?;
+        // 手机口令不能动电脑上的窗口。
         if !local {
             return Err(Failure::missing("error.panel_missing"));
         }
         show_page(app, page)?;
         return Ok(Answer::Json(json!({})));
+    }
+    if let ("POST", ["update", "install"]) = (parts.method.as_str(), path) {
+        let ticket = update::install(app).map_err(|why| Failure::new(StatusCode::CONFLICT, "update", why))?;
+        // 手机口令重启后照样能用，也不能拿它换到管理口令。
+        return Ok(Answer::Key(json!({ "ticket": local.then_some(ticket) })));
     }
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
 }

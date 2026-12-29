@@ -7,7 +7,7 @@
 - 目标：网页（宽屏，窄于 760 换成底部导航）和 Windows 托盘。
 - 颜色只在 theme.json，浅色深色各一套。页面写 tone，不写颜色。
 - 每种控件只有一份尺寸，在 src/ui/tokens.ts 的 SIZE：按钮、小按钮、输入框（下拉、筛选框同一份）、卡片标题、药丸。
-- 字号：正文 14，小字 12，对话框标题 16，页标题 20，大数字 24。字重只有 400 和 600。数字前后的符号和单位用小一号的灰字。
+- 字号：正文 14，小字 12，对话框标题 16，页标题 20，大数字 24，仪表盘的 Token 总量 36（很窄时 30）。字重只有 400 和 600。数字前后的符号和单位用小一号的灰字。
 - 名词写成字，不画成图标：WS、流式、非流式、重试、接口名都写出来。图标只配在字或数字旁边。没有问题就不画。
 - 界面用词照 docs/plans/105 第 6 节的固定用词，中英文都是。说明只写后果，一眼能懂的不加说明。
 - 名字和数字能点的都通向请求页并筛好，统一用 routes.ts 的 toRequests。
@@ -26,7 +26,7 @@
 
 ## 控件
 
-Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
+Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Area、Spark、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
 - 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），表头和行用同一份宽度。条会撑满的列照常分一份。
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表外面给高度：表头 36 加行数乘行高；窄屏是卡片，按卡片高算。
@@ -35,14 +35,23 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - 能撤销的直接做并给撤销；不能撤销的才用 Confirm。
 - 行里最多三个操作：测试、更多、开关。其余放进 MoreMenu。勾了几行以后的操作放 FloatBar。
 - 要拖动排序或就地展开的用 NSH 的 List，不用 DataTable，例子是渠道页。
+- 从站点导入的一个站点是一个渠道，下面是分组。总顺序就是 channels 的先后，挨着的收成一行只在 state.ts 的 segs 算；挪位置只走 order.ts 的 place，拖过分组的站点在同一次里改成手动。整段走不改。站点自己的一页在 Groups.tsx，怎么看（搜索、状态、哪个模型）在 look.ts，带条件进去用 enter；别的渠道夹在中间的画灰底行。
 - 渠道和账号的设置只在 pages/channels/settings.ts 定义，单个和批量用同一份 Form。单个改完就存；批量先攒着，点“应用到 N 个”一次写完，值不一致写“多个值”，有没应用的更改时关闭前先问（Drawer 的 ask）。
 
 ## 顶栏和弹层
 
-- 侧栏和顶栏没有底色和边框，和页面同色。页名之外还要显示别的（面包屑）时，页面导出 `XxxTitle`，在 Shell.tsx 的 `TITLES` 登记一行。深浅色按钮在侧栏底部，窄屏在顶栏右边。
+- 侧栏和顶栏没有底色和边框，和页面同色。页名之外还要显示别的（面包屑）时，页面导出 `XxxTitle`，在 Shell.tsx 的 `TITLES` 登记一行。深浅色按钮在侧栏底部，窄屏在顶栏右边。完整版本号每个界面都看得到，只用 shell/Version.tsx：侧栏底部、窄屏底部导航下面、登录页底部、托盘面板顶栏右边。
 - 每页的主操作（时间范围、刷新、添加按钮）放顶栏右边，在深浅色按钮左边，页面内容里不另起一行。页面导出 `XxxHead`（片段，不带外框），在 src/shell/Shell.tsx 的 `HEADS` 登记一行。添加按钮用 `<Button variant="primary" icon="plus" text="添加渠道" />`，窄屏顶栏放不下的时间范围挪进页面内容。
 - Dialog 居中靠弹层上的 `m-auto`。
 - 提示条画在最上面那层弹层里（useLayer），新加的弹层控件要放 `<Toasts />`。窄屏抬高到底部导航之上。
+
+## 提示、撤销和操作条
+
+- 提示条只有一条，新的换掉旧的。带撤销 8 秒，其他 4 秒，都有关闭按钮；鼠标或键盘焦点停在上面时不计时。
+- 报错留满自己的时间，这期间的普通提示排在它后面（只留最新一条），否则失败会被下一句“已……”盖掉而看不见。新的报错直接换掉旧的。
+- 撤销只对应最近一次改动。
+- 文字写“已 + 做了什么 + 名字”。
+- 操作条用 Esc 或叉取消选中；有弹层时 Esc 先关弹层。
 
 ## 动效
 
@@ -54,7 +63,14 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 | 提示 | 淡入 100 毫秒 |
 | 底部消息 | 200 毫秒，上移 8 |
 | 进行中 | 图标转，减少动效时不转 |
+| 条和柱变长变短 | 240 毫秒 ease-in-out（GROW），减少动效时直接到位 |
 | 翻页 | 旧的行留着，取到了直接换并回到最上面，底栏转圈 |
+
+## 仪表盘
+
+- 只放汇总，不列单条请求，不放账号操作；点了带条件去请求页或渠道页。取舍见 docs/plans/113-dashboard-home.md。
+- 模型用 series 色，用量多少用 brand 深浅，Token 构成用 mix 色，三套不混用。红黄只标有问题，好的几档不上色（data.ts 的 calm）。
+- 左右两栏是 3:2，两排共用 Pair，中缝对齐。
 
 ## 请求页
 
@@ -63,6 +79,7 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - 格子点了就按它筛，再点取消，会话也一样（没有单独的会话视图，条件显示成“会话：短码”标签）；数字点了开抽屉。进行中的也能开，先显示已知的，结束后自动换成完整明细。抽屉里的模型、渠道、账号、客户端、接口、推理强度、传输方式、会话点了关抽屉并筛选。
 - 每列第二行：时间是状态和“重试 n”，渠道是账号，模型是服务层级（照原文写，标准的不写）和上游模型名，推理强度是实际发送的，接口是换成的“→ 接口”，耗时是输出速率，首字延迟是传输方式。
 - Token 是真正的一列，表头只写“Token”，按总输入排序。一格两行、三个等宽格位，数字靠右：左两格是输入组，右一格是输出组。第一行是正常字号的总输入、缓存命中率（按五档上色，不带图标）、总输出；第二行是小字的缓存读取、缓存写入、推理，各在所属数字下面。除命中率外每个数前面一个小图标，悬停写全名。缓存属于输入，推理属于输出，不许混。没有的那格空着，整行没有用量只写一个“–”。
+- 成功了但没有首字、客户端又没要流式的，首字延迟写“非流式”，悬停说明原因；详情里再补上游那次的首字。
 - 筛选平铺在一排，不收进“更多”；选了就在按钮上显示值，末尾“清除筛选”。只有窄屏收进一个“筛选”按钮。没有按钮的条件（未定价、上下文压缩、会话）筛上后显示成标签。
 - 翻页用 Pager，页码和钉住的编号写在地址里。只有第 1 页实时进新请求；翻到后面时列表和合计都只算钉住的那批，顶栏写有几条新的，点了回第 1 页。第 1 页上鼠标在表格里、键盘焦点在表格里或抽屉开着时不插新行（和暂停同一套停住），已有的行照常更新，顶栏写有几条新的，点它或移开就补上。改条件、排序、每页条数都回第 1 页。
 - 时间范围最后一段是“自定义”（RangePicker）。地址里的 until 不含，界面写成算在内的最后一分钟（text.stretch）；看板的一天、托盘的一小时也这样写。

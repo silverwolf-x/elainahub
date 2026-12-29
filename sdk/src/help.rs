@@ -127,6 +127,11 @@ impl Out {
         self.text(op::LOSS, 0, path);
     }
 
+    /// convert：写进上游请求的推理强度，请求记录里显示它。
+    pub fn effort(&self, word: &str) {
+        self.text(op::EFFORT, 0, word);
+    }
+
     /// record、task：往清单里的表写一行。`table` 是清单里的 `name`，没写就是空串。值的次序和列相同。
     pub fn row(&self, table: &str, values: &[Value<'_>]) {
         self.put(op::ROW, values.len() as u64, table.into(), raw(values));

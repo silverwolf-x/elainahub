@@ -6,7 +6,6 @@ use std::ptr;
 use elaina_plugin::{AttemptView, Headers, List, RecordView, RequestView, Str, Tokens, TryView, Visit};
 use hyper::HeaderMap;
 
-use crate::routing::route::MAX_TRIES;
 use crate::secrets::Secrets;
 use crate::store::parse::{HeaderList, Parsed, ParsedTry};
 use crate::types::{AttemptState, RequestState, Usage, UsageState};
@@ -172,19 +171,19 @@ fn tokens(usage: &Usage, state: UsageState) -> Tokens {
 
 /// 放一个请求的各次尝试。平常的次数放在栈上，再多才分配。
 pub struct Tries<'a> {
-    room: [MaybeUninit<TryView<'a>>; MAX_TRIES],
+    room: [MaybeUninit<TryView<'a>>; 4],
     many: Vec<TryView<'a>>,
 }
 
 impl Default for Tries<'_> {
     fn default() -> Self {
-        Tries { room: [const { MaybeUninit::uninit() }; MAX_TRIES], many: Vec::new() }
+        Tries { room: [const { MaybeUninit::uninit() }; 4], many: Vec::new() }
     }
 }
 
 impl<'a> Tries<'a> {
     pub fn fill(&mut self, record: &'a Parsed, losses: &'a [String]) -> &[TryView<'a>] {
-        if record.tries.len() > MAX_TRIES {
+        if record.tries.len() > self.room.len() {
             self.many.extend(tries(record, losses));
             return &self.many;
         }

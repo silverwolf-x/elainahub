@@ -106,6 +106,7 @@ fn many_requests_refresh_once_and_save_first() {
         id: 1,
         name: "codex".into(),
         enabled: true,
+        own_enabled: true,
         preset: String::new(),
         strategy: Strategy::default(),
         sticky: true,
@@ -118,11 +119,13 @@ fn many_requests_refresh_once_and_save_first() {
         own_sticky: None,
         proxy: String::new(),
         allow_private: false,
+        wallet: None,
         aliases: BTreeMap::new(),
         accounts: vec![account],
         base_url: String::new(),
         discovery,
         hidden: Vec::new(),
+        spend: Default::default(),
     };
     let pool = Arc::new(Pool::new(secrets.clone(), Arc::new(Upstreams::new())));
     pool.sync(std::slice::from_ref(&channel), "");

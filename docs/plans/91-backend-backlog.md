@@ -100,8 +100,9 @@ type Stats = {                         // 全部符合条件的，不看 before 
 
 `GET /api/usage?by=&from_ms=&to_ms=`，返回 `{ items: UsageRow[] }`。
 
-- `by`：`hour`（默认）、`model`、`hour_model`、`upstream`、`account`、`key`（接入密钥）、`protocol`。
+- `by`：`hour`（默认）、`minute`、`model`、`hour_model`、`upstream`、`account`、`key`（接入密钥）、`protocol`。
 - `from_ms` 不写是最近 168 小时。`to_ms` 不含，默认现在。汇总按小时存，两头都按整点算。
+- `minute`：`key` 是请求完成的那一分钟的起点毫秒。从请求表现算，按主键（高位是开始时间）只扫最近一小时，`gen_ms`、`gen_tokens` 恒为 0。
 - `hour_model`：`key` 是小时起点毫秒，`name` 是模型官方名。
 - `protocol`：`key` 是 `chat`、`responses`、`messages`、`gemini`，是客户端用的接口。花费表没有这一列，`cost_usd` 和 `unpriced` 恒为 null。
 

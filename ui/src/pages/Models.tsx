@@ -9,7 +9,7 @@ import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { channelName, New, naming } from "./models/Route";
-import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setPattern, split, turn } from "./models/state";
+import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setAuto, setPattern, split, turn } from "./models/state";
 import { Cached } from "./requests/cells";
 
 type Tab = "all" | "off" | "unpriced" | "held" | "loose" | "custom";
@@ -51,10 +51,13 @@ const flipped = (set: ReadonlySet<string>, one: string) => { const next = new Se
 const rows = computed(() => {
   if (tab() === "held") return [...heldByName().keys()].filter(has).map((name) => `h${name}`);
   if (tab() === "loose") return [...looseByName().keys()].filter(has).map((name) => `l${name}`);
+  /** “已禁用”也要有没关联的停用名字：关掉自动启用后，上游新来的多半是这种。 */
+  const looseOff = () => (tab() === "off" ? looseOffNames().filter(has).map((name) => `l${name}`) : []);
   if (tab() === "custom") return (data()?.models ?? []).filter((one) => has(one.name)).map((one) => `c${one.name}`);
   const vendors = [...groups().keys()].sort((a, b) => Number(!a) - Number(!b) || vendorName(a).localeCompare(vendorName(b)));
-  return vendors.flatMap((vendor) => [`g${vendor}`, ...(folded().has(vendor) ? [] : groups().get(vendor)!.map((one) => `m${one.official}`))]);
+  return vendors.flatMap((vendor) => [`g${vendor}`, ...(folded().has(vendor) ? [] : groups().get(vendor)!.map((one) => `m${one.official}`))]).concat(looseOff());
 }, { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
+const looseOffNames = () => (data()?.unnamed ?? []).filter((one) => !one.enabled).map((one) => one.model);
 const listing = () => tab() === "all" || tab() === "off" || tab() === "unpriced";
 const filtered = () => !!query().trim() || !!canFilter() || (listing() && tab() !== "all");
 const clear = () => { query.set(""); canFilter.set(null); if (listing()) tab.set("all"); };
@@ -196,7 +199,7 @@ function LooseRow(props: { name: string }) {
     const target = byName().get(official) ?? { official, vendor: "", pattern: rule(official), builtin: true, changed: false, enabled: true, members: [], about: null };
     void setPattern(target, `${target.pattern}|${literal(one().model)}`, t("models.moved_to", { name: official }));
   };
-  const flip = (on: boolean) => void change([{ name: one().model, field: "enabled", value: on ? null : false }], [{ name: one().model, field: "enabled", value: on ? false : null }], on ? t("common.enabled") : t("common.disabled"));
+  const flip = (on: boolean) => void turn([{ name: one().model, enabled: one().enabled }], on);
   return (
     <View class={`min-h-13 flex-wrap bg-card py-1.5 ${ROW}`}>
       <View class="min-w-40 flex-1 gap-0.5"><View class="flex-row"><Jump label={t("common.see_of", { name: one().model })} query={{ model: one().model }}><Label mono text={one().model} /></Jump></View><Label size="xs" tone="muted" text={channelNames(one().channel_ids)} /></View>
@@ -254,8 +257,16 @@ function Source() {
 /** 有才显示的几档，数字写在名字后面。 */
 const tabs = (): { value: Tab; text: string }[] => {
   const some = (value: Tab, text: string, n: number) => (n || tab() === value ? [{ value, text: n ? `${text} ${n}` : text }] : []);
-  return [{ value: "all", text: t("common.all") }, ...some("off", t("models.off"), names().filter((one) => !one.enabled).length), ...some("unpriced", t("common.unpriced"), names().filter(unpriced).length),
+  return [{ value: "all", text: t("common.all") }, ...some("off", t("models.off"), names().filter((one) => !one.enabled).length + looseOffNames().length), ...some("unpriced", t("common.unpriced"), names().filter(unpriced).length),
     ...some("held", t("models.held"), heldByName().size), ...some("loose", t("models.loose"), looseByName().size), { value: "custom", text: `${t("models.custom")} ${data()?.models.length || ""}`.trim() }];
+};
+
+/** 对外提供几个、上游共有几个。O(名字数)。 */
+const exposed = () => {
+  const listed = names().filter((one) => one.members.length);
+  const loose = data()?.unnamed ?? [];
+  const on = new Set([...listed.filter((one) => one.enabled).map((one) => one.official), ...loose.filter((one) => one.enabled).map((one) => one.model), ...(data()?.models ?? []).map((one) => one.name)]);
+  return { n: on.size, custom: data()?.models.length ?? 0, total: listed.length + loose.length };
 };
 
 function Toolbar() {
@@ -264,11 +275,18 @@ function Toolbar() {
     <View class="shrink-0 flex-row flex-wrap items-center gap-2">
       <SearchField class={narrow() ? "w-full" : "w-60"} value={query()} placeholder={t("models.find")} onChange={query.set} />
       <If when={narrow()} else={<Segmented label={t("models.which")} value={tab()} options={tabs()} onChange={tab.set} />}>
-        <Select class="flex-1" label={t("models.which")} value={tab()} options={tabs()} onChange={(value) => tab.set((value ?? "all") as Tab)} />
+        <Select class="min-w-32 flex-1" label={t("models.which")} value={tab()} options={tabs()} onChange={(value) => tab.set((value ?? "all") as Tab)} />
       </If>
       <If when={able()}>{(one) => <FilterChip text={one().text} icon={one().icon} on onChange={() => canFilter.set(null)} />}</If>
       <If when={tab() === "held" && heldByName().size}><Button text={t("models.use_all")} onPress={() => confirming.set([...heldByName().keys()])} /></If>
+      <If when={tab() === "off"}><Button text={t("models.enable_all")} onPress={() => void turn([...named(shown()), ...(data()?.unnamed ?? []).filter((one) => !one.enabled && has(one.model)).map((one) => ({ name: one.model, enabled: false }))], true)} /></If>
+      <If when={tab() === "loose" && [...looseByName().values()].some((one) => !one.enabled)}><Button text={t("models.enable_all")} onPress={() => void turn([...looseByName().values()].filter((one) => has(one.model)).map((one) => ({ name: one.model, enabled: one.enabled })), true)} /></If>
       <If when={!narrow()}><View class="flex-1" /></If>
+      <Label size="xs" tone="muted" text={t("models.exposed", exposed())} />
+      <View tooltip={tip(t("models.auto_new_help"))} class="flex-row items-center gap-2">
+        <Label size="xs" text={t("models.auto_new")} />
+        <Switch label={t("models.auto_new")} on={data()!.auto_enable_models} onChange={(on) => void setAuto(on)} />
+      </View>
       <Source />
     </View>
   );
@@ -296,7 +314,7 @@ export function Models() {
       <Toolbar />
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         <If when={rows().length} else={<Nothing />}>
-          <If when={listing()}><Head /></If>
+          <If when={listing() && shown().length}><Head /></If>
           <List each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 62 : 40} accessibilityLabel={t("nav.models")} class="min-h-0 flex-1" contentClass={chosen().length ? "pb-18" : ""}>
             {(row) => { const kind = computed(() => row()[0] as keyof typeof ROWS); return <Each of={[kind()]} key={(one) => one}>{(one) => { const Line = ROWS[one()]; return <Line name={row().slice(1)} />; }}</Each>; }}
           </List>

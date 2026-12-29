@@ -1,14 +1,18 @@
 //! OpenAI Chat Completions，多数兼容站点说的协议。
 //! 移植自 pansy `proto/chat.rs`（MIT，提交 2c32011）。补了缓存断点、结构化输出、文件、并行工具排队和丢失报告。
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, now};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Message, Part, Reasoning, Request, Role, Source, Stop,
     Text, Thinking, Tool, ToolResult, Usage, joined, push, source_of, text_of, write_url,
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::Name;
-use crate::{Context, cache_marks, carry, custom_tools, messages, models};
+use crate::{Context, cache_marks, carry, custom_tools, messages, models, signature};
+use elaina_plugin::{about, protocol};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -26,13 +30,16 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         top_p: body.take("top_p").map(|n| n.raw),
         top_k: body.take("top_k").map(|n| n.raw),
         parallel: body.take("parallel_tool_calls").and_then(|n| n.as_bool()),
+        seed: body.take("seed").map(|n| n.raw),
+        presence_penalty: body.take("presence_penalty").map(|n| n.raw),
+        frequency_penalty: body.take("frequency_penalty").map(|n| n.raw),
         verbosity: body.text("verbosity"),
         tier: body.text("service_tier"),
         cache: cache_marks::read(&mut body, "cache_control"),
         ..Request::default()
     };
-    let key = body.text("prompt_cache_key");
-    request.user = key.or(body.text("user"));
+    request.cache_key = body.text("prompt_cache_key");
+    request.user = body.text("user");
     if let Some(mut options) = body.fields("stream_options") {
         request.usage_chunk = options.take("include_usage").and_then(|n| n.as_bool()).unwrap_or(false);
     }
@@ -42,9 +49,26 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         _ => {}
     }
     let mut nested = body.fields("reasoning").unwrap_or_default();
-    let effort = body.text("reasoning_effort").or_else(|| nested.text("effort"));
-    let effort = effort.and_then(|e| Effort::parse(&e));
-    let budget = nested.take("max_tokens").and_then(|n| n.as_u64());
+    // Gemini 的 OpenAI 兼容写法。SDK 有的包在 `extra_body` 里，有的摊在顶层；写明的盖过别处。
+    let mut extra = body.fields("extra_body");
+    let google = extra.as_mut().and_then(|e| e.fields("google")).or_else(|| body.fields("google"));
+    let mut google = google.unwrap_or_default();
+    let mut thinking = google.fields("thinking_config").unwrap_or_default();
+    let level = thinking.text("thinking_level");
+    let budget = thinking.take("thinking_budget").and_then(|n| n.as_u64());
+    request.hide_thoughts = thinking.take("include_thoughts").and_then(|n| n.as_bool()) == Some(false);
+    context.losses.rest("extra_body.google.thinking_config.", thinking);
+    context.losses.rest("extra_body.google.", google);
+    context.losses.rest("extra_body.", extra.unwrap_or_default());
+    let effort = level.or_else(|| body.text("reasoning_effort")).or_else(|| nested.text("effort"));
+    let effort = effort.and_then(|e| {
+        let known = Effort::parse(&e);
+        if known.is_none() {
+            context.lose(Field::Reasoning);
+        }
+        known
+    });
+    let budget = budget.or_else(|| nested.take("max_tokens").and_then(|n| n.as_u64()));
     request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
     if let Some(mut format) = body.fields("response_format") {
         let kind = format.text("type").unwrap_or_default();
@@ -81,7 +105,10 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("tools[].", tool);
         context.losses.rest("tools[].function.", function);
     }
-    request.tool_choice = body.take("tool_choice").and_then(choice_of);
+    if let Some(fields) = body.fields("web_search_options") {
+        crate::search::Search::read(&mut request, "web_search_options".into(), fields, &mut context.losses)?;
+    }
+    request.tool_choice = body.take("tool_choice").and_then(|node| allowed(node, &mut request));
     context.losses.rest("", body);
     Ok(request)
 }
@@ -93,6 +120,22 @@ pub fn read_format(mut format: Fields<'_>) -> Option<Format<'_>> {
         description: format.text("description"),
         strict: format.take("strict").and_then(|n| n.as_bool()).unwrap_or(false),
     })
+}
+
+/// `allowed_tools` 是“这几个里选”：只发名单内的工具，模式照旧。时间 O(工具数 × 名单长度)。
+pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Option<Choice<'a>> {
+    if node.str("type") != Some("allowed_tools") {
+        return choice_of(node);
+    }
+    let list = node.get("allowed_tools").unwrap_or(&node);
+    if !list.list("tools").iter().any(|t| t.str("type").is_some_and(|k| k.starts_with("web_search"))) {
+        request.search = None;
+    }
+    let names = list.list("tools").iter();
+    let names: std::collections::HashSet<&str> =
+        names.filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
+    request.tools.retain(|tool| names.contains(&tool.name.as_ref()));
+    Some(if list.str("mode") == Some("required") { Choice::Required } else { Choice::Auto })
 }
 
 /// Chat 把名字放在 `function` 里，Responses 直接放在外面。
@@ -117,30 +160,25 @@ pub fn choice_of(node: Node<'_>) -> Option<Choice<'_>> {
 fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) {
     let role = message.text("role").unwrap_or_default();
     let cache = cache_marks::read(&mut message, "messages[].cache_control");
-    let content = message.take("content");
+    let mut content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context));
+    if message.take("audio").is_some_and(|n| !matches!(n.kind, Kind::Null)) {
+        content.push(Part::Missing("audio"));
+    }
+    for image in message.list("images") {
+        content.push(content_part(image, context).unwrap_or(Part::Missing("image")));
+    }
     match &*role {
         "system" | "developer" => {
-            let mut blocks = Vec::new();
-            for part in content.map(|c| content_parts(c, context)).unwrap_or_default() {
-                if let Part::Text(block) = part {
-                    blocks.push(block);
-                }
-            }
-            if let Some(last) = blocks.last_mut() {
-                last.cache = last.cache.or(cache);
-            }
-            // 对话中间的系统消息留在原位，挪到开头会让前缀缓存失效。
-            if request.messages.is_empty() {
-                request.system.extend(blocks);
-            } else {
-                push(&mut request.messages, Role::User, blocks.into_iter().map(Part::Text).collect());
-            }
+            let mut parts = content;
+            set_mark(&mut parts, cache);
+            let role = if role == "system" { Role::System } else { Role::Developer };
+            push(&mut request.messages, role, parts);
         }
         "tool" | "function" => {
             let result = ToolResult {
                 id: message.text("tool_call_id").unwrap_or_default(),
                 name: message.text("name"),
-                parts: content.map(|c| content_parts(c, context)).unwrap_or_default(),
+                parts: content,
                 failed: false,
                 cache,
             };
@@ -154,11 +192,16 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
             }
             // 和上面是同一段推理的另一种写法。
             message.skip(&["reasoning_details", "annotations"]);
-            parts.extend(content.map(|c| content_parts(c, context)).unwrap_or_default());
+            parts.extend(content);
             for call in message.list("tool_calls") {
                 let Some(mut call) = call.into_fields() else { continue };
                 let custom = call.text("type").as_deref() == Some("custom");
                 call.skip(&["index"]);
+                // Gemini 的 OpenAI 兼容接口把思考签名放在这里，原样记成 Gemini 的签名。
+                let seal = call.fields("extra_content")
+                    .and_then(|mut extra| extra.fields("google"))
+                    .and_then(|mut google| google.text("thought_signature"))
+                    .and_then(|value| signature::read("".into(), value, signature::vendor_of(protocol::GEMINI)).seal);
                 let id = call.text("id").unwrap_or_default();
                 let mut function = call.fields(if custom { "custom" } else { "function" }).unwrap_or_default();
                 let args = function.take(if custom { "input" } else { "arguments" }).map(|n| match n.kind {
@@ -167,6 +210,7 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
                 });
                 parts.push(Part::Call(Call {
                     id,
+                    seal,
                     name: function.text("name").unwrap_or_default(),
                     args: args.unwrap_or_default(),
                     custom,
@@ -178,7 +222,7 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
             push(&mut request.messages, Role::Assistant, parts);
         }
         _ => {
-            let mut parts = content.map(|c| content_parts(c, context)).unwrap_or_default();
+            let mut parts = content;
             set_mark(&mut parts, cache);
             push(&mut request.messages, Role::User, parts);
         }
@@ -197,37 +241,49 @@ fn set_mark<'a>(parts: &mut [Part<'a>], cache: Option<Mark<'a>>) {
     *slot = slot.or(cache);
 }
 
-fn content_parts<'a>(content: Node<'a>, context: &mut Context<'_>) -> Vec<Part<'a>> {
-    match content.kind {
-        Kind::Text(text) if !text.is_empty() => vec![Part::Text(Block::new(text))],
-        Kind::List(items) => items.into_iter().filter_map(|item| content_part(item, context)).collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a>> {
     let mut fields = item.into_fields()?;
     let kind = fields.text("type").unwrap_or_default();
     let cache = cache_marks::read(&mut fields, "messages[].content[].cache_control");
     let part = match &*kind {
-        "text" => Part::Text(Block { text: fields.text("text").filter(|t| !t.is_empty())?, cache }),
-        "refusal" => Part::Text(Block { text: fields.text("refusal")?, cache }),
+        "text" => Part::Text(Block { seal: None, text: fields.text("text").filter(|t| !t.is_empty())?, cache }),
+        "refusal" => Part::Text(Block { seal: None, text: fields.text("refusal")?, cache }),
         "image_url" => {
             let image = fields.take("image_url")?;
+            let mut detail = None;
             let url = match image.kind {
                 Kind::Object(mut image) => {
                     let url = image.text("url")?;
+                    detail = image.text("detail");
                     context.losses.rest("messages[].content[].image_url.", image);
                     url
                 }
                 _ => image.into_text()?,
             };
-            Part::Media(Media { image: true, source: source_of(url), name: None, cache })
+            Part::Media(Media { seal: None, image: true, source: source_of(url), name: None, detail, cache })
         }
-        "file" if fields.0.iter().any(|(k, v)| k == "file" && v.get("file_data").is_some()) => {
+        "file" => {
             let mut file = fields.fields("file")?;
             let name = file.text("filename");
-            Part::Media(Media { image: false, source: source_of(file.text("file_data")?), name, cache })
+            let source = source_of(file.text("file_data").or_else(|| file.text("file_url"))?);
+            Part::Media(Media { seal: None, image: false, source, name, detail: None, cache })
+        }
+        "input_audio" => {
+            let mut audio = fields.fields("input_audio")?;
+            let mime = match &*audio.text("format")? {
+                "mp3" => "audio/mpeg".into(),
+                format => format!("audio/{format}").into(),
+            };
+            let source = Source::Data { mime, data: audio.text("data")? };
+            Part::Media(Media { seal: None, image: false, source, name: None, detail: None, cache })
+        }
+        "video_url" => {
+            let mut video = fields.fields("video_url")?;
+            let mut source = source_of(video.text("url")?);
+            if let Source::Url(_, mime) = &mut source {
+                *mime = Some("video/*".into());
+            }
+            Part::Media(Media { seal: None, image: false, source, name: None, detail: None, cache })
         }
         kind => {
             context.losses.add(&format!("messages[].content[].{kind}"));
@@ -240,6 +296,18 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
 
 fn write_media(list: &mut List<'_>, media: &Media<'_>) {
     list.object(|o| match (&media.source, media.image) {
+        (Source::Data { mime, data }, _) if media.kind_av() == Some("audio") => {
+            o.str("type", "input_audio");
+            o.object("input_audio", |o| {
+                o.str("data", data);
+                let format = mime.trim_start_matches("audio/").trim_start_matches("x-");
+                o.str("format", if format == "mpeg" { "mp3" } else { format });
+            });
+        }
+        (source, _) if media.kind_av() == Some("video") => {
+            o.str("type", "video_url");
+            o.object("video_url", |o| write_url(o.key("url"), source));
+        }
         (source @ Source::Data { .. }, false) => {
             o.str("type", "file");
             o.object("file", |o| {
@@ -249,7 +317,12 @@ fn write_media(list: &mut List<'_>, media: &Media<'_>) {
         }
         (source, _) => {
             o.str("type", "image_url");
-            o.object("image_url", |o| write_url(o.key("url"), source));
+            o.object("image_url", |o| {
+                write_url(o.key("url"), source);
+                if let Some(detail) = &media.detail {
+                    o.str("detail", detail);
+                }
+            });
         }
     });
 }
@@ -280,7 +353,7 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
         return;
     }
     list.object(|o| {
-        o.str("role", "user");
+        o.str("role", message.role.name());
         if media.is_empty() {
             return o.str("content", &joined(texts.into_iter(), "\n"));
         }
@@ -296,37 +369,65 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
     });
 }
 
-fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, context: &mut Context<'_>) {
+fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pad: bool, google: Option<bool>, context: &mut Context<'_>) {
     let path = Field::Thinking.path(context.client);
+    let keep = context.settings.signature;
     let has_calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
+    let signed = |p: &Part<'_>| matches!(p, Part::Call(c) if keep && c.seal.as_ref()
+        .is_some_and(|s| s.vendor == "gemini" && !s.value.is_empty()));
+    let mut spare = (google == Some(true) && !message.parts.iter().any(signed))
+        .then_some(crate::gemini::NO_SIGNATURE);
+    let mut kept = Vec::new();
+    for part in &message.parts {
+        let Part::Thinking(t) = part else { continue };
+        let Some(seal) = t.seal.as_ref().filter(|s| keep && context.vendor != "chat"
+            && s.vendor.strip_prefix("details@") == Some(context.vendor.as_str())) else { continue };
+        match json::parse(seal.value.as_bytes()) {
+            Ok(node) if !node.list(DETAILS).is_empty() => {
+                kept.extend(node.list(DETAILS).iter().map(|detail| detail.raw.to_owned()));
+            }
+            _ => context.losses.add(path),
+        }
+    }
+    let details = (!kept.is_empty()).then(|| format!("[{}]", kept.join(",")));
     let mut reasoning = None;
-    if carries && context.settings.reasoning_carry {
+    if details.is_none() && carries && context.settings.reasoning_carry {
         let text = carry::restored(&message.parts, &mut context.losses, path);
-        // 客户端把推理弄丢了：有工具调用时厂商要求这个字段在，只好给空串。
         reasoning = (has_calls || !text.is_empty()).then_some(text);
-    } else if message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
+    } else if details.is_none() && message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
         context.losses.add(path);
     }
     let texts = message.parts.iter().filter_map(|p| if let Part::Text(b) = p { Some(&b.text) } else { None });
     let text = joined(texts, "");
-    if text.is_empty() && !has_calls && reasoning.is_none() {
+    if text.is_empty() && !has_calls && reasoning.is_none() && details.is_none() {
         return;
+    }
+    if reasoning.is_none() && details.is_none() && pad {
+        reasoning = Some(Default::default());
     }
     list.object(|o| {
         o.str("role", "assistant");
-        if text.is_empty() && has_calls {
-            o.raw("content", "null")
-        } else {
-            o.str("content", &text)
-        }
+        // 有的兼容站要求 content 在且不是 null，空串所有实现都收。
+        o.str("content", &text);
         if let Some(reasoning) = reasoning {
             o.str("reasoning_content", &reasoning);
+        }
+        if let Some(details) = &details {
+            o.raw(DETAILS, details);
         }
         if has_calls {
             o.list("tool_calls", |l| {
                 for part in &message.parts {
                     if let Part::Call(call) = part {
+                        let own = call.seal.as_ref().filter(|s| keep && google.is_some() && s.vendor == "gemini" && !s.value.is_empty());
+                        if call.seal.is_some() && own.is_none() {
+                            context.losses.add(path);
+                        }
+                        let seal = own.map(|s| s.value.as_ref()).or(spare.take());
                         l.object(|o| {
+                            if let Some(seal) = seal {
+                                write_sign(o, seal);
+                            }
                             o.str("id", &call.id);
                             o.str("type", "function");
                             o.object("function", |o| {
@@ -346,12 +447,23 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, co
 }
 
 /// 参数的 schema。没有参数的工具，OpenAI 也要求写明是空对象。
+/// OpenAI 还拒绝只写 `"type":"object"` 的。时间 O(schema 长度)，写着 `properties` 的不解析。
 pub fn write_schema(out: &mut String, tool: &Tool<'_>) {
-    out.push_str(match tool.schema.trim() {
+    let schema = match tool.schema.trim() {
         _ if tool.form == Form::Custom => custom_tools::SCHEMA,
         "" | "{}" | "null" => r#"{"type":"object","properties":{}}"#,
         schema => schema,
-    });
+    };
+    let bare = !schema.contains(r#""properties""#)
+        && json::parse(schema.as_bytes())
+            .is_ok_and(|node| node.str("type") == Some("object") && node.get("properties").is_none());
+    match schema.strip_suffix('}') {
+        Some(open) if bare => {
+            out.push_str(open);
+            out.push_str(r#","properties":{}}"#);
+        }
+        _ => out.push_str(schema),
+    }
 }
 
 /// 名字以 `json_schema` 要求的方式写出。
@@ -369,9 +481,33 @@ pub fn write_format(o: &mut Object<'_>, format: &Format<'_>) {
 /// OpenAI 对 `user` 和 `prompt_cache_key` 的长度上限。
 pub const MAX_USER: usize = 64;
 
+/// 超长的缓存编号换成里面的会话编号（Claude Code 的 `user_id` 带着它），没有就换成哈希：
+/// 整个不写的话上游认不出是同一段对话，缓存按全价重读。时间 O(长度)。
+pub fn cache_key(key: &str) -> Cow<'_, str> {
+    if key.len() <= MAX_USER {
+        return key.into();
+    }
+    // 两种写法：`..._session_<编号>`，或一段带 `"session_id":"<编号>"` 的 JSON。
+    let marked = key.rsplit_once("_session_").map(|(_, id)| id);
+    let quoted = || key.split_once(r#""session_id":""#).and_then(|(_, rest)| rest.split_once('"')).map(|(id, _)| id);
+    if let Some(id) = marked.or_else(quoted).filter(|id| !id.is_empty() && id.len() <= MAX_USER) {
+        return id.into();
+    }
+    let hash = |seed: u64| key.bytes().fold(seed, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{:016x}{:016x}", hash(0xcbf2_9ce4_8422_2325), hash(0x6c62_272e_07bb_0142)).into()
+}
+
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
+    let name = context.model_lower;
+    // Google 扩展有明确来源。只有新版 Gemini 在整轮无签名时需要占位值。
+    let google = (context.vendor == signature::vendor_of(protocol::GEMINI) || name.contains("gemini"))
+        .then(|| !context.gemini_budget());
     let reasoner = context.quirk("max_completion_tokens").unwrap_or(false) || models::openai_reasoner(context.model);
     let carries = carry::wanted(context.quirks, context.model);
+    let pad = carries
+        && context.settings.reasoning_carry
+        && name.contains("deepseek")
+        && !request.reasoning.is_some_and(|r| r.off());
     json::object(out, |o| {
         o.str("model", context.model);
         o.list("messages", |l| {
@@ -383,12 +519,18 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             }
             for message in &request.messages {
                 match message.role {
-                    Role::User => write_user(l, message, context),
-                    Role::Assistant => write_assistant(l, message, carries, context),
+                    Role::User | Role::System | Role::Developer => write_user(l, message, context),
+                    Role::Assistant => write_assistant(l, message, carries, pad, google, context),
                 }
             }
         });
-        if !request.tools.is_empty() {
+        // 智谱文档：`tool_choice` 默认且仅支持 `auto`。中转站上的同款模型能收别的，渠道怪癖可以关掉。
+        let auto_only = context
+            .quirk("auto_tool_choice_only")
+            .unwrap_or_else(|| name.contains("glm-"));
+        // 只收 `auto` 的上游没法说“不许用”，干脆不带工具；历史里的调用照旧。
+        let banned = auto_only && matches!(request.tool_choice, Some(Choice::None));
+        if !request.tools.is_empty() && !banned {
             o.list("tools", |l| {
                 for tool in &request.tools {
                     l.object(|o| {
@@ -409,6 +551,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
             });
             match &request.tool_choice {
+                Some(Choice::Tool(_) | Choice::Required) if auto_only => {
+                    o.str("tool_choice", "auto");
+                    context.lose(Field::Choice);
+                }
                 Some(Choice::Tool(name)) => o.object("tool_choice", |o| {
                     o.str("type", "function");
                     o.object("function", |o| o.str("name", name));
@@ -424,20 +570,51 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put(if reasoner { "max_completion_tokens" } else { "max_tokens" }, limit);
         }
         write_sampling(o, request, reasoner, context);
+        if let Some(seed) = request.seed {
+            o.raw("seed", seed);
+        }
+        // 推理型号不收惩罚项。
+        for (key, value, field) in [
+            ("presence_penalty", request.presence_penalty, Field::PresencePenalty),
+            ("frequency_penalty", request.frequency_penalty, Field::FrequencyPenalty),
+        ] {
+            if let Some(raw) = value {
+                if reasoner { context.lose(field) } else { o.raw(key, raw) }
+            }
+        }
         if !request.stop.is_empty() {
             o.list("stop", |l| request.stop.iter().for_each(|s| l.str(s)));
         }
-        if let Some(effort) = request.reasoning.and_then(|r| r.effort()) {
+        let effort = request.reasoning.and_then(|r| r.effort());
+        // 这几款总在思考：Kimi K3 起连 `thinking` 字段都拒收（platform.kimi.ai 的思考模型文档），
+        // GLM 5.3、5.4 是强制思考（docs.z.ai 的 Thinking Mode）。
+        let kimi = name.contains("kimi-k3");
+        let forced = context.about.thinks == about::ALWAYS_THINKING
+            || kimi
+            || name.contains("glm-5.3")
+            || name.contains("glm-5.4");
+        // MiniMax 只回传历史推理；关思考没查到它的官方写法，不写。
+        let unknown = name.contains("minimax");
+        if carries && !forced && !unknown && effort == Some(Effort::None) {
+            // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
+            o.object("thinking", |o| o.str("type", "disabled"));
+        } else if kimi && effort == Some(Effort::None) {
+            o.str("reasoning_effort", context.send("low"));
+            context.lose(Field::Reasoning);
+        } else if let Some(effort) = effort {
             // 别家不一定认这个字段，带上可能整个请求被拒。
             // `effort_models` 写了时，只有这些开头的模型收它。
             let prefixes = context.quirks.list("effort_models");
             let takes = prefixes.is_empty()
                 || prefixes.iter().filter_map(|p| p.text()).any(|p| context.model.starts_with(p));
-            let known = context.quirk("reasoning_effort").unwrap_or(reasoner) && takes;
+            // DeepSeek 和 Kimi K3 的官方文档列了这个字段。
+            let documented = reasoner || kimi || name.contains("deepseek");
+            let known = context.quirk("reasoning_effort").unwrap_or(documented) && takes;
             // 要关掉推理时，上游收 `none` 就写它；不收的只有 OpenAI 那一类写最低一档，别家不写，免得反而打开。
-            let off = effort == Effort::None && context.floor == Effort::None;
+            let off = !forced && effort == Effort::None && context.floor == Effort::None;
             if known && (effort != Effort::None || reasoner || off) {
-                o.str("reasoning_effort", context.word(if effort == Effort::None { context.floor } else { effort }));
+                let word = context.word(if effort == Effort::None { context.floor } else { effort });
+                o.str("reasoning_effort", context.send(word));
             }
             if !known || effort == Effort::None && !off {
                 context.lose(Field::Reasoning);
@@ -457,8 +634,22 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if let Some(tier) = &request.tier {
             write_tier(o, tier, context);
         }
+        if let Some(key) = &request.cache_key {
+            o.str("prompt_cache_key", &cache_key(key));
+        }
         if let Some(user) = &request.user {
-            if user.len() <= MAX_USER { o.str("user", user) } else { context.lose(Field::User) }
+            // GLM 和豆包只收 6 到 128 个字符。超长的换成会话编号或哈希，不截断：截掉的正是区分会话的那一段。
+            if name.contains("glm") || name.contains("doubao") {
+                match user.len() {
+                    ..6 => context.lose(Field::User),
+                    6..=128 => o.str("user", user),
+                    _ => o.str("user", &cache_key(user)),
+                }
+            } else if user.len() <= MAX_USER {
+                o.str("user", user)
+            } else {
+                context.lose(Field::User)
+            }
         }
         if context.stream {
             o.put("stream", true);
@@ -515,7 +706,9 @@ fn usage_of(node: &Node<'_>) -> Usage {
             .or_else(|| node.get("cached_tokens").and_then(Node::as_u64))
             .unwrap_or(0),
         cache_write: nested(["prompt_tokens_details", "cache_write_tokens"]).unwrap_or(0),
-        reasoning: nested(["completion_tokens_details", "reasoning_tokens"]).unwrap_or(0),
+        reasoning: nested(["completion_tokens_details", "reasoning_tokens"])
+            .or_else(|| node.get("reasoning_tokens").and_then(Node::as_u64))
+            .unwrap_or(0),
     }
 }
 
@@ -524,14 +717,20 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
         o.put("prompt_tokens", usage.input);
         o.put("completion_tokens", usage.output);
         o.put("total_tokens", usage.input + usage.output);
-        o.object("prompt_tokens_details", |o| o.put("cached_tokens", usage.cache_read));
+        o.object("prompt_tokens_details", |o| {
+            o.put("cached_tokens", usage.cache_read);
+            if usage.cache_write > 0 {
+                o.put("cache_write_tokens", usage.cache_write);
+            }
+        });
         o.object("completion_tokens_details", |o| o.put("reasoning_tokens", usage.reasoning));
     });
 }
 
 fn stop_of(reason: &str) -> Stop {
     match reason {
-        "length" => Stop::MaxTokens,
+        "length" | "model_length" => Stop::MaxTokens,
+        "sensitive" => Stop::Refusal,
         "tool_calls" | "function_call" => Stop::ToolUse,
         "content_filter" => Stop::Refusal,
         _ => Stop::End,
@@ -549,7 +748,10 @@ fn stop_text(stop: Stop) -> &'static str {
 
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
     let error = data.get("error")?;
-    Some(error.text().or(error.str("message")).unwrap_or("The upstream reported an error without a reason"))
+    let nested = || error.at(&["error", "message"]).and_then(Node::text).or_else(|| error.str("msg"));
+    let told = error.text().or_else(|| error.str("message")).or_else(nested);
+    let told = told.or_else(|| data.at(&["errors", "message"]).and_then(Node::text));
+    Some(told.unwrap_or("The upstream reported an error without a reason"))
 }
 
 /// 有的上游把推理写进正文开头的 `<think>` 里。
@@ -561,6 +763,7 @@ enum Think {
     Outside,
 }
 
+const DETAILS: &str = "reasoning_details";
 const OPEN: &str = "<think>";
 const CLOSE: &str = "</think>";
 
@@ -568,11 +771,33 @@ const CLOSE: &str = "</think>";
 #[derive(Default)]
 pub struct Upstream {
     /// 上游的编号、调用标识和我们的槽位。
-    calls: Vec<(u64, String, u64)>,
+    calls: HashMap<u64, (String, u64)>,
     slots: u64,
+    /// 尚未给名字的调用，按槽位保存编号、参数和签名。
+    nameless: HashMap<u64, (String, String, String)>,
     think: Think,
     /// 可能是标签开头的几个字。
     held: String,
+    /// 写出过正文、推理或调用。
+    wrote: bool,
+    /// 单独的用量块到了，它是流里最后一块。
+    tail: bool,
+    /// 还没交出去的 `reasoning_details`。
+    details: Vec<Detail>,
+    detail_slots: HashMap<u64, usize>,
+}
+
+/// OpenRouter 的一段推理。密文和签名下一轮要原样带回，流里按 `index` 分片到达。
+#[derive(Default)]
+struct Detail {
+    index: u64,
+    kind: String,
+    text: String,
+    summary: String,
+    data: String,
+    signature: String,
+    id: String,
+    format: String,
 }
 
 impl Upstream {
@@ -580,6 +805,7 @@ impl Upstream {
         if text.is_empty() {
             return;
         }
+        self.wrote = true;
         if self.think == Think::Outside {
             return flow.text(text);
         }
@@ -609,6 +835,66 @@ impl Upstream {
         self.held.drain(..ready);
     }
 
+    /// 带密文或签名的推理整段封进推理块的签名里，下一轮由 `write_assistant` 原样放回。
+    /// 只有明文的不用封：文字已经在推理块里。时间和空间 O(推理长度)。
+    fn seal_details(&mut self, flow: &mut Flow) {
+        let details = std::mem::take(&mut self.details);
+        self.detail_slots.clear();
+        if !details.iter().any(|d| !d.data.is_empty() || !d.signature.is_empty()) {
+            return;
+        }
+        let mut sealed = String::new();
+        json::object(&mut sealed, |o| {
+            o.list(DETAILS, |l| {
+                for d in &details {
+                    l.object(|o| {
+                        for (key, value) in [
+                            ("type", &d.kind),
+                            ("text", &d.text),
+                            ("summary", &d.summary),
+                            ("data", &d.data),
+                            ("signature", &d.signature),
+                            ("id", &d.id),
+                            ("format", &d.format),
+                        ] {
+                            if !value.is_empty() {
+                                o.str(key, value);
+                            }
+                        }
+                        o.put("index", d.index);
+                    });
+                }
+            });
+        });
+        flow.seal_from(Some("details"), &sealed, false);
+    }
+
+    fn keep_detail(&mut self, detail: &Node<'_>, position: u64) {
+        let index = detail.get("index").and_then(Node::as_u64).unwrap_or(position);
+        let kind = detail.str("type").unwrap_or_default();
+        let id = detail.str("id").unwrap_or_default();
+        let at = self.detail_slots.get(&index).copied().filter(|&at| {
+            let d = &self.details[at];
+            (kind.is_empty() || d.kind.is_empty() || d.kind == kind)
+                && (id.is_empty() || d.id.is_empty() || d.id == id)
+        }).unwrap_or_else(|| {
+            let at = self.details.len();
+            self.details.push(Detail { index, ..Detail::default() });
+            self.detail_slots.insert(index, at);
+            at
+        });
+        let kept = &mut self.details[at];
+        for (key, into) in [("text", &mut kept.text), ("summary", &mut kept.summary),
+            ("data", &mut kept.data), ("signature", &mut kept.signature)] {
+            into.push_str(detail.str(key).unwrap_or_default());
+        }
+        for (key, into) in [("type", &mut kept.kind), ("id", &mut kept.id), ("format", &mut kept.format)] {
+            if let Some(value) = detail.str(key).filter(|s| !s.is_empty()) {
+                value.clone_into(into);
+            }
+        }
+    }
+
     fn flush(&mut self, flow: &mut Flow) {
         let held = std::mem::take(&mut self.held);
         if self.think == Think::Inside { flow.thinking(&held) } else { flow.text(&held) }
@@ -616,37 +902,66 @@ impl Upstream {
 
     /// 三种写法是同一段推理，只取第一个有内容的。
     fn reasoning(&mut self, delta: &Node<'_>, flow: &mut Flow) {
-        if let Some(text) = delta.str("reasoning_content").or(delta.str("reasoning")) {
-            return flow.thinking(text);
+        let plain = delta.str("reasoning_content").or(delta.str("reasoning"));
+        if let Some(text) = plain {
+            flow.thinking(text);
         }
-        for detail in delta.list("reasoning_details") {
-            flow.thinking(detail.str("text").or(detail.str("summary")).unwrap_or_default());
+        for (position, detail) in (0..).zip(delta.list(DETAILS)) {
+            self.keep_detail(detail, position);
+            if plain.is_none() {
+                flow.thinking(detail.str("text").or(detail.str("summary")).unwrap_or_default());
+            }
         }
     }
 
     fn call(&mut self, call: &Node<'_>, index: u64, flow: &mut Flow) -> Result<(), String> {
+        self.wrote = true;
         let id = call.str("id").unwrap_or_default();
-        let known = self.calls.iter().rfind(|(i, known, _)| *i == index && (id.is_empty() || known == id));
+        let known = self.calls.get(&index).filter(|(known, _)| id.is_empty() || known == id);
+        let name = call.at(&["function", "name"]).and_then(Node::text).unwrap_or_default();
         let slot = match known {
-            Some((_, _, slot)) => *slot,
+            Some((_, slot)) => *slot,
             None => {
                 self.slots += 1;
-                self.calls.push((index, id.to_owned(), self.slots));
+                self.calls.insert(index, (id.to_owned(), self.slots));
                 self.flush(flow);
-                let name = call.at(&["function", "name"]).and_then(Node::text).unwrap_or_default();
-                flow.call(self.slots, id, name);
+                let seal = call.at(&["extra_content", "google", "thought_signature"]).and_then(Node::text).unwrap_or_default();
+                if name.is_empty() {
+                    self.nameless.insert(self.slots, (id.to_owned(), String::new(), seal.to_owned()));
+                } else {
+                    flow.signed_call(self.slots, id, name, seal);
+                }
                 self.slots
             }
         };
-        match call.at(&["function", "arguments"]) {
-            Some(Node { kind: Kind::Text(args), .. }) => flow.args(slot, args),
-            Some(args) if args.is_object() => flow.args(slot, args.raw),
-            _ => Ok(()),
+        let args = match call.at(&["function", "arguments"]) {
+            Some(Node { kind: Kind::Text(args), .. }) => args.as_ref(),
+            Some(args) if args.is_object() => args.raw,
+            _ => "",
+        };
+        if let Some((_, before, seal)) = self.nameless.get_mut(&slot) {
+            if let Some(more) = call.at(&["extra_content", "google", "thought_signature"]).and_then(Node::text)
+                && seal.is_empty()
+            {
+                more.clone_into(seal);
+            }
+            before.push_str(args);
+            if !name.is_empty() && let Some((id, before, seal)) = self.nameless.remove(&slot) {
+                flow.signed_call(slot, &id, name, &seal);
+                flow.args(slot, &before)?;
+            }
+            return Ok(());
         }
+        flow.args(slot, args)
     }
 
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         self.reasoning(message, flow);
+        // 正文或调用一来，推理就说完了。
+        if message.str("content").is_some_and(|s| !s.is_empty()) || !message.list("content").is_empty() || !message.list("tool_calls").is_empty()
+        {
+            self.seal_details(flow);
+        }
         match message.get("content") {
             Some(Node { kind: Kind::Text(text), .. }) => self.content(text, flow),
             Some(content) => self.content(&text_of(content.clone()), flow),
@@ -654,6 +969,19 @@ impl Upstream {
         }
         if let Some(text) = message.str("refusal") {
             flow.text(text);
+        }
+        for annotation in message.list("annotations") {
+            match Cite::read(annotation) {
+                Some(cite) => flow.cite(cite),
+                None => flow.losses.add("response.annotations"),
+            }
+        }
+        if message.get("audio").is_some_and(|a| !matches!(a.kind, Kind::Null)) {
+            flow.losses.add("response.audio");
+        }
+        // OpenRouter 画的图。
+        for url in message.list("images").iter().filter_map(|i| i.at(&["image_url", "url"]).and_then(Node::text)) {
+            flow.image(url);
         }
         for (at, call) in (0..).zip(message.list("tool_calls")) {
             let index = call.get("index").and_then(Node::as_u64).unwrap_or(at);
@@ -664,18 +992,37 @@ impl Upstream {
 }
 
 impl Reader for Upstream {
+    /// 只认单独的用量块：有的上游每一块都带用量，那种断在半中间的不能算说完。时间 O(1)。
+    fn settled(&self) -> bool {
+        self.tail && self.wrote
+    }
+
     fn done(&mut self, flow: &mut Flow) {
+        self.seal_details(flow);
         self.flush(flow);
+        if self.nameless.is_empty() {
+            return;
+        }
+        // 名字始终没来的，按槽位顺序交给客户端。
+        for slot in 1..=self.slots {
+            let Some((id, args, seal)) = self.nameless.remove(&slot) else { continue };
+            flow.signed_call(slot, &id, "", &seal);
+            if let Err(why) = flow.args(slot, &args) {
+                flow.fail(&why);
+            }
+        }
     }
 
     fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         if let Some(message) = message_of(data) {
+            flow.code_from(data);
             flow.fail(message);
             return Ok(());
         }
         flow.tier(data.str("service_tier"));
         flow.start(data.str("id").unwrap_or_default(), data.str("model").unwrap_or_default());
         if let Some(choice) = data.list("choices").first() {
+            self.tail = false;
             if let Some(delta) = choice.get("delta").or(choice.get("message")) {
                 self.message(delta, flow)?;
             }
@@ -683,12 +1030,14 @@ impl Reader for Upstream {
                 flow.usage.merge(usage_of(usage));
             }
             if let Some(reason) = choice.str("finish_reason") {
+                self.seal_details(flow);
                 self.flush(flow);
                 flow.stop(stop_of(reason));
             }
         }
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
+            self.tail = data.list("choices").is_empty() && usage.is_object();
         }
         Ok(())
     }
@@ -701,7 +1050,7 @@ impl Reader for Upstream {
             return Err(elaina_plugin::said!("no_choices").to_string());
         }
         self.event("", data, flow)?;
-        self.flush(flow);
+        self.done(flow);
         flow.finish();
         Ok(())
     }
@@ -715,13 +1064,16 @@ pub struct Client {
     tier: String,
     usage_chunk: bool,
     calls: i32,
+    images: u32,
+    /// 下一个调用的思考签名。
+    sign: Option<String>,
     /// 正在写的是自定义工具。
     custom: bool,
 }
 
 impl Client {
     pub fn new(ids: Ids, usage_chunk: bool) -> Client {
-        Client { ids, head: String::new(), tier: String::new(), usage_chunk, calls: -1, custom: false }
+        Client { ids, head: String::new(), tier: String::new(), usage_chunk, calls: -1, images: 0, sign: None, custom: false }
     }
 
     fn chunk(&self, finish: Option<&str>, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
@@ -773,6 +1125,20 @@ fn write_call(o: &mut Object<'_>, name: &str, args: &str, custom: bool) {
     });
 }
 
+fn write_sign(o: &mut Object<'_>, seal: &str) {
+    o.object("extra_content", |o| o.object("google", |o| o.str("thought_signature", seal)));
+}
+
+fn write_cite(o: &mut Object<'_>, cite: &Cite) {
+    o.str("type", "url_citation");
+    o.object("url_citation", |o| cite.fields(o));
+}
+
+fn write_image(o: &mut Object<'_>, url: &str) {
+    o.str("type", "image_url");
+    o.object("image_url", |o| o.str("url", url));
+}
+
 fn head(o: &mut Object<'_>, id: &str, kind: &str, model: &str) {
     o.str("id", id);
     o.str("object", kind);
@@ -800,6 +1166,24 @@ impl Write for Client {
         self.chunk(None, out, |o| o.str("content", text));
     }
 
+    /// OpenRouter 的写法：图在 `images` 里，不在正文里。
+    fn image(&mut self, url: &str, out: &mut String) {
+        let at = self.images;
+        self.images += 1;
+        self.chunk(None, out, |o| {
+            o.list("images", |l| {
+                l.object(|o| {
+                    o.put("index", at);
+                    write_image(o, url);
+                });
+            });
+        });
+    }
+
+    fn cite(&mut self, cite: &Cite, out: &mut String) {
+        self.chunk(None, out, |o| o.list("annotations", |l| l.object(|o| write_cite(o, cite))));
+    }
+
     fn thinking(&mut self, text: &str, out: &mut String) {
         self.chunk(None, out, |o| o.str("reasoning_content", text));
     }
@@ -807,11 +1191,19 @@ impl Write for Client {
     /// Chat 没有放签名的地方。
     fn seal(&mut self, _seal: Option<&str>, _out: &mut String) {}
 
+    fn sign(&mut self, seal: &str) {
+        self.sign = Some(seal.to_owned());
+    }
+
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, out: &mut String) {
         self.calls += 1;
+        let sign = self.sign.take();
         let id = self.ids.or_new(id, "call_");
         self.custom = origin.is_some_and(|n| n.form == Form::Custom);
         self.tool(out, |o| {
+            if let Some(seal) = &sign {
+                write_sign(o, seal);
+            }
             o.str("id", &id);
             write_call(o, origin.map_or(name, |n| &n.name), "", self.custom);
         });
@@ -838,18 +1230,18 @@ impl Write for Client {
         out.push_str("data: [DONE]\n\n");
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        error(message, out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        error(message, code, out);
     }
 }
 
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     sse(out, "", |o| {
         o.object("error", |o| {
             o.str("message", message);
             o.str("type", "server_error");
             o.raw("param", "null");
-            o.str("code", "upstream_error");
+            o.str("code", if code.is_empty() { "upstream_error" } else { code });
         });
     });
 }
@@ -857,12 +1249,15 @@ pub fn error(message: &str, out: &mut String) {
 /// 写给 Chat 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let (mut text, mut reasoning) = (String::new(), String::new());
-    let mut calls = Vec::new();
+    let (mut calls, mut images) = (Vec::new(), Vec::new());
     for piece in &answer.pieces {
         match piece {
-            Piece::Text(more) => text.push_str(more),
+            Piece::Text(more, _) => text.push_str(more),
+            Piece::Image(url) => images.push(url),
+            // 来源走引用。
+            Piece::Search(_) => {}
             Piece::Thinking { text: more, .. } => reasoning.push_str(more),
-            Piece::Call { id, name, args, form, .. } => calls.push((id, name, args, *form == Form::Custom)),
+            Piece::Call { id, name, args, form, seal, .. } => calls.push((id, name, args, seal, *form == Form::Custom)),
         }
     }
     json::object(out, |o| {
@@ -883,10 +1278,27 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                     if !reasoning.is_empty() {
                         o.str("reasoning_content", &reasoning);
                     }
+                    if !answer.cites.is_empty() {
+                        o.list("annotations", |l| {
+                            for cite in &answer.cites {
+                                l.object(|o| write_cite(o, cite));
+                            }
+                        });
+                    }
+                    if !images.is_empty() {
+                        o.list("images", |l| {
+                            for url in &images {
+                                l.object(|o| write_image(o, url));
+                            }
+                        });
+                    }
                     if !calls.is_empty() {
                         o.list("tool_calls", |l| {
-                            for (id, name, args, custom) in &calls {
+                            for (id, name, args, seal, custom) in &calls {
                                 l.object(|o| {
+                                    if let Some(seal) = seal {
+                                        write_sign(o, seal);
+                                    }
                                     o.str("id", id);
                                     write_call(o, name, args, *custom);
                                 });

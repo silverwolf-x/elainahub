@@ -12,7 +12,7 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 use super::UpdateChannel;
 use super::{
     Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, NameConfig, Role,
-    SiteConfig,
+    SiteConfig, SpendConfig, host,
 };
 use crate::accounts::import::refuse_admin_key;
 use crate::channels::discover;
@@ -172,6 +172,11 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// 小数，写成整数也行。
+pub(super) fn decimal(item: &Item) -> Option<f64> {
+    item.as_float().or_else(|| item.as_integer().map(|n| n as f64)).filter(|n| n.is_finite())
+}
+
 pub(super) fn to_json(item: &Item) -> Json {
     match item {
         Item::None => Json::Null,
@@ -304,6 +309,10 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "allow_private",
         "aliases",
         "account",
+        "admin_key",
+        "api_credit",
+        "credit_day",
+        "credit_since",
     ]);
     let id = node.id()?;
     let preset = node.text("channel")?;
@@ -354,26 +363,53 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
             base_url = discover::normalize(&url).map_err(|why| node.wrong("endpoints", bad(why)))?.0;
         }
     }
+    // 旧发现缓存和手填端点也按实际地址判断，不能按渠道名排除中转站。
+    for endpoint in &mut discovery.endpoints {
+        if discover::ignores_effort(endpoint.protocol, &endpoint.prefix) {
+            endpoint.status = Availability::No;
+            endpoint.reason = Said::new("detect.no_address");
+        }
+    }
     if discovery.base_url.is_empty() {
         discovery.base_url = base_url.clone();
     }
     if let Some(models) = node.list("models")? {
         discovery.models = models;
     }
+    let admin_key = node.text("admin_key")?;
+    let real = if is_reference(&admin_key) { secret(&admin_key) } else { Some(Secret::ApiKey(admin_key.clone())) };
+    if let Some(Secret::ApiKey(real)) = real
+        && !real.is_empty()
+        && !real.starts_with("sk-ant-admin")
+    {
+        return Err(node.wrong("admin_key", Said::new("config.admin_key")));
+    }
+    let credit_since = node.text("credit_since")?;
+    let dated = credit_since.len() == 10
+        && credit_since.bytes().enumerate().all(|(at, b)| if at == 4 || at == 7 { b == b'-' } else { b.is_ascii_digit() });
+    if !credit_since.is_empty() && !dated {
+        return Err(node.wrong("credit_since", Said::new("config.credit_since")));
+    }
+    let spend = SpendConfig {
+        admin_key,
+        credit: node.get("api_credit", Said::new("config.need_decimal"), decimal)?.unwrap_or(0.0),
+        credit_day: node.number("credit_day", 0, 0..=28)?,
+        credit_since,
+    };
     let own_strategy = node.choice("strategy", STRATEGIES)?;
     let own_sticky = node.flag("sticky")?;
-    let own_first_timeout = match node.number("first_timeout", 0u32, 0..=240)? {
-        0 => None,
-        seconds => Some(seconds),
+    let timeout = |key: &str| {
+        let wrong = Said::new("config.need_number").with("min", 0).with("max", u32::MAX);
+        node.get(key, wrong, |item| u32::try_from(item.as_integer()?).ok())
     };
-    let own_stream_timeout = match node.number("stream_timeout", 0u32, 0..=3600)? {
-        0 => None,
-        seconds => Some(seconds),
-    };
+    let own_first_timeout = timeout("first_timeout")?;
+    let own_stream_timeout = timeout("stream_timeout")?;
+    let own_enabled = node.flag("enabled")?.unwrap_or(true);
     Ok(Channel {
         id,
         name: node.required("name")?,
-        enabled: node.flag("enabled")?.unwrap_or(true),
+        enabled: own_enabled,
+        own_enabled,
         preset,
         strategy: own_strategy.unwrap_or(usual.strategy),
         sticky: own_sticky.unwrap_or(usual.sticky),
@@ -386,8 +422,10 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         own_first_timeout,
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
+        wallet: None,
         aliases: node.map("aliases")?,
         accounts,
+        spend,
         base_url,
         discovery,
         hidden: found.hidden,
@@ -424,21 +462,38 @@ fn model(node: &Node<'_>, channels: &[Channel]) -> Result<ModelConfig, Problem> 
 }
 
 fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
-    node.known(&["id", "kind", "base_url", "user", "user_id", "secret", "groups", "keys"]);
+    node.known(&[
+        "id", "name", "enabled", "order", "kind", "base_url", "user", "user_id", "secret", "groups", "ratios", "keys",
+    ]);
     let ids = |field: &str| -> Result<BTreeMap<String, u32>, Problem> {
         let Some(child) = node.child(field)? else { return Ok(BTreeMap::new()) };
         child.table.iter().map(|(name, _)| child.number(name, 0, 1..=u32::MAX).map(|id| (name.to_owned(), id))).collect()
     };
+    let mut ratios = BTreeMap::new();
+    if let Some(child) = node.child("ratios")? {
+        for (name, _) in child.table.iter() {
+            ratios.extend(child.get(name, Said::new("config.need_decimal"), decimal)?.map(|ratio| (name.to_owned(), ratio)));
+        }
+    }
+    let base_url = node.required("base_url")?;
+    let name = node.text("name")?;
+    let secret = node.text("secret")?;
+    let kind = node.choice("kind", &["new_api", "sub2api"])?;
+    if kind.is_none() && !secret.is_empty() {
+        return Err(node.wrong("kind", Said::new("config.missing").with("key", "kind")));
+    }
     Ok(SiteConfig {
         id: node.id()?,
-        kind: node
-            .choice("kind", &["new_api", "sub2api"])?
-            .ok_or_else(|| node.wrong("kind", Said::new("config.missing").with("key", "kind")))?,
-        base_url: node.required("base_url")?,
+        name: if name.trim().is_empty() { host(&base_url).to_owned() } else { name },
+        enabled: node.flag("enabled")?.unwrap_or(true),
+        order: node.choice("order", &["ratio", "manual"])?.unwrap_or_default(),
+        kind,
+        base_url,
         user: node.text("user")?,
         user_id: node.table.get("user_id").map(|_| node.number("user_id", 0u32, 0..=u32::MAX)).transpose()?.map(u64::from),
-        secret: node.text("secret")?,
+        secret,
         groups: ids("groups")?,
+        ratios,
         keys: ids("keys")?,
     })
 }
@@ -469,21 +524,26 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
     }
     if let Some(server) = root.child("server")? {
         server.known(&[
-            "listen", "allowed_hosts", "proxy", "replay_unknown", "sticky_minutes", "quota_percent", "retry_empty",
+            "listen", "allowed_hosts", "proxy", "replay_unknown", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
             "strategy", "sticky", "max_tries", "stream_timeout", "first_timeout",
+            "max_body_mb", "max_total_body_mb", "wait_timeout",
         ]);
         let listen = server.text("listen")?;
         config.listen = if listen.is_empty() { DEFAULT_LISTEN.into() } else { listen };
         check_listen(&config.listen).map_err(|e| server.wrong("listen", e))?;
         config.allowed_hosts = server.list("allowed_hosts")?.unwrap_or_default();
         config.proxy = proxy(&server, secret)?;
-        config.replay_unknown = server.flag("replay_unknown")?.unwrap_or(true);
+        config.replay_unknown = server.flag("replay_unknown")?.unwrap_or(false);
+        config.auto_enable_models = server.flag("auto_enable_models")?.unwrap_or(true);
         config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
         config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);
-        config.max_tries = server.number("max_tries", config.max_tries, 1..=10)?;
-        config.stream_timeout = server.number("stream_timeout", config.stream_timeout, 10..=3600)?;
-        config.first_timeout = server.number("first_timeout", config.first_timeout, 10..=240)?;
+        config.max_body_mb = server.number("max_body_mb", config.max_body_mb, 0..=u32::MAX)?;
+        config.max_total_body_mb = server.number("max_total_body_mb", config.max_total_body_mb, 0..=u32::MAX)?;
+        config.wait_timeout = server.number("wait_timeout", config.wait_timeout, 0..=u32::MAX)?;
+        config.max_tries = server.number("max_tries", config.max_tries, 0..=u32::MAX)?;
+        config.stream_timeout = server.number("stream_timeout", config.stream_timeout, 0..=u32::MAX)?;
+        config.first_timeout = server.number("first_timeout", config.first_timeout, 0..=u32::MAX)?;
         config.strategy = server.choice("strategy", STRATEGIES)?.unwrap_or_default();
         config.sticky = server.flag("sticky")?.unwrap_or(true);
     }
@@ -549,9 +609,19 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
     for node in root.rows("site")? {
         config.sites.push(site(&node)?);
     }
+    let off = config.sites.iter().filter(|site| !site.enabled).flat_map(|site| site.groups.values().copied());
+    let off: BTreeSet<u32> = off.collect();
+    // 余额记在站点上的渠道。贴密钥来的站点没有登录，仍逐个密钥查。
+    let shared = config.sites.iter().filter(|site| site.logged());
+    let shared: BTreeMap<u32, (u32, String)> = shared
+        .flat_map(|site| site.groups.values().map(|channel| (*channel, (site.id, site.base_url.clone()))))
+        .collect();
     let mut accounts = BTreeSet::new();
     for node in root.rows("upstream")? {
-        let channel = upstream(&node, &config, cache, secret)?;
+        let mut channel = upstream(&node, &config, cache, secret)?;
+        channel.enabled &= !off.contains(&channel.id);
+        channel.wallet =
+            shared.get(&channel.id).filter(|(_, base)| *base == channel.base_url).map(|(site, _)| *site);
         if config.channel(channel.id).is_some() {
             return Err(node.wrong("id", Said::new("config.channel_twice").with("id", channel.id)));
         }
@@ -575,7 +645,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
             if let Some(pattern) = &pattern {
                 names::compile(pattern).map_err(|why| node.wrong("pattern", why))?;
             }
-            let enabled = node.flag("enabled")?.unwrap_or(true);
+            let enabled = node.flag("enabled")?;
             let split = node.flag("split")?.unwrap_or(true);
             config.names.insert(name.to_owned(), NameConfig { pattern, enabled, split });
         }

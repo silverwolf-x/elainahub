@@ -6,13 +6,14 @@ use std::collections::HashSet;
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write, now};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, joined, push, source_of, write_url,
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::{Name, qualified};
+use crate::search::{self, Search};
 use crate::{Context, chat, custom_tools, messages, models, signature};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
@@ -31,13 +32,19 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         tier: body.text("service_tier"),
         ..Request::default()
     };
-    let key = body.text("prompt_cache_key");
-    request.user = key.or(body.text("user"));
+    request.cache_key = body.text("prompt_cache_key");
+    request.user = body.text("user");
     if let Some(text) = body.text("instructions").filter(|t| !t.is_empty()) {
         request.system.push(Block::new(text));
     }
     if let Some(mut reasoning) = body.fields("reasoning") {
-        let effort = reasoning.text("effort").and_then(|e| Effort::parse(&e));
+        let effort = reasoning.text("effort").and_then(|e| {
+            let known = Effort::parse(&e);
+            if known.is_none() {
+                context.lose(Field::Reasoning);
+            }
+            known
+        });
         reasoning.skip(&["summary", "generate_summary"]);
         context.losses.rest("reasoning.", reasoning);
         request.reasoning = effort.map(|e| Reasoning { effort: Some(e), budget: None });
@@ -67,7 +74,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     // 同一个工具会被搜出来好几次。
     let mut seen = HashSet::new();
     request.tools.retain(|tool| seen.insert((tool.namespace.clone(), tool.name.clone())));
-    request.tool_choice = body.take("tool_choice").and_then(chat::choice_of);
+    request.tool_choice = body.take("tool_choice").and_then(|node| chat::allowed(node, &mut request));
     context.losses.rest("", body);
     Ok(request)
 }
@@ -93,6 +100,10 @@ fn read_tool<'a>(
     context: &mut Context<'_>,
 ) -> Result<(), String> {
     let kind = tool.text("type").unwrap_or_default();
+    // `web_search`、`web_search_preview` 和带日期的版本。
+    if kind.starts_with("web_search") {
+        return Search::read(request, kind, tool, &mut context.losses);
+    }
     let form = Form::of_tool(&kind, &tool).filter(|f| *f == Form::Function || context.settings.custom_tools);
     let Some(form) = form else {
         let name = if kind == "custom" { tool.text("name").unwrap_or_default() } else { kind };
@@ -130,19 +141,36 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
     let (role, parts) = match &*kind {
         "message" => {
             let role = item.text("role").unwrap_or_default();
-            let parts = item.take("content").map(|c| content_parts(c, context)).unwrap_or_default();
+            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context));
             match &*role {
-                "system" | "developer" if request.messages.is_empty() => {
-                    request.system.extend(parts.into_iter().filter_map(|p| match p {
-                        Part::Text(block) => Some(block),
-                        _ => None,
-                    }));
-                    (Role::User, Vec::new())
-                }
+                "system" => (Role::System, parts),
+                "developer" => (Role::Developer, parts),
                 "assistant" => (Role::Assistant, parts),
-                // Codex 在对话中间也发 developer 消息，留在原位。
                 _ => (Role::User, parts),
             }
+        }
+        "image_generation_call" => {
+            let part = match item.text("result").filter(|s| !s.is_empty()) {
+                Some(data) => {
+                    let mime = match item.text("output_format").as_deref() {
+                        Some("jpeg" | "jpg") => "image/jpeg",
+                        Some("webp") => "image/webp",
+                        _ => "image/png",
+                    };
+                    let source = Source::Data { mime: mime.into(), data };
+                    Part::Media(Media { seal: None, image: true, source, name: None, detail: None, cache: None })
+                }
+                None => Part::Missing("image"),
+            };
+            (Role::Assistant, vec![part])
+        }
+        "input_image" | "input_file" => {
+            item.insert("type".into(), Node { raw: "", kind: Kind::Text(kind.clone()) });
+            let node = Node { raw: "", kind: Kind::Object(item) };
+            let missing = if kind == "input_image" { "image" } else { "file" };
+            let part = content_part(node, context).unwrap_or(Part::Missing(missing));
+            push(&mut request.messages, Role::User, vec![part]);
+            return Ok(());
         }
         "function_call" | "custom_tool_call" | "local_shell_call" | "shell_call" | "apply_patch_call"
         | "tool_search_call" => {
@@ -155,6 +183,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
             });
             item.skip(&["environment", "caller", "created_by"]);
             let call = Call {
+                seal: None,
                 id: item.text("call_id").or(own).unwrap_or_default(),
                 name: qualified(space.as_deref(), item.text("name").unwrap_or(form.name().into())),
                 args: args.unwrap_or_default(),
@@ -168,20 +197,30 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         | "local_shell_call_output"
         | "shell_call_output"
         | "apply_patch_call_output" => {
-            item.skip(&["name", "max_output_length", "caller", "created_by"]);
+            let named = item.text("name").is_some_and(|n| {
+                n.starts_with("codex_apps_")
+                    || ["automation_update", "create_thread", "goal_objective", "send_message_to_thread"].contains(&&*n)
+            });
+            item.skip(&["max_output_length", "caller", "created_by"]);
             let parts = match item.take("output") {
                 Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
                 // 每条命令的 stdout、stderr 和退出码。
                 Some(Node { raw, .. }) if kind == "shell_call_output" => vec![Part::Text(Block::new(raw))],
-                Some(output) => content_parts(output, context),
+                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context)),
                 None if kind == "apply_patch_call_output" => {
                     vec![Part::Text(Block::new(status.clone().unwrap_or("completed".into())))]
                 }
                 None => Vec::new(),
             };
-            let id = item.text("call_id").or(own).unwrap_or_default();
-            let failed = kind == "apply_patch_call_output" && status.as_deref() == Some("failed");
-            (Role::User, vec![Part::Result(ToolResult { id, name: None, parts, failed, cache: None })])
+            let call = item.text("call_id").filter(|id| !id.trim().is_empty());
+            // Codex Desktop 启动时发的几项（名单同 AxonHub）只有工具名、没有调用编号，HTTP 接口不收，按用户文字传。
+            if call.is_none() && named {
+                (Role::User, parts)
+            } else {
+                let id = call.or(own).unwrap_or_default();
+                let failed = kind == "apply_patch_call_output" && status.as_deref() == Some("failed");
+                (Role::User, vec![Part::Result(ToolResult { id, name: None, parts, failed, cache: None })])
+            }
         }
         // 搜到的工具从这一轮起可以用。
         "tool_search_output" => {
@@ -219,6 +258,11 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
             };
             (Role::Assistant, vec![Part::Thinking(thinking)])
         }
+        "web_search_call" => {
+            let action = item.take("action");
+            let text = search::call_history(action.as_ref());
+            (Role::Assistant, vec![Part::Text(Block::new(text))])
+        }
         "compaction" | "compaction_summary" | "context_compaction" => {
             return Err(elaina_plugin::said!("encrypted_history").to_string());
         }
@@ -236,14 +280,6 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
     Ok(())
 }
 
-fn content_parts<'a>(content: Node<'a>, context: &mut Context<'_>) -> Vec<Part<'a>> {
-    match content.kind {
-        Kind::Text(text) if !text.is_empty() => vec![Part::Text(Block::new(text))],
-        Kind::List(items) => items.into_iter().filter_map(|item| content_part(item, context)).collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a>> {
     let mut fields = item.into_fields()?;
     let kind = fields.text("type").unwrap_or_default();
@@ -251,12 +287,13 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     let part = match &*kind {
         "input_text" | "output_text" | "text" => Part::Text(Block::new(fields.text("text").filter(|t| !t.is_empty())?)),
         "refusal" => Part::Text(Block::new(fields.text("refusal")?)),
-        "input_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
-            Part::Media(Media { image: true, source: source_of(fields.text("image_url")?), name: None, cache: None })
+        "input_image" | "output_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
+            let source = source_of(fields.text("image_url")?);
+            Part::Media(Media { seal: None, image: true, source, name: None, detail: fields.text("detail"), cache: None })
         }
         "input_file" if fields.0.iter().any(|(k, _)| k == "file_data" || k == "file_url") => {
             let source = source_of(fields.text("file_data").or_else(|| fields.text("file_url"))?);
-            Part::Media(Media { image: false, source, name: fields.text("filename"), cache: None })
+            Part::Media(Media { seal: None, image: false, source, name: fields.text("filename"), detail: None, cache: None })
         }
         kind => {
             context.losses.add(&format!("input[].content[].{kind}"));
@@ -271,7 +308,11 @@ fn write_media(list: &mut List<'_>, media: &Media<'_>) {
     list.object(|o| {
         if media.image {
             o.str("type", "input_image");
-            return write_url(o.key("image_url"), &media.source);
+            write_url(o.key("image_url"), &media.source);
+            if let Some(detail) = &media.detail {
+                o.str("detail", detail);
+            }
+            return;
         }
         o.str("type", "input_file");
         if let Source::Data { .. } = media.source {
@@ -295,11 +336,13 @@ fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
 }
 
 fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
-    let (role, kind) = if message.role == Role::User { ("user", "input_text") } else { ("assistant", "output_text") };
+    let role = message.role.name();
+    let kind = if message.role == Role::Assistant { "output_text" } else { "input_text" };
     let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Media(_));
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
         match &group[0] {
+            Part::Missing(_) => unreachable!("fit_media"),
             Part::Text(_) | Part::Media(_) => list.object(|o| {
                 o.str("type", "message");
                 o.str("role", role);
@@ -361,8 +404,31 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if !request.system.is_empty() {
             o.str("instructions", &joined(request.system.iter().map(|b| &b.text), "\n\n"));
         }
-        o.list("input", |l| request.messages.iter().for_each(|m| write_message(l, m, context)));
-        if !request.tools.is_empty() {
+        o.list("input", |l| {
+            // `json_object` 要求 input 里出现 json 字样，`instructions` 不算。提醒放最前面，每一轮的前缀才一样。
+            let asked = request.messages.iter().filter(|m| !matches!(m.role, Role::Assistant));
+            let mut texts = asked.flat_map(|m| &m.parts).filter_map(|p| match p {
+                Part::Text(block) => Some(&block.text),
+                _ => None,
+            });
+            if matches!(request.format, Some(Format::Json)) && !texts.any(|t| t.contains("json")) {
+                l.object(|o| {
+                    o.str("type", "message");
+                    o.str("role", "developer");
+                    o.list("content", |l| {
+                        l.object(|o| {
+                            o.str("type", "input_text");
+                            o.str("text", "Respond with a json object.");
+                        });
+                    });
+                });
+            }
+            request.messages.iter().for_each(|m| write_message(l, m, context));
+        });
+        if !request.tools.is_empty() || request.search.is_some() {
+            if let Some(limit) = request.search.as_ref().and_then(|s| s.max_uses) {
+                o.raw("max_tool_calls", limit);
+            }
             o.list("tools", |l| {
                 for tool in &request.tools {
                     l.object(|o| {
@@ -378,8 +444,17 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                         o.put("strict", tool.strict);
                     });
                 }
+                if let Some(search) = &request.search {
+                    search.write_responses(l);
+                }
             });
             match &request.tool_choice {
+                Some(Choice::Tool(name))
+                    if request.search.as_ref().is_some_and(|s| s.name == *name)
+                        && !request.tools.iter().any(|t| t.name == *name) =>
+                {
+                    o.object("tool_choice", |o| o.str("type", "web_search"));
+                }
                 Some(Choice::Tool(name)) => o.object("tool_choice", |o| {
                     o.str("type", "function");
                     o.str("name", name);
@@ -397,28 +472,50 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put("max_output_tokens", limit.max(MIN_OUTPUT));
         }
         chat::write_sampling(o, request, reasoner, context);
+        for (dropped, field) in [
+            (request.seed.is_some(), Field::Seed),
+            (request.presence_penalty.is_some(), Field::PresencePenalty),
+            (request.frequency_penalty.is_some(), Field::FrequencyPenalty),
+        ] {
+            if dropped {
+                context.lose(field);
+            }
+        }
         if !request.stop.is_empty() {
             context.lose(Field::Stop);
         }
+        let mut sealed = false;
         match request.reasoning.and_then(|r| r.effort()) {
             Some(_) if plain => context.lose(Field::Reasoning),
             // 型号收 `none` 就照写；不收的关不掉，用最低一档。
             Some(Effort::None) => {
-                o.object("reasoning", |o| o.str("effort", context.word(context.floor)));
+                o.object("reasoning", |o| o.str("effort", context.send(context.word(context.floor))));
                 if context.floor != Effort::None {
                     context.lose(Field::Reasoning);
                 }
             }
             Some(effort) => {
                 o.object("reasoning", |o| {
-                    o.str("effort", context.word(effort));
-                    o.str("summary", "auto");
+                    o.str("effort", context.send(context.word(effort)));
+                    if !request.hide_thoughts {
+                        o.str("summary", "auto");
+                    }
                 });
-                if context.settings.signature {
-                    o.list("include", |l| l.str("reasoning.encrypted_content"));
-                }
+                sealed = context.settings.signature;
             }
             None => {}
+        }
+        // 搜索结果的链接需要显式请求。
+        let sources = request.search.is_some();
+        if sealed || sources {
+            o.list("include", |l| {
+                if sealed {
+                    l.str("reasoning.encrypted_content");
+                }
+                if sources {
+                    l.str("web_search_call.action.sources");
+                }
+            });
         }
         if request.format.is_some() || request.verbosity.is_some() {
             o.object("text", |o| {
@@ -437,8 +534,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if let Some(tier) = &request.tier {
             chat::write_tier(o, tier, context);
         }
-        if let Some(user) = &request.user {
-            if user.len() <= chat::MAX_USER { o.str("prompt_cache_key", user) } else { context.lose(Field::User) }
+        if let Some(key) = request.cache_key.as_ref().or(request.user.as_ref()) {
+            o.str("prompt_cache_key", &chat::cache_key(key));
         }
         if context.stream {
             o.put("stream", true);
@@ -480,15 +577,37 @@ fn broken<'a>(response: &'a Node<'_>) -> Option<&'a str> {
 #[derive(Default)]
 pub struct Upstream {
     /// 已经有增量的输出项。没有增量的，在它结束时一次补上。
-    seen: Vec<u64>,
+    seen: HashSet<u64>,
+    /// 上游发过输出项事件。
+    listed: bool,
+    /// 有的上游只在推理项开头给密文。
+    sealed: Option<String>,
+    /// 每个调用已经收到多少字节参数。
+    sent: Vec<(u64, usize)>,
+    /// 开头没给工具名、等结束事件补的输出项。
+    nameless: Vec<u64>,
     /// 当前推理项里有几段摘要。
     parts: u32,
+    /// 正在往外写的推理项。
+    active: Option<u64>,
+    /// 和它交错到达的别的推理项：编号、攒下的文字、已经结束时它的密文。
+    held: Vec<(u64, String, Option<String>)>,
+    /// 上游做过的联网搜索。
+    searches: search::Found,
+    /// 中转可能漏写或错写增量编号，不能只靠编号判断正文是否已发。
+    streaming_text: bool,
+    added: (u64, u64),
+    current_text: Option<(u64, u64)>,
 }
 
 impl Upstream {
-    fn see(&mut self, index: u64) {
-        if self.seen.last() != Some(&index) {
-            self.seen.push(index);
+    // 快照仅能给仍在写的正文块补引用。平均时间和空间 O(引用总长)。
+    fn annotations(&mut self, key: (u64, u64), part: &Node<'_>, flow: &mut Flow) {
+        for annotation in part.list("annotations") {
+            self.searches.cite(annotation);
+            if self.current_text == Some(key) {
+                cite(annotation, flow);
+            }
         }
     }
 
@@ -497,10 +616,17 @@ impl Upstream {
         let streamed = self.seen.contains(&index);
         match item.str("type").unwrap_or_default() {
             "message" => {
-                for part in item.list("content").iter().filter(|_| !streamed) {
-                    flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                let emitted = std::mem::take(&mut self.streaming_text) || streamed;
+                for (at, part) in (0..).zip(item.list("content")) {
+                    if !emitted {
+                        self.current_text = Some((index, at));
+                        flow.text_boundary();
+                        flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                    }
+                    self.annotations((index, at), part, flow);
                 }
             }
+            "web_search_call" => self.searches.item(item, flow),
             "reasoning" => {
                 if !streamed {
                     for (at, part) in item.list("summary").iter().chain(item.list("content")).enumerate() {
@@ -510,11 +636,23 @@ impl Upstream {
                         flow.thinking(part.str("text").unwrap_or_default());
                     }
                 }
-                flow.seal(item.str("encrypted_content").unwrap_or_default(), false);
+                let opened = self.sealed.take().unwrap_or_default();
+                let seal = item.str("encrypted_content").filter(|s| !s.is_empty()).unwrap_or(&opened);
+                self.sealed_off(index, seal, flow);
             }
             "function_call" => {
-                if !streamed {
-                    flow.args(index, item.str("arguments").unwrap_or_default())?;
+                let args = item.str("arguments").unwrap_or_default();
+                if let Some(at) = self.nameless.iter().position(|held| *held == index) {
+                    self.nameless.remove(at);
+                    let id = item.str("call_id").unwrap_or_default();
+                    flow.call(index, id, item.str("name").unwrap_or_default());
+                    flow.args(index, args)?;
+                } else if !streamed {
+                    flow.args(index, args)?;
+                } else if flow.partial(index) {
+                    // 增量漏了后半截的，用完整值补上。
+                    let sent = self.sent.iter().rfind(|(i, _)| *i == index).map_or(0, |(_, n)| *n);
+                    flow.args(index, args.get(sent..).unwrap_or_default())?;
                 }
                 flow.call_end(index);
             }
@@ -523,18 +661,68 @@ impl Upstream {
         Ok(())
     }
 
+    /// 推理按项分开，签名配给自己那项（同 AxonHub）。时间 O(事件长度 + 交错的项数)，空间是交错那几项的文字。
+    fn thought(&mut self, index: u64, text: &str, flow: &mut Flow) {
+        if *self.active.get_or_insert(index) == index {
+            return flow.thinking(text);
+        }
+        match self.held.iter_mut().find(|h| h.0 == index) {
+            Some(held) => held.1.push_str(text),
+            None => self.held.push((index, text.to_owned(), None)),
+        }
+    }
+
+    /// 一项推理结束。不是正在写的那项就先记下密文，轮到它再封。
+    fn sealed_off(&mut self, index: u64, seal: &str, flow: &mut Flow) {
+        if self.active.is_some_and(|a| a != index) {
+            match self.held.iter_mut().find(|h| h.0 == index) {
+                Some(held) => held.2 = Some(seal.to_owned()),
+                None => self.held.push((index, String::new(), Some(seal.to_owned()))),
+            }
+            return;
+        }
+        flow.seal(seal, false);
+        self.active = None;
+        while self.active.is_none() && !self.held.is_empty() {
+            let (next, text, seal) = self.held.remove(0);
+            flow.thinking(&text);
+            match seal {
+                Some(seal) => flow.seal(&seal, false),
+                None => self.active = Some(next),
+            }
+        }
+    }
+
     fn open(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) {
         match item.str("type") {
+            Some("function_call") if item.str("name").is_none() => self.nameless.push(index),
             Some("function_call") => {
                 flow.call(index, item.str("call_id").unwrap_or_default(), item.str("name").unwrap_or_default());
             }
-            Some("reasoning") => self.parts = 0,
+            Some("web_search_call") => self.searches.item(item, flow),
+            Some("reasoning") => {
+                self.parts = 0;
+                self.sealed = item.str("encrypted_content").map(str::to_owned);
+            }
             _ => {}
         }
     }
 }
 
+/// 只带网页引用；文件引用没有网址。
+fn cite(annotation: &Node<'_>, flow: &mut Flow) {
+    match Cite::read(annotation) {
+        Some(cite) => flow.cite(cite),
+        None => flow.losses.add("response.output[].content[].annotations"),
+    }
+}
+
 impl Reader for Upstream {
+    // 只发 `[DONE]` 不发结束事件的上游。
+    fn done(&mut self, flow: &mut Flow) {
+        self.searches.flush(flow);
+    }
+
     fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         let index = data.number("output_index");
         let delta = data.str("delta").unwrap_or_default();
@@ -547,13 +735,41 @@ impl Reader for Upstream {
                 flow.start(of("id"), of("model"));
             }
             "response.output_item.added" => {
+                self.listed = true;
+                self.added = (index, 0);
                 if let Some(item) = data.get("item") {
                     self.open(index, item, flow);
                 }
             }
+            "response.content_part.added" => {
+                self.added = (
+                    data.get("output_index").and_then(Node::as_u64).unwrap_or(self.added.0),
+                    data.number("content_index"),
+                );
+            }
+            "response.content_part.done" => {
+                if let Some(part) = data.get("part") {
+                    self.annotations((index, data.number("content_index")), part, flow);
+                }
+            }
             "response.output_text.delta" | "response.refusal.delta" => {
-                self.see(index);
+                let key = (
+                    data.get("output_index").and_then(Node::as_u64).unwrap_or(self.added.0),
+                    data.get("content_index").and_then(Node::as_u64).unwrap_or(self.added.1),
+                );
+                self.streaming_text = true;
+                self.seen.insert(key.0);
+                if self.current_text != Some(key) {
+                    self.current_text = Some(key);
+                    flow.text_boundary();
+                }
                 flow.text(delta);
+            }
+            "response.output_text.annotation.added" => {
+                if let Some(annotation) = data.get("annotation") {
+                    self.searches.cite(annotation);
+                    cite(annotation, flow);
+                }
             }
             "response.reasoning_summary_part.added" => {
                 if self.parts > 0 {
@@ -562,16 +778,40 @@ impl Reader for Upstream {
                 self.parts += 1;
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.see(index);
-                flow.thinking(delta);
+                self.seen.insert(index);
+                self.thought(index, delta, flow);
+            }
+            // 上游没发增量、也可能不发 `output_item.done`：参数只在这里。
+            "response.function_call_arguments.done" => {
+                if !self.nameless.contains(&index) {
+                    let sent = self.sent.iter().rfind(|(i, _)| *i == index).map(|(_, n)| *n);
+                    if sent.is_none() || flow.partial(index) {
+                        let args = data.str("arguments").unwrap_or_default();
+                        let rest = args.get(sent.unwrap_or(0)..).unwrap_or_default();
+                        self.seen.insert(index);
+                        self.sent.push((index, args.len()));
+                        flow.args(index, rest)?;
+                    }
+                }
             }
             "response.function_call_arguments.delta" => {
-                self.see(index);
-                flow.args(index, delta)?;
+                // 名字没到的调用还没开，结束事件里有完整参数。
+                if !self.nameless.contains(&index) {
+                    self.seen.insert(index);
+                    match self.sent.iter_mut().rfind(|(i, _)| *i == index) {
+                        Some((_, n)) => *n += delta.len(),
+                        None => self.sent.push((index, delta.len())),
+                    }
+                    flow.args(index, delta)?;
+                }
             }
             "response.output_item.done" => {
+                self.listed = true;
                 if let Some(item) = data.get("item") {
                     self.item(index, item, flow)?;
+                    if item.str("type") == Some("message") {
+                        self.seen.insert(index);
+                    }
                 }
             }
             "response.completed" | "response.incomplete" => {
@@ -580,33 +820,58 @@ impl Reader for Upstream {
                         flow.usage.merge(usage_of(usage));
                     }
                     if let Some(why) = broken(response) {
+                        flow.code_from(response);
                         flow.fail(why);
                         return Ok(());
                     }
+                    let whole = !self.listed && self.seen.is_empty();
+                    for (index, item) in (0..).zip(response.list("output")) {
+                        if whole {
+                            self.open(index, item, flow);
+                            self.item(index, item, flow)?;
+                        } else {
+                            match item.str("type") {
+                                Some("web_search_call") => self.searches.item(item, flow),
+                                Some("message") => {
+                                    for (at, part) in (0..).zip(item.list("content")) {
+                                        self.annotations((index, at), part, flow);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.searches.flush(flow);
                     flow.stop(stop_of(response));
                 }
                 flow.finish();
             }
             "response.failed" | "response.cancelled" => {
+                // 失败的请求上游照样收钱，用量要记。
+                if let Some(usage) = data.at(&["response", "usage"]) {
+                    flow.usage.merge(usage_of(usage));
+                }
                 let why = data.at(&["response", "error", "message"]).and_then(Node::text);
                 let why = why.or_else(|| data.get("response").and_then(broken));
+                flow.code_from(data.get("response").unwrap_or(data));
                 flow.fail(why.unwrap_or("The upstream reported an error without a reason"));
             }
             "error" => {
+                flow.code_from(data);
                 let why = data.str("message").or_else(|| chat::message_of(data));
                 flow.fail(why.unwrap_or("The upstream reported an error without a reason"));
             }
             // 下面这些只是同一内容的另一种报告。
             "response.queued"
             | "response.in_progress"
-            | "response.content_part.added"
-            | "response.content_part.done"
             | "response.output_text.done"
             | "response.refusal.done"
             | "response.reasoning_text.done"
             | "response.reasoning_summary_text.done"
             | "response.reasoning_summary_part.done"
-            | "response.function_call_arguments.done"
+            | "response.web_search_call.in_progress"
+            | "response.web_search_call.searching"
+            | "response.web_search_call.completed"
             | "response.metadata"
             | "response.headers"
             | "keepalive" => {}
@@ -630,6 +895,7 @@ impl Reader for Upstream {
             self.open(index, item, flow);
             self.item(index, item, flow)?;
         }
+        self.searches.flush(flow);
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
         }
@@ -641,8 +907,11 @@ impl Reader for Upstream {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
+    WebSearch { failed: bool },
     Message,
     Reasoning,
+    /// 画出来的图，`text` 是转义过的 base64。
+    Image,
     Call(Form),
 }
 
@@ -655,13 +924,18 @@ struct Item {
     name: String,
     namespace: Option<String>,
     seal: Option<String>,
+    /// 正文引用，逗号分隔的 JSON。
+    cites: String,
+    cited: usize,
 }
 
 impl Item {
     fn new(shape: Shape, ids: &mut Ids) -> Item {
         let prefix = match shape {
+            Shape::WebSearch { .. } => "ws_elaina:",
             Shape::Message => "msg_",
             Shape::Reasoning => "rs_",
+            Shape::Image => "ig_",
             Shape::Call(Form::Function) => "fc_",
             Shape::Call(Form::Custom) => "ctc_",
             Shape::Call(Form::LocalShell) => "lsh_",
@@ -670,7 +944,24 @@ impl Item {
             Shape::Call(Form::Search) => "tsc_",
         };
         let (text, call_id, name) = Default::default();
-        Item { shape, id: ids.next(prefix), text, call_id, name, namespace: None, seal: None }
+        Item { shape, id: ids.next(prefix), text, call_id, name, namespace: None, seal: None, cites: String::new(), cited: 0 }
+    }
+
+    fn search(found: &crate::flow::Searched, ids: &mut Ids) -> Item {
+        let mut item = Item::new(Shape::WebSearch { failed: found.failed }, ids);
+        json::object(&mut item.text, |o| {
+            o.str("type", "search");
+            search::input(o, found);
+            o.list("sources", |l| {
+                for (url, _) in &found.sources {
+                    l.object(|o| {
+                        o.str("type", "url");
+                        o.str("url", url);
+                    });
+                }
+            });
+        });
+        item
     }
 
     fn call(form: Form, id: &str, name: &str, namespace: Option<&String>, ids: &mut Ids) -> Item {
@@ -687,21 +978,35 @@ impl Item {
 
     fn write(&self, o: &mut Object<'_>, done: bool) {
         let kind = match self.shape {
+            Shape::WebSearch { .. } => "web_search_call",
             Shape::Message => "message",
             Shape::Reasoning => "reasoning",
+            Shape::Image => "image_generation_call",
             Shape::Call(form) => form.item(),
         };
         o.str("id", &self.id);
         o.str("type", kind);
-        if self.shape != Shape::Reasoning {
+        if done && matches!(self.shape, Shape::WebSearch { failed: true }) {
+            o.str("status", "failed");
+        } else if self.shape != Shape::Reasoning {
             o.str("status", if done { "completed" } else { "in_progress" });
         }
         match self.shape {
+            Shape::WebSearch { .. } => {
+                if done {
+                    o.raw("action", &self.text);
+                }
+            }
+            Shape::Image => {
+                if done {
+                    o.escaped("result", &self.text);
+                }
+            }
             Shape::Message => {
                 o.str("role", "assistant");
                 o.list("content", |l| {
                     if done {
-                        l.object(|o| write_part(o, &self.text));
+                        l.object(|o| write_part(o, &self.text, &self.cites));
                     }
                 });
             }
@@ -734,10 +1039,15 @@ impl Item {
     }
 }
 
-fn write_part(o: &mut Object<'_>, text: &str) {
+fn write_part(o: &mut Object<'_>, text: &str, cites: &str) {
     o.str("type", "output_text");
     o.escaped("text", text);
-    o.raw("annotations", "[]");
+    o.raw("annotations", &format!("[{cites}]"));
+}
+
+fn write_cite(o: &mut Object<'_>, cite: &Cite) {
+    o.str("type", "url_citation");
+    cite.fields(o);
 }
 
 fn write_summary(o: &mut Object<'_>, text: &str) {
@@ -755,7 +1065,7 @@ struct Head<'h> {
     output: &'h str,
 }
 
-fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option<&Usage>, error: Option<&str>) {
+fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option<&Usage>, error: Option<(&str, &str)>) {
     o.str("id", head.id);
     o.str("object", "response");
     o.put("created_at", head.created);
@@ -769,8 +1079,8 @@ fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option
     out.push_str(head.output);
     out.push(']');
     match error {
-        Some(message) => o.object("error", |o| {
-            o.str("code", "server_error");
+        Some((message, code)) => o.object("error", |o| {
+            o.str("code", if code.is_empty() { "server_error" } else { code });
             o.str("message", message);
         }),
         None => o.raw("error", "null"),
@@ -787,7 +1097,12 @@ fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option
     if let Some(usage) = usage {
         o.object("usage", |o| {
             o.put("input_tokens", usage.input);
-            o.object("input_tokens_details", |o| o.put("cached_tokens", usage.cache_read));
+            o.object("input_tokens_details", |o| {
+                o.put("cached_tokens", usage.cache_read);
+                if usage.cache_write > 0 {
+                    o.put("cache_write_tokens", usage.cache_write);
+                }
+            });
             o.put("output_tokens", usage.output);
             o.object("output_tokens_details", |o| o.put("reasoning_tokens", usage.reasoning));
             o.put("total_tokens", usage.input + usage.output);
@@ -844,7 +1159,7 @@ impl Client {
         status: &str,
         stop: Stop,
         usage: Option<&Usage>,
-        error: Option<&str>,
+        error: Option<(&str, &str)>,
         out: &mut String,
     ) {
         let sequence = self.sequence;
@@ -866,7 +1181,7 @@ impl Client {
         if item.shape == Shape::Message {
             self.about("response.content_part.added", &item.id, out, |o| {
                 o.put("content_index", 0);
-                o.object("part", |o| write_part(o, ""));
+                o.object("part", |o| write_part(o, "", ""));
             });
         }
         self.open = Some(item);
@@ -897,7 +1212,7 @@ impl Client {
                 });
                 self.about("response.content_part.done", id, out, |o| {
                     o.put("content_index", 0);
-                    o.object("part", |o| write_part(o, text));
+                    o.object("part", |o| write_part(o, text, &item.cites));
                 });
             }
             Shape::Reasoning if !text.is_empty() => {
@@ -911,12 +1226,16 @@ impl Client {
                 });
             }
             Shape::Call(Form::Function) => {
-                self.about("response.function_call_arguments.done", id, out, |o| o.escaped("arguments", text));
+                self.about("response.function_call_arguments.done", id, out, |o| {
+                    o.str("call_id", &item.call_id);
+                    o.str("name", &item.name);
+                    o.escaped("arguments", text);
+                });
             }
             Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
             }
-            Shape::Reasoning | Shape::Call(_) => {}
+            Shape::Reasoning | Shape::Image | Shape::Call(_) | Shape::WebSearch { .. } => {}
         }
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
@@ -946,12 +1265,57 @@ impl Write for Client {
         self.whole("response.in_progress", "in_progress", Stop::End, None, None, out);
     }
 
+    fn text_boundary(&mut self, out: &mut String) {
+        if self.shape() == Some(Shape::Message) {
+            self.close(out);
+        }
+    }
+
     fn text(&mut self, text: &str, out: &mut String) {
         if self.shape() != Some(Shape::Message) {
             let item = Item::new(Shape::Message, &mut self.ids);
             self.begin(item, out);
         }
         self.delta("response.output_text.delta", "content_index", text, out);
+    }
+
+    fn image(&mut self, url: &str, out: &mut String) {
+        let Some((_, data)) = data_url(url) else { return };
+        let mut item = Item::new(Shape::Image, &mut self.ids);
+        json::escape(&mut item.text, data);
+        self.begin(item, out);
+        self.close(out);
+    }
+
+    fn searched(&mut self, found: &crate::flow::Searched, out: &mut String) {
+        let item = Item::search(found, &mut self.ids);
+        let id = item.id.clone();
+        self.begin(item, out);
+        self.about("response.web_search_call.in_progress", &id, out, |_| {});
+        self.about("response.web_search_call.searching", &id, out, |_| {});
+        if !found.failed {
+            self.about("response.web_search_call.completed", &id, out, |_| {});
+        }
+        self.close(out);
+    }
+
+    fn cite(&mut self, cite: &Cite, out: &mut String) {
+        if self.shape() != Some(Shape::Message) {
+            let item = Item::new(Shape::Message, &mut self.ids);
+            self.begin(item, out);
+        }
+        let Some(mut item) = self.open.take() else { return };
+        self.about("response.output_text.annotation.added", &item.id, out, |o| {
+            o.put("content_index", 0);
+            o.put("annotation_index", item.cited);
+            o.object("annotation", |o| write_cite(o, cite));
+        });
+        if item.cited > 0 {
+            item.cites.push(',');
+        }
+        json::object(&mut item.cites, |o| write_cite(o, cite));
+        item.cited += 1;
+        self.open = Some(item);
     }
 
     fn thinking(&mut self, text: &str, out: &mut String) {
@@ -1015,8 +1379,8 @@ impl Write for Client {
         self.whole(&format!("response.{status}"), status, stop, Some(usage), None, out);
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        self.whole("response.failed", "failed", Stop::End, None, Some(message), out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        self.whole("response.failed", "failed", Stop::End, None, Some((message, code)), out);
     }
 }
 
@@ -1025,9 +1389,21 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let mut output = String::new();
     for piece in &answer.pieces {
         let item = match piece {
-            Piece::Text(text) => {
+            Piece::Search(found) => Item::search(found, ids),
+            Piece::Text(text, range) => {
                 let mut item = Item::new(Shape::Message, ids);
+                for cite in &answer.cites[range.clone()] {
+                    if !item.cites.is_empty() {
+                        item.cites.push(',');
+                    }
+                    json::object(&mut item.cites, |o| write_cite(o, cite));
+                }
                 json::escape(&mut item.text, text);
+                item
+            }
+            Piece::Image(url) => {
+                let mut item = Item::new(Shape::Image, ids);
+                json::escape(&mut item.text, data_url(url).map_or("", |(_, data)| data));
                 item
             }
             Piece::Thinking { text, seal } => {
@@ -1036,7 +1412,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 item.seal.clone_from(seal);
                 item
             }
-            Piece::Call { id, name, namespace, form, args } => {
+            Piece::Call { id, name, namespace, form, args, .. } => {
                 let mut item = Item::call(*form, id, name, namespace.as_ref(), ids);
                 if form.streams() {
                     json::escape(&mut item.text, args);
@@ -1051,16 +1427,21 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         }
         json::object(&mut output, |o| item.write(o, true));
     }
+    // 一个输出项都没有时给一条空消息，客户端按 `output[0]` 取正文（同 AxonHub）。
+    if output.is_empty() {
+        let item = Item::new(Shape::Message, ids);
+        json::object(&mut output, |o| item.write(o, true));
+    }
     let id = ids.next("resp_");
     let head = Head { id: &id, model: &answer.model, tier: &answer.tier, created: now(), status: status_of(answer.stop), output: &output };
     json::object(out, |o| write_response(o, &head, answer.stop, Some(&answer.usage), None));
 }
 
 /// 流内报错，还没有写过任何东西时用。
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     let head = Head { id: "resp_failed", model: "", tier: "", created: now(), status: "failed", output: "" };
     sse(out, "response.failed", |o| {
         o.put("sequence_number", 0);
-        o.object("response", |o| write_response(o, &head, Stop::End, None, Some(message)));
+        o.object("response", |o| write_response(o, &head, Stop::End, None, Some((message, code))));
     });
 }

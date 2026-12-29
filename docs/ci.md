@@ -6,15 +6,30 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 
 | 触发 | 任务 | 做什么 |
 |---|---|---|
-| 发往 `dev` 或 main 的 PR | `build` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
-| 合并进 `dev` 或 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，缓存名变了才存，不传产物 |
-| 手动，在 `dev` 或 main 上 | `build` | 同上 |
+| 发往 `dev` 或 main 的 PR，不是草稿（转正式，或正式后再推送） | `build` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
+| 草稿 PR | 无 | `build` 显示“跳过” |
+| 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，缓存名变了才存，不传产物 |
+| 手动，任何分支：`gh workflow run ci.yml --ref 分支名` | `build` | Rust 和界面都编，传产物 `build` 和 `ui`。只有 `dev` 和 main 存缓存 |
+| 手动，带 `-f test_build=true` | `build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（留 7 天）。不存缓存，不发布 |
 | 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
+- 平时推送不编译（合进 `dev` 也不编）。GitHub 把跳过的必需检查当成通过，草稿本身合不了；`gh pr ready` 之后等新的 `build` 显示成功再合，它出现之前页面上还是上一次的“跳过”。转正式后还要改，先 `gh pr ready --undo`。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。PR 的最后一个提交不要写 `[skip ci]`。
 - `build` 按 PR 改到的文件分流：只改 `ui/` 和文档时不恢复 Rust 缓存、不跑 cargo；改了 `ui/`、`ci.yml` 或 `ui.sh` 才打包界面（`ui.sh`：`nsh check`、`build`、`test`、`package` 打网页和托盘面板，打包时 `CARGO=none`）。NSH 用官方的 `native-shell/setup-nsh` 装最新正式版。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
+
+## 版本号
+
+只在 `check.sh` 的 `version` 里算，经环境变量 `ELAINA_VERSION` 交给 `build.rs`，写进 exe 属性的“产品版本”。网页每个界面（侧栏、窄屏底部、登录页）、设置页和托盘面板都显示完整版本号；登录页的版本来自 `GET session`，没登录、通过 Host 检查就能看到。
+
+| 构建 | 版本号 |
+|---|---|
+| 标签 `v0.2.1` | `0.2.1+g3e50ed5` |
+| PR、测试版 | `0.2.2-dev.28+ga50bc54`：标签之后第 28 个提交。PR 用分支的提交号 |
+| 本机随手编 | `0.2.1-dev` |
+
+`-dev` 前面是下一个版本：`Cargo.toml` 和最近的标签相同就补丁号加一，已经改得更新就直接用。写成 `0.2.1-dev.N` 会比 `0.2.1` 旧，自动更新会把开发版换成更老的正式版。`+` 后面不参与比较。发给上游和插件源的版本仍是 `Cargo.toml` 里的，不带提交号。
 
 ## 本机测试
 
@@ -30,17 +45,17 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 
 ## 现在哪里都不查的
 
-格式、clippy、一个插件都不带的编译、托盘和面板、安装包的安装和升级。外部插件 DLL（`sample` 除外）和发布版主程序要到打标签时才编。
+格式、clippy、一个插件都不带的编译、托盘和面板、安装包的安装和升级。外部插件 DLL（`sample` 除外）要到打标签时才编，发布版主程序在打标签或手动带 `test_build` 时编。
 
 ## 公用动作和缓存
 
 检出、工具链、依赖缓存、分流分别是 `actions/checkout`、`dtolnay/rust-toolchain@stable`、`Swatinem/rust-cache`、`dorny/paths-filter`。工具链和依赖每次取最新版。只缓存依赖，本仓库的 crate 每次重编；cargo 按内容判断新旧（`-Zchecksum-freshness`）还只有 nightly 有。
 
-PR 和标签只读缓存，合并后和手动的运行才存。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
+缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR、标签和功能分支只读。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
 
 ## 发布版的编法
 
-写在 `check.sh` 的 `job_exe` 里：跨 crate 优化由 rust-lld 在链接时做。插件 DLL 按 `Cargo.toml` 的 `[profile.release]` 编（fat LTO）。
+写在 `check.sh` 的 `job_exe` 里：跨 crate 优化由 rust-lld 在链接时做。PR 的产物没有优化，不能用来测速。要测速就编测试版：`gh workflow run ci.yml --ref dev -f test_build=true`，下载 `test-build`。插件 DLL 按 `Cargo.toml` 的 `[profile.release]` 编（fat LTO）。
 
 ## 安装包
 
@@ -48,8 +63,8 @@ PR 和标签只读缓存，合并后和手动的运行才存。新的 Rust 稳�
 
 ## 发新版
 
-1. 版本号用 PR 合进 `dev`。
-2. 开 `dev` 到 main 的 PR。它的 `build` 会用最新的工具链和依赖编一遍，没通过先修。
+1. 版本号放进发版前最后一个功能 PR，不单独开 PR。全量测试用这个 PR 的产物做。
+2. 开 `dev` 到 main 的 PR。它的 `build` 会用最新的工具链和依赖编一遍，没通过先修。`dev` 和测过的代码一样就不重测。
 3. 用普通 merge 合并，合并提交就是新版本的提交：`gh pr merge 号 --merge --subject "release: v版本号"`。标签打在这个提交上，等 `release` 建出草稿。
 4. 下载草稿里的便携包，解到项目的 `tmp/` 里在本机测，测完删掉。
 5. 通过后公开草稿：`gh release edit 标签名 --draft=false`。

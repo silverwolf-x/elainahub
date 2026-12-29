@@ -1,6 +1,6 @@
 import { cleanup, computed, signal, View, windowSize } from "nsh";
 import { t, type TranslationKey } from "nsh/i18n";
-import { call, listen, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, getState } from "../api";
+import { call, type Check, guard, listen, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, getState } from "../api";
 import { paced } from "../pace";
 import * as T from "../text";
 import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, type IconName, Label, Mini, Pill, SearchField, Section, Segmented, Select, Switch, toast, complain } from "../ui";
@@ -39,12 +39,14 @@ async function load() {
   }
 }
 
-async function flip(plugin: Plugin, on: boolean, undoable = true) {
+async function flip(plugin: Plugin, on: boolean, undoable = true, check?: Check) {
   try {
+    await check?.();
     const after = await call<Plugin>("POST", path(plugin.id) + (on ? "/enable" : "/disable"), on && plugin.sha256 ? { sha256: plugin.sha256 } : {});
     await load();
+    const mine = undoable ? guard(async () => (await call<PluginList>("GET", "plugins")).items.find((one) => one.id === plugin.id)?.enabled) : undefined;
     if (on && after?.stopped) toast({ text: t("plugins.not_started", { why: say(after.stopped) }), tone: "red" });
-    else toast({ text: on ? t("plugins.turned_on", { name: word(plugin.id, "name", plugin.manifest.name) }) : t("plugins.turned_off", { name: word(plugin.id, "name", plugin.manifest.name) }), undo: undoable ? () => void flip(plugin, !on, false) : undefined });
+    else toast({ text: on ? t("plugins.turned_on", { name: word(plugin.id, "name", plugin.manifest.name) }) : t("plugins.turned_off", { name: word(plugin.id, "name", plugin.manifest.name) }), undo: mine && (() => void flip(plugin, !on, false, mine)) });
   } catch (error) {
     complain(error);
     await load();
@@ -59,7 +61,9 @@ function toggle(plugin: Plugin, on: boolean) {
 async function set(plugin: Plugin, key: string, value: unknown) {
   try {
     await call("PATCH", "config", { revision: revision(), set: { [`/feature/${plugin.id}/${key}`]: value } });
-    toast(t("common.saved"));
+    const field = plugin.manifest.setting?.find((one) => one.key === key);
+    const name = field ? word(plugin.id, `setting_${key}`, field.label) : key;
+    toast(t(typeof value === "boolean" ? (value ? "plugins.turned_on" : "plugins.turned_off") : "channels.setting_saved", { name }));
   } catch (error) {
     complain(error);
   }

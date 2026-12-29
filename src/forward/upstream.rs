@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -13,9 +14,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hyper::Uri;
 use hyper::header::HeaderValue;
+use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_rustls::{ConfigBuilderExt, HttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -33,9 +35,10 @@ use crate::said::{self, Said};
 use crate::types::AccountKind;
 
 /// 建连、代理握手和 TLS 加起来的上限。
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-const IDLE_PER_HOST: usize = 16;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+// 与 AxonHub 一样空闲 90 秒。64 条可容纳 50 并发的一整批 HTTP/1 连接。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const IDLE_PER_HOST: usize = 64;
 /// 代理的连接池多久不用就关。
 const PROXY_KEEP: Duration = Duration::from_secs(600);
 /// 明确要求直连，不沿用上一级的代理。
@@ -415,8 +418,77 @@ fn proxy_error(proxy: &Arc<str>, error: &(dyn Error + 'static)) -> BoxError {
 #[derive(Clone)]
 pub struct Connect(HttpsConnector<Dial>);
 
+/// HTTP/1 每次 checkout 时 capture_connection 克隆连接扩展，冻结发送前的写入进度。
+/// 后续 get_extras 再克隆时保留原快照。每次写入 O(1)，每条物理连接 O(1) 空间。
+struct Writes {
+    bytes: Arc<AtomicU64>,
+    start: Option<u64>,
+}
+
+impl Clone for Writes {
+    fn clone(&self) -> Self {
+        Self { bytes: self.bytes.clone(), start: self.start.or_else(|| Some(self.bytes.load(Relaxed))) }
+    }
+}
+
+pub(crate) fn unwritten(capture: &hyper_util::client::legacy::connect::CaptureConnection) -> Option<bool> {
+    let mut extensions = hyper::http::Extensions::new();
+    capture.connection_metadata().as_ref()?.get_extras(&mut extensions);
+    let writes = extensions.get::<Writes>()?;
+    let start = writes.start?;
+    // 只有确认本次零写入才能安全重试。返回是否复用了旧连接。
+    (writes.bytes.load(Relaxed) == start).then_some(start != 0)
+}
+
+pub struct Stream(MaybeHttpsStream<Hop>, Arc<AtomicU64>);
+
+impl Stream {
+    fn written(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Ok(n)) = result {
+            self.1.fetch_add(n as u64, Relaxed);
+        }
+        result
+    }
+}
+
+impl Connection for Stream {
+    fn connected(&self) -> Connected {
+        self.0.connected().extra(Writes { bytes: self.1.clone(), start: None })
+    }
+}
+
+impl Read for Stream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: ReadBufCursor<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl Write for Stream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.0).poll_write(cx, buf);
+        self.written(result)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.0).poll_write_vectored(cx, bufs);
+        self.written(result)
+    }
+}
+
 impl Service<Uri> for Connect {
-    type Response = MaybeHttpsStream<Hop>;
+    type Response = Stream;
     type Error = BoxError;
     type Future = Connecting<Self::Response>;
 
@@ -428,7 +500,7 @@ impl Service<Uri> for Connect {
         let connecting = self.0.call(uri);
         Box::pin(async move {
             match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-                Ok(connected) => connected,
+                Ok(connected) => connected.map(|io| Stream(io, Arc::default())),
                 Err(_) => {
                     let say = Said::new("upstream.connect_timeout").with("seconds", CONNECT_TIMEOUT.as_secs());
                     Err(DialError(say).into())

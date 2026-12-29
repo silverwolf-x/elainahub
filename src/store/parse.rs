@@ -34,7 +34,7 @@ const MAX_ERROR_BODY: usize = 64 * 1024;
 const TORN: usize = 4096;
 
 pub struct ParsedTry {
-    pub seq: u8,
+    pub seq: u32,
     pub channel_id: u32,
     pub account_id: u32,
     pub channel: Arc<str>,
@@ -412,6 +412,7 @@ struct Found {
     any_usage: bool,
     /// 看到了最终用量，而不是开头或中途的。
     final_usage: bool,
+    gemini_usage: bool,
     unread: u32,
 }
 
@@ -614,11 +615,11 @@ impl Found {
         }
         if let Some(u) = o.usage_metadata.take() {
             self.gemini(&u);
-            self.final_usage |= self.finish.is_some();
+            self.gemini_usage = true;
         }
     }
 
-    /// 逐字段取最大值，因为流里的用量是累计的。
+    /// 流里的用量是累计的。
     fn count(&mut self, u: &Tokens) {
         let (usage, read, reasoning) = counted(u);
         self.merge(usage, read, reasoning);
@@ -657,13 +658,15 @@ impl Found {
 
     fn merge(&mut self, u: Usage, read: Option<u64>, reasoning: Option<u64>) {
         let all = &mut self.usage;
-        all.input = all.input.max(u.input);
-        all.cache_read = all.cache_read.max(u.cache_read);
-        all.cache_write = all.cache_write.max(u.cache_write);
-        all.cache_write_1h = all.cache_write_1h.max(u.cache_write_1h);
+        // 输入那几类是同一个总数的分法，整组换；逐个取最大会把后来才分出的缓存记两遍。
+        if u.context() >= all.context() {
+            // Claude 结尾常常不带 5 分钟、1 小时的明细，开头报的 1 小时数要留着。
+            all.cache_write_1h = u.cache_write_1h.max(all.cache_write_1h.min(u.cache_write));
+            (all.input, all.cache_read, all.cache_write) = (u.input, u.cache_read, u.cache_write);
+        }
         all.output = all.output.max(u.output);
         all.reasoning = all.reasoning.max(u.reasoning);
-        self.cache_read = self.cache_read.max(read);
+        self.cache_read = self.cache_read.or(read).map(|_| all.cache_read);
         self.reasoning = self.reasoning.max(reasoning);
         self.any_usage = true;
     }
@@ -672,7 +675,7 @@ impl Found {
     fn usage_state(&self, cut: bool) -> UsageState {
         if !self.any_usage {
             UsageState::Missing
-        } else if self.final_usage && (!cut || self.finish.is_some()) {
+        } else if self.gemini_usage && self.finish.is_some() || self.final_usage && (!cut || self.finish.is_some()) {
             UsageState::Complete
         } else {
             UsageState::Partial
@@ -713,7 +716,7 @@ pub(crate) fn program(headers: &HeaderMap) -> String {
 struct Context<'a> {
     known: Known<'a>,
     sent: &'a ReqFacts,
-    efforts: &'a [(u8, Option<Box<str>>)],
+    efforts: &'a [(u32, Option<Box<str>>)],
     /// 最后一次尝试的响应没有收完。
     cut: bool,
 }

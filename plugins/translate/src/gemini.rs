@@ -1,17 +1,21 @@
 //! Gemini `generateContent` 和 `streamGenerateContent`。
 //! 移植自 pansy `proto/gemini.rs`（MIT，提交 2c32011）。工具返回的图片、结构化输出和丢失报告是补的。
-use elaina_plugin::protocol;
+use std::collections::{HashMap, VecDeque};
+
+use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Searched, Writer as Write, data_url};
 use crate::ir::{
-    Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Seal, Source, Stop,
+    status_of_code,
+    Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop,
     Text, Thinking, Tool, ToolResult, Usage, joined, push, text_of,
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::messages::object_text;
 use crate::names::Name;
-use crate::{Context, chat, custom_tools, models, signature};
+use crate::search::{self, Search};
+use crate::{Context, chat, custom_tools, signature};
 
 /// Google 文档给的占位值，用在别家模型发起的工具调用上。不是签名。
 pub const NO_SIGNATURE: &str = "skip_thought_signature_validator";
@@ -41,13 +45,16 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         top_p: config.take("topP").map(|n| n.raw),
         top_k: config.take("topK").map(|n| n.raw),
         stop: config.list("stopSequences").into_iter().filter_map(Node::into_text).collect(),
+        seed: config.take("seed").map(|n| n.raw),
+        presence_penalty: config.take("presencePenalty").map(|n| n.raw),
+        frequency_penalty: config.take("frequencyPenalty").map(|n| n.raw),
         ..Request::default()
     };
     if let Some(mut thinking) = config.fields("thinkingConfig") {
         let effort = thinking.text("thinkingLevel").and_then(|e| Effort::parse(&e));
         // 负数是让模型自己定。
         let budget = thinking.take("thinkingBudget").and_then(|n| n.as_u64());
-        thinking.skip(&["includeThoughts"]);
+        request.hide_thoughts = thinking.take("includeThoughts").and_then(|n| n.as_bool()) == Some(false);
         context.losses.rest("generationConfig.thinkingConfig.", thinking);
         request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
     }
@@ -55,7 +62,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     let schema = schema.or_else(|| config.take("responseSchema").map(|n| lowered(&n).into()));
     let json = config.text("responseMimeType").is_some_and(|m| m == "application/json");
     request.format = match schema {
-        Some(schema) => Some(Format::Schema { name: None, description: None, schema, strict: true }),
+        Some(schema) => Some(Format::Schema { name: None, description: None, schema, strict: false }),
         None => json.then_some(Format::Json),
     };
     context.losses.rest("generationConfig.", config);
@@ -66,10 +73,15 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     let mut calls = Calls::default();
     for content in body.take("contents").ok_or(elaina_plugin::said!("no_contents").to_string())?.into_list() {
         let Some(mut content) = content.into_fields() else { continue };
-        let role = if content.text("role").as_deref() == Some("model") { Role::Assistant } else { Role::User };
+        let role = match content.text("role").as_deref() {
+            Some("model") => Role::Assistant,
+            Some("system") => Role::System,
+            Some("developer") => Role::Developer,
+            _ => Role::User,
+        };
         let mut parts = Vec::new();
         for item in content.list("parts").into_iter().filter_map(Node::into_fields) {
-            read_part(item, &mut parts, &mut calls, context);
+            read_part(item, &mut parts, &mut calls, context)?;
         }
         context.losses.rest("contents[].", content);
         push(&mut request.messages, role, parts);
@@ -91,7 +103,11 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 Some(Choice::Required)
             }
             Some("AUTO") => Some(Choice::Auto),
-            _ => None,
+            None => None,
+            Some(_) => {
+                context.losses.add("toolConfig.functionCallingConfig.mode");
+                None
+            }
         };
     }
     context.losses.rest("", body);
@@ -116,7 +132,11 @@ fn read_tools<'a>(tool: Node<'a>, request: &mut Request<'a>, context: &mut Conte
         context.losses.rest("tools[].functionDeclarations[].", one);
     }
     // 剩下的键都是 Google 自己执行的工具，例如 googleSearch。
-    for (kind, _) in tool.0 {
+    for (kind, value) in tool.remaining() {
+        if matches!(&*kind, "googleSearch" | "google_search" | "googleSearchRetrieval" | "google_search_retrieval") {
+            Search::read(request, kind, value.into_fields().unwrap_or_default(), &mut context.losses)?;
+            continue;
+        }
         context.hosted(&kind)?;
         context.losses.add(&format!("tools[].{kind}"));
     }
@@ -130,12 +150,27 @@ fn lowered(node: &Node<'_>) -> String {
     out
 }
 
+/// 只动 schema 本身的位置：`default` 这类字段里是客户端的数据，原样留着。时间 O(schema 长度)。
 fn lower(node: &Node<'_>, out: &mut String) {
     match &node.kind {
         Kind::Object(fields) => json::object(out, |o| {
             for (key, value) in &fields.0 {
-                match value.text() {
-                    Some(name) if key == "type" => o.str(key, &name.to_ascii_lowercase()),
+                let key: &str = key;
+                match (key, value.text()) {
+                    ("type", Some(name)) => o.str(key, &name.to_ascii_lowercase()),
+                    // proto3 JSON 把 int64 写成字符串，JSON Schema 不收。
+                    (
+                        "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties" | "maxProperties",
+                        Some(number),
+                    ) if number.parse::<u64>().is_ok() => o.raw(key, number),
+                    ("default" | "example" | "enum" | "const", _) => o.raw(key, value.raw),
+                    // 这里的键是名字，叫什么都行。
+                    ("properties" | "$defs" | "definitions", _) => match &value.kind {
+                        Kind::Object(named) => json::object(o.key(key), |o| {
+                            named.0.iter().for_each(|(name, schema)| lower(schema, o.key(name)));
+                        }),
+                        _ => o.raw(key, value.raw),
+                    },
                     _ => lower(value, o.key(key)),
                 }
             }
@@ -148,54 +183,68 @@ fn lower(node: &Node<'_>, out: &mut String) {
 /// 没有编号的调用由我们编。没有编号的结果，归给同名调用里最早还没有结果的那个。
 #[derive(Default)]
 struct Calls<'a> {
-    pending: Vec<(Text<'a>, Text<'a>)>,
+    by_id: HashMap<Text<'a>, VecDeque<usize>>,
+    by_name: HashMap<Text<'a>, VecDeque<usize>>,
+    pending: Vec<Option<Text<'a>>>,
     count: u32,
 }
 
 impl<'a> Calls<'a> {
     fn made(&mut self, id: Option<Text<'a>>, name: &Text<'a>) -> Text<'a> {
-        let id = id.unwrap_or_else(|| {
+        let id = id.filter(|id| !id.is_empty()).unwrap_or_else(|| {
             self.count += 1;
             format!("call_{}", self.count).into()
         });
-        self.pending.push((id.clone(), name.clone()));
+        let at = self.pending.len();
+        self.by_id.entry(id.clone()).or_default().push_back(at);
+        self.by_name.entry(name.clone()).or_default().push_back(at);
+        self.pending.push(Some(id.clone()));
         id
     }
 
+    /// 两个队列共用槽位，每个槽最多出队两次。总时间、空间 O(调用数 + 名称和编号总长)。
     fn answered(&mut self, id: Option<Text<'a>>, name: &Text<'a>) -> Text<'a> {
-        let at = self.pending.iter().position(|(made, called)| match &id {
-            Some(id) => made == id,
-            None => called == name,
-        });
-        let made = at.map(|at| self.pending.remove(at).0);
-        id.or(made).unwrap_or_default()
+        let id = id.filter(|id| !id.is_empty());
+        let queue = match &id {
+            Some(id) => self.by_id.get_mut(id),
+            None => self.by_name.get_mut(name),
+        };
+        if let Some(queue) = queue {
+            while let Some(at) = queue.pop_front() {
+                if let Some(made) = self.pending[at].take() {
+                    return made;
+                }
+            }
+        }
+        id.unwrap_or_default()
     }
 }
 
-fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Calls<'a>, context: &mut Context<'_>) {
+fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Calls<'a>, context: &mut Context<'_>) -> Result<(), String> {
     let seal = either(&mut item, "thoughtSignature", "thought_signature").and_then(Node::into_text);
     let seal = seal.filter(|s| !s.is_empty() && s != NO_SIGNATURE);
     let thought = item.take("thought").and_then(|n| n.as_bool()).unwrap_or(false);
     let text = item.text("text");
-    if thought || seal.is_some() {
-        let words = if thought { text.clone().unwrap_or_default() } else { "".into() };
+    if thought {
+        let words = text.unwrap_or_default();
         parts.push(Part::Thinking(match seal {
             Some(seal) => signature::read(words, seal, signature::vendor_of(protocol::GEMINI)),
             None => Thinking { text: words, seal: None },
         }));
+        return Ok(());
     }
-    if thought {
-        return;
-    }
+    let seal = seal.and_then(|value| signature::read("".into(), value, signature::vendor_of(protocol::GEMINI)).seal);
     if let Some(text) = text {
-        if !text.is_empty() {
-            parts.push(Part::Text(Block::new(text)));
+        if !text.is_empty() || seal.is_some() {
+            parts.push(Part::Text(Block { text, seal, cache: None }));
         }
-    } else if let Some(media) = read_media(&mut item) {
+    } else if let Some(mut media) = read_media(&mut item)? {
+        media.seal = seal;
         parts.push(Part::Media(media));
     } else if let Some(mut call) = either(&mut item, "functionCall", "function_call").and_then(Node::into_fields) {
         let name = call.text("name").unwrap_or_default();
         parts.push(Part::Call(Call {
+            seal,
             id: calls.made(call.text("id"), &name),
             name,
             args: call.take("args").map_or("{}", |n| n.raw).into(),
@@ -208,27 +257,37 @@ fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Ca
         let name = done.text("name").unwrap_or_default();
         let (text, failed) = done.take("response").map(outcome).unwrap_or_default();
         let mut content = vec![Part::Text(Block::new(text))];
-        let more = done.list("parts").into_iter().filter_map(Node::into_fields);
-        content.extend(more.filter_map(|mut p| read_media(&mut p)).map(Part::Media));
+        for part in done.list("parts") {
+            let mut fields = part.into_fields().ok_or_else(crate::ir::unsupported)?;
+            content.push(Part::Media(read_media(&mut fields)?.ok_or_else(crate::ir::unsupported)?));
+        }
         let id = calls.answered(done.text("id"), &name);
         parts.push(Part::Result(ToolResult { id, name: Some(name), parts: content, failed, cache: None }));
         context.losses.rest("contents[].parts[].functionResponse.", done);
     }
     context.losses.rest("contents[].parts[].", item);
+    Ok(())
 }
 
-fn read_media<'a>(item: &mut Fields<'a>) -> Option<Media<'a>> {
-    if let Some(mut data) = either(item, "inlineData", "inline_data").and_then(Node::into_fields) {
-        let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or("image/png".into());
+fn read_media<'a>(item: &mut Fields<'a>) -> Result<Option<Media<'a>>, String> {
+    use crate::ir::unsupported;
+    if let Some(inline) = either(item, "inlineData", "inline_data") {
+        let mut data = inline.into_fields().ok_or_else(unsupported)?;
+        let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).ok_or_else(unsupported)?;
         let name = data.text("displayName");
-        let source = Source::Data { mime: mime.clone(), data: data.text("data")? };
-        return Some(Media { image: mime.starts_with("image/"), source, name, cache: None });
+        let source = Source::Data { mime: mime.clone(), data: data.text("data").ok_or_else(unsupported)? };
+        return Ok(Some(Media { seal: None, image: mime.starts_with("image/"), source, name, detail: None, cache: None }));
     }
-    let mut data = either(item, "fileData", "file_data")?.into_fields()?;
+    let Some(file) = either(item, "fileData", "file_data") else { return Ok(None) };
+    let mut data = file.into_fields().ok_or_else(unsupported)?;
     let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or_default();
-    let url = either(&mut data, "fileUri", "file_uri")?.into_text()?;
-    let image = mime.is_empty() || mime.starts_with("image/");
-    Some(Media { image, source: Source::Url(url), name: None, cache: None })
+    let url = either(&mut data, "fileUri", "file_uri").and_then(Node::into_text).ok_or_else(unsupported)?;
+    // 没写类型时看扩展名，认得出不是图片的不当图片。
+    let other = [".pdf", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".txt", ".csv", ".docx"];
+    let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    let image = mime.starts_with("image/") || (mime.is_empty() && !other.iter().any(|e| path.ends_with(e)));
+    let source = Source::Url(url, (!mime.is_empty()).then_some(mime));
+    Ok(Some(Media { seal: None, image, source, name: None, detail: None, cache: None }))
 }
 
 /// 工具结果的文字，和是不是出错。
@@ -250,6 +309,25 @@ fn outcome(response: Node<'_>) -> (Text<'_>, bool) {
     }
 }
 
+fn mime_of(url: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next()?;
+    Some(match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        _ => return None,
+    })
+}
+
 fn write_media(o: &mut Object<'_>, media: &Media<'_>, context: &mut Context<'_>) {
     if media.name.is_some() {
         context.lose(Field::FileName);
@@ -259,29 +337,48 @@ fn write_media(o: &mut Object<'_>, media: &Media<'_>, context: &mut Context<'_>)
             o.str("mimeType", mime);
             o.str("data", data);
         }),
-        Source::Url(url) => o.object("fileData", |o| o.str("fileUri", url)),
+        Source::Url(url, declared) => o.object("fileData", |o| {
+            if let Some(mime) = declared.as_deref().filter(|s| !s.ends_with("/*")).or_else(|| mime_of(url)) {
+                o.str("mimeType", mime);
+            }
+            o.str("fileUri", url);
+        }),
     }
 }
 
 fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
-    let own = |p: &Part<'_>| matches!(p, Part::Thinking(t) if t.own(&context.vendor).is_some());
-    let sealed = context.settings.signature && message.parts.iter().any(own);
-    // 3 代起每一轮的第一个调用必须有签名。别家发起的调用没有，用官方的占位值。
-    let mut spare = !sealed && !models::gemini_budget(context.model);
-    let mut seal: Option<&Seal<'_>> = None;
+    let mut spare = !context.gemini_budget() && !message.parts.iter().any(|p| {
+        matches!(p, Part::Call(c) if context.settings.signature && c.seal.as_ref().is_some_and(|s| {
+            s.vendor == context.vendor && !s.value.is_empty()
+        }))
+    });
     for part in &message.parts {
-        match part {
-            Part::Thinking(thinking) => {
-                match thinking.own(&context.vendor).filter(|_| context.settings.signature) {
-                    Some(own) => seal = Some(own),
-                    None => context.lose(Field::Thinking),
-                }
+        if let Part::Thinking(thinking) = part {
+            let Some(own) = thinking.own(&context.vendor).filter(|_| context.settings.signature) else {
+                context.lose(Field::Thinking);
                 continue;
-            }
-            Part::Text(block) if block.text.is_empty() => continue,
-            _ => {}
+            };
+            list.object(|o| {
+                o.put("thought", true);
+                o.str("text", &thinking.text);
+                o.str("thoughtSignature", &own.value);
+            });
+            continue;
         }
         list.object(|o| {
+            let seal = match part {
+                Part::Text(block) => &block.seal,
+                Part::Media(media) => &media.seal,
+                Part::Call(call) => &call.seal,
+                _ => &None,
+            };
+            if let Some(s) = seal {
+                if context.settings.signature && s.vendor == context.vendor && !s.value.is_empty() {
+                    o.str("thoughtSignature", &s.value);
+                } else {
+                    context.lose(Field::Thinking);
+                }
+            }
             match part {
                 Part::Text(block) => o.str("text", &block.text),
                 Part::Media(media) => write_media(o, media, context),
@@ -300,19 +397,21 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                 }
                 Part::Result(result) => o.object("functionResponse", |o| {
                     o.str("name", result.name.as_deref().unwrap_or("tool"));
-                    o.object("response", |o| o.str(if result.failed { "error" } else { "output" }, &result.text()));
+                    let text = result.text();
+                    // 本来就是 JSON 对象的结果原样给。带 `$ref` 的除外：Gemini 把它当媒体引用。
+                    let object = !result.failed
+                        && text.trim_start().starts_with('{')
+                        && !text.contains(r#""$ref""#)
+                        && json::parse(text.as_bytes()).is_ok_and(|n| n.is_object());
+                    if object {
+                        o.raw("response", &text);
+                    } else {
+                        o.object("response", |o| o.str(if result.failed { "error" } else { "output" }, &text));
+                    }
                 }),
                 Part::Thinking(_) => {}
+                Part::Missing(_) => unreachable!("fit_media"),
             }
-            if let Some(seal) = seal.take() {
-                o.str("thoughtSignature", &seal.value);
-            }
-        });
-    }
-    if let Some(seal) = seal {
-        list.object(|o| {
-            o.str("text", "");
-            o.str("thoughtSignature", &seal.value);
         });
     }
     // 工具返回的图片排在所有结果后面，结果之间不能夹别的。
@@ -332,8 +431,11 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 });
             });
         }
-        if !request.tools.is_empty() {
-            write_tools(o, request, context);
+        // 上游能搜时一定没有函数声明（`search::settle`）。
+        if let Some(search) = &request.search {
+            o.list("tools", |l| search.write_gemini(l, &mut context.losses));
+        } else if !request.tools.is_empty() {
+            write_tools(o, request);
         }
         o.list("contents", |l| {
             for message in &request.messages {
@@ -353,7 +455,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         (request.parallel == Some(false), Field::Parallel),
         (request.verbosity.is_some(), Field::Verbosity),
         (request.tier.is_some(), Field::Tier),
-        (request.user.is_some(), Field::User),
+        (request.user.is_some() || request.cache_key.is_some(), Field::User),
     ] {
         if dropped {
             context.lose(field);
@@ -361,7 +463,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     }
 }
 
-fn write_tools(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<'_>) {
+fn write_tools(o: &mut Object<'_>, request: &Request<'_>) {
     o.list("tools", |l| {
         l.object(|o| {
             o.list("functionDeclarations", |l| {
@@ -375,25 +477,26 @@ fn write_tools(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<
                         }
                         chat::write_schema(o.key("parametersJsonSchema"), tool);
                     });
-                    if tool.strict {
-                        context.lose(Field::Strict);
-                    }
                 }
             });
         });
     });
-    if let Some(choice) = &request.tool_choice {
+    // 有严格工具时用 VALIDATED 代替 AUTO，让 Gemini 按模式校验参数（同 AxonHub）。
+    let strict = request.tools.iter().any(|t| t.strict);
+    let choice = request.tool_choice.as_ref();
+    if choice.is_some() || strict {
         o.object("toolConfig", |o| {
             o.object("functionCallingConfig", |o| {
                 o.str(
                     "mode",
                     match choice {
-                        Choice::Auto => "AUTO",
-                        Choice::None => "NONE",
-                        Choice::Required | Choice::Tool(_) => "ANY",
+                        None | Some(Choice::Auto) if strict => "VALIDATED",
+                        None | Some(Choice::Auto) => "AUTO",
+                        Some(Choice::None) => "NONE",
+                        Some(Choice::Required | Choice::Tool(_)) => "ANY",
                     },
                 );
-                if let Choice::Tool(name) = choice {
+                if let Some(Choice::Tool(name)) = choice {
                     o.list("allowedFunctionNames", |l| l.str(name));
                 }
             });
@@ -405,7 +508,14 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
     if let Some(limit) = request.max_tokens {
         o.put("maxOutputTokens", limit);
     }
-    for (key, value) in [("temperature", request.temperature), ("topP", request.top_p), ("topK", request.top_k)] {
+    for (key, value) in [
+        ("temperature", request.temperature),
+        ("topP", request.top_p),
+        ("topK", request.top_k),
+        ("seed", request.seed),
+        ("presencePenalty", request.presence_penalty),
+        ("frequencyPenalty", request.frequency_penalty),
+    ] {
         if let Some(raw) = value {
             o.raw(key, raw);
         }
@@ -416,22 +526,31 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
     if let Some(reasoning) = request.reasoning {
         let off = reasoning.off();
         o.object("thinkingConfig", |o| {
-            o.put("includeThoughts", !off);
-            if models::gemini_budget(context.model) {
-                let pro = context.model.contains("pro");
-                let least = if off && !pro { 0 } else { MIN_BUDGET };
+            o.put("includeThoughts", !off && !request.hide_thoughts);
+            if context.gemini_budget() {
+                let forced = context.about.thinks == about::ALWAYS_THINKING || context.model_lower.contains("pro");
+                let least = if off && !forced { 0 } else { MIN_BUDGET };
                 o.put("thinkingBudget", reasoning.budget().clamp(least, MAX_BUDGET));
-                if off && pro {
+                if off && forced {
                     context.lose(Field::Reasoning);
                 }
             } else {
+                // 知道这个型号有哪几档时按原名写；只给了预算或不知道时只分高低。
+                let listed = match reasoning.effort {
+                    _ if !context.exact => None,
+                    _ if off => Some(context.floor).filter(|floor| *floor != Effort::None),
+                    effort => effort,
+                };
                 let low = reasoning.effort().is_some_and(|e| e <= Effort::Low);
-                o.str("thinkingLevel", if low { "low" } else { "high" });
+                let word = listed.map_or(if low { "low" } else { "high" }, |e| context.word(e));
+                o.str("thinkingLevel", context.send(word));
                 if off {
                     context.lose(Field::Reasoning);
                 }
             }
         });
+    } else if request.hide_thoughts {
+        o.object("thinkingConfig", |o| o.put("includeThoughts", false));
     }
     if let Some(format) = &request.format {
         o.str("responseMimeType", "application/json");
@@ -474,6 +593,10 @@ fn stop_text(stop: Stop) -> &'static str {
 #[derive(Default)]
 pub struct Upstream {
     calls: u64,
+    /// 搜索依据里的查询和网页，回答结束时一起给。
+    queries: Vec<String>,
+    found: Vec<(String, String)>,
+    seen: std::collections::HashSet<String>,
 }
 
 impl Upstream {
@@ -484,15 +607,20 @@ impl Upstream {
             flow.seal(seal, false);
             return Ok(());
         }
-        // 签名写在它后面那一块上，盖的是前面的推理。
-        flow.seal(seal, false);
         if let Some(call) = part.get("functionCall") {
             self.calls += 1;
-            flow.call(self.calls, call.str("id").unwrap_or_default(), call.str("name").unwrap_or_default());
+            flow.signed_call(self.calls, call.str("id").unwrap_or_default(), call.str("name").unwrap_or_default(), seal);
             flow.args(self.calls, call.get("args").map_or("{}", |n| n.raw))?;
             flow.call_end(self.calls);
         } else if let Some(text) = part.get("text") {
+            flow.seal_from(Some("text"), seal, false);
             flow.text(text.text().unwrap_or_default());
+        } else if let Some(blob) = part.get("inlineData").or_else(|| part.get("inline_data"))
+            && let Some(data) = blob.str("data")
+            && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type")).filter(|m| m.starts_with("image/"))
+        {
+            flow.seal_from(Some("image"), seal, false);
+            flow.image(&format!("data:{mime};base64,{data}"));
         } else if let Kind::Object(fields) = &part.kind {
             for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
                 flow.losses.add(&format!("candidates[].content.parts[].{kind}"));
@@ -515,14 +643,45 @@ impl Upstream {
         if let Some(usage) = data.get("usageMetadata") {
             flow.usage.merge(usage_of(usage));
         }
+        if data.list("candidates").len() > 1 {
+            flow.losses.add("response.candidates[1..]");
+        }
         let Some(candidate) = data.list("candidates").first() else { return Ok(None) };
         for part in candidate.get("content").map(|c| c.list("parts")).unwrap_or_default() {
             self.part(part, flow)?;
         }
+        // 引用：有 citationMetadata 用它，不然用搜索依据里的网页（同 AxonHub）。它按字节计位置，不带。
+        let sources = candidate.get("citationMetadata").map(|m| [m.list("citationSources"), m.list("citations")]);
+        let grounding = candidate.get("groundingMetadata");
+        let chunks = grounding.map(|g| g.list("groundingChunks")).unwrap_or_default();
+        let web = chunks.iter().filter_map(|c| c.get("web").or_else(|| c.get("retrievedContext")));
+        for source in sources.into_iter().flatten().flatten().chain(web) {
+            if let Some(url) = source.str("uri").filter(|u| !u.is_empty()) {
+                let title = source.str("title").unwrap_or_default().to_owned();
+                flow.cite(Cite { url: url.to_owned(), title, span: None });
+            }
+        }
+        if let Some(g) = grounding {
+            self.queries.extend(g.list("webSearchQueries").iter().filter_map(Node::text).map(str::to_owned));
+        }
+        for web in chunks.iter().filter_map(|c| c.get("web")) {
+            let Some(url) = web.str("uri").filter(|u| u.starts_with("https://") || u.starts_with("http://")) else {
+                continue;
+            };
+            if self.seen.insert(url.to_owned()) {
+                self.found.push((url.to_owned(), web.str("title").filter(|t| !t.is_empty()).unwrap_or(url).to_owned()));
+            }
+        }
+        if let Some(Kind::Object(fields)) = grounding.map(|g| &g.kind) {
+            for (key, _) in fields.0.iter().filter(|(k, _)| !matches!(&**k, "groundingChunks" | "webSearchQueries")) {
+                flow.losses.add(&format!("response.groundingMetadata.{key}"));
+            }
+        }
         match candidate.str("finishReason") {
             None | Some("FINISH_REASON_UNSPECIFIED") => {}
             Some("MAX_TOKENS") => flow.stop(Stop::MaxTokens),
-            Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY") => {
+            Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY" | "LANGUAGE"
+                | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION") => {
                 flow.stop(Stop::Refusal);
             }
             // 模型写坏了工具调用，回复里什么也没有。
@@ -536,8 +695,19 @@ impl Upstream {
 }
 
 impl Reader for Upstream {
+    fn done(&mut self, flow: &mut Flow) {
+        if self.queries.is_empty() && self.found.is_empty() {
+            return;
+        }
+        let id = format!("{}{}", search::OURS, self.calls);
+        let queries = std::mem::take(&mut self.queries);
+        let sources = std::mem::take(&mut self.found);
+        flow.searched(Searched { id, queries, sources, failed: false });
+    }
+
     fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         if let Some(why) = self.chunk(data, flow)? {
+            flow.code_from(data.get("response").unwrap_or(data));
             flow.fail(&why);
         }
         Ok(())
@@ -550,6 +720,7 @@ impl Reader for Upstream {
         if !flow.stopped() {
             return Err(elaina_plugin::said!("no_candidates").to_string());
         }
+        self.done(flow);
         flow.finish();
         Ok(())
     }
@@ -561,17 +732,21 @@ pub struct Client {
     id: String,
     model: String,
     call: Option<(String, String, String)>,
+    cites: Vec<Cite>,
+    searches: Vec<Searched>,
 }
 
 impl Client {
     pub fn new(mut ids: Ids) -> Client {
         let id = ids.next("");
-        Client { ids, id, model: String::new(), call: None }
+        Client { ids, id, model: String::new(), call: None, cites: Vec::new(), searches: Vec::new() }
     }
 
     fn chunk(&self, stop: Option<(Stop, &Usage)>, out: &mut String, part: Option<impl FnOnce(&mut Object<'_>)>) {
         sse(out, "", |o| {
-            write_candidate(o, stop.map(|(s, _)| s), |l| {
+            let cites: &[Cite] = if stop.is_some() { &self.cites } else { &[] };
+            let searches = self.searches.iter().filter(|_| stop.is_some());
+            write_candidate(o, stop.map(|(s, _)| s), cites, searches, |l| {
                 if let Some(part) = part {
                     l.object(part);
                 }
@@ -585,7 +760,7 @@ impl Client {
     }
 }
 
-fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, parts: impl FnOnce(&mut List<'_>)) {
+fn write_candidate<'a>(o: &mut Object<'_>, stop: Option<Stop>, cites: &[Cite], searches: impl Iterator<Item = &'a Searched>, parts: impl FnOnce(&mut List<'_>)) {
     o.list("candidates", |l| {
         l.object(|o| {
             o.object("content", |o| {
@@ -595,6 +770,33 @@ fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, parts: impl FnOnce(&m
             if let Some(stop) = stop {
                 o.str("finishReason", stop_text(stop));
             }
+            let searches: Vec<_> = searches.filter(|s| !s.failed).collect();
+            if !cites.is_empty() || !searches.is_empty() {
+                o.object("groundingMetadata", |o| {
+                    if !searches.is_empty() {
+                        o.list("webSearchQueries", |l| {
+                            for query in searches.iter().flat_map(|s| &s.queries) {
+                                l.str(query);
+                            }
+                        });
+                    }
+                    o.list("groundingChunks", |l| {
+                        let mut seen = std::collections::HashSet::new();
+                        let sources = searches.iter().flat_map(|s| &s.sources).map(|(url, title)| (url, title));
+                        for (url, title) in cites.iter().map(|c| (&c.url, &c.title)).chain(sources) {
+                            if !seen.insert(url) {
+                                continue;
+                            }
+                            l.object(|o| {
+                                o.object("web", |o| {
+                                    o.str("uri", url);
+                                    o.str("title", title);
+                                });
+                            });
+                        }
+                    });
+                });
+            }
             o.put("index", 0);
         });
     });
@@ -603,6 +805,13 @@ fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, parts: impl FnOnce(&m
 fn write_thought(o: &mut Object<'_>, text: &str) {
     o.str("text", text);
     o.put("thought", true);
+}
+
+fn write_image(o: &mut Object<'_>, mime: &str, data: &str) {
+    o.object("inlineData", |o| {
+        o.str("mimeType", mime);
+        o.str("data", data);
+    });
 }
 
 fn write_call(o: &mut Object<'_>, id: &str, name: &str, args: &str) {
@@ -620,6 +829,20 @@ impl Write for Client {
 
     fn text(&mut self, text: &str, out: &mut String) {
         self.chunk(None, out, Some(|o: &mut Object<'_>| o.str("text", text)));
+    }
+
+    fn image(&mut self, url: &str, out: &mut String) {
+        if let Some((mime, data)) = data_url(url) {
+            self.chunk(None, out, Some(|o: &mut Object<'_>| write_image(o, mime, data)));
+        }
+    }
+
+    fn searched(&mut self, found: &Searched, _out: &mut String) {
+        self.searches.push(found.clone());
+    }
+
+    fn cite(&mut self, cite: &Cite, _out: &mut String) {
+        self.cites.push(cite.clone());
     }
 
     fn thinking(&mut self, text: &str, out: &mut String) {
@@ -650,17 +873,23 @@ impl Write for Client {
         self.chunk(Some((stop, usage)), out, None::<fn(&mut Object<'_>)>);
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        error(message, out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        error(message, code, out);
     }
 }
 
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     sse(out, "", |o| {
         o.object("error", |o| {
-            o.put("code", 502);
+            let status = status_of_code(code);
+            o.put("code", status);
             o.str("message", message);
-            o.str("status", "INTERNAL");
+            o.str("status", match status {
+                429 => "RESOURCE_EXHAUSTED",
+                400 => "INVALID_ARGUMENT",
+                503 => "UNAVAILABLE",
+                _ => "INTERNAL",
+            });
         });
     });
 }
@@ -668,10 +897,20 @@ pub fn error(message: &str, out: &mut String) {
 /// 写给 Gemini 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     json::object(out, |o| {
-        write_candidate(o, Some(answer.stop), |l| {
+        let searches = answer.pieces.iter().filter_map(|p| match p {
+            Piece::Search(found) => Some(found),
+            _ => None,
+        });
+        write_candidate(o, Some(answer.stop), &answer.cites, searches, |l| {
             for piece in &answer.pieces {
                 match piece {
-                    Piece::Text(text) => l.object(|o| o.str("text", text)),
+                    Piece::Text(text, _) => l.object(|o| o.str("text", text)),
+                    Piece::Image(url) => {
+                        if let Some((mime, data)) = data_url(url) {
+                            l.object(|o| write_image(o, mime, data));
+                        }
+                    }
+                    Piece::Search(_) => {}
                     Piece::Thinking { text, .. } if text.is_empty() => {}
                     Piece::Thinking { text, .. } => l.object(|o| write_thought(o, text)),
                     Piece::Call { id, name, args, .. } => l.object(|o| write_call(o, id, name, args)),

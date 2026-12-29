@@ -7,16 +7,17 @@ import * as T from "../../text";
 import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone } from "../../ui";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
-import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
+import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, sharingSite, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
 import { FacesDialog } from "./Faces";
 import { redetect, redetectable } from "./List";
 import { Setup } from "./Setup";
+import { Spend } from "./Spend";
 import { busy, save, today } from "./state";
 import { keyOf, runOf, test, testable, testing, VERDICT } from "./test";
 
 const narrow = () => windowSize().width < 760;
 /** 4.40s 拆成数字和小字的单位。 */
-const split = (text: string) => { const [, value = text, unit = ""] = /^([\d.]+)(\D+)$/.exec(text) ?? []; return { value, unit }; };
+export const split = (text: string) => { const [, value = text, unit = ""] = /^([\d.]+)(\D+)$/.exec(text) ?? []; return { value, unit }; };
 
 function numbers(channel: Channel): StatItem[] {
   const mine = { channel: String(channel.id), range: "today" };
@@ -41,7 +42,7 @@ function numbers(channel: Channel): StatItem[] {
       const tone = windowTone(one.used);
       return [{ key: label, label: windowName(label), icon: "quota", value: (one.used / 10).toFixed(0), unit: "%", tone, tip: one.tip, note: <><View class="flex-1"><Level value={one.used / 1000} tone={tone} /></View><If when={one.reset > Date.now()}><Mini icon="refresh" text={T.brief(one.reset - Date.now())} tip={t("channels.resets", { when: T.until(one.reset) })} /></If></> }];
     }),
-    ...pursesOf(channel.accounts).slice(0, 2).map((one): StatItem => {
+    ...pursesOf(sharingSite(channel.id) === undefined ? channel.accounts : []).slice(0, 2).map((one): StatItem => {
       const checked = Math.max(0, ...channel.accounts.map((account) => account.balance?.checked_ms ?? 0));
       return { key: one.currency, label: t("common.balance"), icon: "balance", sign: SIGN[one.currency] ?? `${one.currency} `, value: T.cash(one.left), tone: one.low ? "yellow" : undefined, note: checked ? <Mini icon="time" text={T.brief(Date.now() - checked)} tip={t("channels.checked_at", { ago: T.ago(checked) })} /> : undefined };
     }),
@@ -115,9 +116,9 @@ function Models(props: { channel: Channel }) {
   const put = (next: Record<string, string>, text: string) => save([{ channel: props.channel.id, name: "aliases", value: next }], text);
   const add = async () => {
     if (!from().trim() || !to().trim()) return;
-    if (await put({ ...props.channel.aliases, [from().trim()]: to().trim() }, t("channels.alias_added"))) { from.set(""); to.set(""); adding.set(false); }
+    if (await put({ ...props.channel.aliases, [from().trim()]: to().trim() }, t("channels.alias_added", { name: from().trim() }))) { from.set(""); to.set(""); adding.set(false); }
   };
-  const drop = (name: string) => void put(Object.fromEntries(Object.entries(props.channel.aliases).filter(([one]) => one !== name)), t("channels.alias_removed"));
+  const drop = (name: string) => void put(Object.fromEntries(Object.entries(props.channel.aliases).filter(([one]) => one !== name)), t("channels.alias_removed", { name }));
   return (
     <Card title={t("channels.models_title", { n: models().length })} icon="models" actions={
       <>
@@ -174,6 +175,7 @@ export function Detail(props: { channel: Channel }) {
       <Page class="pb-20">
         <Stats columns={narrow() ? 2 : windowSize().width < 1180 ? 4 : items().length} items={items()}><Facts channel={props.channel} /></Stats>
         <Accounts channel={props.channel} />
+        <If when={props.channel.spend}><Spend channel={props.channel} /></If>
         <Models channel={props.channel} />
         <Setup channel={props.channel} />
       </Page>

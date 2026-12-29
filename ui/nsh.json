@@ -26,6 +26,7 @@
     "process": {
       "env": [
         "ELAINAHUB_AT",
+        "ELAINAHUB_LANG",
         "ELAINAHUB_TICKET",
         "ELAINAHUB_URL"
       ]

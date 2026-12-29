@@ -4,13 +4,15 @@
 //! `elaina:厂商:["原文","签名"]`，整段是密文时只有一项。从不编造签名。
 //! 标记的做法来自 pansy `proto/mod.rs:134-201`（MIT，提交 2c32011），封装的做法来自
 //! Switchyard `switchyard-translation/src/codecs/responses/mod.rs:85-103`（Apache-2.0，提交 718e0ef）。
+use std::collections::HashMap;
 use std::ops::Range;
 
 use elaina_plugin::protocol;
 
 use crate::gemini::NO_SIGNATURE;
-use crate::ir::{Losses, Seal, Text, Thinking};
+use crate::ir::{Losses, Part, Request, Seal, Text, Thinking};
 use crate::json::{self, Kind, Node};
+use crate::search;
 
 pub const TAG: &str = "elaina:";
 
@@ -21,6 +23,55 @@ pub fn vendor_of(protocol: u8) -> &'static str {
         protocol::RESPONSES => "openai",
         protocol::GEMINI => "gemini",
         _ => "chat",
+    }
+}
+
+/// 跨协议的签名按来源和目标类型拆开。调用按本轮编号绑定，正文标记只认紧跟的同类块。
+/// 时间和空间 O(签名和编号总长 + 块数)。
+pub fn bind(request: &mut Request<'_>, losses: &mut Losses) {
+    for message in &mut request.messages {
+        let mut seals = HashMap::new();
+        let mut pending: Option<(bool, Seal<'_>)> = None;
+        message.parts.retain_mut(|part| {
+            if let Some((image, seal)) = pending.take() {
+                match part {
+                    Part::Text(block) if !image => block.seal = Some(seal),
+                    Part::Media(media) if image => media.seal = Some(seal),
+                    _ => losses.add("thoughtSignature"),
+                }
+            }
+            let Part::Thinking(Thinking { seal: Some(s), .. }) = part else { return true };
+            if let Some((kind @ ("text" | "image"), vendor)) = s.vendor.split_once('@') {
+                pending = Some((kind == "image", Seal {
+                    vendor: vendor.to_owned().into(), value: std::mem::take(&mut s.value), redacted: false,
+                }));
+                return false;
+            }
+            let Some(vendor) = s.vendor.strip_prefix("call@") else { return true };
+            let pair = s.value.split_once(':').and_then(|(len, rest)| rest.split_at_checked(len.parse().ok()?));
+            if let Some((id, value)) = pair.filter(|(id, value)| !id.is_empty() && !value.is_empty()) {
+                seals.insert(id.to_owned(), Seal {
+                    vendor: vendor.to_owned().into(), value: value.to_owned().into(), redacted: false,
+                });
+            } else {
+                losses.add("tool_calls[].thought_signature");
+            }
+            false
+        });
+        if pending.is_some() {
+            losses.add("thoughtSignature");
+        }
+        if seals.is_empty() {
+            continue;
+        }
+        for part in &mut message.parts {
+            if let Part::Call(call) = part && call.seal.is_none() {
+                call.seal = seals.remove(call.id.as_ref());
+            }
+        }
+        if !seals.is_empty() {
+            losses.add("tool_calls[].thought_signature");
+        }
     }
 }
 
@@ -81,10 +132,15 @@ impl Thinking<'_> {
     }
 }
 
-/// 工具调用编号里 Anthropic 不收的字符换成下划线。
+/// 工具调用编号里 Anthropic 不收的字符换成下划线，末尾加哈希：只换字符的话 `a.b` 和 `a:b` 会撞名。
+/// 时间、额外空间 O(编号长度)，合法编号直接借用。
 pub fn plain_id(id: &str) -> Text<'_> {
     let fine = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    if id.chars().all(fine) { id.into() } else { id.replace(|c| !fine(c), "_").into() }
+    if !id.is_empty() && id.chars().all(fine) {
+        return id.into();
+    }
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{}_{hash:016x}", id.replace(|c| !fine(c), "_")).into()
 }
 
 /// 同协议直通前的清洗：本厂的签名去掉标记，别家的连推理一起去掉。其余字节不动。
@@ -183,6 +239,14 @@ fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
 }
 
 fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
+    if item.str("type") == Some("web_search_call") && item.str("id").is_some_and(|id| id.starts_with("ws_elaina:")) {
+        let mut text = String::new();
+        json::object(&mut text, |o| {
+            o.str("role", "assistant");
+            o.str("content", &search::call_history(item.get("action")));
+        });
+        return Cleaned::Changed(text);
+    }
     if item.str("type") != Some("reasoning") {
         return Cleaned::Same;
     }
@@ -235,6 +299,7 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
 
 /// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。
 fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
+    let anthropic = vendor == "anthropic";
     let Some(content) = item.get("content") else { return Cleaned::Same };
     let Kind::List(blocks) = &content.kind else { return Cleaned::Same };
     let (mut changed, mut lost, mut thinks, mut tools) = (false, false, false, false);
@@ -250,6 +315,28 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
                     renumbered(block, "id")
                 }
                 "tool_result" => renumbered(block, "tool_use_id"),
+                // 从别家换回来时，我们造的搜索块没有 `encrypted_content`，原样发给 Anthropic 会被拒。
+                "server_tool_use" | "web_search_tool_result" if ours(block) || !anthropic
+                    && (block.str("name") == Some("web_search") || block.str("type") == Some("web_search_tool_result")) => {
+                    let words = search::history(block).unwrap_or_else(|| "[Web search unavailable]".to_owned());
+                    let mut new = String::new();
+                    json::object(&mut new, |o| {
+                        o.str("type", "text");
+                        o.str("text", &words);
+                    });
+                    Cleaned::Changed(new)
+                }
+                "text" if block.list("citations").iter().any(|c| {
+                    c.str("type") == Some("web_search_result_location")
+                        && (!anthropic || c.str("encrypted_index").is_none())
+                }) => {
+                    let mut new = String::new();
+                    json::object(&mut new, |o| {
+                        o.str("type", "text");
+                        o.str("text", block.str("text").unwrap_or_default());
+                    });
+                    Cleaned::Changed(new)
+                }
                 kind => {
                     thinks |= kind == "redacted_thinking";
                     Cleaned::Same
@@ -277,6 +364,10 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
         "[]" => Cleaned::Dropped,
         _ => Cleaned::Changed(replaced(item.raw, content.raw, &text)),
     }
+}
+
+fn ours(block: &Node<'_>) -> bool {
+    block.str("id").or_else(|| block.str("tool_use_id")).is_some_and(|id| id.starts_with(search::OURS))
 }
 
 fn renumbered(block: &Node<'_>, key: &str) -> Cleaned {

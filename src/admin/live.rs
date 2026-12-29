@@ -98,6 +98,10 @@ impl Flights {
         lock(&self.0).remove(&id);
     }
 
+    pub(crate) fn any(&self) -> bool {
+        !lock(&self.0).is_empty()
+    }
+
     fn all(&self) -> Vec<Arc<Flight>> {
         lock(&self.0).values().cloned().collect()
     }
@@ -182,7 +186,7 @@ impl Feed {
 /// `phone` 是请求用的手机口令，电脑上的页面是 None。
 pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
     let config = app.config();
-    let version = env!("CARGO_PKG_VERSION");
+    let version = env!("ELAINA_VERSION");
     let hello = frame("hello", &json!({ "revision": config.revision, "language": config.language, "version": version }));
     // 新打开的页面先拿到全部在途。
     let flying = app.flights.all();

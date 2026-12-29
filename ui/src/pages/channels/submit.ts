@@ -3,7 +3,7 @@ import { signal } from "nsh";
 import { list } from "../../text";
 import { toast } from "../../ui";
 import { common, editsOf, problem, type Setting, type Target } from "./settings";
-import { type Edit, save } from "./state";
+import { type Edit, save, tally } from "./state";
 
 /** 表单把改动交到这里，怎么存由它定。 */
 export interface Changes {
@@ -15,11 +15,11 @@ export interface Changes {
   drop: (name: string) => void;
 }
 
-/** 这些改动动到几个渠道、几个账号。O(改动数)。 */
+/** 这些改动动到几个渠道、几个分组、几个账号。O(改动数)。 */
 export function counted(edits: Edit[]) {
-  const channels = new Set(edits.filter((one) => one.account === undefined).map((one) => one.channel)).size;
+  const channels = new Set(edits.filter((one) => one.account === undefined).map((one) => one.channel));
   const accounts = new Set(edits.flatMap((one) => one.account ?? [])).size;
-  return list([channels ? t("channels.channels_n", { n: channels }) : "", accounts ? t("channels.accounts_n", { n: accounts }) : ""].filter(Boolean));
+  return list([tally([...channels]), accounts ? t("channels.accounts_n", { n: accounts }) : ""].filter(Boolean));
 }
 
 /** 改完就存。 */
@@ -34,7 +34,7 @@ export function live<T>(settings: Setting<T>[], targets: () => Target<T>[]): Cha
       const bad = problem(setting, value);
       if (bad) return toast({ text: bad, tone: "red" });
       const edits = editsOf(setting, targets(), value);
-      if (edits.length) void save(edits, t("channels.setting_saved", { name: setting.label() }));
+      if (edits.length) void save(edits, t(typeof value === "boolean" ? (value ? "channels.enabled_name" : "channels.disabled_name") : "channels.setting_saved", { name: setting.label() }));
     },
   };
 }

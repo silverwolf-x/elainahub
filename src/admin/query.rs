@@ -230,16 +230,17 @@ fn rows(db: &Db, sql: &str, args: &[Cell<'_>], names: &[String]) -> Result<Vec<V
     Ok(all)
 }
 
-/// 小时汇总，默认最近 7 天。`from_ms` 指定从什么时候起，按整点算。不含网关自己发的，`own=1` 只看它们。
+/// 小时汇总，默认最近 7 天。`from_ms` 指定从什么时候起，按整点算；`by=minute` 最多往前一小时。不含网关自己发的，`own=1` 只看它们。
 pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
     let by = query.text("by").unwrap_or("hour");
     let by: UsageBy = serde_json::from_value(by.into())
-        .map_err(|_| choice("by", &["hour", "model", "hour_model", "upstream", "account", "key", "protocol"]))?;
+        .map_err(|_| choice("by", &["minute", "hour", "day", "model", "hour_model", "upstream", "account", "key", "protocol"]))?;
     let from = match query.number("from_ms")? {
         Some(from) => from,
         None => now_ms() - 7 * 24 * HOUR_MS,
     };
+    let from = if by == UsageBy::Minute { from.max(now_ms() - HOUR_MS) } else { from };
     // 不含 `to_ms`。汇总按小时存，所以取它前一毫秒所在的那一小时为止。
     let to = query.number::<i64>("to_ms")?.map_or_else(now_ms, |to| to.saturating_sub(1));
     let own = query.flag("own")? == Some(true);
@@ -250,7 +251,12 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
         Some(official) => official.to_string(),
         None => key,
     };
-    Ok(json!({ "items": app.store.usage(by, (from, to), own, &rename, priced(app))? }))
+    let items = app.store.usage(by, (from, to), own, &rename, priced(app))?;
+    // 只有托盘面板按天取。
+    if by == UsageBy::Day {
+        app.panel_served();
+    }
+    Ok(json!({ "items": items }))
 }
 
 /// 同一段时间里各渠道、账号、模型的表现，按尝试统计。`window` 是小时数，默认 24。

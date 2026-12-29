@@ -29,13 +29,15 @@ use aws_lc_rs::digest;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Uri};
-use tokio::net::TcpListener;
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::{TcpListener, lookup_host};
 use tokio::sync::{Notify, watch};
 use tokio::task::{JoinSet, block_in_place};
 
 use crate::accounts::Pool;
 use crate::accounts::oauth::Logins;
 use crate::channels::names;
+use crate::channels::sites::Looked;
 use crate::config::{Channel, ClientConfig, Config, ConfigFile, Draft, EditError, Prepared};
 use crate::forward::upstream::{HttpClient, Upstreams, dead_proxy, explain, first_proxy};
 use crate::notice::{Finder, Live, Notices, Trouble};
@@ -142,6 +144,12 @@ pub(crate) struct App {
     checks: Mutex<BTreeMap<u32, types::Check>>,
     /// 正在整站导入，同时只许一个。
     importing: Mutex<Option<types::Importing>>,
+    /// 刚列过密钥的站点会话，只留最近一个。
+    looked: Mutex<Option<Looked>>,
+    /// 每个站点上次读到分组和倍率的时间，Unix 毫秒。只在内存里。
+    synced: Mutex<BTreeMap<u32, i64>>,
+    /// 按站点记的余额。
+    wallets: Mutex<BTreeMap<u32, admin::Wallet>>,
     /// 预热过几轮。
     warmed: AtomicU64,
     pub(crate) admin_token: String,
@@ -151,6 +159,8 @@ pub(crate) struct App {
     tickets: Mutex<Vec<(String, Instant)>>,
     /// 登录页上次让这台电脑打开浏览器的时间。
     opened: Mutex<Option<Instant>>,
+    /// 正在打开的面板：口令、点图标的时间、换口令时已经过了多少毫秒。
+    opening: Mutex<Option<(String, Instant, Option<u128>)>>,
     /// 实际监听的地址。端口被占时和配置里的不同。
     pub(crate) addr: SocketAddr,
 }
@@ -162,6 +172,20 @@ impl App {
 
     pub(crate) fn importing(&self) -> MutexGuard<'_, Option<types::Importing>> {
         self.importing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn synced(&self) -> MutexGuard<'_, BTreeMap<u32, i64>> {
+        self.synced.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn wallets(&self) -> MutexGuard<'_, BTreeMap<u32, admin::Wallet>> {
+        self.wallets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn looked(&self) -> MutexGuard<'_, Option<Looked>> {
+        let mut last = self.looked.lock().unwrap_or_else(PoisonError::into_inner);
+        last.take_if(|looked| looked.at.elapsed() >= LOOKED_LIFE);
+        last
     }
 
     fn tickets(&self) -> MutexGuard<'_, Vec<(String, Instant)>> {
@@ -185,7 +209,25 @@ impl App {
         let mut all = self.tickets();
         let at = all.iter().position(|(one, _)| sha256(one) == sha256(ticket))?;
         all.swap_remove(at);
+        if let Some((mine, clicked, redeemed)) = self.opening().as_mut()
+            && mine.as_str() == ticket
+        {
+            *redeemed = Some(clicked.elapsed().as_millis());
+        }
         Some(&self.admin_token)
+    }
+
+    fn opening(&self) -> MutexGuard<'_, Option<(String, Instant, Option<u128>)>> {
+        self.opening.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 面板第一次拿到数据时记一行。第一帧在换口令之前画出。级别用 warn，低于它的不进日志。
+    pub(crate) fn panel_served(&self) {
+        let done = self.opening().take_if(|(_, _, redeemed)| redeemed.is_some());
+        if let Some((_, clicked, Some(redeemed))) = done {
+            let data = clicked.elapsed().as_millis();
+            log::warn!("打开面板：点击到换口令 {redeemed} 毫秒（进程启动和界面初始化），到取到数据 {data} 毫秒");
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
@@ -207,7 +249,7 @@ impl App {
         revision: Option<u64>,
         change: impl FnOnce(&mut Draft) -> Result<T, EditError>,
     ) -> Result<T, EditError> {
-        // 落盘要几毫秒。工作线程只有一个，让出来，别卡住正在转发的流。
+        // 落盘期间让 Tokio 调度其他请求。
         block_in_place(|| {
             let mut file = self.file();
             self.catch_up(&mut file)?;
@@ -235,8 +277,8 @@ impl App {
         })
     }
 
-    /// 撤销删除：从最近一份还有它们的备份里放回渠道，有 `owner` 时是那个渠道的账号。
-    pub(crate) fn put_back(&self, owner: Option<u32>, ids: &BTreeSet<u32>) -> Result<(), EditError> {
+    /// 撤销删除：从最近一份还有它们的备份里放回渠道，有 `owner` 时是那个渠道的账号；`site` 是一起删掉的站点。
+    pub(crate) fn put_back(&self, owner: Option<u32>, ids: &BTreeSet<u32>, site: Option<u32>) -> Result<(), EditError> {
         let (backups, dropped) = block_in_place(|| {
             let file = self.file();
             let all = file.backups().map_err(|e| {
@@ -247,7 +289,7 @@ impl App {
         })?;
         self.update(None, |draft| {
             for text in &backups {
-                if draft.put_back((owner, ids), text, &dropped)? {
+                if draft.put_back((owner, ids), site, text, &dropped)? {
                     return Ok(());
                 }
             }
@@ -277,7 +319,7 @@ impl App {
         self.pool.sync(&next.config.channels, &next.config.proxy);
         let models = plugins.models();
         let build = |config: &Config, models: &[names::Model]| {
-            let index = names::Names::new(models, &config.names)?;
+            let index = names::Names::new(models, &config.names, config.auto_enable_models)?;
             Routes::build(config, &self.pool, index)
         };
         let routes = build(&next.config, &models).map_err(EditError::invalid);
@@ -304,7 +346,7 @@ impl App {
             // 拿着它，就不会和改配置的人互相覆盖。
             let _file = self.file();
             let now = self.snapshot();
-            let index = names::Names::new(&now.plugins.models(), &now.config.names).map_err(|say| say.text(&now.config.language))?;
+            let index = names::Names::new(&now.plugins.models(), &now.config.names, now.config.auto_enable_models).map_err(|say| say.text(&now.config.language))?;
             let routes = Routes::build(&now.config, &self.pool, index).map_err(|say| say.text(&now.config.language))?;
             let next = Snapshot::new(now.config.clone(), routes, now.plugins.clone(), &self.secrets);
             *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
@@ -423,9 +465,32 @@ fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, Said> {
     }
 }
 
+fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_nonblocking(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    // Winsock 的 SOMAXCONN_HINT(4096) 是负数，Tokio 的 listen(u32) 无法传递。
+    socket.listen(if cfg!(windows) { -4096 } else { 4096 })?;
+    TcpListener::from_std(socket.into())
+}
+
+/// 逐个尝试解析出的地址。时间 O(地址数)，除解析结果外空间 O(1)。
+async fn bind_wanted(wanted: &str) -> std::io::Result<TcpListener> {
+    let mut last = None;
+    for addr in lookup_host(wanted).await? {
+        match bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "could not resolve to any address")))
+}
+
 /// 端口被占也要打开：先试后面 20 个，再让系统挑。
 async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, Said> {
-    let taken = match TcpListener::bind(wanted).await {
+    let taken = match bind_wanted(wanted).await {
         Ok(listener) => return Ok(listener),
         Err(e) => e,
     };
@@ -433,7 +498,13 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, Said> {
     let (ip, port) = wanted.parse::<SocketAddr>().map_or((local, 0), |a| (a.ip(), a.port()));
     let near = (1..=20).filter_map(|n| port.checked_add(n)).filter(|_| port != 0).map(|port| (ip, port));
     for at in near.chain([(ip, 0), (local, 0)]) {
-        let Ok(listener) = TcpListener::bind(at).await else { continue };
+        let listener = match bind(at.into()) {
+            Ok(listener) => listener,
+            Err(e) => {
+                log::warn!("备用监听地址 {} 不可用：{e}", SocketAddr::from(at));
+                continue;
+            }
+        };
         let used = listener.local_addr().map_err(|e| Said::new("error.start.listen_addr").with("detail", e.to_string()))?;
         notices.raise(
             "error",
@@ -450,6 +521,8 @@ async fn listen(wanted: &str, notices: &Notices) -> Result<TcpListener, Said> {
 
 /// 浏览器冷启动也够用，抄走的地址很快失效。
 const TICKET_LIFE: Duration = Duration::from_secs(60);
+/// 列完密钥后，会话最多留这么久等导入。
+const LOOKED_LIFE: Duration = Duration::from_secs(600);
 
 pub struct Gateway {
     runtime: tokio::runtime::Runtime,
@@ -471,9 +544,7 @@ impl Gateway {
         let secrets = Arc::new(Secrets::open(&data_dir, notices.clone())?);
         let file = ConfigFile::open(&data_dir, secrets.clone(), notices.clone())?;
         let mut config = file.now.clone();
-        // 转发几乎只等网络。单线程省掉跨线程唤醒，实测比两个线程快。
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| Said::new("error.start.runtime").with("detail", e.to_string()))?;
@@ -504,7 +575,7 @@ impl Gateway {
         let plugins = Plugins::load(&data_dir, &config.features);
         plugins.attach(secrets.clone());
         let models = plugins.models();
-        let index = names::Names::new(&models, &config.names);
+        let index = names::Names::new(&models, &config.names, config.auto_enable_models);
         let routes = match index.and_then(|index| Routes::build(&config, &pool, index)) {
             Ok(routes) => routes,
             Err(e) => {
@@ -535,11 +606,15 @@ impl Gateway {
             changed: Notify::new(),
             checks: Mutex::default(),
             importing: Mutex::default(),
+            looked: Mutex::default(),
+            synced: Mutex::default(),
+            wallets: Mutex::default(),
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),
-            tickets: Mutex::default(),
+            tickets: Mutex::new(update::handed().map(|ticket| (ticket, Instant::now())).into_iter().collect()),
             opened: Mutex::default(),
+            opening: Mutex::default(),
             addr,
         });
         let (stop, stopped) = watch::channel(false);
@@ -573,6 +648,16 @@ impl Gateway {
         let ticket = config::random_hex(16)?;
         self.app.tickets().push((ticket.clone(), Instant::now()));
         Ok(ticket)
+    }
+
+    /// 界面语言。
+    pub fn language(&self) -> String {
+        self.app.config().language.clone()
+    }
+
+    /// 点图标开面板时记下时间，用来量打开用了多久。
+    pub fn panel_opening(&self, ticket: &str, clicked: std::time::Instant) {
+        *self.app.opening() = Some((ticket.to_owned(), clicked, None));
     }
 
     /// 在浏览器里打开管理页的地址，口令用一次就作废。`page` 是地址里 `#/` 后面那段，空的是首页。

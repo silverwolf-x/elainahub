@@ -29,7 +29,7 @@ use crate::accounts::client_login::Login;
 use crate::admin::webui::Site;
 use crate::config::Role;
 use crate::forward::proxy::{Call, Engine};
-use crate::forward::relay::Relay;
+use crate::forward::relay::{KEEPALIVE, Relay};
 use crate::said::Said;
 use crate::store::next_id;
 use crate::types::{Protocol, ReqFacts, RequestState};
@@ -39,13 +39,25 @@ use crate::{accounts::client_login, admin, forward::proxy, store::redact};
 const ANTHROPIC_BETA: &str = "anthropic-beta";
 const HOST_REFUSED: &str = "error.host_refused";
 
+/// 只有排队提前提交的流持有未完成的转发。丢弃正文会一起取消它。
+pub(crate) struct Waiting {
+    task: Pin<Box<dyn Future<Output = Body> + Send>>,
+    ping: Bytes,
+    next: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
 pub(crate) enum Body {
+    Waiting(Box<Waiting>),
     Full(Full<Bytes>),
     Proxied(Box<Relay>),
     Live(admin::live::Feed),
 }
 
 impl Body {
+    pub(crate) fn waiting(ping: Bytes, task: impl Future<Output = Body> + Send + 'static) -> Self {
+        Self::Waiting(Box::new(Waiting { task: Box::pin(task), ping, next: None }))
+    }
+
     pub(crate) fn empty() -> Body {
         Body::Full(Full::default())
     }
@@ -56,7 +68,23 @@ impl HttpBody for Body {
     type Error = io::Error;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
-        match self.get_mut() {
+        let body = self.get_mut();
+        match body {
+            Body::Waiting(wait) => {
+                if let Some(next) = &mut wait.next {
+                    if let Poll::Ready(ready) = wait.task.as_mut().poll(cx) {
+                        *body = ready;
+                        return Pin::new(body).poll_frame(cx);
+                    }
+                    if next.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    next.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE);
+                } else {
+                    wait.next = Some(Box::pin(tokio::time::sleep(KEEPALIVE)));
+                }
+                Poll::Ready(Some(Ok(Frame::data(wait.ping.clone()))))
+            }
             Body::Full(full) => Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {}))),
             Body::Proxied(relay) => relay.poll_frame(cx),
             Body::Live(feed) => feed.poll(cx).map(|chunk| chunk.map(|bytes| Ok(Frame::data(bytes)))),
@@ -67,7 +95,7 @@ impl HttpBody for Body {
         match self {
             Body::Full(full) => full.is_end_stream(),
             Body::Proxied(relay) => relay.is_end_stream(),
-            Body::Live(_) => false,
+            Body::Waiting(_) | Body::Live(_) => false,
         }
     }
 
@@ -75,7 +103,7 @@ impl HttpBody for Body {
         match self {
             Body::Full(full) => full.size_hint(),
             Body::Proxied(relay) => relay.size_hint(),
-            Body::Live(_) => SizeHint::default(),
+            Body::Waiting(_) | Body::Live(_) => SizeHint::default(),
         }
     }
 }
@@ -93,6 +121,11 @@ pub(crate) fn json_reply(status: StatusCode, value: &Value) -> Response<Body> {
 
 /// 推理接口上由网关自己产生的错误，用客户端那种协议的形状。
 pub(crate) fn error_reply(protocol: Protocol, status: StatusCode, message: &str) -> Response<Body> {
+    coded_reply(protocol, status, message, None)
+}
+
+/// 同上，带上上游给的错误码。只有 OpenAI 的两种形状有 `code`。
+pub(crate) fn coded_reply(protocol: Protocol, status: StatusCode, message: &str, code: Option<String>) -> Response<Body> {
     let kind = match status.as_u16() {
         401 => "authentication_error",
         403 => "permission_error",
@@ -106,7 +139,7 @@ pub(crate) fn error_reply(protocol: Protocol, status: StatusCode, message: &str)
     let value = match protocol {
         Protocol::Messages => json!({"type": "error", "error": {"type": kind, "message": message}}),
         Protocol::Chat | Protocol::Responses => {
-            json!({"error": {"message": message, "type": kind, "param": null, "code": null}})
+            json!({"error": {"message": message, "type": kind, "param": null, "code": code}})
         }
         Protocol::Gemini => {
             let name = match status.as_u16() {
@@ -304,7 +337,7 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
     req.models.retain(|name| client.allows(name));
     match (official, snapshot.plugins.request(&mut req, &|_| true)) {
         (Some(official), plugin) if plugin.as_ref().is_none_or(|reply| reply.status == 200) => official
-            .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name))
+            .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name) && !snapshot.routes.is_off(name))
             .unwrap_or_else(|why| error_reply(Protocol::Responses, StatusCode::INTERNAL_SERVER_ERROR, &why.text(&snapshot.config.language))),
         (_, Some(plugin)) => plugin_reply(plugin),
         (_, None) => json_reply(StatusCode::OK, &model_list(&req.models)),
@@ -385,7 +418,7 @@ async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, lo
 
 pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: watch::Receiver<bool>) {
     let site = Arc::new(Site::load(&app.notices));
-    let engine = Arc::new(Engine::new(app));
+    let engine = Arc::new(Engine::new(app, stopped.clone()));
     let (alive, mut drained) = mpsc::channel::<()>(1);
     let mut failing = false;
     loop {

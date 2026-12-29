@@ -295,8 +295,13 @@ impl App {
     }
 
     fn open_panel(&self) -> Result<(), Said> {
-        let (url, ticket) = match self.gateway.borrow().as_ref() {
-            Some(gateway) => (gateway.address(), gateway.ticket()?),
+        let clicked = Instant::now();
+        let (url, ticket, language) = match self.gateway.borrow().as_ref() {
+            Some(gateway) => {
+                let ticket = gateway.ticket()?;
+                gateway.panel_opening(&ticket, clicked);
+                (gateway.address(), ticket, gateway.language())
+            }
             None => return Ok(()),
         };
         let exe = std::env::current_exe().map_err(|e| Said::new("config.exe_path").with("detail", e.to_string()))?;
@@ -308,6 +313,7 @@ impl App {
         // 口令只能用一次，一分钟作废。命令行别的程序看得到，所以放环境变量。
         let mut child = Command::new(&exe)
             .env("ELAINAHUB_URL", url)
+            .env("ELAINAHUB_LANG", language)
             .env("ELAINAHUB_TICKET", ticket)
             .env("ELAINAHUB_AT", format!("{x},{y}"))
             .spawn()

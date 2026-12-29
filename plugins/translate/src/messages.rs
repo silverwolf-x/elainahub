@@ -1,22 +1,29 @@
 //! Anthropic Messages，Claude Code 用的协议。
 //! 移植自 pansy `proto/anthropic.rs`（MIT，提交 2c32011）。补了缓存断点、结构化输出、文件和丢失报告；
 //! 新款 Claude 改用 adaptive 推理。
-use elaina_plugin::protocol;
+use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Searched, Writer as Write};
 use crate::ir::{
+    status_of_code,
     Block, Call, Choice, Effort, Field, Format, Mark, Media, Part, Reasoning, Request, Role, Seal, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, push,
 };
 use crate::json::{self, Kind, List, Node, Object, sse};
 use crate::names::Name;
-use crate::{Context, cache_marks, custom_tools, models, signature};
+use crate::search::{self, Search};
+use crate::{Context, cache_marks, chat, custom_tools, models, signature};
 
 /// Claude Code 放在 system 开头的计费标记，每个请求都变，会让别家的前缀缓存失效。
 const BILLING: &str = "x-anthropic-billing-header:";
-/// 推理预算之外，至少给回答留这么多 token。
+/// 需要调整预算时，尽量给回答留这么多 token。
 const ANSWER: u64 = 4096;
+const MIN_BUDGET: u64 = 1024;
+
+fn billing(text: &str) -> bool {
+    text.trim_start().get(..BILLING.len()).is_some_and(|head| head.eq_ignore_ascii_case(BILLING))
+}
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -42,6 +49,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("metadata.", metadata);
     }
     match body.take("system").map(|n| n.kind) {
+        // 字符串写法里计费头是第一行，后面是正经的提示词。
+        Some(Kind::Text(text)) if billing(&text) => {
+            context.losses.add("system.x-anthropic-billing-header");
+            if let Some((_, rest)) = text.trim_start().split_once('\n') {
+                request.system.push(Block::new(rest.to_owned()));
+            }
+        }
         Some(Kind::Text(text)) => request.system.push(Block::new(text)),
         Some(Kind::List(blocks)) => {
             for mut fields in blocks.into_iter().filter_map(Node::into_fields) {
@@ -49,57 +63,95 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 let text = fields.text("text").unwrap_or_default();
                 let cache = cache_marks::read(&mut fields, "system[].cache_control");
                 context.losses.rest("system[].", fields);
-                if text.trim_start().starts_with(BILLING) {
+                if billing(&text) {
                     context.losses.add("system[].x-anthropic-billing-header");
                 } else if !text.is_empty() {
-                    request.system.push(Block { text, cache });
+                    request.system.push(Block { seal: None, text, cache });
                 }
             }
         }
         _ => {}
     }
     for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
-        let Some(mut message) = message.into_fields() else { continue };
-        let role = if message.text("role").as_deref() == Some("assistant") { Role::Assistant } else { Role::User };
+        let Some(mut message) = message.into_fields() else {
+            context.losses.add("messages[]");
+            continue;
+        };
+        let role = match message.text("role").as_deref() {
+            Some("assistant") => Role::Assistant,
+            Some("user") => Role::User,
+            Some("system") => Role::System,
+            Some("developer") => Role::Developer,
+            _ => {
+                context.losses.add("messages[].role");
+                Role::User
+            }
+        };
         let parts = match message.take("content").map(|n| n.kind) {
             Some(Kind::Text(text)) if !text.is_empty() => vec![Part::Text(Block::new(text))],
             Some(Kind::List(blocks)) => {
-                blocks.into_iter().filter_map(|b| part(b, "messages[].content[]", context)).collect()
+                parts_of(blocks, "messages[].content[]", context)?
             }
-            _ => Vec::new(),
+            Some(Kind::Text(_)) => Vec::new(),
+            _ => {
+                context.losses.add("messages[].content");
+                Vec::new()
+            }
         };
         context.losses.rest("messages[].", message);
         push(&mut request.messages, role, parts);
     }
     for tool in body.list("tools") {
-        request.tools.extend(read_tool(tool, context)?);
+        if tool.str("type").is_some_and(|kind| search::CLAUDE.contains(&kind)) {
+            let Some(mut fields) = tool.into_fields() else { continue };
+            let kind = fields.text("type").unwrap_or_default();
+            Search::read(&mut request, kind, fields, &mut context.losses)?;
+        } else {
+            request.tools.extend(read_tool(tool, context)?);
+        }
     }
     if let Some(mut choice) = body.fields("tool_choice") {
         request.tool_choice = match choice.text("type").as_deref() {
             Some("any") => Some(Choice::Required),
             Some("none") => Some(Choice::None),
             Some("tool") => choice.text("name").map(Choice::Tool),
-            _ => Some(Choice::Auto),
+            Some("auto") => Some(Choice::Auto),
+            _ => {
+                context.lose(Field::Choice);
+                Some(Choice::Auto)
+            }
         };
         request.parallel = choice.take("disable_parallel_tool_use").and_then(|n| n.as_bool()).map(|off| !off);
     }
     let mut output = body.fields("output_config").unwrap_or_default();
-    let effort = output.text("effort").and_then(|e| Effort::parse(&e));
+    let effort = output.text("effort").and_then(|e| {
+        let known = Effort::parse(&e);
+        if known.is_none() {
+            context.lose(Field::Reasoning);
+        }
+        known
+    });
     if let Some(mut format) = output.fields("format") {
         request.format = format.take("schema").map(|schema| Format::Schema {
             name: None,
             description: None,
             schema: schema.raw.into(),
-            strict: true,
+            // Claude 和 Gemini 的格式要求不按 OpenAI 严格模式的规矩写，开严格会被拒。
+            strict: false,
         });
     }
     context.losses.rest("output_config.", output);
     let thinking = body.fields("thinking");
+    let shown = thinking.as_ref().and_then(|t| t.0.iter().find(|(k, _)| k == "display")).and_then(|(_, v)| v.text());
+    request.hide_thoughts = shown == Some("omitted");
     let kind = thinking.as_ref().and_then(|t| t.0.iter().find(|(k, _)| k == "type")).and_then(|(_, v)| v.text());
     request.reasoning = match kind {
-        Some("disabled") => Some(Reasoning { effort: Some(Effort::None), budget: None }),
+        // `between_tools` 是不收 `disabled` 的型号关思考的写法。
+        Some("disabled" | "between_tools") => Some(Reasoning { effort: Some(Effort::None), budget: None }),
         Some("enabled") => {
             let budget = thinking.and_then(|mut t| t.take("budget_tokens")).and_then(|n| n.as_u64());
+            // 开了思考却既没预算也没强度的按中档。
+            let effort = effort.or(budget.is_none().then_some(Effort::Medium));
             Some(Reasoning { effort, budget })
         }
         Some(_) => Some(Reasoning { effort: effort.or(Some(Effort::High)), budget: None }),
@@ -141,9 +193,26 @@ fn read_tool<'a>(tool: Node<'a>, context: &mut Context<'_>) -> Result<Option<Too
     Ok(Some(tool))
 }
 
-fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) -> Option<Part<'a>> {
+fn parts_of<'a>(blocks: Vec<Node<'a>>, prefix: &'static str, context: &mut Context<'_>) -> Result<Vec<Part<'a>>, String> {
+    let mut parts = Vec::new();
+    for block in blocks {
+        if let Some(part) = part(block, prefix, context)? {
+            parts.push(part);
+        }
+    }
+    Ok(parts)
+}
+
+fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) -> Result<Option<Part<'a>>, String> {
+    use crate::ir::unsupported;
     let inner = prefix.len() > "messages[].content[]".len();
-    let mut fields = block.into_fields()?;
+    if let Some(text) = search::history(&block) {
+        return Ok(Some(Part::Text(Block::new(text))));
+    }
+    let Some(mut fields) = block.into_fields() else {
+        context.losses.add(prefix);
+        return Ok(None);
+    };
     let kind = fields.text("type").unwrap_or_default();
     let path =
         if inner { "messages[].content[].content[].cache_control" } else { "messages[].content[].cache_control" };
@@ -152,32 +221,35 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
         "text" => {
             let text = fields.text("text").unwrap_or_default();
             if text.is_empty() {
-                return None;
+                return Ok(None);
             }
-            Part::Text(Block { text, cache })
+            Part::Text(Block { seal: None, text, cache })
         }
         // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。
         "compaction" => match fields.text("content").filter(|text| !text.is_empty()) {
-            Some(text) => Part::Text(Block { text, cache }),
+            Some(text) => Part::Text(Block { seal: None, text, cache }),
             None => {
                 context.losses.add(&format!("{prefix}.compaction"));
-                return None;
+                return Ok(None);
             }
         },
         "image" | "document" => {
             let name = fields.text("title");
-            let mut source = fields.fields("source")?;
+            let mut source = fields.fields("source").ok_or_else(unsupported)?;
             let from = source.text("type").unwrap_or_default();
             let source = match &*from {
-                "base64" => Source::Data { mime: source.text("media_type")?, data: source.text("data")? },
-                "url" => Source::Url(source.text("url")?),
-                "text" => return Some(Part::Text(Block { text: source.text("data")?, cache })),
-                _ => {
-                    context.losses.add(&format!("{prefix}.source.{from}"));
-                    return None;
+                "base64" => Source::Data {
+                    mime: source.text("media_type").ok_or_else(unsupported)?,
+                    data: source.text("data").ok_or_else(unsupported)?,
+                },
+                "url" => Source::Url(source.text("url").ok_or_else(unsupported)?, None),
+                "text" => {
+                    let text = source.text("data").ok_or_else(unsupported)?;
+                    return Ok(Some(Part::Text(Block { seal: None, text, cache })));
                 }
+                _ => return Ok(Some(Part::Missing(if kind == "image" { "image" } else { "file" }))),
             };
-            Part::Media(Media { image: kind == "image", source, name, cache })
+            Part::Media(Media { seal: None, image: kind == "image", source, name, detail: None, cache })
         }
         "thinking" => {
             let text = fields.text("thinking").unwrap_or_default();
@@ -194,6 +266,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
         "tool_use" => {
             fields.skip(&["caller"]);
             Part::Call(Call {
+                seal: None,
                 id: fields.text("id").unwrap_or_default(),
                 name: fields.text("name").unwrap_or_default(),
                 args: fields.take("input").map_or("{}", |n| n.raw).into(),
@@ -205,7 +278,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             let content = match fields.take("content").map(|n| n.kind) {
                 Some(Kind::Text(text)) => vec![Part::Text(Block::new(text))],
                 Some(Kind::List(blocks)) => {
-                    blocks.into_iter().filter_map(|b| part(b, "messages[].content[].content[]", context)).collect()
+                    parts_of(blocks, "messages[].content[].content[]", context)?
                 }
                 _ => Vec::new(),
             };
@@ -219,11 +292,11 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
         }
         kind => {
             context.losses.add(&format!("{prefix}.{kind}"));
-            return None;
+            return Ok(None);
         }
     };
     context.losses.rest(&format!("{prefix}."), fields);
-    Some(part)
+    Ok(Some(part))
 }
 
 fn write_mark(o: &mut Object<'_>, cache: Option<Mark<'_>>) {
@@ -242,13 +315,51 @@ fn write_text(list: &mut List<'_>, block: &Block<'_>) {
     }
 }
 
+/// base64 解成 UTF-8 文字，不是的给 `None`。时间和空间 O(长度)。
+pub(crate) fn decoded(data: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    let (mut bits, mut have) = (0u32, 0u32);
+    let mut padding = 0;
+    for byte in data.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if byte == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return None;
+            }
+            continue;
+        }
+        if padding != 0 {
+            return None;
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+        }
+    }
+    if have == 6 || bits & ((1 << have) - 1) != 0 || padding != 0 && padding * 2 != have {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
+        Part::Missing(_) => unreachable!("fit_media"),
         Part::Text(block) => write_text(list, block),
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
             o.object("source", |o| match &media.source {
-                Source::Url(url) => {
+                Source::Url(url, _) => {
                     o.str("type", "url");
                     o.str("url", url);
                 }
@@ -327,7 +438,7 @@ const FAST_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-m
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let version = models::claude(context.model);
-    let adaptive = version.is_some_and(|v| v >= (4, 6));
+    let adaptive = context.adaptive();
     let modern = version.is_some_and(|v| v >= (4, 7));
     // 客户端没给上限：渠道写了的优先，再是价表里这个模型的，最后是插件设置。
     let most = match context.about.output {
@@ -338,9 +449,11 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     // 反过来也换。只给不用 beta 头就支持快速模式的型号写：别的型号会报错，网关也不补头。
     let fast = matches!(request.tier.as_deref(), Some("priority" | "fast"))
         && FAST_MODELS.iter().any(|name| context.model.contains(name));
-    let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_))) && !request.tools.is_empty();
+    let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_)))
+        && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());
-    if thinks.is_some() && !adaptive && (forced || bare_tools(request, context)) {
+    let too_small = request.max_tokens.is_some_and(|limit| limit <= MIN_BUDGET);
+    if thinks.is_some() && !adaptive && (too_small || forced || bare_tools(request, context)) {
         // 旧款不许同时强制工具，也要求带工具的那一轮以自己签名的推理开头。
         thinks = None;
         context.lose(Field::Reasoning);
@@ -350,7 +463,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if fast {
             o.str("speed", "fast");
         }
-        if !request.tools.is_empty() {
+        if !request.tools.is_empty() || request.search.is_some() {
             o.list("tools", |l| {
                 for tool in &request.tools {
                     l.object(|o| {
@@ -366,6 +479,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                         }
                         write_mark(o, tool.cache);
                     });
+                }
+                if let Some(search) = &request.search {
+                    search.write_claude(l);
                 }
             });
             o.object("tool_choice", |o| {
@@ -386,42 +502,63 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if !request.system.is_empty() {
             o.list("system", |l| request.system.iter().for_each(|b| write_text(l, b)));
         }
+        // DeepSeek 开着思考时，历史助手消息要有 thinking 块；客户端没带回来的补空块。
+        let pad = context.model_lower.contains("deepseek")
+            && !request.reasoning.is_some_and(|r| r.off());
         o.list("messages", |l| {
             for message in &request.messages {
                 let mut blocks = String::new();
                 json::list(&mut blocks, |l| message.parts.iter().for_each(|p| write_part(l, p, context)));
+                let thought = |p: &Part<'_>| {
+                    matches!(p, Part::Thinking(t) if context.settings.signature && t.own(&context.vendor).is_some())
+                };
+                if pad && message.role == Role::Assistant && blocks != "[]" && !message.parts.iter().any(thought) {
+                    blocks.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
+                }
                 if blocks != "[]" {
                     l.object(|o| {
-                        o.str("role", if message.role == Role::User { "user" } else { "assistant" });
+                        o.str("role", message.role.name());
                         o.raw("content", &blocks);
                     });
                 }
             }
         });
         let mut effort = None;
+        let off = request.reasoning.is_some_and(|r| r.off());
         match thinks {
             Some(reasoning) if adaptive => {
                 o.object("thinking", |o| {
                     o.str("type", "adaptive");
                     // 4.7 起默认不给推理文字。
                     if modern {
-                        o.str("display", "summarized");
+                        o.str("display", if request.hide_thoughts { "omitted" } else { "summarized" });
                     }
                 });
                 effort = reasoning.effort();
             }
             Some(reasoning) => {
-                let mut budget = reasoning.budget().max(1024);
-                // 要给回答留出位置，加起来又不能超过这些型号的输出上限。
-                if request.max_tokens.is_none() || max_tokens <= budget {
+                // Claude 的档位比 Gemini 的宽，照 AxonHub。
+                let mut budget = reasoning
+                    .budget
+                    .unwrap_or(match reasoning.effort {
+                        Some(Effort::None | Effort::Minimal | Effort::Low) => 5000,
+                        Some(Effort::Medium) | None => 15_000,
+                        Some(Effort::High | Effort::Xhigh | Effort::Max) => 30_000,
+                    })
+                    .max(MIN_BUDGET);
+                if request.max_tokens.is_none() {
                     let cap = match context.about.output {
                         0 => models::claude_output(context.model),
                         output => output.into(),
                     };
-                    budget = budget.min(cap.saturating_sub(ANSWER)).max(1024);
-                }
-                if max_tokens <= budget {
-                    max_tokens = budget + ANSWER;
+                    budget = budget.min(cap.saturating_sub(ANSWER)).max(MIN_BUDGET);
+                    if max_tokens <= budget {
+                        max_tokens = budget + ANSWER;
+                    }
+                } else if max_tokens <= budget {
+                    // 上限不动，尽量给回答留 4096。能开思考时至少留 1 个回答 token。
+                    budget = max_tokens.saturating_sub(ANSWER).max(MIN_BUDGET);
+                    context.lose(Field::Reasoning);
                 }
                 o.object("thinking", |o| {
                     o.str("type", "enabled");
@@ -429,10 +566,17 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 });
             }
             // 5 代起多数型号关不掉推理，只能用最低一档。
-            None if request.reasoning.is_some_and(|r| r.off()) && version.is_some_and(|v| v >= (5, 0)) => {
-                effort = Some(Effort::Low);
+            None if off && context.about.wire & about::BETWEEN_TOOLS != 0 => {
+                o.object("thinking", |o| o.str("type", "between_tools"));
+            }
+            None if off && (context.about.thinks == about::ALWAYS_THINKING || version.is_some_and(|v| v >= (5, 0))) => {
+                effort = Some(context.floor);
                 context.lose(Field::Reasoning);
             }
+            None if off && (version.is_some() || context.vendor == "deepseek" || context.model_lower.contains("deepseek")) => {
+                o.object("thinking", |o| o.str("type", "disabled"));
+            }
+            None if off => context.lose(Field::Reasoning),
             None => {}
         }
         o.put("max_tokens", max_tokens);
@@ -453,13 +597,13 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 if let Some(effort) = effort {
                     o.str(
                         "effort",
-                        match effort {
+                        context.send(match effort {
                             Effort::None | Effort::Minimal | Effort::Low => "low",
                             Effort::Medium => "medium",
                             Effort::High => "high",
                             Effort::Xhigh if modern => "xhigh",
                             Effort::Xhigh | Effort::Max => "max",
-                        },
+                        }),
                     );
                 }
                 if let Some(schema) = schema {
@@ -470,7 +614,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
             });
         }
-        if let Some(user) = &request.user {
+        if let Some(user) = request.cache_key.as_ref().or(request.user.as_ref()) {
             o.object("metadata", |o| o.str("user_id", user));
         }
         if let Some(mark) = request.cache {
@@ -480,8 +624,15 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put("stream", true);
         }
     });
-    if request.verbosity.is_some() {
-        context.lose(Field::Verbosity);
+    for (dropped, field) in [
+        (request.verbosity.is_some(), Field::Verbosity),
+        (request.seed.is_some(), Field::Seed),
+        (request.presence_penalty.is_some(), Field::PresencePenalty),
+        (request.frequency_penalty.is_some(), Field::FrequencyPenalty),
+    ] {
+        if dropped {
+            context.lose(field);
+        }
     }
     if request.tier.is_some() && !fast {
         context.lose(Field::Tier);
@@ -555,14 +706,19 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
     });
 }
 
-fn stop_of(reason: &str) -> Stop {
-    match reason {
+fn stop_at(reason: &str, flow: &mut Flow) {
+    let stop = match reason {
+        "pause_turn" => {
+            flow.losses.add("response.stop_reason.pause_turn");
+            Stop::MaxTokens
+        }
         "max_tokens" | "model_context_window_exceeded" => Stop::MaxTokens,
         "tool_use" => Stop::ToolUse,
         "stop_sequence" => Stop::Sequence,
         "refusal" => Stop::Refusal,
         _ => Stop::End,
-    }
+    };
+    flow.stop(stop);
 }
 
 fn stop_text(stop: Stop) -> &'static str {
@@ -576,19 +732,32 @@ fn stop_text(stop: Stop) -> &'static str {
 }
 
 fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
-    node.at(&["error", "message"]).and_then(Node::text).unwrap_or("The upstream reported an error without a reason")
+    chat::message_of(node).or_else(|| node.str("message")).unwrap_or("The upstream reported an error without a reason")
 }
 
 /// 读 Anthropic 的响应。
 #[derive(Default)]
 pub struct Upstream {
+    searches: search::Claude,
     /// 流里的块编号就是工具调用的编号，只有它是工具时才有结束。
     tools: Vec<u64>,
+    /// 签名可能分几段到，块结束时一起封。
+    signature: String,
+}
+
+/// 只带网页引用；指向请求里文档的那些没有网址。
+fn cite(citation: &Node<'_>, flow: &mut Flow) {
+    match Cite::read(citation) {
+        Some(cite) => flow.cite(cite),
+        None => flow.losses.add("response.content[].citations"),
+    }
 }
 
 impl Upstream {
     fn block(&mut self, index: u64, block: &Node<'_>, flow: &mut Flow) {
         match block.str("type").unwrap_or_default() {
+            "server_tool_use" if block.str("name") == Some("web_search") => self.searches.start(index, block),
+            "web_search_tool_result" => self.searches.result(block, flow),
             "tool_use" => {
                 self.tools.push(index);
                 flow.call(index, block.str("id").unwrap_or_default(), block.str("name").unwrap_or_default());
@@ -598,7 +767,13 @@ impl Upstream {
                 flow.seal(block.str("signature").unwrap_or_default(), false);
             }
             "redacted_thinking" => flow.seal(block.str("data").unwrap_or_default(), true),
-            "text" => flow.text(block.str("text").unwrap_or_default()),
+            "text" => {
+                flow.text_boundary();
+                flow.text(block.str("text").unwrap_or_default());
+                for citation in block.list("citations") {
+                    cite(citation, flow);
+                }
+            }
             kind => flow.losses.add(&format!("response.content[].{kind}")),
         }
     }
@@ -624,16 +799,30 @@ impl Reader for Upstream {
                 let Some(delta) = data.get("delta") else { return Ok(()) };
                 match delta.str("type").unwrap_or_default() {
                     "text_delta" => flow.text(delta.str("text").unwrap_or_default()),
+                    "citations_delta" => {
+                        if let Some(citation) = delta.get("citation") {
+                            cite(citation, flow);
+                        }
+                    }
                     "thinking_delta" => flow.thinking(delta.str("thinking").unwrap_or_default()),
-                    "signature_delta" => flow.seal(delta.str("signature").unwrap_or_default(), false),
+                    "signature_delta" => self.signature.push_str(delta.str("signature").unwrap_or_default()),
                     "input_json_delta" => {
-                        flow.args(data.number("index"), delta.str("partial_json").unwrap_or_default())?;
+                        // 服务端工具（联网搜索）的输入也走这个事件，它不是要客户端执行的调用。
+                        let index = data.number("index");
+                        let text = delta.str("partial_json").unwrap_or_default();
+                        if self.tools.contains(&index) {
+                            flow.args(index, text)?;
+                        } else {
+                            self.searches.delta(index, text, flow);
+                        }
                     }
                     kind => flow.losses.add(&format!("event:{kind}")),
                 }
             }
             "content_block_stop" => {
                 let index = data.number("index");
+                self.searches.end(index)?;
+                flow.seal(&std::mem::take(&mut self.signature), false);
                 if self.tools.contains(&index) {
                     flow.call_end(index);
                 }
@@ -643,11 +832,14 @@ impl Reader for Upstream {
                     flow.usage.merge(usage_of(usage));
                 }
                 if let Some(reason) = data.at(&["delta", "stop_reason"]).and_then(Node::text) {
-                    flow.stop(stop_of(reason));
+                    stop_at(reason, flow);
                 }
             }
             "message_stop" => flow.finish(),
-            "error" => flow.fail(message_of(data)),
+            "error" => {
+                flow.code_from(data);
+                flow.fail(message_of(data));
+            }
             "ping" => {}
             kind => flow.losses.add(&format!("event:{kind}")),
         }
@@ -669,7 +861,7 @@ impl Reader for Upstream {
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
         }
-        flow.stop(stop_of(data.str("stop_reason").unwrap_or_default()));
+        stop_at(data.str("stop_reason").unwrap_or_default(), flow);
         flow.finish();
         Ok(())
     }
@@ -755,6 +947,25 @@ impl Write for Client {
         self.delta("text_delta", "text", text, out);
     }
 
+    fn text_boundary(&mut self, out: &mut String) {
+        if self.open == Some(Opened::Text) {
+            self.close(out);
+        }
+    }
+
+    fn cite(&mut self, cite: &Cite, out: &mut String) {
+        if self.open != Some(Opened::Text) {
+            self.text("", out);
+        }
+        sse(out, "content_block_delta", |o| {
+            o.put("index", self.index);
+            o.object("delta", |o| {
+                o.str("type", "citations_delta");
+                o.object("citation", |o| search::citation(o, cite));
+            });
+        });
+    }
+
     fn thinking(&mut self, text: &str, out: &mut String) {
         self.open_thinking(out);
         self.delta("thinking_delta", "thinking", text, out);
@@ -782,6 +993,18 @@ impl Write for Client {
         self.delta("input_json_delta", "partial_json", text, out);
     }
 
+    fn searched(&mut self, found: &Searched, out: &mut String) {
+        self.open(Opened::Tool, out, |o| {
+            search::use_head(o, found);
+            o.raw("input", "{}");
+        });
+        let mut input = String::new();
+        json::object(&mut input, |o| search::input(o, found));
+        self.delta("input_json_delta", "partial_json", &input, out);
+        self.open(Opened::Tool, out, |o| search::result_block(o, found));
+        self.close(out);
+    }
+
     fn call_end(&mut self, out: &mut String) {
         self.close(out);
     }
@@ -798,15 +1021,21 @@ impl Write for Client {
         sse(out, "message_stop", |_| {});
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        error(message, out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        error(message, code, out);
     }
 }
 
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     sse(out, "error", |o| {
         o.object("error", |o| {
-            o.str("type", "api_error");
+            let kind = match status_of_code(code) {
+                429 => "rate_limit_error",
+                400 => "invalid_request_error",
+                503 => "overloaded_error",
+                _ => "api_error",
+            };
+            o.str("type", kind);
             o.str("message", message);
         });
     });
@@ -826,11 +1055,28 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         head(o, &id, &answer.model);
         o.list("content", |l| {
             for piece in &answer.pieces {
+                if let Piece::Search(found) = piece {
+                    l.object(|o| {
+                        search::use_head(o, found);
+                        o.object("input", |o| search::input(o, found));
+                    });
+                    l.object(|o| search::result_block(o, found));
+                    continue;
+                }
                 l.object(|o| match piece {
-                    Piece::Text(text) => {
+                    Piece::Text(text, range) => {
                         o.str("type", "text");
                         o.str("text", text);
+                        if !range.is_empty() {
+                            o.list("citations", |l| {
+                                for cite in &answer.cites[range.clone()] {
+                                    l.object(|o| search::citation(o, cite));
+                                }
+                            });
+                        }
                     }
+                    // `Flow::image` 不把图交给 Messages，记在丢失报告里。
+                    Piece::Image(_) | Piece::Search(_) => {}
                     Piece::Thinking { text, seal } => {
                         o.str("type", "thinking");
                         o.str("thinking", text);

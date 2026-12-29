@@ -146,6 +146,8 @@ impl Db {
         db.check(code)?;
         // SAFETY: the handle is open.
         db.check(unsafe { ffi::sqlite3_busy_timeout(db.raw, 5000) })?;
+        // 每个连接最多缓存 256 KiB 的页，默认是 2 MiB。
+        db.exec("PRAGMA cache_size = -256")?;
         Ok(db)
     }
 

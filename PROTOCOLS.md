@@ -1,0 +1,285 @@
+# 协议转换和并发清单
+
+网关接收 Chat Completions、Responses、Claude Messages 和 Gemini 四种格式。这里记录协议转换和并发行为、验证范围及依据。改动任一部分时，同一个 PR 要更新对应行和状态。
+
+## 一眼看懂
+
+- 真实上游的历史记录仅覆盖表中点名的模型和请求。用脚本发送 Claude、Responses 或 Gemini 格式，不代表运行过对应官方客户端。
+- 真实客户端单独标注，例如 #144 用 Claude Code 接假上游验证超长压缩。假上游只证明网关收发的内容，不能证明厂商会接受。
+- “只读过代码”包括对照官方文档和源码。编译通过不算协议实测。尚未实现的标“没做”。
+- #154 未使用真实账号。GPT、Claude、Gemini 官方上游没有逐项验证。
+- #154 的 559b7eb、27a37e7 在本机运行 PR 便携版，用脚本接一次性假上游。普通转换请求的 X-Title 已核对，Codex 登录后端只比对代码。
+
+## 1. 支持表
+
+每格都同时支持流式和非流式。
+
+| 客户端 ＼ 上游 | Chat | Responses | Messages | Gemini |
+|---|---|---|---|---|
+| Chat | 直通 | 转换 | 转换 | 转换 |
+| Responses | 转换 | 直通 | 转换 | 转换 |
+| Messages | 转换 | 转换 | 直通 | 转换 |
+| Gemini | 转换 | 转换 | 转换 | 直通 |
+
+- 直通保留原文，按需换模型名、清理签名标记，修正 Messages 的非法工具编号。客户端归属头原样透传，Codex 也一样。
+- 转换只管生成回复的请求。数 Token、图片生成、语音、向量等接口不转换。
+- 客户端要整段回复、上游只给流时，网关收齐后拼成一份。
+
+## 2. 请求怎么转
+
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 中途 system / developer | Chat、Responses 原位保留。Claude Opus 4.8、5 系列在 user 后且下一轮是 assistant 或已到末尾时用 system。其余 Claude 位置和 Gemini 原位降为 user。角色变化记入损失 | 已实测（假上游） | #154，559b7eb 只测 Chat 与 Responses 双向及 Claude 4.8 的合法位置。27a37e7 另测 Gemini 和 Claude 4.5 原位降级。损失字段只读代码。lib.rs fit_input，[Claude 位置限制](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
+| 只有系统提示 | Messages 和 Gemini 只收到开头指令时拒绝转换 | 只读过代码 | lib.rs fit_input |
+| 图片和文件 | 仅末条 user 直接上传且无法表达时拒绝。旧附件、助手图片和工具结果无法表达时，原位注明类型并记损失。Gemini 可接收助手图片，仅有 file_id 时不跨厂商读取 | 部分实测 | #154，lib.rs fit_media、responses.rs read_item。假上游验证旧文件和助手图片替换、末条 file_id 返回 400。工具结果附件只读代码 |
+| 音视频 | Chat 和 Gemini 可传内嵌音频和视频。Chat 不接收音频网址，Messages 和 Responses 不接收音视频。无法表达时同上 | 已实测（假上游） | #154，559b7eb 只测本轮 Chat 音频转 Messages 被拒且假上游未收到请求。其余只读代码。ir.rs kind_av |
+| 文件发给 Claude | PDF 保留。内嵌文本、JSON 和 XML 解码为 UTF-8，无法解码或不支持的类型按上传轮次处理 | 只读过代码 | #154，messages.rs decoded |
+| 工具定义 | 函数工具四向互转。没有参数的工具补空的参数表 | 已实测（真实上游） | DeepSeek，251a238（带工具、无参数工具）；补空参数表另经 95c3bc8 假上游 |
+| 严格工具到 Gemini | 校验方式写 VALIDATED | 已实测（假上游） | #144 |
+| 只能在客户端执行的特殊工具 | apply_patch、shell、编辑器等换成普通函数，回复时变回原样 | 只读过代码 | custom_tools.rs |
+| 只有原厂能执行的工具 | 默认去掉并记丢失，可改成换渠道。联网搜索另见下表 | 只读过代码 | lib.rs Context::hosted |
+| MCP 工具名 | 拼接成一个名字；撞名时回错误 | 只读过代码 | #144，names.rs |
+| 工具选择 | 必须用、指定某个、只许用几个都带过去；智谱见第 6 节 | 只读过代码 | chat.rs allowed |
+| 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs（正常顺序的两轮经 DeepSeek，251a238 通过；重排和补缺没测） |
+| 思考强度 | 优先用价表，其次用渠道档位，取最近的非关闭档。官方 Anthropic 的 Chat 请求转 Messages，中转站保留 Chat | 部分实测 | #159，lib.rs fit_effort、discover.rs prefixes。假上游验证 Haiku 4.5 改走 Messages；[官方 Chat 忽略 reasoning_effort](https://platform.claude.com/docs/en/api/openai-sdk) |
+| 关掉思考 | 完整档位表和明确的 false 优先。缺少标注时 DeepSeek Responses 写 none，其他未知型号不猜。无法关闭时降档或省略并记损失 | 部分实测 | #159，litellm.rs about、lib.rs fit_effort。假上游验证 Gemini 预算 0 转 [DeepSeek Responses](https://api-docs.deepseek.com/api/create-response/) 为 none |
+| 输出上限 | Claude 手动思考不提高客户端上限。预算触顶时尽量给回答留 4096，思考至少 1024，上限 ≤1024 时关闭思考。压低或取消预算均记损失 | 部分实测 | #159，messages.rs write。Haiku 4.5 假上游验证未指定上限和 2000、1025、1024 三个边界值。[Claude 预算约束](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) |
+| 预算与档位 | 0 关闭，正预算依次按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | 已实测（假上游） | #154，559b7eb 只测 5000、5001、15000、15001、30000、30001 到 Responses 的映射。其余只读代码。ir.rs Reasoning，AxonHub anthropic/thinking.go |
+| 不要显示思考 | 传给 Gemini、Claude 上游，回给这两种客户端时滤掉思考文字 | 已实测（假上游） | #144，flow.rs Flow::thinking（假上游只核对了发给 Gemini 的内容） |
+| 历史思考文字 | DeepSeek、Kimi、GLM、MiMo、MiniMax 按渠道回传 | 已实测（真实上游） | 仅 DeepSeek，251a238，两轮思考加工具结果 |
+| DeepSeek 历史缺思考块 | 转给它的 Claude 接口时补空块 | 已实测（真实上游） | 经网关打过真实上游：Chat 客户端转它的 Claude 接口，网关补空块，200 |
+| 结构化输出 | JSON 模式和 JSON Schema 互转。发给 Responses 上游时补一句含 json 的提醒 | 已实测（真实上游） | DeepSeek，251a238（JSON 模式；JSON Schema 没测）；不写严格模式另经 95c3bc8 假上游 |
+| 采样参数 | 型号不收时去掉并记丢失；Claude 的 temperature 超过 1 截到 1 | 只读过代码 | messages.rs sampling；chat.rs write_sampling |
+| seed 和两个惩罚项 | 带到 Chat、Gemini 上游，其余记丢失 | 已实测（假上游） | #144（假上游只核对了 Gemini） |
+| Gemini 兼容写法里的思考预算 | 读 extra_body.google.thinking_config | 已实测（假上游） | #144 |
+| 工具编号和结果 | Gemini 按编号取结果，缺编号按同名先后取。转入 Gemini 按调用顺序发结果，不写历史 id。Claude 非法编号两端统一改写，带 64 位哈希 | 已实测（假上游） | #154，559b7eb 只测转入 Gemini 的同名调用逆序结果。27a37e7 另测 Gemini 同轮混用编号与名字，以及 a.b 和 a:b 改写后各自匹配。gemini.rs Calls、pairs.rs、signature.rs plain_id，[Vertex v1 声明](https://github.com/googleapis/googleapis/blob/master/google/cloud/aiplatform/v1/tool.proto) |
+| GLM、豆包的用户标识 | 少于 6 个字符不发，超过 128 换成会话编号或哈希 | 只读过代码 | #154，chat.rs |
+| 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
+| 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
+| 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
+| 联网搜索的转换 | 接收 Chat web_search_options、Responses web_search、Messages web_search_*、Gemini googleSearch。价表支持且未标厂商时，仅强制或唯一工具为搜索才尝试。无法遵守域名限制、无法执行纯搜索 Messages 时换候选。OpenAI API 写 max_tool_calls，Codex 登录、未知中转和 Gemini 记次数损失。Gemini 用 googleSearch，强制选择记损失 | 部分实测 | #153 7d5cbd4 假上游验证四种客户端流式、非流式和回放。评审后次数、强制选择及中转策略的验证记录见 PR。search.rs settle |
+
+## 3. 回复怎么转
+
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 文字 | 四向互转；上游把思考写在正文 think 标签里时拆出来 | 已实测（真实上游） | DeepSeek，251a238（think 标签拆分没测） |
+| 思考和签名 | Claude、GPT 的签名打标记带给客户端。上游交错发多项思考时分开配对 | 已实测（假上游） | #144，responses.rs thought（真实的交错流没见过） |
+| Gemini 签名 | 思考、正文、图片、调用的签名分开。Chat 用 extra_content，Messages 和 Responses 用带来源及调用编号的标记。Chat 目标预设为 gemini 或型号名含 gemini 时回放调用签名，未标厂商不回放 reasoning_details | 部分实测 | #154，flow.rs signed_call、signature.rs bind。假上游核对同名调用、分段正文和无厂商 gemini-3-pro 的 Chat 回放。目标没有承载字段时有损 |
+| 工具调用 | 名字或参数晚到时扣住再发；参数只在结束事件里时也能取到 | 已实测（真实上游） | DeepSeek，251a238（带工具两轮）；名字和参数晚到另经假上游，#144 |
+| Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
+| 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
+| 图片给 Claude 客户端 | 只记丢失 | 没做 | 另有人在做 |
+| 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。混合路由下带 elaina: 标记的历史才进入清洗，未知厂商保留原生 Claude 搜索密文 | 部分实测 | #154 559b7eb 验证同网址跨块独立标题，#153 7d5cbd4 验证四种客户端单块引用。直通策略变更见 PR。flow.rs、signature.rs |
+| Responses 流式正文去重 | 增量缺编号时沿用 added 的位置，content_part.done 只补引用，output_item.done 不重发已有正文。已有增量或输出项时，末帧只补引用和搜索来源 | 已实测（假上游） | #153，b89f83f，responses.rs Upstream::event。测过标准流、缺编号、仅末帧引用；已有推理项且正文仅在末帧出现时仍返回空正文 |
+| Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 已实测（假上游） | #154，559b7eb 只测停止原因和用量同到后仍收到迟到正文。其余只读代码。lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
+| Responses 客户端收到空回复 | 非流式给一条空消息 | 只读过代码 | #154，responses.rs answer |
+| 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |
+| 用量 | 输入、输出、缓存读写、思考 Token 互转 | 只读过代码 | 各协议的 usage_of、write_usage |
+| 费用统计 | Chat、Messages、Responses、Gemini 分开保留流式累计用量和停止原因，重复快照不累加。Gemini 两者任一先到都能确认完整用量 | 已实测（假上游） | #148、#158，src/forward/tap.rs Watch::see、src/store/parse.rs Found::merge、plugins/cost/src/lib.rs record。四协议直通均记为输入 1000、输出 50，未测真实扣费 |
+
+## 4. 流式
+
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 事件顺序 | 按客户端格式重新发事件，内容块一个接一个，不交错 | 已实测（假上游） | flow.rs Flow；#144 |
+| 保活 | 转换中的流 30 秒没字时发一次。Claude 发 ping，Responses 发 keepalive 事件，其余发注释行 | 已实测（假上游） | #148，src/forward/relay.rs Relay::wait |
+| 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。无排队总期限，首字和空闲超时按各自阶段生效。账号排队已提交时不再另计 60 秒 | 部分实测 | #156、#163，forward/proxy.rs hold、relay.rs Relay::wait |
+| 长时间无数据 | 超过渠道的流超时（默认 180 秒）就断开并报错 | 只读过代码 | src/forward/relay.rs |
+| 中途断流 | 用客户端格式的错误事件收尾，不补假的结束。已转发上游错误事件后关机或断开，按原错误记为未完成，不再补第二个错误 | 部分实测 | 压测 911717f 直通和转换各 20 次都收到错误事件。关机和断开时的错误优先级只读过代码，forward/relay.rs failed_inside、interrupt、drop |
+| 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
+| 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
+| Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
+| 上游走 WebSocket | 请求超过 1 MiB 分片发，期间照常回心跳；空闲连接 50 分钟才关 | 已实测（假上游） | #147，src/forward/ws.rs |
+| WebSocket 只发新增内容 | Codex 同一条上游连接、参数相同且新 input 前缀匹配上一轮输入和输出时，只发 previous_response_id 和新增 input。否则发全量 | 已实测（假上游） | #150 历史记录，匹配条件本轮只读 src/forward/ws.rs |
+| HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
+
+## 5. 出错
+
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
+| 结果不明时重放 | 默认关闭，结果不明直接报错，开启后整个请求最多再发一次，可能重复扣费。建连失败和确认零写入的复用连接故障不消耗重放次数。提交后停止 | 源码核对 | routing/rules.rs R10–16、forward/upstream.rs Writes、forward/proxy.rs fail |
+| 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
+| 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
+| 思考签名被拒 | 去掉历史思考在同一账号重试一次 | 已实测（假上游） | #147，src/routing/rules.rs |
+| DeepSeek 要求回传思考 | 补空块重试一次 | 已实测（假上游） | #148，src/routing/rules.rs |
+| 限流和额度用完 | 换账号或换渠道，并让出问题的账号冷却 | 只读过代码 | src/routing/rules.rs |
+| 上游回 429 | 换成客户端格式原样带回 | 已实测（假上游） | 压测 911717f（直通和转换各 20 次） |
+| 处理中的请求体合计额度不足 | 默认不限，设限时等额度，单个正文超过总额度回 413，等额度时还不知道是否流式，不能保活 | 只读过代码 | #163，forward/upload.rs |
+| 上游没回内容 | 开了空回复重试时换号；被审核拦下的不重发 | 已实测（假上游） | #145 |
+| 请求发出后断开 | 默认将错误交给客户端，客户端仍可能重试。开启 replay_unknown 后网关最多再发一次，可能重复扣费 | 源码核对 | config/read.rs、forward/proxy.rs |
+| 上游非 2xx 的报错 | 换成客户端格式，认几种嵌套写法 | 已实测（假上游） | #144，src/routing/rules.rs message |
+
+## 6. 各家特例
+
+### DeepSeek
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 缓存命中用量 | 读它自己的字段 | 只读过代码 | chat.rs usage_of |
+| 思考强度 | Chat 写 reasoning_effort。关掉时 Chat 和 Messages 写 thinking.type=disabled，Responses 写 reasoning.effort=none | 已实测（假上游） | #144 只测 Chat 关闭。[Chat 和 Messages](https://api-docs.deepseek.com/guides/thinking_mode)、[Responses](https://api-docs.deepseek.com/api/create-response/) |
+| 历史思考 | 回传；Claude 接口缺了补空块 | 已实测（真实上游） | 见第 2 节 |
+
+### 智谱 GLM
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 工具选择只支持 auto | 指定或必须用改成 auto 并记丢失；渠道可以关掉这条限制 | 只读过代码 | chat.rs write |
+| 不许用工具 | 不发工具列表。AxonHub 改成 auto | 已实测（假上游） | #144 |
+| GLM 5.3、5.4 强制思考 | 关不掉，只记丢失 | 只读过代码 | chat.rs write；docs.z.ai |
+
+### Kimi
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| kimi-k3 不收 thinking 字段 | 关思考写最低强度并记丢失 | 只读过代码 | chat.rs write；platform.kimi.ai |
+| 历史思考 | 回传 | 只读过代码 | carry.rs |
+
+### Gemini
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 思考签名缺失 | 用谷歌文档给的占位值。是否保留待讨论 | 只读过代码 | gemini.rs NO_SIGNATURE |
+| 预算还是档位 | 按价表，没有时按型号名 | 只读过代码 | lib.rs Context::gemini_budget |
+| 侧边缓存和多候选 | cachedContent、candidateCount 大于 1 回 400 | 只读过代码 | gemini.rs read |
+
+### OpenRouter
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 推理文字 | 读 reasoning 和 reasoning_details 里的文字 | 只读过代码 | chat.rs reasoning |
+| 推理密文和签名回传 | reasoning_details 按 index 归并，缺省用数组位置。拼接 text、summary、data、signature，保留类型、编号和格式。仅回放给同一已标识厂商的 Chat 接口 | 已实测（假上游） | #154，559b7eb 只测两个 index 交错、续片省略类型、同厂回放及未标厂商隔离。其余只读代码。chat.rs keep_detail。未识别扩展字段不保证保留 |
+| 生成的图片 | 读 message.images | 只读过代码 | #144，chat.rs |
+
+### Codex
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 原厂登录渠道 | 按它的要求改写请求；HTTP 上带 previous_response_id 回 400 让客户端重发全部 | 已实测（假上游） | #145 |
+| 启动时自带的无编号内容 | 名单内的按用户文字传 | 只读过代码 | #144，responses.rs |
+| 只有原厂支持的压缩和引用 | 回错误说明原因 | 只读过代码 | plugin.toml 的提示语，responses.rs read |
+
+### Claude
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 开头的计费标记 | 去掉，免得别家缓存失效 | 只读过代码 | messages.rs |
+| 思考写法 | 优先看价表，未知时 Claude 4.6 起走 adaptive 加 output_config.effort，不发固定预算。旧款用 budget_tokens | 已实测（假上游） | #154，559b7eb 只测 Opus 4.8 的 high 档和无固定预算。27a37e7 另测 Sonnet 4.5 三档手动预算。其他型号只读代码。lib.rs adaptive，[Claude 自适应思考](https://platform.claude.com/docs/en/build-with-claude/adaptive-thinking) |
+| 私有请求头 | x-openai- 头不发给别的协议 | 只读过代码 | #145 |
+
+## 7. 速度
+
+请求先校验 UTF-8，再边检查语法边建树，平均时间和空间 O(正文长度)。流式每个事件 O(事件长度)，写给 Responses 客户端时保留整份输出。工具配对 O(消息块数)。
+
+| 项目 | 行为 | 状态 | 依据 |
+|---|---|---|---|
+| JSON 解析 | 解码孤立代理项时写 U+FFFD。根深度为 0，深度 128 可放空容器。读取重复键取最后值，重复 model 仍在选路前拒绝，原样搬运的 schema 不改写 | 已实测（假上游） | #155，json.rs parse。153 组差分，7 组重复键按新规则变化 |
+| 发送强度 | 跨协议由 ABI 5 的 EFFORT 报告每次写出的强度。同协议清洗或强制改写可能影响强度时再读正文 | 已实测（假上游） | #155，lib.rs convert_open。Codex 强制参数、R47 和 R48 两种顺序 |
+
+### 测试版对照
+
+同机、本机假上游，左为 v0.2.1，右为 dev `659f49e`。后者不含 #153、#161 和 #162。来源为 `tmp/perf/bench.mjs` 的 `load` 和 `tmp/perf/base2-v021.log`、`base2-opt.log` 的逐轮记录。
+
+每格取三轮中位数。完成和首事件是成功请求的每轮 P50，吞吐只算成功请求。最后一列单列三轮失败总数，失败较多时不能只看延迟。
+
+| 路径和正文 | 并发 | 完成 ms | 成功请求/秒 | 首事件 ms | 失败合计 |
+|---|---:|---:|---:|---:|---:|
+| Chat 直通 2 KB | 1 | 0.9 → 0.9 | 1091.3 → 1027.1 | 0.7 → 0.7 | 0 → 0 |
+| Chat 直通 2 KB | 10 | 4.1 → 4 | 2429.9 → 2456.5 | 3.8 → 3.7 | 0 → 0 |
+| Chat 直通 2 KB | 200 | 39.8 → 67 | 2371.8 → 2467.1 | 39.3 → 66.3 | 0 → 0 |
+| Chat 直通 2 KB | 1000 | 386 → 352.3 | 1516.1 → 1592.3 | 292.2 → 233.6 | 629 → 660 |
+| Chat 直通 200 KB | 1 | 1.8 → 1.7 | 556.9 → 586.9 | 1.5 → 1.4 | 0 → 0 |
+| Chat 直通 200 KB | 50 | 32.8 → 33.1 | 1485.8 → 1455.9 | 17.8 → 19.4 | 0 → 0 |
+| Chat 直通 200 KB | 200 | 158 → 127.4 | 1212 → 1407.6 | 55.9 → 47.7 | 0 → 0 |
+| Chat 直通 2 MB | 1 | 5.3 → 6.5 | 180.5 → 144.9 | 5.1 → 6.3 | 0 → 0 |
+| Chat 直通 2 MB | 50 | 211.4 → 193.3 | 234.9 → 252.5 | 122.3 → 132.7 | 0 → 0 |
+| Messages 转 Responses 2 KB | 1 | 1.4 → 1.4 | 689.2 → 659.1 | 0.7 → 0.7 | 0 → 0 |
+| Messages 转 Responses 2 KB | 10 | 9.1 → 8.5 | 1086.3 → 1162.6 | 6.1 → 5.8 | 0 → 0 |
+| Messages 转 Responses 2 KB | 200 | 218.4 → 182.9 | 885.1 → 1039.5 | 93.4 → 79.1 | 0 → 55 |
+| Messages 转 Responses 2 KB | 1000 | 1203.1 → 857.2 | 699.9 → 784.6 | 605 → 389.9 | 473 → 618 |
+| Messages 转 Responses 200 KB | 1 | 3.6 → 2.8 | 270 → 352.2 | 3 → 2.1 | 0 → 0 |
+| Messages 转 Responses 200 KB | 50 | 142.6 → 99.7 | 348.3 → 501.1 | 77.4 → 57.1 | 31 → 0 |
+| Messages 转 Responses 200 KB | 200 | 631 → 407.1 | 322.6 → 469.4 | 318.6 → 161.8 | 255 → 0 |
+| Messages 转 Responses 2 MB | 1 | 24.1 → 16.1 | 40.8 → 56 | 23.4 → 15.3 | 0 → 0 |
+| Messages 转 Responses 2 MB | 50 | 1174.9 → 262.5 | 43.4 → 187.4 | 995.3 → 185.8 | 56 → 0 |
+
+直通 2 MB、并发 1 的完成时间从 **5.3 增至 6.5 ms**，原因没查清。直通 2 KB、并发 200 也从 39.8 增至 67 ms。两版都出现过连接被拒，不能据此推断 #162 的线程效果。
+
+另测 10 条直通小流与大请求并行时的最大事件间隔。三轮中位数在 200 KB 时为 34.4 → 34.9 ms，2 MB 时为 56.6 → 47.5 ms。
+
+## 8. 和 AxonHub 比
+
+DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思考用 thinking disabled。两项都只读过代码。客户端归属头按项目规则保留，未采用 AxonHub 的 Codex 头清理。
+
+学它的：收完整个请求再选路；历史思考签名挂在工具调用上；没有编号的 Codex 启动项名单；推理按项分开；严格工具用 VALIDATED。
+
+和它不一样的：
+
+| 项目 | 我们 | AxonHub | 依据 |
+|---|---|---|---|
+| 智谱不许用工具 | 不发工具 | 改成 auto，模型仍可能调用工具 | 读代码；假上游验证过我们发的内容 |
+| Chat 客户端收图 | 放在 images，正文不变 | 把正文改成数组，只认字符串的客户端会读坏 | 读代码 |
+| 丢掉的字段 | 记进请求详情 | 多数不记 | 读代码 |
+| 超长报错给 Claude | 带固定标记，能触发自动压缩 | 没找到同类处理 | 假上游加真实 Claude Code |
+
+逐条重审还没做完。待讨论：Gemini 缺签名时的占位值。
+
+## 9. 没做的和没验证的
+
+没做：
+- Chat 客户端只能收 annotations，不向 Chat 上游推测搜索专用型号。Gemini 不混用函数和搜索。没有价表能力、仅缓存搜索或未知渠道混用可选搜索时，按原厂工具策略处理。打开网页、页内查找不转成搜索。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，无法写上限的渠道可能多次搜索。
+- Claude 搜索单独收费，[官方价格](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)为每千次 10 美元，另计 Token。跨协议转 Claude 默认关闭。费用插件只收到 Token，未计搜索次数。跨协议遇到 pause_turn 保留正文并按未完成收尾，记录停止原因损失，不自动续跑。未验证真实厂商、计费或客户端对无密文引用的处理。
+- Claude 客户端收图（另有人在做）。
+- MiniMax 关思考：没找到官方写法。
+- 切换中转站后旧思考签名让官方 Claude 回 400：现在靠去掉思考重试和固定标记，没专门实测。
+- 大请求在没有分片的路径上的发送、客户端侧长时间空闲的关闭时间。
+
+没验证：
+- 标“只读过代码”的各行只过了编译。
+- 除 DeepSeek 的直连确认外，转换路径没有逐项打真实上游。
+- Claude Code 的自动压缩请求头值没看到。
+
+## 10. 做法出处
+
+| 功能（位置） | 抄的源码 |
+|---|---|
+| `translate-respan`<br/>`plugins/translate`（自己实现，未用 respan） | [respan-gateway `src/lib.rs:19-27`](https://github.com/respanai/respan-gateway/blob/1bfda572988ff062ee9ffe11ce168514a0b6d48f/crates/formats/conversation-http/src/lib.rs#L19-L27)，依赖 |
+| `translate`：签名<br/>`plugins/translate/src/signature.rs` | [pansy `proto/mod.rs:134-201`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/mod.rs#L134-L201)，移植<br/>[Switchyard `responses/mod.rs:85-103`](https://github.com/NVIDIA-NeMo/Switchyard/blob/718e0ef1efcce6eeec84948c45bd72705d3bf3a0/crates/switchyard-translation/src/codecs/responses/mod.rs#L85-L103)，移植 |
+| `translate`：推理回传<br/>`plugins/translate/src/carry.rs` | [pansy `proto/chat.rs:317-319`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/chat.rs#L317-L319)，移植<br/>[CLIProxyAPI `claude/openai_claude_request.go:213-226`](https://github.com/router-for-me/CLIProxyAPI/blob/41c5a700726273757b3b754fea054f6ebc31e68d/internal/translator/openai/claude/openai_claude_request.go#L213-L226)，移植<br/>[CLIProxyAPI `claude/openai_claude_request.go:352-360`](https://github.com/router-for-me/CLIProxyAPI/blob/41c5a700726273757b3b754fea054f6ebc31e68d/internal/translator/openai/claude/openai_claude_request.go#L352-L360)，移植 |
+| `translate`：自定义工具<br/>`plugins/translate/src/custom_tools.rs` | [pansy `proto/responses.rs:78-101`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/responses.rs#L78-L101)，移植<br/>[pansy `proto/responses.rs:582-606`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/responses.rs#L582-L606)，移植 |
+| `translate`：缓存断点<br/>`plugins/translate/src/cache_marks.rs` | [CLIProxyAPI `executor/claude_executor_cloaking.go:5450-5530`](https://github.com/router-for-me/CLIProxyAPI/blob/41c5a700726273757b3b754fea054f6ebc31e68d/internal/runtime/executor/claude_executor_cloaking.go#L5450-L5530)，移植<br/>[axonhub `anthropic/ensure_cache_control.go:225-231`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/llm/transformer/anthropic/ensure_cache_control.go#L225-L231)，重写 |
+| `translate`：丢失报告<br/>`plugins/translate` | [Switchyard `src/util.rs:55-68`](https://github.com/NVIDIA-NeMo/Switchyard/blob/718e0ef1efcce6eeec84948c45bd72705d3bf3a0/crates/switchyard-translation/src/util.rs#L55-L68)，移植<br/>[Switchyard `src/diagnostic.rs`](https://github.com/NVIDIA-NeMo/Switchyard/blob/718e0ef1efcce6eeec84948c45bd72705d3bf3a0/crates/switchyard-translation/src/diagnostic.rs)，移植 |
+
+## 11. 并发
+
+源码路径从 `src/` 算起，SDK 另标。下面两组实测都接本机假上游。
+
+- #162 在合入 #161 前的 `743a2b4` 上测了三轮，每轮 1000 条新连接。客户端被拒从 0/360/16 变为 0/0/0，另有 152 次上游被拒返回 502。65 条慢上传均收到 413，64 条约 2 秒关闭，1 条提前关闭。
+- #161 在单工作线程的 `a60371a` 上，单账号 200 个请求全成功，峰值 3。双账号各发 30 和 20 个，全成功，峰值分别为 3 和 2，结束均归零。占满后第 4 个请求等待 100 ms 取消，未发给上游。连续两分钟各放行 4 次，第 5 次均回 429。多线程竞争只推演过。
+
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 接收连接 | 与 sub2api 交给 HTTP 服务监听不同，Windows 传 -4096，其他系统传 4096，给突发握手留队列。客户端中止就接下一个，其他接受错误提示后等 50 ms，避免空转。拒收正文后最多同时续读 64 条，每条限 2 秒、64 MiB，让客户端读到错误 | 部分实测 | #116、#162，lib.rs bind、server.rs serve、forward/upload.rs drain。未注入句柄不足。对照 sub2api backend/internal/server/http.go:121 |
+| 线程和插件 | 用 Tokio 可用并行度，允许 TOKIO_WORKER_THREADS 指定；超过 256 KiB 的同步正文处理用 block_in_place，让其他任务继续运行。与 new-api 分任务读写流不同，不给每条流再建处理队列。插件钩子不统一加锁，SDK 要求 Plugin 可跨线程共享，每份转换状态只由独占引用修改 | 只读过代码 | #162，lib.rs Gateway::start、forward/proxy.rs apart、plugins/instance.rs call、plugins/mod.rs Conversion::event、sdk/src/lib.rs Plugin。未用测试版定线程数，手写 ABI 的 DLL 须遵守同一契约。对照 new-api relay/helper/stream_scanner.go:298 |
+| 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
+| 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，纯冷却最多等 60 秒。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
+| 账号排队保活 | 流式 HTTP 等账号累计满 60 秒提交 200 和 SSE 头，立即保活，随后每 30 秒一次。保留原排位，交付内容前仍可换账号。之后不能补回上游请求编号、限额等响应头，失败发流内错误。非流式、上下文压缩、WebSocket、Gemini 未指定 alt=sse 和等待正文额度时不保活。提前提交后不向 SSE 拼接压缩正文或普通 JSON | 部分实测 | #163，b7c9c54 假上游实测 Messages 在 60.011、90.010 秒收到 ping，非 Codex Responses 在 60.009、90.008 秒收到注释。两者和 Messages 转 Responses 都只有一个开头。上游 500 发流内错误并记失败，排队断开未到上游。Gemini 和非 SSE 处理只读过代码，forward/proxy.rs queued、receive、hold，server.rs Body::Waiting，forward/relay.rs ping |
+| 连上游 | 按代理和访问权限分池，按目标去重预热；HTTP/1 每主机空闲位从 16 增至 64，覆盖 50 并发，跟随 AxonHub 在 90 秒回收。按物理连接识别复用，结束后限量读尾部，减少新建 TCP 和临时端口耗尽 | 部分实测 | #157，lib.rs warm、forward/upstream.rs pooled、pick、reused。5503 次请求的业务 TCP 从 129 条降至 50 条；第 7 节两版日志中上游 10048 从 433 次降至 0 次，未单独验证各措施的贡献。对照 AxonHub llm/httpclient/client.go:76 |
+| 重试和冷却 | 默认试完候选，可设尝试次数。按规则读取 Retry-After 并冷却出错目标，健康候选可立即接手，避免统一等待。结果未知时的重放见第 5 节，上游排队保活见第 4 节 | 只读过代码 | #156、#157，forward/proxy.rs run、hold、routing/rules.rs retry_after。对照 sub2api backend/internal/service/gateway_forward.go:87 的指数退避 |
+| 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |
+| 日志和费用落盘 | 队列限 4096 条、32 MiB，SQLite 写线程每批最多 256 条，正常写完非满批后等 10 ms。为避免转发等待磁盘，超字节预算先去正文再去头，明细放不下就折入小时汇总。与 sub2api 默认满队列后同步执行不同 | 只读过代码 | #46，store/mod.rs Queue::push、fold、store/writer.rs run、flush、leave。退出时仍未写入的明细和汇总可能丢失，未保存条数不能还原内容。对照 sub2api backend/internal/service/usage_record_worker_pool.go:178 |
+| 停机和更新 | 和 new-api 一样分阶段退出，先停接收，给连接 3 秒收尾，再给运行时 1 秒，最后给存储 2 秒处理余项。更新每 200 ms 查看在途请求，最多等 300 秒，避免一直装不上 | 只读过代码 | #135、#162，lib.rs Gateway::shutdown、server.rs serve、store/mod.rs close、update.rs replace。对照 new-api main.go:272 |
+
+### 不照搬的做法
+
+| 做法 | 原因 |
+|---|---|
+| Redis 名额和租约 | 单进程可用原子计数和守卫归还，无需跨实例协调 |
+| 单独给粘性账号排队 120 秒 | 优先换可用账号，所有账号共用等位设置，流式排队保活见并发章 |
+| 专用工作线程池 | 已有 Tokio 调度和独立写线程，额外线程会增加常驻内存 |
+| 每个账号单独建池 | 同一代理和访问策略下可共享空闲连接，避免重复保留 |
+| 上游 HTTP/2 | 现有 HTTP/1 复用已减少新连接，尚未验证代理协商、回退和多路流取消 |
+
+### 没做的和没验证的
+
+| 项目 | 状态 | 原因或边界 |
+|---|---|---|
+| 慢请求头期限 | 没做 | 本机收益有限，直接启用计时器可能误关空闲长连接 |
+| 等待人数上限、并行建连限制、重试抖动、额外正文预算 | 没做 | 没有证据表明这些是瓶颈。等待期限和正文额度按需设置 |
+| 更新交接窗口 | 没做 | 在途数归零到安装接手之间仍可能进来新请求，另行处理 |
+| 异常退出丢明细 | 只读过代码 | 未测强杀或磁盘持续不可写时的损失量，不保证零丢失 |
+| 联网搜索次数计费 | 没做 | #153 的限制见第 9 节，不能用 Token 费用推算搜索次数 |

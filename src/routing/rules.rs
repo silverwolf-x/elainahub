@@ -1,8 +1,11 @@
 //! 失败判定。一次尝试的结果按表自上而下，先命中的那一行决定冷却范围和下一步。
 //! 编号和参数见 docs/architecture.md 10.5，R35 见 docs/plans/07-failover-commit.md。
 //! 时间 O(行数 + 错误正文)，只在失败时跑。
+use std::sync::LazyLock;
+
 use elaina_plugin::operation;
 use hyper::HeaderMap;
+use regex_lite::Regex;
 use serde_json::Value;
 
 use crate::said::Said;
@@ -25,7 +28,7 @@ pub enum Lost {
     Committed,
     /// 没连上，请求没有发出。
     Connect,
-    /// 复用的旧连接断开，一个响应字节都没收到。
+    /// 复用的旧连接断开，本次请求没有写出任何字节。
     Reused,
     /// 流式请求迟迟没有首个事件。
     FirstEvent,
@@ -54,6 +57,8 @@ pub struct Seen<'a> {
     pub renewed: bool,
     /// 这个请求已经剥过一次加密推理。
     pub stripped: bool,
+    /// 这次发送的顶层缓存标记由转换插件添加，且还没去掉重试过。
+    pub auto_cache: bool,
     /// 客户端让原厂压缩这段对话。
     pub remote: bool,
     /// 剥过加密推理以后，对话里还有压缩密文。
@@ -121,6 +126,14 @@ pub static RULES: &[Rule] = rules! {
     41 None         StripOnce   None, |f| {
         !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
+    47 None         StripOnce   None, |f| {
+        !f.seen.stripped && f.seen.op != operation::COUNT_TOKENS && f.seen.status == 400
+            && f.text.contains("in the thinking mode must be passed back")
+    };
+    // 有的第三方 Claude 接口可能不认顶层 cache_control（自动缓存）。只认明说不认这个字段的报错。
+    48 None         StripOnce   None, |f| {
+        f.seen.auto_cache && f.seen.op == operation::GENERATE && f.seen.status == 400 && f.rejects_auto_cache()
+    };
     46 None         Candidate   None, |f| {
         f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
@@ -167,7 +180,17 @@ const CODES: [&str; 8] = [
     "/code",
     "/type",
 ];
-const MESSAGES: [&str; 6] = ["/error/message", "/response/error/message", "/message", "/error", "/detail", "/msg"];
+const MESSAGES: [&str; 9] = [
+    "/error/message",
+    "/error/error/message",
+    "/errors/message",
+    "/errors/0/message",
+    "/response/error/message",
+    "/message",
+    "/error",
+    "/detail",
+    "/msg",
+];
 
 fn strings<'a>(json: &'a Value, at: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
     at.iter().filter_map(|p| json.pointer(p)?.as_str())
@@ -354,7 +377,36 @@ impl<'a> Facts<'a> {
         }
     }
 
+    // 中转站会包前缀、追加请求编号。只匹配字段附近的拒绝原因。时间 O(错误长度)，额外空间 O(JSON 深度)。
+    fn rejects_auto_cache(&self) -> bool {
+        static REJECTED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r#"\bcache_control\b['"`:\s]*(?:is )?(?:extra inputs are not permitted|not supported|not allowed|unknown field|unsupported)\b"#,
+                r#"|\b(?:unknown|unrecognized|unexpected|unsupported) (?:top-level )?(?:field|parameter|argument)['"`:\s]*(?:[\w*]+\.)*cache_control\b"#,
+            ))
+            .expect("cache_control rejection pattern")
+        });
+        static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)\b(?:messages|tools|system)\s*(?:[./]\d+\b|\[\s*['"]?\d+)"#)
+                .expect("cache_control block path")
+        });
+        if !REJECTED.is_match(&self.text) || BLOCK.is_match(&self.text) {
+            return false;
+        }
+        let Some(json) = &self.json else { return true };
+        ["param", "path", "loc"].iter().filter_map(|key| find(json, key)).all(|path| {
+            !path.as_str().is_some_and(|s| BLOCK.is_match(s))
+                && !path.as_array().is_some_and(|parts| {
+                    parts.iter().filter_map(Value::as_str).any(|s| {
+                        matches!(s, "messages" | "tools" | "system") || BLOCK.is_match(s)
+                    })
+                })
+        })
+    }
+
     fn foreign_reasoning(&self) -> bool {
+        // Claude 的原文有时给字段名加反引号。
+        let plain = || self.text.replace('`', "");
         self.seen.status == 400
             && (self.code(&["invalid_encrypted_content"])
                 || self.text.contains("encrypted")
@@ -364,7 +416,14 @@ impl<'a> Facts<'a> {
                         "could not be decrypted",
                         "not issued to",
                     ])
-                || self.text.contains("items are not persisted when"))
+                || self.text.contains("items are not persisted when")
+                // Claude 思考块的签名无效、和这段对话对不上，或密文块读不了。原文出自 sub2api 的
+                // `gateway_upstream_response.go` 和 magpie 的 `thinking_bound.go`，没有实测过。
+                // `invalid ` 带空格，免得认到错误类型 `invalid_request_error` 上。
+                || Some(plain()).is_some_and(|text| {
+                    text.contains("invalid signature in thinking")
+                        || text.contains("redacted_thinking") && text.contains("invalid ")
+                }))
     }
 }
 
