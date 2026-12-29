@@ -5,7 +5,7 @@ group = "detect"
 icon = "fingerprint"
 default = true
 name = { zh = "模型指纹", en = "Model fingerprint" }
-about = { zh = "让上游生成随机数，按数字分布匹配最接近的模型。", en = "Asks for random numbers and finds the model whose choices look closest." }
+about = { zh = "让上游生成随机数，按数字分布匹配最接近的模型。", en = "Asks the upstream for random numbers and matches their distribution to the closest model." }
 off = { zh = "“测试”不再检测模型指纹", en = "Test no longer checks the model fingerprint" }
 spends = true
 
@@ -31,7 +31,7 @@ sql = "SELECT time_ms AS time, model, first, valid, ranking FROM ft_model_finger
 columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
     { key = "model", kind = "text", label = { zh = "请求模型", en = "Requested model" } },
-    { key = "first", kind = "text", label = { zh = "最接近模型", en = "Closest" } },
+    { key = "first", kind = "text", label = { zh = "最接近模型", en = "Closest model" } },
     { key = "valid", kind = "number", label = { zh = "有效样本（共 3 个）", en = "Valid samples (of 3)" } },
     { key = "ranking", kind = "text", label = { zh = "前三名及得分", en = "Top three with scores" } },
 ]
@@ -43,10 +43,10 @@ label = { zh = "每个账号最近一次", en = "Latest per account" }
 sql = "SELECT max(time_ms) AS time, channel, account, model, verdict, first, ranking FROM ft_model_fingerprint GROUP BY account ORDER BY time DESC"
 columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
-    { key = "channel", kind = "number", label = { zh = "渠道编号", en = "Channel ID" } },
-    { key = "account", kind = "number", label = { zh = "账号编号", en = "Account ID" } },
+    { key = "channel", kind = "number", label = { zh = "渠道 ID", en = "Channel ID" } },
+    { key = "account", kind = "number", label = { zh = "账号 ID", en = "Account ID" } },
     { key = "model", kind = "text", label = { zh = "请求模型", en = "Requested model" } },
-    { key = "verdict", kind = "text", label = { zh = "结论", en = "Verdict" }, values = { match = { zh = "像", en = "Match" }, mismatch = { zh = "不像", en = "No match" }, unknown = { zh = "看不准", en = "Unclear" } } },
-    { key = "first", kind = "text", label = { zh = "最接近模型", en = "Closest" } },
+    { key = "verdict", kind = "text", label = { zh = "结论", en = "Verdict" }, values = { match = { zh = "一致", en = "Match" }, mismatch = { zh = "不一致", en = "Mismatch" }, unknown = { zh = "无法判断", en = "Inconclusive" } } },
+    { key = "first", kind = "text", label = { zh = "最接近模型", en = "Closest model" } },
     { key = "ranking", kind = "text", label = { zh = "前三名及得分", en = "Top three with scores" } },
 ]
