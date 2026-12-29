@@ -459,7 +459,7 @@ async fn answer(
     if (parts.method.as_str(), path) == ("POST", &["session"][..]) {
         return session(app, &parts.headers, body).await.map(Answer::Key);
     }
-    // 登录页要知道能给哪种登录办法。
+    // 登录页要知道能给哪种登录办法，也显示版本号，所以没登录就能看到版本。
     if (parts.method.as_str(), path) == ("GET", &["session"][..]) {
         let config = app.config();
         if !same_site(&parts.headers, &config.allowed_hosts) {
@@ -467,7 +467,7 @@ async fn answer(
         }
         let local = this_machine(&parts.headers, &config.allowed_hosts, loopback);
         let tray = local && app.panel.get().is_some();
-        return Ok(Answer::Json(json!({ "tray": tray, "local": local, "language": config.language })));
+        return Ok(Answer::Json(json!({ "tray": tray, "local": local, "language": config.language, "version": env!("ELAINA_VERSION") })));
     }
     if (parts.method.as_str(), path) == ("POST", &["session", "open"][..]) {
         return open_session(app, &parts.headers, loopback, body).await.map(Answer::Json);

@@ -83,8 +83,8 @@ function Strip(props: { note: Note; layer: number }) {
       note.left -= Date.now() - from;
     });
   });
-  // 窄屏要让开底部导航（高 55）；抽屉和对话框里要让开底部按钮条；勾了行时要让开操作条。
-  const lift = () => insets().bottom + (props.layer || windowSize().width < 760 ? 67 : 20) + (!props.layer && floating() ? 72 : 0);
+  // 窄屏要让开底部导航（高 71，含版本号一行）；抽屉和对话框里要让开底部按钮条；勾了行时要让开操作条。
+  const lift = () => insets().bottom + (props.layer ? 67 : windowSize().width < 760 ? 83 : 20) + (!props.layer && floating() ? 72 : 0);
   const press = `h-7 justify-center rounded-md hover:bg-tip-foreground/25 active:bg-tip-foreground/35 ${WASH} ${RING}`;
   return (
     // 用 bottom 抬高，不用内边距：内边距那一块会挡住下面的导航和抽屉按钮。

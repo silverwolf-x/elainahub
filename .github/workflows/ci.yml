@@ -2,22 +2,24 @@ name: ci
 
 # 线上只编译，测试在本机（.github/scripts/test-local.mjs）。每种事件最多跑一个任务。见 docs/ci.md。
 on:
+  # 草稿不编：转成“可以合并”（ready_for_review）时编一次，之后的推送照编。
   pull_request:
     branches: [dev, main]
+    types: [opened, reopened, ready_for_review, synchronize]
   push:
-    branches: [dev, main]
+    branches: [main]
     tags: ["v*"]
     # 只有依赖或编译环境变了才重存缓存。标签推送不受路径过滤影响。
     paths: ["**/Cargo.toml", ".cargo/**", ".github/workflows/ci.yml", ".github/scripts/check.sh"]
-  # 手动补存缓存，在 dev 或 main 上跑。新的 Rust 稳定版出来后各跑一次。
+  # 手动要程序时在任何分支上跑，传和 PR 一样的产物。在 dev 或 main 上跑还会补存缓存。
   workflow_dispatch:
     inputs:
-      optimized:
-        description: 改编一份和发布同样优化的主程序，供本机测速，不存缓存也不发版
+      test_build:
+        description: 编一份测试版主程序：编译方式和正式版相同，只供本机测试，不发布，不存缓存
         type: boolean
         default: false
 
-# dev、main 上的运行各自排队，后一个接着前一个存的缓存编。同一个 PR 的旧运行取消。
+# 同一分支上 push 和手动的运行各自排队，后一个接着前一个存的缓存编。同一个 PR 的旧运行取消。
 concurrency:
   group: ci-${{ github.event.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -29,11 +31,14 @@ defaults:
     shell: bash
 
 jobs:
-  # PR 上编译并传产物。合并进 dev 或 main 后依赖或编译环境变了，编同样的东西，把缓存存给之后的 PR。
-  # PR 只读得到自己目标分支和 main 的缓存，所以两边各存一份。刚从 main 开出来的 dev 不用再编。
+  # 非草稿 PR 和手动运行编译并传产物。合进 main 后依赖或编译环境变了，编同样的 Rust，把缓存存给之后的 PR。
+  # PR 只读得到自己目标分支和 main 的缓存。
   # main 的分支规则按名字要求这个检查通过。改名要连仓库设置里的规则一起改；PR 不能加路径过滤，没跑就合不了。
   build:
-    if: github.event_name == 'pull_request' || contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !github.event.created
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request' && !github.event.pull_request.draft ||
+      github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -45,6 +50,10 @@ jobs:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
       # 编译警告判为失败。不用 RUSTFLAGS，它会盖掉 .cargo/config.toml。
       CARGO_BUILD_WARNINGS: deny
+      # PR 分支的提交，别的事件里为空。版本号带的是它，见 check.sh 的 version。
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # 手动运行没有分流结果，Rust 和界面都编、都传。只编测试版时除外。
+      FULL: ${{ github.event_name == 'workflow_dispatch' && !inputs.test_build }}
     steps:
       # 一个文件要匹配某条正向规则、又不匹配任何 ! 规则才算数。改名的文件新旧路径都算。
       # 只在 PR 上有输出。别的事件里 != 'false' 成立，== 'true' 不成立，下面的条件靠这个区分。
@@ -62,9 +71,12 @@ jobs:
         run: |
           echo "::error::这个 PR 只改了文档。把它并进相关的功能 PR，不单独合并。"
           exit 1
+      # 版本号要数标签之后的提交：取全部提交和标签，旧的目录树和文件不取。
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+          filter: tree:0
       - &toolchain
         if: steps.changes.outputs.rust != 'false'
         uses: dtolnay/rust-toolchain@stable
@@ -80,25 +92,25 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: build
-          save-if: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' && !inputs.optimized }}
+          save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !inputs.test_build }}
       - name: Compile
-        if: steps.changes.outputs.rust != 'false' && !inputs.optimized
+        if: steps.changes.outputs.rust != 'false' && !inputs.test_build
         run: bash .github/scripts/check.sh job_build
       - uses: actions/upload-artifact@v7
-        if: steps.changes.outputs.rust == 'true'
+        if: steps.changes.outputs.rust == 'true' || env.FULL == 'true'
         with:
           name: build
           path: dist/build
           retention-days: 7
           overwrite: true
           if-no-files-found: error
-      - name: Optimized program
-        if: inputs.optimized
+      - name: Test build
+        if: inputs.test_build
         run: bash .github/scripts/check.sh job_exe
       - uses: actions/upload-artifact@v7
-        if: inputs.optimized
+        if: inputs.test_build
         with:
-          name: optimized
+          name: test-build
           path: target/x86_64-pc-windows-msvc/release/elainahub.exe
           retention-days: 7
           overwrite: true
@@ -107,14 +119,14 @@ jobs:
       # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
       - &nsh
         name: Install NSH
-        if: steps.changes.outputs.ui == 'true' || github.ref_type == 'tag'
+        if: steps.changes.outputs.ui == 'true' || env.FULL == 'true' || github.ref_type == 'tag'
         uses: native-shell/setup-nsh@v1
       - &ui
         name: Package the UI
-        if: steps.changes.outputs.ui == 'true' || github.ref_type == 'tag'
+        if: steps.changes.outputs.ui == 'true' || env.FULL == 'true' || github.ref_type == 'tag'
         run: bash .github/scripts/ui.sh
       - uses: actions/upload-artifact@v7
-        if: steps.changes.outputs.ui == 'true'
+        if: steps.changes.outputs.ui == 'true' || env.FULL == 'true'
         with:
           name: ui
           path: |
