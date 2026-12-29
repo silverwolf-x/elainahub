@@ -89,8 +89,11 @@
 | --- | --- | --- | --- |
 | `site.no_login` | balance、ratio | 粘贴密钥来的，没有登录 | “登录站点”按钮 |
 | `site.not_checked` | balance | 登录了，还没查到第一次 | 等待 |
-| `site.query_failed` | balance | 查询失败，详情在 `balance.error` | 显示原因 |
+| `site.login_expired` | balance | 重新登录就能好：401、登录接口被拒、要验证码或两步验证、没返回令牌、令牌含非法字符、存的密钥解不开。原话在 `balance.error` | “登录站点”按钮 |
+| `site.query_failed` | balance | 别的查询失败（含缺权限的 403），详情在 `balance.error` | 显示原因 |
 | `site.no_ratio` | ratio | 站点列出的分组没有数字倍率（例如 `auto`），或还没有分组 | 显示原因 |
+
+站点余额每查一次（`checked_ms` 变了）推一次 `config` 事件，页面收到后重读。
 
 单个账号的 `balance.error`、`balance.rate_why` 照旧（粘贴的密钥是 `balance.unsupported`、`rate.unsupported` 等）。没登录时不显示倍率，也不编站点余额。登录过但还没有分组的站点也给 `balance`。
 

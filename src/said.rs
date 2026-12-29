@@ -51,6 +51,10 @@ impl Said {
         self
     }
 
+    pub(crate) fn arg(&self, name: &str) -> Option<&Value> {
+        self.args.get(name)
+    }
+
     /// 时间 O(译文长 + 参数长)。缺译文时退到英文，再退到中文，都没有就写编号。
     pub fn text(&self, language: &str) -> String {
         let language = if known(language) { language } else { DEFAULT };

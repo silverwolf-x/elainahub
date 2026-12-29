@@ -287,6 +287,20 @@ where
     }
 }
 
+/// 查余额失败里，重新登录就能好的。缺权限的 403 不算，那是令牌没勾权限。
+fn needs_login(error: &Said) -> bool {
+    let Some(why) = error.arg("why") else { return false };
+    match why["key"].as_str().unwrap_or_default() {
+        // 401 是令牌或密码不认了；new-api 密码错是 200，所以登录接口被拒也算，限流和站点自己出错不算。
+        "site.refused" => {
+            let login = why["args"]["path"].as_str().is_some_and(|path| path.ends_with("/login"));
+            why["args"]["status"].as_u64().is_some_and(|status| status == 401 || (login && status < 429))
+        }
+        "site.captcha" | "site.two_factor" | "site.no_token" | "site.token_invalid" | "error.key_lost" => true,
+        _ => false,
+    }
+}
+
 /// 导入过的站点。不带密码和令牌。
 pub(super) fn items(app: &App, config: &Config) -> Vec<Value> {
     let synced = app.synced();
@@ -297,6 +311,8 @@ pub(super) fn items(app: &App, config: &Config) -> Vec<Value> {
         // 没有余额、倍率时的原因码，见 docs/plans/110。
         let why_balance = match &balance {
             None => Some("site.no_login"),
+            // 站点的原话还在 `balance.error` 里。
+            Some(balance) if balance.error.as_ref().is_some_and(needs_login) => Some("site.login_expired"),
             Some(balance) if balance.error.is_some() => Some("site.query_failed"),
             Some(balance) if balance.checked_ms == 0 => Some("site.not_checked"),
             Some(_) => None,
