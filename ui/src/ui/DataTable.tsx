@@ -100,7 +100,8 @@ export function DataTable<T extends { id: string | number }>(props: {
   });
   const count = computed(() => view().length);
   const data = computed(() => Array.from({ length: count() }, () => ROW));
-  const ordered = computed(() => props.layout?.arrange(props.columns) ?? props.columns);
+  /** 页面每次刷新都可能给一个新数组。里面还是那几列就当没变，不然格子全部重建，开着的菜单会关，焦点会丢。O(列数)。 */
+  const ordered = computed(() => props.layout?.arrange(props.columns) ?? props.columns, { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
   const isShown = (one: Column<T>) => props.layout?.isShown(one) ?? !one.hidden;
   /** 两头的格子多空一点，和卡片标题对齐。 */
   const pads = computed(() => {
