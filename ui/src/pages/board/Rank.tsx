@@ -4,11 +4,12 @@ import { paceOf, type Protocol } from "../../api";
 import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { Amount, Brands, Card, type Column, DataTable, Empty, modelBrand, SearchField, Segmented, toast, type Tone } from "../../ui";
+import { GROW } from "../../ui/tokens";
 import { brandsOf } from "../channels/cells";
 import { accountById, byId } from "../channels/state";
 import { protocolName } from "../requests/cells";
 import { colorOf } from "./Chart";
-import { cacheOf, dim, DIMS, firstOf, type Group, groups, okRate, range, tokensOf, totals } from "./data";
+import { cacheOf, calm, dim, DIMS, firstOf, type Group, groups, okRate, range, tokensOf, totals } from "./data";
 
 const search = signal("");
 const share = (row: Group) => (totals().cost ? row.cost / totals().cost : null);
@@ -30,8 +31,8 @@ const mark = (row: Group) => {
 };
 /** 没有名字的一行筛不出来，说一声，不带着空条件跳过去。 */
 const see = (row: Group, more: Record<string, string> = {}) => { if (row.id) toRequests({ range: range(), [dim()]: row.id, ...more }); else toast(t("board.no_filter")); };
-/** 三个快慢好坏的指标，没有数据的不上色。 */
-const toned = (value: (row: Group) => number | null, level: (value: number) => Tone) => (row: Group) => { const now = value(row); return now === null ? undefined : level(now); };
+/** 三个快慢好坏的指标，只标差的，没有数据的不上色。 */
+const toned = (value: (row: Group) => number | null, level: (value: number) => Tone) => (row: Group) => { const now = value(row); return now === null ? undefined : calm(level(now)); };
 
 function Name(props: { row: Group }) {
   return (
@@ -45,7 +46,7 @@ function Name(props: { row: Group }) {
 function Share(props: { row: Group }) {
   return (
     <View class="w-full flex-row items-center gap-3">
-      <View class="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${dim() === "model" ? colorOf(props.row.id) : "bg-edge"}`} style={{ width: `${(share(props.row) ?? 0) * 100}%` }} /></View>
+      <View class="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${dim() === "model" ? colorOf(props.row.id) : "bg-edge"}`} style={{ width: `${(share(props.row) ?? 0) * 100}%` }} /></View>
       <View class="w-13"><Amount kind="percent" value={share(props.row)} /></View>
     </View>
   );
@@ -53,17 +54,17 @@ function Share(props: { row: Group }) {
 const Change = (props: { value: number | null }) => <Text class={`text-right text-sm tabular-nums ${props.value === null ? "text-faint" : "text-muted-foreground"}`}>{props.value === null ? "–" : `${props.value >= 0 ? "▲" : "▼"}${(Math.abs(props.value) * 100).toFixed(1)}%`}</Text>;
 
 const columns: Column<Group>[] = [
-  { key: "name", get title() { return t("common.name"); }, width: 200, share: 2, sort: title, cell: (row) => <Name row={row()} /> },
-  { key: "share", get title() { return t("board.share"); }, width: 180, sort: share, cell: (row) => <Share row={row()} /> },
-  { key: "cost", get title() { return t("common.cost"); }, icon: "cost", width: 112, sort: (row) => row.cost, amount: { kind: "money", value: (row) => row.cost, strong: true } },
-  { key: "change", get title() { return t("board.change"); }, get note() { return t("board.change_note"); }, width: 88, align: "end", sort: change, cell: (row) => <Change value={change(row())} /> },
-  { key: "requests", get title() { return t("nav.requests"); }, icon: "requests", width: 92, sort: (row) => row.requests, amount: { kind: "count", value: (row) => row.requests } },
-  { key: "tokens", get title() { return t("common.tokens"); }, icon: "tokens", width: 96, sort: tokensOf, amount: { kind: "tokens", value: tokensOf } },
-  { key: "cache", get title() { return t("common.cache_rate"); }, icon: "cache", width: 116, sort: cacheOf, amount: { kind: "percent", value: cacheOf, tone: toned(cacheOf, T.level.cache) } },
-  { key: "ok", get title() { return t("board.success"); }, icon: "ok", width: 96, sort: okRate, amount: { kind: "percent", value: okRate, tone: (row) => { const rate = okRate(row) ?? 1; return rate < 0.8 ? "red" : rate < 0.9 ? "yellow" : "default"; } },
+  { key: "name", get title() { return t("common.name"); }, width: 188, share: 2, sort: title, cell: (row) => <Name row={row()} /> },
+  { key: "share", get title() { return t("board.share"); }, get width() { return windowSize().width < 1400 ? 116 : 180; }, sort: share, cell: (row) => <Share row={row()} /> },
+  { key: "cost", get title() { return t("common.cost"); }, icon: "cost", width: 100, sort: (row) => row.cost, amount: { kind: "money", value: (row) => row.cost, strong: true } },
+  { key: "change", get title() { return t("board.change"); }, get note() { return t("board.change_note"); }, width: 80, align: "end", sort: change, cell: (row) => <Change value={change(row())} /> },
+  { key: "requests", get title() { return t("nav.requests"); }, icon: "requests", width: 80, sort: (row) => row.requests, amount: { kind: "count", value: (row) => row.requests } },
+  { key: "tokens", get title() { return t("common.tokens"); }, icon: "tokens", width: 84, sort: tokensOf, amount: { kind: "tokens", value: tokensOf } },
+  { key: "cache", get title() { return t("common.cache_rate"); }, icon: "cache", width: 108, sort: cacheOf, amount: { kind: "percent", value: cacheOf, tone: toned(cacheOf, T.level.cache) } },
+  { key: "ok", get title() { return t("board.success"); }, icon: "ok", width: 88, sort: okRate, amount: { kind: "percent", value: okRate, tone: (row) => { const rate = okRate(row) ?? 1; return rate < 0.8 ? "red" : rate < 0.9 ? "yellow" : "default"; } },
     press: (row) => see(row, row.errors ? FAILURES : {}), hint: (row) => (!row.id ? t("board.no_filter") : row.errors ? t("board.see_failed") : t("board.see_these")) },
-  { key: "first", get title() { return t("common.ttft"); }, icon: "firstToken", width: 84, sort: firstOf, amount: { kind: "time", digits: 1, value: firstOf, tone: toned(firstOf, T.level.first) } },
-  { key: "speed", get title() { return t("board.speed"); }, icon: "speed", width: 92, sort: paceOf, amount: { kind: "speed", value: paceOf, tone: toned(paceOf, T.level.speed) } },
+  { key: "first", get title() { return t("common.ttft"); }, icon: "firstToken", width: 88, sort: firstOf, amount: { kind: "time", digits: 1, value: firstOf, tone: toned(firstOf, T.level.first) } },
+  { key: "speed", get title() { return t("board.speed"); }, icon: "speed", width: 88, sort: paceOf, amount: { kind: "speed", value: paceOf, tone: toned(paceOf, T.level.speed) } },
 ];
 
 export function Rank() {

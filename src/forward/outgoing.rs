@@ -23,8 +23,8 @@ const NOT_FORWARDED: [&str; 4] = ["host", "content-length", "accept-encoding", "
 /// 属于签发它的那个账号，换了账号就不能带过去。
 pub(crate) const TURN_STATE: &str = "x-codex-turn-state";
 /// 换协议时不能带过去的头。
-const NATIVE_PREFIXES: [&str; 7] =
-    ["anthropic-", "openai-", "x-stainless-", "x-codex-", "x-claude-", "x-goog-", "content-type"];
+const NATIVE_PREFIXES: [&str; 8] =
+    ["anthropic-", "openai-", "x-openai-", "x-stainless-", "x-codex-", "x-claude-", "x-goog-", "content-type"];
 
 /// 转换插件要知道的渠道信息：预设里的怪癖，加上厂商名。通用预设说不出是哪家，就不写厂商。O(怪癖数)。
 pub(crate) fn quirks(channel: &Channel) -> String {

@@ -16,6 +16,8 @@ export const short = (id: string) => id.slice(-4);
 export const converted = (row: Row) => !!row.upstream_protocol && row.upstream_protocol !== row.protocol;
 /** 三选一，和接口的 transport 一个意思：最后一次往上游发时走的什么。 */
 export const transportOf = (row: Row): Transport => (row.upstream_ws ? "ws" : row.stream ? "stream" : "sync");
+/** 客户端没要流式，整段一次回来，所以没有首字。没成功的不算，它有别的原因。 */
+export const whole = (row: Row) => !row.flying && row.result === "ok" && row.ttft_ms === null && !row.stream;
 /** 列里用的短名，Chat Completions 写 Chat。 */
 export const protocolName = (id: Row["protocol"]) => protocolPill(id).text.split(" ")[0];
 /** 换成了哪种接口，跟在箭头后面，写最短的。 */
@@ -159,10 +161,10 @@ export const columns: Column<Row>[] = [
   { key: "input", get title() { return t("common.tokens"); }, get note() { return t("requests.sort_input"); }, get width() { return tight() ? T.wide(196, 188) : 196; }, share: 2, align: "end", sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
     cell: (row) => <Usage row={row()} />, whole: true },
   { key: "cost", get title() { return t("common.cost"); }, get note() { return t("requests.cost_note"); }, get icon() { return tight() ? undefined : "cost" as const; }, get width() { return tight() ? 66 : T.wide(74, 76); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} /> },
-  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, get icon() { return tight() ? undefined : "firstToken" as const; }, get width() { return tight() ? T.wide(68, 74) : T.wide(82, 84); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
-    amount: { kind: "time", digits: 1, value: (row) => row.ttft_ms, tone: (row) => T.level.first(row.ttft_ms) },
-    // 进行中的还不知道是不是 WS，先不写。
-    second: (row) => <If when={!row().flying}><Tap label={only("transport", transportOf(row()), transportPill(transportOf(row())).text)} onPress={() => toggle("transport", transportOf(row()))}><Pill {...transportPill(transportOf(row()))} /></Tap></If> },
+  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, get icon() { return tight() ? undefined : "firstToken" as const; }, get width() { return tight() ? T.wide(68, 74) : T.wide(82, 84); }, sort: true, align: "end", press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
+    cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={1} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label tone="muted" text={transportPill("sync").text} /></If>,
+    // 进行中的还不知道是不是 WS，先不写；首字的位置已经写了非流式的不再写一遍。
+    second: (row) => <If when={!row().flying && !(whole(row()) && transportOf(row()) === "sync")}><Tap label={only("transport", transportOf(row()), transportPill(transportOf(row())).text)} onPress={() => toggle("transport", transportOf(row()))}><Pill {...transportPill(transportOf(row()))} /></Tap></If> },
   { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get icon() { return tight() ? undefined : "duration" as const; }, get width() { return tight() ? 72 : 80; }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 1, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
@@ -176,7 +178,7 @@ export function card(row: () => Row) {
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={1} value={row().duration_ms} /></View>
       <If when={row().error} else={
         <If when={used(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-x-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} />}</If>
-          <If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If>
+          <If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={whole(row())}><Mini icon="firstToken" text={transportPill("sync").text} tip={t("requests.no_ttft")} /></If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If>
           <If when={row().usage.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={row().usage.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If><If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></View></If>
       }><Label text={errorText(row().error)} size="xs" tone="red" /></If>
     </View>

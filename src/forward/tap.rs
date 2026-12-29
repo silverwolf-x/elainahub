@@ -288,6 +288,16 @@ const CHAT_TEXT: [&[u8]; 9] = [
 const GEMINI_TEXT: [&[u8]; 5] =
     [b"\"text\"", b"\"functionCall\"", b"\"inlineData\"", b"\"executableCode\"", b"\"codeExecutionResult\""];
 
+/// 停止原因是内容审核。这种回复没有文字也是上游的最终答复，换账号重发只会再扣一次。O(数据)。
+fn moderated(protocol: Protocol, data: &[u8]) -> bool {
+    let marks: &[&str] = match protocol {
+        Protocol::Chat | Protocol::Responses => &["\"content_filter\""],
+        Protocol::Messages => &["\"refusal\""],
+        Protocol::Gemini => &["\"SAFETY\"", "\"PROHIBITED_CONTENT\"", "\"BLOCKLIST\"", "\"blockReason\""],
+    };
+    marks.iter().any(|mark| has(data, mark))
+}
+
 /// `hold` 表示还没见过内容。见过之后不再细看增量。
 fn messages(kind: &[u8], data: &[u8], hold: bool) -> Look {
     match kind {
@@ -299,7 +309,12 @@ fn messages(kind: &[u8], data: &[u8], hold: bool) -> Look {
             let keep = if has(data, "\"fallback\"") { Keep::Yes } else { Keep::No };
             Look { content: !text || any_filled(data, &MESSAGES_TEXT), keep, ..QUIET }
         }
-        b"message_delta" => Look { finished: filled(data, b"\"stop_reason\"") == Some(true), keep: Keep::Yes, ..QUIET },
+        b"message_delta" => Look {
+            content: hold && moderated(Protocol::Messages, data),
+            finished: filled(data, b"\"stop_reason\"") == Some(true),
+            keep: Keep::Yes,
+            ..QUIET
+        },
         b"message_stop" => Look { finished: true, ended: true, ..QUIET },
         b"error" => Look { failed: true, ..QUIET },
         _ => content_if(true),
@@ -315,7 +330,7 @@ fn responses(kind: &[u8], data: &[u8], hold: bool, long: bool) -> Look {
         }
         b"response.in_progress" | b"response.queued" | b"codex.rate_limits" | b"keepalive" => QUIET,
         b"response.completed" => Look { content: hold && (long || output_filled(data)), ..done },
-        b"response.incomplete" => done,
+        b"response.incomplete" => Look { content: hold && moderated(Protocol::Responses, data), ..done },
         b"response.failed" | b"response.cancelled" => Look { failed: true, keep: Keep::Yes, ..QUIET },
         b"error" => Look { failed: true, ..QUIET },
         // 走 WebSocket 时有的上游报错不写类型。
@@ -373,7 +388,8 @@ fn chat(data: &[u8], hold: bool, first: bool) -> Look {
     } else {
         Keep::No
     };
-    Look { content: hold && any_filled(data, &CHAT_TEXT), finished, keep, ..QUIET }
+    let blocked = finished && moderated(Protocol::Chat, data);
+    Look { content: hold && (blocked || any_filled(data, &CHAT_TEXT)), finished, keep, ..QUIET }
 }
 
 fn gemini(data: &[u8], hold: bool, first: bool) -> Look {
@@ -382,7 +398,8 @@ fn gemini(data: &[u8], hold: bool, first: bool) -> Look {
     }
     let finished = any_filled(data, &[b"\"finishReason\"", b"\"blockReason\""]);
     let keep = if first { Keep::Yes } else { Keep::Latest };
-    Look { content: hold && any_filled(data, &GEMINI_TEXT), finished, keep, ..QUIET }
+    let blocked = finished && moderated(Protocol::Gemini, data);
+    Look { content: hold && (blocked || any_filled(data, &GEMINI_TEXT)), finished, keep, ..QUIET }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -649,7 +666,7 @@ pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
         Protocol::Responses => output_filled(body),
         Protocol::Gemini => any_filled(body, &GEMINI_TEXT),
     };
-    if good && matches!(body.trim_ascii_start().first(), Some(b'{' | b'[')) {
+    if (good || moderated(protocol, body)) && matches!(body.trim_ascii_start().first(), Some(b'{' | b'[')) {
         return Reply::Good;
     }
     let Ok(value) = serde_json::from_slice::<Value>(body) else { return Reply::Unreadable };

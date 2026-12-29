@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
-import { batch, signal } from "nsh";
+import { batch, computed, signal } from "nsh";
 import { firstOf, getUsage, inputOf, type UsageBy, type UsageRow, why } from "../../api";
 import { toRequests } from "../../shell/routes";
 import { midnight, type Range, shift, span } from "../../span";
 import * as T from "../../text";
-import { toast } from "../../ui";
+import type { Tone } from "../../ui";
 
 export type Metric = "cost" | "count" | "tokens";
 export type Dim = "model" | "channel" | "account" | "key" | "protocol";
@@ -18,13 +18,14 @@ export const metric = signal<Metric>("cost");
 export const dim = signal<Dim>("model");
 
 /** 都是总和，几段加起来还是准的；首字和速度由 api 的 firstOf、paceOf 去除。 */
-export interface Sum { requests: number; errors: number; input: number; cacheRead: number; output: number; cost: number; unpriced: number; ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number }
-export const zero = (): Sum => ({ requests: 0, errors: 0, input: 0, cacheRead: 0, output: 0, cost: 0, unpriced: 0, ttft_sum_ms: 0, ttft_n: 0, gen_ms: 0, gen_tokens: 0 });
+export interface Sum { requests: number; errors: number; input: number; cacheRead: number; cacheWrite: number; output: number; cost: number; unpriced: number; ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number }
+export const zero = (): Sum => ({ requests: 0, errors: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, unpriced: 0, ttft_sum_ms: 0, ttft_n: 0, gen_ms: 0, gen_tokens: 0 });
 function add(into: Sum, row: UsageRow) {
   into.requests += row.requests;
   into.errors += row.errors;
   into.input += inputOf(row.usage);
   into.cacheRead += row.usage.cache_read;
+  into.cacheWrite += row.usage.cache_write;
   into.output += row.usage.output;
   into.cost += row.cost_usd ?? 0;
   into.unpriced += row.unpriced;
@@ -37,6 +38,8 @@ export const tokensOf = (sum: Sum) => sum.input + sum.output;
 export const cacheOf = (sum: Sum) => (sum.input ? sum.cacheRead / sum.input : null);
 export const okRate = (sum: Sum) => (sum.requests ? 1 - sum.errors / sum.requests : null);
 export { firstOf };
+/** 仪表盘上红黄只说有问题，好的几档不上色。 */
+export const calm = (tone: Tone): Tone => (tone === "red" || tone === "yellow" ? tone : "default");
 export const valueOf = (sum: Sum, by: Metric) => (by === "cost" ? sum.cost : by === "count" ? sum.requests : tokensOf(sum));
 export const show = (value: number, by: Metric) => (by === "cost" ? T.money(value) : by === "count" ? T.count(value) : T.tokens(value));
 
@@ -46,11 +49,26 @@ export interface Group extends Sum { id: string; name: string; before: number | 
 
 export const phase = signal<"loading" | "ready" | "failed">("loading");
 export const problem = signal("");
+/** 之后某次没取到：手上的数是几点的，为什么。取到了就是空的。 */
+export const stale = signal<{ at: number; why: string } | null>(null);
+let loadedAt = 0;
 export const buckets = signal<Bucket[]>([]);
 export const days = signal<Bucket[]>([]);
 export const totals = signal<Sum>(zero());
 export const previous = signal<Sum | null>(null);
 export const groups = signal<Group[]>([]);
+/** 最近一小时每分钟完成的请求用了多少 Token，键是那一分钟的起点。 */
+export const minutes = signal<ReadonlyMap<number, number>>(new Map());
+/** 近一年：有请求的天数，到今天连着几天（今天还没有就从昨天数），用得最多的一天。O(371)。 */
+export const year = computed(() => {
+  const list = days().slice(-371);
+  let at = list.length - 1;
+  if (at >= 0 && !list[at].requests) at--;
+  let streak = 0;
+  while (at >= 0 && list[at].requests) { streak++; at--; }
+  const peak = list.reduce<Bucket | undefined>((top, one) => (valueOf(one, metric()) > (top ? valueOf(top, metric()) : 0) ? one : top), undefined);
+  return { active: list.filter((one) => one.requests).length, streak, peak };
+});
 
 /** 今天以前的小时不再变，取一次就留着；实时更新只取今天的。 */
 const kept = new Map<string, Promise<UsageRow[]>>();
@@ -91,7 +109,7 @@ export async function load() {
     const year = shift(today, -370);
     // 这一段还没过完，前一段也只算到同一时刻，不然每天早上都像在跌。
     const cut = prev === null ? 0 : prev + Math.floor((Date.now() - from) / HOUR) * HOUR;
-    const [hours, models, rows, before] = await Promise.all([pull("hour", from ? year : 0, to), pull("hour_model", from, to), pull(by, from, to), prev !== null && cut > prev ? past(by, prev, cut) : null]);
+    const [hours, models, rows, before, recent] = await Promise.all([pull("hour", from ? year : 0, to), pull("hour_model", from, to), pull(by, from, to), prev !== null && cut > prev ? past(by, prev, cut) : null, getUsage("minute", Date.now() - HOUR)]);
     if (mine !== turn) return;
     const byDay = new Map<number, Bucket>();
     let first = today;
@@ -131,11 +149,14 @@ export async function load() {
       totals.set(sumOf(hours, from, to));
       previous.set(last?.requests ? last : null);
       groups.set([...found.values()]);
+      minutes.set(new Map(recent.items.map((row) => [Number(row.key), inputOf(row.usage) + row.usage.output])));
+      loadedAt = Date.now();
+      stale.set(null);
       phase.set("ready");
     });
   } catch (error) {
     if (mine !== turn) return;
-    if (phase() === "ready") { toast({ text: t("board.stale", { why: why(error) }), tone: "red" }); return; }
+    if (phase() === "ready") return stale.set({ at: loadedAt, why: why(error) });
     batch(() => { phase.set("failed"); problem.set(why(error)); });
   }
 }

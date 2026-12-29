@@ -401,14 +401,14 @@ export const accountAction = (id: number, action: "reset" | "refresh" | "quota" 
 export const accountSecret = async (id: number, value?: string) => (await call<{ content?: string }>("POST", `accounts/${id}/secret`, { value })).content ?? "";
 
 // ---- 用量和额度（看板、渠道页）
-export type UsageBy = "hour" | "day" | "model" | "hour_model" | "upstream" | "account" | "key" | "protocol";
+export type UsageBy = "minute" | "hour" | "day" | "model" | "hour_model" | "upstream" | "account" | "key" | "protocol";
 export interface UsageRow {
-  /** 小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
+  /** 分钟或小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
   requests: number; errors: number; usage: Usage;
   ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number; cost_usd: number | null; unpriced: number;
 }
-/** 从 from 到 to（不含，默认到现在），按整点算。不含网关自己发的检测和测试。 */
+/** 从 from 到 to（不含，默认到现在），按整点算；minute 只有最近一小时。不含网关自己发的检测和测试。 */
 export const getUsage = (by: UsageBy, from: number, to?: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}${to === undefined ? "" : `&to_ms=${to}`}`);
 /** 从某一刻起的用量，按渠道或账号合并，key 是编号。 */
 export const usageSince = async (by: "upstream" | "account", from: number) => (await getUsage(by, from)).items;

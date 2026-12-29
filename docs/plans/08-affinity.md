@@ -1,6 +1,6 @@
 # 08 粘性会话
 
-**形态**：已并进核心，不是插件。表在 `src/routing/sticky.rs`，选路在 `src/routing/route.rs`，等正文在 `src/forward/proxy.rs`，成功后绑定在 `src/forward/relay.rs`。设置是 `[server]` 的 `sticky_minutes`（默认 60，0 关，范围 0 到 1440），渠道另有 `sticky` 开关（默认开，`src/config/read.rs`）。
+**形态**：已并进核心，不是插件。表在 `src/routing/sticky.rs`，选路在 `src/routing/route.rs`，会话从正文里取在 `src/forward/scan.rs`，成功后绑定在 `src/forward/relay.rs`。设置是 `[server]` 的 `sticky_minutes`（默认 60，0 关，范围 0 到 1440），渠道另有 `sticky` 开关（默认开，`src/config/read.rs`）。
 
 ## 用户看到什么
 同一个会话一直用同一个账号，提示词缓存不浪费。那个账号出问题时换到别的，之后就留在新账号。设置页给 15、30、60、240、1440 分钟几档（`ui/src/pages/Settings.tsx`）。渠道可单独关掉。请求详情里这一次选中的原因记为 `attempt.sticky`，即“沿用会话的账号”。
@@ -19,7 +19,7 @@
 
 会话号经 `secrets.fingerprint` 算成 64 位。粘性表的键是 `（会话指纹、公开模型名、客户端密钥编号）` 再哈希一次（`src/routing/sticky.rs` 的 `key`）。子代理的 `x-claude-code-agent-id` 不进键，只用来把这一轮记为子代理（`scan.rs`）。
 
-**和边收边发怎么配合。** `src/forward/proxy.rs` 里只有“没有会话头、粘性开着、第一层有两个以上账号”同时成立时才等正文收完（`!req.complete && facts.session == 0 && route.sticky()`）。官方的 Claude Code 新版和 Codex 都带头，所以常见路径不等。旧计划测得 1 MiB 正文扫描约 0.2 ms（未在现代码里复测）。
+**和收正文的关系。** 整个请求正文收完才选路（`docs/architecture.md` 9.1），写在正文里的会话这时已经读到，不用另外等。旧计划测得 1 MiB 正文扫描约 0.2 ms（未在现代码里复测）。
 
 ## 数据与算法
 ```rust
@@ -45,7 +45,7 @@ struct Slot { check: AtomicU64, bond: AtomicU64 }   // 每格 16 字节，共 25
 账号专属的值不跨账号：`x-codex-turn-state` 见卡 55，`previous_response_id` 指向上游存的会话。粘性让它平时落在原账号；原账号不可用时换人会得到上游的 400，按 R42 原样返回，不另做判断（Codex 默认不用它，属推断）。
 
 ## 失败路径
-重启后表是空的：第一次按策略选，可能换账号，代价是一次缓存重建。两个不同会话哈希相同：64 位，可忽略；真撞上只是共用账号。账号删了：绑定找不到就当没有，下次成功时覆盖。`sticky_minutes = 0` 或渠道关掉：不查表，也不等正文，每次按策略选。
+重启后表是空的：第一次按策略选，可能换账号，代价是一次缓存重建。两个不同会话哈希相同：64 位，可忽略；真撞上只是共用账号。账号删了：绑定找不到就当没有，下次成功时覆盖。`sticky_minutes = 0` 或渠道关掉：不查表，每次按策略选。
 
 ## 误差
 第 3 种信号下，同一项目里两个首条消息相同的会话会粘在一个账号上。这只影响分流是否平均，不影响正确性。

@@ -1003,6 +1003,8 @@ pub struct RequestDetail {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageBy {
+    /// `key` 是请求完成的那一分钟的起点。只看最近一小时，从请求表现算，不给速度。
+    Minute,
     Hour,
     /// `key` 是网关这台机器当天零点的毫秒数。
     Day,
@@ -1021,6 +1023,7 @@ impl UsageBy {
     /// 分组的列和名字。
     pub(crate) fn columns(self) -> (&'static str, &'static str) {
         match self {
+            UsageBy::Minute => ("minute", "NULL"),
             UsageBy::Hour => ("hour * 3600000", "NULL"),
             UsageBy::Day => ("CAST(strftime('%s', hour * 3600, 'unixepoch', 'localtime', 'start of day', 'utc') AS INTEGER) * 1000", "NULL"),
             UsageBy::Model => ("model", "NULL"),
@@ -1064,7 +1067,7 @@ impl UsageBy {
 /// 小时汇总表按 `UsageBy` 合并后的一行。明细丢了也算在内。
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct UsageRow {
-    /// 小时起点的 Unix 毫秒、模型名、渠道或账号编号、接入密钥编号、接口名。
+    /// 分钟或小时起点的 Unix 毫秒、模型名、渠道或账号编号、接入密钥编号、接口名。
     pub key: String,
     /// 渠道和账号的名字，其余为空。
     pub name: String,
