@@ -373,6 +373,8 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 
 ## 22. 性能目标
 
+并发设计、取舍和验证记录见 [PROTOCOLS.md 的并发一章](../PROTOCOLS.md#11-并发)。
+
 目标值，本文没有新的实测。全插件开关对比见 [security.md](security.md)。
 
 | 指标 | 不合格线 |
