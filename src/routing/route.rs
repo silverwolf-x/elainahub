@@ -904,7 +904,9 @@ impl Routes {
             let table = &self.tables[from as usize];
             // 网关里存着的登录账号，不带这种登录的客户端也要看得到它的模型。
             let mut own = table.any.lanes.iter().flat_map(|lane| lane.seats.iter());
-            if own.any(|seat| seat.account.kind == kind) || table.rest.logins(req).next().is_some() {
+            // 只按渠道登录的是哪一家算：Codex 账号经转换也在 Messages 表里，不能因此列出 Claude 的名字。模型页用的是同一条。
+            let theirs = |(channel, _): (&Channel, &Account)| discover::login_protocol(channel) == Some(from);
+            if own.any(|seat| seat.account.kind == kind) || table.rest.logins(req).any(theirs) {
                 let names = official_preset(from).into_iter().flat_map(|p| &p.login_names);
                 all.extend(names.map(String::as_str).filter(|name| !self.is_off(name)));
             }
