@@ -1,6 +1,6 @@
 import { signal } from "nsh";
 import { t } from "nsh/i18n";
-import { type Backup, call, configureServer, type DiskUsage, Failure, type Phone, redeem, type SettingsState, type StoragePart, type Update, why } from "../../api";
+import { type Backup, call, configureServer, unchanged, type DiskUsage, Failure, type Phone, redeem, type SettingsState, type StoragePart, type Update, why } from "../../api";
 import { complain, toast } from "../../ui";
 
 export const state = signal<SettingsState | null>(null);
@@ -62,13 +62,14 @@ export async function follow(ticket?: string | null) {
 }
 
 /** 改设置立即生效。失败时重读，界面自然回到原样。 */
-export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = "") {
+export async function save(set: Record<string, unknown>, undo?: Record<string, unknown>, done = "", at?: number) {
   const now = state();
   if (!now) return false;
   try {
+    if (at) await unchanged(at);
     const answer = await configureServer(now.revision, set);
     await load();
-    if (done) toast({ text: answer.restart_required ? t("settings.after_restart", { done }) : done, undo: undo && (() => void save(undo, undefined, t("common.undone"))) });
+    if (done) toast({ text: answer.restart_required ? t("settings.after_restart", { done }) : done, undo: undo && (() => void save(undo, undefined, t("common.undone"), answer.revision)) });
     return true;
   } catch (error) {
     complain(error);

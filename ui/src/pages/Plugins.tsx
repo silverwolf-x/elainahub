@@ -1,6 +1,6 @@
 import { cleanup, computed, signal, View, windowSize } from "nsh";
 import { t, type TranslationKey } from "nsh/i18n";
-import { call, listen, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, getState } from "../api";
+import { call, unchanged, listen, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, getState } from "../api";
 import { paced } from "../pace";
 import * as T from "../text";
 import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, type IconName, Label, Mini, Pill, SearchField, Section, Segmented, Select, Switch, toast, complain } from "../ui";
@@ -39,12 +39,14 @@ async function load() {
   }
 }
 
-async function flip(plugin: Plugin, on: boolean, undoable = true) {
+async function flip(plugin: Plugin, on: boolean, undoable = true, at?: number) {
   try {
+    if (at) await unchanged(at);
     const after = await call<Plugin>("POST", path(plugin.id) + (on ? "/enable" : "/disable"), on && plugin.sha256 ? { sha256: plugin.sha256 } : {});
     await load();
+    const done = revision();
     if (on && after?.stopped) toast({ text: t("plugins.not_started", { why: say(after.stopped) }), tone: "red" });
-    else toast({ text: on ? t("plugins.turned_on", { name: word(plugin.id, "name", plugin.manifest.name) }) : t("plugins.turned_off", { name: word(plugin.id, "name", plugin.manifest.name) }), undo: undoable ? () => void flip(plugin, !on, false) : undefined });
+    else toast({ text: on ? t("plugins.turned_on", { name: word(plugin.id, "name", plugin.manifest.name) }) : t("plugins.turned_off", { name: word(plugin.id, "name", plugin.manifest.name) }), undo: undoable ? () => void flip(plugin, !on, false, done) : undefined });
   } catch (error) {
     complain(error);
     await load();
