@@ -327,7 +327,8 @@ impl App {
             let (_, users) = targets.entry(key).or_insert_with(new);
             // 还没检测出接口的渠道由检测的横幅说，不重复。
             if !channel.discovery.endpoints.is_empty() {
-                users.insert(channel.id, channel.name.clone());
+                let at = snapshot.config.channels.iter().position(|c| c.id == channel.id).unwrap_or(usize::MAX);
+                users.insert(channel.id, (at, channel.name.clone()));
             }
         }
         let mut dials = JoinSet::new();
@@ -347,10 +348,10 @@ impl App {
             while let Some(done) = dials.join_next().await {
                 // 出错退出的由 `report_panic` 报出来。
                 let Ok(Some((proxy, why, users))) = done else { continue };
-                for (id, name) in users {
+                for (id, (at, name)) in users {
                     let cause = proxy.clone().map_or(Fault::Unreachable, Fault::Proxy);
                     let why = Said::new("upstream.unreachable").with("why", why.clone());
-                    troubles.insert(id, Trouble { name, level: "info", cause, why, usable: true, again: true });
+                    troubles.insert(id, Trouble { at, name, level: "info", cause, why, usable: true, again: true });
                 }
             }
             // 后来又预热过一轮，这一轮的结果就过时了。

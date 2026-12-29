@@ -1157,7 +1157,8 @@ impl Pool {
         let now_ms = now_ms();
         let mine = channel.accounts.iter().filter_map(|a| accounts.get(&a.id));
         let mut views: Vec<AccountView> = mine.map(|a| a.view(&gates, now_ms)).collect();
-        views.sort_by_key(|v| (v.priority, v.id));
+        // 稳定排序，同优先级照配置里的先后。
+        views.sort_by_key(|v| v.priority);
         views
     }
 
