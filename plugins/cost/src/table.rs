@@ -149,7 +149,7 @@ fn span(pair: &Json) -> Option<(u16, u16)> {
 }
 
 fn about(value: &Json) -> Option<(About, Option<Box<str>>)> {
-    let [context, output, can, efforts, thinks, effort, retires] = value.as_array()?.as_slice() else { return None };
+    let [context, output, can, efforts, thinks, effort, wire, retires] = value.as_array()?.as_slice() else { return None };
     let wide = |v: &Json| u32::try_from(v.as_u64()?).ok();
     let narrow = |v: &Json| u8::try_from(v.as_u64()?).ok();
     let about = About {
@@ -159,6 +159,7 @@ fn about(value: &Json) -> Option<(About, Option<Box<str>>)> {
         efforts: narrow(efforts)?,
         thinks: narrow(thinks)?,
         effort: narrow(effort)?,
+        wire: narrow(wire)?,
     };
     let retires = match retires {
         Json::Null => None,

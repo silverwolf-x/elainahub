@@ -3,15 +3,16 @@
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Flow, Ids, Piece, Reader, Writer as Write};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url};
 use crate::ir::{
+    status_of_code,
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Seal, Source, Stop,
     Text, Thinking, Tool, ToolResult, Usage, joined, push, text_of,
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::messages::object_text;
 use crate::names::Name;
-use crate::{Context, chat, custom_tools, models, signature};
+use crate::{Context, chat, custom_tools, signature};
 
 /// Google 文档给的占位值，用在别家模型发起的工具调用上。不是签名。
 pub const NO_SIGNATURE: &str = "skip_thought_signature_validator";
@@ -41,13 +42,16 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         top_p: config.take("topP").map(|n| n.raw),
         top_k: config.take("topK").map(|n| n.raw),
         stop: config.list("stopSequences").into_iter().filter_map(Node::into_text).collect(),
+        seed: config.take("seed").map(|n| n.raw),
+        presence_penalty: config.take("presencePenalty").map(|n| n.raw),
+        frequency_penalty: config.take("frequencyPenalty").map(|n| n.raw),
         ..Request::default()
     };
     if let Some(mut thinking) = config.fields("thinkingConfig") {
         let effort = thinking.text("thinkingLevel").and_then(|e| Effort::parse(&e));
         // 负数是让模型自己定。
         let budget = thinking.take("thinkingBudget").and_then(|n| n.as_u64());
-        thinking.skip(&["includeThoughts"]);
+        request.hide_thoughts = thinking.take("includeThoughts").and_then(|n| n.as_bool()) == Some(false);
         context.losses.rest("generationConfig.thinkingConfig.", thinking);
         request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
     }
@@ -55,7 +59,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     let schema = schema.or_else(|| config.take("responseSchema").map(|n| lowered(&n).into()));
     let json = config.text("responseMimeType").is_some_and(|m| m == "application/json");
     request.format = match schema {
-        Some(schema) => Some(Format::Schema { name: None, description: None, schema, strict: true }),
+        Some(schema) => Some(Format::Schema { name: None, description: None, schema, strict: false }),
         None => json.then_some(Format::Json),
     };
     context.losses.rest("generationConfig.", config);
@@ -91,7 +95,11 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 Some(Choice::Required)
             }
             Some("AUTO") => Some(Choice::Auto),
-            _ => None,
+            None => None,
+            Some(_) => {
+                context.losses.add("toolConfig.functionCallingConfig.mode");
+                None
+            }
         };
     }
     context.losses.rest("", body);
@@ -130,12 +138,27 @@ fn lowered(node: &Node<'_>) -> String {
     out
 }
 
+/// 只动 schema 本身的位置：`default` 这类字段里是客户端的数据，原样留着。时间 O(schema 长度)。
 fn lower(node: &Node<'_>, out: &mut String) {
     match &node.kind {
         Kind::Object(fields) => json::object(out, |o| {
             for (key, value) in &fields.0 {
-                match value.text() {
-                    Some(name) if key == "type" => o.str(key, &name.to_ascii_lowercase()),
+                let key: &str = key;
+                match (key, value.text()) {
+                    ("type", Some(name)) => o.str(key, &name.to_ascii_lowercase()),
+                    // proto3 JSON 把 int64 写成字符串，JSON Schema 不收。
+                    (
+                        "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties" | "maxProperties",
+                        Some(number),
+                    ) if number.parse::<u64>().is_ok() => o.raw(key, number),
+                    ("default" | "example" | "enum" | "const", _) => o.raw(key, value.raw),
+                    // 这里的键是名字，叫什么都行。
+                    ("properties" | "$defs" | "definitions", _) => match &value.kind {
+                        Kind::Object(named) => json::object(o.key(key), |o| {
+                            named.0.iter().for_each(|(name, schema)| lower(schema, o.key(name)));
+                        }),
+                        _ => o.raw(key, value.raw),
+                    },
                     _ => lower(value, o.key(key)),
                 }
             }
@@ -222,13 +245,16 @@ fn read_media<'a>(item: &mut Fields<'a>) -> Option<Media<'a>> {
         let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or("image/png".into());
         let name = data.text("displayName");
         let source = Source::Data { mime: mime.clone(), data: data.text("data")? };
-        return Some(Media { image: mime.starts_with("image/"), source, name, cache: None });
+        return Some(Media { image: mime.starts_with("image/"), source, name, detail: None, cache: None });
     }
     let mut data = either(item, "fileData", "file_data")?.into_fields()?;
     let mime = either(&mut data, "mimeType", "mime_type").and_then(Node::into_text).unwrap_or_default();
     let url = either(&mut data, "fileUri", "file_uri")?.into_text()?;
-    let image = mime.is_empty() || mime.starts_with("image/");
-    Some(Media { image, source: Source::Url(url), name: None, cache: None })
+    // 没写类型时看扩展名，认得出不是图片的不当图片。
+    let other = [".pdf", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".txt", ".csv", ".docx"];
+    let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    let image = mime.starts_with("image/") || (mime.is_empty() && !other.iter().any(|e| path.ends_with(e)));
+    Some(Media { image, source: Source::Url(url), name: None, detail: None, cache: None })
 }
 
 /// 工具结果的文字，和是不是出错。
@@ -250,6 +276,25 @@ fn outcome(response: Node<'_>) -> (Text<'_>, bool) {
     }
 }
 
+fn mime_of(url: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next()?;
+    Some(match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        _ => return None,
+    })
+}
+
 fn write_media(o: &mut Object<'_>, media: &Media<'_>, context: &mut Context<'_>) {
     if media.name.is_some() {
         context.lose(Field::FileName);
@@ -259,7 +304,13 @@ fn write_media(o: &mut Object<'_>, media: &Media<'_>, context: &mut Context<'_>)
             o.str("mimeType", mime);
             o.str("data", data);
         }),
-        Source::Url(url) => o.object("fileData", |o| o.str("fileUri", url)),
+        Source::Url(url) => o.object("fileData", |o| {
+            // 按扩展名补类型，认不出的不猜。
+            if let Some(mime) = mime_of(url) {
+                o.str("mimeType", mime);
+            }
+            o.str("fileUri", url);
+        }),
     }
 }
 
@@ -267,7 +318,7 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
     let own = |p: &Part<'_>| matches!(p, Part::Thinking(t) if t.own(&context.vendor).is_some());
     let sealed = context.settings.signature && message.parts.iter().any(own);
     // 3 代起每一轮的第一个调用必须有签名。别家发起的调用没有，用官方的占位值。
-    let mut spare = !sealed && !models::gemini_budget(context.model);
+    let mut spare = !sealed && !context.gemini_budget();
     let mut seal: Option<&Seal<'_>> = None;
     for part in &message.parts {
         match part {
@@ -333,7 +384,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             });
         }
         if !request.tools.is_empty() {
-            write_tools(o, request, context);
+            write_tools(o, request);
         }
         o.list("contents", |l| {
             for message in &request.messages {
@@ -353,7 +404,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         (request.parallel == Some(false), Field::Parallel),
         (request.verbosity.is_some(), Field::Verbosity),
         (request.tier.is_some(), Field::Tier),
-        (request.user.is_some(), Field::User),
+        (request.user.is_some() || request.cache_key.is_some(), Field::User),
     ] {
         if dropped {
             context.lose(field);
@@ -361,7 +412,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     }
 }
 
-fn write_tools(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<'_>) {
+fn write_tools(o: &mut Object<'_>, request: &Request<'_>) {
     o.list("tools", |l| {
         l.object(|o| {
             o.list("functionDeclarations", |l| {
@@ -375,25 +426,26 @@ fn write_tools(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context<
                         }
                         chat::write_schema(o.key("parametersJsonSchema"), tool);
                     });
-                    if tool.strict {
-                        context.lose(Field::Strict);
-                    }
                 }
             });
         });
     });
-    if let Some(choice) = &request.tool_choice {
+    // 有严格工具时用 VALIDATED 代替 AUTO，让 Gemini 按模式校验参数（同 AxonHub）。
+    let strict = request.tools.iter().any(|t| t.strict);
+    let choice = request.tool_choice.as_ref();
+    if choice.is_some() || strict {
         o.object("toolConfig", |o| {
             o.object("functionCallingConfig", |o| {
                 o.str(
                     "mode",
                     match choice {
-                        Choice::Auto => "AUTO",
-                        Choice::None => "NONE",
-                        Choice::Required | Choice::Tool(_) => "ANY",
+                        None | Some(Choice::Auto) if strict => "VALIDATED",
+                        None | Some(Choice::Auto) => "AUTO",
+                        Some(Choice::None) => "NONE",
+                        Some(Choice::Required | Choice::Tool(_)) => "ANY",
                     },
                 );
-                if let Choice::Tool(name) = choice {
+                if let Some(Choice::Tool(name)) = choice {
                     o.list("allowedFunctionNames", |l| l.str(name));
                 }
             });
@@ -405,7 +457,14 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
     if let Some(limit) = request.max_tokens {
         o.put("maxOutputTokens", limit);
     }
-    for (key, value) in [("temperature", request.temperature), ("topP", request.top_p), ("topK", request.top_k)] {
+    for (key, value) in [
+        ("temperature", request.temperature),
+        ("topP", request.top_p),
+        ("topK", request.top_k),
+        ("seed", request.seed),
+        ("presencePenalty", request.presence_penalty),
+        ("frequencyPenalty", request.frequency_penalty),
+    ] {
         if let Some(raw) = value {
             o.raw(key, raw);
         }
@@ -416,8 +475,8 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
     if let Some(reasoning) = request.reasoning {
         let off = reasoning.off();
         o.object("thinkingConfig", |o| {
-            o.put("includeThoughts", !off);
-            if models::gemini_budget(context.model) {
+            o.put("includeThoughts", !off && !request.hide_thoughts);
+            if context.gemini_budget() {
                 let pro = context.model.contains("pro");
                 let least = if off && !pro { 0 } else { MIN_BUDGET };
                 o.put("thinkingBudget", reasoning.budget().clamp(least, MAX_BUDGET));
@@ -425,13 +484,21 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
                     context.lose(Field::Reasoning);
                 }
             } else {
+                // 知道这个型号有哪几档时按原名写；只给了预算或不知道时只分高低。
+                let listed = match reasoning.effort {
+                    _ if !context.exact => None,
+                    _ if off => Some(context.floor).filter(|floor| *floor != Effort::None),
+                    effort => effort,
+                };
                 let low = reasoning.effort().is_some_and(|e| e <= Effort::Low);
-                o.str("thinkingLevel", if low { "low" } else { "high" });
+                o.str("thinkingLevel", listed.map_or(if low { "low" } else { "high" }, |e| context.word(e)));
                 if off {
                     context.lose(Field::Reasoning);
                 }
             }
         });
+    } else if request.hide_thoughts {
+        o.object("thinkingConfig", |o| o.put("includeThoughts", false));
     }
     if let Some(format) = &request.format {
         o.str("responseMimeType", "application/json");
@@ -493,6 +560,11 @@ impl Upstream {
             flow.call_end(self.calls);
         } else if let Some(text) = part.get("text") {
             flow.text(text.text().unwrap_or_default());
+        } else if let Some(blob) = part.get("inlineData").or_else(|| part.get("inline_data"))
+            && let Some(data) = blob.str("data")
+            && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type")).filter(|m| m.starts_with("image/"))
+        {
+            flow.image(&format!("data:{mime};base64,{data}"));
         } else if let Kind::Object(fields) = &part.kind {
             for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
                 flow.losses.add(&format!("candidates[].content.parts[].{kind}"));
@@ -515,14 +587,34 @@ impl Upstream {
         if let Some(usage) = data.get("usageMetadata") {
             flow.usage.merge(usage_of(usage));
         }
+        if data.list("candidates").len() > 1 {
+            flow.losses.add("response.candidates[1..]");
+        }
         let Some(candidate) = data.list("candidates").first() else { return Ok(None) };
         for part in candidate.get("content").map(|c| c.list("parts")).unwrap_or_default() {
             self.part(part, flow)?;
         }
+        // 引用：有 citationMetadata 用它，不然用搜索依据里的网页（同 AxonHub）。它按字节计位置，不带。
+        let sources = candidate.get("citationMetadata").map(|m| [m.list("citationSources"), m.list("citations")]);
+        let grounding = candidate.get("groundingMetadata");
+        let chunks = grounding.map(|g| g.list("groundingChunks")).unwrap_or_default();
+        let web = chunks.iter().filter_map(|c| c.get("web").or_else(|| c.get("retrievedContext")));
+        for source in sources.into_iter().flatten().flatten().chain(web) {
+            if let Some(url) = source.str("uri").filter(|u| !u.is_empty()) {
+                let title = source.str("title").unwrap_or_default().to_owned();
+                flow.cite(Cite { url: url.to_owned(), title, span: None });
+            }
+        }
+        if let Some(Kind::Object(fields)) = grounding.map(|g| &g.kind) {
+            for (key, _) in fields.0.iter().filter(|(k, _)| k != "groundingChunks") {
+                flow.losses.add(&format!("response.groundingMetadata.{key}"));
+            }
+        }
         match candidate.str("finishReason") {
             None | Some("FINISH_REASON_UNSPECIFIED") => {}
             Some("MAX_TOKENS") => flow.stop(Stop::MaxTokens),
-            Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY") => {
+            Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY" | "LANGUAGE"
+                | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION") => {
                 flow.stop(Stop::Refusal);
             }
             // 模型写坏了工具调用，回复里什么也没有。
@@ -538,6 +630,7 @@ impl Upstream {
 impl Reader for Upstream {
     fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         if let Some(why) = self.chunk(data, flow)? {
+            flow.code_from(data.get("response").unwrap_or(data));
             flow.fail(&why);
         }
         Ok(())
@@ -561,17 +654,19 @@ pub struct Client {
     id: String,
     model: String,
     call: Option<(String, String, String)>,
+    cites: Vec<Cite>,
 }
 
 impl Client {
     pub fn new(mut ids: Ids) -> Client {
         let id = ids.next("");
-        Client { ids, id, model: String::new(), call: None }
+        Client { ids, id, model: String::new(), call: None, cites: Vec::new() }
     }
 
     fn chunk(&self, stop: Option<(Stop, &Usage)>, out: &mut String, part: Option<impl FnOnce(&mut Object<'_>)>) {
         sse(out, "", |o| {
-            write_candidate(o, stop.map(|(s, _)| s), |l| {
+            let cites: &[Cite] = if stop.is_some() { &self.cites } else { &[] };
+            write_candidate(o, stop.map(|(s, _)| s), cites, |l| {
                 if let Some(part) = part {
                     l.object(part);
                 }
@@ -585,7 +680,7 @@ impl Client {
     }
 }
 
-fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, parts: impl FnOnce(&mut List<'_>)) {
+fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, cites: &[Cite], parts: impl FnOnce(&mut List<'_>)) {
     o.list("candidates", |l| {
         l.object(|o| {
             o.object("content", |o| {
@@ -595,6 +690,20 @@ fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, parts: impl FnOnce(&m
             if let Some(stop) = stop {
                 o.str("finishReason", stop_text(stop));
             }
+            if !cites.is_empty() {
+                o.object("groundingMetadata", |o| {
+                    o.list("groundingChunks", |l| {
+                        for cite in cites {
+                            l.object(|o| {
+                                o.object("web", |o| {
+                                    o.str("uri", &cite.url);
+                                    o.str("title", &cite.title);
+                                });
+                            });
+                        }
+                    });
+                });
+            }
             o.put("index", 0);
         });
     });
@@ -603,6 +712,13 @@ fn write_candidate(o: &mut Object<'_>, stop: Option<Stop>, parts: impl FnOnce(&m
 fn write_thought(o: &mut Object<'_>, text: &str) {
     o.str("text", text);
     o.put("thought", true);
+}
+
+fn write_image(o: &mut Object<'_>, mime: &str, data: &str) {
+    o.object("inlineData", |o| {
+        o.str("mimeType", mime);
+        o.str("data", data);
+    });
 }
 
 fn write_call(o: &mut Object<'_>, id: &str, name: &str, args: &str) {
@@ -620,6 +736,16 @@ impl Write for Client {
 
     fn text(&mut self, text: &str, out: &mut String) {
         self.chunk(None, out, Some(|o: &mut Object<'_>| o.str("text", text)));
+    }
+
+    fn image(&mut self, url: &str, out: &mut String) {
+        if let Some((mime, data)) = data_url(url) {
+            self.chunk(None, out, Some(|o: &mut Object<'_>| write_image(o, mime, data)));
+        }
+    }
+
+    fn cite(&mut self, cite: &Cite, _out: &mut String) {
+        self.cites.push(cite.clone());
     }
 
     fn thinking(&mut self, text: &str, out: &mut String) {
@@ -650,17 +776,23 @@ impl Write for Client {
         self.chunk(Some((stop, usage)), out, None::<fn(&mut Object<'_>)>);
     }
 
-    fn error(&mut self, message: &str, out: &mut String) {
-        error(message, out);
+    fn error(&mut self, message: &str, code: &str, out: &mut String) {
+        error(message, code, out);
     }
 }
 
-pub fn error(message: &str, out: &mut String) {
+pub fn error(message: &str, code: &str, out: &mut String) {
     sse(out, "", |o| {
         o.object("error", |o| {
-            o.put("code", 502);
+            let status = status_of_code(code);
+            o.put("code", status);
             o.str("message", message);
-            o.str("status", "INTERNAL");
+            o.str("status", match status {
+                429 => "RESOURCE_EXHAUSTED",
+                400 => "INVALID_ARGUMENT",
+                503 => "UNAVAILABLE",
+                _ => "INTERNAL",
+            });
         });
     });
 }
@@ -668,10 +800,15 @@ pub fn error(message: &str, out: &mut String) {
 /// 写给 Gemini 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     json::object(out, |o| {
-        write_candidate(o, Some(answer.stop), |l| {
+        write_candidate(o, Some(answer.stop), &answer.cites, |l| {
             for piece in &answer.pieces {
                 match piece {
                     Piece::Text(text) => l.object(|o| o.str("text", text)),
+                    Piece::Image(url) => {
+                        if let Some((mime, data)) = data_url(url) {
+                            l.object(|o| write_image(o, mime, data));
+                        }
+                    }
                     Piece::Thinking { text, .. } if text.is_empty() => {}
                     Piece::Thinking { text, .. } => l.object(|o| write_thought(o, text)),
                     Piece::Call { id, name, args, .. } => l.object(|o| write_call(o, id, name, args)),

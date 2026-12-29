@@ -58,11 +58,11 @@ pub fn trim(request: &mut Request<'_>, losses: &mut Losses) {
     let mut quota = [0usize; 4];
     // 每一步从最早的开始去，最后两步才动最后一段 system 和最后一个工具。
     for (place, most) in [
-        (Place::System, system.saturating_sub(1)),
         (Place::Tool, tools.saturating_sub(1)),
+        (Place::System, system.saturating_sub(1)),
         (Place::Message, messages),
-        (Place::System, system.min(1)),
         (Place::Tool, tools.min(1)),
+        (Place::System, system.min(1)),
     ] {
         let cut = excess.min(most);
         quota[place as usize] += cut;
