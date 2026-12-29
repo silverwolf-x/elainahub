@@ -1,5 +1,8 @@
 //! 上游 WebSocket（Codex 的 Responses）的客户端一侧，见 docs/plans/96-websocket.md。
 //! 收到的消息边收边改写成 SSE 的 `data:` 事件，转换和记账照旧。时间 O(收发字节)，空间 O(一次读取)。
+//!
+//! 同一条连接上的下一轮只发新增的内容（见 [`Create::message`]），做法和匹配规则照 AxonHub 的
+//! `websocket_retention.go`、`websocket_executor.go`。
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::pin::Pin;
@@ -8,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use aws_lc_rs::digest::{Context as Hash, Digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 use aws_lc_rs::rand;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -19,10 +22,12 @@ use hyper::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE};
 use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, timeout};
 
+use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
 use crate::forward::upstream::HttpClient;
 
@@ -41,6 +46,8 @@ const MAX_IDLE: usize = 256;
 /// 握手退回 HTTP 后这么久不再试。
 const COOLDOWN: Duration = Duration::from_secs(30);
 const READ: usize = 16 * 1024;
+/// 一条连接最多记这么多上一轮的输出，超过就不记，下一轮发全量。最多 `MAX_IDLE` 条连接。
+const KEPT_OUTPUT: usize = 1024 * 1024;
 
 const CONTINUATION: u8 = 0;
 const TEXT: u8 = 1;
@@ -104,14 +111,206 @@ pub(crate) async fn open(client: &HttpClient, mut request: Request<SendBody>) ->
     timeout(HANDSHAKE, upgrade).await.unwrap_or(Err(Unopened::Timeout))
 }
 
-/// HTTP 的请求体改成一条 `response.create` 消息。不是 JSON 对象返回 `None`。
-/// 只动最外层的键，里面的原文照抄：大整数不变，工具参数的键也不换次序。
-pub(crate) fn create(body: &[u8]) -> Option<Vec<u8>> {
+/// HTTP 的请求体改成的 `response.create`。
+pub(crate) struct Create {
+    all: BTreeMap<String, Box<RawValue>>,
+    /// 这条连接要记下这一轮。
+    track: bool,
+}
+
+/// 只动最外层的键，里面的原文照抄：大整数不变，工具参数的键也不换次序。不是 JSON 对象返回 `None`。
+pub(crate) fn create(body: &[u8], track: bool) -> Option<Create> {
     let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
     all.remove("stream");
     all.remove("background");
     all.insert("type".to_owned(), RawValue::from_string(r#""response.create""#.to_owned()).ok()?);
-    serde_json::to_vec(&all).ok()
+    // 上游那边另有历史的请求，单看输入核对不了：不记，下一轮也就发全量。
+    let elsewhere = ["previous_response_id", "conversation", "prompt", "context_management"];
+    let track = track && !elsewhere.iter().any(|key| all.get(*key).is_some_and(|v| v.get() != "null"));
+    Some(Create { all, track })
+}
+
+/// 除输入以外的参数，和输入的前几项。
+pub(crate) struct Sent {
+    shape: Digest,
+    count: usize,
+    digest: Digest,
+}
+
+/// 一条连接上说完的那一轮。
+struct Turned {
+    id: String,
+    sent: Sent,
+    output: Vec<Box<RawValue>>,
+}
+
+fn put(hash: &mut Hash, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+/// 要发出去的一条消息。
+pub(crate) struct Message {
+    pub(crate) text: Bytes,
+    /// 只带了新增的内容。
+    pub(crate) delta: bool,
+    pub(crate) sent: Option<Sent>,
+}
+
+impl Create {
+    /// 这条连接记着上一轮、别的参数都没变、历史原样带着上一轮的输入和输出时，只发新增的项和
+    /// `previous_response_id`；有一样对不上就发全量。输入按原文字节累加哈希，一遍同时核对旧前缀和算出新值。
+    /// 时间 O(请求体)，空间 O(消息)。
+    pub(crate) fn message(&self, last: Option<&Last>) -> Option<Message> {
+        let full = || serde_json::to_vec(&self.all).ok();
+        let input = self.all.get("input").filter(|_| self.track).map(|raw| items(raw.get().as_bytes()));
+        let Some(input) = input.filter(|input| !input.is_empty()) else {
+            return Some(Message { text: full()?.into(), delta: false, sent: None });
+        };
+        // 这几项每轮都变，和上游记着的上下文无关。和 Codex 的 `responses_request_properties_mismatch` 一样。
+        let apart = ["input", "client_metadata", "stream_options", "access_programs", "request_country"];
+        let mut shape = Hash::new(&SHA256);
+        for (key, value) in self.all.iter().filter(|(key, _)| !apart.contains(&key.as_str())) {
+            put(&mut shape, key.as_bytes());
+            put(&mut shape, value.get().as_bytes());
+        }
+        let shape = shape.finish();
+        let last = last.map(|last| &last.0).filter(|last| last.sent.shape.as_ref() == shape.as_ref());
+        let (mut hash, mut same) = (Hash::new(&SHA256), false);
+        for (at, item) in input.iter().enumerate() {
+            put(&mut hash, item);
+            if let Some(last) = last.filter(|last| at + 1 == last.sent.count) {
+                same = hash.clone().finish().as_ref() == last.sent.digest.as_ref();
+            }
+        }
+        let sent = Some(Sent { shape, count: input.len(), digest: hash.finish() });
+        let delta = last.filter(|_| same).and_then(|last| self.delta(&input, last));
+        Some(match delta {
+            Some(text) => Message { text: text.into(), delta: true, sent },
+            None => Message { text: full()?.into(), delta: false, sent },
+        })
+    }
+
+    fn delta(&self, input: &[&[u8]], last: &Turned) -> Option<Vec<u8>> {
+        let tail = input.get(last.sent.count..)?;
+        // 上一轮的输出之后必须还有新的。
+        let new = tail.get(last.output.len()..).filter(|new| !new.is_empty())?;
+        if !last.output.iter().zip(tail).all(|(server, client)| replayed(server.get().as_bytes(), client)) {
+            return None;
+        }
+        // 新增的部分开头还是模型说的话，说明客户端改过那一轮的输出。
+        let first: Value = serde_json::from_slice(new[0]).ok()?;
+        let kind = first["type"].as_str().unwrap_or_default();
+        if matches!(kind, "reasoning" | "function_call" | "custom_tool_call") || first["role"] == "assistant" {
+            return None;
+        }
+        let suffix = RawValue::from_string(String::from_utf8([&b"["[..], &new.join(&b","[..]), b"]"].concat()).ok()?);
+        let (suffix, id) = (suffix.ok()?, serde_json::value::to_raw_value(&last.id).ok()?);
+        let mut all: BTreeMap<&str, &RawValue> = self.all.iter().map(|(k, v)| (k.as_str(), &**v)).collect();
+        all.insert("input", &suffix);
+        all.insert("previous_response_id", &id);
+        serde_json::to_vec(&all).ok()
+    }
+}
+
+/// 客户端带回来的 `client` 是不是上游给过的 `server`。只放过 Codex 回放时会省掉的元数据。
+fn replayed(server: &[u8], client: &[u8]) -> bool {
+    let parse = |item| serde_json::from_slice::<serde_json::Map<String, Value>>(item);
+    let (Ok(mut server), Ok(client)) = (parse(server), parse(client)) else { return false };
+    let kind = server.get("type").and_then(Value::as_str).unwrap_or_default().to_owned();
+    match kind.as_str() {
+        "message" if server.get("role").is_some_and(|role| role == "assistant") => {
+            let theirs = client.get("content").and_then(Value::as_array);
+            if let (Some(Value::Array(ours)), Some(theirs)) = (server.get_mut("content"), theirs) {
+                for (part, want) in ours.iter_mut().zip(theirs) {
+                    let Some(part) = part.as_object_mut().filter(|part| part.get("type").is_some_and(|t| t == "output_text"))
+                    else {
+                        continue;
+                    };
+                    for name in ["annotations", "logprobs"] {
+                        if want.get(name).is_none() && part.get(name).and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                            part.remove(name);
+                        }
+                    }
+                }
+            }
+        }
+        // 没有密文时 ID 可能是它唯一的身份。
+        "reasoning" if server.get("encrypted_content").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) => {}
+        "function_call" => {
+            let theirs = client.get("arguments").and_then(Value::as_str);
+            if let (Some(ours), Some(theirs)) = (server.get("arguments").and_then(Value::as_str), theirs)
+                && ours != theirs
+                && compact(ours).is_some_and(|ours| Some(ours) == compact(theirs))
+            {
+                server.insert("arguments".to_owned(), theirs.into());
+            }
+        }
+        "custom_tool_call" => {}
+        _ => return server == client,
+    }
+    if !client.contains_key("id") {
+        server.remove("id");
+    }
+    if !client.contains_key("status") && server.get("status").is_some_and(|s| s == "completed") {
+        server.remove("status");
+    }
+    server == client
+}
+
+/// 只去掉 JSON 字符串外面的空白，键的次序、数字和转义的写法都不动。不是一个完整的 JSON 返回 `None`。
+fn compact(text: &str) -> Option<Vec<u8>> {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).ok()?;
+    let (mut out, mut quoted, mut escaped) = (Vec::with_capacity(text.len()), false, false);
+    for byte in text.bytes() {
+        if quoted {
+            quoted = escaped || byte != b'"';
+            escaped = !escaped && byte == b'\\';
+        } else if byte == b'"' {
+            quoted = true;
+        } else if byte.is_ascii_whitespace() {
+            continue;
+        }
+        out.push(byte);
+    }
+    Some(out)
+}
+
+/// 上游这一轮说过的、下一轮核对要用的东西。
+#[derive(Default)]
+struct Record {
+    /// 正在收的这一条消息。
+    message: Vec<u8>,
+    output: Vec<Box<RawValue>>,
+    kept: usize,
+    /// 正常说完时的回复 ID。
+    done: Option<String>,
+}
+
+impl Record {
+    /// 收完一条消息。返回 false 表示输出太多，不记了。
+    fn end(&mut self) -> bool {
+        let text = |value: Option<&[u8]>| value.and_then(|v| serde_json::from_slice::<String>(v).ok());
+        match text(member(&self.message, "type")).as_deref() {
+            Some("response.output_item.done") => {
+                let item = member(&self.message, "item");
+                let Some(item) = item.and_then(|item| serde_json::from_slice::<Box<RawValue>>(item).ok()) else {
+                    return false;
+                };
+                self.kept += item.get().len();
+                self.output.push(item);
+            }
+            Some("response.completed") => {
+                let response = member(&self.message, "response").unwrap_or_default();
+                if text(member(response, "status")).as_deref() == Some("completed") {
+                    self.done = text(member(response, "id")).filter(|id| !id.is_empty());
+                }
+            }
+            _ => {}
+        }
+        self.message.clear();
+        self.kept <= KEPT_OUTPUT
+    }
 }
 
 /// 组一个不分片的客户端帧。
@@ -153,6 +352,7 @@ struct Decoder {
     length: u64,
     /// 对端的关闭帧：码和原因。
     close: Option<String>,
+    record: Option<Record>,
 }
 
 impl Decoder {
@@ -179,6 +379,9 @@ impl Decoder {
                     from = at + 1;
                 }
                 events.put_slice(&now[from..]);
+                if let Some(record) = &mut self.record {
+                    record.message.extend_from_slice(now);
+                }
             }
             self.payload = Some(left - take as u64);
             if left == take as u64 {
@@ -251,6 +454,9 @@ impl Decoder {
             _ if self.header[0] & 0x80 != 0 => {
                 self.open = false;
                 events.put_slice(b"\n\n");
+                if self.record.as_mut().is_some_and(|record| !record.end()) {
+                    self.record = None;
+                }
             }
             _ => {}
         }
@@ -413,7 +619,11 @@ pub(crate) struct Conn<T> {
     /// 记录里的连接编号，从 1 起。
     pub(crate) id: u64,
     born: Instant,
+    pub(crate) last: Option<Last>,
 }
+
+/// 这条连接上一轮的记录。空间 O(上一轮的输出)。
+pub(crate) struct Last(Turned);
 
 /// 空闲连接和握手冷却。一键一条连接；取走即独占，正忙时调用方另开一条。各操作 O(1)，清理 O(条数)。
 pub(crate) struct Pool<T> {
@@ -430,7 +640,7 @@ impl<T> Default for Pool<T> {
 
 impl<T> Pool<T> {
     pub(crate) fn opened(&self, io: T) -> Conn<T> {
-        Conn { io, id: self.ids.fetch_add(1, Relaxed) + 1, born: Instant::now() }
+        Conn { io, id: self.ids.fetch_add(1, Relaxed) + 1, born: Instant::now(), last: None }
     }
 
     pub(crate) fn take(&self, key: Key) -> Option<Conn<T>> {
@@ -511,12 +721,24 @@ pub(crate) struct Live {
     early: Option<Bytes>,
     /// 收到终止事件后是它成没成功。
     over: Option<bool>,
+    /// 这一轮发出去的输入。
+    sent: Option<Sent>,
 }
 
 impl Live {
-    pub(crate) fn new(pool: Arc<Pool<Socket>>, key: Option<Key>, conn: Conn<Socket>, message: Bytes) -> io::Result<Live> {
-        let Conn { io, id, born } = conn;
-        Ok(Live { turn: Some(Turn::new(io, message)?), pool, key, id, born, early: None, over: None })
+    pub(crate) fn new(pool: Arc<Pool<Socket>>, key: Option<Key>, conn: Conn<Socket>, message: Message) -> io::Result<Live> {
+        let Conn { io, id, born, .. } = conn;
+        let Message { text, sent, .. } = message;
+        let mut turn = Turn::new(io, text)?;
+        turn.decoder.record = sent.is_some().then(Record::default);
+        Ok(Live { turn: Some(turn), pool, key, id, born, early: None, over: None, sent })
+    }
+
+    /// 第一条消息说上游找不到要续的回复。
+    pub(crate) fn lost(&self) -> bool {
+        let early = self.early.as_deref().unwrap_or_default();
+        let first = memchr::memmem::find(early, b"\n\n").map_or(early, |end| &early[..end]);
+        memchr::memmem::find(first, b"previous_response_not_found").is_some()
     }
 
     /// 发出请求。`reused` 的连接先探一下是不是已经被关了：返回 `false` 表示已经关了，一个字节都没写，可以换连接发。
@@ -530,14 +752,21 @@ impl Live {
         Ok(true)
     }
 
-    /// 等第一条消息，留给下一次读。返回 `Some` 是对端一条都没给就发了关闭帧。
-    pub(crate) async fn first(&mut self) -> io::Result<Option<String>> {
+    /// 等第一条消息，留给下一次读；`whole` 时等到它收完。返回 `Some` 是对端一条都没给就发了关闭帧。
+    pub(crate) async fn first(&mut self, whole: bool) -> io::Result<Option<String>> {
         let Some(turn) = &mut self.turn else { return Ok(None) };
-        let got = turn.frame().await;
-        if let Some(Ok(frame)) = got {
-            self.early = frame.into_data().ok();
-            return Ok(None);
-        }
+        let mut early = BytesMut::new();
+        let got = loop {
+            let got = turn.frame().await;
+            let Some(Ok(frame)) = got else { break got };
+            if let Some(data) = frame.data_ref() {
+                early.extend_from_slice(data);
+            }
+            if !whole || !turn.decoder.open {
+                self.early = Some(early.freeze());
+                return Ok(None);
+            }
+        };
         match &turn.decoder.close {
             Some(why) => Ok(Some(why.clone())),
             None => got.transpose().map(|_| None),
@@ -573,9 +802,15 @@ impl Drop for Live {
     fn drop(&mut self) {
         if self.over == Some(true)
             && let Some(key) = self.key
-            && let Some(io) = self.turn.take().and_then(Turn::reusable)
+            && let Some(mut turn) = self.turn.take()
         {
-            self.pool.put(key, Conn { io, id: self.id, born: self.born });
+            let record = turn.decoder.record.take();
+            let last = record.zip(self.sent.take()).and_then(|(record, sent)| {
+                Some(Last(Turned { id: record.done?, sent, output: record.output }))
+            });
+            if let Some(io) = turn.reusable() {
+                self.pool.put(key, Conn { io, id: self.id, born: self.born, last });
+            }
         }
     }
 }
