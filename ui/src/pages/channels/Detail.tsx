@@ -11,6 +11,7 @@ import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, shari
 import { FacesDialog } from "./Faces";
 import { redetect, redetectable } from "./List";
 import { Setup } from "./Setup";
+import { Spend } from "./Spend";
 import { busy, save, today } from "./state";
 import { keyOf, runOf, test, testable, testing, VERDICT } from "./test";
 
@@ -174,6 +175,7 @@ export function Detail(props: { channel: Channel }) {
       <Page class="pb-20">
         <Stats columns={narrow() ? 2 : windowSize().width < 1180 ? 4 : items().length} items={items()}><Facts channel={props.channel} /></Stats>
         <Accounts channel={props.channel} />
+        <If when={props.channel.spend}><Spend channel={props.channel} /></If>
         <Models channel={props.channel} />
         <Setup channel={props.channel} />
       </Page>

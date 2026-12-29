@@ -10,6 +10,8 @@ const fn name(text: &'static str) -> HeaderName {
 
 /// Claude 每个窗口一组头：`…-5h-utilization`（0 到 1 的小数）和 `…-5h-reset`（Unix 秒）。
 const CLAUDE: &str = "anthropic-ratelimit-unified-";
+/// Fable 周限额的窗口名。响应头和用量接口的几种写法都归到它，界面按它显示名字。
+pub(crate) const FABLE_WEEK: &str = "7d fable";
 /// 名字、已用（百分数）、窗口长度（分钟）、重置时间（Unix 秒）。
 static CODEX: [(&str, HeaderName, HeaderName, HeaderName); 2] = [
     (
@@ -72,8 +74,9 @@ pub(super) fn read(headers: &HeaderMap, now_ms: i64) -> (Vec<QuotaWindow>, u32) 
         let Some(window) = window.filter(|w| w.starts_with(|c: char| c.is_ascii_digit())) else { continue };
         let reset = headers.get(format!("{CLAUDE}{window}-reset"));
         let plain = |v: &HeaderValue| v.to_str().unwrap_or_default().trim().to_owned();
-        // 只算某个模型的窗口叫 `7d_oi`，标签里换成空格，和用量接口的写法一样。
-        push(window.replace('_', " "), &plain(used), 1.0, reset.map(plain).as_deref());
+        // Fable 的周限额在响应头里叫 `7d_oi`。只算某个模型的窗口标签里都带空格，见 `State::fullest`。
+        let label = if window == "7d_oi" { FABLE_WEEK.to_owned() } else { window.replace('_', " ") };
+        push(label, &plain(used), 1.0, reset.map(plain).as_deref());
     }
     for (name, used, minutes, reset) in &CODEX {
         if let Some(value) = text(used) {

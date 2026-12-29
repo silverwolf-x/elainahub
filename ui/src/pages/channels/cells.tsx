@@ -65,7 +65,7 @@ export function stateOf(account: Account): Look {
   if (now.state === "refreshing") return { get text() { return t("channels.st_refreshing"); }, tone: "blue", icon: "spin", note: "" };
   if (now.state === "full") return { get text() { return t("channels.st_full"); }, tone: "yellow", icon: "warn", get note() { return t("channels.st_full_note"); } };
   const spent = spentOf(account);
-  if (spent) return { get text() { return t("channels.st_spent"); }, tone: "yellow", icon: "quota", note: t("channels.part_back", { what: spent.label, when: T.until(spent.reset_at_ms) }) };
+  if (spent) return { get text() { return t("channels.st_spent"); }, tone: "yellow", icon: "quota", note: t("channels.part_back", { what: fullName(spent.label), when: T.until(spent.reset_at_ms) }) };
   const left = account.balance;
   if (left && !left.error && !left.unlimited && left.left != null && left.left <= 0) return { get text() { return t("channels.st_empty"); }, tone: "yellow", icon: "warn", note: "" };
   if (account.limited[0]) {
@@ -180,7 +180,7 @@ const backAt = (account: Account) => (account.status.state === "cooling" ? accou
 export function State(props: { account: Account }) {
   const look = () => stateOf(props.account);
   const back = () => { const at = backAt(props.account); return at && at > Date.now() ? t("channels.back_in", { time: T.brief(at - Date.now()) }) : ""; };
-  const reason = () => { const now = props.account.status; return "reason" in now ? say(now.reason) : now.state === "ready" ? (spentOf(props.account)?.label ?? say(props.account.limited[0]?.what)) : ""; };
+  const reason = () => { const now = props.account.status; return "reason" in now ? say(now.reason) : now.state === "ready" ? (fullName(spentOf(props.account)?.label ?? "") || say(props.account.limited[0]?.what)) : ""; };
   return (
     <View tooltip={tip([look().text, look().note].filter(Boolean).join("\n"))} class="w-full min-w-0">
       <View class="h-5 flex-row items-center gap-1"><Icon name={look().icon} size="sm" tone={look().tone} /><Label tone={look().tone} text={look().text} /></View>
@@ -261,7 +261,9 @@ const usedOf = (one: QuotaWindow) => (one.reset_at_ms > 0 && one.reset_at_ms <= 
 /** 用完了、还没到重置时间的窗口，几个都用完时取最晚恢复的。 */
 const spentOf = (account: Account) => account.windows.filter((one) => usedOf(one) >= 1000 && one.reset_at_ms > Date.now()).sort((a, b) => b.reset_at_ms - a.reset_at_ms)[0];
 /** 列头用的短名：单个模型的窗口只写型号。 */
-export const windowName = (label: string) => label.replace(/^\d+[hd] (?=\S)/, "");
+export const windowName = (label: string) => (label === "7d fable" ? fullName(label) : label.replace(/^\d+[hd] (?=\S)/, ""));
+/** 提示里写全名。`7d fable` 是网关给 Fable 周限额定的键，换成人看得懂的叫法。 */
+const fullName = (label: string) => (label === "7d fable" ? t("channels.fable_week") : label);
 const ORDER = ["5h", "7d"];
 /** 这些账号里出现过的额度窗口，5h、7d 在前。 */
 export const windowsOf = (accounts: Account[]) => [...new Set(accounts.flatMap((one) => one.windows.map((window) => window.label)))].sort((a, b) => (ORDER.indexOf(a) + 1 || 9) - (ORDER.indexOf(b) + 1 || 9) || a.localeCompare(b));
@@ -278,7 +280,7 @@ export function gaugeOf(accounts: Account[], label: string) {
   const reset = most.reset > Date.now() ? t("channels.resets", { when: T.until(most.reset) }) : t("channels.reset_unknown");
   const length = lengthOf(label);
   const even = length && list.every((one) => one.reset > Date.now()) ? list.reduce((sum, one) => sum + Math.max(0, Math.min(1, 1 - (one.reset - Date.now()) / length)) * 1000, 0) / list.length : null;
-  return { used, even, reset: most.reset, tip: list.length > 1 ? t("channels.gauge_many", { n: list.length, used: T.percent(used / 1000), name: T.accountName(most.one), most: T.percent(most.used / 1000), reset }) : `${label} · ${reset}` };
+  return { used, even, reset: most.reset, tip: list.length > 1 ? t("channels.gauge_many", { n: list.length, used: T.percent(used / 1000), name: T.accountName(most.one), most: T.percent(most.used / 1000), reset }) : `${fullName(label)} · ${reset}` };
 }
 /** 快用完：最紧的窗口用了八成，或者余额低。 */
 export const lowOf = (channel: Channel) => pursesOf(balanceOf(channel)).some((one) => one.low) || windowsOf(channel.accounts).some((label) => (gaugeOf(channel.accounts, label)?.used ?? 0) >= 800);
@@ -289,7 +291,7 @@ export function Gauge(props: { accounts: Account[]; label: string; reset?: boole
   return (
     <If when={now()} else={<Text class="text-right text-sm text-faint">{props.reset ? "–" : ""}</Text>}>
       {(one) => (
-        <View tooltip={tip(one().tip)} accessibilityLabel={`${props.label} ${T.percent(one().used / 1000)}`} class="gap-1.5">
+        <View tooltip={tip(one().tip)} accessibilityLabel={`${fullName(props.label)} ${T.percent(one().used / 1000)}`} class="gap-1.5">
           <View class="h-5 flex-row items-center justify-end">
             <If when={props.reset && one().reset > Date.now()}><Mini icon="refresh" text={T.brief(one().reset - Date.now())} tip={t("channels.resets", { when: T.until(one().reset) })} /></If>
             <Text class={`flex-1 text-right text-sm tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
@@ -307,8 +309,8 @@ export function Windows(props: { account: Account; most?: number }) {
     <View class="w-full">
       <Each of={list()} key={(one) => one.label}>
         {(one) => (
-          <View tooltip={tip(`${one().label} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${one().label} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-1.5">
-            <View class="w-7"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
+          <View tooltip={tip(`${fullName(one().label)} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${fullName(one().label)} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-1.5">
+            <View class="w-14"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
             <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={windowTone(one().used)} /></View>
             <Text class={`w-8 text-right text-xs font-semibold tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
             <Text class="w-6.5 text-right text-xs tabular-nums text-muted-foreground">{one().reset > Date.now() ? T.brief(one().reset - Date.now()) : "–"}</Text>

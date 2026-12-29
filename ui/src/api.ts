@@ -322,7 +322,7 @@ export interface Account {
   id: number; label: string; note: string; kind: AccountKind; key_tail: string; email: string; plan: string;
   enabled: boolean; priority: number; concurrency: number; rpm: number; proxy: string;
   status: AccountState; limited: { what: Said; until_ms: number; reason: Said }[]; notice: Said[];
-  windows: QuotaWindow[]; balance: Balance | null; usage_checked_ms: number; usage_error: Said | null;
+  windows: QuotaWindow[]; balance: Balance | null; plan_quota: boolean; usage_checked_ms: number; usage_error: Said | null;
   plan_expires_ms: number | null; reset_credits: { available: number; expires_ms: number | null } | null;
   inflight: number; token_expires_at_ms: number | null; last_error: Said | null; last_used_ms: number;
   recent: boolean[];
@@ -330,12 +330,15 @@ export interface Account {
 export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: Said; manual: boolean }
 export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; latency_ms: number | null; checked_at_ms: number }
 export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
+export interface Spent { spent: number; today: number; estimated: boolean; unpriced_tokens: number; start: string; resets: string | null; price_error: Said | null }
 export interface Channel {
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
   own_strategy: Strategy | null; own_sticky: boolean | null;  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   websocket: boolean;
   own_stream_timeout: number | null;
   own_first_timeout: number | null;
+  /** 官方 Anthropic 渠道才有。 */
+  spend: { has_key: boolean; credit: number; credit_day: number; credit_since: string } | null;
   hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;
 }
 export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
@@ -393,7 +396,7 @@ export const loginStatus = (ticket: string) => call<LoginStatus>("GET", `login/$
 export const deviceLogin = (ticket: string) => call<LoginStatus>("POST", `login/${ticket}/device`);
 export const cancelLogin = (ticket: string) => call<unknown>("DELETE", `login/${ticket}`);
 export const finishLogin = (ticket: string, url: string) => call<LoginStatus>("POST", `login/${ticket}/callback`, { url });
-export const accountAction = (id: number, action: "reset" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
+export const accountAction = (id: number, action: "reset" | "refresh" | "quota" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
 /** 账号的凭据原文。不带 value 是查看，带上是改成它。 */
 export const accountSecret = async (id: number, value?: string) => (await call<{ content?: string }>("POST", `accounts/${id}/secret`, { value })).content ?? "";
 

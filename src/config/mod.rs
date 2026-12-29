@@ -120,6 +120,19 @@ pub(crate) fn host(base: &str) -> &str {
     base.split('/').nth(2).unwrap_or(base)
 }
 
+/// 查组织 API 花费用的设置，只在官方 Anthropic 渠道上有意义。
+#[derive(Clone, Default, Debug)]
+pub struct SpendConfig {
+    /// `secret:名字`，Admin 密钥。空着时不查。
+    pub admin_key: String,
+    /// 额度金额（美元），0 表示只显示已花。
+    pub credit: f64,
+    /// 每月几号更新，0 表示按自然月。
+    pub credit_day: u8,
+    /// 一次性额度的发放日 `YYYY-MM-DD`。
+    pub credit_since: String,
+}
+
 /// 一个渠道，配置文件里叫 `upstream`。
 #[derive(Clone, Debug)]
 pub struct Channel {
@@ -149,6 +162,7 @@ pub struct Channel {
     pub allow_private: bool,
     pub aliases: BTreeMap<String, String>,
     pub accounts: Vec<AccountConfig>,
+    pub spend: SpendConfig,
     /// 用户填的地址，重新发现时从它开始。空串表示只用手写的端点。
     pub base_url: String,
     /// 生效的端点和模型：发现结果是缓存，存在 `discovery.json`；配置里手写的 `endpoints` 和 `models` 盖过它。

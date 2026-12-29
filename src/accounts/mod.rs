@@ -31,6 +31,7 @@ pub mod import;
 pub mod oauth;
 pub(crate) mod quota;
 mod refresh;
+pub(crate) mod spend;
 
 pub(crate) use cooling::Block;
 use cooling::{ANY_OP, Cooling, Key};
@@ -307,6 +308,8 @@ pub struct Account {
     pub id: u32,
     pub channel: u32,
     pub kind: AccountKind,
+    /// 官方 Anthropic 渠道上的 API 密钥：它查的是限额，不是余额。
+    official: AtomicBool,
     pub inflight: AtomicU32,
     /// 分钟号和这一分钟的请求数，各占 32 位。
     minute: AtomicU64,
@@ -360,6 +363,7 @@ impl Account {
             id: config.id,
             channel: channel.id,
             kind: config.kind,
+            official: AtomicBool::new(official_key(channel, config)),
             inflight: AtomicU32::new(0),
             minute: AtomicU64::new(0),
             used: AtomicU64::new(u64::from(u16::MAX)),
@@ -388,6 +392,7 @@ impl Account {
     /// 凭据没变，只换配置。
     fn configure(&self, channel: &Channel, config: &AccountConfig) {
         *write(&self.config) = Arc::new(config.clone());
+        self.official.store(official_key(channel, config), Relaxed);
         self.active.store(channel.enabled && config.enabled, Relaxed);
         let mut live = write(&self.live);
         live.headers = HeaderSet::new(live.version, config, &channel.preset, live.secret.as_ref()).map(Arc::new);
@@ -406,9 +411,14 @@ impl Account {
         matches!(&read(&self.live).secret, Some(Secret::OAuth(t)) if t.refresh.is_empty())
     }
 
-    /// Claude 的长期令牌没有用量接口，额度只写在回答的头里。
+    /// Claude 的长期令牌和 API 密钥没有用量接口，额度只写在回答的头里。
     fn limits_in_headers(&self) -> bool {
-        self.kind == AccountKind::Claude && self.long_lived()
+        self.official.load(Relaxed) || self.kind == AccountKind::Claude && self.long_lived()
+    }
+
+    /// 查的是限额窗口（登录账号和官方 Anthropic 密钥），其余查余额。
+    pub(crate) fn plan_quota(&self) -> bool {
+        matches!(self.kind, AccountKind::Codex | AccountKind::Claude) || self.official.load(Relaxed)
     }
 
     /// 停用的原因。
@@ -582,6 +592,7 @@ impl Account {
             label: config.label.clone(),
             note: config.note.clone(),
             kind: self.kind,
+            plan_quota: self.plan_quota(),
             key_tail,
             email,
             plan,
@@ -607,6 +618,17 @@ impl Account {
             recent: s.recent.iter().copied().collect(),
         }
     }
+}
+
+fn official_key(channel: &Channel, config: &AccountConfig) -> bool {
+    config.kind == AccountKind::ApiKey && official_anthropic(channel)
+}
+
+/// 渠道地址是不是 Anthropic 官方接口。
+pub(crate) fn official_anthropic(channel: &Channel) -> bool {
+    let official = oauth::official(AccountKind::Claude, Protocol::Messages);
+    discover::normalize(&channel.base_url)
+        .is_ok_and(|(base, _)| official.is_some_and(|api| api.strip_suffix("/v1") == Some(&*base)))
 }
 
 /// 界面上的请求头的值：短的一个字都不给，长的给末 4 位。真的值不会用这几个圆点开头。
@@ -884,7 +906,7 @@ impl Pool {
     pub(crate) fn balance_due(&self, now_ms: i64) -> Vec<u32> {
         let accounts = read(&self.0.accounts);
         let due = accounts.values().filter(|a| {
-            if a.kind != AccountKind::ApiKey || !a.active.load(Relaxed) {
+            if a.kind != AccountKind::ApiKey || a.plan_quota() || !a.active.load(Relaxed) {
                 return false;
             }
             let s = a.state();
@@ -899,13 +921,13 @@ impl Pool {
         due.map(|a| a.id).collect()
     }
 
-    /// 到时间该查官方用量的登录账号：没查过的、窗口刚重置的马上查；用过的 10 分钟一次，空闲的 30 分钟一次；
-    /// 停用的不查；连续失败逐次加倍，最长 6 小时。长期令牌查一次要发一句话，还会开始一个新的 5 小时窗口，
+    /// 到时间该查限额的账号：没查过的、窗口刚重置的马上查；用过的 10 分钟一次，空闲的 30 分钟一次；
+    /// 停用的不查；连续失败逐次加倍，最长 6 小时。长期令牌和 API 密钥查一次要发一句话，长期令牌还会开始一个新的 5 小时窗口，
     /// 所以只在什么都不知道时查一次，之后靠真实请求的响应头和手动刷新。O(账号数)，不在请求路径上。
     pub(crate) fn usage_due(&self, now_ms: i64) -> Vec<u32> {
         let accounts = read(&self.0.accounts);
         let due = accounts.values().filter(|a| {
-            if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude)
+            if !a.plan_quota()
                 || !a.active.load(Relaxed)
                 || a.stopped.load(Relaxed)
             {
@@ -930,29 +952,30 @@ impl Pool {
         due.map(|a| a.id).collect()
     }
 
-    /// 查登录账号的额度，不管它有没有用量接口。点击、刚登录和定时任务调用，合起来同时最多查 4 个，其余排队。
-    pub(crate) async fn limits(&self, app: &Arc<App>, id: u32) -> Result<(), Said> {
+    /// 查账号的限额，不管它有没有用量接口。点击、刚登录和定时任务调用，合起来同时最多查 4 个，其余排队。
+    /// 成功但要告诉用户什么时返回那句话。
+    pub(crate) async fn limits(&self, app: &Arc<App>, id: u32) -> Result<Option<Said>, Said> {
         static SLOTS: Semaphore = Semaphore::const_new(4);
         let _slot = SLOTS.acquire().await.expect("从不关闭");
         if self.find(id)?.limits_in_headers() {
             let done = self.ask_hi(app, id).await;
             return self.checked(id, done);
         }
-        self.usage(id).await
+        self.usage(id).await.map(|()| None)
     }
 
     /// 查官方用量接口，更新额度窗口，并记下时间和失败原因。
     pub async fn usage(&self, id: u32) -> Result<(), Said> {
-        let done = self.ask_usage(id).await;
-        self.checked(id, done)
+        let done = self.ask_usage(id).await.map(|()| None);
+        self.checked(id, done).map(drop)
     }
 
-    fn checked(&self, id: u32, done: Result<(), Said>) -> Result<(), Said> {
+    fn checked(&self, id: u32, done: Result<Option<Said>, Said>) -> Result<Option<Said>, Said> {
         if let Some(a) = self.get(id) {
             let mut state = a.state();
             state.usage_checked_ms = now_ms();
             match &done {
-                Ok(()) => (state.usage_failed, state.usage_error) = (0, None),
+                Ok(note) => (state.usage_failed, state.usage_error) = (0, note.clone()),
                 Err(why) => {
                     state.usage_failed = state.usage_failed.saturating_add(1);
                     state.usage_error = Some(self.0.secrets.mask_said(why.clone(), &[]));
@@ -992,35 +1015,59 @@ impl Pool {
         }
     }
 
-    /// 用最便宜的官方型号发一句 hi，最多回 1 个 token，从回答的头里读额度。照样记账。
-    /// 被限流的回答也带着额度，读得到就算查到了。
-    async fn ask_hi(&self, app: &Arc<App>, id: u32) -> Result<(), Said> {
+    /// 发一句 hi，最多回 1 个 token，从回答的头里读限额，照样记账。被限流的回答也带着限额。
+    /// 长期令牌先问 Fable（只有它的回答带 Fable 周限额），没读到再问 Haiku；API 密钥只问一次 Haiku。
+    /// system 的写法照 claude-terminal 的 probeLimits、probeApiKey。
+    async fn ask_hi(&self, app: &Arc<App>, id: u32) -> Result<Option<Said>, Said> {
         let a = self.find(id)?;
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
         let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
+        let token = a.kind == AccountKind::Claude;
         let names = discover::preset("anthropic").map(|p| p.login_names.as_slice()).unwrap_or_default();
-        let model = names.iter().find(|name| name.contains("haiku")).ok_or_else(|| Said::new("login.usage_none"))?;
-        let prefix = oauth::official(a.kind, Protocol::Messages).ok_or_else(|| Said::new("login.usage_none"))?;
+        let wanted: &[&str] = if token { &["fable", "haiku"] } else { &["haiku"] };
+        let models = wanted.iter().filter_map(|family| names.iter().find(|name| name.contains(family)));
+        let prefix = oauth::official(AccountKind::Claude, Protocol::Messages).ok_or_else(|| Said::new("login.usage_none"))?;
+        let system = token.then(|| {
+            let mut forced = discover::Forced::default();
+            forced.set.insert("system".into(), "You are Claude Code, Anthropic's official CLI for Claude.".into());
+            forced
+        });
         let auth = self.auth(&a).await?;
         let payer = Payer::of(app, Origin::Probe, &channel, id);
         let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
-        let to = (Protocol::Messages, &*prefix, model.as_str());
-        let reply = discover::ask(&payer, &client, to, ("hi", 1), None, None, &apply).await.sent.map_err(|f| f.message)?;
-        let (windows, bad) = quota::read(&reply.headers, now_ms());
-        if !windows.is_empty() {
-            self.0.revive(&a);
-            a.windows(windows, bad, now_ms());
-            return Ok(());
+        let mut failed = Said::new("login.usage_none");
+        for model in models {
+            let to = (Protocol::Messages, &*prefix, model.as_str());
+            let asked = discover::ask(&payer, &client, to, ("hi", 1), None, system.as_ref(), &apply).await;
+            let reply = asked.sent.map_err(|f| f.message)?;
+            let (windows, bad) = quota::read(&reply.headers, now_ms());
+            if !windows.is_empty() {
+                self.0.revive(&a);
+                a.windows(windows, bad, now_ms());
+                return Ok(None);
+            }
+            let exhausted = memchr::memmem::find(&reply.body, b"credit balance").is_some();
+            if !token {
+                // 官方没给限额头时只说密钥的状态，不编数字。
+                return match reply.status {
+                    200..=299 | 429 => Ok(Some(Said::new("login.key_no_limits"))),
+                    401 => Err(Said::new("login.key_invalid")),
+                    _ if exhausted => Err(Said::new("login.key_exhausted")),
+                    _ => Err(Said::new("login.usage_refused").with("why", reply.describe(""))),
+                };
+            }
+            failed = if reply.ok() {
+                Said::new("login.usage_unknown")
+            } else {
+                Said::new("login.usage_refused").with("why", reply.describe(""))
+            };
+            if reply.status == 401 {
+                // 不能刷新的令牌失效了：停用账号，说清要重新生成。
+                self.renew(&a, auth.version).await?;
+                break;
+            }
         }
-        if reply.status == 401 {
-            // 不能刷新的令牌失效了：停用账号，说清要重新生成。
-            self.renew(&a, auth.version).await?;
-        }
-        Err(if reply.ok() {
-            Said::new("login.usage_unknown")
-        } else {
-            Said::new("login.usage_refused").with("why", reply.describe(""))
-        })
+        Err(failed)
     }
 
     /// 订阅到期和重置券。查不到的保留旧值，原因显示在账号的提醒里。

@@ -165,6 +165,15 @@ pub struct RequestView {
     pub cost_state: CostState,
 }
 
+/// 查花费的设置。密钥本身不给，只说有没有。
+#[derive(Serialize, Clone, Debug)]
+pub struct SpendView {
+    pub has_key: bool,
+    pub credit: f64,
+    pub credit_day: u8,
+    pub credit_since: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ChannelView {
     pub id: u32,
@@ -183,6 +192,8 @@ pub struct ChannelView {
     /// 代理里的密码已遮住。
     pub proxy: String,
     pub accounts: Vec<AccountView>,
+    /// 官方 Anthropic 渠道才有。
+    pub spend: Option<SpendView>,
     pub discovery: Discovery,
     /// 客户端模型名到上游模型名。
     pub aliases: std::collections::BTreeMap<String, String>,
@@ -447,7 +458,9 @@ pub struct AccountView {
     pub windows: Vec<QuotaWindow>,
     /// 用密钥的账号查到的余额。还没查过是空。
     pub balance: Option<crate::accounts::balance::Balance>,
-    /// 登录账号最近一次查官方用量的时间（0 是还没查过）和失败原因。
+    /// 查的是限额窗口（登录账号和官方 Anthropic 密钥），其余查余额。
+    pub plan_quota: bool,
+    /// 最近一次查限额的时间（0 是还没查过），和没查到或没返回限额的原因。
     pub usage_checked_ms: i64,
     pub usage_error: Option<Said>,
     /// 订阅到期时间和重置券。查不到是空，不当成 0。
