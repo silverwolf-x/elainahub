@@ -1,8 +1,10 @@
 import { t } from "nsh/i18n";
 import { Canvas, Text, token, View } from "nsh";
+import { FAILURES } from "../../shell/routes";
+import { Jump } from "../../shell/Jump";
 import { type Account, type Balance, type Channel, type HiddenCheck, type QuotaWindow, say } from "../../api";
 import * as T from "../../text";
-import { Icon, type IconName, Label, Mini, tip, type Tone } from "../../ui";
+import { Dots, Icon, type IconName, Label, Mini, tip, type Tone } from "../../ui";
 import { type Print, prints } from "./state";
 import { keyOf, runOf, testing, VERDICT } from "./test";
 
@@ -52,14 +54,14 @@ export function marksOf(channel: Channel): Mark[] {
   const login = of("needs_login"), banned = of("restricted"), cooling = on.filter((one) => one.status.state === "cooling");
   if (login.length) add("login", "login", "red", counted(login, t("channels.mark_expired")), `${t("channels.mark_expired")}\n${names(login)}`, true);
   if (banned.length) add("banned", "bad", "red", counted(banned, t("channels.st_restricted")), `${t("channels.st_restricted")}\n${names(banned)}`, true);
-  if (cooling.length) add("cooling", "time", "yellow", T.brief(Math.min(...cooling.map((one) => (one.status as { until_ms: number }).until_ms)) - Date.now()), `${t("channels.st_cooling")}\n${names(cooling)}`);
+  if (cooling.length) add("cooling", "time", "yellow", t("channels.cooling_for", { time: T.brief(Math.min(...cooling.map((one) => (one.status as { until_ms: number }).until_ms)) - Date.now()) }), `${t("channels.st_cooling")}\n${names(cooling)}`);
   if (pursesOf(channel.accounts).some((one) => one.low)) add("low", "balance", "yellow", t("channels.mark_low"), t("channels.mark_low"), pursesOf(channel.accounts).every((one) => one.left <= 0));
   const print = printOf(channel);
   if (print?.verdict === "mismatch") add("print", "fingerprint", "red", t("channels.mark_mismatch"), VERDICT.mismatch.text(print.model, print.first), true);
   const rate = channel.accounts.find((one) => one.balance?.rate != null)?.balance?.rate;
-  if (rate != null && rate !== 1) add("rate", "ratio", "muted", `×${rate}`, t("channels.multiplier"));
+  if (rate != null && rate !== 1) add("rate", "ratio", "muted", `${t("channels.multiplier")} ×${rate}`, t("channels.multiplier"));
   const extra = extraOf(channel);
-  if (extra) add("hidden", "hidden", "yellow", `+${T.count(extra)}`, t("channels.hidden_found", { n: T.count(extra) }));
+  if (extra) add("hidden", "hidden", "yellow", `${t("channels.hidden_prompt")} +${T.count(extra)}`, t("channels.hidden_found", { n: T.count(extra) }));
   return out;
 }
 /** 要人处理的渠道和最要紧的那条原因。 */
@@ -98,12 +100,12 @@ export function PrintLine(props: { print: Print | undefined; run: string; hidden
           <If when={props.print} else={<Label tone="faint" text={t("channels.never_tested")} />}>
             {(one) => (
               <>
-                <Mini icon={VERDICT[one().verdict].icon} tone={VERDICT[one().verdict].tone} tip={printTip(one())} />
+                <Mini icon={VERDICT[one().verdict].icon} tone={VERDICT[one().verdict].tone} text={VERDICT[one().verdict].word} tip={printTip(one())} />
                 <Label strong text={one().model} tip={printTip(one())} />
                 <If when={one().verdict !== "match" && one().first}><Icon name="to" size="xs" tone="muted" /><Label tone={VERDICT[one().verdict].tone} text={one().first} tip={printTip(one())} /></If>
                 <View class="flex-1" />
-                <If when={hidden()}>{(check) => <Mini icon="hidden" tone={check().verdict === "signal" ? "yellow" : "muted"} text={check().verdict === "signal" ? `+${T.count(check().tokens ?? 0)}` : check().verdict === "no_evidence" ? "0" : "–"} tip={check().error ? say(check().error) : say(check().say)} />}</If>
-                <Mini icon="time" text={T.brief(Date.now() - one().time)} tip={t("channels.tested_at", { ago: T.ago(one().time) })} />
+                <If when={hidden()}>{(check) => <Mini icon="hidden" tone={check().verdict === "signal" ? "yellow" : "muted"} text={`${t("channels.hidden_prompt")} ${check().verdict === "signal" ? `+${T.count(check().tokens ?? 0)}` : check().verdict === "no_evidence" ? "0" : "–"}`} tip={check().error ? say(check().error) : say(check().say)} />}</If>
+                <Mini icon="time" text={T.ago(one().time)} tip={t("channels.tested_at", { ago: T.ago(one().time) })} />
               </>
             )}
           </If>
@@ -119,7 +121,7 @@ export function PrintLine(props: { print: Print | undefined; run: string; hidden
 /** 账号状态：正常只有图标，冷却写还要多久，其余写原因。 */
 export function StateMini(props: { account: Account }) {
   const look = () => stateOf(props.account);
-  const text = () => { const now = props.account.status; return now.state === "cooling" ? T.brief(now.until_ms - Date.now()) : look().tone === "green" || look().tone === "faint" ? undefined : look().text; };
+  const text = () => { const now = props.account.status; return now.state === "cooling" ? t("channels.cooling_for", { time: T.brief(now.until_ms - Date.now()) }) : look().tone === "green" || look().tone === "faint" ? undefined : look().text; };
   return <Mini icon={look().icon} tone={look().tone} text={text()} tip={[look().text, look().note].filter(Boolean).join("\n")} />;
 }
 
@@ -142,6 +144,19 @@ export function Money(props: { value: number | null | undefined; sign?: string; 
       <If when={props.value != null}><Text class="font-normal text-muted-foreground">{props.sign ?? "$"}</Text></If>{props.value == null ? "–" : T.cash(props.value)}
     </Text>
   );
+}
+/** 今天花了多少、几次，点了看今天的这些请求。 */
+export function Today(props: { usd: number | null | undefined; n: number | undefined; query: Record<string, string> }) {
+  return (
+    <If when={props.n} else={<View class="items-end"><Money strong value={props.usd} /></View>}>
+      {(n) => { const hint = () => `${t("common.see_today")}\n${t("channels.times_n", { n: T.count(n()) })}`; return <Jump label={hint()} query={{ ...props.query, range: "today" }} class="items-end"><Money strong value={props.usd} tip={hint()} /><Mini icon="requests" text={T.count(n())} tip={hint()} /></Jump>; }}
+    </If>
+  );
+}
+/** 最近十二次的成败，点了看这些请求；有失败的只看失败的。 */
+export function Recent(props: { list: boolean[]; query: Record<string, string> }) {
+  const failed = () => props.list.slice(-12).includes(false);
+  return <If when={props.list.length} else={<Dots recent={[]} />}><Jump label={t(failed() ? "board.see_failed" : "common.see_requests")} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-start"><Dots recent={props.list} /></Jump></If>;
 }
 /** 余额，几种钱就几行，最多两行。查不到的说原因。 */
 export function Left(props: { accounts: Account[] }) {

@@ -88,7 +88,7 @@ export async function loadToday() {
     }
     batch(() => { today.set({ channel: index(channel), account: index(account) }); recents.set(seen); });
   } catch (error) {
-    console.warn("today", error); // 数字旧一会儿不要紧，下一条请求会再取
+    toast({ text: t("channels.today_failed", { why: why(error) }), tone: "red" });
   }
 }
 let later: ReturnType<typeof setTimeout> | undefined;

@@ -1,10 +1,11 @@
 import { t } from "nsh/i18n";
 import { announce, computed, effect, keymap, List as Rows, type ListRef, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Channel, rediscover, type Strategy } from "../../api";
-import { go, setQuery } from "../../shell/routes";
+import { Jump } from "../../shell/Jump";
+import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Brand, Button, Checkbox, createDrop, Dialog, Dots, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, move, moveTo, PressArea, Protocols, SearchField, Select, Switch, TextField, toast } from "../../ui";
-import { brandOf, Fleet, Gauge, host, Left, lowOf, marksOf, Money, PrintIcon, printOf, protocolsOf, pursesOf, StateMini, STRATEGY, usable, windowName, windowsOf } from "./cells";
+import { Brand, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, move, moveTo, PressArea, Protocols, SearchField, Select, Switch, TextField, toast } from "../../ui";
+import { brandOf, Fleet, Gauge, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, Recent, StateMini, STRATEGY, Today, usable, windowName, windowsOf } from "./cells";
 import { accountById, arrange, busy, byId, channels, type Edit, load, prints, recentOf, removeAccounts, removeChannels, run, save, today } from "./state";
 import { keyOf, test, testable, testAll, testing } from "./test";
 
@@ -58,7 +59,6 @@ function place(next: number[], ids: number[]) {
 const drop = createDrop((from, to, after) => { const ids = carried(Number(from)); place(move(order(), ids, Number(to), after), ids); });
 
 export const flip = (channel: Channel, on: boolean) => void save([{ channel: channel.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: channel.name }));
-const seeRequests = (channel: number) => { go("requests"); setQuery({ channel: String(channel) }); };
 /** 正在问“移到第几位”的那些渠道。 */
 const placing = signal<number[] | null>(null);
 /** 登录的渠道接口固定，没有可检测的。 */
@@ -66,7 +66,7 @@ export const redetectable = (channel: Channel) => channel.accounts.some((one) =>
 export const redetect = (channel: Channel) => run(`detect${channel.id}`, async () => { await rediscover(channel.id); await load(); toast(t("channels.detected")); });
 /** 渠道的更多菜单。gone 是删除以后做的事。 */
 export const channelMenu = (channel: Channel, gone?: () => void): (MenuOption | null)[] => [
-  { text: t("channels.see_requests"), icon: "requests", onSelect: () => seeRequests(channel.id) },
+  { text: t("channels.see_requests"), icon: "requests", onSelect: () => toRequests({ channel: String(channel.id) }) },
   { text: t("channels.rediscover"), icon: "refresh", disabled: !redetectable(channel), onSelect: () => void redetect(channel) },
   null,
   { text: t("channels.to_top"), icon: "up", onSelect: () => place(moveTo(order(), [channel.id], 1), [channel.id]) },
@@ -87,9 +87,6 @@ function Notes(props: { channel: Channel }) {
     </View>
   );
 }
-const Today = (props: { usd: number | null | undefined; n: number | undefined }) => (
-  <View class="items-end"><Money strong value={props.usd} /><If when={props.n}>{(n) => <Mini icon="requests" text={T.count(n())} tip={t("channels.times_n", { n: T.count(n()) })} />}</If></View>
-);
 function Tools(props: { channel: Channel }) {
   return (
     <View class="flex-row items-center justify-end gap-1" style={{ width: TOOLS }}>
@@ -145,8 +142,8 @@ function ChannelRow(props: { id: number }) {
           <View style={{ width: span().accounts }}><If when={one().accounts.length}><Accounts channel={one()} /></If></View>
           <If when={labels().length}><View class="flex-row" style={{ width: gauges(), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <View style={{ width: span().gauge }}><Gauge accounts={one().accounts} label={label()} /></View>}</Each></View></If>
           <View class="items-end" style={{ width: span().money }}><Left accounts={one().accounts} /></View>
-          <View style={{ width: span().today }}><Today usd={usage()?.cost_usd} n={usage()?.requests} /></View>
-          <If when={span().recent}><View style={{ width: span().recent }}><Dots recent={recentOf(one())} /></View></If>
+          <View style={{ width: span().today }}><Today usd={usage()?.cost_usd} n={usage()?.requests} query={{ channel: String(props.id) }} /></View>
+          <If when={span().recent}><View style={{ width: span().recent }}><Recent list={recentOf(one())} query={{ channel: String(props.id) }} /></View></If>
           <Tools channel={one()} />
         </View>
       }>
@@ -156,7 +153,7 @@ function ChannelRow(props: { id: number }) {
             <View class={`min-w-0 flex-1 gap-0.5 ${one().enabled ? "" : "opacity-50"}`}>{title()}<Notes channel={one()} /></View>
             <Tools channel={one()} />
           </View>
-          <View class="flex-row items-center justify-between gap-4 pl-13"><Protocols compact ws={one().websocket} list={protocolsOf(one())} /><Today usd={usage()?.cost_usd} n={usage()?.requests} /></View>
+          <View class="flex-row items-center justify-between gap-4 pl-13"><Protocols compact ws={one().websocket} list={protocolsOf(one())} /><Today usd={usage()?.cost_usd} n={usage()?.requests} query={{ channel: String(props.id) }} /></View>
           <If when={one().accounts.length}>
             <View class="flex-row items-end gap-4 pl-13">
               <View class="w-16"><Accounts channel={one()} /></View>
@@ -179,13 +176,14 @@ function AccountRow(props: { id: number }) {
   const act = () => (
     <View class="flex-row items-center justify-end gap-1" style={{ width: TOOLS }}>
       <If when={one().kind !== "client_login"}><IconButton icon="test" busy={testing(keyOf(found().channel.id, props.id))} label={t("channels.test_tip")} onPress={() => void test(found().channel, one())} /></If>
-      <MoreMenu label={t("channels.more")} items={[{ text: t("common.delete"), icon: "trash", danger: true, onSelect: () => removeAccounts(found().channel.id, [{ id: props.id, name: T.accountName(one()) }]) }]} />
+      <MoreMenu label={t("channels.more")} items={[{ text: t("channels.see_account_requests"), icon: "requests", onSelect: () => toRequests({ account: String(props.id) }) }, null, { text: t("common.delete"), icon: "trash", danger: true, onSelect: () => removeAccounts(found().channel.id, [{ id: props.id, name: T.accountName(one()) }]) }]} />
       <Switch label={t("common.enable_name", { name: T.accountName(one()) })} on={one().enabled} onChange={(on) => void save([{ channel: found().channel.id, account: props.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: T.accountName(one()) }))} />
     </View>
   );
+  const see = () => t("common.see_of", { name: T.accountName(one()) });
   const name = () => (
     <View class={`min-w-0 flex-1 flex-row items-center gap-1.5 ${one().enabled ? "" : "opacity-50"}`}>
-      <Label text={T.accountName(one())} tip={T.accountName(one())} /><PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} />
+      <Jump label={see()} query={{ account: String(props.id) }}><Label text={T.accountName(one())} tip={see()} /></Jump><PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} />
       <If when={!cards() && one().plan}><Text class="shrink-0 text-xs text-muted-foreground">{one().plan}</Text></If>
     </View>
   );
@@ -198,8 +196,8 @@ function AccountRow(props: { id: number }) {
         <View class="items-start" style={{ width: span().accounts }}><Mini icon="priority" text={String(one().priority)} tip={t("channels.priority_help")} /></View>
         <If when={labels().length}><View class="flex-row" style={{ width: gauges(), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <View style={{ width: span().gauge }}><Gauge accounts={[one()]} label={label()} /></View>}</Each></View></If>
         <View class="items-end" style={{ width: span().money }}><Left accounts={[one()]} /></View>
-        <View style={{ width: span().today }}><Today usd={usage()?.cost_usd} n={usage()?.requests} /></View>
-        <If when={span().recent}><View style={{ width: span().recent }}><Dots recent={one().recent} /></View></If>
+        <View style={{ width: span().today }}><Today usd={usage()?.cost_usd} n={usage()?.requests} query={{ account: String(props.id) }} /></View>
+        <If when={span().recent}><View style={{ width: span().recent }}><Recent list={one().recent} query={{ account: String(props.id) }} /></View></If>
         {act()}
       </View>
     }>

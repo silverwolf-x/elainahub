@@ -1,13 +1,14 @@
 import { t } from "nsh/i18n";
 import { computed, signal, Text, View, windowSize } from "nsh";
 import { paceOf, type Protocol } from "../../api";
+import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Brand, Card, type Column, DataTable, Empty, SearchField, Segmented } from "../../ui";
+import { Amount, Brand, Card, type Column, DataTable, Empty, SearchField, Segmented, toast, type Tone } from "../../ui";
 import { brandOf as channelBrand } from "../channels/cells";
 import { accountById, byId } from "../channels/state";
 import { brandOf, protocolName } from "../requests/cells";
 import { colorOf } from "./Chart";
-import { cacheOf, dim, DIMS, FAILURES, firstOf, type Group, groups, okRate, tokensOf, toRequests, totals } from "./data";
+import { cacheOf, dim, DIMS, firstOf, type Group, groups, okRate, range, tokensOf, totals } from "./data";
 
 const search = signal("");
 const share = (row: Group) => (totals().cost ? row.cost / totals().cost : null);
@@ -24,7 +25,10 @@ const mark = (row: Group) => {
   const channel = dim() === "channel" ? byId().get(Number(row.id)) : dim() === "account" ? accountById().get(Number(row.id))?.channel : undefined;
   return channel && channelBrand(channel);
 };
-const only = (row: Group) => toRequests({ [dim()]: row.id });
+/** 没有名字的一行筛不出来，说一声，不带着空条件跳过去。 */
+const see = (row: Group, more: Record<string, string> = {}) => { if (row.id) toRequests({ range: range(), [dim()]: row.id, ...more }); else toast(t("board.no_filter")); };
+/** 三个快慢好坏的指标，没有数据的不上色。 */
+const toned = (value: (row: Group) => number | null, level: (value: number) => Tone) => (row: Group) => { const now = value(row); return now === null ? undefined : level(now); };
 
 function Name(props: { row: Group }) {
   return (
@@ -52,11 +56,11 @@ const columns: Column<Group>[] = [
   { key: "change", get title() { return t("board.change"); }, get note() { return t("board.change_note"); }, width: 88, align: "end", sort: change, cell: (row) => <Change value={change(row())} /> },
   { key: "requests", get title() { return t("nav.requests"); }, icon: "requests", width: 92, sort: (row) => row.requests, amount: { kind: "count", value: (row) => row.requests } },
   { key: "tokens", get title() { return t("common.tokens"); }, icon: "tokens", width: 96, sort: tokensOf, amount: { kind: "tokens", value: tokensOf } },
-  { key: "cache", get title() { return t("common.cache_rate"); }, icon: "cache", width: 96, sort: cacheOf, amount: { kind: "percent", value: cacheOf } },
+  { key: "cache", get title() { return t("common.cache_rate"); }, icon: "cache", width: 96, sort: cacheOf, amount: { kind: "percent", value: cacheOf, tone: toned(cacheOf, T.level.cache) } },
   { key: "ok", get title() { return t("board.success"); }, icon: "ok", width: 96, sort: okRate, amount: { kind: "percent", value: okRate, tone: (row) => { const rate = okRate(row) ?? 1; return rate < 0.8 ? "red" : rate < 0.9 ? "yellow" : "default"; } },
-    press: (row) => toRequests({ [dim()]: row.id, ...(row.errors ? FAILURES : {}) }), hint: (row) => (row.errors ? t("board.see_failed") : t("board.see_these")) },
-  { key: "first", get title() { return t("common.ttft"); }, icon: "firstToken", width: 84, sort: firstOf, amount: { kind: "time", digits: 1, value: firstOf } },
-  { key: "speed", get title() { return t("board.speed"); }, icon: "speed", width: 92, sort: paceOf, amount: { kind: "speed", value: paceOf } },
+    press: (row) => see(row, row.errors ? FAILURES : {}), hint: (row) => (!row.id ? t("board.no_filter") : row.errors ? t("board.see_failed") : t("board.see_these")) },
+  { key: "first", get title() { return t("common.ttft"); }, icon: "firstToken", width: 84, sort: firstOf, amount: { kind: "time", digits: 1, value: firstOf, tone: toned(firstOf, T.level.first) } },
+  { key: "speed", get title() { return t("board.speed"); }, icon: "speed", width: 92, sort: paceOf, amount: { kind: "speed", value: paceOf, tone: toned(paceOf, T.level.speed) } },
 ];
 
 export function Rank() {
@@ -65,7 +69,7 @@ export function Rank() {
   return (
     <Card title={t("board.ranking")} icon="priority" flush actions={<><Segmented label={t("board.rank_by")} value={dim()} options={DIMS} onChange={dim.set} /><SearchField class={wide() ? "w-44" : "w-full"} value={search()} placeholder={t("common.name")} onChange={search.set} /></>}>
       <View style={{ height: wide() ? 38 + 44 * Math.min(12, Math.max(4, found().length)) : 400 }}>
-        <DataTable label={t("board.ranking")} rows={found()} columns={columns} sort={{ key: "cost", asc: false }} onRow={only}
+        <DataTable label={t("board.ranking")} rows={found()} columns={columns} sort={{ key: "cost", asc: false }} onRow={(row) => see(row)}
           card={(row) => (
             <View class="gap-1.5">
               <View class="flex-row items-center justify-between gap-3"><Name row={row()} /><Amount strong kind="money" value={row().cost} /></View>

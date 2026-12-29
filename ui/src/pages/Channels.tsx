@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { cleanup, Text, View, windowSize } from "nsh";
 import { listen } from "../api";
-import { go } from "../shell/routes";
+import { go, toRequests } from "../shell/routes";
 import { Brand, Button, complain, CopyButton, Empty, Icon, IconButton, Label, MoreMenu, PressArea, Switch } from "../ui";
 import { Add, AddOverlays } from "./channels/Add";
 import { brandOf, host } from "./channels/cells";
@@ -47,6 +47,7 @@ export function ChannelsHead() {
       <If when={place().at === "one" ? one() : undefined}>
         {(channel) => (
           <>
+            <If when={!narrow()}><Button icon="requests" text={t("common.see_requests")} onPress={() => toRequests({ channel: String(channel().id) })} /></If>
             <If when={narrow()} else={<Button variant="primary" icon="test" text={t("common.test")} tip={t("channels.test_tip")} busy={testing(keyOf(channel().id))} disabled={!testable(channel())} onPress={() => void test(channel())} />}>
               <IconButton size="md" icon="test" label={t("channels.test_tip")} busy={testing(keyOf(channel().id))} disabled={!testable(channel())} onPress={() => void test(channel())} />
             </If>
