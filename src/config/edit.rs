@@ -291,10 +291,15 @@ impl Draft {
             self.cache.extend(found);
         }
         let all = entries(self.doc.as_table_mut(), "site")?;
+        // 拿回了分组的站点。
+        let mut regrouped = Vec::new();
         for mut old in sites {
             let id = number(&old);
             let groups = old.get("groups").and_then(Item::as_table_like);
             let owns = groups.is_some_and(|all| all.iter().any(|(_, id)| id_of(id).is_some_and(|id| ids.contains(&id))));
+            if owner.is_none() && owns {
+                regrouped.extend(id);
+            }
             if let Some(now) = all.iter_mut().find(|now| number(now) == id) {
                 relink(now, &old);
             } else if owner.is_none() && (owns || (id.is_some() && id == site)) {
@@ -302,6 +307,8 @@ impl Draft {
                 all.push(old);
             }
         }
+        // 删着的时候倍率可能变了，按倍率排的站点照现在的重排；手动排的不动。
+        regrouped.into_iter().try_for_each(|site| self.arrange(site, &[]))?;
         Ok(true)
     }
 
