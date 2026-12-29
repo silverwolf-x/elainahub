@@ -88,8 +88,8 @@ function Strip(props: { note: Note; layer: number }) {
   const press = `h-7 justify-center rounded-md hover:bg-tip-foreground/25 active:bg-tip-foreground/35 ${WASH} ${RING}`;
   return (
     // 用 bottom 抬高，不用内边距：内边距那一块会挡住下面的导航和抽屉按钮。
-    // 弹层里不接 Esc，让它先关弹层。
-    <Overlay class="inset-x-0 items-center px-3" style={{ bottom: lift() }} onCancel={props.layer ? undefined : () => close(note)}>
+    // 不给 onCancel：给了框架就压一条浏览器历史，提示一关就退回去，这期间换的地址会丢。
+    <Overlay class="inset-x-0 items-center px-3" style={{ bottom: lift() }}>
       <View role="status" accessibilityLabel={note.text} style={come.style} onMouseEnter={() => hover.set(true)} onMouseLeave={() => hover.set(false)} onFocusIn={() => focus.set(true)} onFocusOut={() => focus.set(false)}
         class="min-h-10.5 w-96 max-w-full flex-row items-center gap-2.5 rounded-lg bg-tip py-1.5 pl-3.5 pr-2 shadow-xl">
         <If when={note.tone !== "default"}><Icon name={note.tone === "red" ? "bad" : "ok"} tone="tip" /></If>
