@@ -86,7 +86,7 @@ export function Shell() {
   cleanup(followPlugins());
   return (
     <View class="flex-1 bg-background">
-      <If when={adminToken() && !locked()} else={<If when={ready()}><SignIn /><Version class="items-center bg-background pb-2" /></If>}>
+      <If when={adminToken() && !locked()} else={<If when={ready()}><SignIn /><View class="items-center pb-[env(safe-area-inset-bottom)]"><Version class="mb-4" /></View></If>}>
         <View class={narrow() ? "flex-1" : "flex-1 flex-row"}>
           <If when={!narrow()}>
             <View role="navigation" accessibilityLabel={t("shell.nav")} class="w-48 gap-0.5 px-3 pb-3">
@@ -96,7 +96,7 @@ export function Shell() {
               </View>
               <Links />
               <View class="flex-1" />
-              <View class="flex-row items-center border-t border-border pl-2 pt-2"><Version stack class="min-w-0 flex-1" /><Theme /></View>
+              <View class="flex-row items-center border-t border-border pl-2 pt-2"><Version stack class="mr-auto" /><Theme /></View>
             </View>
           </If>
           <View class="min-h-0 min-w-0 flex-1">
@@ -118,9 +118,9 @@ export function Shell() {
             </View>
           </View>
           <If when={narrow()}>
-            <View role="navigation" accessibilityLabel={t("shell.nav")} class="border-t border-border bg-card px-1 pt-1">
+            <View role="navigation" accessibilityLabel={t("shell.nav")} class="border-t border-border bg-card px-1 pt-1 pb-[env(safe-area-inset-bottom)]">
               <View class="flex-row"><Links /></View>
-              <Version class="items-center" />
+              <Version class="mb-1 self-center" />
             </View>
           </If>
         </View>

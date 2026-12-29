@@ -208,6 +208,7 @@ export function Panel() {
         <View class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
         <Text class="text-base font-semibold text-foreground">elainahub</Text>
         <If when={shown() || trouble()}><View class="ml-1 flex-row items-center gap-1.5"><View class={`size-1.5 rounded-full ${trouble() ? "bg-destructive" : "bg-success"}`} /><Label size="xs" tone={trouble() ? "red" : "muted"} text={trouble() ? t("panel.trouble") : t("panel.ok")} /></View></If>
+        <Version class="ml-auto" />
       </View>
       <If when={trouble()}><View class="px-4 pb-2"><Label size="xs" tone="red" wrap text={trouble()} /></View></If>
       <If when={shown()} else={<View class="flex-1 px-4"><Label tone="muted" text={problem() ? "" : t("panel.loading")} /></View>}>
@@ -227,14 +228,13 @@ export function Panel() {
           </>
         )}
       </If>
-      <View class="shrink-0 flex-row items-center gap-1 border-t border-border pb-1 pt-2.5 pl-4 pr-3">
+      <View class="shrink-0 flex-row items-center gap-1 border-t border-border py-2.5 pl-4 pr-3">
         <Button text={t("panel.open_admin")} icon="external" variant="primary" onPress={() => open("")} />
         <View class="flex-1" />
         <Label size="xs" tone="muted" mono text={url.replace("http://", "")} />
         <CopyButton text={url} label={t("panel.copy_address")} />
         <CopyButton icon="key" text={key} label={t("panel.copy_key")} />
       </View>
-      <Version class="shrink-0 items-center pb-1.5" />
       <Toaster />
     </View>
   );
