@@ -124,11 +124,13 @@ pub(crate) async fn watch_balances(app: Arc<App>) {
             });
         }
         let mut reads = JoinSet::new();
-        for id in sites.into_keys() {
-            let app = app.clone();
-            reads.spawn(async move { drop(admin::check_balance(&app, id).await) });
-        }
-        while let Some(done) = reads.join_next().await {
+        let mut sites = sites.into_keys();
+        loop {
+            for id in sites.by_ref().take(BALANCES - reads.len()) {
+                let app = app.clone();
+                reads.spawn(async move { drop(admin::check_balance(&app, id).await) });
+            }
+            let Some(done) = reads.join_next().await else { break };
             if let Err(e) = done {
                 app.notices.raise("error", "balance", Said::new("notice.balance_task").with("detail", e.to_string()));
             }

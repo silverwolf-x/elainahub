@@ -155,6 +155,7 @@ async fn listed(app: &App, login: &Login) -> Result<(Arc<Site>, Vec<Group>, Vec<
 /// 一个站点的余额和查它用的会话。只在内存里。
 #[derive(Default)]
 pub(crate) struct Wallet {
+    pending: Option<Arc<()>>,
     /// 登录好的会话和它的摘要，下一轮接着用。
     session: Option<([u8; 32], Arc<Site>)>,
     /// 还没查过是空的。
@@ -165,17 +166,28 @@ pub(crate) struct Wallet {
 
 /// 用站点登录查一次整站余额，记在站点上。会话能接着用时一个请求，否则重新登录。查不到记原因，不退回逐个密钥查。
 pub(crate) async fn check_balance(app: &App, id: u32) -> Balance {
-    let held = app.wallets().entry(id).or_default().session.clone();
+    // 只有最后发起的查询能写回，重新导入重建同一 id 也会使旧查询失效。时间 O(log S)，额外空间 O(1)。
+    let ticket = Arc::new(());
+    let held = {
+        let mut wallets = app.wallets();
+        let wallet = wallets.entry(id).or_default();
+        wallet.pending = Some(ticket.clone());
+        wallet.session.clone()
+    };
     let read = read_balance(app, id, held).await;
     let (session, found, ok) = match read {
         Ok((session, found)) => (Some(session), found, true),
         Err(why) => (None, Balance { checked_ms: now_ms(), error: Some(why), ..Balance::default() }, false),
     };
-    // 读的时候重新导入过的话记录已经清掉了，这次的结果不要。
-    if let Some(wallet) = app.wallets().get_mut(&id) {
-        wallet.failed = if ok { 0 } else { wallet.failed.saturating_add(1) };
-        (wallet.session, wallet.balance) = (session, Some(found.clone()));
+    let mut wallets = app.wallets();
+    let Some(wallet) = wallets.get_mut(&id) else { return Balance::default() };
+    match &wallet.pending {
+        Some(current) if Arc::ptr_eq(current, &ticket) => wallet.pending = None,
+        Some(_) => return Balance::default(),
+        None => return wallet.balance.clone().unwrap_or_default(),
     }
+    wallet.failed = if ok { 0 } else { wallet.failed.saturating_add(1) };
+    (wallet.session, wallet.balance) = (session, Some(found.clone()));
     found
 }
 
