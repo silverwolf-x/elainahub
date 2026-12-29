@@ -70,7 +70,11 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
     // 渠道照配置里的先后放进去，重复的只会挨着。
     let mut loose: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for channel in &snapshot.config.channels {
-        for model in discover::listed_models(channel).iter().map(|model| bare(model)) {
+        // 能请求到的名字都要在页面上，不然关了自动启用没处打开：登录账号的预设名字和不带通配的别名也算。
+        let listed = discover::listed_models(channel);
+        let login = discover::login_names(channel).iter().filter(|name| !listed.contains(name));
+        let aliases = channel.aliases.keys().filter(|name| !name.ends_with('*') && !listed.contains(name));
+        for model in listed.iter().chain(login).chain(aliases).map(|model| bare(model)) {
             match index.find(model) {
                 Some(at) => {
                     let effort = index.effort(model);
@@ -86,7 +90,7 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
         }
     }
     let rules =
-        index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || !rule.enabled || !members.is_empty());
+        index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || rule.set.is_some() || !members.is_empty());
     let names = rules.map(|(rule, members)| {
         json!({
             "official": &*rule.official,
@@ -148,6 +152,7 @@ pub(super) fn state(app: &App) -> Value {
         "allowed_hosts": config.allowed_hosts,
         "proxy": mask_proxy(&config.proxy),
         "replay_unknown": config.replay_unknown,
+        "auto_enable_models": config.auto_enable_models,
         "sticky_minutes": config.sticky_minutes,
         "quota_percent": config.quota_percent,
         "headers": {

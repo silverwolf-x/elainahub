@@ -21,7 +21,7 @@ use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
 use crate::forward::proxy::{PLAIN_BUDGET, generates};
-use crate::forward::scan::{self, Scan};
+use crate::forward::scan::Scan;
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
@@ -279,14 +279,7 @@ impl Drop for Submission {
             && !record.req.complete
             && upload.complete()
         {
-            let session = record.req.facts.session;
-            record.req.facts = upload.scan(|scan| scan.facts(&self.app.secrets));
-            if session != 0 {
-                record.req.facts.session = session;
-            }
-            record.req.complete = true;
-            record.req.body_bytes = upload.size();
-            scan::mark(&mut record.req, upload.scan(Scan::compaction));
+            super::proxy::note(&mut record.req, upload, &self.app);
         }
         // 切片会拖住整个读缓冲，排队之前换成自己的内存。
         for kept in record.tries.iter_mut().flat_map(|t| &mut t.events) {

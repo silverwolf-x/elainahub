@@ -950,6 +950,12 @@ alias_covers = "%{n} 个渠道已有同名别名，将被覆盖。"
 batch_saved = "已更新 %{what}"
 
 [models]
+auto_new = "新模型自动启用"
+auto_new_help = "关掉后，只对外提供这里打开的模型和自定义模型；上游以后新增的模型先停用"
+auto_on = "新模型会自动启用"
+auto_off = "新模型默认停用"
+exposed = "对外提供 %{n} 个（含自定义 %{custom} 个），上游共 %{total} 个"
+enable_all = "全部启用"
 abilities = "模型能力"
 context = "最大输入"
 max_output = "最大输出"
