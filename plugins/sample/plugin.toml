@@ -12,7 +12,7 @@ converts = ["chat>chat"]
 
 [text]
 took = { zh = "请求 %{id} 耗时 %{duration} 毫秒", en = "Request %{id} took %{duration} ms" }
-reply = { zh = "%{tag} 的响应：%{status} %{short}", en = "Reply to %{tag}: %{status} %{short}" }
+reply = { zh = "%{tag} 的响应：%{status} %{short}", en = "Response to %{tag}: %{status} %{short}" }
 settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }
 avoid_setting = { zh = "示例插件设置", en = "Sample plugin setting" }
 args_not_text = { zh = "参数不是字符串", en = "The argument is not text" }
@@ -24,19 +24,19 @@ body_bad = { zh = "请求体解析失败：%{detail}", en = "Cannot read the bod
 key = "tag"
 type = "text"
 default = "hello"
-label = { zh = "上游 x-sample 请求头（留空则不发送）", en = "x-sample header sent upstream, empty for none" }
+label = { zh = "上游 x-sample 请求头（留空则不发送）", en = "Upstream x-sample header (empty: not sent)" }
 
 [[setting]]
 key = "rename"
 type = "map"
 default = {}
-label = { zh = "模型映射（请求模型 → 实际模型）", en = "Model renames: asked → used" }
+label = { zh = "模型映射（请求模型 → 实际模型）", en = "Model mapping (requested → actual)" }
 
 [[setting]]
 key = "avoid"
 type = "list"
 default = []
-label = { zh = "排除的账号 ID", en = "Account ids to avoid" }
+label = { zh = "排除的账号 ID", en = "Excluded account IDs" }
 
 [[setting]]
 key = "note_ms"
@@ -44,14 +44,14 @@ type = "int"
 default = 60000
 min = 1
 max = 3600000
-label = { zh = "慢请求记录阈值（毫秒）", en = "Log requests slower than this many ms" }
+label = { zh = "慢请求记录阈值（毫秒）", en = "Slow request log threshold (ms)" }
 
 [[setting]]
 key = "panic"
 type = "choice"
 choices = ["none", "request", "pick", "outbound", "head", "convert", "record", "task"]
 default = "none"
-label = { zh = "故障注入钩子（验证自动禁用机制）", en = "Hook that fails on purpose" }
+label = { zh = "故障注入钩子（验证自动禁用机制）", en = "Fault injection hook (tests automatic disabling)" }
 
 [[table]]
 columns = ["time_ms int", "request int", "seq int", "account int", "model text", "status int", "session int", "answered int"]
@@ -93,4 +93,4 @@ label = { zh = "列出渠道", en = "List channels" }
 
 [[action]]
 id = "notify"
-label = { zh = "发送通知", en = "Show a notification" }
+label = { zh = "发送通知", en = "Send notification" }

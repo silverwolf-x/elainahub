@@ -4,8 +4,8 @@ order = 200
 group = "route"
 icon = "rotation"
 name = { zh = "按用途路由模型", en = "Model routing by purpose" }
-about = { zh = "将标题生成等轻量请求路由到低成本模型。", en = "Sends small requests such as titles to a cheaper model." }
-off = { zh = "轻量请求仍使用原请求模型", en = "Small requests use the model they asked for" }
+about = { zh = "将标题生成等轻量请求路由到低成本模型。", en = "Routes lightweight requests, such as title generation, to a cheaper model." }
+off = { zh = "轻量请求仍使用原请求模型", en = "Lightweight requests use the requested model" }
 edits = true
 default = true
 
@@ -16,28 +16,28 @@ settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the se
 key = "main"
 type = "text"
 default = ""
-label = { zh = "主对话模型（留空则不替换）", en = "Main conversation: model to use, empty to keep" }
+label = { zh = "主对话模型（留空则不替换）", en = "Main conversation model (empty: no override)" }
 
 [[setting]]
 key = "subagent"
 type = "text"
 default = ""
-label = { zh = "子代理模型（留空则不替换）", en = "Subagents: model to use, empty to keep" }
+label = { zh = "子代理模型（留空则不替换）", en = "Subagent model (empty: no override)" }
 
 [[setting]]
 key = "workflow"
 type = "text"
 default = ""
-label = { zh = "工作流代理模型（留空则不替换）", en = "Workflow agents: model to use, empty to keep" }
+label = { zh = "工作流代理模型（留空则不替换）", en = "Workflow agent model (empty: no override)" }
 
 [[setting]]
 key = "compaction"
 type = "text"
 default = ""
-label = { zh = "对话压缩模型（留空则不替换）", en = "Compaction: model to use, empty to keep" }
+label = { zh = "对话压缩模型（留空则不替换）", en = "Compaction model (empty: no override)" }
 
 [[setting]]
 key = "auxiliary"
 type = "text"
 default = ""
-label = { zh = "辅助请求模型（标题、分类、摘要；留空则不替换）", en = "Titles, classifiers, summaries and other side requests: model to use, empty to keep" }
+label = { zh = "辅助请求模型（标题、分类、摘要；留空则不替换）", en = "Auxiliary request model (titles, classification, summaries; empty: no override)" }

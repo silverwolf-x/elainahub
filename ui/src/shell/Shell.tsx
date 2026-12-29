@@ -65,7 +65,7 @@ function Links() {
         const alert = () => one().id === "channels" && accountsDown();
         return (
           <Base role="link" selected={on()} accessibilityLabel={alert() ? `${t(`nav.${one().id}`)} ${t("shell.accounts_down")}` : t(`nav.${one().id}`)} onPress={() => go(one().id)}
-            class={`${narrow() ? "h-11.5 flex-1 items-center justify-center gap-0.5" : "h-8.5 flex-row items-center gap-2.5 px-2.5"} rounded-(--radius) ${on() ? "bg-brand-soft" : "hover:bg-accent"} ${WASH} ${RING}`}>
+            class={`${narrow() ? "h-11.5 flex-1 items-center justify-center gap-0.5" : "h-8.5 flex-row items-center gap-2.5 px-2.5"} rounded-(--radius) ${on() ? "bg-brand-soft" : "hover:bg-accent active:bg-muted"} ${WASH} ${RING}`}>
             <View><Icon name={one().icon} tone={on() ? "brand" : "muted"} /><If when={alert()}><View class="absolute -right-1 -top-1 size-2 rounded-full bg-destructive" /></If></View>
             <Text class={`${narrow() ? "text-xs" : "text-sm"} ${on() ? "font-semibold text-brand" : "text-foreground"}`}>{t(`nav.${one().id}`)}</Text>
           </Base>

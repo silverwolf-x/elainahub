@@ -8,25 +8,28 @@
 - 颜色只在 theme.json，浅色深色各一套。页面写 tone，不写颜色。
 - 每种控件只有一份尺寸，在 src/ui/tokens.ts 的 SIZE：按钮、小按钮、输入框（下拉、筛选框同一份）、卡片标题、药丸。
 - 字号：正文 14，小字 12，对话框标题 16，页标题 20，大数字 24。字重只有 400 和 600。数字前后的符号和单位用小一号的灰字。
-- 能用图标加数字说清的不写字，意思放进悬停提示。没有问题就不画。
+- 名词写成字，不画成图标：WS、流式、非流式、重试、接口名都写出来。图标只配在字或数字旁边。没有问题就不画。
+- 界面用词照 docs/plans/105 第 6 节的固定用词，中英文都是。说明只写后果，一眼能懂的不加说明。
+- 名字和数字能点的都通向请求页并筛好，统一用 routes.ts 的 toRequests。
 - 页面只从 src/ui 拿控件，文字用 src/text.ts，接口用 src/api.ts，跳转用 src/shell/routes.ts。
 
 ## 药丸
 
-1. 类别（接口、思考、流式、档位、客户端类型、标签）用药丸；状态用 StateMark、StatusMark（图标加彩色字）；数量用图标加数字。
+1. 类别（接口、推理强度、传输方式、服务层级、标签）用药丸；状态用 StateMark（图标加彩色字）；数量用图标加数字。
 2. 只有一个尺寸：高 18，左右各 7，字 12、字重 400，圆角 9，浅底。没有描边，没有深底白字。页面不许另写。
-3. 按内容定宽。表格里药丸向外挂出 7，字和表头、同列各行、第二行图标对齐。由 DataTable 做：列上写 pills，不要在 cell 里自己摆。
-4. 接口四种各一色；思考用 effortPill，none、minimal、low 灰，medium 深灰，high、xhigh、max 橙色三档；其余灰。黄只给无价格，红只给失败。
-5. 跟在文字后的标签（272K、fast、1h）写在列的 tags，靠列的右边对齐。
-6. 流式、非流式放在“用时”格第二行右半格，从首字图标那条线开始。接口列第一行是接口和灰色 WS，第二行只在换了接口时写“→ 上游接口”。
-7. 改完用脚本量：每列药丸的文字边缘和表头相差不超过 0.5px，全站药丸的高、字号、左右空、圆角各只有一个值。药丸带 testID="pill"。
+3. 按内容定宽。靠左的列里药丸向外挂出 7，字和表头、同列各行对齐：第一行在列上写 pills，由 DataTable 做。
+4. 接口四种各一色。传输方式用 transportPill：WS 紫、流式蓝、非流式灰，写字不画图标。推理强度用 effortPill：none、minimal、low 灰，medium 深灰，high、xhigh、max 橙色三档。黄给未定价，其余灰。
+5. 渠道的 Responses 走 WebSocket 时，旁边另放一个 WS 药丸。
+6. 药丸带 testID="pill"。
 
 ## 控件
 
-Button、IconButton、CopyButton、Pill、FilterChip、StateMark、StreamPill、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Grip、createDrop、toast、tip、Icon。
+Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
+- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），表头和行用同一份宽度。条会撑满的列照常分一份。
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表给 fit={最多行数}，不要自己算高度（手机上会多出空白）。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
+- Stats 的一格给 press 和 hint，整格就是按钮；格里的小角标点了只算点它自己。不另写“查看”。
 - 能撤销的直接做并给撤销；不能撤销的才用 Confirm。
 - 行里最多三个操作：测试、更多、开关。其余放进 MoreMenu。勾了几行以后的操作放 FloatBar。
 - 要拖动排序或就地展开的用 NSH 的 List，不用 DataTable，例子是渠道页。
@@ -48,11 +51,18 @@ Button、IconButton、CopyButton、Pill、FilterChip、StateMark、StreamPill、
 | 提示 | 淡入 100 毫秒 |
 | 底部消息 | 200 毫秒，上移 8 |
 | 进行中 | 图标转，减少动效时不转 |
+| 翻页 | 旧的行留着，取到了直接换并回到最上面，底栏转圈 |
 | 压缩分隔线 | 不动，浮在行顶，不改行高 |
 
 ## 请求页
 
-- “压缩”灰药丸在会话格第二行（窄屏在卡片第一行），点它只看压缩，再点取消。Tokens 格第二行这时写“前 → 后”。
-- 看一场对话时，压缩那一行上方一条细线（DataTable 的 ruled）；窄屏卡片在这条线下写“这里压缩过，前→后”。
-- 列宽和窄控件宽度在 src/ui/widths.ts。用时格左半定宽，流式药丸的位置不随数字变。
+- 颜色只表示快慢好坏和状态，不许拿来当装饰。缓存命中率、输出速率、首字延迟固定分五档：红、黄、默认、蓝、绿。界限只写在 src/text.ts 的 level，不许减成“只标差的”。正好在界限上算好的那一档；没有数据、输出速率超过 500 的不上色。表格、合计、抽屉、窄屏卡片用同一份，表头悬停写出界限（text.bands）。
+- 状态码 2xx 绿、4xx 黄、5xx 红；取消、空响应、不完整黄；进行中蓝。缓存读取、写入只有图标蓝、黄。上游模型名和请求的不一样时黄。费用、Token、总耗时、名字都是黑或灰。
+- 格子点了就按它筛，再点取消；数字点了开抽屉。抽屉里的模型、渠道、账号、客户端、接口、推理强度、传输方式点了关抽屉并筛选。
+- 每列第二行：时间是状态和“重试 n”，渠道是账号，模型是推理强度和上游模型名，接口是换成的“→ 接口”，缓存是读取和写入，输出是推理 Token，耗时是输出速率，首字延迟是传输方式。
+- 筛选平铺在一排，不收进“更多”；选了就在按钮上显示值，末尾“清除筛选”。只有窄屏收进一个“筛选”按钮。没有按钮的条件（未定价、上下文压缩）筛上后显示成标签。
+- 翻页用 Pager，页码和钉住的编号写在地址里。只有第 1 页实时进新请求；翻到后面时列表和合计都只算钉住的那批，顶栏写有几条新的，点了回第 1 页。改条件、排序、每页条数都回第 1 页。
+- 看一场对话时，压缩那一行上方一条细线（DataTable 的 ruled）；窄屏卡片在这条线下写“上下文已压缩，前→后”。
+- 时间范围最后一段是“自定义”（RangePicker）。地址里的 until 不含，界面写成算在内的最后一分钟（text.stretch）；看板的一天、托盘的一小时也这样写。
+- 默认的列在 1200 宽的窗口里不横着滚，加起来不超过 958，中英文都是。英文表头和药丸用短写：TTFT、Cache、Stream、Non-stream。
 - 经过的时间用 text.lasted：取最大的两级。

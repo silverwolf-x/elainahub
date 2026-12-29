@@ -16,7 +16,7 @@ export function Label(props: { text: string; tone?: Tone; size?: "xs" | "sm" | "
 export function Tap(props: { label: string; onPress: () => void; fill?: string; children?: JSX.Element }) {
   return (
     <Base focusable={false} accessibilityLabel={props.label} tooltip={tip(props.label)} onPress={() => props.onPress()}
-      class={`${props.fill ? `${props.fill} hover:bg-muted` : "min-w-0 shrink flex-row items-center gap-1 rounded-sm hover:opacity-70"} ${WASH}`}>
+      class={`${props.fill ? `${props.fill} hover:bg-muted active:opacity-70` : "min-w-0 shrink flex-row items-center gap-1 rounded-sm hover:opacity-70 active:opacity-50"} ${WASH}`}>
       {props.children}
     </Base>
   );
@@ -32,8 +32,8 @@ export function Mini(props: { icon: IconName; tip: string; text?: string; tone?:
   );
 }
 
-/** sign 和 unit 是数字前后的小字。 */
-export interface StatItem { key: string; label: string; icon: IconName; value: string; sign?: string; unit?: string; tip?: string; tone?: Tone; note?: JSX.Element; change?: string; spark?: number[] }
+/** sign 和 unit 是数字前后的小字。给了 press 整格就是一个按钮，hint 说点了去哪；note 里能点的小角标只算点它自己。 */
+export interface StatItem { key: string; label: string; icon: IconName; value: string; sign?: string; unit?: string; tip?: string; tone?: Tone; note?: JSX.Element; change?: string; spark?: number[]; press?: () => void; hint?: string }
 /** 小折线。画面 O(点数)。 */
 function Spark(props: { values: number[] }) {
   const draw = (cx: CanvasRenderingContext2D, size: { width: number; height: number }) => {
@@ -59,16 +59,26 @@ export function Stats(props: { items: StatItem[]; columns: number; children?: JS
   return (
     <View class="shrink-0 flex-row flex-wrap overflow-hidden rounded-lg border border-border bg-card">
       <Each of={props.items} key={(one) => one.key}>
-        {(one, at) => (
-          <View class={`min-w-0 gap-0.5 py-2.5 ${props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`} style={{ width: `${100 / props.columns}%` }}>
+        {(one, at) => {
+          const box = () => `min-w-0 gap-0.5 py-2.5 ${props.columns > 3 ? "px-4" : "px-3"} ${at() % props.columns ? "border-l border-line" : ""} ${at() >= props.columns ? "border-t border-line" : ""}`;
+          // 数字每次刷新都换一个对象；字没变就不重建提示，不然气泡会闪。
+          const hint = computed(() => one().hint);
+          const width = () => ({ width: `${100 / props.columns}%` as const });
+          const name = () => `${t("common.pair", { name: one().label, value: `${one().sign ?? ""}${one().value}${one().unit ?? ""}` })}\n${one().hint ?? ""}`.trim();
+          const inside = () => (<>
             <View class="h-4 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{one().label}</Text><Text class="text-xs tabular-nums text-muted-foreground">{one().change ?? ""}</Text></View>
             <Text tooltip={tip(one().tip)} class={`truncate min-h-8 self-start text-2xl font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}>
               <If when={one().sign}><Text class="text-base font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="text-base font-normal text-muted-foreground">{one().unit}</Text></If>
             </Text>
             <If when={one().spark}>{(values) => <Spark values={values()} />}</If>
             <If when={props.items.some((item) => "note" in item)}><View class="h-4.5 flex-row items-center gap-2 overflow-hidden">{one().note}</View></If>
-          </View>
-        )}
+          </>);
+          return (
+            <If when={!!one().press} else={<View class={box()} style={width()}>{inside()}</View>}>
+              <Base accessibilityLabel={name()} tooltip={tip(hint())} onPress={() => one().press?.()} class={`${box()} hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring ${WASH}`} style={width()}>{inside()}</Base>
+            </If>
+          );
+        }}
       </Each>
       {props.children}
     </View>

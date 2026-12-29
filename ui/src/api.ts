@@ -123,8 +123,6 @@ export interface Row {
   stream: boolean;
   /** 上游走的是 WebSocket。 */
   upstream_ws: boolean;
-  /** ws 后端还没有发，界面先认得。 */
-  transport: "http" | "sse" | "ws" | null;
   /** null 是不知道，"" 是没有写。effort_sent、tier 同。 */
   effort: string | null; effort_sent: string | null;
   tier: string | null; tier_used: string | null;
@@ -140,9 +138,9 @@ export interface Row {
 }
 /** 输入的总数：没命中的、读缓存的、写缓存的。 */
 export const inputOf = (usage: Usage) => usage.input + usage.cache_read + usage.cache_write;
-/** 缓存率。没有输入就没有比例。 */
+/** 缓存命中率。没有输入就没有比例。 */
 export const rateOf = (usage: Usage) => (inputOf(usage) ? usage.cache_read / inputOf(usage) : null);
-/** 平均首字。首字和速度都给总和，几段合起来还是准的。 */
+/** 平均首字延迟。延迟和速率都给总和，几段合起来还是准的。 */
 export const firstOf = (sum: { ttft_sum_ms: number; ttft_n: number }) => (sum.ttft_n ? sum.ttft_sum_ms / sum.ttft_n : null);
 export const paceOf = (sum: { gen_ms: number; gen_tokens: number }) => (sum.gen_ms ? sum.gen_tokens / (sum.gen_ms / 1000) : null);
 /** 筛选条件下全部请求的合计。 */
@@ -169,11 +167,13 @@ export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; t
 export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
 export interface RequestQuery {
   since?: number; until?: number; channel?: string; account?: string; model?: string; client?: string; key?: string;
-  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; class?: string; unpriced?: string;
+  protocol?: string; transport?: string; status?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; class?: string; unpriced?: string;
+  /** 只要编号不大于它的。 */
+  upto?: number;
 }
 const search = (query: object) => Object.entries(query).filter(([, value]) => value !== undefined && value !== "").map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join("&");
-/** 一页请求，默认新的在前。往后翻把最后一条的编号给 after，它要是被清理了抛 code 为 cursor_gone 的 Failure。 */
-export const listRequests = async (query: RequestQuery & { limit?: number; after?: number; sort?: RequestSort; asc?: "1" }) => named((await call<{ items: Row[] }>("GET", "requests?" + search(query))).items);
+/** 一页请求，默认新的在前。offset 是跳过前面几条。 */
+export const listRequests = async (query: RequestQuery & { limit?: number; offset?: number; sort?: RequestSort; asc?: "1" }) => named((await call<{ items: Row[] }>("GET", "requests?" + search(query))).items);
 export const getTotals = (query: RequestQuery) => call<Totals>("GET", "requests/totals?" + search(query));
 /** 筛选里能选的模型或客户端，只有来过的。 */
 export const getValues = async (field: "model" | "client") => (await call<{ items: string[] }>("GET", "requests/values?field=" + field)).items;

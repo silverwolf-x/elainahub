@@ -1,9 +1,10 @@
 import { t } from "nsh/i18n";
-import { signal, View, windowSize } from "nsh";
+import { computed, List, OffscreenCanvas, signal, View, windowSize } from "nsh";
 import { type Channel, firstOf, paceOf, rateOf } from "../../api";
-import { go, setQuery } from "../../shell/routes";
+import { Jump } from "../../shell/Jump";
+import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Icon, IconButton, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, Tap, TextField } from "../../ui";
+import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, Switch, TextField, tip, type Tone } from "../../ui";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
 import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
@@ -18,18 +19,21 @@ const narrow = () => windowSize().width < 760;
 const split = (text: string) => { const [, value = text, unit = ""] = /^([\d.]+)(\D+)$/.exec(text) ?? []; return { value, unit }; };
 
 function numbers(channel: Channel): StatItem[] {
+  const mine = { channel: String(channel.id), range: "today" };
   const now = today().channel.get(String(channel.id));
   const rate = now ? rateOf(now.usage) : null;
   const first = now ? firstOf(now) : null;
   const pace = now ? paceOf(now) : null;
   const none = { value: "–", tone: "faint" as const };
   const good = usable(channel.accounts).length;
+  // 今天没有请求就没有可看的。
+  const see = (hint: string, sort = "") => (now?.requests ? { hint, press: () => toRequests({ ...mine, sort }) } : {});
   return [
-    { key: "count", label: t("channels.requests_today"), icon: "requests", value: T.count(now?.requests ?? 0), note: now?.errors ? <Mini icon="bad" tone="red" text={T.count(now.errors)} tip={t("common.failed_n", { n: now.errors })} /> : undefined },
-    { key: "cost", label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
-      note: now?.unpriced ? <Tap label={t("common.see_unpriced")} onPress={() => { go("requests"); setQuery({ channel: String(channel.id), unpriced: "1" }); }}><Mini icon="warn" tone="yellow" text={T.count(now.unpriced)} tip={t("common.unpriced_n", { n: now.unpriced })} /></Tap> : undefined },
-    { key: "rate", label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },
-    { key: "first", label: t("common.ttft"), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: pace != null ? <Mini icon="speed" text={T.speed(pace)} tip={t("channels.speed")} /> : undefined },
+    { key: "count", ...see(t("common.see_today")), label: t("channels.requests_today"), icon: "requests", value: T.count(now?.requests ?? 0), note: now?.requests ? <If when={now.errors}><Jump label={t("board.see_failed")} query={{ ...mine, ...FAILURES }}><Mini icon="bad" tone="red" text={T.count(now.errors)} tip={t("board.see_failed")} /></Jump></If> : undefined },
+    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
+      note: now?.requests ? <If when={now.unpriced}><Jump label={t("common.see_unpriced")} query={{ ...mine, unpriced: "1" }}><Mini icon="warn" tone="yellow" text={T.count(now.unpriced)} tip={t("common.see_unpriced")} /></Jump></If> : undefined },
+    { key: "rate", ...see(t("common.see_today")), label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },
+    { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.ttft"), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: now?.requests ? <If when={pace != null}><Mini icon="speed" tone={T.level.speed(pace!)} text={T.speed(pace!)} tip={t("channels.speed")} /></If> : undefined },
     { key: "ok", label: t("channels.usable_accounts"), icon: "account", value: String(good), unit: `/${channel.accounts.length}`, tone: good ? undefined : "red", note: channel.accounts.length ? <View class="flex-1"><Fleet accounts={channel.accounts} /></View> : undefined },
     ...windowsOf(channel.accounts).slice(0, 3).flatMap((label): StatItem[] => {
       const one = gaugeOf(channel.accounts, label);
@@ -52,12 +56,12 @@ function Facts(props: { channel: Channel }) {
     <View class={`w-full border-t border-line ${narrow() ? "" : "flex-row"}`}>
       <View class={`min-h-12 flex-row items-center px-4 ${narrow() ? "" : "min-w-0 flex-1"}`}><PrintLine print={printOf(props.channel)} run={keyOf(props.channel.id)} hidden={props.channel.hidden} /></View>
       <View class={`min-h-12 flex-row flex-wrap content-center items-center gap-2 px-4 ${narrow() ? "border-t border-line" : "border-l border-line"}`}>
-        <Protocols only compact ws={props.channel.websocket} list={protocolsOf(props.channel)} />
+        <Protocols compact ws={props.channel.websocket} list={protocolsOf(props.channel)} />
         <If when={protocolsOf(props.channel).includes("responses")}>
-          <IconButton icon="ws" tone={props.channel.websocket ? "responses" : "faint"} label={t(props.channel.websocket ? "channels.ws_on" : "channels.ws_off")} onPress={() => void save([{ channel: props.channel.id, name: "websocket", value: !props.channel.websocket }], t(props.channel.websocket ? "channels.ws_disabled" : "channels.ws_enabled"))} />
+          <View tooltip={tip(t(props.channel.websocket ? "channels.ws_on" : "channels.ws_off"))}><Switch text="WS" label="WebSocket" on={props.channel.websocket} onChange={(on) => void save([{ channel: props.channel.id, name: "websocket", value: on }], t(on ? "channels.ws_enabled" : "channels.ws_disabled"))} /></View>
         </If>
-        <If when={found().latency_ms}>{(ms) => <Mini icon="duration" text={T.duration(ms())} tip={t("channels.latency_full", { time: T.duration(ms()) })} />}</If>
-        <If when={found().checked_at_ms > 0}><Mini icon="time" text={T.brief(Date.now() - found().checked_at_ms)} tip={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} /></If>
+        <If when={found().latency_ms}>{(ms) => <Mini icon="duration" text={t("channels.latency", { time: T.duration(ms()) })} tip={t("channels.latency_full", { time: T.duration(ms()) })} />}</If>
+        <If when={found().checked_at_ms > 0}><Mini icon="time" text={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} tip={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} /></If>
         <If when={redetectable(props.channel)}>
           <IconButton icon="edit" label={t("channels.edit_faces")} onPress={() => editing.set(true)} />
           <IconButton icon="refresh" busy={busy()[`detect${props.channel.id}`]} label={t("channels.rediscover_tip")} onPress={() => void redetect(props.channel)} />
@@ -68,24 +72,55 @@ function Facts(props: { channel: Channel }) {
   );
 }
 
-/** 一次先画这么多，长名单不拖慢打开。 */
-const LIMIT = 60;
-/** 模型和别名在一处：别名是客户端用左边的名字，发给上游的是右边的。 */
+/** 标签高 28，左右上下都隔 6，一行就是 34。整块最高 240。 */
+const STEP = 34;
+const GAP = 6;
+const TALL = 240;
+/** 一个标签：模型，或者别名。别名的 name 是客户端用的名字，to 是发给上游的。 */
+interface Tag { name: string; to?: string }
+const idOf = (one: Tag) => (one.to === undefined ? `m${one.name}` : `a${one.name}`);
+const pen = new OffscreenCanvas(1, 1).getContext("2d");
+pen.font = "14px system-ui";
+const widths = new Map<string, number>();
+/** 一段字多宽，量过的记住。留 2 的余地，再不够时标签自己会截断。 */
+function widthOf(text: string) {
+  let width = widths.get(text);
+  if (width === undefined) widths.set(text, width = Math.ceil(pen.measureText(text).width) + 2);
+  return width;
+}
+/** 边框 2、左空 10、右空 2、按钮 26；别名多一个箭头和它两边的空。 */
+const tagWidth = (one: Tag) => 40 + widthOf(one.name) + (one.to === undefined ? 0 : 24 + widthOf(one.to));
+
+/** 模型和别名在一处，别名在最前面：客户端用左边的名字，发给上游的是右边的。
+ *  标签按量好的宽度分行，行放进 List，只画看得见的那几行。分行 O(标签数)，画面 O(看得见的)。 */
 function Models(props: { channel: Channel }) {
   const word = signal("");
-  const all = signal(false);
   const adding = signal(false);
   const from = signal("");
   const to = signal("");
+  const room = signal(0);
   const models = () => props.channel.discovery.models;
-  const list = () => models().filter((one) => one.toLowerCase().includes(word().trim().toLowerCase()));
-  const aliases = () => Object.entries(props.channel.aliases).filter((pair) => pair.some((one) => one.toLowerCase().includes(word().trim().toLowerCase())));
+  const tags = computed<Tag[]>(() => {
+    const text = word().trim().toLowerCase();
+    const all: Tag[] = [...Object.entries(props.channel.aliases).map(([name, to]) => ({ name, to })), ...models().map((name) => ({ name }))];
+    return all.filter((one) => one.name.toLowerCase().includes(text) || one.to?.toLowerCase().includes(text));
+  }, { equals: (a, b) => a.length === b.length && a.every((one, i) => one.name === b[i].name && one.to === b[i].to) });
+  const rows = computed(() => {
+    const out: Tag[][] = [];
+    if (!room()) return out;
+    let left = 0;
+    for (const one of tags()) {
+      const width = tagWidth(one);
+      if (out.length && width + GAP <= left) { out.at(-1)!.push(one); left -= width + GAP; } else { out.push([one]); left = room() - width; }
+    }
+    return out;
+  });
   const put = (next: Record<string, string>, text: string) => save([{ channel: props.channel.id, name: "aliases", value: next }], text);
   const add = async () => {
     if (!from().trim() || !to().trim()) return;
     if (await put({ ...props.channel.aliases, [from().trim()]: to().trim() }, t("channels.alias_added"))) { from.set(""); to.set(""); adding.set(false); }
   };
-  const cell = () => (windowSize().width < 760 ? "100%" : windowSize().width < 1180 ? "50%" : `${100 / 3}%` as const);
+  const drop = (name: string) => void put(Object.fromEntries(Object.entries(props.channel.aliases).filter(([one]) => one !== name)), t("channels.alias_removed"));
   return (
     <Card title={t("channels.models_title", { n: models().length })} icon="models" actions={
       <>
@@ -96,36 +131,41 @@ function Models(props: { channel: Channel }) {
       <If when={adding()}>
         <View class="flex-row flex-wrap items-center gap-2">
           <TextField mono class="min-w-40 flex-1" label={t("channels.alias_from")} placeholder={t("channels.alias_from")} value={from()} onChange={from.set} onSubmit={add} />
-          <Label tone="muted" text="→" />
+          <Icon name="to" size="xs" tone="muted" />
           <TextField mono class="min-w-40 flex-1" label={t("channels.alias_to")} placeholder={t("channels.alias_to")} value={to()} onChange={to.set} onSubmit={add} />
           <Button text={t("common.add")} disabled={!from().trim() || !to().trim()} onPress={add} />
         </View>
       </If>
-      <If when={list().length || aliases().length} else={<Label tone="muted" text={models().length ? t("common.no_match") : redetectable(props.channel) ? t("channels.not_read") : t("channels.no_models")} />}>
-        <View class="-mx-2 flex-row flex-wrap">
-          <Each of={aliases()} key={(one) => one[0]}>
-            {(one) => (
-              <View class="h-9 min-w-0 flex-row items-center gap-1.5 px-2" style={{ width: cell() }}>
-                <Label text={one()[0]} tip={one()[0]} /><Icon name="to" size="xs" tone="muted" /><Label grow tone="muted" text={one()[1]} tip={one()[1]} />
-                <IconButton icon="close" label={t("channels.alias_remove", { name: one()[0] })} onPress={() => void put(Object.fromEntries(Object.entries(props.channel.aliases).filter(([name]) => name !== one()[0])), t("channels.alias_removed"))} />
-              </View>
-            )}
-          </Each>
-          <Each of={all() ? list() : list().slice(0, LIMIT)} key={(one) => one}>{(one) => <View class="h-9 px-2" style={{ width: cell() }}><Model channel={props.channel} model={one()} /></View>}</Each>
+      <If when={tags().length} else={<Label tone="muted" text={models().length ? t("common.no_match") : redetectable(props.channel) ? t("channels.not_read") : t("channels.no_models")} />}>
+        <View onLayout={({ bounds }) => room.set(bounds.size.width)} style={{ height: Math.min(TALL, Math.max(1, rows().length) * STEP) }}>
+          <List each={rows()} keyExtractor={(row) => idOf(row[0])} estimatedItemSize={STEP} accessibilityLabel={t("nav.models")} class="flex-1">
+            {(row) => <View class="h-8.5 flex-row items-start gap-1.5"><Each of={row()} key={idOf}>{(one) => <Chip channel={props.channel} tag={one()} onDrop={drop} />}</Each></View>}
+          </List>
         </View>
-        <If when={!all() && list().length > LIMIT}><View class="flex-row"><Button size="sm" variant="ghost" text={t("channels.more_n", { n: list().length - LIMIT })} onPress={() => all.set(true)} /></View></If>
       </If>
     </Card>
   );
 }
-function Model(props: { channel: Channel; model: string }) {
-  const key = () => keyOf(props.channel.id, undefined, props.model);
-  const got = () => runOf(key());
+/** 点名字看这个渠道这个模型的请求；模型右边是测试，测过后按钮换成结论。 */
+function Chip(props: { channel: Channel; tag: Tag; onDrop: (name: string) => void }) {
+  const hint = () => t("common.see_of", { name: `${props.channel.name} · ${props.tag.name}` });
+  const key = () => keyOf(props.channel.id, undefined, props.tag.name);
+  const found = (): { icon: IconName; tone?: Tone; text: string } => {
+    const run = runOf(key());
+    if (run?.error) return { icon: "bad", tone: "red", text: t("channels.test_error", { why: run.error }) };
+    if (!run?.got) return { icon: "test", text: "" };
+    const look = VERDICT[run.got.verdict];
+    return { icon: look.icon, tone: look.tone, text: look.text(run.got.model, run.got.top[0]?.[0] ?? "") };
+  };
   return (
-    <View class="h-9 min-w-0 flex-row items-center gap-1.5">
-      <Label grow text={props.model} tip={props.model} />
-      <If when={got()?.error} else={<If when={got()?.got}>{(one) => <Mini icon={VERDICT[one().verdict].icon} tone={VERDICT[one().verdict].tone} tip={VERDICT[one().verdict].text(one().model, one().top[0]?.[0] ?? "")} />}</If>}>{(why) => <Mini icon="bad" tone="red" tip={t("channels.test_error", { why: why() })} />}</If>
-      <IconButton icon="test" disabled={!testable(props.channel)} busy={testing(key())} label={t("channels.test_model", { name: props.model })} onPress={() => void test(props.channel, undefined, props.model)} />
+    <View class="h-7 min-w-0 shrink flex-row items-center rounded-md border border-line pr-0.5 hover:border-edge">
+      <Jump label={hint()} query={{ channel: String(props.channel.id), model: props.tag.name }} class="h-full flex-row items-center gap-1.5 pl-2.5">
+        <Label text={props.tag.name} tip={hint()} />
+        <If when={props.tag.to}>{(to) => <><Icon name="to" size="xs" tone="muted" /><Label tone="muted" text={to()} tip={hint()} /></>}</If>
+      </Jump>
+      <If when={props.tag.to === undefined} else={<IconButton icon="close" label={t("channels.alias_remove", { name: props.tag.name })} onPress={() => props.onDrop(props.tag.name)} />}>
+        <IconButton icon={found().icon} tone={found().tone} disabled={!testable(props.channel)} busy={testing(key())} label={[found().text, t("channels.test_model", { name: props.tag.name })].filter(Boolean).join("\n")} onPress={() => void test(props.channel, undefined, props.tag.name)} />
+      </If>
     </View>
   );
 }

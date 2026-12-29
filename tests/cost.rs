@@ -527,11 +527,10 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", missing());
         std::thread::sleep(Duration::from_millis(5));
     }
-    store.close();
 
     let nano = |usd: f64| (usd * 1e9).round() as i64;
     let page = RequestQuery { limit: 100, ..RequestQuery::default() };
-    let list = |query: &RequestQuery, priced| store.search(query, priced).expect("list").expect("cursor");
+    let list = |query: &RequestQuery, priced| store.search(query, priced).expect("list");
     let items = list(&page, true);
     assert_eq!(items.len(), count);
     let compact: Vec<_> = items.iter().filter_map(|r| r.compact).map(|c| (c.kind, c.before, c.out)).collect();
@@ -562,15 +561,24 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let totals = store.totals(&page, true).expect("totals");
     assert_eq!((totals.count, totals.cost_usd.map(nano), totals.cost_unknown), (count as u64, Some(spent), Some(1)));
     // 按花费排，一页两条接着翻，不丢不重。没有价格的排最后，一样多的新的在前。
-    let mut paged: Vec<RequestView> = Vec::new();
+    // 翻完第一页进来一个排在前面的新请求，钉住了 `upto`，后面的页不能错位。
+    let first = RequestQuery { limit: 2, sort: RequestSort::Cost, ..RequestQuery::default() };
+    let pinned = RequestQuery { upto: Some(items[0].id), ..first.clone() };
+    let mut paged: Vec<RequestView> = list(&pinned, true);
+    let late = record(8, "by-hand", samples[2].0, &plugins);
+    let late_id = late.req.id;
+    store.submit(late);
+    // 写线程先写完排着的请求，才轮到它。
+    store.write(|_| Ok(())).expect("written");
+    assert!(list(&first, true).iter().any(|r| r.id == late_id));
     loop {
-        let after = paged.last().map(|r| r.id);
-        let next = list(&RequestQuery { limit: 2, sort: RequestSort::Cost, after, ..RequestQuery::default() }, true);
+        let next = list(&RequestQuery { offset: paged.len() as u32, ..pinned.clone() }, true);
         if next.is_empty() {
             break;
         }
         paged.extend(next);
     }
+    assert_eq!(store.totals(&pinned, true).expect("totals").count, count as u64);
     let rank = |r: &RequestView| (Reverse(r.cost_usd.map(nano)), Reverse(r.id));
     let mut sorted: Vec<_> = items.iter().map(rank).collect();
     sorted.sort_unstable();
@@ -578,6 +586,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // 关掉插件就没有花费，不是 0。
     assert!(list(&page, false).iter().all(|r| r.cost_usd.is_none() && r.cost_state == CostState::Off));
 
+    store.close();
     drop(store);
     names_fold_to_the_priced_model(&dir.join("gateway"));
     only_believable_prices_are_used(&dir.join("saved"), &base, &site);
