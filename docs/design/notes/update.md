@@ -5,7 +5,7 @@
 ## 现状
 - 不用 api.github.com 和 jsDelivr：匿名 API 每个出口 IP 每小时 60 次，共用出口很容易用光。
 - 正式版请求 `github.com/.../releases/latest`，不跟随跳转，从 Location 取标签；预发布版读 `releases.atom`，挑版本号最大的标签。
-- 下载 `releases/download/{标签}/elainahub-setup-x64.exe`，按第一次回应的 Content-Length 收满；续传带 Range 和 If-Range（ETag），没有 ETag 就从头下。
+- 下载 `releases/download/{标签}/elainahub-setup-x64.exe`，按第一次回应的 Content-Length 收满；续传只带 Range，回 206 时自己比对起点、总大小和 ETag，有一样不对就从头下（发布附件的服务器实测忽略 If-Range）；没有 ETag 就从头下。
 - 不再核对 SHA-256：它和安装包是同一个来源，换掉时会一起换；改为依靠 HTTPS、总大小和续传时的 ETag。没有独立签名。
 - 代理和直连同时问，先成功的算数；不读系统代理。
 - 没验证：大陆无代理时能否连通；草稿发布期间 `releases.atom` 是否已列出它的标签（列出的话，预发布通道下载会报“该版本未提供安装包”）。
