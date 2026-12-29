@@ -55,6 +55,9 @@ export const SIZE = {
   cardTitle: "min-h-11 px-4 py-1 gap-2",
 };
 
+/** List 做的表里一列的宽度，和 DataTable 一个分法：多出来的按平常宽度成比例分，名称列按两倍。表头和行都用它。只有名称列能缩。 */
+export const share = (width: number, name?: boolean) => ({ flexBasis: width, flexGrow: width * (name ? 2 : 1), flexShrink: name ? 1 : 0, minWidth: 0 });
+
 /** 实心颜色，画进度条和小格。 */
 export const SOLID: Record<"default" | "red" | "yellow" | "blue" | "green", string> = {
   default: "bg-edge", red: "bg-destructive", yellow: "bg-warning", blue: "bg-info", green: "bg-success",

@@ -56,7 +56,7 @@ function Facts(props: { channel: Channel }) {
     <View class={`w-full border-t border-line ${narrow() ? "" : "flex-row"}`}>
       <View class={`min-h-12 flex-row items-center px-4 ${narrow() ? "" : "min-w-0 flex-1"}`}><PrintLine print={printOf(props.channel)} run={keyOf(props.channel.id)} hidden={props.channel.hidden} /></View>
       <View class={`min-h-12 flex-row flex-wrap content-center items-center gap-2 px-4 ${narrow() ? "border-t border-line" : "border-l border-line"}`}>
-        <Protocols only compact ws={props.channel.websocket} list={protocolsOf(props.channel)} />
+        <Protocols compact ws={props.channel.websocket} list={protocolsOf(props.channel)} />
         <If when={protocolsOf(props.channel).includes("responses")}>
           <View tooltip={tip(t(props.channel.websocket ? "channels.ws_on" : "channels.ws_off"))}><Switch text="WS" label="WebSocket" on={props.channel.websocket} onChange={(on) => void save([{ channel: props.channel.id, name: "websocket", value: on }], t(on ? "channels.ws_enabled" : "channels.ws_disabled"))} /></View>
         </If>

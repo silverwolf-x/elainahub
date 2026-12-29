@@ -67,21 +67,15 @@ export function ProtocolPill(props: { protocol: Protocol; brief?: boolean }) {
   return <Pill text={brief() ?? spec().text} tip={brief() && spec().text} tone={spec().tone} />;
 }
 
-const SLOT = { chat: 40, responses: 108, messages: 70, gemini: 54 };
-const SHORT = { chat: 40, responses: 82, messages: 38, gemini: 40 };
-/** 四种接口各占一个固定位置，没有的画一个淡点，上下行才对得齐。only 是只画有的，用在单独一行里。ws 是 Responses 走 WebSocket，写成旁边的一个 WS 药丸。 */
-export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean; only?: boolean }) {
+/** 有哪几种接口就从左往右排哪几种。ws 是 Responses 走 WebSocket，写成旁边的一个 WS 药丸。 */
+export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean }) {
   return (
     <View accessibilityLabel={t("ui.protocols")} class="flex-row items-center gap-1">
-      <Each of={props.only ? FACES.filter((one) => props.list.includes(one.id)) : FACES} key={(one) => one.id}>
+      <Each of={FACES.filter((one) => props.list.includes(one.id))} key={(one) => one.id}>
         {(one) => (
-          <View style={{ width: props.only ? undefined : (props.compact ? SHORT : SLOT)[one().id] }}>
-            <If when={props.list.includes(one().id)} else={<View class="ml-2 size-0.75 rounded-full bg-track" />}>
-              <View class="flex-row items-center gap-1">
-                <Pill text={props.compact ? one().short : one().text} tone={one().id} tip={one().full} />
-                <If when={props.ws && one().id === "responses"}><Pill {...transportPill("ws")} /></If>
-              </View>
-            </If>
+          <View class="flex-row items-center gap-1">
+            <Pill text={props.compact ? one().short : one().text} tone={one().id} tip={one().full} />
+            <If when={props.ws && one().id === "responses"}><Pill {...transportPill("ws")} /></If>
           </View>
         )}
       </Each>

@@ -4,16 +4,16 @@ import { type Channel, rediscover, type Strategy } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Brand, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, move, moveTo, PressArea, Protocols, SearchField, Select, Switch, TextField, toast } from "../../ui";
+import { Brand, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, move, moveTo, PressArea, Protocols, SearchField, Select, share, Switch, TextField, toast } from "../../ui";
 import { brandOf, Fleet, Gauge, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, Recent, StateMini, STRATEGY, Today, usable, windowName, windowsOf } from "./cells";
 import { accountById, arrange, busy, byId, channels, type Edit, load, prints, recentOf, removeAccounts, removeChannels, run, save, today } from "./state";
 import { keyOf, test, testable, testAll, testing } from "./test";
 
 // ---- 版面：每种宽度一份列宽，表头和行共用
 const SPAN = {
-  wide: { api: 284, short: false, accounts: 96, gauge: 56, gap: 14, money: 76, today: 76, recent: 70, space: 20 },
-  mid: { api: 284, short: false, accounts: 60, gauge: 42, gap: 10, money: 66, today: 60, recent: 70, space: 12 },
-  slim: { api: 212, short: true, accounts: 56, gauge: 42, gap: 10, money: 64, today: 58, recent: 0, space: 12 },
+  wide: { name: 220, api: 284, short: false, accounts: 96, gauge: 56, gap: 14, money: 76, today: 76, recent: 70, space: 20 },
+  mid: { name: 220, api: 284, short: false, accounts: 60, gauge: 42, gap: 10, money: 66, today: 60, recent: 70, space: 12 },
+  slim: { name: 180, api: 212, short: true, accounts: 56, gauge: 42, gap: 10, money: 64, today: 58, recent: 0, space: 12 },
 };
 /** 窗口多宽用哪份；card 是一行放不下，改画卡片。 */
 const size = computed(() => { const width = windowSize().width; return width < 1180 ? "card" as const : width < 1400 ? "slim" as const : width < 1700 ? "mid" as const : "wide" as const; });
@@ -137,13 +137,13 @@ function ChannelRow(props: { id: number }) {
         <View class={`h-13 ${ROW} ${FOCUS} ${paint(props.id)}`} style={{ gap: span().space }}>
           {box()}{grip()}
           <Text class="w-5 text-right text-xs tabular-nums text-muted-foreground">{at()}</Text>
-          <View class={`min-w-0 flex-1 flex-row items-center gap-2 ${one().enabled ? "" : "opacity-50"}`}><Brand name={brandOf(one())} /><View class="min-w-0 flex-1 gap-0.5">{title()}<Notes channel={one()} /></View></View>
-          <View style={{ width: span().api }}><Protocols compact={span().short} ws={one().websocket} list={protocolsOf(one())} /></View>
-          <View style={{ width: span().accounts }}><If when={one().accounts.length}><Accounts channel={one()} /></If></View>
-          <If when={labels().length}><View class="flex-row" style={{ width: gauges(), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <View style={{ width: span().gauge }}><Gauge accounts={one().accounts} label={label()} /></View>}</Each></View></If>
-          <View class="items-end" style={{ width: span().money }}><Left accounts={one().accounts} /></View>
-          <View style={{ width: span().today }}><Today usd={usage()?.cost_usd} n={usage()?.requests} query={{ channel: String(props.id) }} /></View>
-          <If when={span().recent}><View style={{ width: span().recent }}><Recent list={recentOf(one())} query={{ channel: String(props.id) }} /></View></If>
+          <View class={`flex-row items-center gap-2 ${one().enabled ? "" : "opacity-50"}`} style={share(span().name, true)}><Brand name={brandOf(one())} /><View class="min-w-0 flex-1 gap-0.5">{title()}<Notes channel={one()} /></View></View>
+          <View style={share(span().api)}><Protocols compact={span().short} ws={one().websocket} list={protocolsOf(one())} /></View>
+          <View style={share(span().accounts)}><If when={one().accounts.length}><Accounts channel={one()} /></If></View>
+          <If when={labels().length}><View class="flex-row" style={{ ...share(gauges()), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <View style={share(span().gauge)}><Gauge accounts={one().accounts} label={label()} /></View>}</Each></View></If>
+          <View class="items-end" style={share(span().money)}><Left accounts={one().accounts} /></View>
+          <View style={share(span().today)}><Today usd={usage()?.cost_usd} n={usage()?.requests} query={{ channel: String(props.id) }} /></View>
+          <If when={span().recent}><View style={share(span().recent)}><Recent list={recentOf(one())} query={{ channel: String(props.id) }} /></View></If>
           <Tools channel={one()} />
         </View>
       }>
@@ -191,13 +191,13 @@ function AccountRow(props: { id: number }) {
     <If when={cards()} else={
       <View class="h-11 flex-row items-center border-b border-line bg-background px-4" style={{ gap: span().space }}>
         <View class="w-4" /><View class="w-4" /><View class="w-5" />
-        <View class="min-w-0 flex-1 flex-row pl-6.5">{name()}</View>
-        <View style={{ width: span().api }}><StateMini account={one()} /></View>
-        <View class="items-start" style={{ width: span().accounts }}><Mini icon="priority" text={String(one().priority)} tip={t("channels.priority_help")} /></View>
-        <If when={labels().length}><View class="flex-row" style={{ width: gauges(), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <View style={{ width: span().gauge }}><Gauge accounts={[one()]} label={label()} /></View>}</Each></View></If>
-        <View class="items-end" style={{ width: span().money }}><Left accounts={[one()]} /></View>
-        <View style={{ width: span().today }}><Today usd={usage()?.cost_usd} n={usage()?.requests} query={{ account: String(props.id) }} /></View>
-        <If when={span().recent}><View style={{ width: span().recent }}><Recent list={one().recent} query={{ account: String(props.id) }} /></View></If>
+        <View class="flex-row pl-6.5" style={share(span().name, true)}>{name()}</View>
+        <View style={share(span().api)}><StateMini account={one()} /></View>
+        <View class="items-start" style={share(span().accounts)}><Mini icon="priority" text={String(one().priority)} tip={t("channels.priority_help")} /></View>
+        <If when={labels().length}><View class="flex-row" style={{ ...share(gauges()), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <View style={share(span().gauge)}><Gauge accounts={[one()]} label={label()} /></View>}</Each></View></If>
+        <View class="items-end" style={share(span().money)}><Left accounts={[one()]} /></View>
+        <View style={share(span().today)}><Today usd={usage()?.cost_usd} n={usage()?.requests} query={{ account: String(props.id) }} /></View>
+        <If when={span().recent}><View style={share(span().recent)}><Recent list={one().recent} query={{ account: String(props.id) }} /></View></If>
         {act()}
       </View>
     }>
@@ -215,13 +215,13 @@ function Head() {
       <Checkbox label={t("common.select_every")} on={every()} some={!every() && picked().size > 0} onChange={pickAll} />
       <If when={!cards()} else={word(t("common.select_every"))}>
         <View class="w-4" /><Text class="w-5 text-right text-xs text-muted-foreground">#</Text>
-        <View class="min-w-0 flex-1 pl-6.5">{word(t("common.channel"))}</View>
-        <View class="pl-1.75" style={{ width: span().api }}>{word(t("common.api"))}</View>
-        <View style={{ width: span().accounts }}>{word(t("channels.accounts"))}</View>
-        <If when={labels().length}><View class="flex-row" style={{ width: gauges(), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <Text class="truncate text-right text-xs text-muted-foreground" style={{ width: span().gauge }}>{windowName(label())}</Text>}</Each></View></If>
-        <View class="items-end" style={{ width: span().money }}>{word(t("common.balance"))}</View>
-        <View class="items-end" style={{ width: span().today }}>{word(t("common.today"))}</View>
-        <If when={span().recent}><View class="items-end" style={{ width: span().recent }}>{word(t("channels.recent_short"))}</View></If>
+        <View class="pl-6.5" style={share(span().name, true)}>{word(t("common.channel"))}</View>
+        <View class="pl-1.75" style={share(span().api)}>{word(t("common.api"))}</View>
+        <View style={share(span().accounts)}>{word(t("channels.accounts"))}</View>
+        <If when={labels().length}><View class="flex-row" style={{ ...share(gauges()), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <Text class="truncate text-right text-xs text-muted-foreground" style={share(span().gauge)}>{windowName(label())}</Text>}</Each></View></If>
+        <View class="items-end" style={share(span().money)}>{word(t("common.balance"))}</View>
+        <View class="items-end" style={share(span().today)}>{word(t("common.today"))}</View>
+        <If when={span().recent}><View style={share(span().recent)}>{word(t("channels.recent_short"))}</View></If>
         <View style={{ width: TOOLS }} />
       </If>
     </View>
