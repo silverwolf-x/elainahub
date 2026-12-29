@@ -581,16 +581,26 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.list("stop", |l| request.stop.iter().for_each(|s| l.str(s)));
         }
         let effort = request.reasoning.and_then(|r| r.effort());
-        if carries && effort == Some(Effort::None) {
+        // 这几款总在思考：Kimi K3 起连 `thinking` 字段都拒收（platform.kimi.ai 的思考模型文档），
+        // GLM 5.3、5.4 是强制思考（docs.z.ai 的 Thinking Mode）。
+        let name = context.model.to_ascii_lowercase();
+        let kimi = name.contains("kimi-k3");
+        let forced = kimi || name.contains("glm-5.3") || name.contains("glm-5.4");
+        if carries && !forced && effort == Some(Effort::None) {
             // DeepSeek、GLM、Kimi 默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
+        } else if kimi && effort == Some(Effort::None) {
+            o.str("reasoning_effort", "low");
+            context.lose(Field::Reasoning);
         } else if let Some(effort) = effort {
             // 别家不一定认这个字段，带上可能整个请求被拒。
             // `effort_models` 写了时，只有这些开头的模型收它。
             let prefixes = context.quirks.list("effort_models");
             let takes = prefixes.is_empty()
                 || prefixes.iter().filter_map(|p| p.text()).any(|p| context.model.starts_with(p));
-            let known = context.quirk("reasoning_effort").unwrap_or(reasoner) && takes;
+            // DeepSeek 和 Kimi K3 的官方文档列了这个字段。
+            let documented = reasoner || kimi || name.contains("deepseek");
+            let known = context.quirk("reasoning_effort").unwrap_or(documented) && takes;
             // 要关掉推理时，上游收 `none` 就写它；不收的只有 OpenAI 那一类写最低一档，别家不写，免得反而打开。
             let off = effort == Effort::None && context.floor == Effort::None;
             if known && (effort != Effort::None || reasoner || off) {
