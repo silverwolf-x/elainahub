@@ -618,7 +618,7 @@ impl Found {
         }
     }
 
-    /// 逐字段取最大值，因为流里的用量是累计的。
+    /// 流里的用量是累计的。
     fn count(&mut self, u: &Tokens) {
         let (usage, read, reasoning) = counted(u);
         self.merge(usage, read, reasoning);
@@ -657,13 +657,14 @@ impl Found {
 
     fn merge(&mut self, u: Usage, read: Option<u64>, reasoning: Option<u64>) {
         let all = &mut self.usage;
-        all.input = all.input.max(u.input);
-        all.cache_read = all.cache_read.max(u.cache_read);
-        all.cache_write = all.cache_write.max(u.cache_write);
-        all.cache_write_1h = all.cache_write_1h.max(u.cache_write_1h);
+        // 输入那几类是同一个总数的分法，整组换；逐个取最大会把后来才分出的缓存记两遍。
+        if u.context() >= all.context() {
+            (all.input, all.cache_read, all.cache_write, all.cache_write_1h) =
+                (u.input, u.cache_read, u.cache_write, u.cache_write_1h);
+        }
         all.output = all.output.max(u.output);
         all.reasoning = all.reasoning.max(u.reasoning);
-        self.cache_read = self.cache_read.max(read);
+        self.cache_read = self.cache_read.or(read).map(|_| all.cache_read);
         self.reasoning = self.reasoning.max(reasoning);
         self.any_usage = true;
     }

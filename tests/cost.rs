@@ -404,9 +404,10 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
                 "prompt_tokens_details":{"cached_tokens":400},"completion_tokens_details":{"reasoning_tokens":20}}}"#],
             2_670_000,
         ),
-        // 500×3 + 1500×0.3 + 100×15 = 3450
+        // 500×3 + 1500×0.3 + 100×15 = 3450。开头那份没分缓存，不能和结尾分好的相加。
         (
-            &[r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2000,
+            &[r#"{"type":"message_start","message":{"usage":{"input_tokens":2000,"output_tokens":1}}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2000,
                 "input_tokens_details":{"cached_tokens":1500},"output_tokens":100,
                 "output_tokens_details":{"reasoning_tokens":40}}}}"#],
             3_450_000,
