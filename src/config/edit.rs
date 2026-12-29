@@ -114,6 +114,19 @@ impl Draft {
         }
     }
 
+    /// 新渠道的名字：和现有的重名就在后面加 2、3……。用户自己改名不走这里。时间 O(渠道数²)。
+    pub(crate) fn free_name(&self, name: &str) -> String {
+        let added = self.doc.get("upstream").and_then(Item::as_array_of_tables);
+        let added = added.into_iter().flat_map(ArrayOfTables::iter).filter_map(|t| t.get("name").and_then(Item::as_str));
+        let taken: BTreeSet<&str> = self.now.channels.iter().map(|c| c.name.as_str()).chain(added).collect();
+        let mut free = name.to_owned();
+        let mut n = 1;
+        while taken.contains(free.as_str()) {
+            n += 1;
+            free = format!("{name} {n}");
+        }
+        free
+    }
 
     /// 和这次改动一起保存一个密钥。配置里用 `secret:名字` 引用它。
     pub(crate) fn keep(&mut self, name: String, secret: Secret) {
