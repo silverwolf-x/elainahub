@@ -275,7 +275,7 @@ function Toolbar() {
     <View class="shrink-0 flex-row flex-wrap items-center gap-2">
       <SearchField class={narrow() ? "w-full" : "w-60"} value={query()} placeholder={t("models.find")} onChange={query.set} />
       <If when={narrow()} else={<Segmented label={t("models.which")} value={tab()} options={tabs()} onChange={tab.set} />}>
-        <Select class="flex-1" label={t("models.which")} value={tab()} options={tabs()} onChange={(value) => tab.set((value ?? "all") as Tab)} />
+        <Select class="min-w-32 flex-1" label={t("models.which")} value={tab()} options={tabs()} onChange={(value) => tab.set((value ?? "all") as Tab)} />
       </If>
       <If when={able()}>{(one) => <FilterChip text={one().text} icon={one().icon} on onChange={() => canFilter.set(null)} />}</If>
       <If when={tab() === "held" && heldByName().size}><Button text={t("models.use_all")} onPress={() => confirming.set([...heldByName().keys()])} /></If>
@@ -314,7 +314,7 @@ export function Models() {
       <Toolbar />
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         <If when={rows().length} else={<Nothing />}>
-          <If when={listing()}><Head /></If>
+          <If when={listing() && shown().length}><Head /></If>
           <List each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 62 : 40} accessibilityLabel={t("nav.models")} class="min-h-0 flex-1" contentClass={chosen().length ? "pb-18" : ""}>
             {(row) => { const kind = computed(() => row()[0] as keyof typeof ROWS); return <Each of={[kind()]} key={(one) => one}>{(one) => { const Line = ROWS[one()]; return <Line name={row().slice(1)} />; }}</Each>; }}
           </List>
