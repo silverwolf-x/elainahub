@@ -16,7 +16,7 @@ export function FacesDialog(props: { channel: Channel; open: boolean; onClose: (
   const mode = (id: Protocol): Mode => { const one = at(id); return writing() === id ? "manual" : !one?.manual ? "auto" : one.status === "no" ? "off" : "manual"; };
   const set = async (id: Protocol, value: string | null) => {
     writing.set(null);
-    if (await save([{ channel: props.channel.id, name: `endpoints/${id}`, value }], t("common.saved"), false)) await load();
+    if (await save([{ channel: props.channel.id, name: `endpoints/${id}`, value }], t("channels.setting_saved", { name: id }), false)) await load();
   };
   const choose = (id: Protocol, next: Mode) => { if (next === "manual") writing.set(id); else void set(id, next === "off" ? "off" : null); };
   const look = (id: Protocol) => {

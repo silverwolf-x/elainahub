@@ -25,7 +25,7 @@ type Action = "reset" | "refresh" | "quota" | "reset-credit";
 export const act = (one: Account, action: Action, text: string) => run(action + one.id, async () => { const got = await accountAction(one.id, action); await load(); toast(say(got.message) || text); });
 export const retry = (one: Account) => act(one, "reset", t("channels.usable_again"));
 export const refreshToken = (one: Account) => act(one, "refresh", t("channels.token_refreshed"));
-export const checkQuota = (one: Account) => act(one, "quota", t("channels.updated"));
+export const checkQuota = (one: Account) => act(one, "quota", t("channels.refreshed"));
 export const signAgain = (channel: Channel, one: Account) => void loginTo(channel.id, one.kind as "codex" | "claude");
 
 /** 账号的更多菜单，渠道列表和账号表共用。extra 是只有账号表才有的几项。 */
@@ -61,7 +61,7 @@ export function AccountDrawer(props: { channel: Channel }) {
   const changes = live(ACCOUNT, targets);
   const close = () => { opened.set(null); secret.set(null); };
   const reveal = () => run("secret", async () => { secret.set(await accountSecret(now()!.id)); });
-  const store = () => run("secret", async () => { await accountSecret(now()!.id, secret()!.trim()); await load(); toast(t("channels.secret_saved")); });
+  const store = () => run("secret", async () => { await accountSecret(now()!.id, secret()!.trim()); await load(); toast(t("channels.secret_saved", { name: T.accountName(now()!) })); });
   const remove = () => { const one = now()!; close(); removeAccounts(props.channel.id, [{ id: one.id, name: T.accountName(one) }]); };
   return (
     <>

@@ -20,7 +20,7 @@ function Network() {
   const cut = () => state()!.listen.lastIndexOf(":");
   const host = () => state()!.listen.slice(0, cut());
   const port = () => state()!.listen.slice(cut() + 1);
-  const listen = (next: string) => put("/server/listen", next, state()!.listen);
+  const listen = (next: string) => put("/server/listen", next, state()!.listen, t("settings.listen_address"));
   const local = () => host() === "127.0.0.1";
   const addresses = () => phone()?.addresses ?? [];
   const reach = () => (local() ? t("settings.local_only") : addresses().length ? t("settings.lan_use", { list: T.list(addresses().map((ip) => ip + ":" + port())) }) : say(phone()?.error) || t("settings.no_lan"));
@@ -47,7 +47,7 @@ function Network() {
           </If>
         </View>
       </Row>
-      <Row title={t("settings.proxy")} note={t("settings.proxy_note")}><Typed label={t("settings.proxy")} placeholder="http://127.0.0.1:7890" value={state()!.proxy} onSave={(value) => put("/server/proxy", value, state()!.proxy)} /></Row>
+      <Row title={t("settings.proxy")} note={t("settings.proxy_note")}><Typed label={t("settings.proxy")} placeholder="http://127.0.0.1:7890" value={state()!.proxy} onSave={(value) => put("/server/proxy", value, state()!.proxy, t("settings.proxy"))} /></Row>
     </Card>
   );
 }
@@ -56,7 +56,7 @@ const Forward = () => (
   <>
     <Card title={t("settings.picking")} flush>
       <Row title={t("settings.default_strategy")} note={t("settings.default_strategy_note")}>
-        <Select class="w-32" label={t("settings.default_strategy")} value={state()!.strategy} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) void put("/server/strategy", value, state()!.strategy); }} />
+        <Select class="w-32" label={t("settings.default_strategy")} value={state()!.strategy} options={STRATEGY.map((one) => ({ value: one.value, text: one.text }))} onChange={(value) => { if (value) void put("/server/strategy", value, state()!.strategy, t("settings.default_strategy")); }} />
       </Row>
       <Flag path="/server/sticky" value={state()!.sticky} title={t("settings.default_sticky")} note={t("settings.default_sticky_note")} />
       <Amounts path="/server/sticky_minutes" value={state()!.sticky_minutes} title={t("settings.sticky")} note={t("settings.sticky_note")} options={[0, 15, 30, 60, 240, 1440]} unit={orOff((n) => t("settings.minutes", { n }))} />
@@ -75,7 +75,7 @@ async function pickLanguage(next: string | null) {
   if (!next) return;
   const before = state()!.language;
   useLanguage(next);
-  if (!(await save({ "/language": next }))) useLanguage(before);
+  if (!(await save({ "/language": next }, undefined, t("channels.setting_saved", { name: t("settings.language") })))) useLanguage(before);
 }
 const Program = () => (
   <Card flush>

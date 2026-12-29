@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { signal } from "nsh";
-import { type Ability, acceptPrices, configureServer, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type PriceEntry, type Prices, refreshPrices, type Target, why } from "../../api";
+import { type Ability, acceptPrices, configureServer, type Check, guard, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type PriceEntry, type Prices, refreshPrices, type Target, why } from "../../api";
 import { toast } from "../../ui";
 
 export const data = signal<ModelsState | null>(null);
@@ -58,8 +58,11 @@ export function priceOf(name: string): PriceEntry | undefined {
 /** 空的是删掉，用回价表的。 */
 export async function setPrice(name: string, value: string) {
   const old = ownPrice(name);
-  const send = async (text: string) => { const done = await write({ [pointer("feature", "cost", "prices", name)]: text || null }); if (done) await loadPrices(); return done; };
-  if (await send(value)) toast({ text: t(value ? "models.price_saved" : "models.price_reset"), undo: () => void send(old) });
+  const send = async (text: string, check?: Check) => { const done = await write({ [pointer("feature", "cost", "prices", name)]: text || null }, undefined, check); if (done) await loadPrices(); return done; };
+  const done = await send(value);
+  if (!done) return;
+  const mine = guard(async () => (await getPrices()).own?.[name] ?? "");
+  toast({ text: t(value ? "models.price_saved" : "models.price_reset", { name }), undo: () => void send(old, mine) });
 }
 
 /** 一处名字改动。null 是删掉，回到默认。 */
@@ -78,29 +81,37 @@ function show(edits: Edit[]) {
 }
 async function patch(set: Record<string, unknown>) {
   try {
-    await configureServer(data()!.revision, set);
+    return (await configureServer(data()!.revision, set)).revision;
   } catch (error) {
     // 别处刚改过配置：读一次新版本号再写。
     if (!(error instanceof Failure && error.code === "conflict")) throw error;
     await reload();
-    await configureServer(data()!.revision, set);
+    return (await configureServer(data()!.revision, set)).revision;
   }
 }
 // 一次只写一个，版本号才接得上。
 let queue: Promise<unknown> = Promise.resolve();
-function write(set: Record<string, unknown>, first?: () => void) {
+/** 网关上现在的开关、规则和路由。 */
+async function rules() {
+  const got = await getModels();
+  return [got.auto_enable_models, got.names.map((one) => [one.official, one.enabled, one.pattern]), got.unnamed.map((one) => [one.model, one.enabled]), got.models];
+}
+/** 写成了给新版本号，没写成给 0。check 是撤销前的核对。 */
+function write(set: Record<string, unknown>, first?: () => void, check?: Check) {
   const done = queue.then(async () => {
     const before = data();
     first?.();
+    let revision: number;
     try {
-      await patch(set);
+      await check?.();
+      revision = await patch(set);
     } catch (error) {
       data.set(before);
-      toast({ text: t("models.change_failed", { why: why(error) }), tone: "red" });
-      return false;
+      toast({ text: error instanceof Failure && error.code === "stale" ? why(error) : t("models.change_failed", { why: why(error) }), tone: "red" });
+      return 0;
     }
     await reload();
-    return true;
+    return revision;
   });
   queue = done;
   return done;
@@ -108,8 +119,11 @@ function write(set: Record<string, unknown>, first?: () => void) {
 /** 改完给撤销。back 是改之前的样子。 */
 export async function change(edits: Edit[], back: Edit[], text: string) {
   const named = (list: Edit[]) => Object.fromEntries(list.map((one) => [pointer("name", one.name, one.field), one.value]));
-  const send = (list: Edit[]) => write(named(list), () => show(list));
-  if (edits.length && (await send(edits))) toast({ text, undo: () => void send(back) });
+  const send = (list: Edit[], check?: Check) => write(named(list), () => show(list), check);
+  const done = edits.length ? await send(edits) : 0;
+  if (!done) return;
+  const mine = guard(rules);
+  toast({ text, undo: () => void send(back, mine) });
 }
 
 export const custom = (name: string | null) => data()?.models.find((one) => one.name === name);
@@ -118,7 +132,10 @@ export async function reroute(name: string, targets: Target[], text: string) {
   const old = custom(name)?.targets;
   const entry = (list: Target[] | undefined) => ({ [pointer("model", name)]: list?.length ? { targets: list } : null });
   if (!old && !targets.length) return;
-  if (await write(entry(targets))) toast({ text, undo: () => void write(entry(old)) });
+  const done = await write(entry(targets));
+  if (!done) return;
+  const mine = guard(rules);
+  toast({ text, undo: () => void write(entry(old), undefined, mine) });
 }
 
 /** 和默认一样的写 null。默认开还是关看“新模型自动启用”。 */
@@ -138,5 +155,8 @@ export async function setAuto(on: boolean) {
   const now = data()!;
   const keep = on ? [] : [...new Set([...now.names.filter((one) => one.enabled).map((one) => one.official), ...now.models.map((one) => one.name)])];
   const set = (auto: boolean, value: true | null) => ({ [pointer("server", "auto_enable_models")]: auto, ...Object.fromEntries(keep.map((name) => [pointer("name", name, "enabled"), value])) });
-  if (await write(set(on, on ? null : true))) toast({ text: t(on ? "models.auto_on" : "models.auto_off"), undo: () => void write(set(!on, null)) });
+  const done = await write(set(on, on ? null : true));
+  if (!done) return;
+  const mine = guard(rules);
+  toast({ text: t(on ? "models.auto_on" : "models.auto_off"), undo: () => void write(set(!on, null), undefined, mine) });
 }

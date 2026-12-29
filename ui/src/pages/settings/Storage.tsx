@@ -29,8 +29,8 @@ const bytesOf = (id: string) => parts().find((one) => one.kind === id)?.bytes;
 
 /** 调小会删掉旧数据，删了回不来，先问一句。 */
 function keep(path: string, title: string, unit: (n: number) => string, before: number, next: number) {
-  if (next < before) ask.set({ title: t("settings.shrink_of", { name: title }), text: t("settings.shrink_warn", { from: unit(before), to: unit(next) }), action: t("settings.shrink"), run: () => save({ [path]: next }) });
-  else void put(path, next, before);
+  if (next < before) ask.set({ title: t("settings.shrink_of", { name: title }), text: t("settings.shrink_warn", { from: unit(before), to: unit(next) }), action: t("settings.shrink"), run: () => save({ [path]: next }, undefined, t("channels.setting_saved", { name: title })) });
+  else void put(path, next, before, title);
 }
 
 function Kind(props: { id: string }) {

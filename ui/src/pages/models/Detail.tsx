@@ -106,8 +106,8 @@ function Body(props: { one: Official }) {
       <If when={editing()} else={<View class="flex-row items-center gap-2"><Label grow mono size="xs" tone="muted" text={props.one.pattern} tip={props.one.pattern} /><Button size="sm" icon="edit" text={t("models.edit_rule")} onPress={() => editing.set(true)} /></View>}>
       <View class="flex-row items-center gap-2">
         <TextField class="flex-1" mono label={t("models.rule_of", { name: props.one.official })} value={draft()} invalid={!!wrong()} onChange={draft.set} />
-        <Button text={t("common.save")} variant="primary" disabled={!draft().trim() || draft() === props.one.pattern || !!wrong()} onPress={() => void setPattern(props.one, draft(), t("models.rule_saved"))} />
-        <Button text={t("models.reset")} icon="undo" disabled={!props.one.changed} onPress={() => void setPattern(props.one, null, t("models.reset_done"))} />
+        <Button text={t("common.save")} variant="primary" disabled={!draft().trim() || draft() === props.one.pattern || !!wrong()} onPress={() => void setPattern(props.one, draft(), t("models.rule_saved", { name: props.one.official }))} />
+        <Button text={t("models.reset")} icon="undo" disabled={!props.one.changed} onPress={() => void setPattern(props.one, null, t("models.reset_done", { name: props.one.official }))} />
       </View>
       <View class="min-h-5 flex-row flex-wrap items-center gap-1">
         <If when={wrong()} else={

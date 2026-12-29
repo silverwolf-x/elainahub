@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { type Account, call, type Channel, configureServer, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type Site, type UsageRow, usageSince, type Verdict, why } from "../../api";
+import { type Account, call, type Channel, configureServer, type Check, guard, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type Site, type UsageRow, usageSince, type Verdict, why } from "../../api";
 import { paced } from "../../pace";
 import { route } from "../../shell/routes";
 import { midnight } from "../../span";
@@ -178,21 +178,25 @@ const before = (one: Edit): Edit => { const row = rowOf(one)!; return { ...one, 
 const follows = (one: Edit) => { const row = rowOf(one); return one.value === null && !!row && own(row, one.name) !== one.name; };
 let queue: Promise<unknown> = Promise.resolve();
 /** 存进配置，text 是成了以后说的话。不成就用 revert 把眼前的改回来。 */
-function commit(set: Record<string, unknown>, text: string, revert: () => void, undo?: () => void) {
+/** 能撤销时：look 读改过的值，run 做撤销。 */
+interface Back { look: () => Promise<unknown>; run: (check: Check) => void }
+function commit(set: Record<string, unknown>, text: string, revert: () => void, undo?: Back, check?: Check) {
   saving++;
   const work = async () => {
     try {
+      await check?.();
       const done = await configureServer(revision, set).catch(async (error) => {
         if (!(error instanceof Failure) || error.code !== "conflict") throw error;
         await load(); // 别处改过设置，拿到新版本号再存一次
         return configureServer(revision, set);
       });
       revision = done.revision;
-      if (text) toast({ text, undo });
+      const mine = undo && guard(undo.look);
+      if (text) toast({ text, undo: mine && (() => undo!.run(mine)) });
       return true;
     } catch (error) {
       revert();
-      toast({ text: t("channels.save_failed", { why: why(error) }), tone: "red" });
+      toast({ text: error instanceof Failure && error.code === "stale" ? why(error) : t("channels.save_failed", { why: why(error) }), tone: "red" });
       return false;
     } finally {
       if (!--saving && stale) { stale = false; void load(); }
@@ -203,19 +207,33 @@ function commit(set: Record<string, unknown>, text: string, revert: () => void, 
   queue = mine;
   return mine;
 }
+/** 网关上这几项现在的值。删掉的行是 undefined。O(改的项数 × 账号数)。 */
+async function values(edits: Edit[]) {
+  const got = await getState();
+  return edits.map((one) => {
+    const channel = got.channels.find((c) => c.id === one.channel);
+    const row = (one.account === undefined ? channel : channel?.accounts.find((a) => a.id === one.account)) as Record<string, unknown> | undefined;
+    return row?.[own(row, one.name)];
+  });
+}
+/** 网关上现在的先后和各站点的排法。 */
+async function order() {
+  const got = await getState();
+  return [got.channels.map((one) => one.id), got.sites.map((one) => one.order)];
+}
 /** 存几项设置，一次请求，有一项不行就都不存。 */
-export async function save(edits: Edit[], text: string, undoable = true) {
+export async function save(edits: Edit[], text: string, undoable = true, check?: Check) {
   const old = edits.map(before);
   show(edits);
   // 旧代理的账号密码是网关遮住的。写回去会配上新代理的密码，所以不给撤销。
   const masked = undoable && old.some((one) => String(one.value).includes("://***@"));
-  const undo = () => {
+  const undo = (check: Check) => {
     const left = old.filter(rowOf);
     const said = left.length < old.length ? t("channels.undone_part") : t("common.undone");
-    if (left.length) void save(left, said, false);
+    if (left.length) void save(left, said, false, check);
     else toast(said);
   };
-  const done = await commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), masked ? t("channels.no_undo", { text }) : text, () => { show(old); void load(); }, undoable && !masked ? undo : undefined);
+  const done = await commit(Object.fromEntries(edits.map((one) => [at(one), one.value])), masked ? t("channels.no_undo", { text }) : text, () => { show(old); void load(); }, undoable && !masked ? { look: () => values(edits), run: undo } : undefined, check);
   // 改回跟全局以后，生效值只有服务器知道。
   if (done && edits.some(follows)) await load();
   return done;
@@ -224,7 +242,7 @@ export async function save(edits: Edit[], text: string, undoable = true) {
 const patchSite = (id: number, fields: Partial<Site>) => allSites.update((list) => list.map((one) => (one.id === id ? { ...one, ...fields } : one)));
 type Orders = ReadonlyMap<number, Site["order"]>;
 /** 渠道的先后就是配置里的先后，上面的先用。orders 是同一次里要改排法的站点。O(n log n)。 */
-export function arrange(ids: readonly number[], text: string, orders: Orders = new Map(), undoable = true) {
+export function arrange(ids: readonly number[], text: string, orders: Orders = new Map(), undoable = true, check?: Check) {
   const old = all().map((one) => one.id);
   const had = allSites().filter((one) => orders.has(one.id));
   const before: Orders = new Map(had.map((one) => [one.id, one.order]));
@@ -235,21 +253,21 @@ export function arrange(ids: readonly number[], text: string, orders: Orders = n
   });
   show(ids, orders);
   const set = { upstream: all().map((one) => one.id), ...Object.fromEntries(had.map((one) => [pointer("site", String(one.id), "order"), orders.get(one.id)])) };
-  void commit(set, text, () => show(old, before), undoable ? () => arrange(old, t("common.undone"), before, false) : undefined);
+  void commit(set, text, () => show(old, before), undoable ? { look: order, run: (mine) => arrange(old, t("common.undone"), before, false, mine) } : undefined, check);
 }
 /** 改成倍率低的先用，新的先后由网关排。撤销时旧的先后和排法一起写回。 */
 export async function byRatio(site: Site) {
   const old = all().map((one) => one.id);
   const back: Orders = new Map([[site.id, site.order]]);
   patchSite(site.id, { order: "ratio" });
-  const done = await commit({ [pointer("site", String(site.id), "order")]: "ratio" }, t("channels.order_ratio_done"), () => patchSite(site.id, { order: back.get(site.id)! }), () => arrange(old, t("common.undone"), back, false));
+  const done = await commit({ [pointer("site", String(site.id), "order")]: "ratio" }, t("channels.order_ratio_done"), () => patchSite(site.id, { order: back.get(site.id)! }), { look: order, run: (mine) => arrange(old, t("common.undone"), back, false, mine) });
   if (done) await load();
 }
 /** 改站点的名字或开关。名字写 null 是恢复成主机名。 */
-export async function saveSite<K extends "name" | "enabled">(site: Site, name: K, value: Site[K] | null, text: string, undoable = true) {
+export async function saveSite<K extends "name" | "enabled">(site: Site, name: K, value: Site[K] | null, text: string, undoable = true, check?: Check) {
   const old = (allSites().find((one) => one.id === site.id) ?? site)[name];
   if (value !== null) patchSite(site.id, { [name]: value });
-  const done = await commit({ [pointer("site", String(site.id), name)]: value }, text, () => patchSite(site.id, { [name]: old }), undoable ? () => void saveSite(site, name, old, t("common.undone"), false) : undefined);
+  const done = await commit({ [pointer("site", String(site.id), name)]: value }, text, () => patchSite(site.id, { [name]: old }), undoable ? { look: async () => (await getState()).sites.find((one) => one.id === site.id)?.[name], run: (mine) => void saveSite(site, name, old, t("common.undone"), false, mine) } : undefined, check);
   if (done && value === null) await load();
 }
 
@@ -262,6 +280,7 @@ function remove(channel: number | undefined, ids: number[], text: string, gone: 
   const keys = [...ids.map((id) => `${channel === undefined ? "c" : "a"}${id}`), ...gone.map((one) => `s${one.id}`)];
   const back = () => leaving.update((old) => { const next = new Set(old); keys.forEach((key) => next.delete(key)); return next; });
   leaving.update((old) => new Set([...old, ...keys]));
+  // 放回只加回删掉的这几个，不会盖掉后面的改动，不用核对。
   const undo = async () => {
     try {
       await call("POST", "config/undelete", { channel, ids, site: gone[0]?.id });
@@ -272,7 +291,7 @@ function remove(channel: number | undefined, ids: number[], text: string, gone: 
     }
   };
   // 有一个删不掉就都不删，原因由 commit 说。
-  void commit(set, text, back, () => void undo()).then(async (ok) => { if (ok) { await load(); back(); } });
+  void commit(set, text, back, { look: async () => null, run: () => void undo() }).then(async (ok) => { if (ok) { await load(); back(); } });
 }
 /** 刚建好又不要的渠道，马上删。 */
 export const discard = (id: number) => commit({ [pointer("upstream", String(id))]: null }, "", () => {});

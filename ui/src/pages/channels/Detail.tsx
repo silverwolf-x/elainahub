@@ -116,9 +116,9 @@ function Models(props: { channel: Channel }) {
   const put = (next: Record<string, string>, text: string) => save([{ channel: props.channel.id, name: "aliases", value: next }], text);
   const add = async () => {
     if (!from().trim() || !to().trim()) return;
-    if (await put({ ...props.channel.aliases, [from().trim()]: to().trim() }, t("channels.alias_added"))) { from.set(""); to.set(""); adding.set(false); }
+    if (await put({ ...props.channel.aliases, [from().trim()]: to().trim() }, t("channels.alias_added", { name: from().trim() }))) { from.set(""); to.set(""); adding.set(false); }
   };
-  const drop = (name: string) => void put(Object.fromEntries(Object.entries(props.channel.aliases).filter(([one]) => one !== name)), t("channels.alias_removed"));
+  const drop = (name: string) => void put(Object.fromEntries(Object.entries(props.channel.aliases).filter(([one]) => one !== name)), t("channels.alias_removed", { name }));
   return (
     <Card title={t("channels.models_title", { n: models().length })} icon="models" actions={
       <>
