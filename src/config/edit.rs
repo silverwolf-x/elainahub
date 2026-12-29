@@ -218,7 +218,7 @@ impl Draft {
 
     /// 把删掉的渠道（有 `owner` 时是那个渠道的账号）按一份备份原样放回原来的位置，已经在的不动。
     /// 它们在站点里的分组、倍率和密钥一起接回去；站点也删了的，连站点放回。`site` 是要放回的站点，没有分组的也能放回。
-    /// 备份里不全时什么都不改，回 `false`。`dropped` 是删渠道时丢掉的探测结果。时间 O(备份字节数)。
+    /// 备份里不全时什么都不改，回 `false`；删掉以后又重新导入过的报错。`dropped` 是删渠道时丢掉的探测结果。时间 O(备份字节数)。
     pub(crate) fn put_back(
         &mut self,
         (owner, ids): (Option<u32>, &BTreeSet<u32>),
@@ -240,6 +240,32 @@ impl Draft {
         let there: BTreeSet<u32> = old.iter().filter_map(number).collect();
         if !ids.iter().all(|id| here.contains(id) || there.contains(id)) {
             return Ok(false);
+        }
+        if owner.is_none() {
+            // 删掉以后又导了一遍的不能再放回，否则会多出不属于任何站点却照样选路的分组，或两个一样的站点。
+            for row in &sites {
+                let id = number(row);
+                let groups = row.get("groups").and_then(Item::as_table_like).into_iter().flat_map(|all| all.iter());
+                let mine: Vec<(&str, u32)> =
+                    groups.filter_map(|(name, at)| Some((name, id_of(at).filter(|at| ids.contains(at))?))).collect();
+                if mine.is_empty() && !(id.is_some() && id == site) {
+                    continue;
+                }
+                let base = row.get("base_url").and_then(Item::as_str).unwrap_or_default();
+                let user = row.get("user").and_then(Item::as_str).unwrap_or_default();
+                let pasted = row.get("secret").and_then(Item::as_str).unwrap_or_default().is_empty();
+                let reimported = self.now.sites.iter().any(|now| {
+                    (now.base_url == base && now.user == user && now.secret.is_empty() == pasted)
+                        && (Some(now.id) != id || id == site)
+                });
+                // 分组名在站点里换了编号，或者原来的编号已经给了别的渠道。
+                let taken = self.now.sites.iter().find(|now| Some(now.id) == id).is_some_and(|now| {
+                    mine.iter().any(|(name, at)| now.groups.get(*name).map_or(here.contains(at), |new| new != at))
+                });
+                if reimported || taken {
+                    return Err(EditError::Invalid(Said::new("error.undo_reimported")));
+                }
+            }
         }
         self.restored = true;
         // 放在备份里它后面第一个还在的前面，没有就放最后。
@@ -267,13 +293,11 @@ impl Draft {
         let all = entries(self.doc.as_table_mut(), "site")?;
         for mut old in sites {
             let id = number(&old);
-            if let Some(now) = all.iter_mut().find(|now| number(now) == id) {
-                relink(now, &old);
-                continue;
-            }
             let groups = old.get("groups").and_then(Item::as_table_like);
             let owns = groups.is_some_and(|all| all.iter().any(|(_, id)| id_of(id).is_some_and(|id| ids.contains(&id))));
-            if owner.is_none() && (owns || (id.is_some() && id == site)) {
+            if let Some(now) = all.iter_mut().find(|now| number(now) == id) {
+                relink(now, &old);
+            } else if owner.is_none() && (owns || (id.is_some() && id == site)) {
                 unplace(&mut old);
                 all.push(old);
             }
