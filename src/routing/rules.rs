@@ -95,7 +95,7 @@ pub static RULES: &[Rule] = rules! {
     0  None         Stop        None, |f| f.lost(Lost::Canceled);
     1  None         Stop        None, |f| f.lost(Lost::Local);
     2  None         Stop        None, |f| {
-        f.seen.kind == AccountKind::ClientLogin && matches!(f.seen.status, 401 | 403)
+        f.seen.kind == AccountKind::ClientLogin && (f.seen.status == 403 || f.bad_key())
     };
     14 None         Candidate   None, |f| f.lost(Lost::Convert);
     15 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
