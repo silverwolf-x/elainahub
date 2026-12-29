@@ -484,9 +484,44 @@ pub struct About {
     pub thinks: u8,
     /// 默认强度：[`about::EFFORTS`] 的下标加一。0 是没写。
     pub effort: u8,
+    /// 这个型号的参数写法，见 [`about::NO_SAMPLING`] 起的几位。0 是价表没说。
+    pub wire: u8,
+}
+
+/// 上游的拒绝能不能对上 Claude Code 认的固定标记
+/// （code.claude.com/docs/en/llm-gateway-protocol 的 Automatic retry and error forwarding）。
+/// 主程序改写报错和转换插件写流内报错共用这一份。时间 O(正文长度)。
+pub fn rejected(code: &str, message: &str) -> Option<&'static str> {
+    let text = message.to_ascii_lowercase();
+    let says = |any: &[&str]| any.iter().any(|p| text.contains(p));
+    let long = [
+        "context_length_exceeded",
+        "prompt is too long",
+        "maximum context length",
+        "exceeds the context window",
+        "input is too long",
+        "input token count exceeds",
+        "exceeded model token limit",
+        "prompt exceeds max length",
+    ];
+    if code == "context_length_exceeded" || says(&long) {
+        return Some("prompt_too_long");
+    }
+    let signature = says(&["signature"]) && says(&["thinking", "thought"]) || says(&["bound to a different conversation"]);
+    signature.then_some("thinking_signature")
 }
 
 pub mod about {
+    /// 不收 temperature 这类采样参数。
+    pub const NO_SAMPLING: u8 = 1;
+    /// Claude 收、不收 adaptive 写法。
+    pub const ADAPTIVE: u8 = 2;
+    pub const NOT_ADAPTIVE: u8 = 4;
+    /// 关思考写成 `between_tools`。
+    pub const BETWEEN_TOOLS: u8 = 8;
+    /// Gemini 写档位、写预算。
+    pub const LEVEL: u8 = 16;
+    pub const BUDGET: u8 = 32;
     pub const CAN: [&str; 13] = [
         "vision", "pdf", "audio_in", "audio_out", "video_in", "image_out", "tools", "parallel_tools", "tool_choice",
         "schema", "web_search", "cache", "computer",

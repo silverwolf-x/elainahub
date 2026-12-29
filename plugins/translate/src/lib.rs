@@ -20,7 +20,7 @@ mod responses;
 mod signature;
 
 use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
-use ir::{Choice, Effort, Field, Losses, Reasoning, Request};
+use ir::{Choice, Effort, Field, Losses, Part, Reasoning, Request};
 use json::Node;
 
 struct Settings {
@@ -86,6 +86,12 @@ impl Context<'_> {
         Err(elaina_plugin::said!("tool_unrunnable", kind = kind).to_string())
     }
 
+    /// Gemini 写预算还是档位：价表说了就听价表的，没说按型号名。
+    fn gemini_budget(&self) -> bool {
+        let wire = self.about.wire;
+        wire & about::BUDGET != 0 || wire & about::LEVEL == 0 && models::gemini_budget(self.model)
+    }
+
     /// 写给上游的强度名。
     fn word(&self, effort: Effort) -> &'static str {
         if self.exact && effort == Effort::Max { "max" } else { effort.openai() }
@@ -127,11 +133,12 @@ fn collector(client: u8, ids: Ids) -> Box<dyn Writer> {
 }
 
 fn error(client: u8, message: &str, out: &mut String) {
+    // 网关自己发现的断流，没有上游的错误码。
     match client {
-        protocol::RESPONSES => responses::error(message, out),
-        protocol::MESSAGES => messages::error(message, out),
-        protocol::GEMINI => gemini::error(message, out),
-        _ => chat::error(message, out),
+        protocol::RESPONSES => responses::error(message, "", out),
+        protocol::MESSAGES => messages::error(message, "", out),
+        protocol::GEMINI => gemini::error(message, "", out),
+        _ => chat::error(message, "", out),
     }
 }
 
@@ -164,7 +171,12 @@ impl Turn {
                 b"" => {}
                 b"[DONE]" => {
                     self.reader.done(flow);
-                    flow.finish();
+                    // 没说为什么停、参数又只有半截：当成功的话客户端会执行半截命令。
+                    if !flow.stopped() && flow.cut_short() {
+                        flow.fail("The upstream disconnected before finishing");
+                    } else {
+                        flow.finish();
+                    }
                 }
                 data => match json::parse(data) {
                     Ok(node) => self.reader.event(name, &node, flow)?,
@@ -195,6 +207,50 @@ impl Turn {
         }
         report(&mut self.flow.losses, self.report, out);
     }
+}
+
+/// 价表说这个型号不收采样参数。写着默认值 1 的不算丢。
+fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
+    let given = [
+        (request.temperature.take(), Field::Temperature),
+        (request.top_p.take(), Field::TopP),
+        (request.top_k.take(), Field::TopK),
+    ];
+    for (value, field) in given {
+        if value.is_some_and(|raw| raw.parse::<f64>() != Ok(1.0)) {
+            context.lose(field);
+        }
+    }
+}
+
+/// 上游收不下的媒体属性记为丢失：清晰度只有 OpenAI 两种协议收，音视频 Responses 和 Messages 不收。
+/// 只走一遍内容块。
+fn unsupported_media(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) {
+    let openai = matches!(upstream, protocol::CHAT | protocol::RESPONSES);
+    let av = matches!(upstream, protocol::CHAT | protocol::GEMINI);
+    for message in &mut request.messages {
+        fit_media(&mut message.parts, &mut context.losses, openai, av);
+    }
+}
+
+fn fit_media(parts: &mut Vec<Part<'_>>, losses: &mut Losses, openai: bool, av: bool) {
+    parts.retain_mut(|part| match part {
+        Part::Media(media) => {
+            if !openai && media.detail.take().is_some() {
+                losses.add("messages[].content[].image_url.detail");
+            }
+            let fits = av || media.kind_av().is_none();
+            if !fits {
+                losses.add("messages[].content[].audio_video");
+            }
+            fits
+        }
+        Part::Result(result) => {
+            fit_media(&mut result.parts, losses, openai, av);
+            true
+        }
+        _ => true,
+    });
 }
 
 /// 点名的工具可能没有带过去，留着会被上游拒绝，改成由模型自己选。
@@ -232,9 +288,10 @@ fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
     // 开着推理时不会改成 `none`。
     let nearest = |want: Effort| {
         let fits = Effort::ALL.into_iter().skip(1).filter(|e| levels & (1 << *e as u8) != 0);
-        fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), *e))
+        // 一样近时取高的。
+        fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), std::cmp::Reverse(*e)))
     };
-    let Some(low) = nearest(Effort::Low) else { return };
+    let Some(low) = Effort::ALL.into_iter().skip(1).find(|e| levels & (1 << *e as u8) != 0) else { return };
     context.exact = true;
     context.floor = if levels & (1 << Effort::None as u8) != 0 { Effort::None } else { low };
     // 只给了预算、上游也收预算的，预算原样带过去。
@@ -315,7 +372,14 @@ impl Plugin for Translate {
             _ => chat::read(body, &mut context),
         }?;
         pairs::apply(&mut request, client, &mut context.losses);
-        let names = names::apply(&mut request, upstream);
+        if request.messages.is_empty() && matches!(upstream, protocol::MESSAGES | protocol::GEMINI) {
+            return Err(elaina_plugin::said!("system_only").to_string());
+        }
+        unsupported_media(&mut request, &mut context, upstream);
+        if context.about.wire & about::NO_SAMPLING != 0 {
+            drop_sampling(&mut request, &mut context);
+        }
+        let names = names::apply(&mut request, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);
         if upstream == protocol::MESSAGES && settings.cache_marks {
@@ -344,6 +408,7 @@ impl Plugin for Translate {
                 keep_seals: settings.signature,
                 carry: settings.reasoning_carry,
                 losses,
+                hide: request.hide_thoughts,
             },
             // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
             match view.stream {
