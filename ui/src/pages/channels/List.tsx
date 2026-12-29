@@ -5,8 +5,9 @@ import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, move, moveTo, PressArea, Protocols, protocolsWidth, SearchField, Select, share, Switch, TextField, textWidth, toast } from "../../ui";
+import { accountMenu } from "./Account";
 import { brandOf, Fleet, Gauge, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, Recent, StateMini, stateText, STRATEGY, Today, usable, windowName, windowsOf } from "./cells";
-import { accountById, arrange, busy, byId, channels, type Edit, load, prints, recentOf, removeAccounts, removeChannels, run, save, today } from "./state";
+import { accountById, arrange, busy, byId, channels, type Edit, load, prints, recentOf, removeChannels, run, save, today } from "./state";
 import { keyOf, test, testable, testAll, testing } from "./test";
 
 // ---- 版面：每种宽度一份列宽，表头和行共用
@@ -183,7 +184,7 @@ function AccountRow(props: { id: number }) {
   const act = () => (
     <View class="flex-row items-center justify-end gap-1" style={{ width: TOOLS }}>
       <If when={one().kind !== "client_login"}><IconButton icon="test" busy={testing(keyOf(found().channel.id, props.id))} label={t("channels.test_tip")} onPress={() => void test(found().channel, one())} /></If>
-      <MoreMenu label={t("channels.more")} items={[{ text: t("channels.see_account_requests"), icon: "requests", onSelect: () => toRequests({ account: String(props.id) }) }, null, { text: t("common.delete"), icon: "trash", danger: true, onSelect: () => removeAccounts(found().channel.id, [{ id: props.id, name: T.accountName(one()) }]) }]} />
+      <MoreMenu label={t("channels.more")} items={accountMenu(found().channel, one())} />
       <Switch label={t("common.enable_name", { name: T.accountName(one()) })} on={one().enabled} onChange={(on) => void save([{ channel: found().channel.id, account: props.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: T.accountName(one()) }))} />
     </View>
   );

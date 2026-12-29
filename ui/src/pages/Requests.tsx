@@ -11,8 +11,6 @@ import { active, all, at, auto, busy, change, clear, custom, filtered, type Kind
 
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
-/** 看一场对话时才有第几轮，那一列默认打开。 */
-const table = computed(() => (session() ? columns.map((one) => (one.key === "session" ? Object.create(one, { hidden: { value: false } }) : one)) : columns));
 const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); } };
 /** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。没有按钮的条件筛上后显示成标签。 */
 const PICKS = ["channel", "model", "account", "result", "protocol", "transport", "effort", "key", "client"] as const;
@@ -100,7 +98,7 @@ function Talk() {
       <If when={all()[0]?.client}>{(name) => <Client name={name()} />}</If>
       <Label tone="muted" text={t("requests.started", { time: totals()?.first_ms ? T.clock(totals()!.first_ms!) : "–" })} /><Label tone="muted" text={t("requests.lasted", { time: lasting() })} />
       <If when={totals()?.account_changes} else={<Label tone="muted" text={t("requests.same_account")} />}>{(times) => <StateMark icon="warn" tone="yellow" text={t("requests.switched", { n: times() })} />}</If>
-      <View class="flex-1" /><Button size="sm" icon="close" text={t("requests.see_all")} onPress={leaveSession} /><If when={!narrow()}><ColumnPicker layout={layout} columns={table()} /></If>
+      <View class="flex-1" /><Button size="sm" icon="close" text={t("requests.see_all")} onPress={leaveSession} /><If when={!narrow()}><ColumnPicker layout={layout} columns={columns} /></If>
     </View>
   );
 }
@@ -156,7 +154,7 @@ function Filters() {
       </View>
       <View class="h-8 shrink-0 flex-row items-center gap-2">
         <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />
-        <If when={!narrow()}><ColumnPicker layout={layout} columns={table()} /></If>
+        <If when={!narrow()}><ColumnPicker layout={layout} columns={columns} /></If>
       </View>
     </View>
   );
@@ -200,7 +198,7 @@ export function Requests() {
       <Stats columns={statColumns()} items={numbers()} />
       <If when={session()} else={<Filters />}><Talk /><Tags /></If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
-        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={table()} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
+        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
         <Foot />
       </View>
       <Detail />
