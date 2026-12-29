@@ -60,7 +60,8 @@ const FACES: { id: Protocol; text: string; short: string; full: string }[] = [
 ];
 
 /** 接口药丸。表格的 pills 直接用 protocolPill。 */
-export const protocolPill = (id: Protocol): PillSpec => ({ text: FACES.find((one) => one.id === id)?.full ?? id, tone: id });
+const VENDOR: Record<Protocol, PillTone> = { chat: "openai", responses: "openai", messages: "anthropic", gemini: "google" };
+export const protocolPill = (id: Protocol): PillSpec => ({ text: FACES.find((one) => one.id === id)?.full ?? id, tone: VENDOR[id] });
 export function ProtocolPill(props: { protocol: Protocol; brief?: boolean }) {
   const spec = () => protocolPill(props.protocol);
   const brief = () => (props.brief ? FACES.find((one) => one.id === props.protocol)?.text : undefined);
@@ -77,7 +78,7 @@ export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boo
       <Each of={FACES.filter((one) => props.list.includes(one.id))} key={(one) => one.id}>
         {(one) => (
           <View class="flex-row items-center gap-1">
-            <Pill text={props.compact ? one().short : one().text} tone={one().id} tip={one().full} />
+            <Pill text={props.compact ? one().short : one().text} tone={VENDOR[one().id]} tip={one().full} />
             <If when={props.ws && one().id === "responses"}><Pill {...transportPill("ws")} /></If>
           </View>
         )}
@@ -88,10 +89,10 @@ export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boo
 
 export type Transport = "ws" | "stream" | "sync";
 /** 传输方式的药丸，三选一。WS 只指网关到上游这一段。 */
-export const transportPill = (kind: Transport): PillSpec => (kind === "ws" ? { text: "WS", tone: "purple", tip: t("ui.over_ws") } : kind === "stream" ? { text: t("ui.stream"), tone: "blue" } : { text: t("ui.sync") });
+export const transportPill = (kind: Transport): PillSpec => (kind === "ws" ? { text: "WS", tone: "openai", tip: t("ui.over_ws") } : kind === "stream" ? { text: t("ui.stream") } : { text: t("ui.sync") });
 
-const EFFORT: Record<string, PillTone> = { minimal: "effortLow", low: "effortLow", medium: "effortMid", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
-/** 推理强度的药丸：越高越暖，青、琥珀、橙、玫红、品红；none 和认不出的是灰。表格的 pills 直接用它。 */
+const EFFORT: Record<string, PillTone> = { minimal: "effortLow", low: "effortLow", medium: "effortMedium", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
+/** 推理强度的药丸：一个紫色，越高越深；none 和认不出的是灰。表格的 pills 直接用它。 */
 export const effortPill = (effort: string): PillSpec => ({ text: effort, tone: EFFORT[effort], tip: t("ui.effort") });
 
 const CLIENTS: Record<string, BrandName> = {

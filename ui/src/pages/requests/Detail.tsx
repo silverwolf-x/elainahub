@@ -1,11 +1,11 @@
 import { t } from "nsh/i18n";
-import { effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
+import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Detail as Full, getRequest, inputOf, rateOf, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, Label, Pill, protocolPill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
 import { brandOf, converted, errorText, RESULT, short, speedOf, Status, tierOf, transportOf, used } from "./cells";
-import { all, change, type Kind, open, opened, openSession, type Part, rows, session } from "./state";
+import { all, change, flying, type Kind, merged, open, opened, type Part, rows } from "./state";
 
 const COMPACTED = { get prompt() { return t("requests.by_client"); }, get remote() { return t("requests.by_vendor"); }, get inline() { return t("requests.by_vendor_inline"); } };
 const LINES = { get input() { return t("common.input"); }, get cache_read() { return t("common.cache_read"); }, get cache_write() { return t("requests.cache_write_5m"); }, get cache_write_1h() { return t("requests.cache_write_1h"); }, get output() { return t("common.output"); } };
@@ -45,8 +45,11 @@ export function Detail() {
   const find = signal("");
   const places: Partial<Record<Part, ViewRef>> = {};
   const show = (part: Part) => setTimeout(() => places[part]?.reveal({ vertical: "start", animated: false }), 0);
-  const load = async (id: number, part: Part) => {
-    full.set(null);
+  /** 进行中的库里还没有，只有在途表里这一行；编号结束前后不变。 */
+  const inflight = () => { const id = opened()?.id; const one = id ? flying().get(id) : undefined; return one && !all().some((row) => row.id === id) ? one : undefined; };
+  const live = computed(() => { const one = inflight(); return !!one && !one.ended; });
+  // tries 大于 0：刚结束的那一条可能还没写进库，没取到就再取几次。
+  const load = async (id: number, part: Part, tries: number) => {
     failed.set("");
     try {
       const got = await getRequest(id);
@@ -55,12 +58,14 @@ export function Detail() {
       // 一次尝试都没有时，原因只写在最上面的概要里，不能滚过去。
       show(part === "tries" && !got.tries.length ? "top" : part);
     } catch (error) {
-      if (opened()?.id === id) failed.set(why(error));
+      if (opened()?.id !== id) return;
+      if (tries > 0) setTimeout(() => { if (opened()?.id === id) void load(id, part, tries - 1); }, 500);
+      else failed.set(why(error));
     }
   };
   // 只跟 opened 走：load 里同步读到的别的信号不该让它重跑。
-  effect(() => { const now = opened(); if (now) untracked(() => void load(now.id, now.part)); });
-  const row = (): Row | null => full() ?? all().find((one) => one.id === opened()?.id) ?? null;
+  effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); if (now && !busy) void load(now.id, now.part, inflight() ? 6 : 0); }); });
+  const row = (): Row | null => full() ?? merged().find((one) => one.id === opened()?.id) ?? inflight()?.row ?? null;
   const beside = (by: number) => { const at = rows().findIndex((one) => one.id === opened()?.id); return at < 0 ? undefined : rows()[at + by]; };
   const step = (by: number) => { const next = beside(by); if (next) open(next.id); };
   return (
@@ -72,10 +77,12 @@ export function Detail() {
           <View class="flex-row flex-wrap items-center gap-1.5"><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).text}><ProtocolPill protocol={row().protocol} /></See><If when={converted(row())}><Label text={t("requests.upstream_uses")} size="xs" tone="muted" /><ProtocolPill protocol={row().upstream_protocol!} /></If>
             <If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={!row().flying}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If></View>
           <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1"><Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} /><Where one={row()} size="xs" /><If when={row().client}><See kind="client" value={row().client} name={row().client}><Client name={row().client} /></See></If>
-            <If when={row().session} else={<Label size="xs" tone="muted" text={t("requests.no_session")} />}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); if (session() !== id()) openSession(id()); }} />}</If></View>
+            <If when={row().session} else={<If when={!row().flying}><Label size="xs" tone="muted" text={t("requests.no_session")} /></If>}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); change({ session: id() }); }} />}</If></View>
           <If when={row().error}><StateMark icon="bad" tone="red" text={t("requests.why_failed")} /><Label text={errorText(row().error)} wrap /><If when={errorText(row().error) !== say(row().error)}><Label size="xs" tone="muted" text={t("requests.original", { text: say(row().error) })} wrap /></If></If>
+          <If when={!row().flying} else={<View class="flex-row flex-wrap items-center gap-x-3"><Label size="xs" tone="muted" text={t("requests.elapsed", { time: T.duration(row().duration_ms) })} /><If when={row().ttft_ms}>{(ms) => <Label size="xs" tone="muted" text={t("common.pair", { name: t("common.ttft"), value: T.duration(ms()) })} />}</If><If when={row().bytes}>{(bytes) => <Label size="xs" tone="muted" text={t("requests.received", { size: `${Math.ceil(bytes() / 1024)} KB` })} />}</If></View>}>
           <Stats columns={windowSize().width < 760 ? 2 : 4} items={[{ key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", tip: T.bands("first"), value: row().ttft_ms == null ? "–" : T.duration(row().ttft_ms!), tone: row().ttft_ms == null ? "faint" : T.level.first(row().ttft_ms) },
             { key: "dur", get label() { return t("requests.total"); }, icon: "duration", value: T.duration(row().duration_ms) }, { key: "speed", get label() { return t("requests.speed"); }, icon: "speed", tip: T.bands("speed"), value: speedOf(row()) == null ? "–" : T.speed(speedOf(row())!), tone: speedOf(row()) == null ? "faint" : T.level.speed(speedOf(row())) }, { key: "cost", get label() { return t("common.cost"); }, icon: "cost", value: row().cost_usd == null ? "–" : T.money(row().cost_usd!) }]} />
+          </If>
         </Section>
       )}</If>
       <If when={row()?.compact}>
@@ -85,8 +92,8 @@ export function Detail() {
           <Label size="xs" tone="muted" text={t("requests.compact_cost", { cost: row()!.cost_usd == null ? "–" : T.money(row()!.cost_usd!), time: T.duration(row()!.duration_ms) })} />
         </Section>
       </If>
-      <If when={failed()}><Empty icon="warn" title={t("requests.detail_failed")} text={failed()}><Button text={t("common.retry")} icon="refresh" onPress={() => { const now = opened(); if (now) void load(now.id, now.part); }} /></Empty></If>
-      <If when={!full() && !failed()}><Label tone="muted" text={t("requests.detail_loading")} /></If>
+      <If when={failed()}><Empty icon="warn" title={t("requests.detail_failed")} text={failed()}><Button text={t("common.retry")} icon="refresh" onPress={() => { const now = opened(); if (now) void load(now.id, now.part, 0); }} /></Empty></If>
+      <If when={!full() && !failed() && !live()}><Label tone="muted" text={t("requests.detail_loading")} /></If>
       <If when={full()}>{(full) => (
         <>
           <Section title={t("requests.headers")} ref={(view) => (places.head = view)} actions={<><SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class="w-44" /><CopyButton label={t("requests.copy_masked")} text={() => asText(changes(full()))} /></>}>

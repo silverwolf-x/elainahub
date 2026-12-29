@@ -1,13 +1,15 @@
 import { t } from "nsh/i18n";
 import { announce, computed, effect, keymap, List as Rows, type ListRef, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
-import { type Channel, rediscover, type Strategy } from "../../api";
+import { type Channel, rediscover } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { go, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, move, moveTo, PressArea, Protocols, protocolsWidth, SearchField, Select, share, Switch, TextField, textWidth, toast } from "../../ui";
 import { accountMenu } from "./Account";
-import { brandOf, Fleet, Gauge, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, Recent, StateMini, stateText, STRATEGY, Today, usable, windowName, windowsOf } from "./cells";
-import { accountById, arrange, busy, byId, channels, type Edit, load, prints, recentOf, removeChannels, run, save, today } from "./state";
+import { AliasDialog, ChannelsDrawer } from "./Batch";
+import { brandOf, Fleet, Gauge, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, Recent, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
+import { accountById, arrange, busy, byId, channels, load, prints, recentOf, removeChannels, run, save, today } from "./state";
+import { counted } from "./submit";
 import { keyOf, test, testable, testAll, testing } from "./test";
 
 // ---- 版面：每种宽度一份列宽，表头和行共用
@@ -268,36 +270,6 @@ const Filters = () => (
 );
 
 // ---- 批量
-const KEEP = "keep";
-const keep = () => ({ value: KEEP, text: t("channels.keep") });
-/** 一次改几项，没动的不写。 */
-function EditMany(props: { open: boolean; onClose: () => void }) {
-  const strategy = signal(KEEP);
-  const sticky = signal(KEEP);
-  const proxy = signal("");
-  const priority = signal("");
-  const wrong = () => priority().trim() !== "" && !/^\d{1,5}$/.test(priority().trim());
-  const close = () => { strategy.set(KEEP); sticky.set(KEEP); proxy.set(""); priority.set(""); props.onClose(); };
-  const apply = () => {
-    if (wrong()) return;
-    const edits: Edit[] = chosen().flatMap((one) => [
-      ...(strategy() === KEEP ? [] : [{ channel: one.id, name: "strategy", value: strategy() as Strategy }]),
-      ...(sticky() === KEEP ? [] : [{ channel: one.id, name: "sticky", value: sticky() === "on" }]),
-      ...(proxy().trim() ? [{ channel: one.id, name: "proxy", value: proxy().trim() }] : []),
-      ...(priority().trim() ? one.accounts.map((account) => ({ channel: one.id, account: account.id, name: "priority", value: Number(priority().trim()) })) : []),
-    ]);
-    if (edits.length) void save(edits, t("channels.batch_saved", { n: picked().size }));
-    close();
-  };
-  return (
-    <Dialog open={props.open} onClose={close} title={t("channels.edit_n", { n: picked().size })} footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("channels.apply")} variant="primary" disabled={wrong()} onPress={apply} /></>}>
-      <Field row label={t("channels.pick")}><Select class="w-56" label={t("channels.pick")} value={strategy()} options={[keep(), ...STRATEGY.map((one) => ({ value: one.value as string, text: one.text }))]} onChange={(value) => strategy.set(value ?? KEEP)} /></Field>
-      <Field row label={t("channels.sticky")}><Select class="w-56" label={t("channels.sticky")} value={sticky()} options={[keep(), { value: "on", text: t("common.enable") }, { value: "off", text: t("common.disable") }]} onChange={(value) => sticky.set(value ?? KEEP)} /></Field>
-      <Field row label={t("channels.proxy")}><TextField mono class="w-56" label={t("channels.proxy")} placeholder={t("channels.keep")} value={proxy()} onChange={proxy.set} /></Field>
-      <Field row label={t("channels.accounts_priority")}><TextField number class="w-56" invalid={wrong()} label={t("channels.accounts_priority")} placeholder={t("channels.keep")} value={priority()} onChange={priority.set} onSubmit={apply} /></Field>
-    </Dialog>
-  );
-}
 export function PlaceDialog() {
   const text = signal("");
   const n = () => (/^[1-9]\d{0,5}$/.test(text().trim()) ? Number(text().trim()) : null);
@@ -310,20 +282,24 @@ export function PlaceDialog() {
   );
 }
 function Batch() {
-  const editing = signal(false);
-  const n = () => picked().size;
-  const all = (value: boolean) => void save(chosen().map((one) => ({ channel: one.id, name: "enabled", value })), t("channels.batch_saved", { n: n() }));
+  /** 打开时勾着的。 */
+  const ids = signal<number[]>([]);
+  const open = signal<"settings" | "alias" | null>(null);
+  const show = (what: "settings" | "alias") => { ids.set([...picked()]); open.set(what); };
+  const all = (value: boolean) => { const edits = chosen().map((one) => ({ channel: one.id, name: "enabled", value })); void save(edits, t("channels.batch_saved", { what: counted(edits) })); };
   return (
     <>
-      <FloatBar n={n()} onClear={() => picked.set(new Set())}>
+      <FloatBar n={picked().size} onClear={() => picked.set(new Set())}>
         <Button variant="ghost" icon="priority" text={t("channels.to_place")} onPress={() => placing.set(order().filter((id) => picked().has(id)))} />
         <Button variant="ghost" icon="power" text={t("common.enable")} onPress={() => all(true)} />
         <Button variant="ghost" icon="pause" text={t("common.disable")} onPress={() => all(false)} />
         <Button variant="ghost" icon="test" text={t("common.test")} tip={t("channels.test_many_tip")} busy={busy().test_many} onPress={() => void run("test_many", () => testAll(chosen().map((channel) => ({ channel }))))} />
-        <Button variant="ghost" icon="edit" text={t("channels.edit")} onPress={() => editing.set(true)} />
+        <Button variant="ghost" icon="settings" text={t("nav.settings")} onPress={() => show("settings")} />
+        <Button variant="ghost" icon="plus" text={t("channels.add_alias")} onPress={() => show("alias")} />
         <Button variant="ghost" icon="trash" text={t("common.delete")} onPress={() => removeChannels(chosen())} />
       </FloatBar>
-      <EditMany open={editing()} onClose={() => editing.set(false)} />
+      <ChannelsDrawer ids={ids()} open={open() === "settings"} onClose={() => open.set(null)} />
+      <AliasDialog ids={ids()} open={open() === "alias"} onClose={() => open.set(null)} />
     </>
   );
 }

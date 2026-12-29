@@ -1,42 +1,37 @@
 // 语义颜色和动效的唯一出处。颜色值在 theme.json，页面只写 tone，不写颜色。
 
-/** 颜色的意思。brand 是强调色，其余只表示状态、缓存档位和接口。 */
+/** 颜色的意思。brand 是强调色，其余只表示状态和缓存档位。 */
 export type Tone =
-  | "default" | "muted" | "faint" | "brand" | "red" | "yellow" | "blue" | "green" | "purple"
-  | "chat" | "responses" | "messages" | "gemini" | "inverse" | "tip";
+  | "default" | "muted" | "faint" | "brand" | "red" | "yellow" | "blue" | "green"
+  | "inverse" | "tip";
 
 /** 文字颜色。 */
 export const TEXT: Record<Tone, string> = {
   default: "text-foreground", muted: "text-muted-foreground", faint: "text-faint", brand: "text-brand",
-  red: "text-destructive", yellow: "text-warning", blue: "text-info", green: "text-success", purple: "text-special",
-  chat: "text-chat", responses: "text-responses", messages: "text-messages", gemini: "text-gemini",
+  red: "text-destructive", yellow: "text-warning", blue: "text-info", green: "text-success",
   inverse: "text-primary-foreground", tip: "text-tip-foreground",
 };
 
 /** 图标颜色。 */
 export const TINT: Record<Tone, string> = {
   default: "tint-foreground", muted: "tint-muted-foreground", faint: "tint-faint", brand: "tint-brand",
-  red: "tint-destructive", yellow: "tint-warning", blue: "tint-info", green: "tint-success", purple: "tint-special",
-  chat: "tint-chat", responses: "tint-responses", messages: "tint-messages", gemini: "tint-gemini",
+  red: "tint-destructive", yellow: "tint-warning", blue: "tint-info", green: "tint-success",
   inverse: "tint-primary-foreground", tip: "tint-tip-foreground",
 };
 
-/** 药丸的颜色：接口四色、推理强度由冷到暖五档，WS 紫、流式蓝，其余类别用灰，黄只给要注意的。 */
+/** 药丸的颜色：接口按提出方的主题色，推理强度一个紫色由浅到深，其余类别用灰，黄只给要注意的。 */
 export const PILL = {
   default: { box: "bg-secondary", text: "text-secondary-foreground" },
-  chat: { box: "bg-chat-soft", text: "text-chat" },
-  responses: { box: "bg-responses-soft", text: "text-responses" },
-  messages: { box: "bg-messages-soft", text: "text-messages" },
-  gemini: { box: "bg-gemini-soft", text: "text-gemini" },
+  anthropic: { box: "bg-anthropic-soft", text: "text-anthropic" },
+  openai: { box: "bg-openai-soft", text: "text-openai" },
+  google: { box: "bg-google-soft", text: "text-google" },
   effortLow: { box: "bg-effort-low-soft", text: "text-effort-low" },
-  effortMid: { box: "bg-effort-mid-soft", text: "text-effort-mid" },
+  effortMedium: { box: "bg-effort-medium-soft", text: "text-effort-medium" },
   effortHigh: { box: "bg-effort-high-soft", text: "text-effort-high" },
   effortXhigh: { box: "bg-effort-xhigh-soft", text: "text-effort-xhigh" },
   effortMax: { box: "bg-effort-max-soft", text: "text-effort-max" },
-  yellow: { box: "bg-warning-soft", text: "text-warning" },
+  yellow: { box: "bg-notice-soft", text: "text-notice" },
   red: { box: "bg-destructive-soft", text: "text-destructive" },
-  purple: { box: "bg-special-soft", text: "text-special" },
-  blue: { box: "bg-info-soft", text: "text-info" },
 };
 export type PillTone = keyof typeof PILL;
 
