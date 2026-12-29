@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { type JSX, Text, View } from "nsh";
 import { Select as BaseSelect, Toggle, ToggleGroup } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
-import { OPTION, POPUP, POPUP_END, POPUP_START, RING, SIZE, WASH } from "./tokens";
+import { OPTION, POPUP, POPUP_END, POPUP_START, RING, SEGMENT, SIZE, WASH } from "./tokens";
 
 export interface Option {
   value: string;
@@ -75,19 +75,22 @@ export function Select(props: {
   );
 }
 
-/** 分段选择：两到五个互斥的选项，左右键切换。 */
-export function Segmented<T extends string>(props: { value: T; options: { value: T; text: string; icon?: IconName }[]; onChange: (value: T) => void; label: string }) {
+/** 分段选择：两到五个互斥的选项，左右键切换。children 接在最后一段后面，例如 RangePicker。 */
+export function Segmented<T extends string>(props: { value: string; options: { value: T; text: string; icon?: IconName }[]; onChange: (value: T) => void; label: string; children?: JSX.Element }) {
   return (
-    <ToggleGroup axis="horizontal" class="h-8 shrink-0 flex-row self-start rounded-(--radius) border border-border bg-muted p-0.5">
-      <Each of={props.options} key={(one) => one.value}>
-        {(one) => (
-          <Toggle pressed={one().value === props.value} accessibilityLabel={t("common.pair", { name: props.label, value: one().text })} onChange={({ pressed }) => { if (pressed) props.onChange(one().value); }}
-            class={`group h-full flex-row items-center justify-center gap-1.5 rounded-sm px-3 aria-pressed:bg-segment aria-pressed:shadow-xs ${WASH} ${RING}`}>
-            <If when={one().icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
-            <Text class="text-sm text-muted-foreground group-hover:text-foreground group-aria-pressed:font-semibold group-aria-pressed:text-foreground">{one().text}</Text>
-          </Toggle>
-        )}
-      </Each>
-    </ToggleGroup>
+    <View class="h-8 shrink-0 flex-row self-start rounded-(--radius) border border-border bg-muted p-0.5">
+      <ToggleGroup axis="horizontal" class="h-full flex-row">
+        <Each of={props.options} key={(one) => one.value}>
+          {(one) => (
+            <Toggle pressed={one().value === props.value} accessibilityLabel={t("common.pair", { name: props.label, value: one().text })} onChange={({ pressed }) => { if (pressed) props.onChange(one().value); }}
+              class={`${SEGMENT} aria-pressed:bg-segment aria-pressed:shadow-xs ${WASH} ${RING}`}>
+              <If when={one().icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
+              <Text class="text-sm text-muted-foreground group-hover:text-foreground group-aria-pressed:font-semibold group-aria-pressed:text-foreground">{one().text}</Text>
+            </Toggle>
+          )}
+        </Each>
+      </ToggleGroup>
+      {props.children}
+    </View>
   );
 }

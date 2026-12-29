@@ -24,10 +24,12 @@
 
 ## 控件
 
-Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、Grip、createDrop、toast、tip、Icon。
+Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表给 fit={最多行数}，不要自己算高度（手机上会多出空白）。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
+- Stats 的一格给 press 和 hint，整格就是按钮；格里的小角标点了只算点它自己。不另写“查看”。
+- 悬停要列几行数字时用 detailTip（表格列写 detail，格里的小块给 Tap 的 detail），出来时才画。
 - 能撤销的直接做并给撤销；不能撤销的才用 Confirm。
 - 行里最多三个操作：测试、更多、开关。其余放进 MoreMenu。勾了几行以后的操作放 FloatBar。
 - 要拖动排序或就地展开的用 NSH 的 List，不用 DataTable，例子是渠道页。
@@ -61,4 +63,7 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - 筛选栏下面一个条件一个标签（FilterTag），最后是“清除筛选”；没有条件时不占地方。
 - 翻页用 Pager，页码和钉住的编号写在地址里。只有第 1 页实时进新请求；翻到后面时列表和合计都只算钉住的那批，顶栏写有几条新的，点了回第 1 页。改条件、排序、每页条数都回第 1 页。
 - 看一场对话时，压缩那一行上方一条细线（DataTable 的 ruled）；窄屏卡片在这条线下写“上下文已压缩，前→后”。
+- 时间范围最后一段是“自定义”（RangePicker）。地址里的 until 不含，界面写成算在内的最后一分钟（text.stretch）；看板的一天、托盘的一小时也这样写。
+- 输入、输出、缓存命中率、费用悬停列用量明细，只用列表已有的数。“重试 n”悬停停 200 毫秒才取执行记录，记最近 100 条，正在取和取失败都写出来。
+- 默认的列在 1200 宽的窗口里不横着滚，加起来不超过 958，中英文都是。英文表头和药丸用短写：TTFT、Cache、Stream、Non-stream。
 - 经过的时间用 text.lasted：取最大的两级。

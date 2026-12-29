@@ -110,7 +110,7 @@ function Hours(props: { list: Shown["hours"] }) {
     <View role="group" accessibilityLabel={t("panel.hours")} class="h-11 shrink-0 flex-row items-end gap-0.75 px-4">
       <Each of={props.list} key={(one) => one.at}>
         {(one, i) => (
-          <Base role="link" focusable={false} accessibilityLabel={`${T.clock(one().at).slice(0, 5)} ${T.money(one().cost)}`} onPress={() => open(requestsAt({ range: "", since: String(one().at), until: String(one().at + HOUR - 1) }))} tooltip={tip(`${T.clock(one().at).slice(0, 5)}  ${T.money(one().cost)}\n${t("panel.requests_n", { n: T.count(one().requests) })}`)} class={`h-full min-w-0 flex-1 justify-end hover:opacity-70 ${WASH}`}>
+          <Base role="link" focusable={false} accessibilityLabel={`${T.clock(one().at).slice(0, 5)} ${T.money(one().cost)}`} onPress={() => open(requestsAt({ range: "", since: String(one().at), until: String(one().at + HOUR) }))} tooltip={tip(`${T.clock(one().at).slice(0, 5)}  ${T.money(one().cost)}\n${t("panel.requests_n", { n: T.count(one().requests) })}`)} class={`h-full min-w-0 flex-1 justify-end hover:opacity-70 ${WASH}`}>
             <View class={`w-full rounded-t-sm ${one().cost ? "bg-series-1" : "bg-track"} ${i() === 23 ? "" : "opacity-45"}`} style={{ height: one().cost ? `${Math.max(5, (one().cost / top()) * 100)}%` : 2 }} />
           </Base>
         )}
