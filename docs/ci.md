@@ -9,6 +9,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 | 发往 `dev` 或 main 的 PR | `build` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
 | 合并进 `dev` 或 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，缓存名变了才存，不传产物 |
 | 手动，在 `dev` 或 main 上 | `build` | 同上 |
+| 手动，带 `-f optimized=true` | `build` | 只编一份和发布同样优化的主程序，传产物 `optimized`（留 7 天）。不存缓存，不发版 |
 | 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
@@ -30,7 +31,7 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 
 ## 现在哪里都不查的
 
-格式、clippy、一个插件都不带的编译、托盘和面板、安装包的安装和升级。外部插件 DLL（`sample` 除外）和发布版主程序要到打标签时才编。
+格式、clippy、一个插件都不带的编译、托盘和面板、安装包的安装和升级。外部插件 DLL（`sample` 除外）要到打标签时才编，发布版主程序在打标签或手动带 `optimized` 时编。
 
 ## 公用动作和缓存
 
@@ -40,7 +41,7 @@ PR 和标签只读缓存，合并后和手动的运行才存。新的 Rust 稳�
 
 ## 发布版的编法
 
-写在 `check.sh` 的 `job_exe` 里：跨 crate 优化由 rust-lld 在链接时做。插件 DLL 按 `Cargo.toml` 的 `[profile.release]` 编（fat LTO）。
+写在 `check.sh` 的 `job_exe` 里：跨 crate 优化由 rust-lld 在链接时做。PR 的产物没有优化，不能用来测速。要测速就跑 `gh workflow run ci.yml --ref dev -f optimized=true`，下载 `optimized`。插件 DLL 按 `Cargo.toml` 的 `[profile.release]` 编（fat LTO）。
 
 ## 安装包
 

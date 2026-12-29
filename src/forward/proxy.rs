@@ -43,7 +43,7 @@ use crate::types::{
 };
 use crate::{App, Snapshot, admin, now_ms};
 
-/// 正文超过它，同步处理期间要让出工作线程。实测要转换的请求整个耗时：256 KiB 约 9 ms，1 MiB 约 37 ms。
+/// 大正文同步解析和转换会占用异步工作线程。沿用 256 KiB 调度门槛，实际开销还取决于节点数和转义密度。
 const BLOCKING_BODY: usize = 256 * 1024;
 /// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
 const STREAM_BUDGET: Duration = Duration::from_secs(240);
@@ -1450,7 +1450,7 @@ impl Flow<'_> {
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };
                 match converter.open(&opening) {
-                    Ok((mut body, conversion)) => {
+                    Ok((mut body, mut conversion)) => {
                         self.auto_cache = conversion.auto_cache && !same && target == Protocol::Messages;
                         if !same && target == Protocol::Messages
                             && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
@@ -1458,11 +1458,17 @@ impl Flow<'_> {
                             body = scan::with_thinking(&body).ok_or(Unsendable::NoThinkingChange)?.into();
                         }
                         let session = scan::session_header(&self.log.record().req.headers);
-                        if let Some(fixed) = forced.and_then(|f| f.apply(&body, session)) {
+                        let mut reread = same;
+                        if let Some(forced) = forced
+                            && let Some(fixed) = forced.apply(&body, session)
+                        {
                             body = fixed.into();
+                            reread |= forced.touches_effort();
                         }
+                        // 转换时插件报了强度，不用再扫一遍正文。
+                        let effort = if reread { scan::effort(&body) } else { conversion.effort.take() };
                         let seq = self.log.this().seq;
-                        self.log.record().efforts.push((seq, scan::effort(&body)));
+                        self.log.record().efforts.push((seq, effort));
                         let path = if same { path } else { native_path(target, model, stream) };
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
                         return Ok((path, body.into(), Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
@@ -1487,7 +1493,14 @@ impl Flow<'_> {
         } else if let Some(forced) = forced {
             let whole = self.latest();
             let session = scan::session_header(&self.log.record().req.headers);
-            forced.apply(&whole, session).map(Bytes::from).or_else(|| self.retry_body())
+            let fixed = forced.apply(&whole, session).map(Bytes::from);
+            if let Some(body) = &fixed
+                && forced.touches_effort()
+            {
+                let seq = self.log.this().seq;
+                self.log.record().efforts.push((seq, scan::effort(body)));
+            }
+            fixed.or_else(|| self.retry_body())
         } else {
             self.retry_body()
         };

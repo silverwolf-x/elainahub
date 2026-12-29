@@ -165,7 +165,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
             (Role::Assistant, vec![part])
         }
         "input_image" | "input_file" => {
-            item.0.push(("type".into(), Node { raw: "", kind: Kind::Text(kind.clone()) }));
+            item.insert("type".into(), Node { raw: "", kind: Kind::Text(kind.clone()) });
             let node = Node { raw: "", kind: Kind::Object(item) };
             let missing = if kind == "input_image" { "image" } else { "file" };
             let part = content_part(node, context).unwrap_or(Part::Missing(missing));
@@ -486,14 +486,14 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             Some(_) if plain => context.lose(Field::Reasoning),
             // 型号收 `none` 就照写；不收的关不掉，用最低一档。
             Some(Effort::None) => {
-                o.object("reasoning", |o| o.str("effort", context.word(context.floor)));
+                o.object("reasoning", |o| o.str("effort", context.send(context.word(context.floor))));
                 if context.floor != Effort::None {
                     context.lose(Field::Reasoning);
                 }
             }
             Some(effort) => {
                 o.object("reasoning", |o| {
-                    o.str("effort", context.word(effort));
+                    o.str("effort", context.send(context.word(effort)));
                     if !request.hide_thoughts {
                         o.str("summary", "auto");
                     }

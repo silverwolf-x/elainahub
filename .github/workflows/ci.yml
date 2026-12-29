@@ -11,6 +11,11 @@ on:
     paths: ["**/Cargo.toml", ".cargo/**", ".github/workflows/ci.yml", ".github/scripts/check.sh"]
   # 手动补存缓存，在 dev 或 main 上跑。新的 Rust 稳定版出来后各跑一次。
   workflow_dispatch:
+    inputs:
+      optimized:
+        description: 改编一份和发布同样优化的主程序，供本机测速，不存缓存也不发版
+        type: boolean
+        default: false
 
 # dev、main 上的运行各自排队，后一个接着前一个存的缓存编。同一个 PR 的旧运行取消。
 concurrency:
@@ -75,15 +80,26 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: build
-          save-if: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' && !inputs.optimized }}
       - name: Compile
-        if: steps.changes.outputs.rust != 'false'
+        if: steps.changes.outputs.rust != 'false' && !inputs.optimized
         run: bash .github/scripts/check.sh job_build
       - uses: actions/upload-artifact@v7
         if: steps.changes.outputs.rust == 'true'
         with:
           name: build
           path: dist/build
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+      - name: Optimized program
+        if: inputs.optimized
+        run: bash .github/scripts/check.sh job_exe
+      - uses: actions/upload-artifact@v7
+        if: inputs.optimized
+        with:
+          name: optimized
+          path: target/x86_64-pc-windows-msvc/release/elainahub.exe
           retention-days: 7
           overwrite: true
           if-no-files-found: error
