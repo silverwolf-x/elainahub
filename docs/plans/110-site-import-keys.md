@@ -48,6 +48,52 @@
 - 列密钥时同一把有没有导过：先看编号，再比密钥。New API 列出来的打过码，比头尾，至少看得见 8 个字符才算。
 - 时间 O(密钥数 × (分组数 + 账号数))，写盘一次。
 
+## 给站点补登录
+
+粘贴密钥来的站点可以补登录，升级成同一个站点（编号不变），同地址绝不多出第二个。
+
+### 请求
+
+- `POST sites/:id/login`：`{ user, secret, user_id? }`。`user` 空着时 `secret` 是访问令牌；new-api 用访问令牌时要填 `user_id`。地址用站点记着的。已登录的站点也能用，换登录。
+- `POST sites/import` 带登录、地址上有粘贴来的站点时，做同样的升级，`tokens` 可以是空数组，空着是全要。
+- `POST sites/:id/sync`：不变。
+- `POST sites/import` 只带 `keys`、地址上有登录过的站点时：按打码列表认出每把属于哪个分组，放进那个分组；对不上的不导，写进 `skipped`（`site.key_unmatched`），不另建站点。
+
+### 回答
+
+`login` 和 `sync` 回同一个样子，比原来的同步多两项：
+
+```
+{ added: [{ name, group }], linked: [{ id, label, group }], moved: [{ id, label, from, to }],
+  restored: [{ channel, id, label }], restored_groups: [string], accounts: [{ channel, id, label }], groups: [string],
+  removed: [string], kept: [string], ratios: [{ group, from, to }], keyless: [string],
+  need_paste: [{ name, group }], skipped: [{ name, why }] }
+```
+
+- `linked`：本地已有、这次按打码列表对上的账号（`id` 是账号编号）。
+- `need_paste`：站点不让读明文、本地又没有的密钥。界面说“在站点上复制后粘贴进来”。
+- `skipped` 的 `why.key`：`site.key_ambiguous`（一把对上多把，跳过）、`site.key_unmatched`、原有的读明文原因。
+- 只读、一次写盘：登录或列表失败时回错误（`site.captcha`、`site.two_factor`、`site.refused`、`site.bad_answer`、`site.unknown_kind`），配置逐字不变。读明文 403 不算失败：登录、倍率、余额和对上的账号照存。
+
+### 分组和渠道
+
+- 分组改用站点的真名；站点上的分组改了名，渠道也整个改用新名字，设置和排序不动。同步走同一条规则。一个渠道里的账号属于几个分组时拆开：账号编号不变，新渠道带上原渠道的设置、排序位置和模型指向。
+- 渠道名还是我们起的（“厂商 · 地址”）才跟着改，用户改过的不动。
+- 对不上的账号留在原渠道，同步不停用没有对上任何密钥的分组。
+
+### 没有余额、倍率时
+
+`state.sites[]` 和 `GET sites` 的每一项多 `why: { balance, ratio }`，有值时是 `null`，否则是原因码：
+
+| 原因码 | 用在 | 意思 | 界面给的下一步 |
+| --- | --- | --- | --- |
+| `site.no_login` | balance、ratio | 粘贴密钥来的，没有登录 | “登录站点”按钮 |
+| `site.not_checked` | balance | 登录了，还没查到第一次 | 等待 |
+| `site.query_failed` | balance | 查询失败，详情在 `balance.error` | 显示原因 |
+| `site.no_ratio` | ratio | 站点列出的分组没有数字倍率（例如 `auto`），或还没有分组 | 显示原因 |
+
+单个账号的 `balance.error`、`balance.rate_why` 照旧（粘贴的密钥是 `balance.unsupported`、`rate.unsupported` 等）。没登录时不显示倍率，也不编站点余额。登录过但还没有分组的站点也给 `balance`。
+
 ## 验收
 
 假站点、无头浏览器，账号数据部分由另一个 agent 测。
@@ -63,6 +109,5 @@
 
 - 以前导入的没有密钥编号，同步只管分组，不管单把密钥。它们在表里会标成已导入。
 - 以前多建的密钥要去站点上自己删。
-- 分组在站点上改了名，账号挪到新名字的渠道，原渠道的自定义设置和手动排的位置不跟过去。
 - 这次改动以前被同步停用的账号没有记录，要自己启用。
-- 粘贴来的没有登录，不能同步。它也记一条站点，见 [111](111-channel-groups.md)。
+- 粘贴来的没有登录，补登录以后才能同步。它也记一条站点，见 [111](111-channel-groups.md)。
