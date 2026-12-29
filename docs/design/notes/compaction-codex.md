@@ -64,7 +64,7 @@
 | # | 做什么 | 改哪 | 行数 | 复杂度 |
 |---|---|---|---|---|
 | 1 | 转协议遇 compaction_trigger 返回 Err，换下一个渠道。和 222 行并列 | plugins/translate/src/responses.rs | 3 | O(1) |
-| 2 | 认 v2：Codex 请求且 input 末项是 compaction_trigger，归 COMPACTION。先 memmem 预筛，命中才解析末项。注意现在插件钩子是 REQUEST，正文是否已收完要先确认，不能为此阻塞边收边发；不行就在事后解析线程判 | src/store/parse.rs（优先） | 20 | O(n)，不在请求路径 |
+| 2 | 认 v2：Codex 请求且 input 末项是 compaction_trigger，归 COMPACTION。先 memmem 预筛，命中才解析末项。正文在选路前已经收完 | src/store/parse.rs（优先） | 20 | O(n)，不在请求路径 |
 | 3 | 事后记结果：有没有 compaction 条目；没有就算失败。记 input_tokens（压缩前）、output_tokens（压缩产物，含推理）、费用、耗时。“压缩后真实上下文”取同会话下一次请求的输入 | src/store/parse.rs、src/types.rs、src/store/mod.rs、ui/src/pages/Requests.tsx | 60 | 解析 O(n)；查下一次走会话索引 O(log N) |
 | 4 | /compact 在混合渠道下也走签名清洗 | src/forward/proxy.rs:1014-1016 | 3 | O(n)，只有 compact |
 | 5 | 带 compaction 密文的请求只发给写它的账号；账号不可用就明确报错。记 密文哈希→账号，定长表 | src/routing/sticky.rs | 50 | 请求侧 O(n) 扫描加 O(1) 查表。扫描超微秒级，需只在含 `"compaction` 时做 |
