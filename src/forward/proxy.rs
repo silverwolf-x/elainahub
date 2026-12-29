@@ -168,22 +168,19 @@ pub(crate) async fn forward(
     if compressed {
         return reject(log, StatusCode::UNSUPPORTED_MEDIA_TYPE, Said::new("error.body_compressed"));
     }
-    let upload = match Upload::new(body, Scan::new(protocol == Protocol::Gemini)) {
-        Ok(upload) => upload,
-        Err(unread) => return cut_short(log, unread),
-    };
+    // 整个收完再选路：是不是流式、会话、强度、层级、是不是压缩，一开始就都看得准。
+    clock.pause();
+    let (upload, received) = Upload::read(body, Scan::new(protocol == Protocol::Gemini), start + PLAIN_BUDGET).await;
+    clock.resume();
+    let upload = Arc::new(upload);
     log.upload = Some(upload.clone());
-
-    // 长度未知的请求体收完再发，上游就总能拿到 content-length。
-    let eager = upload.sized() && !plugins.needs_body();
-    let enough = |scan: &Scan| eager && (in_path.is_some() || scan.model().is_some());
-    if let Err(unread) = read(&upload, &mut clock, enough).await {
+    if let Err(unread) = received {
         return cut_short(log, unread);
     }
 
     let found = match &in_path {
         Some(range) => log.record().req.path.get(range.clone()).map(|name| (name.to_owned(), range.clone())),
-        None => upload.scan(|scan| scan.model().cloned()),
+        None => upload.scan.model().cloned(),
     };
     let req = &mut log.record().req;
     note(req, &upload, app);
@@ -233,14 +230,6 @@ pub(crate) async fn forward(
         return reject(log, StatusCode::NOT_FOUND, message);
     };
     let generates = generates(&req.path);
-    // 会话或强度写在正文里，又要靠它来选：只有这时等正文收完。
-    let needs_session = req.facts.session == 0 && route.sticky();
-    if !req.complete && (needs_session || (req.facts.effort.is_none() && route.by_effort())) {
-        if let Err(unread) = read(&upload, &mut clock, |_| false).await {
-            return cut_short(log, unread);
-        }
-        note(&mut log.record().req, &upload, app);
-    }
     let flow = Flow {
         engine,
         snapshot,
@@ -257,6 +246,8 @@ pub(crate) async fn forward(
         tried: Vec::with_capacity(MAX_TRIES),
         sent: 0,
         sent_at: start,
+        // 各种总时限从收完正文算起，客户端传得慢不占重试的时间。
+        begin: Instant::now(),
         first: None,
         unknown: !snapshot.config.replay_unknown,
         renewed: false,
@@ -274,34 +265,16 @@ pub(crate) async fn forward(
     flow.run().await
 }
 
-/// 收请求体，直到够用或收完。
-async fn read(upload: &Upload, clock: &mut Clock, enough: impl Fn(&Scan) -> bool) -> Result<(), Unread> {
-    while !upload.complete() && !upload.scan(&enough) {
-        clock.pause();
-        let more = upload.more().await;
-        clock.resume();
-        if !more? {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// 记下目前收到的正文说明了什么。
-pub(super) fn note(req: &mut RequestState, upload: &Upload, app: &App) {
-    req.complete = upload.complete();
+/// 记下正文说明了什么。
+fn note(req: &mut RequestState, upload: &Upload, app: &App) {
+    req.complete = true;
     req.body_bytes = upload.size();
-    upload.scan(|scan| {
-        req.stream |= scan.stream();
-        if req.complete {
-            let given = std::mem::replace(&mut req.facts, scan.facts(&app.secrets));
-            if given.session_known {
-                (req.facts.session, req.facts.session_known) = (given.session, true);
-            }
-        }
-    });
-    let body = if req.complete { upload.scan(Scan::compaction) } else { None };
-    scan::mark(req, body);
+    req.stream |= upload.scan.stream();
+    let given = std::mem::replace(&mut req.facts, upload.scan.facts(&app.secrets));
+    if given.session_known {
+        (req.facts.session, req.facts.session_known) = (given.session, true);
+    }
+    scan::mark(req, upload.scan.compaction());
 }
 
 /// 请求体断了，或者不能用。
@@ -405,7 +378,6 @@ enum Step {
     Deliver(Box<Answer>, u8),
     /// 网关自己的错误。
     Reject(StatusCode, Said),
-    Unread(Unread),
     /// 客户端走了。
     Gone,
 }
@@ -415,7 +387,6 @@ enum Unsendable {
     Convert(Said),
     /// 插件出错又不能跳过。
     Refused(Said),
-    Unread(Unread),
 }
 
 /// 一次发送的结果。
@@ -458,6 +429,8 @@ struct Flow<'a> {
     tried: Vec<u32>,
     sent: usize,
     sent_at: Instant,
+    /// 正文收完的时刻。
+    begin: Instant,
     first: Option<u32>,
     /// “结果未知”的那一次重放已经用掉，或者用户关掉了它。
     unknown: bool,
@@ -504,7 +477,6 @@ impl Flow<'_> {
                 Step::Stop => break,
                 Step::Deliver(answer, outcome) => return self.deliver(*answer, outcome),
                 Step::Reject(status, message) => return reject(self.log, status, message),
-                Step::Unread(unread) => return cut_short(self.log, unread),
                 Step::Gone => return Response::new(Body::empty()),
             }
         }
@@ -512,21 +484,12 @@ impl Flow<'_> {
     }
 
     fn streaming(&mut self) -> bool {
-        self.log.record().req.stream || self.upload.scan(|scan| scan.stream())
-    }
-
-    /// 正文可能在记下之后才收完，收完了就重记一次。
-    fn refresh(&mut self) {
-        let req = &mut self.log.record().req;
-        if !req.complete && self.upload.complete() {
-            note(req, &self.upload, &self.engine.app);
-            self.log.named();
-        }
+        self.log.record().req.stream
     }
 
     fn deadline(&mut self) -> Instant {
         let short = self.streaming() && self.log.compacts().is_none();
-        self.log.start + if short { STREAM_BUDGET } else { PLAIN_BUDGET }
+        self.begin + if short { STREAM_BUDGET } else { PLAIN_BUDGET }
     }
 
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
@@ -553,14 +516,6 @@ impl Flow<'_> {
             && (target != self.protocol || req.agent != agent::CODEX))
             .then(|| discover::preset("codex").map(|p| &p.forced))
             .flatten();
-        // 改写本来就要整个正文。先收完，是不是流式、强度、层级、是不是压缩才看得准。
-        if forced.is_some()
-            && !req.complete
-            && let Err(unread) = self.whole().await
-        {
-            return Step::Unread(unread);
-        }
-        self.refresh();
         if !self.tried.contains(&pick.slot) {
             self.tried.push(pick.slot);
         }
@@ -624,13 +579,12 @@ impl Flow<'_> {
         }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
         self.collect = streams && !self.streaming();
-        let (mut path, body, pipe) = match self.outgoing_body(&channel, target, &model_sent, forced).await {
+        let (mut path, body, pipe) = match self.outgoing_body(&channel, target, &model_sent, forced) {
             Ok(prepared) => prepared,
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
             }
             Err(Unsendable::Refused(message)) => return self.refuse(message),
-            Err(Unsendable::Unread(unread)) => return self.unread(unread),
         };
         if target == self.protocol && !self.query.is_empty() {
             path.push('?');
@@ -671,8 +625,7 @@ impl Flow<'_> {
             && !self.rewritten
             && self.log.record().req.operation == operation::GENERATE
             && self.log.compacts().is_none()
-            // 正文没收完还不知道是不是流式，socket 里收完再定。
-            && (self.streaming() || self.collect || !self.upload.complete());
+            && (self.streaming() || self.collect);
         let sent = match ready {
             Err(message) => Err((Lost::Connect, message)),
             Ok((client, request)) => {
@@ -700,10 +653,6 @@ impl Flow<'_> {
             }
             Ok(Sent::Http(_)) => unreachable!("sent above"),
             Err((lost, message)) => {
-                // 请求体没有收全：不是上游的错，也没有完整内容可以重试。
-                if let Some(unread) = self.upload.failed() {
-                    return self.unread(unread);
-                }
                 return self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await;
             }
         };
@@ -725,10 +674,6 @@ impl Flow<'_> {
             Ok(all) => all.to_bytes(),
             Err(e) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
         };
-        self.refresh();
-        if !(self.streaming() || self.collect) || self.log.compacts().is_some() {
-            return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
-        }
         let pool = self.engine.app.upstreams.sockets.clone();
         let skip = if pool.cooling(account, url) {
             Err(ws::FALLBACK_COOLING)
@@ -791,7 +736,7 @@ impl Flow<'_> {
         this.upstream_ws = true;
         this.ws_conn = live.id();
         // 等第一条消息的期限和 `hold` 等首个事件的一样。
-        let deadline = (self.sent_at + self.log.first_timeout()).min(self.log.start + STREAM_BUDGET);
+        let deadline = (self.sent_at + self.log.first_timeout()).min(self.begin + STREAM_BUDGET);
         match timeout_at(deadline, live.first()).await {
             Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
             Ok(Err(e)) => return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string()))),
@@ -833,13 +778,6 @@ impl Flow<'_> {
         Step::Reject(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 
-    fn unread(&mut self, unread: Unread) -> Step {
-        if !unread.gone {
-            self.log.end(outcome::ERROR, 1);
-        }
-        Step::Unread(unread)
-    }
-
     fn seen(&self) -> Seen<'static> {
         Seen {
             status: 0,
@@ -863,11 +801,11 @@ impl Flow<'_> {
     ) -> Result<Response<Incoming>, (Lost, Said)> {
         let mut sending = pin!(sending);
         let sent = self.sent_at;
-        let soon = (sent + self.log.first_timeout()).min(self.log.start + STREAM_BUDGET);
+        let soon = (sent + self.log.first_timeout()).min(self.begin + STREAM_BUDGET);
         let mut result = timeout_at(soon, &mut sending).await;
-        // 是不是流式、是不是压缩，可能要等请求体收完才知道。
+        // 非流式和压缩等得更久。
         if result.is_err() && (!self.streaming() || self.log.compacts().is_some()) {
-            result = timeout_at(self.log.start + PLAIN_BUDGET, &mut sending).await;
+            result = timeout_at(self.begin + PLAIN_BUDGET, &mut sending).await;
         }
         match result {
             Ok(Ok(response)) => Ok(response),
@@ -893,7 +831,6 @@ impl Flow<'_> {
     }
 
     async fn receive(&mut self, mut head: Parts, source: Source, pipe: Pipe) -> Step {
-        self.refresh();
         let status = head.status.as_u16();
         let this = self.log.this();
         this.status = status;
@@ -1028,7 +965,7 @@ impl Flow<'_> {
         loop {
             let sse = answer.sse;
             let patient = !sse || self.collect || self.log.compacts().is_some();
-            let deadline = self.log.start + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
+            let deadline = self.begin + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
             let patience = match heard {
                 _ if patient => deadline,
                 None => self.sent_at + self.log.first_timeout(),
@@ -1187,10 +1124,7 @@ impl Flow<'_> {
 
     /// 新写法压好了，变回旧写法交给客户端，并记住这个地址没有旧接口。
     async fn restore(&mut self, mut answer: Box<Answer>) -> Step {
-        let original = match self.whole().await {
-            Ok(body) => body,
-            Err(unread) => return self.unread(unread),
-        };
+        let original = self.upload.whole();
         answer.flush();
         let text = answer.ready.make_contiguous().concat();
         let Some(body) = compact::reply(&text, &original) else { return self.uncompacted(answer) };
@@ -1285,13 +1219,9 @@ impl Flow<'_> {
             return Step::Same(pick, "attempt.compact");
         }
         if decision.next == Next::StripOnce {
-            match self.strip().await {
-                Ok(true) => {}
-                Ok(false) => {
-                    decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
-                    self.log.this().rule = decision.rule;
-                }
-                Err(unread) => return self.unread(unread),
+            if !self.strip() {
+                decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
+                self.log.this().rule = decision.rule;
             }
         }
         if decision.rule == 46 {
@@ -1346,32 +1276,24 @@ impl Flow<'_> {
         pick
     }
 
-    /// 收完整个请求体。
-    async fn whole(&mut self) -> Result<Bytes, Unread> {
-        self.clock.pause();
-        let whole = self.upload.whole().await;
-        self.clock.resume();
-        whole
-    }
-
     /// 剥掉加密推理。返回 false 表示没有可剥的。
-    async fn strip(&mut self) -> Result<bool, Unread> {
-        let body = self.whole().await?;
+    fn strip(&mut self) -> bool {
+        let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
         self.stripped = scan::without_encrypted_reasoning(&body).and_then(ranged);
-        Ok(self.stripped.is_some())
+        self.stripped.is_some()
     }
 
     /// 完整的正文，剥过就是剥过的。
-    async fn latest(&mut self) -> Result<Bytes, Unsendable> {
+    fn latest(&self) -> Bytes {
         match &self.stripped {
-            Some((body, _)) => Ok(body.clone()),
-            None => self.whole().await.map_err(Unsendable::Unread),
+            Some((body, _)) => body.clone(),
+            None => self.upload.whole(),
         }
     }
 
     /// 发给上游的路径、正文，以及响应怎么变回来。
-    async fn outgoing_body(
+    fn outgoing_body(
         &mut self,
         channel: &Channel,
         target: Protocol,
@@ -1391,13 +1313,13 @@ impl Flow<'_> {
         if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
             return Err(Unsendable::Convert(Said::new("attempt.no_converter")));
         }
-        // 同协议只有带着我们自己的签名标记时才需要清洗。标记来自转换，没有候选会转换就不找，正文照样边收边发。
+        // 同协议只有带着我们自己的签名标记时才需要清洗。标记来自转换，没有候选会转换就不找，正文原样发。
         let same = target == self.protocol;
         if let Some(converter) = converter
             && self.generates
             && (!same || self.snapshot.routes.mixed(self.protocol))
         {
-            let whole = self.latest().await?;
+            let whole = self.latest();
             if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.streaming();
                 let req = &self.log.record().req;
@@ -1427,15 +1349,15 @@ impl Flow<'_> {
             }
         }
         if self.protocol == Protocol::Gemini {
-            return Ok((path, self.upload.attempt(None), Pipe::Direct));
+            return Ok((path, self.upload.body(None), Pipe::Direct));
         }
         let edited = if self.rewritten {
             path.truncate(path.trim_end_matches("/compact").len());
-            let body = compact::request(&self.latest().await?, self.log.kind() != AccountKind::ApiKey);
+            let body = compact::request(&self.latest(), self.log.kind() != AccountKind::ApiKey);
             let unfit = || Unsendable::Convert(Said::new("attempt.compact_input"));
             Some(body.and_then(ranged).ok_or_else(unfit)?)
         } else if let Some(forced) = forced {
-            let whole = self.latest().await?;
+            let whole = self.latest();
             let session = scan::session_header(&self.log.record().req.headers);
             match forced.apply(&whole, session).and_then(ranged) {
                 Some(fixed) => Some(fixed),
@@ -1447,7 +1369,7 @@ impl Flow<'_> {
         let name = renamed.as_ref().map(|_| escaped(model));
         let body = match &edited {
             Some((body, range)) => SendBody::new(vec![body.clone()], body.len() as u64, range.as_ref().zip(name)),
-            None => self.upload.attempt(renamed.as_ref().map(|(_, range)| range).zip(name)),
+            None => self.upload.body(renamed.as_ref().map(|(_, range)| range).zip(name)),
         };
         Ok((path, body, Pipe::Direct))
     }
