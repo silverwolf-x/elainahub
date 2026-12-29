@@ -73,7 +73,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     // 同一个工具会被搜出来好几次。
     let mut seen = HashSet::new();
     request.tools.retain(|tool| seen.insert((tool.namespace.clone(), tool.name.clone())));
-    request.tool_choice = body.take("tool_choice").and_then(chat::choice_of);
+    request.tool_choice = body.take("tool_choice").and_then(|node| chat::allowed(node, &mut request));
     context.losses.rest("", body);
     Ok(request)
 }

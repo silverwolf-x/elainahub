@@ -1,5 +1,6 @@
 //! 上游的响应怎么变成客户端的响应。读取函数把每个事件拆成几步交给 `Flow`，它排好次序再写出。
 //! 每个增量当场写出，不等签名，也不等用量。时间 O(事件长度)。
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use elaina_plugin::protocol;
@@ -7,7 +8,7 @@ use elaina_plugin::protocol;
 use crate::carry;
 use crate::custom_tools::{Decoder, Form};
 use crate::ir::{Losses, Stop, Usage};
-use crate::json::Node;
+use crate::json::{self, Kind, Node};
 use crate::names::{Name, Names};
 use crate::signature;
 
@@ -76,6 +77,8 @@ struct Open {
     decoder: Option<Decoder>,
     empty: bool,
     custom: bool,
+    /// Claude Code 的 `Read` 参数攒齐再发。
+    held: Option<String>,
 }
 
 enum Waiting {
@@ -83,6 +86,20 @@ enum Waiting {
     Text(String),
     Thinking(String),
     Seal(String, bool, Option<&'static str>),
+}
+
+/// GPT 常给 `Read` 填空的 `pages`，Claude Code 会因此报参数错。时间和空间 O(参数长度)。
+fn without_empty_pages(args: &str) -> Cow<'_, str> {
+    let Ok(Node { kind: Kind::Object(fields), .. }) = json::parse(args.as_bytes()) else { return args.into() };
+    if !fields.0.iter().any(|(k, v)| k == "pages" && v.text() == Some("")) {
+        return args.into();
+    }
+    let mut out = String::with_capacity(args.len());
+    json::object(&mut out, |o| {
+        let kept = fields.0.iter().filter(|(k, v)| !(k == "pages" && v.text() == Some("")));
+        kept.for_each(|(k, v)| o.raw(k, v.raw));
+    });
+    out.into()
 }
 
 pub struct Flow {
@@ -252,8 +269,9 @@ impl Flow {
         let origin = self.names.find(name);
         let custom = origin.is_some_and(|n| n.form == Form::Custom);
         self.writer.call(id, name, origin, &mut self.out);
-        self.open =
-            Some(Open { slot, shape: Shape::default(), decoder: custom.then(Decoder::new), empty: true, custom });
+        let held = (self.client == protocol::MESSAGES && name == "Read").then(String::new);
+        let decoder = custom.then(Decoder::new);
+        self.open = Some(Open { slot, shape: Shape::default(), decoder, empty: true, custom, held });
     }
 
     pub fn args(&mut self, slot: u64, text: &str) -> Result<(), String> {
@@ -283,6 +301,9 @@ impl Flow {
         let Some(open) = self.open.as_mut().filter(|_| !text.is_empty()) else { return };
         open.shape.feed(text);
         open.empty = false;
+        if let Some(held) = &mut open.held {
+            return held.push_str(text);
+        }
         let Some(decoder) = &mut open.decoder else { return self.writer.args(text, &mut self.out) };
         let mut plain = String::new();
         decoder.feed(text, &mut plain);
@@ -308,7 +329,9 @@ impl Flow {
     /// 关上正在写的工具调用。
     fn close(&mut self) {
         let Some(open) = self.open.take() else { return };
-        if let Some(decoder) = open.decoder {
+        if let Some(held) = open.held.filter(|held| !held.is_empty()) {
+            self.writer.args(&without_empty_pages(&held), &mut self.out);
+        } else if let Some(decoder) = open.decoder {
             let mut plain = String::new();
             decoder.finish(&mut plain);
             if !plain.is_empty() {

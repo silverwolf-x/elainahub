@@ -88,7 +88,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("tools[].", tool);
         context.losses.rest("tools[].function.", function);
     }
-    request.tool_choice = body.take("tool_choice").and_then(choice_of);
+    request.tool_choice = body.take("tool_choice").and_then(|node| allowed(node, &mut request));
     context.losses.rest("", body);
     Ok(request)
 }
@@ -100,6 +100,19 @@ pub fn read_format(mut format: Fields<'_>) -> Option<Format<'_>> {
         description: format.text("description"),
         strict: format.take("strict").and_then(|n| n.as_bool()).unwrap_or(false),
     })
+}
+
+/// `allowed_tools` 是“这几个里选”：只发名单内的工具，模式照旧。时间 O(工具数 × 名单长度)。
+pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Option<Choice<'a>> {
+    if node.str("type") != Some("allowed_tools") {
+        return choice_of(node);
+    }
+    let list = node.get("allowed_tools").unwrap_or(&node);
+    let names = list.list("tools").iter();
+    let names: Vec<&str> =
+        names.filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
+    request.tools.retain(|tool| names.contains(&tool.name.as_ref()));
+    Some(if list.str("mode") == Some("required") { Choice::Required } else { Choice::Auto })
 }
 
 /// Chat 把名字放在 `function` 里，Responses 直接放在外面。
