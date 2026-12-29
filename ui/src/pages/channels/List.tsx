@@ -358,7 +358,7 @@ function ChannelRow(props: { id: number }) {
   );
   const many = () => !group() && one().accounts.length > 1;
   const isOpen = () => open().has(props.id);
-  const arrow = () => <If when={many()} else={<View class="w-4" />}><Arrow on={isOpen()} onPress={() => open.update((set) => toggle(set, props.id))} /></If>;
+  const arrow = () => <If when={many()} else={<View class="w-4" />}><Arrow on={isOpen()} onPress={() => { const part = parts().get(`c${props.id}`); if (part) fold(part); }} /></If>;
   return (
     <Movable row={`c${props.id}`} name={name()} label={`${at()} ${name()}`} open={many() ? isOpen() : undefined} onPress={() => go("channels", String(props.id))}>
       {(grip) => (
@@ -397,9 +397,12 @@ const under = (part: Part) => {
   if (left) return t("channels.checking_n", { done: part.list.length - left, total: part.list.length });
   return part.list.length < total ? t("channels.part_of", { total, n: part.list.length }) : [site.name === address ? siteKind(site.kind) : address, site.synced_at_ms && t("channels.synced_ago", { ago: T.ago(site.synced_at_ms) })].filter(Boolean).join(" · ");
 };
+/** 刚展开的那一行，列表据此露出它下面的几行。 */
+const grown = signal<string | null>(null);
 /** 展开或收起。收起时不再只看失败的。 */
 function fold(part: Part, on = !isOpen(part)) {
   if (on !== isOpen(part)) (part.hits.length ? shut : open).update((set) => toggle(set, part.id));
+  if (on) grown.set(part.row);
   if (!on) failing.update((set) => { const next = new Set(set); next.delete(part.id); return next; });
 }
 /** 只看这个站点失败的几个分组，再点看全部。 */
@@ -422,8 +425,8 @@ function Groups(props: { part: Part }) {
     <View class="gap-0.5">
       <View class="h-5 flex-row items-center"><Text accessibilityLabel={t("channels.groups_usable", { usable: good(), total: list().length })} class="truncate min-w-0 shrink text-sm tabular-nums"><Text class={`font-semibold ${good() || !list().length ? "text-foreground" : "text-destructive"}`}>{good()}</Text><Text class="text-muted-foreground">/{list().length} {t("channels.groups_unit")}</Text></Text></View>
       <View class="h-4 flex-row items-center gap-1">
-        <Label size="xs" tone="muted" text={t("channels.ratio_of", { ratio: ratioRange(list().filter((one) => one.enabled).map((one) => groupOf().get(one.id)?.ratio ?? null)) })} />
-        <If when={bad()}>{(n) => <Tap label={t(onlyBad(props.part) ? "channels.all_groups" : "channels.see_bad")} onPress={() => seeBad(props.part)}><Label size="xs" tone="red" text={`· ${t(onlyBad(props.part) ? "channels.only_bad" : "channels.groups_bad", { n: n() })}`} /></Tap>}</If>
+        <If when={!onlyBad(props.part)}><Label size="xs" tone="muted" text={t("channels.ratio_of", { ratio: ratioRange(list().filter((one) => one.enabled).map((one) => groupOf().get(one.id)?.ratio ?? null)) })} /></If>
+        <If when={bad()}>{(n) => <Tap label={t(onlyBad(props.part) ? "channels.all_groups" : "channels.see_bad")} onPress={() => seeBad(props.part)}><Label size="xs" tone="red" text={onlyBad(props.part) ? t("channels.only_bad", { n: n() }) : `· ${t("channels.groups_bad", { n: n() })}`} /></Tap>}</If>
       </View>
     </View>
   );
@@ -466,7 +469,7 @@ function SiteRow(props: { row: string }) {
     </Movable>
   );
 }
-/** 站点展开后的一个分组，列和渠道对齐。 */
+/** 站点展开后的一个分组，列和渠道对齐。一个站点常有几十个，不画最近的成败条，太密；进去看。 */
 function GroupRow(props: { id: number }) {
   let last = byId().get(props.id)!;
   const one = computed(() => (last = byId().get(props.id) ?? last));
@@ -480,7 +483,7 @@ function GroupRow(props: { id: number }) {
         <If when={stacked()} else={
           <Cells class={`h-11 ${FOCUS} ${paint(picked().has(props.id), "bg-background")}`} lead={<>{pickBox(one)}{grip()}</>} n={at()} dim={off()} name={<><Rail /><View class="min-w-0 flex-1 flex-row items-center gap-2 pl-4">{title()}</View></>}
             api={<Protocols list={channelFaces([one()])} />} count={<GroupState channel={one()} />} accounts={one().accounts} money={<If when={sharingSite(props.id) === undefined}><Left accounts={one().accounts} /></If>} today={spentOn(props.id)}
-            recent={<Recent list={recentOf(one())} query={{ channel: String(props.id) }} />} tools={<Tools channel={one()} />} />
+            recent={null} tools={<Tools channel={one()} />} />
         }>
           <View class={`gap-1 border-b border-line py-2 pl-3 pr-3 ${FOCUS} ${paint(picked().has(props.id), "bg-background")}`}>
             <CardRail />
@@ -677,6 +680,12 @@ function createKeys(rows: () => string[], ids: () => number[]) {
     const index = rows().indexOf(row);
     if (index >= 0 && (index <= seen().first || index >= seen().last)) list?.scrollToIndex({ index, viewPosition: 0.5, animated: false });
   };
+  /** 在底边展开的，下面的行都在画面外，像没反应。往上滚一点，至少看得见四行。 */
+  const reveal = (row: string) => {
+    const index = rows().indexOf(row);
+    const last = index + rows().slice(index + 1, index + 5).filter((one) => "gam".includes(one[0])).length;
+    if (index >= 0 && last >= seen().last) list?.scrollToIndex({ index: last, viewPosition: 1 });
+  };
   const shift = (go: (row: string) => void) => () => {
     const row = cursor();
     if (row === null || row[0] === "a" || frozen()) return;
@@ -707,6 +716,7 @@ function createKeys(rows: () => string[], ids: () => number[]) {
       onViewableItemsChange: ({ viewableItems }: { viewableItems: { index: number }[] }) => { if (viewableItems.length) seen.set({ first: viewableItems[0].index, last: viewableItems.at(-1)!.index }); },
     },
     show,
+    reveal,
   };
 }
 export function ChannelList() {
@@ -721,11 +731,12 @@ export function ChannelList() {
       else if (now.at === "list" && from !== undefined) {
         const row = rows().find((one) => one === `g${from}` || one === `c${from}`);
         from = undefined;
-        if (row) light(row);
+        if (row) { light(row); wanted.set(row); }
       }
     });
   });
   effect(() => { const row = lit(); if (row) setTimeout(() => keys.show(row)); });
+  effect(() => { const row = grown(); if (row) setTimeout(() => { grown.set(null); keys.reveal(row); }); });
   return (
     <>
       <Tabs />

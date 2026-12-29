@@ -62,7 +62,8 @@ export const follow = () => { if (hash(UrlScheme.url()) !== top()()) UrlScheme.s
 /** 从头打开一个地址。 */
 function open(address: string) {
   const [root, ...more] = pile(address);
-  stack.setRoutes([signal(root)]);
+  stack.popToRoot();
+  top().set(root);
   UrlScheme.setUrl(root);
   // 等下面那页的历史写好再往上叠，它才有自己的地址。
   if (more.length) setTimeout(() => more.forEach(put));
@@ -77,12 +78,12 @@ function turn(address: string, history: "push" | "replace" = "push") {
   top().set(address);
   UrlScheme.setUrl(address, { history: stack.routes().length > 1 ? "replace" : history });
 }
-// 同一层的前进后退，或者用户改了地址栏。
+// 侧栏各页之间的前进后退，或者用户改了地址栏。
 UrlScheme.on("change", ({ url }) => {
   const address = hash(url);
   if (address === top()()) return;
-  if (stack.routes().length === 1 && pile(address).length > 1) open(address);
-  else top().set(address);
+  if (stack.routes().length === 1 && pile(address).length === 1) top().set(address);
+  else open(address);
 });
 // 前进到已经去掉的那一页。
 UrlScheme.on("open", ({ url }) => { if (hash(url) !== top()()) stack.push(signal(hash(url))); });
@@ -93,7 +94,10 @@ export function go(page: PageId, ...args: string[]) {
   const address = link(page, ...args);
   const now = stack.routes();
   const at = now.findIndex((spot) => spot() === address);
-  if (at >= 0) return void (at < now.length - 1 && stack.pop(now.length - 1 - at));
+  if (at >= 0) {
+    if (at < now.length - 1) stack.pop(now.length - 1 - at);
+    return follow();
+  }
   if (page !== "channels" || !args[0]) {
     stack.popToRoot();
     now[0].set(address);

@@ -33,7 +33,7 @@ export function ChannelsTitle() {
             <If when={!narrow()} else={<View class="min-w-0 flex-1">{heading(nameOf(channel()))}<If when={site()}>{(name) => <Label size="xs" tone="muted" text={name()} />}</If></View>}>
               <If when={site()}>{(name) => <><Text class="truncate min-w-0 shrink text-xl text-muted-foreground">{name()}</Text><Text class="shrink-0 text-xl text-faint">/</Text></>}</If>
               {heading(nameOf(channel()))}
-              {address(() => channel().base_url)}
+              <If when={site() !== host(channel().base_url)}>{address(() => channel().base_url)}</If>
             </If>
           </>
         );
